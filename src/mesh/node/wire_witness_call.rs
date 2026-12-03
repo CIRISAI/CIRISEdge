@@ -1220,7 +1220,40 @@ async fn node_a_bulk_open_before_the_agreement_is_held_not_refused() {
         "a wait is held until the agreement, not refused"
     );
     assert!(count_node(&c.meshes[hi], "mesh_media_open_held") >= 1);
+    // The standing changes through the store, with no agreement: the held
+    // open goes through at once, without a timer tick (the clock is paused, so
+    // a missing wake would run the hold to its bound and answer the wait).
+    hsh.bulk.forget(&lo_peer);
+    let began = Instant::now();
+    let held = {
+        let (sh3, peer3, rx3) = (Arc::clone(hsh), lo_peer.clone(), rx.clone());
+        tokio::spawn(
+            async move { super::super::media_open_held(&sh3, link, false, &peer3, &rx3).await },
+        )
+    };
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    c.people[hi]
+        .s
+        .store
+        .set_may_show(lo_peer.clone(), crate::store_port::MayShow::Yes);
+    c.meshes[hi].store_changed();
+    assert_eq!(
+        held.await.unwrap(),
+        None,
+        "the store's answer ends the hold"
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(1),
+        "no timer ran: {:?}",
+        began.elapsed()
+    );
     // With no agreement ever, the hold runs out and the answer is the wait.
+    c.people[hi].s.store.set_may_show(
+        lo_peer.clone(),
+        crate::store_port::MayShow::Waiting(crate::store_port::WaitKind::Other("room".into())),
+    );
     hsh.bulk.forget(&lo_peer);
     let verdict = super::super::media_open_held(hsh, link, false, &lo_peer, &rx).await;
     assert_eq!(verdict, Some("mesh_media_wait_standing"));

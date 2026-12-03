@@ -3028,8 +3028,7 @@ async fn media_open_refusal(
 }
 
 /// `media_open_refusal`, with a WAIT held rather than refused: while the
-/// answer is the standing-wait token, the open is read again (woken the moment
-/// a peer is noted as agreed to carry bulk replication, else on a short beat)
+/// answer is the standing-wait token, the open is read again (woken by the peer's agreement or a store change, never by a poll)
 /// until `MEDIA_OPEN_HOLD` runs out. The peer's own probe answer and this
 /// node's read of it cross in flight; the open can arrive between them.
 async fn media_open_held(
@@ -3040,6 +3039,7 @@ async fn media_open_held(
     agreed_rx: &watch::Receiver<u64>,
 ) -> Option<&'static str> {
     let mut rx = agreed_rx.clone();
+    let mut store_rx = sh.changed.subscribe();
     let deadline = tokio::time::Instant::now() + MEDIA_OPEN_HOLD;
     loop {
         let r = media_open_refusal(sh, link, initiator, peer).await;
@@ -3047,9 +3047,15 @@ async fn media_open_held(
             return r;
         }
         sh.rec.count("mesh_media_open_held", Scope::Link(link));
+        // Every event that can change the answer wakes the read, and the hold
+        // bound is the only timer: the agreement of the peer, and a change of
+        // the store (a row admitted by replication, or written by the host).
+        // The call roster cannot: a wait is only answered when no call
+        // handler is installed, and that does not change.
         tokio::select! {
             _ = rx.changed() => {}
-            () = tokio::time::sleep(Duration::from_millis(250)) => {}
+            _ = store_rx.changed() => {}
+            () = tokio::time::sleep_until(deadline) => {}
         }
     }
 }
