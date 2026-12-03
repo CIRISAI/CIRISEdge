@@ -137,6 +137,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_no_randomness` | `src/call/core.rs` |
 | `call_not_a_member` | `src/call/core.rs` |
 | `call_offer` | `src/call/wire.rs` |
+| `call_own_media_withheld` | `src/call/core.rs` |
 | `call_publisher_unnamed` | `src/call/recv.rs` |
 | `call_refuse` | `src/call/wire.rs` |
 | `call_refused` | `src/mesh/wire/call.rs` |
@@ -252,6 +253,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_bulk_not_offering` | `src/mesh/node.rs` |
 | `mesh_bulk_probe_failed` | `src/mesh/node.rs` |
 | `mesh_bulk_refused_shaped_only` | `src/mesh/node.rs` |
+| `mesh_bulk_repl` | `src/store_port/persist/live_call.rs` |
 | `mesh_bulk_repl_ended` | `src/mesh/node.rs` |
 | `mesh_bulk_repl_started` | `src/mesh/node.rs` |
 | `mesh_bulk_row_served` | `src/mesh/node.rs` |
@@ -496,6 +498,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_readvertise_ids_slice` | `src/mesh/replicate.rs` |
 | `mesh_readvertise_ids_young` | `src/mesh/replicate.rs` |
 | `mesh_readvertise_pass` | `src/mesh/replicate.rs` |
+| `mesh_rep` | `src/store_port/persist/live_call.rs` |
 | `mesh_request` | `src/mesh/frame.rs` |
 | `mesh_request_bad_proof` | `src/mesh/gauge.rs` |
 | `mesh_request_duplicate_id` | `src/mesh/request.rs` |
@@ -659,4 +662,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-650 tokens.
+653 tokens.

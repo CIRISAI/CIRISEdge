@@ -84,6 +84,17 @@ fn node_over(
     wire_store: Arc<dyn StorePort>,
     store: Arc<MemStore>,
 ) -> Node {
+    node_over_quiet(n, cfg, wire_store, store, None)
+}
+
+/// [`node_over`] whose task parks its timer while `quiet` is true.
+fn node_over_quiet(
+    n: u8,
+    cfg: BlobWireConfig,
+    wire_store: Arc<dyn StorePort>,
+    store: Arc<MemStore>,
+    quiet: Option<watch::Receiver<bool>>,
+) -> Node {
     let egress = MemEgress::new();
     let gate = PieceGate::new();
     let (done_tx, done_rx) = mpsc::channel(256);
@@ -115,6 +126,10 @@ fn node_over(
         shutdown_rx,
         me.clone(),
     );
+    let mut task = task;
+    if let Some(q) = quiet {
+        task.set_quiet(q);
+    }
     tokio::spawn(task.run());
     Node {
         peer: me,
@@ -1632,4 +1647,45 @@ async fn bytes_that_arrive_while_the_receipt_is_pending_are_dropped_and_the_hold
     assert_eq!(w.b.store.held_blobs(), ids, "held once, after the receipt");
     assert!(w.b.count(REFUSED_SENDER_NO_RECEIPT) >= 1);
     assert_eq!(w.b.count(crate::blob::pull::PULL_STORE_MISMATCH), 0);
+}
+
+/// A suspended node arms no blob deadline wake: a pending pull does not
+/// expire while the node is quiet, and ends by name once it resumes past the
+/// deadline.
+#[tokio::test(start_paused = true)]
+async fn a_suspended_node_arms_no_blob_deadline_wake() {
+    let (qtx, qrx) = watch::channel(false);
+    let store = Arc::new(MemStore::new(IdRule::Sha256));
+    let b = node_over_quiet(
+        2,
+        BlobWireConfig::default(),
+        store.clone(),
+        store,
+        Some(qrx),
+    );
+    let a = peer(1);
+    b.hub
+        .links
+        .lock()
+        .unwrap()
+        .insert(a.clone(), (LinkHandle(2), FACTS));
+    b.wire.link_up(LinkHandle(2), a.clone(), FACTS);
+    b.store.set_blob_gates(true);
+    b.store.set_in_row_plans(true);
+    let chunks = data(1, BIG);
+    b.store
+        .set_blob_row(row(1), &chunks, Audience::Everyone, false);
+    b.store.set_holders(row(1), Holders::Peers(vec![a]));
+    let pull = b.blobs.pull(row(1), None).await.expect("started");
+    pass(500).await;
+    assert_eq!(b.count(RECEIPT_PENDING), 1);
+    qtx.send(true).unwrap();
+    pass(10).await;
+    pass(RECEIPT_PENDING_DEADLINE_MS * 3).await;
+    assert_eq!(b.count(RECEIPT_EXPIRED), 0, "no deadline fired while quiet");
+    assert_eq!(*pull.end.borrow(), None);
+    qtx.send(false).unwrap();
+    let end = within(60, pull.done()).await.expect("ended");
+    assert_eq!(end, PullEnd::Refused(RefusalName::new("sender_no_receipt")));
+    assert_eq!(b.count(RECEIPT_EXPIRED), 1);
 }

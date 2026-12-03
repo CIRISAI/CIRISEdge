@@ -495,6 +495,19 @@ pub enum CallEvent {
         /// Bits per second.
         bps: u64,
     },
+    /// The relay tree says this node's uplink is backed up (drain, stall or
+    /// stale rows): its own media is held back at the source until it clears.
+    /// Fires once per episode; the frames dropped are counted as
+    /// `call_own_media_withheld`.
+    MediaWithheld {
+        /// The own stream whose frame was first held.
+        stream: StreamId,
+    },
+    /// The uplink cleared: own media is published again.
+    MediaResumed {
+        /// How long it was withheld, in call-clock milliseconds.
+        withheld_ms: u64,
+    },
     /// Who this node has a link to now.
     Reach {
         /// The linked members.
@@ -798,6 +811,8 @@ pub struct CallCore {
     recv: ReceiveStage,
     sender: Sender,
     tree: RoomTree,
+    /// Since when own media is withheld (the tree's verdict), if it is.
+    withheld_since: Option<u64>,
     tree_seed: u64,
     links: BTreeMap<MemberIx, LinkId>,
     link_member: HashMap<LinkId, MemberIx>,
@@ -855,6 +870,7 @@ impl CallCore {
             bindings: Bindings::new(start.room.clone()),
             recv: ReceiveStage::new(start.room),
             sender: Sender::new(),
+            withheld_since: None,
             tree: RoomTree::new(
                 TreeConfig {
                     relay: start.relay,
@@ -1801,6 +1817,9 @@ impl CallCore {
         if self.tree.poll_timeout().is_some_and(|t| now_ms >= t) {
             self.feed_tree(now_ms, TreeIn::Tick, out);
         }
+        if self.withheld_since.is_some() && !self.tree.withholds_own_publishing() {
+            self.note_resumed(now_ms, out);
+        }
         let mut r = Vec::new();
         self.recv.tick(now_ms, &mut r);
         for o in r {
@@ -2272,6 +2291,15 @@ impl CallCore {
         out.push(CoreOut::Event(CallEvent::KeyRolled { epoch }));
     }
 
+    /// Own media flows again: close the withheld episode, once.
+    fn note_resumed(&mut self, now_ms: u64, out: &mut Vec<CoreOut>) {
+        if let Some(since) = self.withheld_since.take() {
+            out.push(CoreOut::Event(CallEvent::MediaResumed {
+                withheld_ms: now_ms.saturating_sub(since),
+            }));
+        }
+    }
+
     fn push_media(
         &mut self,
         now_ms: u64,
@@ -2280,6 +2308,22 @@ impl CallCore {
         out: &mut Vec<CoreOut>,
     ) {
         let video = class_of(frame.codec) == super::types::Class::Video;
+        if self.tree.withholds_own_publishing() {
+            // The uplink is backed up: publishing deepens the backlog the
+            // drain exists to clear. Dropped at the source, counted, and a
+            // video frame owes a keyframe once it clears.
+            if self.withheld_since.is_none() {
+                self.withheld_since = Some(now_ms);
+                out.push(CoreOut::Event(CallEvent::MediaWithheld { stream }));
+            }
+            self.bump("call_own_media_withheld", out);
+            if self.sender.keyframe_wanted(stream, video, false, now_ms) {
+                self.sender.note_keyframe(stream);
+                out.push(CoreOut::Event(CallEvent::KeyframeWanted { stream }));
+            }
+            return;
+        }
+        self.note_resumed(now_ms, out);
         let units = match self.sender.push(now_ms, stream, frame, false) {
             Ok(u) => u,
             Err(e) => {
