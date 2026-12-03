@@ -83,6 +83,10 @@ use super::peer::{
     RunOptions, SessionConfig,
 };
 use super::peer::{PlaneClaims, ShapeCmd, ShapeToLink, PLANE_MEDIA};
+use super::person_rows::{
+    self as prow, OfferBook, OfferFeed, PersonFetch, PersonRowsHandler, WireCursor,
+    PERSON_ROWS_KIND,
+};
 use super::planes::{MediaTable, MediaVerdict};
 use super::pressure::{
     GuardedLayer, TOKEN_BULK_DIAL_HELD, TOKEN_DIAL_ABANDONED, TOKEN_LINK_CLOSED_SUSPENDED,
@@ -90,7 +94,7 @@ use super::pressure::{
 use super::replicate::{LanePolicy, PeerSession};
 use super::request::{
     Outcome, PendingRequests, ProofVerifier, RequestDecision, RequestDoor, RequestDoorConfig,
-    StartError,
+    StartError, DEFAULT_ASK_TIMEOUT_MS,
 };
 use super::shape::book::{PeerFacts, ShapingPolicy};
 use super::wire::accord_budget::AccordBudgetHook;
@@ -330,6 +334,10 @@ pub struct WireConfig {
     /// Run replication on the bulk link to offering peers that carry it (see
     /// [`BULK_REPL_LIVE`]).
     pub bulk_repl: bool,
+    /// How long a person fetch waits before it asks again after a page was
+    /// refused or answered `Busy`, in milliseconds. Default: the door's
+    /// window ([`prow::PERSON_ROWS_PACE_MS`]).
+    pub person_pace_ms: u64,
     /// The host's side of the mailbox: delivery, outcomes, who may carry.
     /// `None`: deliveries are counted and nothing more, and the preferred
     /// peers are the only forwarders.
@@ -354,6 +362,7 @@ impl Default for WireConfig {
             media_provisional_max: MEDIA_PROVISIONAL_MAX,
             row_facts: ROW_FACTS_LIVE,
             bulk_repl: BULK_REPL_LIVE,
+            person_pace_ms: prow::PERSON_ROWS_PACE_MS,
             mail_host: None,
         }
     }
@@ -486,6 +495,10 @@ pub enum MeshError {
     /// A consumer of that name is registered.
     #[error("mesh node: consumer already registered")]
     ConsumerExists,
+    /// A person rows request was refused by name, or answered in a shape that
+    /// is not one.
+    #[error("mesh node: person rows: {0}")]
+    PersonRows(String),
 }
 
 impl MeshError {
@@ -511,6 +524,7 @@ impl MeshError {
             Self::OnionHopKey => "mesh_node_onion_hop_key",
             Self::ConsumerExists => "mesh_node_consumer_exists",
             Self::IdleTimeoutTooShort => "mesh_node_idle_timeout_too_short",
+            Self::PersonRows(_) => "mesh_node_person_rows",
         }
     }
 }
@@ -620,6 +634,13 @@ struct LinkInfo {
     plane: u8,
 }
 
+/// A person fetch for one (target, identity): under way, or done at a time.
+#[derive(Debug, Clone, Copy)]
+enum PersonMark {
+    InFlight,
+    DoneAt(u64),
+}
+
 struct Inner {
     links: HashMap<LinkHandle, LinkInfo>,
     door: RequestDoor,
@@ -672,9 +693,14 @@ struct Shared {
     row_facts: bool,
     row_book: Arc<RowBook>,
     bulk_repl: bool,
+    person_pace_ms: u64,
     own_shaped_only: bool,
     bulk: Arc<BulkBook>,
     bulk_sessions: Mutex<HashMap<PeerRef, PeerSession>>,
+    /// The ids PERSON_ROWS fetches offer to peers' replication sessions.
+    offers: Arc<OfferBook>,
+    /// Person fetches under way or just done, by (target, identity).
+    person_fetches: Mutex<HashMap<([u8; 16], String), PersonMark>>,
     lane_tx: watch::Sender<u64>,
     /// Bumped when a peer newly says it carries replication on the bulk link.
     agreed_tx: watch::Sender<u64>,
@@ -1027,9 +1053,12 @@ impl Mesh {
             row_facts: wire.row_facts,
             row_book: Arc::new(RowBook::default()),
             bulk_repl: wire.bulk_repl,
+            person_pace_ms: wire.person_pace_ms,
             own_shaped_only: shaping.as_ref().is_some_and(|p| p.shaped_only),
             bulk: BulkBook::new(),
             bulk_sessions: Mutex::new(HashMap::new()),
+            offers: OfferBook::new(),
+            person_fetches: Mutex::new(HashMap::new()),
             lane_tx: watch::channel(0).0,
             agreed_tx: watch::channel(0).0,
             provisional: Mutex::new(HashMap::new()),
@@ -3859,6 +3888,9 @@ fn spawn_session(
         Scope::Peer(peer.clone()),
     );
     let sh2 = Arc::clone(sh);
+    // The identity session takes the ids a person fetch offers its peer. It
+    // is known as running from here, before its task first runs.
+    let offer_wake = (!bulk).then(|| sh.offers.session_up(&peer));
     // Counted from now, not from when the task first runs: a suspend that
     // lands between sees it.
     let counted = sh.life.gate.task(Task::Session);
@@ -3876,6 +3908,10 @@ fn spawn_session(
             dcfg.link_rate = Some(sh2.link_rate_tx(link).subscribe());
         }
         dcfg.row_book = Some(Arc::clone(&sh2.row_book));
+        dcfg.offers = offer_wake.map(|wake| OfferFeed {
+            book: Arc::clone(&sh2.offers),
+            wake,
+        });
         // The node's kick (one per resume) and the ladder's page cap.
         dcfg.pulse = Some(DriverPulse {
             kick: sh2.life.kick.subscribe(),
@@ -3928,6 +3964,9 @@ fn spawn_session(
             sh2.shutdown_tx.subscribe(),
         )
         .await;
+        if !bulk {
+            sh2.offers.session_down(&peer);
+        }
         if bulk {
             sh2.rec
                 .count(TOKEN_BULK_REPL_ENDED, Scope::Peer(peer.clone()));
@@ -4645,6 +4684,224 @@ impl MeshHandle {
         })
     }
 
+    /// The handler for PERSON_ROWS over this node's own store, counting into
+    /// this node's recorder. The host installs it with
+    /// `on_request(PERSON_ROWS_KIND, …)`.
+    #[must_use]
+    pub fn person_rows_handler(&self) -> Arc<dyn RequestHandler> {
+        let rec = Arc::clone(&self.sh.rec);
+        Arc::new(PersonRowsHandler::new(
+            Arc::clone(&self.sh.store),
+            Arc::new(move |t| rec.count(t, Scope::Node)),
+        ))
+    }
+
+    /// Fetch the rows held about `identity` from `target`, page by page, and
+    /// offer the statement ids this node does not hold to the target's
+    /// replication session. The rows arrive as ordinary replication does and
+    /// enter the store's door with the target as presenter; the host learns
+    /// they landed from `StoreChanged` and the store's person directory, not
+    /// from here.
+    ///
+    /// At most one fetch runs per (target, identity), and an identity that
+    /// completed is not fetched again from the same target for a minute
+    /// (`mesh_person_rows_reask_suppressed`): that answer reads as an empty,
+    /// complete fetch.
+    ///
+    /// # Errors
+    /// [`MeshError`] of the request, [`MeshError::Store`], or
+    /// [`MeshError::PersonRows`] for a refusal by name or an answer that is
+    /// not the answer's shape.
+    pub async fn fetch_person(
+        &self,
+        target: [u8; 16],
+        recipient_kid: &[u8; 32],
+        identity: &str,
+    ) -> Result<PersonFetch, MeshError> {
+        self.fetch_person_from(target, recipient_kid, identity, None)
+            .await
+    }
+
+    /// [`Self::fetch_person`] resuming at `resume`, a cursor an earlier fetch
+    /// returned when it stopped short.
+    ///
+    /// # Errors
+    /// As [`Self::fetch_person`].
+    pub async fn fetch_person_from(
+        &self,
+        target: [u8; 16],
+        recipient_kid: &[u8; 32],
+        identity: &str,
+        resume: Option<WireCursor>,
+    ) -> Result<PersonFetch, MeshError> {
+        let sh = &self.sh;
+        let key = (target, identity.to_owned());
+        {
+            let now = sh.clock.now_ms();
+            let mut m = sh
+                .person_fetches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let held = match m.get(&key) {
+                Some(PersonMark::InFlight) => true,
+                Some(PersonMark::DoneAt(t)) => now.saturating_sub(*t) < prow::PERSON_ROWS_REASK_MS,
+                None => false,
+            };
+            if held {
+                drop(m);
+                sh.rec.count(prow::TOKEN_REASK_SUPPRESSED, Scope::Node);
+                return Ok(PersonFetch::Fetched {
+                    pages: 0,
+                    offered: 0,
+                    already_held: 0,
+                    complete: true,
+                    resume: None,
+                });
+            }
+            if m.len() >= 1_024 {
+                m.retain(|_, v| match v {
+                    PersonMark::InFlight => true,
+                    PersonMark::DoneAt(t) => now.saturating_sub(*t) < prow::PERSON_ROWS_REASK_MS,
+                });
+            }
+            m.insert(key.clone(), PersonMark::InFlight);
+        }
+        let r = self
+            .person_fetch_inner(target, recipient_kid, identity, resume)
+            .await;
+        let done = matches!(&r, Ok(PersonFetch::Fetched { complete: true, .. }));
+        let mut m = sh
+            .person_fetches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if done {
+            m.insert(key, PersonMark::DoneAt(sh.clock.now_ms()));
+        } else {
+            m.remove(&key);
+        }
+        r
+    }
+
+    async fn person_fetch_inner(
+        &self,
+        target: [u8; 16],
+        recipient_kid: &[u8; 32],
+        identity: &str,
+        resume: Option<WireCursor>,
+    ) -> Result<PersonFetch, MeshError> {
+        use base64::Engine as _;
+        let sh = &self.sh;
+        let peer = PeerRef::new(&format!(
+            "urn:ietf:params:oauth:ckt:sha-256:{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(recipient_kid)
+        ));
+        let starts_at_the_front = resume.is_none();
+        let mut cursor = resume;
+        let (mut pages, mut offered, mut held, mut paced) = (0u32, 0u32, 0u32, 0u32);
+        loop {
+            if pages >= prow::PERSON_ROWS_MAX_PAGES {
+                sh.rec.count(prow::TOKEN_PAGE_CAP, Scope::Node);
+                return Ok(PersonFetch::Fetched {
+                    pages,
+                    offered,
+                    already_held: held,
+                    complete: false,
+                    resume: cursor,
+                });
+            }
+            let payload = prow::encode_request(identity, cursor.as_ref());
+            let (status, body) = self
+                .request(
+                    target,
+                    recipient_kid,
+                    PERSON_ROWS_KIND,
+                    payload,
+                    Duration::from_millis(DEFAULT_ASK_TIMEOUT_MS),
+                )
+                .await?;
+            match status {
+                Status::Ok => {}
+                Status::Busy => {
+                    paced += 1;
+                    if paced > prow::PERSON_ROWS_MAX_PACED {
+                        return Err(MeshError::Timeout);
+                    }
+                    sh.rec.count(prow::TOKEN_PACED, Scope::Node);
+                    tokio::time::sleep(Duration::from_millis(sh.person_pace_ms)).await;
+                    continue;
+                }
+                Status::Refused(token) => return Err(MeshError::PersonRows(token)),
+            }
+            let Some(answer) = prow::decode_answer(&body) else {
+                return Err(MeshError::PersonRows(
+                    "person_rows_answer_malformed".to_owned(),
+                ));
+            };
+            pages += 1;
+            // Decided from the answer alone: no session check, no want, no
+            // wait. A person who is self-only and one who does not exist end
+            // here the same way.
+            if starts_at_the_front
+                && pages == 1
+                && answer.entries.is_empty()
+                && answer.next.is_none()
+            {
+                sh.rec.count(prow::TOKEN_NOT_REACHABLE, Scope::Node);
+                return Ok(PersonFetch::NotReachableWithoutCode);
+            }
+            let mut fresh = Vec::new();
+            for (id, class) in &answer.entries {
+                if sh.store.has(id).await.map_err(MeshError::Store)? {
+                    held += 1;
+                } else {
+                    fresh.push((*id, *class));
+                }
+            }
+            if !fresh.is_empty() {
+                // A running session takes the ids now. A link that is keyed
+                // but not yet attributed keeps them for the session that
+                // starts. With neither, there is nobody to want them from.
+                if prow::offerable(
+                    sh.offers.has_session(&peer),
+                    self.keyed_link_to(&target).is_some(),
+                ) == prow::Offerable::Nowhere
+                {
+                    sh.rec.count(prow::TOKEN_NO_SESSION, Scope::Node);
+                    return Ok(PersonFetch::NoSession);
+                }
+                let kept = sh.offers.offer(&peer, &fresh, sh.clock.now_ms());
+                let kept32 = u32::try_from(kept).unwrap_or(u32::MAX);
+                offered = offered.saturating_add(kept32);
+                sh.rec
+                    .count_by(prow::TOKEN_OFFERED, Scope::Node, u64::from(kept32));
+            }
+            match answer.next {
+                None => {
+                    return Ok(PersonFetch::Fetched {
+                        pages,
+                        offered,
+                        already_held: held,
+                        complete: true,
+                        resume: None,
+                    })
+                }
+                Some(next) => {
+                    if Some(next) == cursor {
+                        sh.rec.count(prow::TOKEN_CURSOR_STUCK, Scope::Node);
+                        return Ok(PersonFetch::Fetched {
+                            pages,
+                            offered,
+                            already_held: held,
+                            complete: false,
+                            resume: Some(next),
+                        });
+                    }
+                    cursor = Some(next);
+                }
+            }
+        }
+    }
+
     /// Send a request to `target` and wait for its response.
     ///
     /// Dials the target when there is no link, and waits for the link to be
@@ -5354,3 +5611,6 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 mod wire_witness_anchor;
+
+#[cfg(test)]
+mod wire_witness_person;

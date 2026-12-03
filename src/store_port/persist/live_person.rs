@@ -1,0 +1,298 @@
+//! PERSON_ROWS against the REAL persist adapter: a serving store that holds a
+//! person's key record, owner bindings and a node's key record and route,
+//! asked through `StorePort::person_rows` and the handler by a stranger.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::too_many_lines
+)]
+
+use std::sync::Arc;
+
+use base64::Engine as _;
+use ciris_persist::ask::produce::{further_voice, owner_binding, BindingScope, Pen};
+use ciris_persist::federation::edition2::produce::signer_identity;
+use ciris_persist::federation::edition2::receipts::statement_id_of;
+
+use super::live_tests::{now_ms, real_node, real_node_as, RealNode};
+use crate::mesh::frame::Status;
+use crate::mesh::person_rows::{decode_answer, encode_request, PersonRowsHandler};
+use crate::store_port::{AnchorOutcome, MayReceive, PeerRef, PersonPage, StatementId, StorePort};
+
+/// A key that is nobody's: a stranger to every person here.
+fn stranger() -> PeerRef {
+    PeerRef::new(&format!(
+        "urn:ietf:params:oauth:ckt:sha-256:{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x99u8; 32])
+    ))
+}
+
+fn sid(bytes: &[u8]) -> StatementId {
+    StatementId(statement_id_of(bytes).expect("a statement id"))
+}
+
+fn ids(page: &PersonPage) -> Vec<StatementId> {
+    page.rows
+        .iter()
+        .flat_map(|r| r.statements.iter().copied())
+        .collect()
+}
+
+fn node_code_of(kid: [u8; 32], seed: u8) -> crate::store_port::ContactCode {
+    use ciris_verify_core::edition2::fedcode::{Endpoint, FedCodeE2};
+    let mut id = [0u8; 64];
+    id[..32].copy_from_slice(&[seed; 32]);
+    id[32..].copy_from_slice(&[seed.wrapping_add(1); 32]);
+    let code = FedCodeE2::node(
+        kid,
+        Endpoint {
+            transport_identity: id,
+            hints: vec![],
+        },
+    );
+    crate::store_port::ContactCode::new(code.encode().expect("a code").as_bytes())
+}
+
+/// The serving store S holds node C (its key record and route, through the
+/// dialled hello) and user U's key record and owner binding of C (through the
+/// owner rows). Returns S, U, C and the binding's two voices.
+async fn serving() -> (RealNode, RealNode, RealNode, Vec<u8>, Vec<u8>) {
+    use ciris_verify_core::edition2::fedcode::{EmbeddedNode, Endpoint, FedCodeE2};
+    let (s, u, c) = (
+        real_node(0xd0).await,
+        real_node_as(0xd1, "user").await,
+        real_node(0xd2).await,
+    );
+    let hello: Vec<(crate::store_port::RowId, Arc<[u8]>)> = vec![
+        (crate::store_port::RowId([1; 32]), Arc::from(&c.record[..])),
+        (crate::store_port::RowId([2; 32]), Arc::from(&c.route[..])),
+    ];
+    let got = s
+        .store
+        .admit_dialled_hello(&node_code_of(c.kid, 0xd2), &hello)
+        .await
+        .unwrap();
+    assert!(matches!(got, AnchorOutcome::Anchored { .. }), "{got:?}");
+    let (kid_u, iss_u) = signer_identity(&u.signer).await.expect("identity");
+    let (kid_c, iss_c) = signer_identity(&c.signer).await.expect("identity");
+    let (pen_u, pen_c) = (
+        Pen {
+            kid: kid_u,
+            iss: iss_u,
+        },
+        Pen {
+            kid: kid_c,
+            iss: iss_c,
+        },
+    );
+    let draft = owner_binding(
+        &pen_u,
+        &c.key,
+        &["infra:serve".to_owned()],
+        &BindingScope::Federation,
+        now_ms(),
+    )
+    .expect("a binding");
+    let by_owner = u
+        .store
+        .engine
+        .sign_draft(&draft)
+        .await
+        .expect("owner voice");
+    let by_node = c
+        .store
+        .engine
+        .sign_draft(&further_voice(&by_owner, &pen_c).expect("node voice draft"))
+        .await
+        .expect("node voice");
+    let code = FedCodeE2::user(
+        u.kid,
+        vec![EmbeddedNode {
+            kid: c.kid,
+            endpoint: Endpoint {
+                transport_identity: [0xd2; 64],
+                hints: vec![],
+            },
+        }],
+    );
+    let code = crate::store_port::ContactCode::new(code.encode().unwrap().as_bytes());
+    let out = s
+        .store
+        .admit_contact_owner(
+            &code,
+            &u.record,
+            &[Arc::from(&by_owner[..]), Arc::from(&by_node[..])],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out,
+        crate::store_port::OwnerOutcome::Admitted { resolved: true }
+    );
+    (s, u, c, by_owner, by_node)
+}
+
+/// Would catch a person fetch that leaves the contact request nothing to send
+/// to: a user code's one fetch, for the owner's identity, brings the owner's
+/// key record, the owner bindings, and each node's key record and route.
+#[tokio::test]
+async fn persist_adapter_a_user_code_fetch_brings_the_owner_key_record_bindings_and_each_node_key_and_route(
+) {
+    let (s, u, c, by_owner, by_node) = serving().await;
+    let page = s
+        .store
+        .person_rows(&u.key, &stranger(), 192, None)
+        .await
+        .unwrap();
+    let got = ids(&page);
+    for (what, bytes) in [
+        ("the owner's key record", &u.record),
+        ("the owner's binding voice", &by_owner),
+        ("the node's binding voice", &by_node),
+        ("the node's key record", &c.record),
+        ("the node's route", &c.route),
+    ] {
+        assert!(got.contains(&sid(bytes)), "{what} is listed: {page:?}");
+    }
+    // Ascending by row id, and a row's statements ascend.
+    assert!(page.rows.windows(2).all(|w| w[0].row < w[1].row));
+    for r in &page.rows {
+        assert!(r.statements.windows(2).all(|w| w[0] < w[1]));
+    }
+    // Through the handler, the answer is the ids and classes of the same page.
+    let h = PersonRowsHandler::new(s.store.clone(), Arc::new(|_| {}));
+    let (st, body) = h.serve(&stranger(), &encode_request(&u.key, None)).await;
+    assert_eq!(st, Status::Ok);
+    let answer = decode_answer(&body).unwrap();
+    assert!(answer.entries.len() >= 5, "{answer:?}");
+}
+
+/// Would catch a node code that needs more than its node's rows: one fetch for
+/// the node key brings the node's key record (and its route).
+#[tokio::test]
+async fn persist_adapter_a_node_code_fetch_brings_the_node_key_record() {
+    let (s, _u, c, _, _) = serving().await;
+    let page = s
+        .store
+        .person_rows(&c.key, &stranger(), 192, None)
+        .await
+        .unwrap();
+    let got = ids(&page);
+    assert!(got.contains(&sid(&c.record)), "{page:?}");
+    assert!(got.contains(&sid(&c.route)), "{page:?}");
+}
+
+/// Would catch a stranger being listed an id the want path would refuse it:
+/// every id of its page is `may_receive` Yes for it, and rows the person holds
+/// at `self` are listed to the person's own key and not to a stranger.
+#[tokio::test]
+async fn persist_adapter_a_stranger_is_sent_only_ids_the_want_path_would_let_it_have() {
+    let (s, u, c, _, _) = serving().await;
+    // A binding U states at `self`: for U alone.
+    let (kid_u, iss_u) = signer_identity(&u.signer).await.expect("identity");
+    let pen_u = Pen {
+        kid: kid_u,
+        iss: iss_u,
+    };
+    let draft = owner_binding(
+        &pen_u,
+        &c.key,
+        &["infra:serve".to_owned()],
+        &BindingScope::SelfScope,
+        now_ms() + 1,
+    )
+    .expect("a self binding");
+    let own_only = u.store.engine.sign_draft(&draft).await.expect("signed");
+    let put = s.store.put(Arc::from(&own_only[..]), None).await.unwrap();
+    println!("store_port_live_person self binding put -> {put:?}");
+    let stranger_page = s
+        .store
+        .person_rows(&u.key, &stranger(), 192, None)
+        .await
+        .unwrap();
+    for id in ids(&stranger_page) {
+        let ans = s.store.may_receive(&stranger(), &id).await.unwrap();
+        assert!(
+            matches!(ans, MayReceive::Yes),
+            "listed {id:?} but the want path says {ans:?}"
+        );
+    }
+    assert!(
+        !ids(&stranger_page).contains(&sid(&own_only)),
+        "a self-placed row is not listed to a stranger"
+    );
+    let own_page = s
+        .store
+        .person_rows(&u.key, &PeerRef::new(&u.key), 192, None)
+        .await
+        .unwrap();
+    assert!(
+        ids(&own_page).contains(&sid(&own_only)),
+        "the person's own key is listed its self-placed row: {own_page:?}"
+    );
+    assert!(ids(&own_page).len() > ids(&stranger_page).len());
+}
+
+/// Would catch the answer, or its cost, telling a self-only person from an
+/// identity that was never held (Eric's ruling, pinned against the release):
+/// the same outcome, byte-identical answers, the same token counts, and equal
+/// `PersonWork` from persist for both.
+#[tokio::test]
+async fn node_a_self_only_person_and_a_nonexistent_identity_cannot_be_told_apart() {
+    let (s, u, c, _, _) = serving().await;
+    // P holds one row, at `self`: a binding P states of a node, for P alone.
+    let p = real_node_as(0xd3, "user").await;
+    let (kid_p, iss_p) = signer_identity(&p.signer).await.expect("identity");
+    let pen_p = Pen {
+        kid: kid_p,
+        iss: iss_p,
+    };
+    let draft = owner_binding(
+        &pen_p,
+        &c.key,
+        &["infra:serve".to_owned()],
+        &BindingScope::SelfScope,
+        now_ms(),
+    )
+    .expect("a binding");
+    let signed = p.store.engine.sign_draft(&draft).await.expect("signed");
+    s.store.put(Arc::from(&signed[..]), None).await.unwrap();
+    // An identity nobody ever held.
+    let nobody = real_node_as(0xd4, "user").await;
+    let _ = &u;
+    let counts =
+        |sink: Arc<std::sync::Mutex<Vec<&'static str>>>| -> crate::mesh::person_rows::CountFn {
+            Arc::new(move |t| sink.lock().unwrap().push(t))
+        };
+    let (log_a, log_b) = (
+        Arc::new(std::sync::Mutex::new(Vec::new())),
+        Arc::new(std::sync::Mutex::new(Vec::new())),
+    );
+    let (ha, hb) = (
+        PersonRowsHandler::new(s.store.clone(), counts(log_a.clone())),
+        PersonRowsHandler::new(s.store.clone(), counts(log_b.clone())),
+    );
+    let page_self = s
+        .store
+        .person_rows(&p.key, &stranger(), 192, None)
+        .await
+        .unwrap();
+    let page_none = s
+        .store
+        .person_rows(&nobody.key, &stranger(), 192, None)
+        .await
+        .unwrap();
+    assert!(page_self.rows.is_empty() && page_none.rows.is_empty());
+    assert_eq!(
+        page_self.work, page_none.work,
+        "equal PersonWork: persist does constant work for a stranger"
+    );
+    let ra = ha.serve(&stranger(), &encode_request(&p.key, None)).await;
+    let rb = hb
+        .serve(&stranger(), &encode_request(&nobody.key, None))
+        .await;
+    assert_eq!(ra, rb, "byte-identical answers");
+    assert_eq!(*log_a.lock().unwrap(), *log_b.lock().unwrap());
+}

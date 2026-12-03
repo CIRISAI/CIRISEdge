@@ -22,9 +22,9 @@ use super::{
     AccordItem, AccordSet, AdoptItem, AdoptOutcome, AnchorOutcome, Audience, BlobId, BlobWriter,
     BootstrapHints, ChunkEntry, ContactCode, Cursor, DialHints, FeedItem, Holders, MayReceive,
     MayServe, MayShow, NodeAtAnswer, NodeRoute, NodeStanding, ObjectId, OnionRelayFacts,
-    OwnerOutcome, Page, PeerRef, PlanStep, PortError, Published, PutOutcome, ReadAnswer,
-    RefusalName, RoomMember, RouteAnswer, RowId, Statement, StatementId, StorePort, WaitKind,
-    WriteOutcome,
+    OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut, PersonWork, PlanStep, PortError,
+    Published, PutOutcome, ReadAnswer, RefusalName, RoomMember, RouteAnswer, RowId, Statement,
+    StatementId, StorePort, WaitKind, WriteOutcome,
 };
 
 /// How [`MemStore`] derives ids from bytes. The statement id is always the
@@ -154,6 +154,33 @@ pub struct MemStore {
     class_feed_off: std::sync::atomic::AtomicBool,
     rule: IdRule,
     inner: Mutex<Inner>,
+    person: Mutex<PersonScript>,
+}
+
+/// What a test programs for `person_rows`: the rows an identity has for a
+/// stranger, the identities whose rows no stranger may receive (they answer
+/// as an unknown identity does, at the same cost), and what was asked.
+#[derive(Default)]
+struct PersonScript {
+    rows: HashMap<String, Vec<PersonRowOut>>,
+    hidden: std::collections::HashSet<String>,
+    asked: Vec<PersonAsk>,
+    unavailable: bool,
+}
+
+/// One `person_rows` call a [`MemStore`] answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonAsk {
+    /// The identity asked about.
+    pub identity: String,
+    /// The peer it was asked for.
+    pub peer: PeerRef,
+    /// The statement-id limit.
+    pub limit: u32,
+    /// The row cursor.
+    pub cursor: Option<RowId>,
+    /// The work the answer reported.
+    pub work: PersonWork,
 }
 
 fn sha(bytes: &[u8]) -> [u8; 32] {
@@ -405,6 +432,7 @@ impl MemStore {
             many_calls: std::sync::atomic::AtomicU64::new(0),
             class_feed_off: std::sync::atomic::AtomicBool::new(false),
             rule,
+            person: Mutex::new(PersonScript::default()),
             inner: Mutex::new(Inner {
                 clock: 0,
                 rows: HashMap::new(),
@@ -445,6 +473,42 @@ impl MemStore {
                 anchor: AnchorScript::default(),
             }),
         }
+    }
+
+    /// Program the rows `person_rows` answers for `identity`.
+    pub fn set_person_rows(&self, identity: &str, rows: Vec<PersonRowOut>) {
+        self.person
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rows
+            .insert(identity.to_owned(), rows);
+    }
+
+    /// `identity` has rows no stranger may receive: `person_rows` answers an
+    /// empty page for it, with the work it does for an unknown identity.
+    pub fn hide_person(&self, identity: &str) {
+        self.person
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hidden
+            .insert(identity.to_owned());
+    }
+
+    /// Make `person_rows` answer `Unavailable` (or answer again).
+    pub fn person_rows_unavailable(&self, on: bool) {
+        self.person
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unavailable = on;
+    }
+
+    /// Every `person_rows` call answered so far.
+    pub fn person_asked(&self) -> Vec<PersonAsk> {
+        self.person
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .asked
+            .clone()
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -869,6 +933,67 @@ impl StorePort for MemStore {
         let items: Vec<FeedItem> = it.by_ref().take(limit).collect();
         let more = it.next().is_some();
         Ok(Page { items, more })
+    }
+
+    async fn person_rows(
+        &self,
+        identity: &str,
+        peer: &PeerRef,
+        limit: u32,
+        cursor: Option<&RowId>,
+    ) -> Result<PersonPage, PortError> {
+        let mut g = self
+            .person
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.unavailable {
+            return Err(PortError::Unavailable("person_rows".to_owned()));
+        }
+        // Paged as the engine pages: `limit` counts statement ids, a page is
+        // cut on a row boundary, a lone row over the limit comes back alone,
+        // and `next` is the last row of a full page.
+        let mut all = if g.hidden.contains(identity) {
+            Vec::new()
+        } else {
+            g.rows.get(identity).cloned().unwrap_or_default()
+        };
+        all.sort_by_key(|r| r.row);
+        let limit = limit as usize;
+        let mut out: Vec<PersonRowOut> = Vec::new();
+        let mut total = 0usize;
+        let mut cut = false;
+        for r in all
+            .into_iter()
+            .filter(|r| cursor.is_none_or(|c| r.row > *c))
+        {
+            if !out.is_empty() && total + r.statements.len() > limit {
+                cut = true;
+                break;
+            }
+            total += r.statements.len();
+            out.push(r);
+            if total >= limit {
+                cut = true;
+                break;
+            }
+        }
+        let next = if cut { out.last().map(|r| r.row) } else { None };
+        let work = PersonWork {
+            store_reads: 1 + u32::try_from(out.len()).unwrap_or(u32::MAX),
+            candidates: u32::try_from(out.len()).unwrap_or(u32::MAX),
+        };
+        g.asked.push(PersonAsk {
+            identity: identity.to_owned(),
+            peer: peer.clone(),
+            limit: u32::try_from(limit).unwrap_or(u32::MAX),
+            cursor: cursor.copied(),
+            work,
+        });
+        Ok(PersonPage {
+            rows: out,
+            next,
+            work,
+        })
     }
 
     async fn held_reason(&self, row: &RowId) -> Result<Option<WaitKind>, PortError> {
