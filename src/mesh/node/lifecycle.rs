@@ -23,6 +23,23 @@
 //! did not, the same cancel happened and nothing runs, but the answer is
 //! `false`. The deadline is never widened.
 //!
+//! # What may wake a suspended node: nothing it owns
+//!
+//! Every periodic loop parks on the `quiet` signal with no timer
+//! (`pressure::tick_unless_quiet` / `sleep_unless_quiet`), by owner:
+//! the dial ticker, room tick, call retry and media keeper (`node.rs`), the
+//! pace loop, onion fetch and tick, shaper, mail live tick (`node.rs`), the
+//! `PacerTask`, `BlobWireTask` and `DirectWireTask` timers, and the link
+//! loop's admission tick (`peer.rs`). Per-link and per-session tickers
+//! (`peer.rs` link ticker, `driver.rs` session ticker) end with their link and
+//! session, which suspend waits for. The bulk agreement retry parks too. The
+//! reaper timer of `RnsLink` parks on `paused`. The set of timers a suspended
+//! node owns is therefore empty (witness:
+//! `a_suspended_node_owns_no_wake_ups`, which compares the runtime's parks to a
+//! no-node baseline, second by second, for an hour). The only thing that can
+//! run is an inbound event, and the one that can arrive, a link coming up, is
+//! closed and counted `mesh_node_link_closed_suspended`.
+//!
 //! # `resume()`
 //!
 //! Reopens the transport, opens the gate, turns `quiet` off, tells the dial
