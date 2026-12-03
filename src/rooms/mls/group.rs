@@ -1296,8 +1296,6 @@ struct RoomGroupInner {
     /// deliberately NOT persisted: a held commit is a transient wire artifact,
     /// and after a restart the recovery path is re-delivery.
     held_commits: Vec<HeldCommit>,
-    /// This node's CIRIS `key_id`.
-    own_key_id: String,
     /// The runtime's reading of which Commits stand ([`Standing`]); `None`
     /// until the host sets one ([`RoomGroup::set_standing`]), and a group
     /// without one is not gated on it.
@@ -2040,7 +2038,6 @@ impl RoomGroup {
             store,
             retained_epochs: retained_epochs.max(1),
             held_commits: Vec::new(),
-            own_key_id: own_key_id.clone(),
             standing: None,
             #[cfg(test)]
             auto_place: true,
@@ -2201,13 +2198,11 @@ impl RoomGroup {
             .members()
             .map(|m| (names.of(&m.credential), joined_at))
             .collect();
-        let own_key_id = names.of(&credential_for(&key_material.presentation));
         let mut inner = RoomGroupInner {
             slot: slot.clone(),
             gref: gref.clone(),
             door,
             names,
-            own_key_id,
             provider: key_material.provider,
             signer: key_material.signer,
             group,
@@ -2390,9 +2385,8 @@ async fn load_inner(
         .ok_or_else(|| RoomGroupError::SignerMissing(room_id.to_string()))?
         .credential()
         .clone();
-    let own_key_id = door
-        .verified(own_credential.serialized_content())
-        .map(|(row, _)| row.iss)
+    door.verified(own_credential.serialized_content())
+        .map(|_| ())
         .map_err(|e| match e {
             DoorRead::Refused(r) => RoomGroupError::LeafRefused(r),
             DoorRead::Waiting => RoomGroupError::LeafWaiting,
@@ -2436,7 +2430,6 @@ async fn load_inner(
         standing: None,
         #[cfg(test)]
         auto_place: true,
-        own_key_id,
         ledger,
         member_joins,
     }))
@@ -2749,11 +2742,11 @@ impl RoomGroup {
         inner.apply_one(row, prev, commit)?;
         // Drain what extends the new head, in `prev` order.
         loop {
-            let head = inner.head_row();
+            let tip = inner.head_row();
             let Some(at) = inner
                 .held_commits
                 .iter()
-                .position(|h| h.prev.is_some() && h.prev == head)
+                .position(|h| h.prev.is_some() && h.prev == tip)
             else {
                 break;
             };
@@ -2996,16 +2989,15 @@ impl RoomGroupInner {
     fn fork_point(&self, prev: Option<RowId>) -> Option<u64> {
         let applied = &self.ledger.applied;
         let head = applied.len().checked_sub(1)?;
-        match prev {
-            Some(p) => applied
+        if let Some(p) = prev {
+            applied
                 .iter()
                 .position(|a| a.row == Some(p))
                 .filter(|i| *i < head)
-                .map(|i| applied[i].epoch),
-            None => {
-                let first = applied.first()?;
-                (first.prev.is_none() && !first.joined).then(|| first.epoch.saturating_sub(1))
-            }
+                .map(|i| applied[i].epoch)
+        } else {
+            let first = applied.first()?;
+            (first.prev.is_none() && !first.joined).then(|| first.epoch.saturating_sub(1))
         }
     }
 
@@ -3118,8 +3110,8 @@ impl RoomGroupInner {
 
         let mut ok = self.apply_one(fork.row, fork.prev, &fork.bytes).is_ok();
         while ok {
-            let head = self.head_row();
-            let Some(at) = held.iter().position(|h| h.prev.is_some() && h.prev == head) else {
+            let tip = self.head_row();
+            let Some(at) = held.iter().position(|h| h.prev.is_some() && h.prev == tip) else {
                 break;
             };
             let next = held.remove(at);
@@ -3327,23 +3319,6 @@ fn door_check_staged(
         )?,
     };
     Ok(())
-}
-
-/// Read the epoch a serialized commit is framed in, and refuse
-/// non-commit content — WITHOUT touching group state. Both fields sit
-/// in the clear in the MLS frame header (public *and* private
-/// messages), which is what makes ordering classification possible
-/// before any apply is attempted.
-fn peek_commit_epoch(commit: &[u8]) -> Result<u64, RoomGroupError> {
-    let msg_in = MlsMessageIn::tls_deserialize(&mut &*commit)
-        .map_err(|e| RoomGroupError::WireDecodeFailed(format!("commit decode: {e:?}")))?;
-    let proto: ProtocolMessage = msg_in
-        .try_into_protocol_message()
-        .map_err(|e| RoomGroupError::WireDecodeFailed(format!("not a protocol message: {e:?}")))?;
-    if proto.content_type() != ContentType::Commit {
-        return Err(RoomGroupError::NotACommit);
-    }
-    Ok(proto.epoch().as_u64())
 }
 
 /// Overwrite an openmls in-memory storage map wholesale.
@@ -4001,9 +3976,9 @@ mod tests {
         );
 
         // The joiner's genesis persists its map too.
-        let (_a, material, welcome) = founder_and_welcome("c-gen-join", "node-b").await;
+        let (founder, material, welcome) = founder_and_welcome("c-gen-join", "node-b").await;
         let kv = Arc::new(MemoryRoomStateStore::new());
-        let _b = t_join(
+        let joiner = t_join(
             RoomState::new(kv.clone()),
             "c-gen-join",
             material,
@@ -4012,7 +3987,7 @@ mod tests {
         )
         .await
         .unwrap();
-        joined_like(&_b, &_a).await;
+        joined_like(&joiner, &founder).await;
         let b = t_load(RoomState::new(kv.clone()), "c-gen-join", 16)
             .await
             .unwrap()
@@ -5243,7 +5218,7 @@ mod tests {
         }
         for c in &future {
             assert!(matches!(
-                apply(&b, &c).await.unwrap(),
+                apply(&b, c).await.unwrap(),
                 CommitApplyOutcome::Deferred { .. }
             ));
         }

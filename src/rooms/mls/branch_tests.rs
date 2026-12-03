@@ -309,20 +309,20 @@ async fn a_standing_member_removes_a_stale_leaf_and_readds_it_from_an_unspent_ke
 async fn an_external_commit_is_refused() {
     use openmls::prelude::{MlsGroup, MlsMessageIn};
     let w = three("br-external", 16).await;
-    let (gi, _) = {
+    let gi = {
         let inner = w.a.inner.lock().await;
         let gi = inner
             .group
             .export_group_info(inner.provider.crypto(), &inner.signer, true)
             .unwrap();
-        (serialize_mls_message(&gi).unwrap(), ())
+        serialize_mls_message(&gi).unwrap()
     };
-    let gi = match MlsMessageIn::tls_deserialize(&mut gi.as_slice())
-        .unwrap()
-        .extract()
-    {
-        openmls::prelude::MlsMessageBodyIn::GroupInfo(gi) => gi,
-        _ => panic!("not a GroupInfo"),
+    let openmls::prelude::MlsMessageBodyIn::GroupInfo(gi) =
+        MlsMessageIn::tls_deserialize(&mut gi.as_slice())
+            .unwrap()
+            .extract()
+    else {
+        panic!("not a GroupInfo")
     };
     let provider = LibcruxProvider::default();
     let (signer, p) = leaf("node-x");
