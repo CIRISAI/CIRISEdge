@@ -1270,10 +1270,18 @@ impl BlobWireTask {
         // The first scan: rows the store says are owed.
         self.start_owed_scan();
         loop {
-            let sleep = match self.pull.poll_timeout() {
-                Some(at) => Duration::from_millis(at.saturating_sub(self.clock.now_ms())),
-                None => Duration::from_hours(1),
-            };
+            let due = self
+                .pending_since
+                .values()
+                .map(|t| t.saturating_add(RECEIPT_PENDING_DEADLINE_MS))
+                .min();
+            let sleep = match (self.pull.poll_timeout(), due) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+            .map_or(Duration::from_hours(1), |at| {
+                Duration::from_millis(at.saturating_sub(self.clock.now_ms()))
+            });
             tokio::select! {
                 r = self.shutdown.changed() => {
                     if r.is_err() || *self.shutdown.borrow() {
@@ -1297,6 +1305,7 @@ impl BlobWireTask {
                 () = tokio::time::sleep(sleep) => {
                     let outs = self.pull_in(PullIn::Tick);
                     self.run_pull(outs);
+                    self.expire_pending();
                 }
             }
             while let Some(i) = self.local.pop_front() {
@@ -1951,6 +1960,25 @@ impl BlobWireTask {
         self.pending_since.remove(&(to.clone(), row));
         self.count(RECEIPT_EXPIRED);
         false
+    }
+
+    /// The deadline of every pending transfer that has run out: each ends by
+    /// the gate's word. Armed by the run loop's timer, so a quiet node whose
+    /// receipt never arrives still ends.
+    fn expire_pending(&mut self) {
+        let now = self.clock.now_ms();
+        let late: Vec<(PeerRef, RowId)> = self
+            .pending_since
+            .iter()
+            .filter(|(_, t)| now.saturating_sub(**t) >= RECEIPT_PENDING_DEADLINE_MS)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for (to, row) in late {
+            self.pending_since.remove(&(to.clone(), row));
+            self.count(RECEIPT_EXPIRED);
+            self.gated.remove(&(to, row));
+            self.end_pull_by_name(row, "sender_no_receipt");
+        }
     }
 
     /// The store's mark moved: every held-back want is asked about again.

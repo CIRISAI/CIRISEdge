@@ -1110,8 +1110,8 @@ async fn a_pull_from_a_sender_without_a_receipt_is_pending_then_expires_by_name(
     assert_eq!(w.b.count(RECEIPT_PENDING), 1);
     assert!(w.b.store.held_blobs().is_empty(), "nothing is held");
     assert!(w.a.egress.sent().is_empty(), "no byte moved");
+    // No store activity at all: the deadline's own timer ends it.
     pass(RECEIPT_PENDING_DEADLINE_MS + 1_000).await;
-    w.b.wire.store_changed();
     let end = within(60, pull.done()).await.expect("ended");
     assert_eq!(end, PullEnd::Refused(RefusalName::new("sender_no_receipt")));
     assert_eq!(w.b.count(RECEIPT_EXPIRED), 1);
@@ -1605,4 +1605,31 @@ async fn a_puller_resumes_from_its_missing_chunks_after_a_link_drop() {
     assert_eq!(w.b.count(CHUNK_HELD), 2, "only the missing chunks came");
     assert_eq!(w.b.count(CHUNK_MANIFEST_HELD), 0, "the manifest stayed");
     assert_eq!(w.b.store.held_blobs().len(), 4);
+}
+
+/// The bytes arrive and the adopt gate says pending: they are dropped (nothing
+/// held), the chunk is wanted again, and the holder is not struck.
+#[tokio::test(start_paused = true)]
+async fn bytes_that_arrive_while_the_receipt_is_pending_are_dropped_and_the_holder_not_struck() {
+    let w = gated_world();
+    let chunks = data(1, BIG);
+    let ids = seed(&w, row(1), &chunks);
+    b_holds_a_receipt(&w, &ids[0]).await;
+    w.a.store
+        .set_offer_script(ids[0], Some(vec![BlobVerdict::Go]));
+    // The want gate goes; the second ask (at adopt) says pending once.
+    w.b.store.set_receive_script(
+        ids[0],
+        Some(vec![
+            BlobVerdict::Go,
+            BlobVerdict::Refuse(RefusalName::new("sender_no_receipt")),
+            BlobVerdict::Go,
+        ]),
+    );
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    let end = within(300, pull.done()).await.expect("ended");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert_eq!(w.b.store.held_blobs(), ids, "held once, after the receipt");
+    assert!(w.b.count(REFUSED_SENDER_NO_RECEIPT) >= 1);
+    assert_eq!(w.b.count(crate::blob::pull::PULL_STORE_MISMATCH), 0);
 }
