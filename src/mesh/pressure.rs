@@ -4,9 +4,9 @@
 //! - [`ShedPlan`]: for a [`ServiceTier`], the levers the 47 node pulls. A pure
 //!   function of the tier and the configured feed page; the node applies the
 //!   plan and counts what each lever holds.
-//! - [`GuardedLayer`]: the link layer behind the suspend gate. Every dial,
+//! - `GuardedLayer`: the link layer behind the suspend gate. Every dial,
 //!   send, announce and direct-link proposal the node makes goes through
-//!   [`Lifecycle::guard`], so a suspend refuses new ones and cancels the ones
+//!   `Lifecycle::guard`, so a suspend refuses new ones and cancels the ones
 //!   in flight, and `suspend` can count them.
 //!
 //! # What each tier sheds (`set_load_pressure`)

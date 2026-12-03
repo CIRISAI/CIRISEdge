@@ -152,6 +152,11 @@ struct AnchorScript {
 pub struct MemStore {
     many_calls: std::sync::atomic::AtomicU64,
     class_feed_off: std::sync::atomic::AtomicBool,
+    /// While set, `may_receive_blob` computes its answer at once but hands it
+    /// back only when [`Self::release_receive_answers`] is called: the answer
+    /// of a slow store, computed before what happens next.
+    receive_hold: std::sync::atomic::AtomicBool,
+    receive_release: tokio::sync::Notify,
     rule: IdRule,
     inner: Mutex<Inner>,
     person: Mutex<PersonScript>,
@@ -426,11 +431,26 @@ impl Inner {
 }
 
 impl MemStore {
+    /// Hold the receive gate's answers back (see `receive_hold`).
+    pub fn hold_receive_answers(&self) {
+        self.receive_hold
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Hand back every receive-gate answer held, and stop holding.
+    pub fn release_receive_answers(&self) {
+        self.receive_hold
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.receive_release.notify_waiters();
+    }
+
     /// An empty store that derives ids by `rule`, its clock at 0.
     pub fn new(rule: IdRule) -> Self {
         Self {
             many_calls: std::sync::atomic::AtomicU64::new(0),
             class_feed_off: std::sync::atomic::AtomicBool::new(false),
+            receive_hold: std::sync::atomic::AtomicBool::new(false),
+            receive_release: tokio::sync::Notify::new(),
             rule,
             person: Mutex::new(PersonScript::default()),
             inner: Mutex::new(Inner {
@@ -1409,7 +1429,19 @@ impl StorePort for MemStore {
         id: &BlobId,
         link: &crate::store_port::BlobLink,
     ) -> Result<crate::store_port::BlobVerdict, PortError> {
-        self.b_may_receive(from, id, link)
+        let answer = self.b_may_receive(from, id, link);
+        while self.receive_hold.load(std::sync::atomic::Ordering::SeqCst) {
+            let released = self.receive_release.notified();
+            tokio::pin!(released);
+            // Registered before the flag is read again: a release between
+            // the two is not missed.
+            released.as_mut().enable();
+            if !self.receive_hold.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            released.await;
+        }
+        answer
     }
 
     async fn own_blob_receipt(

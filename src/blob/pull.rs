@@ -252,6 +252,15 @@ pub enum PullIn<'a> {
     StoreChanged,
     /// Time passed.
     Tick,
+    /// A want to `peer` for `row` is held back at the receive gate: it is
+    /// not silence. The want's clocks restart, so a holder is not retired for
+    /// a want it was never sent.
+    Touch {
+        /// The holder the want is for.
+        peer: PeerRef,
+        /// The row.
+        row: RowId,
+    },
     /// The host cancelled the pull.
     Cancel {
         /// The row.
@@ -656,6 +665,7 @@ impl PullBook {
             }
             PullIn::StoreChanged => self.store_changed(out),
             PullIn::Tick => self.timers(out),
+            PullIn::Touch { peer, row } => self.touch(&peer, &row),
             PullIn::Cancel { row } => self.cancel(&row, out),
         }
         self.settle(out);
@@ -1369,7 +1379,12 @@ impl PullBook {
         let Some(t) = self.release_tag(from, tag) else {
             return;
         };
-        let ok = sha(&t.buf) == t.id;
+        // A manifest is asked for by an address the store gave (a chunked
+        // file's stream), not by a digest of its bytes: the store checks it
+        // (canonical, bound to its head, the head signed) before it keeps it,
+        // and a manifest that fails is a `Mismatch`/`Refused` at adopt.
+        let fetching_manifest = self.pulls.get(row).is_some_and(|p| p.manifest);
+        let ok = fetching_manifest || sha(&t.buf) == t.id;
         if !ok {
             out.push(PullOut::Count(PULL_HASH_MISMATCH));
             let limit = self.cfg.dishonest_strike_limit;
@@ -1485,7 +1500,17 @@ impl PullBook {
                     c.stage = Stage::Open;
                 }
                 AdoptOutcome::Refused { name, retryable } => {
-                    if retryable {
+                    if retryable
+                        && matches!(&*name.0, "sender_no_receipt" | "sender_receipt_pending")
+                    {
+                        // The sender's receipt is not held: these bytes are
+                        // not ours to keep. Dropped; the chunk is wanted again
+                        // through the receive gate, which holds it.
+                        out.push(PullOut::Count(PULL_ADOPT_RETRY));
+                        c.bytes = None;
+                        c.from = None;
+                        c.stage = Stage::Open;
+                    } else if retryable {
                         out.push(PullOut::Count(PULL_ADOPT_RETRY));
                         c.attempts = c.attempts.saturating_add(1);
                         let wait =
@@ -1911,24 +1936,31 @@ impl PullBook {
             }
             return;
         }
-        let Some(h) = p.head else {
-            return;
-        };
-        let listed = p.next_plan_seq >= h.chunks;
-        if !p.manifest && listed && p.chunks.is_empty() && !p.awaiting_chunks && p.awaiting_has == 0
-        {
-            if let Some(kind) = p.completion_wait.clone() {
-                self.park(
-                    row,
-                    ParkCause::Waiting(kind),
-                    ParkAsk::Completion,
-                    None,
-                    out,
-                );
+        // With no plan yet the pull is fetching a manifest: its holders are
+        // asked, and missed, as a chunk's are.
+        if let Some(h) = p.head {
+            let listed = p.next_plan_seq >= h.chunks;
+            if !p.manifest
+                && listed
+                && p.chunks.is_empty()
+                && !p.awaiting_chunks
+                && p.awaiting_has == 0
+            {
+                if let Some(kind) = p.completion_wait.clone() {
+                    self.park(
+                        row,
+                        ParkCause::Waiting(kind),
+                        ParkAsk::Completion,
+                        None,
+                        out,
+                    );
+                    return;
+                }
+                Self::event(*row, PullEvent::Complete { root: h.root }, out);
+                self.remove_pull(row, false, out);
                 return;
             }
-            Self::event(*row, PullEvent::Complete { root: h.root }, out);
-            self.remove_pull(row, false, out);
+        } else if !p.manifest {
             return;
         }
         // Chunks remain and no holder can be asked for any of them: a wait,
@@ -1969,6 +2001,16 @@ impl PullBook {
         // ask whatever is still missing, and the parking question always.
         let need_plan = p.head.is_none() || k.ask != ParkAsk::Holders;
         let need_holders = p.holders.is_empty() || k.ask == ParkAsk::Holders;
+        // A pull parked because every holder missed asks again with the
+        // misses forgiven: the answers that follow (the plan, the holder
+        // list) can land in either order, and a wait that the holder meant
+        // ("come back when my receipt is signed") is not a refusal to keep.
+        if k.cause == ParkCause::NoHolder {
+            for h in p.holders.values_mut() {
+                h.soft = false;
+                h.missed.clear();
+            }
+        }
         if need_plan && !p.awaiting_plan {
             p.awaiting_plan = true;
             out.push(PullOut::AskPlan(*row));
@@ -1993,6 +2035,26 @@ impl PullBook {
             self.reask(&row, out);
             if let Some(PState::Parked(k)) = self.pulls.get_mut(&row).map(|p| &mut p.state) {
                 k.retry_at = now + k.backoff;
+            }
+        }
+    }
+
+    fn touch(&mut self, peer: &PeerRef, row: &RowId) {
+        let now = self.now;
+        for ((p, _), t) in &mut self.tags {
+            if p == peer && t.row == *row {
+                t.sent_ms = now;
+                t.last_ms = now;
+                t.rewanted = false;
+            }
+        }
+        if let Some(h) = self
+            .pulls
+            .get_mut(row)
+            .and_then(|p| p.holders.get_mut(peer))
+        {
+            if h.pending_since.is_some() {
+                h.pending_since = Some(now);
             }
         }
     }
