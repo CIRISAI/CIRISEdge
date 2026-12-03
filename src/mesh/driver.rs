@@ -46,6 +46,11 @@ pub const TOKEN_STORE_UNAVAILABLE: &str = "mesh_driver_store_unavailable";
 /// Count: the store reported corruption and the task ended.
 pub const TOKEN_STORE_CORRUPT: &str = "mesh_driver_store_corrupt";
 
+/// A Want the store did not serve this peer: unknown, outside the audience or
+/// still waiting, all counted alike and never told apart.
+pub const TOKEN_GET_NOT_SERVED: &str = "mesh_get_not_served";
+/// A Want the store could not answer (counted per failed try).
+pub const TOKEN_GET_UNAVAILABLE: &str = "mesh_get_unavailable";
 /// Count: the store failed a held check (`id_of` or `has`) on an accord
 /// statement; it went to the door instead of being dropped or waited on.
 pub const TOKEN_ACCORD_CHECK_FAILED: &str = "mesh_driver_accord_check_failed";
@@ -575,7 +580,20 @@ impl Driver {
                 Ok(vec![Event::Held { statement_id, has }])
             }
             Action::Get { statement_id } => {
-                let found = self.ctx.retry(|| s.get(&statement_id)).await?;
+                let found = self
+                    .ctx
+                    .retry(|| async {
+                        s.get_for_peer(&peer, &statement_id).await.map_err(|e| {
+                            if matches!(e, PortError::Unavailable(_)) {
+                                self.ctx.counters.add(TOKEN_GET_UNAVAILABLE);
+                            }
+                            e
+                        })
+                    })
+                    .await?;
+                if found.is_none() {
+                    self.ctx.counters.add(TOKEN_GET_NOT_SERVED);
+                }
                 Ok(vec![Event::Statement {
                     statement_id,
                     found,
@@ -1152,6 +1170,47 @@ mod tests {
         let link = connect(&a, &b, 8, None, (None, None));
         until("convergence", || a.ids().len() == 40 && b.ids().len() == 40).await;
         assert_eq!(a.ids(), b.ids());
+        link.stop.send(true).unwrap();
+        link.a.await.unwrap();
+        link.b.await.unwrap();
+    }
+
+    /// Catches a serve path that reads the bare statement: every Want is
+    /// answered through `get_for_peer` (the peer named), never plain `get`.
+    #[tokio::test]
+    async fn every_want_is_served_through_get_for_peer() {
+        let (a, b) = (node("urn:a"), node("urn:b"));
+        for i in 0..5u8 {
+            a.put(&[b'w', i, 1]);
+        }
+        let link = connect(&a, &b, 8, None, (None, None));
+        until("B holds the rows", || b.ids().len() == 5).await;
+        let c = a.mem.counters();
+        assert_eq!(c.gets, 0, "a Want was served by a plain get");
+        assert!(c.gets_for_peer >= 5, "{c:?}");
+        assert_eq!(a.counters.get(TOKEN_GET_NOT_SERVED), 0);
+        link.stop.send(true).unwrap();
+        link.a.await.unwrap();
+        link.b.await.unwrap();
+    }
+
+    /// Catches a refusal that tells why: a `None` from the store (unknown id,
+    /// peer outside the audience, row still waiting) is one token and a Miss,
+    /// and nothing else is sent for the row.
+    #[tokio::test]
+    async fn a_want_the_store_does_not_serve_is_one_token_and_a_miss() {
+        let (a, b) = (node("urn:a"), node("urn:b"));
+        a.mem.refuse_peer_gets(true);
+        let (id, _) = a.put(b"not for you");
+        let lg = log();
+        let link = connect(&a, &b, 8, Some(&lg), (None, None));
+        until("A counted the refusal", || {
+            a.counters.get(TOKEN_GET_NOT_SERVED) >= 1
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!b.ids().contains(&id));
+        assert_eq!(rows_in(&lg, id), 0);
         link.stop.send(true).unwrap();
         link.a.await.unwrap();
         link.b.await.unwrap();

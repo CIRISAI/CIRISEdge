@@ -942,6 +942,23 @@ pub trait StorePort: Send + Sync + 'static {
         Err(PortError::Unavailable("get not provided".to_owned()))
     }
 
+    /// The statement as `peer` may be sent it: with the row's disclosure set
+    /// when the peer may read it and the set is small enough to ride along,
+    /// bare otherwise. `None` is opaque: an unknown id, a peer outside the
+    /// audience and a row still waiting all answer the same. Every Want is
+    /// served through this, never through `get`.
+    ///
+    /// Waits on: persist `Engine::statement_for_peer_by_statement`. The
+    /// default is `get`, for a store that has no disclosures.
+    async fn get_for_peer(
+        &self,
+        peer: &PeerRef,
+        id: &StatementId,
+    ) -> Result<Option<Statement>, PortError> {
+        let _ = peer;
+        self.get(id).await
+    }
+
     /// Whether a statement with this id is held (held rows included).
     ///
     /// Waits on: persist `FederationDirectory::edition2_statement`. The default answers `Unavailable` (a wait), never a

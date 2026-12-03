@@ -285,6 +285,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_frame_unknown_magic` | `src/mesh/frame.rs` |
 | `mesh_frame_unknown_version` | `src/mesh/frame.rs` |
 | `mesh_gate_table_full` | `src/mesh/gauge.rs` |
+| `mesh_get_not_served` | `src/mesh/driver.rs` |
+| `mesh_get_unavailable` | `src/mesh/driver.rs` |
 | `mesh_have` | `src/mesh/frame.rs` |
 | `mesh_have_class_unknown` | `src/mesh/replicate.rs` |
 | `mesh_have_dropped` | `src/mesh/replicate.rs` |
@@ -674,4 +676,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-665 tokens.
+667 tokens.

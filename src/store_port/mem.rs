@@ -74,6 +74,10 @@ pub struct Counters {
     pub waiting: u64,
     /// Calls to `may_serve_blob`.
     pub may_serve_asks: u64,
+    /// Calls to plain `get` (a Want is never served through it).
+    pub gets: u64,
+    /// Calls to `get_for_peer`.
+    pub gets_for_peer: u64,
 }
 
 #[derive(Debug)]
@@ -152,6 +156,7 @@ struct AnchorScript {
 pub struct MemStore {
     many_calls: std::sync::atomic::AtomicU64,
     class_feed_off: std::sync::atomic::AtomicBool,
+    refuse_peer_gets: std::sync::atomic::AtomicBool,
     rule: IdRule,
     inner: Mutex<Inner>,
 }
@@ -404,6 +409,7 @@ impl MemStore {
         Self {
             many_calls: std::sync::atomic::AtomicU64::new(0),
             class_feed_off: std::sync::atomic::AtomicBool::new(false),
+            refuse_peer_gets: std::sync::atomic::AtomicBool::new(false),
             rule,
             inner: Mutex::new(Inner {
                 clock: 0,
@@ -779,6 +785,28 @@ impl MemStore {
     pub fn counters(&self) -> Counters {
         self.lock().counters
     }
+
+    /// Make `get_for_peer` answer `None` for every id (a peer the audience
+    /// excludes, an unknown id and a waiting row all look like this).
+    pub fn refuse_peer_gets(&self, on: bool) {
+        self.refuse_peer_gets
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn held_statement(&self, id: &StatementId) -> Option<Statement> {
+        let g = self.lock();
+        let rid = g.stmt_row.get(id)?;
+        g.rows.get(rid).and_then(|r| {
+            r.statements
+                .iter()
+                .find(|(s, _)| s == id)
+                .map(|(s, b)| Statement {
+                    statement_id: *s,
+                    row_id: *rid,
+                    bytes: b.clone(),
+                })
+        })
+    }
 }
 
 #[async_trait]
@@ -806,21 +834,24 @@ impl StorePort for MemStore {
         Ok(g.ingest(self.rule, statement, Some(offered_row_id)))
     }
 
-    async fn get(&self, id: &StatementId) -> Result<Option<Statement>, PortError> {
-        let g = self.lock();
-        let Some(rid) = g.stmt_row.get(id) else {
+    async fn get_for_peer(
+        &self,
+        _peer: &PeerRef,
+        id: &StatementId,
+    ) -> Result<Option<Statement>, PortError> {
+        self.lock().counters.gets_for_peer += 1;
+        if self
+            .refuse_peer_gets
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
             return Ok(None);
-        };
-        Ok(g.rows.get(rid).and_then(|r| {
-            r.statements
-                .iter()
-                .find(|(s, _)| s == id)
-                .map(|(s, b)| Statement {
-                    statement_id: *s,
-                    row_id: *rid,
-                    bytes: b.clone(),
-                })
-        }))
+        }
+        Ok(self.held_statement(id))
+    }
+
+    async fn get(&self, id: &StatementId) -> Result<Option<Statement>, PortError> {
+        self.lock().counters.gets += 1;
+        Ok(self.held_statement(id))
     }
 
     async fn has(&self, id: &StatementId) -> Result<bool, PortError> {

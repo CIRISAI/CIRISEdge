@@ -12,6 +12,7 @@
 //! | `put` | `Engine::put_edition2_statement` |
 //! | `apply` | `Engine::apply_replicated_statement` |
 //! | `get`, `has` | `FederationDirectory::edition2_statement` |
+//! | `get_for_peer` | `Engine::statement_for_peer_by_statement` |
 //! | `statements_of` | `FederationDirectory::edition2_voices` |
 //! | `since` | `FederationDirectory::edition2_statements_since` |
 //! | `held_reason` | `ask::admit::lacks` (the rows its refs name that are not held), then `Engine::edition2_held_reason`; a statement held on a key is `waits_on_key_covering_record` or `waits_on_key_proof` |
@@ -1151,13 +1152,13 @@ impl StorePort for PersistStore {
 
     async fn apply(
         &self,
-        _from: &PeerRef,
+        from: &PeerRef,
         statement: Arc<[u8]>,
         offered_row_id: RowId,
     ) -> Result<PutOutcome, PortError> {
         let r = self
             .engine
-            .apply_replicated_statement(&statement, &offered_row_id.0)
+            .apply_replicated_statement_from(&statement, &offered_row_id.0, &from.0.to_string())
             .await
             .map(|o| replicated_outcome_from(&o));
         self.finish(r).await
@@ -1175,6 +1176,29 @@ impl StorePort for PersistStore {
         let Some(row_id) = row_of(&bytes) else {
             return Ok(None);
         };
+        Ok(Some(Statement {
+            statement_id: *id,
+            row_id,
+            bytes: Arc::from(bytes),
+        }))
+    }
+
+    async fn get_for_peer(
+        &self,
+        peer: &PeerRef,
+        id: &StatementId,
+    ) -> Result<Option<Statement>, PortError> {
+        let Some(bytes) = self
+            .engine
+            .statement_for_peer_by_statement(&peer.0.to_string(), &id.0)
+            .await
+            .map_err(|e| PortError::Unavailable(format!("disclosures: {e}")))?
+        else {
+            return Ok(None);
+        };
+        // A genesis bundle voice has no row: the engine serves it by its own
+        // statement id, so that id stands as its row here.
+        let row_id = row_of(&bytes).unwrap_or(RowId(id.0));
         Ok(Some(Statement {
             statement_id: *id,
             row_id,
@@ -2325,6 +2349,8 @@ mod blobs;
 pub(crate) mod live_blobs;
 #[cfg(test)]
 mod live_call;
+#[cfg(test)]
+mod live_disclosure;
 
 #[cfg(test)]
 pub(crate) mod live_tests;

@@ -906,7 +906,7 @@ async fn open_pre_genesis(seed_byte: u8) -> Live {
 }
 
 /// [`open_pre_genesis`], and the composite signer the engine opened with.
-async fn open_pre_genesis_with_signer(seed_byte: u8) -> (Live, Arc<LocalSigner>) {
+pub(super) async fn open_pre_genesis_with_signer(seed_byte: u8) -> (Live, Arc<LocalSigner>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let seed = dir.path().join("seed.bin");
     let pqc = dir.path().join("pqc.bin");

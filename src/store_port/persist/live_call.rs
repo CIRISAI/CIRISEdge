@@ -56,7 +56,7 @@ async fn found_room_for(a: &RealNode, b: &RealNode) -> (String, [u8; 32]) {
 
 /// [`found_room_for`], and the founding row (a content row names it as its
 /// head).
-async fn found_room_with_head(
+pub(super) async fn found_room_with_head(
     a: &RealNode,
     b: &RealNode,
 ) -> (
