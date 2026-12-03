@@ -59,6 +59,10 @@ pub const SERVE_STALE: &str = "blob_serve_stale";
 pub const SERVE_SENT_UNKNOWN: &str = "blob_serve_sent_unknown";
 /// A repeat want replaced a live tag.
 pub const SERVE_REPLACED: &str = "blob_serve_replaced";
+/// A serve was dropped because its link closed, one count per serve. Its
+/// puller is not answered (the link is gone); it asks again on the link that
+/// survives.
+pub const SERVE_LINK_CLOSED: &str = "blob_serve_link_closed";
 
 /// The server's limits.
 #[derive(Debug, Clone)]
@@ -575,6 +579,7 @@ impl ServeBook {
                 .unwrap_or_default();
             for t in tags {
                 self.drop_serve(link, t);
+                out.push(ServeOut::Count(SERVE_LINK_CLOSED));
             }
             if let Some(l) = self.links.remove(&link) {
                 self.node_pieces = self.node_pieces.saturating_sub(l.in_pacer);

@@ -245,6 +245,8 @@ pub const CHUNK_SERVED: &str = "mesh_chunk_served";
 pub const RECEIPT_PENDING: &str = "mesh_blob_receipt_pending";
 /// A pending transfer asked its gate again after the store's mark moved.
 pub const RECEIPT_REASKED: &str = "mesh_blob_receipt_reasked";
+/// A piece handed to the pacer was dropped unsent.
+pub const PIECE_DROPPED: &str = "mesh_blob_piece_dropped";
 /// A pending transfer found no receipt by its deadline and ended by name.
 pub const RECEIPT_EXPIRED: &str = "mesh_blob_receipt_expired";
 /// How long a transfer waits for the sender's receipt, in milliseconds.
@@ -1781,6 +1783,11 @@ impl BlobWireTask {
     }
 
     fn piece_done(&mut self, d: PaceDone) {
+        if matches!(d, PaceDone::Dropped { .. }) {
+            // A piece the pacer did not send (its link closed, or it went
+            // stale): counted by name; the puller asks again on silence.
+            self.count(PIECE_DROPPED);
+        }
         let (PaceDone::Sent { ticket } | PaceDone::Dropped { ticket, .. }) = d;
         if let Some(serve_ticket) = self.piece_tickets.remove(&ticket) {
             self.sent_to_serve(serve_ticket);

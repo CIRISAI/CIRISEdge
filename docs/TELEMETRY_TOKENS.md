@@ -56,6 +56,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_serve_answered_waiting` | `src/blob/serve.rs` |
 | `blob_serve_bad_range` | `src/blob/serve.rs` |
 | `blob_serve_length_changed` | `src/blob/serve.rs` |
+| `blob_serve_link_closed` | `src/blob/serve.rs` |
 | `blob_serve_link_unknown` | `src/blob/serve.rs` |
 | `blob_serve_links_full` | `src/blob/serve.rs` |
 | `blob_serve_overflow` | `src/blob/serve.rs` |
@@ -228,6 +229,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_blob_gate_wait` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_in_shed` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_on_shaped_link` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_piece_dropped` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_receipt_expired` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_receipt_here_signed` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_receipt_none_signed` | `src/mesh/wire/blob.rs` |
@@ -662,4 +664,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-653 tokens.
+655 tokens.

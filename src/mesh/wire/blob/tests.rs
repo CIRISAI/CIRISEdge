@@ -52,6 +52,8 @@ struct Node {
     egress: Arc<MemEgress>,
     gate: Arc<PieceGate>,
     counts: Arc<Mutex<Vec<&'static str>>>,
+    /// The pacer's completion channel: a test reports a drop through it.
+    done_tx: mpsc::Sender<crate::mesh::pace::PaceDone>,
     _shutdown: watch::Sender<bool>,
 }
 
@@ -102,7 +104,7 @@ fn node_over_quiet(
         egress.clone(),
         egress.clone(),
         Some(Arc::clone(&gate)),
-        Some(done_tx),
+        Some(done_tx.clone()),
     );
     tokio::spawn(pacer_task.run());
     let hub = Arc::new(Hub {
@@ -140,6 +142,7 @@ fn node_over_quiet(
         egress,
         gate,
         counts,
+        done_tx,
         _shutdown: shutdown_tx,
     }
 }
@@ -994,6 +997,60 @@ async fn closing_a_peers_newest_link_leaves_the_peer_linked_by_the_older_one() {
     assert_eq!(held, want);
     assert!(to_a.load(Ordering::Relaxed) > 0);
     stop.store(true, Ordering::Relaxed);
+}
+
+/// REGRESSION GUARD, not a reproduction of the live cause (which is unproven).
+/// The duplicate-link race: the two ends close different links. A has already
+/// dropped link 22 (its loser) while B still believes in it and sends its want
+/// there; B hears of the close later. Nothing is lost silently: A names what it
+/// could not do with the want, and once B learns, the pull moves to the
+/// survivor and completes.
+#[tokio::test(start_paused = true)]
+async fn a_duplicate_link_closed_at_one_end_first_loses_nothing_silently() {
+    let (a, b, _c, chunks, ids, stop) = trio(&[1, 2]);
+    hold(&a, &chunks, &[1, 2]);
+    let (_x1, _to_a) = connect(&b, &a, (10, 20), &stop);
+    let (_x2, _to_a2) = connect(&b, &a, (12, 22), &stop);
+    a.wire.link_down(LinkHandle(22), b.peer.clone());
+    pass(100).await;
+    let pull = b.blobs.pull(row(1), None).await.expect("started");
+    pass(3_000).await;
+    assert!(
+        a.count(LINK_UNKNOWN) >= 1,
+        "A said nothing about the want it could not serve"
+    );
+    // B hears of the close.
+    b.wire.link_down(LinkHandle(12), a.peer.clone());
+    let end = within(120, pull.done()).await.expect("ended in time");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    let mut held = b.store.held_blobs();
+    held.sort();
+    let mut want = ids.clone();
+    want.sort();
+    assert_eq!(held, want);
+    stop.store(true, Ordering::Relaxed);
+}
+
+/// A piece the pacer did not send is counted by name, whatever the reason.
+/// Before: a dropped piece was taken for a sent one with no count at all.
+#[tokio::test(start_paused = true)]
+async fn a_piece_the_pacer_drops_is_counted_by_name() {
+    let a = node(1, BlobWireConfig::default());
+    a.done_tx
+        .send(crate::mesh::pace::PaceDone::Dropped {
+            ticket: 77,
+            why: crate::mesh::pace::PACE_STALE,
+        })
+        .await
+        .expect("sent");
+    pass(100).await;
+    assert_eq!(a.count(PIECE_DROPPED), 1);
+    a.done_tx
+        .send(crate::mesh::pace::PaceDone::Sent { ticket: 78 })
+        .await
+        .expect("sent");
+    pass(100).await;
+    assert_eq!(a.count(PIECE_DROPPED), 1, "a sent piece is not a drop");
 }
 
 /// The first scan's answer for the peer is a wait that is not "in the
