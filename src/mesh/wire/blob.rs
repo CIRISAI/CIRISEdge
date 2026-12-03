@@ -1327,6 +1327,13 @@ impl BlobWireTask {
                     }
                 }
                 () = crate::mesh::pressure::sleep_unless_quiet(sleep, &self.quiet) => {
+                    // The timer and the wake are both ready on a resume (the
+                    // deadline ran out while asleep), and `select!` takes
+                    // either first. The wake is taken here if it has not been
+                    // yet, so no deadline is read before its clock restarts.
+                    if quiet_live && self.take_wake(&mut watch_quiet) {
+                        continue;
+                    }
                     // A want held at the receive gate is not silence.
                     let held: Vec<(PeerRef, RowId)> = self
                         .gated
@@ -1343,6 +1350,11 @@ impl BlobWireTask {
                     self.expire_pending();
                     self.reask_gated();
                 }
+            }
+            // The same for an answer that arrived with the wake: the clocks
+            // restart before any handler reads a pending deadline.
+            if quiet_live {
+                self.take_wake(&mut watch_quiet);
             }
             while let Some(i) = self.local.pop_front() {
                 self.handle(i);
@@ -2008,6 +2020,20 @@ impl BlobWireTask {
         self.pending_since.remove(&(to.clone(), row));
         self.count(RECEIPT_EXPIRED);
         false
+    }
+
+    /// Take a change of the quiet watch the run loop has not seen yet. `true`
+    /// when there was one: on a wake the pending clocks have restarted
+    /// ([`Self::resumed`]), and on a suspend nothing is due, so the caller's
+    /// timer pass is skipped either way and the loop computes its sleep again.
+    fn take_wake(&mut self, watch_quiet: &mut watch::Receiver<bool>) -> bool {
+        if !watch_quiet.has_changed().unwrap_or(false) {
+            return false;
+        }
+        if !*watch_quiet.borrow_and_update() {
+            self.resumed();
+        }
+        true
     }
 
     /// The node woke from suspension: time asleep does not count against a
