@@ -159,16 +159,22 @@ use tokio::time::Instant;
 
 use crate::blob::pull::{Origin, PullBook, PullConfig, PullEvent, PullIn, PullOut};
 use crate::blob::serve::{ServeBook, ServeConfig, ServeIn, ServeOut};
-use crate::blob::wire::BlobFrame;
+use crate::blob::wire::{encode_set, BlobFrame};
 use crate::blob::{LinkFacts, RoomRef};
 use crate::mesh::driver::Clock;
 use crate::mesh::frame::Frame;
 use crate::mesh::link::LinkHandle;
 use crate::mesh::pace::{Class, Lane, PaceDone, PacerHandle, PieceGate, Queued};
+use crate::mesh::wire::disclosure::{
+    DiscPlane, Piece, Serve, MAX_FETCH_PEERS, TOKEN_FETCH_BAD, TOKEN_FETCH_MISSED,
+    TOKEN_FETCH_NO_BULK_LINK, TOKEN_FETCH_REFUSED, TOKEN_FETCH_SENT, TOKEN_FETCH_SERVED,
+    TOKEN_FETCH_SHED, TOKEN_FETCH_STORE_WAIT, TOKEN_FETCH_TIMEOUT, TOKEN_SET_KEPT,
+    TOKEN_SET_REFUSED,
+};
 use crate::store_port::{
     AdoptItem, AdoptOutcome, BlobId, BlobLink, BlobVerdict, BlobWait, Holders, MayServe,
     OwnReceipt, PeerRef, PlanStep, PortError, Published, ReadAnswer, ReceiptState, RefusalName,
-    RowId, StorePort, WaitKind, WriteOutcome, BLOB_WORD_BYTES_IN_ROW, MAX_HAS_BLOBS,
+    RowId, SetKept, StorePort, WaitKind, WriteOutcome, BLOB_WORD_BYTES_IN_ROW, MAX_HAS_BLOBS,
     MAY_SERVE_NOT_HELD,
 };
 
@@ -979,6 +985,32 @@ enum BlobIn {
     PeerUnreachable {
         peer: PeerRef,
     },
+    /// The host asks for `row`'s disclosure set from the peers an unshaped
+    /// link reaches; the reply is how many peers were asked.
+    DiscAsk {
+        row: RowId,
+        reply: oneshot::Sender<u32>,
+    },
+    /// The store answered a fetch this node serves: the encoded set, or none
+    /// (`wait`: the store could not answer yet).
+    DiscServed {
+        link: LinkHandle,
+        tag: u32,
+        set: Option<Vec<u8>>,
+        wait: bool,
+    },
+    /// The set for a fetch was sent whole (or the link closed on it).
+    DiscSent {
+        link: LinkHandle,
+        tag: u32,
+        whole: bool,
+    },
+    /// The store's answer to a set a peer handed over.
+    DiscKept {
+        peer: PeerRef,
+        row: RowId,
+        result: Result<SetKept, ()>,
+    },
 }
 
 /// What the runtime calls. Every method is synchronous and never waits.
@@ -1053,6 +1085,8 @@ impl BlobWire {
             last_cut_scan_ms: None,
             cutting: false,
             events: ev_tx,
+            disc: DiscPlane::new(),
+            disc_sends: JoinSet::new(),
         };
         (Self { tx, count }, blobs, task)
     }
@@ -1085,6 +1119,17 @@ impl BlobWire {
             return;
         };
         self.put(BlobIn::Frame { link, peer, frame });
+    }
+
+    /// Ask for `row`'s disclosure set from up to three peers an UNSHAPED link
+    /// reaches (never a shaped link). The answer is how many were asked; zero
+    /// when no unshaped link is up (counted by name), when every such peer
+    /// was refused this row before, or when the wire is gone.
+    #[must_use]
+    pub fn fetch_disclosures(&self, row: RowId) -> oneshot::Receiver<u32> {
+        let (reply, rx) = oneshot::channel();
+        self.put(BlobIn::DiscAsk { row, reply });
+        rx
     }
 
     /// A link is attributed (or its facts changed): the books take them.
@@ -1166,6 +1211,10 @@ pub struct BlobWireTask {
     last_cut_scan_ms: Option<u64>,
     cutting: bool,
     events: mpsc::Sender<BlobEvent>,
+    /// The disclosure-set fetches (CC 2.6.1.10).
+    disc: DiscPlane,
+    /// Tasks sending a set's pieces, one per fetch served.
+    disc_sends: JoinSet<()>,
 }
 
 #[derive(Clone, Copy)]
@@ -1227,6 +1276,17 @@ enum Job {
         gate: Option<AdoptGate>,
     },
     Owed,
+    DiscServe {
+        link: LinkHandle,
+        tag: u32,
+        peer: PeerRef,
+        row: RowId,
+    },
+    DiscPut {
+        peer: PeerRef,
+        row: RowId,
+        set: Vec<Vec<u8>>,
+    },
 }
 
 struct AdoptGate {
@@ -1254,7 +1314,11 @@ impl BlobWireTask {
         // The first scan: rows the store says are owed.
         self.start_owed_scan();
         loop {
-            let sleep = match self.pull.poll_timeout() {
+            let due = match (self.pull.poll_timeout(), self.disc.next_deadline()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let sleep = match due {
                 Some(at) => Duration::from_millis(at.saturating_sub(self.clock.now_ms())),
                 None => Duration::from_hours(1),
             };
@@ -1281,7 +1345,11 @@ impl BlobWireTask {
                 () = crate::mesh::pressure::sleep_unless_quiet(sleep, &self.quiet) => {
                     let outs = self.pull_in(PullIn::Tick);
                     self.run_pull(outs);
+                    for _ in self.disc.expire(self.clock.now_ms()) {
+                        self.count(TOKEN_FETCH_TIMEOUT);
+                    }
                 }
+                Some(_) = self.disc_sends.join_next(), if !self.disc_sends.is_empty() => {}
             }
             while let Some(i) = self.local.pop_front() {
                 self.handle(i);
@@ -1429,6 +1497,31 @@ impl BlobWireTask {
                 }
             }
             BlobIn::PieceSent { ticket } => self.sent_to_serve(ticket),
+            BlobIn::DiscAsk { row, reply } => {
+                let n = self.disc_ask(row);
+                let _ = reply.send(n);
+            }
+            BlobIn::DiscServed {
+                link,
+                tag,
+                set,
+                wait,
+            } => self.disc_served(link, tag, set, wait),
+            BlobIn::DiscSent { link, tag, whole } => {
+                self.disc.serve_done(link, tag);
+                if whole {
+                    self.count(TOKEN_FETCH_SERVED);
+                }
+            }
+            BlobIn::DiscKept { peer, row, result } => match result {
+                Ok(SetKept::Kept { .. }) => self.count(TOKEN_SET_KEPT),
+                Ok(_) => {
+                    // Never retried from this presenter for this row.
+                    self.count(TOKEN_SET_REFUSED);
+                    self.disc.note_refused(&peer, &row);
+                }
+                Err(()) => self.count(TOKEN_FETCH_STORE_WAIT),
+            },
             BlobIn::PeerUnreachable { peer } => {
                 let p = self.pull_in(PullIn::Link { peer, up: None });
                 self.run_pull(p);
@@ -1451,6 +1544,9 @@ impl BlobWireTask {
 
     fn link_down(&mut self, link: LinkHandle, peer: PeerRef) {
         self.links.remove(&link);
+        for _ in self.disc.link_down(link) {
+            self.count(TOKEN_FETCH_TIMEOUT);
+        }
         let s = self.serve_in(ServeIn::Link { link, up: None });
         self.run_serve(s);
         self.waiting_pieces.retain(|(l, _, _)| *l != link);
@@ -1531,7 +1627,137 @@ impl BlobWireTask {
                 });
                 self.run_pull(p);
             }
+            BlobFrame::DiscFetch { tag, row_id } => match self.disc.on_fetch(link, tag) {
+                Serve::Ask => self.job(Job::DiscServe {
+                    link,
+                    tag,
+                    peer: peer.clone(),
+                    row: RowId(row_id.0),
+                }),
+                Serve::Shed => {
+                    self.count(TOKEN_FETCH_SHED);
+                    self.send_link(link, BlobFrame::DiscMiss { tag });
+                }
+            },
+            BlobFrame::DiscPiece {
+                tag,
+                offset,
+                total,
+                bytes,
+            } => match self
+                .disc
+                .on_piece(self.clock.now_ms(), link, tag, offset, total, &bytes)
+            {
+                Piece::More | Piece::Unknown => {}
+                Piece::Done { peer, row, set } => self.job(Job::DiscPut { peer, row, set }),
+                Piece::Bad { peer, row } => {
+                    self.count(TOKEN_FETCH_BAD);
+                    self.disc.note_refused(&peer, &row);
+                }
+            },
+            BlobFrame::DiscMiss { tag } => {
+                if self.disc.on_miss(link, tag).is_some() {
+                    self.count(TOKEN_FETCH_MISSED);
+                }
+            }
         }
+    }
+
+    /// The host asked for `row`'s set: send a fetch on each of up to
+    /// [`MAX_FETCH_PEERS`] unshaped links to distinct peers.
+    fn disc_ask(&mut self, row: RowId) -> u32 {
+        let mut cands: Vec<(u8, LinkHandle, PeerRef, usize)> = self
+            .links
+            .iter()
+            .filter(|(_, (_, rec))| !rec.shaped)
+            .map(|(l, (p, rec))| (rec.facts.path_rank, *l, p.clone(), rec.facts.piece_max))
+            .collect();
+        if cands.is_empty() {
+            self.count(TOKEN_FETCH_NO_BULK_LINK);
+            return 0;
+        }
+        cands.sort_by_key(|(rank, l, _, _)| (*rank, l.0));
+        let mut asked: Vec<PeerRef> = Vec::new();
+        for (_, link, peer, _) in cands {
+            if asked.len() >= MAX_FETCH_PEERS {
+                break;
+            }
+            if asked.contains(&peer)
+                || self.disc.was_refused(&peer, &row)
+                || self.disc.is_pending(&peer, &row)
+            {
+                continue;
+            }
+            let Some(tag) = self.disc.begin(self.clock.now_ms(), link, &peer, row) else {
+                continue;
+            };
+            self.count(TOKEN_FETCH_SENT);
+            self.send_link(
+                link,
+                BlobFrame::DiscFetch {
+                    tag,
+                    row_id: crate::mesh::frame::RowId(row.0),
+                },
+            );
+            asked.push(peer);
+        }
+        u32::try_from(asked.len()).unwrap_or(u32::MAX)
+    }
+
+    /// The store answered a fetch served here.
+    fn disc_served(&mut self, link: LinkHandle, tag: u32, set: Option<Vec<u8>>, wait: bool) {
+        let (Some(bytes), Some(out), Some(piece_max)) = (
+            set,
+            self.hub.out(link),
+            self.links.get(&link).map(|(_, r)| r.facts.piece_max),
+        ) else {
+            // One answer for every case, a store that could not say yet
+            // included: the asker retries within its bound.
+            self.count(if wait {
+                TOKEN_FETCH_STORE_WAIT
+            } else {
+                TOKEN_FETCH_REFUSED
+            });
+            self.disc.serve_done(link, tag);
+            self.send_link(link, BlobFrame::DiscMiss { tag });
+            return;
+        };
+        let (done, count) = (self.tx.clone(), Arc::clone(&self.count));
+        let piece = piece_max.clamp(1, crate::blob::wire::MAX_PIECE_LEN);
+        self.disc_sends.spawn(async move {
+            let Ok(total) = u32::try_from(bytes.len()) else {
+                let _ = done
+                    .send(BlobIn::DiscSent {
+                        link,
+                        tag,
+                        whole: false,
+                    })
+                    .await;
+                return;
+            };
+            let mut whole = true;
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                let end = (offset + piece).min(bytes.len());
+                let Some(chunk) = bytes.get(offset..end) else {
+                    whole = false;
+                    break;
+                };
+                let frame = Frame::Blob(BlobFrame::DiscPiece {
+                    tag,
+                    offset: u32::try_from(offset).unwrap_or(u32::MAX),
+                    total,
+                    bytes: Arc::from(chunk),
+                });
+                if out.send(frame).await.is_err() {
+                    count(SEND_FAILED);
+                    whole = false;
+                    break;
+                }
+                offset = end;
+            }
+            let _ = done.send(BlobIn::DiscSent { link, tag, whole }).await;
+        });
     }
 
     fn command(&mut self, cmd: Cmd) {
@@ -2352,6 +2578,39 @@ async fn run_job(
                 may: MayServe::Waiting(wait_unavailable()),
             }
         }
+        Job::DiscServe {
+            link,
+            tag,
+            peer,
+            row,
+        } => match store.fetch_disclosures(&peer, &row).await {
+            Ok(Some(set)) => BlobIn::DiscServed {
+                link,
+                tag,
+                set: encode_set(&set),
+                wait: false,
+            },
+            Ok(None) => BlobIn::DiscServed {
+                link,
+                tag,
+                set: None,
+                wait: false,
+            },
+            Err(_) => BlobIn::DiscServed {
+                link,
+                tag,
+                set: None,
+                wait: true,
+            },
+        },
+        Job::DiscPut { peer, row, set } => BlobIn::DiscKept {
+            result: store
+                .put_disclosures(&peer, &row, &set)
+                .await
+                .map_err(|_| ()),
+            peer,
+            row,
+        },
         Job::Read { read, id } => {
             for n in 0..ASK_TRIES {
                 match store.get_blob(&id).await {

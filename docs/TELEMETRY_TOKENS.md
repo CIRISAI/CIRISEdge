@@ -12,6 +12,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_cancel` | `src/blob/wire.rs` |
 | `blob_chunked_not_served` | `src/store_port/persist/blobs.rs` |
 | `blob_declared_length_mismatch` | `src/store_port/persist/blobs.rs` |
+| `blob_disc_fetch` | `src/blob/wire.rs` |
+| `blob_disc_miss` | `src/blob/wire.rs` |
+| `blob_disc_piece` | `src/blob/wire.rs` |
 | `blob_inline_size_exceeded` | `src/store_port/persist/blobs.rs` |
 | `blob_miss` | `src/blob/wire.rs` |
 | `blob_no_candidate_holder` | `src/mesh/wire/blob.rs` |
@@ -265,6 +268,26 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_dial_given_up` | `src/mesh/dialer.rs` |
 | `mesh_dial_seen_evicted` | `src/mesh/dialer.rs` |
 | `mesh_dial_seen_full` | `src/mesh/dialer.rs` |
+| `mesh_disclosure_bare` | `src/mesh/driver.rs` |
+| `mesh_disclosure_fetch_bad` | `src/mesh/wire/disclosure.rs` |
+| `mesh_disclosure_fetch_missed` | `src/mesh/wire/disclosure.rs` |
+| `mesh_disclosure_fetch_no_bulk_link` | `src/mesh/wire/disclosure.rs` |
+| `mesh_disclosure_fetch_refused` | `src/mesh/wire/disclosure.rs` |
+| `mesh_disclosure_fetch_sent` | `src/mesh/wire/disclosure.rs` |
+| `mesh_disclosure_fetch_served` | `src/mesh/wire/disclosure.rs` |
+| `mesh_disclosure_fetch_shed` | `src/mesh/wire/disclosure.rs` |
+| `mesh_disclosure_fetch_store_wait` | `src/mesh/wire/disclosure.rs` |
+| `mesh_disclosure_fetch_timeout` | `src/mesh/wire/disclosure.rs` |
+| `mesh_disclosure_late_fetch` | `src/mesh/late_reader.rs` |
+| `mesh_disclosure_late_unavailable` | `src/mesh/late_reader.rs` |
+| `mesh_disclosure_presented` | `src/mesh/driver.rs` |
+| `mesh_disclosure_rewant` | `src/mesh/replicate.rs` |
+| `mesh_disclosure_rewant_capped` | `src/mesh/late_reader.rs` |
+| `mesh_disclosure_rewant_dropped` | `src/mesh/replicate.rs` |
+| `mesh_disclosure_rewant_missed` | `src/mesh/replicate.rs` |
+| `mesh_disclosure_rewant_row` | `src/mesh/late_reader.rs` |
+| `mesh_disclosure_set_kept` | `src/mesh/wire/disclosure.rs` |
+| `mesh_disclosure_set_refused` | `src/mesh/wire/disclosure.rs` |
 | `mesh_driver_accord_check_failed` | `src/mesh/driver.rs` |
 | `mesh_driver_apply_object_unavailable` | `src/mesh/driver.rs` |
 | `mesh_driver_class_feed_unavailable` | `src/mesh/driver.rs` |
@@ -504,6 +527,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_row_duplicate` | `src/mesh/replicate.rs` |
 | `mesh_row_header_variant` | `src/mesh/replicate.rs` |
 | `mesh_row_held` | `src/mesh/replicate.rs` |
+| `mesh_row_purge_tombstoned_final` | `src/mesh/driver.rs` |
+| `mesh_row_purge_tombstoned_skipped` | `src/mesh/driver.rs` |
 | `mesh_row_received` | `src/mesh/replicate.rs` |
 | `mesh_row_received_bytes` | `src/mesh/replicate.rs` |
 | `mesh_row_refused` | `src/mesh/replicate.rs` |
@@ -676,4 +701,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-667 tokens.
+692 tokens.

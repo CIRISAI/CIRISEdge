@@ -10,7 +10,7 @@
 //! | Port verb | Engine call |
 //! |---|---|
 //! | `put` | `Engine::put_edition2_statement` |
-//! | `apply` | `Engine::apply_replicated_statement` |
+//! | `apply` | `Engine::apply_replicated_statement_from` |
 //! | `get`, `has` | `FederationDirectory::edition2_statement` |
 //! | `get_for_peer` | `Engine::statement_for_peer_by_statement` |
 //! | `statements_of` | `FederationDirectory::edition2_voices` |
@@ -71,7 +71,8 @@ use super::{
     ChunkEntry, ContactCode, ContactKind, Cursor, DialHint, DialHints, FeedItem, Holders,
     MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute, NodeStanding, ObjectId, OwnerOutcome,
     Page, PeerRef, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember,
-    RouteAnswer, RouteWait, RowId, Statement, StatementId, StorePort, WaitKind, WriteOutcome,
+    RouteAnswer, RouteWait, RowId, SetKept, Statement, StatementId, StorePort, WaitKind,
+    WriteOutcome,
 };
 
 use ciris_persist::federation::edition2::contact as engine_contact;
@@ -866,9 +867,7 @@ pub fn outcome_from(o: &StatementOutcome) -> Mapped {
 /// kept again (`StatementOutcome::Dropped`).
 pub const ROW_DROPPED_ERASED: &str = "row_dropped_erased";
 
-/// The reason persist refuses a re-offer of a row a tombstone covers: a
-/// deletion duty, final. The id is not wanted again from any peer.
-pub const PURGE_TOMBSTONED: &str = "purge_tombstoned";
+pub use super::PURGE_TOMBSTONED;
 
 /// Whether a refusal named `name` may be offered again, given what the engine
 /// says. A refusal that is a deletion duty is never retried, whatever the
@@ -1204,6 +1203,87 @@ impl StorePort for PersistStore {
             row_id,
             bytes: Arc::from(bytes),
         }))
+    }
+
+    fn presents_disclosures(&self, bytes: &[u8]) -> bool {
+        ciris_persist::federation::erasable::split(bytes).is_some_and(|(_, set)| !set.is_empty())
+    }
+
+    async fn fetch_disclosures(
+        &self,
+        peer: &PeerRef,
+        row: &RowId,
+    ) -> Result<Option<Vec<Vec<u8>>>, PortError> {
+        use ciris_persist::ask::disclosures::Fetched;
+        let got = self
+            .engine
+            .fetch_disclosures(&peer.0.to_string(), &EngineRowId(row.0))
+            .await
+            .map_err(|e| PortError::Unavailable(format!("disclosures: {e}")))?;
+        // One answer for everything but a readable set: a stranger, a row
+        // still waiting, an undecided audience, an empty or erased set, and a
+        // set kept sealed all read as nothing.
+        Ok(match got {
+            Fetched::Disclosed(set) if !set.is_empty() => Some(set.disclosures),
+            _ => None,
+        })
+    }
+
+    async fn put_disclosures(
+        &self,
+        presenter: &PeerRef,
+        row: &RowId,
+        set: &[Vec<u8>],
+    ) -> Result<SetKept, PortError> {
+        use ciris_persist::ask::disclosures::KeepOutcome;
+        use ciris_persist::federation::erasable::DisclosureSet;
+        let set = DisclosureSet {
+            disclosures: set.to_vec(),
+        };
+        let out = self
+            .engine
+            .put_disclosures(&presenter.0.to_string(), &EngineRowId(row.0), &set)
+            .await
+            .map_err(|e| PortError::Unavailable(format!("disclosures: {e}")))?;
+        Ok(match out {
+            KeepOutcome::NoDisclosures => SetKept::Refused(Arc::from("no_disclosures")),
+            KeepOutcome::NoRow => SetKept::NoRow,
+            KeepOutcome::NotInAudience => SetKept::NotInAudience,
+            KeepOutcome::Withdrawn => SetKept::Withdrawn,
+            KeepOutcome::NotOpened(_) => SetKept::Refused(Arc::from("not_opened")),
+            KeepOutcome::NoTier(_) => SetKept::Refused(Arc::from("no_tier")),
+            KeepOutcome::Kept {
+                stored,
+                held,
+                erased,
+                ..
+            } => {
+                if stored.is_empty() && held.is_empty() && !erased.is_empty() {
+                    SetKept::Erased
+                } else {
+                    SetKept::Kept {
+                        new: stored.len(),
+                        held: held.len(),
+                    }
+                }
+            }
+        })
+    }
+
+    async fn disclosures_wanted_since(
+        &self,
+        cursor: Option<[u8; 32]>,
+        limit: u32,
+    ) -> Result<(Vec<RowId>, Option<[u8; 32]>), PortError> {
+        let Some(me) = self.dir().node_key_id() else {
+            return Ok((Vec::new(), cursor));
+        };
+        let (rows, next) = self
+            .engine
+            .disclosures_wanted_since(&me, cursor.as_ref(), limit)
+            .await
+            .map_err(|e| PortError::Unavailable(format!("disclosures: {e}")))?;
+        Ok((rows.into_iter().map(|r| RowId(r.0)).collect(), next))
     }
 
     async fn has(&self, id: &StatementId) -> Result<bool, PortError> {

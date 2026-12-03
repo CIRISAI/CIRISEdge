@@ -23,8 +23,8 @@ use super::{
     BootstrapHints, ChunkEntry, ContactCode, Cursor, DialHints, FeedItem, Holders, MayReceive,
     MayServe, MayShow, NodeAtAnswer, NodeRoute, NodeStanding, ObjectId, OnionRelayFacts,
     OwnerOutcome, Page, PeerRef, PlanStep, PortError, Published, PutOutcome, ReadAnswer,
-    RefusalName, RoomMember, RouteAnswer, RowId, Statement, StatementId, StorePort, WaitKind,
-    WriteOutcome,
+    RefusalName, RoomMember, RouteAnswer, RowId, SetKept, Statement, StatementId, StorePort,
+    WaitKind, WriteOutcome,
 };
 
 /// How [`MemStore`] derives ids from bytes. The statement id is always the
@@ -136,6 +136,26 @@ struct Inner {
     counters: Counters,
     blob: blob::BlobState,
     anchor: AnchorScript,
+    disc: DiscState,
+}
+
+/// The disclosure plane of a mem store: what it holds, what a tombstone or a
+/// withdrawal cut, and which rows a late reader may want.
+#[derive(Default)]
+struct DiscState {
+    /// The set each row's disclosures are kept as.
+    held: HashMap<RowId, Vec<Vec<u8>>>,
+    /// Rows whose set is erased (final).
+    erased: std::collections::HashSet<RowId>,
+    /// Rows with an admitted withdrawal.
+    withdrawn: std::collections::HashSet<RowId>,
+    /// Rows the store lists as wanting a set (while it holds none).
+    wanting: std::collections::BTreeSet<RowId>,
+    /// A set `put_disclosures` must equal for a row (its commitment).
+    commitment: HashMap<RowId, Vec<Vec<u8>>>,
+    /// Calls to `fetch_disclosures` and `put_disclosures`.
+    fetches: u64,
+    puts: Vec<(PeerRef, RowId, Vec<Vec<u8>>)>,
 }
 
 /// One recorded `admit_contact_owner` call: code, owner key record, binding.
@@ -448,6 +468,7 @@ impl MemStore {
                 onion_exits: Vec::new(),
                 counters: Counters::default(),
                 blob: blob::BlobState::default(),
+                disc: DiscState::default(),
                 anchor: AnchorScript::default(),
             }),
         }
@@ -786,6 +807,52 @@ impl MemStore {
         self.lock().counters
     }
 
+    /// Hold `set` as the disclosures of `row`.
+    pub fn hold_disclosures(&self, row: RowId, set: Vec<Vec<u8>>) {
+        let mut g = self.lock();
+        g.disc.held.insert(row, set);
+    }
+
+    /// The disclosures held for `row`.
+    #[must_use]
+    pub fn disclosures_of(&self, row: &RowId) -> Option<Vec<Vec<u8>>> {
+        self.lock().disc.held.get(row).cloned()
+    }
+
+    /// List `row` as a row a late reader wants the set of, until a set is held.
+    pub fn want_disclosures(&self, row: RowId) {
+        self.lock().disc.wanting.insert(row);
+    }
+
+    /// The set `row` commits to: a presented set must equal it.
+    pub fn commit_disclosures(&self, row: RowId, set: Vec<Vec<u8>>) {
+        self.lock().disc.commitment.insert(row, set);
+    }
+
+    /// Erase `row`'s set: held bytes go and nothing is kept again.
+    pub fn erase_disclosures(&self, row: RowId) {
+        let mut g = self.lock();
+        g.disc.held.remove(&row);
+        g.disc.erased.insert(row);
+    }
+
+    /// Hold an admitted withdrawal of `row`.
+    pub fn withdraw_row(&self, row: RowId) {
+        self.lock().disc.withdrawn.insert(row);
+    }
+
+    /// Calls to `fetch_disclosures`.
+    #[must_use]
+    pub fn disclosure_fetches(&self) -> u64 {
+        self.lock().disc.fetches
+    }
+
+    /// Every `put_disclosures` call: presenter, row, set.
+    #[must_use]
+    pub fn disclosure_puts(&self) -> Vec<(PeerRef, RowId, Vec<Vec<u8>>)> {
+        self.lock().disc.puts.clone()
+    }
+
     /// Make `get_for_peer` answer `None` for every id (a peer the audience
     /// excludes, an unknown id and a waiting row all look like this).
     pub fn refuse_peer_gets(&self, on: bool) {
@@ -832,6 +899,91 @@ impl StorePort for MemStore {
         let mut g = self.lock();
         g.counters.applies += 1;
         Ok(g.ingest(self.rule, statement, Some(offered_row_id)))
+    }
+
+    async fn fetch_disclosures(
+        &self,
+        peer: &PeerRef,
+        row: &RowId,
+    ) -> Result<Option<Vec<Vec<u8>>>, PortError> {
+        let mut g = self.lock();
+        g.disc.fetches += 1;
+        let Some(r) = g.rows.get(row) else {
+            return Ok(None);
+        };
+        let placed = match (&r.state, &r.audience) {
+            (State::Admitted, Audience::Everyone) => true,
+            (State::Admitted, Audience::Keys(k)) => k.contains(peer),
+            _ => false,
+        };
+        if !placed || g.disc.erased.contains(row) {
+            return Ok(None);
+        }
+        Ok(g.disc.held.get(row).filter(|s| !s.is_empty()).cloned())
+    }
+
+    async fn put_disclosures(
+        &self,
+        presenter: &PeerRef,
+        row: &RowId,
+        set: &[Vec<u8>],
+    ) -> Result<SetKept, PortError> {
+        let mut g = self.lock();
+        g.disc.puts.push((presenter.clone(), *row, set.to_vec()));
+        let Some(r) = g.rows.get(row) else {
+            return Ok(SetKept::NoRow);
+        };
+        let in_audience = match &r.audience {
+            Audience::Everyone => true,
+            Audience::Keys(k) => k.contains(presenter),
+        };
+        if !in_audience {
+            return Ok(SetKept::NotInAudience);
+        }
+        if g.disc.withdrawn.contains(row) {
+            return Ok(SetKept::Withdrawn);
+        }
+        if g.disc.erased.contains(row) {
+            return Ok(SetKept::Erased);
+        }
+        if g.disc.commitment.get(row).is_some_and(|c| c != set) {
+            return Ok(SetKept::Refused(Arc::from("not_opened")));
+        }
+        let held = g.disc.held.get(row).map_or(0, Vec::len);
+        g.disc.held.insert(*row, set.to_vec());
+        Ok(SetKept::Kept {
+            new: set.len().saturating_sub(held),
+            held: held.min(set.len()),
+        })
+    }
+
+    async fn disclosures_wanted_since(
+        &self,
+        cursor: Option<[u8; 32]>,
+        limit: u32,
+    ) -> Result<(Vec<RowId>, Option<[u8; 32]>), PortError> {
+        let g = self.lock();
+        let mut next = cursor;
+        let mut out = Vec::new();
+        let mut scanned = 0u32;
+        for row in &g.disc.wanting {
+            if cursor.is_some_and(|c| row.0 <= c) {
+                continue;
+            }
+            if scanned >= limit {
+                break;
+            }
+            scanned += 1;
+            next = Some(row.0);
+            let live = g.rows.contains_key(row)
+                && !g.disc.held.contains_key(row)
+                && !g.disc.erased.contains(row)
+                && !g.disc.withdrawn.contains(row);
+            if live {
+                out.push(*row);
+            }
+        }
+        Ok((out, next))
     }
 
     async fn get_for_peer(

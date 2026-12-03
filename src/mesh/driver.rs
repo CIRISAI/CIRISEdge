@@ -25,7 +25,7 @@
 //! and counted by the session and is advertised again on the peer's next
 //! refresh.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 #[cfg(any(test, feature = "mesh-harness"))]
 use std::sync::atomic::AtomicU64;
@@ -339,6 +339,69 @@ pub const TOKEN_KICKED: &str = "mesh_node_repl_kicked";
 /// Count: a feed read was smaller than the session asked (the load ladder).
 pub const TOKEN_PAGE_LOWERED: &str = "mesh_load_page_lowered";
 
+/// Count: a statement served to a peer that carried the row's disclosure set.
+pub const TOKEN_DISCLOSURE_PRESENTED: &str = "mesh_disclosure_presented";
+/// Count: a statement served to a peer bare.
+pub const TOKEN_DISCLOSURE_BARE: &str = "mesh_disclosure_bare";
+
+/// Statements whose refusal is a deletion duty, remembered across every
+/// session of the node and bounded; the oldest is forgotten first (the
+/// store still refuses it, so a lapse costs one apply, never a row).
+#[derive(Debug)]
+pub struct FinalBook {
+    max: usize,
+    inner: std::sync::Mutex<(BTreeSet<StatementId>, VecDeque<StatementId>)>,
+}
+
+impl FinalBook {
+    /// A book that holds at most `max` ids.
+    #[must_use]
+    pub fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max: max.max(1),
+            inner: std::sync::Mutex::new((BTreeSet::new(), VecDeque::new())),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (BTreeSet<StatementId>, VecDeque<StatementId>)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Remember `id`.
+    pub fn note(&self, id: StatementId) {
+        let mut g = self.lock();
+        if !g.0.insert(id) {
+            return;
+        }
+        g.1.push_back(id);
+        while g.1.len() > self.max {
+            if let Some(old) = g.1.pop_front() {
+                g.0.remove(&old);
+            }
+        }
+    }
+
+    /// Whether `id` is remembered as final.
+    #[must_use]
+    pub fn contains(&self, id: &StatementId) -> bool {
+        self.lock().0.contains(id)
+    }
+
+    /// How many ids are remembered.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.lock().0.len()
+    }
+
+    /// Whether none is.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// What the node's lifecycle and load ladder reach a running session by.
 #[derive(Debug, Clone)]
 pub struct DriverPulse {
@@ -375,6 +438,10 @@ pub struct DriverConfig {
     pub lane_changed: Option<watch::Receiver<u64>>,
     /// The node's kick and page cap. `None`: the session has neither.
     pub pulse: Option<DriverPulse>,
+    /// The late reader's re-wants, one per statement list, to every session.
+    pub rewants: Option<tokio::sync::broadcast::Sender<Vec<StatementId>>>,
+    /// The node's remembered final refusals (a deletion duty).
+    pub finals: Option<Arc<FinalBook>>,
 }
 
 impl Default for DriverConfig {
@@ -389,6 +456,8 @@ impl Default for DriverConfig {
             lane: None,
             lane_changed: None,
             pulse: None,
+            rewants: None,
+            finals: None,
         }
     }
 }
@@ -408,6 +477,7 @@ struct Ctx {
     retry_ms: u64,
     shutdown: watch::Receiver<bool>,
     row_book: Option<Arc<RowBook>>,
+    finals: Option<Arc<FinalBook>>,
 }
 
 impl Ctx {
@@ -489,6 +559,8 @@ struct Driver {
     lane_changed: Option<watch::Receiver<u64>>,
     /// The node's kick and page cap.
     pulse: Option<DriverPulse>,
+    /// The late reader's re-wants, subscribed when the session runs.
+    rewants: Option<tokio::sync::broadcast::Sender<Vec<StatementId>>>,
 }
 
 impl Driver {
@@ -501,6 +573,27 @@ impl Driver {
             }
         }
         Ok(())
+    }
+
+    /// A `Have` without the ids a deletion duty made final: they are never
+    /// wanted again from any peer. `None` when nothing is left of the frame.
+    fn without_final(&self, f: Frame) -> Option<Frame> {
+        let (Some(book), Frame::Have { entries }) = (&self.ctx.finals, &f) else {
+            return Some(f);
+        };
+        if book.is_empty() || !entries.iter().any(|e| book.contains(&StatementId(e.id.0))) {
+            return Some(f);
+        }
+        let kept: Vec<_> = entries
+            .iter()
+            .filter(|e| !book.contains(&StatementId(e.id.0)))
+            .copied()
+            .collect();
+        self.ctx.counters.add_by(
+            super::replicate::TOKEN_ROW_PURGE_TOMBSTONED_SKIPPED,
+            (entries.len() - kept.len()) as u64,
+        );
+        (!kept.is_empty()).then_some(Frame::Have { entries: kept })
     }
 
     #[allow(clippy::too_many_lines)]
@@ -579,6 +672,12 @@ impl Driver {
                 let has = self.ctx.retry(|| s.has(&statement_id)).await?;
                 Ok(vec![Event::Held { statement_id, has }])
             }
+            Action::NoteFinal { statement_id } => {
+                if let Some(book) = &self.ctx.finals {
+                    book.note(statement_id);
+                }
+                Ok(Vec::new())
+            }
             Action::Get { statement_id } => {
                 let found = self
                     .ctx
@@ -591,8 +690,12 @@ impl Driver {
                         })
                     })
                     .await?;
-                if found.is_none() {
-                    self.ctx.counters.add(TOKEN_GET_NOT_SERVED);
+                match &found {
+                    None => self.ctx.counters.add(TOKEN_GET_NOT_SERVED),
+                    Some(st) if s.presents_disclosures(&st.bytes) => {
+                        self.ctx.counters.add(TOKEN_DISCLOSURE_PRESENTED);
+                    }
+                    Some(_) => self.ctx.counters.add(TOKEN_DISCLOSURE_BARE),
                 }
                 Ok(vec![Event::Statement {
                     statement_id,
@@ -738,6 +841,10 @@ impl Driver {
         let mut link_rate = self.link_rate.take();
         let mut lane_changed = self.lane_changed.take();
         let mut kick = self.pulse.as_ref().map(|p| p.kick.clone());
+        let mut rewants = self
+            .rewants
+            .as_ref()
+            .map(tokio::sync::broadcast::Sender::subscribe);
         let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms.max(1)));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut shutdown_gone = false;
@@ -777,11 +884,32 @@ impl Driver {
                         (Ok(_), None) => {}
                     }
                 }
+                r = async {
+                    match rewants.as_mut() {
+                        Some(rx) => Some(rx.recv().await),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match r {
+                        Some(Ok(ids)) => {
+                            stop = self.handle(Event::WantAgain { ids }).await.err();
+                        }
+                        // A lagging session misses some re-wants; the late
+                        // reader asks again within its bound.
+                        Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                        Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) | None => {
+                            rewants = None;
+                        }
+                    }
+                }
                 f = frames_in.recv() => {
                     match f {
                         Some(f) => {
                             let now_ms = clock.now_ms();
-                            stop = self.handle(Event::Frame { frame: &f, now_ms }).await.err();
+                            let f = self.without_final(f);
+                            if let Some(f) = f {
+                                stop = self.handle(Event::Frame { frame: &f, now_ms }).await.err();
+                            }
                         }
                         None => stop = Some(Stop::Closed),
                     }
@@ -957,6 +1085,7 @@ pub async fn run_peer(
             retry_ms: cfg.store_retry_ms,
             shutdown: shutdown.clone(),
             row_book: cfg.row_book.clone(),
+            finals: cfg.finals.clone(),
         },
         admitted,
         outbox: Outbox::default(),
@@ -965,6 +1094,7 @@ pub async fn run_peer(
         link_rate: cfg.link_rate,
         lane_changed: cfg.lane_changed,
         pulse: cfg.pulse,
+        rewants: cfg.rewants,
     };
     driver
         .run(frames_in, frames_out, changed, clock, cfg.tick_ms, shutdown)
@@ -1009,6 +1139,8 @@ mod tests {
             lane: None,
             lane_changed: None,
             pulse: None,
+            rewants: None,
+            finals: None,
             replicate: fast(),
             tick_ms: 5,
             store_retry_ms: 2,
@@ -1022,6 +1154,7 @@ mod tests {
         port: Arc<dyn StorePort>,
         wake: Arc<AdmittedWake>,
         counters: Arc<Counters>,
+        finals: Option<Arc<FinalBook>>,
     }
 
     fn node(name: &str) -> Node {
@@ -1032,6 +1165,7 @@ mod tests {
             mem,
             wake: Arc::new(AdmittedWake::new()),
             counters: Arc::new(Counters::default()),
+            finals: None,
         }
     }
 
@@ -1115,6 +1249,7 @@ mod tests {
             let cfg = DriverConfig {
                 link_rate: None,
                 counters: Arc::clone(&me.counters),
+                finals: me.finals.clone(),
                 ..dcfg()
             };
             tokio::spawn(run_peer(
@@ -1214,6 +1349,52 @@ mod tests {
         link.stop.send(true).unwrap();
         link.a.await.unwrap();
         link.b.await.unwrap();
+    }
+
+    /// Catches a deletion duty that is asked for again: the store refuses a
+    /// row as `purge_tombstoned`, the id is remembered across sessions, and a
+    /// second peer that offers it is never asked for it, however many peers
+    /// hold it.
+    #[tokio::test]
+    async fn a_tombstoned_row_is_not_wanted_again_from_any_peer() {
+        let (a1, a2, mut b) = (node("urn:a1"), node("urn:a2"), node("urn:b"));
+        let finals = FinalBook::new(16);
+        b.finals = Some(Arc::clone(&finals));
+        let (id, row) = a1.put(b"erased row");
+        a2.put(b"erased row");
+        b.mem
+            .refuse_row(row, crate::store_port::PURGE_TOMBSTONED, false);
+        let l1 = connect(&a1, &b, 8, None, (None, None));
+        until("the refusal is final", || finals.contains(&id)).await;
+        assert_eq!(b.counters.get("mesh_row_purge_tombstoned_final"), 1);
+        let asked = a2.mem.counters().gets_for_peer;
+        let l2 = connect(&a2, &b, 8, None, (None, None));
+        until("the second peer's offer is skipped", || {
+            b.counters.get("mesh_row_purge_tombstoned_skipped") >= 1
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(a2.mem.counters().gets_for_peer, asked, "never wanted again");
+        assert!(!b.ids().contains(&id));
+        for l in [l1, l2] {
+            l.stop.send(true).unwrap();
+            l.a.await.unwrap();
+            l.b.await.unwrap();
+        }
+    }
+
+    /// Catches a memory of final refusals with no bound: at most its size,
+    /// the oldest forgotten first.
+    #[test]
+    fn the_final_book_is_bounded_oldest_out() {
+        let book = FinalBook::new(3);
+        for n in 1..=5u8 {
+            book.note(StatementId([n; 32]));
+        }
+        book.note(StatementId([5; 32]));
+        assert_eq!(book.len(), 3);
+        assert!(!book.contains(&StatementId([1; 32])));
+        assert!(book.contains(&StatementId([3; 32])) && book.contains(&StatementId([5; 32])));
     }
 
     /// Catches a node that cannot relay, and a row that reaches a node its

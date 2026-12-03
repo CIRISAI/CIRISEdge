@@ -506,3 +506,84 @@ mod props {
         }
     }
 }
+
+/// A disclosure set encodes to its length-prefixed form and back, and nothing
+/// that is not exactly one set within the bounds decodes.
+#[test]
+fn a_disclosure_set_round_trips_and_a_malformed_one_does_not_decode() {
+    let set = vec![vec![1u8; 3], vec![2u8; 40_000], vec![3u8; 1]];
+    let b = encode_set(&set).unwrap();
+    assert_eq!(decode_set(&b), Some(set));
+    assert_eq!(encode_set(&[]), None, "empty");
+    assert_eq!(encode_set(&[vec![]]), None, "an empty disclosure");
+    assert_eq!(encode_set(&vec![vec![1u8]; MAX_DISC_COUNT + 1]), None);
+    assert!(encode_set(&[vec![0u8; MAX_DISC_SET_LEN as usize]]).is_none());
+    assert_eq!(decode_set(&[]), None);
+    assert_eq!(decode_set(&[0, 0]), None, "no count");
+    let mut trailing = b.clone();
+    trailing.push(0);
+    assert_eq!(decode_set(&trailing), None);
+    for cut in 0..b.len().min(60) {
+        assert_eq!(decode_set(&b[..cut]), None, "cut {cut}");
+    }
+    // A length that runs past the end.
+    assert_eq!(decode_set(&[0, 1, 0xff, 0xff, 0xff, 0xff, 1]), None);
+}
+
+/// The disclosure frames hold their bounds at the limit and one past it.
+#[test]
+fn the_disclosure_frames_round_trip_and_hold_their_bounds() {
+    round(&BlobFrame::DiscFetch {
+        tag: u32::MAX,
+        row_id: rid(7),
+    });
+    round(&BlobFrame::DiscMiss { tag: 0 });
+    let ok = BlobFrame::DiscPiece {
+        tag: 1,
+        offset: MAX_DISC_SET_LEN - 5,
+        total: MAX_DISC_SET_LEN,
+        bytes: Arc::from(vec![1u8; 5]),
+    };
+    round(&ok);
+    for bad in [
+        BlobFrame::DiscPiece {
+            tag: 1,
+            offset: 0,
+            total: MAX_DISC_SET_LEN + 1,
+            bytes: Arc::from(vec![1u8; 5]),
+        },
+        BlobFrame::DiscPiece {
+            tag: 1,
+            offset: 3,
+            total: 5,
+            bytes: Arc::from(vec![1u8; 5]),
+        },
+        BlobFrame::DiscPiece {
+            tag: 1,
+            offset: 0,
+            total: 10,
+            bytes: Arc::from(Vec::<u8>::new()),
+        },
+        BlobFrame::DiscPiece {
+            tag: 1,
+            offset: 0,
+            total: MAX_DISC_SET_LEN,
+            bytes: Arc::from(vec![1u8; MAX_PIECE_LEN + 1]),
+        },
+    ] {
+        assert!(bad.encode().is_err(), "{bad:?}");
+    }
+    // The decoder refuses what the encoder would not have written.
+    let mut piece = Vec::from(DISC_PIECE_MAGIC);
+    piece.push(FRAME_VERSION);
+    piece.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 5, 0, 5, 1, 2, 3, 4, 5]);
+    assert!(BlobFrame::decode(&piece).is_err(), "piece past the total");
+    let mut fetch = BlobFrame::DiscFetch {
+        tag: 1,
+        row_id: rid(1),
+    }
+    .encode()
+    .unwrap();
+    fetch.push(0);
+    assert_eq!(BlobFrame::decode(&fetch), Err(DecodeError::TrailingBytes));
+}

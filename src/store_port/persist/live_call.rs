@@ -23,7 +23,7 @@ use super::live_tests::{now_ms, real_node, real_node_as, RealNode};
 use crate::store_port::{peer_thumbprint, room_group_id, PeerRef, RoomMember, RowId, StorePort};
 
 /// Wait for a condition on counters or store state; never a fixed sleep.
-async fn until<F, Fut>(what: &str, secs: u64, mut f: F)
+pub(super) async fn until<F, Fut>(what: &str, secs: u64, mut f: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
@@ -423,7 +423,7 @@ async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
 
 /// A request signer for this witness: a keyed digest over the node's own key
 /// record (the proof scheme is the host's; the node only carries it).
-struct WitnessSigner(Vec<u8>);
+pub(super) struct WitnessSigner(pub(super) Vec<u8>);
 
 fn witness_proof(key: &[u8], preimage: &[u8]) -> Vec<u8> {
     use sha2::{Digest, Sha256};
@@ -440,7 +440,7 @@ impl crate::mesh::node::RequestSigner for WitnessSigner {
     }
 }
 
-struct WitnessVerifier;
+pub(super) struct WitnessVerifier;
 
 impl crate::mesh::request::ProofVerifier for WitnessVerifier {
     fn verify(

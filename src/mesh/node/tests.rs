@@ -177,6 +177,8 @@ fn driver_cfg(tick_ms: u64, replicate: ReplicateConfig) -> DriverConfig {
         lane: None,
         lane_changed: None,
         pulse: None,
+        rewants: None,
+        finals: None,
         replicate,
         tick_ms,
         store_retry_ms: 2,
@@ -2897,3 +2899,176 @@ async fn node_a_cause_is_counted_when_the_far_end_closes_first() {
 
 #[path = "lifecycle_tests.rs"]
 mod lifecycle_tests;
+
+// ---- disclosure sets on the bulk link (CC 2.6.1.10) ------------------------
+
+/// A set over 16 KiB, as two disclosures of 10 KiB each.
+fn big_set() -> Vec<Vec<u8>> {
+    vec![vec![0x5a; 10 * 1024], vec![0xa5; 10 * 1024]]
+}
+
+/// A bulk pair whose bulk link is up at both ends, with the blob wire on.
+async fn disclosure_pair() -> (Spec, Spec, MeshHandle, MeshHandle) {
+    let (a, b, ma, mb) = bulk_pair(true, true, false, true, true).await;
+    eventually("the bulk link carries replication at both ends", || async {
+        totals(&ma, "mesh_bulk_repl_started") >= 1 && totals(&mb, "mesh_bulk_repl_started") >= 1
+    })
+    .await;
+    (a, b, ma, mb)
+}
+
+/// Both stores hold the one row; returns its id. A holds `set` for it.
+async fn row_with_set(a: &Spec, b: &Spec, set: Vec<Vec<u8>>) -> crate::store_port::RowId {
+    let bytes = b"row with a blind note".to_vec();
+    let (_, row) = a.store.ids_for(&bytes).unwrap();
+    a.store.put(Arc::from(&bytes[..]), None).await.unwrap();
+    b.store.put(Arc::from(&bytes[..]), None).await.unwrap();
+    a.store.hold_disclosures(row, set);
+    row
+}
+
+/// Would catch a set over 16 KiB that cannot cross: a member holding the row
+/// bare fetches the set from the holder on the bulk link, the holder serves it
+/// in pieces, and the store keeps it from the holder as the presenter.
+#[tokio::test]
+async fn a_member_fetches_a_set_over_16_kib_on_the_bulk_link_and_the_store_keeps_it() {
+    let (a, b, ma, mb) = disclosure_pair().await;
+    let set = big_set();
+    let row = row_with_set(&a, &b, set.clone()).await;
+    assert_eq!(mb.fetch_disclosures(row).await, 1);
+    eventually("B keeps the set", || async {
+        b.store.disclosures_of(&row) == Some(set.clone())
+    })
+    .await;
+    assert_eq!(totals(&mb, "mesh_disclosure_fetch_sent"), 1);
+    assert_eq!(totals(&ma, "mesh_disclosure_fetch_served"), 1);
+    assert_eq!(totals(&mb, "mesh_disclosure_set_kept"), 1);
+    let puts = b.store.disclosure_puts();
+    assert_eq!(puts.len(), 1);
+    assert_eq!(puts[0].0, a.me, "the holder is the presenter");
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a refused presenter asked again: the presenter is outside the
+/// row's audience at the requester, the store refuses the set, and the same
+/// peer is not asked for that row again.
+#[tokio::test]
+async fn a_fetched_set_from_a_presenter_outside_the_audience_is_refused_and_not_retried() {
+    let (a, b, ma, mb) = disclosure_pair().await;
+    let row = row_with_set(&a, &b, big_set()).await;
+    b.store.set_audience(
+        row,
+        Audience::Keys(BTreeSet::from([PeerRef::new("urn:somebody-else")])),
+    );
+    assert_eq!(mb.fetch_disclosures(row).await, 1);
+    eventually("the set is refused", || async {
+        totals(&mb, "mesh_disclosure_set_refused") == 1
+    })
+    .await;
+    assert_eq!(b.store.disclosures_of(&row), None);
+    assert_eq!(mb.fetch_disclosures(row).await, 0, "not asked again");
+    assert_eq!(totals(&mb, "mesh_disclosure_fetch_sent"), 1);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a set kept under a tombstone: the store says erased, nothing is
+/// kept and the refusal is counted.
+#[tokio::test]
+async fn a_fetched_set_under_a_tombstone_is_not_kept() {
+    let (a, b, ma, mb) = disclosure_pair().await;
+    let row = row_with_set(&a, &b, big_set()).await;
+    b.store.erase_disclosures(row);
+    assert_eq!(mb.fetch_disclosures(row).await, 1);
+    eventually("the set is refused", || async {
+        totals(&mb, "mesh_disclosure_set_refused") == 1
+    })
+    .await;
+    assert_eq!(b.store.disclosures_of(&row), None);
+    assert_eq!(totals(&mb, "mesh_disclosure_set_kept"), 0);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a refusal that tells why: a peer the row is not placed for and
+/// a row the holder does not hold get the same answer, counted the same, and
+/// no set moves.
+#[tokio::test]
+async fn a_stranger_fetching_a_set_gets_the_same_refusal_as_an_unknown_row() {
+    let (a, b, ma, mb) = disclosure_pair().await;
+    let row = row_with_set(&a, &b, big_set()).await;
+    a.store.set_audience(
+        row,
+        Audience::Keys(BTreeSet::from([PeerRef::new("urn:somebody-else")])),
+    );
+    let unknown = crate::store_port::RowId([0xee; 32]);
+    assert_eq!(mb.fetch_disclosures(row).await, 1);
+    assert_eq!(mb.fetch_disclosures(unknown).await, 1);
+    eventually("both are refused alike", || async {
+        totals(&ma, "mesh_disclosure_fetch_refused") == 2
+            && totals(&mb, "mesh_disclosure_fetch_missed") == 2
+    })
+    .await;
+    assert_eq!(totals(&ma, "mesh_disclosure_fetch_served"), 0);
+    assert_eq!(b.store.disclosures_of(&row), None);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a fetch sent on a shaped link: with no bulk link up, the only
+/// link is shaped, the fetch is not sent, and it ends by name.
+#[tokio::test]
+async fn no_disclosure_fetch_is_sent_on_a_shaped_link() {
+    let (a, b, ma, mb) = bulk_pair(false, false, false, true, true).await;
+    let row = row_with_set(&a, &b, big_set()).await;
+    assert_eq!(mb.fetch_disclosures(row).await, 0);
+    assert_eq!(totals(&mb, "mesh_disclosure_fetch_no_bulk_link"), 1);
+    assert_eq!(totals(&mb, "mesh_disclosure_fetch_sent"), 0);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(totals(&ma, "mesh_disclosure_fetch_served"), 0);
+    assert_eq!(totals(&ma, "mesh_disclosure_fetch_refused"), 0);
+    assert_eq!(b.store.disclosures_of(&row), None);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a fetch that waits for a link that is not there: a node with no
+/// link at all ends the fetch by name at once.
+#[tokio::test]
+async fn a_disclosure_fetch_without_a_bulk_link_ends_by_name() {
+    let net = MemNet::new(83);
+    let a = spec(&net, "fetch-alone", 0xB3);
+    let mut cfg = config(&a, a.layer.clone(), vec![]);
+    cfg.wire.blob = Some(crate::mesh::wire::blob::BlobWireConfig::default());
+    let m = Mesh::start(cfg).await.unwrap();
+    assert_eq!(
+        m.fetch_disclosures(crate::store_port::RowId([1; 32])).await,
+        0
+    );
+    assert_eq!(totals(&m, "mesh_disclosure_fetch_no_bulk_link"), 1);
+    m.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a late reader that never asks: a row held bare that the store
+/// lists as wanted is asked of the peers again, once its set is readable, and
+/// the holder serves it through `get_for_peer`.
+#[tokio::test]
+async fn a_late_reader_wants_a_row_again_once_its_disclosure_is_readable() {
+    let (a, b, ma, mb) = bulk_pair(true, true, false, true, false).await;
+    let bytes = b"late row".to_vec();
+    let (_, row) = a.store.ids_for(&bytes).unwrap();
+    a.store.put(Arc::from(&bytes[..]), None).await.unwrap();
+    b.store.put(Arc::from(&bytes[..]), None).await.unwrap();
+    let before = a.store.counters().gets_for_peer;
+    // The store lists the row as wanted: B may now read its set.
+    b.store.want_disclosures(row);
+    mb.store_changed();
+    eventually("B asked its peer for the row again", || async {
+        totals(&mb, "mesh_disclosure_rewant") >= 1 && a.store.counters().gets_for_peer > before
+    })
+    .await;
+    assert_eq!(a.store.counters().gets, 0, "served through get_for_peer");
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}

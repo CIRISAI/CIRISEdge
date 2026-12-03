@@ -7,6 +7,7 @@ pub mod anchor;
 pub mod blob;
 pub mod call;
 pub mod direct;
+pub mod disclosure;
 pub mod hidden;
 pub mod mailbox;
 pub mod onion;

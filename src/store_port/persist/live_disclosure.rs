@@ -36,6 +36,11 @@ struct Fixture {
 /// Two nodes in one private-or-public room (A founded it), an outsider, and
 /// a chat row A put WITH its disclosure set.
 async fn fixture(seed: u8) -> Fixture {
+    fixture_with(seed, 33).await
+}
+
+/// [`fixture`] with a blind note of `note_len` bytes.
+async fn fixture_with(seed: u8, note_len: usize) -> Fixture {
     let (a, b, outsider) = (
         real_node(seed).await,
         real_node(seed + 1).await,
@@ -63,7 +68,7 @@ async fn fixture(seed: u8) -> Fixture {
     };
     let body = Value::Map(vec![(
         Value::Text("note".into()),
-        Value::Text("a free-text note about the member".into()),
+        Value::Text("n".repeat(note_len)),
     )]);
     let blind = content_row(&pen, "chat:message:v1", &body, &facts).expect("a blind row");
     assert_eq!(blind.disclosures.disclosures.len(), 1);
@@ -302,4 +307,149 @@ async fn apply_names_the_peer_as_presenter() {
             .await
             .expect("fetch");
     assert_eq!(got, Fetched::Disclosed(f.set.clone()));
+}
+
+// ---- over the mesh: the bulk link and the late reader ----------------------
+
+use std::time::Duration;
+
+use crate::mesh::late_reader::LateReaderConfig;
+use crate::mesh::link::mem::MemNet;
+use crate::mesh::link::LinkLayer;
+use crate::mesh::node::tests::{shaping_on, OneHop};
+use crate::mesh::node::{Mesh, MeshHandle};
+use crate::mesh::wire::blob::BlobWireConfig;
+
+use super::live_call::{until, WitnessSigner, WitnessVerifier};
+
+struct Net {
+    f: Fixture,
+    ma: MeshHandle,
+    mb: MeshHandle,
+}
+
+/// The fixture's two nodes, run as meshes over a shaped pair with a bulk link
+/// beside it and the blob wire on, with A holding a blind row whose set is
+/// `note_len` bytes long, and B holding the row bare.
+async fn net(seed: u8, net_seed: u64, note_len: usize, late: bool) -> Net {
+    let f = fixture_with(seed, note_len).await;
+    // B holds the row bare before replication starts: replication offers a
+    // held row nothing, so only the late reader or a fetch can bring the set.
+    f.b.store
+        .put(Arc::from(&f.bare[..]), None)
+        .await
+        .expect("B holds the row bare");
+    let mesh_net = MemNet::new(net_seed);
+    let mut meshes = Vec::new();
+    for (i, n) in [&f.a, &f.b].into_iter().enumerate() {
+        let layer: Arc<dyn LinkLayer> = Arc::new(OneHop {
+            inner: mesh_net.node_with_keys(
+                n.dest,
+                crate::mesh::link::PeerKeys {
+                    reticulum_x25519: n.seed,
+                    reticulum_ed25519: [n.seed[0].wrapping_add(1); 32],
+                },
+            ),
+        });
+        let mut cfg =
+            super::live_tests::mesh_config(n, layer, if i == 0 { vec![f.b.dest] } else { vec![] });
+        cfg.shaping = shaping_on();
+        cfg.wire.blob = Some(BlobWireConfig::default());
+        cfg.signer = Arc::new(WitnessSigner(n.record.clone()));
+        cfg.verifier = Arc::new(WitnessVerifier);
+        cfg.wire.late_reader = late.then(|| LateReaderConfig {
+            tick_ms: 500,
+            pass_gap_ms: 100,
+            gap_ms: 300,
+            ..LateReaderConfig::default()
+        });
+        meshes.push(Mesh::start(cfg).await.unwrap());
+    }
+    let mb = meshes.pop().unwrap();
+    let ma = meshes.pop().unwrap();
+    until("both know each other, shaped", 60, || async {
+        ma.knows_peer(&PeerRef::new(&f.b.key))
+            && mb.knows_peer(&PeerRef::new(&f.a.key))
+            && ma.shaped_links() == 1
+            && mb.shaped_links() == 1
+    })
+    .await;
+    let started = |m: &MeshHandle| {
+        m.metrics_totals()
+            .get("mesh_bulk_repl_started")
+            .copied()
+            .unwrap_or(0)
+    };
+    until("the bulk link carries replication", 60, || async {
+        started(&ma) >= 1 && started(&mb) >= 1
+    })
+    .await;
+    std::mem::forget(mesh_net);
+    Net { f, ma, mb }
+}
+
+fn total(m: &MeshHandle, token: &str) -> u64 {
+    m.metrics_totals().get(token).copied().unwrap_or(0)
+}
+
+/// A set over 16 KiB is served bare in the row and moves on the bulk link: B
+/// fetches it from A, and persist admits it from A as the presenter.
+#[tokio::test]
+async fn a_member_fetches_a_set_over_16_kib_on_the_bulk_link_and_persist_admits_it() {
+    let n = net(0xc0, 97, 20_000, false).await;
+    let f = &n.f;
+    let reader = PeerRef::new(&f.b.key);
+    // Over 16 KiB, the row travels bare to the reader.
+    let sent =
+        f.a.store
+            .get_for_peer(&reader, &f.id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(set_of(&sent.bytes).is_empty(), "a big set is not inlined");
+    f.b.store
+        .put(Arc::from(&f.bare[..]), None)
+        .await
+        .expect("B holds the row bare");
+    let before =
+        f.b.store
+            .engine
+            .fetch_disclosures(&f.b.key, &EngineRowId(f.row.0))
+            .await
+            .unwrap();
+    assert_eq!(before, Fetched::Disclosed(DisclosureSet::default()));
+    assert_eq!(n.mb.fetch_disclosures(f.row).await, 1);
+    until("B holds the set", 60, || async {
+        f.b.store
+            .engine
+            .fetch_disclosures(&f.b.key, &EngineRowId(f.row.0))
+            .await
+            .is_ok_and(|g| g == Fetched::Disclosed(f.set.clone()))
+    })
+    .await;
+    assert_eq!(total(&n.mb, "mesh_disclosure_set_kept"), 1);
+    assert_eq!(total(&n.ma, "mesh_disclosure_fetch_served"), 1);
+    // The outsider fetches nothing: it holds no bulk link and no row.
+    n.ma.shutdown(Duration::from_secs(2)).await;
+    n.mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// A late reader: B holds the row bare, may now read its set (a member of the
+/// room), asks its peer for the row again, and A presents it with the set.
+#[tokio::test]
+async fn a_late_reader_gets_the_set_from_the_peer_that_holds_it() {
+    let n = net(0xc4, 98, 200, true).await;
+    let f = &n.f;
+    n.mb.store_changed();
+    until("B holds the set", 60, || async {
+        f.b.store
+            .engine
+            .fetch_disclosures(&f.b.key, &EngineRowId(f.row.0))
+            .await
+            .is_ok_and(|g| g == Fetched::Disclosed(f.set.clone()))
+    })
+    .await;
+    assert!(total(&n.mb, "mesh_disclosure_rewant") >= 1);
+    n.ma.shutdown(Duration::from_secs(2)).await;
+    n.mb.shutdown(Duration::from_secs(2)).await;
 }

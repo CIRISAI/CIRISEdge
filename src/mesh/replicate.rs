@@ -153,6 +153,20 @@ pub const TOKEN_ROW_RETRY: &str = "mesh_row_retry";
 pub const TOKEN_ROW_SLOW: &str = "mesh_row_slow";
 /// Count: a `Miss` arrived.
 pub const TOKEN_MISS_RECEIVED: &str = "mesh_miss_received";
+/// Count: a late reader's re-want of a row already held was sent.
+pub const TOKEN_REWANT_SENT: &str = "mesh_disclosure_rewant";
+/// Count: a re-want the session had no room for (the late reader asks again
+/// within its own bound).
+pub const TOKEN_REWANT_DROPPED: &str = "mesh_disclosure_rewant_dropped";
+/// Re-wants remembered for a late answer.
+const LATE_ONCE_MAX: usize = 64;
+/// Count: a re-want that was answered `Miss`, or not at all: never owed.
+pub const TOKEN_REWANT_MISSED: &str = "mesh_disclosure_rewant_missed";
+/// Count: a refusal that is a deletion duty: final, remembered across
+/// sessions, never wanted again from any peer.
+pub const TOKEN_ROW_PURGE_TOMBSTONED_FINAL: &str = "mesh_row_purge_tombstoned_final";
+/// Count: a want skipped because its id is a remembered final refusal.
+pub const TOKEN_ROW_PURGE_TOMBSTONED_SKIPPED: &str = "mesh_row_purge_tombstoned_skipped";
 /// Count: a want timed out and was sent once more.
 pub const TOKEN_WANT_TIMEOUT_RETRY: &str = "mesh_want_timeout_retry";
 /// Count: a want timed out twice and is now owed: wanted again with backoff,
@@ -483,6 +497,13 @@ pub enum Event<'a> {
         /// What the store did.
         outcome: PutOutcome,
     },
+    /// A late reader wants these held statements again: their rows now have
+    /// a disclosure set this node may read, and the peer may present it.
+    /// Each is asked for once, and never owed.
+    WantAgain {
+        /// The statements.
+        ids: Vec<StatementId>,
+    },
     /// The store admitted something new, or an audience changed.
     StoreChanged,
     /// The link to the peer is down.
@@ -532,6 +553,12 @@ pub enum Action {
     /// Ask the store whether it holds this statement, and feed back
     /// `Event::Held`.
     Has {
+        /// The statement.
+        statement_id: StatementId,
+    },
+    /// This statement's refusal is a deletion duty and final: remember it
+    /// across sessions, so no peer is asked for it again.
+    NoteFinal {
         /// The statement.
         statement_id: StatementId,
     },
@@ -673,6 +700,9 @@ struct WantState {
     attempts: u32,
     retried: bool,
     applying: Vec<Arc<[u8]>>,
+    /// A late reader's re-want of a row already held: asked once, never
+    /// owed, never retried by the session (the late-reader task bounds it).
+    once: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -801,6 +831,8 @@ pub struct PeerSession {
     /// Ids whose row this session took lately, so a late second copy is a
     /// duplicate, not an unsolicited row. Bounded.
     recent_rows: BTreeSet<StatementId>,
+    /// Re-wants that timed out: a late answer to one is still the answer.
+    late_once: VecDeque<StatementId>,
     recent_order: VecDeque<StatementId>,
     /// Repeating passes begun on this session, ever.
     passes_run: u64,
@@ -914,6 +946,7 @@ impl PeerSession {
             readv_interval: 0,
             in_pass: false,
             recent_rows: BTreeSet::new(),
+            late_once: VecDeque::new(),
             recent_order: VecDeque::new(),
             passes_run: 0,
             single_floor: None,
@@ -1053,6 +1086,7 @@ impl PeerSession {
             Event::AppliedObject { object_id, outcome } => {
                 self.on_applied_object(object_id, &outcome, &mut a);
             }
+            Event::WantAgain { ids } => self.on_want_again(&ids, &mut a),
             Event::StoreChanged => self.on_store_changed(&mut a),
             Event::LaneChanged => self.rewind(None, &mut a),
         }
@@ -1318,6 +1352,12 @@ impl PeerSession {
             let Some(w) = self.wanted.get_mut(&id) else {
                 continue;
             };
+            if w.once {
+                self.wanted.remove(&id);
+                self.note_late_once(id);
+                count(a, TOKEN_REWANT_MISSED);
+                continue;
+            }
             if w.retried {
                 let attempts = w.attempts;
                 let class = w.class;
@@ -2100,6 +2140,43 @@ impl PeerSession {
         }
     }
 
+    fn note_late_once(&mut self, id: StatementId) {
+        if self.late_once.len() >= LATE_ONCE_MAX {
+            self.late_once.pop_front();
+        }
+        self.late_once.push_back(id);
+    }
+
+    fn on_want_again(&mut self, ids: &[StatementId], a: &mut Vec<Action>) {
+        if !self.link_up {
+            return;
+        }
+        let mut sent: Vec<(u8, frame::StatementId)> = Vec::new();
+        for id in ids {
+            if self.known_want(id) {
+                continue;
+            }
+            if self.wanted.len() >= self.bound(self.cfg.max_in_flight, 2) {
+                count(a, TOKEN_REWANT_DROPPED);
+                continue;
+            }
+            self.wanted.insert(
+                *id,
+                WantState {
+                    class: 2,
+                    sent_at: self.now,
+                    attempts: 0,
+                    retried: true,
+                    applying: Vec::new(),
+                    once: true,
+                },
+            );
+            count(a, TOKEN_REWANT_SENT);
+            sent.push((2, to_wire(*id)));
+        }
+        self.send_wants(&sent, a);
+    }
+
     fn on_held(&mut self, id: StatementId, has: bool, a: &mut Vec<Action>) {
         if let Some((class, attempts)) = self.owed_checking.remove(&id) {
             if has {
@@ -2151,6 +2228,7 @@ impl PeerSession {
                         attempts,
                         retried: false,
                         applying: Vec::new(),
+                        once: false,
                     },
                 );
                 ids.push((class, to_wire(id)));
@@ -2217,6 +2295,7 @@ impl PeerSession {
                     attempts,
                     retried: false,
                     applying: Vec::new(),
+                    once: false,
                 },
             );
             return;
@@ -2247,6 +2326,11 @@ impl PeerSession {
                 continue;
             };
             if !w.applying.is_empty() {
+                continue;
+            }
+            if w.once {
+                self.wanted.remove(&id);
+                count(a, TOKEN_REWANT_MISSED);
                 continue;
             }
             let attempts = w.attempts;
@@ -2288,6 +2372,24 @@ impl PeerSession {
         // longer than the want timer), it is the row we wanted: take it as the
         // answer, never count it as unsolicited.
         if !self.wanted.contains_key(&id) {
+            // A re-want timed out on a slow link: its row is still the
+            // answer when it comes, taken once, never asked for again.
+            if let Some(i) = self.late_once.iter().position(|x| *x == id) {
+                self.late_once.remove(i);
+                self.wanted.insert(
+                    id,
+                    WantState {
+                        class: 2,
+                        sent_at: self.now,
+                        attempts: 0,
+                        retried: true,
+                        applying: Vec::new(),
+                        once: true,
+                    },
+                );
+            }
+        }
+        if !self.wanted.contains_key(&id) {
             if let Some(o) = self.owed.remove(&id) {
                 self.wanted.insert(
                     id,
@@ -2297,6 +2399,7 @@ impl PeerSession {
                         attempts: o.attempts,
                         retried: true,
                         applying: Vec::new(),
+                        once: false,
                     },
                 );
             }
@@ -2794,6 +2897,7 @@ impl PeerSession {
         }
         let attempts = w.attempts;
         let class = w.class;
+        let once = w.once;
         let done = w.applying.is_empty();
         match outcome {
             PutOutcome::Admitted | PutOutcome::AlreadyHeld => {
@@ -2806,6 +2910,9 @@ impl PeerSession {
                     return;
                 }
                 self.wanted.remove(&id);
+                if once {
+                    return;
+                }
                 // Not kept and never a refusal: owed for as long as the
                 // session lives, with a backoff and no cap.
                 let delay = backoff(
@@ -2816,11 +2923,14 @@ impl PeerSession {
                 self.owe(id, class, attempts, delay, a);
                 return;
             }
-            PutOutcome::Refused { retryable, .. } => {
+            PutOutcome::Refused { retryable, name } => {
                 if !done {
                     return;
                 }
                 self.wanted.remove(&id);
+                if once && *retryable {
+                    return;
+                }
                 if *retryable {
                     let delay = backoff(
                         self.cfg.min_retry_ms,
@@ -2832,6 +2942,10 @@ impl PeerSession {
                 } else {
                     self.remember_given_up(id);
                     count(a, TOKEN_ROW_REFUSED);
+                    if &*name.0 == crate::store_port::PURGE_TOMBSTONED {
+                        count(a, TOKEN_ROW_PURGE_TOMBSTONED_FINAL);
+                        a.push(Action::NoteFinal { statement_id: id });
+                    }
                 }
                 return;
             }
@@ -3369,7 +3483,7 @@ mod tests {
                 Action::Count { token } => {
                     *self.counts.entry((who, token)).or_default() += 1;
                 }
-                Action::WakeAt { .. } => {}
+                Action::WakeAt { .. } | Action::NoteFinal { .. } => {}
             }
         }
 
@@ -6523,5 +6637,163 @@ mod tests {
         let acts = st.changed(&mut s);
         assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 1, "{acts:?}");
         assert!(have_ids(&acts).contains(&sid(1)));
+    }
+
+    // ---- a late reader's re-want ----
+
+    fn wants_in(acts: &[Action]) -> Vec<StatementId> {
+        classed(acts)
+            .into_iter()
+            .filter_map(|(_, f)| match f {
+                Frame::Want { ids } => Some(ids.iter().map(from_wire).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn session_up() -> PeerSession {
+        let mut s = PeerSession::new(crate::store_port::PeerRef::new("urn:p"), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        s
+    }
+
+    /// Would catch a re-want that is not sent, or sent for an id already
+    /// wanted: a held statement is asked for once, and a second ask for the
+    /// same id while it is out sends nothing.
+    #[test]
+    fn a_re_want_asks_for_each_held_statement_once() {
+        let mut s = session_up();
+        let id = StatementId([7; 32]);
+        let a = s.on(Event::WantAgain { ids: vec![id] });
+        assert_eq!(wants_in(&a), vec![id]);
+        assert_eq!(counted(&a, TOKEN_REWANT_SENT), 1);
+        assert_eq!(s.in_flight(), 1);
+        let again = s.on(Event::WantAgain { ids: vec![id] });
+        assert!(wants_in(&again).is_empty(), "already out");
+    }
+
+    /// Would catch a re-want that is owed: a `Miss`, or no answer, ends it
+    /// there. The late reader's own bound is the only retry.
+    #[test]
+    fn a_re_want_that_is_missed_or_unanswered_is_never_owed() {
+        let mut s = session_up();
+        let (missed, silent) = (StatementId([1; 32]), StatementId([2; 32]));
+        s.on(Event::WantAgain {
+            ids: vec![missed, silent],
+        });
+        let miss = Frame::Miss {
+            ids: vec![to_wire(missed)],
+            retry_after_ms: 100,
+        };
+        let a = s.on(Event::Frame {
+            frame: &miss,
+            now_ms: 10,
+        });
+        assert_eq!(counted(&a, TOKEN_REWANT_MISSED), 1);
+        assert_eq!(s.in_flight(), 1);
+        assert_eq!(s.owed(), 0);
+        // The other gets no answer at all, well past two want timeouts.
+        let mut missed_total = 0u64;
+        for t in [4_000, 8_000, 12_000, 16_000] {
+            let a = s.on(Event::Tick { now_ms: t });
+            missed_total += counted(&a, TOKEN_REWANT_MISSED);
+            assert!(wants_in(&a).is_empty(), "never sent again at {t}");
+        }
+        assert_eq!(missed_total, 1);
+        assert_eq!(s.in_flight(), 0);
+        assert_eq!(s.owed(), 0);
+    }
+
+    /// Would catch a re-want on a dead link: nothing is sent.
+    #[test]
+    fn a_re_want_answered_after_its_timeout_is_still_taken() {
+        let mut s = session_up();
+        let id = StatementId([5; 32]);
+        s.on(Event::WantAgain { ids: vec![id] });
+        let mut t = 0;
+        while s.in_flight() > 0 {
+            t += 1_000;
+            s.on(Event::Tick { now_ms: t });
+        }
+        let row = Frame::Row {
+            row_id: row_to_wire(RowId([4; 32])),
+            statement_id: to_wire(id),
+            statement: Arc::from(&b"late"[..]),
+        };
+        let a = s.on(Event::Frame {
+            frame: &row,
+            now_ms: t + 1,
+        });
+        assert_eq!(
+            counted(&a, TOKEN_ROW_UNSOLICITED),
+            0,
+            "late, not unsolicited"
+        );
+        assert!(a.iter().any(|x| matches!(x, Action::Apply { .. })));
+    }
+
+    #[test]
+    fn a_re_want_with_no_link_sends_nothing() {
+        let mut s = PeerSession::new(crate::store_port::PeerRef::new("urn:p"), fast());
+        let a = s.on(Event::WantAgain {
+            ids: vec![StatementId([3; 32])],
+        });
+        assert!(wants_in(&a).is_empty());
+        assert_eq!(s.in_flight(), 0);
+    }
+
+    /// Would catch a deletion duty that is retried: a row refused as
+    /// `purge_tombstoned` is final, counted, and handed up to be remembered
+    /// across sessions; another refusal is final but not that.
+    #[test]
+    fn a_purge_tombstoned_refusal_is_final_and_asks_to_be_remembered() {
+        for (name, tombstoned) in [("purge_tombstoned", true), ("bad", false)] {
+            let mut s = session_up();
+            let id = StatementId([9; 32]);
+            let row = RowId([8; 32]);
+            let have = Frame::Have {
+                entries: vec![frame::HaveEntry {
+                    id: to_wire(id),
+                    class: 2,
+                }],
+            };
+            s.on(Event::Frame {
+                frame: &have,
+                now_ms: 1,
+            });
+            s.on(Event::Held {
+                statement_id: id,
+                has: false,
+            });
+            let want = s.on(Event::Tick { now_ms: 2 });
+            let _ = want;
+            let sent = Frame::Row {
+                row_id: row_to_wire(row),
+                statement_id: to_wire(id),
+                statement: Arc::from(&b"bytes"[..]),
+            };
+            s.on(Event::Frame {
+                frame: &sent,
+                now_ms: 3,
+            });
+            let a = s.on(Event::Applied {
+                statement_id: id,
+                outcome: PutOutcome::Refused {
+                    name: RefusalName::new(name),
+                    retryable: false,
+                },
+            });
+            let noted = a
+                .iter()
+                .any(|x| matches!(x, Action::NoteFinal { statement_id } if *statement_id == id));
+            assert_eq!(noted, tombstoned, "{name}");
+            assert_eq!(
+                counted(&a, TOKEN_ROW_PURGE_TOMBSTONED_FINAL),
+                u64::from(tombstoned),
+                "{name}"
+            );
+            assert_eq!(counted(&a, TOKEN_ROW_REFUSED), 1, "{name}");
+        }
     }
 }

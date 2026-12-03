@@ -154,6 +154,10 @@ pub struct Cursor {
     pub statement_id: [u8; 32],
 }
 
+/// The reason persist refuses a re-offer of a row a tombstone covers: a
+/// deletion duty, final. The id is not wanted again from any peer.
+pub const PURGE_TOMBSTONED: &str = "purge_tombstoned";
+
 /// The name of a refusal. The names come from the store, so they are not
 /// `&'static str`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -181,6 +185,29 @@ pub enum WaitKind {
     MissingKey(String),
     /// Anything else the store waits on.
     Other(Arc<str>),
+}
+
+/// What the store did with a disclosure set a peer handed over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetKept {
+    /// Kept: `new` disclosures stored, `held` already held.
+    Kept {
+        /// Newly stored.
+        new: usize,
+        /// Already held.
+        held: usize,
+    },
+    /// A tombstone stands for every disclosure of the set: nothing kept.
+    Erased,
+    /// The presenter is not in the row's audience (or is not known).
+    NotInAudience,
+    /// This node holds an admitted withdrawal of the row.
+    Withdrawn,
+    /// The row is not held here.
+    NoRow,
+    /// The set does not open against the row's commitment, or the row's scope
+    /// keeps none at this tier. Nothing kept.
+    Refused(Arc<str>),
 }
 
 /// What the store did with a statement it was given.
@@ -921,7 +948,7 @@ pub trait StorePort: Send + Sync + 'static {
     /// Offer a statement received from a peer, with the row id the sender
     /// states. The store refuses a mismatch.
     ///
-    /// Waits on: persist `Engine::apply_replicated_statement`. The default answers `Unavailable` (a wait), never a
+    /// Waits on: persist `Engine::apply_replicated_statement_from`. The default answers `Unavailable` (a wait), never a
     /// default answer.
     async fn apply(
         &self,
@@ -957,6 +984,69 @@ pub trait StorePort: Send + Sync + 'static {
     ) -> Result<Option<Statement>, PortError> {
         let _ = peer;
         self.get(id).await
+    }
+
+    /// The disclosure set of row `row` as `peer` may read it: every
+    /// disclosure's bytes, only where the Kernel places the row for the
+    /// peer. `None` is one answer for a stranger, an unknown row, a row still
+    /// waiting, a set that is empty or erased, and a set this store keeps
+    /// sealed: the caller never learns which.
+    ///
+    /// Waits on: persist `Engine::fetch_disclosures`. The default answers
+    /// `Unavailable` (a wait), never a default answer.
+    async fn fetch_disclosures(
+        &self,
+        peer: &PeerRef,
+        row: &RowId,
+    ) -> Result<Option<Vec<Vec<u8>>>, PortError> {
+        let _ = (peer, row);
+        Err(PortError::Unavailable(
+            "fetch_disclosures not provided".to_owned(),
+        ))
+    }
+
+    /// Keep a disclosure set `presenter` handed this node for held row `row`.
+    /// The store checks the presenter against the row's audience, the set
+    /// against the row's commitment, and keeps nothing under a tombstone or a
+    /// held withdrawal.
+    ///
+    /// Waits on: persist `Engine::put_disclosures`. The default answers
+    /// `Unavailable`.
+    async fn put_disclosures(
+        &self,
+        presenter: &PeerRef,
+        row: &RowId,
+        set: &[Vec<u8>],
+    ) -> Result<SetKept, PortError> {
+        let _ = (presenter, row, set);
+        Err(PortError::Unavailable(
+            "put_disclosures not provided".to_owned(),
+        ))
+    }
+
+    /// The rows this node holds without a disclosure set it may now read,
+    /// scanned after `cursor` (a statement id), at most `limit` statements
+    /// scanned. The returned cursor is the last statement scanned (the given
+    /// one when none was).
+    ///
+    /// Waits on: persist `Engine::disclosures_wanted_since`. The default
+    /// answers `Unavailable`.
+    async fn disclosures_wanted_since(
+        &self,
+        cursor: Option<[u8; 32]>,
+        limit: u32,
+    ) -> Result<(Vec<RowId>, Option<[u8; 32]>), PortError> {
+        let _ = (cursor, limit);
+        Err(PortError::Unavailable(
+            "disclosures_wanted_since not provided".to_owned(),
+        ))
+    }
+
+    /// Whether the statement bytes carry a disclosure set (counted by the
+    /// serve path as presented, else bare). A pure read of the bytes.
+    fn presents_disclosures(&self, bytes: &[u8]) -> bool {
+        let _ = bytes;
+        false
     }
 
     /// Whether a statement with this id is held (held rows included).

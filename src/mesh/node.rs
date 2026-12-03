@@ -62,13 +62,14 @@ use super::bulk::{BulkBook, Lane, BULK_STATEMENT_KIND, BULK_STATEMENT_V1};
 use super::dialer::{DialAction, DialEvent, Dialer, DialerConfig};
 use super::driver::{
     accord_frames_to_send_first, run_peer, AdmittedWake, Clock, Counters, DriverConfig,
-    DriverPulse, PeerChannels, RowBook,
+    DriverPulse, FinalBook, PeerChannels, RowBook,
 };
 use super::frame::{
     Frame, SealedScope, Status, MAX_HELLO_LEN, MAX_HELLO_STATEMENTS, RECIPIENT_LEN,
 };
 use super::gauge::{GateError, GateVerdict, Scope, TelemetryEvent};
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
+use super::late_reader::{LateHost, LateReader, LateReaderConfig};
 use super::link::{CloseReason, Destination, LinkError, LinkHandle, LinkLayer, PathKind, PeerKeys};
 use super::mailbox::{Membership, SendOutcome};
 use super::metrics::Recorder;
@@ -126,7 +127,7 @@ use crate::onion::liveness::LivenessEvidence;
 use crate::rooms::store::RoomStateStore;
 use crate::store_port::{
     ContactCode, MayShow, NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RowId,
-    StorePort,
+    StatementId, StorePort,
 };
 use crate::transport::lifecycle::{Lifecycle, Task};
 
@@ -334,6 +335,10 @@ pub struct WireConfig {
     /// `None`: deliveries are counted and nothing more, and the preferred
     /// peers are the only forwarders.
     pub mail_host: Option<Arc<dyn MailHost>>,
+    /// The late reader: rows held bare whose disclosure set this node may now
+    /// read are asked for again, bounded (see [`super::late_reader`]). `None`
+    /// turns it off.
+    pub late_reader: Option<LateReaderConfig>,
 }
 
 impl Default for WireConfig {
@@ -355,6 +360,7 @@ impl Default for WireConfig {
             row_facts: ROW_FACTS_LIVE,
             bulk_repl: BULK_REPL_LIVE,
             mail_host: None,
+            late_reader: Some(LateReaderConfig::default()),
         }
     }
 }
@@ -839,7 +845,7 @@ impl Mesh {
             mut link_keys,
             prefer,
             mut dialer,
-            driver,
+            mut driver,
             mut session,
             request_door,
             admit,
@@ -954,6 +960,14 @@ impl Mesh {
         };
         let (mail_cmd, mail_cmd_rx) = mpsc::channel::<MailInput>(MAIL_CMDS);
         let prefer_for_mail = prefer.clone();
+        // The late reader's re-wants reach every session, and a deletion duty
+        // is remembered across them.
+        if driver.rewants.is_none() {
+            driver.rewants = Some(tokio::sync::broadcast::channel(REWANT_BACKLOG).0);
+        }
+        if driver.finals.is_none() {
+            driver.finals = Some(FinalBook::new(driver.replicate.max_given_up));
+        }
         let host_counters = Arc::clone(&driver.counters);
         let rec = Arc::new(Recorder::new(clock.clone()));
         let peer_stats = Arc::new(PeerStats::with_recorder(Arc::clone(&rec)));
@@ -1206,6 +1220,21 @@ impl Mesh {
                     }
                 });
             }
+        }
+        // HOOKUP late reader: rows held bare whose set may now be read.
+        if let Some(lcfg) = wire.late_reader.take() {
+            let host = Arc::new(NodeLateHost {
+                sh: Arc::clone(&sh),
+            });
+            let reader = LateReader::new(lcfg, store.clone(), host);
+            let wakes = vec![sh.changed.subscribe(), sh.admitted.subscribe()];
+            let sd = shutdown_rx.clone();
+            sh.spawn(super::late_reader::run(
+                reader,
+                wakes,
+                sh.life.quiet.subscribe(),
+                sd,
+            ));
         }
         if sh.bulk_repl {
             // The bulk statement: a node that carries replication on the bulk
@@ -2861,6 +2890,44 @@ fn link_peer(sh: &Shared, link: LinkHandle) -> Option<(PeerRef, [u8; 16])> {
 
 /// Answers the bulk statement: this node carries replication on the bulk link.
 /// The asker is noted as one that does too (it asked).
+/// How many re-want lists a session may lag behind before it misses one.
+const REWANT_BACKLOG: usize = 64;
+
+/// The late reader's hands in the node.
+struct NodeLateHost {
+    sh: Arc<Shared>,
+}
+
+#[async_trait::async_trait]
+impl LateHost for NodeLateHost {
+    fn rewant(&self, ids: Vec<StatementId>) -> usize {
+        self.sh
+            .driver_cfg
+            .rewants
+            .as_ref()
+            .map_or(0, |tx| tx.send(ids).unwrap_or(0))
+    }
+
+    async fn fetch(&self, row: RowId) -> u32 {
+        let Some(blob) = self.sh.blob.get() else {
+            self.sh.rec.count(
+                super::wire::disclosure::TOKEN_FETCH_NO_BULK_LINK,
+                Scope::Node,
+            );
+            return 0;
+        };
+        blob.fetch_disclosures(row).await.unwrap_or(0)
+    }
+
+    fn count(&self, token: &'static str) {
+        self.sh.rec.count(token, Scope::Node);
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.sh.clock.now_ms()
+    }
+}
+
 struct BulkStatementHandler {
     sh: std::sync::Weak<Shared>,
 }
@@ -4836,6 +4903,20 @@ impl MeshHandle {
     #[must_use]
     pub fn admitted(&self) -> watch::Receiver<u64> {
         self.sh.admitted.subscribe()
+    }
+
+    /// Ask for `row`'s disclosure set from up to three peers an UNSHAPED link
+    /// reaches (never a shaped link); how many were asked, zero when no
+    /// unshaped link is up (counted `mesh_disclosure_fetch_no_bulk_link`).
+    pub async fn fetch_disclosures(&self, row: RowId) -> u32 {
+        let Some(blob) = self.sh.blob.get() else {
+            self.sh.rec.count(
+                super::wire::disclosure::TOKEN_FETCH_NO_BULK_LINK,
+                Scope::Node,
+            );
+            return 0;
+        };
+        blob.fetch_disclosures(row).await.unwrap_or(0)
     }
 
     /// The host wrote a row: wake every peer session now.

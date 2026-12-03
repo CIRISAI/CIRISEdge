@@ -1211,6 +1211,8 @@ pub(super) fn mesh_config(
             lane: None,
             lane_changed: None,
             pulse: None,
+            rewants: None,
+            finals: None,
             replicate: ReplicateConfig {
                 readvertise_ms: 200,
                 want_timeout_ms: 300,
