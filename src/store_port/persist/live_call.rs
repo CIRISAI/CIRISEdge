@@ -351,7 +351,12 @@ async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
         &facts,
     )
     .expect("a file row");
-    let statement = a.store.engine.sign_draft(&draft).await.expect("signed");
+    let statement = a
+        .store
+        .engine
+        .sign_blind_draft(&draft)
+        .await
+        .expect("signed");
     let (_, row) = a
         .store
         .id_of(&statement)
@@ -494,7 +499,12 @@ async fn persist_adapter_a_2_mib_file_moves_in_chunks_between_two_offering_nodes
         &facts,
     )
     .expect("a file row");
-    let statement = a.store.engine.sign_draft(&draft).await.expect("signed");
+    let statement = a
+        .store
+        .engine
+        .sign_blind_draft(&draft)
+        .await
+        .expect("signed");
     let (_, row) = a
         .store
         .id_of(&statement)
@@ -1022,7 +1032,12 @@ async fn persist_adapter_room_chat_rows_deliver_to_a_member_in_cells_and_not_to_
         Value::Text("hello".into()),
     )]);
     let draft = content_row(&pen, "chat:message:v1", &body, &facts).expect("a draft");
-    let statement = p.a.store.engine.sign_draft(&draft).await.expect("signed");
+    let statement =
+        p.a.store
+            .engine
+            .sign_blind_draft(&draft)
+            .await
+            .expect("signed");
     p.a.store
         .put(Arc::from(&statement[..]), None)
         .await
