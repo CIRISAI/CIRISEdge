@@ -442,7 +442,7 @@ impl Net {
                             rate_bps: capped.then_some(300_000.0),
                             media_bps: capped.then_some(250_000.0),
                             stall: capped,
-                            backlog_ms: capped.then_some(900),
+                            backlog_ms: capped.then_some(300),
                             estimate_age_ms: 0,
                         },
                     );
@@ -1598,4 +1598,97 @@ fn stream_stats_keep_an_ended_stream_for_thirty_seconds() {
             "node {node}: gone"
         );
     }
+}
+
+fn backlog(n: &mut Net, ms: Option<u64>) {
+    n.input(
+        0,
+        CoreIn::Estimate {
+            rate_bps: Some(300_000.0),
+            media_bps: Some(250_000.0),
+            stall: false,
+            backlog_ms: ms,
+            estimate_age_ms: 0,
+        },
+    );
+}
+
+fn withheld_events(n: &Net) -> (usize, Vec<u64>) {
+    let started = n.nodes[0]
+        .events
+        .iter()
+        .filter(|e| matches!(e, CallEvent::MediaWithheld { .. }))
+        .count();
+    let resumed = n.nodes[0]
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            CallEvent::MediaResumed { withheld_ms } => Some(*withheld_ms),
+            _ => None,
+        })
+        .collect();
+    (started, resumed)
+}
+
+/// A node whose tree says it is draining does not publish: the frames are
+/// dropped at the source and counted, one event opens the episode, and no
+/// peer hears them.
+#[test]
+fn a_draining_tree_withholds_own_media_and_counts_it() {
+    let mut n = full_mesh(&[("alice", 1), ("bob", 2)]);
+    let sa = n.publish_audio(0);
+    n.run(300);
+    n.say(0, sa, "before");
+    n.run(200);
+    assert_eq!(n.heard(1, "alice"), vec!["before".to_string()]);
+    assert_eq!(n.count(0, "call_own_media_withheld"), 0);
+    // The uplink backs up past the drain's entry.
+    for _ in 0..5 {
+        backlog(&mut n, Some(600));
+        n.run(100);
+    }
+    assert!(n.nodes[0].core.tree().withholds_own_publishing());
+    for i in 0..5 {
+        n.say(0, sa, &format!("held-{i}"));
+        n.run(40);
+    }
+    n.run(300);
+    assert_eq!(n.count(0, "call_own_media_withheld"), 5);
+    assert_eq!(
+        n.heard(1, "alice"),
+        vec!["before".to_string()],
+        "nothing published while draining"
+    );
+    let (started, resumed) = withheld_events(&n);
+    assert_eq!(started, 1, "one event per episode");
+    assert!(resumed.is_empty(), "still withheld");
+}
+
+/// Once the backlog clears, own media is published again and the host is told
+/// how long it was held.
+#[test]
+fn own_media_resumes_when_the_uplink_clears_and_says_for_how_long() {
+    let mut n = full_mesh(&[("alice", 1), ("bob", 2)]);
+    let sa = n.publish_audio(0);
+    n.run(300);
+    for _ in 0..5 {
+        backlog(&mut n, Some(600));
+        n.run(100);
+    }
+    n.say(0, sa, "held");
+    n.run(100);
+    assert_eq!(n.count(0, "call_own_media_withheld"), 1);
+    // Clear: no backlog for longer than the drain's clear time.
+    for _ in 0..80 {
+        backlog(&mut n, None);
+        n.run(100);
+    }
+    assert!(!n.nodes[0].core.tree().withholds_own_publishing());
+    let (started, resumed) = withheld_events(&n);
+    assert_eq!((started, resumed.len()), (1, 1), "{:?}", n.nodes[0].events);
+    assert!(resumed[0] > 0, "it names how long: {resumed:?}");
+    n.say(0, sa, "after");
+    n.run(300);
+    assert_eq!(n.heard(1, "alice"), vec!["after".to_string()]);
+    assert_eq!(n.count(0, "call_own_media_withheld"), 1, "no more held");
 }

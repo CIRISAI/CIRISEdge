@@ -1163,6 +1163,14 @@ impl AlmState {
         self.uplink_stall || self.drain.active() || self.sends_stale()
     }
 
+    /// Whether this node holds its OWN media back at the source now: row DR
+    /// (draining) or row STALE (it would arrive stale). An uplink-stall verdict
+    /// alone (G8) does not: a stalled publisher sheds to one direct child and
+    /// still publishes to it.
+    pub(super) fn withholds_own_publishing(&self) -> bool {
+        self.drain.active() || self.sends_stale()
+    }
+
     /// 45.3 (R29) — this node's own stream's STAMP frame for its offers, or
     /// none (its uplink is under the stale budget).
     pub(super) fn set_own_stamp(&mut self, frame: Option<Box<[u8; STAMP_LEN]>>) {
@@ -3569,6 +3577,13 @@ impl RoomTree {
     #[must_use]
     pub fn uplink_stalled(&self) -> bool {
         self.st.uplink_stalled()
+    }
+
+    /// Whether this node withholds its own published media at the source now
+    /// (rows DR and STALE; a G8 stall alone still publishes to its one child).
+    #[must_use]
+    pub fn withholds_own_publishing(&self) -> bool {
+        self.st.withholds_own_publishing()
     }
 
     /// Whether this node withholds its own media now (rows DR, STALE, G8).
