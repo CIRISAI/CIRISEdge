@@ -899,6 +899,45 @@ pub enum OwnerOutcome {
     Waiting(WaitKind),
 }
 
+// ---------------------------------------------------------------- person rows
+
+/// One row of a person's page: its id, the family it is in (empty when the
+/// store could not read it), the ids of its held statements (ascending) and
+/// the serving class of its family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonRowOut {
+    /// The row.
+    pub row: RowId,
+    /// The row's family name, or empty.
+    pub family: Arc<str>,
+    /// Every held statement id of the row, ascending.
+    pub statements: Vec<StatementId>,
+    /// The serving class (0, 1 or 2).
+    pub class: u8,
+}
+
+/// What a `person_rows` call cost the store: the same for an unknown identity
+/// and a self-only one, for a stranger.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PersonWork {
+    /// Logical store reads.
+    pub store_reads: u32,
+    /// Candidate rows put to the audience read.
+    pub candidates: u32,
+}
+
+/// One page of `StorePort::person_rows`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PersonPage {
+    /// The rows the peer may receive, ascending by row id.
+    pub rows: Vec<PersonRowOut>,
+    /// The last row of a full page (a further page may be empty), `None` when
+    /// the rows are exhausted.
+    pub next: Option<RowId>,
+    /// What the call cost.
+    pub work: PersonWork,
+}
+
 /// A failure of the port itself, not an answer about a row.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum PortError {
@@ -1010,6 +1049,29 @@ pub trait StorePort: Send + Sync + 'static {
         let _ = (row,);
         Err(PortError::Unavailable(
             "held_reason not provided".to_owned(),
+        ))
+    }
+
+    /// **One page of the rows held about a person that `peer` may receive**
+    /// (PERSON_ROWS, `mesh::person_rows`). `identity` is an identity
+    /// reference, `limit` counts STATEMENT ids (a page is cut on a row
+    /// boundary and a lone row over the limit comes back alone), `cursor` is
+    /// the last row of the page before. Ascending by row id; a row's
+    /// statements ascend. The store does the same work for an identity it has
+    /// never seen as for one that holds only rows no stranger may receive.
+    ///
+    /// Waits on: persist `Engine::person_rows` (62.0.3). The default answers
+    /// `Unavailable` (a wait), never an empty page.
+    async fn person_rows(
+        &self,
+        identity: &str,
+        peer: &PeerRef,
+        limit: u32,
+        cursor: Option<&RowId>,
+    ) -> Result<PersonPage, PortError> {
+        let _ = (identity, peer, limit, cursor);
+        Err(PortError::Unavailable(
+            "person_rows not provided".to_owned(),
         ))
     }
 

@@ -176,6 +176,7 @@ fn driver_cfg(tick_ms: u64, replicate: ReplicateConfig) -> DriverConfig {
         row_book: None,
         lane: None,
         lane_changed: None,
+        offers: None,
         pulse: None,
         replicate,
         tick_ms,

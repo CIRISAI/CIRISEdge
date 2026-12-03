@@ -29,6 +29,7 @@ pub mod pairing_code;
 mod pairing_wordlist;
 pub mod path_events;
 pub mod peer;
+pub mod person_rows;
 pub mod planes;
 pub mod pressure;
 pub mod replicate;

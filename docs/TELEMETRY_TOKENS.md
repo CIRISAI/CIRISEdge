@@ -403,6 +403,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_node_own_route_missing` | `src/mesh/node.rs` |
 | `mesh_node_own_route_waiting` | `src/mesh/node.rs` |
 | `mesh_node_path_changed` | `src/mesh/node.rs` |
+| `mesh_node_person_rows` | `src/mesh/node.rs` |
 | `mesh_node_repl_backlog` | `src/mesh/node.rs` |
 | `mesh_node_repl_closed` | `src/mesh/node.rs` |
 | `mesh_node_repl_ended` | `src/mesh/node.rs` |
@@ -495,6 +496,15 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_peer_uncelled_on_shaped` | `src/mesh/peer.rs` |
 | `mesh_peer_unexpected_before_keyed` | `src/mesh/peer.rs` |
 | `mesh_peer_unexpected_promotion` | `src/mesh/peer.rs` |
+| `mesh_person_not_reachable_without_code` | `src/mesh/person_rows.rs` |
+| `mesh_person_rows_cursor_stuck` | `src/mesh/person_rows.rs` |
+| `mesh_person_rows_malformed` | `src/mesh/person_rows.rs` |
+| `mesh_person_rows_no_session` | `src/mesh/person_rows.rs` |
+| `mesh_person_rows_offered` | `src/mesh/person_rows.rs` |
+| `mesh_person_rows_paced` | `src/mesh/person_rows.rs` |
+| `mesh_person_rows_page_cap` | `src/mesh/person_rows.rs` |
+| `mesh_person_rows_reask_suppressed` | `src/mesh/person_rows.rs` |
+| `mesh_person_rows_served` | `src/mesh/person_rows.rs` |
 | `mesh_plane_refused_frame_limit` | `src/store_port/plane.rs` |
 | `mesh_plane_refused_no_bulk_link` | `src/store_port/plane.rs` |
 | `mesh_plane_refused_too_large` | `src/store_port/plane.rs` |
@@ -510,6 +520,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_request_key_pending` | `src/mesh/request.rs` |
 | `mesh_request_not_a_request` | `src/mesh/request.rs` |
 | `mesh_request_pending_full` | `src/mesh/request.rs` |
+| `mesh_request_person_rows_key_pending` | `src/mesh/request.rs` |
+| `mesh_request_person_rows_pending_full` | `src/mesh/request.rs` |
+| `mesh_request_person_rows_rate_key` | `src/mesh/request.rs` |
+| `mesh_request_person_rows_rate_link` | `src/mesh/request.rs` |
 | `mesh_request_rate_key` | `src/mesh/gauge.rs` |
 | `mesh_request_rate_link` | `src/mesh/gauge.rs` |
 | `mesh_response` | `src/mesh/frame.rs` |
@@ -702,4 +716,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-693 tokens.
+707 tokens.

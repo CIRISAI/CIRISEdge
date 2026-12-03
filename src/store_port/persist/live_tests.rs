@@ -1210,6 +1210,7 @@ pub(super) fn mesh_config(
             row_book: None,
             lane: None,
             lane_changed: None,
+            offers: None,
             pulse: None,
             replicate: ReplicateConfig {
                 readvertise_ms: 200,
