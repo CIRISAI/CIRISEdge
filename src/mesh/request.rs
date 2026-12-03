@@ -294,7 +294,7 @@ impl RequestDoor {
     /// request is charged to its sender's key id, and over its budget it is
     /// refused with `Busy`. A request refused by any rate still costs its
     /// link's or key's budget.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn on_request(
         &mut self,
         link: LinkHandle,
@@ -1832,7 +1832,7 @@ mod tests {
             max_pending: 1,
             ..laned()
         });
-        for i in 0..PERSON_ROWS_MAX_PENDING as u8 {
+        for i in 0..u8::try_from(PERSON_ROWS_MAX_PENDING).unwrap() {
             assert_eq!(
                 token(&d.go(L1, &reqk(i, i + 1, PERSON_ROWS_KIND, b"good"), 0, &v)),
                 "delivered",

@@ -130,25 +130,30 @@ fn cursor_value(c: Option<&WireCursor>) -> Value {
     }
 }
 
-fn read_opt32(v: &Value) -> Option<Option<[u8; 32]>> {
+/// A cursor field that is not what the wire says it is.
+struct Malformed;
+
+fn read_opt32(v: &Value) -> Result<Option<[u8; 32]>, Malformed> {
     match v {
-        Value::Null => Some(None),
-        Value::Bytes(b) => <[u8; 32]>::try_from(b.as_slice()).ok().map(Some),
-        _ => None,
+        Value::Null => Ok(None),
+        Value::Bytes(b) => <[u8; 32]>::try_from(b.as_slice())
+            .map(Some)
+            .map_err(|_| Malformed),
+        _ => Err(Malformed),
     }
 }
 
-fn read_cursor(v: &Value) -> Option<Option<WireCursor>> {
+fn read_cursor(v: &Value) -> Result<Option<WireCursor>, Malformed> {
     match v {
-        Value::Null => Some(None),
+        Value::Null => Ok(None),
         Value::Array(a) => match a.as_slice() {
-            [r, l] => Some(Some(WireCursor {
+            [r, l] => Ok(Some(WireCursor {
                 row: read_opt32(r)?,
                 last_sid: read_opt32(l)?,
             })),
-            _ => None,
+            _ => Err(Malformed),
         },
-        _ => None,
+        _ => Err(Malformed),
     }
 }
 
@@ -172,7 +177,7 @@ pub fn decode_request(payload: &[u8]) -> Option<(String, Option<WireCursor>)> {
         return None;
     };
     peer_thumbprint(&PeerRef::new(identity))?;
-    Some((identity.clone(), read_cursor(c)?))
+    Some((identity.clone(), read_cursor(c).ok()?))
 }
 
 /// One answer: statement ids with their classes, and where the next page is.
@@ -225,7 +230,7 @@ pub fn decode_answer(payload: &[u8]) -> Option<Answer> {
     }
     Some(Answer {
         entries,
-        next: read_cursor(c)?,
+        next: read_cursor(c).ok()?,
     })
 }
 

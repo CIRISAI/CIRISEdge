@@ -92,7 +92,7 @@ impl StorePort for Fake {
             }
         }
         let next = if cut { out.last().map(|r| r.row) } else { None };
-        let reads = 1 + out.len() as u32;
+        let reads = 1 + u32::try_from(out.len()).unwrap();
         self.reads.fetch_add(u64::from(reads), Ordering::Relaxed);
         Ok(PersonPage {
             rows: out,

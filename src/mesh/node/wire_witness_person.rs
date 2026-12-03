@@ -841,6 +841,54 @@ async fn node_not_reachable_without_code_is_decided_before_any_session_check() {
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
+/// Would catch a fetch that offers ids to nobody: B answers with ids A lacks,
+/// and between the answer and the offer the route between A and B is cut (the
+/// links close, so A has no session to B and no keyed link; the test gate
+/// holds the fetch at exactly that point). The fetch ends `NoSession` by name
+/// (`mesh_person_rows_no_session`), offers nothing, and does not report the
+/// fetch complete. (MemNet attributes a dialled peer before the request
+/// returns, so only a gate can order this.)
+#[tokio::test]
+async fn node_ids_answered_to_a_node_with_no_session_end_no_session_by_name() {
+    let w = world().await;
+    let who = identity(21);
+    let (_ids, _rows) = serve(&w.b, &who, basic(21)).await;
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let proceed = Arc::new(tokio::sync::Notify::new());
+    let World {
+        a,
+        b,
+        ma,
+        mb,
+        _net: net,
+    } = w;
+    *ma.sh
+        .offer_gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((reached.clone(), proceed.clone()));
+    let ma = Arc::new(ma);
+    let (ma2, id2) = (ma.clone(), who.clone());
+    let (dest, kid) = (b.dest, b.kid);
+    let fetch = tokio::spawn(async move { ma2.fetch_person(dest, &kid, &id2).await });
+    reached.notified().await;
+    net.partition(a.dest, b.dest, true);
+    eventually("a has no session to b and no keyed link", || async {
+        !ma.sh.offers.has_session(&b.me) && ma.keyed_link_to(&b.dest).is_none()
+    })
+    .await;
+    proceed.notify_one();
+    let r = fetch.await.unwrap().unwrap();
+    assert_eq!(r, PersonFetch::NoSession, "{r:?}");
+    assert_eq!(total(&ma, "mesh_person_rows_no_session"), 1);
+    assert_eq!(total(&ma, "mesh_person_rows_offered"), 0);
+    let Ok(ma) = Arc::try_unwrap(ma) else {
+        panic!("the fetch task has ended");
+    };
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
 /// Would catch an id the answer lists that the peer never serves being treated
 /// as anything but an ordinary want: it is Wanted, the peer misses, and the
 /// want times out into the owed set like any other. The fetch itself ends.

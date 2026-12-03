@@ -701,6 +701,11 @@ struct Shared {
     offers: Arc<OfferBook>,
     /// Person fetches under way or just done, by (target, identity).
     person_fetches: Mutex<HashMap<([u8; 16], String), PersonMark>>,
+    /// Test only: a fetch that has an answer with ids it lacks signals
+    /// `reached` and waits for `proceed` before it looks for a session, so a
+    /// witness can take the session away at exactly that point.
+    #[cfg(test)]
+    offer_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     lane_tx: watch::Sender<u64>,
     /// Bumped when a peer newly says it carries replication on the bulk link.
     agreed_tx: watch::Sender<u64>,
@@ -1059,6 +1064,8 @@ impl Mesh {
             bulk_sessions: Mutex::new(HashMap::new()),
             offers: OfferBook::new(),
             person_fetches: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            offer_gate: Mutex::new(None),
             lane_tx: watch::channel(0).0,
             agreed_tx: watch::channel(0).0,
             provisional: Mutex::new(HashMap::new()),
@@ -3857,6 +3864,7 @@ fn start_replication(
 /// Run one replication session for `peer` on `link`: the identity link's, or
 /// (`Lane::Bulk`) the bulk link's. With `bulk_repl` on, each session names its
 /// lane so a statement is advertised by exactly one of them.
+#[allow(clippy::too_many_lines)] // the one place a session is assembled
 fn spawn_session(
     sh: &Arc<Shared>,
     link: LinkHandle,
@@ -4782,6 +4790,7 @@ impl MeshHandle {
         r
     }
 
+    #[allow(clippy::too_many_lines)] // one loop: ask, decide, offer, advance
     async fn person_fetch_inner(
         &self,
         target: [u8; 16],
@@ -4858,6 +4867,18 @@ impl MeshHandle {
                 }
             }
             if !fresh.is_empty() {
+                #[cfg(test)]
+                {
+                    let gate = sh
+                        .offer_gate
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some((reached, proceed)) = gate {
+                        reached.notify_one();
+                        proceed.notified().await;
+                    }
+                }
                 // A running session takes the ids now. A link that is keyed
                 // but not yet attributed keeps them for the session that
                 // starts. With neither, there is nobody to want them from.
