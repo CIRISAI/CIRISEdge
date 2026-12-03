@@ -15,7 +15,17 @@
 //! ([`PairingConfig::max_links`]), nothing awaits. A decision the host makes
 //! before the request arrives is kept and applied when it does. An undecided
 //! link expires after [`PairingConfig::ttl_ms`] and a held request is released
-//! `Expired`. A closed link releases its held request `Denied`.
+//! `Expired`.
+//!
+//! A held request belongs to the PEER, not to the link it came on. When that
+//! link closes (the dial policy folded it into another link to the same peer,
+//! or it dropped), the slot is kept, still held, until its deadline: the
+//! asker proves the same request again on its new link, and the runtime moves
+//! the slot there ([`PairingBook::move_link`], [`PairingEvent::Moved`]) so the
+//! code, the held request and the host's confirm or deny all name the live
+//! link. Moving needs the new link's handshake to name the same peer key, so
+//! the code is the one the owner already compared. A closed link holding
+//! nothing withdraws its code (`Gone`). A closed link is never a denial.
 //!
 //! # RUNTIME HOOKUP
 //!
@@ -43,6 +53,9 @@
 //!    `door.answer(request_id, Status::Refused(token), vec![], now_ms)` with
 //!    the verdict's [`Verdict::token`], and count that token.
 //! 5. `LinkEvent::Closed`: `book.on_link_closed(link)` and act on each event.
+//!    When the request door says a held request is proven on another live
+//!    link (the asker re-signed it there), `book.move_link(from, to, peer)`
+//!    and push the returned [`PairingEvent::Moved`].
 //! 6. The timer: `book.tick(now_ms)` when `book.next_wake()` is due (one timer,
 //!    re-armed after every call); act on each event.
 //!
@@ -80,6 +93,15 @@ pub const TOKEN_UNKNOWN_LINK: &str = "mesh_pairing_unknown_link";
 pub const TOKEN_FULL: &str = "mesh_pairing_full";
 /// Refusal token: the link already holds a request.
 pub const TOKEN_BUSY: &str = "mesh_pairing_busy";
+/// Refusal token: a held request could not follow its asker to another link,
+/// because that link's handshake named another peer key (the code would not
+/// be the one the owner compared). It stays where it was until its deadline.
+pub const TOKEN_MOVE_PEER_MISMATCH: &str = "mesh_pairing_move_peer_mismatch";
+/// Count: a code and its held request moved to the asker's live link.
+pub const TOKEN_MOVED: &str = "mesh_pairing_moved";
+/// Count: the link of a held request closed; the request waits, held, for its
+/// asker to prove it on another link, or for its deadline.
+pub const TOKEN_HELD_LINK_CLOSED: &str = "mesh_pairing_held_link_closed";
 
 /// Settings for [`PairingBook`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +182,17 @@ pub enum PairingEvent {
         /// The link.
         link: LinkHandle,
     },
+    /// The code, its held request and any decision moved from a closed link
+    /// to the asker's live link to the same peer. The code is unchanged; from
+    /// now on `to` names it (a call naming `from` is still understood).
+    Moved {
+        /// The link it was on.
+        from: LinkHandle,
+        /// The link it is on now.
+        to: LinkHandle,
+        /// The code, now naming `to`.
+        code: PairingCode,
+    },
 }
 
 /// Why a call was refused.
@@ -174,6 +207,9 @@ pub enum PairingError {
     /// The link already holds a request.
     #[error("mesh_pairing_busy")]
     Busy,
+    /// The link to move to named another peer key.
+    #[error("mesh_pairing_move_peer_mismatch")]
+    PeerMismatch,
     /// The configured digit or word count is out of range.
     #[error("{0}")]
     Code(PairingCodeError),
@@ -187,6 +223,7 @@ impl PairingError {
             Self::UnknownLink => TOKEN_UNKNOWN_LINK,
             Self::Full => TOKEN_FULL,
             Self::Busy => TOKEN_BUSY,
+            Self::PeerMismatch => TOKEN_MOVE_PEER_MISMATCH,
             Self::Code(_) => "mesh_pairing_code_range",
         }
     }
@@ -195,6 +232,10 @@ impl PairingError {
 #[derive(Debug)]
 struct Slot {
     code: PairingCode,
+    /// The peer key thumbprint the code was made with.
+    peer: [u8; 32],
+    /// The link closed under a held request: it waits for its asker.
+    closed: bool,
     deadline_ms: u64,
     /// The host's decision, if made before or after the request.
     decided: Option<Verdict>,
@@ -249,6 +290,8 @@ impl PairingBook {
             link,
             Slot {
                 code: code.clone(),
+                peer: *peer,
+                closed: false,
                 deadline_ms: now_ms.saturating_add(self.cfg.ttl_ms),
                 decided: None,
                 held: None,
@@ -341,21 +384,107 @@ impl PairingBook {
         self.decide(link, Verdict::Denied)
     }
 
-    /// The link closed: its code is withdrawn and a held request is released
-    /// `Denied`.
-    pub fn on_link_closed(&mut self, link: LinkHandle) -> Vec<PairingEvent> {
-        match self.slots.remove(&link) {
-            None => Vec::new(),
-            Some(Slot {
-                held: Some(request_id),
-                ..
-            }) => vec![PairingEvent::Decided {
-                link,
-                request_id: Some(request_id),
-                verdict: Verdict::Denied,
-            }],
-            Some(_) => vec![PairingEvent::Gone { link }],
+    /// The link closed. A code holding nothing is withdrawn (`Gone`). A code
+    /// holding a request is KEPT, held, until its deadline: the request is the
+    /// asker's, and the asker proves it again on its live link, where
+    /// [`Self::move_link`] takes it. A closed link is never a denial: the
+    /// owner did not deny anything. Returns `true` in the second case.
+    pub fn on_link_closed(&mut self, link: LinkHandle) -> (Vec<PairingEvent>, bool) {
+        match self.slots.get_mut(&link) {
+            None => (Vec::new(), false),
+            Some(s) if s.held.is_some() => {
+                s.closed = true;
+                (Vec::new(), true)
+            }
+            Some(_) => {
+                self.slots.remove(&link);
+                (vec![PairingEvent::Gone { link }], false)
+            }
         }
+    }
+
+    /// The link that holds `request_id`, if one does.
+    #[must_use]
+    pub fn holder_of(&self, request_id: &[u8; 16]) -> Option<LinkHandle> {
+        self.slots
+            .iter()
+            .find(|(_, s)| s.held.as_ref() == Some(request_id))
+            .map(|(l, _)| *l)
+    }
+
+    /// Whether `link`'s code waits on a closed link.
+    #[must_use]
+    pub fn is_closed(&self, link: LinkHandle) -> bool {
+        self.slots.get(&link).is_some_and(|s| s.closed)
+    }
+
+    /// Move `from`'s code, its held request and any decision to `to`, the
+    /// asker's live link to the same peer: `to_peer` is the peer key `to`'s
+    /// handshake named, and it must be the key `from`'s code was made with,
+    /// so the code the owner compared does not change. The deadline is kept.
+    /// If `to` already shows a code (for the same peer), the two merge: the
+    /// held request moves into it, the earlier deadline and any decision are
+    /// kept, a deny over a confirm.
+    ///
+    /// # Errors
+    /// [`PairingError::UnknownLink`] with no code on `from`;
+    /// [`PairingError::PeerMismatch`] when `to_peer` is not the code's peer
+    /// (nothing moves); [`PairingError::Busy`] when `to` holds another
+    /// request (nothing moves).
+    pub fn move_link(
+        &mut self,
+        from: LinkHandle,
+        to: LinkHandle,
+        to_peer: Option<&[u8; 32]>,
+    ) -> Result<Vec<PairingEvent>, PairingError> {
+        if from == to {
+            return Ok(Vec::new());
+        }
+        let s = self.slots.get(&from).ok_or(PairingError::UnknownLink)?;
+        if to_peer != Some(&s.peer) {
+            return Err(PairingError::PeerMismatch);
+        }
+        if let Some(t) = self.slots.get(&to) {
+            if t.peer != s.peer {
+                return Err(PairingError::PeerMismatch);
+            }
+            if t.held.is_some() && s.held.is_some() && t.held != s.held {
+                return Err(PairingError::Busy);
+            }
+        }
+        let Some(mut s) = self.slots.remove(&from) else {
+            return Err(PairingError::UnknownLink);
+        };
+        let code = if let Some(t) = self.slots.get_mut(&to) {
+            t.held = t.held.or(s.held);
+            t.deadline_ms = t.deadline_ms.min(s.deadline_ms);
+            t.decided = match (t.decided, s.decided) {
+                (Some(Verdict::Denied), _) | (_, Some(Verdict::Denied)) => Some(Verdict::Denied),
+                (a, b) => a.or(b),
+            };
+            t.closed = false;
+            t.code.clone()
+        } else {
+            s.code.link = to;
+            s.closed = false;
+            let code = s.code.clone();
+            self.slots.insert(to, s);
+            code
+        };
+        // A decision taken while the request waited, applied now that it has a
+        // live link.
+        let mut out = vec![PairingEvent::Moved { from, to, code }];
+        if let Some(t) = self.slots.get_mut(&to) {
+            if let (Some(verdict), Some(request_id)) = (t.decided, t.held) {
+                self.slots.remove(&to);
+                out.push(PairingEvent::Decided {
+                    link: to,
+                    request_id: Some(request_id),
+                    verdict,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Expire the codes nobody decided in time: a held request is released
@@ -563,7 +692,7 @@ mod tests {
         let mut ev = p.tick(1_000);
         ev.sort_by_key(|e| match e {
             PairingEvent::Decided { link, .. } | PairingEvent::Gone { link } => link.0,
-            PairingEvent::Show(_) => u64::MAX,
+            PairingEvent::Show(_) | PairingEvent::Moved { .. } => u64::MAX,
         });
         assert_eq!(
             ev,
@@ -585,23 +714,118 @@ mod tests {
         assert_eq!(p.next_wake(), None);
     }
 
-    /// A closed link withdraws its code and releases a held request `Denied`.
+    /// A closed link withdraws a code holding nothing, and never denies a
+    /// held request: that waits, held, for its asker or its deadline.
+    /// Catches a closed link (a fold) counted as the owner's denial.
     #[test]
-    fn a_closed_link_releases_its_held_request_denied() {
-        let mut p = book();
+    fn a_closed_link_keeps_its_held_request_until_the_deadline_and_never_denies_it() {
+        let mut p = PairingBook::new(PairingConfig {
+            ttl_ms: 1_000,
+            ..PairingConfig::default()
+        });
         p.on_keyed(0, L1, &a(), &b()).unwrap();
         p.on_keyed(0, L2, &b(), &a()).unwrap();
         p.on_request_delivered(1, L1, RQ).unwrap();
+        assert_eq!(p.on_link_closed(L1), (vec![], true));
+        assert!(p.is_closed(L1));
+        assert_eq!(p.holder_of(&RQ), Some(L1));
         assert_eq!(
-            p.on_link_closed(L1),
+            p.on_link_closed(L2),
+            (vec![PairingEvent::Gone { link: L2 }], false)
+        );
+        assert_eq!(p.on_link_closed(L2), (vec![], false));
+        // Nobody proves it again: it expires by name at its deadline.
+        assert_eq!(
+            p.tick(1_000),
             vec![PairingEvent::Decided {
                 link: L1,
                 request_id: Some(RQ),
-                verdict: Verdict::Denied
+                verdict: Verdict::Expired
             }]
         );
-        assert_eq!(p.on_link_closed(L2), vec![PairingEvent::Gone { link: L2 }]);
-        assert!(p.on_link_closed(L2).is_empty());
+        assert!(p.is_empty());
+    }
+
+    /// The fold class, in the book: a held request whose link closed moves
+    /// to the asker's live link with the same code, and the owner's decision
+    /// then releases it there. Catches a slot stranded on a dead handle.
+    #[test]
+    fn a_held_request_moves_to_the_askers_live_link_with_the_same_code() {
+        let mut p = book();
+        let c1 = shown(p.on_keyed(0, L1, &a(), &b()).unwrap());
+        p.on_request_delivered(1, L1, RQ).unwrap();
+        p.on_link_closed(L1);
+        let ev = p.move_link(L1, L2, Some(&b())).unwrap();
+        let moved = PairingCode {
+            link: L2,
+            ..c1.clone()
+        };
+        assert_eq!(
+            ev,
+            vec![PairingEvent::Moved {
+                from: L1,
+                to: L2,
+                code: moved.clone()
+            }]
+        );
+        assert_eq!(p.code(L1), None);
+        assert_eq!(p.code(L2), Some(moved));
+        assert!(!p.is_closed(L2));
+        assert_eq!(
+            p.confirm(2, L2).unwrap(),
+            vec![PairingEvent::Decided {
+                link: L2,
+                request_id: Some(RQ),
+                verdict: Verdict::Confirmed
+            }]
+        );
+        assert!(p.is_empty());
+    }
+
+    /// Catches a move to a link whose handshake named another key (its code
+    /// is not the one the owner compared): nothing moves.
+    #[test]
+    fn a_held_request_never_moves_to_a_link_naming_another_key() {
+        let mut p = book();
+        p.on_keyed(0, L1, &a(), &b()).unwrap();
+        p.on_request_delivered(1, L1, RQ).unwrap();
+        let mut other = b();
+        other[0] ^= 1;
+        assert_eq!(
+            p.move_link(L1, L2, Some(&other)),
+            Err(PairingError::PeerMismatch)
+        );
+        assert_eq!(p.move_link(L1, L2, None), Err(PairingError::PeerMismatch));
+        assert_eq!(
+            PairingError::PeerMismatch.token(),
+            "mesh_pairing_move_peer_mismatch"
+        );
+        assert_eq!(p.holder_of(&RQ), Some(L1));
+        assert_eq!(
+            p.move_link(LinkHandle(9), L2, Some(&b())),
+            Err(PairingError::UnknownLink)
+        );
+    }
+
+    /// A decision the owner took on the new link's code before the request
+    /// moved there is applied when it arrives; a deny wins a merge.
+    #[test]
+    fn a_move_into_a_decided_code_releases_the_request_with_that_decision() {
+        let mut p = book();
+        p.on_keyed(0, L1, &a(), &b()).unwrap();
+        p.on_request_delivered(1, L1, RQ).unwrap();
+        p.on_keyed(2, L2, &a(), &b()).unwrap();
+        p.deny(3, L2).unwrap();
+        let ev = p.move_link(L1, L2, Some(&b())).unwrap();
+        assert_eq!(ev.len(), 2);
+        assert_eq!(
+            ev[1],
+            PairingEvent::Decided {
+                link: L2,
+                request_id: Some(RQ),
+                verdict: Verdict::Denied
+            }
+        );
         assert!(p.is_empty());
     }
 

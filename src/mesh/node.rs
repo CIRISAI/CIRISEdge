@@ -634,6 +634,13 @@ struct Inner {
     /// Join requests held for the owner's pairing decision.
     held_requests: HashMap<[u8; 16], IncomingRequest>,
     accord_tx: HashMap<LinkHandle, mpsc::Sender<AccordItem>>,
+    /// This node's outstanding requests, with the link each went out on, so
+    /// one whose link closes under it is proven again on a live link to the
+    /// same destination ([`fold`]).
+    asked: HashMap<[u8; 16], fold::Asked>,
+    /// Closed links and the live link to the same peer that carries on for
+    /// each ([`fold`]): a handle the host holds is still understood.
+    superseded: fold::Superseded,
 }
 
 #[allow(clippy::struct_excessive_bools)] // the node's independent switches
@@ -778,6 +785,7 @@ impl Shared {
     }
 }
 
+mod fold;
 mod lifecycle;
 use super::pressure::{sleep_unless_quiet, tick_unless_quiet};
 use lifecycle::{ladder_tick, LifeState};
@@ -1069,6 +1077,8 @@ impl Mesh {
                 verdicts: HashMap::new(),
                 held_requests: HashMap::new(),
                 accord_tx: HashMap::new(),
+                asked: HashMap::new(),
+                superseded: fold::Superseded::default(),
             }),
             handles: Mutex::new(Vec::new()),
         });
@@ -3793,13 +3803,16 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&link);
-    {
+    let door_left = {
         let mut g = sh.lock();
         g.links.remove(&link);
         g.accord_tx.remove(&link);
-        g.door.on_link_closed(link);
-    }
+        g.door.on_link_closed(link)
+    };
     sh.bump_links();
+    // HOOKUP fold: the state this link carried for its peer carries on on the
+    // live link to the same peer (a fold closed this one, or it dropped).
+    fold::link_closed(&sh, link, attributed.as_ref(), &door_left).await;
     if let Some(peer) = &attributed {
         let _ = sh.mail_cmd.try_send(MailInput::Link(LinkOut::Down {
             peer: peer.clone(),
@@ -3817,12 +3830,20 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     if let Some(c) = sh.call.get() {
         c.on_link_closed(link);
     }
-    // HOOKUP pairing: a closed link releases what it held, denied.
-    let gone = sh
+    // HOOKUP pairing: a closed link withdraws a code holding nothing. A held
+    // request is the asker's: it waits for the asker on its live link (moved
+    // there by `fold::link_closed` or by the asker's re-proof), or expires.
+    let (gone, kept) = sh
         .pairing
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .on_link_closed(link);
+    if kept {
+        sh.rec.count(
+            super::wire::pairing::TOKEN_HELD_LINK_CLOSED,
+            Scope::Link(link),
+        );
+    }
     pairing_act(&sh, gone, None);
     // HOOKUP direct: the link closed (attributed or not).
     if let Some(d) = &sh.direct {
@@ -4465,6 +4486,10 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
                 send_on(sh, link, f);
             }
         }
+        // HOOKUP fold: the asker proved a pending or answered request again
+        // here (its link to us changed).
+        RequestDecision::Reproven { request_id } => fold::reproven(sh, link, &request_id),
+        RequestDecision::AnswerAgain { respond } => fold::answer_again(sh, link, respond),
         RequestDecision::Deliver {
             request_id,
             kind,
@@ -4555,17 +4580,27 @@ fn show_pairing_code(sh: &Arc<Shared>, link: LinkHandle) {
 /// Answer a pending request with a refusal name, on its link.
 fn answer_refused(sh: &Arc<Shared>, link: LinkHandle, request_id: [u8; 16], token: &str) {
     let now = sh.clock.now_ms();
-    let answer = sh.lock().door.answer(
+    let answer = sh.lock().door.answer_on_links(
         &request_id,
         Status::Refused(token.to_owned()),
         Vec::new(),
         now,
     );
-    if let Ok(Some((l, f))) = answer {
-        send_on(sh, l, f);
-    } else {
-        // Expired or unknown: nothing to send. The asker has its own timeout.
-        let _ = link;
+    if let Ok(Some((links, f))) = answer {
+        send_answer(sh, link, &links, &f);
+    }
+    // Expired or unknown: nothing to send. The asker has its own timeout.
+}
+
+/// Send an answer on every live link its request was proven on. With none
+/// (they all closed) the door keeps the answer for the asker's re-proof.
+fn send_answer(sh: &Arc<Shared>, link: LinkHandle, links: &[LinkHandle], f: &Frame) {
+    if links.is_empty() {
+        sh.rec.count(fold::TOKEN_ANSWER_KEPT, Scope::Link(link));
+        return;
+    }
+    for l in links {
+        send_on(sh, *l, f.clone());
     }
 }
 
@@ -4580,18 +4615,21 @@ fn run_request(sh: &Arc<Shared>, req: IncomingRequest) {
             None => (Status::Refused(NO_HANDLER.to_owned()), Vec::new()),
         };
         let now = sh2.clock.now_ms();
-        let mut answer = sh2.lock().door.answer(&request_id, status, body, now);
+        let mut answer = sh2
+            .lock()
+            .door
+            .answer_on_links(&request_id, status, body, now);
         if answer.is_err() {
             sh2.rec.count(TOKEN_ANSWER_TOO_LARGE, sh2.scope_of(link));
-            answer = sh2.lock().door.answer(
+            answer = sh2.lock().door.answer_on_links(
                 &request_id,
                 Status::Refused("answer_too_large".to_owned()),
                 Vec::new(),
                 now,
             );
         }
-        if let Ok(Some((l, f))) = answer {
-            send_on(&sh2, l, f);
+        if let Ok(Some((links, f))) = answer {
+            send_answer(&sh2, link, &links, &f);
         }
     });
 }
@@ -4603,7 +4641,12 @@ fn run_request(sh: &Arc<Shared>, req: IncomingRequest) {
 fn pairing_act(sh: &Arc<Shared>, events: Vec<PairingEvent>, mut fresh: Option<IncomingRequest>) {
     for ev in events {
         match &ev {
-            PairingEvent::Show(_) | PairingEvent::Gone { .. } => {
+            PairingEvent::Show(_) | PairingEvent::Gone { .. } | PairingEvent::Moved { .. } => {
+                if let PairingEvent::Moved { from, to, .. } = &ev {
+                    sh.lock().superseded.record(*from, *to);
+                    sh.rec
+                        .count(super::wire::pairing::TOKEN_MOVED, Scope::Link(*to));
+                }
                 if sh.pairing_tx.try_send(ev.clone()).is_err() {
                     sh.rec.count("mesh_pairing_events_dropped", Scope::Node);
                 }
@@ -4639,6 +4682,39 @@ fn pairing_act(sh: &Arc<Shared>, events: Vec<PairingEvent>, mut fresh: Option<In
     }
 }
 
+/// The keyed identity link to `target` a request goes out on: an attributed
+/// one first, then the lowest handle.
+#[allow(clippy::type_complexity)]
+fn keyed_link_in(
+    sh: &Shared,
+    target: &[u8; 16],
+) -> Option<(
+    LinkHandle,
+    mpsc::Sender<Frame>,
+    watch::Receiver<Option<[u8; 32]>>,
+)> {
+    let g = sh.lock();
+    let mut best: Option<(LinkHandle, bool)> = None;
+    for (h, i) in &g.links {
+        if i.destination.as_ref() != Some(target) || i.plane != 0 {
+            continue;
+        }
+        let attributed = matches!(i.state, LinkState::Attributed { .. });
+        let better = match &best {
+            None => true,
+            Some((bh, ba)) => (attributed, std::cmp::Reverse(h.0)) > (*ba, std::cmp::Reverse(bh.0)),
+        };
+        if better {
+            best = Some((*h, attributed));
+        }
+    }
+    best.and_then(|(h, _)| {
+        g.links
+            .get(&h)
+            .map(|i| (h, i.out.clone(), i.transcript.clone()))
+    })
+}
+
 /// The 32-byte key thumbprint inside an identity reference
 /// (`urn:ietf:params:oauth:ckt:sha-256:` plus the base64url of the
 /// thumbprint). Never made up from other text: anything else is `None`.
@@ -4663,28 +4739,7 @@ impl MeshHandle {
         mpsc::Sender<Frame>,
         watch::Receiver<Option<[u8; 32]>>,
     )> {
-        let g = self.sh.lock();
-        let mut best: Option<(LinkHandle, bool)> = None;
-        for (h, i) in &g.links {
-            if i.destination.as_ref() != Some(target) || i.plane != 0 {
-                continue;
-            }
-            let attributed = matches!(i.state, LinkState::Attributed { .. });
-            let better = match &best {
-                None => true,
-                Some((bh, ba)) => {
-                    (attributed, std::cmp::Reverse(h.0)) > (*ba, std::cmp::Reverse(bh.0))
-                }
-            };
-            if better {
-                best = Some((*h, attributed));
-            }
-        }
-        best.and_then(|(h, _)| {
-            g.links
-                .get(&h)
-                .map(|i| (h, i.out.clone(), i.transcript.clone()))
-        })
+        keyed_link_in(&self.sh, target)
     }
 
     /// Send a request to `target` and wait for its response.
@@ -4709,7 +4764,15 @@ impl MeshHandle {
         let deadline = started + timeout;
         let mut opened: Option<LinkHandle> = None;
         let result = self
-            .request_inner(target, recipient_kid, kind, payload, deadline, &mut opened)
+            .request_inner(
+                target,
+                recipient_kid,
+                kind,
+                payload,
+                deadline,
+                &mut opened,
+                None,
+            )
             .await;
         if let Some(link) = opened {
             let attributed = self
@@ -4728,6 +4791,34 @@ impl MeshHandle {
         result
     }
 
+    /// [`Self::request`] on a named link (resolved through the fold table:
+    /// a link folded into another names the survivor). For the witnesses that
+    /// order a request onto one of two links to a peer.
+    #[cfg(test)]
+    pub(crate) async fn request_on(
+        &self,
+        link: LinkHandle,
+        target: [u8; 16],
+        recipient_kid: &[u8; 32],
+        kind: u32,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<(Status, Vec<u8>), MeshError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut opened = None;
+        self.request_inner(
+            target,
+            recipient_kid,
+            kind,
+            payload,
+            deadline,
+            &mut opened,
+            Some(link),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn request_inner(
         &self,
         target: [u8; 16],
@@ -4736,45 +4827,57 @@ impl MeshHandle {
         payload: Vec<u8>,
         deadline: tokio::time::Instant,
         opened: &mut Option<LinkHandle>,
+        via: Option<LinkHandle>,
     ) -> Result<(Status, Vec<u8>), MeshError> {
         let sh = &self.sh;
         if sh.is_shutdown() {
             return Err(MeshError::Shutdown);
         }
         let mut changes = sh.links_changed.subscribe();
-        let (out, transcript) = if let Some((h, out, tr)) = self.keyed_link_to(&target) {
-            if kind == JOIN_REQUEST_KIND {
-                // HOOKUP pairing: the device end shows its code as it sends.
-                show_pairing_code(sh, h);
-            }
-            (out, tr)
-        } else {
-            let handle = tokio::time::timeout_at(deadline, dial_keyed(sh, target))
-                .await
-                .map_err(|_| MeshError::NoLink)?
-                .map_err(MeshError::Dial)?;
-            *opened = Some(handle);
-            loop {
-                let found = sh
-                    .lock()
-                    .links
-                    .get(&handle)
-                    .map(|i| (i.out.clone(), i.transcript.clone()));
-                if let Some(o) = found {
-                    if kind == JOIN_REQUEST_KIND {
-                        show_pairing_code(sh, handle);
-                    }
-                    break o;
+        let named = via.and_then(|l| {
+            let l = self.current_link(l)?;
+            let g = sh.lock();
+            g.links
+                .get(&l)
+                .map(|i| (l, i.out.clone(), i.transcript.clone()))
+        });
+        if via.is_some() && named.is_none() {
+            return Err(MeshError::NoLink);
+        }
+        let (sent_on, out, transcript) =
+            if let Some((h, out, tr)) = named.or_else(|| self.keyed_link_to(&target)) {
+                if kind == JOIN_REQUEST_KIND {
+                    // HOOKUP pairing: the device end shows its code as it sends.
+                    show_pairing_code(sh, h);
                 }
-                if sh.is_shutdown() {
-                    return Err(MeshError::Shutdown);
-                }
-                tokio::time::timeout_at(deadline, changes.changed())
+                (h, out, tr)
+            } else {
+                let handle = tokio::time::timeout_at(deadline, dial_keyed(sh, target))
                     .await
                     .map_err(|_| MeshError::NoLink)?
-                    .map_err(|_| MeshError::Shutdown)?;
-            }
-        };
+                    .map_err(MeshError::Dial)?;
+                *opened = Some(handle);
+                loop {
+                    let found = sh
+                        .lock()
+                        .links
+                        .get(&handle)
+                        .map(|i| (i.out.clone(), i.transcript.clone()));
+                    if let Some((o, t)) = found {
+                        if kind == JOIN_REQUEST_KIND {
+                            show_pairing_code(sh, handle);
+                        }
+                        break (handle, o, t);
+                    }
+                    if sh.is_shutdown() {
+                        return Err(MeshError::Shutdown);
+                    }
+                    tokio::time::timeout_at(deadline, changes.changed())
+                        .await
+                        .map_err(|_| MeshError::NoLink)?
+                        .map_err(|_| MeshError::Shutdown)?;
+                }
+            };
         let mut id = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut id);
         let now = sh.clock.now_ms();
@@ -4791,32 +4894,56 @@ impl MeshHandle {
                     kind,
                     recipient_kid,
                     Arc::clone(&sh.own_key_record),
-                    payload,
+                    payload.clone(),
                     &transcript,
                     now,
                     |pre| sh.signer.sign(pre),
                 )
                 .map_err(MeshError::Request)?;
             g.waiters.insert(id, tx);
+            // HOOKUP fold: remembered with its link, so a fold of that link
+            // before the answer proves it again on the survivor.
+            g.asked.insert(
+                id,
+                fold::Asked {
+                    link: sent_on,
+                    target,
+                    kind,
+                    recipient_kid: *recipient_kid,
+                    payload,
+                },
+            );
             f
         };
         let sent = tokio::time::timeout_at(deadline, out.send(frame)).await;
-        if !matches!(sent, Ok(Ok(()))) {
-            sh.lock().waiters.remove(&id);
-            return Err(if sent.is_err() {
-                MeshError::Timeout
-            } else {
-                MeshError::SendFailed
-            });
-        }
-        match tokio::time::timeout_at(deadline, rx).await {
-            Ok(Ok(o)) => Ok((o.status, o.payload)),
-            Ok(Err(_)) => Err(MeshError::Shutdown),
-            Err(_) => {
-                sh.lock().waiters.remove(&id);
-                Err(MeshError::Timeout)
+        let result = if matches!(sent, Ok(Ok(()))) {
+            match tokio::time::timeout_at(deadline, rx).await {
+                Ok(Ok(o)) => Ok((o.status, o.payload)),
+                Ok(Err(_)) => Err(MeshError::Shutdown),
+                Err(_) => Err(MeshError::Timeout),
+            }
+        } else if sent.is_err() {
+            Err(MeshError::Timeout)
+        } else if sh.lock().asked.get(&id).is_some_and(|a| a.link != sent_on) {
+            // The link closed as we sent, and the request already went out
+            // again on its survivor: wait for that answer.
+            match tokio::time::timeout_at(deadline, rx).await {
+                Ok(Ok(o)) => Ok((o.status, o.payload)),
+                Ok(Err(_)) => Err(MeshError::Shutdown),
+                Err(_) => Err(MeshError::Timeout),
+            }
+        } else {
+            Err(MeshError::SendFailed)
+        };
+        {
+            let mut g = sh.lock();
+            g.waiters.remove(&id);
+            g.asked.remove(&id);
+            if result.is_err() {
+                g.pending.forget(&id);
             }
         }
+        result
     }
 
     /// Register a consumer of inbound frames. Its queue is its own: a full
@@ -5040,25 +5167,28 @@ impl MeshHandle {
     /// on screen. The same digits and words show at the other end.
     #[must_use]
     pub fn pairing_code(&self, link: LinkHandle) -> Option<PairingCode> {
-        self.sh
+        let book = self
+            .sh
             .pairing
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .code(link)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        book.code(link).or_else(|| {
+            let moved = self.sh.lock().superseded.chain(link);
+            moved.into_iter().find_map(|l| book.code(l))
+        })
     }
 
     /// The owner matched the two screens: release the held join request.
     ///
     /// # Errors
     /// [`PairingError`] when the link has no code.
+    ///
+    /// A link whose code moved to the asker's live link
+    /// ([`PairingEvent::Moved`]) is understood: the code is confirmed where
+    /// it is now.
     pub async fn confirm_pairing(&self, link: LinkHandle) -> Result<(), PairingError> {
         let now = self.sh.clock.now_ms();
-        let ev = self
-            .sh
-            .pairing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .confirm(now, link)?;
+        let ev = fold::decide(&self.sh, link, |book, l| book.confirm(now, l))?;
         pairing_act(&self.sh, ev, None);
         Ok(())
     }
@@ -5067,14 +5197,12 @@ impl MeshHandle {
     ///
     /// # Errors
     /// [`PairingError`] when the link has no code.
+    ///
+    /// A link whose code moved is understood, as for
+    /// [`Self::confirm_pairing`].
     pub async fn deny_pairing(&self, link: LinkHandle) -> Result<(), PairingError> {
         let now = self.sh.clock.now_ms();
-        let ev = self
-            .sh
-            .pairing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .deny(now, link)?;
+        let ev = fold::decide(&self.sh, link, |book, l| book.deny(now, l))?;
         pairing_act(&self.sh, ev, None);
         Ok(())
     }
@@ -5213,8 +5341,21 @@ impl MeshHandle {
     /// The frame queue of a link, attributed or not: what the mailbox sends a
     /// stranger's `SealedAck` on.
     #[must_use]
+    ///
+    /// A link folded into another names the survivor ([`Self::current_link`]).
     pub fn frame_sender(&self, link: LinkHandle) -> Option<mpsc::Sender<Frame>> {
-        self.sh.lock().links.get(&link).map(|i| i.out.clone())
+        let l = self.current_link(link)?;
+        self.sh.lock().links.get(&l).map(|i| i.out.clone())
+    }
+
+    /// The live link a handle names now: the handle itself while it is up;
+    /// after its link closed, the live link to the same peer that carries on
+    /// for it (the survivor of a fold, or the link a held request moved to),
+    /// followed through later folds; `None` when nothing carries on. A
+    /// handle `dial_contact_code` returned stays usable through a fold.
+    #[must_use]
+    pub fn current_link(&self, link: LinkHandle) -> Option<LinkHandle> {
+        fold::current(&self.sh, link)
     }
 
     /// Send a sealed envelope through the mailbox. It reaches the recipient's

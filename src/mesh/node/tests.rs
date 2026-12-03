@@ -1594,6 +1594,8 @@ async fn node_a_join_request_on_an_attributed_link_is_held_until_confirm() {
 mod wire_witness_blob_direct;
 #[path = "wire_witness_call.rs"]
 pub(crate) mod wire_witness_call;
+#[path = "wire_witness_fold.rs"]
+mod wire_witness_fold;
 #[path = "wire_witness_onion.rs"]
 mod wire_witness_onion;
 #[path = "wire_witness_pacer_pairing.rs"]

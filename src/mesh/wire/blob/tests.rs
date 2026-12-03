@@ -1031,6 +1031,49 @@ async fn a_duplicate_link_closed_at_one_end_first_loses_nothing_silently() {
     stop.store(true, Ordering::Relaxed);
 }
 
+/// The fold class, new link wins: B's wants went out on link 10 and are in
+/// flight (the holder never sees them: the frames on link 10 are lost, as
+/// those on a closing link are); a newer link 12 to the same peer comes up and
+/// takes over; the fold then closes link 10. Would catch the wants stranded on
+/// the dead link until the silence rule (`piece_silence_ms`, 10 s): they are
+/// released and asked again on link 12 when link 10 closes, so the pull ends
+/// well inside one silence window, counted by name.
+#[tokio::test(start_paused = true)]
+async fn wants_in_flight_on_a_link_folded_away_are_asked_again_on_the_survivor_at_once() {
+    let (a, b, _c, chunks, ids, stop) = trio(&[1, 2]);
+    hold(&a, &chunks, &[1, 2]);
+    // Link 10: B to A, but nothing B sends on it arrives.
+    let old = LinkHandle(10);
+    let (lost_tx, _lost_rx) = mpsc::channel(256);
+    b.hub
+        .links
+        .lock()
+        .unwrap()
+        .insert(a.peer.clone(), (old, FACTS));
+    b.hub.outs.lock().unwrap().insert(old, lost_tx);
+    b.wire.link_up(old, a.peer.clone(), FACTS);
+    pass(100).await;
+    let pull = b.blobs.pull(row(1), None).await.expect("started");
+    pass(500).await;
+    assert!(b.store.held_blobs().is_empty(), "the wants are in flight");
+    // Link 12 comes up and takes over; the fold closes link 10.
+    let (_x, to_a) = connect(&b, &a, (12, 22), &stop);
+    pass(10).await;
+    b.wire.link_down(old, a.peer.clone());
+    let end = within(3, pull.done())
+        .await
+        .expect("asked again at once, not after the silence rule");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    let mut held = b.store.held_blobs();
+    held.sort();
+    let mut want = ids.clone();
+    want.sort();
+    assert_eq!(held, want);
+    assert!(to_a.load(Ordering::Relaxed) > 0);
+    assert_eq!(b.count(REWANT_LINK_FOLDED), 1);
+    stop.store(true, Ordering::Relaxed);
+}
+
 /// A piece the pacer did not send is counted by name, whatever the reason.
 /// Before: a dropped piece was taken for a sent one with no count at all.
 #[tokio::test(start_paused = true)]
