@@ -9,7 +9,7 @@
 //!
 //! Lifted from the pre-cut tree (`src/mls/*`, 138f5afa). Nothing here talks to
 //! the storage engine or to a transport: state at rest goes through the
-//! [`RoomStateStore`](RoomStateStore) trait, and every outbound action
+//! `RoomStateStore` trait, and every outbound action
 //! is a returned value.
 
 use openmls::prelude::Ciphersuite;

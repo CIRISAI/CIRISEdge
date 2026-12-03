@@ -225,7 +225,7 @@ pub enum MlsGroupSel {
 }
 
 impl From<Option<[u8; 32]>> for MlsGroupSel {
-    /// [`GroupRef::persist_selector`](crate::rooms::mls::ids::GroupRef) shape:
+    /// `GroupRef::persist_selector` (behind `rooms-mls`) shape:
     /// `None` is the chat group.
     fn from(v: Option<[u8; 32]>) -> Self {
         v.map_or(Self::Chat, Self::Of)
