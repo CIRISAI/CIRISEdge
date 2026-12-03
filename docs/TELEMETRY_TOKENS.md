@@ -381,6 +381,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_media_waiting_route` | `src/mesh/node.rs` |
 | `mesh_miss` | `src/mesh/frame.rs` |
 | `mesh_miss_received` | `src/mesh/replicate.rs` |
+| `mesh_node_announce_abandoned` | `src/mesh/node.rs` |
 | `mesh_node_announce_failed` | `src/mesh/node.rs` |
 | `mesh_node_answer_too_large` | `src/mesh/node.rs` |
 | `mesh_node_consumer_exists` | `src/mesh/node.rs` |
@@ -690,4 +691,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-681 tokens.
+682 tokens.
