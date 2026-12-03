@@ -1152,22 +1152,21 @@ async fn node_a_failed_bulk_dial_never_falls_back_onto_shaped_frames() {
     stop(c).await;
 }
 
-/// Would catch a peer that has agreed to carry replication on the bulk link
-/// being barred from media dials after two refused opens: under load the
-/// responder refuses a bulk open until it has read its own probe's answer
-/// (`mesh_media_wait_standing`), the dialler counted two failures, took the
-/// peer for one that cannot open media links, and bulk replication to it
-/// never started (a 10-minute bar). An agreed peer backs off and is retried;
-/// a peer that never agreed is barred at two, as before.
+/// Would catch a responder that REFUSES a bulk open while its read of the
+/// dialler's agreement is still in flight: a wait taken as a refusal closes
+/// the link, the dialler counts a failed dial, and two of them bar the peer
+/// for ten minutes (the field failure under load: the probe's answer and the
+/// dialler's open cross). The responder holds the open instead; when the
+/// agreement lands the session starts, and no dial is counted failed.
 #[tokio::test(start_paused = true)]
-async fn node_a_bulk_agreed_peer_is_not_barred_by_two_refused_opens() {
+async fn node_a_bulk_open_before_the_agreement_is_held_not_refused() {
     let c = cast_build(
         &["alice", "bob"],
         &[Some(1), None],
         &[],
         &[0, 1],
         &[],
-        &[true, true],
+        &[false, false],
         true,
         &[],
         &[],
@@ -1186,37 +1185,45 @@ async fn node_a_bulk_agreed_peer_is_not_barred_by_two_refused_opens() {
         },
     )
     .await;
-    let sh = &c.meshes[0].sh;
-    let bob = c.meshes[1].destination;
-    let stranger = [9u8; 16];
-    let barred = |d: &[u8; 16]| {
-        sh.media_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .no_media
-            .contains_key(d)
+    // The lower destination dials; the other is the responder.
+    let (lo, hi) = if c.meshes[0].destination < c.meshes[1].destination {
+        (0usize, 1usize)
+    } else {
+        (1, 0)
     };
-    assert!(
-        sh.media_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .bulk_dests
-            .contains(&bob),
-        "bob agreed"
+    let lo_dest = c.meshes[lo].destination;
+    let lo_peer = c.people[lo].s.me.clone();
+    let hsh = &c.meshes[hi].sh;
+    let link = hsh
+        .media
+        .lock()
+        .unwrap()
+        .link_to(&lo_dest)
+        .expect("a bulk link");
+    // The responder has not read the dialler's agreement yet, and its store
+    // cannot yet say whether the dialler shares a room: a wait.
+    hsh.bulk.forget(&lo_peer);
+    c.people[hi].s.store.set_may_show(
+        lo_peer.clone(),
+        crate::store_port::MayShow::Waiting(crate::store_port::WaitKind::Other("room".into())),
     );
-    for _ in 0..(super::super::BULK_FAILS_TO_BAR - 1) {
-        super::super::media_dial_failed(sh, bob);
-        assert!(!barred(&bob), "an agreed peer is not barred early");
-    }
-    super::super::media_dial_failed(sh, bob);
-    assert!(barred(&bob), "but is barred after the bound");
-    super::super::media_dial_failed(sh, stranger);
-    assert!(!barred(&stranger));
-    super::super::media_dial_failed(sh, stranger);
-    assert!(
-        barred(&stranger),
-        "a peer that never agreed is barred at two"
+    let (rx, sh2, peer2) = (hsh.agreed_tx.subscribe(), Arc::clone(hsh), lo_peer.clone());
+    // The agreement lands two seconds into the hold: the open goes through.
+    let landing = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        super::super::note_bulk_agreed(&sh2, &peer2, lo_dest);
+    });
+    let verdict = super::super::media_open_held(hsh, link, false, &lo_peer, &rx).await;
+    landing.await.unwrap();
+    assert_eq!(
+        verdict, None,
+        "a wait is held until the agreement, not refused"
     );
+    assert!(count_node(&c.meshes[hi], "mesh_media_open_held") >= 1);
+    // With no agreement ever, the hold runs out and the answer is the wait.
+    hsh.bulk.forget(&lo_peer);
+    let verdict = super::super::media_open_held(hsh, link, false, &lo_peer, &rx).await;
+    assert_eq!(verdict, Some("mesh_media_wait_standing"));
     stop(c).await;
 }
 

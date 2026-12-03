@@ -2341,12 +2341,15 @@ const NO_MEDIA_FOR: Duration = Duration::from_mins(10);
 /// Media link dials that fail before attribution, before a peer is taken to
 /// be one that cannot open a media link.
 const MEDIA_FAILS_TO_FALLBACK: u32 = 2;
-/// The same, for a peer that has AGREED to carry replication on the bulk
-/// link. Such a peer opens media links by its own word, so a refused open is
-/// the peer's own books lagging ours (it has not yet read our probe's answer),
-/// not a peer that cannot: the dial backs off (2 s, 4 s, ... up to 10 s) for
-/// this many failures, about a minute, before it is barred.
-const BULK_FAILS_TO_BAR: u32 = 8;
+/// How long a responder holds a media open whose standing read cannot answer
+/// yet (a wait), re-reading it, before it refuses. A wait is never a refusal:
+/// the dialler's early close of a refused open counts as a failed dial, and
+/// two of them bar the peer. The hold ends early the moment the peer is noted
+/// as agreed to carry bulk replication. Longer than the dialler's early-close
+/// bound, so a hold that does run out is not counted against the dialler.
+const MEDIA_OPEN_HOLD: Duration = Duration::from_secs(8);
+/// The refusal token of an open whose standing read cannot answer yet.
+const MEDIA_WAIT_STANDING: &str = "mesh_media_wait_standing";
 /// How long a call waits before asking the store's standing read again.
 const MEDIA_STANDING_RETRY: Duration = Duration::from_secs(5);
 /// A media link this end dialled that ends sooner than this after it came up
@@ -2929,12 +2932,7 @@ fn media_dial_failed(sh: &Arc<Shared>, dest: [u8; 16]) {
             dest,
             (n, now + Duration::from_secs(u64::from(n.min(5)) * 2)),
         );
-        let limit = if st.bulk_dests.contains(&dest) {
-            BULK_FAILS_TO_BAR
-        } else {
-            MEDIA_FAILS_TO_FALLBACK
-        };
-        if n >= limit {
+        if n >= MEDIA_FAILS_TO_FALLBACK {
             st.no_media.insert(dest, now + NO_MEDIA_FOR);
             st.fails.remove(&dest);
             true
@@ -3024,8 +3022,35 @@ async fn media_open_refusal(
             Some(RosterState::NotOnRoster) => Some("mesh_media_refused_not_on_roster"),
             Some(RosterState::OnRoster) => None,
             Some(RosterState::NoCall) => media_provisional(sh, link, peer),
-            None => Some("mesh_media_wait_standing"),
+            None => Some(MEDIA_WAIT_STANDING),
         },
+    }
+}
+
+/// `media_open_refusal`, with a WAIT held rather than refused: while the
+/// answer is the standing-wait token, the open is read again (woken the moment
+/// a peer is noted as agreed to carry bulk replication, else on a short beat)
+/// until `MEDIA_OPEN_HOLD` runs out. The peer's own probe answer and this
+/// node's read of it cross in flight; the open can arrive between them.
+async fn media_open_held(
+    sh: &Arc<Shared>,
+    link: LinkHandle,
+    initiator: bool,
+    peer: &PeerRef,
+    agreed_rx: &watch::Receiver<u64>,
+) -> Option<&'static str> {
+    let mut rx = agreed_rx.clone();
+    let deadline = tokio::time::Instant::now() + MEDIA_OPEN_HOLD;
+    loop {
+        let r = media_open_refusal(sh, link, initiator, peer).await;
+        if r != Some(MEDIA_WAIT_STANDING) || tokio::time::Instant::now() >= deadline {
+            return r;
+        }
+        sh.rec.count("mesh_media_open_held", Scope::Link(link));
+        tokio::select! {
+            _ = rx.changed() => {}
+            () = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
     }
 }
 
@@ -3078,7 +3103,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
             // by name; a responder also refuses one from a key that shares no
             // room or contact with it (the store's standing read; a store that
             // cannot say yet is a wait, never a guess).
-            if let Some(token) = media_open_refusal(&sh, link, initiator, peer).await {
+            if let Some(token) = media_open_held(&sh, link, initiator, peer, &agreed_rx).await {
                 sh.rec.count(token, Scope::Link(link));
                 let sh2 = Arc::clone(&sh);
                 sh.spawn(async move { sh2.layer.close(link).await });
