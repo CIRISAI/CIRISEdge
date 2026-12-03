@@ -27,6 +27,7 @@ pub mod onion_status;
 pub mod pace;
 pub mod pairing_code;
 mod pairing_wordlist;
+pub mod path_events;
 pub mod peer;
 pub mod planes;
 pub mod pressure;

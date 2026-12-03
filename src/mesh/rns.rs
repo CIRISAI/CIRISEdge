@@ -1180,6 +1180,14 @@ fn map_close(r: leviculum_core::link::LinkCloseReason) -> CloseReason {
 }
 
 /// Leviculum's failure, mapped one to one.
+fn punch_stats(p: leviculum_core::direct_link::PunchCounts) -> super::link::PunchStats {
+    super::link::PunchStats {
+        knocks: p.knocks,
+        sprayed_ports: p.sprayed_ports,
+        birthday_sockets: p.birthday_sockets,
+    }
+}
+
 fn map_failure(f: leviculum_core::direct_link::Failure) -> DirectFailure {
     use leviculum_core::direct_link::Failure as F;
     match f {
@@ -1364,7 +1372,10 @@ impl Inner {
                     .await;
             }
             NodeEvent::DirectLinkEstablished {
-                link_id, proposed, ..
+                link_id,
+                proposed,
+                punch,
+                ..
             } => {
                 // The part size is read after the move: it only went down.
                 let part_size = self.node.link_mdu(&link_id).map_or(0, channel_payload_mdu);
@@ -1372,6 +1383,7 @@ impl Inner {
                     link,
                     proposed,
                     part_size,
+                    punch: punch_stats(punch),
                 })
                 .await;
             }
@@ -1379,6 +1391,7 @@ impl Inner {
                 link_id,
                 failure,
                 proposed,
+                punch,
                 ..
             } => {
                 let failure = map_failure(failure);
@@ -1386,6 +1399,7 @@ impl Inner {
                     link,
                     failure,
                     proposed,
+                    punch: punch_stats(punch),
                 })
                 .await;
             }
@@ -1393,9 +1407,24 @@ impl Inner {
                 self.direct_event(link_id, |link| LinkEvent::DirectDown { link })
                     .await;
             }
-            NodeEvent::DirectLinkProbed { .. } => {
+            NodeEvent::DirectLinkProbed {
+                link_id,
+                mapping,
+                evidence,
+                predicted,
+                birthday,
+                ..
+            } => {
                 // Classes only, never an address.
                 self.counters.direct_probed.fetch_add(1, Ordering::Relaxed);
+                self.direct_event(link_id, |link| LinkEvent::DirectProbed {
+                    link,
+                    class: mapping.as_str(),
+                    evidence: evidence.as_str(),
+                    predicted,
+                    birthday,
+                })
+                .await;
             }
             _ => {}
         }
@@ -1847,6 +1876,34 @@ impl LinkLayer for RnsLink {
 
     fn take_datagrams(&self) -> Option<mpsc::Receiver<Datagram>> {
         lock(&self.datagrams).take()
+    }
+
+    fn rtt_ms(&self, link: LinkHandle) -> Option<u32> {
+        let id = lock(&self.inner.table)
+            .by_handle
+            .get(&link.0)
+            .map(|r| r.id)?;
+        let st = self.inner.node.link_stats(&id)?;
+        let ms = st.srtt_ms().or_else(|| {
+            st.rtt_ms()
+                .map(|m| f64::from(u32::try_from(m).unwrap_or(u32::MAX)))
+        })?;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped
+        Some(ms.round().clamp(0.0, f64::from(u32::MAX)) as u32)
+    }
+
+    fn queue_age_ms(&self, link: LinkHandle) -> Option<u32> {
+        let id = lock(&self.inner.table)
+            .by_handle
+            .get(&link.0)
+            .map(|r| r.id)?;
+        let st = self.inner.node.link_stats(&id)?;
+        let learned = st.learned_srtt_ms().unwrap_or(0.0);
+        let floor = st
+            .min_rtt_ms()
+            .map_or(0.0, |m| f64::from(u32::try_from(m).unwrap_or(u32::MAX)));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped
+        Some((learned - floor).round().clamp(0.0, f64::from(u32::MAX)) as u32)
     }
 
     fn egress_age_ms(&self) -> Option<u64> {

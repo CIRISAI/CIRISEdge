@@ -57,6 +57,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 use super::accord::AccordBudgetConfig;
 use super::admit::AdmitConfig;
+use super::budget::MeshCallGauges;
 use super::bulk::{BulkBook, Lane, BULK_STATEMENT_KIND, BULK_STATEMENT_V1};
 use super::dialer::{DialAction, DialEvent, Dialer, DialerConfig};
 use super::driver::{
@@ -71,7 +72,11 @@ use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::link::{CloseReason, Destination, LinkError, LinkHandle, LinkLayer, PathKind, PeerKeys};
 use super::mailbox::{Membership, SendOutcome};
 use super::metrics::Recorder;
-use super::pace::{EgressPort, PaceSink, PacerTask, PieceGate, Queued};
+use super::pace::{BudgetReading, EgressPort, PaceSink, PacerTask, PieceGate, Queued};
+use super::path_events::{
+    PathEvent, PathEventKind, TOKEN_BUDGET_CUT, TOKEN_BUDGET_ENGAGED, TOKEN_BUDGET_LIFTED,
+    TOKEN_DIRECT_ACCEPTED, TOKEN_DIRECT_DOWN, TOKEN_DIRECT_PROPOSED, TOKEN_DIRECT_UP,
+};
 use super::peer::PaceRoutes;
 use super::peer::{
     run_links_full, Inbound, LinkMedia, LinkNote, LinkState, LinkUp, NodeIdentity, PeerStats,
@@ -681,6 +686,8 @@ struct Shared {
     blob: OnceLock<Arc<BlobWire>>,
     blobs: OnceLock<Blobs>,
     call: OnceLock<Arc<CallWire>>,
+    /// The pacer's budget reading, once the pacer exists.
+    egress: OnceLock<watch::Receiver<BudgetReading>>,
     rooms: Option<Arc<RoomsWire>>,
     rooms_tx: mpsc::Sender<RoomsOut>,
     rooms_rx: Mutex<Option<mpsc::Receiver<RoomsOut>>>,
@@ -965,6 +972,11 @@ impl Mesh {
                     count,
                     shutdown_tx.subscribe(),
                 );
+                let path_rec = Arc::clone(&rec);
+                let task = task.with_path_events(Arc::new(move |link, peer, kind| {
+                    count_path_event(&path_rec, link, peer.as_ref(), &kind);
+                    path_rec.path_event(Some(link), peer, kind);
+                }));
                 (Some(Arc::new(w)), Some(task))
             }
             None => (None, None),
@@ -1028,6 +1040,7 @@ impl Mesh {
             blob: OnceLock::new(),
             blobs: OnceLock::new(),
             call: OnceLock::new(),
+            egress: OnceLock::new(),
             rooms,
             rooms_tx,
             rooms_rx: Mutex::new(Some(rooms_rx)),
@@ -1107,12 +1120,21 @@ impl Mesh {
             let sink: Arc<dyn PaceSink> = Arc::new(RuntimePaceSink {
                 sh: Arc::clone(&sh),
             });
-            let (mut ptask, phandle) = PacerTask::with_gate(
+            let (ptask, phandle) = PacerTask::with_gate(
                 Arc::new(LayerEgress(layer.clone())),
                 sink,
                 Some(gate.clone()),
                 Some(done_tx),
             );
+            let budget_rec = Arc::clone(&sh.rec);
+            let mut ptask =
+                ptask
+                    .with_clock(clock.clone())
+                    .with_budget_events(Arc::new(move |kind| {
+                        budget_rec.count(budget_token(&kind), Scope::Node);
+                        budget_rec.path_event(None, None, kind);
+                    }));
+            let _ = sh.egress.set(ptask.budget_watch());
             let mut sd = shutdown_rx.clone();
             ptask.set_quiet(sh.life.quiet.subscribe());
             sh.spawn(async move {
@@ -1151,6 +1173,13 @@ impl Mesh {
                     cw.refuse_calls("call_refused_shaped_only");
                 }
                 cw.set_pacer(phandle);
+                if let Some(budget) = sh.egress.get() {
+                    cw.set_gauges(Arc::new(MeshCallGauges::new(
+                        budget.clone(),
+                        layer.clone(),
+                        clock.clone(),
+                    )));
+                }
                 if sh.media_plane {
                     cw.set_media_links(Arc::new(RuntimeMedia {
                         sh: Arc::clone(&sh),
@@ -2428,6 +2457,37 @@ fn direct_notice(sh: &Arc<Shared>, n: DirectNotice) {
     }
 }
 
+/// The counter a budget transition is booked under.
+fn budget_token(kind: &PathEventKind) -> &'static str {
+    match kind {
+        PathEventKind::BudgetEngaged { .. } => TOKEN_BUDGET_ENGAGED,
+        PathEventKind::BudgetCut { .. } => TOKEN_BUDGET_CUT,
+        _ => TOKEN_BUDGET_LIFTED,
+    }
+}
+
+/// Book a path event's counter where it has one, under the peer when the link
+/// is attributed (else the link).
+fn count_path_event(
+    rec: &Recorder,
+    link: LinkHandle,
+    peer: Option<&PeerRef>,
+    kind: &PathEventKind,
+) {
+    let token = match kind {
+        PathEventKind::DirectUp { .. } => TOKEN_DIRECT_UP,
+        PathEventKind::DirectDown { .. } => TOKEN_DIRECT_DOWN,
+        PathEventKind::DirectProposed {
+            proposed_by_us: true,
+            ..
+        } => TOKEN_DIRECT_PROPOSED,
+        PathEventKind::DirectProposed { .. } => TOKEN_DIRECT_ACCEPTED,
+        _ => return,
+    };
+    let scope = peer.map_or(Scope::Link(link), |p| Scope::Peer(p.clone()));
+    rec.count(token, scope);
+}
+
 /// The dial policy's event for a link that closed, by the layer's reason.
 /// The idle reaper and this node's own close are not failures and start no
 /// backoff; the peer's close, the stall guard, a vanished link and an
@@ -2446,6 +2506,20 @@ pub fn close_event(reason: Option<CloseReason>, link: LinkHandle, now_ms: u64) -
 const MEDIA_IDLE: Duration = Duration::from_secs(15);
 /// How often the media keeper looks.
 const MEDIA_KEEP_EVERY: Duration = Duration::from_millis(500);
+/// Counted for each media dial that outlived its window and was dropped for a
+/// retry.
+pub const TOKEN_MEDIA_DIAL_WINDOW_EXPIRED: &str = "mesh_media_dial_window_expired";
+/// Forget every dial in flight for [`MEDIA_DIAL_WINDOW`] or longer, so the
+/// keeper dials again; how many were forgotten.
+fn forget_expired_dials(
+    dialling: &mut HashMap<[u8; 16], tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> u64 {
+    let before = dialling.len();
+    dialling.retain(|_, t| now.duration_since(*t) < MEDIA_DIAL_WINDOW);
+    u64::try_from(before - dialling.len()).unwrap_or(u64::MAX)
+}
+
 /// How long a dial for a media link may be in flight before another is tried.
 const MEDIA_DIAL_WINDOW: Duration = Duration::from_secs(10);
 /// How long a peer that could not open a media link is not asked again.
@@ -2615,8 +2689,13 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 .iter()
                 .filter_map(|p| st.dests.get(p).copied())
                 .collect();
-            st.dialling
-                .retain(|_, t| now.duration_since(*t) < MEDIA_DIAL_WINDOW);
+            // A dial past its window is forgotten and retried below: count it
+            // first, so the retry is not silent.
+            let expired = forget_expired_dials(&mut st.dialling, now);
+            if expired > 0 {
+                sh.rec
+                    .count_by(TOKEN_MEDIA_DIAL_WINDOW_EXPIRED, Scope::Node, expired);
+            }
             st.no_media.retain(|_, until| *until > now);
             let table = sh
                 .media
@@ -5159,6 +5238,26 @@ impl MeshHandle {
     #[must_use]
     pub fn call(&self) -> Option<&CallWire> {
         self.sh.call.get().map(AsRef::as_ref)
+    }
+
+    /// The stream of path and egress events: NAT probes, direct upgrades up,
+    /// failed and down, path changes, budget engaged, cut and lifted, and tier
+    /// changes, each with the node's clock and, for a link, the link and its
+    /// attributed peer (never an address). It can be taken once. The runtime
+    /// never waits on it: a full queue (256) drops the new event and counts
+    /// `mesh_path_events_dropped`.
+    #[must_use]
+    pub fn path_events(&self) -> Option<mpsc::Receiver<PathEvent>> {
+        self.sh.rec.take_path_events()
+    }
+
+    /// The pacer's budget reading, republished every 100 ms: the rate in
+    /// force, the media share, the egress backlog, what the uplink delivered
+    /// and the per-class queues and drops. `None` unless the node has a
+    /// `blob` or `call` wire (those are what the pacer paces).
+    #[must_use]
+    pub fn egress(&self) -> Option<watch::Receiver<BudgetReading>> {
+        self.sh.egress.get().cloned()
     }
 
     /// What the pacers counted: unknown links, a full table, path changes.

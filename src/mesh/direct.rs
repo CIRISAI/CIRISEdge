@@ -535,6 +535,13 @@ impl DirectLinks {
         })
     }
 
+    /// How many failures count against `peer`'s next try (zero after an
+    /// upgrade, or a lost path).
+    #[must_use]
+    pub fn attempts(&self, peer: &PeerRef) -> u32 {
+        self.peers.get(peer).map_or(0, |p| p.attempts)
+    }
+
     /// Links on a punched path now.
     #[must_use]
     pub fn direct_count(&self) -> usize {

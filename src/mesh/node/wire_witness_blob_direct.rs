@@ -348,7 +348,7 @@ async fn node_a_not_yet_answer_leaves_the_proposer_waiting_at_the_base_not_backe
         Some(&clock),
     )
     .await;
-    let at = instants_of(&clock, &ma, "direct_failed_rejected", 4).await;
+    let at = instants_of(&clock, &ma, "direct_failed_rejected_not_yet", 4).await;
     let gaps: Vec<u64> = at.windows(2).map(|w| w[1] - w[0]).collect();
     assert_eq!(gaps, vec![700, 700, 700], "base each time: {at:?}");
     assert!(total(&mb, "direct_request_not_yet") >= 4);
@@ -385,7 +385,7 @@ async fn node_a_plain_reject_makes_the_proposer_double_its_backoff() {
         Some(&clock),
     )
     .await;
-    let at = instants_of(&clock, &ma, "direct_failed_rejected", 4).await;
+    let at = instants_of(&clock, &ma, "direct_failed_rejected_other", 4).await;
     let gaps: Vec<u64> = at.windows(2).map(|w| w[1] - w[0]).collect();
     assert_eq!(gaps, vec![700, 1_100, 1_900], "doubling: {at:?}");
     ma.shutdown(Duration::from_secs(2)).await;
