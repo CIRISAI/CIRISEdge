@@ -1771,6 +1771,87 @@ impl StorePort for PersistStore {
     async fn cut_blob_if_withdrawn(&self, row: &RowId) -> Result<bool, PortError> {
         self.cut_blob_if_withdrawn_impl(row).await
     }
+
+    async fn mls_node_kid(&self) -> Result<[u8; 32], PortError> {
+        self.mls_node_kid_impl().await
+    }
+
+    async fn mls_draft_key_package(
+        &self,
+        pen: &crate::store_port::mls::MlsPen,
+        req: &crate::store_port::mls::KeyPackageDraft,
+    ) -> Result<crate::store_port::mls::MlsDraft, PortError> {
+        Self::mls_draft_key_package_impl(pen, req)
+    }
+
+    async fn mls_draft_commit(
+        &self,
+        pen: &crate::store_port::mls::MlsPen,
+        req: &crate::store_port::mls::CommitDraft,
+    ) -> Result<crate::store_port::mls::MlsDraft, PortError> {
+        Self::mls_draft_commit_impl(pen, req)
+    }
+
+    async fn mls_draft_welcome(
+        &self,
+        pen: &crate::store_port::mls::MlsPen,
+        req: &crate::store_port::mls::WelcomeDraft,
+    ) -> Result<crate::store_port::mls::MlsDraft, PortError> {
+        Self::mls_draft_welcome_impl(pen, req)
+    }
+
+    async fn mls_draft_leaf_vouch(
+        &self,
+        pen: &crate::store_port::mls::MlsPen,
+        req: &crate::store_port::mls::LeafVouchDraft,
+    ) -> Result<crate::store_port::mls::MlsBlindDraft, PortError> {
+        Self::mls_draft_leaf_vouch_impl(pen, req)
+    }
+
+    async fn mls_commit_head(
+        &self,
+        room: &str,
+        group: crate::store_port::mls::MlsGroupSel,
+        trees: crate::store_port::mls::MlsTrees<'_>,
+    ) -> Result<crate::store_port::mls::CommitHeadAnswer, PortError> {
+        self.mls_commit_head_impl(room, group, trees).await
+    }
+
+    async fn mls_branch_standing(
+        &self,
+        room: &str,
+        commit: &RowId,
+        trees: crate::store_port::mls::MlsTrees<'_>,
+    ) -> Result<crate::store_port::mls::MlsRead<bool>, PortError> {
+        self.mls_branch_standing_impl(room, commit, trees).await
+    }
+
+    async fn mls_commit_delta(
+        &self,
+        room: &str,
+        commit: &RowId,
+        trees: crate::store_port::mls::MlsTrees<'_>,
+    ) -> Result<crate::store_port::mls::MlsRead<crate::store_port::mls::MlsDelta>, PortError> {
+        self.mls_commit_delta_impl(room, commit, trees).await
+    }
+
+    async fn mls_key_package_spent_by(
+        &self,
+        room: &str,
+        package: &RowId,
+        trees: crate::store_port::mls::MlsTrees<'_>,
+    ) -> Result<crate::store_port::mls::MlsRead<std::collections::BTreeSet<RowId>>, PortError> {
+        self.mls_key_package_spent_by_impl(room, package, trees)
+            .await
+    }
+
+    async fn mls_key_package_servable(
+        &self,
+        package: &RowId,
+        trees: crate::store_port::mls::MlsTrees<'_>,
+    ) -> Result<crate::store_port::mls::MlsRead<bool>, PortError> {
+        self.mls_key_package_servable_impl(package, trees).await
+    }
 }
 
 #[cfg(test)]
@@ -2320,11 +2401,14 @@ mod store_port_persist_tests {
 }
 
 mod blobs;
+mod mls;
 
 #[cfg(test)]
 pub(crate) mod live_blobs;
 #[cfg(test)]
 mod live_call;
+#[cfg(all(test, feature = "rooms-mls"))]
+mod live_mls;
 
 #[cfg(test)]
 pub(crate) mod live_tests;
