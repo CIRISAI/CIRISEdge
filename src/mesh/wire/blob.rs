@@ -1067,6 +1067,7 @@ impl BlobWire {
             plans: HashMap::new(),
             gated: HashMap::new(),
             gating: std::collections::HashSet::new(),
+            stale: std::collections::HashSet::new(),
             receipts_inflight: std::collections::HashSet::new(),
             receipt_at: HashMap::new(),
             receipted: std::collections::BTreeMap::new(),
@@ -1178,6 +1179,10 @@ pub struct BlobWireTask {
     gated: HashMap<(PeerRef, RowId), BlobFrame>,
     /// Receive-gate asks in flight, by holder and row.
     gating: std::collections::HashSet<(PeerRef, RowId)>,
+    /// Asks that were out when the store's mark moved: the answer that comes
+    /// back was computed before the change, so a wait or a pending refusal in
+    /// it is asked again at once rather than parked for a mark already spent.
+    stale: std::collections::HashSet<(PeerRef, RowId)>,
     /// Receipts being produced, by blob and state.
     receipts_inflight: std::collections::HashSet<(BlobId, bool)>,
     /// When a `here` was last drafted for a blob.
@@ -1320,9 +1325,21 @@ impl BlobWireTask {
                     }
                 }
                 () = crate::mesh::pressure::sleep_unless_quiet(sleep, &self.quiet) => {
+                    // A want held at the receive gate is not silence.
+                    let held: Vec<(PeerRef, RowId)> = self
+                        .gated
+                        .keys()
+                        .chain(self.gating.iter())
+                        .cloned()
+                        .collect();
+                    for (peer, row) in held {
+                        let o = self.pull_in(PullIn::Touch { peer, row });
+                        self.run_pull(o);
+                    }
                     let outs = self.pull_in(PullIn::Tick);
                     self.run_pull(outs);
                     self.expire_pending();
+                    self.reask_gated();
                 }
             }
             while let Some(i) = self.local.pop_front() {
@@ -1870,6 +1887,7 @@ impl BlobWireTask {
 
     /// What a pull that ended leaves behind here.
     fn forget_pull(&mut self, row: RowId) {
+        self.stale.retain(|(_, r)| *r != row);
         self.plans.remove(&row);
         self.gated.retain(|(_, r), _| *r != row);
         self.gating.retain(|(_, r)| *r != row);
@@ -1916,6 +1934,7 @@ impl BlobWireTask {
         verdict: Result<BlobVerdict, ()>,
     ) {
         self.gating.remove(&(to.clone(), row));
+        let stale = self.stale.remove(&(to.clone(), row));
         if !self.plans.contains_key(&row) {
             // The pull ended while the ask was out.
             return;
@@ -1962,6 +1981,11 @@ impl BlobWireTask {
                 self.count(STORE_WAIT);
                 self.gated.insert((to, row), frame);
             }
+        }
+        // The mark moved while this ask was out; if the answer parked the
+        // want, the mark that would wake it is already spent.
+        if stale {
+            self.reask_gated();
         }
     }
 
@@ -2012,6 +2036,9 @@ impl BlobWireTask {
 
     /// The store's mark moved: every held-back want is asked about again.
     fn reask_gated(&mut self) {
+        // An ask still out cannot be asked again; it is marked, and its
+        // answer is treated as stale.
+        self.stale.extend(self.gating.iter().cloned());
         let keys: Vec<(PeerRef, RowId)> = self
             .gated
             .keys()

@@ -252,6 +252,15 @@ pub enum PullIn<'a> {
     StoreChanged,
     /// Time passed.
     Tick,
+    /// A want to `peer` for `row` is held back at the receive gate: it is
+    /// not silence. The want's clocks restart, so a holder is not retired for
+    /// a want it was never sent.
+    Touch {
+        /// The holder the want is for.
+        peer: PeerRef,
+        /// The row.
+        row: RowId,
+    },
     /// The host cancelled the pull.
     Cancel {
         /// The row.
@@ -656,6 +665,7 @@ impl PullBook {
             }
             PullIn::StoreChanged => self.store_changed(out),
             PullIn::Tick => self.timers(out),
+            PullIn::Touch { peer, row } => self.touch(&peer, &row),
             PullIn::Cancel { row } => self.cancel(&row, out),
         }
         self.settle(out);
@@ -2025,6 +2035,26 @@ impl PullBook {
             self.reask(&row, out);
             if let Some(PState::Parked(k)) = self.pulls.get_mut(&row).map(|p| &mut p.state) {
                 k.retry_at = now + k.backoff;
+            }
+        }
+    }
+
+    fn touch(&mut self, peer: &PeerRef, row: &RowId) {
+        let now = self.now;
+        for ((p, _), t) in &mut self.tags {
+            if p == peer && t.row == *row {
+                t.sent_ms = now;
+                t.last_ms = now;
+                t.rewanted = false;
+            }
+        }
+        if let Some(h) = self
+            .pulls
+            .get_mut(row)
+            .and_then(|p| p.holders.get_mut(peer))
+        {
+            if h.pending_since.is_some() {
+                h.pending_since = Some(now);
             }
         }
     }

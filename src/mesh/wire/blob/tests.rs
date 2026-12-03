@@ -1152,6 +1152,39 @@ async fn a_pull_started_before_the_receipt_completes_when_it_arrives() {
     assert_eq!(w.b.count(RECEIPT_EXPIRED), 0);
 }
 
+/// The receipt lands while the receive gate's ask is still out: the answer
+/// that comes back was computed before it landed, so it says pending, and the
+/// store's mark moved while the ask was out. The mark is the event that wakes
+/// a pending pull; it must not be lost to the ask in flight, and no timer
+/// stands in for it.
+#[tokio::test(start_paused = true)]
+async fn a_receipt_that_lands_while_the_gate_ask_is_out_still_wakes_the_pull() {
+    let w = gated_world();
+    let chunks = data(1, BIG);
+    let ids = seed(&w, row(1), &chunks);
+    w.b.store.hold_receive_answers();
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    // The ask has been computed (no receipt yet: pending) and is held.
+    pass(100).await;
+    assert_eq!(w.b.store.receive_asks(), 1);
+    // The receipt lands and the mark moves while the answer is out.
+    b_holds_a_receipt(&w, &ids[0]).await;
+    w.b.wire.store_changed();
+    pass(100).await;
+    w.b.store.release_receive_answers();
+    // No further event follows. The answer that came back was stale, so the
+    // want is asked again at once, not on some later wake.
+    pass(100).await;
+    assert!(
+        w.b.store.receive_asks() >= 2,
+        "the stale answer was not asked again: {} asks",
+        w.b.store.receive_asks()
+    );
+    let end = within(30, pull.done()).await.expect("ended");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert_eq!(w.b.count(RECEIPT_EXPIRED), 0);
+}
+
 /// A blob nothing asked for is refused by name before the pull and again
 /// when the bytes arrive; the second refusal holds nothing.
 #[tokio::test(start_paused = true)]
