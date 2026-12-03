@@ -432,11 +432,19 @@ async fn node_a_code_dial_while_suspended_is_a_wait_not_a_refusal() {
         "{:?}",
         w.ma.refusal_totals()
     );
-    assert!(w
-        .ma
-        .metrics_totals()
-        .get("link_suspended")
-        .is_some_and(|n| *n >= 1));
+    assert_eq!(
+        w.ma.metrics_totals().get("link_suspended").copied(),
+        Some(1),
+        "one suspended dial is counted once: {:?}",
+        w.ma.metrics_totals()
+    );
+    // An announce the suspend cut off is abandoned, never a failure.
+    assert_eq!(
+        w.ma.metrics_totals().get("mesh_node_announce_failed"),
+        None,
+        "{:?}",
+        w.ma.metrics_totals()
+    );
     w.ma.resume().await;
     w.ma.dial_contact_code(&code())
         .await

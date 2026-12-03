@@ -166,6 +166,9 @@ pub const TOKEN_RESPONSE_DROPPED: &str = "mesh_node_response_dropped";
 pub const TOKEN_ANSWER_TOO_LARGE: &str = "mesh_node_answer_too_large";
 /// Count: an announce the layer refused.
 pub const TOKEN_ANNOUNCE_FAILED: &str = "mesh_node_announce_failed";
+/// Count: an announce a suspend cut off or found the gate closed. Not a
+/// failure: `resume` announces again.
+pub const TOKEN_ANNOUNCE_ABANDONED: &str = "mesh_node_announce_abandoned";
 /// Count: the dial policy started a dial.
 pub const TOKEN_DIAL_STARTED: &str = "mesh_node_dial_started";
 /// Count: a dial failed.
@@ -1551,9 +1554,18 @@ async fn dial_loop(
                 DialAction::AnnounceNow => {
                     let sh2 = Arc::clone(&sh);
                     sh.spawn(async move {
-                        if let Err(e) = sh2.layer.announce(Vec::new()).await {
-                            sh2.rec.count(e.token(), Scope::Node);
-                            sh2.rec.count(TOKEN_ANNOUNCE_FAILED, Scope::Node);
+                        match sh2.layer.announce(Vec::new()).await {
+                            Ok(()) => {}
+                            // Suspended while it ran (or before it started):
+                            // abandoned, not failed, as a dial is. The dial
+                            // policy announces again at resume.
+                            Err(LinkError::Suspended) => {
+                                sh2.rec.count(TOKEN_ANNOUNCE_ABANDONED, Scope::Node);
+                            }
+                            Err(e) => {
+                                sh2.rec.count(e.token(), Scope::Node);
+                                sh2.rec.count(TOKEN_ANNOUNCE_FAILED, Scope::Node);
+                            }
                         }
                     });
                 }
