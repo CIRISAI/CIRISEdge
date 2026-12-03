@@ -20,16 +20,16 @@
 //!
 //! # What this module is
 //!
-//! [`Lifecycle`] is one node's gate and its counters, and nothing else:
+//! `Lifecycle` is one node's gate and its counters, and nothing else:
 //!
 //! 1. **The send gate.** Every send, dial and announce the node asks of its
-//!    link layer goes through [`Lifecycle::guard`]: refused while the gate is
+//!    link layer goes through `Lifecycle::guard`: refused while the gate is
 //!    closed, and cancelled (its future dropped; sends are cancel-safe) if the
 //!    gate closes while it runs. It is counted in flight either way.
 //! 2. **The task counts.** A dial task, a replication session and a link task
-//!    each hold a [`CountGuard`] for as long as they run; `suspend` is
+//!    each hold a `CountGuard` for as long as they run; `suspend` is
 //!    quiescent when every count is zero.
-//! 3. **[`settle`]**: poll a condition to a deadline. It runs only inside a
+//! 3. **`settle`**: poll a condition to a deadline. It runs only inside a
 //!    suspend call, so its timer ends with the call.
 //!
 //! The drivers (`mesh::node`) decide what to stop and in what order; the
