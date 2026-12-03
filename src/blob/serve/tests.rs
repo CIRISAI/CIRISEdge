@@ -620,3 +620,27 @@ fn a_want_on_a_link_the_book_does_not_know_is_missed_and_counted() {
     let o = r.answer(5, MayServe::Yes { stored_len: 1 });
     assert_eq!(count(&o, SERVE_STALE), 1);
 }
+
+/// A link that closes under a serve (the loser of a duplicate-link tie-break)
+/// takes its serves with it; each is counted by name, none is silent.
+#[test]
+fn a_link_that_closes_under_a_serve_counts_each_serve_dropped() {
+    let mut r = Rig::new(ServeConfig::default());
+    r.up(1, 100);
+    r.up(2, 100);
+    let data = bytes_of(1000, 5);
+    serve_one(&mut r, 1, 1, 1, 0, &data);
+    serve_one(&mut r, 1, 2, 2, 0, &data);
+    serve_one(&mut r, 2, 1, 3, 0, &data);
+    let o = r.feed(ServeIn::Link {
+        link: link(1),
+        up: None,
+    });
+    assert_eq!(count(&o, SERVE_LINK_CLOSED), 2, "two serves were on link 1");
+    assert_eq!(r.book.held_bytes(), 1000, "link 2's serve is untouched");
+    let o = r.feed(ServeIn::Link {
+        link: link(1),
+        up: None,
+    });
+    assert_eq!(count(&o, SERVE_LINK_CLOSED), 0, "a second close drops none");
+}

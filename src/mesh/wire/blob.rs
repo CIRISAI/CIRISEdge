@@ -235,6 +235,28 @@ pub const RECEIPT_TO_HOST: &str = "mesh_blob_receipt_to_host";
 pub const RECEIPT_NOT_KEPT: &str = "mesh_blob_receipt_not_kept";
 /// A receipt the store could not draft or sign yet: asked again later.
 pub const RECEIPT_WAITING: &str = "mesh_blob_receipt_waiting";
+/// The manifest of a chunked file (with its head) was kept.
+pub const CHUNK_MANIFEST_HELD: &str = "mesh_chunk_manifest_held";
+/// A chunk of a chunked file was kept.
+pub const CHUNK_HELD: &str = "mesh_chunk_held";
+/// A chunk arrived before the manifest it is checked against: a wait.
+pub const CHUNK_WAIT_MANIFEST: &str = "mesh_chunk_wait_manifest";
+/// A chunk that is not the one the manifest names at its position: refused.
+pub const CHUNK_REFUSED_NOT_THE_CHUNK: &str = "mesh_chunk_refused_not_the_chunk";
+/// A chunk of a file a held withdrawal retracts: refused.
+pub const CHUNK_REFUSED_WITHDRAWN: &str = "mesh_chunk_refused_withdrawn";
+/// A chunk (or manifest) of a chunked file passed the serve gate.
+pub const CHUNK_SERVED: &str = "mesh_chunk_served";
+/// A sender's receipt is not held yet: the transfer is pending, no byte kept.
+pub const RECEIPT_PENDING: &str = "mesh_blob_receipt_pending";
+/// A pending transfer asked its gate again after the store's mark moved.
+pub const RECEIPT_REASKED: &str = "mesh_blob_receipt_reasked";
+/// A piece handed to the pacer was dropped unsent.
+pub const PIECE_DROPPED: &str = "mesh_blob_piece_dropped";
+/// A pending transfer found no receipt by its deadline and ended by name.
+pub const RECEIPT_EXPIRED: &str = "mesh_blob_receipt_expired";
+/// How long a transfer waits for the sender's receipt, in milliseconds.
+pub const RECEIPT_PENDING_DEADLINE_MS: u64 = 120_000;
 /// A host event the host's channel had no room for.
 pub const BLOB_EVENT_LOST: &str = "blob_wire_blob_event_lost";
 /// The most receipts this node remembers having signed `here` (to sign `none`
@@ -1079,11 +1101,13 @@ impl BlobWire {
             plans: HashMap::new(),
             gated: HashMap::new(),
             gating: std::collections::HashSet::new(),
+            stale: std::collections::HashSet::new(),
             receipts_inflight: std::collections::HashSet::new(),
             receipt_at: HashMap::new(),
             receipted: std::collections::BTreeMap::new(),
             last_cut_scan_ms: None,
             cutting: false,
+            pending_since: HashMap::new(),
             events: ev_tx,
             disc: DiscPlane::new(),
             disc_sends: JoinSet::new(),
@@ -1202,6 +1226,10 @@ pub struct BlobWireTask {
     gated: HashMap<(PeerRef, RowId), BlobFrame>,
     /// Receive-gate asks in flight, by holder and row.
     gating: std::collections::HashSet<(PeerRef, RowId)>,
+    /// Asks that were out when the store's mark moved: the answer that comes
+    /// back was computed before the change, so a wait or a pending refusal in
+    /// it is asked again at once rather than parked for a mark already spent.
+    stale: std::collections::HashSet<(PeerRef, RowId)>,
     /// Receipts being produced, by blob and state.
     receipts_inflight: std::collections::HashSet<(BlobId, bool)>,
     /// When a `here` was last drafted for a blob.
@@ -1215,11 +1243,13 @@ pub struct BlobWireTask {
     disc: DiscPlane,
     /// Tasks sending a set's pieces, one per fetch served.
     disc_sends: JoinSet<()>,
+    /// When each (holder, row) transfer first found the sender's receipt
+    /// missing.
+    pending_since: HashMap<(PeerRef, RowId), u64>,
 }
 
 #[derive(Clone, Copy)]
 struct PlanMemo {
-    root: BlobId,
     chunks: u32,
     plain_len: u64,
 }
@@ -1235,7 +1265,7 @@ enum Job {
     GateReceive {
         to: PeerRef,
         row: RowId,
-        id: BlobId,
+        ids: Vec<BlobId>,
         whole: u64,
         shaped: bool,
         frame: BlobFrame,
@@ -1290,7 +1320,8 @@ enum Job {
 }
 
 struct AdoptGate {
-    root: BlobId,
+    /// The file is several chunks (a manifest was kept first).
+    chunked: bool,
     whole: u64,
     shaped: Vec<bool>,
 }
@@ -1313,15 +1344,25 @@ impl BlobWireTask {
     pub async fn run(mut self) {
         // The first scan: rows the store says are owed.
         self.start_owed_scan();
+        let mut watch_quiet = self.quiet.clone();
+        let mut quiet_live = true;
         loop {
-            let due = match (self.pull.poll_timeout(), self.disc.next_deadline()) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            let sleep = match due {
-                Some(at) => Duration::from_millis(at.saturating_sub(self.clock.now_ms())),
-                None => Duration::from_hours(1),
-            };
+            let receipt_due = self
+                .pending_since
+                .values()
+                .map(|t| t.saturating_add(RECEIPT_PENDING_DEADLINE_MS))
+                .min();
+            let due = [
+                self.pull.poll_timeout(),
+                self.disc.next_deadline(),
+                receipt_due,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let sleep = due.map_or(Duration::from_hours(1), |at| {
+                Duration::from_millis(at.saturating_sub(self.clock.now_ms()))
+            });
             tokio::select! {
                 r = self.shutdown.changed() => {
                     if r.is_err() || *self.shutdown.borrow() {
@@ -1342,12 +1383,32 @@ impl BlobWireTask {
                         self.piece_done(d);
                     }
                 }
+                r = watch_quiet.changed(), if quiet_live => {
+                    if r.is_err() {
+                        quiet_live = false;
+                    } else if !*watch_quiet.borrow_and_update() {
+                        self.resumed();
+                    }
+                }
                 () = crate::mesh::pressure::sleep_unless_quiet(sleep, &self.quiet) => {
+                    // A want held at the receive gate is not silence.
+                    let held: Vec<(PeerRef, RowId)> = self
+                        .gated
+                        .keys()
+                        .chain(self.gating.iter())
+                        .cloned()
+                        .collect();
+                    for (peer, row) in held {
+                        let o = self.pull_in(PullIn::Touch { peer, row });
+                        self.run_pull(o);
+                    }
                     let outs = self.pull_in(PullIn::Tick);
                     self.run_pull(outs);
                     for _ in self.disc.expire(self.clock.now_ms()) {
                         self.count(TOKEN_FETCH_TIMEOUT);
                     }
+                    self.expire_pending();
+                    self.reask_gated();
                 }
                 Some(_) = self.disc_sends.join_next(), if !self.disc_sends.is_empty() => {}
             }
@@ -1430,7 +1491,6 @@ impl BlobWireTask {
                     self.plans.insert(
                         row,
                         PlanMemo {
-                            root: head.root,
                             chunks: head.chunks,
                             plain_len: head.plain_len,
                         },
@@ -1949,6 +2009,11 @@ impl BlobWireTask {
     }
 
     fn piece_done(&mut self, d: PaceDone) {
+        if matches!(d, PaceDone::Dropped { .. }) {
+            // A piece the pacer did not send (its link closed, or it went
+            // stale): counted by name; the puller asks again on silence.
+            self.count(PIECE_DROPPED);
+        }
         let (PaceDone::Sent { ticket } | PaceDone::Dropped { ticket, .. }) = d;
         if let Some(serve_ticket) = self.piece_tickets.remove(&ticket) {
             self.sent_to_serve(serve_ticket);
@@ -2017,15 +2082,13 @@ impl BlobWireTask {
                     self.send_pull_frame(&to, rec, frame);
                 }
                 PullOut::Adopt { batch, row, items } => {
-                    let gate = self.plans.get(&row).and_then(|m| {
-                        (m.chunks <= 1).then(|| AdoptGate {
-                            root: m.root,
-                            whole: m.plain_len,
-                            shaped: items
-                                .iter()
-                                .map(|i| self.link_of.get(&i.from).is_some_and(|r| r.shaped))
-                                .collect(),
-                        })
+                    let gate = self.plans.get(&row).map(|m| AdoptGate {
+                        chunked: m.chunks > 1,
+                        whole: m.plain_len,
+                        shaped: items
+                            .iter()
+                            .map(|i| self.link_of.get(&i.from).is_some_and(|r| r.shaped))
+                            .collect(),
                     });
                     self.job(Job::Adopt {
                         batch,
@@ -2057,9 +2120,11 @@ impl BlobWireTask {
 
     /// What a pull that ended leaves behind here.
     fn forget_pull(&mut self, row: RowId) {
+        self.stale.retain(|(_, r)| *r != row);
         self.plans.remove(&row);
         self.gated.retain(|(_, r), _| *r != row);
         self.gating.retain(|(_, r)| *r != row);
+        self.pending_since.retain(|(_, r), _| *r != row);
     }
 
     /// Send a pull's frame to its holder: a `Want` for a single-blob file goes
@@ -2070,8 +2135,9 @@ impl BlobWireTask {
             return;
         };
         let row = RowId(row_id.0);
-        let Some(m) = self.plans.get(&row).copied().filter(|m| m.chunks <= 1) else {
-            // A file of several chunks is the chunk doors' (not gated here).
+        let Some(m) = self.plans.get(&row).copied() else {
+            // No plan yet: this is the manifest's want. Its digest is not
+            // known before it is held, so there is nothing to gate it by.
             self.send_link(rec.link, frame);
             return;
         };
@@ -2085,7 +2151,7 @@ impl BlobWireTask {
         self.job(Job::GateReceive {
             to: to.clone(),
             row,
-            id: m.root,
+            ids: want_ids(&frame),
             whole: m.plain_len,
             shaped: rec.shaped,
             frame,
@@ -2101,6 +2167,7 @@ impl BlobWireTask {
         verdict: Result<BlobVerdict, ()>,
     ) {
         self.gating.remove(&(to.clone(), row));
+        let stale = self.stale.remove(&(to.clone(), row));
         if !self.plans.contains_key(&row) {
             // The pull ended while the ask was out.
             return;
@@ -2109,6 +2176,7 @@ impl BlobWireTask {
         let frame = self.gated.remove(&(to.clone(), row)).unwrap_or(frame);
         match verdict {
             Ok(BlobVerdict::Go) => {
+                self.pending_since.remove(&(to.clone(), row));
                 self.count(GATE_GO);
                 match self.link_of.get(&to).copied() {
                     Some(rec) if !rec.shaped => self.send_link(rec.link, frame),
@@ -2118,6 +2186,18 @@ impl BlobWireTask {
                         self.local.push_back(BlobIn::PeerUnreachable { peer: to });
                     }
                 }
+            }
+            Ok(BlobVerdict::Refuse(name))
+                if receipt_pending(&name.0) && self.receipt_still_pending(&to, row) =>
+            {
+                // Pending: the bytes were never asked for; ask again when the
+                // store's mark moves.
+                self.count(RECEIPT_PENDING);
+                self.gated.insert((to, row), frame);
+            }
+            Ok(BlobVerdict::Wait(w)) if w.word() == "sender_receipt_pending" => {
+                self.count(RECEIPT_PENDING);
+                self.gated.insert((to, row), frame);
             }
             Ok(BlobVerdict::Refuse(name)) => {
                 self.count(refused_token(&name));
@@ -2135,10 +2215,63 @@ impl BlobWireTask {
                 self.gated.insert((to, row), frame);
             }
         }
+        // The mark moved while this ask was out; if the answer parked the
+        // want, the mark that would wake it is already spent.
+        if stale {
+            self.reask_gated();
+        }
+    }
+
+    /// Whether a pending transfer from `to` for `row` is still inside its
+    /// deadline (the first pending answer starts it); past it, the pull ends
+    /// by the gate's own word.
+    fn receipt_still_pending(&mut self, to: &PeerRef, row: RowId) -> bool {
+        let now = self.clock.now_ms();
+        let since = *self.pending_since.entry((to.clone(), row)).or_insert(now);
+        if now.saturating_sub(since) < RECEIPT_PENDING_DEADLINE_MS {
+            return true;
+        }
+        self.pending_since.remove(&(to.clone(), row));
+        self.count(RECEIPT_EXPIRED);
+        false
+    }
+
+    /// The node woke from suspension: time asleep does not count against a
+    /// pending receipt. Every pending clock restarts, and the gates are asked
+    /// again first; a transfer expires only if it is still pending after a
+    /// full deadline of awake time.
+    fn resumed(&mut self) {
+        let now = self.clock.now_ms();
+        for t in self.pending_since.values_mut() {
+            *t = now;
+        }
+        self.reask_gated();
+    }
+
+    /// The deadline of every pending transfer that has run out: each ends by
+    /// the gate's word. Armed by the run loop's timer, so a quiet node whose
+    /// receipt never arrives still ends.
+    fn expire_pending(&mut self) {
+        let now = self.clock.now_ms();
+        let late: Vec<(PeerRef, RowId)> = self
+            .pending_since
+            .iter()
+            .filter(|(_, t)| now.saturating_sub(**t) >= RECEIPT_PENDING_DEADLINE_MS)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for (to, row) in late {
+            self.pending_since.remove(&(to.clone(), row));
+            self.count(RECEIPT_EXPIRED);
+            self.gated.remove(&(to, row));
+            self.end_pull_by_name(row, "sender_no_receipt");
+        }
     }
 
     /// The store's mark moved: every held-back want is asked about again.
     fn reask_gated(&mut self) {
+        // An ask still out cannot be asked again; it is marked, and its
+        // answer is treated as stale.
+        self.stale.extend(self.gating.iter().cloned());
         let keys: Vec<(PeerRef, RowId)> = self
             .gated
             .keys()
@@ -2150,9 +2283,12 @@ impl BlobWireTask {
             let Some(frame) = self.gated.remove(&key) else {
                 continue;
             };
+            if self.pending_since.contains_key(&key) {
+                self.count(RECEIPT_REASKED);
+            }
             let (to, row) = key;
             let (Some(m), Some(rec)) = (
-                self.plans.get(&row).copied().filter(|m| m.chunks <= 1),
+                self.plans.get(&row).copied(),
                 self.link_of.get(&to).copied(),
             ) else {
                 continue;
@@ -2161,7 +2297,7 @@ impl BlobWireTask {
             self.job(Job::GateReceive {
                 to,
                 row,
-                id: m.root,
+                ids: want_ids(&frame),
                 whole: m.plain_len,
                 shaped: rec.shaped,
                 frame,
@@ -2315,6 +2451,41 @@ impl BlobWireTask {
     }
 }
 
+/// Whether a gate's refusal word means "the sender's receipt is not held yet":
+/// the transfer is pending, its bytes are never kept, and the gate is asked
+/// again. The ONE place to switch: at the roll the Kernel refuses with
+/// `sender_no_receipt`; after it, a sender in the audience gets the wait
+/// `sender_receipt_pending`.
+#[must_use]
+pub fn receipt_pending(word: &str) -> bool {
+    matches!(word, "sender_no_receipt" | "sender_receipt_pending")
+}
+
+/// The blobs a `Want` asks for, in order.
+fn want_ids(frame: &BlobFrame) -> Vec<BlobId> {
+    match frame {
+        BlobFrame::Want { wants, .. } => wants.iter().map(|w| w.blob_id).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Count what became of a blob of a chunked file. `chunked` is `None` before
+/// the file's plan is known (a manifest), `Some(true)` for a chunk of a file
+/// of several chunks.
+fn chunk_token(o: &AdoptOutcome, chunked: Option<bool>, count: &CountFn) {
+    match (chunked, o) {
+        (None, AdoptOutcome::Admitted | AdoptOutcome::AlreadyHeld) => count(CHUNK_MANIFEST_HELD),
+        (Some(true), AdoptOutcome::Admitted) => count(CHUNK_HELD),
+        (Some(true), AdoptOutcome::Defer { .. }) => count(CHUNK_WAIT_MANIFEST),
+        (Some(true) | None, AdoptOutcome::Refused { name, .. }) => match &*name.0 {
+            crate::store_port::BLOB_CHUNK_NOT_THE_CHUNK => count(CHUNK_REFUSED_NOT_THE_CHUNK),
+            crate::store_port::BLOB_CHUNK_WITHDRAWN => count(CHUNK_REFUSED_WITHDRAWN),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
 /// The counter for a gate's refusal word.
 fn refused_token(word: &RefusalName) -> &'static str {
     match &*word.0 {
@@ -2370,8 +2541,8 @@ async fn offer_gate(
     shaped: bool,
     count: &CountFn,
 ) -> Option<MayServe> {
-    let whole = match store.blob_plan(row).await {
-        Ok(PlanStep::Ready(h)) if h.chunks <= 1 => h.plain_len,
+    let (whole, chunked) = match store.blob_plan(row).await {
+        Ok(PlanStep::Ready(h)) => (h.stored_len, h.chunks > 1),
         Ok(PlanStep::No(n)) if &*n.0 == BLOB_WORD_BYTES_IN_ROW => {
             count(BYTES_IN_ROW);
             return Some(MayServe::No(n));
@@ -2390,7 +2561,12 @@ async fn offer_gate(
     let v = ask_gate(count, || store.may_offer_blob(peer, id, &link, held)).await;
     Some(match v {
         Ok(v) => match counted(v, count) {
-            BlobVerdict::Go => return None,
+            BlobVerdict::Go => {
+                if chunked {
+                    count(CHUNK_SERVED);
+                }
+                return None;
+            }
             BlobVerdict::Wait(w) => MayServe::Waiting(WaitKind::Other(Arc::from(w.word()))),
             BlobVerdict::Refuse(n) => MayServe::No(n),
         },
@@ -2474,6 +2650,8 @@ async fn candidates(
     // The blob the row cites: the root of an inline file, else the first
     // chunk the plan lists (a row cites its chunks, not a derived root).
     let root = match store.blob_plan(row).await {
+        // A chunked file's manifest is the first blob its row cites a puller.
+        Ok(PlanStep::Fetch(ids)) if !ids.is_empty() => ids[0],
         Ok(PlanStep::Ready(head)) if head.chunks <= 1 => head.root,
         Ok(PlanStep::Ready(head)) => match store.plan_chunks(row, 0, 1).await {
             Ok(first) => first.first().map_or(head.root, |c| c.id),
@@ -2697,9 +2875,6 @@ async fn run_job(
             let mut decided: Vec<Option<AdoptOutcome>> = vec![None; items.len()];
             if let Some(g) = &gate {
                 for (i, it) in items.iter().enumerate() {
-                    if it.id != g.root {
-                        continue;
-                    }
                     let link = BlobLink {
                         shaped: g.shaped.get(i).copied().unwrap_or(false),
                         whole_size: g.whole,
@@ -2713,8 +2888,8 @@ async fn run_job(
                                 retry_after_ms: GATE_RETRY_MS,
                             }),
                             BlobVerdict::Refuse(name) => Some(AdoptOutcome::Refused {
+                                retryable: receipt_pending(&name.0),
                                 name,
-                                retryable: false,
                             }),
                         },
                         Err(()) => Some(AdoptOutcome::Defer {
@@ -2745,13 +2920,16 @@ async fn run_job(
             let mut outcomes = Vec::with_capacity(items.len());
             let mut kept = Vec::new();
             for (it, d) in items.iter().zip(decided) {
+                let from_gate = d.is_some();
                 let o = d.or_else(|| adopted.next()).unwrap_or(AdoptOutcome::Defer {
                     retry_after_ms: UNAVAILABLE_ADOPT_RETRY_MS,
                 });
-                if matches!(o, AdoptOutcome::Admitted | AdoptOutcome::AlreadyHeld)
-                    && gate.as_ref().is_some_and(|g| g.root == it.id)
-                {
+                let kept_it = matches!(o, AdoptOutcome::Admitted | AdoptOutcome::AlreadyHeld);
+                if kept_it && gate.is_some() {
                     kept.push((row, it.id));
+                }
+                if !from_gate {
+                    chunk_token(&o, gate.as_ref().map(|g| g.chunked), count);
                 }
                 outcomes.push(o);
             }
@@ -2764,7 +2942,7 @@ async fn run_job(
         Job::GateReceive {
             to,
             row,
-            id,
+            ids,
             whole,
             shaped,
             frame,
@@ -2773,7 +2951,28 @@ async fn run_job(
                 shaped,
                 whole_size: whole,
             };
-            let verdict = ask_gate(count, || store.may_receive_blob(&to, &id, &link)).await;
+            // Every blob the want names is asked about: a refusal for any
+            // ends it, else a wait for any holds it, else it goes.
+            let mut verdict = Ok(BlobVerdict::Go);
+            for id in &ids {
+                match ask_gate(count, || store.may_receive_blob(&to, id, &link)).await {
+                    Ok(BlobVerdict::Go) => {}
+                    Ok(v @ BlobVerdict::Refuse(_)) => {
+                        verdict = Ok(v);
+                        break;
+                    }
+                    Ok(v @ BlobVerdict::Wait(_)) => {
+                        if matches!(verdict, Ok(BlobVerdict::Go)) {
+                            verdict = Ok(v);
+                        }
+                    }
+                    Err(()) => {
+                        if matches!(verdict, Ok(BlobVerdict::Go)) {
+                            verdict = Err(());
+                        }
+                    }
+                }
+            }
             BlobIn::ReceiveGate {
                 to,
                 row,
