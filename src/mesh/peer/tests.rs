@@ -375,6 +375,26 @@ async fn peer_first_contact_attributes_both_ends_and_frames_cross() {
     );
 }
 
+/// A shaped link carries only cells. Once shaping is on, a bare sealed mesh
+/// frame (a frame the link task queued or paced before the switch and sealed
+/// after it) is refused by name, never put on the wire as a non-cell message.
+/// Would catch a send path that seals a frame past the shaping task.
+#[tokio::test]
+async fn peer_a_shaped_session_never_seals_a_bare_frame() {
+    let (_a, _b, mut p) = first_contact().await;
+    assert!(p.a.seal_frame(&have()).is_ok(), "before shaping it seals");
+    p.a.set_shaped(true);
+    let e =
+        p.a.seal_frame(&have())
+            .expect_err("a shaped link seals no bare frame");
+    assert_eq!(e.token(), "mesh_peer_uncelled_on_shaped");
+    // The paced path's seal of a unit released after the switch is the same door.
+    let e = p.a.seal_paced(&[0u8; 8]).expect_err("nor a paced unit");
+    assert_eq!(e.token(), "mesh_peer_uncelled_on_shaped");
+    // A cell (what the shaping task hands the link) still seals.
+    assert!(p.a.seal_plain(&[0u8; 8]).is_ok());
+}
+
 /// Would catch a mutual link that promotes anyway, or one that is attributed
 /// late.
 #[tokio::test]

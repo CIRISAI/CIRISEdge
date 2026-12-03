@@ -170,6 +170,9 @@ pub const TOKEN_RESPONSE_DROPPED: &str = "mesh_node_response_dropped";
 pub const TOKEN_ANSWER_TOO_LARGE: &str = "mesh_node_answer_too_large";
 /// Count: an announce the layer refused.
 pub const TOKEN_ANNOUNCE_FAILED: &str = "mesh_node_announce_failed";
+/// Count: an announce a suspend cut off or found the gate closed. Not a
+/// failure: `resume` announces again.
+pub const TOKEN_ANNOUNCE_ABANDONED: &str = "mesh_node_announce_abandoned";
 /// Count: the dial policy started a dial.
 pub const TOKEN_DIAL_STARTED: &str = "mesh_node_dial_started";
 /// Count: a dial failed.
@@ -1587,9 +1590,18 @@ async fn dial_loop(
                 DialAction::AnnounceNow => {
                     let sh2 = Arc::clone(&sh);
                     sh.spawn(async move {
-                        if let Err(e) = sh2.layer.announce(Vec::new()).await {
-                            sh2.rec.count(e.token(), Scope::Node);
-                            sh2.rec.count(TOKEN_ANNOUNCE_FAILED, Scope::Node);
+                        match sh2.layer.announce(Vec::new()).await {
+                            Ok(()) => {}
+                            // Suspended while it ran (or before it started):
+                            // abandoned, not failed, as a dial is. The dial
+                            // policy announces again at resume.
+                            Err(LinkError::Suspended) => {
+                                sh2.rec.count(TOKEN_ANNOUNCE_ABANDONED, Scope::Node);
+                            }
+                            Err(e) => {
+                                sh2.rec.count(e.token(), Scope::Node);
+                                sh2.rec.count(TOKEN_ANNOUNCE_FAILED, Scope::Node);
+                            }
                         }
                     });
                 }
@@ -2563,6 +2575,15 @@ const NO_MEDIA_FOR: Duration = Duration::from_mins(10);
 /// Media link dials that fail before attribution, before a peer is taken to
 /// be one that cannot open a media link.
 const MEDIA_FAILS_TO_FALLBACK: u32 = 2;
+/// How long a responder holds a media open whose standing read cannot answer
+/// yet (a wait), re-reading it, before it refuses. A wait is never a refusal:
+/// the dialler's early close of a refused open counts as a failed dial, and
+/// two of them bar the peer. The hold ends early the moment the peer is noted
+/// as agreed to carry bulk replication. Longer than the dialler's early-close
+/// bound, so a hold that does run out is not counted against the dialler.
+const MEDIA_OPEN_HOLD: Duration = Duration::from_secs(8);
+/// The refusal token of an open whose standing read cannot answer yet.
+const MEDIA_WAIT_STANDING: &str = "mesh_media_wait_standing";
 /// How long a call waits before asking the store's standing read again.
 const MEDIA_STANDING_RETRY: Duration = Duration::from_secs(5);
 /// A media link this end dialled that ends sooner than this after it came up
@@ -3253,8 +3274,41 @@ async fn media_open_refusal(
             Some(RosterState::NotOnRoster) => Some("mesh_media_refused_not_on_roster"),
             Some(RosterState::OnRoster) => None,
             Some(RosterState::NoCall) => media_provisional(sh, link, peer),
-            None => Some("mesh_media_wait_standing"),
+            None => Some(MEDIA_WAIT_STANDING),
         },
+    }
+}
+
+/// `media_open_refusal`, with a WAIT held rather than refused: while the
+/// answer is the standing-wait token, the open is read again (woken by the peer's agreement or a store change, never by a poll)
+/// until `MEDIA_OPEN_HOLD` runs out. The peer's own probe answer and this
+/// node's read of it cross in flight; the open can arrive between them.
+async fn media_open_held(
+    sh: &Arc<Shared>,
+    link: LinkHandle,
+    initiator: bool,
+    peer: &PeerRef,
+    agreed_rx: &watch::Receiver<u64>,
+) -> Option<&'static str> {
+    let mut rx = agreed_rx.clone();
+    let mut store_rx = sh.changed.subscribe();
+    let deadline = tokio::time::Instant::now() + MEDIA_OPEN_HOLD;
+    loop {
+        let r = media_open_refusal(sh, link, initiator, peer).await;
+        if r != Some(MEDIA_WAIT_STANDING) || tokio::time::Instant::now() >= deadline {
+            return r;
+        }
+        sh.rec.count("mesh_media_open_held", Scope::Link(link));
+        // Every event that can change the answer wakes the read, and the hold
+        // bound is the only timer: the agreement of the peer, and a change of
+        // the store (a row admitted by replication, or written by the host).
+        // The call roster cannot: a wait is only answered when no call
+        // handler is installed, and that does not change.
+        tokio::select! {
+            _ = rx.changed() => {}
+            _ = store_rx.changed() => {}
+            () = tokio::time::sleep_until(deadline) => {}
+        }
     }
 }
 
@@ -3307,7 +3361,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
             // by name; a responder also refuses one from a key that shares no
             // room or contact with it (the store's standing read; a store that
             // cannot say yet is a wait, never a guess).
-            if let Some(token) = media_open_refusal(&sh, link, initiator, peer).await {
+            if let Some(token) = media_open_held(&sh, link, initiator, peer, &agreed_rx).await {
                 sh.rec.count(token, Scope::Link(link));
                 let sh2 = Arc::clone(&sh);
                 sh.spawn(async move { sh2.layer.close(link).await });
@@ -5434,6 +5488,14 @@ impl MeshHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
+    }
+
+    /// How many links this node has open now, shaped or not (a crossing of two
+    /// dials is two until the duplicate rule closes one).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn open_links(&self) -> usize {
+        self.sh.lock().links.len()
     }
 
     /// How many links carry only shaped cells now.

@@ -88,7 +88,7 @@ impl Fixture {
             .live
             .store
             .engine
-            .sign_draft(&draft)
+            .sign_blind_draft(&draft)
             .await
             .expect("signed");
         let (_, row) = self
@@ -348,7 +348,7 @@ async fn store_port_live_blobs_a_row_admitted_elsewhere_keeps_the_parked_bytes_a
         &r.facts(),
     )
     .unwrap();
-    let st = s.engine.sign_draft(&draft).await.unwrap();
+    let st = s.engine.sign_blind_draft(&draft).await.unwrap();
     assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![false]);
     s.engine.put_edition2_statement(&st, None).await.unwrap();
     assert_eq!(

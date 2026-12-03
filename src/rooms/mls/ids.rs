@@ -81,6 +81,21 @@ impl GroupRef {
         Ok(GroupId::from_slice(&self.group_id()?))
     }
 
+    /// The group id persist's MLS reads take for this group
+    /// (`mls_commit_head(room, MlsGroup::Chat | MlsGroup::Of(&id), trees)`):
+    /// `None` is `MlsGroup::Chat`, `Some(id)` is `MlsGroup::Of(&id)` (a call
+    /// group). The one place [`GroupRef`] becomes persist's selector, so the
+    /// real [`Standing`](super::group::Standing) port (J10) maps through it.
+    ///
+    /// # Errors
+    /// As [`Self::group_id`] for a call group.
+    pub fn persist_selector(&self) -> Result<Option<[u8; 32]>, RoomGroupError> {
+        match self {
+            Self::Chat { .. } => Ok(None),
+            Self::Call { .. } => self.group_id().map(Some),
+        }
+    }
+
     /// The key every slot of this group's state is filed under: the lowercase
     /// hex of [`Self::group_id`].
     ///
@@ -112,6 +127,32 @@ mod tests {
     use crate::rooms::mls::state::RoomState;
     use crate::rooms::mls::test_support::{pres, room_ref, TestDoor};
     use serde_json::Value as J;
+
+    /// Persist's MLS reads name the chat group as `MlsGroup::Chat` and a call
+    /// group by its id; the mapping is the one place that choice is made.
+    #[test]
+    fn a_group_ref_maps_to_persists_group_selector() {
+        let room = room_ref("persist-sel");
+        let chat = GroupRef::Chat { room: room.clone() };
+        assert_eq!(
+            chat.persist_selector().unwrap(),
+            None,
+            "chat is MlsGroup::Chat"
+        );
+        let call = GroupRef::Call {
+            room: room.clone(),
+            call: CallId([7; 32]),
+        };
+        assert_eq!(
+            call.persist_selector().unwrap(),
+            Some(call.group_id().unwrap()),
+            "a call group is MlsGroup::Of(its id)"
+        );
+        assert_ne!(
+            call.persist_selector().unwrap(),
+            Some(chat.group_id().unwrap())
+        );
+    }
 
     const FILE: &str = include_str!("vectors/private_room_v1.json");
 
