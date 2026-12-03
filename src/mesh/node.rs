@@ -57,6 +57,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 use super::accord::AccordBudgetConfig;
 use super::admit::AdmitConfig;
+use super::budget::MeshCallGauges;
 use super::bulk::{BulkBook, Lane, BULK_STATEMENT_KIND, BULK_STATEMENT_V1};
 use super::dialer::{DialAction, DialEvent, Dialer, DialerConfig};
 use super::driver::{
@@ -71,7 +72,11 @@ use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::link::{CloseReason, Destination, LinkError, LinkHandle, LinkLayer, PathKind, PeerKeys};
 use super::mailbox::{Membership, SendOutcome};
 use super::metrics::Recorder;
-use super::pace::{EgressPort, PaceSink, PacerTask, PieceGate, Queued};
+use super::pace::{BudgetReading, EgressPort, PaceSink, PacerTask, PieceGate, Queued};
+use super::path_events::{
+    PathEvent, PathEventKind, TOKEN_BUDGET_CUT, TOKEN_BUDGET_ENGAGED, TOKEN_BUDGET_LIFTED,
+    TOKEN_DIRECT_ACCEPTED, TOKEN_DIRECT_DOWN, TOKEN_DIRECT_PROPOSED, TOKEN_DIRECT_UP,
+};
 use super::peer::PaceRoutes;
 use super::peer::{
     run_links_full, Inbound, LinkMedia, LinkNote, LinkState, LinkUp, NodeIdentity, PeerStats,
@@ -681,6 +686,8 @@ struct Shared {
     blob: OnceLock<Arc<BlobWire>>,
     blobs: OnceLock<Blobs>,
     call: OnceLock<Arc<CallWire>>,
+    /// The pacer's budget reading, once the pacer exists.
+    egress: OnceLock<watch::Receiver<BudgetReading>>,
     rooms: Option<Arc<RoomsWire>>,
     rooms_tx: mpsc::Sender<RoomsOut>,
     rooms_rx: Mutex<Option<mpsc::Receiver<RoomsOut>>>,
@@ -772,7 +779,8 @@ impl Shared {
 }
 
 mod lifecycle;
-use lifecycle::{ladder_tick, tick_unless_quiet, LifeState};
+use super::pressure::{sleep_unless_quiet, tick_unless_quiet};
+use lifecycle::{ladder_tick, LifeState};
 
 /// The runtime. Start one with [`Mesh::start`].
 #[derive(Debug, Clone, Copy)]
@@ -964,6 +972,11 @@ impl Mesh {
                     count,
                     shutdown_tx.subscribe(),
                 );
+                let path_rec = Arc::clone(&rec);
+                let task = task.with_path_events(Arc::new(move |link, peer, kind| {
+                    count_path_event(&path_rec, link, peer.as_ref(), &kind);
+                    path_rec.path_event(Some(link), peer, kind);
+                }));
                 (Some(Arc::new(w)), Some(task))
             }
             None => (None, None),
@@ -1027,6 +1040,7 @@ impl Mesh {
             blob: OnceLock::new(),
             blobs: OnceLock::new(),
             call: OnceLock::new(),
+            egress: OnceLock::new(),
             rooms,
             rooms_tx,
             rooms_rx: Mutex::new(Some(rooms_rx)),
@@ -1076,6 +1090,7 @@ impl Mesh {
                 shape: shape_tx.clone().map(super::peer::ShapeSink),
                 planes: Some(Arc::clone(&sh.planes)),
                 onion: bare_tx.map(super::peer::OnionSink),
+                quiet: Some(sh.life.quiet.subscribe()),
                 pacing: Some(super::peer::Pacing {
                     pacers: Arc::clone(&sh.pacers),
                     routes: Arc::clone(&sh.pace_routes),
@@ -1111,7 +1126,17 @@ impl Mesh {
                 Some(gate.clone()),
                 Some(done_tx),
             );
+            let budget_rec = Arc::clone(&sh.rec);
+            let mut ptask =
+                ptask
+                    .with_clock(clock.clone())
+                    .with_budget_events(Arc::new(move |kind| {
+                        budget_rec.count(budget_token(&kind), Scope::Node);
+                        budget_rec.path_event(None, None, kind);
+                    }));
+            let _ = sh.egress.set(ptask.budget_watch());
             let mut sd = shutdown_rx.clone();
+            ptask.set_quiet(sh.life.quiet.subscribe());
             sh.spawn(async move {
                 tokio::select! {
                     _ = ptask.run() => {}
@@ -1136,6 +1161,8 @@ impl Mesh {
                     shutdown_rx.clone(),
                     me.clone(),
                 );
+                let mut task = task;
+                task.set_quiet(sh.life.quiet.subscribe());
                 sh.spawn(task.run());
                 let _ = sh.blob.set(Arc::new(w));
                 let _ = sh.blobs.set(blobs);
@@ -1146,6 +1173,13 @@ impl Mesh {
                     cw.refuse_calls("call_refused_shaped_only");
                 }
                 cw.set_pacer(phandle);
+                if let Some(budget) = sh.egress.get() {
+                    cw.set_gauges(Arc::new(MeshCallGauges::new(
+                        budget.clone(),
+                        layer.clone(),
+                        clock.clone(),
+                    )));
+                }
                 if sh.media_plane {
                     cw.set_media_links(Arc::new(RuntimeMedia {
                         sh: Arc::clone(&sh),
@@ -1156,13 +1190,13 @@ impl Mesh {
                 let _ = sh.call.set(Arc::new(cw));
                 // A call whose start waited for the store asks again.
                 let (sh2, mut sd2) = (Arc::clone(&sh), shutdown_rx.clone());
-                let mut quiet = sh.life.quiet.subscribe();
+                let quiet = sh.life.quiet.subscribe();
                 sh.spawn(async move {
                     let mut tick = tokio::time::interval(CALL_RETRY);
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
                         tokio::select! {
-                            () = tick_unless_quiet(&mut tick, &mut quiet) => {
+                            () = tick_unless_quiet(&mut tick, &quiet) => {
                                 if let Some(c) = sh2.call.get() {
                                     c.retry_pending().await;
                                 }
@@ -1224,13 +1258,13 @@ impl Mesh {
         // HOOKUP rooms: expiry sweeps and mint-due events, once a second.
         if let Some(r) = sh.rooms.clone() {
             let (sh2, mut sd) = (Arc::clone(&sh), shutdown_rx.clone());
-            let mut quiet = sh.life.quiet.subscribe();
+            let quiet = sh.life.quiet.subscribe();
             sh.spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
-                        () = tick_unless_quiet(&mut tick, &mut quiet) => match r.on_tick(sh2.clock.now_ms()).await {
+                        () = tick_unless_quiet(&mut tick, &quiet) => match r.on_tick(sh2.clock.now_ms()).await {
                             Ok(events) => {
                                 for e in events {
                                     if sh2.rooms_tx.try_send(e).is_err() {
@@ -1248,7 +1282,8 @@ impl Mesh {
         // HOOKUP pacer: the one task that releases what the pacers hold.
         sh.spawn(pace_loop(Arc::clone(&sh), shutdown_rx.clone()));
         // HOOKUP direct: the task, and the notices it sends the runtime.
-        if let Some(task) = direct_task {
+        if let Some(mut task) = direct_task {
+            task.set_quiet(sh.life.quiet.subscribe());
             sh.spawn(task.run());
         }
         {
@@ -1352,7 +1387,7 @@ async fn dial_loop(
 ) {
     let mut ticker = tokio::time::interval(Duration::from_millis(DIAL_TICK_MS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut quiet = sh.life.quiet.subscribe();
+    let quiet = sh.life.quiet.subscribe();
     // Rule 9 of the dial policy: after a store change the held destinations
     // are looked up again, at most once per `HELD_RECHECK_MS`.
     let mut store_changed = sh.changed.subscribe();
@@ -1418,7 +1453,7 @@ async fn dial_loop(
                     now_ms: sh.clock.now_ms(),
                 }),
             },
-            () = tick_unless_quiet(&mut ticker, &mut quiet) => {
+            () = tick_unless_quiet(&mut ticker, &quiet) => {
                 sh.rec.sweep();
                 ladder_tick(&sh);
                 // HOOKUP hidden: keys whose overlap ended retire.
@@ -1583,6 +1618,7 @@ async fn pace_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     use super::pace::{PaceOut, OBSERVE_EVERY_MS};
     let mut observe = tokio::time::interval(Duration::from_millis(OBSERVE_EVERY_MS));
     observe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let quiet = sh.life.quiet.subscribe();
     loop {
         let now = sh.clock.now_ms();
         let polled = sh
@@ -1632,9 +1668,9 @@ async fn pace_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
             .map_or(1_000, |t| t.saturating_sub(now))
             .max(1);
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_millis(wait)) => {}
+            () = sleep_unless_quiet(Duration::from_millis(wait), &quiet) => {}
             () = sh.pace_wake.notified() => {}
-            _ = observe.tick() => {
+            () = tick_unless_quiet(&mut observe, &quiet) => {
                 let levers = sh
                     .pacers
                     .lock()
@@ -1680,6 +1716,7 @@ async fn onion_loop(
 ) {
     let mut fetch = tokio::time::interval(ONION_FETCH_EVERY);
     fetch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let quiet = sh.life.quiet.subscribe();
     loop {
         let Some(wire) = sh.onion.as_ref() else {
             return;
@@ -1718,11 +1755,11 @@ async fn onion_loop(
                 ),
                 None => return,
             },
-            _ = fetch.tick() => {
+            () = tick_unless_quiet(&mut fetch, &quiet) => {
                 let ev = fetch_onion_relays(sh.store.as_ref(), onion_now(&sh)).await;
                 onion_on(&sh, ev)
             }
-            () = tokio::time::sleep(sleep) => onion_on(&sh, OnionIn::Tick { now_ms: onion_now(&sh) }),
+            () = sleep_unless_quiet(sleep, &quiet) => onion_on(&sh, OnionIn::Tick { now_ms: onion_now(&sh) }),
             () = wait_true(&mut shutdown) => return,
         };
         onion_carry_out(&sh, outs).await;
@@ -1810,6 +1847,7 @@ async fn shape_loop(
     let mut routes: HashMap<LinkHandle, mpsc::Sender<ShapeToLink>> = HashMap::new();
     let mut pending: HashMap<LinkHandle, VecDeque<Frame>> = HashMap::new();
     let mut refused_rows: HashMap<(LinkHandle, [u8; 32]), u8> = HashMap::new();
+    let quiet = sh.life.quiet.subscribe();
     loop {
         let now = sh.clock.now_ms();
         let sleep = wire.next_wake().map_or(Duration::from_millis(500), |at| {
@@ -1861,7 +1899,7 @@ async fn shape_loop(
                 },
                 None => return,
             },
-            () = tokio::time::sleep(sleep) => Some(ShapeInput::Tick),
+            () = sleep_unless_quiet(sleep, &quiet) => Some(ShapeInput::Tick),
             () = wait_true(&mut shutdown) => return,
         };
         let now = sh.clock.now_ms();
@@ -2159,6 +2197,7 @@ async fn mail_loop(
 ) {
     let mut live = tokio::time::interval(MAIL_LIVE_EVERY);
     live.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let quiet = sh.life.quiet.subscribe();
     loop {
         let now = sh.clock.now_ms();
         let sleep = wire.next_wake().map_or(MAIL_LIVE_EVERY, |at| {
@@ -2167,10 +2206,10 @@ async fn mail_loop(
         let input = tokio::select! {
             r = routed.recv() => match r { Some(r) => MailInput::Routed(r), None => return },
             c = cmds.recv() => match c { Some(c) => c, None => return },
-            _ = live.tick() => {
+            () = tick_unless_quiet(&mut live, &quiet) => {
                 MailInput::Live(sh.lock().links.keys().copied().collect())
             }
-            () = tokio::time::sleep(sleep) => MailInput::Tick,
+            () = sleep_unless_quiet(sleep, &quiet) => MailInput::Tick,
             () = wait_true(&mut shutdown) => return,
         };
         let now = sh.clock.now_ms();
@@ -2418,6 +2457,37 @@ fn direct_notice(sh: &Arc<Shared>, n: DirectNotice) {
     }
 }
 
+/// The counter a budget transition is booked under.
+fn budget_token(kind: &PathEventKind) -> &'static str {
+    match kind {
+        PathEventKind::BudgetEngaged { .. } => TOKEN_BUDGET_ENGAGED,
+        PathEventKind::BudgetCut { .. } => TOKEN_BUDGET_CUT,
+        _ => TOKEN_BUDGET_LIFTED,
+    }
+}
+
+/// Book a path event's counter where it has one, under the peer when the link
+/// is attributed (else the link).
+fn count_path_event(
+    rec: &Recorder,
+    link: LinkHandle,
+    peer: Option<&PeerRef>,
+    kind: &PathEventKind,
+) {
+    let token = match kind {
+        PathEventKind::DirectUp { .. } => TOKEN_DIRECT_UP,
+        PathEventKind::DirectDown { .. } => TOKEN_DIRECT_DOWN,
+        PathEventKind::DirectProposed {
+            proposed_by_us: true,
+            ..
+        } => TOKEN_DIRECT_PROPOSED,
+        PathEventKind::DirectProposed { .. } => TOKEN_DIRECT_ACCEPTED,
+        _ => return,
+    };
+    let scope = peer.map_or(Scope::Link(link), |p| Scope::Peer(p.clone()));
+    rec.count(token, scope);
+}
+
 /// The dial policy's event for a link that closed, by the layer's reason.
 /// The idle reaper and this node's own close are not failures and start no
 /// backoff; the peer's close, the stall guard, a vanished link and an
@@ -2436,6 +2506,20 @@ pub fn close_event(reason: Option<CloseReason>, link: LinkHandle, now_ms: u64) -
 const MEDIA_IDLE: Duration = Duration::from_secs(15);
 /// How often the media keeper looks.
 const MEDIA_KEEP_EVERY: Duration = Duration::from_millis(500);
+/// Counted for each media dial that outlived its window and was dropped for a
+/// retry.
+pub const TOKEN_MEDIA_DIAL_WINDOW_EXPIRED: &str = "mesh_media_dial_window_expired";
+/// Forget every dial in flight for [`MEDIA_DIAL_WINDOW`] or longer, so the
+/// keeper dials again; how many were forgotten.
+fn forget_expired_dials(
+    dialling: &mut HashMap<[u8; 16], tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> u64 {
+    let before = dialling.len();
+    dialling.retain(|_, t| now.duration_since(*t) < MEDIA_DIAL_WINDOW);
+    u64::try_from(before - dialling.len()).unwrap_or(u64::MAX)
+}
+
 /// How long a dial for a media link may be in flight before another is tried.
 const MEDIA_DIAL_WINDOW: Duration = Duration::from_secs(10);
 /// How long a peer that could not open a media link is not asked again.
@@ -2560,10 +2644,10 @@ fn media_fallback_if_needed(sh: &Arc<Shared>, dest: [u8; 16]) {
 async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(MEDIA_KEEP_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut quiet = sh.life.quiet.subscribe();
+    let quiet = sh.life.quiet.subscribe();
     loop {
         tokio::select! {
-            () = tick_unless_quiet(&mut tick, &mut quiet) => {}
+            () = tick_unless_quiet(&mut tick, &quiet) => {}
             () = wait_true(&mut shutdown) => return,
         }
         let now = tokio::time::Instant::now();
@@ -2605,8 +2689,13 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 .iter()
                 .filter_map(|p| st.dests.get(p).copied())
                 .collect();
-            st.dialling
-                .retain(|_, t| now.duration_since(*t) < MEDIA_DIAL_WINDOW);
+            // A dial past its window is forgotten and retried below: count it
+            // first, so the retry is not silent.
+            let expired = forget_expired_dials(&mut st.dialling, now);
+            if expired > 0 {
+                sh.rec
+                    .count_by(TOKEN_MEDIA_DIAL_WINDOW_EXPIRED, Scope::Node, expired);
+            }
             st.no_media.retain(|_, until| *until > now);
             let table = sh
                 .media
@@ -2865,8 +2954,10 @@ async fn probe_bulk(sh: Arc<Shared>, link: LinkHandle) {
     // A refusal other than the named decline (the peer's key not yet held, a
     // rate limit) is a wait: asked again a few times with a growing gap, not on
     // a beat. The named decline is final for this link's life.
+    let quiet = sh.life.quiet.subscribe();
     for attempt in 0..BULK_PROBE_TRIES {
-        if link_peer(&sh, link).is_none() {
+        // Suspended: no agreement request is asked (the next link asks).
+        if link_peer(&sh, link).is_none() || sh.life.is_quiet() {
             return;
         }
         match me
@@ -2898,7 +2989,7 @@ async fn probe_bulk(sh: Arc<Shared>, link: LinkHandle) {
             }
             _ => sh.rec.count("mesh_bulk_probe_failed", Scope::Link(link)),
         }
-        tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+        sleep_unless_quiet(Duration::from_secs(1 << attempt), &quiet).await;
     }
 }
 
@@ -3862,7 +3953,8 @@ fn maybe_start_bulk(
     bulk_tx: &mut Option<mpsc::Sender<Frame>>,
     bulk_peer: &mut Option<PeerRef>,
 ) {
-    if !(sh.bulk_repl && sh.bulk.agreed(peer) && bulk_tx.is_none()) {
+    // Suspended: no bulk session starts (the link is closing).
+    if sh.life.is_quiet() || !(sh.bulk_repl && sh.bulk.agreed(peer) && bulk_tx.is_none()) {
         return;
     }
     *bulk_tx = Some(start_bulk_replication(sh, link, peer, frames_out.clone()));
@@ -4884,6 +4976,10 @@ impl MeshHandle {
                 // HOOKUP anchor: a refused dial is a refusal in the runtime's
                 // totals too (a wait is not).
                 match e {
+                    // Suspended is a wait (the host is in the background).
+                    DialError::Link(LinkError::Suspended) => {
+                        sh.rec.count(LinkError::Suspended.token(), Scope::Node);
+                    }
                     DialError::Link(le) => sh.rec.refused(le.token(), Scope::Node),
                     DialError::Refused(t) => sh.rec.refused(t, Scope::Node),
                     DialError::Waiting(_) => {}
@@ -5142,6 +5238,26 @@ impl MeshHandle {
     #[must_use]
     pub fn call(&self) -> Option<&CallWire> {
         self.sh.call.get().map(AsRef::as_ref)
+    }
+
+    /// The stream of path and egress events: NAT probes, direct upgrades up,
+    /// failed and down, path changes, budget engaged, cut and lifted, and tier
+    /// changes, each with the node's clock and, for a link, the link and its
+    /// attributed peer (never an address). It can be taken once. The runtime
+    /// never waits on it: a full queue (256) drops the new event and counts
+    /// `mesh_path_events_dropped`.
+    #[must_use]
+    pub fn path_events(&self) -> Option<mpsc::Receiver<PathEvent>> {
+        self.sh.rec.take_path_events()
+    }
+
+    /// The pacer's budget reading, republished every 100 ms: the rate in
+    /// force, the media share, the egress backlog, what the uplink delivered
+    /// and the per-class queues and drops. `None` unless the node has a
+    /// `blob` or `call` wire (those are what the pacer paces).
+    #[must_use]
+    pub fn egress(&self) -> Option<watch::Receiver<BudgetReading>> {
+        self.sh.egress.get().cloned()
     }
 
     /// What the pacers counted: unknown links, a full table, path changes.

@@ -51,12 +51,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 pub use super::budget::Class;
 use super::budget::{BudgetCore, BULK_UNIT_BITS, FLOOR_MIN_BPS};
+use super::driver::Clock;
 use super::link::LinkHandle;
+use super::path_events::PathEventKind;
 
 /// Audio queue bound, in units.
 pub const AUDIO_QUEUE: usize = 64;
@@ -817,6 +819,11 @@ pub enum PaceDone {
 // The driver.
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // bits/s, non-negative
+fn round_bps(r: f64) -> u64 {
+    r.max(0.0).round() as u64
+}
+
 /// The intake of a [`PacerTask`]: cloneable, never waits.
 #[derive(Debug, Clone)]
 pub struct PacerHandle {
@@ -849,6 +856,44 @@ impl PacerHandle {
     }
 }
 
+/// The age (ms) of the oldest queued unit at which the egress reads as
+/// stalled (the call tree's uplink-stall bound).
+pub const BUDGET_STALL_MS: u64 = 400;
+
+/// What the pacer's budget reads now, published every observe tick
+/// ([`OBSERVE_EVERY_MS`]). Per-class arrays are
+/// `[control, audio, video, bulk, blob]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BudgetReading {
+    /// When it was read, on the clock given to [`PacerTask::with_clock`]
+    /// (the task's own clock, from its start, without one).
+    pub at_ms: u64,
+    /// The rate in force (bits/s); `None` when no budget is.
+    pub rate_bps: Option<u64>,
+    /// The bulk floor under that rate (bits/s).
+    pub floor_bps: u64,
+    /// What the rate leaves media after control (bits/s).
+    pub media_bps: Option<u64>,
+    /// The age (ms) of the oldest unit queued at the link layer's egress;
+    /// `None` when nothing is queued or no rate paces the layer.
+    pub backlog_ms: Option<u64>,
+    /// What the uplink carried over the last interval (bits/s).
+    pub delivered_bps: Option<u64>,
+    /// The backlog is past [`BUDGET_STALL_MS`].
+    pub stall: bool,
+    /// Units waiting in each class's queue.
+    pub queued: [u32; 5],
+    /// Units sent, per class, since the task began.
+    pub sent: [u64; 5],
+    /// Units dropped past their deadline, per class.
+    pub stale: [u64; 5],
+    /// Units dropped by a full queue, per class.
+    pub overflow: [u64; 5],
+}
+
+/// Where the pacer reports a budget transition (engaged, cut, lifted).
+pub type BudgetSink = Arc<dyn Fn(PathEventKind) + Send + Sync>;
+
 /// The node's pacer task: wakes on [`PaceOut::Wake`], feeds
 /// [`Pacer::observe`] from [`EgressPort::egress_age_ms`] every
 /// [`OBSERVE_EVERY_MS`], and pushes `set_egress(R x over, floor, 800)` into
@@ -861,9 +906,19 @@ pub struct PacerTask {
     gate: Option<Arc<PieceGate>>,
     done: Option<mpsc::Sender<PaceDone>>,
     done_lost: u64,
+    /// True while the node is suspended: no timer runs.
+    quiet: tokio::sync::watch::Receiver<bool>,
+    reading: watch::Sender<BudgetReading>,
+    clock: Option<Arc<dyn Clock>>,
+    on_budget: Option<BudgetSink>,
 }
 
 impl PacerTask {
+    /// Park the task's timers while `quiet` is true (the node is suspended).
+    pub fn set_quiet(&mut self, quiet: tokio::sync::watch::Receiver<bool>) {
+        self.quiet = quiet;
+    }
+
     /// A task and the handle that feeds it.
     #[must_use]
     pub fn new(port: Arc<dyn EgressPort>, sink: Arc<dyn PaceSink>) -> (Self, PacerHandle) {
@@ -890,9 +945,35 @@ impl PacerTask {
                 gate: gate.clone(),
                 done,
                 done_lost: 0,
+                quiet: crate::mesh::pressure::never_quiet(),
+                reading: watch::channel(BudgetReading::default()).0,
+                clock: None,
+                on_budget: None,
             },
             PacerHandle { tx, gate },
         )
+    }
+
+    /// Stamp each [`BudgetReading`] with `clock` (the node's), so a reader on
+    /// the same clock can tell how old it is.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// Report each budget transition to `sink`.
+    #[must_use]
+    pub fn with_budget_events(mut self, sink: BudgetSink) -> Self {
+        self.on_budget = Some(sink);
+        self
+    }
+
+    /// The budget reading, republished each observe tick. Take it before
+    /// [`Self::run`].
+    #[must_use]
+    pub fn budget_watch(&self) -> watch::Receiver<BudgetReading> {
+        self.reading.subscribe()
     }
 
     /// Completions that could not be reported because `done` was full.
@@ -926,6 +1007,62 @@ impl PacerTask {
                 BudgetCore::floor_of(r).round() as u64,
             ),
             None => (None, FLOOR_MIN_BPS as u64),
+        }
+    }
+
+    /// One observe tick: fold the layer's reading into the budget, publish
+    /// what it reads, and report a transition of the rate in force.
+    fn observe_tick(&mut self, now: u64, engaged_at: &mut Option<u64>) {
+        let before = self.pacer.rate_bps().map(round_bps);
+        let backlog_ms = self.port.egress_age_ms();
+        self.pacer.observe(now, backlog_ms);
+        let rate = self.pacer.rate_bps().map(round_bps);
+        let (_, floor) = self.levers();
+        let stats = self.pacer.stats();
+        let q = |c: Class| u32::try_from(self.pacer.queued(c)).unwrap_or(u32::MAX);
+        let at_ms = self.clock.as_ref().map_or(now, |c| c.now_ms());
+        let delivered_bps = rate.and(self.pacer.budget().delivered_bps().map(round_bps));
+        self.reading.send_replace(BudgetReading {
+            at_ms,
+            rate_bps: rate,
+            floor_bps: floor,
+            media_bps: self.pacer.media_bps().map(round_bps),
+            backlog_ms,
+            delivered_bps,
+            stall: backlog_ms.is_some_and(|b| b >= BUDGET_STALL_MS),
+            queued: [
+                q(Class::Control),
+                q(Class::Audio),
+                q(Class::Video),
+                q(Class::Bulk),
+                q(Class::Blob),
+            ],
+            sent: stats.sent,
+            stale: stats.stale,
+            overflow: stats.overflow,
+        });
+        let Some(sink) = &self.on_budget else { return };
+        match (before, rate) {
+            (None, Some(r)) => {
+                *engaged_at = Some(now);
+                sink(PathEventKind::BudgetEngaged {
+                    rate_bps: r,
+                    backlog_ms,
+                });
+            }
+            (Some(a), Some(b)) if b < a => sink(PathEventKind::BudgetCut {
+                from_bps: a,
+                to_bps: b,
+                backlog_ms,
+                delivered_bps,
+            }),
+            (Some(_), None) => {
+                let since = engaged_at.take().unwrap_or(now);
+                sink(PathEventKind::BudgetLifted {
+                    after_ms: now.saturating_sub(since),
+                });
+            }
+            _ => {}
         }
     }
 
@@ -964,6 +1101,7 @@ impl PacerTask {
         let mut observe = tokio::time::interval(Duration::from_millis(OBSERVE_EVERY_MS));
         observe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut pushed: Option<(Option<u64>, u64)> = None;
+        let mut engaged_at: Option<u64> = None;
         loop {
             let now = ms(t0);
             let wake = self.drain(now).await;
@@ -985,16 +1123,16 @@ impl PacerTask {
                         next = self.rx.try_recv().ok();
                     }
                 }
-                _ = observe.tick() => {
+                () = crate::mesh::pressure::tick_unless_quiet(&mut observe, &self.quiet) => {
                     let now = ms(t0);
-                    self.pacer.observe(now, self.port.egress_age_ms());
+                    self.observe_tick(now, &mut engaged_at);
                     let (rate, floor) = self.levers();
                     if pushed != Some((rate, floor)) {
                         self.port.set_egress(rate, floor, VIDEO_STALE_MS);
                         pushed = Some((rate, floor));
                     }
                 }
-                () = tokio::time::sleep(sleep_for), if wake.is_some() => {}
+                () = crate::mesh::pressure::sleep_unless_quiet(sleep_for, &self.quiet), if wake.is_some() => {}
             }
         }
         self.pacer
@@ -1889,5 +2027,108 @@ mod tests {
             assert_eq!(p.queued(c), 0);
         }
         assert!(p.drain_all().is_empty());
+    }
+
+    fn collector() -> (BudgetSink, Arc<Mutex<Vec<PathEventKind>>>) {
+        let got: Arc<Mutex<Vec<PathEventKind>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&got);
+        (Arc::new(move |k| lock(&sink).push(k)), got)
+    }
+
+    /// Each observe tick (100 ms) republishes the budget: the first one
+    /// engages a budget from a 500 ms backlog, and the reading carries the
+    /// rate, the media share, the backlog, the stall verdict and the clock it
+    /// was stamped on; when the backlog clears the backlog and the stall go.
+    #[tokio::test(start_paused = true)]
+    async fn pacer_publishes_a_budget_reading_each_observe_tick() {
+        use crate::mesh::driver::ManualClock;
+        let port = MemEgress::new();
+        let (task, handle) = PacerTask::new(port.clone(), port.clone());
+        let clock = Arc::new(ManualClock::new(0));
+        let task = task.with_clock(clock.clone());
+        let mut rx = task.budget_watch();
+        assert_eq!(*rx.borrow(), BudgetReading::default(), "nothing yet");
+        let run = tokio::spawn(task.run());
+        port.force_age(Some(500));
+        let mut stamps = Vec::new();
+        for _ in 0..5 {
+            clock.advance(OBSERVE_EVERY_MS);
+            tokio::time::sleep(Duration::from_millis(OBSERVE_EVERY_MS)).await;
+            assert!(rx.has_changed().unwrap(), "a reading each tick");
+            stamps.push(rx.borrow_and_update().at_ms);
+        }
+        assert!(
+            stamps.windows(2).all(|w| w[1] - w[0] == OBSERVE_EVERY_MS),
+            "one reading per tick, on the node's clock: {stamps:?}"
+        );
+        let r = *rx.borrow();
+        assert_eq!(r.backlog_ms, Some(500));
+        assert!(r.stall, "500 ms is past the stall bound");
+        let rate = r.rate_bps.expect("a budget is in force");
+        assert!(rate >= crate::mesh::budget::MIN_BPS as u64);
+        assert!(r.media_bps.is_some_and(|m| m <= rate));
+        assert!(r.floor_bps >= FLOOR_MIN_BPS as u64);
+        assert_eq!(r.queued, [0; 5]);
+        port.force_age(None);
+        clock.advance(OBSERVE_EVERY_MS);
+        tokio::time::sleep(Duration::from_millis(OBSERVE_EVERY_MS)).await;
+        let r = *rx.borrow_and_update();
+        assert_eq!((r.backlog_ms, r.stall), (None, false));
+        drop(handle);
+        run.await.unwrap();
+    }
+
+    /// A budget that engages and then is cut reports both, with the backlog
+    /// that drove the cut, the rates either side and what the uplink carried.
+    #[test]
+    fn budget_cut_event_carries_backlog_and_rate() {
+        let port = MemEgress::new();
+        let (task, _h) = PacerTask::new(port.clone(), port.clone());
+        let (sink, got) = collector();
+        let mut task = task.with_budget_events(sink);
+        let mut engaged_at = None;
+        // None before: a deep backlog engages.
+        port.force_age(Some(500));
+        task.observe_tick(100, &mut engaged_at);
+        let ev = lock(&got).clone();
+        assert!(
+            matches!(
+                ev.as_slice(),
+                [PathEventKind::BudgetEngaged {
+                    rate_bps: 64_000..,
+                    backlog_ms: Some(500)
+                }]
+            ),
+            "{ev:?}"
+        );
+        assert_eq!(engaged_at, Some(100));
+        // A budget at 1 Mbit/s that a 600 ms backlog cuts.
+        let (task, _h) = PacerTask::new(port.clone(), port.clone());
+        let (sink, got) = collector();
+        let mut task = task.with_budget_events(sink);
+        task.pacer.budget_mut().engage(0, 1_000_000.0);
+        port.force_age(Some(600));
+        let mut engaged_at = Some(0);
+        task.observe_tick(1_000, &mut engaged_at);
+        let ev = lock(&got).clone();
+        let [PathEventKind::BudgetCut {
+            from_bps,
+            to_bps,
+            backlog_ms,
+            delivered_bps,
+        }] = ev.as_slice()
+        else {
+            panic!("one cut: {ev:?}");
+        };
+        assert_eq!(*from_bps, 1_000_000);
+        assert!(*to_bps < 1_000_000 && *to_bps >= 64_000, "cut to {to_bps}");
+        assert_eq!(*backlog_ms, Some(600));
+        assert!(
+            delivered_bps.is_some(),
+            "the uplink's use over the interval"
+        );
+        // A tick that changes nothing reports nothing.
+        task.observe_tick(1_100, &mut engaged_at);
+        assert_eq!(lock(&got).len(), 1);
     }
 }

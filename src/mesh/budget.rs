@@ -45,6 +45,14 @@
 //! strict class order, bulk in units of at most [`BULK_UNIT_BITS`].
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+
+use tokio::sync::watch;
+
+use super::driver::Clock;
+use super::link::{LinkHandle, LinkLayer};
+use super::pace::BudgetReading;
+use super::wire::call::{CallBudget, CallGauges};
 
 /// Decrease while the backlog reads over this (ms). 45.3.1 (model R35,
 /// `budget_sim.py`): 200, not the 400 stall bound: cutting at 400 let the
@@ -493,11 +501,77 @@ impl BudgetCore {
         (r * FLOOR_SHARE).max(FLOOR_MIN_BPS)
     }
 
+    /// What the uplink carried over the last reading interval (bits/s):
+    /// `None` before a first interval has closed.
+    #[must_use]
+    pub fn delivered_bps(&self) -> Option<f64> {
+        self.last_observe_ms.map(|_| self.last_sent_bps)
+    }
+
     /// What the rate leaves media after control (bits/s), `None` when no
     /// budget is in force.
     #[must_use]
     pub fn media_bps(&self) -> Option<f64> {
         self.rate.map(|r| (r - self.control_bps).max(0.0))
+    }
+}
+
+/// What a running call reads of the node: the pacer's budget (its watch) and
+/// each link's round trip and queue delay (the link layer's). The call polls
+/// it; nothing here blocks.
+pub struct MeshCallGauges {
+    budget: watch::Receiver<BudgetReading>,
+    layer: Arc<dyn LinkLayer>,
+    clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for MeshCallGauges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MeshCallGauges").finish_non_exhaustive()
+    }
+}
+
+impl MeshCallGauges {
+    /// Gauges over the pacer's `budget` watch and `layer`, ageing readings on
+    /// `clock` (the clock the pacer stamps them with).
+    #[must_use]
+    pub fn new(
+        budget: watch::Receiver<BudgetReading>,
+        layer: Arc<dyn LinkLayer>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            budget,
+            layer,
+            clock,
+        }
+    }
+}
+
+impl CallGauges for MeshCallGauges {
+    #[allow(clippy::cast_precision_loss)] // bits/s well under 2^53
+    fn budget(&self) -> Option<CallBudget> {
+        let r = *self.budget.borrow();
+        // Nothing published yet: no reading to give.
+        if r == BudgetReading::default() {
+            return None;
+        }
+        let age = self.clock.now_ms().saturating_sub(r.at_ms);
+        Some(CallBudget {
+            rate_bps: r.rate_bps.map(|v| v as f64),
+            media_bps: r.media_bps.map(|v| v as f64),
+            stall: r.stall,
+            backlog_ms: r.backlog_ms,
+            age_ms: u32::try_from(age).unwrap_or(u32::MAX),
+        })
+    }
+
+    fn rtt_ms(&self, link: LinkHandle) -> Option<f64> {
+        self.layer.rtt_ms(link).map(f64::from)
+    }
+
+    fn queue_age_ms(&self, link: LinkHandle) -> Option<f64> {
+        self.layer.queue_age_ms(link).map(f64::from)
     }
 }
 
@@ -1107,5 +1181,70 @@ mod tests {
             b.set_ceiling(200_001, bad);
             assert_eq!(b.ceiling(), None, "{bad:?}");
         }
+    }
+
+    /// The adapter hands the call the pacer's reading as the call's budget,
+    /// with its age on the node's clock, and nothing before the pacer has
+    /// published.
+    #[tokio::test]
+    async fn the_call_gauges_adapter_maps_the_pacer_reading_and_its_age() {
+        use crate::mesh::driver::ManualClock;
+        use crate::mesh::link::mem::MemNet;
+        let clock = Arc::new(ManualClock::new(0));
+        let (tx, rx) = watch::channel(BudgetReading::default());
+        let layer: Arc<dyn LinkLayer> = MemNet::new(1).node([1; 16]);
+        let g = MeshCallGauges::new(rx, layer, clock.clone());
+        assert_eq!(g.budget(), None, "nothing published yet");
+        tx.send_replace(BudgetReading {
+            at_ms: 1_000,
+            rate_bps: Some(500_000),
+            floor_bps: 64_000,
+            media_bps: Some(450_000),
+            backlog_ms: Some(300),
+            ..BudgetReading::default()
+        });
+        clock.advance(1_250);
+        assert_eq!(
+            g.budget(),
+            Some(CallBudget {
+                rate_bps: Some(500_000.0),
+                media_bps: Some(450_000.0),
+                stall: false,
+                backlog_ms: Some(300),
+                age_ms: 250,
+            })
+        );
+        clock.advance(3_750);
+        assert_eq!(g.budget().unwrap().age_ms, 4_000, "the reading ages");
+        tx.send_replace(BudgetReading {
+            at_ms: 5_000,
+            floor_bps: 64_000,
+            backlog_ms: Some(900),
+            stall: true,
+            ..BudgetReading::default()
+        });
+        let b = g.budget().unwrap();
+        assert_eq!((b.rate_bps, b.media_bps, b.stall), (None, None, true));
+        assert_eq!(b.age_ms, 0);
+    }
+
+    /// The adapter reads each link's round trip and queue delay from the link
+    /// layer, per link; a link the layer does not hold reads `None`.
+    #[tokio::test]
+    async fn the_call_gauges_adapter_reads_rtt_and_queue_age_per_link() {
+        use crate::mesh::driver::ManualClock;
+        use crate::mesh::link::mem::MemNet;
+        let net = MemNet::new(2);
+        let node = net.node([1; 16]);
+        node.set_link_gauges(LinkHandle(1), Some(40), Some(120));
+        node.set_link_gauges(LinkHandle(2), Some(80), None);
+        let (_tx, rx) = watch::channel(BudgetReading::default());
+        let g = MeshCallGauges::new(rx, node, Arc::new(ManualClock::new(0)));
+        assert_eq!(g.rtt_ms(LinkHandle(1)), Some(40.0));
+        assert_eq!(g.queue_age_ms(LinkHandle(1)), Some(120.0));
+        assert_eq!(g.rtt_ms(LinkHandle(2)), Some(80.0));
+        assert_eq!(g.queue_age_ms(LinkHandle(2)), None);
+        assert_eq!(g.rtt_ms(LinkHandle(3)), None);
+        assert_eq!(g.queue_age_ms(LinkHandle(3)), None);
     }
 }

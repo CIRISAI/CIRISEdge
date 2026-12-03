@@ -72,6 +72,8 @@ pub enum LinkEvent {
         proposed: bool,
         /// The link's new (lower) part size.
         part_size: usize,
+        /// What this end's punch sent (zero on the in-memory layer).
+        punch: PunchStats,
     },
     /// An upgrade ended without a direct path. The link is untouched.
     DirectFailed {
@@ -81,12 +83,40 @@ pub enum LinkEvent {
         failure: DirectFailure,
         /// Whether this end proposed it.
         proposed: bool,
+        /// What this end's punch sent before it failed (zero when it failed
+        /// before punching).
+        punch: PunchStats,
+    },
+    /// This end's probe for a direct upgrade found what its NAT is. Classes
+    /// and counts only, never an address or a port.
+    DirectProbed {
+        /// The link.
+        link: LinkHandle,
+        /// The NAT's mapping class (`NatClass::as_str`).
+        class: &'static str,
+        /// On what evidence the NAT is held random (`EdmEvidence::as_str`).
+        evidence: &'static str,
+        /// How many ports this end predicted its NAT maps toward the peer.
+        predicted: u8,
+        /// The probe holds this NAT random: the punch may open birthday sockets.
+        birthday: bool,
     },
     /// The punched path went down. The link is back on its relayed path.
     DirectDown {
         /// The link.
         link: LinkHandle,
     },
+}
+
+/// What one end's punch sent, as the layer counts it: counts only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PunchStats {
+    /// Knocks sent.
+    pub knocks: u32,
+    /// Random ports sprayed on the peer's address.
+    pub sprayed_ports: u32,
+    /// Birthday sockets opened toward the peer.
+    pub birthday_sockets: u32,
 }
 
 /// How a node answers a [`LinkEvent::DirectRequested`].
@@ -109,6 +139,10 @@ pub enum DirectAnswer {
 /// [`DirectFailure::Rejected`] carries it. Equal to the direct core's own
 /// constant, which a test pins.
 pub const REJECT_NOT_YET: u8 = 0x13;
+
+/// The reject reason byte leviculum sends when it holds the link for a
+/// transfer it will not interrupt (the reason before [`REJECT_NOT_YET`]).
+pub const REJECT_HOLDING: u8 = 0x12;
 
 /// Why an upgrade to a direct path ended without one (leviculum's failure,
 /// mapped 1:1). [`Self::token`] is the telemetry name.
@@ -137,7 +171,9 @@ impl DirectFailure {
     #[must_use]
     pub const fn token(&self) -> &'static str {
         match self {
-            Self::Rejected(_) => "direct_failed_rejected",
+            Self::Rejected(REJECT_NOT_YET) => "direct_failed_rejected_not_yet",
+            Self::Rejected(REJECT_HOLDING) => "direct_failed_rejected_holding",
+            Self::Rejected(_) => "direct_failed_rejected_other",
             Self::ProbeFailed => "direct_failed_probe_failed",
             Self::Timeout => "direct_failed_timeout",
             Self::PunchFailed => "direct_failed_punch_failed",
@@ -461,6 +497,23 @@ pub trait LinkLayer: Send + Sync + 'static {
     /// scheduler, node-wide, in milliseconds. `None` while no rate is set
     /// (unpaced, nothing queues) or when the layer has no scheduler.
     fn egress_age_ms(&self) -> Option<u64> {
+        None
+    }
+
+    /// The link's round-trip time in milliseconds: the smoothed RTT of the
+    /// layer's first-try delivery proofs (the path's floor), else the
+    /// handshake's. `None` until the layer has measured one, or for a layer
+    /// that does not measure.
+    fn rtt_ms(&self, _link: LinkHandle) -> Option<u32> {
+        None
+    }
+
+    /// How long a message waits on this link before it is acknowledged,
+    /// beyond the path's floor, in milliseconds: the layer's queue-aware
+    /// RTT less its minimum (the figure a per-leg gauge wants). `Some(0)` on
+    /// a link with nothing learned yet; `None` for a link the layer does
+    /// not hold or a layer that does not measure.
+    fn queue_age_ms(&self, _link: LinkHandle) -> Option<u32> {
         None
     }
 

@@ -37,7 +37,9 @@
 
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
+use std::time::Duration;
+
+use tokio::sync::{mpsc, watch};
 
 use super::link::{
     Datagram, DatagramError, Destination, DirectAnswer, LinkError, LinkEvent, LinkHandle,
@@ -257,6 +259,60 @@ impl LinkLayer for GuardedLayer {
 
     async fn resume_transport(&self) {
         self.inner.resume_transport().await;
+    }
+}
+
+/// The receiver a task holds before the node gives it the real one: never
+/// quiet (its sender is gone, which the helpers read as "not suspended").
+#[must_use]
+pub fn never_quiet() -> watch::Receiver<bool> {
+    watch::channel(false).1
+}
+
+/// Wait for the next tick of `tick`, never while `quiet`: a suspended node has
+/// no running timer. On resume the wait ends at once (the caller recomputes
+/// what is due). Cancel-safe.
+pub async fn tick_unless_quiet(tick: &mut tokio::time::Interval, quiet: &watch::Receiver<bool>) {
+    let mut quiet = quiet.clone();
+    loop {
+        if *quiet.borrow_and_update() {
+            let _ = quiet.wait_for(|q| !*q).await;
+            tick.reset();
+            continue;
+        }
+        tokio::select! {
+            _ = tick.tick() => return,
+            r = quiet.changed() => {
+                if r.is_err() {
+                    tick.tick().await;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// `tokio::time::sleep(d)`, except that while `quiet` it parks with no timer
+/// and returns when the node resumes (a spurious wake the caller's loop
+/// absorbs: it recomputes what is due). Cancel-safe.
+pub async fn sleep_unless_quiet(d: Duration, quiet: &watch::Receiver<bool>) {
+    let mut quiet = quiet.clone();
+    let sleep = tokio::time::sleep(d);
+    tokio::pin!(sleep);
+    loop {
+        if *quiet.borrow_and_update() {
+            let _ = quiet.wait_for(|q| !*q).await;
+            return;
+        }
+        tokio::select! {
+            () = &mut sleep => return,
+            r = quiet.changed() => {
+                if r.is_err() {
+                    sleep.await;
+                    return;
+                }
+            }
+        }
     }
 }
 

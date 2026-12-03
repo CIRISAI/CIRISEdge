@@ -349,7 +349,6 @@ async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
         None,
         &body,
         &facts,
-        &[],
     )
     .expect("a file row");
     let statement = a.store.engine.sign_draft(&draft).await.expect("signed");
@@ -493,7 +492,6 @@ async fn persist_adapter_a_2_mib_file_moves_in_chunks_between_two_offering_nodes
         None,
         &body,
         &facts,
-        &[],
     )
     .expect("a file row");
     let statement = a.store.engine.sign_draft(&draft).await.expect("signed");
@@ -552,7 +550,7 @@ async fn persist_adapter_a_2_mib_file_moves_in_chunks_between_two_offering_nodes
             let pick = |m: &crate::mesh::node::MeshHandle| {
                 m.metrics_totals()
                     .into_iter()
-                    .filter(|(k, _)| k.contains("blob") || k.contains("chunk"))
+                    .filter(|(k, _)| !k.starts_with("mesh_bulk_repl") && !k.starts_with("mesh_rep"))
                     .collect::<Vec<_>>()
             };
             panic!(
@@ -1023,7 +1021,7 @@ async fn persist_adapter_room_chat_rows_deliver_to_a_member_in_cells_and_not_to_
         Value::Text("text".into()),
         Value::Text("hello".into()),
     )]);
-    let draft = content_row(&pen, "chat:message:v1", &body, &facts, &[]).expect("a draft");
+    let draft = content_row(&pen, "chat:message:v1", &body, &facts).expect("a draft");
     let statement = p.a.store.engine.sign_draft(&draft).await.expect("signed");
     p.a.store
         .put(Arc::from(&statement[..]), None)
@@ -1106,6 +1104,7 @@ async fn persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells() 
                 onion_hop_xwing_pubkey: None,
             }),
             head: Some(head),
+            cohort_scope: Some("federation".into()),
             ..Default::default()
         };
         let out = publish_bind(dir.as_ref(), Some(&p.a.signer), Some(&p.a.signer), &terms)

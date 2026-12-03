@@ -76,7 +76,8 @@ async fn an_accepted_upgrade_moves_both_ends_and_retiring_moves_them_back() {
         LinkEvent::DirectUp {
             link: w.la,
             proposed: true,
-            part_size: 1_321
+            part_size: 1_321,
+            punch: crate::mesh::link::PunchStats::default()
         }
     );
     assert_eq!(
@@ -84,7 +85,8 @@ async fn an_accepted_upgrade_moves_both_ends_and_retiring_moves_them_back() {
         LinkEvent::DirectUp {
             link: w.lb,
             proposed: false,
-            part_size: 1_321
+            part_size: 1_321,
+            punch: crate::mesh::link::PunchStats::default()
         }
     );
     assert_eq!(w.a.path_of(w.la, B), PathKind::Direct);
@@ -121,7 +123,8 @@ async fn a_failed_upgrade_fails_both_ends_and_the_link_stays_relayed() {
         LinkEvent::DirectFailed {
             link: w.la,
             failure: DirectFailure::PunchFailed,
-            proposed: true
+            proposed: true,
+            punch: crate::mesh::link::PunchStats::default()
         }
     );
     assert_eq!(
@@ -129,7 +132,8 @@ async fn a_failed_upgrade_fails_both_ends_and_the_link_stays_relayed() {
         LinkEvent::DirectFailed {
             link: w.lb,
             failure: DirectFailure::PunchFailed,
-            proposed: false
+            proposed: false,
+            punch: crate::mesh::link::PunchStats::default()
         }
     );
     assert_eq!(w.a.path_of(w.la, B), PathKind::Unknown);
@@ -161,7 +165,8 @@ async fn an_asked_upgrade_waits_for_the_answer() {
         LinkEvent::DirectFailed {
             link: w.la,
             failure: DirectFailure::Rejected(SCRIPTED_REJECT),
-            proposed: true
+            proposed: true,
+            punch: crate::mesh::link::PunchStats::default()
         }
     );
     assert!(
@@ -224,7 +229,8 @@ async fn a_not_yet_answer_reaches_the_proposer_as_its_own_reason_not_a_reject() 
         LinkEvent::DirectFailed {
             link: w.la,
             failure: DirectFailure::Rejected(REJECT_NOT_YET),
-            proposed: true
+            proposed: true,
+            punch: crate::mesh::link::PunchStats::default()
         }
     );
     assert_ne!(REJECT_NOT_YET, SCRIPTED_REJECT);

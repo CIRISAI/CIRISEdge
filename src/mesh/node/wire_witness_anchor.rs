@@ -408,6 +408,42 @@ async fn node_a_code_with_bs_keys_dials_b_with_no_route_heard_and_the_link_keys(
     done(w).await;
 }
 
+/// Would catch a code dial that goes out while suspended, or one booked as a
+/// refusal: suspended, the dial answers `Link(Suspended)` (a wait, counted as
+/// `link_suspended`, no refusal) and after resume the same dial goes through.
+#[tokio::test]
+async fn node_a_code_dial_while_suspended_is_a_wait_not_a_refusal() {
+    let w = world(None).await;
+    w.a.store.program_hints(code(), hints_for(&w.b, w.b.keys));
+    w.a.store.program_anchor(AnchorOutcome::Anchored {
+        peer: w.b.me.clone(),
+    });
+    assert!(w.ma.suspend(Duration::from_secs(2)).await);
+    let r = w.ma.dial_contact_code(&code()).await;
+    assert!(
+        matches!(
+            r,
+            Err(DialError::Link(crate::mesh::link::LinkError::Suspended))
+        ),
+        "{r:?}"
+    );
+    assert!(
+        w.ma.refusal_totals().is_empty(),
+        "{:?}",
+        w.ma.refusal_totals()
+    );
+    assert!(w
+        .ma
+        .metrics_totals()
+        .get("link_suspended")
+        .is_some_and(|n| *n >= 1));
+    w.ma.resume().await;
+    w.ma.dial_contact_code(&code())
+        .await
+        .expect("dialled after resume");
+    done(w).await;
+}
+
 /// Would catch a refused hello that keys the link anyway, applies the rows it
 /// carried, or tells the host nothing: the store's token closes the link, the
 /// host sees the close with that token, and B's rows reach no store.
