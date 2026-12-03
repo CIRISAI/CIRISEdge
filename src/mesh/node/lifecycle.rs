@@ -47,9 +47,10 @@ use tokio::sync::watch;
 
 use super::{DialEvent, MeshHandle, Scope, Shared};
 use crate::load_ladder::{
-    EdgeLoadSignals, LadderConfig, LoadPressure, ServiceTier, SharedLadder, TimeFn,
+    EdgeLoadSignals, LadderConfig, LoadPressure, ServiceTier, SharedLadder, TierChange, TimeFn,
 };
 use crate::mesh::driver::Clock;
+use crate::mesh::path_events::PathEventKind;
 use crate::mesh::pressure::{
     ShedPlan, TOKEN_PRESSURE_CRITICAL, TOKEN_PRESSURE_NORMAL, TOKEN_PRESSURE_WARNING,
     TOKEN_RESUMED, TOKEN_SUSPENDED, TOKEN_SUSPEND_DEADLINE, TOKEN_SUSPEND_QUIESCENT,
@@ -76,6 +77,9 @@ pub(super) struct LifeState {
     pub dial_parked: AtomicBool,
     /// The tier the plan was last applied for.
     pub applied: Mutex<ServiceTier>,
+    /// The last tier change put on the path feed: the cursor into the ladder's
+    /// log, so each change is fed once.
+    pub tier_fed: Mutex<Option<TierChange>>,
 }
 
 impl LifeState {
@@ -91,6 +95,7 @@ impl LifeState {
             bulk_held_counted: AtomicBool::new(false),
             dial_parked: AtomicBool::new(false),
             applied: Mutex::new(ServiceTier::FullOps),
+            tier_fed: Mutex::new(None),
         }
     }
 
@@ -100,34 +105,10 @@ impl LifeState {
     }
 }
 
-/// Wait for the next tick of `tick`, never while quiet: a suspended node has
-/// no running timer. Cancel-safe.
-pub(super) async fn tick_unless_quiet(
-    tick: &mut tokio::time::Interval,
-    quiet: &mut watch::Receiver<bool>,
-) {
-    loop {
-        if *quiet.borrow_and_update() {
-            if quiet.wait_for(|q| !*q).await.is_err() {
-                std::future::pending::<()>().await;
-            }
-            tick.reset();
-            continue;
-        }
-        tokio::select! {
-            _ = tick.tick() => return,
-            r = quiet.changed() => {
-                if r.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            }
-        }
-    }
-}
-
 /// Apply the plan of `tier`: the dial policy's holds, the page cap, the bulk
 /// dial hold and the blob pull hold. Counted once per entry into a tier.
 pub(super) fn apply_tier(sh: &Shared, tier: ServiceTier) {
+    feed_tier_changes(sh);
     let mut applied = sh
         .life
         .applied
@@ -154,6 +135,28 @@ pub(super) fn apply_tier(sh: &Shared, tier: ServiceTier) {
         strangers: plan.strangers_held,
         now_ms: sh.clock.now_ms(),
     });
+}
+
+/// Put every tier change the ladder has logged since the last call on the path
+/// feed, once each, oldest first. Called wherever the ladder may have moved.
+pub(super) fn feed_tier_changes(sh: &Shared) {
+    let changes = sh.life.ladder.changes();
+    let mut fed = sh
+        .life
+        .tier_fed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let from = fed
+        .as_ref()
+        .and_then(|last| changes.iter().rposition(|c| c == last))
+        .map_or(0, |i| i + 1);
+    for c in &changes[from..] {
+        sh.rec
+            .path_event(None, None, PathEventKind::TierChanged(c.clone()));
+    }
+    if let Some(last) = changes.last() {
+        *fed = Some(last.clone());
+    }
 }
 
 /// One settle of the ladder on the node's clock, from the dial tick: a tier
@@ -297,6 +300,14 @@ impl MeshHandle {
         let tier = sh.life.ladder.set_host_pressure(p);
         apply_tier(sh, tier);
         tier
+    }
+
+    /// Every tier change still in the ladder's log (the newest 64), oldest
+    /// first, with the cause of each. Each is also put on the path feed as it
+    /// happens ([`MeshHandle::path_events`]).
+    #[must_use]
+    pub fn tier_changes(&self) -> Vec<TierChange> {
+        self.sh.life.ladder.changes()
     }
 
     /// The tier the node runs at now.

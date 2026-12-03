@@ -135,6 +135,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_no_randomness` | `src/call/core.rs` |
 | `call_not_a_member` | `src/call/core.rs` |
 | `call_offer` | `src/call/wire.rs` |
+| `call_own_media_withheld` | `src/call/core.rs` |
 | `call_publisher_unnamed` | `src/call/recv.rs` |
 | `call_refuse` | `src/call/wire.rs` |
 | `call_refused` | `src/mesh/wire/call.rs` |
@@ -237,6 +238,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_blob_refused_sender_no_receipt` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_refused_unsolicited_blob` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_unrouted` | `src/mesh/node.rs` |
+| `mesh_budget_cut` | `src/mesh/path_events.rs` |
+| `mesh_budget_engaged` | `src/mesh/path_events.rs` |
+| `mesh_budget_lifted` | `src/mesh/path_events.rs` |
 | `mesh_bulk_agreed` | `src/mesh/node.rs` |
 | `mesh_bulk_declined` | `src/mesh/node.rs` |
 | `mesh_bulk_declined_shaped_only` | `src/mesh/node.rs` |
@@ -331,6 +335,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_media_congested` | `src/mesh/media.rs` |
 | `mesh_media_dial_failed` | `src/mesh/node.rs` |
 | `mesh_media_dial_started` | `src/mesh/node.rs` |
+| `mesh_media_dial_window_expired` | `src/mesh/node.rs` |
 | `mesh_media_duplicate_link` | `src/mesh/node.rs` |
 | `mesh_media_during_promotion` | `src/mesh/media.rs` |
 | `mesh_media_fallback_identity` | `src/mesh/node.rs` |
@@ -429,6 +434,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_pairing_no_listener` | `src/mesh/node.rs` |
 | `mesh_pairing_request_gone` | `src/mesh/node.rs` |
 | `mesh_pairing_unknown_link` | `src/mesh/wire/pairing.rs` |
+| `mesh_path_events_dropped` | `src/mesh/path_events.rs` |
 | `mesh_peer_apply_admitted` | `src/mesh/node.rs` |
 | `mesh_peer_apply_already_held` | `src/mesh/node.rs` |
 | `mesh_peer_apply_held` | `src/mesh/node.rs` |
@@ -668,4 +674,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-659 tokens.
+665 tokens.
