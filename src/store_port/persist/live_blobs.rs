@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::blobs::{
     BLOB_ASSEMBLIES_FULL, BLOB_DECLARED_MISMATCH, BLOB_NOT_THE_ADDRESS, BLOB_NO_SUCH_WRITER,
-    BLOB_OVER_CAP, BLOB_PART_OVER_DECLARED, BLOB_UNDECIDED, MAX_OPEN_ASSEMBLIES,
+    BLOB_OVER_CAP, BLOB_PART_OVER_DECLARED, MAX_OPEN_ASSEMBLIES,
 };
 use super::live_tests::{founded_room, now_ms, Live};
 use super::*;
@@ -82,8 +82,8 @@ impl Fixture {
             name: "blob.bin",
             codec: None,
         };
-        let draft = file_row(&self.pen, address, size, bytes, &body, &self.facts(), &[])
-            .expect("a file row");
+        let draft =
+            file_row(&self.pen, address, size, bytes, &body, &self.facts()).expect("a file row");
         let statement = self
             .live
             .store
@@ -251,10 +251,11 @@ async fn store_port_live_blobs_an_unknown_row_is_a_wait() {
     );
 }
 
-/// A chunked file (`stream_id`) is not served by the store at this pin: the
-/// port answers `Unavailable`, never a refusal.
+/// A chunked file (`stream_id`) whose manifest is not held: the plan asks for
+/// the manifest by the stream's address, the chunk list and a stray blob are
+/// waits, and a blob the row does not name is not served.
 #[tokio::test]
-async fn store_port_live_blobs_a_chunked_file_is_unavailable() {
+async fn store_port_live_blobs_a_chunked_file_without_its_manifest_asks_for_it() {
     let r = room(0xb3).await;
     let s = &r.live.store;
     let stream = format!("file-{}", "ab".repeat(32));
@@ -262,28 +263,25 @@ async fn store_port_live_blobs_a_chunked_file_is_unavailable() {
         .put_file(ProduceAddress::Stream(&stream), 9_000_000, None)
         .await;
     assert_eq!(out, PutOutcome::Admitted);
-    assert!(matches!(
-        s.blob_plan(&row).await,
-        Err(PortError::Unavailable(_))
-    ));
+    assert_eq!(
+        s.blob_plan(&row).await.unwrap(),
+        PlanStep::Fetch(vec![BlobId([0xab; 32])])
+    );
     assert!(matches!(
         s.plan_chunks(&row, 0, 8).await,
         Err(PortError::Unavailable(_))
     ));
-    assert!(matches!(
-        s.adopt_blobs(&row, &[adopt(b"x")]).await,
-        Err(PortError::Unavailable(_))
-    ));
+    let out = s.adopt_blobs(&row, &[adopt(b"x")]).await.unwrap();
+    assert!(
+        matches!(out.as_slice(), [AdoptOutcome::Defer { .. }]),
+        "{out:?}"
+    );
     let peer = PeerRef::new("urn:test:a-peer");
     let may = s
         .may_serve_blob(&peer, &row, &BlobId([1; 32]))
         .await
         .unwrap();
-    println!("store_port_live_blobs may_serve_blob(chunked) -> {may:?}");
-    assert_eq!(
-        may,
-        MayServe::Waiting(WaitKind::Other(Arc::from(BLOB_UNDECIDED)))
-    );
+    assert!(matches!(may, MayServe::No(_)), "{may:?}");
 }
 
 /// Write a blob in three parts; it comes back the same through the row.
@@ -348,7 +346,6 @@ async fn store_port_live_blobs_a_row_admitted_elsewhere_keeps_the_parked_bytes_a
             codec: None,
         },
         &r.facts(),
-        &[],
     )
     .unwrap();
     let st = s.engine.sign_draft(&draft).await.unwrap();
@@ -433,9 +430,10 @@ async fn store_port_live_blobs_the_bounds_refuse_by_fixed_tokens() {
     );
 }
 
-/// A withdraw of the file row cuts the bytes and the store answers No.
+/// A withdraw of the file row: its signer keeps their own bytes; any other
+/// node cuts them and the store answers No.
 #[tokio::test]
-async fn store_port_live_blobs_a_withdrawn_file_is_cut_and_not_served() {
+async fn store_port_live_blobs_a_withdrawn_file_is_kept_by_its_signer_and_cut_for_others() {
     let r = room(0xb6).await;
     let s = &r.live.store;
     // Over 16 KiB: the file's bytes are a blob (a smaller file carries them in
@@ -473,12 +471,40 @@ async fn store_port_live_blobs_a_withdrawn_file_is_cut_and_not_served() {
     println!("store_port_live_blobs withdraw put -> {out:?}");
     assert_eq!(out, PutOutcome::Admitted);
 
-    // The store cuts a retracted file's bytes when the author's withdraw is
-    // admitted, before anyone asks for them (persist 62.0 from ff5d429a).
+    // The signer of a file keeps their own bytes (persist 62.0.3): this node
+    // signed the file, so its admitted withdraw cuts nothing here, and the
+    // port's own cut says so too.
+    assert_eq!(
+        s.has_blobs(&[id]).await.unwrap(),
+        vec![true],
+        "the signer's own bytes stay when its withdraw is admitted"
+    );
+    assert!(
+        !s.cut_blob_if_withdrawn(&row).await.unwrap(),
+        "the port cuts nothing for the file's own signer"
+    );
+    assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![true]);
+
+    // The same withdrawn file IS cut for any other node: the engine's cut
+    // with another node's key takes the bytes.
+    let other = "e".repeat(43);
+    let cut = match s.engine.backend() {
+        ciris_persist::engine::BackendDispatch::Sqlite(b) => {
+            ciris_persist::ask::blobs::cut_if_withdrawn(b.as_ref(), &row_engine(&row), &other)
+                .await
+                .expect("the cut")
+        }
+        #[allow(unreachable_patterns)]
+        _ => panic!("sqlite backend"),
+    };
+    assert!(
+        cut,
+        "a node that did not sign the file cuts its withdrawn bytes"
+    );
     assert_eq!(
         s.has_blobs(&[id]).await.unwrap(),
         vec![false],
-        "the admitted withdraw cut the bytes"
+        "the withdrawn bytes are gone for another node"
     );
     let after = s.may_serve_blob(&peer, &row, &id).await.unwrap();
     println!("store_port_live_blobs may_serve_blob(after withdraw) -> {after:?}");
@@ -487,6 +513,10 @@ async fn store_port_live_blobs_a_withdrawn_file_is_cut_and_not_served() {
         s.read_plain(&row, &peer, 0, 8).await.unwrap(),
         ReadAnswer::No(_)
     ));
+}
+
+fn row_engine(r: &RowId) -> ciris_persist::federation::edition2::names::RowId {
+    ciris_persist::federation::edition2::names::RowId(r.0)
 }
 
 /// A founding dated BEFORE its signer's key record waits on a key: the node's

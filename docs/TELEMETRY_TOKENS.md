@@ -10,9 +10,11 @@ accord counters; for the rest, the file named here defines the token beside its 
 |---|---|
 | `blob_assemblies_full` | `src/store_port/persist/blobs.rs` |
 | `blob_cancel` | `src/blob/wire.rs` |
+| `blob_chunk_invalid` | `src/store_port/persist/blobs/chunks.rs` |
 | `blob_chunked_not_served` | `src/store_port/persist/blobs.rs` |
 | `blob_declared_length_mismatch` | `src/store_port/persist/blobs.rs` |
 | `blob_inline_size_exceeded` | `src/store_port/persist/blobs.rs` |
+| `blob_manifest_bundle_malformed` | `src/store_port/persist/blobs/chunks.rs` |
 | `blob_miss` | `src/blob/wire.rs` |
 | `blob_no_candidate_holder` | `src/mesh/wire/blob.rs` |
 | `blob_no_such_writer` | `src/store_port/persist/blobs.rs` |
@@ -26,7 +28,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_piece` | `src/blob/wire.rs` |
 | `blob_plane_room_unresolved` | `src/store_port/persist/blobs.rs` |
 | `blob_plane_rows` | `src/store_port/persist/blobs.rs` |
-| `blob_plane_store` | `src/store_port/persist/blobs.rs` |
+| `blob_plane_store` | `src/store_port/persist/blobs/chunks.rs` |
 | `blob_plane_waiting` | `src/store_port/persist/blobs.rs` |
 | `blob_pull_adopt_retry` | `src/blob/pull.rs` |
 | `blob_pull_bad_total` | `src/blob/pull.rs` |
@@ -54,6 +56,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_serve_answered_waiting` | `src/blob/serve.rs` |
 | `blob_serve_bad_range` | `src/blob/serve.rs` |
 | `blob_serve_length_changed` | `src/blob/serve.rs` |
+| `blob_serve_link_closed` | `src/blob/serve.rs` |
 | `blob_serve_link_unknown` | `src/blob/serve.rs` |
 | `blob_serve_links_full` | `src/blob/serve.rs` |
 | `blob_serve_overflow` | `src/blob/serve.rs` |
@@ -135,6 +138,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_no_randomness` | `src/call/core.rs` |
 | `call_not_a_member` | `src/call/core.rs` |
 | `call_offer` | `src/call/wire.rs` |
+| `call_own_media_withheld` | `src/call/core.rs` |
 | `call_publisher_unnamed` | `src/call/recv.rs` |
 | `call_refuse` | `src/call/wire.rs` |
 | `call_refused` | `src/mesh/wire/call.rs` |
@@ -225,9 +229,13 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_blob_gate_wait` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_in_shed` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_on_shaped_link` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_piece_dropped` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_receipt_expired` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_receipt_here_signed` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_receipt_none_signed` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_receipt_not_kept` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_receipt_pending` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_receipt_reasked` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_receipt_to_host` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_receipt_waiting` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_refused_bytes_in_row` | `src/mesh/wire/blob.rs` |
@@ -237,6 +245,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_blob_refused_sender_no_receipt` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_refused_unsolicited_blob` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_unrouted` | `src/mesh/node.rs` |
+| `mesh_budget_cut` | `src/mesh/path_events.rs` |
+| `mesh_budget_engaged` | `src/mesh/path_events.rs` |
+| `mesh_budget_lifted` | `src/mesh/path_events.rs` |
 | `mesh_bulk_agreed` | `src/mesh/node.rs` |
 | `mesh_bulk_declined` | `src/mesh/node.rs` |
 | `mesh_bulk_declined_shaped_only` | `src/mesh/node.rs` |
@@ -244,12 +255,19 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_bulk_not_offering` | `src/mesh/node.rs` |
 | `mesh_bulk_probe_failed` | `src/mesh/node.rs` |
 | `mesh_bulk_refused_shaped_only` | `src/mesh/node.rs` |
+| `mesh_bulk_repl` | `src/store_port/persist/live_call.rs` |
 | `mesh_bulk_repl_ended` | `src/mesh/node.rs` |
 | `mesh_bulk_repl_started` | `src/mesh/node.rs` |
 | `mesh_bulk_row_served` | `src/mesh/node.rs` |
 | `mesh_bulk_statement_key_pending` | `src/mesh/node.rs` |
 | `mesh_bulk_statement_unknown_version` | `src/mesh/node.rs` |
 | `mesh_call` | `src/mesh/frame.rs` |
+| `mesh_chunk_held` | `src/mesh/wire/blob.rs` |
+| `mesh_chunk_manifest_held` | `src/mesh/wire/blob.rs` |
+| `mesh_chunk_refused_not_the_chunk` | `src/mesh/wire/blob.rs` |
+| `mesh_chunk_refused_withdrawn` | `src/mesh/wire/blob.rs` |
+| `mesh_chunk_served` | `src/mesh/wire/blob.rs` |
+| `mesh_chunk_wait_manifest` | `src/mesh/wire/blob.rs` |
 | `mesh_code_dial_no_destination` | `src/mesh/wire/anchor.rs` |
 | `mesh_code_dial_route_contested` | `src/mesh/wire/anchor.rs` |
 | `mesh_code_dial_too_many` | `src/mesh/wire/anchor.rs` |
@@ -331,6 +349,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_media_congested` | `src/mesh/media.rs` |
 | `mesh_media_dial_failed` | `src/mesh/node.rs` |
 | `mesh_media_dial_started` | `src/mesh/node.rs` |
+| `mesh_media_dial_window_expired` | `src/mesh/node.rs` |
 | `mesh_media_duplicate_link` | `src/mesh/node.rs` |
 | `mesh_media_during_promotion` | `src/mesh/media.rs` |
 | `mesh_media_fallback_identity` | `src/mesh/node.rs` |
@@ -429,6 +448,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_pairing_no_listener` | `src/mesh/node.rs` |
 | `mesh_pairing_request_gone` | `src/mesh/node.rs` |
 | `mesh_pairing_unknown_link` | `src/mesh/wire/pairing.rs` |
+| `mesh_path_events_dropped` | `src/mesh/path_events.rs` |
 | `mesh_peer_apply_admitted` | `src/mesh/node.rs` |
 | `mesh_peer_apply_already_held` | `src/mesh/node.rs` |
 | `mesh_peer_apply_held` | `src/mesh/node.rs` |
@@ -480,6 +500,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_readvertise_ids_slice` | `src/mesh/replicate.rs` |
 | `mesh_readvertise_ids_young` | `src/mesh/replicate.rs` |
 | `mesh_readvertise_pass` | `src/mesh/replicate.rs` |
+| `mesh_rep` | `src/store_port/persist/live_call.rs` |
 | `mesh_request` | `src/mesh/frame.rs` |
 | `mesh_request_bad_proof` | `src/mesh/gauge.rs` |
 | `mesh_request_duplicate_id` | `src/mesh/request.rs` |
@@ -580,6 +601,31 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_wire_shape_enqueue_unshaped` | `src/mesh/wire/shaper.rs` |
 | `mesh_wire_shape_needs_unshaped_link` | `src/mesh/wire/shaper.rs` |
 | `mesh_wire_shape_never_shaped` | `src/mesh/wire/shaper.rs` |
+| `mls_call_group_id` | `src/rooms/mls/ids.rs` |
+| `mls_call_key_refused_not_standing` | `src/rooms/mls/group.rs` |
+| `mls_call_key_refused_removal_pending` | `src/rooms/mls/group.rs` |
+| `mls_commit_applied` | `src/rooms/mls/group.rs` |
+| `mls_commit_fork_table_full` | `src/rooms/mls/group.rs` |
+| `mls_commit_held` | `src/rooms/mls/group.rs` |
+| `mls_commit_no_tree_here` | `src/rooms/mls/group.rs` |
+| `mls_commit_sibling_recorded` | `src/rooms/mls/group.rs` |
+| `mls_external_commit_refused` | `src/rooms/mls/group.rs` |
+| `mls_fork_deciding_line_applied` | `src/rooms/mls/group.rs` |
+| `mls_group_id` | `src/rooms/mls/ids.rs` |
+| `mls_group_not_of_room` | `src/rooms/mls/group.rs` |
+| `mls_group_stranded` | `src/rooms/mls/group.rs` |
+| `mls_leaf_refused` | `src/rooms/mls/leaf.rs` |
+| `mls_leaf_vouch_absent` | `src/rooms/mls/leaf.rs` |
+| `mls_leaf_vouch_ended` | `src/rooms/mls/leaf.rs` |
+| `mls_leaf_vouch_not_by_member` | `src/rooms/mls/leaf.rs` |
+| `mls_leaf_vouch_other_leaf` | `src/rooms/mls/leaf.rs` |
+| `mls_leaf_vouch_other_room` | `src/rooms/mls/leaf.rs` |
+| `mls_leaf_vouch_presentation_invalid` | `src/rooms/mls/leaf.rs` |
+| `mls_node_keys` | `src/rooms/mls/tree_keys.rs` |
+| `mls_stale_leaf_readded` | `src/rooms/mls/group.rs` |
+| `mls_welcome_payload_invalid` | `src/rooms/mls/welcome_wrap.rs` |
+| `mls_welcome_seal_failed` | `src/rooms/mls/welcome_wrap.rs` |
+| `mls_welcome_unopened` | `src/rooms/mls/welcome_wrap.rs` |
 | `onion_anonymous_enabled` | `src/onion/tokens.rs` |
 | `onion_anonymous_no_direct` | `src/onion/tokens.rs` |
 | `onion_anonymous_no_media` | `src/onion/tokens.rs` |
@@ -643,4 +689,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-634 tokens.
+680 tokens.

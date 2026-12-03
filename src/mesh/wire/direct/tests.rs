@@ -10,6 +10,7 @@ use async_trait::async_trait;
 
 use super::*;
 use crate::mesh::link::{Destination, DirectFailure, LinkError};
+use crate::mesh::path_events::PathEventKind;
 use crate::store_port::mem::{IdRule, MemStore};
 use crate::store_port::{MayShow, PortError, WaitKind};
 
@@ -107,12 +108,16 @@ impl LinkLayer for Fake {
     }
 }
 
+/// A path event as the sink saw it: link, peer, what.
+type Seen = (LinkHandle, Option<PeerRef>, PathEventKind);
+
 struct Rig {
     wire: DirectWire,
     layer: Arc<Fake>,
     store: Arc<MemStore>,
     notices: mpsc::Receiver<DirectNotice>,
     counts: Arc<Mutex<Vec<&'static str>>>,
+    events: Arc<Mutex<Vec<Seen>>>,
     _shutdown: watch::Sender<bool>,
 }
 
@@ -154,6 +159,14 @@ fn rig(core: DirectConfig, path: PathKind) -> Rig {
         count,
         shutdown_rx,
     );
+    let events: Arc<Mutex<Vec<Seen>>> = Arc::new(Mutex::new(Vec::new()));
+    let esink = Arc::clone(&events);
+    let task = task.with_path_events(Arc::new(move |l, p, k| {
+        esink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((l, p, k));
+    }));
     tokio::spawn(task.run());
     Rig {
         wire,
@@ -161,6 +174,7 @@ fn rig(core: DirectConfig, path: PathKind) -> Rig {
         store,
         notices,
         counts,
+        events,
         _shutdown: shutdown_tx,
     }
 }
@@ -181,6 +195,18 @@ impl Rig {
             .iter()
             .filter(|t| **t == token)
             .count()
+    }
+
+    /// Every path event so far, oldest first.
+    fn events(&self) -> Vec<Seen> {
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn kinds(&self) -> Vec<PathEventKind> {
+        self.events().into_iter().map(|e| e.2).collect()
     }
 
     fn proposes(&self) -> usize {
@@ -351,6 +377,7 @@ async fn direct_up_tells_the_runtime_to_re_read_the_part_size_and_the_profile() 
         link: link(1),
         proposed: true,
         part_size: 1_321,
+        punch: PunchStats::default(),
     });
     pass(10).await;
     let n = r.notices();
@@ -378,6 +405,7 @@ async fn direct_down_reports_the_relayed_path_again() {
         link: link(1),
         proposed: true,
         part_size: 1_321,
+        punch: PunchStats::default(),
     });
     pass(10).await;
     r.notices();
@@ -404,6 +432,7 @@ async fn a_failed_proposal_is_retried_at_the_base_after_asking_the_store_again()
         link: link(1),
         failure: DirectFailure::Timeout,
         proposed: true,
+        punch: PunchStats::default(),
     });
     pass(44_000).await;
     assert_eq!(r.proposes(), 1, "not before the shortest backoff");
@@ -422,6 +451,7 @@ async fn a_lost_standing_retires_the_direct_link_and_withdraws_escalation_first(
         link: link(1),
         proposed: true,
         part_size: 1_321,
+        punch: PunchStats::default(),
     });
     pass(10).await;
     r.store.set_may_show(peer(1), MayShow::No);
@@ -480,6 +510,7 @@ async fn a_one_sided_punch_reported_by_the_stall_guard_is_retired_and_backs_off(
         link: link(1),
         proposed: true,
         part_size: 1_321,
+        punch: PunchStats::default(),
     });
     pass(10).await;
     r.wire.stalled(link(1));
@@ -553,4 +584,244 @@ async fn a_layer_that_cannot_carry_not_yet_gets_a_counted_reject_instead() {
     pass(4_300).await;
     assert_eq!(r.calls(), vec!["answer 1 reject"]);
     assert_eq!(r.count(NOT_YET_AS_REJECT), 1);
+}
+
+// ---- the host's path events (M-2)
+
+const PUNCH: PunchStats = PunchStats {
+    knocks: 14,
+    sprayed_ports: 6,
+    birthday_sockets: 2,
+};
+
+/// An upgrade this node proposed reports `DirectProposed` at the proposal and
+/// `DirectUp` at the move, naming the side that proposed, the time from the
+/// proposal, and what the punch sent; an upgrade it accepted names the other
+/// side. Both carry the link and the attributed peer.
+#[tokio::test(start_paused = true)]
+async fn direct_up_event_names_the_side_that_proposed_and_the_time_to_establish() {
+    let r = rig(DirectConfig::default(), FWD);
+    r.proposing(1).await;
+    pass(700).await;
+    r.wire.link_event(LinkEvent::DirectUp {
+        link: link(1),
+        proposed: true,
+        part_size: 1_321,
+        punch: PUNCH,
+    });
+    pass(10).await;
+    let ev = r.events();
+    assert!(ev.iter().all(|e| e.0 == link(1) && e.1 == Some(peer(1))));
+    let kinds = r.kinds();
+    assert_eq!(
+        kinds[0],
+        PathEventKind::DirectProposed {
+            proposed_by_us: true,
+            attempt: 1
+        }
+    );
+    let PathEventKind::DirectUp {
+        proposed_by_us,
+        took_ms,
+        knocks,
+        sprayed_ports,
+        birthday_sockets,
+    } = kinds[1].clone()
+    else {
+        panic!("DirectUp second: {kinds:?}")
+    };
+    assert!(proposed_by_us);
+    assert!(
+        (700..=720).contains(&took_ms),
+        "from the proposal, not from the attribution: {took_ms}"
+    );
+    assert_eq!((knocks, sprayed_ports, birthday_sockets), (14, 6, 2));
+    assert_eq!(
+        kinds[2],
+        PathEventKind::PathChanged {
+            from: FWD,
+            to: PathKind::Direct
+        }
+    );
+    // The accepting side: the peer proposed, this node said yes.
+    let r = rig(DirectConfig::default(), FWD);
+    r.store.set_may_show(peer(2), MayShow::Yes);
+    r.wire.attributed(link(2), peer(2), false, Some(DEST));
+    pass(10).await;
+    r.wire.link_event(requested(2));
+    pass(300).await;
+    r.wire.link_event(LinkEvent::DirectUp {
+        link: link(2),
+        proposed: false,
+        part_size: 1_321,
+        punch: PunchStats::default(),
+    });
+    pass(10).await;
+    let kinds = r.kinds();
+    assert_eq!(
+        kinds[0],
+        PathEventKind::DirectProposed {
+            proposed_by_us: false,
+            attempt: 1
+        }
+    );
+    assert!(matches!(
+        kinds[1],
+        PathEventKind::DirectUp {
+            proposed_by_us: false,
+            took_ms: 300..=320,
+            ..
+        }
+    ));
+}
+
+/// A failed upgrade keeps the peer's reject reason byte (`Rejected(0x12)` is
+/// not `Rejected(0x10)`), the attempt count, when the core will try again, and
+/// what the punch sent; a not-yet is a wait, not an attempt.
+#[tokio::test(start_paused = true)]
+async fn direct_failed_event_keeps_the_reject_reason_byte_and_the_next_retry() {
+    let r = rig(DirectConfig::default(), FWD);
+    r.proposing(1).await;
+    r.wire.link_event(LinkEvent::DirectFailed {
+        link: link(1),
+        failure: DirectFailure::Rejected(crate::mesh::link::REJECT_HOLDING),
+        proposed: true,
+        punch: PUNCH,
+    });
+    pass(10).await;
+    let PathEventKind::DirectFailed {
+        failure,
+        reject_reason,
+        proposed_by_us,
+        attempt,
+        retry_in_ms,
+        knocks,
+        sprayed_ports,
+        birthday_sockets,
+    } = r.kinds().pop().unwrap()
+    else {
+        panic!("a DirectFailed");
+    };
+    assert_eq!(failure, "direct_failed_rejected_holding");
+    assert_eq!(reject_reason, Some(0x12));
+    assert!(proposed_by_us);
+    assert_eq!(attempt, 1);
+    let retry = retry_in_ms.expect("a retry is scheduled");
+    assert!(
+        (44_000..=75_000).contains(&retry),
+        "the base, plus or minus a quarter: {retry}"
+    );
+    assert_eq!((knocks, sprayed_ports, birthday_sockets), (14, 6, 2));
+    assert_eq!(r.count("direct_failed_rejected_holding"), 1);
+    // A plain reject is `_other`; a not-yet is `_not_yet` and costs no attempt.
+    let r = rig(DirectConfig::default(), FWD);
+    r.proposing(1).await;
+    r.wire.link_event(LinkEvent::DirectFailed {
+        link: link(1),
+        failure: DirectFailure::Rejected(0x10),
+        proposed: true,
+        punch: PunchStats::default(),
+    });
+    pass(10).await;
+    let k = r.kinds().pop().unwrap();
+    assert!(matches!(
+        k,
+        PathEventKind::DirectFailed {
+            failure: "direct_failed_rejected_other",
+            reject_reason: Some(0x10),
+            attempt: 1,
+            ..
+        }
+    ));
+    let r = rig(DirectConfig::default(), FWD);
+    r.proposing(1).await;
+    r.wire.link_event(LinkEvent::DirectFailed {
+        link: link(1),
+        failure: DirectFailure::Rejected(crate::mesh::link::REJECT_NOT_YET),
+        proposed: true,
+        punch: PunchStats::default(),
+    });
+    pass(10).await;
+    assert!(matches!(
+        r.kinds().pop().unwrap(),
+        PathEventKind::DirectFailed {
+            failure: "direct_failed_rejected_not_yet",
+            reject_reason: Some(0x13),
+            attempt: 0,
+            ..
+        }
+    ));
+}
+
+/// A punched path that goes down reports how long it was up and the relayed
+/// path the link is back on; the path change is reported too.
+#[tokio::test(start_paused = true)]
+async fn direct_down_event_names_the_relayed_path_it_fell_back_to_and_how_long_it_was_up() {
+    let r = rig(DirectConfig::default(), FWD);
+    r.proposing(1).await;
+    r.wire.link_event(LinkEvent::DirectUp {
+        link: link(1),
+        proposed: true,
+        part_size: 1_321,
+        punch: PunchStats::default(),
+    });
+    pass(5_000).await;
+    r.wire.link_event(LinkEvent::DirectDown { link: link(1) });
+    pass(10).await;
+    let kinds = r.kinds();
+    let down = kinds
+        .iter()
+        .find_map(|k| match k {
+            PathEventKind::DirectDown {
+                up_for_ms,
+                back_on,
+                cause,
+            } => Some((*up_for_ms, *back_on, *cause)),
+            _ => None,
+        })
+        .expect("a DirectDown");
+    assert!((5_000..=5_020).contains(&down.0), "up for {}", down.0);
+    assert_eq!(down.1, FWD, "the relayed path it came from");
+    assert_eq!(down.2, "lost");
+    assert!(kinds.contains(&PathEventKind::PathChanged {
+        from: PathKind::Direct,
+        to: FWD
+    }));
+}
+
+/// The NAT probe's class, evidence, prediction and birthday flag reach the
+/// host; the event has no address or port to carry (its fields are exactly
+/// these four).
+#[tokio::test(start_paused = true)]
+async fn nat_probe_event_carries_the_class_and_evidence_and_never_an_address() {
+    let r = rig(DirectConfig::default(), FWD);
+    r.proposing(1).await;
+    r.wire.link_event(LinkEvent::DirectProbed {
+        link: link(1),
+        class: "endpoint_dependent",
+        evidence: "two_observer",
+        predicted: 3,
+        birthday: true,
+    });
+    pass(10).await;
+    let ev = r.events().pop().unwrap();
+    assert_eq!(ev.1, Some(peer(1)));
+    let PathEventKind::NatProbed {
+        class,
+        evidence,
+        predicted,
+        birthday,
+    } = ev.2.clone()
+    else {
+        panic!("NatProbed");
+    };
+    assert_eq!(
+        (class, evidence, predicted, birthday),
+        ("endpoint_dependent", "two_observer", 3, true)
+    );
+    let text = format!("{ev:?}");
+    assert!(
+        !text.contains("SocketAddr") && !text.contains("addr"),
+        "{text}"
+    );
 }

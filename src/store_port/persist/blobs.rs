@@ -85,6 +85,8 @@ pub const BLOB_NO_SIGNER: &str = "blob_receipt_no_signer";
 /// A receipt asked for a blob that is not the file row's digest.
 pub const BLOB_RECEIPT_NOT_THE_DIGEST: &str = "blob_receipt_not_the_digest";
 
+mod chunks;
+
 struct Assembly {
     declared: u64,
     total: u64,
@@ -101,6 +103,8 @@ struct Inner {
 #[derive(Default)]
 pub struct BlobState {
     inner: Mutex<Inner>,
+    /// The blob ids of chunked files planned here, with their rows.
+    chunks: chunks::ChunkIndex,
 }
 
 impl BlobState {
@@ -446,6 +450,9 @@ impl PersistStore {
         let Some(f) = self.file_row(row).await? else {
             return Ok(PlanStep::Waiting(WaitKind::MissingRow(*row)));
         };
+        if let FileAddress::Stream(sid) = &f.address {
+            return self.chunk_plan(row, &f, sid).await;
+        }
         plan_of(&f)
     }
 
@@ -456,6 +463,10 @@ impl PersistStore {
         limit: u32,
     ) -> Result<Vec<ChunkEntry>, PortError> {
         match self.file_row(row).await? {
+            Some(FileRow {
+                address: FileAddress::Stream(sid),
+                ..
+            }) => self.chunk_list(row, &sid, from_seq, limit).await,
             Some(f) => chunks_of(&f, from_seq, limit),
             None => Err(PortError::Unavailable(BLOB_NOT_HELD.to_owned())),
         }
@@ -465,8 +476,23 @@ impl PersistStore {
         if ids.len() > crate::store_port::MAX_HAS_BLOBS {
             return Err(PortError::Unavailable(BLOB_OVER_PORT_BOUND.to_owned()));
         }
-        let shas: Vec<[u8; 32]> = ids.iter().map(|i| i.0).collect();
-        with_backend!(self, b => eb::has(b, &shas).await.map_err(|e| plane_error(&e)))
+        let chunked = self.chunk_has(ids).await?;
+        let rest: Vec<[u8; 32]> = ids
+            .iter()
+            .zip(&chunked)
+            .filter(|(_, c)| c.is_none())
+            .map(|(i, _)| i.0)
+            .collect();
+        let mut inline = if rest.is_empty() {
+            Vec::new().into_iter()
+        } else {
+            with_backend!(self, b => eb::has(b, &rest).await.map_err(|e| plane_error(&e)))?
+                .into_iter()
+        };
+        Ok(chunked
+            .into_iter()
+            .map(|c| c.unwrap_or_else(|| inline.next().unwrap_or(false)))
+            .collect())
     }
 
     /// The store's placement answer for `peer`, the bytes checked after a yes.
@@ -492,10 +518,16 @@ impl PersistStore {
         row: &RowId,
         id: &BlobId,
     ) -> Result<MayServe, PortError> {
+        if let Some((_, sid)) = self.chunked_row(row).await? {
+            return self.chunk_serve(peer, row, &sid, id).await;
+        }
         self.serve_answer(peer, row, &id.0).await
     }
 
     pub(super) async fn get_blob_impl(&self, id: &BlobId) -> Result<Option<Arc<[u8]>>, PortError> {
+        if self.chunk_member(id).is_some() {
+            return Ok(self.chunk_bytes(id).await?.map(Arc::from));
+        }
         Ok(self.blob_bytes(&id.0).await?.map(Arc::from))
     }
 
@@ -506,6 +538,9 @@ impl PersistStore {
     ) -> Result<Vec<AdoptOutcome>, PortError> {
         if items.len() > crate::store_port::MAX_ADOPT_ITEMS {
             return Err(PortError::Unavailable(BLOB_OVER_PORT_BOUND.to_owned()));
+        }
+        if let Some((_, sid)) = self.chunked_row(row).await? {
+            return self.chunk_adopt(row, &sid, items).await;
         }
         let mut out = Vec::with_capacity(items.len());
         for it in items {
@@ -531,8 +566,11 @@ impl PersistStore {
         let Some(f) = self.file_row(row).await? else {
             return Ok(ReadAnswer::Waiting(WaitKind::MissingRow(*row)));
         };
-        let FileAddress::Digest(sha) = f.address else {
-            return Err(PortError::Unavailable(BLOB_CHUNKED.to_owned()));
+        let sha = match &f.address {
+            FileAddress::Digest(d) => *d,
+            FileAddress::Stream(sid) => {
+                return self.chunk_read(row, &f, sid, viewer, offset, len).await;
+            }
         };
         if f.sealed {
             return Ok(sealed_answer());
@@ -616,6 +654,9 @@ impl PersistStore {
         link: &BlobLink,
         bytes_held: bool,
     ) -> Result<BlobVerdict, PortError> {
+        if self.chunk_member(id).is_some() {
+            return self.chunk_gate(peer, id, link, Some(bytes_held)).await;
+        }
         let me = self.own_key().await?;
         let peer_key = peer.0.to_string();
         let dir = self.dir();
@@ -638,6 +679,9 @@ impl PersistStore {
         id: &BlobId,
         link: &BlobLink,
     ) -> Result<BlobVerdict, PortError> {
+        if self.chunk_member(id).is_some() {
+            return self.chunk_gate(from, id, link, None).await;
+        }
         let me = self.own_key().await?;
         let from_key = from.0.to_string();
         let dir = self.dir();
@@ -662,6 +706,9 @@ impl PersistStore {
         let Some(f) = self.file_row(row).await? else {
             return Err(PortError::Unavailable(BLOB_NOT_HELD.to_owned()));
         };
+        if matches!(f.address, FileAddress::Stream(_)) {
+            return self.chunk_receipt(row, &f, id, state).await;
+        }
         match &f.address {
             FileAddress::Digest(d) if d == &id.0 => {}
             _ => {
@@ -711,7 +758,12 @@ impl PersistStore {
     }
 
     pub(super) async fn cut_blob_if_withdrawn_impl(&self, row: &RowId) -> Result<bool, PortError> {
-        with_backend!(self, b => eb::cut_if_withdrawn(b, &EngineRowId(row.0))
+        if self.chunked_row(row).await?.is_some() {
+            return self.chunk_cut(row).await;
+        }
+        // This node's own key: the signer of a file keeps their own bytes.
+        let me = self.own_key().await?;
+        with_backend!(self, b => eb::cut_if_withdrawn(b, &EngineRowId(row.0), &me)
             .await
             .map_err(|e| plane_error(&e)))
     }
