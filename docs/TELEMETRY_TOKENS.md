@@ -135,6 +135,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_no_randomness` | `src/call/core.rs` |
 | `call_not_a_member` | `src/call/core.rs` |
 | `call_offer` | `src/call/wire.rs` |
+| `call_own_media_withheld` | `src/call/core.rs` |
 | `call_publisher_unnamed` | `src/call/recv.rs` |
 | `call_refuse` | `src/call/wire.rs` |
 | `call_refused` | `src/mesh/wire/call.rs` |
@@ -643,4 +644,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-634 tokens.
+635 tokens.
