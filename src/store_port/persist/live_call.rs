@@ -122,14 +122,18 @@ async fn persist_adapter_two_nodes_in_one_room_read_each_other_as_members() {
     let (a, b) = (real_node(0xe1).await, real_node(0xe2).await);
     let ma = Mesh::start(super::live_tests::mesh_config(
         &a,
-        net.node(a.dest),
+        super::live_tests::layer_of(&net, &a),
         vec![b.dest],
     ))
     .await
     .unwrap();
-    let mb = Mesh::start(super::live_tests::mesh_config(&b, net.node(b.dest), vec![]))
-        .await
-        .unwrap();
+    let mb = Mesh::start(super::live_tests::mesh_config(
+        &b,
+        super::live_tests::layer_of(&net, &b),
+        vec![],
+    ))
+    .await
+    .unwrap();
     until("the key records crossed", 30, || async {
         ma.knows_peer(&PeerRef::new(&b.key)) && mb.knows_peer(&PeerRef::new(&a.key))
     })
@@ -249,13 +253,7 @@ async fn offering_pair(
     let mut meshes = Vec::new();
     for (i, n) in [&a, &b].into_iter().enumerate() {
         let layer: Arc<dyn LinkLayer> = Arc::new(OneHop {
-            inner: net.node_with_keys(
-                n.dest,
-                crate::mesh::link::PeerKeys {
-                    reticulum_x25519: n.seed,
-                    reticulum_ed25519: [n.seed[0].wrapping_add(1); 32],
-                },
-            ),
+            inner: super::live_tests::layer_of(&net, n),
         });
         let mut cfg =
             super::live_tests::mesh_config(n, layer, if i == 0 { vec![b.dest] } else { vec![] });
@@ -700,14 +698,7 @@ async fn persist_adapter_an_offering_pair_calls_over_a_media_link_beside_shaping
     let mut meshes = Vec::new();
     for (i, n) in [&a, &b].into_iter().enumerate() {
         let layer: Arc<dyn LinkLayer> = Arc::new(OneHop {
-            // The keys the node's route row states, so a keyed dial reaches it.
-            inner: net.node_with_keys(
-                n.dest,
-                crate::mesh::link::PeerKeys {
-                    reticulum_x25519: n.seed,
-                    reticulum_ed25519: [n.seed[0].wrapping_add(1); 32],
-                },
-            ),
+            inner: super::live_tests::layer_of(&net, n),
         });
         let mut cfg =
             super::live_tests::mesh_config(n, layer, if i == 0 { vec![b.dest] } else { vec![] });
@@ -959,13 +950,7 @@ async fn shaped_pair_unsettled(
     let mut meshes = Vec::new();
     for (i, n) in [&a, &b].into_iter().enumerate() {
         let layer: Arc<dyn crate::mesh::link::LinkLayer> = Arc::new(RecordingHop {
-            inner: net.node_with_keys(
-                n.dest,
-                crate::mesh::link::PeerKeys {
-                    reticulum_x25519: n.seed,
-                    reticulum_ed25519: [n.seed[0].wrapping_add(1); 32],
-                },
-            ),
+            inner: super::live_tests::layer_of(&net, n),
             sends: sends[i].clone(),
             dials_made: dials_made[i].clone(),
             hold: if held_at == Some(i) {
@@ -1390,9 +1375,13 @@ async fn code_world() -> (
         reticulum_x25519: [0xe6; 32],
         reticulum_ed25519: [0xe7; 32],
     };
-    let ma = Mesh::start(super::live_tests::mesh_config(&a, net.node(a.dest), vec![]))
-        .await
-        .unwrap();
+    let ma = Mesh::start(super::live_tests::mesh_config(
+        &a,
+        super::live_tests::layer_of(&net, &a),
+        vec![],
+    ))
+    .await
+    .unwrap();
     let mb = Mesh::start(super::live_tests::mesh_config(
         &b,
         net.node_with_keys(b.dest, keys),

@@ -1183,6 +1183,22 @@ async fn real_node_on(
     }
 }
 
+/// `n`'s layer on `net`, with the transport keys its own route row states
+/// (`real_node_on`: x25519 = the seed, ed25519 = the seed byte plus one), so a
+/// dial made on the route row's keys reaches it. `MemNet::node` gives default
+/// keys that no route-keyed dial matches: such a node is reached once, by
+/// destination alone, and never again once the dialler holds its route (every
+/// redial is `link_identity_mismatch`).
+pub(super) fn layer_of(net: &MemNet, n: &RealNode) -> Arc<crate::mesh::link::mem::MemLink> {
+    net.node_with_keys(
+        n.dest,
+        crate::mesh::link::PeerKeys {
+            reticulum_x25519: n.seed,
+            reticulum_ed25519: [n.seed[0].wrapping_add(1); 32],
+        },
+    )
+}
+
 pub(super) fn mesh_config(
     n: &RealNode,
     layer: Arc<dyn crate::mesh::link::LinkLayer>,
@@ -1249,7 +1265,7 @@ pub(super) fn mesh_config(
 async fn node_one_node_starts_on_the_persist_adapter() {
     let net = MemNet::new(1);
     let n = real_node(0xc0).await;
-    let layer = net.node(n.dest);
+    let layer = layer_of(&net, &n);
     let m = Mesh::start(mesh_config(&n, layer, vec![]))
         .await
         .unwrap_or_else(|e| panic!("start refused: {} / {e}", e.token()));
@@ -1283,14 +1299,14 @@ async fn two_nodes_exchange(seeds: (u8, u8), net_seed: u64, a_dials_b: bool, b_d
     let (a, b) = (real_node(seeds.0).await, real_node(seeds.1).await);
     let ma = Mesh::start(mesh_config(
         &a,
-        net.node(a.dest),
+        layer_of(&net, &a),
         if a_dials_b { vec![b.dest] } else { vec![] },
     ))
     .await
     .unwrap_or_else(|e| panic!("a start refused: {}", e.token()));
     let mb = Mesh::start(mesh_config(
         &b,
-        net.node(b.dest),
+        layer_of(&net, &b),
         if b_dials_a { vec![a.dest] } else { vec![] },
     ))
     .await
@@ -1447,6 +1463,67 @@ async fn node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_
     two_nodes_exchange((0xc3, 0xc4), 3, true, true).await;
 }
 
+/// A link lost between two real nodes is dialled again and keys again. The
+/// redial is made on the keys of the peer's route row, which the dialler
+/// holds after the first hello, so the fixture's layer must carry those keys
+/// ([`layer_of`]). With `MemNet::node`'s default keys every redial is
+/// `link_identity_mismatch` and the pair never links again; a first link lost
+/// to load (a handshake timeout) then failed the two-node witnesses above for
+/// good.
+#[tokio::test]
+async fn node_a_lost_link_between_two_real_nodes_is_dialled_again_on_the_route_row_keys() {
+    let net = MemNet::new(7);
+    let (a, b) = (real_node(0xc7).await, real_node(0xc8).await);
+    let ma = Mesh::start(mesh_config(&a, layer_of(&net, &a), vec![b.dest]))
+        .await
+        .unwrap_or_else(|e| panic!("a start refused: {}", e.token()));
+    let mb = Mesh::start(mesh_config(&b, layer_of(&net, &b), vec![]))
+        .await
+        .unwrap_or_else(|e| panic!("b start refused: {}", e.token()));
+    let total = |m: &crate::mesh::node::MeshHandle, k: &str| {
+        m.metrics_totals().get(k).copied().unwrap_or(0)
+    };
+    let linked = || {
+        ma.knows_peer(&PeerRef::new(&b.key))
+            && mb.knows_peer(&PeerRef::new(&a.key))
+            && net.link_ends(a.dest) == 1
+            && net.link_ends(b.dest) == 1
+            && ma.open_links() == 1
+            && mb.open_links() == 1
+    };
+    let mut up = false;
+    for _ in 0..600 {
+        if linked() {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(up, "the first link keys at both ends");
+    let dials = total(&ma, "mesh_node_dial_started");
+    // The link is lost (both ends get Closed); a prefers b and dials again,
+    // now holding b's route row.
+    net.set_drop_link(a.dest, b.dest);
+    let mut again = false;
+    for _ in 0..600 {
+        if total(&ma, "mesh_node_dial_started") > dials && linked() {
+            again = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (ta, tb) = (ma.metrics_totals(), mb.metrics_totals());
+    assert!(
+        again,
+        "a dials again and the link keys again: A {ta:?} B {tb:?}"
+    );
+    for t in [&ta, &tb] {
+        assert_eq!(t.get("link_identity_mismatch"), None, "{t:?}");
+    }
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
 /// Every statement of `served` is held by `at`, byte for byte, read through
 /// the adapter: a row by `get`, and a bundle statement (a signed object, which
 /// `get` does not return: it has no row id) by `has` and by the bytes `at`'s
@@ -1521,10 +1598,10 @@ async fn node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_me
         "B holds no genesis at open"
     );
     let b = real_node_on(b_live, b_signer, 0xc6, "node").await;
-    let ma = Mesh::start(mesh_config(&a, net.node(a.dest), vec![]))
+    let ma = Mesh::start(mesh_config(&a, layer_of(&net, &a), vec![]))
         .await
         .unwrap_or_else(|e| panic!("a start refused: {}", e.token()));
-    let mb = Mesh::start(mesh_config(&b, net.node(b.dest), vec![a.dest]))
+    let mb = Mesh::start(mesh_config(&b, layer_of(&net, &b), vec![a.dest]))
         .await
         .unwrap_or_else(|e| panic!("b (no genesis) start refused: {}", e.token()));
     let mut keyed = false;
