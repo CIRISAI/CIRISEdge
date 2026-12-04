@@ -76,6 +76,7 @@ refused, not held.
 | R7 | **Vouch suite.** A vouch counts for a leaf only where its `suite` equals the suite the group's roster head states. A call group's suite is the room head's suite, read at the call's head. A vouch whose leaf key width does not match its suite is refused. | commit, key_package, welcome | `leaf_vouch_presentation_invalid` (width); `mls_vouch_suite_mismatch` |
 | R8 | **Joiner seated.** A Welcome counts only where its joiner is seated at the head its cited Commit names. | welcome | `mls_welcome_joiner_not_seated` |
 | R9 | **Disjoint keys.** A leaf's signature key is a separate key the device's MLS library generates and holds. A leaf key equal to its vouch's signer key is refused: a leaf key is never a device key, a roster key or a room key, and a statement's key is never a leaf key (CC M8). | commit, key_package, welcome | `mls_leaf_key_is_statement_key` |
+| R10 | **KeyPackage suite.** An `mls:key_package` row states `suite` (77 or 61517) always (CC M9; admission refuses a row without it). The suite inside the KeyPackage's `message` equals the row's `suite`, and the vouch for its leaf states the same suite. A Commit spends only a KeyPackage whose `suite` equals the Commit's `mls.suite`, so a reader that reads no MLS byte counts a spend the same way a member does. | key_package, commit | `mls_row_suite_mismatch`, `mls_vouch_suite_mismatch`; `mls_key_package_suite_mismatch` (a Commit spending one of another suite) |
 | R6 | **Nothing outside a row.** No MLS handshake message, proposal or Welcome is applied unless it is the `message` of a row. A standalone or external proposal that arrives outside a Commit's row is refused. Edge sends no MLS application messages: chat is statements, and live media is section 5. | all | `mls_message_outside_row` |
 
 The token names are those of the implementing commit; `docs/TELEMETRY_TOKENS.md` is the list of
@@ -251,7 +252,7 @@ fail safe when it meets the new suite, and must not be able to hold a room back.
 
 | # | Requirement on the roll's release | Why |
 |---|---|---|
-| A1 | R1 to R6 (section 3). | Until the move, they are what puts the leaf under the composite. |
+| A1 | R1 to R10 (section 3). | Until the move, they are what puts the leaf under the composite. |
 | A2 | The suite is read from the row, never assumed. A KeyPackage, vouch or Welcome under a suite the node does not run is refused with `mls_suite_not_run`, and the refusal changes no state of any group the node holds. | An old node that meets a new-suite row loses nothing and learns it must update. |
 | A3 | When the room's counted roster head states a group or suite other than the one a node holds, the node reports it to the host (`mls_room_moved_suite`) and keeps its old group read-only: it opens what it holds and sends nothing. The trigger is the roster head, never a Welcome: a Welcome under a suite the node cannot run is unverifiable to it and falls under A2. | The member sees why the room went quiet and can still open the record. A Welcome as trigger would let anyone who can place a row the node cannot check silence the room for old nodes. |
 | A4 | Two dates. The **target** for the move is 15 days after the roll. The **stop**, `S`, is 30 days after the roll, and is fixed in the roll's own release: edge takes it from Verify's `classical_leaf_stop_ms(roll_ms)` and passes it to Verify's leaf door, never from a constant of its own. From the roll's release a node issues no 0x004D vouch whose `valid_until` is after `S`, and Verify's door refuses one (`leaf_vouch_suite_retired`). | The stop must be in the roll's release, or a node that never updates keeps issuing vouches past it. Thirty days leaves the move's release 15 days of slip before any room is affected. **If the move's release is later than that, 0x004D rooms go read-only at `S` until it ships.** |
@@ -310,7 +311,7 @@ half way is visible and can be resumed by any member.
 1. **Ready.** The mover reads which members hold a KeyPackage under the new suite and a vouch for
    its leaf. A node on the new release places both for every room it is in, beside its 0x004D ones.
 2. **Create.** The mover creates the successor group under the new suite with every ready member,
-   and places the Commit and one Welcome per member, as rows. R1 to R6 apply to them unchanged.
+   and places the Commit and one Welcome per member, as rows. The rules of section 3 apply to them unchanged.
 3. **Name the successor.** The mover places the room's next roster head, `H2`, stating the next
    `gen` and the new suite (A6). A head may not state a group that an earlier head stated.
 4. **Refuse the old.** For any reader that holds `H2`, an old-group Commit that is not in `H2`'s
@@ -386,6 +387,7 @@ This section is updated by the commit that lands each item.
 | R1 in a private room | Unverified until persist's room-key witness for `party_at` passes. |
 | A2 and A3 (a suite the node does not run) | Not started. A3 waits on A6. |
 | A4 (no 0x004D vouch past the stop, from the roll's release) | Not started. Verify is building the stop function and the door refusal. |
+| R10 (the KeyPackage row states its suite) | Ruled (CC M9). Not started. Persist and the Kernel add the member to the row; edge adds the door check and the spend check. |
 | A6 (the roster head states group and suite), R7, R8 | Ruled (CC M4). Not started. Group ids move from the `/2` labels to `/3` with a generation. |
 | A7 (`wrap_algorithm` read and refused) | Not started. |
 | A5 (the reads R1 needs) | Persist is adding both on 62.0.5. Edge builds the door against the seam and wires the pin when persist sends its head. |
