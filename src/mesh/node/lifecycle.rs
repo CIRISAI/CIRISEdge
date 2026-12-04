@@ -66,6 +66,7 @@ use super::{DialEvent, MeshHandle, Scope, Shared};
 use crate::load_ladder::{
     EdgeLoadSignals, LadderConfig, LoadPressure, ServiceTier, SharedLadder, TierChange, TimeFn,
 };
+use crate::mesh::awake::AwakeClock;
 use crate::mesh::driver::Clock;
 use crate::mesh::path_events::PathEventKind;
 use crate::mesh::pressure::{
@@ -78,6 +79,9 @@ use crate::transport::lifecycle::{settle, Lifecycle, SuspendReport};
 pub(super) struct LifeState {
     /// The send gate and the task counts.
     pub gate: Arc<Lifecycle>,
+    /// The node's clock: frozen from the end of a suspend to the start of the
+    /// next resume.
+    pub awake: Arc<AwakeClock>,
     /// `true` from the start of a suspend to the end of the next resume.
     pub quiet: watch::Sender<bool>,
     /// Bumped by `resume`: every running session takes one kick.
@@ -100,10 +104,12 @@ pub(super) struct LifeState {
 }
 
 impl LifeState {
-    pub(super) fn new(gate: Arc<Lifecycle>, clock: Arc<dyn Clock>) -> Self {
+    pub(super) fn new(gate: Arc<Lifecycle>, awake: Arc<AwakeClock>) -> Self {
+        let clock = Arc::clone(&awake);
         let time = TimeFn(Arc::new(move || clock.now_ms()));
         Self {
             gate,
+            awake,
             quiet: watch::Sender::new(false),
             kick: watch::Sender::new(0),
             ladder: SharedLadder::with_time(LadderConfig::default(), time),
@@ -260,6 +266,8 @@ impl MeshHandle {
         sh.layer.suspend_transport().await;
         let settled = settled || idle();
         let quiescent = drained && settled;
+        // 5. Nothing runs: time stops counting until the resume.
+        sh.life.awake.freeze();
         sh.rec.count(
             if quiescent {
                 TOKEN_SUSPEND_QUIESCENT
@@ -282,6 +290,8 @@ impl MeshHandle {
         let _op = gate.lock_op().await;
         sh.rec.count(TOKEN_RESUMED, Scope::Node);
         if gate.is_suspended() {
+            // The sleep is not time: no deadline stamped before it counts it.
+            sh.life.awake.thaw();
             sh.layer.resume_transport().await;
             gate.open_gate();
             sh.life.dial_parked.store(false, Ordering::Release);

@@ -7,6 +7,7 @@
 pub mod accord;
 pub mod admit;
 pub mod anchor;
+pub mod awake;
 pub mod budget;
 pub mod bulk;
 pub mod dialer;
