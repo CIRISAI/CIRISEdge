@@ -51,6 +51,15 @@ tie.
 
 ## 3. The door rules (normative, gate the roll)
 
+**The group a room runs (CC M4).** A room's `group:roster` version carries
+`mls = { gen: uint, suite: uint }`. The roll states `gen` 0 and `suite` 77 (0x004D). Group ids are
+derived from the generation, for every generation:
+
+- chat group: `["CEG-mls-group/3", room, gen]`
+- call group: `["CEG-mls-call-group/3", room, call, gen]`
+
+A successor group is the next `gen`. The labels replace the `/2` forms, which carried no generation.
+
 A message that fails any rule is refused before it changes group state. Each refusal has its own
 telemetry token. Every rule fails closed: when the fact a rule needs is not available, the message is
 refused, not held.
@@ -62,6 +71,8 @@ refused, not held.
 | R3 | **Tree source.** The member tree a node checks is derived from the row's own `message` (a Welcome's ratchet tree, a Commit's path). No path accepts a tree supplied beside the row. | commit, welcome | `mls_tree_not_from_row` |
 | R4 | **Every leaf.** The vouch check runs on every LeafNode a Commit carries: the committer's new leaf and each leaf it adds or updates. A leaf is refused when its vouch is absent, ended, for another room, for another leaf key, or under a key that is not the member's. A lapsed leaf's signature is accepted on exactly an Update that replaces it. | commit | `mls_leaf_unvouched` |
 | R5 | **Welcome.** The Welcome's row signer is the committer of the Commit the row cites under `cites`; that Commit stands; and the joiner refuses a GroupInfo whose signer leaf is not that committer's vouched leaf. The row is placed at `self` with the joiner named, so only the joiner and the committer's own nodes hold it; a Welcome offered to any other node is refused before the door. A refused Welcome leaves no group held. | welcome | `mls_welcome_not_by_committer` |
+| R7 | **Vouch suite.** A vouch counts for a leaf only where its `suite` equals the suite the group's roster head states. A call group's suite is the room head's suite, read at the call's head. A vouch whose leaf key width does not match its suite is refused. | commit, key_package, welcome | `leaf_vouch_presentation_invalid` (width); `mls_vouch_suite_mismatch` |
+| R8 | **Joiner seated.** A Welcome counts only where its joiner is seated at the head its cited Commit names. | welcome | `mls_welcome_joiner_not_seated` |
 | R6 | **Nothing outside a row.** No MLS handshake message, proposal or Welcome is applied unless it is the `message` of a row. A standalone or external proposal that arrives outside a Commit's row is refused. Edge sends no MLS application messages: chat is statements, and live media is section 5. | all | `mls_message_outside_row` |
 
 The token names are those of the implementing commit; `docs/TELEMETRY_TOKENS.md` is the list of
@@ -83,7 +94,7 @@ vouch for the leaf key in the row's past, each `Live`, `Lapsed` (ended by its te
 
 - R1 passes when, for any one `Live` vouch of the sender's leaf key, the party of the row's signer
   at the row and the party of the vouch's signer at the vouch are the same `Person`.
-- `Unresolved` on either side is a refusal. The vouch check does not stand in for it.
+- `Unresolved` on either side is a refusal, the identical key included. The vouch check does not stand in for it.
 - A `Lapsed` vouch passes R1 only for an Update that replaces that leaf (R4).
 - A row not yet held makes the message wait: it is not applied and not refused.
 - No vouch, or only `NotLive` ones, is a refusal.
@@ -232,9 +243,9 @@ fail safe when it meets the new suite, and must not be able to hold a room back.
 | A1 | R1 to R6 (section 3). | Until the move, they are what puts the leaf under the composite. |
 | A2 | The suite is read from the row, never assumed. A KeyPackage, vouch or Welcome under a suite the node does not run is refused with `mls_suite_not_run`, and the refusal changes no state of any group the node holds. | An old node that meets a new-suite row loses nothing and learns it must update. |
 | A3 | When the room's counted roster head states a group or suite other than the one a node holds, the node reports it to the host (`mls_room_moved_suite`) and keeps its old group read-only: it opens what it holds and sends nothing. The trigger is the roster head, never a Welcome: a Welcome under a suite the node cannot run is unverifiable to it and falls under A2. | The member sees why the room went quiet and can still open the record. A Welcome as trigger would let anyone who can place a row the node cannot check silence the room for old nodes. |
-| A4 | The stop is a date, `S`, 15 days after the roll is tagged, and the roll's own release knows it. From the roll's release a node issues no 0x004D vouch whose `valid_until` is after `S`, and refuses one at the leaf's door. | A vouch may run 30 days (CC 5.1), which outlives a 15-day stop. If the roll's release issued full-term vouches, 0x004D leaves would stay in force past `S`. **Consequence: `S` is fixed in the roll's release. If the move's release is late, 0x004D rooms go read-only at `S` until it ships.** |
+| A4 | The stop is a date, `S`, 15 days after the roll is tagged. It is a constant of the release, passed to Verify's door as `classical_stop_ms`. From the roll's release a node issues no 0x004D vouch whose `valid_until` is after `S`, and Verify's door refuses one (`leaf_vouch_suite_retired`). | A vouch may run 30 days (CC 5.1), which outlives a 15-day stop. If the roll's release issued full-term vouches, 0x004D leaves would stay in force past `S`. **Consequence: `S` is fixed in the roll's release. If the move's release is late, 0x004D rooms go read-only at `S` until it ships.** |
 | A5 | The two reads R1 needs exist at the pinned persist: the party a signer speaks for at a row (`Engine::party_at`), and the live vouches for a room and leaf key read at a row (`Engine::mls_leaf_vouches`). Neither is public at 62.0.4; persist adds both on 62.0.5, with no schema change. The roll takes 62.0.5. | R1 cannot be built without them. |
-| A6 | The room's roster head states the room's group and suite. A Commit stands only where its group and suite equal what its `refs.head` states; a head that states no group carries no standing Commit. **A wire addition before the roll, confirmed by the project owner.** | It is what decides "no second flag day". If heads at the roll state neither, every room must re-head when the move ships. |
+| A6 | The room's roster head states the room's group and suite: `mls = { gen, suite }`, with `gen` 0 and `suite` 77 at the roll, and group ids derived from `gen` (section 3). A Commit stands only where its group and suite equal what its `refs.head` states; a head that states no group carries no standing Commit. **A wire addition before the roll, confirmed by the project owner.** | It is what decides "no second flag day". If heads at the roll state neither, every room must re-head when the move ships. |
 | A7 | Edge reads a key grant's `wrap_algorithm` on every install path. It refuses the classical version 1 string (X25519 only) and refuses a value it does not know. | Without it a classical-only wrap is still readable, and section 9 claim 2 does not hold. |
 
 ## 8. The move to a composite leaf (script; draft until CC signs off)
@@ -268,8 +279,8 @@ half way is visible and can be resumed by any member.
    its leaf. A node on the new release places both for every room it is in, beside its 0x004D ones.
 2. **Create.** The mover creates the successor group under the new suite with every ready member,
    and places the Commit and one Welcome per member, as rows. R1 to R6 apply to them unchanged.
-3. **Name the successor.** The mover places the room's next roster head, `H2`, stating the new group
-   and suite (A6). A head may not state a group that an earlier head stated.
+3. **Name the successor.** The mover places the room's next roster head, `H2`, stating the next
+   `gen` and the new suite (A6). A head may not state a group that an earlier head stated.
 4. **Refuse the old.** For any reader that holds `H2`, an old-group Commit that is not in `H2`'s
    causal past does not stand. This is a standing rule read at each reader, not a refusal at the
    store: the store admits and keeps such a Commit whenever it arrives. A node that applied one
@@ -342,7 +353,7 @@ This section is updated by the commit that lands each item.
 | R1 in a private room | Unverified until persist's room-key witness for `party_at` passes. |
 | A2 and A3 (a suite the node does not run) | Not started. A3 waits on A6. |
 | A4 (no 0x004D vouch past the stop, from the roll's release) | Not started. |
-| A6 (the roster head states group and suite) | Confirmed. Waits on CC's text for the two members, then persist and edge. |
+| A6 (the roster head states group and suite), R7, R8 | Ruled (CC M4). Not started. Group ids move from the `/2` labels to `/3` with a generation. |
 | A7 (`wrap_algorithm` read and refused) | Not started. |
 | A5 (the reads R1 needs) | Persist is adding both on 62.0.5. Edge builds the door against the seam and wires the pin when persist sends its head. |
 | Section 8, steps P1 to P7 | Not started. Draft until CC signs off. |
