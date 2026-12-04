@@ -391,7 +391,8 @@ This section is updated by the commit that lands each item.
 | A6 (the roster head states group and suite), R7, R8 | Ruled (CC M4). Not started. Group ids move from the `/2` labels to `/3` with a generation. |
 | A7 (`wrap_algorithm` read and refused) | Not started. |
 | A5 (the reads R1 needs) | Persist is adding both on 62.0.5. Edge builds the door against the seam and wires the pin when persist sends its head. |
-| Section 8, steps P1 to P7 | Not started. Draft until CC signs off. |
+| Section 8, step P4 (the second suite in the MLS library) | Runs in the openmls fork, in local commits not yet pushed or tagged. The RFC 10073 Appendix E vector verifies through the provider with the empty context; a three-member group runs create, add, remove and rejoin; the cross-suite refusals fire at the sender. **Limit:** the fork's own test suite does not build (a dependency conflict in its workspace that predates this work), so the evidence that the first suite is unchanged is the harness's own first-suite group test, not the library's tests. Still owed for claim 3's date: the 130-member sizes and the second suite's, the same lifecycle with composite-signed vouches and the door rules on, and the commits pushed. |
+| Section 8, the other steps | Not started. Draft until CC signs off. |
 | Whether persist or the Kernel also compares a row's signer with the MLS sender | Answered by persist: neither does, for any of the three rows. The binding lives only in edge's door. |
 | The Kernel's signer table gives `mls:welcome` the cell `self`, though a Welcome's subject is the joiner and its signer the committer | Not called by persist today. Raised with CC, since a literal reading would refuse every Welcome. |
 | Whether anything in 47 reads a chunk before a head covers it, and whether a kept stream exists | Established: nothing does, and none exists for call media (section 5). |
