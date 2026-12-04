@@ -378,24 +378,26 @@ fn settled(a: &Member, b: &Member, net: &MemNet) -> bool {
 
 /// What each end reads of [`settled`] (for a failure's message).
 fn settle_state(a: &Member, b: &Member, net: &MemNet) -> String {
-    let mut why = String::new();
-    for (m, other) in [(a, b), (b, a)] {
-        let started = m
-            .mesh
-            .metrics_totals()
-            .get("mesh_node_dial_started")
-            .copied()
-            .unwrap_or(0);
-        why.push_str(&format!(
-            "{}: knows the other {}, link ends {}, dials started {started} run {}, replicates on one link {}; ",
-            m.s.me,
-            m.mesh.knows_peer(&other.s.me),
-            net.link_ends(m.s.dest),
-            net.dials_done(m.s.dest) - m.dial_base,
-            m.mesh.replicates_on_its_one_link(),
-        ));
-    }
-    why
+    [(a, b), (b, a)]
+        .iter()
+        .map(|(m, other)| {
+            let started = m
+                .mesh
+                .metrics_totals()
+                .get("mesh_node_dial_started")
+                .copied()
+                .unwrap_or(0);
+            format!(
+                "{}: knows the other {}, link ends {}, dials started {started} run {}, replicates on one link {}",
+                m.s.me,
+                m.mesh.knows_peer(&other.s.me),
+                net.link_ends(m.s.dest),
+                net.dials_done(m.s.dest) - m.dial_base,
+                m.mesh.replicates_on_its_one_link(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn settled_now(a: &Member, b: &Member, net: &MemNet) -> bool {
