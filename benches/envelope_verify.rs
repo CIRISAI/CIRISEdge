@@ -13,6 +13,8 @@
 //!   Same caveat as v44: the first iteration admits fresh, later iterations
 //!   replay the same pool (`AlreadyHeld`, the cheap path). It bounds hot-path
 //!   throughput; the fresh cost is the `single` group.
+//! - `envelope_verify_replay/{size}`: 47 only. A held statement offered
+//!   again, every timed call asserted `AlreadyHeld`.
 //!
 //! The producer builds and signs each statement OUTSIDE the timer
 //! (`iter_custom`); only `apply` is timed. Every fresh statement is applied
@@ -107,5 +109,63 @@ fn bench_verify_bulk(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_verify_single, bench_verify_bulk);
+/// The replay path alone: a statement already held, offered again. Every
+/// timed call must answer `AlreadyHeld`; the first admission of the pool is
+/// paid outside the timer. The `bulk` group mixes its first pass (fresh) with
+/// its later ones (replay); this one does not.
+fn bench_verify_replay(c: &mut Criterion) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let mut rig = rt.block_on(Rig::new());
+    const N: usize = 200;
+
+    let mut group = c.benchmark_group("envelope_verify_replay");
+    group
+        .sample_size(10)
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(8));
+    for size in [256usize, 16 * 1024] {
+        let pool = rt.block_on(async {
+            let pool = rig.fresh_batch(N, size).await;
+            for (st, _sid, row) in &pool {
+                let out = rig.admit(st, *row).await;
+                assert!(
+                    matches!(out, PutOutcome::Admitted),
+                    "the pool is admitted once before the timer: {out:?}"
+                );
+            }
+            pool
+        });
+        group.throughput(Throughput::Bytes(size as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(size), &size, |b, _| {
+            b.iter_custom(|iters| {
+                let n = usize::try_from(iters).expect("iters");
+                rt.block_on(async {
+                    let start = Instant::now();
+                    for i in 0..n {
+                        let (st, _sid, row) = &pool[i % N];
+                        let out = rig.admit(st, *row).await;
+                        black_box(&out);
+                        assert!(
+                            matches!(out, PutOutcome::AlreadyHeld),
+                            "a held statement offered again is already held: {out:?}"
+                        );
+                    }
+                    start.elapsed()
+                })
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_verify_single,
+    bench_verify_replay,
+    bench_verify_bulk
+);
 criterion_main!(benches);
