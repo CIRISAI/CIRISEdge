@@ -741,6 +741,10 @@ struct Shared {
     pairing_rx: Mutex<Option<mpsc::Receiver<PairingEvent>>>,
     recent_dials: Mutex<HashMap<[u8; 16], tokio::time::Instant>>,
     crossing_settle: Duration,
+    /// The links an identity replication session runs on now, each with
+    /// how many (a fold can start the survivor's before the folded link's
+    /// has ended, so a link is counted, not just named).
+    repl_links: Mutex<HashMap<LinkHandle, u32>>,
     links_out: mpsc::Sender<LinkOut>,
     links_rx: Mutex<Option<mpsc::Receiver<LinkOut>>>,
     dial_tx: mpsc::UnboundedSender<DialEvent>,
@@ -1106,6 +1110,7 @@ impl Mesh {
             pairing_rx: Mutex::new(Some(pairing_rx)),
             recent_dials: Mutex::new(HashMap::new()),
             crossing_settle: Duration::from_millis(session.crossing_settle_ms),
+            repl_links: Mutex::new(HashMap::new()),
             links_out,
             links_rx: Mutex::new(Some(links_rx)),
             dial_tx,
@@ -3983,6 +3988,13 @@ fn spawn_session(
         },
         Scope::Peer(peer.clone()),
     );
+    if !bulk {
+        *sh.repl_links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(link)
+            .or_insert(0) += 1;
+    }
     let sh2 = Arc::clone(sh);
     // The identity session takes the ids a person fetch offers its peer. It
     // is known as running from here, before its task first runs.
@@ -4073,6 +4085,17 @@ fn spawn_session(
         } else {
             sh2.rec.count(TOKEN_REPL_ENDED, Scope::Peer(peer.clone()));
             sh2.lock().sessions.insert(peer, session);
+            // Off the link last: a reader that sees it gone sees it counted.
+            let mut on = sh2
+                .repl_links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(n) = on.get_mut(&link) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    on.remove(&link);
+                }
+            }
         }
     });
 }
@@ -5637,6 +5660,21 @@ impl MeshHandle {
     #[must_use]
     pub(crate) fn open_links(&self) -> usize {
         self.sh.lock().links.len()
+    }
+
+    /// This node has one keyed link and exactly one identity replication
+    /// session, running on that link: after a fold, the folded link's
+    /// session has ended and the survivor's has started.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn replicates_on_its_one_link(&self) -> bool {
+        let links: Vec<LinkHandle> = self.sh.lock().links.keys().copied().collect();
+        let on = self
+            .sh
+            .repl_links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        links.len() == 1 && on.len() == 1 && links.first().and_then(|l| on.get(l)) == Some(&1)
     }
 
     /// How many links carry only shaped cells now.
