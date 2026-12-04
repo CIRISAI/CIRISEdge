@@ -245,14 +245,15 @@ fail safe when it meets the new suite, and must not be able to hold a room back.
 | A1 | R1 to R6 (section 3). | Until the move, they are what puts the leaf under the composite. |
 | A2 | The suite is read from the row, never assumed. A KeyPackage, vouch or Welcome under a suite the node does not run is refused with `mls_suite_not_run`, and the refusal changes no state of any group the node holds. | An old node that meets a new-suite row loses nothing and learns it must update. |
 | A3 | When the room's counted roster head states a group or suite other than the one a node holds, the node reports it to the host (`mls_room_moved_suite`) and keeps its old group read-only: it opens what it holds and sends nothing. The trigger is the roster head, never a Welcome: a Welcome under a suite the node cannot run is unverifiable to it and falls under A2. | The member sees why the room went quiet and can still open the record. A Welcome as trigger would let anyone who can place a row the node cannot check silence the room for old nodes. |
-| A4 | The stop is a date, `S`, 15 days after the roll is tagged. It is a constant of the release, passed to Verify's door as `classical_stop_ms`. From the roll's release a node issues no 0x004D vouch whose `valid_until` is after `S`, and Verify's door refuses one (`leaf_vouch_suite_retired`). | A vouch may run 30 days (CC 5.1), which outlives a 15-day stop. If the roll's release issued full-term vouches, 0x004D leaves would stay in force past `S`. **Consequence: `S` is fixed in the roll's release. If the move's release is late, 0x004D rooms go read-only at `S` until it ships.** |
+| A4 | Two dates. The **target** for the move is 15 days after the roll. The **stop**, `S`, is 30 days after the roll, and is fixed in the roll's own release: edge takes it from Verify's `classical_leaf_stop_ms(roll_ms)` and passes it to Verify's leaf door, never from a constant of its own. From the roll's release a node issues no 0x004D vouch whose `valid_until` is after `S`, and Verify's door refuses one (`leaf_vouch_suite_retired`). | The stop must be in the roll's release, or a node that never updates keeps issuing vouches past it. Thirty days leaves the move's release 15 days of slip before any room is affected. **If the move's release is later than that, 0x004D rooms go read-only at `S` until it ships.** |
 | A5 | The two reads R1 needs exist at the pinned persist: the party a signer speaks for at a row (`Engine::party_at`), and the live vouches for a room and leaf key read at a row (`Engine::mls_leaf_vouches`). Neither is public at 62.0.4; persist adds both on 62.0.5, with no schema change. The roll takes 62.0.5. | R1 cannot be built without them. |
 | A6 | The room's roster head states the room's group and suite: `mls = { gen, suite }`, with `gen` 0 and `suite` 77 at the roll, and group ids derived from `gen` (section 3). A Commit stands only where its group and suite equal what its `refs.head` states; a head that states no group carries no standing Commit. **A wire addition before the roll, confirmed by the project owner.** | It is what decides "no second flag day". If heads at the roll state neither, every room must re-head when the move ships. |
 | A7 | Edge reads a key grant's `wrap_algorithm` on every install path. It refuses the classical version 1 string (X25519 only) and refuses a value it does not know. | Without it a classical-only wrap is still readable, and section 9 claim 2 does not hold. |
 
 ## 8. The move to a composite leaf (script; draft until CC signs off)
 
-`T` is the day the roll is tagged. The move is complete by the stop, `S = T + 15 days`. Each step has one owner
+`T` is the day the roll is tagged. The move's target is `T + 15 days`; every exit check below is
+due by then. The stop is `S = T + 30 days` (A4). Each step has one owner
 and one exit check; a step is done when its check passes, not when its code merges.
 
 ### 8.0 The second suite (CC M6)
@@ -267,8 +268,9 @@ No public number exists for this composite in the MLS or TLS registries (checked
 both are private to this network. The roster member `suite` takes 77 or 61517 and no other value.
 The first suite is refused once the second is in a roster version's past.
 
-Not established: whether Verify's composite is byte for byte the published standard's
-(RFC 10073, id-MLDSA65-Ed25519-SHA512; the sizes match). Verify is asked.
+Verify's composite is byte for byte the published standard's (RFC 10073,
+id-MLDSA65-Ed25519-SHA512: the same prefix, label, ordering and pre-hash), and Verify replays the
+RFC's known answer. P4's known-answer tests use the RFC's.
 
 ### 8.1 Before any room moves
 
@@ -342,8 +344,9 @@ zero under 0x004D.
    per-link seal and in content keys. This holds once A7 is built: edge refuses the classical key
    grant wrap and any wrap it does not know. One gap is recorded and not closed by this document: the
    private-room body seal carries no version or algorithm member.
-3. **Within 15 days after the roll**, every room's leaf is composite, by the script of section 8.
-   No 0x004D vouch runs past the stop (A4), which makes the stop hard.
+3. **The target is 15 days after the roll**: every room's leaf is composite, by the script of
+   section 8. The stop is 30 days after the roll: no 0x004D vouch runs past it (A4), which makes the
+   stop hard.
 4. **After the move**, what remains classical-only is the call media trailer, the backlog stamp and the transport
    library's announce and link proof, each on the terms of item 1. Any recording of call media, or
    any statement built from chunks, needs a composite-signed head first.
@@ -369,7 +372,7 @@ This section is updated by the commit that lands each item.
 | R1 to R6 in the door, with refusing tests | In progress on the MLS runtime branch. Each rule is first reported as already held or added. |
 | R1 in a private room | Unverified until persist's room-key witness for `party_at` passes. |
 | A2 and A3 (a suite the node does not run) | Not started. A3 waits on A6. |
-| A4 (no 0x004D vouch past the stop, from the roll's release) | Not started. |
+| A4 (no 0x004D vouch past the stop, from the roll's release) | Not started. Verify is building the stop function and the door refusal. |
 | A6 (the roster head states group and suite), R7, R8 | Ruled (CC M4). Not started. Group ids move from the `/2` labels to `/3` with a generation. |
 | A7 (`wrap_algorithm` read and refused) | Not started. |
 | A5 (the reads R1 needs) | Persist is adding both on 62.0.5. Edge builds the door against the seam and wires the pin when persist sends its head. |
