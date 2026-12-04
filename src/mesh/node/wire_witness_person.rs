@@ -268,7 +268,9 @@ struct World {
 
 /// A and B attributed to each other; B serves PERSON_ROWS.
 async fn world() -> World {
-    world_with(None).await
+    // A frozen clock: no want timer, retry or window moves unless a test moves
+    // it, so every count is exact under any host load.
+    world_with(Some(Arc::new(ManualClock::with_wall(0, WALL)))).await
 }
 
 async fn world_with(clock: Option<Arc<dyn Clock>>) -> World {
