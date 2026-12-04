@@ -58,7 +58,9 @@ derived from the generation, for every generation:
 - chat group: `["CEG-mls-group/3", room, gen]`
 - call group: `["CEG-mls-call-group/3", room, call, gen]`
 
-A successor group is the next `gen`. The labels replace the `/2` forms, which carried no generation.
+A successor group is the next `gen`. It is created fresh: it is not linked to the earlier group by
+an MLS ReInit or a resumption secret, and the room's roster version is what binds the two (CC M6.4).
+The labels replace the `/2` forms, which carried no generation.
 
 A message that fails any rule is refused before it changes group state. Each refusal has its own
 telemetry token. Every rule fails closed: when the fact a rule needs is not available, the message is
@@ -253,12 +255,27 @@ fail safe when it meets the new suite, and must not be able to hold a room back.
 `T` is the day the roll is tagged. The move is complete by the stop, `S = T + 15 days`. Each step has one owner
 and one exit check; a step is done when its check passes, not when its code merges.
 
+### 8.0 The second suite (CC M6)
+
+| | First suite | Second suite |
+|---|---|---|
+| MLS ciphersuite | 0x004D (77) | **0xF04D (61517)**, in RFC 9420's private-use range |
+| Leaf signature scheme | Ed25519, 0x0807 | **0xFE4D**, in the TLS SignatureScheme private-use range: the composite of CC 2.6.1.7, ML-DSA-65 with Ed25519, public key 1,984 bytes, signature 3,373 bytes |
+| KEM, AEAD, hash | X-Wing, ChaCha20-Poly1305, SHA-256 | the same |
+
+No public number exists for this composite in the MLS or TLS registries (checked 2026-12-04), so
+both are private to this network. The roster member `suite` takes 77 or 61517 and no other value.
+The first suite is refused once the second is in a roster version's past.
+
+Not established: whether Verify's composite is byte for byte the published standard's
+(RFC 10073, id-MLDSA65-Ed25519-SHA512; the sizes match). Verify is asked.
+
 ### 8.1 Before any room moves
 
 | Step | Owner | What | Exit check |
 |---|---|---|---|
 | P0 | edge | Send CC what it needs for P1: the suite and scheme numbers that upstream and the drafts already have; whether the MLS library can join from a tree delivered apart from the Welcome; and the measured size of a KeyPackage, an add-one Commit and a Welcome at 8, 32 and 130 leaves. | CC has all three. |
-| P1 | CC | Assign the new suite number and the composite leaf signature scheme number. State the successor head and the downgrade rule (Kernel's model), the refusal of 8.3, and the tree by digest: one blob per Commit, named in the Commit row's `evidence_refs` with the room as audience, so the row's composite signature binds it and every joiner reaches it through the Commit its Welcome cites; a leaf bound is the fallback. R3 then reads "from the row's `message`, or from the blob the row names by digest". | The numbers and the texts are in a tagged CC. |
+| P1 | CC | Assign the new suite number and the composite leaf signature scheme number (done, section 8.0). State the successor head and the downgrade rule (Kernel's model), the refusal of 8.3, and the tree by digest: one blob per Commit, named in the Commit row's `evidence_refs` with the room as audience, so the row's composite signature binds it and every joiner reaches it through the Commit its Welcome cites; a leaf bound is the fallback. R3 then reads "from the row's `message`, or from the blob the row names by digest". | The numbers and the texts are in a tagged CC. |
 | P2 | Kernel | Model the successor statement and the downgrade rule. Correct the `mls:welcome` signer cell. | The model's refusing cases are in the Kernel's tests at a tag. |
 | P3 | Verify | The leaf vouch carries a leaf key of the suite's width (32 bytes under 0x004D, 1,984 under the new suite) and the vouch's suite is one of the suites in force. | A vouch under each suite verifies; a vouch whose key width does not match its suite is refused. |
 | P4 | edge (MLS library fork) | The new suite and scheme in the traits crate; composite key generation, sign and verify in the provider, over Verify's composite; a composite signer in edge. | Known-answer tests for the scheme; a group of three is created, added to, removed from and rejoined under the new suite. |
