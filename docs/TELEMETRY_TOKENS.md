@@ -144,6 +144,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_refused` | `src/mesh/wire/call.rs` |
 | `call_refused_peer_shaped_only` | `src/mesh/node.rs` |
 | `call_refused_shaped_only` | `src/mesh/node.rs` |
+| `call_refused_suspended` | `src/mesh/wire/call.rs` |
 | `call_released_no_call` | `src/mesh/wire/call.rs` |
 | `call_reorder_overflow` | `src/call/recv.rs` |
 | `call_reorder_streams_full` | `src/call/recv.rs` |
@@ -155,6 +156,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_seal_failed` | `src/call/api.rs` |
 | `call_shed` | `src/call/wire.rs` |
 | `call_stamp` | `src/call/wire.rs` |
+| `call_start_dropped_suspended` | `src/mesh/wire/call.rs` |
 | `call_start_failed` | `src/mesh/wire/call.rs` |
 | `call_start_waiting` | `src/mesh/wire/call.rs` |
 | `call_started` | `src/mesh/wire/call.rs` |
@@ -384,6 +386,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_node_announce_abandoned` | `src/mesh/node.rs` |
 | `mesh_node_announce_failed` | `src/mesh/node.rs` |
 | `mesh_node_answer_too_large` | `src/mesh/node.rs` |
+| `mesh_node_call_ended_suspended` | `src/mesh/pressure.rs` |
 | `mesh_node_consumer_exists` | `src/mesh/node.rs` |
 | `mesh_node_consumer_full` | `src/mesh/node.rs` |
 | `mesh_node_dial_abandoned` | `src/mesh/pressure.rs` |
@@ -716,4 +719,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-707 tokens.
+710 tokens.

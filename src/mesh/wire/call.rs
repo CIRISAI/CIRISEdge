@@ -162,6 +162,12 @@ pub mod token {
     pub const RELEASED_NO_CALL: &str = "call_released_no_call";
     /// A call start waited for the store.
     pub const START_WAITING: &str = "call_start_waiting";
+    /// A call start while the node is suspended: refused, it owns no timer and
+    /// no link.
+    pub const REFUSED_SUSPENDED: &str = "call_refused_suspended";
+    /// A start still waiting for the store when the node went to sleep: it is
+    /// dropped, not started an hour later.
+    pub const START_DROPPED_SUSPENDED: &str = "call_start_dropped_suspended";
     /// A call started after waiting.
     pub const STARTED: &str = "call_started";
     /// An event for the host was dropped because its queue was full.
@@ -864,6 +870,10 @@ impl CallWire {
             self.shared.refuse(why);
             return Err(CallWireError::Refused(why));
         }
+        if *lock(&self.shared.quiet).borrow() {
+            self.shared.refuse(token::REFUSED_SUSPENDED);
+            return Err(CallWireError::Refused(token::REFUSED_SUSPENDED));
+        }
         {
             let g = lock(&self.shared.state);
             if g.active.is_some() || g.pending.is_some() {
@@ -1024,12 +1034,40 @@ impl CallWire {
     /// # Errors
     /// [`CallWireError::NoCall`].
     pub fn end_call(&self) -> Result<(), CallWireError> {
+        self.end_with(false).map(|_| ())
+    }
+
+    /// The node is going to sleep: a suspended node owns no timer and no link,
+    /// so a call cannot go on. Every own stream ends on a signed `Backgrounded`
+    /// word (the far end hears `TrackEnded { leave }`, not a lost attendee five
+    /// seconds on), the driver stops, the host hears `Ended` with the cause
+    /// `call_end_backgrounded`, and a start still waiting for the store is
+    /// dropped. After the resume no call is running: the host joins again. The
+    /// returned task finishes when the end has been sent and `Ended` raised;
+    /// `None` when there was no call.
+    pub fn end_call_backgrounded(&self) -> Option<JoinHandle<()>> {
+        self.end_with(true).ok().flatten()
+    }
+
+    fn end_with(&self, backgrounded: bool) -> Result<Option<JoinHandle<()>>, CallWireError> {
         let active = lock(&self.shared.state).active.take();
-        lock(&self.shared.state).pending = None;
-        let Some(active) = active else {
-            return Err(CallWireError::NoCall);
+        let had_pending = lock(&self.shared.state).pending.take().is_some();
+        if had_pending && backgrounded {
+            self.shared.bump(token::START_DROPPED_SUSPENDED);
+        }
+        let Some(mut active) = active else {
+            return if backgrounded {
+                Ok(None)
+            } else {
+                Err(CallWireError::NoCall)
+            };
         };
-        let _ = active.call.end();
+        if backgrounded {
+            active.left = Some("call_end_backgrounded");
+            let _ = active.call.end_backgrounded();
+        } else {
+            let _ = active.call.end();
+        }
         // The signed end of each own stream (with its final sequence) is sent
         // by the call's driver AFTER `end`, over the links. The links, their
         // control senders and the media links are released only when the driver
@@ -1041,7 +1079,7 @@ impl CallWire {
         let cause = active.left.unwrap_or("call_end_host");
         let (room, call_id) = (active.room.clone(), call.call_id());
         let mut tasks = active.tasks.into_iter();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let driver = tasks.next();
             let pump = tasks.next();
             let finished = match driver {
@@ -1085,7 +1123,7 @@ impl CallWire {
             wire.release_after_end();
             drop(tasks);
         });
-        Ok(())
+        Ok(Some(task))
     }
 
     /// What a call that never ran came to.

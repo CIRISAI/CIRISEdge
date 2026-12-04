@@ -1407,7 +1407,9 @@ impl CallGauges for CountingGauges {
 
 /// A suspended node owns no timers: while the node is quiet the running call's
 /// gauge feed reads nothing, in an hour of virtual time; when the node wakes it
-/// reads again at its own period.
+/// reads again at its own period. (The node ends a running call when it
+/// suspends; this is the wire's own guard that its feed has no timer on a quiet
+/// node whatever else runs.)
 #[tokio::test(start_paused = true)]
 async fn the_gauge_feed_has_no_timer_while_the_node_is_suspended() {
     let mut w = World::new(&["alice", "bob"], &[]).await;
@@ -1416,13 +1418,22 @@ async fn the_gauge_feed_has_no_timer_while_the_node_is_suspended() {
         reads: std::sync::atomic::AtomicU64::new(0),
     });
     let reads = || g.reads.load(std::sync::atomic::Ordering::SeqCst);
-    let quiet = tokio::sync::watch::Sender::new(true);
+    let quiet = tokio::sync::watch::Sender::new(false);
     w.nodes[0].wire.set_quiet(quiet.subscribe());
     w.nodes[0].wire.set_gauges(g.clone());
     w.join_all().await;
+    tokio::time::sleep(GAUGE_EVERY * 4).await;
+    assert!(reads() >= 3, "awake, the feed reads each period");
+    quiet.send_replace(true);
+    tokio::time::sleep(GAUGE_EVERY).await;
+    let parked = reads();
     tokio::time::sleep(Duration::from_hours(1)).await;
-    assert_eq!(reads(), 0, "the feed read while the node was suspended");
+    assert_eq!(
+        reads(),
+        parked,
+        "the feed read while the node was suspended"
+    );
     quiet.send_replace(false);
     tokio::time::sleep(GAUGE_EVERY * 4 + Duration::from_millis(10)).await;
-    assert_eq!(reads(), 4, "one read each period once the node is awake");
+    assert_eq!(reads(), parked + 4, "one read each period once awake");
 }

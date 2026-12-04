@@ -65,6 +65,8 @@ pub const TOKEN_BULK_DIAL_HELD: &str = "mesh_load_bulk_dial_held";
 /// Count: a new blob pull was answered `Paused` (tier 2).
 pub const TOKEN_BLOB_PULL_PAUSED: &str = "mesh_load_blob_pull_paused";
 
+/// Count: `suspend` ended a running call (a signed `Backgrounded` end).
+pub const TOKEN_CALL_ENDED_SUSPENDED: &str = "mesh_node_call_ended_suspended";
 /// Count: `suspend` was called.
 pub const TOKEN_SUSPENDED: &str = "mesh_node_suspended";
 /// Count: `suspend` reached quiescence before its deadline.
