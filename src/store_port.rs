@@ -1733,4 +1733,53 @@ pub trait StorePort: Send + Sync + 'static {
             "mls_key_package_servable not provided".to_owned(),
         ))
     }
+
+    /// The KeyPackage rows of `member` placed at `room` that no standing Commit
+    /// spends, in the store's order (J11). A wait is [`mls::MlsRead::Waits`].
+    ///
+    /// Waits on: persist `Engine::mls_unspent_key_packages` (62.1); until then
+    /// the adapter reads the member's rows of the family and asks
+    /// `mls_key_package_spent` of each. The default answers `Unavailable` (a wait).
+    async fn mls_unspent_key_packages(
+        &self,
+        room: &str,
+        member: &str,
+        trees: mls::MlsTrees<'_>,
+    ) -> Result<mls::MlsRead<Vec<mls::KeyPackageRow>>, PortError> {
+        let _ = (room, member, trees);
+        Err(PortError::Unavailable(
+            "mls_unspent_key_packages not provided".to_owned(),
+        ))
+    }
+
+    /// The Welcome rows held for `joiner`, from `cursor` (J11).
+    ///
+    /// Waits on: persist `Engine::mls_welcomes_for` (62.1); until then the
+    /// adapter reads the rows of the family whose `sub` is the joiner. The default answers `Unavailable` (a wait).
+    async fn mls_welcomes_for(
+        &self,
+        joiner: &str,
+        cursor: Option<&mls::MlsCursor>,
+    ) -> Result<mls::MlsPage<mls::WelcomeRow>, PortError> {
+        let _ = (joiner, cursor);
+        Err(PortError::Unavailable(
+            "mls_welcomes_for not provided".to_owned(),
+        ))
+    }
+
+    /// The Commit rows of one group of `room`, from `cursor` (J11).
+    ///
+    /// Waits on: persist `Engine::mls_commits_after` (62.1); until then the
+    /// adapter scans the held rows of the family placed at the room. The default answers `Unavailable` (a wait).
+    async fn mls_commits_after(
+        &self,
+        room: &str,
+        group: mls::MlsGroupSel,
+        cursor: Option<&mls::MlsCursor>,
+    ) -> Result<mls::MlsPage<mls::CommitRow>, PortError> {
+        let _ = (room, group, cursor);
+        Err(PortError::Unavailable(
+            "mls_commits_after not provided".to_owned(),
+        ))
+    }
 }

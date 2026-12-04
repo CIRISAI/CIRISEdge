@@ -283,3 +283,78 @@ pub enum MlsRead<T> {
     /// The store waits on this row: hold it and ask again. Never "no".
     Waits(RowId),
 }
+
+// ---- The runtime's reads (J11): rows as the store holds them -------------
+//
+// Persist 62.1 brings three indexed reads (`mls_unspent_key_packages`,
+// `mls_welcomes_for`, `mls_commits_after`). Until then the adapter answers them
+// by a scan of the held rows and a per-package `mls_key_package_spent` read
+// (see `store_port/persist/mls.rs`); the verbs' shapes are the ones the runtime
+// keeps when the indexed reads land.
+
+/// A KeyPackage row as the store holds it: the fields the runtime reads to
+/// put a member's package into an Add.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyPackageRow {
+    /// The row.
+    pub row: RowId,
+    /// The member the row is of (its `sub`).
+    pub member: String,
+    /// The KeyPackage message (`MlsMessage` framing, as edge minted it).
+    pub message: Vec<u8>,
+    /// A public room's Welcome key ([`WELCOME_KEY_LEN`] bytes), none in a
+    /// private room.
+    pub kem_xwing_pubkey: Option<Vec<u8>>,
+}
+
+/// A Commit row as the store holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitRow {
+    /// The row.
+    pub row: RowId,
+    /// The committing member (the row's `sub`).
+    pub committer: String,
+    /// The MLS Commit message.
+    pub message: Vec<u8>,
+    /// The MLS group id the row states (`group`); `None` reads as the chat
+    /// group's.
+    pub group: Option<[u8; 32]>,
+    /// The roster head it realises (`refs.head`).
+    pub head: Option<RowId>,
+    /// The Commit it extends (`refs.prev`); `None` on a group's first.
+    pub prev: Option<RowId>,
+    /// The other branches it names (`refs.further_prev`).
+    pub further_prev: Vec<RowId>,
+    /// The KeyPackage rows it spends (`refs.also.cites`).
+    pub spends: Vec<RowId>,
+}
+
+/// A Welcome row as the store holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WelcomeRow {
+    /// The row.
+    pub row: RowId,
+    /// The committer that wrote it.
+    pub committer: String,
+    /// The one joiner (`sub`).
+    pub joiner: String,
+    /// The Commit it follows (`refs.also.cites`, exactly one).
+    pub commit: RowId,
+    /// The sealed Welcome, `CDE([enc, ct])`.
+    pub message: Vec<u8>,
+}
+
+/// Where a paged read stopped: opaque to the caller, handed back as is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MlsCursor(pub Vec<u8>);
+
+/// One page of a paged read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MlsPage<T> {
+    /// The items of this page.
+    pub items: Vec<T>,
+    /// Where the next page starts; `None` when nothing further is held now.
+    /// A caller keeps the last cursor it got and asks from it again when the
+    /// store changes.
+    pub next: Option<MlsCursor>,
+}

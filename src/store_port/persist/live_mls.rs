@@ -19,9 +19,10 @@ use super::live_tests::{founded_room, now_ms, Live};
 use super::*;
 use crate::rooms::mls::rows::{LocalMlsSigner, MlsRowError, MlsRows};
 use crate::store_port::mls::{
-    CommitDraft, CommitHeadAnswer, KeyPackageDraft, LeafVouchDraft, MlsDraft, MlsGroupSel, MlsPen,
-    MlsRead, MlsRoomKind, MlsRoomRef, MlsState, MlsTrees, MlsVoice, MlsVouchPlacement,
-    WelcomeDraft, MLS_KEY_PACKAGE_NOT_SERVABLE, MLS_SIGNER_IS_NODE_KEY, MLS_VOUCH_OUT_OF_BOUNDS,
+    CommitDraft, CommitHeadAnswer, CommitRow, KeyPackageDraft, LeafVouchDraft, MlsDraft,
+    MlsGroupSel, MlsPage, MlsPen, MlsRead, MlsRoomKind, MlsRoomRef, MlsState, MlsTrees, MlsVoice,
+    MlsVouchPlacement, WelcomeDraft, MLS_KEY_PACKAGE_NOT_SERVABLE, MLS_SIGNER_IS_NODE_KEY,
+    MLS_VOUCH_OUT_OF_BOUNDS,
 };
 
 struct Fx {
@@ -835,6 +836,58 @@ async fn persist_adapter_a_call_groups_first_commit_does_not_fork_the_chat_head(
             .unwrap(),
         MlsRead::Answer([c1, cc].into()),
         "key_package_spent_by spans every group of the room"
+    );
+}
+
+/// Would catch: the interim reads (until persist 62.1) listing a group's
+/// Commits under the room's own id instead of the chat group's MLS id, or
+/// mixing a call group's Commits into the chat group's; or a spent package
+/// listed as unspent over the trees that make its Commit stand.
+#[tokio::test]
+async fn persist_adapter_the_interim_reads_list_by_group_and_by_spend() {
+    let w = world(0x71).await;
+    let chat = mls_commits(&w.chat(), 1).await;
+    let call = mls_commits(&w.call(), 1).await;
+    let kp = w.key_package(&w.sc, b"kp-of-c").await;
+    let other = w.key_package(&w.sc, b"kp-of-c-2").await;
+    let c1 = w
+        .commit(&w.sa, &w.chat(), &chat[0], None, vec![], vec![kp])
+        .await;
+    let cc = w
+        .commit(&w.sa, &w.call(), &call[0], None, vec![], vec![])
+        .await;
+    let store = &w.p.store;
+    let rows = |p: MlsPage<CommitRow>| p.items.iter().map(|c| c.row).collect::<Vec<_>>();
+    let listed = store
+        .mls_commits_after(&w.text, MlsGroupSel::Chat, None)
+        .await
+        .unwrap();
+    assert_eq!(rows(listed.clone()), vec![c1], "the chat group's Commits");
+    assert_eq!(listed.items[0].spends, vec![kp]);
+    assert_eq!(listed.items[0].prev, None);
+    assert_eq!(
+        rows(
+            store
+                .mls_commits_after(
+                    &w.text,
+                    MlsGroupSel::from(w.call().persist_selector().unwrap()),
+                    None
+                )
+                .await
+                .unwrap()
+        ),
+        vec![cc],
+        "the call group's Commits"
+    );
+    let st = state(&[(c1, vec![])], &[]);
+    let member = w.c.key.clone();
+    let unspent = |t| store.mls_unspent_key_packages(&w.text, &member, t);
+    let MlsRead::Answer(stated) = unspent(MlsTrees::Stated(&st)).await.unwrap() else {
+        panic!("an answer")
+    };
+    assert_eq!(
+        stated.iter().map(|k| k.row).collect::<Vec<_>>(),
+        vec![other]
     );
 }
 

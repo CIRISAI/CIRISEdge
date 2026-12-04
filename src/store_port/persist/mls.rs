@@ -18,9 +18,9 @@ use ciris_persist::federation::edition2::produce::signer_identity;
 
 use super::{EngineRowId, PersistStore, PortError, RowId};
 use crate::store_port::mls::{
-    CommitDraft, CommitHeadAnswer, KeyPackageDraft, LeafVouchDraft, MlsBlindDraft, MlsDelta,
-    MlsDraft, MlsGroupSel, MlsPen, MlsRead, MlsRoomKind, MlsRoomRef, MlsTrees, MlsVoice,
-    MlsVouchPlacement, WelcomeDraft,
+    CommitDraft, CommitHeadAnswer, CommitRow, KeyPackageDraft, KeyPackageRow, LeafVouchDraft,
+    MlsBlindDraft, MlsCursor, MlsDelta, MlsDraft, MlsGroupSel, MlsPage, MlsPen, MlsRead,
+    MlsRoomKind, MlsRoomRef, MlsTrees, MlsVoice, MlsVouchPlacement, WelcomeDraft, WelcomeRow,
 };
 use crate::store_port::room_group_id;
 
@@ -287,6 +287,190 @@ impl PersistStore {
                 .mls_key_package_servable(&EngineRowId(package.0), trees_of(trees, owned.as_ref()))
                 .await,
         )
+    }
+}
+
+// ---- The runtime's reads, by scan until persist 62.1 (J11) ---------------
+//
+// Persist 62.1 brings `mls_unspent_key_packages`, `mls_welcomes_for` and
+// `mls_commits_after` as indexed reads. Until then these read the held rows of
+// the family (`edition2_statements_about` by `sub`, or a scan for a room's
+// Commits, as persist's own `ask::mls` gathers them) and ask
+// `mls_key_package_spent` per package. A cursor is not kept: every page is the
+// whole held set with `next: None`, and the runtime is idempotent over a row it
+// has seen (an applied Commit is `AlreadyApplied`, a sibling recorded once).
+
+use ciris_persist::ask::rows::{self as prow, Loaded};
+use ciris_persist::present::mls::{derive as mls_derive, P_COMMIT, P_KEY_PACKAGE, P_WELCOME};
+use ciris_persist::present::PRow;
+use ciris_verify_core::cde::Value;
+use ciris_verify_core::namespace_match::family_id;
+
+fn text_of(row: &PRow, key: &str) -> Option<String> {
+    row.payload
+        .as_ref()
+        .and_then(|p| p.get_text(key))
+        .and_then(Value::as_text)
+        .map(str::to_owned)
+}
+
+fn bytes_of(row: &PRow, key: &str) -> Option<Vec<u8>> {
+    row.payload
+        .as_ref()
+        .and_then(|p| p.get_text(key))
+        .and_then(Value::as_bytes)
+        .map(<[u8]>::to_vec)
+}
+
+/// The room a row is placed at (`community_id` or `family_id`).
+fn room_text_of(row: &PRow) -> Option<String> {
+    text_of(row, "community_id").or_else(|| text_of(row, "family_id"))
+}
+
+fn named(row: &PRow, role: &str) -> Vec<RowId> {
+    row.refs
+        .iter()
+        .filter(|n| n.role == role)
+        .map(|n| RowId(n.row.0))
+        .collect()
+}
+
+/// A row that is not a withdrawal or a recant of its family.
+fn is_assertion(row: &PRow) -> bool {
+    row.row_type != "withdraws" && row.row_type != "recants"
+}
+
+impl PersistStore {
+    async fn load_prow(&self, id: &EngineRowId) -> Result<Option<PRow>, PortError> {
+        match prow::load_row(&*self.dir(), id).await {
+            Ok(Loaded::Row(p)) => Ok(Some(*p)),
+            Ok(_) => Ok(None),
+            Err(e) => Err(unavailable(e)),
+        }
+    }
+
+    async fn rows_of_family_about(&self, prefix: &str, sub: &str) -> Result<Vec<PRow>, PortError> {
+        let ids = prow::rows_about_in_family(&*self.dir(), &family_id(prefix), sub)
+            .await
+            .map_err(unavailable)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(p) = self.load_prow(&id).await? {
+                out.push(p);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) async fn mls_unspent_key_packages_impl(
+        &self,
+        room: &str,
+        member: &str,
+        trees: MlsTrees<'_>,
+    ) -> Result<MlsRead<Vec<KeyPackageRow>>, PortError> {
+        let room_id = Self::mls_room(room)?;
+        let owned = stated(trees);
+        let mut out = Vec::new();
+        for p in self.rows_of_family_about(P_KEY_PACKAGE, member).await? {
+            if !is_assertion(&p) || room_text_of(&p).as_deref() != Some(room) {
+                continue;
+            }
+            let Some(message) = bytes_of(&p, "message") else {
+                continue;
+            };
+            match self
+                .engine
+                .mls_key_package_spent(&room_id, &p.id, trees_of(trees, owned.as_ref()))
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => out.push(KeyPackageRow {
+                    row: RowId(p.id.0),
+                    member: p.sub.clone(),
+                    message,
+                    kem_xwing_pubkey: bytes_of(&p, "kem_xwing_pubkey"),
+                }),
+                Err(MlsError::Waiting(r)) => return Ok(MlsRead::Waits(RowId(r.0))),
+                Err(e) => return Err(unavailable(e)),
+            }
+        }
+        Ok(MlsRead::Answer(out))
+    }
+
+    pub(super) async fn mls_welcomes_for_impl(
+        &self,
+        joiner: &str,
+        _cursor: Option<&MlsCursor>,
+    ) -> Result<MlsPage<WelcomeRow>, PortError> {
+        let mut items = Vec::new();
+        for p in self.rows_of_family_about(P_WELCOME, joiner).await? {
+            if !is_assertion(&p) {
+                continue;
+            }
+            let cites = named(&p, "also:cites");
+            let (Some(message), [commit]) = (bytes_of(&p, "message"), cites.as_slice()) else {
+                continue;
+            };
+            items.push(WelcomeRow {
+                row: RowId(p.id.0),
+                committer: p.author.clone().unwrap_or_else(|| p.sub.clone()),
+                joiner: p.sub.clone(),
+                commit: *commit,
+                message,
+            });
+        }
+        Ok(MlsPage { items, next: None })
+    }
+
+    pub(super) async fn mls_commits_after_impl(
+        &self,
+        room: &str,
+        group: MlsGroupSel,
+        _cursor: Option<&MlsCursor>,
+    ) -> Result<MlsPage<CommitRow>, PortError> {
+        // The chat group's MLS id (CC 5.1: SHA-256 over
+        // `["CEG-mls-group/2", room]`), not the room's own id: a Commit row
+        // that states no group is the chat group's.
+        let chat: [u8; 32] = ciris_verify_core::edition2::room::mls_group_id(room)
+            .map_err(|e| PortError::Unavailable(format!("not a room: {e:?}")))?;
+        let want = match group {
+            MlsGroupSel::Chat => chat,
+            MlsGroupSel::Of(g) => g,
+        };
+        let dir = self.dir();
+        let scan = prow::Scan::of(&*dir).await.map_err(unavailable)?;
+        let fc = family_id(P_COMMIT);
+        let mut items = Vec::new();
+        for (id, r) in &scan.rows {
+            if r.family != fc {
+                continue;
+            }
+            let Some(mut p) = self.load_prow(id).await? else {
+                continue;
+            };
+            if !is_assertion(&p) || room_text_of(&p).as_deref() != Some(room) {
+                continue;
+            }
+            let stated = bytes_of(&p, "group").and_then(|b| <[u8; 32]>::try_from(b).ok());
+            if stated.unwrap_or(chat) != want {
+                continue;
+            }
+            let Some(message) = bytes_of(&p, "message") else {
+                continue;
+            };
+            mls_derive(&mut p);
+            items.push(CommitRow {
+                row: RowId(p.id.0),
+                committer: p.sub.clone(),
+                message,
+                group: stated,
+                head: named(&p, "head").first().copied(),
+                prev: p.mls.prev.map(|r| RowId(r.0)),
+                further_prev: p.mls.further_prev.iter().map(|r| RowId(r.0)).collect(),
+                spends: p.mls.cites.iter().map(|r| RowId(r.0)).collect(),
+            });
+        }
+        Ok(MlsPage { items, next: None })
     }
 }
 
