@@ -417,6 +417,18 @@ impl Member {
     }
 }
 
+/// Put a plain row in a member's store and announce it.
+async fn put_and_announce(m: &Member, bytes: &[u8]) {
+    m.s.store.put(Arc::from(bytes), None).await.unwrap();
+    m.mesh.store_changed();
+}
+
+/// Whether a member's store holds the plain row `bytes`.
+async fn holds_bytes(m: &Member, bytes: &[u8]) -> bool {
+    let (id, _) = m.s.store.ids_for(bytes).unwrap();
+    m.s.store.has(&id).await.unwrap()
+}
+
 /// A failure bound on a real condition (never a pass by time).
 async fn until_true<F, Fut>(what: &str, mut f: F)
 where
@@ -542,8 +554,13 @@ async fn node_mls_two_running_nodes_hold_one_chat_group_through_join_restart_and
     // A restarted node dials the peer it knows (the frozen awake clock runs
     // no redial at alice).
     let mut b = run_member(&w, sb, vec![a.s.dest], clock_b, state_b, "bob").await;
-    until_true("bob is attributed again", || async {
-        a.mesh.knows_peer(&b.s.me) && b.mesh.knows_peer(&a.s.me)
+    // Replication runs both ways on the new link: a row each writes reaches
+    // the other (a link alice still holds to the stopped node would answer
+    // `knows_peer` too, so that is not the condition).
+    put_and_announce(&b, b"after-restart:bob").await;
+    put_and_announce(&a, b"after-restart:alice").await;
+    until_true("rows cross both ways after the restart", || async {
+        holds_bytes(&a, b"after-restart:bob").await && holds_bytes(&b, b"after-restart:alice").await
     })
     .await;
     let f0 = b.mesh.mls().unwrap().rounds().0;
