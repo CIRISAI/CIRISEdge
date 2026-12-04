@@ -60,7 +60,7 @@ refused, not held.
 | R2 | **Group id.** The row's `group` equals the group id inside `message`. | commit, welcome | `mls_row_group_mismatch` |
 | R3 | **Tree source.** The member tree a node checks is derived from the row's own `message` (a Welcome's ratchet tree, a Commit's path). No path accepts a tree supplied beside the row. | commit, welcome | `mls_tree_not_from_row` |
 | R4 | **Every leaf.** The vouch check runs on every LeafNode a Commit carries: the committer's new leaf and each leaf it adds or updates. A leaf is refused when its vouch is absent, ended, for another room, for another leaf key, or under a key that is not the member's. A lapsed leaf's signature is accepted on exactly an Update that replaces it. | commit | `mls_leaf_unvouched` |
-| R5 | **Welcome.** The Welcome's row signer is the committer of the Commit the row cites under `cites`; that Commit stands; and the joiner refuses a GroupInfo whose signer leaf is not that committer's vouched leaf. A refused Welcome leaves no group held. | welcome | `mls_welcome_not_by_committer` |
+| R5 | **Welcome.** The Welcome's row signer is the committer of the Commit the row cites under `cites`; that Commit stands; and the joiner refuses a GroupInfo whose signer leaf is not that committer's vouched leaf. The row is placed at `self` with the joiner named, so only the joiner and the committer's own nodes hold it; a Welcome offered to any other node is refused before the door. A refused Welcome leaves no group held. | welcome | `mls_welcome_not_by_committer` |
 | R6 | **Nothing outside a row.** No MLS handshake message, proposal or Welcome is applied unless it is the `message` of a row. A standalone or external proposal that arrives outside a Commit's row is refused. Edge sends no MLS application messages: chat is statements, and live media is section 5. | all | `mls_message_outside_row` |
 
 The token names are those of the implementing commit; `docs/TELEMETRY_TOKENS.md` is the list of
@@ -70,13 +70,24 @@ record.
 compares a row's signer with anything inside `message`. Admission pins a row to an identity: the
 signing key must be a key of `iss`. The Kernel checks one signer against a member's keys, the
 vouch's: its signer must be one of the member's own keys, not a node key and not revoked. So the
-chain R1 closes is: MLS sender leaf key, to the vouch for that leaf key, to the member the Kernel
-accepted as the vouch's signer, to the `iss` of the row. Only edge's door, which reads the MLS
+chain R1 closes is: MLS sender leaf key, to the vouch for that leaf key, to the party the vouch's
+signer speaks for, to the party the row's signer speaks for. Only edge's door, which reads the MLS
 bytes, can make the first step.
 
-**One comparison.** R1 is one function that all three sites call. It takes the verified row signer
-and the MLS sender's leaf key, finds the vouch for that leaf key in that room, and answers whether
-the vouch is in force and by that signer.
+**One comparison, by person.** R1 is one function that all three sites call. It takes the verified
+row signer and the MLS sender's leaf key, finds the vouch for that leaf key in that room, and answers
+whether the vouch is in force and whether the two signers speak for the same party:
+
+- The party the row's signer speaks for is read **at the row**. The party the vouch's signer speaks
+  for is read **at the vouch**. Neither is read at the head: after an eviction a head read drops the
+  evicted key, and the check would then fail open or lock a member out.
+- It is not a comparison of key ids or of `iss` strings. A second device of one person may carry
+  that person's Commit; it is that person's composite signature either way.
+- An agent key or a room key is its own party. In a private room the party is the room key, so the
+  row's signer and the vouch's signer are the same room key.
+
+R4's "a key that is not the member's" is the same reading: the vouch's signer speaks for the member
+whose leaf it is.
 
 **Commits stay private.** A Commit is an MLS PrivateMessage, so only a member can read its sender.
 The door check is therefore made by members. M1 rules that sufficient. A relay, or the store at
