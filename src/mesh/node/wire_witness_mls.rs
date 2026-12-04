@@ -312,6 +312,9 @@ struct Member {
     clock: Arc<ManualClock>,
     room_state: Arc<MemoryRoomStateStore>,
     ev: mpsc::Receiver<MlsOut>,
+    /// The dials the net had run for this destination before this node
+    /// started (a restarted node's count starts again at zero).
+    dial_base: u64,
 }
 
 /// The node's link keys, as `spec` makes them from the seed (a restarted node
@@ -327,6 +330,7 @@ fn link_keys(s: &super::tests::Spec) -> crate::mesh::link::PeerKeys {
 /// install the member's seat, as a host does at start.
 async fn run_member(
     w: &World,
+    net: &MemNet,
     s: super::tests::Spec,
     prefer: Vec<[u8; 16]>,
     clock: Arc<ManualClock>,
@@ -348,6 +352,7 @@ async fn run_member(
     cfg.wire.mls = Some(MlsWireConfig::new(
         Arc::clone(&w.door) as Arc<dyn LeafDoorPort>
     ));
+    let dial_base = net.dials_done(s.dest);
     let mesh = Mesh::start(cfg).await.unwrap();
     let ev = mesh.mls_events().expect("the MLS events, taken once");
     mesh.mls_install_seat(&room(), seat(name)).await.unwrap();
@@ -357,7 +362,56 @@ async fn run_member(
         clock,
         room_state,
         ev,
+        dial_base,
     }
+}
+
+/// Bring-up is behind both ends, as `ShapedPair::settled` reads it (less the
+/// shaping, which these nodes do not run): each knows the other, each holds
+/// one link end at the net (a link still in its handshake, or one to a
+/// stopped node not yet reaped, is counted there), has run every dial it
+/// started (a dial not yet made is a link still to come), and replicates on
+/// that one link.
+fn settled(a: &Member, b: &Member, net: &MemNet) -> bool {
+    settled_now(a, b, net)
+}
+
+/// What each end reads of [`settled`] (for a failure's message).
+fn settle_state(a: &Member, b: &Member, net: &MemNet) -> String {
+    let mut why = String::new();
+    for (m, other) in [(a, b), (b, a)] {
+        let started = m
+            .mesh
+            .metrics_totals()
+            .get("mesh_node_dial_started")
+            .copied()
+            .unwrap_or(0);
+        why.push_str(&format!(
+            "{}: knows the other {}, link ends {}, dials started {started} run {}, replicates on one link {}; ",
+            m.s.me,
+            m.mesh.knows_peer(&other.s.me),
+            net.link_ends(m.s.dest),
+            net.dials_done(m.s.dest) - m.dial_base,
+            m.mesh.replicates_on_its_one_link(),
+        ));
+    }
+    why
+}
+
+fn settled_now(a: &Member, b: &Member, net: &MemNet) -> bool {
+    a.mesh.knows_peer(&b.s.me)
+        && b.mesh.knows_peer(&a.s.me)
+        && [a, b].iter().all(|m| {
+            let started = m
+                .mesh
+                .metrics_totals()
+                .get("mesh_node_dial_started")
+                .copied()
+                .unwrap_or(0);
+            net.link_ends(m.s.dest) == 1
+                && started == net.dials_done(m.s.dest) - m.dial_base
+                && m.mesh.replicates_on_its_one_link()
+        })
 }
 
 /// A member's node on `net`: its store's MLS rows are judged by the shared
@@ -429,6 +483,28 @@ async fn holds_bytes(m: &Member, bytes: &[u8]) -> bool {
     m.s.store.has(&id).await.unwrap()
 }
 
+/// [`until_true`] on [`settled`], saying what each end read if it never is.
+/// While the pair comes up the fixture moves both nodes' clocks 50 ms per
+/// poll (the dial and handshake retries run on them), as the person fixture
+/// does; once settled, the clocks stay where they are and move only when the
+/// test moves them.
+async fn until_settled(w: &World, what: &str, a: &Member, b: &Member, net: &MemNet) {
+    for _ in 0..600 {
+        if settled(a, b, net) {
+            // The world's time is the members' wall: the leaf door reads it
+            // too (a vouch asserted after the door's now is not yet one).
+            let wall = a.clock.wall_ms();
+            assert_eq!(wall, b.clock.wall_ms(), "one world time");
+            w.set_now(u64::try_from(wall).unwrap());
+            return;
+        }
+        a.clock.advance(50);
+        b.clock.advance(50);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("never true: {what}: {}", settle_state(a, b, net));
+}
+
 /// A failure bound on a real condition (never a pass by time).
 async fn until_true<F, Fut>(what: &str, mut f: F)
 where
@@ -483,6 +559,7 @@ async fn node_mls_two_running_nodes_hold_one_chat_group_through_join_restart_and
     let b_dest = sb.dest;
     let mut a = run_member(
         &w,
+        &net,
         sa,
         vec![b_dest],
         Arc::new(ManualClock::with_wall(0, now)),
@@ -492,6 +569,7 @@ async fn node_mls_two_running_nodes_hold_one_chat_group_through_join_restart_and
     .await;
     let mut b = run_member(
         &w,
+        &net,
         sb,
         vec![],
         Arc::new(ManualClock::with_wall(0, now)),
@@ -499,10 +577,7 @@ async fn node_mls_two_running_nodes_hold_one_chat_group_through_join_restart_and
         "bob",
     )
     .await;
-    until_true("the two nodes are attributed", || async {
-        a.mesh.knows_peer(&b.s.me) && b.mesh.knows_peer(&a.s.me)
-    })
-    .await;
+    until_settled(&w, "the two nodes are settled", &a, &b, &net).await;
 
     // The invitation: alice founds the room; bob accepts, and his KeyPackage
     // row reaches alice's store by replication.
@@ -553,10 +628,20 @@ async fn node_mls_two_running_nodes_hold_one_chat_group_through_join_restart_and
     sb.layer = net.node_with_keys(sb.dest, link_keys(&sb));
     // A restarted node dials the peer it knows (the frozen awake clock runs
     // no redial at alice).
-    let mut b = run_member(&w, sb, vec![a.s.dest], clock_b, state_b, "bob").await;
-    // Replication runs both ways on the new link: a row each writes reaches
-    // the other (a link alice still holds to the stopped node would answer
-    // `knows_peer` too, so that is not the condition).
+    let mut b = run_member(&w, &net, sb, vec![a.s.dest], clock_b, state_b, "bob").await;
+    // Settled again: alice's link to the stopped node is gone (`knows_peer`
+    // alone would answer on it), bob's dial is made, and both replicate on
+    // the one new link.
+    until_settled(
+        &w,
+        "the two nodes are settled after the restart",
+        &a,
+        &b,
+        &net,
+    )
+    .await;
+    // And replication runs both ways on it: a row each writes reaches the
+    // other.
     put_and_announce(&b, b"after-restart:bob").await;
     put_and_announce(&a, b"after-restart:alice").await;
     until_true("rows cross both ways after the restart", || async {
