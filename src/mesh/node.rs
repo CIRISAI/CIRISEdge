@@ -5602,6 +5602,22 @@ impl MeshHandle {
         Ok(k)
     }
 
+    /// Re-add `member`'s stale leaf in `room` (the host learned its device
+    /// asked to rejoin: `MlsOut::RejoinRequested` there). The runtime picks a
+    /// package of that device with both checks at use and commits the
+    /// removal and add in one Commit on its next round. See
+    /// [`MlsWire::readd`].
+    ///
+    /// # Errors
+    /// [`MlsWireError::Off`]; no seat in `room`; `member` is this member.
+    #[cfg(feature = "rooms-mls")]
+    pub async fn mls_readd(&self, room: &str, member: &str) -> Result<(), MlsWireError> {
+        let m = self.sh.mls.as_ref().ok_or(MlsWireError::Off)?;
+        m.readd(room, member).await?;
+        self.sh.mls_wake.notify_one();
+        Ok(())
+    }
+
     /// The host read a roster head of `room`: who it seats, who it removes, who
     /// proposed it. Removals coalesce over one window on the node's awake
     /// clock; a member that did not propose waits one window more.

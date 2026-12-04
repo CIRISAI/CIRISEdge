@@ -1347,6 +1347,58 @@ async fn wire_a_member_that_cannot_follow_the_deciding_line_asks_to_rejoin() {
     assert_eq!(a.wire.counted(MLS_REJOIN_REQUESTED), 1, "told once");
 }
 
+/// Would catch: a stranded device never brought back. Bob (standing) re-adds
+/// alice's stale leaf when his host asks: one of her packages, both checks at
+/// use, one Commit with the removal and the add, and a Welcome. Alice's
+/// stranded group gives way to the one the Welcome joins, at bob's epoch and
+/// with his keys. A member does not re-add itself.
+#[tokio::test]
+async fn wire_a_standing_member_readds_a_stranded_members_leaf_on_request() {
+    let w = world();
+    let (a, b, _d, _row_a, _row_b) = forked(&w).await;
+    let fork_epoch = a.epoch().await.unwrap() - 1;
+    let slot = GroupRef::Chat { room: room() }.slot().unwrap();
+    RoomState::new(Arc::clone(&a.kv) as Arc<dyn RoomStateStore>)
+        .group_state_delete(&slot, fork_epoch)
+        .await
+        .unwrap();
+    b.wire
+        .note_roster(&room(), roster("bob", &[], &["dave"]), 0)
+        .await
+        .unwrap();
+    b.tick(2_000).await;
+    let out = a.tick(2_000).await;
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, MlsOut::RejoinRequested { .. })),
+        "{out:?}"
+    );
+    // Bob's host relays the request.
+    b.wire.readd(&room(), "alice").await.unwrap();
+    let eb = b.epoch().await.unwrap();
+    b.tick(4_000).await;
+    assert_eq!(b.epoch().await, Some(eb + 1), "one Commit");
+    assert_eq!(b.wire.counted(MLS_READD_REQUESTED), 1);
+    let out = a.tick(4_000).await;
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, MlsOut::Joined { epoch, .. } if *epoch == eb + 1)),
+        "{out:?}"
+    );
+    assert_eq!(a.wire.counted(MLS_STRANDED_GROUP_REPLACED), 1);
+    let ga = a.chat().await.unwrap();
+    assert!(!ga.stranded().await, "she follows the group again");
+    let (ea, sa) = ga.stream_key_seed().await.unwrap();
+    let (eb2, sb) = b.chat().await.unwrap().stream_key_seed().await.unwrap();
+    assert_eq!(
+        (ea, sa.as_bytes()),
+        (eb2, sb.as_bytes()),
+        "one group, one key"
+    );
+    // A member does not re-add itself.
+    assert!(b.wire.readd(&room(), "bob").await.is_err());
+}
+
 /// Would catch: a last-resort KeyPackage that does not read back (its
 /// extension not in its leaf's capabilities, which openmls refuses at read),
 /// or reads back as an ordinary one.
