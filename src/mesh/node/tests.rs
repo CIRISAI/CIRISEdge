@@ -71,18 +71,18 @@ impl ProofVerifier for FakeVerifier {
 }
 
 /// One test node before it is started.
-struct Spec {
+pub(super) struct Spec {
     name: &'static str,
     me: PeerRef,
     kid: [u8; 32],
     dest: [u8; 16],
     seed: [u8; 32],
-    store: Arc<MemStore>,
-    layer: Arc<MemLink>,
+    pub(super) store: Arc<MemStore>,
+    pub(super) layer: Arc<MemLink>,
     route: NodeRoute,
 }
 
-fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
+pub(super) fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
     let store = Arc::new(MemStore::new(IdRule::Sha256));
     // A route row is never replicated (the ruled store answers a wait for
     // it): a node learns a route only by dialling, so the witnesses cannot
@@ -185,7 +185,7 @@ fn driver_cfg(tick_ms: u64, replicate: ReplicateConfig) -> DriverConfig {
     }
 }
 
-fn config(s: &Spec, layer: Arc<dyn LinkLayer>, prefer: Vec<[u8; 16]>) -> MeshConfig {
+pub(super) fn config(s: &Spec, layer: Arc<dyn LinkLayer>, prefer: Vec<[u8; 16]>) -> MeshConfig {
     config_scaled(s, layer, prefer, 1)
 }
 

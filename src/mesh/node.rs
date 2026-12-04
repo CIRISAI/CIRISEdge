@@ -112,6 +112,10 @@ use super::wire::hidden::{HeldKey, Hidden, HiddenReport, HiddenResolve};
 use super::wire::mailbox::{
     MailHost, MailInput, MailWire, SenderOf as MailSenderOf, MAIL_CONSUMER,
 };
+#[cfg(feature = "rooms-mls")]
+use super::wire::mls::{
+    KeyPackageOut, MlsOut, MlsSeat, MlsWire, MlsWireConfig, MlsWireError, RosterNote,
+};
 use super::wire::onion::{
     exit as onion_exit, fetch_relays as fetch_onion_relays, AnonymousRefusal, OnionConfig, OnionIn,
     OnionOut, OnionWire, TierInput,
@@ -188,6 +192,13 @@ const REPL_CHANNEL: usize = 256;
 const LINKS_QUEUE: usize = 64;
 const PAIRING_QUEUE: usize = 64;
 const ROOMS_QUEUE: usize = 64;
+/// What the MLS runtime tells the host, queued (a full queue drops and counts).
+#[cfg(feature = "rooms-mls")]
+const MLS_QUEUE: usize = 64;
+/// How often the MLS runtime looks for a duty whose time has come with no
+/// store change (patience clock: the removal window is 2 s).
+#[cfg(feature = "rooms-mls")]
+const MLS_TIMER_MS: u64 = 250;
 /// Refusal token: a device join arrived and the host never took the pairing
 /// events, so nobody can confirm it.
 pub const TOKEN_PAIRING_NO_LISTENER: &str = "mesh_pairing_no_listener";
@@ -316,6 +327,11 @@ pub struct WireConfig {
     pub room_state: Option<Arc<dyn RoomStateStore>>,
     /// The rooms wire's limits.
     pub rooms: RoomsWireConfig,
+    /// The MLS runtime ([`wire::mls`](super::wire::mls)): the room groups,
+    /// their Commits, Welcomes, leaves and KeyPackages. `None`: no MLS. It
+    /// rides `room_state` (the groups' sealed state); without it, no MLS.
+    #[cfg(feature = "rooms-mls")]
+    pub mls: Option<MlsWireConfig>,
     /// The blob plane. `None`: blob frames are counted and dropped
     /// ([`wire::blob`](super::wire::blob)).
     pub blob: Option<BlobWireConfig>,
@@ -359,6 +375,8 @@ impl Default for WireConfig {
             pacer: PacerConfig::default(),
             room_state: None,
             rooms: RoomsWireConfig::default(),
+            #[cfg(feature = "rooms-mls")]
+            mls: None,
             blob: None,
             call: None,
             media_plane: true,
@@ -732,6 +750,15 @@ struct Shared {
     rooms: Option<Arc<RoomsWire>>,
     rooms_tx: mpsc::Sender<RoomsOut>,
     rooms_rx: Mutex<Option<mpsc::Receiver<RoomsOut>>>,
+    #[cfg(feature = "rooms-mls")]
+    mls: Option<Arc<MlsWire>>,
+    #[cfg(feature = "rooms-mls")]
+    mls_tx: mpsc::Sender<MlsOut>,
+    #[cfg(feature = "rooms-mls")]
+    mls_rx: Mutex<Option<mpsc::Receiver<MlsOut>>>,
+    /// A host verb ran: the MLS task runs a full round.
+    #[cfg(feature = "rooms-mls")]
+    mls_wake: tokio::sync::Notify,
     pacers: Arc<Mutex<LinkPacers>>,
     pace_routes: PaceRoutes,
     pace_wake: Arc<tokio::sync::Notify>,
@@ -1035,6 +1062,26 @@ impl Mesh {
         };
         // HOOKUP rooms: the room keys, loaded once from the sealed state.
         let (rooms_tx, rooms_rx) = mpsc::channel(ROOMS_QUEUE);
+        // HOOKUP mls: the room groups over the same sealed state.
+        #[cfg(feature = "rooms-mls")]
+        let (mls_tx, mls_rx) = mpsc::channel(MLS_QUEUE);
+        #[cfg(feature = "rooms-mls")]
+        let mls = match (wire.room_state.clone(), wire.mls.take()) {
+            (Some(state), Some(cfg)) => {
+                let count_rec = Arc::clone(&rec);
+                Some(Arc::new(
+                    MlsWire::open(
+                        Arc::clone(&store),
+                        state,
+                        cfg,
+                        Arc::new(move |t| count_rec.count(t, Scope::Node)),
+                    )
+                    .await
+                    .map_err(|e| MeshError::RoomsOpen(e.to_string()))?,
+                ))
+            }
+            _ => None,
+        };
         let rooms = match wire.room_state.take() {
             Some(state) => Some(Arc::new(
                 RoomsWire::open(state, me.to_string(), wire.rooms)
@@ -1101,6 +1148,14 @@ impl Mesh {
             rooms,
             rooms_tx,
             rooms_rx: Mutex::new(Some(rooms_rx)),
+            #[cfg(feature = "rooms-mls")]
+            mls,
+            #[cfg(feature = "rooms-mls")]
+            mls_tx,
+            #[cfg(feature = "rooms-mls")]
+            mls_rx: Mutex::new(Some(mls_rx)),
+            #[cfg(feature = "rooms-mls")]
+            mls_wake: tokio::sync::Notify::new(),
             pacers: Arc::new(Mutex::new(LinkPacers::new(wire.pacer))),
             pace_routes: Arc::new(Mutex::new(HashMap::new())),
             pace_wake: Arc::new(tokio::sync::Notify::new()),
@@ -1342,6 +1397,12 @@ impl Mesh {
                     }
                 }
             });
+        }
+        // HOOKUP mls: a round on every store change, and a timer round for
+        // duties whose time comes with no change. Parks while quiet.
+        #[cfg(feature = "rooms-mls")]
+        if let Some(m) = sh.mls.clone() {
+            sh.spawn(mls_loop(Arc::clone(&sh), m, shutdown_rx.clone()));
         }
         // HOOKUP pacer: the one task that releases what the pacers hold.
         sh.spawn(pace_loop(Arc::clone(&sh), shutdown_rx.clone()));
@@ -1682,6 +1743,62 @@ fn idle_covers(idle: Duration, longest_keepalive_ms: u64) -> bool {
 fn idle_covers(idle: Duration, longest_keepalive_ms: u64) -> bool {
     let tick = (idle / 4).clamp(Duration::from_millis(250), Duration::from_secs(30));
     idle >= Duration::from_millis(longest_keepalive_ms).saturating_add(tick * 2)
+}
+
+/// The MLS runtime's task. A store change (a row admitted, the host wrote
+/// one) or a host verb runs a full round: Welcomes, Commits, forks, owed
+/// Commits, the pool. Between them a timer round runs only the duties whose
+/// time came, and reads nothing when none did. Two clocks, never mixed:
+/// patience (a coalescing window, a deferral to the proposer) reads the awake
+/// clock, `sh.clock`, which does not count time suspended; the world's time (a
+/// vouch's term, a row's `asserted_at`) reads the host's clock,
+/// `sh.life.awake.host()`, as POSIX ms (`wall_ms`). Both kinds of round park
+/// while the node is quiet; a change seen while quiet is read on waking.
+#[cfg(feature = "rooms-mls")]
+async fn mls_loop(sh: Arc<Shared>, m: Arc<MlsWire>, mut sd: watch::Receiver<bool>) {
+    let quiet = sh.life.quiet.subscribe();
+    let host = sh.life.awake.host();
+    let mut changed = sh.changed.subscribe();
+    let mut tick = tokio::time::interval(Duration::from_millis(MLS_TIMER_MS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first round reads everything the node already holds.
+    let mut reads = true;
+    loop {
+        let world = u64::try_from(host.wall_ms()).unwrap_or(0);
+        let events = if reads {
+            m.on_tick(sh.clock.now_ms(), world).await
+        } else {
+            m.on_timer(sh.clock.now_ms(), world).await
+        };
+        for e in events {
+            if sh.mls_tx.try_send(e).is_err() {
+                sh.rec.count("mesh_mls_events_dropped", Scope::Node);
+            }
+        }
+        let woken = tokio::select! {
+            r = changed.changed() => {
+                if r.is_err() { break }
+                true
+            }
+            () = sh.mls_wake.notified() => true,
+            () = tick_unless_quiet(&mut tick, &quiet) => false,
+            r = sd.changed() => {
+                if r.is_err() || *sd.borrow() { break }
+                continue;
+            }
+        };
+        if woken {
+            // A change while quiet is read once the node wakes.
+            let mut q = quiet.clone();
+            if *q.borrow_and_update() {
+                tokio::select! {
+                    _ = q.wait_for(|q| !*q) => {}
+                    r = sd.changed() => if r.is_err() || *sd.borrow() { break },
+                }
+            }
+        }
+        reads = woken;
+    }
 }
 
 /// The pacer's one task: release what the pacers hold when it is due, push
@@ -5402,6 +5519,91 @@ impl MeshHandle {
         self.sh.rooms.as_deref()
     }
 
+    /// The MLS runtime: install seats, found a room's chat group, accept an
+    /// invitation, report roster heads (see [`wire::mls`](super::wire::mls)).
+    /// `None` without `room_state` and `WireConfig::mls`.
+    #[cfg(feature = "rooms-mls")]
+    #[must_use]
+    pub fn mls(&self) -> Option<&MlsWire> {
+        self.sh.mls.as_deref()
+    }
+
+    /// Install the member's seat in `room` (the host re-supplies seats at
+    /// every start): the device's signer, the room's kind and voice, the
+    /// X-Wing secret its Welcomes open with. Places what the room's groups
+    /// still owe from before a restart. The world's time is the node's.
+    ///
+    /// # Errors
+    /// No MLS runtime (`Off`); the sealed state.
+    #[cfg(feature = "rooms-mls")]
+    pub async fn mls_install_seat(&self, room: &str, seat: MlsSeat) -> Result<(), MlsWireError> {
+        let m = self.sh.mls.as_ref().ok_or(MlsWireError::Off)?;
+        m.install_seat(room, seat, self.world_ms()).await?;
+        self.sh.mls_wake.notify_one();
+        Ok(())
+    }
+
+    /// Found `room`'s chat group with this member as its first leaf. Returns
+    /// the group's epoch.
+    ///
+    /// # Errors
+    /// No seat; the own leaf's vouch row; the group.
+    #[cfg(feature = "rooms-mls")]
+    pub async fn mls_start_chat_group(&self, room: &str) -> Result<u64, MlsWireError> {
+        let m = self.sh.mls.as_ref().ok_or(MlsWireError::Off)?;
+        let e = m.start_chat_group(room, self.world_ms()).await?;
+        self.sh.mls_wake.notify_one();
+        Ok(e)
+    }
+
+    /// Accept an invitation to `room`: mint and put this member's KeyPackage.
+    /// The host cites the returned row (`refs.also.cites`) in the acceptance
+    /// it drafts; the Welcome comes back as a row and is joined on its own.
+    ///
+    /// # Errors
+    /// No seat; the own leaf's vouch row; the KeyPackage row.
+    #[cfg(feature = "rooms-mls")]
+    pub async fn mls_accept_invitation(&self, room: &str) -> Result<KeyPackageOut, MlsWireError> {
+        let m = self.sh.mls.as_ref().ok_or(MlsWireError::Off)?;
+        let k = m.accept_invitation(room, self.world_ms()).await?;
+        self.sh.mls_wake.notify_one();
+        Ok(k)
+    }
+
+    /// The host read a roster head of `room`: who it seats, who it removes, who
+    /// proposed it. Removals coalesce over one window on the node's awake
+    /// clock; a member that did not propose waits one window more.
+    ///
+    /// # Errors
+    /// No seat.
+    #[cfg(feature = "rooms-mls")]
+    pub async fn mls_note_roster(&self, room: &str, note: RosterNote) -> Result<(), MlsWireError> {
+        let m = self.sh.mls.as_ref().ok_or(MlsWireError::Off)?;
+        m.note_roster(room, note, self.sh.clock.now_ms()).await?;
+        self.sh.mls_wake.notify_one();
+        Ok(())
+    }
+
+    /// The world's time as the MLS runtime reads it: the host's clock, POSIX
+    /// ms (a vouch's term).
+    #[cfg(feature = "rooms-mls")]
+    fn world_ms(&self) -> u64 {
+        u64::try_from(self.sh.life.awake.host().wall_ms()).unwrap_or(0)
+    }
+
+    /// What the MLS runtime tells the host: joined, epochs, KeyPackages wanted,
+    /// a rejoin asked, a Commit refused, a group left. Taken once; a full queue
+    /// drops the event and counts `mesh_mls_events_dropped`.
+    #[cfg(feature = "rooms-mls")]
+    #[must_use]
+    pub fn mls_events(&self) -> Option<mpsc::Receiver<MlsOut>> {
+        self.sh
+            .mls_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
     /// What the rooms wire asks the host: a mint is due, keys expired. Taken
     /// once; a full queue drops the event and counts it.
     #[must_use]
@@ -5890,3 +6092,6 @@ mod wire_witness_anchor;
 
 #[cfg(test)]
 mod wire_witness_person;
+
+#[cfg(all(test, feature = "rooms-mls"))]
+mod wire_witness_mls;
