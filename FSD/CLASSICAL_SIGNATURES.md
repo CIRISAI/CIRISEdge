@@ -134,8 +134,22 @@ its Ed25519 trailer, and counts for nothing until a composite-signed stream head
 not evidence, it is not exported, and it is not a kept record.
 
 **Edge's obligation under that position**, once ruled: nothing in edge reads a chunk as evidence
-before a head covers it, and no kept stream takes a chunk that no head has covered. Whether 47
-already behaves this way is being established and is recorded in section 7.
+before a head covers it, and no kept stream takes a chunk that no head has covered.
+
+**47 already behaves this way, because call media is never evidence and never kept:**
+
+- After the trailer check a chunk is forwarded to relays, fed to local meters, handed to the host
+  for playout, or counted in unsigned stats. Nothing else consumes it.
+- Nothing writes a call chunk to the store. No call row, attendance row or relay receipt is built
+  from chunks.
+- 47 has no recording or keep path for call media, and produces no head over call chunks. The only
+  stream key binding built in production is the best-effort profile, which has no head.
+- The only kept chunk stream in 47 is a chunked file, and its head is composite-signed before the
+  manifest or any chunk is stored.
+
+Two things would break this and need a head first: a recording or keep path for call media, and any
+statement built from chunks. Either is a change to this document before it is a change to code.
+What a host does with the frames it pulls for playout is the host's to state.
 
 No change to the trailer is built for the roll.
 
@@ -169,8 +183,15 @@ Welcome is refused by the statement cap.
 
 ### 6.3 The request and join proof
 
-Edge names the host function (`RequestSigner` and `ProofVerifier`, with the preimage edge hands
-them) so its owner can state the algorithm in CC's table.
+Edge fixes no algorithm. The host implements two hooks: `RequestSigner::sign(preimage)` and
+`ProofVerifier::verify(key_record, preimage, proof)`. Edge hands them `join_proof_preimage`: the
+label `CEG-join-proof/1`, the request id, the kind, the recipient's key id, the SHA-256 of the
+payload and the handshake transcript. The label is edge's proposal.
+
+The server's 47 branch implements both under the composite: it signs with the engine's composite
+signer, and verifies a self-signed key record and then both halves of the composite signature. So
+with that host the proof is not classical-only. What is owed is the text: CC states that the proof
+is under the suites in force, so that no host may choose a classical-only one.
 
 ## 7. State of the implementation
 
@@ -181,5 +202,5 @@ This section is updated by the commit that lands each item.
 | R1 to R6 in the door, with refusing tests | In progress on the MLS runtime branch. Each rule is first reported as already held or added. |
 | Whether persist or the Kernel also compares a row's signer with the MLS sender | Answered by persist: neither does, for any of the three rows. The binding lives only in edge's door. |
 | The Kernel's signer table gives `mls:welcome` the cell `self`, though a Welcome's subject is the joiner and its signer the committer | Not called by persist today. Raised with CC, since a literal reading would refuse every Welcome. |
-| Whether anything in 47 reads a chunk before a head covers it, and whether a kept stream exists | Being established, read-only. |
-| The host function behind the request and join proof | Being established, read-only. |
+| Whether anything in 47 reads a chunk before a head covers it, and whether a kept stream exists | Established: nothing does, and none exists for call media (section 5). |
+| The host function behind the request and join proof | Established: the server signs and verifies it under the composite (section 6.3). |
