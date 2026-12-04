@@ -2397,6 +2397,21 @@ async fn node_suspend_ends_a_running_call_with_a_backgrounded_word_and_it_stays_
         )
     });
     assert!(left, "bob was told alice left: {bob:?}");
+    // He keeps the call open, and waits past the five seconds a lost attendee
+    // or a stranding takes: a signed leave is neither.
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    let bob_later = drain_events(&c.meshes[1]).await;
+    assert!(
+        !bob.iter().chain(bob_later.iter()).any(|e| matches!(
+            e,
+            WireEvent::Call {
+                event: crate::call::core::CallEvent::AttendeeLost { .. }
+                    | crate::call::core::CallEvent::Stranded,
+                ..
+            }
+        )),
+        "a signed leave is not a lost attendee or a stranding: {bob:?} {bob_later:?}"
+    );
     stop(c).await;
 }
 
@@ -2431,5 +2446,42 @@ async fn node_a_call_start_while_suspended_is_refused_by_name() {
         .join(join_spec(&c.people, 0, &[0, 1]))
         .await
         .is_ok());
+    stop(c).await;
+}
+
+/// A call start that waits for the store when the node goes to sleep is
+/// dropped, by name: it must not start an hour later, on resume, as a call
+/// nobody is making any more. The host joins again if it still wants one.
+#[tokio::test(start_paused = true)]
+async fn node_a_start_waiting_for_the_store_is_dropped_by_suspend_and_not_started_on_resume() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    c.people[0].table.no_read.store(true, Ordering::SeqCst);
+    let a = c.meshes[0].call().unwrap();
+    assert_eq!(
+        a.join(join_spec(&c.people, 0, &[0, 1])).await.unwrap(),
+        JoinOutcome::Waiting {
+            cause: "call_store_unavailable"
+        }
+    );
+    assert!(a.start_pending());
+    assert!(c.meshes[0].suspend(Duration::from_secs(10)).await);
+    assert!(!a.start_pending(), "the waiting start is dropped");
+    assert_eq!(a.count(call_token::START_DROPPED_SUSPENDED), 1);
+    // The store can answer again, an hour on, and the node wakes: no call.
+    tokio::time::sleep(Duration::from_hours(1)).await;
+    c.people[0].table.no_read.store(false, Ordering::SeqCst);
+    c.meshes[0].resume().await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(a.count(call_token::STARTED), 0, "it started on resume");
+    assert_eq!(a.call_reach().await.unwrap_err(), CallWireError::NoCall);
     stop(c).await;
 }
