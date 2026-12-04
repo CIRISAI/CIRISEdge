@@ -1214,6 +1214,7 @@ impl Mesh {
             }
             if let Some(ccfg) = wire.call.take() {
                 let cw = CallWire::new(ccfg);
+                cw.set_quiet(sh.life.quiet.subscribe());
                 if own_shaped_only {
                     cw.refuse_calls("call_refused_shaped_only");
                 }

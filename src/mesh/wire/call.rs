@@ -701,6 +701,8 @@ struct Shared {
     events_rx: tokio::sync::Mutex<mpsc::Receiver<WireEvent>>,
     counts: Mutex<BTreeMap<&'static str, u64>>,
     gauges: Mutex<Option<Arc<dyn CallGauges>>>,
+    /// `true` while the node is suspended: the gauge feed has no timer then.
+    quiet: Mutex<tokio::sync::watch::Receiver<bool>>,
     refusals: RefusalFeed,
 }
 
@@ -750,6 +752,7 @@ impl CallWire {
                 events_rx: tokio::sync::Mutex::new(events_rx),
                 counts: Mutex::new(BTreeMap::new()),
                 gauges: Mutex::new(None),
+                quiet: Mutex::new(crate::mesh::pressure::never_quiet()),
                 refusals: RefusalFeed::new(),
             }),
         }
@@ -991,7 +994,8 @@ impl CallWire {
                 });
             }
         });
-        let gauge_task = tokio::spawn(run_gauges(Arc::clone(&self.shared), call.clone()));
+        let quiet = lock(&self.shared.quiet).clone();
+        let gauge_task = tokio::spawn(run_gauges(Arc::clone(&self.shared), call.clone(), quiet));
         {
             let mut g = lock(&self.shared.state);
             g.active = Some(Active {
@@ -1527,6 +1531,12 @@ impl CallWire {
         *lock(&self.shared.gauges) = Some(gauges);
     }
 
+    /// Park the gauge feed's timer while `quiet` is true (the node is
+    /// suspended): a suspended node owns no timers.
+    pub fn set_quiet(&self, quiet: tokio::sync::watch::Receiver<bool>) {
+        *lock(&self.shared.quiet) = quiet;
+    }
+
     /// The call's refusals with the time each happened, once: the reading end
     /// of a bounded feed that never blocks the call (a full feed drops the new
     /// event and counts `mesh_telemetry_events_dropped`). A wait is not a
@@ -1579,14 +1589,14 @@ enum Ask {
 /// The running call's feed from the node: the budget every [`GAUGE_EVERY`],
 /// each link's round trip and queue age every [`LEG_GAUGE_TICKS`] ticks, and the
 /// refusals the call made, put on the timestamped feed. Ends with the call.
-async fn run_gauges(shared: Arc<Shared>, call: Call) {
+async fn run_gauges(shared: Arc<Shared>, call: Call, quiet: tokio::sync::watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(GAUGE_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut n = 0u64;
     // Legs whose oldest unproved message is stalled, as of the last link read.
     let mut stalled_legs = 0usize;
     loop {
-        tick.tick().await;
+        crate::mesh::pressure::tick_unless_quiet(&mut tick, &quiet).await;
         if lock(&shared.state).active.is_none() {
             break;
         }
