@@ -75,6 +75,12 @@ chain R1 closes is: MLS sender leaf key, to the vouch for that leaf key, to the 
 signer speaks for, to the party the row's signer speaks for. Only edge's door, which reads the MLS
 bytes, can make the first step.
 
+**The result of the read.** `party_at` answers a person, or the key itself when the key is on no
+roster (an agent key reads as itself). R1 passes when the party of the row's signer at the row equals
+the party of the vouch's signer at the vouch, for any one live vouch of the sender's leaf key. Two
+different unresolved keys never match. A row not yet held makes the message wait: it is not applied
+and not refused. No live vouch is a refusal.
+
 **One comparison, by person.** R1 is one function that all three sites call. It takes the verified
 row signer and the MLS sender's leaf key, finds the vouch for that leaf key in that room, and answers
 whether the vouch is in force and whether the two signers speak for the same party:
@@ -218,7 +224,7 @@ fail safe when it meets the new suite, and must not be able to hold a room back.
 | A2 | The suite is read from the row, never assumed. A KeyPackage, vouch or Welcome under a suite the node does not run is refused with `mls_suite_not_run`, and the refusal changes no state of any group the node holds. | An old node that meets a new-suite row loses nothing and learns it must update. |
 | A3 | When the room's counted roster head states a group or suite other than the one a node holds, the node reports it to the host (`mls_room_moved_suite`) and keeps its old group read-only: it opens what it holds and sends nothing. The trigger is the roster head, never a Welcome: a Welcome under a suite the node cannot run is unverifiable to it and falls under A2. | The member sees why the room went quiet and can still open the record. A Welcome as trigger would let anyone who can place a row the node cannot check silence the room for old nodes. |
 | A4 | A vouch's term is at most 30 days (CC 5.1). | Every 0x004D leaf lapses by itself within 30 days of the last vouch issued for it. This is the hard stop of section 8. |
-| A5 | The read R1 needs, "the party this signer speaks for at this row", exists at the pinned persist. | R1 cannot be built without it. |
+| A5 | The two reads R1 needs exist at the pinned persist: the party a signer speaks for at a row (`Engine::party_at`), and the live vouches for a room and leaf key read at a row (`Engine::mls_leaf_vouches`). Neither is public at 62.0.4; persist adds both on 62.0.5, with no schema change. The roll takes 62.0.5. | R1 cannot be built without them. |
 | A6 | The room's roster head states the room's group and suite. A Commit stands only where its group and suite equal what its `refs.head` states; a head that states no group carries no standing Commit. **A wire addition before the roll; awaiting the project owner's confirmation.** | It is what decides "no second flag day". If heads at the roll state neither, every room must re-head when the move ships. |
 | A7 | Edge reads a key grant's `wrap_algorithm` on every install path. It refuses the classical version 1 string (X25519 only) and refuses a value it does not know. | Without it a classical-only wrap is still readable, and section 9 claim 2 does not hold. |
 
@@ -240,7 +246,8 @@ and one exit check; a step is done when its check passes, not when its code merg
 | P6 | edge | Section 8.2 for one room, and the hard stop of section 8.3. | The two-node and three-node witnesses of 8.2 and 8.3 pass in the gate. |
 | P7 | server, clients | Release on the edge release that carries P6. | A node on that release reports both suites as run. |
 
-P0 comes first, then P1. P2, P3 and P4 depend only on P1 and run together. P5 depends on P2 and P3. P6
+P0 comes first, then P1. P2, P3 and P4 depend only on P1 and run together. P5 depends on P1, P2 and P3: the successor head is a new family in persist's model, taken from CC's
+text. A second suite in the vouch is an API change in persist, with no stored-data migration. P6
 depends on P4 and P5. P7 depends on P6.
 
 ### 8.2 Moving one room
@@ -324,7 +331,7 @@ This section is updated by the commit that lands each item.
 | A2 and A3 (a suite the node does not run) | Not started. A3 waits on A6. |
 | A6 (the roster head states group and suite) | Awaiting the project owner's confirmation. |
 | A7 (`wrap_algorithm` read and refused) | Not started. |
-| A5 (the read R1 needs) | Asked of persist. |
+| A5 (the reads R1 needs) | Persist is adding both on 62.0.5. Edge builds the door against the seam and wires the pin when persist sends its head. |
 | Section 8, steps P1 to P7 | Not started. Draft until CC signs off. |
 | Whether persist or the Kernel also compares a row's signer with the MLS sender | Answered by persist: neither does, for any of the three rows. The binding lives only in edge's door. |
 | The Kernel's signer table gives `mls:welcome` the cell `self`, though a Welcome's subject is the joiner and its signer the committer | Not called by persist today. Raised with CC, since a literal reading would refuse every Welcome. |
