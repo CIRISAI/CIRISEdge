@@ -92,8 +92,11 @@ bytes, can make the first step.
 **The result of the reads.** `party_at` answers `Person(p)` or `Unresolved(k)`. A key on no roster
 (an agent key, a room key) reads as `Person` of itself. `Unresolved` means the key speaks for no
 party: two selves hold it, or it was revoked in the row's past. `mls_leaf_vouches` answers every
-vouch for the leaf key in the row's past, each `Live`, `Lapsed` (ended by its term alone) or
-`NotLive`.
+vouch this node holds for the leaf key, each `Live`, `Lapsed` (ended by its term alone) or
+`NotLive`. An MLS row names no vouch, so the read follows the Kernel's reading for a Commit: seats
+and key revocations are read in the row's concluded past, vouches and their withdrawals are read as
+held, and liveness is at the row's own asserted time. A vouch this node does not yet hold is not
+returned, so a refusal for want of a vouch is re-run when a vouch for that leaf arrives.
 
 - R1 passes when, for any one `Live` vouch of the sender's leaf key, the party of the row's signer
   at the row and the party of the vouch's signer at the vouch are the same `Person`.
