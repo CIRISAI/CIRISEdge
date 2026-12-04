@@ -1754,6 +1754,12 @@ fn idle_covers(idle: Duration, longest_keepalive_ms: u64) -> bool {
 /// vouch's term, a row's `asserted_at`) reads the host's clock,
 /// `sh.life.awake.host()`, as POSIX ms (`wall_ms`). Both kinds of round park
 /// while the node is quiet; a change seen while quiet is read on waking.
+///
+/// Rows the runtime places itself (a Commit, a Welcome, a pool KeyPackage, a
+/// vouch, in a round or a host verb) are announced as a host's write is: one
+/// `changed` bump after the round that placed them. The loop does not wake on
+/// its own bump: the wake is a count, so a count that is exactly its own fire,
+/// with nothing unread before it, is skipped; any other change runs a round.
 #[cfg(feature = "rooms-mls")]
 async fn mls_loop(sh: Arc<Shared>, m: Arc<MlsWire>, mut sd: watch::Receiver<bool>) {
     let quiet = sh.life.quiet.subscribe();
@@ -1763,7 +1769,12 @@ async fn mls_loop(sh: Arc<Shared>, m: Arc<MlsWire>, mut sd: watch::Receiver<bool
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first round reads everything the node already holds.
     let mut reads = true;
-    loop {
+    // The last change count read, the rows placed when last announced, and
+    // the loop's own unread fire: (the count read before it, its count).
+    let mut seen = *changed.borrow_and_update();
+    let mut announced = m.rows_placed();
+    let mut own: Option<(u64, u64)> = None;
+    'rounds: loop {
         let world = u64::try_from(host.wall_ms()).unwrap_or(0);
         let events = if reads {
             m.on_tick(sh.clock.now_ms(), world).await
@@ -1775,17 +1786,32 @@ async fn mls_loop(sh: Arc<Shared>, m: Arc<MlsWire>, mut sd: watch::Receiver<bool
                 sh.rec.count("mesh_mls_events_dropped", Scope::Node);
             }
         }
-        let woken = tokio::select! {
-            r = changed.changed() => {
-                if r.is_err() { break }
-                true
-            }
-            () = sh.mls_wake.notified() => true,
-            () = tick_unless_quiet(&mut tick, &quiet) => false,
-            r = sd.changed() => {
-                if r.is_err() || *sd.borrow() { break }
-                continue;
-            }
+        let placed = m.rows_placed();
+        if placed != announced {
+            announced = placed;
+            own = Some((seen, sh.changed.bump_get()));
+        }
+        let woken = loop {
+            break tokio::select! {
+                r = changed.changed() => {
+                    if r.is_err() { break 'rounds }
+                    let now = *changed.borrow_and_update();
+                    let only_own = own
+                        .take()
+                        .is_some_and(|(before, mine)| now == mine && before.wrapping_add(1) == mine);
+                    seen = now;
+                    if only_own {
+                        continue;
+                    }
+                    true
+                }
+                () = sh.mls_wake.notified() => true,
+                () = tick_unless_quiet(&mut tick, &quiet) => false,
+                r = sd.changed() => {
+                    if r.is_err() || *sd.borrow() { break 'rounds }
+                    continue;
+                }
+            };
         };
         if woken {
             // A change while quiet is read once the node wakes.
@@ -1793,7 +1819,7 @@ async fn mls_loop(sh: Arc<Shared>, m: Arc<MlsWire>, mut sd: watch::Receiver<bool
             if *q.borrow_and_update() {
                 tokio::select! {
                     _ = q.wait_for(|q| !*q) => {}
-                    r = sd.changed() => if r.is_err() || *sd.borrow() { break },
+                    r = sd.changed() => if r.is_err() || *sd.borrow() { break 'rounds },
                 }
             }
         }
@@ -5443,6 +5469,12 @@ impl MeshHandle {
     /// Remove the host's verdict for `scope`.
     pub fn clear_gate(&self, scope: &Scope) {
         self.sh.rec.clear_gate(scope);
+    }
+
+    /// Tests: how many times the node's change wake has fired.
+    #[cfg(all(test, feature = "rooms-mls"))]
+    pub(crate) fn change_count(&self) -> u64 {
+        self.sh.changed.count()
     }
 
     /// A receiver whose value changes each time replication admits a row.

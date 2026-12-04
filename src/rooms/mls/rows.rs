@@ -139,12 +139,25 @@ pub struct Put {
 pub struct MlsRows {
     store: Arc<dyn StorePort>,
     count: Arc<dyn Fn(&'static str) + Send + Sync>,
+    /// Rows the store took (admitted or held): what replication has to offer.
+    placed: std::sync::atomic::AtomicU64,
 }
 
 impl MlsRows {
     /// Rows over `store`, counting through `count`.
     pub fn new(store: Arc<dyn StorePort>, count: Arc<dyn Fn(&'static str) + Send + Sync>) -> Self {
-        Self { store, count }
+        Self {
+            store,
+            count,
+            placed: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// How many rows the store has taken from these rows (admitted, or held
+    /// on a wait): when it moves, replication has a row to offer.
+    #[must_use]
+    pub fn placed(&self) -> u64 {
+        self.placed.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Refuse a signer that is the node key, before anything is signed.
@@ -179,6 +192,13 @@ impl MlsRows {
     ) -> Result<Put, MlsRowError> {
         let outcome = self.store.put(Arc::clone(&statement), None).await?;
         (self.count)(MLS_ROW_PUT);
+        if matches!(
+            outcome,
+            PutOutcome::Admitted | PutOutcome::Held { .. } | PutOutcome::Waiting { .. }
+        ) {
+            self.placed
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         if matches!(
             outcome,
             PutOutcome::Waiting { .. } | PutOutcome::Held { .. }

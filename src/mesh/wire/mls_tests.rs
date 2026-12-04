@@ -67,7 +67,13 @@ pub(crate) struct Store {
     ledger: Arc<Mutex<Ledger>>,
     door: Arc<TestDoor>,
     hidden: Mutex<HashSet<[u8; 32]>>,
+    /// When set, the rows this node's own store holds: its readings see only
+    /// those (rows reach it by replication), not the whole ledger.
+    holds: Option<Holds>,
 }
+
+/// Whether a node's own store holds a row.
+pub(crate) type Holds = Arc<dyn Fn(&RowId) -> bool + Send + Sync>;
 
 fn token_of(bytes: &[u8], drafted: &HashMap<[u8; 16], Facts>) -> Option<[u8; 16]> {
     drafted
@@ -101,6 +107,7 @@ impl Store {
         l.order
             .iter()
             .filter(|r| !hidden.contains(*r))
+            .filter(|r| self.holds.as_ref().is_none_or(|h| h(&RowId(**r))))
             .map(|r| (*r, l.held[r].clone()))
             .collect()
     }
@@ -461,6 +468,19 @@ impl World {
             ledger: Arc::clone(&self.ledger),
             door: Arc::clone(&self.door),
             hidden: Mutex::default(),
+            holds: None,
+        })
+    }
+
+    /// A node's view of the ledger that reads only the rows `holds` says its
+    /// own store holds: the ledger decodes and judges rows as the Kernel
+    /// does, and replication decides which rows a node has.
+    pub(crate) fn store_holding(&self, holds: Holds) -> Arc<Store> {
+        Arc::new(Store {
+            ledger: Arc::clone(&self.ledger),
+            door: Arc::clone(&self.door),
+            hidden: Mutex::default(),
+            holds: Some(holds),
         })
     }
 
@@ -482,16 +502,14 @@ impl World {
     }
 
     async fn open(&self, store: &Arc<Store>, kv: &Arc<MemoryRoomStateStore>) -> MlsWire {
-        let w = MlsWire::open(
+        MlsWire::open(
             Arc::clone(store) as Arc<dyn StorePort>,
             Arc::clone(kv) as Arc<dyn RoomStateStore>,
             MlsWireConfig::new(Arc::clone(&self.door) as Arc<dyn LeafDoorPort>),
             Arc::new(|_| {}),
         )
         .await
-        .unwrap();
-        w.place_by_caller();
-        w
+        .unwrap()
     }
 
     /// The node restarted: a fresh runtime over the same sealed state.

@@ -564,6 +564,13 @@ impl MlsWire {
             Arc::clone(&cfg.door),
             cfg.retained_epochs,
         );
+        // The runtime places every Commit its groups author (the row is the
+        // store's, read back by `id_of`). A test build's registry would
+        // otherwise give an authored Commit a made-up row at once (J8's
+        // convenience for a bare group), and a runtime under test would not
+        // be the one production runs.
+        #[cfg(test)]
+        groups.place_by_caller();
         let mut rt = Rt::default();
         for (k, v) in kv
             .list(NS_VOUCH_ROWS, b"")
@@ -591,12 +598,6 @@ impl MlsWire {
             full_rounds: AtomicU64::new(0),
             timer_rounds: AtomicU64::new(0),
         })
-    }
-
-    /// Tests: the groups place their Commits as this runtime's rows.
-    #[cfg(test)]
-    pub(crate) fn place_by_caller(&self) {
-        self.groups.place_by_caller();
     }
 
     fn bump(&self, t: &'static str) {
@@ -761,6 +762,14 @@ impl MlsWire {
     /// an idle round reads nothing.
     pub async fn on_timer(&self, now_patience: u64, now_world: u64) -> Vec<MlsOut> {
         self.run(now_patience, now_world, false).await
+    }
+
+    /// How many rows this runtime has placed in the store: when it moves, the
+    /// node tells replication (the runtime's own rows are announced as a
+    /// host's are).
+    #[must_use]
+    pub fn rows_placed(&self) -> u64 {
+        self.rows.placed()
     }
 
     /// The rounds run so far: (full, timer).
