@@ -75,6 +75,7 @@ refused, not held.
 | R5 | **Welcome.** The Welcome's row signer is the committer of the Commit the row cites under `cites`; that Commit stands; and the joiner refuses a GroupInfo whose signer leaf is not that committer's vouched leaf. The row is placed at `self` with the joiner named, so only the joiner and the committer's own nodes hold it; a Welcome offered to any other node is refused before the door. A refused Welcome leaves no group held. | welcome | `mls_welcome_not_by_committer` |
 | R7 | **Vouch suite.** A vouch counts for a leaf only where its `suite` equals the suite the group's roster head states. A call group's suite is the room head's suite, read at the call's head. A vouch whose leaf key width does not match its suite is refused. | commit, key_package, welcome | `leaf_vouch_presentation_invalid` (width); `mls_vouch_suite_mismatch` |
 | R8 | **Joiner seated.** A Welcome counts only where its joiner is seated at the head its cited Commit names. | welcome | `mls_welcome_joiner_not_seated` |
+| R9 | **Disjoint keys.** A leaf's signature key is a separate key the device's MLS library generates and holds. A leaf key equal to its vouch's signer key is refused: a leaf key is never a device key, a roster key or a room key, and a statement's key is never a leaf key (CC M8). | commit, key_package, welcome | `mls_leaf_key_is_statement_key` |
 | R6 | **Nothing outside a row.** No MLS handshake message, proposal or Welcome is applied unless it is the `message` of a row. A standalone or external proposal that arrives outside a Commit's row is refused. Edge sends no MLS application messages: chat is statements, and live media is section 5. | all | `mls_message_outside_row` |
 
 The token names are those of the implementing commit; `docs/TELEMETRY_TOKENS.md` is the list of
@@ -272,6 +273,10 @@ and one exit check; a step is done when its check passes, not when its code merg
 No public number exists for this composite in the MLS or TLS registries (checked 2026-12-04), so
 both are private to this network. The roster member `suite` takes 77 or 61517 and no other value.
 The first suite is refused once the second is in a roster version's past.
+
+Inside MLS the composite signs the MLS `SignContent` bytes as its message, with the empty context
+(CC M8): the label inside the message separates MLS's uses, and R9 keeps leaf keys and statement keys
+disjoint, so no signature of one kind can be replayed as the other.
 
 Verify's composite is byte for byte the published standard's (RFC 10073,
 id-MLDSA65-Ed25519-SHA512: the same prefix, label, ordering and pre-hash), and Verify replays the
