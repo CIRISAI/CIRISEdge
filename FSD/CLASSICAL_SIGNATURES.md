@@ -144,8 +144,7 @@ whether the vouch is in force and whether the two signers speak for the same par
 R4's "a key that is not the member's" is the same reading: the vouch's signer speaks for the member
 whose leaf it is.
 
-**Commits stay private.** A Commit is an MLS PrivateMessage (asked of CC; not in the merged text at
-rc23 977c8c46), so only a member can read its sender.
+**Commits stay private.** A Commit is an MLS PrivateMessage (RFC 9420), so only a member can read its sender.
 The door check is therefore made by members. M1 rules that sufficient. A node that is not a member,
 a relay or the store at admission, concludes nothing from an `mls:*` row beyond its composite signer,
 its place and the members outside `message` that CC 5.1 reads: `mls`, `call`, `suite`, `refs` and
@@ -336,7 +335,7 @@ and one exit check; a step is done when its check passes, not when its code merg
 | | First suite | Second suite |
 |---|---|---|
 | MLS ciphersuite | 0x004D (77) | **0xF04D (61517)**, in RFC 9420's private-use range |
-| Leaf signature scheme | Ed25519, 0x0807 (asked of CC; not in the merged text at rc23 977c8c46) | **0xFE4D**, in the TLS SignatureScheme private-use range: the composite of CC 2.6.1.7, ML-DSA-65 with Ed25519, public key 1,984 bytes, signature 3,373 bytes |
+| Leaf signature scheme | Ed25519, 0x0807 (RFC 8446) | **0xFE4D**, in the TLS SignatureScheme private-use range: the composite of CC 2.6.1.7, ML-DSA-65 with Ed25519, public key 1,984 bytes, signature 3,373 bytes |
 | KEM, AEAD, hash | X-Wing, ChaCha20-Poly1305, SHA-256 | the same |
 
 No public number exists for this composite in the MLS or TLS registries (checked 2026-12-04), so
@@ -353,7 +352,7 @@ refuses a tree whose hash is not the tree hash inside the Welcome's GroupInfo. A
 named by its manifest's digest.
 
 Inside MLS the composite signs the MLS `SignContent` bytes as its message, with the context
-`CEG-mls-sign/1` (the 14 ASCII bytes, length byte 0x0e (asked of CC; not in the merged text at rc23 977c8c46)) in the composite's own context field (CC M8′,
+`CEG-mls-sign/1` (the 14 ASCII bytes, length byte 0x0e) in the composite's own context field (CC M8′,
 which supersedes M8's empty context). A statement's signature keeps the empty context. So a leaf
 signature and a statement signature differ in the composite's signed prefix whatever key signed them,
 and the separation does not rest on any parser telling the two signed forms apart. A context cannot
