@@ -43,9 +43,10 @@ pub(crate) const CIPHERSUITE: Ciphersuite =
 pub use archive_mode::{ArchiveMode, ArchiveModeError, DEFAULT_ROTATE_FORWARD_WINDOW_DAYS};
 pub use group::{
     key_material_from_bytes, key_material_to_bytes, key_package_from_bytes, key_package_to_bytes,
-    mint_leaf_signer, mint_room_key_material, Artifact, CommitApplyOutcome, ForkOutcome,
-    GroupCreation, MarkPlaced, MemStanding, RoomCommit, RoomGroup, RoomGroupError, RoomGroups,
-    RoomKeyMaterial, RoomSecret, RowId, Standing, StandingAnswer, MLS_FORK_TABLE_MAX,
+    leaf_signer_from_bytes, leaf_signer_to_bytes, mint_key_package, mint_leaf_signer,
+    mint_room_key_material, Artifact, CommitApplyOutcome, ForkOutcome, GroupCreation, LineTree,
+    MarkPlaced, MemStanding, RoomCommit, RoomGroup, RoomGroupError, RoomGroups, RoomKeyMaterial,
+    RoomSecret, RowId, SiblingLines, Standing, StandingAnswer, MLS_FORK_TABLE_MAX,
 };
 pub use ids::GroupRef;
 pub use leaf::{LeafDoorPort, LeafPresentation};

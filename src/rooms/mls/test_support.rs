@@ -138,6 +138,10 @@ impl TestDoor {
             .unwrap()
             .insert(presentation.as_bytes().to_vec());
     }
+    /// The key `presentation` waited on arrived: the door reads it again.
+    pub fn unwait(&self, presentation: &LeafPresentation) {
+        self.waiting.lock().unwrap().remove(presentation.as_bytes());
+    }
     /// How many times `token` was counted.
     pub fn counted(&self, token: &str) -> usize {
         self.counts
