@@ -727,3 +727,46 @@ async fn a_host_verdict_ttl_counts_the_time_asleep() {
         m.shutdown(Duration::from_secs(2)).await;
     }
 }
+
+/// An envelope's lifetime is the world's time. A sealed send waits for a
+/// forwarder with a sixty-second ttl; the node sleeps for two minutes; on
+/// resume the real `mail_loop` finds it past its ttl and the host hears
+/// `Expired`. With the mailbox on the awake clock the sleep would not count
+/// and the envelope would wait another minute.
+#[tokio::test(start_paused = true)]
+async fn a_held_envelopes_ttl_runs_through_the_sleep() {
+    let net = MemNet::new(12);
+    let a = spec(&net, "a", 0xa1);
+    let clock = Arc::new(ManualClock::with_wall(1_000, 1_700_000_000_000));
+    let log = Arc::new(super::MailLog::default());
+    let mut c = cfg_on(&clock, &a, a.layer.clone(), vec![]);
+    c.wire.mail_host = Some(log.clone());
+    let m = Mesh::start(c).await.unwrap();
+    let id = [0x11u8; 16];
+    m.send_sealed(
+        id,
+        [0x77u8; RECIPIENT_LEN],
+        60,
+        SealedScope::Stranger,
+        Arc::from(&b"held"[..]),
+    )
+    .unwrap();
+    step(&clock, 1_000).await;
+    assert!(
+        log.outcomes.lock().unwrap().is_empty(),
+        "no forwarder: it waits"
+    );
+    assert!(m.suspend(Duration::from_secs(5)).await);
+    step_by(&clock, 120_000, 10_000).await;
+    assert!(
+        log.outcomes.lock().unwrap().is_empty(),
+        "nothing runs while suspended"
+    );
+    m.resume().await;
+    step(&clock, 100).await;
+    let got = log.outcomes.lock().unwrap().clone();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, id);
+    assert!(matches!(got[0].1, SendOutcome::Expired), "{:?}", got[0].1);
+    m.shutdown(Duration::from_secs(2)).await;
+}

@@ -2305,3 +2305,183 @@ async fn a_media_dial_past_its_window_is_counted_before_the_retry() {
         "mesh_media_dial_window_expired"
     );
 }
+
+/// Every event the wire has for the host now, until it is quiet for 100 ms.
+async fn drain_events(m: &MeshHandle) -> Vec<WireEvent> {
+    let mut v = Vec::new();
+    while let Ok(Some(e)) = tokio::time::timeout(
+        Duration::from_millis(100),
+        m.call().unwrap().next_call_event(),
+    )
+    .await
+    {
+        v.push(e);
+    }
+    v
+}
+
+/// What a call is after the node sleeps: over. A suspended node owns no timers
+/// and no link, so a call cannot go on; the node says so on the wire before it
+/// closes anything (every own stream ends on a signed `Backgrounded` word, the
+/// far end hears `TrackEnded { leave }`), the host hears `Ended` with the cause
+/// `call_end_backgrounded`, and after the resume no call is running: the host joins again if it wants
+/// one. For an hour of virtual time the sleeping node's call says nothing.
+#[tokio::test(start_paused = true)]
+async fn node_suspend_ends_a_running_call_with_a_backgrounded_word_and_it_stays_over() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    for i in 0..2usize {
+        c.meshes[i]
+            .call()
+            .unwrap()
+            .join(join_spec(&c.people, i, &[0, 1]))
+            .await
+            .unwrap();
+    }
+    reaches(&c, 0, 1).await;
+    reaches(&c, 1, 0).await;
+    let sa = publish(&c, 0).await;
+    let got = talk_until(&c, 0, sa, 1, 4, 40, |f| f.stream == sa).await;
+    assert!(got.len() >= 4);
+    let _ = drain_events(&c.meshes[0]).await;
+    let _ = drain_events(&c.meshes[1]).await;
+
+    assert!(c.meshes[0].suspend(Duration::from_secs(10)).await);
+    let alice = drain_events(&c.meshes[0]).await;
+    let ended: Vec<&'static str> = alice
+        .iter()
+        .filter_map(|e| match e {
+            WireEvent::Ended(s) => Some(s.cause),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ended, vec!["call_end_backgrounded"], "{alice:?}");
+    assert!(
+        matches!(
+            c.meshes[0].call().unwrap().call_reach().await,
+            Err(CallWireError::NoCall)
+        ),
+        "no call runs while the node sleeps"
+    );
+    tokio::time::sleep(Duration::from_hours(1)).await;
+    assert!(
+        drain_events(&c.meshes[0]).await.is_empty(),
+        "the sleeping node's call spoke"
+    );
+    c.meshes[0].resume().await;
+    assert!(
+        matches!(
+            c.meshes[0].call().unwrap().call_reach().await,
+            Err(CallWireError::NoCall)
+        ),
+        "the call is over on resume"
+    );
+
+    // Bob heard the signed end.
+    let bob = drain_events(&c.meshes[1]).await;
+    let left = bob.iter().any(|e| {
+        matches!(
+            e,
+            WireEvent::Call {
+                event: crate::call::core::CallEvent::TrackEnded { stream, leave: true, .. },
+                ..
+            } if *stream == sa
+        )
+    });
+    assert!(left, "bob was told alice left: {bob:?}");
+    // He keeps the call open, and waits past the five seconds a lost attendee
+    // or a stranding takes: a signed leave is neither.
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    let bob_later = drain_events(&c.meshes[1]).await;
+    assert!(
+        !bob.iter().chain(bob_later.iter()).any(|e| matches!(
+            e,
+            WireEvent::Call {
+                event: crate::call::core::CallEvent::AttendeeLost { .. }
+                    | crate::call::core::CallEvent::Stranded,
+                ..
+            }
+        )),
+        "a signed leave is not a lost attendee or a stranding: {bob:?} {bob_later:?}"
+    );
+    stop(c).await;
+}
+
+/// A suspended node starts no call: its timers are not running, and its links
+/// are closed. The start is refused by name, and counted.
+#[tokio::test(start_paused = true)]
+async fn node_a_call_start_while_suspended_is_refused_by_name() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    assert!(c.meshes[0].suspend(Duration::from_secs(10)).await);
+    let r = c.meshes[0]
+        .call()
+        .unwrap()
+        .join(join_spec(&c.people, 0, &[0, 1]))
+        .await;
+    assert!(
+        matches!(r, Err(CallWireError::Refused("call_refused_suspended"))),
+        "{r:?}"
+    );
+    c.meshes[0].resume().await;
+    assert!(c.meshes[0]
+        .call()
+        .unwrap()
+        .join(join_spec(&c.people, 0, &[0, 1]))
+        .await
+        .is_ok());
+    stop(c).await;
+}
+
+/// A call start that waits for the store when the node goes to sleep is
+/// dropped, by name: it must not start an hour later, on resume, as a call
+/// nobody is making any more. The host joins again if it still wants one.
+#[tokio::test(start_paused = true)]
+async fn node_a_start_waiting_for_the_store_is_dropped_by_suspend_and_not_started_on_resume() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    c.people[0].table.no_read.store(true, Ordering::SeqCst);
+    let a = c.meshes[0].call().unwrap();
+    assert_eq!(
+        a.join(join_spec(&c.people, 0, &[0, 1])).await.unwrap(),
+        JoinOutcome::Waiting {
+            cause: "call_store_unavailable"
+        }
+    );
+    assert!(a.start_pending());
+    assert!(c.meshes[0].suspend(Duration::from_secs(10)).await);
+    assert!(!a.start_pending(), "the waiting start is dropped");
+    assert_eq!(a.count(call_token::START_DROPPED_SUSPENDED), 1);
+    // The store can answer again, an hour on, and the node wakes: no call.
+    tokio::time::sleep(Duration::from_hours(1)).await;
+    c.people[0].table.no_read.store(false, Ordering::SeqCst);
+    c.meshes[0].resume().await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(a.count(call_token::STARTED), 0, "it started on resume");
+    assert_eq!(a.call_reach().await.unwrap_err(), CallWireError::NoCall);
+    stop(c).await;
+}

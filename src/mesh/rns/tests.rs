@@ -598,6 +598,16 @@ async fn a_message_whose_fragments_outlast_the_idle_bound_is_not_reaped_mid_send
         .await
         .expect("the long send lands");
     let took = started.elapsed();
+    // The property is about the send, so it is read the moment the send is
+    // over: a reap DURING the send counted, whatever the scheduler does with
+    // this task afterwards (a starved test thread lets the link go idle for
+    // real, and the reaper is right to close it then).
+    let reaped = (p.a.counters().idle_reaped, p.b.counters().idle_reaped);
+    assert_eq!(reaped, (0, 0), "a link was reaped during the send");
+    assert!(
+        in_table(&p.a, la) && in_table(&p.b, lb),
+        "the link was in the table when the send ended"
+    );
     let got = wait_for(&mut p.eb, "the long message", |e| match e {
         LinkEvent::Data { bytes, .. } => Some(bytes),
         LinkEvent::Closed { .. } => panic!("the link was reaped mid-message"),
@@ -606,7 +616,6 @@ async fn a_message_whose_fragments_outlast_the_idle_bound_is_not_reaped_mid_send
     .await;
     assert_eq!(got.len(), msg.len());
     assert!(got.iter().eq(msg.iter()), "the message arrived whole");
-    assert!(in_table(&p.a, la) && in_table(&p.b, lb));
     assert!(
         took > idle * 4,
         "the send outlasted the idle bound by a wide margin ({took:?})"

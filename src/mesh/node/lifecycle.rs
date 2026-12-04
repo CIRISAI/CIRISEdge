@@ -70,8 +70,9 @@ use crate::mesh::awake::AwakeClock;
 use crate::mesh::driver::Clock;
 use crate::mesh::path_events::PathEventKind;
 use crate::mesh::pressure::{
-    ShedPlan, TOKEN_PRESSURE_CRITICAL, TOKEN_PRESSURE_NORMAL, TOKEN_PRESSURE_WARNING,
-    TOKEN_RESUMED, TOKEN_SUSPENDED, TOKEN_SUSPEND_DEADLINE, TOKEN_SUSPEND_QUIESCENT,
+    ShedPlan, TOKEN_CALL_ENDED_SUSPENDED, TOKEN_PRESSURE_CRITICAL, TOKEN_PRESSURE_NORMAL,
+    TOKEN_PRESSURE_WARNING, TOKEN_RESUMED, TOKEN_SUSPENDED, TOKEN_SUSPEND_DEADLINE,
+    TOKEN_SUSPEND_QUIESCENT,
 };
 use crate::transport::lifecycle::{settle, Lifecycle, SuspendReport};
 
@@ -235,6 +236,16 @@ impl MeshHandle {
         };
         if sh.life.is_quiet() && gate.is_suspended() {
             return measure(true, idle());
+        }
+        // 0. A running call is over: its signed `Backgrounded` end goes out
+        // while the links can carry it, and the host hears `Ended`. A call
+        // cannot go on through a sleep (no timer, no link), and one that
+        // resumed on its own would report an hour-old attendee as lost.
+        if let Some(call) = sh.call.get() {
+            if let Some(done) = call.end_call_backgrounded() {
+                sh.rec.count(TOKEN_CALL_ENDED_SUSPENDED, Scope::Node);
+                let _ = tokio::time::timeout_at(end, done).await;
+            }
         }
         // 1. Stop starting.
         sh.life.quiet.send_replace(true);

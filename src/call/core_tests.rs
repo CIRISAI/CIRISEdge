@@ -1692,3 +1692,50 @@ fn own_media_resumes_when_the_uplink_clears_and_says_for_how_long() {
     assert_eq!(n.heard(1, "alice"), vec!["after".to_string()]);
     assert_eq!(n.count(0, "call_own_media_withheld"), 1, "no more held");
 }
+
+/// A signed leave is a leave, not a loss (FSD/AV_CALL_API.md section 12): after
+/// alice signs `Backgrounded` and her link goes, bob hears the leave and is told
+/// neither a lost attendee nor that he is stranded.
+#[test]
+fn a_signed_leave_is_never_reported_as_a_lost_attendee_or_a_stranding() {
+    let mut n = full_mesh(&[("alice", 1), ("bob", 2)]);
+    let sa = n.publish_audio(0);
+    n.run(300);
+    n.host(0, HostCmd::Leave { backgrounded: true });
+    n.run(1_000);
+    n.disconnect(0, 1);
+    n.run(10_000);
+    let bob = &n.nodes[1].events;
+    assert!(
+        bob.iter().any(|e| matches!(e,
+            CallEvent::TrackEnded { stream, leave: true, .. } if *stream == sa)),
+        "bob heard the leave: {bob:?}"
+    );
+    assert!(
+        !bob.iter()
+            .any(|e| matches!(e, CallEvent::AttendeeLost { .. })),
+        "a leave is not a loss: {bob:?}"
+    );
+    assert!(
+        !bob.iter().any(|e| matches!(e, CallEvent::Stranded)),
+        "nobody is left to reach: {bob:?}"
+    );
+}
+
+/// The control: a stream that merely ended (not a leave) and a link that went
+/// is still a lost attendee and a stranding, as before.
+#[test]
+fn an_unpublish_without_a_leave_is_still_a_lost_attendee_when_the_link_goes() {
+    let mut n = full_mesh(&[("alice", 1), ("bob", 2)]);
+    let sa = n.publish_audio(0);
+    n.run(300);
+    n.host(0, HostCmd::Unpublish { stream: sa });
+    n.run(1_000);
+    n.disconnect(0, 1);
+    n.run(10_000);
+    let bob = &n.nodes[1].events;
+    assert!(bob
+        .iter()
+        .any(|e| matches!(e, CallEvent::AttendeeLost { peer } if peer.0.as_ref() == "alice")));
+    assert!(bob.iter().any(|e| matches!(e, CallEvent::Stranded)));
+}
