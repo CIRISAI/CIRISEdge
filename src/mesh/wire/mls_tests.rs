@@ -1399,6 +1399,43 @@ async fn wire_a_standing_member_readds_a_stranded_members_leaf_on_request() {
     assert!(b.wire.readd(&room(), "bob").await.is_err());
 }
 
+/// Would catch: a held group this node still follows (not stranded, never
+/// asked to rejoin) given up for a second Welcome: a re-add it did not ask
+/// for, whose Commit has not reached it, must not replace the group it holds.
+#[tokio::test]
+async fn wire_a_held_group_not_stranded_refuses_a_second_welcome() {
+    let w = world();
+    let (a, mut o) = seated(&w, &["bob"]).await;
+    let b = o.pop().unwrap();
+    let before: HashSet<[u8; 32]> = w.commits().iter().map(|c| c.row.0).collect();
+    let welcomes_before = w.welcomes().len();
+    let eb = b.epoch().await.unwrap();
+    let (_, seed_before) = b.chat().await.unwrap().stream_key_seed().await.unwrap();
+    // alice re-adds bob, who never asked; bob does not hold that Commit.
+    a.wire.readd(&room(), "bob").await.unwrap();
+    a.tick(4_000).await;
+    let fresh: Vec<[u8; 32]> = w
+        .commits()
+        .iter()
+        .map(|c| c.row.0)
+        .filter(|r| !before.contains(r))
+        .collect();
+    assert_eq!(fresh.len(), 1, "alice made the re-add Commit");
+    assert_eq!(w.welcomes().len(), welcomes_before + 1, "and its Welcome");
+    b.store.hidden.lock().unwrap().extend(fresh);
+    let out = b.tick(4_000).await;
+    assert!(
+        !out.iter().any(|o| matches!(o, MlsOut::Joined { .. })),
+        "{out:?}"
+    );
+    assert_eq!(b.wire.counted(MLS_STRANDED_GROUP_REPLACED), 0);
+    let gb = b.chat().await.unwrap();
+    assert!(!gb.stranded().await);
+    assert_eq!(b.epoch().await, Some(eb), "bob keeps the group he holds");
+    let (_, seed_after) = gb.stream_key_seed().await.unwrap();
+    assert_eq!(seed_after.as_bytes(), seed_before.as_bytes());
+}
+
 /// Would catch: a last-resort KeyPackage that does not read back (its
 /// extension not in its leaf's capabilities, which openmls refuses at read),
 /// or reads back as an ordinary one.
