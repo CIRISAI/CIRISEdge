@@ -645,3 +645,85 @@ async fn a_suspended_node_owns_no_wake_ups() {
         m.shutdown(Duration::from_secs(2)).await;
     }
 }
+
+/// Time spent suspended is not time. The node's clock stops at the end of a
+/// suspend and goes on at the start of the resume, so a deadline stamped
+/// before the sleep is read after it as if the sleep had not been; the wall
+/// reading, which is the world's time, does not stop. An hour asleep moves
+/// the awake reading by exactly nothing and the wall reading by exactly an
+/// hour.
+#[tokio::test(start_paused = true)]
+async fn time_spent_suspended_is_not_awake_time() {
+    let p = pair().await;
+    assert!(p.ma.suspend(Duration::from_secs(5)).await);
+    let (awake, wall, instant) = (
+        p.ma.sh.clock.now_ms(),
+        p.ma.sh.clock.wall_ms(),
+        p.ma.sh.life.awake.instant(),
+    );
+    step_by(&p.clock, 3_600_000, 600_000).await;
+    assert_eq!(p.ma.sh.clock.now_ms(), awake, "frozen while suspended");
+    p.ma.resume().await;
+    assert_eq!(p.ma.sh.clock.now_ms(), awake, "the hour is not in it");
+    assert_eq!(p.ma.sh.life.awake.since(instant), Duration::ZERO);
+    assert_eq!(
+        p.ma.sh.clock.wall_ms(),
+        wall + 3_600_000,
+        "the world's hour"
+    );
+    step(&p.clock, 1_000).await;
+    assert_eq!(p.ma.sh.clock.now_ms(), awake + 1_000);
+    for m in [p.ma, p.mb] {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
+/// "This peer cannot open a media link" bars it for ten awake minutes: the
+/// bar is a patience window, and an hour asleep does not lift it.
+#[tokio::test(start_paused = true)]
+async fn the_no_media_bar_is_not_lifted_by_the_time_asleep() {
+    let p = pair().await;
+    let dest = [0x5a; 16];
+    media_dial_failed(&p.ma.sh, dest);
+    media_dial_failed(&p.ma.sh, dest);
+    let barred = |sh: &Arc<Shared>| {
+        sh.media_state
+            .lock()
+            .unwrap()
+            .no_media
+            .get(&dest)
+            .is_some_and(|until| *until > sh.life.awake.instant())
+    };
+    assert!(barred(&p.ma.sh), "two failed dials bar the peer");
+    assert!(p.ma.suspend(Duration::from_secs(5)).await);
+    step_by(&p.clock, 3_600_000, 600_000).await;
+    p.ma.resume().await;
+    assert!(barred(&p.ma.sh), "an hour asleep is not ten minutes awake");
+    step_by(&p.clock, 600_000, 60_000).await;
+    assert!(!barred(&p.ma.sh), "ten awake minutes lift it");
+    for m in [p.ma, p.mb] {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
+/// A verdict the host pushes "for ten minutes" is the world's ten minutes:
+/// it is over when the host's clock says so, asleep or not.
+#[tokio::test(start_paused = true)]
+async fn a_host_verdict_ttl_counts_the_time_asleep() {
+    let p = pair().await;
+    p.ma.set_gate(
+        Scope::UnknownLink,
+        GateVerdict::Refuse("test_refuse"),
+        Duration::from_mins(10),
+    )
+    .unwrap();
+    let verdict = || p.ma.sh.rec.verdict_for(LinkHandle(u64::MAX), None, false);
+    assert_eq!(verdict(), GateVerdict::Refuse("test_refuse"));
+    assert!(p.ma.suspend(Duration::from_secs(5)).await);
+    step_by(&p.clock, 3_600_000, 600_000).await;
+    p.ma.resume().await;
+    assert_eq!(verdict(), GateVerdict::Allow, "the hour asleep counted");
+    for m in [p.ma, p.mb] {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}

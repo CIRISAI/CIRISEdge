@@ -889,6 +889,10 @@ impl Mesh {
             onion,
             layer_idle_timeout,
         } = cfg;
+        // Time spent suspended is not time: every deadline in the runtime is
+        // read on this clock (see `mesh::awake`).
+        let awake = super::awake::AwakeClock::new(clock);
+        let clock: Arc<dyn Clock> = awake.clone();
         if let Some(idle) = layer_idle_timeout {
             if !idle_covers(idle, driver.replicate.readvertise_max_ms) {
                 return Err(MeshError::IdleTimeoutTooShort);
@@ -989,7 +993,9 @@ impl Mesh {
         let (mail_cmd, mail_cmd_rx) = mpsc::channel::<MailInput>(MAIL_CMDS);
         let prefer_for_mail = prefer.clone();
         let host_counters = Arc::clone(&driver.counters);
-        let rec = Arc::new(Recorder::new(clock.clone()));
+        // The recorder's gate verdicts expire on the host's clock: a host's
+        // "for ten minutes" is the world's ten minutes, asleep or not.
+        let rec = Arc::new(Recorder::new(awake.host()));
         let peer_stats = Arc::new(PeerStats::with_recorder(Arc::clone(&rec)));
         // HOOKUP direct: the wire and its task, before events are taken.
         let (notice_tx, notice_rx) = mpsc::channel::<DirectNotice>(64);
@@ -1095,7 +1101,7 @@ impl Mesh {
             links_out,
             links_rx: Mutex::new(Some(links_rx)),
             dial_tx,
-            life: LifeState::new(gate, clock.clone()),
+            life: LifeState::new(gate, awake.clone()),
             shutdown_tx,
             inner: Mutex::new(Inner {
                 links: HashMap::new(),
@@ -1298,12 +1304,15 @@ impl Mesh {
         if let Some(r) = sh.rooms.clone() {
             let (sh2, mut sd) = (Arc::clone(&sh), shutdown_rx.clone());
             let quiet = sh.life.quiet.subscribe();
+            // The host stamps a room key's age with its own clock, and a key is
+            // kept for a window of the world's time: the sweep reads the same.
+            let host = sh.life.awake.host();
             sh.spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
-                        () = tick_unless_quiet(&mut tick, &quiet) => match r.on_tick(sh2.clock.now_ms()).await {
+                        () = tick_unless_quiet(&mut tick, &quiet) => match r.on_tick(host.now_ms()).await {
                             Ok(events) => {
                                 for e in events {
                                     if sh2.rooms_tx.try_send(e).is_err() {
@@ -1542,7 +1551,7 @@ async fn dial_loop(
                     sh.recent_dials
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(destination, tokio::time::Instant::now());
+                        .insert(destination, sh.life.awake.instant());
                     let sh2 = Arc::clone(&sh);
                     let gate = Arc::clone(&sh.life.gate);
                     sh.spawn(async move {
@@ -2246,8 +2255,11 @@ async fn mail_loop(
     let mut live = tokio::time::interval(MAIL_LIVE_EVERY);
     live.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let quiet = sh.life.quiet.subscribe();
+    // An envelope's ttl is the world's time, asleep or not: the mailbox reads
+    // the host's clock, not the awake one.
+    let host = sh.life.awake.host();
     loop {
-        let now = sh.clock.now_ms();
+        let now = host.now_ms();
         let sleep = wire.next_wake().map_or(MAIL_LIVE_EVERY, |at| {
             Duration::from_millis(at.saturating_sub(now))
         });
@@ -2260,7 +2272,7 @@ async fn mail_loop(
             () = sleep_unless_quiet(sleep, &quiet) => MailInput::Tick,
             () = wait_true(&mut shutdown) => return,
         };
-        let now = sh.clock.now_ms();
+        let now = host.now_ms();
         wire.handle(input, now);
         // Each membership ask is answered from the store: the mailbox's "room"
         // is a room KEY's thumbprint, `room_of_key` gives its group, and the
@@ -2276,7 +2288,7 @@ async fn mail_loop(
                     room: ask.room,
                     member,
                 },
-                sh.clock.now_ms(),
+                host.now_ms(),
             );
         }
     }
@@ -2645,7 +2657,7 @@ impl MediaLinks for RuntimeMedia {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.wanted.remove(peer);
         if let Some(d) = st.dests.get(peer).copied() {
-            st.last_used.insert(d, tokio::time::Instant::now());
+            st.last_used.insert(d, self.sh.life.awake.instant());
         }
     }
 }
@@ -2659,7 +2671,7 @@ fn media_fallback_if_needed(sh: &Arc<Shared>, dest: [u8; 16]) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .no_media
         .get(&dest)
-        .is_some_and(|until| *until > tokio::time::Instant::now());
+        .is_some_and(|until| *until > sh.life.awake.instant());
     if !barred {
         return;
     }
@@ -2707,7 +2719,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
             () = tick_unless_quiet(&mut tick, &quiet) => {}
             () = wait_true(&mut shutdown) => return,
         }
-        let now = tokio::time::Instant::now();
+        let now = sh.life.awake.instant();
         // Resolve the peers a call wants to destinations.
         let unresolved: Vec<PeerRef> = {
             let st = sh
@@ -3134,7 +3146,7 @@ async fn media_caller_standing(
 /// wait). With an unshaped identity link to it the call rides that link now;
 /// otherwise the call waits, named, and asks again.
 fn media_standing_wait(sh: &Arc<Shared>, dest: [u8; 16]) {
-    let now = tokio::time::Instant::now();
+    let now = sh.life.awake.instant();
     let have_unshaped = {
         let stash = sh
             .stash
@@ -3172,7 +3184,7 @@ fn media_standing_wait(sh: &Arc<Shared>, dest: [u8; 16]) {
 /// that fails twice in a row is taken not to open media links, and a call to
 /// it rides its identity link if that is not shaped.
 fn media_dial_failed(sh: &Arc<Shared>, dest: [u8; 16]) {
-    let now = tokio::time::Instant::now();
+    let now = sh.life.awake.instant();
     let barred = {
         let mut st = sh
             .media_state
@@ -3394,9 +3406,10 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 let dial = st.dialling.remove(&dest).map(|t| {
-                                    u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
+                                    u64::try_from(sh.life.awake.since(t).as_millis())
+                                        .unwrap_or(u64::MAX)
                                 });
-                                st.last_used.insert(dest, tokio::time::Instant::now());
+                                st.last_used.insert(dest, sh.life.awake.instant());
                                 dial
                             };
                             // The call sees a member's link go down before the
@@ -3692,7 +3705,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(&d)
-                    .is_some_and(|t| t.elapsed() < CROSSING_WINDOW)
+                    .is_some_and(|t| sh.life.awake.since(*t) < CROSSING_WINDOW)
             });
             let verdict = destination.map(|d| {
                 let (tx, rx) = oneshot::channel();
@@ -5155,7 +5168,7 @@ impl MeshHandle {
         ttl: Duration,
     ) -> Result<(), GateError> {
         let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
-        let until = self.sh.clock.now_ms().saturating_add(ttl_ms);
+        let until = self.sh.life.awake.host().now_ms().saturating_add(ttl_ms);
         self.sh.rec.set_gate(scope, verdict, until)
     }
 

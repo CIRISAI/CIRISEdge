@@ -30,7 +30,7 @@
 //!   `note_removal` and `set_archive_window` through it.
 //! * The runtime's existing periodic tick (the one that feeds `DialEvent::Tick`,
 //!   `node.rs` near the dialler tick) also calls
-//!   `rooms.on_tick(sh.clock.now_ms()).await` and forwards each returned
+//!   `rooms.on_tick(now_ms)` (on the host's clock, which counts the time asleep) and forwards each returned
 //!   [`RoomsOut`] to the host's event stream: `MintDue` (the host mints,
 //!   grants the remaining recipients) and `Expired` (telemetry).
 //! * The host calls `note_removal(room, now_ms)` when a member is removed, resigns
