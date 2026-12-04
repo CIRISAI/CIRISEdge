@@ -818,6 +818,10 @@ pub struct CallCore {
     link_member: HashMap<LinkId, MemberIx>,
     down_since: BTreeMap<MemberIx, u64>,
     lost_reported: HashSet<MemberIx>,
+    /// Attendees whose own signed end of a stream said they left (`Left` or
+    /// `Backgrounded`): they are not lost and not to be reached, until they
+    /// bind a stream again.
+    left_peers: HashSet<PeerRef>,
     own: BTreeMap<StreamId, OwnMeta>,
     subscribed: HashSet<StreamId>,
     bound_streams: BTreeMap<StreamId, MemberIx>,
@@ -884,6 +888,7 @@ impl CallCore {
             link_member: HashMap::new(),
             down_since: BTreeMap::new(),
             lost_reported: HashSet::new(),
+            left_peers: HashSet::new(),
             own: BTreeMap::new(),
             subscribed: HashSet::new(),
             bound_streams: BTreeMap::new(),
@@ -1869,13 +1874,19 @@ impl CallCore {
             self.lost_reported.insert(m);
             if let Some(mem) = self.members.get(m as usize) {
                 let peer = mem.peer.clone();
-                if self.attendees.contains(&peer) {
+                // A signed leave is a leave, not a loss (FSD/AV_CALL_API.md
+                // section 12): `Lost` is for no leg and no signed end.
+                if self.attendees.contains(&peer) && !self.left_peers.contains(&peer) {
                     out.push(CoreOut::Event(CallEvent::AttendeeLost { peer }));
                 }
             }
         }
         // Stranded: attendees to reach, a link to none.
-        let others = self.attendees.iter().filter(|p| **p != self.me).count();
+        let others = self
+            .attendees
+            .iter()
+            .filter(|p| **p != self.me && !self.left_peers.contains(*p))
+            .count();
         if others > 0 && self.links.is_empty() {
             let since = *self.stranded_since.get_or_insert(now_ms);
             if !self.stranded_reported && now_ms.saturating_sub(since) >= STRANDED_AFTER_MS {
@@ -2033,6 +2044,17 @@ impl CallCore {
             .map(|m| m.peer.clone());
         if bound.publisher == self.me_ix {
             return;
+        }
+        if let Some(p) = &publisher_peer {
+            match &bound.end {
+                Some(end) if end.how.is_leave() => {
+                    self.left_peers.insert(p.clone());
+                }
+                Some(_) => {}
+                None => {
+                    self.left_peers.remove(p);
+                }
+            }
         }
         self.bound_streams.insert(bound.stream, bound.publisher);
         let mut t = Vec::new();
