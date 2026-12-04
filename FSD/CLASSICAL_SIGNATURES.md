@@ -70,7 +70,7 @@ refused, not held.
 |---|---|---|---|
 | R1 | **Sender.** The MLS sender inside `message` is a leaf whose vouch is by the row signer. The comparison goes through the leaf's vouch, not through any id the row claims. | commit, key_package, welcome | `mls_commit_signer_mismatch`, `mls_key_package_signer_mismatch`, `mls_welcome_signer_mismatch` |
 | R2 | **Group id and suite.** An `mls:commit` row states `mls = { gen, suite }` always (CC M5′; admission refuses a row without it, and it must equal the `mls` of the roster version the row's `refs.head` names). The group id inside `message` equals the id derived from the room and the row's `gen` (with the call, for a call group), and the suite of `message` equals the row's `suite`. The row's 32-byte `group` member is removed. A call group's Commit row carries `call`, the 32 bytes the host mints as the call's id (CC 2.6.1.11), present exactly on a call group's Commit; absent means the room's chat group. | commit, welcome | `mls_row_group_mismatch`, `mls_row_suite_mismatch` |
-| R3 | **Tree source.** The member tree a node checks is derived from the row's own `message` (a Welcome's ratchet tree, a Commit's path). No path accepts a tree supplied beside the row. | commit, welcome | `mls_tree_not_from_row` |
+| R3 | **Tree source.** The member tree a node checks is derived from the row's own `message`, or is the blob the Welcome's cited Commit names by digest. It is never supplied beside the row. Which of the two is a property of the suite (CC M7): in a first-suite group the tree rides the Welcome; in a second-suite group the tree extension is off and the tree is the blob. | commit, welcome | `mls_tree_not_from_row` |
 | R4 | **Every leaf.** The vouch check runs on every LeafNode a Commit carries: the committer's new leaf and each leaf it adds or updates. A leaf is refused when its vouch is absent, ended, for another room, for another leaf key, or under a key that is not the member's. A lapsed leaf's signature is accepted on exactly an Update that replaces it. | commit | `mls_leaf_unvouched` |
 | R5 | **Welcome.** The Welcome's row signer is the committer of the Commit the row cites under `cites`; that Commit stands; and the joiner refuses a GroupInfo whose signer leaf is not that committer's vouched leaf. The row is placed at `self` with the joiner named, so only the joiner and the committer's own nodes hold it; a Welcome offered to any other node is refused before the door. A refused Welcome leaves no group held. | welcome | `mls_welcome_not_by_committer` |
 | R7 | **Vouch suite.** A vouch counts for a leaf only where its `suite` equals the suite the group's roster head states. A call group's suite is the room head's suite, read at the call's head. A vouch whose leaf key width does not match its suite is refused. | commit, key_package, welcome | `leaf_vouch_presentation_invalid` (width); `mls_vouch_suite_mismatch` |
@@ -214,14 +214,19 @@ Until both are modelled, CC's transition table marks MLS suite change as a gap.
 
 ### 6.2 The Welcome and the leaf bound
 
-A Welcome carries the whole ratchet tree, and a statement is capped at 1 MiB. By estimate (not
-measured) that fits about 136 leaves with today's leaf and about 80 with a composite leaf. A
-composite leaf is workable only with one of: the tree carried outside the Welcome and named by
-digest, or a stated lower leaf bound.
+A first-suite Welcome carries the whole ratchet tree, and a statement is capped at 1 MiB. By estimate
+(not yet measured) that fits about 136 leaves.
 
-The bound of 130 leaves used in edge's planning is in no normative text and no source. CC is opening
-a ledger row for a leaf bound. Until it is ruled, edge refuses nothing by leaf count; an oversized
-Welcome is refused by the statement cap.
+A second-suite group does not carry the tree in the Welcome (CC M7). The committer places the exact
+serialized tree of the group after the Commit as a blob, chunked where it exceeds the inline size.
+The Commit's row names it in `evidence_refs`, and the blob's audience is the Commit row's. Every
+Welcome of that Commit joins with that tree. The library refuses a tree whose hash is not the tree
+hash inside the signed GroupInfo, so a wrong tree cannot be substituted. A Welcome therefore no
+longer bounds a second-suite group's size, and the roll's release needs no blob change for this.
+
+CC's text states no leaf bound; it is an open ledger row. The bound of 130 leaves used in edge's
+planning is in no normative text and no source. Edge refuses nothing by leaf count; an oversized
+first-suite Welcome is refused by the statement cap.
 
 ### 6.3 The request and join proof
 
@@ -277,11 +282,11 @@ RFC's known answer. P4's known-answer tests use the RFC's.
 | Step | Owner | What | Exit check |
 |---|---|---|---|
 | P0 | edge | Send CC what it needs for P1: the suite and scheme numbers that upstream and the drafts already have; whether the MLS library can join from a tree delivered apart from the Welcome; and the measured size of a KeyPackage, an add-one Commit and a Welcome at 8, 32 and 130 leaves. | CC has all three. |
-| P1 | CC | Assign the new suite number and the composite leaf signature scheme number (done, section 8.0). State the successor head and the downgrade rule (Kernel's model), the refusal of 8.3, and the tree by digest: one blob per Commit, named in the Commit row's `evidence_refs` with the room as audience, so the row's composite signature binds it and every joiner reaches it through the Commit its Welcome cites; a leaf bound is the fallback. R3 then reads "from the row's `message`, or from the blob the row names by digest". | The numbers and the texts are in a tagged CC. |
+| P1 | CC | Assign the new suite number and the composite leaf signature scheme number (done, section 8.0). State the successor head and the downgrade rule (Kernel's model), the refusal of 8.3, and the tree by digest (done, CC M7; section 6.2). R3 then reads "from the row's `message`, or from the blob the row names by digest". | The numbers and the texts are in a tagged CC. |
 | P2 | Kernel | Model the successor statement and the downgrade rule. Correct the `mls:welcome` signer cell. | The model's refusing cases are in the Kernel's tests at a tag. |
 | P3 | Verify | The leaf vouch carries a leaf key of the suite's width (32 bytes under 0x004D, 1,984 under the new suite) and the vouch's suite is one of the suites in force. | A vouch under each suite verifies; a vouch whose key width does not match its suite is refused. |
 | P4 | edge (MLS library fork) | The new suite and scheme in the traits crate; composite key generation, sign and verify in the provider, over Verify's composite; a composite signer in edge. | Known-answer tests for the scheme; a group of three is created, added to, removed from and rejoined under the new suite. |
-| P5 | persist | Admit the vouch under the new suite and the successor statement; carry the tree by digest if P1 chose that form. | Persist's tests for each at a tag. |
+| P5 | persist | Admit the vouch under the new suite and the roster head's `mls` member for the second suite; serve the tree blob to the Commit row's audience. | Persist's tests for each at a tag. |
 | P6 | edge | Section 8.2 for one room, and the hard stop of section 8.3. | The two-node and three-node witnesses of 8.2 and 8.3 pass in the gate. |
 | P7 | server, clients | Release on the edge release that carries P6. | A node on that release reports both suites as run. |
 
