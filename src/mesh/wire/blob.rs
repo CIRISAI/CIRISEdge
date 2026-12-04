@@ -1110,7 +1110,9 @@ impl BlobWire {
             pending_since: HashMap::new(),
             events: ev_tx,
             disc: DiscPlane::new(),
-            disc_sends: JoinSet::new(),
+            disc_out: HashMap::new(),
+            disc_waiting: VecDeque::new(),
+            disc_tickets: HashMap::new(),
         };
         (Self { tx, count }, blobs, task)
     }
@@ -1185,6 +1187,14 @@ struct LinkRec {
     facts: LinkFacts,
 }
 
+/// A set on its way out, a piece at a time.
+struct DiscSend {
+    bytes: Arc<[u8]>,
+    total: u32,
+    offset: usize,
+    piece: usize,
+}
+
 /// The task that owns both books. See [`BlobWire::new`].
 pub struct BlobWireTask {
     /// True while the node is suspended: no timer runs.
@@ -1241,8 +1251,13 @@ pub struct BlobWireTask {
     events: mpsc::Sender<BlobEvent>,
     /// The disclosure-set fetches (CC 2.6.1.10).
     disc: DiscPlane,
-    /// Tasks sending a set's pieces, one per fetch served.
-    disc_sends: JoinSet<()>,
+    /// Sets being sent, piece by piece, each piece through the pacer on a
+    /// gate ticket as a blob piece is.
+    disc_out: HashMap<(LinkHandle, u32), DiscSend>,
+    /// Fetches waiting for a gate ticket.
+    disc_waiting: VecDeque<(LinkHandle, u32)>,
+    /// The gate ticket of each disclosure piece in flight.
+    disc_tickets: HashMap<u64, (LinkHandle, u32)>,
     /// When each (holder, row) transfer first found the sender's receipt
     /// missing.
     pending_since: HashMap<(PeerRef, RowId), u64>,
@@ -1410,7 +1425,6 @@ impl BlobWireTask {
                     self.expire_pending();
                     self.reask_gated();
                 }
-                Some(_) = self.disc_sends.join_next(), if !self.disc_sends.is_empty() => {}
             }
             while let Some(i) = self.local.pop_front() {
                 self.handle(i);
@@ -1610,6 +1624,9 @@ impl BlobWireTask {
         let s = self.serve_in(ServeIn::Link { link, up: None });
         self.run_serve(s);
         self.waiting_pieces.retain(|(l, _, _)| *l != link);
+        self.disc_waiting.retain(|(l, _)| *l != link);
+        self.disc_out.retain(|(l, _), _| *l != link);
+        self.disc_tickets.retain(|_, (l, _)| *l != link);
         // A peer can hold more than one link (identity, scoped, call).
         // Only the closing of the one the books use ends the peer; when
         // another is up, the peer moves to it (newest first) and its
@@ -1766,9 +1783,9 @@ impl BlobWireTask {
 
     /// The store answered a fetch served here.
     fn disc_served(&mut self, link: LinkHandle, tag: u32, set: Option<Vec<u8>>, wait: bool) {
-        let (Some(bytes), Some(out), Some(piece_max)) = (
+        let (Some(bytes), true, Some(piece_max)) = (
             set,
-            self.hub.out(link),
+            self.hub.out(link).is_some(),
             self.links.get(&link).map(|(_, r)| r.facts.piece_max),
         ) else {
             // One answer for every case, a store that could not say yet
@@ -1782,42 +1799,83 @@ impl BlobWireTask {
             self.send_link(link, BlobFrame::DiscMiss { tag });
             return;
         };
-        let (done, count) = (self.tx.clone(), Arc::clone(&self.count));
         let piece = piece_max.clamp(1, crate::blob::wire::MAX_PIECE_LEN);
-        self.disc_sends.spawn(async move {
-            let Ok(total) = u32::try_from(bytes.len()) else {
-                let _ = done
-                    .send(BlobIn::DiscSent {
-                        link,
-                        tag,
-                        whole: false,
-                    })
-                    .await;
-                return;
-            };
-            let mut whole = true;
-            let mut offset = 0usize;
-            while offset < bytes.len() {
-                let end = (offset + piece).min(bytes.len());
-                let Some(chunk) = bytes.get(offset..end) else {
-                    whole = false;
-                    break;
-                };
-                let frame = Frame::Blob(BlobFrame::DiscPiece {
-                    tag,
-                    offset: u32::try_from(offset).unwrap_or(u32::MAX),
-                    total,
-                    bytes: Arc::from(chunk),
-                });
-                if out.send(frame).await.is_err() {
-                    count(SEND_FAILED);
-                    whole = false;
-                    break;
-                }
-                offset = end;
-            }
-            let _ = done.send(BlobIn::DiscSent { link, tag, whole }).await;
+        let Ok(total) = u32::try_from(bytes.len()) else {
+            self.disc.serve_done(link, tag);
+            self.send_link(link, BlobFrame::DiscMiss { tag });
+            return;
+        };
+        self.disc_out.insert(
+            (link, tag),
+            DiscSend {
+                bytes: Arc::from(bytes),
+                total,
+                offset: 0,
+                piece,
+            },
+        );
+        self.disc_pump(link, tag);
+    }
+
+    /// Offer the next piece of a set to the pacer on a gate ticket, or wait
+    /// for one. One piece is out at a time per fetch.
+    fn disc_pump(&mut self, link: LinkHandle, tag: u32) {
+        let Some(send) = self.disc_out.get(&(link, tag)) else {
+            return;
+        };
+        let end = (send.offset + send.piece).min(send.bytes.len());
+        let Some(chunk) = send.bytes.get(send.offset..end) else {
+            self.disc_finish(link, tag, false);
+            return;
+        };
+        let frame = Frame::Blob(BlobFrame::DiscPiece {
+            tag,
+            offset: u32::try_from(send.offset).unwrap_or(u32::MAX),
+            total: send.total,
+            bytes: Arc::from(chunk),
         });
+        let Some(gate_ticket) = self.gate.try_acquire(link) else {
+            self.count(GATE_WAIT);
+            if !self.disc_waiting.contains(&(link, tag)) {
+                self.disc_waiting.push_back((link, tag));
+            }
+            return;
+        };
+        let Ok(encoded) = frame.encode() else {
+            self.gate.release(gate_ticket);
+            self.disc_finish(link, tag, false);
+            return;
+        };
+        let unit = Queued::new(Class::Blob, link, Arc::from(encoded), Lane::Channel, None)
+            .with_ticket(gate_ticket);
+        self.disc_tickets.insert(gate_ticket, (link, tag));
+        if self.pacer.offer(unit).is_err() {
+            self.disc_tickets.remove(&gate_ticket);
+            self.count(PACER_REFUSED);
+            self.disc_finish(link, tag, false);
+        }
+    }
+
+    fn disc_finish(&mut self, link: LinkHandle, tag: u32, whole: bool) {
+        self.disc_out.remove(&(link, tag));
+        self.local.push_back(BlobIn::DiscSent { link, tag, whole });
+    }
+
+    /// A disclosure piece left the pacer (or was dropped).
+    fn disc_piece_done(&mut self, link: LinkHandle, tag: u32, sent: bool) {
+        if !sent {
+            self.disc_finish(link, tag, false);
+            return;
+        }
+        let Some(send) = self.disc_out.get_mut(&(link, tag)) else {
+            return;
+        };
+        send.offset = (send.offset + send.piece).min(send.bytes.len());
+        if send.offset >= send.bytes.len() {
+            self.disc_finish(link, tag, true);
+        } else {
+            self.disc_pump(link, tag);
+        }
     }
 
     fn command(&mut self, cmd: Cmd) {
@@ -2015,6 +2073,10 @@ impl BlobWireTask {
             self.count(PIECE_DROPPED);
         }
         let (PaceDone::Sent { ticket } | PaceDone::Dropped { ticket, .. }) = d;
+        let sent = matches!(d, PaceDone::Sent { .. });
+        if let Some((link, tag)) = self.disc_tickets.remove(&ticket) {
+            self.disc_piece_done(link, tag, sent);
+        }
         if let Some(serve_ticket) = self.piece_tickets.remove(&ticket) {
             self.sent_to_serve(serve_ticket);
         }
@@ -2022,6 +2084,10 @@ impl BlobWireTask {
         let waiting: Vec<_> = self.waiting_pieces.drain(..).collect();
         for (link, t, frame) in waiting {
             self.offer_piece(link, t, frame);
+        }
+        let disc: Vec<_> = self.disc_waiting.drain(..).collect();
+        for (link, tag) in disc {
+            self.disc_pump(link, tag);
         }
     }
 

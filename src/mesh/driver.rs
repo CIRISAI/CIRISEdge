@@ -1329,6 +1329,61 @@ mod tests {
         link.b.await.unwrap();
     }
 
+    /// Catches a second gate that disagrees with the presenter: a Want for a
+    /// statement the store's `may_receive` cannot decide (a bundle voice or a
+    /// key record has no row to be decided on) is still answered with the
+    /// statement, because `get_for_peer` is the only gate on a Want.
+    #[tokio::test]
+    async fn a_want_for_a_statement_may_receive_cannot_decide_is_answered_with_it() {
+        let a = node("urn:a");
+        let (id, row) = a.put(b"a bundle voice");
+        a.mem.wait_until(
+            row,
+            crate::store_port::WaitKind::Other(Arc::from("undecided")),
+        );
+        let (to_a, a_in) = mpsc::channel(8);
+        let (a_out, mut from_a) = mpsc::channel(8);
+        let (stop, stop_rx) = watch::channel(false);
+        let cfg = DriverConfig {
+            link_rate: None,
+            counters: Arc::clone(&a.counters),
+            ..dcfg()
+        };
+        let task = tokio::spawn(run_peer(
+            PeerChannels {
+                peer: PeerRef::new("urn:b"),
+                frames_in: a_in,
+                frames_out: a_out,
+            },
+            Arc::clone(&a.port),
+            a.wake.subscribe(),
+            Arc::clone(&a.wake),
+            Arc::new(SystemClock::new()),
+            cfg,
+            None,
+            stop_rx,
+        ));
+        to_a.send(Frame::Want {
+            ids: vec![crate::mesh::frame::StatementId(id.0)],
+        })
+        .await
+        .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(f) = from_a.recv().await {
+                if let Frame::Row { statement_id, .. } = f {
+                    if statement_id.0 == id.0 {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await;
+        assert_eq!(got, Ok(true), "the voice was answered");
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
+
     /// Catches a refusal that tells why: a `None` from the store (unknown id,
     /// peer outside the audience, row still waiting) is one token and a Miss,
     /// and nothing else is sent for the row.

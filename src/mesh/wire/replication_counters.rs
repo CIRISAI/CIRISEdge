@@ -48,7 +48,7 @@
 //! | ids in Wants received / sent | `mesh_want_ids_received` / `mesh_want_ids_sent` |
 //! | rows served: count, body bytes | `mesh_row_served`, `mesh_row_served_bytes` |
 //! | rows received (wanted): count, body bytes | `mesh_row_received`, `mesh_row_received_bytes` |
-//! | wanted but not given: not held / No / Waiting | `mesh_serve_not_found`, `mesh_serve_no`, `mesh_serve_waiting` |
+//! | wanted but not given: not held | `mesh_serve_not_found` |
 //! | accord frames sent | `mesh_accord_row_sent`, `mesh_accord_object_sent` |
 //!
 //! Young and slice ids come from the repeating pass (`mesh_readvertise_ids_young`,

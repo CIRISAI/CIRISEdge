@@ -137,9 +137,38 @@ async fn an_unknown_id_a_non_audience_peer_and_a_waiting_row_are_answered_identi
         f.a.store
             .get_for_peer(&PeerRef::new("not-a-key"), &f.id)
             .await;
+    // A row the engine holds but answers wait for: the outsider node never
+    // held the room's head, so the chat row waits there, parked, for it. The
+    // fixture proves the row is waiting (the port names what it waits on)
+    // before it asks, so the answer below is not one of the other cases.
+    let put = f
+        .outsider
+        .store
+        .put(Arc::from(&f.bare[..]), None)
+        .await
+        .expect("put");
+    assert!(
+        matches!(put, PutOutcome::Waiting { .. }),
+        "the row must be waiting for the fixture to mean anything: {put:?}"
+    );
+    assert!(
+        f.outsider
+            .store
+            .held_reason(&f.row)
+            .await
+            .unwrap()
+            .is_some(),
+        "the port names what the row waits on"
+    );
+    let waiting = f
+        .outsider
+        .store
+        .get_for_peer(&PeerRef::new(&f.b.key), &f.id)
+        .await;
     assert!(unknown.is_none(), "{unknown:?}");
     assert!(stranger.is_none(), "{stranger:?}");
     assert!(matches!(nobody, Ok(None)), "{nobody:?}");
+    assert!(matches!(waiting, Ok(None)), "{waiting:?}");
 }
 
 /// Each statement of a multi-signer row (the founding) comes back by its own

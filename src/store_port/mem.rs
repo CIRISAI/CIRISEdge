@@ -1008,10 +1008,20 @@ impl StorePort for MemStore {
 
     async fn get_for_peer(
         &self,
-        _peer: &PeerRef,
+        peer: &PeerRef,
         id: &StatementId,
     ) -> Result<Option<Statement>, PortError> {
         self.lock().counters.gets_for_peer += 1;
+        // The presenter's own gate: a peer outside the row's audience is
+        // handed nothing, the same answer as an unknown id.
+        {
+            let g = self.lock();
+            if let Some(row) = g.stmt_row.get(id).and_then(|r| g.rows.get(r)) {
+                if matches!(&row.audience, Audience::Keys(k) if !k.contains(peer)) {
+                    return Ok(None);
+                }
+            }
+        }
         if self
             .refuse_peer_gets
             .load(std::sync::atomic::Ordering::Relaxed)

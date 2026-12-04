@@ -298,6 +298,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_disclosure_rewant` | `src/mesh/replicate.rs` |
 | `mesh_disclosure_rewant_capped` | `src/mesh/late_reader.rs` |
 | `mesh_disclosure_rewant_dropped` | `src/mesh/replicate.rs` |
+| `mesh_disclosure_rewant_late` | `src/mesh/replicate.rs` |
+| `mesh_disclosure_rewant_late_forgotten` | `src/mesh/replicate.rs` |
 | `mesh_disclosure_rewant_missed` | `src/mesh/replicate.rs` |
 | `mesh_disclosure_rewant_row` | `src/mesh/late_reader.rs` |
 | `mesh_disclosure_set_kept` | `src/mesh/wire/disclosure.rs` |
@@ -564,11 +566,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_sealed_ack` | `src/mesh/frame.rs` |
 | `mesh_sealed_recipients` | `src/mesh/frame.rs` |
 | `mesh_serve_miss` | `src/mesh/replicate.rs` |
-| `mesh_serve_no` | `src/mesh/replicate.rs` |
 | `mesh_serve_not_found` | `src/mesh/replicate.rs` |
 | `mesh_serve_overflow` | `src/mesh/replicate.rs` |
 | `mesh_serve_too_large` | `src/mesh/replicate.rs` |
-| `mesh_serve_waiting` | `src/mesh/replicate.rs` |
 | `mesh_shape_answer_mismatch` | `src/mesh/shape/book.rs` |
 | `mesh_shape_answer_unexpected` | `src/mesh/peer.rs` |
 | `mesh_shape_asked_idle` | `src/mesh/shape/book.rs` |
