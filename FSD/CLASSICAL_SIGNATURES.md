@@ -75,7 +75,7 @@ refused, not held.
 | R5 | **Welcome.** The Welcome's row signer is the committer of the Commit the row cites under `cites`; that Commit stands; and the joiner refuses a GroupInfo whose signer leaf is not that committer's vouched leaf. The row is placed at `self` with the joiner named, so only the joiner and the committer's own nodes hold it; a Welcome offered to any other node is refused before the door. A refused Welcome leaves no group held. | welcome | `mls_welcome_not_by_committer` |
 | R7 | **Vouch suite.** A vouch counts for a leaf only where its `suite` equals the suite the group's roster head states. A call group's suite is the room head's suite, read at the call's head. A vouch whose leaf key width does not match its suite is refused. | commit, key_package, welcome | `leaf_vouch_presentation_invalid` (width); `mls_vouch_suite_mismatch` |
 | R8 | **Joiner seated.** A Welcome counts only where its joiner is seated at the head its cited Commit names. | welcome | `mls_welcome_joiner_not_seated` |
-| R9 | **Disjoint keys.** A leaf's signature key is a separate key the device's MLS library generates and holds. A leaf key equal to its vouch's signer key is refused: a leaf key is never a device key, a roster key or a room key, and a statement's key is never a leaf key (CC M8). | commit, key_package, welcome | `mls_leaf_key_is_statement_key` |
+| R9 | **Disjoint keys.** A leaf's signature key is a separate key the device's MLS library generates and holds. A leaf key equal to its vouch's signer key is refused: a leaf key is never a device key, a roster key or a room key, and a statement's key is never a leaf key (CC M8′.2). | commit, key_package, welcome | `mls_leaf_key_is_statement_key` |
 | R10 | **KeyPackage suite.** An `mls:key_package` row states `suite` (77 or 61517) always (CC M9; admission refuses a row without it). The suite inside the KeyPackage's `message` equals the row's `suite`, and the vouch for its leaf states the same suite. A Commit spends only a KeyPackage whose `suite` equals the Commit's `mls.suite`, so a reader that reads no MLS byte counts a spend the same way a member does. | key_package, commit | `mls_row_suite_mismatch`, `mls_vouch_suite_mismatch`; `mls_key_package_suite_mismatch` (a Commit spending one of another suite) |
 | R6 | **Nothing outside a row.** No MLS handshake message, proposal or Welcome is applied unless it is the `message` of a row. A standalone or external proposal that arrives outside a Commit's row is refused. Edge sends no MLS application messages: chat is statements, and live media is section 5. | all | `mls_message_outside_row` |
 
@@ -278,9 +278,13 @@ No public number exists for this composite in the MLS or TLS registries (checked
 both are private to this network. The roster member `suite` takes 77 or 61517 and no other value.
 The first suite is refused once the second is in a roster version's past.
 
-Inside MLS the composite signs the MLS `SignContent` bytes as its message, with the empty context
-(CC M8): the label inside the message separates MLS's uses, and R9 keeps leaf keys and statement keys
-disjoint, so no signature of one kind can be replayed as the other.
+Inside MLS the composite signs the MLS `SignContent` bytes as its message, with the context
+`CEG-mls-sign/1` (the 14 ASCII bytes, length byte 0x0e) in the composite's own context field (CC M8′,
+which supersedes M8's empty context). A statement's signature keeps the empty context. So a leaf
+signature and a statement signature differ in the composite's signed prefix whatever key signed them,
+and the separation does not rest on any parser telling the two signed forms apart. A context cannot
+be added once rooms have moved, which is why it is set before the first one does. R9 stays as a
+second, independent separation. The first suite is unchanged: plain Ed25519 has no context.
 
 Verify's composite is byte for byte the published standard's (RFC 10073,
 id-MLDSA65-Ed25519-SHA512: the same prefix, label, ordering and pre-hash), and Verify replays the
@@ -391,7 +395,7 @@ This section is updated by the commit that lands each item.
 | A6 (the roster head states group and suite), R7, R8 | Ruled (CC M4). Not started. Group ids move from the `/2` labels to `/3` with a generation. |
 | A7 (`wrap_algorithm` read and refused) | Not started. |
 | A5 (the reads R1 needs) | Persist is adding both on 62.0.5. Edge builds the door against the seam and wires the pin when persist sends its head. |
-| Section 8, step P4 (the second suite in the MLS library) | Runs in the openmls fork, in local commits not yet pushed or tagged. The RFC 10073 Appendix E vector verifies through the provider with the empty context; a three-member group runs create, add, remove and rejoin; the cross-suite refusals fire at the sender. **Limit:** the fork's own test suite does not build (a dependency conflict in its workspace that predates this work), so the evidence that the first suite is unchanged is the harness's own first-suite group test, not the library's tests. Still owed for claim 3's date: the 130-member sizes and the second suite's, the same lifecycle with composite-signed vouches and the door rules on, and the commits pushed. |
+| Section 8, step P4 (the second suite in the MLS library) | Runs in the openmls fork. Pushed to the fork as branch `ciris/suite-f04d`, untagged. As built there the provider signs with the empty context, which CC M8′ has since replaced: the provider must pass `CEG-mls-sign/1`, which needs a context parameter on Verify's composite sign and verify, and the lifecycle is rerun after it. The RFC 10073 Appendix E vector verifies through the provider with the empty context; a three-member group runs create, add, remove and rejoin; the cross-suite refusals fire at the sender. **Limit:** the fork's own test suite does not build (a dependency conflict in its workspace that predates this work), so the evidence that the first suite is unchanged is the harness's own first-suite group test, not the library's tests. Still owed for claim 3's date: the 130-member sizes and the second suite's, the same lifecycle with composite-signed vouches and the door rules on, and the context of M8′. |
 | Section 8, the other steps | Not started. Draft until CC signs off. |
 | Whether persist or the Kernel also compares a row's signer with the MLS sender | Answered by persist: neither does, for any of the three rows. The binding lives only in edge's door. |
 | The Kernel's signer table gives `mls:welcome` the cell `self`, though a Welcome's subject is the joiner and its signer the committer | Not called by persist today. Raised with CC, since a literal reading would refuse every Welcome. |
