@@ -301,3 +301,361 @@ async fn node_mls_parks_while_suspended_and_reads_the_change_on_resume() {
     assert!(l.w.reads() > r0, "the change is read on resume");
     l.done().await;
 }
+
+// ---- two running nodes ----------------------------------------------------
+
+/// One member: its own node (store, link, clock, sealed room state) and the
+/// events its host is told.
+struct Member {
+    s: super::tests::Spec,
+    mesh: MeshHandle,
+    clock: Arc<ManualClock>,
+    room_state: Arc<MemoryRoomStateStore>,
+    ev: mpsc::Receiver<MlsOut>,
+}
+
+/// The node's link keys, as `spec` makes them from the seed (a restarted node
+/// takes its place on the net again under the same keys).
+fn link_keys(s: &super::tests::Spec) -> crate::mesh::link::PeerKeys {
+    crate::mesh::link::PeerKeys {
+        reticulum_x25519: sha(&[s.seed.as_slice(), b"rns-x25519"].concat()),
+        reticulum_ed25519: sha(&[s.seed.as_slice(), b"rns-ed25519"].concat()),
+    }
+}
+
+/// Start (or restart) `s`'s node with the MLS runtime over `room_state`, and
+/// install the member's seat, as a host does at start.
+async fn run_member(
+    w: &World,
+    s: super::tests::Spec,
+    prefer: Vec<[u8; 16]>,
+    clock: Arc<ManualClock>,
+    room_state: Arc<MemoryRoomStateStore>,
+    name: &str,
+) -> Member {
+    let mut cfg = config(&s, s.layer.clone(), prefer);
+    // No readvertise within the test: a row reaches the peer only because
+    // its writer announced it (the runtime's own rows included).
+    cfg.driver = super::tests::driver_cfg(
+        5,
+        crate::mesh::replicate::ReplicateConfig {
+            readvertise_ms: 3_600_000,
+            ..super::tests::fast()
+        },
+    );
+    cfg.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+    cfg.wire.room_state = Some(Arc::clone(&room_state) as _);
+    cfg.wire.mls = Some(MlsWireConfig::new(
+        Arc::clone(&w.door) as Arc<dyn LeafDoorPort>
+    ));
+    let mesh = Mesh::start(cfg).await.unwrap();
+    let ev = mesh.mls_events().expect("the MLS events, taken once");
+    mesh.mls_install_seat(&room(), seat(name)).await.unwrap();
+    Member {
+        s,
+        mesh,
+        clock,
+        room_state,
+        ev,
+    }
+}
+
+/// A member's node on `net`: its store's MLS rows are judged by the shared
+/// ledger (the Kernel's reading), and its readings see only the rows its own
+/// store holds, which reach it by replication.
+fn member_spec(w: &World, net: &MemNet, name: &'static str, byte: u8) -> super::tests::Spec {
+    let s = spec(net, name, byte);
+    let own = Arc::downgrade(&s.store);
+    s.store.mls_by(w.store_holding(Arc::new(move |r| {
+        own.upgrade().is_some_and(|m| m.holds_row(r))
+    })));
+    s
+}
+
+impl Member {
+    async fn next(&mut self, what: &str, want: impl Fn(&MlsOut) -> bool) -> MlsOut {
+        loop {
+            let e = tokio::time::timeout(Duration::from_secs(30), self.ev.recv())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{}: never told: {what}\ncounts: {:#?}",
+                        self.s.me,
+                        self.mesh.mls().unwrap().counts()
+                    )
+                })
+                .expect("the event queue is open");
+            if want(&e) {
+                return e;
+            }
+        }
+    }
+
+    async fn chat(&self) -> Option<crate::rooms::mls::RoomGroup> {
+        self.mesh
+            .mls()
+            .unwrap()
+            .group(&GroupRef::Chat { room: room() })
+            .await
+            .unwrap()
+    }
+
+    fn counted(&self, token: &str) -> u64 {
+        self.mesh.mls().unwrap().counted(token)
+    }
+
+    /// Stop the node; what it holds at rest (store, sealed room state) stays.
+    async fn stop(
+        self,
+    ) -> (
+        super::tests::Spec,
+        Arc<ManualClock>,
+        Arc<MemoryRoomStateStore>,
+    ) {
+        self.mesh.shutdown(Duration::from_secs(2)).await;
+        (self.s, self.clock, self.room_state)
+    }
+}
+
+/// A failure bound on a real condition (never a pass by time).
+async fn until_true<F, Fut>(what: &str, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..600 {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("never true: {what}");
+}
+
+/// The exporter's stream DEK of the chat group a member holds, at its epoch.
+async fn dek(
+    m: &Member,
+    stream: crate::call::types::StreamId,
+) -> (u64, crate::call::inner::StreamDek) {
+    let g = m.chat().await.expect("holds the chat group");
+    let (epoch, seed) = g.stream_key_seed().await.unwrap();
+    let d = crate::rooms::mls::stream_key::dek_of(seed.as_bytes(), stream, epoch).unwrap();
+    (epoch, crate::call::inner::StreamDek::new(*d))
+}
+
+/// Would catch, end to end over replication between two running nodes (no
+/// readvertise: a row travels because its writer announced it): an
+/// invitation whose KeyPackage never reaches the founder; an Add, Commit or
+/// Welcome that is placed but never announced or never applied; a Commit
+/// recorded under a row that is not the store's (its successor then names a
+/// `prev` no member holds); two members
+/// that hold different keys at one epoch; a restart that loses the group, or
+/// that re-reads its own Welcome and counts it unopened; a removal the removed
+/// member never learns of.
+#[tokio::test]
+async fn node_mls_two_running_nodes_hold_one_chat_group_through_join_restart_and_removal() {
+    use crate::call::inner::{open_inner, seal_inner};
+    use crate::call::types::StreamId;
+    use crate::mesh::wire::mls::{MLS_GROUP_LEFT, MLS_WELCOME_OPENED};
+    use crate::rooms::mls::welcome_wrap::MLS_WELCOME_UNOPENED;
+
+    let w = world();
+    let net = MemNet::new(7);
+    let (sa, sb) = (
+        member_spec(&w, &net, "alice", 0xa1),
+        member_spec(&w, &net, "bob", 0xb2),
+    );
+    super::tests::learn(&sa, &sb);
+    super::tests::learn(&sb, &sa);
+    let now = i64::try_from(NOW).unwrap();
+    let b_dest = sb.dest;
+    let mut a = run_member(
+        &w,
+        sa,
+        vec![b_dest],
+        Arc::new(ManualClock::with_wall(0, now)),
+        Arc::new(MemoryRoomStateStore::new()),
+        "alice",
+    )
+    .await;
+    let mut b = run_member(
+        &w,
+        sb,
+        vec![],
+        Arc::new(ManualClock::with_wall(0, now)),
+        Arc::new(MemoryRoomStateStore::new()),
+        "bob",
+    )
+    .await;
+    until_true("the two nodes are attributed", || async {
+        a.mesh.knows_peer(&b.s.me) && b.mesh.knows_peer(&a.s.me)
+    })
+    .await;
+
+    // The invitation: alice founds the room; bob accepts, and his KeyPackage
+    // row reaches alice's store by replication.
+    a.mesh.mls_start_chat_group(&room()).await.unwrap();
+    let kp = b.mesh.mls_accept_invitation(&room()).await.unwrap();
+    until_true("bob's KeyPackage row reaches alice", || async {
+        a.s.store.holds_row(&kp.row)
+    })
+    .await;
+
+    // The Add, its Commit and the Welcome: alice reads the roster, commits;
+    // the Welcome reaches bob, who joins at the same epoch.
+    a.mesh
+        .mls_note_roster(&room(), roster("alice", &["bob"], &[]))
+        .await
+        .unwrap();
+    a.next("the Add", |e| matches!(e, MlsOut::Epoch { epoch: 1, .. }))
+        .await;
+    let joined = b
+        .next("joined", |e| matches!(e, MlsOut::Joined { .. }))
+        .await;
+    assert_eq!(
+        joined,
+        MlsOut::Joined {
+            group: GroupRef::Chat { room: room() },
+            epoch: 1
+        }
+    );
+    assert_eq!(b.counted(MLS_WELCOME_OPENED), 1);
+
+    // One group, one key: what alice seals under her epoch-1 DEK, bob opens
+    // under his.
+    let stream = StreamId([7; 32]);
+    let (ea, ka) = dek(&a, stream).await;
+    let (eb, kb) = dek(&b, stream).await;
+    assert_eq!((ea, eb), (1, 1));
+    let sealed = seal_inner(&ka, stream, ea, 0, false, b"one group").unwrap();
+    assert_eq!(
+        open_inner(&kb, stream, eb, 0, &sealed).unwrap().plaintext,
+        b"one group"
+    );
+
+    // A restart: bob's node stops and starts again over what it holds at
+    // rest. The group is restored, not re-joined, and its own Welcome, read
+    // again, is not a refusal.
+    let (sb, clock_b, state_b) = b.stop().await;
+    let mut sb = sb;
+    sb.layer = net.node_with_keys(sb.dest, link_keys(&sb));
+    // A restarted node dials the peer it knows (the frozen awake clock runs
+    // no redial at alice).
+    let mut b = run_member(&w, sb, vec![a.s.dest], clock_b, state_b, "bob").await;
+    until_true("bob is attributed again", || async {
+        a.mesh.knows_peer(&b.s.me) && b.mesh.knows_peer(&a.s.me)
+    })
+    .await;
+    let f0 = b.mesh.mls().unwrap().rounds().0;
+    b.mesh.store_changed();
+    until_true("bob reads what he holds", || async {
+        b.mesh.mls().unwrap().rounds().0 > f0
+    })
+    .await;
+    let (eb, kb) = dek(&b, stream).await;
+    assert_eq!(eb, 1, "the group is restored at its epoch");
+    assert_eq!(
+        open_inner(&kb, stream, eb, 0, &sealed).unwrap().plaintext,
+        b"one group",
+        "with its keys"
+    );
+    assert_eq!(b.counted(MLS_WELCOME_OPENED), 0, "restored, not re-joined");
+    assert_eq!(
+        b.counted(MLS_WELCOME_UNOPENED),
+        0,
+        "its own Welcome is not a refusal"
+    );
+
+    // The removal: alice reads bob removed; after the window on her awake
+    // clock she commits; the Commit reaches bob, who has left.
+    a.mesh
+        .mls_note_roster(&room(), roster("alice", &[], &["bob"]))
+        .await
+        .unwrap();
+    a.clock.advance(crate::mesh::wire::mls::MLS_COALESCE_MS);
+    a.next("the removal", |e| {
+        matches!(e, MlsOut::Epoch { epoch: 2, .. })
+    })
+    .await;
+    if tokio::time::timeout(Duration::from_secs(20), async {
+        while !matches!(b.ev.recv().await, Some(MlsOut::Left { .. }) | None) {}
+    })
+    .await
+    .is_err()
+    {
+        let short = |r: &RowId| format!("{:02x}{:02x}", r.0[0], r.0[1]);
+        let ledger: Vec<String> = w
+            .commits()
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} prev={:?} held_by_b={}",
+                    short(&c.row),
+                    c.prev.as_ref().map(short),
+                    b.s.store.holds_row(&c.row)
+                )
+            })
+            .collect();
+        let g = b.chat().await.unwrap();
+        let stated: Vec<String> = g
+            .stated_trees()
+            .await
+            .keys()
+            .map(|r| short(&RowId(*r)))
+            .collect();
+        let ga = a.chat().await.unwrap();
+        let a_stated: Vec<String> = ga
+            .stated_trees()
+            .await
+            .keys()
+            .map(|r| short(&RowId(*r)))
+            .collect();
+        eprintln!(
+            "alice stated: {a_stated:?} head: {:?} epoch: {} kp row {} counts {:#?}",
+            ga.head_row().await.map(|r| short(&RowId(r))),
+            ga.epoch().await,
+            short(&kp.row),
+            a.mesh.mls().unwrap().counts()
+        );
+        panic!(
+            "bob never told: left\nledger commits: {ledger:#?}\nbob stated: {stated:?} head: {:?} epoch: {}\nbob counts: {:#?}",
+            g.head_row().await.map(|r| short(&RowId(r))),
+            g.epoch().await,
+            b.mesh.mls().unwrap().counts()
+        );
+    }
+    assert_eq!(b.counted(MLS_GROUP_LEFT), 1);
+    let (ea2, ka2) = dek(&a, stream).await;
+    assert_eq!(ea2, 2);
+    let later = seal_inner(&ka2, stream, ea2, 0, false, b"after").unwrap();
+    assert!(
+        open_inner(&kb, stream, ea2, 0, &later).is_err(),
+        "the removed member's last key opens nothing after"
+    );
+    a.mesh.shutdown(Duration::from_secs(2)).await;
+    b.mesh.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a runtime that wakes on its own announce: a round that placed
+/// rows bumps the node's change count once, and that bump alone runs no
+/// further full round (it would read the store again for nothing).
+#[tokio::test]
+async fn node_mls_the_runtimes_own_announce_wakes_no_round() {
+    let l = lone("alice").await;
+    // The first round and the seat's round (its wake is a stored permit).
+    l.until("the start-up rounds", || l.rounds().0 >= 2).await;
+    l.timer_rounds(2).await;
+    let (f0, placed0) = (l.rounds().0, l.mesh.mls().unwrap().rows_placed());
+    let c0 = l.mesh.change_count();
+    l.mesh.mls_start_chat_group(&room()).await.unwrap();
+    l.full_round_since(f0).await;
+    assert!(
+        l.mesh.mls().unwrap().rows_placed() > placed0,
+        "the round placed rows"
+    );
+    // The loop went back to waiting several times since.
+    l.timer_rounds(4).await;
+    assert_eq!(l.mesh.change_count(), c0 + 1, "announced once");
+    assert_eq!(l.rounds().0, f0 + 1, "and its own announce ran no round");
+    l.done().await;
+}

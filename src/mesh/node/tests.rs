@@ -73,10 +73,10 @@ impl ProofVerifier for FakeVerifier {
 /// One test node before it is started.
 pub(super) struct Spec {
     name: &'static str,
-    me: PeerRef,
+    pub(super) me: PeerRef,
     kid: [u8; 32],
-    dest: [u8; 16],
-    seed: [u8; 32],
+    pub(super) dest: [u8; 16],
+    pub(super) seed: [u8; 32],
     pub(super) store: Arc<MemStore>,
     pub(super) layer: Arc<MemLink>,
     route: NodeRoute,
@@ -145,7 +145,7 @@ fn know(at: &Spec, of: &Spec) {
 }
 
 /// `at` learns the route of `of` when it applies of's route row.
-fn learn(at: &Spec, of: &Spec) {
+pub(super) fn learn(at: &Spec, of: &Spec) {
     at.store.route_on_apply(
         format!("route:{}", of.name).as_bytes(),
         of.me.clone(),
@@ -153,7 +153,7 @@ fn learn(at: &Spec, of: &Spec) {
     );
 }
 
-fn fast() -> ReplicateConfig {
+pub(super) fn fast() -> ReplicateConfig {
     fast_scaled(1)
 }
 
@@ -170,7 +170,7 @@ fn fast_scaled(k: u64) -> ReplicateConfig {
     }
 }
 
-fn driver_cfg(tick_ms: u64, replicate: ReplicateConfig) -> DriverConfig {
+pub(super) fn driver_cfg(tick_ms: u64, replicate: ReplicateConfig) -> DriverConfig {
     DriverConfig {
         link_rate: None,
         row_book: None,
