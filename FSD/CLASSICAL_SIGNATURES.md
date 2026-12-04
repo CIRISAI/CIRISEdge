@@ -75,11 +75,20 @@ chain R1 closes is: MLS sender leaf key, to the vouch for that leaf key, to the 
 signer speaks for, to the party the row's signer speaks for. Only edge's door, which reads the MLS
 bytes, can make the first step.
 
-**The result of the read.** `party_at` answers a person, or the key itself when the key is on no
-roster (an agent key reads as itself). R1 passes when the party of the row's signer at the row equals
-the party of the vouch's signer at the vouch, for any one live vouch of the sender's leaf key. Two
-different unresolved keys never match. A row not yet held makes the message wait: it is not applied
-and not refused. No live vouch is a refusal.
+**The result of the reads.** `party_at` answers `Person(p)` or `Unresolved(k)`. A key on no roster
+(an agent key, a room key) reads as `Person` of itself. `Unresolved` means the key speaks for no
+party: two selves hold it, or it was revoked in the row's past. `mls_leaf_vouches` answers every
+vouch for the leaf key in the row's past, each `Live`, `Lapsed` (ended by its term alone) or
+`NotLive`.
+
+- R1 passes when, for any one `Live` vouch of the sender's leaf key, the party of the row's signer
+  at the row and the party of the vouch's signer at the vouch are the same `Person`.
+- `Unresolved` on either side is a refusal. The vouch check does not stand in for it.
+- A `Lapsed` vouch passes R1 only for an Update that replaces that leaf (R4).
+- A row not yet held makes the message wait: it is not applied and not refused.
+- No vouch, or only `NotLive` ones, is a refusal.
+- In a private room the reading of a room key is believed and not yet witnessed by persist. Until
+  that witness passes, R1 in a private room is unverified.
 
 **One comparison, by person.** R1 is one function that all three sites call. It takes the verified
 row signer and the MLS sender's leaf key, finds the vouch for that leaf key in that room, and answers
@@ -238,7 +247,7 @@ and one exit check; a step is done when its check passes, not when its code merg
 | Step | Owner | What | Exit check |
 |---|---|---|---|
 | P0 | edge | Send CC what it needs for P1: the suite and scheme numbers that upstream and the drafts already have; whether the MLS library can join from a tree delivered apart from the Welcome; and the measured size of a KeyPackage, an add-one Commit and a Welcome at 8, 32 and 130 leaves. | CC has all three. |
-| P1 | CC | Assign the new suite number and the composite leaf signature scheme number. State the successor head and the downgrade rule (Kernel's model), the refusal of 8.3, and the tree by digest: a blob the Welcome's row names in `evidence_refs`, so the row's composite signature binds it, with a leaf bound as the fallback. R3 then reads "from the row's `message`, or from the blob the row names by digest". | The numbers and the texts are in a tagged CC. |
+| P1 | CC | Assign the new suite number and the composite leaf signature scheme number. State the successor head and the downgrade rule (Kernel's model), the refusal of 8.3, and the tree by digest: one blob per Commit, named in the Commit row's `evidence_refs` with the room as audience, so the row's composite signature binds it and every joiner reaches it through the Commit its Welcome cites; a leaf bound is the fallback. R3 then reads "from the row's `message`, or from the blob the row names by digest". | The numbers and the texts are in a tagged CC. |
 | P2 | Kernel | Model the successor statement and the downgrade rule. Correct the `mls:welcome` signer cell. | The model's refusing cases are in the Kernel's tests at a tag. |
 | P3 | Verify | The leaf vouch carries a leaf key of the suite's width (32 bytes under 0x004D, 1,984 under the new suite) and the vouch's suite is one of the suites in force. | A vouch under each suite verifies; a vouch whose key width does not match its suite is refused. |
 | P4 | edge (MLS library fork) | The new suite and scheme in the traits crate; composite key generation, sign and verify in the provider, over Verify's composite; a composite signer in edge. | Known-answer tests for the scheme; a group of three is created, added to, removed from and rejoined under the new suite. |
@@ -246,8 +255,8 @@ and one exit check; a step is done when its check passes, not when its code merg
 | P6 | edge | Section 8.2 for one room, and the hard stop of section 8.3. | The two-node and three-node witnesses of 8.2 and 8.3 pass in the gate. |
 | P7 | server, clients | Release on the edge release that carries P6. | A node on that release reports both suites as run. |
 
-P0 comes first, then P1. P2, P3 and P4 depend only on P1 and run together. P5 depends on P1, P2 and P3: the successor head is a new family in persist's model, taken from CC's
-text. A second suite in the vouch is an API change in persist, with no stored-data migration. P6
+P0 comes first, then P1. P2, P3 and P4 depend only on P1 and run together. P5 depends on P1, P2 and P3: the successor is the room's roster head carrying two new members, which persist takes
+from CC's text. A second suite in the vouch is an API change in persist, with no stored-data migration. P6
 depends on P4 and P5. P7 depends on P6.
 
 ### 8.2 Moving one room
@@ -262,7 +271,9 @@ half way is visible and can be resumed by any member.
 3. **Name the successor.** The mover places the room's next roster head, `H2`, stating the new group
    and suite (A6). A head may not state a group that an earlier head stated.
 4. **Refuse the old.** For any reader that holds `H2`, an old-group Commit that is not in `H2`'s
-   causal past does not stand. A chain of Commits does not cross groups, and a new-group Commit may
+   causal past does not stand. This is a standing rule read at each reader, not a refusal at the
+   store: the store admits and keeps such a Commit whenever it arrives. A node that applied one
+   before it held `H2` keeps the old group read-only from then on and derives no further key from it. A chain of Commits does not cross groups, and a new-group Commit may
    not spend an old-group KeyPackage. The old group is read-only (A3). The rule does not depend on
    the old-group committer citing the successor, so a member who stays behind cannot keep the old
    group alive by never citing it.
@@ -328,6 +339,7 @@ This section is updated by the commit that lands each item.
 | Item | State |
 |---|---|
 | R1 to R6 in the door, with refusing tests | In progress on the MLS runtime branch. Each rule is first reported as already held or added. |
+| R1 in a private room | Unverified until persist's room-key witness for `party_at` passes. |
 | A2 and A3 (a suite the node does not run) | Not started. A3 waits on A6. |
 | A6 (the roster head states group and suite) | Awaiting the project owner's confirmation. |
 | A7 (`wrap_algorithm` read and refused) | Not started. |
