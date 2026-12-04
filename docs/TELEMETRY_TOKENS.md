@@ -276,6 +276,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_code_dial_too_many` | `src/mesh/wire/anchor.rs` |
 | `mesh_code_dial_waiting_hints` | `src/mesh/wire/anchor.rs` |
 | `mesh_code_dial_waiting_route` | `src/mesh/wire/anchor.rs` |
+| `mesh_dial_duplicate_held` | `src/mesh/dialer.rs` |
 | `mesh_dial_duplicate_link` | `src/mesh/dialer.rs` |
 | `mesh_dial_evicted` | `src/mesh/dialer.rs` |
 | `mesh_dial_full` | `src/mesh/dialer.rs` |
@@ -529,6 +530,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_request_duplicate_id` | `src/mesh/request.rs` |
 | `mesh_request_key_pending` | `src/mesh/request.rs` |
 | `mesh_request_not_a_request` | `src/mesh/request.rs` |
+| `mesh_request_orphan_replaced` | `src/mesh/request.rs` |
 | `mesh_request_orphaned` | `src/mesh/request.rs` |
 | `mesh_request_pending_full` | `src/mesh/request.rs` |
 | `mesh_request_person_rows_key_pending` | `src/mesh/request.rs` |
@@ -731,4 +733,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-722 tokens.
+724 tokens.

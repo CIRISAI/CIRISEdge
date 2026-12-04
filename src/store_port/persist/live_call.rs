@@ -37,6 +37,32 @@ where
     panic!("never true: {what}");
 }
 
+/// Wait until the pair's key records crossed (each end knows the other's
+/// key); on the deadline, fail with both ends' counters and refusals, so the
+/// cause is read, not inferred.
+async fn keyed_or_dump(
+    ma: &crate::mesh::node::MeshHandle,
+    mb: &crate::mesh::node::MeshHandle,
+    a: &RealNode,
+    b: &RealNode,
+    secs: u64,
+) {
+    for _ in 0..secs * 20 {
+        if ma.knows_peer(&PeerRef::new(&b.key)) && mb.knows_peer(&PeerRef::new(&a.key)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "never true: the key records crossed\nA metrics {:?}\nA refusals {:?}\n\
+         B metrics {:?}\nB refusals {:?}",
+        ma.metrics_totals(),
+        ma.refusal_totals(),
+        mb.metrics_totals(),
+        mb.refusal_totals()
+    );
+}
+
 /// Hand every statement of `row` from one store to another through the port.
 async fn copy_row(from: &RealNode, to: &RealNode, row: &RowId) {
     let ids = from.store.statements_of(row).await.unwrap();
@@ -134,10 +160,7 @@ async fn persist_adapter_two_nodes_in_one_room_read_each_other_as_members() {
     ))
     .await
     .unwrap();
-    until("the key records crossed", 30, || async {
-        ma.knows_peer(&PeerRef::new(&b.key)) && mb.knows_peer(&PeerRef::new(&a.key))
-    })
-    .await;
+    keyed_or_dump(&ma, &mb, &a, &b, 30).await;
     let (_text, room) = found_room_for(&a, &b).await;
     for node in [&a, &b] {
         for key in [&a.kid, &b.kid] {

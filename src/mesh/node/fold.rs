@@ -17,7 +17,11 @@
 //!   for the live link to the same destination and sent there
 //!   ([`TOKEN_REISSUED`]). The same request id, kind and payload; a new proof
 //!   over the new link's transcript. The asker's re-proof is what moves the
-//!   other end's state, so nothing moves on a claim alone.
+//!   other end's state, so nothing moves on a claim alone. With no live link
+//!   at the close (a plain drop), the request is proven again the moment a
+//!   link to its destination or its peer is attributed ([`link_up`]). The
+//!   signature is made off the node's lock and off the closing link's
+//!   teardown: a re-issue runs on its own task.
 //! - **At the door**, a request proven again by its own verified key is the
 //!   same request: its answer goes to every live link it was proven on, it is
 //!   never delivered twice, and an answer lost with a link is sent again from
@@ -28,10 +32,14 @@
 //!   new link's handshake must name the same peer key, so the code the owner
 //!   compared is unchanged. The host is told ([`PairingEvent::Moved`]).
 //! - **The host's handles** are remembered closed-to-live ([`Superseded`]):
-//!   `confirm_pairing`, `deny_pairing`, `pairing_code`, `frame_sender` and
-//!   `current_link` take a handle that was folded away and act on the live
-//!   link; a contact-code dial whose link was folded is told
+//!   `frame_sender` and `current_link` take a handle that was folded away and
+//!   act on the live link; a contact-code dial whose link was folded is told
 //!   `CodeDialStatus::Superseded`.
+//! - **A pairing decision binds the request it was shown for.**
+//!   `confirm_pairing`, `deny_pairing` and `pairing_code` on a closed handle
+//!   act only on the join request that handle's code was shown for, wherever
+//!   it moved ([`Moves`]); never on whatever a later request from the same
+//!   key holds on the survivor (`mesh_pairing_unknown_link`).
 //!
 //! The replication hook: a layer that keys state by link and wants to follow a
 //! fold reads `Inner::superseded` (or [`current`]) when its link goes down.
@@ -74,6 +82,10 @@ pub(super) struct Asked {
     pub link: LinkHandle,
     /// The destination it was sent to.
     pub target: [u8; 16],
+    /// The peer that link was attributed to when it went out, if it was: a
+    /// link attributed to that peer later (dialled by either end) carries it
+    /// on.
+    pub peer: Option<PeerRef>,
     /// Its kind.
     pub kind: u32,
     /// The recipient's key thumbprint the proof names.
@@ -120,6 +132,33 @@ impl Superseded {
     }
 }
 
+/// Closed links whose code moved with its held join request, and that
+/// request: a host decision naming the closed link binds that request only.
+#[derive(Debug, Default)]
+pub(super) struct Moves {
+    held: HashMap<LinkHandle, [u8; 16]>,
+    order: VecDeque<LinkHandle>,
+}
+
+impl Moves {
+    /// `from`'s code moved holding `request_id`.
+    pub fn record(&mut self, from: LinkHandle, request_id: [u8; 16]) {
+        if self.held.insert(from, request_id).is_none() {
+            self.order.push_back(from);
+        }
+        while self.order.len() > SUPERSEDED_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.held.remove(&old);
+            }
+        }
+    }
+
+    /// The request `link`'s code was shown for, if it moved.
+    pub fn request_of(&self, link: LinkHandle) -> Option<[u8; 16]> {
+        self.held.get(&link).copied()
+    }
+}
+
 /// The live link `link` names now (see `MeshHandle::current_link`).
 pub(super) fn current(sh: &Shared, link: LinkHandle) -> Option<LinkHandle> {
     let g = sh.lock();
@@ -149,7 +188,7 @@ fn heir_by_peer(sh: &Shared, link: LinkHandle, peer: &PeerRef) -> Option<LinkHan
 /// `link` closed (its entry is already out of the link table). `peer` is its
 /// attribution, if it had one; `door_left` is what the door said of the
 /// requests it carried.
-pub(super) async fn link_closed(
+pub(super) fn link_closed(
     sh: &Arc<Shared>,
     link: LinkHandle,
     peer: Option<&PeerRef>,
@@ -177,7 +216,53 @@ pub(super) async fn link_closed(
                 .count(crate::mesh::request::TOKEN_ORPHANED, Scope::Link(link)),
         }
     }
-    reissue(sh, link).await;
+    let mine: Vec<([u8; 16], Asked)> = sh
+        .lock()
+        .asked
+        .iter()
+        .filter(|(_, a)| a.link == link)
+        .map(|(id, a)| (*id, a.clone()))
+        .collect();
+    spawn_reissue(sh, link, None, mine);
+}
+
+/// This node's request `id` could not go out on `link` (it closed first):
+/// carried on as at a close, on the live link to its destination.
+pub(super) fn carry_on(sh: &Arc<Shared>, link: LinkHandle, id: [u8; 16]) {
+    let mine: Vec<([u8; 16], Asked)> = sh
+        .lock()
+        .asked
+        .get(&id)
+        .filter(|a| a.link == link)
+        .map(|a| vec![(id, a.clone())])
+        .unwrap_or_default();
+    spawn_reissue(sh, link, None, mine);
+}
+
+/// `link` is attributed to `peer` (at `destination`, where known): every
+/// request this node sent that waits on a link now closed, to that
+/// destination or that peer, is proven again here. A plain drop (no other
+/// link at the close) is carried on when a link comes back, whichever end
+/// dials it.
+pub(super) fn link_up(
+    sh: &Arc<Shared>,
+    link: LinkHandle,
+    peer: &PeerRef,
+    destination: Option<[u8; 16]>,
+) {
+    let waiting: Vec<([u8; 16], Asked)> = {
+        let g = sh.lock();
+        g.asked
+            .iter()
+            .filter(|(_, a)| {
+                a.link != link
+                    && !g.links.contains_key(&a.link)
+                    && (Some(a.target) == destination || a.peer.as_ref() == Some(peer))
+            })
+            .map(|(id, a)| (*id, a.clone()))
+            .collect()
+    };
+    spawn_reissue(sh, link, Some(link), waiting);
 }
 
 /// The door says an answered request was proven again by its sender on
@@ -222,8 +307,12 @@ fn follow(sh: &Arc<Shared>, from: LinkHandle, to: LinkHandle, request_id: &[u8; 
         .move_link(from, to, to_peer.as_ref());
     match moved {
         Ok(ev) => {
-            if let Some(r) = sh.lock().held_requests.get_mut(request_id) {
-                r.link = to;
+            {
+                let mut g = sh.lock();
+                if let Some(r) = g.held_requests.get_mut(request_id) {
+                    r.link = to;
+                }
+                g.moves.record(from, *request_id);
             }
             pairing_act(sh, ev, None);
         }
@@ -231,69 +320,97 @@ fn follow(sh: &Arc<Shared>, from: LinkHandle, to: LinkHandle, request_id: &[u8; 
     }
 }
 
-/// Sign again, for a live link to the same destination, every request this
-/// node sent on `link` that is still waiting for its answer.
-async fn reissue(sh: &Arc<Shared>, link: LinkHandle) {
-    let mine: Vec<([u8; 16], Asked)> = sh
-        .lock()
-        .asked
-        .iter()
-        .filter(|(_, a)| a.link == link)
-        .map(|(id, a)| (*id, a.clone()))
-        .collect();
-    for (id, a) in mine {
-        let heir = super::keyed_link_in(sh, &a.target);
-        let Some((h, out, transcript)) = heir.and_then(|(h, out, tr)| {
-            let t = *tr.borrow();
-            t.map(|t| (h, out, t))
-        }) else {
-            sh.rec.count(TOKEN_REISSUE_NO_LINK, Scope::Link(link));
-            continue;
-        };
-        let now = sh.clock.now_ms();
-        let frame = {
-            let mut g = sh.lock();
-            let f = g.pending.reissue(
-                id,
-                a.kind,
-                &a.recipient_kid,
-                Arc::clone(&sh.own_key_record),
-                a.payload.clone(),
-                &transcript,
-                now,
-                |pre| sh.signer.sign(pre),
-            );
-            if matches!(f, Ok(Some(_))) {
-                if let Some(e) = g.asked.get_mut(&id) {
-                    e.link = h;
-                }
-            }
-            f
-        };
-        match frame {
-            Ok(Some(f)) => {
-                if a.kind == JOIN_REQUEST_KIND {
-                    // HOOKUP pairing: the device end shows the code on the
-                    // link it now asks on.
-                    show_pairing_code(sh, h);
-                }
-                if out.send(f).await.is_ok() {
-                    sh.rec.count(TOKEN_REISSUED, Scope::Link(h));
-                } else {
-                    sh.rec.count(TOKEN_REISSUE_NO_LINK, Scope::Link(link));
-                }
-            }
-            // Answered or timed out meanwhile: nothing to send.
-            Ok(None) => {}
-            // The signer refused, or a frame limit: named, the waiter keeps
-            // its deadline.
-            Err(_) => sh.rec.count(TOKEN_REISSUE_FAILED, Scope::Link(link)),
+/// Prove `asked` again, on `to` or else on the live link to each request's
+/// destination, on a task of its own: the closing link's teardown never waits
+/// on another link's queue, and the signature is made under no lock (a
+/// hardware signer may take its time). `origin` scopes the counts.
+fn spawn_reissue(
+    sh: &Arc<Shared>,
+    origin: LinkHandle,
+    to: Option<LinkHandle>,
+    asked: Vec<([u8; 16], Asked)>,
+) {
+    if asked.is_empty() {
+        return;
+    }
+    let sh2 = Arc::clone(sh);
+    sh.spawn(async move {
+        for (id, a) in asked {
+            reissue_one(&sh2, origin, to, id, &a).await;
         }
+    });
+}
+
+async fn reissue_one(
+    sh: &Arc<Shared>,
+    origin: LinkHandle,
+    to: Option<LinkHandle>,
+    id: [u8; 16],
+    a: &Asked,
+) {
+    let heir = match to {
+        Some(on) => {
+            let g = sh.lock();
+            g.links
+                .get(&on)
+                .map(|i| (on, i.out.clone(), i.transcript.clone()))
+        }
+        None => super::keyed_link_in(sh, &a.target),
+    };
+    let Some((heir_link, out, transcript)) = heir.and_then(|(on, tx, tr)| {
+        let keyed = *tr.borrow();
+        keyed.map(|t| (on, tx, t))
+    }) else {
+        sh.rec.count(TOKEN_REISSUE_NO_LINK, Scope::Link(origin));
+        return;
+    };
+    let now = sh.clock.now_ms();
+    if !sh.lock().pending.is_outstanding(&id, now) {
+        // Answered or timed out meanwhile: nothing to send.
+        return;
+    }
+    let signed = crate::mesh::request::PendingRequests::signed_again(
+        id,
+        a.kind,
+        &a.recipient_kid,
+        Arc::clone(&sh.own_key_record),
+        a.payload.clone(),
+        &transcript,
+        |pre| sh.signer.sign(pre),
+    );
+    // The signer refused, or a frame limit: named, the waiter keeps its
+    // deadline.
+    let Ok(frame) = signed else {
+        sh.rec.count(TOKEN_REISSUE_FAILED, Scope::Link(origin));
+        return;
+    };
+    {
+        let mut g = sh.lock();
+        // Answered or timed out while it was signed, or already carried on
+        // to this link by another re-issue: nothing to send.
+        if !g.pending.is_outstanding(&id, sh.clock.now_ms()) {
+            return;
+        }
+        match g.asked.get_mut(&id) {
+            Some(e) if e.link != heir_link => e.link = heir_link,
+            _ => return,
+        }
+    }
+    if a.kind == JOIN_REQUEST_KIND {
+        // HOOKUP pairing: the device end shows the code on the link it now
+        // asks on.
+        show_pairing_code(sh, heir_link);
+    }
+    if out.send(frame).await.is_ok() {
+        sh.rec.count(TOKEN_REISSUED, Scope::Link(heir_link));
+    } else {
+        sh.rec.count(TOKEN_REISSUE_NO_LINK, Scope::Link(origin));
     }
 }
 
-/// A host decision on `link`, or, when its code moved, on the link it moved
-/// to.
+/// A host decision on `link`, or, when `link` is closed and its code moved
+/// holding a join request, on that request wherever it is now: a decision
+/// binds the request it was shown for, never a later one from the same key.
 pub(super) fn decide(
     sh: &Shared,
     link: LinkHandle,
@@ -309,18 +426,26 @@ pub(super) fn decide(
     if !matches!(first, Err(PairingError::UnknownLink)) {
         return first;
     }
-    let chain = sh.lock().superseded.chain(link);
-    let mut book = sh
-        .pairing
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for l in chain {
-        match f(&mut book, l) {
-            Err(PairingError::UnknownLink) => {}
-            r => return r,
-        }
+    match shown_for(sh, link) {
+        Some(at) => f(
+            &mut sh
+                .pairing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            at,
+        ),
+        None => first,
     }
-    first
+}
+
+/// Where the join request `link`'s code was shown for is held now, when
+/// `link` closed and its code moved: the link that holds that same request.
+pub(super) fn shown_for(sh: &Shared, link: LinkHandle) -> Option<LinkHandle> {
+    let id = sh.lock().moves.request_of(link)?;
+    sh.pairing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .holder_of(&id)
 }
 
 #[cfg(test)]

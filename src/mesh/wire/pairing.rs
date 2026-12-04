@@ -412,6 +412,22 @@ impl PairingBook {
             .map(|(l, _)| *l)
     }
 
+    /// The asker replaced `request_id` with a new request (it was left on a
+    /// closed link, and the asker asked again on its live one): a code that
+    /// holds it on a CLOSED link is withdrawn (`Gone`), its request never
+    /// released. A code holding it on a live link is the owner's to decide and
+    /// is left alone.
+    pub fn withdraw_replaced(&mut self, request_id: &[u8; 16]) -> Vec<PairingEvent> {
+        let Some(link) = self.holder_of(request_id) else {
+            return Vec::new();
+        };
+        if !self.is_closed(link) {
+            return Vec::new();
+        }
+        self.slots.remove(&link);
+        vec![PairingEvent::Gone { link }]
+    }
+
     /// Whether `link`'s code waits on a closed link.
     #[must_use]
     pub fn is_closed(&self, link: LinkHandle) -> bool {
