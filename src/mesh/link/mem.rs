@@ -274,6 +274,19 @@ impl MemNet {
     pub fn delay_ms(&self, range: RangeInclusive<u64>) {
         *lock(&self.shared.delay) = (*range.start(), *range.end());
     }
+
+    /// How many link ends `destination` holds now, raw or keyed: a link
+    /// counts from the dial that made it until either end closes it, so a
+    /// link still in its handshake is counted where a node's keyed table
+    /// does not yet hold it.
+    #[must_use]
+    pub fn link_ends(&self, destination: [u8; 16]) -> usize {
+        lock(&self.shared.state)
+            .links
+            .keys()
+            .filter(|(d, _)| *d == destination)
+            .count()
+    }
 }
 
 /// Create one endpoint and the task that delivers its events in order.

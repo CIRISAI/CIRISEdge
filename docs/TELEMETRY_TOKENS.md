@@ -42,6 +42,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_pull_joined` | `src/blob/pull.rs` |
 | `blob_pull_miss_demoted` | `src/blob/pull.rs` |
 | `blob_pull_plan_unusable` | `src/blob/pull.rs` |
+| `blob_pull_rewant_link_folded` | `src/mesh/wire/blob.rs` |
 | `blob_pull_rewant_silence` | `src/blob/pull.rs` |
 | `blob_pull_silent_retired` | `src/blob/pull.rs` |
 | `blob_pull_stale` | `src/blob/pull.rs` |
@@ -305,6 +306,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_hello` | `src/mesh/frame.rs` |
 | `mesh_hidden_register_failed` | `src/mesh/wire/hidden.rs` |
 | `mesh_hidden_table_full` | `src/mesh/hidden/table.rs` |
+| `mesh_link_superseded` | `src/mesh/node/fold.rs` |
 | `mesh_load_announce_held` | `src/mesh/dialer.rs` |
 | `mesh_load_blob_pull_paused` | `src/mesh/pressure.rs` |
 | `mesh_load_bulk_dial_held` | `src/mesh/pressure.rs` |
@@ -447,6 +449,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_pairing_events_dropped` | `src/mesh/node.rs` |
 | `mesh_pairing_expired` | `src/mesh/wire/pairing.rs` |
 | `mesh_pairing_full` | `src/mesh/wire/pairing.rs` |
+| `mesh_pairing_held_link_closed` | `src/mesh/wire/pairing.rs` |
+| `mesh_pairing_move_peer_mismatch` | `src/mesh/wire/pairing.rs` |
+| `mesh_pairing_moved` | `src/mesh/wire/pairing.rs` |
 | `mesh_pairing_no_code` | `src/mesh/node.rs` |
 | `mesh_pairing_no_listener` | `src/mesh/node.rs` |
 | `mesh_pairing_request_gone` | `src/mesh/node.rs` |
@@ -515,10 +520,13 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_readvertise_pass` | `src/mesh/replicate.rs` |
 | `mesh_rep` | `src/store_port/persist/live_call.rs` |
 | `mesh_request` | `src/mesh/frame.rs` |
+| `mesh_request_answer_again` | `src/mesh/request.rs` |
+| `mesh_request_answer_kept` | `src/mesh/node/fold.rs` |
 | `mesh_request_bad_proof` | `src/mesh/gauge.rs` |
 | `mesh_request_duplicate_id` | `src/mesh/request.rs` |
 | `mesh_request_key_pending` | `src/mesh/request.rs` |
 | `mesh_request_not_a_request` | `src/mesh/request.rs` |
+| `mesh_request_orphaned` | `src/mesh/request.rs` |
 | `mesh_request_pending_full` | `src/mesh/request.rs` |
 | `mesh_request_person_rows_key_pending` | `src/mesh/request.rs` |
 | `mesh_request_person_rows_pending_full` | `src/mesh/request.rs` |
@@ -526,6 +534,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_request_person_rows_rate_link` | `src/mesh/request.rs` |
 | `mesh_request_rate_key` | `src/mesh/gauge.rs` |
 | `mesh_request_rate_link` | `src/mesh/gauge.rs` |
+| `mesh_request_reissue_failed` | `src/mesh/node/fold.rs` |
+| `mesh_request_reissue_no_link` | `src/mesh/node/fold.rs` |
+| `mesh_request_reissued` | `src/mesh/node/fold.rs` |
+| `mesh_request_reproven` | `src/mesh/request.rs` |
 | `mesh_response` | `src/mesh/frame.rs` |
 | `mesh_rooms_events_dropped` | `src/mesh/node.rs` |
 | `mesh_rooms_tick_failed` | `src/mesh/node.rs` |
@@ -716,4 +728,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-707 tokens.
+719 tokens.
