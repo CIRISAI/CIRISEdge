@@ -141,9 +141,11 @@ room-key epoch, at most 2^24 chunks. Receivers and member relays check it before
 before opening the inner seal. The inner seal authenticates the room and not the sender, so the
 trailer is the only thing that names the sender of a chunk.
 
-**Position (CC's proposal, accepted by the project owner; CC's ruling text pending):** a chunk is accepted live on
-its Ed25519 trailer, and counts for nothing until a composite-signed stream head covers it: it is
-not evidence, it is not exported, and it is not a kept record.
+**Ruled (CC M3, for CC 5.3.3.5):** "A call media chunk is accepted while live on its Ed25519
+trailer, under an ephemeral key that a composite-signed binding names. A chunk is no evidence, is not
+kept and enters no statement until a composite-signed `stream:head` covers it. A recording, or any
+row built from chunks, takes only chunks a head covers." The backlog stamp, signed by the same chunk
+key, is under the same rule.
 
 **Edge's obligation under that position:** nothing in edge reads a chunk as evidence
 before a head covers it, and no kept stream takes a chunk that no head has covered.
@@ -214,9 +216,11 @@ fail safe when it meets the new suite, and must not be able to hold a room back.
 |---|---|---|
 | A1 | R1 to R6 (section 3). | Until the move, they are what puts the leaf under the composite. |
 | A2 | The suite is read from the row, never assumed. A KeyPackage, vouch or Welcome under a suite the node does not run is refused with `mls_suite_not_run`, and the refusal changes no state of any group the node holds. | An old node that meets a new-suite row loses nothing and learns it must update. |
-| A3 | A node that holds a room's group and receives a Welcome for that room under a suite it does not run reports it to the host (`mls_room_moved_suite`) and keeps its old group read-only: it opens what it holds and sends nothing. | The member sees why the room went quiet, and cannot fork the room by committing on the old group. |
+| A3 | When the room's counted roster head states a group or suite other than the one a node holds, the node reports it to the host (`mls_room_moved_suite`) and keeps its old group read-only: it opens what it holds and sends nothing. The trigger is the roster head, never a Welcome: a Welcome under a suite the node cannot run is unverifiable to it and falls under A2. | The member sees why the room went quiet and can still open the record. A Welcome as trigger would let anyone who can place a row the node cannot check silence the room for old nodes. |
 | A4 | A vouch's term is at most 30 days (CC 5.1). | Every 0x004D leaf lapses by itself within 30 days of the last vouch issued for it. This is the hard stop of section 8. |
 | A5 | The read R1 needs, "the party this signer speaks for at this row", exists at the pinned persist. | R1 cannot be built without it. |
+| A6 | The room's roster head states the room's group and suite. A Commit stands only where its group and suite equal what its `refs.head` states; a head that states no group carries no standing Commit. **A wire addition before the roll; awaiting the project owner's confirmation.** | It is what decides "no second flag day". If heads at the roll state neither, every room must re-head when the move ships. |
+| A7 | Edge reads a key grant's `wrap_algorithm` on every install path. It refuses the classical version 1 string (X25519 only) and refuses a value it does not know. | Without it a classical-only wrap is still readable, and section 9 claim 2 does not hold. |
 
 ## 8. The move to a composite leaf (script; draft until CC signs off)
 
@@ -227,7 +231,8 @@ and one exit check; a step is done when its check passes, not when its code merg
 
 | Step | Owner | What | Exit check |
 |---|---|---|---|
-| P1 | CC | Assign the new suite number and the composite leaf signature scheme number. State the successor statement (section 6.1), the downgrade rule, and either the leaf bound or the tree-by-digest form (section 6.2). | The numbers and the four texts are in a tagged CC. |
+| P0 | edge | Send CC what it needs for P1: the suite and scheme numbers that upstream and the drafts already have; whether the MLS library can join from a tree delivered apart from the Welcome; and the measured size of a KeyPackage, an add-one Commit and a Welcome at 8, 32 and 130 leaves. | CC has all three. |
+| P1 | CC | Assign the new suite number and the composite leaf signature scheme number. State the successor head and the downgrade rule (Kernel's model), the refusal of 8.3, and the tree by digest: a blob the Welcome's row names in `evidence_refs`, so the row's composite signature binds it, with a leaf bound as the fallback. R3 then reads "from the row's `message`, or from the blob the row names by digest". | The numbers and the texts are in a tagged CC. |
 | P2 | Kernel | Model the successor statement and the downgrade rule. Correct the `mls:welcome` signer cell. | The model's refusing cases are in the Kernel's tests at a tag. |
 | P3 | Verify | The leaf vouch carries a leaf key of the suite's width (32 bytes under 0x004D, 1,984 under the new suite) and the vouch's suite is one of the suites in force. | A vouch under each suite verifies; a vouch whose key width does not match its suite is refused. |
 | P4 | edge (MLS library fork) | The new suite and scheme in the traits crate; composite key generation, sign and verify in the provider, over Verify's composite; a composite signer in edge. | Known-answer tests for the scheme; a group of three is created, added to, removed from and rejoined under the new suite. |
@@ -235,7 +240,7 @@ and one exit check; a step is done when its check passes, not when its code merg
 | P6 | edge | Section 8.2 for one room, and the hard stop of section 8.3. | The two-node and three-node witnesses of 8.2 and 8.3 pass in the gate. |
 | P7 | server, clients | Release on the edge release that carries P6. | A node on that release reports both suites as run. |
 
-P1 comes first. P2, P3 and P4 depend only on P1 and run together. P5 depends on P2 and P3. P6
+P0 comes first, then P1. P2, P3 and P4 depend only on P1 and run together. P5 depends on P2 and P3. P6
 depends on P4 and P5. P7 depends on P6.
 
 ### 8.2 Moving one room
@@ -247,27 +252,33 @@ half way is visible and can be resumed by any member.
    its leaf. A node on the new release places both for every room it is in, beside its 0x004D ones.
 2. **Create.** The mover creates the successor group under the new suite with every ready member,
    and places the Commit and one Welcome per member, as rows. R1 to R6 apply to them unchanged.
-3. **Name the successor.** The mover places the room's successor statement, naming the new group
-   and suite.
-4. **Refuse the old.** From the successor statement on, every member refuses a Commit of the old
-   group that has that statement in its past. The old group is read-only.
+3. **Name the successor.** The mover places the room's next roster head, `H2`, stating the new group
+   and suite (A6). A head may not state a group that an earlier head stated.
+4. **Refuse the old.** For any reader that holds `H2`, an old-group Commit that is not in `H2`'s
+   causal past does not stand. A chain of Commits does not cross groups, and a new-group Commit may
+   not spend an old-group KeyPackage. The old group is read-only (A3). The rule does not depend on
+   the old-group committer citing the successor, so a member who stays behind cannot keep the old
+   group alive by never citing it.
 5. **Late members.** A member who was not ready is added to the successor group when it places a
    new-suite KeyPackage, by the same path that re-adds a member today. Until then it holds the old
    group read-only (A3).
 6. **Check.** The room has moved when every current member is a leaf of the successor group. The
    host reads this as a count per room: members, and leaves of the successor.
 
-Two members who start the move at once make two successor statements. The room's rule for
-concurrent statements picks one; the other group is abandoned by the same refusal as step 4. This is
-the case P2's model must cover.
+Two members who start the move at once place two concurrent successor heads. Nothing picks one: no
+Commit of either group stands until a head descends from both. The remedy is a third head, naming
+one of the two groups. Edge waits and never chooses.
 
 ### 8.3 The hard stop
 
 - From the release that carries P6, a node issues no 0x004D vouch whose `valid_until` is after
-  `T + 30 days`.
-- From `T + 30 days`, a node creates no 0x004D group, places no 0x004D KeyPackage and applies no
-  0x004D Commit. Every 0x004D vouch has ended by then, so R4 refuses them without a new rule.
+  `T + 30 days`, and **refuses** one at the leaf's door. Refusing matters: a node that never updated
+  can still issue such a vouch.
+- From `T + 30 days`, a node creates no 0x004D group, and refuses a 0x004D Update, KeyPackage or
+  Commit. So no Update revives a lapsed 0x004D leaf.
 - A room that has not moved by then is read-only until a member on the new release moves it.
+- A date fixed in a release is not how CC retires a suite in general (a suite is added or retired
+  only by a later bundle). CC accepts the release rule for this one move and says so in its text.
 
 ### 8.4 Reading progress
 
@@ -282,13 +293,26 @@ zero under 0x004D.
    and never kept (call media, section 5), or admits a transport link from which no identity is
    taken (section 4). The request proof is composite at the host.
 2. **Confidentiality is post-quantum at the roll** in every place edge seals: X-Wing in MLS, in the
-   per-link seal and in content keys.
+   per-link seal and in content keys. This holds once A7 is built: edge refuses the classical key
+   grant wrap and any wrap it does not know. One gap is recorded and not closed by this document: the
+   private-room body seal carries no version or algorithm member.
 3. **Within 30 days after the roll**, every room's leaf is composite, by the script of section 8,
    and the 30-day vouch term makes the stop hard.
-4. **After the move**, what remains classical-only is the call media trailer and the transport
+4. **After the move**, what remains classical-only is the call media trailer, the backlog stamp and the transport
    library's announce and link proof, each on the terms of item 1. Any recording of call media, or
    any statement built from chunks, needs a composite-signed head first.
-5. **A later change of suite** uses the same script. Nothing in it is specific to this suite pair.
+5. **This script is for this one move.** Its hard stop is a date built into a release. A later
+   change of suite waits for the suites in force to be read from the bundle.
+
+### 9.1 CC's answer (2026-12-05, on this document at bb74e681)
+
+| Claim | Answer |
+|---|---|
+| 1 | Yes, once R1 to R6 are built with the read of A5. |
+| 2 | Holds once A7 is built. |
+| 3 | The design: yes, as corrected in 8.2 and 8.3. The date: not signed until P4's known-answer test and a measured Welcome exist. It rests on a library change no one has built, on sizes that are estimates, and on rooms above about 80 members, which cannot move until the tree travels outside the Welcome. |
+| 4 | Yes. |
+| 5 | Yes, as reworded. |
 
 ## 10. State of the implementation
 
@@ -297,7 +321,9 @@ This section is updated by the commit that lands each item.
 | Item | State |
 |---|---|
 | R1 to R6 in the door, with refusing tests | In progress on the MLS runtime branch. Each rule is first reported as already held or added. |
-| A2 and A3 (a suite the node does not run) | Not started. |
+| A2 and A3 (a suite the node does not run) | Not started. A3 waits on A6. |
+| A6 (the roster head states group and suite) | Awaiting the project owner's confirmation. |
+| A7 (`wrap_algorithm` read and refused) | Not started. |
 | A5 (the read R1 needs) | Asked of persist. |
 | Section 8, steps P1 to P7 | Not started. Draft until CC signs off. |
 | Whether persist or the Kernel also compares a row's signer with the MLS sender | Answered by persist: neither does, for any of the three rows. The binding lives only in edge's door. |
