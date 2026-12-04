@@ -113,7 +113,14 @@ bytes, can make the first step.
 room key speaks for its voice, the voice whose key roster seats it: a room-key-signed vouch or
 KeyPackage row names the head of that voice roster in `refs`, under the role `voice`, and the read
 goes through it (CC 5.1). `Unresolved` means the key speaks for no party: two selves' rosters hold
-it, or no roster head the row names seats it (CC 4.4.3.30). `mls_leaf_vouches` answers every
+it, or no roster head the row names seats it (CC 4.4.3.30). A row signed by a roster
+key of a self (a device) names, under `refs.also.voice`, exactly one head: the newest head of that
+self's key roster in which the signing key is seated (CC M10). Without it nothing puts the device's
+seat in the row's past, the device would read as itself, and two devices of one person would fail
+R1. This holds for all four rows: `mls:commit`, `mls:key_package`, `mls:welcome` and
+`mls:leaf_vouch`. An agent key names none. A row that should name the head and does not has a
+signer that speaks for no party, and R1 refuses it. Persist's producers compute the head; edge
+builds these rows only through them and never sets the member itself. `mls_leaf_vouches` answers every
 vouch this node holds for the leaf key, each `Live`, `Lapsed` (ended by its term alone) or
 `NotLive`. An MLS row names no vouch, so the read follows the Kernel's reading for a Commit: seats
 and key revocations are read in the row's concluded past, vouches and their withdrawals are read as
@@ -495,6 +502,7 @@ This section is updated by the commit that lands each item.
 | A5 (the reads R1 needs) | Persist is adding both on 62.0.5. Edge builds the door against the seam and wires the pin when persist sends its head. |
 | Section 8, step P4 (the second suite in the MLS library) | Runs in the openmls fork. Pushed to the fork as branch `ciris/suite-f04d`, untagged. As built there the provider signs with the empty context, which CC M8′ has since replaced: the provider must pass `CEG-mls-sign/1`, which needs a context parameter on Verify's composite sign and verify, and the lifecycle is rerun after it. The RFC 10073 Appendix E vector verifies through the provider with the empty context; a three-member group runs create, add, remove and rejoin; the cross-suite refusals fire at the sender. **Limit:** the fork's own test suite does not build (a dependency conflict in its workspace that predates this work), so the evidence that the first suite is unchanged is the harness's own first-suite group test, not the library's tests. Still owed for claim 3's date: the 130-member sizes and the second suite's, the same lifecycle with composite-signed vouches and the door rules on, and the context of M8′. |
 | Section 8, the other steps | Not started. Draft until CC signs off. |
+| The roster head a device-signed MLS row names (CC M10) | Ruled. Persist adds it to its producers on 62.0.5; edge's door reads `party_at` as planned and adds a two-devices-of-one-person witness for R1. CC's text and tables follow. |
 | Read against CC rc23 977c8c46 | 2026-12-04. 15 contradictions corrected (sections 2, 3, 4, 5, 6.1, 6.2, 8.1, 8.2), 25 CC obligations added (section 3 table and 3.3, 5, 6.2, 7, 8.0, 8.2, 8.3), and the statements CC does not make marked as edge's. Where this document and that text differ, the text governs. |
 | CC's own transition table against its text | Two stale rows were reported to CC and are corrected at rc23 e6d3bb6f: S17 states the context `CEG-mls-sign/1`, and D11 the `/3` labels with `gen`. |
 | CC's answers at rc23 e6d3bb6f | "Does not stand" is a reading of rows held and never a refusal at the door. A KeyPackage is bound to a suite and not to a generation. The composite's normative reference becomes RFC 10073 in CC's next text; until then CC's citation names the same construction. |
