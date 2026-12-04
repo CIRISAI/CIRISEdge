@@ -485,6 +485,14 @@ pub enum Event<'a> {
     },
     /// The store admitted something new, or an audience changed.
     StoreChanged,
+    /// Statement ids the host learned of from somewhere other than this peer's
+    /// own `Have` (a PERSON_ROWS answer): they run the path a `Have` runs, so
+    /// each is checked, asked for if absent and wanted lowest class first,
+    /// under the session's backlog bound.
+    Offer {
+        /// `(statement id, serving class)`.
+        entries: Vec<(StatementId, u8)>,
+    },
     /// The link to the peer is down.
     LinkDown,
 }
@@ -1055,6 +1063,16 @@ impl PeerSession {
             }
             Event::StoreChanged => self.on_store_changed(&mut a),
             Event::LaneChanged => self.rewind(None, &mut a),
+            Event::Offer { entries } => {
+                let es: Vec<frame::HaveEntry> = entries
+                    .iter()
+                    .map(|(id, class)| frame::HaveEntry {
+                        id: to_wire(*id),
+                        class: *class,
+                    })
+                    .collect();
+                self.on_have(&es, &mut a);
+            }
         }
         self.finish(&mut a);
         a
@@ -6523,5 +6541,54 @@ mod tests {
         let acts = st.changed(&mut s);
         assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 1, "{acts:?}");
         assert!(have_ids(&acts).contains(&sid(1)));
+    }
+
+    /// Would catch an offered id that does not run the path a `Have` runs: ids
+    /// the host learned of are checked, wanted lowest class first, and a
+    /// repeated or already-wanted id is not wanted twice.
+    #[test]
+    fn an_offer_runs_the_path_a_have_runs_and_wants_each_id_once() {
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        let acts = s.on(Event::Offer {
+            entries: vec![
+                (StatementId([2; 32]), 2),
+                (StatementId([1; 32]), 0),
+                (StatementId([2; 32]), 2),
+            ],
+        });
+        let asked: Vec<u8> = acts
+            .iter()
+            .filter_map(|a| match a {
+                Action::Has { statement_id } => Some(statement_id.0[0]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            asked,
+            vec![1, 2],
+            "class 0 first, the repeat not asked twice"
+        );
+        let acts = s.on(Event::Held {
+            statement_id: StatementId([1; 32]),
+            has: false,
+        });
+        assert!(
+            classed(&acts)
+                .iter()
+                .any(|(c, f)| *c == 0 && matches!(f, Frame::Want { ids } if ids.len() == 1)),
+            "{acts:?}"
+        );
+        // An id offered again while it is wanted is not asked about again.
+        let acts = s.on(Event::Offer {
+            entries: vec![(StatementId([1; 32]), 0)],
+        });
+        assert!(!acts.iter().any(|a| matches!(a, Action::Has { .. })));
+        // An id the store holds is not wanted.
+        let acts = s.on(Event::Held {
+            statement_id: StatementId([2; 32]),
+            has: true,
+        });
+        assert!(classed(&acts).is_empty());
     }
 }

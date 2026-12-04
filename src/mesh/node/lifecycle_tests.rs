@@ -583,16 +583,35 @@ async fn critical_pressure_holds_a_new_bulk_dial_until_the_tier_comes_back() {
     }
 }
 
-/// Would catch a loop that keeps a timer running while suspended: with both
-/// nodes suspended, an hour of paused-clock time parks no task, while the same
-/// window on running nodes wakes the runtime constantly.
+async fn per_second(parks: &impl Fn() -> u64, secs: u64) -> Vec<u64> {
+    let mut v = Vec::new();
+    for _ in 0..secs {
+        let b = parks();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        v.push(parks() - b);
+    }
+    v
+}
+
+/// Would catch ANY timer that keeps firing while suspended, named or not.
+/// The measure is runtime parks per virtual second (a park is what a timer
+/// wake costs a phone). Three windows of one hour, stepped by the second:
+/// no nodes at all (the baseline: the test's own sleep), two running nodes,
+/// and the same two nodes suspended. The suspended window must equal the
+/// baseline second for second once the teardown (the first two seconds, where
+/// links close and tasks end) is over: the set of wakes a suspended node owns
+/// is EMPTY. The one thing that can run is an inbound link-up, which is
+/// closed and counted (`mesh_node_link_closed_suspended`, tested apart).
 #[tokio::test(start_paused = true)]
-async fn a_suspended_nodes_loops_make_no_wake_ups() {
+async fn a_suspended_node_owns_no_wake_ups() {
     let parks = || {
         tokio::runtime::Handle::current()
             .metrics()
             .worker_park_count(0)
     };
+    let base = per_second(&parks, 3_600).await;
+    let base_max = *base.iter().max().expect("steps");
+
     let p = pair_custom(
         |l| l,
         |c| {
@@ -602,28 +621,26 @@ async fn a_suspended_nodes_loops_make_no_wake_ups() {
         },
     )
     .await;
-    // The contrast: a minute on running nodes.
-    let before = parks();
-    // An idle runtime on a paused clock parks once per timer it jumps to.
-    tokio::time::sleep(Duration::from_mins(1)).await;
-    let running = parks() - before;
-    assert!(running > 100, "running nodes wake constantly: {running}");
+    let running = per_second(&parks, 60).await;
+    assert!(
+        running.iter().sum::<u64>() > 60 * base_max * 2,
+        "running nodes wake far more than the baseline: {running:?} against {base_max}"
+    );
 
     assert!(p.ma.suspend(Duration::from_secs(5)).await);
     assert!(p.mb.suspend(Duration::from_secs(5)).await);
-    step(&p.clock, 500).await;
-    let before = parks();
-    tokio::time::sleep(Duration::from_hours(1)).await;
-    let suspended = parks() - before;
-    // A handful of one-shot deadlines armed before the suspend may fire (the
-    // peer's redial backoff, a request timeout); no periodic timer runs.
-    assert!(suspended <= 20, "{suspended} parks over the first hour");
-    let before = parks();
-    tokio::time::sleep(Duration::from_hours(1)).await;
-    let steady = parks() - before;
-    // Not zero: a few slow deadlines remain (measured 5 an hour, no loop of
-    // ours named among them); against thousands an hour when running.
-    assert!(steady <= 6, "{steady} parks over the second hour");
+    let susp = per_second(&parks, 3_600).await;
+    let late: Vec<(usize, u64)> = susp
+        .iter()
+        .copied()
+        .enumerate()
+        .skip(2)
+        .filter(|(_, n)| *n > base_max)
+        .collect();
+    assert!(
+        late.is_empty(),
+        "a timer fired while suspended at these seconds (parks above the baseline {base_max}): {late:?}"
+    );
     for m in [p.ma, p.mb] {
         m.shutdown(Duration::from_secs(2)).await;
     }

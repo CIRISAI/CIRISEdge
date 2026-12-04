@@ -38,6 +38,14 @@ pub const TOKEN_PENDING_FULL: &str = "mesh_request_pending_full";
 pub const TOKEN_DUPLICATE_ID: &str = "mesh_request_duplicate_id";
 /// Refusal token: this verified sender key already has a request pending.
 pub const TOKEN_KEY_PENDING: &str = "mesh_request_key_pending";
+/// Refusal token: the sender's key is over the person-lookup lane's budget.
+pub const TOKEN_PERSON_ROWS_RATE_KEY: &str = "mesh_request_person_rows_rate_key";
+/// Refusal token: the link is over the person-lookup lane's budget.
+pub const TOKEN_PERSON_ROWS_RATE_LINK: &str = "mesh_request_person_rows_rate_link";
+/// Refusal token: the person-lookup lane holds the most pending it allows.
+pub const TOKEN_PERSON_ROWS_PENDING_FULL: &str = "mesh_request_person_rows_pending_full";
+/// Refusal token: this key already has a person lookup pending.
+pub const TOKEN_PERSON_ROWS_KEY_PENDING: &str = "mesh_request_person_rows_key_pending";
 /// Refusal token: the proof did not verify. No response.
 pub const TOKEN_BAD_PROOF: &str = "mesh_request_bad_proof";
 /// Count: a pending request was proven again by its own sender on another
@@ -62,6 +70,12 @@ pub const TOKEN_NOT_A_REQUEST: &str = "mesh_request_not_a_request";
 pub const DEFAULT_PER_KEY_PER_WINDOW: u32 = 3;
 /// Default requests per link per window.
 pub const DEFAULT_PER_LINK_PER_WINDOW: u32 = 6;
+/// Person lookups one sender key may make per window (its own lane).
+pub const PERSON_ROWS_PER_KEY_PER_WINDOW: u32 = 6;
+/// Person lookups one link may carry per window (its own lane).
+pub const PERSON_ROWS_PER_LINK_PER_WINDOW: u32 = 12;
+/// Person lookups pending at once, node-wide (its own lane).
+pub const PERSON_ROWS_MAX_PENDING: usize = 8;
 /// Default rate window, in milliseconds.
 pub const DEFAULT_WINDOW_MS: u64 = 60_000;
 /// Default node-wide ceiling on pending requests.
@@ -94,6 +108,21 @@ pub struct RequestDoorConfig {
     pub max_tracked_keys: usize,
     /// Most links tracked at once.
     pub max_tracked_links: usize,
+    /// Kinds with a budget of their own. A kind with no lane uses the shared
+    /// budget above, exactly as before.
+    pub lanes: Vec<(u32, LaneBudget)>,
+}
+
+/// One kind's own budget in the door: it never spends the shared budget, and
+/// the shared budget never spends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneBudget {
+    /// Requests one sender key may make per window in this lane.
+    pub per_key_per_window: u32,
+    /// Requests one link may carry per window in this lane.
+    pub per_link_per_window: u32,
+    /// Most requests of this kind pending at once, node-wide.
+    pub max_pending: usize,
 }
 
 impl Default for RequestDoorConfig {
@@ -106,6 +135,14 @@ impl Default for RequestDoorConfig {
             pending_ttl_ms: DEFAULT_PENDING_TTL_MS,
             max_tracked_keys: DEFAULT_MAX_TRACKED_KEYS,
             max_tracked_links: DEFAULT_MAX_TRACKED_LINKS,
+            lanes: vec![(
+                super::person_rows::PERSON_ROWS_KIND,
+                LaneBudget {
+                    per_key_per_window: PERSON_ROWS_PER_KEY_PER_WINDOW,
+                    per_link_per_window: PERSON_ROWS_PER_LINK_PER_WINDOW,
+                    max_pending: PERSON_ROWS_MAX_PENDING,
+                },
+            )],
         }
     }
 }
@@ -177,6 +214,8 @@ struct PendingEntry {
     /// The key record it came with: a repeat with another record is a
     /// duplicate, refused before any signature work.
     key_record: Arc<[u8]>,
+    /// The lane's kind, or `None` for the shared budget.
+    lane: Option<u32>,
 }
 
 /// An answer remembered for its request's ttl, so a request its sender proves
@@ -190,13 +229,20 @@ struct AnsweredEntry {
     frame: Frame,
 }
 
+/// The rate charges of one budget: per key and per link.
+#[derive(Debug, Default)]
+struct Book {
+    keys: HashMap<String, (u64, u32)>,
+    links: HashMap<LinkHandle, (u64, u32)>,
+}
+
 /// The receive side of the request door.
 #[derive(Debug)]
 pub struct RequestDoor {
     cfg: RequestDoorConfig,
     own_kid: [u8; 32],
-    keys: HashMap<String, (u64, u32)>,
-    links: HashMap<LinkHandle, (u64, u32)>,
+    shared: Book,
+    lanes: HashMap<u32, (LaneBudget, Book)>,
     pending: HashMap<[u8; 16], PendingEntry>,
     answered: HashMap<[u8; 16], AnsweredEntry>,
 }
@@ -266,11 +312,16 @@ impl RequestDoor {
     /// A door for the node whose own 32-byte key thumbprint is `own_kid`. A
     /// proof must have been made for that recipient.
     pub fn new(cfg: RequestDoorConfig, own_kid: [u8; 32]) -> Self {
+        let lanes = cfg
+            .lanes
+            .iter()
+            .map(|(k, b)| (*k, (*b, Book::default())))
+            .collect();
         Self {
             cfg,
             own_kid,
-            keys: HashMap::new(),
-            links: HashMap::new(),
+            shared: Book::default(),
+            lanes,
             pending: HashMap::new(),
             answered: HashMap::new(),
         }
@@ -297,7 +348,7 @@ impl RequestDoor {
     /// request is charged to its sender's key id, and over its budget it is
     /// refused with `Busy`. A request refused by any rate still costs its
     /// link's or key's budget.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn on_request(
         &mut self,
         link: LinkHandle,
@@ -319,25 +370,51 @@ impl RequestDoor {
             return silent(TOKEN_NOT_A_REQUEST);
         };
         let window = now_ms / self.cfg.window_ms.max(1);
-        if !charge(
-            &mut self.links,
-            link,
-            window,
-            self.cfg.per_link_per_window,
-            self.cfg.max_tracked_links,
-        ) {
+        // The kind is read before the signature: a forger who claims a lane's
+        // kind spends only that lane's link budget.
+        let lane = self.lanes.contains_key(kind).then_some(*kind);
+        let (per_key, per_link, max_pending) = match lane.and_then(|k| self.lanes.get(&k)) {
+            Some((b, _)) => (b.per_key_per_window, b.per_link_per_window, b.max_pending),
+            None => (
+                self.cfg.per_key_per_window,
+                self.cfg.per_link_per_window,
+                self.cfg.max_pending,
+            ),
+        };
+        let (tk_rate_key, tk_rate_link, tk_full, tk_key_pending) = if lane.is_some() {
+            (
+                TOKEN_PERSON_ROWS_RATE_KEY,
+                TOKEN_PERSON_ROWS_RATE_LINK,
+                TOKEN_PERSON_ROWS_PENDING_FULL,
+                TOKEN_PERSON_ROWS_KEY_PENDING,
+            )
+        } else {
+            (
+                TOKEN_RATE_KEY,
+                TOKEN_RATE_LINK,
+                TOKEN_PENDING_FULL,
+                TOKEN_KEY_PENDING,
+            )
+        };
+        let (max_keys, max_links) = (self.cfg.max_tracked_keys, self.cfg.max_tracked_links);
+        let book = match lane {
+            Some(k) => &mut self.lanes.get_mut(&k).expect("a lane").1,
+            None => &mut self.shared,
+        };
+        if !charge(&mut book.links, link, window, per_link, max_links) {
             return RequestDecision::Refused {
-                token: TOKEN_RATE_LINK,
+                token: tk_rate_link,
                 respond: busy(attributed, *request_id),
             };
         }
+        let link_count = book.links.get(&link).map_or(0, |e| e.1);
         self.expire(now_ms);
         if let Some(d) = self.repeat(link, frame, transcript, verifier) {
             return d;
         }
-        if self.pending.len() >= self.cfg.max_pending {
+        if self.pending.values().filter(|e| e.lane == lane).count() >= max_pending {
             return RequestDecision::Refused {
-                token: TOKEN_PENDING_FULL,
+                token: tk_full,
                 respond: busy(attributed, *request_id),
             };
         }
@@ -346,10 +423,10 @@ impl RequestDoor {
             GateVerdict::Slow(mult) => {
                 // This link's allowance divided by the multiplier, at least
                 // one: the request just charged already counts in its total.
-                let allowance = (self.cfg.per_link_per_window / u32::from(mult.max(1))).max(1);
-                if self.links.get(&link).is_some_and(|e| e.1 > allowance) {
+                let allowance = (per_link / u32::from(mult.max(1))).max(1);
+                if link_count > allowance {
                     return RequestDecision::Refused {
-                        token: TOKEN_RATE_LINK,
+                        token: tk_rate_link,
                         respond: busy(attributed, *request_id),
                     };
                 }
@@ -371,28 +448,32 @@ impl RequestDoor {
         let Ok(sender_key_id) = verifier.verify(key_record, &preimage, proof) else {
             return silent(TOKEN_BAD_PROOF);
         };
+        let book = match lane {
+            Some(k) => &mut self.lanes.get_mut(&k).expect("a lane").1,
+            None => &mut self.shared,
+        };
         if !charge(
-            &mut self.keys,
+            &mut book.keys,
             sender_key_id.clone(),
             window,
-            self.cfg.per_key_per_window,
-            self.cfg.max_tracked_keys,
+            per_key,
+            max_keys,
         ) {
             return RequestDecision::Refused {
-                token: TOKEN_RATE_KEY,
+                token: tk_rate_key,
                 respond: busy(attributed, *request_id),
             };
         }
-        // One pending request per verified sender key: a second is refused and
-        // does not replace the first. (The pending table is bounded by
-        // `max_pending`, so this scan is too.)
+        // One pending request per verified sender key in a lane: a second is
+        // refused and does not replace the first. (The pending table is
+        // bounded, so this scan is too.)
         if self
             .pending
             .values()
-            .any(|e| e.sender_key_id == sender_key_id)
+            .any(|e| e.lane == lane && e.sender_key_id == sender_key_id)
         {
             return RequestDecision::Refused {
-                token: TOKEN_KEY_PENDING,
+                token: tk_key_pending,
                 respond: busy(attributed, *request_id),
             };
         }
@@ -403,6 +484,7 @@ impl RequestDoor {
                 at_ms: now_ms,
                 sender_key_id: sender_key_id.clone(),
                 key_record: Arc::clone(key_record),
+                lane,
             },
         );
         RequestDecision::Deliver {
@@ -583,7 +665,10 @@ impl RequestDoor {
     /// each request the link carried, with the newest live link it is left on
     /// (`None`: orphaned).
     pub fn on_link_closed(&mut self, link: LinkHandle) -> Vec<([u8; 16], Option<LinkHandle>)> {
-        self.links.remove(&link);
+        self.shared.links.remove(&link);
+        for (_, b) in self.lanes.values_mut() {
+            b.links.remove(&link);
+        }
         let mut out: Vec<([u8; 16], Option<LinkHandle>)> = self
             .pending
             .iter_mut()
@@ -1165,10 +1250,10 @@ mod tests {
         assert_eq!(token(&d.go(L1, &req(1, 1, b"good"), 0, &v)), "delivered");
         assert_eq!(token(&d.go(L1, &req(2, 2, b"good"), 0, &v)), "delivered");
         assert_eq!(token(&d.go(L1, &req(3, 3, b"good"), 0, &v)), TOKEN_RATE_KEY);
-        assert_eq!(d.keys.len(), 2);
+        assert_eq!(d.shared.keys.len(), 2);
         // A later window drops the old entries, so a new key fits.
         assert_eq!(token(&d.go(L1, &req(4, 3, b"good"), 100, &v)), "delivered");
-        assert!(d.keys.len() <= 2);
+        assert!(d.shared.keys.len() <= 2);
 
         let mut d = door(RequestDoorConfig {
             max_tracked_links: 1,
@@ -1181,7 +1266,7 @@ mod tests {
             TOKEN_RATE_LINK
         );
         assert_eq!(token(&d.go(L2, &req(3, 3, b"good"), 100, &v)), "delivered");
-        assert!(d.links.len() <= 1);
+        assert!(d.shared.links.len() <= 1);
     }
 
     /// Catches an expiry that fires early or never, an answer to an expired
@@ -2046,5 +2131,222 @@ mod tests {
         assert_eq!(p.expire(101), vec![[1; 16], [3; 16]]);
         assert_eq!(p.outstanding(), 1);
         assert_eq!(p.expire(151), vec![[2; 16]]);
+    }
+
+    // ---------------------------------------------------------- lanes
+
+    use crate::mesh::bulk::BULK_STATEMENT_KIND;
+    use crate::mesh::node::JOIN_REQUEST_KIND;
+    use crate::mesh::person_rows::PERSON_ROWS_KIND;
+
+    fn reqk(id: u8, key: u8, kind: u32, proof: &[u8]) -> Frame {
+        Frame::Request {
+            request_id: [id; 16],
+            kind,
+            key_record: Arc::from(&[key][..]),
+            payload: vec![1, 2, 3],
+            proof: proof.to_vec(),
+        }
+    }
+
+    fn answer_ok(d: &mut RequestDoor, id: u8) {
+        d.answer(&[id; 16], Status::Ok, Vec::new(), 0).unwrap();
+    }
+
+    /// The shared budget is wide open, the lanes are the defaults.
+    fn laned() -> RequestDoorConfig {
+        big()
+    }
+
+    #[test]
+    fn a_burst_of_person_lookups_leaves_a_bulk_request_admitted() {
+        let v = Fake::new();
+        let mut d = door(laned());
+        for i in 0..20u8 {
+            d.go(L1, &reqk(i, 1, PERSON_ROWS_KIND, b"good"), 0, &v);
+            answer_ok(&mut d, i);
+        }
+        let r = d.go(L1, &reqk(100, 1, BULK_STATEMENT_KIND, b"good"), 0, &v);
+        assert_eq!(token(&r), "delivered");
+    }
+
+    #[test]
+    fn a_burst_of_person_lookups_leaves_a_join_request_admitted() {
+        let v = Fake::new();
+        let mut d = door(laned());
+        for i in 0..20u8 {
+            d.go(L1, &reqk(i, 1, PERSON_ROWS_KIND, b"good"), 0, &v);
+            answer_ok(&mut d, i);
+        }
+        let r = d.go(L1, &reqk(100, 1, JOIN_REQUEST_KIND, b"good"), 0, &v);
+        assert_eq!(token(&r), "delivered");
+    }
+
+    #[test]
+    fn a_pending_person_lookup_does_not_refuse_a_bulk_request_from_the_same_key() {
+        let v = Fake::new();
+        let mut d = door(laned());
+        assert_eq!(
+            token(&d.go(L1, &reqk(1, 1, PERSON_ROWS_KIND, b"good"), 0, &v)),
+            "delivered"
+        );
+        // The reverse holds too: a pending bulk request does not refuse a
+        // person lookup from the same key.
+        assert_eq!(
+            token(&d.go(L1, &reqk(2, 1, BULK_STATEMENT_KIND, b"good"), 0, &v)),
+            "delivered"
+        );
+        assert_eq!(
+            token(&d.go(L1, &reqk(3, 1, PERSON_ROWS_KIND, b"good"), 0, &v)),
+            TOKEN_PERSON_ROWS_KEY_PENDING,
+            "a second pending lookup from one key is the lane's own refusal"
+        );
+        let mut d = door(laned());
+        d.go(L1, &reqk(1, 1, BULK_STATEMENT_KIND, b"good"), 0, &v);
+        assert_eq!(
+            token(&d.go(L1, &reqk(2, 1, PERSON_ROWS_KIND, b"good"), 0, &v)),
+            "delivered"
+        );
+    }
+
+    #[test]
+    fn person_lookups_past_their_lane_are_refused_by_the_lanes_own_token() {
+        let v = Fake::new();
+        let lane = |k, l, p| RequestDoorConfig {
+            lanes: vec![(
+                PERSON_ROWS_KIND,
+                LaneBudget {
+                    per_key_per_window: k,
+                    per_link_per_window: l,
+                    max_pending: p,
+                },
+            )],
+            ..big()
+        };
+        // Per key.
+        let mut d = door(lane(2, 100, 100));
+        for i in 0..2u8 {
+            d.go(L1, &reqk(i, 1, PERSON_ROWS_KIND, b"good"), 0, &v);
+            answer_ok(&mut d, i);
+        }
+        assert_eq!(
+            token(&d.go(L1, &reqk(9, 1, PERSON_ROWS_KIND, b"good"), 0, &v)),
+            TOKEN_PERSON_ROWS_RATE_KEY
+        );
+        // Per link.
+        let mut d = door(lane(100, 2, 100));
+        for i in 0..2u8 {
+            d.go(L1, &reqk(i, i + 1, PERSON_ROWS_KIND, b"good"), 0, &v);
+        }
+        assert_eq!(
+            token(&d.go(L1, &reqk(9, 9, PERSON_ROWS_KIND, b"good"), 0, &v)),
+            TOKEN_PERSON_ROWS_RATE_LINK
+        );
+        // Pending ceiling.
+        let mut d = door(lane(100, 100, 1));
+        d.go(L1, &reqk(1, 1, PERSON_ROWS_KIND, b"good"), 0, &v);
+        assert_eq!(
+            token(&d.go(L2, &reqk(2, 2, PERSON_ROWS_KIND, b"good"), 0, &v)),
+            TOKEN_PERSON_ROWS_PENDING_FULL
+        );
+        // The shared tokens keep meaning the shared budget.
+        assert_ne!(TOKEN_PERSON_ROWS_RATE_KEY, TOKEN_RATE_KEY);
+        assert_ne!(TOKEN_PERSON_ROWS_KEY_PENDING, TOKEN_KEY_PENDING);
+    }
+
+    #[test]
+    fn a_flood_of_join_requests_does_not_spend_the_person_rows_lane() {
+        let v = Fake::new();
+        let mut d = door(laned());
+        for i in 0..20u8 {
+            d.go(L1, &reqk(i, 1, JOIN_REQUEST_KIND, b"good"), 0, &v);
+            answer_ok(&mut d, i);
+        }
+        assert_eq!(
+            token(&d.go(L1, &reqk(100, 1, PERSON_ROWS_KIND, b"good"), 0, &v)),
+            "delivered"
+        );
+    }
+
+    #[test]
+    fn person_rows_pending_does_not_count_toward_the_shared_ceiling() {
+        let v = Fake::new();
+        let mut d = door(RequestDoorConfig {
+            max_pending: 1,
+            ..laned()
+        });
+        for i in 0..u8::try_from(PERSON_ROWS_MAX_PENDING).unwrap() {
+            assert_eq!(
+                token(&d.go(L1, &reqk(i, i + 1, PERSON_ROWS_KIND, b"good"), 0, &v)),
+                "delivered",
+                "person lookup {i}"
+            );
+        }
+        assert_eq!(
+            token(&d.go(L2, &reqk(50, 50, JOIN_REQUEST_KIND, b"good"), 0, &v)),
+            "delivered",
+            "the shared ceiling of one is untouched"
+        );
+        assert_eq!(
+            token(&d.go(L2, &reqk(51, 51, PERSON_ROWS_KIND, b"good"), 0, &v)),
+            TOKEN_PERSON_ROWS_PENDING_FULL
+        );
+    }
+
+    #[test]
+    fn a_forged_person_rows_request_spends_only_the_person_lanes_link_budget() {
+        let v = Fake::new();
+        let mut d = door(laned());
+        for i in 0..5u8 {
+            assert_eq!(
+                token(&d.go(L1, &reqk(i, 1, PERSON_ROWS_KIND, b"forged"), 0, &v)),
+                TOKEN_BAD_PROOF
+            );
+        }
+        assert!(
+            d.shared.links.is_empty(),
+            "the shared link budget is untouched"
+        );
+        assert!(d.shared.keys.is_empty(), "and no key was charged");
+        let lane = &d.lanes.get(&PERSON_ROWS_KIND).unwrap().1;
+        assert_eq!(lane.links.get(&L1).map(|e| e.1), Some(5));
+        assert!(
+            lane.keys.is_empty(),
+            "the key is charged after the signature"
+        );
+        assert_eq!(
+            token(&d.go(L1, &reqk(9, 1, BULK_STATEMENT_KIND, b"good"), 0, &v)),
+            "delivered"
+        );
+    }
+
+    #[test]
+    fn a_kind_without_a_lane_behaves_as_before() {
+        let v = Fake::new();
+        // With no lanes, a person rows request is charged to the shared
+        // budget and refused by the shared tokens.
+        let mut d = door(RequestDoorConfig {
+            lanes: Vec::new(),
+            per_link_per_window: 1,
+            ..big()
+        });
+        d.go(L1, &reqk(1, 1, PERSON_ROWS_KIND, b"good"), 0, &v);
+        assert_eq!(
+            token(&d.go(L1, &reqk(2, 2, PERSON_ROWS_KIND, b"good"), 0, &v)),
+            TOKEN_RATE_LINK
+        );
+        // And the defaults hold one lane, for PERSON_ROWS_KIND only.
+        let c = RequestDoorConfig::default();
+        assert_eq!(c.lanes.len(), 1);
+        assert_eq!(c.lanes[0].0, PERSON_ROWS_KIND);
+        assert_eq!(
+            c.lanes[0].1.per_key_per_window,
+            PERSON_ROWS_PER_KEY_PER_WINDOW
+        );
+        assert_eq!(
+            c.lanes[0].1.per_link_per_window,
+            PERSON_ROWS_PER_LINK_PER_WINDOW
+        );
+        assert_eq!(c.lanes[0].1.max_pending, PERSON_ROWS_MAX_PENDING);
     }
 }

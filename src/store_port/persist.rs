@@ -69,8 +69,9 @@ use super::{
     AnchorOutcome, Audience, BlobId, BlobWriter, BootstrapHint, BootstrapHints, BootstrapKind,
     ChunkEntry, ContactCode, ContactKind, Cursor, DialHint, DialHints, FeedItem, Holders,
     MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute, NodeStanding, ObjectId, OwnerOutcome,
-    Page, PeerRef, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember,
-    RouteAnswer, RouteWait, RowId, Statement, StatementId, StorePort, WaitKind, WriteOutcome,
+    Page, PeerRef, PersonPage, PersonRowOut, PersonWork, PlanStep, PortError, Published,
+    PutOutcome, ReadAnswer, RefusalName, RoomMember, RouteAnswer, RouteWait, RowId, Statement,
+    StatementId, StorePort, WaitKind, WriteOutcome,
 };
 
 use ciris_persist::federation::edition2::contact as engine_contact;
@@ -1243,6 +1244,58 @@ impl StorePort for PersistStore {
         self.wait_of_row(row).await
     }
 
+    async fn person_rows(
+        &self,
+        identity: &str,
+        peer: &PeerRef,
+        limit: u32,
+        cursor: Option<&RowId>,
+    ) -> Result<PersonPage, PortError> {
+        let after = cursor.map(|r| EngineRowId(r.0));
+        let page = self
+            .engine
+            .person_rows(
+                &identity.to_owned(),
+                &peer.0.to_string(),
+                usize::try_from(limit).unwrap_or(usize::MAX),
+                after.as_ref(),
+            )
+            .await
+            .map_err(|e| PortError::Unavailable(format!("person_rows: {e}")))?;
+        let dir = self.dir();
+        let mut rows = Vec::with_capacity(page.rows.len());
+        for r in page.rows {
+            // The family of the row, read from one of its statements: the
+            // handler's reachability rule names families.
+            let mut family: Arc<str> = Arc::from("");
+            if let Some(first) = r.statements.first() {
+                if let Some(bytes) = dir
+                    .edition2_statement(first)
+                    .await
+                    .map_err(|e| port_error(&e))?
+                {
+                    if let Ok(fi) = feed_item(&bytes) {
+                        family = Arc::from(fi.family.as_str());
+                    }
+                }
+            }
+            rows.push(PersonRowOut {
+                row: RowId(r.row.0),
+                family,
+                statements: r.statements.iter().map(|s| StatementId(*s)).collect(),
+                class: serving_class(r.class),
+            });
+        }
+        Ok(PersonPage {
+            rows,
+            next: page.next.map(|r| RowId(r.0)),
+            work: PersonWork {
+                store_reads: page.work.store_reads,
+                candidates: page.work.candidates,
+            },
+        })
+    }
+
     async fn may_receive(&self, peer: &PeerRef, id: &StatementId) -> Result<MayReceive, PortError> {
         // The engine's read is per row; the port asks per statement.
         let Some(bytes) = self
@@ -1770,6 +1823,87 @@ impl StorePort for PersistStore {
 
     async fn cut_blob_if_withdrawn(&self, row: &RowId) -> Result<bool, PortError> {
         self.cut_blob_if_withdrawn_impl(row).await
+    }
+
+    async fn mls_node_kid(&self) -> Result<[u8; 32], PortError> {
+        self.mls_node_kid_impl().await
+    }
+
+    async fn mls_draft_key_package(
+        &self,
+        pen: &crate::store_port::mls::MlsPen,
+        req: &crate::store_port::mls::KeyPackageDraft,
+    ) -> Result<crate::store_port::mls::MlsDraft, PortError> {
+        Self::mls_draft_key_package_impl(pen, req)
+    }
+
+    async fn mls_draft_commit(
+        &self,
+        pen: &crate::store_port::mls::MlsPen,
+        req: &crate::store_port::mls::CommitDraft,
+    ) -> Result<crate::store_port::mls::MlsDraft, PortError> {
+        Self::mls_draft_commit_impl(pen, req)
+    }
+
+    async fn mls_draft_welcome(
+        &self,
+        pen: &crate::store_port::mls::MlsPen,
+        req: &crate::store_port::mls::WelcomeDraft,
+    ) -> Result<crate::store_port::mls::MlsDraft, PortError> {
+        Self::mls_draft_welcome_impl(pen, req)
+    }
+
+    async fn mls_draft_leaf_vouch(
+        &self,
+        pen: &crate::store_port::mls::MlsPen,
+        req: &crate::store_port::mls::LeafVouchDraft,
+    ) -> Result<crate::store_port::mls::MlsBlindDraft, PortError> {
+        Self::mls_draft_leaf_vouch_impl(pen, req)
+    }
+
+    async fn mls_commit_head(
+        &self,
+        room: &str,
+        group: crate::store_port::mls::MlsGroupSel,
+        trees: crate::store_port::mls::MlsTrees<'_>,
+    ) -> Result<crate::store_port::mls::CommitHeadAnswer, PortError> {
+        self.mls_commit_head_impl(room, group, trees).await
+    }
+
+    async fn mls_branch_standing(
+        &self,
+        room: &str,
+        commit: &RowId,
+        trees: crate::store_port::mls::MlsTrees<'_>,
+    ) -> Result<crate::store_port::mls::MlsRead<bool>, PortError> {
+        self.mls_branch_standing_impl(room, commit, trees).await
+    }
+
+    async fn mls_commit_delta(
+        &self,
+        room: &str,
+        commit: &RowId,
+        trees: crate::store_port::mls::MlsTrees<'_>,
+    ) -> Result<crate::store_port::mls::MlsRead<crate::store_port::mls::MlsDelta>, PortError> {
+        self.mls_commit_delta_impl(room, commit, trees).await
+    }
+
+    async fn mls_key_package_spent_by(
+        &self,
+        room: &str,
+        package: &RowId,
+        trees: crate::store_port::mls::MlsTrees<'_>,
+    ) -> Result<crate::store_port::mls::MlsRead<std::collections::BTreeSet<RowId>>, PortError> {
+        self.mls_key_package_spent_by_impl(room, package, trees)
+            .await
+    }
+
+    async fn mls_key_package_servable(
+        &self,
+        package: &RowId,
+        trees: crate::store_port::mls::MlsTrees<'_>,
+    ) -> Result<crate::store_port::mls::MlsRead<bool>, PortError> {
+        self.mls_key_package_servable_impl(package, trees).await
     }
 }
 
@@ -2320,11 +2454,16 @@ mod store_port_persist_tests {
 }
 
 mod blobs;
+mod mls;
 
 #[cfg(test)]
 pub(crate) mod live_blobs;
 #[cfg(test)]
 mod live_call;
+#[cfg(all(test, feature = "rooms-mls"))]
+mod live_mls;
+#[cfg(test)]
+mod live_person;
 
 #[cfg(test)]
 pub(crate) mod live_tests;

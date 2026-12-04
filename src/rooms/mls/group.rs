@@ -6,7 +6,7 @@
 //! cannot reload its group has silently lost the ability to read its own room.
 //!
 //! This file is a pure state machine over openmls and a
-//! [`RoomState`](super::state::RoomState): nothing here touches a transport, the
+//! [`RoomState`]: nothing here touches a transport, the
 //! storage engine, or a signed row. Every outbound action of the old code ("send
 //! this Welcome to that member", "place this Commit") is a returned value: a
 //! [`RoomCommit`], or the [`Artifact`]s it unpacks into, for the caller to
@@ -39,7 +39,7 @@
 //!
 //! This module enforces the ordering **structurally**: the Commit/Welcome bytes
 //! are returned inside a [`RoomCommit`] whose fields are private and whose only
-//! construction site is inside [`RoomGroupInner::persist_and_seal`], after the
+//! construction site is inside `RoomGroupInner::persist_and_seal`, after the
 //! durable write succeeded. A persist failure returns `Err` and the caller never
 //! sees the Commit. The persist is itself crash-ordered: the epoch-N snapshot,
 //! the ledger and the join map are written **before** the head pointer moves to N.
@@ -129,7 +129,7 @@ pub const ROOM_SECRET_LEN: usize = 32;
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"CIRISMLS";
 
 /// Snapshot format version. Bump on any wire-breaking change to
-/// [`encode_snapshot`]; [`decode_snapshot`] refuses anything it does
+/// `encode_snapshot`; `decode_snapshot` refuses anything it does
 /// not recognise (CIRISEdge#499 — a garbage load of MLS state is
 /// worse than a loud refusal, because a partially-decoded group can
 /// still *appear* to work until the first commit).
@@ -281,14 +281,14 @@ pub enum RoomGroupError {
     /// contained (CIRISEdge#822: `libcrux-kem` 0.0.7 panics on a short
     /// X-Wing key, RUSTSEC-2026-0330/0331). The message carries the panic
     /// text and whether the group was restored to its pre-operation state;
-    /// see [`super::crypto_panic`].
+    /// see `super::crypto_panic`.
     #[error("MLS crypto panicked (contained): {0}")]
     CryptoPanic(String),
     /// Exporter-secret derivation failed — would indicate corrupted
     /// group state.
     #[error("MLS exporter_secret derivation failed: {0}")]
     ExportFailed(String),
-    /// The group reached the reserved [`HEAD_SLOT`] epoch. Refused
+    /// The group reached the reserved `HEAD_SLOT` epoch. Refused
     /// rather than silently overwriting the head pointer with a
     /// snapshot.
     #[error("room group reached the reserved head-pointer epoch {HEAD_SLOT}; refusing to persist")]
@@ -477,7 +477,7 @@ pub enum Artifact {
 ///
 /// This type is the structural enforcement of the module's ordering
 /// invariant (see module docs). Its only construction site is inside
-/// [`RoomGroupInner::persist_and_seal`], which runs *after* the
+/// `RoomGroupInner::persist_and_seal`, which runs *after* the
 /// snapshot write and head-pointer update have both succeeded.
 /// Because the Commit/Welcome bytes are only reachable through
 /// [`Self::commit`] / [`Self::welcome`] on a value you cannot build
@@ -1118,7 +1118,7 @@ pub fn mint_leaf_signer() -> Result<SignatureKeyPair, RoomGroupError> {
 }
 
 /// Mint a prospective member's KeyPackage plus the private material that
-/// member retains, under the pinned [`CIPHERSUITE`].
+/// member retains, under the pinned `CIPHERSUITE`.
 ///
 /// `leaf_signer` is the leaf's own Ed25519 key ([`mint_leaf_signer`]);
 /// `presentation` is the vouch for exactly that key in exactly one room. Nothing
@@ -1181,7 +1181,7 @@ pub fn key_package_to_bytes(key_package: KeyPackage) -> Result<Vec<u8>, RoomGrou
 /// Then refuse it unless its `init_key` and leaf `encryption_key` are both
 /// exactly the X-Wing public-key length: a validly signed KeyPackage with a
 /// short key panics `libcrux-kem` 0.0.7 when this node encrypts to it
-/// (CIRISEdge#822; see [`super::crypto_panic`]).
+/// (CIRISEdge#822; see `super::crypto_panic`).
 ///
 /// # Errors
 /// Wire decode failure, a non-KeyPackage message, validation failure, or
@@ -2091,7 +2091,7 @@ impl RoomGroup {
     ///    it names.
     /// 4. The Welcome stages against this node's key material.
     /// 5. **The group id is the one [`GroupRef::group_id`] derives for
-    ///    `room_id`** — checked on the [`StagedWelcome`]'s group
+    ///    `room_id`** — checked on the `StagedWelcome`'s group
     ///    context, so a mismatched Welcome never becomes a group at
     ///    all. Accepting one would file another community's group
     ///    under this namespace, and since the exporter context is the
