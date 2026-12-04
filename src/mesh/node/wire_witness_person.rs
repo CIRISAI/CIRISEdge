@@ -268,9 +268,12 @@ struct World {
 
 /// A and B attributed to each other; B serves PERSON_ROWS.
 async fn world() -> World {
-    // A frozen clock: no want timer, retry or window moves unless a test moves
-    // it, so every count is exact under any host load.
-    world_with(Some(Arc::new(ManualClock::with_wall(0, WALL)))).await
+    // A controlled clock: while the pair comes up the fixture advances it
+    // itself (the dial and handshake retries need time to pass), and once the
+    // pair is up it is frozen, so no want timer, retry or window moves unless
+    // a test moves it and every count is exact under any host load.
+    let clock = Arc::new(ManualClock::with_wall(0, WALL));
+    world_setup(Some(clock.clone()), false, Some(clock)).await
 }
 
 async fn world_with(clock: Option<Arc<dyn Clock>>) -> World {
@@ -278,6 +281,16 @@ async fn world_with(clock: Option<Arc<dyn Clock>>) -> World {
 }
 
 async fn world_door(clock: Option<Arc<dyn Clock>>, stock_door: bool) -> World {
+    world_setup(clock, stock_door, None).await
+}
+
+/// `advance`: a manual clock the fixture moves 50 ms per poll while it waits
+/// for the pair to attribute (the dial and handshake timers run on it).
+async fn world_setup(
+    clock: Option<Arc<dyn Clock>>,
+    stock_door: bool,
+    advance: Option<Arc<ManualClock>>,
+) -> World {
     let net = MemNet::new(5);
     let (a, b) = (node(&net, "a", 0xa1), node(&net, "b", 0xb2));
     learn(&a, &b);
@@ -291,11 +304,25 @@ async fn world_door(clock: Option<Arc<dyn Clock>>, stock_door: bool) -> World {
     let mb = Mesh::start(cb).await.unwrap();
     mb.on_request(PERSON_ROWS_KIND, mb.person_rows_handler());
     eventually("a and b attributed to each other", || async {
+        if let Some(c) = &advance {
+            c.advance(50);
+        }
         ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
     })
     .await;
-    // Let the first feed reads finish before anything is put.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Let the feed reads finish before anything is put. A node reads its feed
+    // at link-up (`mesh_advertise_ids_first_sync`) and again in the one re-ask
+    // pass that admitting the other's key statement owes
+    // (`mesh_advertise_reask_pass`); a read that came after the test had put
+    // the person's rows would advertise them and A would hold them before the
+    // fetch asked. (A real-time sleep here only guessed at this.)
+    let settled = |m: &MeshHandle| {
+        total(m, "mesh_advertise_ids_first_sync") >= 1 && total(m, "mesh_advertise_reask_pass") >= 1
+    };
+    eventually("both nodes have read their feed", || async {
+        settled(&ma) && settled(&mb)
+    })
+    .await;
     World {
         a,
         b,
