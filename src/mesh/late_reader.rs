@@ -204,8 +204,8 @@ impl LateBook {
 #[async_trait]
 pub trait LateHost: Send + Sync {
     /// Ask every session's peer for these held statements again.
-    /// How many sessions were listening: none means nobody was asked.
-    fn rewant(&self, ids: Vec<StatementId>) -> usize;
+    /// How many statements the peers were asked for: none means nobody was asked.
+    async fn rewant(&self, ids: Vec<StatementId>) -> usize;
     /// Fetch `row`'s set on an unshaped link; how many peers were asked.
     async fn fetch(&self, row: RowId) -> u32;
     /// Count a token.
@@ -323,7 +323,7 @@ impl LateReader {
         if asked == 0 {
             if let Ok(ids) = self.store.statements_of(&row).await {
                 if !ids.is_empty() {
-                    reached = u32::try_from(self.host.rewant(ids)).unwrap_or(u32::MAX);
+                    reached = u32::try_from(self.host.rewant(ids).await).unwrap_or(u32::MAX);
                 }
             }
         }
@@ -508,7 +508,7 @@ mod tests {
 
     #[async_trait]
     impl LateHost for Host {
-        fn rewant(&self, ids: Vec<StatementId>) -> usize {
+        async fn rewant(&self, ids: Vec<StatementId>) -> usize {
             self.rewants.lock().unwrap().push(ids);
             1
         }

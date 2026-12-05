@@ -160,6 +160,10 @@ pub const TOKEN_REWANT_SENT: &str = "mesh_disclosure_rewant";
 pub const TOKEN_REWANT_DROPPED: &str = "mesh_disclosure_rewant_dropped";
 /// Re-wants remembered for a late answer.
 const LATE_ONCE_MAX: usize = 64;
+/// Ids a peer has named that a session remembers (oldest out).
+const MAX_OFFERED: usize = 8_192;
+/// Count: a re-want not sent to a peer that never named the id.
+pub const TOKEN_REWANT_NOT_HELD: &str = "mesh_disclosure_rewant_not_held";
 /// Count: a re-want's row came after its timeout and was taken.
 pub const TOKEN_REWANT_LATE_TAKEN: &str = "mesh_disclosure_rewant_late";
 /// Count: a timed-out re-want forgotten because the remembered set was full.
@@ -831,6 +835,10 @@ pub struct PeerSession {
     /// Ids whose row this session took lately, so a late second copy is a
     /// duplicate, not an unsolicited row. Bounded.
     recent_rows: BTreeSet<StatementId>,
+    /// Ids this peer has named in a `Have` or sent as a `Row`, newest last:
+    /// a re-want goes only where the id is known to be held.
+    offered: BTreeSet<StatementId>,
+    offered_order: VecDeque<StatementId>,
     /// Re-wants that timed out: a late answer to one is still the answer.
     late_once: VecDeque<StatementId>,
     recent_order: VecDeque<StatementId>,
@@ -946,6 +954,8 @@ impl PeerSession {
             readv_interval: 0,
             in_pass: false,
             recent_rows: BTreeSet::new(),
+            offered: BTreeSet::new(),
+            offered_order: VecDeque::new(),
             late_once: VecDeque::new(),
             recent_order: VecDeque::new(),
             passes_run: 0,
@@ -1017,6 +1027,11 @@ impl PeerSession {
     }
 
     /// How many statements are wanted and unanswered right now.
+    pub fn is_offered(&self, id: &StatementId) -> bool {
+        self.offered.contains(id)
+    }
+
+    /// Statements wanted and not yet answered.
     pub fn in_flight(&self) -> usize {
         self.wanted.len()
     }
@@ -2130,6 +2145,7 @@ impl PeerSession {
         order.sort_by_key(|e| clamp_class(e.class));
         for e in order {
             let id = from_wire(&e.id);
+            self.note_offered(id);
             let class = clamp_class(e.class);
             if e.class > frame::MAX_CLASS {
                 count(a, TOKEN_HAVE_CLASS_UNKNOWN);
@@ -2143,6 +2159,17 @@ impl PeerSession {
             }
             self.checking.insert(id, class);
             a.push(Action::Has { statement_id: id });
+        }
+    }
+
+    fn note_offered(&mut self, id: StatementId) {
+        if self.offered.insert(id) {
+            self.offered_order.push_back(id);
+        }
+        while self.offered_order.len() > MAX_OFFERED {
+            if let Some(old) = self.offered_order.pop_front() {
+                self.offered.remove(&old);
+            }
         }
     }
 
@@ -2162,6 +2189,12 @@ impl PeerSession {
         }
         let mut sent: Vec<(u8, frame::StatementId)> = Vec::new();
         for id in ids {
+            if !self.offered.contains(id) {
+                // This peer never named the id: asking it would tell a peer
+                // that may not hold the row that this node now reads it.
+                count(a, TOKEN_REWANT_NOT_HELD);
+                continue;
+            }
             if self.known_want(id) {
                 continue;
             }
@@ -2433,6 +2466,7 @@ impl PeerSession {
             count(a, TOKEN_ROW_HEADER_VARIANT);
         }
         w.applying.push(Arc::clone(statement));
+        self.note_offered(id);
         self.note_recent_row(id);
         a.push(Action::CountBy {
             token: TOKEN_ROW_RECEIVED,
@@ -6619,6 +6653,24 @@ mod tests {
             .collect()
     }
 
+    /// The peer names `id` in a `Have`, and the store already holds it.
+    fn offered_and_held(s: &mut PeerSession, id: StatementId) {
+        let have = Frame::Have {
+            entries: vec![frame::HaveEntry {
+                id: to_wire(id),
+                class: 2,
+            }],
+        };
+        s.on(Event::Frame {
+            frame: &have,
+            now_ms: 0,
+        });
+        s.on(Event::Held {
+            statement_id: id,
+            has: true,
+        });
+    }
+
     fn session_up() -> PeerSession {
         let mut s = PeerSession::new(crate::store_port::PeerRef::new("urn:p"), fast());
         s.on(Event::LinkUp { now_ms: 0 });
@@ -6632,6 +6684,11 @@ mod tests {
     fn a_re_want_asks_for_each_held_statement_once() {
         let mut s = session_up();
         let id = StatementId([7; 32]);
+        // A peer that never named the id is not asked.
+        let none = s.on(Event::WantAgain { ids: vec![id] });
+        assert!(wants_in(&none).is_empty());
+        assert_eq!(counted(&none, TOKEN_REWANT_NOT_HELD), 1);
+        offered_and_held(&mut s, id);
         let a = s.on(Event::WantAgain { ids: vec![id] });
         assert_eq!(wants_in(&a), vec![id]);
         assert_eq!(counted(&a, TOKEN_REWANT_SENT), 1);
@@ -6646,6 +6703,8 @@ mod tests {
     fn a_re_want_that_is_missed_or_unanswered_is_never_owed() {
         let mut s = session_up();
         let (missed, silent) = (StatementId([1; 32]), StatementId([2; 32]));
+        offered_and_held(&mut s, missed);
+        offered_and_held(&mut s, silent);
         s.on(Event::WantAgain {
             ids: vec![missed, silent],
         });
@@ -6728,6 +6787,7 @@ mod tests {
         let mut forgotten = 0;
         let mut t = 0;
         for id in &ids {
+            offered_and_held(&mut s, *id);
             s.on(Event::WantAgain { ids: vec![*id] });
             while s.in_flight() > 0 {
                 t += 1_000;
@@ -6761,6 +6821,7 @@ mod tests {
     fn a_re_want_answered_after_its_timeout_is_still_taken() {
         let mut s = session_up();
         let id = StatementId([5; 32]);
+        offered_and_held(&mut s, id);
         s.on(Event::WantAgain { ids: vec![id] });
         let mut t = 0;
         while s.in_flight() > 0 {
