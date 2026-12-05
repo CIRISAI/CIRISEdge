@@ -287,7 +287,46 @@ impl MemNet {
             .filter(|(d, _)| *d == destination)
             .count()
     }
+
+    /// Take `destination` off the network as a power cut does: its link ends
+    /// are cut from it, nothing is closed and no far end is told, and what a
+    /// far end sends there is lost. Whatever the old node still does with
+    /// its handles reaches nothing. A node made again at `destination` is a
+    /// new node with no links.
+    pub fn vanish(&self, destination: [u8; 16]) {
+        let mut st = lock(&self.shared.state);
+        st.nodes.remove(&destination);
+        let ends: Vec<Key> = st
+            .links
+            .keys()
+            .filter(|(d, _)| *d == destination)
+            .copied()
+            .collect();
+        for k in ends {
+            let Some(e) = st.links.remove(&k) else {
+                continue;
+            };
+            // The end lives on under a destination no node holds (the link
+            // number is unique on the net), swallowing what reaches it.
+            let ghost = (GHOST, k.1);
+            let (tx, mut rx) = mpsc::unbounded_channel::<Item>();
+            tokio::spawn(async move { while rx.recv().await.is_some() {} });
+            if let Some(far) = st.links.get_mut(&e.peer) {
+                far.peer = ghost;
+            }
+            st.links.insert(
+                ghost,
+                Endpoint {
+                    peer: e.peer,
+                    inbox: tx,
+                },
+            );
+        }
+    }
 }
+
+/// The destination a vanished node's link ends live on: no node holds it.
+const GHOST: Dest = [0xff; 16];
 
 /// Create one endpoint and the task that delivers its events in order.
 fn make_endpoint(shared: &Arc<Shared>, st: &mut State, dest: Dest, peer: Key) -> Key {
@@ -359,6 +398,19 @@ fn close_key(shared: &Shared, k: Key, mine: CloseReason, theirs: CloseReason) {
     for g in &gone {
         dg.forget(g);
     }
+}
+
+/// Drop both ends of a link whose far node is gone, telling nobody: the far
+/// node cannot hear it, and this end has just been answered `Closed`.
+fn forget_gone(shared: &Shared, mine: Key, far: Key) {
+    {
+        let mut st = lock(&shared.state);
+        st.links.remove(&mine);
+        st.links.remove(&far);
+    }
+    let mut dg = lock(&shared.dg);
+    dg.forget(&mine);
+    dg.forget(&far);
 }
 
 /// One node of a [`MemNet`].
@@ -485,19 +537,23 @@ impl LinkLayer for MemLink {
         if lock(&self.shared.direct).take_path_changed(self.dest) {
             return Err(LinkError::PathChanged);
         }
+        let mine = (self.dest, link.0);
         let st = lock(&self.shared.state);
         let peer = st
             .links
-            .get(&(self.dest, link.0))
+            .get(&mine)
             .map(|e| e.peer)
             .ok_or(LinkError::Closed)?;
-        let inbox = st
-            .links
-            .get(&peer)
-            .map(|e| e.inbox.clone())
-            .ok_or(LinkError::Closed)?;
+        let inbox = st.links.get(&peer).map(|e| e.inbox.clone());
         drop(st);
-        inbox.send(Item::Data(bytes)).map_err(|_| LinkError::Closed)
+        if let Some(Ok(())) = inbox.map(|i| i.send(Item::Data(bytes))) {
+            return Ok(());
+        }
+        // The far end's node is gone. A link layer that answers `Closed`
+        // holds no record of the link after it (rns.rs `send`), so neither
+        // end stays in the table.
+        forget_gone(&self.shared, mine, peer);
+        Err(LinkError::Closed)
     }
 
     async fn close(&self, link: LinkHandle) {
@@ -848,6 +904,55 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// Catches a double that keeps a link after answering `Closed` (the real
+    /// layer holds no record of it then): once the far node is gone and a
+    /// send says so, neither end is counted.
+    #[tokio::test]
+    async fn a_send_answered_closed_leaves_no_link_end() {
+        let (p, la, _lb) = linked().await;
+        let Pair { net, a, b, ea, eb } = p;
+        drop((b, eb));
+        let mut answered = None;
+        for _ in 0..8 {
+            if let Err(e) = a.send(la, b"x".to_vec()).await {
+                answered = Some(e);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(answered, Some(LinkError::Closed)), "{answered:?}");
+        assert_eq!((net.link_ends([1; 16]), net.link_ends([2; 16])), (0, 0));
+        drop(ea);
+    }
+
+    /// Catches a power cut that closes anything or tells the far end: the
+    /// survivor's end stays, its sends are accepted and lost, and a node
+    /// made again at the destination starts with no link.
+    #[tokio::test]
+    async fn a_vanished_node_leaves_the_far_end_open_and_deaf() {
+        let (mut p, la, _lb) = linked().await;
+        p.net.vanish([2; 16]);
+        for _ in 0..4 {
+            p.a.send(la, b"lost".to_vec()).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(p.net.link_ends([1; 16]), 1);
+        assert_eq!(p.net.link_ends([2; 16]), 0);
+        let again = p.net.node([2; 16]);
+        let mut e2 = again.take_events().unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), next(&mut e2))
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), next(&mut p.ea))
+                .await
+                .is_err(),
+            "the survivor is told nothing"
+        );
     }
 
     /// Catches a partition that still lets a dial through, and one that never lifts.
