@@ -584,7 +584,13 @@ async fn node_a_held_join_whose_link_dropped_is_proven_again_when_a_link_comes_u
         let (from, to) = next_moved(&mut eo).await;
         assert_eq!(from, o_l1);
         assert_ne!(to, o_l1);
-        assert_eq!(links_to(&mo, d.dest), vec![to], "moved to the new link");
+        // The join moves when the device proves it again on the new link;
+        // the owner reaps the dropped link in its own step, which may come
+        // just after. What must hold is that only the new link is left.
+        eventually("only the new link is left", || async {
+            links_to(&mo, d.dest) == vec![to]
+        })
+        .await;
         mo.confirm_pairing(shown.link)
             .await
             .expect("the handle the owner was shown is still understood");
