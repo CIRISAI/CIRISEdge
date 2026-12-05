@@ -419,7 +419,6 @@ async fn net(seed: u8, net_seed: u64, note_len: usize, late: bool) -> Net {
         cfg.signer = Arc::new(WitnessSigner(n.record.clone()));
         cfg.verifier = Arc::new(WitnessVerifier);
         cfg.wire.late_reader = late.then(|| LateReaderConfig {
-            tick_ms: 500,
             pass_gap_ms: 100,
             gap_ms: 300,
             ..LateReaderConfig::default()

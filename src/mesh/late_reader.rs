@@ -4,8 +4,10 @@
 //! A row arrives bare to a node that is not yet in its audience, or to one
 //! whose audience read had not settled. Later the node may read it, and the
 //! store lists the row ([`StorePort::disclosures_wanted_since`]). This task
-//! pages that list after each store change and on a slow tick, and for each
-//! row it asks again, bounded:
+//! pages that list after each store change (a binding, a roster row or a seat
+//! landing is one), from the front, and for each row it asks again, bounded.
+//! There is no timer that reads the store when nothing changed: the only
+//! timer is the due time of a row whose later attempt is still owed:
 //!
 //! * the first attempt asks every session's peer for the row again; a peer
 //!   that may present it sends it with its set, and the store keeps the set
@@ -15,11 +17,13 @@
 //!
 //! At most [`LateReaderConfig::tries`] attempts per row per
 //! [`LateReaderConfig::window_ms`], spaced at least
-//! [`LateReaderConfig::gap_ms`] apart, in a bounded LRU of
-//! [`LateReaderConfig::rows`] rows. The cursor is in memory: a restart
-//! rescans from the start.
+//! [`LateReaderConfig::gap_ms`] apart. The book holds at most
+//! [`LateReaderConfig::rows`] rows and never forgets one that is still wanted:
+//! when it is full, a new row is counted and left for later (it is taken in
+//! when a scan shows a row no longer wanted, or its window ends). The cursor
+//! is in memory: a restart rescans from the start.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,6 +38,8 @@ pub const TOKEN_REWANT_ROW: &str = "mesh_disclosure_rewant_row";
 pub const TOKEN_REWANT_CAPPED: &str = "mesh_disclosure_rewant_capped";
 /// A page of the store's list that the store could not answer yet.
 pub const TOKEN_LATE_UNAVAILABLE: &str = "mesh_disclosure_late_unavailable";
+/// A row left alone because the book is full of rows still wanted.
+pub const TOKEN_BOOK_FULL: &str = "mesh_disclosure_late_book_full";
 /// A fetch the late reader asked for.
 pub const TOKEN_LATE_FETCH: &str = "mesh_disclosure_late_fetch";
 
@@ -44,8 +50,6 @@ pub struct LateReaderConfig {
     pub page: u32,
     /// Pages per pass, so a pass over a large store is bounded.
     pub pages_per_pass: u32,
-    /// The slow tick, in milliseconds.
-    pub tick_ms: u64,
     /// Attempts per row per window.
     pub tries: u32,
     /// The window, in milliseconds.
@@ -64,7 +68,6 @@ impl Default for LateReaderConfig {
         Self {
             page: 256,
             pages_per_pass: 8,
-            tick_ms: 60_000,
             tries: 3,
             window_ms: 24 * 60 * 60 * 1_000,
             gap_ms: 2 * 60 * 1_000,
@@ -83,6 +86,8 @@ pub enum Attempt {
     Fetch,
     /// Tried lately: not yet.
     TooSoon,
+    /// The book holds its limit of rows still wanted: this one waits.
+    Full,
     /// The window's tries are spent.
     Capped,
 }
@@ -94,12 +99,12 @@ struct Entry {
     last_ms: u64,
 }
 
-/// The bounded memory of attempts per row.
+/// The bounded memory of attempts per row: a row leaves it only when a scan
+/// shows the row is no longer wanted.
 #[derive(Debug)]
 pub struct LateBook {
     cfg: LateReaderConfig,
     rows: HashMap<RowId, Entry>,
-    order: VecDeque<RowId>,
 }
 
 impl LateBook {
@@ -109,7 +114,6 @@ impl LateBook {
         Self {
             cfg,
             rows: HashMap::new(),
-            order: VecDeque::new(),
         }
     }
 
@@ -130,6 +134,9 @@ impl LateBook {
             window_start_ms: now_ms,
             last_ms: 0,
         };
+        if !self.rows.contains_key(&row) && self.rows.len() >= self.cfg.rows {
+            return Attempt::Full;
+        }
         let mut e = self.rows.get(&row).copied().unwrap_or(fresh);
         if now_ms.saturating_sub(e.window_start_ms) >= self.cfg.window_ms {
             e = fresh;
@@ -154,18 +161,30 @@ impl LateBook {
     }
 
     fn put(&mut self, row: RowId, e: Entry) {
-        if self.rows.insert(row, e).is_none() {
-            self.order.push_back(row);
-            while self.order.len() > self.cfg.rows {
-                if let Some(old) = self.order.pop_front() {
-                    self.rows.remove(&old);
+        self.rows.insert(row, e);
+    }
+
+    /// Forget the rows a whole scan did not list: they are no longer wanted.
+    pub fn retain_seen(&mut self, seen: &HashSet<RowId>) {
+        self.rows.retain(|r, _| seen.contains(r));
+    }
+
+    /// When the next attempt, or the end of a spent window, falls due.
+    #[must_use]
+    pub fn next_due_ms(&self) -> Option<u64> {
+        self.rows
+            .values()
+            .map(|e| {
+                if e.tries >= self.cfg.tries {
+                    e.window_start_ms.saturating_add(self.cfg.window_ms)
+                } else if e.tries > 0 {
+                    e.last_ms.saturating_add(self.cfg.gap_ms)
+                } else {
+                    u64::MAX
                 }
-            }
-        } else if let Some(i) = self.order.iter().position(|r| *r == row) {
-            // Most recently used last.
-            self.order.remove(i);
-            self.order.push_back(row);
-        }
+            })
+            .filter(|t| *t != u64::MAX)
+            .min()
     }
 
     /// Rows remembered.
@@ -203,6 +222,8 @@ pub struct LateReader {
     book: LateBook,
     cursor: Option<[u8; 32]>,
     at_end: bool,
+    /// The rows this scan from the front has listed so far.
+    seen: HashSet<RowId>,
 }
 
 impl LateReader {
@@ -216,6 +237,7 @@ impl LateReader {
             host,
             cursor: None,
             at_end: false,
+            seen: HashSet::new(),
         }
     }
 
@@ -226,8 +248,7 @@ impl LateReader {
     /// before the cursor.
     pub async fn pass(&mut self) {
         if self.at_end {
-            self.cursor = None;
-            self.at_end = false;
+            self.rescan();
         }
         for _ in 0..self.cfg.pages_per_pass {
             let before = self.cursor;
@@ -241,10 +262,15 @@ impl LateReader {
             };
             self.cursor = next;
             for row in rows {
+                self.seen.insert(row);
                 self.act(row).await;
             }
             if next == before {
                 self.at_end = true;
+                // A whole scan from the front: what it did not list is no
+                // longer wanted.
+                self.book.retain_seen(&self.seen);
+                self.seen.clear();
                 return;
             }
         }
@@ -256,6 +282,19 @@ impl LateReader {
     pub fn rescan(&mut self) {
         self.cursor = None;
         self.at_end = false;
+        self.seen.clear();
+    }
+
+    /// Whether a scan is part way: more pages are owed.
+    #[must_use]
+    pub fn scanning(&self) -> bool {
+        !self.at_end
+    }
+
+    /// When the next owed attempt falls due, in the host's clock.
+    #[must_use]
+    pub fn next_due_ms(&self) -> Option<u64> {
+        self.book.next_due_ms()
     }
 
     async fn act(&mut self, row: RowId) {
@@ -267,6 +306,10 @@ impl LateReader {
                 return;
             }
             Attempt::TooSoon => return,
+            Attempt::Full => {
+                self.host.count(TOKEN_BOOK_FULL);
+                return;
+            }
             Attempt::Rewant | Attempt::Fetch => {}
         }
         self.host.count(TOKEN_REWANT_ROW);
@@ -303,20 +346,19 @@ impl LateReader {
     }
 }
 
-/// Run the late reader: a pass on each wake and on the slow tick (parked
-/// while the node is quiet), until shutdown.
+/// Run the late reader until shutdown. A scan from the front runs at the
+/// start and on each store change (changes close together share one); a scan
+/// part way carries on after a short gap; and the only other wake is the due
+/// time of a row whose next attempt is owed. Parked while the node is quiet.
 pub async fn run(
     mut reader: LateReader,
     mut wakes: Vec<watch::Receiver<u64>>,
     quiet: watch::Receiver<bool>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let (tick_ms, cfg_gap_ms) = (reader.cfg.tick_ms, reader.cfg.pass_gap_ms);
-    let mut tick = tokio::time::interval(Duration::from_millis(tick_ms.max(1)));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tick.tick().await;
-    let gap = Duration::from_millis(cfg_gap_ms);
+    let gap = Duration::from_millis(reader.cfg.pass_gap_ms);
     let mut last: Option<tokio::time::Instant> = None;
+    reader.pass().await;
     loop {
         let wake = async {
             let mut futs: Vec<_> = wakes
@@ -327,6 +369,19 @@ pub async fn run(
                 std::future::pending::<bool>().await
             } else {
                 futures::future::select_all(futs.drain(..)).await.0
+            }
+        };
+        let owed = if reader.scanning() {
+            Some(gap)
+        } else {
+            reader
+                .next_due_ms()
+                .map(|due| Duration::from_millis(due.saturating_sub(reader.host.now_ms())))
+        };
+        let timer = async {
+            match owed {
+                Some(d) => crate::mesh::pressure::sleep_unless_quiet(d, &quiet).await,
+                None => std::future::pending::<()>().await,
             }
         };
         tokio::select! {
@@ -347,14 +402,18 @@ pub async fn run(
                     w.borrow_and_update();
                 }
                 // The store changed: what it made readable may sit behind
-                // the cursor, so this pass starts from the front.
+                // the cursor, so this scan starts from the front.
                 reader.rescan();
                 reader.pass().await;
                 last = Some(tokio::time::Instant::now());
             }
-            () = crate::mesh::pressure::tick_unless_quiet(&mut tick, &quiet) => {
-                reader.pass().await;
-                last = Some(tokio::time::Instant::now());
+            () = timer => {
+                if !*quiet.borrow() {
+                    if !reader.scanning() {
+                        reader.rescan();
+                    }
+                    reader.pass().await;
+                }
             }
         }
     }
@@ -411,18 +470,32 @@ mod tests {
         assert_eq!(b.attempt(r, 1), Attempt::Rewant, "still the first try");
     }
 
+    /// Would catch a book that forgets a row it has spent tries on: past its
+    /// limit a new row waits (Full) and the spent ones keep their count.
     #[test]
-    fn the_book_is_a_bounded_lru() {
+    fn a_full_book_never_forgets_a_spent_row_and_new_rows_wait() {
         let mut b = LateBook::new(cfg());
         for n in 1..=3 {
-            b.attempt(row(n), 0);
+            assert_eq!(b.attempt(row(n), 0), Attempt::Rewant);
         }
-        // Touch row 1 so row 2 is the least recently used.
-        b.attempt(row(1), 1);
-        b.attempt(row(4), 2);
+        assert_eq!(b.attempt(row(4), 1), Attempt::Full);
         assert_eq!(b.len(), 3);
-        assert_eq!(b.attempt(row(2), 3), Attempt::Rewant, "2 was forgotten");
-        assert_eq!(b.attempt(row(1), 4), Attempt::TooSoon, "1 was kept");
+        assert_eq!(b.attempt(row(1), 1), Attempt::TooSoon, "1 was kept");
+        // Row 2 is no longer wanted: a whole scan that did not list it frees
+        // its place for row 4.
+        let seen: HashSet<RowId> = [row(1), row(3)].into_iter().collect();
+        b.retain_seen(&seen);
+        assert_eq!(b.attempt(row(4), 2), Attempt::Rewant);
+    }
+
+    /// Would catch a due time that is not tracked: only a row with an attempt
+    /// owed (or a spent window to end) has one, and an idle book has none.
+    #[test]
+    fn the_book_reports_when_the_next_attempt_is_due() {
+        let mut b = LateBook::new(cfg());
+        assert_eq!(b.next_due_ms(), None);
+        b.attempt(row(1), 1_000);
+        assert_eq!(b.next_due_ms(), Some(1_100));
     }
 
     struct Host {
@@ -535,6 +608,51 @@ mod tests {
         r.rescan();
         r.pass().await;
         assert!(host.rewants.lock().unwrap().iter().any(|v| *v == first));
+    }
+
+    /// Would catch the bound failing when more rows are wanted than the book
+    /// holds: with five wanted and room for three, the three keep their
+    /// count, move on to a fetch and are capped; the other two are counted,
+    /// never re-wanted from scratch each pass.
+    #[tokio::test]
+    async fn more_wanted_rows_than_the_book_holds_keep_the_bound_and_reach_the_fetch() {
+        let (mut r, host, _store, _rows) = setup(&[b"a", b"b", b"c", b"d", b"e"]).await;
+        let mut t = 0;
+        for _ in 0..6 {
+            r.pass().await;
+            t += 200;
+            host.now.store(t, Ordering::Relaxed);
+        }
+        let fetched = host.fetches.lock().unwrap().len();
+        assert!(fetched >= 3, "the fetch is reached: {fetched}");
+        let rewants_per_row: Vec<usize> = {
+            let g = host.rewants.lock().unwrap();
+            let mut counts: HashMap<Vec<StatementId>, usize> = HashMap::new();
+            for v in g.iter() {
+                *counts.entry(v.clone()).or_default() += 1;
+            }
+            counts.into_values().collect()
+        };
+        assert!(
+            rewants_per_row.iter().all(|n| *n <= 3),
+            "no row is asked more than its tries: {rewants_per_row:?}"
+        );
+        assert!(host.counts.lock().unwrap().contains(&TOKEN_BOOK_FULL));
+    }
+
+    /// Would catch a late reader that sweeps the store with nothing owed: an
+    /// idle book has no due time, so `run` has no timer to wake it.
+    #[tokio::test]
+    async fn an_idle_reader_has_no_due_time() {
+        let (mut r, host, store, rows) = setup(&[b"solo"]).await;
+        r.pass().await;
+        store.hold_disclosures(rows[0], vec![vec![1]]);
+        host.now.store(1_000, Ordering::Relaxed);
+        r.rescan();
+        r.pass().await;
+        // The row now holds its set: the whole scan did not list it.
+        assert_eq!(r.remembered(), 0);
+        assert_eq!(r.next_due_ms(), None);
     }
 
     /// Would catch a fetch that reaches no one being the end of it: with no
