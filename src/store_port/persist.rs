@@ -250,6 +250,7 @@ pub struct PersistStore {
     hello_objects_named: AtomicU64,
     uncounted: AtomicU64,
     destination_ambiguous: AtomicU64,
+    get_for_peer_unservable: AtomicU64,
     blobs: blobs::BlobState,
 }
 
@@ -279,6 +280,11 @@ pub struct PersistCounters {
     pub store_port_accord_uncounted: u64,
     /// Destination reads that found more than one node. Never picked.
     pub store_port_destination_ambiguous: u64,
+    /// Wants answered as for a row the peer may not have because the engine
+    /// gave an error for that one row that asking again does not change
+    /// (a causal past over its limit, a statement that does not decode). The
+    /// peer sees the same Miss.
+    pub store_port_get_for_peer_unservable: u64,
 }
 
 impl PersistStore {
@@ -296,6 +302,7 @@ impl PersistStore {
             hello_objects_named: AtomicU64::new(0),
             uncounted: AtomicU64::new(0),
             destination_ambiguous: AtomicU64::new(0),
+            get_for_peer_unservable: AtomicU64::new(0),
             blobs: blobs::BlobState::default(),
         }
     }
@@ -325,6 +332,9 @@ impl PersistStore {
             store_port_hello_objects_named: self.hello_objects_named.load(Ordering::Relaxed),
             store_port_accord_uncounted: self.uncounted.load(Ordering::Relaxed),
             store_port_destination_ambiguous: self.destination_ambiguous.load(Ordering::Relaxed),
+            store_port_get_for_peer_unservable: self
+                .get_for_peer_unservable
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -620,6 +630,140 @@ fn audience_error(e: &AudienceError) -> PortError {
     match e {
         AudienceError::Gather(ciris_persist::ask::rows::Error::Directory(d)) => port_error(d),
         other => PortError::Corrupt(format!("audience read: {other}")),
+    }
+}
+
+/// What one disclosure read's error means for the asker.
+#[derive(Debug)]
+pub(crate) enum DisclosureFault {
+    /// The store cannot answer now: wait and ask again.
+    Transient(PortError),
+    /// An answer for this one row that asking again does not change (a
+    /// causal past over the engine's limit, a held statement that does not
+    /// decode, a set that does not open at rest). The asker is answered as
+    /// for a row it may not have, and the adapter counts it.
+    Row,
+}
+
+/// A directory error a read can wait out: the same set `refusal_from` waits
+/// on (the database or its pool, or an ops proxy that cannot carry the call).
+/// Every other directory error is a named answer about what was read.
+fn directory_transient(e: &EngineError) -> bool {
+    matches!(
+        e,
+        EngineError::Backend(_)
+            | EngineError::PoolExhausted { .. }
+            | EngineError::Unsupported { .. }
+    )
+}
+
+fn rows_fault(e: &ciris_persist::ask::rows::Error) -> DisclosureFault {
+    use ciris_persist::ask::rows::Error as R;
+    match e {
+        R::Directory(d) if directory_transient(d) => DisclosureFault::Transient(port_error(d)),
+        R::Directory(_)
+        | R::Undecodable { .. }
+        | R::NotARowStatement
+        | R::LaneLimit { .. }
+        | R::PastLimit { .. }
+        | R::ScanLimit { .. } => DisclosureFault::Row,
+    }
+}
+
+fn blob_fault(e: &ciris_persist::federation::blobs::BlobError) -> DisclosureFault {
+    use ciris_persist::federation::blobs::BlobError as B;
+    match e {
+        B::Backend(_) | B::DiskPressureProxyRefused { .. } => {
+            DisclosureFault::Transient(PortError::Unavailable(format!("{}: {e}", e.kind())))
+        }
+        B::HashMismatch { .. }
+        | B::InlineSizeExceeded { .. }
+        | B::InvalidArgument(_)
+        | B::AttestationEmissionFailed(_)
+        | B::TrustBelowThreshold { .. }
+        | B::HashMatchedKnownBad { .. }
+        | B::RangeNotSatisfiable { .. }
+        | B::RangeSpansExternalChunk { .. }
+        | B::NotGranted { .. }
+        | B::ChunkKeyNotYetGranted { .. }
+        | B::NotHeld { .. }
+        | B::QuarantineWithheld { .. }
+        | B::EpochNotCurrent { .. }
+        | B::Evicted { .. }
+        | B::NotPartyTo { .. }
+        | B::SealDidNotOpen { .. }
+        | B::Withdrawn { .. }
+        | B::Purged { .. }
+        | B::StreamEpochRotationRequired { .. }
+        | B::StreamEpochDekExists { .. }
+        | B::StreamNotAuthored { .. }
+        | B::StreamEpochDekMissing { .. }
+        | B::StreamKeyedChunkCommunityEpoch { .. } => DisclosureFault::Row,
+    }
+}
+
+/// Classify a disclosure read's error, every arm of persist's enums named:
+/// only a directory or byte-store read that can be waited out is transient.
+/// `audience_error` draws the same line for the audience read.
+pub(crate) fn disclosure_fault(
+    e: &ciris_persist::ask::disclosures::DisclosureError,
+) -> DisclosureFault {
+    use ciris_persist::ask::accord::AccordError as Acc;
+    use ciris_persist::ask::disclosures::DisclosureError as D;
+    use ciris_persist::ask::seats::AskError as S;
+    match e {
+        D::Directory(d) if directory_transient(d) => DisclosureFault::Transient(port_error(d)),
+        D::Directory(_) | D::AtRest(_) => DisclosureFault::Row,
+        D::Rows(r) => rows_fault(r),
+        D::Store(b) => blob_fault(b),
+        D::Audience(a) => match a {
+            AudienceError::Gather(r) => rows_fault(r),
+            AudienceError::Seats(s) => match s.as_ref() {
+                S::Directory(d) if directory_transient(d) => {
+                    DisclosureFault::Transient(port_error(d))
+                }
+                S::Gather(r) => rows_fault(r),
+                S::Directory(_)
+                | S::Present { .. }
+                | S::Waiting { .. }
+                | S::Undecided { .. }
+                | S::UndecidedAt { .. }
+                | S::Law(_)
+                | S::NoRoom
+                | S::Rivals(_) => DisclosureFault::Row,
+            },
+            AudienceError::Bundles(b) => match b.as_ref() {
+                Acc::Directory(d) if directory_transient(d) => {
+                    DisclosureFault::Transient(port_error(d))
+                }
+                Acc::Gather(r) => rows_fault(r),
+                Acc::Directory(_) | Acc::Present { .. } => DisclosureFault::Row,
+            },
+            AudienceError::Waiting { .. }
+            | AudienceError::SignedObject(_)
+            | AudienceError::RoomUnresolved { .. } => DisclosureFault::Row,
+        },
+    }
+}
+
+/// The engine's answer to a Want, as the port gives it: a transient read
+/// failure is `Unavailable` (the session waits and asks again); an error for
+/// this one row is `None`, exactly as for a row the peer may not have, and is
+/// counted in `unservable`. Asking again would give the same error, so a wait
+/// would hold the peer's whole session on it.
+pub(crate) fn get_for_peer_answer(
+    got: Result<Option<Vec<u8>>, ciris_persist::ask::disclosures::DisclosureError>,
+    unservable: &AtomicU64,
+) -> Result<Option<Vec<u8>>, PortError> {
+    match got {
+        Ok(b) => Ok(b),
+        Err(e) => match disclosure_fault(&e) {
+            DisclosureFault::Transient(p) => Err(p),
+            DisclosureFault::Row => {
+                unservable.fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            }
+        },
     }
 }
 
@@ -1187,12 +1331,11 @@ impl StorePort for PersistStore {
         peer: &PeerRef,
         id: &StatementId,
     ) -> Result<Option<Statement>, PortError> {
-        let Some(bytes) = self
+        let got = self
             .engine
             .statement_for_peer_by_statement(&peer.0.to_string(), &id.0)
-            .await
-            .map_err(|e| PortError::Unavailable(format!("disclosures: {e}")))?
-        else {
+            .await;
+        let Some(bytes) = get_for_peer_answer(got, &self.get_for_peer_unservable)? else {
             return Ok(None);
         };
         // A genesis bundle voice has no row: the engine serves it by its own
@@ -2702,6 +2845,82 @@ mod store_port_persist_tests {
                 name: RefusalName::new("row_id_mismatch"),
                 retryable: false
             }
+        );
+    }
+
+    /// Breaks if an engine error that asking again does not change (one per
+    /// kind persist's disclosure read can give) is waited out, which holds
+    /// the asking peer's whole session, or if a store that cannot answer now
+    /// is told to the peer as a Miss.
+    #[test]
+    fn store_port_persist_a_row_error_on_a_want_is_a_counted_miss_and_a_store_failure_waits() {
+        use ciris_persist::ask::accord::AccordError as Acc;
+        use ciris_persist::ask::disclosures::DisclosureError as D;
+        use ciris_persist::ask::rows::Error as Rows;
+        use ciris_persist::ask::seats::AskError as S;
+        use ciris_persist::federation::blobs::BlobError as B;
+        let row_faults = vec![
+            D::Rows(Rows::PastLimit { limit: 1 }),
+            D::Rows(Rows::LaneLimit { limit: 1 }),
+            D::Rows(Rows::ScanLimit { limit: 1 }),
+            D::Rows(Rows::Undecodable { row: R, why: "x" }),
+            D::Rows(Rows::NotARowStatement),
+            D::Audience(AudienceError::Gather(Rows::PastLimit { limit: 1 })),
+            D::Audience(AudienceError::Seats(Box::new(S::NoRoom))),
+            D::Audience(AudienceError::Seats(Box::new(S::Gather(Rows::ScanLimit {
+                limit: 1,
+            })))),
+            D::Audience(AudienceError::Bundles(Box::new(Acc::Present {
+                id: None,
+                why: "x".to_owned(),
+            }))),
+            D::AtRest("x".to_owned()),
+            D::Directory(EngineError::InvalidArgument("x".to_owned())),
+            D::Store(B::InvalidArgument("x".to_owned())),
+        ];
+        let n = row_faults.len() as u64;
+        let count = AtomicU64::new(0);
+        for e in row_faults {
+            let shown = e.to_string();
+            assert!(
+                matches!(get_for_peer_answer(Err(e), &count), Ok(None)),
+                "{shown}"
+            );
+        }
+        assert_eq!(count.load(Ordering::Relaxed), n);
+        let waits = vec![
+            D::Directory(EngineError::Backend("x".to_owned())),
+            D::Directory(EngineError::PoolExhausted {
+                waited: std::time::Duration::from_secs(1),
+            }),
+            D::Rows(Rows::Directory(Box::new(EngineError::Backend(
+                "x".to_owned(),
+            )))),
+            D::Audience(AudienceError::Gather(Rows::Directory(Box::new(
+                EngineError::Backend("x".to_owned()),
+            )))),
+            D::Audience(AudienceError::Seats(Box::new(S::Directory(Box::new(
+                EngineError::Backend("x".to_owned()),
+            ))))),
+            D::Audience(AudienceError::Bundles(Box::new(Acc::Directory(Box::new(
+                EngineError::Backend("x".to_owned()),
+            ))))),
+            D::Store(B::Backend("x".to_owned())),
+        ];
+        for e in waits {
+            let shown = e.to_string();
+            assert!(
+                matches!(
+                    get_for_peer_answer(Err(e), &count),
+                    Err(PortError::Unavailable(_))
+                ),
+                "{shown}"
+            );
+        }
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            n,
+            "a wait is not counted as a row"
         );
     }
 }

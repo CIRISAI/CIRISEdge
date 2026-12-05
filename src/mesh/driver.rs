@@ -1458,6 +1458,53 @@ mod tests {
         link.b.await.unwrap();
     }
 
+    fn misses_in(log: &Log, id: StatementId) -> usize {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(
+                |(_, f)| matches!(f, Frame::Miss { ids, .. } if ids.iter().any(|i| i.0 == id.0)),
+            )
+            .count()
+    }
+
+    /// Catches a serve read whose error for one row holds the peer's whole
+    /// session: the engine's error for that row (a causal past over its
+    /// limit) is answered as the same Miss a row not for the peer gets,
+    /// counted by the adapter, never waited out, and rows go on moving both
+    /// ways after it.
+    #[tokio::test]
+    async fn a_row_the_engine_cannot_serve_is_a_miss_and_the_session_goes_on() {
+        let (mut a, b) = (node("urn:a"), node("urn:b"));
+        let (bad, _) = a.put(b"a causal past over the limit");
+        let store = flaky_row_fault(&mut a, bad);
+        for i in 0..5u8 {
+            a.put(&[b'a', i, 1]);
+            b.put(&[b'b', i, 2]);
+        }
+        let lg = log();
+        let link = connect(&a, &b, 8, Some(&lg), (None, None));
+        until("B is told the row is not available", || {
+            misses_in(&lg, bad) >= 1
+        })
+        .await;
+        let (late_a, _) = a.put(b"from a after the miss");
+        let (late_b, _) = b.put(b"from b after the miss");
+        until("rows move both ways after the miss", || {
+            b.ids().contains(&late_a) && a.ids().contains(&late_b) && b.ids().len() == 12
+        })
+        .await;
+        assert!(!b.ids().contains(&bad));
+        assert_eq!(rows_in(&lg, bad), 0);
+        assert!(a.counters.get(TOKEN_GET_NOT_SERVED) >= 1);
+        assert_eq!(a.counters.get(TOKEN_GET_UNAVAILABLE), 0, "never waited out");
+        assert_eq!(a.counters.get(TOKEN_STORE_UNAVAILABLE), 0);
+        assert!(store.unservable.load(Ordering::Relaxed) >= 1);
+        link.stop.send(true).unwrap();
+        link.a.await.unwrap();
+        link.b.await.unwrap();
+    }
+
     /// Catches a deletion duty that is asked for again: the store refuses a
     /// row as `purge_tombstoned`, the id is remembered across sessions, and a
     /// second peer that offers it is never asked for it, however many peers
@@ -1646,6 +1693,12 @@ mod tests {
         corrupt_on: Option<&'static str>,
         /// A call kind that answers `Unavailable` every time.
         always_unavailable: Option<&'static str>,
+        /// A statement whose serve read the engine answers with an error for
+        /// that one row (a causal past over its limit), mapped as the
+        /// persist adapter maps it.
+        row_fault: Option<StatementId>,
+        /// The adapter's count of such answers.
+        unservable: std::sync::atomic::AtomicU64,
     }
 
     impl Flaky {
@@ -1687,6 +1740,21 @@ mod tests {
         async fn get(&self, id: &StatementId) -> Result<Option<Statement>, PortError> {
             self.gate("get")?;
             self.inner.get(id).await
+        }
+        async fn get_for_peer(
+            &self,
+            peer: &PeerRef,
+            id: &StatementId,
+        ) -> Result<Option<Statement>, PortError> {
+            self.gate("get")?;
+            if self.row_fault == Some(*id) {
+                let got = Err(ciris_persist::ask::disclosures::DisclosureError::Rows(
+                    ciris_persist::ask::rows::Error::PastLimit { limit: 1 },
+                ));
+                crate::store_port::persist::get_for_peer_answer(got, &self.unservable)?;
+                return Ok(None);
+            }
+            self.inner.get_for_peer(peer, id).await
         }
         async fn has(&self, id: &StatementId) -> Result<bool, PortError> {
             self.gate("has")?;
@@ -1851,7 +1919,25 @@ mod tests {
             seen: Mutex::new(BTreeMap::new()),
             corrupt_on,
             always_unavailable: None,
+            row_fault: None,
+            unservable: std::sync::atomic::AtomicU64::new(0),
         });
+    }
+
+    /// A store whose engine answers the serve read of `id` with an error for
+    /// that one row. Returns the store, to read its count.
+    fn flaky_row_fault(n: &mut Node, id: StatementId) -> Arc<Flaky> {
+        let f = Arc::new(Flaky {
+            inner: Arc::clone(&n.mem),
+            fail_first: 0,
+            seen: Mutex::new(BTreeMap::new()),
+            corrupt_on: None,
+            always_unavailable: None,
+            row_fault: Some(id),
+            unservable: std::sync::atomic::AtomicU64::new(0),
+        });
+        n.port = f.clone();
+        f
     }
 
     /// A store on which one kind of call always answers `Unavailable`.
@@ -1862,6 +1948,8 @@ mod tests {
             seen: Mutex::new(BTreeMap::new()),
             corrupt_on: None,
             always_unavailable: Some(kind),
+            row_fault: None,
+            unservable: std::sync::atomic::AtomicU64::new(0),
         });
     }
 
