@@ -1858,6 +1858,59 @@ async fn wire_a_welcome_waits_for_the_commit_it_cites() {
     );
 }
 
+/// Would catch (F2): a Welcome that may replace the group held but does not
+/// join destroying that group. Bob was told his line moved on; alice's
+/// Welcome row cites her deciding Commit (a Commit on that line, by her), but
+/// what it carries is mallory's Welcome, whose GroupInfo leaf no member
+/// vouched. It is refused, and bob's group, its sealed state and its epoch
+/// stay as they were.
+#[tokio::test]
+async fn wire_a_welcome_that_may_replace_but_does_not_join_keeps_the_group() {
+    let w = world();
+    let (a, b) = bob_stranded(&w).await;
+    let eb = b.epoch().await.unwrap();
+    let deciding = w
+        .commits()
+        .into_iter()
+        .find(|c| c.committer == "alice" && !c.further_prev.is_empty())
+        .expect("alice's deciding Commit")
+        .row;
+    let signer = mint_leaf_signer().unwrap();
+    let p = crate::rooms::mls::test_support::pres("mallory", &signer.to_public_vec());
+    let mstore = RoomState::new(Arc::new(MemoryRoomStateStore::new()) as Arc<dyn RoomStateStore>);
+    let mg = RoomGroup::create(
+        mstore,
+        &GroupRef::Chat { room: room() },
+        Arc::clone(&w.door) as Arc<dyn LeafDoorPort>,
+        &p,
+        signer,
+        4,
+    )
+    .await
+    .unwrap();
+    let kp = unspent_package(&b, "bob").await;
+    let rc = mg.add_member("bob", kp).await.unwrap();
+    welcome_by_hand(&a, &b, deciding, rc.welcome().unwrap()).await;
+    let out = b.tick(4_000).await;
+    assert!(
+        !out.iter().any(|o| matches!(o, MlsOut::Joined { .. })),
+        "{out:?}"
+    );
+    assert_eq!(b.wire.counted(MLS_WELCOME_REFUSED), 1);
+    assert_eq!(b.wire.counted(MLS_STRANDED_GROUP_REPLACED), 0);
+    assert_eq!(b.epoch().await, Some(eb), "bob's group is kept");
+    let slot = GroupRef::Chat { room: room() }.slot().unwrap();
+    assert!(
+        RoomState::new(Arc::clone(&b.kv) as Arc<dyn RoomStateStore>)
+            // The head pointer's slot.
+            .group_state_get(&slot, u64::MAX)
+            .await
+            .unwrap()
+            .is_some(),
+        "and so is its sealed state"
+    );
+}
+
 /// A Commit row by hand: `message` as `n` signs it, extending `prev` and
 /// naming `further_prev` as decided against.
 async fn commit_by_hand(
