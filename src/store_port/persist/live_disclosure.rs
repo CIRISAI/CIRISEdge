@@ -12,11 +12,14 @@
 use std::sync::Arc;
 
 use ciris_persist::ask::disclosures::Fetched;
-use ciris_persist::ask::produce::{content_row, ContentFacts, GroupKind, Pen, RoomVoice};
+use ciris_persist::ask::produce::{
+    content_row, file_row, ContentFacts, FileAddress, FileBody, GroupKind, Pen, RoomVoice,
+};
 use ciris_persist::federation::edition2::names::RowId as EngineRowId;
 use ciris_persist::federation::edition2::produce::signer_identity;
 use ciris_persist::federation::erasable::{self, DisclosureSet};
 use ciris_verify_core::cde::Value;
+use sha2::Digest;
 
 use super::live_call::found_room_with_head;
 use super::live_tests::{real_node, RealNode};
@@ -36,11 +39,17 @@ struct Fixture {
 /// Two nodes in one private-or-public room (A founded it), an outsider, and
 /// a chat row A put WITH its disclosure set.
 async fn fixture(seed: u8) -> Fixture {
-    fixture_with(seed, 33).await
+    fixture_with(seed, 33, false).await
+}
+
+/// [`fixture`] whose row is a `file:v1` row (inline bytes) rather than a
+/// chat message.
+async fn file_fixture(seed: u8) -> Fixture {
+    fixture_with(seed, 33, true).await
 }
 
 /// [`fixture`] with a blind note of `note_len` bytes.
-async fn fixture_with(seed: u8, note_len: usize) -> Fixture {
+async fn fixture_with(seed: u8, note_len: usize, file: bool) -> Fixture {
     let (a, b, outsider) = (
         real_node(seed).await,
         real_node(seed + 1).await,
@@ -70,7 +79,25 @@ async fn fixture_with(seed: u8, note_len: usize) -> Fixture {
         Value::Text("note".into()),
         Value::Text("n".repeat(note_len)),
     )]);
-    let blind = content_row(&pen, "chat:message:v1", &body, &facts).expect("a blind row");
+    let blind = if file {
+        let bytes = vec![7u8; 600];
+        let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&bytes)));
+        file_row(
+            &pen,
+            FileAddress::Digest(&digest),
+            bytes.len() as u64,
+            Some(&bytes),
+            &FileBody::Public {
+                format: "application/octet-stream",
+                name: "disclosed-name.bin",
+                codec: None,
+            },
+            &facts,
+        )
+        .expect("a blind file row")
+    } else {
+        content_row(&pen, "chat:message:v1", &body, &facts).expect("a blind row")
+    };
     assert_eq!(blind.disclosures.disclosures.len(), 1);
     let bare = a
         .store
@@ -148,8 +175,13 @@ async fn an_unknown_id_a_non_audience_peer_and_a_waiting_row_are_answered_identi
         .await
         .expect("put");
     assert!(
-        matches!(put, PutOutcome::Waiting { .. } | PutOutcome::Held { .. }),
-        "the row must be waiting for the fixture to mean anything: {put:?}"
+        matches!(
+            &put,
+            PutOutcome::Held {
+                waiting_on: crate::store_port::WaitKind::MissingRow(_)
+            }
+        ),
+        "the engine keeps the row and parks it on a missing row: {put:?}"
     );
     assert!(
         f.outsider
@@ -361,7 +393,7 @@ struct Net {
 /// beside it and the blob wire on, with A holding a blind row whose set is
 /// `note_len` bytes long, and B holding the row bare.
 async fn net(seed: u8, net_seed: u64, note_len: usize, late: bool) -> Net {
-    let f = fixture_with(seed, note_len).await;
+    let f = fixture_with(seed, note_len, false).await;
     // B holds the row bare before replication starts: replication offers a
     // held row nothing, so only the late reader or a fetch can bring the set.
     f.b.store
@@ -387,7 +419,6 @@ async fn net(seed: u8, net_seed: u64, note_len: usize, late: bool) -> Net {
         cfg.signer = Arc::new(WitnessSigner(n.record.clone()));
         cfg.verifier = Arc::new(WitnessVerifier);
         cfg.wire.late_reader = late.then(|| LateReaderConfig {
-            tick_ms: 500,
             pass_gap_ms: 100,
             gap_ms: 300,
             ..LateReaderConfig::default()
@@ -481,4 +512,37 @@ async fn a_late_reader_gets_the_set_from_the_peer_that_holds_it() {
     assert!(total(&n.mb, "mesh_disclosure_rewant") >= 1);
     n.ma.shutdown(Duration::from_secs(2)).await;
     n.mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// The same two-node witness for a FILE row: A writes a blinded `file:v1`
+/// row, B is served the row WITH its sealed disclosure, applies it from A as
+/// presenter, and holds the set; an outsider is served the bare row.
+#[tokio::test]
+async fn a_blinded_file_row_reaches_a_member_with_its_set_and_an_outsider_without() {
+    let f = file_fixture(0xd0).await;
+    assert!(!f.set.disclosures.is_empty(), "a file row blinds members");
+    let sent =
+        f.a.store
+            .get_for_peer(&PeerRef::new(&f.b.key), &f.id)
+            .await
+            .unwrap()
+            .expect("served to a member");
+    assert_eq!(set_of(&sent.bytes), f.set, "the member gets the set");
+    let bare =
+        f.a.store
+            .get_for_peer(&PeerRef::new(&f.outsider.key), &f.id)
+            .await
+            .unwrap();
+    assert!(bare.is_none_or(|s| set_of(&s.bytes).is_empty()));
+    f.b.store
+        .apply(&PeerRef::new(&f.a.key), sent.bytes, f.row)
+        .await
+        .expect("applied from A");
+    let got =
+        f.b.store
+            .engine
+            .fetch_disclosures(&f.b.key, &EngineRowId(f.row.0))
+            .await
+            .expect("fetch");
+    assert_eq!(got, Fetched::Disclosed(f.set.clone()), "B can open it");
 }
