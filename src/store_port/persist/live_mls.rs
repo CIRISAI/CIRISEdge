@@ -161,7 +161,7 @@ async fn persist_adapter_a_key_package_row_round_trips_its_message() {
 }
 
 #[tokio::test]
-async fn persist_adapter_a_commit_states_its_group_and_cites_only_the_spent_key_packages() {
+async fn persist_adapter_a_commit_states_its_mls_and_cites_only_the_spent_key_packages() {
     let f = fx(0xb2).await;
     let kp = f
         .live
@@ -178,11 +178,11 @@ async fn persist_adapter_a_commit_states_its_group_and_cites_only_the_spent_key_
         .await
         .unwrap();
     let p = decode(&d);
-    assert_eq!(
-        p.get_text("group").and_then(Value::as_bytes),
-        Some(&group[..]),
-        "the group is always stated"
+    assert!(
+        p.get_text("group").is_none(),
+        "no group member: the id is derived from the room and mls.gen"
     );
+    assert!(p.get_text("mls").is_some(), "mls {gen, suite} is stated");
     assert!(p.get_text("refs").is_some());
     assert!(contains(&d.payload, &f.head.0), "it names the roster head");
     assert!(
@@ -901,10 +901,10 @@ async fn persist_adapter_the_interim_reads_list_by_group_and_by_spend() {
     );
 }
 
-/// Would catch (CC M12, interim): a last-resort package dropped from the
-/// unspent list because a standing Commit cites it. Persist reads it spent
-/// (it cannot see the extension inside `message`); edge lists it while no
-/// other package of the device is unspent, and not once one is.
+/// Would catch (CC M12): a last-resort package read as spent by the Commit
+/// that used it, or listed beside an ordinary unspent package. Persist
+/// 62.0.5 never spends one; edge lists it while no other package of the
+/// device is unspent, and not once one is.
 #[tokio::test]
 async fn persist_adapter_a_used_last_resort_package_is_listed_only_while_no_other_is_unspent() {
     let w = world(0x72).await;
@@ -925,8 +925,8 @@ async fn persist_adapter_a_used_last_resort_package_is_listed_only_while_no_othe
             .mls_key_package_spent_by(&w.text, &lr, MlsTrees::Stated(&st))
             .await
             .unwrap(),
-        MlsRead::Answer([c1].into_iter().collect()),
-        "persist reads the used last resort as spent"
+        MlsRead::Answer(std::collections::BTreeSet::new()),
+        "persist never spends a last resort"
     );
     let MlsRead::Answer(alone) = store
         .mls_unspent_key_packages(&w.text, &member, MlsTrees::Stated(&st))

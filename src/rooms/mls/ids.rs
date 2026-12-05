@@ -171,7 +171,9 @@ mod tests {
         );
     }
 
-    const FILE: &str = include_str!("vectors/private_room_v1.json");
+    /// The group-id sections of Verify v23.15.0's `leaf_vouch_suites_v1.json`
+    /// (`["CEG-mls-group/3", room, gen]`), copied unchanged.
+    const FILE: &str = include_str!("vectors/mls_group_ids_v3.json");
 
     fn doc() -> J {
         serde_json::from_str(FILE).unwrap()
@@ -181,12 +183,19 @@ mod tests {
     fn a_chat_group_id_is_verifys_derivation_for_the_room() {
         let d = doc();
         let cases = d["mls_group_id"].as_array().unwrap();
-        assert_eq!(cases.len(), 2);
+        assert!(cases.len() >= 2);
+        let mut at_edges_gen = 0;
         for c in cases {
             let room = c["room"].as_str().unwrap();
-            let id = GroupRef::Chat { room: room.into() }.group_id().unwrap();
+            let gen = c["gen"].as_u64().unwrap();
+            let id = mls_group_id(room, gen).unwrap();
             assert_eq!(hex::encode(id), c["id_hex"].as_str().unwrap());
+            if gen == GROUP_GEN {
+                at_edges_gen += 1;
+                assert_eq!(GroupRef::Chat { room: room.into() }.group_id().unwrap(), id);
+            }
         }
+        assert!(at_edges_gen >= 1, "a case at the generation edge states");
     }
 
     #[test]
@@ -198,7 +207,8 @@ mod tests {
             let room = c["room"].as_str().unwrap();
             let key = ["call", "hex"].join("_"); // not a token
             let call = hex::decode(c[key.as_str()].as_str().unwrap()).unwrap();
-            let id = mls_call_group_id(room, &call, GROUP_GEN).unwrap();
+            let gen = c["gen"].as_u64().unwrap();
+            let id = mls_call_group_id(room, &call, gen).unwrap();
             assert_eq!(hex::encode(id), c["id_hex"].as_str().unwrap());
         }
         // Edge's call is the 32 bytes of its CallId (Q-CC-1, settled by CC).
