@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 use super::frame::Frame;
+use super::person_rows::OfferFeed;
 use super::replicate::{Action, Event, LanePolicy, PeerSession, ReplicateConfig};
 use crate::store_port::{
     MayReceive, PeerRef, PortError, PutOutcome, StatementId, StorePort, WaitKind,
@@ -436,6 +437,8 @@ pub struct DriverConfig {
     pub lane: Option<LanePolicy>,
     /// Fires when the lane of some statements changed.
     pub lane_changed: Option<watch::Receiver<u64>>,
+    /// The ids a PERSON_ROWS fetch offers this session. `None`: none.
+    pub offers: Option<OfferFeed>,
     /// The node's kick and page cap. `None`: the session has neither.
     pub pulse: Option<DriverPulse>,
     /// The late reader's re-wants, one per statement list, to every session.
@@ -455,6 +458,7 @@ impl Default for DriverConfig {
             row_book: None,
             lane: None,
             lane_changed: None,
+            offers: None,
             pulse: None,
             rewants: None,
             finals: None,
@@ -557,6 +561,8 @@ struct Driver {
     /// Fires when the lane of some statements changed (a bulk link came up or
     /// went down).
     lane_changed: Option<watch::Receiver<u64>>,
+    /// The ids a PERSON_ROWS fetch offers this session.
+    offers: Option<OfferFeed>,
     /// The node's kick and page cap.
     pulse: Option<DriverPulse>,
     /// The late reader's re-wants, subscribed when the session runs.
@@ -845,6 +851,7 @@ impl Driver {
             .rewants
             .as_ref()
             .map(tokio::sync::broadcast::Sender::subscribe);
+        let mut offers = self.offers.take();
         let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms.max(1)));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut shutdown_gone = false;
@@ -864,6 +871,15 @@ impl Driver {
                         .handle(Event::LinkRate { bytes_per_s: rate })
                         .await
                         .err();
+                }
+            }
+        }
+        // Ids offered before this session started (kept up to a minute).
+        if stop.is_none() {
+            if let Some(o) = offers.as_ref() {
+                let owed = o.book.take(&self.ctx.peer, clock.now_ms());
+                if !owed.is_empty() {
+                    stop = self.handle(Event::Offer { entries: owed }).await.err();
                 }
             }
         }
@@ -929,6 +945,26 @@ impl Driver {
                             stop = self.handle(Event::StoreChanged).await.err();
                         }
                         None => kick = None,
+                    }
+                }
+                r = async {
+                    match offers.as_mut() {
+                        Some(o) => o.wake.changed().await.ok(),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match r {
+                        Some(()) => {
+                            let now_ms = clock.now_ms();
+                            let entries = offers
+                                .as_ref()
+                                .map(|o| o.book.take(&self.ctx.peer, now_ms))
+                                .unwrap_or_default();
+                            if !entries.is_empty() {
+                                stop = self.handle(Event::Offer { entries }).await.err();
+                            }
+                        }
+                        None => offers = None,
                     }
                 }
                 r = changed.changed(), if !changed_gone => {
@@ -1093,6 +1129,7 @@ pub async fn run_peer(
         wake_at: None,
         link_rate: cfg.link_rate,
         lane_changed: cfg.lane_changed,
+        offers: cfg.offers,
         pulse: cfg.pulse,
         rewants: cfg.rewants,
     };
@@ -1138,6 +1175,7 @@ mod tests {
             row_book: None,
             lane: None,
             lane_changed: None,
+            offers: None,
             pulse: None,
             rewants: None,
             finals: None,
@@ -1155,6 +1193,7 @@ mod tests {
         wake: Arc<AdmittedWake>,
         counters: Arc<Counters>,
         finals: Option<Arc<FinalBook>>,
+        offers: Mutex<Option<OfferFeed>>,
     }
 
     fn node(name: &str) -> Node {
@@ -1166,6 +1205,7 @@ mod tests {
             wake: Arc::new(AdmittedWake::new()),
             counters: Arc::new(Counters::default()),
             finals: None,
+            offers: Mutex::new(None),
         }
     }
 
@@ -1250,6 +1290,7 @@ mod tests {
                 link_rate: None,
                 counters: Arc::clone(&me.counters),
                 finals: me.finals.clone(),
+                offers: me.offers.lock().unwrap().clone(),
                 ..dcfg()
             };
             tokio::spawn(run_peer(
@@ -2436,5 +2477,51 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    /// Would catch ids offered to a session being ignored: A's session is
+    /// offered an id B holds but never advertises (B's store was written
+    /// without waking it). A wants it, B serves it and A holds it. An id
+    /// offered before the session started (kept in the book) is wanted when
+    /// it starts.
+    #[tokio::test]
+    async fn offered_ids_are_wanted_by_a_running_session_and_by_one_that_starts_later() {
+        use crate::mesh::person_rows::OfferBook;
+        let (a, b) = (node("urn:a"), node("urn:b"));
+        let book = OfferBook::new();
+        // Before the session starts.
+        let early = {
+            let ids = b.mem.ids_for(b"early row").unwrap();
+            futures::executor::block_on(b.mem.put(Arc::from(&b"early row"[..]), None)).unwrap();
+            ids
+        };
+        book.offer(&b.peer, &[(early.0, 2)], 0);
+        let wake = book.session_up(&b.peer);
+        *a.offers.lock().unwrap() = Some(OfferFeed {
+            book: Arc::clone(&book),
+            wake,
+        });
+        let l = log();
+        let link = connect(&a, &b, 64, Some(&l), (None, None));
+        until("A holds the early offered row", || {
+            a.ids().contains(&early.0)
+        })
+        .await;
+        // While it runs: written to B's store without a wake, so B does not
+        // advertise it.
+        let late = {
+            let ids = b.mem.ids_for(b"late row").unwrap();
+            futures::executor::block_on(b.mem.put(Arc::from(&b"late row"[..]), None)).unwrap();
+            ids
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!a.ids().contains(&late.0), "B did not advertise it");
+        book.offer(&b.peer, &[(late.0, 2)], 0);
+        until("A holds the later offered row", || {
+            a.ids().contains(&late.0)
+        })
+        .await;
+        assert_eq!(rows_in(&l, late.0), 1, "served once");
+        let _ = link.stop.send(true);
     }
 }

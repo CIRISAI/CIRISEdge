@@ -583,16 +583,35 @@ async fn critical_pressure_holds_a_new_bulk_dial_until_the_tier_comes_back() {
     }
 }
 
-/// Would catch a loop that keeps a timer running while suspended: with both
-/// nodes suspended, an hour of paused-clock time parks no task, while the same
-/// window on running nodes wakes the runtime constantly.
+async fn per_second(parks: &impl Fn() -> u64, secs: u64) -> Vec<u64> {
+    let mut v = Vec::new();
+    for _ in 0..secs {
+        let b = parks();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        v.push(parks() - b);
+    }
+    v
+}
+
+/// Would catch ANY timer that keeps firing while suspended, named or not.
+/// The measure is runtime parks per virtual second (a park is what a timer
+/// wake costs a phone). Three windows of one hour, stepped by the second:
+/// no nodes at all (the baseline: the test's own sleep), two running nodes,
+/// and the same two nodes suspended. The suspended window must equal the
+/// baseline second for second once the teardown (the first two seconds, where
+/// links close and tasks end) is over: the set of wakes a suspended node owns
+/// is EMPTY. The one thing that can run is an inbound link-up, which is
+/// closed and counted (`mesh_node_link_closed_suspended`, tested apart).
 #[tokio::test(start_paused = true)]
-async fn a_suspended_nodes_loops_make_no_wake_ups() {
+async fn a_suspended_node_owns_no_wake_ups() {
     let parks = || {
         tokio::runtime::Handle::current()
             .metrics()
             .worker_park_count(0)
     };
+    let base = per_second(&parks, 3_600).await;
+    let base_max = *base.iter().max().expect("steps");
+
     let p = pair_custom(
         |l| l,
         |c| {
@@ -602,29 +621,152 @@ async fn a_suspended_nodes_loops_make_no_wake_ups() {
         },
     )
     .await;
-    // The contrast: a minute on running nodes.
-    let before = parks();
-    // An idle runtime on a paused clock parks once per timer it jumps to.
-    tokio::time::sleep(Duration::from_mins(1)).await;
-    let running = parks() - before;
-    assert!(running > 100, "running nodes wake constantly: {running}");
+    let running = per_second(&parks, 60).await;
+    assert!(
+        running.iter().sum::<u64>() > 60 * base_max * 2,
+        "running nodes wake far more than the baseline: {running:?} against {base_max}"
+    );
 
     assert!(p.ma.suspend(Duration::from_secs(5)).await);
     assert!(p.mb.suspend(Duration::from_secs(5)).await);
-    step(&p.clock, 500).await;
-    let before = parks();
-    tokio::time::sleep(Duration::from_hours(1)).await;
-    let suspended = parks() - before;
-    // A handful of one-shot deadlines armed before the suspend may fire (the
-    // peer's redial backoff, a request timeout); no periodic timer runs.
-    assert!(suspended <= 20, "{suspended} parks over the first hour");
-    let before = parks();
-    tokio::time::sleep(Duration::from_hours(1)).await;
-    let steady = parks() - before;
-    // Not zero: a few slow deadlines remain (measured 5 an hour, no loop of
-    // ours named among them); against thousands an hour when running.
-    assert!(steady <= 6, "{steady} parks over the second hour");
+    let susp = per_second(&parks, 3_600).await;
+    let late: Vec<(usize, u64)> = susp
+        .iter()
+        .copied()
+        .enumerate()
+        .skip(2)
+        .filter(|(_, n)| *n > base_max)
+        .collect();
+    assert!(
+        late.is_empty(),
+        "a timer fired while suspended at these seconds (parks above the baseline {base_max}): {late:?}"
+    );
     for m in [p.ma, p.mb] {
         m.shutdown(Duration::from_secs(2)).await;
     }
+}
+
+/// Time spent suspended is not time. The node's clock stops at the end of a
+/// suspend and goes on at the start of the resume, so a deadline stamped
+/// before the sleep is read after it as if the sleep had not been; the wall
+/// reading, which is the world's time, does not stop. An hour asleep moves
+/// the awake reading by exactly nothing and the wall reading by exactly an
+/// hour.
+#[tokio::test(start_paused = true)]
+async fn time_spent_suspended_is_not_awake_time() {
+    let p = pair().await;
+    assert!(p.ma.suspend(Duration::from_secs(5)).await);
+    let (awake, wall, instant) = (
+        p.ma.sh.clock.now_ms(),
+        p.ma.sh.clock.wall_ms(),
+        p.ma.sh.life.awake.instant(),
+    );
+    step_by(&p.clock, 3_600_000, 600_000).await;
+    assert_eq!(p.ma.sh.clock.now_ms(), awake, "frozen while suspended");
+    p.ma.resume().await;
+    assert_eq!(p.ma.sh.clock.now_ms(), awake, "the hour is not in it");
+    assert_eq!(p.ma.sh.life.awake.since(instant), Duration::ZERO);
+    assert_eq!(
+        p.ma.sh.clock.wall_ms(),
+        wall + 3_600_000,
+        "the world's hour"
+    );
+    step(&p.clock, 1_000).await;
+    assert_eq!(p.ma.sh.clock.now_ms(), awake + 1_000);
+    for m in [p.ma, p.mb] {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
+/// "This peer cannot open a media link" bars it for ten awake minutes: the
+/// bar is a patience window, and an hour asleep does not lift it.
+#[tokio::test(start_paused = true)]
+async fn the_no_media_bar_is_not_lifted_by_the_time_asleep() {
+    let p = pair().await;
+    let dest = [0x5a; 16];
+    media_dial_failed(&p.ma.sh, dest);
+    media_dial_failed(&p.ma.sh, dest);
+    let barred = |sh: &Arc<Shared>| {
+        sh.media_state
+            .lock()
+            .unwrap()
+            .no_media
+            .get(&dest)
+            .is_some_and(|until| *until > sh.life.awake.instant())
+    };
+    assert!(barred(&p.ma.sh), "two failed dials bar the peer");
+    assert!(p.ma.suspend(Duration::from_secs(5)).await);
+    step_by(&p.clock, 3_600_000, 600_000).await;
+    p.ma.resume().await;
+    assert!(barred(&p.ma.sh), "an hour asleep is not ten minutes awake");
+    step_by(&p.clock, 600_000, 60_000).await;
+    assert!(!barred(&p.ma.sh), "ten awake minutes lift it");
+    for m in [p.ma, p.mb] {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
+/// A verdict the host pushes "for ten minutes" is the world's ten minutes:
+/// it is over when the host's clock says so, asleep or not.
+#[tokio::test(start_paused = true)]
+async fn a_host_verdict_ttl_counts_the_time_asleep() {
+    let p = pair().await;
+    p.ma.set_gate(
+        Scope::UnknownLink,
+        GateVerdict::Refuse("test_refuse"),
+        Duration::from_mins(10),
+    )
+    .unwrap();
+    let verdict = || p.ma.sh.rec.verdict_for(LinkHandle(u64::MAX), None, false);
+    assert_eq!(verdict(), GateVerdict::Refuse("test_refuse"));
+    assert!(p.ma.suspend(Duration::from_secs(5)).await);
+    step_by(&p.clock, 3_600_000, 600_000).await;
+    p.ma.resume().await;
+    assert_eq!(verdict(), GateVerdict::Allow, "the hour asleep counted");
+    for m in [p.ma, p.mb] {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
+/// An envelope's lifetime is the world's time. A sealed send waits for a
+/// forwarder with a sixty-second ttl; the node sleeps for two minutes; on
+/// resume the real `mail_loop` finds it past its ttl and the host hears
+/// `Expired`. With the mailbox on the awake clock the sleep would not count
+/// and the envelope would wait another minute.
+#[tokio::test(start_paused = true)]
+async fn a_held_envelopes_ttl_runs_through_the_sleep() {
+    let net = MemNet::new(12);
+    let a = spec(&net, "a", 0xa1);
+    let clock = Arc::new(ManualClock::with_wall(1_000, 1_700_000_000_000));
+    let log = Arc::new(super::MailLog::default());
+    let mut c = cfg_on(&clock, &a, a.layer.clone(), vec![]);
+    c.wire.mail_host = Some(log.clone());
+    let m = Mesh::start(c).await.unwrap();
+    let id = [0x11u8; 16];
+    m.send_sealed(
+        id,
+        [0x77u8; RECIPIENT_LEN],
+        60,
+        SealedScope::Stranger,
+        Arc::from(&b"held"[..]),
+    )
+    .unwrap();
+    step(&clock, 1_000).await;
+    assert!(
+        log.outcomes.lock().unwrap().is_empty(),
+        "no forwarder: it waits"
+    );
+    assert!(m.suspend(Duration::from_secs(5)).await);
+    step_by(&clock, 120_000, 10_000).await;
+    assert!(
+        log.outcomes.lock().unwrap().is_empty(),
+        "nothing runs while suspended"
+    );
+    m.resume().await;
+    step(&clock, 100).await;
+    let got = log.outcomes.lock().unwrap().clone();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, id);
+    assert!(matches!(got[0].1, SendOutcome::Expired), "{:?}", got[0].1);
+    m.shutdown(Duration::from_secs(2)).await;
 }

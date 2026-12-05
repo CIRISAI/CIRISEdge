@@ -265,6 +265,14 @@ pub enum CodeDialStatus {
     },
     /// Closed with this token.
     Closed(&'static str),
+    /// The dial's link was folded into another live link to the same peer
+    /// (the dial policy keeps one link per peer): `by` carries on, and the
+    /// handle the dial returned names it (`MeshHandle::current_link`). Not a
+    /// failure: the code's peer is reached.
+    Superseded {
+        /// The live link that carries on.
+        by: LinkHandle,
+    },
 }
 
 /// One thing told to the host. Carries a handle and a name, never an address.
@@ -298,6 +306,9 @@ struct State {
     pending: HashMap<[u8; 16], usize>,
     notices: VecDeque<CodeDialNotice>,
     counts: BTreeMap<&'static str, u64>,
+    /// Code-dial links closed lately, so a fold reported after the close is
+    /// still told to the host. Bounded by [`MAX_NOTICES`].
+    gone: VecDeque<LinkHandle>,
 }
 
 /// The code dials of one node.
@@ -422,7 +433,28 @@ impl CodeAnchors {
 
     /// The link is gone: forget it.
     pub fn on_closed(&self, link: LinkHandle) {
-        lock(&self.state).dials.remove(&link);
+        let mut st = lock(&self.state);
+        if st.dials.remove(&link).is_some() {
+            if st.gone.len() >= MAX_NOTICES {
+                st.gone.pop_front();
+            }
+            st.gone.push_back(link);
+        }
+    }
+
+    /// The link of a code dial (open, or closed lately) was folded into `by`,
+    /// a live link to the same peer: tell the host, once. A link that was not
+    /// a code dial is not told.
+    pub fn on_superseded(&self, link: LinkHandle, by: LinkHandle) {
+        let mut st = lock(&self.state);
+        let open = st.dials.remove(&link).is_some();
+        let was = st.gone.iter().position(|l| *l == link);
+        if let Some(i) = was {
+            st.gone.remove(i);
+        }
+        if open || was.is_some() {
+            st.notify(Some(link), CodeDialStatus::Superseded { by });
+        }
     }
 
     /// Dial a contact code.

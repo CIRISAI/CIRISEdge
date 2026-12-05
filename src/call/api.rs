@@ -466,6 +466,13 @@ impl Call {
         self.send(Cmd::End)
     }
 
+    /// Leave on a signed `Backgrounded` word and stop the driver: the node is
+    /// going to sleep.
+    pub fn end_backgrounded(&self) -> Result<(), CallError> {
+        self.send(Cmd::Host(HostCmd::Leave { backgrounded: true }))?;
+        self.send(Cmd::End)
+    }
+
     /// A link came up or went away.
     pub fn link_event(&self, ev: LinkEvent) -> Result<(), CallError> {
         self.send(Cmd::Link(ev))

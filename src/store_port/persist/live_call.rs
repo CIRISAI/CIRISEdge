@@ -836,10 +836,32 @@ async fn persist_adapter_an_offering_pair_calls_over_a_media_link_beside_shaping
 }
 
 /// A link layer that is one hop (so the shaping book shapes it) and records
-/// the length of every message it is asked to send, by node.
+/// the length of every message it is asked to send, by node. It also counts
+/// the dials it has run to the end (a dial the node started and this layer
+/// has not yet made is a link still to come), and may hold every dial until
+/// a test lets it go (a dial slow to reach the far end).
 struct RecordingHop {
     inner: Arc<crate::mesh::link::mem::MemLink>,
     sends: Arc<std::sync::Mutex<Vec<usize>>>,
+    dials_made: Arc<std::sync::atomic::AtomicU64>,
+    hold: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl RecordingHop {
+    async fn held(&self) {
+        if let Some(h) = &self.hold {
+            h.acquire()
+                .await
+                .expect("the hold is never closed")
+                .forget();
+        }
+    }
+
+    fn made<T>(&self, r: T) -> T {
+        self.dials_made
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        r
+    }
 }
 
 #[async_trait::async_trait]
@@ -848,14 +870,16 @@ impl crate::mesh::link::LinkLayer for RecordingHop {
         &self,
         to: &crate::mesh::link::Destination,
     ) -> Result<crate::mesh::link::LinkHandle, crate::mesh::link::LinkError> {
-        self.inner.dial(to).await
+        self.held().await;
+        self.made(self.inner.dial(to).await)
     }
     async fn dial_with_identity(
         &self,
         to: &crate::mesh::link::Destination,
         keys: &crate::mesh::link::PeerKeys,
     ) -> Result<crate::mesh::link::LinkHandle, crate::mesh::link::LinkError> {
-        self.inner.dial_with_identity(to, keys).await
+        self.held().await;
+        self.made(self.inner.dial_with_identity(to, keys).await)
     }
     async fn send(
         &self,
@@ -896,15 +920,42 @@ struct ShapedPair {
     b: RealNode,
     meshes: Vec<crate::mesh::node::MeshHandle>,
     sends: [Arc<std::sync::Mutex<Vec<usize>>>; 2],
+    net: crate::mesh::link::mem::MemNet,
+    dials_made: [Arc<std::sync::atomic::AtomicU64>; 2],
+    hold: Option<Arc<tokio::sync::Semaphore>>,
 }
 
-async fn shaped_pair(seed_a: u8, seed_b: u8, net_seed: u64) -> ShapedPair {
+/// Replication sessions running now at one end: started minus ended. A
+/// crossing's second link can be attributed after the first link's session
+/// started; when the duplicate rule keeps the second, the first session ends
+/// and one starts on the survivor, and `started` alone reads 2.
+fn live_sessions(m: &crate::mesh::node::MeshHandle) -> u64 {
+    let t = m.metrics_totals();
+    let n = |k: &str| t.get(k).copied().unwrap_or(0);
+    n("mesh_node_repl_started").saturating_sub(n("mesh_node_repl_ended"))
+}
+
+/// A shaped pair with nothing waited for. Node 0 prefers node 1; with
+/// `both_prefer` node 1 prefers node 0 too (both dial at start: a crossing
+/// every time). With `held_at`, that node's dials wait until
+/// [`ShapedPair::release_dials`].
+async fn shaped_pair_unsettled(
+    a: RealNode,
+    b: RealNode,
+    net_seed: u64,
+    both_prefer: bool,
+    held_at: Option<usize>,
+) -> ShapedPair {
     let net = crate::mesh::link::mem::MemNet::new(net_seed);
-    let (a, b) = (real_node(seed_a).await, real_node(seed_b).await);
     let sends = [
         Arc::new(std::sync::Mutex::new(Vec::new())),
         Arc::new(std::sync::Mutex::new(Vec::new())),
     ];
+    let dials_made = [
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    ];
+    let gate = held_at.map(|_| Arc::new(tokio::sync::Semaphore::new(0)));
     let mut meshes = Vec::new();
     for (i, n) in [&a, &b].into_iter().enumerate() {
         let layer: Arc<dyn crate::mesh::link::LinkLayer> = Arc::new(RecordingHop {
@@ -916,34 +967,82 @@ async fn shaped_pair(seed_a: u8, seed_b: u8, net_seed: u64) -> ShapedPair {
                 },
             ),
             sends: sends[i].clone(),
+            dials_made: dials_made[i].clone(),
+            hold: if held_at == Some(i) {
+                gate.clone()
+            } else {
+                None
+            },
         });
-        let mut cfg =
-            super::live_tests::mesh_config(n, layer, if i == 0 { vec![b.dest] } else { vec![] });
+        let prefer = match (i, both_prefer) {
+            (0, _) => vec![b.dest],
+            (_, true) => vec![a.dest],
+            _ => vec![],
+        };
+        let mut cfg = super::live_tests::mesh_config(n, layer, prefer);
         cfg.shaping = crate::mesh::node::tests::shaping_on();
         meshes.push(crate::mesh::node::Mesh::start(cfg).await.unwrap());
     }
-    until(
-        "both nodes know each other and the link is shaped",
-        60,
-        || async {
-            meshes[0].knows_peer(&PeerRef::new(&b.key))
-                && meshes[1].knows_peer(&PeerRef::new(&a.key))
-                && meshes[0].shaped_links() == 1
-                && meshes[1].shaped_links() == 1
-        },
-    )
-    .await;
-    // Keep the net alive for the nodes' life.
-    std::mem::forget(net);
     ShapedPair {
         a,
         b,
         meshes,
         sends,
+        net,
+        dials_made,
+        hold: gate,
     }
 }
 
+/// [`shaped_pair_unsettled`], waited until [`ShapedPair::settled`].
+async fn shaped_pair(seed_a: u8, seed_b: u8, net_seed: u64) -> ShapedPair {
+    let (a, b) = (real_node(seed_a).await, real_node(seed_b).await);
+    let p = shaped_pair_unsettled(a, b, net_seed, false, None).await;
+    until(
+        "one shaped link, replicating, and no link in bring-up at either end",
+        60,
+        || async { p.settled() },
+    )
+    .await;
+    p
+}
+
 impl ShapedPair {
+    /// Bring-up is behind us at both ends: each knows the other, holds one
+    /// link end at the layer (a link still in its handshake is counted there,
+    /// not in the node's keyed table), has made every dial it started (a dial
+    /// not yet made is a link still to come), and that one link is shaped and
+    /// is the one link its replication session runs on (after a fold, the
+    /// folded link's session has ended and the survivor's has started; the
+    /// counters alone cannot say so, as one ending and one starting may each
+    /// still be under way). Both ends may dial at once; the
+    /// second link of that crossing is not shaped (it never negotiates; the
+    /// duplicate rule closes one of the two), and its bring-up messages are
+    /// not cells, so the accounting starts here.
+    fn settled(&self) -> bool {
+        let dests = [self.a.dest, self.b.dest];
+        self.meshes[0].knows_peer(&PeerRef::new(&self.b.key))
+            && self.meshes[1].knows_peer(&PeerRef::new(&self.a.key))
+            && self.meshes.iter().enumerate().all(|(i, m)| {
+                let started = m
+                    .metrics_totals()
+                    .get("mesh_node_dial_started")
+                    .copied()
+                    .unwrap_or(0);
+                self.net.link_ends(dests[i]) == 1
+                    && started == self.dials_made[i].load(std::sync::atomic::Ordering::SeqCst)
+                    && m.shaped_links() == 1
+                    && m.replicates_on_its_one_link()
+            })
+    }
+
+    /// Let the held node's dials run.
+    fn release_dials(&self) {
+        if let Some(h) = &self.hold {
+            h.add_permits(64);
+        }
+    }
+
     fn marks(&self) -> [usize; 2] {
         [
             self.sends[0].lock().unwrap().len(),
@@ -1081,18 +1180,26 @@ async fn persist_adapter_room_chat_rows_deliver_to_a_member_in_cells_and_not_to_
 /// was exactly one cell, so nothing crossed unshaped.
 #[tokio::test]
 async fn persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells() {
+    let p = shaped_pair(0xe7, 0xe8, 94).await;
+    shaped_route_rows_cross_in_cells(&p).await;
+    p.shutdown().await;
+}
+
+/// The body of the shaped-rows witness, on a settled pair: one live
+/// replication session at both ends (a crossing may have started one on the
+/// link the duplicate rule then closed, so it is started minus ended, not
+/// started), then three republished route rows of `a` reach `b` as a chain,
+/// and everything either end sent from the settle on was one cell.
+async fn shaped_route_rows_cross_in_cells(p: &ShapedPair) {
     use crate::mesh::handshake::StaticDecap as _;
     use ciris_persist::federation::edition2::names::RowId as EngineRow;
     use ciris_persist::federation::edition2::occurrence::{publish_bind, BindTerms, BindTransport};
-    let p = shaped_pair(0xe7, 0xe8, 94).await;
-    // Replication has started at both ends: the bring-up messages are behind
-    // us, and from here everything either end sends is replication.
-    until("replication started at both ends", 60, || async {
-        p.meshes
-            .iter()
-            .all(|m| m.metrics_totals().get("mesh_node_repl_started").copied() == Some(1))
-    })
-    .await;
+    assert!(
+        p.meshes.iter().all(|m| live_sessions(m) == 1),
+        "one live replication session at both ends: A {:?} B {:?}",
+        p.meshes[0].metrics_totals(),
+        p.meshes[1].metrics_totals()
+    );
     let marks = p.marks();
     // Rows of a kind the store DOES decide: the node's own route row,
     // republished three times (each names the one before as its head). Each
@@ -1174,7 +1281,81 @@ async fn persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells() 
     assert!(in_force.is_some(), "b reads a's newest route row in force");
     p.assert_only_cells_since(marks);
     assert_eq!(p.meshes[0].shaped_links(), 1);
+}
+
+/// A crossing whose second dial is slow to reach the far end. Both ends
+/// prefer each other, so both dial at start; the `late` end's dial is held at
+/// its layer until the first link is shaped and carries a replication session
+/// at both ends (where the harness once called the pair settled, and took its
+/// marks), then let go. The pair is not settled while that dial is held, and
+/// once it is, the survivor replicates at both ends and from there both ends
+/// send only cells.
+async fn late_crossing(seed_a: u8, seed_b: u8, net_seed: u64, late_wins: bool) {
+    let (a, b) = (real_node(seed_a).await, real_node(seed_b).await);
+    // Rule 1 of the dial policy: of two links with different diallers, the
+    // one whose dialler has the lower destination hash is kept.
+    let late = usize::from((b.dest < a.dest) == late_wins);
+    let p = shaped_pair_unsettled(a, b, net_seed, true, Some(late)).await;
+    until(
+        "the first link is shaped and replicating at both ends",
+        60,
+        || async {
+            p.meshes
+                .iter()
+                .all(|m| m.open_links() == 1 && m.shaped_links() == 1 && live_sessions(m) == 1)
+        },
+    )
+    .await;
+    assert!(
+        !p.settled(),
+        "a dial the late end started and has not made is a link still to come"
+    );
+    p.release_dials();
+    until(
+        "one shaped link, replicating, and no link in bring-up at either end",
+        60,
+        || async { p.settled() },
+    )
+    .await;
+    let started: Vec<u64> = p
+        .meshes
+        .iter()
+        .map(|m| {
+            m.metrics_totals()
+                .get("mesh_node_repl_started")
+                .copied()
+                .unwrap_or(0)
+        })
+        .collect();
+    // The late link kept: the first link's session ended at both ends and one
+    // started on the survivor. The late link closed: the first session runs on.
+    let want = if late_wins { [2, 2] } else { [1, 1] };
+    assert_eq!(
+        started,
+        want,
+        "sessions started per end: A {:?} B {:?}",
+        p.meshes[0].metrics_totals(),
+        p.meshes[1].metrics_totals()
+    );
+    shaped_route_rows_cross_in_cells(&p).await;
     p.shutdown().await;
+}
+
+/// The late dial of a crossing wins the duplicate rule: the first link,
+/// already shaped and replicating, is folded onto the late one. The pair is
+/// settled only after the fold; replication restarts on the survivor at both
+/// ends, and rows then cross as cells only.
+#[tokio::test]
+async fn persist_adapter_a_late_crossing_dial_that_wins_folds_replication_onto_the_survivor() {
+    late_crossing(0xf1, 0xf2, 95, true).await;
+}
+
+/// The late dial of a crossing loses the duplicate rule: its link is closed in
+/// bring-up. The pair is settled only after that close (its handshake is not
+/// a cell); the first session runs on, and rows cross as cells only.
+#[tokio::test]
+async fn persist_adapter_a_late_crossing_dial_that_loses_is_closed_before_the_pair_settles() {
+    late_crossing(0xf3, 0xf4, 96, false).await;
 }
 
 /// A code naming `kid` and B's transport keys, as the text a person scans.

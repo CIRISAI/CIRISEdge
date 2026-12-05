@@ -23,6 +23,23 @@
 //! did not, the same cancel happened and nothing runs, but the answer is
 //! `false`. The deadline is never widened.
 //!
+//! # What may wake a suspended node: nothing it owns
+//!
+//! Every periodic loop parks on the `quiet` signal with no timer
+//! (`pressure::tick_unless_quiet` / `sleep_unless_quiet`), by owner:
+//! the dial ticker, room tick, call retry and media keeper (`node.rs`), the
+//! pace loop, onion fetch and tick, shaper, mail live tick (`node.rs`), the
+//! `PacerTask`, `BlobWireTask` and `DirectWireTask` timers, and the link
+//! loop's admission tick (`peer.rs`). Per-link and per-session tickers
+//! (`peer.rs` link ticker, `driver.rs` session ticker) end with their link and
+//! session, which suspend waits for. The bulk agreement retry parks too. The
+//! reaper timer of `RnsLink` parks on `paused`. The set of timers a suspended
+//! node owns is therefore empty (witness:
+//! `a_suspended_node_owns_no_wake_ups`, which compares the runtime's parks to a
+//! no-node baseline, second by second, for an hour). The only thing that can
+//! run is an inbound event, and the one that can arrive, a link coming up, is
+//! closed and counted `mesh_node_link_closed_suspended`.
+//!
 //! # `resume()`
 //!
 //! Reopens the transport, opens the gate, turns `quiet` off, tells the dial
@@ -49,11 +66,13 @@ use super::{DialEvent, MeshHandle, Scope, Shared};
 use crate::load_ladder::{
     EdgeLoadSignals, LadderConfig, LoadPressure, ServiceTier, SharedLadder, TierChange, TimeFn,
 };
+use crate::mesh::awake::AwakeClock;
 use crate::mesh::driver::Clock;
 use crate::mesh::path_events::PathEventKind;
 use crate::mesh::pressure::{
-    ShedPlan, TOKEN_PRESSURE_CRITICAL, TOKEN_PRESSURE_NORMAL, TOKEN_PRESSURE_WARNING,
-    TOKEN_RESUMED, TOKEN_SUSPENDED, TOKEN_SUSPEND_DEADLINE, TOKEN_SUSPEND_QUIESCENT,
+    ShedPlan, TOKEN_CALL_ENDED_SUSPENDED, TOKEN_PRESSURE_CRITICAL, TOKEN_PRESSURE_NORMAL,
+    TOKEN_PRESSURE_WARNING, TOKEN_RESUMED, TOKEN_SUSPENDED, TOKEN_SUSPEND_DEADLINE,
+    TOKEN_SUSPEND_QUIESCENT,
 };
 use crate::transport::lifecycle::{settle, Lifecycle, SuspendReport};
 
@@ -61,6 +80,9 @@ use crate::transport::lifecycle::{settle, Lifecycle, SuspendReport};
 pub(super) struct LifeState {
     /// The send gate and the task counts.
     pub gate: Arc<Lifecycle>,
+    /// The node's clock: frozen from the end of a suspend to the start of the
+    /// next resume.
+    pub awake: Arc<AwakeClock>,
     /// `true` from the start of a suspend to the end of the next resume.
     pub quiet: watch::Sender<bool>,
     /// Bumped by `resume`: every running session takes one kick.
@@ -83,10 +105,12 @@ pub(super) struct LifeState {
 }
 
 impl LifeState {
-    pub(super) fn new(gate: Arc<Lifecycle>, clock: Arc<dyn Clock>) -> Self {
+    pub(super) fn new(gate: Arc<Lifecycle>, awake: Arc<AwakeClock>) -> Self {
+        let clock = Arc::clone(&awake);
         let time = TimeFn(Arc::new(move || clock.now_ms()));
         Self {
             gate,
+            awake,
             quiet: watch::Sender::new(false),
             kick: watch::Sender::new(0),
             ladder: SharedLadder::with_time(LadderConfig::default(), time),
@@ -213,6 +237,16 @@ impl MeshHandle {
         if sh.life.is_quiet() && gate.is_suspended() {
             return measure(true, idle());
         }
+        // 0. A running call is over: its signed `Backgrounded` end goes out
+        // while the links can carry it, and the host hears `Ended`. A call
+        // cannot go on through a sleep (no timer, no link), and one that
+        // resumed on its own would report an hour-old attendee as lost.
+        if let Some(call) = sh.call.get() {
+            if let Some(done) = call.end_call_backgrounded() {
+                sh.rec.count(TOKEN_CALL_ENDED_SUSPENDED, Scope::Node);
+                let _ = tokio::time::timeout_at(end, done).await;
+            }
+        }
         // 1. Stop starting.
         sh.life.quiet.send_replace(true);
         gate.drain();
@@ -243,6 +277,8 @@ impl MeshHandle {
         sh.layer.suspend_transport().await;
         let settled = settled || idle();
         let quiescent = drained && settled;
+        // 5. Nothing runs: time stops counting until the resume.
+        sh.life.awake.freeze();
         sh.rec.count(
             if quiescent {
                 TOKEN_SUSPEND_QUIESCENT
@@ -265,6 +301,8 @@ impl MeshHandle {
         let _op = gate.lock_op().await;
         sh.rec.count(TOKEN_RESUMED, Scope::Node);
         if gate.is_suspended() {
+            // The sleep is not time: no deadline stamped before it counts it.
+            sh.life.awake.thaw();
             sh.layer.resume_transport().await;
             gate.open_gate();
             sh.life.dial_parked.store(false, Ordering::Release);

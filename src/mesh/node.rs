@@ -84,6 +84,10 @@ use super::peer::{
     RunOptions, SessionConfig,
 };
 use super::peer::{PlaneClaims, ShapeCmd, ShapeToLink, PLANE_MEDIA};
+use super::person_rows::{
+    self as prow, OfferBook, OfferFeed, PersonFetch, PersonRowsHandler, WireCursor,
+    PERSON_ROWS_KIND,
+};
 use super::planes::{MediaTable, MediaVerdict};
 use super::pressure::{
     GuardedLayer, TOKEN_BULK_DIAL_HELD, TOKEN_DIAL_ABANDONED, TOKEN_LINK_CLOSED_SUSPENDED,
@@ -91,7 +95,7 @@ use super::pressure::{
 use super::replicate::{LanePolicy, PeerSession};
 use super::request::{
     Outcome, PendingRequests, ProofVerifier, RequestDecision, RequestDoor, RequestDoorConfig,
-    StartError,
+    StartError, DEFAULT_ASK_TIMEOUT_MS,
 };
 use super::shape::book::{PeerFacts, ShapingPolicy};
 use super::wire::accord_budget::AccordBudgetHook;
@@ -167,6 +171,9 @@ pub const TOKEN_RESPONSE_DROPPED: &str = "mesh_node_response_dropped";
 pub const TOKEN_ANSWER_TOO_LARGE: &str = "mesh_node_answer_too_large";
 /// Count: an announce the layer refused.
 pub const TOKEN_ANNOUNCE_FAILED: &str = "mesh_node_announce_failed";
+/// Count: an announce a suspend cut off or found the gate closed. Not a
+/// failure: `resume` announces again.
+pub const TOKEN_ANNOUNCE_ABANDONED: &str = "mesh_node_announce_abandoned";
 /// Count: the dial policy started a dial.
 pub const TOKEN_DIAL_STARTED: &str = "mesh_node_dial_started";
 /// Count: a dial failed.
@@ -331,6 +338,10 @@ pub struct WireConfig {
     /// Run replication on the bulk link to offering peers that carry it (see
     /// [`BULK_REPL_LIVE`]).
     pub bulk_repl: bool,
+    /// How long a person fetch waits before it asks again after a page was
+    /// refused or answered `Busy`, in milliseconds. Default: the door's
+    /// window ([`prow::PERSON_ROWS_PACE_MS`]).
+    pub person_pace_ms: u64,
     /// The host's side of the mailbox: delivery, outcomes, who may carry.
     /// `None`: deliveries are counted and nothing more, and the preferred
     /// peers are the only forwarders.
@@ -359,6 +370,7 @@ impl Default for WireConfig {
             media_provisional_max: MEDIA_PROVISIONAL_MAX,
             row_facts: ROW_FACTS_LIVE,
             bulk_repl: BULK_REPL_LIVE,
+            person_pace_ms: prow::PERSON_ROWS_PACE_MS,
             mail_host: None,
             late_reader: Some(LateReaderConfig::default()),
         }
@@ -492,6 +504,10 @@ pub enum MeshError {
     /// A consumer of that name is registered.
     #[error("mesh node: consumer already registered")]
     ConsumerExists,
+    /// A person rows request was refused by name, or answered in a shape that
+    /// is not one.
+    #[error("mesh node: person rows: {0}")]
+    PersonRows(String),
 }
 
 impl MeshError {
@@ -517,6 +533,7 @@ impl MeshError {
             Self::OnionHopKey => "mesh_node_onion_hop_key",
             Self::ConsumerExists => "mesh_node_consumer_exists",
             Self::IdleTimeoutTooShort => "mesh_node_idle_timeout_too_short",
+            Self::PersonRows(_) => "mesh_node_person_rows",
         }
     }
 }
@@ -626,6 +643,13 @@ struct LinkInfo {
     plane: u8,
 }
 
+/// A person fetch for one (target, identity): under way, or done at a time.
+#[derive(Debug, Clone, Copy)]
+enum PersonMark {
+    InFlight,
+    DoneAt(u64),
+}
+
 struct Inner {
     links: HashMap<LinkHandle, LinkInfo>,
     door: RequestDoor,
@@ -640,6 +664,13 @@ struct Inner {
     /// Join requests held for the owner's pairing decision.
     held_requests: HashMap<[u8; 16], IncomingRequest>,
     accord_tx: HashMap<LinkHandle, mpsc::Sender<AccordItem>>,
+    /// This node's outstanding requests, with the link each went out on, so
+    /// one whose link closes under it is proven again on a live link to the
+    /// same destination ([`fold`]).
+    asked: HashMap<[u8; 16], fold::Asked>,
+    /// Closed links and the live link to the same peer that carries on for
+    /// each ([`fold`]): a handle the host holds is still understood.
+    superseded: fold::Superseded,
 }
 
 #[allow(clippy::struct_excessive_bools)] // the node's independent switches
@@ -678,9 +709,19 @@ struct Shared {
     row_facts: bool,
     row_book: Arc<RowBook>,
     bulk_repl: bool,
+    person_pace_ms: u64,
     own_shaped_only: bool,
     bulk: Arc<BulkBook>,
     bulk_sessions: Mutex<HashMap<PeerRef, PeerSession>>,
+    /// The ids PERSON_ROWS fetches offer to peers' replication sessions.
+    offers: Arc<OfferBook>,
+    /// Person fetches under way or just done, by (target, identity).
+    person_fetches: Mutex<HashMap<([u8; 16], String), PersonMark>>,
+    /// Test only: a fetch that has an answer with ids it lacks signals
+    /// `reached` and waits for `proceed` before it looks for a session, so a
+    /// witness can take the session away at exactly that point.
+    #[cfg(test)]
+    offer_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     lane_tx: watch::Sender<u64>,
     /// Bumped when a peer newly says it carries replication on the bulk link.
     agreed_tx: watch::Sender<u64>,
@@ -706,6 +747,10 @@ struct Shared {
     pairing_rx: Mutex<Option<mpsc::Receiver<PairingEvent>>>,
     recent_dials: Mutex<HashMap<[u8; 16], tokio::time::Instant>>,
     crossing_settle: Duration,
+    /// The links an identity replication session runs on now, each with
+    /// how many (a fold can start the survivor's before the folded link's
+    /// has ended, so a link is counted, not just named).
+    repl_links: Mutex<HashMap<LinkHandle, u32>>,
     links_out: mpsc::Sender<LinkOut>,
     links_rx: Mutex<Option<mpsc::Receiver<LinkOut>>>,
     dial_tx: mpsc::UnboundedSender<DialEvent>,
@@ -784,6 +829,7 @@ impl Shared {
     }
 }
 
+mod fold;
 mod lifecycle;
 use super::pressure::{sleep_unless_quiet, tick_unless_quiet};
 use lifecycle::{ladder_tick, LifeState};
@@ -861,6 +907,10 @@ impl Mesh {
             onion,
             layer_idle_timeout,
         } = cfg;
+        // Time spent suspended is not time: every deadline in the runtime is
+        // read on this clock (see `mesh::awake`).
+        let awake = super::awake::AwakeClock::new(clock);
+        let clock: Arc<dyn Clock> = awake.clone();
         if let Some(idle) = layer_idle_timeout {
             if !idle_covers(idle, driver.replicate.readvertise_max_ms) {
                 return Err(MeshError::IdleTimeoutTooShort);
@@ -969,7 +1019,9 @@ impl Mesh {
             driver.finals = Some(FinalBook::new(driver.replicate.max_given_up));
         }
         let host_counters = Arc::clone(&driver.counters);
-        let rec = Arc::new(Recorder::new(clock.clone()));
+        // The recorder's gate verdicts expire on the host's clock: a host's
+        // "for ten minutes" is the world's ten minutes, asleep or not.
+        let rec = Arc::new(Recorder::new(awake.host()));
         let peer_stats = Arc::new(PeerStats::with_recorder(Arc::clone(&rec)));
         // HOOKUP direct: the wire and its task, before events are taken.
         let (notice_tx, notice_rx) = mpsc::channel::<DirectNotice>(64);
@@ -1041,9 +1093,14 @@ impl Mesh {
             row_facts: wire.row_facts,
             row_book: Arc::new(RowBook::default()),
             bulk_repl: wire.bulk_repl,
+            person_pace_ms: wire.person_pace_ms,
             own_shaped_only: shaping.as_ref().is_some_and(|p| p.shaped_only),
             bulk: BulkBook::new(),
             bulk_sessions: Mutex::new(HashMap::new()),
+            offers: OfferBook::new(),
+            person_fetches: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            offer_gate: Mutex::new(None),
             lane_tx: watch::channel(0).0,
             agreed_tx: watch::channel(0).0,
             provisional: Mutex::new(HashMap::new()),
@@ -1067,10 +1124,11 @@ impl Mesh {
             pairing_rx: Mutex::new(Some(pairing_rx)),
             recent_dials: Mutex::new(HashMap::new()),
             crossing_settle: Duration::from_millis(session.crossing_settle_ms),
+            repl_links: Mutex::new(HashMap::new()),
             links_out,
             links_rx: Mutex::new(Some(links_rx)),
             dial_tx,
-            life: LifeState::new(gate, clock.clone()),
+            life: LifeState::new(gate, awake.clone()),
             shutdown_tx,
             inner: Mutex::new(Inner {
                 links: HashMap::new(),
@@ -1083,6 +1141,8 @@ impl Mesh {
                 verdicts: HashMap::new(),
                 held_requests: HashMap::new(),
                 accord_tx: HashMap::new(),
+                asked: HashMap::new(),
+                superseded: fold::Superseded::default(),
             }),
             handles: Mutex::new(Vec::new()),
         });
@@ -1183,6 +1243,7 @@ impl Mesh {
             }
             if let Some(ccfg) = wire.call.take() {
                 let cw = CallWire::new(ccfg);
+                cw.set_quiet(sh.life.quiet.subscribe());
                 if own_shaped_only {
                     cw.refuse_calls("call_refused_shaped_only");
                 }
@@ -1288,12 +1349,15 @@ impl Mesh {
         if let Some(r) = sh.rooms.clone() {
             let (sh2, mut sd) = (Arc::clone(&sh), shutdown_rx.clone());
             let quiet = sh.life.quiet.subscribe();
+            // The host stamps a room key's age with its own clock, and a key is
+            // kept for a window of the world's time: the sweep reads the same.
+            let host = sh.life.awake.host();
             sh.spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
-                        () = tick_unless_quiet(&mut tick, &quiet) => match r.on_tick(sh2.clock.now_ms()).await {
+                        () = tick_unless_quiet(&mut tick, &quiet) => match r.on_tick(host.now_ms()).await {
                             Ok(events) => {
                                 for e in events {
                                     if sh2.rooms_tx.try_send(e).is_err() {
@@ -1532,7 +1596,7 @@ async fn dial_loop(
                     sh.recent_dials
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(destination, tokio::time::Instant::now());
+                        .insert(destination, sh.life.awake.instant());
                     let sh2 = Arc::clone(&sh);
                     let gate = Arc::clone(&sh.life.gate);
                     sh.spawn(async move {
@@ -1580,9 +1644,18 @@ async fn dial_loop(
                 DialAction::AnnounceNow => {
                     let sh2 = Arc::clone(&sh);
                     sh.spawn(async move {
-                        if let Err(e) = sh2.layer.announce(Vec::new()).await {
-                            sh2.rec.count(e.token(), Scope::Node);
-                            sh2.rec.count(TOKEN_ANNOUNCE_FAILED, Scope::Node);
+                        match sh2.layer.announce(Vec::new()).await {
+                            Ok(()) => {}
+                            // Suspended while it ran (or before it started):
+                            // abandoned, not failed, as a dial is. The dial
+                            // policy announces again at resume.
+                            Err(LinkError::Suspended) => {
+                                sh2.rec.count(TOKEN_ANNOUNCE_ABANDONED, Scope::Node);
+                            }
+                            Err(e) => {
+                                sh2.rec.count(e.token(), Scope::Node);
+                                sh2.rec.count(TOKEN_ANNOUNCE_FAILED, Scope::Node);
+                            }
                         }
                     });
                 }
@@ -2227,8 +2300,11 @@ async fn mail_loop(
     let mut live = tokio::time::interval(MAIL_LIVE_EVERY);
     live.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let quiet = sh.life.quiet.subscribe();
+    // An envelope's ttl is the world's time, asleep or not: the mailbox reads
+    // the host's clock, not the awake one.
+    let host = sh.life.awake.host();
     loop {
-        let now = sh.clock.now_ms();
+        let now = host.now_ms();
         let sleep = wire.next_wake().map_or(MAIL_LIVE_EVERY, |at| {
             Duration::from_millis(at.saturating_sub(now))
         });
@@ -2241,7 +2317,7 @@ async fn mail_loop(
             () = sleep_unless_quiet(sleep, &quiet) => MailInput::Tick,
             () = wait_true(&mut shutdown) => return,
         };
-        let now = sh.clock.now_ms();
+        let now = host.now_ms();
         wire.handle(input, now);
         // Each membership ask is answered from the store: the mailbox's "room"
         // is a room KEY's thumbprint, `room_of_key` gives its group, and the
@@ -2257,7 +2333,7 @@ async fn mail_loop(
                     room: ask.room,
                     member,
                 },
-                sh.clock.now_ms(),
+                host.now_ms(),
             );
         }
     }
@@ -2626,7 +2702,7 @@ impl MediaLinks for RuntimeMedia {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.wanted.remove(peer);
         if let Some(d) = st.dests.get(peer).copied() {
-            st.last_used.insert(d, tokio::time::Instant::now());
+            st.last_used.insert(d, self.sh.life.awake.instant());
         }
     }
 }
@@ -2640,7 +2716,7 @@ fn media_fallback_if_needed(sh: &Arc<Shared>, dest: [u8; 16]) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .no_media
         .get(&dest)
-        .is_some_and(|until| *until > tokio::time::Instant::now());
+        .is_some_and(|until| *until > sh.life.awake.instant());
     if !barred {
         return;
     }
@@ -2688,7 +2764,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
             () = tick_unless_quiet(&mut tick, &quiet) => {}
             () = wait_true(&mut shutdown) => return,
         }
-        let now = tokio::time::Instant::now();
+        let now = sh.life.awake.instant();
         // Resolve the peers a call wants to destinations.
         let unresolved: Vec<PeerRef> = {
             let st = sh
@@ -3153,7 +3229,7 @@ async fn media_caller_standing(
 /// wait). With an unshaped identity link to it the call rides that link now;
 /// otherwise the call waits, named, and asks again.
 fn media_standing_wait(sh: &Arc<Shared>, dest: [u8; 16]) {
-    let now = tokio::time::Instant::now();
+    let now = sh.life.awake.instant();
     let have_unshaped = {
         let stash = sh
             .stash
@@ -3191,7 +3267,7 @@ fn media_standing_wait(sh: &Arc<Shared>, dest: [u8; 16]) {
 /// that fails twice in a row is taken not to open media links, and a call to
 /// it rides its identity link if that is not shaped.
 fn media_dial_failed(sh: &Arc<Shared>, dest: [u8; 16]) {
-    let now = tokio::time::Instant::now();
+    let now = sh.life.awake.instant();
     let barred = {
         let mut st = sh
             .media_state
@@ -3413,9 +3489,10 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 let dial = st.dialling.remove(&dest).map(|t| {
-                                    u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
+                                    u64::try_from(sh.life.awake.since(t).as_millis())
+                                        .unwrap_or(u64::MAX)
                                 });
-                                st.last_used.insert(dest, tokio::time::Instant::now());
+                                st.last_used.insert(dest, sh.life.awake.instant());
                                 dial
                             };
                             // The call sees a member's link go down before the
@@ -3711,7 +3788,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(&d)
-                    .is_some_and(|t| t.elapsed() < CROSSING_WINDOW)
+                    .is_some_and(|t| sh.life.awake.since(*t) < CROSSING_WINDOW)
             });
             let verdict = destination.map(|d| {
                 let (tx, rx) = oneshot::channel();
@@ -3860,13 +3937,16 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&link);
-    {
+    let door_left = {
         let mut g = sh.lock();
         g.links.remove(&link);
         g.accord_tx.remove(&link);
-        g.door.on_link_closed(link);
-    }
+        g.door.on_link_closed(link)
+    };
     sh.bump_links();
+    // HOOKUP fold: the state this link carried for its peer carries on on the
+    // live link to the same peer (a fold closed this one, or it dropped).
+    fold::link_closed(&sh, link, attributed.as_ref(), &door_left).await;
     if let Some(peer) = &attributed {
         let _ = sh.mail_cmd.try_send(MailInput::Link(LinkOut::Down {
             peer: peer.clone(),
@@ -3884,12 +3964,20 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     if let Some(c) = sh.call.get() {
         c.on_link_closed(link);
     }
-    // HOOKUP pairing: a closed link releases what it held, denied.
-    let gone = sh
+    // HOOKUP pairing: a closed link withdraws a code holding nothing. A held
+    // request is the asker's: it waits for the asker on its live link (moved
+    // there by `fold::link_closed` or by the asker's re-proof), or expires.
+    let (gone, kept) = sh
         .pairing
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .on_link_closed(link);
+    if kept {
+        sh.rec.count(
+            super::wire::pairing::TOKEN_HELD_LINK_CLOSED,
+            Scope::Link(link),
+        );
+    }
     pairing_act(&sh, gone, None);
     // HOOKUP direct: the link closed (attributed or not).
     if let Some(d) = &sh.direct {
@@ -3937,6 +4025,7 @@ fn start_replication(
 /// Run one replication session for `peer` on `link`: the identity link's, or
 /// (`Lane::Bulk`) the bulk link's. With `bulk_repl` on, each session names its
 /// lane so a statement is advertised by exactly one of them.
+#[allow(clippy::too_many_lines)] // the one place a session is assembled
 fn spawn_session(
     sh: &Arc<Shared>,
     link: LinkHandle,
@@ -3967,7 +4056,17 @@ fn spawn_session(
         },
         Scope::Peer(peer.clone()),
     );
+    if !bulk {
+        *sh.repl_links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(link)
+            .or_insert(0) += 1;
+    }
     let sh2 = Arc::clone(sh);
+    // The identity session takes the ids a person fetch offers its peer. It
+    // is known as running from here, before its task first runs.
+    let offer_wake = (!bulk).then(|| sh.offers.session_up(&peer));
     // Counted from now, not from when the task first runs: a suspend that
     // lands between sees it.
     let counted = sh.life.gate.task(Task::Session);
@@ -3985,6 +4084,10 @@ fn spawn_session(
             dcfg.link_rate = Some(sh2.link_rate_tx(link).subscribe());
         }
         dcfg.row_book = Some(Arc::clone(&sh2.row_book));
+        dcfg.offers = offer_wake.map(|wake| OfferFeed {
+            book: Arc::clone(&sh2.offers),
+            wake,
+        });
         // The node's kick (one per resume) and the ladder's page cap.
         dcfg.pulse = Some(DriverPulse {
             kick: sh2.life.kick.subscribe(),
@@ -4037,6 +4140,9 @@ fn spawn_session(
             sh2.shutdown_tx.subscribe(),
         )
         .await;
+        if !bulk {
+            sh2.offers.session_down(&peer);
+        }
         if bulk {
             sh2.rec
                 .count(TOKEN_BULK_REPL_ENDED, Scope::Peer(peer.clone()));
@@ -4047,6 +4153,17 @@ fn spawn_session(
         } else {
             sh2.rec.count(TOKEN_REPL_ENDED, Scope::Peer(peer.clone()));
             sh2.lock().sessions.insert(peer, session);
+            // Off the link last: a reader that sees it gone sees it counted.
+            let mut on = sh2
+                .repl_links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(n) = on.get_mut(&link) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    on.remove(&link);
+                }
+            }
         }
     });
 }
@@ -4532,6 +4649,10 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
                 send_on(sh, link, f);
             }
         }
+        // HOOKUP fold: the asker proved a pending or answered request again
+        // here (its link to us changed).
+        RequestDecision::Reproven { request_id } => fold::reproven(sh, link, &request_id),
+        RequestDecision::AnswerAgain { respond } => fold::answer_again(sh, link, respond),
         RequestDecision::Deliver {
             request_id,
             kind,
@@ -4622,17 +4743,27 @@ fn show_pairing_code(sh: &Arc<Shared>, link: LinkHandle) {
 /// Answer a pending request with a refusal name, on its link.
 fn answer_refused(sh: &Arc<Shared>, link: LinkHandle, request_id: [u8; 16], token: &str) {
     let now = sh.clock.now_ms();
-    let answer = sh.lock().door.answer(
+    let answer = sh.lock().door.answer_on_links(
         &request_id,
         Status::Refused(token.to_owned()),
         Vec::new(),
         now,
     );
-    if let Ok(Some((l, f))) = answer {
-        send_on(sh, l, f);
-    } else {
-        // Expired or unknown: nothing to send. The asker has its own timeout.
-        let _ = link;
+    if let Ok(Some((links, f))) = answer {
+        send_answer(sh, link, &links, &f);
+    }
+    // Expired or unknown: nothing to send. The asker has its own timeout.
+}
+
+/// Send an answer on every live link its request was proven on. With none
+/// (they all closed) the door keeps the answer for the asker's re-proof.
+fn send_answer(sh: &Arc<Shared>, link: LinkHandle, links: &[LinkHandle], f: &Frame) {
+    if links.is_empty() {
+        sh.rec.count(fold::TOKEN_ANSWER_KEPT, Scope::Link(link));
+        return;
+    }
+    for l in links {
+        send_on(sh, *l, f.clone());
     }
 }
 
@@ -4647,18 +4778,21 @@ fn run_request(sh: &Arc<Shared>, req: IncomingRequest) {
             None => (Status::Refused(NO_HANDLER.to_owned()), Vec::new()),
         };
         let now = sh2.clock.now_ms();
-        let mut answer = sh2.lock().door.answer(&request_id, status, body, now);
+        let mut answer = sh2
+            .lock()
+            .door
+            .answer_on_links(&request_id, status, body, now);
         if answer.is_err() {
             sh2.rec.count(TOKEN_ANSWER_TOO_LARGE, sh2.scope_of(link));
-            answer = sh2.lock().door.answer(
+            answer = sh2.lock().door.answer_on_links(
                 &request_id,
                 Status::Refused("answer_too_large".to_owned()),
                 Vec::new(),
                 now,
             );
         }
-        if let Ok(Some((l, f))) = answer {
-            send_on(&sh2, l, f);
+        if let Ok(Some((links, f))) = answer {
+            send_answer(&sh2, link, &links, &f);
         }
     });
 }
@@ -4670,7 +4804,12 @@ fn run_request(sh: &Arc<Shared>, req: IncomingRequest) {
 fn pairing_act(sh: &Arc<Shared>, events: Vec<PairingEvent>, mut fresh: Option<IncomingRequest>) {
     for ev in events {
         match &ev {
-            PairingEvent::Show(_) | PairingEvent::Gone { .. } => {
+            PairingEvent::Show(_) | PairingEvent::Gone { .. } | PairingEvent::Moved { .. } => {
+                if let PairingEvent::Moved { from, to, .. } = &ev {
+                    sh.lock().superseded.record(*from, *to);
+                    sh.rec
+                        .count(super::wire::pairing::TOKEN_MOVED, Scope::Link(*to));
+                }
                 if sh.pairing_tx.try_send(ev.clone()).is_err() {
                     sh.rec.count("mesh_pairing_events_dropped", Scope::Node);
                 }
@@ -4706,6 +4845,39 @@ fn pairing_act(sh: &Arc<Shared>, events: Vec<PairingEvent>, mut fresh: Option<In
     }
 }
 
+/// The keyed identity link to `target` a request goes out on: an attributed
+/// one first, then the lowest handle.
+#[allow(clippy::type_complexity)]
+fn keyed_link_in(
+    sh: &Shared,
+    target: &[u8; 16],
+) -> Option<(
+    LinkHandle,
+    mpsc::Sender<Frame>,
+    watch::Receiver<Option<[u8; 32]>>,
+)> {
+    let g = sh.lock();
+    let mut best: Option<(LinkHandle, bool)> = None;
+    for (h, i) in &g.links {
+        if i.destination.as_ref() != Some(target) || i.plane != 0 {
+            continue;
+        }
+        let attributed = matches!(i.state, LinkState::Attributed { .. });
+        let better = match &best {
+            None => true,
+            Some((bh, ba)) => (attributed, std::cmp::Reverse(h.0)) > (*ba, std::cmp::Reverse(bh.0)),
+        };
+        if better {
+            best = Some((*h, attributed));
+        }
+    }
+    best.and_then(|(h, _)| {
+        g.links
+            .get(&h)
+            .map(|i| (h, i.out.clone(), i.transcript.clone()))
+    })
+}
+
 /// The 32-byte key thumbprint inside an identity reference
 /// (`urn:ietf:params:oauth:ckt:sha-256:` plus the base64url of the
 /// thumbprint). Never made up from other text: anything else is `None`.
@@ -4730,28 +4902,238 @@ impl MeshHandle {
         mpsc::Sender<Frame>,
         watch::Receiver<Option<[u8; 32]>>,
     )> {
-        let g = self.sh.lock();
-        let mut best: Option<(LinkHandle, bool)> = None;
-        for (h, i) in &g.links {
-            if i.destination.as_ref() != Some(target) || i.plane != 0 {
-                continue;
-            }
-            let attributed = matches!(i.state, LinkState::Attributed { .. });
-            let better = match &best {
-                None => true,
-                Some((bh, ba)) => {
-                    (attributed, std::cmp::Reverse(h.0)) > (*ba, std::cmp::Reverse(bh.0))
-                }
+        keyed_link_in(&self.sh, target)
+    }
+
+    /// The handler for PERSON_ROWS over this node's own store, counting into
+    /// this node's recorder. The host installs it with
+    /// `on_request(PERSON_ROWS_KIND, …)`.
+    #[must_use]
+    pub fn person_rows_handler(&self) -> Arc<dyn RequestHandler> {
+        let rec = Arc::clone(&self.sh.rec);
+        Arc::new(PersonRowsHandler::new(
+            Arc::clone(&self.sh.store),
+            Arc::new(move |t| rec.count(t, Scope::Node)),
+        ))
+    }
+
+    /// Fetch the rows held about `identity` from `target`, page by page, and
+    /// offer the statement ids this node does not hold to the target's
+    /// replication session. The rows arrive as ordinary replication does and
+    /// enter the store's door with the target as presenter; the host learns
+    /// they landed from `StoreChanged` and the store's person directory, not
+    /// from here.
+    ///
+    /// At most one fetch runs per (target, identity), and an identity that
+    /// completed is not fetched again from the same target for a minute
+    /// (`mesh_person_rows_reask_suppressed`): that answer reads as an empty,
+    /// complete fetch.
+    ///
+    /// # Errors
+    /// [`MeshError`] of the request, [`MeshError::Store`], or
+    /// [`MeshError::PersonRows`] for a refusal by name or an answer that is
+    /// not the answer's shape.
+    pub async fn fetch_person(
+        &self,
+        target: [u8; 16],
+        recipient_kid: &[u8; 32],
+        identity: &str,
+    ) -> Result<PersonFetch, MeshError> {
+        self.fetch_person_from(target, recipient_kid, identity, None)
+            .await
+    }
+
+    /// [`Self::fetch_person`] resuming at `resume`, a cursor an earlier fetch
+    /// returned when it stopped short.
+    ///
+    /// # Errors
+    /// As [`Self::fetch_person`].
+    pub async fn fetch_person_from(
+        &self,
+        target: [u8; 16],
+        recipient_kid: &[u8; 32],
+        identity: &str,
+        resume: Option<WireCursor>,
+    ) -> Result<PersonFetch, MeshError> {
+        let sh = &self.sh;
+        let key = (target, identity.to_owned());
+        {
+            let now = sh.clock.now_ms();
+            let mut m = sh
+                .person_fetches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let held = match m.get(&key) {
+                Some(PersonMark::InFlight) => true,
+                Some(PersonMark::DoneAt(t)) => now.saturating_sub(*t) < prow::PERSON_ROWS_REASK_MS,
+                None => false,
             };
-            if better {
-                best = Some((*h, attributed));
+            if held {
+                drop(m);
+                sh.rec.count(prow::TOKEN_REASK_SUPPRESSED, Scope::Node);
+                return Ok(PersonFetch::Fetched {
+                    pages: 0,
+                    offered: 0,
+                    already_held: 0,
+                    complete: true,
+                    resume: None,
+                });
+            }
+            if m.len() >= 1_024 {
+                m.retain(|_, v| match v {
+                    PersonMark::InFlight => true,
+                    PersonMark::DoneAt(t) => now.saturating_sub(*t) < prow::PERSON_ROWS_REASK_MS,
+                });
+            }
+            m.insert(key.clone(), PersonMark::InFlight);
+        }
+        let r = self
+            .person_fetch_inner(target, recipient_kid, identity, resume)
+            .await;
+        let done = matches!(&r, Ok(PersonFetch::Fetched { complete: true, .. }));
+        let mut m = sh
+            .person_fetches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if done {
+            m.insert(key, PersonMark::DoneAt(sh.clock.now_ms()));
+        } else {
+            m.remove(&key);
+        }
+        r
+    }
+
+    #[allow(clippy::too_many_lines)] // one loop: ask, decide, offer, advance
+    async fn person_fetch_inner(
+        &self,
+        target: [u8; 16],
+        recipient_kid: &[u8; 32],
+        identity: &str,
+        resume: Option<WireCursor>,
+    ) -> Result<PersonFetch, MeshError> {
+        use base64::Engine as _;
+        let sh = &self.sh;
+        let peer = PeerRef::new(&format!(
+            "urn:ietf:params:oauth:ckt:sha-256:{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(recipient_kid)
+        ));
+        let starts_at_the_front = resume.is_none();
+        let mut cursor = resume;
+        let (mut pages, mut offered, mut held, mut paced) = (0u32, 0u32, 0u32, 0u32);
+        loop {
+            if pages >= prow::PERSON_ROWS_MAX_PAGES {
+                sh.rec.count(prow::TOKEN_PAGE_CAP, Scope::Node);
+                return Ok(PersonFetch::Fetched {
+                    pages,
+                    offered,
+                    already_held: held,
+                    complete: false,
+                    resume: cursor,
+                });
+            }
+            let payload = prow::encode_request(identity, cursor.as_ref());
+            let (status, body) = self
+                .request(
+                    target,
+                    recipient_kid,
+                    PERSON_ROWS_KIND,
+                    payload,
+                    Duration::from_millis(DEFAULT_ASK_TIMEOUT_MS),
+                )
+                .await?;
+            match status {
+                Status::Ok => {}
+                Status::Busy => {
+                    paced += 1;
+                    if paced > prow::PERSON_ROWS_MAX_PACED {
+                        return Err(MeshError::Timeout);
+                    }
+                    sh.rec.count(prow::TOKEN_PACED, Scope::Node);
+                    tokio::time::sleep(Duration::from_millis(sh.person_pace_ms)).await;
+                    continue;
+                }
+                Status::Refused(token) => return Err(MeshError::PersonRows(token)),
+            }
+            let Some(answer) = prow::decode_answer(&body) else {
+                return Err(MeshError::PersonRows(
+                    "person_rows_answer_malformed".to_owned(),
+                ));
+            };
+            pages += 1;
+            // Decided from the answer alone: no session check, no want, no
+            // wait. A person who is self-only and one who does not exist end
+            // here the same way.
+            if starts_at_the_front
+                && pages == 1
+                && answer.entries.is_empty()
+                && answer.next.is_none()
+            {
+                sh.rec.count(prow::TOKEN_NOT_REACHABLE, Scope::Node);
+                return Ok(PersonFetch::NotReachableWithoutCode);
+            }
+            let mut fresh = Vec::new();
+            for (id, class) in &answer.entries {
+                if sh.store.has(id).await.map_err(MeshError::Store)? {
+                    held += 1;
+                } else {
+                    fresh.push((*id, *class));
+                }
+            }
+            if !fresh.is_empty() {
+                #[cfg(test)]
+                {
+                    let gate = sh
+                        .offer_gate
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some((reached, proceed)) = gate {
+                        reached.notify_one();
+                        proceed.notified().await;
+                    }
+                }
+                // A running session takes the ids now. A link that is keyed
+                // but not yet attributed keeps them for the session that
+                // starts. With neither, there is nobody to want them from.
+                if prow::offerable(
+                    sh.offers.has_session(&peer),
+                    self.keyed_link_to(&target).is_some(),
+                ) == prow::Offerable::Nowhere
+                {
+                    sh.rec.count(prow::TOKEN_NO_SESSION, Scope::Node);
+                    return Ok(PersonFetch::NoSession);
+                }
+                let kept = sh.offers.offer(&peer, &fresh, sh.clock.now_ms());
+                let kept32 = u32::try_from(kept).unwrap_or(u32::MAX);
+                offered = offered.saturating_add(kept32);
+                sh.rec
+                    .count_by(prow::TOKEN_OFFERED, Scope::Node, u64::from(kept32));
+            }
+            match answer.next {
+                None => {
+                    return Ok(PersonFetch::Fetched {
+                        pages,
+                        offered,
+                        already_held: held,
+                        complete: true,
+                        resume: None,
+                    })
+                }
+                Some(next) => {
+                    if Some(next) == cursor {
+                        sh.rec.count(prow::TOKEN_CURSOR_STUCK, Scope::Node);
+                        return Ok(PersonFetch::Fetched {
+                            pages,
+                            offered,
+                            already_held: held,
+                            complete: false,
+                            resume: Some(next),
+                        });
+                    }
+                    cursor = Some(next);
+                }
             }
         }
-        best.and_then(|(h, _)| {
-            g.links
-                .get(&h)
-                .map(|i| (h, i.out.clone(), i.transcript.clone()))
-        })
     }
 
     /// Send a request to `target` and wait for its response.
@@ -4776,7 +5158,15 @@ impl MeshHandle {
         let deadline = started + timeout;
         let mut opened: Option<LinkHandle> = None;
         let result = self
-            .request_inner(target, recipient_kid, kind, payload, deadline, &mut opened)
+            .request_inner(
+                target,
+                recipient_kid,
+                kind,
+                payload,
+                deadline,
+                &mut opened,
+                None,
+            )
             .await;
         if let Some(link) = opened {
             let attributed = self
@@ -4795,6 +5185,34 @@ impl MeshHandle {
         result
     }
 
+    /// [`Self::request`] on a named link (resolved through the fold table:
+    /// a link folded into another names the survivor). For the witnesses that
+    /// order a request onto one of two links to a peer.
+    #[cfg(test)]
+    pub(crate) async fn request_on(
+        &self,
+        link: LinkHandle,
+        target: [u8; 16],
+        recipient_kid: &[u8; 32],
+        kind: u32,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<(Status, Vec<u8>), MeshError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut opened = None;
+        self.request_inner(
+            target,
+            recipient_kid,
+            kind,
+            payload,
+            deadline,
+            &mut opened,
+            Some(link),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn request_inner(
         &self,
         target: [u8; 16],
@@ -4803,45 +5221,57 @@ impl MeshHandle {
         payload: Vec<u8>,
         deadline: tokio::time::Instant,
         opened: &mut Option<LinkHandle>,
+        via: Option<LinkHandle>,
     ) -> Result<(Status, Vec<u8>), MeshError> {
         let sh = &self.sh;
         if sh.is_shutdown() {
             return Err(MeshError::Shutdown);
         }
         let mut changes = sh.links_changed.subscribe();
-        let (out, transcript) = if let Some((h, out, tr)) = self.keyed_link_to(&target) {
-            if kind == JOIN_REQUEST_KIND {
-                // HOOKUP pairing: the device end shows its code as it sends.
-                show_pairing_code(sh, h);
-            }
-            (out, tr)
-        } else {
-            let handle = tokio::time::timeout_at(deadline, dial_keyed(sh, target))
-                .await
-                .map_err(|_| MeshError::NoLink)?
-                .map_err(MeshError::Dial)?;
-            *opened = Some(handle);
-            loop {
-                let found = sh
-                    .lock()
-                    .links
-                    .get(&handle)
-                    .map(|i| (i.out.clone(), i.transcript.clone()));
-                if let Some(o) = found {
-                    if kind == JOIN_REQUEST_KIND {
-                        show_pairing_code(sh, handle);
-                    }
-                    break o;
+        let named = via.and_then(|l| {
+            let l = self.current_link(l)?;
+            let g = sh.lock();
+            g.links
+                .get(&l)
+                .map(|i| (l, i.out.clone(), i.transcript.clone()))
+        });
+        if via.is_some() && named.is_none() {
+            return Err(MeshError::NoLink);
+        }
+        let (sent_on, out, transcript) =
+            if let Some((h, out, tr)) = named.or_else(|| self.keyed_link_to(&target)) {
+                if kind == JOIN_REQUEST_KIND {
+                    // HOOKUP pairing: the device end shows its code as it sends.
+                    show_pairing_code(sh, h);
                 }
-                if sh.is_shutdown() {
-                    return Err(MeshError::Shutdown);
-                }
-                tokio::time::timeout_at(deadline, changes.changed())
+                (h, out, tr)
+            } else {
+                let handle = tokio::time::timeout_at(deadline, dial_keyed(sh, target))
                     .await
                     .map_err(|_| MeshError::NoLink)?
-                    .map_err(|_| MeshError::Shutdown)?;
-            }
-        };
+                    .map_err(MeshError::Dial)?;
+                *opened = Some(handle);
+                loop {
+                    let found = sh
+                        .lock()
+                        .links
+                        .get(&handle)
+                        .map(|i| (i.out.clone(), i.transcript.clone()));
+                    if let Some((o, t)) = found {
+                        if kind == JOIN_REQUEST_KIND {
+                            show_pairing_code(sh, handle);
+                        }
+                        break (handle, o, t);
+                    }
+                    if sh.is_shutdown() {
+                        return Err(MeshError::Shutdown);
+                    }
+                    tokio::time::timeout_at(deadline, changes.changed())
+                        .await
+                        .map_err(|_| MeshError::NoLink)?
+                        .map_err(|_| MeshError::Shutdown)?;
+                }
+            };
         let mut id = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut id);
         let now = sh.clock.now_ms();
@@ -4858,32 +5288,56 @@ impl MeshHandle {
                     kind,
                     recipient_kid,
                     Arc::clone(&sh.own_key_record),
-                    payload,
+                    payload.clone(),
                     &transcript,
                     now,
                     |pre| sh.signer.sign(pre),
                 )
                 .map_err(MeshError::Request)?;
             g.waiters.insert(id, tx);
+            // HOOKUP fold: remembered with its link, so a fold of that link
+            // before the answer proves it again on the survivor.
+            g.asked.insert(
+                id,
+                fold::Asked {
+                    link: sent_on,
+                    target,
+                    kind,
+                    recipient_kid: *recipient_kid,
+                    payload,
+                },
+            );
             f
         };
         let sent = tokio::time::timeout_at(deadline, out.send(frame)).await;
-        if !matches!(sent, Ok(Ok(()))) {
-            sh.lock().waiters.remove(&id);
-            return Err(if sent.is_err() {
-                MeshError::Timeout
-            } else {
-                MeshError::SendFailed
-            });
-        }
-        match tokio::time::timeout_at(deadline, rx).await {
-            Ok(Ok(o)) => Ok((o.status, o.payload)),
-            Ok(Err(_)) => Err(MeshError::Shutdown),
-            Err(_) => {
-                sh.lock().waiters.remove(&id);
-                Err(MeshError::Timeout)
+        let result = if matches!(sent, Ok(Ok(()))) {
+            match tokio::time::timeout_at(deadline, rx).await {
+                Ok(Ok(o)) => Ok((o.status, o.payload)),
+                Ok(Err(_)) => Err(MeshError::Shutdown),
+                Err(_) => Err(MeshError::Timeout),
+            }
+        } else if sent.is_err() {
+            Err(MeshError::Timeout)
+        } else if sh.lock().asked.get(&id).is_some_and(|a| a.link != sent_on) {
+            // The link closed as we sent, and the request already went out
+            // again on its survivor: wait for that answer.
+            match tokio::time::timeout_at(deadline, rx).await {
+                Ok(Ok(o)) => Ok((o.status, o.payload)),
+                Ok(Err(_)) => Err(MeshError::Shutdown),
+                Err(_) => Err(MeshError::Timeout),
+            }
+        } else {
+            Err(MeshError::SendFailed)
+        };
+        {
+            let mut g = sh.lock();
+            g.waiters.remove(&id);
+            g.asked.remove(&id);
+            if result.is_err() {
+                g.pending.forget(&id);
             }
         }
+        result
     }
 
     /// Register a consumer of inbound frames. Its queue is its own: a full
@@ -4932,7 +5386,7 @@ impl MeshHandle {
         ttl: Duration,
     ) -> Result<(), GateError> {
         let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
-        let until = self.sh.clock.now_ms().saturating_add(ttl_ms);
+        let until = self.sh.life.awake.host().now_ms().saturating_add(ttl_ms);
         self.sh.rec.set_gate(scope, verdict, until)
     }
 
@@ -5121,25 +5575,28 @@ impl MeshHandle {
     /// on screen. The same digits and words show at the other end.
     #[must_use]
     pub fn pairing_code(&self, link: LinkHandle) -> Option<PairingCode> {
-        self.sh
+        let book = self
+            .sh
             .pairing
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .code(link)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        book.code(link).or_else(|| {
+            let moved = self.sh.lock().superseded.chain(link);
+            moved.into_iter().find_map(|l| book.code(l))
+        })
     }
 
     /// The owner matched the two screens: release the held join request.
     ///
     /// # Errors
     /// [`PairingError`] when the link has no code.
+    ///
+    /// A link whose code moved to the asker's live link
+    /// ([`PairingEvent::Moved`]) is understood: the code is confirmed where
+    /// it is now.
     pub async fn confirm_pairing(&self, link: LinkHandle) -> Result<(), PairingError> {
         let now = self.sh.clock.now_ms();
-        let ev = self
-            .sh
-            .pairing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .confirm(now, link)?;
+        let ev = fold::decide(&self.sh, link, |book, l| book.confirm(now, l))?;
         pairing_act(&self.sh, ev, None);
         Ok(())
     }
@@ -5148,14 +5605,12 @@ impl MeshHandle {
     ///
     /// # Errors
     /// [`PairingError`] when the link has no code.
+    ///
+    /// A link whose code moved is understood, as for
+    /// [`Self::confirm_pairing`].
     pub async fn deny_pairing(&self, link: LinkHandle) -> Result<(), PairingError> {
         let now = self.sh.clock.now_ms();
-        let ev = self
-            .sh
-            .pairing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .deny(now, link)?;
+        let ev = fold::decide(&self.sh, link, |book, l| book.deny(now, l))?;
         pairing_act(&self.sh, ev, None);
         Ok(())
     }
@@ -5281,6 +5736,29 @@ impl MeshHandle {
             .len()
     }
 
+    /// How many links this node has open now, shaped or not (a crossing of two
+    /// dials is two until the duplicate rule closes one).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn open_links(&self) -> usize {
+        self.sh.lock().links.len()
+    }
+
+    /// This node has one keyed link and exactly one identity replication
+    /// session, running on that link: after a fold, the folded link's
+    /// session has ended and the survivor's has started.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn replicates_on_its_one_link(&self) -> bool {
+        let links: Vec<LinkHandle> = self.sh.lock().links.keys().copied().collect();
+        let on = self
+            .sh
+            .repl_links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        links.len() == 1 && on.len() == 1 && links.first().and_then(|l| on.get(l)) == Some(&1)
+    }
+
     /// How many links carry only shaped cells now.
     #[must_use]
     pub fn shaped_links(&self) -> usize {
@@ -5294,8 +5772,21 @@ impl MeshHandle {
     /// The frame queue of a link, attributed or not: what the mailbox sends a
     /// stranger's `SealedAck` on.
     #[must_use]
+    ///
+    /// A link folded into another names the survivor ([`Self::current_link`]).
     pub fn frame_sender(&self, link: LinkHandle) -> Option<mpsc::Sender<Frame>> {
-        self.sh.lock().links.get(&link).map(|i| i.out.clone())
+        let l = self.current_link(link)?;
+        self.sh.lock().links.get(&l).map(|i| i.out.clone())
+    }
+
+    /// The live link a handle names now: the handle itself while it is up;
+    /// after its link closed, the live link to the same peer that carries on
+    /// for it (the survivor of a fold, or the link a held request moved to),
+    /// followed through later folds; `None` when nothing carries on. A
+    /// handle `dial_contact_code` returned stays usable through a fold.
+    #[must_use]
+    pub fn current_link(&self, link: LinkHandle) -> Option<LinkHandle> {
+        fold::current(&self.sh, link)
     }
 
     /// Send a sealed envelope through the mailbox. It reaches the recipient's
@@ -5477,3 +5968,6 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 mod wire_witness_anchor;
+
+#[cfg(test)]
+mod wire_witness_person;

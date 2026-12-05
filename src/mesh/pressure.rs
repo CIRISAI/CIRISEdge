@@ -65,6 +65,8 @@ pub const TOKEN_BULK_DIAL_HELD: &str = "mesh_load_bulk_dial_held";
 /// Count: a new blob pull was answered `Paused` (tier 2).
 pub const TOKEN_BLOB_PULL_PAUSED: &str = "mesh_load_blob_pull_paused";
 
+/// Count: `suspend` ended a running call (a signed `Backgrounded` end).
+pub const TOKEN_CALL_ENDED_SUSPENDED: &str = "mesh_node_call_ended_suspended";
 /// Count: `suspend` was called.
 pub const TOKEN_SUSPENDED: &str = "mesh_node_suspended";
 /// Count: `suspend` reached quiescence before its deadline.
@@ -269,13 +271,18 @@ pub fn never_quiet() -> watch::Receiver<bool> {
     watch::channel(false).1
 }
 
+/// How far a parked interval is moved out: it can never fire while parked.
+const PARKED_FOR: Duration = Duration::from_hours(24 * 365);
+
 /// Wait for the next tick of `tick`, never while `quiet`: a suspended node has
-/// no running timer. On resume the wait ends at once (the caller recomputes
-/// what is due). Cancel-safe.
+/// no running timer. A tick that was armed when the suspend came is moved a
+/// year out (an armed timer would otherwise fire once and wake the task for
+/// nothing); on resume the interval restarts. Cancel-safe.
 pub async fn tick_unless_quiet(tick: &mut tokio::time::Interval, quiet: &watch::Receiver<bool>) {
     let mut quiet = quiet.clone();
     loop {
         if *quiet.borrow_and_update() {
+            tick.reset_after(PARKED_FOR);
             let _ = quiet.wait_for(|q| !*q).await;
             tick.reset();
             continue;
@@ -293,22 +300,27 @@ pub async fn tick_unless_quiet(tick: &mut tokio::time::Interval, quiet: &watch::
 }
 
 /// `tokio::time::sleep(d)`, except that while `quiet` it parks with no timer
-/// and returns when the node resumes (a spurious wake the caller's loop
-/// absorbs: it recomputes what is due). Cancel-safe.
+/// (the armed sleep is dropped, so it cannot fire) and returns when the node
+/// resumes: a spurious wake the caller's loop absorbs, since it recomputes
+/// what is due. Cancel-safe.
 pub async fn sleep_unless_quiet(d: Duration, quiet: &watch::Receiver<bool>) {
     let mut quiet = quiet.clone();
-    let sleep = tokio::time::sleep(d);
-    tokio::pin!(sleep);
+    let mut sleep = Some(Box::pin(tokio::time::sleep(d)));
     loop {
         if *quiet.borrow_and_update() {
+            // Dropping the armed sleep is what makes the park silent.
+            drop(sleep.take());
             let _ = quiet.wait_for(|q| !*q).await;
             return;
         }
+        let Some(armed) = sleep.as_mut() else { return };
         tokio::select! {
-            () = &mut sleep => return,
+            () = armed => return,
             r = quiet.changed() => {
                 if r.is_err() {
-                    sleep.await;
+                    if let Some(armed) = sleep.take() {
+                        armed.await;
+                    }
                     return;
                 }
             }

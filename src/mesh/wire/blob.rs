@@ -191,6 +191,10 @@ pub const FILE_TOO_LARGE: &str = "mesh_shape_file_too_large";
 pub const ON_SHAPED_LINK: &str = "mesh_blob_on_shaped_link";
 /// A frame dropped because its link is not attributed.
 pub const UNATTRIBUTED: &str = "mesh_peer_unattributed_frame";
+/// Count: a link that carried a peer's wants closed after a newer link to the
+/// same peer took over (a fold): the wants in flight on it are released and
+/// asked again on the live link, at once, not after the silence rule.
+pub const REWANT_LINK_FOLDED: &str = "blob_pull_rewant_link_folded";
 /// A frame for a link the wire was never told is up.
 pub const LINK_UNKNOWN: &str = "blob_wire_link_unknown";
 /// A control frame that could not be queued on its link.
@@ -1094,6 +1098,7 @@ impl BlobWire {
             local: VecDeque::new(),
             links: HashMap::new(),
             link_of: HashMap::new(),
+            carried: HashMap::new(),
             piece_tickets: HashMap::new(),
             waiting_pieces: VecDeque::new(),
             hosts: HashMap::new(),
@@ -1223,6 +1228,9 @@ pub struct BlobWireTask {
     links: HashMap<LinkHandle, (PeerRef, LinkRec)>,
     /// Links by peer, for outbound frames.
     link_of: HashMap<PeerRef, LinkRec>,
+    /// Live links that carried a peer's wants before a newer link to the
+    /// peer took over: when one closes, the wants sent on it are asked again.
+    carried: HashMap<LinkHandle, PeerRef>,
     /// Gate ticket to the serve core's ticket.
     piece_tickets: HashMap<u64, u64>,
     /// Pieces waiting for a gate ticket.
@@ -1406,6 +1414,13 @@ impl BlobWireTask {
                     }
                 }
                 () = crate::mesh::pressure::sleep_unless_quiet(sleep, &self.quiet) => {
+                    // The timer and the wake are both ready on a resume (the
+                    // deadline ran out while asleep), and `select!` takes
+                    // either first. The wake is taken here if it has not been
+                    // yet, so no deadline is read before its clock restarts.
+                    if quiet_live && self.take_wake(&mut watch_quiet) {
+                        continue;
+                    }
                     // A want held at the receive gate is not silence.
                     let held: Vec<(PeerRef, RowId)> = self
                         .gated
@@ -1425,6 +1440,11 @@ impl BlobWireTask {
                     self.expire_pending();
                     self.reask_gated();
                 }
+            }
+            // The same for an answer that arrived with the wake: the clocks
+            // restart before any handler reads a pending deadline.
+            if quiet_live {
+                self.take_wake(&mut watch_quiet);
             }
             while let Some(i) = self.local.pop_front() {
                 self.handle(i);
@@ -1471,7 +1491,13 @@ impl BlobWireTask {
                         .get(&peer)
                         .is_some_and(|cur| cur.link != link && !cur.shaped);
                 if !keep_current {
-                    self.link_of.insert(peer.clone(), rec);
+                    if let Some(old) = self.link_of.insert(peer.clone(), rec) {
+                        // The old link may still carry wants of this peer
+                        // until it closes (a fold closes one of the two).
+                        if old.link != link && self.links.contains_key(&old.link) {
+                            self.carried.insert(old.link, peer.clone());
+                        }
+                    }
                 }
                 let s = self.serve_in(ServeIn::Link {
                     link,
@@ -1620,6 +1646,24 @@ impl BlobWireTask {
         self.links.remove(&link);
         for _ in self.disc.link_down(link) {
             self.count(TOKEN_FETCH_TIMEOUT);
+        }
+        // A link a newer one took over closed (the loser of a fold): the
+        // holder dropped what it served on it, so the wants sent on it are
+        // released and asked again on the live link now.
+        if let Some(p) = self.carried.remove(&link) {
+            if let Some(rec) = self.link_of.get(&p).copied().filter(|r| r.link != link) {
+                self.count(REWANT_LINK_FOLDED);
+                let out = self.pull_in(PullIn::Link {
+                    peer: p.clone(),
+                    up: None,
+                });
+                self.run_pull(out);
+                let out = self.pull_in(PullIn::Link {
+                    peer: p,
+                    up: Some(rec.facts),
+                });
+                self.run_pull(out);
+            }
         }
         let s = self.serve_in(ServeIn::Link { link, up: None });
         self.run_serve(s);
@@ -1867,11 +1911,11 @@ impl BlobWireTask {
             self.disc_finish(link, tag, false);
             return;
         }
-        let Some(send) = self.disc_out.get_mut(&(link, tag)) else {
+        let Some(out) = self.disc_out.get_mut(&(link, tag)) else {
             return;
         };
-        send.offset = (send.offset + send.piece).min(send.bytes.len());
-        if send.offset >= send.bytes.len() {
+        out.offset = (out.offset + out.piece).min(out.bytes.len());
+        if out.offset >= out.bytes.len() {
             self.disc_finish(link, tag, true);
         } else {
             self.disc_pump(link, tag);
@@ -2300,6 +2344,20 @@ impl BlobWireTask {
         self.pending_since.remove(&(to.clone(), row));
         self.count(RECEIPT_EXPIRED);
         false
+    }
+
+    /// Take a change of the quiet watch the run loop has not seen yet. `true`
+    /// when there was one: on a wake the pending clocks have restarted
+    /// ([`Self::resumed`]), and on a suspend nothing is due, so the caller's
+    /// timer pass is skipped either way and the loop computes its sleep again.
+    fn take_wake(&mut self, watch_quiet: &mut watch::Receiver<bool>) -> bool {
+        if !watch_quiet.has_changed().unwrap_or(false) {
+            return false;
+        }
+        if !*watch_quiet.borrow_and_update() {
+            self.resumed();
+        }
+        true
     }
 
     /// The node woke from suspension: time asleep does not count against a
