@@ -182,7 +182,10 @@ async fn persist_adapter_a_commit_states_its_mls_and_cites_only_the_spent_key_pa
         p.get_text("group").is_none(),
         "no group member: the id is derived from the room and mls.gen"
     );
-    assert!(p.get_text("mls").is_some(), "mls {gen, suite} is stated");
+    assert!(
+        p.get_text("mls").is_some(),
+        "the mls member (gen and suite) is stated"
+    );
     assert!(p.get_text("refs").is_some());
     assert!(contains(&d.payload, &f.head.0), "it names the roster head");
     assert!(
@@ -902,11 +905,11 @@ async fn persist_adapter_the_interim_reads_list_by_group_and_by_spend() {
 }
 
 /// Would catch (CC M12): a last-resort package read as spent by the Commit
-/// that used it, or listed beside an ordinary unspent package. Persist
-/// 62.0.5 never spends one; edge lists it while no other package of the
-/// device is unspent, and not once one is.
+/// that used it, or dropped from the device's unspent list. Persist 62.0.5
+/// never spends one, so it stays listed, alone and beside an ordinary
+/// package (the adder's order prefers the ordinary one).
 #[tokio::test]
-async fn persist_adapter_a_used_last_resort_package_is_listed_only_while_no_other_is_unspent() {
+async fn persist_adapter_a_used_last_resort_package_is_never_spent_and_stays_listed() {
     let w = world(0x72).await;
     let chat = mls_commits(&w.chat(), 1).await;
     let (signer, pres) = crate::rooms::mls::test_support::leaf("c");
@@ -945,8 +948,11 @@ async fn persist_adapter_a_used_last_resort_package_is_listed_only_while_no_othe
         panic!("an answer")
     };
     assert_eq!(
-        beside.iter().map(|k| k.row).collect::<Vec<_>>(),
-        vec![other]
+        beside
+            .iter()
+            .map(|k| k.row)
+            .collect::<std::collections::BTreeSet<_>>(),
+        [lr, other].into_iter().collect()
     );
 }
 

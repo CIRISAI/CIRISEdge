@@ -690,7 +690,8 @@ impl GroupCreation {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct EpochLedger {
     /// The Commits applied, oldest first; the last is the head. Pruned to the
-    /// last `retention * CLAIM_RETENTION_FACTOR`.
+    /// last `retention * CLAIM_RETENTION_FACTOR`, and never below
+    /// `MIN_TREE_RECORDS`.
     applied: Vec<AppliedCommit>,
     /// Sibling heads, at most [`MLS_FORK_TABLE_MAX`].
     forks: Vec<ForkHead>,
@@ -782,11 +783,21 @@ mod b64_opt {
 /// few dozen bytes and a leaf list; a snapshot is the whole group.
 const CLAIM_RETENTION_FACTOR: u64 = 8;
 
+/// The fewest applied records a group keeps, whatever its retention window.
+/// The store's standing reading takes a Commit as standing only where every
+/// Commit it names stands over a stated tree, back to the group's first (or
+/// the reader's start), so a group that states only its newest trees reads
+/// its own head as not standing: nothing is spent and no call key is given.
+/// A group therefore keeps the tree of every Commit of its generation up to
+/// this many. Past it the reading fails again; what a long-lived reader
+/// states instead is #1075.
+const MIN_TREE_RECORDS: usize = 1024;
+
 impl EpochLedger {
     fn prune(&mut self, retained: u64) {
         let keep = usize::try_from(retained.saturating_mul(CLAIM_RETENTION_FACTOR))
             .unwrap_or(usize::MAX)
-            .max(1);
+            .max(MIN_TREE_RECORDS);
         if self.applied.len() > keep {
             let drop = self.applied.len() - keep;
             self.applied.drain(..drop);

@@ -3900,3 +3900,39 @@ async fn wire_a_commit_naming_an_unheld_withdrawal_waits_until_it_is_held() {
     assert_eq!(d.epoch().await, Some(ed), "not applied");
     assert_eq!(d.wire.counted(MLS_COMMIT_CARRIES_ENDED_LEAF), 1);
 }
+
+/// Would catch: a founder's standing reading going false once its room holds
+/// more Commits than the trees the group keeps. The Kernel reads a Commit as
+/// standing only where every Commit it names stands, each over a stated
+/// tree, back to the group's first; a reader that states only its newest
+/// trees reads its own head as not standing, and with it nothing is spent
+/// and no call key is given. Alice commits past the old record bound and
+/// still reads her head as standing over the trees her group states.
+#[tokio::test]
+async fn wire_a_founders_head_stands_past_the_old_record_bound() {
+    let w = world();
+    let (a, _o) = seated(&w, &["bob"]).await;
+    let mut head = None;
+    for _ in 0..(DEFAULT_RETAINED_EPOCHS * 8 + 4) {
+        let rc = a.chat().await.unwrap().rotate().await.unwrap();
+        head = Some(place_by_hand(&a, &rc).await);
+        a.tick(0).await;
+    }
+    let head = head.expect("a head");
+    let g = a.chat().await.unwrap();
+    assert_eq!(g.head_row().await, Some(head.0));
+    let mut st = MlsState::default();
+    for (row, members) in g.stated_trees().await {
+        st.trees.insert(RowId(row), members);
+    }
+    st.me = Some("alice".into());
+    assert_eq!(
+        a.store
+            .mls_branch_standing(&room(), &head, MlsTrees::Stated(&st))
+            .await
+            .unwrap(),
+        MlsRead::Answer(true),
+        "the head stands over {} stated trees",
+        st.trees.len()
+    );
+}

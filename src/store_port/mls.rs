@@ -401,23 +401,20 @@ pub fn message_is_last_resort(message: &[u8]) -> bool {
     }
 }
 
-/// A device's unspent KeyPackages as edge lists them (CC M12): a last-resort
-/// package is never spent by its use, and it is listed only while no other
-/// package of the device is unspent. `unspent` is what the store reads as not
-/// spent (persist 62.0.5 reads a used last resort so); `spent_last_resort` is
-/// any last-resort package a store still reads as spent.
+/// A device's unspent KeyPackages as edge lists them (CC M12). `unspent` is
+/// what the store reads as not spent; persist 62.0.5 never spends a
+/// last-resort package, so a used one is among them and the adder's own
+/// order prefers an ordinary package. `spent_last_resort` is any last-resort
+/// package a store still reads as spent (a double): its use does not spend
+/// it, so it is listed while no other package of the device is unspent.
 #[must_use]
 pub fn unspent_with_last_resort(
     unspent: Vec<KeyPackageRow>,
     spent_last_resort: Vec<KeyPackageRow>,
 ) -> Vec<KeyPackageRow> {
-    let (mut last, ordinary): (Vec<_>, Vec<_>) = unspent
-        .into_iter()
-        .partition(|k| message_is_last_resort(&k.message));
-    if ordinary.is_empty() {
-        last.extend(spent_last_resort);
-        last
+    if unspent.is_empty() {
+        spent_last_resort
     } else {
-        ordinary
+        unspent
     }
 }
