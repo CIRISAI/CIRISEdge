@@ -250,6 +250,14 @@ impl LateReader {
         }
     }
 
+    /// Start the next pass from the front. A store change can make rows
+    /// readable that sit BEHIND the cursor (the list is in statement-id
+    /// order): a binding or a seat landing is such a change.
+    pub fn rescan(&mut self) {
+        self.cursor = None;
+        self.at_end = false;
+    }
+
     async fn act(&mut self, row: RowId) {
         let now = self.host.now_ms();
         let kind = self.book.attempt(row, now);
@@ -338,6 +346,9 @@ pub async fn run(
                 for w in &mut wakes {
                     w.borrow_and_update();
                 }
+                // The store changed: what it made readable may sit behind
+                // the cursor, so this pass starts from the front.
+                reader.rescan();
                 reader.pass().await;
                 last = Some(tokio::time::Instant::now());
             }
@@ -485,6 +496,45 @@ mod tests {
             .cloned()
             .collect();
         assert!(!again.iter().any(|v| v == &vec![ids]), "{again:?}");
+    }
+
+    /// Would catch a cursor that only moves forward: a row that becomes
+    /// wanted behind it (a binding landed) is never listed until `rescan`.
+    #[tokio::test]
+    async fn a_row_that_becomes_wanted_behind_the_cursor_is_found_after_a_rescan() {
+        let store = Arc::new(MemStore::new(IdRule::Sha256));
+        let mut ids = Vec::new();
+        for r in [&b"one"[..], b"two", b"three"] {
+            let (_, row) = store.ids_for(r).unwrap();
+            store.put(Arc::from(r), None).await.unwrap();
+            ids.push(row);
+        }
+        ids.sort_by_key(|r| r.0);
+        store.want_disclosures(ids[1]);
+        store.want_disclosures(ids[2]);
+        let host = Arc::new(Host {
+            now: AtomicU64::new(0),
+            rewants: Mutex::new(Vec::new()),
+            fetches: Mutex::new(Vec::new()),
+            fetch_reach: AtomicU32::new(0),
+            counts: Mutex::new(Vec::new()),
+        });
+        let one_page = LateReaderConfig {
+            page: 1,
+            pages_per_pass: 1,
+            ..cfg()
+        };
+        let mut r = LateReader::new(one_page, store.clone(), host.clone());
+        r.pass().await;
+        assert_eq!(r.cursor(), Some(ids[1].0));
+        // Now the smallest becomes readable: it is behind the cursor.
+        store.want_disclosures(ids[0]);
+        let first = store.statements_of(&ids[0]).await.unwrap();
+        r.pass().await;
+        assert!(!host.rewants.lock().unwrap().iter().any(|v| *v == first));
+        r.rescan();
+        r.pass().await;
+        assert!(host.rewants.lock().unwrap().iter().any(|v| *v == first));
     }
 
     /// Would catch a fetch that reaches no one being the end of it: with no
