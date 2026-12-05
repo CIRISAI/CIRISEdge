@@ -428,6 +428,17 @@ impl PairingBook {
         vec![PairingEvent::Gone { link }]
     }
 
+    /// `link`'s peer signed a request with a key other than the one its code
+    /// was made with: the code is withdrawn (`Gone`) with whatever it held or
+    /// had decided, so a decision on it releases nothing. The held request,
+    /// if any, is returned for the runtime to refuse.
+    pub fn withdraw(&mut self, link: LinkHandle) -> (Vec<PairingEvent>, Option<[u8; 16]>) {
+        match self.slots.remove(&link) {
+            None => (Vec::new(), None),
+            Some(s) => (vec![PairingEvent::Gone { link }], s.held),
+        }
+    }
+
     /// Whether `link`'s code waits on a closed link.
     #[must_use]
     pub fn is_closed(&self, link: LinkHandle) -> bool {
@@ -576,6 +587,36 @@ mod tests {
             PairingEvent::Show(c) => c,
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Catches a withdrawn code that a decision can still reach: the code,
+    /// its held request and a decision made before the request all go, the
+    /// held id is handed back, and a confirm after it finds no code.
+    #[test]
+    fn a_withdrawn_code_takes_its_held_request_and_any_decision_with_it() {
+        let mut p = book();
+        shown(p.on_keyed(0, L1, &a(), &b()).unwrap());
+        assert!(p.on_request_delivered(1, L1, RQ).unwrap().is_none());
+        assert_eq!(
+            p.withdraw(L1),
+            (vec![PairingEvent::Gone { link: L1 }], Some(RQ))
+        );
+        assert_eq!(p.confirm(2, L1), Err(PairingError::UnknownLink));
+        assert!(p.code(L1).is_none() && p.holder_of(&RQ).is_none());
+        // A decision made before any request goes too: nothing is released.
+        shown(p.on_keyed(3, L2, &a(), &b()).unwrap());
+        p.confirm(4, L2)
+            .expect("a decision before the request is kept");
+        assert_eq!(
+            p.withdraw(L2),
+            (vec![PairingEvent::Gone { link: L2 }], None)
+        );
+        assert_eq!(
+            p.on_request_delivered(5, L2, RQ),
+            Err(PairingError::UnknownLink)
+        );
+        // Nothing to withdraw: nothing happens.
+        assert_eq!(p.withdraw(L2), (Vec::new(), None));
     }
 
     /// Both ends show the same code whichever way round they name the two

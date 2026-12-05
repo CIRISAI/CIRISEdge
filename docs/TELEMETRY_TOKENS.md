@@ -459,6 +459,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_pairing_no_code` | `src/mesh/node.rs` |
 | `mesh_pairing_no_listener` | `src/mesh/node.rs` |
 | `mesh_pairing_request_gone` | `src/mesh/node.rs` |
+| `mesh_pairing_signer_not_claimed` | `src/mesh/node.rs` |
 | `mesh_pairing_unknown_link` | `src/mesh/wire/pairing.rs` |
 | `mesh_path_events_dropped` | `src/mesh/path_events.rs` |
 | `mesh_peer_apply_admitted` | `src/mesh/node.rs` |
@@ -733,4 +734,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-724 tokens.
+725 tokens.

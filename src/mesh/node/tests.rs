@@ -53,6 +53,10 @@ impl RequestSigner for FakeSigner {
     }
 }
 
+/// The test verifier, under the host contract: it returns Verify's identity
+/// reference of the signing key. The key record `key-record:{name}` is the
+/// key of the spec named `name` (its `me`, the key its handshake names);
+/// any other record is returned as text, which names no key.
 struct FakeVerifier;
 
 impl ProofVerifier for FakeVerifier {
@@ -62,12 +66,41 @@ impl ProofVerifier for FakeVerifier {
         preimage: &[u8],
         proof: &[u8],
     ) -> Result<String, &'static str> {
-        if proof == fake_proof(key_record, preimage) {
-            Ok(String::from_utf8_lossy(key_record).into_owned())
-        } else {
-            Err("bad")
+        if proof != fake_proof(key_record, preimage) {
+            return Err("bad");
         }
+        let text = String::from_utf8_lossy(key_record);
+        Ok(match text.strip_prefix("key-record:") {
+            Some(name) => identity_ref_of(name),
+            None => text.into_owned(),
+        })
     }
+}
+
+/// Catches a pairing check that passes on anything but the same key under the
+/// host contract: the verifier's identity reference and the handshake's claim
+/// are compared as Verify's 32-byte thumbprints; another key, a string that is
+/// not an identity reference, or a near miss of one is not the claimed key.
+#[test]
+fn the_pairing_signer_is_the_claimed_key_only_by_its_thumbprint() {
+    let device = PeerRef::new(&ckt_urn(&sha(b"id:device")));
+    assert!(signer_is_claimed(&identity_ref_of("device"), &device));
+    assert!(!signer_is_claimed(&identity_ref_of("mallory"), &device));
+    assert!(!signer_is_claimed("key-record:device", &device));
+    let padded = format!("{}=", identity_ref_of("device"));
+    assert!(
+        !signer_is_claimed(&padded, &device),
+        "not Verify's encoding"
+    );
+    assert!(!signer_is_claimed(
+        &identity_ref_of("device"),
+        &PeerRef::new("device")
+    ));
+}
+
+/// Verify's identity reference of the key of the spec named `name`.
+fn identity_ref_of(name: &str) -> String {
+    ciris_verify_core::edition2::identity_ref(&sha(format!("id:{name}").as_bytes()))
 }
 
 /// One test node before it is started.
@@ -606,7 +639,7 @@ async fn node_a_stranger_request_is_handled_refused_without_a_handler_and_rate_l
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].payload, b"ping");
         assert_eq!(&*got[0].key_record, b"key-record:s");
-        assert_eq!(got[0].sender_key_id, "key-record:s");
+        assert_eq!(got[0].sender_key_id, identity_ref_of("s"));
         assert_eq!(got[0].kind, 9);
         assert_eq!(got[0].peer, None);
     }

@@ -196,6 +196,12 @@ pub const TOKEN_PAIRING_NO_LISTENER: &str = "mesh_pairing_no_listener";
 /// handshake named no peer), so there is nothing to match.
 pub const TOKEN_PAIRING_NO_CODE: &str = "mesh_pairing_no_code";
 
+/// Refusal token: a join, or any request on a link that shows a pairing code,
+/// was signed by a key other than the one the link's handshake named (the key
+/// the code is computed from). It is refused, the link's code is withdrawn,
+/// and nothing the code held or had decided is released.
+pub const TOKEN_PAIRING_SIGNER_NOT_CLAIMED: &str = "mesh_pairing_signer_not_claimed";
+
 /// The one request kind the pairing hold applies to: the device-join request
 /// (opaque kind 2, CC 3.2). Every other kind goes to its handler as before.
 pub const JOIN_REQUEST_KIND: u32 = 2;
@@ -4567,6 +4573,65 @@ fn send_on(sh: &Arc<Shared>, link: LinkHandle, frame: Frame) {
     }
 }
 
+/// The "same key" seam of the pairing check. `verified` is the key id the
+/// host's verifier returned for a request's proof: by the host contract,
+/// Verify's identity reference of the signing key. `claimed` is the key the
+/// link's handshake named, an identity reference too. They are the same key
+/// when both parse with Verify's `identity_ref_thumbprint` and name the same
+/// 32-byte thumbprint; a verified id that does not parse is never the claimed
+/// key.
+fn signer_is_claimed(verified: &str, claimed: &PeerRef) -> bool {
+    use ciris_verify_core::edition2::identity_ref_thumbprint;
+    matches!(
+        (identity_ref_thumbprint(verified), identity_ref_thumbprint(&claimed.0)),
+        (Some(v), Some(c)) if v == c
+    )
+}
+
+/// Whether the request `request_id` on `link`, verified as signed by
+/// `sender`, is refused because it is a join (or `link` shows a pairing code)
+/// and `sender` is not the key the link's handshake named. On a refusal the
+/// code is withdrawn and the request, and anything the code held, is answered
+/// `mesh_pairing_signer_not_claimed`. A link whose handshake named no key
+/// shows no code; a join on it is refused `mesh_pairing_no_code` after this.
+fn pairing_signer_refused(
+    sh: &Arc<Shared>,
+    link: LinkHandle,
+    kind: u32,
+    sender: &str,
+    request_id: [u8; 16],
+) -> bool {
+    let shows = sh
+        .pairing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .code(link)
+        .is_some();
+    if kind != JOIN_REQUEST_KIND && !shows {
+        return false;
+    }
+    let Some(claimed) = sh.lock().links.get(&link).and_then(|i| i.claimed.clone()) else {
+        return false;
+    };
+    if signer_is_claimed(sender, &claimed) {
+        return false;
+    }
+    let (gone, held) = sh
+        .pairing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .withdraw(link);
+    sh.rec
+        .refused(TOKEN_PAIRING_SIGNER_NOT_CLAIMED, sh.scope_of(link));
+    answer_refused(sh, link, request_id, TOKEN_PAIRING_SIGNER_NOT_CLAIMED);
+    if let Some(id) = held {
+        sh.lock().held_requests.remove(&id);
+        answer_refused(sh, link, id, TOKEN_PAIRING_SIGNER_NOT_CLAIMED);
+    }
+    pairing_act(sh, gone, None);
+    true
+}
+
 /// HOOKUP pairing: requests held for a key whose link closed under them,
 /// replaced by that key's new request (on `link`), are withdrawn: each code
 /// goes, and nothing can release them later.
@@ -4638,6 +4703,12 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
             key_record,
             payload,
         } => {
+            // HOOKUP pairing: the code is computed from the key the link's
+            // handshake named; a join, and anything on a link that shows a
+            // code, must be signed by that key.
+            if pairing_signer_refused(sh, link, kind, &sender_key_id, request_id) {
+                return;
+            }
             let req = IncomingRequest {
                 link,
                 peer,

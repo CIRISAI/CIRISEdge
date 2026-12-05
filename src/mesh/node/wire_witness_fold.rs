@@ -843,3 +843,67 @@ async fn node_a_fold_onto_a_link_the_far_end_never_finished_keeps_the_pair_linke
     mo.shutdown(Duration::from_secs(2)).await;
     md.shutdown(Duration::from_secs(2)).await;
 }
+
+/// Would catch a pairing code that names a key the join was not signed by.
+/// The device's handshake names the device's key, so the owner's code is
+/// computed from it, but its join is validly signed by another key
+/// ("mallory"). The join is refused by name, never held and never run, and
+/// no code for it reaches the owner: nothing the owner could confirm.
+#[tokio::test]
+async fn node_a_join_signed_by_another_key_than_the_link_claims_is_refused_and_no_code_is_shown() {
+    let net = MemNet::new(98);
+    let mut o = spec(&net, "owner", OWNER_HIGH);
+    o.kid = thumb("owner");
+    let mut d = spec(&net, "device", DEVICE);
+    d.kid = thumb("device");
+    learn(&o, &d);
+    learn(&d, &o);
+    let mo = Mesh::start(config(&o, Quiet::new(o.layer.clone()), vec![d.dest]))
+        .await
+        .unwrap();
+    let mut dc = config(&d, Quiet::new(d.layer.clone()), vec![]);
+    let mallory: &[u8] = b"key-record:mallory";
+    dc.signer = Arc::new(FakeSigner(mallory.to_vec()));
+    dc.own_key_record = Arc::from(mallory);
+    let md = Mesh::start(dc).await.unwrap();
+    let rec = Arc::new(Recorder(StdMutex::new(vec![])));
+    mo.on_request(JOIN_REQUEST_KIND, rec.clone());
+    let mut eo = mo.pairing_events().unwrap();
+    let _ = md.pairing_events().unwrap();
+    eventually("link one is attributed at both ends", || async {
+        mo.knows_peer(&d.me) && md.knows_peer(&o.me)
+    })
+    .await;
+    let o_l1 = links_to(&mo, d.dest);
+    let res = md
+        .request(
+            o.dest,
+            &o.kid,
+            JOIN_REQUEST_KIND,
+            b"join-me".to_vec(),
+            Duration::from_secs(20),
+        )
+        .await;
+    assert_eq!(
+        res.unwrap().0,
+        Status::Refused("mesh_pairing_signer_not_claimed".to_owned()),
+        "owner refusals {:?}",
+        mo.refusal_totals()
+    );
+    assert!(rec.0.lock().unwrap().is_empty(), "never run");
+    assert_eq!(
+        mo.refusal_totals().get("mesh_pairing_signer_not_claimed"),
+        Some(&1)
+    );
+    for l in o_l1 {
+        assert_eq!(mo.pairing_code(l), None, "no code stands for it");
+    }
+    while let Ok(ev) = eo.try_recv() {
+        assert!(
+            !matches!(ev, PairingEvent::Show(_) | PairingEvent::Decided { .. }),
+            "the owner was shown or told of a join it must never see: {ev:?}"
+        );
+    }
+    mo.shutdown(Duration::from_secs(2)).await;
+    md.shutdown(Duration::from_secs(2)).await;
+}
