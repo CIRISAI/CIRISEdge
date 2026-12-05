@@ -52,6 +52,10 @@ pub struct LateReaderConfig {
     pub window_ms: u64,
     /// The least time between two attempts at one row, in milliseconds.
     pub gap_ms: u64,
+    /// The least time before a row is asked about again after an attempt
+    /// that could ask no one (no session, or no peer in session that has
+    /// named the row), in milliseconds. Such an attempt is not spent.
+    pub unheld_gap_ms: u64,
     /// The least time between two passes started by store changes, in
     /// milliseconds: changes that come close together share one pass.
     pub pass_gap_ms: u64,
@@ -68,6 +72,7 @@ impl Default for LateReaderConfig {
             tries: 3,
             window_ms: 24 * 60 * 60 * 1_000,
             gap_ms: 2 * 60 * 1_000,
+            unheld_gap_ms: 30 * 1_000,
             pass_gap_ms: 5_000,
             rows: 4_096,
         }
@@ -113,13 +118,14 @@ impl LateBook {
         }
     }
 
-    /// Give back the try an attempt made when it reached no one.
+    /// Give back the try an attempt made when it could ask no one: no
+    /// session was up, or no peer in session has named the row. The try is
+    /// not spent, so a peer that holds the row and comes later is still
+    /// asked; the time of the attempt is kept, so the row is not asked about
+    /// again before [`LateReaderConfig::unheld_gap_ms`].
     pub fn refund(&mut self, row: RowId) {
         if let Some(e) = self.rows.get_mut(&row) {
             e.tries = e.tries.saturating_sub(1);
-            if e.tries == 0 {
-                e.last_ms = 0;
-            }
         }
     }
 
@@ -138,7 +144,14 @@ impl LateBook {
             self.put(row, e);
             return Attempt::Capped;
         }
-        if e.tries > 0 && now_ms.saturating_sub(e.last_ms) < self.cfg.gap_ms {
+        // After a spent try the row waits `gap_ms`; after one that could ask
+        // no one it waits `unheld_gap_ms`. A row never tried goes at once.
+        let spacing = if e.tries > 0 {
+            self.cfg.gap_ms
+        } else {
+            self.cfg.unheld_gap_ms
+        };
+        if (e.tries > 0 || e.last_ms != 0) && now_ms.saturating_sub(e.last_ms) < spacing {
             self.put(row, e);
             return Attempt::TooSoon;
         }
@@ -185,8 +198,8 @@ impl LateBook {
 #[async_trait]
 pub trait LateHost: Send + Sync {
     /// Ask every session's peer for these held statements again.
-    /// How many sessions were listening: none means nobody was asked.
-    fn rewant(&self, ids: Vec<StatementId>) -> usize;
+    /// How many statements the peers were asked for: none means nobody was asked.
+    async fn rewant(&self, ids: Vec<StatementId>) -> usize;
     /// Fetch `row`'s set on an unshaped link; how many peers were asked.
     async fn fetch(&self, row: RowId) -> u32;
     /// Count a token.
@@ -272,7 +285,7 @@ impl LateReader {
         if asked == 0 {
             if let Ok(ids) = self.store.statements_of(&row).await {
                 if !ids.is_empty() {
-                    reached = u32::try_from(self.host.rewant(ids)).unwrap_or(u32::MAX);
+                    reached = u32::try_from(self.host.rewant(ids).await).unwrap_or(u32::MAX);
                 }
             }
         }
@@ -360,6 +373,7 @@ mod tests {
     fn cfg() -> LateReaderConfig {
         LateReaderConfig {
             gap_ms: 100,
+            unheld_gap_ms: 40,
             window_ms: 10_000,
             rows: 3,
             page: 2,
@@ -389,15 +403,27 @@ mod tests {
         assert_eq!(b.attempt(r, 10_000), Attempt::Rewant, "a new window");
     }
 
-    /// Would catch a book that grows without bound: it holds at most its rows,
-    /// the least recently used out first.
+    /// Would catch a try spent on nobody (a founder that left, with other
+    /// peers in session, used up the window and was never asked on its
+    /// return), or a row nobody can answer asked about on every pass. An
+    /// attempt that could ask no one is given back, however often, and the
+    /// row is asked about again only after the unheld gap.
     #[test]
     fn an_attempt_that_reached_no_one_is_given_back() {
         let mut b = LateBook::new(cfg());
         let r = row(7);
-        assert_eq!(b.attempt(r, 0), Attempt::Rewant);
-        b.refund(r);
-        assert_eq!(b.attempt(r, 1), Attempt::Rewant, "still the first try");
+        let mut t = 1;
+        for _ in 0..20 {
+            assert_eq!(b.attempt(r, t), Attempt::Rewant, "still the first try");
+            b.refund(r);
+            assert_eq!(b.attempt(r, t + 39), Attempt::TooSoon, "not every pass");
+            t += 40;
+        }
+        // Someone is asked at last: the window's three tries are all there.
+        assert_eq!(b.attempt(r, t), Attempt::Rewant);
+        assert_eq!(b.attempt(r, t + 100), Attempt::Fetch);
+        assert_eq!(b.attempt(r, t + 200), Attempt::Fetch);
+        assert_eq!(b.attempt(r, t + 300), Attempt::Capped);
     }
 
     #[test]
@@ -424,7 +450,7 @@ mod tests {
 
     #[async_trait]
     impl LateHost for Host {
-        fn rewant(&self, ids: Vec<StatementId>) -> usize {
+        async fn rewant(&self, ids: Vec<StatementId>) -> usize {
             self.rewants.lock().unwrap().push(ids);
             1
         }
