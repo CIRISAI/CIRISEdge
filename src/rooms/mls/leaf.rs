@@ -128,7 +128,32 @@ pub enum DoorRead {
     Waiting,
 }
 
-/// The host's reading of a presented statement, and its clock.
+/// Where the door reads a leaf's vouch (CC M11″; FSD section 10, "The end
+/// of a vouch is read in a Commit's past").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoorAt {
+    /// This node's own act, now: an Add, a re-add or a renewal it makes, a
+    /// KeyPackage at use, its own leaf. The withdrawals it holds, at its
+    /// clock.
+    Now,
+    /// The Commit row being applied, or the one a Welcome cites: a vouch's
+    /// end (its withdrawal, or a vouch that replaces it) counts only where it
+    /// is in that row's causal past, and its term is read at the row's own
+    /// asserted instant.
+    Commit([u8; 32]),
+}
+
+/// A vouch's end as read at a [`DoorAt`]: the two inputs Verify's door takes
+/// besides the row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VouchEnd {
+    /// Its withdrawal, or a vouch that replaces it, is read there.
+    pub ended: bool,
+    /// The instant its term is read at, POSIX milliseconds.
+    pub at_ms: u64,
+}
+
+/// The host's reading of a presented statement, at a point.
 ///
 /// **The seam behind Q-P-4 and Q-V-3.** Persist or verify must turn a presented
 /// statement into a [`VerifiedRow`] with the signer's key resolved and the
@@ -138,26 +163,32 @@ pub enum DoorRead {
 /// one entry, [`LeafVouchRefusal::Absent`] where it is not a vouching row). The
 /// row must state its placement (one room: `community` and the room id; several:
 /// `self`); that is the reader's.
+///
+/// **The vouch's end** is read at `at` ([`DoorAt`]): the vouch itself as held
+/// (one not held is [`LeafVouchRefusal::Absent`], and the door runs again when
+/// it arrives), its end only in the past of the Commit at `at`, its term at
+/// that Commit's instant. At the pin this is persist's
+/// `mls_leaf_vouches(room, leaf_key, at)`: the entry for this vouch's row,
+/// `NotLive` being `ended`, and the row's asserted instant `at_ms`.
 pub trait LeafDoorPort: Send + Sync {
     /// The vouching row of `presentation` as the statement reader verified it,
-    /// and whether the caller holds the signer's withdrawal of it.
+    /// and its end as read at `at`.
     ///
     /// A host builds this over Verify's `verify_row_statement(statement, keys)`
     /// with a `KeyDirectory` it supplies (the self-case thumbprint map, or a
     /// `KeyRecordDirectory` for a rotated or occurrence key); that function is in
-    /// v23.10.0. A `Waiting` verdict is [`DoorRead::Waiting`], never a refusal.
+    /// v23.10.0. A `Waiting` verdict is [`DoorRead::Waiting`], never a refusal;
+    /// so is a Commit at `at` whose instant the reader does not hold.
     ///
     /// # Errors
     /// [`DoorRead::Refused`] with the refusal the statement earns before the
     /// door's own checks, or [`DoorRead::Waiting`] where a key it needs is not
     /// held yet.
-    fn verified(&self, presentation: &[u8]) -> Result<(VerifiedRow, bool), DoorRead>;
-
-    /// The door's instant, POSIX milliseconds. The wall clock unless the host
-    /// says otherwise (tests do).
-    fn now_ms(&self) -> u64 {
-        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
-    }
+    fn verified(
+        &self,
+        presentation: &[u8],
+        at: DoorAt,
+    ) -> Result<(VerifiedRow, VouchEnd), DoorRead>;
 
     /// Count one refusal under its token. Nothing by default.
     fn count(&self, _token: &'static str) {}
@@ -185,7 +216,8 @@ pub struct DoorGroup<'a> {
 /// `member` is who the leaf is said to be (the one that published a
 /// KeyPackage, the committer a row names); `None` reads it from the vouch's own
 /// signer, which leaves `leaf_vouch_not_by_member` unreachable for that leaf.
-/// Returns the member the leaf is.
+/// Returns the member the leaf is. `at` is where the vouch's end and term
+/// are read ([`DoorAt`]).
 ///
 /// Refusals are counted on `port` under their tokens (and under
 /// [`MLS_LEAF_REFUSED`]) and merge nothing.
@@ -199,6 +231,7 @@ pub fn check_leaf(
     presentation: Option<&LeafPresentation>,
     leaf_key: &[u8],
     member: Option<&str>,
+    at: DoorAt,
 ) -> Result<String, RoomGroupError> {
     let refuse = |r: LeafVouchRefusal| {
         port.count(leaf_refusal_token(r));
@@ -208,7 +241,7 @@ pub fn check_leaf(
     let Some(presentation) = presentation else {
         return Err(refuse(LeafVouchRefusal::Absent));
     };
-    let (row, withdrawn) = match port.verified(presentation.as_bytes()) {
+    let (row, end) = match port.verified(presentation.as_bytes(), at) {
         Ok(v) => v,
         Err(DoorRead::Waiting) => return Err(RoomGroupError::LeafWaiting),
         Err(DoorRead::Refused(r)) => return Err(refuse(r)),
@@ -224,8 +257,8 @@ pub fn check_leaf(
             room: group.room,
             leaf_key: &key,
             member: &who,
-            now_ms: port.now_ms(),
-            withdrawn,
+            now_ms: end.at_ms,
+            withdrawn: end.ended,
         },
     )
     .map_err(refuse)?;
@@ -461,6 +494,7 @@ mod tests {
             Some(&p),
             &key,
             None,
+            DoorAt::Now,
         )
         .unwrap();
         let err = check_leaf(
@@ -473,6 +507,7 @@ mod tests {
             Some(&p),
             &key,
             None,
+            DoorAt::Now,
         )
         .unwrap_err();
         assert!(matches!(err, RoomGroupError::GroupNotOfRoom));

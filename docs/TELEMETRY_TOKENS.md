@@ -641,6 +641,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_commit_applied` | `src/rooms/mls/group.rs` |
 | `mls_commit_apply_deferred` | `src/mesh/wire/mls.rs` |
 | `mls_commit_apply_failed` | `src/mesh/wire/mls.rs` |
+| `mls_commit_carries_ended_leaf` | `src/mesh/wire/mls.rs` |
 | `mls_commit_deferred_to_proposer` | `src/mesh/wire/mls.rs` |
 | `mls_commit_fork_table_full` | `src/rooms/mls/group.rs` |
 | `mls_commit_group_mismatch` | `src/store_port/mls.rs` |
@@ -771,4 +772,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-762 tokens.
+763 tokens.

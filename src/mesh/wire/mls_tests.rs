@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 
 use super::*;
+use crate::rooms::mls::leaf::{VouchEnd, MLS_LEAF_REFUSED, MLS_LEAF_VOUCH_ENDED};
 use crate::rooms::mls::test_support::{room_ref, spec, TestDoor, NOW};
 use crate::rooms::store::MemoryRoomStateStore;
 use crate::store_port::mls::{
@@ -43,6 +44,11 @@ enum Facts {
     Kp(KeyPackageRow, String),
     Commit(CommitRow, String),
     Welcome(WelcomeRow),
+    /// A `withdraws` row: `iss` withdraws its row `target` (a vouch).
+    Withdraw {
+        iss: String,
+        target: [u8; 32],
+    },
 }
 
 #[derive(Default)]
@@ -61,6 +67,9 @@ pub(crate) struct Ledger {
     /// The statement bytes of every vouch row put, and its row: a node's door
     /// reads a vouch only where its own store holds that row.
     vouch_statements: HashMap<Vec<u8>, [u8; 32]>,
+    /// Each drafted row's asserted instant, by row (the row id is known at
+    /// draft: it is the digest of the draft's token).
+    instants: HashMap<[u8; 32], u64>,
 }
 
 /// The store one node sees: the shared ledger, less the rows hidden from it.
@@ -97,12 +106,19 @@ fn row_of_token(t: &[u8; 16]) -> [u8; 32] {
 
 impl Store {
     fn draft(&self, f: Facts) -> MlsDraft {
+        let at = self.door.now.load(Ordering::SeqCst);
+        self.draft_at(f, at)
+    }
+
+    /// [`Self::draft`], asserted at `at_ms`.
+    fn draft_at(&self, f: Facts, at_ms: u64) -> MlsDraft {
         let mut l = self.ledger.lock().unwrap();
         l.next += 1;
         let mut t = [0u8; 16];
         t[..8].copy_from_slice(b"mlsrow::");
         t[8..].copy_from_slice(&l.next.to_be_bytes());
         l.drafted.insert(t, f);
+        l.instants.insert(row_of_token(&t), at_ms);
         MlsDraft {
             protected: b"p".to_vec(),
             payload: t.to_vec(),
@@ -341,7 +357,7 @@ impl StorePort for Store {
             further_prev: req.further_prev.clone(),
             spends: req.spends.clone(),
         };
-        Ok(self.draft(Facts::Commit(c, req.room.group.clone())))
+        Ok(self.draft_at(Facts::Commit(c, req.room.group.clone()), req.asserted_at_ms))
     }
 
     async fn mls_draft_welcome(
@@ -518,23 +534,131 @@ impl Store {
             None => !self.door.registered(statement),
         }
     }
+
+    /// The vouch row whose statement is `statement`, where one was put.
+    fn vouch_row(&self, statement: &[u8]) -> Option<[u8; 32]> {
+        self.ledger
+            .lock()
+            .unwrap()
+            .vouch_statements
+            .get(statement)
+            .copied()
+    }
+
+    /// Whether this node holds a withdrawal of the vouch whose statement is
+    /// `statement`.
+    fn holds_withdrawal(&self, statement: &[u8]) -> bool {
+        let Some(v) = self.vouch_row(statement) else {
+            return false;
+        };
+        self.rows()
+            .iter()
+            .any(|(_, f)| matches!(f, Facts::Withdraw { target, .. } if *target == v))
+    }
+}
+
+impl Store {
+    /// The rows in the causal past of `at`, `at` included, over every ref a
+    /// row of this double states (`prev`, `further_prev`, `refs.head`,
+    /// `refs.also.cites`, a withdrawal's target), as this node holds them.
+    fn past_of(&self, at: [u8; 32]) -> HashSet<[u8; 32]> {
+        let held: HashMap<[u8; 32], Facts> = self.rows().into_iter().collect();
+        let mut seen = HashSet::new();
+        let mut todo = vec![at];
+        while let Some(r) = todo.pop() {
+            if !seen.insert(r) {
+                continue;
+            }
+            match held.get(&r) {
+                Some(Facts::Commit(c, _)) => todo.extend(
+                    c.prev
+                        .iter()
+                        .chain(&c.further_prev)
+                        .chain(c.head.iter())
+                        .chain(&c.spends)
+                        .map(|x| x.0),
+                ),
+                Some(Facts::Withdraw { target, .. }) => todo.push(*target),
+                _ => {}
+            }
+        }
+        seen
+    }
+
+    /// The end of the vouch whose statement is `statement`, read at `at` as
+    /// persist's `mls_leaf_vouches(room, leaf_key, at)` reads it: a
+    /// withdrawal of it, or a later vouch by its signer for the same room,
+    /// in the past of `at`; its term at `at`'s asserted instant. At
+    /// [`DoorAt::Now`]: the withdrawals this node holds, at `now`.
+    fn vouch_end(&self, statement: &[u8], at: DoorAt, now: u64) -> Option<VouchEnd> {
+        let at_ms = match at {
+            DoorAt::Now => now,
+            DoorAt::Commit(c) => *self.ledger.lock().unwrap().instants.get(&c)?,
+        };
+        let Some(v) = self.vouch_row(statement) else {
+            // A vouch a test registered with the door, with no row.
+            return Some(VouchEnd {
+                ended: false,
+                at_ms,
+            });
+        };
+        match at {
+            DoorAt::Now => Some(VouchEnd {
+                ended: self.holds_withdrawal(statement),
+                at_ms,
+            }),
+            DoorAt::Commit(c) => {
+                let past = self.past_of(c);
+                let held: HashMap<[u8; 32], Facts> = self.rows().into_iter().collect();
+                let mine = held.get(&v).cloned();
+                let ended = past.iter().any(|r| match (held.get(r), &mine) {
+                    // Only its signer withdraws a row (persist's rule).
+                    (Some(Facts::Withdraw { iss, target }), Some(Facts::Vouch { iss: i0, .. })) => {
+                        *target == v && iss == i0
+                    }
+                    (
+                        Some(Facts::Vouch {
+                            iss, room, from, ..
+                        }),
+                        Some(Facts::Vouch {
+                            iss: i0,
+                            room: r0,
+                            from: f0,
+                            ..
+                        }),
+                    ) => *r != v && iss == i0 && room == r0 && from > f0,
+                    _ => false,
+                });
+                Some(VouchEnd { ended, at_ms })
+            }
+        }
+    }
 }
 
 impl LeafDoorPort for NodeDoor {
     fn verified(
         &self,
         presentation: &[u8],
-    ) -> Result<(ciris_verify_core::edition2::VerifiedRow, bool), crate::rooms::mls::leaf::DoorRead>
-    {
+        at: DoorAt,
+    ) -> Result<
+        (ciris_verify_core::edition2::VerifiedRow, VouchEnd),
+        crate::rooms::mls::leaf::DoorRead,
+    > {
         if self.store.lacks_vouch(presentation) {
             return Err(crate::rooms::mls::leaf::DoorRead::Refused(
                 ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal::Absent,
             ));
         }
-        self.door.verified(presentation)
-    }
-    fn now_ms(&self) -> u64 {
-        self.door.now_ms()
+        let (row, _) = self.door.verified(presentation, at)?;
+        let now = self.door.now.load(Ordering::SeqCst);
+        // A Commit whose instant this node does not hold is not read yet.
+        let mut end = self
+            .store
+            .vouch_end(presentation, at, now)
+            .ok_or(crate::rooms::mls::leaf::DoorRead::Waiting)?;
+        // A withdrawal a test told the door of directly is held everywhere.
+        end.ended |= self.door.withdrawn_directly(presentation);
+        Ok((row, end))
     }
     fn count(&self, token: &'static str) {
         self.door.count(token);
@@ -651,6 +775,33 @@ impl World {
     async fn restart(&self, n: &mut Node, voice: MlsVoice) {
         n.wire = self.open(&n.store, &n.kv).await;
         n.seat(voice).await;
+    }
+
+    /// `iss` places a `withdraws` row of its row `target`; every node holds
+    /// it.
+    pub(crate) fn withdraw(&self, iss: &str, target: [u8; 32]) -> RowId {
+        let mut l = self.ledger.lock().unwrap();
+        l.next += 1;
+        let row = sha(&[b"withdraws::".as_slice(), &l.next.to_be_bytes()].concat());
+        l.held.insert(
+            row,
+            Facts::Withdraw {
+                iss: iss.to_owned(),
+                target,
+            },
+        );
+        l.order.push(row);
+        RowId(row)
+    }
+
+    /// The last vouch row `iss` put.
+    pub(crate) fn last_vouch_of(&self, iss: &str) -> [u8; 32] {
+        let l = self.ledger.lock().unwrap();
+        *l.order
+            .iter()
+            .rev()
+            .find(|r| matches!(&l.held[*r], Facts::Vouch { iss: i, .. } if i == iss))
+            .expect("a vouch row")
     }
 
     pub(crate) fn set_now(&self, world_ms: u64) {
@@ -2265,6 +2416,93 @@ async fn wire_a_commit_whose_vouch_arrives_later_is_applied_when_it_arrives() {
     );
 }
 
+/// Alice, bob and (unless `with_carol` is false) a carol who accepted her
+/// seat but is not in the group yet; alice adds carol at [`NOW`].
+async fn alice_adds_carol(w: &World) -> (Node, Vec<Node>, Node, u64) {
+    let (a, o) = seated(w, &["bob"]).await;
+    let c = w.node("carol", MlsVoice::Public).await;
+    c.wire.accept_invitation(&room(), NOW).await.unwrap();
+    let e0 = o[0].epoch().await.unwrap();
+    a.wire
+        .note_roster(&room(), roster("alice", &["carol"], &[]), 0)
+        .await
+        .unwrap();
+    a.tick(0).await;
+    assert_eq!(a.epoch().await, Some(e0 + 1), "alice added carol");
+    (a, o, c, e0)
+}
+
+/// Would catch (F4, CC M11″): a vouch's withdrawal read as held instead of
+/// in the past of the Commit being applied. Alice adds carol while her vouch
+/// is in force, then withdraws that vouch; bob holds the withdrawal before he
+/// reads the Commit. It is not in the Commit's past: bob applies it, and the
+/// door refuses nothing.
+#[tokio::test]
+async fn wire_a_withdrawal_not_in_a_commits_past_leaves_it_applied() {
+    let w = world();
+    let (_a, o, _c, e0) = alice_adds_carol(&w).await;
+    let b = &o[0];
+    w.withdraw("alice", w.last_vouch_of("alice"));
+    b.tick(0).await;
+    b.tick(0).await;
+    assert_eq!(w.door.counted(MLS_LEAF_VOUCH_ENDED), 0, "nothing refused");
+    assert_eq!(
+        b.epoch().await,
+        Some(e0 + 1),
+        "applied: the withdrawal is not in its past"
+    );
+}
+
+/// Would catch (F4, CC M11″): a vouch's term read at the reader's clock
+/// instead of at the Commit's own instant. Alice adds carol at NOW and renews
+/// her leaf at half term; bob, offline until after her first vouch's term
+/// ran out, reads both. Both apply.
+#[tokio::test]
+async fn wire_a_commit_read_after_its_vouchs_term_applies_at_its_own_instant() {
+    let w = world();
+    let (a, o, _c, e0) = alice_adds_carol(&w).await;
+    let b = &o[0];
+    let half = NOW + VOUCH_MAX_TERM_MS / 2;
+    w.set_now(half);
+    a.wire.on_tick(0, half).await;
+    assert_eq!(a.wire.counted(MLS_VOUCH_RENEWED), 1);
+    assert_eq!(a.epoch().await, Some(e0 + 2));
+    let late = NOW + VOUCH_MAX_TERM_MS + 1;
+    w.set_now(late);
+    b.wire.on_tick(0, late).await;
+    b.wire.on_tick(0, late).await;
+    assert_eq!(w.door.counted(MLS_LEAF_VOUCH_ENDED), 0, "nothing refused");
+    assert!(
+        b.epoch().await >= Some(e0 + 2),
+        "both applied: {:?}",
+        b.epoch().await
+    );
+}
+
+/// Would catch (CC M11″, the converse): a Commit with a vouch's withdrawal
+/// in its causal past standing while its tree still carries that leaf. Carol
+/// withdraws her vouch; alice's next Commit cites the withdrawal and keeps
+/// carol's leaf. Bob does not apply it, the door refuses nothing, and it is
+/// counted once under its own name.
+#[tokio::test]
+async fn wire_a_commit_whose_past_withdraws_a_leaf_it_keeps_is_not_applied() {
+    let w = world();
+    let (a, o) = seated(&w, &["bob", "carol"]).await;
+    let b = &o[0];
+    let e0 = b.epoch().await.unwrap();
+    let ga = a.chat().await.unwrap();
+    let prev = RowId(ga.head_row().await.expect("alice's head"));
+    let wc = w.withdraw("carol", w.last_vouch_of("carol"));
+    let rc = ga.rotate().await.unwrap();
+    commit_by_hand_spending(&a, rc.commit(), Some(prev), vec![], vec![wc]).await;
+    for _ in 0..3 {
+        b.tick(0).await;
+    }
+    assert_eq!(b.epoch().await, Some(e0), "not applied");
+    assert_eq!(b.wire.counted(MLS_COMMIT_CARRIES_ENDED_LEAF), 1);
+    assert_eq!(w.door.counted(MLS_LEAF_REFUSED), 0, "not a refusal");
+}
+
 /// The vouch rows the ledger holds.
 fn vouch_rows(w: &World) -> usize {
     w.ledger
@@ -2710,6 +2948,7 @@ fn the_wire_tokens_are_distinct() {
         MLS_COMMIT_PUT_WAITS,
         MLS_WELCOME_WAITS_COMMIT,
         MLS_WELCOME_NOT_BY_COMMITTER,
+        MLS_COMMIT_CARRIES_ENDED_LEAF,
     ];
     let set: HashSet<_> = all.iter().collect();
     assert_eq!(set.len(), all.len());

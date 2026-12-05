@@ -94,7 +94,7 @@ use zeroize::Zeroize;
 use super::super::store::MemoryRoomStateStore;
 use super::ids::GroupRef;
 use super::leaf::{
-    check_leaf, credential_for, presentation_of, DoorGroup, DoorRead, LeafDoorPort,
+    check_leaf, credential_for, presentation_of, DoorAt, DoorGroup, DoorRead, LeafDoorPort,
     LeafPresentation, MLS_GROUP_NOT_OF_ROOM,
 };
 use super::state::{RoomState, RoomStateError};
@@ -338,6 +338,11 @@ pub enum RoomGroupError {
     /// held): the leaf is not admitted and not refused; try again when it is.
     #[error("the leaf's vouch is waiting on a key not yet held")]
     LeafWaiting,
+    /// The Commit has a vouch's end (a withdrawal) in its causal past and its
+    /// tree still carries that vouch's leaf: it does not stand (CC M11″). Not
+    /// a refusal; nothing was merged.
+    #[error("the Commit's tree carries a leaf whose vouch ended in its past")]
+    CarriesEndedLeaf,
     /// A leaf's credential is not a `basic` credential carrying a presented
     /// vouch: it has none to present.
     #[error("the leaf's credential carries no presented vouch")]
@@ -1295,7 +1300,7 @@ impl Names {
         {
             return hit.clone();
         }
-        if let Ok((row, _)) = self.door.verified(bytes) {
+        if let Ok((row, _)) = self.door.verified(bytes, DoorAt::Now) {
             self.cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1315,13 +1320,15 @@ struct DoorGroupOwned {
     group_id: Vec<u8>,
 }
 
-/// [`check_leaf`] over a credential: its presentation, and the leaf's key.
+/// [`check_leaf`] over a credential: its presentation, and the leaf's key,
+/// read at `at`.
 fn check_door_leaf(
     port: &dyn LeafDoorPort,
     group: &DoorGroupOwned,
     credential: &openmls::prelude::Credential,
     leaf_key: &[u8],
     member: Option<&str>,
+    at: DoorAt,
 ) -> Result<String, RoomGroupError> {
     check_leaf(
         port,
@@ -1333,7 +1340,33 @@ fn check_door_leaf(
         presentation_of(credential).as_ref(),
         leaf_key,
         member,
+        at,
     )
+}
+
+/// CC M11″: a Commit read at `at` stands only where no leaf of the tree it
+/// leaves has a vouch whose end is in its past. A leaf whose vouch this node
+/// does not read is not judged here (the door judged the leaves the Commit
+/// brings in).
+fn tree_keeps_no_ended_leaf(
+    door: &dyn LeafDoorPort,
+    group: &MlsGroup,
+    at: DoorAt,
+) -> Result<(), RoomGroupError> {
+    if at == DoorAt::Now {
+        return Ok(());
+    }
+    for m in group.members() {
+        let Some(p) = presentation_of(&m.credential) else {
+            continue;
+        };
+        if let Ok((_, end)) = door.verified(p.as_bytes(), at) {
+            if end.ended {
+                return Err(RoomGroupError::CarriesEndedLeaf);
+            }
+        }
+    }
+    Ok(())
 }
 
 struct RoomGroupInner {
@@ -1590,7 +1623,11 @@ impl RoomGroupInner {
     /// new path keys run under [`crypto_panic::guard_group_op`]: a panic
     /// leaves the group at the epoch it was in, exactly as an `Err` from
     /// `process_message` does, and every caller already handles that.
-    fn process_and_merge_commit(&mut self, commit: &[u8]) -> Result<(), RoomGroupError> {
+    fn process_and_merge_commit(
+        &mut self,
+        commit: &[u8],
+        at: DoorAt,
+    ) -> Result<(), RoomGroupError> {
         let msg_in = MlsMessageIn::tls_deserialize(&mut &*commit)
             .map_err(|e| RoomGroupError::WireDecodeFailed(format!("commit decode: {e:?}")))?;
         let proto: ProtocolMessage = msg_in.try_into_protocol_message().map_err(|e| {
@@ -1638,10 +1675,12 @@ impl RoomGroupInner {
                             &sender_credential,
                             sender_key.as_deref(),
                             &staged,
+                            at,
                         )?;
                         group.merge_staged_commit(provider, *staged).map_err(|e| {
                             RoomGroupError::ApplyFailed(format!("merge_staged: {e:?}"))
-                        })
+                        })?;
+                        tree_keeps_no_ended_leaf(door.as_ref(), group, at)
                     }
                     _ => Err(RoomGroupError::NotACommit),
                 }
@@ -1651,7 +1690,8 @@ impl RoomGroupInner {
             out,
             Err(RoomGroupError::LeafRefused(_)
                 | RoomGroupError::GroupNotOfRoom
-                | RoomGroupError::LeafWaiting)
+                | RoomGroupError::LeafWaiting
+                | RoomGroupError::CarriesEndedLeaf)
         ) {
             restore_storage(self.provider.storage(), before);
             let id = self.gref.mls_id()?;
@@ -1999,6 +2039,7 @@ impl RoomGroupInner {
             credential,
             leaf_key,
             member,
+            DoorAt::Now,
         )
     }
 }
@@ -2106,6 +2147,7 @@ impl RoomGroup {
             Some(presentation),
             &signer.to_public_vec(),
             None,
+            DoorAt::Now,
         )?;
 
         let cred_with_key = CredentialWithKey {
@@ -2351,7 +2393,9 @@ impl JoinCandidate {
         }
 
         // The committer that sealed the Welcome signed its GroupInfo: its leaf
-        // must pass the door for this group, as any leaf a Commit carries.
+        // must pass the door for this group, as any leaf a Commit carries,
+        // read in the cited Commit's past.
+        let at = cited.map_or(DoorAt::Now, DoorAt::Commit);
         let door_group = DoorGroupOwned {
             room: gref.room().to_owned(),
             call: match gref {
@@ -2370,6 +2414,7 @@ impl JoinCandidate {
                 signer_leaf.credential(),
                 signer_leaf.signature_key().as_slice(),
                 committer,
+                at,
             )?;
         }
 
@@ -2379,8 +2424,10 @@ impl JoinCandidate {
                 .map_err(|e| RoomGroupError::WelcomeRejected(format!("into_group: {e:?}")))?;
 
         // CC M13 item 7: every leaf of the joined tree has a vouch in force
-        // for the room, read by the same door as any leaf a Commit carries.
-        // Nothing is persisted yet: a refusal here leaves this node as it was.
+        // for the room, read by the same door as any leaf a Commit carries,
+        // in the cited Commit's past (which reads item 6's "no leaf whose
+        // vouch's end is in the Commit's past" for vouches). Nothing is
+        // persisted yet: a refusal here leaves this node as it was.
         for m in group.members() {
             check_door_leaf(
                 door.as_ref(),
@@ -2388,6 +2435,7 @@ impl JoinCandidate {
                 &m.credential,
                 &m.signature_key,
                 None,
+                at,
             )?;
         }
 
@@ -2601,7 +2649,7 @@ async fn load_inner(
         .ok_or_else(|| RoomGroupError::SignerMissing(room_id.to_string()))?
         .credential()
         .clone();
-    door.verified(own_credential.serialized_content())
+    door.verified(own_credential.serialized_content(), DoorAt::Now)
         .map(|_| ())
         .map_err(|e| match e {
             DoorRead::Refused(r) => RoomGroupError::LeafRefused(r),
@@ -3262,7 +3310,7 @@ impl RoomGroupInner {
         prev: Option<RowId>,
         bytes: &[u8],
     ) -> Result<(), RoomGroupError> {
-        self.process_and_merge_commit(bytes)?;
+        self.process_and_merge_commit(bytes, DoorAt::Commit(row))?;
         self.record_applied(Some(row), prev, false);
         self.door.count(MLS_COMMIT_APPLIED);
         Ok(())
@@ -3327,7 +3375,7 @@ impl RoomGroupInner {
         // Nothing is recorded that has not read at its fork point, the door
         // included: a sibling that does not process there is refused as an
         // apply would refuse it, and the ledger is not touched.
-        self.sibling_reads(fork_epoch, commit).await?;
+        self.sibling_reads(fork_epoch, commit, row).await?;
         self.ledger.forks.push(ForkHead {
             row,
             prev,
@@ -3348,6 +3396,7 @@ impl RoomGroupInner {
         &mut self,
         fork_epoch: u64,
         commit: &[u8],
+        row: RowId,
     ) -> Result<(), RoomGroupError> {
         let before_map = self
             .provider
@@ -3358,7 +3407,7 @@ impl RoomGroupInner {
             .clone();
         let before_signer = self.signer.clone();
         let tried = match self.restore_epoch(fork_epoch).await {
-            Ok(()) => self.process_and_merge_commit(commit),
+            Ok(()) => self.process_and_merge_commit(commit, DoorAt::Commit(row)),
             Err(e) => Err(e),
         };
         restore_storage(self.provider.storage(), before_map);
@@ -3418,7 +3467,9 @@ impl RoomGroupInner {
         let forks = self.ledger.forks.clone();
         for f in forks {
             if self.restore_epoch(f.fork_epoch).await.is_err()
-                || self.process_and_merge_commit(&f.bytes).is_err()
+                || self
+                    .process_and_merge_commit(&f.bytes, DoorAt::Commit(f.row))
+                    .is_err()
             {
                 out.unreadable.push(f.row);
                 continue;
@@ -3433,7 +3484,10 @@ impl RoomGroupInner {
             {
                 let (row, prev, bytes) = (h.row, h.prev, h.bytes.clone());
                 used.insert(row);
-                if self.process_and_merge_commit(&bytes).is_err() {
+                if self
+                    .process_and_merge_commit(&bytes, DoorAt::Commit(row))
+                    .is_err()
+                {
                     break;
                 }
                 out.trees.push(self.line_tree(row, prev));
@@ -3654,6 +3708,7 @@ impl RoomGroupInner {
 /// (CC 5.1, R11): the path's new leaf is what is checked then, and the old
 /// leaf's signature is not. A Commit with no path leaves the committer's leaf as
 /// it is, and that leaf must be in force.
+#[allow(clippy::too_many_arguments)] // one staged Commit and where it is read
 fn door_check_staged(
     door: &dyn LeafDoorPort,
     group: &DoorGroupOwned,
@@ -3662,6 +3717,7 @@ fn door_check_staged(
     sender_credential: &openmls::prelude::Credential,
     sender_key: Option<&[u8]>,
     staged: &StagedCommit,
+    at: DoorAt,
 ) -> Result<(), RoomGroupError> {
     let committer = names.of(sender_credential);
     for add in staged.add_proposals() {
@@ -3672,6 +3728,7 @@ fn door_check_staged(
             leaf.credential(),
             leaf.signature_key().as_slice(),
             None,
+            at,
         )?;
     }
     for update in staged.update_proposals() {
@@ -3689,6 +3746,7 @@ fn door_check_staged(
             leaf.credential(),
             leaf.signature_key().as_slice(),
             owner,
+            at,
         )?;
     }
     match staged.update_path_leaf_node() {
@@ -3698,6 +3756,7 @@ fn door_check_staged(
             leaf.credential(),
             leaf.signature_key().as_slice(),
             Some(&committer),
+            at,
         )?,
         None => check_door_leaf(
             door,
@@ -3705,6 +3764,7 @@ fn door_check_staged(
             sender_credential,
             sender_key.unwrap_or_default(),
             Some(&committer),
+            at,
         )?,
     };
     Ok(())

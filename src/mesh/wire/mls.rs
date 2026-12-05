@@ -75,7 +75,7 @@ use crate::rooms::mls::group::{
 };
 use crate::rooms::mls::ids::GroupRef;
 use crate::rooms::mls::leaf::{
-    check_leaf, presentation_of, DoorGroup, LeafDoorPort, LeafPresentation,
+    check_leaf, presentation_of, DoorAt, DoorGroup, LeafDoorPort, LeafPresentation,
 };
 use crate::rooms::mls::rows::{MlsRowError, MlsRowSigner, MlsRows, PortStanding};
 use crate::rooms::mls::state::RoomState;
@@ -213,6 +213,10 @@ pub const MLS_COMMIT_WAITS_LEAF: &str = "mls_commit_waits_leaf";
 /// refused now, and re-run on each read round until a vouch arrives. Counted
 /// once.
 pub const MLS_COMMIT_WANTS_VOUCH: &str = "mls_commit_wants_vouch";
+/// A Commit with a vouch's end (its withdrawal) in its causal past whose tree
+/// still carries that vouch's leaf: it does not stand (CC M11″). Not a
+/// refusal: the row stays admitted and is not applied.
+pub const MLS_COMMIT_CARRIES_ENDED_LEAF: &str = "mls_commit_carries_ended_leaf";
 /// A Commit row that concluded nothing this round (the sealed store's fault,
 /// a full fork table): fed again on the next read round. Counted once.
 pub const MLS_COMMIT_APPLY_DEFERRED: &str = "mls_commit_apply_deferred";
@@ -1530,6 +1534,7 @@ impl MlsWire {
             presentation.as_ref(),
             kp.leaf_node().signature_key().as_slice(),
             Some(member),
+            DoorAt::Now,
         ) {
             Ok(_) => {}
             Err(RoomGroupError::LeafWaiting) => return AtUse::Wait(MLS_KEY_PACKAGE_VOUCH_WAITING),
@@ -1728,8 +1733,8 @@ impl MlsWire {
         tracing::debug!(token = o.token(), "a Commit row did not apply");
         self.bump(match o {
             Outcome::Refused { again: true, .. } => MLS_COMMIT_WANTS_VOUCH,
-            Outcome::Refused { .. } | Outcome::NotApplied(_) => MLS_COMMIT_APPLY_FAILED,
-            Outcome::Waits(t) | Outcome::Nothing(t) => t,
+            Outcome::Refused { .. } => MLS_COMMIT_APPLY_FAILED,
+            Outcome::NotApplied(t) | Outcome::Waits(t) | Outcome::Nothing(t) => t,
         });
     }
 
@@ -3060,6 +3065,7 @@ fn outcome_of(e: &RoomGroupError, welcome: bool) -> Outcome {
         RoomGroupError::LeafWaiting if welcome => Outcome::Waits(MLS_WELCOME_WAITS_LEAF),
         RoomGroupError::LeafWaiting => Outcome::Waits(MLS_COMMIT_WAITS_LEAF),
         RoomGroupError::WelcomeRejected(_) => Outcome::Nothing(MLS_WELCOME_UNOPENED),
+        RoomGroupError::CarriesEndedLeaf => Outcome::NotApplied(MLS_COMMIT_CARRIES_ENDED_LEAF),
         RoomGroupError::Store(_) | RoomGroupError::ForkTableFull => {
             Outcome::Nothing(MLS_COMMIT_APPLY_DEFERRED)
         }
