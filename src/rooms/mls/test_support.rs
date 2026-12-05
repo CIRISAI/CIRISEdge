@@ -126,6 +126,10 @@ impl TestDoor {
             .unwrap()
             .insert(presentation.as_bytes().to_vec(), spec);
     }
+    /// Whether `presentation` was registered (a row's vouch, or a test's).
+    pub fn registered(&self, presentation: &[u8]) -> bool {
+        self.specs.lock().unwrap().contains_key(presentation)
+    }
     pub fn withdraw(&self, presentation: &LeafPresentation) {
         self.withdrawn
             .lock()

@@ -28,6 +28,9 @@ use crate::store_port::{RefusalName, StatementId, WaitKind};
 
 const NODE: [u8; 32] = [9; 32];
 
+/// The sealed key of a group's ledger slot (`LEDGER_SLOT`, `u64::MAX - 1`).
+const LEDGER_KEY: [u8; 8] = (u64::MAX - 1).to_be_bytes();
+
 #[derive(Clone, Debug)]
 enum Facts {
     Vouch {
@@ -55,6 +58,9 @@ pub(crate) struct Ledger {
     wait_commits: usize,
     /// Store reads the runtime made (Welcomes, Commits, KeyPackages).
     pub(crate) reads: u64,
+    /// The statement bytes of every vouch row put, and its row: a node's door
+    /// reads a vouch only where its own store holds that row.
+    vouch_statements: HashMap<Vec<u8>, [u8; 32]>,
 }
 
 /// The store one node sees: the shared ledger, less the rows hidden from it.
@@ -67,6 +73,9 @@ pub(crate) struct Store {
     ledger: Arc<Mutex<Ledger>>,
     door: Arc<TestDoor>,
     hidden: Mutex<HashSet<[u8; 32]>>,
+    /// Vouch rows this node puts from now on are hidden from its own view
+    /// (its door reads them as absent).
+    hide_own_vouches: std::sync::atomic::AtomicBool,
     /// When set, the rows this node's own store holds: its readings see only
     /// those (rows reach it by replication), not the whole ledger.
     holds: Option<Holds>,
@@ -112,10 +121,23 @@ impl Store {
             .collect()
     }
 
-    fn spent(&self, kp: &RowId) -> bool {
-        self.rows()
-            .iter()
-            .any(|(_, f)| matches!(f, Facts::Commit(c, _) if c.spends.contains(kp)))
+    /// As persist reads it (`mls_key_package_spent`): spent where a Commit
+    /// that stands over `trees` spends it; a spend whose standing waits makes
+    /// the read wait. With no trees stated nothing stands, so nothing is
+    /// spent.
+    fn spent(&self, kp: &RowId, trees: MlsTrees<'_>) -> MlsRead<bool> {
+        for (r, f) in self.rows() {
+            if let Facts::Commit(c, _) = f {
+                if c.spends.contains(kp) {
+                    match self.stands(&RowId(r), trees, 0) {
+                        MlsRead::Answer(true) => return MlsRead::Answer(true),
+                        MlsRead::Answer(false) => {}
+                        MlsRead::Waits(w) => return MlsRead::Waits(w),
+                    }
+                }
+            }
+        }
+        MlsRead::Answer(false)
     }
 
     fn commit(&self, row: &RowId) -> Option<CommitRow> {
@@ -230,6 +252,13 @@ impl StorePort for Store {
             s.until = *until;
             self.door
                 .register(&LeafPresentation::new(statement.to_vec()), s);
+            l.vouch_statements.insert(statement.to_vec(), row);
+            if self
+                .hide_own_vouches
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                self.hidden.lock().unwrap().insert(row);
+            }
         }
         if l.held.insert(row, f).is_some() {
             return Ok(PutOutcome::AlreadyHeld);
@@ -348,18 +377,27 @@ impl StorePort for Store {
         &self,
         room: &str,
         member: &str,
-        _trees: MlsTrees<'_>,
+        trees: MlsTrees<'_>,
     ) -> Result<MlsRead<Vec<KeyPackageRow>>, PortError> {
         self.ledger.lock().unwrap().reads += 1;
         let mut out = Vec::new();
         for (r, f) in self.rows() {
             if let Facts::Kp(mut k, kroom) = f {
-                if kroom == room && k.member == member && !self.spent(&RowId(r)) {
-                    k.row = RowId(r);
-                    out.push(k);
+                if kroom == room && k.member == member {
+                    match self.spent(&RowId(r), trees) {
+                        MlsRead::Answer(true) => {}
+                        MlsRead::Answer(false) => {
+                            k.row = RowId(r);
+                            out.push(k);
+                        }
+                        // As persist: one waiting spend makes the list wait.
+                        MlsRead::Waits(w) => return Ok(MlsRead::Waits(w)),
+                    }
                 }
             }
         }
+        // As persist lists them (`rows_about_in_family`): by row id.
+        out.sort_by_key(|k| k.row.0);
         Ok(MlsRead::Answer(out))
     }
 
@@ -411,6 +449,58 @@ impl StorePort for Store {
             })
             .collect();
         Ok(MlsPage { items, next: None })
+    }
+}
+
+/// One node's reading of presented vouches: the world's door, less every vouch
+/// row this node's store does not hold (a vouch not held is absent, as at a
+/// node whose store has not received it; the door re-runs when it arrives).
+pub(crate) struct NodeDoor {
+    pub(crate) door: Arc<TestDoor>,
+    pub(crate) store: Arc<Store>,
+}
+
+impl Store {
+    /// Whether this node's own view lacks the vouch whose statement is
+    /// `statement`: a vouch row put somewhere that this node does not hold
+    /// (yet), or a presentation of no vouch at all (neither a row's nor one a
+    /// test registered with the door).
+    fn lacks_vouch(&self, statement: &[u8]) -> bool {
+        let row = self
+            .ledger
+            .lock()
+            .unwrap()
+            .vouch_statements
+            .get(statement)
+            .copied();
+        match row {
+            Some(r) => !self.rows().iter().any(|(h, _)| *h == r),
+            None => !self.door.registered(statement),
+        }
+    }
+}
+
+impl LeafDoorPort for NodeDoor {
+    fn verified(
+        &self,
+        presentation: &[u8],
+    ) -> Result<(ciris_verify_core::edition2::VerifiedRow, bool), crate::rooms::mls::leaf::DoorRead>
+    {
+        if self.store.lacks_vouch(presentation) {
+            return Err(crate::rooms::mls::leaf::DoorRead::Refused(
+                ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal::Absent,
+            ));
+        }
+        self.door.verified(presentation)
+    }
+    fn now_ms(&self) -> u64 {
+        self.door.now_ms()
+    }
+    fn count(&self, token: &'static str) {
+        self.door.count(token);
+    }
+    fn counted(&self, token: &str) -> usize {
+        LeafDoorPort::counted(self.door.as_ref(), token)
     }
 }
 
@@ -468,6 +558,7 @@ impl World {
             ledger: Arc::clone(&self.ledger),
             door: Arc::clone(&self.door),
             hidden: Mutex::default(),
+            hide_own_vouches: std::sync::atomic::AtomicBool::new(false),
             holds: None,
         })
     }
@@ -480,6 +571,7 @@ impl World {
             ledger: Arc::clone(&self.ledger),
             door: Arc::clone(&self.door),
             hidden: Mutex::default(),
+            hide_own_vouches: std::sync::atomic::AtomicBool::new(false),
             holds: Some(holds),
         })
     }
@@ -505,7 +597,10 @@ impl World {
         MlsWire::open(
             Arc::clone(store) as Arc<dyn StorePort>,
             Arc::clone(kv) as Arc<dyn RoomStateStore>,
-            MlsWireConfig::new(Arc::clone(&self.door) as Arc<dyn LeafDoorPort>),
+            MlsWireConfig::new(Arc::new(NodeDoor {
+                door: Arc::clone(&self.door),
+                store: Arc::clone(store),
+            }) as Arc<dyn LeafDoorPort>),
             Arc::new(|_| {}),
         )
         .await
@@ -869,11 +964,19 @@ async fn wire_a_key_package_failing_either_check_is_never_committed_or_cited() {
     // another member.
     let bad_sig = publish(&w, "bob", vec![0, 1, 2, 3], kem.clone()).await;
     let bad_vouch = publish(&w, "bob", foreign_package(&w, "mallory"), kem.clone()).await;
-    let good = b.wire.accept_invitation(&room(), NOW).await.unwrap().row;
     a.wire
         .note_roster(&room(), roster("alice", &["bob"], &[]), 0)
         .await
         .unwrap();
+    // Both are tried (the store's order decides which first) and both fail.
+    let before = w.commits().len();
+    a.tick(0).await;
+    assert_eq!(w.commits().len(), before, "no package passed: no Add");
+    assert_eq!(a.wire.counted(MLS_KEY_PACKAGE_SIGNATURE_INVALID), 1);
+    assert_eq!(a.wire.counted(MLS_KEY_PACKAGE_VOUCH_ABSENT), 1);
+    assert_eq!(a.wire.counted(MLS_KEY_PACKAGE_FAILED_AT_USE), 2);
+    assert_eq!(a.wire.counted(MLS_KEY_PACKAGE_NEXT_TRIED), 1);
+    let good = b.wire.accept_invitation(&room(), NOW).await.unwrap().row;
     a.tick(0).await;
     let add = w.commits().pop().unwrap();
     assert_eq!(
@@ -882,10 +985,11 @@ async fn wire_a_key_package_failing_either_check_is_never_committed_or_cited() {
         "only the package that passed is cited"
     );
     assert!(!add.spends.contains(&bad_sig) && !add.spends.contains(&bad_vouch));
-    assert_eq!(a.wire.counted(MLS_KEY_PACKAGE_SIGNATURE_INVALID), 1);
-    assert_eq!(a.wire.counted(MLS_KEY_PACKAGE_VOUCH_ABSENT), 1);
-    assert_eq!(a.wire.counted(MLS_KEY_PACKAGE_FAILED_AT_USE), 2);
-    assert_eq!(a.wire.counted(MLS_KEY_PACKAGE_NEXT_TRIED), 2);
+    assert_eq!(
+        a.wire.counted(MLS_KEY_PACKAGE_FAILED_AT_USE),
+        2,
+        "not tried again"
+    );
     b.tick(0).await;
     assert_eq!(b.epoch().await, Some(a.epoch().await.unwrap()));
 }
@@ -1101,50 +1205,28 @@ async fn wire_a_vouch_is_renewed_at_half_term_by_an_update() {
 #[tokio::test]
 async fn wire_a_spent_room_key_package_is_replenished() {
     let w = world();
-    let (a, _o) = seated(&w, &[]).await;
-    a.tick(0).await;
+    let (a, mut o) = seated(&w, &["bob"]).await;
+    let b = o.pop().unwrap();
+    b.tick(0).await;
     let held = |w: &World| {
         w.ledger
             .lock()
             .unwrap()
             .held
             .values()
-            .filter(|f| matches!(f, Facts::Kp(k, _) if k.member == "alice"))
+            .filter(|f| matches!(f, Facts::Kp(k, _) if k.member == "bob"))
             .count()
     };
-    assert_eq!(held(&w), MLS_KP_POOL_TARGET + 1, "four and a last resort");
-    assert_eq!(a.wire.counted(MLS_KEY_PACKAGE_REPLENISHED), 0);
-    // Another member spends one of alice's packages.
-    let s = w.store();
-    let spent = s
-        .mls_unspent_key_packages(&room(), "alice", MlsTrees::Unstated)
-        .await
-        .unwrap();
-    let MlsRead::Answer(list) = spent else {
-        panic!()
-    };
-    let one = list
-        .iter()
-        .find(|k| !key_package_from_bytes(&k.message).unwrap().last_resort())
-        .unwrap()
-        .row;
-    let d = s.draft(Facts::Commit(
-        CommitRow {
-            row: RowId([0; 32]),
-            committer: "x".into(),
-            message: vec![],
-            group: Some([7; 32]),
-            head: None,
-            prev: None,
-            further_prev: vec![],
-            spends: vec![one],
-        },
-        room(),
-    ));
-    s.put(Arc::from(d.payload.clone()), None).await.unwrap();
-    a.tick(0).await;
-    assert_eq!(a.wire.counted(MLS_KEY_PACKAGE_REPLENISHED), 1);
-    assert_eq!(held(&w), MLS_KP_POOL_TARGET + 2);
+    let r0 = b.wire.counted(MLS_KEY_PACKAGE_REPLENISHED);
+    let h0 = held(&w);
+    // Alice re-adds bob's leaf from one of his packages: he rejoins from its
+    // Welcome, and his next read round replaces the package he used.
+    a.wire.readd(&room(), "bob").await.unwrap();
+    a.tick(4_000).await;
+    b.tick(4_000).await;
+    b.tick(4_000).await;
+    assert_eq!(b.wire.counted(MLS_KEY_PACKAGE_REPLENISHED), r0 + 1);
+    assert_eq!(held(&w), h0 + 1, "the spent one is replaced");
 }
 
 // ---- Commits read from the store ------------------------------------------
@@ -1399,41 +1481,947 @@ async fn wire_a_standing_member_readds_a_stranded_members_leaf_on_request() {
     assert!(b.wire.readd(&room(), "bob").await.is_err());
 }
 
-/// Would catch: a held group this node still follows (not stranded, never
-/// asked to rejoin) given up for a second Welcome: a re-add it did not ask
-/// for, whose Commit has not reached it, must not replace the group it holds.
+/// A Welcome row by hand: `from` seals `welcome` (MLS bytes) to `joiner`'s
+/// device key, citing `commit`.
+async fn welcome_by_hand(from: &Node, joiner: &Node, commit: RowId, welcome: &[u8]) -> RowId {
+    let gid = GroupRef::Chat { room: room() }.group_id().unwrap();
+    let message = wrap_welcome(
+        &joiner.secret.public_key(),
+        &gid,
+        &joiner.name,
+        &commit.0,
+        welcome,
+    )
+    .unwrap();
+    let d = from.store.draft(Facts::Welcome(WelcomeRow {
+        row: RowId([0; 32]),
+        committer: from.name.clone(),
+        joiner: joiner.name.clone(),
+        commit,
+        message,
+    }));
+    let st: Arc<[u8]> = Arc::from(d.payload.clone());
+    from.store.put(Arc::clone(&st), None).await.unwrap();
+    from.store.id_of(&st).await.unwrap().unwrap().1
+}
+
+/// `member`'s last-resort KeyPackage (its material is kept after use), as
+/// the store lists it.
+async fn unspent_package(n: &Node, member: &str) -> KeyPackage {
+    let MlsRead::Answer(list) = n
+        .store
+        .mls_unspent_key_packages(&room(), member, MlsTrees::Unstated)
+        .await
+        .unwrap()
+    else {
+        panic!("the double answers");
+    };
+    list.iter()
+        .map(|k| key_package_from_bytes(&k.message).unwrap())
+        .find(KeyPackage::last_resort)
+        .expect("a last-resort package")
+}
+
+/// Would catch (F5): a re-add the member never asked for ejecting it. Bob
+/// holds both the Commit that replaces his leaf and its Welcome; he stays in
+/// the room at alice's epoch, under her key, and is not told `Left`.
 #[tokio::test]
-async fn wire_a_held_group_not_stranded_refuses_a_second_welcome() {
+async fn wire_a_readd_of_a_member_that_never_asked_keeps_it_in_the_room() {
     let w = world();
     let (a, mut o) = seated(&w, &["bob"]).await;
     let b = o.pop().unwrap();
-    let before: HashSet<[u8; 32]> = w.commits().iter().map(|c| c.row.0).collect();
-    let welcomes_before = w.welcomes().len();
-    let eb = b.epoch().await.unwrap();
-    let (_, seed_before) = b.chat().await.unwrap().stream_key_seed().await.unwrap();
-    // alice re-adds bob, who never asked; bob does not hold that Commit.
     a.wire.readd(&room(), "bob").await.unwrap();
     a.tick(4_000).await;
-    let fresh: Vec<[u8; 32]> = w
-        .commits()
-        .iter()
-        .map(|c| c.row.0)
-        .filter(|r| !before.contains(r))
-        .collect();
-    assert_eq!(fresh.len(), 1, "alice made the re-add Commit");
-    assert_eq!(w.welcomes().len(), welcomes_before + 1, "and its Welcome");
-    b.store.hidden.lock().unwrap().extend(fresh);
+    let ea = a.epoch().await.unwrap();
     let out = b.tick(4_000).await;
+    assert!(
+        !out.iter().any(|o| matches!(o, MlsOut::Left { .. })),
+        "{out:?}"
+    );
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, MlsOut::Joined { epoch, .. } if *epoch == ea)),
+        "{out:?}"
+    );
+    assert_eq!(b.wire.counted(MLS_GROUP_LEFT), 0);
+    let gb = b.chat().await.unwrap();
+    assert!(gb.is_active().await, "bob is a member");
+    let (e1, s1) = gb.stream_key_seed().await.unwrap();
+    let (e2, s2) = a.chat().await.unwrap().stream_key_seed().await.unwrap();
+    assert_eq!(
+        (e1, s1.as_bytes()),
+        (e2, s2.as_bytes()),
+        "one group, one key"
+    );
+}
+
+/// Would catch: a held group this node follows (not stranded, on no line
+/// that moved on without it, still a member) given up for a second Welcome.
+/// Alice, a member, founds a second group under the room's group id, adds
+/// bob's last-resort package and seals the Welcome to bob, citing her real
+/// head; she also commits in the room's group. Bob keeps his group, is not
+/// told `Joined`, and applies her Commit.
+#[tokio::test]
+async fn wire_a_held_group_followed_refuses_a_second_welcome() {
+    let w = world();
+    let (a, mut o) = seated(&w, &["bob"]).await;
+    let b = o.pop().unwrap();
+    let signer = mint_leaf_signer().unwrap();
+    let p = crate::rooms::mls::test_support::pres("alice", &signer.to_public_vec());
+    let second = RoomGroup::create(
+        RoomState::new(Arc::new(MemoryRoomStateStore::new()) as Arc<dyn RoomStateStore>),
+        &GroupRef::Chat { room: room() },
+        Arc::clone(&w.door) as Arc<dyn LeafDoorPort>,
+        &p,
+        signer,
+        4,
+    )
+    .await
+    .unwrap();
+    let rc2 = second
+        .add_member("bob", unspent_package(&a, "bob").await)
+        .await
+        .unwrap();
+    let cited = RowId(a.chat().await.unwrap().head_row().await.unwrap());
+    welcome_by_hand(&a, &b, cited, rc2.welcome().unwrap()).await;
+    let rc = a.chat().await.unwrap().rotate().await.unwrap();
+    let row = place_by_hand(&a, &rc).await;
+    let mut out = b.tick(0).await;
+    out.extend(b.tick(0).await);
     assert!(
         !out.iter().any(|o| matches!(o, MlsOut::Joined { .. })),
         "{out:?}"
     );
     assert_eq!(b.wire.counted(MLS_STRANDED_GROUP_REPLACED), 0);
     let gb = b.chat().await.unwrap();
+    assert!(gb.is_active().await);
+    assert_eq!(gb.head_row().await, Some(row.0), "bob followed the Commit");
+    let (e1, s1) = gb.stream_key_seed().await.unwrap();
+    let (e2, s2) = a.chat().await.unwrap().stream_key_seed().await.unwrap();
+    assert_eq!(
+        (e1, s1.as_bytes()),
+        (e2, s2.as_bytes()),
+        "one group, one key"
+    );
+}
+
+/// Would catch (F5): a removed member that never reads the Welcome re-adding
+/// it. Bob is removed and told `Left`; the roster seats him again, alice adds
+/// him, and he joins from the new Welcome.
+#[tokio::test]
+async fn wire_a_removed_member_joins_again_from_its_new_welcome() {
+    let w = world();
+    let (a, mut o) = seated(&w, &["bob"]).await;
+    let b = o.pop().unwrap();
+    a.wire
+        .note_roster(&room(), roster("alice", &[], &["bob"]), 0)
+        .await
+        .unwrap();
+    a.tick(2_000).await;
+    let out = b.tick(2_000).await;
+    assert!(
+        out.iter().any(|o| matches!(o, MlsOut::Left { .. })),
+        "{out:?}"
+    );
+    a.wire
+        .note_roster(&room(), roster("alice", &["bob"], &[]), 0)
+        .await
+        .unwrap();
+    a.tick(2_000).await;
+    let ea = a.epoch().await.unwrap();
+    let out = b.tick(2_000).await;
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, MlsOut::Joined { epoch, .. } if *epoch == ea)),
+        "{out:?}"
+    );
+    assert!(b.chat().await.unwrap().is_active().await);
+}
+
+/// The world of `wire_a_standing_member_readds_a_stranded_members_leaf_on_request`
+/// with bob, a joiner, as the stranded member, after enough epochs that his
+/// own first Welcome cites a Commit his ledger no longer retains.
+async fn bob_stranded(w: &World) -> (Node, Node) {
+    let (a, mut o) = seated(w, &["bob", "dave"]).await;
+    let d = o.pop().unwrap();
+    let b = o.pop().unwrap();
+    for _ in 0..DEFAULT_RETAINED_EPOCHS {
+        let rc = a.chat().await.unwrap().rotate().await.unwrap();
+        place_by_hand(&a, &rc).await;
+        b.tick(0).await;
+        d.tick(0).await;
+    }
+    let ra = a.chat().await.unwrap().rotate().await.unwrap();
+    let rb = b.chat().await.unwrap().rotate().await.unwrap();
+    place_by_hand(&a, &ra).await;
+    place_by_hand(&b, &rb).await;
+    a.tick(0).await;
+    b.tick(0).await;
+    let fork_epoch = b.epoch().await.unwrap() - 1;
+    let slot = GroupRef::Chat { room: room() }.slot().unwrap();
+    RoomState::new(Arc::clone(&b.kv) as Arc<dyn RoomStateStore>)
+        .group_state_delete(&slot, fork_epoch)
+        .await
+        .unwrap();
+    a.wire
+        .note_roster(&room(), roster("alice", &[], &["dave"]), 0)
+        .await
+        .unwrap();
+    a.tick(2_000).await;
+    let out = b.tick(2_000).await;
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, MlsOut::RejoinRequested { .. })),
+        "{out:?}"
+    );
+    (a, b)
+}
+
+/// Would catch (F2): a Welcome that does not join destroying the group held.
+/// After a restart, bob (stranded, asked to rejoin) reads his own first
+/// Welcome again: it cites a Commit his ledger no longer retains and its
+/// material was spent at his join. It joins nothing, and his group, its
+/// sealed state and its epoch stay as they were; a real re-add then replaces
+/// it.
+#[tokio::test]
+async fn wire_a_stranded_members_own_old_welcome_after_a_restart_leaves_its_group() {
+    let w = world();
+    let (a, mut b) = bob_stranded(&w).await;
+    let eb = b.epoch().await.unwrap();
+    w.restart(&mut b, MlsVoice::Public).await;
+    b.tick(4_000).await;
+    b.tick(4_000).await;
+    assert_eq!(b.wire.counted(MLS_STRANDED_GROUP_REPLACED), 0);
+    assert_eq!(b.epoch().await, Some(eb), "the group bob holds is kept");
+    // A restart reads it back from the sealed state.
+    w.restart(&mut b, MlsVoice::Public).await;
+    assert_eq!(b.epoch().await, Some(eb), "and so is its sealed state");
+    // The re-add bob asked for still replaces it.
+    a.wire.readd(&room(), "bob").await.unwrap();
+    a.tick(6_000).await;
+    let ea = a.epoch().await.unwrap();
+    let out = b.tick(6_000).await;
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, MlsOut::Joined { epoch, .. } if *epoch == ea)),
+        "{out:?}"
+    );
+}
+
+/// Would catch (F2): a Welcome sealed to a member's device key by a party
+/// whose leaf has no vouch in the room replacing the group the member holds.
+/// Mallory founds her own group under the room's group id, adds one of bob's
+/// published KeyPackages, places that Commit's row and seals the Welcome to
+/// bob citing it; bob (stranded) refuses it and keeps his group.
+#[tokio::test]
+async fn wire_a_welcome_sealed_by_a_non_member_changes_nothing() {
+    let w = world();
+    let (_a, b) = bob_stranded(&w).await;
+    let eb = b.epoch().await.unwrap();
+    let mallory = w.node("mallory", MlsVoice::Public).await;
+    // Her own door reads her leaf as vouched; no node of the room holds a
+    // vouch row for it.
+    let signer = mint_leaf_signer().unwrap();
+    let p = crate::rooms::mls::test_support::pres("mallory", &signer.to_public_vec());
+    let mstore = RoomState::new(Arc::new(MemoryRoomStateStore::new()) as Arc<dyn RoomStateStore>);
+    let mg = RoomGroup::create(
+        mstore,
+        &GroupRef::Chat { room: room() },
+        Arc::clone(&w.door) as Arc<dyn LeafDoorPort>,
+        &p,
+        signer,
+        4,
+    )
+    .await
+    .unwrap();
+    let kp = unspent_package(&b, "bob").await;
+    let rc = mg.add_member("bob", kp).await.unwrap();
+    let cited = commit_by_hand(&mallory, rc.commit(), None, vec![]).await;
+    welcome_by_hand(&mallory, &b, cited, rc.welcome().unwrap()).await;
+    let out = b.tick(4_000).await;
+    assert!(
+        !out.iter().any(|o| matches!(o, MlsOut::Joined { .. })),
+        "{out:?}"
+    );
+    assert_eq!(b.wire.counted(MLS_STRANDED_GROUP_REPLACED), 0);
+    assert_eq!(b.wire.counted(MLS_WELCOME_REFUSED), 1);
+    assert_eq!(b.epoch().await, Some(eb), "bob's group is kept");
+}
+
+/// A founder's Add of `b` (from the package `b` placed when it accepted),
+/// made by hand and placed by nobody: its Commit and Welcome bytes.
+async fn add_by_hand(a: &Node, b: &Node) -> RoomCommit {
+    let MlsRead::Answer(list) = b
+        .store
+        .mls_unspent_key_packages(&room(), &b.name, MlsTrees::Unstated)
+        .await
+        .unwrap()
+    else {
+        panic!("the double answers");
+    };
+    let kp = key_package_from_bytes(&list.first().expect("a package").message).unwrap();
+    a.chat()
+        .await
+        .unwrap()
+        .add_member(&b.name, kp)
+        .await
+        .unwrap()
+}
+
+/// Would catch (R5): a Welcome row not signed by the committer of the Commit
+/// it cites being opened. Alice's real Add of bob is placed under her name;
+/// mallory places its Welcome citing it. Bob joins nothing and the refusal is
+/// counted under its own name, for good.
+#[tokio::test]
+async fn wire_a_welcome_not_by_the_cited_committer_is_refused() {
+    let w = world();
+    let a = w.node("alice", MlsVoice::Public).await;
+    a.wire.start_chat_group(&room(), NOW).await.unwrap();
+    let b = w.node("bob", MlsVoice::Public).await;
+    b.wire.accept_invitation(&room(), NOW).await.unwrap();
+    let mallory = w.node("mallory", MlsVoice::Public).await;
+    let rc = add_by_hand(&a, &b).await;
+    let cited = commit_by_hand(&a, rc.commit(), None, vec![]).await;
+    welcome_by_hand(&mallory, &b, cited, rc.welcome().unwrap()).await;
+    for _ in 0..2 {
+        let out = b.tick(0).await;
+        assert!(
+            !out.iter().any(|o| matches!(o, MlsOut::Joined { .. })),
+            "{out:?}"
+        );
+    }
+    assert!(b.chat().await.is_none(), "bob holds no group");
+    assert_eq!(b.wire.counted(MLS_WELCOME_NOT_BY_COMMITTER), 1);
+    assert_eq!(b.wire.counted(MLS_WELCOME_REFUSED), 1);
+}
+
+/// Would catch (R5): a GroupInfo signed by a leaf another member vouched
+/// being taken from a row whose committer is someone else. Mallory relays
+/// alice's real Add of bob as her own: she places its Commit row and its
+/// Welcome row. The rows agree on their committer, but the leaf that signed
+/// the GroupInfo is alice's, so bob's door refuses it under Verify's token.
+#[tokio::test]
+async fn wire_a_welcome_whose_group_info_leaf_another_member_vouched_is_refused() {
+    let w = world();
+    let a = w.node("alice", MlsVoice::Public).await;
+    a.wire.start_chat_group(&room(), NOW).await.unwrap();
+    let b = w.node("bob", MlsVoice::Public).await;
+    b.wire.accept_invitation(&room(), NOW).await.unwrap();
+    let mallory = w.node("mallory", MlsVoice::Public).await;
+    let rc = add_by_hand(&a, &b).await;
+    let cited = commit_by_hand(&mallory, rc.commit(), None, vec![]).await;
+    welcome_by_hand(&mallory, &b, cited, rc.welcome().unwrap()).await;
+    let token = ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal::NotByMember.token();
+    let before = TestDoor::counted(&w.door, token);
+    for _ in 0..2 {
+        let out = b.tick(0).await;
+        assert!(
+            !out.iter().any(|o| matches!(o, MlsOut::Joined { .. })),
+            "{out:?}"
+        );
+    }
+    assert!(b.chat().await.is_none(), "bob holds no group");
+    assert_eq!(TestDoor::counted(&w.door, token), before + 1);
+    assert_eq!(b.wire.counted(MLS_WELCOME_REFUSED), 1);
+    assert_eq!(b.wire.counted(MLS_WELCOME_NOT_BY_COMMITTER), 0);
+}
+
+/// Would catch (R5): a Welcome opened before the Commit it cites is listed.
+/// Bob does not hold alice's Add row yet: her Welcome waits, counted once, and
+/// joins nothing; when the row arrives, it joins.
+#[tokio::test]
+async fn wire_a_welcome_waits_for_the_commit_it_cites() {
+    let w = world();
+    let a = w.node("alice", MlsVoice::Public).await;
+    a.wire.start_chat_group(&room(), NOW).await.unwrap();
+    let b = w.node("bob", MlsVoice::Public).await;
+    b.wire.accept_invitation(&room(), NOW).await.unwrap();
+    let rc = add_by_hand(&a, &b).await;
+    let cited = commit_by_hand(&a, rc.commit(), None, vec![]).await;
+    b.store.hidden.lock().unwrap().insert(cited.0);
+    welcome_by_hand(&a, &b, cited, rc.welcome().unwrap()).await;
+    for _ in 0..3 {
+        let out = b.tick(0).await;
+        assert!(
+            !out.iter().any(|o| matches!(o, MlsOut::Joined { .. })),
+            "{out:?}"
+        );
+    }
+    assert!(b.chat().await.is_none(), "bob holds no group");
+    assert_eq!(b.wire.counted(MLS_WELCOME_WAITS_COMMIT), 1);
+    assert_eq!(b.wire.counted(MLS_WELCOME_REFUSED), 0);
+    b.store.hidden.lock().unwrap().remove(&cited.0);
+    let out = b.tick(0).await;
+    assert!(
+        out.iter().any(|o| matches!(o, MlsOut::Joined { .. })),
+        "{out:?}"
+    );
+}
+
+/// A Commit row by hand: `message` as `n` signs it, extending `prev` and
+/// naming `further_prev` as decided against.
+async fn commit_by_hand(
+    n: &Node,
+    message: &[u8],
+    prev: Option<RowId>,
+    further_prev: Vec<RowId>,
+) -> RowId {
+    let gid = GroupRef::Chat { room: room() }.group_id().unwrap();
+    let d = n.store.draft(Facts::Commit(
+        CommitRow {
+            row: RowId([0; 32]),
+            committer: n.name.clone(),
+            message: message.to_vec(),
+            group: Some(gid),
+            head: Some(head()),
+            prev,
+            further_prev,
+            spends: vec![],
+        },
+        room(),
+    ));
+    let st: Arc<[u8]> = Arc::from(d.payload.clone());
+    n.store.put(Arc::clone(&st), None).await.unwrap();
+    n.store.id_of(&st).await.unwrap().unwrap().1
+}
+
+/// Would catch (F3): a row nothing checked recorded as a fork (and named in
+/// every later Commit's `further_prev`), or a made-up deciding row doing more
+/// than tell the host once. Carol, seated, places a Commit under the room's
+/// group id that no line of the group processes (her own group's), extending
+/// a row bob applied, and a second row extending it that names bob's head as
+/// decided against. Bob records no fork, keeps his group as it was, is told
+/// `RejoinRequested` exactly once and nothing else, and his next Commit names
+/// nothing in `further_prev`.
+#[tokio::test]
+async fn wire_rows_naming_a_made_up_fork_leave_a_member_following_its_group() {
+    let w = world();
+    let (_a, mut o) = seated(&w, &["bob", "carol"]).await;
+    let c = o.pop().unwrap();
+    let b = o.pop().unwrap();
+    let gb = b.chat().await.unwrap();
+    let applied: Vec<GRowId> = gb.stated_trees().await.into_keys().collect();
+    let head_b = gb.head_row().await.expect("bob's head");
+    let behind = applied
+        .into_iter()
+        .find(|r| *r != head_b)
+        .expect("a row bob applied behind his head");
+    let signer = mint_leaf_signer().unwrap();
+    let p = crate::rooms::mls::test_support::pres("carol", &signer.to_public_vec());
+    let own = RoomGroup::create(
+        RoomState::new(Arc::new(MemoryRoomStateStore::new()) as Arc<dyn RoomStateStore>),
+        &GroupRef::Chat { room: room() },
+        Arc::clone(&w.door) as Arc<dyn LeafDoorPort>,
+        &p,
+        signer,
+        4,
+    )
+    .await
+    .unwrap();
+    let made_up = own.rotate().await.unwrap();
+    let g = commit_by_hand(&c, made_up.commit(), Some(RowId(behind)), vec![]).await;
+    commit_by_hand(&c, made_up.commit(), Some(g), vec![RowId(head_b)]).await;
+    let eb = gb.epoch().await;
+    let mut out = b.tick(2_000).await;
+    out.extend(b.tick(2_000).await);
+    out.extend(b.tick(4_000).await);
+    let g = GroupRef::Chat { room: room() };
+    assert_eq!(
+        out,
+        vec![MlsOut::RejoinRequested { group: g }],
+        "told once, nothing else"
+    );
+    assert_eq!(b.wire.counted(MLS_REJOIN_REQUESTED), 1);
+    assert_eq!(gb.epoch().await, eb, "the group is as it was");
+    assert_eq!(gb.head_row().await, Some(head_b));
+    assert!(gb.is_active().await);
+    assert!(gb.fork_heads().await.is_empty(), "no fork recorded");
     assert!(!gb.stranded().await);
-    assert_eq!(b.epoch().await, Some(eb), "bob keeps the group he holds");
-    let (_, seed_after) = gb.stream_key_seed().await.unwrap();
-    assert_eq!(seed_after.as_bytes(), seed_before.as_bytes());
+    let next = gb.rotate().await.unwrap();
+    assert!(next.further_prev().is_empty(), "{:?}", next.further_prev());
+}
+
+/// Would catch (F3, narrowed): a member asking to be re-added while the line
+/// that moved on without it is merely pending, or not asking when it cannot
+/// follow that line itself. Alice and bob fork; bob does not hold alice's
+/// branch while he commits past the retained window, so the fork point's
+/// state is gone. Alice's next Commit extends her branch and names bob's as
+/// decided against. While bob does not hold her branch's first row, he is
+/// told nothing; once he holds it (refused: its fork point is gone), he is
+/// told `RejoinRequested` exactly once, and his group is otherwise unchanged.
+#[tokio::test]
+async fn wire_a_line_past_the_retained_window_asks_once_and_a_pending_one_never() {
+    let w = world();
+    let (a, o) = seated(&w, &["bob"]).await;
+    let b = &o[0];
+    let ra = a.chat().await.unwrap().rotate().await.unwrap();
+    let rb = b.chat().await.unwrap().rotate().await.unwrap();
+    let row_a = place_by_hand(&a, &ra).await;
+    b.store.hidden.lock().unwrap().insert(row_a.0);
+    let row_b = place_by_hand(b, &rb).await;
+    a.tick(0).await;
+    assert_eq!(a.chat().await.unwrap().fork_heads().await, vec![row_b.0]);
+    b.tick(0).await;
+    for _ in 0..=DEFAULT_RETAINED_EPOCHS {
+        let rc = b.chat().await.unwrap().rotate().await.unwrap();
+        place_by_hand(b, &rc).await;
+        b.tick(0).await;
+    }
+    let deciding = a.chat().await.unwrap().rotate().await.unwrap();
+    assert_eq!(deciding.prev(), Some(row_a.0));
+    assert_eq!(deciding.further_prev(), [row_b.0]);
+    place_by_hand(&a, &deciding).await;
+    let gb = b.chat().await.unwrap();
+    let eb = gb.epoch().await;
+    let head_b = gb.head_row().await;
+    // Pending: bob holds the deciding row but not the branch it extends.
+    let mut out = b.tick(2_000).await;
+    out.extend(b.tick(2_000).await);
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, MlsOut::RejoinRequested { .. })),
+        "{out:?}"
+    );
+    assert_eq!(b.wire.counted(MLS_REJOIN_REQUESTED), 0);
+    // Held: the branch's first row cannot be read at bob.
+    b.store.hidden.lock().unwrap().remove(&row_a.0);
+    let mut out = b.tick(2_000).await;
+    out.extend(b.tick(2_000).await);
+    out.extend(b.tick(4_000).await);
+    let g = GroupRef::Chat { room: room() };
+    assert_eq!(
+        out,
+        vec![MlsOut::RejoinRequested { group: g }],
+        "told once, nothing else"
+    );
+    assert_eq!(b.wire.counted(MLS_REJOIN_REQUESTED), 1);
+    assert_eq!(gb.epoch().await, eb, "the group is as it was");
+    assert_eq!(gb.head_row().await, head_b);
+    assert!(gb.is_active().await);
+    assert!(gb.fork_heads().await.is_empty(), "no fork recorded");
+    assert!(!gb.stranded().await);
+}
+
+/// Would catch (F4): a Commit whose leaf's vouch has not reached this node
+/// refused for good. Alice renews her leaf; bob holds the Update before the
+/// vouch row. He does not apply it, and applies it once the vouch arrives.
+#[tokio::test]
+async fn wire_a_commit_whose_vouch_arrives_later_is_applied_when_it_arrives() {
+    let w = world();
+    let (a, o) = seated(&w, &["bob"]).await;
+    let b = &o[0];
+    a.wire
+        .note_roster(&room(), roster("alice", &[], &[]), 0)
+        .await
+        .unwrap();
+    let vouches = |w: &World| -> HashSet<[u8; 32]> {
+        w.ledger
+            .lock()
+            .unwrap()
+            .held
+            .iter()
+            .filter(|(_, f)| matches!(f, Facts::Vouch { .. }))
+            .map(|(r, _)| *r)
+            .collect()
+    };
+    let before = vouches(&w);
+    let at = NOW + VOUCH_MAX_TERM_MS / 2;
+    w.set_now(at);
+    let e0 = a.epoch().await.unwrap();
+    a.wire.on_tick(0, at).await;
+    assert_eq!(a.wire.counted(MLS_VOUCH_RENEWED), 1);
+    let fresh: Vec<[u8; 32]> = vouches(&w).difference(&before).copied().collect();
+    let [fresh] = fresh.as_slice() else {
+        panic!("one vouch row: {fresh:?}")
+    };
+    b.store.hidden.lock().unwrap().insert(*fresh);
+    b.wire.on_tick(0, at).await;
+    assert_eq!(b.epoch().await, Some(e0), "not applied without its vouch");
+    assert_eq!(b.wire.counted(MLS_COMMIT_WANTS_VOUCH), 1);
+    assert_eq!(b.wire.counted(MLS_COMMIT_APPLY_FAILED), 0);
+    b.store.hidden.lock().unwrap().remove(fresh);
+    b.wire.on_tick(0, at).await;
+    assert_eq!(
+        b.epoch().await,
+        Some(e0 + 1),
+        "applied once the vouch arrives"
+    );
+}
+
+/// The vouch rows the ledger holds.
+fn vouch_rows(w: &World) -> usize {
+    w.ledger
+        .lock()
+        .unwrap()
+        .held
+        .values()
+        .filter(|f| matches!(f, Facts::Vouch { .. }))
+        .count()
+}
+
+/// Would catch (F6): a renewal that cannot be made placing a vouch row on
+/// every timer round. Alice's head Commit is not placed (its put waits); at
+/// half term, twenty timer rounds place no vouch row.
+#[tokio::test]
+async fn wire_a_renewal_waiting_on_its_head_places_no_vouch_row() {
+    let w = world();
+    let (a, _o) = seated(&w, &["bob"]).await;
+    w.ledger.lock().unwrap().wait_commits = usize::MAX;
+    a.wire
+        .note_roster(&room(), roster("alice", &[], &["bob"]), 0)
+        .await
+        .unwrap();
+    a.tick(2_000).await;
+    assert!(
+        !a.chat().await.unwrap().head_placed().await,
+        "the head waits"
+    );
+    let before = vouch_rows(&w);
+    let at = NOW + VOUCH_MAX_TERM_MS / 2;
+    w.set_now(at);
+    for i in 0..20u64 {
+        a.wire.on_timer(2_000 + i * 250, at + i * 250).await;
+    }
+    assert_eq!(vouch_rows(&w), before, "no vouch row while the head waits");
+    assert_eq!(a.wire.counted(MLS_VOUCH_RENEWAL_WAITS_HEAD), 1);
+    assert_eq!(a.wire.counted(MLS_VOUCH_RENEWED), 0);
+}
+
+/// Would catch (F6): a renewal that fails after its vouch row is placed
+/// placing another on every timer round. Alice's door cannot read her own
+/// fresh vouch, so the Update is refused: one vouch row is placed, each try
+/// after it waits a doubling backoff and reuses that vouch.
+#[tokio::test]
+async fn wire_a_failed_renewal_backs_off_and_places_one_vouch_row() {
+    let w = world();
+    let (a, _o) = seated(&w, &["bob"]).await;
+    a.wire
+        .note_roster(&room(), roster("alice", &[], &[]), 0)
+        .await
+        .unwrap();
+    a.store
+        .hide_own_vouches
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let before = vouch_rows(&w);
+    let at = NOW + VOUCH_MAX_TERM_MS / 2;
+    w.set_now(at);
+    // 40 rounds a quarter second apart: ten seconds of the world clock.
+    for i in 0..40u64 {
+        a.wire.on_timer(i * 250, at + i * 250).await;
+    }
+    assert_eq!(vouch_rows(&w), before + 1, "one vouch row for every try");
+    assert_eq!(a.wire.counted(MLS_VOUCH_RENEWED), 0);
+    // Tries at 0, 1 s, 3 s, 7 s: backoffs of 1, 2 and 4 seconds.
+    assert_eq!(a.wire.counted(MLS_VOUCH_RENEWAL_FAILED), 4);
+}
+
+/// Would catch (F10): a private room's joiner whose Welcome key the host has
+/// not given charged to its KeyPackages (failed, never tried again). The join
+/// waits without failing a package, and goes ahead once the host gives the
+/// key.
+#[tokio::test]
+async fn wire_a_private_joiner_with_no_welcome_key_waits_and_joins_once_given_one() {
+    let w = world();
+    let voice = MlsVoice::Private(RowId([0x77; 32]));
+    let a = w.node("alice", voice).await;
+    a.wire.start_chat_group(&room(), NOW).await.unwrap();
+    let b = w.node("bob", voice).await;
+    b.wire.accept_invitation(&room(), NOW).await.unwrap();
+    a.wire
+        .note_roster(&room(), roster("alice", &["bob"], &[]), 0)
+        .await
+        .unwrap();
+    a.tick(0).await;
+    a.tick(4_000).await;
+    assert_eq!(a.wire.counted(MLS_KEY_PACKAGE_FAILED_AT_USE), 0);
+    assert!(a.wire.counted(MLS_JOIN_WAITS_WELCOME_KEY) >= 1);
+    assert!(b.chat().await.is_none(), "no Welcome without a key");
+    let mut note = roster("alice", &["bob"], &[]);
+    note.joined[0].welcome_key = Some(Box::new(
+        b.secret
+            .public_key()
+            .as_bytes()
+            .as_slice()
+            .try_into()
+            .unwrap(),
+    ));
+    a.wire.note_roster(&room(), note, 0).await.unwrap();
+    a.tick(8_000).await;
+    let out = b.tick(8_000).await;
+    assert!(
+        out.iter().any(|o| matches!(o, MlsOut::Joined { .. })),
+        "{out:?}"
+    );
+}
+
+/// Would catch (F13): materials past the bound dropped in key order, which
+/// can take the newest spent package's material while its Welcome is on its
+/// way. Key order here is the reverse of mint order; the oldest go.
+#[tokio::test]
+async fn wire_materials_past_the_bound_are_dropped_oldest_first() {
+    let w = world();
+    let a = w.node("alice", MlsVoice::Public).await;
+    let n = MLS_KP_MATERIAL_MAX + 4;
+    for i in 0..n {
+        let row = RowId([u8::try_from(n - i).unwrap(); 32]);
+        let at = 1_000 + u64::try_from(i).unwrap();
+        a.kv.put(
+            NS_KP,
+            &kp_key(&room(), &row),
+            &material_blob(false, at, b"m"),
+        )
+        .await
+        .unwrap();
+    }
+    a.wire.prune_materials(&room(), &[]).await;
+    let prefix = kp_key(&room(), &RowId([0; 32]));
+    let left = a.kv.list(NS_KP, &prefix[..=room().len()]).await.unwrap();
+    assert_eq!(left.len(), MLS_KP_MATERIAL_MAX);
+    assert!(
+        left.iter()
+            .all(|(_, b)| material_read(b).is_some_and(|(_, at, _)| at >= 1_004)),
+        "the four oldest were dropped"
+    );
+}
+
+/// Would catch (pool rule): a node Added from its last-resort package not
+/// minting fresh ones. The store cannot read that use at the joiner (C1), so
+/// the pool counts it on its own knowledge: alice re-adds bob from his last
+/// resort; on his next read round he places a fresh last-resort package beside
+/// it, counted replenished, and a restart mints no other.
+#[tokio::test]
+async fn wire_a_node_added_from_its_last_resort_mints_a_fresh_one() {
+    let w = world();
+    let (a, mut o) = seated(&w, &["bob"]).await;
+    let mut b = o.pop().unwrap();
+    b.tick(0).await;
+    let last_resorts = |w: &World| {
+        w.ledger
+            .lock()
+            .unwrap()
+            .held
+            .values()
+            .filter(|f| {
+                matches!(f, Facts::Kp(k, _) if k.member == "bob"
+                    && key_package_from_bytes(&k.message).is_ok_and(|p| p.last_resort()))
+            })
+            .count()
+    };
+    assert_eq!(last_resorts(&w), 1);
+    let lr = unspent_package(&b, "bob").await;
+    let rc = a
+        .chat()
+        .await
+        .unwrap()
+        .readd_member("bob", lr)
+        .await
+        .unwrap();
+    let row = place_by_hand(&a, &rc).await;
+    welcome_by_hand(&a, &b, row, rc.welcome().unwrap()).await;
+    let r0 = b.wire.counted(MLS_KEY_PACKAGE_REPLENISHED);
+    let mut out = b.tick(0).await;
+    out.extend(b.tick(0).await);
+    assert!(
+        out.iter().any(|o| matches!(o, MlsOut::Joined { .. })),
+        "{out:?}"
+    );
+    assert_eq!(
+        last_resorts(&w),
+        2,
+        "a fresh last resort beside the used one"
+    );
+    assert_eq!(b.wire.counted(MLS_KEY_PACKAGE_REPLENISHED), r0 + 1);
+    w.restart(&mut b, MlsVoice::Public).await;
+    b.tick(0).await;
+    b.tick(0).await;
+    assert_eq!(last_resorts(&w), 2, "a restart mints no other");
+}
+
+/// Would catch (F12): a refill after a restart not counted as one (the pool's
+/// "filled before" held only in memory).
+#[tokio::test]
+async fn wire_a_pool_refilled_after_a_restart_is_counted_replenished() {
+    let w = world();
+    let (a, mut o) = seated(&w, &["bob"]).await;
+    let mut b = o.pop().unwrap();
+    b.tick(0).await;
+    a.wire.readd(&room(), "bob").await.unwrap();
+    a.tick(4_000).await;
+    w.restart(&mut b, MlsVoice::Public).await;
+    b.tick(4_000).await;
+    b.tick(4_000).await;
+    assert_eq!(b.wire.counted(MLS_KEY_PACKAGE_REPLENISHED), 1);
+}
+
+/// Would catch (F12): a package that only waited counted as passed over
+/// (`mls_key_package_next_tried`). Every package of bob's waits on his
+/// leaf's vouch: none is passed over.
+#[tokio::test]
+async fn wire_packages_that_only_wait_are_not_counted_as_passed_over() {
+    let w = world();
+    let (a, _o) = seated(&w, &[]).await;
+    let b = w.node("bob", MlsVoice::Public).await;
+    b.wire.accept_invitation(&room(), NOW).await.unwrap();
+    {
+        let mut rt = b.wire.rt.lock().await;
+        for _ in 0..2 {
+            b.wire
+                .mint_package(&mut rt, &room(), false, NOW)
+                .await
+                .unwrap();
+        }
+    }
+    let MlsRead::Answer(list) = a
+        .store
+        .mls_unspent_key_packages(&room(), "bob", MlsTrees::Unstated)
+        .await
+        .unwrap()
+    else {
+        panic!("the double answers")
+    };
+    assert!(list.len() >= 2, "bob has packages to try: {}", list.len());
+    let kp = key_package_from_bytes(&list[0].message).unwrap();
+    let p = presentation_of(kp.leaf_node().credential()).unwrap();
+    w.door.wait_on(&p);
+    a.wire
+        .note_roster(&room(), roster("alice", &["bob"], &[]), 0)
+        .await
+        .unwrap();
+    a.tick(0).await;
+    assert!(
+        a.wire.counted(MLS_KEY_PACKAGE_VOUCH_WAITING) >= 2,
+        "two or more waited"
+    );
+    assert_eq!(a.wire.counted(MLS_KEY_PACKAGE_NEXT_TRIED), 0);
+}
+
+/// Would catch (F12): a last resort served over ordinary packages that
+/// failed in an earlier pick counted as served plainly.
+#[tokio::test]
+async fn wire_a_last_resort_served_over_earlier_failures_is_counted_so() {
+    let w = world();
+    let (a, _o) = seated(&w, &[]).await;
+    let b = w.node("bob", MlsVoice::Public).await;
+    let kem = Some(b.secret.public_key().as_bytes().to_vec());
+    publish(&w, "bob", vec![1], kem).await;
+    a.wire
+        .note_roster(&room(), roster("alice", &["bob"], &[]), 0)
+        .await
+        .unwrap();
+    a.tick(0).await;
+    assert_eq!(a.wire.counted(MLS_KEY_PACKAGE_FAILED_AT_USE), 1);
+    {
+        let mut rt = b.wire.rt.lock().await;
+        b.wire
+            .mint_package(&mut rt, &room(), true, NOW)
+            .await
+            .unwrap();
+    }
+    a.tick(0).await;
+    assert_eq!(
+        a.wire
+            .counted(MLS_KEY_PACKAGE_LAST_RESORT_SERVED_OVER_FAILED),
+        1
+    );
+    assert_eq!(a.wire.counted(MLS_KEY_PACKAGE_LAST_RESORT_SERVED), 0);
+}
+
+/// Would catch (F12): a room round that ended on an error counted nowhere.
+/// Alice's sealed store fails once on the ledger as her removal Commit is
+/// authored; the round is counted failed.
+#[tokio::test]
+async fn wire_a_failed_room_round_is_counted() {
+    let w = world();
+    let (a, _o) = seated(&w, &["bob"]).await;
+    a.wire
+        .note_roster(&room(), roster("alice", &[], &["bob"]), 0)
+        .await
+        .unwrap();
+    a.kv.fail_put_once_after(&LEDGER_KEY, 0);
+    a.tick(2_000).await;
+    a.kv.disarm_puts();
+    assert!(a.wire.counted(MLS_ROOM_ROUND_FAILED) >= 1);
+}
+
+/// Would catch (F1): a Commit whose row is recorded but whose mark did not
+/// finish never being marked placed (every later Commit then waits on it).
+/// The mark's sealed write fails once; the next round finishes it, and the
+/// host hears of the epoch only then.
+#[tokio::test]
+async fn wire_a_commit_whose_mark_failed_is_marked_placed_on_the_next_round() {
+    let w = world();
+    let (a, mut o) = seated(&w, &["bob"]).await;
+    let _b = o.pop().unwrap();
+    a.wire
+        .note_roster(&room(), roster("alice", &[], &["bob"]), 0)
+        .await
+        .unwrap();
+    // The authoring writes the ledger once; the mark is the next write.
+    a.kv.fail_put_once_after(&LEDGER_KEY, 1);
+    let out = a.tick(2_000).await;
+    let g = a.chat().await.unwrap();
+    assert_eq!(g.unplaced_commits().await.len(), 1, "the mark failed");
+    assert!(
+        !out.iter().any(|o| matches!(o, MlsOut::Epoch { .. })),
+        "no epoch is told before its Commit is placed: {out:?}"
+    );
+    let out = a.tick(2_000).await;
+    assert!(g.unplaced_commits().await.is_empty(), "placed on replay");
+    assert!(g.head_row().await.is_some());
+    assert!(
+        out.iter().any(|o| matches!(o, MlsOut::Epoch { .. })),
+        "{out:?}"
+    );
+}
+
+/// Would catch (F8): the host told an epoch whose Commit the store has not
+/// taken. The Commit's put waits; nothing is told until it is placed.
+#[tokio::test]
+async fn wire_an_epoch_is_told_only_once_its_commit_is_placed() {
+    let w = world();
+    let (a, _o) = seated(&w, &["bob"]).await;
+    w.ledger.lock().unwrap().wait_commits = 1;
+    a.wire
+        .note_roster(&room(), roster("alice", &[], &["bob"]), 0)
+        .await
+        .unwrap();
+    let out = a.tick(2_000).await;
+    assert!(
+        !out.iter().any(|o| matches!(o, MlsOut::Epoch { .. })),
+        "{out:?}"
+    );
+    let out = a.tick(2_000).await;
+    assert!(
+        out.iter().any(|o| matches!(o, MlsOut::Epoch { .. })),
+        "{out:?}"
+    );
+}
+
+/// Would catch (F9): a join whose cited row was not recorded with it. The
+/// joined group's ledger write after the join fails once; the group still
+/// holds the cited Commit as its head, so its next Commit names it.
+#[tokio::test]
+async fn wire_a_join_records_its_cited_commit_with_the_group() {
+    let w = world();
+    let a = w.node("alice", MlsVoice::Public).await;
+    a.wire.start_chat_group(&room(), NOW).await.unwrap();
+    let b = w.node("bob", MlsVoice::Public).await;
+    b.wire.accept_invitation(&room(), NOW).await.unwrap();
+    a.wire
+        .note_roster(&room(), roster("alice", &["bob"], &[]), 0)
+        .await
+        .unwrap();
+    a.tick(0).await;
+    let add = w.commits().pop().unwrap().row;
+    // The join's own ledger write succeeds; any second one fails once.
+    b.kv.fail_put_once_after(&LEDGER_KEY, 1);
+    let out = b.tick(0).await;
+    b.kv.disarm_puts();
+    assert!(
+        out.iter().any(|o| matches!(o, MlsOut::Joined { .. })),
+        "{out:?}"
+    );
+    assert_eq!(b.chat().await.unwrap().head_row().await, Some(add.0));
 }
 
 /// Would catch: a last-resort KeyPackage that does not read back (its
@@ -1482,6 +2470,22 @@ fn the_wire_tokens_are_distinct() {
         MLS_WIRE_STORE_UNAVAILABLE,
         MLS_KEY_PACKAGE_MATERIAL_DROPPED,
         MLS_GROUP_LEFT,
+        MLS_READD_REQUESTED,
+        MLS_STRANDED_GROUP_REPLACED,
+        MLS_WELCOME_REFUSED,
+        MLS_COMMIT_WAITS_LEAF,
+        MLS_COMMIT_WANTS_VOUCH,
+        MLS_COMMIT_APPLY_DEFERRED,
+        MLS_VOUCH_RENEWAL_FAILED,
+        MLS_VOUCH_RENEWAL_WAITS_HEAD,
+        MLS_JOIN_WAITS_WELCOME_KEY,
+        MLS_VOUCH_PUT_NOT_KEPT,
+        MLS_KEY_PACKAGE_PUT_NOT_KEPT,
+        MLS_WELCOME_PUT_NOT_KEPT,
+        MLS_ROOM_ROUND_FAILED,
+        MLS_COMMIT_PUT_WAITS,
+        MLS_WELCOME_WAITS_COMMIT,
+        MLS_WELCOME_NOT_BY_COMMITTER,
     ];
     let set: HashSet<_> = all.iter().collect();
     assert_eq!(set.len(), all.len());

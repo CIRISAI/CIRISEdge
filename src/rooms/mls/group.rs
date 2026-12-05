@@ -2240,6 +2240,70 @@ impl RoomGroup {
         welcome: &[u8],
         retained_epochs: u64,
     ) -> Result<Self, RoomGroupError> {
+        let slot = gref.slot()?;
+        // Before consuming the key material: refuse if this node already
+        // holds state for the community. `new_from_welcome` consumes the
+        // matching KeyPackage's private half even when it fails, so the
+        // cheap fail-closed check goes first.
+        if let Some(head_raw) = store.group_state_get(&slot, HEAD_SLOT).await? {
+            let epoch = decode_head(&head_raw)?;
+            return Err(RoomGroupError::AlreadyJoined(slot, epoch));
+        }
+        let candidate = JoinCandidate::stage(
+            store,
+            gref,
+            door,
+            key_material,
+            welcome,
+            retained_epochs,
+            None,
+            None,
+        )?;
+        candidate.persist().await
+    }
+}
+
+/// A group joined from a Welcome and checked, not yet persisted or held:
+/// nothing this node holds has changed. [`RoomGroups::adopt`] makes it the
+/// group (replacing a held one only then); dropping it changes nothing.
+pub struct JoinCandidate {
+    inner: RoomGroupInner,
+}
+
+impl std::fmt::Debug for JoinCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinCandidate")
+            .field("slot", &self.inner.slot)
+            .finish_non_exhaustive()
+    }
+}
+
+impl JoinCandidate {
+    /// Open `welcome` with `key_material` into a group of `gref`, in memory
+    /// only, and check it: the group id is `gref`'s, and the GroupInfo's
+    /// signer leaf (the committer that sealed it) passes the leaf door.
+    /// `cited` is the row of the Commit the Welcome cites: the row the
+    /// joined group's next Commit extends. `committer`, where the caller
+    /// knows it, is the member whose row cites that Commit: the signer leaf
+    /// must be vouched by that member, so a GroupInfo signed by a leaf another
+    /// member vouched is refused with the door's own token (CC R5).
+    ///
+    /// # Errors
+    /// [`RoomGroupError::NotAWelcome`], [`RoomGroupError::WelcomeRejected`],
+    /// [`RoomGroupError::WelcomeForDifferentGroup`], or the door's refusal of
+    /// the signer leaf ([`RoomGroupError::LeafRefused`],
+    /// [`RoomGroupError::LeafWaiting`]).
+    #[allow(clippy::too_many_arguments)] // one Welcome and what it is checked against
+    pub fn stage(
+        store: RoomState,
+        gref: &GroupRef,
+        door: Arc<dyn LeafDoorPort>,
+        key_material: RoomKeyMaterial,
+        welcome: &[u8],
+        retained_epochs: u64,
+        cited: Option<RowId>,
+        committer: Option<&str>,
+    ) -> Result<Self, RoomGroupError> {
         use openmls::prelude::{MlsGroupJoinConfig, MlsMessageBodyIn, StagedWelcome};
 
         let expected = gref.mls_id()?;
@@ -2254,15 +2318,6 @@ impl RoomGroup {
         let MlsMessageBodyIn::Welcome(welcome_body) = msg_in.extract() else {
             return Err(RoomGroupError::NotAWelcome);
         };
-
-        // Before consuming the key material: refuse if this node already
-        // holds state for the community. `new_from_welcome` consumes the
-        // matching KeyPackage's private half even when it fails, so the
-        // cheap fail-closed check goes first.
-        if let Some(head_raw) = store.group_state_get(&slot, HEAD_SLOT).await? {
-            let epoch = decode_head(&head_raw)?;
-            return Err(RoomGroupError::AlreadyJoined(slot, epoch));
-        }
 
         let join_config = MlsGroupJoinConfig::builder()
             .use_ratchet_tree_extension(true)
@@ -2292,6 +2347,29 @@ impl RoomGroup {
                 expected: expected.as_slice().to_vec(),
                 got: got.as_slice().to_vec(),
             });
+        }
+
+        // The committer that sealed the Welcome signed its GroupInfo: its leaf
+        // must pass the door for this group, as any leaf a Commit carries.
+        let door_group = DoorGroupOwned {
+            room: gref.room().to_owned(),
+            call: match gref {
+                GroupRef::Call { call, .. } => Some(*call),
+                GroupRef::Chat { .. } => None,
+            },
+            group_id: expected.as_slice().to_vec(),
+        };
+        {
+            let signer_leaf = staged
+                .welcome_sender()
+                .map_err(|e| RoomGroupError::WelcomeRejected(format!("welcome sender: {e:?}")))?;
+            check_door_leaf(
+                door.as_ref(),
+                &door_group,
+                signer_leaf.credential(),
+                signer_leaf.signature_key().as_slice(),
+                committer,
+            )?;
         }
 
         let group =
@@ -2324,23 +2402,38 @@ impl RoomGroup {
             ledger: EpochLedger::default(),
             member_joins,
         };
-        // This node joined at the Commit the Welcome cites: no row yet
-        // ([`RoomGroup::joined_at`]).
-        inner.record_applied(None, None, true);
-
-        // Persist the joined epoch before handing out a handle — same
-        // ordering as `create`, and for the same reason: a group that
-        // exists only in RAM is membership the node loses on restart
-        // while its peers still count it in the roster.
-        inner.persist_genesis().await?;
-
-        Ok(Self {
-            gref: Arc::new(gref.clone()),
-            slot: Arc::from(slot),
-            inner: Arc::new(Mutex::new(inner)),
-        })
+        // This node joined at the Commit the Welcome cites (its row, where
+        // the caller knows it; else [`RoomGroup::joined_at`] tells it later).
+        inner.record_applied(cited, None, true);
+        Ok(Self { inner })
     }
 
+    /// The epoch the candidate joined at.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.inner.epoch()
+    }
+
+    /// Persist the joined epoch (with the cited row, in one ledger write) and
+    /// hand out the group. The same ordering as `create`: a group that exists
+    /// only in RAM is membership the node loses on restart while its peers
+    /// still count it in the roster.
+    ///
+    /// # Errors
+    /// The sealed store's write.
+    async fn persist(self) -> Result<RoomGroup, RoomGroupError> {
+        self.inner.persist_genesis().await?;
+        let gref = self.inner.gref.clone();
+        let slot = self.inner.slot.clone();
+        Ok(RoomGroup {
+            gref: Arc::new(gref),
+            slot: Arc::from(slot),
+            inner: Arc::new(Mutex::new(self.inner)),
+        })
+    }
+}
+
+impl RoomGroup {
     /// Reload a room group from the sealed KV, or `Ok(None)` if
     /// this node has never created/joined one for `room_id`.
     ///
@@ -2779,6 +2872,12 @@ impl RoomGroup {
         guard.read_sibling_lines().await
     }
 
+    /// Whether this node may author a Commit now: its head Commit's row is
+    /// known (placed, or the row its join cites).
+    pub async fn head_placed(&self) -> bool {
+        self.inner.lock().await.author_prev().is_ok()
+    }
+
     /// The presented vouch of this node's own leaf.
     pub async fn own_presentation(&self) -> Option<LeafPresentation> {
         let inner = self.inner.lock().await;
@@ -3211,6 +3310,10 @@ impl RoomGroupInner {
         {
             return Err(RoomGroupError::ForkPointGone(fork_epoch));
         }
+        // Nothing is recorded that has not read at its fork point, the door
+        // included: a sibling that does not process there is refused as an
+        // apply would refuse it, and the ledger is not touched.
+        self.sibling_reads(fork_epoch, commit).await?;
         self.ledger.forks.push(ForkHead {
             row,
             prev,
@@ -3222,6 +3325,32 @@ impl RoomGroupInner {
         Ok(CommitApplyOutcome::Sibling {
             fork_heads: self.ledger.forks.len(),
         })
+    }
+
+    /// Process `commit` against the state kept at `fork_epoch`, the door
+    /// included, and put the group's storage, signer and MLS group back as
+    /// they were whatever the outcome: whether the sibling reads at all.
+    async fn sibling_reads(
+        &mut self,
+        fork_epoch: u64,
+        commit: &[u8],
+    ) -> Result<(), RoomGroupError> {
+        let before_map = self
+            .provider
+            .storage()
+            .values
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let before_signer = self.signer.clone();
+        let tried = match self.restore_epoch(fork_epoch).await {
+            Ok(()) => self.process_and_merge_commit(commit),
+            Err(e) => Err(e),
+        };
+        restore_storage(self.provider.storage(), before_map);
+        self.signer = before_signer;
+        self.reload_group()?;
+        tried
     }
 
     /// Delete the snapshot of each dropped fork's fork point once nothing keeps it
@@ -3988,6 +4117,70 @@ impl RoomGroups {
         }
         let handle = self.fresh(handle).await;
         live.insert(room_id.to_string(), handle.clone());
+        Ok(handle)
+    }
+
+    /// Open and check a Welcome into a [`JoinCandidate`] of `group`, changing
+    /// nothing this node holds (see [`JoinCandidate::stage`]).
+    ///
+    /// # Errors
+    /// As [`JoinCandidate::stage`].
+    pub fn stage_join(
+        &self,
+        group: &GroupRef,
+        key_material: RoomKeyMaterial,
+        welcome: &[u8],
+        cited: Option<RowId>,
+        committer: Option<&str>,
+    ) -> Result<JoinCandidate, RoomGroupError> {
+        JoinCandidate::stage(
+            self.store.clone(),
+            group,
+            Arc::clone(&self.door),
+            key_material,
+            welcome,
+            self.retained_epochs,
+            cited,
+            committer,
+        )
+    }
+
+    /// Make a checked candidate the group of its room. With `replace`, a
+    /// group held for the room is dropped (handle and sealed state) only now,
+    /// after every check has passed; without it, a held group refuses the
+    /// candidate ([`RoomGroupError::AlreadyJoined`]) and nothing changes.
+    ///
+    /// A crash between dropping the held state and persisting the candidate
+    /// leaves no group held; the Welcome is still in the store and its
+    /// material is kept until the caller deletes it after this returns, so
+    /// the next read of the Welcome joins again.
+    ///
+    /// # Errors
+    /// [`RoomGroupError::AlreadyJoined`], or the sealed store's.
+    pub async fn adopt(
+        &self,
+        candidate: JoinCandidate,
+        replace: bool,
+    ) -> Result<RoomGroup, RoomGroupError> {
+        let slot = candidate.inner.slot.clone();
+        let mut live = self.live.lock().await;
+        let held = self.store.group_state_get(&slot, HEAD_SLOT).await?;
+        if let Some(head_raw) = held {
+            if !replace {
+                let epoch = decode_head(&head_raw)?;
+                return Err(RoomGroupError::AlreadyJoined(slot, epoch));
+            }
+            live.remove(&slot);
+            self.store.forget_room(&slot).await?;
+        } else if replace {
+            live.remove(&slot);
+        }
+        let handle = candidate.persist().await?;
+        if let Err(e) = self.store.pending_join_delete(&slot).await {
+            tracing::warn!(room_id = %slot, error = %e, "pending-join material not cleared after join");
+        }
+        let handle = self.fresh(handle).await;
+        live.insert(slot, handle.clone());
         Ok(handle)
     }
 

@@ -46,18 +46,18 @@ use super::group::RoomGroupError;
 use super::ids::group_is_of_room;
 use crate::call::types::CallId;
 
-/// `mls_leaf_vouch_presentation_invalid`.
-pub const MLS_LEAF_VOUCH_PRESENTATION_INVALID: &str = "mls_leaf_vouch_presentation_invalid";
-/// `mls_leaf_vouch_absent`.
-pub const MLS_LEAF_VOUCH_ABSENT: &str = "mls_leaf_vouch_absent";
-/// `mls_leaf_vouch_ended`.
-pub const MLS_LEAF_VOUCH_ENDED: &str = "mls_leaf_vouch_ended";
-/// `mls_leaf_vouch_other_room`.
-pub const MLS_LEAF_VOUCH_OTHER_ROOM: &str = "mls_leaf_vouch_other_room";
-/// `mls_leaf_vouch_other_leaf`.
-pub const MLS_LEAF_VOUCH_OTHER_LEAF: &str = "mls_leaf_vouch_other_leaf";
-/// `mls_leaf_vouch_not_by_member`.
-pub const MLS_LEAF_VOUCH_NOT_BY_MEMBER: &str = "mls_leaf_vouch_not_by_member";
+/// CC's `leaf_vouch_presentation_invalid`, as Verify's door names it.
+pub const MLS_LEAF_VOUCH_PRESENTATION_INVALID: &str = "leaf_vouch_presentation_invalid";
+/// CC's `leaf_vouch_absent`, as Verify's door names it.
+pub const MLS_LEAF_VOUCH_ABSENT: &str = "leaf_vouch_absent";
+/// CC's `leaf_vouch_ended`, as Verify's door names it.
+pub const MLS_LEAF_VOUCH_ENDED: &str = "leaf_vouch_ended";
+/// CC's `leaf_vouch_other_room`, as Verify's door names it.
+pub const MLS_LEAF_VOUCH_OTHER_ROOM: &str = "leaf_vouch_other_room";
+/// CC's `leaf_vouch_other_leaf`, as Verify's door names it.
+pub const MLS_LEAF_VOUCH_OTHER_LEAF: &str = "leaf_vouch_other_leaf";
+/// CC's `leaf_vouch_not_by_member`, as Verify's door names it.
+pub const MLS_LEAF_VOUCH_NOT_BY_MEMBER: &str = "leaf_vouch_not_by_member";
 /// The aggregate counted beside each refusal above.
 pub const MLS_LEAF_REFUSED: &str = "mls_leaf_refused";
 /// A group whose id is neither the room's chat group nor one of its call groups.
@@ -239,6 +239,22 @@ pub fn check_leaf(
 
 #[cfg(test)]
 mod tests {
+
+    /// Would catch: edge counting a leaf refusal under a name of its own
+    /// instead of the one Verify's door (CC) gives it.
+    #[test]
+    fn a_leaf_refusal_is_counted_under_verifys_token() {
+        for r in [
+            LeafVouchRefusal::Absent,
+            LeafVouchRefusal::PresentationInvalid,
+            LeafVouchRefusal::Ended,
+            LeafVouchRefusal::OtherRoom,
+            LeafVouchRefusal::OtherLeaf,
+            LeafVouchRefusal::NotByMember,
+        ] {
+            assert_eq!(leaf_refusal_token(r), r.token());
+        }
+    }
     use super::*;
     use crate::rooms::mls::group::{
         mint_leaf_signer, mint_room_key_material, CommitApplyOutcome, RoomGroup,

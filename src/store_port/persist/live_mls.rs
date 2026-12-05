@@ -902,6 +902,7 @@ async fn persist_adapter_a_welcome_reaches_the_joiner_and_no_other_member() {
         Value::Bytes(vec![7; 1120]),
         Value::Bytes(vec![9; 48]),
     ]));
+    let message_sent = message.clone();
     let put = w
         .rows
         .put_welcome(
@@ -916,7 +917,25 @@ async fn persist_adapter_a_welcome_reaches_the_joiner_and_no_other_member() {
         .await
         .expect("a welcome");
     assert_eq!(put.outcome, PutOutcome::Admitted);
-    let (sid, _) = w.p.store.id_of(&put.statement).await.unwrap().unwrap();
+    let (sid, row) = w.p.store.id_of(&put.statement).await.unwrap().unwrap();
+    // The interim read lists it for its joiner, as the runtime reads it, and
+    // for no one else.
+    let listed = w.p.store.mls_welcomes_for(&w.b.key, None).await.unwrap();
+    assert_eq!(listed.items.len(), 1, "{listed:?}");
+    let got = &listed.items[0];
+    assert_eq!(got.row, row);
+    assert_eq!(got.joiner, w.b.key);
+    assert_eq!(got.committer, w.a.key);
+    assert_eq!(got.commit, c1);
+    assert_eq!(got.message, message_sent);
+    assert!(w
+        .p
+        .store
+        .mls_welcomes_for(&w.c.key, None)
+        .await
+        .unwrap()
+        .items
+        .is_empty());
     let may = |who: &RealNode| {
         let peer = PeerRef::new(&who.key);
         let store = &w.p.store;

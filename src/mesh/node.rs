@@ -192,13 +192,21 @@ const REPL_CHANNEL: usize = 256;
 const LINKS_QUEUE: usize = 64;
 const PAIRING_QUEUE: usize = 64;
 const ROOMS_QUEUE: usize = 64;
-/// What the MLS runtime tells the host, queued (a full queue drops and counts).
+/// What the MLS runtime tells the host, queued (what a full queue does not
+/// take is held for a later round; see `tell_owed`).
 #[cfg(feature = "rooms-mls")]
 const MLS_QUEUE: usize = 64;
 /// How often the MLS runtime looks for a duty whose time has come with no
 /// store change (patience clock: the removal window is 2 s).
 #[cfg(feature = "rooms-mls")]
 const MLS_TIMER_MS: u64 = 250;
+/// The least time between two MLS read rounds: admissions inside it are read
+/// by one round.
+#[cfg(feature = "rooms-mls")]
+const MLS_READ_GAP_MS: u64 = 250;
+/// The most MLS events held for a host whose queue is full.
+#[cfg(feature = "rooms-mls")]
+const MLS_EVENTS_OWED_MAX: usize = 1_024;
 /// Refusal token: a device join arrived and the host never took the pairing
 /// events, so nobody can confirm it.
 pub const TOKEN_PAIRING_NO_LISTENER: &str = "mesh_pairing_no_listener";
@@ -1774,6 +1782,11 @@ async fn mls_loop(sh: Arc<Shared>, m: Arc<MlsWire>, mut sd: watch::Receiver<bool
     let mut seen = *changed.borrow_and_update();
     let mut announced = m.rows_placed();
     let mut own: Option<(u64, u64)> = None;
+    // A read round runs at most once per `MLS_READ_GAP_MS`: rows admitted
+    // meanwhile (of any family) are read by the one round after the gap,
+    // never one round each.
+    let mut next_read = tokio::time::Instant::now();
+    let mut owed: VecDeque<MlsOut> = VecDeque::new();
     'rounds: loop {
         let world = u64::try_from(host.wall_ms()).unwrap_or(0);
         let events = if reads {
@@ -1781,10 +1794,9 @@ async fn mls_loop(sh: Arc<Shared>, m: Arc<MlsWire>, mut sd: watch::Receiver<bool
         } else {
             m.on_timer(sh.clock.now_ms(), world).await
         };
-        for e in events {
-            if sh.mls_tx.try_send(e).is_err() {
-                sh.rec.count("mesh_mls_events_dropped", Scope::Node);
-            }
+        owed.extend(events);
+        for _ in 0..tell_owed(&sh.mls_tx, &mut owed) {
+            sh.rec.count("mesh_mls_events_dropped", Scope::Node);
         }
         let placed = m.rows_placed();
         if placed != announced {
@@ -1803,16 +1815,26 @@ async fn mls_loop(sh: Arc<Shared>, m: Arc<MlsWire>, mut sd: watch::Receiver<bool
                     if only_own {
                         continue;
                     }
-                    true
+                    Some(true)
                 }
-                () = sh.mls_wake.notified() => true,
-                () = tick_unless_quiet(&mut tick, &quiet) => false,
+                // A host verb is read at once.
+                () = sh.mls_wake.notified() => Some(false),
+                () = tick_unless_quiet(&mut tick, &quiet) => None,
                 r = sd.changed() => {
                     if r.is_err() || *sd.borrow() { break 'rounds }
                     continue;
                 }
             };
         };
+        if woken == Some(true) {
+            // Rows admitted: read no sooner than the gap after the last read
+            // round, so admissions inside it are read by one round.
+            tokio::select! {
+                () = tokio::time::sleep_until(next_read) => {}
+                r = sd.changed() => if r.is_err() || *sd.borrow() { break 'rounds },
+            }
+        }
+        let woken = woken.is_some();
         if woken {
             // A change while quiet is read once the node wakes.
             let mut q = quiet.clone();
@@ -1822,9 +1844,43 @@ async fn mls_loop(sh: Arc<Shared>, m: Arc<MlsWire>, mut sd: watch::Receiver<bool
                     r = sd.changed() => if r.is_err() || *sd.borrow() { break 'rounds },
                 }
             }
+            // This read covers every change made before it starts.
+            seen = *changed.borrow_and_update();
+            next_read = tokio::time::Instant::now() + Duration::from_millis(MLS_READ_GAP_MS);
         }
         reads = woken;
     }
+}
+
+/// Tell the host what is owed, in order, as far as its queue takes it; keep
+/// the rest for a later round, so an event told once is not lost on a full
+/// queue. Past [`MLS_EVENTS_OWED_MAX`] the oldest epoch is dropped first (the
+/// next epoch tells it again); returns how many were dropped.
+#[cfg(feature = "rooms-mls")]
+fn tell_owed(tx: &mpsc::Sender<MlsOut>, owed: &mut VecDeque<MlsOut>) -> usize {
+    let mut dropped = 0;
+    while owed.len() > MLS_EVENTS_OWED_MAX {
+        let at = owed
+            .iter()
+            .position(|e| matches!(e, MlsOut::Epoch { .. }))
+            .unwrap_or(0);
+        owed.remove(at);
+        dropped += 1;
+    }
+    while let Some(e) = owed.pop_front() {
+        match tx.try_send(e) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(e)) => {
+                owed.push_front(e);
+                break;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                owed.clear();
+                break;
+            }
+        }
+    }
+    dropped
 }
 
 /// The pacer's one task: release what the pacers hold when it is due, push

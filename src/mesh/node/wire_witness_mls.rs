@@ -21,7 +21,7 @@ use super::tests::{config, spec};
 use super::*;
 use crate::mesh::driver::ManualClock;
 use crate::mesh::link::mem::MemNet;
-use crate::mesh::wire::mls::tests::{room, roster, world, Node, Signer, World};
+use crate::mesh::wire::mls::tests::{room, roster, world, Node, NodeDoor, Signer, World};
 use crate::mesh::wire::mls::{
     MlsOut, MlsSeat, MlsWireConfig, MLS_REMOVAL_COALESCED, MLS_VOUCH_RENEWED,
 };
@@ -349,9 +349,15 @@ async fn run_member(
     );
     cfg.clock = Arc::clone(&clock) as Arc<dyn Clock>;
     cfg.wire.room_state = Some(Arc::clone(&room_state) as _);
-    cfg.wire.mls = Some(MlsWireConfig::new(
-        Arc::clone(&w.door) as Arc<dyn LeafDoorPort>
-    ));
+    // The door reads a vouch only where this member's own store holds its
+    // row (replication brings it), as a node's door does.
+    let own = Arc::downgrade(&s.store);
+    cfg.wire.mls = Some(MlsWireConfig::new(Arc::new(NodeDoor {
+        door: Arc::clone(&w.door),
+        store: w.store_holding(Arc::new(move |r| {
+            own.upgrade().is_some_and(|m| m.holds_row(r))
+        })),
+    }) as Arc<dyn LeafDoorPort>));
     let dial_base = net.dials_done(s.dest);
     let mesh = Mesh::start(cfg).await.unwrap();
     let ev = mesh.mls_events().expect("the MLS events, taken once");
@@ -387,13 +393,29 @@ fn settle_state(a: &Member, b: &Member, net: &MemNet) -> String {
                 .get("mesh_node_dial_started")
                 .copied()
                 .unwrap_or(0);
+            // What closed, why a dial ran, and what the reaper did: the
+            // tokens that say where bring-up waits.
+            let trace: Vec<String> = m
+                .mesh
+                .metrics_totals()
+                .iter()
+                .filter(|(k, v)| {
+                    **v > 0
+                        && ["close", "closed", "dial", "verdict", "reap", "idle", "redial"]
+                            .iter()
+                            .any(|w| k.contains(w))
+                })
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
             format!(
-                "{}: knows the other {}, link ends {}, dials started {started} run {}, replicates on one link {}",
+                "{}: knows the other {}, link ends {}, dials started {started} run {}, replicates on one link {}, awake {} ms, tokens [{}]",
                 m.s.me,
                 m.mesh.knows_peer(&other.s.me),
                 net.link_ends(m.s.dest),
                 net.dials_done(m.s.dest) - m.dial_base,
                 m.mesh.replicates_on_its_one_link(),
+                m.clock.now_ms(),
+                trace.join(" "),
             )
         })
         .collect::<Vec<_>>()
@@ -729,12 +751,24 @@ async fn node_mls_two_running_nodes_hold_one_chat_group_through_join_restart_and
         );
     }
     assert_eq!(b.counted(MLS_GROUP_LEFT), 1);
-    let (ea2, ka2) = dek(&a, stream).await;
+    let (ea2, _) = dek(&a, stream).await;
     assert_eq!(ea2, 2);
-    let later = seal_inner(&ka2, stream, ea2, 0, false, b"after").unwrap();
+    // The removal happened: alice's group no longer holds bob, and bob's own
+    // group says he is no longer a member (without it, he would have applied
+    // the Commit as a member and still be one).
     assert!(
-        open_inner(&kb, stream, ea2, 0, &later).is_err(),
-        "the removed member's last key opens nothing after"
+        !a.chat()
+            .await
+            .unwrap()
+            .member_key_ids()
+            .await
+            .iter()
+            .any(|m| m.as_str() == "bob"),
+        "alice's group holds bob no longer"
+    );
+    assert!(
+        !b.chat().await.unwrap().is_active().await,
+        "bob's group says he was removed"
     );
     a.mesh.shutdown(Duration::from_secs(2)).await;
     b.mesh.shutdown(Duration::from_secs(2)).await;
@@ -761,5 +795,91 @@ async fn node_mls_the_runtimes_own_announce_wakes_no_round() {
     l.timer_rounds(4).await;
     assert_eq!(l.mesh.change_count(), c0 + 1, "announced once");
     assert_eq!(l.rounds().0, f0 + 1, "and its own announce ran no round");
+    l.done().await;
+}
+
+/// Would catch (F14): an event told once (the host asked to re-add, packages
+/// wanted, left) lost because the host's queue was full when it was told. It
+/// is held and told, in order, once the queue takes it.
+#[tokio::test]
+async fn node_mls_an_event_told_once_waits_out_a_full_queue() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let g = GroupRef::Chat { room: room() };
+    let mut owed: VecDeque<MlsOut> = VecDeque::new();
+    owed.push_back(MlsOut::Epoch {
+        group: g.clone(),
+        epoch: 1,
+    });
+    owed.push_back(MlsOut::RejoinRequested { group: g.clone() });
+    assert_eq!(tell_owed(&tx, &mut owed), 0);
+    assert_eq!(owed.len(), 1, "the queue took one");
+    assert_eq!(
+        rx.recv().await,
+        Some(MlsOut::Epoch {
+            group: g.clone(),
+            epoch: 1
+        })
+    );
+    assert_eq!(tell_owed(&tx, &mut owed), 0);
+    assert!(owed.is_empty());
+    assert_eq!(rx.recv().await, Some(MlsOut::RejoinRequested { group: g }));
+}
+
+/// Would catch (F14): the held events growing without bound, or a told-once
+/// event dropped while an epoch could be. Past the bound the oldest epoch
+/// goes first.
+#[tokio::test]
+async fn node_mls_held_events_are_bounded_and_drop_epochs_first() {
+    let (tx, _rx) = mpsc::channel(1);
+    let g = GroupRef::Chat { room: room() };
+    let mut owed: VecDeque<MlsOut> = VecDeque::new();
+    owed.push_back(MlsOut::Left { group: g.clone() });
+    for e in 0..MLS_EVENTS_OWED_MAX as u64 {
+        owed.push_back(MlsOut::Epoch {
+            group: g.clone(),
+            epoch: e,
+        });
+    }
+    // Three past the bound: the three oldest epochs go, `Left` and the
+    // request stay; then the queue takes `Left`.
+    owed.push_back(MlsOut::RejoinRequested { group: g.clone() });
+    owed.push_back(MlsOut::Epoch {
+        group: g.clone(),
+        epoch: u64::MAX,
+    });
+    assert_eq!(tell_owed(&tx, &mut owed), 3);
+    assert_eq!(owed.len(), MLS_EVENTS_OWED_MAX - 1);
+    assert!(owed
+        .iter()
+        .any(|e| matches!(e, MlsOut::RejoinRequested { .. })));
+    assert!(!owed
+        .iter()
+        .any(|e| matches!(e, MlsOut::Epoch { epoch: 0..=2, .. })));
+    assert!(owed
+        .iter()
+        .any(|e| matches!(e, MlsOut::Epoch { epoch: 3, .. })));
+}
+
+/// Would catch (F7): a read round run for every admitted row. Rows admitted
+/// every 20 ms for a second are read by about one round per read gap, not
+/// one each: at most the elapsed time over the gap, plus the round in flight
+/// and the last.
+#[tokio::test]
+async fn node_mls_admissions_are_read_once_per_read_gap() {
+    let mut l = lone("bob").await;
+    let _a = joined(&mut l).await;
+    let f0 = l.rounds().0;
+    let t0 = tokio::time::Instant::now();
+    for _ in 0..50 {
+        l.mesh.store_changed();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    l.full_round().await;
+    let elapsed = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let rounds = l.rounds().0 - f0;
+    assert!(
+        rounds <= elapsed / MLS_READ_GAP_MS + 2,
+        "{rounds} read rounds in {elapsed} ms"
+    );
     l.done().await;
 }
