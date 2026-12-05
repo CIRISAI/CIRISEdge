@@ -4,42 +4,93 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 
 ## 47.0.1
 
-**Not tagged yet.** 47.0.1 follows 47.0.0 on the same wire; a 47.0.1 node talks to a 47.0.0
-node. Server 0.6.0 releases on it, with persist 62.0.3 when that is tagged (47.0.1 is on
-persist v62.0.2 until then).
+**Not tagged yet.** 47.0.1 is the release Server 0.6.0 is built on. It is pinned to persist
+`v62.0.5` and CIRISVerify `v23.15.0` by tag, with CIRISKernel 0.6.22 through persist, and
+follows the Constitution's text at v1.0-rc23-pre17. **A 47.0.1 node is not a peer for a 47.0.0
+node:** persist 62.0.5 and 62.0.4 refuse each other's trace rows, and the MLS rows changed
+shape. Run 47.0.1 on every node that takes part.
 
 ### Added
+- **MLS for a room's chat group.** A room's members hold one MLS group; a member's device joins
+  from a Welcome, places its join row, and follows the group's Commits. Which Welcome gives a
+  device its start, whether a KeyPackage is spent, which branch a later Commit decides, and
+  when a leaf's vouch has ended are read from persist 62.0.5 (the Kernel's rules), with the
+  joiner stating the tree of the Commit its Welcome cites. A vouch's end is read in the
+  Commit's own past, and a Commit whose past names a row the node does not hold waits. The
+  host drives the runtime; the suite is the first suite (classical signatures, X-Wing KEM).
+  `FSD/CLASSICAL_SIGNATURES.md` states what this suite does and does not protect and how a
+  room moves to the composite suite.
+- **A row's disclosures travel with it.** A blinded row crosses bare; a peer that may read it
+  is served the row with its sealed disclosure set, as the store says that peer may read it
+  (`get_for_peer`). A set over 16 KiB is fetched in pieces on the bulk link. A node that holds
+  a row bare and later may read it asks for the set again.
+- **Replication and files on the bulk link.** Between two offering nodes that agree to it,
+  rows, chunked files and a call share the one unshaped media link; the shaped link carries
+  rows only. A file moves only against a signed receipt: a pull whose sender's receipt is not
+  held stays pending and keeps no bytes.
+- **Person rows on request.** `MeshHandle::fetch_person` asks a peer for the rows about a
+  person; the answer is what the store says the asking key may receive.
+- **Suspend and resume.** `suspend`, `resume` and `set_load_pressure` on the node: a suspended
+  node owns no wake-ups, time asleep counts toward no deadline, and a running call ends on
+  suspend.
+- **A running call reports itself.** Leg and stream statistics, timed events and a call
+  summary; the call hears the egress budget and round-trip time; own media is withheld while
+  the tree is draining or would send stale.
 - **A dial that cannot key is named and held.** A bring-up deadline names its cause at each
-  end, whoever closes the link first: `mesh_peer_handshake_timeout_no_route` at a dialler that
-  holds no route and got no Hello, `mesh_peer_handshake_timeout_dialler_silent` at a dialled end
-  that saw the link open and nothing more. `mesh_peer_handshake_timeout` is still the close
-  token. A destination whose dial ended with no anchor is held: it is not redialled on a
-  timer, only by an announce heard after a delay that starts at 60 s and doubles to 1 h, or at
-  once when the host asks for it, a route or key record for it lands, or a link to it is
-  attributed (`mesh_node_dial_held_no_anchor`, `mesh_node_dial_held_released`). This is a
-  derived reading of CC 5.3.3.10 step 6 and CC 5.4.6, recorded as a gap with the Constitution's
-  authors. Debug lines say why a dial started and when a link comes up or is keyed; they carry
-  no destination, address or key.
-- **The shaper is handed each row's family and size**, so the kernel's plane rule can run on
-  real rows. It is off (`node::ROW_FACTS_LIVE = false`) until replication on the bulk plane
-  exists; with it off every row rides as in 47.0.0.
+  end (`mesh_peer_handshake_timeout_no_route`, `mesh_peer_handshake_timeout_dialler_silent`).
+  A destination whose dial ended with no anchor is not redialled on a timer, only by an
+  announce heard after a delay that starts at 60 s and doubles to 1 h, or at once when the
+  host asks, a route or key record for it lands, or a link to it is attributed. Debug lines
+  carry no destination, address or key.
+- **The shaper is handed each row's family and size**; a row a shaped link cannot carry is
+  refused by name and bounded.
 
 ### Fixed
-- **The replication driver sleeps to its session's wake time.** A re-ask held back by its
-  interval waited for the next periodic tick (250 ms in production, 60 s in one test).
-- **A row too large for a shaped link is refused by name** (`mesh_plane_refused_frame_limit`)
-  instead of being dropped silently and re-wanted without end; the sender stops answering
-  after five wants per link and row (`mesh_row_refused_capped`).
+- **A device join is refused unless its signer is the key the link claims**
+  (`mesh_pairing_signer_not_claimed`).
+- **A link fold never leaves a pair unlinked**, and state a link carried for its peer survives
+  the fold.
+- **An engine error for one row on a Want is a counted Miss**
+  (`store_port_get_for_peer_unservable`); only a store that cannot answer now makes the session
+  wait. Before, any error held the asking peer's whole session.
+- **A re-want that reaches a session while the store is checking the same id is sent when the
+  check answers**, where it was dropped and counted as delivered.
+- **The replication driver sleeps to its session's wake time**, not to the next periodic tick.
+- **A refusal for a purged row is final** and never retried.
+- **Blob pulls:** a wake is taken before any deadline is read; a held-back want is not read as
+  silence; a pull toward a peer that can never get a bulk link ends by name.
 
 ### Known limits
-- Between two nodes that both shape (an offering pair), a file's blob bytes have no path:
-  the shaped link refuses blob frames by name and the media link carries calls only. A person
-  on two shaping nodes sees the file row arrive and its bytes not. This holds for 47.0.x until
-  the bulk link carries them. File rows of 64 KiB or less cross the shaped link; larger file
-  rows are refused by name (in 47.0.0 they were dropped silently and re-wanted in a loop).
-- Replication on the bulk plane (files and large rows on the media link between offering
-  peers) is in progress under the Constitution's ruling of 2026-12-01 and is not in 47.0.1 yet.
-- See `docs/FEATURES.md` "Known limits" for the full list.
+- **Room size.** A room on the first suite fits 190 members: the `mls:welcome` row for a 191st
+  is over persist's 1 MiB statement limit. On the composite suite the computed figure is about
+  95 members until the tree travels apart in chunks (#1063, #1071).
+- **MLS reads can wait on a row they do not depend on (persist 62.0.5).** A room that holds a
+  Commit, or a node that holds a leaf vouch, naming a row the node never receives stops that
+  room's (or, for a vouch, every room's) head, standing, delta, spent and start reads until
+  the row arrives. No node decides differently and nothing is lost; the reads answer again,
+  with no repair step, on the persist cut that carries its fix (CIRISPersist#1298; not yet
+  scheduled into a numbered cut). **The move to the composite suite starts only after the
+  node runs that cut**, because it runs through these reads in every room (#1074).
+- **A group keeps the tree of each of its newest 1,024 Commits.** The store's standing reading
+  needs every tree back to the group's first Commit or the reader's start, so past 1,024
+  Commits in one generation a reader's own head reads as not standing (#1075).
+- **A member applies a Commit by edge's own door**, which reads a lapsed or withdrawn vouch but
+  not every reason the Kernel gives (a revoked device, a seat that ended). The store's standing
+  reading is used for forks, spent KeyPackages and a joiner's start. Making it the one
+  authority for applying a Commit is #1075.
+- **A committer does not yet remove ended leaves on every Commit or cite the withdrawals it
+  follows**; the join row is placed but does not yet gate the device's other duties (#1075).
+- **A member that gains its reading right after a row arrived** gets the disclosure set by
+  asking again, three tries in a window; the bounded book, re-wants by audience and the
+  remaining review findings are #1073 and #1076.
+- **After a peer restarts**, the surviving link of a fold can be the dead one until the
+  transport's stale close (about 65 s), and the restarted peer spends dial tries in that
+  window (#1076).
+- **The MLS runtime drives a room's chat group only**; call groups are not on it yet (#1072).
+  Calls in a public room are refused by rule until CIRISConstitution#245 closes.
+- A trace body over 1 MiB stays on the node that ingested it (#1070).
+- See `docs/FEATURES.md` "Known limits" for the longer list, read at an earlier tree, and
+  #1072 for what was left out of the roll by name.
 
 ## 47.0.0
 
