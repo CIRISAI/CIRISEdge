@@ -4,7 +4,7 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 
 ## 47.0.1
 
-**Not tagged yet.** 47.0.1 is the release Server 0.6.0 is built on. It is pinned to persist
+47.0.1 is the release Server 0.6.0 is built on. It is pinned to persist
 `v62.1.0` and CIRISVerify `v23.15.0` by tag, with CIRISKernel 0.6.22 through persist, and
 follows the Constitution's text at v1.0-rc23-pre17. **A 47.0.1 node is not a peer for a 47.0.0
 node:** persist 62.1.0 and 62.0.4 refuse each other's trace rows, and the MLS rows changed
@@ -86,9 +86,17 @@ shape. Run 47.0.1 on every node that takes part.
   withdrawal, by any member, or by the move to the composite suite.
 - **A committer does not yet remove ended leaves on every Commit or cite the withdrawals it
   follows**; the join row is placed but does not yet gate the device's other duties (#1075).
-- **A member that gains its reading right after a row arrived** gets the disclosure set by
-  asking again, three tries in a window; the bounded book, re-wants by audience and the
-  remaining review findings are #1073 and #1076.
+- **KNOWN ISSUE: an invitee is sometimes not seated.** When a room's rows reach a node before
+  that node may read them (an invitee whose in-room binding concludes just after the
+  founder's rows arrive), the node holds the rows bare and asks again for their disclosure
+  set: three tries per row per 24 hours, the first at once and the others at least two
+  minutes apart. In a two-node measurement before this release's fix 5 of 16 pair rooms never
+  seated the invitee; with the fix in this release the same path passed 18 of 20 runs on one
+  core. It heals when a peer that holds the rows is in session at a try. It does not heal
+  while the only holder is away, and the tries can be spent on peers that do not hold the
+  rows, after which the row is not asked for again until the 24 hours end or the node
+  restarts. Asking only peers that hold the row, and not spending a try on nobody, is the
+  first change after this release (#1076, with #1073).
 - **After a peer restarts**, the surviving link of a fold can be the dead one until the
   transport's stale close (about 65 s), and the restarted peer spends dial tries in that
   window (#1076).
