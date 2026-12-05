@@ -178,7 +178,11 @@ pub trait LeafDoorPort: Send + Sync {
     /// with a `KeyDirectory` it supplies (the self-case thumbprint map, or a
     /// `KeyRecordDirectory` for a rotated or occurrence key); that function is in
     /// v23.10.0. A `Waiting` verdict is [`DoorRead::Waiting`], never a refusal;
-    /// so is a Commit at `at` whose instant the reader does not hold.
+    /// so is a Commit at `at` whose instant the reader does not hold, and so
+    /// is one whose causal past names any row the reader does not hold, by
+    /// any ref, `also.cites` included (CC v1.0-rc23-pre17: a row waits for
+    /// every row its refs name). An unheld withdrawal is never read as "no
+    /// end". At the pin this is persist's `MlsError::Waiting(row)`.
     ///
     /// # Errors
     /// [`DoorRead::Refused`] with the refusal the statement earns before the

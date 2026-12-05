@@ -662,6 +662,36 @@ impl Store {
         seen
     }
 
+    /// The first row the causal past of `at` names that this node does not
+    /// hold (CC pre17: a row waits for every row its refs name, `also.cites`
+    /// included). The roster head is not a row of this double (it holds no
+    /// roster rows), so it is not asked for.
+    fn unheld_in_past(&self, at: [u8; 32]) -> Option<[u8; 32]> {
+        let held: HashMap<[u8; 32], Facts> = self.rows().into_iter().collect();
+        let mut seen = HashSet::new();
+        let mut todo = vec![at];
+        while let Some(r) = todo.pop() {
+            if !seen.insert(r) {
+                continue;
+            }
+            let Some(f) = held.get(&r) else {
+                return Some(r);
+            };
+            match f {
+                Facts::Commit(c, _) => todo.extend(
+                    c.prev
+                        .iter()
+                        .chain(&c.further_prev)
+                        .chain(&c.spends)
+                        .map(|x| x.0),
+                ),
+                Facts::Withdraw { target, .. } => todo.push(*target),
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// The end of the vouch whose statement is `statement`, read at `at` as
     /// persist's `mls_leaf_vouches(room, leaf_key, at)` reads it: a
     /// withdrawal of it, or a later vouch by its signer for the same room,
@@ -685,6 +715,10 @@ impl Store {
                 at_ms,
             }),
             DoorAt::Commit(c) => {
+                // A Commit whose past names a row not held is not read yet.
+                if self.unheld_in_past(c).is_some() {
+                    return None;
+                }
                 let past = self.past_of(c);
                 let held: HashMap<[u8; 32], Facts> = self.rows().into_iter().collect();
                 let mine = held.get(&v).cloned();
@@ -3739,4 +3773,41 @@ async fn wire_a_removed_member_added_back_without_its_ask_gets_no_start() {
     );
     assert_eq!(b.wire.counted(MLS_WELCOME_NO_START), 1);
     assert!(!b.chat().await.unwrap().is_active().await);
+}
+
+// ---- A1: a Commit waits for every row its refs name (CC pre17) -------------
+
+/// Would catch (A1; CC pre17: a row waits for every row its refs name,
+/// `also.cites` included): a Commit naming a withdrawal the reader does not
+/// hold applied as if nothing had ended. Alice's Commit keeps bob's leaf and
+/// names, under cites, bob's withdrawal of his vouch; dave does not hold the
+/// withdrawal: the Commit waits at him (counted once), and once the
+/// withdrawal arrives it is not applied (it carries an ended leaf).
+#[tokio::test]
+async fn wire_a_commit_naming_an_unheld_withdrawal_waits_until_it_is_held() {
+    let w = world();
+    let (a, mut o) = seated(&w, &["bob", "dave"]).await;
+    let d = o.pop().unwrap();
+    let ed = d.epoch().await.unwrap();
+    let rc = a.chat().await.unwrap().rotate().await.unwrap();
+    let v = w.last_vouch_of("bob");
+    let wd = w.withdraw("bob", v);
+    d.store.hidden.lock().unwrap().insert(wd.0);
+    commit_by_hand_spending(
+        &a,
+        rc.commit(),
+        rc.prev().map(RowId),
+        rc.further_prev().iter().copied().map(RowId).collect(),
+        vec![wd],
+    )
+    .await;
+    d.tick(0).await;
+    d.tick(0).await;
+    assert_eq!(d.epoch().await, Some(ed), "it waits");
+    assert_eq!(d.wire.counted(MLS_COMMIT_WAITS_LEAF), 1, "counted once");
+    assert_eq!(d.wire.counted(MLS_COMMIT_CARRIES_ENDED_LEAF), 0);
+    d.store.hidden.lock().unwrap().remove(&wd.0);
+    d.tick(0).await;
+    assert_eq!(d.epoch().await, Some(ed), "not applied");
+    assert_eq!(d.wire.counted(MLS_COMMIT_CARRIES_ENDED_LEAF), 1);
 }

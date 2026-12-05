@@ -2522,6 +2522,13 @@ impl MlsWire {
                     Err(e) => match outcome_of(&e, true) {
                         // Not this material's Welcome: try the next.
                         Outcome::Nothing(_) => continue,
+                        // The door waits on the cited Commit's past (CC pre17:
+                        // a row waits for every row its refs name); where the
+                        // row it waits on is a `prev`/`further_prev` this node
+                        // does not hold, that is the device's wait, by name.
+                        Outcome::Waits(_) if unheld_prev.is_some() => {
+                            return WelcomeRead::Later(Some(MLS_WELCOME_WAITS_PREV))
+                        }
                         o => return self.welcome_outcome(o),
                     },
                 };
