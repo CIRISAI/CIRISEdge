@@ -414,17 +414,6 @@ pub struct DriverPulse {
     pub page_cap: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// A late reader's request that every session ask its peer for these held
-/// statements again. Each session answers on `reply` with how many of the ids
-/// its peer had named (the ones it asked for): none means nobody was asked.
-#[derive(Debug, Clone)]
-pub struct Rewant {
-    /// The statements.
-    pub ids: Vec<StatementId>,
-    /// One answer per session.
-    pub reply: tokio::sync::mpsc::UnboundedSender<u32>,
-}
-
 /// Settings for [`run_peer`].
 #[derive(Debug, Clone)]
 pub struct DriverConfig {
@@ -453,7 +442,7 @@ pub struct DriverConfig {
     /// The node's kick and page cap. `None`: the session has neither.
     pub pulse: Option<DriverPulse>,
     /// The late reader's re-wants, one per statement list, to every session.
-    pub rewants: Option<tokio::sync::broadcast::Sender<Rewant>>,
+    pub rewants: Option<tokio::sync::broadcast::Sender<Vec<StatementId>>>,
     /// The node's remembered final refusals (a deletion duty).
     pub finals: Option<Arc<FinalBook>>,
 }
@@ -577,7 +566,7 @@ struct Driver {
     /// The node's kick and page cap.
     pulse: Option<DriverPulse>,
     /// The late reader's re-wants, subscribed when the session runs.
-    rewants: Option<tokio::sync::broadcast::Sender<Rewant>>,
+    rewants: Option<tokio::sync::broadcast::Sender<Vec<StatementId>>>,
 }
 
 impl Driver {
@@ -918,11 +907,8 @@ impl Driver {
                     }
                 } => {
                     match r {
-                        Some(Ok(Rewant { ids, reply })) => {
-                            // The ids this peer named are the ones asked for.
-                            let asked = ids.iter().filter(|i| self.session.is_offered(i)).count();
+                        Some(Ok(ids)) => {
                             stop = self.handle(Event::WantAgain { ids }).await.err();
-                            let _ = reply.send(u32::try_from(asked).unwrap_or(u32::MAX));
                         }
                         // A lagging session misses some re-wants; the late
                         // reader asks again within its bound.

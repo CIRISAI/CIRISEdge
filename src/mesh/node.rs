@@ -2985,21 +2985,12 @@ struct NodeLateHost {
 
 #[async_trait::async_trait]
 impl LateHost for NodeLateHost {
-    async fn rewant(&self, ids: Vec<StatementId>) -> usize {
-        let Some(tx) = self.sh.driver_cfg.rewants.as_ref() else {
-            return 0;
-        };
-        let (reply, mut answers) = tokio::sync::mpsc::unbounded_channel();
-        let sessions = tx.send(super::driver::Rewant { ids, reply }).unwrap_or(0);
-        let mut reached = 0usize;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        for _ in 0..sessions {
-            match tokio::time::timeout_at(deadline, answers.recv()).await {
-                Ok(Some(n)) => reached += n as usize,
-                _ => break,
-            }
-        }
-        reached
+    fn rewant(&self, ids: Vec<StatementId>) -> usize {
+        self.sh
+            .driver_cfg
+            .rewants
+            .as_ref()
+            .map_or(0, |tx| tx.send(ids).unwrap_or(0))
     }
 
     async fn fetch(&self, row: RowId) -> u32 {
