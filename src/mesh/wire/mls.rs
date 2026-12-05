@@ -3065,6 +3065,7 @@ impl MlsWire {
                         joiner,
                         message,
                         commit: commit_row,
+                        voice: seat.voice,
                         asserted_at_ms: now_world,
                     },
                 )
@@ -3109,6 +3110,8 @@ impl MlsWire {
                     .map(|s| row_of_hex(s))
                     .collect::<Result<_, _>>()?,
                 group: gref.group_id()?,
+                call: gref.call_id(),
+                voice: seat.voice,
                 asserted_at_ms: now_world,
             };
             let st = self.rows.sign_commit(seat.signer.as_ref(), &req).await?;

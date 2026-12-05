@@ -687,6 +687,8 @@ mod tests {
             further_prev: Vec::new(),
             spends: Vec::new(),
             group,
+            call: None,
+            voice: MlsVoice::Public,
             asserted_at_ms: 1,
         }
     }

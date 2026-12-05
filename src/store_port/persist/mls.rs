@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 
 use ciris_persist::ask::mls::{MlsError, MlsGroup, MlsState as EngineState, Trees};
 use ciris_persist::ask::produce::mls::{
-    self as pm, CommitFacts, KeyPackageFacts, LeafVouchFacts, MlsRoom, VouchPlacement, WelcomeFacts,
+    self as pm, CommitFacts, CommitMls, KeyPackageFacts, LeafVouchFacts, MlsRoom, VouchPlacement,
+    WelcomeFacts,
 };
 use ciris_persist::ask::produce::{GroupKind, Pen, RoomVoice};
 use ciris_persist::federation::edition2::emit::Draft;
@@ -56,6 +57,21 @@ fn voice_digest(v: &MlsVoice) -> Option<[u8; 32]> {
     }
 }
 
+/// The one suite edge's room groups run (`rooms::mls::CIPHERSUITE_ID`,
+/// 0x004D = 77). Scratch pin: every MLS row states it.
+const SUITE: u64 = 77;
+
+/// The group generation edge states. Scratch pin: edge has no successor
+/// group, so every group is generation 0.
+const GEN: u64 = 0;
+
+/// Persist's voice for a row edge drafts. Scratch pin: a public room's row is
+/// `Public`; edge does not yet read `Engine::mls_signer_voice` for a device's
+/// `Roster` head (CC M10).
+fn room_voice(vd: Option<&[u8; 32]>) -> RoomVoice<'_> {
+    vd.map_or(RoomVoice::Public, RoomVoice::Private)
+}
+
 fn draft_of(d: &Draft) -> MlsDraft {
     MlsDraft {
         protected: d.protected.clone(),
@@ -64,9 +80,8 @@ fn draft_of(d: &Draft) -> MlsDraft {
     }
 }
 
-/// The reader's state as persist takes it. `s.me` is not passed: persist's
-/// reads take the reader's device once its head is built on Kernel 0.6.21
-/// (`branch_standing_from`, `commit_head_from`, `commit_delta_from`).
+/// The reader's state as persist takes it. `s.me` goes beside it, as the
+/// reads' `me: &[Key]` ([`me_of`]).
 fn state_of(s: &crate::store_port::mls::MlsState) -> EngineState {
     EngineState {
         trees: s
@@ -75,6 +90,15 @@ fn state_of(s: &crate::store_port::mls::MlsState) -> EngineState {
             .map(|(r, ks)| (EngineRowId(r.0), ks.clone()))
             .collect::<BTreeMap<_, _>>(),
         vouches: s.vouches.iter().map(|r| EngineRowId(r.0)).collect(),
+    }
+}
+
+/// The reader's device keys (`me`), as persist's `_from` reads take them: the
+/// one device edge states, or none.
+fn me_of(t: MlsTrees<'_>) -> Vec<String> {
+    match t {
+        MlsTrees::Stated(s) => s.me.iter().cloned().collect(),
+        MlsTrees::Unstated => Vec::new(),
     }
 }
 
@@ -109,17 +133,16 @@ impl PersistStore {
     ) -> Result<MlsDraft, PortError> {
         req.check_welcome_key()
             .map_err(|t| PortError::Unavailable(t.to_owned()))?;
-        if req.cites_commit.is_some() {
-            // The join row's cite: persist's producer takes it from 62.0.5
-            // (the roll's pin); 62.0.4 has no field for it.
-            return Err(unavailable("a KeyPackage's cite needs persist 62.0.5"));
-        }
         let vd = voice_digest(&req.voice);
+        let joined = req.cites_commit.map(|r| r.0);
         let facts = KeyPackageFacts {
             room: room_of(&req.room),
             message: &req.message,
-            voice: vd.as_ref().map_or(RoomVoice::Public, RoomVoice::Private),
+            voice: room_voice(vd.as_ref()),
+            suite: SUITE,
+            last_resort: crate::store_port::mls::message_is_last_resort(&req.message),
             kem_xwing_pubkey: req.kem_xwing_pubkey.as_deref(),
+            joined_at: joined.as_ref(),
             asserted_at_ms: req.asserted_at_ms,
         };
         pm::key_package(&pen_of(pen), &facts)
@@ -135,6 +158,7 @@ impl PersistStore {
         let prev = req.prev.map(|r| r.0);
         let further: Vec<[u8; 32]> = req.further_prev.iter().map(|r| r.0).collect();
         let spends: Vec<[u8; 32]> = req.spends.iter().map(|r| r.0).collect();
+        let vd = voice_digest(&req.voice);
         let facts = CommitFacts {
             room: room_of(&req.room),
             message: &req.message,
@@ -142,7 +166,13 @@ impl PersistStore {
             prev: prev.as_ref(),
             further_prev: &further,
             spends: &spends,
-            group: Some(&req.group),
+            mls: CommitMls {
+                gen: GEN,
+                suite: SUITE,
+            },
+            call: req.call.as_ref(),
+            tree: None,
+            voice: room_voice(vd.as_ref()),
             asserted_at_ms: req.asserted_at_ms,
         };
         pm::commit(&pen_of(pen), &facts)
@@ -155,10 +185,12 @@ impl PersistStore {
         req: &WelcomeDraft,
     ) -> Result<MlsDraft, PortError> {
         let commit = req.commit.0;
+        let vd = voice_digest(&req.voice);
         let facts = WelcomeFacts {
             joiner: &req.joiner,
             message: &req.message,
             commit: &commit,
+            voice: room_voice(vd.as_ref()),
             asserted_at_ms: req.asserted_at_ms,
         };
         pm::welcome(&pen_of(pen), &facts)
@@ -172,10 +204,14 @@ impl PersistStore {
     ) -> Result<MlsBlindDraft, PortError> {
         req.check_bounds()
             .map_err(|t| PortError::Unavailable(t.to_owned()))?;
-        let rooms: Vec<([u8; 32], &str)> =
-            req.rooms.iter().map(|(k, r)| (*k, r.as_str())).collect();
+        let rooms: Vec<(&[u8], &str)> = req
+            .rooms
+            .iter()
+            .map(|(k, r)| (k.as_slice(), r.as_str()))
+            .collect();
         let vd = voice_digest(&req.voice);
         let facts = LeafVouchFacts {
+            suite: SUITE,
             rooms: &rooms,
             valid_from_ms: req.valid_from_ms,
             valid_until_ms: req.valid_until_ms,
@@ -183,7 +219,7 @@ impl PersistStore {
                 MlsVouchPlacement::SelfCollective => VouchPlacement::SelfCollective,
                 MlsVouchPlacement::Room(r) => VouchPlacement::Room(room_of(r)),
             },
-            voice: vd.as_ref().map_or(RoomVoice::Public, RoomVoice::Private),
+            voice: room_voice(vd.as_ref()),
             asserted_at_ms: req.asserted_at_ms,
         };
         let b = pm::leaf_vouch(&pen_of(pen), &facts).map_err(unavailable)?;
@@ -202,15 +238,13 @@ impl PersistStore {
         use ciris_persist::present::k5::mls::CommitHead as H;
         let room = Self::mls_room(room)?;
         let owned = stated(trees);
+        let me = me_of(trees);
         let t = trees_of(trees, owned.as_ref());
-        let r = match &group {
-            MlsGroupSel::Chat => self.engine.mls_commit_head(&room, MlsGroup::Chat, t).await,
-            MlsGroupSel::Of(id) => {
-                self.engine
-                    .mls_commit_head(&room, MlsGroup::Of(id), t)
-                    .await
-            }
+        let sel = match &group {
+            MlsGroupSel::Chat => MlsGroup::Chat { gen: GEN },
+            MlsGroupSel::Of(id) => MlsGroup::Of(id),
         };
+        let r = self.engine.mls_commit_head(&room, &me, sel, t).await;
         match r {
             Ok(H::Empty) => Ok(CommitHeadAnswer::Empty),
             Ok(H::One(r)) => Ok(CommitHeadAnswer::One(RowId(r.0))),
@@ -230,10 +264,12 @@ impl PersistStore {
     ) -> Result<MlsRead<bool>, PortError> {
         let room = Self::mls_room(room)?;
         let owned = stated(trees);
+        let me = me_of(trees);
         read(
             self.engine
                 .mls_branch_standing(
                     &room,
+                    &me,
                     &EngineRowId(commit.0),
                     trees_of(trees, owned.as_ref()),
                 )
@@ -249,10 +285,12 @@ impl PersistStore {
     ) -> Result<MlsRead<MlsDelta>, PortError> {
         let room = Self::mls_room(room)?;
         let owned = stated(trees);
+        let me = me_of(trees);
         read(
             self.engine
                 .mls_commit_delta(
                     &room,
+                    &me,
                     &EngineRowId(commit.0),
                     trees_of(trees, owned.as_ref()),
                 )
@@ -444,11 +482,10 @@ impl PersistStore {
         group: MlsGroupSel,
         _cursor: Option<&MlsCursor>,
     ) -> Result<MlsPage<CommitRow>, PortError> {
-        // The chat group's MLS id (CC 5.1: SHA-256 over
-        // `["CEG-mls-group/2", room]`), not the room's own id: a Commit row
-        // that states no group is the chat group's.
-        let chat: [u8; 32] = ciris_verify_core::edition2::room::mls_group_id(room)
-            .map_err(|e| PortError::Unavailable(format!("not a room: {e:?}")))?;
+        // The chat group's MLS id at edge's generation (CC 5.1, Verify's
+        // `mls_group_id(room, gen)`), not the room's own id. A Commit's group
+        // is derived from its `mls.gen` and, on a call group's, its `call`.
+        let chat: [u8; 32] = pm::mls_group_id(room, GEN).map_err(unavailable)?;
         let want = match group {
             MlsGroupSel::Chat => chat,
             MlsGroupSel::Of(g) => g,
@@ -467,14 +504,22 @@ impl PersistStore {
             if !is_assertion(&p) || room_text_of(&p).as_deref() != Some(room) {
                 continue;
             }
-            let stated = bytes_of(&p, "group").and_then(|b| <[u8; 32]>::try_from(b).ok());
-            if stated.unwrap_or(chat) != want {
+            mls_derive(&mut p);
+            let Some(m) = p.mls.commit_mls else {
+                continue;
+            };
+            let derived = match &p.mls.call {
+                Some(c) => pm::mls_call_group_id(room, c, m.gen),
+                None => pm::mls_group_id(room, m.gen),
+            }
+            .map_err(unavailable)?;
+            if derived != want {
                 continue;
             }
+            let stated = p.mls.call.is_some().then_some(derived);
             let Some(message) = bytes_of(&p, "message") else {
                 continue;
             };
-            mls_derive(&mut p);
             items.push(CommitRow {
                 row: RowId(p.id.0),
                 committer: p.sub.clone(),

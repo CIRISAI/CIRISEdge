@@ -718,7 +718,11 @@ impl LeafDoorPort for NodeDoor {
         presentation: &[u8],
         at: DoorAt,
     ) -> Result<
-        (ciris_verify_core::edition2::VerifiedRow, VouchEnd),
+        (
+            ciris_verify_core::edition2::VerifiedRow,
+            VouchEnd,
+            crate::rooms::mls::leaf::VouchSigner,
+        ),
         crate::rooms::mls::leaf::DoorRead,
     > {
         if self.store.lacks_vouch(presentation) {
@@ -726,7 +730,7 @@ impl LeafDoorPort for NodeDoor {
                 ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal::Absent,
             ));
         }
-        let (row, _) = self.door.verified(presentation, at)?;
+        let (row, _, signer) = self.door.verified(presentation, at)?;
         let now = self.door.now.load(Ordering::SeqCst);
         // A Commit whose instant this node does not hold is not read yet.
         let mut end = self
@@ -735,7 +739,7 @@ impl LeafDoorPort for NodeDoor {
             .ok_or(crate::rooms::mls::leaf::DoorRead::Waiting)?;
         // A withdrawal a test told the door of directly is held everywhere.
         end.ended |= self.door.withdrawn_directly(presentation);
-        Ok((row, end))
+        Ok((row, end, signer))
     }
     fn count(&self, token: &'static str) {
         self.door.count(token);

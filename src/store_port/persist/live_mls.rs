@@ -114,6 +114,8 @@ impl Fx {
             further_prev: Vec::new(),
             spends,
             group,
+            call: None,
+            voice: MlsVoice::Public,
             asserted_at_ms: now_ms(),
         }
     }
@@ -203,6 +205,7 @@ async fn persist_adapter_a_welcome_is_placed_at_self_for_the_joiner_with_no_for_
                 joiner: "urn:ietf:params:oauth:ckt:sha-256:joiner".into(),
                 message: vec![9; 40],
                 commit: f.head,
+                voice: MlsVoice::Public,
                 asserted_at_ms: now_ms(),
             },
         )
@@ -593,6 +596,8 @@ impl World {
                     further_prev: further,
                     spends,
                     group: gref.group_id().unwrap(),
+                    call: gref.call_id(),
+                    voice: MlsVoice::Public,
                     asserted_at_ms: now_ms(),
                 },
             )
@@ -963,6 +968,7 @@ async fn persist_adapter_a_welcome_reaches_the_joiner_and_no_other_member() {
                 joiner: w.b.key.clone(),
                 message,
                 commit: c1,
+                voice: MlsVoice::Public,
                 asserted_at_ms: now_ms(),
             },
         )
@@ -1027,6 +1033,8 @@ async fn persist_adapter_a_row_drafted_for_a_member_but_signed_by_the_node_key_d
                     further_prev: Vec::new(),
                     spends: Vec::new(),
                     group: w.chat().group_id().unwrap(),
+                    call: None,
+                    voice: MlsVoice::Public,
                     asserted_at_ms: now_ms(),
                 },
             )

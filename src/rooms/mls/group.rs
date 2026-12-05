@@ -1311,7 +1311,7 @@ impl Names {
         {
             return hit.clone();
         }
-        if let Ok((row, _)) = self.door.verified(bytes, DoorAt::Now) {
+        if let Ok((row, _, _)) = self.door.verified(bytes, DoorAt::Now) {
             self.cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1371,7 +1371,7 @@ fn tree_keeps_no_ended_leaf(
         let Some(p) = presentation_of(&m.credential) else {
             continue;
         };
-        if let Ok((_, end)) = door.verified(p.as_bytes(), at) {
+        if let Ok((_, end, _)) = door.verified(p.as_bytes(), at) {
             if end.ended {
                 return Err(RoomGroupError::CarriesEndedLeaf);
             }

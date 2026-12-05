@@ -148,6 +148,12 @@ pub struct CommitDraft {
     /// The MLS group id, always stated (an absent one is read as the chat
     /// group's).
     pub group: [u8; 32],
+    /// The call id, on a call group's Commit (persist 62.0.5 writes the
+    /// payload member `call` and derives the group from it and `mls.gen`);
+    /// `None` on the chat group's.
+    pub call: Option<[u8; 32]>,
+    /// The signer's voice (`refs.also.voice`, CC M10).
+    pub voice: MlsVoice,
     /// When it is asserted, in milliseconds.
     pub asserted_at_ms: u64,
 }
@@ -161,6 +167,8 @@ pub struct WelcomeDraft {
     pub message: Vec<u8>,
     /// The Commit that added the joiner.
     pub commit: RowId,
+    /// The committer's voice (`refs.also.voice`, CC M10).
+    pub voice: MlsVoice,
     /// When it is asserted, in milliseconds.
     pub asserted_at_ms: u64,
 }
