@@ -1644,6 +1644,21 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
+    /// Draft a `withdraws` row of the member `pen`'s own leaf vouch, at the
+    /// room's scope, for `pen` to sign (a device's ask to be re-added).
+    ///
+    /// Waits on: persist `ask::produce::mls::withdraw` (62.0.5). The default answers `Unavailable` (a wait).
+    async fn mls_draft_withdraw(
+        &self,
+        pen: &mls::MlsPen,
+        req: &mls::WithdrawDraft,
+    ) -> Result<mls::MlsDraft, PortError> {
+        let _ = (pen, req);
+        Err(PortError::Unavailable(
+            "mls_draft_withdraw not provided".to_owned(),
+        ))
+    }
+
     /// Draft a leaf vouch (blind) for the member `pen` to sign.
     ///
     /// Waits on: persist `ask::produce::mls::leaf_vouch`. The default answers `Unavailable` (a wait).
@@ -1752,6 +1767,23 @@ pub trait StorePort: Send + Sync + 'static {
         let _ = (package, trees);
         Err(PortError::Unavailable(
             "mls_key_package_servable not provided".to_owned(),
+        ))
+    }
+
+    /// The held `withdraws` rows of members' own leaf vouches at `room`'s
+    /// scope that no Commit of `group` answers, in the store's order (oldest
+    /// first). A wait is [`mls::MlsRead::Waits`].
+    ///
+    /// Waits on: persist `Engine::mls_open_withdrawals` (62.0.5). The default answers `Unavailable` (a wait).
+    async fn mls_open_withdrawals(
+        &self,
+        room: &str,
+        group: mls::MlsGroupSel,
+        trees: mls::MlsTrees<'_>,
+    ) -> Result<mls::MlsRead<Vec<mls::WithdrawalRow>>, PortError> {
+        let _ = (room, group, trees);
+        Err(PortError::Unavailable(
+            "mls_open_withdrawals not provided".to_owned(),
         ))
     }
 

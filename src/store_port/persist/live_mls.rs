@@ -113,6 +113,7 @@ impl Fx {
             prev: None,
             further_prev: Vec::new(),
             spends,
+            cites: Vec::new(),
             group,
             asserted_at_ms: now_ms(),
         }
@@ -592,6 +593,7 @@ impl World {
                     prev,
                     further_prev: further,
                     spends,
+                    cites: Vec::new(),
                     group: gref.group_id().unwrap(),
                     asserted_at_ms: now_ms(),
                 },
@@ -1026,6 +1028,7 @@ async fn persist_adapter_a_row_drafted_for_a_member_but_signed_by_the_node_key_d
                     prev: None,
                     further_prev: Vec::new(),
                     spends: Vec::new(),
+                    cites: Vec::new(),
                     group: w.chat().group_id().unwrap(),
                     asserted_at_ms: now_ms(),
                 },

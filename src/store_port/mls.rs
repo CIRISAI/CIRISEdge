@@ -143,13 +143,55 @@ pub struct CommitDraft {
     pub prev: Option<RowId>,
     /// The sibling heads this node holds.
     pub further_prev: Vec<RowId>,
-    /// The KeyPackage rows it spends (the only rows it cites).
+    /// The KeyPackage rows it spends, under `refs.also.cites`.
     pub spends: Vec<RowId>,
+    /// The `withdraws` rows it answers (a device's ask to be re-added, CC
+    /// v1.0-rc23-pre16 5.1), under `refs.also.cites` beside the spends: at
+    /// most [`MLS_COMMIT_CITES_MAX`], oldest first. Empty on every other
+    /// Commit.
+    pub cites: Vec<RowId>,
     /// The MLS group id, always stated (an absent one is read as the chat
     /// group's).
     pub group: [u8; 32],
     /// When it is asserted, in milliseconds.
     pub asserted_at_ms: u64,
+}
+
+/// The most `withdraws` rows one Commit names under `refs.also.cites`: an
+/// adder holding more names the oldest this many and the rest in its next
+/// Commit. A received Commit naming more is not refused for it (no reader
+/// checks the count).
+pub const MLS_COMMIT_CITES_MAX: usize = 32;
+
+/// What to draft for a `withdraws` row of this device's own leaf vouch, placed
+/// at the room's scope: the device's ask to be re-added (CC v1.0-rc23-pre16
+/// 5.1, arm "Asked").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WithdrawDraft {
+    /// The room it is placed at.
+    pub room: MlsRoomRef,
+    /// The vouch row it withdraws (signed by the same member).
+    pub target: RowId,
+    /// The room's voice.
+    pub voice: MlsVoice,
+    /// When it is asserted, in milliseconds.
+    pub asserted_at_ms: u64,
+}
+
+/// A held `withdraws` row of a member's own leaf vouch, at a room's scope,
+/// that no Commit answers yet: no Commit of the group citing a KeyPackage of
+/// the member has it in its causal past.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WithdrawalRow {
+    /// The row.
+    pub row: RowId,
+    /// The member that signed it (and the vouch it withdraws).
+    pub member: String,
+    /// The vouch row it withdraws.
+    pub target: RowId,
+    /// Whether a held Commit of the group names it under `refs.also.cites`
+    /// (a removal that found no fresh KeyPackage to add back).
+    pub cited: bool,
 }
 
 /// What to draft for a Welcome row.
@@ -341,6 +383,9 @@ pub struct CommitRow {
     pub further_prev: Vec<RowId>,
     /// The KeyPackage rows it spends (`refs.also.cites`).
     pub spends: Vec<RowId>,
+    /// The other rows it names under `refs.also.cites` (the `withdraws` rows
+    /// it answers).
+    pub cites: Vec<RowId>,
 }
 
 /// A Welcome row as the store holds it.

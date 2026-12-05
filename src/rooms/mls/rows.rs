@@ -30,7 +30,7 @@ use super::ids::GroupRef;
 use super::state::RoomState;
 use crate::store_port::mls::{
     CommitDraft, CommitHeadAnswer, KeyPackageDraft, LeafVouchDraft, MlsBlindDraft, MlsDraft,
-    MlsGroupSel, MlsPen, MlsRead, MlsTrees, WelcomeDraft, MLS_COMMIT_GROUP_MISMATCH,
+    MlsGroupSel, MlsPen, MlsRead, MlsTrees, WelcomeDraft, WithdrawDraft, MLS_COMMIT_GROUP_MISMATCH,
     MLS_KEY_PACKAGE_NOT_SERVABLE, MLS_KEY_PACKAGE_NOT_SERVED_UNSTATED, MLS_ROW_DRAFTED,
     MLS_ROW_PUT, MLS_SIGNER_IS_NODE_KEY, MLS_STORE_WAITS, MLS_VOUCH_OUT_OF_BOUNDS,
 };
@@ -335,6 +335,21 @@ impl MlsRows {
     ) -> Result<Put, MlsRowError> {
         let pen = self.member_pen(signer).await?;
         let d = self.store.mls_draft_welcome(&pen, req).await?;
+        self.sign_put(signer, &d, Vec::new()).await
+    }
+
+    /// Draft, sign and put a `withdraws` row of this member's own leaf vouch
+    /// at the room's scope (a device's ask to be re-added).
+    ///
+    /// # Errors
+    /// [`MlsRowError`].
+    pub async fn put_withdraw(
+        &self,
+        signer: &dyn MlsRowSigner,
+        req: &WithdrawDraft,
+    ) -> Result<Put, MlsRowError> {
+        let pen = self.member_pen(signer).await?;
+        let d = self.store.mls_draft_withdraw(&pen, req).await?;
         self.sign_put(signer, &d, Vec::new()).await
     }
 
@@ -686,6 +701,7 @@ mod tests {
             prev: None,
             further_prev: Vec::new(),
             spends: Vec::new(),
+            cites: Vec::new(),
             group,
             asserted_at_ms: 1,
         }

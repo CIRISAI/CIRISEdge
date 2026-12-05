@@ -704,6 +704,12 @@ struct EpochLedger {
     /// that replaces this one starts without it.
     #[serde(default)]
     sends_held: Option<u8>,
+    /// This device's own leaf signature key, as of the last persist: a group
+    /// whose own leaf a Commit removed has no own leaf to name its signer, and
+    /// still loads after a restart by this key (J11 item C: a seated device
+    /// out of the tree keeps its group and asks to be re-added).
+    #[serde(default, with = "b64_opt")]
+    own_sig: Option<Vec<u8>>,
     creation: Option<GroupCreation>,
     /// CIRISEdge#697 (§4.3) — every Commit this node authored whose epoch is
     /// durable but which the host has not yet reported placed, keyed by the
@@ -1472,6 +1478,7 @@ impl RoomGroupInner {
         further_prev: Vec<RowId>,
     ) -> impl std::future::Future<Output = Result<RoomCommit, RoomGroupError>> + '_ {
         let blob = self.snapshot();
+        self.ledger.own_sig = Some(self.signer.to_public_vec());
         // CIRISEdge#697 — the outbox: a Commit this node authored enters the
         // ledger in the SAME write as its applied record, before the head moves, so a
         // restart that sees the new head also sees what it still owes the
@@ -2647,34 +2654,37 @@ async fn load_inner(
     // SignatureKeyPair. It came out of the same snapshot, so if
     // the group loaded but the signer did not, the snapshot is
     // internally inconsistent — fatal, not degraded.
-    let own_sig_pub = group
-        .own_leaf_node()
-        .ok_or_else(|| RoomGroupError::SignerMissing(room_id.to_string()))?
-        .signature_key()
-        .as_slice()
-        .to_vec();
-    let signer = SignatureKeyPair::read(provider.storage(), &own_sig_pub, SignatureScheme::ED25519)
-        .ok_or_else(|| RoomGroupError::SignerMissing(room_id.to_string()))?;
-    // The own member is the signer of the vouch this node's leaf carries, read
-    // back from the same snapshot, so a reload names itself the way its peers
-    // do. The port reads the presentation; the term is not the load's to check.
-    let names = Arc::new(Names::new(Arc::clone(&door)));
-    let own_credential = group
-        .own_leaf_node()
-        .ok_or_else(|| RoomGroupError::SignerMissing(room_id.to_string()))?
-        .credential()
-        .clone();
-    door.verified(own_credential.serialized_content(), DoorAt::Now)
-        .map(|_| ())
-        .map_err(|e| match e {
-            DoorRead::Refused(r) => RoomGroupError::LeafRefused(r),
-            DoorRead::Waiting => RoomGroupError::LeafWaiting,
-        })?;
     let mut ledger: EpochLedger = match store.group_state_get(room_id, LEDGER_SLOT).await? {
         Some(blob) => serde_json::from_slice(&blob)
             .map_err(|e| RoomGroupError::LedgerMalformed(format!("decode: {e}")))?,
         None => EpochLedger::default(),
     };
+    // A group a Commit removed this device from has no own leaf: its signer is
+    // the key the ledger kept at the last persist, and it has no own vouch to
+    // read (J11 item C). A group with an own leaf reads its signer from it.
+    let names = Arc::new(Names::new(Arc::clone(&door)));
+    let signer = if let Some(own) = group.own_leaf_node() {
+        let own_sig_pub = own.signature_key().as_slice().to_vec();
+        // The own member is the signer of the vouch this node's leaf carries,
+        // read back from the same snapshot, so a reload names itself the way
+        // its peers do. The port reads the presentation; the term is not the
+        // load's to check.
+        door.verified(own.credential().serialized_content(), DoorAt::Now)
+            .map(|_| ())
+            .map_err(|e| match e {
+                DoorRead::Refused(r) => RoomGroupError::LeafRefused(r),
+                DoorRead::Waiting => RoomGroupError::LeafWaiting,
+            })?;
+        SignatureKeyPair::read(provider.storage(), &own_sig_pub, SignatureScheme::ED25519)
+    } else if group.is_active() {
+        None
+    } else {
+        ledger
+            .own_sig
+            .as_ref()
+            .and_then(|k| SignatureKeyPair::read(provider.storage(), k, SignatureScheme::ED25519))
+    }
+    .ok_or_else(|| RoomGroupError::SignerMissing(room_id.to_string()))?;
     // CIRISEdge#697 — never hand the host a Commit its own group does not
     // hold: a crash between the ledger write and the head move leaves an
     // outbox entry for an epoch the head never reached.
@@ -3315,6 +3325,34 @@ impl RoomGroup {
         guard.commit_readd(key_id, key_package, now_ms()).await
     }
 
+    /// Answer devices' asks to be re-added (CC v1.0-rc23-pre16 5.1), in ONE
+    /// Commit: remove every leaf of each of `removes` and add each of `adds`
+    /// from its KeyPackage (a device's fresh leaf). The Welcome admits the
+    /// added members. Either list may be empty, not both.
+    ///
+    /// # Errors
+    /// [`RoomGroupError::MemberNotFound`] where nothing is named, or a member
+    /// in `removes` holds no leaf; [`RoomGroupError::CiphersuiteMismatch`];
+    /// the door's refusal of a new leaf; [`RoomGroupError::HeadNotPlaced`];
+    /// an MLS failure (nothing advanced).
+    pub async fn rejoin_members(
+        &self,
+        removes: &[String],
+        adds: Vec<(String, KeyPackage)>,
+    ) -> Result<RoomCommit, RoomGroupError> {
+        for (key_id, kp) in &adds {
+            let got = u16::from(kp.ciphersuite());
+            if got != CIPHERSUITE_ID {
+                return Err(RoomGroupError::CiphersuiteMismatch {
+                    key_id: key_id.clone(),
+                    got,
+                });
+            }
+        }
+        let mut guard = self.inner.lock().await;
+        guard.commit_rejoin(removes, adds, now_ms()).await
+    }
+
     /// Renew this node's own leaf: a self-update that replaces the leaf's
     /// signature key with `new_signer`'s and its credential with a fresh vouch
     /// (`presentation`), signed by the old leaf key. CC 5.1 (R11): a leaf whose
@@ -3686,6 +3724,66 @@ impl RoomGroupInner {
         self.member_joins.insert(key_id.to_string(), at);
         self.door.count(MLS_STALE_LEAF_READDED);
         self.persist_and_seal(commit, welcome, vec![key_id.to_string()], prev, further)
+            .await
+    }
+
+    /// Remove the leaves of `removes` and add `adds`, in one Commit.
+    async fn commit_rejoin(
+        &mut self,
+        removes: &[String],
+        adds: Vec<(String, KeyPackage)>,
+        at: DateTime<Utc>,
+    ) -> Result<RoomCommit, RoomGroupError> {
+        if removes.is_empty() && adds.is_empty() {
+            return Err(RoomGroupError::MemberNotFound(String::new()));
+        }
+        for (key_id, kp) in &adds {
+            self.check_door(
+                kp.leaf_node().credential(),
+                kp.leaf_node().signature_key().as_slice(),
+                Some(key_id),
+            )?;
+        }
+        let idx = removes
+            .iter()
+            .map(|m| self.leaf_of(m))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (prev, further) = self.author_prev()?;
+        let added: Vec<String> = adds.iter().map(|(k, _)| k.clone()).collect();
+        let packages: Vec<KeyPackage> = adds.into_iter().map(|(_, kp)| kp).collect();
+        let signer = &self.signer;
+        let bundle =
+            crypto_panic::guard_group_op(&mut self.provider, &mut self.group, |group, provider| {
+                let bundle = group
+                    .commit_builder()
+                    .propose_removals(idx)
+                    .propose_adds(packages)
+                    .load_psks(provider.storage())
+                    .map_err(|e| RoomGroupError::AddFailed(format!("{e:?}")))?
+                    .build(provider.rand(), provider.crypto(), signer, |_| true)
+                    .map_err(|e| RoomGroupError::AddFailed(format!("{e:?}")))?
+                    .stage_commit(provider)
+                    .map_err(|e| RoomGroupError::AddFailed(format!("{e:?}")))?;
+                group.merge_pending_commit(provider).map_err(|e| {
+                    RoomGroupError::AddFailed(format!("merge_pending_commit: {e:?}"))
+                })?;
+                Ok::<_, RoomGroupError>(bundle)
+            })
+            .map_err(RoomGroupError::CryptoPanic)??;
+        let commit = serialize_mls_message(bundle.commit())?;
+        let welcome = bundle
+            .to_welcome_msg()
+            .map(|m| serialize_mls_message(&m))
+            .transpose()?;
+        self.record_applied(None, prev, false);
+        #[cfg(test)]
+        self.place_for_test(&commit);
+        let after = self.credential_ids();
+        self.member_joins.retain(|m, _| after.contains(m));
+        for k in &added {
+            self.member_joins.insert(k.clone(), at);
+        }
+        self.persist_and_seal(commit, welcome, added, prev, further)
             .await
     }
 

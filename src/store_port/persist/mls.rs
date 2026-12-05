@@ -131,6 +131,13 @@ impl PersistStore {
         pen: &MlsPen,
         req: &CommitDraft,
     ) -> Result<MlsDraft, PortError> {
+        if !req.cites.is_empty() {
+            // The withdrawals a re-add answers: persist's producer names them
+            // under `refs.also.cites` from 62.0.5 (the roll's pin).
+            return Err(unavailable(
+                "a Commit's withdrawal cites need persist 62.0.5",
+            ));
+        }
         let head = req.head.0;
         let prev = req.prev.map(|r| r.0);
         let further: Vec<[u8; 32]> = req.further_prev.iter().map(|r| r.0).collect();
@@ -484,6 +491,9 @@ impl PersistStore {
                 prev: p.mls.prev.map(|r| RowId(r.0)),
                 further_prev: p.mls.further_prev.iter().map(|r| RowId(r.0)).collect(),
                 spends: p.mls.cites.iter().map(|r| RowId(r.0)).collect(),
+                // 62.0.4 names no withdrawal under a Commit's cites (its
+                // producer takes none); every cite reads as a spend.
+                cites: Vec::new(),
             });
         }
         Ok(MlsPage { items, next: None })
