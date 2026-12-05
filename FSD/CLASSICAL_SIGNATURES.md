@@ -11,8 +11,8 @@ before the roll) and M1 (the ruling this document implements for MLS, 2026-12-05
 `edition2/leaf_vouch.rs`; persist's `ask/produce/mls.rs`.
 
 The rulings cited here by id (M1 to M10) are merged into CC at the tag v1.0-rc23-pre13 (commit
-835509a2). Where this document and
-that text differ, the text governs.
+835509a2). M11″, M12 and M13 are merged at the tag v1.0-rc23-pre14 (commit 4007c95d), the text the roll
+is frozen on with Kernel 0.6.21. Where this document and that text differ, the text governs.
 
 **The one sentence this document makes structural:** in edge 47 no classical-only signature decides
 anything by itself. Each one is either evidence inside a statement the composite signs, or it
