@@ -1063,3 +1063,261 @@ async fn persist_adapter_a_row_drafted_for_a_member_but_signed_by_the_node_key_d
         "a node-signed Commit is no head (put answered {outcome:?}): {h:?}"
     );
 }
+
+// ---- Scratch probes (persist 62.0.5 mls-step head; never merged) ---------
+
+fn me_state(trees: &[(RowId, Vec<String>)], vouches: &[RowId], me: &str) -> MlsState {
+    MlsState {
+        me: Some(me.to_owned()),
+        ..state(trees, vouches)
+    }
+}
+
+async fn probe_welcome(w: &World, commit: RowId, joiner: &str) -> RowId {
+    let message = ciris_verify_core::cde::encode(&Value::Array(vec![
+        Value::Bytes(vec![7; 1120]),
+        Value::Bytes(vec![9; 48]),
+    ]));
+    let put = w
+        .rows
+        .put_welcome(
+            &w.sa,
+            &WelcomeDraft {
+                joiner: joiner.to_owned(),
+                message,
+                commit,
+                voice: MlsVoice::Public,
+                asserted_at_ms: now_ms(),
+            },
+        )
+        .await
+        .expect("a welcome");
+    assert_eq!(put.outcome, PutOutcome::Admitted, "the welcome is admitted");
+    w.p.store.id_of(&put.statement).await.unwrap().unwrap().1
+}
+
+/// Probe P1: the join row. A KeyPackage citing a held Commit is drafted with
+/// exactly one `refs.also.cites` and admitted; one citing an unheld row is
+/// held as a wait, not refused.
+#[tokio::test]
+async fn scratch_probe_p1_join_row_cite() {
+    let w = world(0x90).await;
+    let m = mls_commits(&w.chat(), 1).await;
+    let c1 = w
+        .commit(&w.sa, &w.chat(), &m[0], None, vec![], vec![])
+        .await;
+    let req = |cite: RowId, msg: &[u8]| KeyPackageDraft {
+        room: w.room(),
+        message: msg.to_vec(),
+        voice: MlsVoice::Public,
+        kem_xwing_pubkey: Some(vec![5; 1216]),
+        cites_commit: Some(cite),
+        asserted_at_ms: now_ms(),
+    };
+    let d =
+        w.p.store
+            .mls_draft_key_package(
+                &MlsPen {
+                    kid: w.c.kid,
+                    iss: w.c.key.clone(),
+                },
+                &req(c1, b"kp-join"),
+            )
+            .await
+            .expect("drafted");
+    let p = decode(&d);
+    let refs = p.get_text("refs").expect("refs");
+    let cites = refs
+        .get_text("also")
+        .and_then(|a| a.get_text("cites"))
+        .and_then(Value::as_array)
+        .map(<[Value]>::len);
+    assert_eq!(cites, Some(1), "exactly one also.cites: {refs:?}");
+    let put = w
+        .rows
+        .put_key_package(&w.sc, &req(c1, b"kp-join"))
+        .await
+        .expect("put");
+    assert_eq!(put.outcome, PutOutcome::Admitted, "held cite: admitted");
+    let put = w
+        .rows
+        .put_key_package(&w.sc, &req(RowId([0xAB; 32]), b"kp-join-2"))
+        .await
+        .expect("put");
+    eprintln!("P1 unheld cite outcome: {:?}", put.outcome);
+    assert!(
+        !matches!(put.outcome, PutOutcome::Refused { .. }),
+        "an unheld cite waits, it is not refused: {:?}",
+        put.outcome
+    );
+}
+
+/// Probe P2: the Joiner start (Kernel M13' arm (a)). b, who signed no Commit
+/// of the group, holds a Welcome citing c2 (c2 extends c1). b states a tree
+/// for c2 only. With `me` = b, c2 stands and is the head; without `me` it
+/// does not. Its delta is read and printed (persist announced: a start whose
+/// prev IS held reads the plain delta).
+#[tokio::test]
+async fn scratch_probe_p2_joiner_start_reads_with_me() {
+    let w = world(0x94).await;
+    let m = mls_commits(&w.chat(), 2).await;
+    let c1 = w
+        .commit(&w.sa, &w.chat(), &m[0], None, vec![], vec![])
+        .await;
+    let kp_c = w.key_package(&w.sc, b"kp-of-c-join").await;
+    let c2 = w
+        .commit(&w.sa, &w.chat(), &m[1], Some(c1), vec![], vec![kp_c])
+        .await;
+    // c: seated at the head, vouched, signed no Commit of the group.
+    let welcome = probe_welcome(&w, c2, &w.c.key).await;
+    let store = &w.p.store;
+    let tree = vec![w.a.key.clone(), w.c.key.clone()];
+    let with_me = me_state(&[(c2, tree.clone())], &w.vouches, &w.c.key);
+    let without = state(&[(c2, tree)], &w.vouches);
+    let s_me = store
+        .mls_branch_standing(&w.text, &c2, MlsTrees::Stated(&with_me))
+        .await
+        .unwrap();
+    let s_no = store
+        .mls_branch_standing(&w.text, &c2, MlsTrees::Stated(&without))
+        .await
+        .unwrap();
+    let h_me = store
+        .mls_commit_head(&w.text, MlsGroupSel::Chat, MlsTrees::Stated(&with_me))
+        .await
+        .unwrap();
+    let d_me = store
+        .mls_commit_delta(&w.text, &c2, MlsTrees::Stated(&with_me))
+        .await;
+    let starts = store
+        .mls_welcome_starts(
+            &w.text,
+            MlsGroupSel::Chat,
+            &crate::store_port::mls::WelcomeRow {
+                row: welcome,
+                committer: w.a.key.clone(),
+                joiner: w.c.key.clone(),
+                commit: c2,
+                message: Vec::new(),
+            },
+            MlsTrees::Stated(&with_me),
+        )
+        .await;
+    eprintln!(
+        "P2 standing(me)={s_me:?} standing(no me)={s_no:?} head(me)={h_me:?} delta(me)={d_me:?} edge interim welcome_starts={starts:?}"
+    );
+    assert_eq!(s_me, MlsRead::Answer(true), "a start stands for its joiner");
+    assert_eq!(
+        h_me,
+        CommitHeadAnswer::One(c2),
+        "the start is the joiner's head"
+    );
+    assert_ne!(
+        s_no,
+        MlsRead::Answer(true),
+        "without me c2 has no tree for c1"
+    );
+}
+
+/// Probe P3: persist's `mls_welcome_counts` on a Welcome whose Commit is held,
+/// and the same read never answers for a Welcome not held.
+#[tokio::test]
+async fn scratch_probe_p3_welcome_counts() {
+    let w = world(0x98).await;
+    let m = mls_commits(&w.chat(), 1).await;
+    let kp_c = w.key_package(&w.sc, b"kp-of-c-join").await;
+    let c1 = w
+        .commit(&w.sa, &w.chat(), &m[0], None, vec![], vec![kp_c])
+        .await;
+    let welcome = probe_welcome(&w, c1, &w.c.key).await;
+    // The same Commit's Welcome to b (not seated, no KeyPackage cited).
+    let welcome_b = probe_welcome(&w, c1, &w.b.key).await;
+    let st = me_state(
+        &[(c1, vec![w.a.key.clone(), w.c.key.clone()])],
+        &w.vouches,
+        &w.c.key,
+    );
+    let engine = &w.p.store.engine;
+    let to_engine = |s: &MlsState| ciris_persist::ask::mls::MlsState {
+        trees: s
+            .trees
+            .iter()
+            .map(|(r, k)| (EngineRow(r.0), k.clone()))
+            .collect(),
+        vouches: s.vouches.iter().map(|r| EngineRow(r.0)).collect(),
+    };
+    let es = to_engine(&st);
+    let counts = engine
+        .mls_welcome_counts(
+            &EngineRow(welcome.0),
+            ciris_persist::ask::mls::Trees::Stated(&es),
+        )
+        .await;
+    let unstated = engine
+        .mls_welcome_counts(
+            &EngineRow(welcome.0),
+            ciris_persist::ask::mls::Trees::Unstated,
+        )
+        .await;
+    let missing = engine
+        .mls_welcome_counts(
+            &EngineRow([0xCD; 32]),
+            ciris_persist::ask::mls::Trees::Stated(&es),
+        )
+        .await;
+    let counts_b = engine
+        .mls_welcome_counts(
+            &EngineRow(welcome_b.0),
+            ciris_persist::ask::mls::Trees::Stated(&es),
+        )
+        .await;
+    let interim_b =
+        w.p.store
+            .mls_welcome_starts(
+                &w.text,
+                MlsGroupSel::Chat,
+                &crate::store_port::mls::WelcomeRow {
+                    row: welcome_b,
+                    committer: w.a.key.clone(),
+                    joiner: w.b.key.clone(),
+                    commit: c1,
+                    message: Vec::new(),
+                },
+                MlsTrees::Stated(&me_state(&[], &[], &w.b.key)),
+            )
+            .await;
+    eprintln!("P3 welcome to b: persist counts={counts_b:?} edge interim start={interim_b:?}");
+    eprintln!(
+        "P3 counts(stated)={counts:?} counts(unstated)={unstated:?} counts(unheld)={missing:?}"
+    );
+    assert!(matches!(counts, Ok(true)), "{counts:?}");
+    assert!(
+        matches!(missing, Err(ciris_persist::ask::mls::MlsError::Waiting(_))),
+        "an unheld Welcome waits: {missing:?}"
+    );
+}
+
+/// Probe P4: a member who is not a joiner. a signed c1; a Welcome for a's
+/// key citing c2 must make no start (arm (a) fails: a signed a Commit of the
+/// group). With a tree for c2 only, c2 is read by the full reading.
+#[tokio::test]
+async fn scratch_probe_p4_a_member_is_not_a_joiner() {
+    let w = world(0x9c).await;
+    let m = mls_commits(&w.chat(), 2).await;
+    let c1 = w
+        .commit(&w.sa, &w.chat(), &m[0], None, vec![], vec![])
+        .await;
+    let c2 = w
+        .commit(&w.sc, &w.chat(), &m[1], Some(c1), vec![], vec![])
+        .await;
+    let _welcome = probe_welcome(&w, c2, &w.a.key).await;
+    let tree = vec![w.a.key.clone(), w.c.key.clone()];
+    let with_me = me_state(&[(c2, tree)], &w.vouches, &w.a.key);
+    let s =
+        w.p.store
+            .mls_branch_standing(&w.text, &c2, MlsTrees::Stated(&with_me))
+            .await
+            .unwrap();
+    eprintln!("P4 standing(me=a, tree for c2 only)={s:?}");
+    assert_ne!(s, MlsRead::Answer(true), "a is no joiner: c2 is no start");
+}
