@@ -2050,6 +2050,114 @@ impl StorePort for PersistStore {
     ) -> Result<crate::store_port::mls::MlsPage<crate::store_port::mls::CommitRow>, PortError> {
         self.mls_commits_after_impl(room, group, cursor).await
     }
+
+    async fn feed_tail(&self) -> Result<Option<Cursor>, PortError> {
+        // persist stamps each admission with its host clock, never below one
+        // already handed out (`next_admitted_us`), and a released held row is
+        // stamped again. A position a minute before now is at or before the
+        // tail; the minute's overlap re-reads a few statements, harmlessly.
+        // A clock stepped back more than that misses the admissions in the
+        // step until the next lap.
+        let now = ciris_persist::host::clock::now().timestamp_micros();
+        Ok(Some(Cursor {
+            admitted_us: now.saturating_sub(FEED_TAIL_OVERLAP_US),
+            statement_id: [0; 32],
+        }))
+    }
+
+    async fn reading_rights_fingerprint(&self) -> Result<[u8; 32], PortError> {
+        reading_rights_fingerprint(self.dir().as_ref()).await
+    }
+}
+
+/// How far before now [`StorePort::feed_tail`] starts, in microseconds.
+const FEED_TAIL_OVERLAP_US: i64 = 60_000_000;
+
+/// The owner-binding family, as persist's audience read gathers it.
+/// TODO(#1073): persist's own reading-rights read replaces this spelling.
+const OWNERSHIP_FAMILY: &str = "ownership:{relation}:{target_kind}:{version}";
+/// The membership family, as persist's seat lane gathers it.
+/// TODO(#1073): as above.
+const MEMBERSHIP_FAMILY: &str = "membership:{stage}";
+
+/// [`StorePort::reading_rights_fingerprint`] over persist's indexed reads.
+/// TODO(#1073): an interim until persist answers it itself.
+async fn reading_rights_fingerprint(dir: &dyn FederationDirectory) -> Result<[u8; 32], PortError> {
+    use ciris_persist::ask::rows::rows_about_in_family;
+    use ciris_persist::ask::seats::{owner_reading, person_keys, person_of_key, AskError};
+    use ciris_verify_core::namespace_match::family_id;
+    use sha2::{Digest, Sha256};
+
+    fn ask(e: AskError) -> PortError {
+        PortError::Unavailable(format!("reading rights: {e}"))
+    }
+    let mut h = Sha256::new();
+    let Some(me) = dir.node_key_id() else {
+        return Ok(h.finalize().into());
+    };
+    // Each row with how many voices are held: a binding concluded by a
+    // second voice changes the digest.
+    async fn rows_into(
+        dir: &dyn FederationDirectory,
+        h: &mut Sha256,
+        tag: &[u8],
+        family: &str,
+        sub: &str,
+    ) -> Result<Vec<ciris_persist::federation::edition2::names::RowId>, PortError> {
+        let rows = rows_about_in_family(dir, &family_id(family), sub)
+            .await
+            .map_err(|e| PortError::Unavailable(format!("reading rights: {e}")))?;
+        h.update(tag);
+        h.update(sub.as_bytes());
+        h.update((rows.len() as u64).to_be_bytes());
+        for r in &rows {
+            let voices = dir.edition2_voices(r).await.map_err(|e| port_error(&e))?;
+            h.update(r.0);
+            h.update((voices.len() as u64).to_be_bytes());
+        }
+        Ok(rows)
+    }
+    let bindings = rows_into(dir, &mut h, b"own", OWNERSHIP_FAMILY, &me).await?;
+    let mut keys: BTreeSet<String> = BTreeSet::from([me.clone()]);
+    match owner_reading(dir, &me, &bindings).await {
+        Ok(r) => {
+            h.update(b"owner");
+            h.update(r.owner.as_deref().unwrap_or("").as_bytes());
+            for l in &r.live {
+                h.update(l.0);
+            }
+            if let Some(owner) = r.owner {
+                let person = person_of_key(dir, &owner)
+                    .await
+                    .map_err(ask)?
+                    .unwrap_or_else(|| owner.clone());
+                h.update(b"person");
+                h.update(person.as_bytes());
+                for k in person_keys(dir, &person).await.map_err(ask)? {
+                    keys.insert(k);
+                }
+                keys.insert(owner);
+                keys.insert(person);
+            }
+        }
+        // An incomplete set is a state of its own: what it waits on.
+        Err(AskError::Waiting { lacks, .. }) => {
+            h.update(b"owner-waits");
+            for l in &lacks {
+                h.update(l.0);
+            }
+        }
+        Err(e) => return Err(ask(e)),
+    }
+    h.update(b"keys");
+    for k in &keys {
+        h.update(k.as_bytes());
+        h.update([0]);
+    }
+    for k in &keys {
+        rows_into(dir, &mut h, b"member", MEMBERSHIP_FAMILY, k).await?;
+    }
+    Ok(h.finalize().into())
 }
 
 #[cfg(test)]
