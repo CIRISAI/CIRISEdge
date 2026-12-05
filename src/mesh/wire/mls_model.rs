@@ -175,7 +175,9 @@ impl Model {
     /// `welcome_counts` reads it: the cited Commit held, signed by the
     /// Welcome's signer, citing a KeyPackage of the joiner, the joiner seated
     /// at its roster head, and every leaf of its tree vouched by a vouch in
-    /// force at its instant that has not ended in its past.
+    /// force at its instant that has not ended in its past. A tree the reader
+    /// does not state does not count (Kernel 0.6.22 `Stands::core`: no tree,
+    /// "does not stand"), never "skip the tree checks".
     pub(crate) fn welcome_counts(&self, w: &str) -> Read<bool> {
         let Some(wr) = self.rows.get(w) else {
             return Read::Wait(w.to_owned());
@@ -208,20 +210,21 @@ impl Model {
             Some(Seated::Keys(k)) if !k.contains(sub) => return Read::Answer(false),
             _ => {}
         }
-        if let Some(leaves) = leaves {
-            let past = self.past(&c.id);
-            for leaf in leaves {
-                let vouched = self.rows.values().any(|v| match &v.kind {
-                    Kind::Vouch {
-                        leaf: l,
-                        from,
-                        until,
-                    } => l == leaf && *from <= *at && *at < *until && !self.ended_in(v, &past),
-                    _ => false,
-                });
-                if !vouched {
-                    return Read::Answer(false);
-                }
+        let Some(leaves) = leaves else {
+            return Read::Answer(false);
+        };
+        let past = self.past(&c.id);
+        for leaf in leaves {
+            let vouched = self.rows.values().any(|v| match &v.kind {
+                Kind::Vouch {
+                    leaf: l,
+                    from,
+                    until,
+                } => l == leaf && *from <= *at && *at < *until && !self.ended_in(v, &past),
+                _ => false,
+            });
+            if !vouched {
+                return Read::Answer(false);
             }
         }
         Read::Answer(true)

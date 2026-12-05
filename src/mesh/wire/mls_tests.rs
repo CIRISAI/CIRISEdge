@@ -51,6 +51,13 @@ enum Facts {
         iss: String,
         target: [u8; 32],
     },
+    /// A key revocation by `iss` of its own key, ending its rows `ends`. The
+    /// Kernel's reading ends a vouch by it (CC M13 item 6); edge's leaf door
+    /// reads withdrawals only, so in this double only the model reads it.
+    Revoke {
+        iss: String,
+        ends: Vec<[u8; 32]>,
+    },
 }
 
 #[derive(Default)]
@@ -228,6 +235,14 @@ impl Store {
                     Vec::new(),
                     Kind::Withdraw {
                         target: hex::encode(target),
+                    },
+                ),
+                Facts::Revoke { iss, ends } => (
+                    iss.clone(),
+                    Vec::new(),
+                    Kind::Revoke {
+                        key: iss,
+                        ends: ends.iter().map(hex::encode).collect(),
                     },
                 ),
             };
@@ -752,7 +767,11 @@ impl LeafDoorPort for NodeDoor {
         presentation: &[u8],
         at: DoorAt,
     ) -> Result<
-        (ciris_verify_core::edition2::VerifiedRow, VouchEnd),
+        (
+            ciris_verify_core::edition2::VerifiedRow,
+            VouchEnd,
+            crate::rooms::mls::leaf::VouchSigner,
+        ),
         crate::rooms::mls::leaf::DoorRead,
     > {
         if self.store.lacks_vouch(presentation) {
@@ -760,7 +779,7 @@ impl LeafDoorPort for NodeDoor {
                 ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal::Absent,
             ));
         }
-        let (row, _) = self.door.verified(presentation, at)?;
+        let (row, _, signer) = self.door.verified(presentation, at)?;
         let now = self.door.now.load(Ordering::SeqCst);
         // A Commit whose instant this node does not hold is not read yet.
         let mut end = self
@@ -769,7 +788,7 @@ impl LeafDoorPort for NodeDoor {
             .ok_or(crate::rooms::mls::leaf::DoorRead::Waiting)?;
         // A withdrawal a test told the door of directly is held everywhere.
         end.ended |= self.door.withdrawn_directly(presentation);
-        Ok((row, end))
+        Ok((row, end, signer))
     }
     fn count(&self, token: &'static str) {
         self.door.count(token);
@@ -899,6 +918,29 @@ impl World {
             Facts::Withdraw {
                 iss: iss.to_owned(),
                 target,
+            },
+        );
+        l.order.push(row);
+        RowId(row)
+    }
+
+    /// `iss` revokes its own key, ending every vouch row it put; every node
+    /// holds the revocation.
+    pub(crate) fn revoke(&self, iss: &str) -> RowId {
+        let mut l = self.ledger.lock().unwrap();
+        let ends: Vec<[u8; 32]> = l
+            .order
+            .iter()
+            .filter(|r| matches!(&l.held[*r], Facts::Vouch { iss: i, .. } if i == iss))
+            .copied()
+            .collect();
+        l.next += 1;
+        let row = sha(&[b"revoke::".as_slice(), &l.next.to_be_bytes()].concat());
+        l.held.insert(
+            row,
+            Facts::Revoke {
+                iss: iss.to_owned(),
+                ends,
             },
         );
         l.order.push(row);
@@ -2904,7 +2946,9 @@ fn rows_by(w: &World, member: &str) -> Vec<RowId> {
             Facts::Kp(k, ..) => k.member == member,
             Facts::Commit(c, _) => c.committer == member,
             Facts::Welcome(x) => x.committer == member,
-            Facts::Vouch { iss, .. } | Facts::Withdraw { iss, .. } => iss == member,
+            Facts::Vouch { iss, .. } | Facts::Withdraw { iss, .. } | Facts::Revoke { iss, .. } => {
+                iss == member
+            }
         })
         .map(|r| RowId(*r))
         .collect()
@@ -3621,6 +3665,51 @@ async fn wire_a_pool_refilled_after_a_restart_is_counted_replenished() {
     c.tick(4_000).await;
     c.tick(4_000).await;
     assert_eq!(c.wire.counted(MLS_KEY_PACKAGE_REPLENISHED), 1);
+}
+
+/// Would catch (R1; Kernel 0.6.22 M13.3, `Stands::core`): a Welcome's tree
+/// not stated to the start reading, so its tree checks are skipped at a
+/// joiner. Bob revokes his key, ending his vouches; alice's Add of carol
+/// cites the revocation and still carries bob's leaf. Edge's leaf door reads
+/// withdrawals, not a key revocation, so carol's door passes; the start
+/// reading, told the staged candidate's tree, gives no start. Carol counts
+/// `mls_welcome_no_start` once, adopts nothing, and places no join row.
+#[tokio::test]
+async fn wire_a_welcome_into_a_tree_carrying_a_removed_members_leaf_gives_no_start() {
+    let w = world();
+    let (a, _o) = seated(&w, &["bob"]).await;
+    let c = joiner_with_pool(&w).await;
+    let rv = w.revoke("bob");
+    let (lr, lr_row) = last_resort_package(&c, "carol").await;
+    let rc = a
+        .chat()
+        .await
+        .unwrap()
+        .add_member("carol", lr)
+        .await
+        .unwrap();
+    let row = place_spending(&a, &rc, vec![lr_row, rv]).await;
+    welcome_by_hand(&a, &c, row, rc.welcome().unwrap()).await;
+    for _ in 0..2 {
+        let out = c.tick(0).await;
+        assert!(
+            !out.iter().any(|o| matches!(o, MlsOut::Joined { .. })),
+            "{out:?}"
+        );
+    }
+    assert_eq!(
+        c.wire.counted(MLS_WELCOME_NO_START),
+        1,
+        "once for that row {:?}",
+        c.wire.counts()
+    );
+    assert_eq!(
+        w.door.counted(MLS_LEAF_REFUSED),
+        0,
+        "the door refused nothing"
+    );
+    assert_eq!(c.epoch().await, None, "nothing adopted");
+    assert!(join_rows(&w, "carol").is_empty(), "no join row");
 }
 
 /// Would catch (CC 5.1, pre17: a device that has signed a Commit of the group

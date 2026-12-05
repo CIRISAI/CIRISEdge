@@ -1311,7 +1311,7 @@ impl Names {
         {
             return hit.clone();
         }
-        if let Ok((row, _)) = self.door.verified(bytes, DoorAt::Now) {
+        if let Ok((row, _, _)) = self.door.verified(bytes, DoorAt::Now) {
             self.cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1355,6 +1355,30 @@ fn check_door_leaf(
     )
 }
 
+/// The door, counting nothing ([`RoomGroups::stage_join_uncounted`]).
+struct Uncounted(Arc<dyn LeafDoorPort>);
+
+impl LeafDoorPort for Uncounted {
+    fn verified(
+        &self,
+        presentation: &[u8],
+        at: DoorAt,
+    ) -> Result<
+        (
+            ciris_verify_core::edition2::VerifiedRow,
+            super::leaf::VouchEnd,
+            super::leaf::VouchSigner,
+        ),
+        DoorRead,
+    > {
+        self.0.verified(presentation, at)
+    }
+    #[cfg(test)]
+    fn counted(&self, token: &str) -> usize {
+        self.0.counted(token)
+    }
+}
+
 /// CC M11″: a Commit read at `at` stands only where no leaf of the tree it
 /// leaves has a vouch whose end is in its past. A leaf whose vouch this node
 /// does not read is not judged here (the door judged the leaves the Commit
@@ -1371,7 +1395,7 @@ fn tree_keeps_no_ended_leaf(
         let Some(p) = presentation_of(&m.credential) else {
             continue;
         };
-        if let Ok((_, end)) = door.verified(p.as_bytes(), at) {
+        if let Ok((_, end, _)) = door.verified(p.as_bytes(), at) {
             if end.ended {
                 return Err(RoomGroupError::CarriesEndedLeaf);
             }
@@ -2489,6 +2513,15 @@ impl JoinCandidate {
     #[must_use]
     pub fn epoch(&self) -> u64 {
         self.inner.epoch()
+    }
+
+    /// The tree the candidate joins, the cited Commit's: the identity
+    /// reference of every leaf, as a reader states a Commit's tree to the
+    /// store's readings. The start reading is told it (a tree not stated
+    /// does not stand, Kernel 0.6.22).
+    #[must_use]
+    pub fn joined_tree(&self) -> Vec<String> {
+        self.inner.credential_ids()
     }
 
     /// Persist the joined epoch (with the cited row, in one ledger write) and
@@ -4260,6 +4293,32 @@ impl RoomGroups {
             self.store.clone(),
             group,
             Arc::clone(&self.door),
+            key_material,
+            welcome,
+            self.retained_epochs,
+            cited,
+            committer,
+        )
+    }
+
+    /// [`Self::stage_join`] through a door that counts nothing: a candidate
+    /// staged only to read its tree, and dropped. The Welcome is read, and a
+    /// refusal of it counted, once, where it is read for a join.
+    ///
+    /// # Errors
+    /// As [`JoinCandidate::stage`].
+    pub fn stage_join_uncounted(
+        &self,
+        group: &GroupRef,
+        key_material: RoomKeyMaterial,
+        welcome: &[u8],
+        cited: Option<RowId>,
+        committer: Option<&str>,
+    ) -> Result<JoinCandidate, RoomGroupError> {
+        JoinCandidate::stage(
+            self.store.clone(),
+            group,
+            Arc::new(Uncounted(Arc::clone(&self.door))),
             key_material,
             welcome,
             self.retained_epochs,

@@ -21,7 +21,7 @@ use super::group::{
     RoomGroupError, RoomGroups, RoomKeyMaterial, RowId,
 };
 use super::ids::GroupRef;
-use super::leaf::{DoorAt, DoorRead, LeafDoorPort, LeafPresentation, VouchEnd};
+use super::leaf::{DoorAt, DoorRead, LeafDoorPort, LeafPresentation, VouchEnd, VouchSigner};
 use super::state::RoomState;
 
 /// The door's instant in tests, POSIX ms.
@@ -61,17 +61,34 @@ pub struct Spec {
     pub disclosures: usize,
 }
 
+/// The one key every test vouch is signed under (scratch pin: Verify 23.15's
+/// door checks the row's `kid` is this key's thumbprint).
+pub fn vouch_signer() -> VouchSigner {
+    static K: std::sync::OnceLock<ciris_crypto::composite::CompositeSigningKey> =
+        std::sync::OnceLock::new();
+    let k = K.get_or_init(|| {
+        ciris_crypto::composite::CompositeSigningKey::from_seeds(&[0x33; 32], &[0x44; 32])
+    });
+    VouchSigner {
+        key: k.public_key().clone(),
+        room_key: false,
+    }
+}
+
+/// The suite every test vouch states: the room groups' one suite.
+const SUITE: u64 = super::CIPHERSUITE_ID as u64;
+
 impl Spec {
     fn row(&self) -> VerifiedRow {
         let disclosure = || Disclosed {
             digest: [0; 32],
             key: None,
-            value: leaf_vouch_entry_value(&self.leaf_key, &self.room),
+            value: leaf_vouch_entry_value(&self.leaf_key, &self.room, SUITE),
         };
         VerifiedRow {
             row_id: [1; 32],
             statement_id: [2; 32],
-            kid: [3; 32],
+            kid: ciris_verify_core::edition2::thumbprint(&vouch_signer().key),
             iss: self.iss.clone(),
             sub: self.iss.clone(),
             row_type: "scores".into(),
@@ -81,6 +98,7 @@ impl Spec {
             payload: Value::Map(vec![
                 (Value::Text("valid_from".into()), Value::Uint(self.from)),
                 (Value::Text("valid_until".into()), Value::Uint(self.until)),
+                (Value::Text("suite".into()), Value::Uint(SUITE)),
             ]),
             disclosures: (0..self.disclosures).map(|_| disclosure()).collect(),
         }
@@ -200,7 +218,7 @@ impl LeafDoorPort for TestDoor {
         &self,
         presentation: &[u8],
         _at: DoorAt,
-    ) -> Result<(VerifiedRow, VouchEnd), DoorRead> {
+    ) -> Result<(VerifiedRow, VouchEnd, VouchSigner), DoorRead> {
         if self.waiting.lock().unwrap().contains(presentation) {
             return Err(DoorRead::Waiting);
         }
@@ -209,12 +227,12 @@ impl LeafDoorPort for TestDoor {
             at_ms: self.now.load(Ordering::SeqCst),
         };
         if let Some(s) = self.specs.lock().unwrap().get(presentation) {
-            return Ok((s.row(), end));
+            return Ok((s.row(), end, vouch_signer()));
         }
         let (member, key) =
             parse(presentation).ok_or(DoorRead::Refused(LeafVouchRefusal::Absent))?;
         let room = self.room.lock().unwrap().clone();
-        Ok((spec(&member, &room, key).row(), end))
+        Ok((spec(&member, &room, key).row(), end, vouch_signer()))
     }
     fn count(&self, token: &'static str) {
         self.counts

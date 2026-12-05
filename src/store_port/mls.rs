@@ -143,11 +143,20 @@ pub struct CommitDraft {
     pub prev: Option<RowId>,
     /// The sibling heads this node holds.
     pub further_prev: Vec<RowId>,
-    /// The KeyPackage rows it spends (the only rows it cites).
+    /// The KeyPackage rows it spends.
     pub spends: Vec<RowId>,
+    /// The withdrawals of leaf vouches it follows (CC 5.1), cited beside the
+    /// spends so each is in the Commit's causal past.
+    pub follows: Vec<RowId>,
     /// The MLS group id, always stated (an absent one is read as the chat
     /// group's).
     pub group: [u8; 32],
+    /// The call id, on a call group's Commit (persist 62.0.5 writes the
+    /// payload member `call` and derives the group from it and `mls.gen`);
+    /// `None` on the chat group's.
+    pub call: Option<[u8; 32]>,
+    /// The signer's voice (`refs.also.voice`, CC M10).
+    pub voice: MlsVoice,
     /// When it is asserted, in milliseconds.
     pub asserted_at_ms: u64,
 }
@@ -161,6 +170,8 @@ pub struct WelcomeDraft {
     pub message: Vec<u8>,
     /// The Commit that added the joiner.
     pub commit: RowId,
+    /// The committer's voice (`refs.also.voice`, CC M10).
+    pub voice: MlsVoice,
     /// When it is asserted, in milliseconds.
     pub asserted_at_ms: u64,
 }

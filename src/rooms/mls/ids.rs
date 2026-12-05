@@ -26,6 +26,11 @@ use openmls::group::GroupId;
 use super::group::RoomGroupError;
 use crate::call::types::CallId;
 
+/// The group generation edge's room groups are at (Verify 23.15
+/// `mls_group_id(room, gen)`, CC M5′). Scratch pin: edge has no successor
+/// group, so every group is generation 0.
+pub const GROUP_GEN: u64 = 0;
+
 /// Which MLS group: a room's chat group, or one of its calls' groups.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GroupRef {
@@ -60,6 +65,16 @@ impl GroupRef {
         call.0
     }
 
+    /// The call id a call group's Commit row states (`call`); `None` for the
+    /// chat group.
+    #[must_use]
+    pub fn call_id(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Chat { .. } => None,
+            Self::Call { call, .. } => Some(Self::call_bytes(call)),
+        }
+    }
+
     /// The group's 32-byte id, by Verify's derivation.
     ///
     /// # Errors
@@ -67,8 +82,10 @@ impl GroupRef {
     /// reference: a room that is not one has no group.
     pub fn group_id(&self) -> Result<[u8; 32], RoomGroupError> {
         let id = match self {
-            Self::Chat { room } => mls_group_id(room),
-            Self::Call { room, call } => mls_call_group_id(room, &Self::call_bytes(call)),
+            Self::Chat { room } => mls_group_id(room, GROUP_GEN),
+            Self::Call { room, call } => {
+                mls_call_group_id(room, &Self::call_bytes(call), GROUP_GEN)
+            }
         };
         id.map_err(|_| RoomGroupError::RoomNotAGroupRef(self.room().to_owned()))
     }
@@ -114,8 +131,8 @@ impl GroupRef {
 #[must_use]
 pub fn group_is_of_room(id: &[u8], room: &str, call: Option<&CallId>) -> bool {
     let derived = match call {
-        None => mls_group_id(room),
-        Some(c) => mls_call_group_id(room, &GroupRef::call_bytes(c)),
+        None => mls_group_id(room, GROUP_GEN),
+        Some(c) => mls_call_group_id(room, &GroupRef::call_bytes(c), GROUP_GEN),
     };
     derived.is_ok_and(|d| d.as_slice() == id)
 }
@@ -181,7 +198,7 @@ mod tests {
             let room = c["room"].as_str().unwrap();
             let key = ["call", "hex"].join("_"); // not a token
             let call = hex::decode(c[key.as_str()].as_str().unwrap()).unwrap();
-            let id = mls_call_group_id(room, &call).unwrap();
+            let id = mls_call_group_id(room, &call, GROUP_GEN).unwrap();
             assert_eq!(hex::encode(id), c["id_hex"].as_str().unwrap());
         }
         // Edge's call is the 32 bytes of its CallId (Q-CC-1, settled by CC).
@@ -197,7 +214,7 @@ mod tests {
             }
             .group_id()
             .unwrap(),
-            mls_call_group_id(&room, &[0x5a; 32]).unwrap()
+            mls_call_group_id(&room, &[0x5a; 32], GROUP_GEN).unwrap()
         );
         assert_ne!(
             GroupRef::Call {

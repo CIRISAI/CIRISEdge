@@ -2209,19 +2209,62 @@ impl MlsWire {
             let gref = GroupRef::Chat { room: room.clone() };
             let gid = gref.group_id().ok()?;
             let seat = rt.rooms.get(room).and_then(|r| r.seat.clone())?;
-            if unwrap_welcome(&seat.welcome_secret, &gid, me, &w.commit.0, &w.message).is_err() {
+            let Ok(mls) = unwrap_welcome(&seat.welcome_secret, &gid, me, &w.commit.0, &w.message)
+            else {
                 continue;
-            }
-            let Cited::Row(_, missing, named) = self.cited_commit(&gref, &w.commit).await else {
+            };
+            let Cited::Row(cited, missing, named) = self.cited_commit(&gref, &w.commit).await
+            else {
                 return None;
             };
-            let state = self.room_state(rt, room).await;
+            // The cited Commit's tree, as the Welcome states it (a tree not
+            // stated does not stand, Kernel 0.6.22): staged without counting,
+            // as the Welcome is read once, in `open_welcome`.
+            let tree = self
+                .staged_tree(&gref, room, &mls, w, &cited.committer)
+                .await?;
+            let mut state = self.room_state(rt, room).await;
+            state.trees.insert(w.commit, tree);
             let starts = self
                 .store
                 .mls_welcome_starts(room, MlsGroupSel::Chat, w, MlsTrees::Stated(&state))
                 .await;
             return matches!(starts, Ok(MlsRead::Answer(true)))
                 .then(|| (room.clone(), missing.is_none(), named));
+        }
+        None
+    }
+
+    /// The tree the Welcome `mls` joins at its cited Commit, staged from this
+    /// node's key material for `room` through a door that counts nothing,
+    /// and dropped. `None`: no material takes it.
+    async fn staged_tree(
+        &self,
+        gref: &GroupRef,
+        room: &str,
+        mls: &[u8],
+        w: &crate::store_port::mls::WelcomeRow,
+        committer: &str,
+    ) -> Option<Vec<String>> {
+        let mut prefix = room.as_bytes().to_vec();
+        prefix.push(b'/');
+        let materials = self.kv.list(NS_KP, &prefix).await.ok()?;
+        for (_, blob) in materials {
+            let Some((_, _, rest)) = material_read(&blob) else {
+                continue;
+            };
+            let Ok(material) = key_material_from_bytes(rest) else {
+                continue;
+            };
+            if let Ok(c) = self.groups.stage_join_uncounted(
+                gref,
+                material,
+                mls,
+                Some(w.commit.0),
+                Some(committer),
+            ) {
+                return Some(c.joined_tree());
+            }
         }
         None
     }
@@ -2543,8 +2586,11 @@ impl MlsWire {
                 // reading, [`StorePort::mls_welcome_starts`]), read once every
                 // check has passed and before anything held changes (staging
                 // changes nothing). "No start" keeps the row unread and the group
-                // untouched; it is read again as rows arrive.
-                let state = self.room_state(rt, room).await;
+                // untouched; it is read again as rows arrive. The cited Commit's
+                // tree is the staged candidate's, stated for it (a tree not
+                // stated does not stand, Kernel 0.6.22 `Stands::core`).
+                let mut state = self.room_state(rt, room).await;
+                state.trees.insert(w.commit, candidate.joined_tree());
                 let sel = gref
                     .persist_selector()
                     .map_or(MlsGroupSel::Chat, MlsGroupSel::from);
@@ -3072,6 +3118,7 @@ impl MlsWire {
                         joiner,
                         message,
                         commit: commit_row,
+                        voice: seat.voice,
                         asserted_at_ms: now_world,
                     },
                 )
@@ -3115,7 +3162,10 @@ impl MlsWire {
                     .iter()
                     .map(|s| row_of_hex(s))
                     .collect::<Result<_, _>>()?,
+                follows: Vec::new(),
                 group: gref.group_id()?,
+                call: gref.call_id(),
+                voice: seat.voice,
                 asserted_at_ms: now_world,
             };
             let st = self.rows.sign_commit(seat.signer.as_ref(), &req).await?;

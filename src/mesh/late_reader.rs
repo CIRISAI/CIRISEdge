@@ -696,12 +696,11 @@ impl LateReader {
         let Some(first) = ids.first() else {
             return Some(false);
         };
-        match wanted_now(self.store.as_ref(), first).await {
-            Ok(r) => Some(r == Some(row)),
-            Err(_) => {
-                self.host.count(TOKEN_LATE_UNAVAILABLE);
-                None
-            }
+        if let Ok(r) = wanted_now(self.store.as_ref(), first).await {
+            Some(r == Some(row))
+        } else {
+            self.host.count(TOKEN_LATE_UNAVAILABLE);
+            None
         }
     }
 
@@ -1421,9 +1420,9 @@ mod tests {
         let (changes, crx) = watch::channel(0u64);
         let (links, lrx) = watch::channel(0u64);
         let (shutdown, srx) = watch::channel(false);
-        let (_quiet_tx, quiet) = watch::channel(false);
+        let (quiet_tx, quiet) = watch::channel(false);
         let task = tokio::spawn(async move {
-            let _keep = _quiet_tx;
+            let _keep = quiet_tx;
             run(r, vec![crx], Some(lrx), quiet, srx).await;
         });
         Running {

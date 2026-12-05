@@ -209,6 +209,44 @@ fn run(list: &str, case: &Value) -> Result<Vec<String>, String> {
     Ok(diff)
 }
 
+/// Would catch (R1): the model reading a Welcome whose cited Commit's tree is
+/// unstated as one whose tree passes. The Kernel's M13.1 case counts as the
+/// Kernel states it; with the cited Commit's `leaves` taken away it does not
+/// (Kernel 0.6.22 `Stands::core`: no tree, "does not stand").
+#[test]
+fn model_reads_a_welcome_on_an_unstated_tree_as_not_counting() {
+    let doc: Value = serde_json::from_str(FIXTURE).expect("the fixture parses");
+    let mut case = doc["welcome"]
+        .as_array()
+        .expect("the welcome list")
+        .iter()
+        .find(|c| c["name"].as_str().is_some_and(|n| n.starts_with("M13.1 ")))
+        .expect("M13.1")
+        .clone();
+    let w = case["welcome"].as_str().expect("its welcome").to_owned();
+    assert_eq!(
+        model(&case).unwrap().welcome_counts(&w),
+        Read::Answer(true),
+        "as the Kernel states it"
+    );
+    let rows = case["rows"].as_array_mut().expect("rows");
+    let cited = rows
+        .iter()
+        .find(|r| r["id"].as_str() == Some(w.as_str()))
+        .and_then(|r| r["cites"].as_str())
+        .expect("the cited Commit")
+        .to_owned();
+    for r in rows.iter_mut() {
+        if r["id"].as_str() == Some(cited.as_str()) {
+            r.as_object_mut().expect("a row").remove("leaves");
+        }
+    }
+    assert_eq!(
+        model(&case).unwrap().welcome_counts(&w),
+        Read::Answer(false)
+    );
+}
+
 /// Would catch: the double's start reading (or its standing, head or delta
 /// over starts) drifting from the Kernel's model before the pin. Every case
 /// of every list runs; none is skipped.

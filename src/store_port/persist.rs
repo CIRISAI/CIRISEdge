@@ -726,6 +726,7 @@ pub(crate) fn disclosure_fault(
                 S::Directory(_)
                 | S::Present { .. }
                 | S::Waiting { .. }
+                | S::SelfScoring
                 | S::Undecided { .. }
                 | S::UndecidedAt { .. }
                 | S::Law(_)
@@ -2223,43 +2224,43 @@ const OWNERSHIP_FAMILY: &str = "ownership:{relation}:{target_kind}:{version}";
 /// TODO(#1073): as above.
 const MEMBERSHIP_FAMILY: &str = "membership:{stage}";
 
+/// Each row about `sub` in `family` goes into `h` with how many voices are
+/// held: a binding concluded by a second voice changes the digest.
+async fn rows_into(
+    dir: &dyn FederationDirectory,
+    h: &mut sha2::Sha256,
+    tag: &[u8],
+    family: &str,
+    sub: &str,
+) -> Result<Vec<ciris_persist::federation::edition2::names::RowId>, PortError> {
+    use ciris_persist::ask::rows::rows_about_in_family;
+    use ciris_verify_core::namespace_match::family_id;
+    use sha2::Digest;
+    let rows = rows_about_in_family(dir, &family_id(family), sub)
+        .await
+        .map_err(|e| PortError::Unavailable(format!("reading rights: {e}")))?;
+    h.update(tag);
+    h.update(sub.as_bytes());
+    h.update((rows.len() as u64).to_be_bytes());
+    for r in &rows {
+        let voices = dir.edition2_voices(r).await.map_err(|e| port_error(&e))?;
+        h.update(r.0);
+        h.update((voices.len() as u64).to_be_bytes());
+    }
+    Ok(rows)
+}
+
 /// [`StorePort::reading_rights_fingerprint`] over persist's indexed reads.
 /// TODO(#1073): an interim until persist answers it itself.
 async fn reading_rights_fingerprint(dir: &dyn FederationDirectory) -> Result<[u8; 32], PortError> {
-    use ciris_persist::ask::rows::rows_about_in_family;
     use ciris_persist::ask::seats::{owner_reading, person_keys, person_of_key, AskError};
-    use ciris_verify_core::namespace_match::family_id;
     use sha2::{Digest, Sha256};
 
-    fn ask(e: AskError) -> PortError {
-        PortError::Unavailable(format!("reading rights: {e}"))
-    }
+    let ask = |e: AskError| PortError::Unavailable(format!("reading rights: {e}"));
     let mut h = Sha256::new();
     let Some(me) = dir.node_key_id() else {
         return Ok(h.finalize().into());
     };
-    // Each row with how many voices are held: a binding concluded by a
-    // second voice changes the digest.
-    async fn rows_into(
-        dir: &dyn FederationDirectory,
-        h: &mut Sha256,
-        tag: &[u8],
-        family: &str,
-        sub: &str,
-    ) -> Result<Vec<ciris_persist::federation::edition2::names::RowId>, PortError> {
-        let rows = rows_about_in_family(dir, &family_id(family), sub)
-            .await
-            .map_err(|e| PortError::Unavailable(format!("reading rights: {e}")))?;
-        h.update(tag);
-        h.update(sub.as_bytes());
-        h.update((rows.len() as u64).to_be_bytes());
-        for r in &rows {
-            let voices = dir.edition2_voices(r).await.map_err(|e| port_error(&e))?;
-            h.update(r.0);
-            h.update((voices.len() as u64).to_be_bytes());
-        }
-        Ok(rows)
-    }
     let bindings = rows_into(dir, &mut h, b"own", OWNERSHIP_FAMILY, &me).await?;
     let mut keys: BTreeSet<String> = BTreeSet::from([me.clone()]);
     match owner_reading(dir, &me, &bindings).await {

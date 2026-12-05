@@ -38,6 +38,7 @@
 //! through the door. It is one named seam, [`LeafDoorPort::verified`], which
 //! the host supplies. Nothing in this module checks a signature.
 
+use ciris_crypto::composite::CompositePublicKey;
 use ciris_verify_core::edition2::leaf_vouch::{check_leaf_at_door, LeafDoor, LeafVouchRefusal};
 use ciris_verify_core::edition2::VerifiedRow;
 use openmls::prelude::{BasicCredential, Credential, CredentialType};
@@ -153,6 +154,18 @@ pub struct VouchEnd {
     pub at_ms: u64,
 }
 
+/// Who signed a vouching row, as the host resolved it (Verify 23.15's
+/// `LeafDoor.signer` / `signer_is_room_key`, CC M9 and CC 5.1): the composite
+/// key the row verified under (its thumbprint is the row's `kid`), and whether
+/// that key's record names a room (a room key, which vouches for one room).
+#[derive(Clone, Debug)]
+pub struct VouchSigner {
+    /// The signer's composite public key.
+    pub key: CompositePublicKey,
+    /// The signer's key record carries `room`.
+    pub room_key: bool,
+}
+
 /// The host's reading of a presented statement, at a point.
 ///
 /// **The seam behind Q-P-4 and Q-V-3.** Persist or verify must turn a presented
@@ -172,7 +185,7 @@ pub struct VouchEnd {
 /// `NotLive` being `ended`, and the row's asserted instant `at_ms`.
 pub trait LeafDoorPort: Send + Sync {
     /// The vouching row of `presentation` as the statement reader verified it,
-    /// and its end as read at `at`.
+    /// its end as read at `at`, and the key it verified under.
     ///
     /// A host builds this over Verify's `verify_row_statement(statement, keys)`
     /// with a `KeyDirectory` it supplies (the self-case thumbprint map, or a
@@ -192,7 +205,7 @@ pub trait LeafDoorPort: Send + Sync {
         &self,
         presentation: &[u8],
         at: DoorAt,
-    ) -> Result<(VerifiedRow, VouchEnd), DoorRead>;
+    ) -> Result<(VerifiedRow, VouchEnd, VouchSigner), DoorRead>;
 
     /// Count one refusal under its token. Nothing by default.
     fn count(&self, _token: &'static str) {}
@@ -245,7 +258,7 @@ pub fn check_leaf(
     let Some(presentation) = presentation else {
         return Err(refuse(LeafVouchRefusal::Absent));
     };
-    let (row, end) = match port.verified(presentation.as_bytes(), at) {
+    let (row, end, signer) = match port.verified(presentation.as_bytes(), at) {
         Ok(v) => v,
         Err(DoorRead::Waiting) => return Err(RoomGroupError::LeafWaiting),
         Err(DoorRead::Refused(r)) => return Err(refuse(r)),
@@ -260,9 +273,15 @@ pub fn check_leaf(
         &LeafDoor {
             room: group.room,
             leaf_key: &key,
+            suite: u64::from(super::CIPHERSUITE_ID),
+            signer: &signer.key,
+            signer_is_room_key: signer.room_key,
             member: &who,
             now_ms: end.at_ms,
             withdrawn: end.ended,
+            // Scratch pin: edge states no classical stop yet (Verify's
+            // `classical_leaf_stop_ms` is CC's policy; not wired).
+            classical_stop_ms: None,
         },
     )
     .map_err(refuse)?;

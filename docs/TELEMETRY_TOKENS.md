@@ -297,9 +297,16 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_disclosure_fetch_store_wait` | `src/mesh/wire/disclosure.rs` |
 | `mesh_disclosure_fetch_timeout` | `src/mesh/wire/disclosure.rs` |
 | `mesh_disclosure_late_fetch` | `src/mesh/late_reader.rs` |
+| `mesh_disclosure_late_lap` | `src/mesh/late_reader.rs` |
+| `mesh_disclosure_late_no_session` | `src/mesh/late_reader.rs` |
+| `mesh_disclosure_late_no_tail` | `src/mesh/late_reader.rs` |
+| `mesh_disclosure_late_queue_full` | `src/mesh/late_reader.rs` |
+| `mesh_disclosure_late_resolved` | `src/mesh/late_reader.rs` |
+| `mesh_disclosure_late_spent_evicted` | `src/mesh/late_reader.rs` |
 | `mesh_disclosure_late_unavailable` | `src/mesh/late_reader.rs` |
 | `mesh_disclosure_presented` | `src/mesh/driver.rs` |
 | `mesh_disclosure_rewant` | `src/mesh/replicate.rs` |
+| `mesh_disclosure_rewant_after_check` | `src/mesh/replicate.rs` |
 | `mesh_disclosure_rewant_capped` | `src/mesh/late_reader.rs` |
 | `mesh_disclosure_rewant_dropped` | `src/mesh/replicate.rs` |
 | `mesh_disclosure_rewant_late` | `src/mesh/replicate.rs` |
@@ -813,4 +820,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-804 tokens.
+811 tokens.
