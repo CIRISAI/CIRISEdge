@@ -19,6 +19,7 @@ pub mod handshake;
 pub mod hidden;
 pub mod join_proof;
 pub mod keys;
+pub mod late_reader;
 pub mod link;
 pub mod mailbox;
 pub mod media;

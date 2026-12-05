@@ -206,6 +206,8 @@ fn mesh_config(s: &Side, prefer: Vec<[u8; 16]>) -> MeshConfig {
             lane_changed: None,
             offers: None,
             pulse: None,
+            rewants: None,
+            finals: None,
             replicate: ReplicateConfig {
                 readvertise_ms: 200,
                 want_timeout_ms: 300,

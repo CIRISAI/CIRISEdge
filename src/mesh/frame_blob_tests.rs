@@ -29,6 +29,17 @@ fn samples() -> Vec<Frame> {
             retry_after_ms: 2_000,
         }),
         Frame::Blob(BlobFrame::Cancel { tags: vec![1, 2] }),
+        Frame::Blob(BlobFrame::DiscFetch {
+            tag: 5,
+            row_id: RowId([0x33; ID_LEN]),
+        }),
+        Frame::Blob(BlobFrame::DiscPiece {
+            tag: 5,
+            offset: 4,
+            total: 20_000,
+            bytes: Arc::from(&[9u8, 8][..]),
+        }),
+        Frame::Blob(BlobFrame::DiscMiss { tag: 5 }),
     ]
 }
 
@@ -71,6 +82,16 @@ fn the_blob_frames_have_their_golden_bytes_as_frame() {
         ),
         g(b"CBMS", &[0, 0, 7, 0xD0, 0, 2, 0, 0, 0, 7, 0, 0, 0, 9]),
         g(b"CBCN", &[0, 2, 0, 0, 0, 1, 0, 0, 0, 2]),
+        g(b"CBDF", &{
+            let mut v = vec![0, 0, 0, 5];
+            v.extend_from_slice(&[0x33; 32]);
+            v
+        }),
+        g(
+            b"CBDP",
+            &[0, 0, 0, 5, 0, 0, 0, 4, 0, 0, 0x4E, 0x20, 0, 2, 9, 8],
+        ),
+        g(b"CBDM", &[0, 0, 0, 5]),
     ];
     for (f, want) in samples().iter().zip(golden) {
         assert_eq!(f.encode().unwrap(), want, "{}", f.kind_name());
@@ -80,7 +101,7 @@ fn the_blob_frames_have_their_golden_bytes_as_frame() {
 /// The magics are all distinct, the four blob magics are known, and `CCAL`
 /// stays last.
 #[test]
-fn the_magics_are_distinct_include_the_blob_four_and_keep_the_call_magic_last() {
+fn the_magics_are_distinct_include_the_blob_seven_and_keep_the_call_magic_last() {
     let mut seen = HashSet::new();
     for m in ALL_MAGICS {
         assert!(seen.insert(m), "magic {m:?} repeats");
@@ -90,6 +111,9 @@ fn the_magics_are_distinct_include_the_blob_four_and_keep_the_call_magic_last() 
         BLOB_PIECE_MAGIC,
         BLOB_MISS_MAGIC,
         BLOB_CANCEL_MAGIC,
+        DISC_FETCH_MAGIC,
+        DISC_PIECE_MAGIC,
+        DISC_MISS_MAGIC,
     ] {
         assert!(ALL_MAGICS.contains(&m));
         assert_eq!(Frame::peek_magic(&m), Some(m));

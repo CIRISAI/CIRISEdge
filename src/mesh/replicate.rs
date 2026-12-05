@@ -153,6 +153,24 @@ pub const TOKEN_ROW_RETRY: &str = "mesh_row_retry";
 pub const TOKEN_ROW_SLOW: &str = "mesh_row_slow";
 /// Count: a `Miss` arrived.
 pub const TOKEN_MISS_RECEIVED: &str = "mesh_miss_received";
+/// Count: a late reader's re-want of a row already held was sent.
+pub const TOKEN_REWANT_SENT: &str = "mesh_disclosure_rewant";
+/// Count: a re-want the session had no room for (the late reader asks again
+/// within its own bound).
+pub const TOKEN_REWANT_DROPPED: &str = "mesh_disclosure_rewant_dropped";
+/// Re-wants remembered for a late answer.
+const LATE_ONCE_MAX: usize = 64;
+/// Count: a re-want's row came after its timeout and was taken.
+pub const TOKEN_REWANT_LATE_TAKEN: &str = "mesh_disclosure_rewant_late";
+/// Count: a timed-out re-want forgotten because the remembered set was full.
+pub const TOKEN_REWANT_LATE_FORGOTTEN: &str = "mesh_disclosure_rewant_late_forgotten";
+/// Count: a re-want that was answered `Miss`, or not at all: never owed.
+pub const TOKEN_REWANT_MISSED: &str = "mesh_disclosure_rewant_missed";
+/// Count: a refusal that is a deletion duty: final, remembered across
+/// sessions, never wanted again from any peer.
+pub const TOKEN_ROW_PURGE_TOMBSTONED_FINAL: &str = "mesh_row_purge_tombstoned_final";
+/// Count: a want skipped because its id is a remembered final refusal.
+pub const TOKEN_ROW_PURGE_TOMBSTONED_SKIPPED: &str = "mesh_row_purge_tombstoned_skipped";
 /// Count: a want timed out and was sent once more.
 pub const TOKEN_WANT_TIMEOUT_RETRY: &str = "mesh_want_timeout_retry";
 /// Count: a want timed out twice and is now owed: wanted again with backoff,
@@ -214,11 +232,6 @@ pub const TOKEN_ROW_RECEIVED: &str = "mesh_row_received";
 pub const TOKEN_ROW_RECEIVED_BYTES: &str = "mesh_row_received_bytes";
 /// Count: this peer wanted a statement the store does not hold.
 pub const TOKEN_SERVE_NOT_FOUND: &str = "mesh_serve_not_found";
-/// Count: this peer wanted a statement the store's `may_receive` refused it.
-/// Counted here and never told to the peer.
-pub const TOKEN_SERVE_NO: &str = "mesh_serve_no";
-/// Count: this peer wanted a statement the store could not yet say about.
-pub const TOKEN_SERVE_WAITING: &str = "mesh_serve_waiting";
 /// Count (by amount): ids a repeating pass sent from the YOUNG range: class 0
 /// in full, and rows added since the previous pass began.
 pub const TOKEN_READVERTISE_IDS_YOUNG: &str = "mesh_readvertise_ids_young";
@@ -483,6 +496,13 @@ pub enum Event<'a> {
         /// What the store did.
         outcome: PutOutcome,
     },
+    /// A late reader wants these held statements again: their rows now have
+    /// a disclosure set this node may read, and the peer may present it.
+    /// Each is asked for once, and never owed.
+    WantAgain {
+        /// The statements.
+        ids: Vec<StatementId>,
+    },
     /// The store admitted something new, or an audience changed.
     StoreChanged,
     /// Statement ids the host learned of from somewhere other than this peer's
@@ -540,6 +560,12 @@ pub enum Action {
     /// Ask the store whether it holds this statement, and feed back
     /// `Event::Held`.
     Has {
+        /// The statement.
+        statement_id: StatementId,
+    },
+    /// This statement's refusal is a deletion duty and final: remember it
+    /// across sessions, so no peer is asked for it again.
+    NoteFinal {
         /// The statement.
         statement_id: StatementId,
     },
@@ -634,7 +660,6 @@ enum Purpose {
     Advertise,
     Retry,
     Reask,
-    Serve(u64),
 }
 
 /// Where a withheld id stands in the current re-ask pass.
@@ -681,6 +706,9 @@ struct WantState {
     attempts: u32,
     retried: bool,
     applying: Vec<Arc<[u8]>>,
+    /// A late reader's re-want of a row already held: asked once, never
+    /// owed, never retried by the session (the late-reader task bounds it).
+    once: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -750,14 +778,8 @@ struct Intake {
 }
 
 #[derive(Debug)]
-enum ServeItem {
-    Getting,
-    Asking { row_id: RowId, bytes: Arc<[u8]> },
-}
-
-#[derive(Debug)]
 struct Batch {
-    items: BTreeMap<StatementId, ServeItem>,
+    items: BTreeSet<StatementId>,
     remaining: usize,
     misses: Vec<StatementId>,
 }
@@ -809,6 +831,8 @@ pub struct PeerSession {
     /// Ids whose row this session took lately, so a late second copy is a
     /// duplicate, not an unsolicited row. Bounded.
     recent_rows: BTreeSet<StatementId>,
+    /// Re-wants that timed out: a late answer to one is still the answer.
+    late_once: VecDeque<StatementId>,
     recent_order: VecDeque<StatementId>,
     /// Repeating passes begun on this session, ever.
     passes_run: u64,
@@ -922,6 +946,7 @@ impl PeerSession {
             readv_interval: 0,
             in_pass: false,
             recent_rows: BTreeSet::new(),
+            late_once: VecDeque::new(),
             recent_order: VecDeque::new(),
             passes_run: 0,
             single_floor: None,
@@ -1061,6 +1086,7 @@ impl PeerSession {
             Event::AppliedObject { object_id, outcome } => {
                 self.on_applied_object(object_id, &outcome, &mut a);
             }
+            Event::WantAgain { ids } => self.on_want_again(&ids, &mut a),
             Event::StoreChanged => self.on_store_changed(&mut a),
             Event::LaneChanged => self.rewind(None, &mut a),
             Event::Offer { entries } => {
@@ -1336,6 +1362,12 @@ impl PeerSession {
             let Some(w) = self.wanted.get_mut(&id) else {
                 continue;
             };
+            if w.once {
+                self.wanted.remove(&id);
+                self.note_late_once(id, a);
+                count(a, TOKEN_REWANT_MISSED);
+                continue;
+            }
             if w.retried {
                 let attempts = w.attempts;
                 let class = w.class;
@@ -1702,15 +1734,11 @@ impl PeerSession {
             Purpose::Advertise => self.advertise_answer(id, row_id, answer, a),
             Purpose::Retry => self.retry_answer(id, answer, a),
             Purpose::Reask => self.reask_answer(id, row_id, answer, a),
-            Purpose::Serve(b) => self.serve_answer(b, id, answer, a),
         }
         // A `No` for a question put before the latest change may be stale: the
         // store could have answered before the change took effect. It is asked
         // again, whether or not the withheld set was empty when the change came.
-        if matches!(answer, MayReceive::No(_))
-            && issued < self.change_gen
-            && !matches!(purpose, Purpose::Serve(_))
-        {
+        if matches!(answer, MayReceive::No(_)) && issued < self.change_gen {
             self.owe_reask(a);
         }
     }
@@ -2118,6 +2146,46 @@ impl PeerSession {
         }
     }
 
+    fn note_late_once(&mut self, id: StatementId, a: &mut Vec<Action>) {
+        if self.late_once.len() >= LATE_ONCE_MAX {
+            // The oldest is forgotten: its late Row, if it comes, is
+            // unsolicited, and the late reader's own bound asks again.
+            self.late_once.pop_front();
+            count(a, TOKEN_REWANT_LATE_FORGOTTEN);
+        }
+        self.late_once.push_back(id);
+    }
+
+    fn on_want_again(&mut self, ids: &[StatementId], a: &mut Vec<Action>) {
+        if !self.link_up {
+            return;
+        }
+        let mut sent: Vec<(u8, frame::StatementId)> = Vec::new();
+        for id in ids {
+            if self.known_want(id) {
+                continue;
+            }
+            if self.wanted.len() >= self.bound(self.cfg.max_in_flight, 2) {
+                count(a, TOKEN_REWANT_DROPPED);
+                continue;
+            }
+            self.wanted.insert(
+                *id,
+                WantState {
+                    class: 2,
+                    sent_at: self.now,
+                    attempts: 0,
+                    retried: true,
+                    applying: Vec::new(),
+                    once: true,
+                },
+            );
+            count(a, TOKEN_REWANT_SENT);
+            sent.push((2, to_wire(*id)));
+        }
+        self.send_wants(&sent, a);
+    }
+
     fn on_held(&mut self, id: StatementId, has: bool, a: &mut Vec<Action>) {
         if let Some((class, attempts)) = self.owed_checking.remove(&id) {
             if has {
@@ -2169,6 +2237,7 @@ impl PeerSession {
                         attempts,
                         retried: false,
                         applying: Vec::new(),
+                        once: false,
                     },
                 );
                 ids.push((class, to_wire(id)));
@@ -2235,6 +2304,7 @@ impl PeerSession {
                     attempts,
                     retried: false,
                     applying: Vec::new(),
+                    once: false,
                 },
             );
             return;
@@ -2265,6 +2335,11 @@ impl PeerSession {
                 continue;
             };
             if !w.applying.is_empty() {
+                continue;
+            }
+            if w.once {
+                self.wanted.remove(&id);
+                count(a, TOKEN_REWANT_MISSED);
                 continue;
             }
             let attempts = w.attempts;
@@ -2306,6 +2381,25 @@ impl PeerSession {
         // longer than the want timer), it is the row we wanted: take it as the
         // answer, never count it as unsolicited.
         if !self.wanted.contains_key(&id) {
+            // A re-want timed out on a slow link: its row is still the
+            // answer when it comes, taken once, never asked for again.
+            if let Some(i) = self.late_once.iter().position(|x| *x == id) {
+                self.late_once.remove(i);
+                count(a, TOKEN_REWANT_LATE_TAKEN);
+                self.wanted.insert(
+                    id,
+                    WantState {
+                        class: 2,
+                        sent_at: self.now,
+                        attempts: 0,
+                        retried: true,
+                        applying: Vec::new(),
+                        once: true,
+                    },
+                );
+            }
+        }
+        if !self.wanted.contains_key(&id) {
             if let Some(o) = self.owed.remove(&id) {
                 self.wanted.insert(
                     id,
@@ -2315,6 +2409,7 @@ impl PeerSession {
                         attempts: o.attempts,
                         retried: true,
                         applying: Vec::new(),
+                        once: false,
                     },
                 );
             }
@@ -2812,6 +2907,7 @@ impl PeerSession {
         }
         let attempts = w.attempts;
         let class = w.class;
+        let once = w.once;
         let done = w.applying.is_empty();
         match outcome {
             PutOutcome::Admitted | PutOutcome::AlreadyHeld => {
@@ -2824,6 +2920,9 @@ impl PeerSession {
                     return;
                 }
                 self.wanted.remove(&id);
+                if once {
+                    return;
+                }
                 // Not kept and never a refusal: owed for as long as the
                 // session lives, with a backoff and no cap.
                 let delay = backoff(
@@ -2834,11 +2933,14 @@ impl PeerSession {
                 self.owe(id, class, attempts, delay, a);
                 return;
             }
-            PutOutcome::Refused { retryable, .. } => {
+            PutOutcome::Refused { retryable, name } => {
                 if !done {
                     return;
                 }
                 self.wanted.remove(&id);
+                if once && *retryable {
+                    return;
+                }
                 if *retryable {
                     let delay = backoff(
                         self.cfg.min_retry_ms,
@@ -2850,6 +2952,10 @@ impl PeerSession {
                 } else {
                     self.remember_given_up(id);
                     count(a, TOKEN_ROW_REFUSED);
+                    if &*name.0 == crate::store_port::PURGE_TOMBSTONED {
+                        count(a, TOKEN_ROW_PURGE_TOMBSTONED_FINAL);
+                        a.push(Action::NoteFinal { statement_id: id });
+                    }
                 }
                 return;
             }
@@ -2869,7 +2975,7 @@ impl PeerSession {
         let b = self.next_batch;
         self.next_batch = self.next_batch.wrapping_add(1);
         let mut batch = Batch {
-            items: BTreeMap::new(),
+            items: BTreeSet::new(),
             remaining: 0,
             misses: Vec::new(),
         };
@@ -2879,8 +2985,7 @@ impl PeerSession {
         order.sort_by_key(|id| self.known_class.get(id).copied().unwrap_or(2));
         for id in order {
             let class = self.known_class.get(&id).copied().unwrap_or(2);
-            if self.serving >= self.bound(self.cfg.max_serving, class)
-                || batch.items.contains_key(&id)
+            if self.serving >= self.bound(self.cfg.max_serving, class) || batch.items.contains(&id)
             {
                 count(a, TOKEN_SERVE_OVERFLOW);
                 batch.misses.push(id);
@@ -2888,7 +2993,7 @@ impl PeerSession {
             }
             self.serving += 1;
             batch.remaining += 1;
-            batch.items.insert(id, ServeItem::Getting);
+            batch.items.insert(id);
             self.get_q.entry(id).or_default().push_back(b);
             a.push(Action::Get { statement_id: id });
         }
@@ -2916,18 +3021,11 @@ impl PeerSession {
                 count(a, TOKEN_SERVE_TOO_LARGE);
                 self.serve_miss(b, id, a);
             }
-            Some(st) => {
-                if let Some(batch) = self.batches.get_mut(&b) {
-                    batch.items.insert(
-                        id,
-                        ServeItem::Asking {
-                            row_id: st.row_id,
-                            bytes: st.bytes,
-                        },
-                    );
-                }
-                self.ask(id, st.row_id, Purpose::Serve(b), a);
-            }
+            // `get_for_peer` is the gate: the store hands a peer only what
+            // it may read, so there is no second question that could
+            // disagree with it (a row-less bundle voice has no row to ask
+            // about).
+            Some(st) => self.serve_row(b, id, st.row_id, st.bytes, a),
         }
     }
 
@@ -2941,47 +3039,36 @@ impl PeerSession {
         self.settle_batch(b, a);
     }
 
-    fn serve_answer(&mut self, b: u64, id: StatementId, answer: &MayReceive, a: &mut Vec<Action>) {
-        let item = self
-            .batches
-            .get_mut(&b)
-            .and_then(|batch| batch.items.remove(&id));
-        let Some(ServeItem::Asking { row_id, bytes }) = item else {
-            return;
-        };
-        if matches!(answer, MayReceive::Yes) {
-            if let Some(batch) = self.batches.get_mut(&b) {
-                batch.remaining = batch.remaining.saturating_sub(1);
-                self.serving = self.serving.saturating_sub(1);
-            }
-            a.push(Action::CountBy {
-                token: TOKEN_ROW_SERVED,
-                n: 1,
-            });
-            a.push(Action::CountBy {
-                token: TOKEN_ROW_SERVED_BYTES,
-                n: bytes.len() as u64,
-            });
-            a.push(Action::SendClassed {
-                class: self.known_class.get(&id).copied().unwrap_or(2),
-                frame: Frame::Row {
-                    row_id: row_to_wire(row_id),
-                    statement_id: to_wire(id),
-                    statement: bytes,
-                },
-            });
-            self.settle_batch(b, a);
-        } else {
-            match answer {
-                MayReceive::No(_) => count(a, TOKEN_SERVE_NO),
-                MayReceive::Waiting(_) => count(a, TOKEN_SERVE_WAITING),
-                MayReceive::Yes => {}
-            }
-            if let Some(batch) = self.batches.get_mut(&b) {
-                batch.items.insert(id, ServeItem::Getting);
-            }
-            self.serve_miss(b, id, a);
+    fn serve_row(
+        &mut self,
+        b: u64,
+        id: StatementId,
+        row_id: RowId,
+        bytes: Arc<[u8]>,
+        a: &mut Vec<Action>,
+    ) {
+        if let Some(batch) = self.batches.get_mut(&b) {
+            batch.items.remove(&id);
+            batch.remaining = batch.remaining.saturating_sub(1);
+            self.serving = self.serving.saturating_sub(1);
         }
+        a.push(Action::CountBy {
+            token: TOKEN_ROW_SERVED,
+            n: 1,
+        });
+        a.push(Action::CountBy {
+            token: TOKEN_ROW_SERVED_BYTES,
+            n: bytes.len() as u64,
+        });
+        a.push(Action::SendClassed {
+            class: self.known_class.get(&id).copied().unwrap_or(2),
+            frame: Frame::Row {
+                row_id: row_to_wire(row_id),
+                statement_id: to_wire(id),
+                statement: bytes,
+            },
+        });
+        self.settle_batch(b, a);
     }
 
     /// Send the `Miss` for a batch whose questions are all answered.
@@ -3338,7 +3425,7 @@ mod tests {
                     self.feed(who, Event::Held { statement_id, has });
                 }
                 Action::Get { statement_id } => {
-                    let found = block_on(store.get(&statement_id)).unwrap();
+                    let found = block_on(store.get_for_peer(&peer, &statement_id)).unwrap();
                     self.feed(
                         who,
                         Event::Statement {
@@ -3387,7 +3474,7 @@ mod tests {
                 Action::Count { token } => {
                     *self.counts.entry((who, token)).or_default() += 1;
                 }
-                Action::WakeAt { .. } => {}
+                Action::WakeAt { .. } | Action::NoteFinal { .. } => {}
             }
         }
 
@@ -4146,23 +4233,15 @@ mod tests {
             frame: &f,
             now_ms: 1,
         });
-        // First id: not found. Second: found, but the store says No.
+        // First id: not held. Second: held, but the store hands this peer
+        // nothing for it (`get_for_peer` is the gate): the same `None`.
         s.on(Event::Statement {
             statement_id: StatementId([1; 32]),
             found: None,
         });
-        s.on(Event::Statement {
+        let acts = s.on(Event::Statement {
             statement_id: StatementId([2; 32]),
-            found: Some(Statement {
-                statement_id: StatementId([2; 32]),
-                row_id: RowId([9; 32]),
-                bytes: Arc::from(&b"x"[..]),
-            }),
-        });
-        let acts = s.on(Event::MayReceive {
-            statement_id: StatementId([2; 32]),
-            row_id: RowId([9; 32]),
-            answer: MayReceive::No(RefusalName::new("not-in-audience")),
+            found: None,
         });
         let sent: Vec<&Frame> = acts
             .iter()
@@ -4577,14 +4656,9 @@ mod tests {
             row_id: RowId([n; 32]),
             bytes: Arc::from(&b"x"[..]),
         };
-        s.on(Event::Statement {
+        let acts = s.on(Event::Statement {
             statement_id: StatementId([3; 32]),
             found: Some(st(3)),
-        });
-        let acts = s.on(Event::MayReceive {
-            statement_id: StatementId([3; 32]),
-            row_id: RowId([3; 32]),
-            answer: MayReceive::Yes,
         });
         let rows = classed(&acts);
         assert!(
@@ -5848,11 +5922,12 @@ mod tests {
         assert_eq!((node_rows, node_bytes), (12, 1_200));
     }
 
-    /// What a peer wanted and the store would not let it have is counted by
-    /// outcome, and never told to the peer. Property: PerLinkCountsSumToTheNode.
+    /// What a peer wanted and the store does not hold is counted, never told
+    /// to the peer as a reason; what the store hands over for this peer is
+    /// sent with no second question (`get_for_peer` is the gate).
     #[test]
-    fn a_wanted_statement_the_store_will_not_give_is_counted_by_its_outcome() {
-        let items: Vec<FeedItem> = (1..=3).map(|n| item32(n, 2)).collect();
+    fn a_wanted_statement_the_store_does_not_hold_is_counted_and_a_given_one_is_sent_unasked() {
+        let items: Vec<FeedItem> = (1..=2).map(|n| item32(n, 2)).collect();
         let mut s = PeerSession::new(peer_a(), fast());
         let first = s.on(Event::LinkUp { now_ms: 0 });
         play(&mut s, &items, first);
@@ -5866,38 +5941,26 @@ mod tests {
             frame: &want,
             now_ms: 1,
         });
-        let st = |it: &FeedItem| Statement {
-            statement_id: it.statement_id,
-            row_id: it.row_id,
-            bytes: Arc::from(&b"x"[..]),
-        };
-        // 1: not held. 2: held, the store says No. 3: held, the store says Waiting.
         seen.extend(s.on(Event::Statement {
             statement_id: items[0].statement_id,
             found: None,
         }));
         seen.extend(s.on(Event::Statement {
             statement_id: items[1].statement_id,
-            found: Some(st(&items[1])),
-        }));
-        seen.extend(s.on(Event::MayReceive {
-            statement_id: items[1].statement_id,
-            row_id: items[1].row_id,
-            answer: MayReceive::No(RefusalName::new("not-in-audience")),
-        }));
-        seen.extend(s.on(Event::Statement {
-            statement_id: items[2].statement_id,
-            found: Some(st(&items[2])),
-        }));
-        seen.extend(s.on(Event::MayReceive {
-            statement_id: items[2].statement_id,
-            row_id: items[2].row_id,
-            answer: MayReceive::Waiting(crate::store_port::WaitKind::Other(Arc::from("w"))),
+            found: Some(Statement {
+                statement_id: items[1].statement_id,
+                row_id: items[1].row_id,
+                bytes: Arc::from(&b"x"[..]),
+            }),
         }));
         assert_eq!(counted(&seen, TOKEN_SERVE_NOT_FOUND), 1);
-        assert_eq!(counted(&seen, TOKEN_SERVE_NO), 1);
-        assert_eq!(counted(&seen, TOKEN_SERVE_WAITING), 1);
-        assert_eq!(counted(&seen, TOKEN_ROW_SERVED), 0);
+        assert_eq!(counted(&seen, TOKEN_ROW_SERVED), 1);
+        assert!(
+            !seen
+                .iter()
+                .any(|x| matches!(x, Action::AskMayReceive { .. })),
+            "no second gate"
+        );
     }
 
     /// On a slow link the peer re-advertises an id (a pass, or the fresh-page
@@ -6541,6 +6604,248 @@ mod tests {
         let acts = st.changed(&mut s);
         assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 1, "{acts:?}");
         assert!(have_ids(&acts).contains(&sid(1)));
+    }
+
+    // ---- a late reader's re-want ----
+
+    fn wants_in(acts: &[Action]) -> Vec<StatementId> {
+        classed(acts)
+            .into_iter()
+            .filter_map(|(_, f)| match f {
+                Frame::Want { ids } => Some(ids.iter().map(from_wire).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn session_up() -> PeerSession {
+        let mut s = PeerSession::new(crate::store_port::PeerRef::new("urn:p"), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        s
+    }
+
+    /// Would catch a re-want that is not sent, or sent for an id already
+    /// wanted: a held statement is asked for once, and a second ask for the
+    /// same id while it is out sends nothing.
+    #[test]
+    fn a_re_want_asks_for_each_held_statement_once() {
+        let mut s = session_up();
+        let id = StatementId([7; 32]);
+        let a = s.on(Event::WantAgain { ids: vec![id] });
+        assert_eq!(wants_in(&a), vec![id]);
+        assert_eq!(counted(&a, TOKEN_REWANT_SENT), 1);
+        assert_eq!(s.in_flight(), 1);
+        let again = s.on(Event::WantAgain { ids: vec![id] });
+        assert!(wants_in(&again).is_empty(), "already out");
+    }
+
+    /// Would catch a re-want that is owed: a `Miss`, or no answer, ends it
+    /// there. The late reader's own bound is the only retry.
+    #[test]
+    fn a_re_want_that_is_missed_or_unanswered_is_never_owed() {
+        let mut s = session_up();
+        let (missed, silent) = (StatementId([1; 32]), StatementId([2; 32]));
+        s.on(Event::WantAgain {
+            ids: vec![missed, silent],
+        });
+        let miss = Frame::Miss {
+            ids: vec![to_wire(missed)],
+            retry_after_ms: 100,
+        };
+        let a = s.on(Event::Frame {
+            frame: &miss,
+            now_ms: 10,
+        });
+        assert_eq!(counted(&a, TOKEN_REWANT_MISSED), 1);
+        assert_eq!(s.in_flight(), 1);
+        assert_eq!(s.owed(), 0);
+        // The other gets no answer at all, well past two want timeouts.
+        let mut missed_total = 0u64;
+        for t in [4_000, 8_000, 12_000, 16_000] {
+            let a = s.on(Event::Tick { now_ms: t });
+            missed_total += counted(&a, TOKEN_REWANT_MISSED);
+            assert!(wants_in(&a).is_empty(), "never sent again at {t}");
+        }
+        assert_eq!(missed_total, 1);
+        assert_eq!(s.in_flight(), 0);
+        assert_eq!(s.owed(), 0);
+    }
+
+    /// The ordinary want has the same slow-link case and is already safe: a
+    /// want that timed out twice is owed (kept, asked for later), and its row
+    /// landing then is the answer, applied, never unsolicited.
+    #[test]
+    fn an_ordinary_want_answered_after_two_timeouts_is_still_taken() {
+        let mut s = session_up();
+        let id = StatementId([6; 32]);
+        let have = Frame::Have {
+            entries: vec![frame::HaveEntry {
+                id: to_wire(id),
+                class: 2,
+            }],
+        };
+        s.on(Event::Frame {
+            frame: &have,
+            now_ms: 1,
+        });
+        s.on(Event::Held {
+            statement_id: id,
+            has: false,
+        });
+        let mut t = 2;
+        while s.owed() == 0 && t < 200_000 {
+            t += 1_000;
+            s.on(Event::Tick { now_ms: t });
+        }
+        assert_eq!(s.owed(), 1, "timed out twice: owed");
+        let row = Frame::Row {
+            row_id: row_to_wire(RowId([4; 32])),
+            statement_id: to_wire(id),
+            statement: Arc::from(&b"slow"[..]),
+        };
+        let a = s.on(Event::Frame {
+            frame: &row,
+            now_ms: t + 1,
+        });
+        assert_eq!(counted(&a, TOKEN_ROW_UNSOLICITED), 0);
+        assert!(a.iter().any(|x| matches!(x, Action::Apply { .. })));
+    }
+
+    /// The remembered set of timed-out re-wants is bounded: the 65th forgets
+    /// the oldest and says so by name; that one's late row is unsolicited.
+    #[test]
+    fn the_late_re_want_set_is_bounded_and_the_overflow_is_counted() {
+        let mut s = session_up();
+        let ids: Vec<StatementId> = (0..=64u8)
+            .map(|n| {
+                let mut b = [0u8; 32];
+                b[0] = n;
+                b[1] = 1;
+                StatementId(b)
+            })
+            .collect();
+        let mut forgotten = 0;
+        let mut t = 0;
+        for id in &ids {
+            s.on(Event::WantAgain { ids: vec![*id] });
+            while s.in_flight() > 0 {
+                t += 1_000;
+                let acts = s.on(Event::Tick { now_ms: t });
+                forgotten += counted(&acts, TOKEN_REWANT_LATE_FORGOTTEN);
+            }
+        }
+        assert_eq!(forgotten, 1, "the 65th pushed the oldest out");
+        let row = |id: StatementId| Frame::Row {
+            row_id: row_to_wire(RowId([4; 32])),
+            statement_id: to_wire(id),
+            statement: Arc::from(&b"late"[..]),
+        };
+        let a = s.on(Event::Frame {
+            frame: &row(ids[0]),
+            now_ms: t + 1,
+        });
+        assert!(
+            !a.iter().any(|x| matches!(x, Action::Apply { .. })),
+            "forgotten: not taken"
+        );
+        let a = s.on(Event::Frame {
+            frame: &row(ids[64]),
+            now_ms: t + 2,
+        });
+        assert_eq!(counted(&a, TOKEN_REWANT_LATE_TAKEN), 1);
+    }
+
+    /// Would catch a re-want on a dead link: nothing is sent.
+    #[test]
+    fn a_re_want_answered_after_its_timeout_is_still_taken() {
+        let mut s = session_up();
+        let id = StatementId([5; 32]);
+        s.on(Event::WantAgain { ids: vec![id] });
+        let mut t = 0;
+        while s.in_flight() > 0 {
+            t += 1_000;
+            s.on(Event::Tick { now_ms: t });
+        }
+        let row = Frame::Row {
+            row_id: row_to_wire(RowId([4; 32])),
+            statement_id: to_wire(id),
+            statement: Arc::from(&b"late"[..]),
+        };
+        let a = s.on(Event::Frame {
+            frame: &row,
+            now_ms: t + 1,
+        });
+        assert_eq!(
+            counted(&a, TOKEN_ROW_UNSOLICITED),
+            0,
+            "late, not unsolicited"
+        );
+        assert!(a.iter().any(|x| matches!(x, Action::Apply { .. })));
+    }
+
+    #[test]
+    fn a_re_want_with_no_link_sends_nothing() {
+        let mut s = PeerSession::new(crate::store_port::PeerRef::new("urn:p"), fast());
+        let a = s.on(Event::WantAgain {
+            ids: vec![StatementId([3; 32])],
+        });
+        assert!(wants_in(&a).is_empty());
+        assert_eq!(s.in_flight(), 0);
+    }
+
+    /// Would catch a deletion duty that is retried: a row refused as
+    /// `purge_tombstoned` is final, counted, and handed up to be remembered
+    /// across sessions; another refusal is final but not that.
+    #[test]
+    fn a_purge_tombstoned_refusal_is_final_and_asks_to_be_remembered() {
+        for (name, tombstoned) in [("purge_tombstoned", true), ("bad", false)] {
+            let mut s = session_up();
+            let id = StatementId([9; 32]);
+            let row = RowId([8; 32]);
+            let have = Frame::Have {
+                entries: vec![frame::HaveEntry {
+                    id: to_wire(id),
+                    class: 2,
+                }],
+            };
+            s.on(Event::Frame {
+                frame: &have,
+                now_ms: 1,
+            });
+            s.on(Event::Held {
+                statement_id: id,
+                has: false,
+            });
+            let want = s.on(Event::Tick { now_ms: 2 });
+            let _ = want;
+            let sent = Frame::Row {
+                row_id: row_to_wire(row),
+                statement_id: to_wire(id),
+                statement: Arc::from(&b"bytes"[..]),
+            };
+            s.on(Event::Frame {
+                frame: &sent,
+                now_ms: 3,
+            });
+            let a = s.on(Event::Applied {
+                statement_id: id,
+                outcome: PutOutcome::Refused {
+                    name: RefusalName::new(name),
+                    retryable: false,
+                },
+            });
+            let noted = a
+                .iter()
+                .any(|x| matches!(x, Action::NoteFinal { statement_id } if *statement_id == id));
+            assert_eq!(noted, tombstoned, "{name}");
+            assert_eq!(
+                counted(&a, TOKEN_ROW_PURGE_TOMBSTONED_FINAL),
+                u64::from(tombstoned),
+                "{name}"
+            );
+            assert_eq!(counted(&a, TOKEN_ROW_REFUSED), 1, "{name}");
+        }
     }
 
     /// Would catch an offered id that does not run the path a `Have` runs: ids

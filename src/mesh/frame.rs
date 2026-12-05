@@ -16,6 +16,7 @@ use thiserror::Error;
 
 use crate::blob::wire::{
     BlobFrame, BLOB_CANCEL_MAGIC, BLOB_MISS_MAGIC, BLOB_PIECE_MAGIC, BLOB_WANT_MAGIC,
+    DISC_FETCH_MAGIC, DISC_MISS_MAGIC, DISC_PIECE_MAGIC,
 };
 
 /// Length of every id, in bytes. Statement ids and row ids are both exactly this long.
@@ -113,7 +114,7 @@ pub const MAX_SEALED_HOPS: u8 = 2;
 /// Most recipient ids in one `SealedRecipients` frame.
 pub const MAX_RECIPIENTS_PER_FRAME: usize = 64;
 
-const ALL_MAGICS: [[u8; 4]; 16] = [
+const ALL_MAGICS: [[u8; 4]; 19] = [
     HELLO_MAGIC,
     HAVE_MAGIC,
     WANT_MAGIC,
@@ -129,6 +130,9 @@ const ALL_MAGICS: [[u8; 4]; 16] = [
     BLOB_PIECE_MAGIC,
     BLOB_MISS_MAGIC,
     BLOB_CANCEL_MAGIC,
+    DISC_FETCH_MAGIC,
+    DISC_PIECE_MAGIC,
+    DISC_MISS_MAGIC,
     CALL_MAGIC,
 ];
 
@@ -351,7 +355,8 @@ pub enum Frame {
         /// One to `MAX_CALL_FRAME_LEN` bytes.
         bytes: Vec<u8>,
     },
-    /// A blob-plane frame (`CBWT`, `CBPC`, `CBMS`, `CBCN`). The codec and the
+    /// A blob-plane frame (`CBWT`, `CBPC`, `CBMS`, `CBCN`, and the disclosure
+    /// fetch `CBDF`, `CBDP`, `CBDM`). The codec and the
     /// rules are [`BlobFrame`]'s; this module only carries it. A miss has no
     /// reason, on purpose.
     Blob(BlobFrame),
@@ -1012,7 +1017,8 @@ impl Frame {
                 }
                 Frame::SealedRecipients { recipients }
             }
-            BLOB_WANT_MAGIC | BLOB_PIECE_MAGIC | BLOB_MISS_MAGIC | BLOB_CANCEL_MAGIC => {
+            BLOB_WANT_MAGIC | BLOB_PIECE_MAGIC | BLOB_MISS_MAGIC | BLOB_CANCEL_MAGIC
+            | DISC_FETCH_MAGIC | DISC_PIECE_MAGIC | DISC_MISS_MAGIC => {
                 // The blob codec checks the whole buffer itself, trailing bytes
                 // included.
                 return Ok(Frame::Blob(BlobFrame::decode(bytes)?));

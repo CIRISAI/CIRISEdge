@@ -159,16 +159,22 @@ use tokio::time::Instant;
 
 use crate::blob::pull::{Origin, PullBook, PullConfig, PullEvent, PullIn, PullOut};
 use crate::blob::serve::{ServeBook, ServeConfig, ServeIn, ServeOut};
-use crate::blob::wire::BlobFrame;
+use crate::blob::wire::{encode_set, BlobFrame};
 use crate::blob::{LinkFacts, RoomRef};
 use crate::mesh::driver::Clock;
 use crate::mesh::frame::Frame;
 use crate::mesh::link::LinkHandle;
 use crate::mesh::pace::{Class, Lane, PaceDone, PacerHandle, PieceGate, Queued};
+use crate::mesh::wire::disclosure::{
+    DiscPlane, Piece, Serve, MAX_FETCH_PEERS, TOKEN_FETCH_BAD, TOKEN_FETCH_MISSED,
+    TOKEN_FETCH_NO_BULK_LINK, TOKEN_FETCH_REFUSED, TOKEN_FETCH_SENT, TOKEN_FETCH_SERVED,
+    TOKEN_FETCH_SHED, TOKEN_FETCH_STORE_WAIT, TOKEN_FETCH_TIMEOUT, TOKEN_SET_KEPT,
+    TOKEN_SET_REFUSED,
+};
 use crate::store_port::{
     AdoptItem, AdoptOutcome, BlobId, BlobLink, BlobVerdict, BlobWait, Holders, MayServe,
     OwnReceipt, PeerRef, PlanStep, PortError, Published, ReadAnswer, ReceiptState, RefusalName,
-    RowId, StorePort, WaitKind, WriteOutcome, BLOB_WORD_BYTES_IN_ROW, MAX_HAS_BLOBS,
+    RowId, SetKept, StorePort, WaitKind, WriteOutcome, BLOB_WORD_BYTES_IN_ROW, MAX_HAS_BLOBS,
     MAY_SERVE_NOT_HELD,
 };
 
@@ -1005,6 +1011,32 @@ enum BlobIn {
     PeerUnreachable {
         peer: PeerRef,
     },
+    /// The host asks for `row`'s disclosure set from the peers an unshaped
+    /// link reaches; the reply is how many peers were asked.
+    DiscAsk {
+        row: RowId,
+        reply: oneshot::Sender<u32>,
+    },
+    /// The store answered a fetch this node serves: the encoded set, or none
+    /// (`wait`: the store could not answer yet).
+    DiscServed {
+        link: LinkHandle,
+        tag: u32,
+        set: Option<Vec<u8>>,
+        wait: bool,
+    },
+    /// The set for a fetch was sent whole (or the link closed on it).
+    DiscSent {
+        link: LinkHandle,
+        tag: u32,
+        whole: bool,
+    },
+    /// The store's answer to a set a peer handed over.
+    DiscKept {
+        peer: PeerRef,
+        row: RowId,
+        result: Result<SetKept, ()>,
+    },
 }
 
 /// What the runtime calls. Every method is synchronous and never waits.
@@ -1082,6 +1114,10 @@ impl BlobWire {
             cutting: false,
             pending_since: HashMap::new(),
             events: ev_tx,
+            disc: DiscPlane::new(),
+            disc_out: HashMap::new(),
+            disc_waiting: VecDeque::new(),
+            disc_tickets: HashMap::new(),
         };
         (Self { tx, count }, blobs, task)
     }
@@ -1116,6 +1152,17 @@ impl BlobWire {
         self.put(BlobIn::Frame { link, peer, frame });
     }
 
+    /// Ask for `row`'s disclosure set from up to three peers an UNSHAPED link
+    /// reaches (never a shaped link). The answer is how many were asked; zero
+    /// when no unshaped link is up (counted by name), when every such peer
+    /// was refused this row before, or when the wire is gone.
+    #[must_use]
+    pub fn fetch_disclosures(&self, row: RowId) -> oneshot::Receiver<u32> {
+        let (reply, rx) = oneshot::channel();
+        self.put(BlobIn::DiscAsk { row, reply });
+        rx
+    }
+
     /// A link is attributed (or its facts changed): the books take them.
     pub fn link_up(&self, link: LinkHandle, peer: PeerRef, facts: LinkFacts) {
         self.put(BlobIn::LinkUp { link, peer, facts });
@@ -1143,6 +1190,14 @@ struct LinkRec {
     link: LinkHandle,
     shaped: bool,
     facts: LinkFacts,
+}
+
+/// A set on its way out, a piece at a time.
+struct DiscSend {
+    bytes: Arc<[u8]>,
+    total: u32,
+    offset: usize,
+    piece: usize,
 }
 
 /// The task that owns both books. See [`BlobWire::new`].
@@ -1202,6 +1257,15 @@ pub struct BlobWireTask {
     last_cut_scan_ms: Option<u64>,
     cutting: bool,
     events: mpsc::Sender<BlobEvent>,
+    /// The disclosure-set fetches (CC 2.6.1.10).
+    disc: DiscPlane,
+    /// Sets being sent, piece by piece, each piece through the pacer on a
+    /// gate ticket as a blob piece is.
+    disc_out: HashMap<(LinkHandle, u32), DiscSend>,
+    /// Fetches waiting for a gate ticket.
+    disc_waiting: VecDeque<(LinkHandle, u32)>,
+    /// The gate ticket of each disclosure piece in flight.
+    disc_tickets: HashMap<u64, (LinkHandle, u32)>,
     /// When each (holder, row) transfer first found the sender's receipt
     /// missing.
     pending_since: HashMap<(PeerRef, RowId), u64>,
@@ -1265,6 +1329,17 @@ enum Job {
         gate: Option<AdoptGate>,
     },
     Owed,
+    DiscServe {
+        link: LinkHandle,
+        tag: u32,
+        peer: PeerRef,
+        row: RowId,
+    },
+    DiscPut {
+        peer: PeerRef,
+        row: RowId,
+        set: Vec<Vec<u8>>,
+    },
 }
 
 struct AdoptGate {
@@ -1295,16 +1370,20 @@ impl BlobWireTask {
         let mut watch_quiet = self.quiet.clone();
         let mut quiet_live = true;
         loop {
-            let due = self
+            let receipt_due = self
                 .pending_since
                 .values()
                 .map(|t| t.saturating_add(RECEIPT_PENDING_DEADLINE_MS))
                 .min();
-            let sleep = match (self.pull.poll_timeout(), due) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            }
-            .map_or(Duration::from_hours(1), |at| {
+            let due = [
+                self.pull.poll_timeout(),
+                self.disc.next_deadline(),
+                receipt_due,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let sleep = due.map_or(Duration::from_hours(1), |at| {
                 Duration::from_millis(at.saturating_sub(self.clock.now_ms()))
             });
             tokio::select! {
@@ -1355,6 +1434,9 @@ impl BlobWireTask {
                     }
                     let outs = self.pull_in(PullIn::Tick);
                     self.run_pull(outs);
+                    for _ in self.disc.expire(self.clock.now_ms()) {
+                        self.count(TOKEN_FETCH_TIMEOUT);
+                    }
                     self.expire_pending();
                     self.reask_gated();
                 }
@@ -1515,6 +1597,31 @@ impl BlobWireTask {
                 }
             }
             BlobIn::PieceSent { ticket } => self.sent_to_serve(ticket),
+            BlobIn::DiscAsk { row, reply } => {
+                let n = self.disc_ask(row);
+                let _ = reply.send(n);
+            }
+            BlobIn::DiscServed {
+                link,
+                tag,
+                set,
+                wait,
+            } => self.disc_served(link, tag, set, wait),
+            BlobIn::DiscSent { link, tag, whole } => {
+                self.disc.serve_done(link, tag);
+                if whole {
+                    self.count(TOKEN_FETCH_SERVED);
+                }
+            }
+            BlobIn::DiscKept { peer, row, result } => match result {
+                Ok(SetKept::Kept { .. }) => self.count(TOKEN_SET_KEPT),
+                Ok(_) => {
+                    // Never retried from this presenter for this row.
+                    self.count(TOKEN_SET_REFUSED);
+                    self.disc.note_refused(&peer, &row);
+                }
+                Err(()) => self.count(TOKEN_FETCH_STORE_WAIT),
+            },
             BlobIn::PeerUnreachable { peer } => {
                 let p = self.pull_in(PullIn::Link { peer, up: None });
                 self.run_pull(p);
@@ -1537,6 +1644,9 @@ impl BlobWireTask {
 
     fn link_down(&mut self, link: LinkHandle, peer: PeerRef) {
         self.links.remove(&link);
+        for _ in self.disc.link_down(link) {
+            self.count(TOKEN_FETCH_TIMEOUT);
+        }
         // A link a newer one took over closed (the loser of a fold): the
         // holder dropped what it served on it, so the wants sent on it are
         // released and asked again on the live link now.
@@ -1558,6 +1668,9 @@ impl BlobWireTask {
         let s = self.serve_in(ServeIn::Link { link, up: None });
         self.run_serve(s);
         self.waiting_pieces.retain(|(l, _, _)| *l != link);
+        self.disc_waiting.retain(|(l, _)| *l != link);
+        self.disc_out.retain(|(l, _), _| *l != link);
+        self.disc_tickets.retain(|_, (l, _)| *l != link);
         // A peer can hold more than one link (identity, scoped, call).
         // Only the closing of the one the books use ends the peer; when
         // another is up, the peer moves to it (newest first) and its
@@ -1635,6 +1748,177 @@ impl BlobWireTask {
                 });
                 self.run_pull(p);
             }
+            BlobFrame::DiscFetch { tag, row_id } => match self.disc.on_fetch(link, tag) {
+                Serve::Ask => self.job(Job::DiscServe {
+                    link,
+                    tag,
+                    peer: peer.clone(),
+                    row: RowId(row_id.0),
+                }),
+                Serve::Shed => {
+                    self.count(TOKEN_FETCH_SHED);
+                    self.send_link(link, BlobFrame::DiscMiss { tag });
+                }
+            },
+            BlobFrame::DiscPiece {
+                tag,
+                offset,
+                total,
+                bytes,
+            } => match self
+                .disc
+                .on_piece(self.clock.now_ms(), link, tag, offset, total, &bytes)
+            {
+                Piece::More | Piece::Unknown => {}
+                Piece::Done { peer, row, set } => self.job(Job::DiscPut { peer, row, set }),
+                Piece::Bad { peer, row } => {
+                    self.count(TOKEN_FETCH_BAD);
+                    self.disc.note_refused(&peer, &row);
+                }
+            },
+            BlobFrame::DiscMiss { tag } => {
+                if self.disc.on_miss(link, tag).is_some() {
+                    self.count(TOKEN_FETCH_MISSED);
+                }
+            }
+        }
+    }
+
+    /// The host asked for `row`'s set: send a fetch on each of up to
+    /// [`MAX_FETCH_PEERS`] unshaped links to distinct peers.
+    fn disc_ask(&mut self, row: RowId) -> u32 {
+        let mut cands: Vec<(u8, LinkHandle, PeerRef, usize)> = self
+            .links
+            .iter()
+            .filter(|(_, (_, rec))| !rec.shaped)
+            .map(|(l, (p, rec))| (rec.facts.path_rank, *l, p.clone(), rec.facts.piece_max))
+            .collect();
+        if cands.is_empty() {
+            self.count(TOKEN_FETCH_NO_BULK_LINK);
+            return 0;
+        }
+        cands.sort_by_key(|(rank, l, _, _)| (*rank, l.0));
+        let mut asked: Vec<PeerRef> = Vec::new();
+        for (_, link, peer, _) in cands {
+            if asked.len() >= MAX_FETCH_PEERS {
+                break;
+            }
+            if asked.contains(&peer)
+                || self.disc.was_refused(&peer, &row)
+                || self.disc.is_pending(&peer, &row)
+            {
+                continue;
+            }
+            let Some(tag) = self.disc.begin(self.clock.now_ms(), link, &peer, row) else {
+                continue;
+            };
+            self.count(TOKEN_FETCH_SENT);
+            self.send_link(
+                link,
+                BlobFrame::DiscFetch {
+                    tag,
+                    row_id: crate::mesh::frame::RowId(row.0),
+                },
+            );
+            asked.push(peer);
+        }
+        u32::try_from(asked.len()).unwrap_or(u32::MAX)
+    }
+
+    /// The store answered a fetch served here.
+    fn disc_served(&mut self, link: LinkHandle, tag: u32, set: Option<Vec<u8>>, wait: bool) {
+        let (Some(bytes), true, Some(piece_max)) = (
+            set,
+            self.hub.out(link).is_some(),
+            self.links.get(&link).map(|(_, r)| r.facts.piece_max),
+        ) else {
+            // One answer for every case, a store that could not say yet
+            // included: the asker retries within its bound.
+            self.count(if wait {
+                TOKEN_FETCH_STORE_WAIT
+            } else {
+                TOKEN_FETCH_REFUSED
+            });
+            self.disc.serve_done(link, tag);
+            self.send_link(link, BlobFrame::DiscMiss { tag });
+            return;
+        };
+        let piece = piece_max.clamp(1, crate::blob::wire::MAX_PIECE_LEN);
+        let Ok(total) = u32::try_from(bytes.len()) else {
+            self.disc.serve_done(link, tag);
+            self.send_link(link, BlobFrame::DiscMiss { tag });
+            return;
+        };
+        self.disc_out.insert(
+            (link, tag),
+            DiscSend {
+                bytes: Arc::from(bytes),
+                total,
+                offset: 0,
+                piece,
+            },
+        );
+        self.disc_pump(link, tag);
+    }
+
+    /// Offer the next piece of a set to the pacer on a gate ticket, or wait
+    /// for one. One piece is out at a time per fetch.
+    fn disc_pump(&mut self, link: LinkHandle, tag: u32) {
+        let Some(send) = self.disc_out.get(&(link, tag)) else {
+            return;
+        };
+        let end = (send.offset + send.piece).min(send.bytes.len());
+        let Some(chunk) = send.bytes.get(send.offset..end) else {
+            self.disc_finish(link, tag, false);
+            return;
+        };
+        let frame = Frame::Blob(BlobFrame::DiscPiece {
+            tag,
+            offset: u32::try_from(send.offset).unwrap_or(u32::MAX),
+            total: send.total,
+            bytes: Arc::from(chunk),
+        });
+        let Some(gate_ticket) = self.gate.try_acquire(link) else {
+            self.count(GATE_WAIT);
+            if !self.disc_waiting.contains(&(link, tag)) {
+                self.disc_waiting.push_back((link, tag));
+            }
+            return;
+        };
+        let Ok(encoded) = frame.encode() else {
+            self.gate.release(gate_ticket);
+            self.disc_finish(link, tag, false);
+            return;
+        };
+        let unit = Queued::new(Class::Blob, link, Arc::from(encoded), Lane::Channel, None)
+            .with_ticket(gate_ticket);
+        self.disc_tickets.insert(gate_ticket, (link, tag));
+        if self.pacer.offer(unit).is_err() {
+            self.disc_tickets.remove(&gate_ticket);
+            self.count(PACER_REFUSED);
+            self.disc_finish(link, tag, false);
+        }
+    }
+
+    fn disc_finish(&mut self, link: LinkHandle, tag: u32, whole: bool) {
+        self.disc_out.remove(&(link, tag));
+        self.local.push_back(BlobIn::DiscSent { link, tag, whole });
+    }
+
+    /// A disclosure piece left the pacer (or was dropped).
+    fn disc_piece_done(&mut self, link: LinkHandle, tag: u32, sent: bool) {
+        if !sent {
+            self.disc_finish(link, tag, false);
+            return;
+        }
+        let Some(out) = self.disc_out.get_mut(&(link, tag)) else {
+            return;
+        };
+        out.offset = (out.offset + out.piece).min(out.bytes.len());
+        if out.offset >= out.bytes.len() {
+            self.disc_finish(link, tag, true);
+        } else {
+            self.disc_pump(link, tag);
         }
     }
 
@@ -1833,6 +2117,10 @@ impl BlobWireTask {
             self.count(PIECE_DROPPED);
         }
         let (PaceDone::Sent { ticket } | PaceDone::Dropped { ticket, .. }) = d;
+        let sent = matches!(d, PaceDone::Sent { .. });
+        if let Some((link, tag)) = self.disc_tickets.remove(&ticket) {
+            self.disc_piece_done(link, tag, sent);
+        }
         if let Some(serve_ticket) = self.piece_tickets.remove(&ticket) {
             self.sent_to_serve(serve_ticket);
         }
@@ -1840,6 +2128,10 @@ impl BlobWireTask {
         let waiting: Vec<_> = self.waiting_pieces.drain(..).collect();
         for (link, t, frame) in waiting {
             self.offer_piece(link, t, frame);
+        }
+        let disc: Vec<_> = self.disc_waiting.drain(..).collect();
+        for (link, tag) in disc {
+            self.disc_pump(link, tag);
         }
     }
 
@@ -2588,6 +2880,39 @@ async fn run_job(
                 may: MayServe::Waiting(wait_unavailable()),
             }
         }
+        Job::DiscServe {
+            link,
+            tag,
+            peer,
+            row,
+        } => match store.fetch_disclosures(&peer, &row).await {
+            Ok(Some(set)) => BlobIn::DiscServed {
+                link,
+                tag,
+                set: encode_set(&set),
+                wait: false,
+            },
+            Ok(None) => BlobIn::DiscServed {
+                link,
+                tag,
+                set: None,
+                wait: false,
+            },
+            Err(_) => BlobIn::DiscServed {
+                link,
+                tag,
+                set: None,
+                wait: true,
+            },
+        },
+        Job::DiscPut { peer, row, set } => BlobIn::DiscKept {
+            result: store
+                .put_disclosures(&peer, &row, &set)
+                .await
+                .map_err(|_| ()),
+            peer,
+            row,
+        },
         Job::Read { read, id } => {
             for n in 0..ASK_TRIES {
                 match store.get_blob(&id).await {

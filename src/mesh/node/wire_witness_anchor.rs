@@ -182,6 +182,8 @@ fn cfg(s: &N, layer: Arc<dyn LinkLayer>) -> MeshConfig {
             lane_changed: None,
             offers: None,
             pulse: None,
+            rewants: None,
+            finals: None,
             replicate: ReplicateConfig {
                 readvertise_ms: 200,
                 want_timeout_ms: 300,

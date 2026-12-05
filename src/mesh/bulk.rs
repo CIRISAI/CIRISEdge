@@ -56,6 +56,18 @@ pub fn lane_for(family: &str, size: usize, bulk_up: bool) -> Lane {
     }
 }
 
+/// What a presented disclosure set may add to a statement's bytes: the set's
+/// own bound (16 KiB) and the `sd_claims` header around it.
+///
+/// A row's feed size is the length of the BARE statement. What a peer is sent
+/// is the statement presented to that peer, up to this much longer, and the
+/// shaped link refuses a row over 64 KiB by the length actually sent. So a
+/// statement is laned by the length it can reach, never by the length it has
+/// when held: a row whose set could carry it across 64 KiB is the bulk
+/// session's whenever a bulk link is up, and no session ever advertises a row
+/// it would then have to refuse.
+pub const PRESENTED_SET_ALLOWANCE: usize = 16_384 + 256;
+
 /// What the node knows of bulk replication per peer. Bounded.
 #[derive(Debug, Default)]
 pub struct BulkBook {
@@ -148,10 +160,15 @@ impl BulkBook {
         g.up.remove(peer);
     }
 
-    /// The lane of a statement of `family` toward `peer` now.
+    /// The lane of a statement of `family` and BARE length `size` toward `peer`
+    /// now, by the length it can reach once presented to a reader.
     #[must_use]
     pub fn lane_of(&self, peer: &PeerRef, family: &str, size: usize) -> Lane {
-        lane_for(family, size, self.is_up(peer))
+        lane_for(
+            family,
+            size.saturating_add(PRESENTED_SET_ALLOWANCE),
+            self.is_up(peer),
+        )
     }
 }
 
@@ -195,6 +212,27 @@ mod tests {
         assert_eq!(lane_for("scores:other", big, true), Lane::Bulk);
         assert_eq!(lane_for("scores:other", at, true), Lane::Identity);
         assert_eq!(lane_for("scores:other", big, false), Lane::Identity);
+    }
+
+    /// Would catch a row laned by its bare length: a statement whose presented
+    /// set could carry it past 64 KiB is the bulk session's while a bulk link
+    /// is up, and a smaller one is not; with no bulk link both stay on the
+    /// identity link, as before.
+    #[test]
+    fn a_row_whose_presented_set_crosses_64_kib_rides_the_bulk_session() {
+        let book = BulkBook::new();
+        let p = PeerRef::new("urn:p");
+        let line = usize::try_from(crate::store_port::plane::LARGE_ROW_BYTES).unwrap();
+        let near = line - PRESENTED_SET_ALLOWANCE + 1;
+        let far = line - PRESENTED_SET_ALLOWANCE;
+        assert_eq!(book.lane_of(&p, "chat:message:v1", near), Lane::Identity);
+        book.set_up(&p, true);
+        assert_eq!(book.lane_of(&p, "chat:message:v1", near), Lane::Bulk);
+        assert_eq!(book.lane_of(&p, "scores:other", near), Lane::Bulk);
+        assert_eq!(book.lane_of(&p, "scores:other", far), Lane::Identity);
+        // Whatever set rides along, a row advertised on the identity link
+        // stays within what that link carries.
+        assert!(far + PRESENTED_SET_ALLOWANCE <= line);
     }
 
     /// The agreement is per peer, bounded, and forgotten with the peer.
