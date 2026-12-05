@@ -1910,39 +1910,4 @@ pub trait StorePort: Send + Sync + 'static {
             "mls_commits_after not provided".to_owned(),
         ))
     }
-
-    /// A feed position at or before the feed's tail: [`StorePort::since`] from
-    /// it reads what is admitted from now on (and may repeat a little before).
-    /// The late reader starts its admission reads here; what is already held
-    /// it covers with one lap. `None`: the feed is empty.
-    ///
-    /// Waits on: nothing at the persist adapter (the store's own clock). The
-    /// default answers `Unavailable`: the caller reads the feed from its start.
-    async fn feed_tail(&self) -> Result<Option<Cursor>, PortError> {
-        Err(PortError::Unavailable("feed_tail not provided".to_owned()))
-    }
-
-    /// A digest of what decides which rows this node may read: its owner
-    /// bindings (each with its voices held), its live owner, that owner's
-    /// person and person keys, and the membership rows about each of those
-    /// keys (each with its voices held). The late reader takes a lap over the
-    /// held rows only when this changes after an identity or membership
-    /// admission.
-    ///
-    /// An over-approximation: it never stays the same when one of the inputs
-    /// it reads changes (a changed digest with unchanged rights costs one
-    /// lap; an unchanged digest with changed rights would be the bug). What it
-    /// does not read: a roster version that seats this node with no
-    /// membership row about any of its keys, and a newly held bundle that
-    /// makes the rows it cites commons. Both are caught at the next lap (the
-    /// next change here, or a restart).
-    ///
-    /// Waits on: persist's own read of it (edge #1073). The default answers
-    /// `Unavailable`: the late reader then takes a lap on every identity or
-    /// membership admission.
-    async fn reading_rights_fingerprint(&self) -> Result<[u8; 32], PortError> {
-        Err(PortError::Unavailable(
-            "reading_rights_fingerprint not provided".to_owned(),
-        ))
-    }
 }

@@ -1362,16 +1362,13 @@ impl Mesh {
         if let Some(lcfg) = wire.late_reader.take() {
             let host = Arc::new(NodeLateHost {
                 sh: Arc::clone(&sh),
-                store: store.clone(),
             });
             let reader = LateReader::new(lcfg, store.clone(), host);
-            // `changed` fires on every admission and every local write.
-            let changes = vec![sh.changed.subscribe()];
+            let wakes = vec![sh.changed.subscribe(), sh.admitted.subscribe()];
             let sd = shutdown_rx.clone();
             sh.spawn(super::late_reader::run(
                 reader,
-                changes,
-                Some(sh.links_changed.subscribe()),
+                wakes,
                 sh.life.quiet.subscribe(),
                 sd,
             ));
@@ -3210,53 +3207,16 @@ const REWANT_BACKLOG: usize = 64;
 /// The late reader's hands in the node.
 struct NodeLateHost {
     sh: Arc<Shared>,
-    store: Arc<dyn StorePort>,
-}
-
-impl NodeLateHost {
-    /// The peers of this node's attributed links.
-    fn attributed(&self) -> Vec<PeerRef> {
-        let g = self.sh.lock();
-        let mut v: Vec<PeerRef> = g
-            .links
-            .values()
-            .filter_map(|i| match &i.state {
-                LinkState::Attributed { peer } => Some(peer.clone()),
-                _ => None,
-            })
-            .collect();
-        v.sort();
-        v.dedup();
-        v
-    }
 }
 
 #[async_trait::async_trait]
 impl LateHost for NodeLateHost {
-    async fn readers(&self, _row: RowId, _ids: &[StatementId]) -> Vec<PeerRef> {
-        // Every attributed peer until re-wants are addressed per peer.
-        self.attributed()
-    }
-
-    fn listening(&self) -> bool {
+    fn rewant(&self, ids: Vec<StatementId>) -> usize {
         self.sh
             .driver_cfg
             .rewants
             .as_ref()
-            .is_some_and(|tx| tx.receiver_count() > 0)
-    }
-
-    fn linked(&self) -> bool {
-        !self.attributed().is_empty()
-    }
-
-    fn rewant_to(&self, peers: &[PeerRef], ids: Vec<StatementId>) -> usize {
-        let Some(tx) = self.sh.driver_cfg.rewants.as_ref() else {
-            return 0;
-        };
-        // TODO(#1073): until re-wants are addressed per session, every
-        // listening session takes the list; the count is the broadcast's.
-        tx.send(ids).unwrap_or(0).min(peers.len())
+            .map_or(0, |tx| tx.send(ids).unwrap_or(0))
     }
 
     async fn fetch(&self, row: RowId) -> u32 {
@@ -3268,14 +3228,6 @@ impl LateHost for NodeLateHost {
             return 0;
         };
         blob.fetch_disclosures(row).await.unwrap_or(0)
-    }
-
-    async fn feed_tail(&self) -> Option<crate::store_port::Cursor> {
-        self.store.feed_tail().await.ok().flatten()
-    }
-
-    async fn reading_rights(&self) -> Option<[u8; 32]> {
-        self.store.reading_rights_fingerprint().await.ok()
     }
 
     fn count(&self, token: &'static str) {
