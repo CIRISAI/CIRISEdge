@@ -520,7 +520,19 @@ async fn crossing(seed: u64, a_dest: u8, b_dest: u8) {
         .await
         .unwrap();
     folded(&ma, &mb, a.dest, b.dest).await;
+    let (mark_a, mark_b) = (ma.attributed_links(&b.me), mb.attributed_links(&a.me));
     survivor_replicates(&a, &ma, &b, &mb, "crossing").await;
+    // `attributed_links`: each end names the one survivor it attributed, and
+    // rows arrived on it at both ends after the mark.
+    let (now_a, now_b) = (ma.attributed_links(&b.me), mb.attributed_links(&a.me));
+    assert_eq!((now_a.len(), now_b.len()), (1, 1), "{now_a:?} {now_b:?}");
+    assert_eq!(now_a[0].0, links_to(&ma, b.dest)[0]);
+    assert_eq!(now_b[0].0, links_to(&mb, a.dest)[0]);
+    let before = |m: &[(LinkHandle, u64)], l: LinkHandle| {
+        m.iter().find(|(h, _)| *h == l).map_or(0, |(_, n)| *n)
+    };
+    assert!(now_a[0].1 > before(&mark_a, now_a[0].0));
+    assert!(now_b[0].1 > before(&mark_b, now_b[0].0));
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }

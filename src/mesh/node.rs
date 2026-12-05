@@ -201,6 +201,9 @@ pub const TOKEN_PAIRING_NO_CODE: &str = "mesh_pairing_no_code";
 /// the code is computed from). It is refused, the link's code is withdrawn,
 /// and nothing the code held or had decided is released.
 pub const TOKEN_PAIRING_SIGNER_NOT_CLAIMED: &str = "mesh_pairing_signer_not_claimed";
+/// A replication row arrived on a link, counted under the link: which link
+/// carried rows is the question it answers.
+pub const TOKEN_LINK_ROW_IN: &str = "mesh_node_link_row_in";
 
 /// The one request kind the pairing hold applies to: the device-join request
 /// (opaque kind 2, CC 3.2). Every other kind goes to its handler as before.
@@ -4180,6 +4183,9 @@ fn bulk_link_gone(sh: &Arc<Shared>, peer: &PeerRef) {
 
 fn route_inbound(sh: &Arc<Shared>, link: LinkHandle, repl: &mpsc::Sender<Frame>, inb: Inbound) {
     let Inbound { peer, frame } = inb;
+    if matches!(frame, Frame::Row { .. }) {
+        sh.rec.count(TOKEN_LINK_ROW_IN, Scope::Link(link));
+    }
     match &frame {
         Frame::Request { .. } => handle_request(sh, link, peer, &frame),
         Frame::Response { .. } => {
@@ -5498,6 +5504,37 @@ impl MeshHandle {
             || g.links
                 .values()
                 .any(|i| matches!(&i.state, LinkState::Attributed { peer: p } if p == peer))
+    }
+
+    /// The links attributed to `peer` now, each with the rows that have
+    /// arrived on it so far. A test reading that needs no link-layer count:
+    /// take one as a mark, and rows crossed on a link since the mark when
+    /// its number grew. Read at both ends, it says which link each end
+    /// attributed and that rows crossed it both ways.
+    #[cfg(any(test, feature = "mesh-harness"))]
+    #[must_use]
+    pub fn attributed_links(&self, peer: &PeerRef) -> Vec<(LinkHandle, u64)> {
+        let mut links: Vec<LinkHandle> = self
+            .sh
+            .lock()
+            .links
+            .iter()
+            .filter(|(_, i)| matches!(&i.state, LinkState::Attributed { peer: p } if p == peer))
+            .map(|(l, _)| *l)
+            .collect();
+        links.sort_unstable_by_key(|l| l.0);
+        let snap = self.sh.rec.snapshot();
+        links
+            .into_iter()
+            .map(|l| {
+                let rows = snap
+                    .iter()
+                    .filter(|((t, sc), _)| *t == TOKEN_LINK_ROW_IN && *sc == Scope::Link(l))
+                    .map(|(_, n)| *n)
+                    .sum();
+                (l, rows)
+            })
+            .collect()
     }
 
     /// Every counter from every layer, by token and scope. The table is
