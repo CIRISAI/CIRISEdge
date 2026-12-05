@@ -1973,6 +1973,17 @@ impl StorePort for PersistStore {
         self.mls_commit_head_impl(room, group, trees).await
     }
 
+    async fn mls_welcome_starts(
+        &self,
+        room: &str,
+        group: crate::store_port::mls::MlsGroupSel,
+        welcome: &crate::store_port::mls::WelcomeRow,
+        trees: crate::store_port::mls::MlsTrees<'_>,
+    ) -> Result<crate::store_port::mls::MlsRead<bool>, PortError> {
+        self.mls_welcome_starts_impl(room, group, welcome, trees)
+            .await
+    }
+
     async fn mls_branch_standing(
         &self,
         room: &str,
@@ -2007,6 +2018,37 @@ impl StorePort for PersistStore {
         trees: crate::store_port::mls::MlsTrees<'_>,
     ) -> Result<crate::store_port::mls::MlsRead<bool>, PortError> {
         self.mls_key_package_servable_impl(package, trees).await
+    }
+
+    async fn mls_unspent_key_packages(
+        &self,
+        room: &str,
+        member: &str,
+        trees: crate::store_port::mls::MlsTrees<'_>,
+    ) -> Result<
+        crate::store_port::mls::MlsRead<Vec<crate::store_port::mls::KeyPackageRow>>,
+        PortError,
+    > {
+        self.mls_unspent_key_packages_impl(room, member, trees)
+            .await
+    }
+
+    async fn mls_welcomes_for(
+        &self,
+        joiner: &str,
+        cursor: Option<&crate::store_port::mls::MlsCursor>,
+    ) -> Result<crate::store_port::mls::MlsPage<crate::store_port::mls::WelcomeRow>, PortError>
+    {
+        self.mls_welcomes_for_impl(joiner, cursor).await
+    }
+
+    async fn mls_commits_after(
+        &self,
+        room: &str,
+        group: crate::store_port::mls::MlsGroupSel,
+        cursor: Option<&crate::store_port::mls::MlsCursor>,
+    ) -> Result<crate::store_port::mls::MlsPage<crate::store_port::mls::CommitRow>, PortError> {
+        self.mls_commits_after_impl(room, group, cursor).await
     }
 }
 

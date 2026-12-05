@@ -10,6 +10,8 @@ pub mod direct;
 pub mod disclosure;
 pub mod hidden;
 pub mod mailbox;
+#[cfg(feature = "rooms-mls")]
+pub mod mls;
 pub mod onion;
 pub mod pacer;
 pub mod pairing;

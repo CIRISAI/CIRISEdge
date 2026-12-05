@@ -19,9 +19,10 @@ use super::live_tests::{founded_room, now_ms, Live};
 use super::*;
 use crate::rooms::mls::rows::{LocalMlsSigner, MlsRowError, MlsRows};
 use crate::store_port::mls::{
-    CommitDraft, CommitHeadAnswer, KeyPackageDraft, LeafVouchDraft, MlsDraft, MlsGroupSel, MlsPen,
-    MlsRead, MlsRoomKind, MlsRoomRef, MlsState, MlsTrees, MlsVoice, MlsVouchPlacement,
-    WelcomeDraft, MLS_KEY_PACKAGE_NOT_SERVABLE, MLS_SIGNER_IS_NODE_KEY, MLS_VOUCH_OUT_OF_BOUNDS,
+    CommitDraft, CommitHeadAnswer, CommitRow, KeyPackageDraft, LeafVouchDraft, MlsDraft,
+    MlsGroupSel, MlsPage, MlsPen, MlsRead, MlsRoomKind, MlsRoomRef, MlsState, MlsTrees, MlsVoice,
+    MlsVouchPlacement, WelcomeDraft, MLS_KEY_PACKAGE_NOT_SERVABLE, MLS_SIGNER_IS_NODE_KEY,
+    MLS_VOUCH_OUT_OF_BOUNDS,
 };
 
 struct Fx {
@@ -99,6 +100,7 @@ impl Fx {
             message: message.to_vec(),
             voice: MlsVoice::Public,
             kem_xwing_pubkey: Some(vec![5; 1216]),
+            cites_commit: None,
             asserted_at_ms: now_ms(),
         }
     }
@@ -559,6 +561,7 @@ impl World {
                     message: msg.to_vec(),
                     voice: MlsVoice::Public,
                     kem_xwing_pubkey: Some(vec![5; 1216]),
+                    cites_commit: None,
                     asserted_at_ms: now_ms(),
                 },
             )
@@ -616,6 +619,7 @@ fn state(trees: &[(RowId, Vec<String>)], vouches: &[RowId]) -> MlsState {
     MlsState {
         trees: trees.iter().cloned().collect(),
         vouches: vouches.iter().copied().collect(),
+        me: None,
     }
 }
 
@@ -838,6 +842,107 @@ async fn persist_adapter_a_call_groups_first_commit_does_not_fork_the_chat_head(
     );
 }
 
+/// Would catch: the interim reads (until persist 62.1) listing a group's
+/// Commits under the room's own id instead of the chat group's MLS id, or
+/// mixing a call group's Commits into the chat group's; or a spent package
+/// listed as unspent over the trees that make its Commit stand.
+#[tokio::test]
+async fn persist_adapter_the_interim_reads_list_by_group_and_by_spend() {
+    let w = world(0x71).await;
+    let chat = mls_commits(&w.chat(), 1).await;
+    let call = mls_commits(&w.call(), 1).await;
+    let kp = w.key_package(&w.sc, b"kp-of-c").await;
+    let other = w.key_package(&w.sc, b"kp-of-c-2").await;
+    let c1 = w
+        .commit(&w.sa, &w.chat(), &chat[0], None, vec![], vec![kp])
+        .await;
+    let cc = w
+        .commit(&w.sa, &w.call(), &call[0], None, vec![], vec![])
+        .await;
+    let store = &w.p.store;
+    let rows = |p: MlsPage<CommitRow>| p.items.iter().map(|c| c.row).collect::<Vec<_>>();
+    let listed = store
+        .mls_commits_after(&w.text, MlsGroupSel::Chat, None)
+        .await
+        .unwrap();
+    assert_eq!(rows(listed.clone()), vec![c1], "the chat group's Commits");
+    assert_eq!(listed.items[0].spends, vec![kp]);
+    assert_eq!(listed.items[0].prev, None);
+    assert_eq!(
+        rows(
+            store
+                .mls_commits_after(
+                    &w.text,
+                    MlsGroupSel::from(w.call().persist_selector().unwrap()),
+                    None
+                )
+                .await
+                .unwrap()
+        ),
+        vec![cc],
+        "the call group's Commits"
+    );
+    let st = state(&[(c1, vec![])], &[]);
+    let member = w.c.key.clone();
+    let unspent = |t| store.mls_unspent_key_packages(&w.text, &member, t);
+    let MlsRead::Answer(stated) = unspent(MlsTrees::Stated(&st)).await.unwrap() else {
+        panic!("an answer")
+    };
+    assert_eq!(
+        stated.iter().map(|k| k.row).collect::<Vec<_>>(),
+        vec![other]
+    );
+}
+
+/// Would catch (CC M12, interim): a last-resort package dropped from the
+/// unspent list because a standing Commit cites it. Persist reads it spent
+/// (it cannot see the extension inside `message`); edge lists it while no
+/// other package of the device is unspent, and not once one is.
+#[tokio::test]
+async fn persist_adapter_a_used_last_resort_package_is_listed_only_while_no_other_is_unspent() {
+    let w = world(0x72).await;
+    let chat = mls_commits(&w.chat(), 1).await;
+    let (signer, pres) = crate::rooms::mls::test_support::leaf("c");
+    let (_material, lr) = crate::rooms::mls::mint_key_package(&pres, signer, true).unwrap();
+    let lr = w
+        .key_package(&w.sc, &crate::rooms::mls::key_package_to_bytes(lr).unwrap())
+        .await;
+    let c1 = w
+        .commit(&w.sa, &w.chat(), &chat[0], None, vec![], vec![lr])
+        .await;
+    let st = state(&[(c1, vec![])], &[]);
+    let store = &w.p.store;
+    let member = w.c.key.clone();
+    assert_eq!(
+        store
+            .mls_key_package_spent_by(&w.text, &lr, MlsTrees::Stated(&st))
+            .await
+            .unwrap(),
+        MlsRead::Answer([c1].into_iter().collect()),
+        "persist reads the used last resort as spent"
+    );
+    let MlsRead::Answer(alone) = store
+        .mls_unspent_key_packages(&w.text, &member, MlsTrees::Stated(&st))
+        .await
+        .unwrap()
+    else {
+        panic!("an answer")
+    };
+    assert_eq!(alone.iter().map(|k| k.row).collect::<Vec<_>>(), vec![lr]);
+    let other = w.key_package(&w.sc, b"kp-of-c").await;
+    let MlsRead::Answer(beside) = store
+        .mls_unspent_key_packages(&w.text, &member, MlsTrees::Stated(&st))
+        .await
+        .unwrap()
+    else {
+        panic!("an answer")
+    };
+    assert_eq!(
+        beside.iter().map(|k| k.row).collect::<Vec<_>>(),
+        vec![other]
+    );
+}
+
 #[tokio::test]
 async fn persist_adapter_a_welcome_reaches_the_joiner_and_no_other_member() {
     let w = world(0x80).await;
@@ -849,6 +954,7 @@ async fn persist_adapter_a_welcome_reaches_the_joiner_and_no_other_member() {
         Value::Bytes(vec![7; 1120]),
         Value::Bytes(vec![9; 48]),
     ]));
+    let message_sent = message.clone();
     let put = w
         .rows
         .put_welcome(
@@ -863,7 +969,25 @@ async fn persist_adapter_a_welcome_reaches_the_joiner_and_no_other_member() {
         .await
         .expect("a welcome");
     assert_eq!(put.outcome, PutOutcome::Admitted);
-    let (sid, _) = w.p.store.id_of(&put.statement).await.unwrap().unwrap();
+    let (sid, row) = w.p.store.id_of(&put.statement).await.unwrap().unwrap();
+    // The interim read lists it for its joiner, as the runtime reads it, and
+    // for no one else.
+    let listed = w.p.store.mls_welcomes_for(&w.b.key, None).await.unwrap();
+    assert_eq!(listed.items.len(), 1, "{listed:?}");
+    let got = &listed.items[0];
+    assert_eq!(got.row, row);
+    assert_eq!(got.joiner, w.b.key);
+    assert_eq!(got.committer, w.a.key);
+    assert_eq!(got.commit, c1);
+    assert_eq!(got.message, message_sent);
+    assert!(w
+        .p
+        .store
+        .mls_welcomes_for(&w.c.key, None)
+        .await
+        .unwrap()
+        .items
+        .is_empty());
     let may = |who: &RealNode| {
         let peer = PeerRef::new(&who.key);
         let store = &w.p.store;

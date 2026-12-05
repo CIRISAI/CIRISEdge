@@ -104,18 +104,18 @@ fn identity_ref_of(name: &str) -> String {
 }
 
 /// One test node before it is started.
-struct Spec {
+pub(super) struct Spec {
     name: &'static str,
-    me: PeerRef,
+    pub(super) me: PeerRef,
     kid: [u8; 32],
-    dest: [u8; 16],
-    seed: [u8; 32],
-    store: Arc<MemStore>,
-    layer: Arc<MemLink>,
+    pub(super) dest: [u8; 16],
+    pub(super) seed: [u8; 32],
+    pub(super) store: Arc<MemStore>,
+    pub(super) layer: Arc<MemLink>,
     route: NodeRoute,
 }
 
-fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
+pub(super) fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
     let store = Arc::new(MemStore::new(IdRule::Sha256));
     // A route row is never replicated (the ruled store answers a wait for
     // it): a node learns a route only by dialling, so the witnesses cannot
@@ -178,7 +178,7 @@ fn know(at: &Spec, of: &Spec) {
 }
 
 /// `at` learns the route of `of` when it applies of's route row.
-fn learn(at: &Spec, of: &Spec) {
+pub(super) fn learn(at: &Spec, of: &Spec) {
     at.store.route_on_apply(
         format!("route:{}", of.name).as_bytes(),
         of.me.clone(),
@@ -186,7 +186,7 @@ fn learn(at: &Spec, of: &Spec) {
     );
 }
 
-fn fast() -> ReplicateConfig {
+pub(super) fn fast() -> ReplicateConfig {
     fast_scaled(1)
 }
 
@@ -203,7 +203,7 @@ fn fast_scaled(k: u64) -> ReplicateConfig {
     }
 }
 
-fn driver_cfg(tick_ms: u64, replicate: ReplicateConfig) -> DriverConfig {
+pub(super) fn driver_cfg(tick_ms: u64, replicate: ReplicateConfig) -> DriverConfig {
     DriverConfig {
         link_rate: None,
         row_book: None,
@@ -220,7 +220,7 @@ fn driver_cfg(tick_ms: u64, replicate: ReplicateConfig) -> DriverConfig {
     }
 }
 
-fn config(s: &Spec, layer: Arc<dyn LinkLayer>, prefer: Vec<[u8; 16]>) -> MeshConfig {
+pub(super) fn config(s: &Spec, layer: Arc<dyn LinkLayer>, prefer: Vec<[u8; 16]>) -> MeshConfig {
     config_scaled(s, layer, prefer, 1)
 }
 

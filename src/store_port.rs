@@ -1780,6 +1780,27 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
+    /// Whether the Welcome `welcome` gives the reader (`trees`' `me`) a start
+    /// in `group` of `room`: the Kernel's `welcome_starts` (0.6.22; CC
+    /// v1.0-rc23-pre16 5.1, "Which Welcome gives a device a start"). The one
+    /// reading the runtime asks before it applies a Welcome; it does not ask
+    /// whether the cited Commit's `prev`/`further_prev` rows are held (that
+    /// wait is the device's). A row not held is [`mls::MlsRead::Waits`].
+    ///
+    /// Waits on: persist `Engine::mls_welcome_starts` (62.0.5). The default answers `Unavailable` (a wait).
+    async fn mls_welcome_starts(
+        &self,
+        room: &str,
+        group: mls::MlsGroupSel,
+        welcome: &mls::WelcomeRow,
+        trees: mls::MlsTrees<'_>,
+    ) -> Result<mls::MlsRead<bool>, PortError> {
+        let _ = (room, group, welcome, trees);
+        Err(PortError::Unavailable(
+            "mls_welcome_starts not provided".to_owned(),
+        ))
+    }
+
     /// Whether the Commit `commit` of `room` stands. A row not held is
     /// [`mls::MlsRead::Waits`], never "no".
     ///
@@ -1838,6 +1859,55 @@ pub trait StorePort: Send + Sync + 'static {
         let _ = (package, trees);
         Err(PortError::Unavailable(
             "mls_key_package_servable not provided".to_owned(),
+        ))
+    }
+
+    /// The KeyPackage rows of `member` placed at `room` that no standing Commit
+    /// spends, in the store's order (J11). A wait is [`mls::MlsRead::Waits`].
+    ///
+    /// Waits on: persist `Engine::mls_unspent_key_packages` (62.1); until then
+    /// the adapter reads the member's rows of the family and asks
+    /// `mls_key_package_spent` of each. The default answers `Unavailable` (a wait).
+    async fn mls_unspent_key_packages(
+        &self,
+        room: &str,
+        member: &str,
+        trees: mls::MlsTrees<'_>,
+    ) -> Result<mls::MlsRead<Vec<mls::KeyPackageRow>>, PortError> {
+        let _ = (room, member, trees);
+        Err(PortError::Unavailable(
+            "mls_unspent_key_packages not provided".to_owned(),
+        ))
+    }
+
+    /// The Welcome rows held for `joiner`, from `cursor` (J11).
+    ///
+    /// Waits on: persist `Engine::mls_welcomes_for` (62.1); until then the
+    /// adapter reads the rows of the family whose `sub` is the joiner. The default answers `Unavailable` (a wait).
+    async fn mls_welcomes_for(
+        &self,
+        joiner: &str,
+        cursor: Option<&mls::MlsCursor>,
+    ) -> Result<mls::MlsPage<mls::WelcomeRow>, PortError> {
+        let _ = (joiner, cursor);
+        Err(PortError::Unavailable(
+            "mls_welcomes_for not provided".to_owned(),
+        ))
+    }
+
+    /// The Commit rows of one group of `room`, from `cursor` (J11).
+    ///
+    /// Waits on: persist `Engine::mls_commits_after` (62.1); until then the
+    /// adapter scans the held rows of the family placed at the room. The default answers `Unavailable` (a wait).
+    async fn mls_commits_after(
+        &self,
+        room: &str,
+        group: mls::MlsGroupSel,
+        cursor: Option<&mls::MlsCursor>,
+    ) -> Result<mls::MlsPage<mls::CommitRow>, PortError> {
+        let _ = (room, group, cursor);
+        Err(PortError::Unavailable(
+            "mls_commits_after not provided".to_owned(),
         ))
     }
 }

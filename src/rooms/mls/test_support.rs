@@ -21,7 +21,7 @@ use super::group::{
     RoomGroupError, RoomGroups, RoomKeyMaterial, RowId,
 };
 use super::ids::GroupRef;
-use super::leaf::{DoorRead, LeafDoorPort, LeafPresentation};
+use super::leaf::{DoorAt, DoorRead, LeafDoorPort, LeafPresentation, VouchEnd};
 use super::state::RoomState;
 
 /// The door's instant in tests, POSIX ms.
@@ -126,17 +126,29 @@ impl TestDoor {
             .unwrap()
             .insert(presentation.as_bytes().to_vec(), spec);
     }
+    /// Whether `presentation` was registered (a row's vouch, or a test's).
+    pub fn registered(&self, presentation: &[u8]) -> bool {
+        self.specs.lock().unwrap().contains_key(presentation)
+    }
     pub fn withdraw(&self, presentation: &LeafPresentation) {
         self.withdrawn
             .lock()
             .unwrap()
             .insert(presentation.as_bytes().to_vec());
     }
+    /// Whether a test withdrew `presentation` through [`Self::withdraw`].
+    pub fn withdrawn_directly(&self, presentation: &[u8]) -> bool {
+        self.withdrawn.lock().unwrap().contains(presentation)
+    }
     pub fn wait_on(&self, presentation: &LeafPresentation) {
         self.waiting
             .lock()
             .unwrap()
             .insert(presentation.as_bytes().to_vec());
+    }
+    /// The key `presentation` waited on arrived: the door reads it again.
+    pub fn unwait(&self, presentation: &LeafPresentation) {
+        self.waiting.lock().unwrap().remove(presentation.as_bytes());
     }
     /// How many times `token` was counted.
     pub fn counted(&self, token: &str) -> usize {
@@ -180,22 +192,29 @@ pub fn spec(member: &str, room: &str, leaf_key: [u8; 32]) -> Spec {
     }
 }
 
+/// The door of the group-level tests holds no rows: a withdrawal it was told
+/// of is in every Commit's past, and every Commit is read at its clock. The
+/// wire's double (`NodeDoor`) reads both from the rows a node holds.
 impl LeafDoorPort for TestDoor {
-    fn verified(&self, presentation: &[u8]) -> Result<(VerifiedRow, bool), DoorRead> {
+    fn verified(
+        &self,
+        presentation: &[u8],
+        _at: DoorAt,
+    ) -> Result<(VerifiedRow, VouchEnd), DoorRead> {
         if self.waiting.lock().unwrap().contains(presentation) {
             return Err(DoorRead::Waiting);
         }
-        let withdrawn = self.withdrawn.lock().unwrap().contains(presentation);
+        let end = VouchEnd {
+            ended: self.withdrawn.lock().unwrap().contains(presentation),
+            at_ms: self.now.load(Ordering::SeqCst),
+        };
         if let Some(s) = self.specs.lock().unwrap().get(presentation) {
-            return Ok((s.row(), withdrawn));
+            return Ok((s.row(), end));
         }
         let (member, key) =
             parse(presentation).ok_or(DoorRead::Refused(LeafVouchRefusal::Absent))?;
         let room = self.room.lock().unwrap().clone();
-        Ok((spec(&member, &room, key).row(), withdrawn))
-    }
-    fn now_ms(&self) -> u64 {
-        self.now.load(Ordering::SeqCst)
+        Ok((spec(&member, &room, key).row(), end))
     }
     fn count(&self, token: &'static str) {
         self.counts

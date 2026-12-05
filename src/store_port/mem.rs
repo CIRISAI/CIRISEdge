@@ -115,6 +115,10 @@ struct Inner {
     refuse_object: bool,
     bundle_bytes: std::collections::HashSet<Vec<u8>>,
     in_object: bool,
+    /// Row ids the MLS backend reads statements under ([`MemStore::mls_by`]):
+    /// such a statement is kept here under the backend's row, not one derived
+    /// by this store's rule, so it replicates as the row it is.
+    backend_rows: HashMap<StatementId, RowId>,
     keys: std::collections::HashSet<String>,
     hold_ids: HashMap<RowId, WaitKind>,
     wait_ids: HashMap<RowId, WaitKind>,
@@ -185,6 +189,8 @@ pub struct MemStore {
     rule: IdRule,
     inner: Mutex<Inner>,
     person: Mutex<PersonScript>,
+    /// Where MLS rows and readings go ([`MemStore::mls_by`]).
+    mls: std::sync::OnceLock<Arc<dyn StorePort>>,
 }
 
 /// What a test programs for `person_rows`: the rows an identity has for a
@@ -360,7 +366,9 @@ impl Inner {
     }
 
     fn ingest_one(&mut self, rule: IdRule, bytes: Arc<[u8]>, offered: Option<RowId>) -> PutOutcome {
-        let Some((sid, rid)) = derive(rule, &bytes) else {
+        let Some((sid, rid)) =
+            derive(rule, &bytes).map(|(s, r)| (s, self.backend_rows.get(&s).copied().unwrap_or(r)))
+        else {
             self.counters.refused += 1;
             return refused("malformed", false);
         };
@@ -479,6 +487,7 @@ impl MemStore {
             receive_release: tokio::sync::Notify::new(),
             rule,
             person: Mutex::new(PersonScript::default()),
+            mls: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner {
                 clock: 0,
                 rows: HashMap::new(),
@@ -496,6 +505,7 @@ impl MemStore {
                 refuse_object: false,
                 bundle_bytes: std::collections::HashSet::new(),
                 in_object: false,
+                backend_rows: HashMap::new(),
                 keys: std::collections::HashSet::default(),
                 hold_ids: HashMap::new(),
                 wait_ids: HashMap::new(),
@@ -958,6 +968,43 @@ impl MemStore {
                 })
         })
     }
+
+    /// Hand MLS rows and readings to `backend` (a test's MLS ledger, shared
+    /// with other members): a statement `backend` knows the id of is put
+    /// there and its id read there, and every `mls_*` verb is its. Everything
+    /// else stays this store's. Set once.
+    ///
+    /// Such a statement is ALSO kept here, under the backend's row, once the
+    /// backend admits it (a put) or it arrives by replication (an apply), so
+    /// replication offers and carries it as any other row. Which MLS rows a
+    /// node's readings see is then what this store holds
+    /// ([`Self::holds_row`]).
+    pub fn mls_by(&self, backend: Arc<dyn StorePort>) {
+        let _ = self.mls.set(backend);
+    }
+
+    /// Whether this store holds the row `row` (admitted or held).
+    #[must_use]
+    pub fn holds_row(&self, row: &RowId) -> bool {
+        self.lock().rows.contains_key(row)
+    }
+
+    /// The backend's ids of `statement`, if it is an MLS row the backend knows.
+    async fn backend_ids(
+        &self,
+        statement: &[u8],
+    ) -> Result<Option<(StatementId, RowId)>, PortError> {
+        match self.mls.get() {
+            Some(b) => b.id_of(statement).await,
+            None => Ok(None),
+        }
+    }
+
+    fn mls_backend(&self) -> Result<&Arc<dyn StorePort>, PortError> {
+        self.mls
+            .get()
+            .ok_or_else(|| PortError::Unavailable("mls not provided".to_owned()))
+    }
 }
 
 #[async_trait]
@@ -967,6 +1014,17 @@ impl StorePort for MemStore {
         statement: Arc<[u8]>,
         offered_row_id: Option<RowId>,
     ) -> Result<PutOutcome, PortError> {
+        if let Some((sid, rid)) = self.backend_ids(&statement).await? {
+            let b = self.mls_backend()?;
+            let out = b.put(Arc::clone(&statement), offered_row_id).await?;
+            if matches!(out, PutOutcome::Admitted | PutOutcome::AlreadyHeld) {
+                let mut g = self.lock();
+                g.backend_rows.insert(sid, rid);
+                g.counters.puts += 1;
+                let _ = g.ingest(self.rule, statement, Some(rid));
+            }
+            return Ok(out);
+        }
         self.b_note_statement(None, &statement);
         let mut g = self.lock();
         g.counters.puts += 1;
@@ -979,6 +1037,9 @@ impl StorePort for MemStore {
         statement: Arc<[u8]>,
         offered_row_id: RowId,
     ) -> Result<PutOutcome, PortError> {
+        if let Some((sid, rid)) = self.backend_ids(&statement).await? {
+            self.lock().backend_rows.insert(sid, rid);
+        }
         self.b_note_statement(Some(from), &statement);
         let mut g = self.lock();
         g.counters.applies += 1;
@@ -1411,6 +1472,11 @@ impl StorePort for MemStore {
     }
 
     async fn id_of(&self, bytes: &[u8]) -> Result<Option<(StatementId, RowId)>, PortError> {
+        if let Some(b) = self.mls.get() {
+            if let Some(ids) = b.id_of(bytes).await? {
+                return Ok(Some(ids));
+            }
+        }
         Ok(derive(self.rule, bytes))
     }
 
@@ -1655,6 +1721,138 @@ impl StorePort for MemStore {
 
     async fn cut_blob_if_withdrawn(&self, row: &RowId) -> Result<bool, PortError> {
         self.b_cut(row)
+    }
+
+    async fn mls_node_kid(&self) -> Result<[u8; 32], PortError> {
+        self.mls_backend()?.mls_node_kid().await
+    }
+
+    async fn mls_draft_key_package(
+        &self,
+        pen: &super::mls::MlsPen,
+        req: &super::mls::KeyPackageDraft,
+    ) -> Result<super::mls::MlsDraft, PortError> {
+        self.mls_backend()?.mls_draft_key_package(pen, req).await
+    }
+
+    async fn mls_draft_commit(
+        &self,
+        pen: &super::mls::MlsPen,
+        req: &super::mls::CommitDraft,
+    ) -> Result<super::mls::MlsDraft, PortError> {
+        self.mls_backend()?.mls_draft_commit(pen, req).await
+    }
+
+    async fn mls_draft_welcome(
+        &self,
+        pen: &super::mls::MlsPen,
+        req: &super::mls::WelcomeDraft,
+    ) -> Result<super::mls::MlsDraft, PortError> {
+        self.mls_backend()?.mls_draft_welcome(pen, req).await
+    }
+
+    async fn mls_draft_leaf_vouch(
+        &self,
+        pen: &super::mls::MlsPen,
+        req: &super::mls::LeafVouchDraft,
+    ) -> Result<super::mls::MlsBlindDraft, PortError> {
+        self.mls_backend()?.mls_draft_leaf_vouch(pen, req).await
+    }
+
+    async fn mls_commit_head(
+        &self,
+        room: &str,
+        group: super::mls::MlsGroupSel,
+        trees: super::mls::MlsTrees<'_>,
+    ) -> Result<super::mls::CommitHeadAnswer, PortError> {
+        self.mls_backend()?
+            .mls_commit_head(room, group, trees)
+            .await
+    }
+
+    async fn mls_welcome_starts(
+        &self,
+        room: &str,
+        group: super::mls::MlsGroupSel,
+        welcome: &super::mls::WelcomeRow,
+        trees: super::mls::MlsTrees<'_>,
+    ) -> Result<super::mls::MlsRead<bool>, PortError> {
+        self.mls_backend()?
+            .mls_welcome_starts(room, group, welcome, trees)
+            .await
+    }
+
+    async fn mls_branch_standing(
+        &self,
+        room: &str,
+        commit: &RowId,
+        trees: super::mls::MlsTrees<'_>,
+    ) -> Result<super::mls::MlsRead<bool>, PortError> {
+        self.mls_backend()?
+            .mls_branch_standing(room, commit, trees)
+            .await
+    }
+
+    async fn mls_commit_delta(
+        &self,
+        room: &str,
+        commit: &RowId,
+        trees: super::mls::MlsTrees<'_>,
+    ) -> Result<super::mls::MlsRead<super::mls::MlsDelta>, PortError> {
+        self.mls_backend()?
+            .mls_commit_delta(room, commit, trees)
+            .await
+    }
+
+    async fn mls_key_package_spent_by(
+        &self,
+        room: &str,
+        package: &RowId,
+        trees: super::mls::MlsTrees<'_>,
+    ) -> Result<super::mls::MlsRead<std::collections::BTreeSet<RowId>>, PortError> {
+        self.mls_backend()?
+            .mls_key_package_spent_by(room, package, trees)
+            .await
+    }
+
+    async fn mls_key_package_servable(
+        &self,
+        package: &RowId,
+        trees: super::mls::MlsTrees<'_>,
+    ) -> Result<super::mls::MlsRead<bool>, PortError> {
+        self.mls_backend()?
+            .mls_key_package_servable(package, trees)
+            .await
+    }
+
+    async fn mls_unspent_key_packages(
+        &self,
+        room: &str,
+        member: &str,
+        trees: super::mls::MlsTrees<'_>,
+    ) -> Result<super::mls::MlsRead<Vec<super::mls::KeyPackageRow>>, PortError> {
+        self.mls_backend()?
+            .mls_unspent_key_packages(room, member, trees)
+            .await
+    }
+
+    async fn mls_welcomes_for(
+        &self,
+        joiner: &str,
+        cursor: Option<&super::mls::MlsCursor>,
+    ) -> Result<super::mls::MlsPage<super::mls::WelcomeRow>, PortError> {
+        self.mls_backend()?.mls_welcomes_for(joiner, cursor).await
+    }
+
+    async fn mls_commits_after(
+        &self,
+        room: &str,
+        group: super::mls::MlsGroupSel,
+        cursor: Option<&super::mls::MlsCursor>,
+    ) -> Result<super::mls::MlsPage<super::mls::CommitRow>, PortError> {
+        self.mls_backend()?
+            .mls_commits_after(room, group, cursor)
+            .await
     }
 }
 

@@ -74,6 +74,8 @@ struct State {
     /// nothing, and nothing reaches them.
     paused: HashSet<Dest>,
     next: u64,
+    /// Per node, the dials it has run to the end (made or refused).
+    dials_done: HashMap<Dest, u64>,
 }
 
 struct Shared {
@@ -323,6 +325,18 @@ impl MemNet {
             );
         }
     }
+
+    /// The dials `destination`'s node has run to their end, made or refused:
+    /// a dial the node started that is not counted here is a link still to
+    /// come.
+    #[must_use]
+    pub fn dials_done(&self, destination: [u8; 16]) -> u64 {
+        lock(&self.shared.state)
+            .dials_done
+            .get(&destination)
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 /// The destination a vanished node's link ends live on: no node holds it.
@@ -432,6 +446,43 @@ type LinkGauges = HashMap<u64, (Option<u32>, Option<u32>)>;
 const NO_FORCED_AGE: u64 = u64::MAX;
 
 impl MemLink {
+    /// One dial, run to its end at once (the endpoints are made here).
+    fn dial_now(&self, to: &Destination) -> Result<LinkHandle, LinkError> {
+        let shared = &self.shared;
+        let mut st = lock(&shared.state);
+        if st.paused.contains(&self.dest) {
+            return Err(LinkError::Suspended);
+        }
+        if !st.nodes.contains_key(&to.hash) || to.hash == self.dest || st.paused.contains(&to.hash)
+        {
+            return Err(LinkError::Unreachable);
+        }
+        if st.partitions.contains(&pair(self.dest, to.hash)) {
+            return Err(LinkError::Partitioned);
+        }
+        // Create both endpoints, each pointing at the other.
+        let a_key_placeholder = (self.dest, 0);
+        let a = make_endpoint(shared, &mut st, self.dest, a_key_placeholder);
+        let b = make_endpoint(shared, &mut st, to.hash, a);
+        if let Some(e) = st.links.get_mut(&a) {
+            e.peer = b;
+        }
+        let me = st.links.get(&a).map(|e| e.inbox.clone());
+        let them = st.links.get(&b).map(|e| e.inbox.clone());
+        drop(st);
+        if let (Some(me), Some(them)) = (me, them) {
+            let _ = me.send(Item::Up {
+                initiator: true,
+                peer: to.hash,
+            });
+            let _ = them.send(Item::Up {
+                initiator: false,
+                peer: self.dest,
+            });
+        }
+        Ok(LinkHandle(a.1))
+    }
+
     /// Make [`LinkLayer::egress_age_ms`] read `age_ms` (the oldest queued
     /// unit's age) whatever is queued; `None` un-forces it. For tests of what
     /// reads the egress backlog.
@@ -470,41 +521,13 @@ impl LinkLayer for MemLink {
     }
 
     async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError> {
-        let shared = &self.shared;
-        let mut st = lock(&shared.state);
-        if st.paused.contains(&self.dest) {
-            return Err(LinkError::Suspended);
-        }
-        if !st.nodes.contains_key(&to.hash) || to.hash == self.dest || st.paused.contains(&to.hash)
-        {
-            return Err(LinkError::Unreachable);
-        }
-        if st.partitions.contains(&pair(self.dest, to.hash)) {
-            return Err(LinkError::Partitioned);
-        }
-        // Create both endpoints, each pointing at the other.
-        let a_key_placeholder = (self.dest, 0);
-        let a = make_endpoint(shared, &mut st, self.dest, a_key_placeholder);
-        let b = make_endpoint(shared, &mut st, to.hash, a);
-        if let Some(e) = st.links.get_mut(&a) {
-            e.peer = b;
-        }
-        let me = st.links.get(&a).map(|e| e.inbox.clone());
-        let them = st.links.get(&b).map(|e| e.inbox.clone());
-        drop(st);
-        if let (Some(me), Some(them)) = (me, them) {
-            let _ = me.send(Item::Up {
-                initiator: true,
-                peer: to.hash,
-            });
-            let _ = them.send(Item::Up {
-                initiator: false,
-                peer: self.dest,
-            });
-        }
-        Ok(LinkHandle(a.1))
+        let r = self.dial_now(to);
+        *lock(&self.shared.state)
+            .dials_done
+            .entry(self.dest)
+            .or_default() += 1;
+        r
     }
-
     fn destination_for(&self, keys: &PeerKeys) -> Option<Destination> {
         lock(&self.shared.state)
             .nodes
@@ -520,11 +543,16 @@ impl LinkLayer for MemLink {
     ) -> Result<LinkHandle, LinkError> {
         // Nothing is sent for keys that are not the destination's.
         let known = lock(&self.shared.state).nodes.get(&to.hash).map(|n| n.keys);
-        match known {
-            None => Err(LinkError::Unreachable),
-            Some(k) if k != *keys => Err(LinkError::IdentityMismatch),
-            Some(_) => self.dial(to).await,
-        }
+        let refused = match known {
+            None => LinkError::Unreachable,
+            Some(k) if k != *keys => LinkError::IdentityMismatch,
+            Some(_) => return self.dial(to).await,
+        };
+        *lock(&self.shared.state)
+            .dials_done
+            .entry(self.dest)
+            .or_default() += 1;
+        Err(refused)
     }
 
     async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {

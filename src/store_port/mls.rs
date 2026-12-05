@@ -120,6 +120,12 @@ pub struct KeyPackageDraft {
     /// A public room's X-Wing Welcome key ([`WELCOME_KEY_LEN`] bytes), none in
     /// a private room.
     pub kem_xwing_pubkey: Option<Vec<u8>>,
+    /// The Commit this device joined from a Welcome, on the first KeyPackage
+    /// it places after that join (its join row, CC v1.0-rc23-pre16 5.1):
+    /// named under `refs.also.cites`, exactly one. `None` on every other
+    /// package. A store holds a package whose cited row it does not hold as
+    /// a wait.
+    pub cites_commit: Option<RowId>,
     /// When it is asserted, in milliseconds.
     pub asserted_at_ms: u64,
 }
@@ -242,6 +248,14 @@ pub struct MlsState {
     /// The leaf vouch rows the tree reader presents (every live one for the
     /// room, not only those the Commit's leaves came from).
     pub vouches: BTreeSet<RowId>,
+    /// The reader's device (the Kernel's `me`, 0.6.21): its readings of
+    /// standing, head and delta start at the Commits that the Welcomes which
+    /// count for it cite, read each against its own tree
+    /// (`commit_stands_alone`), so a joiner needs no tree from before its join.
+    /// `None`: no start, every Commit's ancestors are read. Persist's reads
+    /// take it once its head is built on Kernel 0.6.21; until then the
+    /// adapter does not pass it.
+    pub me: Option<String>,
 }
 
 /// What a reading is given of the MLS group.
@@ -282,4 +296,114 @@ pub enum MlsRead<T> {
     Answer(T),
     /// The store waits on this row: hold it and ask again. Never "no".
     Waits(RowId),
+}
+
+// ---- The runtime's reads (J11): rows as the store holds them -------------
+//
+// Persist 62.1 brings three indexed reads (`mls_unspent_key_packages`,
+// `mls_welcomes_for`, `mls_commits_after`). Until then the adapter answers them
+// by a scan of the held rows and a per-package `mls_key_package_spent` read
+// (see `store_port/persist/mls.rs`); the verbs' shapes are the ones the runtime
+// keeps when the indexed reads land.
+
+/// A KeyPackage row as the store holds it: the fields the runtime reads to
+/// put a member's package into an Add.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyPackageRow {
+    /// The row.
+    pub row: RowId,
+    /// The member the row is of (its `sub`).
+    pub member: String,
+    /// The KeyPackage message (`MlsMessage` framing, as edge minted it).
+    pub message: Vec<u8>,
+    /// A public room's Welcome key ([`WELCOME_KEY_LEN`] bytes), none in a
+    /// private room.
+    pub kem_xwing_pubkey: Option<Vec<u8>>,
+}
+
+/// A Commit row as the store holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitRow {
+    /// The row.
+    pub row: RowId,
+    /// The committing member (the row's `sub`).
+    pub committer: String,
+    /// The MLS Commit message.
+    pub message: Vec<u8>,
+    /// The MLS group id the row states (`group`); `None` reads as the chat
+    /// group's.
+    pub group: Option<[u8; 32]>,
+    /// The roster head it realises (`refs.head`).
+    pub head: Option<RowId>,
+    /// The Commit it extends (`refs.prev`); `None` on a group's first.
+    pub prev: Option<RowId>,
+    /// The other branches it names (`refs.further_prev`).
+    pub further_prev: Vec<RowId>,
+    /// The KeyPackage rows it spends (`refs.also.cites`).
+    pub spends: Vec<RowId>,
+}
+
+/// A Welcome row as the store holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WelcomeRow {
+    /// The row.
+    pub row: RowId,
+    /// The committer that wrote it.
+    pub committer: String,
+    /// The one joiner (`sub`).
+    pub joiner: String,
+    /// The Commit it follows (`refs.also.cites`, exactly one).
+    pub commit: RowId,
+    /// The sealed Welcome, `CDE([enc, ct])`.
+    pub message: Vec<u8>,
+}
+
+/// Where a paged read stopped: opaque to the caller, handed back as is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MlsCursor(pub Vec<u8>);
+
+/// One page of a paged read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MlsPage<T> {
+    /// The items of this page.
+    pub items: Vec<T>,
+    /// Where the next page starts; `None` when nothing further is held now.
+    /// A caller keeps the last cursor it got and asks from it again when the
+    /// store changes.
+    pub next: Option<MlsCursor>,
+}
+
+/// Whether a KeyPackage `message` carries the `last_resort` extension. Until
+/// the `mls:key_package` row states `last_resort` (CC M12), edge reads it from
+/// the KeyPackage itself, where the extension is public. Without the MLS
+/// runtime nothing reads KeyPackages, and none is read as one.
+#[must_use]
+pub fn message_is_last_resort(message: &[u8]) -> bool {
+    #[cfg(feature = "rooms-mls")]
+    {
+        crate::rooms::mls::key_package_from_bytes(message).is_ok_and(|k| k.last_resort())
+    }
+    #[cfg(not(feature = "rooms-mls"))]
+    {
+        let _ = message;
+        false
+    }
+}
+
+/// A device's unspent KeyPackages as edge lists them (CC M12, until the
+/// `last_resort` row member and the Kernel's exemption land): `unspent`, the
+/// packages the store reads as not spent; `spent_last_resort`, the device's
+/// last-resort packages the store reads as spent. A last-resort package's use
+/// does not spend it, so it is listed while no other package of the device is
+/// unspent, and not while one is.
+#[must_use]
+pub fn unspent_with_last_resort(
+    unspent: Vec<KeyPackageRow>,
+    spent_last_resort: Vec<KeyPackageRow>,
+) -> Vec<KeyPackageRow> {
+    if unspent.is_empty() {
+        spent_last_resort
+    } else {
+        unspent
+    }
 }

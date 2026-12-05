@@ -14,7 +14,7 @@
 //! yet is `Waits` (never `Stands`), and a removal not asked yet is pending (no
 //! key is derived on a guess).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -29,10 +29,10 @@ use super::ids::GroupRef;
 #[cfg(test)]
 use super::state::RoomState;
 use crate::store_port::mls::{
-    CommitDraft, KeyPackageDraft, LeafVouchDraft, MlsBlindDraft, MlsDraft, MlsPen, MlsRead,
-    MlsTrees, WelcomeDraft, MLS_COMMIT_GROUP_MISMATCH, MLS_KEY_PACKAGE_NOT_SERVABLE,
-    MLS_KEY_PACKAGE_NOT_SERVED_UNSTATED, MLS_ROW_DRAFTED, MLS_ROW_PUT, MLS_SIGNER_IS_NODE_KEY,
-    MLS_STORE_WAITS, MLS_VOUCH_OUT_OF_BOUNDS,
+    CommitDraft, CommitHeadAnswer, KeyPackageDraft, LeafVouchDraft, MlsBlindDraft, MlsDraft,
+    MlsGroupSel, MlsPen, MlsRead, MlsTrees, WelcomeDraft, MLS_COMMIT_GROUP_MISMATCH,
+    MLS_KEY_PACKAGE_NOT_SERVABLE, MLS_KEY_PACKAGE_NOT_SERVED_UNSTATED, MLS_ROW_DRAFTED,
+    MLS_ROW_PUT, MLS_SIGNER_IS_NODE_KEY, MLS_STORE_WAITS, MLS_VOUCH_OUT_OF_BOUNDS,
 };
 use crate::store_port::{PortError, PutOutcome, RowId, StorePort};
 
@@ -139,12 +139,25 @@ pub struct Put {
 pub struct MlsRows {
     store: Arc<dyn StorePort>,
     count: Arc<dyn Fn(&'static str) + Send + Sync>,
+    /// Rows the store took (admitted or held): what replication has to offer.
+    placed: std::sync::atomic::AtomicU64,
 }
 
 impl MlsRows {
     /// Rows over `store`, counting through `count`.
     pub fn new(store: Arc<dyn StorePort>, count: Arc<dyn Fn(&'static str) + Send + Sync>) -> Self {
-        Self { store, count }
+        Self {
+            store,
+            count,
+            placed: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// How many rows the store has taken from these rows (admitted, or held
+    /// on a wait): when it moves, replication has a row to offer.
+    #[must_use]
+    pub fn placed(&self) -> u64 {
+        self.placed.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Refuse a signer that is the node key, before anything is signed.
@@ -164,29 +177,28 @@ impl MlsRows {
         draft: &MlsDraft,
         disclosures: Vec<Vec<u8>>,
     ) -> Result<Put, MlsRowError> {
-        (self.count)(MLS_ROW_DRAFTED);
-        let sig = signer
-            .sign_composite(&draft.sig_structure)
-            .await
-            .map_err(MlsRowError::Sign)?;
-        let d = Draft {
-            protected: draft.protected.clone(),
-            payload: draft.payload.clone(),
-            sig_structure: draft.sig_structure.clone(),
-        };
-        let statement: Arc<[u8]> = if disclosures.is_empty() {
-            Arc::from(d.assemble(sig))
-        } else {
-            let blind = BlindDraft {
-                draft: d,
-                disclosures: DisclosureSet {
-                    disclosures: disclosures.clone(),
-                },
-            };
-            Arc::from(blind.assemble(sig))
-        };
+        let statement = self.sign(signer, draft, &disclosures).await?;
+        self.put_signed(statement, disclosures).await
+    }
+
+    /// Offer a statement this node signed (a Commit kept for a replay).
+    ///
+    /// # Errors
+    /// [`MlsRowError::Store`].
+    pub async fn put_signed(
+        &self,
+        statement: Arc<[u8]>,
+        disclosures: Vec<Vec<u8>>,
+    ) -> Result<Put, MlsRowError> {
         let outcome = self.store.put(Arc::clone(&statement), None).await?;
         (self.count)(MLS_ROW_PUT);
+        if matches!(
+            outcome,
+            PutOutcome::Admitted | PutOutcome::Held { .. } | PutOutcome::Waiting { .. }
+        ) {
+            self.placed
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         if matches!(
             outcome,
             PutOutcome::Waiting { .. } | PutOutcome::Held { .. }
@@ -197,6 +209,56 @@ impl MlsRows {
             statement,
             outcome,
             disclosures,
+        })
+    }
+
+    /// Draft and sign a Commit without offering it: the runtime keeps the
+    /// statement before the store sees it, so a replay after a crash offers
+    /// the very same bytes ([`Self::put_signed`]). The group check and the
+    /// node-key refusal are [`Self::put_commit`]'s.
+    ///
+    /// # Errors
+    /// [`MlsRowError`].
+    pub async fn sign_commit(
+        &self,
+        signer: &dyn MlsRowSigner,
+        req: &CommitDraft,
+    ) -> Result<Arc<[u8]>, MlsRowError> {
+        if !commit_group_matches(&req.message, &req.group) {
+            (self.count)(MLS_COMMIT_GROUP_MISMATCH);
+            return Err(MlsRowError::Refused(MLS_COMMIT_GROUP_MISMATCH));
+        }
+        let pen = self.member_pen(signer).await?;
+        let d = self.store.mls_draft_commit(&pen, req).await?;
+        self.sign(signer, &d, &[]).await
+    }
+
+    async fn sign(
+        &self,
+        signer: &dyn MlsRowSigner,
+        draft: &MlsDraft,
+        disclosures: &[Vec<u8>],
+    ) -> Result<Arc<[u8]>, MlsRowError> {
+        (self.count)(MLS_ROW_DRAFTED);
+        let sig = signer
+            .sign_composite(&draft.sig_structure)
+            .await
+            .map_err(MlsRowError::Sign)?;
+        let d = Draft {
+            protected: draft.protected.clone(),
+            payload: draft.payload.clone(),
+            sig_structure: draft.sig_structure.clone(),
+        };
+        Ok(if disclosures.is_empty() {
+            Arc::from(d.assemble(sig))
+        } else {
+            let blind = BlindDraft {
+                draft: d,
+                disclosures: DisclosureSet {
+                    disclosures: disclosures.to_vec(),
+                },
+            };
+            Arc::from(blind.assemble(sig))
         })
     }
 
@@ -351,6 +413,72 @@ impl PortStanding {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(*commit, a);
         Ok(a)
+    }
+
+    /// Which of `candidates` (this node's head and its sibling heads) a later
+    /// Commit decides for, read from the group's Commit head
+    /// (`mls_commit_head`) over `trees`, and kept as each candidate's branch
+    /// answer for [`RoomGroup::resolve_forks`](crate::rooms::mls::RoomGroup::resolve_forks).
+    ///
+    /// The Kernel's `branch_standing` reads whether a Commit is valid; a branch
+    /// decided against is still valid (a deciding Commit stands only if both
+    /// lines it names do). What decides is the head: `One(h)` with exactly one
+    /// candidate on `h`'s `prev` line (walked through `prev_of`) stands and the
+    /// rest do not. A `Fork`, an `Empty` head, a head none or several
+    /// candidates lead to, and a `Waits` leave every candidate waiting: nothing
+    /// moves on an undecided reading.
+    ///
+    /// # Errors
+    /// The store cannot answer now (the last answers stay).
+    pub async fn refresh_decision(
+        &self,
+        store: &dyn StorePort,
+        group: &GroupRef,
+        candidates: &[[u8; 32]],
+        prev_of: &HashMap<[u8; 32], Option<[u8; 32]>>,
+        trees: MlsTrees<'_>,
+    ) -> Result<Option<[u8; 32]>, PortError> {
+        let sel = MlsGroupSel::from(
+            group
+                .persist_selector()
+                .map_err(|e| PortError::Unavailable(e.to_string()))?,
+        );
+        let head = store.mls_commit_head(group.room(), sel, trees).await?;
+        let mut on_line: Option<[u8; 32]> = None;
+        let mut wait = None;
+        match head {
+            CommitHeadAnswer::One(h) => {
+                let mut line: HashSet<[u8; 32]> = HashSet::new();
+                let mut at = Some(h.0);
+                while let Some(r) = at {
+                    if !line.insert(r) {
+                        break;
+                    }
+                    at = prev_of.get(&r).copied().flatten();
+                }
+                let hits: Vec<[u8; 32]> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|c| line.contains(c))
+                    .collect();
+                if let [one] = hits.as_slice() {
+                    on_line = Some(*one);
+                }
+            }
+            CommitHeadAnswer::Waits(r) => wait = Some(r.0),
+            CommitHeadAnswer::Empty | CommitHeadAnswer::Fork(_) => {}
+        }
+        let mut b = self.branches.lock().unwrap_or_else(PoisonError::into_inner);
+        for c in candidates {
+            let a = match (on_line, wait) {
+                (Some(w), _) if w == *c => StandingAnswer::Stands,
+                (Some(_), _) => StandingAnswer::DoesNot,
+                (None, Some(r)) => StandingAnswer::Waits(r),
+                (None, None) => StandingAnswer::Waits(*c),
+            };
+            b.insert(*c, a);
+        }
+        Ok(on_line)
     }
 
     /// Ask the store whether the Commit `commit` removes a leaf, and keep it
@@ -569,6 +697,7 @@ mod tests {
             message: vec![1],
             voice: MlsVoice::Public,
             kem_xwing_pubkey: key,
+            cites_commit: None,
             asserted_at_ms: 1,
         }
     }

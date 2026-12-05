@@ -45,6 +45,9 @@ type RowKey = (String, Vec<u8>);
 #[derive(Debug, Default)]
 pub struct MemoryRoomStateStore {
     rows: Mutex<BTreeMap<RowKey, Vec<u8>>>,
+    /// Tests: puts to a key that fail once, after so many more succeed (a
+    /// write lost to a crash or a store fault at exactly that step).
+    fail_after: Mutex<Vec<(Vec<u8>, usize)>>,
 }
 
 #[cfg(any(test, feature = "mesh-harness"))]
@@ -53,6 +56,23 @@ impl MemoryRoomStateStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The put to `key` (in any namespace) after `skip` more successful puts
+    /// to it fails, once.
+    pub fn fail_put_once_after(&self, key: &[u8], skip: usize) {
+        self.fail_after
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((key.to_vec(), skip));
+    }
+
+    /// Clear every armed failure.
+    pub fn disarm_puts(&self) {
+        self.fail_after
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 }
 
@@ -69,6 +89,19 @@ impl RoomStateStore for MemoryRoomStateStore {
     }
 
     async fn put(&self, namespace: &str, key: &[u8], value: &[u8]) -> Result<(), StoreFault> {
+        {
+            let mut armed = self
+                .fail_after
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(i) = armed.iter().position(|(k, _)| k.as_slice() == key) {
+                if armed[i].1 == 0 {
+                    armed.remove(i);
+                    return Err(StoreFault("injected put failure".into()));
+                }
+                armed[i].1 -= 1;
+            }
+        }
         self.rows
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

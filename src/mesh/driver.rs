@@ -196,6 +196,17 @@ impl AdmittedWake {
         self.tx.send_modify(|n| *n = n.wrapping_add(1));
     }
 
+    /// Fire the wake once and return the count it fired to: a subscriber that
+    /// fires it can tell its own fire from another's by the count.
+    pub fn bump_get(&self) -> u64 {
+        let mut now = 0;
+        self.tx.send_modify(|n| {
+            *n = n.wrapping_add(1);
+            now = *n;
+        });
+        now
+    }
+
     /// A receiver for the wake, to pass to `run_peer` as `changed`.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.tx.subscribe()

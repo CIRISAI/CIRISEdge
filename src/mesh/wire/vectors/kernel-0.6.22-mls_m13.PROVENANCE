@@ -1,0 +1,7 @@
+kernel-0.6.22-mls_m13.json is the CIRIS Kernel's start-rule fixture, copied unedited.
+source: CIRISKernel crates/ciris-kernel/tests/fixtures/mls_m13.json
+tag: kernel-v0.6.22
+commit: 69bcd6a
+sha256: ce2a7f8960f6e026af690c52f97270090ed6eb46bf6bf32025a9fef7c3aa96de
+text: CC v1.0-rc23-pre16, 5.1 "A reader's start"
+read by: src/mesh/wire/mls_model_kernel.rs (fails on any case it cannot map)
