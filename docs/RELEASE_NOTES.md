@@ -1,18 +1,18 @@
 # CIRISEdge Release Notes
 
-# v47.0.1: MLS rooms, disclosures and the bulk link, on persist 62.0.5
+# v47.0.1: MLS rooms, disclosures and the bulk link, on persist v62.1.0
 
 **Not tagged yet.** 47.0.1 is the release Server 0.6.0 is built on. It is pinned to persist
-`v62.0.5` and CIRISVerify `v23.15.0` by tag, with CIRISKernel 0.6.22 through persist, and
+`v62.1.0` and CIRISVerify `v23.15.0` by tag, with CIRISKernel 0.6.22 through persist, and
 follows the Constitution's text at v1.0-rc23-pre17. **A 47.0.1 node is not a peer for a 47.0.0
-node:** persist 62.0.5 and 62.0.4 refuse each other's trace rows, and the MLS rows changed
+node:** persist 62.1.0 and 62.0.4 refuse each other's trace rows, and the MLS rows changed
 shape. Run 47.0.1 on every node that takes part.
 
 ## Added
 - **MLS for a room's chat group.** A room's members hold one MLS group; a member's device joins
   from a Welcome, places its join row, and follows the group's Commits. Which Welcome gives a
   device its start, whether a KeyPackage is spent, which branch a later Commit decides, and
-  when a leaf's vouch has ended are read from persist 62.0.5 (the Kernel's rules), with the
+  when a leaf's vouch has ended are read from persist (the Kernel's rules), with the
   joiner stating the tree of the Commit its Welcome cites. A vouch's end is read in the
   Commit's own past, and a Commit whose past names a row the node does not hold waits. The
   host drives the runtime; the suite is the first suite (classical signatures, X-Wing KEM).
@@ -62,7 +62,7 @@ shape. Run 47.0.1 on every node that takes part.
 - **Room size.** A room on the first suite fits 190 members: the `mls:welcome` row for a 191st
   is over persist's 1 MiB statement limit. On the composite suite the computed figure is about
   95 members until the tree travels apart in chunks (#1063, #1071).
-- **MLS reads can wait on a row they do not depend on (persist 62.0.5).** A room that holds a
+- **MLS reads can wait on a row they do not depend on (persist 62.1.0).** A room that holds a
   Commit, or a node that holds a leaf vouch, naming a row the node never receives stops that
   room's (or, for a vouch, every room's) head, standing, delta, spent and start reads until
   the row arrives. No node decides differently and nothing is lost; the reads answer again,
@@ -76,6 +76,12 @@ shape. Run 47.0.1 on every node that takes part.
   not every reason the Kernel gives (a revoked device, a seat that ended). The store's standing
   reading is used for forks, spent KeyPackages and a joiner's start. Making it the one
   authority for applying a Commit is #1075.
+- **Two door checks of the Constitution's v1.0-rc23 are not in 47.0.1** (#1077): that the
+  `mls:commit` row's signer speaks for the Commit's sender, and that each Add carries a cited
+  KeyPackage byte for byte. A joiner's Welcome is checked against its Commit's committer and
+  its own package. Until they land, no room is described as protected against a member who
+  can forge an Ed25519 signature; a leaf admitted that way is removed by its vouch's
+  withdrawal, by any member, or by the move to the composite suite.
 - **A committer does not yet remove ended leaves on every Commit or cite the withdrawals it
   follows**; the join row is placed but does not yet gate the device's other duties (#1075).
 - **A member that gains its reading right after a row arrived** gets the disclosure set by
