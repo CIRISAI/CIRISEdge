@@ -2,7 +2,8 @@
 //! carry inline moves on the bytes plane, on an UNSHAPED link only.
 //!
 //! The row travels bare in the ordinary `Row` frame. A member that holds the
-//! row and wants its set sends `CBDF` (a [`BlobFrame::DiscFetch`]) on an
+//! row and wants its set sends `CBDF` (a
+//! [`BlobFrame::DiscFetch`](crate::blob::wire::BlobFrame::DiscFetch)) on an
 //! unshaped link. The holder asks its store for the set as that peer may read
 //! it; a set comes back as `CBDP` pieces, and every other case, a stranger, an
 //! unknown row, a set not held, a set erased, comes back as the same `CBDM`.
