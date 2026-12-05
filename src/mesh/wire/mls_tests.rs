@@ -158,14 +158,47 @@ impl Store {
         if depth > 64 {
             return MlsRead::Answer(false);
         }
+        let stated = matches!(trees, MlsTrees::Stated(s) if s.trees.contains_key(row));
+        // As the Kernel reads it from 0.6.21: a start of the reader (`me`) is
+        // read against its own tree, its ancestors not needed.
+        if let MlsTrees::Stated(MlsState { me: Some(me), .. }) = trees {
+            if self.starts(me).contains(row) {
+                return MlsRead::Answer(stated && c.head.is_some());
+            }
+        }
         for n in c.prev.iter().chain(&c.further_prev) {
             match self.stands(n, trees, depth + 1) {
                 MlsRead::Answer(true) => {}
                 other => return other,
             }
         }
-        let stated = matches!(trees, MlsTrees::Stated(s) if s.trees.contains_key(row));
         MlsRead::Answer(stated && c.head.is_some())
+    }
+
+    /// The Commits the Welcomes that count for `me` cite, as the Kernel's
+    /// `welcome_counts` reads them (0.6.21): the Welcome cites one Commit held,
+    /// whose committer signed the Welcome, and which cites a KeyPackage of
+    /// `me`'s.
+    fn starts(&self, me: &str) -> BTreeSet<RowId> {
+        let rows = self.rows();
+        let packages: BTreeSet<RowId> = rows
+            .iter()
+            .filter_map(|(r, f)| match f {
+                Facts::Kp(k, _) if k.member == me => Some(RowId(*r)),
+                _ => None,
+            })
+            .collect();
+        rows.iter()
+            .filter_map(|(_, f)| match f {
+                Facts::Welcome(w) if w.joiner == me => self
+                    .commit(&w.commit)
+                    .filter(|c| {
+                        c.committer == w.committer && c.spends.iter().any(|s| packages.contains(s))
+                    })
+                    .map(|_| w.commit),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The Kernel's head: the standing Commits of the group no standing Commit
@@ -381,15 +414,19 @@ impl StorePort for Store {
     ) -> Result<MlsRead<Vec<KeyPackageRow>>, PortError> {
         self.ledger.lock().unwrap().reads += 1;
         let mut out = Vec::new();
+        let mut spent_last_resort = Vec::new();
         for (r, f) in self.rows() {
             if let Facts::Kp(mut k, kroom) = f {
                 if kroom == room && k.member == member {
+                    k.row = RowId(r);
                     match self.spent(&RowId(r), trees) {
-                        MlsRead::Answer(true) => {}
-                        MlsRead::Answer(false) => {
-                            k.row = RowId(r);
-                            out.push(k);
+                        // As edge's adapter lists them (CC M12, interim).
+                        MlsRead::Answer(true) => {
+                            if crate::store_port::mls::message_is_last_resort(&k.message) {
+                                spent_last_resort.push(k);
+                            }
                         }
+                        MlsRead::Answer(false) => out.push(k),
                         // As persist: one waiting spend makes the list wait.
                         MlsRead::Waits(w) => return Ok(MlsRead::Waits(w)),
                     }
@@ -398,7 +435,10 @@ impl StorePort for Store {
         }
         // As persist lists them (`rows_about_in_family`): by row id.
         out.sort_by_key(|k| k.row.0);
-        Ok(MlsRead::Answer(out))
+        spent_last_resort.sort_by_key(|k| k.row.0);
+        Ok(MlsRead::Answer(
+            crate::store_port::mls::unspent_with_last_resort(out, spent_last_resort),
+        ))
     }
 
     async fn mls_welcomes_for(
@@ -1508,6 +1548,11 @@ async fn welcome_by_hand(from: &Node, joiner: &Node, commit: RowId, welcome: &[u
 /// `member`'s last-resort KeyPackage (its material is kept after use), as
 /// the store lists it.
 async fn unspent_package(n: &Node, member: &str) -> KeyPackage {
+    last_resort_package(n, member).await.0
+}
+
+/// [`unspent_package`], with its row.
+async fn last_resort_package(n: &Node, member: &str) -> (KeyPackage, RowId) {
     let MlsRead::Answer(list) = n
         .store
         .mls_unspent_key_packages(&room(), member, MlsTrees::Unstated)
@@ -1517,8 +1562,8 @@ async fn unspent_package(n: &Node, member: &str) -> KeyPackage {
         panic!("the double answers");
     };
     list.iter()
-        .map(|k| key_package_from_bytes(&k.message).unwrap())
-        .find(KeyPackage::last_resort)
+        .map(|k| (key_package_from_bytes(&k.message).unwrap(), k.row))
+        .find(|(p, _)| p.last_resort())
         .expect("a last-resort package")
 }
 
@@ -1749,8 +1794,9 @@ async fn wire_a_welcome_sealed_by_a_non_member_changes_nothing() {
 }
 
 /// A founder's Add of `b` (from the package `b` placed when it accepted),
-/// made by hand and placed by nobody: its Commit and Welcome bytes.
-async fn add_by_hand(a: &Node, b: &Node) -> RoomCommit {
+/// made by hand and placed by nobody: its Commit and Welcome bytes, and the
+/// KeyPackage row it spends.
+async fn add_by_hand(a: &Node, b: &Node) -> (RoomCommit, RowId) {
     let MlsRead::Answer(list) = b
         .store
         .mls_unspent_key_packages(&room(), &b.name, MlsTrees::Unstated)
@@ -1759,13 +1805,16 @@ async fn add_by_hand(a: &Node, b: &Node) -> RoomCommit {
     else {
         panic!("the double answers");
     };
-    let kp = key_package_from_bytes(&list.first().expect("a package").message).unwrap();
-    a.chat()
+    let first = list.first().expect("a package");
+    let kp = key_package_from_bytes(&first.message).unwrap();
+    let rc = a
+        .chat()
         .await
         .unwrap()
         .add_member(&b.name, kp)
         .await
-        .unwrap()
+        .unwrap();
+    (rc, first.row)
 }
 
 /// Would catch (R5): a Welcome row not signed by the committer of the Commit
@@ -1780,8 +1829,8 @@ async fn wire_a_welcome_not_by_the_cited_committer_is_refused() {
     let b = w.node("bob", MlsVoice::Public).await;
     b.wire.accept_invitation(&room(), NOW).await.unwrap();
     let mallory = w.node("mallory", MlsVoice::Public).await;
-    let rc = add_by_hand(&a, &b).await;
-    let cited = commit_by_hand(&a, rc.commit(), None, vec![]).await;
+    let (rc, kp) = add_by_hand(&a, &b).await;
+    let cited = commit_by_hand_spending(&a, rc.commit(), None, vec![], vec![kp]).await;
     welcome_by_hand(&mallory, &b, cited, rc.welcome().unwrap()).await;
     for _ in 0..2 {
         let out = b.tick(0).await;
@@ -1808,8 +1857,8 @@ async fn wire_a_welcome_whose_group_info_leaf_another_member_vouched_is_refused(
     let b = w.node("bob", MlsVoice::Public).await;
     b.wire.accept_invitation(&room(), NOW).await.unwrap();
     let mallory = w.node("mallory", MlsVoice::Public).await;
-    let rc = add_by_hand(&a, &b).await;
-    let cited = commit_by_hand(&mallory, rc.commit(), None, vec![]).await;
+    let (rc, kp) = add_by_hand(&a, &b).await;
+    let cited = commit_by_hand_spending(&mallory, rc.commit(), None, vec![], vec![kp]).await;
     welcome_by_hand(&mallory, &b, cited, rc.welcome().unwrap()).await;
     let token = ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal::NotByMember.token();
     let before = TestDoor::counted(&w.door, token);
@@ -1836,8 +1885,8 @@ async fn wire_a_welcome_waits_for_the_commit_it_cites() {
     a.wire.start_chat_group(&room(), NOW).await.unwrap();
     let b = w.node("bob", MlsVoice::Public).await;
     b.wire.accept_invitation(&room(), NOW).await.unwrap();
-    let rc = add_by_hand(&a, &b).await;
-    let cited = commit_by_hand(&a, rc.commit(), None, vec![]).await;
+    let (rc, kp) = add_by_hand(&a, &b).await;
+    let cited = commit_by_hand_spending(&a, rc.commit(), None, vec![], vec![kp]).await;
     b.store.hidden.lock().unwrap().insert(cited.0);
     welcome_by_hand(&a, &b, cited, rc.welcome().unwrap()).await;
     for _ in 0..3 {
@@ -1911,6 +1960,110 @@ async fn wire_a_welcome_that_may_replace_but_does_not_join_keeps_the_group() {
     );
 }
 
+/// Would catch (Kernel 0.6.21 seam): a joiner's reading of the Commit its
+/// Welcome cites needing the trees of that Commit's ancestors. Carol joined
+/// at alice's second Add; stating only that Commit's tree, it stands for her
+/// as reader, and not for a reader with no start.
+#[tokio::test]
+async fn wire_a_joiners_cited_commit_stands_for_it_on_its_own_tree() {
+    let w = world();
+    let (_a, o) = seated(&w, &["bob", "carol"]).await;
+    let c = &o[1];
+    let joined = w
+        .welcomes()
+        .into_iter()
+        .find(|x| x.joiner == "carol")
+        .expect("carol's Welcome")
+        .commit;
+    let members = c.chat().await.unwrap().stated_trees().await[&joined.0].clone();
+    let mut st = MlsState::default();
+    st.trees.insert(joined, members);
+    let reads = |st: MlsState| async move {
+        c.store
+            .mls_branch_standing(&room(), &joined, MlsTrees::Stated(&st))
+            .await
+            .unwrap()
+    };
+    assert_eq!(reads(st.clone()).await, MlsRead::Answer(false), "no start");
+    st.me = Some("carol".into());
+    assert_eq!(reads(st).await, MlsRead::Answer(true), "carol's start");
+}
+
+/// Would catch (M13 item 3): a Welcome joined though the Commit it cites
+/// does not cite the KeyPackage it opens under. Alice's Add of bob is placed
+/// citing no package; bob refuses its Welcome for good and holds no group.
+#[tokio::test]
+async fn wire_a_welcome_whose_commit_cites_not_the_joiners_package_is_refused() {
+    let w = world();
+    let a = w.node("alice", MlsVoice::Public).await;
+    a.wire.start_chat_group(&room(), NOW).await.unwrap();
+    let b = w.node("bob", MlsVoice::Public).await;
+    b.wire.accept_invitation(&room(), NOW).await.unwrap();
+    let (rc, _kp) = add_by_hand(&a, &b).await;
+    let cited = commit_by_hand(&a, rc.commit(), None, vec![]).await;
+    welcome_by_hand(&a, &b, cited, rc.welcome().unwrap()).await;
+    for _ in 0..2 {
+        let out = b.tick(0).await;
+        assert!(
+            !out.iter().any(|o| matches!(o, MlsOut::Joined { .. })),
+            "{out:?}"
+        );
+    }
+    assert!(b.chat().await.is_none(), "bob holds no group");
+    assert_eq!(b.wire.counted(MLS_WELCOME_NOT_FOR_PACKAGE), 1);
+    assert_eq!(b.wire.counted(MLS_WELCOME_REFUSED), 1);
+}
+
+/// Would catch (M13 item 7): a Welcome joined into a tree carrying a leaf
+/// whose vouch is not in force for the room at the joiner. Alice adds zed
+/// (his vouch then read as in force), then bob; by the time bob reads his
+/// Welcome, zed's vouch reads as another room's. Bob refuses it under
+/// Verify's token and holds no group.
+#[tokio::test]
+async fn wire_a_welcome_into_a_tree_with_a_leaf_not_vouched_for_the_room_is_refused() {
+    let w = world();
+    let a = w.node("alice", MlsVoice::Public).await;
+    a.wire.start_chat_group(&room(), NOW).await.unwrap();
+    let b = w.node("bob", MlsVoice::Public).await;
+    b.wire.accept_invitation(&room(), NOW).await.unwrap();
+    let (zed_material, zed_kp) = crate::rooms::mls::test_support::t_mint("zed").unwrap();
+    drop(zed_material);
+    let zed_pres = crate::rooms::mls::leaf::presentation_of(zed_kp.leaf_node().credential())
+        .expect("a presented vouch");
+    let zed_key: [u8; 32] = zed_kp
+        .leaf_node()
+        .signature_key()
+        .as_slice()
+        .try_into()
+        .unwrap();
+    w.door.register(&zed_pres, spec("zed", &room(), zed_key));
+    let rz = a
+        .chat()
+        .await
+        .unwrap()
+        .add_member("zed", zed_kp)
+        .await
+        .unwrap();
+    let row_z = place_by_hand(&a, &rz).await;
+    let (rc, kp) = add_by_hand(&a, &b).await;
+    let cited = commit_by_hand_spending(&a, rc.commit(), Some(row_z), vec![], vec![kp]).await;
+    welcome_by_hand(&a, &b, cited, rc.welcome().unwrap()).await;
+    w.door
+        .register(&zed_pres, spec("zed", &room_ref("another"), zed_key));
+    let token = ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal::OtherRoom.token();
+    let before = TestDoor::counted(&w.door, token);
+    for _ in 0..2 {
+        let out = b.tick(0).await;
+        assert!(
+            !out.iter().any(|o| matches!(o, MlsOut::Joined { .. })),
+            "{out:?}"
+        );
+    }
+    assert!(b.chat().await.is_none(), "bob holds no group");
+    assert_eq!(TestDoor::counted(&w.door, token), before + 1);
+    assert_eq!(b.wire.counted(MLS_WELCOME_REFUSED), 1);
+}
+
 /// A Commit row by hand: `message` as `n` signs it, extending `prev` and
 /// naming `further_prev` as decided against.
 async fn commit_by_hand(
@@ -1918,6 +2071,17 @@ async fn commit_by_hand(
     message: &[u8],
     prev: Option<RowId>,
     further_prev: Vec<RowId>,
+) -> RowId {
+    commit_by_hand_spending(n, message, prev, further_prev, vec![]).await
+}
+
+/// [`commit_by_hand`], citing the KeyPackage rows `spends`.
+async fn commit_by_hand_spending(
+    n: &Node,
+    message: &[u8],
+    prev: Option<RowId>,
+    further_prev: Vec<RowId>,
+    spends: Vec<RowId>,
 ) -> RowId {
     let gid = GroupRef::Chat { room: room() }.group_id().unwrap();
     let d = n.store.draft(Facts::Commit(
@@ -1929,7 +2093,7 @@ async fn commit_by_hand(
             head: Some(head()),
             prev,
             further_prev,
-            spends: vec![],
+            spends,
         },
         room(),
     ));
@@ -2261,7 +2425,7 @@ async fn wire_a_node_added_from_its_last_resort_mints_a_fresh_one() {
             .count()
     };
     assert_eq!(last_resorts(&w), 1);
-    let lr = unspent_package(&b, "bob").await;
+    let (lr, lr_row) = last_resort_package(&b, "bob").await;
     let rc = a
         .chat()
         .await
@@ -2269,7 +2433,14 @@ async fn wire_a_node_added_from_its_last_resort_mints_a_fresh_one() {
         .readd_member("bob", lr)
         .await
         .unwrap();
-    let row = place_by_hand(&a, &rc).await;
+    let row = commit_by_hand_spending(
+        &a,
+        rc.commit(),
+        rc.prev().map(RowId),
+        rc.further_prev().iter().copied().map(RowId).collect(),
+        vec![lr_row],
+    )
+    .await;
     welcome_by_hand(&a, &b, row, rc.welcome().unwrap()).await;
     let r0 = b.wire.counted(MLS_KEY_PACKAGE_REPLENISHED);
     let mut out = b.tick(0).await;

@@ -2281,7 +2281,8 @@ impl std::fmt::Debug for JoinCandidate {
 impl JoinCandidate {
     /// Open `welcome` with `key_material` into a group of `gref`, in memory
     /// only, and check it: the group id is `gref`'s, and the GroupInfo's
-    /// signer leaf (the committer that sealed it) passes the leaf door.
+    /// signer leaf (the committer that sealed it) and every leaf of the joined
+    /// tree pass the leaf door (CC M13 items 4 and 7).
     /// `cited` is the row of the Commit the Welcome cites: the row the
     /// joined group's next Commit extends. `committer`, where the caller
     /// knows it, is the member whose row cites that Commit: the signer leaf
@@ -2376,6 +2377,19 @@ impl JoinCandidate {
             crypto_panic::catch_crypto_panic(|| staged.into_group(key_material.provider.as_ref()))
                 .map_err(RoomGroupError::CryptoPanic)?
                 .map_err(|e| RoomGroupError::WelcomeRejected(format!("into_group: {e:?}")))?;
+
+        // CC M13 item 7: every leaf of the joined tree has a vouch in force
+        // for the room, read by the same door as any leaf a Commit carries.
+        // Nothing is persisted yet: a refusal here leaves this node as it was.
+        for m in group.members() {
+            check_door_leaf(
+                door.as_ref(),
+                &door_group,
+                &m.credential,
+                &m.signature_key,
+                None,
+            )?;
+        }
 
         // Every member the Welcome shows is 'added' as of the join, for the
         // joiner's own restart-signal bookkeeping (FSD §4.1).

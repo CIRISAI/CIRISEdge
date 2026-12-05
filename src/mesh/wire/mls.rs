@@ -181,9 +181,14 @@ pub const MLS_WELCOME_WAITS_LEAF: &str = "mls_welcome_waits_leaf";
 /// replaces nothing, and is read again. Counted once per row.
 pub const MLS_WELCOME_WAITS_COMMIT: &str = "mls_welcome_waits_commit";
 /// A Welcome whose row is not signed by the committer of the Commit it cites
-/// (CC R5): refused for good, before any key material is used. Counted once
-/// per row, with [`MLS_WELCOME_REFUSED`].
+/// (CC R5, M13 item 1): refused for good, before any key material is used.
+/// Counted once per row, with [`MLS_WELCOME_REFUSED`].
 pub const MLS_WELCOME_NOT_BY_COMMITTER: &str = "mls_welcome_not_by_committer";
+/// A Welcome whose cited Commit does not cite the KeyPackage the joiner
+/// opened it under (CC M13 item 3; edge's token): refused for good. Counted
+/// once per row, with [`MLS_WELCOME_REFUSED`]. Edge's own reading until the
+/// Kernel's `welcome_counts` arrives with the pin, then deleted.
+pub const MLS_WELCOME_NOT_FOR_PACKAGE: &str = "mls_welcome_not_for_package";
 /// A Welcome that opened but that the MLS library does not take (not
 /// applied, counted; never a refusal).
 pub const MLS_WELCOME_NOT_APPLIED: &str = "mls_welcome_not_applied";
@@ -570,8 +575,8 @@ enum WelcomeRead {
 
 /// What the store lists of the Commit a Welcome cites.
 enum Cited {
-    /// Listed, by this committer.
-    Committer(String),
+    /// Listed: the row.
+    Row(Box<CommitRow>),
     /// Not listed (yet): the Welcome waits.
     NotListed,
     /// The store did not answer (counted).
@@ -1602,8 +1607,11 @@ impl MlsWire {
                 }
             }
         }
-        if let Some(l) = rt.rooms.get(room).and_then(|r| r.leaf.as_ref()) {
-            state.vouches.insert(l.vouch_row);
+        if let Some(r) = rt.rooms.get(room) {
+            if let Some(l) = &r.leaf {
+                state.vouches.insert(l.vouch_row);
+            }
+            state.me = r.seat.as_ref().map(|s| s.signer.pen().iss);
         }
         state
     }
@@ -2038,9 +2046,32 @@ impl MlsWire {
         WelcomeRead::Joined
     }
 
-    /// The committer of the Commit row `commit` of `gref`'s group, as the
-    /// store lists it.
-    async fn cited_committer(&self, gref: &GroupRef, commit: &RowId) -> Cited {
+    /// What a Welcome came to at the joiner, as [`WelcomeRead`]; a refusal
+    /// the door did not count is counted under its own token here.
+    fn welcome_outcome(&self, o: Outcome) -> WelcomeRead {
+        match o {
+            Outcome::Nothing(_) => WelcomeRead::Later(None),
+            Outcome::Waits(t) => WelcomeRead::Later(Some(t)),
+            Outcome::Refused { again: true, .. } => WelcomeRead::RefusedNow,
+            Outcome::Refused { token, .. } => {
+                // The door counts its own refusals; these two are the joiner's.
+                if matches!(
+                    token,
+                    MLS_WELCOME_NOT_BY_COMMITTER | MLS_WELCOME_NOT_FOR_PACKAGE
+                ) {
+                    self.bump(token);
+                }
+                WelcomeRead::Refused
+            }
+            Outcome::NotApplied(t) => {
+                self.bump(t);
+                WelcomeRead::NotApplied
+            }
+        }
+    }
+
+    /// The Commit row `commit` of `gref`'s group, as the store lists it.
+    async fn cited_commit(&self, gref: &GroupRef, commit: &RowId) -> Cited {
         let Ok(sel) = gref.persist_selector() else {
             return Cited::Unavailable;
         };
@@ -2056,7 +2087,7 @@ impl MlsWire {
                 return Cited::Unavailable;
             };
             if let Some(c) = page.items.into_iter().find(|c| c.row == *commit) {
-                return Cited::Committer(c.committer);
+                return Cited::Row(Box::new(c));
             }
             match page.next {
                 Some(n) if cursor.as_ref() != Some(&n) => cursor = Some(n),
@@ -2094,19 +2125,18 @@ impl MlsWire {
             else {
                 continue;
             };
-            // CC R5: the Welcome follows a Commit this node lists, and its row
-            // is signed by that Commit's committer; both are read before any
-            // key material is used. The committer then names whose vouch the
-            // GroupInfo's signer leaf must carry.
-            let committer = match self.cited_committer(&gref, &w.commit).await {
-                Cited::Committer(c) => c,
+            // CC M13: the Welcome follows a Commit this node lists; what the
+            // joiner concludes about it is read before any key material is
+            // used, and again once the material it opened under is known.
+            let cited = match self.cited_commit(&gref, &w.commit).await {
+                Cited::Row(c) => c,
                 Cited::NotListed => return WelcomeRead::Later(Some(MLS_WELCOME_WAITS_COMMIT)),
                 Cited::Unavailable => return WelcomeRead::Later(None),
             };
-            if committer != w.committer {
-                self.bump(MLS_WELCOME_NOT_BY_COMMITTER);
-                return WelcomeRead::Refused;
+            if let Err(o) = joiner_concludes(w, &cited, None) {
+                return self.welcome_outcome(o);
             }
+            let committer = cited.committer.clone();
             let prefix = {
                 let mut p = room.as_bytes().to_vec();
                 p.push(b'/');
@@ -2134,15 +2164,16 @@ impl MlsWire {
                     Err(e) => match outcome_of(&e, true) {
                         // Not this material's Welcome: try the next.
                         Outcome::Nothing(_) => continue,
-                        Outcome::Waits(t) => return WelcomeRead::Later(Some(t)),
-                        Outcome::Refused { again: true, .. } => return WelcomeRead::RefusedNow,
-                        Outcome::Refused { .. } => return WelcomeRead::Refused,
-                        Outcome::NotApplied(t) => {
-                            self.bump(t);
-                            return WelcomeRead::NotApplied;
-                        }
+                        o => return self.welcome_outcome(o),
                     },
                 };
+                // A material key that names no row names no package the
+                // cited Commit can cite.
+                let package =
+                    <[u8; 32]>::try_from(&k[room.len() + 1..]).map_or(RowId([0; 32]), RowId);
+                if let Err(o) = joiner_concludes(w, &cited, Some(&package)) {
+                    return self.welcome_outcome(o);
+                }
                 return self
                     .adopt_welcome(rt, room, gref, candidate, &k, (flag, minted), w)
                     .await;
@@ -2842,6 +2873,94 @@ fn read_lines(
         seen.further_of
             .insert(c.row.0, c.further_prev.iter().map(|r| r.0).collect());
     }
+}
+
+/// What a joiner concludes about the Commit its Welcome cites (CC M13), read
+/// against the one tree the Welcome gives it and the rows it holds. It joins
+/// only where every item holds; it does not conclude that the Commits before
+/// the cited one stood. `package` is the joiner's KeyPackage row the Welcome
+/// opened under: `None` before any material is tried (the items that need it
+/// are read on the second call).
+///
+/// Each item is one arm, so none is forgotten. Items (2), (5) and (6) wait on
+/// the pins and conclude nothing yet; (4) and (7) are the leaf door's, run on
+/// the candidate in [`JoinCandidate::stage`](crate::rooms::mls::JoinCandidate).
+#[allow(clippy::match_same_arms)] // one arm per CC M13 item, so none is forgotten
+fn joiner_concludes(
+    w: &crate::store_port::mls::WelcomeRow,
+    cited: &CommitRow,
+    package: Option<&RowId>,
+) -> Result<(), Outcome> {
+    for item in JoinerItem::ALL {
+        match item {
+            // (1) One cited Commit, held and admitted (the store lists it),
+            // whose committer signed the Welcome.
+            JoinerItem::CitedBySigner => {
+                if cited.committer != w.committer {
+                    return Err(Outcome::Refused {
+                        token: MLS_WELCOME_NOT_BY_COMMITTER,
+                        again: false,
+                    });
+                }
+            }
+            // (2) Its `mls` equals the roster head's, and the joiner is seated
+            // at that head. Waits on the pin: the Kernel's `welcome_counts`
+            // (persist on Kernel 0.6.21, with the `mls` row member).
+            JoinerItem::SeatedAtHead => {}
+            // (3) It cites the joiner's KeyPackage. Edge's reading until the
+            // pin, where `welcome_counts` reads it: DELETE THIS ARM AT THE PIN
+            // so there is one reading.
+            JoinerItem::CitesPackage => {
+                if let Some(package) = package {
+                    if !cited.spends.contains(package) {
+                        return Err(Outcome::Refused {
+                            token: MLS_WELCOME_NOT_FOR_PACKAGE,
+                            again: false,
+                        });
+                    }
+                }
+            }
+            // (4) The GroupInfo's signer leaf is that committer's vouched leaf:
+            // the leaf door on the candidate, member = the committer.
+            // (7) Every leaf of the joined tree has a vouch in force for the
+            // room: the leaf door on every leaf of the candidate.
+            JoinerItem::SignerLeafVouched | JoinerItem::EveryLeafVouched => {}
+            // (5) The group id and suite are the ones the Commit's `mls`
+            // derives. The candidate's group id is checked against the room's
+            // today; the `mls` derivation waits on the `mls` row member
+            // (persist on Kernel 0.6.21).
+            JoinerItem::GroupAndSuite => {}
+            // (6) No leaf of a member whose removal is concluded in the past of
+            // the roster head, and none whose vouch's end is in the Commit's
+            // past. Waits on Kernel 0.6.21 (`mls_leaf_vouches` read at `at`).
+            JoinerItem::NoRemovedOrEndedLeaf => {}
+        }
+    }
+    Ok(())
+}
+
+/// The items of CC M13, in its order.
+#[derive(Clone, Copy)]
+enum JoinerItem {
+    CitedBySigner,
+    SeatedAtHead,
+    CitesPackage,
+    SignerLeafVouched,
+    GroupAndSuite,
+    NoRemovedOrEndedLeaf,
+    EveryLeafVouched,
+}
+
+impl JoinerItem {
+    const ALL: [Self; 7] = [
+        Self::CitedBySigner,
+        Self::SeatedAtHead,
+        Self::CitesPackage,
+        Self::SignerLeafVouched,
+        Self::GroupAndSuite,
+        Self::NoRemovedOrEndedLeaf,
+        Self::EveryLeafVouched,
+    ];
 }
 
 /// Whether this node cannot apply by itself the line a deciding row's `prev`

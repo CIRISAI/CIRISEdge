@@ -697,6 +697,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_vouch_renewed` | `src/mesh/wire/mls.rs` |
 | `mls_welcome_not_applied` | `src/mesh/wire/mls.rs` |
 | `mls_welcome_not_by_committer` | `src/mesh/wire/mls.rs` |
+| `mls_welcome_not_for_package` | `src/mesh/wire/mls.rs` |
 | `mls_welcome_opened` | `src/mesh/wire/mls.rs` |
 | `mls_welcome_payload_invalid` | `src/rooms/mls/welcome_wrap.rs` |
 | `mls_welcome_put_not_kept` | `src/mesh/wire/mls.rs` |
@@ -770,4 +771,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-761 tokens.
+762 tokens.

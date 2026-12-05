@@ -64,6 +64,9 @@ fn draft_of(d: &Draft) -> MlsDraft {
     }
 }
 
+/// The reader's state as persist takes it. `s.me` is not passed: persist's
+/// reads take the reader's device once its head is built on Kernel 0.6.21
+/// (`branch_standing_from`, `commit_head_from`, `commit_delta_from`).
 fn state_of(s: &crate::store_port::mls::MlsState) -> EngineState {
     EngineState {
         trees: s
@@ -371,6 +374,7 @@ impl PersistStore {
         let room_id = Self::mls_room(room)?;
         let owned = stated(trees);
         let mut out = Vec::new();
+        let mut spent_last_resort = Vec::new();
         for p in self.rows_of_family_about(P_KEY_PACKAGE, member).await? {
             if !is_assertion(&p) || room_text_of(&p).as_deref() != Some(room) {
                 continue;
@@ -378,23 +382,30 @@ impl PersistStore {
             let Some(message) = bytes_of(&p, "message") else {
                 continue;
             };
-            match self
+            let spent = match self
                 .engine
                 .mls_key_package_spent(&room_id, &p.id, trees_of(trees, owned.as_ref()))
                 .await
             {
-                Ok(true) => {}
-                Ok(false) => out.push(KeyPackageRow {
-                    row: RowId(p.id.0),
-                    member: p.sub.clone(),
-                    message,
-                    kem_xwing_pubkey: bytes_of(&p, "kem_xwing_pubkey"),
-                }),
+                Ok(spent) => spent,
                 Err(MlsError::Waiting(r)) => return Ok(MlsRead::Waits(RowId(r.0))),
                 Err(e) => return Err(unavailable(e)),
+            };
+            let row = KeyPackageRow {
+                row: RowId(p.id.0),
+                member: p.sub.clone(),
+                kem_xwing_pubkey: bytes_of(&p, "kem_xwing_pubkey"),
+                message,
+            };
+            if !spent {
+                out.push(row);
+            } else if crate::store_port::mls::message_is_last_resort(&row.message) {
+                spent_last_resort.push(row);
             }
         }
-        Ok(MlsRead::Answer(out))
+        Ok(MlsRead::Answer(
+            crate::store_port::mls::unspent_with_last_resort(out, spent_last_resort),
+        ))
     }
 
     pub(super) async fn mls_welcomes_for_impl(
