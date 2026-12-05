@@ -1673,6 +1673,27 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
+    /// Whether the Welcome `welcome` gives the reader (`trees`' `me`) a start
+    /// in `group` of `room`: the Kernel's `welcome_starts` (0.6.22; CC
+    /// v1.0-rc23-pre16 5.1, "Which Welcome gives a device a start"). The one
+    /// reading the runtime asks before it applies a Welcome; it does not ask
+    /// whether the cited Commit's `prev`/`further_prev` rows are held (that
+    /// wait is the device's). A row not held is [`mls::MlsRead::Waits`].
+    ///
+    /// Waits on: persist `Engine::mls_welcome_starts` (62.0.5). The default answers `Unavailable` (a wait).
+    async fn mls_welcome_starts(
+        &self,
+        room: &str,
+        group: mls::MlsGroupSel,
+        welcome: &mls::WelcomeRow,
+        trees: mls::MlsTrees<'_>,
+    ) -> Result<mls::MlsRead<bool>, PortError> {
+        let _ = (room, group, welcome, trees);
+        Err(PortError::Unavailable(
+            "mls_welcome_starts not provided".to_owned(),
+        ))
+    }
+
     /// Whether the Commit `commit` of `room` stands. A row not held is
     /// [`mls::MlsRead::Waits`], never "no".
     ///

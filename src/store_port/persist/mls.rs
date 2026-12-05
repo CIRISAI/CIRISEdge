@@ -109,6 +109,11 @@ impl PersistStore {
     ) -> Result<MlsDraft, PortError> {
         req.check_welcome_key()
             .map_err(|t| PortError::Unavailable(t.to_owned()))?;
+        if req.cites_commit.is_some() {
+            // The join row's cite: persist's producer takes it from 62.0.5
+            // (the roll's pin); 62.0.4 has no field for it.
+            return Err(unavailable("a KeyPackage's cite needs persist 62.0.5"));
+        }
         let vd = voice_digest(&req.voice);
         let facts = KeyPackageFacts {
             room: room_of(&req.room),
@@ -482,6 +487,35 @@ impl PersistStore {
             });
         }
         Ok(MlsPage { items, next: None })
+    }
+
+    /// Interim, until persist 62.0.5 (Kernel 0.6.22 `welcome_starts`): only
+    /// the first half of the Joiner arm (CC pre16 5.1). A Welcome gives a start
+    /// where the reader signed no Commit of the group; any other reader gets
+    /// "no start" (the Asked and Acknowledged arms, and the second half of
+    /// Joiner, need the join row's cite, which 62.0.4 does not carry). No `me`
+    /// stated is no reader: the read waits. Replaced by persist's reading at
+    /// the roll's persist pin (62.0.5).
+    pub(super) async fn mls_welcome_starts_impl(
+        &self,
+        room: &str,
+        group: MlsGroupSel,
+        welcome: &WelcomeRow,
+        trees: MlsTrees<'_>,
+    ) -> Result<MlsRead<bool>, PortError> {
+        let MlsTrees::Stated(crate::store_port::mls::MlsState { me: Some(me), .. }) = trees else {
+            return Err(unavailable("a start is read for a stated reader"));
+        };
+        if welcome.joiner != *me {
+            return Ok(MlsRead::Answer(false));
+        }
+        let page = self.mls_commits_after_impl(room, group, None).await?;
+        if !page.items.iter().any(|c| c.row == welcome.commit) {
+            return Ok(MlsRead::Waits(welcome.commit));
+        }
+        Ok(MlsRead::Answer(
+            !page.items.iter().any(|c| c.committer == *me),
+        ))
     }
 }
 

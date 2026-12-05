@@ -120,6 +120,12 @@ pub struct KeyPackageDraft {
     /// A public room's X-Wing Welcome key ([`WELCOME_KEY_LEN`] bytes), none in
     /// a private room.
     pub kem_xwing_pubkey: Option<Vec<u8>>,
+    /// The Commit this device joined from a Welcome, on the first KeyPackage
+    /// it places after that join (its join row, CC v1.0-rc23-pre16 5.1):
+    /// named under `refs.also.cites`, exactly one. `None` on every other
+    /// package. A store holds a package whose cited row it does not hold as
+    /// a wait.
+    pub cites_commit: Option<RowId>,
     /// When it is asserted, in milliseconds.
     pub asserted_at_ms: u64,
 }
