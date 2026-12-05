@@ -279,6 +279,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_code_dial_too_many` | `src/mesh/wire/anchor.rs` |
 | `mesh_code_dial_waiting_hints` | `src/mesh/wire/anchor.rs` |
 | `mesh_code_dial_waiting_route` | `src/mesh/wire/anchor.rs` |
+| `mesh_dial_duplicate_held` | `src/mesh/dialer.rs` |
 | `mesh_dial_duplicate_link` | `src/mesh/dialer.rs` |
 | `mesh_dial_evicted` | `src/mesh/dialer.rs` |
 | `mesh_dial_full` | `src/mesh/dialer.rs` |
@@ -427,6 +428,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_node_idle_timeout_too_short` | `src/mesh/node.rs` |
 | `mesh_node_link_closed_suspended` | `src/mesh/pressure.rs` |
 | `mesh_node_link_dropped` | `src/mesh/node.rs` |
+| `mesh_node_link_row_in` | `src/mesh/node.rs` |
 | `mesh_node_links_dropped` | `src/mesh/node.rs` |
 | `mesh_node_no_link` | `src/mesh/node.rs` |
 | `mesh_node_onion_hop_key` | `src/mesh/node.rs` |
@@ -485,6 +487,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_pairing_no_code` | `src/mesh/node.rs` |
 | `mesh_pairing_no_listener` | `src/mesh/node.rs` |
 | `mesh_pairing_request_gone` | `src/mesh/node.rs` |
+| `mesh_pairing_signer_not_claimed` | `src/mesh/node.rs` |
 | `mesh_pairing_unknown_link` | `src/mesh/wire/pairing.rs` |
 | `mesh_path_events_dropped` | `src/mesh/path_events.rs` |
 | `mesh_peer_apply_admitted` | `src/mesh/node.rs` |
@@ -556,6 +559,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_request_duplicate_id` | `src/mesh/request.rs` |
 | `mesh_request_key_pending` | `src/mesh/request.rs` |
 | `mesh_request_not_a_request` | `src/mesh/request.rs` |
+| `mesh_request_orphan_replaced` | `src/mesh/request.rs` |
 | `mesh_request_orphaned` | `src/mesh/request.rs` |
 | `mesh_request_pending_full` | `src/mesh/request.rs` |
 | `mesh_request_person_rows_key_pending` | `src/mesh/request.rs` |
@@ -758,4 +762,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-749 tokens.
+753 tokens.

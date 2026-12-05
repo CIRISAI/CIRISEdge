@@ -197,6 +197,15 @@ pub const TOKEN_PAIRING_NO_LISTENER: &str = "mesh_pairing_no_listener";
 /// handshake named no peer), so there is nothing to match.
 pub const TOKEN_PAIRING_NO_CODE: &str = "mesh_pairing_no_code";
 
+/// Refusal token: a join, or any request on a link that shows a pairing code,
+/// was signed by a key other than the one the link's handshake named (the key
+/// the code is computed from). It is refused, the link's code is withdrawn,
+/// and nothing the code held or had decided is released.
+pub const TOKEN_PAIRING_SIGNER_NOT_CLAIMED: &str = "mesh_pairing_signer_not_claimed";
+/// A replication row arrived on a link, counted under the link: which link
+/// carried rows is the question it answers.
+pub const TOKEN_LINK_ROW_IN: &str = "mesh_node_link_row_in";
+
 /// The one request kind the pairing hold applies to: the device-join request
 /// (opaque kind 2, CC 3.2). Every other kind goes to its handler as before.
 pub const JOIN_REQUEST_KIND: u32 = 2;
@@ -671,6 +680,9 @@ struct Inner {
     /// Closed links and the live link to the same peer that carries on for
     /// each ([`fold`]): a handle the host holds is still understood.
     superseded: fold::Superseded,
+    /// Closed links whose code moved holding a join request, and that
+    /// request: a host decision on such a link binds that request ([`fold`]).
+    moves: fold::Moves,
 }
 
 #[allow(clippy::struct_excessive_bools)] // the node's independent switches
@@ -1143,6 +1155,7 @@ impl Mesh {
                 accord_tx: HashMap::new(),
                 asked: HashMap::new(),
                 superseded: fold::Superseded::default(),
+                moves: fold::Moves::default(),
             }),
             handles: Mutex::new(Vec::new()),
         });
@@ -1520,12 +1533,20 @@ async fn dial_loop(
                     }
                     if let Some(l) = attributed {
                         // The verdict for the link just attributed: kept unless
-                        // the policy ordered this very link closed.
+                        // the policy ordered this very link closed, and not
+                        // yet when the policy holds it (rule 1: the survivor
+                        // is ours and the far end may not have finished it;
+                        // a `Release` answers it later).
+                        let held = acts.iter().any(|a| {
+                            matches!(a, DialAction::HoldDuplicate { link, .. } if *link == l)
+                        });
                         let keep = !acts.iter().any(|a| {
                             matches!(a, DialAction::CloseLink { link, .. } if *link == l)
                         });
-                        if let Some(tx) = sh.lock().verdicts.remove(&l) {
-                            let _ = tx.send(keep);
+                        if !held {
+                            if let Some(tx) = sh.lock().verdicts.remove(&l) {
+                                let _ = tx.send(keep);
+                            }
                         }
                     }
                     acts
@@ -1659,7 +1680,13 @@ async fn dial_loop(
                         }
                     });
                 }
-                DialAction::WakeAt { .. } => {}
+                DialAction::WakeAt { .. } | DialAction::HoldDuplicate { .. } => {}
+                // A held link is now its peer's only link: its session starts.
+                DialAction::Release { link } => {
+                    if let Some(tx) = sh.lock().verdicts.remove(&link) {
+                        let _ = tx.send(true);
+                    }
+                }
                 DialAction::Count { token } => sh.rec.count(token, Scope::Node),
             }
         }
@@ -3773,6 +3800,9 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         if let (LinkState::Attributed { peer }, None) = (&s, &*attributed) {
             *attributed = Some(peer.clone());
             sh.rec.attributed(link, peer);
+            // HOOKUP fold: a request of ours whose link closed with no other
+            // to carry it is proven again here, whichever end dialled.
+            fold::link_up(sh, link, peer, destination);
             // HOOKUP direct: the wire hears the link is attributed.
             if let Some(d) = &sh.direct {
                 d.attributed(link, peer.clone(), initiator, destination);
@@ -3941,12 +3971,16 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         let mut g = sh.lock();
         g.links.remove(&link);
         g.accord_tx.remove(&link);
+        // A verdict still waiting (a link the policy held) is answered: gone.
+        if let Some(tx) = g.verdicts.remove(&link) {
+            let _ = tx.send(false);
+        }
         g.door.on_link_closed(link)
     };
     sh.bump_links();
     // HOOKUP fold: the state this link carried for its peer carries on on the
     // live link to the same peer (a fold closed this one, or it dropped).
-    fold::link_closed(&sh, link, attributed.as_ref(), &door_left).await;
+    fold::link_closed(&sh, link, attributed.as_ref(), &door_left);
     if let Some(peer) = &attributed {
         let _ = sh.mail_cmd.try_send(MailInput::Link(LinkOut::Down {
             peer: peer.clone(),
@@ -4216,6 +4250,9 @@ fn bulk_link_gone(sh: &Arc<Shared>, peer: &PeerRef) {
 
 fn route_inbound(sh: &Arc<Shared>, link: LinkHandle, repl: &mpsc::Sender<Frame>, inb: Inbound) {
     let Inbound { peer, frame } = inb;
+    if matches!(frame, Frame::Row { .. }) {
+        sh.rec.count(TOKEN_LINK_ROW_IN, Scope::Link(link));
+    }
     match &frame {
         Frame::Request { .. } => handle_request(sh, link, peer, &frame),
         Frame::Response { .. } => {
@@ -4609,6 +4646,82 @@ fn send_on(sh: &Arc<Shared>, link: LinkHandle, frame: Frame) {
     }
 }
 
+/// The "same key" seam of the pairing check. `verified` is the key id the
+/// host's verifier returned for a request's proof: by the host contract,
+/// Verify's identity reference of the signing key. `claimed` is the key the
+/// link's handshake named, an identity reference too. They are the same key
+/// when both parse with Verify's `identity_ref_thumbprint` and name the same
+/// 32-byte thumbprint; a verified id that does not parse is never the claimed
+/// key.
+fn signer_is_claimed(verified: &str, claimed: &PeerRef) -> bool {
+    use ciris_verify_core::edition2::identity_ref_thumbprint;
+    matches!(
+        (identity_ref_thumbprint(verified), identity_ref_thumbprint(&claimed.0)),
+        (Some(v), Some(c)) if v == c
+    )
+}
+
+/// Whether the request `request_id` on `link`, verified as signed by
+/// `sender`, is refused because it is a join (or `link` shows a pairing code)
+/// and `sender` is not the key the link's handshake named. On a refusal the
+/// code is withdrawn and the request, and anything the code held, is answered
+/// `mesh_pairing_signer_not_claimed`. A link whose handshake named no key
+/// shows no code; a join on it is refused `mesh_pairing_no_code` after this.
+fn pairing_signer_refused(
+    sh: &Arc<Shared>,
+    link: LinkHandle,
+    kind: u32,
+    sender: &str,
+    request_id: [u8; 16],
+) -> bool {
+    let shows = sh
+        .pairing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .code(link)
+        .is_some();
+    if kind != JOIN_REQUEST_KIND && !shows {
+        return false;
+    }
+    let Some(claimed) = sh.lock().links.get(&link).and_then(|i| i.claimed.clone()) else {
+        return false;
+    };
+    if signer_is_claimed(sender, &claimed) {
+        return false;
+    }
+    let (gone, held) = sh
+        .pairing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .withdraw(link);
+    sh.rec
+        .refused(TOKEN_PAIRING_SIGNER_NOT_CLAIMED, sh.scope_of(link));
+    answer_refused(sh, link, request_id, TOKEN_PAIRING_SIGNER_NOT_CLAIMED);
+    if let Some(id) = held {
+        sh.lock().held_requests.remove(&id);
+        answer_refused(sh, link, id, TOKEN_PAIRING_SIGNER_NOT_CLAIMED);
+    }
+    pairing_act(sh, gone, None);
+    true
+}
+
+/// HOOKUP pairing: requests held for a key whose link closed under them,
+/// replaced by that key's new request (on `link`), are withdrawn: each code
+/// goes, and nothing can release them later.
+fn withdraw_replaced(sh: &Arc<Shared>, link: LinkHandle, replaced: Vec<[u8; 16]>) {
+    for id in replaced {
+        sh.lock().held_requests.remove(&id);
+        let ev = sh
+            .pairing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .withdraw_replaced(&id);
+        pairing_act(sh, ev, None);
+        sh.rec
+            .count(super::request::TOKEN_ORPHAN_REPLACED, sh.scope_of(link));
+    }
+}
+
 fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, frame: &Frame) {
     let now = sh.clock.now_ms();
     let attributed = peer.is_some();
@@ -4622,7 +4735,7 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
                 .count("mesh_node_request_no_transcript", sh.scope_of(link));
             return;
         };
-        g.door.on_request(
+        let d = g.door.on_request(
             link,
             frame,
             &transcript,
@@ -4630,8 +4743,11 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
             verdict,
             now,
             &*sh.verifier,
-        )
+        );
+        (d, g.door.take_replaced())
     };
+    let (decision, replaced) = decision;
+    withdraw_replaced(sh, link, replaced);
     match decision {
         RequestDecision::Refused { token, respond } => {
             // The first request from a key the door has not admitted yet waits
@@ -4660,6 +4776,12 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
             key_record,
             payload,
         } => {
+            // HOOKUP pairing: the code is computed from the key the link's
+            // handshake named; a join, and anything on a link that shows a
+            // code, must be signed by that key.
+            if pairing_signer_refused(sh, link, kind, &sender_key_id, request_id) {
+                return;
+            }
             let req = IncomingRequest {
                 link,
                 peer,
@@ -5279,21 +5401,25 @@ impl MeshHandle {
         let Some(transcript) = *transcript.borrow() else {
             return Err(MeshError::NoLink);
         };
-        let frame = {
+        // Signed under no lock: a hardware signer may take its time, and the
+        // node does not wait on it.
+        let frame = super::request::PendingRequests::signed_again(
+            id,
+            kind,
+            recipient_kid,
+            Arc::clone(&sh.own_key_record),
+            payload.clone(),
+            &transcript,
+            |pre| sh.signer.sign(pre),
+        )
+        .map_err(MeshError::Request)?;
+        let peer_now = sh.lock().links.get(&sent_on).and_then(|i| match &i.state {
+            LinkState::Attributed { peer } => Some(peer.clone()),
+            _ => None,
+        });
+        {
             let mut g = sh.lock();
-            let f = g
-                .pending
-                .start(
-                    id,
-                    kind,
-                    recipient_kid,
-                    Arc::clone(&sh.own_key_record),
-                    payload.clone(),
-                    &transcript,
-                    now,
-                    |pre| sh.signer.sign(pre),
-                )
-                .map_err(MeshError::Request)?;
+            g.pending.remember(id, now).map_err(MeshError::Request)?;
             g.waiters.insert(id, tx);
             // HOOKUP fold: remembered with its link, so a fold of that link
             // before the answer proves it again on the survivor.
@@ -5302,32 +5428,31 @@ impl MeshHandle {
                 fold::Asked {
                     link: sent_on,
                     target,
+                    peer: peer_now,
                     kind,
                     recipient_kid: *recipient_kid,
                     payload,
                 },
             );
-            f
-        };
+        }
         let sent = tokio::time::timeout_at(deadline, out.send(frame)).await;
-        let result = if matches!(sent, Ok(Ok(()))) {
-            match tokio::time::timeout_at(deadline, rx).await {
-                Ok(Ok(o)) => Ok((o.status, o.payload)),
-                Ok(Err(_)) => Err(MeshError::Shutdown),
-                Err(_) => Err(MeshError::Timeout),
-            }
-        } else if sent.is_err() {
+        // Sent, or the link closed as we sent: either way the request is
+        // outstanding and carried on by `fold` (on the survivor at the close,
+        // or on the next link to the target that comes up), so the answer is
+        // waited for until the deadline.
+        if matches!(sent, Ok(Err(_))) {
+            // The link was gone before the frame left: carried on now, in
+            // case its close was seen before this request was remembered.
+            fold::carry_on(sh, sent_on, id);
+        }
+        let result = if sent.is_err() {
             Err(MeshError::Timeout)
-        } else if sh.lock().asked.get(&id).is_some_and(|a| a.link != sent_on) {
-            // The link closed as we sent, and the request already went out
-            // again on its survivor: wait for that answer.
+        } else {
             match tokio::time::timeout_at(deadline, rx).await {
                 Ok(Ok(o)) => Ok((o.status, o.payload)),
                 Ok(Err(_)) => Err(MeshError::Shutdown),
                 Err(_) => Err(MeshError::Timeout),
             }
-        } else {
-            Err(MeshError::SendFailed)
         };
         {
             let mut g = sh.lock();
@@ -5462,6 +5587,37 @@ impl MeshHandle {
                 .any(|i| matches!(&i.state, LinkState::Attributed { peer: p } if p == peer))
     }
 
+    /// The links attributed to `peer` now, each with the rows that have
+    /// arrived on it so far. A test reading that needs no link-layer count:
+    /// take one as a mark, and rows crossed on a link since the mark when
+    /// its number grew. Read at both ends, it says which link each end
+    /// attributed and that rows crossed it both ways.
+    #[cfg(any(test, feature = "mesh-harness"))]
+    #[must_use]
+    pub fn attributed_links(&self, peer: &PeerRef) -> Vec<(LinkHandle, u64)> {
+        let mut links: Vec<LinkHandle> = self
+            .sh
+            .lock()
+            .links
+            .iter()
+            .filter(|(_, i)| matches!(&i.state, LinkState::Attributed { peer: p } if p == peer))
+            .map(|(l, _)| *l)
+            .collect();
+        links.sort_unstable_by_key(|l| l.0);
+        let snap = self.sh.rec.snapshot();
+        links
+            .into_iter()
+            .map(|l| {
+                let rows = snap
+                    .iter()
+                    .filter(|((t, sc), _)| *t == TOKEN_LINK_ROW_IN && *sc == Scope::Link(l))
+                    .map(|(_, n)| *n)
+                    .sum();
+                (l, rows)
+            })
+            .collect()
+    }
+
     /// Every counter from every layer, by token and scope. The table is
     /// bounded (see [`super::metrics`]).
     #[must_use]
@@ -5580,10 +5736,18 @@ impl MeshHandle {
             .pairing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        book.code(link).or_else(|| {
-            let moved = self.sh.lock().superseded.chain(link);
-            moved.into_iter().find_map(|l| book.code(l))
-        })
+        if let Some(c) = book.code(link) {
+            return Some(c);
+        }
+        drop(book);
+        // A closed link's code is shown only for the request it was shown
+        // for, wherever that moved (`fold::decide`'s rule).
+        let at = fold::shown_for(&self.sh, link)?;
+        self.sh
+            .pairing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .code(at)
     }
 
     /// The owner matched the two screens: release the held join request.
@@ -5592,8 +5756,9 @@ impl MeshHandle {
     /// [`PairingError`] when the link has no code.
     ///
     /// A link whose code moved to the asker's live link
-    /// ([`PairingEvent::Moved`]) is understood: the code is confirmed where
-    /// it is now.
+    /// ([`PairingEvent::Moved`]) is understood: the join request that code
+    /// was shown for is confirmed where it is now, and never a later request
+    /// from the same key ([`PairingError::UnknownLink`]).
     pub async fn confirm_pairing(&self, link: LinkHandle) -> Result<(), PairingError> {
         let now = self.sh.clock.now_ms();
         let ev = fold::decide(&self.sh, link, |book, l| book.confirm(now, l))?;

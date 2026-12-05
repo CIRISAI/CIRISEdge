@@ -13,6 +13,19 @@
 //!    the same end dialled both (a second dial raced the first), the link with
 //!    the lower `link_id` is kept; bring-up derives that id identically at
 //!    both ends, so both agree. Equal ids keep the one attributed first.
+//!    **Only the end that knows both ends finished the survivor closes.** The
+//!    dialled end of a link attributes it on the dialler's confirmation, which
+//!    the dialler sends after it attributed: a survivor this node was dialled
+//!    on is finished at both ends, and the loser is closed at once. A survivor
+//!    this node dialled is attributed here before the far end has the
+//!    confirmation; if it never arrives the far end's handshake times out and
+//!    the survivor dies. So this end closes nothing
+//!    ([`DialAction::HoldDuplicate`], [`DUPLICATE_HELD`]): the far end, which
+//!    attributes the survivor only after this end did, closes the loser, or
+//!    the survivor dies and the loser carries on. The link attributed last
+//!    waits for its verdict until one link to the peer is left
+//!    ([`DialAction::Release`]); the other keeps whatever it runs. A fold
+//!    never leaves the pair with no link.
 //! 2. **No self-dials, no double dials.** A destination with a link or a dial
 //!    in flight is not dialled. At most `max_dials_in_flight` run at once.
 //!    Preferred destinations go first, then wanted ones, then announced ones,
@@ -95,6 +108,9 @@ use super::link::{LinkHandle, PathKind};
 
 /// Two links to one peer: the loser is closed.
 pub const DUPLICATE_LINK: &str = "mesh_dial_duplicate_link";
+/// Two links to one peer, and the survivor is one this node dialled: the far
+/// end may not have finished it yet, so nothing is closed here (rule 1).
+pub const DUPLICATE_HELD: &str = "mesh_dial_duplicate_held";
 /// A link closed to make room for a wanted one.
 pub const EVICTED: &str = "mesh_dial_evicted";
 /// An unwanted link closed because the node is full.
@@ -332,6 +348,22 @@ pub enum DialAction {
         /// Why, as a telemetry token.
         token: &'static str,
     },
+    /// Rule 1, held: `link` (just attributed) and another link reach the same
+    /// peer, and `kept` (the survivor) was dialled by this node. Nothing is
+    /// closed here; `link` waits for its verdict until it is the peer's only
+    /// link ([`DialAction::Release`]) or closes.
+    HoldDuplicate {
+        /// The link just attributed: its verdict waits.
+        link: LinkHandle,
+        /// The ruled survivor.
+        kept: LinkHandle,
+    },
+    /// A link held by [`DialAction::HoldDuplicate`] is now its peer's only
+    /// link: it is kept.
+    Release {
+        /// The link.
+        link: LinkHandle,
+    },
     /// Announce this node's destination.
     AnnounceNow,
     /// Call again with a `Tick` at this time.
@@ -422,6 +454,9 @@ pub struct Dialer {
     cfg: DialerConfig,
     peers: HashMap<[u8; 16], Peer>,
     links: HashMap<LinkHandle, Link>,
+    /// Links held by rule 1 (a duplicate whose survivor this node dialled),
+    /// waiting for their verdict, with their peer. Bounded by `links`.
+    held_dups: HashMap<LinkHandle, [u8; 16]>,
     rng: u64,
     seq: u64,
     now: u64,
@@ -463,6 +498,7 @@ impl Dialer {
             cfg,
             peers,
             links: HashMap::new(),
+            held_dups: HashMap::new(),
             rng,
             seq,
             now: 0,
@@ -608,6 +644,7 @@ impl Dialer {
                 self.shed(announce, strangers, &mut out);
             }
         }
+        self.release_held(&mut out);
         self.pump(&mut out);
         if let Some(at) = self.earliest_timer() {
             out.push(DialAction::WakeAt { now_ms: at });
@@ -895,7 +932,30 @@ impl Dialer {
         }
     }
 
+    /// A held link that is now its peer's only link is kept (rule 1).
+    fn release_held(&mut self, out: &mut Vec<DialAction>) {
+        if self.held_dups.is_empty() {
+            return;
+        }
+        let alone: Vec<LinkHandle> = self
+            .held_dups
+            .iter()
+            .filter(|(h, dest)| {
+                self.links
+                    .iter()
+                    .filter(|(_, l)| l.dest == **dest)
+                    .all(|(o, _)| o == *h)
+            })
+            .map(|(h, _)| *h)
+            .collect();
+        for link in alone {
+            self.held_dups.remove(&link);
+            out.push(DialAction::Release { link });
+        }
+    }
+
     fn remove_link(&mut self, h: LinkHandle) {
+        self.held_dups.remove(&h);
         if let Some(l) = self.links.remove(&h) {
             if let Some(p) = self.peers.get_mut(&l.dest) {
                 p.linked = p.linked.saturating_sub(1);
@@ -918,6 +978,60 @@ impl Dialer {
         } else {
             d_new < d_old
         }
+    }
+
+    /// Rule 1, held: when the survivor among `existing` and `new` is a link
+    /// this node dialled, the far end may not have finished it, so nothing is
+    /// closed (none of `existing` is returned for the fold) and `link` waits.
+    fn hold_unfinished(
+        &mut self,
+        link: LinkHandle,
+        new: &Link,
+        existing: Vec<LinkHandle>,
+        out: &mut Vec<DialAction>,
+    ) -> Vec<LinkHandle> {
+        if existing.is_empty() {
+            return existing;
+        }
+        let (kept, dialled_here) = self.survivor(link, new, &existing);
+        if !dialled_here {
+            return existing;
+        }
+        self.held_dups.insert(link, new.dest);
+        out.push(DialAction::Count {
+            token: DUPLICATE_HELD,
+        });
+        out.push(DialAction::HoldDuplicate { link, kept });
+        Vec::new()
+    }
+
+    /// Rule 1's survivor among `existing` and `new` (handle `link`, not yet in
+    /// the table), and whether this node dialled it.
+    fn survivor(
+        &self,
+        link: LinkHandle,
+        new: &Link,
+        existing: &[LinkHandle],
+    ) -> (LinkHandle, bool) {
+        let (mut kept, mut best) = (link, new);
+        for h in existing {
+            let Some(old) = self.links.get(h) else {
+                continue;
+            };
+            // `best` is the newer of the two when it is the new link, or was
+            // attributed later.
+            let best_newer = kept == link || best.attributed_seq > old.attributed_seq;
+            let old_wins = if best_newer {
+                !self.new_link_wins(old, best)
+            } else {
+                self.new_link_wins(best, old)
+            };
+            if old_wins {
+                kept = *h;
+                best = old;
+            }
+        }
+        (kept, best.initiator)
     }
 
     fn attributed(
@@ -949,6 +1063,7 @@ impl Dialer {
             .filter(|(_, l)| l.dest == dest)
             .map(|(h, _)| *h)
             .collect();
+        let existing = self.hold_unfinished(link, &new, existing, out);
         for h in existing {
             let Some(old) = self.links.get(&h) else {
                 continue;

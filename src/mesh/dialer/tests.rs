@@ -26,6 +26,16 @@ fn closes(a: &[DialAction]) -> Vec<(LinkHandle, &'static str)> {
         .collect()
 }
 
+/// The links rule 1 held (survivor dialled here), with the survivor named.
+fn held(a: &[DialAction]) -> Vec<(LinkHandle, LinkHandle)> {
+    a.iter()
+        .filter_map(|x| match x {
+            DialAction::HoldDuplicate { link, kept } => Some((*link, *kept)),
+            _ => None,
+        })
+        .collect()
+}
+
 fn wake(a: &[DialAction]) -> Option<u64> {
     a.iter().find_map(|x| match x {
         DialAction::WakeAt { now_ms } => Some(*now_ms),
@@ -88,7 +98,10 @@ fn fail(dest: u8, now_ms: u64) -> DialEvent {
 }
 
 /// Catches two ends that keep different links when both dial at once. The two
-/// dialers are fed mirrored events, in both arrival orders.
+/// dialers are fed mirrored events, in both arrival orders. Node 1 has the
+/// lower hash, so X (dialled by 1) is kept at both ends. Node 2, dialled on X,
+/// closes Y; node 1 dialled X, so it names X the survivor and holds (rule 1):
+/// it is left with X when node 2's close of Y reaches it.
 #[test]
 fn both_ends_keep_the_same_link_when_both_dialled() {
     for order in [[0usize, 1], [1, 0]] {
@@ -98,18 +111,69 @@ fn both_ends_keep_the_same_link_when_both_dialled() {
         // At A: X is handle 10 (initiator), Y is handle 11. At B: X is 20, Y is 21.
         let a_evs = [attr(2, 10, true, 5), attr(2, 11, false, 5)];
         let b_evs = [attr(1, 20, false, 5), attr(1, 21, true, 5)];
-        let mut closed_a = Vec::new();
-        let mut closed_b = Vec::new();
+        let (mut out_a, mut closed_b) = (Vec::new(), Vec::new());
         for i in order {
-            closed_a.extend(closes(&a.on(a_evs[i])));
+            out_a.extend(a.on(a_evs[i]));
             closed_b.extend(closes(&b.on(b_evs[i])));
         }
-        // Node 1 has the lower hash, so X (dialled by 1) is kept.
-        assert_eq!(closed_a, vec![(LinkHandle(11), DUPLICATE_LINK)]);
+        assert!(closes(&out_a).is_empty(), "{order:?}");
+        assert_eq!(
+            held(&out_a).iter().map(|h| h.1).collect::<Vec<_>>(),
+            vec![LinkHandle(10)],
+            "{order:?}: node 1 names X the survivor"
+        );
         assert_eq!(closed_b, vec![(LinkHandle(21), DUPLICATE_LINK)]);
+        a.on(closed(11, 6));
         assert_eq!(a.links(), vec![(LinkHandle(10), d(2))]);
         assert_eq!(b.links(), vec![(LinkHandle(20), d(1))]);
     }
+}
+
+/// Catches a fold that leaves a pair with no link (run 10 of the persist
+/// adapter's loaded runs). Node 1 has the lower hash, so X (dialled by node 1)
+/// is the ruled survivor. Node 1 attributes X at its `Keyed` step, before its
+/// confirmation has reached node 2; node 2 attributes X only when that
+/// confirmation arrives. If node 1 closes Y the moment X is attributed and the
+/// confirmation never arrives (node 2's handshake on X times out), both links
+/// are gone. So node 1, which cannot know node 2 finished X, closes nothing:
+/// node 2, which attributes X only after node 1 did, closes Y; or X dies at
+/// node 2's deadline and node 1 still holds Y. Both arrival orders at node 1.
+#[test]
+fn a_fold_onto_a_link_the_far_end_has_not_finished_never_leaves_the_pair_without_one() {
+    for x_first in [false, true] {
+        let mut a = Dialer::new(d(1), cfg());
+        let (x, y) = (attr(2, 10, true, 5), attr(2, 11, false, 5));
+        let mut out = Vec::new();
+        for ev in if x_first { [x, y] } else { [y, x] } {
+            out.extend(a.on(ev));
+        }
+        assert!(
+            closes(&out).is_empty(),
+            "x_first={x_first}: node 1 closed a link before node 2 finished X: {:?}",
+            closes(&out)
+        );
+        // Node 2's handshake on X times out: X closes at node 1.
+        let out = a.on(closed(10, 15_005));
+        assert!(closes(&out).is_empty(), "x_first={x_first}");
+        assert_eq!(
+            a.links(),
+            vec![(LinkHandle(11), d(2))],
+            "x_first={x_first}: the pair keeps Y"
+        );
+        // And had the confirmation arrived, node 2 closes Y (its fold, X
+        // proven there): node 1 is left with X, the same link as node 2.
+        let mut a = Dialer::new(d(1), cfg());
+        a.on(attr(2, 10, true, 5));
+        a.on(attr(2, 11, false, 5));
+        a.on(closed(11, 6));
+        assert_eq!(a.links(), vec![(LinkHandle(10), d(2))]);
+    }
+    // Node 2's view: X is the link it was dialled on, attributed after node 1
+    // had: it closes Y (its own dial) at once, as before.
+    let mut b = Dialer::new(d(2), cfg());
+    b.on(attr(1, 21, true, 5));
+    let out = b.on(attr(1, 20, false, 6));
+    assert_eq!(closes(&out), vec![(LinkHandle(21), DUPLICATE_LINK)]);
 }
 
 /// Catches a dialler that dials itself, a peer it holds a link to, or a peer
@@ -397,10 +461,26 @@ fn two_links_dialled_by_the_same_end_keep_the_lower_link_id_at_both_ends() {
             attr_id(1, 20, low, false, 5),
             attr_id(1, 21, high, false, 5),
         ];
+        let (mut out_a, mut closed_b) = (Vec::new(), Vec::new());
         for i in order {
-            a.on(a_evs[i]);
-            b.on(b_evs[i]);
+            out_a.extend(a.on(a_evs[i]));
+            closed_b.extend(closes(&b.on(b_evs[i])));
         }
+        // Node 2, dialled on both, closes the higher id; node 1 dialled both,
+        // names the lower id the survivor and holds (rule 1) until node 2's
+        // close of the other reaches it.
+        assert!(closes(&out_a).is_empty(), "{order:?}");
+        assert_eq!(
+            held(&out_a).iter().map(|h| h.1).collect::<Vec<_>>(),
+            vec![LinkHandle(10)],
+            "{order:?}"
+        );
+        assert_eq!(
+            closed_b,
+            vec![(LinkHandle(21), DUPLICATE_LINK)],
+            "{order:?}"
+        );
+        a.on(closed(11, 6));
         assert_eq!(a.links(), vec![(LinkHandle(10), d(2))], "{order:?}");
         assert_eq!(b.links(), vec![(LinkHandle(20), d(1))], "{order:?}");
     }
@@ -758,7 +838,11 @@ fn a_direct_path_does_not_override_the_ruled_tie_breaks() {
     a.on(attr(2, 10, true, 5));
     a.on(path(10, PathKind::Forwarded { hops: 2 }, 6));
     let out = a.on(attr(2, 11, false, 7));
-    assert_eq!(closes(&out), vec![(LinkHandle(11), DUPLICATE_LINK)]);
+    // Node 1 dialled X: it names X the survivor and holds (rule 1); node 2's
+    // close of Y leaves it X.
+    assert!(closes(&out).is_empty());
+    assert_eq!(held(&out), vec![(LinkHandle(11), LinkHandle(10))]);
+    a.on(closed(11, 8));
     assert_eq!(a.links(), vec![(LinkHandle(10), d(2))]);
     // And at node 2, which holds the direct one as its own dial: still X.
     let mut b = Dialer::new(d(2), cfg());
@@ -777,7 +861,14 @@ fn a_direct_path_does_not_override_the_ruled_tie_breaks() {
     c.on(attr_id(2, 30, high, true, 5));
     c.on(path(30, PathKind::Direct, 6));
     let out = c.on(attr_id(2, 31, low, true, 7));
-    assert_eq!(closes(&out), vec![(LinkHandle(30), DUPLICATE_LINK)]);
+    assert!(closes(&out).is_empty(), "node 1 dialled both: it holds");
+    assert_eq!(held(&out), vec![(LinkHandle(31), LinkHandle(31))]);
+    // At node 2, dialled on both, the lower id is kept and the direct one goes.
+    let mut e = Dialer::new(d(2), cfg());
+    e.on(attr_id(1, 40, high, false, 5));
+    e.on(path(40, PathKind::Direct, 6));
+    let out = e.on(attr_id(1, 41, low, false, 7));
+    assert_eq!(closes(&out), vec![(LinkHandle(40), DUPLICATE_LINK)]);
 }
 
 /// Rule 8, D16: only where the ruled rules leave a tie does a direct link win;
@@ -789,17 +880,38 @@ fn a_direct_link_wins_only_a_tie_the_ruled_rules_leave() {
     x.on(attr_id(2, 10, id, true, 5));
     x.on(path(10, PathKind::Direct, 6));
     let out = x.on(attr_id(2, 11, id, true, 7));
+    // This end dialled both: it names the survivor and holds (rule 1).
+    assert!(closes(&out).is_empty());
     assert_eq!(
-        closes(&out),
-        vec![(LinkHandle(11), DUPLICATE_LINK)],
+        held(&out),
+        vec![(LinkHandle(11), LinkHandle(10))],
         "direct stays"
     );
     let mut y = Dialer::new(d(1), cfg());
     y.on(attr_id(2, 10, id, true, 5));
     let out = y.on(attr_id(2, 11, id, true, 7));
+    assert!(closes(&out).is_empty());
+    assert_eq!(
+        held(&out),
+        vec![(LinkHandle(11), LinkHandle(10))],
+        "first stays"
+    );
+    // The dialled end, which closes: the same two survivors.
+    let mut z = Dialer::new(d(2), cfg());
+    z.on(attr_id(1, 20, id, false, 5));
+    z.on(path(20, PathKind::Direct, 6));
+    let out = z.on(attr_id(1, 21, id, false, 7));
     assert_eq!(
         closes(&out),
-        vec![(LinkHandle(11), DUPLICATE_LINK)],
+        vec![(LinkHandle(21), DUPLICATE_LINK)],
+        "direct stays"
+    );
+    let mut w = Dialer::new(d(2), cfg());
+    w.on(attr_id(1, 20, id, false, 5));
+    let out = w.on(attr_id(1, 21, id, false, 7));
+    assert_eq!(
+        closes(&out),
+        vec![(LinkHandle(21), DUPLICATE_LINK)],
         "first stays"
     );
 }

@@ -12,9 +12,12 @@
 //! [`ProofVerifier`] is passed in).
 //!
 //! The order of checks on receipt is fixed, cheap ones first so a flood never
-//! reaches the expensive one: the per-link rate, the node-wide ceiling on
-//! pending requests, a repeated request id, the host's gate, the signature, the
-//! per-sender-key rate, and last the one-pending-per-key rule. The key rate is charged on the key id the verifier
+//! reaches the expensive one: the per-link rate; for a repeated request id the
+//! host's gate and then the repeat rule (the same kind, payload and key record,
+//! else a duplicate); for a new id the node-wide ceiling on pending requests
+//! and the host's gate; then the signature, the per-sender-key rate, and last
+//! the one-pending-per-key rule (an orphaned request of the same key, left on
+//! no live link, is replaced rather than refusing it). The key rate is charged on the key id the verifier
 //! returned, never on bytes the sender merely claims: a key record is public,
 //! so a rate charged before the signature would let anyone spend a victim's
 //! budget with forged requests.
@@ -23,6 +26,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use super::frame::{EncodeError, Frame, Status};
@@ -54,12 +58,21 @@ pub const TOKEN_BAD_PROOF: &str = "mesh_request_bad_proof";
 pub const TOKEN_REPROVEN: &str = "mesh_request_reproven";
 /// Count: an answered request was proven again by its own sender (the first
 /// answer went out on a link that closed under it): the same answer is sent
-/// again, on the link the repeat came on. Not a refusal.
+/// again, on the link the repeat came on. Not a refusal. The answer is
+/// remembered for `pending_ttl_ms` from the request's arrival, and among the
+/// last `max_pending` answers of the request's own lane (its kind's lane, or
+/// the shared budget): within both bounds a re-proof is answered again and
+/// never run twice; past either, it is a new request.
 pub const TOKEN_ANSWER_AGAIN: &str = "mesh_request_answer_again";
 /// Count: a link closed under a pending request that was proven on no other
 /// live link. The request is kept until its ttl for its sender to prove it
-/// again on another link.
+/// again on another link; a new request from the same verified key replaces
+/// it ([`TOKEN_ORPHAN_REPLACED`]).
 pub const TOKEN_ORPHANED: &str = "mesh_request_orphaned";
+/// Count: a new request from a verified key replaced that key's orphaned
+/// request (pending on no live link), which no longer holds the key's one
+/// pending slot. Not a refusal.
+pub const TOKEN_ORPHAN_REPLACED: &str = "mesh_request_orphan_replaced";
 
 /// Most links one pending request is remembered on.
 const MAX_LINKS_PER_REQUEST: usize = 4;
@@ -216,17 +229,29 @@ struct PendingEntry {
     key_record: Arc<[u8]>,
     /// The lane's kind, or `None` for the shared budget.
     lane: Option<u32>,
+    /// Its kind and the hash of its payload: a repeat naming another is not
+    /// the same request, refused before any signature work.
+    kind: u32,
+    body: [u8; 32],
 }
 
 /// An answer remembered for its request's ttl, so a request its sender proves
 /// again after the first answer was lost with its link is answered the same,
-/// never run twice.
+/// never run twice (within the bounds [`TOKEN_ANSWER_AGAIN`] states).
 #[derive(Debug, Clone)]
 struct AnsweredEntry {
     at_ms: u64,
     sender_key_id: String,
     key_record: Arc<[u8]>,
+    lane: Option<u32>,
+    kind: u32,
+    body: [u8; 32],
     frame: Frame,
+}
+
+/// The hash a repeat's payload is compared by.
+fn body_hash(payload: &[u8]) -> [u8; 32] {
+    Sha256::digest(payload).into()
 }
 
 /// The rate charges of one budget: per key and per link.
@@ -245,6 +270,9 @@ pub struct RequestDoor {
     lanes: HashMap<u32, (LaneBudget, Book)>,
     pending: HashMap<[u8; 16], PendingEntry>,
     answered: HashMap<[u8; 16], AnsweredEntry>,
+    /// Orphans a new request from the same key replaced, for the host to
+    /// release ([`Self::take_replaced`]).
+    replaced: Vec<[u8; 16]>,
 }
 
 /// Charge one request to `key` in `window`. Returns false when the key is
@@ -324,6 +352,7 @@ impl RequestDoor {
             lanes,
             pending: HashMap::new(),
             answered: HashMap::new(),
+            replaced: Vec::new(),
         }
     }
 
@@ -333,14 +362,17 @@ impl RequestDoor {
     /// is whether the link is attributed to a known peer: on an unattributed
     /// link a refusal of any kind answers NOTHING (its token is still
     /// returned, so it is counted). `gate` is the host's verdict, asked after
-    /// the link-rate, ceiling and repeated-id checks and before the signature.
+    /// the link-rate check (and, for a new id, the ceiling) and before any
+    /// signature: a peer or link the host refuses can neither ask nor prove a
+    /// request again.
     ///
-    /// Before the signature only the per-link rate, the repeated-id check and
-    /// the pending ceiling apply, and a refusal there may answer `Busy` and
-    /// nothing else. A repeated id is a duplicate, refused with no signature
-    /// work, unless it comes with the same key record as the request it
-    /// repeats: then its proof is checked over THIS link's transcript, and when
-    /// it verifies to the same key it is that request proven again on this link
+    /// Before the signature only the per-link rate, the host's gate, the
+    /// repeated-id check and the pending ceiling apply, and a refusal there
+    /// may answer `Busy` (or the gate's name) and nothing else. A repeated id
+    /// is a duplicate, refused with no signature work, unless it comes with
+    /// the same key record, kind and payload as the request it repeats: then
+    /// its proof is checked over THIS link's transcript, and when it verifies
+    /// to the same key it is that request proven again on this link
     /// ([`RequestDecision::Reproven`] while it is pending,
     /// [`RequestDecision::AnswerAgain`] once answered). That is how a request
     /// survives the link it came on being folded into another: the asker
@@ -409,8 +441,30 @@ impl RequestDoor {
         }
         let link_count = book.links.get(&link).map_or(0, |e| e.1);
         self.expire(now_ms);
-        if let Some(d) = self.repeat(link, frame, transcript, verifier) {
-            return d;
+        // The host's verdict, as one refusal or none.
+        let gated = || match gate {
+            GateVerdict::Allow => None,
+            // This link's allowance divided by the multiplier, at least one:
+            // the request just charged already counts in its total.
+            GateVerdict::Slow(mult) => (link_count > (per_link / u32::from(mult.max(1))).max(1))
+                .then(|| RequestDecision::Refused {
+                    token: tk_rate_link,
+                    respond: busy(attributed, *request_id),
+                }),
+            GateVerdict::Refuse(token) => Some(RequestDecision::Refused {
+                token,
+                respond: gate_refusal(attributed, *request_id, token),
+            }),
+        };
+        // A repeated id: the gate first, so a refused peer or link proves
+        // nothing again and is answered nothing again.
+        if self.pending.contains_key(request_id) || self.answered.contains_key(request_id) {
+            if let Some(refused) = gated() {
+                return refused;
+            }
+            if let Some(d) = self.repeat(link, frame, transcript, verifier) {
+                return d;
+            }
         }
         if self.pending.values().filter(|e| e.lane == lane).count() >= max_pending {
             return RequestDecision::Refused {
@@ -418,25 +472,8 @@ impl RequestDoor {
                 respond: busy(attributed, *request_id),
             };
         }
-        match gate {
-            GateVerdict::Allow => {}
-            GateVerdict::Slow(mult) => {
-                // This link's allowance divided by the multiplier, at least
-                // one: the request just charged already counts in its total.
-                let allowance = (per_link / u32::from(mult.max(1))).max(1);
-                if link_count > allowance {
-                    return RequestDecision::Refused {
-                        token: tk_rate_link,
-                        respond: busy(attributed, *request_id),
-                    };
-                }
-            }
-            GateVerdict::Refuse(token) => {
-                return RequestDecision::Refused {
-                    token,
-                    respond: gate_refusal(attributed, *request_id, token),
-                };
-            }
+        if let Some(refused) = gated() {
+            return refused;
         }
         let preimage = join_proof_preimage(
             request_id,
@@ -465,17 +502,25 @@ impl RequestDoor {
             };
         }
         // One pending request per verified sender key in a lane: a second is
-        // refused and does not replace the first. (The pending table is
+        // refused and does not replace the first, unless the first is an
+        // orphan (every link it was proven on closed): an orphan never locks
+        // its own key out, the new request replaces it. (The pending table is
         // bounded, so this scan is too.)
-        if self
+        let same_key: Vec<([u8; 16], bool)> = self
             .pending
-            .values()
-            .any(|e| e.lane == lane && e.sender_key_id == sender_key_id)
-        {
+            .iter()
+            .filter(|(_, e)| e.lane == lane && e.sender_key_id == sender_key_id)
+            .map(|(id, e)| (*id, e.links.is_empty()))
+            .collect();
+        if same_key.iter().any(|(_, orphan)| !orphan) {
             return RequestDecision::Refused {
                 token: tk_key_pending,
                 respond: busy(attributed, *request_id),
             };
+        }
+        for (id, _) in &same_key {
+            self.pending.remove(id);
+            self.replaced.push(*id);
         }
         self.pending.insert(
             *request_id,
@@ -485,6 +530,8 @@ impl RequestDoor {
                 sender_key_id: sender_key_id.clone(),
                 key_record: Arc::clone(key_record),
                 lane,
+                kind: *kind,
+                body: body_hash(payload),
             },
         );
         RequestDecision::Deliver {
@@ -515,15 +562,32 @@ impl RequestDoor {
         else {
             return None;
         };
-        let (record, sender) = self
+        let (record, sender, first_kind, first_body) = self
             .pending
             .get(request_id)
-            .map(|e| (Arc::clone(&e.key_record), e.sender_key_id.clone()))
+            .map(|e| {
+                (
+                    Arc::clone(&e.key_record),
+                    e.sender_key_id.clone(),
+                    e.kind,
+                    e.body,
+                )
+            })
             .or_else(|| {
-                self.answered
-                    .get(request_id)
-                    .map(|a| (Arc::clone(&a.key_record), a.sender_key_id.clone()))
+                self.answered.get(request_id).map(|a| {
+                    (
+                        Arc::clone(&a.key_record),
+                        a.sender_key_id.clone(),
+                        a.kind,
+                        a.body,
+                    )
+                })
             })?;
+        // Not the same request: another kind or payload under its id. A
+        // duplicate, before any signature work.
+        if first_kind != *kind || first_body != body_hash(payload) {
+            return Some(silent(TOKEN_DUPLICATE_ID));
+        }
         Some(self.reprove(
             link,
             request_id,
@@ -608,9 +672,11 @@ impl RequestDoor {
 
     /// The host's answer for a pending request, with every live link it was
     /// proven on (oldest first; empty when every one closed). The answer is
-    /// remembered for the request's ttl: a repeat of the request by its own
-    /// sender is answered again from it ([`RequestDecision::AnswerAgain`]),
-    /// never delivered twice. `None` when the request expired or is unknown.
+    /// remembered: a repeat of the request by its own sender is answered
+    /// again from it ([`RequestDecision::AnswerAgain`]), never delivered
+    /// twice, within the bounds [`TOKEN_ANSWER_AGAIN`] states (the request's
+    /// ttl, and its lane's `max_pending` newest answers). `None` when the
+    /// request expired or is unknown.
     ///
     /// # Errors
     /// An answer that breaks a frame limit; the request stays pending.
@@ -635,11 +701,24 @@ impl RequestDoor {
         };
         frame.encode()?;
         self.pending.remove(request_id);
-        // Bounded like the pending table: the oldest answer goes first.
-        if self.answered.len() >= self.cfg.max_pending.max(1) {
+        // Bounded like its lane's pending table, per lane, so one lane's
+        // answers never evict another's: the lane's oldest answer goes first.
+        let cap = entry
+            .lane
+            .and_then(|k| self.lanes.get(&k))
+            .map_or(self.cfg.max_pending, |(b, _)| b.max_pending)
+            .max(1);
+        if self
+            .answered
+            .values()
+            .filter(|a| a.lane == entry.lane)
+            .count()
+            >= cap
+        {
             let oldest = self
                 .answered
                 .iter()
+                .filter(|(_, a)| a.lane == entry.lane)
                 .min_by_key(|(id, a)| (a.at_ms, **id))
                 .map(|(id, _)| *id);
             if let Some(id) = oldest {
@@ -652,6 +731,9 @@ impl RequestDoor {
                 at_ms: entry.at_ms,
                 sender_key_id: entry.sender_key_id.clone(),
                 key_record: Arc::clone(&entry.key_record),
+                lane: entry.lane,
+                kind: entry.kind,
+                body: entry.body,
                 frame: frame.clone(),
             },
         );
@@ -693,6 +775,13 @@ impl RequestDoor {
         self.answered
             .retain(|_, a| now_ms.saturating_sub(a.at_ms) <= ttl);
         before.saturating_sub(self.pending.len())
+    }
+
+    /// The orphaned requests replaced by a new request from the same key
+    /// since the last call ([`TOKEN_ORPHAN_REPLACED`]): their answers will
+    /// never be sent, and whatever the host holds for them is released.
+    pub fn take_replaced(&mut self) -> Vec<[u8; 16]> {
+        std::mem::take(&mut self.replaced)
     }
 
     /// How many requests are pending.
@@ -770,31 +859,42 @@ impl PendingRequests {
         now_ms: u64,
         sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, &'static str>,
     ) -> Result<Frame, StartError> {
+        self.has_room(&request_id, now_ms)?;
+        let frame = Self::signed_again(
+            request_id,
+            kind,
+            recipient_kid,
+            key_record,
+            payload,
+            transcript,
+            sign,
+        )?;
+        self.table.insert(request_id, now_ms);
+        Ok(frame)
+    }
+
+    /// Remember a request signed outside the table ([`Self::signed_again`],
+    /// so the signer runs under no lock): the checks [`Self::start`] makes,
+    /// then the request is outstanding from `now_ms`.
+    ///
+    /// # Errors
+    /// [`StartError::DuplicateId`] or [`StartError::Full`]; nothing is
+    /// remembered.
+    pub fn remember(&mut self, request_id: [u8; 16], now_ms: u64) -> Result<(), StartError> {
+        self.has_room(&request_id, now_ms)?;
+        self.table.insert(request_id, now_ms);
+        Ok(())
+    }
+
+    fn has_room(&mut self, request_id: &[u8; 16], now_ms: u64) -> Result<(), StartError> {
         self.expire(now_ms);
-        if self.table.contains_key(&request_id) {
+        if self.table.contains_key(request_id) {
             return Err(StartError::DuplicateId);
         }
         if self.table.len() >= self.max {
             return Err(StartError::Full);
         }
-        let preimage = join_proof_preimage(
-            &request_id,
-            kind,
-            recipient_kid,
-            &join_body(&key_record, &payload),
-            transcript,
-        );
-        let proof = sign(&preimage).map_err(StartError::Sign)?;
-        let frame = Frame::Request {
-            request_id,
-            kind,
-            key_record,
-            payload,
-            proof,
-        };
-        frame.encode()?;
-        self.table.insert(request_id, now_ms);
-        Ok(frame)
+        Ok(())
     }
 
     /// Sign an outstanding request again for another link: the link it went
@@ -818,12 +918,45 @@ impl PendingRequests {
         now_ms: u64,
         sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, &'static str>,
     ) -> Result<Option<Frame>, StartError> {
-        let Some(started) = self.table.get(&request_id).copied() else {
-            return Ok(None);
-        };
-        if now_ms.saturating_sub(started) > self.timeout_ms {
+        if !self.is_outstanding(&request_id, now_ms) {
             return Ok(None);
         }
+        Self::signed_again(
+            request_id,
+            kind,
+            recipient_kid,
+            key_record,
+            payload,
+            transcript,
+            sign,
+        )
+        .map(Some)
+    }
+
+    /// Whether `request_id` still waits for its answer (sent, not answered,
+    /// not timed out).
+    #[must_use]
+    pub fn is_outstanding(&self, request_id: &[u8; 16], now_ms: u64) -> bool {
+        self.table
+            .get(request_id)
+            .is_some_and(|started| now_ms.saturating_sub(*started) <= self.timeout_ms)
+    }
+
+    /// The request `request_id` signed over `transcript`: what
+    /// [`Self::reissue`] sends, made with no table at hand, so a caller can
+    /// sign without holding whatever guards the table.
+    ///
+    /// # Errors
+    /// The signer refused, or a frame limit.
+    pub fn signed_again(
+        request_id: [u8; 16],
+        kind: u32,
+        recipient_kid: &[u8; 32],
+        key_record: Arc<[u8]>,
+        payload: Vec<u8>,
+        transcript: &[u8; 32],
+        sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, &'static str>,
+    ) -> Result<Frame, StartError> {
         let preimage = join_proof_preimage(
             &request_id,
             kind,
@@ -840,7 +973,7 @@ impl PendingRequests {
             proof,
         };
         frame.encode()?;
-        Ok(Some(frame))
+        Ok(frame)
     }
 
     /// Forget an outstanding request (its waiter gave up).
@@ -1370,6 +1503,160 @@ mod tests {
                 &v
             )),
             "delivered"
+        );
+    }
+
+    /// F1. Catches a re-proof that slips past the host's gate: a peer or link
+    /// the server has refused may not prove a request again (no signature
+    /// work, no `Reproven`, no answer sent again), and a slowed link's repeat
+    /// is held to the slowed allowance like a new request.
+    #[test]
+    fn a_refused_peer_cannot_prove_a_request_again_or_be_answered_again() {
+        let v = Fake::new();
+        let refuse = GateVerdict::Refuse("host_gate_closed");
+        let mut d = door(big());
+        assert_eq!(token(&d.go(L1, &req(1, 9, b"good"), 0, &v)), "delivered");
+        let calls = v.calls.get();
+        assert_eq!(
+            token(&on(&mut d, L2, &req(1, 9, b"good"), true, refuse, 1, &v)),
+            "host_gate_closed"
+        );
+        assert_eq!(v.calls.get(), calls, "no signature work for a refused peer");
+        // Still pending on L1 only: the refused link was not added.
+        let (links, _) = d
+            .answer_on_links(&[1; 16], Status::Ok, vec![7], 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(links, vec![L1]);
+        // Answered: a refused link is not answered again either.
+        assert_eq!(
+            token(&on(&mut d, L2, &req(1, 9, b"good"), true, refuse, 3, &v)),
+            "host_gate_closed"
+        );
+        assert_eq!(v.calls.get(), calls);
+        // A slowed link past its slowed allowance is refused before the verify.
+        let mut d = door(RequestDoorConfig {
+            per_link_per_window: 4,
+            ..big()
+        });
+        assert_eq!(token(&d.go(L1, &req(2, 9, b"good"), 0, &v)), "delivered");
+        let calls = v.calls.get();
+        on(
+            &mut d,
+            L2,
+            &req(9, 1, b"forged"),
+            true,
+            GateVerdict::Allow,
+            0,
+            &v,
+        );
+        let slow = GateVerdict::Slow(4);
+        assert_eq!(
+            token(&on(&mut d, L2, &req(2, 9, b"good"), true, slow, 0, &v)),
+            TOKEN_RATE_LINK
+        );
+        assert_eq!(v.calls.get(), calls + 1, "only the forged one was verified");
+    }
+
+    /// F4. Catches a re-proof that is not the same request: its kind or its
+    /// payload differs from the one first delivered. A duplicate, refused
+    /// before any signature work, pending or answered.
+    #[test]
+    fn a_re_proof_with_another_kind_or_payload_is_a_duplicate_before_the_verify() {
+        let v = Fake::new();
+        let mut d = door(big());
+        assert_eq!(token(&d.go(L1, &req(1, 9, b"good"), 0, &v)), "delivered");
+        let calls = v.calls.get();
+        let other_payload = Frame::Request {
+            request_id: [1; 16],
+            kind: 7,
+            key_record: Arc::from(&[9u8][..]),
+            payload: vec![9, 9, 9],
+            proof: b"good".to_vec(),
+        };
+        let other_kind = Frame::Request {
+            request_id: [1; 16],
+            kind: 8,
+            key_record: Arc::from(&[9u8][..]),
+            payload: vec![1, 2, 3],
+            proof: b"good".to_vec(),
+        };
+        for f in [&other_payload, &other_kind] {
+            assert_eq!(token(&d.go(L2, f, 1, &v)), TOKEN_DUPLICATE_ID);
+        }
+        assert_eq!(v.calls.get(), calls, "no signature work");
+        d.answer(&[1; 16], Status::Ok, vec![], 2).unwrap();
+        for f in [&other_payload, &other_kind] {
+            assert_eq!(token(&d.go(L2, f, 3, &v)), TOKEN_DUPLICATE_ID);
+        }
+        assert_eq!(v.calls.get(), calls, "no signature work once answered");
+        // The same request is still proven again.
+        assert_eq!(
+            token(&d.go(L2, &req(1, 9, b"good"), 4, &v)),
+            TOKEN_ANSWER_AGAIN
+        );
+    }
+
+    /// F2, at the door. Catches an orphan that locks its own key out: a
+    /// request whose every link closed still holds the one-pending-per-key
+    /// slot, so the same key's new request on its new link is refused
+    /// `KEY_PENDING` until the orphan's ttl. A new request from the orphan's
+    /// own verified key replaces it; a live pending request still refuses.
+    #[test]
+    fn an_orphaned_request_does_not_lock_out_its_own_key() {
+        let v = Fake::new();
+        let mut d = door(big());
+        assert_eq!(token(&d.go(L1, &req(1, 9, b"good"), 0, &v)), "delivered");
+        assert_eq!(d.on_link_closed(L1), vec![([1; 16], None)]);
+        assert_eq!(token(&d.go(L2, &req(2, 9, b"good"), 1, &v)), "delivered");
+        assert_eq!(d.pending(), 1, "the orphan was replaced");
+        assert_eq!(d.answer(&[1; 16], Status::Ok, vec![], 2), Ok(None));
+        // The new one is live on L2: a third from the key still waits.
+        assert_eq!(
+            token(&d.go(L2, &req(3, 9, b"good"), 3, &v)),
+            TOKEN_KEY_PENDING
+        );
+        // Another key's orphan is not this key's to replace.
+        assert_eq!(token(&d.go(L1, &req(4, 8, b"good"), 4, &v)), "delivered");
+        d.on_link_closed(L1);
+        assert_eq!(
+            token(&d.go(L2, &req(5, 9, b"good"), 5, &v)),
+            TOKEN_KEY_PENDING
+        );
+        assert_eq!(d.pending(), 2);
+    }
+
+    /// F3. Catches one lane's answers evicting another's: the door remembers
+    /// up to its lane's own ceiling of answers, so a burst of person lookups
+    /// never makes a join's re-proof run the join a second time.
+    #[test]
+    fn a_burst_of_lane_answers_never_evicts_another_lanes_answer() {
+        use crate::mesh::person_rows::PERSON_ROWS_KIND;
+        let v = Fake::new();
+        let mut d = door(RequestDoorConfig {
+            max_pending: 2,
+            ..RequestDoorConfig::default()
+        });
+        assert_eq!(token(&d.go(L1, &req(1, 9, b"good"), 0, &v)), "delivered");
+        let (_, first) = d.answer(&[1; 16], Status::Ok, vec![7], 0).unwrap().unwrap();
+        for i in 0..20u8 {
+            let id = 100 + i;
+            let f = Frame::Request {
+                request_id: [id; 16],
+                kind: PERSON_ROWS_KIND,
+                key_record: Arc::from(&[id][..]),
+                payload: vec![1, 2, 3],
+                proof: b"good".to_vec(),
+            };
+            assert_eq!(
+                token(&d.go(LinkHandle(u64::from(id)), &f, 0, &v)),
+                "delivered"
+            );
+            d.answer(&[id; 16], Status::Ok, vec![], 0).unwrap();
+        }
+        assert_eq!(
+            d.go(L2, &req(1, 9, b"good"), 1, &v),
+            RequestDecision::AnswerAgain { respond: first }
         );
     }
 

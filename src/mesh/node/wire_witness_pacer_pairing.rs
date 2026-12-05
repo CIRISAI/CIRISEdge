@@ -394,3 +394,61 @@ async fn node_a_claimed_link_is_paced_under_its_claim_and_an_unclaimed_one_is_no
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
+
+/// Would catch a first-contact join whose code names a key that never signed
+/// it. B (the owner) never learns S, so S's link confirms as possession only
+/// and the code at B is computed from the key S's handshake CLAIMS; S's join
+/// is validly signed by another key ("mallory"). It is refused
+/// `mesh_pairing_signer_not_claimed`: never held, never run, and no code for
+/// it reaches the owner as one to confirm.
+#[tokio::test]
+async fn node_a_first_contact_join_signed_by_another_key_than_the_claim_is_refused() {
+    let net = MemNet::new(68);
+    let (b, s) = (paired(&net, "b", 0xb2), paired(&net, "s", 0x5e));
+    learn(&s, &b);
+    let mb = Mesh::start(config(&b, b.layer.clone(), vec![]))
+        .await
+        .unwrap();
+    let mut cs = config(&s, s.layer.clone(), vec![]);
+    let mallory: &[u8] = b"key-record:mallory";
+    cs.signer = Arc::new(FakeSigner(mallory.to_vec()));
+    cs.own_key_record = Arc::from(mallory);
+    let ms = Mesh::start(cs).await.unwrap();
+    let rec = Arc::new(Recorder(StdMutex::new(vec![])));
+    mb.on_request(JOIN_KIND, rec.clone());
+    let mut eb = mb.pairing_events().unwrap();
+    let _es = ms.pairing_events().unwrap();
+    let res = ms
+        .request(
+            b.dest,
+            &b.kid,
+            JOIN_KIND,
+            b"join-me".to_vec(),
+            Duration::from_secs(10),
+        )
+        .await;
+    let r = mb.refusal_totals();
+    let st = match res {
+        Ok((st, _)) => st,
+        Err(e) => panic!("the join was not refused: {e:?}; owner refusals {r:?}"),
+    };
+    assert_eq!(
+        st,
+        Status::Refused("mesh_pairing_signer_not_claimed".to_owned()),
+        "owner refusals {r:?}"
+    );
+    assert_eq!(r.get("mesh_pairing_signer_not_claimed"), Some(&1), "{r:?}");
+    assert!(!mb.knows_peer(&s.me), "the link stayed first contact");
+    assert!(rec.0.lock().unwrap().is_empty(), "never run");
+    while let Ok(ev) = eb.try_recv() {
+        if let PairingEvent::Show(c) = &ev {
+            assert_eq!(mb.pairing_code(c.link), None, "a code shown is withdrawn");
+        }
+        assert!(
+            !matches!(ev, PairingEvent::Decided { .. }),
+            "nothing about it was decided: {ev:?}"
+        );
+    }
+    mb.shutdown(Duration::from_secs(2)).await;
+    ms.shutdown(Duration::from_secs(2)).await;
+}
