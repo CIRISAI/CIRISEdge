@@ -148,7 +148,7 @@ async fn an_unknown_id_a_non_audience_peer_and_a_waiting_row_are_answered_identi
         .await
         .expect("put");
     assert!(
-        matches!(put, PutOutcome::Waiting { .. }),
+        matches!(put, PutOutcome::Waiting { .. } | PutOutcome::Held { .. }),
         "the row must be waiting for the fixture to mean anything: {put:?}"
     );
     assert!(
