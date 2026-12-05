@@ -1870,6 +1870,17 @@ impl StorePort for PersistStore {
         self.mls_commit_head_impl(room, group, trees).await
     }
 
+    async fn mls_welcome_starts(
+        &self,
+        room: &str,
+        group: crate::store_port::mls::MlsGroupSel,
+        welcome: &crate::store_port::mls::WelcomeRow,
+        trees: crate::store_port::mls::MlsTrees<'_>,
+    ) -> Result<crate::store_port::mls::MlsRead<bool>, PortError> {
+        self.mls_welcome_starts_impl(room, group, welcome, trees)
+            .await
+    }
+
     async fn mls_branch_standing(
         &self,
         room: &str,

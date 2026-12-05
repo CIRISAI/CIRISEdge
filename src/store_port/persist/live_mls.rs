@@ -100,6 +100,7 @@ impl Fx {
             message: message.to_vec(),
             voice: MlsVoice::Public,
             kem_xwing_pubkey: Some(vec![5; 1216]),
+            cites_commit: None,
             asserted_at_ms: now_ms(),
         }
     }
@@ -560,6 +561,7 @@ impl World {
                     message: msg.to_vec(),
                     voice: MlsVoice::Public,
                     kem_xwing_pubkey: Some(vec![5; 1216]),
+                    cites_commit: None,
                     asserted_at_ms: now_ms(),
                 },
             )

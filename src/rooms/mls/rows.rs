@@ -697,6 +697,7 @@ mod tests {
             message: vec![1],
             voice: MlsVoice::Public,
             kem_xwing_pubkey: key,
+            cites_commit: None,
             asserted_at_ms: 1,
         }
     }

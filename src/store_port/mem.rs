@@ -1577,6 +1577,18 @@ impl StorePort for MemStore {
             .await
     }
 
+    async fn mls_welcome_starts(
+        &self,
+        room: &str,
+        group: super::mls::MlsGroupSel,
+        welcome: &super::mls::WelcomeRow,
+        trees: super::mls::MlsTrees<'_>,
+    ) -> Result<super::mls::MlsRead<bool>, PortError> {
+        self.mls_backend()?
+            .mls_welcome_starts(room, group, welcome, trees)
+            .await
+    }
+
     async fn mls_branch_standing(
         &self,
         room: &str,

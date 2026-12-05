@@ -610,6 +610,10 @@ pub const MLS_COMMIT_FORK_TABLE_FULL: &str = "mls_commit_fork_table_full";
 /// A call key withheld: the current epoch's Commit does not stand (here), or
 /// the group is stranded.
 pub const MLS_CALL_KEY_REFUSED_NOT_STANDING: &str = "mls_call_key_refused_not_standing";
+/// A call key withheld: this device's sends on the group are held (its start
+/// forked, CC v1.0-rc23-pre16 5.1) until a Commit by another committer
+/// extends its line.
+pub const MLS_CALL_KEY_REFUSED_SENDS_HELD: &str = "mls_call_key_refused_sends_held";
 /// A call key withheld: a removal is pending at the epoch's head.
 pub const MLS_CALL_KEY_REFUSED_REMOVAL_PENDING: &str = "mls_call_key_refused_removal_pending";
 /// This node's leaf is not in the deciding line: it holds no standing state.
@@ -693,6 +697,13 @@ struct EpochLedger {
     /// This node's leaf is not in the deciding line: it asks for a Welcome and
     /// derives no key ([`RoomGroup::stranded`]).
     stranded: bool,
+    /// This device sends nothing on the group (CC v1.0-rc23-pre16 5.1, the
+    /// narrowed second start): set where its start forked (a second start in
+    /// the window, or a foreign line), with the cause's byte; cleared once it
+    /// applies a Commit by another committer that extends its line. A group
+    /// that replaces this one starts without it.
+    #[serde(default)]
+    sends_held: Option<u8>,
     creation: Option<GroupCreation>,
     /// CIRISEdge#697 (§4.3) — every Commit this node authored whose epoch is
     /// durable but which the host has not yet reported placed, keyed by the
@@ -1810,6 +1821,10 @@ impl RoomGroupInner {
     fn call_key_allowed(&self) -> bool {
         if self.ledger.stranded {
             self.door.count(MLS_CALL_KEY_REFUSED_NOT_STANDING);
+            return false;
+        }
+        if self.ledger.sends_held.is_some() {
+            self.door.count(MLS_CALL_KEY_REFUSED_SENDS_HELD);
             return false;
         }
         let Some(port) = &self.standing else {
@@ -2962,6 +2977,40 @@ impl RoomGroup {
     /// stranded one is.
     pub async fn call_key_allowed(&self) -> bool {
         self.inner.lock().await.call_key_allowed()
+    }
+
+    /// Whether this device's sends on the group are held, and why (the
+    /// cause's byte the runtime set).
+    pub async fn sends_held(&self) -> Option<u8> {
+        self.inner.lock().await.ledger.sends_held
+    }
+
+    /// Hold this device's sends on the group for `cause` (persisted with the
+    /// group). `true` where they were not held before.
+    ///
+    /// # Errors
+    /// The ledger write.
+    pub async fn hold_sends(&self, cause: u8) -> Result<bool, RoomGroupError> {
+        let mut inner = self.inner.lock().await;
+        if inner.ledger.sends_held.is_some() {
+            return Ok(false);
+        }
+        inner.ledger.sends_held = Some(cause);
+        inner.persist_ledger().await?;
+        Ok(true)
+    }
+
+    /// Release a hold set by [`Self::hold_sends`]. `true` where one was set.
+    ///
+    /// # Errors
+    /// The ledger write.
+    pub async fn release_sends(&self) -> Result<bool, RoomGroupError> {
+        let mut inner = self.inner.lock().await;
+        if inner.ledger.sends_held.take().is_none() {
+            return Ok(false);
+        }
+        inner.persist_ledger().await?;
+        Ok(true)
     }
 
     /// Add a member from a KeyPackage that member published, advance
