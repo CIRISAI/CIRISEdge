@@ -144,8 +144,17 @@ pub const TOKEN_ROW_ADMITTED: &str = "mesh_row_admitted";
 pub const TOKEN_ROW_WAITING: &str = "mesh_row_waiting";
 /// Count: the store kept a received row held. Not a refusal.
 pub const TOKEN_ROW_HELD: &str = "mesh_row_held";
-/// Count: the store refused a received row for good.
+/// Count: the store refused a received row. Not asked again until the store
+/// changes ([`MAX_REFUSED_REASKS`]).
 pub const TOKEN_ROW_REFUSED: &str = "mesh_row_refused";
+/// Count: a refused row asked for again after the store changed.
+pub const TOKEN_ROW_REFUSED_REASKED: &str = "mesh_row_refused_reasked";
+/// How many times in one session a refused statement is asked for again,
+/// each after a later store change. A refusal can depend on arrival order (a
+/// statement whose sibling row has not concluded yet at this store); asked
+/// again once that row lands, it is admitted. A statement the store will
+/// never take costs at most this many asks per session.
+pub const MAX_REFUSED_REASKS: u8 = 3;
 /// Count: a retryable refusal; the row will be wanted again.
 pub const TOKEN_ROW_RETRY: &str = "mesh_row_retry";
 /// Count: a statement reached `max_retries` attempts. It keeps being tried at
@@ -714,6 +723,15 @@ struct WantState {
     once: bool,
 }
 
+/// A statement refused this session.
+#[derive(Debug, Clone, Copy)]
+struct GivenUp {
+    /// Its feed class, to want it again at the same priority.
+    class: u8,
+    /// Final: never asked again (a deletion duty).
+    last: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Owed {
     class: u8,
@@ -923,7 +941,12 @@ pub struct PeerSession {
     backlog_set: BTreeSet<StatementId>,
     owed: BTreeMap<StatementId, Owed>,
     wanted: BTreeMap<StatementId, WantState>,
-    given_up: BTreeSet<StatementId>,
+    /// Statements refused this session: their class, and whether the refusal
+    /// is final (a deletion duty) or may be asked again after a store change.
+    given_up: BTreeMap<StatementId, GivenUp>,
+    /// How many times each refused statement was asked again this session.
+    /// Bounded with `given_up`.
+    reasked: BTreeMap<StatementId, u8>,
     // serve side
     batches: BTreeMap<u64, Batch>,
     next_batch: u64,
@@ -1009,7 +1032,8 @@ impl PeerSession {
             backlog_set: BTreeSet::new(),
             owed: BTreeMap::new(),
             wanted: BTreeMap::new(),
-            given_up: BTreeSet::new(),
+            given_up: BTreeMap::new(),
+            reasked: BTreeMap::new(),
             batches: BTreeMap::new(),
             next_batch: 0,
             get_q: BTreeMap::new(),
@@ -1463,6 +1487,7 @@ impl PeerSession {
         if !self.withheld.is_empty() || self.withheld_overflow {
             self.owe_reask(a);
         }
+        self.reask_refused(a);
         // What an owed statement waits for may have just arrived. Try it
         // again, but no sooner than `min_retry_ms` after the last try, so a
         // stream of changes cannot make a busy loop.
@@ -2127,7 +2152,7 @@ impl PeerSession {
             || self.owed.contains_key(id)
             || self.checking.contains_key(id)
             || self.owed_checking.contains_key(id)
-            || self.given_up.contains(id)
+            || self.given_up.contains_key(id)
     }
 
     fn on_have(&mut self, entries: &[frame::HaveEntry], a: &mut Vec<Action>) {
@@ -2352,9 +2377,33 @@ impl PeerSession {
         );
     }
 
-    fn remember_given_up(&mut self, id: StatementId) {
-        if self.given_up.len() < self.cfg.max_given_up {
-            self.given_up.insert(id);
+    fn remember_given_up(&mut self, id: StatementId, class: u8, last: bool) {
+        if self.given_up.len() < self.cfg.max_given_up || self.given_up.contains_key(&id) {
+            self.given_up.insert(id, GivenUp { class, last });
+        }
+    }
+
+    /// After a store change, ask again for the statements refused before it,
+    /// each at most [`MAX_REFUSED_REASKS`] times in the session. What the
+    /// refusal waited on (a sibling row concluding) may have just landed.
+    fn reask_refused(&mut self, a: &mut Vec<Action>) {
+        let due: Vec<(StatementId, u8)> = self
+            .given_up
+            .iter()
+            .filter(|(id, g)| {
+                !g.last && self.reasked.get(*id).copied().unwrap_or(0) < MAX_REFUSED_REASKS
+            })
+            .map(|(id, g)| (*id, g.class))
+            .collect();
+        for (id, class) in due {
+            if self.reasked.len() >= self.cfg.max_given_up && !self.reasked.contains_key(&id) {
+                // No room to count its asks: it stays refused.
+                continue;
+            }
+            self.given_up.remove(&id);
+            *self.reasked.entry(id).or_insert(0) += 1;
+            count(a, TOKEN_ROW_REFUSED_REASKED);
+            self.owe(id, class, 0, self.cfg.min_retry_ms, a);
         }
     }
 
@@ -2982,9 +3031,14 @@ impl PeerSession {
                     self.owe(id, class, attempts, delay, a);
                     count(a, TOKEN_ROW_RETRY);
                 } else {
-                    self.remember_given_up(id);
+                    let last = &*name.0 == crate::store_port::PURGE_TOMBSTONED;
+                    self.remember_given_up(id, class, last);
                     count(a, TOKEN_ROW_REFUSED);
-                    if &*name.0 == crate::store_port::PURGE_TOMBSTONED {
+                    tracing::debug!(
+                        refusal = %&*name.0,
+                        "a received row was refused; asked again after a store change"
+                    );
+                    if last {
                         count(a, TOKEN_ROW_PURGE_TOMBSTONED_FINAL);
                         a.push(Action::NoteFinal { statement_id: id });
                     }
@@ -3779,9 +3833,13 @@ mod tests {
         assert!(net.ids(B).contains(&x_id));
     }
 
-    /// Catches a retryable refusal that is given up on at once, and a final
-    /// refusal that is retried. Spec: the door's Refused is booked by name and
-    /// not retried (Replication.tla); a retryable one is wanted again.
+    /// Catches a retryable refusal that is given up on at once, and a refused
+    /// row asked for without bound. Spec: a retryable refusal is wanted again
+    /// until it lands; a refusal is booked by name and asked for again only
+    /// after a store change, at most [`MAX_REFUSED_REASKS`] times in a
+    /// session (a refusal can depend on arrival order). The rows admitted
+    /// here are such changes, so the refused row is asked for exactly
+    /// 1 + [`MAX_REFUSED_REASKS`] times and is still not held.
     #[test]
     fn a_retryable_refusal_is_retried_and_succeeds_and_a_final_one_is_not_retried() {
         let mut net = Net::new();
@@ -3800,9 +3858,11 @@ mod tests {
         assert!(net.ids(B).contains(&flaky));
         assert_eq!(net.count(B, TOKEN_ROW_RETRY), 2);
         assert!(!net.ids(B).contains(&bad));
-        assert_eq!(net.count(B, TOKEN_ROW_REFUSED), 1);
-        assert_eq!(net.wants_naming(B, bad), 1);
-        assert_eq!(net.rows_sent(A, bad), 1);
+        let asks = 1 + usize::from(MAX_REFUSED_REASKS);
+        assert_eq!(net.count(B, TOKEN_ROW_REFUSED), asks);
+        assert_eq!(net.count(B, TOKEN_ROW_REFUSED_REASKED), asks - 1);
+        assert_eq!(net.wants_naming(B, bad), asks);
+        assert_eq!(net.rows_sent(A, bad), asks);
     }
 
     /// Catches a session that applies a row it never asked for.
@@ -4223,8 +4283,10 @@ mod tests {
     }
 
     /// Catches a retryable refusal that is given up on after `max_retries`,
-    /// and a non-retryable one that is retried or that ends other ids.
-    /// Spec: only a final refusal from this node's own store ends an id.
+    /// and a non-retryable one that is asked for without bound or that ends
+    /// other ids. Spec: a retryable refusal is never given up; a refused id is
+    /// asked for again only after store changes, at most
+    /// [`MAX_REFUSED_REASKS`] times in the session.
     #[test]
     fn only_a_final_refusal_ends_an_id_and_a_retryable_one_never_gives_up() {
         let mut net = Net::new();
@@ -4248,8 +4310,13 @@ mod tests {
         assert!(net.ids(B).contains(&ok));
         assert!(!net.ids(B).contains(&bad));
         assert_eq!(net.count(B, TOKEN_ROW_SLOW), 1);
-        assert_eq!(net.count(B, TOKEN_ROW_REFUSED), 1);
-        assert_eq!(net.wants_naming(B, bad), 1, "a final refusal ends that id");
+        let asks = 1 + usize::from(MAX_REFUSED_REASKS);
+        assert_eq!(net.count(B, TOKEN_ROW_REFUSED), asks);
+        assert_eq!(
+            net.wants_naming(B, bad),
+            asks,
+            "a refused id is asked again only within its bound"
+        );
     }
 
     /// Catches a Miss that carries a reason, or a withheld id that looks
@@ -6860,6 +6927,126 @@ mod tests {
         });
         assert!(wants_in(&a).is_empty());
         assert_eq!(s.in_flight(), 0);
+    }
+
+    /// The peer offers `id`, the store does not hold it, the row comes, and
+    /// the store refuses it with `name`, not retryable.
+    fn refused_once(s: &mut PeerSession, id: StatementId, name: &str, t: u64) -> Vec<Action> {
+        let have = Frame::Have {
+            entries: vec![frame::HaveEntry {
+                id: to_wire(id),
+                class: 2,
+            }],
+        };
+        s.on(Event::Frame {
+            frame: &have,
+            now_ms: t,
+        });
+        s.on(Event::Held {
+            statement_id: id,
+            has: false,
+        });
+        s.on(Event::Tick { now_ms: t + 1 });
+        let sent = Frame::Row {
+            row_id: row_to_wire(RowId([8; 32])),
+            statement_id: to_wire(id),
+            statement: Arc::from(&b"bytes"[..]),
+        };
+        s.on(Event::Frame {
+            frame: &sent,
+            now_ms: t + 2,
+        });
+        s.on(Event::Applied {
+            statement_id: id,
+            outcome: PutOutcome::Refused {
+                name: RefusalName::new(name),
+                retryable: false,
+            },
+        })
+    }
+
+    /// The wants a session sends after a store change: up to the first, or
+    /// none within 2 s (past every retry backoff). The store answers each "do you
+    /// hold it?" with no, as for a refused statement.
+    fn wants_after_change(s: &mut PeerSession, mut t: u64) -> (Vec<StatementId>, u64) {
+        fn answer(s: &mut PeerSession, acts: Vec<Action>, wants: &mut Vec<StatementId>) {
+            wants.extend(wants_in(&acts));
+            for x in acts {
+                if let Action::Has { statement_id } = x {
+                    let more = s.on(Event::Held {
+                        statement_id,
+                        has: false,
+                    });
+                    answer(s, more, wants);
+                }
+            }
+        }
+        let mut wants = Vec::new();
+        let acts = s.on(Event::StoreChanged);
+        answer(s, acts, &mut wants);
+        // Up to the first want, well inside the want timeout (the row is then
+        // delivered by the caller); with none, past every retry backoff.
+        for _ in 0..20 {
+            if !wants.is_empty() {
+                break;
+            }
+            t += 100;
+            let acts = s.on(Event::Tick { now_ms: t });
+            answer(s, acts, &mut wants);
+        }
+        (wants, t)
+    }
+
+    /// Would catch a refusal that depends only on arrival order left as a
+    /// half-row for the life of the link (the store refuses a statement whose
+    /// sibling row has not concluded yet, and the peer is never asked again
+    /// while the link stays up). A refused statement is asked for again after
+    /// a later store change, at most three times in a session, and only after
+    /// a change: with no change it is not asked again. A deletion duty
+    /// (`purge_tombstoned`) is never asked again.
+    #[test]
+    fn a_refused_statement_is_asked_again_after_a_store_change_at_most_three_times() {
+        let mut s = session_up();
+        let id = StatementId([4; 32]);
+        let a = refused_once(&mut s, id, "author_not_concluded", 10);
+        assert_eq!(counted(&a, TOKEN_ROW_REFUSED), 1);
+        let mut t = 20;
+        let mut quiet = Vec::new();
+        for _ in 0..40 {
+            t += 100;
+            quiet.extend(wants_in(&s.on(Event::Tick { now_ms: t })));
+        }
+        assert!(quiet.is_empty(), "no change, no ask: {quiet:?}");
+        for round in 1..=3 {
+            let (w, t2) = wants_after_change(&mut s, t);
+            assert_eq!(w, vec![id], "asked again after change {round}");
+            t = t2;
+            let sent = Frame::Row {
+                row_id: row_to_wire(RowId([8; 32])),
+                statement_id: to_wire(id),
+                statement: Arc::from(&b"bytes"[..]),
+            };
+            s.on(Event::Frame {
+                frame: &sent,
+                now_ms: t,
+            });
+            let a = s.on(Event::Applied {
+                statement_id: id,
+                outcome: PutOutcome::Refused {
+                    name: RefusalName::new("author_not_concluded"),
+                    retryable: false,
+                },
+            });
+            assert_eq!(counted(&a, TOKEN_ROW_REFUSED), 1);
+        }
+        let (w, _) = wants_after_change(&mut s, t);
+        assert!(w.is_empty(), "three asks are the bound: {w:?}");
+        // A deletion duty is final at once.
+        let mut s = session_up();
+        let gone = StatementId([5; 32]);
+        refused_once(&mut s, gone, crate::store_port::PURGE_TOMBSTONED, 10);
+        let (w, _) = wants_after_change(&mut s, 20);
+        assert!(w.is_empty(), "a deletion duty is not asked again: {w:?}");
     }
 
     /// Would catch a deletion duty that is retried: a row refused as
