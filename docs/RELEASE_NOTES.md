@@ -44,6 +44,11 @@ shape. Run 47.0.1 on every node that takes part.
   refused by name and bounded.
 
 ## Fixed
+- **A refused row is asked for again after the store changes.** A refusal can depend only on
+  arrival order (a statement whose sibling row has not concluded yet at this store). A link
+  that stayed up never asked again, leaving the row half held for good. Now a refused
+  statement is wanted again after a later store change, at most three times a session
+  (`mesh_row_refused_reasked`); a deletion duty stays final.
 - **Two nodes link by a contact code alone.** A code's address hints were read and never
   connected, so two nodes with no interface in common (no shared bootstrap) had no path and
   the dial timed out. The dial now attaches an interface to each TCP or UDP address the code
