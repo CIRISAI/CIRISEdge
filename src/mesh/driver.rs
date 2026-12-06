@@ -46,6 +46,12 @@ use crate::store_port::{
 pub const TOKEN_STORE_UNAVAILABLE: &str = "mesh_driver_store_unavailable";
 /// Count: the store reported corruption and the task ended.
 pub const TOKEN_STORE_CORRUPT: &str = "mesh_driver_store_corrupt";
+/// Count: an audience read (may this peer be sent this row?) that the store
+/// answered as corrupt. It is an answer about the rows asked, not about the
+/// link: those rows wait and are asked again; the session goes on.
+pub const TOKEN_AUDIENCE_FAULT: &str = "mesh_driver_audience_fault";
+/// The wait a row's audience fault answers with.
+const AUDIENCE_FAULT: &str = "audience_read_fault";
 
 /// A Want the store did not serve this peer: unknown, outside the audience or
 /// still waiting, all counted alike and never told apart.
@@ -493,11 +499,67 @@ struct Ctx {
     shutdown: watch::Receiver<bool>,
     row_book: Option<Arc<RowBook>>,
     finals: Option<Arc<FinalBook>>,
+    /// The audience-fault reasons already logged by this session.
+    faults_logged: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl Ctx {
-    /// Run a store call, repeating it while the store is unavailable.
-    async fn retry<T, F, Fut>(&self, mut f: F) -> Result<T, Stop>
+    /// Run a store call, repeating it while the store is unavailable. A
+    /// corrupt answer ends the session, counted and logged with the store's
+    /// own words (they name the read, never an address).
+    async fn retry<T, F, Fut>(&self, f: F) -> Result<T, Stop>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, PortError>>,
+    {
+        match self.retry_answer(f).await? {
+            Ok(v) => Ok(v),
+            Err(why) => {
+                self.counters.add(TOKEN_STORE_CORRUPT);
+                tracing::warn!(
+                    peer = %self.peer.0,
+                    why = %why,
+                    "replication: the store answered corrupt; this link's session ends"
+                );
+                Err(Stop::Corrupt)
+            }
+        }
+    }
+
+    /// An audience read. A corrupt answer is about the rows asked, not about
+    /// the link: it is counted, logged once per reason, and handed back as
+    /// `None` for the caller to answer those rows with a wait.
+    async fn audience<T, F, Fut>(&self, f: F) -> Result<Option<T>, Stop>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, PortError>>,
+    {
+        match self.retry_answer(f).await? {
+            Ok(v) => Ok(Some(v)),
+            Err(why) => {
+                self.counters.add(TOKEN_AUDIENCE_FAULT);
+                let first = {
+                    let mut seen = self
+                        .faults_logged
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    seen.len() < MAX_FAULTS_LOGGED && seen.insert(why.clone())
+                };
+                if first {
+                    tracing::warn!(
+                        peer = %self.peer.0,
+                        why = %why,
+                        "replication: an audience read answered corrupt; its rows wait"
+                    );
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// The store call's answer, or the corrupt answer's words; repeated while
+    /// the store is unavailable.
+    async fn retry_answer<T, F, Fut>(&self, mut f: F) -> Result<Result<T, String>, Stop>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, PortError>>,
@@ -505,11 +567,8 @@ impl Ctx {
         let mut wait = self.retry_ms.max(1);
         loop {
             match f().await {
-                Ok(v) => return Ok(v),
-                Err(PortError::Corrupt(_)) => {
-                    self.counters.add(TOKEN_STORE_CORRUPT);
-                    return Err(Stop::Corrupt);
-                }
+                Ok(v) => return Ok(Ok(v)),
+                Err(PortError::Corrupt(why)) => return Ok(Err(why)),
                 Err(PortError::Unavailable(_)) => {
                     self.counters.add(TOKEN_STORE_UNAVAILABLE);
                     let mut sd = self.shutdown.clone();
@@ -529,6 +588,14 @@ impl Ctx {
             }
         }
     }
+}
+
+/// A session logs at most this many distinct audience-fault reasons.
+const MAX_FAULTS_LOGGED: usize = 16;
+
+/// The wait a row whose audience read faulted is answered with.
+fn audience_fault_wait() -> MayReceive {
+    MayReceive::Waiting(WaitKind::Other(Arc::from(AUDIENCE_FAULT)))
 }
 
 /// Frames waiting to be sent, one queue per serving class.
@@ -656,7 +723,26 @@ impl Driver {
             Action::AskMayReceiveMany { items } => {
                 // ONE store call for the whole page.
                 let ids: Vec<StatementId> = items.iter().map(|(i, _)| *i).collect();
-                let got = self.ctx.retry(|| s.may_receive_many(&peer, &ids)).await?;
+                let page = self
+                    .ctx
+                    .audience(|| s.may_receive_many(&peer, &ids))
+                    .await?;
+                let got = if let Some(got) = page {
+                    got
+                } else {
+                    // One row's fault fails the page's read: ask each alone,
+                    // so only the rows that fault wait.
+                    let mut each = Vec::with_capacity(ids.len());
+                    for id in &ids {
+                        each.push(
+                            self.ctx
+                                .audience(|| s.may_receive(&peer, id))
+                                .await?
+                                .unwrap_or_else(audience_fault_wait),
+                        );
+                    }
+                    each
+                };
                 // One answer per id. A store that answers short is read as
                 // "cannot say yet" for the rest: a wait, never a No.
                 let mut got = got.into_iter();
@@ -677,8 +763,9 @@ impl Driver {
             } => {
                 let answer = self
                     .ctx
-                    .retry(|| s.may_receive(&peer, &statement_id))
-                    .await?;
+                    .audience(|| s.may_receive(&peer, &statement_id))
+                    .await?
+                    .unwrap_or_else(audience_fault_wait);
                 Ok(vec![Event::MayReceive {
                     statement_id,
                     row_id,
@@ -763,8 +850,9 @@ impl Driver {
                             retryable: false,
                         }
                     }
-                    Err(PortError::Corrupt(_)) => {
+                    Err(PortError::Corrupt(why)) => {
                         self.ctx.counters.add(TOKEN_STORE_CORRUPT);
+                        tracing::warn!(peer = %peer.0, why = %why, "replication: applying an object answered corrupt; this link's session ends");
                         return Err(Stop::Corrupt);
                     }
                 };
@@ -828,8 +916,9 @@ impl Driver {
                     self.ctx.counters.add(TOKEN_CLASS_FEED_UNAVAILABLE);
                     return Ok(Event::ClassFeedUnavailable);
                 }
-                Err(PortError::Corrupt(_)) => {
+                Err(PortError::Corrupt(why)) => {
                     self.ctx.counters.add(TOKEN_STORE_CORRUPT);
+                    tracing::warn!(peer = %self.ctx.peer.0, why = %why, "replication: the class feed answered corrupt; this link's session ends");
                     return Err(Stop::Corrupt);
                 }
             },
@@ -1133,6 +1222,7 @@ pub async fn run_peer(
             shutdown: shutdown.clone(),
             row_book: cfg.row_book.clone(),
             finals: cfg.finals.clone(),
+            faults_logged: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         },
         admitted,
         outbox: Outbox::default(),
@@ -1699,6 +1789,10 @@ mod tests {
         row_fault: Option<StatementId>,
         /// The adapter's count of such answers.
         unservable: std::sync::atomic::AtomicU64,
+        /// A statement whose audience read the store answers as corrupt (the
+        /// persist adapter's reading of an engine audience error), until
+        /// cleared.
+        audience_fault: Mutex<Option<StatementId>>,
     }
 
     impl Flaky {
@@ -1788,6 +1882,9 @@ mod tests {
             id: &StatementId,
         ) -> Result<MayReceive, PortError> {
             self.gate("may_receive")?;
+            if *self.audience_fault.lock().unwrap() == Some(*id) {
+                return Err(PortError::Corrupt("audience read: test".into()));
+            }
             self.inner.may_receive(peer, id).await
         }
         async fn audience(&self, id: &StatementId) -> Result<Option<Audience>, PortError> {
@@ -1921,6 +2018,7 @@ mod tests {
             always_unavailable: None,
             row_fault: None,
             unservable: std::sync::atomic::AtomicU64::new(0),
+            audience_fault: Mutex::new(None),
         });
     }
 
@@ -1935,6 +2033,7 @@ mod tests {
             always_unavailable: None,
             row_fault: Some(id),
             unservable: std::sync::atomic::AtomicU64::new(0),
+            audience_fault: Mutex::new(None),
         });
         n.port = f.clone();
         f
@@ -1950,6 +2049,7 @@ mod tests {
             always_unavailable: Some(kind),
             row_fault: None,
             unservable: std::sync::atomic::AtomicU64::new(0),
+            audience_fault: Mutex::new(None),
         });
     }
 
@@ -1973,6 +2073,50 @@ mod tests {
             assert_eq!(n.counters.get(TOKEN_ROW_REFUSED), 0);
             assert_eq!(n.mem.counters().refused, 0);
         }
+        link.stop.send(true).unwrap();
+        link.a.await.unwrap();
+        link.b.await.unwrap();
+    }
+
+    /// Catches a session that ends on one row's audience fault while its link
+    /// stays up: every later row in both directions then stalls, and the
+    /// rows of that page never cross. Field: a code-linked pair whose chat
+    /// stopped both ways after one `mesh_driver_store_corrupt` (h-share,
+    /// 47.0.1). The faulting row waits; the others cross; it crosses once the
+    /// store answers.
+    #[tokio::test]
+    async fn one_rows_audience_fault_waits_that_row_and_the_session_goes_on() {
+        let (mut near, far) = (node("urn:a"), node("urn:b"));
+        let flaky_store = Arc::new(Flaky {
+            inner: Arc::clone(&near.mem),
+            fail_first: 0,
+            seen: Mutex::new(BTreeMap::new()),
+            corrupt_on: None,
+            always_unavailable: None,
+            row_fault: None,
+            unservable: std::sync::atomic::AtomicU64::new(0),
+            audience_fault: Mutex::new(None),
+        });
+        near.port = flaky_store.clone();
+        let (faulting, _) = near.put(b"faulting row");
+        *flaky_store.audience_fault.lock().unwrap() = Some(faulting);
+        let (beside, _) = near.put(b"a row beside it");
+        let link = connect(&near, &far, 8, None, (None, None));
+        until("the row beside it crosses", || far.ids().contains(&beside)).await;
+        assert!(!far.ids().contains(&faulting), "the faulting row waits");
+        assert!(near.counters.get(TOKEN_AUDIENCE_FAULT) >= 1);
+        assert_eq!(near.counters.get(TOKEN_STORE_CORRUPT), 0);
+        // The session is still running: a later row crosses each way.
+        let (later, _) = near.put(b"a later row");
+        let (other_end, _) = far.put(b"a row from the other end");
+        until("later rows cross both ways", || {
+            far.ids().contains(&later) && near.ids().contains(&other_end)
+        })
+        .await;
+        // The store answers again: the waiting row crosses.
+        *flaky_store.audience_fault.lock().unwrap() = None;
+        near.wake.bump();
+        until("the waiting row crosses", || far.ids().contains(&faulting)).await;
         link.stop.send(true).unwrap();
         link.a.await.unwrap();
         link.b.await.unwrap();
