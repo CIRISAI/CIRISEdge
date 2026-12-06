@@ -319,6 +319,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_disclosure_set_refused` | `src/mesh/wire/disclosure.rs` |
 | `mesh_driver_accord_check_failed` | `src/mesh/driver.rs` |
 | `mesh_driver_apply_object_unavailable` | `src/mesh/driver.rs` |
+| `mesh_driver_audience_fault` | `src/mesh/driver.rs` |
 | `mesh_driver_class_feed_unavailable` | `src/mesh/driver.rs` |
 | `mesh_driver_store_corrupt` | `src/mesh/driver.rs` |
 | `mesh_driver_store_unavailable` | `src/mesh/driver.rs` |
@@ -823,4 +824,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-814 tokens.
+815 tokens.

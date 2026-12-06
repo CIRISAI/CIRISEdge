@@ -1,5 +1,25 @@
 # CIRISEdge Release Notes
 
+# v47.0.2: a replication session survives one row's audience fault
+
+47.0.2 is 47.0.1 with one replication fix. Pins are unchanged (persist `v62.1.0`, CIRISVerify
+`v23.15.0`, CIRISKernel 0.6.22 through persist). A 47.0.2 node and a 47.0.1 node are peers.
+
+## Fixed
+- **A replication session no longer ends on one row's audience read.** When the store answered
+  an audience read (may this peer be sent this row?) as corrupt, the session to that peer
+  ended for good while its link stayed up: rows stopped in both directions while sealed mail
+  and calls went on. On code-linked pairs this stalled chat in about one run in five. Such an
+  answer is now about the rows asked: those rows wait and are asked again when the store
+  changes (`mesh_driver_audience_fault`, wait `audience_read_fault`), a faulted page is asked
+  again row by row, and the session goes on. Every corrupt answer that still ends a session is
+  logged with the store's own words.
+
+## Known limits (unchanged from 47.0.1, plus)
+- **A private room's file bytes do not cross nodes over the blob plane** at persist v62.1.0:
+  the blob gate never places a node in a private room's audience (CIRISPersist#1312). Files of
+  at most 16 KiB ride in their row and cross.
+
 # v47.0.1: MLS rooms, disclosures and the bulk link, on persist v62.1.0
 
 47.0.1 is the release Server 0.6.0 is built on. It is pinned to persist
