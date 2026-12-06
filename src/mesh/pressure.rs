@@ -164,6 +164,17 @@ impl LinkLayer for GuardedLayer {
             .await
     }
 
+    async fn connect_hint(
+        &self,
+        hint: &crate::mesh::link::HintAddr,
+    ) -> crate::mesh::link::HintPath {
+        // A suspended node opens nothing.
+        if self.life.is_suspended() {
+            return crate::mesh::link::HintPath::Suspended;
+        }
+        self.inner.connect_hint(hint).await
+    }
+
     async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {
         self.life
             .guard(self.inner.send(link, bytes), || LinkError::Suspended)

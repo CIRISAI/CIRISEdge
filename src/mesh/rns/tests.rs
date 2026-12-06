@@ -121,6 +121,61 @@ async fn pair_with(adjust: impl FnOnce(&mut RnsConfig, &mut RnsConfig)) -> Pair 
     }
 }
 
+/// Catches a node that cannot reach a peer it shares no interface with,
+/// though it holds the peer's keys and address (a contact code by itself,
+/// with no bootstrap in common). `b` listens and never announces; `a` is
+/// built with no interface at all. The keyed dial finds no path. Once `a`
+/// attaches an interface to `b`'s address the same dial comes up, and the
+/// link is seen at `b`. Asking for the same address again attaches nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hint_interface_gives_a_keyed_dial_a_path_to_a_node_it_shares_nothing_with() {
+    use crate::mesh::link::{HintAddr, HintPath, HintTransport};
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (b, port) = listener(config(db.path(), None, None)).await;
+    let mut ca = config(da.path(), None, None);
+    ca.dial_timeout_no_path = Duration::from_secs(2);
+    let a = RnsLink::new(ca).await.unwrap();
+    let mut eb = b.take_events().unwrap();
+    let to = Destination {
+        hash: b.own_destination(),
+    };
+    let keys = b.own_keys();
+    let before = a.dial_with_identity(&to, &keys).await;
+    assert!(
+        matches!(before, Err(LinkError::DialTimeout | LinkError::Unreachable)),
+        "no interface, no path: {before:?}"
+    );
+    let hint = HintAddr {
+        transport: HintTransport::Tcp,
+        host: "127.0.0.1".to_owned(),
+        port,
+    };
+    assert_eq!(a.connect_hint(&hint).await, HintPath::Opened);
+    assert_eq!(a.connect_hint(&hint).await, HintPath::Held);
+    assert_eq!(a.counters().hint_attached, 1);
+    let link = a
+        .dial_with_identity(&to, &keys)
+        .await
+        .expect("the dial has a path now");
+    let up = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(LinkEvent::Up { .. }) = eb.recv().await {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(up.is_ok(), "the link came up at the listener");
+    a.close(link).await;
+    // A name that does not resolve is answered by its own name.
+    let nowhere = HintAddr {
+        transport: HintTransport::Tcp,
+        host: "no-such-host.invalid".to_owned(),
+        port: 9,
+    };
+    assert_eq!(a.connect_hint(&nowhere).await, HintPath::Unresolved);
+}
+
 /// Dial, exchange 1 KiB and 300 KiB messages both ways (the 300 KiB ones
 /// fragment), then close from one end and see `Closed` at both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -416,6 +416,72 @@ pub enum PathKind {
     Unknown,
 }
 
+/// The plain transport a contact code's dial hint names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HintTransport {
+    /// A TCP listener.
+    Tcp,
+    /// A UDP interface.
+    Udp,
+}
+
+/// One address a contact code named, as the store checked it: a transport, a
+/// DNS name or IP literal, and a port. Never logged.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct HintAddr {
+    /// TCP or UDP.
+    pub transport: HintTransport,
+    /// A DNS name or an IP literal.
+    pub host: String,
+    /// The port, not 0.
+    pub port: u16,
+}
+
+impl std::fmt::Debug for HintAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The address is a person's reachability: never printed.
+        f.debug_struct("HintAddr")
+            .field("transport", &self.transport)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What [`LinkLayer::connect_hint`] did with an address. [`Self::token`] is
+/// the telemetry name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HintPath {
+    /// An interface to the address was attached and is up.
+    Opened,
+    /// An interface to the address was already attached.
+    Held,
+    /// The name did not resolve.
+    Unresolved,
+    /// The interface was attached and did not come up in time; it is detached.
+    NotUp,
+    /// No room for another hint interface.
+    Full,
+    /// The node is suspended.
+    Suspended,
+    /// The layer has no interfaces to attach (the in-memory layer).
+    Unsupported,
+}
+
+impl HintPath {
+    /// The fixed token for this outcome.
+    #[must_use]
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Opened => "mesh_code_hint_opened",
+            Self::Held => "mesh_code_hint_held",
+            Self::Unresolved => "mesh_code_hint_unresolved",
+            Self::NotUp => "mesh_code_hint_not_up",
+            Self::Full => "mesh_code_hint_full",
+            Self::Suspended => "mesh_code_hint_suspended",
+            Self::Unsupported => "mesh_code_hint_unsupported",
+        }
+    }
+}
+
 /// A link layer: dial, send, close, announce, and one event stream.
 #[async_trait::async_trait]
 pub trait LinkLayer: Send + Sync + 'static {
@@ -591,6 +657,16 @@ pub trait LinkLayer: Send + Sync + 'static {
             mtu: self.part_size(link),
             half_duplex: false,
         }
+    }
+
+    /// Attach an interface to an address a contact code named, so a dial to
+    /// the code's node has a path where the two nodes share no interface. The
+    /// caller passes only addresses the store checked for the code it dials.
+    /// An interface already attached to the address is [`HintPath::Held`]. A
+    /// hint interface that carries no link is detached by the layer. The
+    /// default has no interfaces ([`HintPath::Unsupported`]).
+    async fn connect_hint(&self, _hint: &HintAddr) -> HintPath {
+        HintPath::Unsupported
     }
 
     /// The destination the layer derives from a peer's Reticulum keys (with its

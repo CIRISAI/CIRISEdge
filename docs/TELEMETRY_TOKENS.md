@@ -279,6 +279,14 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_code_dial_too_many` | `src/mesh/wire/anchor.rs` |
 | `mesh_code_dial_waiting_hints` | `src/mesh/wire/anchor.rs` |
 | `mesh_code_dial_waiting_route` | `src/mesh/wire/anchor.rs` |
+| `mesh_code_hint_full` | `src/mesh/link.rs` |
+| `mesh_code_hint_held` | `src/mesh/link.rs` |
+| `mesh_code_hint_not_an_address` | `src/mesh/wire/anchor.rs` |
+| `mesh_code_hint_not_up` | `src/mesh/link.rs` |
+| `mesh_code_hint_opened` | `src/mesh/link.rs` |
+| `mesh_code_hint_suspended` | `src/mesh/link.rs` |
+| `mesh_code_hint_unresolved` | `src/mesh/link.rs` |
+| `mesh_code_hint_unsupported` | `src/mesh/link.rs` |
 | `mesh_dial_duplicate_held` | `src/mesh/dialer.rs` |
 | `mesh_dial_duplicate_link` | `src/mesh/dialer.rs` |
 | `mesh_dial_evicted` | `src/mesh/dialer.rs` |
@@ -814,4 +822,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-805 tokens.
+813 tokens.

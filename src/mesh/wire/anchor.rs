@@ -116,7 +116,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::mesh::anchor::{
     run_query, Anchor, AnchorAction, DialAnchor, Event, QueryAnswer, PEER_MISMATCH, STORE_CORRUPT,
 };
-use crate::mesh::link::{Destination, LinkError, LinkHandle, LinkLayer, PeerKeys};
+use crate::mesh::link::{
+    Destination, HintAddr, HintTransport, LinkError, LinkHandle, LinkLayer, PeerKeys,
+};
 use crate::store_port::{
     ContactCode, ContactKind, DialHint, PeerRef, PortError, RouteAnswer, RowId, StorePort,
 };
@@ -306,6 +308,9 @@ struct State {
     pending: HashMap<[u8; 16], usize>,
     notices: VecDeque<CodeDialNotice>,
     counts: BTreeMap<&'static str, u64>,
+    /// What became of the address hints the dials connected, by token, since
+    /// the host last took them.
+    hint_counts: BTreeMap<&'static str, u64>,
     /// Code-dial links closed lately, so a fold reported after the close is
     /// still told to the host. Bounded by [`MAX_NOTICES`].
     gone: VecDeque<LinkHandle>,
@@ -356,6 +361,31 @@ impl State {
 }
 
 /// The 64 bytes of a code's transport identity as keys, if it carries any.
+/// The most address hints of one code a dial connects.
+const MAX_HINTS_CONNECTED: usize = 4;
+/// Count: a hint of a kind that is not an address to connect (auto, rnode,
+/// i2p and the rest), or one that does not parse.
+pub const HINT_NOT_AN_ADDRESS: &str = "mesh_code_hint_not_an_address";
+
+/// The address a TCP or UDP hint names, as the code format states it
+/// (CC 2.6.8). Any other kind, or a body that does not parse, is `None`.
+fn hint_addr(h: &DialHint) -> Option<HintAddr> {
+    use ciris_verify_core::edition2::fedcode::{parse_hint, Hint};
+    match parse_hint(h.tag, &h.body).ok()? {
+        Hint::Tcp { host, port } => Some(HintAddr {
+            transport: HintTransport::Tcp,
+            host,
+            port,
+        }),
+        Hint::Udp { host, port } => Some(HintAddr {
+            transport: HintTransport::Udp,
+            host,
+            port,
+        }),
+        _ => None,
+    }
+}
+
 fn keys_of(identity: &[u8; 64]) -> Option<PeerKeys> {
     if identity.iter().all(|b| *b == 0) {
         return None;
@@ -401,6 +431,14 @@ impl CodeAnchors {
     #[must_use]
     pub fn refusal_counts(&self) -> BTreeMap<&'static str, u64> {
         lock(&self.state).counts.clone()
+    }
+
+    /// What became of the address hints the dials connected since this was
+    /// last called, by token (none is a refusal). Taken, so each is counted
+    /// once by the runtime.
+    #[must_use]
+    pub fn take_hint_counts(&self) -> BTreeMap<&'static str, u64> {
+        std::mem::take(&mut lock(&self.state).hint_counts)
     }
 
     /// Where a dial stands; `None` for a link that is not a code dial.
@@ -508,6 +546,18 @@ impl CodeAnchors {
                 Err(PortError::Corrupt(_)) => return Err(DialError::Refused(STORE_CORRUPT)),
             },
         };
+        // Two nodes that share no interface have no path, whatever the code
+        // carries, unless the code's own addresses are connected: attach an
+        // interface to each address hint the store checked for this code
+        // (TCP and UDP; the other kinds are not this layer's to dial), most
+        // preferred first, before the dial. Each outcome is counted by name.
+        for h in hints.hints.iter().take(MAX_HINTS_CONNECTED) {
+            let token = match hint_addr(h) {
+                Some(addr) => layer.connect_hint(&addr).await.token(),
+                None => HINT_NOT_AN_ADDRESS,
+            };
+            *lock(&self.state).hint_counts.entry(token).or_insert(0) += 1;
+        }
         // From here to the registration a hello for this destination is told
         // to come again, so no hello of a code dial reaches the existing rule.
         *lock(&self.state).pending.entry(to.hash).or_insert(0) += 1;
@@ -902,6 +952,104 @@ mod tests {
             .await
             .expect("dialled");
         d.link
+    }
+
+    /// A layer that only records what a code dial asks of it, in order.
+    #[derive(Default)]
+    struct Recording {
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LinkLayer for Recording {
+        async fn dial(&self, _to: &Destination) -> Result<LinkHandle, LinkError> {
+            self.calls.lock().unwrap().push("dial".into());
+            Err(LinkError::Unreachable)
+        }
+        async fn dial_with_identity(
+            &self,
+            _to: &Destination,
+            _keys: &PeerKeys,
+        ) -> Result<LinkHandle, LinkError> {
+            self.calls.lock().unwrap().push("dial_with_identity".into());
+            Err(LinkError::DialTimeout)
+        }
+        async fn send(&self, _link: LinkHandle, _bytes: Vec<u8>) -> Result<(), LinkError> {
+            Err(LinkError::Closed)
+        }
+        async fn close(&self, _link: LinkHandle) {}
+        fn part_size(&self, _link: LinkHandle) -> usize {
+            400
+        }
+        async fn announce(&self, _app_data: Vec<u8>) -> Result<(), LinkError> {
+            Ok(())
+        }
+        fn own_destination(&self) -> [u8; 16] {
+            [9; 16]
+        }
+        fn take_events(&self) -> Option<tokio::sync::mpsc::Receiver<LinkEvent>> {
+            None
+        }
+        fn destination_for(&self, _keys: &PeerKeys) -> Option<Destination> {
+            Some(Destination { hash: [2; 16] })
+        }
+        async fn connect_hint(&self, hint: &HintAddr) -> crate::mesh::link::HintPath {
+            self.calls.lock().unwrap().push(format!(
+                "connect {:?} {}:{}",
+                hint.transport, hint.host, hint.port
+            ));
+            crate::mesh::link::HintPath::Opened
+        }
+    }
+
+    fn addr_hint(tag: u8, host: &str, port: u16) -> DialHint {
+        let mut body = port.to_be_bytes().to_vec();
+        body.extend_from_slice(host.as_bytes());
+        DialHint { tag, body }
+    }
+
+    /// Catches a code dial that never connects the addresses its code
+    /// carries: two nodes that share no interface then have no path and the
+    /// dial times out with nothing sent to the peer. Each TCP and UDP hint
+    /// the store gave for the code is connected, most preferred first and
+    /// before the dial; a hint that is not an address is counted and skipped;
+    /// no more than four are connected.
+    #[tokio::test]
+    async fn a_code_dial_connects_the_codes_address_hints_before_it_dials() {
+        let store = MemStore::new(IdRule::Sha256);
+        let hook = CodeAnchors::new(AnchorConfig::new(HS));
+        let mut h = hints(identity_of(&keys_b()), Some(ContactKind::Node));
+        h.hints = vec![
+            addr_hint(1, "node.example", 4242),
+            // An auto (LAN multicast) hint: not an address to connect.
+            DialHint {
+                tag: 3,
+                body: vec![0],
+            },
+            addr_hint(2, "192.0.2.7", 4243),
+            addr_hint(1, "a.example", 1),
+            addr_hint(1, "b.example", 2),
+        ];
+        store.program_hints(code(), h);
+        let layer = Recording::default();
+        let got = hook
+            .dial_contact_code(&layer, &store, &code(), T0, AT_MS)
+            .await;
+        assert_eq!(got.unwrap_err(), DialError::Link(LinkError::DialTimeout));
+        assert_eq!(
+            *layer.calls.lock().unwrap(),
+            vec![
+                "connect Tcp node.example:4242".to_owned(),
+                "connect Udp 192.0.2.7:4243".to_owned(),
+                "connect Tcp a.example:1".to_owned(),
+                "dial_with_identity".to_owned(),
+            ],
+            "the first four hints, addresses connected, then the dial"
+        );
+        let counts = hook.take_hint_counts();
+        assert_eq!(counts.get("mesh_code_hint_opened"), Some(&3));
+        assert_eq!(counts.get(HINT_NOT_AN_ADDRESS), Some(&1));
+        assert!(hook.take_hint_counts().is_empty(), "taken once");
     }
 
     /// Catches a code that carries the keys being dialled plain: B never

@@ -45,7 +45,7 @@ mod iface;
 
 pub use iface::{AutoConfig, IfacConfig, InterfaceConfig, RNodeConfig, SerialLine};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -63,8 +63,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::link::{
-    CloseReason, Datagram, DatagramError, Destination, DirectAnswer, DirectFailure, LinkError,
-    LinkEvent, LinkHandle, LinkLayer, LinkProfile, PathKind, PeerKeys, MAX_MESSAGE,
+    CloseReason, Datagram, DatagramError, Destination, DirectAnswer, DirectFailure, HintAddr,
+    HintPath, HintTransport, LinkError, LinkEvent, LinkHandle, LinkLayer, LinkProfile, PathKind,
+    PeerKeys, MAX_MESSAGE,
 };
 use super::stall::{ChannelLanding, LinkStallGuard, StallVerdict, PEER_ALIVE_FOR_STALL};
 use crate::transport::frame_fragment::{fragment, Reassembler, FRAGMENT_MAGIC, NAK_MAGIC};
@@ -732,8 +733,36 @@ impl PathSeeks {
     }
 }
 
+/// The most interfaces attached for contact codes' hints at one time.
+const MAX_HINT_INTERFACES: usize = 64;
+/// How long a hint interface may carry no link before it is detached.
+const HINT_IDLE: Duration = Duration::from_mins(2);
+/// How long a hint's TCP interface has to come up.
+const HINT_UP_WITHIN: Duration = Duration::from_secs(5);
+
+/// One interface attached for a contact code's hint.
+struct HintIface {
+    /// The node's ids for it.
+    ids: Vec<usize>,
+    /// The TCP client's handle: dropping it detaches the interface.
+    tcp: Option<leviculum_std::interfaces::TcpClientHandle>,
+    /// When it was attached, or last seen carrying a link.
+    used: Instant,
+}
+
+/// The interfaces attached for contact codes' hints, by address.
+#[derive(Default)]
+struct HintIfaces {
+    by_addr: HashMap<HintAddr, HintIface>,
+    next: u64,
+}
+
 struct Inner {
     node: ReticulumNode,
+    /// Interfaces attached at run time for contact codes' hints.
+    hints: Mutex<HintIfaces>,
+    /// The TCP targets the node was built with: a hint to one is held already.
+    static_tcp: Vec<SocketAddr>,
     own: [u8; 16],
     named: DestinationHash,
     identity: Identity,
@@ -784,6 +813,8 @@ struct AtomicCounters {
     stall_retired_direct: AtomicU64,
     direct_unknown_link: AtomicU64,
     direct_probed: AtomicU64,
+    hint_attached: AtomicU64,
+    hint_detached: AtomicU64,
 }
 
 /// What the reaper and the event pump counted.
@@ -806,6 +837,10 @@ pub struct LayerCounters {
     pub direct_unknown_link: u64,
     /// Direct-link probes finished (classes only, never an address).
     pub direct_probed: u64,
+    /// Interfaces attached for a contact code's hint.
+    pub hint_attached: u64,
+    /// Hint interfaces detached (idle, or gone from the node).
+    pub hint_detached: u64,
 }
 
 /// How long a record whose link the node has dropped is kept before the layer
@@ -941,6 +976,8 @@ impl RnsLink {
         let (dgram_tx, dgram_rx) = mpsc::channel(RNS_DATAGRAM_QUEUE);
         let inner = Arc::new(Inner {
             node,
+            hints: Mutex::new(HintIfaces::default()),
+            static_tcp: config.bootstrap.clone(),
             own,
             named: named_hash,
             identity: identity.clone(),
@@ -1082,6 +1119,8 @@ impl RnsLink {
             stall_retired_direct: c.stall_retired_direct.load(Ordering::Relaxed),
             direct_unknown_link: c.direct_unknown_link.load(Ordering::Relaxed),
             direct_probed: c.direct_probed.load(Ordering::Relaxed),
+            hint_attached: c.hint_attached.load(Ordering::Relaxed),
+            hint_detached: c.hint_detached.load(Ordering::Relaxed),
         }
     }
 
@@ -1205,6 +1244,152 @@ fn map_failure(f: leviculum_core::direct_link::Failure) -> DirectFailure {
 impl Inner {
     async fn emit(&self, ev: LinkEvent) {
         let _ = self.tx.send(ev).await;
+    }
+
+    /// Detach the hint interfaces that have carried no link for
+    /// [`HINT_IDLE`], or that the node no longer lists.
+    fn reap_hint_interfaces(&self) {
+        let carrying: HashSet<usize> = self
+            .node
+            .link_list()
+            .into_iter()
+            .filter_map(|l| l.interface_index)
+            .collect();
+        let listed: HashSet<usize> = self
+            .node
+            .interface_stats()
+            .into_iter()
+            .map(|s| s.interface_id.0)
+            .collect();
+        let now = Instant::now();
+        let mut gone: Vec<HintIface> = Vec::new();
+        {
+            let mut h = lock(&self.hints);
+            let mut drop_keys = Vec::new();
+            for (k, i) in &mut h.by_addr {
+                if i.ids.iter().any(|id| carrying.contains(id)) {
+                    i.used = now;
+                } else if now.duration_since(i.used) >= HINT_IDLE
+                    || !i.ids.iter().any(|id| listed.contains(id))
+                {
+                    drop_keys.push(k.clone());
+                }
+            }
+            for k in drop_keys {
+                if let Some(i) = h.by_addr.remove(&k) {
+                    gone.push(i);
+                }
+            }
+        }
+        for i in gone {
+            self.detach_hint(i);
+        }
+    }
+
+    fn detach_hint(&self, i: HintIface) {
+        if i.tcp.is_none() {
+            for id in &i.ids {
+                let _ = self
+                    .node
+                    .remove_interface(leviculum_core::transport::InterfaceId(*id));
+            }
+        }
+        // A TCP client detaches when its handle drops.
+        drop(i);
+        self.counters.hint_detached.fetch_add(1, Ordering::Relaxed);
+    }
+
+    async fn connect_hint(&self, hint: &HintAddr) -> HintPath {
+        self.reap_hint_interfaces();
+        if lock(&self.hints).by_addr.contains_key(hint) {
+            return HintPath::Held;
+        }
+        // Resolved once here, to compare with what the node was built with
+        // and to answer a name that does not resolve by its own token.
+        let lookup = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::lookup_host((hint.host.as_str(), hint.port)),
+        )
+        .await;
+        let Ok(Ok(mut addrs)) = lookup else {
+            return HintPath::Unresolved;
+        };
+        let Some(addr) = addrs.next() else {
+            return HintPath::Unresolved;
+        };
+        if hint.transport == HintTransport::Tcp && self.static_tcp.contains(&addr) {
+            return HintPath::Held;
+        }
+        let n = {
+            let mut h = lock(&self.hints);
+            if h.by_addr.len() >= MAX_HINT_INTERFACES {
+                return HintPath::Full;
+            }
+            h.next += 1;
+            h.next
+        };
+        let iface = match hint.transport {
+            HintTransport::Tcp => {
+                let Ok(handle) = self.node.spawn_tcp_client(
+                    &format!("code-hint-{n}"),
+                    &addr.ip().to_string(),
+                    addr.port(),
+                    None,
+                ) else {
+                    return HintPath::NotUp;
+                };
+                let id = handle.id().0;
+                // The transport gives no event for an interface coming up:
+                // its status is read until it is online, within the bound.
+                let deadline = Instant::now() + HINT_UP_WITHIN;
+                loop {
+                    let online = self
+                        .node
+                        .interface_stats()
+                        .into_iter()
+                        .any(|s| s.interface_id.0 == id && s.online);
+                    if online {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        // Dropping the handle detaches it.
+                        return HintPath::NotUp;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                HintIface {
+                    ids: vec![id],
+                    tcp: Some(handle),
+                    used: Instant::now(),
+                }
+            }
+            HintTransport::Udp => {
+                let listen = if addr.is_ipv4() {
+                    SocketAddr::from(([0, 0, 0, 0], 0))
+                } else {
+                    SocketAddr::from(([0u16; 8], 0))
+                };
+                let cfg = leviculum_std::config::InterfaceConfig {
+                    interface_type: "UDPInterface".to_owned(),
+                    listen_ip: Some(listen.ip().to_string()),
+                    listen_port: Some(listen.port()),
+                    forward_ip: Some(addr.ip().to_string()),
+                    forward_port: Some(addr.port()),
+                    ..Default::default()
+                };
+                let Ok(ids) = self.node.spawn_interface(cfg) else {
+                    return HintPath::NotUp;
+                };
+                HintIface {
+                    ids: ids.into_iter().map(|i| i.0).collect(),
+                    tcp: None,
+                    used: Instant::now(),
+                }
+            }
+        };
+        lock(&self.hints).by_addr.insert(hint.clone(), iface);
+        self.counters.hint_attached.fetch_add(1, Ordering::Relaxed);
+        HintPath::Opened
     }
 
     /// Ask for a path to `dest` (at most once per [`PATH_SEEK_MIN_INTERVAL`])
@@ -1665,6 +1850,10 @@ impl LinkLayer for RnsLink {
     fn destination_for(&self, keys: &PeerKeys) -> Option<Destination> {
         derive_destination(&self.inner.app_name, &self.inner.aspects, keys)
             .map(|hash| Destination { hash })
+    }
+
+    async fn connect_hint(&self, hint: &HintAddr) -> HintPath {
+        self.inner.connect_hint(hint).await
     }
 
     async fn dial_with_identity(

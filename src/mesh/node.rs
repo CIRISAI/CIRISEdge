@@ -6001,7 +6001,8 @@ impl MeshHandle {
     /// call again. [`DialError::Refused`] and [`DialError::Link`] name why not.
     pub async fn dial_contact_code(&self, code: &ContactCode) -> Result<LinkHandle, DialError> {
         let sh = &self.sh;
-        sh.anchors
+        let dialled = sh
+            .anchors
             .dial_contact_code(
                 sh.layer.as_ref(),
                 sh.store.as_ref(),
@@ -6009,21 +6010,25 @@ impl MeshHandle {
                 sh.clock.now_ms(),
                 sh.clock.wall_ms(),
             )
-            .await
-            .map(|d: Dialled| d.link)
-            .inspect_err(|e| {
-                // HOOKUP anchor: a refused dial is a refusal in the runtime's
-                // totals too (a wait is not).
-                match e {
-                    // Suspended is a wait (the host is in the background).
-                    DialError::Link(LinkError::Suspended) => {
-                        sh.rec.count(LinkError::Suspended.token(), Scope::Node);
-                    }
-                    DialError::Link(le) => sh.rec.refused(le.token(), Scope::Node),
-                    DialError::Refused(t) => sh.rec.refused(t, Scope::Node),
-                    DialError::Waiting(_) => {}
+            .await;
+        // What became of the code's address hints (attached, held, not
+        // resolved, not up): counts, never refusals, and never an address.
+        for (token, n) in sh.anchors.take_hint_counts() {
+            sh.rec.count_by(token, Scope::Node, n);
+        }
+        dialled.map(|d: Dialled| d.link).inspect_err(|e| {
+            // HOOKUP anchor: a refused dial is a refusal in the runtime's
+            // totals too (a wait is not).
+            match e {
+                // Suspended is a wait (the host is in the background).
+                DialError::Link(LinkError::Suspended) => {
+                    sh.rec.count(LinkError::Suspended.token(), Scope::Node);
                 }
-            })
+                DialError::Link(le) => sh.rec.refused(le.token(), Scope::Node),
+                DialError::Refused(t) => sh.rec.refused(t, Scope::Node),
+                DialError::Waiting(_) => {}
+            }
+        })
     }
 
     /// What the contact-code dials have to tell the host (waits, keying,
