@@ -44,6 +44,12 @@ shape. Run 47.0.1 on every node that takes part.
   refused by name and bounded.
 
 ## Fixed
+- **Two nodes link by a contact code alone.** A code's address hints were read and never
+  connected, so two nodes with no interface in common (no shared bootstrap) had no path and
+  the dial timed out. The dial now attaches an interface to each TCP or UDP address the code
+  carries (at most four, the store's order) and then dials with the code's keys. Outcomes are
+  counted as `mesh_code_hint_*`; a hint interface that carries no link for two minutes is
+  detached. No address is logged.
 - **A device join is refused unless its signer is the key the link claims**
   (`mesh_pairing_signer_not_claimed`).
 - **A link fold never leaves a pair unlinked**, and state a link carried for its peer survives
