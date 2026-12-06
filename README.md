@@ -21,6 +21,30 @@ over the internet or over radio, and decides who may receive each one.
   and coordination reliable, secure, private, performant and efficient, and
   free and easy for all.
 
+> **Which edge this page describes.** The current release is **v47.0.2**, on branch
+> [`release/47.0`](https://github.com/CIRISAI/CIRISEdge/tree/release/47.0). 47 is a
+> clean-break rebuild, and a 47 node does not talk to a 45 node. Its
+> [README](https://github.com/CIRISAI/CIRISEdge/blob/release/47.0/README.md) and
+> [feature list](https://github.com/CIRISAI/CIRISEdge/blob/release/47.0/docs/FEATURES.md)
+> describe what it does.
+>
+> This branch, `main`, still holds the code of the 45 line, the long-term support line whose
+> newest release is v45.3.1. The released line, 45.x and earlier, is what runs in deployment
+> today: on the network's servers and inside the CIRIS client apps on the app stores. 47 is the
+> next mesh, going out with CIRISServer 0.6. Everything below describes the 45 line, including
+> its measured claims and the features 47 does not yet have.
+
+**Where edge sits.** CIRIS is built in five layers. From the bottom up, they are:
+
+1. CIRISConstitution and CIRISVerify
+2. CIRISKernel and CIRISPersist
+3. Leviculum and edge
+4. CIRISAgent and CIRISServer
+5. CIRISClient
+
+Edge is the transport beside Leviculum. Each layer's evidence and models are in
+[CEWP](https://github.com/CIRISAI/CEWP).
+
 ## The most advanced open peer-to-peer stack we know of
 
 That is a strong claim. Here is what backs it:
@@ -160,9 +184,13 @@ is in the [threat model](docs/THREAT_MODEL.md) (cited below by item, e.g. AV-53)
 
 ## How it works
 
-1. **Every message is a signed record** (a *row*), one of
-   [15 kinds](FSD/CIRIS_EDGE_TRANSPORT.md#2-the-15-envelopekinds), each kept in
-   sync separately.
+1. **Every message is a signed record** (a *row*). Every row is one of the
+   Constitution's five kinds of row: a claim, a delegation, a replacement, a
+   withdrawal or a recantation. On the 45 line, rows travel in
+   [15 transport envelope kinds](FSD/CIRIS_EDGE_TRANSPORT.md#2-the-15-envelopekinds),
+   and each envelope kind is kept in sync separately. An envelope kind says how a
+   row travels, not what kind of row it is. 47 retires these envelopes: it carries
+   each row as opaque `ceg-row/2` bytes.
 2. **Each record says how far it may travel**, in widening circles from "just
    me" through family and community to everyone. Private records are never
    advertised; group records stay among members; public ones go to everyone.
@@ -187,7 +215,9 @@ in [`docs/LIGHTNET_DARKNET.md`](docs/LIGHTNET_DARKNET.md).
 
 ## Status
 
-**Current release: v45.3.1, on the long-term support line. Calls are supported
+**Current release: v47.0.2** (see the note at the top). The section below is the 45 line.
+
+**Newest 45 release: v45.3.1, on the long-term support line. Calls are supported
 for up to four people in this release, and stay live through a slow uplink.** It builds on
 CIRISPersist v61.4.4, CIRISVerify v22.2.4 and Leviculum v0.34.0+ciris.5, needs
 Rust 1.92 or newer, and follows Constitution 1.0-rc17 (message vocabulary
@@ -231,11 +261,9 @@ v1.0.3). [Release notes](docs/RELEASE_NOTES.md).
 - [CIRISConformance](https://github.com/CIRISAI/CIRISConformance): cross-checks the components.
 - [CIRISPersist](https://github.com/CIRISAI/CIRISPersist): admits and stores signed records.
 - [CIRISVerify](https://github.com/CIRISAI/CIRISVerify): signing, encryption and the key store.
-- [CIRISServer](https://github.com/CIRISAI/CIRISServer): the node; persist, edge and verify in one program.
+- [CIRISServer](https://github.com/CIRISAI/CIRISServer): the node, which runs persist, edge and verify as one program. It also carries the metrics lens (formerly the separate CIRISLens) and, from 0.6, the registry's authority (formerly CIRISRegistry alone).
 - [CIRISClient](https://github.com/CIRISAI/CIRISClient): the app where a person meets the network.
 - [CIRISAgent](https://github.com/CIRISAI/CIRISAgent): the AI agent, whose signed reasoning edge carries.
-- [CIRISRegistry](https://github.com/CIRISAI/CIRISRegistry): agent and build identity, and revocations.
-- [CIRISLens](https://github.com/CIRISAI/CIRISLens): metrics, traces and logs for CIRIS infrastructure.
 - [Leviculum](https://github.com/CIRISAI/leviculum): the Rust Reticulum implementation under edge's transport.
 
 ## License
