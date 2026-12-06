@@ -1,5 +1,9 @@
 # CIRISEdge: Standards Comparison and Mesh-Transport Peer Analysis
 
+> **Out of date.** This comparison was written against v0.10.0 (2026-05-28). Read it as an old
+> baseline, not as 47's position. Several of the transports it names, HTTP among them, are not
+> in 47.
+
 **Version**: 1.0
 **Date**: 2026-05-28
 **Author**: CIRIS L3C

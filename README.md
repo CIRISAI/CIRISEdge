@@ -23,6 +23,10 @@ is signed as `ceg-row/2`. Edge adds no kinds of its own. Its frame types (`CHAV`
 `CROW`, `CMIS` and the rest) and the device-join request are transport messages, not rows. The
 45 line's "15 EnvelopeKinds" were transport envelopes too, and 47 retired them.
 
+**What is deployed.** The released line, 45.x and earlier, is what runs in deployment today:
+on the network's servers and inside the CIRIS client apps on the app stores. 47 is the next
+mesh. It goes out with CIRISServer 0.6, which builds on it.
+
 This tree is **47.0.2**, a clean-break rebuild: a 47 node does not talk to a 45 node. It ships
 as a Rust crate only, consumed by git tag. Edge ships no mobile or Python assets; the server
 builds and publishes the mobile assets and embeds edge as a Rust dependency. What 47 drives,
@@ -47,9 +51,13 @@ line itself is described under [The released line](#the-released-line).
 4. Also driven, through the hookups in `src/mesh/wire/` and several only when the host
    configures them: calls, the blob plane, the mailbox, the pacer, direct links, the
    contact-code dial, the pairing code, room keys, shaping (off by default) and hidden groups
-   (off by default). Replication counters for operators are in
-   [`docs/TELEMETRY.md`](docs/TELEMETRY.md).
+   (off by default). Hidden groups hide content, not contact. The Constitution states the
+   limit: group existence, rough size and churn are observable (CC 1.13.3.1; threat model
+   R-C1). Replication counters for operators are in [`docs/TELEMETRY.md`](docs/TELEMETRY.md).
 5. Each feature's state (driven, built or absent) is in [`docs/FEATURES.md`](docs/FEATURES.md).
+6. **What 47's own tests measure.** They run on one machine. Two nodes come up and converge
+   over Reticulum on TCP and on UDP loopback, and the runtime runs over the in-memory network.
+   This tree records no multi-machine run and no NAT-traversal success rate.
 
 ## How the layers fit
 

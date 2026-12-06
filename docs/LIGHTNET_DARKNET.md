@@ -1,5 +1,12 @@
 # The lightnet/darknet hybrid — claims, mechanisms, and their proofs
 
+> **This document describes the 45 line, not 47.** In 47, hidden groups and shaping are off by
+> default. The `bench-mesh/` instrument is not in the 47 tree, so the "100%" sweep below is a
+> record from edge v18.1.0, not a measurement of 47. What 47 has, and how it is tested, is in
+> [`FEATURES.md`](FEATURES.md). Where this document calls a group's existence invisible, read
+> it as "its address is never announced". The Constitution states the limit (CC 1.13.3.1):
+> group existence, rough size and churn are observable to a relay or a network observer.
+
 **Status**: living document. Every claim below carries one of four labels —
 **Normative** (the Constitution requires it), **Shipped** (code on `main`
 enforces it), **Measured** (a bench-mesh leg or CI lane demonstrates it on a
