@@ -1,5 +1,11 @@
 # CIRISEdge — Transport & Replication Protocol
 
+> **This document describes the 45 line's protocol, not 47.** Its "15 envelope kinds" are the
+> 45 line's transport envelopes, which say how a row travels, not what kind of row it is. 47
+> retired them. It carries each row, always one of the Constitution's five kinds of row, as
+> opaque `ceg-row/2` bytes. The 47 protocol is in
+> [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
+
 > **What this is.** `ciris-edge` is the transport and replication layer of the
 > CIRIS Epistemic Web ([CEWP](https://ciris.ai/cewp)). It moves the 15 signed
 > envelope kinds of the CEG grammar between federation peers over any medium
