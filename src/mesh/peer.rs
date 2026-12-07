@@ -2234,8 +2234,10 @@ impl std::fmt::Debug for DirectSink {
     }
 }
 
-/// [`run_links_with`] with announces forwarded and a shutdown signal. When it
-/// returns, the link tasks it started are aborted.
+/// [`run_links_with`] with announces forwarded and a shutdown signal. At the
+/// signal every link is closed on the wire and its task joined before it
+/// returns; otherwise, when it returns, the link tasks it started are
+/// aborted.
 ///
 /// # Errors
 /// [`RunError::EventsTaken`].
@@ -2297,7 +2299,10 @@ pub async fn run_links_full(
                 }
                 continue;
             }
-            () = wait_shutdown(&mut shutdown_rx) => return Ok(()),
+            () = wait_shutdown(&mut shutdown_rx) => {
+                close_all_then_join(&layer, &tasks, &mut set, &mut events).await;
+                return Ok(());
+            }
         };
         let Some(ev) = ev else { return Ok(()) };
         while set.try_join_next().is_some() {}
@@ -2443,6 +2448,43 @@ pub async fn run_links_full(
             | LinkEvent::DirectFailed { .. }
             | LinkEvent::DirectProbed { .. }
             | LinkEvent::DirectDown { .. } => stats.bump("mesh_peer_direct_event_ignored"),
+        }
+    }
+}
+
+/// A graceful stop: every link this loop holds is closed on the wire before
+/// the loop returns, so each far end is told. Dropping the link tasks first
+/// would abort a close that had already forgotten its link locally but not
+/// yet reached the wire (the Reticulum layer's `close` forgets, then awaits
+/// the node), and the far end would hold a dead link until its stale close.
+/// Each link is closed here as well as by its own task (a task busy elsewhere
+/// still has its link closed; a second close of one link does nothing), and
+/// every task is joined. The layer's events are drained meanwhile, so a close
+/// that reports itself never waits on a full queue. The caller's deadline
+/// bounds it ([`crate::mesh::node::MeshHandle::shutdown`]).
+async fn close_all_then_join(
+    layer: &Arc<dyn LinkLayer>,
+    tasks: &std::collections::HashMap<LinkHandle, mpsc::Sender<Input>>,
+    set: &mut tokio::task::JoinSet<()>,
+    events: &mut mpsc::Receiver<LinkEvent>,
+) {
+    for link in tasks.keys().copied() {
+        let layer = layer.clone();
+        set.spawn(async move { layer.close(link).await });
+    }
+    let mut events_open = true;
+    loop {
+        tokio::select! {
+            j = set.join_next() => {
+                if j.is_none() {
+                    return;
+                }
+            }
+            ev = events.recv(), if events_open => {
+                if ev.is_none() {
+                    events_open = false;
+                }
+            }
         }
     }
 }

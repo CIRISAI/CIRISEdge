@@ -28,6 +28,19 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   row's occurrence key; the default answers `Unavailable`). `MemStore` reads a key a route is
   installed for as a node unless `set_key_types` says otherwise.
 
+- **A peer back from a power cut is linked on its first dial** (#1076). The end that stayed up
+  kept the dead link as the fold's survivor until the transport's stale close, and refused or
+  held every new dial of the restarted peer meanwhile. A link is now known left by the far end
+  when its replication session ran there and later the far end dialled again with both links
+  its own dials, or its session started on a link keyed here after that. Only frame order is
+  read; nothing new goes on the wire, so 47.0.1 and 47.0.2 peers are served too. That link is
+  closed (`mesh_dial_stale_link`) and the new one kept.
+- **A fold holds at most two links to a peer** (#1076): of a held link and a newer one, the one
+  rule 1 ranks lower is closed (`mesh_dial_held_replaced`).
+- **A graceful stop closes its links on the wire before it returns** (#1076). The link tasks
+  were dropped first, which could abort a close that had forgotten its link but not yet sent
+  it, so the far end held a dead link until its stale close.
+
 ## 47.0.2
 
 47.0.2 is 47.0.1 with one replication fix. Pins are unchanged (persist `v62.1.0`, CIRISVerify

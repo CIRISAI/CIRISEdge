@@ -292,8 +292,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_dial_evicted` | `src/mesh/dialer.rs` |
 | `mesh_dial_full` | `src/mesh/dialer.rs` |
 | `mesh_dial_given_up` | `src/mesh/dialer.rs` |
+| `mesh_dial_held_replaced` | `src/mesh/dialer.rs` |
 | `mesh_dial_seen_evicted` | `src/mesh/dialer.rs` |
 | `mesh_dial_seen_full` | `src/mesh/dialer.rs` |
+| `mesh_dial_stale_link` | `src/mesh/dialer.rs` |
 | `mesh_disclosure_bare` | `src/mesh/driver.rs` |
 | `mesh_disclosure_fetch_bad` | `src/mesh/wire/disclosure.rs` |
 | `mesh_disclosure_fetch_missed` | `src/mesh/wire/disclosure.rs` |
@@ -826,4 +828,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-817 tokens.
+819 tokens.

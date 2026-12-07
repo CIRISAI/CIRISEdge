@@ -695,6 +695,13 @@ struct LinkInfo {
     transcript: watch::Receiver<Option<[u8; 32]>>,
     /// The plane the link was opened for (0 identity, 1 media).
     plane: u8,
+    /// Whether this node dialled it.
+    initiator: bool,
+    /// Where it was keyed here, in [`Inner::link_order`].
+    keyed_at: u64,
+    /// Where the far end's replication session was first heard on it (its
+    /// policy kept the link), in [`Inner::link_order`].
+    far_kept_at: Option<u64>,
 }
 
 /// A person fetch for one (target, identity): under way, or done at a time.
@@ -706,6 +713,10 @@ enum PersonMark {
 
 struct Inner {
     links: HashMap<LinkHandle, LinkInfo>,
+    /// One order for a link's keying and for the far end's first session
+    /// frame on it, so a restarted peer's dead link is told from a crossing
+    /// ([`far_end_kept`], [`redialled_over`]).
+    link_order: u64,
     door: RequestDoor,
     pending: PendingRequests,
     waiters: HashMap<[u8; 16], oneshot::Sender<Outcome>>,
@@ -1269,6 +1280,7 @@ impl Mesh {
                 sessions: HashMap::new(),
                 consumers: Vec::new(),
                 verdicts: HashMap::new(),
+                link_order: 0,
                 held_requests: HashMap::new(),
                 accord_tx: HashMap::new(),
                 asked: HashMap::new(),
@@ -3720,6 +3732,9 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
             out: frames_out.clone(),
             transcript,
             plane: PLANE_MEDIA,
+            initiator,
+            keyed_at: 0,
+            far_kept_at: None,
         },
     );
     sh.bump_links();
@@ -3996,6 +4011,8 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     let mut release_tx = Some(release_tx);
     {
         let mut g = sh.lock();
+        g.link_order += 1;
+        let keyed_at = g.link_order;
         g.links.insert(
             link,
             LinkInfo {
@@ -4006,6 +4023,9 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                 out: others_out.clone(),
                 transcript,
                 plane: 0,
+                initiator,
+                keyed_at,
+                far_kept_at: None,
             },
         );
     }
@@ -4039,6 +4059,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     let mut repl_rx = Some(repl_rx);
     let mut state_open = true;
     let mut attributed: Option<PeerRef> = None;
+    let mut far_kept = false;
     let on_state = |sh: &Arc<Shared>,
                     s: LinkState,
                     attributed: &mut Option<PeerRef>,
@@ -4074,6 +4095,18 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                     .get(&d)
                     .is_some_and(|t| sh.life.awake.since(*t) < CROSSING_WINDOW)
             });
+            // Rule 1, a restarted peer: a link the far end dialled again
+            // after its session ran on an older dial of its own is one it
+            // left. Told before the attribution, so the new link is ruled
+            // against the links the far end still holds.
+            if let (false, Some(d)) = (initiator, destination) {
+                for left in redialled_over(sh, link, d) {
+                    sh.dial_event(DialEvent::FarEndLeft {
+                        link: left,
+                        now_ms: sh.clock.now_ms(),
+                    });
+                }
+            }
             let verdict = destination.map(|d| {
                 let (tx, rx) = oneshot::channel();
                 sh.lock().verdicts.insert(link, tx);
@@ -4213,7 +4246,30 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             }
             inb = frames_in.recv() => match inb {
                 None => break,
-                Some(inb) => route_inbound(&sh, link, &repl_tx, inb),
+                Some(inb) => {
+                    // The far end's session, heard here for the first time:
+                    // its policy kept this link, so it holds no link it ran a
+                    // session on before this one was keyed.
+                    if !far_kept
+                        && attributed.is_some()
+                        && inb.peer.is_some()
+                        && matches!(
+                            inb.frame,
+                            Frame::Have { .. } | Frame::Want { .. } | Frame::Miss { .. }
+                        )
+                    {
+                        far_kept = true;
+                        if let Some(d) = destination {
+                            for left in far_end_kept(&sh, link, d) {
+                                sh.dial_event(DialEvent::FarEndLeft {
+                                    link: left,
+                                    now_ms: sh.clock.now_ms(),
+                                });
+                            }
+                        }
+                    }
+                    route_inbound(&sh, link, &repl_tx, inb);
+                }
             },
         }
     }
@@ -4284,6 +4340,61 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             now_ms: sh.clock.now_ms(),
         });
     }
+}
+
+/// Rule 1, a restarted peer ([`super::dialer`]): `link`, which the far end
+/// dialled, is attributed. The other identity links to `destination` that the
+/// far end also dialled, and on which its session was heard before `link` was
+/// keyed here, are links it has left: it dialled again while holding no link
+/// (a restart, or a link lost with no close reaching this end), or it dialled
+/// a contact code over a live link. Either way, when one end dialled both
+/// links it holds the loser and never closes, so this end decides alone, and
+/// the newer link is kept.
+fn redialled_over(sh: &Shared, link: LinkHandle, destination: [u8; 16]) -> Vec<LinkHandle> {
+    let g = sh.lock();
+    let Some(keyed) = g.links.get(&link).map(|i| i.keyed_at) else {
+        return Vec::new();
+    };
+    g.links
+        .iter()
+        .filter(|(h, i)| {
+            **h != link
+                && i.plane == 0
+                && !i.initiator
+                && i.destination == Some(destination)
+                && i.far_kept_at.is_some_and(|k| k < keyed)
+        })
+        .map(|(h, _)| *h)
+        .collect()
+}
+
+/// The far end's replication session was heard on `link` for the first time:
+/// its dial policy kept `link`. Had it still held an older link to this node
+/// on which its session ran, its own rule 1 would have closed or held `link`
+/// and no session would run here, so every such link whose session was heard
+/// before `link` was keyed here is one it has left. The order is causal, not a
+/// clock: a crossing, where the far end ran a session on the new link first
+/// and dropped it once the old one was finished, keys the new link here
+/// before the old link's session can be heard.
+fn far_end_kept(sh: &Shared, link: LinkHandle, destination: [u8; 16]) -> Vec<LinkHandle> {
+    let mut g = sh.lock();
+    g.link_order += 1;
+    let at = g.link_order;
+    let Some(info) = g.links.get_mut(&link) else {
+        return Vec::new();
+    };
+    info.far_kept_at = Some(at);
+    let keyed = info.keyed_at;
+    g.links
+        .iter()
+        .filter(|(h, i)| {
+            **h != link
+                && i.plane == 0
+                && i.destination == Some(destination)
+                && i.far_kept_at.is_some_and(|k| k < keyed)
+        })
+        .map(|(h, _)| *h)
+        .collect()
 }
 
 /// Ask the store for the accord set, guard it, count what the plan says
