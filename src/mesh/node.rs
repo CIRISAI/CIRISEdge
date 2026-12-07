@@ -21,9 +21,12 @@
 //!    from the store. Under [`OwnRoute::Pinned`] it checks the stored route
 //!    against what was loaded and refuses to start on any difference, naming
 //!    it. With no stored route it refuses (`own_route_pinned_missing`, or
-//!    `mesh_node_own_route_missing` under `Publish`). The route's statements
-//!    become the hello set sent to strangers, in the order the store gave
-//!    them.
+//!    `mesh_node_own_route_missing` under `Publish`). It refuses a route
+//!    whose key is not a node key, or that is not a route of this node's key
+//!    (`mesh_node_own_route_not_node`, CC 3.3.6.2, CC 3.4.7.3): an agent key
+//!    is reached through its node, never by a route of its own (#1082). The
+//!    route's statements become the hello set sent to strangers, in the
+//!    order the store gave them.
 //! 3. **One link per peer** is the dialer's rule; this module only runs its
 //!    `CloseLink`.
 //! 4. **A request needs a keyed link, not an attributed one.** A new device is
@@ -134,8 +137,8 @@ use crate::onion::hop_key::OwnHopKey;
 use crate::onion::liveness::LivenessEvidence;
 use crate::rooms::store::RoomStateStore;
 use crate::store_port::{
-    ContactCode, MayShow, NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RowId,
-    StatementId, StorePort,
+    ContactCode, MayShow, NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RouteWait,
+    RowId, StatementId, StorePort, TransitKey,
 };
 use crate::transport::lifecycle::{Lifecycle, Task};
 
@@ -477,6 +480,14 @@ pub struct MeshConfig {
     pub onion: Option<OnionConfig>,
 }
 
+/// [`MeshError::OwnRouteNotNode`]: this node's key is not a node key.
+pub const OWN_KEY_NOT_A_NODE: &str = "own_key_not_a_node";
+/// [`MeshError::OwnRouteNotNode`]: the own route is a route of another key.
+pub const OWN_ROUTE_OF_ANOTHER_KEY: &str = "own_route_of_another_key";
+/// [`MeshError::OwnRouteWaiting`]'s token when the store cannot yet say
+/// whether this node's key is a node key.
+pub const OWN_KEY_TYPE_WAITING: &str = "own_key_type_waiting";
+
 /// Every refusal of the runtime. [`Self::token`] is the telemetry name.
 #[derive(Debug, thiserror::Error)]
 pub enum MeshError {
@@ -504,6 +515,12 @@ pub enum MeshError {
     /// A pinned own route does not match what was loaded. The token names it.
     #[error("mesh node: pinned own route mismatch: {0}")]
     PinnedMismatch(&'static str),
+    /// The own route is not a node's (#1082): `me` is not a node key (an
+    /// agent's key, say, in a split home), or the route is a route of another
+    /// key. Only node keys are transit identities (CC 3.3.6.2, CC 3.4.7.3).
+    /// The words name which.
+    #[error("mesh node: own route is not a node's: {0}")]
+    OwnRouteNotNode(&'static str),
     /// The link layer's events were already taken.
     #[error("mesh node: link layer events already taken")]
     EventsTaken,
@@ -557,6 +574,7 @@ impl MeshError {
             Self::OwnHelloSetOverBound => "mesh_node_own_hello_over_bound",
             Self::OwnRouteContested(_) => "mesh_node_own_route_contested",
             Self::PinnedMismatch(t) => t,
+            Self::OwnRouteNotNode(_) => "mesh_node_own_route_not_node",
             Self::EventsTaken => "mesh_node_events_taken",
             Self::Dial(e) => e.token(),
             Self::NoLink => "mesh_node_no_link",
@@ -986,6 +1004,25 @@ impl Mesh {
             RouteAnswer::Waiting(w) => return Err(MeshError::OwnRouteWaiting(w)),
             RouteAnswer::Contested(n) => return Err(MeshError::OwnRouteContested(n)),
         };
+        // Only a node key is a transit identity (#1082): a route of `me` is
+        // used only where `me` is a node key and the route is `me`'s. The
+        // store reads the identity type; an unknown key is a wait, not a
+        // refusal.
+        if let Some(r) = route.as_ref() {
+            match store.transit_key(&me, &r.row_id).await? {
+                TransitKey::Node => {}
+                TransitKey::NotANode => return Err(MeshError::OwnRouteNotNode(OWN_KEY_NOT_A_NODE)),
+                TransitKey::OtherKey => {
+                    return Err(MeshError::OwnRouteNotNode(OWN_ROUTE_OF_ANOTHER_KEY));
+                }
+                TransitKey::Waiting(_) => {
+                    return Err(MeshError::OwnRouteWaiting(RouteWait {
+                        token: OWN_KEY_TYPE_WAITING,
+                        count: 1,
+                    }));
+                }
+            }
+        }
         match (own_policy, route.as_ref()) {
             (OwnRoute::Pinned { .. }, None) => {
                 return Err(MeshError::PinnedMismatch("own_route_pinned_missing"));

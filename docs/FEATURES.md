@@ -19,7 +19,8 @@ reading that code, not from earlier reports. Where a state changed since 47.0.0 
 - **What the persist adapter serves**: the row verbs (`put`, `apply`, `get`, `has`,
   `statements_of`, `since`, `held_reason`, `id_of`, `apply_object`), the audience check
   (`may_receive`, and `may_receive_many` in one read per feed page), the route reads
-  (`node_route`, `node_at`, `routes_changed_since`), the seat reads (`room_member`, `node_member`,
+  (`node_route`, `node_at`, `routes_changed_since`, and `transit_key`, which `Mesh::start` asks
+  so a node starts only on a node key's own route), the seat reads (`room_member`, `node_member`,
   `room_of_key`), `accord_set`, and the blob verbs for inline files. Each feed item carries the
   row's family as persist names it (`FeedItem.family`, persist 62.0.2); edge reads no family off
   a row. It answers `Unavailable` for `may_show_address`, `audience`, `holders_of`, `owed_blobs`

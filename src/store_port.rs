@@ -272,6 +272,25 @@ pub enum MayShow {
     Waiting(WaitKind),
 }
 
+/// The store's answer to "may this key's own route carry it as a transit
+/// identity" (CC 3.3.6.2, CC 3.4.7.3 Clauses A, C, D): only a node key is
+/// reached by a route of its own; an agent is reached through its node.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TransitKey {
+    /// The key's own key record states the `node` identity type, and the
+    /// route row is a route of that key.
+    Node,
+    /// The key's own key record states identity types without `node` (an
+    /// agent's key, a person's key). Final for this ask.
+    NotANode,
+    /// The route row is not a route of this key (a route of another key, or
+    /// no route at all). Final for this ask.
+    OtherKey,
+    /// The store cannot say yet: the key's own record or the route row is not
+    /// held, or does not read as one answer. Never `NotANode`.
+    Waiting(WaitKind),
+}
+
 /// The port's answer to "is this key a member of this room".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RoomMember {
@@ -1248,6 +1267,22 @@ pub trait StorePort: Send + Sync + 'static {
         let _ = key;
         Err(PortError::Unavailable(
             "room_of_key not provided".to_owned(),
+        ))
+    }
+
+    /// Whether `node` is a transit identity whose route is `route` (the row
+    /// a [`RouteAnswer::Usable`] for `node` came from): `node`'s own key
+    /// record states the `node` identity type, and `route` is a route of
+    /// `node` ([`TransitKey`]). A key the store holds no record of, or whose
+    /// records disagree, is [`TransitKey::Waiting`], never `NotANode`.
+    ///
+    /// Waits on: persist `ask::admit::identity_types_of` and the route row's
+    /// own read (`ask::rows::load_row`, `ask::route::route_of`). The default
+    /// answers `Unavailable` (a wait), never a default answer.
+    async fn transit_key(&self, node: &PeerRef, route: &RowId) -> Result<TransitKey, PortError> {
+        let _ = (node, route);
+        Err(PortError::Unavailable(
+            "transit_key not provided".to_owned(),
         ))
     }
 
