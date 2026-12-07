@@ -4,7 +4,7 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 
 ## 47.1.0 (unreleased)
 
-47.1.0 adopts persist 62.2.0 (untagged, pinned by rev `70c6ac6d`): the reads that move large
+47.1.0 adopts persist 62.2.0 (untagged, pinned by rev `307a7977`): the reads that move large
 files between more than two holders (CIRISPersist#1283, #1292).
 
 ### Added
