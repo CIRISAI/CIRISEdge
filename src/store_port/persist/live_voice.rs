@@ -44,7 +44,8 @@ use ciris_verify_core::edition2::room::ROOM_WRAP_ALGORITHM;
 
 use super::live_tests::{now_ms, real_node, RealNode};
 use crate::mesh::wire::rooms::voice::{
-    ROOMS_VOICE_KEY_GRANTED, ROOMS_VOICE_KEY_SETTLED, ROOMS_VOICE_ROOM_READ,
+    ROOMS_VOICE_FEED_MARKED, ROOMS_VOICE_KEY_GRANTED, ROOMS_VOICE_KEY_SETTLED,
+    ROOMS_VOICE_ROOM_READ, ROOMS_VOICE_SWEEP,
 };
 use crate::mesh::wire::rooms::{chat_aad, RoomsOut, RoomsWire, RoomsWireConfig, SealedBody};
 use crate::rooms::keys::{Installed, KeyName, OpenOutcome, RecipientKey, RoomId};
@@ -298,10 +299,7 @@ async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() 
     // Device A mints three epochs (granted to its own room key) and seals a
     // body under each.
     let room = RoomId(group.clone());
-    let cfg = RoomsWireConfig {
-        voice_gap_ms: 0,
-        ..RoomsWireConfig::default()
-    };
+    let cfg = RoomsWireConfig::default();
     let a = RoomsWire::open(Arc::new(MemoryRoomStateStore::new()), na.key.clone(), cfg)
         .await
         .unwrap();
@@ -406,6 +404,14 @@ async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() 
     );
     assert_eq!((*past_window, *expired), (0, 0));
     assert_eq!(a.counts().get(ROOMS_VOICE_KEY_GRANTED), Some(&3));
+    // The room was read because the feed's voice rows named it, not by a
+    // sweep: the one sweep is the start's.
+    let c = a.counts();
+    assert!(
+        c.get(ROOMS_VOICE_FEED_MARKED).copied().unwrap_or(0) >= 1,
+        "{c:?}"
+    );
+    assert_eq!(c.get(ROOMS_VOICE_SWEEP), Some(&1), "{c:?}");
 
     // The host's step: each grant becomes a key_grant row in the room, signed
     // by RA as the voice, admitted at both stores.
@@ -491,6 +497,14 @@ async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() 
         c.get(ROOMS_VOICE_KEY_SETTLED).copied().unwrap_or(0) >= 1,
         "{c:?}"
     );
+
+    // No change and no sweep due: nothing is read.
+    let reads = a.counts().get(ROOMS_VOICE_ROOM_READ).copied();
+    assert!(a
+        .voice_pass(na.store.as_ref(), later + 1, false)
+        .await
+        .is_empty());
+    assert_eq!(a.counts().get(ROOMS_VOICE_ROOM_READ).copied(), reads);
 
     // B minted nothing: it grants nothing, and reads nothing.
     assert!(b
