@@ -145,6 +145,7 @@ struct Inner {
     node_members: HashMap<([u8; 32], [u8; 32]), NodeStanding>,
     key_rooms: HashMap<[u8; 32], Option<[u8; 32]>>,
     room_voices: HashMap<[u8; 32], RoomVoices>,
+    room_voices_reads: u64,
     epoch_grants: HashMap<String, Vec<EpochGrantHeld>>,
     onion_relays: Option<Vec<OnionRelayFacts>>,
     onion_exits: Vec<Vec<u8>>,
@@ -543,6 +544,7 @@ impl MemStore {
                 node_members: HashMap::new(),
                 key_rooms: HashMap::new(),
                 room_voices: HashMap::new(),
+                room_voices_reads: 0,
                 epoch_grants: HashMap::new(),
                 onion_relays: None,
                 onion_exits: Vec::new(),
@@ -902,6 +904,11 @@ impl MemStore {
     /// Program what the store answers to `room_voices` for `room`.
     pub fn set_room_voices(&self, room: [u8; 32], answer: RoomVoices) {
         self.lock().room_voices.insert(room, answer);
+    }
+
+    /// How many times `room_voices` was asked.
+    pub fn room_voices_reads(&self) -> u64 {
+        self.lock().room_voices_reads
     }
 
     /// Hold an epoch key grant addressed to `key` (what `epoch_grants_to`
@@ -1397,8 +1404,9 @@ impl StorePort for MemStore {
     }
 
     async fn room_voices(&self, room: &[u8; 32]) -> Result<RoomVoices, PortError> {
-        self.lock()
-            .room_voices
+        let mut g = self.lock();
+        g.room_voices_reads += 1;
+        g.room_voices
             .get(room)
             .cloned()
             .ok_or_else(|| PortError::Unavailable("room_voices not programmed".to_owned()))
