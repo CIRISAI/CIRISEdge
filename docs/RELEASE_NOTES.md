@@ -125,7 +125,8 @@ shape. Run 47.0.1 on every node that takes part.
   while the only holder is away, and the tries can be spent on peers that do not hold the
   rows, after which the row is not asked for again until the 24 hours end or the node
   restarts. Asking only peers that hold the row, and not spending a try on nobody, is the
-  first change after this release (#1076, with #1073).
+  first change after this release (#1076, with #1073). *Fixed in 47.0.3: the row is asked
+  again until it arrives, at a gap that doubles from two minutes to at most 15 minutes.*
 - **After a peer restarts**, the surviving link of a fold can be the dead one until the
   transport's stale close (about 65 s), and the restarted peer spends dial tries in that
   window (#1076).

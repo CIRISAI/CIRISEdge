@@ -13,11 +13,21 @@
 //! * a later attempt also fetches the set on an unshaped link, which is the
 //!   only way a set over 16 KiB moves ([`crate::mesh::wire::disclosure`]).
 //!
-//! At most [`LateReaderConfig::tries`] attempts per row per
-//! [`LateReaderConfig::window_ms`], spaced at least
-//! [`LateReaderConfig::gap_ms`] apart, in a bounded LRU of
-//! [`LateReaderConfig::rows`] rows. The cursor is in memory: a restart
-//! rescans from the start.
+//! A row is asked for until it arrives, at a bounded rate: the second try
+//! comes [`LateReaderConfig::gap_ms`] after the first, and each gap after
+//! that doubles up to [`LateReaderConfig::max_gap_ms`]. A row that never
+//! arrives costs at most one try per `max_gap_ms` from then on (one re-want
+//! to the sessions, one fetch of at most three peers, one store read of its
+//! statements). A try that reached no session is given back, gap and all.
+//! A row stops being asked when the store stops listing it: its set arrived,
+//! or this node may no longer read it. The tries are remembered in a bounded
+//! LRU of [`LateReaderConfig::rows`] rows. The cursor and the book are in
+//! memory: a restart rescans from the start.
+//!
+//! A try is spent when it reached any session, holder of the row or not:
+//! the re-want is one message to every session, and asking only the peers
+//! that may hold the row needs the audience read per peer (#1076, #1073).
+//! The doubling gap is what keeps such a try from leaving the row unasked.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -30,8 +40,12 @@ use crate::store_port::{RowId, StatementId, StorePort};
 
 /// A row re-asked of the peers that may hold it, or fetched.
 pub const TOKEN_REWANT_ROW: &str = "mesh_disclosure_rewant_row";
-/// A row whose attempts for this window are spent.
-pub const TOKEN_REWANT_CAPPED: &str = "mesh_disclosure_rewant_capped";
+/// A try at a row after its first: the row is still listed as wanted.
+pub const TOKEN_REWANT_RETRY: &str = "mesh_disclosure_rewant_retry";
+/// A row whose gap between tries reached its longest: it is asked at most
+/// once per [`LateReaderConfig::max_gap_ms`] from here. Once per row, where
+/// the gap stops doubling.
+pub const TOKEN_REWANT_SLOW: &str = "mesh_disclosure_rewant_slow";
 /// A page of the store's list that the store could not answer yet.
 pub const TOKEN_LATE_UNAVAILABLE: &str = "mesh_disclosure_late_unavailable";
 /// A fetch the late reader asked for.
@@ -46,12 +60,12 @@ pub struct LateReaderConfig {
     pub pages_per_pass: u32,
     /// The slow tick, in milliseconds.
     pub tick_ms: u64,
-    /// Attempts per row per window.
-    pub tries: u32,
-    /// The window, in milliseconds.
-    pub window_ms: u64,
-    /// The least time between two attempts at one row, in milliseconds.
+    /// The time between a row's first try and its second, in milliseconds.
+    /// Each later gap doubles, up to `max_gap_ms`.
     pub gap_ms: u64,
+    /// The longest time between two tries at one row, in milliseconds: a row
+    /// that never arrives is asked at most once per this.
+    pub max_gap_ms: u64,
     /// The least time between two passes started by store changes, in
     /// milliseconds: changes that come close together share one pass.
     pub pass_gap_ms: u64,
@@ -65,9 +79,8 @@ impl Default for LateReaderConfig {
             page: 256,
             pages_per_pass: 8,
             tick_ms: 60_000,
-            tries: 3,
-            window_ms: 24 * 60 * 60 * 1_000,
             gap_ms: 2 * 60 * 1_000,
+            max_gap_ms: 15 * 60 * 1_000,
             pass_gap_ms: 5_000,
             rows: 4_096,
         }
@@ -83,15 +96,16 @@ pub enum Attempt {
     Fetch,
     /// Tried lately: not yet.
     TooSoon,
-    /// The window's tries are spent.
-    Capped,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Entry {
+    /// Tries that reached a session.
     tries: u32,
-    window_start_ms: u64,
+    /// When the last try was made.
     last_ms: u64,
+    /// When the try before it was made: a refund puts it back.
+    prev_ms: u64,
 }
 
 /// The bounded memory of attempts per row.
@@ -113,32 +127,52 @@ impl LateBook {
         }
     }
 
-    /// Give back the try an attempt made when it reached no one.
+    /// Give back the try an attempt made when it reached no one: its count
+    /// and its place in time, so the next pass may try again.
     pub fn refund(&mut self, row: RowId) {
         if let Some(e) = self.rows.get_mut(&row) {
             e.tries = e.tries.saturating_sub(1);
-            if e.tries == 0 {
-                e.last_ms = 0;
-            }
+            e.last_ms = if e.tries == 0 { 0 } else { e.prev_ms };
         }
+    }
+
+    /// The least time after a row's `tries`-th try before the next, in
+    /// milliseconds: `gap_ms` doubled per try after the first, at most
+    /// `max_gap_ms` (and never less than `gap_ms`).
+    #[must_use]
+    pub fn gap_after(&self, tries: u32) -> u64 {
+        if tries == 0 {
+            return 0;
+        }
+        let ceiling = self.cfg.max_gap_ms.max(self.cfg.gap_ms);
+        let doublings = (tries - 1).min(63);
+        self.cfg
+            .gap_ms
+            .saturating_mul(1u64 << doublings)
+            .min(ceiling)
+    }
+
+    /// Whether the gap after `tries` tries is the longest one.
+    #[must_use]
+    pub fn at_ceiling(&self, tries: u32) -> bool {
+        tries > 0 && self.gap_after(tries) >= self.cfg.max_gap_ms.max(self.cfg.gap_ms)
+    }
+
+    /// Tries made at `row` that reached a session (0 when not remembered).
+    #[must_use]
+    pub fn tries(&self, row: RowId) -> u32 {
+        self.rows.get(&row).map_or(0, |e| e.tries)
     }
 
     /// Decide an attempt at `row` at `now_ms`, and count it if made.
     pub fn attempt(&mut self, row: RowId, now_ms: u64) -> Attempt {
         let fresh = Entry {
             tries: 0,
-            window_start_ms: now_ms,
             last_ms: 0,
+            prev_ms: 0,
         };
         let mut e = self.rows.get(&row).copied().unwrap_or(fresh);
-        if now_ms.saturating_sub(e.window_start_ms) >= self.cfg.window_ms {
-            e = fresh;
-        }
-        if e.tries >= self.cfg.tries {
-            self.put(row, e);
-            return Attempt::Capped;
-        }
-        if e.tries > 0 && now_ms.saturating_sub(e.last_ms) < self.cfg.gap_ms {
+        if e.tries > 0 && now_ms.saturating_sub(e.last_ms) < self.gap_after(e.tries) {
             self.put(row, e);
             return Attempt::TooSoon;
         }
@@ -147,7 +181,8 @@ impl LateBook {
         } else {
             Attempt::Fetch
         };
-        e.tries += 1;
+        e.tries = e.tries.saturating_add(1);
+        e.prev_ms = e.last_ms;
         e.last_ms = now_ms;
         self.put(row, e);
         kind
@@ -254,14 +289,13 @@ impl LateReader {
         let now = self.host.now_ms();
         let kind = self.book.attempt(row, now);
         match kind {
-            Attempt::Capped => {
-                self.host.count(TOKEN_REWANT_CAPPED);
-                return;
-            }
             Attempt::TooSoon => return,
             Attempt::Rewant | Attempt::Fetch => {}
         }
         self.host.count(TOKEN_REWANT_ROW);
+        if kind == Attempt::Fetch {
+            self.host.count(TOKEN_REWANT_RETRY);
+        }
         let mut asked = 0;
         if kind == Attempt::Fetch {
             self.host.count(TOKEN_LATE_FETCH);
@@ -279,6 +313,12 @@ impl LateReader {
         // An attempt that reached no one is not spent: no link was up.
         if reached == 0 {
             self.book.refund(row);
+        } else {
+            // Where the gap stops doubling, once per row.
+            let tries = self.book.tries(row);
+            if self.book.at_ceiling(tries) && !self.book.at_ceiling(tries.saturating_sub(1)) {
+                self.host.count(TOKEN_REWANT_SLOW);
+            }
         }
     }
 
@@ -360,7 +400,7 @@ mod tests {
     fn cfg() -> LateReaderConfig {
         LateReaderConfig {
             gap_ms: 100,
-            window_ms: 10_000,
+            max_gap_ms: 800,
             rows: 3,
             page: 2,
             pages_per_pass: 2,
@@ -372,25 +412,34 @@ mod tests {
         RowId([n; 32])
     }
 
-    /// Would catch a re-want with no bound: three tries per row per window,
-    /// spaced apart, then capped; the window renews it; the first try asks the
-    /// peers again and the later ones fetch.
+    /// Would catch a re-want with no bound, or one that gives up: the gaps
+    /// between tries double from `gap_ms` up to `max_gap_ms` and stay there;
+    /// the first try asks the peers again and the later ones fetch.
     #[test]
-    fn a_late_reader_re_want_is_bounded_per_row() {
+    fn a_late_reader_re_want_doubles_its_gap_up_to_the_ceiling() {
         let mut b = LateBook::new(cfg());
         let r = row(1);
         assert_eq!(b.attempt(r, 0), Attempt::Rewant);
-        assert_eq!(b.attempt(r, 50), Attempt::TooSoon);
-        assert_eq!(b.attempt(r, 100), Attempt::Fetch);
-        assert_eq!(b.attempt(r, 150), Attempt::TooSoon);
-        assert_eq!(b.attempt(r, 300), Attempt::Fetch);
-        assert_eq!(b.attempt(r, 5_000), Attempt::Capped);
-        assert_eq!(b.attempt(r, 9_999), Attempt::Capped);
-        assert_eq!(b.attempt(r, 10_000), Attempt::Rewant, "a new window");
+        assert_eq!(b.attempt(r, 99), Attempt::TooSoon);
+        assert_eq!(b.attempt(r, 100), Attempt::Fetch, "gap 100");
+        assert_eq!(b.attempt(r, 299), Attempt::TooSoon);
+        assert_eq!(b.attempt(r, 300), Attempt::Fetch, "gap 200");
+        assert_eq!(b.attempt(r, 699), Attempt::TooSoon);
+        assert_eq!(b.attempt(r, 700), Attempt::Fetch, "gap 400");
+        assert_eq!(b.attempt(r, 1_499), Attempt::TooSoon);
+        assert_eq!(b.attempt(r, 1_500), Attempt::Fetch, "gap 800, the ceiling");
+        assert_eq!(b.attempt(r, 2_299), Attempt::TooSoon);
+        assert_eq!(b.attempt(r, 2_300), Attempt::Fetch, "still 800");
+        assert_eq!(
+            (1..=70).map(|n| b.gap_after(n)).max(),
+            Some(800),
+            "no gap past the ceiling, no overflow"
+        );
+        assert!(!b.at_ceiling(3) && b.at_ceiling(4));
     }
 
-    /// Would catch a book that grows without bound: it holds at most its rows,
-    /// the least recently used out first.
+    /// Would catch a try that reached no session being spent: the count and
+    /// the gap are given back, so the next pass may try again at once.
     #[test]
     fn an_attempt_that_reached_no_one_is_given_back() {
         let mut b = LateBook::new(cfg());
@@ -398,8 +447,15 @@ mod tests {
         assert_eq!(b.attempt(r, 0), Attempt::Rewant);
         b.refund(r);
         assert_eq!(b.attempt(r, 1), Attempt::Rewant, "still the first try");
+        assert_eq!(b.attempt(r, 101), Attempt::Fetch);
+        assert_eq!(b.attempt(r, 301), Attempt::Fetch);
+        b.refund(r);
+        assert_eq!(b.tries(r), 2);
+        assert_eq!(b.attempt(r, 302), Attempt::Fetch, "the gap runs from 101");
     }
 
+    /// Would catch a book that grows without bound: it holds at most its rows,
+    /// the least recently used out first.
     #[test]
     fn the_book_is_a_bounded_lru() {
         let mut b = LateBook::new(cfg());
@@ -418,6 +474,8 @@ mod tests {
         now: AtomicU64,
         rewants: Mutex<Vec<Vec<StatementId>>>,
         fetches: Mutex<Vec<RowId>>,
+        /// When a try was made (the token `TOKEN_REWANT_ROW`).
+        asks: Mutex<Vec<u64>>,
         fetch_reach: AtomicU32,
         counts: Mutex<Vec<&'static str>>,
     }
@@ -433,6 +491,9 @@ mod tests {
             self.fetch_reach.load(Ordering::Relaxed)
         }
         fn count(&self, token: &'static str) {
+            if token == TOKEN_REWANT_ROW {
+                self.asks.lock().unwrap().push(self.now_ms());
+            }
             self.counts.lock().unwrap().push(token);
         }
         fn now_ms(&self) -> u64 {
@@ -453,6 +514,7 @@ mod tests {
             now: AtomicU64::new(0),
             rewants: Mutex::new(Vec::new()),
             fetches: Mutex::new(Vec::new()),
+            asks: Mutex::new(Vec::new()),
             fetch_reach: AtomicU32::new(0),
             counts: Mutex::new(Vec::new()),
         });
@@ -512,11 +574,113 @@ mod tests {
         r.pass().await;
         assert_eq!(host.fetches.lock().unwrap().len(), 2);
         assert_eq!(host.rewants.lock().unwrap().len(), 2);
-        // Spent: capped, counted, nothing more.
+        // Not yet: the gap after three tries is 400.
         host.now.store(600, Ordering::Relaxed);
         r.pass().await;
-        assert!(host.counts.lock().unwrap().contains(&TOKEN_REWANT_CAPPED));
         assert_eq!(host.fetches.lock().unwrap().len(), 2);
+        // Then again, counted as a retry.
+        host.now.store(800, Ordering::Relaxed);
+        r.pass().await;
+        assert_eq!(host.fetches.lock().unwrap().len(), 3);
+        let counts = host.counts.lock().unwrap();
+        assert_eq!(
+            counts.iter().filter(|t| **t == TOKEN_REWANT_RETRY).count(),
+            3
+        );
+        assert_eq!(
+            counts.iter().filter(|t| **t == TOKEN_REWANT_SLOW).count(),
+            1,
+            "the gap reached its ceiling at the fourth try"
+        );
+    }
+
+    /// The times at which `row` was asked again (re-want or fetch), driving
+    /// a pass every `step` ms up to `until` ms.
+    async fn drive(r: &mut LateReader, host: &Host, from: u64, until: u64, step: u64) {
+        let mut t = from;
+        while t <= until {
+            host.now.store(t, Ordering::Relaxed);
+            r.pass().await;
+            t += step;
+        }
+    }
+
+    fn ask_times(host: &Host) -> Vec<u64> {
+        host.asks.lock().unwrap().clone()
+    }
+
+    /// Would catch the invitee left unseated (#1076): every try reaches a
+    /// session whose peer does not hold the row, so every try is spent, and
+    /// the row is still asked again on the doubling schedule, then once per
+    /// ceiling, for as long as it is listed (past the old 24 h cap's three
+    /// tries), never faster.
+    #[tokio::test]
+    async fn a_row_whose_tries_reach_only_non_holders_is_asked_again_at_the_ceiling() {
+        let (mut r, host, _store, _rows) = setup(&[b"invite"]).await;
+        drive(&mut r, &host, 0, 20_000, 50).await;
+        let at = ask_times(&host);
+        assert_eq!(&at[..5], &[0, 100, 300, 700, 1_500], "{at:?}");
+        for w in at.windows(2) {
+            assert!(
+                w[1] - w[0] >= 100,
+                "never faster than the first gap: {at:?}"
+            );
+            assert!(w[1] - w[0] <= 800, "never left past the ceiling: {at:?}");
+        }
+        // From the ceiling on: one ask per 800 ms, to the end of the run.
+        let tail: Vec<_> = at.windows(2).skip(4).map(|w| w[1] - w[0]).collect();
+        assert!(tail.iter().all(|g| *g == 800), "{tail:?}");
+        assert!(*at.last().unwrap() > 20_000 - 800, "{at:?}");
+        assert!(at.len() > 3, "more than the old cap's three tries");
+        assert_eq!(
+            host.counts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|t| **t == TOKEN_REWANT_SLOW)
+                .count(),
+            1
+        );
+    }
+
+    /// Would catch a row asked after it arrived: once the store holds its
+    /// set the store stops listing it, and no later pass asks for it.
+    #[tokio::test]
+    async fn a_row_that_arrives_stops_being_asked() {
+        let (mut r, host, store, rows) = setup(&[b"arrives", b"never"]).await;
+        drive(&mut r, &host, 0, 1_500, 50).await;
+        // No fetch reaches anyone here, so every try ends in one re-want of
+        // the row's statements.
+        let asked = |host: &Host, bytes: &[u8]| {
+            let ids = vec![store.ids_for(bytes).unwrap().0];
+            host.rewants
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|v| **v == ids)
+                .count()
+        };
+        let before = asked(&host, b"arrives");
+        assert_eq!(before, 5, "0, 100, 300, 700, 1500");
+        store.hold_disclosures(rows[0], vec![vec![1]]);
+        drive(&mut r, &host, 1_550, 10_000, 50).await;
+        assert_eq!(asked(&host, b"arrives"), before, "arrived: never asked");
+        assert!(asked(&host, b"never") > before, "the other is still asked");
+    }
+
+    /// Would catch the ceiling costing memory: past `rows` rows the book
+    /// forgets the least recently used, so every row listed is still asked
+    /// and the book holds at most `rows`.
+    #[tokio::test]
+    async fn the_book_stays_bounded_while_rows_are_asked_at_the_ceiling() {
+        let (mut r, host, _store, _rows) = setup(&[b"a", b"b", b"c", b"d", b"e"]).await;
+        let mut big = cfg();
+        big.pages_per_pass = 8;
+        r.cfg = big.clone();
+        r.book = LateBook::new(big);
+        drive(&mut r, &host, 0, 5_000, 50).await;
+        assert!(r.remembered() <= 3, "{}", r.remembered());
+        assert!(!ask_times(&host).is_empty());
     }
 
     /// Would catch a store that cannot answer being read as an empty list: the
@@ -530,6 +694,7 @@ mod tests {
             now: AtomicU64::new(0),
             rewants: Mutex::new(Vec::new()),
             fetches: Mutex::new(Vec::new()),
+            asks: Mutex::new(Vec::new()),
             fetch_reach: AtomicU32::new(0),
             counts: Mutex::new(Vec::new()),
         });
