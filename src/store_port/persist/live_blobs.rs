@@ -34,6 +34,123 @@ pub(crate) async fn file_row_in(r: &Fixture, bytes: &[u8]) -> (Vec<u8>, RowId) {
     r.put_inline(bytes).await
 }
 
+/// A chunked file row of `bytes` signed by `pen` in the room `group` (whose
+/// founding row is `head`), put through `store`'s port, then its manifest,
+/// head and chunks kept by the store (the producer's path). `key` seals a
+/// private room's file (its row then names a private voice). `tag` makes the
+/// stream id. Returns the row, the stream id and the plan.
+pub(crate) async fn put_chunked_file(
+    store: &PersistStore,
+    pen: &Pen,
+    (group, head): (&str, &[u8; 32]),
+    bytes: &[u8],
+    key: Option<&ciris_persist::ask::chunks::StreamKey>,
+    tag: &[u8],
+) -> (RowId, String, ciris_persist::ask::chunks::PlannedFile) {
+    use ciris_persist::ask::chunks::{plan_file, DEFAULT_CHUNK_BYTES};
+    let stream_id = format!("file-{}", hex::encode(Sha256::digest(tag)));
+    let plan = plan_file(&stream_id, bytes, DEFAULT_CHUNK_BYTES, key).expect("a plan");
+    let voice_head: [u8; 32] = Sha256::digest(b"a private voice head").into();
+    let facts = ContentFacts {
+        kind: GroupKind::Community,
+        group,
+        head,
+        prev: None,
+        further_prev: &[],
+        answers: None,
+        voice: if key.is_some() {
+            RoomVoice::Private(&voice_head)
+        } else {
+            RoomVoice::Public
+        },
+        asserted_at_ms: now_ms(),
+    };
+    let body = if key.is_some() {
+        FileBody::Private {
+            epoch: 0,
+            minter: &pen.iss,
+            sealed: b"sealed descriptor",
+        }
+    } else {
+        FileBody::Public {
+            format: "application/octet-stream",
+            name: "chunked.bin",
+            codec: None,
+        }
+    };
+    let draft = file_row(
+        pen,
+        ProduceAddress::Stream(&stream_id),
+        plan.size,
+        None,
+        &body,
+        &facts,
+    )
+    .expect("a file row");
+    let statement = store.engine.sign_blind_draft(&draft).await.expect("signed");
+    let (_, row) = store
+        .id_of(&statement)
+        .await
+        .unwrap()
+        .expect("a row statement");
+    let out = store
+        .put(Arc::from(&statement[..]), None)
+        .await
+        .expect("put");
+    assert!(
+        matches!(
+            out,
+            PutOutcome::Admitted | PutOutcome::AlreadyHeld | PutOutcome::Held { .. }
+        ),
+        "the file row is kept: {out:?}"
+    );
+    store
+        .keep_planned(&row, &stream_id, &plan)
+        .await
+        .expect("the producer keeps its own file");
+    (row, stream_id, plan)
+}
+
+/// `store` signs its own `here` for each of `ids` of `row` and puts it.
+pub(crate) async fn sign_here(store: &PersistStore, row: &RowId, ids: &[BlobId]) {
+    use crate::store_port::{OwnReceipt, ReceiptState};
+    for id in ids {
+        let OwnReceipt::Draft(d) = store
+            .own_blob_receipt(row, id, ReceiptState::Here)
+            .await
+            .expect("a receipt draft")
+        else {
+            panic!("a public room's receipt is the node key's");
+        };
+        let st = store.sign_blob_receipt(&d).await.expect("signed");
+        let out = store.put(st, None).await.expect("the receipt is put");
+        assert!(
+            matches!(out, PutOutcome::Admitted | PutOutcome::AlreadyHeld),
+            "{out:?}"
+        );
+    }
+}
+
+impl Fixture {
+    /// [`put_chunked_file`] in this room, by its founder.
+    pub(crate) async fn put_chunked(
+        &self,
+        bytes: &[u8],
+        key: Option<&ciris_persist::ask::chunks::StreamKey>,
+        tag: &[u8],
+    ) -> (RowId, String, ciris_persist::ask::chunks::PlannedFile) {
+        put_chunked_file(
+            &self.live.store,
+            &self.pen,
+            (&self.group, &self.head),
+            bytes,
+            key,
+            tag,
+        )
+        .await
+    }
+}
+
 /// Keep `bytes` for `row` through the port's `adopt_blobs`.
 pub(crate) async fn adopt_bytes(store: &PersistStore, row: &RowId, bytes: &[u8]) {
     let out = store.adopt_blobs(row, &[adopt(bytes)]).await.unwrap();
@@ -567,7 +684,7 @@ async fn store_port_live_blobs_a_backdated_founding_is_held_on_the_covering_reco
 
 /// Every statement `from` holds, offered to `to` through `apply` as `peer`.
 /// Three passes, so a row that waits on another lands once its cause is in.
-async fn copy_rows(from: &PersistStore, to: &PersistStore, peer: &PeerRef) {
+pub(crate) async fn copy_rows(from: &PersistStore, to: &PersistStore, peer: &PeerRef) {
     let mut pending = Vec::new();
     let mut cur = None;
     loop {

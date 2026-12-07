@@ -17,14 +17,18 @@
 //! | `since` | `FederationDirectory::edition2_statements_since` |
 //! | `held_reason` | `ask::admit::lacks` (the rows its refs name that are not held), then `Engine::edition2_held_reason`; a statement held on a key is `waits_on_key_covering_record` or `waits_on_key_proof` |
 //! | `id_of` | `receipts::statement_id_of` and `RowId::of_statement` (pure) |
-//! | `blob_plan`, `plan_chunks` | `ask::blobs::file_row_of` (inline files only; a chunked file answers `Unavailable`) |
-//! | `has_blobs` | `ask::blobs::has` |
-//! | `may_serve_blob` | `ask::blobs::may_serve` (asked every time, never cached; `Undecided` is a wait by a fixed token) (a row not held is the store's own `Waiting`; a withdrawn file's bytes are cut by the store when the withdraw is admitted) |
-//! | `get_blob` | `ask::blobs::get` |
-//! | `adopt_blobs` | `Engine::put_file_bytes` (inline files only) |
+//! | `blob_plan`, `plan_chunks` | `ask::blobs::file_row_of`; a chunked file's from `Engine::file_plan` and `Engine::file_chunks` (the stored and the plaintext lengths, which differ for a private room's file); no file row: `ask::rows::load_row` tells a row not held (a wait) from a held row that is not a file (`blob_row_not_a_file`, final) |
+//! | `has_blobs` | `ask::blobs::has`; a chunk or manifest is held only at its place (`Engine::file_blobs_of`, `Engine::file_holdings`) |
+//! | `may_serve_blob` | `ask::blobs::may_serve` (asked every time, never cached; `Undecided` is a wait by a fixed token) (a row not held is the store's own `Waiting`; a withdrawn file's bytes are cut by the store when the withdraw is admitted); a chunked file's: `ask::audience::may_receive`, then the length by `Engine::blob_len` (no body is read) |
+//! | `get_blob` | `ask::blobs::get`; a chunked file's manifest with its head (`Engine::file_manifest`, `Engine::file_head`) |
+//! | `may_offer_blob`, `may_receive_blob` | `ask::blobs::may_offer_blob` / `may_receive_blob`; a chunked file's blob (found by `Engine::file_blobs_of`, read from the store on every call) by `Engine::may_offer_file_blob` / `may_receive_file_blob` |
+//! | `adopt_blobs` | `Engine::put_file_bytes`; a chunked file's manifest by `Engine::put_file_manifest`, each chunk at every position its manifest names by `Engine::put_file_chunk` |
+//! | `holders_of` | `Engine::file_holders` (node keys with a `here` in force for the file's root object, this node left out, at most 64; no manifest yet, a row not held and bytes in the row are waits) |
+//! | `owed_blobs` | `Engine::owed_files` with the wire's size bound (a work list; each pull is still gated) |
+//! | `received_by` | `Engine::file_received_by` (node keys with a `here` in force for every stored object of the file) |
 //! | `read_plain` | `may_serve`, then `get`, for a PUBLIC inline file; a sealed file is the final refusal `blob_sealed_not_plain`, never its sealed bytes |
 //! | `begin_blob`, `write_part`, `finish_blob`, `abort_blob` | one-shot: parts are assembled in memory under the backend's `inline_bytes_cap` (bounded in size, parts and open writers); `finish_blob` hands the whole to `Engine::park_file_bytes`, and the store keeps it when a file row naming its digest is admitted through either put (a full park is a wait, `blob_park_full`; over the cap is `blob_over_inline_cap`); inline files only |
-//! | `holders_of`, `owed_blobs`, `received_by`, `may_show_address`, `audience` | not built at this pin: `Unavailable` |
+//! | `may_show_address`, `audience` | not built at this pin: `Unavailable` |
 //!
 //! Row ids the engine does not hand back beside a statement are computed by
 //! the engine's own pure function `RowId::of_statement` from the statement's
@@ -292,6 +296,14 @@ pub struct PersistCounters {
 }
 
 impl PersistStore {
+    /// A new adapter over this one's engine: what a restarted node has (the
+    /// store's rows, none of the adapter's memory). Test only.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn reopened(&self) -> Self {
+        Self::new(Arc::clone(&self.engine))
+    }
+
     /// Wrap an open engine.
     pub fn new(engine: Arc<Engine>) -> Self {
         Self {
@@ -1701,8 +1713,8 @@ impl StorePort for PersistStore {
         self.plan_chunks_impl(row, from_seq, limit).await
     }
 
-    async fn holders_of(&self, _row: &RowId) -> Result<Holders, PortError> {
-        unavailable("holders_of")
+    async fn holders_of(&self, row: &RowId) -> Result<Holders, PortError> {
+        self.holders_of_impl(row).await
     }
 
     async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
@@ -1732,10 +1744,11 @@ impl StorePort for PersistStore {
 
     async fn owed_blobs(
         &self,
-        _after: Option<RowId>,
-        _limit: usize,
+        after: Option<RowId>,
+        limit: usize,
+        max_size: Option<u64>,
     ) -> Result<Vec<RowId>, PortError> {
-        unavailable("owed_blobs")
+        self.owed_blobs_impl(after, limit, max_size).await
     }
 
     async fn read_plain(
@@ -1777,8 +1790,8 @@ impl StorePort for PersistStore {
         Ok(())
     }
 
-    async fn received_by(&self, _row: &RowId) -> Result<Vec<PeerRef>, PortError> {
-        unavailable("received_by")
+    async fn received_by(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+        self.received_by_impl(row).await
     }
 
     async fn audience(&self, _id: &StatementId) -> Result<Option<Audience>, PortError> {
@@ -2930,9 +2943,11 @@ mod mls;
 #[cfg(test)]
 pub(crate) mod live_blobs;
 #[cfg(test)]
-mod live_call;
+pub(crate) mod live_call;
 #[cfg(test)]
 mod live_disclosure;
+#[cfg(test)]
+pub(crate) mod live_files;
 #[cfg(all(test, feature = "rooms-mls"))]
 mod live_mls;
 #[cfg(test)]

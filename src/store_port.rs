@@ -1393,16 +1393,20 @@ pub trait StorePort: Send + Sync + 'static {
     }
 
     /// Rows whose bytes this node should hold and does not, after `after` in
-    /// row-id order, at most `limit`.
+    /// row-id order, at most `limit`, none whose file is larger than
+    /// `max_size` (`None`: no bound). A work list, never a permission: each
+    /// pull is still gated.
     ///
-    /// Waits on: persist's blob read set (none named yet). The default answers `Unavailable` (a wait), never a
-    /// default answer.
+    /// Waits on: nothing at the real adapter's pin (persist
+    /// `Engine::owed_files`). The default answers `Unavailable` (a wait), never
+    /// a default answer.
     async fn owed_blobs(
         &self,
         after: Option<RowId>,
         limit: usize,
+        max_size: Option<u64>,
     ) -> Result<Vec<RowId>, PortError> {
-        let _ = (after, limit);
+        let _ = (after, limit, max_size);
         Err(PortError::Unavailable("owed_blobs not provided".to_owned()))
     }
 

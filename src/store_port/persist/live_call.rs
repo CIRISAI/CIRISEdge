@@ -80,9 +80,64 @@ async fn found_room_for(a: &RealNode, b: &RealNode) -> (String, [u8; 32]) {
     (t, g)
 }
 
+/// A room `nodes[0]` founds with every one of `nodes` as a member, on every
+/// engine: each member voices the founding row and the voices are carried to
+/// every node. Every key record must already be held at every node. Returns
+/// the room's text and its founding row.
+pub(crate) async fn found_room_of(
+    nodes: &[&RealNode],
+) -> (String, ciris_persist::federation::edition2::names::RowId) {
+    let at = chrono::Utc::now();
+    let a = nodes[0];
+    let founded = a
+        .store
+        .engine
+        .state_community_founding(CommunityFounding {
+            name: "file room".into(),
+            members: nodes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| CommunityMember {
+                    key_id: n.key.clone(),
+                    joined_at: at,
+                    role: (i == 0)
+                        .then(|| ciris_persist::federation::admission::MEMBER_ROLE_FOUNDER.into()),
+                })
+                .collect(),
+            founded_at: at,
+            consensus_protocol: "majority".into(),
+            policy_blob: None,
+            charter_digest: String::new(),
+        })
+        .await
+        .expect("the room is founded");
+    let StatementOutcome::Row { row_id, .. } = founded.outcome else {
+        panic!("the founding lands: {:?}", founded.outcome)
+    };
+    let row = RowId(row_id.0);
+    let hex = row.0.iter().fold(String::new(), |mut h, b| {
+        use std::fmt::Write as _;
+        let _ = write!(h, "{b:02x}");
+        h
+    });
+    for n in &nodes[1..] {
+        copy_row(a, n, &row).await;
+        n.store
+            .engine
+            .voice_held_row(&hex, None)
+            .await
+            .expect("a member voices the founding row");
+        copy_row(n, a, &row).await;
+    }
+    for n in &nodes[1..] {
+        copy_row(a, n, &row).await;
+    }
+    (founded.group_id, row_id)
+}
+
 /// [`found_room_for`], and the founding row (a content row names it as its
 /// head).
-pub(super) async fn found_room_with_head(
+pub(crate) async fn found_room_with_head(
     a: &RealNode,
     b: &RealNode,
 ) -> (

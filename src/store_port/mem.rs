@@ -1450,8 +1450,9 @@ impl StorePort for MemStore {
         &self,
         after: Option<RowId>,
         limit: usize,
+        max_size: Option<u64>,
     ) -> Result<Vec<RowId>, PortError> {
-        self.b_owed(after, limit)
+        self.b_owed(after, limit, max_size)
     }
 
     async fn read_plain(

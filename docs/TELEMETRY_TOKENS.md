@@ -16,6 +16,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_disc_fetch` | `src/blob/wire.rs` |
 | `blob_disc_miss` | `src/blob/wire.rs` |
 | `blob_disc_piece` | `src/blob/wire.rs` |
+| `blob_holders_no_manifest` | `src/store_port/persist/blobs.rs` |
 | `blob_inline_size_exceeded` | `src/store_port/persist/blobs.rs` |
 | `blob_manifest_bundle_malformed` | `src/store_port/persist/blobs/chunks.rs` |
 | `blob_miss` | `src/blob/wire.rs` |
@@ -47,12 +48,15 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_pull_plan_unusable` | `src/blob/pull.rs` |
 | `blob_pull_rewant_link_folded` | `src/mesh/wire/blob.rs` |
 | `blob_pull_rewant_silence` | `src/blob/pull.rs` |
+| `blob_pull_silence_spill` | `src/blob/pull.rs` |
 | `blob_pull_silent_retired` | `src/blob/pull.rs` |
 | `blob_pull_stale` | `src/blob/pull.rs` |
 | `blob_pull_stale_batch` | `src/blob/pull.rs` |
 | `blob_pull_store_mismatch` | `src/blob/pull.rs` |
 | `blob_receipt_no_signer` | `src/store_port/persist/blobs.rs` |
 | `blob_receipt_not_the_digest` | `src/store_port/mem/blob.rs` |
+| `blob_received_no_manifest` | `src/store_port/persist/blobs.rs` |
+| `blob_row_not_a_file` | `src/store_port/persist/blobs.rs` |
 | `blob_sealed_not_plain` | `src/store_port/persist/blobs.rs` |
 | `blob_serve_absent` | `src/blob/serve.rs` |
 | `blob_serve_answered_defer` | `src/blob/serve.rs` |
@@ -81,6 +85,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_wire_gate_wait` | `src/mesh/wire/blob.rs` |
 | `blob_wire_inbox_spill` | `src/mesh/wire/blob.rs` |
 | `blob_wire_link_unknown` | `src/mesh/wire/blob.rs` |
+| `blob_wire_owed_scan_coalesced` | `src/mesh/wire/blob.rs` |
+| `blob_wire_owed_scan_ran` | `src/mesh/wire/blob.rs` |
 | `blob_wire_pacer_refused` | `src/mesh/wire/blob.rs` |
 | `blob_wire_send_failed` | `src/mesh/wire/blob.rs` |
 | `blob_wire_store_unavailable` | `src/mesh/wire/blob.rs` |
@@ -831,4 +837,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-822 tokens.
+828 tokens.

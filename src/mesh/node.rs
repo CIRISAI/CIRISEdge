@@ -1080,6 +1080,8 @@ impl Mesh {
         let (pairing_tx, pairing_rx) = mpsc::channel(PAIRING_QUEUE);
         session.shaping = shaping.is_some();
         let own_shaped_only = shaping.as_ref().is_some_and(|p| p.shaped_only);
+        // The node's device class, for the blob plane's owed-scan bound.
+        let own_class = shaping.as_ref().map(|p| p.class);
         let (shape_tx, shape_cmd_rx) = match &shaping {
             Some(_) => {
                 let (t, r) = mpsc::channel::<ShapeCmd>(SHAPE_CMDS);
@@ -1360,7 +1362,8 @@ impl Mesh {
                     () = wait_true(&mut sd) => {}
                 }
             });
-            if let Some(bcfg) = wire.blob.take() {
+            if let Some(mut bcfg) = wire.blob.take() {
+                bcfg.device_class = bcfg.device_class.or(own_class);
                 let hub: Arc<dyn BlobHub> = Arc::new(RuntimeHub {
                     sh: Arc::clone(&sh),
                 });

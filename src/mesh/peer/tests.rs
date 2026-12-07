@@ -1218,8 +1218,9 @@ impl StorePort for Gate {
         &self,
         after: Option<RowId>,
         limit: usize,
+        max_size: Option<u64>,
     ) -> Result<Vec<RowId>, PortError> {
-        self.inner.owed_blobs(after, limit).await
+        self.inner.owed_blobs(after, limit, max_size).await
     }
     async fn read_plain(
         &self,

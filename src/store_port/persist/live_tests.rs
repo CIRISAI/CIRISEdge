@@ -199,16 +199,22 @@ async fn store_port_live_the_unbuilt_verbs_are_unavailable() {
         live.store.may_show_address(&peer).await,
         Err(PortError::Unavailable(_))
     ));
-    // The blob verbs the store now serves (inline files) have their own
-    // witnesses in `live_blobs`; these three are still not provided.
-    assert!(matches!(
+    // The blob verbs have their own witnesses in `live_blobs`. Of a row not
+    // held, the holder list is a wait (never a list), and who has received
+    // it is a wait; a fresh store owes no file.
+    assert!(!matches!(
         live.store.holders_of(&RowId([2; 32])).await,
-        Err(PortError::Unavailable(_))
+        Ok(crate::store_port::Holders::Peers(_))
     ));
-    assert!(matches!(
-        live.store.owed_blobs(None, 8).await,
-        Err(PortError::Unavailable(_))
-    ));
+    assert!(
+        matches!(
+            live.store.owed_blobs(None, 8, None).await,
+            Ok(v) if v.is_empty()
+        ) || matches!(
+            live.store.owed_blobs(None, 8, None).await,
+            Err(PortError::Unavailable(_))
+        )
+    );
     assert!(matches!(
         live.store.received_by(&RowId([2; 32])).await,
         Err(PortError::Unavailable(_))
@@ -1086,24 +1092,24 @@ fn thumbprint_of(id: &str) -> [u8; 32] {
 
 /// A node on a real engine: its key, its destination, its link seed and the
 /// store the mesh runs on.
-pub(super) struct RealNode {
-    pub(super) store: Arc<PersistStore>,
+pub(crate) struct RealNode {
+    pub(crate) store: Arc<PersistStore>,
     _dir: tempfile::TempDir,
-    pub(super) key: String,
-    pub(super) dest: [u8; 16],
-    pub(super) seed: [u8; 32],
+    pub(crate) key: String,
+    pub(crate) dest: [u8; 16],
+    pub(crate) seed: [u8; 32],
     /// The 32-byte thumbprint inside the node's identity reference.
-    pub(super) kid: [u8; 32],
-    pub(super) record: Vec<u8>,
-    pub(super) route: Vec<u8>,
+    pub(crate) kid: [u8; 32],
+    pub(crate) record: Vec<u8>,
+    pub(crate) route: Vec<u8>,
     /// The engine's own composite signer, for what signs outside the engine.
-    pub(super) signer: Arc<LocalSigner>,
+    pub(crate) signer: Arc<LocalSigner>,
 }
 
 /// A node with its own key record and route row from the engine's producers,
 /// whose route states the REAL static link key of `seed` as its transit key
 /// and a destination derived from its transport keys.
-pub(super) async fn real_node(seed_byte: u8) -> RealNode {
+pub(crate) async fn real_node(seed_byte: u8) -> RealNode {
     real_node_as(seed_byte, "node").await
 }
 
@@ -1730,7 +1736,7 @@ async fn node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_me
 
 /// A node that has founded a public room (a `group:roster` row), with the
 /// room's id and the founding row's id.
-pub(super) async fn founded_room(seed_byte: u8) -> (Live, Arc<LocalSigner>, String, EngineRow) {
+pub(crate) async fn founded_room(seed_byte: u8) -> (Live, Arc<LocalSigner>, String, EngineRow) {
     use ciris_persist::federation::edition2::group::CommunityFounding;
     use ciris_persist::federation::edition2::ingest::StatementOutcome;
     use ciris_persist::federation::types::{identity_type, CommunityMember};

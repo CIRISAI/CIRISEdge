@@ -1,12 +1,12 @@
-//! The blob verbs of the real adapter, for INLINE files (a file row that
+//! The blob verbs of the real adapter: INLINE files (a file row that
 //! carries a `digest`; the bytes are one blob, at most the store's inline
-//! cap). A chunked file (`stream_id`) is not served by the store at this pin
-//! and answers `Unavailable` here.
+//! cap) here, CHUNKED files (a `stream_id`: a manifest and its chunks) in
+//! [`chunks`].
 //!
-//! Edge never reads a row. Every placement, address and withdrawal answer
-//! is the store's (`ask::blobs`); this module only maps the answers onto
-//! the port's types and holds the one thing the store has no door for: the
-//! parts of a blob being written, until they are whole.
+//! Edge never reads a row. Every placement, address, holder and withdrawal
+//! answer is the store's (`ask::blobs`, `ask::chunks`); this module only maps
+//! the answers onto the port's types and holds the one thing the store has no
+//! door for: the parts of a blob being written, until they are whole.
 //!
 //! Writing is one-shot at this pin (`Engine::put_file_bytes` keeps bytes for
 //! a HELD file row, hashed by the store). The parts are assembled in memory
@@ -22,7 +22,9 @@ use ciris_persist::ask::blobs::{
     self as eb, BlobPlaneError, FileAddress, FileRow, MayServe as EngineMayServe, ParkRefusal,
     PutOutcome as EnginePut,
 };
+use ciris_persist::ask::chunks::Holders as EngineHolders;
 use ciris_persist::ask::produce::{Pen, RoomVoice};
+use ciris_persist::ask::rows::{load_row, Loaded};
 use ciris_persist::engine::BackendDispatch;
 use ciris_persist::federation::custody_ack::CustodyState;
 use ciris_persist::federation::edition2::emit::Draft;
@@ -35,7 +37,7 @@ use super::{
     PersistStore, PortError, ReadAnswer, RefusalName, RowId, WaitKind, AUDIENCE_WAITING,
 };
 use crate::store_port::{
-    BlobId, BlobLink, BlobVerdict, BlobWait, BlobWriter, ChunkEntry, MayServe, OwnReceipt,
+    BlobId, BlobLink, BlobVerdict, BlobWait, BlobWriter, ChunkEntry, Holders, MayServe, OwnReceipt,
     PlanHead, PlanStep, Published, ReceiptDraft, ReceiptState, WriteOutcome,
     BLOB_WORD_BYTES_IN_ROW,
 };
@@ -76,8 +78,17 @@ pub const BLOB_NOT_HELD: &str = crate::store_port::MAY_SERVE_NOT_HELD;
 /// A private room's file: the store never opens the sealed bytes, so no
 /// later ask answers differently. Final.
 pub const BLOB_SEALED: &str = "blob_sealed_not_plain";
-/// A chunked file: not served by the store at this pin.
+/// A chunked file asked of a verb that answers inline files only.
 pub const BLOB_CHUNKED: &str = "blob_chunked_not_served";
+/// A row held here that is not a file row: a pull of it ends by this name
+/// (CIRISEdge#1068).
+pub const BLOB_ROW_NOT_A_FILE: &str = "blob_row_not_a_file";
+/// The holders of a chunked file cannot be read before its manifest is held
+/// (a receipt names a digest, not the file row): a wait.
+pub const HOLDERS_NO_MANIFEST: &str = "blob_holders_no_manifest";
+/// Who has received a file cannot be read before its manifest is held: a
+/// wait.
+pub const RECEIVED_NO_MANIFEST: &str = "blob_received_no_manifest";
 /// A blob call over a bound the port states.
 pub const BLOB_OVER_PORT_BOUND: &str = "blob_over_port_bound";
 /// The node has no signer that can sign a receipt: a wait, never a refusal.
@@ -103,8 +114,8 @@ struct Inner {
 #[derive(Default)]
 pub struct BlobState {
     inner: Mutex<Inner>,
-    /// The blob ids of chunked files planned here, with their rows.
-    chunks: chunks::ChunkIndex,
+    /// The stream addresses of chunked files seen here, with their rows.
+    streams: chunks::StreamMemo,
 }
 
 impl BlobState {
@@ -310,6 +321,52 @@ pub fn adopt_fault(e: &BlobPlaneError) -> Result<AdoptOutcome, PortError> {
     }
 }
 
+/// The store's holders of a file as the port's. `NoManifest` and a row not
+/// held are waits; `BytesInRow` is a wait too, by the store's word: the
+/// plan ends that pull (`bytes_in_row`), and a holder list never does.
+pub fn holders_answer(row: &RowId, h: &EngineHolders) -> Holders {
+    match h {
+        EngineHolders::Nodes(keys) => {
+            Holders::Peers(keys.iter().map(|k| PeerRef::new(k)).collect())
+        }
+        EngineHolders::NoManifest => {
+            Holders::Waiting(WaitKind::Other(Arc::from(HOLDERS_NO_MANIFEST)))
+        }
+        EngineHolders::BytesInRow => {
+            Holders::Waiting(WaitKind::Other(Arc::from(BLOB_WORD_BYTES_IN_ROW)))
+        }
+        EngineHolders::NoFileRow => Holders::Waiting(WaitKind::MissingRow(*row)),
+    }
+}
+
+/// The store's "received by" of a file as the port's: the node keys with a
+/// `here` in force for every stored object of it. A file whose bytes ride in
+/// its row has no receipts (empty); a manifest or a row not held yet is a
+/// wait.
+pub fn received_answer(h: &EngineHolders) -> Result<Vec<PeerRef>, PortError> {
+    match h {
+        EngineHolders::Nodes(keys) => Ok(keys.iter().map(|k| PeerRef::new(k)).collect()),
+        EngineHolders::BytesInRow => Ok(Vec::new()),
+        EngineHolders::NoManifest => Err(PortError::Unavailable(RECEIVED_NO_MANIFEST.to_owned())),
+        EngineHolders::NoFileRow => Err(PortError::Unavailable(BLOB_NOT_HELD.to_owned())),
+    }
+}
+
+/// The plan of a row the store holds no file row for: not held yet is a
+/// wait on the row; held as a row of another kind (or an object) is the
+/// final `blob_row_not_a_file` (CIRISEdge#1068). A held row that is not
+/// presentable yet may still become a file row: a wait.
+pub fn plan_without_file(row: &RowId, loaded: &Loaded) -> PlanStep {
+    match loaded {
+        Loaded::Row(_) | Loaded::Object { .. } => {
+            PlanStep::No(RefusalName::new(BLOB_ROW_NOT_A_FILE))
+        }
+        Loaded::Absent | Loaded::NotPresentable { .. } => {
+            PlanStep::Waiting(WaitKind::MissingRow(*row))
+        }
+    }
+}
+
 /// What `read_plain` answers for a sealed (private) file: a final refusal.
 /// The store never opens a private file, so a caller must not poll.
 pub fn sealed_answer() -> ReadAnswer {
@@ -438,20 +495,36 @@ impl PersistStore {
             .map_err(|e| plane_error(&e))
     }
 
+    /// The length of a stored object without its body (persist 62.2.0,
+    /// CIRISEdge#1069): what a serve sends and the digest hashes.
     async fn held_len(&self, sha: &[u8; 32]) -> Result<Option<usize>, PortError> {
-        Ok(self.blob_bytes(sha).await?.map(|b| b.len()))
+        Ok(self
+            .engine
+            .blob_len(sha)
+            .await
+            .map_err(|e| plane_error(&e))?
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX)))
     }
 
     async fn blob_bytes(&self, sha: &[u8; 32]) -> Result<Option<Vec<u8>>, PortError> {
         with_backend!(self, b => eb::get(b, sha).await.map_err(|e| plane_error(&e)))
     }
 
+    /// Which of `shas` the store holds bytes for, in order.
+    async fn stored_has(&self, shas: &[[u8; 32]]) -> Result<Vec<bool>, PortError> {
+        with_backend!(self, b => eb::has(b, shas).await.map_err(|e| plane_error(&e)))
+    }
+
     pub(super) async fn blob_plan_impl(&self, row: &RowId) -> Result<PlanStep, PortError> {
         let Some(f) = self.file_row(row).await? else {
-            return Ok(PlanStep::Waiting(WaitKind::MissingRow(*row)));
+            let dir = self.dir();
+            let loaded = load_row(dir.as_ref(), &EngineRowId(row.0))
+                .await
+                .map_err(|_| PortError::Unavailable("blob_plane_rows".to_owned()))?;
+            return Ok(plan_without_file(row, &loaded));
         };
         if let FileAddress::Stream(sid) = &f.address {
-            return self.chunk_plan(row, &f, sid).await;
+            return self.chunk_plan(row, sid).await;
         }
         plan_of(&f)
     }
@@ -476,22 +549,51 @@ impl PersistStore {
         if ids.len() > crate::store_port::MAX_HAS_BLOBS {
             return Err(PortError::Unavailable(BLOB_OVER_PORT_BOUND.to_owned()));
         }
-        let chunked = self.chunk_has(ids).await?;
-        let rest: Vec<[u8; 32]> = ids
-            .iter()
-            .zip(&chunked)
-            .filter(|(_, c)| c.is_none())
-            .map(|(i, _)| i.0)
-            .collect();
-        let mut inline = if rest.is_empty() {
-            Vec::new().into_iter()
-        } else {
-            with_backend!(self, b => eb::has(b, &rest).await.map_err(|e| plane_error(&e)))?
-                .into_iter()
-        };
-        Ok(chunked
+        self.blobs_held(ids).await
+    }
+
+    /// Who holds `row`'s bytes, by the receipts in force this node holds,
+    /// this node left out (persist `Engine::file_holders`).
+    pub(super) async fn holders_of_impl(&self, row: &RowId) -> Result<Holders, PortError> {
+        let me = self.own_key().await?;
+        let h = self
+            .engine
+            .file_holders(&me, &EngineRowId(row.0))
+            .await
+            .map_err(|e| chunks::chunk_error(&e))?;
+        Ok(holders_answer(row, &h))
+    }
+
+    /// The nodes that have received the whole of `row`, this node included
+    /// (persist `Engine::file_received_by`).
+    pub(super) async fn received_by_impl(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+        let h = self
+            .engine
+            .file_received_by(&EngineRowId(row.0))
+            .await
+            .map_err(|e| chunks::chunk_error(&e))?;
+        received_answer(&h)
+    }
+
+    /// The files this node holds the row of and not the whole bytes, after
+    /// `after`, at most `limit`, none over `max_size`, none this node dropped
+    /// on purpose (its own `none` in force, so an evicted file is not pulled
+    /// again) (persist `Engine::owed_files`). A work list: each pull is still
+    /// gated.
+    pub(super) async fn owed_blobs_impl(
+        &self,
+        after: Option<RowId>,
+        limit: usize,
+        max_size: Option<u64>,
+    ) -> Result<Vec<RowId>, PortError> {
+        let me = self.own_key().await?;
+        Ok(self
+            .engine
+            .owed_files(&me, after.map(|r| EngineRowId(r.0)), limit, max_size)
+            .await
+            .map_err(|e| chunks::chunk_error(&e))?
             .into_iter()
-            .map(|c| c.unwrap_or_else(|| inline.next().unwrap_or(false)))
+            .map(|o| RowId(o.row.0))
             .collect())
     }
 
@@ -524,11 +626,14 @@ impl PersistStore {
         self.serve_answer(peer, row, &id.0).await
     }
 
+    /// A stored blob by its digest (an inline file's, or a chunk), else a
+    /// chunked file's manifest with its head (asked by its stream's address
+    /// or its digest).
     pub(super) async fn get_blob_impl(&self, id: &BlobId) -> Result<Option<Arc<[u8]>>, PortError> {
-        if self.chunk_member(id).is_some() {
-            return Ok(self.chunk_bytes(id).await?.map(Arc::from));
+        if let Some(b) = self.blob_bytes(&id.0).await? {
+            return Ok(Some(Arc::from(b)));
         }
-        Ok(self.blob_bytes(&id.0).await?.map(Arc::from))
+        Ok(self.manifest_bytes(id).await?.map(Arc::from))
     }
 
     pub(super) async fn adopt_blobs_impl(
@@ -654,8 +759,10 @@ impl PersistStore {
         link: &BlobLink,
         bytes_held: bool,
     ) -> Result<BlobVerdict, PortError> {
-        if self.chunk_member(id).is_some() {
-            return self.chunk_gate(peer, id, link, Some(bytes_held)).await;
+        if let Some(place) = self.chunk_place(id).await? {
+            return self
+                .chunk_gate(peer, place, id, link, Some(bytes_held))
+                .await;
         }
         let me = self.own_key().await?;
         let peer_key = peer.0.to_string();
@@ -679,8 +786,8 @@ impl PersistStore {
         id: &BlobId,
         link: &BlobLink,
     ) -> Result<BlobVerdict, PortError> {
-        if self.chunk_member(id).is_some() {
-            return self.chunk_gate(from, id, link, None).await;
+        if let Some(place) = self.chunk_place(id).await? {
+            return self.chunk_gate(from, place, id, link, None).await;
         }
         let me = self.own_key().await?;
         let from_key = from.0.to_string();
@@ -706,8 +813,8 @@ impl PersistStore {
         let Some(f) = self.file_row(row).await? else {
             return Err(PortError::Unavailable(BLOB_NOT_HELD.to_owned()));
         };
-        if matches!(f.address, FileAddress::Stream(_)) {
-            return self.chunk_receipt(row, &f, id, state).await;
+        if let FileAddress::Stream(sid) = &f.address {
+            return self.chunk_receipt(row, &f, sid, id, state).await;
         }
         match &f.address {
             FileAddress::Digest(d) if d == &id.0 => {}
