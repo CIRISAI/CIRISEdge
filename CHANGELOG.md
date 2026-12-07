@@ -21,8 +21,9 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   transport-bearing route (a split home) used to start and then churn its links
   (`mesh_peer_no_route_after_hello`, `mesh_peer_promotion_timeout`). It now refuses to start
   with `mesh_node_own_route_not_node` (`own_key_not_a_node`, or `own_route_of_another_key`
-  when the route is not the key's own). A key the store cannot yet type is
-  `mesh_node_own_route_waiting` (`own_key_type_waiting`), never "not a node". New store verb
+  when the route is not the key's own). Only those two certain answers refuse: a key the store
+  cannot type yet (its own records give no one type) is never "not a node"; the node starts,
+  counts `mesh_node_own_key_type_waiting` once and logs one warning. New store verb
   `StorePort::transit_key` (persist: the key's own records' `identity_type`, and the route
   row's occurrence key; the default answers `Unavailable`). `MemStore` reads a key a route is
   installed for as a node unless `set_key_types` says otherwise.

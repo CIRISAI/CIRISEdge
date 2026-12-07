@@ -137,8 +137,8 @@ use crate::onion::hop_key::OwnHopKey;
 use crate::onion::liveness::LivenessEvidence;
 use crate::rooms::store::RoomStateStore;
 use crate::store_port::{
-    ContactCode, MayShow, NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RouteWait,
-    RowId, StatementId, StorePort, TransitKey,
+    ContactCode, MayShow, NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RowId,
+    StatementId, StorePort, TransitKey, WaitKind,
 };
 use crate::transport::lifecycle::{Lifecycle, Task};
 
@@ -484,9 +484,10 @@ pub struct MeshConfig {
 pub const OWN_KEY_NOT_A_NODE: &str = "own_key_not_a_node";
 /// [`MeshError::OwnRouteNotNode`]: the own route is a route of another key.
 pub const OWN_ROUTE_OF_ANOTHER_KEY: &str = "own_route_of_another_key";
-/// [`MeshError::OwnRouteWaiting`]'s token when the store cannot yet say
-/// whether this node's key is a node key.
-pub const OWN_KEY_TYPE_WAITING: &str = "own_key_type_waiting";
+/// Count: the node started while the store could not yet say whether its
+/// key is a node key (#1082). Only the two certain answers refuse a start; a
+/// wait starts, is counted once and is logged once.
+pub const TOKEN_OWN_KEY_TYPE_WAITING: &str = "mesh_node_own_key_type_waiting";
 
 /// Every refusal of the runtime. [`Self::token`] is the telemetry name.
 #[derive(Debug, thiserror::Error)]
@@ -1006,23 +1007,20 @@ impl Mesh {
         };
         // Only a node key is a transit identity (#1082): a route of `me` is
         // used only where `me` is a node key and the route is `me`'s. The
-        // store reads the identity type; an unknown key is a wait, not a
-        // refusal.
-        if let Some(r) = route.as_ref() {
-            match store.transit_key(&me, &r.row_id).await? {
-                TransitKey::Node => {}
+        // store reads the identity type. Only its two certain answers refuse
+        // the start; a wait starts (counted and logged below), so a node is
+        // never kept down by what the store cannot say yet.
+        let key_type_wait = match route.as_ref() {
+            Some(r) => match store.transit_key(&me, &r.row_id).await? {
+                TransitKey::Node => None,
                 TransitKey::NotANode => return Err(MeshError::OwnRouteNotNode(OWN_KEY_NOT_A_NODE)),
                 TransitKey::OtherKey => {
                     return Err(MeshError::OwnRouteNotNode(OWN_ROUTE_OF_ANOTHER_KEY));
                 }
-                TransitKey::Waiting(_) => {
-                    return Err(MeshError::OwnRouteWaiting(RouteWait {
-                        token: OWN_KEY_TYPE_WAITING,
-                        count: 1,
-                    }));
-                }
-            }
-        }
+                TransitKey::Waiting(w) => Some(w),
+            },
+            None => None,
+        };
         match (own_policy, route.as_ref()) {
             (OwnRoute::Pinned { .. }, None) => {
                 return Err(MeshError::PinnedMismatch("own_route_pinned_missing"));
@@ -1106,6 +1104,26 @@ impl Mesh {
         // The recorder's gate verdicts expire on the host's clock: a host's
         // "for ten minutes" is the world's ten minutes, asleep or not.
         let rec = Arc::new(Recorder::new(awake.host()));
+        if let Some(w) = &key_type_wait {
+            rec.count(TOKEN_OWN_KEY_TYPE_WAITING, Scope::Node);
+            // Which read waits, by its kind only: a key the store cannot type
+            // (none of its own records verifies alone, or its own records
+            // state different types; the store's read does not tell these two
+            // apart), or a route row it cannot read yet.
+            let why = match w {
+                WaitKind::MissingKey(_) => {
+                    "the key's own records give no one identity type \
+                     (none verifies alone, or they disagree)"
+                }
+                WaitKind::MissingRow(_) => "the route row does not read yet",
+                WaitKind::Other(_) => "the store waits",
+            };
+            tracing::warn!(
+                token = TOKEN_OWN_KEY_TYPE_WAITING,
+                why,
+                "mesh node: started without knowing whether its key is a node key"
+            );
+        }
         let peer_stats = Arc::new(PeerStats::with_recorder(Arc::clone(&rec)));
         // HOOKUP direct: the wire and its task, before events are taken.
         let (notice_tx, notice_rx) = mpsc::channel::<DirectNotice>(64);

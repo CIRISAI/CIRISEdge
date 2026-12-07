@@ -612,6 +612,11 @@ async fn node_an_own_route_whose_key_is_not_a_node_key_refuses_to_start() {
     let m = Mesh::start(config(&s, s.layer.clone(), vec![]))
         .await
         .unwrap_or_else(|e| panic!("a node key's route starts: {} / {e}", e.token()));
+    assert_eq!(
+        m.metrics_totals().get(TOKEN_OWN_KEY_TYPE_WAITING),
+        None,
+        "a node key is no wait"
+    );
     m.shutdown(Duration::from_secs(1)).await;
 
     let s = spec(&net, "ak", 0x22);
@@ -624,6 +629,24 @@ async fn node_an_own_route_whose_key_is_not_a_node_key_refuses_to_start() {
         Err(e) => panic!("another refusal: {} / {e}", e.token()),
         Ok(_) => panic!("an agent key's route started"),
     }
+}
+
+/// Would catch a node kept down by what its store cannot say yet (#1082):
+/// with its key's identity type unknown to the store, the node starts, and
+/// the wait is counted once.
+#[tokio::test]
+async fn node_an_own_key_type_the_store_cannot_say_yet_starts_and_is_counted() {
+    let net = MemNet::new(1);
+    let s = spec(&net, "kw", 0x23);
+    s.store.clear_key_types(&s.me);
+    let m = Mesh::start(config(&s, s.layer.clone(), vec![]))
+        .await
+        .unwrap_or_else(|e| panic!("a key-type wait starts: {} / {e}", e.token()));
+    assert_eq!(
+        m.metrics_totals().get(TOKEN_OWN_KEY_TYPE_WAITING).copied(),
+        Some(1)
+    );
+    m.shutdown(Duration::from_secs(1)).await;
 }
 
 struct Recorder(StdMutex<Vec<IncomingRequest>>);

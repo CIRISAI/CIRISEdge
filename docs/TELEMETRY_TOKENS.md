@@ -444,6 +444,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_node_no_link` | `src/mesh/node.rs` |
 | `mesh_node_onion_hop_key` | `src/mesh/node.rs` |
 | `mesh_node_own_hello_over_bound` | `src/mesh/node.rs` |
+| `mesh_node_own_key_type_waiting` | `src/mesh/node.rs` |
 | `mesh_node_own_route_contested` | `src/mesh/node.rs` |
 | `mesh_node_own_route_missing` | `src/mesh/node.rs` |
 | `mesh_node_own_route_not_node` | `src/mesh/node.rs` |
@@ -825,4 +826,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-816 tokens.
+817 tokens.
