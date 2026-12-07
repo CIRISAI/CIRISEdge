@@ -19,7 +19,6 @@
 //! * `room_voices(room)`: every seated voice and its LIVE keys, each with the
 //!   X-Wing key of its own room record. A further key appears only once its
 //!   add concluded (persist holds the key's record, unpresented, until then).
-//! * `room_of_row(row)`: the room a feed item's row is placed in.
 //! * `epoch_grants_to(key)`: the held `key_grant:epoch:v1` rows addressed to
 //!   a key. A voice holds an epoch of this device when one of its other live
 //!   keys is addressed by such a row of this room, naming this device as
@@ -41,11 +40,10 @@
 //! The runtime's rooms tick calls [`RoomsWire::voice_pass`] once a second
 //! with whether the store changed. After a change the pass reads the store's
 //! feed from its own cursor (kept in the sealed state, so a restart resumes
-//! it), at most [`RoomsWireConfig::voice_feed_pages_per_pass`] pages. Each
-//! item whose family can change a voice's keys or this node's standing
-//! (`identity:occurrence`, `key:record`, `ownership:*`, the store's own
-//! family name) is mapped to its room by one statement read
-//! (`room_of_row`), and only a room this device minted in is marked. A
+//! it), at most [`RoomsWireConfig::voice_feed_pages_per_pass`] pages, as a
+//! cheap gate: only when a new item's family (the store's own name) is
+//! `identity:occurrence` or `key:record` are the rooms this device minted
+//! in read; otherwise no room is read (`rooms_voice_pass_skipped`). A
 //! backstop sweep marks every such room every
 //! [`RoomsWireConfig::voice_sweep_ms`] (and at start, and when the feed is
 //! first read to its end). A pass reads at most
@@ -82,12 +80,12 @@ use crate::store_port::{
 pub const ROOMS_VOICE_PASS: &str = "rooms_voice_pass";
 /// The backstop sweep marked every room this device minted in.
 pub const ROOMS_VOICE_SWEEP: &str = "rooms_voice_sweep";
-/// A feed item of a voice family marked its room.
+/// A feed item of a voice family marked every room this device minted in.
 pub const ROOMS_VOICE_FEED_MARKED: &str = "rooms_voice_feed_marked";
+/// A store change whose new feed items held no voice family: no room read.
+pub const ROOMS_VOICE_PASS_SKIPPED: &str = "rooms_voice_pass_skipped";
 /// The feed could not be read (a wait); read again on the next change.
 pub const ROOMS_VOICE_FEED_WAITS: &str = "rooms_voice_feed_waits";
-/// A feed item's room could not be read (a wait); the sweep covers it.
-pub const ROOMS_VOICE_ROW_ROOM_WAITS: &str = "rooms_voice_row_room_waits";
 /// A grant's pending window ended with no row held (the host did not write
 /// it); it is granted again.
 pub const ROOMS_VOICE_GRANT_UNWRITTEN: &str = "rooms_voice_grant_unwritten";
@@ -153,11 +151,10 @@ pub(super) struct VoiceState {
     settled: HashMap<(String, String), u64>,
 }
 
-/// The families of a row that can change a voice's keys or this node's
-/// standing in a room: a room key's record, the voice's occurrence, an
-/// in-room owner binding.
+/// The families of a row that can give a voice a key: the voice's
+/// occurrence placing it, and the key's own record (as the store names them).
 fn voice_family(family: &str) -> bool {
-    family == "identity:occurrence" || family == "key:record" || family.starts_with("ownership:")
+    family == "identity:occurrence" || family == "key:record"
 }
 
 const CURSOR_NS: &str = "rooms/voice";
@@ -292,12 +289,13 @@ impl RoomsWire {
         out
     }
 
-    /// Read the feed from the saved cursor, at most the configured pages,
-    /// after a change or while a page said there is more. Each item of a
-    /// voice family is mapped to its room (`room_of_row`, one statement
-    /// read) and a room this device minted in is marked. Until the feed has
-    /// been read to its end once, items are not mapped: the start's sweep
-    /// covers them, and every room is marked again when the end is reached.
+    /// The cheap gate: read the feed from the saved cursor, at most the
+    /// configured pages, after a change or while a page said there is more.
+    /// Only when a new item's family is a voice placement or a key record
+    /// is every room this device minted in marked; otherwise the pass reads
+    /// no room (`rooms_voice_pass_skipped`). Until the feed has been read to
+    /// its end once, items are not looked at: the start's sweep covers
+    /// them, and every room is marked again when the end is reached.
     async fn voice_feed(&self, store: &dyn StorePort, minted: &[RoomId], changed: bool) {
         let (mut cursor, caught_up, more) = {
             let w = self.w();
@@ -306,32 +304,18 @@ impl RoomsWire {
         if !(changed || more || !caught_up) {
             return;
         }
-        let by_gid: HashMap<[u8; 32], &RoomId> = minted
-            .iter()
-            .filter_map(|r| Some((room_group_id(&r.0)?, r)))
-            .collect();
         let mut reached_end = false;
+        let mut hit = false;
+        let mut read_ok = true;
         for _ in 0..self.cfg.voice_feed_pages_per_pass.max(1) {
             let Ok(page) = store.since(cursor, self.cfg.voice_feed_page).await else {
                 self.w().bump(ROOMS_VOICE_FEED_WAITS);
+                read_ok = false;
                 break;
             };
             for item in &page.items {
                 cursor = Some(item.cursor);
-                if !caught_up || !voice_family(&item.family) {
-                    continue;
-                }
-                match store.room_of_row(&item.row_id).await {
-                    Ok(Some(gid)) => {
-                        if let Some(r) = by_gid.get(&gid) {
-                            let mut w = self.w();
-                            w.voice.dirty.insert(r.0.clone());
-                            w.bump(ROOMS_VOICE_FEED_MARKED);
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(_) => self.w().bump(ROOMS_VOICE_ROW_ROOM_WAITS),
-                }
+                hit |= voice_family(&item.family);
             }
             if !page.more {
                 reached_end = true;
@@ -343,11 +327,21 @@ impl RoomsWire {
             let v = &mut w.voice;
             v.cursor = cursor;
             v.feed_more = !reached_end;
-            if reached_end && !v.caught_up {
+            let first_end = reached_end && !v.caught_up;
+            if first_end {
                 v.caught_up = true;
+            }
+            let mark = first_end || (caught_up && hit);
+            if mark {
                 v.dirty.extend(minted.iter().map(|r| r.0.clone()));
             }
-            (v.cursor != v.saved).then_some(v.cursor).flatten()
+            let save = (v.cursor != v.saved).then_some(v.cursor).flatten();
+            if mark {
+                w.bump(ROOMS_VOICE_FEED_MARKED);
+            } else if caught_up && read_ok {
+                w.bump(ROOMS_VOICE_PASS_SKIPPED);
+            }
+            save
         };
         if let Some(c) = save {
             if self
@@ -1012,5 +1006,50 @@ mod tests {
             .voice_pass(&store, 100 + cfg().voice_pending_ms, false)
             .await;
         assert_eq!(epochs(&out), vec![(b.r.clone(), vec![1])]);
+    }
+
+    /// Put a row of `family` into the in-memory store (its feed names it).
+    async fn put_row(store: &MemStore, bytes: &[u8], family: &str) {
+        let (id, _) = store.ids_for(bytes).unwrap();
+        store.set_family_of_statement(id, family);
+        store.put(Arc::from(bytes), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn voice_grant_chat_rows_read_no_room_and_a_voice_occurrence_runs_the_pass() {
+        let (own, b) = (key(1), key(8));
+        let w = minter(&[10], &own).await;
+        let store = MemStore::new(IdRule::Sha256);
+        standing(&store, "voice-o", &own);
+        store.set_room_voices(
+            GID,
+            RoomVoices::Seated(vec![VoiceKeys {
+                voice: "voice-o".into(),
+                keys: vec![own.voice_key()],
+            }]),
+        );
+        // Start: the sweep reads the room once; the feed is read to its end.
+        assert!(w.voice_pass(&store, 100, false).await.is_empty());
+        assert_eq!(store.room_voices_reads(), 1);
+        // Three store changes with chat rows only: no room is read.
+        for (i, t) in [200u64, 300, 400].into_iter().enumerate() {
+            put_row(&store, format!("chat-{i}").as_bytes(), "chat:message:v1").await;
+            assert!(w.voice_pass(&store, t, true).await.is_empty());
+        }
+        assert_eq!(store.room_voices_reads(), 1, "chat rows read no room");
+        assert_eq!(w.counts().get(ROOMS_VOICE_PASS_SKIPPED), Some(&3));
+        // B's key joins the voice: the occurrence row runs the pass.
+        store.set_room_voices(
+            GID,
+            RoomVoices::Seated(vec![VoiceKeys {
+                voice: "voice-o".into(),
+                keys: vec![own.voice_key(), b.voice_key()],
+            }]),
+        );
+        put_row(&store, b"occurrence-of-b", "identity:occurrence").await;
+        let out = w.voice_pass(&store, 500, true).await;
+        assert_eq!(store.room_voices_reads(), 2);
+        assert_eq!(epochs(&out), vec![(b.r.clone(), vec![1])]);
+        assert_eq!(w.counts().get(ROOMS_VOICE_FEED_MARKED), Some(&2));
     }
 }

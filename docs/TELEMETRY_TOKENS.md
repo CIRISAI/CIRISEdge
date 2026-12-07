@@ -845,10 +845,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `rooms_voice_not_a_group` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_not_standing` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_pass` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_pass_skipped` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_pending_full` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_room_read` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_room_waits` | `src/mesh/wire/rooms_voice.rs` |
-| `rooms_voice_row_room_waits` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_standing_waits` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_sweep` | `src/mesh/wire/rooms_voice.rs` |
 | `seal_already_promoted` | `src/mesh/seal.rs` |

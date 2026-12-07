@@ -71,13 +71,14 @@ files between more than two holders (CIRISPersist#1283, #1292).
   minted epochs in the room grants the new key every epoch it minted that the voice's other
   keys hold, within the room's archive window. Only the minter grants its own epochs.
   `RoomsWire::voice_pass` runs on the rooms tick. After a store change it reads the feed from
-  its own saved cursor and marks only the rooms that a voice row (`identity:occurrence`,
-  `key:record`, `ownership:*`) is placed in (`room_of_row`, one statement read). A backstop
-  sweep reads every room this device minted in every 10 minutes. Both are bounded per pass
-  (16 rooms, 256 grants, 4 feed pages). Counted (`rooms_voice_*`) and idempotent: a re-run
-  grants nothing new. Epochs past the window are counted (`rooms_voice_epoch_past_window`,
-  `rooms_voice_epoch_expired`), never skipped silently. New store-port reads: `room_voices`
-  (persist `ask::seats::concluded_room`), `epoch_grants_to` and `room_of_row`.
+  its own saved cursor as a cheap gate: only when a new item's family is `identity:occurrence`
+  or `key:record` are the rooms this device minted in read; otherwise no room is read
+  (`rooms_voice_pass_skipped`). A backstop sweep reads every such room every 10 minutes. Both
+  are bounded per pass (16 rooms, 256 grants, 4 feed pages). Counted (`rooms_voice_*`) and
+  idempotent: a re-run grants nothing new. Epochs past the window are counted
+  (`rooms_voice_epoch_past_window`, `rooms_voice_epoch_expired`), never skipped silently. New
+  store-port reads: `room_voices` (persist `ask::seats::concluded_room`) and
+  `epoch_grants_to`.
 - **Host contract: `RoomsOut::VoiceKeyGrants` is host-signed.** Edge holds no room key and
   writes no row. For each grant `g` of the event, the host writes one `key_grant:epoch:v1` row
   in the room, signed under its own room key there (`kid` the room key, `iss` its voice):

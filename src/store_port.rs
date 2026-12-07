@@ -1354,21 +1354,6 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
-    /// **The room a row is placed in**: the group id its `community_id` or
-    /// `family_id` names, read from a held statement of the row by the
-    /// adapter; `None` for a row placed in no room (or not held). One
-    /// statement read.
-    ///
-    /// Waits on: nothing at the real adapter's pin (persist
-    /// `FederationDirectory::edition2_voices`); the default answers
-    /// `Unavailable` (a wait).
-    async fn room_of_row(&self, row: &RowId) -> Result<Option<[u8; 32]>, PortError> {
-        let _ = row;
-        Err(PortError::Unavailable(
-            "room_of_row not provided".to_owned(),
-        ))
-    }
-
     /// **The held epoch key grants addressed to a key** (`key_grant:epoch:v1`
     /// rows whose `sub` is `key`, an identity reference), each read for its
     /// room, minter, epoch and author.
