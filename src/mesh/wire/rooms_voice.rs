@@ -19,11 +19,16 @@
 //! * `room_voices(room)`: every seated voice and its LIVE keys, each with the
 //!   X-Wing key of its own room record. A further key appears only once its
 //!   add concluded (persist holds the key's record, unpresented, until then).
-//! * `epoch_grants_to(key)`: the held `key_grant:epoch:v1` rows addressed to
-//!   a key. A voice holds an epoch of this device when one of its other live
-//!   keys is addressed by such a row of this room, naming this device as
-//!   minter and written by this node's own voice. This node's own voice holds
-//!   every epoch it minted.
+//! * `epoch_grants_about(sub, room)`: the held `key_grant:epoch:v1` rows about
+//!   a voice (rc23's shape: `sub` the voice, `recipient_key` the key) or a key
+//!   (the earlier shape: `sub` the key), each read by persist
+//!   (`ask::key_grants::grant_reading`). A mint REACHED key K exactly when a
+//!   row of it that concludes names K in `recipient_key` (CC rc23 3.3.2,
+//!   4.4.3.22). A row whose reading waits is pending, never re-granted. A
+//!   grant of the earlier shape is not a reach: its key is granted the epoch
+//!   again in rc23's shape (the flag day), and it still shows what the voice
+//!   was entitled to. Only rows this node's voice wrote, naming a minter this
+//!   device minted under, are this device's.
 //!
 //! # The rule
 //!
@@ -74,10 +79,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::{GrantOut, RoomsOut, RoomsWire};
-use crate::rooms::keys::{OwnMint, RoomId};
+use crate::rooms::keys::{KeyName, OwnMint, RoomId};
 use crate::store_port::{
-    peer_thumbprint, room_group_id, Cursor, NodeStanding, PeerRef, RoomMember, RoomVoices,
-    StorePort, VoiceKey, VoiceKeys,
+    peer_thumbprint, room_group_id, Cursor, GrantRead, NodeStanding, PeerRef, RoomMember,
+    RoomVoices, RosterHead, RowId, StorePort, VoiceKey, VoiceKeys,
 };
 
 /// A pass ran.
@@ -127,6 +132,13 @@ pub const ROOMS_VOICE_DEFERRED: &str = "rooms_voice_deferred";
 pub const ROOMS_VOICE_PENDING_FULL: &str = "rooms_voice_pending_full";
 /// A key owed nothing: settled until this device mints again.
 pub const ROOMS_VOICE_KEY_SETTLED: &str = "rooms_voice_key_settled";
+/// A key whose seating roster head is not held here: no grant to it yet.
+pub const ROOMS_VOICE_ROSTER_NOT_HELD: &str = "rooms_voice_roster_not_held";
+/// An epoch a key held only by a grant of the earlier shape, granted again
+/// in rc23's shape.
+pub const ROOMS_VOICE_EARLIER_REGRANTED: &str = "rooms_voice_earlier_regranted";
+/// A grant this node wrote that the store reads as a void: not a reach.
+pub const ROOMS_VOICE_GRANT_VOID: &str = "rooms_voice_grant_void";
 
 /// The voice grant's bounded state, inside the wire's lock.
 #[derive(Default)]
@@ -183,13 +195,40 @@ fn cursor_of(b: &[u8]) -> Option<Cursor> {
 /// granted but not yet held as a row.
 #[derive(Clone, Default)]
 struct Held {
+    /// Reached: a `Concludes` row of the mint names this key.
     stored: BTreeSet<Ep>,
+    /// Granted and not yet reached: a grant made here whose row is not held
+    /// yet, or a row whose reading waits.
     pending: BTreeSet<Ep>,
+    /// Wrapped to this key by a grant of the earlier shape: the key was
+    /// entitled, but the grant is not read as a reach.
+    earlier: BTreeSet<Ep>,
 }
 
 impl Held {
+    /// What the key holds, as evidence of what its voice holds.
     fn all(&self) -> BTreeSet<Ep> {
-        self.stored.union(&self.pending).cloned().collect()
+        self.stored
+            .iter()
+            .chain(&self.pending)
+            .chain(&self.earlier)
+            .cloned()
+            .collect()
+    }
+}
+
+impl VoiceState {
+    /// A grant of `name` to `key` was made here (a mint's or an admission's
+    /// round): pending until its row is held.
+    pub(super) fn note_granted(&mut self, name: &KeyName, key: &str, now_ms: u64) {
+        self.pending.insert(
+            (
+                name.room.0.clone(),
+                key.to_owned(),
+                (name.minter.clone(), name.epoch),
+            ),
+            now_ms,
+        );
     }
 }
 
@@ -244,6 +283,16 @@ impl OwnSummary {
             expired,
         })
     }
+}
+
+/// Where a grant goes: the voice it is addressed to, the key it is wrapped
+/// to, the roster head it cites.
+struct Target<'a> {
+    room: &'a RoomId,
+    voice: &'a str,
+    key: &'a str,
+    roster: Option<RowId>,
+    kem: &'a [u8; 1216],
 }
 
 /// What one key of a voice is owed this pass.
@@ -464,76 +513,70 @@ impl RoomsWire {
         }
     }
 
-    /// The epochs of this device's own mints in `room` that `key` holds by
-    /// the store's grant rows (written by `own_voice`, naming a minter this
-    /// device minted under), and those granted and pending (their rows not
-    /// held yet).
-    async fn held_by_key(
+    /// What each key of `voice` holds of this device's mints in `room`, read
+    /// from the grant rows about the voice (rc23's shape names the key in
+    /// `recipient_key`; an earlier-shape grant to the first key has the
+    /// voice's name as `sub`) and about each further key (earlier-shape
+    /// grants to it), kept to rows this node's voice wrote naming a minter
+    /// this device minted under, with the grants pending here. `None` where a
+    /// read fails.
+    async fn read_voice(
         &self,
         store: &dyn StorePort,
         room: &RoomId,
-        key: &str,
-        own_voice: &str,
-        minters: &BTreeSet<String>,
-    ) -> Option<Held> {
-        let rows = store.epoch_grants_to(key).await.ok()?;
-        let stored: BTreeSet<Ep> = rows
-            .into_iter()
-            .filter(|g| {
-                g.room == room.0
-                    && minters.contains(&g.minter)
-                    && g.author.as_deref() == Some(own_voice)
-            })
-            .map(|g| (g.minter, g.epoch))
-            .collect();
-        let pending: BTreeSet<Ep> = self
-            .w()
-            .voice
-            .pending
-            .keys()
-            .filter(|(r, k, _)| *r == room.0 && k == key)
-            .map(|(_, _, e)| e.clone())
-            .filter(|e| !stored.contains(e))
-            .collect();
-        Some(Held { stored, pending })
-    }
-
-    /// `read[key]`, read from the store the first time it is asked.
-    async fn held_cached(
-        &self,
-        read: &mut HashMap<String, Option<Held>>,
-        store: &dyn StorePort,
-        room: &RoomId,
-        key: &str,
-        who: (&str, &BTreeSet<String>),
-    ) -> Option<Held> {
-        if !read.contains_key(key) {
-            let h = self.held_by_key(store, room, key, who.0, who.1).await;
-            read.insert(key.to_owned(), h);
-        }
-        read.get(key).cloned().flatten()
-    }
-
-    /// The epochs of this device another voice holds through its keys other
-    /// than `key`; `None` when one of them could not be read.
-    async fn voice_holds(
-        &self,
-        read: &mut HashMap<String, Option<Held>>,
-        store: &dyn StorePort,
-        room: &RoomId,
+        voice: &str,
         keys: &[VoiceKey],
-        key: &str,
         who: (&str, &BTreeSet<String>),
-    ) -> Option<BTreeSet<Ep>> {
-        let mut all = BTreeSet::new();
-        for other in keys.iter().filter(|o| o.key != key) {
-            all.extend(
-                self.held_cached(read, store, room, &other.key, who)
-                    .await?
-                    .all(),
-            );
+    ) -> Option<HashMap<String, Held>> {
+        let (own_voice, minters) = who;
+        let mut held: HashMap<String, Held> = keys
+            .iter()
+            .map(|k| (k.key.clone(), Held::default()))
+            .collect();
+        let mut subs: Vec<&str> = vec![voice];
+        subs.extend(keys.iter().map(|k| k.key.as_str()).filter(|k| *k != voice));
+        for sub in subs {
+            let rows = store.epoch_grants_about(sub, &room.0).await.ok()?;
+            for g in rows {
+                if g.author.as_deref() != Some(own_voice) || !minters.contains(&g.minter) {
+                    continue;
+                }
+                let ep: Ep = (g.minter, g.epoch);
+                let (to, reading) = match (&g.recipient_key, g.reading) {
+                    (_, GrantRead::EarlierShape) => (sub.to_owned(), GrantRead::EarlierShape),
+                    (Some(k), r) if sub == voice => (k.clone(), r),
+                    // An rc23 row about a key that is not the voice: not a
+                    // grant to this voice.
+                    _ => continue,
+                };
+                let Some(h) = held.get_mut(&to) else {
+                    continue;
+                };
+                match reading {
+                    GrantRead::Concludes => {
+                        h.stored.insert(ep);
+                    }
+                    GrantRead::Waits => {
+                        h.pending.insert(ep);
+                    }
+                    GrantRead::EarlierShape => {
+                        h.earlier.insert(ep);
+                    }
+                    GrantRead::Void(_) => self.w().bump(ROOMS_VOICE_GRANT_VOID),
+                }
+            }
         }
-        Some(all)
+        let w = self.w();
+        for (r, k, ep) in w.voice.pending.keys() {
+            if *r == room.0 {
+                if let Some(h) = held.get_mut(k) {
+                    if !h.stored.contains(ep) {
+                        h.pending.insert(ep.clone());
+                    }
+                }
+            }
+        }
+        Some(held)
     }
 
     /// A key owed nothing: settled until this device mints again. The
@@ -622,58 +665,55 @@ impl RoomsWire {
         let mut retry = false;
         'voices: for v in voices {
             let mine = v.voice == own_voice;
-            // A lone key of another voice holds nothing beyond itself.
-            if !mine && v.keys.len() < 2 {
+            let open: Vec<&VoiceKey> = v
+                .keys
+                .iter()
+                .filter(|k| own_key.as_deref() != Some(k.key.as_str()))
+                .filter(|k| {
+                    self.w().voice.settled.get(&(room.0.clone(), k.key.clone())) != Some(&mints)
+                })
+                .collect();
+            if open.is_empty() {
                 continue;
             }
-            let mut read: HashMap<String, Option<Held>> = HashMap::new();
-            for k in &v.keys {
-                if own_key.as_deref() == Some(k.key.as_str()) {
-                    continue;
-                }
-                let settled_key = (room.0.clone(), k.key.clone());
-                if self.w().voice.settled.get(&settled_key) == Some(&mints) {
-                    continue;
-                }
-                let Some(kem) = k.kem_xwing.as_deref() else {
-                    self.w().bump(ROOMS_VOICE_KEY_NO_KEM);
+            let Some(read) = self.read_voice(store, room, &v.voice, &v.keys, who).await else {
+                self.w().bump(ROOMS_VOICE_GRANTS_WAIT);
+                retry = true;
+                continue;
+            };
+            for k in open {
+                let Some((kem, roster)) = self.grant_target(k, &v.voice) else {
+                    retry |= k.kem_xwing.is_some();
                     continue;
                 };
-                // What the voice holds through its OTHER keys.
-                let by_voice = if mine {
-                    Some(distinct.clone())
+                let by_key = read.get(&k.key).cloned().unwrap_or_default();
+                // What the voice holds through its OTHER keys (all of this
+                // device's own epochs for its own voice), this device's
+                // current epochs, and what this key was wrapped in the
+                // earlier shape.
+                let mut owed: BTreeSet<Ep> = if mine {
+                    distinct.clone()
                 } else {
-                    self.voice_holds(&mut read, store, room, &v.keys, &k.key, who)
-                        .await
+                    read.iter()
+                        .filter(|(key, _)| **key != k.key)
+                        .flat_map(|(_, h)| h.all())
+                        .collect()
                 };
-                let by_key = self.held_cached(&mut read, store, room, &k.key, who).await;
-                let by_voice = by_voice.map(|mut held| {
-                    held.extend(current.iter().cloned());
-                    held
-                });
-                let (Some(by_voice), Some(by_key)) = (by_voice, by_key) else {
-                    self.w().bump(ROOMS_VOICE_GRANTS_WAIT);
-                    retry = true;
-                    continue;
+                owed.extend(current.iter().cloned());
+                owed.extend(by_key.earlier.iter().cloned());
+                let to = Target {
+                    room,
+                    voice: &v.voice,
+                    key: &k.key,
+                    roster,
+                    kem,
                 };
                 let round = self
-                    .grant_key(
-                        &own, &newest, cutoff, &by_voice, &by_key, room, &k.key, kem, now_ms,
-                        budget,
-                    )
+                    .grant_key(&own, &newest, cutoff, &owed, &by_key, &to, now_ms, budget)
                     .await;
                 retry |= round.retry;
                 let made = !round.grants.is_empty();
                 if made {
-                    // Granted now: held by this key from here on.
-                    let e: BTreeSet<Ep> = round
-                        .grants
-                        .iter()
-                        .map(|g| (g.name.minter.clone(), g.name.epoch))
-                        .collect();
-                    if let Some(Some(h)) = read.get_mut(&k.key) {
-                        h.pending.extend(e);
-                    }
                     out.push(RoomsOut::VoiceKeyGrants {
                         room: room.clone(),
                         voice: v.voice.clone(),
@@ -683,7 +723,7 @@ impl RoomsWire {
                         expired,
                     });
                 } else if !round.retry {
-                    self.settle(settled_key, mints, expired);
+                    self.settle((room.0.clone(), k.key.clone()), mints, expired);
                 }
                 retry |= made;
                 if *budget == 0 {
@@ -698,20 +738,42 @@ impl RoomsWire {
         }
     }
 
+    /// The key's X-Wing key and the roster head a grant to it cites; `None`
+    /// (counted) where the key has no X-Wing key here, or no single seating
+    /// head is held: no grant is made to it yet.
+    fn grant_target<'k>(
+        &self,
+        k: &'k VoiceKey,
+        voice: &str,
+    ) -> Option<(&'k [u8; 1216], Option<RowId>)> {
+        let Some(kem) = k.kem_xwing.as_deref() else {
+            self.w().bump(ROOMS_VOICE_KEY_NO_KEM);
+            return None;
+        };
+        let roster = match k.roster {
+            RosterHead::Head(r) => Some(r),
+            RosterHead::NoRoster if k.key == voice => None,
+            RosterHead::NoRoster | RosterHead::NotHeld => {
+                self.w().bump(ROOMS_VOICE_ROSTER_NOT_HELD);
+                return None;
+            }
+        };
+        Some((kem, roster))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn grant_key(
         &self,
         own: &[OwnMint],
         newest: &BTreeMap<String, u64>,
         cutoff: Option<u64>,
-        by_voice: &BTreeSet<Ep>,
+        owed: &BTreeSet<Ep>,
         by_key: &Held,
-        room: &RoomId,
-        key: &str,
-        kem: &[u8; 1216],
+        to: &Target<'_>,
         now_ms: u64,
         budget: &mut usize,
     ) -> KeyRound {
+        let (room, key) = (to.room, to.key);
         let mut r = KeyRound {
             grants: Vec::new(),
             past_window: 0,
@@ -719,7 +781,7 @@ impl RoomsWire {
         };
         for m in own {
             let e: Ep = (m.name.minter.clone(), m.name.epoch);
-            if !by_voice.contains(&e) {
+            if !owed.contains(&e) {
                 self.w().bump(ROOMS_VOICE_EPOCH_NOT_THE_VOICES);
                 continue;
             }
@@ -732,7 +794,8 @@ impl RoomsWire {
                 continue;
             }
             if by_key.pending.contains(&e) {
-                // Granted; its row is not held yet: read again, do not settle.
+                // Granted; its row is not read as a reach yet: read again,
+                // do not settle.
                 r.retry = true;
                 continue;
             }
@@ -754,7 +817,7 @@ impl RoomsWire {
                     break;
                 }
             }
-            let Ok(grant) = self.rooms.grant_to_room_key(&m.handle, kem).await else {
+            let Ok(grant) = self.rooms.grant_to_room_key(&m.handle, to.kem).await else {
                 self.w().bump(ROOMS_VOICE_GRANT_FAILED);
                 r.retry = true;
                 continue;
@@ -768,6 +831,9 @@ impl RoomsWire {
                 {
                     w.bump(ROOMS_VOICE_GRANT_UNWRITTEN);
                 }
+                if by_key.earlier.contains(&e) {
+                    w.bump(ROOMS_VOICE_EARLIER_REGRANTED);
+                }
                 w.voice
                     .pending
                     .insert((room.0.clone(), key.to_owned(), e), now_ms);
@@ -775,6 +841,8 @@ impl RoomsWire {
             }
             r.grants.push(GrantOut {
                 recipient: key.to_owned(),
+                voice: to.voice.to_owned(),
+                roster: to.roster,
                 name: m.name.clone(),
                 grant,
             });
@@ -802,7 +870,7 @@ mod tests {
     use crate::rooms::keys::{OpenOutcome, RecipientKey};
     use crate::rooms::store::MemoryRoomStateStore;
     use crate::store_port::mem::{IdRule, MemStore};
-    use crate::store_port::{EpochGrantHeld, RowId, VoiceKey, VoiceKeys};
+    use crate::store_port::{EpochGrantHeld, GrantRead, RosterHead, RowId, VoiceKey, VoiceKeys};
 
     const GID: [u8; 32] = [0x77; 32];
     const KID: [u8; 32] = [0x40; 32];
@@ -845,11 +913,14 @@ mod tests {
             VoiceKey {
                 key: self.r.clone(),
                 kem_xwing: Some(RecipientKey::of(&self.sk).0),
+                roster: RosterHead::Head(RowId([0x5e; 32])),
             }
         }
         fn recipient(&self) -> Recipient {
             Recipient::RoomKey {
                 id: self.r.clone(),
+                voice: self.r.clone(),
+                roster: None,
                 key: RecipientKey::of(&self.sk).0,
             }
         }
@@ -884,12 +955,16 @@ mod tests {
         );
     }
 
-    fn grant(epoch: u64, author: &str) -> EpochGrantHeld {
+    /// An rc23 grant of this minter's epoch, written by `author`, wrapped to
+    /// `key`, that the store reads as concluding (held about the voice).
+    fn grant(epoch: u64, author: &str, key: &Key) -> EpochGrantHeld {
         EpochGrantHeld {
             room: room().0,
             minter: iref(0x11),
             epoch,
             author: Some(author.to_owned()),
+            recipient_key: Some(key.r.clone()),
+            reading: GrantRead::Concludes,
         }
     }
 
@@ -925,9 +1000,9 @@ mod tests {
         );
         // V joined at epoch 2: its first key holds 2 and 3 from this minter.
         // A grant by another author, or naming another minter, proves nothing.
-        store.hold_epoch_grant(&k1.r, grant(2, "voice-o"));
-        store.hold_epoch_grant(&k1.r, grant(3, "voice-o"));
-        store.hold_epoch_grant(&k1.r, grant(1, "voice-x"));
+        store.hold_epoch_grant("voice-v", grant(2, "voice-o", &k1));
+        store.hold_epoch_grant("voice-v", grant(3, "voice-o", &k1));
+        store.hold_epoch_grant("voice-v", grant(1, "voice-x", &k1));
         let out = w.voice_pass(&store, 100, true).await;
         assert_eq!(epochs(&out), vec![(k2.r.clone(), vec![2, 3])]);
         let c = w.counts();
@@ -961,7 +1036,7 @@ mod tests {
         // The host wrote the rows; past the pending window nothing new either,
         // and the key is settled.
         for e in [2, 3] {
-            store.hold_epoch_grant(&k2.r, grant(e, "voice-o"));
+            store.hold_epoch_grant("voice-v", grant(e, "voice-o", &k2));
         }
         let later = 200 + cfg().voice_pending_ms + 1;
         assert!(epochs(&w.voice_pass(&store, later, true).await).is_empty());
@@ -1061,7 +1136,7 @@ mod tests {
         let s = Arc::new(MemoryRoomStateStore::new());
         let w = RoomsWire::open(s, iref(0x11), cfg()).await.unwrap();
         let round = a
-            .grant_current_to(&room(), &[own.recipient()])
+            .grant_current_to(&room(), &iref(0x11), &[own.recipient()], 0)
             .await
             .unwrap();
         let g = &round.grants[0];
@@ -1167,12 +1242,14 @@ mod tests {
         w
     }
 
-    fn grant_by(minter: &str, epoch: u64) -> EpochGrantHeld {
+    fn grant_by(minter: &str, epoch: u64, key: &Key) -> EpochGrantHeld {
         EpochGrantHeld {
             room: room().0,
             minter: minter.to_owned(),
             epoch,
             author: Some(minter.to_owned()),
+            recipient_key: Some(key.r.clone()),
+            reading: GrantRead::Concludes,
         }
     }
 
@@ -1199,7 +1276,7 @@ mod tests {
                 },
             ]),
         );
-        store.hold_epoch_grant(&a.r, grant_by("voice-b", 1));
+        store.hold_epoch_grant("voice-a", grant_by("voice-b", 1, &a));
         let out = w.voice_pass(&store, 100, true).await;
         assert_eq!(epochs(&out), vec![(k.r.clone(), vec![1])]);
         let RoomsOut::VoiceKeyGrants { grants, .. } = &out[0] else {
@@ -1208,7 +1285,7 @@ mod tests {
         assert_eq!(grants[0].name.minter, "voice-b");
         // The host writes the row as the contract says (minter: the grant's
         // name). Past the pending window nothing is made again.
-        store.hold_epoch_grant(&k.r, grant_by("voice-b", 1));
+        store.hold_epoch_grant("voice-a", grant_by("voice-b", 1, &k));
         for t in [
             100 + cfg().voice_pending_ms + 1,
             100 + 3 * cfg().voice_pending_ms,
@@ -1237,12 +1314,86 @@ mod tests {
                 keys: vec![k1.voice_key(), k2.voice_key()],
             }]),
         );
-        store.hold_epoch_grant(&k1.r, grant(1, "voice-o"));
+        store.hold_epoch_grant("voice-v", grant(1, "voice-o", &k1));
         let out = w.voice_pass(&store, 100, true).await;
         let mut got = epochs(&out);
         got.sort();
         let mut want = vec![(k1.r.clone(), vec![2]), (k2.r.clone(), vec![1, 2])];
         want.sort();
         assert_eq!(got, want);
+    }
+
+    /// A grant of the earlier shape (no `recipient_key`; its `sub` the key).
+    fn earlier(epoch: u64, author: &str) -> EpochGrantHeld {
+        EpochGrantHeld {
+            room: room().0,
+            minter: iref(0x11),
+            epoch,
+            author: Some(author.to_owned()),
+            recipient_key: None,
+            reading: GrantRead::EarlierShape,
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_grant_a_key_held_only_by_earlier_shape_grants_is_granted_again_in_rc23_shape() {
+        // K1 was wrapped epochs 1 and 2 by grants of the earlier shape; the
+        // flag day leaves them unread. K1 and its sibling K2 are each
+        // granted 1, 2 and the current 3, addressed to the voice.
+        let (own, k1, k2) = (key(1), key(31), key(32));
+        let w = minter(&[10, 20, 30], &own).await;
+        let store = MemStore::new(IdRule::Sha256);
+        standing(&store, "voice-o", &own);
+        store.set_room_voices(
+            GID,
+            RoomVoices::Seated(vec![VoiceKeys {
+                voice: "voice-v".into(),
+                keys: vec![k1.voice_key(), k2.voice_key()],
+            }]),
+        );
+        for e in [1, 2] {
+            store.hold_epoch_grant(&k1.r, earlier(e, "voice-o"));
+        }
+        let out = w.voice_pass(&store, 100, true).await;
+        let mut got = epochs(&out);
+        got.sort();
+        let mut want = vec![(k1.r.clone(), vec![1, 2, 3]), (k2.r.clone(), vec![1, 2, 3])];
+        want.sort();
+        assert_eq!(got, want);
+        for e in &out {
+            let RoomsOut::VoiceKeyGrants {
+                voice, key, grants, ..
+            } = e
+            else {
+                continue;
+            };
+            assert!(grants
+                .iter()
+                .all(|g| g.voice == *voice && g.recipient == *key && g.roster.is_some()));
+        }
+        assert_eq!(w.counts().get(ROOMS_VOICE_EARLIER_REGRANTED), Some(&2));
+    }
+
+    #[tokio::test]
+    async fn voice_grant_a_key_whose_seating_head_is_not_held_gets_no_grant() {
+        let (own, k1, k2) = (key(1), key(41), key(42));
+        let w = minter(&[10], &own).await;
+        let store = MemStore::new(IdRule::Sha256);
+        standing(&store, "voice-o", &own);
+        let mut lost = k2.voice_key();
+        lost.roster = RosterHead::NotHeld;
+        store.set_room_voices(
+            GID,
+            RoomVoices::Seated(vec![VoiceKeys {
+                voice: "voice-v".into(),
+                keys: vec![k1.voice_key(), lost],
+            }]),
+        );
+        store.hold_epoch_grant("voice-v", grant(1, "voice-o", &k1));
+        let out = w.voice_pass(&store, 100, true).await;
+        assert!(epochs(&out).is_empty(), "{out:?}");
+        let c = w.counts();
+        assert_eq!(c.get(ROOMS_VOICE_ROSTER_NOT_HELD), Some(&1));
+        assert_eq!(c.get(ROOMS_VOICE_KEY_GRANTED), None);
     }
 }

@@ -37,8 +37,8 @@ use ciris_crypto::xwing::XWingSecretKey;
 use ciris_persist::ask::produce::{
     accept_invitation, counted_widening, found_room, further_voice, key_grant, key_record,
     occurrence, owner_binding, propose_member, BindingScope, Change, Founder, Founding, GrantAt,
-    GrantAxis, GroupKind, KeyRecord, Occurrence, OccurrenceKind, Pen, Proposal, RoomKeyFacts,
-    RoomVoice,
+    GrantAxis, GrantTo, GroupKind, KeyRecord, Occurrence, OccurrenceKind, Pen, Proposal,
+    RoomKeyFacts, RoomVoice,
 };
 use ciris_persist::federation::edition2::door::raw_payload;
 use ciris_persist::federation::edition2::emit::{family_of_dimension, key_record_draft, Draft};
@@ -202,28 +202,38 @@ async fn voice_keys(store: &RealNode, gid: &[u8; 32], voice: &str) -> Vec<String
     }
 }
 
-/// The wraps addressed to `key` held at `at`: (minter, epoch, wrapped_dek).
-async fn wraps_to(at: &RealNode, key: &str) -> Vec<(String, u64, Vec<u8>)> {
+/// The wraps to `key` held at `at`, as an installer finds them: the grants
+/// about its VOICE whose `recipient_key` is `key` (CC rc23 3.3.2), each read
+/// by persist as concluding: (minter, epoch, wrapped_dek).
+async fn wraps_to(at: &RealNode, voice: &str, key: &str) -> Vec<(String, u64, Vec<u8>)> {
+    use ciris_persist::ask::key_grants::{grant_reading, GrantReading};
     let fam = family_of_dimension("key_grant:epoch:v1").unwrap();
     let dir = at.store.engine.federation_directory();
-    let mut out: Vec<(String, u64, Vec<u8>)> = dir
-        .edition2_statements_about(&fam, key)
-        .await
-        .unwrap()
-        .iter()
-        .map(|b| {
-            let p = cde::decode(&raw_payload(b).unwrap()).unwrap();
-            let text = |m: &str| p.get_text(m).and_then(Value::as_text).unwrap().to_owned();
-            (
-                text("minter"),
-                p.get_text("epoch").and_then(Value::as_u64).unwrap(),
-                p.get_text("wrapped_dek")
-                    .and_then(Value::as_bytes)
-                    .unwrap()
-                    .to_vec(),
-            )
-        })
-        .collect();
+    let mut out: Vec<(String, u64, Vec<u8>)> = Vec::new();
+    for b in dir.edition2_statements_about(&fam, voice).await.unwrap() {
+        let p = cde::decode(&raw_payload(&b).unwrap()).unwrap();
+        let text = |m: &str| p.get_text(m).and_then(Value::as_text).map(str::to_owned);
+        if text("recipient_key").as_deref() != Some(key) {
+            continue;
+        }
+        let reading = grant_reading(dir.as_ref(), &row(&b)).await.unwrap();
+        assert_eq!(
+            reading,
+            GrantReading::Concludes {
+                voice: voice.to_owned(),
+                key: key.to_owned()
+            },
+            "the grant concludes"
+        );
+        out.push((
+            text("minter").unwrap(),
+            p.get_text("epoch").and_then(Value::as_u64).unwrap(),
+            p.get_text("wrapped_dek")
+                .and_then(Value::as_bytes)
+                .unwrap()
+                .to_vec(),
+        ));
+    }
     out.sort_by_key(|w| w.1);
     out
 }
@@ -340,6 +350,9 @@ async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() 
             .expect("widening"),
         )
         .await;
+    // The room's roster head now: a grant names it, and its recipient voice
+    // must be seated there (`key_grant_recipient_not_seat` otherwise).
+    let roster_head = row(&wid);
     // Each node is owned in the room by its person's room key.
     let (bind_a, bind_a_node) = in_room_binding(&ra, &va, &na, &group, base + 500).await;
     let (bind_b, bind_b_node) = in_room_binding(&rbob, &vb, &nbob, &group, base + 500).await;
@@ -391,12 +404,13 @@ async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() 
         EngineRow,
         &XWingSecretKey,
         &RoomKey,
+        EngineRow,
         u64,
     ); 2] = [
-        (&a, &ra, head_a, &xbob, &rbob, 3),
-        (&bob, &rbob, head_bob, &xa, &ra, 1),
+        (&a, &ra, head_a, &xbob, &rbob, head_bob, 3),
+        (&bob, &rbob, head_bob, &xa, &ra, head_a, 1),
     ];
-    for (w, by, vhead, to_x, to, n) in writers {
+    for (w, by, vhead, to_x, to, to_head, n) in writers {
         let voice = by.pen.iss.clone();
         for e in 1..=n {
             let (name, h) = w
@@ -409,13 +423,19 @@ async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() 
                 .grant_to_room_key(&h, &RecipientKey::of(to_x).0)
                 .await
                 .unwrap();
+            // To the other's voice: its first key, whose roster head is its
+            // own key record (CC: a voice of one key).
             let st = host_grant(
                 by,
-                &to.pen.iss,
+                &GrantTo {
+                    voice: &to.pen.iss,
+                    key: &to.pen.iss,
+                    roster: Some(&to_head.0),
+                },
                 &group,
                 &name,
                 &g.wrapped_dek,
-                &founding_row,
+                &roster_head,
                 &vhead,
             )
             .await;
@@ -539,13 +559,18 @@ async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() 
         // writer's room key, admitted at every store.
         let vhead = if by.pen.iss == va { head_a } else { head_bob };
         for g in grants {
+            let roster = g.roster.map(|r| r.0);
             let st = host_grant(
                 by,
-                &g.recipient,
+                &GrantTo {
+                    voice: &g.voice,
+                    key: &g.recipient,
+                    roster: roster.as_ref(),
+                },
                 &group,
                 &g.name,
                 &g.grant.wrapped_dek,
-                &founding_row,
+                &roster_head,
                 &vhead,
             )
             .await;
@@ -565,7 +590,7 @@ async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() 
     )
     .await
     .unwrap();
-    let wraps = wraps_to(&np, &rk.pen.iss).await;
+    let wraps = wraps_to(&np, &va, &rk.pen.iss).await;
     assert_eq!(wraps.len(), 4, "the phone's store holds four grants to RK");
     for (minter, epoch, wrapped) in &wraps {
         let name = KeyName {
@@ -637,9 +662,10 @@ async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() 
 /// The host's step for one grant: a `key_grant:epoch:v1` row in `group`,
 /// signed under `by` (as its voice), minter the key's name, as the contract
 /// on `RoomsOut::VoiceKeyGrants` says.
+#[allow(clippy::too_many_arguments)]
 async fn host_grant(
     by: &RoomKey,
-    recipient: &str,
+    to: &GrantTo<'_>,
     group: &str,
     name: &KeyName,
     wrapped: &[u8],
@@ -648,7 +674,7 @@ async fn host_grant(
 ) -> Vec<u8> {
     let d = key_grant(
         &by.pen,
-        recipient,
+        to,
         &GrantAxis::Epoch {
             community: group,
             minter: &name.minter,

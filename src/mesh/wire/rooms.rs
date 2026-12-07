@@ -60,6 +60,7 @@ use crate::rooms::keys::{
     Rooms, RoomsError,
 };
 use crate::rooms::store::RoomStateStore;
+use crate::store_port::RowId;
 
 #[path = "rooms_voice.rs"]
 pub mod voice;
@@ -120,20 +121,34 @@ impl Default for RoomsWireConfig {
     }
 }
 
-/// Who a key is granted to.
+/// Who a key is granted to. A grant is addressed to the recipient's VOICE
+/// and wrapped to one KEY of it (CC rc23 3.3.2, 4.4.3.16): `voice` is the
+/// row's `sub`, `id` its `recipient_key`, and `roster` the head of the
+/// voice's key roster that seats the key, which the row cites.
 #[derive(Clone)]
 pub enum Recipient {
     /// A room key (a private room's seat): the X-Wing public key, 1,216 bytes.
     RoomKey {
-        /// The host's name for the recipient (reported on an exclusion).
+        /// The key's identity reference (`recipient_key`; named on an
+        /// exclusion).
         id: String,
+        /// The voice the key is of (`sub`): a private room's seated voice,
+        /// named by its first key.
+        voice: String,
+        /// The head of the voice's key roster that seats the key; `None`
+        /// only where the key is the voice and the voice has no roster row.
+        roster: Option<RowId>,
         /// The room key's X-Wing public key.
         key: Box<[u8; 1216]>,
     },
     /// A device's content-KEM keys (an identity room).
     Device {
-        /// The host's name for the recipient (reported on an exclusion).
+        /// The device key's identity reference (`recipient_key`).
         id: String,
+        /// The person the device is of (`sub`).
+        voice: String,
+        /// The head of the person's self roster that seats the device.
+        roster: Option<RowId>,
         /// The device's content-KEM public keys.
         keys: DeviceKemKeys,
     },
@@ -143,6 +158,18 @@ impl Recipient {
     fn id(&self) -> &str {
         match self {
             Self::RoomKey { id, .. } | Self::Device { id, .. } => id,
+        }
+    }
+
+    fn voice(&self) -> &str {
+        match self {
+            Self::RoomKey { voice, .. } | Self::Device { voice, .. } => voice,
+        }
+    }
+
+    fn roster(&self) -> Option<RowId> {
+        match self {
+            Self::RoomKey { roster, .. } | Self::Device { roster, .. } => *roster,
         }
     }
 }
@@ -155,11 +182,20 @@ impl std::fmt::Debug for Recipient {
     }
 }
 
-/// One grant for the host's row producer.
+/// One grant for the host's row producer: one `key_grant:epoch:v1` row,
+/// addressed to `voice`, wrapped to `recipient`, citing `roster` (the exact
+/// producer call is on [`RoomsOut::VoiceKeyGrants`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantOut {
-    /// The recipient's name, as the host gave it.
+    /// The key the wrap is made to (`GrantTo::key`, the row's
+    /// `recipient_key`).
     pub recipient: String,
+    /// The voice the grant is addressed to (`GrantTo::voice`, the row's
+    /// `sub`).
+    pub voice: String,
+    /// The head of the voice's key roster that seats `recipient`
+    /// (`GrantTo::roster`, cited under `refs.also.cites`).
+    pub roster: Option<RowId>,
     /// The key the grant carries.
     pub name: KeyName,
     /// The `wrap_algorithm` string and `wrapped_dek` bytes.
@@ -208,21 +244,27 @@ pub enum RoomsOut {
     /// voice's other keys hold (a member's new device, CC 4.4.3.16;
     /// CIRISEdge#1085).
     ///
-    /// **Host contract (host-signed).** Edge holds no room key, so it writes
-    /// no row. For each `g` in `grants` the host writes ONE ordinary
-    /// `key_grant:epoch:v1` row in `room`, signed under THIS device's room key
-    /// in that room (`kid` the room key, `iss` this device's voice), with
-    /// persist's producer:
+    /// **Host contract (host-signed; CC rc23 3.3.2).** Edge holds no room key,
+    /// so it writes no row. For each `g` in `grants` (and in every
+    /// [`GrantRound`] of `mint_for_recipients` / `grant_current_to`) the host
+    /// writes ONE `key_grant:epoch:v1` row in `room`, ADDRESSED TO THE VOICE
+    /// and wrapped to one key of it, signed under THIS device's room key in
+    /// that room (`kid` the room key, `iss` this device's voice), with
+    /// persist's producer (v62.3, CIRISPersist#1323):
     ///
     /// ```text
     /// ask::produce::key_grant(
     ///     &room_key_pen,                  // kid: this device's room key; iss: its voice
-    ///     &g.recipient,                   // == `key`
+    ///     &GrantTo {
+    ///         voice: &g.voice,            // the row's `sub` (== `voice`)
+    ///         key: &g.recipient,          // `recipient_key` (== `key`)
+    ///         roster: g.roster.as_ref().map(|r| &r.0), // cited: seats the key
+    ///     },
     ///     &GrantAxis::Epoch { community: &room.0, minter: &g.name.minter, epoch: g.name.epoch },
     ///     &GrantAt::PrivateRoom {
     ///         kind: GroupKind::Community, // Family for a family's room
     ///         id: &room.0,
-    ///         head: &roster_head,         // the room's group:roster head the host holds
+    ///         head: &roster_head,         // a room roster head the RECIPIENT voice is seated at
     ///         voice: &voice_head,         // the head of this device's voice's key roster
     ///     },
     ///     g.grant.algorithm,              // "xwing_hpke_aes256_gcm_hkdf_sha256"
@@ -353,6 +395,7 @@ impl RoomsWire {
         name: &KeyName,
         handle: &KeyHandle,
         recipients: &[Recipient],
+        now_ms: u64,
     ) -> GrantRound {
         let mut out = GrantRound::default();
         for r in recipients {
@@ -361,8 +404,13 @@ impl RoomsWire {
                 Recipient::Device { keys, .. } => self.rooms.grant_to_device(handle, keys).await,
             };
             if let Ok(grant) = made {
+                // The voice pass reads this key as reached while its row is
+                // written, and grants it nothing twice.
+                self.w().voice.note_granted(name, r.id(), now_ms);
                 out.grants.push(GrantOut {
                     recipient: r.id().to_owned(),
+                    voice: r.voice().to_owned(),
+                    roster: r.roster(),
                     name: name.clone(),
                     grant,
                 });
@@ -395,12 +443,14 @@ impl RoomsWire {
             w.pending.remove(&room.0);
             w.bump("rooms_minted");
         }
-        let round = self.round(&name, &handle, recipients).await;
+        let round = self.round(&name, &handle, recipients, now_ms).await;
         Ok((name, round))
     }
 
-    /// On an admission: grant this device's CURRENT key to the joiner's devices.
-    /// Past epochs are never granted, and nothing rotates.
+    /// On an admission: grant `minter`'s CURRENT key in `room` (this
+    /// device's own mint; a room's writer mints under its voice) to the
+    /// joiner's keys, each addressed to the joiner's voice. Past epochs are
+    /// never granted, and nothing rotates.
     ///
     /// # Errors
     /// [`RoomsError::KeyNotHeld`] when this device has no open key for the room
@@ -408,14 +458,16 @@ impl RoomsWire {
     pub async fn grant_current_to(
         &self,
         room: &RoomId,
+        minter: &str,
         recipients: &[Recipient],
+        now_ms: u64,
     ) -> Result<GrantRound, RoomsError> {
         let (name, handle) = self
             .rooms
-            .current_key(room, &self.me)
+            .current_key(room, minter)
             .ok_or(RoomsError::KeyNotHeld)?;
         self.w().bump("rooms_admission_grants");
-        Ok(self.round(&name, &handle, recipients).await)
+        Ok(self.round(&name, &handle, recipients, now_ms).await)
     }
 
     /// Install a grant addressed to a room key this node holds; returns the other
@@ -635,6 +687,8 @@ mod tests {
             sk,
             Recipient::RoomKey {
                 id: id.to_owned(),
+                voice: id.to_owned(),
+                roster: None,
                 key,
             },
         )
@@ -705,7 +759,7 @@ mod tests {
         w.mint_for_recipients(&room(), 3_000, &[old]).await.unwrap();
         // A joiner arrives: it is granted epoch 2 and no other.
         let (joiner_sk, joiner) = room_recipient("joiner");
-        let round = w.grant_current_to(&room(), &[joiner]).await.unwrap();
+        let round = w.grant_current_to(&room(), ME, &[joiner], 0).await.unwrap();
         assert_eq!(round.grants.len(), 1);
         assert_eq!(round.grants[0].name.epoch, 2);
         // The joiner's side installs it and holds epoch 2 only.
@@ -834,6 +888,8 @@ mod tests {
         let (_sk, good) = room_recipient("seat-good");
         let bad = Recipient::Device {
             id: "dev-bad".into(),
+            voice: "person-bad".into(),
+            roster: None,
             keys: DeviceKemKeys {
                 x25519: [9; 32],
                 ml_kem_768: Box::new([0xff; 1184]),
