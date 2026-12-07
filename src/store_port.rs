@@ -338,9 +338,11 @@ pub struct VoiceKey {
     /// room record for this room: what a wrap to the key is made to. `None`
     /// where the key holds no such record here (an identity room's device).
     pub kem_xwing: Option<Box<[u8; 1216]>>,
-    /// The head of the voice's key roster that seats the key: what a grant
-    /// to the key cites (CC rc23 3.3.2).
-    pub roster: RosterHead,
+    /// The heads of the voice's key roster that a grant to the key cites
+    /// (CC rc23 3.3.2), as persist's `WrapTo::roster_heads` gives them: the
+    /// roster's tips, or the voice's own first record while nothing has been
+    /// added. Empty for a seat of no roster (an agent's or a node's own key).
+    pub roster: Vec<RowId>,
 }
 
 impl fmt::Debug for VoiceKey {
@@ -350,34 +352,6 @@ impl fmt::Debug for VoiceKey {
             .field("roster", &self.roster)
             .finish_non_exhaustive()
     }
-}
-
-/// The head of a voice's key roster that seats a key, as a grant cites it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RosterHead {
-    /// The key IS the voice and the voice has no roster row: nothing is cited.
-    NoRoster,
-    /// The roster's head row held here.
-    Head(RowId),
-    /// No single head is held here (a fork, or the roster not all held): a
-    /// grant to the key cannot be made yet.
-    NotHeld,
-}
-
-/// How the store reads a held epoch grant (persist `ask::key_grants`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GrantRead {
-    /// It concludes: its voice is seated and its `recipient_key` is a live
-    /// key of that voice in the row's past. The key is reached.
-    Concludes,
-    /// A void (`key_grant_recipient_not_seat`, `key_grant_key_not_of_voice`):
-    /// it concludes nothing.
-    Void(&'static str),
-    /// The reading waits on rows not held yet. Neither reached nor void.
-    Waits,
-    /// A grant of the earlier shape (no `recipient_key`): not read as a
-    /// reach. Its `sub` is the key it was wrapped to.
-    EarlierShape,
 }
 
 /// A seated voice of a room and its live keys.
@@ -400,11 +374,11 @@ pub enum RoomVoices {
     Waiting(Vec<WaitKind>),
 }
 
-/// One held epoch key grant (`key_grant:epoch:v1`) about a voice or a key,
-/// as the store reads it: which room, whose key, which epoch, who wrote it,
-/// which key it is wrapped to, and whether it concludes.
+/// A held epoch key grant of the EARLIER shape (no `recipient_key`; its
+/// `sub` the key it was wrapped to). It is no reach (CC rc23 3.3.2): it
+/// shows only that the key was entitled to the epoch.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EpochGrantHeld {
+pub struct EarlierGrant {
     /// The room (`community`), as text.
     pub room: String,
     /// The minter the grant names.
@@ -413,11 +387,45 @@ pub struct EpochGrantHeld {
     pub epoch: u64,
     /// The grant row's `author` (the sealer's voice), where stated.
     pub author: Option<String>,
-    /// The row's `recipient_key` (the key the wrap is made to); `None` on a
-    /// grant of the earlier shape.
-    pub recipient_key: Option<String>,
-    /// How the store reads the row.
-    pub reading: GrantRead,
+}
+
+/// The store's answer to "which keys has the mint `(room, minter, epoch)` not
+/// reached": the room's wrap set less every key a concluding grant of the
+/// mint names (persist `key_grants::unreached`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unreached {
+    /// The keys not reached.
+    Keys(Vec<String>),
+    /// The room's rows are not all held. Never read as "all reached".
+    Waiting(Vec<WaitKind>),
+}
+
+/// A grant to a voice that concludes, with what an installer needs:
+/// the key the wrap is made to, the epoch key it carries, the wrap.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConcludedGrant {
+    /// The grant row.
+    pub row: RowId,
+    /// The key the wrap is made to (`recipient_key`).
+    pub key: String,
+    /// The room (`community`), as text.
+    pub room: String,
+    /// The minter the grant names.
+    pub minter: String,
+    /// The epoch the grant names.
+    pub epoch: u64,
+    /// The `wrap_algorithm` string.
+    pub wrap_algorithm: String,
+    /// The `wrapped_dek` bytes.
+    pub wrapped_dek: Vec<u8>,
+}
+
+impl fmt::Debug for ConcludedGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConcludedGrant")
+            .field("epoch", &self.epoch)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The 32-byte key thumbprint inside an identity reference
@@ -1392,26 +1400,49 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
-    /// **The held epoch key grants about `sub` in `room`** (`key_grant:epoch:v1`
-    /// rows whose `sub` is `sub` and whose `community` is `room`). A grant of
-    /// rc23's shape has the recipient VOICE as `sub` and the key in
-    /// `recipient_key`, and is read by the store (`Concludes`, a void, or a
-    /// wait); one of the earlier shape has the key as `sub` and is
-    /// `EarlierShape`. A voice is named by its first key, so the grants about
-    /// a voice also hold the earlier-shape grants to its first key.
+    /// **The held earlier-shape epoch grants about `sub` in `room`**
+    /// (`key_grant:epoch:v1` rows with no `recipient_key`, whose `sub` is
+    /// `sub`): what a key was wrapped before CC rc23, read as entitlement
+    /// only, never as a reach.
     ///
-    /// Waits on: persist `edition2_statements_about` and
-    /// `ask::key_grants::grant_reading` at the pin; a read of grants by
-    /// `recipient_key` is asked of persist. The default answers `Unavailable`
-    /// (a wait).
-    async fn epoch_grants_about(
+    /// Waits on: persist `edition2_statements_about` at the pin. The default
+    /// answers `Unavailable` (a wait).
+    async fn earlier_grants_about(
         &self,
         sub: &str,
         room: &str,
-    ) -> Result<Vec<EpochGrantHeld>, PortError> {
+    ) -> Result<Vec<EarlierGrant>, PortError> {
         let _ = (sub, room);
         Err(PortError::Unavailable(
-            "epoch_grants_about not provided".to_owned(),
+            "earlier_grants_about not provided".to_owned(),
+        ))
+    }
+
+    /// **The keys the mint `(room, minter, epoch)` has not reached** (CC
+    /// 4.4.3.22): the room's wrap set less every key a concluding grant of
+    /// the mint names in `recipient_key`. `room` is the room's text.
+    ///
+    /// Waits on: persist `ask::key_grants::unreached` at the pin. The default
+    /// answers `Unavailable` (a wait).
+    async fn unreached(
+        &self,
+        room: &str,
+        minter: &str,
+        epoch: u64,
+    ) -> Result<Unreached, PortError> {
+        let _ = (room, minter, epoch);
+        Err(PortError::Unavailable("unreached not provided".to_owned()))
+    }
+
+    /// **The grants to `voice` that conclude**, each with the key it is
+    /// wrapped to and its wrap: an installer keeps those whose key is its own.
+    ///
+    /// Waits on: persist `ask::key_grants::concluded_grants_to` at the pin.
+    /// The default answers `Unavailable` (a wait).
+    async fn concluded_grants_to(&self, voice: &str) -> Result<Vec<ConcludedGrant>, PortError> {
+        let _ = voice;
+        Err(PortError::Unavailable(
+            "concluded_grants_to not provided".to_owned(),
         ))
     }
 

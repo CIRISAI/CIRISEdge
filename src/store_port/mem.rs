@@ -9,7 +9,7 @@
 //! takes the next tick (see [`MemStore::set_clock`]). Rows are programmed by
 //! row id or by a predicate over the bytes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
@@ -20,11 +20,12 @@ mod blob;
 use super::HelloSet;
 use super::{
     AccordItem, AccordSet, AdoptItem, AdoptOutcome, AnchorOutcome, Audience, BlobId, BlobWriter,
-    BootstrapHints, ChunkEntry, ContactCode, Cursor, DialHints, EpochGrantHeld, FeedItem, Holders,
-    MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute, NodeStanding, ObjectId,
-    OnionRelayFacts, OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut, PersonWork, PlanStep,
-    PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember, RoomVoices, RouteAnswer,
-    RowId, SetKept, Statement, StatementId, StorePort, TransitKey, WaitKind, WriteOutcome,
+    BootstrapHints, ChunkEntry, ConcludedGrant, ContactCode, Cursor, DialHints, EarlierGrant,
+    FeedItem, Holders, MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute, NodeStanding,
+    ObjectId, OnionRelayFacts, OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut, PersonWork,
+    PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember, RoomVoices,
+    RouteAnswer, RowId, SetKept, Statement, StatementId, StorePort, TransitKey, Unreached,
+    WaitKind, WriteOutcome,
 };
 
 /// The identity type of a transit identity (persist's `identity_type::NODE`).
@@ -146,7 +147,8 @@ struct Inner {
     key_rooms: HashMap<[u8; 32], Option<[u8; 32]>>,
     room_voices: HashMap<[u8; 32], RoomVoices>,
     room_voices_reads: u64,
-    epoch_grants: HashMap<String, Vec<EpochGrantHeld>>,
+    earlier_grants: HashMap<String, Vec<EarlierGrant>>,
+    concluded_grants: HashMap<String, Vec<ConcludedGrant>>,
     onion_relays: Option<Vec<OnionRelayFacts>>,
     onion_exits: Vec<Vec<u8>>,
     counters: Counters,
@@ -545,7 +547,8 @@ impl MemStore {
                 key_rooms: HashMap::new(),
                 room_voices: HashMap::new(),
                 room_voices_reads: 0,
-                epoch_grants: HashMap::new(),
+                earlier_grants: HashMap::new(),
+                concluded_grants: HashMap::new(),
                 onion_relays: None,
                 onion_exits: Vec::new(),
                 counters: Counters::default(),
@@ -911,12 +914,21 @@ impl MemStore {
         self.lock().room_voices_reads
     }
 
-    /// Hold an epoch key grant whose `sub` is `sub` (what
-    /// `epoch_grants_about` answers for its room). A `sub` with none held
-    /// answers an empty list.
-    pub fn hold_epoch_grant(&self, sub: &str, grant: EpochGrantHeld) {
+    /// Hold an earlier-shape epoch grant whose `sub` is `sub` (what
+    /// `earlier_grants_about` answers for its room).
+    pub fn hold_earlier_grant(&self, sub: &str, grant: EarlierGrant) {
         let mut g = self.lock();
-        let v = g.epoch_grants.entry(sub.to_owned()).or_default();
+        let v = g.earlier_grants.entry(sub.to_owned()).or_default();
+        if !v.contains(&grant) {
+            v.push(grant);
+        }
+    }
+
+    /// Hold a concluding grant to `voice` (what `concluded_grants_to`
+    /// answers, and what `unreached` takes away from the wrap set).
+    pub fn hold_concluded_grant(&self, voice: &str, grant: ConcludedGrant) {
+        let mut g = self.lock();
+        let v = g.concluded_grants.entry(voice.to_owned()).or_default();
         if !v.contains(&grant) {
             v.push(grant);
         }
@@ -1413,16 +1425,60 @@ impl StorePort for MemStore {
             .ok_or_else(|| PortError::Unavailable("room_voices not programmed".to_owned()))
     }
 
-    async fn epoch_grants_about(
+    async fn earlier_grants_about(
         &self,
         sub: &str,
         room: &str,
-    ) -> Result<Vec<EpochGrantHeld>, PortError> {
+    ) -> Result<Vec<EarlierGrant>, PortError> {
         Ok(self
             .lock()
-            .epoch_grants
+            .earlier_grants
             .get(sub)
             .map(|v| v.iter().filter(|g| g.room == room).cloned().collect())
+            .unwrap_or_default())
+    }
+
+    async fn unreached(
+        &self,
+        room: &str,
+        minter: &str,
+        epoch: u64,
+    ) -> Result<Unreached, PortError> {
+        let g = self.lock();
+        let gid = super::room_group_id(room)
+            .ok_or_else(|| PortError::Unavailable("unreached: no group id".to_owned()))?;
+        let voices = match g.room_voices.get(&gid) {
+            Some(RoomVoices::Seated(v)) => v,
+            Some(RoomVoices::Waiting(w)) => return Ok(Unreached::Waiting(w.clone())),
+            None => {
+                return Err(PortError::Unavailable(
+                    "room_voices not programmed".to_owned(),
+                ))
+            }
+        };
+        let reached: BTreeSet<&str> = g
+            .concluded_grants
+            .values()
+            .flatten()
+            .filter(|c| c.room == room && c.minter == minter && c.epoch == epoch)
+            .map(|c| c.key.as_str())
+            .collect();
+        Ok(Unreached::Keys(
+            voices
+                .iter()
+                .flat_map(|v| v.keys.iter())
+                .filter(|k| !reached.contains(k.key.as_str()))
+                .map(|k| k.key.clone())
+                .collect(),
+        ))
+    }
+
+    async fn concluded_grants_to(&self, voice: &str) -> Result<Vec<ConcludedGrant>, PortError> {
+        Ok(self
+            .lock()
+            .concluded_grants
+            .get(voice)
+            .cloned()
             .unwrap_or_default())
     }
 

@@ -135,9 +135,10 @@ pub enum Recipient {
         /// The voice the key is of (`sub`): a private room's seated voice,
         /// named by its first key.
         voice: String,
-        /// The head of the voice's key roster that seats the key; `None`
-        /// only where the key is the voice and the voice has no roster row.
-        roster: Option<RowId>,
+        /// The heads of the voice's key roster the grant cites (persist's
+        /// `WrapTo::roster_heads`; the voice's own first record while
+        /// nothing has been added).
+        roster: Vec<RowId>,
         /// The room key's X-Wing public key.
         key: Box<[u8; 1216]>,
     },
@@ -147,8 +148,8 @@ pub enum Recipient {
         id: String,
         /// The person the device is of (`sub`).
         voice: String,
-        /// The head of the person's self roster that seats the device.
-        roster: Option<RowId>,
+        /// The heads of the person's self roster the grant cites.
+        roster: Vec<RowId>,
         /// The device's content-KEM public keys.
         keys: DeviceKemKeys,
     },
@@ -167,9 +168,9 @@ impl Recipient {
         }
     }
 
-    fn roster(&self) -> Option<RowId> {
+    fn roster(&self) -> Vec<RowId> {
         match self {
-            Self::RoomKey { roster, .. } | Self::Device { roster, .. } => *roster,
+            Self::RoomKey { roster, .. } | Self::Device { roster, .. } => roster.clone(),
         }
     }
 }
@@ -193,9 +194,9 @@ pub struct GrantOut {
     /// The voice the grant is addressed to (`GrantTo::voice`, the row's
     /// `sub`).
     pub voice: String,
-    /// The head of the voice's key roster that seats `recipient`
-    /// (`GrantTo::roster`, cited under `refs.also.cites`).
-    pub roster: Option<RowId>,
+    /// The heads of the voice's key roster the grant cites (`GrantTo::roster`,
+    /// under `refs.also.cites`).
+    pub roster: Vec<RowId>,
     /// The key the grant carries.
     pub name: KeyName,
     /// The `wrap_algorithm` string and `wrapped_dek` bytes.
@@ -258,7 +259,7 @@ pub enum RoomsOut {
     ///     &GrantTo {
     ///         voice: &g.voice,            // the row's `sub` (== `voice`)
     ///         key: &g.recipient,          // `recipient_key` (== `key`)
-    ///         roster: &heads,              // [g.roster] as persist RowIds: cited, seats the key
+    ///         roster: &heads,             // g.roster as persist RowIds: the heads cited
     ///     },
     ///     &GrantAxis::Epoch { community: &room.0, minter: &g.name.minter, epoch: g.name.epoch },
     ///     &GrantAt::PrivateRoom {
@@ -688,7 +689,7 @@ mod tests {
             Recipient::RoomKey {
                 id: id.to_owned(),
                 voice: id.to_owned(),
-                roster: None,
+                roster: Vec::new(),
                 key,
             },
         )
@@ -889,7 +890,7 @@ mod tests {
         let bad = Recipient::Device {
             id: "dev-bad".into(),
             voice: "person-bad".into(),
-            roster: None,
+            roster: Vec::new(),
             keys: DeviceKemKeys {
                 x25519: [9; 32],
                 ml_kem_768: Box::new([0xff; 1184]),
