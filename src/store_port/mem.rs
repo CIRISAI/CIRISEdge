@@ -726,6 +726,12 @@ impl MemStore {
             .insert(key, types.iter().map(|t| (*t).to_owned()).collect());
     }
 
+    /// Forget `key`'s identity types (test helper): [`StorePort::transit_key`]
+    /// then waits on the key, as for a key whose own records give no one type.
+    pub fn clear_key_types(&self, key: &PeerRef) {
+        self.lock().key_types.remove(key);
+    }
+
     /// Say that a key has arrived, releasing rows that wait on it.
     pub fn provide_key(&self, key: &str) {
         let mut g = self.lock();
@@ -2296,6 +2302,12 @@ mod store_port_tests {
         assert_eq!(
             s.transit_key(&node, &RowId([1; 32])).await.unwrap(),
             TransitKey::NotANode
+        );
+        // A key whose types are forgotten waits; it is never "not a node".
+        s.clear_key_types(&node);
+        assert_eq!(
+            s.transit_key(&node, &RowId([1; 32])).await.unwrap(),
+            TransitKey::Waiting(WaitKind::MissingKey(node.0.to_string()))
         );
     }
 
