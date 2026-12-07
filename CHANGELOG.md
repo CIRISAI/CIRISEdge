@@ -4,7 +4,7 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 
 ## 47.1.0 (unreleased)
 
-47.1.0 adopts persist 62.2.0 (untagged, pinned by rev `70c6ac6d`): the reads that move large
+47.1.0 adopts persist 62.2.0 (untagged, pinned by rev `e7772b22`): the reads that move large
 files between more than two holders (CIRISPersist#1283, #1292).
 
 ### Added
@@ -42,13 +42,14 @@ files between more than two holders (CIRISPersist#1283, #1292).
 - **A restarted holder serves the chunks of the files it holds.** Edge kept which file a
   chunk belongs to in memory; after a restart a holder answered a chunk as not held and its
   gate refused it as having no file row. The store's `file_blobs_of` now answers on every
-  call. Only a stream's address (how a manifest is asked for) is remembered, and it is learned
-  again from the first ask that names the row.
+  call, and the file rows of a stream's address (how a manifest is asked for) are the store's
+  `file_rows_of_stream`; edge keeps nothing of it in memory.
 - **A serve no longer loads a blob to learn its length** (CIRISEdge#1069): the store's
   `blob_len` answers it without the body.
 - **A pull ends by name where it parked without end** (CIRISEdge#1068): a plan entry over the
   wire limit ends it `chunk_over_wire_limit`, and a held row that is not a file ends it
-  `blob_row_not_a_file` (a row not held yet is still a wait).
+  `blob_row_not_a_file` (a row not held yet is still a wait; the store tells the two apart,
+  `Holders::NotHeld` and `NotAFile`).
 - **A pull no longer livelocks when the receiver sheds pieces.** A holder sends a whole chunk
   per want (about 1,750 pieces at a 300-byte piece), and eight chunks in flight overran the
   1,024-frame inbox: every shed piece restarted the holder's stream from the gap, and a

@@ -21,19 +21,15 @@
 //! (canonical, bound to the head, the head signed by the file row's signer)
 //! before it keeps either; nothing the bundle says is believed here.
 //!
-//! A stream's address is not a stored digest, so no store read maps it to a
-//! row. The adapter keeps a bounded memo of the stream addresses it has seen
-//! with their rows ([`StreamMemo`]), learned from a verb that carries the row
-//! (`blob_plan`, `plan_chunks`, `may_serve_blob`, `adopt_blobs`). The wire
-//! asks one of those before it asks a verb by id alone, so a restarted node
-//! learns it again on the first ask. Every other answer is the store's.
+//! A stream's address is not a stored digest: the file rows that name a
+//! stream are the store's address read (`Engine::file_rows_of_stream`), so
+//! edge keeps nothing in memory and a restarted node answers as before.
 //!
 //! The receive gate is not asked for the manifest: its digest is not known
 //! before it is held, and the Kernel names only what a held manifest names.
 //! Every chunk is gated.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::Mutex;
+use std::collections::BTreeMap;
 
 use ciris_persist::ask::audience::{self, MayReceive};
 use ciris_persist::ask::blobs::{FileAddress, FileRow};
@@ -58,10 +54,6 @@ use crate::store_port::{
     ReceiptState, BLOB_CHUNK_NOT_THE_CHUNK, BLOB_CHUNK_WITHDRAWN, BLOB_MANIFEST_REFUSED,
 };
 
-/// The most stream addresses the memo remembers. The oldest is dropped
-/// first; a dropped one is learned again from the next verb that carries
-/// its row.
-pub const MAX_STREAM_MEMO: usize = 4_096;
 /// Four bytes that open a manifest bundle.
 const BUNDLE_MAGIC: [u8; 4] = *b"CMH1";
 /// A manifest bundle that is not one: refused by name, nothing kept.
@@ -88,44 +80,6 @@ impl From<FileBlobKind> for Kind {
             FileBlobKind::Manifest => Kind::Manifest,
             FileBlobKind::Chunk(seq) => Kind::Chunk(seq),
         }
-    }
-}
-
-#[derive(Default)]
-struct MemoInner {
-    map: BTreeMap<[u8; 32], RowId>,
-    order: VecDeque<[u8; 32]>,
-}
-
-/// Stream addresses this adapter has seen, each with its file row. Bounded
-/// by [`MAX_STREAM_MEMO`]. It holds no digest: a digest's rows are the
-/// store's answer (`file_blobs_of`).
-#[derive(Default)]
-pub struct StreamMemo {
-    inner: Mutex<MemoInner>,
-}
-
-impl StreamMemo {
-    fn lock(&self) -> std::sync::MutexGuard<'_, MemoInner> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn note(&self, addr: [u8; 32], row: RowId) {
-        let mut g = self.lock();
-        if g.map.insert(addr, row).is_none() {
-            g.order.push_back(addr);
-            while g.order.len() > MAX_STREAM_MEMO {
-                if let Some(old) = g.order.pop_front() {
-                    g.map.remove(&old);
-                }
-            }
-        }
-    }
-
-    fn get(&self, addr: &[u8; 32]) -> Option<RowId> {
-        self.lock().map.get(addr).copied()
     }
 }
 
@@ -276,12 +230,29 @@ impl PersistStore {
         }))
     }
 
-    /// The places blob `id` has in held chunked files: a stream address this
-    /// adapter has seen (the manifest), else the store's `file_blobs_of`.
+    /// The held file rows whose stream `id` is the address of (how a puller
+    /// asks for a manifest), by the store's address index (persist
+    /// `Engine::file_rows_of_stream`). Empty for any other id.
+    async fn stream_rows(&self, id: &BlobId) -> Result<Vec<RowId>, PortError> {
+        let sid = format!("file-{}", hex::encode(id.0));
+        Ok(self
+            .engine
+            .file_rows_of_stream(&sid)
+            .await
+            .map_err(|e| chunk_error(&e))?
+            .into_iter()
+            .map(|r| RowId(r.0))
+            .collect())
+    }
+
+    /// The places blob `id` has in held chunked files: a stream's address
+    /// (the manifest of each file row naming that stream), else the store's
+    /// `file_blobs_of`.
     /// Empty for a blob no chunked file names (an inline file's).
     pub(super) async fn blob_places(&self, id: &BlobId) -> Result<Vec<(RowId, Kind)>, PortError> {
-        if let Some(row) = self.blobs.streams.get(&id.0) {
-            return Ok(vec![(row, Kind::Manifest)]);
+        let rows = self.stream_rows(id).await?;
+        if !rows.is_empty() {
+            return Ok(rows.into_iter().map(|r| (r, Kind::Manifest)).collect());
         }
         Ok(self
             .engine
@@ -301,16 +272,9 @@ impl PersistStore {
         Ok(self.blob_places(id).await?.into_iter().next())
     }
 
-    /// Note the stream address of `row`'s file.
-    fn learn(&self, row: &RowId, sid: &str) -> Option<[u8; 32]> {
-        let addr = stream_address(sid)?;
-        self.blobs.streams.note(addr, *row);
-        Some(addr)
-    }
-
     /// The plan of a chunked file: fetch the manifest first, then the chunks.
     pub(super) async fn chunk_plan(&self, row: &RowId, sid: &str) -> Result<PlanStep, PortError> {
-        let Some(addr) = self.learn(row, sid) else {
+        let Some(addr) = stream_address(sid) else {
             return Ok(PlanStep::No(RefusalName::new(BLOB_MANIFEST_REFUSED)));
         };
         let plan = self
@@ -328,11 +292,9 @@ impl PersistStore {
     pub(super) async fn chunk_list(
         &self,
         row: &RowId,
-        sid: &str,
         from_seq: u32,
         limit: u32,
     ) -> Result<Vec<ChunkEntry>, PortError> {
-        self.learn(row, sid);
         let list = self
             .engine
             .file_chunks(&EngineRowId(row.0), u64::from(from_seq), limit as usize)
@@ -376,23 +338,21 @@ impl PersistStore {
     pub(super) async fn blobs_held(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
         let mut out = vec![false; ids.len()];
         let mut holdings: BTreeMap<RowId, Option<Holdings>> = BTreeMap::new();
-        let mut stored: Vec<(usize, [u8; 32])> = Vec::with_capacity(ids.len());
-        for (i, id) in ids.iter().enumerate() {
-            if let Some(row) = self.blobs.streams.get(&id.0) {
-                out[i] = self
-                    .held_in_every_place(id, &[(row, Kind::Manifest)], &mut holdings)
-                    .await?;
-            } else {
-                stored.push((i, id.0));
-            }
-        }
-        if stored.is_empty() {
-            return Ok(out);
-        }
-        let shas: Vec<[u8; 32]> = stored.iter().map(|(_, s)| *s).collect();
+        let shas: Vec<[u8; 32]> = ids.iter().map(|i| i.0).collect();
         let has = self.stored_has(&shas).await?;
-        for ((i, sha), bytes_held) in stored.into_iter().zip(has) {
+        for ((i, sha), bytes_held) in shas.into_iter().enumerate().zip(has) {
             if !bytes_held {
+                // Not a stored blob held here; a stream's address is never
+                // one, and is held when its files' manifests are.
+                let id = BlobId(sha);
+                let rows = self.stream_rows(&id).await?;
+                if !rows.is_empty() {
+                    let places: Vec<(RowId, Kind)> =
+                        rows.into_iter().map(|r| (r, Kind::Manifest)).collect();
+                    out[i] = self
+                        .held_in_every_place(&id, &places, &mut holdings)
+                        .await?;
+                }
                 continue;
             }
             let id = BlobId(sha);
@@ -414,7 +374,7 @@ impl PersistStore {
         sid: &str,
         id: &BlobId,
     ) -> Result<MayServe, PortError> {
-        let addr = self.learn(row, sid);
+        let addr = stream_address(sid);
         let kind = if addr == Some(id.0) {
             Some(Kind::Manifest)
         } else {
@@ -496,7 +456,7 @@ impl PersistStore {
         items: &[AdoptItem],
     ) -> Result<Vec<AdoptOutcome>, PortError> {
         let er = EngineRowId(row.0);
-        let addr = self.learn(row, sid);
+        let addr = stream_address(sid);
         // The held manifest's positions by digest, read once per call.
         let mut positions: Option<Option<BTreeMap<[u8; 32], Vec<u64>>>> = None;
         let mut out = Vec::with_capacity(items.len());
@@ -628,7 +588,7 @@ impl PersistStore {
         state: ReceiptState,
     ) -> Result<OwnReceipt, PortError> {
         let er = EngineRowId(row.0);
-        let addr = self.learn(row, sid);
+        let addr = stream_address(sid);
         let Some(plan) = self
             .engine
             .file_plan(&er)
@@ -692,7 +652,6 @@ impl PersistStore {
         &self,
         row: &RowId,
         f: &FileRow,
-        sid: &str,
         viewer: &PeerRef,
         offset: u64,
         len: u32,
@@ -700,7 +659,6 @@ impl PersistStore {
         if f.sealed {
             return Ok(super::sealed_answer());
         }
-        self.learn(row, sid);
         let dir = self.dir();
         let may = audience_answer(
             audience::may_receive(dir.as_ref(), &EngineRowId(row.0), &viewer.0.to_string()).await,
@@ -802,7 +760,6 @@ impl PersistStore {
                 return Err(PortError::Unavailable(BLOB_CHUNK_NOT_THE_CHUNK.to_owned()));
             }
         }
-        self.learn(row, stream_id);
         Ok(plan.manifest_sha256)
     }
 }
@@ -824,21 +781,6 @@ mod tests {
         assert!(unbundle(b"").is_none());
         assert!(unbundle(b"CMH1\0\0\0\x09abc").is_none());
         assert!(unbundle(b"XXXX\0\0\0\0{}").is_none());
-    }
-
-    #[test]
-    fn the_stream_memo_forgets_the_oldest_first() {
-        let m = StreamMemo::default();
-        let row = RowId([1; 32]);
-        for i in 0..=MAX_STREAM_MEMO {
-            let mut id = [0u8; 32];
-            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
-            m.note(id, row);
-        }
-        assert!(m.get(&[0u8; 32]).is_none());
-        let mut last = [0u8; 32];
-        last[..8].copy_from_slice(&(MAX_STREAM_MEMO as u64).to_be_bytes());
-        assert_eq!(m.get(&last), Some(row));
     }
 
     #[test]

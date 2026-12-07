@@ -24,7 +24,6 @@ use ciris_persist::ask::blobs::{
 };
 use ciris_persist::ask::chunks::Holders as EngineHolders;
 use ciris_persist::ask::produce::{Pen, RoomVoice};
-use ciris_persist::ask::rows::{load_row, Loaded};
 use ciris_persist::engine::BackendDispatch;
 use ciris_persist::federation::custody_ack::CustodyState;
 use ciris_persist::federation::edition2::emit::Draft;
@@ -114,8 +113,6 @@ struct Inner {
 #[derive(Default)]
 pub struct BlobState {
     inner: Mutex<Inner>,
-    /// The stream addresses of chunked files seen here, with their rows.
-    streams: chunks::StreamMemo,
 }
 
 impl BlobState {
@@ -335,35 +332,36 @@ pub fn holders_answer(row: &RowId, h: &EngineHolders) -> Holders {
         EngineHolders::BytesInRow => {
             Holders::Waiting(WaitKind::Other(Arc::from(BLOB_WORD_BYTES_IN_ROW)))
         }
-        EngineHolders::NoFileRow => Holders::Waiting(WaitKind::MissingRow(*row)),
+        EngineHolders::NotHeld => Holders::Waiting(WaitKind::MissingRow(*row)),
+        // Final at the plan (`blob_row_not_a_file`); a holder list never ends
+        // a pull, so here it is a wait by that name.
+        EngineHolders::NotAFile => {
+            Holders::Waiting(WaitKind::Other(Arc::from(BLOB_ROW_NOT_A_FILE)))
+        }
     }
 }
 
 /// The store's "received by" of a file as the port's: the node keys with a
 /// `here` in force for every stored object of it. A file whose bytes ride in
-/// its row has no receipts (empty); a manifest or a row not held yet is a
-/// wait.
+/// its row has no receipts, nor has a row that is not a file (empty); a
+/// manifest or a row not held yet is a wait.
 pub fn received_answer(h: &EngineHolders) -> Result<Vec<PeerRef>, PortError> {
     match h {
         EngineHolders::Nodes(keys) => Ok(keys.iter().map(|k| PeerRef::new(k)).collect()),
-        EngineHolders::BytesInRow => Ok(Vec::new()),
+        EngineHolders::BytesInRow | EngineHolders::NotAFile => Ok(Vec::new()),
         EngineHolders::NoManifest => Err(PortError::Unavailable(RECEIVED_NO_MANIFEST.to_owned())),
-        EngineHolders::NoFileRow => Err(PortError::Unavailable(BLOB_NOT_HELD.to_owned())),
+        EngineHolders::NotHeld => Err(PortError::Unavailable(BLOB_NOT_HELD.to_owned())),
     }
 }
 
-/// The plan of a row the store holds no file row for: not held yet is a
-/// wait on the row; held as a row of another kind (or an object) is the
-/// final `blob_row_not_a_file` (CIRISEdge#1068). A held row that is not
-/// presentable yet may still become a file row: a wait.
-pub fn plan_without_file(row: &RowId, loaded: &Loaded) -> PlanStep {
-    match loaded {
-        Loaded::Row(_) | Loaded::Object { .. } => {
-            PlanStep::No(RefusalName::new(BLOB_ROW_NOT_A_FILE))
-        }
-        Loaded::Absent | Loaded::NotPresentable { .. } => {
-            PlanStep::Waiting(WaitKind::MissingRow(*row))
-        }
+/// The plan of a row the store holds no file row for, by the store's own
+/// answer: held and not a file is the final `blob_row_not_a_file`
+/// (CIRISEdge#1068); not held yet (or anything else, a row that became a
+/// file between two reads) is a wait on the row.
+pub fn plan_without_file(row: &RowId, h: &EngineHolders) -> PlanStep {
+    match h {
+        EngineHolders::NotAFile => PlanStep::No(RefusalName::new(BLOB_ROW_NOT_A_FILE)),
+        _ => PlanStep::Waiting(WaitKind::MissingRow(*row)),
     }
 }
 
@@ -517,11 +515,13 @@ impl PersistStore {
 
     pub(super) async fn blob_plan_impl(&self, row: &RowId) -> Result<PlanStep, PortError> {
         let Some(f) = self.file_row(row).await? else {
-            let dir = self.dir();
-            let loaded = load_row(dir.as_ref(), &EngineRowId(row.0))
+            // Not held, or held and not a file: the store tells them apart.
+            let h = self
+                .engine
+                .file_received_by(&EngineRowId(row.0))
                 .await
-                .map_err(|_| PortError::Unavailable("blob_plane_rows".to_owned()))?;
-            return Ok(plan_without_file(row, &loaded));
+                .map_err(|e| chunks::chunk_error(&e))?;
+            return Ok(plan_without_file(row, &h));
         };
         if let FileAddress::Stream(sid) = &f.address {
             return self.chunk_plan(row, sid).await;
@@ -537,9 +537,9 @@ impl PersistStore {
     ) -> Result<Vec<ChunkEntry>, PortError> {
         match self.file_row(row).await? {
             Some(FileRow {
-                address: FileAddress::Stream(sid),
+                address: FileAddress::Stream(_),
                 ..
-            }) => self.chunk_list(row, &sid, from_seq, limit).await,
+            }) => self.chunk_list(row, from_seq, limit).await,
             Some(f) => chunks_of(&f, from_seq, limit),
             None => Err(PortError::Unavailable(BLOB_NOT_HELD.to_owned())),
         }
@@ -673,8 +673,8 @@ impl PersistStore {
         };
         let sha = match &f.address {
             FileAddress::Digest(d) => *d,
-            FileAddress::Stream(sid) => {
-                return self.chunk_read(row, &f, sid, viewer, offset, len).await;
+            FileAddress::Stream(_) => {
+                return self.chunk_read(row, &f, viewer, offset, len).await;
             }
         };
         if f.sealed {

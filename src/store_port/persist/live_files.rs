@@ -100,13 +100,12 @@ async fn store_port_live_files_a_restarted_adapter_serves_a_chunked_file_it_hold
         "the gate finds the file"
     );
 
-    // The stream's address is learned from a verb that names the row.
+    // The manifest by its stream's address, before any verb names the row:
+    // the store's address read maps it (nothing is kept in memory).
     let addr = stream_blob(&sid);
-    assert!(matches!(
-        fresh.blob_plan(&row).await.unwrap(),
-        PlanStep::Ready(_)
-    ));
     assert_eq!(fresh.has_blobs(&[addr]).await.unwrap(), vec![true]);
+    let early = fresh.get_blob(&addr).await.unwrap().expect("the bundle");
+    assert_eq!(&*early, &*by_digest);
     let mut all = vec![addr];
     all.extend(&chunk_ids);
     sign_here(&fresh, &row, &all).await;
