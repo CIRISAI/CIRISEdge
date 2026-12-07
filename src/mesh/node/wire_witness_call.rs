@@ -1658,12 +1658,99 @@ async fn node_a_media_open_from_a_peer_not_on_the_call_is_refused_at_open() {
         count_node(&c.meshes[0], "mesh_media_refused_not_on_roster") >= 1
     })
     .await;
+    // The open was held for a roster that never named xavier, and refused
+    // by name when the hold ran out: the hold admits no one.
+    assert!(count_node(&c.meshes[0], "mesh_media_open_held_roster") >= 1);
     // Alice holds her member's link, and never one to xavier.
     until("alice and bob hold their link", 30, || async {
         c.meshes[0].media_links() == 1 && c.meshes[1].media_links() == 1
     })
     .await;
     assert_eq!(c.meshes[0].media_links(), 1);
+    stop(c).await;
+}
+
+/// Would catch a joiner whose roster lags refusing the media open at once
+/// (CIRISEdge#1078): alice's roster names bob, bob's does not name alice yet.
+/// Refused at once, alice's dial closes early and counts as failed, two of
+/// them bar bob for ten minutes, and the call falls back to the identity link
+/// bob's call wire refuses. Bob holds the open instead; when his host hands
+/// the roster that names alice, inside the hold, the open goes through, the
+/// call rides the media link and no dial is counted failed.
+#[tokio::test(start_paused = true)]
+async fn node_a_media_open_from_a_peer_the_lagging_roster_names_later_is_held_then_kept() {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+    )
+    .await;
+    standing_unavailable(&c);
+    members_programmed(&c, |_| crate::store_port::RoomMember::Member {
+        identity: "m".into(),
+        verifying_key: vec![1],
+        over: [1; 32],
+    });
+    attributed(&c, &[(0, 1)]).await;
+    // Bob's host has not handed him a roster naming alice yet.
+    c.meshes[1]
+        .call()
+        .unwrap()
+        .join(join_spec(&c.people, 1, &[1]))
+        .await
+        .unwrap();
+    c.meshes[0]
+        .call()
+        .unwrap()
+        .join(join_spec(&c.people, 0, &[0, 1]))
+        .await
+        .unwrap();
+    until_counted(
+        "bob holds alice's open for his roster",
+        60,
+        &[&c.meshes[0], &c.meshes[1]],
+        || async { count_node(&c.meshes[1], "mesh_media_open_held_roster") >= 1 },
+    )
+    .await;
+    // Bob's roster arrives, inside the hold.
+    c.meshes[1]
+        .call()
+        .unwrap()
+        .call_roster_changed(roster(&c.people, &[0, 1]))
+        .unwrap();
+    c.meshes[1]
+        .call()
+        .unwrap()
+        .set_call_attendees(vec![c.people[0].s.me.clone(), c.people[1].s.me.clone()])
+        .unwrap();
+    until_counted(
+        "each end holds one media link",
+        30,
+        &[&c.meshes[0], &c.meshes[1]],
+        || async { c.meshes[0].media_links() == 1 && c.meshes[1].media_links() == 1 },
+    )
+    .await;
+    reaches(&c, 0, 1).await;
+    reaches(&c, 1, 0).await;
+    let sa = publish(&c, 0).await;
+    let got = talk_until(&c, 0, sa, 1, 4, 40, |f| f.stream == sa).await;
+    assert!(
+        got.len() >= 4,
+        "alice's media reaches bob over the media link"
+    );
+    for (i, m) in c.meshes.iter().enumerate() {
+        for t in [
+            "mesh_media_refused_not_on_roster",
+            "mesh_media_dial_failed",
+            "mesh_media_peer_unsupported",
+            "mesh_media_fallback_identity",
+        ] {
+            assert_eq!(count_node(m, t), 0, "node {i} counted {t}");
+        }
+    }
     stop(c).await;
 }
 

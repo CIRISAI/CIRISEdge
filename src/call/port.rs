@@ -79,8 +79,9 @@ pub trait MediaOut {
     /// **Contract:** `Err(NotReady)` and `Err(Congested)` mean nothing left the
     /// node. Any other error means the datagram may have.
     fn try_send(&self, datagram: &[u8]) -> Result<(), MediaSendError>;
-    /// The most plaintext one datagram may carry on this link now.
-    fn mtu(&self) -> usize;
+    /// The most plaintext one datagram may carry on this link now; `None`
+    /// once the layer no longer holds the link (it closed).
+    fn mtu(&self) -> Option<usize>;
 }
 
 /// A unit waiting for the pacer: `header || inner ciphertext || trailer`, not yet
@@ -149,6 +150,10 @@ pub enum LinkError {
         /// What the link carries.
         have: usize,
     },
+    /// The link closed before the call took it: it carries nothing, whatever
+    /// its size was.
+    #[error("link is closed")]
+    Closed,
     /// A unit is shorter than a header.
     #[error("unit is shorter than a chunk header")]
     BadUnit,
@@ -162,15 +167,17 @@ impl LinkError {
     pub const fn token(&self) -> &'static str {
         match self {
             LinkError::TooSmall { .. } => "call_link_too_small",
+            LinkError::Closed => "call_link_closed",
             LinkError::BadUnit => "call_unit_malformed",
             LinkError::Seal(e) => e.token(),
         }
     }
 }
 
-/// Refuse a link that cannot carry the base chunk, by name.
+/// Refuse a link that cannot carry the base chunk, by name: a closed link as
+/// closed, never as too small.
 pub fn require_base_mtu(out: &dyn MediaOut) -> Result<(), LinkError> {
-    let have = out.mtu();
+    let have = out.mtu().ok_or(LinkError::Closed)?;
     if have < BASE_CHUNK_PLAINTEXT {
         return Err(LinkError::TooSmall { have });
     }
@@ -257,7 +264,8 @@ pub(crate) mod doubles {
     pub struct Wire {
         pub sent: RefCell<Vec<Vec<u8>>>,
         pub refuse: RefCell<Option<MediaSendError>>,
-        pub mtu: usize,
+        /// `None`: the link is closed.
+        pub mtu: Option<usize>,
     }
 
     impl Wire {
@@ -265,7 +273,15 @@ pub(crate) mod doubles {
             Self {
                 sent: RefCell::new(Vec::new()),
                 refuse: RefCell::new(None),
-                mtu,
+                mtu: Some(mtu),
+            }
+        }
+
+        /// A link that has closed: it reports no limit.
+        pub fn closed() -> Self {
+            Self {
+                mtu: None,
+                ..Self::new(0)
             }
         }
     }
@@ -278,7 +294,7 @@ pub(crate) mod doubles {
             self.sent.borrow_mut().push(d.to_vec());
             Ok(())
         }
-        fn mtu(&self) -> usize {
+        fn mtu(&self) -> Option<usize> {
             self.mtu
         }
     }
@@ -390,6 +406,16 @@ mod tests {
         let e = require_base_mtu(&Wire::new(400)).unwrap_err();
         assert_eq!(e, LinkError::TooSmall { have: 400 });
         assert_eq!(e.token(), "call_link_too_small");
+    }
+
+    /// Would catch a link that closed before the call took it being counted
+    /// as too small: the closed link reports no limit, and is refused as
+    /// closed.
+    #[test]
+    fn a_closed_link_is_refused_as_closed_not_as_too_small() {
+        let e = require_base_mtu(&Wire::closed()).unwrap_err();
+        assert_eq!(e, LinkError::Closed);
+        assert_eq!(e.token(), "call_link_closed");
     }
 
     #[test]

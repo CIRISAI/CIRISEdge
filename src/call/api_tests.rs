@@ -66,8 +66,8 @@ impl MediaOut for Pipe {
         self.to.on_datagram(self.link, s, d);
         Ok(())
     }
-    fn mtu(&self) -> usize {
-        401
+    fn mtu(&self) -> Option<usize> {
+        Some(401)
     }
 }
 
