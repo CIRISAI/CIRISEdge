@@ -311,12 +311,13 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_disclosure_presented` | `src/mesh/driver.rs` |
 | `mesh_disclosure_rewant` | `src/mesh/replicate.rs` |
 | `mesh_disclosure_rewant_after_check` | `src/mesh/replicate.rs` |
-| `mesh_disclosure_rewant_capped` | `src/mesh/late_reader.rs` |
 | `mesh_disclosure_rewant_dropped` | `src/mesh/replicate.rs` |
 | `mesh_disclosure_rewant_late` | `src/mesh/replicate.rs` |
 | `mesh_disclosure_rewant_late_forgotten` | `src/mesh/replicate.rs` |
 | `mesh_disclosure_rewant_missed` | `src/mesh/replicate.rs` |
+| `mesh_disclosure_rewant_retry` | `src/mesh/late_reader.rs` |
 | `mesh_disclosure_rewant_row` | `src/mesh/late_reader.rs` |
+| `mesh_disclosure_rewant_slow` | `src/mesh/late_reader.rs` |
 | `mesh_disclosure_set_kept` | `src/mesh/wire/disclosure.rs` |
 | `mesh_disclosure_set_refused` | `src/mesh/wire/disclosure.rs` |
 | `mesh_driver_accord_check_failed` | `src/mesh/driver.rs` |
@@ -828,4 +829,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-819 tokens.
+820 tokens.

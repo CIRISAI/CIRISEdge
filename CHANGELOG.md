@@ -41,6 +41,21 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   were dropped first, which could abort a close that had forgotten its link but not yet sent
   it, so the far end held a dead link until its stale close.
 
+- **An invitee is seated when a room's rows reached it before it could read them** (the late
+  reader of #1076). A row held bare whose disclosure set this node may now read was asked for
+  three times per 24 hours; a try counted when it reached any session, holder of the row or
+  not, so tries spent on peers without the row left it unasked until the 24 hours ended or the
+  node restarted. The row is now asked again until it arrives or the store stops listing it:
+  the second try two minutes after the first, each gap after that doubled, at most 15 minutes
+  (`LateReaderConfig::max_gap_ms`, which replaces the fields `tries` and `window_ms`). A row that never arrives costs at most one try per 15
+  minutes (one re-want to the sessions, one fetch of at most three peers, one read of its
+  statements), in the same 4,096-row memory. Each try after the first is counted
+  (`mesh_disclosure_rewant_retry`), and a row whose gap reaches 15 minutes once
+  (`mesh_disclosure_rewant_slow`); `mesh_disclosure_rewant_capped` is gone. A try is still
+  spent when it reached a peer that does not hold the row: asking only the peers that may
+  hold it needs the audience read per peer (#1076, #1073). No wire change: a 47.0.3 node and
+  a 47.0.1 or 47.0.2 node are peers.
+
 ## 47.0.2
 
 47.0.2 is 47.0.1 with one replication fix. Pins are unchanged (persist `v62.1.0`, CIRISVerify
@@ -166,7 +181,8 @@ shape. Run 47.0.1 on every node that takes part.
   while the only holder is away, and the tries can be spent on peers that do not hold the
   rows, after which the row is not asked for again until the 24 hours end or the node
   restarts. Asking only peers that hold the row, and not spending a try on nobody, is the
-  first change after this release (#1076, with #1073).
+  first change after this release (#1076, with #1073). *Fixed in 47.0.3: the row is asked
+  again until it arrives, at a gap that doubles from two minutes to at most 15 minutes.*
 - **After a peer restarts**, the surviving link of a fold can be the dead one until the
   transport's stale close (about 65 s), and the restarted peer spends dial tries in that
   window (#1076).
