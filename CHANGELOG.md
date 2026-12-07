@@ -73,6 +73,12 @@ and wrapped to one key of it.** A grant of the earlier shape (no `recipient_key`
 a reach.
 
 ### Added
+- **The voice grant is OFF by default: `RoomsWireConfig::voice_grants` (bool, default
+  `false`).** A host that writes its own key grants (wrapping with `Rooms::grant_to_room_key`
+  over persist's `key_grants::unreached`, as Server does) leaves it off: the voice pass then
+  reads nothing, emits no `RoomsOut::VoiceKeyGrants` and counts nothing, and no grant is held
+  pending. `RoomsWire::install_voice_grants` works either way. A host that wants edge to grant
+  a voice's new keys turns it on; everything below about the pass applies only then.
 - **A person's new device in a private room is granted the room's history** (CIRISEdge#1085,
   CC 4.4.3.16). When a seated voice gains a room key (its add concluded), each device that
   minted epochs in the room grants the new key every epoch it minted that the voice's other

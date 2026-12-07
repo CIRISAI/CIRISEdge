@@ -47,6 +47,12 @@
 //! deleted after the window is counted as gone (`rooms_voice_epoch_expired`).
 //! Neither is skipped silently.
 //!
+//! # Off by default
+//!
+//! The pass runs only with `RoomsWireConfig::voice_grants` on. A host that
+//! writes its own grants over persist's `key_grants::unreached` leaves it
+//! off; [`RoomsWire::install_voice_grants`] is callable either way.
+//!
 //! # Trigger, bounds, idempotence
 //!
 //! The runtime's rooms tick calls [`RoomsWire::voice_pass`] once a second
@@ -361,6 +367,10 @@ impl RoomsWire {
         now_ms: u64,
         changed: bool,
     ) -> Vec<RoomsOut> {
+        // Off by default (`RoomsWireConfig::voice_grants`): no read, no emit.
+        if !self.cfg.voice_grants {
+            return Vec::new();
+        }
         let minted = self.rooms.rooms_minted();
         if !self.w().voice.started {
             let saved = match self.state.get(CURSOR_NS, CURSOR_KEY).await {
@@ -994,7 +1004,10 @@ mod tests {
     }
 
     fn cfg() -> RoomsWireConfig {
-        RoomsWireConfig::default()
+        RoomsWireConfig {
+            voice_grants: true,
+            ..RoomsWireConfig::default()
+        }
     }
 
     /// A room key: its secret, its X-Wing public key, a composite verifying key.
@@ -1494,5 +1507,40 @@ mod tests {
         let c = w.counts();
         assert_eq!(c.get(ROOMS_VOICE_ROSTER_NOT_HELD), Some(&1));
         assert_eq!(c.get(ROOMS_VOICE_KEY_GRANTED), None);
+    }
+
+    #[tokio::test]
+    async fn voice_grant_is_off_by_default_and_then_reads_and_emits_nothing() {
+        let (own, b) = (key(1), key(51));
+        let s = Arc::new(MemoryRoomStateStore::new());
+        let w = RoomsWire::open(s, iref(0x11), RoomsWireConfig::default())
+            .await
+            .unwrap();
+        assert!(!RoomsWireConfig::default().voice_grants);
+        w.mint_for_recipients(&room(), 10, &[own.recipient()])
+            .await
+            .unwrap();
+        let store = MemStore::new(IdRule::Sha256);
+        standing(&store, "voice-o", &own);
+        store.set_room_voices(
+            GID,
+            RoomVoices::Seated(vec![VoiceKeys {
+                voice: "voice-o".into(),
+                keys: vec![own.voice_key(), b.voice_key()],
+            }]),
+        );
+        put_row(&store, b"occurrence-of-b", "identity:occurrence").await;
+        // The same store, with the pass on, grants B (the other tests); off,
+        // nothing is read, emitted or counted, on a change or a sweep.
+        for (t, changed) in [(100, true), (200, true), (100 + 10 * 600_000, false)] {
+            assert!(w.voice_pass(&store, t, changed).await.is_empty());
+        }
+        assert_eq!(store.room_voices_reads(), 0);
+        assert!(
+            w.counts().keys().all(|k| !k.starts_with("rooms_voice_")),
+            "{:?}",
+            w.counts()
+        );
+        assert!(w.w().voice.pending.is_empty(), "no grant is held pending");
     }
 }

@@ -81,6 +81,15 @@ pub struct RoomsWireConfig {
     pub max_pending: usize,
     /// Rooms with an archive window.
     pub max_archive_rooms: usize,
+    /// **The voice grant, on or off (default OFF).** When on, the rooms tick
+    /// runs [`RoomsWire::voice_pass`]: after a store change it reads the feed
+    /// and grants a voice's new key the epochs this device minted
+    /// ([`RoomsOut::VoiceKeyGrants`], CIRISEdge#1085). A host that writes its
+    /// own key grants (wrapping with `Rooms::grant_to_room_key` over persist's
+    /// `key_grants::unreached`) leaves it off: then the pass reads nothing,
+    /// emits nothing and counts nothing, and no grant is held pending.
+    /// [`RoomsWire::install_voice_grants`] works either way.
+    pub voice_grants: bool,
     /// The voice grant: rooms read per pass.
     pub voice_rooms_per_pass: usize,
     /// The voice grant: grants made per pass.
@@ -109,6 +118,7 @@ impl Default for RoomsWireConfig {
             expire_rooms_per_tick: 16,
             max_pending: 4_096,
             max_archive_rooms: 4_096,
+            voice_grants: false,
             voice_rooms_per_pass: 16,
             voice_grants_per_pass: 256,
             voice_sweep_ms: 600_000,
@@ -405,9 +415,11 @@ impl RoomsWire {
                 Recipient::Device { keys, .. } => self.rooms.grant_to_device(handle, keys).await,
             };
             if let Ok(grant) = made {
-                // The voice pass reads this key as reached while its row is
-                // written, and grants it nothing twice.
-                self.w().voice.note_granted(name, r.id(), now_ms);
+                // The voice pass (when on) reads this key as reached while
+                // its row is written, and grants it nothing twice.
+                if self.cfg.voice_grants {
+                    self.w().voice.note_granted(name, r.id(), now_ms);
+                }
                 out.grants.push(GrantOut {
                     recipient: r.id().to_owned(),
                     voice: r.voice().to_owned(),
