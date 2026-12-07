@@ -66,6 +66,8 @@ pub(super) struct BlobState {
     withdrawn: BTreeSet<RowId>,
     holders: HashMap<RowId, Holders>,
     owed: BTreeSet<RowId>,
+    /// Each `owed_blobs` ask: its `after` and its `max_size`.
+    owed_asks: Vec<(Option<RowId>, Option<u64>)>,
     received: HashMap<RowId, Vec<PeerRef>>,
     plan_hooks: HashMap<RowId, PlanStep>,
     serve_hooks: HashMap<RowId, MayServe>,
@@ -206,6 +208,12 @@ impl MemStore {
         } else {
             g.blob.owed.remove(&row);
         }
+    }
+
+    /// Each `owed_blobs` ask made so far, in order: its `after` and its
+    /// `max_size`.
+    pub fn owed_asks(&self) -> Vec<(Option<RowId>, Option<u64>)> {
+        self.lock().blob.owed_asks.clone()
     }
 
     /// What `received_by(row)` answers.
@@ -739,16 +747,28 @@ impl MemStore {
         &self,
         after: Option<RowId>,
         limit: usize,
+        max_size: Option<u64>,
     ) -> Result<Vec<RowId>, PortError> {
         use std::ops::Bound::{Excluded, Unbounded};
-        let g = self.lock();
+        let mut g = self.lock();
+        g.blob.owed_asks.push((after, max_size));
         if g.blob.unavailable {
             return Err(down());
         }
         let lower = after.map_or(Unbounded, Excluded);
+        // A file larger than `max_size` (its stored bytes) is left out.
+        let size = |r: &RowId| {
+            g.blob.rows.get(r).map_or(0, |b| {
+                b.chunks
+                    .iter()
+                    .map(|c| u64::from(c.stored_len))
+                    .sum::<u64>()
+            })
+        };
         Ok(g.blob
             .owed
             .range((lower, Unbounded))
+            .filter(|r| max_size.is_none_or(|m| size(r) <= m))
             .take(limit)
             .copied()
             .collect())

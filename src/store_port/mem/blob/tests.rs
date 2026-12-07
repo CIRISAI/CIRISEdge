@@ -140,7 +140,7 @@ async fn an_unavailable_store_is_an_error_never_an_answer() {
     down!(s.may_serve_blob(&p, &r, &id));
     down!(s.get_blob(&id));
     down!(s.adopt_blobs(&r, &[item]));
-    down!(s.owed_blobs(None, 8));
+    down!(s.owed_blobs(None, 8, None));
     down!(s.read_plain(&r, &p, 0, 4));
     down!(s.begin_blob(b"ctx", 4));
     down!(s.write_part(BlobWriter(0), 0, b"x"));
@@ -281,8 +281,14 @@ async fn the_plan_the_chunks_the_holders_and_the_owed_rows_are_answered() {
     for n in [3u8, 1, 2] {
         s.set_owed(row(n), true);
     }
-    assert_eq!(s.owed_blobs(None, 2).await.unwrap(), vec![row(1), row(2)]);
-    assert_eq!(s.owed_blobs(Some(row(2)), 5).await.unwrap(), vec![row(3)]);
+    assert_eq!(
+        s.owed_blobs(None, 2, None).await.unwrap(),
+        vec![row(1), row(2)]
+    );
+    assert_eq!(
+        s.owed_blobs(Some(row(2)), 5, None).await.unwrap(),
+        vec![row(3)]
+    );
     // The port's bounds.
     let many = vec![ids[0]; MAX_HAS_BLOBS + 1];
     assert!(s.has_blobs(&many).await.is_err());

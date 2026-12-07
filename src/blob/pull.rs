@@ -82,6 +82,10 @@ pub const PULL_HOLDERS_FULL: &str = "blob_pull_holders_full";
 pub const PULL_PLAN_UNUSABLE: &str = "blob_pull_plan_unusable";
 /// A chunk the plan lists that no frame can carry (over the blob limit).
 pub const PULL_CHUNK_OVER_WIRE: &str = "blob_pull_chunk_over_wire_limit";
+/// A silent want was also asked of another holder.
+pub const PULL_SILENCE_SPILL: &str = "blob_pull_silence_spill";
+/// The name a pull ends by when its plan lists a chunk over the blob limit.
+pub const PULL_END_CHUNK_OVER_WIRE: &str = "chunk_over_wire_limit";
 /// An adopt outcome for a batch the book does not hold.
 pub const PULL_STALE_BATCH: &str = "blob_pull_stale_batch";
 /// An adopt outcome that deferred or asked for a later retry.
@@ -404,6 +408,9 @@ enum Stage {
 struct Chunk {
     id: BlobId,
     stored_len: Option<u32>,
+    /// The plaintext the chunk holds, as the plan lists it (a private room's
+    /// chunk is sealed: shorter than its stored bytes). Progress counts it.
+    plain_len: Option<u32>,
     stage: Stage,
     wants: Vec<(PeerRef, u32)>,
     bytes: Option<Arc<[u8]>>,
@@ -931,6 +938,7 @@ impl PullBook {
                     p.chunks.entry(seq).or_insert(Chunk {
                         id,
                         stored_len: None,
+                        plain_len: None,
                         stage: Stage::Unchecked,
                         wants: Vec::new(),
                         bytes: None,
@@ -1002,8 +1010,21 @@ impl PullBook {
                 out.push(PullOut::Count(PULL_PLAN_UNUSABLE));
                 break;
             }
-            if e.stored_len == 0 || e.stored_len > MAX_BLOB_LEN {
+            if e.stored_len > MAX_BLOB_LEN {
+                // No frame can carry it, and the plan is the node's own
+                // store's: the pull ends by name (CIRISEdge#1068), it does
+                // not hold a parked slot for as long as the row is wanted.
                 out.push(PullOut::Count(PULL_CHUNK_OVER_WIRE));
+                Self::event(
+                    row,
+                    PullEvent::Ended(RefusalName::new(PULL_END_CHUNK_OVER_WIRE)),
+                    out,
+                );
+                self.remove_pull(&row, true, out);
+                return;
+            }
+            if e.stored_len == 0 {
+                out.push(PullOut::Count(PULL_PLAN_UNUSABLE));
                 self.park(
                     &row,
                     ParkCause::Waiting(WaitKind::Other(Arc::from("chunk_over_wire_limit"))),
@@ -1021,6 +1042,7 @@ impl PullBook {
                 Chunk {
                     id: e.id,
                     stored_len: Some(e.stored_len),
+                    plain_len: Some(e.plain_len),
                     stage: Stage::Unchecked,
                     wants: Vec::new(),
                     bytes: None,
@@ -1076,7 +1098,7 @@ impl PullBook {
         for seq in done {
             if let Some(c) = p.chunks.remove(&seq) {
                 p.held_chunks += 1;
-                p.held_bytes += u64::from(c.stored_len.unwrap_or(0));
+                p.held_bytes += u64::from(c.plain_len.or(c.stored_len).unwrap_or(0));
             }
         }
         Self::progress(&row, p, out);
@@ -1473,14 +1495,14 @@ impl PullBook {
             }
             match outcome {
                 AdoptOutcome::Admitted | AdoptOutcome::AlreadyHeld => {
-                    let len = u64::try_from(c.bytes.as_ref().map_or(0, |b| b.len())).unwrap_or(0);
+                    let len = Self::plain_held(c);
                     p.chunks.remove(&seq);
                     p.held_chunks += 1;
                     p.held_bytes += len;
                 }
                 AdoptOutcome::Held { waiting_on } => {
                     // Kept; the completion waits on the store's mark.
-                    let len = u64::try_from(c.bytes.as_ref().map_or(0, |b| b.len())).unwrap_or(0);
+                    let len = Self::plain_held(c);
                     p.chunks.remove(&seq);
                     p.held_chunks += 1;
                     p.held_bytes += len;
@@ -1922,6 +1944,15 @@ impl PullBook {
         self.finish_or_park(row, out);
     }
 
+    /// The plaintext a kept chunk adds to the progress: the plan's plaintext
+    /// length, else the bytes received (a manifest, a clear file).
+    fn plain_held(c: &Chunk) -> u64 {
+        c.plain_len.map_or_else(
+            || u64::try_from(c.bytes.as_ref().map_or(0, |b| b.len())).unwrap_or(0),
+            u64::from,
+        )
+    }
+
     fn finish_or_park(&mut self, row: &RowId, out: &mut Vec<PullOut>) {
         let Some(p) = self.pulls.get(row) else {
             return;
@@ -1932,6 +1963,10 @@ impl PullBook {
                 p.manifest = false;
                 p.awaiting_plan = true;
                 p.head = None;
+                // The manifest is not a chunk of the file: progress counts
+                // the file's chunks from here.
+                p.held_chunks = 0;
+                p.held_bytes = 0;
                 out.push(PullOut::AskPlan(*row));
             }
             return;
@@ -2111,7 +2146,7 @@ impl PullBook {
                 blob_id: t.id,
                 offset: t.got,
             };
-            let row = t.row;
+            let (row, seq, id) = (t.row, t.seq, t.id);
             out.push(PullOut::Count(PULL_REWANT_SILENCE));
             out.push(PullOut::Send {
                 to: peer,
@@ -2120,6 +2155,27 @@ impl PullBook {
                     wants: vec![want],
                 },
             });
+            // The want also moves to another holder with room, under its own
+            // tag (CIRISEdge#1072): the first chunk to verify wins and the
+            // other tag is cancelled, as in the endgame. With no other holder
+            // the quiet one is waited on, as before.
+            if let Some(other) = self.pick_holder(&row, seq) {
+                if let Some(tag2) = self.alloc_tag(&other) {
+                    self.register_want(&row, seq, id, &other, tag2, now);
+                    out.push(PullOut::Count(PULL_SILENCE_SPILL));
+                    out.push(PullOut::Send {
+                        to: other,
+                        frame: BlobFrame::Want {
+                            row_id: wire_row(&row),
+                            wants: vec![BlobWantEntry {
+                                tag: tag2,
+                                blob_id: id,
+                                offset: 0,
+                            }],
+                        },
+                    });
+                }
+            }
         }
         let limit = u64::from(self.cfg.silence_windows) * silence;
         let mut retire: Vec<(RowId, PeerRef)> = Vec::new();

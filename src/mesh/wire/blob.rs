@@ -15,8 +15,7 @@
 //!   re-wanting, a puller by its silence rule. Every store call runs as a job
 //!   in a set of at most 16 and reports back through the same inbox.
 //! * **A wait is never a refusal.** A store that answers
-//!   [`PortError::Unavailable`] (every blob verb does, on the real adapter,
-//!   today) is never read as an answer: a plan becomes
+//!   [`PortError::Unavailable`] is never read as an answer: a plan becomes
 //!   `PlanStep::Waiting`, the holders `Holders::Waiting`, an adopt a
 //!   `Defer`, a serve ask `MayServe::Waiting`, all named
 //!   [`STORE_UNAVAILABLE`]. A pull parks on it (the host sees
@@ -92,8 +91,11 @@
 //! `mesh_blob_on_shaped_link`.
 //!
 //! **6. Store mark.** Wherever the runtime wakes replication on a store
-//! change: `blob.store_changed()` (re-asks every parked pull once and scans
-//! `owed_blobs`).
+//! change: `blob.store_changed()` (re-asks every parked pull once; the scan
+//! of `owed_blobs` runs at most once per `owed_scan_every_ms`, 30 s, store
+//! changes inside it coalesced into one scan when it is up, plus one at once
+//! when a new peer links; each scan reads from where the last stopped, with
+//! the node's size bound, [`OwedMax`]).
 //!
 //! **7. Pacer sink.** The runtime's `PaceSink::send` for a unit of
 //! `Class::Blob`:
@@ -104,8 +106,9 @@
 //! ```
 //! A unit of another class is the pacer owner's.
 //!
-//! **8. Store port verbs used (all 14 exist; they answer `Unavailable` on the
-//! real adapter today, and the handle then reports the named wait):**
+//! **8. Store port verbs used (all 14 exist; the real adapter serves them on
+//! persist 62.2.0; a verb that answers `Unavailable` is read as the named
+//! wait):**
 //! `blob_plan`, `plan_chunks`, `holders_of`, `has_blobs`, `may_serve_blob`,
 //! `get_blob`, `adopt_blobs`, `owed_blobs`, `read_plain`, `begin_blob`,
 //! `write_part`, `finish_blob`, `abort_blob`, `received_by`.
@@ -140,9 +143,11 @@
 //!   is asked; the host reads the bytes from the row. A file over 16 KiB never
 //!   crosses a shaped link (`mesh_shape_file_too_large`), and no blob frame
 //!   rides one at all (`mesh_blob_on_shaped_link`).
-//! * A file of more than one chunk is not gated here: the store serves only
-//!   single-blob files at this pin, and a chunked file's gates are the chunk
-//!   doors' (the next job).
+//! * A chunked file's manifest is asked for by its stream's address and is
+//!   not gated at the receiver (its digest is not known before it is held);
+//!   each chunk is gated like a single blob, by the store's chunk doors. Every
+//!   blob kept, the manifest included, is receipted: the store reads a file's
+//!   holders by the receipts for its manifest.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -303,6 +308,48 @@ pub const CANDIDATE_WAIT: &str = "blob_wire_candidate_undecided";
 pub const CANDIDATE_SCAN: &str = "blob_wire_candidate_scan";
 const UNAVAILABLE_ADOPT_RETRY_MS: u32 = 5_000;
 
+/// The largest file the owed scan of a phone pulls on its own (no host
+/// call): 16 MiB. A host pulls a larger file by name.
+pub const PHONE_OWED_MAX: u64 = 16 * 1024 * 1024;
+/// The least time between two owed scans, in milliseconds (a link-up scans
+/// once at once).
+pub const OWED_SCAN_EVERY_MS: u64 = 30_000;
+/// An owed scan was asked for while one ran or within the interval: it runs
+/// once when the interval is up.
+pub const OWED_SCAN_COALESCED: &str = "blob_wire_owed_scan_coalesced";
+/// An owed scan ran.
+pub const OWED_SCAN_RAN: &str = "blob_wire_owed_scan_ran";
+
+/// Which owed files a node pulls on its own, by size. A host's own pull is
+/// never bounded by this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OwedMax {
+    /// By the node's device class (its shaping policy's class): a phone
+    /// [`PHONE_OWED_MAX`], any other class (or none stated) no bound.
+    #[default]
+    ByClass,
+    /// No bound.
+    Any,
+    /// At most this many bytes (the file row's size).
+    Bytes(u64),
+}
+
+impl OwedMax {
+    /// The bound in bytes for a node of `class` (`None`: no bound).
+    #[must_use]
+    pub fn resolve(self, class: Option<crate::mesh::shape::BudgetClass>) -> Option<u64> {
+        use crate::mesh::shape::BudgetClass;
+        match self {
+            OwedMax::Any => None,
+            OwedMax::Bytes(n) => Some(n),
+            OwedMax::ByClass => match class {
+                Some(BudgetClass::PhoneCellular | BudgetClass::PhoneWifi) => Some(PHONE_OWED_MAX),
+                _ => None,
+            },
+        }
+    }
+}
+
 /// The wire's settings.
 #[derive(Debug, Clone)]
 pub struct BlobWireConfig {
@@ -318,6 +365,15 @@ pub struct BlobWireConfig {
     pub publish_defer_ms: u64,
     /// Seed of the pull core's tie-breaks.
     pub seed: u64,
+    /// The largest file the owed scan lists (`owed_blobs`' `max_size`). The
+    /// runtime resolves [`OwedMax::ByClass`] from the node's device class.
+    pub owed_max: OwedMax,
+    /// The node's device class, as the runtime states it (`None`: none
+    /// stated). Read only to resolve [`OwedMax::ByClass`].
+    pub device_class: Option<crate::mesh::shape::BudgetClass>,
+    /// The least time between two owed scans, in milliseconds. Store
+    /// changes inside it are coalesced into one scan when it is up.
+    pub owed_scan_every_ms: u64,
 }
 
 impl Default for BlobWireConfig {
@@ -336,6 +392,9 @@ impl Default for BlobWireConfig {
             store_jobs: 16,
             publish_defer_ms: 120_000,
             seed: 0x5EED_0B10,
+            owed_max: OwedMax::ByClass,
+            device_class: None,
+            owed_scan_every_ms: OWED_SCAN_EVERY_MS,
         }
     }
 }
@@ -381,7 +440,7 @@ pub struct Progress {
     pub chunks_held: u32,
     /// Chunks in the file.
     pub chunks: u32,
-    /// Stored bytes held.
+    /// Plaintext bytes held (a sealed chunk counts the plaintext it holds).
     pub bytes_held: u64,
     /// The plaintext length.
     pub plain_len: u64,
@@ -1004,7 +1063,11 @@ enum BlobIn {
     CutScanned {
         gone: Vec<(RowId, BlobId)>,
     },
-    Owed(Vec<RowId>),
+    Owed {
+        rows: Vec<RowId>,
+        /// Where the next scan starts (`None`: the list was read to its end).
+        next: Option<RowId>,
+    },
     PieceSent {
         ticket: u64,
     },
@@ -1103,6 +1166,11 @@ impl BlobWire {
             waiting_pieces: VecDeque::new(),
             hosts: HashMap::new(),
             scanning: false,
+            owed_max: cfg.owed_max.resolve(cfg.device_class),
+            owed_every_ms: cfg.owed_scan_every_ms,
+            owed_last_ms: None,
+            owed_pending: false,
+            owed_after: None,
             plans: HashMap::new(),
             gated: HashMap::new(),
             gating: std::collections::HashSet::new(),
@@ -1237,6 +1305,15 @@ pub struct BlobWireTask {
     waiting_pieces: VecDeque<(LinkHandle, u64, BlobFrame)>,
     hosts: HashMap<RowId, Host>,
     scanning: bool,
+    /// The owed scan's bound and interval.
+    owed_max: Option<u64>,
+    owed_every_ms: u64,
+    /// When the last owed scan started.
+    owed_last_ms: Option<u64>,
+    /// A scan was asked for while one ran or within the interval.
+    owed_pending: bool,
+    /// Where the next owed scan starts.
+    owed_after: Option<RowId>,
     /// The single-blob plans of the pulls running: the digest the gates are
     /// asked about and the file's declared whole size.
     plans: HashMap<RowId, PlanMemo>,
@@ -1274,7 +1351,9 @@ pub struct BlobWireTask {
 #[derive(Clone, Copy)]
 struct PlanMemo {
     chunks: u32,
-    plain_len: u64,
+    /// The file row's size (its stored bytes): what the gates and the shaped
+    /// tier's bound read.
+    stored_len: u64,
 }
 
 enum Job {
@@ -1328,7 +1407,10 @@ enum Job {
         /// whether each item's sender link is shaped.
         gate: Option<AdoptGate>,
     },
-    Owed,
+    Owed {
+        after: Option<RowId>,
+        max_size: Option<u64>,
+    },
     DiscServe {
         link: LinkHandle,
         tag: u32,
@@ -1366,7 +1448,7 @@ impl BlobWireTask {
     /// Run until shutdown.
     pub async fn run(mut self) {
         // The first scan: rows the store says are owed.
-        self.start_owed_scan();
+        self.start_owed_scan(true);
         let mut watch_quiet = self.quiet.clone();
         let mut quiet_live = true;
         loop {
@@ -1379,6 +1461,7 @@ impl BlobWireTask {
                 self.pull.poll_timeout(),
                 self.disc.next_deadline(),
                 receipt_due,
+                self.owed_due(),
             ]
             .into_iter()
             .flatten()
@@ -1439,6 +1522,9 @@ impl BlobWireTask {
                     }
                     self.expire_pending();
                     self.reask_gated();
+                    if self.owed_due().is_some_and(|at| at <= self.clock.now_ms()) {
+                        self.start_owed_scan(false);
+                    }
                 }
             }
             // The same for an answer that arrived with the wake: the clocks
@@ -1481,6 +1567,7 @@ impl BlobWireTask {
                     shaped: facts.shaped,
                     facts,
                 };
+                let new_peer = !self.link_of.contains_key(&peer);
                 self.links.insert(link, (peer.clone(), rec));
                 // A shaped link carries no blob frames: it never takes the
                 // peer from an unshaped link the books already use (the bulk
@@ -1509,12 +1596,17 @@ impl BlobWireTask {
                     up: Some(facts),
                 });
                 self.run_pull(p);
+                // A peer that just linked may hold what this node is owed:
+                // one scan at once, outside the interval.
+                if new_peer {
+                    self.start_owed_scan(true);
+                }
             }
             BlobIn::LinkDown { link, peer } => self.link_down(link, peer),
             BlobIn::StoreChanged => {
                 let p = self.pull_in(PullIn::StoreChanged);
                 self.run_pull(p);
-                self.start_owed_scan();
+                self.start_owed_scan(false);
                 self.reask_gated();
                 self.start_cut_scan();
             }
@@ -1532,7 +1624,7 @@ impl BlobWireTask {
                         row,
                         PlanMemo {
                             chunks: head.chunks,
-                            plain_len: head.plain_len,
+                            stored_len: head.stored_len,
                         },
                     );
                 }
@@ -1626,8 +1718,9 @@ impl BlobWireTask {
                 let p = self.pull_in(PullIn::Link { peer, up: None });
                 self.run_pull(p);
             }
-            BlobIn::Owed(rows) => {
+            BlobIn::Owed { rows, next } => {
                 self.scanning = false;
+                self.owed_after = next;
                 for row in rows {
                     let p = self.pull_in(PullIn::Start {
                         row,
@@ -2007,12 +2100,41 @@ impl BlobWireTask {
 
     // ---- store jobs
 
-    fn start_owed_scan(&mut self) {
-        if self.scanning {
+    /// Scan the store's owed list: at most once per interval, a store
+    /// change inside it coalesced into one scan when it is up; `now` (the
+    /// first scan, a link-up) runs at once unless one is running. Each scan
+    /// reads from where the last stopped.
+    fn start_owed_scan(&mut self, now: bool) {
+        let at = self.clock.now_ms();
+        let early = self
+            .owed_last_ms
+            .is_some_and(|last| at.saturating_sub(last) < self.owed_every_ms);
+        if self.scanning || (early && !now) {
+            if !self.owed_pending {
+                self.count(OWED_SCAN_COALESCED);
+            }
+            self.owed_pending = true;
             return;
         }
         self.scanning = true;
-        self.job(Job::Owed);
+        self.owed_pending = false;
+        self.owed_last_ms = Some(at);
+        self.count(OWED_SCAN_RAN);
+        self.job(Job::Owed {
+            after: self.owed_after,
+            max_size: self.owed_max,
+        });
+    }
+
+    /// When a coalesced owed scan is due, if one is.
+    fn owed_due(&self) -> Option<u64> {
+        if !self.owed_pending || self.scanning {
+            return None;
+        }
+        Some(
+            self.owed_last_ms
+                .map_or(0, |l| l.saturating_add(self.owed_every_ms)),
+        )
     }
 
     fn job(&mut self, j: Job) {
@@ -2194,7 +2316,7 @@ impl BlobWireTask {
                 PullOut::Adopt { batch, row, items } => {
                     let gate = self.plans.get(&row).map(|m| AdoptGate {
                         chunked: m.chunks > 1,
-                        whole: m.plain_len,
+                        whole: m.stored_len,
                         shaped: items
                             .iter()
                             .map(|i| self.link_of.get(&i.from).is_some_and(|r| r.shaped))
@@ -2262,7 +2384,7 @@ impl BlobWireTask {
             to: to.clone(),
             row,
             ids: want_ids(&frame),
-            whole: m.plain_len,
+            whole: m.stored_len,
             shaped: rec.shaped,
             frame,
         });
@@ -2422,7 +2544,7 @@ impl BlobWireTask {
                 to,
                 row,
                 ids: want_ids(&frame),
-                whole: m.plain_len,
+                whole: m.stored_len,
                 shaped: rec.shaped,
                 frame,
             });
@@ -2502,8 +2624,13 @@ impl BlobWireTask {
     /// Whether the pull of `row` is for a file over the shaped tier's bound
     /// (its size is known); if so it is ended by name.
     fn end_if_file_too_large(&mut self, row: RowId) -> bool {
+        // The file row's size when the plan is known, else the plaintext
+        // length the host was told (never larger than it).
+        let size = self.plans.get(&row).map(|m| m.stored_len);
         let big = self.hosts.get(&row).is_some_and(|h| {
-            crate::store_port::plane::bytes_refused_on_shaped(h.progress.borrow().plain_len)
+            crate::store_port::plane::bytes_refused_on_shaped(
+                size.unwrap_or_else(|| h.progress.borrow().plain_len),
+            )
         });
         if big {
             self.end_file_too_large(row);
@@ -2540,7 +2667,8 @@ impl BlobWireTask {
                 });
                 // A shaped-only node may not access a file over its bound: the
                 // pull ends by name, here, where the size is first known.
-                too_large = self.hub.shaped_file_max().is_some_and(|m| *plain_len > m);
+                let size = self.plans.get(&row).map_or(*plain_len, |m| m.stored_len);
+                too_large = self.hub.shaped_file_max().is_some_and(|m| size > m);
             }
             PullEvent::Complete { root } => {
                 let _ = h.end.send(Some(PullEnd::Complete { root: *root }));
@@ -3049,7 +3177,11 @@ async fn run_job(
                     retry_after_ms: UNAVAILABLE_ADOPT_RETRY_MS,
                 });
                 let kept_it = matches!(o, AdoptOutcome::Admitted | AdoptOutcome::AlreadyHeld);
-                if kept_it && gate.is_some() {
+                // Every blob kept is receipted, a chunked file's manifest
+                // too: the store reads a file's holders by the receipts for
+                // its manifest, and "received by" by a receipt for every one
+                // of its stored objects (persist 62.2.0).
+                if kept_it {
                     kept.push((row, it.id));
                 }
                 if !from_gate {
@@ -3132,27 +3264,33 @@ async fn run_job(
             }
             BlobIn::CutScanned { gone }
         }
-        Job::Owed => {
+        Job::Owed { after, max_size } => {
+            // At most OWED_PAGES pages from `after`; the next scan goes on
+            // from the last row read, or from the start when the list ended.
             let mut rows = Vec::new();
-            let mut after = None;
+            let mut cursor = after;
+            let mut next = None;
             for _ in 0..OWED_PAGES {
-                match store.owed_blobs(after, OWED_PAGE).await {
-                    Ok(page) if !page.is_empty() => {
-                        after = page.last().copied();
+                match store.owed_blobs(cursor, OWED_PAGE, max_size).await {
+                    Ok(page) => {
                         let full = page.len() == OWED_PAGE;
+                        cursor = page.last().copied().or(cursor);
                         rows.extend(page);
                         if !full {
+                            next = None;
                             break;
                         }
+                        next = cursor;
                     }
-                    Ok(_) => break,
                     Err(_) => {
                         count(STORE_WAIT);
+                        // Asked again from the same place next time.
+                        next = after;
                         break;
                     }
                 }
             }
-            BlobIn::Owed(rows)
+            BlobIn::Owed { rows, next }
         }
     }
 }

@@ -613,6 +613,38 @@ fn a_single_holder_silent_for_under_three_windows_on_every_tag_is_kept_and_the_p
     w.assert_adopted_exactly_once();
 }
 
+/// CIRISEdge#1072. Catches a want that waits on a quiet holder while another
+/// holder could serve it: at the first silence each quiet want is also asked
+/// of the other holder under its own tag, the pull completes long before the
+/// quiet holder would be retired, each chunk is adopted once, and the quiet
+/// holder's tags are cancelled.
+#[test]
+fn a_silent_want_moves_to_another_holder_at_the_first_silence() {
+    // The quiet holder is direct (rank 0), so every first want goes to it.
+    let mut w = World::new(
+        4,
+        600,
+        &[(1, Behavior::Silent, 0), (2, Behavior::Honest, 1)],
+    );
+    w.start();
+    w.run();
+    assert!(w.asks.iter().all(|(p, _, _)| *p == peer(1)), "{:?}", w.asks);
+    assert!(!w.complete());
+    w.advance(10_000);
+    assert_eq!(w.count(PULL_SILENCE_SPILL), 4, "each quiet want moved");
+    assert!(w.complete(), "the other holder served them");
+    w.assert_adopted_exactly_once();
+    assert!(
+        !w.book.demoted(&w.row, &peer(1)),
+        "one silence is not a retirement"
+    );
+    assert_eq!(
+        w.book.live_tags(),
+        0,
+        "the quiet holder's tags are cancelled"
+    );
+}
+
 /// The other half: a holder that answers nothing for the whole silence limit is
 /// retired for the pull, and the pull parks (a wait), never fails.
 #[test]
@@ -1235,10 +1267,11 @@ fn a_cancelled_pull_cancels_its_wants_and_is_gone() {
     assert!(w.ended().is_empty());
 }
 
-/// A plan with a chunk the wire cannot carry parks (a wait the host can see),
-/// and does not end or loop.
+/// A plan with a chunk the wire cannot carry ends the pull by name: the plan
+/// is the node's own store's, and a parked pull would hold a slot and ask
+/// the plan again for as long as the row is wanted (CIRISEdge#1068).
 #[test]
-fn a_chunk_over_the_wire_limit_parks_the_pull_and_is_not_asked() {
+fn a_chunk_over_the_wire_limit_ends_the_pull_by_name_and_is_not_asked() {
     let mut book = PullBook::new(PullConfig::default(), 1);
     let r = row(1);
     let mut out = Vec::new();
@@ -1282,10 +1315,12 @@ fn a_chunk_over_the_wire_limit_parks_the_pull_and_is_not_asked() {
     assert!(out
         .iter()
         .any(|o| matches!(o, PullOut::Count(t) if *t == PULL_CHUNK_OVER_WIRE)));
-    assert!(matches!(
-        book.state_of(&r),
-        Some(PullState::Parked(ParkCause::Waiting(_)))
-    ));
+    // It ends by name and holds no parked slot (CIRISEdge#1068).
+    assert!(out.iter().any(|o| matches!(
+        o,
+        PullOut::Event { ev: PullEvent::Ended(n), .. } if &*n.0 == PULL_END_CHUNK_OVER_WIRE
+    )));
+    assert!(book.state_of(&r).is_none());
 }
 
 /// A pull can wait on the plan and the holders at once (a store that cannot
