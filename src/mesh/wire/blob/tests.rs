@@ -418,7 +418,15 @@ async fn an_unavailable_store_is_a_named_wait_and_the_pull_finishes_when_it_answ
 /// store's mark starts it.
 #[tokio::test(start_paused = true)]
 async fn a_row_the_store_lists_as_owed_is_pulled_with_no_host_call() {
-    let w = World::new(BlobWireConfig::default(), BlobWireConfig::default());
+    // The owed scan runs at most once per interval; the link-up's scan has
+    // just run, so the interval is short here.
+    let w = World::new(
+        BlobWireConfig::default(),
+        BlobWireConfig {
+            owed_scan_every_ms: 100,
+            ..BlobWireConfig::default()
+        },
+    );
     let chunks = data(3, 600);
     let ids = seed(&w, row(1), &chunks);
     w.b.store.set_owed(row(1), true);
@@ -940,12 +948,12 @@ async fn a_pull_on_two_real_adapters_with_no_holder_list_lands_the_bytes() {
         vec![false],
         "B does not hold the bytes"
     );
-    assert!(
-        matches!(
-            b_live.store.holders_of(&frow).await,
-            Err(crate::store_port::PortError::Unavailable(_))
-        ),
-        "the real store lists no holders"
+    // A and B are one key: the store lists no holder but this node itself,
+    // which it leaves out, so the pull finds A by the candidate scan.
+    assert_eq!(
+        b_live.store.holders_of(&frow).await.unwrap(),
+        Holders::Peers(Vec::new()),
+        "the real store lists no other holder"
     );
 
     let a_store: Arc<dyn StorePort> = Arc::new(r.live.store);
@@ -1590,11 +1598,15 @@ async fn a_chunked_file_moves_manifest_first_then_chunks_over_the_bulk_link() {
         "{:?}",
         w.a.counts.lock().unwrap()
     );
-    // Each chunk is the node's own `here`; none is signed for the manifest.
+    // Each chunk and the manifest are the node's own `here`: the store reads
+    // a file's holders by the receipts for its manifest.
     let mut signed = w.b.store.receipts_signed();
     signed.sort_by_key(|(i, _)| *i);
-    let mut here: Vec<(BlobId, ReceiptState)> =
-        ids.iter().map(|i| (*i, ReceiptState::Here)).collect();
+    let mut here: Vec<(BlobId, ReceiptState)> = ids
+        .iter()
+        .chain(std::iter::once(&mid))
+        .map(|i| (*i, ReceiptState::Here))
+        .collect();
     here.sort_by_key(|(i, _)| *i);
     assert_eq!(signed, here);
     assert_eq!(w.b.count(ON_SHAPED_LINK), 0, "nothing rode the shaped link");
@@ -1827,4 +1839,347 @@ async fn a_suspended_node_arms_no_blob_deadline_wake() {
     let end = within(60, pull.done()).await.expect("ended");
     assert_eq!(end, PullEnd::Refused(RefusalName::new("sender_no_receipt")));
     assert_eq!(b.count(RECEIPT_EXPIRED), 1);
+}
+
+// ---- chunked files on REAL persist stores (persist 62.2.0) ----------------
+
+use crate::store_port::persist::live_blobs::{copy_rows, put_chunked_file, sign_here};
+use crate::store_port::persist::live_call::found_room_of;
+use crate::store_port::persist::live_files::{file_bytes, pen_of, stream_blob};
+use crate::store_port::persist::live_tests::{real_node, RealNode};
+
+/// Real nodes with distinct keys, each holding every other's key record, all
+/// members of one room. Returns the nodes, the room's text and its founding.
+async fn real_room(seeds: &[u8]) -> (Vec<RealNode>, String, [u8; 32]) {
+    let mut nodes = Vec::new();
+    for s in seeds {
+        nodes.push(real_node(*s).await);
+    }
+    for from in &nodes {
+        for to in &nodes {
+            if from.key != to.key {
+                to.store
+                    .put(Arc::from(&from.record[..]), None)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    let refs: Vec<&RealNode> = nodes.iter().collect();
+    let (text, head) = found_room_of(&refs).await;
+    (nodes, text, head.0)
+}
+
+/// A chunked file of `len` bytes that `a` produces in the room and signs its
+/// `here` for (the manifest and every chunk); every row `a` holds is carried
+/// to each of `to`. Returns the row, the manifest's wire address, the plan
+/// and the bytes.
+async fn produced_file(
+    a: &RealNode,
+    (text, head): (&str, &[u8; 32]),
+    len: usize,
+    tag: &[u8],
+    to: &[&RealNode],
+) -> (
+    RowId,
+    BlobId,
+    ciris_persist::ask::chunks::PlannedFile,
+    Vec<u8>,
+) {
+    let bytes = file_bytes(len, u32::from(tag[0]));
+    let pen = pen_of(a).await;
+    let (row, sid, plan) = put_chunked_file(&a.store, &pen, (text, head), &bytes, None, tag).await;
+    let addr = stream_blob(&sid);
+    assert!(matches!(
+        a.store.blob_plan(&row).await.unwrap(),
+        PlanStep::Ready(_)
+    ));
+    let mut all = vec![addr];
+    all.extend(plan.leaves().into_iter().map(BlobId));
+    sign_here(&a.store, &row, &all).await;
+    for n in to {
+        copy_rows(&a.store, &n.store, &PeerRef::new(&a.key)).await;
+    }
+    (row, addr, plan, bytes)
+}
+
+/// The whole file as `n`'s store reads it for `viewer`.
+async fn whole_file(n: &RealNode, row: &RowId, viewer: &PeerRef, len: usize) -> Vec<u8> {
+    match n
+        .store
+        .read_plain(row, viewer, 0, u32::try_from(len).unwrap())
+        .await
+        .unwrap()
+    {
+        ReadAnswer::Bytes(b) => b,
+        other => panic!("the whole file is not held: {other:?}"),
+    }
+}
+
+/// Would catch a holder that refuses the chunks of a file it holds after a
+/// restart, and a chunked file that does not move between two real stores:
+/// A produces a 6 MiB file (13 chunks) and restarts (its wire runs on a new
+/// adapter over the same engine); B, a member with another key, pulls it over
+/// a plain link and holds every byte; its progress reports the plaintext
+/// length; B owes nothing after.
+#[tokio::test]
+async fn a_chunked_file_of_several_mib_moves_between_two_real_stores_from_a_restarted_holder() {
+    let (nodes, text, head) = real_room(&[0xc1, 0xc2]).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let len = 6 * 1024 * 1024 + 333;
+    let (row, _addr, plan, bytes) =
+        produced_file(a, (&text, &head), len, b"plain pair", &[b]).await;
+    assert_eq!(plan.chunks.len(), 13);
+    let (ka, kb) = (PeerRef::new(&a.key), PeerRef::new(&b.key));
+    let a_store: Arc<dyn StorePort> = Arc::new(a.store.reopened());
+    let b_store: Arc<dyn StorePort> = b.store.clone();
+    let dummy = || Arc::new(MemStore::new(IdRule::Sha256));
+    let an = rename(
+        node_over(1, BlobWireConfig::default(), a_store, dummy()),
+        &ka,
+    );
+    let bn = rename(
+        node_over(2, BlobWireConfig::default(), b_store, dummy()),
+        &kb,
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let (_to_a, to_b) = connect(&an, &bn, (10, 20), &stop);
+    let pull = bn.blobs.pull(row, None).await.expect("started");
+    let progress = pull.progress();
+    let Some(end) = within(120, pull.done()).await else {
+        panic!(
+            "never ended: progress {:?}\nB plan {:?}\nB holders {:?}\nA {:?}\nB {:?}",
+            *progress.borrow(),
+            b.store.blob_plan(&row).await,
+            b.store.holders_of(&row).await,
+            an.counts.lock().unwrap(),
+            bn.counts.lock().unwrap()
+        );
+    };
+    assert_eq!(
+        end,
+        PullEnd::Complete {
+            root: BlobId(plan.manifest_sha256)
+        }
+    );
+    assert!(
+        whole_file(b, &row, &kb, len).await == bytes,
+        "B holds the file A made"
+    );
+    let p = *progress.borrow();
+    assert_eq!(p.plain_len, len as u64);
+    assert!(
+        an.count(CHUNK_SERVED) > plan.chunks.len(),
+        "the manifest and every chunk were served by the restarted holder"
+    );
+    assert!(to_b.load(Ordering::Relaxed) > 0);
+    assert!(!b
+        .store
+        .owed_blobs(None, 64, None)
+        .await
+        .unwrap()
+        .contains(&row));
+    stop.store(true, Ordering::Relaxed);
+}
+
+/// Would catch a holder list that edge makes up, or a pull that takes one
+/// holder only: A and C hold a 4 MiB file, B holds its manifest and both
+/// holders' receipts. The store lists A and C (no candidate scan is made), and
+/// B's pull takes chunks from both.
+#[tokio::test]
+async fn a_chunked_file_is_pulled_from_both_holders_the_store_lists() {
+    let (nodes, text, head) = real_room(&[0xc4, 0xc5, 0xc6]).await;
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    let len = 4 * 1024 * 1024 + 99;
+    let (row, addr, plan, bytes) =
+        produced_file(a, (&text, &head), len, b"two holders", &[b, c]).await;
+    let (ka, kb, kc) = (
+        PeerRef::new(&a.key),
+        PeerRef::new(&b.key),
+        PeerRef::new(&c.key),
+    );
+    // C holds the whole file too: A's manifest and chunks, its own receipts.
+    let bundle = a.store.get_blob(&addr).await.unwrap().expect("the bundle");
+    let item = |id: BlobId, bytes: Arc<[u8]>| AdoptItem {
+        id,
+        bytes,
+        from: ka.clone(),
+    };
+    assert!(matches!(
+        c.store.blob_plan(&row).await.unwrap(),
+        PlanStep::Fetch(_)
+    ));
+    assert_eq!(
+        c.store
+            .adopt_blobs(&row, &[item(addr, bundle.clone())])
+            .await
+            .unwrap(),
+        vec![AdoptOutcome::Admitted]
+    );
+    let chunk_ids: Vec<BlobId> = plan.leaves().into_iter().map(BlobId).collect();
+    for part in chunk_ids
+        .iter()
+        .zip(&plan.chunks)
+        .collect::<Vec<_>>()
+        .chunks(16)
+    {
+        let items: Vec<AdoptItem> = part
+            .iter()
+            .map(|(id, c)| item(**id, Arc::from(&c[..])))
+            .collect();
+        assert!(c
+            .store
+            .adopt_blobs(&row, &items)
+            .await
+            .unwrap()
+            .iter()
+            .all(|o| *o == AdoptOutcome::Admitted));
+    }
+    let mut all = vec![addr];
+    all.extend(&chunk_ids);
+    sign_here(&c.store, &row, &all).await;
+    // B kept the manifest earlier (a pull's first blob) and holds C's rows.
+    assert!(matches!(
+        b.store.blob_plan(&row).await.unwrap(),
+        PlanStep::Fetch(_)
+    ));
+    assert_eq!(
+        b.store
+            .adopt_blobs(&row, &[item(addr, bundle)])
+            .await
+            .unwrap(),
+        vec![AdoptOutcome::Admitted]
+    );
+    copy_rows(&c.store, &b.store, &kc).await;
+    let mut both = vec![ka.clone(), kc.clone()];
+    both.sort();
+    assert_eq!(
+        b.store.holders_of(&row).await.unwrap(),
+        Holders::Peers(both)
+    );
+
+    let dummy = || Arc::new(MemStore::new(IdRule::Sha256));
+    let spread = BlobWireConfig {
+        pull: crate::blob::pull::PullConfig {
+            per_holder: 2,
+            ..crate::blob::pull::PullConfig::default()
+        },
+        ..BlobWireConfig::default()
+    };
+    let an = rename(
+        node_over(1, BlobWireConfig::default(), a.store.clone(), dummy()),
+        &ka,
+    );
+    let bn = rename(node_over(2, spread, b.store.clone(), dummy()), &kb);
+    let cn = rename(
+        node_over(3, BlobWireConfig::default(), c.store.clone(), dummy()),
+        &kc,
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let _ab = connect(&an, &bn, (10, 20), &stop);
+    let _cb = connect(&cn, &bn, (30, 21), &stop);
+    let pull = bn.blobs.pull(row, None).await.expect("started");
+    let end = within(120, pull.done()).await.expect("ended in time");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert!(
+        whole_file(b, &row, &kb, len).await == bytes,
+        "B holds the file"
+    );
+    assert!(an.count(CHUNK_SERVED) >= 1, "A served chunks");
+    assert!(cn.count(CHUNK_SERVED) >= 1, "C served chunks");
+    assert_eq!(bn.count(CANDIDATE_SCAN), 0, "the store's list ruled");
+    stop.store(true, Ordering::Relaxed);
+}
+
+// ---- the owed scan's bound and pace ----------------------------------------
+
+#[test]
+fn the_owed_bound_is_the_hosts_or_the_device_classes() {
+    use crate::mesh::shape::BudgetClass;
+    for class in [BudgetClass::PhoneCellular, BudgetClass::PhoneWifi] {
+        assert_eq!(OwedMax::ByClass.resolve(Some(class)), Some(PHONE_OWED_MAX));
+    }
+    for class in [None, Some(BudgetClass::Server), Some(BudgetClass::Home)] {
+        assert_eq!(OwedMax::ByClass.resolve(class), None);
+    }
+    assert_eq!(OwedMax::Any.resolve(Some(BudgetClass::PhoneCellular)), None);
+    assert_eq!(
+        OwedMax::Bytes(9).resolve(Some(BudgetClass::Server)),
+        Some(9)
+    );
+}
+
+/// Would catch an owed scan made on every store change (persist's owed read
+/// scans every file row): store changes inside the interval are one scan when
+/// it is up, no change is no scan, and a newly linked peer is one scan at
+/// once. A phone's scan asks with the phone's bound.
+#[tokio::test(start_paused = true)]
+async fn the_owed_scan_runs_once_per_interval_and_once_when_a_peer_links() {
+    let cfg = BlobWireConfig {
+        device_class: Some(crate::mesh::shape::BudgetClass::PhoneCellular),
+        ..BlobWireConfig::default()
+    };
+    let a = node(1, cfg);
+    pass(50).await;
+    let asks = a.store.owed_asks();
+    assert_eq!(asks.len(), 1, "the first scan, at start");
+    assert_eq!(asks[0], (None, Some(PHONE_OWED_MAX)));
+    for _ in 0..50 {
+        a.wire.store_changed();
+        pass(100).await;
+    }
+    assert_eq!(
+        a.store.owed_asks().len(),
+        1,
+        "coalesced inside the interval"
+    );
+    pass(OWED_SCAN_EVERY_MS).await;
+    assert_eq!(a.store.owed_asks().len(), 2, "one scan when it is up");
+    pass(3 * OWED_SCAN_EVERY_MS).await;
+    assert_eq!(a.store.owed_asks().len(), 2, "no change, no scan");
+    let b = node(2, BlobWireConfig::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let _ = connect(&a, &b, (10, 20), &stop);
+    pass(50).await;
+    assert_eq!(a.store.owed_asks().len(), 3, "a new peer: one scan at once");
+    a.wire.link_up(LinkHandle(11), b.peer.clone(), FACTS);
+    pass(50).await;
+    assert_eq!(a.store.owed_asks().len(), 3, "a second link to it is not");
+    stop.store(true, Ordering::Relaxed);
+}
+
+/// Would catch an owed bound that is not passed to the store: with a host
+/// bound of 5,000 bytes, a 2,700-byte owed file is pulled and a 6,000-byte one
+/// is not listed, so never pulled.
+#[tokio::test(start_paused = true)]
+async fn an_owed_file_over_the_bound_is_not_pulled() {
+    let w = World::new(
+        BlobWireConfig::default(),
+        BlobWireConfig {
+            owed_max: OwedMax::Bytes(5_000),
+            owed_scan_every_ms: 100,
+            ..BlobWireConfig::default()
+        },
+    );
+    let small = data(3, 900);
+    let big = data(3, 2_000);
+    let small_ids = seed(&w, row(1), &small);
+    let big_ids = seed(&w, row(2), &big);
+    w.b.store.set_owed(row(1), true);
+    w.b.store.set_owed(row(2), true);
+    w.b.wire.store_changed();
+    for _ in 0..400 {
+        if w.b.store.held_blobs().len() == small_ids.len() {
+            break;
+        }
+        pass(10).await;
+    }
+    pass(1_000).await;
+    let held = w.b.store.held_blobs();
+    assert!(small_ids.iter().all(|i| held.contains(i)), "the small file");
+    assert!(
+        big_ids.iter().all(|i| !held.contains(i)),
+        "not the large one"
+    );
+    assert!(w.b.store.owed_asks().iter().all(|(_, m)| *m == Some(5_000)));
 }
