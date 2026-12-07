@@ -1,0 +1,866 @@
+//! A member's new device in a room: this device grants it the epochs it
+//! minted that the member's other devices already hold (CIRISEdge#1085).
+//!
+//! CC 4.4.3.16: "A member's new device at those scopes is granted every epoch
+//! that member's other devices already hold, by the minter's receive doors and
+//! sweep. Only the minter grants its own epochs." In a private room (CC
+//! 3.1.3.2) a member is a VOICE, and a new device is a further room key of the
+//! voice, seated by an `identity:occurrence` counted over the voice's live keys
+//! (`self_roster_add`). The wrap goes to the room key's own X-Wing key
+//! (`key_grant_recipient_not_seat` refuses any other recipient).
+//!
+//! # What is read, and from where
+//!
+//! Everything is the store's answer, through the port; nothing is read off a
+//! row here:
+//!
+//! * `node_member(room, this node)`: the voice this node stands in the room
+//!   through (its own voice), and the room key that owns it.
+//! * `room_voices(room)`: every seated voice and its LIVE keys, each with the
+//!   X-Wing key of its own room record. A further key appears only once its
+//!   add concluded (persist holds the key's record, unpresented, until then).
+//! * `epoch_grants_to(key)`: the held `key_grant:epoch:v1` rows addressed to
+//!   a key. A voice holds an epoch of this device when one of its other live
+//!   keys is addressed by such a row of this room, naming this device as
+//!   minter and written by this node's own voice. This node's own voice holds
+//!   every epoch it minted.
+//!
+//! # The rule
+//!
+//! For each live key K of a seated voice V, and each key this device MINTED
+//! for the room and still holds: K is granted the key when V holds it through
+//! another key and K does not hold it yet. A key past the room's archive
+//! window (older than the window, and not this device's newest) is NOT
+//! granted and is counted (`rooms_voice_epoch_past_window`); an epoch already
+//! deleted after the window is counted as gone (`rooms_voice_epoch_expired`).
+//! Neither is skipped silently.
+//!
+//! # Trigger, bounds, idempotence
+//!
+//! The runtime's rooms tick calls [`RoomsWire::voice_pass`] once a second
+//! with whether the store changed. A change marks every room this device
+//! minted in for a read, at most once per [`RoomsWireConfig::voice_gap_ms`];
+//! a pass reads at most [`RoomsWireConfig::voice_rooms_per_pass`] rooms and
+//! makes at most [`RoomsWireConfig::voice_grants_per_pass`] grants. With no
+//! change there is no read. A grant made is pending for
+//! [`RoomsWireConfig::voice_pending_ms`] (the host writes its row meanwhile)
+//! and the room is read again after it. A key that is owed nothing is settled
+//! until this device mints again, so a re-run reads nothing for it and grants
+//! nothing new; the store's own grant rows make a re-run after a restart
+//! grant nothing new either.
+//!
+//! The grants leave as [`RoomsOut::VoiceKeyGrants`]: the host writes each as
+//! an ordinary `key_grant:epoch:v1` row in the room, signed under its room
+//! key. No wire format changes.
+//!
+//! [`RoomsWireConfig::voice_gap_ms`]: super::RoomsWireConfig::voice_gap_ms
+//! [`RoomsWireConfig::voice_rooms_per_pass`]: super::RoomsWireConfig::voice_rooms_per_pass
+//! [`RoomsWireConfig::voice_grants_per_pass`]: super::RoomsWireConfig::voice_grants_per_pass
+//! [`RoomsWireConfig::voice_pending_ms`]: super::RoomsWireConfig::voice_pending_ms
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use super::{GrantOut, RoomsOut, RoomsWire};
+use crate::rooms::keys::{OwnMint, RoomId};
+use crate::store_port::{
+    peer_thumbprint, room_group_id, NodeStanding, PeerRef, RoomMember, RoomVoices, StorePort,
+    VoiceKey,
+};
+
+/// A pass ran.
+pub const ROOMS_VOICE_PASS: &str = "rooms_voice_pass";
+/// A room's voices were read.
+pub const ROOMS_VOICE_ROOM_READ: &str = "rooms_voice_room_read";
+/// A room's voices could not be read yet (a wait); read again later.
+pub const ROOMS_VOICE_ROOM_WAITS: &str = "rooms_voice_room_waits";
+/// This node's standing in a room could not be read yet (a wait).
+pub const ROOMS_VOICE_STANDING_WAITS: &str = "rooms_voice_standing_waits";
+/// This node does not stand in a room it minted in: it grants nothing there.
+pub const ROOMS_VOICE_NOT_STANDING: &str = "rooms_voice_not_standing";
+/// A room's text is no group id.
+pub const ROOMS_VOICE_NOT_A_GROUP: &str = "rooms_voice_not_a_group";
+/// This node's own reference is no identity reference.
+pub const ROOMS_VOICE_NO_NODE_KEY: &str = "rooms_voice_no_node_key";
+/// One epoch granted to a voice's key.
+pub const ROOMS_VOICE_KEY_GRANTED: &str = "rooms_voice_key_granted";
+/// An epoch the key already holds (or was granted and is pending).
+pub const ROOMS_VOICE_EPOCH_HELD: &str = "rooms_voice_epoch_held";
+/// An epoch the voice's other keys do not hold: not granted.
+pub const ROOMS_VOICE_EPOCH_NOT_THE_VOICES: &str = "rooms_voice_epoch_not_the_voices";
+/// An epoch held here, past the room's archive window: not granted.
+pub const ROOMS_VOICE_EPOCH_PAST_WINDOW: &str = "rooms_voice_epoch_past_window";
+/// An epoch this device minted that is deleted after the archive window.
+pub const ROOMS_VOICE_EPOCH_EXPIRED: &str = "rooms_voice_epoch_expired";
+/// A voice's key with no room record X-Wing key here: nothing to wrap to.
+pub const ROOMS_VOICE_KEY_NO_KEM: &str = "rooms_voice_key_no_kem";
+/// A wrap failed (crypto or the key store); read again later.
+pub const ROOMS_VOICE_GRANT_FAILED: &str = "rooms_voice_grant_failed";
+/// A key's held grants could not be read yet (a wait).
+pub const ROOMS_VOICE_GRANTS_WAIT: &str = "rooms_voice_grants_wait";
+/// A pass reached its grant bound; the room is read again on the next.
+pub const ROOMS_VOICE_DEFERRED: &str = "rooms_voice_deferred";
+/// The pending set is full; the room is read again on the next pass.
+pub const ROOMS_VOICE_PENDING_FULL: &str = "rooms_voice_pending_full";
+/// A key owed nothing: settled until this device mints again.
+pub const ROOMS_VOICE_KEY_SETTLED: &str = "rooms_voice_key_settled";
+
+/// The voice grant's bounded state, inside the wire's lock.
+#[derive(Default)]
+pub(super) struct VoiceState {
+    /// The first pass marks every room.
+    started: bool,
+    /// When the rooms were last marked on a change.
+    marked_at: Option<u64>,
+    /// A change arrived inside the gap: mark when it ends.
+    change_owed: bool,
+    /// Rooms to read.
+    dirty: BTreeSet<String>,
+    /// Room -> when to read it again (a wait, or grants pending).
+    recheck: BTreeMap<String, u64>,
+    /// (room, key, epoch) -> when it was granted; held until its row lands.
+    pending: HashMap<(String, String, u64), u64>,
+    /// (room, key) -> this device's newest epoch when the key was owed nothing.
+    settled: HashMap<(String, String), u64>,
+}
+
+/// What a key holds of this device's epochs: by the store's rows, and
+/// granted but not yet held as a row.
+#[derive(Clone, Default)]
+struct Held {
+    stored: BTreeSet<u64>,
+    pending: BTreeSet<u64>,
+}
+
+impl Held {
+    fn all(&self) -> BTreeSet<u64> {
+        self.stored.union(&self.pending).copied().collect()
+    }
+}
+
+/// What one key of a voice is owed this pass.
+struct KeyRound {
+    grants: Vec<GrantOut>,
+    past_window: u64,
+    /// The key could not be fully read or granted: read the room again.
+    retry: bool,
+}
+
+/// The identity reference of a composite verifying key, or `None`.
+fn key_ref(verifying_key: &[u8]) -> Option<String> {
+    let pk = ciris_crypto::composite::CompositePublicKey::from_bytes(verifying_key).ok()?;
+    Some(ciris_verify_core::edition2::identity_ref(
+        &ciris_verify_core::edition2::thumbprint(&pk),
+    ))
+}
+
+impl RoomsWire {
+    /// The voice grant (see the module docs): mark rooms on a store change,
+    /// read at most the configured number of rooms, grant what each voice's
+    /// new keys are owed. `changed`: the store changed since the last pass.
+    /// `now_ms` is the host's clock, as the archive window reads it.
+    pub async fn voice_pass(
+        &self,
+        store: &dyn StorePort,
+        now_ms: u64,
+        changed: bool,
+    ) -> Vec<RoomsOut> {
+        let minted = self.rooms.rooms_minted();
+        let picked: Vec<String> = {
+            let mut w = self.w();
+            let gap = self.cfg.voice_gap_ms;
+            let pending_ms = self.cfg.voice_pending_ms;
+            let v = &mut w.voice;
+            v.pending
+                .retain(|_, at| now_ms < at.saturating_add(pending_ms));
+            let mark = if v.started {
+                let owed = changed || v.change_owed;
+                let open = v.marked_at.is_none_or(|t| now_ms >= t.saturating_add(gap));
+                v.change_owed = owed && !open;
+                owed && open
+            } else {
+                v.started = true;
+                true
+            };
+            if mark {
+                v.marked_at = Some(now_ms);
+                v.dirty.extend(minted.iter().map(|r| r.0.clone()));
+            }
+            let due: Vec<String> = v
+                .recheck
+                .iter()
+                .filter(|(_, at)| now_ms >= **at)
+                .map(|(r, _)| r.clone())
+                .collect();
+            for r in due {
+                v.recheck.remove(&r);
+                v.dirty.insert(r);
+            }
+            let picked: Vec<String> = v
+                .dirty
+                .iter()
+                .take(self.cfg.voice_rooms_per_pass)
+                .cloned()
+                .collect();
+            for r in &picked {
+                v.dirty.remove(r);
+            }
+            if !picked.is_empty() {
+                w.bump(ROOMS_VOICE_PASS);
+            }
+            picked
+        };
+        let mut out = Vec::new();
+        let mut budget = self.cfg.voice_grants_per_pass;
+        for room in picked {
+            self.voice_room(store, &RoomId(room), now_ms, &mut budget, &mut out)
+                .await;
+        }
+        out
+    }
+
+    fn voice_recheck(&self, room: &RoomId, now_ms: u64) {
+        let at = now_ms.saturating_add(self.cfg.voice_pending_ms);
+        self.w()
+            .voice
+            .recheck
+            .entry(room.0.clone())
+            .and_modify(|t| *t = (*t).min(at))
+            .or_insert(at);
+    }
+
+    /// This node's own voice in the room and the room key that owns it.
+    async fn own_voice(
+        &self,
+        store: &dyn StorePort,
+        room: &RoomId,
+        gid: &[u8; 32],
+        now_ms: u64,
+    ) -> Option<(String, Option<String>)> {
+        let Some(node) = peer_thumbprint(&PeerRef::new(&self.me)) else {
+            self.w().bump(ROOMS_VOICE_NO_NODE_KEY);
+            return None;
+        };
+        let member = match store.node_member(gid, &node).await {
+            Ok(NodeStanding::Itself(m) | NodeStanding::Through { member: m, .. }) => m,
+            Ok(NodeStanding::NotMember) => {
+                self.w().bump(ROOMS_VOICE_NOT_STANDING);
+                return None;
+            }
+            Ok(NodeStanding::Waiting(_)) | Err(_) => {
+                self.w().bump(ROOMS_VOICE_STANDING_WAITS);
+                self.voice_recheck(room, now_ms);
+                return None;
+            }
+        };
+        match member {
+            RoomMember::Member {
+                identity,
+                verifying_key,
+                ..
+            } => Some((identity, key_ref(&verifying_key))),
+            RoomMember::NotMember => {
+                self.w().bump(ROOMS_VOICE_NOT_STANDING);
+                None
+            }
+            RoomMember::Waiting(_) => {
+                self.w().bump(ROOMS_VOICE_STANDING_WAITS);
+                self.voice_recheck(room, now_ms);
+                None
+            }
+        }
+    }
+
+    /// The epochs of this device's own mints in `room` that `key` holds by
+    /// the store's grant rows (written by `own_voice`), and those granted and
+    /// pending (their rows not held yet).
+    async fn held_by_key(
+        &self,
+        store: &dyn StorePort,
+        room: &RoomId,
+        key: &str,
+        own_voice: &str,
+    ) -> Option<Held> {
+        let rows = store.epoch_grants_to(key).await.ok()?;
+        let stored: BTreeSet<u64> = rows
+            .into_iter()
+            .filter(|g| {
+                g.room == room.0 && g.minter == self.me && g.author.as_deref() == Some(own_voice)
+            })
+            .map(|g| g.epoch)
+            .collect();
+        let pending: BTreeSet<u64> = self
+            .w()
+            .voice
+            .pending
+            .keys()
+            .filter(|(r, k, _)| *r == room.0 && k == key)
+            .map(|(_, _, e)| *e)
+            .filter(|e| !stored.contains(e))
+            .collect();
+        Some(Held { stored, pending })
+    }
+
+    /// `read[key]`, read from the store the first time it is asked.
+    async fn held_cached(
+        &self,
+        read: &mut HashMap<String, Option<Held>>,
+        store: &dyn StorePort,
+        room: &RoomId,
+        key: &str,
+        own_voice: &str,
+    ) -> Option<Held> {
+        if !read.contains_key(key) {
+            let h = self.held_by_key(store, room, key, own_voice).await;
+            read.insert(key.to_owned(), h);
+        }
+        read.get(key).cloned().flatten()
+    }
+
+    /// The epochs of this device another voice holds through its keys other
+    /// than `key`; `None` when one of them could not be read.
+    async fn voice_holds(
+        &self,
+        read: &mut HashMap<String, Option<Held>>,
+        store: &dyn StorePort,
+        room: &RoomId,
+        keys: &[VoiceKey],
+        key: &str,
+        own_voice: &str,
+    ) -> Option<BTreeSet<u64>> {
+        let mut all = BTreeSet::new();
+        for other in keys.iter().filter(|o| o.key != key) {
+            all.extend(
+                self.held_cached(read, store, room, &other.key, own_voice)
+                    .await?
+                    .all(),
+            );
+        }
+        Some(all)
+    }
+
+    /// A key owed nothing: settled until this device mints again. The
+    /// epochs it can no longer be given are counted here, once.
+    fn settle(&self, key: (String, String), newest: u64, expired: u64) {
+        let mut w = self.w();
+        if w.voice.settled.len() >= self.cfg.max_voice_settled {
+            w.voice.settled.clear();
+        }
+        w.voice.settled.insert(key, newest);
+        w.bump(ROOMS_VOICE_KEY_SETTLED);
+        for _ in 0..expired {
+            w.bump(ROOMS_VOICE_EPOCH_EXPIRED);
+        }
+    }
+
+    async fn voice_room(
+        &self,
+        store: &dyn StorePort,
+        room: &RoomId,
+        now_ms: u64,
+        budget: &mut usize,
+        out: &mut Vec<RoomsOut>,
+    ) {
+        let own = self.rooms.own_mints(room);
+        let Some(newest) = own.iter().map(|m| m.name.epoch).max() else {
+            return;
+        };
+        let Some(gid) = room_group_id(&room.0) else {
+            self.w().bump(ROOMS_VOICE_NOT_A_GROUP);
+            return;
+        };
+        let Some((own_voice, own_key)) = self.own_voice(store, room, &gid, now_ms).await else {
+            return;
+        };
+        let voices = match store.room_voices(&gid).await {
+            Ok(RoomVoices::Seated(v)) => v,
+            Ok(RoomVoices::Waiting(_)) | Err(_) => {
+                self.w().bump(ROOMS_VOICE_ROOM_WAITS);
+                self.voice_recheck(room, now_ms);
+                return;
+            }
+        };
+        self.w().bump(ROOMS_VOICE_ROOM_READ);
+        // Own epochs 1..=newest that are no longer held: deleted after the
+        // archive window (the newest is never deleted).
+        let distinct: BTreeSet<u64> = own.iter().map(|m| m.name.epoch).collect();
+        let expired = newest.saturating_sub(u64::try_from(distinct.len()).unwrap_or(u64::MAX));
+        let cutoff = self
+            .w()
+            .archive
+            .get(&room.0)
+            .copied()
+            .flatten()
+            .map(|window| now_ms.saturating_sub(window));
+        let mut retry = false;
+        'voices: for v in voices {
+            let mine = v.voice == own_voice;
+            // A lone key of another voice holds nothing beyond itself.
+            if !mine && v.keys.len() < 2 {
+                continue;
+            }
+            let mut read: HashMap<String, Option<Held>> = HashMap::new();
+            for k in &v.keys {
+                if own_key.as_deref() == Some(k.key.as_str()) {
+                    continue;
+                }
+                let settled_key = (room.0.clone(), k.key.clone());
+                if self.w().voice.settled.get(&settled_key) == Some(&newest) {
+                    continue;
+                }
+                let Some(kem) = k.kem_xwing.as_deref() else {
+                    self.w().bump(ROOMS_VOICE_KEY_NO_KEM);
+                    continue;
+                };
+                // What the voice holds through its OTHER keys.
+                let by_voice = if mine {
+                    Some(distinct.clone())
+                } else {
+                    self.voice_holds(&mut read, store, room, &v.keys, &k.key, &own_voice)
+                        .await
+                };
+                let by_key = self
+                    .held_cached(&mut read, store, room, &k.key, &own_voice)
+                    .await;
+                let (Some(by_voice), Some(by_key)) = (by_voice, by_key) else {
+                    self.w().bump(ROOMS_VOICE_GRANTS_WAIT);
+                    retry = true;
+                    continue;
+                };
+                let round = self
+                    .grant_key(
+                        &own, newest, cutoff, &by_voice, &by_key, room, &k.key, kem, now_ms, budget,
+                    )
+                    .await;
+                retry |= round.retry;
+                let made = !round.grants.is_empty();
+                if made {
+                    // Granted now: held by this key from here on.
+                    let e: BTreeSet<u64> = round.grants.iter().map(|g| g.name.epoch).collect();
+                    if let Some(Some(h)) = read.get_mut(&k.key) {
+                        h.pending.extend(e);
+                    }
+                    out.push(RoomsOut::VoiceKeyGrants {
+                        room: room.clone(),
+                        voice: v.voice.clone(),
+                        key: k.key.clone(),
+                        grants: round.grants,
+                        past_window: round.past_window,
+                        expired,
+                    });
+                } else if !round.retry {
+                    self.settle(settled_key, newest, expired);
+                }
+                retry |= made;
+                if *budget == 0 {
+                    self.w().bump(ROOMS_VOICE_DEFERRED);
+                    self.w().voice.dirty.insert(room.0.clone());
+                    break 'voices;
+                }
+            }
+        }
+        if retry {
+            self.voice_recheck(room, now_ms);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn grant_key(
+        &self,
+        own: &[OwnMint],
+        newest: u64,
+        cutoff: Option<u64>,
+        by_voice: &BTreeSet<u64>,
+        by_key: &Held,
+        room: &RoomId,
+        key: &str,
+        kem: &[u8; 1216],
+        now_ms: u64,
+        budget: &mut usize,
+    ) -> KeyRound {
+        let mut r = KeyRound {
+            grants: Vec::new(),
+            past_window: 0,
+            retry: false,
+        };
+        for m in own {
+            let e = m.name.epoch;
+            if !by_voice.contains(&e) {
+                self.w().bump(ROOMS_VOICE_EPOCH_NOT_THE_VOICES);
+                continue;
+            }
+            if by_key.stored.contains(&e) {
+                self.w().bump(ROOMS_VOICE_EPOCH_HELD);
+                continue;
+            }
+            if by_key.pending.contains(&e) {
+                // Granted; its row is not held yet: read again, do not settle.
+                r.retry = true;
+                continue;
+            }
+            if e != newest && cutoff.is_some_and(|c| m.minted_at_ms < c) {
+                r.past_window += 1;
+                self.w().bump(ROOMS_VOICE_EPOCH_PAST_WINDOW);
+                continue;
+            }
+            if *budget == 0 {
+                r.retry = true;
+                break;
+            }
+            {
+                let mut w = self.w();
+                if w.voice.pending.len() >= self.cfg.max_voice_pending {
+                    w.bump(ROOMS_VOICE_PENDING_FULL);
+                    r.retry = true;
+                    break;
+                }
+            }
+            let Ok(grant) = self.rooms.grant_to_room_key(&m.handle, kem).await else {
+                self.w().bump(ROOMS_VOICE_GRANT_FAILED);
+                r.retry = true;
+                continue;
+            };
+            *budget -= 1;
+            {
+                let mut w = self.w();
+                w.voice
+                    .pending
+                    .insert((room.0.clone(), key.to_owned(), e), now_ms);
+                w.bump(ROOMS_VOICE_KEY_GRANTED);
+            }
+            r.grants.push(GrantOut {
+                recipient: key.to_owned(),
+                name: m.name.clone(),
+                grant,
+            });
+        }
+        r
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names
+)]
+mod tests {
+    use std::sync::Arc;
+
+    use base64::Engine as _;
+    use ciris_crypto::composite::CompositeSigningKey;
+    use ciris_crypto::xwing::XWingSecretKey;
+
+    use super::*;
+    use crate::mesh::wire::rooms::{Recipient, RoomsWireConfig};
+    use crate::rooms::keys::{OpenOutcome, RecipientKey};
+    use crate::rooms::store::MemoryRoomStateStore;
+    use crate::store_port::mem::{IdRule, MemStore};
+    use crate::store_port::{EpochGrantHeld, RowId, VoiceKey, VoiceKeys};
+
+    const GID: [u8; 32] = [0x77; 32];
+    const KID: [u8; 32] = [0x40; 32];
+
+    fn iref(b: u8) -> String {
+        ciris_verify_core::edition2::identity_ref(&[b; 32])
+    }
+
+    fn room() -> RoomId {
+        RoomId(format!(
+            "group-{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(GID)
+        ))
+    }
+
+    fn cfg() -> RoomsWireConfig {
+        RoomsWireConfig {
+            voice_gap_ms: 0,
+            ..RoomsWireConfig::default()
+        }
+    }
+
+    /// A room key: its secret, its X-Wing public key, a composite verifying key.
+    struct Key {
+        sk: XWingSecretKey,
+        r: String,
+        vk: Vec<u8>,
+    }
+
+    fn key(seed: u8) -> Key {
+        let sk = XWingSecretKey::generate().unwrap();
+        let c = CompositeSigningKey::from_seeds(&[seed ^ 0x55; 32], &[seed; 32]);
+        let vk = c.public_key().as_bytes().to_vec();
+        Key {
+            r: key_ref(&vk).unwrap(),
+            sk,
+            vk,
+        }
+    }
+
+    impl Key {
+        fn voice_key(&self) -> VoiceKey {
+            VoiceKey {
+                key: self.r.clone(),
+                kem_xwing: Some(RecipientKey::of(&self.sk).0),
+            }
+        }
+        fn recipient(&self) -> Recipient {
+            Recipient::RoomKey {
+                id: self.r.clone(),
+                key: RecipientKey::of(&self.sk).0,
+            }
+        }
+    }
+
+    /// The minter's wire (this node, `iref(0x11)`), with epochs minted at the
+    /// given times, each granted to `to` (the voice's first key).
+    async fn minter(times: &[u64], to: &Key) -> RoomsWire {
+        let s = Arc::new(MemoryRoomStateStore::new());
+        let w = RoomsWire::open(s, iref(0x11), cfg()).await.unwrap();
+        for t in times {
+            w.mint_for_recipients(&room(), *t, &[to.recipient()])
+                .await
+                .unwrap();
+        }
+        w
+    }
+
+    /// This node stands in the room through `own` of voice `voice`.
+    fn standing(store: &MemStore, voice: &str, own: &Key) {
+        store.set_node_member(
+            GID,
+            [0x11; 32],
+            NodeStanding::Through {
+                binding: RowId([0xb1; 32]),
+                member: RoomMember::Member {
+                    identity: voice.to_owned(),
+                    verifying_key: own.vk.clone(),
+                    over: [0; 32],
+                },
+            },
+        );
+    }
+
+    fn grant(epoch: u64, author: &str) -> EpochGrantHeld {
+        EpochGrantHeld {
+            room: room().0,
+            minter: iref(0x11),
+            epoch,
+            author: Some(author.to_owned()),
+        }
+    }
+
+    fn epochs(out: &[RoomsOut]) -> Vec<(String, Vec<u64>)> {
+        out.iter()
+            .filter_map(|e| match e {
+                RoomsOut::VoiceKeyGrants { key, grants, .. } => {
+                    Some((key.clone(), grants.iter().map(|g| g.name.epoch).collect()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn voice_grant_another_voices_new_key_gets_only_what_its_sibling_holds() {
+        let (own, k1, k2) = (key(1), key(2), key(3));
+        let w = minter(&[10, 20, 30], &own).await;
+        let store = MemStore::new(IdRule::Sha256);
+        standing(&store, "voice-o", &own);
+        store.set_room_voices(
+            GID,
+            RoomVoices::Seated(vec![
+                VoiceKeys {
+                    voice: "voice-o".into(),
+                    keys: vec![own.voice_key()],
+                },
+                VoiceKeys {
+                    voice: "voice-v".into(),
+                    keys: vec![k1.voice_key(), k2.voice_key()],
+                },
+            ]),
+        );
+        // V joined at epoch 2: its first key holds 2 and 3 from this minter.
+        // A grant by another author, or naming another minter, proves nothing.
+        store.hold_epoch_grant(&k1.r, grant(2, "voice-o"));
+        store.hold_epoch_grant(&k1.r, grant(3, "voice-o"));
+        store.hold_epoch_grant(&k1.r, grant(1, "voice-x"));
+        let out = w.voice_pass(&store, 100, true).await;
+        assert_eq!(epochs(&out), vec![(k2.r.clone(), vec![2, 3])]);
+        let c = w.counts();
+        assert_eq!(c.get(ROOMS_VOICE_KEY_GRANTED), Some(&2));
+        assert!(
+            c.get(ROOMS_VOICE_EPOCH_NOT_THE_VOICES)
+                .copied()
+                .unwrap_or(0)
+                >= 1
+        );
+        // The grants open with the new key's own secret.
+        let b = RoomsWire::open(
+            Arc::new(MemoryRoomStateStore::new()),
+            iref(0x22),
+            RoomsWireConfig::default(),
+        )
+        .await
+        .unwrap();
+        let RoomsOut::VoiceKeyGrants { grants, .. } = &out[0] else {
+            panic!("a voice grant")
+        };
+        for g in grants {
+            let (i, _) = b
+                .install_room_grant(&g.name, &g.grant.wrapped_dek, &k2.sk, 0)
+                .await
+                .unwrap();
+            assert!(matches!(i, crate::rooms::keys::Installed::New(_)));
+        }
+        // A re-run while the grants are pending grants nothing new.
+        assert!(epochs(&w.voice_pass(&store, 200, true).await).is_empty());
+        // The host wrote the rows; past the pending window nothing new either,
+        // and the key is settled.
+        for e in [2, 3] {
+            store.hold_epoch_grant(&k2.r, grant(e, "voice-o"));
+        }
+        let later = 200 + cfg().voice_pending_ms + 1;
+        assert!(epochs(&w.voice_pass(&store, later, true).await).is_empty());
+        let c = w.counts();
+        assert_eq!(c.get(ROOMS_VOICE_KEY_GRANTED), Some(&2));
+        assert!(c.get(ROOMS_VOICE_KEY_SETTLED).copied().unwrap_or(0) >= 2);
+    }
+
+    #[tokio::test]
+    async fn voice_grant_own_voices_new_key_gets_every_epoch_and_the_own_key_none() {
+        let (own, b) = (key(1), key(4));
+        let w = minter(&[10, 20, 30], &own).await;
+        let store = MemStore::new(IdRule::Sha256);
+        standing(&store, "voice-o", &own);
+        store.set_room_voices(
+            GID,
+            RoomVoices::Seated(vec![VoiceKeys {
+                voice: "voice-o".into(),
+                keys: vec![own.voice_key(), b.voice_key()],
+            }]),
+        );
+        let out = w.voice_pass(&store, 100, true).await;
+        assert_eq!(epochs(&out), vec![(b.r.clone(), vec![1, 2, 3])]);
+        // Every earlier seal opens at B after the install.
+        let bw = RoomsWire::open(
+            Arc::new(MemoryRoomStateStore::new()),
+            iref(0x22),
+            RoomsWireConfig::default(),
+        )
+        .await
+        .unwrap();
+        let RoomsOut::VoiceKeyGrants { grants, .. } = &out[0] else {
+            panic!("a voice grant")
+        };
+        for g in grants {
+            bw.install_room_grant(&g.name, &g.grant.wrapped_dek, &b.sk, 0)
+                .await
+                .unwrap();
+        }
+        let sealed = w.seal_body(&room(), "voice-o", &KID, b"3", b"aad").unwrap();
+        let opened = bw
+            .open_body(
+                &room(),
+                &sealed.minter,
+                sealed.epoch,
+                "voice-o",
+                &KID,
+                &sealed.sealed,
+                b"aad",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(opened, OpenOutcome::Plain { ref bytes, .. } if bytes == b"3"));
+    }
+
+    #[tokio::test]
+    async fn voice_grant_past_the_archive_window_is_counted_and_not_granted() {
+        let (own, b) = (key(1), key(5));
+        let w = minter(&[0, 1_000, 2_000, 100_000], &own).await;
+        // Epoch 1 is deleted after the window; 2 and 3 are held but past it.
+        assert!(w.set_archive_window(&room(), Some(10_000)));
+        assert_eq!(
+            w.store()
+                .expire_older_than(&room(), 500, 100_500)
+                .await
+                .unwrap(),
+            1
+        );
+        let store = MemStore::new(IdRule::Sha256);
+        standing(&store, "voice-o", &own);
+        store.set_room_voices(
+            GID,
+            RoomVoices::Seated(vec![VoiceKeys {
+                voice: "voice-o".into(),
+                keys: vec![own.voice_key(), b.voice_key()],
+            }]),
+        );
+        let out = w.voice_pass(&store, 100_500, true).await;
+        assert_eq!(epochs(&out), vec![(b.r.clone(), vec![4])]);
+        let RoomsOut::VoiceKeyGrants {
+            past_window,
+            expired,
+            ..
+        } = &out[0]
+        else {
+            panic!("a voice grant")
+        };
+        assert_eq!((*past_window, *expired), (2, 1));
+        assert_eq!(w.counts().get(ROOMS_VOICE_EPOCH_PAST_WINDOW), Some(&2));
+    }
+
+    #[tokio::test]
+    async fn voice_grant_a_device_that_minted_nothing_grants_nothing() {
+        let (own, b) = (key(1), key(6));
+        let a = minter(&[10], &own).await;
+        // This device holds A's key by a grant; it minted none.
+        let s = Arc::new(MemoryRoomStateStore::new());
+        let w = RoomsWire::open(s, iref(0x11), cfg()).await.unwrap();
+        let round = a
+            .grant_current_to(&room(), &[own.recipient()])
+            .await
+            .unwrap();
+        let g = &round.grants[0];
+        w.install_room_grant(&g.name, &g.grant.wrapped_dek, &own.sk, 0)
+            .await
+            .unwrap();
+        let store = MemStore::new(IdRule::Sha256);
+        standing(&store, "voice-o", &own);
+        store.set_room_voices(
+            GID,
+            RoomVoices::Seated(vec![VoiceKeys {
+                voice: "voice-o".into(),
+                keys: vec![own.voice_key(), b.voice_key()],
+            }]),
+        );
+        assert!(w.voice_pass(&store, 100, true).await.is_empty());
+        assert_eq!(w.counts().get(ROOMS_VOICE_ROOM_READ), None);
+    }
+
+    #[tokio::test]
+    async fn voice_grant_a_wait_is_read_again_later_and_no_change_reads_nothing() {
+        let (own, b) = (key(1), key(7));
+        let w = minter(&[10], &own).await;
+        let store = MemStore::new(IdRule::Sha256);
+        standing(&store, "voice-o", &own);
+        // The room's voices are not readable yet: a wait, read again later.
+        assert!(w.voice_pass(&store, 100, true).await.is_empty());
+        assert_eq!(w.counts().get(ROOMS_VOICE_ROOM_WAITS), Some(&1));
+        store.set_room_voices(
+            GID,
+            RoomVoices::Seated(vec![VoiceKeys {
+                voice: "voice-o".into(),
+                keys: vec![own.voice_key(), b.voice_key()],
+            }]),
+        );
+        // No change and before the recheck: nothing is read.
+        assert!(w.voice_pass(&store, 200, false).await.is_empty());
+        assert_eq!(w.counts().get(ROOMS_VOICE_ROOM_READ), None);
+        // The recheck comes due.
+        let out = w
+            .voice_pass(&store, 100 + cfg().voice_pending_ms, false)
+            .await;
+        assert_eq!(epochs(&out), vec![(b.r.clone(), vec![1])]);
+    }
+}
