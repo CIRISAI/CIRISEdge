@@ -1,5 +1,87 @@
 # CIRISEdge Release Notes
 
+# v47.0.3: persist v62.1.1, and the fixes found in the 0.6 rollout
+
+47.0.3 is 47.0.2 re-pinned to persist **v62.1.1**, with fixes found in the 0.6 rollout. Persist
+v62.1.1: a node no longer reads itself unowned after a half-voiced addressed row lands
+(CIRISPersist#1315), and a private room's file reaches its members' nodes over the blob plane
+(CIRISPersist#1312). CIRISVerify `v23.15.0` and CIRISKernel 0.6.22 (through persist) are
+unchanged. Nothing on the wire changed: a 47.0.3 node and 47.0.1 / 47.0.2 nodes are peers.
+
+## Fixed
+- **An audience read that waits on a row is a wait, not a fault (#1079).** Persist v62.1.0
+  raises a wait from inside the owner reading of a room row (`AudienceError::Waiting`) as an
+  error. The adapter read it as corrupt, so the row waited as `audience_read_fault`
+  (`mesh_driver_audience_fault`) and the rows it lacked were lost. Such a read now answers
+  `Waiting` naming the first row it lacks, at the single read, in a page and on the blob gate,
+  and is counted as an audience wait (`store_port_audience_waits`). A page asks its rows one
+  by one over one audience context, so one row's wait answers that row and the rest of the page
+  is answered. Every audience wait on rows now names its first lacked row. Genuine faults keep
+  47.0.2's path.
+- **A peer back from a power cut is linked on its first dial** (#1076). The end that stayed up
+  kept the dead link as the fold's survivor until the transport's stale close, and refused or
+  held every new dial of the restarted peer meanwhile. A link is now known left by the far end
+  when its replication session ran there and later the far end dialled again with both links
+  its own dials, or its session started on a link keyed here after that. Only frame order is
+  read; nothing new goes on the wire, so 47.0.1 and 47.0.2 peers are served too. That link is
+  closed (`mesh_dial_stale_link`) and the new one kept.
+- **A fold holds at most two links to a peer** (#1076): of a held link and a newer one, the one
+  rule 1 ranks lower is closed (`mesh_dial_held_replaced`).
+- **A graceful stop closes its links on the wire before it returns** (#1076). The link tasks
+  were dropped first, which could abort a close that had forgotten its link but not yet sent
+  it, so the far end held a dead link until its stale close.
+- **An invitee is seated when a room's rows reached it before it could read them** (the late
+  reader of #1076). A row held bare whose disclosure set this node may now read was asked for
+  three times per 24 hours; a try counted when it reached any session, holder of the row or
+  not, so tries spent on peers without the row left it unasked until the 24 hours ended or the
+  node restarted. The row is now asked again until it arrives or the store stops listing it:
+  the second try two minutes after the first, each gap after that doubled, at most 15 minutes
+  (`LateReaderConfig::max_gap_ms`, which replaces the fields `tries` and `window_ms`). A row that never arrives costs at most one try per 15
+  minutes (one re-want to the sessions, one fetch of at most three peers, one read of its
+  statements), in the same 4,096-row memory. Each try after the first is counted
+  (`mesh_disclosure_rewant_retry`), and a row whose gap reaches 15 minutes once
+  (`mesh_disclosure_rewant_slow`); `mesh_disclosure_rewant_capped` is gone. A try is still
+  spent when it reached a peer that does not hold the row: asking only the peers that may
+  hold it needs the audience read per peer (#1076, #1073). No wire change: a 47.0.3 node and
+  a 47.0.1 or 47.0.2 node are peers.
+- **A call joiner whose roster lags no longer bars the peer that dials it for ten minutes**
+  (CIRISEdge#1078). A media open from a peer the running call's roster did not name yet was
+  refused at once; the dialler counted the early close as a failed dial, two of them marked the
+  peer as unable to do media for ten minutes, and the call fell back to the identity link,
+  which the peer's call wire refuses (`call_frame_unknown_link`). The responder now holds such
+  an open, as it holds a standing wait (`mesh_media_open_held_roster`), and reads it again the
+  moment the host hands a new roster or attendees. A peer still off the roster when the
+  8 s hold runs out is refused by name (`mesh_media_refused_not_on_roster`); the hold admits no
+  one. The hold outlasts the dialler's 5 s early-close bound, so a refusal after it is never
+  counted as a failed dial, by a 47.0.2 dialler as well. No wire change.
+- **A link that closed before the call took it is counted as `call_link_closed`,** not as
+  `call_link_too_small` (CIRISEdge#1078).
+- **A private room's file moves only between receipt holders (persist v62.1.1, #1312).** The
+  new live witness `persist_adapter_a_private_room_blob_moves_only_between_receipt_holders`
+  runs the receipt path (`OwnReceipt::ToHost`, signed by the host with the room key) through
+  the adapter; it refuses at v62.1.0 with `not_audience` and passes at v62.1.1.
+
+## Changed
+- **`Mesh::start` refuses an own route whose key is not a node key (#1082).** Only node keys
+  are transit identities (CC 3.3.6.2, CC 3.4.7.3). A node started on an `agent` key's
+  transport-bearing route (a split home) used to start and then churn its links
+  (`mesh_peer_no_route_after_hello`, `mesh_peer_promotion_timeout`). It now refuses to start
+  with `mesh_node_own_route_not_node` (`own_key_not_a_node`, or `own_route_of_another_key`
+  when the route is not the key's own). Only those two certain answers refuse: a key the store
+  cannot type yet (its own records give no one type) is never "not a node"; the node starts,
+  counts `mesh_node_own_key_type_waiting` once and logs one warning. New store verb
+  `StorePort::transit_key` (persist: the key's own records' `identity_type`, and the route
+  row's occurrence key; the default answers `Unavailable`). `MemStore` reads a key a route is
+  installed for as a node unless `set_key_types` says otherwise.
+
+## Known limits (unchanged from 47.0.2, plus)
+- **A person's new device does not yet get a private room's earlier epochs** (#1085). Built,
+  and held for the grant shape the Constitution ruled at rc23 (CC 3.3.2: a grant is addressed
+  to the voice with a `recipient_key`), which needs a persist release.
+- **Files over 1 MiB** wait on persist 62.2's file reads (edge 47.1.0).
+- **A dialler never on the far end's call roster** is no longer barred after two refusals: it
+  re-dials about every 8 s, one link at a time, while its call wants that peer.
+
 # v47.0.2: a replication session survives one row's audience fault
 
 47.0.2 is 47.0.1 with one replication fix. Pins are unchanged (persist `v62.1.0`, CIRISVerify

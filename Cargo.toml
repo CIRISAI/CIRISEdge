@@ -1,6 +1,6 @@
 [package]
 name = "ciris-edge"
-version = "47.0.2"
+version = "47.0.3"
 edition = "2021"
 rust-version = "1.92"
 authors = ["Eric Moore <mooreericnyc@gmail.com>"]
