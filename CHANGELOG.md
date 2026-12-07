@@ -15,6 +15,9 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   8 s hold runs out is refused by name (`mesh_media_refused_not_on_roster`); the hold admits no
   one. The hold outlasts the dialler's 5 s early-close bound, so a refusal after it is never
   counted as a failed dial, by a 47.0.2 dialler as well. No wire change.
+  Trade-off: a dialler whose peer's roster never names it is no longer barred for ten minutes
+  after two quick refusals. It dials again about every 8 s, one link at a time, until its call
+  no longer wants that peer: the call ends, it leaves, or the attendees drop the peer.
 - **A link that closed before the call took it is counted as `call_link_closed`,** not as
   `call_link_too_small` (CIRISEdge#1078).
 
