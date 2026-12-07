@@ -392,7 +392,10 @@ async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() 
     // under each epoch, and grants it to the other's room key; the host
     // writes the grant row, admitted everywhere.
     let room = RoomId(group.clone());
-    let cfg = RoomsWireConfig::default();
+    let cfg = RoomsWireConfig {
+        voice_grants: true,
+        ..RoomsWireConfig::default()
+    };
     let wire =
         |n: &RealNode| RoomsWire::open(Arc::new(MemoryRoomStateStore::new()), n.key.clone(), cfg);
     let a = wire(&na).await.unwrap();
@@ -583,13 +586,9 @@ async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() 
 
     // The phone, from its own store: installs every wrap and opens every
     // earlier seal, Alice's and Bob's.
-    let phone = RoomsWire::open(
-        Arc::new(MemoryRoomStateStore::new()),
-        np.key.clone(),
-        RoomsWireConfig::default(),
-    )
-    .await
-    .unwrap();
+    let phone = RoomsWire::open(Arc::new(MemoryRoomStateStore::new()), np.key.clone(), cfg)
+        .await
+        .unwrap();
     // Every grant to RK concludes (persist's own reading).
     let wraps = wraps_to(&np, &va, &rk.pen.iss).await;
     assert_eq!(wraps.len(), 4, "the phone's store holds four grants to RK");
