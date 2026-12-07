@@ -1163,6 +1163,13 @@ impl StorePort for Gate {
     ) -> Result<crate::store_port::RouteAnswer, PortError> {
         self.inner.node_route(n, at_ms).await
     }
+    async fn transit_key(
+        &self,
+        n: &PeerRef,
+        route: &RowId,
+    ) -> Result<crate::store_port::TransitKey, PortError> {
+        self.inner.transit_key(n, route).await
+    }
     async fn may_show_address(
         &self,
         peer: &PeerRef,

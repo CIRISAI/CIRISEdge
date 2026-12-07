@@ -1901,6 +1901,13 @@ mod tests {
         ) -> Result<crate::store_port::RouteAnswer, PortError> {
             self.inner.node_route(node, at_ms).await
         }
+        async fn transit_key(
+            &self,
+            node: &PeerRef,
+            route: &RowId,
+        ) -> Result<crate::store_port::TransitKey, PortError> {
+            self.inner.transit_key(node, route).await
+        }
         async fn node_at(
             &self,
             destination: &[u8; 16],

@@ -2,6 +2,31 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.0.3 (unreleased)
+
+### Fixed
+- **An audience read that waits on a row is a wait, not a fault (#1079).** Persist v62.1.0
+  raises a wait from inside the owner reading of a room row (`AudienceError::Waiting`) as an
+  error. The adapter read it as corrupt, so the row waited as `audience_read_fault`
+  (`mesh_driver_audience_fault`) and the rows it lacked were lost. Such a read now answers
+  `Waiting` naming the first row it lacks, at the single read, in a page and on the blob gate,
+  and is counted as an audience wait (`store_port_audience_waits`). A page asks its rows one
+  by one over one audience context, so one row's wait answers that row and the rest of the page
+  is answered. Every audience wait on rows now names its first lacked row. Genuine faults keep
+  47.0.2's path.
+
+### Changed
+- **`Mesh::start` refuses an own route whose key is not a node key (#1082).** Only node keys
+  are transit identities (CC 3.3.6.2, CC 3.4.7.3). A node started on an `agent` key's
+  transport-bearing route (a split home) used to start and then churn its links
+  (`mesh_peer_no_route_after_hello`, `mesh_peer_promotion_timeout`). It now refuses to start
+  with `mesh_node_own_route_not_node` (`own_key_not_a_node`, or `own_route_of_another_key`
+  when the route is not the key's own). A key the store cannot yet type is
+  `mesh_node_own_route_waiting` (`own_key_type_waiting`), never "not a node". New store verb
+  `StorePort::transit_key` (persist: the key's own records' `identity_type`, and the route
+  row's occurrence key; the default answers `Unavailable`). `MemStore` reads a key a route is
+  installed for as a node unless `set_key_types` says otherwise.
+
 ## 47.0.2
 
 47.0.2 is 47.0.1 with one replication fix. Pins are unchanged (persist `v62.1.0`, CIRISVerify

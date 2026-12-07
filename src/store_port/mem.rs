@@ -24,8 +24,11 @@ use super::{
     MayServe, MayShow, NodeAtAnswer, NodeRoute, NodeStanding, ObjectId, OnionRelayFacts,
     OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut, PersonWork, PlanStep, PortError,
     Published, PutOutcome, ReadAnswer, RefusalName, RoomMember, RouteAnswer, RowId, SetKept,
-    Statement, StatementId, StorePort, WaitKind, WriteOutcome,
+    Statement, StatementId, StorePort, TransitKey, WaitKind, WriteOutcome,
 };
+
+/// The identity type of a transit identity (persist's `identity_type::NODE`).
+const NODE_TYPE: &str = "node";
 
 /// How [`MemStore`] derives ids from bytes. The statement id is always the
 /// SHA-256 of all the bytes.
@@ -100,6 +103,12 @@ struct Inner {
     feed: BTreeMap<Cursor, FeedItem>,
     route_feed: BTreeMap<Cursor, PeerRef>,
     routes: HashMap<PeerRef, NodeRoute>,
+    /// Each key's identity types, as its own key record would state them. A
+    /// key a route is installed for is a `node` unless set otherwise
+    /// ([`MemStore::set_key_types`]); a key with no entry is unknown.
+    key_types: HashMap<PeerRef, Vec<String>>,
+    /// The keys each installed route row is a route of.
+    route_keys: HashMap<RowId, Vec<PeerRef>>,
     /// A route's life: usable from `.0` up to (not including) `.1`, in POSIX
     /// milliseconds; `None` is unbounded on that side.
     route_windows: HashMap<PeerRef, (Option<i64>, Option<i64>)>,
@@ -361,6 +370,13 @@ impl Inner {
             admitted_us: self.tick(),
             statement_id: route.row_id.0,
         };
+        self.key_types
+            .entry(node.clone())
+            .or_insert_with(|| vec![NODE_TYPE.to_owned()]);
+        let of = self.route_keys.entry(route.row_id).or_default();
+        if !of.contains(&node) {
+            of.push(node.clone());
+        }
         self.routes.insert(node.clone(), route);
         self.route_feed.insert(cursor, node);
     }
@@ -495,6 +511,8 @@ impl MemStore {
                 feed: BTreeMap::new(),
                 route_feed: BTreeMap::new(),
                 routes: HashMap::new(),
+                key_types: HashMap::new(),
+                route_keys: HashMap::new(),
                 route_windows: HashMap::new(),
                 route_hooks: Vec::new(),
                 strict_routes: true,
@@ -697,6 +715,15 @@ impl MemStore {
     /// Pick the audience of any arriving row for which `f` returns one.
     pub fn audience_when(&self, f: AudienceFn) {
         self.lock().audience_fns.push(f);
+    }
+
+    /// Set the identity types `key`'s own key record states (test helper),
+    /// for [`StorePort::transit_key`]. Kept when a route of the key is
+    /// installed later.
+    pub fn set_key_types(&self, key: PeerRef, types: &[&str]) {
+        self.lock()
+            .key_types
+            .insert(key, types.iter().map(|t| (*t).to_owned()).collect());
     }
 
     /// Say that a key has arrived, releasing rows that wait on it.
@@ -1480,6 +1507,25 @@ impl StorePort for MemStore {
         Ok(derive(self.rule, bytes))
     }
 
+    async fn transit_key(&self, node: &PeerRef, route: &RowId) -> Result<TransitKey, PortError> {
+        let g = self.lock();
+        let Some(types) = g.key_types.get(node) else {
+            return Ok(TransitKey::Waiting(WaitKind::MissingKey(
+                node.0.to_string(),
+            )));
+        };
+        let Some(of) = g.route_keys.get(route) else {
+            return Ok(TransitKey::Waiting(WaitKind::MissingRow(*route)));
+        };
+        Ok(if !of.contains(node) {
+            TransitKey::OtherKey
+        } else if types.iter().any(|t| t == NODE_TYPE) {
+            TransitKey::Node
+        } else {
+            TransitKey::NotANode
+        })
+    }
+
     async fn node_route(&self, node: &PeerRef, at_ms: i64) -> Result<RouteAnswer, PortError> {
         let g = self.lock();
         if !g.route_live(node, at_ms) {
@@ -2201,6 +2247,56 @@ mod store_port_tests {
         s.set_node_route(n1.clone(), route(3));
         let (peers, _) = s.routes_changed_since(cur, 10).await.unwrap();
         assert_eq!(peers, vec![n1]);
+    }
+
+    /// Would catch a store that reads an unknown key as "not a node" (#1082),
+    /// or a route of one key as another's: a key a route is installed for is
+    /// a node; one set to `agent` is not; a key with no record and a row that
+    /// is no installed route are waits; a row of another key is `OtherKey`.
+    #[tokio::test]
+    async fn store_port_transit_key_is_a_node_key_and_its_own_route_or_a_wait() {
+        use crate::store_port::TransitKey;
+        let s = MemStore::new(IdRule::Sha256);
+        let route = |n: u8| NodeRoute {
+            reticulum_x25519_pubkey: [n; 32],
+            reticulum_ed25519_pubkey: [n; 32],
+            destination_hash: [n; 16],
+            app_name: "ciris".into(),
+            aspects: vec![],
+            transit_xwing_pubkey: Box::new([n; 1216]),
+            row_id: RowId([n; 32]),
+            statements: Vec::new(),
+        };
+        let (node, agent, stranger) = (peer("node"), peer("agent"), peer("stranger"));
+        assert_eq!(
+            s.transit_key(&stranger, &RowId([1; 32])).await.unwrap(),
+            TransitKey::Waiting(WaitKind::MissingKey(stranger.0.to_string()))
+        );
+        s.set_node_route(node.clone(), route(1));
+        s.set_key_types(agent.clone(), &["agent"]);
+        s.set_node_route(agent.clone(), route(2));
+        assert_eq!(
+            s.transit_key(&node, &RowId([1; 32])).await.unwrap(),
+            TransitKey::Node
+        );
+        assert_eq!(
+            s.transit_key(&agent, &RowId([2; 32])).await.unwrap(),
+            TransitKey::NotANode
+        );
+        assert_eq!(
+            s.transit_key(&node, &RowId([2; 32])).await.unwrap(),
+            TransitKey::OtherKey
+        );
+        assert_eq!(
+            s.transit_key(&node, &RowId([9; 32])).await.unwrap(),
+            TransitKey::Waiting(WaitKind::MissingRow(RowId([9; 32])))
+        );
+        // A type set later replaces the one a route gave.
+        s.set_key_types(node.clone(), &["user"]);
+        assert_eq!(
+            s.transit_key(&node, &RowId([1; 32])).await.unwrap(),
+            TransitKey::NotANode
+        );
     }
 
     /// A route with a life is not usable before its start or at its end.

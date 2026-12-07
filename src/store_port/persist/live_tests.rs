@@ -1277,6 +1277,56 @@ async fn node_one_node_starts_on_the_persist_adapter() {
     m.shutdown(Duration::from_secs(2)).await;
 }
 
+/// #1082: would catch a split home starting on an agent key's route. An
+/// `agent` key whose engine published a transport-bearing self-occurrence
+/// has a usable route through the adapter, and `Mesh::start` refuses it by
+/// name; the adapter reads a node key's own route as `Node`, the agent key's
+/// as `NotANode`, and a route row asked about for another key as `OtherKey`.
+#[tokio::test]
+async fn node_an_agent_keys_own_route_refuses_to_start_on_the_persist_adapter() {
+    use crate::store_port::TransitKey;
+    let net = MemNet::new(1);
+    let n = real_node(0xc3).await;
+    let ag = real_node_as(0xc4, "agent").await;
+    let route_row = |r: &[u8]| RowId(EngineRow::of_statement(r).expect("a row id").0);
+    let at = i64::try_from(now_ms()).unwrap();
+    let me = PeerRef::new(&ag.key);
+    let usable = ag.store.node_route(&me, at).await.expect("a route answer");
+    assert!(
+        matches!(usable, RouteAnswer::Usable { .. }),
+        "the agent key's route reads usable (persist admits it): {usable:?}"
+    );
+    assert_eq!(
+        ag.store
+            .transit_key(&me, &route_row(&ag.route))
+            .await
+            .unwrap(),
+        TransitKey::NotANode
+    );
+    assert_eq!(
+        n.store
+            .transit_key(&PeerRef::new(&n.key), &route_row(&n.route))
+            .await
+            .unwrap(),
+        TransitKey::Node
+    );
+    assert_eq!(
+        n.store
+            .transit_key(&PeerRef::new("urn:test:another"), &route_row(&n.route))
+            .await
+            .unwrap(),
+        TransitKey::OtherKey
+    );
+    let layer = layer_of(&net, &ag);
+    match Mesh::start(mesh_config(&ag, layer, vec![])).await {
+        Err(e @ crate::mesh::node::MeshError::OwnRouteNotNode(_)) => {
+            assert_eq!(e.token(), "mesh_node_own_route_not_node");
+        }
+        Err(e) => panic!("another refusal: {} / {e}", e.token()),
+        Ok(_) => panic!("an agent key's route started"),
+    }
+}
+
 /// Wait, bounded, until `m` has counted every one of `tokens` at least once.
 /// Bound: 20 s. A crossing link settles for 1 s, then a session asks the store
 /// about each feed item before its first frame (about 10 asks at up to 0.3 s

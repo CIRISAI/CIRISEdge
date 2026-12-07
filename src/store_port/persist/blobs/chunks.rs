@@ -38,8 +38,8 @@ use ciris_persist::federation::edition2::produce::signer_identity;
 use ciris_verify_core::transparency::SignedTreeHead;
 
 use super::super::{
-    AdoptItem, AdoptOutcome, Arc, EngineRowId, PeerRef, PersistStore, PortError, ReadAnswer,
-    RefusalName, RowId, WaitKind, AUDIENCE_WAITING,
+    audience_answer, AdoptItem, AdoptOutcome, Arc, EngineRowId, PeerRef, PersistStore, PortError,
+    ReadAnswer, RefusalName, RowId, WaitKind, AUDIENCE_WAITING,
 };
 use super::{
     kernel_link, plane_error, slice_plain, verdict_of, BLOB_NOT_HELD, BLOB_NOT_SERVED,
@@ -346,9 +346,10 @@ impl PersistStore {
             return Ok(MayServe::No(RefusalName::new(BLOB_NOT_SERVED)));
         }
         let dir = self.dir();
-        let may = audience::may_receive(dir.as_ref(), &EngineRowId(row.0), &peer.0.to_string())
-            .await
-            .map_err(|e| super::audience_error(&e))?;
+        let may = audience_answer(
+            audience::may_receive(dir.as_ref(), &EngineRowId(row.0), &peer.0.to_string()).await,
+        )
+        .map_err(|e| super::audience_error(&e))?;
         match may {
             MayReceive::Yes => {}
             MayReceive::No => return Ok(MayServe::No(RefusalName::new(BLOB_NOT_SERVED))),
@@ -598,9 +599,10 @@ impl PersistStore {
         }
         self.learn(row, sid).await?;
         let dir = self.dir();
-        let may = audience::may_receive(dir.as_ref(), &EngineRowId(row.0), &viewer.0.to_string())
-            .await
-            .map_err(|e| super::audience_error(&e))?;
+        let may = audience_answer(
+            audience::may_receive(dir.as_ref(), &EngineRowId(row.0), &viewer.0.to_string()).await,
+        )
+        .map_err(|e| super::audience_error(&e))?;
         match may {
             MayReceive::Yes => {}
             MayReceive::No => return Ok(ReadAnswer::No(RefusalName::new(BLOB_NOT_SERVED))),

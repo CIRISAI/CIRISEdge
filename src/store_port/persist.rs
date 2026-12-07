@@ -45,8 +45,9 @@ use std::sync::Arc;
 use crate::rooms::store::{RoomStateStore, StoreFault};
 use async_trait::async_trait;
 use ciris_persist::ask::accord::{accord_set, AccordError, AccordKind, AccordSet};
+use ciris_persist::ask::admit::identity_types_of;
 use ciris_persist::ask::audience::{
-    may_receive as engine_may_receive, may_receive_many as engine_may_receive_many, AudienceError,
+    may_receive as engine_may_receive, may_receive_in, AudienceContext, AudienceError,
     MayReceive as EngineMayReceive,
 };
 use ciris_persist::ask::hello::{route_admission_set, AdmissionSet, HelloError};
@@ -54,7 +55,9 @@ use ciris_persist::ask::reads::{
     feed_item, node_routes_changed_since, FeedClass as EngineFeedClass, NodesAt, ReadError,
     RouteAnswer as EngineRoute,
 };
-use ciris_persist::ask::route::{NodeRoute as EngineNodeRoute, RouteChange};
+use ciris_persist::ask::route::{
+    route_of as engine_route_of, NodeRoute as EngineNodeRoute, RouteChange,
+};
 use ciris_persist::ask::route_read::{nodes_at, route_of_node, RouteReadError};
 use ciris_persist::encrypted_kv::{EncryptedKVStore, KVError, XChaChaKvStore};
 use ciris_persist::engine::Engine;
@@ -63,6 +66,7 @@ use ciris_persist::federation::edition2::ingest::{ReplicatedStatementOutcome, St
 use ciris_persist::federation::edition2::names::RowId as EngineRowId;
 use ciris_persist::federation::edition2::receipts::statement_id_of;
 use ciris_persist::federation::edition2::store::{ServedStatement, StatementCursor};
+use ciris_persist::federation::types::identity_type;
 use ciris_persist::federation::{Error as EngineError, FederationDirectory};
 
 use super::{
@@ -72,7 +76,7 @@ use super::{
     MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute, NodeStanding, ObjectId, OwnerOutcome,
     Page, PeerRef, PersonPage, PersonRowOut, PersonWork, PlanStep, PortError, Published,
     PutOutcome, ReadAnswer, RefusalName, RoomMember, RouteAnswer, RouteWait, RowId, SetKept,
-    Statement, StatementId, StorePort, WaitKind, WriteOutcome,
+    Statement, StatementId, StorePort, TransitKey, WaitKind, WriteOutcome,
 };
 
 use ciris_persist::federation::edition2::contact as engine_contact;
@@ -609,8 +613,10 @@ pub fn changed_peers(changes: &[(EngineRowId, RouteChange)]) -> Vec<PeerRef> {
 
 /// Map the engine's audience answer one to one. A `No` is the engine's own
 /// (the peer is outside the row's audience); an answer the engine does not
-/// give is a wait, by a fixed token, and never a `No`. The count is how many rows a wait named (0 otherwise); the engine's
-/// `why` and the row ids are not kept.
+/// give is a wait, by a fixed token, and never a `No`. A wait on rows names
+/// the first row it lacks (`AUDIENCE_WAITING` where it names none). The count
+/// is how many rows a wait named (0 otherwise); the engine's `why` is not
+/// kept.
 pub fn may_receive_from(a: &EngineMayReceive) -> (MayReceive, usize) {
     match a {
         EngineMayReceive::Yes => (MayReceive::Yes, 0),
@@ -620,15 +626,37 @@ pub fn may_receive_from(a: &EngineMayReceive) -> (MayReceive, usize) {
             0,
         ),
         EngineMayReceive::Waiting { lacks } => (
-            MayReceive::Waiting(WaitKind::Other(Arc::from(AUDIENCE_WAITING))),
+            MayReceive::Waiting(lacks.first().map_or_else(
+                || WaitKind::Other(Arc::from(AUDIENCE_WAITING)),
+                |r| WaitKind::MissingRow(RowId(r.0)),
+            )),
             lacks.len(),
         ),
     }
 }
 
+/// The engine's audience answer, a wait it raised as an error taken back to
+/// the answer it is (#1079). Persist v62.1.0 places a row and then reads the
+/// peer's owner; a row that owner reading lacks comes back as
+/// `AudienceError::Waiting`, not as `MayReceive::Waiting`. It names rows this
+/// node does not hold: the row's answer is a wait on them, never a fault.
+pub(crate) fn audience_answer(
+    r: Result<EngineMayReceive, AudienceError>,
+) -> Result<EngineMayReceive, AudienceError> {
+    match r {
+        Err(AudienceError::Waiting { lacks }) => Ok(EngineMayReceive::Waiting { lacks }),
+        other => other,
+    }
+}
+
+/// An audience read's error as the port's. A wait on rows is `Unavailable`
+/// (asked again), never `Corrupt`; the audience reads themselves take it
+/// back to an answer first ([`audience_answer`]), so only a caller that
+/// cannot answer a wait (the blob plane's own errors) sees it here.
 fn audience_error(e: &AudienceError) -> PortError {
     match e {
         AudienceError::Gather(ciris_persist::ask::rows::Error::Directory(d)) => port_error(d),
+        AudienceError::Waiting { .. } => PortError::Unavailable(AUDIENCE_WAITING.to_owned()),
         other => PortError::Corrupt(format!("audience read: {other}")),
     }
 }
@@ -1564,9 +1592,10 @@ impl StorePort for PersistStore {
             ))));
         };
         let dir = self.dir();
-        let ans = engine_may_receive(dir.as_ref(), &EngineRowId(row.0), &peer.0.to_string())
-            .await
-            .map_err(|e| audience_error(&e))?;
+        let ans = audience_answer(
+            engine_may_receive(dir.as_ref(), &EngineRowId(row.0), &peer.0.to_string()).await,
+        )
+        .map_err(|e| audience_error(&e))?;
         let (out, lacks) = may_receive_from(&ans);
         if matches!(out, MayReceive::Waiting(_)) {
             self.audience_waits.fetch_add(1, Ordering::Relaxed);
@@ -1597,10 +1626,14 @@ impl StorePort for PersistStore {
         peer: &PeerRef,
         ids: &[StatementId],
     ) -> Result<Vec<MayReceive>, PortError> {
-        // One audience context for the whole page: the engine loads it once
-        // and answers each row over it. The answers come back in the order
-        // asked, one per id; a statement not held or with no placement is a
-        // wait and is not put to the engine.
+        // One audience context for the whole page: loaded once, and each row
+        // answered over it, in the order asked, one per id; a statement not
+        // held or with no placement is a wait and is not put to the engine.
+        // The rows are asked one by one here (persist's `may_receive_many` is
+        // this loop) so that one row's wait on rows answers THAT row (#1079):
+        // persist v62.1.0 fails its whole page at a row whose owner reading
+        // waits. A row's fault still fails the page; the driver asks such a
+        // page again row by row.
         let dir = self.dir();
         let mut out: Vec<Option<MayReceive>> = Vec::with_capacity(ids.len());
         let mut rows: Vec<EngineRowId> = Vec::new();
@@ -1628,16 +1661,14 @@ impl StorePort for PersistStore {
             }
         }
         if !rows.is_empty() {
-            let answers = engine_may_receive_many(dir.as_ref(), &rows, &peer.0.to_string())
+            let ctx = AudienceContext::load(dir.as_ref())
                 .await
                 .map_err(|e| audience_error(&e))?;
-            if answers.len() != rows.len() {
-                return Err(PortError::Corrupt(
-                    "audience read: answer count differs from rows asked".to_owned(),
-                ));
-            }
-            for (i, (_, ans)) in at.into_iter().zip(answers.iter()) {
-                let (m, lacks) = may_receive_from(ans);
+            let key = peer.0.to_string();
+            for (i, row) in at.into_iter().zip(rows.iter()) {
+                let ans = audience_answer(may_receive_in(dir.as_ref(), &ctx, row, &key).await)
+                    .map_err(|e| audience_error(&e))?;
+                let (m, lacks) = may_receive_from(&ans);
                 if matches!(m, MayReceive::Waiting(_)) {
                     self.audience_waits.fetch_add(1, Ordering::Relaxed);
                     self.audience_lacks
@@ -1993,6 +2024,49 @@ impl StorePort for PersistStore {
                 || Err(route_read_error(&e)),
                 |w| Ok(RouteAnswer::Waiting(w)),
             ),
+        }
+    }
+
+    async fn transit_key(&self, node: &PeerRef, route: &RowId) -> Result<TransitKey, PortError> {
+        use ciris_persist::ask::rows::{load_row, Error as RowsError, Loaded};
+        let dir = self.dir();
+        // The route row's key, as the engine reads a route from the row: its
+        // occurrence key (the CWT `sub`).
+        let loaded = load_row(dir.as_ref(), &EngineRowId(route.0))
+            .await
+            .map_err(|e| match &e {
+                RowsError::Directory(d) => port_error(d),
+                other => PortError::Corrupt(format!("transit key: route row: {other}")),
+            })?;
+        let row = match loaded {
+            Loaded::Row(r) => r,
+            Loaded::Absent | Loaded::NotPresentable { .. } => {
+                return Ok(TransitKey::Waiting(WaitKind::MissingRow(*route)));
+            }
+            // A signed object carries no route of any key.
+            Loaded::Object { .. } => return Ok(TransitKey::OtherKey),
+        };
+        match engine_route_of(&row) {
+            Ok(Some(r)) if *r.node_key == *node.0 => {}
+            Ok(_) => return Ok(TransitKey::OtherKey),
+            Err(e) => {
+                return Err(PortError::Corrupt(format!(
+                    "transit key: the route row does not read: {e}"
+                )));
+            }
+        }
+        // The key's identity types, from its own key records that verify by
+        // their own signature; none held, or records that disagree, is a
+        // wait and never "not a node".
+        match identity_types_of(dir.as_ref(), &node.0)
+            .await
+            .map_err(|e| port_error(&e))?
+        {
+            None => Ok(TransitKey::Waiting(WaitKind::MissingKey(
+                node.0.to_string(),
+            ))),
+            Some(t) if t.iter().any(|x| x == identity_type::NODE) => Ok(TransitKey::Node),
+            Some(_) => Ok(TransitKey::NotANode),
         }
     }
 
@@ -2521,11 +2595,43 @@ mod store_port_persist_tests {
         let (w, n) = may_receive_from(&EngineMayReceive::Waiting {
             lacks: vec![EngineRowId([1; 32]), EngineRowId([2; 32])],
         });
+        assert_eq!(w, MayReceive::Waiting(WaitKind::MissingRow(RowId([1; 32]))));
+        assert_eq!(n, 2);
+        let (e, n) = may_receive_from(&EngineMayReceive::Waiting { lacks: vec![] });
         assert_eq!(
-            w,
+            e,
             MayReceive::Waiting(WaitKind::Other(Arc::from(AUDIENCE_WAITING)))
         );
-        assert_eq!(n, 2);
+        assert_eq!(n, 0);
+    }
+
+    /// Breaks if a wait the engine raises as an audience error (#1079: the
+    /// owner reading lacks a row) is a fault: it is that row's wait, naming
+    /// the row, and where it reaches the port as an error it is
+    /// `Unavailable`, never `Corrupt`.
+    #[test]
+    fn store_port_persist_an_audience_wait_raised_as_an_error_is_a_wait() {
+        let lacks = vec![EngineRowId([3; 32])];
+        let lifted = audience_answer(Err(AudienceError::Waiting {
+            lacks: lacks.clone(),
+        }))
+        .expect("a wait is an answer");
+        assert_eq!(
+            may_receive_from(&lifted),
+            (MayReceive::Waiting(WaitKind::MissingRow(RowId([3; 32]))), 1)
+        );
+        assert!(matches!(
+            audience_error(&AudienceError::Waiting { lacks }),
+            PortError::Unavailable(_)
+        ));
+        assert!(matches!(
+            audience_answer(Err(AudienceError::SignedObject(EngineRowId([4; 32])))),
+            Err(AudienceError::SignedObject(_))
+        ));
+        assert!(matches!(
+            audience_error(&AudienceError::SignedObject(EngineRowId([4; 32]))),
+            PortError::Corrupt(_)
+        ));
     }
 
     /// Breaks if the accord set is reordered, a row id invented for a bundle,

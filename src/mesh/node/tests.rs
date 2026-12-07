@@ -601,6 +601,31 @@ async fn node_a_pinned_node_refuses_to_start_on_each_kind_of_mismatch() {
     ));
 }
 
+/// Would catch a split home (#1082) starting on an agent key's route: a node
+/// whose store holds its key as an `agent` key, with a transport-bearing
+/// route of its own, refuses to start by name; a node key's route starts as
+/// before.
+#[tokio::test]
+async fn node_an_own_route_whose_key_is_not_a_node_key_refuses_to_start() {
+    let net = MemNet::new(1);
+    let s = spec(&net, "nk", 0x21);
+    let m = Mesh::start(config(&s, s.layer.clone(), vec![]))
+        .await
+        .unwrap_or_else(|e| panic!("a node key's route starts: {} / {e}", e.token()));
+    m.shutdown(Duration::from_secs(1)).await;
+
+    let s = spec(&net, "ak", 0x22);
+    s.store.set_key_types(s.me.clone(), &["agent"]);
+    match Mesh::start(config(&s, s.layer.clone(), vec![])).await {
+        Err(e @ MeshError::OwnRouteNotNode(why)) => {
+            assert_eq!(e.token(), "mesh_node_own_route_not_node");
+            assert_eq!(why, OWN_KEY_NOT_A_NODE);
+        }
+        Err(e) => panic!("another refusal: {} / {e}", e.token()),
+        Ok(_) => panic!("an agent key's route started"),
+    }
+}
+
 struct Recorder(StdMutex<Vec<IncomingRequest>>);
 
 #[async_trait]

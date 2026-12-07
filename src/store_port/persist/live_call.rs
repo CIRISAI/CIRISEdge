@@ -1616,3 +1616,136 @@ async fn persist_adapter_owner_rows_of_a_user_code_resolve() {
         .unwrap();
     assert_eq!(got, OwnerOutcome::Admitted { resolved: true });
 }
+
+/// #1079: would catch an audience read that answers a wait as a fault. Node
+/// C is owned IN-ROOM by A (an owner binding authored by A, scoped to the
+/// room, voiced by C). A's store holds C's route row, which names C's key
+/// record, and not that record. A room row's audience is the room's keys, so
+/// whether C receives it is read through that binding, and the binding's
+/// reading gathers C's key lane (its route row) and lacks the record. Persist
+/// raises that wait as `AudienceError::Waiting` (checked first, so the
+/// witness is on #1079's path); the adapter answers the row `Waiting`, naming
+/// the lacked row, at the single read and in a page beside a row that is
+/// answered, never `Corrupt`.
+#[tokio::test]
+async fn persist_adapter_an_owner_reading_that_waits_is_a_wait_never_corrupt() {
+    use crate::store_port::{MayReceive, WaitKind};
+    use ciris_persist::ask::audience::{may_receive as engine_may_receive, AudienceError};
+    use ciris_persist::ask::produce::{
+        content_row, further_voice, owner_binding, BindingScope, ContentFacts, GroupKind, Pen,
+        RoomVoice,
+    };
+    use ciris_persist::federation::edition2::names::RowId as EngineRow;
+    use ciris_persist::federation::edition2::produce::signer_identity;
+    use ciris_verify_core::cde::Value;
+    let (a, b, c) = (
+        real_node(0xc5).await,
+        real_node(0xc6).await,
+        real_node(0xc7).await,
+    );
+    for held in [&a, &b] {
+        for r in [&a.record, &b.record] {
+            held.store
+                .put(Arc::from(&r[..]), None)
+                .await
+                .expect("a key record is held");
+        }
+    }
+    let (text, _room, head) = found_room_with_head(&a, &b).await;
+    let (kid_a, iss_a) = signer_identity(&a.signer).await.expect("identity");
+    let (kid_c, iss_c) = signer_identity(&c.signer).await.expect("identity");
+    let (pen_a, pen_c) = (
+        Pen {
+            kid: kid_a,
+            iss: iss_a,
+        },
+        Pen {
+            kid: kid_c,
+            iss: iss_c,
+        },
+    );
+    // A room row, by A.
+    let facts = ContentFacts {
+        kind: GroupKind::Community,
+        group: &text,
+        head: &head.0,
+        prev: None,
+        further_prev: &[],
+        answers: None,
+        voice: RoomVoice::Public,
+        asserted_at_ms: now_ms(),
+    };
+    let body = Value::Map(vec![(
+        Value::Text("text".into()),
+        Value::Text("hello".into()),
+    )]);
+    let draft = content_row(&pen_a, "chat:message:v1", &body, &facts).expect("a draft");
+    let statement = a
+        .store
+        .engine
+        .sign_blind_draft(&draft)
+        .await
+        .expect("signed");
+    let put = a.store.put(Arc::from(&statement[..]), None).await;
+    println!("room row put -> {put:?}");
+    let id = a.store.id_of(&statement).await.unwrap().expect("held").0;
+    // C's route row reaches A, and C's own key record, which it names, never
+    // does.
+    let kept = a.store.put(Arc::from(&c.route[..]), None).await;
+    println!("C's route row put -> {kept:?}");
+    // C owned in-room by A.
+    let binding = owner_binding(
+        &pen_a,
+        &c.key,
+        &["infra:serve".to_owned()],
+        &BindingScope::Community(&text),
+        now_ms(),
+    )
+    .expect("a binding");
+    let by_owner = a
+        .store
+        .engine
+        .sign_draft(&binding)
+        .await
+        .expect("owner voice");
+    let node_voice = further_voice(&by_owner, &pen_c).expect("node voice draft");
+    let by_node = c
+        .store
+        .engine
+        .sign_draft(&node_voice)
+        .await
+        .expect("node voice");
+    for st in [by_owner, by_node] {
+        let out = a.store.put(Arc::from(&st[..]), None).await;
+        println!("owner binding put -> {out:?}");
+    }
+    let dir = a.store.engine.federation_directory();
+    let row = EngineRow::of_statement(&statement).expect("a row");
+    let raw = engine_may_receive(dir.as_ref(), &row, &c.key).await;
+    println!("engine may_receive for C -> {raw:?}");
+    let Err(AudienceError::Waiting { lacks }) = raw else {
+        panic!("the engine raises the owner reading's wait (#1079's path): {raw:?}");
+    };
+    let lacked = RowId(lacks.first().expect("a lacked row").0);
+    let c_record = RowId(EngineRow::of_statement(&c.record).expect("a row").0);
+    assert_eq!(lacked, c_record, "the wait names C's key record: {lacks:?}");
+    let peer_c = PeerRef::new(&c.key);
+    assert_eq!(
+        a.store.may_receive(&peer_c, &id).await.expect("an answer"),
+        MayReceive::Waiting(WaitKind::MissingRow(lacked))
+    );
+    // A's own key record is answered for C; the room row beside it waits on
+    // its own lacked row, and the page is not failed by it.
+    let record_id = a.store.id_of(&a.record).await.unwrap().expect("held").0;
+    let alone = a.store.may_receive(&peer_c, &record_id).await.unwrap();
+    assert!(!matches!(alone, MayReceive::Waiting(_)), "{alone:?}");
+    let page = a
+        .store
+        .may_receive_many(&peer_c, &[record_id, id])
+        .await
+        .expect("the page is answered");
+    assert_eq!(
+        page,
+        vec![alone, MayReceive::Waiting(WaitKind::MissingRow(lacked))]
+    );
+}
