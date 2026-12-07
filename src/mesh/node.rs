@@ -1491,27 +1491,39 @@ impl Mesh {
                 shutdown_rx.clone(),
             ));
         }
-        // HOOKUP rooms: expiry sweeps and mint-due events, once a second.
+        // HOOKUP rooms: expiry sweeps and mint-due events, once a second; and
+        // the voice grant (CIRISEdge#1085), read after a store change.
         if let Some(r) = sh.rooms.clone() {
             let (sh2, mut sd) = (Arc::clone(&sh), shutdown_rx.clone());
             let quiet = sh.life.quiet.subscribe();
+            let mut store_changed = sh.changed.subscribe();
             // The host stamps a room key's age with its own clock, and a key is
             // kept for a window of the world's time: the sweep reads the same.
             let host = sh.life.awake.host();
             sh.spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut changed = false;
+                let tell = |events: Vec<RoomsOut>| {
+                    for e in events {
+                        if sh2.rooms_tx.try_send(e).is_err() {
+                            sh2.rec.count("mesh_rooms_events_dropped", Scope::Node);
+                        }
+                    }
+                };
                 loop {
                     tokio::select! {
-                        () = tick_unless_quiet(&mut tick, &quiet) => match r.on_tick(host.now_ms()).await {
-                            Ok(events) => {
-                                for e in events {
-                                    if sh2.rooms_tx.try_send(e).is_err() {
-                                        sh2.rec.count("mesh_rooms_events_dropped", Scope::Node);
-                                    }
-                                }
+                        () = tick_unless_quiet(&mut tick, &quiet) => {
+                            match r.on_tick(host.now_ms()).await {
+                                Ok(events) => tell(events),
+                                Err(_) => sh2.rec.count("mesh_rooms_tick_failed", Scope::Node),
                             }
-                            Err(_) => sh2.rec.count("mesh_rooms_tick_failed", Scope::Node),
+                            let seen = std::mem::take(&mut changed);
+                            tell(r.voice_pass(sh2.store.as_ref(), host.now_ms(), seen).await);
+                        },
+                        c = store_changed.changed() => {
+                            if c.is_err() { break }
+                            changed = true;
                         },
                         r = sd.changed() => if r.is_err() || *sd.borrow() { break },
                     }

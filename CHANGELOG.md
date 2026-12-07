@@ -63,6 +63,20 @@ files between more than two holders (CIRISPersist#1283, #1292).
 - **A chunk repeated in one file is kept at every position its manifest names**, so the file
   is whole at the receiver.
 
+## Unreleased (CIRISEdge#1085)
+
+### Added
+- **A person's new device in a private room is granted the room's history** (CIRISEdge#1085,
+  CC 4.4.3.16). When a seated voice gains a room key (its add concluded), each device that
+  minted epochs in the room grants the new key every epoch it minted that the voice's other
+  keys hold, within the room's archive window. Only the minter grants its own epochs. The
+  rooms tick reads after a store change (`RoomsWire::voice_pass`) and hands the grants to the
+  host as `RoomsOut::VoiceKeyGrants`; the host writes each as an ordinary `key_grant:epoch:v1`
+  row. Bounded per pass, counted (`rooms_voice_*`), and idempotent: a re-run grants nothing
+  new. Epochs past the window are counted (`rooms_voice_epoch_past_window`,
+  `rooms_voice_epoch_expired`), never skipped silently. Two store-port reads carry it:
+  `room_voices` (persist `ask::seats::concluded_room`) and `epoch_grants_to`.
+
 ## 47.0.3
 
 47.0.3 is 47.0.2 re-pinned to persist **v62.1.1**, with fixes found in the 0.6 rollout. Persist

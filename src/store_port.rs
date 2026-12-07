@@ -329,6 +329,59 @@ pub enum NodeStanding {
     Waiting(Vec<WaitKind>),
 }
 
+/// One live key of a seated voice, as the store reads the room (CC 3.1.3.2).
+#[derive(Clone, PartialEq, Eq)]
+pub struct VoiceKey {
+    /// The key's identity reference.
+    pub key: String,
+    /// The X-Wing public key (1,216 bytes) stated by the key's own concluded
+    /// room record for this room: what a wrap to the key is made to. `None`
+    /// where the key holds no such record here (an identity room's device).
+    pub kem_xwing: Option<Box<[u8; 1216]>>,
+}
+
+impl fmt::Debug for VoiceKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VoiceKey")
+            .field("kem", &self.kem_xwing.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A seated voice of a room and its live keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceKeys {
+    /// The voice (a person's voice, an agent, a node): the seated key.
+    pub voice: String,
+    /// Its live keys, the voice's own first key among them.
+    pub keys: Vec<VoiceKey>,
+}
+
+/// The store's answer to "which keys does each seated voice of this room
+/// speak through". A further room key counts only once its add concluded;
+/// a record held while its add is open is not a key yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoomVoices {
+    /// Every seated voice and its live keys.
+    Seated(Vec<VoiceKeys>),
+    /// The room's rows are not all held. Never read as "no voices".
+    Waiting(Vec<WaitKind>),
+}
+
+/// One held epoch key grant (`key_grant:epoch:v1`) addressed to a key, as
+/// the store reads it: which room, whose key, which epoch, who wrote it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpochGrantHeld {
+    /// The room (`community`), as text.
+    pub room: String,
+    /// The minter the grant names.
+    pub minter: String,
+    /// The epoch the grant names.
+    pub epoch: u64,
+    /// The grant row's `author` (the sealer's voice), where stated.
+    pub author: Option<String>,
+}
+
 /// The 32-byte key thumbprint inside an identity reference
 /// (`urn:ietf:params:oauth:ckt:sha-256:` plus the base64url of the
 /// thumbprint). Never made up from other text: anything else is `None`.
@@ -1283,6 +1336,35 @@ pub trait StorePort: Send + Sync + 'static {
         let _ = (node, route);
         Err(PortError::Unavailable(
             "transit_key not provided".to_owned(),
+        ))
+    }
+
+    /// **The seated voices of a room and the live keys of each** (CC
+    /// 3.1.3.2, 3.3.6.4). `room` is the 32-byte group id. A key appears once
+    /// the add that seats it concluded; the X-Wing key of each comes from the
+    /// key's own concluded room record. A wait is never "no voices".
+    ///
+    /// Waits on: nothing at the real adapter's pin (persist
+    /// `ask::seats::concluded_room`, its `keys_of`); the default answers
+    /// `Unavailable` (a wait).
+    async fn room_voices(&self, room: &[u8; 32]) -> Result<RoomVoices, PortError> {
+        let _ = room;
+        Err(PortError::Unavailable(
+            "room_voices not provided".to_owned(),
+        ))
+    }
+
+    /// **The held epoch key grants addressed to a key** (`key_grant:epoch:v1`
+    /// rows whose `sub` is `key`, an identity reference), each read for its
+    /// room, minter, epoch and author.
+    ///
+    /// Waits on: nothing at the real adapter's pin (persist
+    /// `FederationDirectory::edition2_statements_about`); the default answers
+    /// `Unavailable` (a wait).
+    async fn epoch_grants_to(&self, key: &str) -> Result<Vec<EpochGrantHeld>, PortError> {
+        let _ = key;
+        Err(PortError::Unavailable(
+            "epoch_grants_to not provided".to_owned(),
         ))
     }
 

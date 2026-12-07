@@ -827,6 +827,24 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `rooms_pending_full` | `src/mesh/wire/rooms.rs` |
 | `rooms_recipient_excluded` | `src/mesh/wire/rooms.rs` |
 | `rooms_removal_noted` | `src/mesh/wire/rooms.rs` |
+| `rooms_voice_deferred` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_epoch_expired` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_epoch_held` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_epoch_not_the_voices` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_epoch_past_window` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_grant_failed` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_grants_wait` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_key_granted` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_key_no_kem` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_key_settled` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_no_node_key` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_not_a_group` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_not_standing` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_pass` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_pending_full` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_room_read` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_room_waits` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_standing_waits` | `src/mesh/wire/rooms_voice.rs` |
 | `seal_already_promoted` | `src/mesh/seal.rs` |
 | `seal_bad_phase` | `src/mesh/seal.rs` |
 | `seal_counter_exhausted` | `src/mesh/seal.rs` |
@@ -841,4 +859,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-832 tokens.
+850 tokens.

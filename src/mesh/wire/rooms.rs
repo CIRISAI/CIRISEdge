@@ -41,6 +41,12 @@
 //! * Store-port verbs used: none. The only external trait is `RoomStateStore`.
 //! * The host re-supplies each room's archive window at start
 //!   (`set_archive_window`); it is not persisted here.
+//! * The same tick calls `rooms.voice_pass(store, now_ms, changed)`, with
+//!   whether the store changed since the last tick (CIRISEdge#1085, see
+//!   [`voice`]). A [`RoomsOut::VoiceKeyGrants`] it returns goes to the host,
+//!   which writes each grant as a `key_grant:epoch:v1` row in the room, signed
+//!   under its room key, addressed to the event's key. Store-port verbs used
+//!   by the pass: `node_member`, `room_voices`, `epoch_grants_to`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -54,6 +60,9 @@ use crate::rooms::keys::{
     Rooms, RoomsError,
 };
 use crate::rooms::store::RoomStateStore;
+
+#[path = "rooms_voice.rs"]
+pub mod voice;
 
 /// The coalescing window for removals, in ms.
 pub const COALESCE_MS: u64 = 2_000;
@@ -71,6 +80,20 @@ pub struct RoomsWireConfig {
     pub max_pending: usize,
     /// Rooms with an archive window.
     pub max_archive_rooms: usize,
+    /// The voice grant: rooms read per pass.
+    pub voice_rooms_per_pass: usize,
+    /// The voice grant: grants made per pass.
+    pub voice_grants_per_pass: usize,
+    /// The voice grant: the least time between two markings of every room
+    /// on a store change.
+    pub voice_gap_ms: u64,
+    /// The voice grant: how long a grant made counts as held while its row
+    /// is written; the room is read again after it.
+    pub voice_pending_ms: u64,
+    /// The voice grant: grants pending at once.
+    pub max_voice_pending: usize,
+    /// The voice grant: settled keys remembered (cleared when full).
+    pub max_voice_settled: usize,
 }
 
 impl Default for RoomsWireConfig {
@@ -81,6 +104,12 @@ impl Default for RoomsWireConfig {
             expire_rooms_per_tick: 16,
             max_pending: 4_096,
             max_archive_rooms: 4_096,
+            voice_rooms_per_pass: 16,
+            voice_grants_per_pass: 256,
+            voice_gap_ms: 5_000,
+            voice_pending_ms: 60_000,
+            max_voice_pending: 16_384,
+            max_voice_settled: 65_536,
         }
     }
 }
@@ -169,6 +198,25 @@ pub enum RoomsOut {
         /// How many keys were deleted.
         removed: usize,
     },
+    /// A seated voice's key is owed epochs this device minted that the
+    /// voice's other keys hold (a member's new device, CC 4.4.3.16). The host
+    /// writes each grant as a `key_grant:epoch:v1` row in `room` addressed to
+    /// `key`, signed under its room key.
+    VoiceKeyGrants {
+        /// The room.
+        room: RoomId,
+        /// The voice the key is of.
+        voice: String,
+        /// The key granted to (an identity reference).
+        key: String,
+        /// The grants, one per epoch.
+        grants: Vec<GrantOut>,
+        /// Epochs the voice holds that are held here past the archive
+        /// window: not granted.
+        past_window: u64,
+        /// Epochs this device minted that are deleted after the window.
+        expired: u64,
+    },
 }
 
 #[derive(Default)]
@@ -182,6 +230,8 @@ struct Wire {
     /// Round-robin cursor over `archive`.
     cursor: Option<String>,
     counts: BTreeMap<&'static str, u64>,
+    /// The voice grant's state.
+    voice: voice::VoiceState,
 }
 
 impl Wire {

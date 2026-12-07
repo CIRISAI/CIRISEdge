@@ -76,11 +76,12 @@ use ciris_persist::federation::{Error as EngineError, FederationDirectory};
 use super::{
     AccordItem as PortAccordItem, AccordSet as PortAccordSet, AdoptItem, AdoptOutcome,
     AnchorOutcome, Audience, BlobId, BlobWriter, BootstrapHint, BootstrapHints, BootstrapKind,
-    ChunkEntry, ContactCode, ContactKind, Cursor, DialHint, DialHints, FeedItem, Holders,
-    MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute, NodeStanding, ObjectId, OwnerOutcome,
-    Page, PeerRef, PersonPage, PersonRowOut, PersonWork, PlanStep, PortError, Published,
-    PutOutcome, ReadAnswer, RefusalName, RoomMember, RouteAnswer, RouteWait, RowId, SetKept,
-    Statement, StatementId, StorePort, TransitKey, WaitKind, WriteOutcome,
+    ChunkEntry, ContactCode, ContactKind, Cursor, DialHint, DialHints, EpochGrantHeld, FeedItem,
+    Holders, MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute, NodeStanding, ObjectId,
+    OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut, PersonWork, PlanStep, PortError,
+    Published, PutOutcome, ReadAnswer, RefusalName, RoomMember, RoomVoices, RouteAnswer, RouteWait,
+    RowId, SetKept, Statement, StatementId, StorePort, TransitKey, VoiceKey, VoiceKeys, WaitKind,
+    WriteOutcome,
 };
 
 use ciris_persist::federation::edition2::contact as engine_contact;
@@ -986,6 +987,115 @@ impl PersistStore {
             Err(other) => Err(PortError::Unavailable(format!("room_of_key: {other}"))),
         }
     }
+
+    /// The seated voices of a room and each voice's live keys
+    /// (`ask::seats::concluded_room`, its `keys_of`: the Kernel's
+    /// `seat::person_keys` for a voice). A further room key whose add has not
+    /// concluded is held, not presented, so it is no key here yet. Each key's
+    /// X-Wing key is read from its own concluded `key:record` for this room
+    /// whose `key` hashes to the key's thumbprint.
+    pub async fn room_voices_impl(&self, room: &[u8; 32]) -> Result<RoomVoices, PortError> {
+        use ciris_persist::ask::seats::{concluded_room, group_text, AskError};
+        let dir = self.dir();
+        let cr = match concluded_room(dir.as_ref(), room).await {
+            Ok(c) => c,
+            Err(AskError::Waiting {
+                lacks,
+                not_presentable,
+            }) => {
+                return Ok(RoomVoices::Waiting(
+                    lacks
+                        .into_iter()
+                        .chain(not_presentable.into_iter().map(|(r, _)| r))
+                        .map(|r| WaitKind::MissingRow(RowId(r.0)))
+                        .collect(),
+                ))
+            }
+            Err(AskError::Directory(d)) => return Err(port_error(&d)),
+            Err(other) => return Err(PortError::Unavailable(format!("room_voices: {other}"))),
+        };
+        let text = group_text(room);
+        let voices = cr
+            .keys_of()
+            .iter()
+            .map(|(voice, keys)| VoiceKeys {
+                voice: voice.clone(),
+                keys: keys
+                    .iter()
+                    .map(|k| VoiceKey {
+                        key: k.clone(),
+                        kem_xwing: room_key_kem(&cr, &text, k),
+                    })
+                    .collect(),
+            })
+            .collect();
+        Ok(RoomVoices::Seated(voices))
+    }
+
+    /// The held `key_grant:epoch:v1` rows addressed to `key`, read for their
+    /// room, minter, epoch and author. A statement that does not decode as
+    /// one is skipped.
+    pub async fn epoch_grants_to_impl(&self, key: &str) -> Result<Vec<EpochGrantHeld>, PortError> {
+        use ciris_persist::federation::edition2::door::raw_payload;
+        use ciris_persist::federation::edition2::emit::family_of_dimension;
+        use ciris_verify_core::cde::{self, Value};
+        let family = family_of_dimension("key_grant:epoch:v1").ok_or_else(|| {
+            PortError::Unavailable("epoch_grants_to: no family for key_grant:epoch:v1".into())
+        })?;
+        let held = self
+            .dir()
+            .edition2_statements_about(&family, key)
+            .await
+            .map_err(|e| port_error(&e))?;
+        let text = |p: &Value, m: &str| p.get_text(m).and_then(Value::as_text).map(str::to_owned);
+        let mut out: Vec<EpochGrantHeld> = held
+            .iter()
+            .filter_map(|b| {
+                let p = cde::decode(&raw_payload(b)?).ok()?;
+                Some(EpochGrantHeld {
+                    room: text(&p, "community")?,
+                    minter: text(&p, "minter")?,
+                    epoch: p.get_text("epoch").and_then(Value::as_u64)?,
+                    author: text(&p, "author"),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| (&a.room, &a.minter, a.epoch).cmp(&(&b.room, &b.minter, b.epoch)));
+        out.dedup();
+        Ok(out)
+    }
+}
+
+/// The X-Wing key of room key `key`: its own concluded `key:record`, placed
+/// in `room`, whose `key` member hashes to the key's thumbprint.
+fn room_key_kem(
+    cr: &ciris_persist::ask::seats::ConcludedRoom,
+    room: &str,
+    key: &str,
+) -> Option<Box<[u8; 1216]>> {
+    use ciris_crypto::composite::CompositePublicKey;
+    use ciris_verify_core::cde::Value;
+    use ciris_verify_core::edition2::{identity_ref_thumbprint, thumbprint};
+    let thumb = identity_ref_thumbprint(key)?;
+    let p = cr.presented();
+    p.read(|sc, _| {
+        p.rows()
+            .iter()
+            .filter(|r| r.family == "key:record" && r.sub == key && sc.concluded_id(&r.id))
+            .filter_map(|r| r.payload.as_ref())
+            .filter(|pl| pl.get_text("room").and_then(Value::as_text) == Some(room))
+            .filter(|pl| {
+                pl.get_text("key")
+                    .and_then(|k| k.get_int(-1))
+                    .and_then(Value::as_bytes)
+                    .and_then(|b| CompositePublicKey::from_bytes(b).ok())
+                    .is_some_and(|pk| thumbprint(&pk) == thumb)
+            })
+            .find_map(|pl| {
+                let b = pl.get_text("kem_xwing_pubkey")?.as_bytes()?;
+                <[u8; 1216]>::try_from(b).ok().map(Box::new)
+            })
+    })
 }
 
 /// What the genesis door's answer is. `Admitted` only when the engine PLACED
@@ -1631,6 +1741,14 @@ impl StorePort for PersistStore {
 
     async fn room_of_key(&self, key: &[u8; 32]) -> Result<Option<[u8; 32]>, PortError> {
         self.room_of_key_impl(key).await
+    }
+
+    async fn room_voices(&self, room: &[u8; 32]) -> Result<RoomVoices, PortError> {
+        self.room_voices_impl(room).await
+    }
+
+    async fn epoch_grants_to(&self, key: &str) -> Result<Vec<EpochGrantHeld>, PortError> {
+        self.epoch_grants_to_impl(key).await
     }
 
     async fn may_receive_many(
@@ -2952,6 +3070,8 @@ pub(crate) mod live_files;
 mod live_mls;
 #[cfg(test)]
 mod live_person;
+#[cfg(test)]
+mod live_voice;
 
 #[cfg(test)]
 pub(crate) mod live_tests;
