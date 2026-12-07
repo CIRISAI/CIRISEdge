@@ -258,7 +258,7 @@ pub enum RoomsOut {
     ///     &GrantTo {
     ///         voice: &g.voice,            // the row's `sub` (== `voice`)
     ///         key: &g.recipient,          // `recipient_key` (== `key`)
-    ///         roster: g.roster.as_ref().map(|r| &r.0), // cited: seats the key
+    ///         roster: &heads,              // [g.roster] as persist RowIds: cited, seats the key
     ///     },
     ///     &GrantAxis::Epoch { community: &room.0, minter: &g.name.minter, epoch: g.name.epoch },
     ///     &GrantAt::PrivateRoom {
