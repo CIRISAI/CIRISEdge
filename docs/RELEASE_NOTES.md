@@ -1,5 +1,151 @@
 # CIRISEdge Release Notes
 
+# v47.1.0: files over 1 MiB, and room key grants in the rc23 shape, on persist v62.3.0
+
+47.1.0 is pinned to persist **v62.3.0** by tag (CIRISVerify `v23.15.0` and CIRISKernel 0.6.22
+unchanged) and follows the Constitution at **v1.0-rc23**. It brings files over 1 MiB between any
+holders (persist's file reads, CIRISPersist#1283, #1292) and room key grants in the rc23 shape
+(CIRISPersist#1323, CIRISConstitution#262).
+
+**A flag day for room key grants.** Under rc23 every `key_grant` row is addressed to a VOICE with
+a required `recipient_key` (CC 3.3.2). Persist v62.1.x refuses that shape, and v62.3.0 reads no
+grant of the earlier shape. So grants do not cross between a node on 47.0.x (persist 62.1) and a
+node on 47.1.0 (persist 62.3): roll every device of a private room together. Keys a device has
+already installed stay installed, so existing devices keep reading; a device added after the
+roll needs new-shape grants, which each minter writes again (edge's voice pass when
+`RoomsWireConfig::voice_grants` is on, or the host's own writer). Edge's wire is unchanged.
+
+Also in persist v62.3.0: a node of the same owner may receive a row placed at `self`, so a
+contact binding reaches the owner's later device (CIRISServer#942).
+
+## Files: Added
+- **Chunked files on the real store, between any holders** (CIRISEdge#1063). The holder list
+  (`holders_of`), the owed list (`owed_blobs`) and "received by" (`received_by`) are the
+  store's reads, no longer a named wait. A pull of a chunked file takes chunks from every
+  holder the store lists; before the file's manifest is held it asks the linked peers the
+  row's audience allows, as before.
+- **A file this node dropped is not pulled again.** The owed list leaves out a file whose
+  root object carries this node's own `none` with no later `here` (persist's reading), so an
+  evicted file is not fetched back by the owed scan. A host that wants it back pulls it.
+- **A pull's want moves to another holder at the first silence** (CIRISEdge#1072): a want with
+  no piece for the silence time is asked again of its holder and also of another holder with
+  room, under its own tag; the first to verify wins and the other is cancelled. Before, the
+  pull waited on the quiet holder until it was retired (three silences).
+- **The owed scan has a size bound per node** (`BlobWireConfig::owed_max`, passed to the
+  store as `max_size`). By default it follows the node's device class: 16 MiB on a phone, no
+  bound otherwise. A host still pulls any file by name.
+
+## Files: Changed
+- **The owed scan runs at most once per 30 s** (`BlobWireConfig::owed_scan_every_ms`): store
+  changes inside the interval are one scan when it is up, and a newly linked peer is one scan
+  at once. Each scan reads on from where the last one stopped. Persist's owed read scans
+  every file row, so a scan on every store change cost a full scan each time.
+- **A chunked file's plan states its plaintext size** (`PlanHead::plain_len`,
+  `ChunkEntry::plain_len`) and its stored size apart. They differ for a private room's file;
+  the plaintext size was reported as the stored size. A pull's progress counts plaintext
+  bytes; the gates and the shaped tier's bound read the file row's (stored) size.
+- **A puller signs its own `here` for a chunked file's manifest** as well as for each chunk,
+  so the store lists it as a holder and as having received the file.
+- **`StorePort::owed_blobs` takes `max_size`** (`None`: no bound). A store port implementation
+  outside edge adds the argument.
+
+## Files: Fixed
+- **A restarted holder serves the chunks of the files it holds.** Edge kept which file a
+  chunk belongs to in memory; after a restart a holder answered a chunk as not held and its
+  gate refused it as having no file row. The store's `file_blobs_of` now answers on every
+  call, and the file rows of a stream's address (how a manifest is asked for) are the store's
+  `file_rows_of_stream`; edge keeps nothing of it in memory.
+- **A serve no longer loads a blob to learn its length** (CIRISEdge#1069): the store's
+  `blob_len` answers it without the body.
+- **A pull ends by name where it parked without end** (CIRISEdge#1068): a plan entry over the
+  wire limit ends it `chunk_over_wire_limit`, and a held row that is not a file ends it
+  `blob_row_not_a_file` (a row not held yet is still a wait; the store tells the two apart,
+  `Holders::NotHeld` and `NotAFile`).
+- **A pull no longer livelocks when the receiver sheds pieces.** A holder sends a whole chunk
+  per want (about 1,750 pieces at a 300-byte piece), and eight chunks in flight overran the
+  1,024-frame inbox: every shed piece restarted the holder's stream from the gap, and a
+  6 MiB file never completed. Now the puller keeps its wants within a window of the pieces
+  the inbox can queue (`PullConfig::pieces_in_flight`, three quarters of the inbox, counted
+  per link's piece size; one want is always allowed), keeps pieces that arrive past a hole,
+  and asks for the hole only once the holder's stream has ended (its last piece arrived, or
+  the wire noted that it was shed), so no stream is restarted while it flows. New tokens:
+  `blob_pull_window_full`, `blob_pull_hole_rewant`, `blob_pull_resent_piece_dropped`,
+  `mesh_blob_shed_table_full`. No wire change.
+- **A chunk repeated in one file is kept at every position its manifest names**, so the file
+  is whole at the receiver.
+
+## Room key grants: Added
+- **The voice grant is OFF by default: `RoomsWireConfig::voice_grants` (bool, default
+  `false`).** A host that writes its own key grants (wrapping with `Rooms::grant_to_room_key`
+  over persist's `key_grants::unreached`, as Server does) leaves it off: the voice pass then
+  reads nothing, emits no `RoomsOut::VoiceKeyGrants` and counts nothing, and no grant is held
+  pending. `RoomsWire::install_voice_grants` works either way. A host that wants edge to grant
+  a voice's new keys turns it on; everything below about the pass applies only then.
+- **A person's new device in a private room is granted the room's history** (CIRISEdge#1085,
+  CC 4.4.3.16). When a seated voice gains a room key (its add concluded), each device that
+  minted epochs in the room grants the new key every epoch it minted that the voice's other
+  keys hold, and its current epoch, within the room's archive window. Only the minter grants its
+  own epochs. `RoomsWire::voice_pass` runs on the rooms tick. After a store change it reads the
+  feed from its own saved cursor as a cheap gate: only when a new item's family is
+  `identity:occurrence` or `key:record` are the rooms this device minted in read; otherwise no
+  room is read (`rooms_voice_pass_skipped`). A backstop sweep reads every such room every 10
+  minutes. Both are bounded per pass (16 rooms, 256 grants, 4 feed pages). Counted
+  (`rooms_voice_*`) and idempotent: a re-run grants nothing new.
+- **Reach is read from persist, not assumed (CC rc23 3.3.2, 4.4.3.22).** A mint reached key K
+  exactly when a concluding grant of it names K in `recipient_key`: the minter's work list per
+  live epoch is persist's `key_grants::unreached`. An epoch is named `(minter, epoch)` as the
+  store's grant rows name it (a room's writer mints under its voice). A key that holds an
+  epoch only by an earlier-shape grant is granted it again in the new shape
+  (`rooms_voice_earlier_regranted`); a further key with no roster head held gets no grant yet
+  (`rooms_voice_roster_not_held`). Epochs past the window are counted
+  (`rooms_voice_epoch_past_window`, `rooms_voice_epoch_expired`), never skipped silently.
+- **Install from the store: `RoomsWire::install_voice_grants`.** The grants to the node's VOICE
+  that conclude (persist `key_grants::concluded_grants_to`), kept to its key and opened with
+  its X-Wing secret (`rooms_voice_installed`, `..._install_already_held`,
+  `..._install_not_for_me`). Installed epoch keys live in the sealed room state and survive a
+  restart without re-reading grant rows.
+- Store-port reads: `room_voices` (persist `ConcludedRoom::wrap_to`: each key with its X-Wing
+  key and the roster heads a grant cites), `unreached`, `earlier_grants_about` and
+  `concluded_grants_to`.
+
+## Room key grants: Changed (host API)
+- **`Recipient` and `GrantOut` carry the voice, the key and the roster head.** `Recipient::RoomKey`
+  and `Recipient::Device` gain `voice` and `roster`; `id` is the key (`recipient_key`).
+  `GrantOut` gains `voice` and `roster`. `grant_current_to` takes the minter (a room's writer
+  mints under its voice) and `now_ms`. Every grant edge produces (a mint's round, an
+  admission's, the voice pass's) is written by the host in the new shape:
+
+  ```rust
+  let heads: Vec<RowId> = g.roster.map(|r| RowId(r.0)).into_iter().collect();
+  let draft = ciris_persist::ask::produce::key_grant(
+      &room_key_pen,                 // kid: this device's room key; iss: its voice
+      &GrantTo {
+          voice: &g.voice,           // the row's `sub`: the recipient's voice
+          key: &g.recipient,         // `recipient_key`: the key the wrap is made to
+          roster: &heads,            // cited: the voice-roster head(s) that seat the key
+                                     // (a one-key voice: the key's own record)
+      },
+      &GrantAxis::Epoch { community: &room.0, minter: &g.name.minter, epoch: g.name.epoch },
+      &GrantAt::PrivateRoom {
+          kind: GroupKind::Community, // GroupKind::Family for a family's room
+          id: &room.0,
+          head: &roster_head,        // a room roster head the RECIPIENT voice is seated at
+          voice: &voice_head,        // the head of this device's voice's key roster
+      },
+      g.grant.algorithm,             // "xwing_hpke_aes256_gcm_hkdf_sha256"
+      &g.grant.wrapped_dek,
+      now_ms,
+  )?;
+  // sign `draft` under the room key, then put the statement
+  ```
+
+  The host installs with `install_voice_grants` (the grants to its VOICE that conclude, kept to
+  its key). A grant whose row is
+  not held after `voice_pending_ms` (60 s) is counted `rooms_voice_grant_unwritten` and made
+  again. An event the host's queue cannot take is counted per grant,
+  `mesh_rooms_voice_grants_dropped`.
+
+
 # v47.0.3: persist v62.1.1, and the fixes found in the 0.6 rollout
 
 47.0.3 is 47.0.2 re-pinned to persist **v62.1.1**, with fixes found in the 0.6 rollout. Persist

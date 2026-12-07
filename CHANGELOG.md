@@ -2,12 +2,25 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
-## 47.1.0 (unreleased)
+## 47.1.0
 
-47.1.0 adopts persist 62.2.0 (untagged, pinned by rev `e7772b22`): the reads that move large
-files between more than two holders (CIRISPersist#1283, #1292).
+47.1.0 is pinned to persist **v62.3.0** by tag (CIRISVerify `v23.15.0` and CIRISKernel 0.6.22
+unchanged) and follows the Constitution at **v1.0-rc23**. It brings files over 1 MiB between any
+holders (persist's file reads, CIRISPersist#1283, #1292) and room key grants in the rc23 shape
+(CIRISPersist#1323, CIRISConstitution#262).
 
-### Added
+**A flag day for room key grants.** Under rc23 every `key_grant` row is addressed to a VOICE with
+a required `recipient_key` (CC 3.3.2). Persist v62.1.x refuses that shape, and v62.3.0 reads no
+grant of the earlier shape. So grants do not cross between a node on 47.0.x (persist 62.1) and a
+node on 47.1.0 (persist 62.3): roll every device of a private room together. Keys a device has
+already installed stay installed, so existing devices keep reading; a device added after the
+roll needs new-shape grants, which each minter writes again (edge's voice pass when
+`RoomsWireConfig::voice_grants` is on, or the host's own writer). Edge's wire is unchanged.
+
+Also in persist v62.3.0: a node of the same owner may receive a row placed at `self`, so a
+contact binding reaches the owner's later device (CIRISServer#942).
+
+### Files: Added
 - **Chunked files on the real store, between any holders** (CIRISEdge#1063). The holder list
   (`holders_of`), the owed list (`owed_blobs`) and "received by" (`received_by`) are the
   store's reads, no longer a named wait. A pull of a chunked file takes chunks from every
@@ -24,7 +37,7 @@ files between more than two holders (CIRISPersist#1283, #1292).
   store as `max_size`). By default it follows the node's device class: 16 MiB on a phone, no
   bound otherwise. A host still pulls any file by name.
 
-### Changed
+### Files: Changed
 - **The owed scan runs at most once per 30 s** (`BlobWireConfig::owed_scan_every_ms`): store
   changes inside the interval are one scan when it is up, and a newly linked peer is one scan
   at once. Each scan reads on from where the last one stopped. Persist's owed read scans
@@ -38,7 +51,7 @@ files between more than two holders (CIRISPersist#1283, #1292).
 - **`StorePort::owed_blobs` takes `max_size`** (`None`: no bound). A store port implementation
   outside edge adds the argument.
 
-### Fixed
+### Files: Fixed
 - **A restarted holder serves the chunks of the files it holds.** Edge kept which file a
   chunk belongs to in memory; after a restart a holder answered a chunk as not held and its
   gate refused it as having no file row. The store's `file_blobs_of` now answers on every
@@ -63,16 +76,7 @@ files between more than two holders (CIRISPersist#1283, #1292).
 - **A chunk repeated in one file is kept at every position its manifest names**, so the file
   is whole at the receiver.
 
-## Unreleased (CIRISEdge#1085)
-
-## Unreleased (CIRISEdge#1085, on the persist v62.3 candidate)
-
-Pinned to the CIRISPersist candidate rev `e7772b22` (v62.3 voice grants, CIRISPersist#1323) and
-the Constitution's v1.0-rc23 (CIRISConstitution#262). **Every key grant is addressed to a VOICE
-and wrapped to one key of it.** A grant of the earlier shape (no `recipient_key`) is not read as
-a reach.
-
-### Added
+### Room key grants: Added
 - **The voice grant is OFF by default: `RoomsWireConfig::voice_grants` (bool, default
   `false`).** A host that writes its own key grants (wrapping with `Rooms::grant_to_room_key`
   over persist's `key_grants::unreached`, as Server does) leaves it off: the voice pass then
@@ -106,7 +110,7 @@ a reach.
   key and the roster heads a grant cites), `unreached`, `earlier_grants_about` and
   `concluded_grants_to`.
 
-### Changed (host API)
+### Room key grants: Changed (host API)
 - **`Recipient` and `GrantOut` carry the voice, the key and the roster head.** `Recipient::RoomKey`
   and `Recipient::Device` gain `voice` and `roster`; `id` is the key (`recipient_key`).
   `GrantOut` gains `voice` and `roster`. `grant_current_to` takes the minter (a room's writer
