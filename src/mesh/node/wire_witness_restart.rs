@@ -129,13 +129,21 @@ async fn node_a_peer_back_from_a_power_cut_is_linked_on_its_one_dial_with_clocks
     power_cut_and_back(98, true).await;
 }
 
+/// The dialler witness's destination bytes: B has the lower hash, so if A
+/// also dials at start (it hears B's announce), B's dial survives that
+/// crossing and every link A holds to B is B's own dial.
+const A_HIGH: u8 = 0xc3;
+/// B's destination byte in the dialler witness.
+const B_LOW: u8 = 0x07;
+
 /// B dials A and both replicate on that link; then B loses power and comes
-/// back, `rounds` times. Every link is B's own dial, so rule 1 alone keeps
-/// the lower link id, which is the dead one about half the time. No clock
-/// moves: each incarnation of B dials once, and that dial must be kept.
+/// back, `rounds` times. Every link A holds to B is B's own dial, so rule 1
+/// alone keeps the lower link id, which is the dead one about half the time.
+/// No clock moves: each incarnation of B dials once, and that dial must be
+/// kept.
 async fn the_dialler_restarts(seed: u64, rounds: usize) {
     let net = MemNet::new(seed);
-    let (a, mut b) = (spec(&net, "a", A_LOW), spec(&net, "b", B_HIGH));
+    let (a, mut b) = (spec(&net, "a", A_HIGH), spec(&net, "b", B_LOW));
     learn(&a, &b);
     learn(&b, &a);
     // A prefers nobody: only B dials, in every incarnation.
@@ -149,6 +157,10 @@ async fn the_dialler_restarts(seed: u64, rounds: usize) {
     )
     .await;
     rows_cross(&a, &ma, &b, &mb, "start").await;
+    // The link A holds is B's dial: B dialled once, and any dial of A's lost
+    // the crossing.
+    assert_eq!(links_to(&ma, b.dest).len(), 1, "one link at the start");
+    assert_eq!(count(&mb, "mesh_node_dial_started"), 1);
     for round in 0..rounds {
         let dead = links_to(&ma, b.dest);
         assert_eq!(dead.len(), 1, "round {round}: one link before the cut");
