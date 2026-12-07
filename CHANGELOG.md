@@ -49,6 +49,16 @@ files between more than two holders (CIRISPersist#1283, #1292).
 - **A pull ends by name where it parked without end** (CIRISEdge#1068): a plan entry over the
   wire limit ends it `chunk_over_wire_limit`, and a held row that is not a file ends it
   `blob_row_not_a_file` (a row not held yet is still a wait).
+- **A pull no longer livelocks when the receiver sheds pieces.** A holder sends a whole chunk
+  per want (about 1,750 pieces at a 300-byte piece), and eight chunks in flight overran the
+  1,024-frame inbox: every shed piece restarted the holder's stream from the gap, and a
+  6 MiB file never completed. Now the puller keeps its wants within a window of the pieces
+  the inbox can queue (`PullConfig::pieces_in_flight`, three quarters of the inbox, counted
+  per link's piece size; one want is always allowed), keeps pieces that arrive past a hole,
+  and asks for the hole only once the holder's stream has ended (its last piece arrived, or
+  the wire noted that it was shed), so no stream is restarted while it flows. New tokens:
+  `blob_pull_window_full`, `blob_pull_hole_rewant`, `blob_pull_resent_piece_dropped`,
+  `mesh_blob_shed_table_full`. No wire change.
 - **A chunk repeated in one file is kept at every position its manifest names**, so the file
   is whole at the receiver.
 

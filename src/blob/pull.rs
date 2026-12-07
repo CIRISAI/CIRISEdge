@@ -82,6 +82,14 @@ pub const PULL_HOLDERS_FULL: &str = "blob_pull_holders_full";
 pub const PULL_PLAN_UNUSABLE: &str = "blob_pull_plan_unusable";
 /// A chunk the plan lists that no frame can carry (over the blob limit).
 pub const PULL_CHUNK_OVER_WIRE: &str = "blob_pull_chunk_over_wire_limit";
+/// A new want waited: the pieces still owed on the live wants fill the
+/// window (`PullConfig::pieces_in_flight`).
+pub const PULL_WINDOW_FULL: &str = "blob_pull_window_full";
+/// A piece dropped because its bytes are already held for its want (a
+/// re-sent range): the waste of re-wanting from the first hole to the end.
+pub const PULL_RESENT_DROPPED: &str = "blob_pull_resent_piece_dropped";
+/// A want's stream ended with a hole: asked again from the first hole.
+pub const PULL_HOLE_REWANT: &str = "blob_pull_hole_rewant";
 /// A silent want was also asked of another holder.
 pub const PULL_SILENCE_SPILL: &str = "blob_pull_silence_spill";
 /// The name a pull ends by when its plan lists a chunk over the blob limit.
@@ -102,6 +110,16 @@ pub struct PullConfig {
     pub chunks_in_flight: usize,
     /// Bytes wanted, assembling and adopting per pull.
     pub bytes_in_flight: u64,
+    /// The window: the most pieces still owed on the live wants, node-wide,
+    /// before a new want goes out. A want's pieces are its remaining bytes
+    /// over its link's `piece_max`, so the window is in bytes per link. The
+    /// wire sets it under its inbox (three quarters), so what is wanted fits
+    /// what the receiver can queue. One want is always allowed: on a
+    /// small-piece link one chunk (512 KiB at 300 bytes is about 1,750
+    /// pieces) is larger than the window, and there the window alone cannot
+    /// stop a shed; the pieces kept past a hole and the re-want from the
+    /// first hole at the stream's end carry it (each round keeps more).
+    pub pieces_in_flight: usize,
     /// Wants out per holder per pull.
     pub per_holder: u32,
     /// Live tags per link, all pulls together.
@@ -139,6 +157,7 @@ impl Default for PullConfig {
             max_parked: 4096,
             chunks_in_flight: 8,
             bytes_in_flight: 8 * 1024 * 1024,
+            pieces_in_flight: 768,
             per_holder: 8,
             per_link_wants: 32,
             endgame_threshold: 2,
@@ -264,6 +283,17 @@ pub enum PullIn<'a> {
         peer: PeerRef,
         /// The row.
         row: RowId,
+    },
+    /// The wire shed a piece of the live want `tag` from `from` (its inbox
+    /// was full). `reached_end`: a shed piece was the stream's last, so the
+    /// holder has sent everything and the hole can be asked for now.
+    Shed {
+        /// The holder.
+        from: PeerRef,
+        /// The want's tag.
+        tag: u32,
+        /// A shed piece ended at the blob's total.
+        reached_end: bool,
     },
     /// The host cancelled the pull.
     Cancel {
@@ -497,8 +527,16 @@ struct TagState {
     sent_ms: u64,
     last_ms: u64,
     rewanted: bool,
-    gap_asked: Option<u32>,
     first_piece: bool,
+    /// Pieces kept past a hole, by offset, until the hole fills. Bounded by
+    /// the blob's total (each offset once, inside it).
+    ahead: BTreeMap<u32, Vec<u8>>,
+    /// The bytes in `ahead`.
+    ahead_bytes: u32,
+    /// The holder's stream for this want reached its end (its last piece
+    /// arrived, or was shed): a hole can be asked for without restarting a
+    /// stream still flowing.
+    ended: bool,
 }
 
 /// The pull core. See the module docs.
@@ -674,6 +712,11 @@ impl PullBook {
             PullIn::Tick => self.timers(out),
             PullIn::Touch { peer, row } => self.touch(&peer, &row),
             PullIn::Cancel { row } => self.cancel(&row, out),
+            PullIn::Shed {
+                from,
+                tag,
+                reached_end,
+            } => self.shed(&from, tag, reached_end, out),
         }
         self.settle(out);
         if let Some(at) = self.poll_timeout() {
@@ -1337,23 +1380,35 @@ impl PullBook {
         t.first_piece = true;
         t.last_ms = now;
         t.rewanted = false;
-        let mut finished = false;
-        let mut gap: Option<u32> = None;
-        match offset.cmp(&t.got) {
-            std::cmp::Ordering::Equal => {
-                t.buf.extend_from_slice(bytes);
-                t.got = u32::try_from(t.buf.len()).unwrap_or(u32::MAX);
-                finished = t.got >= total;
-                t.gap_asked = None;
-            }
-            std::cmp::Ordering::Greater => {
-                if t.gap_asked != Some(t.got) {
-                    t.gap_asked = Some(t.got);
-                    gap = Some(t.got);
-                }
-            }
-            std::cmp::Ordering::Less => out.push(PullOut::Count(PULL_DUPLICATE_PIECE)),
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        let end = offset.saturating_add(len);
+        if end >= total {
+            t.ended = true;
         }
+        if offset <= t.got && end > t.got {
+            // In order (or overlapping what is held): take the new bytes,
+            // then every kept piece the hole no longer separates.
+            let skip = usize::try_from(t.got - offset).unwrap_or(0);
+            t.buf.extend_from_slice(&bytes[skip..]);
+            Self::join_ahead(t);
+            t.got = u32::try_from(t.buf.len()).unwrap_or(u32::MAX);
+        } else if offset > t.got && end <= total {
+            // Past a hole: kept, once per offset, until the hole fills.
+            if let std::collections::btree_map::Entry::Vacant(v) = t.ahead.entry(offset) {
+                v.insert(bytes.to_vec());
+                t.ahead_bytes = t.ahead_bytes.saturating_add(len);
+            } else {
+                out.push(PullOut::Count(PULL_RESENT_DROPPED));
+            }
+        } else {
+            out.push(PullOut::Count(PULL_DUPLICATE_PIECE));
+            out.push(PullOut::Count(PULL_RESENT_DROPPED));
+        }
+        let finished = t.got >= total;
+        // A hole is asked for only once the stream has ended: a re-want of a
+        // live tag restarts the holder's serve, and the old stream's pieces
+        // still on their way would be re-sent behind it.
+        let gap = Self::hole_to_ask(t, finished);
         let id = t.id;
         if let Some(h) = self
             .pulls
@@ -1372,6 +1427,7 @@ impl PullBook {
         }
         if let Some(got) = gap {
             out.push(PullOut::Count(PULL_GAP));
+            out.push(PullOut::Count(PULL_HOLE_REWANT));
             out.push(PullOut::Send {
                 to: from.clone(),
                 frame: BlobFrame::Want {
@@ -1387,6 +1443,109 @@ impl PullBook {
         if finished {
             self.finish_chunk(&row, seq, from, tag, out);
         }
+    }
+
+    /// Append every kept piece that now starts at or before the bytes held,
+    /// trimming what overlaps.
+    fn join_ahead(t: &mut TagState) {
+        while let Some((&k, _)) = t.ahead.first_key_value() {
+            let got = u32::try_from(t.buf.len()).unwrap_or(u32::MAX);
+            if k > got {
+                break;
+            }
+            let Some(b) = t.ahead.remove(&k) else {
+                break;
+            };
+            t.ahead_bytes = t
+                .ahead_bytes
+                .saturating_sub(u32::try_from(b.len()).unwrap_or(u32::MAX));
+            let skip = usize::try_from(got - k).unwrap_or(usize::MAX);
+            if skip < b.len() {
+                t.buf.extend_from_slice(&b[skip..]);
+            }
+        }
+    }
+
+    /// The offset to ask again from, when the want's stream has ended with
+    /// bytes still missing. A stream ends once (its last piece, or the note
+    /// that it was shed), and the holder sends in order, so no piece of an
+    /// ended stream is still on its way: the re-want restarts nothing.
+    fn hole_to_ask(t: &mut TagState, finished: bool) -> Option<u32> {
+        if finished || !t.ended {
+            return None;
+        }
+        // The re-want starts a new stream.
+        t.ended = false;
+        Some(t.got)
+    }
+
+    /// The wire shed a piece of a live want. When the shed piece was the
+    /// stream's last, the hole is asked for now (not at silence).
+    fn shed(&mut self, from: &PeerRef, tag: u32, reached_end: bool, out: &mut Vec<PullOut>) {
+        let Some(t) = self.tags.get_mut(&(from.clone(), tag)) else {
+            out.push(PullOut::Count(PULL_STALE));
+            return;
+        };
+        if reached_end {
+            t.ended = true;
+        }
+        let finished = t.total.is_some_and(|x| t.got >= x);
+        let Some(got) = Self::hole_to_ask(t, finished) else {
+            return;
+        };
+        let (row, id) = (t.row, t.id);
+        t.last_ms = self.now;
+        out.push(PullOut::Count(PULL_GAP));
+        out.push(PullOut::Count(PULL_HOLE_REWANT));
+        out.push(PullOut::Send {
+            to: from.clone(),
+            frame: BlobFrame::Want {
+                row_id: wire_row(&row),
+                wants: vec![BlobWantEntry {
+                    tag,
+                    blob_id: id,
+                    offset: got,
+                }],
+            },
+        });
+    }
+
+    /// The pieces still owed on every live want, node-wide: each want's
+    /// remaining bytes over its link's piece size.
+    fn owed_pieces(&self) -> usize {
+        self.tags
+            .iter()
+            .map(|((peer, _), t)| {
+                let total = t.total.unwrap_or_else(|| {
+                    self.pulls
+                        .get(&t.row)
+                        .and_then(|p| p.chunks.get(&t.seq))
+                        .and_then(|c| c.stored_len)
+                        .unwrap_or(MAX_BLOB_LEN)
+                });
+                let left = total.saturating_sub(t.got.saturating_add(t.ahead_bytes));
+                Self::pieces_of(left, self.piece_max(peer))
+            })
+            .sum()
+    }
+
+    fn piece_max(&self, peer: &PeerRef) -> u32 {
+        self.links.get(peer).map_or(1, |l| {
+            u32::try_from(l.facts.piece_max.max(1)).unwrap_or(u32::MAX)
+        })
+    }
+
+    fn pieces_of(bytes: u32, piece_max: u32) -> usize {
+        usize::try_from(bytes.div_ceil(piece_max.max(1))).unwrap_or(usize::MAX)
+    }
+
+    /// Whether a new want of `len` bytes to `peer` fits the window. One want
+    /// is always allowed.
+    fn window_allows(&self, peer: &PeerRef, len: u32) -> bool {
+        let owed = self.owed_pieces();
+        owed == 0
+            || owed.saturating_add(Self::pieces_of(len, self.piece_max(peer)))
+                <= self.cfg.pieces_in_flight
     }
 
     /// All bytes of a tag arrived: verify, then queue for the store.
@@ -1731,10 +1890,14 @@ impl PullBook {
     fn want_more(&mut self, row: &RowId, out: &mut Vec<PullOut>) {
         let mut frames: BTreeMap<PeerRef, Vec<BlobWantEntry>> = BTreeMap::new();
         let now = self.now;
-        while let Some((seq, id, _len)) = self.next_open(row) {
+        while let Some((seq, id, len)) = self.next_open(row) {
             let Some(peer) = self.pick_holder(row, seq) else {
                 break;
             };
+            if !self.window_allows(&peer, len) {
+                out.push(PullOut::Count(PULL_WINDOW_FULL));
+                break;
+            }
             let Some(tag) = self.alloc_tag(&peer) else {
                 break;
             };
@@ -1780,8 +1943,10 @@ impl PullBook {
                 sent_ms: now,
                 last_ms: now,
                 rewanted: false,
-                gap_asked: None,
                 first_piece: false,
+                ahead: BTreeMap::new(),
+                ahead_bytes: 0,
+                ended: false,
             },
         );
         if let Some(p) = self.pulls.get_mut(row) {
@@ -1834,6 +1999,12 @@ impl PullBook {
             let Some(peer) = self.pick_holder(row, seq) else {
                 continue;
             };
+            let len = self.pulls[row].chunks[&seq]
+                .stored_len
+                .unwrap_or(MAX_BLOB_LEN);
+            if !self.window_allows(&peer, len) {
+                continue;
+            }
             let Some(tag) = self.alloc_tag(&peer) else {
                 continue;
             };
@@ -2141,6 +2312,8 @@ impl PullBook {
             }
             t.rewanted = true;
             t.last_ms = now;
+            // A new stream from the bytes held.
+            t.ended = false;
             let want = BlobWantEntry {
                 tag,
                 blob_id: t.id,
@@ -2159,7 +2332,16 @@ impl PullBook {
             // tag (CIRISEdge#1072): the first chunk to verify wins and the
             // other tag is cancelled, as in the endgame. With no other holder
             // the quiet one is waited on, as before.
-            if let Some(other) = self.pick_holder(&row, seq) {
+            let len = self
+                .pulls
+                .get(&row)
+                .and_then(|p| p.chunks.get(&seq))
+                .and_then(|c| c.stored_len)
+                .unwrap_or(MAX_BLOB_LEN);
+            if let Some(other) = self
+                .pick_holder(&row, seq)
+                .filter(|o| self.window_allows(o, len))
+            {
                 if let Some(tag2) = self.alloc_tag(&other) {
                     self.register_want(&row, seq, id, &other, tag2, now);
                     out.push(PullOut::Count(PULL_SILENCE_SPILL));

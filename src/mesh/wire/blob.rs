@@ -190,6 +190,15 @@ pub type CountFn = Arc<dyn Fn(&'static str) + Send + Sync>;
 pub const STORE_UNAVAILABLE: &str = "store_unavailable";
 /// A frame shed because the inbox was full.
 pub const IN_SHED: &str = "mesh_blob_in_shed";
+/// A shed piece the side table had no room to note (its want then waits
+/// for silence to ask the hole again).
+pub const SHED_TABLE_FULL: &str = "mesh_blob_shed_table_full";
+/// The most wants the shed side table notes between two turns of the task.
+pub const MAX_SHED_NOTES: usize = 4_096;
+
+/// The wants whose pieces the inbox shed since the task last looked, each
+/// with whether a shed piece was its stream's last. Bounded.
+type ShedNotes = Arc<std::sync::Mutex<HashMap<(PeerRef, u32), bool>>>;
 /// A pull ended at a shaped-only node: the file is over its bound.
 pub const FILE_TOO_LARGE: &str = "mesh_shape_file_too_large";
 /// A frame dropped because its link carries no blob frames (shaped).
@@ -1106,6 +1115,8 @@ enum BlobIn {
 pub struct BlobWire {
     tx: mpsc::Sender<BlobIn>,
     count: CountFn,
+    /// Pieces shed at the inbox, noted for the puller.
+    shed: ShedNotes,
 }
 
 impl BlobWire {
@@ -1126,6 +1137,11 @@ impl BlobWire {
         me: PeerRef,
     ) -> (Self, Blobs, BlobWireTask) {
         let (tx, rx) = mpsc::channel(cfg.inbox.max(1));
+        let shed: ShedNotes = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        // What the puller wants must fit what this inbox can queue: the
+        // window is three quarters of it (the rest is control frames).
+        let mut cfg = cfg;
+        cfg.pull.pieces_in_flight = cfg.pull.pieces_in_flight.min((cfg.inbox.max(4) / 4) * 3);
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let cancel_tx = cmd_tx.clone();
         let pulls_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1139,10 +1155,11 @@ impl BlobWire {
             events: Arc::new(std::sync::Mutex::new(Some(ev_rx))),
         };
         let task = BlobWireTask {
+            shed: Arc::clone(&shed),
             quiet: crate::mesh::pressure::never_quiet(),
             pulls_held,
             serve: ServeBook::new(cfg.serve),
-            pull: PullBook::new(cfg.pull, cfg.seed),
+            pull: PullBook::new(cfg.pull.clone(), cfg.seed),
             store_jobs: cfg.store_jobs.max(1),
             hub,
             store,
@@ -1187,7 +1204,7 @@ impl BlobWire {
             disc_waiting: VecDeque::new(),
             disc_tickets: HashMap::new(),
         };
-        (Self { tx, count }, blobs, task)
+        (Self { tx, count, shed }, blobs, task)
     }
 
     fn put(&self, input: BlobIn) {
@@ -1196,8 +1213,9 @@ impl BlobWire {
             // waits for room in a short task.
             match e {
                 mpsc::error::TrySendError::Full(i) | mpsc::error::TrySendError::Closed(i) => {
-                    if matches!(i, BlobIn::Frame { .. }) {
+                    if let BlobIn::Frame { peer, frame, .. } = &i {
                         (self.count)(IN_SHED);
+                        self.note_shed(peer, frame);
                     } else {
                         (self.count)(INBOX_SPILL);
                         let tx = self.tx.clone();
@@ -1207,6 +1225,34 @@ impl BlobWire {
                     }
                 }
             }
+        }
+    }
+
+    /// Note a shed piece for the puller: its want, and whether it was the
+    /// stream's last piece. Bounded; a note with no room is counted.
+    fn note_shed(&self, peer: &PeerRef, frame: &BlobFrame) {
+        let BlobFrame::Piece {
+            tag,
+            offset,
+            total,
+            bytes,
+            ..
+        } = frame
+        else {
+            return;
+        };
+        let end = u64::from(*offset) + bytes.len() as u64 >= u64::from(*total);
+        let mut g = self
+            .shed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (peer.clone(), *tag);
+        if let Some(e) = g.get_mut(&key) {
+            *e |= end;
+        } else if g.len() < MAX_SHED_NOTES {
+            g.insert(key, end);
+        } else {
+            (self.count)(SHED_TABLE_FULL);
         }
     }
 
@@ -1270,6 +1316,8 @@ struct DiscSend {
 
 /// The task that owns both books. See [`BlobWire::new`].
 pub struct BlobWireTask {
+    /// Pieces the inbox shed, noted for the puller.
+    shed: ShedNotes,
     /// True while the node is suspended: no timer runs.
     quiet: watch::Receiver<bool>,
     /// The load ladder holds new pulls off.
@@ -1535,12 +1583,33 @@ impl BlobWireTask {
             while let Some(i) = self.local.pop_front() {
                 self.handle(i);
             }
+            self.take_shed();
             self.pump_jobs();
         }
     }
 
     fn count(&self, t: &'static str) {
         (self.count)(t);
+    }
+
+    /// Hand the pieces the inbox shed to the puller: a want whose shed piece
+    /// was its stream's last asks for its hole now, not at silence.
+    fn take_shed(&mut self) {
+        let notes: Vec<((PeerRef, u32), bool)> = {
+            let mut g = self
+                .shed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.drain().collect()
+        };
+        for ((from, tag), reached_end) in notes {
+            let p = self.pull_in(PullIn::Shed {
+                from,
+                tag,
+                reached_end,
+            });
+            self.run_pull(p);
+        }
     }
 
     fn pull_in(&mut self, input: PullIn<'_>) -> Vec<PullOut> {
@@ -3271,24 +3340,20 @@ async fn run_job(
             let mut cursor = after;
             let mut next = None;
             for _ in 0..OWED_PAGES {
-                match store.owed_blobs(cursor, OWED_PAGE, max_size).await {
-                    Ok(page) => {
-                        let full = page.len() == OWED_PAGE;
-                        cursor = page.last().copied().or(cursor);
-                        rows.extend(page);
-                        if !full {
-                            next = None;
-                            break;
-                        }
-                        next = cursor;
-                    }
-                    Err(_) => {
-                        count(STORE_WAIT);
-                        // Asked again from the same place next time.
-                        next = after;
-                        break;
-                    }
+                let Ok(page) = store.owed_blobs(cursor, OWED_PAGE, max_size).await else {
+                    count(STORE_WAIT);
+                    // Asked again from where this scan stopped.
+                    next = cursor;
+                    break;
+                };
+                let full = page.len() == OWED_PAGE;
+                cursor = page.last().copied().or(cursor);
+                rows.extend(page);
+                if !full {
+                    next = None;
+                    break;
                 }
+                next = cursor;
             }
             BlobIn::Owed { rows, next }
         }

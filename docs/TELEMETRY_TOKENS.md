@@ -43,9 +43,11 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_pull_gap` | `src/blob/pull.rs` |
 | `blob_pull_hash_mismatch` | `src/blob/pull.rs` |
 | `blob_pull_holders_full` | `src/blob/pull.rs` |
+| `blob_pull_hole_rewant` | `src/blob/pull.rs` |
 | `blob_pull_joined` | `src/blob/pull.rs` |
 | `blob_pull_miss_demoted` | `src/blob/pull.rs` |
 | `blob_pull_plan_unusable` | `src/blob/pull.rs` |
+| `blob_pull_resent_piece_dropped` | `src/blob/pull.rs` |
 | `blob_pull_rewant_link_folded` | `src/mesh/wire/blob.rs` |
 | `blob_pull_rewant_silence` | `src/blob/pull.rs` |
 | `blob_pull_silence_spill` | `src/blob/pull.rs` |
@@ -53,6 +55,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_pull_stale` | `src/blob/pull.rs` |
 | `blob_pull_stale_batch` | `src/blob/pull.rs` |
 | `blob_pull_store_mismatch` | `src/blob/pull.rs` |
+| `blob_pull_window_full` | `src/blob/pull.rs` |
 | `blob_receipt_no_signer` | `src/store_port/persist/blobs.rs` |
 | `blob_receipt_not_the_digest` | `src/store_port/mem/blob.rs` |
 | `blob_received_no_manifest` | `src/store_port/persist/blobs.rs` |
@@ -257,6 +260,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_blob_refused_other` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_refused_sender_no_receipt` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_refused_unsolicited_blob` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_shed_table_full` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_unrouted` | `src/mesh/node.rs` |
 | `mesh_budget_cut` | `src/mesh/path_events.rs` |
 | `mesh_budget_engaged` | `src/mesh/path_events.rs` |
@@ -837,4 +841,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-828 tokens.
+832 tokens.

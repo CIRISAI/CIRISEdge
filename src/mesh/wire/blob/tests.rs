@@ -2192,3 +2192,35 @@ async fn an_owed_file_over_the_bound_is_not_pulled() {
     );
     assert!(w.b.store.owed_asks().iter().all(|(_, m)| *m == Some(5_000)));
 }
+
+/// Would catch a livelock under shed at a slow receiver: B's inbox holds 64
+/// frames, and each 30,000-byte blob is 100 pieces of 300 bytes, so the
+/// holder's streams overrun it. The pieces past a hole are kept, each hole is
+/// asked for once its stream ends (at once when its last piece was the one
+/// shed), and the file lands whole, with every shed counted and bounded.
+#[tokio::test(start_paused = true)]
+async fn a_slow_receiver_that_sheds_still_completes_with_bounded_sheds() {
+    let w = World::new(
+        BlobWireConfig::default(),
+        BlobWireConfig {
+            inbox: 64,
+            ..BlobWireConfig::default()
+        },
+    );
+    let chunks = data(4, 30_000);
+    let ids = seed(&w, row(1), &chunks);
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    let Some(end) = within(120, pull.done()).await else {
+        panic!("never ended: B {:?} A {:?}", tally(&w.b), tally(&w.a));
+    };
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    for (id, ch) in ids.iter().zip(&chunks) {
+        assert_eq!(&*w.b.store.get_blob(id).await.unwrap().unwrap(), &**ch);
+    }
+    let sheds = w.b.count(IN_SHED);
+    println!("slow receiver: {:?}", tally(&w.b));
+    assert!(
+        sheds <= 4 * 100,
+        "sheds are bounded by the pieces of the file: {sheds}"
+    );
+}

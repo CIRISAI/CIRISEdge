@@ -100,6 +100,14 @@ struct World {
     store_asks: Vec<&'static str>,
     piece_len: usize,
     auto_links: bool,
+    /// Piece offsets the network sheds once (any tag).
+    shed_offsets: BTreeSet<u32>,
+    /// Shed every n-th piece the network carries.
+    shed_every: Option<usize>,
+    /// Pieces the network has carried or shed.
+    carried: usize,
+    /// Tell the book of each shed piece, as the wire's side table does.
+    shed_notes: bool,
 }
 
 impl World {
@@ -147,6 +155,10 @@ impl World {
             store_asks: Vec::new(),
             piece_len: 300,
             auto_links: true,
+            shed_offsets: BTreeSet::new(),
+            shed_every: None,
+            carried: 0,
+            shed_notes: false,
         }
     }
 
@@ -327,6 +339,22 @@ impl World {
                     total,
                     bytes,
                 }) => {
+                    self.carried += 1;
+                    let shed = self.shed_offsets.remove(&offset)
+                        || self
+                            .shed_every
+                            .is_some_and(|n| self.carried.is_multiple_of(n));
+                    if shed {
+                        if self.shed_notes {
+                            let end = offset as usize + bytes.len() >= total as usize;
+                            self.feed(PullIn::Shed {
+                                from,
+                                tag,
+                                reached_end: end,
+                            });
+                        }
+                        continue;
+                    }
                     self.now += 1;
                     self.feed(PullIn::Piece {
                         from,
@@ -643,6 +671,125 @@ fn a_silent_want_moves_to_another_holder_at_the_first_silence() {
         0,
         "the quiet holder's tags are cancelled"
     );
+}
+
+/// The offsets each want for blob `id` asked from, in order.
+fn want_offsets(w: &World, id: &BlobId) -> Vec<u32> {
+    w.asks
+        .iter()
+        .filter(|(_, b, _)| b == id)
+        .map(|(_, _, o)| *o)
+        .collect()
+}
+
+/// Would catch a hole that restarts the holder's stream while it is still
+/// flowing, and a piece past a hole that is thrown away: one piece is shed
+/// mid-stream; the pieces after it are kept, the hole is asked for once, after
+/// the stream's last piece, and the hole's piece completes the chunk.
+#[test]
+fn a_piece_past_a_hole_is_kept_and_the_hole_is_asked_once_the_stream_ends() {
+    let mut w = World::new(1, 3_000, &[(1, Behavior::Honest, 0)]);
+    w.shed_offsets.insert(600);
+    w.start();
+    w.run();
+    assert!(w.complete());
+    w.assert_adopted_exactly_once();
+    assert_eq!(
+        want_offsets(&w, &w.id(0)),
+        vec![0, 600],
+        "one re-want, from the hole"
+    );
+    assert_eq!(w.count(PULL_HOLE_REWANT), 1);
+    // The hole's piece completes the chunk (the rest was kept); the re-sent
+    // remainder (seven pieces) arrives for a finished want and is dropped as
+    // stale, never taken again.
+    assert_eq!(w.book.live_tags(), 0);
+    assert_eq!(w.count(PULL_STALE), 7);
+}
+
+/// Would catch a stream whose last piece was shed waiting for silence: the
+/// wire's note that the shed piece was the last asks for the hole at once.
+#[test]
+fn a_shed_last_piece_asks_for_the_hole_at_once() {
+    let mut w = World::new(1, 3_000, &[(1, Behavior::Honest, 0)]);
+    w.shed_notes = true;
+    w.shed_offsets.insert(2_700);
+    w.start();
+    w.run();
+    assert!(w.complete(), "no silence was waited for");
+    assert_eq!(want_offsets(&w, &w.id(0)), vec![0, 2_700]);
+    assert_eq!(w.count(PULL_REWANT_SILENCE), 0);
+}
+
+/// Would catch a livelock under shed (a receiver whose inbox drops pieces on
+/// every round): with every third piece shed on every stream, the bytes kept
+/// never shrink (each re-want asks from the same offset or a later one, and
+/// pieces past a hole are kept), and the chunks complete, each adopted once.
+#[test]
+fn under_steady_shed_every_re_want_round_keeps_more_and_the_pull_completes() {
+    let mut w = World::new(3, 30_000, &[(1, Behavior::Honest, 0)]);
+    w.shed_notes = true;
+    w.shed_every = Some(3);
+    w.start();
+    w.run();
+    for _ in 0..20 {
+        if w.complete() {
+            break;
+        }
+        w.advance(10_000);
+    }
+    assert!(w.complete());
+    w.assert_adopted_exactly_once();
+    assert!(
+        w.count(PULL_RESENT_DROPPED) > 0,
+        "the re-sent pieces already kept are dropped and counted"
+    );
+    for seq in 0..3 {
+        let offs = want_offsets(&w, &w.id(seq));
+        assert!(offs.len() > 1, "chunk {seq} lost pieces");
+        assert!(
+            offs.windows(2).all(|p| p[0] <= p[1]),
+            "chunk {seq}: no round asks from earlier on: {offs:?}"
+        );
+        assert!(
+            offs.len() < 10_000 / 300,
+            "chunk {seq}: far fewer rounds than pieces: {offs:?}"
+        );
+    }
+}
+
+/// Would catch a puller that wants more than the receiver can queue: with a
+/// window of ten pieces and chunks of three pieces, at most three wants are
+/// out at once; the window is counted when it holds a want back, and the
+/// pull completes.
+#[test]
+fn the_window_holds_wants_to_the_pieces_the_receiver_can_queue() {
+    let cfg = PullConfig {
+        pieces_in_flight: 10,
+        ..PullConfig::default()
+    };
+    let mut w = World::with(cfg, 8, 900, &[(1, Behavior::Silent, 0)]);
+    w.start();
+    w.run();
+    assert_eq!(
+        w.book.live_tags(),
+        3,
+        "3 × 3 pieces fit 10; a fourth does not"
+    );
+    assert!(w.count(PULL_WINDOW_FULL) >= 1);
+    w.release(&peer(1));
+    w.run();
+    assert!(w.complete());
+    w.assert_adopted_exactly_once();
+    // One want is always allowed, however large its chunk.
+    let tiny = PullConfig {
+        pieces_in_flight: 1,
+        ..PullConfig::default()
+    };
+    let mut w = World::with(tiny, 2, 900, &[(1, Behavior::Honest, 0)]);
+    w.start();
+    w.run();
+    assert!(w.complete());
 }
 
 /// The other half: a holder that answers nothing for the whole silence limit is
