@@ -75,7 +75,9 @@ files between more than two holders (CIRISPersist#1283, #1292).
   or `key:record` are the rooms this device minted in read; otherwise no room is read
   (`rooms_voice_pass_skipped`). A backstop sweep reads every such room every 10 minutes. Both
   are bounded per pass (16 rooms, 256 grants, 4 feed pages). Counted (`rooms_voice_*`) and
-  idempotent: a re-run grants nothing new. Epochs past the window are counted
+  idempotent: a re-run grants nothing new. An epoch is named `(minter, epoch)` as the store's
+  grant rows name it; the minter is whatever the host minted under (a room's writer mints under
+  its voice), never assumed to be the node key. Epochs past the window are counted
   (`rooms_voice_epoch_past_window`, `rooms_voice_epoch_expired`), never skipped silently. New
   store-port reads: `room_voices` (persist `ask::seats::concluded_room`) and
   `epoch_grants_to`.
