@@ -430,7 +430,7 @@ async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() 
                 &GrantTo {
                     voice: &to.pen.iss,
                     key: &to.pen.iss,
-                    roster: Some(&to_head.0),
+                    roster: std::slice::from_ref(&to_head),
                 },
                 &group,
                 &name,
@@ -559,13 +559,13 @@ async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() 
         // writer's room key, admitted at every store.
         let vhead = if by.pen.iss == va { head_a } else { head_bob };
         for g in grants {
-            let roster = g.roster.map(|r| r.0);
+            let roster: Vec<EngineRow> = g.roster.map(|r| EngineRow(r.0)).into_iter().collect();
             let st = host_grant(
                 by,
                 &GrantTo {
                     voice: &g.voice,
                     key: &g.recipient,
-                    roster: roster.as_ref(),
+                    roster: &roster,
                 },
                 &group,
                 &g.name,

@@ -104,13 +104,13 @@ a reach.
   admission's, the voice pass's) is written by the host in the new shape:
 
   ```rust
-  let roster = g.roster.map(|r| r.0);
+  let heads: Vec<RowId> = g.roster.map(|r| RowId(r.0)).into_iter().collect();
   let draft = ciris_persist::ask::produce::key_grant(
       &room_key_pen,                 // kid: this device's room key; iss: its voice
       &GrantTo {
           voice: &g.voice,           // the row's `sub`: the recipient's voice
           key: &g.recipient,         // `recipient_key`: the key the wrap is made to
-          roster: roster.as_ref(),   // cited: the voice-roster head that seats the key
+          roster: &heads,            // cited: the voice-roster head(s) that seat the key
                                      // (a one-key voice: the key's own record)
       },
       &GrantAxis::Epoch { community: &room.0, minter: &g.name.minter, epoch: g.name.epoch },
