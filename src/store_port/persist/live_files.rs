@@ -164,8 +164,8 @@ async fn store_port_live_files_a_sealed_chunked_file_plans_its_plaintext_size() 
     assert_eq!(head.stored_len, plan.size);
     let list = r.live.store.plan_chunks(&row, 0, 64).await.unwrap();
     assert_eq!(list.len(), plan.chunks.len());
-    let plain: u64 = list.iter().map(|c| u64::from(c.plain_len)).sum();
-    assert_eq!(plain, bytes.len() as u64);
+    let plaintext: u64 = list.iter().map(|c| u64::from(c.plain_len)).sum();
+    assert_eq!(plaintext, bytes.len() as u64);
     for (c, stored) in list.iter().zip(&plan.chunks) {
         assert_eq!(c.stored_len as usize, stored.len());
         assert!(c.plain_len < c.stored_len, "{c:?}");
