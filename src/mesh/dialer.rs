@@ -25,7 +25,20 @@
 //!    the survivor dies and the loser carries on. The link attributed last
 //!    waits for its verdict until one link to the peer is left
 //!    ([`DialAction::Release`]); the other keeps whatever it runs. A fold
-//!    never leaves the pair with no link.
+//!    never leaves the pair with no link. At most one link waits per peer
+//!    beside its survivor: a second is ranked against the first by the same
+//!    rule and the lower one closed ([`HELD_REPLACED`]), so a fold holds at
+//!    most two links to a peer. **A restarted peer.** A survivor whose far end
+//!    is gone (a power cut: no close reached this end) would keep every new
+//!    dial of the restarted peer out until the transport's stale close. The
+//!    node proves from frame order alone, with nothing new on the wire, that
+//!    the far end no longer holds a link ([`DialEvent::FarEndLeft`]): its
+//!    replication session ran there, and later it dialled this node again
+//!    with both links its own dials (such an end holds and never closes, so
+//!    this end decides), or its session started on a link keyed here after
+//!    that (its own rule 1 would have refused that session had it still held
+//!    the old link). That link is closed ([`STALE_LINK`]) and the new one is
+//!    kept, or released if it was held.
 //! 2. **No self-dials, no double dials.** A destination with a link or a dial
 //!    in flight is not dialled. At most `max_dials_in_flight` run at once.
 //!    Preferred destinations go first, then wanted ones, then announced ones,
@@ -111,6 +124,12 @@ pub const DUPLICATE_LINK: &str = "mesh_dial_duplicate_link";
 /// Two links to one peer, and the survivor is one this node dialled: the far
 /// end may not have finished it yet, so nothing is closed here (rule 1).
 pub const DUPLICATE_HELD: &str = "mesh_dial_duplicate_held";
+/// A link the far end no longer holds (it restarted, or lost the link without
+/// a close reaching this end), closed in favour of its newer link (rule 1).
+pub const STALE_LINK: &str = "mesh_dial_stale_link";
+/// A held link closed because a newer one to the same peer is held: at most
+/// one link per peer waits beside its survivor (rule 1).
+pub const HELD_REPLACED: &str = "mesh_dial_held_replaced";
 /// A link closed to make room for a wanted one.
 pub const EVICTED: &str = "mesh_dial_evicted";
 /// An unwanted link closed because the node is full.
@@ -274,6 +293,17 @@ pub enum DialEvent {
     /// A link closed.
     LinkClosed {
         /// The link.
+        link: LinkHandle,
+        /// Now.
+        now_ms: u64,
+    },
+    /// The far end no longer holds `link` (rule 1, a restarted peer): its
+    /// replication session ran on `link`, and then it dialled this node again
+    /// or its session started on a link keyed here after that. The node
+    /// proves it from frame order, with no field on the wire. `link` is
+    /// closed ([`STALE_LINK`]), so a held link to the same peer is released.
+    FarEndLeft {
+        /// The link the far end left.
         link: LinkHandle,
         /// Now.
         now_ms: u64,
@@ -617,6 +647,18 @@ impl Dialer {
             DialEvent::LinkClosedClean { link, now_ms } => {
                 self.now = now_ms;
                 self.closed(link, true, &mut out);
+            }
+            DialEvent::FarEndLeft { link, now_ms } => {
+                self.now = now_ms;
+                // Its close comes back as this node's own (clean): the table
+                // has already forgotten it, so no backoff starts.
+                if self.links.contains_key(&link) {
+                    self.remove_link(link);
+                    out.push(DialAction::CloseLink {
+                        link,
+                        token: STALE_LINK,
+                    });
+                }
             }
             DialEvent::OwnRouteChanged { now_ms } => {
                 self.now = now_ms;
@@ -983,26 +1025,53 @@ impl Dialer {
     /// Rule 1, held: when the survivor among `existing` and `new` is a link
     /// this node dialled, the far end may not have finished it, so nothing is
     /// closed (none of `existing` is returned for the fold) and `link` waits.
+    /// At most one link waits per peer: of a held link and the new one, the
+    /// one rule 1 ranks lower is closed ([`HELD_REPLACED`]), so a fold never
+    /// holds more than two links to a peer. `None` when that is the new link.
     fn hold_unfinished(
         &mut self,
         link: LinkHandle,
         new: &Link,
         existing: Vec<LinkHandle>,
         out: &mut Vec<DialAction>,
-    ) -> Vec<LinkHandle> {
+    ) -> Option<Vec<LinkHandle>> {
         if existing.is_empty() {
-            return existing;
+            return Some(existing);
         }
         let (kept, dialled_here) = self.survivor(link, new, &existing);
         if !dialled_here {
-            return existing;
+            return Some(existing);
+        }
+        let waiting: Vec<LinkHandle> = self
+            .held_dups
+            .iter()
+            .filter(|(_, d)| **d == new.dest)
+            .map(|(h, _)| *h)
+            .collect();
+        for h in waiting {
+            let Some(old) = self.links.get(&h) else {
+                continue;
+            };
+            if self.new_link_wins(old, new) {
+                self.remove_link(h);
+                out.push(DialAction::CloseLink {
+                    link: h,
+                    token: HELD_REPLACED,
+                });
+            } else {
+                out.push(DialAction::CloseLink {
+                    link,
+                    token: HELD_REPLACED,
+                });
+                return None;
+            }
         }
         self.held_dups.insert(link, new.dest);
         out.push(DialAction::Count {
             token: DUPLICATE_HELD,
         });
         out.push(DialAction::HoldDuplicate { link, kept });
-        Vec::new()
+        Some(Vec::new())
     }
 
     /// Rule 1's survivor among `existing` and `new` (handle `link`, not yet in
@@ -1063,7 +1132,9 @@ impl Dialer {
             .filter(|(_, l)| l.dest == dest)
             .map(|(h, _)| *h)
             .collect();
-        let existing = self.hold_unfinished(link, &new, existing, out);
+        let Some(existing) = self.hold_unfinished(link, &new, existing, out) else {
+            return;
+        };
         for h in existing {
             let Some(old) = self.links.get(&h) else {
                 continue;

@@ -1684,6 +1684,10 @@ mod wire_witness_fold;
 mod wire_witness_onion;
 #[path = "wire_witness_pacer_pairing.rs"]
 mod wire_witness_pacer_pairing;
+#[path = "wire_witness_restart.rs"]
+mod wire_witness_restart;
+#[path = "wire_witness_shutdown.rs"]
+mod wire_witness_shutdown;
 
 /// One envelope handed to the host: its id, its recipient and its bytes.
 type Delivered = ([u8; 16], [u8; RECIPIENT_LEN], Vec<u8>);
