@@ -29,7 +29,11 @@
 //!
 //! For each live key K of a seated voice V, and each key this device MINTED
 //! for the room and still holds: K is granted the key when V holds it through
-//! another key and K does not hold it yet. A key past the room's archive
+//! another key, or it is this device's CURRENT key (a key the minter's wrap
+//! set gains is granted the current epoch, CC 4.4.3.16), and K does not hold
+//! it yet. An epoch is named `(minter, epoch)` as the store's grant rows name
+//! it. A grant to a voice's first key is a grant to the voice's name (a voice
+//! is named by its first key), and is read as such. A key past the room's archive
 //! window (older than the window, and not this device's newest) is NOT
 //! granted and is counted (`rooms_voice_epoch_past_window`); an epoch already
 //! deleted after the window is counted as gone (`rooms_voice_epoch_expired`).
@@ -546,6 +550,17 @@ impl RoomsWire {
         }
     }
 
+    /// This device's CURRENT epoch under each minter: a key the minter's
+    /// wrap set gains is granted it, whatever the voice's other keys hold
+    /// (CC 4.4.3.16).
+    fn current_epochs(&self, room: &RoomId, minters: &BTreeSet<String>) -> BTreeSet<Ep> {
+        minters
+            .iter()
+            .filter_map(|m| self.rooms.current_key(room, m))
+            .map(|(n, _)| (n.minter, n.epoch))
+            .collect()
+    }
+
     /// This node's own voice and room key in `room`, and the room's seated
     /// voices; `None` (counted, and read again later where it is a wait)
     /// when either cannot be read.
@@ -596,6 +611,7 @@ impl RoomsWire {
             return;
         };
         let who = (own_voice.as_str(), &minters);
+        let current = self.current_epochs(room, &minters);
         let cutoff = self
             .w()
             .archive
@@ -631,6 +647,10 @@ impl RoomsWire {
                         .await
                 };
                 let by_key = self.held_cached(&mut read, store, room, &k.key, who).await;
+                let by_voice = by_voice.map(|mut held| {
+                    held.extend(current.iter().cloned());
+                    held
+                });
                 let (Some(by_voice), Some(by_key)) = (by_voice, by_key) else {
                     self.w().bump(ROOMS_VOICE_GRANTS_WAIT);
                     retry = true;
@@ -1199,5 +1219,30 @@ mod tests {
         assert_eq!(c.get(ROOMS_VOICE_KEY_GRANTED), Some(&1));
         assert_eq!(c.get(ROOMS_VOICE_GRANT_UNWRITTEN), None);
         assert!(c.get(ROOMS_VOICE_KEY_SETTLED).copied().unwrap_or(0) >= 1);
+    }
+
+    #[tokio::test]
+    async fn voice_grant_a_new_key_gets_the_minters_current_epoch_even_if_its_voice_lacks_it() {
+        // V's first key holds epoch 1 only (say it had no wrap key when 2
+        // was minted). Its new key gets 1 (the voice holds it) and 2 (the
+        // minter's current epoch, CC 4.4.3.16); the first key gets 2 too.
+        let (own, k1, k2) = (key(1), key(21), key(22));
+        let w = minter(&[10, 20], &own).await;
+        let store = MemStore::new(IdRule::Sha256);
+        standing(&store, "voice-o", &own);
+        store.set_room_voices(
+            GID,
+            RoomVoices::Seated(vec![VoiceKeys {
+                voice: "voice-v".into(),
+                keys: vec![k1.voice_key(), k2.voice_key()],
+            }]),
+        );
+        store.hold_epoch_grant(&k1.r, grant(1, "voice-o"));
+        let out = w.voice_pass(&store, 100, true).await;
+        let mut got = epochs(&out);
+        got.sort();
+        let mut want = vec![(k1.r.clone(), vec![2]), (k2.r.clone(), vec![1, 2])];
+        want.sort();
+        assert_eq!(got, want);
     }
 }
