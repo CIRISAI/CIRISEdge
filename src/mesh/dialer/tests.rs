@@ -176,6 +176,95 @@ fn a_fold_onto_a_link_the_far_end_has_not_finished_never_leaves_the_pair_without
     assert_eq!(closes(&out), vec![(LinkHandle(21), DUPLICATE_LINK)]);
 }
 
+fn released(a: &[DialAction]) -> Vec<LinkHandle> {
+    a.iter()
+        .filter_map(|x| match x {
+            DialAction::Release { link } => Some(*link),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Would catch a fold that holds a third link to a peer (issue 1076, item 3):
+/// node 1 dialled X, the survivor; node 2 dials again and again while X is
+/// up (a restarted peer whose old link this end cannot yet prove dead). Each
+/// new dial is held beside X, but only one waits: of a held link and a new
+/// one, the one rule 1 ranks lower (same dialler: the higher link id) is
+/// closed, so the table never holds more than two links to node 2. When X
+/// goes, the one held link is released.
+#[test]
+fn a_fold_never_holds_more_than_two_links_to_a_peer() {
+    let mut a = Dialer::new(d(1), cfg());
+    a.on(attr(2, 10, true, 5));
+    // The far end's dials, by link id: 11 ranks highest, then 13, 12, 14.
+    let dials = [
+        (11u64, [0x30u8; 16]),
+        (12, [0x50; 16]),
+        (13, [0x40; 16]),
+        (14, [0x60; 16]),
+    ];
+    let mut replaced = Vec::new();
+    for (h, id) in dials {
+        let out = a.on(attr_id(2, h, id, false, 6));
+        replaced.extend(closes(&out));
+        assert!(a.links().len() <= 2, "after {h}: {:?}", a.links());
+        assert!(released(&out).is_empty(), "X is still up");
+    }
+    // 12, 13 and 14 each lost to the held 11 on its link id.
+    assert_eq!(
+        replaced,
+        vec![
+            (LinkHandle(12), HELD_REPLACED),
+            (LinkHandle(13), HELD_REPLACED),
+            (LinkHandle(14), HELD_REPLACED),
+        ]
+    );
+    assert_eq!(
+        a.links(),
+        vec![(LinkHandle(10), d(2)), (LinkHandle(11), d(2))]
+    );
+    // A newer dial that ranks higher replaces the held one.
+    let out = a.on(attr_id(2, 15, [0x10; 16], false, 7));
+    assert_eq!(closes(&out), vec![(LinkHandle(11), HELD_REPLACED)]);
+    assert_eq!(held(&out), vec![(LinkHandle(15), LinkHandle(10))]);
+    assert_eq!(a.links().len(), 2);
+    // X goes: the one held link is the peer's only link, and is kept.
+    let out = a.on(closed(10, 8));
+    assert_eq!(released(&out), vec![LinkHandle(15)]);
+    assert_eq!(a.links(), vec![(LinkHandle(15), d(2))]);
+}
+
+/// Would catch a survivor whose far end is gone (a restarted peer) keeping
+/// the peer's new link out: told the far end left X, the dialler closes X
+/// ([`STALE_LINK`]) and releases the link it held, at once and with no timer.
+/// A link it does not hold is ignored.
+#[test]
+fn a_link_the_far_end_left_is_closed_and_the_held_link_released() {
+    let mut a = Dialer::new(d(1), cfg());
+    a.on(attr(2, 10, true, 5));
+    let out = a.on(attr(2, 11, false, 6));
+    assert_eq!(held(&out), vec![(LinkHandle(11), LinkHandle(10))]);
+    let out = a.on(DialEvent::FarEndLeft {
+        link: LinkHandle(10),
+        now_ms: 6,
+    });
+    assert_eq!(closes(&out), vec![(LinkHandle(10), STALE_LINK)]);
+    assert_eq!(released(&out), vec![LinkHandle(11)]);
+    assert_eq!(a.links(), vec![(LinkHandle(11), d(2))]);
+    // The close comes back as this node's own: nothing to redial, no backoff.
+    let out = a.on(DialEvent::LinkClosedClean {
+        link: LinkHandle(10),
+        now_ms: 7,
+    });
+    assert!(dials(&out).is_empty() && closes(&out).is_empty());
+    let out = a.on(DialEvent::FarEndLeft {
+        link: LinkHandle(99),
+        now_ms: 8,
+    });
+    assert!(closes(&out).is_empty());
+    assert_eq!(a.links(), vec![(LinkHandle(11), d(2))]);
+}
+
 /// Catches a dialler that dials itself, a peer it holds a link to, or a peer
 /// it is already dialling.
 #[test]
