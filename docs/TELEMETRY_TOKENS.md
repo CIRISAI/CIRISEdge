@@ -116,6 +116,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_input_shed_released` | `src/call/api.rs` |
 | `call_key_not_held` | `src/call/api.rs` |
 | `call_leg_stats_overflow` | `src/call/api.rs` |
+| `call_link_closed` | `src/call/api.rs` |
 | `call_link_event_refused` | `src/mesh/wire/call.rs` |
 | `call_link_not_on_roster` | `src/mesh/wire/call.rs` |
 | `call_link_shaped` | `src/mesh/wire/call.rs` |
@@ -406,6 +407,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_media_not_ready` | `src/mesh/media.rs` |
 | `mesh_media_open_failed` | `src/mesh/media.rs` |
 | `mesh_media_open_held` | `src/mesh/node.rs` |
+| `mesh_media_open_held_roster` | `src/mesh/node.rs` |
 | `mesh_media_open_provisional` | `src/mesh/node.rs` |
 | `mesh_media_peer_unsupported` | `src/mesh/node.rs` |
 | `mesh_media_queue_full` | `src/mesh/media.rs` |
@@ -829,4 +831,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-820 tokens.
+822 tokens.

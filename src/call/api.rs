@@ -293,6 +293,7 @@ pub fn is_refusal(token: &str) -> bool {
         || matches!(
             token,
             "call_link_too_small"
+                | "call_link_closed"
                 | "call_link_unknown_member"
                 | "call_links_full"
                 | "call_link_unknown"
@@ -985,8 +986,9 @@ impl CallDriver {
                 path,
                 opened_ms,
             }) => {
-                if require_base_mtu(&*out).is_err() {
-                    self.shared.bump("call_link_too_small");
+                if let Err(e) = require_base_mtu(&*out) {
+                    // A closed link by its own name, never as too small.
+                    self.shared.bump(e.token());
                     return;
                 }
                 self.out_links

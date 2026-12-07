@@ -56,6 +56,19 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   hold it needs the audience read per peer (#1076, #1073). No wire change: a 47.0.3 node and
   a 47.0.1 or 47.0.2 node are peers.
 
+- **A call joiner whose roster lags no longer bars the peer that dials it for ten minutes**
+  (CIRISEdge#1078). A media open from a peer the running call's roster did not name yet was
+  refused at once; the dialler counted the early close as a failed dial, two of them marked the
+  peer as unable to do media for ten minutes, and the call fell back to the identity link,
+  which the peer's call wire refuses (`call_frame_unknown_link`). The responder now holds such
+  an open, as it holds a standing wait (`mesh_media_open_held_roster`), and reads it again the
+  moment the host hands a new roster or attendees. A peer still off the roster when the
+  8 s hold runs out is refused by name (`mesh_media_refused_not_on_roster`); the hold admits no
+  one. The hold outlasts the dialler's 5 s early-close bound, so a refusal after it is never
+  counted as a failed dial, by a 47.0.2 dialler as well. No wire change.
+- **A link that closed before the call took it is counted as `call_link_closed`,** not as
+  `call_link_too_small` (CIRISEdge#1078).
+
 ## 47.0.2
 
 47.0.2 is 47.0.1 with one replication fix. Pins are unchanged (persist `v62.1.0`, CIRISVerify

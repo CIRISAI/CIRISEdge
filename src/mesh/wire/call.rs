@@ -470,8 +470,8 @@ impl MediaOut for MediaAdapter {
         })
     }
 
-    fn mtu(&self) -> usize {
-        self.0.max_plaintext().unwrap_or(0)
+    fn mtu(&self) -> Option<usize> {
+        self.0.max_plaintext()
     }
 }
 
@@ -710,6 +710,9 @@ struct Shared {
     /// `true` while the node is suspended: the gauge feed has no timer then.
     quiet: Mutex<tokio::sync::watch::Receiver<bool>>,
     refusals: RefusalFeed,
+    /// Moves each time [`CallWire::roster_state`] can answer otherwise: a
+    /// call starts or ends, its roster changes, or its attendees do.
+    roster_moved: tokio::sync::watch::Sender<u64>,
 }
 
 impl Shared {
@@ -731,6 +734,11 @@ impl Shared {
         if self.events_tx.try_send(e).is_err() {
             self.bump(token::EVENT_SHED);
         }
+    }
+
+    /// Wake every reader of the roster watch.
+    fn roster_moved(&self) {
+        self.roster_moved.send_modify(|n| *n = n.wrapping_add(1));
     }
 }
 
@@ -760,6 +768,7 @@ impl CallWire {
                 gauges: Mutex::new(None),
                 quiet: Mutex::new(crate::mesh::pressure::never_quiet()),
                 refusals: RefusalFeed::new(),
+                roster_moved: tokio::sync::watch::channel(0).0,
             }),
         }
     }
@@ -811,6 +820,14 @@ impl CallWire {
             Some(a) if a.roster.index_of(peer).is_some() => RosterState::OnRoster,
             Some(_) => RosterState::NotOnRoster,
         }
+    }
+
+    /// Changes each time [`CallWire::roster_state`] can answer otherwise (a
+    /// call starts or ends, the host hands a new roster or new attendees): a
+    /// media open held for the roster is read again then, never on a poll.
+    #[must_use]
+    pub fn roster_watch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.shared.roster_moved.subscribe()
     }
 
     /// The node's one pacer, once it exists.
@@ -1017,6 +1034,7 @@ impl CallWire {
                 left: None,
             });
         }
+        self.shared.roster_moved();
         // The media links are wanted once the roster is on the call: the
         // caller's standing is read off it.
         self.sync_media(&attendees_now, Some(&room_now));
@@ -1051,6 +1069,9 @@ impl CallWire {
 
     fn end_with(&self, backgrounded: bool) -> Result<Option<JoinHandle<()>>, CallWireError> {
         let active = lock(&self.shared.state).active.take();
+        if active.is_some() {
+            self.shared.roster_moved();
+        }
         let had_pending = lock(&self.shared.state).pending.take().is_some();
         if had_pending && backgrounded {
             self.shared.bump(token::START_DROPPED_SUSPENDED);
@@ -1476,6 +1497,7 @@ impl CallWire {
             *lock(&a.asker_roster) = roster.clone();
             a.call.clone()
         };
+        self.shared.roster_moved();
         let r = call.roster_changed(roster).map_err(CallWireError::Call);
         // A link held since before its peer was on the roster is taken in now:
         // every held link not yet in the call is tried against the new roster.
@@ -1496,9 +1518,12 @@ impl CallWire {
             .as_ref()
             .map(|a| a.room.clone());
         self.sync_media(&attendees, room.as_ref());
-        self.need_call()?
+        let r = self
+            .need_call()?
             .set_attendees(attendees)
-            .map_err(CallWireError::Call)
+            .map_err(CallWireError::Call);
+        self.shared.roster_moved();
+        r
     }
 
     /// Start or stop offering to relay.
