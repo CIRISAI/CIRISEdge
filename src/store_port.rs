@@ -338,14 +338,46 @@ pub struct VoiceKey {
     /// room record for this room: what a wrap to the key is made to. `None`
     /// where the key holds no such record here (an identity room's device).
     pub kem_xwing: Option<Box<[u8; 1216]>>,
+    /// The head of the voice's key roster that seats the key: what a grant
+    /// to the key cites (CC rc23 3.3.2).
+    pub roster: RosterHead,
 }
 
 impl fmt::Debug for VoiceKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VoiceKey")
             .field("kem", &self.kem_xwing.is_some())
+            .field("roster", &self.roster)
             .finish_non_exhaustive()
     }
+}
+
+/// The head of a voice's key roster that seats a key, as a grant cites it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RosterHead {
+    /// The key IS the voice and the voice has no roster row: nothing is cited.
+    NoRoster,
+    /// The roster's head row held here.
+    Head(RowId),
+    /// No single head is held here (a fork, or the roster not all held): a
+    /// grant to the key cannot be made yet.
+    NotHeld,
+}
+
+/// How the store reads a held epoch grant (persist `ask::key_grants`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantRead {
+    /// It concludes: its voice is seated and its `recipient_key` is a live
+    /// key of that voice in the row's past. The key is reached.
+    Concludes,
+    /// A void (`key_grant_recipient_not_seat`, `key_grant_key_not_of_voice`):
+    /// it concludes nothing.
+    Void(&'static str),
+    /// The reading waits on rows not held yet. Neither reached nor void.
+    Waits,
+    /// A grant of the earlier shape (no `recipient_key`): not read as a
+    /// reach. Its `sub` is the key it was wrapped to.
+    EarlierShape,
 }
 
 /// A seated voice of a room and its live keys.
@@ -368,8 +400,9 @@ pub enum RoomVoices {
     Waiting(Vec<WaitKind>),
 }
 
-/// One held epoch key grant (`key_grant:epoch:v1`) addressed to a key, as
-/// the store reads it: which room, whose key, which epoch, who wrote it.
+/// One held epoch key grant (`key_grant:epoch:v1`) about a voice or a key,
+/// as the store reads it: which room, whose key, which epoch, who wrote it,
+/// which key it is wrapped to, and whether it concludes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpochGrantHeld {
     /// The room (`community`), as text.
@@ -380,6 +413,11 @@ pub struct EpochGrantHeld {
     pub epoch: u64,
     /// The grant row's `author` (the sealer's voice), where stated.
     pub author: Option<String>,
+    /// The row's `recipient_key` (the key the wrap is made to); `None` on a
+    /// grant of the earlier shape.
+    pub recipient_key: Option<String>,
+    /// How the store reads the row.
+    pub reading: GrantRead,
 }
 
 /// The 32-byte key thumbprint inside an identity reference
@@ -1354,17 +1392,26 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
-    /// **The held epoch key grants addressed to a key** (`key_grant:epoch:v1`
-    /// rows whose `sub` is `key`, an identity reference), each read for its
-    /// room, minter, epoch and author.
+    /// **The held epoch key grants about `sub` in `room`** (`key_grant:epoch:v1`
+    /// rows whose `sub` is `sub` and whose `community` is `room`). A grant of
+    /// rc23's shape has the recipient VOICE as `sub` and the key in
+    /// `recipient_key`, and is read by the store (`Concludes`, a void, or a
+    /// wait); one of the earlier shape has the key as `sub` and is
+    /// `EarlierShape`. A voice is named by its first key, so the grants about
+    /// a voice also hold the earlier-shape grants to its first key.
     ///
-    /// Waits on: nothing at the real adapter's pin (persist
-    /// `FederationDirectory::edition2_statements_about`); the default answers
-    /// `Unavailable` (a wait).
-    async fn epoch_grants_to(&self, key: &str) -> Result<Vec<EpochGrantHeld>, PortError> {
-        let _ = key;
+    /// Waits on: persist `edition2_statements_about` and
+    /// `ask::key_grants::grant_reading` at the pin; a read of grants by
+    /// `recipient_key` is asked of persist. The default answers `Unavailable`
+    /// (a wait).
+    async fn epoch_grants_about(
+        &self,
+        sub: &str,
+        room: &str,
+    ) -> Result<Vec<EpochGrantHeld>, PortError> {
+        let _ = (sub, room);
         Err(PortError::Unavailable(
-            "epoch_grants_to not provided".to_owned(),
+            "epoch_grants_about not provided".to_owned(),
         ))
     }
 

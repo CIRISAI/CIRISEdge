@@ -65,35 +65,59 @@ files between more than two holders (CIRISPersist#1283, #1292).
 
 ## Unreleased (CIRISEdge#1085)
 
+## Unreleased (CIRISEdge#1085, on the persist v62.3 candidate)
+
+Pinned to the CIRISPersist candidate rev `e7772b22` (v62.3 voice grants, CIRISPersist#1323) and
+the Constitution's v1.0-rc23 (CIRISConstitution#262). **Every key grant is addressed to a VOICE
+and wrapped to one key of it.** A grant of the earlier shape (no `recipient_key`) is not read as
+a reach.
+
 ### Added
 - **A person's new device in a private room is granted the room's history** (CIRISEdge#1085,
   CC 4.4.3.16). When a seated voice gains a room key (its add concluded), each device that
   minted epochs in the room grants the new key every epoch it minted that the voice's other
-  keys hold, within the room's archive window. Only the minter grants its own epochs.
-  `RoomsWire::voice_pass` runs on the rooms tick. After a store change it reads the feed from
-  its own saved cursor as a cheap gate: only when a new item's family is `identity:occurrence`
-  or `key:record` are the rooms this device minted in read; otherwise no room is read
-  (`rooms_voice_pass_skipped`). A backstop sweep reads every such room every 10 minutes. Both
-  are bounded per pass (16 rooms, 256 grants, 4 feed pages). Counted (`rooms_voice_*`) and
-  idempotent: a re-run grants nothing new. An epoch is named `(minter, epoch)` as the store's
-  grant rows name it; the minter is whatever the host minted under (a room's writer mints under
-  its voice), never assumed to be the node key. Epochs past the window are counted
-  (`rooms_voice_epoch_past_window`, `rooms_voice_epoch_expired`), never skipped silently. New
-  store-port reads: `room_voices` (persist `ask::seats::concluded_room`) and
-  `epoch_grants_to`.
-- **Host contract: `RoomsOut::VoiceKeyGrants` is host-signed.** Edge holds no room key and
-  writes no row. For each grant `g` of the event, the host writes one `key_grant:epoch:v1` row
-  in the room, signed under its own room key there (`kid` the room key, `iss` its voice):
+  keys hold, and its current epoch, within the room's archive window. Only the minter grants its
+  own epochs. `RoomsWire::voice_pass` runs on the rooms tick. After a store change it reads the
+  feed from its own saved cursor as a cheap gate: only when a new item's family is
+  `identity:occurrence` or `key:record` are the rooms this device minted in read; otherwise no
+  room is read (`rooms_voice_pass_skipped`). A backstop sweep reads every such room every 10
+  minutes. Both are bounded per pass (16 rooms, 256 grants, 4 feed pages). Counted
+  (`rooms_voice_*`) and idempotent: a re-run grants nothing new.
+- **Reach is read, not assumed (CC rc23 3.3.2, 4.4.3.22).** A mint reached key K exactly when a
+  grant row of that mint that persist reads as concluding (`ask::key_grants::grant_reading`)
+  names K in `recipient_key`. An epoch is named `(minter, epoch)` as the store's grant rows name
+  it (a room's writer mints under its voice). A key that holds an epoch only by an earlier-shape
+  grant is granted it again in the new shape (`rooms_voice_earlier_regranted`); a key whose
+  seating roster head is not held here gets no grant yet (`rooms_voice_roster_not_held`).
+  Epochs past the window are counted (`rooms_voice_epoch_past_window`,
+  `rooms_voice_epoch_expired`), never skipped silently. Installed epoch keys live in the
+  sealed room state and survive a restart without re-reading grant rows.
+- Store-port reads: `room_voices` (persist `ask::seats::concluded_room`, with each key's X-Wing
+  key and the roster head that seats it) and `epoch_grants_about` (grants about a voice or a
+  key, each read by `grant_reading`).
+
+### Changed (host API)
+- **`Recipient` and `GrantOut` carry the voice, the key and the roster head.** `Recipient::RoomKey`
+  and `Recipient::Device` gain `voice` and `roster`; `id` is the key (`recipient_key`).
+  `GrantOut` gains `voice` and `roster`. `grant_current_to` takes the minter (a room's writer
+  mints under its voice) and `now_ms`. Every grant edge produces (a mint's round, an
+  admission's, the voice pass's) is written by the host in the new shape:
 
   ```rust
+  let roster = g.roster.map(|r| r.0);
   let draft = ciris_persist::ask::produce::key_grant(
       &room_key_pen,                 // kid: this device's room key; iss: its voice
-      &g.recipient,                  // the event's `key`
+      &GrantTo {
+          voice: &g.voice,           // the row's `sub`: the recipient's voice
+          key: &g.recipient,         // `recipient_key`: the key the wrap is made to
+          roster: roster.as_ref(),   // cited: the voice-roster head that seats the key
+                                     // (a one-key voice: the key's own record)
+      },
       &GrantAxis::Epoch { community: &room.0, minter: &g.name.minter, epoch: g.name.epoch },
       &GrantAt::PrivateRoom {
           kind: GroupKind::Community, // GroupKind::Family for a family's room
           id: &room.0,
-          head: &roster_head,        // the room's group:roster head
+          head: &roster_head,        // a room roster head the RECIPIENT voice is seated at
           voice: &voice_head,        // the head of this device's voice's key roster
       },
       g.grant.algorithm,             // "xwing_hpke_aes256_gcm_hkdf_sha256"
@@ -103,9 +127,11 @@ files between more than two holders (CIRISPersist#1283, #1292).
   // sign `draft` under the room key, then put the statement
   ```
 
-  A grant whose row is not held after `voice_pending_ms` (60 s) is counted
-  `rooms_voice_grant_unwritten` and made again. An event the host's queue cannot take is
-  counted per grant, `mesh_rooms_voice_grants_dropped`.
+  An installer finds its wraps among the grants about its VOICE whose `recipient_key` is its
+  key (edge installs from bytes the host hands it: `install_room_grant`). A grant whose row is
+  not held after `voice_pending_ms` (60 s) is counted `rooms_voice_grant_unwritten` and made
+  again. An event the host's queue cannot take is counted per grant,
+  `mesh_rooms_voice_grants_dropped`.
 
 ## 47.0.3
 

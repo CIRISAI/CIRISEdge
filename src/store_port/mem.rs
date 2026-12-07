@@ -911,11 +911,12 @@ impl MemStore {
         self.lock().room_voices_reads
     }
 
-    /// Hold an epoch key grant addressed to `key` (what `epoch_grants_to`
-    /// answers). A key with none held answers an empty list.
-    pub fn hold_epoch_grant(&self, key: &str, grant: EpochGrantHeld) {
+    /// Hold an epoch key grant whose `sub` is `sub` (what
+    /// `epoch_grants_about` answers for its room). A `sub` with none held
+    /// answers an empty list.
+    pub fn hold_epoch_grant(&self, sub: &str, grant: EpochGrantHeld) {
         let mut g = self.lock();
-        let v = g.epoch_grants.entry(key.to_owned()).or_default();
+        let v = g.epoch_grants.entry(sub.to_owned()).or_default();
         if !v.contains(&grant) {
             v.push(grant);
         }
@@ -1412,12 +1413,16 @@ impl StorePort for MemStore {
             .ok_or_else(|| PortError::Unavailable("room_voices not programmed".to_owned()))
     }
 
-    async fn epoch_grants_to(&self, key: &str) -> Result<Vec<EpochGrantHeld>, PortError> {
+    async fn epoch_grants_about(
+        &self,
+        sub: &str,
+        room: &str,
+    ) -> Result<Vec<EpochGrantHeld>, PortError> {
         Ok(self
             .lock()
             .epoch_grants
-            .get(key)
-            .cloned()
+            .get(sub)
+            .map(|v| v.iter().filter(|g| g.room == room).cloned().collect())
             .unwrap_or_default())
     }
 
