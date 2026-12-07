@@ -20,11 +20,11 @@ mod blob;
 use super::HelloSet;
 use super::{
     AccordItem, AccordSet, AdoptItem, AdoptOutcome, AnchorOutcome, Audience, BlobId, BlobWriter,
-    BootstrapHints, ChunkEntry, ContactCode, Cursor, DialHints, FeedItem, Holders, MayReceive,
-    MayServe, MayShow, NodeAtAnswer, NodeRoute, NodeStanding, ObjectId, OnionRelayFacts,
-    OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut, PersonWork, PlanStep, PortError,
-    Published, PutOutcome, ReadAnswer, RefusalName, RoomMember, RouteAnswer, RowId, SetKept,
-    Statement, StatementId, StorePort, TransitKey, WaitKind, WriteOutcome,
+    BootstrapHints, ChunkEntry, ContactCode, Cursor, DialHints, EpochGrantHeld, FeedItem, Holders,
+    MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute, NodeStanding, ObjectId,
+    OnionRelayFacts, OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut, PersonWork, PlanStep,
+    PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember, RoomVoices, RouteAnswer,
+    RowId, SetKept, Statement, StatementId, StorePort, TransitKey, WaitKind, WriteOutcome,
 };
 
 /// The identity type of a transit identity (persist's `identity_type::NODE`).
@@ -144,6 +144,8 @@ struct Inner {
     members: HashMap<([u8; 32], [u8; 32]), RoomMember>,
     node_members: HashMap<([u8; 32], [u8; 32]), NodeStanding>,
     key_rooms: HashMap<[u8; 32], Option<[u8; 32]>>,
+    room_voices: HashMap<[u8; 32], RoomVoices>,
+    epoch_grants: HashMap<String, Vec<EpochGrantHeld>>,
     onion_relays: Option<Vec<OnionRelayFacts>>,
     onion_exits: Vec<Vec<u8>>,
     counters: Counters,
@@ -540,6 +542,8 @@ impl MemStore {
                 members: HashMap::new(),
                 node_members: HashMap::new(),
                 key_rooms: HashMap::new(),
+                room_voices: HashMap::new(),
+                epoch_grants: HashMap::new(),
                 onion_relays: None,
                 onion_exits: Vec::new(),
                 counters: Counters::default(),
@@ -893,6 +897,21 @@ impl MemStore {
     /// Program what the store answers to `room_of_key` for `key`.
     pub fn set_room_of_key(&self, key: [u8; 32], room: Option<[u8; 32]>) {
         self.lock().key_rooms.insert(key, room);
+    }
+
+    /// Program what the store answers to `room_voices` for `room`.
+    pub fn set_room_voices(&self, room: [u8; 32], answer: RoomVoices) {
+        self.lock().room_voices.insert(room, answer);
+    }
+
+    /// Hold an epoch key grant addressed to `key` (what `epoch_grants_to`
+    /// answers). A key with none held answers an empty list.
+    pub fn hold_epoch_grant(&self, key: &str, grant: EpochGrantHeld) {
+        let mut g = self.lock();
+        let v = g.epoch_grants.entry(key.to_owned()).or_default();
+        if !v.contains(&grant) {
+            v.push(grant);
+        }
     }
 
     /// Program the onion relay set the store answers. Until set, the verb is a
@@ -1375,6 +1394,23 @@ impl StorePort for MemStore {
             .get(key)
             .copied()
             .ok_or_else(|| PortError::Unavailable("room_of_key not programmed".to_owned()))
+    }
+
+    async fn room_voices(&self, room: &[u8; 32]) -> Result<RoomVoices, PortError> {
+        self.lock()
+            .room_voices
+            .get(room)
+            .cloned()
+            .ok_or_else(|| PortError::Unavailable("room_voices not programmed".to_owned()))
+    }
+
+    async fn epoch_grants_to(&self, key: &str) -> Result<Vec<EpochGrantHeld>, PortError> {
+        Ok(self
+            .lock()
+            .epoch_grants
+            .get(key)
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn onion_relays(&self, _at_ms: i64) -> Result<Vec<OnionRelayFacts>, PortError> {

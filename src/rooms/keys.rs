@@ -89,6 +89,17 @@ pub struct KeyName {
     pub epoch: u64,
 }
 
+/// One key this device minted, as [`Rooms::own_mints`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnMint {
+    /// Its name.
+    pub name: KeyName,
+    /// Its local handle.
+    pub handle: KeyHandle,
+    /// When this device minted it (the host's clock, ms).
+    pub minted_at_ms: u64,
+}
+
 /// A local handle to one held key. Random; never leaves the node.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KeyHandle([u8; 16]);
@@ -1032,6 +1043,47 @@ impl Rooms {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// The loaded rooms in which this device holds a key it minted itself.
+    #[must_use]
+    pub fn rooms_minted(&self) -> Vec<RoomId> {
+        let mut out: Vec<RoomId> = self
+            .lock()
+            .iter()
+            .filter(|(_, r)| r.entries.iter().any(|e| e.minted))
+            .map(|(room, _)| RoomId(room.clone()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// The keys of `room` this device minted itself and still holds, oldest
+    /// epoch first. Only these may it grant to a member's new device: only
+    /// the minter grants its own epochs (CC 4.4.3.16).
+    #[must_use]
+    pub fn own_mints(&self, room: &RoomId) -> Vec<OwnMint> {
+        let mut out: Vec<OwnMint> = self
+            .lock()
+            .get(&room.0)
+            .map(|r| {
+                r.entries
+                    .iter()
+                    .filter(|e| e.minted)
+                    .map(|e| OwnMint {
+                        name: KeyName {
+                            room: room.clone(),
+                            minter: e.minter.clone(),
+                            epoch: e.epoch,
+                        },
+                        handle: KeyHandle(e.handle),
+                        minted_at_ms: e.installed_at_ms,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by_key(|m| m.name.epoch);
+        out
     }
 
     /// After a REMOVAL, this device must mint before it seals again: this closes

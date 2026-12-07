@@ -4,6 +4,18 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 
 ## 47.0.3 (unreleased)
 
+### Added
+- **A person's new device in a private room is granted the room's history** (CIRISEdge#1085,
+  CC 4.4.3.16). When a seated voice gains a room key (its add concluded), each device that
+  minted epochs in the room grants the new key every epoch it minted that the voice's other
+  keys hold, within the room's archive window. Only the minter grants its own epochs. The
+  rooms tick reads after a store change (`RoomsWire::voice_pass`) and hands the grants to the
+  host as `RoomsOut::VoiceKeyGrants`; the host writes each as an ordinary `key_grant:epoch:v1`
+  row. Bounded per pass, counted (`rooms_voice_*`), and idempotent: a re-run grants nothing
+  new. Epochs past the window are counted (`rooms_voice_epoch_past_window`,
+  `rooms_voice_epoch_expired`), never skipped silently. Two store-port reads carry it:
+  `room_voices` (persist `ask::seats::concluded_room`) and `epoch_grants_to`.
+
 ### Fixed
 - **An audience read that waits on a row is a wait, not a fault (#1079).** Persist v62.1.0
   raises a wait from inside the owner reading of a room row (`AudienceError::Waiting`) as an
