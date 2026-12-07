@@ -84,9 +84,13 @@ pub struct RoomsWireConfig {
     pub voice_rooms_per_pass: usize,
     /// The voice grant: grants made per pass.
     pub voice_grants_per_pass: usize,
-    /// The voice grant: the least time between two markings of every room
-    /// on a store change.
-    pub voice_gap_ms: u64,
+    /// The voice grant: the backstop, every room this device minted in is
+    /// read again this often (bounded per pass like any other read).
+    pub voice_sweep_ms: u64,
+    /// The voice grant: feed items read per page.
+    pub voice_feed_page: usize,
+    /// The voice grant: feed pages read per pass.
+    pub voice_feed_pages_per_pass: usize,
     /// The voice grant: how long a grant made counts as held while its row
     /// is written; the room is read again after it.
     pub voice_pending_ms: u64,
@@ -106,7 +110,9 @@ impl Default for RoomsWireConfig {
             max_archive_rooms: 4_096,
             voice_rooms_per_pass: 16,
             voice_grants_per_pass: 256,
-            voice_gap_ms: 5_000,
+            voice_sweep_ms: 600_000,
+            voice_feed_page: 512,
+            voice_feed_pages_per_pass: 4,
             voice_pending_ms: 60_000,
             max_voice_pending: 16_384,
             max_voice_settled: 65_536,
@@ -199,9 +205,37 @@ pub enum RoomsOut {
         removed: usize,
     },
     /// A seated voice's key is owed epochs this device minted that the
-    /// voice's other keys hold (a member's new device, CC 4.4.3.16). The host
-    /// writes each grant as a `key_grant:epoch:v1` row in `room` addressed to
-    /// `key`, signed under its room key.
+    /// voice's other keys hold (a member's new device, CC 4.4.3.16;
+    /// CIRISEdge#1085).
+    ///
+    /// **Host contract (host-signed).** Edge holds no room key, so it writes
+    /// no row. For each `g` in `grants` the host writes ONE ordinary
+    /// `key_grant:epoch:v1` row in `room`, signed under THIS device's room key
+    /// in that room (`kid` the room key, `iss` this device's voice), with
+    /// persist's producer:
+    ///
+    /// ```text
+    /// ask::produce::key_grant(
+    ///     &room_key_pen,                  // kid: this device's room key; iss: its voice
+    ///     &g.recipient,                   // == `key`
+    ///     &GrantAxis::Epoch { community: &room.0, minter: &g.name.minter, epoch: g.name.epoch },
+    ///     &GrantAt::PrivateRoom {
+    ///         kind: GroupKind::Community, // Family for a family's room
+    ///         id: &room.0,
+    ///         head: &roster_head,         // the room's group:roster head the host holds
+    ///         voice: &voice_head,         // the head of this device's voice's key roster
+    ///     },
+    ///     g.grant.algorithm,              // "xwing_hpke_aes256_gcm_hkdf_sha256"
+    ///     &g.grant.wrapped_dek,
+    ///     now_ms,
+    /// )
+    /// ```
+    ///
+    /// then signs the draft and puts the statement. Edge holds each grant as
+    /// pending for `voice_pending_ms`; one whose row is still not held after
+    /// it is counted `rooms_voice_grant_unwritten` and made again. An event
+    /// the host's queue cannot take is counted per grant,
+    /// `mesh_rooms_voice_grants_dropped`, and is made again the same way.
     VoiceKeyGrants {
         /// The room.
         room: RoomId,
@@ -245,6 +279,9 @@ impl Wire {
 /// is the minter of every key it mints.
 pub struct RoomsWire {
     rooms: Rooms,
+    /// The sealed key-value door the keys live behind; the voice grant keeps
+    /// its feed cursor there.
+    state: Arc<dyn RoomStateStore>,
     me: String,
     cfg: RoomsWireConfig,
     wire: Mutex<Wire>,
@@ -286,7 +323,8 @@ impl RoomsWire {
         cfg: RoomsWireConfig,
     ) -> Result<Self, RoomsError> {
         Ok(Self {
-            rooms: Rooms::open_store(state).await?,
+            rooms: Rooms::open_store(Arc::clone(&state)).await?,
+            state,
             me: me.into(),
             cfg,
             wire: Mutex::new(Wire::default()),

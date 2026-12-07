@@ -1032,6 +1032,26 @@ impl PersistStore {
         Ok(RoomVoices::Seated(voices))
     }
 
+    /// The room a row is placed in: `community_id` or `family_id` of the
+    /// first held statement of the row. `None` for a row placed in no room
+    /// or not held.
+    pub async fn room_of_row_impl(&self, row: &RowId) -> Result<Option<[u8; 32]>, PortError> {
+        use ciris_persist::federation::edition2::door::raw_payload;
+        use ciris_verify_core::cde::{self, Value};
+        let voices = self
+            .dir()
+            .edition2_voices(&EngineRowId(row.0))
+            .await
+            .map_err(|e| port_error(&e))?;
+        Ok(voices.first().and_then(|b| {
+            let p = cde::decode(&raw_payload(b)?).ok()?;
+            ["community_id", "family_id"]
+                .iter()
+                .find_map(|m| p.get_text(m).and_then(Value::as_text))
+                .and_then(super::room_group_id)
+        }))
+    }
+
     /// The held `key_grant:epoch:v1` rows addressed to `key`, read for their
     /// room, minter, epoch and author. A statement that does not decode as
     /// one is skipped.
@@ -1749,6 +1769,10 @@ impl StorePort for PersistStore {
 
     async fn epoch_grants_to(&self, key: &str) -> Result<Vec<EpochGrantHeld>, PortError> {
         self.epoch_grants_to_impl(key).await
+    }
+
+    async fn room_of_row(&self, row: &RowId) -> Result<Option<[u8; 32]>, PortError> {
+        self.room_of_row_impl(row).await
     }
 
     async fn may_receive_many(

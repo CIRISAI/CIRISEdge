@@ -1506,8 +1506,17 @@ impl Mesh {
                 let mut changed = false;
                 let tell = |events: Vec<RoomsOut>| {
                     for e in events {
+                        let grants = match &e {
+                            RoomsOut::VoiceKeyGrants { grants, .. } => grants.len(),
+                            _ => 0,
+                        };
                         if sh2.rooms_tx.try_send(e).is_err() {
                             sh2.rec.count("mesh_rooms_events_dropped", Scope::Node);
+                            // Each grant is made again after its pending window.
+                            for _ in 0..grants {
+                                sh2.rec
+                                    .count("mesh_rooms_voice_grants_dropped", Scope::Node);
+                            }
                         }
                     }
                 };

@@ -69,13 +69,40 @@ files between more than two holders (CIRISPersist#1283, #1292).
 - **A person's new device in a private room is granted the room's history** (CIRISEdge#1085,
   CC 4.4.3.16). When a seated voice gains a room key (its add concluded), each device that
   minted epochs in the room grants the new key every epoch it minted that the voice's other
-  keys hold, within the room's archive window. Only the minter grants its own epochs. The
-  rooms tick reads after a store change (`RoomsWire::voice_pass`) and hands the grants to the
-  host as `RoomsOut::VoiceKeyGrants`; the host writes each as an ordinary `key_grant:epoch:v1`
-  row. Bounded per pass, counted (`rooms_voice_*`), and idempotent: a re-run grants nothing
-  new. Epochs past the window are counted (`rooms_voice_epoch_past_window`,
-  `rooms_voice_epoch_expired`), never skipped silently. Two store-port reads carry it:
-  `room_voices` (persist `ask::seats::concluded_room`) and `epoch_grants_to`.
+  keys hold, within the room's archive window. Only the minter grants its own epochs.
+  `RoomsWire::voice_pass` runs on the rooms tick. After a store change it reads the feed from
+  its own saved cursor and marks only the rooms that a voice row (`identity:occurrence`,
+  `key:record`, `ownership:*`) is placed in (`room_of_row`, one statement read). A backstop
+  sweep reads every room this device minted in every 10 minutes. Both are bounded per pass
+  (16 rooms, 256 grants, 4 feed pages). Counted (`rooms_voice_*`) and idempotent: a re-run
+  grants nothing new. Epochs past the window are counted (`rooms_voice_epoch_past_window`,
+  `rooms_voice_epoch_expired`), never skipped silently. New store-port reads: `room_voices`
+  (persist `ask::seats::concluded_room`), `epoch_grants_to` and `room_of_row`.
+- **Host contract: `RoomsOut::VoiceKeyGrants` is host-signed.** Edge holds no room key and
+  writes no row. For each grant `g` of the event, the host writes one `key_grant:epoch:v1` row
+  in the room, signed under its own room key there (`kid` the room key, `iss` its voice):
+
+  ```rust
+  let draft = ciris_persist::ask::produce::key_grant(
+      &room_key_pen,                 // kid: this device's room key; iss: its voice
+      &g.recipient,                  // the event's `key`
+      &GrantAxis::Epoch { community: &room.0, minter: &g.name.minter, epoch: g.name.epoch },
+      &GrantAt::PrivateRoom {
+          kind: GroupKind::Community, // GroupKind::Family for a family's room
+          id: &room.0,
+          head: &roster_head,        // the room's group:roster head
+          voice: &voice_head,        // the head of this device's voice's key roster
+      },
+      g.grant.algorithm,             // "xwing_hpke_aes256_gcm_hkdf_sha256"
+      &g.grant.wrapped_dek,
+      now_ms,
+  )?;
+  // sign `draft` under the room key, then put the statement
+  ```
+
+  A grant whose row is not held after `voice_pending_ms` (60 s) is counted
+  `rooms_voice_grant_unwritten` and made again. An event the host's queue cannot take is
+  counted per grant, `mesh_rooms_voice_grants_dropped`.
 
 ## 47.0.3
 

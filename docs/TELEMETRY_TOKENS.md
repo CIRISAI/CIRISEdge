@@ -603,6 +603,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_response` | `src/mesh/frame.rs` |
 | `mesh_rooms_events_dropped` | `src/mesh/node.rs` |
 | `mesh_rooms_tick_failed` | `src/mesh/node.rs` |
+| `mesh_rooms_voice_grants_dropped` | `src/mesh/node.rs` |
 | `mesh_row` | `src/mesh/frame.rs` |
 | `mesh_row_admitted` | `src/mesh/replicate.rs` |
 | `mesh_row_duplicate` | `src/mesh/replicate.rs` |
@@ -832,7 +833,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `rooms_voice_epoch_held` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_epoch_not_the_voices` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_epoch_past_window` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_feed_marked` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_feed_waits` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_grant_failed` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_grant_unwritten` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_grants_wait` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_key_granted` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_key_no_kem` | `src/mesh/wire/rooms_voice.rs` |
@@ -844,7 +848,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `rooms_voice_pending_full` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_room_read` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_room_waits` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_row_room_waits` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_standing_waits` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_sweep` | `src/mesh/wire/rooms_voice.rs` |
 | `seal_already_promoted` | `src/mesh/seal.rs` |
 | `seal_bad_phase` | `src/mesh/seal.rs` |
 | `seal_counter_exhausted` | `src/mesh/seal.rs` |
@@ -859,4 +865,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-850 tokens.
+856 tokens.
