@@ -83,18 +83,22 @@ a reach.
   room is read (`rooms_voice_pass_skipped`). A backstop sweep reads every such room every 10
   minutes. Both are bounded per pass (16 rooms, 256 grants, 4 feed pages). Counted
   (`rooms_voice_*`) and idempotent: a re-run grants nothing new.
-- **Reach is read, not assumed (CC rc23 3.3.2, 4.4.3.22).** A mint reached key K exactly when a
-  grant row of that mint that persist reads as concluding (`ask::key_grants::grant_reading`)
-  names K in `recipient_key`. An epoch is named `(minter, epoch)` as the store's grant rows name
-  it (a room's writer mints under its voice). A key that holds an epoch only by an earlier-shape
-  grant is granted it again in the new shape (`rooms_voice_earlier_regranted`); a key whose
-  seating roster head is not held here gets no grant yet (`rooms_voice_roster_not_held`).
-  Epochs past the window are counted (`rooms_voice_epoch_past_window`,
-  `rooms_voice_epoch_expired`), never skipped silently. Installed epoch keys live in the
-  sealed room state and survive a restart without re-reading grant rows.
-- Store-port reads: `room_voices` (persist `ask::seats::concluded_room`, with each key's X-Wing
-  key and the roster head that seats it) and `epoch_grants_about` (grants about a voice or a
-  key, each read by `grant_reading`).
+- **Reach is read from persist, not assumed (CC rc23 3.3.2, 4.4.3.22).** A mint reached key K
+  exactly when a concluding grant of it names K in `recipient_key`: the minter's work list per
+  live epoch is persist's `key_grants::unreached`. An epoch is named `(minter, epoch)` as the
+  store's grant rows name it (a room's writer mints under its voice). A key that holds an
+  epoch only by an earlier-shape grant is granted it again in the new shape
+  (`rooms_voice_earlier_regranted`); a further key with no roster head held gets no grant yet
+  (`rooms_voice_roster_not_held`). Epochs past the window are counted
+  (`rooms_voice_epoch_past_window`, `rooms_voice_epoch_expired`), never skipped silently.
+- **Install from the store: `RoomsWire::install_voice_grants`.** The grants to the node's VOICE
+  that conclude (persist `key_grants::concluded_grants_to`), kept to its key and opened with
+  its X-Wing secret (`rooms_voice_installed`, `..._install_already_held`,
+  `..._install_not_for_me`). Installed epoch keys live in the sealed room state and survive a
+  restart without re-reading grant rows.
+- Store-port reads: `room_voices` (persist `ConcludedRoom::wrap_to`: each key with its X-Wing
+  key and the roster heads a grant cites), `unreached`, `earlier_grants_about` and
+  `concluded_grants_to`.
 
 ### Changed (host API)
 - **`Recipient` and `GrantOut` carry the voice, the key and the roster head.** `Recipient::RoomKey`
@@ -127,8 +131,8 @@ a reach.
   // sign `draft` under the room key, then put the statement
   ```
 
-  An installer finds its wraps among the grants about its VOICE whose `recipient_key` is its
-  key (edge installs from bytes the host hands it: `install_room_grant`). A grant whose row is
+  The host installs with `install_voice_grants` (the grants to its VOICE that conclude, kept to
+  its key). A grant whose row is
   not held after `voice_pending_ms` (60 s) is counted `rooms_voice_grant_unwritten` and made
   again. An event the host's queue cannot take is counted per grant,
   `mesh_rooms_voice_grants_dropped`.

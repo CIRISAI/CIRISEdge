@@ -76,12 +76,12 @@ use ciris_persist::federation::{Error as EngineError, FederationDirectory};
 use super::{
     AccordItem as PortAccordItem, AccordSet as PortAccordSet, AdoptItem, AdoptOutcome,
     AnchorOutcome, Audience, BlobId, BlobWriter, BootstrapHint, BootstrapHints, BootstrapKind,
-    ChunkEntry, ContactCode, ContactKind, Cursor, DialHint, DialHints, EpochGrantHeld, FeedItem,
-    GrantRead, Holders, MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute, NodeStanding,
-    ObjectId, OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut, PersonWork, PlanStep,
-    PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember, RoomVoices, RosterHead,
+    ChunkEntry, ConcludedGrant, ContactCode, ContactKind, Cursor, DialHint, DialHints,
+    EarlierGrant, FeedItem, Holders, MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute,
+    NodeStanding, ObjectId, OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut, PersonWork,
+    PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember, RoomVoices,
     RouteAnswer, RouteWait, RowId, SetKept, Statement, StatementId, StorePort, TransitKey,
-    VoiceKey, VoiceKeys, WaitKind, WriteOutcome,
+    Unreached, VoiceKey, VoiceKeys, WaitKind, WriteOutcome,
 };
 
 use ciris_persist::federation::edition2::contact as engine_contact;
@@ -988,12 +988,12 @@ impl PersistStore {
         }
     }
 
-    /// The seated voices of a room and each voice's live keys
-    /// (`ask::seats::concluded_room`, its `keys_of`: the Kernel's
-    /// `seat::person_keys` for a voice). A further room key whose add has not
-    /// concluded is held, not presented, so it is no key here yet. Each key's
-    /// X-Wing key is read from its own concluded `key:record` for this room
-    /// whose `key` hashes to the key's thumbprint.
+    /// The seated voices of a room and each voice's live keys, as persist's
+    /// `ConcludedRoom::wrap_to` states the wrap set: each key with the heads
+    /// of its voice's key roster a grant cites (CC rc23 3.3.2). A further
+    /// room key whose add has not concluded is held, not presented, so it is
+    /// no key here yet. Each key's X-Wing key is read from its own concluded
+    /// `key:record` for this room whose `key` hashes to the key's thumbprint.
     pub async fn room_voices_impl(&self, room: &[u8; 32]) -> Result<RoomVoices, PortError> {
         use ciris_persist::ask::seats::{concluded_room, group_text, AskError};
         let dir = self.dir();
@@ -1002,189 +1002,155 @@ impl PersistStore {
             Err(AskError::Waiting {
                 lacks,
                 not_presentable,
-            }) => {
-                return Ok(RoomVoices::Waiting(
-                    lacks
-                        .into_iter()
-                        .chain(not_presentable.into_iter().map(|(r, _)| r))
-                        .map(|r| WaitKind::MissingRow(RowId(r.0)))
-                        .collect(),
-                ))
-            }
+            }) => return Ok(RoomVoices::Waiting(waits_of(lacks, not_presentable))),
             Err(AskError::Directory(d)) => return Err(port_error(&d)),
             Err(other) => return Err(PortError::Unavailable(format!("room_voices: {other}"))),
         };
         let text = group_text(room);
-        let voices = cr
-            .keys_of()
-            .iter()
-            .map(|(voice, keys)| VoiceKeys {
-                voice: voice.clone(),
-                keys: keys
-                    .iter()
-                    .map(|k| VoiceKey {
-                        key: k.clone(),
-                        kem_xwing: room_key_kem(&cr, &text, k),
-                        roster: voice_roster_head(&cr, &text, voice, k),
-                    })
-                    .collect(),
-            })
-            .collect();
+        let mut voices: Vec<VoiceKeys> = Vec::new();
+        for w in cr.wrap_to() {
+            let key = VoiceKey {
+                kem_xwing: room_key_kem(&cr, &text, &w.key),
+                roster: w.roster_heads.iter().map(|r| RowId(r.0)).collect(),
+                key: w.key,
+            };
+            match voices.iter_mut().find(|v| v.voice == w.voice) {
+                Some(v) => v.keys.push(key),
+                None => voices.push(VoiceKeys {
+                    voice: w.voice,
+                    keys: vec![key],
+                }),
+            }
+        }
         Ok(RoomVoices::Seated(voices))
     }
 
-    /// The held `key_grant:epoch:v1` rows about `sub` in `room`, each read
-    /// for its room, minter, epoch, author and `recipient_key`, and, where
-    /// it has a `recipient_key` (CC rc23's shape), by persist's
-    /// `ask::key_grants::grant_reading`. A statement that does not decode as
-    /// a grant is skipped.
-    pub async fn epoch_grants_about_impl(
+    /// The held earlier-shape `key_grant:epoch:v1` rows about `sub` in
+    /// `room` (no `recipient_key`), read for their minter, epoch and author.
+    pub async fn earlier_grants_about_impl(
         &self,
         sub: &str,
         room: &str,
-    ) -> Result<Vec<EpochGrantHeld>, PortError> {
-        use ciris_persist::ask::key_grants::{grant_reading, GrantReading};
-        use ciris_persist::ask::seats::AskError;
+    ) -> Result<Vec<EarlierGrant>, PortError> {
         use ciris_persist::federation::edition2::door::raw_payload;
         use ciris_persist::federation::edition2::emit::family_of_dimension;
         use ciris_verify_core::cde::{self, Value};
         let family = family_of_dimension("key_grant:epoch:v1").ok_or_else(|| {
-            PortError::Unavailable("epoch_grants_about: no family for key_grant:epoch:v1".into())
+            PortError::Unavailable("earlier_grants_about: no family for key_grant:epoch:v1".into())
         })?;
-        let dir = self.dir();
-        let held = dir
+        let held = self
+            .dir()
             .edition2_statements_about(&family, sub)
             .await
             .map_err(|e| port_error(&e))?;
         let text = |p: &Value, m: &str| p.get_text(m).and_then(Value::as_text).map(str::to_owned);
-        let mut seen: BTreeSet<[u8; 32]> = BTreeSet::new();
-        let mut out: Vec<EpochGrantHeld> = Vec::new();
-        for b in &held {
-            let Some(row) = EngineRowId::of_statement(b) else {
+        let mut out: Vec<EarlierGrant> = held
+            .iter()
+            .filter_map(|b| {
+                let p = cde::decode(&raw_payload(b)?).ok()?;
+                if p.get_text("recipient_key").is_some() {
+                    return None;
+                }
+                Some(EarlierGrant {
+                    room: text(&p, "community")?,
+                    minter: text(&p, "minter")?,
+                    epoch: p.get_text("epoch").and_then(Value::as_u64)?,
+                    author: text(&p, "author"),
+                })
+            })
+            .filter(|g| g.room == room)
+            .collect();
+        out.sort_by(|a, b| (&a.minter, a.epoch).cmp(&(&b.minter, b.epoch)));
+        out.dedup();
+        Ok(out)
+    }
+
+    /// The keys of the room's wrap set the mint `(room, minter, epoch)` has
+    /// not reached (persist `ask::key_grants::unreached`).
+    pub async fn unreached_impl(
+        &self,
+        room: &str,
+        minter: &str,
+        epoch: u64,
+    ) -> Result<Unreached, PortError> {
+        use ciris_persist::ask::key_grants::unreached;
+        use ciris_persist::ask::seats::AskError;
+        let dir = self.dir();
+        match unreached(dir.as_ref(), room, &minter.to_owned(), epoch).await {
+            Ok(w) => Ok(Unreached::Keys(w.into_iter().map(|w| w.key).collect())),
+            Err(AskError::Waiting {
+                lacks,
+                not_presentable,
+            }) => Ok(Unreached::Waiting(waits_of(lacks, not_presentable))),
+            Err(AskError::Directory(d)) => Err(port_error(&d)),
+            Err(other) => Err(PortError::Unavailable(format!("unreached: {other}"))),
+        }
+    }
+
+    /// The grants to `voice` that conclude (persist
+    /// `ask::key_grants::concluded_grants_to`), each read for its room,
+    /// minter, epoch and wrap.
+    pub async fn concluded_grants_to_impl(
+        &self,
+        voice: &str,
+    ) -> Result<Vec<ConcludedGrant>, PortError> {
+        use ciris_persist::ask::key_grants::concluded_grants_to;
+        use ciris_persist::ask::rows::{load_row, Loaded};
+        use ciris_persist::ask::seats::AskError;
+        use ciris_verify_core::cde::Value;
+        let dir = self.dir();
+        let ask = |e: AskError| match e {
+            AskError::Directory(d) => port_error(&d),
+            other => PortError::Unavailable(format!("concluded_grants_to: {other}")),
+        };
+        let mut out = Vec::new();
+        for (row, key) in concluded_grants_to(dir.as_ref(), &voice.to_owned())
+            .await
+            .map_err(ask)?
+        {
+            let Loaded::Row(p) = load_row(dir.as_ref(), &row)
+                .await
+                .map_err(|e| PortError::Unavailable(format!("concluded_grants_to: {e}")))?
+            else {
                 continue;
             };
-            if !seen.insert(row.0) {
-                continue;
-            }
-            let Some(p) = raw_payload(b).and_then(|r| cde::decode(&r).ok()) else {
+            let Some(pl) = p.payload.as_ref() else {
                 continue;
             };
-            let (Some(g_room), Some(minter), Some(epoch)) = (
-                text(&p, "community"),
-                text(&p, "minter"),
-                p.get_text("epoch").and_then(Value::as_u64),
+            let text = |m: &str| pl.get_text(m).and_then(Value::as_text).map(str::to_owned);
+            let (Some(room), Some(minter), Some(epoch), Some(wrap_algorithm), Some(wrapped)) = (
+                text("community"),
+                text("minter"),
+                pl.get_text("epoch").and_then(Value::as_u64),
+                text("wrap_algorithm"),
+                pl.get_text("wrapped_dek").and_then(Value::as_bytes),
             ) else {
                 continue;
             };
-            if g_room != room {
-                continue;
-            }
-            let recipient_key = text(&p, "recipient_key");
-            let reading = if recipient_key.is_none() {
-                GrantRead::EarlierShape
-            } else {
-                match grant_reading(dir.as_ref(), &row).await {
-                    Ok(GrantReading::Concludes { key, .. })
-                        if Some(&key) == recipient_key.as_ref() =>
-                    {
-                        GrantRead::Concludes
-                    }
-                    Ok(r @ (GrantReading::NotSeat | GrantReading::KeyNotOfVoice)) => {
-                        GrantRead::Void(r.void_token().unwrap_or("key_grant_void"))
-                    }
-                    Ok(GrantReading::EarlierShape) => GrantRead::EarlierShape,
-                    Ok(_) => GrantRead::Void("key_grant_not_read"),
-                    Err(AskError::Directory(d)) => return Err(port_error(&d)),
-                    Err(_) => GrantRead::Waits,
-                }
-            };
-            out.push(EpochGrantHeld {
-                room: g_room,
+            out.push(ConcludedGrant {
+                row: RowId(row.0),
+                key,
+                room,
                 minter,
                 epoch,
-                author: text(&p, "author"),
-                recipient_key,
-                reading,
+                wrap_algorithm,
+                wrapped_dek: wrapped.to_vec(),
             });
         }
         Ok(out)
     }
 }
 
-/// The head of `voice`'s key roster in `room` that seats `key`: the tip of
-/// the voice's concluded roster rows placed in the room
-/// (`identity:occurrence` and its revocation, `identity_key_id` the voice),
-/// the one no other such row names under `refs.head` or `further_heads`.
-/// Where the voice has no roster row and `key` is the voice, the key's own
-/// record. `NotHeld` where no single tip (or no record) is held.
-// ASK(persist): a roster row per key on `concluded_room().keys_of()`.
-fn voice_roster_head(
-    cr: &ciris_persist::ask::seats::ConcludedRoom,
-    room: &str,
-    voice: &str,
-    key: &str,
-) -> RosterHead {
-    use ciris_verify_core::cde::Value;
-    let p = cr.presented();
-    let rows: Vec<&ciris_persist::present::PRow> = p.read(|sc, _| {
-        p.rows()
-            .iter()
-            .filter(|r| r.family.starts_with("identity:occurrence") && sc.concluded_id(&r.id))
-            .filter(|r| {
-                r.payload.as_ref().is_some_and(|pl| {
-                    pl.get_text("identity_key_id").and_then(Value::as_text) == Some(voice)
-                        && ["community_id", "family_id"]
-                            .iter()
-                            .any(|m| pl.get_text(m).and_then(Value::as_text) == Some(room))
-                })
-            })
-            .collect()
-    });
-    if rows.is_empty() {
-        // A voice of one key: its roster head is the key's own record
-        // (CC 2.6.1.11, "for a voice of one key that head is the key's own
-        // record").
-        return match (key == voice)
-            .then(|| room_key_record_row(cr, room, key))
-            .flatten()
-        {
-            Some(r) => RosterHead::Head(r),
-            None => RosterHead::NotHeld,
-        };
-    }
-    let named: BTreeSet<[u8; 32]> = rows
-        .iter()
-        .flat_map(|r| r.refs.iter())
-        .filter(|n| n.role == "head" || n.role == "further_heads")
-        .map(|n| n.row.0)
-        .collect();
-    let tips: Vec<&&ciris_persist::present::PRow> =
-        rows.iter().filter(|r| !named.contains(&r.id.0)).collect();
-    match tips.as_slice() {
-        [one] => RosterHead::Head(RowId(one.id.0)),
-        _ => RosterHead::NotHeld,
-    }
-}
-
-/// The row of room key `key`'s own concluded `key:record` placed in `room`.
-fn room_key_record_row(
-    cr: &ciris_persist::ask::seats::ConcludedRoom,
-    room: &str,
-    key: &str,
-) -> Option<RowId> {
-    use ciris_verify_core::cde::Value;
-    let p = cr.presented();
-    p.read(|sc, _| {
-        p.rows()
-            .iter()
-            .filter(|r| r.family == "key:record" && r.sub == key && sc.concluded_id(&r.id))
-            .find(|r| {
-                r.payload
-                    .as_ref()
-                    .is_some_and(|pl| pl.get_text("room").and_then(Value::as_text) == Some(room))
-            })
-            .map(|r| RowId(r.id.0))
-    })
+/// A persist wait, as the port's.
+fn waits_of(
+    lacks: Vec<EngineRowId>,
+    not_presentable: Vec<(EngineRowId, ciris_persist::present::PresentError)>,
+) -> Vec<WaitKind> {
+    lacks
+        .into_iter()
+        .chain(not_presentable.into_iter().map(|(r, _)| r))
+        .map(|r| WaitKind::MissingRow(RowId(r.0)))
+        .collect()
 }
 
 /// The X-Wing key of room key `key`: its own concluded `key:record`, placed
@@ -1868,12 +1834,25 @@ impl StorePort for PersistStore {
         self.room_voices_impl(room).await
     }
 
-    async fn epoch_grants_about(
+    async fn earlier_grants_about(
         &self,
         sub: &str,
         room: &str,
-    ) -> Result<Vec<EpochGrantHeld>, PortError> {
-        self.epoch_grants_about_impl(sub, room).await
+    ) -> Result<Vec<EarlierGrant>, PortError> {
+        self.earlier_grants_about_impl(sub, room).await
+    }
+
+    async fn unreached(
+        &self,
+        room: &str,
+        minter: &str,
+        epoch: u64,
+    ) -> Result<Unreached, PortError> {
+        self.unreached_impl(room, minter, epoch).await
+    }
+
+    async fn concluded_grants_to(&self, voice: &str) -> Result<Vec<ConcludedGrant>, PortError> {
+        self.concluded_grants_to_impl(voice).await
     }
 
     async fn may_receive_many(

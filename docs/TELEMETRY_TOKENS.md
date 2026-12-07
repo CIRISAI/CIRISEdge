@@ -838,8 +838,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `rooms_voice_feed_waits` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_grant_failed` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_grant_unwritten` | `src/mesh/wire/rooms_voice.rs` |
-| `rooms_voice_grant_void` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_grants_wait` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_install_already_held` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_install_not_for_me` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_installed` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_key_granted` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_key_no_kem` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_key_settled` | `src/mesh/wire/rooms_voice.rs` |
@@ -868,4 +870,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-859 tokens.
+861 tokens.

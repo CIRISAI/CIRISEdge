@@ -54,7 +54,7 @@ use crate::mesh::wire::rooms::voice::{
     ROOMS_VOICE_KEY_SETTLED, ROOMS_VOICE_ROOM_READ, ROOMS_VOICE_SWEEP,
 };
 use crate::mesh::wire::rooms::{chat_aad, RoomsOut, RoomsWire, RoomsWireConfig};
-use crate::rooms::keys::{Installed, KeyName, OpenOutcome, RecipientKey, RoomId};
+use crate::rooms::keys::{KeyName, OpenOutcome, RecipientKey, RoomId};
 use crate::rooms::store::MemoryRoomStateStore;
 use crate::store_port::{
     room_group_id, NodeStanding, PutOutcome, RoomMember, RoomVoices, StorePort,
@@ -559,7 +559,7 @@ async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() 
         // writer's room key, admitted at every store.
         let vhead = if by.pen.iss == va { head_a } else { head_bob };
         for g in grants {
-            let roster: Vec<EngineRow> = g.roster.map(|r| EngineRow(r.0)).into_iter().collect();
+            let roster: Vec<EngineRow> = g.roster.iter().map(|r| EngineRow(r.0)).collect();
             let st = host_grant(
                 by,
                 &GrantTo {
@@ -590,20 +590,21 @@ async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() 
     )
     .await
     .unwrap();
+    // Every grant to RK concludes (persist's own reading).
     let wraps = wraps_to(&np, &va, &rk.pen.iss).await;
     assert_eq!(wraps.len(), 4, "the phone's store holds four grants to RK");
-    for (minter, epoch, wrapped) in &wraps {
-        let name = KeyName {
-            room: room.clone(),
-            minter: minter.clone(),
-            epoch: *epoch,
-        };
-        let (i, _) = phone
-            .install_room_grant(&name, wrapped, &xk, 0)
-            .await
-            .unwrap();
-        assert!(matches!(i, Installed::New(_)), "{minter} {epoch}: {i:?}");
-    }
+    // Edge's install read: the grants to Alice's VOICE that conclude, kept to
+    // RK (persist `concluded_grants_to`), installed with RK's secret.
+    let n = phone
+        .install_voice_grants(np.store.as_ref(), &room, &va, &rk.pen.iss, &xk, 0)
+        .await
+        .unwrap();
+    assert_eq!((n.new, n.already, n.not_for_me), (4, 0, 0), "{n:?}");
+    let again = phone
+        .install_voice_grants(np.store.as_ref(), &room, &va, &rk.pen.iss, &xk, 1)
+        .await
+        .unwrap();
+    assert_eq!((again.new, again.already), (0, 4), "{again:?}");
     for (voice, kid, s, text) in &sealed {
         let aad = chat_aad(&room, voice, &s.minter, s.epoch, "chat");
         let opened = phone
