@@ -759,3 +759,477 @@ async fn persist_adapter_a_blob_moves_only_between_receipt_holders() {
         .await
         .is_err());
 }
+
+/// A key on an engine of its own, which only signs: a person, a room key, or
+/// a node (whose engine is also the store the gates are asked through).
+struct Keyed {
+    live: Live,
+    pen: Pen,
+    record: Vec<u8>,
+    key: ciris_crypto::composite::CompositePublicKey,
+}
+
+/// [`Keyed`] with a key record of identity type `ty`.
+async fn keyed(seed: u8, ty: &str) -> Keyed {
+    use ciris_persist::federation::edition2::emit::key_record_draft;
+    use ciris_persist::federation::edition2::produce::composite_public_key;
+    let (live, signer) = super::live_tests::open_composite_pub(seed).await;
+    let (kid, iss) = signer_identity(&signer).await.expect("identity");
+    let key = composite_public_key(&signer).await.expect("key");
+    let rec = key_record_draft(&key, &[ty], now_ms() - 60_000, None, None).expect("record");
+    let record = live.store.engine.sign_draft(&rec).await.expect("signed");
+    Keyed {
+        live,
+        pen: Pen { kid, iss },
+        record,
+        key,
+    }
+}
+
+/// The room key `p` of `group` for `person` (a voice of that person, never the
+/// person: CC 3.1.3.2): its key record, and the row it heads.
+async fn room_key_record(
+    p: &Keyed,
+    group: &str,
+    person: &str,
+    nonce: u8,
+    at: u64,
+) -> (Vec<u8>, ciris_persist::federation::edition2::names::RowId) {
+    use ciris_persist::ask::produce::{key_record, KeyRecord, RoomKeyFacts};
+    let commitment =
+        ciris_verify_core::edition2::room::seat_commitment(group, &p.pen.kid, person, &[nonce; 32])
+            .expect("commitment");
+    let xw = vec![0x42u8; 1216];
+    let rec = key_record(&KeyRecord {
+        key: &p.key,
+        identity_types: &["user"],
+        asserted_at_ms: at,
+        valid_until_ms: None,
+        evidence: None,
+        room: Some(RoomKeyFacts {
+            room: group,
+            kind: GroupKind::Community,
+            kem_xwing_pubkey: &xw,
+            seat_commitment: &commitment,
+            voice: None,
+        }),
+        issuer: None,
+    })
+    .expect("room key record");
+    let st = p.live.store.engine.sign_draft(&rec).await.expect("signed");
+    let id = ciris_persist::federation::edition2::names::RowId::of_statement(&st).unwrap();
+    (st, id)
+}
+
+/// The room key `by` owns the node `node` in `group` (an in-room owner
+/// binding), concluded by the node's own voice.
+async fn in_room_binding(by: &Keyed, node: &Keyed, group: &str, at: u64) -> Vec<Vec<u8>> {
+    use ciris_persist::ask::produce::{further_voice, owner_binding, BindingScope};
+    let bd = owner_binding(
+        &by.pen,
+        &node.pen.iss,
+        &["infra:serve".to_owned()],
+        &BindingScope::Community(group),
+        at,
+    )
+    .expect("in-room binding");
+    let o = by.live.store.engine.sign_draft(&bd).await.expect("signed");
+    let n = node
+        .live
+        .store
+        .engine
+        .sign_draft(&further_voice(&o, &node.pen).expect("voice"))
+        .await
+        .expect("signed");
+    vec![o, n]
+}
+
+/// A private pair room as the host makes one: room key RA (a voice of person
+/// PA) founds it, room key RB (a voice of person PB) is invited and widened
+/// in; node NA is owned in-room by RA, node NB by RB; NX is a stranger's node.
+/// Every row of the room is held by both member nodes.
+struct PrivatePair {
+    ra: Keyed,
+    rb: Keyed,
+    na: Keyed,
+    nb: Keyed,
+    nx: Keyed,
+    group: String,
+    founding: ciris_persist::federation::edition2::names::RowId,
+    head_a: ciris_persist::federation::edition2::names::RowId,
+    head_b: ciris_persist::federation::edition2::names::RowId,
+}
+
+#[allow(clippy::too_many_lines)] // the room's rows, made once in order
+async fn private_pair(seed: u8) -> PrivatePair {
+    use ciris_persist::ask::produce::{
+        accept_invitation, counted_widening, found_room, propose_member, Change, Founder, Founding,
+        Proposal,
+    };
+    use ciris_persist::federation::edition2::names::RowId as ERow;
+    let ra = keyed(seed, "user").await;
+    let rb = keyed(seed + 1, "user").await;
+    let na = keyed(seed + 2, "node").await;
+    let nb = keyed(seed + 3, "node").await;
+    let nx = keyed(seed + 4, "node").await;
+    let pa = keyed(seed + 5, "user").await;
+    let pb = keyed(seed + 6, "user").await;
+    let t = now_ms() - 30_000;
+    let nonce: [u8; 32] = Sha256::digest([seed; 8]).into();
+    let group = ciris_persist::federation::edition2::group_id::derive_group_id(
+        "community",
+        &[ra.pen.iss.as_str()],
+        t,
+        &nonce,
+    );
+    let (rec_a, head_a) = room_key_record(&ra, &group, &pa.pen.iss, 5, t - 100).await;
+    let (rec_b, head_b) = room_key_record(&rb, &group, &pb.pen.iss, 6, t + 100).await;
+    let founders = [Founder {
+        key: ra.pen.iss.clone(),
+        role: Some("founder".into()),
+    }];
+    let holders: [&str; 1] = [ra.pen.iss.as_str()];
+    let duties: [(&str, &[&str]); 1] = [("founding", &holders)];
+    let f = found_room(
+        &ra.pen,
+        &Founding {
+            kind: GroupKind::Community,
+            name: "chat",
+            founders: &founders,
+            duty_holders: &duties,
+            consensus_protocol: "majority",
+            founded_at_ms: t,
+            nonce: &nonce,
+            membership: Some("private"),
+            cites: &[head_a.0],
+            voice: Some(&head_a.0),
+        },
+    )
+    .expect("a private founding");
+    let fst = ra.live.store.engine.sign_draft(&f.draft).await.unwrap();
+    let founding = ERow::of_statement(&fst).unwrap();
+    let prop = propose_member(
+        &ra.pen,
+        &rb.pen.iss,
+        &Proposal {
+            kind: GroupKind::Community,
+            group: &group,
+            head: &founding.0,
+            role: None,
+            asserted_at_ms: t + 200,
+            expires_at_ms: t + 9_000_000,
+            voice: RoomVoice::Private(&head_a.0),
+        },
+    )
+    .expect("a proposal");
+    let prop_st = ra.live.store.engine.sign_draft(&prop).await.unwrap();
+    let prop_row = ERow::of_statement(&prop_st).unwrap();
+    let acc = accept_invitation(
+        &rb.pen,
+        GroupKind::Community,
+        &group,
+        &prop_row.0,
+        None,
+        &RoomVoice::Private(&head_b.0),
+        t + 300,
+    )
+    .expect("an acceptance");
+    let acc_st = rb.live.store.engine.sign_draft(&acc).await.unwrap();
+    let acc_row = ERow::of_statement(&acc_st).unwrap();
+    let wid = counted_widening(
+        &ra.pen,
+        &Change {
+            kind: GroupKind::Community,
+            group: &group,
+            member: &rb.pen.iss,
+            head: &founding.0,
+            effective_at_ms: t + 400,
+            asserted_at_ms: t + 400,
+            voice: RoomVoice::Private(&head_a.0),
+        },
+        &acc_row.0,
+        None,
+        t + 400,
+    )
+    .expect("a widening");
+    let wid_st = ra.live.store.engine.sign_draft(&wid).await.unwrap();
+    let mut rows: Vec<Vec<u8>> = [&na, &nb, &nx, &pa, &pb]
+        .iter()
+        .map(|p| p.record.clone())
+        .collect();
+    rows.extend([rec_a, rec_b, fst, prop_st, acc_st, wid_st]);
+    rows.extend(in_room_binding(&ra, &na, &group, t + 500).await);
+    rows.extend(in_room_binding(&rb, &nb, &group, t + 500).await);
+    // The room's rows into both member nodes through the port's put. Three
+    // passes, so a row that waits on another lands once its cause is in.
+    for _ in 0..3 {
+        for st in &rows {
+            for n in [&na, &nb] {
+                let _ = n.live.store.put(Arc::from(&st[..]), None).await;
+            }
+        }
+    }
+    PrivatePair {
+        ra,
+        rb,
+        na,
+        nb,
+        nx,
+        group,
+        founding,
+        head_a,
+        head_b,
+    }
+}
+
+/// Hand the statement `id` from one member node to the other the way the mesh
+/// does: served for the receiving node (`get_for_peer`), applied from the
+/// sending node (`apply`).
+async fn deliver(from: &Keyed, to: &Keyed, id: &StatementId) {
+    let st = from
+        .live
+        .store
+        .get_for_peer(&PeerRef::new(&to.pen.iss), id)
+        .await
+        .unwrap()
+        .expect("served to the member's node");
+    let out = to
+        .live
+        .store
+        .apply(&PeerRef::new(&from.pen.iss), st.bytes, st.row_id)
+        .await
+        .unwrap();
+    assert!(
+        matches!(out, PutOutcome::Admitted | PutOutcome::AlreadyHeld),
+        "kept on the member's node: {out:?}"
+    );
+}
+
+/// The host signs a private room's receipt with the room key `room_key`
+/// (edge does not hold it: the port answers `OwnReceipt::ToHost`), as
+/// persist's `ask::blobs::own_receipt` drafts it over the file row the node
+/// holds, and puts it through the node's port.
+async fn host_signs_receipt(
+    node: &Keyed,
+    room_key: &Keyed,
+    head: &ciris_persist::federation::edition2::names::RowId,
+    row: &RowId,
+) -> StatementId {
+    use ciris_persist::federation::custody_ack::CustodyState;
+    let dir = node.live.store.engine.federation_directory();
+    let draft = ciris_persist::ask::blobs::own_receipt(
+        dir.as_ref(),
+        &room_key.pen,
+        &row_engine(row),
+        CustodyState::Here,
+        RoomVoice::Private(&head.0),
+        now_ms(),
+    )
+    .await
+    .expect("the receipt draft");
+    let st = room_key
+        .live
+        .store
+        .engine
+        .sign_draft(&draft)
+        .await
+        .expect("the room key signs");
+    let (id, _) = node.live.store.id_of(&st).await.unwrap().expect("ids");
+    let put = node
+        .live
+        .store
+        .put(Arc::from(&st[..]), None)
+        .await
+        .expect("put");
+    assert!(
+        matches!(put, PutOutcome::Admitted | PutOutcome::AlreadyHeld),
+        "{put:?}"
+    );
+    id
+}
+
+/// CIRISPersist#1312 through edge's adapter: the receipt-holder story of
+/// [`persist_adapter_a_blob_moves_only_between_receipt_holders`] in a PRIVATE
+/// pair room. The file row's audience is the room's wrap set (room keys), and
+/// the gates must read the room key that owns each node IN the room; on
+/// persist 62.1.0 they read the node's person, which reaches no room key, and
+/// every member node was refused `not_audience`. Differences from the public
+/// story: the peer each store is asked about is the OTHER member's node (a
+/// private room's members are distinct persons, each on its own room key),
+/// and every receipt is signed by the holder's room key by the host
+/// (`OwnReceipt::ToHost`), never by the node key.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one story, told once
+async fn persist_adapter_a_private_room_blob_moves_only_between_receipt_holders() {
+    use crate::store_port::{
+        BlobLink, BlobVerdict, BlobWait, OwnReceipt, ReceiptState, BLOB_WORD_BYTES_IN_ROW,
+        BLOB_WORD_BYTES_NOT_HELD, BLOB_WORD_SENDER_NO_RECEIPT,
+    };
+    use ciris_persist::ask::produce::FileBody as Body;
+    let w = Box::pin(private_pair(0xc0)).await;
+    let (a, b) = (&w.na.live.store, &w.nb.live.store);
+    let (na, nb, nx) = (
+        PeerRef::new(&w.na.pen.iss),
+        PeerRef::new(&w.nb.pen.iss),
+        PeerRef::new(&w.nx.pen.iss),
+    );
+    // Each node's own key is the key the gates are asked as.
+    assert_eq!(a.engine.local_derived_key_id().await.unwrap(), w.na.pen.iss);
+    assert_eq!(b.engine.local_derived_key_id().await.unwrap(), w.nb.pen.iss);
+    for (s, k) in [(a, &w.ra), (a, &w.rb), (b, &w.ra), (b, &w.rb)] {
+        let m = s.engine.federation_directory();
+        assert!(
+            !m.edition2_statements_about(
+                ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY,
+                &k.pen.iss
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+            "both room keys are held on both member nodes"
+        );
+    }
+
+    // RA posts a 20,000-byte file in the private room from its node A.
+    let big: Vec<u8> = (0..20_000u32)
+        .map(|i| u8::try_from(i % 241).unwrap())
+        .collect();
+    let id = BlobId(Sha256::digest(&big).into());
+    let d = digest_text(&big);
+    let blind = file_row(
+        &w.ra.pen,
+        ProduceAddress::Digest(&d),
+        big.len() as u64,
+        None,
+        &Body::Private {
+            epoch: 0,
+            minter: &w.ra.pen.iss,
+            sealed: b"sealed descriptor",
+        },
+        &ContentFacts {
+            kind: GroupKind::Community,
+            group: &w.group,
+            head: &w.founding.0,
+            prev: None,
+            further_prev: &[],
+            answers: None,
+            voice: RoomVoice::Private(&w.head_a.0),
+            asserted_at_ms: now_ms(),
+        },
+    )
+    .expect("a private file row");
+    let statement =
+        w.ra.live
+            .store
+            .engine
+            .sign_blind_draft(&blind)
+            .await
+            .expect("the room key signs");
+    let (file_id, row) = a.id_of(&statement).await.unwrap().expect("ids");
+    let put = a.put(Arc::from(&statement[..]), None).await.expect("put");
+    assert_eq!(put, PutOutcome::Admitted, "the file row is admitted on A");
+    adopt_bytes(a, &row, &big).await;
+    let link = |whole_size| BlobLink {
+        shaped: false,
+        whole_size,
+    };
+
+    // A holds the bytes and the row but has no receipt: it waits. (A wait on
+    // its own receipt is past the audience question: the member's node is in
+    // the file's audience.)
+    let first = a
+        .may_offer_blob(&nb, &id, &link(20_000), true)
+        .await
+        .unwrap();
+    println!("persist_adapter_private may_offer_blob(A->NB, no receipt) -> {first:?}");
+    assert_eq!(first, BlobVerdict::Wait(BlobWait::OwnReceiptPending));
+    // The bytes are not held: refused by name, before the receipt is read.
+    assert_eq!(
+        a.may_offer_blob(&nb, &id, &link(20_000), false)
+            .await
+            .unwrap(),
+        BlobVerdict::Refuse(RefusalName::new(BLOB_WORD_BYTES_NOT_HELD))
+    );
+    // A private room's receipt is the room key's: the port hands it to the
+    // host, which signs it with RA (A's room key) and puts it.
+    let own = a
+        .own_blob_receipt(&row, &id, ReceiptState::Here)
+        .await
+        .expect("an answer");
+    assert!(
+        matches!(own, OwnReceipt::ToHost),
+        "a private room's receipt is the room key's: {own:?}"
+    );
+    let receipt_a = host_signs_receipt(&w.na, &w.ra, &w.head_a, &row).await;
+    assert_eq!(
+        a.may_offer_blob(&nb, &id, &link(20_000), true)
+            .await
+            .unwrap(),
+        BlobVerdict::Go
+    );
+
+    // B holds the file row and not A's receipt: refused.
+    deliver(&w.na, &w.nb, &file_id).await;
+    assert_eq!(
+        b.may_receive_blob(&na, &id, &link(20_000)).await.unwrap(),
+        BlobVerdict::Refuse(RefusalName::new(BLOB_WORD_SENDER_NO_RECEIPT))
+    );
+    // The receipt reaches B: the blob may be taken.
+    deliver(&w.na, &w.nb, &receipt_a).await;
+    assert_eq!(
+        b.may_receive_blob(&na, &id, &link(20_000)).await.unwrap(),
+        BlobVerdict::Go
+    );
+    // The size is the file's: a link that states 16,384 is a file with no blob.
+    assert_eq!(
+        b.may_receive_blob(&na, &id, &link(16_384)).await.unwrap(),
+        BlobVerdict::Refuse(RefusalName::new(BLOB_WORD_BYTES_IN_ROW))
+    );
+    // A shaped link refuses the bytes of a large file by the plane's word.
+    let shaped = BlobLink {
+        shaped: true,
+        whole_size: 20_000,
+    };
+    assert_eq!(
+        b.may_receive_blob(&na, &id, &shaped).await.unwrap(),
+        BlobVerdict::Refuse(RefusalName::new("too_large"))
+    );
+
+    // B keeps the bytes; its own receipt is RB's (B's room key), signed by
+    // the host; then B may offer to A.
+    adopt_bytes(b, &row, &big).await;
+    assert!(matches!(
+        b.own_blob_receipt(&row, &id, ReceiptState::Here)
+            .await
+            .expect("an answer"),
+        OwnReceipt::ToHost
+    ));
+    assert_eq!(
+        b.may_offer_blob(&na, &id, &link(20_000), true)
+            .await
+            .unwrap(),
+        BlobVerdict::Wait(BlobWait::OwnReceiptPending)
+    );
+    let _ = host_signs_receipt(&w.nb, &w.rb, &w.head_b, &row).await;
+    assert_eq!(
+        b.may_offer_blob(&na, &id, &link(20_000), true)
+            .await
+            .unwrap(),
+        BlobVerdict::Go
+    );
+
+    // A stranger's node is not in a private room's file audience: refused by
+    // name both ways, though it holds a key record on both stores.
+    for s in [a, b] {
+        let _ = s.put(Arc::from(&w.nx.record[..]), None).await;
+    }
+    let out = a
+        .may_offer_blob(&nx, &id, &link(20_000), true)
+        .await
+        .unwrap();
+    println!("persist_adapter_private may_offer_blob(A->NX) -> {out:?}");
+    assert_eq!(out, BlobVerdict::Refuse(RefusalName::new("not_audience")));
+    let inn = b.may_receive_blob(&nx, &id, &link(20_000)).await.unwrap();
+    println!("persist_adapter_private may_receive_blob(NX->B) -> {inn:?}");
+    assert!(matches!(inn, BlobVerdict::Refuse(_)), "{inn:?}");
+}
