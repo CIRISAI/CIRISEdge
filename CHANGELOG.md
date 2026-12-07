@@ -2,6 +2,56 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.1.0 (unreleased)
+
+47.1.0 adopts persist 62.2.0 (untagged, pinned by rev `70c6ac6d`): the reads that move large
+files between more than two holders (CIRISPersist#1283, #1292).
+
+### Added
+- **Chunked files on the real store, between any holders** (CIRISEdge#1063). The holder list
+  (`holders_of`), the owed list (`owed_blobs`) and "received by" (`received_by`) are the
+  store's reads, no longer a named wait. A pull of a chunked file takes chunks from every
+  holder the store lists; before the file's manifest is held it asks the linked peers the
+  row's audience allows, as before.
+- **A file this node dropped is not pulled again.** The owed list leaves out a file whose
+  root object carries this node's own `none` with no later `here` (persist's reading), so an
+  evicted file is not fetched back by the owed scan. A host that wants it back pulls it.
+- **A pull's want moves to another holder at the first silence** (CIRISEdge#1072): a want with
+  no piece for the silence time is asked again of its holder and also of another holder with
+  room, under its own tag; the first to verify wins and the other is cancelled. Before, the
+  pull waited on the quiet holder until it was retired (three silences).
+- **The owed scan has a size bound per node** (`BlobWireConfig::owed_max`, passed to the
+  store as `max_size`). By default it follows the node's device class: 16 MiB on a phone, no
+  bound otherwise. A host still pulls any file by name.
+
+### Changed
+- **The owed scan runs at most once per 30 s** (`BlobWireConfig::owed_scan_every_ms`): store
+  changes inside the interval are one scan when it is up, and a newly linked peer is one scan
+  at once. Each scan reads on from where the last one stopped. Persist's owed read scans
+  every file row, so a scan on every store change cost a full scan each time.
+- **A chunked file's plan states its plaintext size** (`PlanHead::plain_len`,
+  `ChunkEntry::plain_len`) and its stored size apart. They differ for a private room's file;
+  the plaintext size was reported as the stored size. A pull's progress counts plaintext
+  bytes; the gates and the shaped tier's bound read the file row's (stored) size.
+- **A puller signs its own `here` for a chunked file's manifest** as well as for each chunk,
+  so the store lists it as a holder and as having received the file.
+- **`StorePort::owed_blobs` takes `max_size`** (`None`: no bound). A store port implementation
+  outside edge adds the argument.
+
+### Fixed
+- **A restarted holder serves the chunks of the files it holds.** Edge kept which file a
+  chunk belongs to in memory; after a restart a holder answered a chunk as not held and its
+  gate refused it as having no file row. The store's `file_blobs_of` now answers on every
+  call. Only a stream's address (how a manifest is asked for) is remembered, and it is learned
+  again from the first ask that names the row.
+- **A serve no longer loads a blob to learn its length** (CIRISEdge#1069): the store's
+  `blob_len` answers it without the body.
+- **A pull ends by name where it parked without end** (CIRISEdge#1068): a plan entry over the
+  wire limit ends it `chunk_over_wire_limit`, and a held row that is not a file ends it
+  `blob_row_not_a_file` (a row not held yet is still a wait).
+- **A chunk repeated in one file is kept at every position its manifest names**, so the file
+  is whole at the receiver.
+
 ## 47.0.3
 
 47.0.3 is 47.0.2 re-pinned to persist **v62.1.1**, with fixes found in the 0.6 rollout. Persist

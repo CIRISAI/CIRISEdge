@@ -21,13 +21,14 @@ reading that code, not from earlier reports. Where a state changed since 47.0.0 
   (`may_receive`, and `may_receive_many` in one read per feed page), the route reads
   (`node_route`, `node_at`, `routes_changed_since`, and `transit_key`, which `Mesh::start` asks
   so a node starts only on a node key's own route), the seat reads (`room_member`, `node_member`,
-  `room_of_key`), `accord_set`, and the blob verbs for inline files. Each feed item carries the
+  `room_of_key`), `accord_set`, and the blob verbs for inline and chunked files, with the holder
+  list, the owed list and "received by" (47.1.0, persist 62.2.0). Each feed item carries the
   row's family as persist names it (`FeedItem.family`, persist 62.0.2); edge reads no family off
-  a row. It answers `Unavailable` for `may_show_address`, `audience`, `holders_of`, `owed_blobs`
-  and `received_by`, and leaves `since_class`, `admit_dialled_hello`, `record_dial_hints` and
-  `admit_contact_owner` at their trait defaults, which answer `Unavailable`. So on the real
-  store chunked files, the direct-link standing check, the contact-code dial and the per-class
-  feed wait on persist; each answers a named wait, never a refusal.
+  a row. It answers `Unavailable` for `may_show_address` and `audience`, and leaves
+  `since_class`, `admit_dialled_hello`, `record_dial_hints` and `admit_contact_owner` at their
+  trait defaults, which answer `Unavailable`. So on the real store the direct-link standing
+  check, the contact-code dial and the per-class feed wait on persist; each answers a named
+  wait, never a refusal.
 - **Every runtime hookup is wired.** The cores in `src/mesh/wire/` (accord budget, contact
   codes, direct links, pacer, pairing, rooms, blobs, calls, mailbox, shaping, hidden groups) are
   called by `src/mesh/node.rs` or `src/mesh/peer.rs`. Several are on only when the host
@@ -230,7 +231,9 @@ Without `WireConfig::direct` the runtime refuses a direct-link proposal at once 
 | 10.1 | Small files inside their rows | DRIVEN | `src/mesh/replicate.rs` | `bytes_applied_at_the_receiver_equal_bytes_put_at_the_sender_for_a_64_kib_row` |
 | 10.2 | The blob plane: frames, pull core, serve core, host handle (`MeshHandle::blobs`), when `WireConfig::blob` is set | DRIVEN when configured | `src/blob/`, `src/mesh/wire/blob.rs` | `node_a_published_blob_is_pulled_by_the_other_node_through_the_handle_and_a_counts_the_serve` |
 | 10.3 | Inline files on the real store (at most 1 MiB): the adapter serves the blob verbs on persist's file calls | DRIVEN when configured | `src/store_port/persist/blobs.rs` | tests in `src/store_port/persist/live_blobs.rs` |
-| 10.4 | Chunked files, holder and owed lists, and receipts on the real store | ABSENT | | |
+| 10.4 | Chunked files on the real store (47.1.0, persist 62.2.0): plan and chunk list with the stored and the plaintext lengths (`Engine::file_plan`, `file_chunks`), a digest's file rows read from the store on every call (`file_blobs_of`; a restarted holder serves), lengths read without the body (`blob_len`), manifest and chunks kept by `put_file_manifest` / `put_file_chunk` | DRIVEN when configured | `src/store_port/persist/blobs/chunks.rs` | `store_port_live_files_a_restarted_adapter_serves_a_chunked_file_it_holds`, `a_chunked_file_of_several_mib_moves_between_two_real_stores_from_a_restarted_holder`, `persist_adapter_a_2_mib_file_moves_in_chunks_between_two_offering_nodes` |
+| 10.5 | The holder list (`holders_of`: node keys with a `here` in force for the file's manifest or blob), "received by" (`received_by`), and a multi-holder chunk pull that takes chunks from every holder the store lists (47.1.0) | DRIVEN when configured | `src/store_port/persist/blobs.rs`, `src/mesh/wire/blob.rs` | `store_port_live_files_the_holder_list_the_owed_list_and_received_by`, `a_chunked_file_is_pulled_from_both_holders_the_store_lists` |
+| 10.6 | The owed scan on the real store (`owed_blobs` from `Engine::owed_files`): at most once per 30 s, store changes coalesced, once at once when a new peer links; a size bound per node (`BlobWireConfig::owed_max`; by device class a phone's is 16 MiB, otherwise none) (47.1.0) | DRIVEN when configured | `src/mesh/wire/blob.rs` | `the_owed_scan_runs_once_per_interval_and_once_when_a_peer_links`, `an_owed_file_over_the_bound_is_not_pulled` |
 
 ## 11. Hidden groups
 
@@ -332,9 +335,9 @@ Each checked against the code at `643cd480` unless it says "per persist".
 - A call's epoch key reaches edge's room-key store only when the host installs the grant (`RoomsWire::install_room_grant`); edge parses no row, so it does not see a grant row land. A host installs grants as it reads them from the store's admission feed.
 - The replication want timeout is 20 s on an unshaped link. On a shaped link it grows with the link's agreed rate (the base plus the time the rate needs for the rows in flight at an assumed 4,096 bytes each, at most 120 s), because a row in cells takes longer than a plain one. A Have does not carry a row's size, so one large row (up to 64 KiB) on the slowest shaped class can still outlast the timeout and be served twice; the second copy is counted `mesh_row_duplicate` and not applied, and a row that answers a want already given up is taken, never counted unsolicited. A radio interface is not rate-aware yet.
 - A new replication session asks the store `may_receive` for each item of its first feed page before it reads the peer's first frame, so the first exchange after link-up is slow on a large feed.
-- On the real store the blob verbs serve INLINE files only (a file row with a digest, at most 1 MiB): plan, serve check, get, adopt, plain read of a public file, and assembly in parts. A chunked file, the list of holders, the list of owed files and delivery receipts are not served by persist 62.0 and answer a named wait. A private file is never opened by the store: a plain read of one is refused (`blob_sealed_not_plain`). A withdrawn file's bytes are cut by the store when the author's withdraw is admitted. The bytes of a finished blob are parked by the store itself (64 MiB in all, at most 1 MiB each, ten minutes, in memory) and kept when a file row naming their digest is admitted through either put; a full park is a wait (`blob_park_full`). A statement the store holds on a key answers `waits_on_key_covering_record` or `waits_on_key_proof` to `held_reason`.
+- On the real store the blob verbs serve inline files (a file row with a digest, at most 1 MiB) and chunked files (47.1.0): plan, serve check, get, adopt, plain read of a public file, assembly in parts (inline only), the holder list, the owed list and "received by". A holder list is read only once the file's manifest is held here (a receipt names a digest, not the file row): before that the pull asks the linked peers the row's audience allows. A pull moves to another holder when one misses a chunk, and asks another holder too at a want's first silence (CIRISEdge#1072). A file this node dropped (its own `none` in force) is not on the owed list. The owed list, the holder list and a digest's file rows are reads persist marks slow (they scan the file rows). A private file is never opened by the store: a plain read of one is refused (`blob_sealed_not_plain`). A withdrawn file's bytes are cut by the store when the author's withdraw is admitted. The bytes of a finished blob are parked by the store itself (64 MiB in all, at most 1 MiB each, ten minutes, in memory) and kept when a file row naming their digest is admitted through either put; a full park is a wait (`blob_park_full`). A statement the store holds on a key answers `waits_on_key_covering_record` or `waits_on_key_proof` to `held_reason`.
 - On the real store the direct-link standing check and the contact-code dial wait on persist verbs the adapter does not serve yet (`Unavailable`, a named wait).
-- Edge is pinned to persist `v62.1.0` (tag) and CIRISVerify `v23.15.0` (tag); CIRISKernel 0.6.22 comes through persist, and edge reaches the kernel only through persist.
+- Edge is pinned to persist 62.2.0 by rev (`70c6ac6d`, untagged; 47.1.0) and CIRISVerify `v23.15.0` (tag); CIRISKernel 0.6.22 comes through persist, and edge reaches the kernel only through persist.
 - This document was read at an earlier tree (see the top). What 47.0.1 added after it, and its own known limits, are in `docs/RELEASE_NOTES.md`.
 
 ## What is retired, and what serves each purpose now
