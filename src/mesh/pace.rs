@@ -657,6 +657,15 @@ impl MemEgress {
         lock(&self.sent).clone()
     }
 
+    /// The units handed over from the `from`-th on (a pump that reads only
+    /// what is new, without copying the whole history each time).
+    #[must_use]
+    pub fn sent_since(&self, from: usize) -> Vec<(u64, Queued)> {
+        lock(&self.sent)
+            .get(from..)
+            .map_or_else(Vec::new, <[_]>::to_vec)
+    }
+
     /// Units dropped, with the reason.
     #[must_use]
     pub fn dropped_units(&self) -> Vec<(Queued, &'static str)> {
