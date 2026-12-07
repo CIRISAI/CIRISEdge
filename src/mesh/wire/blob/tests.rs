@@ -227,15 +227,15 @@ impl World {
                             r.to.on_frame(r.to_link, Some(r.from_peer.clone()), bf);
                         }
                     }
-                    let sent = r.egress.sent();
-                    for (_, q) in sent.iter().skip(r.seen) {
+                    let sent = r.egress.sent_since(r.seen);
+                    for (_, q) in &sent {
                         if q.link == r.from_link {
                             if let Some(Frame::Blob(bf)) = unit_frame(q) {
                                 r.to.on_frame(r.to_link, Some(r.from_peer.clone()), bf);
                             }
                         }
                     }
-                    r.seen = sent.len();
+                    r.seen += sent.len();
                     r.egress.release_all();
                     ml.fetch_max(r.gate.outstanding_on(r.from_link), Ordering::Relaxed);
                     mn.fetch_max(r.gate.outstanding(), Ordering::Relaxed);
@@ -719,8 +719,8 @@ fn connect(
                         r.to.on_frame(r.to_link, Some(r.from_peer.clone()), bf);
                     }
                 }
-                let sent = r.egress.sent();
-                for (_, q) in sent.iter().skip(r.seen) {
+                let sent = r.egress.sent_since(r.seen);
+                for (_, q) in &sent {
                     if q.link == r.from_link {
                         if let Some(Frame::Blob(bf)) = unit_frame(q) {
                             n.fetch_add(1, Ordering::Relaxed);
@@ -728,7 +728,7 @@ fn connect(
                         }
                     }
                 }
-                r.seen = sent.len();
+                r.seen += sent.len();
                 r.egress.release_all();
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1903,6 +1903,15 @@ async fn produced_file(
     (row, addr, plan, bytes)
 }
 
+/// A node's counts, each token with how often it was counted.
+fn tally(n: &Node) -> std::collections::BTreeMap<&'static str, usize> {
+    let mut m = std::collections::BTreeMap::new();
+    for t in n.counts.lock().unwrap().iter() {
+        *m.entry(*t).or_insert(0) += 1;
+    }
+    m
+}
+
 /// The whole file as `n`'s store reads it for `viewer`.
 async fn whole_file(n: &RealNode, row: &RowId, viewer: &PeerRef, len: usize) -> Vec<u8> {
     match n
@@ -1952,8 +1961,8 @@ async fn a_chunked_file_of_several_mib_moves_between_two_real_stores_from_a_rest
             *progress.borrow(),
             b.store.blob_plan(&row).await,
             b.store.holders_of(&row).await,
-            an.counts.lock().unwrap(),
-            bn.counts.lock().unwrap()
+            tally(&an),
+            tally(&bn)
         );
     };
     assert_eq!(
