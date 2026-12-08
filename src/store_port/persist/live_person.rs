@@ -136,14 +136,14 @@ async fn serving() -> (RealNode, RealNode, RealNode, Vec<u8>, Vec<u8>) {
 
 /// Would catch a person fetch that leaves the contact request nothing to send
 /// to: a user code's one fetch, for the owner's identity, brings the owner's
-/// key record and the owner bindings (persist 62.0.3 `person_rows`: the
-/// identity's own keys' open rows and its live devices' occurrences, plus rows
-/// addressed to the peer). The owned node's key record and route are authored
-/// by the NODE key, which is not one of the person's keys, so they are not in
-/// this page: they come from the dial (`admit_dialled_hello` / the pre-seal
-/// answer) or from a node-code fetch (the next test).
+/// key record and the owner bindings, AND the owned node's federation rows
+/// (its key record and its route). Persist 62.3.2 pages the owned node's rows
+/// with the person's: a contact added through a forwarder has no dial to learn
+/// them from, and a reach needs the node's occurrence (CIRISServer#949). Before
+/// 62.3.2 the node's rows were left out, and the fetch answered a stranger
+/// nothing.
 #[tokio::test]
-async fn persist_adapter_a_user_code_fetch_brings_the_owner_key_record_and_bindings_not_the_nodes_own_rows(
+async fn persist_adapter_a_user_code_fetch_brings_the_owner_rows_and_the_owned_nodes_key_record_and_route(
 ) {
     let (s, u, c, by_owner, by_node) = serving().await;
     let page = s
@@ -156,17 +156,10 @@ async fn persist_adapter_a_user_code_fetch_brings_the_owner_key_record_and_bindi
         ("the owner's key record", &u.record),
         ("the owner's binding voice", &by_owner),
         ("the node's binding voice", &by_node),
+        ("the owned node's key record", &c.record),
+        ("the owned node's route", &c.route),
     ] {
         assert!(got.contains(&sid(bytes)), "{what} is listed: {page:?}");
-    }
-    for (what, bytes) in [
-        ("the node's key record", &c.record),
-        ("the node's route", &c.route),
-    ] {
-        assert!(
-            !got.contains(&sid(bytes)),
-            "{what} is the node's own row, not the person's: {page:?}"
-        );
     }
     // Ascending by row id, and a row's statements ascend.
     assert!(page.rows.windows(2).all(|w| w[0].row < w[1].row));
@@ -178,13 +171,20 @@ async fn persist_adapter_a_user_code_fetch_brings_the_owner_key_record_and_bindi
     let (st, body) = h.serve(&stranger(), &encode_request(&u.key, None)).await;
     assert_eq!(st, Status::Ok);
     let answer = decode_answer(&body).unwrap();
-    // U holds no device occurrence here, so the handler's reachability rule
-    // (an ownership row AND an occurrence) answers as for an unknown identity:
-    // Ok and empty. The persist page above is not what a stranger is told.
-    assert!(
-        answer.entries.is_empty() && answer.next.is_none(),
-        "{answer:?}"
-    );
+    // The owned node's route is an occurrence in the page, so the handler's
+    // reachability rule (an ownership row AND an occurrence) holds: a stranger
+    // is told the page, and can reach the person through its node. Before
+    // persist 62.3.2 the page had no occurrence and this answered empty.
+    let told: Vec<StatementId> = answer.entries.iter().map(|(i, _)| *i).collect();
+    for (what, bytes) in [
+        ("the owner's key record", &u.record),
+        ("the owner's binding voice", &by_owner),
+        ("the owned node's key record", &c.record),
+        ("the owned node's route", &c.route),
+    ] {
+        assert!(told.contains(&sid(bytes)), "{what} is told: {answer:?}");
+    }
+    assert!(answer.next.is_none(), "{answer:?}");
 }
 
 /// Would catch a node code that needs more than its node's rows: one fetch for
