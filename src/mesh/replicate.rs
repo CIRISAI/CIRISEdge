@@ -28,10 +28,16 @@
 //!    an id for the session.
 //! 5. **Miss.** Free the slots and want again after the peer's hint, clamped,
 //!    and never give up: a `Miss` is "not available now".
-//! 6. **Timeout.** A want with no answer in `want_timeout_ms` (longer on a
-//!    shaped link, by the time the rows in flight take to cross it) is sent once
-//!    more, then owed: wanted again with backoff for as long as the session
-//!    lives. A wanted statement is never dropped on timeout.
+//! 6. **Timeout.** A want is late when the peer has sent no wanted row for
+//!    `want_timeout_ms` (longer on a shaped link, by the time the rows in
+//!    flight take to cross it), counted from the want or from the last wanted
+//!    row, whichever is later: a peer still delivering a batch is answering.
+//!    A want out for `want_timeout_max_ms` is late whatever else came. A late
+//!    want is sent once more, then owed: wanted again with backoff for as
+//!    long as the session lives. A wanted statement is never dropped on
+//!    timeout, and its row is taken whenever it comes (owed, being checked
+//!    against the store, or queued to be wanted again:
+//!    `mesh_row_late_accepted`).
 //! 7. **Advertise never stalls.** When the retry set of `Waiting` items is
 //!    full, the feed keeps moving. The overflowing item is dropped from
 //!    memory and only the earliest place to read the feed again from is kept;
@@ -46,8 +52,12 @@
 //!    the feed walk reads a class 0 or 1 item past the highest cursor it has
 //!    completed (a fresh row, not a re-read) while the set is not empty (or
 //!    has overflowed), one re-ask is owed. Triggers coalesce: at most one pass
-//!    begins per `reask_min_interval_ms`, and any number of triggers during a
-//!    pass or inside the interval make exactly one more pass after it.
+//!    begins per gap, and any number of triggers during a pass or inside the
+//!    gap make exactly one more pass after it. The gap is
+//!    `reask_min_interval_ms`; from the third pass in a row that finds
+//!    nothing newly allowed (a burst of changes during a catch-up) it doubles,
+//!    up to `reask_max_interval_ms`, and it is the shortest again after a pass
+//!    that found a `Yes`, on a new link, and after a quiet time.
 //!    A pass asks every withheld id again (`AskMayReceiveMany`, within
 //!    `max_pending_asks`): `Yes` is advertised, `No` stays withheld and is not
 //!    asked again until the next trigger, `Waiting` joins the retry set. A
@@ -135,6 +145,10 @@ pub const TOKEN_ROW_UNSOLICITED: &str = "mesh_row_unsolicited";
 /// a late second copy of a row this session already took (the peer served two
 /// Wants for it). Not a fault and not unsolicited.
 pub const TOKEN_ROW_DUPLICATE: &str = "mesh_row_duplicate";
+/// Count: a row that came after its want had timed out (the statement was
+/// owed, being checked against the store, or queued to be wanted again) was
+/// taken as the answer it is.
+pub const TOKEN_ROW_LATE_ACCEPTED: &str = "mesh_row_late_accepted";
 /// Count: a `Row` with the same id and different bytes; both go to the store.
 pub const TOKEN_ROW_HEADER_VARIANT: &str = "mesh_row_header_variant";
 /// Count: the store admitted a received row.
@@ -325,6 +339,12 @@ pub struct ReplicateConfig {
     pub max_withheld: usize,
     /// Shortest time between the starts of two re-ask passes, in milliseconds.
     pub reask_min_interval_ms: u64,
+    /// Longest time between the starts of two re-ask passes, in milliseconds.
+    /// From the third pass in a row that finds nothing newly allowed (a burst
+    /// of store changes during a catch-up) the gap doubles from
+    /// `reask_min_interval_ms` up to this. It returns to the shortest when a
+    /// pass finds a `Yes`, on a new link, or after a quiet time.
+    pub reask_max_interval_ms: u64,
     /// Most ids being served at once.
     pub max_serving: usize,
     /// Most statements owed (the store answered `Waiting`). Past it no new
@@ -389,6 +409,7 @@ impl Default for ReplicateConfig {
             max_pending_asks: 256,
             max_withheld: 1_024,
             reask_min_interval_ms: 1_000,
+            reask_max_interval_ms: 30_000,
             max_serving: 512,
             max_owed: 1_024,
             class0_reserve: 16,
@@ -924,6 +945,15 @@ pub struct PeerSession {
     /// A re-ask pass has questions queued or outstanding.
     reask_active: bool,
     reask_last_ms: Option<u64>,
+    /// Re-ask passes in a row that found nothing newly allowed. The first two
+    /// keep the shortest gap (a change that lands during or just after a pass
+    /// is asked about promptly); from the third the gap doubles.
+    reask_fruitless: u32,
+    /// Whether the pass in progress turned an id to `Yes`.
+    reask_found: bool,
+    /// When a wanted row last arrived on this link: a want is late only when
+    /// the peer has sent no wanted row for the want timeout.
+    last_row_ms: u64,
     asks: BTreeMap<StatementId, VecDeque<(Purpose, u64)>>,
     /// Counts every change that can turn a `No` into a `Yes` (a wake from the
     /// store, a fresh class 0 or 1 feed item). Each ask records it when issued.
@@ -1020,6 +1050,9 @@ impl PeerSession {
             link_rate: None,
             reask_active: false,
             reask_last_ms: None,
+            reask_fruitless: 0,
+            reask_found: false,
+            last_row_ms: 0,
             asks: BTreeMap::new(),
             change_gen: 0,
             ask_total: 0,
@@ -1151,6 +1184,8 @@ impl PeerSession {
         self.clear_accord_state();
         self.readv_interval = self.cfg.readvertise_ms;
         self.readv_due = self.now.saturating_add(self.readv_interval);
+        self.reask_fruitless = 0;
+        self.last_row_ms = self.now;
         self.set_more_all();
         // Pages advertised on an earlier link and not yet repeated may have
         // died with it (a `Have` has no acknowledgement). Advertise them again
@@ -1380,12 +1415,23 @@ impl PeerSession {
         }
         self.release_due_owed(a);
         // Wants with no answer.
+        // A want is late when the peer has sent no wanted row for the timeout
+        // (counted from the want, or from the last wanted row if that is
+        // later): a peer that is still delivering a batch is answering, however
+        // long the batch takes on a slow path. A want that has waited the
+        // longest timeout is late whatever else arrived.
         let now = self.now;
         let timeout = self.want_timeout();
+        let longest = self.cfg.want_timeout_max_ms.max(timeout);
+        let last_row = self.last_row_ms;
         let late: Vec<StatementId> = self
             .wanted
             .iter()
-            .filter(|(_, w)| w.applying.is_empty() && now.saturating_sub(w.sent_at) > timeout)
+            .filter(|(_, w)| {
+                w.applying.is_empty()
+                    && (now.saturating_sub(w.sent_at.max(last_row)) > timeout
+                        || now.saturating_sub(w.sent_at) > longest)
+            })
             .map(|(id, _)| *id)
             .collect();
         let mut again: Vec<(u8, frame::StatementId)> = Vec::new();
@@ -1929,9 +1975,16 @@ impl PeerSession {
         if !self.reask_wanted || self.reask_active || !self.link_up {
             return;
         }
+        // After a quiet time the gap starts again from the shortest.
+        if self.reask_last_ms.is_some_and(|t| {
+            self.now.saturating_sub(t) >= self.cfg.reask_max_interval_ms.saturating_mul(2)
+        }) {
+            self.reask_fruitless = 0;
+        }
+        let gap = self.reask_gap();
         if self
             .reask_last_ms
-            .is_some_and(|t| self.now.saturating_sub(t) < self.cfg.reask_min_interval_ms)
+            .is_some_and(|t| self.now.saturating_sub(t) < gap)
         {
             return;
         }
@@ -1947,12 +2000,26 @@ impl PeerSession {
             count(a, TOKEN_ADVERTISE_REASK_REWALK);
             let from = self.readv_from;
             self.rewind(from, a);
+            // A re-walk reads the whole feed: it counts as a pass that found
+            // nothing, so a run of them waits longer each time.
+            self.reask_fruitless = self.reask_fruitless.saturating_add(1);
             return;
         }
         for w in self.withheld.values_mut() {
             w.state = ReaskState::Queued;
         }
+        self.reask_found = false;
         self.reask_active = true;
+    }
+
+    /// The gap the next re-ask pass waits after the last one began:
+    /// `reask_min_interval_ms`, doubled for each fruitless pass after the
+    /// second, up to `reask_max_interval_ms`.
+    fn reask_gap(&self) -> u64 {
+        let min = self.cfg.reask_min_interval_ms;
+        let top = self.cfg.reask_max_interval_ms.max(min);
+        let shift = self.reask_fruitless.saturating_sub(2).min(20);
+        min.saturating_mul(1u64 << shift).min(top)
     }
 
     /// Ask the queued withheld ids, within the room left under
@@ -1984,6 +2051,14 @@ impl PeerSession {
         }
         if self.withheld.values().all(|w| w.state == ReaskState::Idle) {
             self.reask_active = false;
+            // A pass that found nothing newly allowed makes the next one wait
+            // longer (a burst of changes during a catch-up); one that found a
+            // `Yes` keeps the shortest gap.
+            if self.reask_found {
+                self.reask_fruitless = 0;
+            } else {
+                self.reask_fruitless = self.reask_fruitless.saturating_add(1);
+            }
         }
     }
 
@@ -2012,6 +2087,7 @@ impl PeerSession {
                 // out; the answer is still taken.
                 let class = self.forget_withheld(id).unwrap_or(2);
                 self.out_have.push((id, class));
+                self.reask_found = true;
                 count(a, TOKEN_ADVERTISE_REASK_YES);
             }
             MayReceive::No(_) => {
@@ -2481,13 +2557,25 @@ impl PeerSession {
             }
         }
         if !self.wanted.contains_key(&id) {
-            if let Some(o) = self.owed.remove(&id) {
+            // The same holds while the store is being asked whether it kept
+            // the owed statement, and while it waits in the backlog to be
+            // wanted AGAIN (its attempts are counted): this session asked for
+            // it. A row for an id only advertised, never wanted, is not taken.
+            let late = if let Some(o) = self.owed.remove(&id) {
+                Some((o.class, o.attempts))
+            } else if let Some(c) = self.owed_checking.remove(&id) {
+                Some(c)
+            } else {
+                self.take_requeued(id)
+            };
+            if let Some((class, attempts)) = late {
+                count(a, TOKEN_ROW_LATE_ACCEPTED);
                 self.wanted.insert(
                     id,
                     WantState {
-                        class: o.class,
+                        class,
                         sent_at: self.now,
-                        attempts: o.attempts,
+                        attempts,
                         retried: true,
                         applying: Vec::new(),
                         once: false,
@@ -2514,6 +2602,7 @@ impl PeerSession {
             count(a, TOKEN_ROW_HEADER_VARIANT);
         }
         w.applying.push(Arc::clone(statement));
+        self.last_row_ms = self.now;
         self.note_recent_row(id);
         a.push(Action::CountBy {
             token: TOKEN_ROW_RECEIVED,
@@ -2528,6 +2617,23 @@ impl PeerSession {
             statement_id: id,
             bytes: Arc::clone(statement),
         });
+    }
+
+    /// Take `id` out of the backlog if it waits there to be wanted again (a
+    /// want of it timed out before). An id never wanted stays queued.
+    fn take_requeued(&mut self, id: StatementId) -> Option<(u8, u32)> {
+        if !self.backlog_set.contains(&id) {
+            return None;
+        }
+        for class in 0..=frame::MAX_CLASS {
+            let q = &mut self.backlog[usize::from(class)];
+            if let Some(i) = q.iter().position(|(x, n)| *x == id && *n > 0) {
+                let (_, attempts) = q.remove(i)?;
+                self.backlog_set.remove(&id);
+                return Some((class, attempts));
+            }
+        }
+        None
     }
 
     /// A `Row` nobody asked for. In the first-frames window it is an accord
@@ -3236,10 +3342,14 @@ impl PeerSession {
         for w in self.retry.values().filter(|w| !w.asking) {
             note(w.due_ms);
         }
+        let longest = self.cfg.want_timeout_max_ms.max(self.want_timeout());
         for w in self.wanted.values().filter(|w| w.applying.is_empty()) {
+            let idle = w
+                .sent_at
+                .max(self.last_row_ms)
+                .saturating_add(self.want_timeout());
             note(
-                w.sent_at
-                    .saturating_add(self.want_timeout())
+                idle.min(w.sent_at.saturating_add(longest))
                     .saturating_add(1),
             );
         }
@@ -3251,7 +3361,7 @@ impl PeerSession {
         }
         if self.reask_wanted && !self.reask_active {
             if let Some(last) = self.reask_last_ms {
-                let at = last.saturating_add(self.cfg.reask_min_interval_ms);
+                let at = last.saturating_add(self.reask_gap());
                 if at > self.now {
                     note(at);
                 }
@@ -6703,6 +6813,240 @@ mod tests {
         let acts = st.changed(&mut s);
         assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 1, "{acts:?}");
         assert!(have_ids(&acts).contains(&sid(1)));
+    }
+
+    // ---- a slow path: late rows and a peer still delivering ----
+
+    fn have_of(ids: &[StatementId]) -> Frame {
+        Frame::Have {
+            entries: ids
+                .iter()
+                .map(|i| frame::HaveEntry {
+                    id: to_wire(*i),
+                    class: 2,
+                })
+                .collect(),
+        }
+    }
+
+    fn row_of(id: StatementId) -> Frame {
+        Frame::Row {
+            row_id: frame::RowId([9; 32]),
+            statement_id: to_wire(id),
+            statement: Arc::from(&b"late"[..]),
+        }
+    }
+
+    /// Have `ids`, the store holds none: they are wanted.
+    fn want_all(s: &mut PeerSession, ids: &[StatementId], now: u64) {
+        s.on(Event::Frame {
+            frame: &have_of(ids),
+            now_ms: now,
+        });
+        for id in ids {
+            s.on(Event::Held {
+                statement_id: *id,
+                has: false,
+            });
+        }
+    }
+
+    /// Tick until the store is asked whether it kept `id` (its want timed out
+    /// twice, it was owed, and its time came). The answer is NOT given.
+    fn until_checked(s: &mut PeerSession, id: StatementId, now: &mut u64) {
+        for _ in 0..40 {
+            *now += 1_001;
+            let acts = s.on(Event::Tick { now_ms: *now });
+            if acts
+                .iter()
+                .any(|x| matches!(x, Action::Has { statement_id } if *statement_id == id))
+            {
+                return;
+            }
+        }
+        panic!("the owed statement was never checked");
+    }
+
+    /// Catches the loop a slow path made (two NATed nodes syncing through a
+    /// seat counted hundreds of `mesh_row_unsolicited`): a row that arrives
+    /// while the store is being asked about its owed statement, or while the
+    /// statement waits in the backlog to be wanted again, was dropped as
+    /// unsolicited and wanted once more. It is the row asked for: taken,
+    /// counted late, and not wanted again. A row only advertised and never
+    /// wanted is still unsolicited.
+    #[test]
+    fn a_row_that_comes_while_its_statement_is_checked_or_queued_again_is_taken() {
+        // While the store is asked.
+        let mut s = PeerSession::new(peer_a(), fast());
+        let mut now = 0u64;
+        s.on(Event::LinkUp { now_ms: now });
+        let x = StatementId([6; 32]);
+        want_all(&mut s, &[x], now);
+        until_checked(&mut s, x, &mut now);
+        let acts = s.on(Event::Frame {
+            frame: &row_of(x),
+            now_ms: now,
+        });
+        assert_eq!(counted(&acts, TOKEN_ROW_UNSOLICITED), 0, "{acts:?}");
+        assert_eq!(counted(&acts, TOKEN_ROW_LATE_ACCEPTED), 1, "{acts:?}");
+        assert!(acts.iter().any(|a| matches!(a, Action::Apply { .. })));
+        // The store's late answer does not want it again.
+        let acts = s.on(Event::Held {
+            statement_id: x,
+            has: false,
+        });
+        assert!(wants_in(&acts).is_empty(), "{acts:?}");
+        s.on(Event::Applied {
+            statement_id: x,
+            outcome: PutOutcome::Admitted,
+        });
+        assert_eq!(s.in_flight(), 0);
+        assert_eq!(s.owed(), 0);
+
+        // While it waits in the backlog to be wanted again (one slot, taken).
+        let mut s = PeerSession::new(
+            peer_a(),
+            ReplicateConfig {
+                max_in_flight: 1,
+                ..fast()
+            },
+        );
+        let mut now = 0u64;
+        s.on(Event::LinkUp { now_ms: now });
+        let (x, y, z) = (
+            StatementId([6; 32]),
+            StatementId([7; 32]),
+            StatementId([8; 32]),
+        );
+        want_all(&mut s, &[x], now);
+        until_checked(&mut s, x, &mut now);
+        // Another want takes the slot before the store answers about x.
+        want_all(&mut s, &[y], now);
+        let acts = s.on(Event::Held {
+            statement_id: x,
+            has: false,
+        });
+        assert!(wants_in(&acts).is_empty(), "x waits for a slot: {acts:?}");
+        // z is advertised and queued, never wanted.
+        want_all(&mut s, &[z], now);
+        let acts = s.on(Event::Frame {
+            frame: &row_of(x),
+            now_ms: now,
+        });
+        assert_eq!(counted(&acts, TOKEN_ROW_UNSOLICITED), 0, "{acts:?}");
+        assert_eq!(counted(&acts, TOKEN_ROW_LATE_ACCEPTED), 1, "{acts:?}");
+        assert!(acts.iter().any(|a| matches!(a, Action::Apply { .. })));
+        let acts = s.on(Event::Frame {
+            frame: &row_of(z),
+            now_ms: now,
+        });
+        assert_eq!(counted(&acts, TOKEN_ROW_UNSOLICITED), 1, "{acts:?}");
+        assert_eq!(counted(&acts, TOKEN_ROW_LATE_ACCEPTED), 0, "{acts:?}");
+        assert!(!acts.iter().any(|a| matches!(a, Action::Apply { .. })));
+    }
+
+    /// Catches a batch on a slow path read as lost: with many wants out and
+    /// the peer delivering them one after another, each want's own clock ran
+    /// out and it was asked for a second time (the peer then serves it twice).
+    /// A want is late only when no wanted row has come for the timeout; and a
+    /// want that has waited the longest timeout is late whatever else came.
+    #[test]
+    fn a_want_is_not_late_while_the_peer_keeps_delivering() {
+        let cfg = ReplicateConfig {
+            want_timeout_max_ms: 9_000,
+            ..fast()
+        };
+        let mut s = PeerSession::new(peer_a(), cfg);
+        s.on(Event::LinkUp { now_ms: 0 });
+        let ids: Vec<StatementId> = (1..=6).map(|n| StatementId([n; 32])).collect();
+        want_all(&mut s, &ids, 0);
+        assert_eq!(s.in_flight(), 6);
+        // A row every 2 s: each want outlives the 3 s base, none is late.
+        let mut now = 0u64;
+        let mut retried = 0;
+        for id in &ids[..4] {
+            now += 2_000;
+            let mut acts = s.on(Event::Tick { now_ms: now });
+            acts.extend(s.on(Event::Frame {
+                frame: &row_of(*id),
+                now_ms: now,
+            }));
+            acts.extend(s.on(Event::Applied {
+                statement_id: *id,
+                outcome: PutOutcome::Admitted,
+            }));
+            retried += counted(&acts, TOKEN_WANT_TIMEOUT_RETRY);
+            assert!(wants_in(&acts).is_empty(), "asked again at {now}: {acts:?}");
+        }
+        assert_eq!(retried, 0);
+        assert_eq!(now, 8_000);
+        // The longest timeout (9 s) is past for the two still out, though a
+        // row came a moment ago: each is asked for once more.
+        now = 9_100;
+        let acts = s.on(Event::Tick { now_ms: now });
+        assert_eq!(counted(&acts, TOKEN_WANT_TIMEOUT_RETRY), 2, "{acts:?}");
+        // And a peer gone silent is late after the base timeout.
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        want_all(&mut s, &ids[..2], 0);
+        s.on(Event::Frame {
+            frame: &row_of(ids[0]),
+            now_ms: 2_000,
+        });
+        let acts = s.on(Event::Tick { now_ms: 4_000 });
+        assert_eq!(counted(&acts, TOKEN_WANT_TIMEOUT_RETRY), 0, "{acts:?}");
+        let acts = s.on(Event::Tick { now_ms: 5_100 });
+        assert_eq!(counted(&acts, TOKEN_WANT_TIMEOUT_RETRY), 1, "{acts:?}");
+    }
+
+    /// Catches a re-ask pass run for every store change of a catch-up (a
+    /// syncing node ran one about twice a second): while passes find nothing
+    /// newly allowed the gap between them doubles, up to
+    /// `reask_max_interval_ms`. A withheld row whose audience opens is still
+    /// advertised, within that longest gap, and the gap is then the shortest.
+    #[test]
+    fn a_burst_of_changes_with_nothing_newly_allowed_runs_ever_fewer_re_ask_passes() {
+        let mut st = Script {
+            items: vec![item(1, 2), item(2, 2)],
+            no: BTreeSet::from([sid(1), sid(2)]),
+        };
+        let mut s = PeerSession::new(peer_a(), ReplicateConfig::default());
+        let acts = st.up(&mut s, 0);
+        assert_eq!(tally(&acts, TOKEN_ADVERTISE_WITHHELD), 2);
+        // A store change every 100 ms for a minute; the answers stay `No`.
+        let mut now = 0u64;
+        let mut passes = 0;
+        while now < 60_000 {
+            now += 100;
+            let mut acts = st.tick(&mut s, now);
+            acts.extend(st.changed(&mut s));
+            passes += tally(&acts, TOKEN_ADVERTISE_REASK_PASS);
+        }
+        // Gaps of 1, 1, 1, 2, 4, 8, 16 and 30 s: eight passes, not sixty.
+        assert!((6..=9).contains(&passes), "passes in a minute: {passes}");
+        // One audience opens: it is advertised within the longest gap.
+        st.no.remove(&sid(1));
+        let end = now + 30_200;
+        let mut advertised = false;
+        while now < end && !advertised {
+            now += 100;
+            let mut acts = st.tick(&mut s, now);
+            acts.extend(st.changed(&mut s));
+            advertised = have_ids(&acts).contains(&sid(1));
+        }
+        assert!(advertised, "the opened row was never advertised");
+        // A pass that found a `Yes` puts the gap back to the shortest: the
+        // other row, opened now, goes out within about a second.
+        st.no.clear();
+        let end = now + 1_300;
+        let mut advertised = false;
+        while now < end && !advertised {
+            now += 100;
+            let mut acts = st.tick(&mut s, now);
+            acts.extend(st.changed(&mut s));
+            advertised = have_ids(&acts).contains(&sid(2));
+        }
+        assert!(advertised, "after a Yes the gap is the shortest again");
     }
 
     // ---- a late reader's re-want ----

@@ -2,6 +2,27 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.1.3 (unreleased)
+
+### Fixed
+- **A row that comes after its want timed out is taken, not dropped and asked for again.** On
+  a slow path (two NATed nodes syncing through a seat) a late row was taken only while its
+  statement was owed. Once the store was being asked about the statement, or it waited in the
+  backlog to be wanted again, the row was counted `mesh_row_unsolicited`, dropped and wanted
+  once more: hundreds of rows fetched over and over. It is now taken in those states too
+  (`mesh_row_late_accepted`). A row only advertised and never wanted is still unsolicited.
+- **A want is not late while the peer keeps delivering.** Each want's clock ran from when it
+  was sent, so a batch of 256 on a slow path timed out and was asked for twice while its rows
+  were still arriving, and the peer served them twice. A want is now late when no wanted row
+  has come for `want_timeout_ms`, counted from the want or the last wanted row, whichever is
+  later; one out for `want_timeout_max_ms` is late whatever else came.
+- **A burst of store changes no longer runs a re-ask pass every second.** During a catch-up a
+  syncing node ran a pass about twice a second. From the third pass in a row that finds nothing
+  newly allowed the gap doubles, from `reask_min_interval_ms` up to the new
+  `ReplicateConfig::reask_max_interval_ms` (30 s). A pass that finds a `Yes`, a new link or a
+  quiet time puts it back to the shortest, so a withheld row whose audience opens is offered
+  within 30 s at worst and within a second in the ordinary case.
+
 ## 47.1.2
 
 47.1.2 is 47.1.0 re-pinned to persist **v62.3.1** by tag. No edge code changed; the wire is unchanged.
