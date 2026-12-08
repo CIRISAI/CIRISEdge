@@ -2632,6 +2632,7 @@ async fn mail_loop(
     let mut live = tokio::time::interval(MAIL_LIVE_EVERY);
     live.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let quiet = sh.life.quiet.subscribe();
+    let store_changes = sh.changed.subscribe();
     // An envelope's ttl is the world's time, asleep or not: the mailbox reads
     // the host's clock, not the awake one.
     let host = sh.life.awake.host();
@@ -2671,6 +2672,9 @@ async fn mail_loop(
         // Each recipient id a link claims is checked against the store before
         // any envelope is routed on it: a peer cannot take another's mail by
         // claiming its id.
+        // A claim the store refused or could not place is put to it again
+        // only after the store has changed: an idle link costs no read.
+        wire.store_changed_to(*store_changes.borrow());
         let asks = wire.claim_asks(now);
         for ask in asks {
             let holds = mail_claim(sh.store.as_ref(), &ask).await;

@@ -134,9 +134,11 @@ pub const CLAIM_RETRY_MS: u64 = 5_000;
 /// How long after the store said a link's peer does NOT answer for a claimed
 /// recipient id the question is put again (an owner binding may land later).
 pub const CLAIM_REFUSED_RETRY_MS: u64 = 30_000;
-/// How often a claim honoured unchecked (the store held nothing about the id)
-/// is put to the store again: once the key's record or the room's rows land,
-/// the claim is proven or refused like any other.
+/// The least time between two store reads for one claim honoured unchecked
+/// (the store held nothing about the id). It is put to the store again only
+/// after the store has CHANGED since its last answer: once the key's record
+/// or the room's rows land, the claim is proven or refused like any other. On
+/// a store that does not change, a held link costs no read.
 pub const CLAIM_UNVERIFIED_RECHECK_MS: u64 = 60_000;
 /// Most claim questions handed out by one `claim_asks` call.
 pub const MAX_CLAIM_ASKS: usize = 64;
@@ -293,12 +295,14 @@ enum ClaimState {
     /// The store said the peer answers for the id.
     Proven,
     /// Honoured unchecked (the store held nothing about the id): ask again
-    /// at this time.
-    Unverified(u64),
+    /// from `at`, once the store has changed from `seen` (`None`: the store
+    /// could not say, so ask at `at` whatever it holds).
+    Unverified { at: u64, seen: Option<u64> },
     /// Honoured unchecked and being asked again (asked at this time).
     Rechecking(u64),
-    /// Not proven: ask again at this time.
-    Retry(u64),
+    /// Not proven: ask again from `at`, once the store has changed from
+    /// `seen` (`None`: the store could not say, so ask at `at`).
+    Retry { at: u64, seen: Option<u64> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,6 +330,9 @@ pub struct MailWire {
     claim_state: HashMap<(LinkHandle, [u8; RECIPIENT_LEN]), ClaimState>,
     /// Claims the store refused, so a repeated refusal is counted once.
     claim_refused: HashSet<(LinkHandle, [u8; RECIPIENT_LEN])>,
+    /// The store's change count, as the runtime last told it: an answer the
+    /// store gave is not asked for again until this moves.
+    store_gen: u64,
     /// The host opted out of holding at start: `Owned(true)` never turns it on.
     hold_opt_out: bool,
     wake: Option<u64>,
@@ -355,6 +362,7 @@ impl MailWire {
             claims: HashMap::new(),
             claim_state: HashMap::new(),
             claim_refused: HashSet::new(),
+            store_gen: 0,
             hold_opt_out: false,
             wake: None,
         }
@@ -511,6 +519,14 @@ impl MailWire {
         out
     }
 
+    /// The store's change count (any number that moves when a statement is
+    /// stored). A claim the store answered "not this peer's" or "nothing held
+    /// about it" is asked again only after this moves: the answer cannot
+    /// change on a store that has not.
+    pub fn store_changed_to(&mut self, count: u64) {
+        self.store_gen = count;
+    }
+
     /// The claim questions to put to the store now: every recipient id an
     /// attributed link claims that is not proven, not asked yet, asked too
     /// long ago or due a retry. At most `MAX_CLAIM_ASKS` a call; each ask
@@ -535,13 +551,15 @@ impl MailWire {
                     Some(ClaimState::Pending(t) | ClaimState::Rechecking(t)) => {
                         now_ms.saturating_sub(t) >= MEMBER_ASK_TIMEOUT_MS
                     }
-                    Some(ClaimState::Retry(at) | ClaimState::Unverified(at)) => at <= now_ms,
+                    Some(ClaimState::Retry { at, seen } | ClaimState::Unverified { at, seen }) => {
+                        at <= now_ms && seen != Some(self.store_gen)
+                    }
                 };
                 if due {
                     // A claim honoured unchecked stays honoured while it is
                     // asked about again.
                     let asking = match state {
-                        Some(ClaimState::Unverified(_) | ClaimState::Rechecking(_)) => {
+                        Some(ClaimState::Unverified { .. } | ClaimState::Rechecking(_)) => {
                             ClaimState::Rechecking(now_ms)
                         }
                         _ => ClaimState::Pending(now_ms),
@@ -595,11 +613,11 @@ impl MailWire {
         // Honoured now: proven, or unchecked (also while it is asked again).
         let was_honoured = matches!(
             self.claim_state.get(&(link, id)),
-            Some(ClaimState::Proven | ClaimState::Unverified(_) | ClaimState::Rechecking(_))
+            Some(ClaimState::Proven | ClaimState::Unverified { .. } | ClaimState::Rechecking(_))
         );
         let was_unchecked = matches!(
             self.claim_state.get(&(link, id)),
-            Some(ClaimState::Unverified(_) | ClaimState::Rechecking(_))
+            Some(ClaimState::Unverified { .. } | ClaimState::Rechecking(_))
         );
         match holds {
             Claim::Holds => {
@@ -615,7 +633,10 @@ impl MailWire {
             Claim::Unverifiable => {
                 self.claim_state.insert(
                     (link, id),
-                    ClaimState::Unverified(now_ms.saturating_add(CLAIM_UNVERIFIED_RECHECK_MS)),
+                    ClaimState::Unverified {
+                        at: now_ms.saturating_add(CLAIM_UNVERIFIED_RECHECK_MS),
+                        seen: Some(self.store_gen),
+                    },
                 );
                 self.claim_refused.remove(&(link, id));
                 if !was_honoured {
@@ -626,7 +647,10 @@ impl MailWire {
             Claim::Refused => {
                 self.claim_state.insert(
                     (link, id),
-                    ClaimState::Retry(now_ms.saturating_add(CLAIM_REFUSED_RETRY_MS)),
+                    ClaimState::Retry {
+                        at: now_ms.saturating_add(CLAIM_REFUSED_RETRY_MS),
+                        seen: Some(self.store_gen),
+                    },
                 );
                 if self.claim_refused.insert((link, id)) {
                     self.host.count(TOKEN_CLAIM_REFUSED);
@@ -641,12 +665,18 @@ impl MailWire {
                 if was_unchecked {
                     self.claim_state.insert(
                         (link, id),
-                        ClaimState::Unverified(now_ms.saturating_add(CLAIM_RETRY_MS)),
+                        ClaimState::Unverified {
+                            at: now_ms.saturating_add(CLAIM_RETRY_MS),
+                            seen: None,
+                        },
                     );
                 } else if !was_honoured {
                     self.claim_state.insert(
                         (link, id),
-                        ClaimState::Retry(now_ms.saturating_add(CLAIM_RETRY_MS)),
+                        ClaimState::Retry {
+                            at: now_ms.saturating_add(CLAIM_RETRY_MS),
+                            seen: None,
+                        },
                     );
                 }
             }
@@ -668,7 +698,7 @@ impl MailWire {
                             self.claim_state.get(&(link, **r)),
                             Some(
                                 ClaimState::Proven
-                                    | ClaimState::Unverified(_)
+                                    | ClaimState::Unverified { .. }
                                     | ClaimState::Rechecking(_)
                             )
                         )
@@ -925,8 +955,10 @@ mod tests {
     /// Catches a claim honoured unchecked for the life of the link: a peer
     /// claims an id the store holds nothing about (honoured, counted), the
     /// key's record lands later, and the claim is never looked at again. It
-    /// is asked again every `CLAIM_UNVERIFIED_RECHECK_MS`, stays honoured
-    /// while it is asked, and is then proven or refused like any other.
+    /// is asked again once the store has changed (and no sooner than
+    /// `CLAIM_UNVERIFIED_RECHECK_MS`), stays honoured while it is asked, and
+    /// is then proven or refused like any other. On a store that has not
+    /// changed it is never asked again: a held link costs a relay no read.
     #[test]
     fn a_claim_honoured_unchecked_is_checked_again_once_the_store_can_say() {
         let (mut w, host, mut rxs) = wire(MailboxConfig::for_node(true, false), &[1, 2]);
@@ -969,11 +1001,14 @@ mod tests {
         // Honoured: an envelope for the id goes to the link.
         w.handle(routed(1, None, sealed(1, 9)), 13);
         assert_eq!(sent_to_2(&mut rxs), 1);
-        // Not asked again before the recheck is due; asked when it is.
-        assert!(w
-            .claim_asks(12 + CLAIM_UNVERIFIED_RECHECK_MS - 1)
-            .is_empty());
+        // The store has not changed: never asked again, however long.
         let t = 12 + CLAIM_UNVERIFIED_RECHECK_MS;
+        assert!(w.claim_asks(t).is_empty(), "no read of an unchanged store");
+        assert!(w.claim_asks(t * 100).is_empty());
+        // The store changed, but the recheck is not due yet: not asked.
+        w.store_changed_to(1);
+        assert!(w.claim_asks(t - 1).is_empty());
+        // Changed and due: asked.
         assert_eq!(w.claim_asks(t).len(), 1, "checked again");
         // Still honoured while the store is asked.
         w.handle(routed(1, None, sealed(2, 9)), t + 1);
@@ -1019,8 +1054,9 @@ mod tests {
     /// what a seat held for it). A link's `SealedRecipients` is a claim: the
     /// store is asked, and until it proves the claim an envelope for that id
     /// is held, not sent to the claimant. A refused claim is never honoured
-    /// and is asked again only after `CLAIM_REFUSED_RETRY_MS`; a proven one
-    /// drains the held envelope to the link.
+    /// and is asked again only after `CLAIM_REFUSED_RETRY_MS` AND a change of
+    /// the store (a refusal cannot change on a store that has not); a proven
+    /// one drains the held envelope to the link.
     #[test]
     #[allow(clippy::too_many_lines)]
     fn a_claimed_recipient_id_is_honoured_only_when_the_store_proves_it() {
@@ -1080,8 +1116,15 @@ mod tests {
         };
         assert_eq!(refused(&host), 1);
         assert!(w.claim_asks(14 + CLAIM_REFUSED_RETRY_MS - 1).is_empty());
+        // The wait is over but the store has not changed: no read.
+        assert!(w.claim_asks(14 + CLAIM_REFUSED_RETRY_MS).is_empty());
+        w.store_changed_to(1);
         let again = w.claim_asks(14 + CLAIM_REFUSED_RETRY_MS);
-        assert_eq!(again.len(), 1, "asked again after the refusal's wait");
+        assert_eq!(
+            again.len(),
+            1,
+            "asked again after the refusal's wait, the store having changed"
+        );
         // Refused again: not counted twice.
         let t = 15 + CLAIM_REFUSED_RETRY_MS;
         w.handle(
@@ -1099,6 +1142,8 @@ mod tests {
         // The owner binding lands and the store proves it: the held envelope
         // goes to the link.
         let t2 = t + CLAIM_REFUSED_RETRY_MS;
+        assert!(w.claim_asks(t2).is_empty(), "the store has not changed");
+        w.store_changed_to(2);
         assert_eq!(w.claim_asks(t2).len(), 1);
         w.handle(
             MailInput::Claim {
