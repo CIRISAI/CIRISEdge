@@ -1,5 +1,42 @@
 # CIRISEdge Release Notes
 
+# v47.2.1: a person who does not announce gets their mail at a seat; persist v62.5.1
+
+47.2.1 is pinned to persist **v62.5.1** by tag (CIRISVerify `v23.15.0` and CIRISKernel 0.6.22
+unchanged). Nothing on the wire changed: a 47.2.1 node and 47.1.x nodes are peers.
+
+**For hosts.** Take this release, not 47.2.0, on a seat.
+- 47.2.0 refuses the mail claim of a person who does not announce, and holds their mail for
+  good (fixed below).
+- On a seat that holds a thousand nodes, 47.2.0 still paid a full route read for every dial
+  made while the store was changing, and re-read every refused row on each re-ask pass.
+
+## Fixed
+- **A person who does not announce gets the mail a seat holds for them.** A seat checks a
+  node's claim to a recipient id against its store (#1089). For a person's key it asked which
+  nodes that person owns and answered "no" when the claiming node was not listed. But a person
+  who does not announce places the owner binding at `self`, and it never reaches a seat: the
+  seat holds the person's key record and no node of theirs, and "not listed" meant "cannot
+  say". 47.1.3 honoured such a claim before the key record landed and never looked again;
+  47.2.0 checks a claim again when the store changes, so the claim was refused as soon as the
+  record arrived and the person's mail was held for good. The persist adapter's
+  `node_answers_for` now answers `UnknownKey` (cannot say, so the claim is honoured unchecked
+  and asked again when the store changes) when the store knows no node of the key's person.
+  It is still "no" when the store knows nodes of that person and this is not one, and when the
+  key is another node's. **Do not deploy 47.2.0 on a seat that serves people who do not
+  announce.**
+
+## Changed
+- **Persist 62.5.1.** Three store reads a seat repeats are cheaper, with no change to what
+  they answer:
+  - `node_at` (which node stands at a destination, asked by every dial) looks only at the
+    nodes that hold an occurrence at that destination, one or two, where it read every node's
+    route (about 1,300 on a seat). It stays cheap while the store is changing, which the dial's
+    own kept answer (47.2.0) does not cover.
+  - A row is hashed once when it is loaded and kept until it changes; it was hashed on every
+    read from every path.
+  - A re-ask pass re-reads only the rows that changed since the last one.
+
 # v47.2.0: direct links work on the real store, and a seat stops paying for work nobody asked for; persist v62.5.0
 
 47.2.0 is pinned to persist **v62.5.0** by tag (CIRISVerify `v23.15.0` and CIRISKernel 0.6.22

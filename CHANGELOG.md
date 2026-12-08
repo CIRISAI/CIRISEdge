@@ -2,6 +2,36 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.2.1
+
+Pinned to persist v62.5.1. One fix to the mailbox's claim check; no wire change.
+
+### Fixed
+- **A person who does not announce gets the mail a seat holds for them.** A seat checks a
+  node's claim to a recipient id against its store (#1089). For a person's key it asked which
+  nodes that person owns and answered "no" when the claiming node was not listed. But a person
+  who does not announce places the owner binding at `self`, and it never reaches a seat: the
+  seat holds the person's key record and no node of theirs, and "not listed" meant "cannot
+  say". 47.1.3 honoured such a claim before the key record landed and never looked again;
+  47.2.0 checks a claim again when the store changes, so the claim was refused as soon as the
+  record arrived and the person's mail was held for good. The persist adapter's
+  `node_answers_for` now answers `UnknownKey` (cannot say, so the claim is honoured unchecked
+  and asked again when the store changes) when the store knows no node of the key's person.
+  It is still "no" when the store knows nodes of that person and this is not one, and when the
+  key is another node's. **Do not deploy 47.2.0 on a seat that serves people who do not
+  announce.**
+
+### Changed
+- **Persist 62.5.1.** Three store reads a seat repeats are cheaper, with no change to what
+  they answer:
+  - `node_at` (which node stands at a destination, asked by every dial) looks only at the
+    nodes that hold an occurrence at that destination, one or two, where it read every node's
+    route (about 1,300 on a seat). It stays cheap while the store is changing, which the dial's
+    own kept answer (47.2.0) does not cover.
+  - A row is hashed once when it is loaded and kept until it changes; it was hashed on every
+    read from every path.
+  - A re-ask pass re-reads only the rows that changed since the last one.
+
 ## 47.2.0
 
 Pinned to persist v62.5.0. Direct links work on the real store, and a seat stops paying for
