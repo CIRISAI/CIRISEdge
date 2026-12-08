@@ -262,6 +262,10 @@ impl LinkLayer for GuardedLayer {
         self.inner.destination_for(keys)
     }
 
+    fn hops_to(&self, destination: [u8; 16]) -> Option<u8> {
+        self.inner.hops_to(destination)
+    }
+
     fn path_of(&self, link: LinkHandle, peer: [u8; 16]) -> PathKind {
         self.inner.path_of(link, peer)
     }

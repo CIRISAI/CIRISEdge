@@ -309,6 +309,20 @@ pub enum RoomMember {
     Waiting(Vec<WaitKind>),
 }
 
+/// The port's answer to "does this node answer for this identity key": the
+/// key is the node's own, or the node is owned by the person the key belongs
+/// to (the key is that person's identity or one of its live keys). A wait is
+/// never "no".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnswersFor {
+    /// The node answers for the key.
+    Yes,
+    /// It does not.
+    No,
+    /// Waiting on rows; never read as "no".
+    Waiting,
+}
+
 /// The port's answer to "does this NODE stand in this room": its own key is a
 /// member, or an in-room owner binding of the node is authored by a member room
 /// key. A wait is never "not a member".
@@ -1357,6 +1371,23 @@ pub trait StorePort: Send + Sync + 'static {
         let _ = (room, node);
         Err(PortError::Unavailable(
             "node_member not provided".to_owned(),
+        ))
+    }
+
+    /// **Does this node answer for this identity key?** `node` and `key` are
+    /// 32-byte key thumbprints. Yes when they are the same key, or when a live
+    /// owner binding of the node is by the person the key belongs to (the key
+    /// is that person's identity or one of its live keys). The mailbox asks
+    /// it before it honours a link's claim to a recipient id. The default
+    /// answers `Unavailable` (a wait).
+    async fn node_answers_for(
+        &self,
+        node: &[u8; 32],
+        key: &[u8; 32],
+    ) -> Result<AnswersFor, PortError> {
+        let _ = (node, key);
+        Err(PortError::Unavailable(
+            "node_answers_for not provided".to_owned(),
         ))
     }
 

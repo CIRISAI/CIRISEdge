@@ -4,6 +4,33 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 
 ## 47.1.3 (unreleased)
 
+### Changed
+- **A node no longer dials a destination merely because a relay announced it.** A seat that
+  runs as a transport node forwards every node's announce to every other node, and the dial
+  policy dialled every announced destination up to `max_links` (64). Every node built a relayed
+  link, and ran a full replication session, with dozens of strangers, all carried by the seat:
+  a canonical ran 100 to 377% CPU for an hour with six fresh nodes. The new
+  `DialerConfig::dial_announced` (`DialAnnounced::{All, DirectOnly, Never}`) decides which
+  merely announced destinations are dialled. The default is **`DirectOnly`**: one heard
+  directly (one hop, which is how a node finds its seat) is dialled; one heard through a
+  transport node is not (`mesh_dial_announced_not_dialled`, once per destination) until the
+  host wants it (`want_peer`: a contact, a room member, the person's own device, a code dial)
+  or it is heard directly. A preferred or wanted destination is dialled however far it is.
+  `All` is the earlier behaviour. New `LinkLayer::hops_to` (Reticulum: the path table's hop
+  count; the in-memory layer: one hop).
+- **A recipient claim is checked against the store before any mail is routed on it**
+  (CIRISEdge#1089). An attributed link's `SealedRecipients` used to be taken as given: any
+  attributed peer could claim another person's recipient id at a seat, receive its sealed
+  envelopes and drain the mail held for it. A claim is now only a claim. The mailbox wire asks
+  the store about each claimed id (`MailWire::claim_asks`, answered by the runtime through the
+  new `StorePort::node_answers_for`, and `room_of_key` + `node_member` for a room key), and
+  the core is told only the ids the store has proven. The link's node answers for its own key,
+  for a key of the person whose live owner binding binds it, and for a room key when it stands
+  in that key's room. An unproven claim gets no mail (the seat holds it); a refused one is
+  counted (`mesh_wire_mail_claim_refused`) and asked again after 30 s, in case the owner
+  binding lands later; a proven one (`mesh_wire_mail_claim_proven`) drains what is held.
+  Still open in #1089: an envelope goes to one of a person's devices, not all of them.
+
 ### Fixed
 - **A row that comes after its want timed out is taken, not dropped and asked for again.** On
   a slow path (two NATed nodes syncing through a seat) a late row was taken only while its

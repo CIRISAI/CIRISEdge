@@ -42,7 +42,13 @@
 //! 2. **No self-dials, no double dials.** A destination with a link or a dial
 //!    in flight is not dialled. At most `max_dials_in_flight` run at once.
 //!    Preferred destinations go first, then wanted ones, then announced ones,
-//!    oldest request first within a class.
+//!    oldest request first within a class. Which announced destinations are
+//!    dialled at all is the node's [`DialAnnounced`] rule: by default only
+//!    one heard directly, never one heard through a transport node (a relay
+//!    forwards every node's announce; dialling them all gave every node a
+//!    relayed link and a replication session with up to `max_links`
+//!    strangers, all carried by the relay). A preferred or wanted destination
+//!    is dialled however far it is.
 //! 3. **Backoff.** A failed dial, or a closed link, is retried after an
 //!    exponential delay from `redial_min_ms` doubling to `redial_max_ms`, with
 //!    jitter of plus or minus 20 percent from a seeded xorshift. Only a link
@@ -154,8 +160,32 @@ pub const HELD_ANNOUNCE: &str = "mesh_load_announce_held";
 /// nor wanted) was due a dial while the load ladder holds strangers off (once
 /// per episode; it is dialled when the hold lifts).
 pub const HELD_STRANGER: &str = "mesh_load_stranger_dial_held";
+/// An announced destination (neither preferred nor wanted) is not dialled
+/// under the node's [`DialAnnounced`] rule: it was heard through a transport
+/// node, or announced strangers are never dialled. Counted once per
+/// destination.
+pub const ANNOUNCED_NOT_DIALLED: &str = "mesh_dial_announced_not_dialled";
 
 const GIVE_UP_AFTER: u32 = 8;
+
+/// Which merely ANNOUNCED destinations (neither preferred nor wanted) a node
+/// dials. A preferred or wanted destination is always dialled, however far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DialAnnounced {
+    /// Every announced destination, up to `max_links`. Behind a transport
+    /// node this is every node the relay forwards an announce of: each node
+    /// then keeps a relayed link, and a replication session, with up to
+    /// `max_links` strangers, all carried by the relay.
+    All,
+    /// Only a destination heard directly (one hop: a neighbour on a shared
+    /// interface, which is how a node finds the seat it connects to). One
+    /// heard through a transport node is dialled only when it is preferred or
+    /// wanted. The default.
+    #[default]
+    DirectOnly,
+    /// None: only preferred and wanted destinations are dialled.
+    Never,
+}
 
 /// The dialler's limits.
 #[derive(Debug, Clone)]
@@ -174,6 +204,8 @@ pub struct DialerConfig {
     pub announce_min_gap_ms: u64,
     /// Destinations remembered from announces.
     pub seen_cap: usize,
+    /// Which announced destinations are dialled (see [`DialAnnounced`]).
+    pub dial_announced: DialAnnounced,
     /// Bootstrap and seat destinations: always wanted, dialled first, never
     /// evicted.
     pub prefer: Vec<[u8; 16]>,
@@ -202,6 +234,7 @@ impl Default for DialerConfig {
             announce_every_ms: 300_000,
             announce_min_gap_ms: 10_000,
             seen_cap: 4_096,
+            dial_announced: DialAnnounced::default(),
             prefer: Vec::new(),
             stable_ms: 60_000,
             network_min_gap_ms: 10_000,
@@ -220,8 +253,16 @@ pub enum DialEvent {
         /// Now.
         now_ms: u64,
     },
-    /// Another node announced.
+    /// Another node announced, heard directly (one hop).
     Announce {
+        /// Who.
+        destination: [u8; 16],
+        /// Now.
+        now_ms: u64,
+    },
+    /// Another node announced, heard through a transport node (more than one
+    /// hop away, or at a distance the layer cannot tell).
+    AnnounceRelayed {
         /// Who.
         destination: [u8; 16],
         /// Now.
@@ -432,6 +473,10 @@ struct Peer {
     /// Suspend found it preferred, wanted or linked: resume redials it at
     /// once.
     redial: bool,
+    /// Last heard through a transport node, not directly.
+    relayed: bool,
+    /// `ANNOUNCED_NOT_DIALLED` was counted for it.
+    skip_counted: bool,
 }
 
 impl Peer {
@@ -452,6 +497,8 @@ impl Peer {
             hold_until: 0,
             heard_after_hold: false,
             redial: false,
+            relayed: false,
+            skip_counted: false,
         }
     }
 
@@ -587,7 +634,14 @@ impl Dialer {
                 now_ms,
             } => {
                 self.now = now_ms;
-                self.heard(destination, &mut out);
+                self.heard(destination, false, &mut out);
+            }
+            DialEvent::AnnounceRelayed {
+                destination,
+                now_ms,
+            } => {
+                self.now = now_ms;
+                self.heard(destination, true, &mut out);
             }
             DialEvent::WantPeer { destination } => self.want(destination, &mut out),
             DialEvent::NoAnchor {
@@ -821,12 +875,13 @@ impl Dialer {
         }
     }
 
-    fn heard(&mut self, dest: [u8; 16], out: &mut Vec<DialAction>) {
+    fn heard(&mut self, dest: [u8; 16], relayed: bool, out: &mut Vec<DialAction>) {
         if dest == self.own {
             return;
         }
         if let Some(p) = self.peers.get_mut(&dest) {
             p.touch = self.seq;
+            p.relayed = relayed;
             // Rule 9: an announce heard once the hold delay has passed.
             if p.held && self.now >= p.hold_until {
                 p.heard_after_hold = true;
@@ -843,7 +898,19 @@ impl Dialer {
             out.push(DialAction::Count { token: SEEN_FULL });
             return;
         }
-        self.peers.insert(dest, Peer::new(false, self.seq));
+        let mut p = Peer::new(false, self.seq);
+        p.relayed = relayed;
+        self.peers.insert(dest, p);
+    }
+
+    /// Whether a merely announced destination may be dialled under the node's
+    /// rule (a preferred or wanted one always may).
+    fn may_dial_announced(&self, p: &Peer) -> bool {
+        match self.cfg.dial_announced {
+            DialAnnounced::All => true,
+            DialAnnounced::DirectOnly => !p.relayed,
+            DialAnnounced::Never => false,
+        }
     }
 
     /// Rule 9: hold `dest` (never a preferred one).
@@ -1316,6 +1383,35 @@ impl Dialer {
                     && (!p.held || p.heard_after_hold)
                     && p.linked == 0
                     && p.next_try <= now
+            };
+            // An announced destination the node's rule does not dial is
+            // counted once and left alone until it is wanted or heard
+            // directly.
+            let skipped: Vec<[u8; 16]> = self
+                .peers
+                .iter()
+                .filter(|(d, p)| {
+                    p.class() == 2 && !p.skip_counted && ready(d, p) && !self.may_dial_announced(p)
+                })
+                .map(|(d, _)| *d)
+                .collect();
+            for d in skipped {
+                if let Some(p) = self.peers.get_mut(&d) {
+                    p.skip_counted = true;
+                }
+                out.push(DialAction::Count {
+                    token: ANNOUNCED_NOT_DIALLED,
+                });
+            }
+            let ready = |d: &[u8; 16], p: &Peer| {
+                *d != self.own
+                    && !p.in_flight
+                    && !p.raw
+                    && !p.dropped
+                    && (!p.held || p.heard_after_hold)
+                    && p.linked == 0
+                    && p.next_try <= now
+                    && (p.class() < 2 || self.may_dial_announced(p))
             };
             let pick = self
                 .peers

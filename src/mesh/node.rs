@@ -1714,10 +1714,23 @@ async fn dial_loop(
                 None => return,
             },
             Some(note) = ann_rx.recv() => match note {
-                LinkNote::Announce { destination, .. } => dialer.on(DialEvent::Announce {
-                    destination,
-                    now_ms: sh.clock.now_ms(),
-                }),
+                // The layer stored the announce's path before it told us: one
+                // hop is a neighbour, more came through a transport node. A
+                // distance it cannot tell is treated as relayed.
+                LinkNote::Announce { destination, .. } => {
+                    let now_ms = sh.clock.now_ms();
+                    if sh.layer.hops_to(destination).is_some_and(|h| h <= 1) {
+                        dialer.on(DialEvent::Announce {
+                            destination,
+                            now_ms,
+                        })
+                    } else {
+                        dialer.on(DialEvent::AnnounceRelayed {
+                            destination,
+                            now_ms,
+                        })
+                    }
+                }
                 LinkNote::NoAnchor { destination } => dialer.on(DialEvent::NoAnchor {
                     destination,
                     now_ms: sh.clock.now_ms(),
@@ -2653,6 +2666,55 @@ async fn mail_loop(
                 host.now_ms(),
             );
         }
+        // Each recipient id a link claims is checked against the store before
+        // any envelope is routed on it: a peer cannot take another's mail by
+        // claiming its id.
+        let asks = wire.claim_asks(now);
+        for ask in asks {
+            let holds = mail_claim(sh.store.as_ref(), &ask).await;
+            wire.handle(
+                MailInput::Claim {
+                    link: ask.link,
+                    id: ask.id,
+                    holds,
+                },
+                host.now_ms(),
+            );
+        }
+    }
+}
+
+/// The store's word on one claimed recipient id: does the link's peer (a
+/// node) answer for it. An identity key: the node's own key, or a key of the
+/// person who owns the node (`node_answers_for`). A room key: the node stands
+/// in that key's room (`room_of_key`, `node_member`), the rule a room id is
+/// announced by. `Unknown` for anything the store cannot say; never `Holds`
+/// on a guess.
+pub(crate) async fn mail_claim(
+    store: &dyn crate::store_port::StorePort,
+    ask: &crate::mesh::wire::mailbox::ClaimAsk,
+) -> crate::mesh::wire::mailbox::Claim {
+    use crate::mesh::wire::mailbox::Claim;
+    use crate::store_port::{AnswersFor, NodeStanding};
+    let Some(node) = crate::store_port::peer_thumbprint(&ask.peer) else {
+        return Claim::Unknown;
+    };
+    let by_identity = store.node_answers_for(&node, &ask.id).await;
+    if matches!(by_identity, Ok(AnswersFor::Yes)) {
+        return Claim::Holds;
+    }
+    match store.room_of_key(&ask.id).await {
+        Ok(Some(group)) => match store.node_member(&group, &node).await {
+            Ok(NodeStanding::Itself(_) | NodeStanding::Through { .. }) => Claim::Holds,
+            Ok(NodeStanding::NotMember) => Claim::Refused,
+            Ok(NodeStanding::Waiting(_)) | Err(_) => Claim::Unknown,
+        },
+        // Not a room key the store knows: the identity answer stands.
+        Ok(None) => match by_identity {
+            Ok(AnswersFor::No) => Claim::Refused,
+            _ => Claim::Unknown,
+        },
+        Err(_) => Claim::Unknown,
     }
 }
 

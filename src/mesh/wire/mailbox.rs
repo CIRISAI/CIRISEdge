@@ -128,6 +128,24 @@ pub const MAX_KEYED_LINKS: usize = 4_096;
 pub const MEMBER_ASK_TIMEOUT_MS: u64 = 60_000;
 /// How long after an `Unknown` answer the ask is made again.
 pub const MEMBER_RETRY_MS: u64 = 30_000;
+/// How long after the store could not say whether a link's peer answers for a
+/// claimed recipient id the question is put again.
+pub const CLAIM_RETRY_MS: u64 = 5_000;
+/// How long after the store said a link's peer does NOT answer for a claimed
+/// recipient id the question is put again (an owner binding may land later).
+pub const CLAIM_REFUSED_RETRY_MS: u64 = 30_000;
+/// Most claim questions handed out by one `claim_asks` call.
+pub const MAX_CLAIM_ASKS: usize = 64;
+/// Most recipient ids one link may claim (one frame's worth).
+pub const MAX_CLAIMS_PER_LINK: usize = 64;
+
+/// The store said a link's peer answers for a recipient id it claimed.
+pub const TOKEN_CLAIM_PROVEN: &str = "mesh_wire_mail_claim_proven";
+/// The store said a link's peer does not answer for a recipient id it
+/// claimed: the claim is not honoured.
+pub const TOKEN_CLAIM_REFUSED: &str = "mesh_wire_mail_claim_refused";
+/// A link claimed more recipient ids than one link may; the rest are dropped.
+pub const TOKEN_CLAIMS_TRUNCATED: &str = "mesh_wire_mail_claims_truncated";
 
 /// A frame could not be queued on its link (the queue was full).
 pub const TOKEN_SEND_DROPPED: &str = "mesh_wire_mail_send_dropped";
@@ -190,6 +208,15 @@ pub enum MailInput {
         /// The answer.
         member: Membership,
     },
+    /// The store's answer for one link and one recipient id it claimed.
+    Claim {
+        /// The link.
+        link: LinkHandle,
+        /// The claimed recipient id.
+        id: [u8; RECIPIENT_LEN],
+        /// The answer.
+        holds: Claim,
+    },
     /// The host's `send_sealed`. Pace to 64 outstanding, 20 a minute per
     /// attributed link, and up to 4 carriers per recipient (see the pacing
     /// note at the top of this file).
@@ -220,6 +247,39 @@ pub struct MemberAsk {
     pub room: [u8; RECIPIENT_LEN],
 }
 
+/// A question for the store: does this link's peer answer for this recipient
+/// id (a key thumbprint) it claimed in `SealedRecipients`?
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimAsk {
+    /// The link to answer for.
+    pub link: LinkHandle,
+    /// The peer on it.
+    pub peer: PeerRef,
+    /// The claimed recipient id.
+    pub id: [u8; RECIPIENT_LEN],
+}
+
+/// The store's word on a claimed recipient id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    /// The link's peer answers for the id: envelopes for it go to that link.
+    Holds,
+    /// It does not: the claim is not honoured.
+    Refused,
+    /// The store cannot say yet: not honoured, and asked again.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimState {
+    /// Asked at this time, no answer yet.
+    Pending(u64),
+    /// The store said the peer answers for the id.
+    Proven,
+    /// Not proven: ask again at this time.
+    Retry(u64),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AskState {
     /// Asked at this time, no answer yet.
@@ -239,6 +299,12 @@ pub struct MailWire {
     keyed: HashSet<LinkHandle>,
     rooms: Vec<[u8; RECIPIENT_LEN]>,
     asks: HashMap<(LinkHandle, [u8; RECIPIENT_LEN]), AskState>,
+    /// What each attributed link claims to answer for, in the order claimed.
+    claims: HashMap<LinkHandle, Vec<[u8; RECIPIENT_LEN]>>,
+    /// The store's word on each claim. The core is told only the proven ones.
+    claim_state: HashMap<(LinkHandle, [u8; RECIPIENT_LEN]), ClaimState>,
+    /// Claims the store refused, so a repeated refusal is counted once.
+    claim_refused: HashSet<(LinkHandle, [u8; RECIPIENT_LEN])>,
     wake: Option<u64>,
 }
 
@@ -263,6 +329,9 @@ impl MailWire {
             keyed: HashSet::new(),
             rooms: Vec::new(),
             asks: HashMap::new(),
+            claims: HashMap::new(),
+            claim_state: HashMap::new(),
+            claim_refused: HashSet::new(),
             wake: None,
         }
     }
@@ -355,6 +424,7 @@ impl MailWire {
                     .on(MailEvent::LinkMembership { link, room, member });
                 self.apply(a);
             }
+            MailInput::Claim { link, id, holds } => self.on_claim_answer(link, id, holds, now_ms),
             MailInput::Send {
                 id,
                 recipient,
@@ -414,16 +484,155 @@ impl MailWire {
         out
     }
 
+    /// The claim questions to put to the store now: every recipient id an
+    /// attributed link claims that is not proven, not asked yet, asked too
+    /// long ago or due a retry. At most `MAX_CLAIM_ASKS` a call; each ask
+    /// returned is marked pending.
+    pub fn claim_asks(&mut self, now_ms: u64) -> Vec<ClaimAsk> {
+        let mut out = Vec::new();
+        let mut links: Vec<LinkHandle> = self.claims.keys().copied().collect();
+        links.sort_by_key(|l| l.0);
+        for link in links {
+            let Some(peer) = self.attributed.get(&link).cloned() else {
+                continue;
+            };
+            let ids = self.claims.get(&link).cloned().unwrap_or_default();
+            for id in ids {
+                if out.len() >= MAX_CLAIM_ASKS {
+                    return out;
+                }
+                let due = match self.claim_state.get(&(link, id)) {
+                    None => true,
+                    Some(ClaimState::Proven) => false,
+                    Some(ClaimState::Pending(t)) => {
+                        now_ms.saturating_sub(*t) >= MEMBER_ASK_TIMEOUT_MS
+                    }
+                    Some(ClaimState::Retry(at)) => *at <= now_ms,
+                };
+                if due {
+                    self.claim_state
+                        .insert((link, id), ClaimState::Pending(now_ms));
+                    out.push(ClaimAsk {
+                        link,
+                        peer: peer.clone(),
+                        id,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// An attributed link's `SealedRecipients`: what its peer CLAIMS to
+    /// answer for. Nothing is honoured on the claim alone. The claims are
+    /// kept, the store is asked about each (`claim_asks`), and the core is
+    /// told only the ids the store has proven.
+    fn on_claims(&mut self, link: LinkHandle, list: &[[u8; RECIPIENT_LEN]], now_ms: u64) {
+        let mut ids: Vec<[u8; RECIPIENT_LEN]> = Vec::new();
+        for r in list {
+            if ids.len() >= MAX_CLAIMS_PER_LINK {
+                self.host.count(TOKEN_CLAIMS_TRUNCATED);
+                break;
+            }
+            if !ids.contains(r) {
+                ids.push(*r);
+            }
+        }
+        self.claim_state
+            .retain(|(l, r), _| *l != link || ids.contains(r));
+        self.claim_refused
+            .retain(|(l, r)| *l != link || ids.contains(r));
+        self.claims.insert(link, ids);
+        self.tell_proven(link, now_ms);
+    }
+
+    /// The store's answer to one claim question.
+    fn on_claim_answer(
+        &mut self,
+        link: LinkHandle,
+        id: [u8; RECIPIENT_LEN],
+        holds: Claim,
+        now_ms: u64,
+    ) {
+        if !self.claims.get(&link).is_some_and(|c| c.contains(&id)) {
+            return;
+        }
+        let was_proven = self.claim_state.get(&(link, id)) == Some(&ClaimState::Proven);
+        match holds {
+            Claim::Holds => {
+                self.claim_state.insert((link, id), ClaimState::Proven);
+                self.claim_refused.remove(&(link, id));
+                if !was_proven {
+                    self.host.count(TOKEN_CLAIM_PROVEN);
+                    self.tell_proven(link, now_ms);
+                }
+            }
+            Claim::Refused => {
+                self.claim_state.insert(
+                    (link, id),
+                    ClaimState::Retry(now_ms.saturating_add(CLAIM_REFUSED_RETRY_MS)),
+                );
+                if self.claim_refused.insert((link, id)) {
+                    self.host.count(TOKEN_CLAIM_REFUSED);
+                }
+                if was_proven {
+                    self.tell_proven(link, now_ms);
+                }
+            }
+            Claim::Unknown => {
+                self.claim_state.insert(
+                    (link, id),
+                    ClaimState::Retry(now_ms.saturating_add(CLAIM_RETRY_MS)),
+                );
+                if was_proven {
+                    self.tell_proven(link, now_ms);
+                }
+            }
+        }
+    }
+
+    /// Tell the core which recipient ids `link` answers for: the claimed ids
+    /// the store has proven, and no others.
+    fn tell_proven(&mut self, link: LinkHandle, now_ms: u64) {
+        let proven: Vec<[u8; RECIPIENT_LEN]> = self
+            .claims
+            .get(&link)
+            .map(|ids| {
+                ids.iter()
+                    .filter(|r| self.claim_state.get(&(link, **r)) == Some(&ClaimState::Proven))
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let frame = Frame::SealedRecipients { recipients: proven };
+        let a = self.core.on(MailEvent::Frame {
+            link,
+            frame: &frame,
+            now_ms,
+        });
+        self.apply(a);
+    }
+
     // ----------------------------------------------------------- links
 
     fn on_routed(&mut self, r: Routed, now_ms: u64) {
         let Routed { link, peer, frame } = r;
+        let attributed = peer.is_some();
         match peer {
             Some(p) => self.ensure_attributed(link, &p, now_ms),
             None => {
                 if !self.ensure_keyed(link, now_ms) {
                     return;
                 }
+            }
+        }
+        // An attributed peer's recipient list is a claim, checked against the
+        // store before the core hears of it. (A stranger's goes to the core,
+        // which ignores and counts it.)
+        if attributed {
+            if let Frame::SealedRecipients { recipients } = &frame {
+                self.on_claims(link, recipients, now_ms);
+                return;
             }
         }
         let a = self.core.on(MailEvent::Frame {
@@ -468,6 +677,9 @@ impl MailWire {
     fn close(&mut self, link: LinkHandle, now_ms: u64) {
         let known = self.attributed.remove(&link).is_some() | self.keyed.remove(&link);
         self.asks.retain(|(l, _), _| *l != link);
+        self.claims.remove(&link);
+        self.claim_state.retain(|(l, _), _| *l != link);
+        self.claim_refused.retain(|(l, _)| *l != link);
         if known {
             let a = self.core.on(MailEvent::LinkClosed { link, now_ms });
             self.apply(a);
@@ -635,6 +847,129 @@ mod tests {
         }
         assert!(kinds.contains(&"mesh_sealed_recipients"), "{kinds:?}");
         assert!(kinds.contains(&"mesh_sealed_ack"), "{kinds:?}");
+    }
+
+    /// Catches mail routed on a claim alone (CIRISEdge#1089: any attributed
+    /// peer could claim another's recipient id, take its envelopes and drain
+    /// what a seat held for it). A link's `SealedRecipients` is a claim: the
+    /// store is asked, and until it proves the claim an envelope for that id
+    /// is held, not sent to the claimant. A refused claim is never honoured
+    /// and is asked again only after `CLAIM_REFUSED_RETRY_MS`; a proven one
+    /// drains the held envelope to the link.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_claimed_recipient_id_is_honoured_only_when_the_store_proves_it() {
+        let (mut w, host, mut rxs) = wire(MailboxConfig::for_node(true, false), &[1, 2]);
+        // Link 2's peer claims recipient 9. A stranger on link 1 sends to 9.
+        w.handle(
+            routed(
+                2,
+                Some("peer-claimant"),
+                Frame::SealedRecipients {
+                    recipients: vec![[9; 32]],
+                },
+            ),
+            10,
+        );
+        w.handle(routed(1, None, sealed(1, 9)), 11);
+        let sent_to_2 = |rxs: &mut HashMap<u64, Rx>| {
+            let mut n = 0;
+            while let Ok(f) = rxs.get_mut(&2).unwrap().try_recv() {
+                if matches!(f, Frame::Sealed { .. }) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        assert_eq!(sent_to_2(&mut rxs), 0, "nothing on the claim alone");
+        assert_eq!(w.core().held_for(&[9; 32]).len(), 1, "the seat holds it");
+        // The store is asked once, about that link, peer and id.
+        let asks = w.claim_asks(12);
+        assert_eq!(
+            asks,
+            vec![ClaimAsk {
+                link: LinkHandle(2),
+                peer: PeerRef::new("peer-claimant"),
+                id: [9; 32],
+            }]
+        );
+        assert!(w.claim_asks(13).is_empty(), "already pending");
+        // Refused: not honoured, counted once, asked again only when due.
+        w.handle(
+            MailInput::Claim {
+                link: LinkHandle(2),
+                id: [9; 32],
+                holds: Claim::Refused,
+            },
+            14,
+        );
+        assert_eq!(sent_to_2(&mut rxs), 0, "a refused claim gets nothing");
+        assert_eq!(w.core().held_for(&[9; 32]).len(), 1);
+        let refused = |h: &Host| {
+            h.counts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|t| **t == TOKEN_CLAIM_REFUSED)
+                .count()
+        };
+        assert_eq!(refused(&host), 1);
+        assert!(w.claim_asks(14 + CLAIM_REFUSED_RETRY_MS - 1).is_empty());
+        let again = w.claim_asks(14 + CLAIM_REFUSED_RETRY_MS);
+        assert_eq!(again.len(), 1, "asked again after the refusal's wait");
+        // Refused again: not counted twice.
+        let t = 15 + CLAIM_REFUSED_RETRY_MS;
+        w.handle(
+            MailInput::Claim {
+                link: LinkHandle(2),
+                id: [9; 32],
+                holds: Claim::Refused,
+            },
+            t,
+        );
+        assert_eq!(refused(&host), 1);
+        // The first envelope's 60 s are nearly over: another is sent and held.
+        w.handle(routed(1, None, sealed(3, 9)), t);
+        assert_eq!(sent_to_2(&mut rxs), 0);
+        // The owner binding lands and the store proves it: the held envelope
+        // goes to the link.
+        let t2 = t + CLAIM_REFUSED_RETRY_MS;
+        assert_eq!(w.claim_asks(t2).len(), 1);
+        w.handle(
+            MailInput::Claim {
+                link: LinkHandle(2),
+                id: [9; 32],
+                holds: Claim::Holds,
+            },
+            t2 + 1,
+        );
+        assert_eq!(sent_to_2(&mut rxs), 1, "the proven claim drains the mail");
+        assert!(host.counts.lock().unwrap().contains(&TOKEN_CLAIM_PROVEN));
+        assert!(
+            w.claim_asks(t2 + 10_000_000).is_empty(),
+            "proven: not asked"
+        );
+        // A new claim list without the id forgets the proof.
+        w.handle(
+            routed(
+                2,
+                Some("peer-claimant"),
+                Frame::SealedRecipients { recipients: vec![] },
+            ),
+            t2 + 2,
+        );
+        w.handle(routed(1, None, sealed(2, 9)), t2 + 3);
+        assert_eq!(sent_to_2(&mut rxs), 0, "no longer claimed");
+        // An answer for an id no longer claimed is ignored.
+        w.handle(
+            MailInput::Claim {
+                link: LinkHandle(2),
+                id: [9; 32],
+                holds: Claim::Holds,
+            },
+            t2 + 4,
+        );
+        assert_eq!(sent_to_2(&mut rxs), 0);
     }
 
     /// Catches a room id announced before the store says the peer is a

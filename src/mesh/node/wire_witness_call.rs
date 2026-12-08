@@ -2001,6 +2001,63 @@ async fn node_the_call_reads_a_nodes_standing_through_node_member() {
     );
 }
 
+/// Would catch a recipient claim honoured on a guess (CIRISEdge#1089): the
+/// link's node answers for its own key and for a key of the person who owns
+/// it; for a room key when it stands in that key's room; for nobody else's.
+/// A peer that is not a node key, and a store that cannot say, are Unknown.
+#[tokio::test]
+async fn node_the_mailbox_checks_a_claimed_recipient_id_against_the_store() {
+    use crate::mesh::node::mail_claim;
+    use crate::mesh::wire::mailbox::{Claim, ClaimAsk};
+    use crate::store_port::{NodeStanding, WaitKind};
+    let store = MemStore::new(IdRule::Sha256);
+    let (node, owner, other, room_key, group) =
+        ([3u8; 32], [4u8; 32], [5u8; 32], [1u8; 32], [2u8; 32]);
+    let ask = |id: [u8; 32]| ClaimAsk {
+        link: crate::mesh::link::LinkHandle(1),
+        peer: PeerRef::new(&ckt_urn(&node)),
+        id,
+    };
+    // Its own key: held. Its owner's key once the store says so; nobody else's.
+    store.set_room_of_key(node, None);
+    store.set_room_of_key(owner, None);
+    store.set_room_of_key(other, None);
+    assert_eq!(mail_claim(&store, &ask(node)).await, Claim::Holds);
+    assert_eq!(mail_claim(&store, &ask(owner)).await, Claim::Refused);
+    store.set_node_answers_for(node, owner);
+    assert_eq!(mail_claim(&store, &ask(owner)).await, Claim::Holds);
+    assert_eq!(mail_claim(&store, &ask(other)).await, Claim::Refused);
+    // A room key: by the node's standing in the key's room.
+    store.set_room_of_key(room_key, Some(group));
+    assert_eq!(mail_claim(&store, &ask(room_key)).await, Claim::Unknown);
+    store.set_node_member(group, node, NodeStanding::NotMember);
+    assert_eq!(mail_claim(&store, &ask(room_key)).await, Claim::Refused);
+    store.set_node_member(
+        group,
+        node,
+        NodeStanding::Through {
+            binding: RowId([5; 32]),
+            member: member_answer(),
+        },
+    );
+    assert_eq!(mail_claim(&store, &ask(room_key)).await, Claim::Holds);
+    store.set_node_member(
+        group,
+        node,
+        NodeStanding::Waiting(vec![WaitKind::MissingRow(RowId([1; 32]))]),
+    );
+    assert_eq!(mail_claim(&store, &ask(room_key)).await, Claim::Unknown);
+    // A key the store has no room answer for: never held on a guess.
+    assert_eq!(mail_claim(&store, &ask([9u8; 32])).await, Claim::Unknown);
+    // A peer that is not a key reference cannot be checked.
+    let odd = ClaimAsk {
+        link: crate::mesh::link::LinkHandle(1),
+        peer: PeerRef::new("not-a-key"),
+        id: node,
+    };
+    assert_eq!(mail_claim(&store, &odd).await, Claim::Unknown);
+}
+
 /// Would catch a mailbox ask answered on a guess: a room key whose record
 /// names a room, and a node standing in it, is a member; a node that does not
 /// is not; a key naming no room, a wait and an unprogrammed store are Unknown.

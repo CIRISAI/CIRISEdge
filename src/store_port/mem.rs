@@ -19,13 +19,13 @@ mod blob;
 
 use super::HelloSet;
 use super::{
-    AccordItem, AccordSet, AdoptItem, AdoptOutcome, AnchorOutcome, Audience, BlobId, BlobWriter,
-    BootstrapHints, ChunkEntry, ConcludedGrant, ContactCode, Cursor, DialHints, EarlierGrant,
-    FeedItem, Holders, MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute, NodeStanding,
-    ObjectId, OnionRelayFacts, OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut, PersonWork,
-    PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember, RoomVoices,
-    RouteAnswer, RowId, SetKept, Statement, StatementId, StorePort, TransitKey, Unreached,
-    WaitKind, WriteOutcome,
+    AccordItem, AccordSet, AdoptItem, AdoptOutcome, AnchorOutcome, AnswersFor, Audience, BlobId,
+    BlobWriter, BootstrapHints, ChunkEntry, ConcludedGrant, ContactCode, Cursor, DialHints,
+    EarlierGrant, FeedItem, Holders, MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute,
+    NodeStanding, ObjectId, OnionRelayFacts, OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut,
+    PersonWork, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember,
+    RoomVoices, RouteAnswer, RowId, SetKept, Statement, StatementId, StorePort, TransitKey,
+    Unreached, WaitKind, WriteOutcome,
 };
 
 /// The identity type of a transit identity (persist's `identity_type::NODE`).
@@ -145,6 +145,8 @@ struct Inner {
     members: HashMap<([u8; 32], [u8; 32]), RoomMember>,
     node_members: HashMap<([u8; 32], [u8; 32]), NodeStanding>,
     key_rooms: HashMap<[u8; 32], Option<[u8; 32]>>,
+    /// `(node, key)` pairs the store answers `node_answers_for` Yes to.
+    answers_for: std::collections::HashSet<([u8; 32], [u8; 32])>,
     room_voices: HashMap<[u8; 32], RoomVoices>,
     room_voices_reads: u64,
     earlier_grants: HashMap<String, Vec<EarlierGrant>>,
@@ -545,6 +547,7 @@ impl MemStore {
                 members: HashMap::new(),
                 node_members: HashMap::new(),
                 key_rooms: HashMap::new(),
+                answers_for: std::collections::HashSet::new(),
                 room_voices: HashMap::new(),
                 room_voices_reads: 0,
                 earlier_grants: HashMap::new(),
@@ -897,6 +900,13 @@ impl MemStore {
     /// Program what the store answers to `node_member` for `(room, node)`.
     pub fn set_node_member(&self, room: [u8; 32], node: [u8; 32], answer: NodeStanding) {
         self.lock().node_members.insert((room, node), answer);
+    }
+
+    /// Program the store to answer `node_answers_for(node, key)` Yes: the
+    /// node is owned by the person `key` belongs to. Unprogrammed pairs answer
+    /// No (a node always answers for its own key).
+    pub fn set_node_answers_for(&self, node: [u8; 32], key: [u8; 32]) {
+        self.lock().answers_for.insert((node, key));
     }
 
     /// Program what the store answers to `room_of_key` for `key`.
@@ -1405,6 +1415,18 @@ impl StorePort for MemStore {
             None => Err(PortError::Unavailable(
                 "node_member not programmed".to_owned(),
             )),
+        }
+    }
+
+    async fn node_answers_for(
+        &self,
+        node: &[u8; 32],
+        key: &[u8; 32],
+    ) -> Result<AnswersFor, PortError> {
+        if node == key || self.lock().answers_for.contains(&(*node, *key)) {
+            Ok(AnswersFor::Yes)
+        } else {
+            Ok(AnswersFor::No)
         }
     }
 

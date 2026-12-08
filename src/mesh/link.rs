@@ -677,6 +677,15 @@ pub trait LinkLayer: Send + Sync + 'static {
         None
     }
 
+    /// How many hops away `destination` is, as the layer last heard it
+    /// announce: 1 for a neighbour heard on a shared interface, more when the
+    /// announce came through a transport node, `None` when the layer holds no
+    /// path. A layer with no transport nodes hears only neighbours (the
+    /// default).
+    fn hops_to(&self, _destination: [u8; 16]) -> Option<u8> {
+        Some(1)
+    }
+
     /// The path `link` travels now. `peer` is the destination the link
     /// reaches.
     fn path_of(&self, _link: LinkHandle, _peer: [u8; 16]) -> PathKind {

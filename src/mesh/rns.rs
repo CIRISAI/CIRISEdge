@@ -2203,6 +2203,10 @@ impl LinkLayer for RnsLink {
         }
     }
 
+    fn hops_to(&self, destination: [u8; 16]) -> Option<u8> {
+        self.inner.node.hops_to(&DestinationHash::new(destination))
+    }
+
     fn path_of(&self, link: LinkHandle, peer: [u8; 16]) -> PathKind {
         let Some(id) = lock(&self.inner.table).by_handle.get(&link.0).map(|r| r.id) else {
             return PathKind::Unknown;

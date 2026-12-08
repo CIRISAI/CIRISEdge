@@ -75,13 +75,13 @@ use ciris_persist::federation::{Error as EngineError, FederationDirectory};
 
 use super::{
     AccordItem as PortAccordItem, AccordSet as PortAccordSet, AdoptItem, AdoptOutcome,
-    AnchorOutcome, Audience, BlobId, BlobWriter, BootstrapHint, BootstrapHints, BootstrapKind,
-    ChunkEntry, ConcludedGrant, ContactCode, ContactKind, Cursor, DialHint, DialHints,
-    EarlierGrant, FeedItem, Holders, MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute,
-    NodeStanding, ObjectId, OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut, PersonWork,
-    PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember, RoomVoices,
-    RouteAnswer, RouteWait, RowId, SetKept, Statement, StatementId, StorePort, TransitKey,
-    Unreached, VoiceKey, VoiceKeys, WaitKind, WriteOutcome,
+    AnchorOutcome, AnswersFor, Audience, BlobId, BlobWriter, BootstrapHint, BootstrapHints,
+    BootstrapKind, ChunkEntry, ConcludedGrant, ContactCode, ContactKind, Cursor, DialHint,
+    DialHints, EarlierGrant, FeedItem, Holders, MayReceive, MayServe, MayShow, NodeAtAnswer,
+    NodeRoute, NodeStanding, ObjectId, OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut,
+    PersonWork, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember,
+    RoomVoices, RouteAnswer, RouteWait, RowId, SetKept, Statement, StatementId, StorePort,
+    TransitKey, Unreached, VoiceKey, VoiceKeys, WaitKind, WriteOutcome,
 };
 
 use ciris_persist::federation::edition2::contact as engine_contact;
@@ -926,6 +926,15 @@ impl PersistStore {
     }
 }
 
+/// The identity reference of a key thumbprint.
+fn thumbprint_ref(thumb: &[u8; 32]) -> String {
+    use base64::Engine as _;
+    format!(
+        "urn:ietf:params:oauth:ckt:sha-256:{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(thumb)
+    )
+}
+
 /// An engine `Member` as the port's.
 fn member_of(m: ciris_persist::ask::seats::Member) -> RoomMember {
     use ciris_persist::ask::seats::Member;
@@ -950,6 +959,36 @@ fn member_of(m: ciris_persist::ask::seats::Member) -> RoomMember {
 }
 
 impl PersistStore {
+    /// Whether a node answers for an identity key: the same key, or the node
+    /// is one the key's person owns (`ask::seats::person_of_key`, then
+    /// `ask::audience::owned_nodes`). A wait is never "no".
+    pub async fn node_answers_for_impl(
+        &self,
+        node: &[u8; 32],
+        key: &[u8; 32],
+    ) -> Result<AnswersFor, PortError> {
+        use ciris_persist::ask::audience::{owned_nodes, AudienceError};
+        use ciris_persist::ask::seats::{person_of_key, AskError};
+        if node == key {
+            return Ok(AnswersFor::Yes);
+        }
+        let dir = self.dir();
+        let node_ref = thumbprint_ref(node);
+        let key_ref = thumbprint_ref(key);
+        let person = match person_of_key(dir.as_ref(), &key_ref).await {
+            Ok(p) => p.unwrap_or(key_ref),
+            Err(AskError::Waiting { .. }) => return Ok(AnswersFor::Waiting),
+            Err(AskError::Directory(d)) => return Err(port_error(&d)),
+            Err(other) => return Err(PortError::Unavailable(format!("node_answers_for: {other}"))),
+        };
+        match owned_nodes(dir.as_ref(), &person).await {
+            Ok(nodes) if nodes.iter().any(|n| n.node == node_ref) => Ok(AnswersFor::Yes),
+            Ok(_) => Ok(AnswersFor::No),
+            Err(AudienceError::Waiting { .. }) => Ok(AnswersFor::Waiting),
+            Err(other) => Err(PortError::Unavailable(format!("node_answers_for: {other}"))),
+        }
+    }
+
     /// How a node stands in a room (`ask::seats::node_member`): its own key,
     /// or through an in-room owner binding. A wait is never a refusal.
     pub async fn node_member_impl(
@@ -1824,6 +1863,14 @@ impl StorePort for PersistStore {
         node: &[u8; 32],
     ) -> Result<NodeStanding, PortError> {
         self.node_member_impl(room, node).await
+    }
+
+    async fn node_answers_for(
+        &self,
+        node: &[u8; 32],
+        key: &[u8; 32],
+    ) -> Result<AnswersFor, PortError> {
+        self.node_answers_for_impl(node, key).await
     }
 
     async fn room_of_key(&self, key: &[u8; 32]) -> Result<Option<[u8; 32]>, PortError> {

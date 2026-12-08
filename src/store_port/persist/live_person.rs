@@ -187,6 +187,37 @@ async fn persist_adapter_a_user_code_fetch_brings_the_owner_rows_and_the_owned_n
     assert!(answer.next.is_none(), "{answer:?}");
 }
 
+/// Would catch a recipient claim the real store cannot check (CIRISEdge#1089):
+/// a node answers for its own key and for the key of the person whose live
+/// owner binding binds it, and for no other key; and a node that person does
+/// not own does not answer for the person.
+#[tokio::test]
+async fn persist_adapter_a_node_answers_for_its_owner_and_for_no_one_else() {
+    use crate::store_port::AnswersFor;
+    let (s, u, c, _, _) = serving().await;
+    let st = &s.store;
+    assert_eq!(
+        st.node_answers_for(&c.kid, &c.kid).await.unwrap(),
+        AnswersFor::Yes,
+        "its own key"
+    );
+    assert_eq!(
+        st.node_answers_for(&c.kid, &u.kid).await.unwrap(),
+        AnswersFor::Yes,
+        "the key of the person who owns it"
+    );
+    assert_eq!(
+        st.node_answers_for(&s.kid, &u.kid).await.unwrap(),
+        AnswersFor::No,
+        "a node the person does not own"
+    );
+    assert_eq!(
+        st.node_answers_for(&c.kid, &s.kid).await.unwrap(),
+        AnswersFor::No,
+        "a key that is not its owner's"
+    );
+}
+
 /// Would catch a node code that needs more than its node's rows: one fetch for
 /// the node key brings the node's key record (and its route).
 #[tokio::test]

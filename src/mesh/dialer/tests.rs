@@ -288,6 +288,93 @@ fn it_never_dials_itself_or_a_peer_with_a_link_or_a_dial() {
     );
 }
 
+fn relayed(dest: u8, now_ms: u64) -> DialEvent {
+    DialEvent::AnnounceRelayed {
+        destination: d(dest),
+        now_ms,
+    }
+}
+
+/// Catches the relay storm (a seat that runs as a transport node forwards
+/// every node's announce; every node then dialled every other, up to
+/// `max_links` relayed links each, and the seat carried a replication session
+/// for every pair): a destination heard through a transport node is not
+/// dialled on its announce. It is counted once, and dialled when it is wanted
+/// or heard directly. A direct neighbour is dialled as before, which is how a
+/// node finds its seat.
+#[test]
+fn a_destination_heard_through_a_relay_is_not_dialled_unless_wanted_or_heard_directly() {
+    let mut x = Dialer::new(d(1), cfg());
+    // Ten strangers announced through the relay: none is dialled.
+    let mut skipped = 0;
+    for n in 10..20u8 {
+        let a = x.on(relayed(n, u64::from(n)));
+        assert!(dials(&a).is_empty(), "stranger {n} dialled: {a:?}");
+        skipped += count(&a, ANNOUNCED_NOT_DIALLED);
+    }
+    assert_eq!(skipped, 10, "each counted once");
+    // Heard again, and time passing: still not dialled, not counted again.
+    let a = x.on(relayed(10, 50));
+    assert!(dials(&a).is_empty());
+    assert_eq!(count(&a, ANNOUNCED_NOT_DIALLED), 0);
+    let a = x.on(DialEvent::Tick { now_ms: 1_000_000 });
+    assert!(dials(&a).is_empty(), "{a:?}");
+    // The seat, heard directly, is dialled.
+    assert_eq!(dials(&x.on(heard(2, 1_000_001))), vec![d(2)]);
+    // A relayed destination the host wants (a contact, a room member, the
+    // person's own device) is dialled.
+    assert_eq!(
+        dials(&x.on(DialEvent::WantPeer { destination: d(11) })),
+        vec![d(11)]
+    );
+    // One later heard directly is dialled.
+    assert_eq!(dials(&x.on(heard(12, 1_000_002))), vec![d(12)]);
+    // And one first heard directly, then only through the relay, is no longer
+    // dialled on its announce.
+    let mut y = Dialer::new(d(1), cfg());
+    assert_eq!(dials(&y.on(heard(30, 0))), vec![d(30)]);
+    y.on(DialEvent::DialResult {
+        destination: d(30),
+        ok: false,
+        now_ms: 1,
+    });
+    y.on(relayed(30, 2));
+    let a = y.on(DialEvent::Tick { now_ms: 10_000_000 });
+    assert!(dials(&a).is_empty(), "{a:?}");
+}
+
+/// Catches a rule that is not the host's to set: `All` dials relayed
+/// strangers as 47.1.2 did, `Never` dials no announced destination at all,
+/// and a preferred destination is dialled under every rule.
+#[test]
+fn the_announced_dial_rule_is_the_hosts_and_a_preferred_destination_is_always_dialled() {
+    let all = DialerConfig {
+        dial_announced: DialAnnounced::All,
+        ..cfg()
+    };
+    let mut x = Dialer::new(d(1), all);
+    assert_eq!(dials(&x.on(relayed(10, 0))), vec![d(10)]);
+    let never = DialerConfig {
+        dial_announced: DialAnnounced::Never,
+        prefer: vec![d(3)],
+        ..cfg()
+    };
+    let mut x = Dialer::new(d(1), never);
+    let a = x.on(DialEvent::Start { now_ms: 0 });
+    assert_eq!(dials(&a), vec![d(3)], "the preferred seat");
+    let a = x.on(heard(10, 1));
+    assert!(dials(&a).is_empty(), "{a:?}");
+    assert_eq!(count(&a, ANNOUNCED_NOT_DIALLED), 1);
+    assert_eq!(
+        dials(&x.on(DialEvent::WantPeer { destination: d(10) })),
+        vec![d(10)]
+    );
+    assert_eq!(
+        DialerConfig::default().dial_announced,
+        DialAnnounced::DirectOnly
+    );
+}
+
 /// Catches a dialler that exceeds its dial limit or dials in the wrong order:
 /// preferred first, then wanted, then announced, oldest request first.
 #[test]

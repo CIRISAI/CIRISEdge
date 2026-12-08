@@ -298,6 +298,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_code_hint_suspended` | `src/mesh/link.rs` |
 | `mesh_code_hint_unresolved` | `src/mesh/link.rs` |
 | `mesh_code_hint_unsupported` | `src/mesh/link.rs` |
+| `mesh_dial_announced_not_dialled` | `src/mesh/dialer.rs` |
 | `mesh_dial_duplicate_held` | `src/mesh/dialer.rs` |
 | `mesh_dial_duplicate_link` | `src/mesh/dialer.rs` |
 | `mesh_dial_evicted` | `src/mesh/dialer.rs` |
@@ -686,6 +687,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_want_ids_sent` | `src/mesh/replicate.rs` |
 | `mesh_want_timeout_owed` | `src/mesh/replicate.rs` |
 | `mesh_want_timeout_retry` | `src/mesh/replicate.rs` |
+| `mesh_wire_mail_claim_proven` | `src/mesh/wire/mailbox.rs` |
+| `mesh_wire_mail_claim_refused` | `src/mesh/wire/mailbox.rs` |
+| `mesh_wire_mail_claims_truncated` | `src/mesh/wire/mailbox.rs` |
 | `mesh_wire_mail_keyed_table_full` | `src/mesh/wire/mailbox.rs` |
 | `mesh_wire_mail_no_sender` | `src/mesh/wire/mailbox.rs` |
 | `mesh_wire_mail_send_dropped` | `src/mesh/wire/mailbox.rs` |
@@ -871,4 +875,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-862 tokens.
+866 tokens.
