@@ -56,6 +56,7 @@
 //!         let (wire, task) = DirectWire::new(
 //!             c, layer.clone(), store.clone(), clock.clone(),
 //!             notice_tx, count, shutdown_tx.subscribe());
+//!         let task = task.with_me(me.clone());
 //!         sh.spawn(task.run());
 //!         Some(Arc::new(wire))
 //!     }
@@ -309,6 +310,7 @@ impl DirectWire {
             quiet: crate::mesh::pressure::never_quiet(),
             paths: None,
             tracks: HashMap::new(),
+            me: None,
         };
         (wire, task)
     }
@@ -445,6 +447,8 @@ pub struct DirectWireTask {
     quiet: watch::Receiver<bool>,
     paths: Option<PathSink>,
     tracks: HashMap<LinkHandle, Track>,
+    /// This node, as the store names it: whose address a direct link shows.
+    me: Option<PeerRef>,
 }
 
 /// What the task remembers of one link, for the events it reports. Bounded by
@@ -465,6 +469,15 @@ impl DirectWireTask {
     #[must_use]
     pub fn with_path_events(mut self, sink: PathSink) -> Self {
         self.paths = Some(sink);
+        self
+    }
+
+    /// Name this node. With it the standing read is the store's
+    /// `may_show_route(me, peer)` ("may `me`'s address be shown to `peer`");
+    /// without it, `may_show_address(peer)` (an in-memory store's one table).
+    #[must_use]
+    pub fn with_me(mut self, me: PeerRef) -> Self {
+        self.me = Some(me);
         self
     }
 
@@ -760,10 +773,15 @@ impl DirectWireTask {
             DirectAction::AskStanding { peer } => {
                 let store = Arc::clone(&self.store);
                 let tx = self.tx.clone();
+                let me = self.me.clone();
                 self.jobs.spawn(async move {
                     // An unavailable store reads as Waiting, never No and
                     // never Yes.
-                    let answer = standing_of(&store.may_show_address(&peer).await);
+                    let read = match &me {
+                        Some(me) => store.may_show_route(me, &peer).await,
+                        None => store.may_show_address(&peer).await,
+                    };
+                    let answer = standing_of(&read);
                     let _ = tx.send(WireIn::Standing { peer, answer }).await;
                 });
             }

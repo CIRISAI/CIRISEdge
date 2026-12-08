@@ -1481,14 +1481,38 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
-    /// Whether this node may show its network address to `peer`: the peer
-    /// shares a room with this node or is a consented contact (CC 5.4.6).
-    /// `Waiting` when the store cannot say yet. Asked every time; a store
-    /// that cannot answer returns [`PortError::Unavailable`], which a caller
-    /// reads as `Waiting`, never as `No` and never as `Yes`.
+    /// Whether node `me`'s network address may be shown to `peer` (CC 5.4.6):
+    /// `peer` may receive one of `me`'s standing route rows. An announced node
+    /// (a route at `federation`) is shown to anyone; a route in a room to its
+    /// co-members; a route addressed to a contact to that contact; a route at
+    /// `self` to the person's own nodes. One-sided: `me`'s rows reach whom
+    /// `me`'s owner addressed, whatever the other side did. The direct-link
+    /// core's one predicate (`mesh::direct`, rule D1).
     ///
-    /// Waits on: a persist read of room co-membership and consented contacts (none named yet). The default answers `Unavailable` (a wait), never a
-    /// default answer.
+    /// `Waiting` names a row the store lacks. A store that cannot answer
+    /// returns [`PortError::Unavailable`], which a caller reads as `Waiting`,
+    /// never as `No` and never as `Yes`.
+    ///
+    /// The default asks [`may_show_address`](Self::may_show_address): an
+    /// in-memory store answers both from one table. The persist adapter
+    /// answers this one from `ask::reads::may_show_route` (persist v62.4.0).
+    async fn may_show_route(&self, me: &PeerRef, peer: &PeerRef) -> Result<MayShow, PortError> {
+        let _ = me;
+        self.may_show_address(peer).await
+    }
+
+    /// Whether `peer` shares a room with this node or is a consented contact:
+    /// the call plane's question of a media link's peer. `Waiting` when the
+    /// store cannot say yet. Asked every time; a store that cannot answer
+    /// returns [`PortError::Unavailable`], which a caller reads as `Waiting`,
+    /// never as `No` and never as `Yes`.
+    ///
+    /// This is NOT [`may_show_route`](Self::may_show_route): an announced
+    /// node's address is public, so that read says Yes to anyone, and a media
+    /// link is for a member. Persist names no read for this one; the persist
+    /// adapter answers `Unavailable` and the running call's roster decides
+    /// (`media_caller_standing`, `media_open_refusal`). The default answers
+    /// `Unavailable` (a wait), never a default answer.
     async fn may_show_address(&self, peer: &PeerRef) -> Result<MayShow, PortError> {
         let _ = (peer,);
         Err(PortError::Unavailable(

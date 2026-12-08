@@ -218,6 +218,58 @@ async fn persist_adapter_a_node_answers_for_its_owner_and_for_no_one_else() {
     );
 }
 
+/// Catches a NATed pair that never goes direct on the real store: the
+/// direct-link core's one predicate, "may this node's address be shown to
+/// that peer", was unanswerable (a wait, so nothing was ever proposed). The
+/// adapter answers it from persist's `may_show_route` (CC 5.4.6): a peer may
+/// be shown the address when it may receive one of the node's own standing
+/// route rows.
+#[tokio::test]
+async fn persist_adapter_a_nodes_address_is_shown_to_whom_its_route_rows_reach() {
+    use crate::store_port::MayShow;
+    let (s, u, c, _, _) = serving().await;
+    let (node_c, node_s, person) = (
+        PeerRef::new(&c.key),
+        PeerRef::new(&s.key),
+        PeerRef::new(&u.key),
+    );
+    // C announced its route at `federation`: its address is anyone's. Asked
+    // of C's own store (the node deciding), and of S's, which holds the row.
+    for (store, held_by) in [
+        (&c.store, "its own store"),
+        (&s.store, "a store that holds its route"),
+    ] {
+        assert_eq!(
+            store.may_show_route(&node_c, &stranger()).await.unwrap(),
+            MayShow::Yes,
+            "an announced node is shown to a stranger ({held_by})"
+        );
+        assert_eq!(
+            store.may_show_route(&node_c, &node_s).await.unwrap(),
+            MayShow::Yes,
+            "and to another node ({held_by})"
+        );
+    }
+    // S holds no route row of the person's key (a person has no route of
+    // their own; they are reached through their node): nothing to show.
+    assert_eq!(
+        s.store.may_show_route(&person, &stranger()).await.unwrap(),
+        MayShow::No,
+        "a key with no route row held shows no address"
+    );
+    assert_eq!(
+        s.store.may_show_route(&stranger(), &node_c).await.unwrap(),
+        MayShow::No,
+        "nor does a key the store has never heard of"
+    );
+    // The call plane's question is a different one and has no persist read:
+    // it stays a wait, so a media link is never opened on the address rule.
+    assert!(matches!(
+        s.store.may_show_address(&node_c).await,
+        Err(crate::store_port::PortError::Unavailable(_))
+    ));
+}
+
 /// Would catch a node code that needs more than its node's rows: one fetch for
 /// the node key brings the node's key record (and its route).
 #[tokio::test]

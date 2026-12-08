@@ -128,6 +128,11 @@ fn peer(n: u8) -> PeerRef {
     PeerRef::new(&format!("urn:test:peer:{n}"))
 }
 
+/// `peer(n)`, for a place where `peer` names something else.
+fn peer_ref(n: u8) -> PeerRef {
+    peer(n)
+}
+
 fn link(n: u64) -> LinkHandle {
     LinkHandle(n)
 }
@@ -824,4 +829,101 @@ async fn nat_probe_event_carries_the_class_and_evidence_and_never_an_address() {
         !text.contains("SocketAddr") && !text.contains("addr"),
         "{text}"
     );
+}
+
+/// Catches a node on the real store that never goes direct: the wire asked
+/// the call plane's read (`may_show_address`), which the persist adapter
+/// cannot answer, so every standing read was a wait and nothing was ever
+/// proposed. A wire that knows its node asks `may_show_route(me, peer)`:
+/// "may this node's address be shown to that peer".
+#[tokio::test(start_paused = true)]
+async fn a_wire_that_knows_its_node_asks_whether_its_address_may_be_shown() {
+    /// Answers the route read alone, and Yes for one pair alone. The call
+    /// plane's read is the port's default: unavailable, a wait.
+    struct RouteOnly(Mutex<Vec<(PeerRef, PeerRef)>>);
+    #[async_trait]
+    impl StorePort for RouteOnly {
+        async fn may_show_route(&self, me: &PeerRef, peer: &PeerRef) -> Result<MayShow, PortError> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((me.clone(), peer.clone()));
+            Ok(
+                if *me == PeerRef::new("urn:test:me") && *peer == peer_ref(1) {
+                    MayShow::Yes
+                } else {
+                    MayShow::No
+                },
+            )
+        }
+    }
+    let build = |me: Option<PeerRef>| {
+        let layer = Arc::new(Fake {
+            calls: Mutex::new(Vec::new()),
+            path: Mutex::new(FWD),
+            part: AtomicUsize::new(1_321),
+            propose_fails: AtomicBool::new(false),
+            not_yet_unsupported: AtomicBool::new(false),
+        });
+        let store = Arc::new(RouteOnly(Mutex::new(Vec::new())));
+        let count: CountFn = Arc::new(|_| {});
+        let (notice_tx, notices) = mpsc::channel(64);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (wire, task) = DirectWire::new(
+            DirectWireConfig::default(),
+            layer.clone(),
+            store.clone(),
+            Arc::new(TClock(tokio::time::Instant::now())),
+            notice_tx,
+            count,
+            shutdown_rx,
+        );
+        let task = match me {
+            Some(me) => task.with_me(me),
+            None => task,
+        };
+        tokio::spawn(task.run());
+        (wire, layer, store, notices, shutdown_tx)
+    };
+    let proposes = |layer: &Fake| {
+        layer
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|c| c.starts_with("propose"))
+            .count()
+    };
+    // The node is named: the route read is asked with it, and its Yes proposes.
+    let (wire, layer, store, _n, _s) = build(Some(PeerRef::new("urn:test:me")));
+    wire.attributed(link(1), peer(1), true, Some(DEST));
+    pass(10).await;
+    assert_eq!(proposes(&layer), 1, "the store said Yes for this node");
+    assert_eq!(
+        store
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .first(),
+        Some(&(PeerRef::new("urn:test:me"), peer(1)))
+    );
+    // Its No is a No: a peer this node's rows do not reach is not proposed to.
+    wire.attributed(link(2), peer(2), true, Some([8; 16]));
+    pass(10).await;
+    assert_eq!(
+        proposes(&layer),
+        1,
+        "no proposal to a peer the rows do not reach"
+    );
+    // Not named: the call plane's read is asked, a wait on this store, and
+    // nothing is proposed however long it waits.
+    let (wire, layer, store, _n, _s) = build(None);
+    wire.attributed(link(1), peer(1), true, Some(DEST));
+    pass(30_000).await;
+    assert_eq!(proposes(&layer), 0, "a wait is never a yes");
+    assert!(store
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_empty());
 }

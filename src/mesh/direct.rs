@@ -7,13 +7,13 @@
 //! to, when, the tie-break, retries, acceptance, retirement, the upgrade
 //! guard. It is a pure core: events in, actions out, a clock passed in, every
 //! table bounded. It reads no store and opens no socket; the caller asks the
-//! store (`StorePort::may_show_address`) when told [`DirectAction::AskStanding`]
+//! store (`StorePort::may_show_route`) when told [`DirectAction::AskStanding`]
 //! and feeds the answer back.
 //!
 //! # Rules
 //!
 //! - **D1** One predicate gates every proposal, every answer and every
-//!   escalation: the store's `may_show_address`, as [`Standing`].
+//!   escalation: the store's `may_show_route`, as [`Standing`].
 //! - **D2** A link is proposed on only when attributed and
 //!   [`PathKind::Forwarded`]. A neighbour or a direct link never is.
 //! - **D3** The link's initiator proposes. The responder yields for
@@ -201,7 +201,7 @@ impl From<&MayShow> for Standing {
     }
 }
 
-/// Read a store's answer to `may_show_address` as the core's [`Standing`]. A
+/// Read a store's answer to `may_show_route` as the core's [`Standing`]. A
 /// store that cannot answer reads as `Waiting`: never `No` (a wait is not a
 /// refusal) and never `Yes` (nothing is shown on a guess).
 #[must_use]
@@ -345,7 +345,7 @@ impl DirectEvent {
 /// What the core asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirectAction {
-    /// Ask the store `may_show_address(peer)` and feed back a
+    /// Ask the store `may_show_route(me, peer)` and feed back a
     /// [`DirectEvent::Standing`]. An unavailable store answers `Waiting`.
     AskStanding {
         /// The peer.

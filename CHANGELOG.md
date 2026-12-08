@@ -11,6 +11,20 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   back too (`call_frame_unknown_link`). On a busy host two members of a three-person call
   barred each other this way and never heard each other. The first bar is now 10 s, doubling
   each time in a row up to 10 min, and a media link that stays up starts it over.
+- **Direct links work on the real store** (#1092). Before it proposes or accepts a direct link,
+  a node asks its store whether its address may be shown to the peer. The persist adapter could
+  not answer, a wait is never a yes, and so no pair behind NAT ever went direct: every byte
+  relayed through the seat. The direct-link core now asks the new
+  `StorePort::may_show_route(me, peer)`, which the adapter answers from persist 62.4.0's
+  `ask::reads::may_show_route` (CC 5.4.6): the peer may be shown the address when it may receive
+  one of this node's own standing route rows. An announced node is shown to anyone, a route in a
+  room to its co-members, a route addressed to a contact to that contact, a route at `self` to
+  the person's own nodes. It is one-sided: a node shows its address to those its own rows reach.
+  - `DirectWireTask::with_me(me)` names the node; the runtime sets it.
+  - The call plane's question (`may_show_address`: is a media link's peer a member) is a
+    different one and stays unanswered by persist, so the running call's roster decides as
+    before. An announced node's address is anyone's; a media link is not.
+  - Needs the host to set a facilitator (`RnsConfig.direct`, `WireConfig.direct`).
 - **A recipient claim honoured unchecked is checked again** (#1089). A claim to an id the store
   held nothing about was honoured for the life of the link, even after the key's record or the
   room's rows landed. It is now put to the store again every 60 s

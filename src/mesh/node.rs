@@ -1154,6 +1154,8 @@ impl Mesh {
                     shutdown_tx.subscribe(),
                 );
                 let path_rec = Arc::clone(&rec);
+                // The standing read is "may THIS node's address be shown".
+                let task = task.with_me(me.clone());
                 let task = task.with_path_events(Arc::new(move |link, peer, kind| {
                     count_path_event(&path_rec, link, peer.as_ref(), &kind);
                     path_rec.path_event(Some(link), peer, kind);
@@ -3621,8 +3623,9 @@ enum Standing {
     Wait,
 }
 
-/// `may_show_address` rules when it answers. When it cannot (the real store
-/// until persist v62.1) the caller knows the call's room and asks the store's
+/// `may_show_address` rules when it answers. When it cannot (the real store:
+/// persist names no read for it, and the route read `may_show_route` is not
+/// it, since an announced node's address is anyone's) the caller knows the call's room and asks the store's
 /// own `room_member(room, peer)`: a member is dialled, a non-member is not, and
 /// a store that cannot say yet is a wait. A room that names no group is a wait.
 async fn media_caller_standing(

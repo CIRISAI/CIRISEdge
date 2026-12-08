@@ -56,8 +56,8 @@ use ciris_persist::ask::audience::{
 };
 use ciris_persist::ask::hello::{route_admission_set, AdmissionSet, HelloError};
 use ciris_persist::ask::reads::{
-    feed_item, node_routes_changed_since, FeedClass as EngineFeedClass, NodesAt, ReadError,
-    RouteAnswer as EngineRoute,
+    feed_item, may_show_route as engine_may_show_route, node_routes_changed_since,
+    FeedClass as EngineFeedClass, NodesAt, ReadError, RouteAnswer as EngineRoute, ShowError,
 };
 use ciris_persist::ask::route::{
     route_of as engine_route_of, NodeRoute as EngineNodeRoute, RouteChange,
@@ -645,6 +645,25 @@ pub fn may_receive_from(a: &EngineMayReceive) -> (MayReceive, usize) {
             )),
             lacks.len(),
         ),
+    }
+}
+
+/// The engine's answer to "may this node's address be shown to that peer"
+/// (`ask::reads::may_show_route`) as the port's. `Undecided` (the store holds
+/// rows it cannot order) and `Waiting` are both a wait: never a `No`, never a
+/// `Yes`. A wait names the first row lacked.
+#[must_use]
+pub fn may_show_from(a: &EngineMayReceive) -> MayShow {
+    match a {
+        EngineMayReceive::Yes => MayShow::Yes,
+        EngineMayReceive::No => MayShow::No,
+        EngineMayReceive::Undecided { .. } => {
+            MayShow::Waiting(WaitKind::Other(Arc::from(AUDIENCE_UNDECIDED)))
+        }
+        EngineMayReceive::Waiting { lacks } => MayShow::Waiting(lacks.first().map_or_else(
+            || WaitKind::Other(Arc::from(AUDIENCE_WAITING)),
+            |r| WaitKind::MissingRow(RowId(r.0)),
+        )),
     }
 }
 
@@ -1972,6 +1991,25 @@ impl StorePort for PersistStore {
             .collect()
     }
 
+    async fn may_show_route(&self, me: &PeerRef, peer: &PeerRef) -> Result<MayShow, PortError> {
+        let dir = self.dir();
+        let ctx = AudienceContext::load(dir.as_ref())
+            .await
+            .map_err(|e| audience_error(&e))?;
+        let (me, peer) = (me.0.to_string(), peer.0.to_string());
+        match engine_may_show_route(dir.as_ref(), &ctx, &me, &peer).await {
+            Ok(a) => Ok(may_show_from(&a)),
+            // A wait raised as an error is the answer it is (#1079).
+            Err(ShowError::Audience(AudienceError::Waiting { lacks })) => {
+                Ok(may_show_from(&EngineMayReceive::Waiting { lacks }))
+            }
+            Err(ShowError::Audience(e)) => Err(audience_error(&e)),
+            Err(ShowError::Read(e)) => Err(read_error(&e)),
+        }
+    }
+
+    /// The call plane's question has no persist read: a wait, and the running
+    /// call's roster decides (see the port's doc).
     async fn may_show_address(&self, _peer: &PeerRef) -> Result<MayShow, PortError> {
         unavailable("may_show_address")
     }
@@ -2750,6 +2788,29 @@ mod store_port_persist_tests {
                 token: "undecided",
                 count: 1
             })
+        );
+    }
+
+    /// Breaks if a wait or an undecided read of "may this node's address be
+    /// shown" becomes a Yes or a No: only the engine's Yes shows an address,
+    /// only its No refuses one, and a wait names the first row lacked.
+    #[test]
+    fn store_port_persist_a_show_read_that_waits_is_neither_yes_nor_no() {
+        assert_eq!(may_show_from(&EngineMayReceive::Yes), MayShow::Yes);
+        assert_eq!(may_show_from(&EngineMayReceive::No), MayShow::No);
+        assert_eq!(
+            may_show_from(&EngineMayReceive::Undecided { why: "x" }),
+            MayShow::Waiting(WaitKind::Other(Arc::from(AUDIENCE_UNDECIDED)))
+        );
+        assert_eq!(
+            may_show_from(&EngineMayReceive::Waiting {
+                lacks: vec![EngineRowId([7; 32]), EngineRowId([8; 32])],
+            }),
+            MayShow::Waiting(WaitKind::MissingRow(RowId([7; 32])))
+        );
+        assert_eq!(
+            may_show_from(&EngineMayReceive::Waiting { lacks: vec![] }),
+            MayShow::Waiting(WaitKind::Other(Arc::from(AUDIENCE_WAITING)))
         );
     }
 
