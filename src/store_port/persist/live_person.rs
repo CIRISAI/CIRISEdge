@@ -622,3 +622,26 @@ async fn node_a_self_only_person_and_a_nonexistent_identity_cannot_be_told_apart
     assert_eq!(ra, rb, "byte-identical answers");
     assert_eq!(*log_a.lock().unwrap(), *log_b.lock().unwrap());
 }
+
+/// Would catch a node that cannot serve its own owner rows (#1104): an
+/// unannounced node, whose owner binding sits at `self`, still reads its own
+/// person's key record and the binding of itself, both voices.
+#[tokio::test]
+async fn persist_adapter_an_unannounced_node_serves_its_own_owner_rows() {
+    let p = real_node_as(0xc0, "user").await;
+    let nb = real_node(0xc1).await;
+    keep(&nb.store, &p.record).await;
+    bind_at(&nb.store, &p, &nb, &BindingScope::SelfScope).await;
+    let rows = nb
+        .store
+        .own_owner_rows()
+        .await
+        .expect("the node's own rows are readable to it")
+        .expect("an owned node has owner rows");
+    assert_eq!(
+        &*rows.key_record,
+        p.record.as_slice(),
+        "the person's key record"
+    );
+    assert_eq!(rows.binding.len(), 2, "the owner's voice and the node's");
+}

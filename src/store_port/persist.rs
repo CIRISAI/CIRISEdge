@@ -2281,31 +2281,32 @@ impl StorePort for PersistStore {
     }
 
     async fn own_owner_rows(&self) -> Result<Option<crate::store_port::OwnerRows>, PortError> {
+        use ciris_persist::ask::seats::{owner_heads, owner_reading};
         use ciris_persist::federation::edition2::emit::KEY_RECORD_FAMILY;
         let node = self
             .engine
             .local_derived_key_id()
             .await
             .map_err(|e| PortError::Unavailable(format!("own_owner_rows: node key: {e}")))?;
-        let Some(nob) = self
-            .engine
-            .node_owner_binding(&node)
+        let dir = self.dir();
+        // The node's own owner binding, read over the store's rows about the
+        // node: the newest live one.
+        let heads = owner_heads(dir.as_ref(), &node)
+            .await
+            .map_err(|e| PortError::Unavailable(format!("own_owner_rows: {e}")))?;
+        let Some(row) = heads.head else {
+            return Ok(None);
+        };
+        let Some(owner) = owner_reading(dir.as_ref(), &node, std::slice::from_ref(&row))
             .await
             .map_err(|e| PortError::Unavailable(format!("own_owner_rows: {e}")))?
+            .owner
         else {
             return Ok(None);
         };
-        let Some(row) = nob
-            .row_id
-            .as_deref()
-            .and_then(|h| hex::decode(h).ok())
-            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-        else {
-            return Ok(None);
-        };
-        let dir = self.dir();
+        let nob_owner = owner;
         let binding: Vec<Arc<[u8]>> = dir
-            .edition2_voices(&EngineRowId(row))
+            .edition2_voices(&row)
             .await
             .map_err(|e| port_error(&e))?
             .into_iter()
@@ -2317,7 +2318,7 @@ impl StorePort for PersistStore {
         // The person's own key record (its `sub` is the person's key). The
         // dialler's owner check refuses one that is not the code's person's.
         let records = dir
-            .edition2_statements_about(KEY_RECORD_FAMILY, &nob.owner)
+            .edition2_statements_about(KEY_RECORD_FAMILY, &nob_owner)
             .await
             .map_err(|e| port_error(&e))?;
         Ok(records.first().map(|r| crate::store_port::OwnerRows {
