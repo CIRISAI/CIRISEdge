@@ -2,6 +2,18 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.1.2
+
+47.1.2 is 47.1.0 re-pinned to persist **v62.3.1** by tag. No edge code changed; the wire is unchanged.
+
+### Fixed
+- **A seat no longer spends an hour at full CPU after a restart.** Persist 62.3.0's same-self
+  audience check (`node_of_same_owner`) walked the owner and person of every key in a row's
+  audience for every row and peer, about 490 directory calls per row against 27 at 62.1.1.
+  Canonical-1 ran all four cores for about an hour after it rolled to 47.1.0. Persist 62.3.1
+  reads each peer's standing once per audience context, below 62.1.1's cost. Edge's adapter
+  loads a fresh context per page, so it needs no change.
+
 ## 47.1.0
 
 47.1.0 is pinned to persist **v62.3.0** by tag (CIRISVerify `v23.15.0` and CIRISKernel 0.6.22
