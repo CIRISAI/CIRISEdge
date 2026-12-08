@@ -685,6 +685,16 @@ impl CodeAnchors {
         Verdict::Proceed { peer: peer.clone() }
     }
 
+    /// Whether `link` is a live dial of a `user` code: its owner rows are
+    /// owed (the runtime asks the dialled node for them).
+    #[must_use]
+    pub fn wants_owner_rows(&self, link: LinkHandle) -> bool {
+        lock(&self.state)
+            .dials
+            .get(&link)
+            .is_some_and(|d| d.closed.is_none() && d.kind == Some(ContactKind::User))
+    }
+
     /// The owner rows of a keyed, attributed code dial arrived.
     pub async fn on_owner_rows(
         &self,

@@ -2280,6 +2280,52 @@ impl StorePort for PersistStore {
         })
     }
 
+    async fn own_owner_rows(&self) -> Result<Option<crate::store_port::OwnerRows>, PortError> {
+        use ciris_persist::federation::edition2::emit::KEY_RECORD_FAMILY;
+        let node = self
+            .engine
+            .local_derived_key_id()
+            .await
+            .map_err(|e| PortError::Unavailable(format!("own_owner_rows: node key: {e}")))?;
+        let Some(nob) = self
+            .engine
+            .node_owner_binding(&node)
+            .await
+            .map_err(|e| PortError::Unavailable(format!("own_owner_rows: {e}")))?
+        else {
+            return Ok(None);
+        };
+        let Some(row) = nob
+            .row_id
+            .as_deref()
+            .and_then(|h| hex::decode(h).ok())
+            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        else {
+            return Ok(None);
+        };
+        let dir = self.dir();
+        let binding: Vec<Arc<[u8]>> = dir
+            .edition2_voices(&EngineRowId(row))
+            .await
+            .map_err(|e| port_error(&e))?
+            .into_iter()
+            .map(|v| Arc::from(v.as_slice()))
+            .collect();
+        if binding.is_empty() {
+            return Ok(None);
+        }
+        // The person's own key record (its `sub` is the person's key). The
+        // dialler's owner check refuses one that is not the code's person's.
+        let records = dir
+            .edition2_statements_about(KEY_RECORD_FAMILY, &nob.owner)
+            .await
+            .map_err(|e| port_error(&e))?;
+        Ok(records.first().map(|r| crate::store_port::OwnerRows {
+            key_record: Arc::from(r.as_slice()),
+            binding,
+        }))
+    }
+
     async fn admit_contact_owner(
         &self,
         code: &ContactCode,

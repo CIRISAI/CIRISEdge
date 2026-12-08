@@ -1046,6 +1046,15 @@ pub enum AnchorOutcome {
     Waiting(WaitKind),
 }
 
+/// The rows that tie a node to its person ([`StorePort::own_owner_rows`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerRows {
+    /// The person's self-signed key record.
+    pub key_record: Arc<[u8]>,
+    /// The owner binding of the node: every voice held (owner's, node's).
+    pub binding: Vec<Arc<[u8]>>,
+}
+
 /// What the post-seal owner check of a `user` code decided.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnerOutcome {
@@ -1859,6 +1868,15 @@ pub trait StorePort: Send + Sync + 'static {
     ///
     /// Waits on: persist's owner-binding door (owner bindings do not complete
     /// through the old door at this pin).
+    /// The rows that tie THIS node to its person: the person's key record and
+    /// the owner binding of this node with every voice held of it. `None`
+    /// when the node has no counted owner or the owner's key record is not
+    /// held. Served to a node that dialled this one by a contact code
+    /// (`mesh::owner_rows`). The default answers `Unavailable`.
+    async fn own_owner_rows(&self) -> Result<Option<OwnerRows>, PortError> {
+        Err(PortError::Unavailable("own_owner_rows".into()))
+    }
+
     async fn admit_contact_owner(
         &self,
         code: &ContactCode,

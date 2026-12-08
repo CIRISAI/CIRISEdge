@@ -1463,6 +1463,14 @@ impl Mesh {
                 sd,
             ));
         }
+        // HOOKUP owner rows (#1104): a node dialled by a contact code hands
+        // the dialler the rows that tie it to its person.
+        sh.lock().handlers.insert(
+            super::owner_rows::OWNER_ROWS_KIND,
+            Arc::new(OwnerRowsHandler {
+                sh: Arc::downgrade(&sh),
+            }),
+        );
         if sh.bulk_repl {
             // The bulk statement: a node that carries replication on the bulk
             // link says so when asked, and notes who asked.
@@ -3473,6 +3481,107 @@ fn link_peer(sh: &Shared, link: LinkHandle) -> Option<(PeerRef, [u8; 16])> {
     }
 }
 
+/// Answers OWNER_ROWS (`mesh::owner_rows`): this node's owner rows, to a
+/// node that dialled it on that link, and to no other.
+struct OwnerRowsHandler {
+    sh: std::sync::Weak<Shared>,
+}
+
+#[async_trait]
+impl RequestHandler for OwnerRowsHandler {
+    async fn handle(&self, req: IncomingRequest) -> (Status, Vec<u8>) {
+        use super::owner_rows as or;
+        let Some(sh) = self.sh.upgrade() else {
+            return (
+                Status::Refused(or::REFUSED_UNAVAILABLE.to_owned()),
+                Vec::new(),
+            );
+        };
+        let dialled_here = sh.lock().links.get(&req.link).is_some_and(|i| !i.initiator);
+        if !dialled_here {
+            sh.rec.count(or::TOKEN_NOT_DIALLED, Scope::Node);
+            return (
+                Status::Refused(or::REFUSED_NOT_DIALLED.to_owned()),
+                Vec::new(),
+            );
+        }
+        match sh.store.own_owner_rows().await {
+            Ok(Some(rows)) => {
+                sh.rec.count(or::TOKEN_SERVED, Scope::Node);
+                (Status::Ok, or::encode(&rows.key_record, &rows.binding))
+            }
+            Ok(None) => {
+                sh.rec.count(or::TOKEN_NONE, Scope::Node);
+                (Status::Refused(or::REFUSED_NONE.to_owned()), Vec::new())
+            }
+            Err(_) => {
+                sh.rec.count(or::TOKEN_UNAVAILABLE, Scope::Node);
+                (
+                    Status::Refused(or::REFUSED_UNAVAILABLE.to_owned()),
+                    Vec::new(),
+                )
+            }
+        }
+    }
+}
+
+/// How many times a code dial asks for the owner rows, and the gap.
+const OWNER_ROWS_TRIES: u32 = 5;
+const OWNER_ROWS_GAP_MS: u64 = 2_000;
+
+/// A `user`-code dial's owner step (#1104): ask the dialled node for its
+/// owner rows and put them to the code's owner check. A refusal by the check
+/// closes the link (the node is not the code's person's); an answer that
+/// never comes is counted and leaves the link as it is.
+async fn code_owner_rows(sh: Arc<Shared>, link: LinkHandle) {
+    use super::owner_rows as or;
+    use super::wire::anchor::Verdict as V;
+    let me = MeshHandle {
+        sh: Arc::clone(&sh),
+        destination: sh.layer.own_destination(),
+    };
+    for _ in 0..OWNER_ROWS_TRIES {
+        let Some((peer, dest)) = link_peer(&sh, link) else {
+            return;
+        };
+        let Some(kid) = thumbprint_of(&peer) else {
+            return;
+        };
+        sh.rec.count(or::TOKEN_ASKED, Scope::Node);
+        let got = me
+            .request(
+                dest,
+                &kid,
+                or::OWNER_ROWS_KIND,
+                Vec::new(),
+                Duration::from_millis(DEFAULT_ASK_TIMEOUT_MS),
+            )
+            .await;
+        if let Ok((Status::Ok, body)) = got {
+            let Some((record, binding)) = or::decode(&body) else {
+                break;
+            };
+            let verdict = sh
+                .anchors
+                .on_owner_rows(sh.store.as_ref(), link, record, binding, sh.clock.now_ms())
+                .await;
+            if let V::Close { token } = verdict {
+                sh.rec.count(or::TOKEN_REFUSED, Scope::Node);
+                sh.rec.count(token, Scope::Node);
+                sh.layer.close(link).await;
+            } else {
+                sh.rec.count(or::TOKEN_ADMITTED, Scope::Node);
+                // The person is now tied to the node here: what was addressed
+                // to it, and whether the link may go direct, read again.
+                me.store_changed();
+            }
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(OWNER_ROWS_GAP_MS)).await;
+    }
+    sh.rec.count(or::TOKEN_NOT_GOT, Scope::Node);
+}
+
 /// Answers the bulk statement: this node carries replication on the bulk link.
 /// The asker is noted as one that does too (it asked).
 /// How many re-want lists a session may lag behind before it misses one.
@@ -4316,6 +4425,12 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             // HOOKUP direct: the wire hears the link is attributed.
             if let Some(d) = &sh.direct {
                 d.attributed(link, peer.clone(), initiator, destination);
+            }
+            // HOOKUP owner rows (#1104): a `user`-code dial asks the dialled
+            // node for the rows that tie it to its person, and runs the
+            // code's owner check on them.
+            if initiator && sh.anchors.wants_owner_rows(link) {
+                sh.spawn(code_owner_rows(Arc::clone(sh), link));
             }
             // The dial policy hears of the link first. A session starts only
             // on a link the policy keeps: the loser of a crossing never gets
