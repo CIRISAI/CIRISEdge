@@ -980,7 +980,8 @@ fn member_of(m: ciris_persist::ask::seats::Member) -> RoomMember {
 impl PersistStore {
     /// Whether a node answers for an identity key: the same key, or the node
     /// is one the key's person owns (`ask::seats::person_of_key`, then
-    /// `ask::audience::owned_nodes`). A wait is never "no".
+    /// `ask::audience::owned_nodes`). A wait is never "no", and neither is a
+    /// person none of whose nodes this store knows.
     pub async fn node_answers_for_impl(
         &self,
         node: &[u8; 32],
@@ -996,11 +997,11 @@ impl PersistStore {
         let key_ref = thumbprint_ref(key);
         // A key with no self-signed record held here is one the store cannot
         // place: neither "yes" nor "no".
-        match ciris_persist::ask::admit::identity_types_of(dir.as_ref(), &key_ref).await {
-            Ok(Some(_)) => {}
+        let key_is_a_node = match identity_types_of(dir.as_ref(), &key_ref).await {
+            Ok(Some(types)) => types.iter().any(|t| t == "node"),
             Ok(None) => return Ok(AnswersFor::UnknownKey),
             Err(e) => return Err(port_error(&e)),
-        }
+        };
         let person = match person_of_key(dir.as_ref(), &key_ref).await {
             Ok(p) => p.unwrap_or(key_ref),
             Err(AskError::Waiting { .. }) => return Ok(AnswersFor::Waiting),
@@ -1009,6 +1010,14 @@ impl PersistStore {
         };
         match owned_nodes(dir.as_ref(), &person).await {
             Ok(nodes) if nodes.iter().any(|n| n.node == node_ref) => Ok(AnswersFor::Yes),
+            // `owned_nodes` lists the nodes this store can SEE the person
+            // owns. A person who does not announce places the owner binding
+            // at `self`, and it never reaches a seat: the seat then holds the
+            // person's key record and no node of theirs at all. That is
+            // "cannot say", never "no": answering no refused the person's own
+            // node its mail for good. A node key is answered for by that node
+            // alone, so it is still a no.
+            Ok(nodes) if nodes.is_empty() && !key_is_a_node => Ok(AnswersFor::UnknownKey),
             Ok(_) => Ok(AnswersFor::No),
             Err(AudienceError::Waiting { .. }) => Ok(AnswersFor::Waiting),
             Err(other) => Err(PortError::Unavailable(format!("node_answers_for: {other}"))),

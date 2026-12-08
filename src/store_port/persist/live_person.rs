@@ -218,6 +218,59 @@ async fn persist_adapter_a_node_answers_for_its_owner_and_for_no_one_else() {
     );
 }
 
+/// Would catch mail held at a seat for a person who does not announce and
+/// never handed over: the seat holds the person's key record and the node's,
+/// and NOT the owner binding (it is placed at `self` and never reaches a
+/// seat). The store then knows no node of that person, which is "cannot
+/// say", not "no": the node's claim to the person's recipient id must not be
+/// refused. A node key is still answered for by that node alone.
+#[tokio::test]
+async fn persist_adapter_a_person_whose_nodes_the_store_does_not_know_is_not_answered_no() {
+    use crate::store_port::AnswersFor;
+    let (s, u, c) = (
+        real_node(0xe0).await,
+        real_node_as(0xe1, "user").await,
+        real_node(0xe2).await,
+    );
+    let hello: Vec<(crate::store_port::RowId, Arc<[u8]>)> = vec![
+        (crate::store_port::RowId([1; 32]), Arc::from(&c.record[..])),
+        (crate::store_port::RowId([2; 32]), Arc::from(&c.route[..])),
+    ];
+    let got = s
+        .store
+        .admit_dialled_hello(&node_code_of(c.kid, 0xe2), &hello)
+        .await
+        .unwrap();
+    assert!(matches!(got, AnchorOutcome::Anchored { .. }), "{got:?}");
+    // The person's key record alone, as a link's first frames bring it: no
+    // binding voice ever reaches this store.
+    let out = s
+        .store
+        .put(Arc::from(&u.record[..]), None)
+        .await
+        .expect("the person's key record");
+    // The store places the person's key (so the answer below is not the
+    // "no record of the key" one).
+    let dir = s.store.dir();
+    let placed =
+        ciris_persist::ask::admit::identity_types_of(dir.as_ref(), &super::thumbprint_ref(&u.kid))
+            .await
+            .unwrap();
+    assert!(placed.is_some(), "the person's key record is held: {out:?}");
+    let st = &s.store;
+    assert_eq!(
+        st.node_answers_for(&c.kid, &u.kid).await.unwrap(),
+        AnswersFor::UnknownKey,
+        "the store knows no node of this person: it cannot say"
+    );
+    // A node key is that node's alone, whatever else is unknown.
+    assert_eq!(
+        st.node_answers_for(&c.kid, &s.kid).await.unwrap(),
+        AnswersFor::No,
+        "another node's key"
+    );
+}
+
 /// Catches a NATed pair that never goes direct on the real store: the
 /// direct-link core's one predicate, "may this node's address be shown to
 /// that peer", was unanswerable (a wait, so nothing was ever proposed). The

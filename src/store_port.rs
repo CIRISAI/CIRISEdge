@@ -317,11 +317,14 @@ pub enum RoomMember {
 pub enum AnswersFor {
     /// The node answers for the key.
     Yes,
-    /// It does not: the key is known here and the node is not its owner's.
+    /// It does not: the key is another node's, or the store knows nodes of
+    /// the key's person and this is not one of them.
     No,
-    /// The store holds no record of the key, so it cannot say whose it is
-    /// (a room key of a room this node is not in, or an identity not yet
-    /// heard of).
+    /// The store cannot say: it holds no record of the key (a room key of a
+    /// room this node is not in, or an identity not yet heard of), or it
+    /// holds the person's key and knows no node of theirs (a person who does
+    /// not announce: the owner binding is placed at `self` and never reaches
+    /// a seat).
     UnknownKey,
     /// Waiting on rows; never read as "no".
     Waiting,
