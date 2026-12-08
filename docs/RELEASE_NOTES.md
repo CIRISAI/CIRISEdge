@@ -1,5 +1,25 @@
 # CIRISEdge Release Notes
 
+# v47.1.1: the 47.0.3 link fold taken out (seat CPU)
+
+47.1.1 is 47.1.0 with the link-fold change of 47.0.3 (#1076) taken out. Pins are unchanged
+(persist `v62.3.0`, CIRISVerify `v23.15.0`, CIRISKernel 0.6.22); nothing on the wire changed.
+
+## Fixed
+- **A seat's CPU no longer climbs with its peers.** After rolling to 47.1.0, a canonical seat
+  with nine peers used all four cores. Its replication counters showed whole feeds walked again
+  and again through `may_receive` (`mesh_advertise_ids_first_sync`, `passes_run` never above
+  0): replication sessions kept starting over, which is what a link that closes and redials does.
+  The one link-layer change between 47.0.1 and 47.1.0 is 47.0.3's fold: the end that stayed up
+  closed a link it judged the far end had left (`mesh_dial_stale_link`), held at most two links
+  per peer (`mesh_dial_held_replaced`), and closed its links before a graceful stop returned.
+  Those are reverted, so links behave as on 47.0.1 and 47.0.2.
+
+## Known limits (back from 47.0.2)
+- **A peer back from a power cut** may wait for the transport's stale close before the end that
+  stayed up keeps its new link (#1076). The fold returns behind a switch, default off, once the
+  churn it caused is understood and witnessed against a mixed fleet.
+
 # v47.1.0: files over 1 MiB, and room key grants in the rc23 shape, on persist v62.3.0
 
 47.1.0 is pinned to persist **v62.3.0** by tag (CIRISVerify `v23.15.0` and CIRISKernel 0.6.22
