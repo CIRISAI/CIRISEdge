@@ -106,6 +106,114 @@ pub fn decode(payload: &[u8]) -> Option<Answer> {
     Some((Arc::from(record.as_slice()), binding, occurrences))
 }
 
+/// The bytes of one part. Owner rows with hybrid signatures run to tens of
+/// KiB, over the 8 KiB a request or answer payload may carry
+/// ([`MAX_OPAQUE_PAYLOAD`](super::frame::MAX_OPAQUE_PAYLOAD)), so they go one
+/// part per request.
+pub const PART_BYTES: usize = 6 * 1024;
+/// The most parts one node's owner rows may take (96 KiB).
+pub const MAX_PARTS: usize = 16;
+/// Refusal: a part that is not the request's shape, or out of bounds.
+pub const REFUSED_BAD_PART: &str = "owner_rows_bad_part";
+/// Count: a request or answer part that is not the shape or out of bounds.
+pub const TOKEN_BAD_PART: &str = "mesh_owner_rows_bad_part";
+
+/// What one OWNER_ROWS request asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ask {
+    /// Part `i` of the dialled node's owner rows.
+    Get(usize),
+    /// Part `i` of `n` of the dialler's own owner rows.
+    Put {
+        /// This part's index.
+        i: usize,
+        /// How many parts in all.
+        n: usize,
+        /// The part's bytes.
+        bytes: Vec<u8>,
+    },
+}
+
+/// Cut encoded owner rows into parts; `None` when they would take more than
+/// [`MAX_PARTS`].
+#[must_use]
+pub fn parts(encoded: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let v: Vec<Vec<u8>> = encoded.chunks(PART_BYTES).map(<[u8]>::to_vec).collect();
+    (!v.is_empty() && v.len() <= MAX_PARTS).then_some(v)
+}
+
+/// Encode an ask.
+#[must_use]
+pub fn encode_ask(ask: &Ask) -> Vec<u8> {
+    let u = |x: usize| Value::Uint(x as u64);
+    cde::encode(&match ask {
+        Ask::Get(i) => Value::Array(vec![u(0), u(*i)]),
+        Ask::Put { i, n, bytes } => {
+            Value::Array(vec![u(1), u(*i), u(*n), Value::Bytes(bytes.clone())])
+        }
+    })
+}
+
+/// Read an ask; an empty payload asks for part 0. `None` for any other shape
+/// or an index out of bounds.
+#[must_use]
+pub fn decode_ask(payload: &[u8]) -> Option<Ask> {
+    if payload.is_empty() {
+        return Some(Ask::Get(0));
+    }
+    let Value::Array(items) = cde::decode(payload).ok()? else {
+        return None;
+    };
+    let index = |v: &Value| match v {
+        Value::Uint(x) => usize::try_from(*x).ok().filter(|x| *x < MAX_PARTS),
+        _ => None,
+    };
+    let count = |v: &Value| match v {
+        Value::Uint(x) => usize::try_from(*x)
+            .ok()
+            .filter(|x| (1..=MAX_PARTS).contains(x)),
+        _ => None,
+    };
+    match items.as_slice() {
+        [Value::Uint(0), at] => Some(Ask::Get(index(at)?)),
+        [Value::Uint(1), at, total, Value::Bytes(part)] => {
+            let (at, total) = (index(at)?, count(total)?);
+            (at < total && part.len() <= PART_BYTES).then(|| Ask::Put {
+                i: at,
+                n: total,
+                bytes: part.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Encode one answered part: `[n, bytes]`.
+#[must_use]
+pub fn encode_part(n: usize, bytes: &[u8]) -> Vec<u8> {
+    cde::encode(&Value::Array(vec![
+        Value::Uint(n as u64),
+        Value::Bytes(bytes.to_vec()),
+    ]))
+}
+
+/// Read one answered part.
+#[must_use]
+pub fn decode_part(payload: &[u8]) -> Option<(usize, Vec<u8>)> {
+    let Value::Array(a) = cde::decode(payload).ok()? else {
+        return None;
+    };
+    match a.as_slice() {
+        [Value::Uint(n), Value::Bytes(b)] => {
+            let n = usize::try_from(*n)
+                .ok()
+                .filter(|x| (1..=MAX_PARTS).contains(x))?;
+            (b.len() <= PART_BYTES).then(|| (n, b.clone()))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,5 +231,49 @@ mod tests {
         assert!(decode(&encode(b"", &voices, &occ)).is_none());
         assert!(decode(&encode(b"record", &[], &occ)).is_none());
         assert!(decode(b"\x01").is_none());
+    }
+
+    /// Catches owner rows over a payload's 8 KiB going out whole: every part
+    /// and every ask fits a payload, and the parts join back to the rows.
+    #[test]
+    fn owner_rows_go_in_parts_that_each_fit_a_payload() {
+        use crate::mesh::frame::MAX_OPAQUE_PAYLOAD;
+        let big: Vec<Arc<[u8]>> = (0..6u8)
+            .map(|k| Arc::from(vec![k; 5_000].as_slice()))
+            .collect();
+        let enc = encode(&[9; 7_500], &big[..2], &big[2..]);
+        assert!(enc.len() > MAX_OPAQUE_PAYLOAD);
+        let ps = parts(&enc).expect("within the part bound");
+        let n = ps.len();
+        let mut joined = Vec::new();
+        for (i, p) in ps.iter().enumerate() {
+            let put = encode_ask(&Ask::Put {
+                i,
+                n,
+                bytes: p.clone(),
+            });
+            assert!(put.len() <= MAX_OPAQUE_PAYLOAD, "a put fits");
+            assert_eq!(
+                decode_ask(&put),
+                Some(Ask::Put {
+                    i,
+                    n,
+                    bytes: p.clone()
+                })
+            );
+            let ans = encode_part(n, p);
+            assert!(ans.len() <= MAX_OPAQUE_PAYLOAD, "an answer part fits");
+            let (m, b) = decode_part(&ans).expect("reads back");
+            assert_eq!(m, n);
+            joined.extend(b);
+        }
+        assert_eq!(joined, enc);
+        assert_eq!(decode_ask(&[]), Some(Ask::Get(0)));
+        assert_eq!(
+            decode_ask(&encode_ask(&Ask::Get(MAX_PARTS))),
+            None,
+            "index out of bounds"
+        );
+        assert!(parts(&vec![0; PART_BYTES * MAX_PARTS + 1]).is_none());
     }
 }

@@ -1469,6 +1469,7 @@ impl Mesh {
             super::owner_rows::OWNER_ROWS_KIND,
             Arc::new(OwnerRowsHandler {
                 sh: Arc::downgrade(&sh),
+                incoming: Mutex::new(HashMap::new()),
             }),
         );
         if sh.bulk_repl {
@@ -3485,7 +3486,12 @@ fn link_peer(sh: &Shared, link: LinkHandle) -> Option<(PeerRef, [u8; 16])> {
 /// node that dialled it on that link, and to no other.
 struct OwnerRowsHandler {
     sh: std::sync::Weak<Shared>,
+    /// The dialler's own owner rows, part by part, per link, until whole.
+    incoming: Mutex<HashMap<LinkHandle, Vec<Option<Vec<u8>>>>>,
 }
+
+/// The most links whose dialler rows are being put together at once.
+const OWNER_ROWS_ASSEMBLING: usize = 32;
 
 #[async_trait]
 impl RequestHandler for OwnerRowsHandler {
@@ -3505,52 +3511,99 @@ impl RequestHandler for OwnerRowsHandler {
                 Vec::new(),
             );
         }
-        // The dialler's own owner rows, when it sent them: the person who
-        // reached this node by its code is tied to the dialling node here, so
-        // that person's request can be checked and shown (a one-sided add).
-        if let Some((record, binding, occurrences)) = or::decode(&req.payload) {
-            let peer = req
-                .peer
-                .clone()
-                .unwrap_or_else(|| PeerRef::new(&req.sender_key_id));
-            match sh.store.admit_peer_owner(&peer, &record, &binding).await {
-                Ok(crate::store_port::OwnerOutcome::Admitted { .. }) => {
-                    sh.rec.count(or::TOKEN_TAKEN, Scope::Node);
-                    keep_occurrences(&sh, occurrences).await;
-                    MeshHandle {
-                        sh: Arc::clone(&sh),
-                        destination: sh.layer.own_destination(),
+        let bad = || {
+            sh.rec.count(or::TOKEN_BAD_PART, Scope::Node);
+            (Status::Refused(or::REFUSED_BAD_PART.to_owned()), Vec::new())
+        };
+        match or::decode_ask(&req.payload) {
+            None => bad(),
+            // A part of the dialler's own owner rows: once whole, the person
+            // who reached this node by its code is tied to the dialling node
+            // here, so that person's request can be checked and shown (a
+            // one-sided add).
+            Some(or::Ask::Put { i, n, bytes }) => {
+                let whole = {
+                    let mut m = self
+                        .incoming
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !m.contains_key(&req.link) && m.len() >= OWNER_ROWS_ASSEMBLING {
+                        m.clear();
                     }
-                    .store_changed();
+                    let slot = m.entry(req.link).or_insert_with(|| vec![None; n]);
+                    if slot.len() != n {
+                        *slot = vec![None; n];
+                    }
+                    slot[i] = Some(bytes);
+                    if slot.iter().all(Option::is_some) {
+                        m.remove(&req.link)
+                            .map(|v| v.into_iter().flatten().flatten().collect::<Vec<u8>>())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(enc) = whole {
+                    take_dialler_rows(&sh, &req, &enc).await;
                 }
-                Ok(crate::store_port::OwnerOutcome::Refused { token }) => {
-                    sh.rec.count(or::TOKEN_TAKEN_REFUSED, Scope::Node);
-                    sh.rec.count(token, Scope::Node);
-                }
-                Ok(crate::store_port::OwnerOutcome::Waiting(_)) | Err(_) => {
-                    sh.rec.count(or::TOKEN_TAKEN_REFUSED, Scope::Node);
-                }
+                (Status::Ok, Vec::new())
             }
+            Some(or::Ask::Get(i)) => match sh.store.own_owner_rows().await {
+                Ok(Some(rows)) => {
+                    let enc = or::encode(&rows.key_record, &rows.binding, &rows.occurrences);
+                    match or::parts(&enc) {
+                        Some(ps) if i < ps.len() => {
+                            if i == 0 {
+                                sh.rec.count(or::TOKEN_SERVED, Scope::Node);
+                            }
+                            (Status::Ok, or::encode_part(ps.len(), &ps[i]))
+                        }
+                        _ => bad(),
+                    }
+                }
+                Ok(None) => {
+                    sh.rec.count(or::TOKEN_NONE, Scope::Node);
+                    (Status::Refused(or::REFUSED_NONE.to_owned()), Vec::new())
+                }
+                Err(_) => {
+                    sh.rec.count(or::TOKEN_UNAVAILABLE, Scope::Node);
+                    (
+                        Status::Refused(or::REFUSED_UNAVAILABLE.to_owned()),
+                        Vec::new(),
+                    )
+                }
+            },
         }
-        match sh.store.own_owner_rows().await {
-            Ok(Some(rows)) => {
-                sh.rec.count(or::TOKEN_SERVED, Scope::Node);
-                (
-                    Status::Ok,
-                    or::encode(&rows.key_record, &rows.binding, &rows.occurrences),
-                )
+    }
+}
+
+/// The dialler's own owner rows, whole: admitted for the link's peer, then
+/// the device occurrence kept.
+async fn take_dialler_rows(sh: &Arc<Shared>, req: &IncomingRequest, enc: &[u8]) {
+    use super::owner_rows as or;
+    let Some((record, binding, occurrences)) = or::decode(enc) else {
+        sh.rec.count(or::TOKEN_BAD_PART, Scope::Node);
+        return;
+    };
+    let peer = req
+        .peer
+        .clone()
+        .unwrap_or_else(|| PeerRef::new(&req.sender_key_id));
+    match sh.store.admit_peer_owner(&peer, &record, &binding).await {
+        Ok(crate::store_port::OwnerOutcome::Admitted { .. }) => {
+            sh.rec.count(or::TOKEN_TAKEN, Scope::Node);
+            keep_occurrences(sh, occurrences).await;
+            MeshHandle {
+                sh: Arc::clone(sh),
+                destination: sh.layer.own_destination(),
             }
-            Ok(None) => {
-                sh.rec.count(or::TOKEN_NONE, Scope::Node);
-                (Status::Refused(or::REFUSED_NONE.to_owned()), Vec::new())
-            }
-            Err(_) => {
-                sh.rec.count(or::TOKEN_UNAVAILABLE, Scope::Node);
-                (
-                    Status::Refused(or::REFUSED_UNAVAILABLE.to_owned()),
-                    Vec::new(),
-                )
-            }
+            .store_changed();
+        }
+        Ok(crate::store_port::OwnerOutcome::Refused { token }) => {
+            sh.rec.count(or::TOKEN_TAKEN_REFUSED, Scope::Node);
+            sh.rec.count(token, Scope::Node);
+        }
+        Ok(crate::store_port::OwnerOutcome::Waiting(_)) | Err(_) => {
+            sh.rec.count(or::TOKEN_TAKEN_REFUSED, Scope::Node);
         }
     }
 }
@@ -3590,22 +3643,55 @@ async fn code_owner_rows(sh: Arc<Shared>, link: LinkHandle) {
             return;
         };
         sh.rec.count(or::TOKEN_ASKED, Scope::Node);
-        // This node's own owner rows go with the ask: the dialled person
-        // learns who reached it.
-        let mine = match sh.store.own_owner_rows().await {
-            Ok(Some(r)) => or::encode(&r.key_record, &r.binding, &r.occurrences),
-            _ => Vec::new(),
-        };
-        let got = me
-            .request(
+        let ask = |payload: Vec<u8>| {
+            me.request(
                 dest,
                 &kid,
                 or::OWNER_ROWS_KIND,
-                mine,
+                payload,
                 Duration::from_millis(DEFAULT_ASK_TIMEOUT_MS),
             )
-            .await;
-        if let Ok((Status::Ok, body)) = got {
+        };
+        // This node's own owner rows go first, part by part: the dialled
+        // person learns who reached it.
+        if let Ok(Some(r)) = sh.store.own_owner_rows().await {
+            let enc = or::encode(&r.key_record, &r.binding, &r.occurrences);
+            if let Some(ps) = or::parts(&enc) {
+                let n = ps.len();
+                for (i, bytes) in ps.into_iter().enumerate() {
+                    if !matches!(
+                        ask(or::encode_ask(&or::Ask::Put { i, n, bytes })).await,
+                        Ok((Status::Ok, _))
+                    ) {
+                        break;
+                    }
+                }
+            }
+        }
+        // Then the dialled node's, part by part.
+        let mut body: Option<Vec<u8>> = None;
+        if let Ok((Status::Ok, first)) = ask(or::encode_ask(&or::Ask::Get(0))).await {
+            if let Some((n, mut acc)) = or::decode_part(&first) {
+                let mut ok = true;
+                for i in 1..n {
+                    let part = match ask(or::encode_ask(&or::Ask::Get(i))).await {
+                        Ok((Status::Ok, p)) => or::decode_part(&p),
+                        _ => None,
+                    };
+                    if let Some((m, b)) = part.filter(|(m, _)| *m == n) {
+                        let _ = m;
+                        acc.extend(b);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    body = Some(acc);
+                }
+            }
+        }
+        if let Some(body) = body {
             let Some((record, binding, occurrences)) = or::decode(&body) else {
                 break;
             };

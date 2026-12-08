@@ -507,6 +507,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_object` | `src/mesh/frame.rs` |
 | `mesh_owner_rows_admitted` | `src/mesh/owner_rows.rs` |
 | `mesh_owner_rows_asked` | `src/mesh/owner_rows.rs` |
+| `mesh_owner_rows_bad_part` | `src/mesh/owner_rows.rs` |
 | `mesh_owner_rows_none` | `src/mesh/owner_rows.rs` |
 | `mesh_owner_rows_not_dialled` | `src/mesh/owner_rows.rs` |
 | `mesh_owner_rows_not_got` | `src/mesh/owner_rows.rs` |
@@ -894,4 +895,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-885 tokens.
+886 tokens.
