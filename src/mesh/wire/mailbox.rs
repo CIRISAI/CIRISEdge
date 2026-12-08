@@ -134,6 +134,10 @@ pub const CLAIM_RETRY_MS: u64 = 5_000;
 /// How long after the store said a link's peer does NOT answer for a claimed
 /// recipient id the question is put again (an owner binding may land later).
 pub const CLAIM_REFUSED_RETRY_MS: u64 = 30_000;
+/// How often a claim honoured unchecked (the store held nothing about the id)
+/// is put to the store again: once the key's record or the room's rows land,
+/// the claim is proven or refused like any other.
+pub const CLAIM_UNVERIFIED_RECHECK_MS: u64 = 60_000;
 /// Most claim questions handed out by one `claim_asks` call.
 pub const MAX_CLAIM_ASKS: usize = 64;
 /// Most recipient ids one link may claim (one frame's worth).
@@ -288,6 +292,11 @@ enum ClaimState {
     Pending(u64),
     /// The store said the peer answers for the id.
     Proven,
+    /// Honoured unchecked (the store held nothing about the id): ask again
+    /// at this time.
+    Unverified(u64),
+    /// Honoured unchecked and being asked again (asked at this time).
+    Rechecking(u64),
     /// Not proven: ask again at this time.
     Retry(u64),
 }
@@ -519,17 +528,25 @@ impl MailWire {
                 if out.len() >= MAX_CLAIM_ASKS {
                     return out;
                 }
-                let due = match self.claim_state.get(&(link, id)) {
+                let state = self.claim_state.get(&(link, id)).copied();
+                let due = match state {
                     None => true,
                     Some(ClaimState::Proven) => false,
-                    Some(ClaimState::Pending(t)) => {
-                        now_ms.saturating_sub(*t) >= MEMBER_ASK_TIMEOUT_MS
+                    Some(ClaimState::Pending(t) | ClaimState::Rechecking(t)) => {
+                        now_ms.saturating_sub(t) >= MEMBER_ASK_TIMEOUT_MS
                     }
-                    Some(ClaimState::Retry(at)) => *at <= now_ms,
+                    Some(ClaimState::Retry(at) | ClaimState::Unverified(at)) => at <= now_ms,
                 };
                 if due {
-                    self.claim_state
-                        .insert((link, id), ClaimState::Pending(now_ms));
+                    // A claim honoured unchecked stays honoured while it is
+                    // asked about again.
+                    let asking = match state {
+                        Some(ClaimState::Unverified(_) | ClaimState::Rechecking(_)) => {
+                            ClaimState::Rechecking(now_ms)
+                        }
+                        _ => ClaimState::Pending(now_ms),
+                    };
+                    self.claim_state.insert((link, id), asking);
                     out.push(ClaimAsk {
                         link,
                         peer: peer.clone(),
@@ -575,17 +592,34 @@ impl MailWire {
         if !self.claims.get(&link).is_some_and(|c| c.contains(&id)) {
             return;
         }
-        let was_proven = self.claim_state.get(&(link, id)) == Some(&ClaimState::Proven);
+        // Honoured now: proven, or unchecked (also while it is asked again).
+        let was_honoured = matches!(
+            self.claim_state.get(&(link, id)),
+            Some(ClaimState::Proven | ClaimState::Unverified(_) | ClaimState::Rechecking(_))
+        );
+        let was_unchecked = matches!(
+            self.claim_state.get(&(link, id)),
+            Some(ClaimState::Unverified(_) | ClaimState::Rechecking(_))
+        );
         match holds {
-            Claim::Holds | Claim::Unverifiable => {
+            Claim::Holds => {
                 self.claim_state.insert((link, id), ClaimState::Proven);
                 self.claim_refused.remove(&(link, id));
-                if !was_proven {
-                    self.host.count(if holds == Claim::Holds {
-                        TOKEN_CLAIM_PROVEN
-                    } else {
-                        TOKEN_CLAIM_UNVERIFIED
-                    });
+                if !was_honoured || was_unchecked {
+                    self.host.count(TOKEN_CLAIM_PROVEN);
+                }
+                if !was_honoured {
+                    self.tell_proven(link, now_ms);
+                }
+            }
+            Claim::Unverifiable => {
+                self.claim_state.insert(
+                    (link, id),
+                    ClaimState::Unverified(now_ms.saturating_add(CLAIM_UNVERIFIED_RECHECK_MS)),
+                );
+                self.claim_refused.remove(&(link, id));
+                if !was_honoured {
+                    self.host.count(TOKEN_CLAIM_UNVERIFIED);
                     self.tell_proven(link, now_ms);
                 }
             }
@@ -597,17 +631,23 @@ impl MailWire {
                 if self.claim_refused.insert((link, id)) {
                     self.host.count(TOKEN_CLAIM_REFUSED);
                 }
-                if was_proven {
+                if was_honoured {
                     self.tell_proven(link, now_ms);
                 }
             }
             Claim::Unknown => {
-                self.claim_state.insert(
-                    (link, id),
-                    ClaimState::Retry(now_ms.saturating_add(CLAIM_RETRY_MS)),
-                );
-                if was_proven {
-                    self.tell_proven(link, now_ms);
+                // The store cannot say right now. A claim honoured unchecked
+                // stays so and is asked again soon; a proven one is kept.
+                if was_unchecked {
+                    self.claim_state.insert(
+                        (link, id),
+                        ClaimState::Unverified(now_ms.saturating_add(CLAIM_RETRY_MS)),
+                    );
+                } else if !was_honoured {
+                    self.claim_state.insert(
+                        (link, id),
+                        ClaimState::Retry(now_ms.saturating_add(CLAIM_RETRY_MS)),
+                    );
                 }
             }
         }
@@ -621,7 +661,18 @@ impl MailWire {
             .get(&link)
             .map(|ids| {
                 ids.iter()
-                    .filter(|r| self.claim_state.get(&(link, **r)) == Some(&ClaimState::Proven))
+                    .filter(|r| {
+                        // Proven, or honoured unchecked (also while that is
+                        // being asked again).
+                        matches!(
+                            self.claim_state.get(&(link, **r)),
+                            Some(
+                                ClaimState::Proven
+                                    | ClaimState::Unverified(_)
+                                    | ClaimState::Rechecking(_)
+                            )
+                        )
+                    })
                     .copied()
                     .collect()
             })
@@ -869,6 +920,71 @@ mod tests {
         }
         assert!(kinds.contains(&"mesh_sealed_recipients"), "{kinds:?}");
         assert!(kinds.contains(&"mesh_sealed_ack"), "{kinds:?}");
+    }
+
+    /// Catches a claim honoured unchecked for the life of the link: a peer
+    /// claims an id the store holds nothing about (honoured, counted), the
+    /// key's record lands later, and the claim is never looked at again. It
+    /// is asked again every `CLAIM_UNVERIFIED_RECHECK_MS`, stays honoured
+    /// while it is asked, and is then proven or refused like any other.
+    #[test]
+    fn a_claim_honoured_unchecked_is_checked_again_once_the_store_can_say() {
+        let (mut w, host, mut rxs) = wire(MailboxConfig::for_node(true, false), &[1, 2]);
+        let claim = |w: &mut MailWire, holds: Claim, at: u64| {
+            w.handle(
+                MailInput::Claim {
+                    link: LinkHandle(2),
+                    id: [9; 32],
+                    holds,
+                },
+                at,
+            );
+        };
+        let sent_to_2 = |rxs: &mut HashMap<u64, Rx>| {
+            let mut n = 0;
+            while let Ok(f) = rxs.get_mut(&2).unwrap().try_recv() {
+                if matches!(f, Frame::Sealed { .. }) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        w.handle(
+            routed(
+                2,
+                Some("peer-claimant"),
+                Frame::SealedRecipients {
+                    recipients: vec![[9; 32]],
+                },
+            ),
+            10,
+        );
+        assert_eq!(w.claim_asks(11).len(), 1);
+        claim(&mut w, Claim::Unverifiable, 12);
+        assert!(host
+            .counts
+            .lock()
+            .unwrap()
+            .contains(&TOKEN_CLAIM_UNVERIFIED));
+        // Honoured: an envelope for the id goes to the link.
+        w.handle(routed(1, None, sealed(1, 9)), 13);
+        assert_eq!(sent_to_2(&mut rxs), 1);
+        // Not asked again before the recheck is due; asked when it is.
+        assert!(w
+            .claim_asks(12 + CLAIM_UNVERIFIED_RECHECK_MS - 1)
+            .is_empty());
+        let t = 12 + CLAIM_UNVERIFIED_RECHECK_MS;
+        assert_eq!(w.claim_asks(t).len(), 1, "checked again");
+        // Still honoured while the store is asked.
+        w.handle(routed(1, None, sealed(2, 9)), t + 1);
+        assert_eq!(sent_to_2(&mut rxs), 1);
+        // The key's record landed and it is another person's: refused, and
+        // no further mail goes to the link.
+        claim(&mut w, Claim::Refused, t + 2);
+        assert!(host.counts.lock().unwrap().contains(&TOKEN_CLAIM_REFUSED));
+        w.handle(routed(1, None, sealed(3, 9)), t + 3);
+        assert_eq!(sent_to_2(&mut rxs), 0, "a claim now refused gets nothing");
+        assert_eq!(w.core().held_for(&[9; 32]).len(), 1);
     }
 
     /// Catches a node claimed after its start that never holds mail until it

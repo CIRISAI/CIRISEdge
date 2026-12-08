@@ -11,6 +11,11 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   back too (`call_frame_unknown_link`). On a busy host two members of a three-person call
   barred each other this way and never heard each other. The first bar is now 10 s, doubling
   each time in a row up to 10 min, and a media link that stays up starts it over.
+- **A recipient claim honoured unchecked is checked again** (#1089). A claim to an id the store
+  held nothing about was honoured for the life of the link, even after the key's record or the
+  room's rows landed. It is now put to the store again every 60 s
+  (`CLAIM_UNVERIFIED_RECHECK_MS`), stays honoured while it is asked, and is then proven or
+  refused like any other.
 - **A caller whose store cannot say a peer's standing yet asks again in 5 s.** With an unshaped
   identity link to the peer, that wait also barred media for ten minutes. A wait is never a
   refusal: the standing is read again after 5 s, and the call rides the identity link meanwhile.
