@@ -11,8 +11,13 @@ host's switch through and reports the state.
 
 ```rust
 let mut config = RnsConfig::new(identity, app_name, aspects);
-config.port_mapping = user_said_yes; // false unless the user agreed
+config.local_network = user_said_yes; // the user's consent (docs/LOCAL_NETWORK.md)
+config.port_mapping = user_said_yes;  // false unless the user agreed
 ```
+
+`port_mapping` needs `local_network`. If it is on without consent, the node does not build
+(`InterfaceError::NoLocalNetworkConsent { feature: "port_mapping" }`). See
+docs/LOCAL_NETWORK.md.
 
 Edge always hands this value to leviculum's builder
 (`ReticulumNodeBuilder::enable_port_mapping`), so a leviculum config file

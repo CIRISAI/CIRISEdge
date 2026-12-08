@@ -211,6 +211,21 @@ impl InterfaceConfig {
         }
     }
 
+    /// The local-network use this interface makes, if any: `"auto"` (IPv6
+    /// multicast discovery) or `"udp_broadcast"` (a UDP interface that sends
+    /// to a broadcast or multicast address). Both send to every device on the
+    /// LAN, and on iOS both raise the local-network prompt, so they need the
+    /// user's consent (`RnsConfig::local_network`). Unicast interfaces are
+    /// not counted: the host named their peer.
+    #[must_use]
+    pub fn local_network_use(&self) -> Option<&'static str> {
+        match self {
+            Self::Auto(_) => Some("auto"),
+            Self::Udp { forward, .. } if sends_to_many(forward.ip()) => Some("udp_broadcast"),
+            _ => None,
+        }
+    }
+
     /// The serial device this interface opens, if it has one.
     fn device(&self) -> Option<&PathBuf> {
         match self {
@@ -393,6 +408,18 @@ fn check_line(
         return Err(bad("stop bits are not 1 or 2".to_owned()));
     }
     Ok(())
+}
+
+/// An address that reaches every device on a LAN: the limited broadcast, a
+/// multicast group, or (IPv4) an address ending in `.255`, read as a
+/// subnet-directed broadcast. The netmask is not known here, so `.255` is
+/// the conservative reading: a unicast peer at `.255` in a wider subnet is
+/// refused too, and needs consent like a broadcast.
+fn sends_to_many(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_broadcast() || v4.is_multicast() || v4.octets()[3] == 255,
+        std::net::IpAddr::V6(v6) => v6.is_multicast(),
+    }
 }
 
 fn auto(a: &AutoConfig) -> leviculum_std::interfaces::auto_interface::AutoInterfaceConfig {

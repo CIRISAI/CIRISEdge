@@ -1117,6 +1117,94 @@ fn port_mapping_gauges_count_states_and_hold_no_address() {
     );
 }
 
+/// The invariant is consent (CIRISAgent#1429): without
+/// `RnsConfig::local_network`, a config that asks for port mapping, Auto or
+/// a broadcast UDP interface does not build, and names the feature. With it,
+/// Auto and a broadcast-shaped UDP interface build and are counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_network_features_need_the_users_consent() {
+    let auto = || {
+        InterfaceConfig::Auto(AutoConfig {
+            multicast_loopback: Some(true),
+            discovery_port: Some(udp_port()),
+            data_port: Some(udp_port()),
+            ..AutoConfig::default()
+        })
+    };
+    let udp = |forward: &str| InterfaceConfig::Udp {
+        listen: lo(udp_port()),
+        forward: forward.parse().unwrap(),
+    };
+    let cases: Vec<(&str, Vec<InterfaceConfig>, bool)> = vec![
+        ("auto", vec![auto()], false),
+        ("udp_broadcast", vec![udp("255.255.255.255:4242")], false),
+        ("udp_broadcast", vec![udp("192.0.2.255:4242")], false),
+        ("udp_broadcast", vec![udp("224.0.0.251:4242")], false),
+        ("udp_broadcast", vec![udp("[ff02::1]:4242")], false),
+        ("port_mapping", vec![], true),
+    ];
+    for (feature, ifaces, port_mapping) in cases {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path(), None, None);
+        c.interfaces = ifaces.clone();
+        c.port_mapping = port_mapping;
+        let Err(e) = RnsLink::new(c).await else {
+            panic!("{feature} built without consent: {ifaces:?}");
+        };
+        assert_eq!(
+            e,
+            LinkError::Interface(InterfaceError::NoLocalNetworkConsent { feature }),
+            "{ifaces:?}"
+        );
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "link: local network: {feature} needs the user's consent \
+                 (RnsConfig::local_network is false)"
+            )
+        );
+    }
+    // With consent. Port mapping is left out: built for real it would ask
+    // this machine's router (leviculum's own tests drive it at a loopback
+    // fake). The `.255` address is a documentation one, so nothing real is
+    // reached.
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path(), None, None);
+    c.local_network = true;
+    c.interfaces = vec![auto(), udp("192.0.2.255:4242"), udp("127.0.0.1:4242")];
+    let n = RnsLink::new(c).await.expect("consent lets them build");
+    assert_eq!(
+        n.local_network(),
+        LocalNetworkGauges {
+            consent: true,
+            port_mapping: false,
+            auto: 1,
+            broadcast: 1,
+        }
+    );
+    n.shutdown().await;
+}
+
+/// The default config: no consent, no local-network use, and a unicast UDP
+/// interface still builds. Port mapping is off, so nothing is asked of a
+/// router (no UDP 5351, no SSDP); the gauges say so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_config_uses_no_local_network() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path(), None, None);
+    assert!(!c.local_network && !c.port_mapping);
+    c.interfaces = vec![InterfaceConfig::Udp {
+        listen: lo(udp_port()),
+        forward: lo(udp_port()),
+    }];
+    let n = RnsLink::new(c).await.expect("unicast needs no consent");
+    assert_eq!(n.local_network(), LocalNetworkGauges::default());
+    let pm = n.port_mapping();
+    assert!(!pm.enabled);
+    assert_eq!(pm.ports, 0, "nothing is asked of a router");
+    n.shutdown().await;
+}
+
 /// A proposal on a link with no facilitator is unsupported by name, an unknown
 /// link is closed, and an answer with nothing asked is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1475,6 +1563,8 @@ async fn every_interface_that_needs_no_hardware_builds() {
         let d = tempfile::tempdir().unwrap();
         let mut c = config(d.path(), None, None);
         c.interfaces = vec![iface.clone()];
+        // Auto is a local-network use: it builds with the user's consent.
+        c.local_network = iface.local_network_use().is_some();
         let n = RnsLink::new(c)
             .await
             .unwrap_or_else(|e| panic!("{iface:?} did not build: {e}"));
@@ -1729,6 +1819,7 @@ async fn two_auto_nodes_discover_each_other_over_multicast_loopback() {
     let (mut ca, mut cb) = (config(da.path(), None, None), config(db.path(), None, None));
     ca.interfaces = vec![auto(udp_port())];
     cb.interfaces = vec![auto(udp_port())];
+    (ca.local_network, cb.local_network) = (true, true);
     let a = RnsLink::new(ca).await.unwrap();
     let b = RnsLink::new(cb).await.unwrap();
     let mut eb = b.take_events().unwrap();

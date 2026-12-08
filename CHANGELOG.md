@@ -14,6 +14,14 @@ leviculum#101's router port mapping, unchanged except that it is off by default.
   Edge always passes the value to the builder, so a leviculum config file cannot turn it on
   without the host. It opens ports on the user's router, so the host asks on first run: see
   docs/PORT_MAPPING.md.
+- **Local-network consent: one switch (CIRISAgent#1429).** `RnsConfig::local_network`
+  (`false`) is the host's record that the user consented to local-network use. Without it the
+  node does not build with `port_mapping`, an `InterfaceConfig::Auto`, or a UDP interface that
+  sends to a broadcast or multicast address. The error is
+  `InterfaceError::NoLocalNetworkConsent { feature }` (token
+  `link_interface_no_local_network_consent`). `port_mapping` needs both switches.
+  `RnsLink::local_network() -> LocalNetworkGauges` reads it back. Direct links between accepted
+  contacts are unchanged. See docs/LOCAL_NETWORK.md.
 - `RnsLink::port_mapping() -> PortMappingGauges`: leviculum's reachability report reduced to
   states and counts. It holds no address.
 

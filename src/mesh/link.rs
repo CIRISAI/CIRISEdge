@@ -207,6 +207,18 @@ pub enum InterfaceError {
     /// Two interfaces cannot run on one node.
     #[error("interface conflict: {0}")]
     Conflict(&'static str),
+    /// A local-network feature was asked for without the user's consent
+    /// (`RnsConfig::local_network` is false): `port_mapping`, `auto`, or
+    /// `udp_broadcast`. The node is not built, so a host never believes a
+    /// feature is on that is not.
+    #[error(
+        "local network: {feature} needs the user's consent \
+         (RnsConfig::local_network is false)"
+    )]
+    NoLocalNetworkConsent {
+        /// Which feature: `port_mapping`, `auto` or `udp_broadcast`.
+        feature: &'static str,
+    },
 }
 
 impl InterfaceError {
@@ -217,6 +229,7 @@ impl InterfaceError {
             Self::DeviceMissing { .. } => "link_interface_device_missing",
             Self::Invalid { .. } => "link_interface_invalid",
             Self::Conflict(_) => "link_interface_conflict",
+            Self::NoLocalNetworkConsent { .. } => "link_interface_no_local_network_consent",
         }
     }
 }
