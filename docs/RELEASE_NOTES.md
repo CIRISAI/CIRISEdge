@@ -1,5 +1,66 @@
 # CIRISEdge Release Notes
 
+# v47.3.0: router port mapping and the local-network consent switch; persist v62.6.0
+
+47.3.0 is pinned to persist **v62.6.0** by tag and to leviculum **v0.34.0+ciris.6** (CIRISVerify
+`v23.15.0` and CIRISKernel 0.6.22 unchanged). No wire break, no migration: a 47.3.0 node and
+47.2.x nodes are peers.
+
+**For hosts.**
+- Nothing changes unless the host turns something on. Port mapping is off by default.
+- Every local-network use (port mapping, LAN auto-discovery, broadcast or multicast UDP, an
+  interface to a LAN address) needs `RnsConfig::with_local_network_consent(reason)`, set from the
+  user's own answer. Without it, `RnsLink::new` refuses with a message that names the fix. See
+  docs/LOCAL_NETWORK.md (quick start first) and docs/PORT_MAPPING.md.
+- A host that built AutoInterface or a broadcast or LAN interface before must now pass consent.
+
+Pinned to persist v62.6.0 and leviculum v0.34.0+ciris.6 (v0.34.0+ciris.5 plus leviculum#101's
+router port mapping, unchanged except that it is off by default). No wire break, no migration.
+Router port mapping and every other local-network use now need the user's consent, recorded
+by the host in one switch.
+
+## Added
+- **Router port mapping, off by default (NAT gap 1).** `RnsConfig::port_mapping` (`false`).
+  When it is on, leviculum asks the router (PCP, then NAT-PMP, then UPnP-IGD) to forward the
+  node's TCP server ports and the facilitator's UDP port, renews them, and deletes them on stop.
+  Edge always passes the value to the builder, so a leviculum config file cannot turn it on
+  without the host. It opens ports on the user's router, so the host asks on first run: see
+  docs/PORT_MAPPING.md.
+- **Local-network consent: one switch (CIRISAgent#1429).** `RnsConfig::local_network:
+  LocalNetworkConsent` is `NotGiven` by default, or `Given { reason: ConsentReason }`, where the
+  reason is `PortMappingOptIn` or `UserStartedDiscovery`. Set it with
+  `RnsConfig::with_local_network_consent(reason)`; `with_port_mapping(bool)` sits beside it.
+  Without consent the node does not build with any of these:
+  - port mapping;
+  - an `InterfaceConfig::Auto`;
+  - a UDP interface that broadcasts or multicasts;
+  - a TCP client or UDP interface aimed at a LAN address (RFC 1918, 169.254/16, fe80::/10,
+    fc00::/7).
+
+  The error is `InterfaceError::NoLocalNetworkConsent { feature }`, with feature
+  `port_mapping`, `auto`, `udp_broadcast` or `lan_peer`. Its message names the fix. The token is
+  `link_interface_no_local_network_consent`. `port_mapping` needs both switches.
+  `RnsLink::local_network() -> LocalNetworkGauges` reads it back.
+  `InterfaceConfig::local_network_use()` classifies an interface. Loopback, public peers and
+  direct links between accepted contacts are never gated. See docs/LOCAL_NETWORK.md.
+- `RnsLink::port_mapping() -> PortMappingGauges`: leviculum's reachability report reduced to
+  states and counts. It holds no address.
+
+
+## Changed
+- **"Does this node answer for this key" is persist's one reading (#1105).** The store adapter
+  composed it from `identity_types_of`, `person_of_key` and `owned_nodes` (the 47.2.1 rule); it
+  now asks `Engine::node_answers_for` and maps its answer: `Yes` to yes; `NoHeldAsAnothers` and
+  `NoNotAmongKnown` to no (the second until #1098 rules on a person with both announced and
+  unannounced nodes); `CannotSay` to "cannot say" (a mail claim reads it as unverifiable, never
+  refused); `Waiting` to a wait. The mailbox's claim tokens are unchanged. `person_of_key` and
+  `owned_nodes` are no longer read here. One fact stays edge-side: persist answers `CannotSay`
+  for a NODE key whose person's nodes it does not know, and a node key is answered for by that
+  node alone, so on `CannotSay` edge still reads `identity_types_of` and answers no for a node
+  key. Without it another node's claim to that key would be honoured unchecked.
+- persist v62.6.0 also indexes its kept scan, so the seat lookups behind this read (and
+  `node_member`, the owner readings) no longer walk every row.
+
 # v47.2.3: direct-link timing, and a code dial learns whose node it reached; persist v62.5.3
 
 47.2.3 is pinned to persist **v62.5.3** by tag (CIRISVerify `v23.15.0` and CIRISKernel 0.6.22

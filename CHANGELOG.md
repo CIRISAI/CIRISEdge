@@ -2,10 +2,12 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
-## Unreleased
+## 47.3.0
 
-Leviculum is pinned to tag v0.34.0+ciris.6: v0.34.0+ciris.5 plus
-leviculum#101's router port mapping, unchanged except that it is off by default.
+Pinned to persist v62.6.0 and leviculum v0.34.0+ciris.6 (v0.34.0+ciris.5 plus leviculum#101's
+router port mapping, unchanged except that it is off by default). No wire break, no migration.
+Router port mapping and every other local-network use now need the user's consent, recorded
+by the host in one switch.
 
 ### Added
 - **Router port mapping, off by default (NAT gap 1).** `RnsConfig::port_mapping` (`false`).
@@ -33,6 +35,21 @@ leviculum#101's router port mapping, unchanged except that it is off by default.
   direct links between accepted contacts are never gated. See docs/LOCAL_NETWORK.md.
 - `RnsLink::port_mapping() -> PortMappingGauges`: leviculum's reachability report reduced to
   states and counts. It holds no address.
+
+
+### Changed
+- **"Does this node answer for this key" is persist's one reading (#1105).** The store adapter
+  composed it from `identity_types_of`, `person_of_key` and `owned_nodes` (the 47.2.1 rule); it
+  now asks `Engine::node_answers_for` and maps its answer: `Yes` to yes; `NoHeldAsAnothers` and
+  `NoNotAmongKnown` to no (the second until #1098 rules on a person with both announced and
+  unannounced nodes); `CannotSay` to "cannot say" (a mail claim reads it as unverifiable, never
+  refused); `Waiting` to a wait. The mailbox's claim tokens are unchanged. `person_of_key` and
+  `owned_nodes` are no longer read here. One fact stays edge-side: persist answers `CannotSay`
+  for a NODE key whose person's nodes it does not know, and a node key is answered for by that
+  node alone, so on `CannotSay` edge still reads `identity_types_of` and answers no for a node
+  key. Without it another node's claim to that key would be honoured unchecked.
+- persist v62.6.0 also indexes its kept scan, so the seat lookups behind this read (and
+  `node_member`, the owner readings) no longer walk every row.
 
 ## 47.2.3
 
