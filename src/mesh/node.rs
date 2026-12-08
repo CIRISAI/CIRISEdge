@@ -6589,7 +6589,8 @@ impl MeshHandle {
 
     /// Ask for a link to `peer` (a node key), however far it is: the dial
     /// policy dials its destination as a WANTED one, through a transport node
-    /// if need be. Under the default [`DialAnnounced::DirectOnly`] rule a
+    /// if need be. Under the default
+    /// [`DialAnnounced::DirectOnly`](crate::mesh::dialer::DialAnnounced::DirectOnly) rule a
     /// node heard only through a relay is never dialled on its announce, so
     /// the host calls this for every node it needs a link to: a room
     /// member's node, a contact's node, the person's other devices.
