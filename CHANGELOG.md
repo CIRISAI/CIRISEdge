@@ -2,6 +2,24 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased
+
+Pinned to persist v62.6.0. No wire break, no migration.
+
+### Changed
+- **"Does this node answer for this key" is persist's one reading (#1105).** The store adapter
+  composed it from `identity_types_of`, `person_of_key` and `owned_nodes` (the 47.2.1 rule); it
+  now asks `Engine::node_answers_for` and maps its answer: `Yes` to yes; `NoHeldAsAnothers` and
+  `NoNotAmongKnown` to no (the second until #1098 rules on a person with both announced and
+  unannounced nodes); `CannotSay` to "cannot say" (a mail claim reads it as unverifiable, never
+  refused); `Waiting` to a wait. The mailbox's claim tokens are unchanged. `person_of_key` and
+  `owned_nodes` are no longer read here. One fact stays edge-side: persist answers `CannotSay`
+  for a NODE key whose person's nodes it does not know, and a node key is answered for by that
+  node alone, so on `CannotSay` edge still reads `identity_types_of` and answers no for a node
+  key. Without it another node's claim to that key would be honoured unchecked.
+- persist v62.6.0 also indexes its kept scan, so the seat lookups behind this read (and
+  `node_member`, the owner readings) no longer walk every row.
+
 ## 47.2.3
 
 Pinned to persist v62.5.3. Direct-link timing and the code dial's owner step; no wire break.

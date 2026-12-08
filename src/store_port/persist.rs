@@ -978,49 +978,45 @@ fn member_of(m: ciris_persist::ask::seats::Member) -> RoomMember {
 }
 
 impl PersistStore {
-    /// Whether a node answers for an identity key: the same key, or the node
-    /// is one the key's person owns (`ask::seats::person_of_key`, then
-    /// `ask::audience::owned_nodes`). A wait is never "no", and neither is a
-    /// person none of whose nodes this store knows.
+    /// Whether a node answers for an identity key: persist's one reading
+    /// (`Engine::node_answers_for`, v62.6.0). The same key, or a node the
+    /// key's person owns by a binding held here, is `Yes`. A node held as
+    /// another person's, or one not among the person's known nodes, is `No`
+    /// (the second until CIRISEdge#1098 rules on a person with announced and
+    /// unannounced nodes). A key with no held record, or a person none of
+    /// whose nodes this store knows (an unannounced person's owner binding is
+    /// placed at `self` and never reaches a seat), is `UnknownKey`: never
+    /// "no" -- except a node key, which only that node answers for. A wait is
+    /// never "no".
     pub async fn node_answers_for_impl(
         &self,
         node: &[u8; 32],
         key: &[u8; 32],
     ) -> Result<AnswersFor, PortError> {
-        use ciris_persist::ask::audience::{owned_nodes, AudienceError};
-        use ciris_persist::ask::seats::{person_of_key, AskError};
-        if node == key {
-            return Ok(AnswersFor::Yes);
-        }
-        let dir = self.dir();
-        let node_ref = thumbprint_ref(node);
-        let key_ref = thumbprint_ref(key);
-        // A key with no self-signed record held here is one the store cannot
-        // place: neither "yes" nor "no".
-        let key_is_a_node = match identity_types_of(dir.as_ref(), &key_ref).await {
-            Ok(Some(types)) => types.iter().any(|t| t == "node"),
-            Ok(None) => return Ok(AnswersFor::UnknownKey),
-            Err(e) => return Err(port_error(&e)),
-        };
-        let person = match person_of_key(dir.as_ref(), &key_ref).await {
-            Ok(p) => p.unwrap_or(key_ref),
-            Err(AskError::Waiting { .. }) => return Ok(AnswersFor::Waiting),
-            Err(AskError::Directory(d)) => return Err(port_error(&d)),
-            Err(other) => return Err(PortError::Unavailable(format!("node_answers_for: {other}"))),
-        };
-        match owned_nodes(dir.as_ref(), &person).await {
-            Ok(nodes) if nodes.iter().any(|n| n.node == node_ref) => Ok(AnswersFor::Yes),
-            // `owned_nodes` lists the nodes this store can SEE the person
-            // owns. A person who does not announce places the owner binding
-            // at `self`, and it never reaches a seat: the seat then holds the
-            // person's key record and no node of theirs at all. That is
-            // "cannot say", never "no": answering no refused the person's own
-            // node its mail for good. A node key is answered for by that node
-            // alone, so it is still a no.
-            Ok(nodes) if nodes.is_empty() && !key_is_a_node => Ok(AnswersFor::UnknownKey),
-            Ok(_) => Ok(AnswersFor::No),
-            Err(AudienceError::Waiting { .. }) => Ok(AnswersFor::Waiting),
-            Err(other) => Err(PortError::Unavailable(format!("node_answers_for: {other}"))),
+        use ciris_persist::ask::person::NodeAnswersFor;
+        match self
+            .engine
+            .node_answers_for(&thumbprint_ref(node), &thumbprint_ref(key))
+            .await
+        {
+            Ok(NodeAnswersFor::Yes) => Ok(AnswersFor::Yes),
+            Ok(NodeAnswersFor::NoHeldAsAnothers { .. } | NodeAnswersFor::NoNotAmongKnown) => {
+                Ok(AnswersFor::No)
+            }
+            // Persist cannot say when it knows no node of the key's person.
+            // A NODE key is answered for by that node alone (`node == key`
+            // was Yes above), so for any other node it is a no: read as
+            // "cannot say", the mailbox would honour another node's claim to
+            // it unchecked. Persist's reading does not carry this fact yet.
+            Ok(NodeAnswersFor::CannotSay) => {
+                match identity_types_of(self.dir().as_ref(), &thumbprint_ref(key)).await {
+                    Ok(Some(types)) if types.iter().any(|t| t == "node") => Ok(AnswersFor::No),
+                    Ok(_) => Ok(AnswersFor::UnknownKey),
+                    Err(e) => Err(port_error(&e)),
+                }
+            }
+            Ok(NodeAnswersFor::Waiting { .. }) => Ok(AnswersFor::Waiting),
+            Err(e) => Err(PortError::Unavailable(format!("node_answers_for: {e}"))),
         }
     }
 
