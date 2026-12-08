@@ -3008,8 +3008,13 @@ fn forget_expired_dials(
 
 /// How long a dial for a media link may be in flight before another is tried.
 const MEDIA_DIAL_WINDOW: Duration = Duration::from_secs(10);
-/// How long a peer that could not open a media link is not asked again.
+/// The longest a peer that could not open a media link is not asked again.
 const NO_MEDIA_FOR: Duration = Duration::from_mins(10);
+/// How long it is not asked the first time: two failed dials can be a busy
+/// moment, not a peer with no media plane. The wait doubles each time the
+/// peer is barred again, up to [`NO_MEDIA_FOR`], and starts over once a media
+/// link to it has stayed up.
+const NO_MEDIA_FIRST: Duration = Duration::from_secs(10);
 /// Media link dials that fail before attribution, before a peer is taken to
 /// be one that cannot open a media link.
 const MEDIA_FAILS_TO_FALLBACK: u32 = 2;
@@ -3067,9 +3072,36 @@ struct MediaState {
     up_since: HashMap<[u8; 16], tokio::time::Instant>,
     /// Peers that cannot open a media link, until.
     no_media: HashMap<[u8; 16], tokio::time::Instant>,
+    /// How many times in a row each peer was barred from media (a media link
+    /// that stays up clears it): the bar's length doubles with it.
+    bars: HashMap<[u8; 16], u32>,
     /// Peers that agreed to carry replication on a bulk link, by destination:
     /// the keeper holds a link to each (the lower destination dials).
     bulk_dests: std::collections::HashSet<[u8; 16]>,
+}
+
+impl MediaState {
+    /// Bar `dest` from media dials after failed dials: for [`NO_MEDIA_FIRST`]
+    /// the first time, doubling each time in a row, up to [`NO_MEDIA_FOR`].
+    /// Returns when the bar ends.
+    fn bar(&mut self, dest: [u8; 16], now: tokio::time::Instant) -> tokio::time::Instant {
+        let n = self.bars.entry(dest).or_insert(0);
+        *n = n.saturating_add(1);
+        let shift = n.saturating_sub(1).min(16);
+        let wait = NO_MEDIA_FIRST
+            .saturating_mul(1u32 << shift)
+            .min(NO_MEDIA_FOR);
+        let until = now + wait;
+        self.no_media.insert(dest, until);
+        self.fails.remove(&dest);
+        until
+    }
+
+    /// A media link to `dest` stayed up: its failed dials and bars are over.
+    fn stayed_up(&mut self, dest: &[u8; 16]) {
+        self.fails.remove(dest);
+        self.bars.remove(dest);
+    }
 }
 
 /// The call's request for media-plane links, as the runtime carries it out.
@@ -3215,7 +3247,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                     st.dialling.remove(d);
                     let since = *st.up_since.entry(*d).or_insert(now);
                     if now.duration_since(since) >= Duration::from_millis(MEDIA_EARLY_CLOSE_MS) {
-                        st.fails.remove(d);
+                        st.stayed_up(d);
                     }
                     continue;
                 }
@@ -3643,8 +3675,12 @@ fn media_standing_wait(sh: &Arc<Shared>, dest: [u8; 16]) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.dialling.remove(&dest);
+        // A wait is never a refusal: the standing is read again after
+        // `MEDIA_STANDING_RETRY` either way. With an unshaped identity link
+        // the call rides it meanwhile; it does not give up on a media link
+        // for the length of a bar.
         if have_unshaped {
-            st.no_media.insert(dest, now + NO_MEDIA_FOR);
+            st.no_media.insert(dest, now + MEDIA_STANDING_RETRY);
         } else {
             st.fails.insert(dest, (0, now + MEDIA_STANDING_RETRY));
         }
@@ -3658,8 +3694,9 @@ fn media_standing_wait(sh: &Arc<Shared>, dest: [u8; 16]) {
 }
 
 /// A media dial failed, or its link closed before it was attributed. A peer
-/// that fails twice in a row is taken not to open media links, and a call to
-/// it rides its identity link if that is not shaped.
+/// that fails twice in a row is taken not to open media links for a while
+/// ([`MediaState::bar`]: 10 s the first time, doubling to 10 min), and a call
+/// to it rides its identity link meanwhile if that is not shaped.
 fn media_dial_failed(sh: &Arc<Shared>, dest: [u8; 16]) {
     let now = sh.life.awake.instant();
     let barred = {
@@ -3674,8 +3711,7 @@ fn media_dial_failed(sh: &Arc<Shared>, dest: [u8; 16]) {
             (n, now + Duration::from_secs(u64::from(n.min(5)) * 2)),
         );
         if n >= MEDIA_FAILS_TO_FALLBACK {
-            st.no_media.insert(dest, now + NO_MEDIA_FOR);
-            st.fails.remove(&dest);
+            st.bar(dest, now);
             true
         } else {
             false

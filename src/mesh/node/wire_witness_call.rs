@@ -1264,6 +1264,34 @@ async fn node_a_bulk_open_before_the_agreement_is_held_not_refused() {
     stop(c).await;
 }
 
+/// Would catch a busy moment read as a peer with no media plane (a
+/// three-person call on a loaded host: two members' media dials to each other
+/// failed twice, each barred the other for ten minutes, and neither heard the
+/// other for the rest of the call). The first bar is ten seconds; it doubles
+/// each time in a row up to ten minutes; and a media link that stays up
+/// starts it over.
+#[tokio::test(start_paused = true)]
+async fn node_a_peer_barred_from_media_is_asked_again_in_seconds_and_the_bar_doubles() {
+    use super::super::{MediaState, NO_MEDIA_FIRST, NO_MEDIA_FOR};
+    let mut st = MediaState::default();
+    let d = [7u8; 16];
+    let now = tokio::time::Instant::now();
+    assert_eq!(st.bar(d, now) - now, NO_MEDIA_FIRST);
+    assert_eq!(NO_MEDIA_FIRST, Duration::from_secs(10));
+    assert_eq!(st.bar(d, now) - now, Duration::from_secs(20));
+    assert_eq!(st.bar(d, now) - now, Duration::from_secs(40));
+    for _ in 0..10 {
+        st.bar(d, now);
+    }
+    assert_eq!(st.bar(d, now) - now, NO_MEDIA_FOR, "capped at ten minutes");
+    // Another peer's bar is its own.
+    assert_eq!(st.bar([8u8; 16], now) - now, NO_MEDIA_FIRST);
+    // A media link that stayed up: the next bar is the first again.
+    st.stayed_up(&d);
+    assert_eq!(st.bar(d, now) - now, NO_MEDIA_FIRST);
+    assert!(st.no_media.contains_key(&d));
+}
+
 /// Would catch a peer with no media plane that cannot be called at all: with
 /// the identity link unshaped the call rides it.
 #[tokio::test(start_paused = true)]
