@@ -1,5 +1,78 @@
 # CIRISEdge Release Notes
 
+# v47.1.3: relayed strangers are not dialled, late rows are taken, recipient claims are checked; persist v62.3.2
+
+47.1.3 is pinned to persist **v62.3.2** by tag (CIRISVerify `v23.15.0` and CIRISKernel 0.6.22
+unchanged). Nothing on the wire changed: a 47.1.3 node and 47.1.x nodes are peers. Persist
+62.3.2 pages a person's owned node's key record and route with the person's rows, so a contact
+added through a forwarder can reach the person's node (CIRISServer#949).
+
+**For hosts.** A node no longer dials a destination merely because a relay announced it
+(`DialAnnounced::DirectOnly` is the default). Call `MeshHandle::want_peer` for every node you
+need a link to behind a relay: room members' nodes, contacts' nodes, the person's other devices.
+
+
+## Changed
+- **A node no longer dials a destination merely because a relay announced it.** A seat that
+  runs as a transport node forwards every node's announce to every other node, and the dial
+  policy dialled every announced destination up to `max_links` (64). Every node built a relayed
+  link, and ran a full replication session, with dozens of strangers, all carried by the seat:
+  a canonical ran 100 to 377% CPU for an hour with six fresh nodes. The new
+  `DialerConfig::dial_announced` (`DialAnnounced::{All, DirectOnly, Never}`) decides which
+  merely announced destinations are dialled. The default is **`DirectOnly`**: one heard
+  directly (one hop, which is how a node finds its seat) is dialled; one heard through a
+  transport node is not (`mesh_dial_announced_not_dialled`, once per destination) until the
+  host wants it (`want_peer`: a contact, a room member, the person's own device, a code dial)
+  or it is heard directly. A preferred or wanted destination is dialled however far it is.
+  **`MeshHandle::want_peer(&PeerRef)`** is how the host asks for such a link (`unwant_peer`
+  takes it back): it resolves the node's route and marks it wanted, `Ok(false)` when no usable
+  route is held yet. Before this release nothing but the blob pull marked a peer wanted; room
+  members, contacts and a person's other devices got links only because every announced
+  destination was dialled. **A host must now call `want_peer` for every node it needs a link
+  to behind a relay.**
+  `All` is the earlier behaviour. New `LinkLayer::hops_to` (Reticulum: the path table's hop
+  count; the in-memory layer: one hop).
+- **A recipient claim is checked against the store before any mail is routed on it**
+  (CIRISEdge#1089). An attributed link's `SealedRecipients` used to be taken as given: any
+  attributed peer could claim another person's recipient id at a seat, receive its sealed
+  envelopes and drain the mail held for it. A claim is now only a claim. The mailbox wire asks
+  the store about each claimed id (`MailWire::claim_asks`, answered by the runtime through the
+  new `StorePort::node_answers_for`, and `room_of_key` + `node_member` for a room key), and
+  the core is told only the ids the store has proven. The link's node answers for its own key,
+  for a key of the person whose live owner binding binds it, and for a room key when it stands
+  in that key's room. An unproven claim gets no mail (the seat holds it); a refused one is
+  counted (`mesh_wire_mail_claim_refused`) and asked again after 30 s, in case the owner
+  binding lands later; a proven one (`mesh_wire_mail_claim_proven`) drains what is held. An id
+  the store holds NOTHING about (no key record, no room: a private room's voice at a seat
+  outside the room) cannot be checked and is nobody's the store can name: it is honoured
+  unchecked and counted (`mesh_wire_mail_claim_unverified`), so mail to a voice still crosses
+  a seat. A known identity key is always checked.
+  Still open in #1089: an envelope goes to one of a person's devices, not all of them.
+
+## Added
+- **`MeshHandle::set_owned(bool)`**: a node claimed after its start holds mail for recipients
+  that are away from then on, with no restart. `MeshConfig::owned` was read only at the start,
+  so a seat claimed later refused (`mesh_mail_refused`) until it was restarted.
+
+## Fixed
+- **A row that comes after its want timed out is taken, not dropped and asked for again.** On
+  a slow path (two NATed nodes syncing through a seat) a late row was taken only while its
+  statement was owed. Once the store was being asked about the statement, or it waited in the
+  backlog to be wanted again, the row was counted `mesh_row_unsolicited`, dropped and wanted
+  once more: hundreds of rows fetched over and over. It is now taken in those states too
+  (`mesh_row_late_accepted`). A row only advertised and never wanted is still unsolicited.
+- **A want is not late while the peer keeps delivering.** Each want's clock ran from when it
+  was sent, so a batch of 256 on a slow path timed out and was asked for twice while its rows
+  were still arriving, and the peer served them twice. A want is now late when no wanted row
+  has come for `want_timeout_ms`, counted from the want or the last wanted row, whichever is
+  later; one out for `want_timeout_max_ms` is late whatever else came.
+- **A burst of store changes no longer runs a re-ask pass every second.** During a catch-up a
+  syncing node ran a pass about twice a second. From the third pass in a row that finds nothing
+  newly allowed the gap doubles, from `reask_min_interval_ms` up to the new
+  `ReplicateConfig::reask_max_interval_ms` (30 s). A pass that finds a `Yes`, a new link or a
+  quiet time puts it back to the shortest, so a withheld row whose audience opens is offered
+  within 30 s at worst and within a second in the ordinary case.
+
 # v47.1.2: persist v62.3.1 (seat CPU after restart)
 
 47.1.2 is 47.1.0 re-pinned to persist **v62.3.1** by tag. No edge code changed; the wire is unchanged.

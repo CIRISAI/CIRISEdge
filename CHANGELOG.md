@@ -2,7 +2,17 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
-## 47.1.3 (unreleased)
+## 47.1.3
+
+47.1.3 is pinned to persist **v62.3.2** by tag (CIRISVerify `v23.15.0` and CIRISKernel 0.6.22
+unchanged). Nothing on the wire changed: a 47.1.3 node and 47.1.x nodes are peers. Persist
+62.3.2 pages a person's owned node's key record and route with the person's rows, so a contact
+added through a forwarder can reach the person's node (CIRISServer#949).
+
+**For hosts.** A node no longer dials a destination merely because a relay announced it
+(`DialAnnounced::DirectOnly` is the default). Call `MeshHandle::want_peer` for every node you
+need a link to behind a relay: room members' nodes, contacts' nodes, the person's other devices.
+
 
 ### Changed
 - **A node no longer dials a destination merely because a relay announced it.** A seat that
