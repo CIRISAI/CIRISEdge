@@ -211,6 +211,37 @@ impl InterfaceConfig {
         }
     }
 
+    /// The local-network use this interface makes, if any, which needs the
+    /// user's consent ([`super::RnsConfig::local_network`]):
+    ///
+    /// - [`LocalNetworkUse::Auto`] for an [`InterfaceConfig::Auto`];
+    /// - [`LocalNetworkUse::UdpBroadcast`] for a UDP interface whose
+    ///   `forward` is a broadcast or multicast address;
+    /// - [`LocalNetworkUse::LanPeer`] for a TCP client or a UDP interface
+    ///   aimed at a private, link-local or unique-local address.
+    ///
+    /// `None` for everything else: loopback, a public peer, a server
+    /// socket, serial, radio, a pipe, I2P, a local instance.
+    ///
+    /// [`LocalNetworkUse::Auto`]: super::LocalNetworkUse::Auto
+    /// [`LocalNetworkUse::UdpBroadcast`]: super::LocalNetworkUse::UdpBroadcast
+    /// [`LocalNetworkUse::LanPeer`]: super::LocalNetworkUse::LanPeer
+    #[must_use]
+    pub fn local_network_use(&self) -> Option<super::LocalNetworkUse> {
+        use super::consent::{is_lan, sends_to_many};
+        use super::LocalNetworkUse as U;
+        match self {
+            Self::Auto(_) => Some(U::Auto),
+            Self::Udp { forward, .. } if sends_to_many(forward.ip()) => Some(U::UdpBroadcast),
+            Self::Udp { forward: peer, .. } | Self::TcpClient { target: peer, .. }
+                if is_lan(peer.ip()) =>
+            {
+                Some(U::LanPeer)
+            }
+            _ => None,
+        }
+    }
+
     /// The serial device this interface opens, if it has one.
     fn device(&self) -> Option<&PathBuf> {
         match self {

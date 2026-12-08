@@ -2,6 +2,38 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased
+
+Leviculum is pinned to tag v0.34.0+ciris.6: v0.34.0+ciris.5 plus
+leviculum#101's router port mapping, unchanged except that it is off by default.
+
+### Added
+- **Router port mapping, off by default (NAT gap 1).** `RnsConfig::port_mapping` (`false`).
+  When it is on, leviculum asks the router (PCP, then NAT-PMP, then UPnP-IGD) to forward the
+  node's TCP server ports and the facilitator's UDP port, renews them, and deletes them on stop.
+  Edge always passes the value to the builder, so a leviculum config file cannot turn it on
+  without the host. It opens ports on the user's router, so the host asks on first run: see
+  docs/PORT_MAPPING.md.
+- **Local-network consent: one switch (CIRISAgent#1429).** `RnsConfig::local_network:
+  LocalNetworkConsent` is `NotGiven` by default, or `Given { reason: ConsentReason }`, where the
+  reason is `PortMappingOptIn` or `UserStartedDiscovery`. Set it with
+  `RnsConfig::with_local_network_consent(reason)`; `with_port_mapping(bool)` sits beside it.
+  Without consent the node does not build with any of these:
+  - port mapping;
+  - an `InterfaceConfig::Auto`;
+  - a UDP interface that broadcasts or multicasts;
+  - a TCP client or UDP interface aimed at a LAN address (RFC 1918, 169.254/16, fe80::/10,
+    fc00::/7).
+
+  The error is `InterfaceError::NoLocalNetworkConsent { feature }`, with feature
+  `port_mapping`, `auto`, `udp_broadcast` or `lan_peer`. Its message names the fix. The token is
+  `link_interface_no_local_network_consent`. `port_mapping` needs both switches.
+  `RnsLink::local_network() -> LocalNetworkGauges` reads it back.
+  `InterfaceConfig::local_network_use()` classifies an interface. Loopback, public peers and
+  direct links between accepted contacts are never gated. See docs/LOCAL_NETWORK.md.
+- `RnsLink::port_mapping() -> PortMappingGauges`: leviculum's reachability report reduced to
+  states and counts. It holds no address.
+
 ## 47.2.3
 
 Pinned to persist v62.5.3. Direct-link timing and the code dial's owner step; no wire break.

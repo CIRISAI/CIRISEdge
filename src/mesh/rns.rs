@@ -41,8 +41,10 @@
 //! or `CNAK` magic would be read as a fragment, so [`RnsLink::send`] refuses
 //! one. Handshake parts (`CTKX`) and sealed frames (`0x02`) never do.
 
+mod consent;
 mod iface;
 
+pub use consent::{ConsentReason, LocalNetworkConsent, LocalNetworkGauges, LocalNetworkUse};
 pub use iface::{AutoConfig, IfacConfig, InterfaceConfig, RNodeConfig, SerialLine};
 
 use std::collections::{HashMap, HashSet};
@@ -163,6 +165,118 @@ pub struct RnsConfig {
     /// Leviculum's link-table cap, a backstop that the dialler's own caps
     /// reach first. Default 1,664 (64 + 1,024 + 512 + 64).
     pub layer_max_links: usize,
+    /// Router port mapping (leviculum#101, NAT gap 1). **OFF by default**.
+    /// When on, leviculum asks the router (PCP, then NAT-PMP, then UPnP-IGD)
+    /// to forward this node's TCP server ports and the direct-link
+    /// facilitator's UDP port, renews them, and deletes them on a clean stop.
+    /// It opens ports on the user's router, so the host turns it on only
+    /// after the user said yes (docs/PORT_MAPPING.md). Edge always passes it
+    /// to the builder, so a leviculum config file cannot turn it on behind
+    /// the host's back.
+    ///
+    /// It needs [`Self::local_network`]: on without consent, the node does
+    /// not build ([`InterfaceError::NoLocalNetworkConsent`] with feature
+    /// `"port_mapping"`). Set both from the same answer with
+    /// [`Self::with_local_network_consent`] and [`Self::with_port_mapping`].
+    ///
+    /// [`InterfaceError::NoLocalNetworkConsent`]: super::link::InterfaceError::NoLocalNetworkConsent
+    pub port_mapping: bool,
+    /// Whether the user consented to this node using the local network.
+    /// **Default [`LocalNetworkConsent::NotGiven`].** Set it only from the
+    /// user's own answer, best with [`Self::with_local_network_consent`].
+    ///
+    /// It gates, at build: [`Self::port_mapping`], an
+    /// [`InterfaceConfig::Auto`], a UDP interface that sends to a broadcast
+    /// or multicast address, and any interface aimed at a LAN address
+    /// (private, link-local or unique-local). It never gates loopback, a
+    /// public peer, or a direct link between accepted contacts (accepting
+    /// the contact was the consent, even when the punch lands on a
+    /// same-router LAN address). See [`LocalNetworkConsent`] and
+    /// docs/LOCAL_NETWORK.md.
+    pub local_network: LocalNetworkConsent,
+}
+
+/// Router port mapping, as [`RnsLink::port_mapping`] reports it: a
+/// snapshot of leviculum's `ReachabilityReport`, reduced to states and
+/// counts. It holds no address and no port, so a host may export it as is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PortMappingGauges {
+    /// Port mapping is on for the running node.
+    pub enabled: bool,
+    /// The honest summary: `"verified"`, `"mapped"`, `"global_ipv6"` or
+    /// `"unlikely"` (leviculum's `Reachability`). It reads the host's global
+    /// IPv6 addresses too, so it can be `"global_ipv6"` with mapping off.
+    pub reachability: &'static str,
+    /// The router's external address is private or carrier-grade: a
+    /// mapping there opens nothing.
+    pub cgnat_detected: bool,
+    /// Ports the node asks for (one entry per port and family).
+    pub ports: u32,
+    /// Entries the router holds now (`Mapped` or `Renewing`).
+    pub held: u32,
+    /// Held entries granted over PCP.
+    pub held_pcp: u32,
+    /// Held entries granted over NAT-PMP.
+    pub held_nat_pmp: u32,
+    /// Held entries granted over UPnP-IGD.
+    pub held_upnp: u32,
+    /// Held entries whose renewal is failing (still inside the lease).
+    pub renewing: u32,
+    /// Entries still being asked for.
+    pub pending: u32,
+    /// Entries the router refused, or that lapsed.
+    pub failed: u32,
+    /// Entries no gateway answered for.
+    pub no_gateway: u32,
+    /// Entries deleted because the router is behind another NAT.
+    pub cgnat: u32,
+    /// Entries deleted on stop or switch-off.
+    pub removed: u32,
+    /// Entries whose delete failed (the lease lapses on its own).
+    pub remove_failed: u32,
+}
+
+impl PortMappingGauges {
+    /// Reduce leviculum's report: the addresses it carries are dropped here.
+    #[must_use]
+    pub fn from_report(r: &leviculum_std::port_mapping::ReachabilityReport) -> Self {
+        use leviculum_std::port_mapping::{MappingMethod, MappingState, Reachability};
+        let mut g = Self {
+            enabled: r.enabled,
+            reachability: match r.is_directly_reachable() {
+                Reachability::Verified => "verified",
+                Reachability::Mapped => "mapped",
+                Reachability::GlobalIpv6 => "global_ipv6",
+                Reachability::Unlikely => "unlikely",
+            },
+            cgnat_detected: r.cgnat_detected,
+            ..Self::default()
+        };
+        for m in &r.mappings {
+            g.ports += 1;
+            match &m.state {
+                MappingState::Pending => g.pending += 1,
+                MappingState::Mapped | MappingState::Renewing { .. } => {
+                    g.held += 1;
+                    if matches!(m.state, MappingState::Renewing { .. }) {
+                        g.renewing += 1;
+                    }
+                    match m.method {
+                        Some(MappingMethod::Pcp) => g.held_pcp += 1,
+                        Some(MappingMethod::NatPmp) => g.held_nat_pmp += 1,
+                        Some(MappingMethod::UpnpIgd) => g.held_upnp += 1,
+                        None => {}
+                    }
+                }
+                MappingState::Failed { .. } => g.failed += 1,
+                MappingState::CgnatDetected { .. } => g.cgnat += 1,
+                MappingState::NoGateway => g.no_gateway += 1,
+                MappingState::Removed => g.removed += 1,
+                MappingState::RemoveFailed { .. } => g.remove_failed += 1,
+            }
+        }
+        g
+    }
 }
 
 /// Direct-link settings handed to leviculum.
@@ -385,6 +499,23 @@ impl RnsConfig {
         (self, out)
     }
 
+    /// Record the user's consent to local-network use, and why they gave it.
+    /// Call it only from the user's own answer: the reason is what a reader
+    /// of the host's code sees. See [`LocalNetworkConsent`].
+    #[must_use]
+    pub fn with_local_network_consent(mut self, reason: ConsentReason) -> Self {
+        self.local_network = LocalNetworkConsent::Given { reason };
+        self
+    }
+
+    /// Turn router port mapping on or off ([`Self::port_mapping`]). On needs
+    /// [`Self::with_local_network_consent`] too, or the node does not build.
+    #[must_use]
+    pub fn with_port_mapping(mut self, on: bool) -> Self {
+        self.port_mapping = on;
+        self
+    }
+
     /// A config with the defaults: no interfaces, a 5-minute idle timeout, a
     /// 30-second dial with a path and a 3 + 5-second one without, no
     /// forwarding.
@@ -407,6 +538,8 @@ impl RnsConfig {
             data_channel_capacity: 1_024,
             direct: None,
             layer_max_links: DEFAULT_LAYER_MAX_LINKS,
+            port_mapping: false,
+            local_network: LocalNetworkConsent::NotGiven,
         }
     }
 }
@@ -759,6 +892,8 @@ struct HintIfaces {
 
 struct Inner {
     node: ReticulumNode,
+    /// What the node was built with toward the local network.
+    local: consent::Built,
     /// Interfaces attached at run time for contact codes' hints.
     hints: Mutex<HintIfaces>,
     /// The TCP targets the node was built with: a hint to one is held already.
@@ -974,8 +1109,10 @@ impl RnsLink {
 
         let (tx, rx) = mpsc::channel(EVENT_CAPACITY);
         let (dgram_tx, dgram_rx) = mpsc::channel(RNS_DATAGRAM_QUEUE);
+        let local = consent::Built::of(&config);
         let inner = Arc::new(Inner {
             node,
+            local,
             hints: Mutex::new(HintIfaces::default()),
             static_tcp: config.bootstrap.clone(),
             own,
@@ -1106,6 +1243,24 @@ impl RnsLink {
         }
     }
 
+    /// What this node does on the local network, and on whose consent:
+    /// the consent the host recorded, and which local-network uses are
+    /// running. Booleans and counts only, never an address. See
+    /// [`LocalNetworkGauges`].
+    #[must_use]
+    pub fn local_network(&self) -> LocalNetworkGauges {
+        self.inner
+            .local
+            .gauges(self.inner.node.port_mapping_enabled())
+    }
+
+    /// Router port mapping's gauges (leviculum#101): states and counts
+    /// only, never an address or a port.
+    #[must_use]
+    pub fn port_mapping(&self) -> PortMappingGauges {
+        PortMappingGauges::from_report(&self.inner.node.reachability())
+    }
+
     /// What the reaper and the event pump counted.
     #[must_use]
     pub fn counters(&self) -> LayerCounters {
@@ -1157,6 +1312,7 @@ fn node_builder(
     for i in &all {
         i.validate().map_err(LinkError::Interface)?;
     }
+    consent::check(config, &all).map_err(LinkError::Interface)?;
     let storage = match &config.identity {
         RnsIdentity::File { path } | RnsIdentity::Keystore { path, .. } => path
             .parent()
@@ -1168,6 +1324,7 @@ fn node_builder(
         .identity(identity.clone())
         .storage_path(storage)
         .enable_transport(config.enable_transport)
+        .enable_port_mapping(config.port_mapping)
         .link_keepalive(limits.keepalive_secs)
         .data_channel_capacity(limits.data_capacity)
         .max_links(Some(limits.max_links));

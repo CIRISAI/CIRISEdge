@@ -1057,6 +1057,218 @@ async fn a_node_built_with_direct_settings_has_leviculums_re_proposal_off() {
     assert!(!plain.direct_retry_enabled(), "off without settings too");
 }
 
+/// Gap 1: router port mapping is off unless the host turns it on, and a node
+/// built without it reports it off. (No test turns it on against a real
+/// node: that would ask the router of the machine running the tests.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn port_mapping_is_off_by_default_and_reported_off() {
+    let d = tempfile::tempdir().unwrap();
+    let c = config(d.path(), None, None);
+    assert!(!c.port_mapping, "off unless the host turns it on");
+    let n = RnsLink::new(c).await.unwrap();
+    let g = n.port_mapping();
+    assert!(!g.enabled);
+    assert_eq!((g.ports, g.held), (0, 0));
+    // The summary reads the host too (a global IPv6 address shows as
+    // `global_ipv6` with mapping off), so only its vocabulary is pinned.
+    assert!(["verified", "mapped", "global_ipv6", "unlikely"].contains(&g.reachability));
+    assert_ne!(g.reachability, "mapped", "nothing is mapped while off");
+}
+
+/// The gauges count states and methods and drop every address.
+#[test]
+fn port_mapping_gauges_count_states_and_hold_no_address() {
+    use leviculum_std::port_mapping::{
+        MappingMethod, MappingProtocol, MappingState, PortMappingStatus, ReachabilityReport,
+    };
+    let at = |state: MappingState, method: Option<MappingMethod>| PortMappingStatus {
+        protocol: MappingProtocol::Tcp,
+        internal_port: 4242,
+        ipv6: false,
+        method,
+        external: Some("203.0.113.7:4242".parse().unwrap()),
+        lease_secs: 7200,
+        lease_expires: None,
+        state,
+    };
+    let r = ReachabilityReport {
+        enabled: true,
+        mappings: vec![
+            at(MappingState::Mapped, Some(MappingMethod::UpnpIgd)),
+            at(MappingState::Mapped, Some(MappingMethod::Pcp)),
+            at(MappingState::Pending, None),
+            at(MappingState::NoGateway, None),
+            at(MappingState::Removed, Some(MappingMethod::NatPmp)),
+        ],
+        external_ipv4: Some("203.0.113.7".parse().unwrap()),
+        ..ReachabilityReport::default()
+    };
+    let g = PortMappingGauges::from_report(&r);
+    assert!(g.enabled && !g.cgnat_detected);
+    assert_eq!(g.reachability, "mapped");
+    assert_eq!(
+        (g.ports, g.held, g.held_upnp, g.held_pcp, g.held_nat_pmp),
+        (5, 2, 1, 1, 0)
+    );
+    assert_eq!((g.pending, g.no_gateway, g.removed, g.failed), (1, 1, 1, 0));
+    assert!(
+        !format!("{g:?}").contains("203.0.113"),
+        "no address in the gauges"
+    );
+}
+
+/// The invariant is consent (CIRISAgent#1429): without consent, a config
+/// that asks for port mapping, Auto, a broadcast UDP interface, or an
+/// interface aimed at a LAN address does not build, names the feature, and
+/// says how to fix it. With consent, the interfaces build and are counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_network_features_need_the_users_consent() {
+    const BC: &str = "udp_broadcast";
+    const LAN: &str = "lan_peer";
+    let auto = || {
+        InterfaceConfig::Auto(AutoConfig {
+            multicast_loopback: Some(true),
+            discovery_port: Some(udp_port()),
+            data_port: Some(udp_port()),
+            ..AutoConfig::default()
+        })
+    };
+    let udp = |forward: &str| InterfaceConfig::Udp {
+        listen: lo(udp_port()),
+        forward: forward.parse().unwrap(),
+    };
+    let tcp = |target: &str| InterfaceConfig::TcpClient {
+        target: target.parse().unwrap(),
+        transit: None,
+        ifac: None,
+    };
+    let cases = vec![
+        ("auto", Some(auto())),
+        (BC, Some(udp("255.255.255.255:4242"))),
+        (BC, Some(udp("192.0.2.255:4242"))),
+        (BC, Some(udp("224.0.0.251:4242"))),
+        (BC, Some(udp("[ff02::1]:4242"))),
+        (LAN, Some(tcp("192.168.1.20:4242"))),
+        (LAN, Some(tcp("10.0.0.2:4242"))),
+        (LAN, Some(udp("172.16.5.5:4242"))),
+        (LAN, Some(udp("169.254.3.3:4242"))),
+        (LAN, Some(tcp("[fe80::1]:4242"))),
+        (LAN, Some(tcp("[fd00::7]:4242"))),
+        ("port_mapping", None),
+    ];
+    for (feature, iface) in cases {
+        let what = match feature {
+            "auto" => "an AutoInterface (LAN discovery)",
+            BC => "a UDP interface that broadcasts or multicasts",
+            LAN => "an interface to a LAN address",
+            _ => "port mapping",
+        };
+        let port_mapping = iface.is_none();
+        let ifaces: Vec<InterfaceConfig> = iface.into_iter().collect();
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path(), None, None).with_port_mapping(port_mapping);
+        c.interfaces = ifaces.clone();
+        let Err(e) = RnsLink::new(c).await else {
+            panic!("{feature} built without consent: {ifaces:?}");
+        };
+        assert_eq!(
+            e,
+            LinkError::Interface(InterfaceError::NoLocalNetworkConsent { feature }),
+            "{ifaces:?}"
+        );
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "link: {what} needs local-network consent: set RnsConfig::local_network \
+                 from the user's answer (RnsConfig::with_local_network_consent; see \
+                 docs/LOCAL_NETWORK.md)"
+            )
+        );
+    }
+}
+
+/// With consent, the same local-network uses build and the gauges count
+/// them, with the reason recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_network_uses_build_with_consent_and_are_counted() {
+    let udp = |forward: &str| InterfaceConfig::Udp {
+        listen: lo(udp_port()),
+        forward: forward.parse().unwrap(),
+    };
+    // With consent. Port mapping is left out: built for real it would ask
+    // this machine's router (leviculum's own tests drive it at a loopback
+    // fake). Every address here is a documentation or unroutable one, so
+    // nothing real is reached.
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path(), None, None)
+        .with_local_network_consent(ConsentReason::UserStartedDiscovery);
+    c.interfaces = vec![
+        InterfaceConfig::Auto(AutoConfig {
+            multicast_loopback: Some(true),
+            discovery_port: Some(udp_port()),
+            data_port: Some(udp_port()),
+            ..AutoConfig::default()
+        }),
+        udp("192.0.2.255:4242"),
+        udp("127.0.0.1:4242"),
+        InterfaceConfig::TcpClient {
+            target: "[fd00::7]:9".parse().unwrap(),
+            transit: None,
+            ifac: None,
+        },
+    ];
+    let n = RnsLink::new(c).await.expect("consent lets them build");
+    assert_eq!(
+        n.local_network(),
+        LocalNetworkGauges {
+            consent: LocalNetworkConsent::Given {
+                reason: ConsentReason::UserStartedDiscovery
+            },
+            port_mapping: false,
+            auto: 1,
+            broadcast: 1,
+            lan_peers: 1,
+        }
+    );
+    n.shutdown().await;
+}
+
+/// Not gated: loopback, a public peer, and carrier-grade `100.64/10` (not a
+/// LAN address). The default config builds with them and its gauges read
+/// no consent and no local-network use; port mapping is off, so nothing is
+/// asked of a router (no UDP 5351, no SSDP).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_config_uses_no_local_network() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path(), None, None);
+    assert_eq!(c.local_network, LocalNetworkConsent::NotGiven);
+    assert!(!c.port_mapping);
+    c.interfaces = vec![
+        InterfaceConfig::Udp {
+            listen: lo(udp_port()),
+            forward: lo(udp_port()),
+        },
+        InterfaceConfig::TcpClient {
+            target: "198.51.100.7:9".parse().unwrap(),
+            transit: None,
+            ifac: None,
+        },
+        InterfaceConfig::TcpClient {
+            target: "100.64.0.9:9".parse().unwrap(),
+            transit: None,
+            ifac: None,
+        },
+    ];
+    let n = RnsLink::new(c)
+        .await
+        .expect("no local-network use needs no consent");
+    assert_eq!(n.local_network(), LocalNetworkGauges::default());
+    let pm = n.port_mapping();
+    assert!(!pm.enabled);
+    assert_eq!(pm.ports, 0, "nothing is asked of a router");
+    n.shutdown().await;
+}
+
 /// A proposal on a link with no facilitator is unsupported by name, an unknown
 /// link is closed, and an answer with nothing asked is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1415,6 +1627,10 @@ async fn every_interface_that_needs_no_hardware_builds() {
         let d = tempfile::tempdir().unwrap();
         let mut c = config(d.path(), None, None);
         c.interfaces = vec![iface.clone()];
+        // Auto is a local-network use: it builds with the user's consent.
+        if iface.local_network_use().is_some() {
+            c = c.with_local_network_consent(ConsentReason::UserStartedDiscovery);
+        }
         let n = RnsLink::new(c)
             .await
             .unwrap_or_else(|e| panic!("{iface:?} did not build: {e}"));
@@ -1669,6 +1885,8 @@ async fn two_auto_nodes_discover_each_other_over_multicast_loopback() {
     let (mut ca, mut cb) = (config(da.path(), None, None), config(db.path(), None, None));
     ca.interfaces = vec![auto(udp_port())];
     cb.interfaces = vec![auto(udp_port())];
+    let ca = ca.with_local_network_consent(ConsentReason::UserStartedDiscovery);
+    let cb = cb.with_local_network_consent(ConsentReason::UserStartedDiscovery);
     let a = RnsLink::new(ca).await.unwrap();
     let b = RnsLink::new(cb).await.unwrap();
     let mut eb = b.take_events().unwrap();
