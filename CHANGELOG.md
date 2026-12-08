@@ -2,6 +2,41 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.2.3
+
+Pinned to persist v62.5.3. Direct-link timing and the code dial's owner step; no wire break.
+
+### Fixed
+- **A responder waits out its peer's proposal cooldown, and a busy refusal is retried at the
+  base delay.** A peer that just proposed, or just took a proposal, refuses another inside
+  leviculum's 60 s cooldown before its host is asked. The responder proposed into that window,
+  got `busy`, and doubled its backoff toward the cap, so an accepted contact took minutes to go
+  direct. It now waits past the cooldown (plus a margin), and `busy` is retried at the base
+  delay like glare and not-yet. Measured on a NAT'd pair: accept to direct in 58 s for an
+  announced pair (it was 123 s) and 1 s for a pair added by ID.
+- **Two people who do not announce learn whose node they reached by code (#1104).** Their owner
+  binding sits at `self`, so nobody served it, and the code dial's owner step was never wired.
+  - The dialled node now answers `OWNER_ROWS` with its person's key record, its owner binding
+    (every voice held) and the person's live device occurrence, only on a link the asker dialled
+    (`mesh_owner_rows_served`). The read goes through `owner_heads`/`owner_reading`; persist
+    v62's `node_owner_binding` is a stub.
+  - The dialler of a `user` code asks once the link is attributed (up to five tries), puts the
+    answer to the code's owner check, closes the link on a refusal, and wakes the store and
+    direct standing on admission (`mesh_owner_rows_admitted` / `_refused` / `_not_got`).
+  - A one-sided add: the dialler sends its own owner rows first. The dialled node admits them
+    through persist's owner-row door for the link's peer only, so the request can be checked
+    and shown (`mesh_owner_rows_taken` / `_taken_refused`). The device occurrence carries
+    `room_binding_xwing_pubkey`, so the request can be sealed
+    (`mesh_owner_rows_occurrence_not_kept` when the store refuses one).
+  - Owner rows with hybrid signatures run to tens of KiB, over the 8 KiB a request payload
+    carries, so they travel in 6 KiB parts (at most 16), each way, with a request lane of their
+    own (24 a key and 24 a link a minute, 4 pending) so the parts never spend, or are refused
+    by, the shared budget (`mesh_request_owner_rows_rate_key` / `_rate_link` /
+    `_pending_full` / `_key_pending`; a malformed part: `mesh_owner_rows_bad_part`).
+
+### Changed
+- **Persist v62.5.3** (seat gathers keep the rows they load). No API change, no migration.
+
 ## 47.2.2
 
 Pinned to persist v62.5.2. A privacy fix to direct links; no wire change.
