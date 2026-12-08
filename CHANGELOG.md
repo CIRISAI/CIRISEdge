@@ -14,14 +14,23 @@ leviculum#101's router port mapping, unchanged except that it is off by default.
   Edge always passes the value to the builder, so a leviculum config file cannot turn it on
   without the host. It opens ports on the user's router, so the host asks on first run: see
   docs/PORT_MAPPING.md.
-- **Local-network consent: one switch (CIRISAgent#1429).** `RnsConfig::local_network`
-  (`false`) is the host's record that the user consented to local-network use. Without it the
-  node does not build with `port_mapping`, an `InterfaceConfig::Auto`, or a UDP interface that
-  sends to a broadcast or multicast address. The error is
-  `InterfaceError::NoLocalNetworkConsent { feature }` (token
-  `link_interface_no_local_network_consent`). `port_mapping` needs both switches.
-  `RnsLink::local_network() -> LocalNetworkGauges` reads it back. Direct links between accepted
-  contacts are unchanged. See docs/LOCAL_NETWORK.md.
+- **Local-network consent: one switch (CIRISAgent#1429).** `RnsConfig::local_network:
+  LocalNetworkConsent` is `NotGiven` by default, or `Given { reason: ConsentReason }`, where the
+  reason is `PortMappingOptIn` or `UserStartedDiscovery`. Set it with
+  `RnsConfig::with_local_network_consent(reason)`; `with_port_mapping(bool)` sits beside it.
+  Without consent the node does not build with any of these:
+  - port mapping;
+  - an `InterfaceConfig::Auto`;
+  - a UDP interface that broadcasts or multicasts;
+  - a TCP client or UDP interface aimed at a LAN address (RFC 1918, 169.254/16, fe80::/10,
+    fc00::/7).
+
+  The error is `InterfaceError::NoLocalNetworkConsent { feature }`, with feature
+  `port_mapping`, `auto`, `udp_broadcast` or `lan_peer`. Its message names the fix. The token is
+  `link_interface_no_local_network_consent`. `port_mapping` needs both switches.
+  `RnsLink::local_network() -> LocalNetworkGauges` reads it back.
+  `InterfaceConfig::local_network_use()` classifies an interface. Loopback, public peers and
+  direct links between accepted contacts are never gated. See docs/LOCAL_NETWORK.md.
 - `RnsLink::port_mapping() -> PortMappingGauges`: leviculum's reachability report reduced to
   states and counts. It holds no address.
 

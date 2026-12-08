@@ -1,39 +1,72 @@
-# Local-network consent
+# Local-network consent (for host developers)
 
-**The invariant is consent.** Every way a node reaches the local network is the user's own
-choice. Edge keeps that with one host switch.
+## Quick start
 
-**For hosts:** set `RnsConfig::local_network` from the user's choice, and nothing else. That
-choice is a yes to router port mapping, or a LAN discovery the user started (for example,
-scanning for a local service). Edge refuses every local-network feature without it. The node
-does not build, and the error names the feature, so a host can never believe a feature is on
-when it is not:
+```rust
+use ciris_edge::mesh::rns::{ConsentReason, RnsConfig};
+let mut config = RnsConfig::new(identity, "ciris", &["node"]); // consent: NotGiven
+if user_said_yes_to_port_mapping {
+    config = config.with_local_network_consent(ConsentReason::PortMappingOptIn).with_port_mapping(true);
+}
+let link = RnsLink::new(config).await?; // refuses local-network features without consent
+let lan = link.local_network();         // LocalNetworkGauges: consent, port_mapping, auto, broadcast, lan_peers
+```
 
-| asked for | without `local_network` |
-|---|---|
-| `RnsConfig::port_mapping = true` | `InterfaceError::NoLocalNetworkConsent { feature: "port_mapping" }` |
-| `InterfaceConfig::Auto(..)` (IPv6 multicast discovery) | `... { feature: "auto" }` |
-| `InterfaceConfig::Udp` whose `forward` is the limited broadcast, a multicast group, or an IPv4 `.255` address | `... { feature: "udp_broadcast" }` |
+Set consent from the user's answer and nothing else. Edge refuses every local-network feature
+without it.
 
-The message is `local network: <feature> needs the user's consent (RnsConfig::local_network is
-false)`, and the telemetry token is `link_interface_no_local_network_consent`.
+## The rule
 
-`port_mapping` does not imply consent. It needs both switches. `local_network` is the single
-record of the user's yes, so a host that sets `port_mapping` from a stale default or a copied
-config fails loudly at build. It never maps silently. Turning mapping on means the host sets
-both from the same answer.
+**The invariant is consent.** A node touches the local network only because the user chose to:
+they opted into router port mapping (`ConsentReason::PortMappingOptIn`), or they started a
+local discovery (`ConsentReason::UserStartedDiscovery`), such as scanning for a local service.
+The host records that choice in `RnsConfig::local_network: LocalNetworkConsent`, which is
+`NotGiven` by default. On iOS this is also what keeps the system's local-network prompt from
+appearing before the user asked for anything local (CIRISAgent#1429).
 
-**Read it back:** `RnsLink::local_network() -> LocalNetworkGauges` returns these fields. It
-holds no address.
-- `consent`
-- `port_mapping` (on for the running node)
-- `auto` (AutoInterfaces running)
-- `broadcast` (broadcast or multicast UDP interfaces)
+## What it gates
 
-**Not gated:**
-- Unicast interfaces the host named (TCP, UDP to one peer, serial, radio, a local instance).
+Without consent, `RnsLink::new` returns
+`LinkError::Interface(InterfaceError::NoLocalNetworkConsent { feature })` and builds nothing, so
+a host can never believe a feature is on when it is not.
+
+| config asks for | `feature` | message starts |
+|---|---|---|
+| `port_mapping = true` / `with_port_mapping(true)` | `port_mapping` | `port mapping needs local-network consent` |
+| `InterfaceConfig::Auto(..)` | `auto` | `an AutoInterface (LAN discovery) needs ...` |
+| `InterfaceConfig::Udp` with `forward` at a broadcast (limited, or any IPv4 `.255`) or multicast address | `udp_broadcast` | `a UDP interface that broadcasts or multicasts needs ...` |
+| `InterfaceConfig::TcpClient` (or `bootstrap`) or `InterfaceConfig::Udp` aimed at a LAN address: RFC 1918, `169.254/16`, `fe80::/10`, `fc00::/7` | `lan_peer` | `an interface to a LAN address needs ...` |
+
+Every message ends the same way, with what to do: `...: set RnsConfig::local_network from the
+user's answer (RnsConfig::with_local_network_consent; see docs/LOCAL_NETWORK.md)`. The telemetry
+token is `link_interface_no_local_network_consent`.
+
+**The fix:** ask the user. On a yes, call `with_local_network_consent(reason)`. On a no, take
+the feature out of the config. `InterfaceConfig::local_network_use()` tells you which feature an
+interface needs before you build.
+
+`port_mapping` does not imply consent; it needs both. Consent is recorded in one place, so a
+`port_mapping` left on by a stale default or a copied config fails loudly at build. It never
+maps silently.
+
+## What it never gates
+
+- Loopback, and public peers. Carrier-grade `100.64/10` is not a LAN address.
+- Server sockets, serial lines, radios, pipes, I2P, a local instance.
 - Direct links between accepted contacts, including a punch to a same-router LAN address
   (leviculum host candidates). Accepting the contact was the consent.
 
-On iOS, a unicast interface the host points at a private LAN address can still raise the
-local-network prompt. Configure one only from a user's choice too.
+## Reading it back
+
+`RnsLink::local_network() -> LocalNetworkGauges`. Booleans and counts only, never an address:
+
+| field | meaning |
+|---|---|
+| `consent` | the `LocalNetworkConsent` recorded at build, with its reason |
+| `port_mapping` | router port mapping is on (detail: `RnsLink::port_mapping()`, docs/PORT_MAPPING.md) |
+| `auto` | AutoInterfaces running |
+| `broadcast` | UDP interfaces sending to a broadcast or multicast address |
+| `lan_peers` | configured interfaces aimed at a LAN address (contact direct links are not counted) |
+
+The `.255` rule is conservative: edge cannot see the netmask, so a unicast peer at `.255` in a
+wider subnet needs consent like a broadcast.

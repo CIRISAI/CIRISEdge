@@ -208,17 +208,34 @@ pub enum InterfaceError {
     #[error("interface conflict: {0}")]
     Conflict(&'static str),
     /// A local-network feature was asked for without the user's consent
-    /// (`RnsConfig::local_network` is false): `port_mapping`, `auto`, or
-    /// `udp_broadcast`. The node is not built, so a host never believes a
-    /// feature is on that is not.
+    /// (`RnsConfig::local_network` is `NotGiven`). The node is not built, so
+    /// a host never believes a feature is on that is not. `feature` is
+    /// `"port_mapping"`, `"auto"`, `"udp_broadcast"` or `"lan_peer"`.
+    ///
+    /// To fix it, ask the user. On a yes, call
+    /// `RnsConfig::with_local_network_consent(reason)`; on a no, take the
+    /// feature out of the config. See docs/LOCAL_NETWORK.md.
     #[error(
-        "local network: {feature} needs the user's consent \
-         (RnsConfig::local_network is false)"
+        "{what} needs local-network consent: set RnsConfig::local_network from the \
+         user's answer (RnsConfig::with_local_network_consent; see docs/LOCAL_NETWORK.md)",
+        what = consent_feature_phrase(.feature)
     )]
     NoLocalNetworkConsent {
-        /// Which feature: `port_mapping`, `auto` or `udp_broadcast`.
+        /// Which feature: `"port_mapping"`, `"auto"`, `"udp_broadcast"` or
+        /// `"lan_peer"` (`LocalNetworkUse::as_str`).
         feature: &'static str,
     },
+}
+
+/// What a refused local-network feature is called in the error text.
+fn consent_feature_phrase(feature: &str) -> &str {
+    match feature {
+        "port_mapping" => "port mapping",
+        "auto" => "an AutoInterface (LAN discovery)",
+        "udp_broadcast" => "a UDP interface that broadcasts or multicasts",
+        "lan_peer" => "an interface to a LAN address",
+        other => other,
+    }
 }
 
 impl InterfaceError {

@@ -41,8 +41,10 @@
 //! or `CNAK` magic would be read as a fragment, so [`RnsLink::send`] refuses
 //! one. Handshake parts (`CTKX`) and sealed frames (`0x02`) never do.
 
+mod consent;
 mod iface;
 
+pub use consent::{ConsentReason, LocalNetworkConsent, LocalNetworkGauges, LocalNetworkUse};
 pub use iface::{AutoConfig, IfacConfig, InterfaceConfig, RNodeConfig, SerialLine};
 
 use std::collections::{HashMap, HashSet};
@@ -170,57 +172,28 @@ pub struct RnsConfig {
     /// It opens ports on the user's router, so the host turns it on only
     /// after the user said yes (docs/PORT_MAPPING.md). Edge always passes it
     /// to the builder, so a leviculum config file cannot turn it on behind
-    /// the host's back. It needs [`Self::local_network`]: on without it, the
-    /// node does not build.
+    /// the host's back.
+    ///
+    /// It needs [`Self::local_network`]: on without consent, the node does
+    /// not build ([`InterfaceError::NoLocalNetworkConsent`] with feature
+    /// `"port_mapping"`). Set both from the same answer with
+    /// [`Self::with_local_network_consent`] and [`Self::with_port_mapping`].
+    ///
+    /// [`InterfaceError::NoLocalNetworkConsent`]: super::link::InterfaceError::NoLocalNetworkConsent
     pub port_mapping: bool,
-    /// The host's record that the user consented to this node using the
-    /// local network: they opted into router port mapping, or started a LAN
-    /// discovery. **Default false.** Set it only from the user's choice.
-    /// Without it the node does not build with `port_mapping`, an
-    /// [`InterfaceConfig::Auto`], or a UDP interface that sends to a
-    /// broadcast or multicast address
-    /// ([`InterfaceError::NoLocalNetworkConsent`]). Direct links between
-    /// accepted contacts (which may punch a same-router LAN address) need no
-    /// more: accepting the contact was the consent (docs/LOCAL_NETWORK.md).
-    pub local_network: bool,
-}
-
-/// The local-network consent, as [`RnsLink::local_network`] reports it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LocalNetworkGauges {
-    /// The host recorded the user's consent ([`RnsConfig::local_network`]).
-    pub consent: bool,
-    /// Router port mapping is on for the running node.
-    pub port_mapping: bool,
-    /// AutoInterfaces (IPv6 multicast discovery) the node runs.
-    pub auto: u32,
-    /// UDP interfaces that send to a broadcast or multicast address.
-    pub broadcast: u32,
-}
-
-/// The local-network side of the config, kept for the gauges.
-#[derive(Debug, Clone, Copy, Default)]
-struct LocalNetworkBuilt {
-    consent: bool,
-    auto: u32,
-    broadcast: u32,
-}
-
-impl LocalNetworkBuilt {
-    fn of(config: &RnsConfig) -> Self {
-        let mut l = Self {
-            consent: config.local_network,
-            ..Self::default()
-        };
-        for i in config.all_interfaces() {
-            match i.local_network_use() {
-                Some("auto") => l.auto += 1,
-                Some(_) => l.broadcast += 1,
-                None => {}
-            }
-        }
-        l
-    }
+    /// Whether the user consented to this node using the local network.
+    /// **Default [`LocalNetworkConsent::NotGiven`].** Set it only from the
+    /// user's own answer, best with [`Self::with_local_network_consent`].
+    ///
+    /// It gates, at build: [`Self::port_mapping`], an
+    /// [`InterfaceConfig::Auto`], a UDP interface that sends to a broadcast
+    /// or multicast address, and any interface aimed at a LAN address
+    /// (private, link-local or unique-local). It never gates loopback, a
+    /// public peer, or a direct link between accepted contacts (accepting
+    /// the contact was the consent, even when the punch lands on a
+    /// same-router LAN address). See [`LocalNetworkConsent`] and
+    /// docs/LOCAL_NETWORK.md.
+    pub local_network: LocalNetworkConsent,
 }
 
 /// Router port mapping, as [`RnsLink::port_mapping`] reports it: a
@@ -526,6 +499,23 @@ impl RnsConfig {
         (self, out)
     }
 
+    /// Record the user's consent to local-network use, and why they gave it.
+    /// Call it only from the user's own answer: the reason is what a reader
+    /// of the host's code sees. See [`LocalNetworkConsent`].
+    #[must_use]
+    pub fn with_local_network_consent(mut self, reason: ConsentReason) -> Self {
+        self.local_network = LocalNetworkConsent::Given { reason };
+        self
+    }
+
+    /// Turn router port mapping on or off ([`Self::port_mapping`]). On needs
+    /// [`Self::with_local_network_consent`] too, or the node does not build.
+    #[must_use]
+    pub fn with_port_mapping(mut self, on: bool) -> Self {
+        self.port_mapping = on;
+        self
+    }
+
     /// A config with the defaults: no interfaces, a 5-minute idle timeout, a
     /// 30-second dial with a path and a 3 + 5-second one without, no
     /// forwarding.
@@ -549,7 +539,7 @@ impl RnsConfig {
             direct: None,
             layer_max_links: DEFAULT_LAYER_MAX_LINKS,
             port_mapping: false,
-            local_network: false,
+            local_network: LocalNetworkConsent::NotGiven,
         }
     }
 }
@@ -903,7 +893,7 @@ struct HintIfaces {
 struct Inner {
     node: ReticulumNode,
     /// What the node was built with toward the local network.
-    local: LocalNetworkBuilt,
+    local: consent::Built,
     /// Interfaces attached at run time for contact codes' hints.
     hints: Mutex<HintIfaces>,
     /// The TCP targets the node was built with: a hint to one is held already.
@@ -1119,7 +1109,7 @@ impl RnsLink {
 
         let (tx, rx) = mpsc::channel(EVENT_CAPACITY);
         let (dgram_tx, dgram_rx) = mpsc::channel(RNS_DATAGRAM_QUEUE);
-        let local = LocalNetworkBuilt::of(&config);
+        let local = consent::Built::of(&config);
         let inner = Arc::new(Inner {
             node,
             local,
@@ -1253,17 +1243,15 @@ impl RnsLink {
         }
     }
 
-    /// The local-network consent and what uses it: booleans and counts,
-    /// no address.
+    /// What this node does on the local network, and on whose consent:
+    /// the consent the host recorded, and which local-network uses are
+    /// running. Booleans and counts only, never an address. See
+    /// [`LocalNetworkGauges`].
     #[must_use]
     pub fn local_network(&self) -> LocalNetworkGauges {
-        let l = self.inner.local;
-        LocalNetworkGauges {
-            consent: l.consent,
-            port_mapping: self.inner.node.port_mapping_enabled(),
-            auto: l.auto,
-            broadcast: l.broadcast,
-        }
+        self.inner
+            .local
+            .gauges(self.inner.node.port_mapping_enabled())
     }
 
     /// Router port mapping's gauges (leviculum#101): states and counts
@@ -1324,7 +1312,7 @@ fn node_builder(
     for i in &all {
         i.validate().map_err(LinkError::Interface)?;
     }
-    check_local_network(config, &all).map_err(LinkError::Interface)?;
+    consent::check(config, &all).map_err(LinkError::Interface)?;
     let storage = match &config.identity {
         RnsIdentity::File { path } | RnsIdentity::Keystore { path, .. } => path
             .parent()
@@ -1353,26 +1341,6 @@ fn node_builder(
             .map_err(LinkError::Interface)?;
     }
     Ok(builder)
-}
-
-/// Consent gates every local-network feature: without
-/// [`RnsConfig::local_network`], port mapping, Auto and a broadcast UDP
-/// interface are refused by name.
-fn check_local_network(
-    config: &RnsConfig,
-    all: &[InterfaceConfig],
-) -> Result<(), super::link::InterfaceError> {
-    if config.local_network {
-        return Ok(());
-    }
-    let refuse = |feature| Err(super::link::InterfaceError::NoLocalNetworkConsent { feature });
-    if config.port_mapping {
-        return refuse("port_mapping");
-    }
-    match all.iter().find_map(InterfaceConfig::local_network_use) {
-        Some(feature) => refuse(feature),
-        None => Ok(()),
-    }
 }
 
 /// Leviculum's direct-link settings from ours.
