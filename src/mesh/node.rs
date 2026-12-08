@@ -3505,10 +3505,40 @@ impl RequestHandler for OwnerRowsHandler {
                 Vec::new(),
             );
         }
+        // The dialler's own owner rows, when it sent them: the person who
+        // reached this node by its code is tied to the dialling node here, so
+        // that person's request can be checked and shown (a one-sided add).
+        if let Some((record, binding, occurrences)) = or::decode(&req.payload) {
+            let peer = req
+                .peer
+                .clone()
+                .unwrap_or_else(|| PeerRef::new(&req.sender_key_id));
+            match sh.store.admit_peer_owner(&peer, &record, &binding).await {
+                Ok(crate::store_port::OwnerOutcome::Admitted { .. }) => {
+                    sh.rec.count(or::TOKEN_TAKEN, Scope::Node);
+                    keep_occurrences(&sh, occurrences).await;
+                    MeshHandle {
+                        sh: Arc::clone(&sh),
+                        destination: sh.layer.own_destination(),
+                    }
+                    .store_changed();
+                }
+                Ok(crate::store_port::OwnerOutcome::Refused { token }) => {
+                    sh.rec.count(or::TOKEN_TAKEN_REFUSED, Scope::Node);
+                    sh.rec.count(token, Scope::Node);
+                }
+                Ok(crate::store_port::OwnerOutcome::Waiting(_)) | Err(_) => {
+                    sh.rec.count(or::TOKEN_TAKEN_REFUSED, Scope::Node);
+                }
+            }
+        }
         match sh.store.own_owner_rows().await {
             Ok(Some(rows)) => {
                 sh.rec.count(or::TOKEN_SERVED, Scope::Node);
-                (Status::Ok, or::encode(&rows.key_record, &rows.binding))
+                (
+                    Status::Ok,
+                    or::encode(&rows.key_record, &rows.binding, &rows.occurrences),
+                )
             }
             Ok(None) => {
                 sh.rec.count(or::TOKEN_NONE, Scope::Node);
@@ -3521,6 +3551,18 @@ impl RequestHandler for OwnerRowsHandler {
                     Vec::new(),
                 )
             }
+        }
+    }
+}
+
+/// Keep the device occurrence voices that came with admitted owner rows.
+async fn keep_occurrences(sh: &Shared, occurrences: Vec<Arc<[u8]>>) {
+    for v in occurrences {
+        match sh.store.put(v, None).await {
+            Ok(PutOutcome::Admitted | PutOutcome::AlreadyHeld | PutOutcome::Held { .. }) => {}
+            _ => sh
+                .rec
+                .count(super::owner_rows::TOKEN_OCCURRENCE_NOT_KEPT, Scope::Node),
         }
     }
 }
@@ -3548,17 +3590,23 @@ async fn code_owner_rows(sh: Arc<Shared>, link: LinkHandle) {
             return;
         };
         sh.rec.count(or::TOKEN_ASKED, Scope::Node);
+        // This node's own owner rows go with the ask: the dialled person
+        // learns who reached it.
+        let mine = match sh.store.own_owner_rows().await {
+            Ok(Some(r)) => or::encode(&r.key_record, &r.binding, &r.occurrences),
+            _ => Vec::new(),
+        };
         let got = me
             .request(
                 dest,
                 &kid,
                 or::OWNER_ROWS_KIND,
-                Vec::new(),
+                mine,
                 Duration::from_millis(DEFAULT_ASK_TIMEOUT_MS),
             )
             .await;
         if let Ok((Status::Ok, body)) = got {
-            let Some((record, binding)) = or::decode(&body) else {
+            let Some((record, binding, occurrences)) = or::decode(&body) else {
                 break;
             };
             let verdict = sh
@@ -3571,6 +3619,7 @@ async fn code_owner_rows(sh: Arc<Shared>, link: LinkHandle) {
                 sh.layer.close(link).await;
             } else {
                 sh.rec.count(or::TOKEN_ADMITTED, Scope::Node);
+                keep_occurrences(&sh, occurrences).await;
                 // The person is now tied to the node here: what was addressed
                 // to it, and whether the link may go direct, read again.
                 me.store_changed();

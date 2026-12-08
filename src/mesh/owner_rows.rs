@@ -43,6 +43,12 @@ pub const TOKEN_UNAVAILABLE: &str = "mesh_owner_rows_unavailable";
 pub const TOKEN_ASKED: &str = "mesh_owner_rows_asked";
 /// The owner rows a code dial got were admitted.
 pub const TOKEN_ADMITTED: &str = "mesh_owner_rows_admitted";
+/// The dialled node kept the owner rows its dialler sent of itself.
+pub const TOKEN_TAKEN: &str = "mesh_owner_rows_taken";
+/// The dialled node refused the owner rows its dialler sent of itself.
+pub const TOKEN_TAKEN_REFUSED: &str = "mesh_owner_rows_taken_refused";
+/// A device occurrence that came with owner rows was not kept.
+pub const TOKEN_OCCURRENCE_NOT_KEPT: &str = "mesh_owner_rows_occurrence_not_kept";
 /// The owner check refused what the dialled node sent: the link is closed.
 pub const TOKEN_REFUSED: &str = "mesh_owner_rows_refused";
 /// The dialled node did not answer with owner rows (refused, busy, timed
@@ -56,17 +62,22 @@ pub const REFUSED_NONE: &str = "owner_rows_none";
 /// See [`TOKEN_UNAVAILABLE`].
 pub const REFUSED_UNAVAILABLE: &str = "owner_rows_unavailable";
 
-/// Encode an answer: `[key_record, [voice, ...]]`.
+/// Encode a node's owner rows (a request's payload or an answer):
+/// `[key_record, [binding voice, ...], [occurrence voice, ...]]`.
 #[must_use]
-pub fn encode(key_record: &[u8], binding: &[Arc<[u8]>]) -> Vec<u8> {
+pub fn encode(key_record: &[u8], binding: &[Arc<[u8]>], occurrences: &[Arc<[u8]>]) -> Vec<u8> {
+    let list =
+        |vs: &[Arc<[u8]>]| Value::Array(vs.iter().map(|v| Value::Bytes(v.to_vec())).collect());
     cde::encode(&Value::Array(vec![
         Value::Bytes(key_record.to_vec()),
-        Value::Array(binding.iter().map(|v| Value::Bytes(v.to_vec())).collect()),
+        list(binding),
+        list(occurrences),
     ]))
 }
 
-/// An answer: the key record and the binding's voices.
-pub type Answer = (Arc<[u8]>, Vec<Arc<[u8]>>);
+/// Owner rows read back: the key record, the binding's voices, and the
+/// device occurrence's voices (empty from a node that sent none).
+pub type Answer = (Arc<[u8]>, Vec<Arc<[u8]>>, Vec<Arc<[u8]>>);
 
 /// An answer read back; `None` for any other shape.
 #[must_use]
@@ -74,18 +85,25 @@ pub fn decode(payload: &[u8]) -> Option<Answer> {
     let Value::Array(a) = cde::decode(payload).ok()? else {
         return None;
     };
-    let [Value::Bytes(record), Value::Array(voices)] = a.as_slice() else {
-        return None;
+    let (record, voices, occ) = match a.as_slice() {
+        [Value::Bytes(r), Value::Array(v)] => (r, v, &[][..]),
+        [Value::Bytes(r), Value::Array(v), Value::Array(o)] => (r, v, o.as_slice()),
+        _ => return None,
     };
-    let mut binding = Vec::with_capacity(voices.len());
-    for v in voices {
-        let Value::Bytes(b) = v else { return None };
-        binding.push(Arc::from(b.as_slice()));
-    }
+    let bytes = |vs: &[Value]| -> Option<Vec<Arc<[u8]>>> {
+        vs.iter()
+            .map(|v| match v {
+                Value::Bytes(b) => Some(Arc::from(b.as_slice())),
+                _ => None,
+            })
+            .collect()
+    };
+    let binding = bytes(voices)?;
+    let occurrences = bytes(occ)?;
     if record.is_empty() || binding.is_empty() {
         return None;
     }
-    Some((Arc::from(record.as_slice()), binding))
+    Some((Arc::from(record.as_slice()), binding, occurrences))
 }
 
 #[cfg(test)]
@@ -97,11 +115,13 @@ mod tests {
     #[test]
     fn an_answer_reads_back_and_an_empty_one_is_not_owner_rows() {
         let voices: Vec<Arc<[u8]>> = vec![Arc::from(&b"owner"[..]), Arc::from(&b"node"[..])];
-        let (r, b) = decode(&encode(b"record", &voices)).expect("reads back");
+        let occ: Vec<Arc<[u8]>> = vec![Arc::from(&b"occurrence"[..])];
+        let (r, b, o) = decode(&encode(b"record", &voices, &occ)).expect("reads back");
         assert_eq!(&*r, b"record");
         assert_eq!(b, voices);
-        assert!(decode(&encode(b"", &voices)).is_none());
-        assert!(decode(&encode(b"record", &[])).is_none());
+        assert_eq!(o, occ);
+        assert!(decode(&encode(b"", &voices, &occ)).is_none());
+        assert!(decode(&encode(b"record", &[], &occ)).is_none());
         assert!(decode(b"\x01").is_none());
     }
 }

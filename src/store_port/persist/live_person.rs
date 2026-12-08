@@ -645,3 +645,44 @@ async fn persist_adapter_an_unannounced_node_serves_its_own_owner_rows() {
     );
     assert_eq!(rows.binding.len(), 2, "the owner's voice and the node's");
 }
+
+/// Would catch a one-sided add the dialled node cannot place (#1104): the
+/// owner rows a dialling, unannounced node sends of itself are kept on the
+/// dialled node for THAT node only, so its person answers for it there; the
+/// same rows presented for any other node are refused and nothing is kept.
+#[tokio::test]
+async fn persist_adapter_a_dialled_node_takes_its_dialler_owner_rows_for_that_node_only() {
+    use crate::store_port::OwnerOutcome;
+    let a = real_node_as(0xd0, "user").await;
+    let na = real_node(0xd1).await;
+    let nb = real_node(0xd2).await;
+    let other = real_node(0xd3).await;
+    keep(&na.store, &a.record).await;
+    bind_at(&na.store, &a, &na, &BindingScope::SelfScope).await;
+    let rows = na
+        .store
+        .own_owner_rows()
+        .await
+        .expect("readable")
+        .expect("owned");
+    let wrong = nb
+        .store
+        .admit_peer_owner(&PeerRef::new(&other.key), &rows.key_record, &rows.binding)
+        .await
+        .expect("answered");
+    assert!(
+        matches!(wrong, OwnerOutcome::Refused { .. }),
+        "rows of another node: {wrong:?}"
+    );
+    let ok = nb
+        .store
+        .admit_peer_owner(&PeerRef::new(&na.key), &rows.key_record, &rows.binding)
+        .await
+        .expect("answered");
+    assert!(matches!(ok, OwnerOutcome::Admitted { .. }), "{ok:?}");
+    assert_eq!(
+        nb.store.node_answers_for(&na.kid, &a.kid).await.unwrap(),
+        crate::store_port::AnswersFor::Yes,
+        "the dialler's node answers for its person here now"
+    );
+}

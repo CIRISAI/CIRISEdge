@@ -1053,6 +1053,10 @@ pub struct OwnerRows {
     pub key_record: Arc<[u8]>,
     /// The owner binding of the node: every voice held (owner's, node's).
     pub binding: Vec<Arc<[u8]>>,
+    /// The person's live device occurrence on the node (the one that carries
+    /// `room_binding_xwing_pubkey`): every voice held of it. What a contact
+    /// seals a request to. Empty when the store holds none.
+    pub occurrences: Vec<Arc<[u8]>>,
 }
 
 /// What the post-seal owner check of a `user` code decided.
@@ -1875,6 +1879,20 @@ pub trait StorePort: Send + Sync + 'static {
     /// (`mesh::owner_rows`). The default answers `Unavailable`.
     async fn own_owner_rows(&self) -> Result<Option<OwnerRows>, PortError> {
         Err(PortError::Unavailable("own_owner_rows".into()))
+    }
+
+    /// The owner rows a node that DIALLED this one sent of itself
+    /// (`mesh::owner_rows`): the binding must be of `peer`'s node key and by
+    /// the person whose key record comes with it. Nothing is stored on a
+    /// refusal. The default answers `Unavailable`.
+    async fn admit_peer_owner(
+        &self,
+        peer: &PeerRef,
+        owner_key_record: &[u8],
+        binding: &[Arc<[u8]>],
+    ) -> Result<OwnerOutcome, PortError> {
+        let _ = (peer, owner_key_record, binding);
+        Err(PortError::Unavailable("admit_peer_owner".into()))
     }
 
     async fn admit_contact_owner(

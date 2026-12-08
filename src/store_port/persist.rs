@@ -2281,7 +2281,7 @@ impl StorePort for PersistStore {
     }
 
     async fn own_owner_rows(&self) -> Result<Option<crate::store_port::OwnerRows>, PortError> {
-        use ciris_persist::ask::seats::{owner_heads, owner_reading};
+        use ciris_persist::ask::seats::{devices_of, owner_heads, owner_reading};
         use ciris_persist::federation::edition2::emit::KEY_RECORD_FAMILY;
         let node = self
             .engine
@@ -2321,10 +2321,63 @@ impl StorePort for PersistStore {
             .edition2_statements_about(KEY_RECORD_FAMILY, &nob_owner)
             .await
             .map_err(|e| port_error(&e))?;
-        Ok(records.first().map(|r| crate::store_port::OwnerRows {
-            key_record: Arc::from(r.as_slice()),
+        let Some(record) = records.first() else {
+            return Ok(None);
+        };
+        // The person's live device occurrence on this node: the one a contact
+        // seals to. This node's own key first; else every live device of the
+        // person that carries the room-binding key.
+        let devices = devices_of(dir.as_ref(), &nob_owner, false)
+            .await
+            .map_err(|e| PortError::Unavailable(format!("own_owner_rows: devices: {e}")))?;
+        let sealable: Vec<_> = devices
+            .iter()
+            .filter(|d| d.live && d.room_binding_xwing_pubkey.is_some())
+            .filter_map(|d| d.occurrence_row.as_ref().map(|r| (d.key == node, r)))
+            .collect();
+        let mine: Vec<_> = sealable.iter().filter(|(own, _)| *own).collect();
+        let pick: Vec<_> = if mine.is_empty() {
+            sealable.iter().collect()
+        } else {
+            mine
+        };
+        let mut occurrences: Vec<Arc<[u8]>> = Vec::new();
+        for (_, row) in pick {
+            for v in dir.edition2_voices(row).await.map_err(|e| port_error(&e))? {
+                occurrences.push(Arc::from(v.as_slice()));
+            }
+        }
+        Ok(Some(crate::store_port::OwnerRows {
+            key_record: Arc::from(record.as_slice()),
             binding,
+            occurrences,
         }))
+    }
+
+    async fn admit_peer_owner(
+        &self,
+        peer: &PeerRef,
+        owner_key_record: &[u8],
+        binding: &[Arc<[u8]>],
+    ) -> Result<OwnerOutcome, PortError> {
+        use ciris_persist::federation::edition2::ingest::statement_kid;
+        let Some(kid) = statement_kid(owner_key_record) else {
+            return Ok(OwnerOutcome::Refused {
+                token: "code_owner_mismatch",
+            });
+        };
+        let identity = ciris_verify_core::edition2::identity_ref(&kid);
+        match self
+            .engine
+            .admit_contact_owner_rows(&peer.0, &identity, owner_key_record, binding)
+            .await
+        {
+            Ok(o) => Ok(owner_outcome_of(&o)),
+            Err(EngineError::MalformedRow { reason, .. }) => {
+                Ok(OwnerOutcome::Refused { token: reason })
+            }
+            Err(e) => Err(port_error(&e)),
+        }
     }
 
     async fn admit_contact_owner(
