@@ -1021,14 +1021,25 @@ async fn node_the_telemetry_table_holds_its_bound_and_folds_closed_links() {
     for i in 0..10_000u64 {
         rec.count("mesh_request_rate_link", Scope::Link(LinkHandle(i)));
     }
-    assert!(rec.entries() <= TABLE_CAP);
+    // The cap is on link and peer rows; the node's one row sits beside them.
+    assert_eq!(rec.entries(), TABLE_CAP + 1);
     let t = rec.totals();
     assert_eq!(t["mesh_request_rate_link"], 10_001);
-    assert!(t["mesh_telemetry_scope_folded"] > 0);
-    // A token with no row, once the table is full, is lost and counted.
+    assert_eq!(t["mesh_telemetry_scope_folded"], 10_000 - TABLE_CAP as u64);
+    // A token with no row yet, once the table is full, still gets its node
+    // row, whether it is counted under the node or under a new peer: a seat
+    // that has met many peers loses no count for the next one.
     rec.count("mesh_node_dial_failed", Scope::Node);
+    rec.count_by(
+        "mesh_row_served_bytes",
+        Scope::Peer(PeerRef::new("urn:peer:late")),
+        512,
+    );
     let t = rec.totals();
-    assert_eq!(t["mesh_telemetry_counts_lost"], 1);
+    assert_eq!(t["mesh_node_dial_failed"], 1);
+    assert_eq!(t["mesh_row_served_bytes"], 512);
+    assert!(!t.contains_key("mesh_telemetry_counts_lost"));
+    assert_eq!(rec.entries(), TABLE_CAP + 3);
     // A closed link folds into the node after the delay, not before.
     let rec = Recorder::new(clock.clone());
     rec.count("mesh_peer_x", Scope::Link(LinkHandle(1)));

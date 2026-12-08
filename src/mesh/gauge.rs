@@ -26,8 +26,13 @@ use tokio::sync::mpsc;
 use super::link::LinkHandle;
 use crate::store_port::PeerRef;
 
-/// Most entries [`Counters`] keeps.
+/// Most link and peer rows [`Counters`] keeps. Past it a new link or peer
+/// scope is counted under the node.
 pub const MAX_COUNTERS: usize = 4_096;
+/// Most node rows [`Counters`] keeps, beside the link and peer rows. A node
+/// row is one per token and tokens are a closed set, so this is never
+/// reached; it is the bound that makes the table's size provable.
+pub const MAX_NODE_COUNTERS: usize = 4_096;
 /// Most entries [`GateTable`] keeps, across every scope.
 pub const MAX_GATES: usize = 4_096;
 /// Depth of the [`RefusalFeed`].
@@ -36,10 +41,12 @@ pub const FEED_DEPTH: usize = 1_024;
 /// into the node (ms).
 pub const CLOSED_LINK_GRACE_MS: u64 = 60_000;
 
-/// Counted when a new link or peer scope did not fit and was recorded under
-/// the node instead.
+/// Counted, once per count, when a new link or peer scope did not fit and
+/// the count was recorded under the node instead. The node's total is still
+/// right; only which peer it was for is not kept.
 pub const TOKEN_SCOPE_FOLDED: &str = "mesh_telemetry_scope_folded";
-/// Counted when even the node's row for a token did not fit.
+/// Counted, once per count, when even the node's row for a token did not fit
+/// ([`MAX_NODE_COUNTERS`]): the count is gone.
 pub const TOKEN_COUNTS_LOST: &str = "mesh_telemetry_counts_lost";
 /// Counted when the feed was full and an event was dropped.
 pub const TOKEN_EVENTS_DROPPED: &str = "mesh_telemetry_events_dropped";
@@ -107,6 +114,8 @@ impl PartialOrd for Scope {
 #[derive(Debug, Default)]
 pub struct Counters {
     map: HashMap<(&'static str, Scope), u64>,
+    /// How many of `map`'s rows are the node's. A node row is never removed.
+    node_rows: usize,
     /// Closed links and when they closed, for the fold into the node.
     closed: HashMap<LinkHandle, u64>,
     folded: u64,
@@ -129,7 +138,8 @@ impl Counters {
     }
 
     /// Count `n` of `token` under `scope`, in one step (a count that carries an
-    /// amount, such as bytes). Folding and loss are as for [`Self::add`].
+    /// amount, such as bytes). Folding and loss are as for [`Self::add`], and
+    /// are counted once per call whatever the amount.
     pub fn add_by(&mut self, token: &'static str, scope: Scope, n: u64) {
         self.bump(token, scope, n);
     }
@@ -141,14 +151,22 @@ impl Counters {
             scope
         };
         let mut key = (token, scope);
-        if !self.map.contains_key(&key) && self.map.len() >= MAX_COUNTERS {
-            if key.1 != Scope::Node {
-                self.folded = self.folded.saturating_add(n);
+        if !self.map.contains_key(&key) {
+            // The bound is on link and peer rows. The node's row for a token
+            // has its own room, so a full table folds a new peer's counts
+            // into the node's total and loses none of them: a token only
+            // ever counted under a peer still gets its node row.
+            let scoped = self.map.len().saturating_sub(self.node_rows);
+            if key.1 != Scope::Node && scoped >= MAX_COUNTERS {
+                self.folded = self.folded.saturating_add(1);
                 key.1 = Scope::Node;
             }
-            if !self.map.contains_key(&key) && self.map.len() >= MAX_COUNTERS {
-                self.lost = self.lost.saturating_add(n);
-                return;
+            if key.1 == Scope::Node && !self.map.contains_key(&key) {
+                if self.node_rows >= MAX_NODE_COUNTERS {
+                    self.lost = self.lost.saturating_add(1);
+                    return;
+                }
+                self.node_rows += 1;
             }
         }
         let c = self.map.entry(key).or_insert(0);
@@ -569,20 +587,36 @@ mod tests {
             c.get("mesh_request_rate_link", &Scope::Link(LinkHandle(99_999))),
             0
         );
-        // The table is full, so the node row for this token could not be
-        // made either: those two are counted as lost, still folded.
-        assert!(c.len() <= MAX_COUNTERS);
+        // The link and peer rows are full; the node's row for the token is
+        // made beside them, so both counts are kept under the node and
+        // neither is lost.
+        assert_eq!(c.len(), MAX_COUNTERS + 1);
+        assert_eq!(c.get("mesh_request_rate_link", &Scope::Node), 2);
         let snap = c.snapshot();
         let folded = snap
             .iter()
             .find(|(t, _, _)| *t == TOKEN_SCOPE_FOLDED)
             .map(|(_, _, n)| *n);
         assert_eq!(folded, Some(2));
-        let lost = snap
+        assert!(
+            snap.iter().all(|(t, _, _)| *t != TOKEN_COUNTS_LOST),
+            "a full table folds into the node and loses nothing"
+        );
+        // A token only ever counted under a peer, first seen after the table
+        // filled (a session's start, on a seat that has met many peers): it
+        // gets its node row, and an amount is folded as ONE count.
+        c.add_by(
+            "mesh_request_bad_proof",
+            Scope::Peer(peer("urn:peer:late")),
+            4_096,
+        );
+        assert_eq!(c.get("mesh_request_bad_proof", &Scope::Node), 4_096);
+        let folded = c
+            .snapshot()
             .iter()
-            .find(|(t, _, _)| *t == TOKEN_COUNTS_LOST)
+            .find(|(t, _, _)| *t == TOKEN_SCOPE_FOLDED)
             .map(|(_, _, n)| *n);
-        assert_eq!(lost, Some(2));
+        assert_eq!(folded, Some(3), "folding counts calls, not amounts");
         // A row that already exists still counts.
         c.add("mesh_request_rate_link", Scope::Link(LinkHandle(0)));
         assert_eq!(
@@ -591,15 +625,43 @@ mod tests {
         );
         // Room under the node: a folded count lands on its existing row.
         let mut c = Counters::new();
-        for i in 0..(MAX_COUNTERS as u64 - 2) {
+        for i in 0..(MAX_COUNTERS as u64 - 1) {
             c.add("mesh_request_rate_link", Scope::Link(LinkHandle(i)));
         }
         c.add("mesh_request_bad_proof", Scope::Node);
         c.add("mesh_request_bad_proof", Scope::Link(LinkHandle(500_000)));
-        assert_eq!(c.len(), MAX_COUNTERS);
+        assert_eq!(c.len(), MAX_COUNTERS + 1);
         c.add("mesh_request_bad_proof", Scope::Link(LinkHandle(500_001)));
         assert_eq!(c.get("mesh_request_bad_proof", &Scope::Node), 2);
-        assert!(c.len() <= MAX_COUNTERS);
+        assert_eq!(c.len(), MAX_COUNTERS + 1);
+    }
+
+    /// Catches a table whose node rows are unbounded: past the node's own
+    /// bound a new token's count is lost, counted once, and the table stops
+    /// growing.
+    #[test]
+    fn the_node_rows_are_bounded_too_and_a_count_past_them_is_counted_lost() {
+        let mut c = Counters::new();
+        for i in 0..MAX_NODE_COUNTERS {
+            let token: &'static str = Box::leak(format!("test_token_{i}").into_boxed_str());
+            c.add(token, Scope::Node);
+        }
+        assert_eq!(c.len(), MAX_NODE_COUNTERS);
+        c.add_by("test_token_past_the_bound", Scope::Node, 7);
+        c.add("test_token_past_the_bound", Scope::Link(LinkHandle(1)));
+        assert_eq!(c.get("test_token_past_the_bound", &Scope::Node), 0);
+        // The link's own row still fits: the bound reached is the node's.
+        assert_eq!(
+            c.get("test_token_past_the_bound", &Scope::Link(LinkHandle(1))),
+            1
+        );
+        assert_eq!(c.len(), MAX_NODE_COUNTERS + 1);
+        let lost = c
+            .snapshot()
+            .iter()
+            .find(|(t, _, _)| *t == TOKEN_COUNTS_LOST)
+            .map(|(_, _, n)| *n);
+        assert_eq!(lost, Some(1), "loss counts calls, not amounts");
     }
 
     /// Catches an unknown-link scope that is kept as a counter scope.

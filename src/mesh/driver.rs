@@ -354,7 +354,7 @@ impl RowBook {
 
 /// Count: a session was kicked by the node (`resume`): one round, at once.
 pub const TOKEN_KICKED: &str = "mesh_node_repl_kicked";
-/// Count: a feed read was smaller than the session asked (the load ladder).
+/// Count: a feed read waited for the load ladder's pause between pages.
 pub const TOKEN_PAGE_PAUSED: &str = "mesh_load_page_paused";
 
 /// Count: a statement served to a peer that carried the row's disclosure set.

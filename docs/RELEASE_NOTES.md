@@ -16,6 +16,8 @@ audience context are shared by every caller until the store changes. It adds one
   `mesh_load_page_lowered` is gone; `mesh_load_page_paused` replaces it.
 - Renamed: `ShedPlan::page_cap` is `page_pause_ms`, `ShedPlan::of` takes the tier alone,
   `DriverPulse::page_cap` is `page_pause_ms`.
+- A seat's counter totals are right however many peers it has met; before this release they
+  silently stopped counting new peers' sessions at about 300 peers.
 - On a seat that holds more than 1,024 rows a stranger may not have, set
   `driver.replicate.max_withheld` above that count and `reask_max_interval_ms` to minutes
   (CIRISEdge#1093): a re-ask of an overflowed set still re-walks the whole feed.
@@ -50,6 +52,16 @@ audience context are shared by every caller until the store changes. It adds one
   `ShedPlan::page_cap` is now `page_pause_ms`, `ShedPlan::of` takes the tier alone,
   `DriverPulse::page_cap` is `page_pause_ms`, and the token `mesh_load_page_lowered` is
   `mesh_load_page_paused`.
+- **A node that has met many peers loses no counts for the next one.** The counter table holds
+  4,096 rows and a peer's rows are kept for the node's life. Once it filled (about 300 peers on a
+  seat), a count for a new peer was folded into the node's row for that token, and a token only
+  ever counted under a peer (`mesh_node_repl_started`, `mesh_advertise_ids_first_sync`,
+  `mesh_row_served`) had no node row, so the count was thrown away: a seat's totals read as if
+  the new peer had no session at all. The bound is now on link and peer rows; the node's row for
+  a token has its own room (`gauge::MAX_NODE_COUNTERS`), so a full table folds a new peer's
+  counts into the node's total and loses none. `mesh_telemetry_scope_folded` and
+  `mesh_telemetry_counts_lost` now count once per count, not by its amount (a byte count used to
+  add its bytes to them).
 - **A feed page's audience read does not read each statement back** (#1093). The adapter read
   and decoded every statement of a page again to learn a row id the feed read had just given.
   New `StorePort::may_receive_rows(peer, &[(statement, row)])`; the session uses it.
