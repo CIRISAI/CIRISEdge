@@ -448,9 +448,16 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_node_consumer_full` | `src/mesh/node.rs` |
 | `mesh_node_dial_abandoned` | `src/mesh/pressure.rs` |
 | `mesh_node_dial_failed` | `src/mesh/node.rs` |
+| `mesh_node_dial_heard_announce` | `src/mesh/node.rs` |
 | `mesh_node_dial_held_no_anchor` | `src/mesh/dialer.rs` |
 | `mesh_node_dial_held_released` | `src/mesh/dialer.rs` |
+| `mesh_node_dial_keys_memo` | `src/mesh/node/route_keys_memo.rs` |
+| `mesh_node_dial_keys_read` | `src/mesh/node/route_keys_memo.rs` |
+| `mesh_node_dial_preferred` | `src/mesh/node.rs` |
+| `mesh_node_dial_redial` | `src/mesh/node.rs` |
 | `mesh_node_dial_started` | `src/mesh/node.rs` |
+| `mesh_node_dial_unknown` | `src/mesh/node.rs` |
+| `mesh_node_dial_wanted` | `src/mesh/node.rs` |
 | `mesh_node_events_taken` | `src/mesh/node.rs` |
 | `mesh_node_idle_timeout_too_short` | `src/mesh/node.rs` |
 | `mesh_node_link_closed_suspended` | `src/mesh/pressure.rs` |
@@ -876,4 +883,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-867 tokens.
+874 tokens.

@@ -185,6 +185,17 @@ pub const TOKEN_ANNOUNCE_ABANDONED: &str = "mesh_node_announce_abandoned";
 pub const TOKEN_DIAL_STARTED: &str = "mesh_node_dial_started";
 /// Count: a dial failed.
 pub const TOKEN_DIAL_FAILED: &str = "mesh_node_dial_failed";
+/// Count: a dial started to a preferred destination (the host's own list).
+pub const TOKEN_DIAL_PREFERRED: &str = "mesh_node_dial_preferred";
+/// Count: a dial started to a destination the host wants (`want_peer`).
+pub const TOKEN_DIAL_WANTED: &str = "mesh_node_dial_wanted";
+/// Count: a dial started to a destination that was only heard announcing.
+pub const TOKEN_DIAL_HEARD_ANNOUNCE: &str = "mesh_node_dial_heard_announce";
+/// Count: a dial started to a destination the dial policy no longer knows.
+pub const TOKEN_DIAL_UNKNOWN: &str = "mesh_node_dial_unknown";
+/// Count: a dial started to a destination whose last dial failed (counted
+/// beside its class).
+pub const TOKEN_DIAL_REDIAL: &str = "mesh_node_dial_redial";
 /// The name a request is refused with when no handler holds its kind.
 pub const NO_HANDLER: &str = "no_handler";
 
@@ -823,6 +834,8 @@ struct Shared {
     pairing_tx: mpsc::Sender<PairingEvent>,
     pairing_rx: Mutex<Option<mpsc::Receiver<PairingEvent>>>,
     recent_dials: Mutex<HashMap<[u8; 16], tokio::time::Instant>>,
+    /// The keys dials took from the store, kept until the store changes.
+    route_keys_memo: Mutex<route_keys_memo::RouteKeysMemo>,
     crossing_settle: Duration,
     /// The links an identity replication session runs on now, each with
     /// how many (a fold can start the survivor's before the folded link's
@@ -908,8 +921,12 @@ impl Shared {
 
 mod fold;
 mod lifecycle;
+mod route_keys_memo;
 use super::pressure::{sleep_unless_quiet, tick_unless_quiet};
 use lifecycle::{ladder_tick, LifeState};
+pub use route_keys_memo::{
+    TOKEN_KEYS_MEMO as TOKEN_DIAL_KEYS_MEMO, TOKEN_KEYS_READ as TOKEN_DIAL_KEYS_READ,
+};
 
 /// The runtime. Start one with [`Mesh::start`].
 #[derive(Debug, Clone, Copy)]
@@ -1268,6 +1285,7 @@ impl Mesh {
             pairing_tx,
             pairing_rx: Mutex::new(Some(pairing_rx)),
             recent_dials: Mutex::new(HashMap::new()),
+            route_keys_memo: Mutex::new(route_keys_memo::RouteKeysMemo::default()),
             crossing_settle: Duration::from_millis(session.crossing_settle_ms),
             repl_links: Mutex::new(HashMap::new()),
             links_out,
@@ -1789,6 +1807,21 @@ async fn dial_loop(
                     let (reason, redial, fails) = dialer.dial_reason(&destination);
                     tracing::debug!(reason, redial, fails, "mesh node: dial started");
                     sh.rec.count(TOKEN_DIAL_STARTED, Scope::Node);
+                    // Which class of destination the node is dialling: a seat
+                    // that dials with no peer connected must be able to say
+                    // whom.
+                    sh.rec.count(
+                        match reason {
+                            "preferred" => TOKEN_DIAL_PREFERRED,
+                            "wanted" => TOKEN_DIAL_WANTED,
+                            "heard_announce" => TOKEN_DIAL_HEARD_ANNOUNCE,
+                            _ => TOKEN_DIAL_UNKNOWN,
+                        },
+                        Scope::Node,
+                    );
+                    if redial {
+                        sh.rec.count(TOKEN_DIAL_REDIAL, Scope::Node);
+                    }
                     sh.recent_dials
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1871,18 +1904,53 @@ async fn dial_loop(
 /// The Reticulum keys of the route row the store holds for `destination`. A
 /// route read decides at the wall instant. Anything but exactly one node with
 /// a usable route is `None`: no keys are made up.
+///
+/// The store is read once per destination per store change
+/// ([`route_keys_memo`]): `node_at` reads every node's route, and a seat that
+/// redials a destination that is gone must not pay that on every try.
 async fn route_keys(sh: &Shared, destination: [u8; 16]) -> Option<PeerKeys> {
-    let at_ms = sh.clock.wall_ms();
-    match sh.store.node_at(&destination, at_ms).await {
-        Ok(NodeAtAnswer::One(node)) => match sh.store.node_route(&node, at_ms).await {
-            Ok(RouteAnswer::Usable { route, .. }) => Some(PeerKeys {
-                reticulum_x25519: route.reticulum_x25519_pubkey,
-                reticulum_ed25519: route.reticulum_ed25519_pubkey,
-            }),
-            _ => None,
-        },
-        _ => None,
+    let read_gen = sh.changed.count();
+    let kept = sh
+        .route_keys_memo
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(read_gen, &destination, sh.clock.now_ms());
+    if let route_keys_memo::Kept::Answer(keys) = kept {
+        sh.rec.count(TOKEN_DIAL_KEYS_MEMO, Scope::Node);
+        return keys;
     }
+    sh.rec.count(TOKEN_DIAL_KEYS_READ, Scope::Node);
+    let at_ms = sh.clock.wall_ms();
+    let (keys, answered) = match sh.store.node_at(&destination, at_ms).await {
+        Ok(NodeAtAnswer::One(node)) => match sh.store.node_route(&node, at_ms).await {
+            Ok(RouteAnswer::Usable { route, .. }) => (
+                Some(PeerKeys {
+                    reticulum_x25519: route.reticulum_x25519_pubkey,
+                    reticulum_ed25519: route.reticulum_ed25519_pubkey,
+                }),
+                true,
+            ),
+            Ok(RouteAnswer::Waiting(_)) | Err(_) => (None, false),
+            Ok(_) => (None, true),
+        },
+        Ok(NodeAtAnswer::Waiting(_)) | Err(_) => (None, false),
+        Ok(_) => (None, true),
+    };
+    // Only what the store SAID is kept: a wait or a failed read is asked
+    // again at the next dial.
+    if answered {
+        sh.route_keys_memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put(
+                read_gen,
+                sh.changed.count(),
+                destination,
+                keys,
+                sh.clock.now_ms(),
+            );
+    }
+    keys
 }
 
 /// Dial a destination with the Reticulum keys of its route row when the store

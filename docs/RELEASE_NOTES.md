@@ -52,6 +52,17 @@ audience context are shared by every caller until the store changes. It adds one
   `ShedPlan::page_cap` is now `page_pause_ms`, `ShedPlan::of` takes the tier alone,
   `DriverPulse::page_cap` is `page_pause_ms`, and the token `mesh_load_page_lowered` is
   `mesh_load_page_paused`.
+- **A dial reads its keys from the store once per store change, not on every try.** Each dial
+  asked the store which node stands at the destination (`node_at`), and that read looks at
+  every node's route: on a seat holding 1,300 nodes one dial cost seconds of CPU, and an idle
+  seat redialling destinations that were gone ran at half a core. The answer for a destination
+  is now kept until the store changes (and at most ten minutes, since a route's term can end
+  with no row written); a wait or a failed read is never kept. `mesh_node_dial_keys_read`
+  counts the store reads and `mesh_node_dial_keys_memo` the dials that needed none.
+- **A dial is counted by the class of its destination**: `mesh_node_dial_preferred`,
+  `mesh_node_dial_wanted`, `mesh_node_dial_heard_announce`, and `mesh_node_dial_redial` beside
+  them when the destination's last dial failed. A node that dials with no peer connected can
+  now say whom.
 - **A node that has met many peers loses no counts for the next one.** The counter table holds
   4,096 rows and a peer's rows are kept for the node's life. Once it filled (about 300 peers on a
   seat), a count for a new peer was folded into the node's row for that token, and a token only

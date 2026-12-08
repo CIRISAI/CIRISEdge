@@ -2949,6 +2949,19 @@ async fn node_a_held_stranger_is_dialled_again_only_by_an_announce_after_its_del
         count(&ma, "mesh_node_dial_started") >= 2 && count(&mb, "mesh_node_dial_started") >= 2
     })
     .await;
+    // Both dials are of a destination only heard announcing, and the second
+    // read nothing: the store did not change between them, so the answer the
+    // first dial read (no route) was kept.
+    eventually("the second dial took the kept answer", || async {
+        count(&ma, "mesh_node_dial_keys_memo") >= 1 && count(&mb, "mesh_node_dial_keys_memo") >= 1
+    })
+    .await;
+    for m in [&ma, &mb] {
+        assert!(count(m, "mesh_node_dial_heard_announce") >= 2);
+        assert_eq!(count(m, "mesh_node_dial_keys_read"), 1);
+        assert_eq!(count(m, "mesh_node_dial_preferred"), 0);
+        assert_eq!(count(m, "mesh_node_dial_wanted"), 0);
+    }
     // That dial times out as well and is held again, for twice as long.
     eventually("held twice", || held(2)).await;
     ma.shutdown(Duration::from_secs(2)).await;
