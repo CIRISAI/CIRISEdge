@@ -181,6 +181,16 @@ pub struct RnsDirectConfig {
     /// Ask the host about each request (`true`: [`LinkEvent::DirectRequested`])
     /// or refuse every request (`false`).
     pub accept: bool,
+    /// Punch port mapping (leviculum gap 1): ask the home router to forward a
+    /// port to each punch's session socket (PCP, then NAT-PMP, then
+    /// UPnP-IGD), hand the mapped address to the peer the punch is for, and
+    /// let the reachable end be dialled (connection reversal). **OFF by
+    /// default**: it opens a port on the user's router, so the host turns it
+    /// on only after the user said yes (docs/PUNCH_PORT_MAPPING.md). The
+    /// mapping lives while the punch, then the punched path, uses it; it is
+    /// deleted when either ends and on shutdown. Off, a peer that maps is
+    /// still dialled; this node asks its router for nothing.
+    pub punch_port_mapping: bool,
 }
 
 impl Default for RnsDirectConfig {
@@ -191,6 +201,7 @@ impl Default for RnsDirectConfig {
             serve_facilitator: None,
             serve_second_port: false,
             accept: true,
+            punch_port_mapping: false,
         }
     }
 }
@@ -843,6 +854,85 @@ pub struct LayerCounters {
     pub hint_detached: u64,
 }
 
+/// Punch port mapping (leviculum gap 1), as [`RnsLink::punch_port_mapping`]
+/// reports it. `enabled` and `held` are gauges; the rest count since the
+/// layer was built. Counts and classes only: no address, no port.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PunchPortMapGauges {
+    /// The switch is on for the running node.
+    pub enabled: bool,
+    /// Router mappings held right now (one per live punch or punched path
+    /// on a mapped socket).
+    pub held: u64,
+    /// Session sockets this node asked its router to map.
+    pub attempts: u64,
+    /// Mappings granted, by method.
+    pub mapped_pcp: u64,
+    /// Mappings granted over NAT-PMP.
+    pub mapped_nat_pmp: u64,
+    /// Mappings granted over UPnP-IGD.
+    pub mapped_upnp: u64,
+    /// No gateway answered any method.
+    pub no_gateway: u64,
+    /// A gateway answered and refused.
+    pub refused: u64,
+    /// The router sits behind another NAT (carrier-grade or double): its
+    /// mapping opens nothing and was deleted.
+    pub cgnat: u64,
+    /// The router answered after the punch had to go without it.
+    pub late: u64,
+    /// Leases renewed.
+    pub renewed: u64,
+    /// Held mappings lost (renewal failed past the lease, network changed).
+    pub lost: u64,
+    /// Mappings deleted from the router.
+    pub removed: u64,
+    /// Deletes that failed (the lease lapses on its own).
+    pub remove_failed: u64,
+    /// A crash's leftover router entries deleted when the gateway was found.
+    pub reclaimed_stale: u64,
+    /// Proposals and answers that carried this node's reachable address.
+    pub advertised: u64,
+    /// Punches toward a peer that sent its reachable address.
+    pub peer_reachable: u64,
+    /// Punches that dialled a reachable peer.
+    pub reversal_dial: u64,
+    /// Punches that listened first (this node was the reachable one).
+    pub reversal_listen: u64,
+    /// Punches whose path settled on the peer's reachable address.
+    pub path_on_reachable: u64,
+    /// Listening punches that heard the peer's dial inside the hold.
+    pub reversal_heard_in_hold: u64,
+}
+
+impl From<leviculum_std::port_mapping::PunchPortMapStats> for PunchPortMapGauges {
+    fn from(s: leviculum_std::port_mapping::PunchPortMapStats) -> Self {
+        Self {
+            enabled: s.enabled,
+            held: s.held,
+            attempts: s.attempts,
+            mapped_pcp: s.mapped_pcp,
+            mapped_nat_pmp: s.mapped_nat_pmp,
+            mapped_upnp: s.mapped_upnp,
+            no_gateway: s.no_gateway,
+            refused: s.refused,
+            cgnat: s.cgnat,
+            late: s.late,
+            renewed: s.renewed,
+            lost: s.lost,
+            removed: s.removed,
+            remove_failed: s.remove_failed,
+            reclaimed_stale: s.reclaimed_stale,
+            advertised: s.advertised,
+            peer_reachable: s.peer_reachable,
+            reversal_dial: s.reversal_dial,
+            reversal_listen: s.reversal_listen,
+            path_on_reachable: s.path_on_reachable,
+            reversal_heard_in_hold: s.reversal_heard_in_hold,
+        }
+    }
+}
+
 /// How long a record whose link the node has dropped is kept before the layer
 /// lets go and reports it closed.
 pub const VANISH_GRACE: Duration = Duration::from_secs(2);
@@ -1124,6 +1214,15 @@ impl RnsLink {
         }
     }
 
+    /// Punch port mapping's gauges and counters (leviculum gap 1): counts
+    /// and classes only, never an address. All zero, with `enabled` false,
+    /// while the switch is off, except the peer-side counts (a peer that
+    /// mapped was dialled).
+    #[must_use]
+    pub fn punch_port_mapping(&self) -> PunchPortMapGauges {
+        PunchPortMapGauges::from(self.inner.node.punch_port_mapping_stats())
+    }
+
     /// What the datagram path has dropped so far.
     #[must_use]
     pub fn datagram_counters(&self) -> DatagramCounters {
@@ -1203,6 +1302,7 @@ fn direct_settings(d: &RnsDirectConfig) -> leviculum_std::direct_link::DirectLin
     st.facilitator2.clone_from(&d.facilitator2);
     st.protocol2 = ProbeProtocol::Rnsp;
     st.facilitator_second_port = d.serve_second_port;
+    st.punch_port_mapping = d.punch_port_mapping;
     st
 }
 
@@ -1224,6 +1324,8 @@ fn punch_stats(p: leviculum_core::direct_link::PunchCounts) -> super::link::Punc
         knocks: p.knocks,
         sprayed_ports: p.sprayed_ports,
         birthday_sockets: p.birthday_sockets,
+        path_on_reachable: p.path_on_reachable,
+        reversal_heard_in_hold: p.reversal_heard_in_hold,
     }
 }
 

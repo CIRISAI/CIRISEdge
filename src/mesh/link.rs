@@ -117,6 +117,12 @@ pub struct PunchStats {
     pub sprayed_ports: u32,
     /// Birthday sockets opened toward the peer.
     pub birthday_sockets: u32,
+    /// The path settled on the peer's reachable address (its router mapped
+    /// the punch socket, or it sits on no NAT): punch port mapping paid off.
+    pub path_on_reachable: bool,
+    /// This end was reachable, listened first, and heard the peer's dial
+    /// inside its hold: connection reversal worked.
+    pub reversal_heard_in_hold: bool,
 }
 
 /// How a node answers a [`LinkEvent::DirectRequested`].

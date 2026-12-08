@@ -2,6 +2,24 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased (feat/gap1-punch-portmap)
+
+Leviculum pinned to the `feat/gap1-punch-portmap` branch by git rev. That leviculum change is a
+wire addition: REQUEST and READY gain `"m"` and `"w"`, which older peers skip.
+
+### Added
+- **Punch port mapping (NAT gap 1), off by default.** `RnsDirectConfig::punch_port_mapping`
+  (`false`). When it is on, leviculum asks the router (PCP, then NAT-PMP, then UPnP-IGD) to map
+  each punch's session socket, hands the mapped address to that punch's peer only, and the
+  reachable end listens first while the other dials it (connection reversal). The mapping is
+  deleted when the punch or the punched path ends, and on shutdown. It opens a port on the
+  user's router, so the host turns it on only after asking: see docs/PUNCH_PORT_MAPPING.md.
+- `RnsLink::punch_port_mapping() -> PunchPortMapGauges`: the mapping's gauges and counts. It
+  holds no address.
+- `PunchStats::{path_on_reachable, reversal_heard_in_hold}` on `DirectUp` / `DirectFailed`,
+  with the wire counters `direct_wire_up_on_reachable` and
+  `direct_wire_reversal_heard_in_hold`.
+
 ## 47.2.2
 
 Pinned to persist v62.5.2. A privacy fix to direct links; no wire change.

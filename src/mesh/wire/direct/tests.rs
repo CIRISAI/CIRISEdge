@@ -597,7 +597,44 @@ const PUNCH: PunchStats = PunchStats {
     knocks: 14,
     sprayed_ports: 6,
     birthday_sockets: 2,
+    path_on_reachable: false,
+    reversal_heard_in_hold: false,
 };
+
+/// Gap 1: an up whose path settled on the peer's mapped address, after this
+/// end listened and heard the dial in its hold, is counted by name; a plain
+/// up counts neither.
+#[tokio::test(start_paused = true)]
+async fn an_up_on_a_reachable_address_counts_port_mapping_and_reversal() {
+    let r = rig(DirectConfig::default(), FWD);
+    r.proposing(1).await;
+    r.wire.link_event(LinkEvent::DirectUp {
+        link: link(1),
+        proposed: true,
+        part_size: 1_321,
+        punch: PunchStats {
+            path_on_reachable: true,
+            reversal_heard_in_hold: true,
+            ..PUNCH
+        },
+    });
+    pass(10).await;
+    assert_eq!(r.count(UP_ON_REACHABLE), 1);
+    assert_eq!(r.count(REVERSAL_HEARD_IN_HOLD), 1);
+    let r = rig(DirectConfig::default(), FWD);
+    r.proposing(1).await;
+    r.wire.link_event(LinkEvent::DirectUp {
+        link: link(1),
+        proposed: true,
+        part_size: 1_321,
+        punch: PUNCH,
+    });
+    pass(10).await;
+    assert_eq!(
+        (r.count(UP_ON_REACHABLE), r.count(REVERSAL_HEARD_IN_HOLD)),
+        (0, 0)
+    );
+}
 
 /// An upgrade this node proposed reports `DirectProposed` at the proposal and
 /// `DirectUp` at the move, naming the side that proposed, the time from the

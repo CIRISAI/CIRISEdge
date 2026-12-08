@@ -1033,6 +1033,10 @@ fn the_direct_channel_part_size_is_1321() {
     assert_eq!(UPGRADE_GUARD_BOUND, Duration::from_secs(54));
     let d = RnsDirectConfig::default();
     assert!(d.accept && d.facilitator.is_none() && d.serve_facilitator.is_none());
+    assert!(
+        !d.punch_port_mapping,
+        "punch port mapping is off unless the host turns it on"
+    );
 }
 
 /// D6, test 16: a node built with direct settings (a facilitator, accepting)
@@ -1049,12 +1053,41 @@ async fn a_node_built_with_direct_settings_has_leviculums_re_proposal_off() {
         serve_facilitator: None,
         serve_second_port: false,
         accept: true,
+        punch_port_mapping: false,
     });
     let n = RnsLink::new(c).await.expect("a node with direct settings");
     assert!(!n.direct_retry_enabled());
     let d2 = tempfile::tempdir().unwrap();
     let plain = RnsLink::new(config(d2.path(), None, None)).await.unwrap();
     assert!(!plain.direct_retry_enabled(), "off without settings too");
+}
+
+/// Gap 1: the host's punch-port-mapping switch reaches the node, and is off
+/// unless the host turns it on. Building asks the router for nothing: a
+/// mapping is asked for only when a punch's socket probes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_punch_port_mapping_switch_reaches_the_node_and_is_off_by_default() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path(), None, None);
+    c.direct = Some(RnsDirectConfig {
+        facilitator: Some("127.0.0.1:9".to_owned()),
+        punch_port_mapping: true,
+        ..RnsDirectConfig::default()
+    });
+    let on = RnsLink::new(c)
+        .await
+        .expect("a node with punch port mapping on");
+    let g = on.punch_port_mapping();
+    assert!(g.enabled);
+    assert_eq!((g.attempts, g.held), (0, 0), "building maps nothing");
+    let d2 = tempfile::tempdir().unwrap();
+    let mut c2 = config(d2.path(), None, None);
+    c2.direct = Some(RnsDirectConfig {
+        facilitator: Some("127.0.0.1:9".to_owned()),
+        ..RnsDirectConfig::default()
+    });
+    let off = RnsLink::new(c2).await.unwrap();
+    assert_eq!(off.punch_port_mapping(), PunchPortMapGauges::default());
 }
 
 /// A proposal on a link with no facilitator is unsupported by name, an unknown

@@ -174,6 +174,12 @@ pub const NOTICE_LOST: &str = "direct_wire_notice_lost";
 pub const INBOX_FULL: &str = "direct_wire_inbox_full";
 /// A request could not reach the core and was refused directly.
 pub const REQUEST_REFUSED_DIRECT: &str = "direct_wire_request_refused_direct";
+/// A punched path settled on the peer's reachable address (its router mapped
+/// the punch socket, or it sits on no NAT): punch port mapping paid off.
+pub const UP_ON_REACHABLE: &str = "direct_wire_up_on_reachable";
+/// This end was reachable, listened first and heard the peer's dial inside
+/// its hold: connection reversal worked.
+pub const REVERSAL_HEARD_IN_HOLD: &str = "direct_wire_reversal_heard_in_hold";
 
 /// The wire's settings.
 #[derive(Debug, Clone)]
@@ -662,6 +668,12 @@ impl DirectWireTask {
     }
 
     fn report_up(&mut self, link: LinkHandle, proposed: bool, punch: PunchStats, now_ms: u64) {
+        if punch.path_on_reachable {
+            (self.count)(UP_ON_REACHABLE);
+        }
+        if punch.reversal_heard_in_hold {
+            (self.count)(REVERSAL_HEARD_IN_HOLD);
+        }
         if let Some(t) = self.tracks.get_mut(&link) {
             let took_ms = t
                 .started
