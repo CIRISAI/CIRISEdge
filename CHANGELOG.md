@@ -2,7 +2,10 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
-## 47.1.4 (unreleased)
+## 47.2.0
+
+Pinned to persist v62.5.0. Direct links work on the real store, and a seat stops paying for
+work nobody asked for. No wire change.
 
 ### Fixed
 - **Two failed media dials no longer cost a pair ten minutes of a call.** A peer whose media
@@ -15,7 +18,7 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   a node asks its store whether its address may be shown to the peer. The persist adapter could
   not answer, a wait is never a yes, and so no pair behind NAT ever went direct: every byte
   relayed through the seat. The direct-link core now asks the new
-  `StorePort::may_show_route(me, peer)`, which the adapter answers from persist 62.4.0's
+  `StorePort::may_show_route(me, peer)`, which the adapter answers from persist 62.5.0's
   `ask::reads::may_show_route` (CC 5.4.6): the peer may be shown the address when it may receive
   one of this node's own standing route rows. An announced node is shown to anyone, a route in a
   room to its co-members, a route addressed to a contact to that contact, a route at `self` to

@@ -1,5 +1,70 @@
 # CIRISEdge Release Notes
 
+# v47.2.0: direct links work on the real store, and a seat stops paying for work nobody asked for; persist v62.5.0
+
+47.2.0 is pinned to persist **v62.5.0** by tag (CIRISVerify `v23.15.0` and CIRISKernel 0.6.22
+unchanged). Nothing on the wire changed: a 47.2.0 node and 47.1.x nodes are peers. Persist
+62.5.0 adds the read direct links need (`ask::reads::may_show_route`) and removes the store work
+a seat repeated for every feed page: the bundle lineage is read once, and one scan and one
+audience context are shared by every caller until the store changes. It adds one migration
+(V307, a store generation).
+
+**For hosts.**
+- Set a facilitator (`RnsConfig.direct`, `WireConfig.direct`) or no pair behind NAT goes direct.
+  Nothing else is needed: the runtime names the node to the direct-link core.
+- The load lever on a feed walk is now a wait, not a smaller page. The token
+  `mesh_load_page_lowered` is gone; `mesh_load_page_paused` replaces it.
+- Renamed: `ShedPlan::page_cap` is `page_pause_ms`, `ShedPlan::of` takes the tier alone,
+  `DriverPulse::page_cap` is `page_pause_ms`.
+- On a seat that holds more than 1,024 rows a stranger may not have, set
+  `driver.replicate.max_withheld` above that count and `reask_max_interval_ms` to minutes
+  (CIRISEdge#1093): a re-ask of an overflowed set still re-walks the whole feed.
+
+
+## Fixed
+- **Two failed media dials no longer cost a pair ten minutes of a call.** A peer whose media
+  link dial failed twice in a row was taken to have no media plane and not asked again for ten
+  minutes; the call fell back to the identity link, which the far end refuses unless it fell
+  back too (`call_frame_unknown_link`). On a busy host two members of a three-person call
+  barred each other this way and never heard each other. The first bar is now 10 s, doubling
+  each time in a row up to 10 min, and a media link that stays up starts it over.
+- **Direct links work on the real store** (#1092). Before it proposes or accepts a direct link,
+  a node asks its store whether its address may be shown to the peer. The persist adapter could
+  not answer, a wait is never a yes, and so no pair behind NAT ever went direct: every byte
+  relayed through the seat. The direct-link core now asks the new
+  `StorePort::may_show_route(me, peer)`, which the adapter answers from persist 62.5.0's
+  `ask::reads::may_show_route` (CC 5.4.6): the peer may be shown the address when it may receive
+  one of this node's own standing route rows. An announced node is shown to anyone, a route in a
+  room to its co-members, a route addressed to a contact to that contact, a route at `self` to
+  the person's own nodes. It is one-sided: a node shows its address to those its own rows reach.
+  - `DirectWireTask::with_me(me)` names the node; the runtime sets it.
+  - The call plane's question (`may_show_address`: is a media link's peer a member) is a
+    different one and stays unanswered by persist, so the running call's roster decides as
+    before. An announced node's address is anyone's; a media link is not.
+  - Needs the host to set a facilitator (`RnsConfig.direct`, `WireConfig.direct`).
+- **The load lever on a feed walk waits between pages; it no longer shrinks the page** (#1093).
+  A page has a fixed cost (a feed read, an audience context), so a quarter page made the same
+  walk cost several times more exactly when the node was loaded, which kept it loaded. At a shed
+  tier a session now reads its next page no sooner than 250 ms (tier 1) or 1 s (tier 2) after
+  its last, and reads it whole. The identity class's pages never wait.
+  `ShedPlan::page_cap` is now `page_pause_ms`, `ShedPlan::of` takes the tier alone,
+  `DriverPulse::page_cap` is `page_pause_ms`, and the token `mesh_load_page_lowered` is
+  `mesh_load_page_paused`.
+- **A feed page's audience read does not read each statement back** (#1093). The adapter read
+  and decoded every statement of a page again to learn a row id the feed read had just given.
+  New `StorePort::may_receive_rows(peer, &[(statement, row)])`; the session uses it.
+- **A recipient claim honoured unchecked is checked again** (#1089). A claim to an id the store
+  held nothing about was honoured for the life of the link, even after the key's record or the
+  room's rows landed. It is now put to the store again once the store has changed (and no
+  sooner than 60 s, `CLAIM_UNVERIFIED_RECHECK_MS`), stays honoured while it is asked, and is
+  then proven or refused like any other.
+- **A claim the store refused is not read again until the store changes.** A refused claim was
+  re-read every 30 s for the life of the link, a standing cost on a seat for every link. A
+  refusal cannot change on a store that has not; the 30 s is now a floor, not a period.
+- **A caller whose store cannot say a peer's standing yet asks again in 5 s.** With an unshaped
+  identity link to the peer, that wait also barred media for ten minutes. A wait is never a
+  refusal: the standing is read again after 5 s, and the call rides the identity link meanwhile.
+
 # v47.1.3: relayed strangers are not dialled, late rows are taken, recipient claims are checked; persist v62.3.2
 
 47.1.3 is pinned to persist **v62.3.2** by tag (CIRISVerify `v23.15.0` and CIRISKernel 0.6.22
