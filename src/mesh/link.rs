@@ -144,6 +144,15 @@ pub const REJECT_NOT_YET: u8 = 0x13;
 /// transfer it will not interrupt (the reason before [`REJECT_NOT_YET`]).
 pub const REJECT_HOLDING: u8 = 0x12;
 
+/// The reject reason byte leviculum sends for "not now": an upgrade already
+/// running on the link, or the link's proposal cooldown
+/// ([`PEER_PROPOSAL_COOLDOWN_MS`]) not yet over. It is not a refusal.
+pub const REJECT_BUSY: u8 = 0x02;
+
+/// leviculum's `PROPOSAL_COOLDOWN_MS`: after a node proposes on a link it
+/// refuses the peer's proposals on that link as busy for this long.
+pub const PEER_PROPOSAL_COOLDOWN_MS: u64 = 60_000;
+
 /// Why an upgrade to a direct path ended without one (leviculum's failure,
 /// mapped 1:1). [`Self::token`] is the telemetry name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +182,7 @@ impl DirectFailure {
         match self {
             Self::Rejected(REJECT_NOT_YET) => "direct_failed_rejected_not_yet",
             Self::Rejected(REJECT_HOLDING) => "direct_failed_rejected_holding",
+            Self::Rejected(REJECT_BUSY) => "direct_failed_rejected_busy",
             Self::Rejected(_) => "direct_failed_rejected_other",
             Self::ProbeFailed => "direct_failed_probe_failed",
             Self::Timeout => "direct_failed_timeout",

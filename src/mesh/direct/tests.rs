@@ -1,6 +1,7 @@
 //! Tests of the direct-link policy. Run with `-- mesh::direct`.
 
 use super::*;
+use crate::mesh::link::REJECT_BUSY;
 use crate::store_port::WaitKind;
 
 const FWD: PathKind = PathKind::Forwarded { hops: 2 };
@@ -617,6 +618,88 @@ fn a_standing_change_to_no_retires_the_direct_link_sets_escalation_false_and_can
             },
             DirectAction::Propose { link: h(1) },
         ]
+    );
+}
+
+/// Catches a responder that proposes into the proposer's transport cooldown
+/// right after its person accepts the contact. The proposer's transport
+/// refuses every proposal on the link for 60 s after its own, as busy; the
+/// responder proposed after its 30 s glare wait, was refused, and backed off
+/// again, so the link went direct a minute or two after acceptance. It now
+/// waits out the cooldown (counted), then asks and proposes at once.
+#[test]
+fn a_responder_that_refused_the_peer_waits_out_the_peers_cooldown_then_proposes() {
+    let mut d = DirectLinks::new(cfg());
+    d.on(attr(1, 1, false, FWD, 0));
+    // The peer (the link's initiator) proposes at 1 s; this node's person has
+    // not accepted, so the store says No and the request is refused at 5 s.
+    d.on(DirectEvent::Requested {
+        link: h(1),
+        now_ms: 1_000,
+    });
+    d.on(answer(1, Standing::No, 1_010));
+    let a = d.on(tick(5_000));
+    assert_eq!(answers(&a), vec![(h(1), Verdict::Reject)]);
+    assert_eq!(count(&a, WAIT_PEER_COOLDOWN), 1, "the wait is counted");
+    let not_before = 1_000 + 60_000 + COOLDOWN_MARGIN_MS;
+    assert_eq!(wake(&a), Some(not_before));
+    // The person accepts at 7 s: nothing is proposed into the cooldown.
+    let a = d.on(DirectEvent::StandingChanged {
+        peer: Some(peer(1)),
+        now_ms: 7_000,
+    });
+    assert!(proposes(&a).is_empty() && asks(&a).is_empty());
+    let a = d.on(tick(not_before - 1));
+    assert!(asks(&a).is_empty(), "still inside the peer's cooldown");
+    // At its end the store is asked and the link is proposed on at once.
+    let a = d.on(tick(not_before));
+    assert_eq!(asks(&a), vec![peer(1)]);
+    let a = d.on(answer(1, Standing::Yes, not_before + 5));
+    assert_eq!(proposes(&a), vec![h(1)]);
+}
+
+/// Catches a responder that, accepting long after the peer's last proposal,
+/// still waits the 30 s glare wait: the peer is backing off, not proposing,
+/// so the wait only delays the link.
+#[test]
+fn a_responder_past_the_peers_cooldown_proposes_without_the_glare_wait() {
+    let mut d = DirectLinks::new(cfg());
+    d.on(attr(1, 1, false, FWD, 0));
+    d.on(DirectEvent::Requested {
+        link: h(1),
+        now_ms: 1_000,
+    });
+    d.on(answer(1, Standing::No, 1_010));
+    d.on(tick(5_000));
+    let at = 1_000 + 60_000 + COOLDOWN_MARGIN_MS;
+    d.on(tick(at));
+    let a = d.on(answer(1, Standing::No, at + 5));
+    assert!(proposes(&a).is_empty(), "still no standing");
+    // Accepted later: asked at once, proposed at once.
+    let a = d.on(DirectEvent::StandingChanged {
+        peer: Some(peer(1)),
+        now_ms: 200_000,
+    });
+    assert_eq!(asks(&a), vec![peer(1)]);
+    assert_eq!(count(&a, WAIT_PEER_COOLDOWN), 0);
+    let a = d.on(answer(1, Standing::Yes, 200_005));
+    assert_eq!(proposes(&a), vec![h(1)]);
+}
+
+/// Catches a proposer that reads the peer's busy ("not now": an upgrade in
+/// flight or the link's proposal cooldown) as a refusal and doubles its
+/// backoff toward 30 minutes.
+#[test]
+fn a_busy_rejection_is_retried_at_the_base_without_doubling() {
+    for (i, delay) in delays(DirectFailure::Rejected(REJECT_BUSY), 4, 3)
+        .into_iter()
+        .enumerate()
+    {
+        assert!(within(delay, 60_000), "busy {i}: {delay} is the base");
+    }
+    assert_eq!(
+        DirectFailure::Rejected(REJECT_BUSY).token(),
+        "direct_failed_rejected_busy"
     );
 }
 

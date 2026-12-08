@@ -61,6 +61,7 @@ use std::collections::{BTreeMap, HashMap};
 use super::link::LinkHandle;
 use crate::store_port::{MayShow, PeerRef, PortError};
 
+use super::link::REJECT_BUSY;
 pub use super::link::{DirectFailure, PathKind};
 
 /// The reject reason a node sends for a request it held while the store
@@ -81,6 +82,11 @@ pub const SEEN_UNKNOWN: &str = "direct_link_seen_unknown";
 /// A proposer's store could not say whether the link may go direct: nothing
 /// is proposed, and it is asked again at the recheck cadence.
 pub const STANDING_WAITING: &str = "direct_standing_waiting";
+/// A proposal waits out the peer's transport cooldown: the peer proposed on
+/// the link recently and would refuse this one as busy.
+pub const WAIT_PEER_COOLDOWN: &str = "direct_wait_peer_cooldown";
+/// Past the peer's cooldown, so the slack added to it.
+pub const COOLDOWN_MARGIN_MS: u64 = 2_000;
 /// A proposal skipped because the peer has no standing (D1).
 pub const SKIPPED_NO_STANDING: &str = "direct_skipped_no_standing";
 /// A retry dropped because the peer no longer has standing (D5).
@@ -162,6 +168,11 @@ pub struct DirectConfig {
     pub standing_poll_ms: u64,
     /// How often a direct link's standing is read again.
     pub standing_recheck_ms: u64,
+    /// How long the peer's transport refuses this node's proposals on a link
+    /// after the peer proposed on it (leviculum's `PROPOSAL_COOLDOWN_MS`). A
+    /// node that refused the peer's proposal waits this out, plus
+    /// [`COOLDOWN_MARGIN_MS`], before proposing itself.
+    pub peer_cooldown_ms: u64,
     /// Peers tracked.
     pub max_peers: usize,
     /// Links tracked.
@@ -188,6 +199,7 @@ impl Default for DirectConfig {
             standing_wait_ms: 4_000,
             standing_poll_ms: 250,
             standing_recheck_ms: 5_000,
+            peer_cooldown_ms: super::link::PEER_PROPOSAL_COOLDOWN_MS,
             max_peers: 4_096,
             max_links: 1_024,
             max_held_requests: 64,
@@ -479,6 +491,9 @@ struct Peer {
     last_failure: Option<DirectFailure>,
     /// When the one free release of a closed link was last used.
     released_at: Option<u64>,
+    /// When the peer last proposed to this node (its request arrived). The
+    /// peer's transport refuses this node's proposals for its cooldown after.
+    requested_at: Option<u64>,
     links: Vec<LinkHandle>,
     touch: u64,
 }
@@ -677,6 +692,7 @@ impl DirectLinks {
                 attempts: 0,
                 last_failure: None,
                 released_at: None,
+                requested_at: None,
                 links: Vec::new(),
                 touch,
             },
@@ -812,7 +828,38 @@ impl DirectLinks {
             return;
         }
         let initiator = self.links.get(&link).is_some_and(|l| l.initiator);
-        if initiator {
+        // The peer proposed to this node and was refused or held (it waits
+        // for this node's person): its transport refuses a proposal from here
+        // until its cooldown is over, as busy. Wait that out, then propose at
+        // once, with no glare wait: the peer is backing off, not proposing.
+        // Proposing into the cooldown cost a refusal and a 60 s retry, so a
+        // link went direct a minute or two after the contact was accepted.
+        let cooled = self
+            .peers
+            .get(peer)
+            .and_then(|p| p.requested_at)
+            .filter(|t| self.now.saturating_sub(*t) < self.cfg.retry_cap_ms)
+            .map(|t| {
+                t.saturating_add(self.cfg.peer_cooldown_ms)
+                    .saturating_add(COOLDOWN_MARGIN_MS)
+            });
+        if let Some(not_before) = cooled {
+            if not_before > self.now {
+                out.push(DirectAction::Count {
+                    token: WAIT_PEER_COOLDOWN,
+                });
+                self.set_phase(
+                    peer,
+                    Phase::Yielding {
+                        link,
+                        since: self.now,
+                        until: not_before,
+                    },
+                );
+                return;
+            }
+        }
+        if initiator || cooled.is_some() {
             self.set_phase(
                 peer,
                 Phase::Asking {
@@ -894,6 +941,12 @@ impl DirectLinks {
             });
             return;
         };
+        // The peer proposed now, so its transport refuses ours for its
+        // cooldown, whatever this node answers.
+        let now = self.now;
+        if let Some(p) = self.peers.get_mut(&peer) {
+            p.requested_at = Some(now);
+        }
         if !self.cfg.accepting {
             out.push(DirectAction::Count {
                 token: REQUEST_REFUSED_OFF,
@@ -1004,7 +1057,11 @@ impl DirectLinks {
         let base = self.cfg.retry_base_ms;
         match failure {
             DirectFailure::PunchFailed => (self.cfg.punch_failed_ms, true),
-            DirectFailure::Glare | DirectFailure::Rejected(REJECT_NOT_YET) => (base, false),
+            // Busy is "not now" (an upgrade in flight, or the peer's proposal
+            // cooldown): not a refusal, never doubled.
+            DirectFailure::Glare | DirectFailure::Rejected(REJECT_NOT_YET | REJECT_BUSY) => {
+                (base, false)
+            }
             _ => {
                 let factor = 1u64.checked_shl(attempts.min(16)).unwrap_or(u64::MAX);
                 (base.saturating_mul(factor).min(self.cfg.retry_cap_ms), true)
