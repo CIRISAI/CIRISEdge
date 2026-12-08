@@ -16,6 +16,12 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   transport node is not (`mesh_dial_announced_not_dialled`, once per destination) until the
   host wants it (`want_peer`: a contact, a room member, the person's own device, a code dial)
   or it is heard directly. A preferred or wanted destination is dialled however far it is.
+  **`MeshHandle::want_peer(&PeerRef)`** is how the host asks for such a link (`unwant_peer`
+  takes it back): it resolves the node's route and marks it wanted, `Ok(false)` when no usable
+  route is held yet. Before this release nothing but the blob pull marked a peer wanted; room
+  members, contacts and a person's other devices got links only because every announced
+  destination was dialled. **A host must now call `want_peer` for every node it needs a link
+  to behind a relay.**
   `All` is the earlier behaviour. New `LinkLayer::hops_to` (Reticulum: the path table's hop
   count; the in-memory layer: one hop).
 - **A recipient claim is checked against the store before any mail is routed on it**
@@ -28,7 +34,11 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   for a key of the person whose live owner binding binds it, and for a room key when it stands
   in that key's room. An unproven claim gets no mail (the seat holds it); a refused one is
   counted (`mesh_wire_mail_claim_refused`) and asked again after 30 s, in case the owner
-  binding lands later; a proven one (`mesh_wire_mail_claim_proven`) drains what is held.
+  binding lands later; a proven one (`mesh_wire_mail_claim_proven`) drains what is held. An id
+  the store holds NOTHING about (no key record, no room: a private room's voice at a seat
+  outside the room) cannot be checked and is nobody's the store can name: it is honoured
+  unchecked and counted (`mesh_wire_mail_claim_unverified`), so mail to a voice still crosses
+  a seat. A known identity key is always checked.
   Still open in #1089: an envelope goes to one of a person's devices, not all of them.
 
 ### Added

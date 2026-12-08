@@ -2709,9 +2709,11 @@ pub(crate) async fn mail_claim(
             Ok(NodeStanding::NotMember) => Claim::Refused,
             Ok(NodeStanding::Waiting(_)) | Err(_) => Claim::Unknown,
         },
-        // Not a room key the store knows: the identity answer stands.
+        // Not a room key the store knows: the identity answer stands. A key
+        // the store holds nothing about is nobody's it can name: unverifiable.
         Ok(None) => match by_identity {
             Ok(AnswersFor::No) => Claim::Refused,
+            Ok(AnswersFor::UnknownKey) => Claim::Unverifiable,
             _ => Claim::Unknown,
         },
         Err(_) => Claim::Unknown,
@@ -6583,6 +6585,64 @@ impl MeshHandle {
     /// As [`Self::send_sealed`].
     pub fn set_identity_recipients(&self, ids: Vec<[u8; RECIPIENT_LEN]>) -> Result<(), MeshError> {
         self.mail_input(MailInput::Identities(ids))
+    }
+
+    /// Ask for a link to `peer` (a node key), however far it is: the dial
+    /// policy dials its destination as a WANTED one, through a transport node
+    /// if need be. Under the default [`DialAnnounced::DirectOnly`] rule a
+    /// node heard only through a relay is never dialled on its announce, so
+    /// the host calls this for every node it needs a link to: a room
+    /// member's node, a contact's node, the person's other devices.
+    /// `Ok(false)` when the store holds no usable route for the node yet (ask
+    /// again when its rows land).
+    ///
+    /// # Errors
+    /// [`MeshError::Shutdown`] after shutdown.
+    pub async fn want_peer(&self, peer: &PeerRef) -> Result<bool, MeshError> {
+        if self.sh.is_shutdown() {
+            return Err(MeshError::Shutdown);
+        }
+        match self
+            .sh
+            .store
+            .node_route(peer, self.sh.clock.wall_ms())
+            .await
+        {
+            Ok(RouteAnswer::Usable { route, .. }) => {
+                self.sh.dial_event(DialEvent::WantPeer {
+                    destination: route.destination_hash,
+                });
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// No longer ask for a link to `peer` (a removed contact, a room left).
+    /// A link it has stays until it closes or is evicted for room; it is not
+    /// dialled again unless it is wanted again or the announced rule dials
+    /// it. `Ok(false)` when the store holds no usable route for the node.
+    ///
+    /// # Errors
+    /// [`MeshError::Shutdown`] after shutdown.
+    pub async fn unwant_peer(&self, peer: &PeerRef) -> Result<bool, MeshError> {
+        if self.sh.is_shutdown() {
+            return Err(MeshError::Shutdown);
+        }
+        match self
+            .sh
+            .store
+            .node_route(peer, self.sh.clock.wall_ms())
+            .await
+        {
+            Ok(RouteAnswer::Usable { route, .. }) => {
+                self.sh.dial_event(DialEvent::UnwantPeer {
+                    destination: route.destination_hash,
+                });
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Tell the mailbox whether this node is owned NOW. `MeshConfig::owned`

@@ -317,8 +317,12 @@ pub enum RoomMember {
 pub enum AnswersFor {
     /// The node answers for the key.
     Yes,
-    /// It does not.
+    /// It does not: the key is known here and the node is not its owner's.
     No,
+    /// The store holds no record of the key, so it cannot say whose it is
+    /// (a room key of a room this node is not in, or an identity not yet
+    /// heard of).
+    UnknownKey,
     /// Waiting on rows; never read as "no".
     Waiting,
 }

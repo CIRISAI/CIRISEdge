@@ -289,6 +289,13 @@ pub enum DialEvent {
         /// Who.
         destination: [u8; 16],
     },
+    /// The layer above no longer wants a link to this node (a removed
+    /// contact, a room left). A link it has stays until it closes or is
+    /// evicted; it is then redialled only under the announced rule.
+    UnwantPeer {
+        /// Who.
+        destination: [u8; 16],
+    },
     /// A dial finished.
     DialResult {
         /// Who was dialled.
@@ -644,6 +651,11 @@ impl Dialer {
                 self.heard(destination, true, &mut out);
             }
             DialEvent::WantPeer { destination } => self.want(destination, &mut out),
+            DialEvent::UnwantPeer { destination } => {
+                if let Some(p) = self.peers.get_mut(&destination) {
+                    p.wanted = false;
+                }
+            }
             DialEvent::NoAnchor {
                 destination,
                 now_ms,

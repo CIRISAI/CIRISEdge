@@ -975,6 +975,13 @@ impl PersistStore {
         let dir = self.dir();
         let node_ref = thumbprint_ref(node);
         let key_ref = thumbprint_ref(key);
+        // A key with no self-signed record held here is one the store cannot
+        // place: neither "yes" nor "no".
+        match ciris_persist::ask::admit::identity_types_of(dir.as_ref(), &key_ref).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(AnswersFor::UnknownKey),
+            Err(e) => return Err(port_error(&e)),
+        }
         let person = match person_of_key(dir.as_ref(), &key_ref).await {
             Ok(p) => p.unwrap_or(key_ref),
             Err(AskError::Waiting { .. }) => return Ok(AnswersFor::Waiting),

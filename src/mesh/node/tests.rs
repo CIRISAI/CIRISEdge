@@ -450,6 +450,50 @@ async fn node_three_nodes_rows_audiences_and_held_rows_converge_without_refusals
     }
 }
 
+/// Would catch a host with no way to ask for a link under the announced rule:
+/// two nodes that hold each other's route and dial no announced destination
+/// stay unlinked, however long; `want_peer` links them, and a node with no
+/// route held answers false.
+#[tokio::test]
+async fn node_a_wanted_peer_is_dialled_when_no_announced_destination_is() {
+    let net = MemNet::new(11);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let never = |s: &Spec| {
+        let mut c = config(s, s.layer.clone(), Vec::new());
+        c.dialer.dial_announced = crate::mesh::dialer::DialAnnounced::Never;
+        c
+    };
+    let ma = Mesh::start(never(&a)).await.unwrap();
+    let mb = Mesh::start(never(&b)).await.unwrap();
+    // Each hears the other's announce and dials nothing.
+    eventually("the announce is heard and not dialled", || async {
+        ma.metrics_totals()
+            .get(crate::mesh::dialer::ANNOUNCED_NOT_DIALLED)
+            .copied()
+            .unwrap_or(0)
+            >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(ma.peers().is_empty(), "{:?}", ma.peers());
+    assert_eq!(dials(&ma).0, 0, "{:?}", ma.metrics_totals());
+    // A node the store holds no route for cannot be wanted yet.
+    let nobody = PeerRef::new(&ckt_urn(&sha(b"id:nobody")));
+    assert!(!ma.want_peer(&nobody).await.unwrap());
+    // The host wants B: the link comes up.
+    assert!(ma.want_peer(&b.me).await.unwrap());
+    eventually("a is linked to b", || async {
+        ma.peers().iter().any(|p| p.peer.as_ref() == Some(&b.me))
+    })
+    .await;
+    assert!(ma.unwant_peer(&b.me).await.unwrap());
+    for m in [ma, mb] {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
 fn dials(m: &MeshHandle) -> (u64, u64) {
     let t = m.metrics_totals();
     (

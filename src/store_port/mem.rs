@@ -147,6 +147,9 @@ struct Inner {
     key_rooms: HashMap<[u8; 32], Option<[u8; 32]>>,
     /// `(node, key)` pairs the store answers `node_answers_for` Yes to.
     answers_for: std::collections::HashSet<([u8; 32], [u8; 32])>,
+    /// Identity keys the store "holds a record of": for these an unprogrammed
+    /// pair answers No; for any other key, `UnknownKey`.
+    known_keys: std::collections::HashSet<[u8; 32]>,
     room_voices: HashMap<[u8; 32], RoomVoices>,
     room_voices_reads: u64,
     earlier_grants: HashMap<String, Vec<EarlierGrant>>,
@@ -548,6 +551,7 @@ impl MemStore {
                 node_members: HashMap::new(),
                 key_rooms: HashMap::new(),
                 answers_for: std::collections::HashSet::new(),
+                known_keys: std::collections::HashSet::new(),
                 room_voices: HashMap::new(),
                 room_voices_reads: 0,
                 earlier_grants: HashMap::new(),
@@ -903,10 +907,19 @@ impl MemStore {
     }
 
     /// Program the store to answer `node_answers_for(node, key)` Yes: the
-    /// node is owned by the person `key` belongs to. Unprogrammed pairs answer
-    /// No (a node always answers for its own key).
+    /// node is owned by the person `key` belongs to. The key becomes one the
+    /// store knows: any other node answers No for it.
     pub fn set_node_answers_for(&self, node: [u8; 32], key: [u8; 32]) {
-        self.lock().answers_for.insert((node, key));
+        let mut g = self.lock();
+        g.answers_for.insert((node, key));
+        g.known_keys.insert(key);
+    }
+
+    /// Program an identity key the store holds a record of, owned by no node
+    /// programmed yet: `node_answers_for` answers No for it (not
+    /// `UnknownKey`).
+    pub fn set_known_identity_key(&self, key: [u8; 32]) {
+        self.lock().known_keys.insert(key);
     }
 
     /// Program what the store answers to `room_of_key` for `key`.
@@ -1423,10 +1436,13 @@ impl StorePort for MemStore {
         node: &[u8; 32],
         key: &[u8; 32],
     ) -> Result<AnswersFor, PortError> {
-        if node == key || self.lock().answers_for.contains(&(*node, *key)) {
+        let g = self.lock();
+        if node == key || g.answers_for.contains(&(*node, *key)) {
             Ok(AnswersFor::Yes)
-        } else {
+        } else if g.known_keys.contains(key) {
             Ok(AnswersFor::No)
+        } else {
+            Ok(AnswersFor::UnknownKey)
         }
     }
 

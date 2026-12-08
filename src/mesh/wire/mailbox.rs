@@ -144,6 +144,9 @@ pub const TOKEN_CLAIM_PROVEN: &str = "mesh_wire_mail_claim_proven";
 /// The store said a link's peer does not answer for a recipient id it
 /// claimed: the claim is not honoured.
 pub const TOKEN_CLAIM_REFUSED: &str = "mesh_wire_mail_claim_refused";
+/// A link's peer claimed a recipient id the store holds nothing about: the
+/// claim is honoured unchecked.
+pub const TOKEN_CLAIM_UNVERIFIED: &str = "mesh_wire_mail_claim_unverified";
 /// A link claimed more recipient ids than one link may; the rest are dropped.
 pub const TOKEN_CLAIMS_TRUNCATED: &str = "mesh_wire_mail_claims_truncated";
 
@@ -270,6 +273,11 @@ pub enum Claim {
     Holds,
     /// It does not: the claim is not honoured.
     Refused,
+    /// The store holds nothing about the id (no key record, no room): it
+    /// cannot be anyone's the store knows, so the claim is honoured as an
+    /// unchecked one and counted. A seat outside a private room reads a room
+    /// voice's id this way: it holds none of the room's rows.
+    Unverifiable,
     /// The store cannot say yet: not honoured, and asked again.
     Unknown,
 }
@@ -569,11 +577,15 @@ impl MailWire {
         }
         let was_proven = self.claim_state.get(&(link, id)) == Some(&ClaimState::Proven);
         match holds {
-            Claim::Holds => {
+            Claim::Holds | Claim::Unverifiable => {
                 self.claim_state.insert((link, id), ClaimState::Proven);
                 self.claim_refused.remove(&(link, id));
                 if !was_proven {
-                    self.host.count(TOKEN_CLAIM_PROVEN);
+                    self.host.count(if holds == Claim::Holds {
+                        TOKEN_CLAIM_PROVEN
+                    } else {
+                        TOKEN_CLAIM_UNVERIFIED
+                    });
                     self.tell_proven(link, now_ms);
                 }
             }

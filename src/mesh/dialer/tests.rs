@@ -375,6 +375,31 @@ fn the_announced_dial_rule_is_the_hosts_and_a_preferred_destination_is_always_di
     );
 }
 
+/// Catches a want that cannot be taken back: a relayed destination the host
+/// wanted is dialled; once unwanted, a failed dial is not tried again.
+#[test]
+fn an_unwanted_relayed_destination_is_not_dialled_again() {
+    let mut x = Dialer::new(d(1), cfg());
+    x.on(relayed(10, 0));
+    assert_eq!(
+        dials(&x.on(DialEvent::WantPeer { destination: d(10) })),
+        vec![d(10)]
+    );
+    x.on(DialEvent::UnwantPeer { destination: d(10) });
+    x.on(DialEvent::DialResult {
+        destination: d(10),
+        ok: false,
+        now_ms: 1,
+    });
+    let a = x.on(DialEvent::Tick { now_ms: 10_000_000 });
+    assert!(dials(&a).is_empty(), "{a:?}");
+    // Wanted again: dialled again.
+    assert_eq!(
+        dials(&x.on(DialEvent::WantPeer { destination: d(10) })),
+        vec![d(10)]
+    );
+}
+
 /// Catches a dialler that exceeds its dial limit or dials in the wrong order:
 /// preferred first, then wanted, then announced, oldest request first.
 #[test]

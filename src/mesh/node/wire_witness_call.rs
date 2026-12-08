@@ -2023,9 +2023,14 @@ async fn node_the_mailbox_checks_a_claimed_recipient_id_against_the_store() {
     store.set_room_of_key(owner, None);
     store.set_room_of_key(other, None);
     assert_eq!(mail_claim(&store, &ask(node)).await, Claim::Holds);
+    // A key the store holds nothing about is nobody's it can name.
+    assert_eq!(mail_claim(&store, &ask(owner)).await, Claim::Unverifiable);
+    // A known identity key that is not the node's owner's: refused.
+    store.set_known_identity_key(owner);
     assert_eq!(mail_claim(&store, &ask(owner)).await, Claim::Refused);
     store.set_node_answers_for(node, owner);
     assert_eq!(mail_claim(&store, &ask(owner)).await, Claim::Holds);
+    store.set_known_identity_key(other);
     assert_eq!(mail_claim(&store, &ask(other)).await, Claim::Refused);
     // A room key: by the node's standing in the key's room.
     store.set_room_of_key(room_key, Some(group));

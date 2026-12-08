@@ -689,6 +689,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_want_timeout_retry` | `src/mesh/replicate.rs` |
 | `mesh_wire_mail_claim_proven` | `src/mesh/wire/mailbox.rs` |
 | `mesh_wire_mail_claim_refused` | `src/mesh/wire/mailbox.rs` |
+| `mesh_wire_mail_claim_unverified` | `src/mesh/wire/mailbox.rs` |
 | `mesh_wire_mail_claims_truncated` | `src/mesh/wire/mailbox.rs` |
 | `mesh_wire_mail_keyed_table_full` | `src/mesh/wire/mailbox.rs` |
 | `mesh_wire_mail_no_sender` | `src/mesh/wire/mailbox.rs` |
@@ -875,4 +876,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-866 tokens.
+867 tokens.
