@@ -163,6 +163,98 @@ pub struct RnsConfig {
     /// Leviculum's link-table cap, a backstop that the dialler's own caps
     /// reach first. Default 1,664 (64 + 1,024 + 512 + 64).
     pub layer_max_links: usize,
+    /// Router port mapping (leviculum#101, NAT gap 1). **OFF by default**.
+    /// When on, leviculum asks the router (PCP, then NAT-PMP, then UPnP-IGD)
+    /// to forward this node's TCP server ports and the direct-link
+    /// facilitator's UDP port, renews them, and deletes them on a clean stop.
+    /// It opens ports on the user's router, so the host turns it on only
+    /// after the user said yes (docs/PORT_MAPPING.md). Edge always passes it
+    /// to the builder, so a leviculum config file cannot turn it on behind
+    /// the host's back.
+    pub port_mapping: bool,
+}
+
+/// Router port mapping, as [`RnsLink::port_mapping`] reports it: a
+/// snapshot of leviculum's `ReachabilityReport`, reduced to states and
+/// counts. It holds no address and no port, so a host may export it as is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PortMappingGauges {
+    /// Port mapping is on for the running node.
+    pub enabled: bool,
+    /// The honest summary: `"verified"`, `"mapped"`, `"global_ipv6"` or
+    /// `"unlikely"` (leviculum's `Reachability`). It reads the host's global
+    /// IPv6 addresses too, so it can be `"global_ipv6"` with mapping off.
+    pub reachability: &'static str,
+    /// The router's external address is private or carrier-grade: a
+    /// mapping there opens nothing.
+    pub cgnat_detected: bool,
+    /// Ports the node asks for (one entry per port and family).
+    pub ports: u32,
+    /// Entries the router holds now (`Mapped` or `Renewing`).
+    pub held: u32,
+    /// Held entries granted over PCP.
+    pub held_pcp: u32,
+    /// Held entries granted over NAT-PMP.
+    pub held_nat_pmp: u32,
+    /// Held entries granted over UPnP-IGD.
+    pub held_upnp: u32,
+    /// Held entries whose renewal is failing (still inside the lease).
+    pub renewing: u32,
+    /// Entries still being asked for.
+    pub pending: u32,
+    /// Entries the router refused, or that lapsed.
+    pub failed: u32,
+    /// Entries no gateway answered for.
+    pub no_gateway: u32,
+    /// Entries deleted because the router is behind another NAT.
+    pub cgnat: u32,
+    /// Entries deleted on stop or switch-off.
+    pub removed: u32,
+    /// Entries whose delete failed (the lease lapses on its own).
+    pub remove_failed: u32,
+}
+
+impl PortMappingGauges {
+    /// Reduce leviculum's report: the addresses it carries are dropped here.
+    #[must_use]
+    pub fn from_report(r: &leviculum_std::port_mapping::ReachabilityReport) -> Self {
+        use leviculum_std::port_mapping::{MappingMethod, MappingState, Reachability};
+        let mut g = Self {
+            enabled: r.enabled,
+            reachability: match r.is_directly_reachable() {
+                Reachability::Verified => "verified",
+                Reachability::Mapped => "mapped",
+                Reachability::GlobalIpv6 => "global_ipv6",
+                Reachability::Unlikely => "unlikely",
+            },
+            cgnat_detected: r.cgnat_detected,
+            ..Self::default()
+        };
+        for m in &r.mappings {
+            g.ports += 1;
+            match &m.state {
+                MappingState::Pending => g.pending += 1,
+                MappingState::Mapped | MappingState::Renewing { .. } => {
+                    g.held += 1;
+                    if matches!(m.state, MappingState::Renewing { .. }) {
+                        g.renewing += 1;
+                    }
+                    match m.method {
+                        Some(MappingMethod::Pcp) => g.held_pcp += 1,
+                        Some(MappingMethod::NatPmp) => g.held_nat_pmp += 1,
+                        Some(MappingMethod::UpnpIgd) => g.held_upnp += 1,
+                        None => {}
+                    }
+                }
+                MappingState::Failed { .. } => g.failed += 1,
+                MappingState::CgnatDetected { .. } => g.cgnat += 1,
+                MappingState::NoGateway => g.no_gateway += 1,
+                MappingState::Removed => g.removed += 1,
+                MappingState::RemoveFailed { .. } => g.remove_failed += 1,
+            }
+        }
+        g
+    }
 }
 
 /// Direct-link settings handed to leviculum.
@@ -407,6 +499,7 @@ impl RnsConfig {
             data_channel_capacity: 1_024,
             direct: None,
             layer_max_links: DEFAULT_LAYER_MAX_LINKS,
+            port_mapping: false,
         }
     }
 }
@@ -1106,6 +1199,13 @@ impl RnsLink {
         }
     }
 
+    /// Router port mapping's gauges (leviculum#101): states and counts
+    /// only, never an address or a port.
+    #[must_use]
+    pub fn port_mapping(&self) -> PortMappingGauges {
+        PortMappingGauges::from_report(&self.inner.node.reachability())
+    }
+
     /// What the reaper and the event pump counted.
     #[must_use]
     pub fn counters(&self) -> LayerCounters {
@@ -1168,6 +1268,7 @@ fn node_builder(
         .identity(identity.clone())
         .storage_path(storage)
         .enable_transport(config.enable_transport)
+        .enable_port_mapping(config.port_mapping)
         .link_keepalive(limits.keepalive_secs)
         .data_channel_capacity(limits.data_capacity)
         .max_links(Some(limits.max_links));

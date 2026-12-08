@@ -2,6 +2,21 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased (feat/gap1-portmap)
+
+Leviculum is pinned by git rev to its `feat/gap1-portmap-101` branch: v0.34.0+ciris.5 plus
+leviculum#101's router port mapping, unchanged except that it is off by default.
+
+### Added
+- **Router port mapping, off by default (NAT gap 1).** `RnsConfig::port_mapping` (`false`).
+  When it is on, leviculum asks the router (PCP, then NAT-PMP, then UPnP-IGD) to forward the
+  node's TCP server ports and the facilitator's UDP port, renews them, and deletes them on stop.
+  Edge always passes the value to the builder, so a leviculum config file cannot turn it on
+  without the host. It opens ports on the user's router, so the host asks on first run: see
+  docs/PORT_MAPPING.md.
+- `RnsLink::port_mapping() -> PortMappingGauges`: leviculum's reachability report reduced to
+  states and counts. It holds no address.
+
 ## 47.2.2
 
 Pinned to persist v62.5.2. A privacy fix to direct links; no wire change.

@@ -1057,6 +1057,66 @@ async fn a_node_built_with_direct_settings_has_leviculums_re_proposal_off() {
     assert!(!plain.direct_retry_enabled(), "off without settings too");
 }
 
+/// Gap 1: router port mapping is off unless the host turns it on, and a node
+/// built without it reports it off. (No test turns it on against a real
+/// node: that would ask the router of the machine running the tests.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn port_mapping_is_off_by_default_and_reported_off() {
+    let d = tempfile::tempdir().unwrap();
+    let c = config(d.path(), None, None);
+    assert!(!c.port_mapping, "off unless the host turns it on");
+    let n = RnsLink::new(c).await.unwrap();
+    let g = n.port_mapping();
+    assert!(!g.enabled);
+    assert_eq!((g.ports, g.held), (0, 0));
+    // The summary reads the host too (a global IPv6 address shows as
+    // `global_ipv6` with mapping off), so only its vocabulary is pinned.
+    assert!(["verified", "mapped", "global_ipv6", "unlikely"].contains(&g.reachability));
+    assert_ne!(g.reachability, "mapped", "nothing is mapped while off");
+}
+
+/// The gauges count states and methods and drop every address.
+#[test]
+fn port_mapping_gauges_count_states_and_hold_no_address() {
+    use leviculum_std::port_mapping::{
+        MappingMethod, MappingProtocol, MappingState, PortMappingStatus, ReachabilityReport,
+    };
+    let at = |state: MappingState, method: Option<MappingMethod>| PortMappingStatus {
+        protocol: MappingProtocol::Tcp,
+        internal_port: 4242,
+        ipv6: false,
+        method,
+        external: Some("203.0.113.7:4242".parse().unwrap()),
+        lease_secs: 7200,
+        lease_expires: None,
+        state,
+    };
+    let r = ReachabilityReport {
+        enabled: true,
+        mappings: vec![
+            at(MappingState::Mapped, Some(MappingMethod::UpnpIgd)),
+            at(MappingState::Mapped, Some(MappingMethod::Pcp)),
+            at(MappingState::Pending, None),
+            at(MappingState::NoGateway, None),
+            at(MappingState::Removed, Some(MappingMethod::NatPmp)),
+        ],
+        external_ipv4: Some("203.0.113.7".parse().unwrap()),
+        ..ReachabilityReport::default()
+    };
+    let g = PortMappingGauges::from_report(&r);
+    assert!(g.enabled && !g.cgnat_detected);
+    assert_eq!(g.reachability, "mapped");
+    assert_eq!(
+        (g.ports, g.held, g.held_upnp, g.held_pcp, g.held_nat_pmp),
+        (5, 2, 1, 1, 0)
+    );
+    assert_eq!((g.pending, g.no_gateway, g.removed, g.failed), (1, 1, 1, 0));
+    assert!(
+        !format!("{g:?}").contains("203.0.113"),
+        "no address in the gauges"
+    );
+}
+
 /// A proposal on a link with no facilitator is unsupported by name, an unknown
 /// link is closed, and an answer with nothing asked is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
