@@ -48,6 +48,14 @@ pub const TOKEN_PERSON_ROWS_RATE_KEY: &str = "mesh_request_person_rows_rate_key"
 pub const TOKEN_PERSON_ROWS_RATE_LINK: &str = "mesh_request_person_rows_rate_link";
 /// Refusal token: the person-lookup lane holds the most pending it allows.
 pub const TOKEN_PERSON_ROWS_PENDING_FULL: &str = "mesh_request_person_rows_pending_full";
+/// Refusal token: the sender's key is over the owner-rows lane's budget.
+pub const TOKEN_OWNER_ROWS_RATE_KEY: &str = "mesh_request_owner_rows_rate_key";
+/// Refusal token: the link is over the owner-rows lane's budget.
+pub const TOKEN_OWNER_ROWS_RATE_LINK: &str = "mesh_request_owner_rows_rate_link";
+/// Refusal token: the owner-rows lane holds the most pending it allows.
+pub const TOKEN_OWNER_ROWS_PENDING_FULL: &str = "mesh_request_owner_rows_pending_full";
+/// Refusal token: this sender key already has an owner-rows request pending.
+pub const TOKEN_OWNER_ROWS_KEY_PENDING: &str = "mesh_request_owner_rows_key_pending";
 /// Refusal token: this key already has a person lookup pending.
 pub const TOKEN_PERSON_ROWS_KEY_PENDING: &str = "mesh_request_person_rows_key_pending";
 /// Refusal token: the proof did not verify. No response.
@@ -87,6 +95,15 @@ pub const DEFAULT_PER_LINK_PER_WINDOW: u32 = 6;
 pub const PERSON_ROWS_PER_KEY_PER_WINDOW: u32 = 6;
 /// Person lookups one link may carry per window (its own lane).
 pub const PERSON_ROWS_PER_LINK_PER_WINDOW: u32 = 12;
+/// Owner-rows requests one sender key may make per window (its own lane):
+/// one exchange is a request per part each way, up to
+/// [`MAX_PARTS`](super::owner_rows::MAX_PARTS) each, and hybrid rows run to
+/// about five parts a side, so two whole exchanges a window.
+pub const OWNER_ROWS_PER_KEY_PER_WINDOW: u32 = 24;
+/// Owner-rows requests one link may carry per window (its own lane).
+pub const OWNER_ROWS_PER_LINK_PER_WINDOW: u32 = 24;
+/// Owner-rows requests pending at once, node-wide (its own lane).
+pub const OWNER_ROWS_MAX_PENDING: usize = 4;
 /// Person lookups pending at once, node-wide (its own lane).
 pub const PERSON_ROWS_MAX_PENDING: usize = 8;
 /// Default rate window, in milliseconds.
@@ -148,14 +165,24 @@ impl Default for RequestDoorConfig {
             pending_ttl_ms: DEFAULT_PENDING_TTL_MS,
             max_tracked_keys: DEFAULT_MAX_TRACKED_KEYS,
             max_tracked_links: DEFAULT_MAX_TRACKED_LINKS,
-            lanes: vec![(
-                super::person_rows::PERSON_ROWS_KIND,
-                LaneBudget {
-                    per_key_per_window: PERSON_ROWS_PER_KEY_PER_WINDOW,
-                    per_link_per_window: PERSON_ROWS_PER_LINK_PER_WINDOW,
-                    max_pending: PERSON_ROWS_MAX_PENDING,
-                },
-            )],
+            lanes: vec![
+                (
+                    super::person_rows::PERSON_ROWS_KIND,
+                    LaneBudget {
+                        per_key_per_window: PERSON_ROWS_PER_KEY_PER_WINDOW,
+                        per_link_per_window: PERSON_ROWS_PER_LINK_PER_WINDOW,
+                        max_pending: PERSON_ROWS_MAX_PENDING,
+                    },
+                ),
+                (
+                    super::owner_rows::OWNER_ROWS_KIND,
+                    LaneBudget {
+                        per_key_per_window: OWNER_ROWS_PER_KEY_PER_WINDOW,
+                        per_link_per_window: OWNER_ROWS_PER_LINK_PER_WINDOW,
+                        max_pending: OWNER_ROWS_MAX_PENDING,
+                    },
+                ),
+            ],
         }
     }
 }
@@ -413,21 +440,29 @@ impl RequestDoor {
                 self.cfg.max_pending,
             ),
         };
-        let (tk_rate_key, tk_rate_link, tk_full, tk_key_pending) = if lane.is_some() {
-            (
-                TOKEN_PERSON_ROWS_RATE_KEY,
-                TOKEN_PERSON_ROWS_RATE_LINK,
-                TOKEN_PERSON_ROWS_PENDING_FULL,
-                TOKEN_PERSON_ROWS_KEY_PENDING,
-            )
-        } else {
-            (
-                TOKEN_RATE_KEY,
-                TOKEN_RATE_LINK,
-                TOKEN_PENDING_FULL,
-                TOKEN_KEY_PENDING,
-            )
-        };
+        let (tk_rate_key, tk_rate_link, tk_full, tk_key_pending) =
+            if lane == Some(super::owner_rows::OWNER_ROWS_KIND) {
+                (
+                    TOKEN_OWNER_ROWS_RATE_KEY,
+                    TOKEN_OWNER_ROWS_RATE_LINK,
+                    TOKEN_OWNER_ROWS_PENDING_FULL,
+                    TOKEN_OWNER_ROWS_KEY_PENDING,
+                )
+            } else if lane.is_some() {
+                (
+                    TOKEN_PERSON_ROWS_RATE_KEY,
+                    TOKEN_PERSON_ROWS_RATE_LINK,
+                    TOKEN_PERSON_ROWS_PENDING_FULL,
+                    TOKEN_PERSON_ROWS_KEY_PENDING,
+                )
+            } else {
+                (
+                    TOKEN_RATE_KEY,
+                    TOKEN_RATE_LINK,
+                    TOKEN_PENDING_FULL,
+                    TOKEN_KEY_PENDING,
+                )
+            };
         let (max_keys, max_links) = (self.cfg.max_tracked_keys, self.cfg.max_tracked_links);
         let book = match lane {
             Some(k) => &mut self.lanes.get_mut(&k).expect("a lane").1,
@@ -2622,9 +2657,21 @@ mod tests {
             token(&d.go(L1, &reqk(2, 2, PERSON_ROWS_KIND, b"good"), 0, &v)),
             TOKEN_RATE_LINK
         );
-        // And the defaults hold one lane, for PERSON_ROWS_KIND only.
+        // And the defaults hold two lanes: PERSON_ROWS_KIND, then
+        // OWNER_ROWS_KIND, each with its own budget.
         let c = RequestDoorConfig::default();
-        assert_eq!(c.lanes.len(), 1);
+        assert_eq!(c.lanes.len(), 2);
+        assert_eq!(
+            c.lanes[1],
+            (
+                crate::mesh::owner_rows::OWNER_ROWS_KIND,
+                LaneBudget {
+                    per_key_per_window: OWNER_ROWS_PER_KEY_PER_WINDOW,
+                    per_link_per_window: OWNER_ROWS_PER_LINK_PER_WINDOW,
+                    max_pending: OWNER_ROWS_MAX_PENDING,
+                }
+            )
+        );
         assert_eq!(c.lanes[0].0, PERSON_ROWS_KIND);
         assert_eq!(
             c.lanes[0].1.per_key_per_window,
@@ -2635,5 +2682,26 @@ mod tests {
             PERSON_ROWS_PER_LINK_PER_WINDOW
         );
         assert_eq!(c.lanes[0].1.max_pending, PERSON_ROWS_MAX_PENDING);
+    }
+
+    /// Catches owner rows spending the shared budget: a whole exchange (five
+    /// parts each way, twice) on one freshly dialled link is let in, and the
+    /// shared budget is untouched by it.
+    #[test]
+    fn an_owner_rows_exchange_has_a_lane_of_its_own() {
+        let cfg = RequestDoorConfig::default();
+        let lane = cfg
+            .lanes
+            .iter()
+            .find(|(k, _)| *k == super::super::owner_rows::OWNER_ROWS_KIND)
+            .map(|(_, b)| *b)
+            .expect("an owner-rows lane");
+        let exchange = 2 * 5;
+        assert!(lane.per_key_per_window >= 2 * exchange);
+        assert!(lane.per_link_per_window >= 2 * exchange);
+        assert!(
+            cfg.per_key_per_window < exchange,
+            "the shared budget alone would refuse it"
+        );
     }
 }

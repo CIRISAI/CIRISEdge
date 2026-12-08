@@ -3635,6 +3635,7 @@ async fn code_owner_rows(sh: Arc<Shared>, link: LinkHandle) {
         sh: Arc::clone(&sh),
         destination: sh.layer.own_destination(),
     };
+    let mut put_done = false;
     for _ in 0..OWNER_ROWS_TRIES {
         let Some((peer, dest)) = link_peer(&sh, link) else {
             return;
@@ -3653,16 +3654,24 @@ async fn code_owner_rows(sh: Arc<Shared>, link: LinkHandle) {
             )
         };
         // This node's own owner rows go first, part by part: the dialled
-        // person learns who reached it.
-        if let Ok(Some(r)) = sh.store.own_owner_rows().await {
+        // person learns who reached it. Once all parts were taken they are
+        // not sent again on a later try.
+        let mine = if put_done {
+            None
+        } else {
+            sh.store.own_owner_rows().await.ok().flatten()
+        };
+        if let Some(r) = mine {
             let enc = or::encode(&r.key_record, &r.binding, &r.occurrences);
             if let Some(ps) = or::parts(&enc) {
                 let n = ps.len();
+                put_done = true;
                 for (i, bytes) in ps.into_iter().enumerate() {
                     if !matches!(
                         ask(or::encode_ask(&or::Ask::Put { i, n, bytes })).await,
                         Ok((Status::Ok, _))
                     ) {
+                        put_done = false;
                         break;
                     }
                 }

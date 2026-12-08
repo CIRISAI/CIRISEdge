@@ -609,6 +609,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_request_not_a_request` | `src/mesh/request.rs` |
 | `mesh_request_orphan_replaced` | `src/mesh/request.rs` |
 | `mesh_request_orphaned` | `src/mesh/request.rs` |
+| `mesh_request_owner_rows_key_pending` | `src/mesh/request.rs` |
+| `mesh_request_owner_rows_pending_full` | `src/mesh/request.rs` |
+| `mesh_request_owner_rows_rate_key` | `src/mesh/request.rs` |
+| `mesh_request_owner_rows_rate_link` | `src/mesh/request.rs` |
 | `mesh_request_pending_full` | `src/mesh/request.rs` |
 | `mesh_request_person_rows_key_pending` | `src/mesh/request.rs` |
 | `mesh_request_person_rows_pending_full` | `src/mesh/request.rs` |
@@ -895,4 +899,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-886 tokens.
+890 tokens.
