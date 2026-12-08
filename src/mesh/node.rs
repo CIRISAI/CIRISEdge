@@ -6585,6 +6585,17 @@ impl MeshHandle {
         self.mail_input(MailInput::Identities(ids))
     }
 
+    /// Tell the mailbox whether this node is owned NOW. `MeshConfig::owned`
+    /// is read at the start; a node claimed later calls this, and holds mail
+    /// for recipients that are away from then on, with no restart (unless
+    /// `MeshConfig::mail_opt_out` was set). `false` stops new holds.
+    ///
+    /// # Errors
+    /// As [`Self::send_sealed`].
+    pub fn set_owned(&self, owned: bool) -> Result<(), MeshError> {
+        self.mail_input(MailInput::Owned(owned))
+    }
+
     /// The 32-byte kids of this node's own room keys, from the store's key
     /// records; edge derives none. The mailbox announces them only to member
     /// links.

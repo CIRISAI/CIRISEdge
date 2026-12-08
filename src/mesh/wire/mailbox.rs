@@ -208,6 +208,10 @@ pub enum MailInput {
         /// The answer.
         member: Membership,
     },
+    /// The host's word on whether the node is owned now (a node claimed after
+    /// its start). An owned node holds mail for others unless the host opted
+    /// out at start; an unowned node never holds.
+    Owned(bool),
     /// The store's answer for one link and one recipient id it claimed.
     Claim {
         /// The link.
@@ -305,6 +309,8 @@ pub struct MailWire {
     claim_state: HashMap<(LinkHandle, [u8; RECIPIENT_LEN]), ClaimState>,
     /// Claims the store refused, so a repeated refusal is counted once.
     claim_refused: HashSet<(LinkHandle, [u8; RECIPIENT_LEN])>,
+    /// The host opted out of holding at start: `Owned(true)` never turns it on.
+    hold_opt_out: bool,
     wake: Option<u64>,
 }
 
@@ -332,6 +338,7 @@ impl MailWire {
             claims: HashMap::new(),
             claim_state: HashMap::new(),
             claim_refused: HashSet::new(),
+            hold_opt_out: false,
             wake: None,
         }
     }
@@ -345,11 +352,13 @@ impl MailWire {
         sender_of: SenderOf,
         host: Arc<dyn MailHost>,
     ) -> Self {
-        Self::new(
+        let mut w = Self::new(
             MailboxConfig::for_node(owned, mail_opt_out),
             sender_of,
             host,
-        )
+        );
+        w.hold_opt_out = mail_opt_out;
+        w
     }
 
     /// The room recipient ids this node holds now (from `RoomsWire`). Does
@@ -424,6 +433,7 @@ impl MailWire {
                     .on(MailEvent::LinkMembership { link, room, member });
                 self.apply(a);
             }
+            MailInput::Owned(owned) => self.core.set_hold(owned && !self.hold_opt_out),
             MailInput::Claim { link, id, holds } => self.on_claim_answer(link, id, holds, now_ms),
             MailInput::Send {
                 id,
@@ -847,6 +857,33 @@ mod tests {
         }
         assert!(kinds.contains(&"mesh_sealed_recipients"), "{kinds:?}");
         assert!(kinds.contains(&"mesh_sealed_ack"), "{kinds:?}");
+    }
+
+    /// Catches a node claimed after its start that never holds mail until it
+    /// is restarted: `Owned(true)` turns holding on at once, `Owned(false)`
+    /// off again, and a host that opted out at start stays out.
+    #[test]
+    fn a_node_owned_after_its_start_holds_mail_without_a_restart() {
+        let (mut w, host, mut rxs) = wire(MailboxConfig::for_node(false, false), &[1]);
+        w.hold_opt_out = false;
+        w.handle(routed(1, None, sealed(1, 9)), 10);
+        assert!(host.counts.lock().unwrap().contains(&"mesh_mail_refused"));
+        assert!(w.core().held_for(&[9; 32]).is_empty());
+        w.handle(MailInput::Owned(true), 11);
+        w.handle(routed(1, None, sealed(2, 9)), 12);
+        assert_eq!(w.core().held_for(&[9; 32]).len(), 1, "held once owned");
+        assert!(matches!(
+            rxs.get_mut(&1).unwrap().try_recv().unwrap(),
+            Frame::SealedAck { .. }
+        ));
+        w.handle(MailInput::Owned(false), 13);
+        assert!(!w.core().holds());
+        // Opted out at start: owning the node later does not turn it on.
+        let host2 = Arc::new(Host::default());
+        let h: Arc<dyn MailHost> = host2;
+        let mut out = MailWire::for_node(false, true, Arc::new(|_| None), h);
+        out.handle(MailInput::Owned(true), 1);
+        assert!(!out.core().holds());
     }
 
     /// Catches mail routed on a claim alone (CIRISEdge#1089: any attributed

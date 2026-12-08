@@ -31,6 +31,11 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   binding lands later; a proven one (`mesh_wire_mail_claim_proven`) drains what is held.
   Still open in #1089: an envelope goes to one of a person's devices, not all of them.
 
+### Added
+- **`MeshHandle::set_owned(bool)`**: a node claimed after its start holds mail for recipients
+  that are away from then on, with no restart. `MeshConfig::owned` was read only at the start,
+  so a seat claimed later refused (`mesh_mail_refused`) until it was restarted.
+
 ### Fixed
 - **A row that comes after its want timed out is taken, not dropped and asked for again.** On
   a slow path (two NATed nodes syncing through a seat) a late row was taken only while its

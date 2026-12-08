@@ -1262,6 +1262,19 @@ impl Mailbox {
         Ok(())
     }
 
+    /// Whether this node holds mail for recipients that are away. Set when
+    /// the host learns the node is owned (or no longer is) after the start.
+    /// Mail already held stays until it is delivered or its time runs out.
+    pub fn set_hold(&mut self, hold: bool) {
+        self.cfg.hold = hold;
+    }
+
+    /// Whether this node holds mail for recipients that are away.
+    #[must_use]
+    pub fn holds(&self) -> bool {
+        self.cfg.hold
+    }
+
     fn on_recipients(
         &mut self,
         link: LinkHandle,
