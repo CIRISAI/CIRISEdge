@@ -355,7 +355,7 @@ impl RowBook {
 /// Count: a session was kicked by the node (`resume`): one round, at once.
 pub const TOKEN_KICKED: &str = "mesh_node_repl_kicked";
 /// Count: a feed read was smaller than the session asked (the load ladder).
-pub const TOKEN_PAGE_LOWERED: &str = "mesh_load_page_lowered";
+pub const TOKEN_PAGE_PAUSED: &str = "mesh_load_page_paused";
 
 /// Count: a statement served to a peer that carried the row's disclosure set.
 pub const TOKEN_DISCLOSURE_PRESENTED: &str = "mesh_disclosure_presented";
@@ -426,9 +426,10 @@ pub struct DriverPulse {
     /// Fires when the node kicks every session (`resume`). One kick is one
     /// `StoreChanged`; kicks that arrive while the session is busy coalesce.
     pub kick: watch::Receiver<u64>,
-    /// The most rows one feed read returns (the ladder's lever); `0` is no
-    /// cap.
-    pub page_cap: Arc<std::sync::atomic::AtomicUsize>,
+    /// The least time between two feed reads of this session, in
+    /// milliseconds (the ladder's lever); `0` is no wait. The identity
+    /// class's pages never wait.
+    pub page_pause_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Settings for [`run_peer`].
@@ -632,6 +633,11 @@ struct Driver {
     /// behind class 2 rows queued earlier.
     outbox: Outbox,
     held_read: Option<(Option<u8>, Option<crate::store_port::Cursor>, usize)>,
+    /// When the last feed page was read, and until when the held read waits
+    /// (the ladder's wait between pages), in the clock's milliseconds.
+    last_feed_read_ms: Option<u64>,
+    read_not_before: Option<u64>,
+    clock: Arc<dyn Clock>,
     /// The time the session said it is next due, in the clock's milliseconds.
     wake_at: Option<u64>,
     /// The link's agreed rate, read by `run`.
@@ -714,26 +720,26 @@ impl Driver {
                 cursor,
                 limit,
             } => {
-                if self.outbox.len() >= OUTBOX_HIGH {
+                if self.outbox.len() >= OUTBOX_HIGH || self.page_must_wait(class) {
                     self.held_read = Some((class, cursor, limit));
                     return Ok(Vec::new());
                 }
                 self.read_feed(class, cursor, limit).await.map(|e| vec![e])
             }
             Action::AskMayReceiveMany { items } => {
-                // ONE store call for the whole page.
-                let ids: Vec<StatementId> = items.iter().map(|(i, _)| *i).collect();
+                // ONE store call for the whole page, with the row ids the feed
+                // gave: the store does not read each statement again.
                 let page = self
                     .ctx
-                    .audience(|| s.may_receive_many(&peer, &ids))
+                    .audience(|| s.may_receive_rows(&peer, &items))
                     .await?;
                 let got = if let Some(got) = page {
                     got
                 } else {
                     // One row's fault fails the page's read: ask each alone,
                     // so only the rows that fault wait.
-                    let mut each = Vec::with_capacity(ids.len());
-                    for id in &ids {
+                    let mut each = Vec::with_capacity(items.len());
+                    for (id, _) in &items {
                         each.push(
                             self.ctx
                                 .audience(|| s.may_receive(&peer, id))
@@ -887,25 +893,40 @@ impl Driver {
         }
     }
 
+    /// Whether the ladder holds this feed read back for now: at a shed tier
+    /// a session reads its next page no sooner than the wait after its last.
+    /// The page is never made smaller (a page has a fixed cost, so a smaller
+    /// one makes the walk cost more), and the identity class's pages never
+    /// wait (the identity lane is not a lever). Sets when the read may go.
+    fn page_must_wait(&mut self, class: Option<u8>) -> bool {
+        let pause = self
+            .pulse
+            .as_ref()
+            .map_or(0, |p| p.page_pause_ms.load(Ordering::Relaxed));
+        let (Some(last), true, true) = (self.last_feed_read_ms, pause > 0, class != Some(0)) else {
+            self.read_not_before = None;
+            return false;
+        };
+        let at = last.saturating_add(pause);
+        if self.clock.now_ms() >= at {
+            self.read_not_before = None;
+            return false;
+        }
+        if self.read_not_before != Some(at) {
+            self.ctx.counters.add(TOKEN_PAGE_PAUSED);
+        }
+        self.read_not_before = Some(at);
+        true
+    }
+
     async fn read_feed(
-        &self,
+        &mut self,
         class: Option<u8>,
         cursor: Option<crate::store_port::Cursor>,
         limit: usize,
     ) -> Result<Event<'static>, Stop> {
+        self.last_feed_read_ms = Some(self.clock.now_ms());
         let s = &*self.ctx.store;
-        // The ladder's page cap: a smaller read costs more round trips and no
-        // row (`more` carries the walk on).
-        let cap = self
-            .pulse
-            .as_ref()
-            .map_or(0, |p| p.page_cap.load(Ordering::Relaxed));
-        let limit = if cap > 0 && cap < limit {
-            self.ctx.counters.add(TOKEN_PAGE_LOWERED);
-            cap
-        } else {
-            limit
-        };
         let page = match class {
             None => self.ctx.retry(|| s.since(cursor, limit)).await?,
             // A store with no per-class feed says `Unavailable`: that is an
@@ -1082,6 +1103,11 @@ impl Driver {
                     let now_ms = clock.now_ms();
                     stop = self.handle(Event::Tick { now_ms }).await.err();
                 }
+                // The ladder's wait between pages is over: the held read goes
+                // below.
+                () = sleep_until_wake(self.read_not_before, &*clock) => {
+                    self.read_not_before = None;
+                }
             }
             if stop.is_some() {
                 break;
@@ -1090,7 +1116,9 @@ impl Driver {
                 dirty = false;
                 stop = self.handle(Event::StoreChanged).await.err();
             }
-            if stop.is_none() && self.outbox.len() < OUTBOX_HIGH {
+            let held_class = self.held_read.as_ref().map(|(class, _, _)| *class);
+            let waiting = held_class.is_some_and(|class| self.page_must_wait(class));
+            if stop.is_none() && self.outbox.len() < OUTBOX_HIGH && !waiting {
                 if let Some((class, cursor, limit)) = self.held_read.take() {
                     stop = match self.read_feed(class, cursor, limit).await {
                         Ok(ev) => self.handle(ev).await.err(),
@@ -1227,6 +1255,9 @@ pub async fn run_peer(
         admitted,
         outbox: Outbox::default(),
         held_read: None,
+        last_feed_read_ms: None,
+        read_not_before: None,
+        clock: Arc::clone(&clock),
         wake_at: None,
         link_rate: cfg.link_rate,
         lane_changed: cfg.lane_changed,
@@ -1295,6 +1326,7 @@ mod tests {
         counters: Arc<Counters>,
         finals: Option<Arc<FinalBook>>,
         offers: Mutex<Option<OfferFeed>>,
+        pulse: Mutex<Option<DriverPulse>>,
     }
 
     fn node(name: &str) -> Node {
@@ -1307,6 +1339,7 @@ mod tests {
             counters: Arc::new(Counters::default()),
             finals: None,
             offers: Mutex::new(None),
+            pulse: Mutex::new(None),
         }
     }
 
@@ -1392,6 +1425,7 @@ mod tests {
                 counters: Arc::clone(&me.counters),
                 finals: me.finals.clone(),
                 offers: me.offers.lock().unwrap().clone(),
+                pulse: me.pulse.lock().unwrap().clone(),
                 ..dcfg()
             };
             tokio::spawn(run_peer(
@@ -1447,6 +1481,53 @@ mod tests {
         let link = connect(&a, &b, 8, None, (None, None));
         until("convergence", || a.ids().len() == 40 && b.ids().len() == 40).await;
         assert_eq!(a.ids(), b.ids());
+        link.stop.send(true).unwrap();
+        link.a.await.unwrap();
+        link.b.await.unwrap();
+    }
+
+    /// Catches a load lever that makes a walk cost more, or that stops one: at
+    /// a shed tier a session waits between its feed pages (counted), reads
+    /// each page whole, and the walk still ends. Before, the lever made the
+    /// page smaller, and a page has a fixed cost (a feed read, an audience
+    /// context), so the same walk cost several times more exactly when the
+    /// node was loaded.
+    #[tokio::test]
+    async fn a_shed_tier_waits_between_feed_pages_and_the_walk_still_ends() {
+        let (a, b) = (node("urn:a"), node("urn:b"));
+        let page = fast().feed_page_limit;
+        let rows = page * 3 + 1;
+        for i in 0..rows {
+            let i = u16::try_from(i).unwrap();
+            a.put(&[b'a', (i >> 8) as u8, (i & 0xff) as u8]);
+        }
+        let (_kick, kick) = watch::channel(0u64);
+        let wait_ms = 40u64;
+        *a.pulse.lock().unwrap() = Some(DriverPulse {
+            kick,
+            page_pause_ms: Arc::new(std::sync::atomic::AtomicU64::new(wait_ms)),
+        });
+        let began = std::time::Instant::now();
+        let link = connect(&a, &b, 8, None, (None, None));
+        until("the walk ends", || b.ids().len() == rows).await;
+        // Four pages: three waits at the least.
+        assert!(
+            began.elapsed() >= Duration::from_millis(wait_ms * 3),
+            "{:?}",
+            began.elapsed()
+        );
+        assert!(a.counters.get(TOKEN_PAGE_PAUSED) >= 3);
+        // The lever lifts: the next rows cross with no wait counted.
+        let paused = a.counters.get(TOKEN_PAGE_PAUSED);
+        if let Some(p) = a.pulse.lock().unwrap().as_ref() {
+            p.page_pause_ms.store(0, Ordering::Relaxed);
+        }
+        for i in 0..rows {
+            let i = u16::try_from(i).unwrap();
+            a.put(&[b'c', (i >> 8) as u8, (i & 0xff) as u8]);
+        }
+        until("the next rows cross", || b.ids().len() == rows * 2).await;
+        assert_eq!(a.counters.get(TOKEN_PAGE_PAUSED), paused);
         link.stop.send(true).unwrap();
         link.a.await.unwrap();
         link.b.await.unwrap();

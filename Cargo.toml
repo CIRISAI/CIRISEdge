@@ -12,7 +12,7 @@ publish = false
 
 [dependencies]
 # Substrate: the store engine and its host surface.
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "cc56af101714550f5178d44d772ea01975207741", features = ["sqlite", "encrypted-kv", "host"] }
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "855e46dd68f7d3d65d107816c496cb25d2308db4", features = ["sqlite", "encrypted-kv", "host"] }
 # CIRISVerify family, one tag across all three.
 ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.15.0", version = "23", features = ["software", "pqc-ml-dsa"] }
 ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v23.15.0", version = "23", features = ["ed25519", "pqc-ml-dsa", "hybrid-kex", "key-grant", "aes-gcm", "xchacha", "hpke", "scope-privacy", "hmac", "kdf", "transit", "stream-dek"] }
@@ -113,7 +113,7 @@ hex                = "0.4"
 sha2               = "0.10"
 async-trait        = "0.1"
 # Lockstep with the runtime pin above, plus the features the tests drive.
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "cc56af101714550f5178d44d772ea01975207741", features = ["sqlite", "cirisnode", "classify", "scrub", "encrypted-kv", "test-anchor", "host"] }
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "855e46dd68f7d3d65d107816c496cb25d2308db4", features = ["sqlite", "cirisnode", "classify", "scrub", "encrypted-kv", "test-anchor", "host"] }
 # Bench harness (benches/, docs/BENCHMARKS.md); the same pins as the v44 line so the two compare.
 criterion          = { version = "0.5", features = ["html_reports", "async_tokio"] }
 # Deterministic instruction-count lane (benches/icount.rs). Compiles without valgrind; running it

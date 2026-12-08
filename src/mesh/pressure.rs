@@ -19,13 +19,13 @@
 //! |-----------------------------------------|--------|------------------|-------------------|
 //! | announcing (periodic and on change)     | on     | held             | held              |
 //! | dialling of announced strangers         | on     | held             | held              |
-//! | replication feed page (rows per read)   | full   | a quarter, >= 8  | an eighth, >= 4   |
+//! | wait between replication feed pages     | none   | 250 ms           | 1 s               |
 //! | new bulk-plane dials (`mesh_bulk_dial`) | on     | on               | held              |
 //! | new blob pulls                          | on     | on               | held              |
 //!
 //! Held is a wait, never a refusal of a peer: an announce that came due goes
 //! out the moment the hold lifts, a stranger is dialled the moment it lifts,
-//! a smaller page costs more round trips and no row, a bulk dial is asked
+//! a feed page waits and is then read whole, a bulk dial is asked
 //! again on the next keeper pass, and a blob pull answers `PullError::Paused`
 //! for the host to ask again. Each hold is counted by name (tokens below).
 //!
@@ -89,8 +89,12 @@ pub struct ShedPlan {
     pub announce_held: bool,
     /// Dialling of announced strangers is held.
     pub strangers_held: bool,
-    /// The most rows one feed read returns; `None` is the configured page.
-    pub page_cap: Option<usize>,
+    /// The least time between two feed reads of one session, in
+    /// milliseconds; `None` is no wait. The page itself is never made
+    /// smaller: a page has a fixed cost (a feed read, an audience context),
+    /// so a smaller page makes the same walk cost MORE. A lever sheds by
+    /// doing the work later. The identity class's pages never wait.
+    pub page_pause_ms: Option<u64>,
     /// New bulk-plane dials are held.
     pub bulk_dials_held: bool,
     /// New blob pulls are held.
@@ -98,29 +102,28 @@ pub struct ShedPlan {
 }
 
 impl ShedPlan {
-    /// The plan for `tier`, given the configured feed page.
+    /// The plan for `tier`.
     #[must_use]
-    pub fn of(tier: ServiceTier, page_limit: usize) -> Self {
-        let page = |div: usize, floor: usize| (page_limit / div).max(floor).min(page_limit);
+    pub fn of(tier: ServiceTier) -> Self {
         match tier {
             ServiceTier::FullOps => Self {
                 announce_held: false,
                 strangers_held: false,
-                page_cap: None,
+                page_pause_ms: None,
                 bulk_dials_held: false,
                 blob_pulls_held: false,
             },
             ServiceTier::AudioAndFiles => Self {
                 announce_held: true,
                 strangers_held: true,
-                page_cap: Some(page(4, 8)),
+                page_pause_ms: Some(250),
                 bulk_dials_held: false,
                 blob_pulls_held: false,
             },
             ServiceTier::ChatAndContacts => Self {
                 announce_held: true,
                 strangers_held: true,
-                page_cap: Some(page(8, 4)),
+                page_pause_ms: Some(1_000),
                 bulk_dials_held: true,
                 blob_pulls_held: true,
             },
@@ -347,56 +350,54 @@ pub async fn sleep_unless_quiet(d: Duration, quiet: &watch::Receiver<bool>) {
 mod tests {
     use super::*;
 
-    const PAGE: usize = 64;
-
     /// Tier 0 sheds nothing; tier 1 holds announcing and strangers and
     /// lowers the page; tier 2 adds the bulk dials and the blob pulls.
     #[test]
     fn each_tier_sheds_exactly_its_documented_levers() {
-        let t0 = ShedPlan::of(ServiceTier::FullOps, PAGE);
+        let t0 = ShedPlan::of(ServiceTier::FullOps);
         assert_eq!(
             t0,
             ShedPlan {
                 announce_held: false,
                 strangers_held: false,
-                page_cap: None,
+                page_pause_ms: None,
                 bulk_dials_held: false,
                 blob_pulls_held: false
             }
         );
-        let t1 = ShedPlan::of(ServiceTier::AudioAndFiles, PAGE);
+        let t1 = ShedPlan::of(ServiceTier::AudioAndFiles);
         assert_eq!(
             t1,
             ShedPlan {
                 announce_held: true,
                 strangers_held: true,
-                page_cap: Some(16),
+                page_pause_ms: Some(250),
                 bulk_dials_held: false,
                 blob_pulls_held: false
             }
         );
-        let t2 = ShedPlan::of(ServiceTier::ChatAndContacts, PAGE);
+        let t2 = ShedPlan::of(ServiceTier::ChatAndContacts);
         assert_eq!(
             t2,
             ShedPlan {
                 announce_held: true,
                 strangers_held: true,
-                page_cap: Some(8),
+                page_pause_ms: Some(1_000),
                 bulk_dials_held: true,
                 blob_pulls_held: true
             }
         );
     }
 
-    /// The page cap never exceeds the configured page and never reaches zero,
-    /// whatever the page is configured to.
+    /// Catches a lever that makes the same walk cost more: no tier makes a
+    /// feed page smaller (a page has a fixed cost), and a shed tier waits
+    /// between pages, longer at the deeper tier.
     #[test]
-    fn the_page_cap_is_bounded_by_the_page_and_never_zero() {
-        for page in [1, 2, 4, 7, 8, 64, 1_000] {
-            for tier in [ServiceTier::AudioAndFiles, ServiceTier::ChatAndContacts] {
-                let cap = ShedPlan::of(tier, page).page_cap.expect("a cap");
-                assert!(cap >= 1 && cap <= page, "page {page} cap {cap}");
-            }
-        }
+    fn a_shed_tier_waits_between_pages_and_never_shrinks_one() {
+        assert_eq!(ShedPlan::of(ServiceTier::FullOps).page_pause_ms, None);
+        let t1 = ShedPlan::of(ServiceTier::AudioAndFiles).page_pause_ms;
+        let t2 = ShedPlan::of(ServiceTier::ChatAndContacts).page_pause_ms;
+        assert!(t1.is_some_and(|ms| ms > 0));
+        assert!(t2 > t1, "the deeper tier waits longer");
     }
 }

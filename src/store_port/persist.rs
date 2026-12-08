@@ -1928,6 +1928,38 @@ impl StorePort for PersistStore {
         self.concluded_grants_to_impl(voice).await
     }
 
+    async fn may_receive_rows(
+        &self,
+        peer: &PeerRef,
+        rows: &[(StatementId, RowId)],
+    ) -> Result<Vec<MayReceive>, PortError> {
+        // The caller holds each statement's row id (the feed read gave it):
+        // no statement is read back and decoded here to learn it again. One
+        // audience context for the page; each row answered over it, in order.
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dir = self.dir();
+        let ctx = AudienceContext::load(dir.as_ref())
+            .await
+            .map_err(|e| audience_error(&e))?;
+        let key = peer.0.to_string();
+        let mut out = Vec::with_capacity(rows.len());
+        for (_, row) in rows {
+            let row = EngineRowId(row.0);
+            let ans = audience_answer(may_receive_in(dir.as_ref(), &ctx, &row, &key).await)
+                .map_err(|e| audience_error(&e))?;
+            let (m, lacks) = may_receive_from(&ans);
+            if matches!(m, MayReceive::Waiting(_)) {
+                self.audience_waits.fetch_add(1, Ordering::Relaxed);
+                self.audience_lacks
+                    .fetch_add(lacks as u64, Ordering::Relaxed);
+            }
+            out.push(m);
+        }
+        Ok(out)
+    }
+
     async fn may_receive_many(
         &self,
         peer: &PeerRef,

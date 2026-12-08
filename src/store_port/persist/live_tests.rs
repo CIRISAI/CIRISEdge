@@ -809,6 +809,44 @@ async fn store_port_live_the_batched_audience_read_answers_as_the_single_one_in_
         .await
         .unwrap()
         .is_empty());
+    // The same page asked with the row ids the feed gives (no statement is
+    // read back to learn its row): the same Yes and No, row for row. A
+    // statement the store does not hold is a wait either way.
+    let page = n.live.store.since(None, 1_000).await.unwrap();
+    let rows: Vec<(StatementId, RowId)> = page
+        .items
+        .iter()
+        .map(|i| (i.statement_id, i.row_id))
+        .collect();
+    assert!(rows.len() >= 3, "{}", rows.len());
+    let by_id = n
+        .live
+        .store
+        .may_receive_many(&stranger, &rows.iter().map(|(i, _)| *i).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    let by_row = n
+        .live
+        .store
+        .may_receive_rows(&stranger, &rows)
+        .await
+        .unwrap();
+    assert_eq!(by_row, by_id);
+    assert!(by_row.contains(&MayReceive::Yes), "{by_row:?}");
+    let gone = n
+        .live
+        .store
+        .may_receive_rows(&stranger, &[(StatementId([0x5a; 32]), RowId([0x5b; 32]))])
+        .await
+        .unwrap();
+    assert!(matches!(gone[0], MayReceive::Waiting(_)), "{gone:?}");
+    assert!(n
+        .live
+        .store
+        .may_receive_rows(&stranger, &[])
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 /// At persist 38155d63 a key record is placed at commons and a row a held,

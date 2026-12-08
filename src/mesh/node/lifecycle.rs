@@ -56,7 +56,7 @@
 //! table). The ladder lowers one tier at a time after its cooldowns; the dial
 //! tick settles it, so a tier falls on time with no further host call.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -89,8 +89,9 @@ pub(super) struct LifeState {
     pub kick: watch::Sender<u64>,
     /// The load ladder, on the node's clock.
     pub ladder: SharedLadder,
-    /// The most rows one feed read returns; `0` is no cap.
-    pub page_cap: Arc<AtomicUsize>,
+    /// The least time between two feed reads of one session, in
+    /// milliseconds; `0` is no wait.
+    pub page_pause_ms: Arc<AtomicU64>,
     /// New bulk-plane dials are held (the ladder's top tier).
     pub bulk_held: AtomicBool,
     /// The hold was counted this episode.
@@ -114,7 +115,7 @@ impl LifeState {
             quiet: watch::Sender::new(false),
             kick: watch::Sender::new(0),
             ladder: SharedLadder::with_time(LadderConfig::default(), time),
-            page_cap: Arc::new(AtomicUsize::new(0)),
+            page_pause_ms: Arc::new(AtomicU64::new(0)),
             bulk_held: AtomicBool::new(false),
             bulk_held_counted: AtomicBool::new(false),
             dial_parked: AtomicBool::new(false),
@@ -143,10 +144,10 @@ pub(super) fn apply_tier(sh: &Shared, tier: ServiceTier) {
     }
     *applied = tier;
     sh.rec.count(ShedPlan::tier_token(tier), Scope::Node);
-    let plan = ShedPlan::of(tier, sh.driver_cfg.replicate.feed_page_limit);
+    let plan = ShedPlan::of(tier);
     sh.life
-        .page_cap
-        .store(plan.page_cap.unwrap_or(0), Ordering::Relaxed);
+        .page_pause_ms
+        .store(plan.page_pause_ms.unwrap_or(0), Ordering::Relaxed);
     sh.life
         .bulk_held
         .store(plan.bulk_dials_held, Ordering::Release);

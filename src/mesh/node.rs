@@ -4658,7 +4658,7 @@ fn spawn_session(
         // The node's kick (one per resume) and the ladder's page cap.
         dcfg.pulse = Some(DriverPulse {
             kick: sh2.life.kick.subscribe(),
-            page_cap: Arc::clone(&sh2.life.page_cap),
+            page_pause_ms: Arc::clone(&sh2.life.page_pause_ms),
         });
         if sh2.bulk_repl {
             let (book, p) = (Arc::clone(&sh2.bulk), peer.clone());

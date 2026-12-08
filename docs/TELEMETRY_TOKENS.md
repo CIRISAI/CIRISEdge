@@ -365,7 +365,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_load_announce_held` | `src/mesh/dialer.rs` |
 | `mesh_load_blob_pull_paused` | `src/mesh/pressure.rs` |
 | `mesh_load_bulk_dial_held` | `src/mesh/pressure.rs` |
-| `mesh_load_page_lowered` | `src/mesh/driver.rs` |
+| `mesh_load_page_paused` | `src/mesh/driver.rs` |
 | `mesh_load_pressure_critical` | `src/mesh/pressure.rs` |
 | `mesh_load_pressure_normal` | `src/mesh/pressure.rs` |
 | `mesh_load_pressure_warning` | `src/mesh/pressure.rs` |

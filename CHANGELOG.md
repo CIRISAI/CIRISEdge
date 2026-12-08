@@ -25,6 +25,17 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
     different one and stays unanswered by persist, so the running call's roster decides as
     before. An announced node's address is anyone's; a media link is not.
   - Needs the host to set a facilitator (`RnsConfig.direct`, `WireConfig.direct`).
+- **The load lever on a feed walk waits between pages; it no longer shrinks the page** (#1093).
+  A page has a fixed cost (a feed read, an audience context), so a quarter page made the same
+  walk cost several times more exactly when the node was loaded, which kept it loaded. At a shed
+  tier a session now reads its next page no sooner than 250 ms (tier 1) or 1 s (tier 2) after
+  its last, and reads it whole. The identity class's pages never wait.
+  `ShedPlan::page_cap` is now `page_pause_ms`, `ShedPlan::of` takes the tier alone,
+  `DriverPulse::page_cap` is `page_pause_ms`, and the token `mesh_load_page_lowered` is
+  `mesh_load_page_paused`.
+- **A feed page's audience read does not read each statement back** (#1093). The adapter read
+  and decoded every statement of a page again to learn a row id the feed read had just given.
+  New `StorePort::may_receive_rows(peer, &[(statement, row)])`; the session uses it.
 - **A recipient claim honoured unchecked is checked again** (#1089). A claim to an id the store
   held nothing about was honoured for the life of the link, even after the key's record or the
   room's rows landed. It is now put to the store again once the store has changed (and no

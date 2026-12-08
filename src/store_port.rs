@@ -1336,6 +1336,22 @@ pub trait StorePort: Send + Sync + 'static {
         Ok(out)
     }
 
+    /// [`may_receive_many`](Self::may_receive_many) for statements whose row
+    /// id the caller already holds (a feed page gives it, and so does a
+    /// re-ask of a row once refused): the store need not read each statement
+    /// again to learn its row. One answer per item, in the same order. A row
+    /// the store no longer holds is a wait.
+    ///
+    /// The default drops the row ids and asks by statement id.
+    async fn may_receive_rows(
+        &self,
+        peer: &PeerRef,
+        rows: &[(StatementId, RowId)],
+    ) -> Result<Vec<MayReceive>, PortError> {
+        let ids: Vec<StatementId> = rows.iter().map(|(id, _)| *id).collect();
+        self.may_receive_many(peer, &ids).await
+    }
+
     /// Whether `peer` may be sent the statement `id`. Asked every time.
     ///
     /// Waits on: persist `ask::audience::may_receive` (answers yes or a wait; no `No` at this pin). The default answers `Unavailable` (a wait), never a

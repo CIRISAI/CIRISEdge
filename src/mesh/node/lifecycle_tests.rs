@@ -392,8 +392,9 @@ async fn set_load_pressure_sheds_exactly_each_tiers_levers_and_normal_restores_t
         ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
     })
     .await;
-    let page = ma.sh.driver_cfg.replicate.feed_page_limit;
-    let cap = |m: &MeshHandle| m.sh.life.page_cap.load(Ordering::Relaxed);
+    // The ladder's lever on a feed walk is a wait between pages, never a
+    // smaller page (a page has a fixed cost).
+    let cap = |m: &MeshHandle| m.sh.life.page_pause_ms.load(Ordering::Relaxed);
     let blobs = ma.blobs().expect("blob plane");
     let (row_1, row_2, row_3) = (RowId([7; 32]), RowId([8; 32]), RowId([9; 32]));
 
@@ -409,7 +410,7 @@ async fn set_load_pressure_sheds_exactly_each_tiers_levers_and_normal_restores_t
         ServiceTier::AudioAndFiles
     );
     step(&clock, 200).await;
-    assert_eq!(cap(&ma), (page / 4).max(8).min(page));
+    assert_eq!(cap(&ma), 250);
     assert!(!ma.sh.life.bulk_held.load(Ordering::Acquire));
     assert!(!matches!(
         blobs.pull(row_1, None).await,
@@ -443,7 +444,7 @@ async fn set_load_pressure_sheds_exactly_each_tiers_levers_and_normal_restores_t
         ServiceTier::ChatAndContacts
     );
     step(&clock, 200).await;
-    assert_eq!(cap(&ma), (page / 8).max(4).min(page));
+    assert_eq!(cap(&ma), 1_000);
     assert!(ma.sh.life.bulk_held.load(Ordering::Acquire));
     assert!(matches!(
         blobs.pull(row_2, None).await,
@@ -480,7 +481,7 @@ async fn set_load_pressure_sheds_exactly_each_tiers_levers_and_normal_restores_t
         Err(PullError::Paused)
     ));
     assert!(!ma.knows_peer(&c.me), "strangers are still held at tier 1");
-    assert_eq!(cap(&ma), (page / 4).max(8).min(page));
+    assert_eq!(cap(&ma), 250);
     step_by(&clock, 119_000, 100).await;
     assert_eq!(
         ma.service_tier(),
@@ -489,7 +490,7 @@ async fn set_load_pressure_sheds_exactly_each_tiers_levers_and_normal_restores_t
     );
     step_by(&clock, 2_000, 100).await;
     assert_eq!(ma.service_tier(), ServiceTier::FullOps);
-    assert_eq!(cap(&ma), 0, "the page is back");
+    assert_eq!(cap(&ma), 0, "the wait is gone");
     // The holds lifted: the stranger is dialled, the held announce went out.
     until(
         &clock,
