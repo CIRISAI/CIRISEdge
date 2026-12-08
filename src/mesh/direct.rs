@@ -7,13 +7,13 @@
 //! to, when, the tie-break, retries, acceptance, retirement, the upgrade
 //! guard. It is a pure core: events in, actions out, a clock passed in, every
 //! table bounded. It reads no store and opens no socket; the caller asks the
-//! store (`StorePort::may_show_route`) when told [`DirectAction::AskStanding`]
+//! store (`StorePort::may_go_direct`) when told [`DirectAction::AskStanding`]
 //! and feeds the answer back.
 //!
 //! # Rules
 //!
 //! - **D1** One predicate gates every proposal, every answer and every
-//!   escalation: the store's `may_show_route`, as [`Standing`].
+//!   escalation: the store's `may_go_direct`, as [`Standing`].
 //! - **D2** A link is proposed on only when attributed and
 //!   [`PathKind::Forwarded`]. A neighbour or a direct link never is.
 //! - **D3** The link's initiator proposes. The responder yields for
@@ -70,6 +70,17 @@ pub use super::link::{DirectFailure, PathKind};
 /// `reject_direct_link` takes no reason today).
 pub const REJECT_NOT_YET: u8 = 0x13;
 
+/// A link was attributed on a forwarded path: the only kind proposed on (D2).
+pub const SEEN_FORWARDED: &str = "direct_link_seen_forwarded";
+/// A link was attributed to a neighbour: nothing to move, never proposed on.
+pub const SEEN_NEIGHBOUR: &str = "direct_link_seen_neighbour";
+/// A link was attributed already on a direct path.
+pub const SEEN_DIRECT: &str = "direct_link_seen_direct";
+/// A link was attributed with no path known to its peer: never proposed on.
+pub const SEEN_UNKNOWN: &str = "direct_link_seen_unknown";
+/// A proposer's store could not say whether the link may go direct: nothing
+/// is proposed, and it is asked again at the recheck cadence.
+pub const STANDING_WAITING: &str = "direct_standing_waiting";
 /// A proposal skipped because the peer has no standing (D1).
 pub const SKIPPED_NO_STANDING: &str = "direct_skipped_no_standing";
 /// A retry dropped because the peer no longer has standing (D5).
@@ -89,6 +100,11 @@ pub const REQUEST_UNATTRIBUTED: &str = "direct_request_unattributed";
 /// A request refused because the peer already has a proposal in flight or a
 /// direct path.
 pub const REQUEST_BUSY: &str = "direct_request_busy";
+/// A request was taken on a link whose path this node does not know (it is
+/// the link's responder and holds no path to the proposer yet). The request
+/// is the proposer's word that the link is forwarded; it is answered by the
+/// store like any other.
+pub const REQUEST_PATH_UNKNOWN: &str = "direct_request_path_unknown";
 /// A held request answered "not yet" at its deadline.
 pub const REQUEST_NOT_YET: &str = "direct_request_not_yet";
 /// A held request refused at its deadline.
@@ -201,7 +217,7 @@ impl From<&MayShow> for Standing {
     }
 }
 
-/// Read a store's answer to `may_show_route` as the core's [`Standing`]. A
+/// Read a store's answer to `may_go_direct` as the core's [`Standing`]. A
 /// store that cannot answer reads as `Waiting`: never `No` (a wait is not a
 /// refusal) and never `Yes` (nothing is shown on a guess).
 #[must_use]
@@ -345,7 +361,7 @@ impl DirectEvent {
 /// What the core asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirectAction {
-    /// Ask the store `may_show_route(me, peer)` and feed back a
+    /// Ask the store `may_go_direct(me, peer)` and feed back a
     /// [`DirectEvent::Standing`]. An unavailable store answers `Waiting`.
     AskStanding {
         /// The peer.
@@ -738,6 +754,15 @@ impl DirectLinks {
         if let Some(p) = self.peers.get_mut(peer) {
             p.links.push(link);
         }
+        // Why a link is or is not proposed on is counted, never silent.
+        out.push(DirectAction::Count {
+            token: match path {
+                PathKind::Forwarded { .. } => SEEN_FORWARDED,
+                PathKind::Neighbour => SEEN_NEIGHBOUR,
+                PathKind::Direct => SEEN_DIRECT,
+                PathKind::Unknown => SEEN_UNKNOWN,
+            },
+        });
         out.push(DirectAction::PathIs { link, path });
         if path == PathKind::Direct {
             if matches!(
@@ -895,7 +920,14 @@ impl DirectLinks {
             self.phase_of(&peer),
             Some(Phase::Proposing { .. } | Phase::Accepting { .. } | Phase::Direct { .. })
         );
-        if busy || self.links.get(&link).is_some_and(|l| !is_forwarded(l.path)) {
+        // A link this node KNOWS is a neighbour's or already direct has
+        // nothing to move. A link whose path it does not know is not that: a
+        // responder often holds no path to the proposer in the first seconds
+        // of a link, and refusing it as busy cost the proposer a doubled
+        // backoff for a link that could go direct.
+        let path = self.links.get(&link).map(|l| l.path);
+        let nothing_to_move = matches!(path, Some(PathKind::Neighbour | PathKind::Direct));
+        if busy || nothing_to_move {
             out.push(DirectAction::Count {
                 token: REQUEST_BUSY,
             });
@@ -904,6 +936,11 @@ impl DirectLinks {
                 verdict: Verdict::Reject,
             });
             return;
+        }
+        if path == Some(PathKind::Unknown) {
+            out.push(DirectAction::Count {
+                token: REQUEST_PATH_UNKNOWN,
+            });
         }
         if self.held.len() >= self.cfg.max_held_requests {
             out.push(DirectAction::Count { token: HELD_FULL });
@@ -1116,6 +1153,9 @@ impl DirectLinks {
                         self.set_phase(peer, Phase::Idle);
                     }
                     Standing::Waiting => {
+                        out.push(DirectAction::Count {
+                            token: STANDING_WAITING,
+                        });
                         let at = self.now.saturating_add(self.cfg.standing_recheck_ms);
                         self.set_phase(
                             peer,

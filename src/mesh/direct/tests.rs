@@ -194,6 +194,14 @@ fn a_neighbour_link_and_a_direct_link_are_never_proposed_on() {
         let a = d.on(attr(u64::from(n) + 1, n, true, path, 10));
         assert!(asks(&a).is_empty(), "{path:?}: no question asked");
         assert!(proposes(&a).is_empty(), "{path:?}: nothing proposed");
+        // Why nothing was proposed is counted by the kind of link.
+        let seen = match path {
+            PathKind::Neighbour => SEEN_NEIGHBOUR,
+            PathKind::Direct => SEEN_DIRECT,
+            _ => SEEN_UNKNOWN,
+        };
+        assert_eq!(count(&a, seen), 1, "{path:?}: its kind is counted");
+        assert_eq!(count(&a, SEEN_FORWARDED), 0, "{path:?}");
         if path == PathKind::Neighbour {
             assert_eq!(wake(&a), None, "{path:?}: nothing pending");
         }
@@ -262,6 +270,49 @@ fn a_request_from_the_initiator_cancels_the_responders_yield() {
     });
     assert!(proposes(&a).is_empty());
     assert_eq!(d.state(&peer(1)), Some(PeerDirect::Direct));
+}
+
+/// Catches a responder that refuses a proposal as busy because it does not
+/// know the path to the proposer yet (the first seconds of a link): the
+/// proposer booked a refusal and doubled its backoff for a link that could go
+/// direct. A request on an unknown path is counted and answered by the store;
+/// a request on a link known to be a neighbour's is still busy.
+#[test]
+fn a_request_on_a_link_whose_path_is_unknown_is_answered_by_the_store_not_refused_as_busy() {
+    let mut d = DirectLinks::new(cfg());
+    d.on(attr(1, 1, false, PathKind::Unknown, 0));
+    let a = d.on(DirectEvent::Requested {
+        link: h(1),
+        now_ms: 10,
+    });
+    assert_eq!(count(&a, REQUEST_BUSY), 0);
+    assert_eq!(count(&a, REQUEST_PATH_UNKNOWN), 1);
+    assert!(answers(&a).is_empty(), "held for the store's answer");
+    assert_eq!(asks(&a), vec![peer(1)]);
+    let a = d.on(answer(1, Standing::Yes, 20));
+    assert_eq!(answers(&a), vec![(h(1), Verdict::Accept)]);
+    // The store's No is still a refusal on such a link.
+    let mut d = DirectLinks::new(cfg());
+    d.on(attr(1, 1, false, PathKind::Unknown, 0));
+    d.on(DirectEvent::Requested {
+        link: h(1),
+        now_ms: 10,
+    });
+    let a = d.on(answer(1, Standing::No, 20));
+    assert!(answers(&a).is_empty(), "held to its deadline");
+    let a = d.on(tick(10 + 4_000));
+    assert_eq!(answers(&a), vec![(h(1), Verdict::Reject)]);
+    assert_eq!(count(&a, REQUEST_REFUSED_NO_STANDING), 1);
+    // A neighbour's link has nothing to move.
+    let mut d = DirectLinks::new(cfg());
+    d.on(attr(1, 1, false, PathKind::Neighbour, 0));
+    let a = d.on(DirectEvent::Requested {
+        link: h(1),
+        now_ms: 10,
+    });
+    assert_eq!(answers(&a), vec![(h(1), Verdict::Reject)]);
+    assert_eq!(count(&a, REQUEST_BUSY), 1);
+    assert_eq!(count(&a, REQUEST_PATH_UNKNOWN), 0);
 }
 
 /// D4. Catches a core that proposes a second time to a peer on another link
@@ -768,9 +819,14 @@ fn a_store_that_is_unavailable_reads_as_waiting_and_never_as_no() {
     // In the core: Waiting proposes nothing, counts no refusal, and is asked
     // again at the recheck cadence until the store says.
     let mut d = DirectLinks::new(cfg());
-    d.on(attr(1, 1, true, FWD, 0));
+    let a = d.on(attr(1, 1, true, FWD, 0));
+    assert_eq!(count(&a, SEEN_FORWARDED), 1, "a forwarded link is counted");
+    // The same link attributed again is not a second link.
+    let a = d.on(attr(1, 1, true, FWD, 5));
+    assert_eq!(count(&a, SEEN_FORWARDED), 0);
     let a = d.on(answer(1, Standing::Waiting, 10));
     assert!(proposes(&a).is_empty());
+    assert_eq!(count(&a, STANDING_WAITING), 1, "a wait is counted");
     assert_eq!(count(&a, SKIPPED_NO_STANDING), 0);
     assert_eq!(count(&a, RETRY_DROPPED_NO_STANDING), 0);
     assert_eq!(d.state(&peer(1)), Some(PeerDirect::Asking));

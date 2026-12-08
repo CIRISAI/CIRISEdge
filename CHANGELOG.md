@@ -2,6 +2,49 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.2.2
+
+Pinned to persist v62.5.2. A privacy fix to direct links; no wire change.
+
+### Fixed
+- **A link goes direct only after the node's person has accepted the contact (#1100).** Since
+  47.2.0 the direct-link predicate was the audience of the node's route rows, and an announced
+  node's route row is anyone's. So an announced node behind NAT proposed to, and accepted a
+  direct link from, any node that reached it through a relay, and the punch showed that node
+  its public address: a person who only held another's code learned their address before they
+  said yes. The address a punch shows is on no row, so the route rows' audience was never its
+  rule. The core now asks `StorePort::may_go_direct(me, peer)`, which the persist adapter
+  answers from `ask::reads::may_show_address` (persist 62.5.2):
+  - Yes for a node of the same person, for a peer this node's person added or accepted, and for
+    a co-member of a room;
+  - No for anyone else, an announced node included;
+  - each end answers for whom its own person addressed, and a punch needs both ends, so nothing
+    opens until the responder's person has accepted.
+
+  **47.2.0 and 47.2.1 must not run on a person's node with direct links on.** A seat is not
+  affected: it is publicly addressed and its links are not forwarded.
+
+- **A responder that does not know the path to the proposer no longer answers "busy".** In
+  the first seconds of a link its responder often holds no path to the other node, so the
+  link's kind is unknown. A proposal arriving then was refused as busy, and the proposer
+  booked a refusal and doubled its 60 s backoff for a link that could go direct. The request is
+  now answered by the store like any other and counted `direct_request_path_unknown`; a link
+  known to be a neighbour's or already direct is still busy.
+
+### Added
+- **Why a link is not proposed on is counted.** At attribution the direct-link core counts the
+  link's path: `direct_link_seen_forwarded` (the only kind proposed on),
+  `direct_link_seen_neighbour`, `direct_link_seen_direct`, `direct_link_seen_unknown`. A
+  proposer whose own store cannot say counts `direct_standing_waiting` each time it asks.
+  Before, a node that never proposed counted nothing at all.
+
+### Changed
+- `StorePort::may_show_route` is gone; `may_go_direct` takes its place with a different
+  meaning. A host with its own store port answers the new question or inherits the default
+  (`may_show_address`).
+- **Persist 62.5.2** (`ask::reads::may_show_address`; `may_show_route` unchanged and no longer
+  a gate).
+
 ## 47.2.1
 
 Pinned to persist v62.5.1. One fix to the mailbox's claim check; no wire change.

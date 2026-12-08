@@ -834,16 +834,16 @@ async fn nat_probe_event_carries_the_class_and_evidence_and_never_an_address() {
 /// Catches a node on the real store that never goes direct: the wire asked
 /// the call plane's read (`may_show_address`), which the persist adapter
 /// cannot answer, so every standing read was a wait and nothing was ever
-/// proposed. A wire that knows its node asks `may_show_route(me, peer)`:
-/// "may this node's address be shown to that peer".
+/// proposed. A wire that knows its node asks `may_go_direct(me, peer)`:
+/// "may a link between this node and that peer go direct".
 #[tokio::test(start_paused = true)]
 async fn a_wire_that_knows_its_node_asks_whether_its_address_may_be_shown() {
-    /// Answers the route read alone, and Yes for one pair alone. The call
+    /// Answers the direct read alone, and Yes for one pair alone. The call
     /// plane's read is the port's default: unavailable, a wait.
     struct RouteOnly(Mutex<Vec<(PeerRef, PeerRef)>>);
     #[async_trait]
     impl StorePort for RouteOnly {
-        async fn may_show_route(&self, me: &PeerRef, peer: &PeerRef) -> Result<MayShow, PortError> {
+        async fn may_go_direct(&self, me: &PeerRef, peer: &PeerRef) -> Result<MayShow, PortError> {
             self.0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -271,56 +271,198 @@ async fn persist_adapter_a_person_whose_nodes_the_store_does_not_know_is_not_ans
     );
 }
 
-/// Catches a NATed pair that never goes direct on the real store: the
-/// direct-link core's one predicate, "may this node's address be shown to
-/// that peer", was unanswerable (a wait, so nothing was ever proposed). The
-/// adapter answers it from persist's `may_show_route` (CC 5.4.6): a peer may
-/// be shown the address when it may receive one of the node's own standing
-/// route rows.
+/// Put one statement into a store as it stands (no admission door).
+async fn keep(store: &crate::store_port::persist::PersistStore, statement: &[u8]) {
+    store
+        .engine
+        .put_edition2_statement(statement, None)
+        .await
+        .expect("kept");
+}
+
+/// `owner` binds `node` at `scope` (the node voices it too), kept in `store`.
+async fn bind_at(
+    store: &crate::store_port::persist::PersistStore,
+    owner: &RealNode,
+    node: &RealNode,
+    scope: &BindingScope<'_>,
+) {
+    let (kid_o, iss_o) = signer_identity(&owner.signer).await.expect("identity");
+    let (kid_n, iss_n) = signer_identity(&node.signer).await.expect("identity");
+    let draft = owner_binding(
+        &Pen {
+            kid: kid_o,
+            iss: iss_o,
+        },
+        &node.key,
+        &["infra:serve".to_owned()],
+        scope,
+        now_ms(),
+    )
+    .expect("a binding");
+    let by_owner = owner.store.engine.sign_draft(&draft).await.expect("owner");
+    let voice = further_voice(
+        &by_owner,
+        &Pen {
+            kid: kid_n,
+            iss: iss_n,
+        },
+    )
+    .expect("node voice draft");
+    let by_node = node.store.engine.sign_draft(&voice).await.expect("node");
+    keep(store, &by_owner).await;
+    keep(store, &by_node).await;
+}
+
+/// `owner` addresses a binding of its node `node` to `contact` (at `self`,
+/// the node voices it): what a person writes when it adds or accepts a
+/// contact. Kept in `store`.
+async fn address_to(
+    store: &crate::store_port::persist::PersistStore,
+    owner: &RealNode,
+    node: &RealNode,
+    contact: &str,
+) {
+    use ciris_persist::ask::produce::{owner_binding_for, Addressed};
+    let (kid_o, iss_o) = signer_identity(&owner.signer).await.expect("identity");
+    let (kid_n, iss_n) = signer_identity(&node.signer).await.expect("identity");
+    let draft = owner_binding_for(
+        &Pen {
+            kid: kid_o,
+            iss: iss_o,
+        },
+        &node.key,
+        &["infra:serve".to_owned()],
+        &BindingScope::SelfScope,
+        Some(&Addressed {
+            contact,
+            contact_code: Some("CIRIS-V4-ADDRESS"),
+        }),
+        now_ms(),
+    )
+    .expect("an addressed binding");
+    let by_owner = owner.store.engine.sign_draft(&draft).await.expect("owner");
+    let voice = further_voice(
+        &by_owner,
+        &Pen {
+            kid: kid_n,
+            iss: iss_n,
+        },
+    )
+    .expect("node voice draft");
+    let by_node = node.store.engine.sign_draft(&voice).await.expect("node");
+    keep(store, &by_owner).await;
+    keep(store, &by_node).await;
+}
+
+/// Would catch a node that shows its address before its person said yes
+/// (CIRISEdge#1100): an ANNOUNCED node's route row is anyone's, and the
+/// direct-link predicate once read that audience, so a node behind NAT
+/// accepted a direct link, and with it showed its public address, to anyone
+/// who held its code. On P's announced node NB, the question "may this link
+/// go direct" is:
+///
+/// - No for a stranger's node, and still No after that stranger ADDED P (what
+///   the other side addressed opens nothing here);
+/// - Yes once P accepted (P's own binding addressed to A), for A's node and
+///   for no other person's;
+/// - Yes for P's own second node, with no contact row at all.
 #[tokio::test]
-async fn persist_adapter_a_nodes_address_is_shown_to_whom_its_route_rows_reach() {
+async fn persist_adapter_a_link_goes_direct_only_with_whom_the_nodes_person_chose() {
     use crate::store_port::MayShow;
-    let (s, u, c, _, _) = serving().await;
-    let (node_c, node_s, person) = (
-        PeerRef::new(&c.key),
-        PeerRef::new(&s.key),
-        PeerRef::new(&u.key),
-    );
-    // C announced its route at `federation`: its address is anyone's. Asked
-    // of C's own store (the node deciding), and of S's, which holds the row.
-    for (store, held_by) in [
-        (&c.store, "its own store"),
-        (&s.store, "a store that holds its route"),
-    ] {
-        assert_eq!(
-            store.may_show_route(&node_c, &stranger()).await.unwrap(),
-            MayShow::Yes,
-            "an announced node is shown to a stranger ({held_by})"
-        );
-        assert_eq!(
-            store.may_show_route(&node_c, &node_s).await.unwrap(),
-            MayShow::Yes,
-            "and to another node ({held_by})"
-        );
+    let p = real_node_as(0xa0, "user").await;
+    let nb = real_node(0xa1).await;
+    let nd = real_node(0xa2).await;
+    let a = real_node_as(0xa3, "user").await;
+    let na = real_node(0xa4).await;
+    let nc = real_node(0xa5).await;
+    let store = &nb.store;
+    for x in [&p, &nd, &a, &na, &nc] {
+        keep(store, &x.record).await;
     }
-    // S holds no route row of the person's key (a person has no route of
-    // their own; they are reached through their node): nothing to show.
-    assert_eq!(
-        s.store.may_show_route(&person, &stranger()).await.unwrap(),
-        MayShow::No,
-        "a key with no route row held shows no address"
+    bind_at(store, &p, &nb, &BindingScope::Federation).await;
+    bind_at(store, &p, &nd, &BindingScope::Federation).await;
+    bind_at(store, &a, &na, &BindingScope::Federation).await;
+    let (me, second, contact, other) = (
+        PeerRef::new(&nb.key),
+        PeerRef::new(&nd.key),
+        PeerRef::new(&na.key),
+        PeerRef::new(&nc.key),
     );
     assert_eq!(
-        s.store.may_show_route(&stranger(), &node_c).await.unwrap(),
+        store.may_go_direct(&me, &contact).await.unwrap(),
         MayShow::No,
-        "nor does a key the store has never heard of"
+        "an announced node goes direct with no stranger's node"
     );
-    // The call plane's question is a different one and has no persist read:
-    // it stays a wait, so a media link is never opened on the address rule.
+    assert_eq!(
+        store.may_go_direct(&me, &stranger()).await.unwrap(),
+        MayShow::No,
+        "nor with a key the store has never heard of"
+    );
+    // A adds P: A's binding of NA, addressed to P, lands on P's node.
+    address_to(store, &a, &na, &p.key).await;
+    assert_eq!(
+        store.may_go_direct(&me, &contact).await.unwrap(),
+        MayShow::No,
+        "the other side adding this person opens nothing here"
+    );
+    // P accepts: P's own binding of NB, addressed to A.
+    address_to(store, &p, &nb, &a.key).await;
+    assert_eq!(
+        store.may_go_direct(&me, &contact).await.unwrap(),
+        MayShow::Yes,
+        "after this node's person accepted"
+    );
+    assert_eq!(
+        store.may_go_direct(&me, &other).await.unwrap(),
+        MayShow::No,
+        "another person's node is still a stranger"
+    );
+    assert_eq!(
+        store.may_go_direct(&me, &second).await.unwrap(),
+        MayShow::Yes,
+        "the person's own second node, with no contact row"
+    );
+    // The call plane's question has no persist read: it stays a wait.
     assert!(matches!(
-        s.store.may_show_address(&node_c).await,
+        store.may_show_address(&contact).await,
         Err(crate::store_port::PortError::Unavailable(_))
     ));
+}
+
+/// Would catch the day-one flow of two people who do NOT announce: A's node
+/// NA is bound at `self`, so P's node holds A's ownership of NA only through
+/// the binding A addressed to P. The punch's peer is a NODE key and the
+/// contact is a PERSON key, so the read has to walk NA to A through that one
+/// addressed binding. Before P accepts it is not Yes; after, it is.
+#[tokio::test]
+async fn persist_adapter_an_unannounced_contacts_node_goes_direct_after_acceptance() {
+    use crate::store_port::MayShow;
+    let p = real_node_as(0xb0, "user").await;
+    let nb = real_node(0xb1).await;
+    let a = real_node_as(0xb2, "user").await;
+    let na = real_node(0xb3).await;
+    let store = &nb.store;
+    for x in [&p, &a, &na] {
+        keep(store, &x.record).await;
+    }
+    // P's node is unannounced too: bound at `self`.
+    bind_at(store, &p, &nb, &BindingScope::SelfScope).await;
+    let (me, contact) = (PeerRef::new(&nb.key), PeerRef::new(&na.key));
+    // A adds P. That addressed binding is all P's node holds of who owns NA.
+    address_to(store, &a, &na, &p.key).await;
+    let before = store.may_go_direct(&me, &contact).await;
+    assert!(
+        !matches!(before, Ok(MayShow::Yes)),
+        "not before this node's person accepted: {before:?}"
+    );
+    // P accepts: P's binding of NB addressed to A's PERSON key.
+    address_to(store, &p, &nb, &a.key).await;
+    assert_eq!(
+        store.may_go_direct(&me, &contact).await.unwrap(),
+        MayShow::Yes,
+        "after acceptance, the contact's node is reached through its person"
+    );
 }
 
 /// Would catch a node code that needs more than its node's rows: one fetch for

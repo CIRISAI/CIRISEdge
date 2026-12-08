@@ -56,7 +56,7 @@ use ciris_persist::ask::audience::{
 };
 use ciris_persist::ask::hello::{route_admission_set, AdmissionSet, HelloError};
 use ciris_persist::ask::reads::{
-    feed_item, may_show_route as engine_may_show_route, node_routes_changed_since,
+    feed_item, may_show_address as engine_may_show_address, node_routes_changed_since,
     FeedClass as EngineFeedClass, NodesAt, ReadError, RouteAnswer as EngineRoute, ShowError,
 };
 use ciris_persist::ask::route::{
@@ -648,8 +648,8 @@ pub fn may_receive_from(a: &EngineMayReceive) -> (MayReceive, usize) {
     }
 }
 
-/// The engine's answer to "may this node's address be shown to that peer"
-/// (`ask::reads::may_show_route`) as the port's. `Undecided` (the store holds
+/// The engine's audience answer to a "may this be shown to that peer"
+/// question as the port's. `Undecided` (the store holds
 /// rows it cannot order) and `Waiting` are both a wait: never a `No`, never a
 /// `Yes`. A wait names the first row lacked.
 #[must_use]
@@ -2032,13 +2032,19 @@ impl StorePort for PersistStore {
             .collect()
     }
 
-    async fn may_show_route(&self, me: &PeerRef, peer: &PeerRef) -> Result<MayShow, PortError> {
+    /// Persist's `ask::reads::may_show_address` (v62.5.2): Yes for a node of
+    /// `me`'s own person, for a peer `me`'s person added or accepted (a live
+    /// owner binding addressed to it), and for a peer in the audience of one
+    /// of `me`'s standing route rows placed at a room, at `self` or addressed.
+    /// A route row placed for everyone does not count: the route rows'
+    /// audience (`may_show_route`) is Yes to anyone for an announced node.
+    async fn may_go_direct(&self, me: &PeerRef, peer: &PeerRef) -> Result<MayShow, PortError> {
         let dir = self.dir();
         let ctx = AudienceContext::load(dir.as_ref())
             .await
             .map_err(|e| audience_error(&e))?;
         let (me, peer) = (me.0.to_string(), peer.0.to_string());
-        match engine_may_show_route(dir.as_ref(), &ctx, &me, &peer).await {
+        match engine_may_show_address(dir.as_ref(), &ctx, &me, &peer).await {
             Ok(a) => Ok(may_show_from(&a)),
             // A wait raised as an error is the answer it is (#1079).
             Err(ShowError::Audience(AudienceError::Waiting { lacks })) => {

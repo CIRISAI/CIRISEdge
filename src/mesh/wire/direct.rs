@@ -473,8 +473,9 @@ impl DirectWireTask {
     }
 
     /// Name this node. With it the standing read is the store's
-    /// `may_show_route(me, peer)` ("may `me`'s address be shown to `peer`");
-    /// without it, `may_show_address(peer)` (an in-memory store's one table).
+    /// `may_go_direct(me, peer)` ("may a link between `me` and `peer` go
+    /// direct"); without it, `may_show_address(peer)` (an in-memory store's
+    /// one table).
     #[must_use]
     pub fn with_me(mut self, me: PeerRef) -> Self {
         self.me = Some(me);
@@ -778,7 +779,7 @@ impl DirectWireTask {
                     // An unavailable store reads as Waiting, never No and
                     // never Yes.
                     let read = match &me {
-                        Some(me) => store.may_show_route(me, &peer).await,
+                        Some(me) => store.may_go_direct(me, &peer).await,
                         None => store.may_show_address(&peer).await,
                     };
                     let answer = standing_of(&read);

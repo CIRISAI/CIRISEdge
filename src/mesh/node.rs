@@ -3696,8 +3696,7 @@ enum Standing {
 }
 
 /// `may_show_address` rules when it answers. When it cannot (the real store:
-/// persist names no read for it, and the route read `may_show_route` is not
-/// it, since an announced node's address is anyone's) the caller knows the call's room and asks the store's
+/// persist names no read for it) the caller knows the call's room and asks the store's
 /// own `room_member(room, peer)`: a member is dialled, a non-member is not, and
 /// a store that cannot say yet is a wait. A room that names no group is a wait.
 async fn media_caller_standing(
