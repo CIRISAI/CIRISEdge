@@ -985,6 +985,87 @@ pub struct PeerSession {
     last_wake: Option<u64>,
 }
 
+/// What a node keeps of an ended [`PeerSession`] so the peer's next link
+/// resumes where it left off: the cursors and pass positions, a fixed size,
+/// and no id set by construction ([`PeerSession::into_kept`] says where each
+/// dropped set is found again). Losing one is losing only the position: the
+/// peer's next session starts from the feed's start, as a new peer's does.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // the session's own flags, as kept
+pub struct KeptSession {
+    peer: PeerRef,
+    now: u64,
+    cursor: Option<Cursor>,
+    high_water: Option<Cursor>,
+    unrefreshed: Option<(u64, Option<Cursor>)>,
+    readv_from: Option<Cursor>,
+    readv_started: bool,
+    readv_due: u64,
+    readv_interval: u64,
+    in_pass: bool,
+    passes_run: u64,
+    single_floor: Option<Cursor>,
+    single_floor_next: Option<Cursor>,
+    single_seen: u64,
+    single_slice_ord: u64,
+    slice_pos: [Option<Cursor>; 3],
+    slice_left: [Option<usize>; 3],
+    young_floor: [Option<Cursor>; 3],
+    floor_next: [Option<Cursor>; 3],
+    slice_turn: u8,
+    wrapped: [bool; 3],
+    cycle_passes: u64,
+    last_cycle_passes: u64,
+    #[allow(clippy::option_option)]
+    drop_rewind: Option<Option<Cursor>>,
+    drop_rewind_at: u64,
+    rewind_due: bool,
+    rewind_applied_at: Option<u64>,
+    feed_more: bool,
+    per_class: bool,
+    cclass: [Option<Cursor>; 3],
+    class_more: [bool; 3],
+    hw_class: [Option<Cursor>; 3],
+    withheld_seq: u64,
+    withheld_overflow: bool,
+    reask_wanted: bool,
+    link_rate: Option<u32>,
+    reask_last_ms: Option<u64>,
+    reask_fruitless: u32,
+    reask_found: bool,
+    last_row_ms: u64,
+    change_gen: u64,
+    next_batch: u64,
+}
+
+impl KeptSession {
+    /// The peer it was kept for.
+    #[must_use]
+    pub fn peer(&self) -> &PeerRef {
+        &self.peer
+    }
+
+    /// Bytes this entry holds: its fixed size and the peer's name.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.peer.0.len()
+    }
+
+    /// Whether the dropped `No` ids are to be found by re-walking the feed.
+    #[must_use]
+    pub fn rewalk_owed(&self) -> bool {
+        self.withheld_overflow
+    }
+
+    /// Where the feed is to be read again from for dropped `Waiting` items
+    /// (`None` when no read is owed; `Some(None)` is the feed's start).
+    #[must_use]
+    #[allow(clippy::option_option)]
+    pub fn reread_from(&self) -> Option<Option<Cursor>> {
+        self.drop_rewind
+    }
+}
+
 impl PeerSession {
     /// A session with `peer`, link down, cursor at the start of the feed.
     pub fn new(peer: PeerRef, cfg: ReplicateConfig) -> Self {
@@ -1073,6 +1154,319 @@ impl PeerSession {
             serving: 0,
             last_wake: None,
         }
+    }
+
+    /// What a resume needs of this session, and nothing else: the cursors and
+    /// pass positions. Every id set is dropped here, so a node that keeps one
+    /// of these per peer that ever connected holds a fixed-size entry per
+    /// peer, not the megabytes a whole session holds.
+    ///
+    /// What a dropped set held is found again, each by a path the session
+    /// already has:
+    ///
+    /// * Ids the store answered `No` for (`withheld`) mark the kept session
+    ///   overflowed, so its next re-ask pass re-walks the feed from its first
+    ///   advertised page instead (the documented price of an overflow, at
+    ///   most a fresh session's first walk).
+    /// * `Waiting` items (`retry`) mark the feed to be read again from that
+    ///   same page, on the slow timer or a store change, as a full retry set
+    ///   does.
+    /// * What this node wanted and had not taken (`owed`, `backlog`,
+    ///   `owed_checking`, `checking`, `wanted`) is advertised again by the
+    ///   peer: its session repeats every page it advertised, the whole
+    ///   history over a cycle of passes, for as long as it lives (and from the
+    ///   feed's start when the peer's own kept session is gone).
+    /// * Refusals (`given_up`, `reasked`): a deletion duty is remembered node
+    ///   wide (`FinalBook`); any other refusal is asked once more when the peer
+    ///   offers it again, as a new session would.
+    /// * The rest (`known_class`, `recent_rows`, `late_once`, `rewant_checked`,
+    ///   the link's own queues) are about the link that ended: answers to a
+    ///   dead link's questions are never fed to the next one.
+    ///
+    /// A session still marked link-up is taken down first.
+    #[must_use]
+    #[allow(clippy::too_many_lines)] // every field named, one decision each
+    pub fn into_kept(mut self) -> KeptSession {
+        if self.link_up {
+            let _ = self.on(Event::LinkDown);
+        }
+        // Every field named: a field added to `PeerSession` without a decision
+        // here does not compile. `_` is dropped (with the reason above).
+        let Self {
+            peer,
+            lane: _,
+            cfg: _,
+            link_up: _,
+            now,
+            cursor,
+            high_water,
+            unrefreshed,
+            readv_from,
+            readv_started,
+            readv_due,
+            readv_interval,
+            in_pass,
+            recent_rows: _,
+            late_once: _,
+            rewant_checked: _,
+            recent_order: _,
+            passes_run,
+            single_floor,
+            single_floor_next,
+            single_seen,
+            single_slice_ord,
+            slice_pos,
+            slice_left,
+            young_floor,
+            floor_next,
+            slice_turn,
+            wrapped,
+            cycle_passes,
+            last_cycle_passes,
+            drop_rewind,
+            drop_rewind_at,
+            rewind_due,
+            rewind_applied_at,
+            feed_more,
+            per_class,
+            cclass,
+            class_more,
+            reading: _,
+            hw_class,
+            feed_inflight: _,
+            accord_open: _,
+            accord_rows: _,
+            accord_bytes: _,
+            accord_rows_buf: _,
+            accord_objs: _,
+            accord_intakes: _,
+            accord_key: _,
+            accord_budget: _,
+            page: _,
+            retry,
+            withheld,
+            withheld_order: _,
+            withheld_seq,
+            withheld_overflow,
+            reask_wanted,
+            link_rate,
+            reask_active: _,
+            reask_last_ms,
+            reask_fruitless,
+            reask_found,
+            last_row_ms,
+            asks: _,
+            change_gen,
+            ask_total: _,
+            out_have: _,
+            known_class: _,
+            known_order: _,
+            checking: _,
+            owed_checking: _,
+            backlog: _,
+            backlog_set: _,
+            owed: _,
+            wanted: _,
+            given_up: _,
+            reasked: _,
+            batches: _,
+            next_batch,
+            get_q: _,
+            serving: _,
+            last_wake: _,
+        } = &self;
+        // Dropped `Waiting` items: the feed is read again from the first page
+        // this session advertised (they all came from it or a later one).
+        let (drop_rewind, drop_rewind_at) = if retry.is_empty() {
+            (*drop_rewind, *drop_rewind_at)
+        } else {
+            let from = drop_rewind.map_or(*readv_from, |old| old.min(*readv_from));
+            (Some(from), drop_rewind.map_or(*now, |_| *drop_rewind_at))
+        };
+        KeptSession {
+            peer: peer.clone(),
+            now: *now,
+            cursor: *cursor,
+            high_water: *high_water,
+            unrefreshed: *unrefreshed,
+            readv_from: *readv_from,
+            readv_started: *readv_started,
+            readv_due: *readv_due,
+            readv_interval: *readv_interval,
+            in_pass: *in_pass,
+            passes_run: *passes_run,
+            single_floor: *single_floor,
+            single_floor_next: *single_floor_next,
+            single_seen: *single_seen,
+            single_slice_ord: *single_slice_ord,
+            slice_pos: *slice_pos,
+            slice_left: *slice_left,
+            young_floor: *young_floor,
+            floor_next: *floor_next,
+            slice_turn: *slice_turn,
+            wrapped: *wrapped,
+            cycle_passes: *cycle_passes,
+            last_cycle_passes: *last_cycle_passes,
+            drop_rewind,
+            drop_rewind_at,
+            rewind_due: *rewind_due,
+            rewind_applied_at: *rewind_applied_at,
+            feed_more: *feed_more,
+            per_class: *per_class,
+            cclass: *cclass,
+            class_more: *class_more,
+            hw_class: *hw_class,
+            withheld_seq: *withheld_seq,
+            // Dropped `No` ids: the next re-ask re-walks the feed.
+            withheld_overflow: *withheld_overflow || !withheld.is_empty(),
+            reask_wanted: *reask_wanted,
+            link_rate: *link_rate,
+            reask_last_ms: *reask_last_ms,
+            reask_fruitless: *reask_fruitless,
+            reask_found: *reask_found,
+            last_row_ms: *last_row_ms,
+            change_gen: *change_gen,
+            next_batch: *next_batch,
+        }
+    }
+
+    /// A session that carries on from `kept`, link down, every id set empty.
+    /// `cfg` is the node's current replication config.
+    pub fn resume(kept: KeptSession, cfg: ReplicateConfig) -> Self {
+        let KeptSession {
+            peer,
+            now,
+            cursor,
+            high_water,
+            unrefreshed,
+            readv_from,
+            readv_started,
+            readv_due,
+            readv_interval,
+            in_pass,
+            passes_run,
+            single_floor,
+            single_floor_next,
+            single_seen,
+            single_slice_ord,
+            slice_pos,
+            slice_left,
+            young_floor,
+            floor_next,
+            slice_turn,
+            wrapped,
+            cycle_passes,
+            last_cycle_passes,
+            drop_rewind,
+            drop_rewind_at,
+            rewind_due,
+            rewind_applied_at,
+            feed_more,
+            per_class,
+            cclass,
+            class_more,
+            hw_class,
+            withheld_seq,
+            withheld_overflow,
+            reask_wanted,
+            link_rate,
+            reask_last_ms,
+            reask_fruitless,
+            reask_found,
+            last_row_ms,
+            change_gen,
+            next_batch,
+        } = kept;
+        // `last_wake` starts empty: the new driver has never been told a due
+        // time, so the first one is always sent.
+        let mut s = Self::new(peer, cfg);
+        s.now = now;
+        s.cursor = cursor;
+        s.high_water = high_water;
+        s.unrefreshed = unrefreshed;
+        s.readv_from = readv_from;
+        s.readv_started = readv_started;
+        s.readv_due = readv_due;
+        s.readv_interval = readv_interval;
+        s.in_pass = in_pass;
+        s.passes_run = passes_run;
+        s.single_floor = single_floor;
+        s.single_floor_next = single_floor_next;
+        s.single_seen = single_seen;
+        s.single_slice_ord = single_slice_ord;
+        s.slice_pos = slice_pos;
+        s.slice_left = slice_left;
+        s.young_floor = young_floor;
+        s.floor_next = floor_next;
+        s.slice_turn = slice_turn;
+        s.wrapped = wrapped;
+        s.cycle_passes = cycle_passes;
+        s.last_cycle_passes = last_cycle_passes;
+        s.drop_rewind = drop_rewind;
+        s.drop_rewind_at = drop_rewind_at;
+        s.rewind_due = rewind_due;
+        s.rewind_applied_at = rewind_applied_at;
+        s.feed_more = feed_more;
+        s.per_class = per_class;
+        s.cclass = cclass;
+        s.class_more = class_more;
+        s.hw_class = hw_class;
+        s.withheld_seq = withheld_seq;
+        s.withheld_overflow = withheld_overflow;
+        s.reask_wanted = reask_wanted;
+        s.link_rate = link_rate;
+        s.reask_last_ms = reask_last_ms;
+        s.reask_fruitless = reask_fruitless;
+        s.reask_found = reask_found;
+        s.last_row_ms = last_row_ms;
+        s.change_gen = change_gen;
+        s.next_batch = next_batch;
+        s
+    }
+
+    /// How many ids this session's id sets hold, all together. Zero on a
+    /// session just resumed.
+    #[must_use]
+    pub fn id_set_len(&self) -> usize {
+        self.recent_rows.len()
+            + self.late_once.len()
+            + self.rewant_checked.len()
+            + self.recent_order.len()
+            + self.retry.len()
+            + self.withheld.len()
+            + self.withheld_order.len()
+            + self.asks.len()
+            + self.out_have.len()
+            + self.known_class.len()
+            + self.known_order.len()
+            + self.checking.len()
+            + self.owed_checking.len()
+            + self.backlog.iter().map(VecDeque::len).sum::<usize>()
+            + self.backlog_set.len()
+            + self.owed.len()
+            + self.wanted.len()
+            + self.given_up.len()
+            + self.reasked.len()
+            + self.batches.len()
+            + self.get_q.len()
+            + self.accord_rows_buf.len()
+            + self.accord_objs.len()
+            + self.accord_intakes.len()
+    }
+
+    /// The buffer capacity this session's growable queues hold (the
+    /// `VecDeque`s and `Vec`s keep theirs after a `clear`). Zero on a session
+    /// just resumed.
+    #[must_use]
+    pub fn queue_capacity(&self) -> usize {
+        self.late_once.capacity()
+            + self.recent_order.capacity()
+            + self.out_have.capacity()
+            + self.known_order.capacity()
+            + self.backlog.iter().map(VecDeque::capacity).sum::<usize>()
+            + self.accord_rows_buf.capacity()
+            + self.accord_objs.capacity()
+            + self.accord_intakes.capacity()
     }
 
     /// The peer this session is with.
@@ -7494,5 +7888,308 @@ mod tests {
             has: true,
         });
         assert!(classed(&acts).is_empty());
+    }
+
+    // ------------------------------------------------- kept sessions (#1117)
+
+    impl Net {
+        /// End `who`'s session as a node does: keep only what a resume needs,
+        /// and run the next link on a session resumed from it.
+        fn keep_and_resume(&mut self, who: usize) -> KeptSession {
+            let cfg = self.n[who].s.cfg.clone();
+            let peer = self.n[who].s.peer().clone();
+            let s = std::mem::replace(&mut self.n[who].s, PeerSession::new(peer, cfg.clone()));
+            let kept = s.into_kept();
+            self.n[who].s = PeerSession::resume(kept.clone(), cfg);
+            assert_eq!(self.n[who].s.id_set_len(), 0);
+            assert_eq!(self.n[who].s.queue_capacity(), 0);
+            kept
+        }
+
+        /// End `who`'s session and lose it, as an eviction does: the next link
+        /// runs on a new session.
+        fn evict(&mut self, who: usize) {
+            let cfg = self.n[who].s.cfg.clone();
+            let peer = self.n[who].s.peer().clone();
+            self.n[who].s = PeerSession::new(peer, cfg);
+        }
+    }
+
+    /// Catches a kept session that holds id sets or their buffers: one that
+    /// ended mid-exchange with every set filled (withheld, waiting, wanted,
+    /// classes, recent rows) is kept as cursors only, and marks what the
+    /// dropped sets owe (a re-walk for the `No` ids, a re-read for the
+    /// `Waiting` ones).
+    #[test]
+    fn a_session_that_ends_is_kept_compact_with_its_id_sets_empty_and_freed() {
+        let mut net = Net::new();
+        let secret = b"secret row";
+        let srow = net.n[A].store.ids_for(secret).unwrap().1;
+        net.n[A].store.set_audience(
+            srow,
+            Audience::Keys(BTreeSet::from([PeerRef::new("urn:other")])),
+        );
+        net.put(A, secret);
+        let (x, dep) = (b"x waits on dep", b"dep");
+        let x_row = net.n[A].store.ids_for(x).unwrap().1;
+        let dep_row = net.n[A].store.ids_for(dep).unwrap().1;
+        net.n[A].store.hold_until(x_row, dep_row);
+        net.put(A, x);
+        for i in 0..400u16 {
+            let [hi, lo] = i.to_be_bytes();
+            net.put(A, &[b'k', hi, lo]);
+        }
+        net.link_up();
+        // Part of the exchange: rows are wanted and in flight on both sides.
+        for _ in 0..6 {
+            if net.wire.is_empty() {
+                break;
+            }
+            net.deliver(0);
+        }
+        net.settle();
+        assert!(net.n[A].s.id_set_len() > 400, "{}", net.n[A].s.id_set_len());
+        assert!(net.n[A].s.queue_capacity() > 0);
+        assert!(net.n[B].s.id_set_len() > 0);
+        assert_eq!(net.n[A].s.waiting(), 1);
+        assert!(!net.n[A].s.withheld.is_empty());
+        let cursor = net.n[A].s.cursor;
+        let cclass = net.n[A].s.cclass;
+        let passes = net.n[A].s.passes_run;
+        net.link_down();
+        let kept = net.keep_and_resume(A);
+        net.keep_and_resume(B);
+        assert!(kept.rewalk_owed(), "the dropped No ids owe a re-walk");
+        assert_eq!(
+            kept.reread_from(),
+            Some(net.n[A].s.readv_from),
+            "the dropped Waiting item owes a re-read from the first page"
+        );
+        let resumed = &net.n[A].s;
+        assert_eq!(resumed.cursor, cursor);
+        assert_eq!(resumed.cclass, cclass);
+        assert_eq!(resumed.passes_run, passes);
+        assert!(kept.bytes() < 2_048, "{}", kept.bytes());
+    }
+
+    /// Catches a resumed session that starts over (re-advertising the whole
+    /// feed as a first sync) or that fails to converge: it carries on from its
+    /// cursors, rows already held are never sent again, and new rows arrive.
+    #[test]
+    fn a_resumed_session_continues_from_its_cursors_and_converges() {
+        let mut net = Net::new();
+        let mut first = Vec::new();
+        for i in 0..40u8 {
+            first.push(net.put(A, &[b'f', i]).0);
+        }
+        net.link_up();
+        net.settle();
+        assert_eq!(net.ids(B).len(), 40);
+        let first_sync = net.count(A, TOKEN_ADVERTISE_IDS_FIRST_SYNC);
+        net.link_down();
+        let kept = net.keep_and_resume(A);
+        net.keep_and_resume(B);
+        assert!(!kept.rewalk_owed());
+        assert_eq!(kept.reread_from(), None);
+        let mut second = Vec::new();
+        for i in 0..40u8 {
+            second.push(net.put(A, &[b's', i]).0);
+        }
+        net.link_up();
+        net.settle();
+        assert_eq!(net.ids(A), net.ids(B));
+        assert_eq!(net.ids(B).len(), 80);
+        for id in first.iter().chain(&second) {
+            assert_eq!(net.rows_sent(A, *id), 1, "{id}");
+        }
+        assert_eq!(
+            net.count(A, TOKEN_ADVERTISE_IDS_FIRST_SYNC),
+            first_sync,
+            "a resumed session is not a first sync"
+        );
+    }
+
+    /// Catches a dropped set whose ids are never found again: a link that
+    /// breaks mid-exchange, again and again, with frames lost and reordered,
+    /// each time keeping only the cursors, still delivers every row; the row
+    /// withheld at the break flows once its audience widens, and the row
+    /// waiting at the break flows once its dependency lands.
+    #[test]
+    fn rows_withheld_waiting_and_wanted_at_a_break_all_arrive_after_a_compact_resume() {
+        let mut net = Net::new();
+        net.shuffle = true;
+        let secret = b"secret then shared";
+        let srow = net.n[A].store.ids_for(secret).unwrap().1;
+        net.n[A].store.set_audience(
+            srow,
+            Audience::Keys(BTreeSet::from([PeerRef::new("urn:other")])),
+        );
+        let (sid, _) = net.put(A, secret);
+        let (x, dep) = (b"x waits on dep".as_slice(), b"dep".as_slice());
+        let x_row = net.n[A].store.ids_for(x).unwrap().1;
+        let dep_row = net.n[A].store.ids_for(dep).unwrap().1;
+        net.n[A].store.hold_until(x_row, dep_row);
+        let (xid, _) = net.put(A, x);
+        for i in 0..120u8 {
+            net.put(A, &[b'w', i]);
+        }
+        for round in 0..6 {
+            net.link_up();
+            for _ in 0..(3 + round) {
+                if net.wire.is_empty() {
+                    break;
+                }
+                let idx = round % net.wire.len();
+                net.deliver(idx);
+            }
+            net.link_down();
+            net.keep_and_resume(A);
+            net.keep_and_resume(B);
+        }
+        net.link_up();
+        net.settle();
+        assert!(!net.ids(B).contains(&sid));
+        assert!(!net.ids(B).contains(&xid));
+        assert_eq!(net.ids(B).len(), 120);
+        // The audience widens and the dependency lands, both after the
+        // sessions were kept compact and resumed.
+        net.link_down();
+        net.keep_and_resume(A);
+        net.keep_and_resume(B);
+        net.link_up();
+        net.drain();
+        // No tick: the store change alone must reach both, through the marks
+        // the kept session carries (a re-walk for the `No`, a re-read for the
+        // `Waiting`), not through the slow repeating pass.
+        let mark = net.log.len();
+        net.n[A].store.set_audience(srow, Audience::Everyone);
+        net.put(A, dep);
+        net.drain();
+        for id in [sid, xid] {
+            assert!(
+                net.log[mark..]
+                    .iter()
+                    .any(|(w, f)| *w == A && matches!(f, Frame::Have { .. }) && names(f, id)),
+                "{id} advertised on the change"
+            );
+        }
+        assert!(net.count(A, TOKEN_ADVERTISE_REASK_REWALK) >= 1);
+        net.settle();
+        assert_eq!(net.ids(A), net.ids(B));
+        assert!(net.ids(B).contains(&sid));
+        assert!(net.ids(B).contains(&xid));
+    }
+
+    /// Catches a `Waiting` item lost with the dropped retry set: the kept
+    /// session marks the feed to be read again, so the store change that
+    /// frees the item advertises it at once, with no tick.
+    #[test]
+    fn a_row_waiting_at_the_break_is_advertised_on_the_change_after_a_compact_resume() {
+        let mut net = Net::new();
+        let (x, dep) = (b"x waits on dep".as_slice(), b"dep".as_slice());
+        let x_row = net.n[A].store.ids_for(x).unwrap().1;
+        let dep_row = net.n[A].store.ids_for(dep).unwrap().1;
+        net.n[A].store.hold_until(x_row, dep_row);
+        let (xid, _) = net.put(A, x);
+        for i in 0..20u8 {
+            net.put(A, &[b'q', i]);
+        }
+        net.link_up();
+        net.settle();
+        assert_eq!(net.n[A].s.waiting(), 1);
+        net.link_down();
+        let kept = net.keep_and_resume(A);
+        net.keep_and_resume(B);
+        assert!(!kept.rewalk_owed());
+        assert!(kept.reread_from().is_some());
+        net.link_up();
+        net.drain();
+        let mark = net.log.len();
+        net.put(A, dep);
+        net.drain();
+        assert!(
+            net.log[mark..]
+                .iter()
+                .any(|(w, f)| *w == A && matches!(f, Frame::Have { .. }) && names(f, xid)),
+            "the waiting row is advertised on the change"
+        );
+        net.settle();
+        assert_eq!(net.ids(A), net.ids(B));
+    }
+
+    /// Catches a peer that, its kept session evicted, cannot sync again: a
+    /// new session starts from the feed's start, and everything converges
+    /// with no held row sent again, whichever side lost its position.
+    #[test]
+    fn an_evicted_peer_reconnects_and_syncs_from_the_start() {
+        for evicted in [A, B] {
+            let mut net = Net::new();
+            let mut first = Vec::new();
+            for i in 0..30u8 {
+                first.push(net.put(A, &[b'e', i]).0);
+            }
+            net.link_up();
+            net.settle();
+            net.link_down();
+            net.evict(evicted);
+            net.keep_and_resume(1 - evicted);
+            for i in 0..30u8 {
+                net.put(A, &[b'n', i]);
+            }
+            net.put(B, b"from b");
+            net.link_up();
+            net.settle();
+            assert_eq!(net.ids(A), net.ids(B), "evicted {evicted}");
+            assert_eq!(net.ids(B).len(), 61);
+            for id in &first {
+                assert_eq!(net.rows_sent(A, *id), 1, "{id}");
+            }
+        }
+    }
+
+    /// Catches kept state that grows with the feed or with the peers seen:
+    /// one node with a large feed, many peers that each sync it whole and
+    /// leave. Each live session holds thousands of ids; each kept one is the
+    /// same few hundred bytes, and the kept map stays at its cap.
+    #[test]
+    fn churn_of_peers_that_sync_and_leave_keeps_kept_memory_bounded() {
+        use crate::mesh::kept::{KeptSessions, KeptSessionsConfig};
+        let rows = 600u16;
+        let cap = 8;
+        let mut kept_map = KeptSessions::new(KeptSessionsConfig {
+            max: cap,
+            idle_ms: u64::MAX,
+        });
+        let base = Arc::new(MemStore::new(IdRule::Sha256));
+        for i in 0..rows {
+            let [hi, lo] = i.to_be_bytes();
+            block_on(base.put(Arc::from(&[b'c', hi, lo][..]), None)).unwrap();
+        }
+        let mut sizes = BTreeSet::new();
+        for p in 0..20usize {
+            let mut net = Net::new();
+            net.n[A].store = Arc::clone(&base);
+            let me = PeerRef::new(&format!("urn:churn:{p}"));
+            net.n[A].s = PeerSession::new(me, fast());
+            net.link_up();
+            net.settle();
+            assert_eq!(net.ids(B).len(), usize::from(rows));
+            let live = net.n[A].s.id_set_len();
+            assert!(live >= usize::from(rows), "{live}");
+            net.link_down();
+            let cfg = net.n[A].s.cfg.clone();
+            let s = std::mem::replace(
+                &mut net.n[A].s,
+                PeerSession::new(PeerRef::new("urn:gone"), cfg),
+            );
+            let k = s.into_kept();
+            sizes.insert(k.bytes());
+            kept_map.keep(k, p as u64);
+            assert!(kept_map.len() <= cap);
+        }
+        let per = *sizes.iter().max().unwrap();
+        assert!(per < 2_048, "{per}");
+        assert!(kept_map.bytes() <= cap * per);
+        assert_eq!(kept_map.evicted(), 20 - cap as u64);
     }
 }

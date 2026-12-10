@@ -482,6 +482,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_node_repl_fed_object` | `src/mesh/node.rs` |
 | `mesh_node_repl_fed_row` | `src/mesh/node.rs` |
 | `mesh_node_repl_fed_want` | `src/mesh/node.rs` |
+| `mesh_node_repl_kept_evicted` | `src/mesh/kept.rs` |
+| `mesh_node_repl_kept_expired` | `src/mesh/kept.rs` |
 | `mesh_node_repl_kicked` | `src/mesh/driver.rs` |
 | `mesh_node_repl_skipped` | `src/mesh/node.rs` |
 | `mesh_node_repl_started` | `src/mesh/node.rs` |
@@ -899,4 +901,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-890 tokens.
+892 tokens.

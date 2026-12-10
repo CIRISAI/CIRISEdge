@@ -18,6 +18,7 @@ pub mod gauge;
 pub mod handshake;
 pub mod hidden;
 pub mod join_proof;
+pub mod kept;
 pub mod keys;
 pub mod late_reader;
 pub mod link;

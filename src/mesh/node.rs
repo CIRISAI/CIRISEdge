@@ -49,7 +49,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -71,6 +71,10 @@ use super::frame::{
     Frame, SealedScope, Status, MAX_HELLO_LEN, MAX_HELLO_STATEMENTS, RECIPIENT_LEN,
 };
 use super::gauge::{GateError, GateVerdict, Scope, TelemetryEvent};
+use super::kept::{
+    KeptSessions, KeptSessionsConfig, ReplicationSessions, Swept, KEPT_SWEEP_EVERY_MS,
+    TOKEN_KEPT_EVICTED, TOKEN_KEPT_EXPIRED,
+};
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::late_reader::{LateHost, LateReader, LateReaderConfig};
 use super::link::{CloseReason, Destination, LinkError, LinkHandle, LinkLayer, PathKind, PeerKeys};
@@ -397,6 +401,9 @@ pub struct WireConfig {
     /// read are asked for again, bounded (see [`super::late_reader`]). `None`
     /// turns it off.
     pub late_reader: Option<LateReaderConfig>,
+    /// The bounds on replication sessions kept for peers whose link ended
+    /// ([`super::kept`]): a count per lane and an idle expiry.
+    pub kept_sessions: KeptSessionsConfig,
 }
 
 impl Default for WireConfig {
@@ -422,6 +429,7 @@ impl Default for WireConfig {
             person_pace_ms: prow::PERSON_ROWS_PACE_MS,
             mail_host: None,
             late_reader: Some(LateReaderConfig::default()),
+            kept_sessions: KeptSessionsConfig::default(),
         }
     }
 }
@@ -732,7 +740,8 @@ struct Inner {
     pending: PendingRequests,
     waiters: HashMap<[u8; 16], oneshot::Sender<Outcome>>,
     handlers: HashMap<u32, Arc<dyn RequestHandler>>,
-    sessions: HashMap<PeerRef, PeerSession>,
+    /// Identity-link sessions kept for a resume, bounded ([`super::kept`]).
+    sessions: KeptSessions,
     consumers: Vec<Consumer>,
     /// A link just attributed waits here for the dial policy's verdict: true
     /// when the policy keeps it, false when it orders it closed.
@@ -791,7 +800,9 @@ struct Shared {
     person_pace_ms: u64,
     own_shaped_only: bool,
     bulk: Arc<BulkBook>,
-    bulk_sessions: Mutex<HashMap<PeerRef, PeerSession>>,
+    bulk_sessions: Mutex<KeptSessions>,
+    /// Replication sessions running now: identity lane, bulk lane.
+    live_sessions: [AtomicU64; 2],
     /// The ids PERSON_ROWS fetches offer to peers' replication sessions.
     offers: Arc<OfferBook>,
     /// Person fetches under way or just done, by (target, identity).
@@ -1250,7 +1261,8 @@ impl Mesh {
             person_pace_ms: wire.person_pace_ms,
             own_shaped_only: shaping.as_ref().is_some_and(|p| p.shaped_only),
             bulk: BulkBook::new(),
-            bulk_sessions: Mutex::new(HashMap::new()),
+            bulk_sessions: Mutex::new(KeptSessions::new(wire.kept_sessions)),
+            live_sessions: [AtomicU64::new(0), AtomicU64::new(0)],
             offers: OfferBook::new(),
             person_fetches: Mutex::new(HashMap::new()),
             #[cfg(test)]
@@ -1299,7 +1311,7 @@ impl Mesh {
                 pending: PendingRequests::default(),
                 waiters: HashMap::new(),
                 handlers: HashMap::new(),
-                sessions: HashMap::new(),
+                sessions: KeptSessions::new(wire.kept_sessions),
                 consumers: Vec::new(),
                 verdicts: HashMap::new(),
                 link_order: 0,
@@ -1576,6 +1588,8 @@ impl Mesh {
         }
         // HOOKUP pacer: the one task that releases what the pacers hold.
         sh.spawn(pace_loop(Arc::clone(&sh), shutdown_rx.clone()));
+        // HOOKUP kept sessions: the idle bound holds with no session ending.
+        sh.spawn(kept_sweep_loop(Arc::clone(&sh), shutdown_rx.clone()));
         // HOOKUP direct: the task, and the notices it sends the runtime.
         if let Some(mut task) = direct_task {
             task.set_quiet(sh.life.quiet.subscribe());
@@ -4937,10 +4951,12 @@ fn spawn_session(
         sh.bulk_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&peer)
+            .take(&peer)
     } else {
-        sh.lock().sessions.remove(&peer)
-    };
+        sh.lock().sessions.take(&peer)
+    }
+    .map(|kept| PeerSession::resume(kept, sh.driver_cfg.replicate.clone()));
+    sh.live_sessions[usize::from(bulk)].fetch_add(1, Ordering::Relaxed);
     sh.rec.count(
         if bulk {
             TOKEN_BULK_REPL_STARTED
@@ -5036,16 +5052,24 @@ fn spawn_session(
         if !bulk {
             sh2.offers.session_down(&peer);
         }
+        // Only the cursors are kept (#1117): the id sets go with the
+        // session, here, off any lock.
+        let kept = session.into_kept();
+        let now = sh2.clock.now_ms();
+        sh2.live_sessions[usize::from(bulk)].fetch_sub(1, Ordering::Relaxed);
         if bulk {
             sh2.rec
                 .count(TOKEN_BULK_REPL_ENDED, Scope::Peer(peer.clone()));
-            sh2.bulk_sessions
+            let swept = sh2
+                .bulk_sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(peer, session);
+                .keep(kept, now);
+            count_swept(&sh2, swept);
         } else {
             sh2.rec.count(TOKEN_REPL_ENDED, Scope::Peer(peer.clone()));
-            sh2.lock().sessions.insert(peer, session);
+            let swept = sh2.lock().sessions.keep(kept, now);
+            count_swept(&sh2, swept);
             // Off the link last: a reader that sees it gone sees it counted.
             let mut on = sh2
                 .repl_links
@@ -5059,6 +5083,46 @@ fn spawn_session(
             }
         }
     });
+}
+
+/// Count what a keep or a sweep of the kept sessions dropped.
+fn count_swept(sh: &Shared, swept: Swept) {
+    if swept.evicted > 0 {
+        sh.rec
+            .count_by(TOKEN_KEPT_EVICTED, Scope::Node, swept.evicted);
+    }
+    if swept.expired > 0 {
+        sh.rec
+            .count_by(TOKEN_KEPT_EXPIRED, Scope::Node, swept.expired);
+    }
+}
+
+/// Drop kept sessions past the idle bound when no session ends to do it.
+/// Parks while the node is quiet.
+async fn kept_sweep_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
+    let mut tick = tokio::time::interval(Duration::from_millis(KEPT_SWEEP_EVERY_MS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let quiet = sh.life.quiet.subscribe();
+    loop {
+        tokio::select! {
+            () = tick_unless_quiet(&mut tick, &quiet) => {
+                let now = sh.clock.now_ms();
+                let swept = sh.lock().sessions.sweep(now);
+                count_swept(&sh, swept);
+                let swept = sh
+                    .bulk_sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .sweep(now);
+                count_swept(&sh, swept);
+            }
+            r = shutdown.changed() => {
+                if r.is_err() || *shutdown.borrow() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// Start the bulk session on this standing media link when the far end has
@@ -6441,12 +6505,44 @@ impl MeshHandle {
         v
     }
 
+    /// The node's replication sessions now: running and kept, per lane, the
+    /// kept entries' bytes, and how many kept ones were dropped by the count
+    /// bound and by the idle bound ([`super::kept`]).
+    #[must_use]
+    pub fn replication_sessions(&self) -> ReplicationSessions {
+        let (kept, kept_bytes, mut evicted, mut expired) = {
+            let g = self.sh.lock();
+            (
+                g.sessions.len(),
+                g.sessions.bytes(),
+                g.sessions.evicted(),
+                g.sessions.expired(),
+            )
+        };
+        let b = self
+            .sh
+            .bulk_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        evicted = evicted.saturating_add(b.evicted());
+        expired = expired.saturating_add(b.expired());
+        ReplicationSessions {
+            live: self.sh.live_sessions[0].load(Ordering::Relaxed),
+            live_bulk: self.sh.live_sessions[1].load(Ordering::Relaxed),
+            kept: kept as u64,
+            kept_bulk: b.len() as u64,
+            kept_bytes: (kept_bytes.saturating_add(b.bytes())) as u64,
+            evicted,
+            expired,
+        }
+    }
+
     /// Whether a link is attributed to `peer` now, or a replication session
     /// for it is kept.
     #[must_use]
     pub fn knows_peer(&self, peer: &PeerRef) -> bool {
         let g = self.sh.lock();
-        g.sessions.contains_key(peer)
+        g.sessions.contains(peer)
             || g.links
                 .values()
                 .any(|i| matches!(&i.state, LinkState::Attributed { peer: p } if p == peer))
