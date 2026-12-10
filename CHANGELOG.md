@@ -2,6 +2,32 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased
+
+### Fixed
+- **Ended replication sessions are kept compact and bounded (CIRISEdge#1117).** A node kept
+  the whole `PeerSession` of every peer that ever connected, id sets included, for the life of
+  the process: 1.7 to 3.4 MB a peer (canonical-1 reached 1.73 GB of 2 GiB). Now a session that
+  ends is kept as a `KeptSession` (`PeerSession::into_kept` / `PeerSession::resume`): its cursors
+  and pass positions only, a fixed 1,296 bytes plus the peer's name, with no id set by
+  construction. What a dropped set held is found again by paths the session already has: the
+  `No` ids mark the kept session overflowed (the next re-ask re-walks the feed), the `Waiting`
+  ids mark the feed to be read again from the first advertised page, what this node still
+  wanted is advertised again by the peer's repeating passes, and deletion duties stay in the
+  node-wide final book.
+- **The kept maps are bounded by freshness.** Each lane (identity, bulk) keeps at most
+  `WireConfig::kept_sessions.max` entries (default 16,384, about 22 MB a lane at the cap with the map's own overhead),
+  dropping the least recently kept first, and drops an entry kept longer than
+  `kept_sessions.idle_ms` (default six hours) at the next keep or the node's one-minute sweep.
+  A dropped entry loses only the resume position: the peer's next session starts from the feed's
+  start, as a new peer's does.
+
+### Added
+- `MeshHandle::replication_sessions()`: live and kept sessions per lane, the kept entries'
+  bytes, and the evicted and expired totals. Counters `mesh_node_repl_kept_evicted` and
+  `mesh_node_repl_kept_expired`.
+- `WireConfig::kept_sessions: KeptSessionsConfig { max, idle_ms }` (`mesh::kept`).
+
 ## 47.3.0
 
 Pinned to persist v62.6.0 and leviculum v0.34.0+ciris.6 (v0.34.0+ciris.5 plus leviculum#101's

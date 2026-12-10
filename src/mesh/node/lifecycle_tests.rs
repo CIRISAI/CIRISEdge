@@ -247,7 +247,7 @@ async fn suspend_closes_every_link_and_nothing_starts_while_suspended() {
 
     // The session was not torn down: the peer table still knows B.
     assert!(
-        p.ma.sh.lock().sessions.contains_key(&p.b.me),
+        p.ma.sh.lock().sessions.contains(&p.b.me),
         "B's replication cursor is kept for resume"
     );
     for m in [p.ma, p.mb] {
@@ -773,4 +773,60 @@ async fn a_held_envelopes_ttl_runs_through_the_sleep() {
     assert_eq!(got[0].0, id);
     assert!(matches!(got[0].1, SendOutcome::Expired), "{:?}", got[0].1);
     m.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch an ended replication session kept whole or kept forever
+/// (#1117): while the link is up the gauges show a live session; once the
+/// peer is gone the session is kept as one fixed-size entry, and after the
+/// idle bound the node's sweep drops it, with no session ending to do it.
+#[tokio::test(start_paused = true)]
+async fn an_ended_session_is_kept_compact_and_dropped_after_the_idle_bound() {
+    const IDLE_MS: u64 = 300_000;
+    let p = pair_custom(
+        |l| l,
+        |c| {
+            c.wire.kept_sessions = KeptSessionsConfig {
+                max: 4,
+                idle_ms: IDLE_MS,
+            };
+        },
+    )
+    .await;
+    put(&p.a, &p.ma, b"before").await;
+    until(&p.clock, "b holds before", 5_000, || async {
+        holds(&p.b, b"before").await
+    })
+    .await;
+    let g = p.ma.replication_sessions();
+    assert!(g.live >= 1, "{g:?}");
+    assert_eq!(g.kept, 0, "{g:?}");
+
+    let Pair {
+        a,
+        b,
+        ma,
+        mb,
+        clock,
+    } = p;
+    mb.shutdown(Duration::from_secs(2)).await;
+    until(&clock, "a's session ended and was kept", 20_000, || async {
+        let g = ma.replication_sessions();
+        g.live == 0 && g.kept == 1
+    })
+    .await;
+    let g = ma.replication_sessions();
+    assert!(ma.sh.lock().sessions.contains(&b.me));
+    assert!(
+        g.kept_bytes > 0 && g.kept_bytes < 2_048,
+        "one fixed-size entry: {g:?}"
+    );
+    assert_eq!((g.evicted, g.expired), (0, 0), "{g:?}");
+
+    step_by(&clock, IDLE_MS + KEPT_SWEEP_EVERY_MS, 1_000).await;
+    let g = ma.replication_sessions();
+    assert_eq!((g.kept, g.kept_bytes, g.expired), (0, 0, 1), "{g:?}");
+    assert_eq!(total(&ma, TOKEN_KEPT_EXPIRED), 1);
+    assert!(!ma.sh.lock().sessions.contains(&b.me));
+    let _ = a;
+    ma.shutdown(Duration::from_secs(2)).await;
 }

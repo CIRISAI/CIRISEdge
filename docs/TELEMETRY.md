@@ -62,6 +62,8 @@ at `ae8f53ac`. Every token here is a name the code books; nothing is added for t
 | `mesh_node_repl_fed_object` | `src/mesh/node.rs` | Count: an `Object` frame handed to the link's replication task. |
 | `mesh_node_repl_fed_row` | `src/mesh/node.rs` | Count: a `Row` frame handed to the link's replication task. |
 | `mesh_node_repl_fed_want` | `src/mesh/node.rs` | Count: a `Want` frame handed to the link's replication task. |
+| `mesh_node_repl_kept_evicted` | `src/mesh/kept.rs` | Count: a kept replication session was dropped because the lane's kept map was full (the least recently kept goes first). The peer's next session starts from the feed's start. |
+| `mesh_node_repl_kept_expired` | `src/mesh/kept.rs` | Count: a kept replication session was dropped because it had been kept longer than the idle bound. |
 | `mesh_node_repl_skipped` | `src/mesh/node.rs` | Count: a link was attributed and the dial policy ordered it closed, so no replication session was started on it. |
 | `mesh_node_repl_started` | `src/mesh/node.rs` | Count: a replication task started on an attributed link. |
 | `mesh_node_repl_unattributed` | `src/mesh/node.rs` | Count: a replication frame arrived on a link that is not attributed. |
