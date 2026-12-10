@@ -1,5 +1,53 @@
 # CIRISEdge Release Notes
 
+# v47.3.1: a seat's memory stays bounded as peers come and go; persist v62.6.1
+
+47.3.1 is pinned to persist **v62.6.1** by tag and leviculum **v0.34.0+ciris.6** (CIRISVerify
+`v23.15.0` and CIRISKernel 0.6.22 unchanged). No wire break, no migration.
+
+**For hosts.**
+- A seat takes this release: before it, every peer that ever connected kept megabytes of
+  replication state for the life of the process.
+- `WireConfig` gained a public field, `kept_sessions: KeptSessionsConfig { max, idle_ms }`. A host
+  that builds `WireConfig` field by field must add it, or use `..Default::default()`.
+- `MeshHandle::replication_sessions()` reads live, kept, evicted and expired sessions and the
+  bytes kept.
+
+## Fixed
+- **Ended replication sessions are kept compact and bounded (CIRISEdge#1117).** A node kept
+  the whole `PeerSession` of every peer that ever connected, id sets included, for the life of
+  the process: 1.7 to 3.4 MB a peer (canonical-1 reached 1.73 GB of 2 GiB). Now a session that
+  ends is kept as a `KeptSession` (`PeerSession::into_kept` / `PeerSession::resume`): its cursors
+  and pass positions only, a fixed 1,296 bytes plus the peer's name, with no id set by
+  construction. What a dropped set held is found again by paths the session already has: the
+  `No` ids mark the kept session overflowed (the next re-ask re-walks the feed), the `Waiting`
+  ids mark the feed to be read again from the first advertised page, what this node still
+  wanted is advertised again by the peer's repeating passes, and deletion duties stay in the
+  node-wide final book.
+- **The kept maps are bounded by freshness.** Each lane (identity, bulk) keeps at most
+  `WireConfig::kept_sessions.max` entries (default 16,384, about 22 MB a lane at the cap with the map's own overhead),
+  dropping the least recently kept first, and drops an entry kept longer than
+  `kept_sessions.idle_ms` (default six hours) at the next keep or the node's one-minute sweep.
+  A dropped entry loses only the resume position: the peer's next session starts from the feed's
+  start, as a new peer's does.
+
+## Added
+- `MeshHandle::replication_sessions()`: live and kept sessions per lane, the kept entries'
+  bytes, and the evicted and expired totals. Counters `mesh_node_repl_kept_evicted` and
+  `mesh_node_repl_kept_expired`.
+- `WireConfig::kept_sessions: KeptSessionsConfig { max, idle_ms }` (`mesh::kept`).
+
+## Changed
+- **Persist v62.6.1** by tag (e5350dfc). A drop-in, no migration.
+  - A node key claimed by another node is answered "no" by persist itself (persist#1326), so
+    edge no longer reads `identity_types_of` for it. A claim persist cannot place still reads
+    "cannot say".
+  - A fresh direct link no longer drops for about a minute while a contact's room forms
+    (persist#1327). A room key's half-signed in-room owner binding made "may this link go
+    direct" read no until its second signature arrived.
+  - The kept scan shares rows between generations, with a budgeted row cache (persist#1330
+    step 1).
+
 # v47.3.0: router port mapping and the local-network consent switch; persist v62.6.0
 
 47.3.0 is pinned to persist **v62.6.0** by tag and to leviculum **v0.34.0+ciris.6** (CIRISVerify

@@ -2,7 +2,9 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
-## Unreleased
+## 47.3.1
+
+Pinned to persist v62.6.1. Memory on a long-running seat, and a direct link that dropped while a room formed; no wire break.
 
 ### Fixed
 - **Ended replication sessions are kept compact and bounded (CIRISEdge#1117).** A node kept
@@ -27,6 +29,17 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   bytes, and the evicted and expired totals. Counters `mesh_node_repl_kept_evicted` and
   `mesh_node_repl_kept_expired`.
 - `WireConfig::kept_sessions: KeptSessionsConfig { max, idle_ms }` (`mesh::kept`).
+
+### Changed
+- **Persist v62.6.1** by tag (e5350dfc). A drop-in, no migration.
+  - A node key claimed by another node is answered "no" by persist itself (persist#1326), so
+    edge no longer reads `identity_types_of` for it. A claim persist cannot place still reads
+    "cannot say".
+  - A fresh direct link no longer drops for about a minute while a contact's room forms
+    (persist#1327). A room key's half-signed in-room owner binding made "may this link go
+    direct" read no until its second signature arrived.
+  - The kept scan shares rows between generations, with a budgeted row cache (persist#1330
+    step 1).
 
 ## 47.3.0
 
