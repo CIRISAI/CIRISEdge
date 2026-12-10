@@ -1003,18 +1003,10 @@ impl PersistStore {
             Ok(NodeAnswersFor::NoHeldAsAnothers { .. } | NodeAnswersFor::NoNotAmongKnown) => {
                 Ok(AnswersFor::No)
             }
-            // Persist cannot say when it knows no node of the key's person.
-            // A NODE key is answered for by that node alone (`node == key`
-            // was Yes above), so for any other node it is a no: read as
-            // "cannot say", the mailbox would honour another node's claim to
-            // it unchecked. Persist's reading does not carry this fact yet.
-            Ok(NodeAnswersFor::CannotSay) => {
-                match identity_types_of(self.dir().as_ref(), &thumbprint_ref(key)).await {
-                    Ok(Some(types)) if types.iter().any(|t| t == "node") => Ok(AnswersFor::No),
-                    Ok(_) => Ok(AnswersFor::UnknownKey),
-                    Err(e) => Err(port_error(&e)),
-                }
-            }
+            // Persist 62.6.1 answers a node key claimed by another node as
+            // `NoNotAmongKnown` (persist#1326), so "cannot say" here is only
+            // a key the store truly cannot place.
+            Ok(NodeAnswersFor::CannotSay) => Ok(AnswersFor::UnknownKey),
             Ok(NodeAnswersFor::Waiting { .. }) => Ok(AnswersFor::Waiting),
             Err(e) => Err(PortError::Unavailable(format!("node_answers_for: {e}"))),
         }
