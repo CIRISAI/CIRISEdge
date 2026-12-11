@@ -1,7 +1,7 @@
-grace-sched: 172524-ca0524 queued: edge:edge: call rules TLC, peak 0.5 GB (learned (56 runs, below the declared 1)), cap 2.5 GB, low, small (half the floor)
-grace-sched: 172524-ca0524 running (cap 2.5 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp ~/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config docs/design/call_congestion/rules_453/out/PM-c
+grace-sched: 173027-a685bd queued: edge:edge: call rules TLC, peak 0.5 GB (learned (104 runs, below the declared 1)), cap 2.5 GB, low, small (half the floor)
+grace-sched: 173027-a685bd running (cap 2.5 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp ~/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config docs/design/call_congestion/rules_453/out/PM-c
 TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
-Running breadth-first search Model-Checking with fp 123 and seed 6125912073090914872 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 602007] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Running breadth-first search Model-Checking with fp 119 and seed 6320852138194806674 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 621182] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
 Parsing file docs/design/call_congestion/rules_453/out/PersonMailbox.tla
 Parsing file /tmp/Integers.tla
 Parsing file /tmp/FiniteSets.tla
@@ -14,14 +14,13 @@ Semantic processing of module Sequences
 Semantic processing of module FiniteSets
 Semantic processing of module TLC
 Semantic processing of module PersonMailbox
-Starting... (2026-12-11 17:25:25)
+Starting... (2026-12-11 17:30:28)
 Computing initial states...
-Finished computing initial states: 1 distinct state generated at 2026-12-11 17:25:26.
+Finished computing initial states: 1 distinct state generated at 2026-12-11 17:30:28.
 Error: Invariant ReachDrained is violated.
 Error: The behavior up to this point is:
 State 1: <Initial predicate>
 /\ seq = [A |-> 0, B |-> 0]
-/\ readv = 0
 /\ firstAt = -1
 /\ deliv = [A |-> 0, B |-> 0]
 /\ t = 0
@@ -35,15 +34,15 @@ State 1: <Initial predicate>
   drained |-> FALSE,
   forwarded |-> FALSE,
   dupAnswered |-> FALSE,
-  bUpAtResend |-> FALSE ]
+  bUpAtResend |-> FALSE,
+  lost |-> FALSE ]
 /\ nextSeq = 0
 /\ held = -1
 /\ sends = 0
 /\ nseen = [A |-> FALSE, B |-> FALSE]
 
-State 2: <Send line 103, col 3 to line 120, col 65 of module PersonMailbox>
+State 2: <Send line 143, col 3 to line 165, col 58 of module PersonMailbox>
 /\ seq = [A |-> 0, B |-> 0]
-/\ readv = 0
 /\ firstAt = 0
 /\ deliv = [A |-> 0, B |-> 0]
 /\ t = 0
@@ -57,15 +56,15 @@ State 2: <Send line 103, col 3 to line 120, col 65 of module PersonMailbox>
   drained |-> FALSE,
   forwarded |-> FALSE,
   dupAnswered |-> FALSE,
-  bUpAtResend |-> FALSE ]
+  bUpAtResend |-> FALSE,
+  lost |-> FALSE ]
 /\ nextSeq = 0
 /\ held = 2
 /\ sends = 1
 /\ nseen = [A |-> FALSE, B |-> FALSE]
 
-State 3: <Attach line 134, col 3 to line 143, col 60 of module PersonMailbox>
+State 3: <Attach line 176, col 3 to line 187, col 53 of module PersonMailbox>
 /\ seq = [A |-> 1, B |-> 0]
-/\ readv = 0
 /\ firstAt = 0
 /\ deliv = [A |-> 1, B |-> 0]
 /\ t = 0
@@ -79,14 +78,15 @@ State 3: <Attach line 134, col 3 to line 143, col 60 of module PersonMailbox>
   drained |-> TRUE,
   forwarded |-> FALSE,
   dupAnswered |-> FALSE,
-  bUpAtResend |-> FALSE ]
+  bUpAtResend |-> FALSE,
+  lost |-> FALSE ]
 /\ nextSeq = 1
 /\ held = -1
 /\ sends = 1
 /\ nseen = [A |-> TRUE, B |-> FALSE]
 
-12 states generated, 10 distinct states found, 5 states left on queue.
+20 states generated, 14 distinct states found, 8 states left on queue.
 The depth of the complete state graph search is 4.
 The average outdegree of the complete state graph is 4 (minimum is 4, the maximum 4 and the 95th percentile is 4).
-Finished in 01s at (2026-12-11 17:25:26)
-grace-sched: 172524-ca0524 done: rc 12, 2 s, need 0.08 GB (memory.peak 0.08, estimate 0.5)
+Finished in 00s at (2026-12-11 17:30:28)
+grace-sched: 173027-a685bd done: rc 12, 1 s, need 0.08 GB (memory.peak 0.08, estimate 0.5)

@@ -1,7 +1,7 @@
-grace-sched: 172617-2a2d01 queued: edge:edge: call rules TLC, peak 0.5 GB (learned (79 runs, below the declared 1)), cap 2.5 GB, low, small (half the floor)
-grace-sched: 172617-2a2d01 running (cap 2.5 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp ~/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config docs/design/call_congestion/rules_453/out/PM-f
+grace-sched: 173127-322ee6 queued: edge:edge: call rules TLC, peak 0.5 GB (learned (129 runs, below the declared 1)), cap 2.5 GB, low, small (half the floor)
+grace-sched: 173127-322ee6 running (cap 2.5 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp ~/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config docs/design/call_congestion/rules_453/out/PM-f
 TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
-Running breadth-first search Model-Checking with fp 91 and seed 2563271118014655875 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 603737] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Running breadth-first search Model-Checking with fp 23 and seed -159944504843657195 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 623297] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
 Parsing file docs/design/call_congestion/rules_453/out/PersonMailbox.tla
 Parsing file /tmp/Integers.tla
 Parsing file /tmp/FiniteSets.tla
@@ -14,14 +14,13 @@ Semantic processing of module Sequences
 Semantic processing of module FiniteSets
 Semantic processing of module TLC
 Semantic processing of module PersonMailbox
-Starting... (2026-12-11 17:26:18)
+Starting... (2026-12-11 17:31:28)
 Computing initial states...
-Finished computing initial states: 1 distinct state generated at 2026-12-11 17:26:18.
+Finished computing initial states: 1 distinct state generated at 2026-12-11 17:31:28.
 Error: Invariant ReachExpired is violated.
 Error: The behavior up to this point is:
 State 1: <Initial predicate>
 /\ seq = [A |-> 0, B |-> 0]
-/\ readv = 0
 /\ firstAt = -1
 /\ deliv = [A |-> 0, B |-> 0]
 /\ t = 0
@@ -35,15 +34,15 @@ State 1: <Initial predicate>
   drained |-> FALSE,
   forwarded |-> FALSE,
   dupAnswered |-> FALSE,
-  bUpAtResend |-> FALSE ]
+  bUpAtResend |-> FALSE,
+  lost |-> FALSE ]
 /\ nextSeq = 0
 /\ held = -1
 /\ sends = 0
 /\ nseen = [A |-> FALSE, B |-> FALSE]
 
-State 2: <Send line 103, col 3 to line 120, col 65 of module PersonMailbox>
+State 2: <Send line 143, col 3 to line 165, col 58 of module PersonMailbox>
 /\ seq = [A |-> 0, B |-> 0]
-/\ readv = 0
 /\ firstAt = 0
 /\ deliv = [A |-> 0, B |-> 0]
 /\ t = 0
@@ -57,15 +56,15 @@ State 2: <Send line 103, col 3 to line 120, col 65 of module PersonMailbox>
   drained |-> FALSE,
   forwarded |-> FALSE,
   dupAnswered |-> FALSE,
-  bUpAtResend |-> FALSE ]
+  bUpAtResend |-> FALSE,
+  lost |-> FALSE ]
 /\ nextSeq = 0
 /\ held = 2
 /\ sends = 1
 /\ nseen = [A |-> FALSE, B |-> FALSE]
 
-State 3: <Tick line 159, col 3 to line 164, col 35 of module PersonMailbox>
+State 3: <Tick line 206, col 3 to line 212, col 28 of module PersonMailbox>
 /\ seq = [A |-> 0, B |-> 0]
-/\ readv = 0
 /\ firstAt = 0
 /\ deliv = [A |-> 0, B |-> 0]
 /\ t = 1
@@ -79,15 +78,15 @@ State 3: <Tick line 159, col 3 to line 164, col 35 of module PersonMailbox>
   drained |-> FALSE,
   forwarded |-> FALSE,
   dupAnswered |-> FALSE,
-  bUpAtResend |-> FALSE ]
+  bUpAtResend |-> FALSE,
+  lost |-> FALSE ]
 /\ nextSeq = 0
 /\ held = 2
 /\ sends = 1
 /\ nseen = [A |-> FALSE, B |-> FALSE]
 
-State 4: <Tick line 159, col 3 to line 164, col 35 of module PersonMailbox>
+State 4: <Tick line 206, col 3 to line 212, col 28 of module PersonMailbox>
 /\ seq = [A |-> 0, B |-> 0]
-/\ readv = 0
 /\ firstAt = 0
 /\ deliv = [A |-> 0, B |-> 0]
 /\ t = 2
@@ -101,14 +100,15 @@ State 4: <Tick line 159, col 3 to line 164, col 35 of module PersonMailbox>
   drained |-> FALSE,
   forwarded |-> FALSE,
   dupAnswered |-> FALSE,
-  bUpAtResend |-> FALSE ]
+  bUpAtResend |-> FALSE,
+  lost |-> FALSE ]
 /\ nextSeq = 0
 /\ held = -1
 /\ sends = 1
 /\ nseen = [A |-> FALSE, B |-> FALSE]
 
-85 states generated, 60 distinct states found, 43 states left on queue.
+81 states generated, 53 distinct states found, 36 states left on queue.
 The depth of the complete state graph search is 5.
-The average outdegree of the complete state graph is 4 (minimum is 3, the maximum 6 and the 95th percentile is 6).
-Finished in 01s at (2026-12-11 17:26:18)
-grace-sched: 172617-2a2d01 done: rc 12, 2 s, need 0.08 GB (memory.peak 0.08, estimate 0.5)
+The average outdegree of the complete state graph is 4 (minimum is 2, the maximum 6 and the 95th percentile is 6).
+Finished in 01s at (2026-12-11 17:31:28)
+grace-sched: 173127-322ee6 done: rc 12, 2 s, need 0.08 GB (memory.peak 0.09, estimate 0.5)

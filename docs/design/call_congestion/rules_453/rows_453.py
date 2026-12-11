@@ -325,15 +325,28 @@ def register(add, B, S):
     # ------------------------------------------------- CIRISServer#982 PersonMailbox.tla (one person, two nodes)
     # claim_person = the hole, claim_own = the fix, fanout = per-node at-most-once;
     # seenlong: F's seen table outlives its hold (an envelope ttl or max_hold
-    # under MAX_SEALED_TTL_S), so a same-id re-send past the hold is swallowed
-    for v, seen in (("claim_person", 2), ("claim_own", 2), ("fanout", 2), ("claim_own", 4)):
-        name = f"PM-{v}" + ("-seenlong" if seen > 2 else "")
-        add(name, "PersonMailbox", dict(Variant=S(v), MaxHold=2, SeenLife=seen, MaxSends=2,
-            MaxAttachA=2, MaxReadv=1, H=5),
-            invs=["TypeOK", "OpenedByHolder", "NoDeliveredWithoutOpen", "EventuallyOpened",
-                  "ResendReaches", "DeliveredAtMostOncePerNode", "DeliveredAtMostOncePerPerson",
-                  "ReachOpened", "ReachExpired", "ReachDrained", "ReachForwarded",
-                  "ReachDupAnswered", "ReachLateB"])
+    # under MAX_SEALED_TTL_S), so a same-id re-send past the hold is swallowed;
+    # two_answer / adv_lists: Server's planted breaks at the mailbox layer;
+    # lossy: a Sealed frame may be lost (code: a forward keeps no copy, and
+    # keep: F keeps a copy and re-drains before expiry). Liveness is per
+    # envelope (SF on inv's own successful re-drain).
+    safety = ["TypeOK", "OpenedByHolder", "NoDeliveredWithoutOpen", "DeliveredAtMostOncePerNode",
+              "DeliveredAtMostOncePerPerson"]
+    reach = ["ReachOpened", "ReachExpired", "ReachDrained", "ReachForwarded", "ReachDupAnswered",
+             "ReachLateB"]
+    for name, v, seen, lose, keep in (
+            ("claim_person", "claim_person", 2, False, False),
+            ("claim_own", "claim_own", 2, False, False),
+            ("fanout", "fanout", 2, False, False),
+            ("claim_own-seenlong", "claim_own", 4, False, False),
+            ("two_answer", "two_answer", 2, False, False),
+            ("adv_lists", "adv_lists", 2, False, False),
+            ("claim_own-lossy", "claim_own", 2, True, False),
+            ("claim_own-lossy-keep", "claim_own", 2, True, True)):
+        bounded = [] if lose else ["EventuallyOpened", "ResendReaches"]
+        add(f"PM-{name}", "PersonMailbox", dict(Variant=S(v), MaxHold=2, SeenLife=seen, MaxSends=2,
+            MaxAttachA=2, H=5, LoseSealed=B(lose), Keep=B(keep)),
+            invs=safety[:3] + bounded + safety[3:] + reach, props=["InvEventuallyOpened"])
     # ------------------------------------------------- 47.0 ResolveScope.tla (hidden groups)
     for v in ("query", "announce", "regpeer", "spec"):
         add(f"RS-{v}", "ResolveScope", dict(Variant=S(v), Peers='{"p1", "p2"}', Keys='{"k1", "k2"}',

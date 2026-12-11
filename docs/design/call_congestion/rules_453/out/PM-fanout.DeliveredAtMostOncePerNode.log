@@ -1,7 +1,8 @@
-grace-sched: 172610-730be4 queued: edge:edge: call rules TLC, peak 0.5 GB (learned (76 runs, below the declared 1)), cap 2.5 GB, low, small (half the floor)
-grace-sched: 172610-730be4 running (cap 2.5 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp ~/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config docs/design/call_congestion/rules_453/out/PM-f
+grace-sched: 173117-bb6ae1 queued: edge:edge: call rules TLC, peak 0.5 GB (learned (126 runs, below the declared 1)), cap 2.5 GB, low, small (half the floor)
+grace-sched: 173117-bb6ae1 waits: memory: needs 2.5 GB for its cap and 0.5 GB plus the 6 GB floor for its expected peak, 2.0 GB projected free once running jobs reach their peaks
+grace-sched: 173117-bb6ae1 running (cap 2.5 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp ~/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config docs/design/call_congestion/rules_453/out/PM-f
 TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
-Running breadth-first search Model-Checking with fp 27 and seed 9085287060332056901 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 603541] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Running breadth-first search Model-Checking with fp 48 and seed 6066233939113899241 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 622908] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
 Parsing file docs/design/call_congestion/rules_453/out/PersonMailbox.tla
 Parsing file /tmp/Integers.tla
 Parsing file /tmp/FiniteSets.tla
@@ -14,15 +15,15 @@ Semantic processing of module Sequences
 Semantic processing of module FiniteSets
 Semantic processing of module TLC
 Semantic processing of module PersonMailbox
-Starting... (2026-12-11 17:26:11)
+Starting... (2026-12-11 17:31:21)
 Computing initial states...
-Finished computing initial states: 1 distinct state generated at 2026-12-11 17:26:12.
+Finished computing initial states: 1 distinct state generated at 2026-12-11 17:31:22.
 Model checking completed. No error has been found.
   Estimates of the probability that TLC did not check all reachable states
   because two distinct states had the same fingerprint:
-  calculated (optimistic):  val = 2.5E-11
-44414 states generated, 16404 distinct states found, 0 states left on queue.
-The depth of the complete state graph search is 13.
+  calculated (optimistic):  val = 3.7E-12
+16486 states generated, 8233 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 12.
 The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 6 and the 95th percentile is 3).
-Finished in 02s at (2026-12-11 17:26:13)
-grace-sched: 172610-730be4 done: rc 0, 3 s, need 0.15 GB (memory.peak 0.16, estimate 0.5)
+Finished in 01s at (2026-12-11 17:31:22)
+grace-sched: 173117-bb6ae1 done: rc 0, 2 s, need 0.13 GB (memory.peak 0.13, estimate 0.5)
