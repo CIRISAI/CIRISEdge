@@ -2,6 +2,16 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.3.2
+
+Persist v62.7.0 by tag (ab881e4a); nothing else changed from 47.3.1. No wire break.
+
+### Changed
+- **Persist v62.7.0.**
+  - The seat and audience lookups read the store's indexes (persist#1330 step 2).
+  - Persist adds `owed_by` (additive). `FederationDirectory` gains two methods that have defaults.
+  - **Migration V309** fills the new index columns the first time a store opens. The first start after the upgrade takes longer on a large store.
+
 ## 47.3.1
 
 Pinned to persist v62.6.1. Memory on a long-running seat, and a direct link that dropped while a room formed; no wire break.

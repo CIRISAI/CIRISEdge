@@ -1,5 +1,14 @@
 # CIRISEdge Release Notes
 
+# v47.3.2: persist v62.7.0
+
+47.3.2 is v47.3.1 with persist moved to **v62.7.0** by tag. Leviculum v0.34.0+ciris.6, CIRISVerify and
+CIRISKernel are unchanged, and there is no wire break and no edge API change.
+
+**For hosts.** Persist's migration V309 fills new index columns the first time a store opens, so the first
+start after upgrading takes longer on a large store. After that, persist's seat and audience lookups read
+indexes instead of scanning.
+
 # v47.3.1: a seat's memory stays bounded as peers come and go; persist v62.6.1
 
 47.3.1 is pinned to persist **v62.6.1** by tag and leviculum **v0.34.0+ciris.6** (CIRISVerify
