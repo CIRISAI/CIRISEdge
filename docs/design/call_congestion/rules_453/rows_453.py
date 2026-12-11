@@ -322,6 +322,18 @@ def register(add, B, S):
             invs=["TypeOK", "FloodNeverEvictsOthers", "RoomBodyNeverHeld", "RoomBodyNeverFromStranger",
                   "DeliveredAtMostOnce", "ReachFloodRefused", "ReachForgotten", "ReachBusyRefusal",
                   "ReachDelivered"])
+    # ------------------------------------------------- CIRISServer#982 PersonMailbox.tla (one person, two nodes)
+    # claim_person = the hole, claim_own = the fix, fanout = per-node at-most-once;
+    # seenlong: F's seen table outlives its hold (an envelope ttl or max_hold
+    # under MAX_SEALED_TTL_S), so a same-id re-send past the hold is swallowed
+    for v, seen in (("claim_person", 2), ("claim_own", 2), ("fanout", 2), ("claim_own", 4)):
+        name = f"PM-{v}" + ("-seenlong" if seen > 2 else "")
+        add(name, "PersonMailbox", dict(Variant=S(v), MaxHold=2, SeenLife=seen, MaxSends=2,
+            MaxAttachA=2, MaxReadv=1, H=5),
+            invs=["TypeOK", "OpenedByHolder", "NoDeliveredWithoutOpen", "EventuallyOpened",
+                  "ResendReaches", "DeliveredAtMostOncePerNode", "DeliveredAtMostOncePerPerson",
+                  "ReachOpened", "ReachExpired", "ReachDrained", "ReachForwarded",
+                  "ReachDupAnswered", "ReachLateB"])
     # ------------------------------------------------- 47.0 ResolveScope.tla (hidden groups)
     for v in ("query", "announce", "regpeer", "spec"):
         add(f"RS-{v}", "ResolveScope", dict(Variant=S(v), Peers='{"p1", "p2"}', Keys='{"k1", "k2"}',

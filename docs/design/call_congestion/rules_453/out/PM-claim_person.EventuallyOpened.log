@@ -1,0 +1,246 @@
+grace-sched: 172507-399c0e queued: edge:edge: call rules TLC, peak 0.5 GB (learned (50 runs, below the declared 1)), cap 2.5 GB, low, small (half the floor)
+grace-sched: 172507-399c0e running (cap 2.5 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp ~/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config docs/design/call_congestion/rules_453/out/PM-c
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 21 and seed -7529656843190278375 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 601325] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file docs/design/call_congestion/rules_453/out/PersonMailbox.tla
+Parsing file /tmp/Integers.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/TLC.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module PersonMailbox
+Starting... (2026-12-11 17:25:08)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-11 17:25:09.
+Error: Invariant EventuallyOpened is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ seq = [A |-> 0, B |-> 0]
+/\ readv = 0
+/\ firstAt = -1
+/\ deliv = [A |-> 0, B |-> 0]
+/\ t = 0
+/\ attachesA = 0
+/\ bAt = -1
+/\ claims = [A |-> {}, B |-> {}]
+/\ resentAt = -1
+/\ fseen = -1
+/\ obs = [ ackNonHolder |-> FALSE,
+  expired |-> FALSE,
+  drained |-> FALSE,
+  forwarded |-> FALSE,
+  dupAnswered |-> FALSE,
+  bUpAtResend |-> FALSE ]
+/\ nextSeq = 0
+/\ held = -1
+/\ sends = 0
+/\ nseen = [A |-> FALSE, B |-> FALSE]
+
+State 2: <Send line 103, col 3 to line 120, col 65 of module PersonMailbox>
+/\ seq = [A |-> 0, B |-> 0]
+/\ readv = 0
+/\ firstAt = 0
+/\ deliv = [A |-> 0, B |-> 0]
+/\ t = 0
+/\ attachesA = 0
+/\ bAt = -1
+/\ claims = [A |-> {}, B |-> {}]
+/\ resentAt = -1
+/\ fseen = 0
+/\ obs = [ ackNonHolder |-> FALSE,
+  expired |-> FALSE,
+  drained |-> FALSE,
+  forwarded |-> FALSE,
+  dupAnswered |-> FALSE,
+  bUpAtResend |-> FALSE ]
+/\ nextSeq = 0
+/\ held = 2
+/\ sends = 1
+/\ nseen = [A |-> FALSE, B |-> FALSE]
+
+State 3: <Send line 103, col 3 to line 120, col 65 of module PersonMailbox>
+/\ seq = [A |-> 0, B |-> 0]
+/\ readv = 0
+/\ firstAt = 0
+/\ deliv = [A |-> 0, B |-> 0]
+/\ t = 0
+/\ attachesA = 0
+/\ bAt = -1
+/\ claims = [A |-> {}, B |-> {}]
+/\ resentAt = -1
+/\ fseen = 0
+/\ obs = [ ackNonHolder |-> FALSE,
+  expired |-> FALSE,
+  drained |-> FALSE,
+  forwarded |-> FALSE,
+  dupAnswered |-> TRUE,
+  bUpAtResend |-> FALSE ]
+/\ nextSeq = 0
+/\ held = 2
+/\ sends = 2
+/\ nseen = [A |-> FALSE, B |-> FALSE]
+
+State 4: <Tick line 159, col 3 to line 164, col 35 of module PersonMailbox>
+/\ seq = [A |-> 0, B |-> 0]
+/\ readv = 0
+/\ firstAt = 0
+/\ deliv = [A |-> 0, B |-> 0]
+/\ t = 1
+/\ attachesA = 0
+/\ bAt = -1
+/\ claims = [A |-> {}, B |-> {}]
+/\ resentAt = -1
+/\ fseen = 0
+/\ obs = [ ackNonHolder |-> FALSE,
+  expired |-> FALSE,
+  drained |-> FALSE,
+  forwarded |-> FALSE,
+  dupAnswered |-> TRUE,
+  bUpAtResend |-> FALSE ]
+/\ nextSeq = 0
+/\ held = 2
+/\ sends = 2
+/\ nseen = [A |-> FALSE, B |-> FALSE]
+
+State 5: <Attach line 134, col 3 to line 143, col 60 of module PersonMailbox>
+/\ seq = [A |-> 1, B |-> 0]
+/\ readv = 0
+/\ firstAt = 0
+/\ deliv = [A |-> 1, B |-> 0]
+/\ t = 1
+/\ attachesA = 1
+/\ bAt = -1
+/\ claims = [A |-> {"kA", "kB"}, B |-> {}]
+/\ resentAt = -1
+/\ fseen = 0
+/\ obs = [ ackNonHolder |-> TRUE,
+  expired |-> FALSE,
+  drained |-> TRUE,
+  forwarded |-> FALSE,
+  dupAnswered |-> TRUE,
+  bUpAtResend |-> FALSE ]
+/\ nextSeq = 1
+/\ held = -1
+/\ sends = 2
+/\ nseen = [A |-> TRUE, B |-> FALSE]
+
+State 6: <Attach line 134, col 3 to line 143, col 60 of module PersonMailbox>
+/\ seq = [A |-> 1, B |-> 2]
+/\ readv = 0
+/\ firstAt = 0
+/\ deliv = [A |-> 1, B |-> 0]
+/\ t = 1
+/\ attachesA = 1
+/\ bAt = 1
+/\ claims = [A |-> {"kA", "kB"}, B |-> {"kA", "kB"}]
+/\ resentAt = -1
+/\ fseen = 0
+/\ obs = [ ackNonHolder |-> TRUE,
+  expired |-> FALSE,
+  drained |-> TRUE,
+  forwarded |-> FALSE,
+  dupAnswered |-> TRUE,
+  bUpAtResend |-> FALSE ]
+/\ nextSeq = 2
+/\ held = -1
+/\ sends = 2
+/\ nseen = [A |-> TRUE, B |-> FALSE]
+
+State 7: <Tick line 159, col 3 to line 164, col 35 of module PersonMailbox>
+/\ seq = [A |-> 1, B |-> 2]
+/\ readv = 0
+/\ firstAt = 0
+/\ deliv = [A |-> 1, B |-> 0]
+/\ t = 2
+/\ attachesA = 1
+/\ bAt = 1
+/\ claims = [A |-> {"kA", "kB"}, B |-> {"kA", "kB"}]
+/\ resentAt = -1
+/\ fseen = -1
+/\ obs = [ ackNonHolder |-> TRUE,
+  expired |-> FALSE,
+  drained |-> TRUE,
+  forwarded |-> FALSE,
+  dupAnswered |-> TRUE,
+  bUpAtResend |-> FALSE ]
+/\ nextSeq = 2
+/\ held = -1
+/\ sends = 2
+/\ nseen = [A |-> TRUE, B |-> FALSE]
+
+State 8: <Tick line 159, col 3 to line 164, col 35 of module PersonMailbox>
+/\ seq = [A |-> 1, B |-> 2]
+/\ readv = 0
+/\ firstAt = 0
+/\ deliv = [A |-> 1, B |-> 0]
+/\ t = 3
+/\ attachesA = 1
+/\ bAt = 1
+/\ claims = [A |-> {"kA", "kB"}, B |-> {"kA", "kB"}]
+/\ resentAt = -1
+/\ fseen = -1
+/\ obs = [ ackNonHolder |-> TRUE,
+  expired |-> FALSE,
+  drained |-> TRUE,
+  forwarded |-> FALSE,
+  dupAnswered |-> TRUE,
+  bUpAtResend |-> FALSE ]
+/\ nextSeq = 2
+/\ held = -1
+/\ sends = 2
+/\ nseen = [A |-> TRUE, B |-> FALSE]
+
+State 9: <Tick line 159, col 3 to line 164, col 35 of module PersonMailbox>
+/\ seq = [A |-> 1, B |-> 2]
+/\ readv = 0
+/\ firstAt = 0
+/\ deliv = [A |-> 1, B |-> 0]
+/\ t = 4
+/\ attachesA = 1
+/\ bAt = 1
+/\ claims = [A |-> {"kA", "kB"}, B |-> {"kA", "kB"}]
+/\ resentAt = -1
+/\ fseen = -1
+/\ obs = [ ackNonHolder |-> TRUE,
+  expired |-> FALSE,
+  drained |-> TRUE,
+  forwarded |-> FALSE,
+  dupAnswered |-> TRUE,
+  bUpAtResend |-> FALSE ]
+/\ nextSeq = 2
+/\ held = -1
+/\ sends = 2
+/\ nseen = [A |-> TRUE, B |-> FALSE]
+
+State 10: <Tick line 159, col 3 to line 164, col 35 of module PersonMailbox>
+/\ seq = [A |-> 1, B |-> 2]
+/\ readv = 0
+/\ firstAt = 0
+/\ deliv = [A |-> 1, B |-> 0]
+/\ t = 5
+/\ attachesA = 1
+/\ bAt = 1
+/\ claims = [A |-> {"kA", "kB"}, B |-> {"kA", "kB"}]
+/\ resentAt = -1
+/\ fseen = -1
+/\ obs = [ ackNonHolder |-> TRUE,
+  expired |-> FALSE,
+  drained |-> TRUE,
+  forwarded |-> FALSE,
+  dupAnswered |-> TRUE,
+  bUpAtResend |-> FALSE ]
+/\ nextSeq = 2
+/\ held = -1
+/\ sends = 2
+/\ nseen = [A |-> TRUE, B |-> FALSE]
+
+9973 states generated, 3820 distinct states found, 1853 states left on queue.
+The depth of the complete state graph search is 10.
+The average outdegree of the complete state graph is 2 (minimum is 0, the maximum 6 and the 95th percentile is 4).
+Finished in 02s at (2026-12-11 17:25:10)
+grace-sched: 172507-399c0e done: rc 12, 3 s, need 0.13 GB (memory.peak 0.14, estimate 0.5)
