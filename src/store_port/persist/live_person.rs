@@ -768,22 +768,43 @@ async fn put_kept(
     o
 }
 
-/// U's person rows, to a stranger and to `n`, list none of `forbidden`
-/// and still list U's key record.
-async fn rows_of_u_list_none_of(
+/// U's person rows, to a stranger and to `n`, carry none of `forbidden`
+/// and still list U's key record. Wherever the binding row `binding` is
+/// listed, every statement it carries is proven at the serving store: a row
+/// may be carried on its real voices, never on a statement that is no voice
+/// of its issuer.
+async fn rows_of_u_carry_none_of(
     s: &RealNode,
     u: &RealNode,
     n: &RealNode,
+    binding: &ciris_persist::federation::edition2::names::RowId,
     forbidden: &[(&str, &[u8])],
 ) {
+    use ciris_persist::ask::admit::VoiceReading;
+    let readings = s.store.engine.voice_readings(&binding.0).await.unwrap();
     for (who, peer) in [("a stranger", stranger()), ("N", PeerRef::new(&n.key))] {
         let page = s.store.person_rows(&u.key, &peer, 192, None).await.unwrap();
         let got = ids(&page);
         for (what, bytes) in forbidden {
             assert!(
                 !got.contains(&sid(bytes)),
-                "U's rows to {who} do not list {what}: {page:?}"
+                "U's rows to {who} do not carry {what}: {page:?}"
             );
+        }
+        for r in page.rows.iter().filter(|r| r.row.0 == binding.0) {
+            println!(
+                "store_port_live_person U's rows to {who} carry the binding on {:?}",
+                r.statements
+            );
+            for st in &r.statements {
+                assert!(
+                    readings
+                        .iter()
+                        .any(|(id, v)| *id == st.0 && matches!(v, VoiceReading::Proven)),
+                    "every statement the binding is carried on to {who} is proven: \
+                     {st:?} in {readings:?}"
+                );
+            }
         }
         assert!(
             got.contains(&sid(&u.record)),
@@ -795,11 +816,13 @@ async fn rows_of_u_list_none_of(
 /// Would catch a forged issuer being read as the person (persist 62.8, CC
 /// 2.6.1.7): an owner binding of node N whose `iss` is the victim U, signed
 /// by another key X (its own record held, so the signature checks). The door
-/// keeps it, it is no voice of U, U's person rows list it neither to a
+/// keeps it, it is no voice of U, U's person rows carry it neither to a
 /// stranger nor to N, and N does not answer for U (the store knows U's one
 /// node, C, so the answer before is No). Then N voices the same binding
 /// with its own key: U's voice of it is still unproven, so N still does not
-/// answer for U, and U's rows still list nothing of it.
+/// answer for U. U's rows may now list the row, carried on N's own proven
+/// statement alone (a one-voice binding that never concludes for U, persist
+/// 9f556a4b), but never on the statement X signed as U.
 #[tokio::test]
 async fn persist_adapter_a_statement_naming_a_person_but_signed_by_another_key_is_not_theirs() {
     use crate::store_port::AnswersFor;
@@ -844,7 +867,14 @@ async fn persist_adapter_a_statement_naming_a_person_but_signed_by_another_key_i
         AnswersFor::No,
         "a binding U never signed does not make N answer for U"
     );
-    rows_of_u_list_none_of(&s, &u, &n, &[("the statement X signed as U", &forged)]).await;
+    rows_of_u_carry_none_of(
+        &s,
+        &u,
+        &n,
+        &row,
+        &[("the statement X signed as U", &forged)],
+    )
+    .await;
 
     // N voices the same binding: half of it is N's, and U's half is X's.
     let by_node = n
@@ -875,14 +905,12 @@ async fn persist_adapter_a_statement_naming_a_person_but_signed_by_another_key_i
         AnswersFor::Yes,
         "with N's own voice, U's half is still not U's"
     );
-    rows_of_u_list_none_of(
+    rows_of_u_carry_none_of(
         &s,
         &u,
         &n,
-        &[
-            ("the statement X signed as U", &forged),
-            ("N's voice of the forged binding", &by_node),
-        ],
+        &row,
+        &[("the statement X signed as U", &forged)],
     )
     .await;
 }
