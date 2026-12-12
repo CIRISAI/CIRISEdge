@@ -45,6 +45,21 @@
                      for a key F's store does not know yet); A and B list
                      their own keys only
 
+   Roster addressing (ruled 12-11; "claim_roster"): an envelope is
+   addressed to the ROSTER (the person P), not a device, and carries a key
+   hint (kB). Every node of P answers for the roster id "P" (claiming it is
+   allowed). A roster node that does not hold the hinted key never acks
+   Delivered: it keeps the envelope (for its host to pass on over the seat
+   channel) and answers NotHolder; F, holding a copy, marks that node tried
+   for this envelope and re-routes to the next roster link that answers for
+   P (link_for over the untried). Only the holder delivers and acks
+   Delivered. The at-most-once record is per (roster, key).
+   Inheritance: a roster member that joins after F's hold ran out gets the
+   envelope from a member that kept it, host to host over the seat channel
+   (SeatPass: optional, never fair; witnessed, not required).
+   Rows: claim_roster (code forward, no copy), claim_roster-keep,
+   claim_roster-lossy, claim_roster-lossy-keep.
+
    Events: Send (the sender hands inv to F; a second send is the sender's
    own retry, any time after the first while it waits, or its re-send past
    MaxHold), Attach/Detach (a link comes up with a fresh seq and its list
@@ -73,67 +88,88 @@
                              hold of inv ran out ~> B opened inv
      ResendReaches           at the end: if the sender re-sent inv after B
                              attached (and past MaxHold), B opened it
-     DeliveredAtMostOncePerNode / DeliveredAtMostOncePerPerson          *)
+     DeliveredAtMostOncePerNode / DeliveredAtMostOncePerPerson
+     DeliveredAtMostOncePerRosterKey  inv (roster P, key kB) is delivered
+                             at most once across all of P's nodes          *)
 EXTENDS Integers, FiniteSets, TLC
 
 CONSTANTS Variant, MaxHold, SeenLife, MaxSends, MaxAttachA, H, LoseSealed, Keep
 
+Roster == Variant = "claim_roster"
 Nodes == IF Variant = "adv_lists" THEN {"A", "B", "M"} ELSE {"A", "B"}
 Secret == [x \in Nodes |-> CASE x = "A" -> "kA" [] x = "B" -> "kB" [] OTHER -> "kM"]
-R == "kB"                       \* inv's recipient id
+Hint == "kB"                              \* the key inv is sealed to
+R == IF Roster THEN "P" ELSE "kB"         \* inv's recipient id (roster or key)
 None == -1
+Holder(x) == Secret[x] = Hint
 
 Answers(x) ==
   CASE Variant \in {"claim_person", "fanout"} -> {"kA", "kB"}
     [] Variant = "two_answer" -> (IF x = "A" THEN {"kA", "kB"} ELSE {Secret[x]})
     [] Variant = "adv_lists"  -> (IF x = "M" THEN {"kM", "kB"} ELSE {Secret[x]})
+    [] Variant = "claim_roster" -> {"P"}
     [] OTHER -> {Secret[x]}                                   \* claim_own
 
-VARIABLES t, seq, nextSeq, claims, held, fseen, nseen, deliv, sends, firstAt,
-          resentAt, bAt, attachesA, obs
-vars == <<t, seq, nextSeq, claims, held, fseen, nseen, deliv, sends, firstAt,
-          resentAt, bAt, attachesA, obs>>
+VARIABLES t, seq, nextSeq, claims, held, tried, fseen, nseen, kept, deliv, sends,
+          firstAt, resentAt, bAt, attachesA, obs
+vars == <<t, seq, nextSeq, claims, held, tried, fseen, nseen, kept, deliv, sends,
+          firstAt, resentAt, bAt, attachesA, obs>>
 
 Init == /\ t = 0 /\ seq = [x \in Nodes |-> 0] /\ nextSeq = 0
         /\ claims = [x \in Nodes |-> {}]
         /\ held = None            \* F's hold of inv: its expiry, or None
+        /\ tried = {}             \* roster: nodes that answered NotHolder for inv
         /\ fseen = None           \* when F first saw inv, or None (forgotten)
         /\ nseen = [x \in Nodes |-> FALSE]
+        /\ kept = [x \in Nodes |-> FALSE]   \* roster: a non-holder keeps inv for its host
         /\ deliv = [x \in Nodes |-> 0]
         /\ sends = 0 /\ firstAt = None /\ resentAt = None /\ bAt = None
         /\ attachesA = 0
         /\ obs = [ackNonHolder |-> FALSE, expired |-> FALSE, drained |-> FALSE,
                   forwarded |-> FALSE, dupAnswered |-> FALSE, bUpAtResend |-> FALSE,
-                  lost |-> FALSE]
+                  lost |-> FALSE, rerouted |-> FALSE, inherited |-> FALSE,
+                  inheritedLate |-> FALSE]
 
 Up(sq, x) == sq[x] > 0
-Claimants(sq, cl) == {x \in Nodes : Up(sq, x) /\ R \in cl[x]}
-\* link_for: the most recently attributed link that answers for kB
-LinkFor(sq, cl) == {x \in Claimants(sq, cl) : \A y \in Claimants(sq, cl) : sq[y] <= sq[x]}
-Targets(sq, cl) == IF Variant = "fanout" THEN Claimants(sq, cl) ELSE LinkFor(sq, cl)
+Claimants(sq, cl, tr) == {x \in Nodes : Up(sq, x) /\ R \in cl[x] /\ x \notin tr}
+\* link_for: the most recently attributed link that answers for R (untried)
+LinkFor(sq, cl, tr) == {x \in Claimants(sq, cl, tr) : \A y \in Claimants(sq, cl, tr) : sq[y] <= sq[x]}
+Targets(sq, cl, tr) == IF Variant = "fanout" THEN Claimants(sq, cl, tr) ELSE LinkFor(sq, cl, tr)
 
 \* inv reaches node x (its local recipients are cl[x]): does x ack Delivered,
-\* and does x deliver it to its host now?
-AckD(cl, x) == nseen[x] \/ R \in cl[x]     \* duplicate (answered as before) or local
-New(cl, x)  == ~nseen[x] /\ R \in cl[x]
+\* does x deliver it to its host now, does x answer NotHolder (roster)?
+AckD(cl, x) == IF Roster THEN Holder(x) /\ (nseen[x] \/ R \in cl[x])
+               ELSE nseen[x] \/ R \in cl[x]     \* duplicate (as before) or local
+New(cl, x)  == ~nseen[x] /\ R \in cl[x] /\ (Roster => Holder(x))
+NotHolder(cl, x) == Roster /\ R \in cl[x] /\ ~Holder(x)
 
-\* F hands inv to every node in T
-Recv(cl, T) ==
-  /\ nseen' = [x \in Nodes |-> nseen[x] \/ (x \in T /\ New(cl, x))]
-  /\ deliv' = [x \in Nodes |-> deliv[x] + IF x \in T /\ New(cl, x) THEN 1 ELSE 0]
-AckBad(cl, T) == \E x \in T : AckD(cl, x) /\ R /= Secret[x]
-Resend == sends = 1 /\ t >= firstAt + MaxHold /\ Up(seq, "B")   \* a re-send past MaxHold, B up
+\* F hands inv to every node in S
+Recv(cl, S) ==
+  /\ nseen' = [x \in Nodes |-> nseen[x] \/ (x \in S /\ New(cl, x))]
+  /\ deliv' = [x \in Nodes |-> deliv[x] + IF x \in S /\ New(cl, x) THEN 1 ELSE 0]
+  /\ kept'  = [x \in Nodes |-> kept[x] \/ (x \in S /\ NotHolder(cl, x))]
+AckBad(cl, S) == \E x \in S : AckD(cl, x) /\ ~Holder(x)
 Lossy == IF LoseSealed THEN BOOLEAN ELSE {FALSE}
+Resend == sends = 1 /\ t >= firstAt + MaxHold /\ Up(seq, "B")   \* a re-send past MaxHold, B up
 
-\* F hands its held inv to T (frame and ack each may be lost); the held copy
-\* goes only on a Delivered ack from a link that answers for kB
-DrainTo(cl, T, frameLost, ackLost, exp, rs) ==
-  LET S == IF frameLost THEN {} ELSE T
+\* F hands its held inv to T (frame and ack each may be lost). Roster: a
+\* NotHolder answer that arrives marks the node tried and F re-routes at once
+\* to the next untried roster link (that frame may be lost: lost2). The held
+\* copy goes only on a Delivered ack from a link that answers for R.
+DrainTo(sq, cl, T, lost1, lost2, ackLost, exp, rs) ==
+  LET S1 == IF lost1 THEN {} ELSE T
+      No == IF ackLost THEN {} ELSE {y \in S1 : NotHolder(cl, y)}
+      tr2 == tried \cup No
+      T2 == IF No /= {} THEN Targets(sq, cl, tr2) ELSE {}
+      S2 == IF lost2 THEN {} ELSE T2
+      S == S1 \cup S2
       gone == ~ackLost /\ \E y \in S : AckD(cl, y) /\ R \in cl[y]
   IN /\ Recv(cl, S)
+     /\ tried' = tr2
      /\ held' = IF gone THEN None ELSE exp
      /\ obs' = [obs EXCEPT !.drained = @ \/ S /= {}, !.ackNonHolder = @ \/ AckBad(cl, S),
-                           !.lost = @ \/ (frameLost /\ T /= {}),
+                           !.lost = @ \/ (lost1 /\ T /= {}) \/ (lost2 /\ T2 /= {}),
+                           !.rerouted = @ \/ S2 /= {},
                            !.bUpAtResend = @ \/ rs]
 
 \* --------------------------------------------------------------- sender
@@ -147,30 +183,32 @@ Send ==
   /\ IF fseen /= None
      THEN \* F's step 3: a duplicate, answered Held, never routed again
           /\ obs' = [obs EXCEPT !.dupAnswered = TRUE, !.bUpAtResend = @ \/ Resend]
-          /\ UNCHANGED <<held, fseen, nseen, deliv>>
+          /\ UNCHANGED <<held, tried, fseen, nseen, kept, deliv>>
      ELSE /\ fseen' = t
-          /\ LET T == Targets(seq, claims) IN
-             \E frameLost \in Lossy, ackLost \in BOOLEAN :
+          /\ LET T == Targets(seq, claims, {}) IN
+             \E lost1 \in Lossy, lost2 \in Lossy, ackLost \in BOOLEAN :
                IF T = {}
-               THEN /\ held' = t + MaxHold       \* nobody answers: hold
+               THEN /\ held' = t + MaxHold /\ tried' = {}     \* nobody answers: hold
                     /\ obs' = [obs EXCEPT !.bUpAtResend = @ \/ Resend]
-                    /\ UNCHANGED <<nseen, deliv>>
+                    /\ UNCHANGED <<nseen, kept, deliv>>
                ELSE IF Keep
-               THEN DrainTo(claims, T, frameLost, ackLost, t + MaxHold, Resend)  \* forward, copy kept
-               ELSE \* forward, NO copy kept (the code)
-                    /\ Recv(claims, IF frameLost THEN {} ELSE T) /\ held' = None
+               THEN /\ tried = {} \* (a fresh envelope: nothing tried)
+                    /\ DrainTo(seq, claims, T, lost1, lost2, ackLost, t + MaxHold, Resend)
+               ELSE \* forward, NO copy kept (the code): nothing to re-route
+                    /\ Recv(claims, IF lost1 THEN {} ELSE T) /\ held' = None
+                    /\ UNCHANGED tried
                     /\ obs' = [obs EXCEPT !.forwarded = TRUE, !.bUpAtResend = @ \/ Resend,
-                                          !.lost = @ \/ frameLost,
-                                          !.ackNonHolder = @ \/ (~frameLost /\ AckBad(claims, T))]
+                                          !.lost = @ \/ lost1,
+                                          !.ackNonHolder = @ \/ (~lost1 /\ AckBad(claims, T))]
   /\ UNCHANGED <<t, seq, nextSeq, claims, bAt, attachesA>>
 
 \* --------------------------------------------------------------- drain
 \* x's list has just reached F (seq sq, lists cl): F drains its held inv to
-\* x if x is link_for (fanout: if x answers for kB)
-Drain(sq, cl, x, frameLost, ackLost) ==
-  IF held /= None /\ x \in Targets(sq, cl)
-  THEN DrainTo(cl, {x}, frameLost, ackLost, held, FALSE)
-  ELSE UNCHANGED <<nseen, deliv, held, obs>>
+\* x if x is link_for over the untried (fanout: if x answers for R)
+Drain(sq, cl, x, lost1, lost2, ackLost) ==
+  IF held /= None /\ x \in Targets(sq, cl, tried)
+  THEN DrainTo(sq, cl, {x}, lost1, lost2, ackLost, held, FALSE)
+  ELSE UNCHANGED <<nseen, kept, deliv, held, tried, obs>>
 
 Attach(x) ==
   /\ t < H /\ ~Up(seq, x)
@@ -180,7 +218,8 @@ Attach(x) ==
   /\ LET sq == [seq EXCEPT ![x] = nextSeq + 1]
          cl == [claims EXCEPT ![x] = Answers(x)] IN
      /\ seq' = sq /\ claims' = cl
-     /\ \E frameLost \in Lossy, ackLost \in BOOLEAN : Drain(sq, cl, x, frameLost, ackLost)
+     /\ \E lost1 \in Lossy, lost2 \in Lossy, ackLost \in BOOLEAN :
+          Drain(sq, cl, x, lost1, lost2, ackLost)
   /\ nextSeq' = nextSeq + 1
   /\ attachesA' = IF x = "A" THEN attachesA + 1 ELSE attachesA
   /\ bAt' = IF x = "B" THEN t ELSE bAt
@@ -190,38 +229,53 @@ Attach(x) ==
 Detach ==
   /\ t < H /\ Up(seq, "A") /\ attachesA < MaxAttachA
   /\ seq' = [seq EXCEPT !["A"] = 0] /\ claims' = [claims EXCEPT !["A"] = {}]
-  /\ UNCHANGED <<t, nextSeq, held, fseen, nseen, deliv, sends, firstAt, resentAt, bAt,
-                 attachesA, obs>>
+  /\ UNCHANGED <<t, nextSeq, held, tried, fseen, nseen, kept, deliv, sends, firstAt,
+                 resentAt, bAt, attachesA, obs>>
 
 \* F drains its held inv again to x (x repeats its list; under Keep, F's timer)
-ReDrainWith(x, frameLost, ackLost) ==
-  /\ Up(seq, x) /\ held /= None /\ x \in Targets(seq, claims)
-  /\ DrainTo(claims, {x}, frameLost, ackLost, held, FALSE)
+ReDrainWith(x, lost1, lost2, ackLost) ==
+  /\ Up(seq, x) /\ held /= None /\ x \in Targets(seq, claims, tried)
+  /\ DrainTo(seq, claims, {x}, lost1, lost2, ackLost, held, FALSE)
   /\ UNCHANGED <<t, seq, nextSeq, claims, fseen, sends, firstAt, resentAt, bAt, attachesA>>
-ReDrain(x) == \E frameLost \in Lossy, ackLost \in BOOLEAN : ReDrainWith(x, frameLost, ackLost)
-\* the fair action: THIS envelope, inv, drained with neither frame nor ack lost
-ReDrainOK(x) == ReDrainWith(x, FALSE, FALSE)
+ReDrain(x) == \E lost1 \in Lossy, lost2 \in Lossy, ackLost \in BOOLEAN :
+                ReDrainWith(x, lost1, lost2, ackLost)
+\* the fair action: THIS envelope, inv, drained with no frame or ack lost
+ReDrainOK(x) == ReDrainWith(x, FALSE, FALSE, FALSE)
+
+\* inheritance: a member that kept inv hands it to B, host to host over the
+\* seat channel (no mailbox involved); optional and never fair
+SeatPass ==
+  /\ Roster /\ t < H /\ bAt /= None /\ ~nseen["B"]
+  /\ \E x \in Nodes : x /= "B" /\ kept[x]
+  /\ nseen' = [nseen EXCEPT !["B"] = TRUE]
+  /\ deliv' = [deliv EXCEPT !["B"] = @ + 1]
+  /\ obs' = [obs EXCEPT !.inherited = TRUE,
+                        !.inheritedLate = @ \/ (firstAt /= None /\ bAt >= firstAt + MaxHold)]
+  /\ UNCHANGED <<t, seq, nextSeq, claims, held, tried, fseen, kept, sends, firstAt,
+                 resentAt, bAt, attachesA>>
 
 Tick ==
   /\ t < H /\ t' = t + 1
-  /\ ~(Keep /\ held /= None /\ Targets(seq, claims) /= {})   \* Keep: the re-drain comes first
+  /\ ~(Keep /\ held /= None /\ Targets(seq, claims, tried) /= {})   \* Keep: the re-drain comes first
   /\ held' = IF held /= None /\ held <= t + 1 THEN None ELSE held
+  /\ tried' = IF held /= None /\ held <= t + 1 THEN {} ELSE tried
   /\ fseen' = IF fseen /= None /\ fseen + SeenLife <= t + 1 THEN None ELSE fseen
   /\ obs' = [obs EXCEPT !.expired = @ \/ (held /= None /\ held <= t + 1)]
-  /\ UNCHANGED <<seq, nextSeq, claims, nseen, deliv, sends, firstAt, resentAt, bAt,
+  /\ UNCHANGED <<seq, nextSeq, claims, nseen, kept, deliv, sends, firstAt, resentAt, bAt,
                  attachesA>>
 
-Next == Send \/ Tick \/ Detach \/ \E x \in Nodes : Attach(x) \/ ReDrain(x)
+Next == Send \/ Tick \/ Detach \/ SeatPass \/ \E x \in Nodes : Attach(x) \/ ReDrain(x)
 \* Per-envelope fairness: only inv's own successful re-drain is fair (time,
-\* sends, attaches and lossy re-drains are not). Safety rows ignore it.
+\* sends, attaches, lossy re-drains and the seat channel are not). Safety
+\* rows ignore it.
 Spec == Init /\ [][Next]_vars /\ \A x \in Nodes : SF_vars(ReDrainOK(x))
 
 TypeOK == /\ t \in 0..H /\ held \in {None} \cup (0..H + MaxHold)
-          /\ deliv \in [Nodes -> 0..2]
+          /\ deliv \in [Nodes -> 0..2] /\ tried \subseteq Nodes
 
 Opened == deliv["B"] > 0
 \* inv is delivered only at a node that holds kB's secret
-OpenedByHolder == \A x \in Nodes : deliv[x] > 0 => Secret[x] = R
+OpenedByHolder == \A x \in Nodes : deliv[x] > 0 => Holder(x)
 \* no node that cannot open inv acks it Delivered (F would drop its copy on it)
 NoDeliveredWithoutOpen == ~obs.ackNonHolder
 BBeforeExpiry == firstAt /= None /\ bAt /= None /\ bAt < firstAt + MaxHold
@@ -236,6 +290,8 @@ InvEventuallyOpened == BBeforeExpiry ~> Opened
 ResendReaches == (t = H /\ obs.bUpAtResend) => Opened
 DeliveredAtMostOncePerNode == \A x \in Nodes : deliv[x] <= 1
 DeliveredAtMostOncePerPerson == deliv["A"] + deliv["B"] <= 1
+\* inv is (roster P, hinted key kB): one delivery across all of P's nodes
+DeliveredAtMostOncePerRosterKey == deliv["A"] + deliv["B"] <= 1
 
 ReachOpened     == ~Opened
 ReachExpired    == ~(obs.expired /\ ~Opened)
@@ -245,4 +301,8 @@ ReachDupAnswered == ~obs.dupAnswered
 \* B attached at or past F's hold, nothing re-sent: the envelope is gone
 ReachLateB      == ~(t = H /\ firstAt /= None /\ bAt /= None /\ bAt >= firstAt + MaxHold
                      /\ resentAt = None /\ ~Opened)
+ReachRerouted   == ~obs.rerouted
+ReachInherited  == ~obs.inherited
+\* B joined after F's hold ran out and still got inv, over the seat channel
+ReachInheritedLate == ~obs.inheritedLate
 =============================================================================

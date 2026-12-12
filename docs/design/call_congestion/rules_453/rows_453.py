@@ -330,6 +330,7 @@ def register(add, B, S):
     # lossy: a Sealed frame may be lost (code: a forward keeps no copy, and
     # keep: F keeps a copy and re-drains before expiry). Liveness is per
     # envelope (SF on inv's own successful re-drain).
+    # claim_roster*: envelopes addressed to the roster with a key hint.
     safety = ["TypeOK", "OpenedByHolder", "NoDeliveredWithoutOpen", "DeliveredAtMostOncePerNode",
               "DeliveredAtMostOncePerPerson"]
     reach = ["ReachOpened", "ReachExpired", "ReachDrained", "ReachForwarded", "ReachDupAnswered",
@@ -342,11 +343,19 @@ def register(add, B, S):
             ("two_answer", "two_answer", 2, False, False),
             ("adv_lists", "adv_lists", 2, False, False),
             ("claim_own-lossy", "claim_own", 2, True, False),
-            ("claim_own-lossy-keep", "claim_own", 2, True, True)):
+            ("claim_own-lossy-keep", "claim_own", 2, True, True),
+            # roster addressing (ruled 12-11): every node claims the roster id,
+            # only the hinted key's holder delivers; NotHolder -> F re-routes
+            ("claim_roster", "claim_roster", 2, False, False),
+            ("claim_roster-keep", "claim_roster", 2, False, True),
+            ("claim_roster-lossy", "claim_roster", 2, True, False),
+            ("claim_roster-lossy-keep", "claim_roster", 2, True, True)):
         bounded = [] if lose else ["EventuallyOpened", "ResendReaches"]
+        rost = ["ReachRerouted", "ReachInherited", "ReachInheritedLate"] if v == "claim_roster" else []
         add(f"PM-{name}", "PersonMailbox", dict(Variant=S(v), MaxHold=2, SeenLife=seen, MaxSends=2,
             MaxAttachA=2, H=5, LoseSealed=B(lose), Keep=B(keep)),
-            invs=safety[:3] + bounded + safety[3:] + reach, props=["InvEventuallyOpened"])
+            invs=safety[:3] + bounded + safety[3:] + ["DeliveredAtMostOncePerRosterKey"] + reach + rost,
+            props=["InvEventuallyOpened"])
     # ------------------------------------------------- 47.0 ResolveScope.tla (hidden groups)
     for v in ("query", "announce", "regpeer", "spec"):
         add(f"RS-{v}", "ResolveScope", dict(Variant=S(v), Peers='{"p1", "p2"}', Keys='{"k1", "k2"}',

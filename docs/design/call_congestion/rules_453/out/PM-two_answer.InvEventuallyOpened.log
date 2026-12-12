@@ -1,7 +1,7 @@
-grace-sched: 173246-ec0c2c queued: edge:edge: call rules TLC, peak 0.5 GB (learned (160 runs, below the declared 1)), cap 2.5 GB, low, small (half the floor)
-grace-sched: 173246-ec0c2c running (cap 2.5 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp ~/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config docs/design/call_congestion/rules_453/out/PM-t
+grace-sched: 193753-a9179f queued: edge:edge: call rules TLC, peak 0.5 GB (learned (265 runs, below the declared 1)), cap 2.5 GB, low, small (half the floor)
+grace-sched: 193753-a9179f running (cap 2.5 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp ~/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config docs/design/call_congestion/rules_453/out/PM-t
 TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
-Running breadth-first search Model-Checking with fp 10 and seed 5414593286701871707 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 629072] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Running breadth-first search Model-Checking with fp 3 and seed 4552835908892641466 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 831632] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
 Parsing file docs/design/call_congestion/rules_453/out/PersonMailbox.tla
 Parsing file /tmp/Integers.tla
 Parsing file /tmp/FiniteSets.tla
@@ -14,12 +14,12 @@ Semantic processing of module Sequences
 Semantic processing of module FiniteSets
 Semantic processing of module TLC
 Semantic processing of module PersonMailbox
-Starting... (2026-12-11 17:32:48)
+Starting... (2026-12-11 19:37:54)
 Implied-temporal checking--satisfiability problem has 1 branches.
 Computing initial states...
-Finished computing initial states: 1 distinct state generated at 2026-12-11 17:32:48.
-Progress(12) at 2026-12-11 17:32:50: 15,780 states generated, 8,314 distinct states found, 0 states left on queue.
-Checking temporal properties for the complete state space with 8314 total distinct states at (2026-12-11 17:32:50)
+Finished computing initial states: 1 distinct state generated at 2026-12-11 19:37:55.
+Progress(12) at 2026-12-11 19:37:55: 15,780 states generated, 8,314 distinct states found, 0 states left on queue.
+Checking temporal properties for the complete state space with 8314 total distinct states at (2026-12-11 19:37:55)
 Error: Temporal properties were violated.
 
 Error: The following behavior constitutes a counter-example:
@@ -33,6 +33,7 @@ State 1: <Initial predicate>
 /\ bAt = -1
 /\ claims = [A |-> {}, B |-> {}]
 /\ resentAt = -1
+/\ kept = [A |-> FALSE, B |-> FALSE]
 /\ fseen = -1
 /\ obs = [ ackNonHolder |-> FALSE,
   expired |-> FALSE,
@@ -40,13 +41,17 @@ State 1: <Initial predicate>
   forwarded |-> FALSE,
   dupAnswered |-> FALSE,
   bUpAtResend |-> FALSE,
-  lost |-> FALSE ]
+  lost |-> FALSE,
+  rerouted |-> FALSE,
+  inherited |-> FALSE,
+  inheritedLate |-> FALSE ]
 /\ nextSeq = 0
 /\ held = -1
+/\ tried = {}
 /\ sends = 0
 /\ nseen = [A |-> FALSE, B |-> FALSE]
 
-State 2: <Tick line 206, col 3 to line 212, col 28 of module PersonMailbox>
+State 2: <Tick line 258, col 3 to line 265, col 28 of module PersonMailbox>
 /\ seq = [A |-> 0, B |-> 0]
 /\ firstAt = -1
 /\ deliv = [A |-> 0, B |-> 0]
@@ -55,6 +60,7 @@ State 2: <Tick line 206, col 3 to line 212, col 28 of module PersonMailbox>
 /\ bAt = -1
 /\ claims = [A |-> {}, B |-> {}]
 /\ resentAt = -1
+/\ kept = [A |-> FALSE, B |-> FALSE]
 /\ fseen = -1
 /\ obs = [ ackNonHolder |-> FALSE,
   expired |-> FALSE,
@@ -62,13 +68,17 @@ State 2: <Tick line 206, col 3 to line 212, col 28 of module PersonMailbox>
   forwarded |-> FALSE,
   dupAnswered |-> FALSE,
   bUpAtResend |-> FALSE,
-  lost |-> FALSE ]
+  lost |-> FALSE,
+  rerouted |-> FALSE,
+  inherited |-> FALSE,
+  inheritedLate |-> FALSE ]
 /\ nextSeq = 0
 /\ held = -1
+/\ tried = {}
 /\ sends = 0
 /\ nseen = [A |-> FALSE, B |-> FALSE]
 
-State 3: <Attach line 176, col 3 to line 187, col 53 of module PersonMailbox>
+State 3: <Attach line 214, col 3 to line 226, col 53 of module PersonMailbox>
 /\ seq = [A |-> 1, B |-> 0]
 /\ firstAt = -1
 /\ deliv = [A |-> 0, B |-> 0]
@@ -77,6 +87,7 @@ State 3: <Attach line 176, col 3 to line 187, col 53 of module PersonMailbox>
 /\ bAt = -1
 /\ claims = [A |-> {"kA", "kB"}, B |-> {}]
 /\ resentAt = -1
+/\ kept = [A |-> FALSE, B |-> FALSE]
 /\ fseen = -1
 /\ obs = [ ackNonHolder |-> FALSE,
   expired |-> FALSE,
@@ -84,21 +95,26 @@ State 3: <Attach line 176, col 3 to line 187, col 53 of module PersonMailbox>
   forwarded |-> FALSE,
   dupAnswered |-> FALSE,
   bUpAtResend |-> FALSE,
-  lost |-> FALSE ]
+  lost |-> FALSE,
+  rerouted |-> FALSE,
+  inherited |-> FALSE,
+  inheritedLate |-> FALSE ]
 /\ nextSeq = 1
 /\ held = -1
+/\ tried = {}
 /\ sends = 0
 /\ nseen = [A |-> FALSE, B |-> FALSE]
 
-State 4: <Detach line 191, col 3 to line 194, col 33 of module PersonMailbox>
-/\ seq = [A |-> 0, B |-> 0]
+State 4: <Attach line 214, col 3 to line 226, col 53 of module PersonMailbox>
+/\ seq = [A |-> 1, B |-> 2]
 /\ firstAt = -1
 /\ deliv = [A |-> 0, B |-> 0]
 /\ t = 1
 /\ attachesA = 1
-/\ bAt = -1
-/\ claims = [A |-> {}, B |-> {}]
+/\ bAt = 1
+/\ claims = [A |-> {"kA", "kB"}, B |-> {"kB"}]
 /\ resentAt = -1
+/\ kept = [A |-> FALSE, B |-> FALSE]
 /\ fseen = -1
 /\ obs = [ ackNonHolder |-> FALSE,
   expired |-> FALSE,
@@ -106,13 +122,17 @@ State 4: <Detach line 191, col 3 to line 194, col 33 of module PersonMailbox>
   forwarded |-> FALSE,
   dupAnswered |-> FALSE,
   bUpAtResend |-> FALSE,
-  lost |-> FALSE ]
-/\ nextSeq = 1
+  lost |-> FALSE,
+  rerouted |-> FALSE,
+  inherited |-> FALSE,
+  inheritedLate |-> FALSE ]
+/\ nextSeq = 2
 /\ held = -1
+/\ tried = {}
 /\ sends = 0
 /\ nseen = [A |-> FALSE, B |-> FALSE]
 
-State 5: <Attach line 176, col 3 to line 187, col 53 of module PersonMailbox>
+State 5: <Detach line 230, col 3 to line 233, col 48 of module PersonMailbox>
 /\ seq = [A |-> 0, B |-> 2]
 /\ firstAt = -1
 /\ deliv = [A |-> 0, B |-> 0]
@@ -121,6 +141,7 @@ State 5: <Attach line 176, col 3 to line 187, col 53 of module PersonMailbox>
 /\ bAt = 1
 /\ claims = [A |-> {}, B |-> {"kB"}]
 /\ resentAt = -1
+/\ kept = [A |-> FALSE, B |-> FALSE]
 /\ fseen = -1
 /\ obs = [ ackNonHolder |-> FALSE,
   expired |-> FALSE,
@@ -128,13 +149,17 @@ State 5: <Attach line 176, col 3 to line 187, col 53 of module PersonMailbox>
   forwarded |-> FALSE,
   dupAnswered |-> FALSE,
   bUpAtResend |-> FALSE,
-  lost |-> FALSE ]
+  lost |-> FALSE,
+  rerouted |-> FALSE,
+  inherited |-> FALSE,
+  inheritedLate |-> FALSE ]
 /\ nextSeq = 2
 /\ held = -1
+/\ tried = {}
 /\ sends = 0
 /\ nseen = [A |-> FALSE, B |-> FALSE]
 
-State 6: <Attach line 176, col 3 to line 187, col 53 of module PersonMailbox>
+State 6: <Attach line 214, col 3 to line 226, col 53 of module PersonMailbox>
 /\ seq = [A |-> 3, B |-> 2]
 /\ firstAt = -1
 /\ deliv = [A |-> 0, B |-> 0]
@@ -143,6 +168,7 @@ State 6: <Attach line 176, col 3 to line 187, col 53 of module PersonMailbox>
 /\ bAt = 1
 /\ claims = [A |-> {"kA", "kB"}, B |-> {"kB"}]
 /\ resentAt = -1
+/\ kept = [A |-> FALSE, B |-> FALSE]
 /\ fseen = -1
 /\ obs = [ ackNonHolder |-> FALSE,
   expired |-> FALSE,
@@ -150,124 +176,180 @@ State 6: <Attach line 176, col 3 to line 187, col 53 of module PersonMailbox>
   forwarded |-> FALSE,
   dupAnswered |-> FALSE,
   bUpAtResend |-> FALSE,
-  lost |-> FALSE ]
+  lost |-> FALSE,
+  rerouted |-> FALSE,
+  inherited |-> FALSE,
+  inheritedLate |-> FALSE ]
 /\ nextSeq = 3
 /\ held = -1
+/\ tried = {}
 /\ sends = 0
 /\ nseen = [A |-> FALSE, B |-> FALSE]
 
-State 7: <Tick line 206, col 3 to line 212, col 28 of module PersonMailbox>
+State 7: <Send line 179, col 3 to line 203, col 58 of module PersonMailbox>
 /\ seq = [A |-> 3, B |-> 2]
-/\ firstAt = -1
-/\ deliv = [A |-> 0, B |-> 0]
-/\ t = 2
-/\ attachesA = 2
-/\ bAt = 1
-/\ claims = [A |-> {"kA", "kB"}, B |-> {"kB"}]
-/\ resentAt = -1
-/\ fseen = -1
-/\ obs = [ ackNonHolder |-> FALSE,
-  expired |-> FALSE,
-  drained |-> FALSE,
-  forwarded |-> FALSE,
-  dupAnswered |-> FALSE,
-  bUpAtResend |-> FALSE,
-  lost |-> FALSE ]
-/\ nextSeq = 3
-/\ held = -1
-/\ sends = 0
-/\ nseen = [A |-> FALSE, B |-> FALSE]
-
-State 8: <Tick line 206, col 3 to line 212, col 28 of module PersonMailbox>
-/\ seq = [A |-> 3, B |-> 2]
-/\ firstAt = -1
-/\ deliv = [A |-> 0, B |-> 0]
-/\ t = 3
-/\ attachesA = 2
-/\ bAt = 1
-/\ claims = [A |-> {"kA", "kB"}, B |-> {"kB"}]
-/\ resentAt = -1
-/\ fseen = -1
-/\ obs = [ ackNonHolder |-> FALSE,
-  expired |-> FALSE,
-  drained |-> FALSE,
-  forwarded |-> FALSE,
-  dupAnswered |-> FALSE,
-  bUpAtResend |-> FALSE,
-  lost |-> FALSE ]
-/\ nextSeq = 3
-/\ held = -1
-/\ sends = 0
-/\ nseen = [A |-> FALSE, B |-> FALSE]
-
-State 9: <Tick line 206, col 3 to line 212, col 28 of module PersonMailbox>
-/\ seq = [A |-> 3, B |-> 2]
-/\ firstAt = -1
-/\ deliv = [A |-> 0, B |-> 0]
-/\ t = 4
-/\ attachesA = 2
-/\ bAt = 1
-/\ claims = [A |-> {"kA", "kB"}, B |-> {"kB"}]
-/\ resentAt = -1
-/\ fseen = -1
-/\ obs = [ ackNonHolder |-> FALSE,
-  expired |-> FALSE,
-  drained |-> FALSE,
-  forwarded |-> FALSE,
-  dupAnswered |-> FALSE,
-  bUpAtResend |-> FALSE,
-  lost |-> FALSE ]
-/\ nextSeq = 3
-/\ held = -1
-/\ sends = 0
-/\ nseen = [A |-> FALSE, B |-> FALSE]
-
-State 10: <Send line 143, col 3 to line 165, col 58 of module PersonMailbox>
-/\ seq = [A |-> 3, B |-> 2]
-/\ firstAt = 4
+/\ firstAt = 1
 /\ deliv = [A |-> 1, B |-> 0]
-/\ t = 4
+/\ t = 1
 /\ attachesA = 2
 /\ bAt = 1
 /\ claims = [A |-> {"kA", "kB"}, B |-> {"kB"}]
 /\ resentAt = -1
-/\ fseen = 4
+/\ kept = [A |-> FALSE, B |-> FALSE]
+/\ fseen = 1
 /\ obs = [ ackNonHolder |-> TRUE,
   expired |-> FALSE,
   drained |-> FALSE,
   forwarded |-> TRUE,
   dupAnswered |-> FALSE,
   bUpAtResend |-> FALSE,
-  lost |-> FALSE ]
+  lost |-> FALSE,
+  rerouted |-> FALSE,
+  inherited |-> FALSE,
+  inheritedLate |-> FALSE ]
 /\ nextSeq = 3
 /\ held = -1
+/\ tried = {}
 /\ sends = 1
 /\ nseen = [A |-> TRUE, B |-> FALSE]
 
-State 11: <Tick line 206, col 3 to line 212, col 28 of module PersonMailbox>
+State 8: <Send line 179, col 3 to line 203, col 58 of module PersonMailbox>
 /\ seq = [A |-> 3, B |-> 2]
-/\ firstAt = 4
+/\ firstAt = 1
+/\ deliv = [A |-> 1, B |-> 0]
+/\ t = 1
+/\ attachesA = 2
+/\ bAt = 1
+/\ claims = [A |-> {"kA", "kB"}, B |-> {"kB"}]
+/\ resentAt = -1
+/\ kept = [A |-> FALSE, B |-> FALSE]
+/\ fseen = 1
+/\ obs = [ ackNonHolder |-> TRUE,
+  expired |-> FALSE,
+  drained |-> FALSE,
+  forwarded |-> TRUE,
+  dupAnswered |-> TRUE,
+  bUpAtResend |-> FALSE,
+  lost |-> FALSE,
+  rerouted |-> FALSE,
+  inherited |-> FALSE,
+  inheritedLate |-> FALSE ]
+/\ nextSeq = 3
+/\ held = -1
+/\ tried = {}
+/\ sends = 2
+/\ nseen = [A |-> TRUE, B |-> FALSE]
+
+State 9: <Tick line 258, col 3 to line 265, col 28 of module PersonMailbox>
+/\ seq = [A |-> 3, B |-> 2]
+/\ firstAt = 1
+/\ deliv = [A |-> 1, B |-> 0]
+/\ t = 2
+/\ attachesA = 2
+/\ bAt = 1
+/\ claims = [A |-> {"kA", "kB"}, B |-> {"kB"}]
+/\ resentAt = -1
+/\ kept = [A |-> FALSE, B |-> FALSE]
+/\ fseen = 1
+/\ obs = [ ackNonHolder |-> TRUE,
+  expired |-> FALSE,
+  drained |-> FALSE,
+  forwarded |-> TRUE,
+  dupAnswered |-> TRUE,
+  bUpAtResend |-> FALSE,
+  lost |-> FALSE,
+  rerouted |-> FALSE,
+  inherited |-> FALSE,
+  inheritedLate |-> FALSE ]
+/\ nextSeq = 3
+/\ held = -1
+/\ tried = {}
+/\ sends = 2
+/\ nseen = [A |-> TRUE, B |-> FALSE]
+
+State 10: <Tick line 258, col 3 to line 265, col 28 of module PersonMailbox>
+/\ seq = [A |-> 3, B |-> 2]
+/\ firstAt = 1
+/\ deliv = [A |-> 1, B |-> 0]
+/\ t = 3
+/\ attachesA = 2
+/\ bAt = 1
+/\ claims = [A |-> {"kA", "kB"}, B |-> {"kB"}]
+/\ resentAt = -1
+/\ kept = [A |-> FALSE, B |-> FALSE]
+/\ fseen = -1
+/\ obs = [ ackNonHolder |-> TRUE,
+  expired |-> FALSE,
+  drained |-> FALSE,
+  forwarded |-> TRUE,
+  dupAnswered |-> TRUE,
+  bUpAtResend |-> FALSE,
+  lost |-> FALSE,
+  rerouted |-> FALSE,
+  inherited |-> FALSE,
+  inheritedLate |-> FALSE ]
+/\ nextSeq = 3
+/\ held = -1
+/\ tried = {}
+/\ sends = 2
+/\ nseen = [A |-> TRUE, B |-> FALSE]
+
+State 11: <Tick line 258, col 3 to line 265, col 28 of module PersonMailbox>
+/\ seq = [A |-> 3, B |-> 2]
+/\ firstAt = 1
+/\ deliv = [A |-> 1, B |-> 0]
+/\ t = 4
+/\ attachesA = 2
+/\ bAt = 1
+/\ claims = [A |-> {"kA", "kB"}, B |-> {"kB"}]
+/\ resentAt = -1
+/\ kept = [A |-> FALSE, B |-> FALSE]
+/\ fseen = -1
+/\ obs = [ ackNonHolder |-> TRUE,
+  expired |-> FALSE,
+  drained |-> FALSE,
+  forwarded |-> TRUE,
+  dupAnswered |-> TRUE,
+  bUpAtResend |-> FALSE,
+  lost |-> FALSE,
+  rerouted |-> FALSE,
+  inherited |-> FALSE,
+  inheritedLate |-> FALSE ]
+/\ nextSeq = 3
+/\ held = -1
+/\ tried = {}
+/\ sends = 2
+/\ nseen = [A |-> TRUE, B |-> FALSE]
+
+State 12: <Tick line 258, col 3 to line 265, col 28 of module PersonMailbox>
+/\ seq = [A |-> 3, B |-> 2]
+/\ firstAt = 1
 /\ deliv = [A |-> 1, B |-> 0]
 /\ t = 5
 /\ attachesA = 2
 /\ bAt = 1
 /\ claims = [A |-> {"kA", "kB"}, B |-> {"kB"}]
 /\ resentAt = -1
-/\ fseen = 4
+/\ kept = [A |-> FALSE, B |-> FALSE]
+/\ fseen = -1
 /\ obs = [ ackNonHolder |-> TRUE,
   expired |-> FALSE,
   drained |-> FALSE,
   forwarded |-> TRUE,
-  dupAnswered |-> FALSE,
+  dupAnswered |-> TRUE,
   bUpAtResend |-> FALSE,
-  lost |-> FALSE ]
+  lost |-> FALSE,
+  rerouted |-> FALSE,
+  inherited |-> FALSE,
+  inheritedLate |-> FALSE ]
 /\ nextSeq = 3
 /\ held = -1
-/\ sends = 1
+/\ tried = {}
+/\ sends = 2
 /\ nseen = [A |-> TRUE, B |-> FALSE]
 
-State 12: Stuttering
-Finished checking temporal properties in 00s at 2026-12-11 17:32:50
+State 13: Stuttering
+Finished checking temporal properties in 00s at 2026-12-11 19:37:56
 15780 states generated, 8314 distinct states found, 0 states left on queue.
-Finished in 03s at (2026-12-11 17:32:50)
-grace-sched: 173246-ec0c2c done: rc 13, 4 s, need 0.15 GB (memory.peak 0.15, estimate 0.5)
+Finished in 01s at (2026-12-11 19:37:56)
+grace-sched: 193753-a9179f done: rc 13, 2 s, need 0.17 GB (memory.peak 0.17, estimate 0.5)

@@ -1,7 +1,7 @@
-grace-sched: 173107-68ca30 queued: edge:edge: call rules TLC, peak 0.5 GB (learned (121 runs, below the declared 1)), cap 2.5 GB, low, small (half the floor)
-grace-sched: 173107-68ca30 running (cap 2.5 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp ~/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config docs/design/call_congestion/rules_453/out/PM-c
+grace-sched: 193612-616d08 queued: edge:edge: call rules TLC, peak 0.5 GB (learned (223 runs, below the declared 1)), cap 2.5 GB, low, small (half the floor)
+grace-sched: 193612-616d08 running (cap 2.5 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp ~/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config docs/design/call_congestion/rules_453/out/PM-c
 TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
-Running breadth-first search Model-Checking with fp 64 and seed -5296229597557496098 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 622304] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Running breadth-first search Model-Checking with fp 100 and seed 5696010241957872059 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 827926] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
 Parsing file docs/design/call_congestion/rules_453/out/PersonMailbox.tla
 Parsing file /tmp/Integers.tla
 Parsing file /tmp/FiniteSets.tla
@@ -14,13 +14,13 @@ Semantic processing of module Sequences
 Semantic processing of module FiniteSets
 Semantic processing of module TLC
 Semantic processing of module PersonMailbox
-Starting... (2026-12-11 17:31:08)
+Starting... (2026-12-11 19:36:14)
 Implied-temporal checking--satisfiability problem has 1 branches.
 Computing initial states...
-Finished computing initial states: 1 distinct state generated at 2026-12-11 17:31:08.
-Progress(12) at 2026-12-11 17:31:09: 7,762 states generated, 3,784 distinct states found, 0 states left on queue.
-Checking temporal properties for the complete state space with 3784 total distinct states at (2026-12-11 17:31:09)
-Finished checking temporal properties in 00s at 2026-12-11 17:31:09
+Finished computing initial states: 1 distinct state generated at 2026-12-11 19:36:14.
+Progress(12) at 2026-12-11 19:36:15: 7,762 states generated, 3,784 distinct states found, 0 states left on queue.
+Checking temporal properties for the complete state space with 3784 total distinct states at (2026-12-11 19:36:15)
+Finished checking temporal properties in 00s at 2026-12-11 19:36:15
 Model checking completed. No error has been found.
   Estimates of the probability that TLC did not check all reachable states
   because two distinct states had the same fingerprint:
@@ -28,5 +28,5 @@ Model checking completed. No error has been found.
 7762 states generated, 3784 distinct states found, 0 states left on queue.
 The depth of the complete state graph search is 12.
 The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 5 and the 95th percentile is 3).
-Finished in 01s at (2026-12-11 17:31:09)
-grace-sched: 173107-68ca30 done: rc 0, 2 s, need 0.13 GB (memory.peak 0.14, estimate 0.5)
+Finished in 02s at (2026-12-11 19:36:15)
+grace-sched: 193612-616d08 done: rc 0, 3 s, need 0.18 GB (memory.peak 0.18, estimate 0.5)

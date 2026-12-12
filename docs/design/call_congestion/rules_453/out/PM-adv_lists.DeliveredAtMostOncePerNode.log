@@ -1,7 +1,7 @@
-grace-sched: 173306-b0d163 queued: edge:edge: call rules TLC, peak 0.5 GB (learned (165 runs, below the declared 1)), cap 2.5 GB, low, small (half the floor)
-grace-sched: 173306-b0d163 running (cap 2.5 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp ~/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config docs/design/call_congestion/rules_453/out/PM-a
+grace-sched: 193804-a253f8 queued: edge:edge: call rules TLC, peak 0.5 GB (learned (270 runs, below the declared 1)), cap 2.5 GB, low, small (half the floor)
+grace-sched: 193804-a253f8 running (cap 2.5 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp ~/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config docs/design/call_congestion/rules_453/out/PM-a
 TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
-Running breadth-first search Model-Checking with fp 9 and seed -3931647764393013069 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 630209] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Running breadth-first search Model-Checking with fp 31 and seed 761468862270774513 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 831991] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
 Parsing file docs/design/call_congestion/rules_453/out/PersonMailbox.tla
 Parsing file /tmp/Integers.tla
 Parsing file /tmp/FiniteSets.tla
@@ -14,9 +14,9 @@ Semantic processing of module Sequences
 Semantic processing of module FiniteSets
 Semantic processing of module TLC
 Semantic processing of module PersonMailbox
-Starting... (2026-12-11 17:33:07)
+Starting... (2026-12-11 19:38:05)
 Computing initial states...
-Finished computing initial states: 1 distinct state generated at 2026-12-11 17:33:08.
+Finished computing initial states: 1 distinct state generated at 2026-12-11 19:38:05.
 Model checking completed. No error has been found.
   Estimates of the probability that TLC did not check all reachable states
   because two distinct states had the same fingerprint:
@@ -24,5 +24,5 @@ Model checking completed. No error has been found.
 56768 states generated, 27970 distinct states found, 0 states left on queue.
 The depth of the complete state graph search is 13.
 The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 7 and the 95th percentile is 3).
-Finished in 03s at (2026-12-11 17:33:10)
-grace-sched: 173306-b0d163 done: rc 0, 4 s, need 0.19 GB (memory.peak 0.2, estimate 0.5)
+Finished in 01s at (2026-12-11 19:38:06)
+grace-sched: 193804-a253f8 done: rc 0, 2 s, need 0.2 GB (memory.peak 0.2, estimate 0.5)
