@@ -663,13 +663,23 @@ async fn persist_adapter_an_unannounced_node_serves_its_own_owner_rows() {
 /// owner rows a dialling, unannounced node sends of itself are kept on the
 /// dialled node for THAT node only, so its person answers for it there; the
 /// same rows presented for any other node are refused and nothing is kept.
+///
+/// Taken as production takes them (`owner_rows::take_from_dialler`): the
+/// dialler's own key record, which its request carried, goes in first. The
+/// test puts no record of the dialler itself. Without that record the node's
+/// voice of the binding is unproven (persist 62.8, CC 2.6.1.8 step 8): on a
+/// second dialled node the rows offered alone wait, and the binding's node
+/// voice waits on the dialler's key.
 #[tokio::test]
 async fn persist_adapter_a_dialled_node_takes_its_dialler_owner_rows_for_that_node_only() {
-    use crate::store_port::OwnerOutcome;
+    use crate::mesh::owner_rows::{encode, take_from_dialler, TOKEN_TAKEN, TOKEN_TAKEN_REFUSED};
+    use crate::store_port::{OwnerOutcome, WaitKind};
+    use ciris_persist::ask::admit::VoiceReading;
     let a = real_node_as(0xd0, "user").await;
     let na = real_node(0xd1).await;
     let nb = real_node(0xd2).await;
     let other = real_node(0xd3).await;
+    let nc = real_node(0xd4).await;
     keep(&na.store, &a.record).await;
     bind_at(&na.store, &a, &na, &BindingScope::SelfScope).await;
     let rows = na
@@ -678,25 +688,60 @@ async fn persist_adapter_a_dialled_node_takes_its_dialler_owner_rows_for_that_no
         .await
         .expect("readable")
         .expect("owned");
-    let wrong = nb
-        .store
-        .admit_peer_owner(&PeerRef::new(&other.key), &rows.key_record, &rows.binding)
-        .await
-        .expect("answered");
+    let enc = encode(&rows.key_record, &rows.binding, &rows.occurrences);
+    let record_of = |n: &RealNode| -> Arc<[u8]> { Arc::from(&n.record[..]) };
+
+    // Presented by another node (with that node's own record): refused.
+    let wrong = take_from_dialler(
+        nb.store.as_ref(),
+        &PeerRef::new(&other.key),
+        &record_of(&other),
+        &enc,
+    )
+    .await;
     assert!(
-        matches!(wrong, OwnerOutcome::Refused { .. }),
+        wrong.tokens.contains(&TOKEN_TAKEN_REFUSED) && wrong.occurrences.is_none(),
         "rows of another node: {wrong:?}"
     );
-    let ok = nb
-        .store
-        .admit_peer_owner(&PeerRef::new(&na.key), &rows.key_record, &rows.binding)
-        .await
-        .expect("answered");
-    assert!(matches!(ok, OwnerOutcome::Admitted { .. }), "{ok:?}");
+    // By the dialler itself: admitted, and its node answers for its person.
+    let ok = take_from_dialler(
+        nb.store.as_ref(),
+        &PeerRef::new(&na.key),
+        &record_of(&na),
+        &enc,
+    )
+    .await;
+    assert_eq!(ok.tokens, vec![TOKEN_TAKEN], "{ok:?}");
+    assert!(ok.occurrences.is_some(), "{ok:?}");
     assert_eq!(
         nb.store.node_answers_for(&na.kid, &a.kid).await.unwrap(),
         crate::store_port::AnswersFor::Yes,
         "the dialler's node answers for its person here now"
+    );
+
+    // Why the record goes first: offered alone, the rows wait, and the
+    // binding's node voice waits on the dialler's key.
+    let alone = nc
+        .store
+        .admit_peer_owner(&PeerRef::new(&na.key), &rows.key_record, &rows.binding)
+        .await
+        .expect("answered");
+    assert!(
+        matches!(alone, OwnerOutcome::Waiting(WaitKind::Other(ref w)) if &**w == "owner_binding_incomplete"),
+        "without the dialler's record: {alone:?}"
+    );
+    let binding_row =
+        ciris_persist::federation::edition2::names::RowId::of_statement(&rows.binding[0]).unwrap();
+    let why = nc
+        .store
+        .engine
+        .voice_readings(&binding_row.0)
+        .await
+        .unwrap();
+    println!("store_port_live_person binding without the dialler's record: {why:?}");
+    assert!(
+        why.iter().any(|(_, r)| matches!(r, VoiceReading::Waiting(on) if on.iter().any(|w| w.contains(&na.key)))),
+        "the node's voice waits on the dialler's key: {why:?}"
     );
 }
 

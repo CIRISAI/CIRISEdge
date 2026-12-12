@@ -49,6 +49,10 @@ pub const TOKEN_TAKEN: &str = "mesh_owner_rows_taken";
 pub const TOKEN_TAKEN_REFUSED: &str = "mesh_owner_rows_taken_refused";
 /// A device occurrence that came with owner rows was not kept.
 pub const TOKEN_OCCURRENCE_NOT_KEPT: &str = "mesh_owner_rows_occurrence_not_kept";
+/// The dialler's own key record, carried by its request, was not kept by
+/// the dialled node (refused, or the store could not answer). Its rows are
+/// still offered: they wait until the record is held some other way.
+pub const TOKEN_DIALLER_RECORD_NOT_KEPT: &str = "mesh_owner_rows_dialler_record_not_kept";
 /// The owner check refused what the dialled node sent: the link is closed.
 pub const TOKEN_REFUSED: &str = "mesh_owner_rows_refused";
 /// The dialled node did not answer with owner rows (refused, busy, timed
@@ -275,5 +279,63 @@ mod tests {
             "index out of bounds"
         );
         assert!(parts(&vec![0; PART_BYTES * MAX_PARTS + 1]).is_none());
+    }
+}
+
+/// What a dialled node did with the owner rows its dialler sent of itself.
+#[derive(Debug)]
+pub struct Taken {
+    /// The tokens to count, in order.
+    pub tokens: Vec<&'static str>,
+    /// The device occurrence voices to keep, where the rows were admitted.
+    pub occurrences: Option<Vec<Arc<[u8]>>>,
+}
+
+/// **The dialled node takes its dialler's owner rows** (`enc`, whole, from
+/// the link's `peer`). The dialler's own key record goes in FIRST: the
+/// request carried it (`dialler_record`) and its proof was checked under it,
+/// so it is the dialler's own. Without it the node's voice of its owner
+/// binding is no voice (persist 62.8: a key speaks only once its record is
+/// held, CC 2.6.1.8 step 8), and the binding waits for a record that never
+/// comes. The rows are then admitted for `peer` alone.
+pub async fn take_from_dialler(
+    store: &dyn crate::store_port::StorePort,
+    peer: &crate::store_port::PeerRef,
+    dialler_record: &Arc<[u8]>,
+    enc: &[u8],
+) -> Taken {
+    use crate::store_port::{OwnerOutcome, PutOutcome};
+    let mut tokens = Vec::new();
+    let Some((record, binding, occurrences)) = decode(enc) else {
+        tokens.push(TOKEN_BAD_PART);
+        return Taken {
+            tokens,
+            occurrences: None,
+        };
+    };
+    if !matches!(
+        store.put(Arc::clone(dialler_record), None).await,
+        Ok(PutOutcome::Admitted | PutOutcome::AlreadyHeld | PutOutcome::Held { .. })
+    ) {
+        tokens.push(TOKEN_DIALLER_RECORD_NOT_KEPT);
+    }
+    let occurrences = match store.admit_peer_owner(peer, &record, &binding).await {
+        Ok(OwnerOutcome::Admitted { .. }) => {
+            tokens.push(TOKEN_TAKEN);
+            Some(occurrences)
+        }
+        Ok(OwnerOutcome::Refused { token }) => {
+            tokens.push(TOKEN_TAKEN_REFUSED);
+            tokens.push(token);
+            None
+        }
+        Ok(OwnerOutcome::Waiting(_)) | Err(_) => {
+            tokens.push(TOKEN_TAKEN_REFUSED);
+            None
+        }
+    };
+    Taken {
+        tokens,
+        occurrences,
     }
 }
