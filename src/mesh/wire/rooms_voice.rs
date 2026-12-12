@@ -148,6 +148,9 @@ pub const ROOMS_VOICE_ROSTER_NOT_HELD: &str = "rooms_voice_roster_not_held";
 /// (persist v62.8 places the signing key in the signer's voice), so the room
 /// grants nothing and is read again.
 pub const ROOMS_VOICE_SIGNER_ROSTER_NOT_HELD: &str = "rooms_voice_signer_roster_not_held";
+/// This node stands through an in-room binding whose signing room key the
+/// store does not present: the room grants nothing and is read again.
+pub const ROOMS_VOICE_NO_SIGNING_KEY: &str = "rooms_voice_no_signing_key";
 /// An epoch a key held only by a grant of the earlier shape, granted again
 /// in rc23's shape.
 pub const ROOMS_VOICE_EARLIER_REGRANTED: &str = "rooms_voice_earlier_regranted";
@@ -603,7 +606,11 @@ impl RoomsWire {
             .or_insert(at);
     }
 
-    /// This node's own voice in the room and the room key that owns it.
+    /// This node's own voice in the room and the room key it signs with
+    /// there. Through an in-room binding that is the key that signed the
+    /// binding as the voice (`NodeStanding::Through::signing_key`), not the
+    /// member reading's key: an added room key signs as its VOICE (CC
+    /// 3.1.3.2), so the member reading names the voice's first key.
     async fn own_voice(
         &self,
         store: &dyn StorePort,
@@ -615,8 +622,13 @@ impl RoomsWire {
             self.w().bump(ROOMS_VOICE_NO_NODE_KEY);
             return None;
         };
-        let member = match store.node_member(gid, &node).await {
-            Ok(NodeStanding::Itself(m) | NodeStanding::Through { member: m, .. }) => m,
+        let (member, through) = match store.node_member(gid, &node).await {
+            Ok(NodeStanding::Itself(m)) => (m, None),
+            Ok(NodeStanding::Through {
+                member,
+                signing_key,
+                ..
+            }) => (member, Some(signing_key)),
             Ok(NodeStanding::NotMember) => {
                 self.w().bump(ROOMS_VOICE_NOT_STANDING);
                 return None;
@@ -632,7 +644,15 @@ impl RoomsWire {
                 identity,
                 verifying_key,
                 ..
-            } => Some((identity, key_ref(&verifying_key))),
+            } => match through {
+                None => Some((identity, key_ref(&verifying_key))),
+                Some(Some(key)) => Some((identity, Some(key))),
+                Some(None) => {
+                    self.w().bump(ROOMS_VOICE_NO_SIGNING_KEY);
+                    self.voice_recheck(room, now_ms);
+                    None
+                }
+            },
             RoomMember::NotMember => {
                 self.w().bump(ROOMS_VOICE_NOT_STANDING);
                 None
@@ -1108,6 +1128,12 @@ mod tests {
 
     /// This node stands in the room through `own` of voice `voice`.
     fn standing(store: &MemStore, voice: &str, own: &Key) {
+        standing_signed(store, voice, own, Some(own.r.clone()));
+    }
+
+    /// This node stands in the room through a binding whose member reading
+    /// names `member` and whose voice statement `signing` signed.
+    fn standing_signed(store: &MemStore, voice: &str, member: &Key, signing: Option<String>) {
         store.set_node_member(
             GID,
             [0x11; 32],
@@ -1115,9 +1141,10 @@ mod tests {
                 binding: RowId([0xb1; 32]),
                 member: RoomMember::Member {
                     identity: voice.to_owned(),
-                    verifying_key: own.vk.clone(),
+                    verifying_key: member.vk.clone(),
                     over: [0; 32],
                 },
+                signing_key: signing,
             },
         );
     }
@@ -1599,6 +1626,77 @@ mod tests {
         assert!(epochs(&out).is_empty(), "{out:?}");
         let c = w.counts();
         assert_eq!(c.get(ROOMS_VOICE_SIGNER_ROSTER_NOT_HELD), Some(&1));
+        assert_eq!(c.get(ROOMS_VOICE_KEY_GRANTED), None);
+    }
+
+    #[tokio::test]
+    async fn voice_grant_cites_the_roster_of_the_key_that_signed_its_binding_not_the_member_readings(
+    ) {
+        // As production writes it: this device's added room key RK signs the
+        // node's in-room binding as its VOICE (CC 3.1.3.2), so the member
+        // reading names the voice's FIRST key. The binding's signing key is
+        // RK; every grant cites RK's seating heads, not the first key's
+        // empty roster, and RK is owed nothing.
+        let (first, rk, k1) = (key(1), key(2), key(71));
+        let w = minter(&[10], &first).await;
+        let store = MemStore::new(IdRule::Sha256);
+        standing_signed(&store, &first.r, &first, Some(rk.r.clone()));
+        let mut first_seat = first.voice_key();
+        first_seat.roster = vec![RowId([0x10; 32])];
+        let mut rk_seat = rk.voice_key();
+        rk_seat.roster = vec![RowId([0x2a; 32])];
+        store.set_room_voices(
+            GID,
+            RoomVoices::Seated(vec![
+                VoiceKeys {
+                    voice: first.r.clone(),
+                    keys: vec![first_seat, rk_seat],
+                },
+                VoiceKeys {
+                    voice: "voice-v".into(),
+                    keys: vec![k1.voice_key()],
+                },
+            ]),
+        );
+        let out = w.voice_pass(&store, 100, true).await;
+        let grants: Vec<&GrantOut> = out
+            .iter()
+            .filter_map(|e| match e {
+                RoomsOut::VoiceKeyGrants { grants, .. } => Some(grants.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(!grants.is_empty(), "{out:?}");
+        assert!(
+            grants
+                .iter()
+                .all(|g| g.signer_roster == vec![RowId([0x2a; 32])]),
+            "{grants:?}"
+        );
+        assert!(grants.iter().all(|g| g.recipient != rk.r));
+    }
+
+    #[tokio::test]
+    async fn voice_grant_grants_nothing_while_its_bindings_signing_key_is_not_presented() {
+        let (own, k1) = (key(1), key(81));
+        let w = minter(&[10], &own).await;
+        let store = MemStore::new(IdRule::Sha256);
+        standing_signed(&store, "voice-o", &own, None);
+        store.set_room_voices(
+            GID,
+            RoomVoices::Seated(vec![
+                own_seat(&own),
+                VoiceKeys {
+                    voice: "voice-v".into(),
+                    keys: vec![k1.voice_key()],
+                },
+            ]),
+        );
+        let out = w.voice_pass(&store, 100, true).await;
+        assert!(epochs(&out).is_empty(), "{out:?}");
+        let c = w.counts();
+        assert_eq!(c.get(ROOMS_VOICE_NO_SIGNING_KEY), Some(&1));
         assert_eq!(c.get(ROOMS_VOICE_KEY_GRANTED), None);
     }
 

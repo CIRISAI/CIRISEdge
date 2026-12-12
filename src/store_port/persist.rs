@@ -1023,10 +1023,14 @@ impl PersistStore {
         let dir = self.dir();
         match node_member(dir.as_ref(), room, *node).await {
             Ok(Ns::Itself(m)) => Ok(NodeStanding::Itself(member_of(m))),
-            Ok(Ns::Through { binding, member }) => Ok(NodeStanding::Through {
-                binding: RowId(binding.0),
-                member: member_of(member),
-            }),
+            Ok(Ns::Through { binding, member }) => {
+                let signing_key = self.binding_author_key(&binding).await?;
+                Ok(NodeStanding::Through {
+                    binding: RowId(binding.0),
+                    member: member_of(member),
+                    signing_key,
+                })
+            }
             Ok(Ns::NotMember) => Ok(NodeStanding::NotMember),
             Ok(Ns::Waiting { lacks }) => Ok(NodeStanding::Waiting(
                 lacks
@@ -1037,6 +1041,28 @@ impl PersistStore {
             Err(AskError::Directory(d)) => Err(port_error(&d)),
             Err(other) => Err(PortError::Unavailable(format!("node_member: {other}"))),
         }
+    }
+
+    /// The key that signed `binding` as its author's voice: the presented
+    /// row's statement whose `iss` is the payload's `author`. Persist's
+    /// member reading answers through the author (the voice), so the
+    /// signing room key is read from the row itself. `None` where the row
+    /// is not presented or has no such statement.
+    async fn binding_author_key(&self, binding: &EngineRowId) -> Result<Option<String>, PortError> {
+        use ciris_persist::ask::rows::{load_row, Loaded};
+        let loaded = load_row(self.dir().as_ref(), binding)
+            .await
+            .map_err(|e| PortError::Unavailable(format!("node_member: binding: {e}")))?;
+        let Loaded::Row(p) = loaded else {
+            return Ok(None);
+        };
+        let Some(author) = p.author.as_deref() else {
+            return Ok(None);
+        };
+        Ok(p.voices
+            .iter()
+            .find(|v| v.iss == author)
+            .map(|v| v.key.clone()))
     }
 
     /// The room a room key is in (`ask::seats::room_of_key`).
