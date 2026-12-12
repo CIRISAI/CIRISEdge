@@ -194,8 +194,9 @@ impl std::fmt::Debug for Recipient {
 }
 
 /// One grant for the host's row producer: one `key_grant:epoch:v1` row,
-/// addressed to `voice`, wrapped to `recipient`, citing `roster` (the exact
-/// producer call is on [`RoomsOut::VoiceKeyGrants`]).
+/// addressed to `voice`, wrapped to `recipient`, citing `roster` and
+/// `signer_roster` (the exact producer call is on
+/// [`RoomsOut::VoiceKeyGrants`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantOut {
     /// The key the wrap is made to (`GrantTo::key`, the row's
@@ -207,6 +208,13 @@ pub struct GrantOut {
     /// The heads of the voice's key roster the grant cites (`GrantTo::roster`,
     /// under `refs.also.cites`).
     pub roster: Vec<RowId>,
+    /// The heads of the SIGNER's own voice key roster: the roster that
+    /// seats the room key this device signs with (persist's
+    /// `key_grant_signed` `signer_roster`, cited beside `roster`). A grant
+    /// concludes only when its signing key is placed in the signer's voice,
+    /// so a device whose room key is not its voice's first key must cite
+    /// them. Empty where the signing key is its voice's first key.
+    pub signer_roster: Vec<RowId>,
     /// The key the grant carries.
     pub name: KeyName,
     /// The `wrap_algorithm` string and `wrapped_dek` bytes.
@@ -261,11 +269,12 @@ pub enum RoomsOut {
     /// writes ONE `key_grant:epoch:v1` row in `room`, ADDRESSED TO THE VOICE
     /// and wrapped to one key of it, signed under THIS device's room key in
     /// that room (`kid` the room key, `iss` this device's voice), with
-    /// persist's producer (v62.3, CIRISPersist#1323):
+    /// persist's producer (v62.8):
     ///
     /// ```text
-    /// ask::produce::key_grant(
+    /// ask::produce::key_grant_signed(
     ///     &room_key_pen,                  // kid: this device's room key; iss: its voice
+    ///     &g.signer_roster,               // the heads of the roster seating the signing key
     ///     &GrantTo {
     ///         voice: &g.voice,            // the row's `sub` (== `voice`)
     ///         key: &g.recipient,          // `recipient_key` (== `key`)
@@ -284,7 +293,10 @@ pub enum RoomsOut {
     /// )
     /// ```
     ///
-    /// then signs the draft and puts the statement. Edge holds each grant as
+    /// then signs the draft and puts the statement. A grant made with
+    /// `key_grant` (no `signer_roster`) concludes only when the signing key
+    /// is its voice's first key; one signed by a voice's added room key that
+    /// does not cite `g.signer_roster` concludes nothing. Edge holds each grant as
     /// pending for `voice_pending_ms`; one whose row is still not held after
     /// it is counted `rooms_voice_grant_unwritten` and made again. An event
     /// the host's queue cannot take is counted per grant,
@@ -406,6 +418,7 @@ impl RoomsWire {
         name: &KeyName,
         handle: &KeyHandle,
         recipients: &[Recipient],
+        signer_roster: &[RowId],
         now_ms: u64,
     ) -> GrantRound {
         let mut out = GrantRound::default();
@@ -424,6 +437,7 @@ impl RoomsWire {
                     recipient: r.id().to_owned(),
                     voice: r.voice().to_owned(),
                     roster: r.roster(),
+                    signer_roster: signer_roster.to_vec(),
                     name: name.clone(),
                     grant,
                 });
@@ -439,7 +453,11 @@ impl RoomsWire {
     /// own greatest) and grants it to `recipients`. A recipient that cannot be
     /// wrapped to is reported by name in [`GrantRound::excluded`]; the others
     /// still get theirs. The pending removal window of the room, if any, ends:
-    /// the key it waited for exists.
+    /// the key it waited for exists. `signer_roster` is the heads of this
+    /// device's own voice key roster, the roster seating its room key in
+    /// `room` (the tips whose head the host gives as
+    /// `GrantAt::PrivateRoom.voice`); empty where that key is its voice's
+    /// first key. Each grant carries it as [`GrantOut::signer_roster`].
     ///
     /// # Errors
     /// Bounds and store faults.
@@ -448,6 +466,7 @@ impl RoomsWire {
         room: &RoomId,
         now_ms: u64,
         recipients: &[Recipient],
+        signer_roster: &[RowId],
     ) -> Result<(KeyName, GrantRound), RoomsError> {
         let epoch = self.rooms.next_epoch(room, &self.me);
         let (name, handle) = self.rooms.mint(room, &self.me, epoch, now_ms).await?;
@@ -456,14 +475,17 @@ impl RoomsWire {
             w.pending.remove(&room.0);
             w.bump("rooms_minted");
         }
-        let round = self.round(&name, &handle, recipients, now_ms).await;
+        let round = self
+            .round(&name, &handle, recipients, signer_roster, now_ms)
+            .await;
         Ok((name, round))
     }
 
     /// On an admission: grant `minter`'s CURRENT key in `room` (this
     /// device's own mint; a room's writer mints under its voice) to the
     /// joiner's keys, each addressed to the joiner's voice. Past epochs are
-    /// never granted, and nothing rotates.
+    /// never granted, and nothing rotates. `signer_roster` is as on
+    /// [`Self::mint_for_recipients`].
     ///
     /// # Errors
     /// [`RoomsError::KeyNotHeld`] when this device has no open key for the room
@@ -473,6 +495,7 @@ impl RoomsWire {
         room: &RoomId,
         minter: &str,
         recipients: &[Recipient],
+        signer_roster: &[RowId],
         now_ms: u64,
     ) -> Result<GrantRound, RoomsError> {
         let (name, handle) = self
@@ -480,7 +503,9 @@ impl RoomsWire {
             .current_key(room, minter)
             .ok_or(RoomsError::KeyNotHeld)?;
         self.w().bump("rooms_admission_grants");
-        Ok(self.round(&name, &handle, recipients, now_ms).await)
+        Ok(self
+            .round(&name, &handle, recipients, signer_roster, now_ms)
+            .await)
     }
 
     /// Install a grant addressed to a room key this node holds; returns the other
@@ -712,7 +737,7 @@ mod tests {
         let (w, _) = wire().await;
         let (_sk, r) = room_recipient("seat-1");
         let (_, round) = w
-            .mint_for_recipients(&room(), 0, std::slice::from_ref(&r))
+            .mint_for_recipients(&room(), 0, std::slice::from_ref(&r), &[])
             .await
             .unwrap();
         assert_eq!(round.grants.len(), 1);
@@ -736,7 +761,10 @@ mod tests {
         );
         assert!(w.on_tick(12_001).await.unwrap().is_empty(), "once");
         // The host mints and grants the remaining recipient; writes resume.
-        let (name, round) = w.mint_for_recipients(&room(), 12_100, &[r]).await.unwrap();
+        let (name, round) = w
+            .mint_for_recipients(&room(), 12_100, &[r], &[])
+            .await
+            .unwrap();
         assert_eq!(name.epoch, 2);
         assert_eq!(round.grants.len(), 1);
         let aad2 = chat_aad(&room(), "al", ME, 2, "chat");
@@ -753,11 +781,13 @@ mod tests {
     async fn a_mint_before_the_window_ends_cancels_the_mint_due() {
         let (w, _) = wire().await;
         let (_sk, r) = room_recipient("seat");
-        w.mint_for_recipients(&room(), 0, std::slice::from_ref(&r))
+        w.mint_for_recipients(&room(), 0, std::slice::from_ref(&r), &[])
             .await
             .unwrap();
         w.note_removal(&room(), 100).await.unwrap();
-        w.mint_for_recipients(&room(), 200, &[r]).await.unwrap();
+        w.mint_for_recipients(&room(), 200, &[r], &[])
+            .await
+            .unwrap();
         assert!(w.on_tick(5_000).await.unwrap().is_empty());
     }
 
@@ -765,14 +795,19 @@ mod tests {
     async fn an_admission_grants_only_the_current_key_and_rotates_nothing() {
         let (w, _) = wire().await;
         let (_sk, old) = room_recipient("old-member");
-        w.mint_for_recipients(&room(), 0, std::slice::from_ref(&old))
+        w.mint_for_recipients(&room(), 0, std::slice::from_ref(&old), &[])
             .await
             .unwrap();
         w.note_removal(&room(), 10).await.unwrap();
-        w.mint_for_recipients(&room(), 3_000, &[old]).await.unwrap();
+        w.mint_for_recipients(&room(), 3_000, &[old], &[])
+            .await
+            .unwrap();
         // A joiner arrives: it is granted epoch 2 and no other.
         let (joiner_sk, joiner) = room_recipient("joiner");
-        let round = w.grant_current_to(&room(), ME, &[joiner], 0).await.unwrap();
+        let round = w
+            .grant_current_to(&room(), ME, &[joiner], &[], 0)
+            .await
+            .unwrap();
         assert_eq!(round.grants.len(), 1);
         assert_eq!(round.grants[0].name.epoch, 2);
         // The joiner's side installs it and holds epoch 2 only.
@@ -803,7 +838,7 @@ mod tests {
     async fn the_body_goes_to_the_host_as_bytes_and_a_reader_opens_it_by_the_rows_names() {
         let (w1, _) = wire().await;
         let (sk, r) = room_recipient("reader");
-        let (_, round) = w1.mint_for_recipients(&room(), 0, &[r]).await.unwrap();
+        let (_, round) = w1.mint_for_recipients(&room(), 0, &[r], &[]).await.unwrap();
         let aad = chat_aad(&room(), "alice", ME, 1, "chat-message");
         let body = w1
             .seal_body(&room(), "alice", &KID, b"hello", &aad)
@@ -866,11 +901,13 @@ mod tests {
     async fn past_epoch_keys_are_deleted_after_the_archive_window_on_the_tick() {
         let (w, s) = wire().await;
         let (_sk, r) = room_recipient("seat");
-        w.mint_for_recipients(&room(), 1_000, std::slice::from_ref(&r))
+        w.mint_for_recipients(&room(), 1_000, std::slice::from_ref(&r), &[])
             .await
             .unwrap();
         w.note_removal(&room(), 1_100).await.unwrap();
-        w.mint_for_recipients(&room(), 5_000, &[r]).await.unwrap();
+        w.mint_for_recipients(&room(), 5_000, &[r], &[])
+            .await
+            .unwrap();
         assert!(w.set_archive_window(&room(), Some(10_000)));
         // Not yet old enough.
         assert!(w.on_tick(10_999).await.unwrap().is_empty());
@@ -909,7 +946,7 @@ mod tests {
             },
         };
         let (_, round) = w
-            .mint_for_recipients(&room(), 0, &[bad, good])
+            .mint_for_recipients(&room(), 0, &[bad, good], &[])
             .await
             .unwrap();
         assert_eq!(round.grants.len(), 1);
@@ -926,7 +963,7 @@ mod tests {
     async fn the_wire_opens_on_stored_state_and_keys_survive_a_restart() {
         let (w, s) = wire().await;
         let (_sk, r) = room_recipient("seat");
-        w.mint_for_recipients(&room(), 0, &[r]).await.unwrap();
+        w.mint_for_recipients(&room(), 0, &[r], &[]).await.unwrap();
         let aad = chat_aad(&room(), "al", ME, 1, "chat");
         let body = w.seal_body(&room(), "al", &KID, b"kept", &aad).unwrap();
         drop(w);

@@ -143,6 +143,11 @@ pub const ROOMS_VOICE_PENDING_FULL: &str = "rooms_voice_pending_full";
 pub const ROOMS_VOICE_KEY_SETTLED: &str = "rooms_voice_key_settled";
 /// A key whose seating roster head is not held here: no grant to it yet.
 pub const ROOMS_VOICE_ROSTER_NOT_HELD: &str = "rooms_voice_roster_not_held";
+/// This device's own room key is an added key of its voice and the roster
+/// seating it is not held here: a grant it signed would conclude nothing
+/// (persist v62.8 places the signing key in the signer's voice), so the room
+/// grants nothing and is read again.
+pub const ROOMS_VOICE_SIGNER_ROSTER_NOT_HELD: &str = "rooms_voice_signer_roster_not_held";
 /// An epoch a key held only by a grant of the earlier shape, granted again
 /// in rc23's shape.
 pub const ROOMS_VOICE_EARLIER_REGRANTED: &str = "rooms_voice_earlier_regranted";
@@ -318,13 +323,39 @@ impl OwnSummary {
 }
 
 /// Where a grant goes: the voice it is addressed to, the key it is wrapped
-/// to, the roster head it cites.
+/// to, the roster head it cites, and the heads of the roster seating this
+/// device's own signing key.
 struct Target<'a> {
     room: &'a RoomId,
     voice: &'a str,
     key: &'a str,
     roster: &'a [RowId],
+    signer_roster: &'a [RowId],
     kem: &'a [u8; 1216],
+}
+
+/// The heads of the roster seating this device's room key `own_key` in its
+/// voice `own_voice`, as the room read gives them: what a grant this device
+/// signs cites as persist's `signer_roster`. Empty where the key is the
+/// voice's first key (a private room's voice is named by its first key),
+/// which persist places with no roster cited. `None` where the key is an
+/// added key and the read gives no heads for it: a grant would conclude
+/// nothing.
+fn signer_roster(
+    voices: &[VoiceKeys],
+    own_voice: &str,
+    own_key: Option<&str>,
+) -> Option<Vec<RowId>> {
+    let Some(own_key) = own_key.filter(|k| *k != own_voice) else {
+        return Some(Vec::new());
+    };
+    voices
+        .iter()
+        .filter(|v| v.voice == own_voice)
+        .flat_map(|v| v.keys.iter())
+        .find(|k| k.key == own_key)
+        .map(|k| k.roster.clone())
+        .filter(|r| !r.is_empty())
 }
 
 /// What [`RoomsWire::install_voice_grants`] did.
@@ -781,6 +812,11 @@ impl RoomsWire {
             return;
         };
         let who = (own_voice.as_str(), &minters);
+        let Some(signer) = signer_roster(&voices, &own_voice, own_key.as_deref()) else {
+            self.w().bump(ROOMS_VOICE_SIGNER_ROSTER_NOT_HELD);
+            self.voice_recheck(room, now_ms);
+            return;
+        };
         let current = self.current_epochs(room, &minters);
         let settled = |k: &str| {
             k == own_key.as_deref().unwrap_or_default()
@@ -830,6 +866,7 @@ impl RoomsWire {
                     voice: &v.voice,
                     key: &k.key,
                     roster,
+                    signer_roster: &signer,
                     kem,
                 };
                 let round = self
@@ -960,6 +997,7 @@ impl RoomsWire {
                 recipient: key.to_owned(),
                 voice: to.voice.to_owned(),
                 roster: to.roster.to_vec(),
+                signer_roster: to.signer_roster.to_vec(),
                 name: m.name.clone(),
                 grant,
             });
@@ -1052,11 +1090,20 @@ mod tests {
         let s = Arc::new(MemoryRoomStateStore::new());
         let w = RoomsWire::open(s, iref(0x11), cfg()).await.unwrap();
         for t in times {
-            w.mint_for_recipients(&room(), *t, &[to.recipient()])
+            w.mint_for_recipients(&room(), *t, &[to.recipient()], &[])
                 .await
                 .unwrap();
         }
         w
+    }
+
+    /// This node's own voice `voice-o` as the room read lists it: seated
+    /// through `own`, an added key of the voice, with its seating heads.
+    fn own_seat(own: &Key) -> VoiceKeys {
+        VoiceKeys {
+            voice: "voice-o".into(),
+            keys: vec![own.voice_key()],
+        }
     }
 
     /// This node stands in the room through `own` of voice `voice`.
@@ -1249,7 +1296,7 @@ mod tests {
         let s = Arc::new(MemoryRoomStateStore::new());
         let w = RoomsWire::open(s, iref(0x11), cfg()).await.unwrap();
         let round = a
-            .grant_current_to(&room(), &iref(0x11), &[own.recipient()], 0)
+            .grant_current_to(&room(), &iref(0x11), &[own.recipient()], &[], 0)
             .await
             .unwrap();
         let g = &round.grants[0];
@@ -1423,10 +1470,13 @@ mod tests {
         standing(&store, "voice-o", &own);
         store.set_room_voices(
             GID,
-            RoomVoices::Seated(vec![VoiceKeys {
-                voice: "voice-v".into(),
-                keys: vec![k1.voice_key(), k2.voice_key()],
-            }]),
+            RoomVoices::Seated(vec![
+                own_seat(&own),
+                VoiceKeys {
+                    voice: "voice-v".into(),
+                    keys: vec![k1.voice_key(), k2.voice_key()],
+                },
+            ]),
         );
         store.hold_concluded_grant("voice-v", grant(1, &k1));
         let out = w.voice_pass(&store, 100, true).await;
@@ -1458,10 +1508,13 @@ mod tests {
         standing(&store, "voice-o", &own);
         store.set_room_voices(
             GID,
-            RoomVoices::Seated(vec![VoiceKeys {
-                voice: "voice-v".into(),
-                keys: vec![k1.voice_key(), k2.voice_key()],
-            }]),
+            RoomVoices::Seated(vec![
+                own_seat(&own),
+                VoiceKeys {
+                    voice: "voice-v".into(),
+                    keys: vec![k1.voice_key(), k2.voice_key()],
+                },
+            ]),
         );
         for e in [1, 2] {
             store.hold_earlier_grant(&k1.r, earlier(e, "voice-o"));
@@ -1482,6 +1535,11 @@ mod tests {
             assert!(grants
                 .iter()
                 .all(|g| g.voice == *voice && g.recipient == *key && !g.roster.is_empty()));
+            // Signed by this device's added room key: each grant cites the
+            // heads seating it (persist v62.8 `signer_roster`).
+            assert!(grants
+                .iter()
+                .all(|g| g.signer_roster == own.voice_key().roster));
         }
         assert_eq!(w.counts().get(ROOMS_VOICE_EARLIER_REGRANTED), Some(&2));
     }
@@ -1496,16 +1554,51 @@ mod tests {
         lost.roster = Vec::new();
         store.set_room_voices(
             GID,
-            RoomVoices::Seated(vec![VoiceKeys {
-                voice: "voice-v".into(),
-                keys: vec![k1.voice_key(), lost],
-            }]),
+            RoomVoices::Seated(vec![
+                own_seat(&own),
+                VoiceKeys {
+                    voice: "voice-v".into(),
+                    keys: vec![k1.voice_key(), lost],
+                },
+            ]),
         );
         store.hold_concluded_grant("voice-v", grant(1, &k1));
         let out = w.voice_pass(&store, 100, true).await;
         assert!(epochs(&out).is_empty(), "{out:?}");
         let c = w.counts();
         assert_eq!(c.get(ROOMS_VOICE_ROSTER_NOT_HELD), Some(&1));
+        assert_eq!(c.get(ROOMS_VOICE_KEY_GRANTED), None);
+    }
+
+    #[tokio::test]
+    async fn voice_grant_signs_nothing_while_its_own_added_key_has_no_seating_heads() {
+        // This device signs with an added room key of its voice; the read
+        // gives no heads seating it, so a grant would conclude nothing
+        // (persist v62.8): the room grants nothing, counts it, and is read
+        // again.
+        let (own, k1) = (key(1), key(61));
+        let w = minter(&[10], &own).await;
+        let store = MemStore::new(IdRule::Sha256);
+        standing(&store, "voice-o", &own);
+        let mut unseated = own.voice_key();
+        unseated.roster = Vec::new();
+        store.set_room_voices(
+            GID,
+            RoomVoices::Seated(vec![
+                VoiceKeys {
+                    voice: "voice-o".into(),
+                    keys: vec![unseated],
+                },
+                VoiceKeys {
+                    voice: "voice-v".into(),
+                    keys: vec![k1.voice_key()],
+                },
+            ]),
+        );
+        let out = w.voice_pass(&store, 100, true).await;
+        assert!(epochs(&out).is_empty(), "{out:?}");
+        let c = w.counts();
+        assert_eq!(c.get(ROOMS_VOICE_SIGNER_ROSTER_NOT_HELD), Some(&1));
         assert_eq!(c.get(ROOMS_VOICE_KEY_GRANTED), None);
     }
 
@@ -1517,7 +1610,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!RoomsWireConfig::default().voice_grants);
-        w.mint_for_recipients(&room(), 10, &[own.recipient()])
+        w.mint_for_recipients(&room(), 10, &[own.recipient()], &[])
             .await
             .unwrap();
         let store = MemStore::new(IdRule::Sha256);
@@ -1542,5 +1635,52 @@ mod tests {
             w.counts()
         );
         assert!(w.w().voice.pending.is_empty(), "no grant is held pending");
+    }
+
+    fn vk(key: &str, roster: Vec<RowId>) -> VoiceKey {
+        VoiceKey {
+            key: key.to_owned(),
+            kem_xwing: None,
+            roster,
+        }
+    }
+
+    /// A grant this device signs cites the heads of the roster seating its
+    /// own room key (persist v62.8 `key_grant_signed`): empty for the
+    /// voice's first key, the key's own heads for an added key, and `None`
+    /// (no grant) for an added key whose heads the read does not give.
+    #[test]
+    fn signer_roster_is_the_heads_seating_the_signing_key() {
+        let heads = vec![RowId([0x71; 32]), RowId([0x72; 32])];
+        let voices = vec![
+            VoiceKeys {
+                voice: "voice-a".into(),
+                keys: vec![
+                    vk("voice-a", vec![RowId([0x70; 32])]),
+                    vk("key-a2", heads.clone()),
+                    vk("key-a3", Vec::new()),
+                ],
+            },
+            VoiceKeys {
+                voice: "voice-b".into(),
+                keys: vec![vk("key-b2", vec![RowId([0x99; 32])])],
+            },
+        ];
+        // The first key: persist places it with no roster cited.
+        assert_eq!(
+            signer_roster(&voices, "voice-a", Some("voice-a")),
+            Some(Vec::new())
+        );
+        assert_eq!(signer_roster(&voices, "voice-a", None), Some(Vec::new()));
+        // An added key: its own seating heads.
+        assert_eq!(
+            signer_roster(&voices, "voice-a", Some("key-a2")),
+            Some(heads)
+        );
+        // An added key with no heads held, or not listed under its own
+        // voice (another voice's key is not this voice's seat): no grant.
+        assert_eq!(signer_roster(&voices, "voice-a", Some("key-a3")), None);
+        assert_eq!(signer_roster(&voices, "voice-a", Some("key-b2")), None);
+        assert_eq!(signer_roster(&voices, "voice-a", Some("key-gone")), None);
     }
 }

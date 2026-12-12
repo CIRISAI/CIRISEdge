@@ -885,6 +885,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `rooms_voice_room_read` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_room_waits` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_roster_not_held` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_signer_roster_not_held` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_standing_waits` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_sweep` | `src/mesh/wire/rooms_voice.rs` |
 | `seal_already_promoted` | `src/mesh/seal.rs` |
