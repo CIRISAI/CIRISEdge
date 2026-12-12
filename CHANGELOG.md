@@ -2,6 +2,32 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.4.0
+
+Persist v62.8.0 and CIRISVerify v23.16.0 by tag. Host API change (below); no wire break.
+
+### Changed
+- **Persist v62.8.0.** A row reads only from statements whose signing key is proven a key of
+  their `iss`. A statement whose signer's `key:record` (or, for a device or room key under a
+  person's `iss`, its `identity:occurrence`) is not yet held is stored and reads from the first
+  read after that proof lands. Rows carried to peers are served as stored, as before.
+- **A key grant cites the roster seating its signing key.** `GrantOut::signer_roster` carries
+  the heads of the roster that seats the room key this device signs with (persist's
+  `key_grant_signed`). `RoomsWire::mint_for_recipients` and `grant_current_to` take
+  `signer_roster: &[RowId]`; pass it empty where the signing key is its voice's first key. The
+  `RoomsOut::VoiceKeyGrants` contract names `key_grant_signed`.
+- **The voice pass signs as the room key that owns its node in the room.**
+  `NodeStanding::Through` gains `signing_key`: the key that signed the in-room binding as its
+  author's voice (CC 3.1.3.2), read from the binding row. A room where it is not presented
+  grants nothing and is read again (`rooms_voice_no_signing_key`); an added key with no seating
+  heads held signs nothing (`rooms_voice_signer_roster_not_held`).
+
+### Fixed
+- **A dialled node keeps its dialler's key record before taking the dialler's owner rows.**
+  The record the request proof verified is put first, so the dialler's voice on its own binding
+  reads. A record the store does not keep is counted (`mesh_owner_rows_dialler_record_not_kept`)
+  and the rows are still offered.
+
 ## 47.3.2
 
 Persist v62.7.0 by tag (ab881e4a); nothing else changed from 47.3.1. No wire break.

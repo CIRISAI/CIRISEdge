@@ -1,5 +1,27 @@
 # CIRISEdge Release Notes
 
+# v47.4.0: persist v62.8.0
+
+47.4.0 pins persist **v62.8.0** and CIRISVerify **v23.16.0** by tag (leviculum v0.34.0+ciris.6 and
+CIRISKernel unchanged). No wire break, no migration.
+
+**For hosts.**
+- `RoomsWire::mint_for_recipients(room, now_ms, recipients, signer_roster)` and
+  `grant_current_to(room, minter, recipients, signer_roster, now_ms)` take the heads of this device's
+  own voice key roster, the roster seating the room key it signs with: the tips whose head the host
+  gives as `GrantAt::PrivateRoom.voice`. Pass it empty where that key is its voice's first key.
+- `GrantOut` gains `signer_roster`. Write each grant with persist's
+  `ask::produce::key_grant_signed(&room_key_pen, &g.signer_roster, ..)`; a grant signed by an added
+  room key that does not cite it concludes nothing.
+- `NodeStanding::Through` gains `signing_key`. A host that matches on it must add the field or `..`.
+- Persist v62.8.0 reads a row only from statements whose signer is proven. A row whose signer's key
+  record or occurrence has not arrived stays stored and reads once it does; nothing is refused for it.
+  `Engine::voice_readings(row_id)` says why a row does not read.
+
+## Fixed
+- A dialled node puts its dialler's key record, verified by the request proof, before it takes the
+  dialler's owner rows.
+
 # v47.3.2: persist v62.7.0
 
 47.3.2 is v47.3.1 with persist moved to **v62.7.0** by tag. Leviculum v0.34.0+ciris.6, CIRISVerify and
