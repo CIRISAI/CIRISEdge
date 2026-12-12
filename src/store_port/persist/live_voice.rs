@@ -1766,7 +1766,7 @@ async fn voice_key_a_third_key_added_on_the_rosters_tip_is_seated_once_the_roste
     let nodes = [&s.na, &s.nbob, &s.np];
     assert_eq!(
         roster_of(&s.np, &s.gid, &s.va, &s.rk.pen.iss).await,
-        vec![add_rk.clone()]
+        vec![add_rk]
     );
     let rl = room_key(0xd9).await;
     let xl = XWingSecretKey::generate().unwrap();
@@ -1823,9 +1823,6 @@ async fn voice_key_a_third_key_added_on_the_rosters_tip_is_seated_once_the_roste
             "RL is seated at {}",
             n.key
         );
-        assert_eq!(
-            roster_of(n, &s.gid, &s.va, &rl.pen.iss).await,
-            vec![add_l.clone()]
-        );
+        assert_eq!(roster_of(n, &s.gid, &s.va, &rl.pen.iss).await, vec![add_l]);
     }
 }
