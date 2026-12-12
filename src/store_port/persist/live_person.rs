@@ -490,6 +490,19 @@ async fn persist_adapter_a_stranger_is_sent_only_ids_the_want_path_would_let_it_
     // second statement over the same owner/node pair is the same row, not a
     // second one, so the owner binding of `c` cannot carry this): for U alone.
     let other = real_node_as(0xd5, "node").await;
+    // The bound node's own key record is held where its binding is: the
+    // node's voice of the binding is proven only by it (persist 62.8), as a
+    // store holding an owned node's binding holds that node's rows.
+    let kept = s
+        .store
+        .put(Arc::from(&other.record[..]), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        kept,
+        crate::store_port::PutOutcome::Admitted,
+        "the node's key record"
+    );
     let (kid_u, iss_u) = signer_identity(&u.signer).await.expect("identity");
     let pen_u = Pen {
         kid: kid_u,
@@ -650,13 +663,23 @@ async fn persist_adapter_an_unannounced_node_serves_its_own_owner_rows() {
 /// owner rows a dialling, unannounced node sends of itself are kept on the
 /// dialled node for THAT node only, so its person answers for it there; the
 /// same rows presented for any other node are refused and nothing is kept.
+///
+/// Taken as production takes them (`owner_rows::take_from_dialler`): the
+/// dialler's own key record, which its request carried, goes in first. The
+/// test puts no record of the dialler itself. Without that record the node's
+/// voice of the binding is unproven (persist 62.8, CC 2.6.1.8 step 8): on a
+/// second dialled node the rows offered alone wait, and the binding's node
+/// voice waits on the dialler's key.
 #[tokio::test]
 async fn persist_adapter_a_dialled_node_takes_its_dialler_owner_rows_for_that_node_only() {
-    use crate::store_port::OwnerOutcome;
+    use crate::mesh::owner_rows::{encode, take_from_dialler, TOKEN_TAKEN, TOKEN_TAKEN_REFUSED};
+    use crate::store_port::{OwnerOutcome, WaitKind};
+    use ciris_persist::ask::admit::VoiceReading;
     let a = real_node_as(0xd0, "user").await;
     let na = real_node(0xd1).await;
     let nb = real_node(0xd2).await;
     let other = real_node(0xd3).await;
+    let nc = real_node(0xd4).await;
     keep(&na.store, &a.record).await;
     bind_at(&na.store, &a, &na, &BindingScope::SelfScope).await;
     let rows = na
@@ -665,24 +688,490 @@ async fn persist_adapter_a_dialled_node_takes_its_dialler_owner_rows_for_that_no
         .await
         .expect("readable")
         .expect("owned");
-    let wrong = nb
-        .store
-        .admit_peer_owner(&PeerRef::new(&other.key), &rows.key_record, &rows.binding)
-        .await
-        .expect("answered");
+    let enc = encode(&rows.key_record, &rows.binding, &rows.occurrences);
+    let record_of = |n: &RealNode| -> Arc<[u8]> { Arc::from(&n.record[..]) };
+
+    // Presented by another node (with that node's own record): refused.
+    let wrong = take_from_dialler(
+        nb.store.as_ref(),
+        &PeerRef::new(&other.key),
+        &record_of(&other),
+        &enc,
+    )
+    .await;
     assert!(
-        matches!(wrong, OwnerOutcome::Refused { .. }),
+        wrong.tokens.contains(&TOKEN_TAKEN_REFUSED) && wrong.occurrences.is_none(),
         "rows of another node: {wrong:?}"
     );
-    let ok = nb
-        .store
-        .admit_peer_owner(&PeerRef::new(&na.key), &rows.key_record, &rows.binding)
-        .await
-        .expect("answered");
-    assert!(matches!(ok, OwnerOutcome::Admitted { .. }), "{ok:?}");
+    // By the dialler itself: admitted, and its node answers for its person.
+    let ok = take_from_dialler(
+        nb.store.as_ref(),
+        &PeerRef::new(&na.key),
+        &record_of(&na),
+        &enc,
+    )
+    .await;
+    assert_eq!(ok.tokens, vec![TOKEN_TAKEN], "{ok:?}");
+    assert!(ok.occurrences.is_some(), "{ok:?}");
     assert_eq!(
         nb.store.node_answers_for(&na.kid, &a.kid).await.unwrap(),
         crate::store_port::AnswersFor::Yes,
         "the dialler's node answers for its person here now"
     );
+
+    // Why the record goes first: offered alone, the rows wait, and the
+    // binding's node voice waits on the dialler's key.
+    let alone = nc
+        .store
+        .admit_peer_owner(&PeerRef::new(&na.key), &rows.key_record, &rows.binding)
+        .await
+        .expect("answered");
+    assert!(
+        matches!(alone, OwnerOutcome::Waiting(WaitKind::Other(ref w)) if &**w == "owner_binding_incomplete"),
+        "without the dialler's record: {alone:?}"
+    );
+    let binding_row =
+        ciris_persist::federation::edition2::names::RowId::of_statement(&rows.binding[0]).unwrap();
+    let why = nc
+        .store
+        .engine
+        .voice_readings(&binding_row.0)
+        .await
+        .unwrap();
+    println!("store_port_live_person binding without the dialler's record: {why:?}");
+    assert!(
+        why.iter().any(|(_, r)| matches!(r, VoiceReading::Waiting(on) if on.iter().any(|w| w.contains(&na.key)))),
+        "the node's voice waits on the dialler's key: {why:?}"
+    );
+}
+
+// ---- v62.8: a row reads only from statements of its issuer -----------------
+
+/// The statement id the store keys `bytes` under, checked to be stored.
+async fn assert_stored(store: &crate::store_port::persist::PersistStore, what: &str, bytes: &[u8]) {
+    assert!(store.has(&sid(bytes)).await.unwrap(), "{what} is stored");
+}
+
+/// Put through the door: kept (admitted, or held waiting), never refused.
+async fn put_kept(
+    store: &crate::store_port::persist::PersistStore,
+    what: &str,
+    bytes: &[u8],
+) -> crate::store_port::PutOutcome {
+    use crate::store_port::PutOutcome;
+    let o = store.put(Arc::from(bytes), None).await.expect("put");
+    assert!(
+        matches!(o, PutOutcome::Admitted | PutOutcome::Held { .. }),
+        "{what} is kept: {o:?}"
+    );
+    assert_stored(store, what, bytes).await;
+    o
+}
+
+/// U's person rows, to a stranger and to `n`, list none of `forbidden`
+/// and still list U's key record.
+async fn rows_of_u_list_none_of(
+    s: &RealNode,
+    u: &RealNode,
+    n: &RealNode,
+    forbidden: &[(&str, &[u8])],
+) {
+    for (who, peer) in [("a stranger", stranger()), ("N", PeerRef::new(&n.key))] {
+        let page = s.store.person_rows(&u.key, &peer, 192, None).await.unwrap();
+        let got = ids(&page);
+        for (what, bytes) in forbidden {
+            assert!(
+                !got.contains(&sid(bytes)),
+                "U's rows to {who} do not list {what}: {page:?}"
+            );
+        }
+        assert!(
+            got.contains(&sid(&u.record)),
+            "U's rows to {who} still list U's key record: {page:?}"
+        );
+    }
+}
+
+/// Would catch a forged issuer being read as the person (persist 62.8, CC
+/// 2.6.1.7): an owner binding of node N whose `iss` is the victim U, signed
+/// by another key X (its own record held, so the signature checks). The door
+/// keeps it, it is no voice of U, U's person rows list it neither to a
+/// stranger nor to N, and N does not answer for U (the store knows U's one
+/// node, C, so the answer before is No). Then N voices the same binding
+/// with its own key: U's voice of it is still unproven, so N still does not
+/// answer for U, and U's rows still list nothing of it.
+#[tokio::test]
+async fn persist_adapter_a_statement_naming_a_person_but_signed_by_another_key_is_not_theirs() {
+    use crate::store_port::AnswersFor;
+    let (s, u, _c, _, _) = serving().await;
+    let x = real_node_as(0xd6, "user").await;
+    let n = real_node(0xd7).await;
+    for (what, rec) in [("X's key record", &x.record), ("N's key record", &n.record)] {
+        put_kept(&s.store, what, rec).await;
+    }
+    assert_eq!(
+        s.store.node_answers_for(&n.kid, &u.kid).await.unwrap(),
+        AnswersFor::No,
+        "before: N is not U's"
+    );
+    let (kid_x, _) = signer_identity(&x.signer).await.expect("identity");
+    let (_, iss_u) = signer_identity(&u.signer).await.expect("identity");
+    let (kid_n, iss_n) = signer_identity(&n.signer).await.expect("identity");
+    let draft = owner_binding(
+        &Pen {
+            kid: kid_x,
+            iss: iss_u,
+        },
+        &n.key,
+        &["infra:serve".to_owned()],
+        &BindingScope::Federation,
+        now_ms(),
+    )
+    .expect("a binding draft");
+    let forged = x.store.engine.sign_draft(&draft).await.expect("X signs");
+    let out = put_kept(&s.store, "the forged binding", &forged).await;
+    println!("store_port_live_person forged binding put -> {out:?}");
+    let row = ciris_persist::federation::edition2::names::RowId::of_statement(&forged).unwrap();
+    let why = s.store.engine.voice_readings(&row.0).await.unwrap();
+    let forged_id = statement_id_of(&forged).unwrap();
+    assert!(
+        why.iter().any(|(id, r)| *id == forged_id
+            && !matches!(r, ciris_persist::ask::admit::VoiceReading::Proven)),
+        "the forged statement is no voice of U: {why:?}"
+    );
+    assert_eq!(
+        s.store.node_answers_for(&n.kid, &u.kid).await.unwrap(),
+        AnswersFor::No,
+        "a binding U never signed does not make N answer for U"
+    );
+    rows_of_u_list_none_of(&s, &u, &n, &[("the statement X signed as U", &forged)]).await;
+
+    // N voices the same binding: half of it is N's, and U's half is X's.
+    let by_node = n
+        .store
+        .engine
+        .sign_draft(
+            &further_voice(
+                &forged,
+                &Pen {
+                    kid: kid_n,
+                    iss: iss_n,
+                },
+            )
+            .expect("node voice draft"),
+        )
+        .await
+        .expect("N signs");
+    let out_n = put_kept(&s.store, "N's voice of it", &by_node).await;
+    let dir = s.store.dir();
+    println!(
+        "store_port_live_person N's voice put -> {out_n:?}; the row loads as {:?}",
+        ciris_persist::ask::rows::load_row(dir.as_ref(), &row).await
+    );
+    let answer = s.store.node_answers_for(&n.kid, &u.kid).await.unwrap();
+    println!("store_port_live_person N answers for U, N's voice held -> {answer:?}");
+    assert_ne!(
+        answer,
+        AnswersFor::Yes,
+        "with N's own voice, U's half is still not U's"
+    );
+    rows_of_u_list_none_of(
+        &s,
+        &u,
+        &n,
+        &[
+            ("the statement X signed as U", &forged),
+            ("N's voice of the forged binding", &by_node),
+        ],
+    )
+    .await;
+}
+
+/// A standalone composite key: its pen, its public key and a signer.
+struct Signer {
+    composite: ciris_persist::signing::LocalSigner,
+    pen: Pen,
+    key: ciris_crypto::composite::CompositePublicKey,
+    _dir: tempfile::TempDir,
+}
+
+async fn signer_of(seed: u8) -> Signer {
+    use ciris_persist::federation::edition2::produce::composite_public_key;
+    use ciris_persist::signing::{LocalSigner, LocalSignerConfig};
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (sk, pq) = (dir.path().join("s.bin"), dir.path().join("q.bin"));
+    std::fs::write(&sk, [seed; 32]).unwrap();
+    std::fs::write(&pq, [seed.wrapping_add(100); 32]).unwrap();
+    let signer = LocalSigner::from_config(&LocalSignerConfig {
+        key_id: format!("person-{seed}"),
+        key_path: sk,
+        pqc_key_id: Some(format!("person-pqc-{seed}")),
+        pqc_key_path: Some(pq),
+    })
+    .expect("signer");
+    let (kid, iss) = signer_identity(&signer).await.expect("identity");
+    let key = composite_public_key(&signer).await.expect("key");
+    Signer {
+        composite: signer,
+        pen: Pen { kid, iss },
+        key,
+        _dir: dir,
+    }
+}
+
+impl Signer {
+    async fn sign(&self, d: &ciris_persist::federation::edition2::emit::Draft) -> Vec<u8> {
+        d.assemble(
+            self.composite
+                .sign_composite(&d.sig_structure)
+                .await
+                .unwrap(),
+        )
+    }
+    async fn sign_blind(&self, d: &ciris_persist::federation::erasable::BlindDraft) -> Vec<u8> {
+        d.assemble(
+            self.composite
+                .sign_composite(d.sig_structure())
+                .await
+                .unwrap(),
+        )
+    }
+}
+
+/// Would catch a person's second device whose posts no co-member reads, or
+/// reads without the proof (persist 62.8, CC 2.6.1.8 step 8): C founds a
+/// public community and counts P in; P's second device D2 (a key record
+/// issued by P) posts in it, its post signed by D2 under P's `iss`.
+///
+/// - (a) On store M1, P's `identity:occurrence` of D2 placed at the community
+///   is held before the post: the post reads, from D2's voice.
+/// - (b) On store M2, the post arrives first: it is stored and does not read,
+///   and `voice_readings` names D2's proof as what it waits on. Once the
+///   occurrence lands, the next read presents it.
+#[tokio::test]
+async fn persist_adapter_a_second_devices_post_reads_once_its_occurrence_is_held() {
+    use ciris_persist::ask::admit::VoiceReading;
+    use ciris_persist::ask::produce::{
+        accept_invitation, content_row, counted_widening, found_room, key_record, occurrence,
+        propose_member, Change, ContentFacts, Founder, Founding, GroupKind, KeyRecord, Occurrence,
+        OccurrenceKind, Proposal, RoomVoice,
+    };
+    use ciris_persist::ask::rows::{load_row, Loaded};
+    use ciris_persist::federation::edition2::emit::key_record_draft;
+    use ciris_persist::federation::edition2::names::RowId as EngineRow;
+    use ciris_verify_core::cde::Value;
+    let m1 = real_node(0xf0).await;
+    let m2 = real_node(0xf1).await;
+    let c = signer_of(0xf2).await;
+    let p = signer_of(0xf3).await;
+    let d2 = signer_of(0xf4).await;
+    let row = |st: &[u8]| EngineRow::of_statement(st).expect("a row");
+    let base = now_ms() - 600_000;
+    let rec_c = c
+        .sign(&key_record_draft(&c.key, &["user"], base, None, None).unwrap())
+        .await;
+    let rec_p = p
+        .sign(&key_record_draft(&p.key, &["user"], base, None, None).unwrap())
+        .await;
+    let rec_d2 = d2
+        .sign(
+            &key_record(&KeyRecord {
+                key: &d2.key,
+                identity_types: &["user"],
+                asserted_at_ms: base,
+                valid_until_ms: None,
+                evidence: None,
+                room: None,
+                issuer: Some(&p.pen.iss),
+            })
+            .expect("device record"),
+        )
+        .await;
+    // The community: C founds it, P is proposed, accepts, is counted in.
+    let nonce = [0x6b; 32];
+    let founders = [Founder {
+        key: c.pen.iss.clone(),
+        role: Some("founder".into()),
+    }];
+    let holders: [&str; 1] = [c.pen.iss.as_str()];
+    let duties: [(&str, &[&str]); 1] = [("founding", &holders)];
+    let founded = found_room(
+        &c.pen,
+        &Founding {
+            kind: GroupKind::Community,
+            name: "a public room",
+            founders: &founders,
+            duty_holders: &duties,
+            consensus_protocol: "majority",
+            founded_at_ms: base + 100,
+            nonce: &nonce,
+            membership: None,
+            cites: &[],
+            voice: None,
+        },
+    )
+    .expect("founding");
+    let group = founded.group.clone();
+    let founding = c.sign(&founded.draft).await;
+    let prop = c
+        .sign(
+            &propose_member(
+                &c.pen,
+                &p.pen.iss,
+                &Proposal {
+                    kind: GroupKind::Community,
+                    group: &group,
+                    head: &row(&founding).0,
+                    role: None,
+                    asserted_at_ms: base + 200,
+                    expires_at_ms: base + 9_000_000,
+                    voice: RoomVoice::Public,
+                },
+            )
+            .expect("proposal"),
+        )
+        .await;
+    let acc = p
+        .sign(
+            &accept_invitation(
+                &p.pen,
+                GroupKind::Community,
+                &group,
+                &row(&prop).0,
+                None,
+                &RoomVoice::Public,
+                base + 300,
+            )
+            .expect("acceptance"),
+        )
+        .await;
+    let wid = c
+        .sign(
+            &counted_widening(
+                &c.pen,
+                &Change {
+                    kind: GroupKind::Community,
+                    group: &group,
+                    member: &p.pen.iss,
+                    head: &row(&founding).0,
+                    effective_at_ms: base + 400,
+                    asserted_at_ms: base + 400,
+                    voice: RoomVoice::Public,
+                },
+                &row(&acc).0,
+                None,
+                base + 400,
+            )
+            .expect("widening"),
+        )
+        .await;
+    // P places D2 in its voice, at the community (D2 cosigns).
+    let occ = p
+        .sign(
+            &occurrence(
+                &p.pen,
+                &Occurrence {
+                    kind: OccurrenceKind::DeviceUnderPerson {
+                        bound_key_types: &["user"],
+                    },
+                    identity_key_id: &p.pen.iss,
+                    occurrence_key_id: &d2.pen.iss,
+                    device_class: "phone",
+                    asserted_at_ms: base + 1_000,
+                    valid_until_ms: None,
+                    hardware_attestation: None,
+                    encryption_pubkeys: None,
+                    transport: None,
+                    dial_hints: &[],
+                    head: &row(&rec_p).0,
+                    further_heads: &[],
+                    cites: &[row(&rec_d2).0],
+                    room_binding_xwing_pubkey: None,
+                    for_key_id: None,
+                    at: BindingScope::Community(&group),
+                },
+            )
+            .expect("the device's occurrence"),
+        )
+        .await;
+    let occ_d2 = d2.sign(&further_voice(&occ, &d2.pen).unwrap()).await;
+    // The post: D2 signs under P's iss.
+    let body = Value::Map(vec![(
+        Value::Text("text".into()),
+        Value::Text("from P's second device".into()),
+    )]);
+    let post = d2
+        .sign_blind(
+            &content_row(
+                &Pen {
+                    kid: d2.pen.kid,
+                    iss: p.pen.iss.clone(),
+                },
+                "chat:message:v1",
+                &body,
+                &ContentFacts {
+                    kind: GroupKind::Community,
+                    group: &group,
+                    head: &row(&wid).0,
+                    prev: None,
+                    further_prev: &[],
+                    answers: None,
+                    voice: RoomVoice::Public,
+                    asserted_at_ms: base + 2_000,
+                },
+            )
+            .expect("a post"),
+        )
+        .await;
+    let post_row = row(&post);
+    let reads = |m: &RealNode| {
+        let dir = m.store.dir();
+        async move { load_row(dir.as_ref(), &post_row).await.expect("load") }
+    };
+    let background = [&rec_c, &rec_p, &rec_d2, &founding, &prop, &acc, &wid];
+    for m in [&m1, &m2] {
+        for (i, st) in background.iter().enumerate() {
+            put_kept(&m.store, &format!("background [{i}]"), st).await;
+        }
+    }
+
+    // (a) M1: the occurrence first, then the post. It reads, from D2.
+    put_kept(&m1.store, "the occurrence", &occ).await;
+    put_kept(&m1.store, "D2's voice of it", &occ_d2).await;
+    put_kept(&m1.store, "the post", &post).await;
+    match reads(&m1).await {
+        Loaded::Row(r) => assert!(
+            !r.voices.is_empty() && r.voices.iter().all(|v| v.key == d2.pen.iss),
+            "presented from D2's voice: {:?}",
+            r.voices
+        ),
+        other => panic!("M1 reads the post: {other:?}"),
+    }
+
+    // (b) M2: the post first. Stored, not read, and waiting on D2's proof.
+    let out = put_kept(&m2.store, "the post before its proof", &post).await;
+    println!("store_port_live_person post before its proof -> {out:?}");
+    let before = reads(&m2).await;
+    assert!(
+        matches!(before, Loaded::Unproven { .. }),
+        "M2 does not read the post yet: {before:?}"
+    );
+    let why = m2.store.engine.voice_readings(&post_row.0).await.unwrap();
+    println!("store_port_live_person post waits on: {why:?}");
+    let post_id = statement_id_of(&post).unwrap();
+    assert!(
+        why.iter().any(|(id, r)| *id == post_id
+            && matches!(r, VoiceReading::Waiting(on) if on.iter().any(|w| w.contains(&d2.pen.iss)))),
+        "the reading names D2's proof as what it waits on: {why:?}"
+    );
+    put_kept(&m2.store, "the occurrence", &occ).await;
+    put_kept(&m2.store, "D2's voice of it", &occ_d2).await;
+    match reads(&m2).await {
+        Loaded::Row(r) => assert!(
+            r.voices.iter().all(|v| v.key == d2.pen.iss),
+            "presented from D2's voice: {:?}",
+            r.voices
+        ),
+        other => panic!("M2 reads the post once its occurrence is held: {other:?}"),
+    }
 }

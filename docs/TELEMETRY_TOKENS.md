@@ -510,6 +510,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_owner_rows_admitted` | `src/mesh/owner_rows.rs` |
 | `mesh_owner_rows_asked` | `src/mesh/owner_rows.rs` |
 | `mesh_owner_rows_bad_part` | `src/mesh/owner_rows.rs` |
+| `mesh_owner_rows_dialler_record_not_kept` | `src/mesh/owner_rows.rs` |
 | `mesh_owner_rows_none` | `src/mesh/owner_rows.rs` |
 | `mesh_owner_rows_not_dialled` | `src/mesh/owner_rows.rs` |
 | `mesh_owner_rows_not_got` | `src/mesh/owner_rows.rs` |

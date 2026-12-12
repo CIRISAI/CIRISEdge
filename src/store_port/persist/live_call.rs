@@ -1672,20 +1672,23 @@ async fn persist_adapter_owner_rows_of_a_user_code_resolve() {
     assert_eq!(got, OwnerOutcome::Admitted { resolved: true });
 }
 
-/// #1079: would catch an audience read that answers a wait as a fault. Node
+/// #1079: would catch an owner reading that answers a wait as a fault. Node
 /// C is owned IN-ROOM by A (an owner binding authored by A, scoped to the
-/// room, voiced by C). A's store holds C's route row, which names C's key
-/// record, and not that record. A room row's audience is the room's keys, so
-/// whether C receives it is read through that binding, and the binding's
-/// reading gathers C's key lane (its route row) and lacks the record. Persist
-/// raises that wait as `AudienceError::Waiting` (checked first, so the
-/// witness is on #1079's path); the adapter answers the row `Waiting`, naming
-/// the lacked row, at the single read and in a page beside a row that is
-/// answered, never `Corrupt`.
+/// room, voiced by C); a room row's audience reaches C through it. Persist
+/// 62.8 reads a row only from its proven statements (CC 2.6.1.8 step 8), and
+/// its audience lists a node only when the node's owner reading CONCLUDES
+/// (`owned_nodes`; a wait is not an answer). In order:
+///
+/// - (a) C's voice only, C's key record not held: no proven voice, no
+///   binding yet. The row answers No, and `voice_readings` names C's key.
+/// - (b) C's record lands, A's voice still missing: the room row is still No
+///   (not yet A's node), and persist's owner reading of C WAITS, never a
+///   fault: its half-voiced wait (#1327).
+/// - (c) A's voice lands: the owner reading concludes and C receives.
 #[tokio::test]
 async fn persist_adapter_an_owner_reading_that_waits_is_a_wait_never_corrupt() {
-    use crate::store_port::{MayReceive, WaitKind};
-    use ciris_persist::ask::audience::{may_receive as engine_may_receive, AudienceError};
+    use crate::store_port::MayReceive;
+    use ciris_persist::ask::audience::may_receive as engine_may_receive;
     use ciris_persist::ask::produce::{
         content_row, further_voice, owner_binding, BindingScope, ContentFacts, GroupKind, Pen,
         RoomVoice,
@@ -1770,37 +1773,86 @@ async fn persist_adapter_an_owner_reading_that_waits_is_a_wait_never_corrupt() {
         .sign_draft(&node_voice)
         .await
         .expect("node voice");
-    for st in [by_owner, by_node] {
-        let out = a.store.put(Arc::from(&st[..]), None).await;
-        println!("owner binding put -> {out:?}");
-    }
+    // C's voice of the binding only; C's key record is not held yet.
+    let out = a.store.put(Arc::from(&by_node[..]), None).await;
+    println!("node voice put -> {out:?}");
     let dir = a.store.engine.federation_directory();
     let row = EngineRow::of_statement(&statement).expect("a row");
-    let raw = engine_may_receive(dir.as_ref(), &row, &c.key).await;
-    println!("engine may_receive for C -> {raw:?}");
-    let Err(AudienceError::Waiting { lacks }) = raw else {
-        panic!("the engine raises the owner reading's wait (#1079's path): {raw:?}");
-    };
-    let lacked = RowId(lacks.first().expect("a lacked row").0);
-    let c_record = RowId(EngineRow::of_statement(&c.record).expect("a row").0);
-    assert_eq!(lacked, c_record, "the wait names C's key record: {lacks:?}");
+    let binding_row = EngineRow::of_statement(&by_node).expect("a row");
     let peer_c = PeerRef::new(&c.key);
-    assert_eq!(
-        a.store.may_receive(&peer_c, &id).await.expect("an answer"),
-        MayReceive::Waiting(WaitKind::MissingRow(lacked))
+    // No proven voice: no binding yet. The row answers No, and the reason is
+    // named: the node voice waits on C's key (CC 2.6.1.8 step 8).
+    let raw = engine_may_receive(dir.as_ref(), &row, &c.key).await;
+    println!("engine may_receive for C, no proven voice -> {raw:?}");
+    assert!(
+        matches!(raw, Ok(ciris_persist::ask::audience::MayReceive::No)),
+        "a binding with no proven voice is not held: {raw:?}"
     );
-    // A's own key record is answered for C; the room row beside it waits on
-    // its own lacked row, and the page is not failed by it.
+    let no = a.store.may_receive(&peer_c, &id).await.expect("an answer");
+    assert!(matches!(no, MayReceive::No(_)), "{no:?}");
+    let why = a.store.engine.voice_readings(&binding_row.0).await.unwrap();
+    assert!(
+        why.iter().any(|(_, r)| matches!(
+            r,
+            ciris_persist::ask::admit::VoiceReading::Waiting(on) if on.iter().any(|w| w.contains(&c.key))
+        )),
+        "the node voice waits on C's key: {why:?}"
+    );
+    // C's key record lands (stated before the binding): the node voice is
+    // proven, the owner voice is still missing. Not yet A's node: persist's
+    // audience lists a node only when its owner reading CONCLUDES
+    // (`owned_nodes`; a wait is not an answer), so the room row is still No.
+    let kept = a.store.put(Arc::from(&c.record[..]), None).await;
+    println!("C's key record put -> {kept:?}");
+    let raw = engine_may_receive(dir.as_ref(), &row, &c.key).await;
+    println!("engine may_receive for C, node voice proven -> {raw:?}");
+    assert!(
+        matches!(raw, Ok(ciris_persist::ask::audience::MayReceive::No)),
+        "a half-voiced binding is not yet A's node: {raw:?}"
+    );
+    let no = a.store.may_receive(&peer_c, &id).await.expect("an answer");
+    assert!(matches!(no, MayReceive::No(_)), "{no:?}");
+    // The owner reading of C, which owns the half-voiced wait (persist
+    // #1327): it waits, never a fault (#1079). No port verb reaches it here:
+    // `node_answers_for` answers a node-typed key (A's) No before it reads
+    // any owner, so persist's own reading is asked, the binding by id.
+    let owner =
+        ciris_persist::ask::seats::owner_reading(dir.as_ref(), &c.key, &[binding_row]).await;
+    println!(
+        "owner reading of C, owner voice missing -> {:?}",
+        owner.as_ref().map(|r| &r.owner)
+    );
+    assert!(
+        matches!(
+            owner,
+            Err(ciris_persist::ask::seats::AskError::Waiting { .. })
+        ),
+        "the owner reading waits on A's voice, never a fault: {:?}",
+        owner.map(|r| r.owner)
+    );
+    // A's own key record is answered for C, beside the room row, and the
+    // page is not failed by either.
     let record_id = a.store.id_of(&a.record).await.unwrap().expect("held").0;
     let alone = a.store.may_receive(&peer_c, &record_id).await.unwrap();
-    assert!(!matches!(alone, MayReceive::Waiting(_)), "{alone:?}");
     let page = a
         .store
         .may_receive_many(&peer_c, &[record_id, id])
         .await
         .expect("the page is answered");
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[0], alone);
+    assert!(matches!(page[1], MayReceive::No(_)), "{page:?}");
+    // A's voice lands: the binding concludes and C receives the room row.
+    let out = a.store.put(Arc::from(&by_owner[..]), None).await;
+    println!("owner voice put -> {out:?}");
+    // The owner reading no longer waits. It names no federation owner: an
+    // in-room binding owns C inside the room only.
+    let owner = ciris_persist::ask::seats::owner_reading(dir.as_ref(), &c.key, &[binding_row])
+        .await
+        .expect("the owner reading answers, no longer a wait");
+    println!("owner reading of C, both voices -> {:?}", owner.owner);
     assert_eq!(
-        page,
-        vec![alone, MayReceive::Waiting(WaitKind::MissingRow(lacked))]
+        a.store.may_receive(&peer_c, &id).await.expect("an answer"),
+        MayReceive::Yes
     );
 }

@@ -3590,35 +3590,26 @@ impl RequestHandler for OwnerRowsHandler {
     }
 }
 
-/// The dialler's own owner rows, whole: admitted for the link's peer, then
-/// the device occurrence kept.
+/// The dialler's own owner rows, whole: its key record (from the request)
+/// first, then the rows admitted for the link's peer, then the device
+/// occurrence kept (`owner_rows::take_from_dialler`).
 async fn take_dialler_rows(sh: &Arc<Shared>, req: &IncomingRequest, enc: &[u8]) {
     use super::owner_rows as or;
-    let Some((record, binding, occurrences)) = or::decode(enc) else {
-        sh.rec.count(or::TOKEN_BAD_PART, Scope::Node);
-        return;
-    };
     let peer = req
         .peer
         .clone()
         .unwrap_or_else(|| PeerRef::new(&req.sender_key_id));
-    match sh.store.admit_peer_owner(&peer, &record, &binding).await {
-        Ok(crate::store_port::OwnerOutcome::Admitted { .. }) => {
-            sh.rec.count(or::TOKEN_TAKEN, Scope::Node);
-            keep_occurrences(sh, occurrences).await;
-            MeshHandle {
-                sh: Arc::clone(sh),
-                destination: sh.layer.own_destination(),
-            }
-            .store_changed();
+    let taken = or::take_from_dialler(sh.store.as_ref(), &peer, &req.key_record, enc).await;
+    for t in taken.tokens {
+        sh.rec.count(t, Scope::Node);
+    }
+    if let Some(occurrences) = taken.occurrences {
+        keep_occurrences(sh, occurrences).await;
+        MeshHandle {
+            sh: Arc::clone(sh),
+            destination: sh.layer.own_destination(),
         }
-        Ok(crate::store_port::OwnerOutcome::Refused { token }) => {
-            sh.rec.count(or::TOKEN_TAKEN_REFUSED, Scope::Node);
-            sh.rec.count(token, Scope::Node);
-        }
-        Ok(crate::store_port::OwnerOutcome::Waiting(_)) | Err(_) => {
-            sh.rec.count(or::TOKEN_TAKEN_REFUSED, Scope::Node);
-        }
+        .store_changed();
     }
 }
 
