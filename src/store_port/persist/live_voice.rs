@@ -1745,3 +1745,87 @@ async fn voice_key_a_grant_naming_the_minter_signed_by_another_key_installs_noth
         "{opened:?}"
     );
 }
+
+/// Would catch a third room key of a voice that the roster's quorum does not
+/// seat. Alice's voice has two keys, RA and RK (RK's add is the roster's tip).
+/// RA proposes the laptop's key RL, naming RK's add as head, and RL cosigns.
+/// With two keys seated at that head, RA alone is not a strict majority, so
+/// RL is not seated yet (Kernel 0.6.12, CC 3.3.6.4: the count is a strict
+/// majority of the roster at the head the proposal names, the proposer
+/// counted). Once RK assents (`objection:assent:v1` at `self`, persist's
+/// `roster_vote`), the add lands at every store: RL is a key of Alice's voice,
+/// and its roster head is its add.
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_key_a_third_key_added_on_the_rosters_tip_is_seated_once_the_roster_assents() {
+    use ciris_persist::ask::moderation::{roster_vote, VoteState};
+    let Seated { s, add_rk, .. } = Box::pin(seated(
+        [0xd1, 0xd2, 0xd6, 0xd3, 0xd7, 0xd4, 0xd8, 0xd5],
+        false,
+    ))
+    .await;
+    let nodes = [&s.na, &s.nbob, &s.np];
+    assert_eq!(
+        roster_of(&s.np, &s.gid, &s.va, &s.rk.pen.iss).await,
+        vec![add_rk.clone()]
+    );
+    let rl = room_key(0xd9).await;
+    let xl = XWingSecretKey::generate().unwrap();
+    let sts = further_key(
+        &s.ra,
+        &add_rk,
+        &s.p.pen.iss,
+        &rl,
+        &xl,
+        &s.group,
+        s.base,
+        s.base + 6_000,
+    )
+    .await;
+    for to in nodes {
+        for st in &sts {
+            put_kept(to, "the laptop's record and add", st).await;
+        }
+    }
+    let mut two = vec![s.va.clone(), s.rk.pen.iss.clone()];
+    two.sort();
+    for n in nodes {
+        assert_eq!(
+            voice_keys(n, &s.gid, &s.va).await,
+            two,
+            "RA alone is one of two: RL waits on the count at {}",
+            n.key
+        );
+    }
+    let add_l = row(&sts[1]);
+    let dir = s.np.store.engine.federation_directory();
+    let vote = roster_vote(
+        dir.as_ref(),
+        &s.rk.pen,
+        VoteState::Assent,
+        &s.va,
+        &add_l.0,
+        &s.ra.pen.iss,
+        None,
+        s.base + 7_000,
+    )
+    .await
+    .expect("RK's assent");
+    let vote = s.rk.sign(&vote).await;
+    for to in nodes {
+        put_kept(to, "RK's assent", &vote).await;
+    }
+    let mut alice = vec![s.va.clone(), s.rk.pen.iss.clone(), rl.pen.iss.clone()];
+    alice.sort();
+    for n in nodes {
+        assert_eq!(
+            voice_keys(n, &s.gid, &s.va).await,
+            alice,
+            "RL is seated at {}",
+            n.key
+        );
+        assert_eq!(
+            roster_of(n, &s.gid, &s.va, &rl.pen.iss).await,
+            vec![add_l.clone()]
+        );
+    }
+}
