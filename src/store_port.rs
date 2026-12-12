@@ -343,6 +343,13 @@ pub enum NodeStanding {
         binding: RowId,
         /// The room key's answer (`RoomMember::Member`).
         member: RoomMember,
+        /// The room key that signed the binding as the member's voice (the
+        /// statement whose `iss` is the binding's author), as an identity
+        /// reference. A voice's added room key signs as its VOICE (CC
+        /// 3.1.3.2), so `member` names the voice's first key; this names the
+        /// key that owns the node in the room. `None` where the binding's
+        /// author statement is not presented here.
+        signing_key: Option<String>,
     },
     /// Neither.
     NotMember,

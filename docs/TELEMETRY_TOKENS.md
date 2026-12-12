@@ -877,6 +877,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `rooms_voice_key_no_kem` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_key_settled` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_no_node_key` | `src/mesh/wire/rooms_voice.rs` |
+| `rooms_voice_no_signing_key` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_not_a_group` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_not_standing` | `src/mesh/wire/rooms_voice.rs` |
 | `rooms_voice_pass` | `src/mesh/wire/rooms_voice.rs` |
@@ -902,4 +903,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-893 tokens.
+894 tokens.

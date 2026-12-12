@@ -2002,6 +2002,7 @@ async fn node_the_call_reads_a_nodes_standing_through_node_member() {
         NodeStanding::Through {
             binding: RowId([9; 32]),
             member: member_answer(),
+            signing_key: None,
         },
     );
     assert!(
@@ -2071,6 +2072,7 @@ async fn node_the_mailbox_checks_a_claimed_recipient_id_against_the_store() {
         NodeStanding::Through {
             binding: RowId([5; 32]),
             member: member_answer(),
+            signing_key: None,
         },
     );
     assert_eq!(mail_claim(&store, &ask(room_key)).await, Claim::Holds);
@@ -2123,6 +2125,7 @@ async fn node_the_mailbox_asks_the_store_through_room_of_key_and_node_member() {
         NodeStanding::Through {
             binding: RowId([5; 32]),
             member: member_answer(),
+            signing_key: None,
         },
     );
     assert_eq!(mail_membership(&store, &ask).await, Membership::Member);
