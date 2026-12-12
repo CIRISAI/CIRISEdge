@@ -206,7 +206,7 @@ async fn voice_keys(store: &RealNode, gid: &[u8; 32], voice: &str) -> Vec<String
 /// about its VOICE whose `recipient_key` is `key` (CC rc23 3.3.2), each read
 /// by persist as concluding: (minter, epoch, wrapped_dek).
 async fn wraps_to(at: &RealNode, voice: &str, key: &str) -> Vec<(String, u64, Vec<u8>)> {
-    use ciris_persist::ask::key_grants::{grant_reading, GrantReading};
+    use ciris_persist::ask::key_grants::{grant_reading, ConcludedBy, GrantReading};
     let fam = family_of_dimension("key_grant:epoch:v1").unwrap();
     let dir = at.store.engine.federation_directory();
     let mut out: Vec<(String, u64, Vec<u8>)> = Vec::new();
@@ -221,9 +221,10 @@ async fn wraps_to(at: &RealNode, voice: &str, key: &str) -> Vec<(String, u64, Ve
             reading,
             GrantReading::Concludes {
                 voice: voice.to_owned(),
-                key: key.to_owned()
+                key: key.to_owned(),
+                by: ConcludedBy::Sealer,
             },
-            "the grant concludes"
+            "the grant concludes, by the minter's own arm"
         );
         out.push((
             text("minter").unwrap(),

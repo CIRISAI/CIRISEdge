@@ -2502,7 +2502,10 @@ impl StorePort for PersistStore {
             })?;
         let row = match loaded {
             Loaded::Row(r) => r,
-            Loaded::Absent | Loaded::NotPresentable { .. } => {
+            // Asked for by id: a route row none of whose statements is proven
+            // yet (persist 62.8, CC 2.6.1.8 step 8) reads as not held, and
+            // waits on the row by name until its signer's proof lands.
+            Loaded::Absent | Loaded::NotPresentable { .. } | Loaded::Unproven { .. } => {
                 return Ok(TransitKey::Waiting(WaitKind::MissingRow(*route)));
             }
             // A signed object carries no route of any key.
