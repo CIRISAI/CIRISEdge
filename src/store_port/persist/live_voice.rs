@@ -34,11 +34,12 @@ use std::sync::Arc;
 
 use ciris_crypto::composite::CompositePublicKey;
 use ciris_crypto::xwing::XWingSecretKey;
+use ciris_persist::ask::key_grants::{grant_reading, ConcludedBy, GrantReading};
 use ciris_persist::ask::produce::{
-    accept_invitation, counted_widening, found_room, further_voice, key_grant, key_record,
-    occurrence, owner_binding, propose_member, BindingScope, Change, Founder, Founding, GrantAt,
-    GrantAxis, GrantTo, GroupKind, KeyRecord, Occurrence, OccurrenceKind, Pen, Proposal,
-    RoomKeyFacts, RoomVoice,
+    accept_invitation, counted_widening, forward_grant, found_room, further_voice, key_grant,
+    key_grant_signed, key_record, occurrence, owner_binding, propose_member, BindingScope, Change,
+    Founder, Founding, GrantAt, GrantAxis, GrantTo, GroupKind, KeyRecord, Occurrence,
+    OccurrenceKind, Pen, Proposal, RoomKeyFacts, RoomVoice,
 };
 use ciris_persist::federation::edition2::door::raw_payload;
 use ciris_persist::federation::edition2::emit::{family_of_dimension, key_record_draft, Draft};
@@ -50,7 +51,7 @@ use ciris_verify_core::edition2::room::ROOM_WRAP_ALGORITHM;
 
 use super::live_tests::{now_ms, real_node, RealNode};
 use crate::mesh::wire::rooms::voice::{
-    ROOMS_VOICE_FEED_MARKED, ROOMS_VOICE_GRANT_UNWRITTEN, ROOMS_VOICE_KEY_GRANTED,
+    InstallCount, ROOMS_VOICE_FEED_MARKED, ROOMS_VOICE_GRANT_UNWRITTEN, ROOMS_VOICE_KEY_GRANTED,
     ROOMS_VOICE_KEY_SETTLED, ROOMS_VOICE_ROOM_READ, ROOMS_VOICE_SWEEP,
 };
 use crate::mesh::wire::rooms::{chat_aad, RoomsOut, RoomsWire, RoomsWireConfig};
@@ -206,7 +207,6 @@ async fn voice_keys(store: &RealNode, gid: &[u8; 32], voice: &str) -> Vec<String
 /// about its VOICE whose `recipient_key` is `key` (CC rc23 3.3.2), each read
 /// by persist as concluding: (minter, epoch, wrapped_dek).
 async fn wraps_to(at: &RealNode, voice: &str, key: &str) -> Vec<(String, u64, Vec<u8>)> {
-    use ciris_persist::ask::key_grants::{grant_reading, ConcludedBy, GrantReading};
     let fam = family_of_dimension("key_grant:epoch:v1").unwrap();
     let dir = at.store.engine.federation_directory();
     let mut out: Vec<(String, u64, Vec<u8>)> = Vec::new();
@@ -239,16 +239,47 @@ async fn wraps_to(at: &RealNode, voice: &str, key: &str) -> Vec<(String, u64, Ve
     out
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() {
-    let na = real_node(0xe1).await;
-    let nbob = real_node(0xe2).await;
-    let np = real_node(0xe6).await;
-    let p = room_key(0xe3).await; // Alice the person
-    let q = room_key(0xe7).await; // Bob the person
-    let ra = room_key(0xe4).await; // Alice's device's room key: her voice
-    let rbob = room_key(0xe8).await; // Bob's room key: his voice
-    let rk = room_key(0xe5).await; // Alice's phone's room key: a further key
+/// The room every witness here runs on: Alice's device (node NA, room key
+/// RA, the first key of her voice) founds a private room and invites Bob
+/// (node NBOB, room key RBOB), who accepts and is counted in; each node is
+/// owned in the room by its person's room key. Alice's phone (node NP) and
+/// its room key RK exist, RK not yet added. Every statement is admitted at
+/// all three stores. `seeds`: NA, NBOB, NP, Alice, Bob, RA, RBOB, RK.
+struct Scene {
+    na: RealNode,
+    nbob: RealNode,
+    np: RealNode,
+    p: RoomKey,
+    q: RoomKey,
+    ra: RoomKey,
+    rbob: RoomKey,
+    rk: RoomKey,
+    va: String,
+    vb: String,
+    xa: XWingSecretKey,
+    xbob: XWingSecretKey,
+    xk: XWingSecretKey,
+    base: u64,
+    group: String,
+    gid: [u8; 32],
+    head_a: EngineRow,
+    head_bob: EngineRow,
+    /// The room's roster head after Bob is counted in.
+    roster_head: EngineRow,
+    room: RoomId,
+    cfg: RoomsWireConfig,
+}
+
+async fn scene(seeds: [u8; 8]) -> Scene {
+    let [s_na, s_nbob, s_np, s_p, s_q, s_ra, s_rbob, s_rk] = seeds;
+    let na = real_node(s_na).await;
+    let nbob = real_node(s_nbob).await;
+    let np = real_node(s_np).await;
+    let p = room_key(s_p).await; // Alice the person
+    let q = room_key(s_q).await; // Bob the person
+    let ra = room_key(s_ra).await; // Alice's device's room key: her voice
+    let rbob = room_key(s_rbob).await; // Bob's room key: his voice
+    let rk = room_key(s_rk).await; // Alice's phone's room key: a further key
     let (va, vb) = (ra.pen.iss.clone(), rbob.pen.iss.clone());
     let (xa, xbob, xk) = (
         XWingSecretKey::generate().unwrap(),
@@ -354,9 +385,13 @@ async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() 
     // The room's roster head now: a grant names it, and its recipient voice
     // must be seated there (`key_grant_recipient_not_seat` otherwise).
     let roster_head = row(&wid);
-    // Each node is owned in the room by its person's room key.
-    let (bind_a, bind_a_node) = in_room_binding(&ra, &va, &na, &group, base + 500).await;
-    let (bind_b, bind_b_node) = in_room_binding(&rbob, &vb, &nbob, &group, base + 500).await;
+    // Each node is owned in the room by its person's room key. The binding
+    // is stamped now, after the node's own key record: a node speaks only
+    // from its record's `asserted_at` (persist 62.8), so the node's voice of
+    // a binding stamped before its record exists is not proven.
+    let bound_at = now_ms();
+    let (bind_a, bind_a_node) = in_room_binding(&ra, &va, &na, &group, bound_at).await;
+    let (bind_b, bind_b_node) = in_room_binding(&rbob, &vb, &nbob, &group, bound_at).await;
     let nodes = [&na, &nbob, &np];
     for to in nodes {
         for other in nodes {
@@ -388,15 +423,105 @@ async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() 
             "the node stands in the room through its person's voice: {standing:?}"
         );
     }
+    Scene {
+        na,
+        nbob,
+        np,
+        p,
+        q,
+        ra,
+        rbob,
+        rk,
+        va,
+        vb,
+        xa,
+        xbob,
+        xk,
+        base,
+        group: group.clone(),
+        gid,
+        head_a,
+        head_bob,
+        roster_head,
+        room: RoomId(group),
+        cfg: RoomsWireConfig {
+            voice_grants: true,
+            ..RoomsWireConfig::default()
+        },
+    }
+}
+
+/// RK joins Alice's voice: RK's record (issued by the voice, signed by RK),
+/// the voice's occurrence placing it (RA signs), and RK's own voice of it.
+async fn phone_add(
+    p: &RoomKey,
+    ra: &RoomKey,
+    rk: &RoomKey,
+    xk: &XWingSecretKey,
+    group: &str,
+    head_a: &EngineRow,
+    base: u64,
+) -> [Vec<u8>; 3] {
+    let va = ra.pen.iss.clone();
+    let rec_k = room_record(rk, xk, group, &p.pen.iss, Some(va.as_str()), base).await;
+    let occ = occurrence(
+        &ra.pen,
+        &Occurrence {
+            kind: OccurrenceKind::DeviceUnderPerson {
+                bound_key_types: &["user"],
+            },
+            identity_key_id: &va,
+            occurrence_key_id: &rk.pen.iss,
+            device_class: "phone",
+            asserted_at_ms: base + 5_000,
+            valid_until_ms: None,
+            hardware_attestation: None,
+            encryption_pubkeys: None,
+            transport: None,
+            dial_hints: &[],
+            head: &head_a.0,
+            further_heads: &[],
+            cites: &[row(&rec_k).0],
+            room_binding_xwing_pubkey: None,
+            for_key_id: None,
+            at: BindingScope::Community(group),
+        },
+    )
+    .expect("the voice's add");
+    let add_a = ra.sign(&occ).await;
+    let add_k = rk.sign(&further_voice(&add_a, &rk.pen).unwrap()).await;
+    [rec_k, add_a, add_k]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() {
+    let Scene {
+        na,
+        nbob,
+        np,
+        p,
+        ra,
+        rbob,
+        rk,
+        va,
+        xa,
+        xbob,
+        xk,
+        base,
+        group,
+        gid,
+        head_a,
+        head_bob,
+        roster_head,
+        room,
+        cfg,
+        ..
+    } = Box::pin(scene([0xe1, 0xe2, 0xe6, 0xe3, 0xe7, 0xe4, 0xe8, 0xe5])).await;
+    let nodes = [&na, &nbob, &np];
 
     // Each writer mints under its VOICE (the host's minter), seals a body
     // under each epoch, and grants it to the other's room key; the host
     // writes the grant row, admitted everywhere.
-    let room = RoomId(group.clone());
-    let cfg = RoomsWireConfig {
-        voice_grants: true,
-        ..RoomsWireConfig::default()
-    };
     let wire =
         |n: &RealNode| RoomsWire::open(Arc::new(MemoryRoomStateStore::new()), n.key.clone(), cfg);
     let a = wire(&na).await.unwrap();
@@ -467,33 +592,7 @@ async fn voice_key_a_second_device_reads_the_rooms_history_on_two_real_stores() 
     // The phone's room key joins Alice's voice: RK's record (issued by the
     // voice, signed by RK), and the voice's occurrence placing it (RA signs,
     // RK cosigns).
-    let rec_k = room_record(&rk, &xk, &group, &p.pen.iss, Some(va.as_str()), base).await;
-    let occ = occurrence(
-        &ra.pen,
-        &Occurrence {
-            kind: OccurrenceKind::DeviceUnderPerson {
-                bound_key_types: &["user"],
-            },
-            identity_key_id: &va,
-            occurrence_key_id: &rk.pen.iss,
-            device_class: "phone",
-            asserted_at_ms: base + 5_000,
-            valid_until_ms: None,
-            hardware_attestation: None,
-            encryption_pubkeys: None,
-            transport: None,
-            dial_hints: &[],
-            head: &head_a.0,
-            further_heads: &[],
-            cites: &[row(&rec_k).0],
-            room_binding_xwing_pubkey: None,
-            for_key_id: None,
-            at: BindingScope::Community(&group),
-        },
-    )
-    .expect("the voice's add");
-    let add_a = ra.sign(&occ).await;
-    let add_k = rk.sign(&further_voice(&add_a, &rk.pen).unwrap()).await;
+    let [rec_k, add_a, add_k] = phone_add(&p, &ra, &rk, &xk, &group, &head_a, base).await;
     // Held, not concluded: RK's record and Alice's voice only. RK is no key
     // yet, and nobody grants.
     for to in nodes {
@@ -693,4 +792,956 @@ async fn host_grant(
     )
     .expect("a key grant");
     by.sign(&d).await
+}
+
+// ---- v62.8: who may sign a grant -------------------------------------------
+//
+// Persist 62.8 concludes an epoch grant only where its SIGNING key is placed
+// in the signer's voice (the minter's arm), or where a key of a voice that
+// holds a concluded grant of the mint forwards it to another key of that
+// same voice, citing the grant it holds (the holder's arm). The three
+// witnesses below run on the same room as the one above, with Alice's phone
+// key RK already added to her voice.
+
+/// The room above, with RK's add concluded at every store. Where asked, Bob's
+/// voice gains a second room key too (`bob2`: its record, Bob's add, its own
+/// voice), the same shape as RK's.
+struct Seated {
+    s: Scene,
+    /// RK's add (the voice's occurrence row).
+    add_rk: EngineRow,
+    /// Bob's second room key and its X-Wing secret.
+    bob2: Option<(RoomKey, XWingSecretKey)>,
+}
+
+/// A further room key `new` of the voice whose first key is `first` (roster
+/// head `head`), for `person`: its record, the add, and the new key's voice.
+#[allow(clippy::too_many_arguments)]
+async fn further_key(
+    first: &RoomKey,
+    head: &EngineRow,
+    person: &str,
+    new: &RoomKey,
+    x: &XWingSecretKey,
+    group: &str,
+    base: u64,
+    at: u64,
+) -> [Vec<u8>; 3] {
+    let voice = first.pen.iss.clone();
+    let rec = room_record(new, x, group, person, Some(voice.as_str()), base).await;
+    let occ = occurrence(
+        &first.pen,
+        &Occurrence {
+            kind: OccurrenceKind::DeviceUnderPerson {
+                bound_key_types: &["user"],
+            },
+            identity_key_id: &voice,
+            occurrence_key_id: &new.pen.iss,
+            device_class: "phone",
+            asserted_at_ms: at,
+            valid_until_ms: None,
+            hardware_attestation: None,
+            encryption_pubkeys: None,
+            transport: None,
+            dial_hints: &[],
+            head: &head.0,
+            further_heads: &[],
+            cites: &[row(&rec).0],
+            room_binding_xwing_pubkey: None,
+            for_key_id: None,
+            at: BindingScope::Community(group),
+        },
+    )
+    .expect("the voice's add");
+    let by_voice = first.sign(&occ).await;
+    let by_new = new.sign(&further_voice(&by_voice, &new.pen).unwrap()).await;
+    [rec, by_voice, by_new]
+}
+
+async fn seated(seeds: [u8; 8], with_bob2: bool) -> Seated {
+    let s = Box::pin(scene(seeds)).await;
+    let [rec_k, add_a, add_k] =
+        phone_add(&s.p, &s.ra, &s.rk, &s.xk, &s.group, &s.head_a, s.base).await;
+    let nodes = [&s.na, &s.nbob, &s.np];
+    // RK's record waits on its proof (the add) until the add is held: each
+    // is kept, and Alice's voice has RK once all three are.
+    for to in nodes {
+        for st in [&rec_k, &add_a, &add_k] {
+            put_kept(to, "RK's record and add", st).await;
+        }
+    }
+    let add_rk = row(&add_a);
+    let mut alice = vec![s.va.clone(), s.rk.pen.iss.clone()];
+    alice.sort();
+    let bob2 = if with_bob2 {
+        let rb2 = room_key(seeds[7].wrapping_add(0x10)).await;
+        let xb2 = XWingSecretKey::generate().unwrap();
+        let sts = further_key(
+            &s.rbob,
+            &s.head_bob,
+            &s.q.pen.iss,
+            &rb2,
+            &xb2,
+            &s.group,
+            s.base,
+            s.base + 6_000,
+        )
+        .await;
+        for to in nodes {
+            for st in &sts {
+                put_kept(to, "Bob's second key's record and add", st).await;
+            }
+        }
+        let mut bob = vec![s.vb.clone(), rb2.pen.iss.clone()];
+        bob.sort();
+        for n in nodes {
+            assert_eq!(
+                voice_keys(n, &s.gid, &s.vb).await,
+                bob,
+                "Bob's voice has its second key at {}",
+                n.key
+            );
+        }
+        Some((rb2, xb2))
+    } else {
+        None
+    };
+    for n in nodes {
+        assert_eq!(
+            voice_keys(n, &s.gid, &s.va).await,
+            alice,
+            "Alice's voice has RK at {}",
+            n.key
+        );
+    }
+    Seated { s, add_rk, bob2 }
+}
+
+/// The heads the real adapter's room read gives for `key` of `voice`.
+async fn roster_of(at: &RealNode, gid: &[u8; 32], voice: &str, key: &str) -> Vec<EngineRow> {
+    match at.store.room_voices(gid).await.expect("room voices") {
+        RoomVoices::Seated(v) => v
+            .into_iter()
+            .filter(|v| v.voice == voice)
+            .flat_map(|v| v.keys)
+            .find(|k| k.key == key)
+            .unwrap_or_else(|| panic!("{key} is a key of {voice}"))
+            .roster
+            .into_iter()
+            .map(|r| EngineRow(r.0))
+            .collect(),
+        RoomVoices::Waiting(w) => panic!("the room waits: {w:?}"),
+    }
+}
+
+/// How one grant row is signed: by whom, as which `iss`, and what it cites
+/// of the signer's own voice and of a grant it stands on.
+struct Signing<'a> {
+    by: &'a RoomKey,
+    pen: Pen,
+    signer_roster: &'a [EngineRow],
+    entitling: Option<&'a EngineRow>,
+}
+
+/// One `key_grant:epoch:v1` row in the scene's room, of `minter`'s `epoch`,
+/// made with persist's `key_grant_signed` (or `forward_grant` where it cites
+/// an entitling grant).
+#[allow(clippy::too_many_arguments)]
+async fn grant_row(
+    s: &Scene,
+    how: &Signing<'_>,
+    to: &GrantTo<'_>,
+    minter: &str,
+    epoch: u64,
+    wrapped: &[u8],
+    voice_head: &EngineRow,
+) -> Vec<u8> {
+    let axis = GrantAxis::Epoch {
+        community: &s.group,
+        minter,
+        epoch,
+    };
+    let at = GrantAt::PrivateRoom {
+        kind: GroupKind::Community,
+        id: &s.group,
+        head: &s.roster_head.0,
+        voice: &voice_head.0,
+    };
+    let when = now_ms() - 1_000;
+    let d = match how.entitling {
+        None => key_grant_signed(
+            &how.pen,
+            how.signer_roster,
+            to,
+            &axis,
+            &at,
+            ROOM_WRAP_ALGORITHM,
+            wrapped,
+            when,
+        ),
+        Some(e) => forward_grant(
+            &how.pen,
+            how.signer_roster,
+            to,
+            e,
+            &axis,
+            &at,
+            ROOM_WRAP_ALGORITHM,
+            wrapped,
+            when,
+        ),
+    }
+    .expect("a grant draft");
+    how.by.sign(&d).await
+}
+
+/// Put one statement the door keeps but whose reading may conclude nothing:
+/// kept (admitted, or held waiting), never refused.
+async fn put_kept(to: &RealNode, what: &str, st: &[u8]) {
+    let o = to.store.put(Arc::from(st), None).await.expect("put");
+    assert!(
+        matches!(o, PutOutcome::Admitted | PutOutcome::Held { .. }),
+        "{what} is kept at {}: {o:?}",
+        to.key
+    );
+    let sid = crate::store_port::StatementId(
+        ciris_persist::federation::edition2::receipts::statement_id_of(st).unwrap(),
+    );
+    assert!(to.store.has(&sid).await.unwrap(), "{what} is stored");
+}
+
+/// Persist's reading of one held grant row at `at`.
+async fn reading(at: &RealNode, st: &[u8]) -> GrantReading {
+    let dir = at.store.engine.federation_directory();
+    grant_reading(dir.as_ref(), &row(st)).await.unwrap()
+}
+
+/// Would catch a grant from a person's ADDED room key that concludes nothing:
+/// the phone's key RK is not the first key of Alice's voice, so a grant it
+/// signs must cite the heads seating it (persist 62.8 `key_grant_signed`).
+/// The phone's voice pass hands the host those heads as
+/// `GrantOut::signer_roster`, read from the real adapter's room read. Written
+/// with them, the grant concludes by the minter's arm at Bob's store, and
+/// Bob installs it and opens a body sealed under it. The same grant written
+/// with plain `key_grant` (no signer roster) reads `NotSealer` there and Bob
+/// installs nothing from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_key_a_grant_signed_by_an_added_room_key_concludes_only_citing_its_seating() {
+    let Seated { s, add_rk, .. } = Box::pin(seated(
+        [0xa1, 0xa2, 0xa6, 0xa3, 0xa7, 0xa4, 0xa8, 0xa5],
+        false,
+    ))
+    .await;
+    let nodes = [&s.na, &s.nbob, &s.np];
+    // The phone's node is owned in the room by RK, under RK's own `iss`.
+    // (Persist reads the binding's author as the member: a binding RK signs
+    // with `iss` Alice's voice reads as standing through the voice's FIRST
+    // key, and the voice pass then hands the host an empty signer roster.)
+    let (bind_p, bind_p_node) =
+        in_room_binding(&s.rk, &s.rk.pen.iss, &s.np, &s.group, now_ms()).await;
+    for to in nodes {
+        put_all(to, "the phone's in-room binding", &[&bind_p, &bind_p_node]).await;
+    }
+    let standing = s.np.store.node_member(&s.gid, &s.np.kid).await.unwrap();
+    assert!(
+        matches!(&standing, NodeStanding::Through { member: RoomMember::Member { identity, .. }, .. } if identity == &s.va),
+        "the phone stands in the room through Alice's voice: {standing:?}"
+    );
+    if let NodeStanding::Through {
+        member: RoomMember::Member { verifying_key, .. },
+        ..
+    } = &standing
+    {
+        let pk = CompositePublicKey::from_bytes(verifying_key).unwrap();
+        let k = ciris_verify_core::edition2::identity_ref(
+            &ciris_verify_core::edition2::thumbprint(&pk),
+        );
+        assert_eq!(
+            k, s.rk.pen.iss,
+            "the phone stands through RK: the voice pass's own room key"
+        );
+    } else {
+        unreachable!("asserted above");
+    }
+
+    // What the real room read gives as the heads seating RK: the tips of
+    // Alice's voice key roster, which after one add is that add's row.
+    let rk_roster = roster_of(&s.np, &s.gid, &s.va, &s.rk.pen.iss).await;
+    assert_eq!(
+        rk_roster,
+        vec![add_rk],
+        "the real adapter's roster for RK is the tip of Alice's voice roster"
+    );
+
+    // The phone mints under Alice's voice and runs its voice pass: it owes
+    // the epoch to Alice's first key and to Bob's key.
+    let phone = RoomsWire::open(
+        Arc::new(MemoryRoomStateStore::new()),
+        s.np.key.clone(),
+        s.cfg,
+    )
+    .await
+    .unwrap();
+    let now = now_ms();
+    phone
+        .store()
+        .mint(&s.room, &s.va, 1, now - 5_000)
+        .await
+        .unwrap();
+    let out = phone.voice_pass(s.np.store.as_ref(), now, true).await;
+    let mut to_bob = None;
+    for o in &out {
+        let RoomsOut::VoiceKeyGrants {
+            voice, key, grants, ..
+        } = o
+        else {
+            panic!("a voice grant: {out:?}")
+        };
+        for g in grants {
+            let signer: Vec<EngineRow> = g.signer_roster.iter().map(|r| EngineRow(r.0)).collect();
+            assert!(
+                !signer.is_empty(),
+                "an added key's grant carries heads: {g:?}"
+            );
+            assert_eq!(
+                signer, rk_roster,
+                "the grant carries the heads seating RK, as the room read gives them"
+            );
+            assert_eq!((g.name.minter.as_str(), g.name.epoch), (s.va.as_str(), 1));
+            if voice == &s.vb && key == &s.vb {
+                to_bob = Some(g.clone());
+            }
+        }
+    }
+    let g = to_bob.unwrap_or_else(|| panic!("the phone grants Bob's key: {out:?}"));
+    let roster: Vec<EngineRow> = g.roster.iter().map(|r| EngineRow(r.0)).collect();
+    let signer: Vec<EngineRow> = g.signer_roster.iter().map(|r| EngineRow(r.0)).collect();
+    let to = GrantTo {
+        voice: &g.voice,
+        key: &g.recipient,
+        roster: &roster,
+    };
+    let bob = RoomsWire::open(
+        Arc::new(MemoryRoomStateStore::new()),
+        s.nbob.key.clone(),
+        s.cfg,
+    )
+    .await
+    .unwrap();
+
+    // Plain `key_grant` (no signer roster): kept, and nothing.
+    let bare = grant_row(
+        &s,
+        &Signing {
+            by: &s.rk,
+            pen: s.rk.as_voice(&s.va),
+            signer_roster: &[],
+            entitling: None,
+        },
+        &to,
+        &s.va,
+        1,
+        &g.grant.wrapped_dek,
+        &s.head_a,
+    )
+    .await;
+    put_kept(&s.nbob, "the bare grant", &bare).await;
+    assert_eq!(
+        reading(&s.nbob, &bare).await,
+        GrantReading::NotSealer,
+        "an added key's grant citing nothing of its own voice"
+    );
+    let n = bob
+        .install_voice_grants(s.nbob.store.as_ref(), &s.room, &s.vb, &s.vb, &s.xbob, now)
+        .await
+        .unwrap();
+    assert_eq!(n, InstallCount::default(), "Bob installs nothing from it");
+
+    // `key_grant_signed` with the heads the voice pass gave: it concludes.
+    let signed = grant_row(
+        &s,
+        &Signing {
+            by: &s.rk,
+            pen: s.rk.as_voice(&s.va),
+            signer_roster: &signer,
+            entitling: None,
+        },
+        &to,
+        &s.va,
+        1,
+        &g.grant.wrapped_dek,
+        &s.head_a,
+    )
+    .await;
+    put_all(&s.nbob, "the signed grant", &[&signed]).await;
+    assert_eq!(
+        reading(&s.nbob, &signed).await,
+        GrantReading::Concludes {
+            voice: s.vb.clone(),
+            key: s.vb.clone(),
+            by: ConcludedBy::Sealer,
+        },
+        "an added key of the minter's voice, citing its seating"
+    );
+    let n = bob
+        .install_voice_grants(s.nbob.store.as_ref(), &s.room, &s.vb, &s.vb, &s.xbob, now)
+        .await
+        .unwrap();
+    assert_eq!((n.new, n.already, n.not_for_me), (1, 0, 0), "{n:?}");
+    let text = b"from Alice's phone".to_vec();
+    let aad = chat_aad(&s.room, &s.va, &s.va, 1, "chat");
+    let sealed = phone
+        .store()
+        .seal_current(&s.room, &s.va, &s.va, &s.rk.pen.kid, &text, &aad)
+        .unwrap();
+    let opened = bob
+        .open_body(
+            &s.room,
+            &s.va,
+            1,
+            &s.va,
+            &s.rk.pen.kid,
+            &sealed.sealed,
+            &aad,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(opened, OpenOutcome::Plain { ref bytes, .. } if *bytes == text),
+        "Bob opens the phone's body: {opened:?}"
+    );
+}
+
+/// Would catch a holder's forward that does not reach its own voice's other
+/// key, or one that outranks the minter's grant. In a private room the minter
+/// is the voice, so any key of Alice's voice signs on the minter's arm; the
+/// holder's arm is another voice's. Bob's room key RBOB holds Alice's epoch
+/// through the minter's grant (RA to RBOB) and forwards it to Bob's second
+/// key (`bob2`) with `forward_grant`, citing that grant. It concludes by the
+/// holder's arm, naming the minter's row as its root, and `bob2` installs it.
+/// The same forward without the cite concludes nothing. With the minter's
+/// own grant to `bob2` held as well, `concluded_grants_to` lists the
+/// minter's first, and the install takes the minter's key: the body sealed
+/// under the epoch opens, though the forward here wraps a DIFFERENT key.
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_key_a_holder_forwards_an_epoch_to_its_own_voices_key_and_the_minters_grant_wins() {
+    let Seated { s, bob2, .. } = Box::pin(seated(
+        [0xb1, 0xb2, 0xb6, 0xb3, 0xb7, 0xb4, 0xb8, 0xb5],
+        true,
+    ))
+    .await;
+    let (rb2, xb2) = bob2.expect("Bob's second key");
+    let nodes = [&s.na, &s.nbob, &s.np];
+    let gid = s.gid;
+    let rbob_roster = roster_of(&s.nbob, &gid, &s.vb, &s.vb).await;
+    let rb2_roster = roster_of(&s.nbob, &gid, &s.vb, &rb2.pen.iss).await;
+    assert!(!rbob_roster.is_empty() && !rb2_roster.is_empty());
+
+    // Alice's device mints epoch 1 under her voice and grants it to RBOB.
+    let alice = RoomsWire::open(
+        Arc::new(MemoryRoomStateStore::new()),
+        s.na.key.clone(),
+        s.cfg,
+    )
+    .await
+    .unwrap();
+    let now = now_ms();
+    let (_, h) = alice
+        .store()
+        .mint(&s.room, &s.va, 1, now - 5_000)
+        .await
+        .unwrap();
+    let ra_signs = Signing {
+        by: &s.ra,
+        pen: s.ra.pen.clone(),
+        signer_roster: &[],
+        entitling: None,
+    };
+    let wrap = alice
+        .store()
+        .grant_to_room_key(&h, &RecipientKey::of(&s.xbob).0)
+        .await
+        .unwrap();
+    let to_rbob = grant_row(
+        &s,
+        &ra_signs,
+        &GrantTo {
+            voice: &s.vb,
+            key: &s.vb,
+            roster: &rbob_roster,
+        },
+        &s.va,
+        1,
+        &wrap.wrapped_dek,
+        &s.head_a,
+    )
+    .await;
+    for to in nodes {
+        put_all(to, "the minter's grant to RBOB", &[&to_rbob]).await;
+    }
+    let entitling = row(&to_rbob);
+    assert_eq!(
+        reading(&s.nbob, &to_rbob).await,
+        GrantReading::Concludes {
+            voice: s.vb.clone(),
+            key: s.vb.clone(),
+            by: ConcludedBy::Sealer,
+        }
+    );
+    let text = b"Alice at epoch 1".to_vec();
+    let aad = chat_aad(&s.room, &s.va, &s.va, 1, "chat");
+    let sealed = alice
+        .store()
+        .seal_current(&s.room, &s.va, &s.va, &s.ra.pen.kid, &text, &aad)
+        .unwrap();
+
+    // Bob's device installs it; the key it now holds is the key it forwards.
+    let bob = RoomsWire::open(
+        Arc::new(MemoryRoomStateStore::new()),
+        s.nbob.key.clone(),
+        s.cfg,
+    )
+    .await
+    .unwrap();
+    let n = bob
+        .install_voice_grants(s.nbob.store.as_ref(), &s.room, &s.vb, &s.vb, &s.xbob, now)
+        .await
+        .unwrap();
+    assert_eq!(n.new, 1, "{n:?}");
+    let (_, held) = bob.store().current_key(&s.room, &s.va).expect("held");
+    let fwd_wrap = bob
+        .store()
+        .grant_to_room_key(&held, &RecipientKey::of(&xb2).0)
+        .await
+        .unwrap();
+    let to_rb2 = GrantTo {
+        voice: &s.vb,
+        key: &rb2.pen.iss,
+        roster: &rb2_roster,
+    };
+    let rbob_signs = |entitling| Signing {
+        by: &s.rbob,
+        pen: s.rbob.pen.clone(),
+        signer_roster: &[],
+        entitling,
+    };
+
+    // Without the cite: a member's row to its own voice's other key, nothing.
+    let uncited = grant_row(
+        &s,
+        &rbob_signs(None),
+        &to_rb2,
+        &s.va,
+        1,
+        &fwd_wrap.wrapped_dek,
+        &s.head_bob,
+    )
+    .await;
+    put_kept(&s.nbob, "the uncited forward", &uncited).await;
+    assert_eq!(
+        reading(&s.nbob, &uncited).await,
+        GrantReading::NotSealer,
+        "a forward naming no entitling grant concludes nothing"
+    );
+    assert!(
+        s.nbob
+            .store
+            .concluded_grants_to(&s.vb)
+            .await
+            .unwrap()
+            .iter()
+            .all(|g| g.key != rb2.pen.iss),
+        "nothing to Bob's second key concludes yet"
+    );
+
+    // With the cite: the holder's arm, rooted at the minter's row.
+    let fwd = grant_row(
+        &s,
+        &rbob_signs(Some(&entitling)),
+        &to_rb2,
+        &s.va,
+        1,
+        &fwd_wrap.wrapped_dek,
+        &s.head_bob,
+    )
+    .await;
+    put_all(&s.nbob, "the cited forward", &[&fwd]).await;
+    assert_eq!(
+        reading(&s.nbob, &fwd).await,
+        GrantReading::Concludes {
+            voice: s.vb.clone(),
+            key: rb2.pen.iss.clone(),
+            by: ConcludedBy::Holder { entitling },
+        },
+        "the holder's forward to its own voice's other key"
+    );
+    // On its own, the forward is what Bob's second device installs.
+    let second = RoomsWire::open(
+        Arc::new(MemoryRoomStateStore::new()),
+        s.nbob.key.clone(),
+        s.cfg,
+    )
+    .await
+    .unwrap();
+    let n = second
+        .install_voice_grants(
+            s.nbob.store.as_ref(),
+            &s.room,
+            &s.vb,
+            &rb2.pen.iss,
+            &xb2,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!((n.new, n.already, n.not_for_me), (1, 0, 0), "{n:?}");
+    let opened = second
+        .open_body(
+            &s.room,
+            &s.va,
+            1,
+            &s.va,
+            &s.ra.pen.kid,
+            &sealed.sealed,
+            &aad,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(opened, OpenOutcome::Plain { ref bytes, .. } if *bytes == text),
+        "the forwarded key opens Alice's body: {opened:?}"
+    );
+
+    // Epoch 2: the forward arrives FIRST and wraps a different key (a decoy
+    // minted elsewhere); the minter's own grant to bob2 arrives after. The
+    // minter's row is listed first and is what bob2 installs.
+    let (_, h2) = alice
+        .store()
+        .mint(&s.room, &s.va, 2, now - 4_000)
+        .await
+        .unwrap();
+    let wrap2 = alice
+        .store()
+        .grant_to_room_key(&h2, &RecipientKey::of(&s.xbob).0)
+        .await
+        .unwrap();
+    let to_rbob2 = grant_row(
+        &s,
+        &ra_signs,
+        &GrantTo {
+            voice: &s.vb,
+            key: &s.vb,
+            roster: &rbob_roster,
+        },
+        &s.va,
+        2,
+        &wrap2.wrapped_dek,
+        &s.head_a,
+    )
+    .await;
+    put_all(
+        &s.nbob,
+        "the minter's grant of epoch 2 to RBOB",
+        &[&to_rbob2],
+    )
+    .await;
+    let other = RoomsWire::open(
+        Arc::new(MemoryRoomStateStore::new()),
+        s.np.key.clone(),
+        s.cfg,
+    )
+    .await
+    .unwrap();
+    let (_, decoy) = other
+        .store()
+        .mint(&s.room, "a decoy", 2, now - 4_000)
+        .await
+        .unwrap();
+    let decoy_wrap = other
+        .store()
+        .grant_to_room_key(&decoy, &RecipientKey::of(&xb2).0)
+        .await
+        .unwrap();
+    let entitling2 = row(&to_rbob2);
+    let fwd2 = grant_row(
+        &s,
+        &rbob_signs(Some(&entitling2)),
+        &to_rb2,
+        &s.va,
+        2,
+        &decoy_wrap.wrapped_dek,
+        &s.head_bob,
+    )
+    .await;
+    put_all(&s.nbob, "the forward of epoch 2", &[&fwd2]).await;
+    let wrap_rb2 = alice
+        .store()
+        .grant_to_room_key(&h2, &RecipientKey::of(&xb2).0)
+        .await
+        .unwrap();
+    let sealer2 = grant_row(
+        &s,
+        &ra_signs,
+        &to_rb2,
+        &s.va,
+        2,
+        &wrap_rb2.wrapped_dek,
+        &s.head_a,
+    )
+    .await;
+    put_all(
+        &s.nbob,
+        "the minter's grant of epoch 2 to bob2",
+        &[&sealer2],
+    )
+    .await;
+    assert_eq!(
+        reading(&s.nbob, &fwd2).await,
+        GrantReading::Concludes {
+            voice: s.vb.clone(),
+            key: rb2.pen.iss.clone(),
+            by: ConcludedBy::Holder {
+                entitling: entitling2
+            },
+        }
+    );
+    let listed: Vec<EngineRow> = s
+        .nbob
+        .store
+        .concluded_grants_to(&s.vb)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|g| g.key == rb2.pen.iss && g.epoch == 2)
+        .map(|g| EngineRow(g.row.0))
+        .collect();
+    assert_eq!(
+        listed,
+        vec![row(&sealer2), row(&fwd2)],
+        "the minter's row is listed before the holder's"
+    );
+    let n = second
+        .install_voice_grants(
+            s.nbob.store.as_ref(),
+            &s.room,
+            &s.vb,
+            &rb2.pen.iss,
+            &xb2,
+            now,
+        )
+        .await
+        .unwrap();
+    // New: the minter's key (listed first), then the forward's other key,
+    // which edge holds beside it under the same name (`MAX_KEYS_PER_NAME`);
+    // already held: epoch 1's forward.
+    assert_eq!((n.new, n.already, n.not_for_me), (2, 1, 0), "{n:?}");
+    let text2 = b"Alice at epoch 2".to_vec();
+    let aad2 = chat_aad(&s.room, &s.va, &s.va, 2, "chat");
+    let sealed2 = alice
+        .store()
+        .seal_current(&s.room, &s.va, &s.va, &s.ra.pen.kid, &text2, &aad2)
+        .unwrap();
+    let opened = second
+        .open_body(
+            &s.room,
+            &s.va,
+            2,
+            &s.va,
+            &s.ra.pen.kid,
+            &sealed2.sealed,
+            &aad2,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(opened, OpenOutcome::Plain { ref bytes, .. } if *bytes == text2),
+        "bob2 holds the minter's key for epoch 2: {opened:?}"
+    );
+}
+
+/// Would catch a grant that names Alice as minter but is signed by a key
+/// that is not hers being installed: one signed by Bob's room key (its own
+/// voice), and one signed by a stranger's key claiming Alice's voice as its
+/// `iss`, each to RK with a junk wrap. Both are kept at the phone's store and
+/// neither concludes; the phone installs nothing. A later grant from the
+/// minter installs, and opens Alice's body.
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_key_a_grant_naming_the_minter_signed_by_another_key_installs_nothing() {
+    let Seated { s, .. } = Box::pin(seated(
+        [0xc1, 0xc2, 0xc6, 0xc3, 0xc7, 0xc4, 0xc8, 0xc5],
+        false,
+    ))
+    .await;
+    let nodes = [&s.na, &s.nbob, &s.np];
+    let rk_roster = roster_of(&s.np, &s.gid, &s.va, &s.rk.pen.iss).await;
+    let to_rk = GrantTo {
+        voice: &s.va,
+        key: &s.rk.pen.iss,
+        roster: &rk_roster,
+    };
+    let junk = vec![0x5au8; 1_200];
+    let phone = RoomsWire::open(
+        Arc::new(MemoryRoomStateStore::new()),
+        s.np.key.clone(),
+        s.cfg,
+    )
+    .await
+    .unwrap();
+    let now = now_ms();
+
+    // Bob's room key, as Bob's voice.
+    let by_bob = grant_row(
+        &s,
+        &Signing {
+            by: &s.rbob,
+            pen: s.rbob.pen.clone(),
+            signer_roster: &[],
+            entitling: None,
+        },
+        &to_rk,
+        &s.va,
+        1,
+        &junk,
+        &s.head_bob,
+    )
+    .await;
+    put_kept(&s.np, "Bob's grant of Alice's mint", &by_bob).await;
+    assert_eq!(
+        reading(&s.np, &by_bob).await,
+        GrantReading::NotSealer,
+        "Bob's key is no key of the minter"
+    );
+
+    // A stranger's key, its own record held, claiming Alice's voice.
+    let stranger = room_key(0xcf).await;
+    let rec = stranger
+        .sign(&key_record_draft(&stranger.key, &["user"], s.base, None, None).unwrap())
+        .await;
+    put_all(&s.np, "the stranger's key record", &[&rec]).await;
+    let forged = grant_row(
+        &s,
+        &Signing {
+            by: &stranger,
+            pen: stranger.as_voice(&s.va),
+            signer_roster: &[],
+            entitling: None,
+        },
+        &to_rk,
+        &s.va,
+        1,
+        &junk,
+        &s.head_a,
+    )
+    .await;
+    put_kept(&s.np, "the forged-issuer grant", &forged).await;
+    let r = reading(&s.np, &forged).await;
+    assert!(
+        !matches!(r, GrantReading::Concludes { .. }),
+        "a grant no statement of which is proven concludes nothing: {r:?}"
+    );
+    let why =
+        s.np.store
+            .engine
+            .voice_readings(&row(&forged).0)
+            .await
+            .unwrap();
+    assert!(
+        !why.is_empty()
+            && why
+                .iter()
+                .all(|(_, v)| !matches!(v, ciris_persist::ask::admit::VoiceReading::Proven)),
+        "the forged statement is stored and not proven: {why:?}"
+    );
+
+    assert!(
+        s.np.store
+            .concluded_grants_to(&s.va)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing to Alice's voice concludes"
+    );
+    let n = phone
+        .install_voice_grants(
+            s.np.store.as_ref(),
+            &s.room,
+            &s.va,
+            &s.rk.pen.iss,
+            &s.xk,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(n, InstallCount::default(), "the phone installs nothing");
+
+    // The minter's own grant installs.
+    let alice = RoomsWire::open(
+        Arc::new(MemoryRoomStateStore::new()),
+        s.na.key.clone(),
+        s.cfg,
+    )
+    .await
+    .unwrap();
+    let (_, h) = alice
+        .store()
+        .mint(&s.room, &s.va, 1, now - 5_000)
+        .await
+        .unwrap();
+    let wrap = alice
+        .store()
+        .grant_to_room_key(&h, &RecipientKey::of(&s.xk).0)
+        .await
+        .unwrap();
+    let real = grant_row(
+        &s,
+        &Signing {
+            by: &s.ra,
+            pen: s.ra.pen.clone(),
+            signer_roster: &[],
+            entitling: None,
+        },
+        &to_rk,
+        &s.va,
+        1,
+        &wrap.wrapped_dek,
+        &s.head_a,
+    )
+    .await;
+    for to in nodes {
+        put_all(to, "the minter's grant", &[&real]).await;
+    }
+    let n = phone
+        .install_voice_grants(
+            s.np.store.as_ref(),
+            &s.room,
+            &s.va,
+            &s.rk.pen.iss,
+            &s.xk,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!((n.new, n.already, n.not_for_me), (1, 0, 0), "{n:?}");
+    let text = b"Alice, really".to_vec();
+    let aad = chat_aad(&s.room, &s.va, &s.va, 1, "chat");
+    let sealed = alice
+        .store()
+        .seal_current(&s.room, &s.va, &s.va, &s.ra.pen.kid, &text, &aad)
+        .unwrap();
+    let opened = phone
+        .open_body(
+            &s.room,
+            &s.va,
+            1,
+            &s.va,
+            &s.ra.pen.kid,
+            &sealed.sealed,
+            &aad,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(opened, OpenOutcome::Plain { ref bytes, .. } if *bytes == text),
+        "{opened:?}"
+    );
 }
