@@ -20,6 +20,8 @@ pub mod group;
 pub mod ids;
 pub mod leaf;
 pub mod rows;
+#[cfg(test)]
+mod size_census;
 pub mod state;
 pub mod stream_key;
 #[cfg(test)]
