@@ -3,8 +3,38 @@
 # v47.4.2: persist v62.10.0
 
 47.4.2 is v47.4.1 with persist moved to **v62.10.0** by tag, which brings CIRISKernel **kernel-v0.6.25**.
-CIRISVerify v23.16.0 and leviculum v0.34.0+ciris.6 are unchanged. No wire break, no edge API change,
-no migration.
+CIRISVerify v23.16.0 and leviculum v0.34.0+ciris.6 are unchanged. No wire break, no migration.
+
+**For hosts.** The store port gains `row_facts`, `serve_seats` and `node_identities`, each with a
+default that keeps the old whole diff; `FeedItem` gains `facts` (a store that builds feed items adds
+`facts: None` or its reading). The persist adapter implements all three.
+
+## Fixed
+- A person's node is no longer sent the whole federation tier. Only two serve seats diff the commons
+  and the key plane between them (CC 5.2). This rule also holds between two nodes that are not seats.
+  Any other peer is offered a row placed for everyone only when it requires it:
+  - the row names one of the peer's identities or this node's own (any family);
+  - it is a key-plane row (key, identity or ownership) of a seat;
+  - it is a key-plane row of a party named by a row the peer is sent because it names the peer's
+    person (a consent or a contact row);
+  - it is a key-plane row proving the signer of a row the peer is sent.
+
+  Every peer still gets revocations and the accord, whoever they name. The accord here means the
+  `accord:*`, `trust:*`, `mesh_config:*` and `transport:*` families; the genesis bundle travels in
+  the accord window as before. A contact's other rows come by PERSON_ROWS. A fresh node with no
+  contacts now ends up holding its own rows, its owner's, the seats' key plane, the accord and the
+  proofs of what it receives, instead of every key record the seat holds.
+- A node that is not a seat does not verify or write a row placed for everyone unless it asked for
+  the row (PERSON_ROWS, owner rows, the dialled hello) or requires it under the same rule. This holds
+  even when the peer still sends the whole tier. It never refuses a revocation or the accord, and it
+  does not ask again on that link for a row it did not take.
+- **Old seats.** The bandwidth fix is on the serving side, so it needs the seat upgraded: a seat
+  still on 47.4.1 or earlier keeps sending the whole tier. The verify-and-write fix needs only the
+  device: an upgraded device that is not a seat does not verify or write the rows an old seat
+  floods, though each still crosses the link once.
+- `suspend(deadline)` returns within its deadline. Link closes run all at once, and the closes and
+  the transport stop are bounded by the deadline. A stop that runs late finishes on its own, and
+  `resume` waits for it before it reopens the transport.
 
 # v47.4.1: persist v62.9.0
 

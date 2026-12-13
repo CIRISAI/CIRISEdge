@@ -54,6 +54,11 @@ at `ae8f53ac`. Every token here is a name the code books; nothing is added for t
 | `mesh_advertise_ids_class0` | `src/mesh/replicate.rs` | Count (by amount): ids advertised to this peer that are class 0, in any phase. |
 | `mesh_advertise_ids_first_sync` | `src/mesh/replicate.rs` | Count (by amount): ids advertised to this peer before the first repeating pass: the first sync. |
 | `mesh_advertise_ids_live` | `src/mesh/replicate.rs` | Count (by amount): ids advertised to this peer after the first pass, outside any pass: new rows as they arrive, and what a new link repeats. |
+| `mesh_advertise_not_required` | `src/mesh/replicate.rs` | Count (by amount): feed rows placed for everyone (the commons and the key plane) that this peer does not require were not advertised to it: not asked about, not withheld, no `Have` (CC 5.2; a seat offers a person's node only what it requires, and seats diff the commons among themselves). |
+| `mesh_advertise_proof_full` | `src/mesh/replicate.rs` | Count: a signer was not added to a peer's required set because the session's proof set is full; the peer asks for that person's rows itself (PERSON_ROWS). |
+| `mesh_advertise_proof_ids` | `src/mesh/replicate.rs` | Count (by amount): signer-proof rows (a signer's key records, occurrences, owner bindings) put into this peer's `Have`s. |
+| `mesh_advertise_proof_signer` | `src/mesh/replicate.rs` | Count: a signer of a row advertised to this peer joined the identities it requires, and the store's key-plane rows about that signer were read to be offered (signer proofs). |
+| `mesh_have_not_required` | `src/mesh/required.rs` | Count (by amount): ids in a `Have` naming rows this node already did not take on the link; they were not wanted again. |
 | `mesh_node_repl_backlog` | `src/mesh/node.rs` | Count: a frame for replication was dropped because its task is behind. |
 | `mesh_node_repl_closed` | `src/mesh/node.rs` | Count: a replication frame arrived for a task that had already closed. |
 | `mesh_node_repl_ended` | `src/mesh/node.rs` | Count: a replication task ended. |
@@ -67,6 +72,16 @@ at `ae8f53ac`. Every token here is a name the code books; nothing is added for t
 | `mesh_node_repl_skipped` | `src/mesh/node.rs` | Count: a link was attributed and the dial policy ordered it closed, so no replication session was started on it. |
 | `mesh_node_repl_started` | `src/mesh/node.rs` | Count: a replication task started on an attributed link. |
 | `mesh_node_repl_unattributed` | `src/mesh/node.rs` | Count: a replication frame arrived on a link that is not attributed. |
+| `mesh_node_suspend_closes_cut` | `src/mesh/pressure.rs` | Count: `suspend` reached its deadline with link closes still running (they run all at once); they were cut and the transport stop closes those links. |
+| `mesh_node_suspend_stop_late` | `src/mesh/pressure.rs` | Count: the transport stop of a `suspend` ran past the deadline; `suspend` returned on time, not quiescent, and the stop finished on its own task, which the next `resume` waits for. |
+| `mesh_reach_grew` | `src/mesh/required.rs` | Count (by amount): identities joined a link's required set on a later reading (a fresh owner binding, a new device); the rows about each are offered. |
+| `mesh_reach_kept_applied` | `src/mesh/required.rs` | Count: a row not taken earlier was applied from its kept bytes (bounded) because a row received later named its identity: a proof that crossed before the row it proves does not cross twice. |
+| `mesh_reach_proof_unavailable` | `src/mesh/required.rs` | Count: reading the rows held about a signer (`person_rows`) failed; the feed walk still advertises what the peer requires. |
+| `mesh_reach_read` | `src/mesh/required.rs` | Count: a link's required set was read (at the start of the session, then at most every 30 s while the store changes). |
+| `mesh_reach_reoffered` | `src/mesh/required.rs` | Count (by amount): rows not taken earlier were wanted again because a row received later named one of their identities (its signer). |
+| `mesh_reach_seat_link` | `src/mesh/required.rs` | Count: a link between two serve seats of the bundle in force: the whole diff, both ways. |
+| `mesh_reach_signers_full` | `src/mesh/required.rs` | Count: a signer was not added to what this node takes from the link, the set being full. |
+| `mesh_reach_unavailable` | `src/mesh/required.rs` | Count: the store could not name its serve seats; the link keeps the whole diff both ways. |
 | `mesh_readvertise_cycle_passes` | `src/mesh/replicate.rs` | Count (by amount): how many passes the last full cycle over the old range took. Fires each time every class's slice has wrapped; a gauge in effect. |
 | `mesh_readvertise_ids` | `src/mesh/replicate.rs` | Count (by amount): the ids a repeating re-advertisement pass sent in `Have` frames, added as they go out. |
 | `mesh_readvertise_ids_slice` | `src/mesh/replicate.rs` | Count (by amount): ids a repeating pass sent from its slice of the old range (classes 1 and 2). |
@@ -76,6 +91,7 @@ at `ae8f53ac`. Every token here is a name the code books; nothing is added for t
 | `mesh_row_duplicate` | `src/mesh/replicate.rs` | Count: a `Row` with the same id and the same bytes as one being applied, or a late second copy of a row this session already took (the peer served two Wants for it). Not a fault and not unsolicited. |
 | `mesh_row_header_variant` | `src/mesh/replicate.rs` | Count: a `Row` with the same id and different bytes; both go to the store. |
 | `mesh_row_held` | `src/mesh/replicate.rs` | Count: the store kept a received row held. Not a refusal. |
+| `mesh_row_not_required` | `src/mesh/replicate.rs` | Count: a wanted row placed for everyone that this node (not a seat) neither requires nor asked for was not applied: no verify, no write. Its id is remembered and not wanted again on the link. |
 | `mesh_row_received` | `src/mesh/replicate.rs` | Count: a wanted row received from this peer. |
 | `mesh_row_received_bytes` | `src/mesh/replicate.rs` | Count (by amount): body bytes of the wanted rows received from this peer. |
 | `mesh_row_refused` | `src/mesh/replicate.rs` | Count: the store refused a received row for good. |

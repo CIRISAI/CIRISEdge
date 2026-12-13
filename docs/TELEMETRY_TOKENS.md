@@ -222,6 +222,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_advertise_ids_class0` | `src/mesh/replicate.rs` |
 | `mesh_advertise_ids_first_sync` | `src/mesh/replicate.rs` |
 | `mesh_advertise_ids_live` | `src/mesh/replicate.rs` |
+| `mesh_advertise_not_required` | `src/mesh/replicate.rs` |
+| `mesh_advertise_proof_full` | `src/mesh/replicate.rs` |
+| `mesh_advertise_proof_ids` | `src/mesh/replicate.rs` |
+| `mesh_advertise_proof_signer` | `src/mesh/replicate.rs` |
 | `mesh_advertise_reask_asked` | `src/mesh/replicate.rs` |
 | `mesh_advertise_reask_pass` | `src/mesh/replicate.rs` |
 | `mesh_advertise_reask_rewalk` | `src/mesh/replicate.rs` |
@@ -358,6 +362,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_have` | `src/mesh/frame.rs` |
 | `mesh_have_class_unknown` | `src/mesh/replicate.rs` |
 | `mesh_have_dropped` | `src/mesh/replicate.rs` |
+| `mesh_have_not_required` | `src/mesh/required.rs` |
 | `mesh_hello` | `src/mesh/frame.rs` |
 | `mesh_hidden_register_failed` | `src/mesh/wire/hidden.rs` |
 | `mesh_hidden_table_full` | `src/mesh/hidden/table.rs` |
@@ -498,8 +503,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_node_send_failed` | `src/mesh/node.rs` |
 | `mesh_node_shutdown` | `src/mesh/node.rs` |
 | `mesh_node_store` | `src/mesh/node.rs` |
+| `mesh_node_suspend_closes_cut` | `src/mesh/pressure.rs` |
 | `mesh_node_suspend_deadline` | `src/mesh/pressure.rs` |
 | `mesh_node_suspend_quiescent` | `src/mesh/pressure.rs` |
+| `mesh_node_suspend_stop_late` | `src/mesh/pressure.rs` |
 | `mesh_node_suspended` | `src/mesh/pressure.rs` |
 | `mesh_node_timeout` | `src/mesh/node.rs` |
 | `mesh_node_verdict_closed` | `src/mesh/node.rs` |
@@ -597,6 +604,14 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_plane_refused_frame_limit` | `src/store_port/plane.rs` |
 | `mesh_plane_refused_no_bulk_link` | `src/store_port/plane.rs` |
 | `mesh_plane_refused_too_large` | `src/store_port/plane.rs` |
+| `mesh_reach_grew` | `src/mesh/required.rs` |
+| `mesh_reach_kept_applied` | `src/mesh/required.rs` |
+| `mesh_reach_proof_unavailable` | `src/mesh/required.rs` |
+| `mesh_reach_read` | `src/mesh/required.rs` |
+| `mesh_reach_reoffered` | `src/mesh/required.rs` |
+| `mesh_reach_seat_link` | `src/mesh/required.rs` |
+| `mesh_reach_signers_full` | `src/mesh/required.rs` |
+| `mesh_reach_unavailable` | `src/mesh/required.rs` |
 | `mesh_readvertise_cycle_passes` | `src/mesh/replicate.rs` |
 | `mesh_readvertise_ids` | `src/mesh/replicate.rs` |
 | `mesh_readvertise_ids_slice` | `src/mesh/replicate.rs` |
@@ -637,6 +652,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_row_header_variant` | `src/mesh/replicate.rs` |
 | `mesh_row_held` | `src/mesh/replicate.rs` |
 | `mesh_row_late_accepted` | `src/mesh/replicate.rs` |
+| `mesh_row_not_required` | `src/mesh/replicate.rs` |
 | `mesh_row_purge_tombstoned_final` | `src/mesh/driver.rs` |
 | `mesh_row_purge_tombstoned_skipped` | `src/mesh/driver.rs` |
 | `mesh_row_received` | `src/mesh/replicate.rs` |
@@ -904,4 +920,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-895 tokens.
+911 tokens.
