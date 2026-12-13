@@ -137,6 +137,78 @@ struct StuckLayer {
     stuck: Arc<AtomicBool>,
 }
 
+/// A link layer whose closes and transport stop are slow (a phone busy
+/// applying rows), as the field saw at a 5 s deadline (CIRISEdge#1132).
+struct SlowLayer {
+    inner: Arc<MemLink>,
+    slow: Arc<AtomicBool>,
+    close_ms: u64,
+    stop_ms: u64,
+    /// Set once the inner transport stop has run.
+    stopped: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl LinkLayer for SlowLayer {
+    async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError> {
+        self.inner.dial(to).await
+    }
+    async fn dial_with_identity(
+        &self,
+        to: &Destination,
+        keys: &PeerKeys,
+    ) -> Result<LinkHandle, LinkError> {
+        self.inner.dial_with_identity(to, keys).await
+    }
+    async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {
+        self.inner.send(link, bytes).await
+    }
+    async fn close(&self, link: LinkHandle) {
+        if self.slow.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(self.close_ms)).await;
+        }
+        self.inner.close(link).await;
+    }
+    fn part_size(&self, link: LinkHandle) -> usize {
+        self.inner.part_size(link)
+    }
+    async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
+        self.inner.announce(app_data).await
+    }
+    fn own_destination(&self) -> [u8; 16] {
+        self.inner.own_destination()
+    }
+    fn take_events(&self) -> Option<mpsc::Receiver<LinkEvent>> {
+        self.inner.take_events()
+    }
+    fn destination_for(&self, keys: &PeerKeys) -> Option<Destination> {
+        self.inner.destination_for(keys)
+    }
+    fn hops_to(&self, destination: [u8; 16]) -> Option<u8> {
+        self.inner.hops_to(destination)
+    }
+    fn path_of(&self, link: LinkHandle, peer: [u8; 16]) -> PathKind {
+        self.inner.path_of(link, peer)
+    }
+    fn take_datagrams(&self) -> Option<mpsc::Receiver<Datagram>> {
+        self.inner.take_datagrams()
+    }
+    fn try_send_datagram(&self, link: LinkHandle, bytes: &[u8]) -> Result<u32, DatagramError> {
+        self.inner.try_send_datagram(link, bytes)
+    }
+    async fn suspend_transport(&self) {
+        if self.slow.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(self.stop_ms)).await;
+        }
+        self.inner.suspend_transport().await;
+        self.stopped.store(true, Ordering::Release);
+    }
+    async fn resume_transport(&self) {
+        self.stopped.store(false, Ordering::Release);
+        self.inner.resume_transport().await;
+    }
+}
+
 #[async_trait::async_trait]
 impl LinkLayer for StuckLayer {
     async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError> {
@@ -293,6 +365,106 @@ async fn suspend_with_a_send_that_cannot_finish_answers_false_at_the_deadline_an
     let before = starts(&p.ma);
     step_by(&p.clock, 120_000, 100).await;
     assert_eq!(starts(&p.ma), before, "nothing runs after the false answer");
+    for m in [p.ma, p.mb] {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
+/// Would catch a suspend that waits out each link close in turn and then the
+/// transport stop (CIRISEdge#1132: a 5 s deadline took 5,277 ms, and the
+/// host's wait gave up first): with a close that takes 3 s and a stop that
+/// takes 10 s, suspend at a 1 s deadline returns within the deadline and a
+/// fixed 50 ms slack, answers not quiescent, the transport still ends up
+/// stopped, and a resume afterwards brings the link back and carries a row.
+#[tokio::test(start_paused = true)]
+async fn suspend_with_a_slow_close_and_a_slow_stop_returns_on_time_and_resume_works() {
+    let slow = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let (flag, done) = (Arc::clone(&slow), Arc::clone(&stopped));
+    let p = pair_with(move |inner| {
+        Arc::new(SlowLayer {
+            inner,
+            slow: flag,
+            close_ms: 3_000,
+            stop_ms: 10_000,
+            stopped: done,
+        })
+    })
+    .await;
+    slow.store(true, Ordering::Release);
+
+    let t0 = tokio::time::Instant::now();
+    let report = p.ma.suspend_report(Duration::from_secs(1)).await;
+    let took = t0.elapsed();
+    assert!(!report.quiescent, "{report:?}");
+    assert!(
+        took < Duration::from_millis(1_050),
+        "returned within the deadline and a fixed slack: {took:?}"
+    );
+    assert_eq!(total(&p.ma, "mesh_node_suspend_closes_cut"), 1);
+    assert_eq!(total(&p.ma, "mesh_node_suspend_stop_late"), 1);
+    assert_eq!(total(&p.ma, "mesh_node_suspend_deadline"), 1);
+    assert!(
+        !stopped.load(Ordering::Acquire),
+        "the stop is still under way"
+    );
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert!(
+        stopped.load(Ordering::Acquire),
+        "the transport ended up stopped after suspend returned"
+    );
+
+    slow.store(false, Ordering::Release);
+    p.ma.resume().await;
+    put(&p.a, &p.ma, b"after-a-late-stop").await;
+    until(
+        &p.clock,
+        "the row reaches b after resume",
+        5_000,
+        || async { holds(&p.b, b"after-a-late-stop").await },
+    )
+    .await;
+    assert!(
+        !stopped.load(Ordering::Acquire),
+        "the transport is open again"
+    );
+    assert!(!p.ma.peers().is_empty(), "the link is back");
+    for m in [p.ma, p.mb] {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
+/// Would catch a resume that lands under a stop a suspend left running: the
+/// stop takes 10 s, resume is called at once, and it waits for the stop, so
+/// the transport is open after it, never stopped by the late stop.
+#[tokio::test(start_paused = true)]
+async fn a_resume_right_after_a_late_stop_reopens_the_transport_after_it() {
+    let slow = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let (flag, done) = (Arc::clone(&slow), Arc::clone(&stopped));
+    let p = pair_with(move |inner| {
+        Arc::new(SlowLayer {
+            inner,
+            slow: flag,
+            close_ms: 0,
+            stop_ms: 10_000,
+            stopped: done,
+        })
+    })
+    .await;
+    slow.store(true, Ordering::Release);
+    assert!(!p.ma.suspend(Duration::from_secs(1)).await);
+    p.ma.resume().await;
+    assert!(
+        !stopped.load(Ordering::Acquire),
+        "resume reopened the transport after the late stop ended"
+    );
+    slow.store(false, Ordering::Release);
+    put(&p.a, &p.ma, b"after-resume").await;
+    until(&p.clock, "the row reaches b", 5_000, || async {
+        holds(&p.b, b"after-resume").await
+    })
+    .await;
     for m in [p.ma, p.mb] {
         m.shutdown(Duration::from_secs(2)).await;
     }

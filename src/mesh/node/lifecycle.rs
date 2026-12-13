@@ -71,8 +71,8 @@ use crate::mesh::driver::Clock;
 use crate::mesh::path_events::PathEventKind;
 use crate::mesh::pressure::{
     ShedPlan, TOKEN_CALL_ENDED_SUSPENDED, TOKEN_PRESSURE_CRITICAL, TOKEN_PRESSURE_NORMAL,
-    TOKEN_PRESSURE_WARNING, TOKEN_RESUMED, TOKEN_SUSPENDED, TOKEN_SUSPEND_DEADLINE,
-    TOKEN_SUSPEND_QUIESCENT,
+    TOKEN_PRESSURE_WARNING, TOKEN_RESUMED, TOKEN_SUSPENDED, TOKEN_SUSPEND_CLOSES_CUT,
+    TOKEN_SUSPEND_DEADLINE, TOKEN_SUSPEND_QUIESCENT, TOKEN_SUSPEND_STOP_LATE,
 };
 use crate::transport::lifecycle::{settle, Lifecycle, SuspendReport};
 
@@ -103,6 +103,10 @@ pub(super) struct LifeState {
     /// The last tier change put on the path feed: the cursor into the ladder's
     /// log, so each change is fed once.
     pub tier_fed: Mutex<Option<TierChange>>,
+    /// The transport stop a suspend left running past its deadline: `resume`
+    /// waits for it before it reopens the transport, so a late stop never
+    /// lands on a resumed node.
+    pub stopping: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl LifeState {
@@ -121,6 +125,7 @@ impl LifeState {
             dial_parked: AtomicBool::new(false),
             applied: Mutex::new(ServiceTier::FullOps),
             tier_fed: Mutex::new(None),
+            stopping: Mutex::new(None),
         }
     }
 
@@ -262,12 +267,19 @@ impl MeshHandle {
             async move { v }
         })
         .await;
-        // 3. Cancel the rest, close every link, wait for their tasks.
+        // 3. Cancel the rest, close every link (all at once, to the
+        // deadline), wait for their tasks.
         gate.close_gate();
         let links: Vec<_> = sh.lock().links.keys().copied().collect();
-        for l in links {
-            sh.layer.close(l).await;
-        }
+        let layer = Arc::clone(&sh.layer);
+        let mut close_task = tokio::spawn(async move {
+            futures::future::join_all(links.into_iter().map(|l| {
+                let layer = Arc::clone(&layer);
+                async move { layer.close(l).await }
+            }))
+            .await;
+        });
+        let closed = tokio::time::timeout_at(end, &mut close_task).await.is_ok();
         let settled = settle(end, || {
             let v = idle();
             async move { v }
@@ -275,9 +287,25 @@ impl MeshHandle {
         .await;
         // 4. No socket stays open. A link that came up in between is closed
         // by the transport stopping (and by the up-handler, which refuses it).
-        sh.layer.suspend_transport().await;
+        // The closes still running at the deadline are cut, and the stop is
+        // bounded by the deadline too: past it, it finishes on its own task,
+        // which the next resume waits for.
+        if !closed {
+            close_task.abort();
+            sh.rec.count(TOKEN_SUSPEND_CLOSES_CUT, Scope::Node);
+        }
+        let layer = Arc::clone(&sh.layer);
+        let mut stop = tokio::spawn(async move { layer.suspend_transport().await });
+        let stopped = tokio::time::timeout_at(end, &mut stop).await.is_ok();
+        if !stopped {
+            sh.rec.count(TOKEN_SUSPEND_STOP_LATE, Scope::Node);
+            *sh.life
+                .stopping
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stop);
+        }
         let settled = settled || idle();
-        let quiescent = drained && settled;
+        let quiescent = drained && settled && closed && stopped;
         // 5. Nothing runs: time stops counting until the resume.
         sh.life.awake.freeze();
         sh.rec.count(
@@ -304,6 +332,17 @@ impl MeshHandle {
         if gate.is_suspended() {
             // The sleep is not time: no deadline stamped before it counts it.
             sh.life.awake.thaw();
+            // A stop the suspend left running ends first: the transport is
+            // reopened after it, never under it.
+            let late = sh
+                .life
+                .stopping
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(stop) = late {
+                let _ = stop.await;
+            }
             sh.layer.resume_transport().await;
             gate.open_gate();
             sh.life.dial_parked.store(false, Ordering::Release);
