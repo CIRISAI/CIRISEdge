@@ -1,0 +1,26 @@
+grace-sched: 201026-324b10 queued: edge:edge: call rules TLC, peak 0.7 GB (learned (563 runs, below the declared 1)), cap 2.5 GB, low, small (half the floor)
+grace-sched: 201026-324b10 running (cap 2.5 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp /home/emoore/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config /home/emoore/edge-wt-model982/docs/design/call_congestion/rules_453/out/PM-r
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 9 and seed -6508032152645044847 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 895600] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/emoore/edge-wt-model982/docs/design/call_congestion/rules_453/out/PersonMailbox.tla
+Parsing file /tmp/Integers.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/TLC.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module PersonMailbox
+Starting... (2026-12-11 20:10:27)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-11 20:10:27.
+Checking temporal properties for the current state space with 7228 total distinct states at (2026-12-11 20:10:30)
+Finished checking temporal properties in 03s at 2026-12-11 20:10:34
+Progress(9) at 2026-12-11 20:10:34: 24,851 states generated (24,851 s/min), 7,228 distinct states found (7,228 ds/min), 3,918 states left on queue.
+Progress(18) at 2026-12-11 20:11:00: 636,581 states generated, 132,757 distinct states found, 0 states left on queue.
+Checking temporal properties for the complete state space with 132757 total distinct states at (2026-12-11 20:11:00)
+grace-sched: 201026-324b10 done: rc 143, 301 s, need 1.11 GB (memory.peak 1.19, estimate 0.7)

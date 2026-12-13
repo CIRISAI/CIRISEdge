@@ -1,0 +1,289 @@
+grace-sched: 204857-45cc2b queued: edge:edge: call rules TLC, peak 1.4 GB (learned (595 runs, above the declared 1)), cap 2.9 GB, low
+grace-sched: 204857-45cc2b running (cap 2.9 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp /home/emoore/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config /home/emoore/edge-wt-model982/docs/design/call_congestion/rules_453/out/PM-r
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 72 and seed 1147166103227722073 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 973246] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/emoore/edge-wt-model982/docs/design/call_congestion/rules_453/out/PersonMailbox.tla
+Parsing file /tmp/Integers.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/TLC.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module PersonMailbox
+Starting... (2026-12-11 20:48:58)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-11 20:48:58.
+Error: Invariant ReachRace is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ seq = [A |-> 0, B |-> 0]
+/\ firstAt = -1
+/\ deliv = [A |-> 0, B |-> 0]
+/\ actSeen = [A |-> FALSE, B |-> FALSE]
+/\ t = 0
+/\ view = [ A |->
+      [ A |-> [at |-> -1, until |-> -1, w |-> -1],
+        B |-> [at |-> -1, until |-> -1, w |-> -1] ],
+  B |->
+      [ A |-> [at |-> -1, until |-> -1, w |-> -1],
+        B |-> [at |-> -1, until |-> -1, w |-> -1] ] ]
+/\ attachesA = 0
+/\ acted = [A |-> 0, B |-> 0]
+/\ bAt = -1
+/\ fAcked = {}
+/\ claims = [A |-> {}, B |-> {}]
+/\ actAt = [A |-> -1, B |-> -1]
+/\ resentAt = -1
+/\ kept = [A |-> FALSE, B |-> FALSE]
+/\ claim = [ A |-> [at |-> -1, until |-> -1, w |-> -1],
+  B |-> [at |-> -1, until |-> -1, w |-> -1] ]
+/\ fseen = -1
+/\ obs = [ ackNonHolder |-> FALSE,
+  expired |-> FALSE,
+  drained |-> FALSE,
+  forwarded |-> FALSE,
+  dupAnswered |-> FALSE,
+  bUpAtResend |-> FALSE,
+  lost |-> FALSE,
+  rerouted |-> FALSE,
+  inherited |-> FALSE,
+  inheritedLate |-> FALSE,
+  actNoClaim |-> FALSE,
+  actNotGlobal |-> FALSE,
+  race |-> FALSE,
+  takeover |-> FALSE ]
+/\ nextSeq = 0
+/\ dead = [A |-> FALSE, B |-> FALSE]
+/\ held = -1
+/\ tried = {}
+/\ sends = 0
+/\ nseen = [A |-> FALSE, B |-> FALSE]
+
+State 2: <RSend line 320, col 3 to line 335, col 59 of module PersonMailbox>
+/\ seq = [A |-> 0, B |-> 0]
+/\ firstAt = 0
+/\ deliv = [A |-> 0, B |-> 0]
+/\ actSeen = [A |-> FALSE, B |-> FALSE]
+/\ t = 0
+/\ view = [ A |->
+      [ A |-> [at |-> -1, until |-> -1, w |-> -1],
+        B |-> [at |-> -1, until |-> -1, w |-> -1] ],
+  B |->
+      [ A |-> [at |-> -1, until |-> -1, w |-> -1],
+        B |-> [at |-> -1, until |-> -1, w |-> -1] ] ]
+/\ attachesA = 0
+/\ acted = [A |-> 0, B |-> 0]
+/\ bAt = -1
+/\ fAcked = {}
+/\ claims = [A |-> {}, B |-> {}]
+/\ actAt = [A |-> -1, B |-> -1]
+/\ resentAt = -1
+/\ kept = [A |-> FALSE, B |-> FALSE]
+/\ claim = [ A |-> [at |-> -1, until |-> -1, w |-> -1],
+  B |-> [at |-> -1, until |-> -1, w |-> -1] ]
+/\ fseen = 0
+/\ obs = [ ackNonHolder |-> FALSE,
+  expired |-> FALSE,
+  drained |-> FALSE,
+  forwarded |-> FALSE,
+  dupAnswered |-> FALSE,
+  bUpAtResend |-> FALSE,
+  lost |-> FALSE,
+  rerouted |-> FALSE,
+  inherited |-> FALSE,
+  inheritedLate |-> FALSE,
+  actNoClaim |-> FALSE,
+  actNotGlobal |-> FALSE,
+  race |-> FALSE,
+  takeover |-> FALSE ]
+/\ nextSeq = 0
+/\ dead = [A |-> FALSE, B |-> FALSE]
+/\ held = 2
+/\ tried = {}
+/\ sends = 1
+/\ nseen = [A |-> FALSE, B |-> FALSE]
+
+State 3: <RAttach line 344, col 3 to line 355, col 59 of module PersonMailbox>
+/\ seq = [A |-> 1, B |-> 0]
+/\ firstAt = 0
+/\ deliv = [A |-> 1, B |-> 0]
+/\ actSeen = [A |-> FALSE, B |-> FALSE]
+/\ t = 0
+/\ view = [ A |->
+      [ A |-> [at |-> -1, until |-> -1, w |-> -1],
+        B |-> [at |-> -1, until |-> -1, w |-> -1] ],
+  B |->
+      [ A |-> [at |-> -1, until |-> -1, w |-> -1],
+        B |-> [at |-> -1, until |-> -1, w |-> -1] ] ]
+/\ attachesA = 1
+/\ acted = [A |-> 0, B |-> 0]
+/\ bAt = -1
+/\ fAcked = {"A"}
+/\ claims = [A |-> {"P"}, B |-> {}]
+/\ actAt = [A |-> -1, B |-> -1]
+/\ resentAt = -1
+/\ kept = [A |-> FALSE, B |-> FALSE]
+/\ claim = [ A |-> [at |-> -1, until |-> -1, w |-> -1],
+  B |-> [at |-> -1, until |-> -1, w |-> -1] ]
+/\ fseen = 0
+/\ obs = [ ackNonHolder |-> FALSE,
+  expired |-> FALSE,
+  drained |-> TRUE,
+  forwarded |-> FALSE,
+  dupAnswered |-> FALSE,
+  bUpAtResend |-> FALSE,
+  lost |-> FALSE,
+  rerouted |-> FALSE,
+  inherited |-> FALSE,
+  inheritedLate |-> FALSE,
+  actNoClaim |-> FALSE,
+  actNotGlobal |-> FALSE,
+  race |-> FALSE,
+  takeover |-> FALSE ]
+/\ nextSeq = 1
+/\ dead = [A |-> FALSE, B |-> FALSE]
+/\ held = 2
+/\ tried = {}
+/\ sends = 1
+/\ nseen = [A |-> TRUE, B |-> FALSE]
+
+State 4: <RAttach line 344, col 3 to line 355, col 59 of module PersonMailbox>
+/\ seq = [A |-> 1, B |-> 2]
+/\ firstAt = 0
+/\ deliv = [A |-> 1, B |-> 1]
+/\ actSeen = [A |-> FALSE, B |-> FALSE]
+/\ t = 0
+/\ view = [ A |->
+      [ A |-> [at |-> -1, until |-> -1, w |-> -1],
+        B |-> [at |-> -1, until |-> -1, w |-> -1] ],
+  B |->
+      [ A |-> [at |-> -1, until |-> -1, w |-> -1],
+        B |-> [at |-> -1, until |-> -1, w |-> -1] ] ]
+/\ attachesA = 1
+/\ acted = [A |-> 0, B |-> 0]
+/\ bAt = 0
+/\ fAcked = {"A", "B"}
+/\ claims = [A |-> {"P"}, B |-> {"P"}]
+/\ actAt = [A |-> -1, B |-> -1]
+/\ resentAt = -1
+/\ kept = [A |-> FALSE, B |-> FALSE]
+/\ claim = [ A |-> [at |-> -1, until |-> -1, w |-> -1],
+  B |-> [at |-> -1, until |-> -1, w |-> -1] ]
+/\ fseen = 0
+/\ obs = [ ackNonHolder |-> FALSE,
+  expired |-> FALSE,
+  drained |-> TRUE,
+  forwarded |-> FALSE,
+  dupAnswered |-> FALSE,
+  bUpAtResend |-> FALSE,
+  lost |-> FALSE,
+  rerouted |-> FALSE,
+  inherited |-> FALSE,
+  inheritedLate |-> FALSE,
+  actNoClaim |-> FALSE,
+  actNotGlobal |-> FALSE,
+  race |-> FALSE,
+  takeover |-> FALSE ]
+/\ nextSeq = 2
+/\ dead = [A |-> FALSE, B |-> FALSE]
+/\ held = 2
+/\ tried = {}
+/\ sends = 1
+/\ nseen = [A |-> TRUE, B |-> TRUE]
+
+State 5: <Claim line 369, col 3 to line 375, col 89 of module PersonMailbox>
+/\ seq = [A |-> 1, B |-> 2]
+/\ firstAt = 0
+/\ deliv = [A |-> 1, B |-> 1]
+/\ actSeen = [A |-> FALSE, B |-> FALSE]
+/\ t = 0
+/\ view = [ A |->
+      [ A |-> [at |-> 0, until |-> 2, w |-> 0],
+        B |-> [at |-> -1, until |-> -1, w |-> -1] ],
+  B |->
+      [ A |-> [at |-> -1, until |-> -1, w |-> -1],
+        B |-> [at |-> -1, until |-> -1, w |-> -1] ] ]
+/\ attachesA = 1
+/\ acted = [A |-> 0, B |-> 0]
+/\ bAt = 0
+/\ fAcked = {"A", "B"}
+/\ claims = [A |-> {"P"}, B |-> {"P"}]
+/\ actAt = [A |-> -1, B |-> -1]
+/\ resentAt = -1
+/\ kept = [A |-> FALSE, B |-> FALSE]
+/\ claim = [ A |-> [at |-> 0, until |-> 2, w |-> 0],
+  B |-> [at |-> -1, until |-> -1, w |-> -1] ]
+/\ fseen = 0
+/\ obs = [ ackNonHolder |-> FALSE,
+  expired |-> FALSE,
+  drained |-> TRUE,
+  forwarded |-> FALSE,
+  dupAnswered |-> FALSE,
+  bUpAtResend |-> FALSE,
+  lost |-> FALSE,
+  rerouted |-> FALSE,
+  inherited |-> FALSE,
+  inheritedLate |-> FALSE,
+  actNoClaim |-> FALSE,
+  actNotGlobal |-> FALSE,
+  race |-> FALSE,
+  takeover |-> FALSE ]
+/\ nextSeq = 2
+/\ dead = [A |-> FALSE, B |-> FALSE]
+/\ held = 2
+/\ tried = {}
+/\ sends = 1
+/\ nseen = [A |-> TRUE, B |-> TRUE]
+
+State 6: <Claim line 369, col 3 to line 375, col 89 of module PersonMailbox>
+/\ seq = [A |-> 1, B |-> 2]
+/\ firstAt = 0
+/\ deliv = [A |-> 1, B |-> 1]
+/\ actSeen = [A |-> FALSE, B |-> FALSE]
+/\ t = 0
+/\ view = [ A |->
+      [ A |-> [at |-> 0, until |-> 2, w |-> 0],
+        B |-> [at |-> -1, until |-> -1, w |-> -1] ],
+  B |->
+      [ A |-> [at |-> -1, until |-> -1, w |-> -1],
+        B |-> [at |-> 0, until |-> 2, w |-> 0] ] ]
+/\ attachesA = 1
+/\ acted = [A |-> 0, B |-> 0]
+/\ bAt = 0
+/\ fAcked = {"A", "B"}
+/\ claims = [A |-> {"P"}, B |-> {"P"}]
+/\ actAt = [A |-> -1, B |-> -1]
+/\ resentAt = -1
+/\ kept = [A |-> FALSE, B |-> FALSE]
+/\ claim = [A |-> [at |-> 0, until |-> 2, w |-> 0], B |-> [at |-> 0, until |-> 2, w |-> 0]]
+/\ fseen = 0
+/\ obs = [ ackNonHolder |-> FALSE,
+  expired |-> FALSE,
+  drained |-> TRUE,
+  forwarded |-> FALSE,
+  dupAnswered |-> FALSE,
+  bUpAtResend |-> FALSE,
+  lost |-> FALSE,
+  rerouted |-> FALSE,
+  inherited |-> FALSE,
+  inheritedLate |-> FALSE,
+  actNoClaim |-> FALSE,
+  actNotGlobal |-> FALSE,
+  race |-> TRUE,
+  takeover |-> FALSE ]
+/\ nextSeq = 2
+/\ dead = [A |-> FALSE, B |-> FALSE]
+/\ held = 2
+/\ tried = {}
+/\ sends = 1
+/\ nseen = [A |-> TRUE, B |-> TRUE]
+
+2326 states generated, 964 distinct states found, 690 states left on queue.
+The depth of the complete state graph search is 6.
+The average outdegree of the complete state graph is 4 (minimum is 0, the maximum 10 and the 95th percentile is 7).
+Finished in 00s at (2026-12-11 20:48:58)
+grace-sched: 204857-45cc2b done: rc 12, 1 s, need 0.17 GB (memory.peak 0.17, estimate 1.4)

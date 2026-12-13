@@ -93,27 +93,32 @@
                              at most once across all of P's nodes          *)
 EXTENDS Integers, FiniteSets, TLC
 
-CONSTANTS Variant, MaxHold, SeenLife, MaxSends, MaxAttachA, H, LoseSealed, Keep
+CONSTANTS Variant, MaxHold, SeenLife, MaxSends, MaxAttachA, H, LoseSealed, Keep,
+          KeyHolders, Lease, Settle, ReplBound, MayKill
 
 Roster == Variant = "claim_roster"
+RFC == Variant = "roster_fanout_claim"   \* fan out to the roster; session:claim:v1 decides who acts
 Nodes == IF Variant = "adv_lists" THEN {"A", "B", "M"} ELSE {"A", "B"}
 Secret == [x \in Nodes |-> CASE x = "A" -> "kA" [] x = "B" -> "kB" [] OTHER -> "kM"]
 Hint == "kB"                              \* the key inv is sealed to
-R == IF Roster THEN "P" ELSE "kB"         \* inv's recipient id (roster or key)
+R == IF Roster \/ RFC THEN "P" ELSE "kB"         \* inv's recipient id (roster or key)
 None == -1
-Holder(x) == Secret[x] = Hint
+NoClaim == [at |-> None, until |-> None, w |-> None]
+Holder(x) == x \in KeyHolders               \* holds the hinted key's secret ({"B"} but in the two-holder rows)
 
 Answers(x) ==
   CASE Variant \in {"claim_person", "fanout"} -> {"kA", "kB"}
     [] Variant = "two_answer" -> (IF x = "A" THEN {"kA", "kB"} ELSE {Secret[x]})
     [] Variant = "adv_lists"  -> (IF x = "M" THEN {"kM", "kB"} ELSE {Secret[x]})
-    [] Variant = "claim_roster" -> {"P"}
+    [] Variant \in {"claim_roster", "roster_fanout_claim"} -> {"P"}
     [] OTHER -> {Secret[x]}                                   \* claim_own
 
 VARIABLES t, seq, nextSeq, claims, held, tried, fseen, nseen, kept, deliv, sends,
-          firstAt, resentAt, bAt, attachesA, obs
+          firstAt, resentAt, bAt, attachesA, obs,
+          claim, view, acted, actSeen, actAt, dead, fAcked
+cvars == <<claim, view, acted, actSeen, actAt, dead, fAcked>>   \* roster_fanout_claim only
 vars == <<t, seq, nextSeq, claims, held, tried, fseen, nseen, kept, deliv, sends,
-          firstAt, resentAt, bAt, attachesA, obs>>
+          firstAt, resentAt, bAt, attachesA, obs, cvars>>
 
 Init == /\ t = 0 /\ seq = [x \in Nodes |-> 0] /\ nextSeq = 0
         /\ claims = [x \in Nodes |-> {}]
@@ -128,7 +133,15 @@ Init == /\ t = 0 /\ seq = [x \in Nodes |-> 0] /\ nextSeq = 0
         /\ obs = [ackNonHolder |-> FALSE, expired |-> FALSE, drained |-> FALSE,
                   forwarded |-> FALSE, dupAnswered |-> FALSE, bUpAtResend |-> FALSE,
                   lost |-> FALSE, rerouted |-> FALSE, inherited |-> FALSE,
-                  inheritedLate |-> FALSE]
+                  inheritedLate |-> FALSE, actNoClaim |-> FALSE, actNotGlobal |-> FALSE,
+                  race |-> FALSE, takeover |-> FALSE]
+        /\ claim = [x \in Nodes |-> NoClaim]   \* x's own claim row (newest lease)
+        /\ view = [y \in Nodes |-> [x \in Nodes |-> NoClaim]]   \* y's replica of x's row
+        /\ acted = [x \in Nodes |-> 0]          \* x opened and answered inv
+        /\ actSeen = [x \in Nodes |-> FALSE]    \* x knows inv was answered (own act, or replicated)
+        /\ actAt = [x \in Nodes |-> None]
+        /\ dead = [x \in Nodes |-> FALSE]
+        /\ fAcked = {}                           \* F: nodes that acked receipt of the held copy
 
 Up(sq, x) == sq[x] > 0
 Claimants(sq, cl, tr) == {x \in Nodes : Up(sq, x) /\ R \in cl[x] /\ x \notin tr}
@@ -176,7 +189,7 @@ DrainTo(sq, cl, T, lost1, lost2, ackLost, exp, rs) ==
 \* The first send any time; the second is the sender's retry of the same id,
 \* any time later (before or past MaxHold).
 Send ==
-  /\ t < H /\ sends < MaxSends
+  /\ ~RFC /\ t < H /\ sends < MaxSends
   /\ sends' = sends + 1
   /\ firstAt' = IF sends = 0 THEN t ELSE firstAt
   /\ resentAt' = IF sends = 1 /\ t >= firstAt + MaxHold THEN t ELSE resentAt
@@ -211,7 +224,7 @@ Drain(sq, cl, x, lost1, lost2, ackLost) ==
   ELSE UNCHANGED <<nseen, kept, deliv, held, tried, obs>>
 
 Attach(x) ==
-  /\ t < H /\ ~Up(seq, x)
+  /\ ~RFC /\ t < H /\ ~Up(seq, x)
   /\ CASE x = "A" -> attachesA < MaxAttachA
        [] x = "B" -> bAt = None
        [] OTHER   -> TRUE                       \* M, once up, stays
@@ -234,9 +247,10 @@ Detach ==
 
 \* F drains its held inv again to x (x repeats its list; under Keep, F's timer)
 ReDrainWith(x, lost1, lost2, ackLost) ==
-  /\ Up(seq, x) /\ held /= None /\ x \in Targets(seq, claims, tried)
+  /\ ~RFC /\ Up(seq, x) /\ held /= None /\ x \in Targets(seq, claims, tried)
   /\ DrainTo(seq, claims, {x}, lost1, lost2, ackLost, held, FALSE)
   /\ UNCHANGED <<t, seq, nextSeq, claims, fseen, sends, firstAt, resentAt, bAt, attachesA>>
+  /\ UNCHANGED cvars
 ReDrain(x) == \E lost1 \in Lossy, lost2 \in Lossy, ackLost \in BOOLEAN :
                 ReDrainWith(x, lost1, lost2, ackLost)
 \* the fair action: THIS envelope, inv, drained with no frame or ack lost
@@ -255,7 +269,7 @@ SeatPass ==
                  resentAt, bAt, attachesA>>
 
 Tick ==
-  /\ t < H /\ t' = t + 1
+  /\ ~RFC /\ t < H /\ t' = t + 1
   /\ ~(Keep /\ held /= None /\ Targets(seq, claims, tried) /= {})   \* Keep: the re-drain comes first
   /\ held' = IF held /= None /\ held <= t + 1 THEN None ELSE held
   /\ tried' = IF held /= None /\ held <= t + 1 THEN {} ELSE tried
@@ -264,11 +278,174 @@ Tick ==
   /\ UNCHANGED <<seq, nextSeq, claims, nseen, kept, deliv, sends, firstAt, resentAt, bAt,
                  attachesA>>
 
-Next == Send \/ Tick \/ Detach \/ SeatPass \/ \E x \in Nodes : Attach(x) \/ ReDrain(x)
+OldNext == (Send \/ Tick \/ Detach \/ SeatPass \/ \E x \in Nodes : Attach(x) \/ ReDrain(x))
+           /\ UNCHANGED cvars
+
+\* =============================================== roster_fanout_claim
+\* Transport fans inv out to EVERY roster node that is up and never decides
+\* who acts. F keeps the roster's held copy until its hold expires: a
+\* Delivered (receipt) from one node does not drop it; F re-drains to an up
+\* node that has not acked receipt, before time moves on (keep + timer).
+\* Which node ACTS (opens and answers) is persist's session:claim:v1
+\* (federation/session_claim.rs): a claim is a self-report row
+\* [at = claimed_at, until = valid_until], replicated to the other nodes in
+\* any order, within ReplBound ticks; handler_for over a node's OWN view
+\* takes the live rows (now < until) and resolves earliest claimed_at, ties
+\* on the lowest key id (A < B). None: nobody acts. A node holding the
+\* hinted key with inv in hand claims when its view names nobody (Server's
+\* claim on demand), acts only when its view names it and its claim is at
+\* least Settle old, and never again once it knows inv was answered (its
+\* own act, or the answer replicated: per-id idempotence). A non-holder
+\* never claims. MayKill: A may die (stops renewing and acting); its lease
+\* then lapses and a live holder claims. Renewal keeps claimed_at and
+\* extends valid_until (v52 successor lease).
+Exists(x) == CASE x = "A" -> attachesA > 0 [] x = "B" -> bAt /= None [] OTHER -> seq[x] > 0
+KeyLess(x, y) == x = "A" /\ y = "B"
+IsLive(c) == c /= NoClaim /\ t < c.until
+Resolve(rows) ==   \* rows: [Nodes -> claim]; the handler, or "none"
+  LET L == {x \in Nodes : IsLive(rows[x])} IN
+  IF L = {} THEN "none"
+  ELSE CHOOSE x \in L : \A z \in L \ {x} :
+         rows[x].at < rows[z].at \/ (rows[x].at = rows[z].at /\ KeyLess(x, z))
+HandlerAt(y) == Resolve(view[y])
+GlobalHandler == Resolve(claim)
+Alive(x) == ~dead[x]
+LossSets(T) == IF LoseSealed THEN SUBSET T ELSE {{}}
+
+RRecv(S) ==
+  /\ nseen' = [x \in Nodes |-> nseen[x] \/ x \in S]
+  /\ deliv' = [x \in Nodes |-> deliv[x] + IF x \in S /\ ~nseen[x] THEN 1 ELSE 0]
+
+RSend ==
+  /\ RFC /\ t < H /\ sends < MaxSends
+  /\ sends' = sends + 1
+  /\ firstAt' = IF sends = 0 THEN t ELSE firstAt
+  /\ resentAt' = IF sends = 1 /\ t >= firstAt + MaxHold THEN t ELSE resentAt
+  /\ IF fseen /= None
+     THEN /\ obs' = [obs EXCEPT !.dupAnswered = TRUE, !.bUpAtResend = @ \/ Resend]
+          /\ UNCHANGED <<held, fseen, nseen, deliv, fAcked>>
+     ELSE LET T == {x \in Nodes : Up(seq, x) /\ Alive(x)} IN
+          /\ fseen' = t /\ held' = t + MaxHold       \* the roster's copy, kept to expiry
+          /\ \E Lost \in LossSets(T), AckL \in SUBSET T :
+               /\ RRecv(T \ Lost)
+               /\ fAcked' = (T \ Lost) \ AckL
+               /\ obs' = [obs EXCEPT !.drained = @ \/ T \ Lost /= {}, !.lost = @ \/ Lost /= {},
+                                     !.bUpAtResend = @ \/ Resend]
+  /\ UNCHANGED <<t, seq, nextSeq, claims, tried, kept, bAt, attachesA,
+                 claim, view, acted, actSeen, actAt, dead>>
+
+RDrainTo(x, lost, ackLost) ==
+  LET S == IF lost THEN {} ELSE {x} IN
+  /\ RRecv(S)
+  /\ fAcked' = fAcked \cup (IF ackLost THEN {} ELSE S)
+  /\ obs' = [obs EXCEPT !.drained = @ \/ S /= {}, !.lost = @ \/ lost]
+
+RAttach(x) ==
+  /\ RFC /\ t < H /\ ~Up(seq, x) /\ Alive(x)
+  /\ CASE x = "A" -> attachesA < MaxAttachA [] OTHER -> bAt = None
+  /\ seq' = [seq EXCEPT ![x] = nextSeq + 1]
+  /\ claims' = [claims EXCEPT ![x] = Answers(x)]
+  /\ IF held /= None /\ x \notin fAcked
+     THEN \E lost \in Lossy, ackLost \in BOOLEAN : RDrainTo(x, lost, ackLost)
+     ELSE UNCHANGED <<nseen, deliv, fAcked, obs>>
+  /\ nextSeq' = nextSeq + 1
+  /\ attachesA' = IF x = "A" THEN attachesA + 1 ELSE attachesA
+  /\ bAt' = IF x = "B" THEN t ELSE bAt
+  /\ UNCHANGED <<t, held, tried, fseen, kept, sends, firstAt, resentAt,
+                 claim, view, acted, actSeen, actAt, dead>>
+
+RReDrainWith(x, lost, ackLost) ==
+  /\ RFC /\ held /= None /\ Up(seq, x) /\ Alive(x) /\ x \notin fAcked
+  /\ RDrainTo(x, lost, ackLost)
+  /\ UNCHANGED <<t, seq, nextSeq, claims, held, tried, fseen, kept, sends, firstAt,
+                 resentAt, bAt, attachesA, claim, view, acted, actSeen, actAt, dead>>
+RReDrain(x) == \E lost \in Lossy, ackLost \in BOOLEAN : RReDrainWith(x, lost, ackLost)
+\* the fair action: inv's own held copy, drained with no frame or ack lost
+RReDrainOK(x) == RReDrainWith(x, FALSE, FALSE)
+
+Work(x) == RFC /\ Alive(x) /\ Holder(x) /\ nseen[x] /\ ~actSeen[x]
+
+Claim(x) ==
+  /\ Work(x) /\ HandlerAt(x) = "none"
+  /\ LET c == [at |-> t, until |-> t + Lease, w |-> t] IN
+     /\ claim' = [claim EXCEPT ![x] = c]
+     /\ view' = [view EXCEPT ![x][x] = c]
+  /\ obs' = [obs EXCEPT !.race = @ \/ \E z \in Nodes : z /= x /\ IsLive(claim[z])]
+  /\ UNCHANGED <<t, seq, nextSeq, claims, held, tried, fseen, nseen, kept, deliv, sends,
+                 firstAt, resentAt, bAt, attachesA, acted, actSeen, actAt, dead, fAcked>>
+
+\* a successor lease: claimed_at kept, valid_until extended (only in MayKill rows)
+Renew(x) ==
+  /\ RFC /\ MayKill /\ Alive(x) /\ IsLive(claim[x]) /\ claim[x].until < t + Lease
+  /\ LET c == [claim[x] EXCEPT !.until = t + Lease, !.w = t] IN
+     /\ claim' = [claim EXCEPT ![x] = c]
+     /\ view' = [view EXCEPT ![x][x] = c]
+  /\ UNCHANGED <<t, seq, nextSeq, claims, held, tried, fseen, nseen, kept, deliv, sends,
+                 firstAt, resentAt, bAt, attachesA, obs, acted, actSeen, actAt, dead, fAcked>>
+
+Act(x) ==
+  /\ Work(x) /\ HandlerAt(x) = x /\ claim[x].at + Settle <= t
+  /\ acted' = [acted EXCEPT ![x] = @ + 1]
+  /\ actSeen' = [actSeen EXCEPT ![x] = TRUE]
+  /\ actAt' = [actAt EXCEPT ![x] = t]
+  /\ obs' = [obs EXCEPT !.actNoClaim = @ \/ ~IsLive(claim[x]),
+                        !.actNotGlobal = @ \/ GlobalHandler /= x,
+                        !.takeover = @ \/ (dead["A"] /\ claim["A"] /= NoClaim /\ x /= "A")]
+  /\ UNCHANGED <<t, seq, nextSeq, claims, held, tried, fseen, nseen, kept, deliv, sends,
+                 firstAt, resentAt, bAt, attachesA, claim, view, dead, fAcked>>
+
+\* replication of x's newest claim row to y (any order, any time within ReplBound)
+ReplClaim(x, y) ==
+  /\ RFC /\ x /= y /\ Exists(y) /\ claim[x] /= NoClaim /\ view[y][x] /= claim[x]
+  /\ view' = [view EXCEPT ![y][x] = claim[x]]
+  /\ UNCHANGED <<t, seq, nextSeq, claims, held, tried, fseen, nseen, kept, deliv, sends,
+                 firstAt, resentAt, bAt, attachesA, obs, claim, acted, actSeen, actAt, dead, fAcked>>
+\* replication of x's answer to y (y then knows inv was answered)
+ReplAct(x, y) ==
+  /\ RFC /\ x /= y /\ Exists(y) /\ acted[x] > 0 /\ ~actSeen[y]
+  /\ actSeen' = [actSeen EXCEPT ![y] = TRUE]
+  /\ UNCHANGED <<t, seq, nextSeq, claims, held, tried, fseen, nseen, kept, deliv, sends,
+                 firstAt, resentAt, bAt, attachesA, obs, claim, view, acted, actAt, dead, fAcked>>
+
+Kill ==
+  /\ RFC /\ MayKill /\ Alive("A")
+  /\ dead' = [dead EXCEPT !["A"] = TRUE]
+  /\ UNCHANGED <<t, seq, nextSeq, claims, held, tried, fseen, nseen, kept, deliv, sends,
+                 firstAt, resentAt, bAt, attachesA, obs, claim, view, acted, actSeen, actAt, fAcked>>
+
+\* time moves only once (a) every up, live node without a receipt has been
+\* re-drained (keep + timer) and (b) every row older than ReplBound has
+\* reached every live node
+Overdue(x, y) ==
+  /\ x /= y /\ Exists(x) /\ Exists(y) /\ Alive(y)
+  /\ \/ claim[x] /= NoClaim /\ view[y][x] /= claim[x] /\ claim[x].w + ReplBound <= t + 1
+     \/ acted[x] > 0 /\ ~actSeen[y] /\ actAt[x] + ReplBound <= t + 1
+RTick ==
+  /\ RFC /\ t < H /\ t' = t + 1
+  /\ ~(held /= None /\ \E x \in Nodes : Up(seq, x) /\ Alive(x) /\ x \notin fAcked)
+  /\ ~\E x, y \in Nodes : Overdue(x, y)
+  /\ held' = IF held /= None /\ held <= t + 1 THEN None ELSE held
+  /\ fAcked' = IF held /= None /\ held <= t + 1 THEN {} ELSE fAcked
+  /\ fseen' = IF fseen /= None /\ fseen + SeenLife <= t + 1 THEN None ELSE fseen
+  /\ obs' = [obs EXCEPT !.expired = @ \/ (held /= None /\ held <= t + 1)]
+  /\ UNCHANGED <<seq, nextSeq, claims, tried, nseen, kept, deliv, sends, firstAt, resentAt,
+                 bAt, attachesA, claim, view, acted, actSeen, actAt, dead>>
+
+RNext == RSend \/ RTick \/ Kill
+         \/ (\E x \in Nodes : RAttach(x) \/ RReDrain(x) \/ Claim(x) \/ Renew(x) \/ Act(x))
+         \/ (\E x, y \in Nodes : ReplClaim(x, y) \/ ReplAct(x, y))
+
+Next == OldNext \/ RNext
 \* Per-envelope fairness: only inv's own successful re-drain is fair (time,
 \* sends, attaches, lossy re-drains and the seat channel are not). Safety
-\* rows ignore it.
-Spec == Init /\ [][Next]_vars /\ \A x \in Nodes : SF_vars(ReDrainOK(x))
+\* rows ignore it. roster_fanout_claim adds, all about inv alone: claiming
+\* and acting on inv (SF), replication of its claim and answer rows (WF),
+\* and time (WF: a lease can lapse).
+Spec == /\ Init /\ [][Next]_vars
+        /\ \A x \in Nodes : SF_vars(ReDrainOK(x)) /\ SF_vars(RReDrainOK(x))
+                            /\ SF_vars(Claim(x)) /\ SF_vars(Act(x))
+        /\ \A x, y \in Nodes : WF_vars(ReplClaim(x, y)) /\ WF_vars(ReplAct(x, y))
+        /\ WF_vars(RTick)
 
 TypeOK == /\ t \in 0..H /\ held \in {None} \cup (0..H + MaxHold)
           /\ deliv \in [Nodes -> 0..2] /\ tried \subseteq Nodes
@@ -305,4 +482,18 @@ ReachRerouted   == ~obs.rerouted
 ReachInherited  == ~obs.inherited
 \* B joined after F's hold ran out and still got inv, over the seat channel
 ReachInheritedLate == ~obs.inheritedLate
+
+\* ---- roster_fanout_claim
+Acts == acted["A"] + acted["B"]
+\* an act happened only where the actor's own claim was live (and its view named it)
+ActedOnlyByClaimHolder == ~obs.actNoClaim
+\* diagnostic: the actor was also the handler over EVERY written claim row
+ActedByGlobalHandler == ~obs.actNotGlobal
+ClaimHolderHoldsKey == \A x \in Nodes : claim[x] /= NoClaim => Holder(x)
+ActedOnlyByKeyHolder == \A x \in Nodes : acted[x] > 0 => Holder(x)
+AtMostOneActPerRosterSession == Acts <= 1
+EventuallyActed == BBeforeExpiry ~> \E x \in Nodes : acted[x] > 0 /\ Holder(x)
+ReachActed      == Acts = 0
+ReachRace       == ~obs.race
+ReachTakeover   == ~obs.takeover
 =============================================================================

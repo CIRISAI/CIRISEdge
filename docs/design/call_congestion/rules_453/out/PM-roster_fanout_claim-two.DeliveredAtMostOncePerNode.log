@@ -1,0 +1,32 @@
+grace-sched: 202625-a3455f queued: edge:edge: call rules TLC, peak 1.4 GB (learned (569 runs, above the declared 1)), cap 2.9 GB, low
+grace-sched: 202625-a3455f running (cap 2.9 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp /home/emoore/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config /home/emoore/edge-wt-model982/docs/design/call_congestion/rules_453/out/PM-r
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 12 and seed 503401116901583365 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 934986] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/emoore/edge-wt-model982/docs/design/call_congestion/rules_453/out/PersonMailbox.tla
+Parsing file /tmp/Integers.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/TLC.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module PersonMailbox
+Starting... (2026-12-11 20:26:27)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-11 20:26:28.
+Progress(11) at 2026-12-11 20:26:31: 105,977 states generated (105,977 s/min), 44,815 distinct states found (44,815 ds/min), 25,250 states left on queue.
+Progress(17) at 2026-12-11 20:27:31: 3,556,823 states generated (3,450,846 s/min), 1,271,029 distinct states found (1,226,214 ds/min), 440,585 states left on queue.
+Progress(19) at 2026-12-11 20:28:31: 7,152,991 states generated (3,596,168 s/min), 2,508,361 distinct states found (1,237,332 ds/min), 558,378 states left on queue.
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 2.4E-6
+  based on the actual fingerprints:  val = 5.2E-5
+13842824 states generated, 4903198 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 39.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 8 and the 95th percentile is 3).
+Finished in 03min 03s at (2026-12-11 20:29:29)
+grace-sched: 202625-a3455f done: rc 0, 184 s, need 1.16 GB (memory.peak 1.5, estimate 1.4)

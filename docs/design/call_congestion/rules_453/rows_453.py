@@ -335,6 +335,7 @@ def register(add, B, S):
               "DeliveredAtMostOncePerPerson"]
     reach = ["ReachOpened", "ReachExpired", "ReachDrained", "ReachForwarded", "ReachDupAnswered",
              "ReachLateB"]
+    pm_rest = dict(KeyHolders='{"B"}', Lease=2, Settle=0, ReplBound=1, MayKill=B(False))
     for name, v, seen, lose, keep in (
             ("claim_person", "claim_person", 2, False, False),
             ("claim_own", "claim_own", 2, False, False),
@@ -353,9 +354,26 @@ def register(add, B, S):
         bounded = [] if lose else ["EventuallyOpened", "ResendReaches"]
         rost = ["ReachRerouted", "ReachInherited", "ReachInheritedLate"] if v == "claim_roster" else []
         add(f"PM-{name}", "PersonMailbox", dict(Variant=S(v), MaxHold=2, SeenLife=seen, MaxSends=2,
-            MaxAttachA=2, H=5, LoseSealed=B(lose), Keep=B(keep)),
+            MaxAttachA=2, H=5, LoseSealed=B(lose), Keep=B(keep), **pm_rest),
             invs=safety[:3] + bounded + safety[3:] + ["DeliveredAtMostOncePerRosterKey"] + reach + rost,
             props=["InvEventuallyOpened"])
+    # roster_fanout_claim (Eric 12-12: build on persist's session:claim:v1 /
+    # handler_for): fan out to every roster node, F keeps the roster's copy to
+    # expiry, the key holder claims and acts. Per-delivery properties do not
+    # apply (every node receives by design); the act properties do.
+    for name, lose, holders, settle, kill in (
+            ("roster_fanout_claim", False, '{"B"}', 0, False),
+            ("roster_fanout_claim-lossy", True, '{"B"}', 0, False),
+            ("roster_fanout_claim-two", False, '{"A", "B"}', 0, True),
+            ("roster_fanout_claim-two-settle", False, '{"A", "B"}', 1, True),
+            ("roster_fanout_claim-two-settle-lossy", True, '{"A", "B"}', 1, True)):
+        add(f"PM-{name}", "PersonMailbox", dict(Variant=S("roster_fanout_claim"), MaxHold=2, SeenLife=2,
+            MaxSends=2, MaxAttachA=2, H=5, LoseSealed=B(lose), Keep=B(True), KeyHolders=holders,
+            Lease=2, Settle=settle, ReplBound=1, MayKill=B(kill)),
+            invs=["TypeOK", "ActedOnlyByClaimHolder", "ClaimHolderHoldsKey", "ActedOnlyByKeyHolder",
+                  "AtMostOneActPerRosterSession", "ActedByGlobalHandler", "DeliveredAtMostOncePerNode",
+                  "ReachActed", "ReachRace", "ReachTakeover", "ReachExpired", "ReachLateB"],
+            props=["EventuallyActed"])
     # ------------------------------------------------- 47.0 ResolveScope.tla (hidden groups)
     for v in ("query", "announce", "regpeer", "spec"):
         add(f"RS-{v}", "ResolveScope", dict(Variant=S(v), Peers='{"p1", "p2"}', Keys='{"k1", "k2"}',

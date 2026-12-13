@@ -2,8 +2,8 @@
  {
   "run": "PM-claim_person.OpenedByHolder",
   "rc": 12,
-  "states": 20,
-  "distinct": 14,
+  "states": 24,
+  "distinct": 18,
   "depth": 4,
   "verdict": "FAIL: OpenedByHolder",
   "trace_states": 3,
@@ -12,8 +12,8 @@
  {
   "run": "PM-claim_person.NoDeliveredWithoutOpen",
   "rc": 12,
-  "states": 19,
-  "distinct": 13,
+  "states": 26,
+  "distinct": 18,
   "depth": 3,
   "verdict": "FAIL: NoDeliveredWithoutOpen",
   "trace_states": 3,
@@ -22,9 +22,9 @@
  {
   "run": "PM-claim_person.EventuallyOpened",
   "rc": 12,
-  "states": 5320,
-  "distinct": 2673,
-  "depth": 10,
+  "states": 5004,
+  "distinct": 2510,
+  "depth": 9,
   "verdict": "FAIL: EventuallyOpened",
   "trace_states": 9,
   "checked": "EventuallyOpened"
@@ -32,8 +32,8 @@
  {
   "run": "PM-claim_person.ResendReaches",
   "rc": 12,
-  "states": 7948,
-  "distinct": 3960,
+  "states": 5790,
+  "distinct": 2897,
   "depth": 10,
   "verdict": "FAIL: ResendReaches",
   "trace_states": 10,
@@ -51,9 +51,9 @@
  {
   "run": "PM-claim_person.DeliveredAtMostOncePerPerson",
   "rc": 12,
-  "states": 116,
-  "distinct": 75,
-  "depth": 5,
+  "states": 55,
+  "distinct": 36,
+  "depth": 4,
   "verdict": "FAIL: DeliveredAtMostOncePerPerson",
   "trace_states": 4,
   "checked": "DeliveredAtMostOncePerPerson"
@@ -61,8 +61,8 @@
  {
   "run": "PM-claim_person.DeliveredAtMostOncePerRosterKey",
   "rc": 12,
-  "states": 61,
-  "distinct": 39,
+  "states": 110,
+  "distinct": 70,
   "depth": 4,
   "verdict": "FAIL: DeliveredAtMostOncePerRosterKey",
   "trace_states": 4,
@@ -71,8 +71,8 @@
  {
   "run": "PM-claim_person.ReachOpened",
   "rc": 12,
-  "states": 17,
-  "distinct": 14,
+  "states": 13,
+  "distinct": 10,
   "depth": 4,
   "verdict": "FAIL: ReachOpened",
   "trace_states": 3,
@@ -81,9 +81,9 @@
  {
   "run": "PM-claim_person.ReachExpired",
   "rc": 12,
-  "states": 40,
-  "distinct": 28,
-  "depth": 5,
+  "states": 77,
+  "distinct": 51,
+  "depth": 4,
   "verdict": "FAIL: ReachExpired",
   "trace_states": 4,
   "checked": "ReachExpired"
@@ -91,8 +91,8 @@
  {
   "run": "PM-claim_person.ReachDrained",
   "rc": 12,
-  "states": 13,
-  "distinct": 10,
+  "states": 25,
+  "distinct": 17,
   "depth": 4,
   "verdict": "FAIL: ReachDrained",
   "trace_states": 3,
@@ -101,9 +101,9 @@
  {
   "run": "PM-claim_person.ReachForwarded",
   "rc": 12,
-  "states": 28,
-  "distinct": 22,
-  "depth": 4,
+  "states": 23,
+  "distinct": 17,
+  "depth": 3,
   "verdict": "FAIL: ReachForwarded",
   "trace_states": 3,
   "checked": "ReachForwarded"
@@ -111,9 +111,9 @@
  {
   "run": "PM-claim_person.ReachDupAnswered",
   "rc": 12,
-  "states": 27,
-  "distinct": 16,
-  "depth": 3,
+  "states": 28,
+  "distinct": 17,
+  "depth": 4,
   "verdict": "FAIL: ReachDupAnswered",
   "trace_states": 3,
   "checked": "ReachDupAnswered"
@@ -121,8 +121,8 @@
  {
   "run": "PM-claim_person.ReachLateB",
   "rc": 12,
-  "states": 2470,
-  "distinct": 1265,
+  "states": 1579,
+  "distinct": 823,
   "depth": 8,
   "verdict": "FAIL: ReachLateB",
   "trace_states": 8,
@@ -203,8 +203,8 @@
  {
   "run": "PM-claim_own.ReachOpened",
   "rc": 12,
-  "states": 17,
-  "distinct": 12,
+  "states": 20,
+  "distinct": 14,
   "depth": 4,
   "verdict": "FAIL: ReachOpened",
   "trace_states": 3,
@@ -213,9 +213,9 @@
  {
   "run": "PM-claim_own.ReachExpired",
   "rc": 12,
-  "states": 26,
-  "distinct": 19,
-  "depth": 4,
+  "states": 55,
+  "distinct": 33,
+  "depth": 5,
   "verdict": "FAIL: ReachExpired",
   "trace_states": 4,
   "checked": "ReachExpired"
@@ -223,8 +223,8 @@
  {
   "run": "PM-claim_own.ReachDrained",
   "rc": 12,
-  "states": 35,
-  "distinct": 21,
+  "states": 13,
+  "distinct": 10,
   "depth": 4,
   "verdict": "FAIL: ReachDrained",
   "trace_states": 3,
@@ -233,8 +233,8 @@
  {
   "run": "PM-claim_own.ReachForwarded",
   "rc": 12,
-  "states": 59,
-  "distinct": 37,
+  "states": 52,
+  "distinct": 34,
   "depth": 4,
   "verdict": "FAIL: ReachForwarded",
   "trace_states": 3,
@@ -243,8 +243,8 @@
  {
   "run": "PM-claim_own.ReachDupAnswered",
   "rc": 12,
-  "states": 9,
-  "distinct": 6,
+  "states": 21,
+  "distinct": 13,
   "depth": 3,
   "verdict": "FAIL: ReachDupAnswered",
   "trace_states": 3,
@@ -253,8 +253,8 @@
  {
   "run": "PM-claim_own.ReachLateB",
   "rc": 12,
-  "states": 932,
-  "distinct": 443,
+  "states": 1564,
+  "distinct": 745,
   "depth": 8,
   "verdict": "FAIL: ReachLateB",
   "trace_states": 8,
@@ -271,28 +271,28 @@
  {
   "run": "PM-fanout.OpenedByHolder",
   "rc": 12,
-  "states": 19,
-  "distinct": 13,
-  "depth": 3,
+  "states": 29,
+  "distinct": 21,
+  "depth": 4,
   "verdict": "FAIL: OpenedByHolder",
-  "trace_states": 3,
+  "trace_states": 4,
   "checked": "OpenedByHolder"
  },
  {
   "run": "PM-fanout.NoDeliveredWithoutOpen",
   "rc": 12,
-  "states": 13,
-  "distinct": 10,
+  "states": 17,
+  "distinct": 14,
   "depth": 4,
   "verdict": "FAIL: NoDeliveredWithoutOpen",
-  "trace_states": 4,
+  "trace_states": 3,
   "checked": "NoDeliveredWithoutOpen"
  },
  {
   "run": "PM-fanout.EventuallyOpened",
   "rc": 12,
-  "states": 3804,
-  "distinct": 1879,
+  "states": 3981,
+  "distinct": 1956,
   "depth": 9,
   "verdict": "FAIL: EventuallyOpened",
   "trace_states": 9,
@@ -319,9 +319,9 @@
  {
   "run": "PM-fanout.DeliveredAtMostOncePerPerson",
   "rc": 12,
-  "states": 91,
-  "distinct": 59,
-  "depth": 4,
+  "states": 69,
+  "distinct": 46,
+  "depth": 5,
   "verdict": "FAIL: DeliveredAtMostOncePerPerson",
   "trace_states": 4,
   "checked": "DeliveredAtMostOncePerPerson"
@@ -329,9 +329,9 @@
  {
   "run": "PM-fanout.DeliveredAtMostOncePerRosterKey",
   "rc": 12,
-  "states": 72,
-  "distinct": 46,
-  "depth": 5,
+  "states": 86,
+  "distinct": 58,
+  "depth": 4,
   "verdict": "FAIL: DeliveredAtMostOncePerRosterKey",
   "trace_states": 4,
   "checked": "DeliveredAtMostOncePerRosterKey"
@@ -339,8 +339,8 @@
  {
   "run": "PM-fanout.ReachOpened",
   "rc": 12,
-  "states": 27,
-  "distinct": 18,
+  "states": 19,
+  "distinct": 13,
   "depth": 3,
   "verdict": "FAIL: ReachOpened",
   "trace_states": 3,
@@ -349,9 +349,9 @@
  {
   "run": "PM-fanout.ReachExpired",
   "rc": 12,
-  "states": 62,
-  "distinct": 40,
-  "depth": 5,
+  "states": 67,
+  "distinct": 45,
+  "depth": 4,
   "verdict": "FAIL: ReachExpired",
   "trace_states": 4,
   "checked": "ReachExpired"
@@ -359,9 +359,9 @@
  {
   "run": "PM-fanout.ReachDrained",
   "rc": 12,
-  "states": 11,
-  "distinct": 8,
-  "depth": 3,
+  "states": 20,
+  "distinct": 14,
+  "depth": 4,
   "verdict": "FAIL: ReachDrained",
   "trace_states": 3,
   "checked": "ReachDrained"
@@ -379,8 +379,8 @@
  {
   "run": "PM-fanout.ReachDupAnswered",
   "rc": 12,
-  "states": 9,
-  "distinct": 6,
+  "states": 27,
+  "distinct": 16,
   "depth": 3,
   "verdict": "FAIL: ReachDupAnswered",
   "trace_states": 3,
@@ -389,8 +389,8 @@
  {
   "run": "PM-fanout.ReachLateB",
   "rc": 12,
-  "states": 2334,
-  "distinct": 1183,
+  "states": 1527,
+  "distinct": 783,
   "depth": 8,
   "verdict": "FAIL: ReachLateB",
   "trace_states": 8,
@@ -435,8 +435,8 @@
  {
   "run": "PM-claim_own-seenlong.ResendReaches",
   "rc": 12,
-  "states": 2754,
-  "distinct": 1337,
+  "states": 2916,
+  "distinct": 1411,
   "depth": 9,
   "verdict": "FAIL: ResendReaches",
   "trace_states": 9,
@@ -472,9 +472,9 @@
  {
   "run": "PM-claim_own-seenlong.ReachOpened",
   "rc": 12,
-  "states": 27,
-  "distinct": 16,
-  "depth": 3,
+  "states": 13,
+  "distinct": 10,
+  "depth": 4,
   "verdict": "FAIL: ReachOpened",
   "trace_states": 3,
   "checked": "ReachOpened"
@@ -482,9 +482,9 @@
  {
   "run": "PM-claim_own-seenlong.ReachExpired",
   "rc": 12,
-  "states": 43,
-  "distinct": 27,
-  "depth": 4,
+  "states": 79,
+  "distinct": 47,
+  "depth": 5,
   "verdict": "FAIL: ReachExpired",
   "trace_states": 4,
   "checked": "ReachExpired"
@@ -492,8 +492,8 @@
  {
   "run": "PM-claim_own-seenlong.ReachDrained",
   "rc": 12,
-  "states": 35,
-  "distinct": 21,
+  "states": 31,
+  "distinct": 20,
   "depth": 4,
   "verdict": "FAIL: ReachDrained",
   "trace_states": 3,
@@ -502,8 +502,8 @@
  {
   "run": "PM-claim_own-seenlong.ReachForwarded",
   "rc": 12,
-  "states": 64,
-  "distinct": 40,
+  "states": 68,
+  "distinct": 42,
   "depth": 4,
   "verdict": "FAIL: ReachForwarded",
   "trace_states": 3,
@@ -522,8 +522,8 @@
  {
   "run": "PM-claim_own-seenlong.ReachLateB",
   "rc": 12,
-  "states": 1449,
-  "distinct": 708,
+  "states": 1641,
+  "distinct": 797,
   "depth": 8,
   "verdict": "FAIL: ReachLateB",
   "trace_states": 8,
@@ -540,9 +540,9 @@
  {
   "run": "PM-two_answer.OpenedByHolder",
   "rc": 12,
-  "states": 19,
-  "distinct": 13,
-  "depth": 3,
+  "states": 29,
+  "distinct": 21,
+  "depth": 4,
   "verdict": "FAIL: OpenedByHolder",
   "trace_states": 3,
   "checked": "OpenedByHolder"
@@ -550,9 +550,9 @@
  {
   "run": "PM-two_answer.NoDeliveredWithoutOpen",
   "rc": 12,
-  "states": 19,
-  "distinct": 13,
-  "depth": 3,
+  "states": 24,
+  "distinct": 18,
+  "depth": 4,
   "verdict": "FAIL: NoDeliveredWithoutOpen",
   "trace_states": 3,
   "checked": "NoDeliveredWithoutOpen"
@@ -560,8 +560,8 @@
  {
   "run": "PM-two_answer.EventuallyOpened",
   "rc": 12,
-  "states": 5357,
-  "distinct": 2688,
+  "states": 5570,
+  "distinct": 2784,
   "depth": 9,
   "verdict": "FAIL: EventuallyOpened",
   "trace_states": 9,
@@ -570,8 +570,8 @@
  {
   "run": "PM-two_answer.ResendReaches",
   "rc": 12,
-  "states": 7852,
-  "distinct": 3916,
+  "states": 8016,
+  "distinct": 3995,
   "depth": 10,
   "verdict": "FAIL: ResendReaches",
   "trace_states": 10,
@@ -589,8 +589,8 @@
  {
   "run": "PM-two_answer.DeliveredAtMostOncePerPerson",
   "rc": 12,
-  "states": 92,
-  "distinct": 60,
+  "states": 69,
+  "distinct": 46,
   "depth": 5,
   "verdict": "FAIL: DeliveredAtMostOncePerPerson",
   "trace_states": 4,
@@ -599,8 +599,8 @@
  {
   "run": "PM-two_answer.DeliveredAtMostOncePerRosterKey",
   "rc": 12,
-  "states": 85,
-  "distinct": 55,
+  "states": 50,
+  "distinct": 33,
   "depth": 4,
   "verdict": "FAIL: DeliveredAtMostOncePerRosterKey",
   "trace_states": 4,
@@ -609,9 +609,9 @@
  {
   "run": "PM-two_answer.ReachOpened",
   "rc": 12,
-  "states": 17,
-  "distinct": 14,
-  "depth": 4,
+  "states": 19,
+  "distinct": 13,
+  "depth": 3,
   "verdict": "FAIL: ReachOpened",
   "trace_states": 3,
   "checked": "ReachOpened"
@@ -619,9 +619,9 @@
  {
   "run": "PM-two_answer.ReachExpired",
   "rc": 12,
-  "states": 52,
+  "states": 54,
   "distinct": 35,
-  "depth": 5,
+  "depth": 4,
   "verdict": "FAIL: ReachExpired",
   "trace_states": 4,
   "checked": "ReachExpired"
@@ -629,8 +629,8 @@
  {
   "run": "PM-two_answer.ReachDrained",
   "rc": 12,
-  "states": 32,
-  "distinct": 21,
+  "states": 13,
+  "distinct": 10,
   "depth": 4,
   "verdict": "FAIL: ReachDrained",
   "trace_states": 3,
@@ -639,8 +639,8 @@
  {
   "run": "PM-two_answer.ReachForwarded",
   "rc": 12,
-  "states": 34,
-  "distinct": 27,
+  "states": 28,
+  "distinct": 22,
   "depth": 4,
   "verdict": "FAIL: ReachForwarded",
   "trace_states": 3,
@@ -649,9 +649,9 @@
  {
   "run": "PM-two_answer.ReachDupAnswered",
   "rc": 12,
-  "states": 27,
-  "distinct": 16,
-  "depth": 3,
+  "states": 28,
+  "distinct": 17,
+  "depth": 4,
   "verdict": "FAIL: ReachDupAnswered",
   "trace_states": 3,
   "checked": "ReachDupAnswered"
@@ -659,7 +659,7 @@
  {
   "run": "PM-two_answer.ReachLateB",
   "rc": 12,
-  "states": 2328,
+  "states": 2338,
   "distinct": 1198,
   "depth": 8,
   "verdict": "FAIL: ReachLateB",
@@ -682,7 +682,7 @@
   "distinct": 17,
   "depth": 4,
   "verdict": "FAIL: OpenedByHolder",
-  "trace_states": 3,
+  "trace_states": 4,
   "checked": "OpenedByHolder"
  },
  {
@@ -692,14 +692,14 @@
   "distinct": 17,
   "depth": 4,
   "verdict": "FAIL: NoDeliveredWithoutOpen",
-  "trace_states": 3,
+  "trace_states": 4,
   "checked": "NoDeliveredWithoutOpen"
  },
  {
   "run": "PM-adv_lists.EventuallyOpened",
   "rc": 12,
-  "states": 12716,
-  "distinct": 5665,
+  "states": 9212,
+  "distinct": 4108,
   "depth": 9,
   "verdict": "FAIL: EventuallyOpened",
   "trace_states": 9,
@@ -708,8 +708,8 @@
  {
   "run": "PM-adv_lists.ResendReaches",
   "rc": 12,
-  "states": 20574,
-  "distinct": 9169,
+  "states": 14479,
+  "distinct": 6464,
   "depth": 10,
   "verdict": "FAIL: ResendReaches",
   "trace_states": 10,
@@ -745,8 +745,8 @@
  {
   "run": "PM-adv_lists.ReachOpened",
   "rc": 12,
-  "states": 19,
-  "distinct": 13,
+  "states": 15,
+  "distinct": 11,
   "depth": 4,
   "verdict": "FAIL: ReachOpened",
   "trace_states": 3,
@@ -755,8 +755,8 @@
  {
   "run": "PM-adv_lists.ReachExpired",
   "rc": 12,
-  "states": 58,
-  "distinct": 38,
+  "states": 117,
+  "distinct": 70,
   "depth": 4,
   "verdict": "FAIL: ReachExpired",
   "trace_states": 4,
@@ -765,8 +765,8 @@
  {
   "run": "PM-adv_lists.ReachDrained",
   "rc": 12,
-  "states": 19,
-  "distinct": 13,
+  "states": 46,
+  "distinct": 27,
   "depth": 4,
   "verdict": "FAIL: ReachDrained",
   "trace_states": 3,
@@ -775,8 +775,8 @@
  {
   "run": "PM-adv_lists.ReachForwarded",
   "rc": 12,
-  "states": 59,
-  "distinct": 40,
+  "states": 52,
+  "distinct": 35,
   "depth": 4,
   "verdict": "FAIL: ReachForwarded",
   "trace_states": 3,
@@ -785,8 +785,8 @@
  {
   "run": "PM-adv_lists.ReachDupAnswered",
   "rc": 12,
-  "states": 35,
-  "distinct": 20,
+  "states": 42,
+  "distinct": 23,
   "depth": 3,
   "verdict": "FAIL: ReachDupAnswered",
   "trace_states": 3,
@@ -795,8 +795,8 @@
  {
   "run": "PM-adv_lists.ReachLateB",
   "rc": 12,
-  "states": 5154,
-  "distinct": 2377,
+  "states": 3898,
+  "distinct": 1787,
   "depth": 8,
   "verdict": "FAIL: ReachLateB",
   "trace_states": 8,
@@ -805,10 +805,10 @@
  {
   "run": "PM-adv_lists.InvEventuallyOpened",
   "rc": 13,
-  "states": 56768,
-  "distinct": 27970,
+  "states": 40179,
+  "distinct": 18269,
   "verdict": "FAIL: (temporal)",
-  "trace_states": 13,
+  "trace_states": 11,
   "lasso": true
  },
  {
@@ -859,8 +859,8 @@
  {
   "run": "PM-claim_own-lossy.ReachOpened",
   "rc": 12,
-  "states": 47,
-  "distinct": 12,
+  "states": 31,
+  "distinct": 10,
   "depth": 4,
   "verdict": "FAIL: ReachOpened",
   "trace_states": 3,
@@ -869,18 +869,18 @@
  {
   "run": "PM-claim_own-lossy.ReachExpired",
   "rc": 12,
-  "states": 74,
-  "distinct": 22,
-  "depth": 4,
+  "states": 133,
+  "distinct": 30,
+  "depth": 5,
   "verdict": "FAIL: ReachExpired",
-  "trace_states": 4,
+  "trace_states": 5,
   "checked": "ReachExpired"
  },
  {
   "run": "PM-claim_own-lossy.ReachDrained",
   "rc": 12,
-  "states": 47,
-  "distinct": 12,
+  "states": 31,
+  "distinct": 10,
   "depth": 4,
   "verdict": "FAIL: ReachDrained",
   "trace_states": 3,
@@ -889,8 +889,8 @@
  {
   "run": "PM-claim_own-lossy.ReachForwarded",
   "rc": 12,
-  "states": 234,
-  "distinct": 57,
+  "states": 319,
+  "distinct": 72,
   "depth": 5,
   "verdict": "FAIL: ReachForwarded",
   "trace_states": 3,
@@ -899,9 +899,9 @@
  {
   "run": "PM-claim_own-lossy.ReachDupAnswered",
   "rc": 12,
-  "states": 70,
-  "distinct": 13,
-  "depth": 3,
+  "states": 88,
+  "distinct": 18,
+  "depth": 4,
   "verdict": "FAIL: ReachDupAnswered",
   "trace_states": 3,
   "checked": "ReachDupAnswered"
@@ -909,8 +909,8 @@
  {
   "run": "PM-claim_own-lossy.ReachLateB",
   "rc": 12,
-  "states": 4881,
-  "distinct": 927,
+  "states": 4810,
+  "distinct": 905,
   "depth": 8,
   "verdict": "FAIL: ReachLateB",
   "trace_states": 8,
@@ -922,7 +922,7 @@
   "states": 42028,
   "distinct": 8328,
   "verdict": "FAIL: (temporal)",
-  "trace_states": 12,
+  "trace_states": 13,
   "lasso": true
  },
  {
@@ -973,8 +973,8 @@
  {
   "run": "PM-claim_own-lossy-keep.ReachOpened",
   "rc": 12,
-  "states": 47,
-  "distinct": 12,
+  "states": 31,
+  "distinct": 10,
   "depth": 4,
   "verdict": "FAIL: ReachOpened",
   "trace_states": 3,
@@ -983,9 +983,9 @@
  {
   "run": "PM-claim_own-lossy-keep.ReachExpired",
   "rc": 12,
-  "states": 135,
-  "distinct": 31,
-  "depth": 5,
+  "states": 143,
+  "distinct": 32,
+  "depth": 4,
   "verdict": "FAIL: ReachExpired",
   "trace_states": 4,
   "checked": "ReachExpired"
@@ -993,9 +993,9 @@
  {
   "run": "PM-claim_own-lossy-keep.ReachDrained",
   "rc": 12,
-  "states": 85,
-  "distinct": 17,
-  "depth": 3,
+  "states": 31,
+  "distinct": 10,
+  "depth": 4,
   "verdict": "FAIL: ReachDrained",
   "trace_states": 3,
   "checked": "ReachDrained"
@@ -1012,9 +1012,9 @@
  {
   "run": "PM-claim_own-lossy-keep.ReachDupAnswered",
   "rc": 12,
-  "states": 87,
-  "distinct": 18,
-  "depth": 3,
+  "states": 88,
+  "distinct": 19,
+  "depth": 4,
   "verdict": "FAIL: ReachDupAnswered",
   "trace_states": 3,
   "checked": "ReachDupAnswered"
@@ -1022,8 +1022,8 @@
  {
   "run": "PM-claim_own-lossy-keep.ReachLateB",
   "rc": 12,
-  "states": 3971,
-  "distinct": 693,
+  "states": 3772,
+  "distinct": 660,
   "depth": 8,
   "verdict": "FAIL: ReachLateB",
   "trace_states": 8,
@@ -1058,9 +1058,9 @@
  {
   "run": "PM-claim_roster.EventuallyOpened",
   "rc": 12,
-  "states": 6593,
-  "distinct": 3285,
-  "depth": 9,
+  "states": 7661,
+  "distinct": 3813,
+  "depth": 10,
   "verdict": "FAIL: EventuallyOpened",
   "trace_states": 9,
   "checked": "EventuallyOpened"
@@ -1068,8 +1068,8 @@
  {
   "run": "PM-claim_roster.ResendReaches",
   "rc": 12,
-  "states": 6181,
-  "distinct": 3093,
+  "states": 8819,
+  "distinct": 4364,
   "depth": 10,
   "verdict": "FAIL: ResendReaches",
   "trace_states": 10,
@@ -1105,8 +1105,8 @@
  {
   "run": "PM-claim_roster.ReachOpened",
   "rc": 12,
-  "states": 24,
-  "distinct": 18,
+  "states": 20,
+  "distinct": 14,
   "depth": 4,
   "verdict": "FAIL: ReachOpened",
   "trace_states": 3,
@@ -1115,8 +1115,8 @@
  {
   "run": "PM-claim_roster.ReachExpired",
   "rc": 12,
-  "states": 57,
-  "distinct": 41,
+  "states": 36,
+  "distinct": 26,
   "depth": 4,
   "verdict": "FAIL: ReachExpired",
   "trace_states": 4,
@@ -1125,8 +1125,8 @@
  {
   "run": "PM-claim_roster.ReachDrained",
   "rc": 12,
-  "states": 26,
-  "distinct": 17,
+  "states": 13,
+  "distinct": 10,
   "depth": 4,
   "verdict": "FAIL: ReachDrained",
   "trace_states": 3,
@@ -1135,9 +1135,9 @@
  {
   "run": "PM-claim_roster.ReachForwarded",
   "rc": 12,
-  "states": 34,
-  "distinct": 27,
-  "depth": 4,
+  "states": 69,
+  "distinct": 48,
+  "depth": 5,
   "verdict": "FAIL: ReachForwarded",
   "trace_states": 3,
   "checked": "ReachForwarded"
@@ -1155,8 +1155,8 @@
  {
   "run": "PM-claim_roster.ReachLateB",
   "rc": 12,
-  "states": 1600,
-  "distinct": 841,
+  "states": 2574,
+  "distinct": 1319,
   "depth": 8,
   "verdict": "FAIL: ReachLateB",
   "trace_states": 8,
@@ -1165,8 +1165,8 @@
  {
   "run": "PM-claim_roster.ReachRerouted",
   "rc": 12,
-  "states": 96,
-  "distinct": 66,
+  "states": 64,
+  "distinct": 44,
   "depth": 5,
   "verdict": "FAIL: ReachRerouted",
   "trace_states": 4,
@@ -1175,9 +1175,9 @@
  {
   "run": "PM-claim_roster.ReachInherited",
   "rc": 12,
-  "states": 588,
-  "distinct": 327,
-  "depth": 6,
+  "states": 284,
+  "distinct": 179,
+  "depth": 5,
   "verdict": "FAIL: ReachInherited",
   "trace_states": 5,
   "checked": "ReachInherited"
@@ -1185,8 +1185,8 @@
  {
   "run": "PM-claim_roster.ReachInheritedLate",
   "rc": 12,
-  "states": 1188,
-  "distinct": 629,
+  "states": 1334,
+  "distinct": 710,
   "depth": 7,
   "verdict": "FAIL: ReachInheritedLate",
   "trace_states": 7,
@@ -1198,7 +1198,7 @@
   "states": 19511,
   "distinct": 10132,
   "verdict": "FAIL: (temporal)",
-  "trace_states": 12,
+  "trace_states": 13,
   "lasso": true
  },
  {
@@ -1267,18 +1267,18 @@
  {
   "run": "PM-claim_roster-keep.ReachOpened",
   "rc": 12,
-  "states": 17,
-  "distinct": 14,
-  "depth": 4,
+  "states": 20,
+  "distinct": 13,
+  "depth": 3,
   "verdict": "FAIL: ReachOpened",
-  "trace_states": 4,
+  "trace_states": 3,
   "checked": "ReachOpened"
  },
  {
   "run": "PM-claim_roster-keep.ReachExpired",
   "rc": 12,
-  "states": 110,
-  "distinct": 68,
+  "states": 49,
+  "distinct": 30,
   "depth": 5,
   "verdict": "FAIL: ReachExpired",
   "trace_states": 4,
@@ -1288,8 +1288,8 @@
   "run": "PM-claim_roster-keep.ReachDrained",
   "rc": 12,
   "states": 20,
-  "distinct": 13,
-  "depth": 3,
+  "distinct": 14,
+  "depth": 4,
   "verdict": "FAIL: ReachDrained",
   "trace_states": 3,
   "checked": "ReachDrained"
@@ -1306,9 +1306,9 @@
  {
   "run": "PM-claim_roster-keep.ReachDupAnswered",
   "rc": 12,
-  "states": 16,
-  "distinct": 10,
-  "depth": 3,
+  "states": 28,
+  "distinct": 19,
+  "depth": 4,
   "verdict": "FAIL: ReachDupAnswered",
   "trace_states": 3,
   "checked": "ReachDupAnswered"
@@ -1316,8 +1316,8 @@
  {
   "run": "PM-claim_roster-keep.ReachLateB",
   "rc": 12,
-  "states": 2003,
-  "distinct": 1043,
+  "states": 1822,
+  "distinct": 956,
   "depth": 8,
   "verdict": "FAIL: ReachLateB",
   "trace_states": 8,
@@ -1326,19 +1326,19 @@
  {
   "run": "PM-claim_roster-keep.ReachRerouted",
   "rc": 12,
-  "states": 142,
-  "distinct": 89,
+  "states": 78,
+  "distinct": 50,
   "depth": 5,
   "verdict": "FAIL: ReachRerouted",
-  "trace_states": 4,
+  "trace_states": 5,
   "checked": "ReachRerouted"
  },
  {
   "run": "PM-claim_roster-keep.ReachInherited",
   "rc": 12,
-  "states": 742,
-  "distinct": 404,
-  "depth": 7,
+  "states": 543,
+  "distinct": 298,
+  "depth": 6,
   "verdict": "FAIL: ReachInherited",
   "trace_states": 5,
   "checked": "ReachInherited"
@@ -1346,9 +1346,9 @@
  {
   "run": "PM-claim_roster-keep.ReachInheritedLate",
   "rc": 12,
-  "states": 1010,
-  "distinct": 547,
-  "depth": 7,
+  "states": 1154,
+  "distinct": 615,
+  "depth": 8,
   "verdict": "FAIL: ReachInheritedLate",
   "trace_states": 7,
   "checked": "ReachInheritedLate"
@@ -1409,8 +1409,8 @@
  {
   "run": "PM-claim_roster-lossy.ReachOpened",
   "rc": 12,
-  "states": 47,
-  "distinct": 16,
+  "states": 31,
+  "distinct": 10,
   "depth": 4,
   "verdict": "FAIL: ReachOpened",
   "trace_states": 3,
@@ -1419,8 +1419,8 @@
  {
   "run": "PM-claim_roster-lossy.ReachExpired",
   "rc": 12,
-  "states": 93,
-  "distinct": 33,
+  "states": 91,
+  "distinct": 30,
   "depth": 4,
   "verdict": "FAIL: ReachExpired",
   "trace_states": 4,
@@ -1439,8 +1439,8 @@
  {
   "run": "PM-claim_roster-lossy.ReachForwarded",
   "rc": 12,
-  "states": 136,
-  "distinct": 43,
+  "states": 134,
+  "distinct": 42,
   "depth": 4,
   "verdict": "FAIL: ReachForwarded",
   "trace_states": 3,
@@ -1449,8 +1449,8 @@
  {
   "run": "PM-claim_roster-lossy.ReachDupAnswered",
   "rc": 12,
-  "states": 52,
-  "distinct": 10,
+  "states": 69,
+  "distinct": 14,
   "depth": 3,
   "verdict": "FAIL: ReachDupAnswered",
   "trace_states": 3,
@@ -1459,8 +1459,8 @@
  {
   "run": "PM-claim_roster-lossy.ReachLateB",
   "rc": 12,
-  "states": 9909,
-  "distinct": 1993,
+  "states": 9898,
+  "distinct": 2002,
   "depth": 8,
   "verdict": "FAIL: ReachLateB",
   "trace_states": 8,
@@ -1469,9 +1469,9 @@
  {
   "run": "PM-claim_roster-lossy.ReachRerouted",
   "rc": 12,
-  "states": 249,
-  "distinct": 76,
-  "depth": 5,
+  "states": 171,
+  "distinct": 47,
+  "depth": 4,
   "verdict": "FAIL: ReachRerouted",
   "trace_states": 4,
   "checked": "ReachRerouted"
@@ -1479,7 +1479,7 @@
  {
   "run": "PM-claim_roster-lossy.ReachInherited",
   "rc": 12,
-  "states": 621,
+  "states": 619,
   "distinct": 174,
   "depth": 5,
   "verdict": "FAIL: ReachInherited",
@@ -1489,8 +1489,8 @@
  {
   "run": "PM-claim_roster-lossy.ReachInheritedLate",
   "rc": 12,
-  "states": 4495,
-  "distinct": 978,
+  "states": 4930,
+  "distinct": 1059,
   "depth": 7,
   "verdict": "FAIL: ReachInheritedLate",
   "trace_states": 7,
@@ -1499,10 +1499,10 @@
  {
   "run": "PM-claim_roster-lossy.InvEventuallyOpened",
   "rc": 13,
-  "states": 49652,
-  "distinct": 9873,
+  "states": 112943,
+  "distinct": 22514,
   "verdict": "FAIL: (temporal)",
-  "trace_states": 8,
+  "trace_states": 11,
   "lasso": true
  },
  {
@@ -1553,8 +1553,8 @@
  {
   "run": "PM-claim_roster-lossy-keep.ReachOpened",
   "rc": 12,
-  "states": 47,
-  "distinct": 16,
+  "states": 31,
+  "distinct": 10,
   "depth": 4,
   "verdict": "FAIL: ReachOpened",
   "trace_states": 3,
@@ -1563,8 +1563,8 @@
  {
   "run": "PM-claim_roster-lossy-keep.ReachExpired",
   "rc": 12,
-  "states": 141,
-  "distinct": 37,
+  "states": 210,
+  "distinct": 51,
   "depth": 4,
   "verdict": "FAIL: ReachExpired",
   "trace_states": 4,
@@ -1592,9 +1592,9 @@
  {
   "run": "PM-claim_roster-lossy-keep.ReachDupAnswered",
   "rc": 12,
-  "states": 70,
-  "distinct": 15,
-  "depth": 3,
+  "states": 88,
+  "distinct": 21,
+  "depth": 4,
   "verdict": "FAIL: ReachDupAnswered",
   "trace_states": 3,
   "checked": "ReachDupAnswered"
@@ -1602,8 +1602,8 @@
  {
   "run": "PM-claim_roster-lossy-keep.ReachLateB",
   "rc": 12,
-  "states": 7702,
-  "distinct": 1509,
+  "states": 7214,
+  "distinct": 1443,
   "depth": 8,
   "verdict": "FAIL: ReachLateB",
   "trace_states": 8,
@@ -1612,9 +1612,9 @@
  {
   "run": "PM-claim_roster-lossy-keep.ReachRerouted",
   "rc": 12,
-  "states": 217,
-  "distinct": 60,
-  "depth": 5,
+  "states": 219,
+  "distinct": 54,
+  "depth": 4,
   "verdict": "FAIL: ReachRerouted",
   "trace_states": 4,
   "checked": "ReachRerouted"
@@ -1622,8 +1622,8 @@
  {
   "run": "PM-claim_roster-lossy-keep.ReachInherited",
   "rc": 12,
-  "states": 693,
-  "distinct": 178,
+  "states": 647,
+  "distinct": 167,
   "depth": 5,
   "verdict": "FAIL: ReachInherited",
   "trace_states": 5,
@@ -1632,8 +1632,8 @@
  {
   "run": "PM-claim_roster-lossy-keep.ReachInheritedLate",
   "rc": 12,
-  "states": 3573,
-  "distinct": 748,
+  "states": 4574,
+  "distinct": 948,
   "depth": 7,
   "verdict": "FAIL: ReachInheritedLate",
   "trace_states": 7,
@@ -1646,5 +1646,563 @@
   "distinct": 18776,
   "depth": 15,
   "verdict": "pass"
+ },
+ {
+  "run": "PM-roster_fanout_claim.ActedOnlyByClaimHolder",
+  "rc": 0,
+  "states": 178976,
+  "distinct": 61305,
+  "depth": 17,
+  "verdict": "pass",
+  "checked": "ActedOnlyByClaimHolder"
+ },
+ {
+  "run": "PM-roster_fanout_claim.ClaimHolderHoldsKey",
+  "rc": 0,
+  "states": 178976,
+  "distinct": 61305,
+  "depth": 17,
+  "verdict": "pass",
+  "checked": "ClaimHolderHoldsKey"
+ },
+ {
+  "run": "PM-roster_fanout_claim.ActedOnlyByKeyHolder",
+  "rc": 0,
+  "states": 178976,
+  "distinct": 61305,
+  "depth": 17,
+  "verdict": "pass",
+  "checked": "ActedOnlyByKeyHolder"
+ },
+ {
+  "run": "PM-roster_fanout_claim.AtMostOneActPerRosterSession",
+  "rc": 0,
+  "states": 178976,
+  "distinct": 61305,
+  "depth": 17,
+  "verdict": "pass",
+  "checked": "AtMostOneActPerRosterSession"
+ },
+ {
+  "run": "PM-roster_fanout_claim.ActedByGlobalHandler",
+  "rc": 0,
+  "states": 178976,
+  "distinct": 61305,
+  "depth": 17,
+  "verdict": "pass",
+  "checked": "ActedByGlobalHandler"
+ },
+ {
+  "run": "PM-roster_fanout_claim.DeliveredAtMostOncePerNode",
+  "rc": 0,
+  "states": 178976,
+  "distinct": 61305,
+  "depth": 17,
+  "verdict": "pass",
+  "checked": "DeliveredAtMostOncePerNode"
+ },
+ {
+  "run": "PM-roster_fanout_claim.ReachActed",
+  "rc": 12,
+  "states": 159,
+  "distinct": 100,
+  "depth": 5,
+  "verdict": "FAIL: ReachActed",
+  "trace_states": 5,
+  "checked": "ReachActed"
+ },
+ {
+  "run": "PM-roster_fanout_claim.ReachRace",
+  "rc": 0,
+  "states": 178976,
+  "distinct": 61305,
+  "depth": 17,
+  "verdict": "pass",
+  "checked": "ReachRace"
+ },
+ {
+  "run": "PM-roster_fanout_claim.ReachTakeover",
+  "rc": 0,
+  "states": 178976,
+  "distinct": 61305,
+  "depth": 17,
+  "verdict": "pass",
+  "checked": "ReachTakeover"
+ },
+ {
+  "run": "PM-roster_fanout_claim.ReachExpired",
+  "rc": 12,
+  "states": 89,
+  "distinct": 64,
+  "depth": 5,
+  "verdict": "FAIL: ReachExpired",
+  "trace_states": 4,
+  "checked": "ReachExpired"
+ },
+ {
+  "run": "PM-roster_fanout_claim.ReachLateB",
+  "rc": 12,
+  "states": 3238,
+  "distinct": 1660,
+  "depth": 8,
+  "verdict": "FAIL: ReachLateB",
+  "trace_states": 8,
+  "checked": "ReachLateB"
+ },
+ {
+  "run": "PM-roster_fanout_claim.EventuallyActed",
+  "rc": 0,
+  "states": 178976,
+  "distinct": 61305,
+  "depth": 17,
+  "verdict": "pass"
+ },
+ {
+  "run": "PM-roster_fanout_claim-lossy.ActedOnlyByClaimHolder",
+  "rc": 0,
+  "states": 636581,
+  "distinct": 132757,
+  "depth": 18,
+  "verdict": "pass",
+  "checked": "ActedOnlyByClaimHolder"
+ },
+ {
+  "run": "PM-roster_fanout_claim-lossy.ClaimHolderHoldsKey",
+  "rc": 0,
+  "states": 636581,
+  "distinct": 132757,
+  "depth": 18,
+  "verdict": "pass",
+  "checked": "ClaimHolderHoldsKey"
+ },
+ {
+  "run": "PM-roster_fanout_claim-lossy.ActedOnlyByKeyHolder",
+  "rc": 0,
+  "states": 636581,
+  "distinct": 132757,
+  "depth": 18,
+  "verdict": "pass",
+  "checked": "ActedOnlyByKeyHolder"
+ },
+ {
+  "run": "PM-roster_fanout_claim-lossy.AtMostOneActPerRosterSession",
+  "rc": 0,
+  "states": 636581,
+  "distinct": 132757,
+  "depth": 18,
+  "verdict": "pass",
+  "checked": "AtMostOneActPerRosterSession"
+ },
+ {
+  "run": "PM-roster_fanout_claim-lossy.ActedByGlobalHandler",
+  "rc": 0,
+  "states": 636581,
+  "distinct": 132757,
+  "depth": 18,
+  "verdict": "pass",
+  "checked": "ActedByGlobalHandler"
+ },
+ {
+  "run": "PM-roster_fanout_claim-lossy.DeliveredAtMostOncePerNode",
+  "rc": 0,
+  "states": 636581,
+  "distinct": 132757,
+  "depth": 18,
+  "verdict": "pass",
+  "checked": "DeliveredAtMostOncePerNode"
+ },
+ {
+  "run": "PM-roster_fanout_claim-lossy.ReachActed",
+  "rc": 12,
+  "states": 412,
+  "distinct": 209,
+  "depth": 5,
+  "verdict": "FAIL: ReachActed",
+  "trace_states": 5,
+  "checked": "ReachActed"
+ },
+ {
+  "run": "PM-roster_fanout_claim-lossy.ReachRace",
+  "rc": 0,
+  "states": 636581,
+  "distinct": 132757,
+  "depth": 18,
+  "verdict": "pass",
+  "checked": "ReachRace"
+ },
+ {
+  "run": "PM-roster_fanout_claim-lossy.ReachTakeover",
+  "rc": 0,
+  "states": 636581,
+  "distinct": 132757,
+  "depth": 18,
+  "verdict": "pass",
+  "checked": "ReachTakeover"
+ },
+ {
+  "run": "PM-roster_fanout_claim-lossy.ReachExpired",
+  "rc": 12,
+  "states": 33,
+  "distinct": 26,
+  "depth": 4,
+  "verdict": "FAIL: ReachExpired",
+  "trace_states": 4,
+  "checked": "ReachExpired"
+ },
+ {
+  "run": "PM-roster_fanout_claim-lossy.ReachLateB",
+  "rc": 12,
+  "states": 8509,
+  "distinct": 2827,
+  "depth": 8,
+  "verdict": "FAIL: ReachLateB",
+  "trace_states": 8,
+  "checked": "ReachLateB"
+ },
+ {
+  "run": "PM-roster_fanout_claim-lossy.EventuallyActed",
+  "rc": 124,
+  "verdict": "TIMED OUT (300 s)"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two.ActedOnlyByClaimHolder",
+  "rc": 0,
+  "states": 13842824,
+  "distinct": 4903198,
+  "depth": 39,
+  "verdict": "pass",
+  "checked": "ActedOnlyByClaimHolder"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two.ClaimHolderHoldsKey",
+  "rc": 0,
+  "states": 13842824,
+  "distinct": 4903198,
+  "depth": 39,
+  "verdict": "pass",
+  "checked": "ClaimHolderHoldsKey"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two.ActedOnlyByKeyHolder",
+  "rc": 0,
+  "states": 13842824,
+  "distinct": 4903198,
+  "depth": 39,
+  "verdict": "pass",
+  "checked": "ActedOnlyByKeyHolder"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two.AtMostOneActPerRosterSession",
+  "rc": 12,
+  "states": 12630,
+  "distinct": 6065,
+  "depth": 8,
+  "verdict": "FAIL: AtMostOneActPerRosterSession",
+  "trace_states": 8,
+  "checked": "AtMostOneActPerRosterSession"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two.ActedByGlobalHandler",
+  "rc": 12,
+  "states": 3931,
+  "distinct": 2063,
+  "depth": 7,
+  "verdict": "FAIL: ActedByGlobalHandler",
+  "trace_states": 7,
+  "checked": "ActedByGlobalHandler"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two.DeliveredAtMostOncePerNode",
+  "rc": 0,
+  "states": 13842824,
+  "distinct": 4903198,
+  "depth": 39,
+  "verdict": "pass",
+  "checked": "DeliveredAtMostOncePerNode"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two.ReachActed",
+  "rc": 12,
+  "states": 277,
+  "distinct": 178,
+  "depth": 5,
+  "verdict": "FAIL: ReachActed",
+  "trace_states": 5,
+  "checked": "ReachActed"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two.ReachRace",
+  "rc": 12,
+  "states": 923,
+  "distinct": 516,
+  "depth": 6,
+  "verdict": "FAIL: ReachRace",
+  "trace_states": 6,
+  "checked": "ReachRace"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two.ReachTakeover",
+  "rc": 12,
+  "states": 12069,
+  "distinct": 5822,
+  "depth": 8,
+  "verdict": "FAIL: ReachTakeover",
+  "trace_states": 8,
+  "checked": "ReachTakeover"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two.ReachExpired",
+  "rc": 12,
+  "states": 65,
+  "distinct": 49,
+  "depth": 4,
+  "verdict": "FAIL: ReachExpired",
+  "trace_states": 4,
+  "checked": "ReachExpired"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two.ReachLateB",
+  "rc": 12,
+  "states": 6319,
+  "distinct": 3153,
+  "depth": 8,
+  "verdict": "FAIL: ReachLateB",
+  "trace_states": 8,
+  "checked": "ReachLateB"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two.EventuallyActed",
+  "rc": 13,
+  "states": 2823732,
+  "distinct": 1015044,
+  "verdict": "FAIL: (temporal)",
+  "trace_states": 15,
+  "lasso": true
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle.ActedOnlyByClaimHolder",
+  "rc": 0,
+  "states": 5736776,
+  "distinct": 2119323,
+  "depth": 39,
+  "verdict": "pass",
+  "checked": "ActedOnlyByClaimHolder"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle.ClaimHolderHoldsKey",
+  "rc": 0,
+  "states": 5736776,
+  "distinct": 2119323,
+  "depth": 39,
+  "verdict": "pass",
+  "checked": "ClaimHolderHoldsKey"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle.ActedOnlyByKeyHolder",
+  "rc": 0,
+  "states": 5736776,
+  "distinct": 2119323,
+  "depth": 39,
+  "verdict": "pass",
+  "checked": "ActedOnlyByKeyHolder"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle.AtMostOneActPerRosterSession",
+  "rc": 0,
+  "states": 5736776,
+  "distinct": 2119323,
+  "depth": 39,
+  "verdict": "pass",
+  "checked": "AtMostOneActPerRosterSession"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle.ActedByGlobalHandler",
+  "rc": 0,
+  "states": 5736776,
+  "distinct": 2119323,
+  "depth": 39,
+  "verdict": "pass",
+  "checked": "ActedByGlobalHandler"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle.DeliveredAtMostOncePerNode",
+  "rc": 0,
+  "states": 5736776,
+  "distinct": 2119323,
+  "depth": 39,
+  "verdict": "pass",
+  "checked": "DeliveredAtMostOncePerNode"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle.ReachActed",
+  "rc": 12,
+  "states": 1016,
+  "distinct": 537,
+  "depth": 6,
+  "verdict": "FAIL: ReachActed",
+  "trace_states": 6,
+  "checked": "ReachActed"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle.ReachRace",
+  "rc": 12,
+  "states": 856,
+  "distinct": 477,
+  "depth": 6,
+  "verdict": "FAIL: ReachRace",
+  "trace_states": 6,
+  "checked": "ReachRace"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle.ReachTakeover",
+  "rc": 12,
+  "states": 22767,
+  "distinct": 10250,
+  "depth": 10,
+  "verdict": "FAIL: ReachTakeover",
+  "trace_states": 9,
+  "checked": "ReachTakeover"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle.ReachExpired",
+  "rc": 12,
+  "states": 62,
+  "distinct": 48,
+  "depth": 5,
+  "verdict": "FAIL: ReachExpired",
+  "trace_states": 4,
+  "checked": "ReachExpired"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle.ReachLateB",
+  "rc": 12,
+  "states": 5949,
+  "distinct": 2921,
+  "depth": 8,
+  "verdict": "FAIL: ReachLateB",
+  "trace_states": 8,
+  "checked": "ReachLateB"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle.EventuallyActed",
+  "rc": 13,
+  "states": 2088991,
+  "distinct": 769716,
+  "verdict": "FAIL: (temporal)",
+  "trace_states": 15,
+  "lasso": true
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle-lossy.ActedOnlyByClaimHolder",
+  "rc": 0,
+  "states": 14608922,
+  "distinct": 4284457,
+  "depth": 39,
+  "verdict": "pass",
+  "checked": "ActedOnlyByClaimHolder"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle-lossy.ClaimHolderHoldsKey",
+  "rc": 0,
+  "states": 14608922,
+  "distinct": 4284457,
+  "depth": 39,
+  "verdict": "pass",
+  "checked": "ClaimHolderHoldsKey"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle-lossy.ActedOnlyByKeyHolder",
+  "rc": 0,
+  "states": 14608922,
+  "distinct": 4284457,
+  "depth": 39,
+  "verdict": "pass",
+  "checked": "ActedOnlyByKeyHolder"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle-lossy.AtMostOneActPerRosterSession",
+  "rc": 0,
+  "states": 14608922,
+  "distinct": 4284457,
+  "depth": 39,
+  "verdict": "pass",
+  "checked": "AtMostOneActPerRosterSession"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle-lossy.ActedByGlobalHandler",
+  "rc": 0,
+  "states": 14608922,
+  "distinct": 4284457,
+  "depth": 39,
+  "verdict": "pass",
+  "checked": "ActedByGlobalHandler"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle-lossy.DeliveredAtMostOncePerNode",
+  "rc": 0,
+  "states": 14608922,
+  "distinct": 4284457,
+  "depth": 39,
+  "verdict": "pass",
+  "checked": "DeliveredAtMostOncePerNode"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle-lossy.ReachActed",
+  "rc": 12,
+  "states": 2065,
+  "distinct": 865,
+  "depth": 6,
+  "verdict": "FAIL: ReachActed",
+  "trace_states": 6,
+  "checked": "ReachActed"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle-lossy.ReachRace",
+  "rc": 12,
+  "states": 2326,
+  "distinct": 964,
+  "depth": 6,
+  "verdict": "FAIL: ReachRace",
+  "trace_states": 6,
+  "checked": "ReachRace"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle-lossy.ReachTakeover",
+  "rc": 12,
+  "states": 72358,
+  "distinct": 22891,
+  "depth": 9,
+  "verdict": "FAIL: ReachTakeover",
+  "trace_states": 9,
+  "checked": "ReachTakeover"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle-lossy.ReachExpired",
+  "rc": 12,
+  "states": 101,
+  "distinct": 68,
+  "depth": 4,
+  "verdict": "FAIL: ReachExpired",
+  "trace_states": 4,
+  "checked": "ReachExpired"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle-lossy.ReachLateB",
+  "rc": 12,
+  "states": 15198,
+  "distinct": 5331,
+  "depth": 8,
+  "verdict": "FAIL: ReachLateB",
+  "trace_states": 8,
+  "checked": "ReachLateB"
+ },
+ {
+  "run": "PM-roster_fanout_claim-two-settle-lossy.EventuallyActed",
+  "rc": 13,
+  "states": 4225274,
+  "distinct": 1163481,
+  "verdict": "FAIL: (temporal)",
+  "trace_states": 11,
+  "lasso": true
  }
 ]

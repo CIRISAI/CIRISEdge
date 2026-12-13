@@ -1,0 +1,31 @@
+grace-sched: 200843-508c7a queued: edge:edge: call rules TLC, peak 1.3 GB (learned (552 runs, above the declared 1)), cap 2.8 GB, low
+grace-sched: 200843-508c7a waits: memory: needs 2.8 GB for its cap and 1.3 GB plus the 6 GB floor for its expected peak, 2.0 GB projected free once running jobs reach their peaks
+grace-sched: 200843-508c7a running (cap 2.8 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp /home/emoore/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config /home/emoore/edge-wt-model982/docs/design/call_congestion/rules_453/out/PM-r
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 12 and seed -3922570750241096582 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 893292] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/emoore/edge-wt-model982/docs/design/call_congestion/rules_453/out/PersonMailbox.tla
+Parsing file /tmp/Integers.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/TLC.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module PersonMailbox
+Starting... (2026-12-11 20:09:00)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-11 20:09:01.
+Progress(12) at 2026-12-11 20:09:04: 164,294 states generated (164,294 s/min), 40,980 distinct states found (40,980 ds/min), 16,364 states left on queue.
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 3.6E-9
+  based on the actual fingerprints:  val = 2.5E-9
+636581 states generated, 132757 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 18.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 10 and the 95th percentile is 3).
+Finished in 10s at (2026-12-11 20:09:09)
+grace-sched: 200843-508c7a done: rc 0, 11 s, need 0.6 GB (memory.peak 0.65, estimate 1.3)

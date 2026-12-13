@@ -1,0 +1,36 @@
+grace-sched: 201959-d81da7 queued: edge:edge: call rules TLC, peak 1.4 GB (learned (565 runs, above the declared 1)), cap 2.9 GB, low
+grace-sched: 201959-d81da7 waits: cpu: tasks waited on the cores 28% of the last 10 s (over 25%) with 2 job(s) running; waiting for cores
+grace-sched: 201959-d81da7 waits: cpu: tasks waited on the cores 27% of the last 10 s (over 25%) with 2 job(s) running; waiting for cores
+grace-sched: 201959-d81da7 waits: cpu: tasks waited on the cores 26% of the last 10 s (over 25%) with 3 job(s) running; waiting for cores
+grace-sched: 201959-d81da7 waits: cpu: tasks waited on the cores 27% of the last 10 s (over 25%) with 3 job(s) running; waiting for cores
+grace-sched: 201959-d81da7 waits: cpu: tasks waited on the cores 25% of the last 10 s (over 25%) with 3 job(s) running; waiting for cores
+grace-sched: 201959-d81da7 running (cap 2.9 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp /home/emoore/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config /home/emoore/edge-wt-model982/docs/design/call_congestion/rules_453/out/PM-r
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 126 and seed -7156319901899967907 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 925958] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/emoore/edge-wt-model982/docs/design/call_congestion/rules_453/out/PersonMailbox.tla
+Parsing file /tmp/Integers.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/TLC.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module PersonMailbox
+Starting... (2026-12-11 20:20:21)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-11 20:20:22.
+Progress(10) at 2026-12-11 20:20:25: 75,632 states generated (75,632 s/min), 32,722 distinct states found (32,722 ds/min), 19,225 states left on queue.
+Progress(18) at 2026-12-11 20:21:25: 6,444,059 states generated (6,368,427 s/min), 2,259,662 distinct states found (2,226,940 ds/min), 547,814 states left on queue.
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 2.4E-6
+  based on the actual fingerprints:  val = 1.5E-6
+13842824 states generated, 4903198 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 39.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 9 and the 95th percentile is 3).
+Finished in 02min 04s at (2026-12-11 20:22:25)
+grace-sched: 201959-d81da7 done: rc 0, 126 s, need 1.16 GB (memory.peak 1.49, estimate 1.4)

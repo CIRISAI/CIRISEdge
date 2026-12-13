@@ -1,0 +1,30 @@
+grace-sched: 203153-260852 queued: edge:edge: call rules TLC, peak 1.4 GB (learned (576 runs, above the declared 1)), cap 2.9 GB, low
+grace-sched: 203153-260852 running (cap 2.9 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp /home/emoore/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config /home/emoore/edge-wt-model982/docs/design/call_congestion/rules_453/out/PM-r
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 115 and seed 7301970035740037775 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 945923] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/emoore/edge-wt-model982/docs/design/call_congestion/rules_453/out/PersonMailbox.tla
+Parsing file /tmp/Integers.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/TLC.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module PersonMailbox
+Starting... (2026-12-11 20:31:54)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-11 20:31:54.
+Progress(13) at 2026-12-11 20:31:57: 357,508 states generated (357,508 s/min), 142,923 distinct states found (142,923 ds/min), 64,357 states left on queue.
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 4.2E-7
+  based on the actual fingerprints:  val = 3.2E-7
+5736776 states generated, 2119323 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 39.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 8 and the 95th percentile is 3).
+Finished in 42s at (2026-12-11 20:32:36)
+grace-sched: 203153-260852 done: rc 0, 44 s, need 1.16 GB (memory.peak 1.33, estimate 1.4)

@@ -1,8 +1,8 @@
-grace-sched: 193746-143676 queued: edge:edge: call rules TLC, peak 0.5 GB (learned (261 runs, below the declared 1)), cap 2.5 GB, low, small (half the floor)
-grace-sched: 193746-143676 running (cap 2.5 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp ~/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config docs/design/call_congestion/rules_453/out/PM-t
+grace-sched: 195751-b0b29b queued: edge:edge: call rules TLC, peak 0.5 GB (learned (433 runs, below the declared 1)), cap 2.5 GB, low, small (half the floor)
+grace-sched: 195751-b0b29b running (cap 2.5 GB, KSM merge on): java -Xmx1g -Xss64m -XX:+UseParallelGC -cp /home/emoore/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 2 -config /home/emoore/edge-wt-model982/docs/design/call_congestion/rules_453/out/PM-t
 TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
-Running breadth-first search Model-Checking with fp 87 and seed 3329823803658582412 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 831120] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
-Parsing file docs/design/call_congestion/rules_453/out/PersonMailbox.tla
+Running breadth-first search Model-Checking with fp 70 and seed 3635268415490157031 with 2 workers on 32 cores with 910MB heap and 64MB offheap memory [pid: 868955] (Linux 7.0.0-44-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/emoore/edge-wt-model982/docs/design/call_congestion/rules_453/out/PersonMailbox.tla
 Parsing file /tmp/Integers.tla
 Parsing file /tmp/FiniteSets.tla
 Parsing file /tmp/TLC.tla
@@ -14,21 +14,33 @@ Semantic processing of module Sequences
 Semantic processing of module FiniteSets
 Semantic processing of module TLC
 Semantic processing of module PersonMailbox
-Starting... (2026-12-11 19:37:47)
+Starting... (2026-12-11 19:57:52)
 Computing initial states...
-Finished computing initial states: 1 distinct state generated at 2026-12-11 19:37:47.
+Finished computing initial states: 1 distinct state generated at 2026-12-11 19:57:52.
 Error: Invariant ReachDrained is violated.
 Error: The behavior up to this point is:
 State 1: <Initial predicate>
-/\ seq = [A |-> 0, B |-> 0]
+/\ seq = [B |-> 0, A |-> 0]
 /\ firstAt = -1
-/\ deliv = [A |-> 0, B |-> 0]
+/\ deliv = [B |-> 0, A |-> 0]
+/\ actSeen = [B |-> FALSE, A |-> FALSE]
 /\ t = 0
+/\ view = [ B |->
+      [ B |-> [at |-> -1, until |-> -1, w |-> -1],
+        A |-> [at |-> -1, until |-> -1, w |-> -1] ],
+  A |->
+      [ B |-> [at |-> -1, until |-> -1, w |-> -1],
+        A |-> [at |-> -1, until |-> -1, w |-> -1] ] ]
 /\ attachesA = 0
+/\ acted = [B |-> 0, A |-> 0]
 /\ bAt = -1
-/\ claims = [A |-> {}, B |-> {}]
+/\ fAcked = {}
+/\ claims = [B |-> {}, A |-> {}]
+/\ actAt = [B |-> -1, A |-> -1]
 /\ resentAt = -1
-/\ kept = [A |-> FALSE, B |-> FALSE]
+/\ kept = [B |-> FALSE, A |-> FALSE]
+/\ claim = [ B |-> [at |-> -1, until |-> -1, w |-> -1],
+  A |-> [at |-> -1, until |-> -1, w |-> -1] ]
 /\ fseen = -1
 /\ obs = [ ackNonHolder |-> FALSE,
   expired |-> FALSE,
@@ -39,23 +51,40 @@ State 1: <Initial predicate>
   lost |-> FALSE,
   rerouted |-> FALSE,
   inherited |-> FALSE,
-  inheritedLate |-> FALSE ]
+  inheritedLate |-> FALSE,
+  actNoClaim |-> FALSE,
+  actNotGlobal |-> FALSE,
+  race |-> FALSE,
+  takeover |-> FALSE ]
 /\ nextSeq = 0
+/\ dead = [B |-> FALSE, A |-> FALSE]
 /\ held = -1
 /\ tried = {}
 /\ sends = 0
-/\ nseen = [A |-> FALSE, B |-> FALSE]
+/\ nseen = [B |-> FALSE, A |-> FALSE]
 
-State 2: <Send line 179, col 3 to line 203, col 58 of module PersonMailbox>
-/\ seq = [A |-> 0, B |-> 0]
+State 2: <OldNext line 281, col 12 to line 282, col 29 of module PersonMailbox>
+/\ seq = [B |-> 0, A |-> 0]
 /\ firstAt = 0
-/\ deliv = [A |-> 0, B |-> 0]
+/\ deliv = [B |-> 0, A |-> 0]
+/\ actSeen = [B |-> FALSE, A |-> FALSE]
 /\ t = 0
+/\ view = [ B |->
+      [ B |-> [at |-> -1, until |-> -1, w |-> -1],
+        A |-> [at |-> -1, until |-> -1, w |-> -1] ],
+  A |->
+      [ B |-> [at |-> -1, until |-> -1, w |-> -1],
+        A |-> [at |-> -1, until |-> -1, w |-> -1] ] ]
 /\ attachesA = 0
+/\ acted = [B |-> 0, A |-> 0]
 /\ bAt = -1
-/\ claims = [A |-> {}, B |-> {}]
+/\ fAcked = {}
+/\ claims = [B |-> {}, A |-> {}]
+/\ actAt = [B |-> -1, A |-> -1]
 /\ resentAt = -1
-/\ kept = [A |-> FALSE, B |-> FALSE]
+/\ kept = [B |-> FALSE, A |-> FALSE]
+/\ claim = [ B |-> [at |-> -1, until |-> -1, w |-> -1],
+  A |-> [at |-> -1, until |-> -1, w |-> -1] ]
 /\ fseen = 0
 /\ obs = [ ackNonHolder |-> FALSE,
   expired |-> FALSE,
@@ -66,25 +95,42 @@ State 2: <Send line 179, col 3 to line 203, col 58 of module PersonMailbox>
   lost |-> FALSE,
   rerouted |-> FALSE,
   inherited |-> FALSE,
-  inheritedLate |-> FALSE ]
+  inheritedLate |-> FALSE,
+  actNoClaim |-> FALSE,
+  actNotGlobal |-> FALSE,
+  race |-> FALSE,
+  takeover |-> FALSE ]
 /\ nextSeq = 0
+/\ dead = [B |-> FALSE, A |-> FALSE]
 /\ held = 2
 /\ tried = {}
 /\ sends = 1
-/\ nseen = [A |-> FALSE, B |-> FALSE]
+/\ nseen = [B |-> FALSE, A |-> FALSE]
 
-State 3: <Attach line 214, col 3 to line 226, col 53 of module PersonMailbox>
-/\ seq = [A |-> 1, B |-> 0]
+State 3: <OldNext line 281, col 12 to line 282, col 29 of module PersonMailbox>
+/\ seq = [B |-> 1, A |-> 0]
 /\ firstAt = 0
-/\ deliv = [A |-> 1, B |-> 0]
+/\ deliv = [B |-> 1, A |-> 0]
+/\ actSeen = [B |-> FALSE, A |-> FALSE]
 /\ t = 0
-/\ attachesA = 1
-/\ bAt = -1
-/\ claims = [A |-> {"kA", "kB"}, B |-> {}]
+/\ view = [ B |->
+      [ B |-> [at |-> -1, until |-> -1, w |-> -1],
+        A |-> [at |-> -1, until |-> -1, w |-> -1] ],
+  A |->
+      [ B |-> [at |-> -1, until |-> -1, w |-> -1],
+        A |-> [at |-> -1, until |-> -1, w |-> -1] ] ]
+/\ attachesA = 0
+/\ acted = [B |-> 0, A |-> 0]
+/\ bAt = 0
+/\ fAcked = {}
+/\ claims = [B |-> {"kB"}, A |-> {}]
+/\ actAt = [B |-> -1, A |-> -1]
 /\ resentAt = -1
-/\ kept = [A |-> FALSE, B |-> FALSE]
+/\ kept = [B |-> FALSE, A |-> FALSE]
+/\ claim = [ B |-> [at |-> -1, until |-> -1, w |-> -1],
+  A |-> [at |-> -1, until |-> -1, w |-> -1] ]
 /\ fseen = 0
-/\ obs = [ ackNonHolder |-> TRUE,
+/\ obs = [ ackNonHolder |-> FALSE,
   expired |-> FALSE,
   drained |-> TRUE,
   forwarded |-> FALSE,
@@ -93,15 +139,20 @@ State 3: <Attach line 214, col 3 to line 226, col 53 of module PersonMailbox>
   lost |-> FALSE,
   rerouted |-> FALSE,
   inherited |-> FALSE,
-  inheritedLate |-> FALSE ]
+  inheritedLate |-> FALSE,
+  actNoClaim |-> FALSE,
+  actNotGlobal |-> FALSE,
+  race |-> FALSE,
+  takeover |-> FALSE ]
 /\ nextSeq = 1
+/\ dead = [B |-> FALSE, A |-> FALSE]
 /\ held = -1
 /\ tried = {}
 /\ sends = 1
-/\ nseen = [A |-> TRUE, B |-> FALSE]
+/\ nseen = [B |-> TRUE, A |-> FALSE]
 
-32 states generated, 21 distinct states found, 13 states left on queue.
+13 states generated, 10 distinct states found, 5 states left on queue.
 The depth of the complete state graph search is 4.
-The average outdegree of the complete state graph is 4 (minimum is 3, the maximum 4 and the 95th percentile is 4).
-Finished in 00s at (2026-12-11 19:37:47)
-grace-sched: 193746-143676 done: rc 12, 2 s, need 0.1 GB (memory.peak 0.1, estimate 0.5)
+The average outdegree of the complete state graph is 4 (minimum is 4, the maximum 4 and the 95th percentile is 4).
+Finished in 01s at (2026-12-11 19:57:52)
+grace-sched: 195751-b0b29b done: rc 12, 2 s, need 0.11 GB (memory.peak 0.12, estimate 0.5)
