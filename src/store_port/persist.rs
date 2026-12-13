@@ -1458,6 +1458,9 @@ pub fn serving_class(c: EngineFeedClass) -> u8 {
 pub fn row_facts_of(bytes: &[u8]) -> Option<super::RowFacts> {
     use ciris_persist::ask::rows::decode_statement;
     use ciris_persist::federation::edition2::store::placement_of;
+    // A signed object (a genesis bundle) is not a row: it has no family and
+    // is never judged by the rule.
+    EngineRowId::of_statement(bytes)?;
     let row = decode_statement(bytes).ok()?;
     let (scope, recipient) = placement_of(&row);
     let commons = matches!(

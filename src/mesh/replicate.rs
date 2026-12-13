@@ -201,13 +201,14 @@ pub const TOKEN_ROW_PURGE_TOMBSTONED_SKIPPED: &str = "mesh_row_purge_tombstoned_
 /// by (CC 5.2).
 #[derive(Debug, Clone, Default)]
 pub struct ReachSet {
-    /// The peer's own identities and this node's: a row placed for everyone
-    /// that names one is required, whatever its family.
+    /// The peer's own identities and this node's: a key-plane row placed for
+    /// everyone that names one is required, and the parties any row naming
+    /// one of them names are covered too.
     pub people: BTreeSet<Arc<str>>,
     /// The seats, the signers of what the peer is sent, and the parties a
-    /// row of `people` names: a row placed for everyone that names one is
-    /// required only on the key plane (key records, revocations,
-    /// occurrences, owner bindings).
+    /// row of `people` names: a key-plane row placed for everyone that names
+    /// one is required. Nothing is covered through them in turn but their
+    /// own signers.
     pub keys: BTreeSet<Arc<str>>,
 }
 
@@ -221,19 +222,27 @@ impl ReachSet {
         }
     }
 
-    /// Whether a row with these facts is required: not placed for everyone
-    /// (its audience decides), a revocation, of the accord (the bundle's
-    /// lineage, accord and trust rows, mesh config: every node's), naming
-    /// one of `people`, or on the key plane naming one of `keys`.
+    /// Whether a row with these facts is required. The rule narrows the key
+    /// plane only (key records, occurrences, owner bindings: the directory
+    /// that grows with the federation). Every other row is left to its
+    /// audience, as before: a row not placed for everyone, a revocation, and
+    /// any family off the key plane (the accord, root grants, mesh config,
+    /// consent, capacity and the rest). A key-plane row placed for everyone
+    /// is required when it names one of `people` or one of `keys`.
     #[must_use]
     pub fn requires(&self, f: &crate::store_port::RowFacts) -> bool {
-        if !f.everyone || f.revocation || crate::store_port::is_accord_family(&f.family) {
+        if !f.everyone || f.revocation || !f.key_plane() {
             return true;
         }
-        if f.names.iter().any(|n| self.people.contains(n)) {
-            return true;
-        }
-        f.key_plane() && f.names.iter().any(|n| self.keys.contains(n))
+        f.names.iter().any(|n| self.knows(n))
+    }
+
+    /// Whether a row placed for everyone, off the key plane, names none of
+    /// the set: the rule does not narrow it, and
+    /// [`TOKEN_ADVERTISE_COMMONS_UNNAMED`] counts it.
+    #[must_use]
+    pub fn unnamed_commons(&self, f: &crate::store_port::RowFacts) -> bool {
+        f.everyone && !f.revocation && !f.key_plane() && !f.names.iter().any(|n| self.knows(n))
     }
 
     /// Whether a row with these facts names one of `people`: the parties it
@@ -255,6 +264,11 @@ pub const TOKEN_WANT_TIMEOUT_RETRY: &str = "mesh_want_timeout_retry";
 /// person's node only the rows it requires; seats diff the commons among
 /// themselves).
 pub const TOKEN_ADVERTISE_NOT_REQUIRED: &str = "mesh_advertise_not_required";
+/// Count, by the number of feed items: rows placed for everyone, off the key
+/// plane, naming none of this peer's required identities, were advertised to
+/// it. The rule narrows the key plane only; this sizes what narrowing the
+/// rest of the commons would cut.
+pub const TOKEN_ADVERTISE_COMMONS_UNNAMED: &str = "mesh_advertise_commons_unnamed";
 /// Count: a signer of a row advertised to this peer joined the rows it
 /// requires, so the rows that prove its key are offered too.
 pub const TOKEN_ADVERTISE_PROOF_SIGNER: &str = "mesh_advertise_proof_signer";
@@ -1793,10 +1807,10 @@ impl PeerSession {
         self.reach.is_some()
     }
 
-    /// Whether this peer requires `item`: always without a rule, without row
-    /// facts, for a row not placed for everyone (its audience decides), and
-    /// for a revocation; otherwise when the row names an identity in the
-    /// peer's required set.
+    /// Whether this peer requires `item`: always without a rule and without
+    /// row facts; otherwise as [`ReachSet::requires`] reads it (only a
+    /// key-plane row placed for everyone is narrowed, to the rows naming an
+    /// identity in the peer's required set).
     fn reaches(&self, item: &FeedItem) -> bool {
         let (Some(reach), Some(f)) = (&self.reach, &item.facts) else {
             return true;
@@ -2386,6 +2400,18 @@ impl PeerSession {
                 token: TOKEN_ADVERTISE_NOT_REQUIRED,
                 n: not_required,
             });
+        }
+        if let Some(reach) = &self.reach {
+            let unnamed = owed
+                .iter()
+                .filter(|i| i.facts.as_ref().is_some_and(|f| reach.unnamed_commons(f)))
+                .count() as u64;
+            if unnamed > 0 {
+                a.push(Action::CountBy {
+                    token: TOKEN_ADVERTISE_COMMONS_UNNAMED,
+                    n: unnamed,
+                });
+            }
         }
         let page = PageState {
             before: self

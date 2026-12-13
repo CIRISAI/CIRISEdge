@@ -6023,6 +6023,9 @@ impl MeshHandle {
             }
             m.insert(key.clone(), PersonMark::InFlight);
         }
+        // Asked for: rows naming this identity are requested from now on
+        // (CC 5.2), whichever link they arrive on.
+        sh.offers.ask_about(identity);
         let r = self
             .person_fetch_inner(target, recipient_kid, identity, resume)
             .await;

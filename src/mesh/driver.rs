@@ -652,60 +652,72 @@ struct Driver {
     pulse: Option<DriverPulse>,
     /// The late reader's re-wants, subscribed when the session runs.
     rewants: Option<tokio::sync::broadcast::Sender<Vec<StatementId>>>,
-    /// The link's reading of the required-set rule (CC 5.2); `None`: the
-    /// whole diff both ways.
+    /// The link's reading of the required-set rule (CC 5.2); `None`: not
+    /// read, or the store cannot name its seats: the whole diff both ways.
     reach: Option<Reach>,
     /// What this node takes from the link, when it is not a seat.
     intake: Option<Intake>,
     /// When the rule was last read, in the clock's milliseconds.
     reach_read_ms: Option<u64>,
-    /// The store changed since the rule was last read.
+    /// The wait before the next reading, in milliseconds.
+    reach_wait_ms: u64,
+    /// The store changed since the rule was last read, or the last reading
+    /// failed.
     reach_stale: bool,
+    /// What this node asked for (its own fetches), whichever session the
+    /// rows arrive on.
+    asked: Option<Arc<super::person_rows::OfferBook>>,
 }
 
 impl Driver {
     /// Read the link's required-set rule (CC 5.2) and give it to the
     /// session. The first reading is made before the link comes up, so no
-    /// row is advertised before it. A later one adds what joined; a link that
-    /// turned seat to seat reads the feed again from its start.
-    async fn read_reach(&mut self, first: bool) -> Result<(), Stop> {
+    /// row is advertised before it. A later one adds what joined; a peer
+    /// that became a seat is read the feed again from its start. A reading
+    /// the store could not answer leaves the whole diff and is tried again.
+    async fn read_reach(&mut self) -> Result<(), Stop> {
         self.reach_read_ms = Some(self.clock.now_ms());
         self.reach_stale = false;
         let got = required::read_reach(&*self.ctx.store, &self.ctx.peer).await;
         self.ctx.counters.add(required::TOKEN_REACH_READ);
+        let slower = self
+            .reach_wait_ms
+            .saturating_mul(2)
+            .min(required::REACH_REFRESH_MAX_MS);
         let Some(r) = got else {
-            if first {
-                self.ctx.counters.add(required::TOKEN_REACH_UNAVAILABLE);
-            }
+            self.ctx.counters.add(required::TOKEN_REACH_UNAVAILABLE);
+            self.reach_stale = true;
+            self.reach_wait_ms = slower;
             return Ok(());
         };
-        if first {
-            if r.full {
+        let Some(old) = self.reach.take() else {
+            if r.peer_seat {
                 self.ctx.counters.add(required::TOKEN_REACH_SEAT_LINK);
                 self.session.set_reach(None);
             } else {
                 self.session.set_reach(Some(r.set()));
             }
             self.intake = (!r.self_seat).then(|| Intake::new(r.set()));
+            self.reach_wait_ms = required::REACH_REFRESH_MS;
             self.reach = Some(r);
             return Ok(());
-        }
-        let was_full = self.reach.as_ref().is_some_and(|o| o.full);
-        let new_of = |now: &[Arc<str>], old: Option<&[Arc<str>]>| -> Vec<Arc<str>> {
-            now.iter()
-                .filter(|n| !old.is_some_and(|o| o.contains(n)))
-                .cloned()
-                .collect()
         };
-        let grew = new_of(&r.people, self.reach.as_ref().map(|o| o.people.as_slice()));
-        let grew_seats = new_of(&r.seats, self.reach.as_ref().map(|o| o.seats.as_slice()));
-        if r.full && !was_full {
+        let new_of = |now: &[Arc<str>], was: &[Arc<str>]| -> Vec<Arc<str>> {
+            now.iter().filter(|n| !was.contains(n)).cloned().collect()
+        };
+        let grew = new_of(&r.people, &old.people);
+        let grew_seats = new_of(&r.seats, &old.seats);
+        let found = !grew.is_empty()
+            || !grew_seats.is_empty()
+            || r.peer_seat != old.peer_seat
+            || r.self_seat != old.self_seat;
+        if r.peer_seat && !old.peer_seat {
             self.ctx.counters.add(required::TOKEN_REACH_SEAT_LINK);
             self.session.set_reach(None);
             self.handle(Event::LaneChanged).await?;
-        } else if !r.full && was_full {
+        } else if !r.peer_seat && old.peer_seat {
             self.session.set_reach(Some(r.set()));
-        } else if !(r.full || grew.is_empty() && grew_seats.is_empty()) {
+        } else if !r.peer_seat && !(grew.is_empty() && grew_seats.is_empty()) {
             self.ctx.counters.add_by(
                 required::TOKEN_REACH_GREW,
                 (grew.len() + grew_seats.len()) as u64,
@@ -723,6 +735,11 @@ impl Driver {
             let again = intake.grow(&grew, &grew_seats);
             self.reoffer(again).await?;
         }
+        self.reach_wait_ms = if found {
+            required::REACH_REFRESH_MS
+        } else {
+            slower
+        };
         self.reach = Some(r);
         Ok(())
     }
@@ -1052,9 +1069,21 @@ impl Driver {
                 // automatic `Have` only when this node requires it or asked
                 // for it. Judged before the door: no verify, no write.
                 let mut again = Vec::new();
-                if wanted {
+                if wanted && self.intake.is_some() {
+                    let facts = s.row_facts(&bytes);
+                    // Asked for by one of this node's own fetches, by id or
+                    // by an identity the row names: requested, whichever
+                    // session it arrives on.
+                    let asked = self.asked.as_ref().is_some_and(|b| {
+                        b.was_offered(&statement_id)
+                            || facts
+                                .as_ref()
+                                .is_some_and(|f| f.names.iter().any(|n| b.asked_about(n)))
+                    });
                     if let Some(intake) = self.intake.as_mut() {
-                        let facts = s.row_facts(&bytes);
+                        if asked {
+                            intake.requested([statement_id]);
+                        }
                         let mut full = false;
                         let take = intake.take_row(
                             statement_id,
@@ -1102,6 +1131,10 @@ impl Driver {
                     });
                 }
                 if admitted {
+                    // A row from the peer may be the one that ties it to its
+                    // owner: the rule is read again soon.
+                    self.reach_stale = true;
+                    self.reach_wait_ms = required::REACH_REFRESH_MS;
                     self.admitted.bump();
                     events.push(Event::StoreChanged);
                 }
@@ -1195,7 +1228,7 @@ impl Driver {
         let mut shutdown_gone = false;
         let mut changed_gone = false;
         let mut dirty = false;
-        let mut stop = self.read_reach(true).await.err();
+        let mut stop = self.read_reach().await.err();
         if stop.is_none() {
             stop = self
                 .handle(Event::LinkUp {
@@ -1338,18 +1371,23 @@ impl Driver {
             if stop.is_some() {
                 break;
             }
-            if dirty {
-                dirty = false;
-                self.reach_stale = true;
-                stop = self.handle(Event::StoreChanged).await.err();
-            }
-            if stop.is_none() && self.reach_stale && self.reach.is_some() {
+            // The rule is read before the change is advertised, so a row
+            // that came with the change is judged by the reading it made due.
+            // No timer is armed for it: a link nothing wakes has nothing to
+            // advertise.
+            self.reach_stale |= dirty;
+            if self.reach_stale {
+                let wait = self.reach_wait_ms;
                 let due = self
                     .reach_read_ms
-                    .is_none_or(|t| clock.now_ms() >= t.saturating_add(required::REACH_REFRESH_MS));
+                    .is_none_or(|t| clock.now_ms() >= t.saturating_add(wait));
                 if due {
-                    stop = self.read_reach(false).await.err();
+                    stop = self.read_reach().await.err();
                 }
+            }
+            if dirty && stop.is_none() {
+                dirty = false;
+                stop = self.handle(Event::StoreChanged).await.err();
             }
             let held_class = self.held_read.as_ref().map(|(class, _, _)| *class);
             let waiting = held_class.is_some_and(|class| self.page_must_wait(class));
@@ -1475,6 +1513,7 @@ pub async fn run_peer(
         .unwrap_or_else(|| PeerSession::new(peer.clone(), cfg.replicate.clone()));
     let mut session = session;
     session.set_lane(cfg.lane.clone());
+    let asked = cfg.offers.as_ref().map(|o| Arc::clone(&o.book));
     let driver = Driver {
         session,
         ctx: Ctx {
@@ -1502,7 +1541,9 @@ pub async fn run_peer(
         reach: None,
         intake: None,
         reach_read_ms: None,
+        reach_wait_ms: required::REACH_REFRESH_MS,
         reach_stale: false,
+        asked,
     };
     driver
         .run(frames_in, frames_out, changed, clock, cfg.tick_ms, shutdown)
@@ -1638,6 +1679,18 @@ mod tests {
         log: Option<&Log>,
         resume: (Option<PeerSession>, Option<PeerSession>),
     ) -> Link {
+        connect_on(a, b, cap, log, resume, None)
+    }
+
+    /// [`connect`], both ends on `clock` when one is given.
+    fn connect_on(
+        a: &Node,
+        b: &Node,
+        cap: usize,
+        log: Option<&Log>,
+        resume: (Option<PeerSession>, Option<PeerSession>),
+        clock: Option<Arc<dyn Clock>>,
+    ) -> Link {
         let (a_tx, a_rx) = mpsc::channel(cap);
         let (b_tx, b_rx) = mpsc::channel(cap);
         let (a_in, b_in);
@@ -1676,7 +1729,9 @@ mod tests {
                 Arc::clone(&me.port),
                 me.wake.subscribe(),
                 Arc::clone(&me.wake),
-                Arc::new(SystemClock::new()),
+                clock
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(SystemClock::new())),
                 cfg,
                 resume,
                 stop_rx.clone(),
@@ -3296,8 +3351,8 @@ mod tests {
     }
 
     /// A device fetching a stranger `K` by PERSON_ROWS (`fetch_person_from`)
-    /// ends holding `K`'s rows of every family offered, though none names an
-    /// identity of the device: asked for is required.
+    /// ends holding `K`'s key-plane rows, though none names an identity of
+    /// the device: asked for is required. Unasked, they are not sent.
     #[tokio::test]
     async fn a_device_fetching_a_stranger_by_person_rows_holds_the_strangers_rows() {
         use crate::mesh::person_rows::OfferBook;
@@ -3305,8 +3360,7 @@ mod tests {
         let k: Vec<StatementId> = [
             "key:record",
             "identity:occurrence",
-            "scores:test",
-            "consent:.kind",
+            "ownership:.relation:.target_kind:.version",
         ]
         .iter()
         .map(|fam| put_row(&s, &facts(true, "urn:k", &["urn:k"], fam), fam).0)
@@ -3406,8 +3460,8 @@ mod tests {
     /// (CIRISEdge#1131 review), over a seat:
     /// - the accord: a halt invocation and a mesh config row, written at the
     ///   seat after the link is up, naming none of the device's identities;
-    /// - the seat's own occurrence (its key plane), but not a seat row of
-    ///   another family;
+    /// - the seat's own occurrence (its key plane), and a seat row of
+    ///   another family (the rule narrows the key plane only);
     /// - the owner's key record and ownership row authored by ANOTHER of the
     ///   owner's nodes;
     /// - a consent row of the owner naming contact `C`, with `C`'s key record
@@ -3517,15 +3571,19 @@ mod tests {
             want.is_subset(&d.ids())
         })
         .await;
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let held = d.ids();
+        // The rule narrows the key plane only: rows placed for everyone of
+        // any other family move as their audience allows, as before, and
+        // the ones naming none of the device's identities are counted.
+        want.extend([seat_other, c_post]);
+        until("rows off the key plane reach the device as before", || {
+            want.is_subset(&d.ids())
+        })
+        .await;
         assert!(
-            !held.contains(&seat_other),
-            "a seat row off the key plane is not required"
-        );
-        assert!(
-            !held.contains(&c_post),
-            "a party's rows off the key plane are not required"
+            s.counters
+                .get(crate::mesh::replicate::TOKEN_ADVERTISE_COMMONS_UNNAMED)
+                >= 3,
+            "the halt, the config row and the party's post are counted"
         );
         let _ = link.stop.send(true);
     }
@@ -3593,6 +3651,125 @@ mod tests {
             assert!(!b.ids().contains(id));
             assert_eq!(haves_naming(&l, &b.peer, *id), 0);
         }
+        let _ = link.stop.send(true);
+    }
+
+    /// Any node offers a seat everything it holds that the seat may receive:
+    /// the rule narrows what a node that is not a seat is sent, never what a
+    /// seat is. A device holding key records the seat lacks (learned from a
+    /// contact that never linked to a seat) carries them to the seat.
+    /// Would catch a rule that narrowed the way to a seat and left rows only
+    /// devices hold out of the federation.
+    #[tokio::test]
+    async fn a_device_offers_a_seat_everything_it_holds() {
+        let (s, d) = seat_and_device();
+        let mut held = Vec::new();
+        for i in 0..20 {
+            let x = format!("urn:met{i}");
+            held.push(put_row(&d, &facts(true, &x, &[&x], "key:record"), "rec").0);
+        }
+        let link = connect(&s, &d, 64, None, (None, None));
+        until("the seat holds every record the device held", || {
+            held.iter().all(|id| s.ids().contains(id))
+        })
+        .await;
+        assert_eq!(
+            d.counters
+                .get(crate::mesh::replicate::TOKEN_ADVERTISE_NOT_REQUIRED),
+            0
+        );
+        assert_eq!(d.counters.get(required::TOKEN_REACH_SEAT_LINK), 1);
+        let _ = link.stop.send(true);
+    }
+
+    /// What this node asked for is requested whichever session the row
+    /// arrives on: an id one of its fetches offered (here queued for another
+    /// peer, as after a link that dropped between the offer and the row), and
+    /// any key-plane row naming an identity it fetched (a voice admitted at
+    /// the peer after the fetch passed its place comes by ordinary
+    /// replication). Everything else of the flood is still not applied.
+    /// Would catch a contact add lost to a link flap: the session that took
+    /// the offer is gone, and the next one judged the row not required.
+    #[tokio::test]
+    async fn a_row_this_node_asked_for_is_taken_whichever_session_it_arrives_on() {
+        use crate::mesh::person_rows::OfferBook;
+        let (old, d) = (node("urn:oldseat"), node("urn:device"));
+        d.mem.set_serve_seats(vec![PeerRef::new("urn:someseat")]);
+        d.mem.set_own_node(d.peer.clone(), &[]);
+        let mut tier = Vec::new();
+        for i in 0..10 {
+            let a = format!("urn:author{i}");
+            tier.push(put_row(&old, &facts(true, &a, &[&a], "key:record"), "rec").0);
+        }
+        let book = OfferBook::new();
+        let wake = book.session_up(&old.peer);
+        book.ask_about("urn:author2");
+        book.offer(&PeerRef::new("urn:elsewhere"), &[(tier[4], 0)], 0);
+        *d.offers.lock().unwrap() = Some(OfferFeed {
+            book: Arc::clone(&book),
+            wake,
+        });
+        let link = connect(&old, &d, 64, None, (None, None));
+        let want: BTreeSet<StatementId> = [tier[2], tier[4]].into();
+        until("the device holds the two rows it asked for", || {
+            d.ids() == want
+        })
+        .await;
+        until("every other row was judged", || {
+            d.counters
+                .get(crate::mesh::replicate::TOKEN_ROW_NOT_REQUIRED)
+                >= 8
+        })
+        .await;
+        assert_eq!(d.ids(), want, "nothing it did not ask for was applied");
+        let _ = link.stop.send(true);
+    }
+
+    /// A reading of the rule that the store could not answer leaves the whole
+    /// diff, is counted, and is tried again: once the store names its seats
+    /// the link is narrowed for as long as it lives.
+    /// Would catch a transient read failure at link-up that left a link
+    /// diffing the whole key directory until it dropped.
+    #[tokio::test]
+    async fn a_reading_the_store_could_not_answer_is_tried_again() {
+        let (s, d) = (node("urn:seat"), node("urn:device"));
+        d.mem.set_serve_seats(vec![s.peer.clone()]);
+        d.mem.set_own_node(d.peer.clone(), &[]);
+        let clock = Arc::new(ManualClock::new(1_000));
+        let l = log();
+        let link = connect_on(
+            &s,
+            &d,
+            64,
+            Some(&l),
+            (None, None),
+            Some(Arc::clone(&clock) as Arc<dyn Clock>),
+        );
+        let early = put_row(&s, &facts(true, "urn:x1", &["urn:x1"], "key:record"), "rec").0;
+        until("the unread link still offers the whole plane", || {
+            haves_naming(&l, &d.peer, early) >= 1
+        })
+        .await;
+        assert_eq!(s.counters.get(required::TOKEN_REACH_UNAVAILABLE), 1);
+        assert_eq!(
+            s.counters
+                .get(crate::mesh::replicate::TOKEN_ADVERTISE_NOT_REQUIRED),
+            0
+        );
+        // The store can name its seats now; the wait passes.
+        s.mem.set_serve_seats(vec![s.peer.clone()]);
+        s.mem.set_own_node(s.peer.clone(), &[]);
+        clock.advance(required::REACH_REFRESH_MS * 2 + 1);
+        let late = put_row(&s, &facts(true, "urn:x2", &["urn:x2"], "key:record"), "rec").0;
+        until("the link is narrowed", || {
+            s.counters
+                .get(crate::mesh::replicate::TOKEN_ADVERTISE_NOT_REQUIRED)
+                >= 1
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(haves_naming(&l, &d.peer, late), 0, "a Have named the row");
+        assert!(!d.ids().contains(&late));
         let _ = link.stop.send(true);
     }
 

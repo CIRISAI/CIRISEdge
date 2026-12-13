@@ -1,41 +1,56 @@
-//! The required set: which rows placed for everyone a peer is sent, and which
-//! such rows this node takes (CC 5.2, CIRISEdge#1131).
+//! The required set: which key-plane rows placed for everyone a peer is
+//! sent, and which such rows this node takes (CC 5.2, CIRISEdge#1131).
 //!
 //! CC 5.2: a row moves when it is requested, or required, and appropriate.
 //! An automatic diff is not a request. A seat offers a person's node only the
 //! rows it requires or that are appropriate to it, and seats run
 //! anti-entropy over the commons among themselves. The store's audience read
-//! answers `Yes` to any peer for a row placed for everyone (the commons and
-//! the key plane), so the audience alone sent a fresh phone the whole
-//! federation tier: tens of thousands of statements, each a hybrid verify
-//! and a write on the phone.
+//! answers `Yes` to any peer for a row placed for everyone, so the audience
+//! alone sent a fresh phone the whole key directory of the federation: tens
+//! of thousands of statements, each a hybrid verify and a write on the
+//! phone.
 //!
-//! **Who diffs the whole tier.** Two serve seats of the bundle in force
-//! (`StorePort::serve_seats`). Every other link is narrowed, both ways.
+//! **What the rule narrows.** The key plane only: `key:*`, `identity:*` and
+//! `ownership:*` rows placed for everyone (stated `cohort_scope` absent,
+//! `federation`, `species` or `biosphere`, addressed to no one). That is the
+//! directory that grows with the federation, and the whole of the field
+//! flood. Every other row moves as its audience allows, as before: a row not
+//! placed for everyone, any revocation, and every family off the key plane
+//! (the accord and its invocations, root grants, mesh config, consent,
+//! capacity, provenance and the rest). `mesh_advertise_commons_unnamed`
+//! counts the rows of those families that name none of a peer's identities,
+//! to size narrowing them later.
 //!
-//! **What a peer requires**, read from what this store holds: rows naming
-//! (`iss`, `sub`, `author`, addressee) one of the peer's identities (the
-//! node, its live owner, the person its key acts for, that person's live
-//! devices), this node's own identities (the peer is linked to it), and the
-//! serve seats; and the signer proofs of what it is sent: each signer of a
-//! row advertised to the peer joins its set, and the rows held about that
-//! signer on the key plane (`person_rows`, the store's own audience read)
-//! are offered. A revocation spreads to everyone. A row not placed for
-//! everyone is left to its audience, as before. A contact's or a room
-//! member's identity rows that this store cannot tie to the peer come
-//! through PERSON_ROWS, on demand.
+//! **Who is sent the whole key plane.** A serve seat of the bundle in force
+//! (`StorePort::serve_seats`): any node advertises a seat everything its
+//! audience allows, and a seat takes it. Every other peer is narrowed.
+//!
+//! **What a peer requires**, read from what this store holds: key-plane rows
+//! naming (`iss`, `sub`, `author`, addressee) one of the peer's identities
+//! (the node, its live owner, the person its key acts for, that person's
+//! live devices), this node's own identities (the peer is linked to it), or
+//! a serve seat; and the proofs of what it is sent: the signer of each row
+//! advertised to the peer joins its set, with every party a row naming one
+//! of the peer's or this node's identities names (the other side of a
+//! consent or a contact), and the rows held about each on the key plane
+//! (`person_rows`, the store's own audience read) are offered. A contact's or
+//! a room member's key-plane rows that this store cannot tie to the peer and
+//! that no row sent in the session names come through PERSON_ROWS, on
+//! demand.
 //!
 //! **What this node takes** (when it is not a seat): from an automatic
-//! `Have`, a row placed for everyone that names none of its required
-//! identities (its own, the peer's, the seats', the signers of the rows it
-//! received on this link), that is not a revocation, and that no PERSON_ROWS
-//! answer offered is not applied: no verify, no write. A `Have` names no
-//! row facts, so that row has crossed the link once; its id is remembered
-//! (bounded) and a later `Have` naming it is not wanted again. When a later
-//! row's signer is one it names, it is offered again, and taken.
+//! `Have`, a key-plane row placed for everyone that names none of its
+//! required identities (its own, the peer's, the seats', the signers and
+//! named parties of the rows it received on this link), that is not a
+//! revocation, and that no PERSON_ROWS answer offered is not applied: no
+//! verify, no write. A `Have` names no row facts, so that row has crossed
+//! the link once; its id is remembered (bounded) and a later `Have` naming
+//! it is not wanted again in the session. When a later row's signer is one
+//! it names, it is applied from the bytes kept, or offered again and taken.
 //!
 //! A store that cannot name its seats (`Unavailable`) keeps the whole diff
-//! both ways, as before this rule.
+//! both ways, as before this rule; the reading is tried again while the
+//! link lives.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -45,11 +60,18 @@ use super::replicate::ReachSet;
 use crate::store_port::{PeerRef, RowFacts, StatementId, StorePort};
 
 /// The least time between two readings of a link's required set, in
-/// milliseconds, while the store changes.
+/// milliseconds, while the store changes. A reading that finds nothing new
+/// doubles the wait, up to [`REACH_REFRESH_MAX_MS`]; one that finds
+/// something, and a row admitted from the peer, bring it back to this.
 pub const REACH_REFRESH_MS: u64 = 30_000;
 
-/// Most ids of rows not taken that a session remembers.
-pub const MAX_SKIPPED: usize = 16_384;
+/// The longest wait between two readings of a link's required set.
+pub const REACH_REFRESH_MAX_MS: u64 = 900_000;
+
+/// Most ids of rows not taken that a session remembers. Above the key
+/// directory a peer on an older release sends whole, so a proof that came
+/// before the row it proves is still found.
+pub const MAX_SKIPPED: usize = 32_768;
 
 /// Most ids a PERSON_ROWS answer offered that a session remembers as asked
 /// for.
@@ -99,14 +121,14 @@ pub const TOKEN_SIGNERS_FULL: &str = "mesh_reach_signers_full";
 /// One link's reading of the rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reach {
-    /// Both ends are serve seats: the whole diff, both ways.
-    pub full: bool,
+    /// The peer is a serve seat: it is advertised everything its audience
+    /// allows.
+    pub peer_seat: bool,
     /// This node is a serve seat: it takes whatever its audience allows.
     pub self_seat: bool,
-    /// The peer's identities and this node's: their rows are required
-    /// whatever the family.
+    /// The peer's identities and this node's.
     pub people: Vec<Arc<str>>,
-    /// The serve seats: their key-plane rows are required.
+    /// The serve seats.
     pub seats: Vec<Arc<str>>,
 }
 
@@ -140,12 +162,12 @@ pub async fn read_reach(store: &dyn StorePort, peer: &PeerRef) -> Option<Reach> 
     for n in own.iter().flat_map(|o| o.names.iter()) {
         push(n);
     }
-    // A seat matches on the key plane only, even when it is the peer or this
-    // node: a seat's other rows are not every device's.
+    // A seat is not one of the people, even when it is the peer or this
+    // node: the parties a seat's rows name are not every device's.
     let seats: Vec<Arc<str>> = seats.iter().map(|s| Arc::clone(&s.0)).collect();
     people.retain(|n| !seats.contains(n));
     Some(Reach {
-        full: self_seat && peer_seat,
+        peer_seat,
         self_seat,
         people,
         seats,
@@ -257,7 +279,8 @@ impl Intake {
         };
         // A revocation is never refused here: a key whose revocation is
         // missing reads as live (fails open), where a missing record only
-        // fails closed. Nor is the accord, nor a row asked for.
+        // fails closed. Nor is any row off the key plane, nor a row asked
+        // for.
         let required = self.requested.contains(&id) || self.set.requires(f);
         if !required {
             self.skip(id, f);

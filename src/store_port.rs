@@ -817,19 +817,6 @@ pub fn is_key_plane_family(family: &str) -> bool {
         || family.starts_with("ownership:")
 }
 
-/// Whether a family header is of the accord every node takes, whoever it
-/// names: accord rows and their invocations (`accord:*`), root and trust
-/// grants (`trust:*`), mesh configuration (`mesh_config:*`) and a seat's
-/// transport re-bind (`transport:*`). The genesis bundle itself is an
-/// object: it travels in the accord window of every link, not the feed.
-#[must_use]
-pub fn is_accord_family(family: &str) -> bool {
-    family.starts_with("accord:")
-        || family.starts_with("trust:")
-        || family.starts_with("mesh_config:")
-        || family.starts_with("transport:")
-}
-
 /// Whether a family header names a revocation.
 #[must_use]
 pub fn is_revocation_family(family: &str) -> bool {
