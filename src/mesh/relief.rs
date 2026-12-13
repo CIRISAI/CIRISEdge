@@ -1,5 +1,5 @@
-//! Seat relief (CIRISEdge#1108, CC 5.4.3 rc24): the self-reports a referrer
-//! keeps, who it may name, and in what order.
+//! Seat relief (CIRISEdge#1108, CC 5.4.3 and 5.2, rc24 at c04f7bf8): the
+//! self-reports a referrer keeps, who it may name, and in what order.
 //!
 //! A pure core: no I/O, no clock (time comes in as `now_ms`), every table
 //! bounded. The design is `docs/design/SEAT_RELIEF_REFERRALS.md`.
@@ -10,11 +10,13 @@
 //! free-slot report older than 600 seconds makes no node eligible"
 //! ([`SLOT_REPORT_FRESH_MS`]); neither does a report of no free slot.
 //!
-//! **Eligibility.** A node may be named when it is a relay candidate (the
-//! store's [`RelayCandidate`] list, or, while the store cannot answer it, a
-//! serve seat on the roster: edge never infers a relay offer), its report
-//! makes it eligible, and it is neither the asker nor this node. The caller
-//! adds the last test: the store holds a usable route for it.
+//! **Eligibility.** A node may be named when it is announced (the store's
+//! [`RelayCandidate`] list; while the store cannot answer it, a serve seat on
+//! the roster: edge never infers a relay offer), it offers relay with a fresh
+//! report of a free slot (a node reports slots only while it offers relay),
+//! it is not listed as anonymous, and it is neither the asker nor this node.
+//! Owner, class and the opt-out marker are information only. The caller adds
+//! the last test: the store holds a usable route for it.
 //!
 //! **Order.** "A referrer never orders the nodes it names by what they report
 //! of themselves. It takes the eligible nodes in turn, or in an order it seeds
@@ -42,6 +44,13 @@ pub const SLOT_TABLE_MAX: usize = 4_096;
 
 /// Count: a peer's free-slot report was kept.
 pub const TOKEN_SLOT_REPORT: &str = "mesh_relief_slot_report";
+/// Count: a new peer's report was not kept, the table being full of fresh
+/// reports. A fresh report is never pushed out for a newcomer (the
+/// rate limiter's rule: neither the oldest nor the newest is charged).
+pub const TOKEN_SLOT_TABLE_FULL: &str = "mesh_relief_slot_table_full";
+/// Count: a relay offer from an anonymous identity was refused (CC 5.4.6:
+/// it proxies and relays nothing).
+pub const TOKEN_SLOT_ANONYMOUS: &str = "mesh_relief_slot_report_anonymous";
 /// Count: reports older than [`SLOT_REPORT_FRESH_MS`] were dropped (by the
 /// number dropped).
 pub const TOKEN_SLOT_STALE: &str = "mesh_relief_slot_stale";
@@ -77,8 +86,16 @@ pub const TOKEN_REFERRAL_MALFORMED: &str = "mesh_relief_referral_malformed";
 /// Count (by amount): row ids a referral named that this node did not hold,
 /// handed to the referring peer's replication session.
 pub const TOKEN_REFERRAL_ROWS_OFFERED: &str = "mesh_relief_referral_rows_offered";
-/// Count: a class 2 `Want` was answered `Miss` because the relief lever is on.
+/// Count: a class 2 `Want` was answered `Miss` because the relief lever is on
+/// and a referral could name a node.
 pub const TOKEN_PULL_SHED: &str = "mesh_relief_pull_shed";
+/// Count: a shed pull's referral came out empty at the store (no usable route
+/// or no row the asker may have), so the asker is served from then on for
+/// the window. Its next want is served.
+pub const TOKEN_SHED_UNREFERRED: &str = "mesh_relief_shed_unreferred";
+/// Count: a `CSHR` (a referral inline, before a shaping refusal) arrived and
+/// was kept.
+pub const TOKEN_SHAPE_REFERRAL_RECEIVED: &str = "mesh_shape_referral_received";
 /// Count: the store cannot list relay candidates; only the roster's seats
 /// are candidates until it can.
 pub const TOKEN_CANDIDATES_UNAVAILABLE: &str = "mesh_relief_candidates_unavailable";
@@ -110,10 +127,29 @@ impl SlotEntry {
     }
 }
 
-/// The peers' last free-slot reports, bounded at [`SLOT_TABLE_MAX`].
+/// What [`SlotTable::record`] did with a report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recorded {
+    /// Kept (a peer's new report replaces its last).
+    Kept,
+    /// Not kept: a new peer, and every report held is fresh.
+    Full,
+    /// Not kept: the peer is listed as an anonymous identity.
+    Anonymous,
+}
+
+/// The peers' last free-slot reports, bounded at [`SLOT_TABLE_MAX`] (about
+/// 1 MiB at the bound). Memory only: no report is written to the store.
+///
+/// A report costs `O(log n)` in the table's size, never a scan: an index by
+/// arrival time finds the oldest report. When the table is full a new peer
+/// takes the place of a stale report only; with every report fresh it is
+/// refused and counted, so a flood of new identities cannot push out the
+/// live reports already held.
 #[derive(Debug, Default, Clone)]
 pub struct SlotTable {
     map: HashMap<PeerRef, SlotEntry>,
+    by_age: BTreeSet<(u64, PeerRef)>,
 }
 
 impl SlotTable {
@@ -124,18 +160,30 @@ impl SlotTable {
     }
 
     /// Keep `peer`'s report, replacing its last one. A new peer in a full
-    /// table pushes out the oldest report.
-    pub fn record(&mut self, peer: PeerRef, free_slots: u8, inbound_dials: u16, now_ms: u64) {
-        if !self.map.contains_key(&peer) && self.map.len() >= SLOT_TABLE_MAX {
-            if let Some(oldest) = self
-                .map
-                .iter()
-                .min_by(|a, b| a.1.at_ms.cmp(&b.1.at_ms).then_with(|| a.0.cmp(b.0)))
-                .map(|(p, _)| p.clone())
-            {
-                self.map.remove(&oldest);
-            }
+    /// table takes the place of the oldest report if that one is stale, and
+    /// is refused otherwise.
+    pub fn record(
+        &mut self,
+        peer: PeerRef,
+        free_slots: u8,
+        inbound_dials: u16,
+        now_ms: u64,
+    ) -> Recorded {
+        if let Some(old) = self.map.get(&peer) {
+            self.by_age.remove(&(old.at_ms, peer.clone()));
+        } else if self.map.len() >= SLOT_TABLE_MAX {
+            let stale = self
+                .by_age
+                .first()
+                .filter(|(at, _)| now_ms.saturating_sub(*at) > SLOT_REPORT_FRESH_MS)
+                .cloned();
+            let Some(oldest) = stale else {
+                return Recorded::Full;
+            };
+            self.by_age.remove(&oldest);
+            self.map.remove(&oldest.1);
         }
+        self.by_age.insert((now_ms, peer.clone()));
         self.map.insert(
             peer,
             SlotEntry {
@@ -144,6 +192,7 @@ impl SlotTable {
                 at_ms: now_ms,
             },
         );
+        Recorded::Kept
     }
 
     /// `peer`'s report, fresh or not.
@@ -165,11 +214,19 @@ impl SlotTable {
             .filter(move |(_, e)| e.makes_eligible(now_ms))
     }
 
-    /// Drop every report older than [`SLOT_REPORT_FRESH_MS`]; returns how many.
+    /// Drop every report older than [`SLOT_REPORT_FRESH_MS`]; returns how
+    /// many. Costs the number dropped, from the age index.
     pub fn prune(&mut self, now_ms: u64) -> usize {
-        let before = self.map.len();
-        self.map.retain(|_, e| e.is_fresh(now_ms));
-        before - self.map.len()
+        let mut n = 0;
+        while let Some((at, peer)) = self.by_age.first().cloned() {
+            if now_ms.saturating_sub(at) <= SLOT_REPORT_FRESH_MS {
+                break;
+            }
+            self.by_age.remove(&(at, peer.clone()));
+            self.map.remove(&peer);
+            n += 1;
+        }
+        n
     }
 
     /// Reports held, fresh or not.
@@ -188,18 +245,21 @@ impl SlotTable {
 /// Where a node's place as a candidate comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Candidacy {
-    /// Why it may be named.
+    /// Why it is listed (information only).
     pub kind: RelayKind,
-    /// Its hardware class.
+    /// Its device class (information only, but for the supply share).
     pub device_class: DeviceClass,
+    /// The store lists it as an anonymous identity: its relay offer is
+    /// refused.
+    pub anonymous: bool,
 }
 
 impl Candidacy {
-    /// Whether its slots count as a home's or a server's for the supply share.
+    /// Whether its slots count as a home's or a server's for the supply share:
+    /// every class but a phone's.
     #[must_use]
     pub const fn is_home_or_server(&self) -> bool {
-        matches!(self.device_class, DeviceClass::Home | DeviceClass::Server)
-            || matches!(self.kind, RelayKind::ServeSeat)
+        !matches!(self.device_class, DeviceClass::Phone)
     }
 }
 
@@ -231,6 +291,8 @@ pub struct Referrer {
     candidates: Option<HashMap<PeerRef, Candidacy>>,
     seats: BTreeSet<PeerRef>,
     referred: HashMap<PeerRef, u64>,
+    /// Askers a shed could not refer, served for the window.
+    unreferable: HashMap<PeerRef, u64>,
 }
 
 /// The place of `node` in the order `seed` makes.
@@ -260,12 +322,29 @@ impl Referrer {
             candidates: None,
             seats: BTreeSet::new(),
             referred: HashMap::new(),
+            unreferable: HashMap::new(),
         }
     }
 
-    /// Keep `peer`'s free-slot report.
-    pub fn record(&mut self, peer: PeerRef, free_slots: u8, inbound_dials: u16, now_ms: u64) {
-        self.slots.record(peer, free_slots, inbound_dials, now_ms);
+    /// Keep `peer`'s free-slot report (its relay offer: a node reports slots
+    /// only while it offers relay). A peer the store lists as anonymous is
+    /// refused.
+    pub fn record(
+        &mut self,
+        peer: PeerRef,
+        free_slots: u8,
+        inbound_dials: u16,
+        now_ms: u64,
+    ) -> Recorded {
+        if self
+            .candidates
+            .as_ref()
+            .and_then(|m| m.get(&peer))
+            .is_some_and(|c| c.anonymous)
+        {
+            return Recorded::Anonymous;
+        }
+        self.slots.record(peer, free_slots, inbound_dials, now_ms)
     }
 
     /// Drop the reports older than the window; returns how many.
@@ -291,6 +370,7 @@ impl Referrer {
                         Candidacy {
                             kind: c.kind,
                             device_class: c.device_class,
+                            anonymous: c.facts.anonymous,
                         },
                     )
                 })
@@ -323,8 +403,10 @@ impl Referrer {
             None => self.seats.contains(node).then_some(Candidacy {
                 kind: RelayKind::ServeSeat,
                 device_class: DeviceClass::Server,
+                anonymous: false,
             }),
         }
+        .filter(|c| !c.anonymous)
     }
 
     /// Every eligible node at `now` but `exclude`, in the seeded order.
@@ -398,21 +480,84 @@ impl Referrer {
     /// Book a referral sent to `asker` now. The table is bounded at
     /// [`REFERRED_MAX`]: expired entries go first, then the oldest.
     pub fn book_referral(&mut self, asker: &PeerRef, now_ms: u64) {
-        if !self.referred.contains_key(asker) && self.referred.len() >= REFERRED_MAX {
-            self.referred
-                .retain(|_, t| now_ms.saturating_sub(*t) < REFERRAL_REPEAT_MS);
-            if self.referred.len() >= REFERRED_MAX {
-                if let Some(oldest) = self
-                    .referred
-                    .iter()
-                    .min_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)))
-                    .map(|(p, _)| p.clone())
-                {
-                    self.referred.remove(&oldest);
-                }
+        book_window(&mut self.referred, asker, now_ms);
+    }
+
+    /// Whether a shed pull from `asker` could carry a referral now: no shed
+    /// of it came out empty inside the window, and some node is eligible.
+    /// With none, the pull is served ("a shed with an empty referral set
+    /// serves"). A shed is not held by the one-per-window rule: every shed
+    /// pull carries its referral, as every shed must.
+    #[must_use]
+    pub fn can_refer(&self, asker: &PeerRef, me: &PeerRef, now_ms: u64) -> bool {
+        if self
+            .unreferable
+            .get(asker)
+            .is_some_and(|t| now_ms.saturating_sub(*t) < REFERRAL_REPEAT_MS)
+        {
+            return false;
+        }
+        self.slots
+            .eligible_peers(now_ms)
+            .any(|(p, _)| p != asker && p != me && self.candidacy(p).is_some())
+    }
+
+    /// A shed of `asker` found no node to name at the store: serve it for the
+    /// window.
+    pub fn hold_unreferable(&mut self, asker: &PeerRef, now_ms: u64) {
+        book_window(&mut self.unreferable, asker, now_ms);
+    }
+}
+
+/// Stamp `key` at `now` in a table bounded at [`REFERRED_MAX`]: expired
+/// entries go first, then the oldest.
+fn book_window(m: &mut HashMap<PeerRef, u64>, key: &PeerRef, now_ms: u64) {
+    if !m.contains_key(key) && m.len() >= REFERRED_MAX {
+        m.retain(|_, t| now_ms.saturating_sub(*t) < REFERRAL_REPEAT_MS);
+        if m.len() >= REFERRED_MAX {
+            if let Some(oldest) = m
+                .iter()
+                .min_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)))
+                .map(|(p, _)| p.clone())
+            {
+                m.remove(&oldest);
             }
         }
-        self.referred.insert(asker.clone(), now_ms);
+    }
+    m.insert(key.clone(), now_ms);
+}
+
+// ---------------------------------------------------------------- the lever
+
+/// The relief lever (`relief.shed_pulls`): a lease the host pulls, as every
+/// shed lever is ([`crate::load_levers`]). While it holds, a class 2 `Want`
+/// from a peer that is not a serve seat is answered `Miss` and a referral,
+/// and only when the referral can name a node: with no eligible node the
+/// pull is served. A pull holds at most [`crate::load_levers::LEASE_MAX`];
+/// a host that stops renewing leaves the node serving. Off at start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShedLease {
+    until_ms: u64,
+}
+
+impl ShedLease {
+    /// Pull for `lease_ms` from `now` (renewing), at most the lever lease
+    /// bound; `0` releases. Returns the lease held, in milliseconds.
+    pub fn pull(&mut self, now_ms: u64, lease_ms: u64) -> u64 {
+        let max = u64::try_from(crate::load_levers::LEASE_MAX.as_millis()).unwrap_or(u64::MAX);
+        let held = lease_ms.min(max);
+        self.until_ms = if held == 0 {
+            0
+        } else {
+            now_ms.saturating_add(held)
+        };
+        held
+    }
+
+    /// Whether the lever holds at `now`.
+    #[must_use]
+    pub const fn on(&self, now_ms: u64) -> bool {
+        now_ms < self.until_ms
     }
 }
 
@@ -422,14 +567,11 @@ impl Referrer {
 /// recommendation (a mean exposure of about 8 minutes).
 pub const DEFAULT_REVOCATION_CHECK_MS: u64 = 900_000;
 
-/// What `MeshConfig.relief` sets.
+/// What `MeshConfig.relief` sets. The relief lever is not here: it is a
+/// lease the host pulls ([`ShedLease`], `MeshHandle::pull_shed_pulls`), never
+/// a setting left on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReliefConfig {
-    /// The relief lever at start: while on, a class 2 `Want` from a peer that
-    /// is not a serve seat is answered `Miss` and a referral. Classes 0 and 1
-    /// are always served. Off by default; the host moves it with
-    /// `MeshHandle::set_seat_relief`.
-    pub shed_pulls: bool,
     /// The time between two revocation checks, in milliseconds; `0` turns the
     /// check off.
     pub revocation_check_interval_ms: u64,
@@ -438,7 +580,6 @@ pub struct ReliefConfig {
 impl Default for ReliefConfig {
     fn default() -> Self {
         Self {
-            shed_pulls: false,
             revocation_check_interval_ms: DEFAULT_REVOCATION_CHECK_MS,
         }
     }
@@ -843,23 +984,35 @@ mod tests {
         assert!(t.eligible(&pr(1), 0).is_some());
     }
 
-    /// Catches a table that grows without bound, or evicts a fresh report
-    /// before an older one.
+    /// Catches a table that grows without bound, a flood of new identities
+    /// that pushes out live reports, a stale report kept over a newcomer, or
+    /// an age index that drifts from the table (a renewed report must not
+    /// be pruned on its old time).
     #[test]
-    fn the_table_is_bounded_and_evicts_the_oldest_report() {
+    fn the_table_is_bounded_and_a_newcomer_takes_only_a_stale_place() {
         let mut t = SlotTable::new();
         for n in 0..u32::try_from(SLOT_TABLE_MAX).unwrap() {
-            t.record(pr(n), 1, 0, 10 + u64::from(n));
+            assert_eq!(t.record(pr(n), 1, 0, 10 + u64::from(n)), Recorded::Kept);
         }
         assert_eq!(t.len(), SLOT_TABLE_MAX);
-        t.record(pr(999_999), 1, 0, 50_000);
+        // Every report fresh: the newcomer is refused and nothing moves.
+        assert_eq!(t.record(pr(999_999), 1, 0, 50_000), Recorded::Full);
         assert_eq!(t.len(), SLOT_TABLE_MAX);
-        assert!(t.get(&pr(0)).is_none(), "the oldest went");
-        assert!(t.get(&pr(1)).is_some() && t.get(&pr(999_999)).is_some());
-        // Replacing a held peer evicts nobody.
-        t.record(pr(5), 2, 0, 60_000);
+        assert!(t.get(&pr(0)).is_some() && t.get(&pr(999_999)).is_none());
+        // Replacing a held peer evicts nobody, and renews its age.
+        assert_eq!(t.record(pr(0), 2, 0, 700_000), Recorded::Kept);
         assert_eq!(t.len(), SLOT_TABLE_MAX);
-        assert!(t.get(&pr(1)).is_some());
+        // Peer 1's report (at 11) is stale at 700_012: the newcomer takes its
+        // place, and only its.
+        assert_eq!(t.record(pr(999_999), 1, 0, 700_012), Recorded::Kept);
+        assert!(t.get(&pr(1)).is_none());
+        assert!(t.get(&pr(0)).is_some() && t.get(&pr(2)).is_some());
+        assert_eq!(t.len(), SLOT_TABLE_MAX);
+        // Peer 0 was renewed at 700_000: a prune at 700_012 keeps it.
+        let dropped = t.prune(700_012);
+        assert_eq!(dropped, SLOT_TABLE_MAX - 2);
+        assert!(t.get(&pr(0)).is_some() && t.get(&pr(999_999)).is_some());
+        assert_eq!(t.map.len(), t.by_age.len());
     }
 
     /// Catches a prune that keeps a stale report or drops a fresh one.
@@ -874,10 +1027,11 @@ mod tests {
     }
 
     fn cand(n: u32, kind: RelayKind, class: DeviceClass) -> RelayCandidate {
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&n.to_be_bytes());
         RelayCandidate {
             node: pr(n),
-            kind,
-            device_class: class,
+            ..RelayCandidate::announced(id, kind, class)
         }
     }
 
@@ -905,15 +1059,14 @@ mod tests {
         // No store answer: only the roster seat.
         assert_eq!(names(&r.pick(None, &me(), 1_000)), vec![pr(5)]);
         r.set_candidates(Some(vec![
-            cand(1, RelayKind::Home, DeviceClass::Home),
+            cand(1, RelayKind::Home, DeviceClass::Laptop),
             cand(2, RelayKind::Home, DeviceClass::Phone),
             cand(3, RelayKind::ServeSeat, DeviceClass::Server),
-            cand(7, RelayKind::Home, DeviceClass::Home),
-            cand(8, RelayKind::Home, DeviceClass::Home),
+            cand(7, RelayKind::Home, DeviceClass::Laptop),
+            cand(8, RelayKind::Home, DeviceClass::Laptop),
             RelayCandidate {
                 node: me(),
-                kind: RelayKind::ServeSeat,
-                device_class: DeviceClass::Server,
+                ..cand(99, RelayKind::ServeSeat, DeviceClass::Server)
             },
         ]));
         let now = 1 + SLOT_REPORT_FRESH_MS;
@@ -924,16 +1077,18 @@ mod tests {
         assert_eq!(got, vec![pr(1), pr(2)]);
     }
 
-    /// Catches an order led by what nodes report of themselves: the same
+    /// Witnesses `CLM-referral-order-not-self-report` (CC 5.4.3, rc24
+    /// c04f7bf8): "A referrer never orders the nodes it names by what they
+    /// report of themselves." Catches an order led by a self-report: the same
     /// eligible set must be named in the same order whatever slots and dials
     /// each reports, and a different seed must be able to order it otherwise.
     #[test]
-    fn the_order_is_seeded_and_never_follows_a_self_report() {
+    fn clm_referral_order_not_self_report_the_order_is_seeded() {
         let run = |seed: [u8; 32], loud: bool| {
             let mut r = Referrer::new(seed);
             r.set_candidates(Some(
                 (1..=8)
-                    .map(|n| cand(n, RelayKind::Home, DeviceClass::Home))
+                    .map(|n| cand(n, RelayKind::Home, DeviceClass::Laptop))
                     .collect(),
             ));
             for n in 1..=8u32 {
@@ -971,7 +1126,7 @@ mod tests {
         let mut r = Referrer::new([1; 32]);
         r.set_candidates(Some(
             (1..=5)
-                .map(|n| cand(n, RelayKind::Home, DeviceClass::Home))
+                .map(|n| cand(n, RelayKind::Home, DeviceClass::Laptop))
                 .collect(),
         ));
         for n in 1..=5 {
@@ -997,9 +1152,9 @@ mod tests {
         let mut r = Referrer::new([0; 32]);
         assert_eq!(r.supply_milli(0), None);
         r.set_candidates(Some(vec![
-            cand(1, RelayKind::Home, DeviceClass::Home),
+            cand(1, RelayKind::Home, DeviceClass::Laptop),
             cand(2, RelayKind::Home, DeviceClass::Phone),
-            cand(3, RelayKind::ServeSeat, DeviceClass::Other),
+            cand(3, RelayKind::ServeSeat, DeviceClass::Service),
         ]));
         r.record(pr(1), 1, 0, 0);
         r.record(pr(2), 6, 0, 0);
@@ -1008,6 +1163,74 @@ mod tests {
         assert!(r.supply_milli(0).unwrap() < SUPPLY_FLOOR_MILLI);
         r.record(pr(2), 2, 0, 0);
         assert_eq!(r.supply_milli(0), Some(500));
+    }
+
+    /// Catches a relay offer kept from an identity the store lists as
+    /// anonymous (CC 5.4.6: it proxies and relays nothing), or such a node
+    /// named; and an opted-out, unowned or phone node left out (CC rc24: the
+    /// opt-out marker, owner and class are information only).
+    #[test]
+    fn an_anonymous_offer_is_refused_and_no_other_fact_narrows_the_set() {
+        let mut r = Referrer::new([4; 32]);
+        let mut anon = cand(1, RelayKind::Home, DeviceClass::Laptop);
+        anon.facts.anonymous = true;
+        let mut opted = cand(2, RelayKind::Home, DeviceClass::Phone);
+        opted.facts.opted_out = true;
+        opted.facts.owner_bound = false;
+        r.set_candidates(Some(vec![
+            anon,
+            opted,
+            cand(3, RelayKind::ServeSeat, DeviceClass::Server),
+        ]));
+        assert_eq!(r.record(pr(1), 4, 0, 0), Recorded::Anonymous);
+        assert!(r.slots().get(&pr(1)).is_none());
+        assert_eq!(r.record(pr(2), 1, 0, 0), Recorded::Kept);
+        assert_eq!(r.record(pr(3), 1, 0, 0), Recorded::Kept);
+        let mut got = names(&r.pick(None, &me(), 0));
+        got.sort();
+        assert_eq!(got, vec![pr(2), pr(3)]);
+    }
+
+    /// Catches a shed with an empty referral set: a pull may be shed only
+    /// when a referral can name a node, and never after a shed of it came
+    /// out empty at the store.
+    #[test]
+    fn a_pull_is_sheddable_only_while_a_referral_can_name_a_node() {
+        let mut r = Referrer::new([5; 32]);
+        r.set_candidates(Some(vec![
+            cand(1, RelayKind::Home, DeviceClass::Laptop),
+            cand(2, RelayKind::Home, DeviceClass::Laptop),
+        ]));
+        assert!(!r.can_refer(&pr(9), &me(), 0), "no report: nothing to name");
+        r.record(pr(1), 1, 0, 0);
+        assert!(!r.can_refer(&pr(1), &me(), 0), "the asker is never named");
+        assert!(r.can_refer(&pr(9), &me(), 0));
+        assert!(
+            !r.can_refer(&pr(9), &me(), SLOT_REPORT_FRESH_MS + 1),
+            "stale"
+        );
+        // A referral inside the window does not stop the next shed: each shed
+        // carries its own.
+        r.book_referral(&pr(9), 0);
+        assert!(r.can_refer(&pr(9), &me(), 1));
+        r.hold_unreferable(&pr(8), 0);
+        assert!(!r.can_refer(&pr(8), &me(), 1));
+        assert!(r.can_refer(&pr(8), &me(), REFERRAL_REPEAT_MS));
+    }
+
+    /// Catches a lever left on by a host that stopped renewing, a lease
+    /// over the lever bound, or a release that does not release.
+    #[test]
+    fn the_relief_lever_is_a_lease_that_walks_back_to_off() {
+        let max = u64::try_from(crate::load_levers::LEASE_MAX.as_millis()).unwrap();
+        let mut l = ShedLease::default();
+        assert!(!l.on(0), "off at start");
+        assert_eq!(l.pull(1_000, 60_000), 60_000);
+        assert!(l.on(60_999) && !l.on(61_000));
+        assert_eq!(l.pull(2_000, 10 * max), max);
+        assert!(l.on(1_999 + max) && !l.on(2_000 + max));
+        assert_eq!(l.pull(3_000, 0), 0);
+        assert!(!l.on(3_000));
     }
 
     /// Catches an asker sent a referral on every refusal, or never again.
@@ -1099,11 +1322,13 @@ mod tests {
         assert_ne!(REFERRAL_ID, [0; 16]);
     }
 
-    /// Catches a check that asks one source while two can be asked, skips a
-    /// reachable seat, or asks the same peer at two checks in a row while
-    /// another could be asked (CC 5.2, *Two sources for revocations*).
+    /// Witnesses `CLM-revocation-two-sources` (CC 5.2, rc24 c04f7bf8): every
+    /// check asks a reachable serve seat and a peer, a different peer each
+    /// time. Catches a check that asks one source while two can be asked,
+    /// skips a reachable seat, or asks the same peer at two checks in a row
+    /// while another could be asked.
     #[test]
-    fn every_check_asks_two_sources_and_a_new_peer_each_time() {
+    fn clm_revocation_two_sources_every_check_asks_a_seat_and_a_new_peer() {
         let mut c = RevocationCheck::new(DEFAULT_REVOCATION_CHECK_MS);
         assert!(!c.due(0), "the first check waits one interval");
         assert!(!c.due(DEFAULT_REVOCATION_CHECK_MS - 1));

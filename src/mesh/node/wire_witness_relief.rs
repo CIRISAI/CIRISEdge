@@ -1,6 +1,8 @@
-//! Node-level witnesses of seat relief (CIRISEdge#1108): referrals on the
-//! request and replication planes and the two-source revocation check,
-//! through `Mesh::start`, on `MemNet` and `MemStore`.
+//! Node-level witnesses of seat relief (CIRISEdge#1108, CC rc24 at
+//! c04f7bf8: 5.4.3 referrals, 5.2 two sources for revocations): referrals on
+//! the request and replication planes, the relief lever, the `CSHR` receiver
+//! and the two-source revocation check, through `Mesh::start`, on `MemNet`
+//! and `MemStore`.
 //!
 //! A node's identity reference is the thumbprint of its `kid`, as in
 //! production, so the ids a referral or a check offers go to the very peer the
@@ -247,11 +249,11 @@ async fn hold_route(at: &N, of: &N) {
 /// report of `free` slots and `dials` dials in `b`'s referrer, and its rows.
 async fn eligible_at(b: &N, mb: &MeshHandle, c: &N, free: u8, dials: u16) {
     hold_route(b, c).await;
-    b.store.set_relay_candidates(vec![RelayCandidate {
-        node: c.me.clone(),
-        kind: RelayKind::Home,
-        device_class: DeviceClass::Home,
-    }]);
+    b.store.set_relay_candidates(vec![RelayCandidate::announced(
+        c.kid,
+        RelayKind::Home,
+        DeviceClass::Laptop,
+    )]);
     super::relief::note_slots(&mb.sh, c.me.clone(), free, dials);
     // The relief task reads the candidates at start; a node started before
     // they were programmed reads them now.
@@ -357,14 +359,7 @@ async fn a_referral_offers_the_rows_the_asker_lacks_to_the_referrer() {
             rows,
         }],
     };
-    let link = {
-        let g = ma.sh.lock();
-        *g.links
-            .iter()
-            .find(|(_, i)| matches!(&i.state, LinkState::Attributed { peer } if *peer == b.me))
-            .expect("a's link to b")
-            .0
-    };
+    let link = link_to(&ma, &b.me).await;
     let frame = Frame::Response {
         request_id: REFERRAL_ID,
         status: Status::Busy,
@@ -416,8 +411,11 @@ async fn the_relief_lever_misses_a_class_2_pull_then_refers_and_releases() {
     let (net, a, b, ma, mb) = pair(RequestDoorConfig::default()).await;
     let c = node(&net, "c", 0xc3);
     eligible_at(&b, &mb, &c, 2, 0).await;
-    mb.set_seat_relief(true);
-    assert!(mb.seat_relief());
+    assert_eq!(
+        mb.pull_shed_pulls(Duration::from_mins(1)),
+        Duration::from_mins(1)
+    );
+    assert!(mb.shed_pulls_on());
     let (bulk, ident) = (b"chat:shed-me".to_vec(), b"key:kept".to_vec());
     for (bytes, class) in [(&bulk, 2u8), (&ident, 0u8)] {
         // The class is read when the statement enters the feed.
@@ -442,7 +440,8 @@ async fn the_relief_lever_misses_a_class_2_pull_then_refers_and_releases() {
     assert_eq!(got[0].0, b.me);
     assert_eq!(got[0].1.entries[0].free_slots, 2);
     // Released: the want, retried after the Miss's hint, lands.
-    mb.set_seat_relief(false);
+    mb.pull_shed_pulls(Duration::ZERO);
+    assert!(!mb.shed_pulls_on());
     eventually(
         "the class 2 row lands once the lever is released",
         || async { a.store.has(&bulk_id).await.unwrap() },
@@ -451,6 +450,119 @@ async fn the_relief_lever_misses_a_class_2_pull_then_refers_and_releases() {
     assert_ne!(REFERRAL_ID, [0; 16]);
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Catches a shed with an empty referral set (the owner's rule: with no
+/// eligible node the lever serves, never a bare refusal): the lever holds,
+/// no node is eligible, and the class 2 row is served with nothing shed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_relief_lever_serves_when_no_node_can_be_named() {
+    let (_net, a, b, ma, mb) = pair(RequestDoorConfig::default()).await;
+    b.store.set_relay_candidates(vec![]);
+    super::relief::refresh_candidates(&mb.sh).await;
+    mb.pull_shed_pulls(Duration::from_mins(1));
+    let bulk = b"chat:serve-me".to_vec();
+    let (sid, _) = b.store.ids_for(&bulk).unwrap();
+    b.store.set_class_of_statement(sid, 2);
+    b.store.put(Arc::from(&bulk[..]), None).await.unwrap();
+    mb.store_changed();
+    eventually("the class 2 row is served", || async {
+        a.store.has(&sid).await.unwrap()
+    })
+    .await;
+    assert_eq!(total(&mb, TOKEN_PULL_SHED), 0);
+    assert!(ma.referrals_received().is_empty());
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Catches a relief lever a host can set and leave: a pull holds for its
+/// lease and, unrenewed, walks back to off by itself, and a lease over the
+/// lever bound is cut to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_relief_lever_walks_back_to_off_when_not_renewed() {
+    let (_net, _a, _b, ma, mb) = pair(RequestDoorConfig::default()).await;
+    assert!(!mb.shed_pulls_on(), "off at start");
+    assert_eq!(
+        mb.pull_shed_pulls(Duration::from_hours(1)),
+        crate::load_levers::LEASE_MAX
+    );
+    mb.pull_shed_pulls(Duration::from_millis(300));
+    assert!(mb.shed_pulls_on());
+    eventually("the lease ran out", || async { !mb.shed_pulls_on() }).await;
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Catches a `CSHR` (a referral inline, before a shaping refusal) that the
+/// node drops instead of keeping, keeps under any peer but the one its link
+/// attributes, keeps with ids other than its statements', or a malformed one
+/// that takes the link down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shaping_referral_is_kept_and_a_malformed_one_closes_nothing() {
+    use crate::mesh::relief::{RefEntry, TOKEN_REFERRAL_MALFORMED, TOKEN_SHAPE_REFERRAL_RECEIVED};
+    use crate::mesh::shape::cell::{Referral, ReferralEntry};
+    let (net, a, b, ma, mb) = pair(RequestDoorConfig::default()).await;
+    let c = node(&net, "c", 0xc3);
+    let rows: Vec<(crate::mesh::frame::RowId, Arc<[u8]>)> = c
+        .route
+        .statements
+        .iter()
+        .map(|s| (crate::mesh::frame::RowId(s.row_id.0), Arc::clone(&s.bytes)))
+        .collect();
+    let (cshr, _) = Referral {
+        entries: vec![ReferralEntry {
+            free_slots: 3,
+            inbound_dials: 2,
+            rows,
+        }],
+    }
+    .encode_within(usize::MAX)
+    .unwrap();
+    let link = link_to(&ma, &b.me).await;
+    super::relief::note_shape_referral(&ma.sh, link, &cshr);
+    eventually("a kept b's shaping referral", || async {
+        !ma.referrals_received().is_empty()
+    })
+    .await;
+    let want = ReferralRefs {
+        entries: vec![RefEntry {
+            free_slots: 3,
+            inbound_dials: 2,
+            rows: c
+                .route
+                .statements
+                .iter()
+                .map(|s| (s.row_id, a.store.ids_for(&s.bytes).unwrap().0))
+                .collect(),
+        }],
+    };
+    assert_eq!(ma.referrals_received(), vec![(b.me.clone(), want)]);
+    assert_eq!(total(&ma, TOKEN_SHAPE_REFERRAL_RECEIVED), 1);
+    let link = link_to(&ma, &b.me).await;
+    super::relief::note_shape_referral(&ma.sh, link, b"CSHR\x01\x09");
+    assert_eq!(total(&ma, TOKEN_REFERRAL_MALFORMED), 1);
+    assert!(ma.knows_peer(&b.me) && mb.knows_peer(&a.me));
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// `m`'s one link, attributed to `peer`. A crossing at bring-up supersedes
+/// one of two links, and a message on the superseded one is rightly dropped,
+/// so this waits for the survivor: one link, attributed.
+async fn link_to(m: &MeshHandle, peer: &PeerRef) -> LinkHandle {
+    let one = || {
+        let g = m.sh.lock();
+        let mut it = g.links.iter();
+        match (it.next(), it.next()) {
+            (Some((l, i)), None) if matches!(&i.state, LinkState::Attributed { peer: p } if p == peer) => {
+                Some(*l)
+            }
+            _ => None,
+        }
+    };
+    eventually("one attributed link", || async { one().is_some() }).await;
+    one().expect("one attributed link")
 }
 
 fn rev_item(store: &MemStore, bytes: &[u8], n: i64) -> FeedItem {
@@ -479,12 +591,15 @@ impl RequestHandler for OldPeer {
     }
 }
 
-/// Catches a revocation check that asks one source while two are up, skips
-/// the reachable serve seat, asks the same peer twice in a row while another
-/// is up, or lists what a source holds without wanting what this node lacks;
-/// and an old peer's refusal that stops the check or goes uncounted.
+/// Witnesses `CLM-revocation-two-sources` (CC 5.2, rc24 c04f7bf8) at the
+/// node: each check asks a reachable serve seat and a peer, a different peer
+/// each check. Catches a revocation check that asks one source while two are
+/// up, skips the reachable serve seat, asks the same peer twice in a row
+/// while another is up, or lists what a source holds without wanting what
+/// this node lacks; and an old peer's refusal that stops the check or goes
+/// uncounted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_revocation_check_asks_a_seat_and_a_new_peer_and_wants_what_it_lacks() {
+async fn clm_revocation_two_sources_a_check_asks_a_seat_and_a_new_peer() {
     let net = MemNet::new(5);
     let (a, s, p, q) = (
         node(&net, "a", 0xa1),

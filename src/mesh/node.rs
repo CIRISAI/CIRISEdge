@@ -2389,6 +2389,7 @@ fn os_seed() -> [u8; 32] {
 /// The one task that owns the shaping book and the shapers. A link task tells
 /// it what its link needs; it answers each link on that link's own channel.
 /// Nothing here waits on a link.
+#[allow(clippy::too_many_lines)] // one arm per shaping command, in one select
 async fn shape_loop(
     sh: Arc<Shared>,
     mut wire: ShapeWire,
@@ -2426,6 +2427,10 @@ async fn shape_loop(
                     }),
                     ShapeCmd::Cell { link, plaintext } => {
                         Some(ShapeInput::Cell { link, plaintext })
+                    }
+                    ShapeCmd::Referral { link, bytes } => {
+                        relief::note_shape_referral(&sh, link, &bytes);
+                        None
                     }
                     ShapeCmd::Enqueue { link, frame } => {
                         let q = pending.entry(link).or_default();
@@ -5040,7 +5045,8 @@ fn spawn_session(
             wake,
         });
         // HOOKUP relief: the lever sheds class 2 wants from a peer that is
-        // not a serve seat, and a referral follows the `Miss`.
+        // not a serve seat, only while a referral can name a node, and the
+        // referral follows the `Miss`.
         if !bulk
             && !sh2
                 .relief
@@ -5050,9 +5056,10 @@ fn spawn_session(
                 .is_seat(&peer)
         {
             let (sh3, p) = (Arc::clone(&sh2), peer.clone());
+            let (sh4, p4) = (Arc::downgrade(&sh2), peer.clone());
             dcfg.relief = Some(DriverRelief {
-                shed: sh2.relief.shed.subscribe(),
-                refer: Arc::new(move || relief::refer_on(&sh3, link, p.clone())),
+                shed: Arc::new(move || sh4.upgrade().is_some_and(|s| relief::shed_now(&s, &p4))),
+                refer: Arc::new(move || relief::refer_after_shed(&sh3, link, p.clone())),
             });
         }
         // The node's kick (one per resume) and the ladder's page cap.

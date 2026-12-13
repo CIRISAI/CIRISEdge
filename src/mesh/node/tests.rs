@@ -1973,8 +1973,7 @@ async fn node_a_shaping_off_at_the_bound_is_followed_by_a_referral() {
     b.store.set_node_route(c.me.clone(), c.route.clone());
     b.store.set_relay_candidates(vec![RelayCandidate {
         node: c.me.clone(),
-        kind: RelayKind::Home,
-        device_class: DeviceClass::Home,
+        ..RelayCandidate::announced(c.kid, RelayKind::Home, DeviceClass::Laptop)
     }]);
     let la: Arc<dyn LinkLayer> = Arc::new(OneHop {
         inner: a.layer.clone(),

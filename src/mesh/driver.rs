@@ -471,17 +471,16 @@ pub struct DriverConfig {
 /// The relief lever as one session sees it (CIRISEdge#1108).
 #[derive(Clone)]
 pub struct DriverRelief {
-    /// The lever: read before each frame from the peer.
-    pub shed: watch::Receiver<bool>,
+    /// Whether to shed now: the lever's lease holds and a referral to this
+    /// peer can name a node. Read before each frame from the peer.
+    pub shed: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Sends the peer a referral, after a `Miss` the lever shed.
     pub refer: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl std::fmt::Debug for DriverRelief {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DriverRelief")
-            .field("shed", &*self.shed.borrow())
-            .finish_non_exhaustive()
+        f.debug_struct("DriverRelief").finish_non_exhaustive()
     }
 }
 
@@ -1073,7 +1072,7 @@ impl Driver {
                         Some(f) => {
                             let now_ms = clock.now_ms();
                             if let Some(r) = &self.relief {
-                                self.session.set_shed(*r.shed.borrow());
+                                self.session.set_shed((r.shed)());
                             }
                             let f = self.without_final(f);
                             if let Some(f) = f {

@@ -1574,13 +1574,21 @@ impl StorePort for MemStore {
             self.lock().relay_candidates.clone().ok_or_else(|| {
                 PortError::Unavailable("relay_candidates not programmed".to_owned())
             })?;
-        let from = cursor.map_or(0, |c| usize::try_from(c.admitted_us).unwrap_or(usize::MAX));
+        // Kid order, as persist pages it; the cursor holds the last kid.
+        let mut all = all;
+        all.sort_by_key(|c| c.kid);
         let limit = limit.max(1);
-        let candidates: Vec<RelayCandidate> = all.iter().skip(from).take(limit).cloned().collect();
-        let end = from.saturating_add(candidates.len());
-        let next = (end < all.len()).then(|| Cursor {
-            admitted_us: i64::try_from(end).unwrap_or(i64::MAX),
-            statement_id: [0; 32],
+        let candidates: Vec<RelayCandidate> = all
+            .iter()
+            .filter(|c| cursor.is_none_or(|k| c.kid > k.statement_id))
+            .take(limit)
+            .cloned()
+            .collect();
+        let next = candidates.last().and_then(|last| {
+            all.iter().any(|c| c.kid > last.kid).then_some(Cursor {
+                admitted_us: 0,
+                statement_id: last.kid,
+            })
         });
         Ok(RelayCandidatePage { candidates, next })
     }

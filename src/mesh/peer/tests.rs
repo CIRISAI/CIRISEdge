@@ -2258,3 +2258,118 @@ async fn peer_an_early_close_of_an_unkeyed_link_names_no_cause() {
     assert_eq!(p.a.close_cause(), None);
     assert_eq!(p.b.close_cause(), None);
 }
+
+// ------------------------------------------------- seat relief (#1108)
+
+/// The largest referral by reference: three entries of eight rows.
+fn largest_refs() -> crate::mesh::relief::ReferralRefs {
+    use crate::mesh::relief::{RefEntry, ReferralRefs};
+    use crate::store_port::{RowId, StatementId};
+    ReferralRefs {
+        entries: (0u8..3)
+            .map(|e| RefEntry {
+                free_slots: 9,
+                inbound_dials: 300,
+                rows: (0u8..8)
+                    .map(|r| (RowId([e ^ r; 32]), StatementId([r; 32])))
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// Witness for the replication referral against an OLD peer (CIRISEdge#1108,
+/// CC 5.4.3, rc24 c04f7bf8). Would catch a `Response` under the reserved
+/// `REFERRAL_ID` that an old peer's session refuses, counts as a protocol
+/// error or closes the link on, or that its request table takes as the
+/// answer to a request it is waiting on. The session's frame path and
+/// `PendingRequests::on_response` are as v47.4.1 has them (`frame.rs` and
+/// `request.rs` are unchanged since that tag; the one new branch in the
+/// session reads `CSHR`, which no frame begins with).
+#[tokio::test]
+async fn peer_an_old_peer_takes_a_referral_response_as_answering_nothing() {
+    use crate::mesh::frame::{Frame, Status};
+    use crate::mesh::relief::REFERRAL_ID;
+    use crate::mesh::request::PendingRequests;
+    let (a, _b, mut p) = first_contact().await;
+    let refer = Frame::Response {
+        request_id: REFERRAL_ID,
+        status: Status::Busy,
+        payload: largest_refs().encode().unwrap(),
+    };
+    // The session: delivered upward like any response, the link attributed,
+    // nothing refused.
+    let m = p.a.seal_frame(&refer).unwrap();
+    p.feed(Side::B, SessionEvent::Message(&m)).await;
+    assert_eq!(
+        delivered(&p, Side::B),
+        vec![(Some(a.me.clone()), refer.clone())]
+    );
+    assert_eq!(p.b.state(), &LinkState::Attributed { peer: a.me.clone() });
+    assert!(closed_with(&p.b).is_none());
+    assert!(!p.seen(Side::B).iter().any(|x| matches!(
+        x,
+        SessionAction::Refused { .. } | SessionAction::Close { .. }
+    )));
+    // The request table: no waiter is answered by it, and the waiter's own
+    // answer still lands.
+    let mut pending = PendingRequests::new(30_000, 8);
+    let mine = [3u8; 16];
+    pending
+        .start(
+            mine,
+            7,
+            &[1; 32],
+            Arc::from(&b"key"[..]),
+            vec![],
+            &[2; 32],
+            0,
+            |_| Ok(vec![0; 64]),
+        )
+        .unwrap();
+    assert!(pending.on_response(&refer, 10).is_none());
+    let answer = Frame::Response {
+        request_id: mine,
+        status: Status::Ok,
+        payload: vec![1],
+    };
+    assert!(pending.on_response(&answer, 20).is_some());
+}
+
+/// Witness for the `CSHR` receiver (CIRISEdge#1108). Would catch a referral
+/// sent before a shaping refusal that closes the link (a v47.4.1 session
+/// sends it to `Frame::decode`, which closes on the unknown magic), one not
+/// handed up for the node to keep, or a malformed one that closes the link
+/// here rather than being counted where it is decoded.
+#[tokio::test]
+async fn peer_a_shaping_referral_is_handed_up_and_closes_nothing() {
+    use crate::mesh::frame::RowId;
+    use crate::mesh::shape::cell::{Referral, ReferralEntry};
+    let (_a, b, mut p) = first_contact().await;
+    let (cshr, kept) = Referral {
+        entries: vec![ReferralEntry {
+            free_slots: 2,
+            inbound_dials: 5,
+            rows: vec![(RowId([4; 32]), Arc::from(&b"route:c"[..]))],
+        }],
+    }
+    .encode_within(usize::MAX)
+    .unwrap();
+    assert_eq!(kept, 1);
+    for bytes in [cshr, b"CSHR\x01".to_vec()] {
+        let m = p.b.seal_plain(&bytes).unwrap();
+        p.feed(Side::A, SessionEvent::Message(&m)).await;
+        assert!(
+            p.seen(Side::A)
+                .iter()
+                .any(|x| matches!(x, SessionAction::ShapeReferral(got) if *got == bytes)),
+            "handed up"
+        );
+        assert_eq!(p.a.state(), &LinkState::Attributed { peer: b.me.clone() });
+        assert!(closed_with(&p.a).is_none());
+    }
+    // Frames still cross after it.
+    let m = p.b.seal_frame(&have()).unwrap();
+    p.feed(Side::A, SessionEvent::Message(&m)).await;
+    assert_eq!(delivered(&p, Side::A).len(), 1);
+}

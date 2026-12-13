@@ -146,7 +146,7 @@ use super::media::{
 use super::metrics::Recorder;
 use super::pace::{PaceOut, Queued};
 use super::seal::{Lane, LinkSeal, SealError};
-use super::shape::cell::{OfferKind, ShapeOffer, OFFER_MAGIC};
+use super::shape::cell::{OfferKind, ShapeOffer, OFFER_MAGIC, REFERRAL_MAGIC};
 use super::shape::MAX_SHAPED_MESSAGE;
 use super::wire::pacer::LinkPacers;
 use crate::store_port::{
@@ -562,6 +562,9 @@ pub enum SessionAction {
     },
     /// A shaping negotiation message (`CSHO`) opened on the Channel.
     ShapeControl(Vec<u8>),
+    /// A shaping referral (`CSHR`) opened on the Channel: a peer that refuses
+    /// shaping names other nodes first. Kept; never closes the link.
+    ShapeReferral(Vec<u8>),
     /// One opened message of a shaped link: a cell.
     ShapeCell(Vec<u8>),
     /// A bare onion frame (`CONP`) on a link that is not shaped: for the onion
@@ -1529,6 +1532,11 @@ impl LinkSession {
         }
         if plaintext.starts_with(&OFFER_MAGIC) {
             return vec![SessionAction::ShapeControl(plaintext)];
+        }
+        // A referral before a shaping refusal (CIRISEdge#1108). Received from
+        // this release on; no node sends one until enough peers receive it.
+        if plaintext.starts_with(&REFERRAL_MAGIC) {
+            return vec![SessionAction::ShapeReferral(plaintext)];
         }
         if plaintext.starts_with(&FRAMING_MAGIC[..]) {
             return if self.initiator {
@@ -2606,6 +2614,13 @@ pub enum ShapeCmd {
         /// The message.
         bytes: Vec<u8>,
     },
+    /// A `CSHR` the peer sent: for the node's relief, never the book.
+    Referral {
+        /// The link.
+        link: LinkHandle,
+        /// The message.
+        bytes: Vec<u8>,
+    },
     /// One opened cell.
     Cell {
         /// The link.
@@ -3227,6 +3242,18 @@ impl LinkTask {
                         None => self.refuse("onion_unshaped_link"),
                     },
                     SessionAction::ShapeControl(bytes) => self.on_shape_control(bytes).await,
+                    SessionAction::ShapeReferral(bytes) => match self.shape.clone() {
+                        Some(sink) => {
+                            let _ = sink
+                                .0
+                                .send(ShapeCmd::Referral {
+                                    link: self.link,
+                                    bytes,
+                                })
+                                .await;
+                        }
+                        None => self.bump("mesh_shape_referral_unshaped"),
+                    },
                     SessionAction::ShapeCell(plaintext) => match self.shape.clone() {
                         Some(sink) => {
                             let _ = sink

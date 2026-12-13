@@ -9,8 +9,14 @@
 //!   built here. Each named node needs a usable route in the store, and its
 //!   rows are kept only where the store's `may_receive` lets the asker have
 //!   them. A stranger is never referred.
-//! - A `CSRI` that arrives in a `Busy` is read here: the ids this node does
-//!   not hold go to the referring peer's replication session.
+//! - A `CSRI` that arrives in a `Busy`, or a `CSHR` that arrives before a
+//!   shaping refusal, is read here: kept for the host, and the ids this node
+//!   does not hold go to the referring peer's replication session. This
+//!   release receives `CSHR` and never sends it (a dialler that does not
+//!   decode it would close the link); the sender ships one release later.
+//! - The relief lever (`relief.shed_pulls`) is a lease the host pulls. A pull
+//!   is shed only while a referral can name a node, so no shed is ever a
+//!   bare refusal.
 //! - The relief task refreshes the relay candidates from the store every
 //!   minute, drops stale reports, and runs the two-source revocation check.
 
@@ -28,15 +34,18 @@ use crate::mesh::frame::{Frame, Status};
 use crate::mesh::link::LinkHandle;
 use crate::mesh::relief::{
     decode_rev_answer, decode_rev_request, encode_rev_answer, encode_rev_request, CheckPlan,
-    RefEntry, ReferralRefs, Referrer, ReliefConfig, RevAnswer, RevocationCheck, REFERRAL_ID,
-    REVOCATION_IDS_KIND, REVOCATION_IDS_MAX_PAGES, REVOCATION_IDS_PAGE, SUPPLY_FLOOR_MILLI,
-    TOKEN_CANDIDATES_UNAVAILABLE, TOKEN_REFERRAL_EMPTY, TOKEN_REFERRAL_MALFORMED,
-    TOKEN_REFERRAL_RECEIVED, TOKEN_REFERRAL_REPEAT_HELD, TOKEN_REFERRAL_ROWS_OFFERED,
-    TOKEN_REFERRED, TOKEN_REVOCATION_CHECK, TOKEN_REVOCATION_IDS_OFFERED,
-    TOKEN_REVOCATION_MALFORMED, TOKEN_REVOCATION_NO_SOURCE, TOKEN_REVOCATION_ONE_SOURCE,
-    TOKEN_REVOCATION_SERVED, TOKEN_REVOCATION_SOURCE_REFUSED, TOKEN_REVOCATION_SOURCE_UNANSWERED,
-    TOKEN_SLOT_REPORT, TOKEN_SLOT_STALE, TOKEN_SUPPLY_SHORT,
+    Recorded, RefEntry, ReferralRefs, Referrer, ReliefConfig, RevAnswer, RevocationCheck,
+    ShedLease, REFERRAL_ID, REVOCATION_IDS_KIND, REVOCATION_IDS_MAX_PAGES, REVOCATION_IDS_PAGE,
+    SUPPLY_FLOOR_MILLI, TOKEN_CANDIDATES_UNAVAILABLE, TOKEN_REFERRAL_EMPTY,
+    TOKEN_REFERRAL_MALFORMED, TOKEN_REFERRAL_RECEIVED, TOKEN_REFERRAL_REPEAT_HELD,
+    TOKEN_REFERRAL_ROWS_OFFERED, TOKEN_REFERRED, TOKEN_REVOCATION_CHECK,
+    TOKEN_REVOCATION_IDS_OFFERED, TOKEN_REVOCATION_MALFORMED, TOKEN_REVOCATION_NO_SOURCE,
+    TOKEN_REVOCATION_ONE_SOURCE, TOKEN_REVOCATION_SERVED, TOKEN_REVOCATION_SOURCE_REFUSED,
+    TOKEN_REVOCATION_SOURCE_UNANSWERED, TOKEN_SHAPE_REFERRAL_RECEIVED, TOKEN_SHED_UNREFERRED,
+    TOKEN_SLOT_ANONYMOUS, TOKEN_SLOT_REPORT, TOKEN_SLOT_STALE, TOKEN_SLOT_TABLE_FULL,
+    TOKEN_SUPPLY_SHORT,
 };
+use crate::mesh::shape::cell::Referral;
 use crate::mesh::shape::{MAX_ENTRY_ROWS, MAX_REFERRALS};
 use crate::store_port::{
     peer_thumbprint, MayReceive, PeerRef, PortError, RouteAnswer, StatementId, StorePort,
@@ -56,7 +65,7 @@ const CHECK_ASK_TIMEOUT: Duration = Duration::from_secs(30);
 /// The node's relief state, in [`Shared`].
 pub(super) struct ReliefState {
     pub(super) referrer: Mutex<Referrer>,
-    pub(super) shed: watch::Sender<bool>,
+    pub(super) shed: Mutex<ShedLease>,
     pub(super) check: Mutex<RevocationCheck>,
     pub(super) received: Mutex<HashMap<PeerRef, ReferralRefs>>,
 }
@@ -65,7 +74,7 @@ impl ReliefState {
     pub(super) fn new(cfg: ReliefConfig, seed: [u8; 32]) -> Self {
         Self {
             referrer: Mutex::new(Referrer::new(seed)),
-            shed: watch::channel(cfg.shed_pulls).0,
+            shed: Mutex::new(ShedLease::default()),
             check: Mutex::new(RevocationCheck::new(cfg.revocation_check_interval_ms)),
             received: Mutex::new(HashMap::new()),
         }
@@ -76,17 +85,43 @@ impl ReliefState {
     }
 }
 
-/// A peer's `CSHC`, from the shaping task.
+/// A peer's `CSHC` (its relay offer), from the shaping task. Memory only and
+/// `O(log n)`: no store read or write per report.
 pub(super) fn note_slots(sh: &Shared, peer: PeerRef, free_slots: u8, inbound_dials: u16) {
     let now = sh.clock.now_ms();
-    sh.relief
+    let token = match sh
+        .relief
         .referrer()
-        .record(peer, free_slots, inbound_dials, now);
-    sh.rec.count(TOKEN_SLOT_REPORT, Scope::Node);
+        .record(peer, free_slots, inbound_dials, now)
+    {
+        Recorded::Kept => TOKEN_SLOT_REPORT,
+        Recorded::Full => TOKEN_SLOT_TABLE_FULL,
+        Recorded::Anonymous => TOKEN_SLOT_ANONYMOUS,
+    };
+    sh.rec.count(token, Scope::Node);
 }
 
-/// The attributed peer of `link`, if it is attributed.
+/// Whether a class 2 pull from `peer` is shed now: the lever's lease holds
+/// and a referral to `peer` can name a node.
+pub(super) fn shed_now(sh: &Shared, peer: &PeerRef) -> bool {
+    let now = sh.clock.now_ms();
+    if !sh
+        .relief
+        .shed
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .on(now)
+    {
+        return false;
+    }
+    sh.relief.referrer().can_refer(peer, &sh.me, now)
+}
+
+/// The attributed peer of `link`, if it is attributed. A link folded away
+/// (a crossing's loser) names its live survivor, so a referral that came in
+/// just before the fold still counts as its peer's.
 fn attributed_peer(sh: &Shared, link: LinkHandle) -> Option<PeerRef> {
+    let link = super::fold::current(sh, link)?;
     sh.lock().links.get(&link).and_then(|i| match &i.state {
         LinkState::Attributed { peer } => Some(peer.clone()),
         _ => None,
@@ -94,13 +129,14 @@ fn attributed_peer(sh: &Shared, link: LinkHandle) -> Option<PeerRef> {
 }
 
 /// The referral to send `asker` now, or `None` (counted): one was sent
-/// inside the window, or no node is eligible with a usable route. Booked as
-/// sent when it is returned.
-pub(super) async fn build_refs(sh: &Shared, asker: &PeerRef) -> Option<ReferralRefs> {
+/// inside the window (unless `every`: a shed pull carries one every time),
+/// or no node is eligible with a usable route. Booked as sent when it is
+/// returned.
+pub(super) async fn build_refs(sh: &Shared, asker: &PeerRef, every: bool) -> Option<ReferralRefs> {
     let now = sh.clock.now_ms();
     let pick = {
         let mut r = sh.relief.referrer();
-        if r.referred_recently(asker, now) {
+        if !every && r.referred_recently(asker, now) {
             drop(r);
             sh.rec.count(TOKEN_REFERRAL_REPEAT_HELD, Scope::Node);
             return None;
@@ -152,13 +188,30 @@ pub(super) async fn build_refs(sh: &Shared, asker: &PeerRef) -> Option<ReferralR
     Some(ReferralRefs { entries })
 }
 
-/// After a `Miss` the relief lever shed (or a shaping `off`): send `peer` a
-/// referral on `link`, in a `Busy` under [`REFERRAL_ID`], off the caller's
-/// task. An old peer drops it as answering none of its requests.
+/// After a shaping `off`: send `peer` a referral on `link`, in a `Busy`
+/// under [`REFERRAL_ID`], off the caller's task. An old peer drops it as
+/// answering none of its requests.
 pub(super) fn refer_on(sh: &Arc<Shared>, link: LinkHandle, peer: PeerRef) {
+    refer(sh, link, peer, false);
+}
+
+/// After a `Miss` the relief lever shed: as [`refer_on`]. If the store finds
+/// no node to name after all (no usable route, no row the asker may have),
+/// the asker is served for the window: its next want, after the `Miss`'s
+/// hint, is served.
+pub(super) fn refer_after_shed(sh: &Arc<Shared>, link: LinkHandle, peer: PeerRef) {
+    refer(sh, link, peer, true);
+}
+
+fn refer(sh: &Arc<Shared>, link: LinkHandle, peer: PeerRef, shed: bool) {
     let sh2 = Arc::clone(sh);
     sh.spawn(async move {
-        let Some(refs) = build_refs(&sh2, &peer).await else {
+        let Some(refs) = build_refs(&sh2, &peer, shed).await else {
+            if shed {
+                let now = sh2.clock.now_ms();
+                sh2.relief.referrer().hold_unreferable(&peer, now);
+                sh2.rec.count(TOKEN_SHED_UNREFERRED, Scope::Peer(peer));
+            }
             return;
         };
         let Ok(payload) = refs.encode() else { return };
@@ -188,7 +241,7 @@ pub(super) fn respond_refused(sh: &Arc<Shared>, link: LinkHandle, peer: Option<P
     let sh2 = Arc::clone(sh);
     sh.spawn(async move {
         let mut f = f;
-        if let Some(refs) = build_refs(&sh2, &peer).await {
+        if let Some(refs) = build_refs(&sh2, &peer, false).await {
             if let (Ok(bytes), Frame::Response { payload, .. }) = (refs.encode(), &mut f) {
                 *payload = bytes;
                 sh2.rec.count(TOKEN_REFERRED, Scope::Peer(peer));
@@ -224,6 +277,14 @@ pub(super) fn note_response(sh: &Arc<Shared>, link: LinkHandle, frame: &Frame) -
     };
     sh.rec
         .count(TOKEN_REFERRAL_RECEIVED, Scope::Peer(peer.clone()));
+    keep_referral(sh, peer, refs);
+    ours
+}
+
+/// Keep `peer`'s referral for the host and hand the ids this node lacks to
+/// that peer's replication session, which wants them (each is checked
+/// against this node's own trust root as it lands).
+fn keep_referral(sh: &Arc<Shared>, peer: PeerRef, refs: ReferralRefs) {
     {
         let mut m = sh
             .relief
@@ -254,7 +315,41 @@ pub(super) fn note_response(sh: &Arc<Shared>, link: LinkHandle, frame: &Frame) -
         sh2.rec
             .count_by(TOKEN_REFERRAL_ROWS_OFFERED, Scope::Peer(peer), kept as u64);
     });
-    ours
+}
+
+/// A `CSHR` arrived on `link` (a referral inline, before a shaping refusal):
+/// decoded and kept as a referral by reference, its rows wanted from the
+/// referring peer. Nothing is closed, whatever the bytes.
+pub(super) fn note_shape_referral(sh: &Arc<Shared>, link: LinkHandle, bytes: &[u8]) {
+    let Some(peer) = attributed_peer(sh, link) else {
+        return;
+    };
+    let Ok(referral) = Referral::decode(bytes) else {
+        sh.rec.count(TOKEN_REFERRAL_MALFORMED, Scope::Peer(peer));
+        return;
+    };
+    let sh2 = Arc::clone(sh);
+    sh.spawn(async move {
+        let mut entries = Vec::with_capacity(referral.entries.len());
+        for e in referral.entries {
+            let mut rows = Vec::with_capacity(e.rows.len());
+            for (row, stmt) in &e.rows {
+                if let Ok(Some((id, _))) = sh2.store.id_of(stmt).await {
+                    rows.push((crate::store_port::RowId(row.0), id));
+                }
+            }
+            if !rows.is_empty() {
+                entries.push(RefEntry {
+                    free_slots: e.free_slots,
+                    inbound_dials: e.inbound_dials,
+                    rows,
+                });
+            }
+        }
+        sh2.rec
+            .count(TOKEN_SHAPE_REFERRAL_RECEIVED, Scope::Peer(peer.clone()));
+        keep_referral(&sh2, peer, ReferralRefs { entries });
+    });
 }
 
 // ------------------------------------------------------------ the task
@@ -456,18 +551,37 @@ impl RequestHandler for RevocationIdsHandler {
 }
 
 impl MeshHandle {
-    /// Pull or release the relief lever (CIRISEdge#1108). While it is on, a
-    /// class 2 `Want` from a peer that is not a serve seat is answered `Miss`
-    /// and a referral; classes 0 and 1 are always served. Sessions read it at
-    /// each frame.
-    pub fn set_seat_relief(&self, on: bool) {
-        self.sh.relief.shed.send_replace(on);
+    /// **Pull the relief lever (`relief.shed_pulls`) for `lease`**
+    /// (CIRISEdge#1108); call again to renew, `Duration::ZERO` releases. A
+    /// lease over [`crate::load_levers::LEASE_MAX`] is that bound. While it
+    /// holds, a class 2 `Want` from a peer that is not a serve seat is
+    /// answered `Miss` and a referral, but only while the referral can name
+    /// a node: with none the pull is served. Classes 0 and 1 are always
+    /// served. A host that stops renewing leaves the node serving. Returns
+    /// the lease held.
+    pub fn pull_shed_pulls(&self, lease: Duration) -> Duration {
+        let now = self.sh.clock.now_ms();
+        let ms = u64::try_from(lease.as_millis()).unwrap_or(u64::MAX);
+        let held = self
+            .sh
+            .relief
+            .shed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pull(now, ms);
+        Duration::from_millis(held)
     }
 
-    /// Whether the relief lever is on.
+    /// Whether the relief lever's lease holds now.
     #[must_use]
-    pub fn seat_relief(&self) -> bool {
-        *self.sh.relief.shed.borrow()
+    pub fn shed_pulls_on(&self) -> bool {
+        let now = self.sh.clock.now_ms();
+        self.sh
+            .relief
+            .shed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .on(now)
     }
 
     /// The serve seats on the roster in force: they are referral candidates

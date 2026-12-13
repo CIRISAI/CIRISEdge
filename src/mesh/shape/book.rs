@@ -2604,7 +2604,9 @@ mod tests {
     /// Catches a table that grows past its bound.
     #[test]
     fn every_table_is_bounded() {
-        // Slot facts and refused memory are capped at 4,096, least recent out.
+        // Slot facts and refused memory are capped at 4,096. A full slot table
+        // keeps its fresh reports and refuses a newcomer; refused memory
+        // drops the least recent.
         let mut b = book(policy(BudgetClass::Home, true, false));
         let cap32 = u32::try_from(PEER_FACTS_MAX).unwrap();
         for n in 0..(cap32 + 500) {
@@ -2616,8 +2618,8 @@ mod tests {
             });
         }
         assert_eq!(b.slots.len(), PEER_FACTS_MAX);
-        assert!(b.slots.get(&pr(0)).is_none());
-        assert!(b.slots.get(&pr(cap32 + 499)).is_some());
+        assert!(b.slots.get(&pr(0)).is_some());
+        assert!(b.slots.get(&pr(cap32 + 499)).is_none());
         for n in 0..(PEER_FACTS_MAX as u64 + 300) {
             b.remember_refused(&pr(u32::try_from(n).unwrap()), n);
         }

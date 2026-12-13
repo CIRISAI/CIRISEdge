@@ -13,9 +13,16 @@
 //! - **A lever is a lease.** A pull holds for its lease and no longer. A dead
 //!   or wedged server stops renewing, and the lever walks back to 0 on its
 //!   own. The node falls back to serving.
-//! - **Nothing a lever touches is refused.** Levers lengthen an interval,
-//!   shorten a page or queue a pull; none answers anyone with a no. So nothing
-//!   a lever does can be retried, and a release leaves no backlog of re-dials.
+//! - **Nothing a lever touches is refused bare.** Levers lengthen an interval,
+//!   shorten a page or queue a pull; none answers anyone with a bare no. So
+//!   nothing a lever does can be retried, and a release leaves no backlog of
+//!   re-dials. The one lever that refuses is the relief lever
+//!   (`relief.shed_pulls`, [`crate::mesh::relief::ShedLease`], CIRISEdge#1108):
+//!   a seat may back off to serving referrals only (CC 5.4.3), and its
+//!   refusal always carries a referral, which hands the asker somewhere to go
+//!   instead of a re-dial. With no eligible node to name it serves: it never
+//!   refuses without a referral. It is a lease like the others, at most
+//!   [`LEASE_MAX`], and walks back to off when not renewed.
 //!
 //! What stays served at every level is the minimum viable role, and no lever
 //! can name it: forwarding, subject Pulls and announces. A round owed to a peer

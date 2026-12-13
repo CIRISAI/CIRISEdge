@@ -138,6 +138,16 @@ impl PeerRef {
     pub fn new(text: &str) -> Self {
         Self(Arc::from(text))
     }
+
+    /// The reference of a key thumbprint; [`peer_thumbprint`] reads it back.
+    #[must_use]
+    pub fn from_kid(kid: &[u8; 32]) -> Self {
+        use base64::Engine as _;
+        Self::new(&format!(
+            "urn:ietf:params:oauth:ckt:sha-256:{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(kid)
+        ))
+    }
 }
 
 impl fmt::Display for PeerRef {
@@ -1124,39 +1134,97 @@ pub struct PersonPage {
     pub work: PersonWork,
 }
 
-/// What a relay candidate is (CIRISEdge#1108, CC 5.4.3).
+/// Why a node is in the store's relay candidate list (CIRISEdge#1108, CC
+/// 5.4.3). Information only: a referral names a `Home` and a `ServeSeat`
+/// alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RelayKind {
-    /// A node its owner's relay offer covers.
+    /// A node with its own route in force.
     Home,
-    /// A serve seat of the bundle in force.
+    /// A node that holds a serve seat of the bundle in force.
     ServeSeat,
 }
 
-/// The hardware class a relay candidate's rows name.
+/// The device class a node's rows name (persist's six). Information only: no
+/// class is a condition of a referral.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DeviceClass {
-    /// A server.
-    Server,
-    /// A home node.
-    Home,
     /// A phone.
     Phone,
-    /// Any other class, or none named.
-    Other,
+    /// A laptop.
+    Laptop,
+    /// A server.
+    Server,
+    /// An embedded device.
+    Embedded,
+    /// An agent.
+    Agent,
+    /// A service.
+    Service,
 }
 
-/// One node a referral may name, as the store answers it
-/// ([`StorePort::relay_candidates`]). An owned node is listed only under its
-/// owner's relay offer, and an anonymous identity never.
+/// The facts of a candidate's rows, as the store read them. Information
+/// only, except `anonymous`: a referrer never accepts a relay offer from an
+/// anonymous identity (CC 5.4.6), which proxies and relays nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[allow(clippy::struct_excessive_bools)] // the store's independent row facts
+pub struct RelayRowFacts {
+    /// An ownership binding names the node's responsible party.
+    pub owner_bound: bool,
+    /// The node's identity occurrence is live.
+    pub occurrence_live: bool,
+    /// The node's `transport_destination` is announced (its route in force).
+    pub announced: bool,
+    /// The node carries the onion relay opt-out marker (CC 5.4.3 does not read
+    /// it for referrals).
+    pub opted_out: bool,
+    /// The node holds a serve seat.
+    pub holds_serve_seat: bool,
+    /// The identity is anonymous. Such a node never announces, so it should
+    /// never be listed; the referrer refuses its report if it is.
+    pub anonymous: bool,
+}
+
+/// One node the store lists as announced ([`StorePort::relay_candidates`],
+/// persist `Engine::relay_candidates`, 62.12.0): a live occurrence with an
+/// announced `transport_destination` (Kernel `route::in_force`). No owner,
+/// class or opt-out condition narrows the list; the relay offer and free
+/// slots are edge's, from live self-reports.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RelayCandidate {
-    /// The node.
+    /// The node's key id.
+    pub kid: [u8; 32],
+    /// The node, as edge names it (the identity reference of `kid`).
     pub node: PeerRef,
-    /// Why it may be named.
+    /// Why it is listed.
     pub kind: RelayKind,
-    /// Its hardware class.
+    /// Its device class.
     pub device_class: DeviceClass,
+    /// Its route rows in force.
+    pub routes: Vec<RowId>,
+    /// Its row facts.
+    pub facts: RelayRowFacts,
+}
+
+impl RelayCandidate {
+    /// An announced node of `kind` and `class` with no other fact set: the
+    /// store's answer for a node with a live occurrence and a route in force.
+    #[must_use]
+    pub fn announced(key_id: [u8; 32], kind: RelayKind, device_class: DeviceClass) -> Self {
+        Self {
+            kid: key_id,
+            node: PeerRef::from_kid(&key_id),
+            kind,
+            device_class,
+            routes: Vec::new(),
+            facts: RelayRowFacts {
+                occurrence_live: true,
+                announced: true,
+                holds_serve_seat: matches!(kind, RelayKind::ServeSeat),
+                ..RelayRowFacts::default()
+            },
+        }
+    }
 }
 
 /// One page of relay candidates and where the next starts.
@@ -1974,11 +2042,13 @@ pub trait StorePort: Send + Sync + 'static {
         Err(PortError::Unavailable("onion_relays not provided".into()))
     }
 
-    /// **The nodes a referral may name** (CIRISEdge#1108, CC 5.4.3): each node
-    /// that offers relay, a node its owner's relay offer covers (`Home`) or a
-    /// serve seat, with its device class. An owned node is listed only under
-    /// its owner's offer, and an anonymous identity never. Paged from
-    /// `cursor` (`None`: the first page), at most `limit` per page.
+    /// **The announced nodes a referral may name** (CIRISEdge#1108, CC 5.4.3,
+    /// rc24): every node with a live occurrence and an announced
+    /// `transport_destination` (Kernel `route::in_force`), phones and serve
+    /// seats included, with its kind, device class, routes and row facts. No
+    /// owner, class or opt-out condition narrows it. Paged in kid order from
+    /// `cursor` (`None`: the first page; else `statement_id` holds the last
+    /// kid of the page before), at most `limit` per page.
     ///
     /// Waits on: persist `Engine::relay_candidates` (62.12.0). The default
     /// answers `Unavailable` (a wait): edge then names only the roster's serve
