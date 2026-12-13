@@ -1,0 +1,27 @@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 96 and seed -6897547569576934106 with 4 workers on 32 cores with 1333MB heap and 64MB offheap memory [pid: 2334908] (Linux 7.0.0-42-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/emoore/CIRISEdge-callmodel/docs/design/call_congestion/rules_47_crossing/AccordCrossing.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/TLC.tla
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module AccordCrossing
+Starting... (2026-11-30 16:44:03)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-11-30 16:44:04.
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 7.2E-10
+  based on the actual fingerprints:  val = 9.8E-10
+288650 states generated, 57829 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 38.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 7 and the 95th percentile is 3).
+Finished in 01s at (2026-11-30 16:44:05)
+grace-sched: 164403-343549 queued: edge:edge 47 model: accord crossing, peak 1.7 GB (learned (165 runs, below the declared 2)), cap 3.5 GB, critical
+grace-sched: 164403-343549 running (cap 3.5 GB, KSM merge on): timeout -k 10 300 java -Xmx1500m -Xss64m -XX:+UseParallelGC -cp /home/emoore/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 4 -config out/mem_unpaced_loserclose_only__NoAccordRowDroppedUnco
+grace-sched: 164403-343549 done: rc 0, 3 s, need 0.53 GB (memory.peak 0.54, estimate 1.7)

@@ -1,0 +1,28 @@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 85 and seed -1498915963501050636 with 4 workers on 32 cores with 1333MB heap and 64MB offheap memory [pid: 2357800] (Linux 7.0.0-42-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/emoore/CIRISEdge-callmodel/docs/design/call_congestion/rules_47_crossing/AccordCrossing.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/TLC.tla
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module AccordCrossing
+Starting... (2026-11-30 16:54:56)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-11-30 16:54:56.
+Progress(22) at 2026-11-30 16:54:59: 1,377,249 states generated (1,377,249 s/min), 265,317 distinct states found (265,317 ds/min), 47,609 states left on queue.
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 1.7E-6
+  based on the actual fingerprints:  val = 2.4E-7
+14670169 states generated, 2546433 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 65.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 7 and the 95th percentile is 3).
+Finished in 28s at (2026-11-30 16:55:24)
+grace-sched: 165456-78f2ba queued: edge:edge 47 model: accord crossing, peak 1.9 GB (learned (212 runs, below the declared 2)), cap 3.5 GB, critical
+grace-sched: 165456-78f2ba running (cap 3.5 GB, KSM merge on): timeout -k 10 300 java -Xmx1500m -Xss64m -XX:+UseParallelGC -cp /home/emoore/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 4 -config out/S3_mem_unattributed_mix__GoalAtEnd.cfg -metadir out
+grace-sched: 165456-78f2ba done: rc 0, 29 s, need 1.66 GB (memory.peak 1.87, estimate 1.9)

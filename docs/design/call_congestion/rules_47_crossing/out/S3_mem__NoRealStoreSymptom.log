@@ -1,0 +1,28 @@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 89 and seed 1080119522221774817 with 4 workers on 32 cores with 1333MB heap and 64MB offheap memory [pid: 2350589] (Linux 7.0.0-42-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/emoore/CIRISEdge-callmodel/docs/design/call_congestion/rules_47_crossing/AccordCrossing.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/TLC.tla
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module AccordCrossing
+Starting... (2026-11-30 16:52:33)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-11-30 16:52:33.
+Progress(26) at 2026-11-30 16:52:36: 1,357,729 states generated (1,357,729 s/min), 261,392 distinct states found (261,392 ds/min), 27,374 states left on queue.
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 1.9E-7
+  based on the actual fingerprints:  val = 1.7E-8
+4961664 states generated, 874931 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 61.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 8 and the 95th percentile is 3).
+Finished in 10s at (2026-11-30 16:52:43)
+grace-sched: 165233-c3b804 queued: edge:edge 47 model: accord crossing, peak 1.5 GB (learned (203 runs, below the declared 2)), cap 3.5 GB, critical
+grace-sched: 165233-c3b804 running (cap 3.5 GB, KSM merge on): timeout -k 10 300 java -Xmx1500m -Xss64m -XX:+UseParallelGC -cp /home/emoore/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 4 -config out/S3_mem__NoRealStoreSymptom.cfg -metadir out/S3_mem_
+grace-sched: 165233-c3b804 done: rc 0, 11 s, need 1.24 GB (memory.peak 1.47, estimate 1.5)

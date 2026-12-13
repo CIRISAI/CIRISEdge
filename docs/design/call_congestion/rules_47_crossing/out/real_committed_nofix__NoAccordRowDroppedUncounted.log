@@ -1,0 +1,835 @@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 13 and seed -7668400705658338793 with 4 workers on 32 cores with 1333MB heap and 64MB offheap memory [pid: 2338308] (Linux 7.0.0-42-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/emoore/CIRISEdge-callmodel/docs/design/call_congestion/rules_47_crossing/AccordCrossing.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/TLC.tla
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module AccordCrossing
+Starting... (2026-11-30 16:45:16)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-11-30 16:45:16.
+Error: Invariant NoAccordRowDroppedUncounted is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ bvdone = [S |-> FALSE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> FALSE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [S |-> <<>>, L |-> <<>>]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> FALSE, L |-> FALSE]
+/\ outq = [S |-> <<>>, L |-> <<>>]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [S |-> <<>>, L |-> <<>>]
+/\ breg = [S |-> FALSE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> FALSE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> FALSE, L |-> FALSE]
+/\ pq = [S |-> <<>>, L |-> <<>>]
+/\ win = [S |-> FALSE, L |-> FALSE]
+/\ unsolS = {}
+/\ ctlOn = [S |-> FALSE, L |-> FALSE]
+/\ pending = [S |-> 0, L |-> 0]
+/\ asess = [S |-> "none", L |-> "none"]
+/\ areg = [S |-> FALSE, L |-> FALSE]
+/\ awire = [S |-> <<>>, L |-> <<>>]
+/\ awanted = [S |-> {}, L |-> {}]
+/\ opened = [S |-> FALSE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [S |-> <<>>, L |-> <<>>]
+/\ accMoved = [S |-> FALSE, L |-> FALSE]
+/\ averd = [S |-> "none", L |-> "none"]
+/\ bsess = [S |-> "none", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> FALSE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> FALSE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "none", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+State 2: <BRegister line 127, col 5 to line 135, col 41 of module AccordCrossing>
+/\ bvdone = [S |-> FALSE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> FALSE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [S |-> <<>>, L |-> <<>>]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> FALSE, L |-> FALSE]
+/\ outq = [ S |->
+      << [r |-> "b1", k |-> "obj", s |-> {}, acc |-> TRUE],
+         [r |-> "b2", k |-> "row", s |-> {}, acc |-> TRUE] >>,
+  L |-> <<>> ]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [S |-> <<>>, L |-> <<>>]
+/\ breg = [S |-> TRUE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> FALSE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> FALSE, L |-> FALSE]
+/\ pq = [S |-> <<>>, L |-> <<>>]
+/\ win = [S |-> FALSE, L |-> FALSE]
+/\ unsolS = {}
+/\ ctlOn = [S |-> FALSE, L |-> FALSE]
+/\ pending = [S |-> 0, L |-> 0]
+/\ asess = [S |-> "none", L |-> "none"]
+/\ areg = [S |-> FALSE, L |-> FALSE]
+/\ awire = [S |-> <<>>, L |-> <<>>]
+/\ awanted = [S |-> {}, L |-> {}]
+/\ opened = [S |-> FALSE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [S |-> <<>>, L |-> <<>>]
+/\ accMoved = [S |-> FALSE, L |-> FALSE]
+/\ averd = [S |-> "none", L |-> "none"]
+/\ bsess = [S |-> "none", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> FALSE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> FALSE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "none", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+State 3: <BAttribute line 140, col 5 to line 144, col 41 of module AccordCrossing>
+/\ bvdone = [S |-> FALSE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> FALSE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [S |-> <<>>, L |-> <<>>]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> FALSE, L |-> FALSE]
+/\ outq = [ S |->
+      << [r |-> "b1", k |-> "obj", s |-> {}, acc |-> TRUE],
+         [r |-> "b2", k |-> "row", s |-> {}, acc |-> TRUE] >>,
+  L |-> <<>> ]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [S |-> <<>>, L |-> <<>>]
+/\ breg = [S |-> TRUE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> FALSE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> TRUE, L |-> FALSE]
+/\ pq = [S |-> <<>>, L |-> <<>>]
+/\ win = [S |-> FALSE, L |-> FALSE]
+/\ unsolS = {}
+/\ ctlOn = [S |-> FALSE, L |-> FALSE]
+/\ pending = [S |-> 0, L |-> 0]
+/\ asess = [S |-> "none", L |-> "none"]
+/\ areg = [S |-> FALSE, L |-> FALSE]
+/\ awire = [S |-> <<>>, L |-> <<>>]
+/\ awanted = [S |-> {}, L |-> {}]
+/\ opened = [S |-> FALSE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [S |-> <<>>, L |-> <<>>]
+/\ accMoved = [S |-> FALSE, L |-> FALSE]
+/\ averd = [S |-> "none", L |-> "none"]
+/\ bsess = [S |-> "none", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> FALSE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> FALSE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "none", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+State 4: <BVerdict line 149, col 5 to line 153, col 41 of module AccordCrossing>
+/\ bvdone = [S |-> FALSE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> FALSE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [S |-> <<>>, L |-> <<>>]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> FALSE, L |-> FALSE]
+/\ outq = [ S |->
+      << [r |-> "b1", k |-> "obj", s |-> {}, acc |-> TRUE],
+         [r |-> "b2", k |-> "row", s |-> {}, acc |-> TRUE] >>,
+  L |-> <<>> ]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [S |-> <<>>, L |-> <<>>]
+/\ breg = [S |-> TRUE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> FALSE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> TRUE, L |-> FALSE]
+/\ pq = [S |-> <<>>, L |-> <<>>]
+/\ win = [S |-> FALSE, L |-> FALSE]
+/\ unsolS = {}
+/\ ctlOn = [S |-> FALSE, L |-> FALSE]
+/\ pending = [S |-> 0, L |-> 0]
+/\ asess = [S |-> "none", L |-> "none"]
+/\ areg = [S |-> FALSE, L |-> FALSE]
+/\ awire = [S |-> <<>>, L |-> <<>>]
+/\ awanted = [S |-> {}, L |-> {}]
+/\ opened = [S |-> FALSE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [S |-> <<>>, L |-> <<>>]
+/\ accMoved = [S |-> FALSE, L |-> FALSE]
+/\ averd = [S |-> "none", L |-> "none"]
+/\ bsess = [S |-> "none", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> FALSE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> FALSE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "keep", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+State 5: <BVerdictTask line 160, col 5 to line 169, col 41 of module AccordCrossing>
+/\ bvdone = [S |-> TRUE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> FALSE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [S |-> <<>>, L |-> <<>>]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> FALSE, L |-> FALSE]
+/\ outq = [ S |->
+      << [r |-> "b1", k |-> "obj", s |-> {}, acc |-> TRUE],
+         [r |-> "b2", k |-> "row", s |-> {}, acc |-> TRUE],
+         [r |-> "", k |-> "have", s |-> {"b1", "b2", "b0"}, acc |-> FALSE] >>,
+  L |-> <<>> ]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [S |-> <<>>, L |-> <<>>]
+/\ breg = [S |-> TRUE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> FALSE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> TRUE, L |-> FALSE]
+/\ pq = [S |-> <<>>, L |-> <<>>]
+/\ win = [S |-> FALSE, L |-> FALSE]
+/\ unsolS = {}
+/\ ctlOn = [S |-> FALSE, L |-> FALSE]
+/\ pending = [S |-> 0, L |-> 0]
+/\ asess = [S |-> "none", L |-> "none"]
+/\ areg = [S |-> FALSE, L |-> FALSE]
+/\ awire = [S |-> <<>>, L |-> <<>>]
+/\ awanted = [S |-> {}, L |-> {}]
+/\ opened = [S |-> FALSE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [S |-> <<>>, L |-> <<>>]
+/\ accMoved = [S |-> FALSE, L |-> FALSE]
+/\ averd = [S |-> "none", L |-> "none"]
+/\ bsess = [S |-> "run", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> FALSE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> FALSE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "keep", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+State 6: <ARegister line 290, col 5 to line 294, col 66 of module AccordCrossing>
+/\ bvdone = [S |-> TRUE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> FALSE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [S |-> <<>>, L |-> <<>>]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> FALSE, L |-> FALSE]
+/\ outq = [ S |->
+      << [r |-> "b1", k |-> "obj", s |-> {}, acc |-> TRUE],
+         [r |-> "b2", k |-> "row", s |-> {}, acc |-> TRUE],
+         [r |-> "", k |-> "have", s |-> {"b1", "b2", "b0"}, acc |-> FALSE] >>,
+  L |-> <<>> ]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [S |-> <<>>, L |-> <<>>]
+/\ breg = [S |-> TRUE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> FALSE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> TRUE, L |-> FALSE]
+/\ pq = [S |-> <<>>, L |-> <<>>]
+/\ win = [S |-> FALSE, L |-> FALSE]
+/\ unsolS = {}
+/\ ctlOn = [S |-> FALSE, L |-> FALSE]
+/\ pending = [S |-> 0, L |-> 0]
+/\ asess = [S |-> "none", L |-> "none"]
+/\ areg = [S |-> TRUE, L |-> FALSE]
+/\ awire = [S |-> <<>>, L |-> <<>>]
+/\ awanted = [S |-> {}, L |-> {}]
+/\ opened = [S |-> FALSE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [S |-> <<>>, L |-> <<>>]
+/\ accMoved = [S |-> FALSE, L |-> FALSE]
+/\ averd = [S |-> "none", L |-> "none"]
+/\ bsess = [S |-> "run", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> FALSE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> FALSE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "keep", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+State 7: <TakeOut line 213, col 5 to line 234, col 41 of module AccordCrossing>
+/\ bvdone = [S |-> TRUE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> FALSE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [S |-> <<>>, L |-> <<>>]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> FALSE, L |-> FALSE]
+/\ outq = [ S |->
+      << [r |-> "b2", k |-> "row", s |-> {}, acc |-> TRUE],
+         [r |-> "", k |-> "have", s |-> {"b1", "b2", "b0"}, acc |-> FALSE] >>,
+  L |-> <<>> ]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [S |-> <<>>, L |-> <<>>]
+/\ breg = [S |-> TRUE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> FALSE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> TRUE, L |-> FALSE]
+/\ pq = [S |-> <<[r |-> "b1", k |-> "obj", s |-> {}, acc |-> TRUE]>>, L |-> <<>>]
+/\ win = [S |-> FALSE, L |-> FALSE]
+/\ unsolS = {}
+/\ ctlOn = [S |-> FALSE, L |-> FALSE]
+/\ pending = [S |-> 1, L |-> 0]
+/\ asess = [S |-> "none", L |-> "none"]
+/\ areg = [S |-> TRUE, L |-> FALSE]
+/\ awire = [S |-> <<>>, L |-> <<>>]
+/\ awanted = [S |-> {}, L |-> {}]
+/\ opened = [S |-> FALSE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [S |-> <<>>, L |-> <<>>]
+/\ accMoved = [S |-> FALSE, L |-> FALSE]
+/\ averd = [S |-> "none", L |-> "none"]
+/\ bsess = [S |-> "run", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> FALSE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> FALSE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "keep", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+State 8: <AAttribute line 297, col 5 to line 300, col 66 of module AccordCrossing>
+/\ bvdone = [S |-> TRUE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> TRUE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [S |-> <<>>, L |-> <<>>]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> FALSE, L |-> FALSE]
+/\ outq = [ S |->
+      << [r |-> "b2", k |-> "row", s |-> {}, acc |-> TRUE],
+         [r |-> "", k |-> "have", s |-> {"b1", "b2", "b0"}, acc |-> FALSE] >>,
+  L |-> <<>> ]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [S |-> <<>>, L |-> <<>>]
+/\ breg = [S |-> TRUE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> FALSE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> TRUE, L |-> FALSE]
+/\ pq = [S |-> <<[r |-> "b1", k |-> "obj", s |-> {}, acc |-> TRUE]>>, L |-> <<>>]
+/\ win = [S |-> FALSE, L |-> FALSE]
+/\ unsolS = {}
+/\ ctlOn = [S |-> FALSE, L |-> FALSE]
+/\ pending = [S |-> 1, L |-> 0]
+/\ asess = [S |-> "none", L |-> "none"]
+/\ areg = [S |-> TRUE, L |-> FALSE]
+/\ awire = [S |-> <<>>, L |-> <<>>]
+/\ awanted = [S |-> {}, L |-> {}]
+/\ opened = [S |-> FALSE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [S |-> <<>>, L |-> <<>>]
+/\ accMoved = [S |-> FALSE, L |-> FALSE]
+/\ averd = [S |-> "none", L |-> "none"]
+/\ bsess = [S |-> "run", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> FALSE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> FALSE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "keep", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+State 9: <TakeOut line 213, col 5 to line 234, col 41 of module AccordCrossing>
+/\ bvdone = [S |-> TRUE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> TRUE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [S |-> <<>>, L |-> <<>>]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> FALSE, L |-> FALSE]
+/\ outq = [ S |-> <<[r |-> "", k |-> "have", s |-> {"b1", "b2", "b0"}, acc |-> FALSE]>>,
+  L |-> <<>> ]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [S |-> <<>>, L |-> <<>>]
+/\ breg = [S |-> TRUE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> FALSE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> TRUE, L |-> FALSE]
+/\ pq = [ S |->
+      << [r |-> "b1", k |-> "obj", s |-> {}, acc |-> TRUE],
+         [r |-> "b2", k |-> "row", s |-> {}, acc |-> TRUE] >>,
+  L |-> <<>> ]
+/\ win = [S |-> FALSE, L |-> FALSE]
+/\ unsolS = {}
+/\ ctlOn = [S |-> FALSE, L |-> FALSE]
+/\ pending = [S |-> 2, L |-> 0]
+/\ asess = [S |-> "none", L |-> "none"]
+/\ areg = [S |-> TRUE, L |-> FALSE]
+/\ awire = [S |-> <<>>, L |-> <<>>]
+/\ awanted = [S |-> {}, L |-> {}]
+/\ opened = [S |-> FALSE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [S |-> <<>>, L |-> <<>>]
+/\ accMoved = [S |-> FALSE, L |-> FALSE]
+/\ averd = [S |-> "none", L |-> "none"]
+/\ bsess = [S |-> "run", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> FALSE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> FALSE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "keep", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+State 10: <AVerdict line 303, col 5 to line 306, col 66 of module AccordCrossing>
+/\ bvdone = [S |-> TRUE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> TRUE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [S |-> <<>>, L |-> <<>>]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> FALSE, L |-> FALSE]
+/\ outq = [ S |-> <<[r |-> "", k |-> "have", s |-> {"b1", "b2", "b0"}, acc |-> FALSE]>>,
+  L |-> <<>> ]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [S |-> <<>>, L |-> <<>>]
+/\ breg = [S |-> TRUE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> FALSE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> TRUE, L |-> FALSE]
+/\ pq = [ S |->
+      << [r |-> "b1", k |-> "obj", s |-> {}, acc |-> TRUE],
+         [r |-> "b2", k |-> "row", s |-> {}, acc |-> TRUE] >>,
+  L |-> <<>> ]
+/\ win = [S |-> FALSE, L |-> FALSE]
+/\ unsolS = {}
+/\ ctlOn = [S |-> FALSE, L |-> FALSE]
+/\ pending = [S |-> 2, L |-> 0]
+/\ asess = [S |-> "none", L |-> "none"]
+/\ areg = [S |-> TRUE, L |-> FALSE]
+/\ awire = [S |-> <<>>, L |-> <<>>]
+/\ awanted = [S |-> {}, L |-> {}]
+/\ opened = [S |-> FALSE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [S |-> <<>>, L |-> <<>>]
+/\ accMoved = [S |-> FALSE, L |-> FALSE]
+/\ averd = [S |-> "keep", L |-> "none"]
+/\ bsess = [S |-> "run", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> FALSE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> FALSE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "keep", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+State 11: <PacerRelease line 240, col 5 to line 245, col 41 of module AccordCrossing>
+/\ bvdone = [S |-> TRUE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> TRUE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [S |-> <<>>, L |-> <<>>]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> FALSE, L |-> FALSE]
+/\ outq = [ S |-> <<[r |-> "", k |-> "have", s |-> {"b1", "b2", "b0"}, acc |-> FALSE]>>,
+  L |-> <<>> ]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [S |-> <<[r |-> "b1", k |-> "obj", s |-> {}, acc |-> TRUE]>>, L |-> <<>>]
+/\ breg = [S |-> TRUE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> FALSE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> TRUE, L |-> FALSE]
+/\ pq = [S |-> <<[r |-> "b2", k |-> "row", s |-> {}, acc |-> TRUE]>>, L |-> <<>>]
+/\ win = [S |-> FALSE, L |-> FALSE]
+/\ unsolS = {}
+/\ ctlOn = [S |-> FALSE, L |-> FALSE]
+/\ pending = [S |-> 2, L |-> 0]
+/\ asess = [S |-> "none", L |-> "none"]
+/\ areg = [S |-> TRUE, L |-> FALSE]
+/\ awire = [S |-> <<>>, L |-> <<>>]
+/\ awanted = [S |-> {}, L |-> {}]
+/\ opened = [S |-> FALSE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [S |-> <<>>, L |-> <<>>]
+/\ accMoved = [S |-> FALSE, L |-> FALSE]
+/\ averd = [S |-> "keep", L |-> "none"]
+/\ bsess = [S |-> "run", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> FALSE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> FALSE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "keep", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+State 12: <PacerRelease line 240, col 5 to line 245, col 41 of module AccordCrossing>
+/\ bvdone = [S |-> TRUE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> TRUE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [S |-> <<>>, L |-> <<>>]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> FALSE, L |-> FALSE]
+/\ outq = [ S |-> <<[r |-> "", k |-> "have", s |-> {"b1", "b2", "b0"}, acc |-> FALSE]>>,
+  L |-> <<>> ]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [ S |->
+      << [r |-> "b1", k |-> "obj", s |-> {}, acc |-> TRUE],
+         [r |-> "b2", k |-> "row", s |-> {}, acc |-> TRUE] >>,
+  L |-> <<>> ]
+/\ breg = [S |-> TRUE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> FALSE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> TRUE, L |-> FALSE]
+/\ pq = [S |-> <<>>, L |-> <<>>]
+/\ win = [S |-> FALSE, L |-> FALSE]
+/\ unsolS = {}
+/\ ctlOn = [S |-> FALSE, L |-> FALSE]
+/\ pending = [S |-> 2, L |-> 0]
+/\ asess = [S |-> "none", L |-> "none"]
+/\ areg = [S |-> TRUE, L |-> FALSE]
+/\ awire = [S |-> <<>>, L |-> <<>>]
+/\ awanted = [S |-> {}, L |-> {}]
+/\ opened = [S |-> FALSE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [S |-> <<>>, L |-> <<>>]
+/\ accMoved = [S |-> FALSE, L |-> FALSE]
+/\ averd = [S |-> "keep", L |-> "none"]
+/\ bsess = [S |-> "run", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> FALSE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> FALSE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "keep", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+State 13: <TakeOut line 213, col 5 to line 234, col 41 of module AccordCrossing>
+/\ bvdone = [S |-> TRUE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> TRUE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [ S |-> <<[r |-> "", k |-> "have", s |-> {"b1", "b2", "b0"}, acc |-> FALSE]>>,
+  L |-> <<>> ]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> FALSE, L |-> FALSE]
+/\ outq = [S |-> <<>>, L |-> <<>>]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [ S |->
+      << [r |-> "b1", k |-> "obj", s |-> {}, acc |-> TRUE],
+         [r |-> "b2", k |-> "row", s |-> {}, acc |-> TRUE] >>,
+  L |-> <<>> ]
+/\ breg = [S |-> TRUE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> FALSE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> TRUE, L |-> FALSE]
+/\ pq = [S |-> <<>>, L |-> <<>>]
+/\ win = [S |-> FALSE, L |-> FALSE]
+/\ unsolS = {}
+/\ ctlOn = [S |-> TRUE, L |-> FALSE]
+/\ pending = [S |-> 2, L |-> 0]
+/\ asess = [S |-> "none", L |-> "none"]
+/\ areg = [S |-> TRUE, L |-> FALSE]
+/\ awire = [S |-> <<>>, L |-> <<>>]
+/\ awanted = [S |-> {}, L |-> {}]
+/\ opened = [S |-> FALSE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [S |-> <<>>, L |-> <<>>]
+/\ accMoved = [S |-> FALSE, L |-> FALSE]
+/\ averd = [S |-> "keep", L |-> "none"]
+/\ bsess = [S |-> "run", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> TRUE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> FALSE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "keep", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+State 14: <TakeBack line 252, col 5 to line 263, col 41 of module AccordCrossing>
+/\ bvdone = [S |-> TRUE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> TRUE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [ S |->
+      << [r |-> "", k |-> "have", s |-> {"b1", "b2", "b0"}, acc |-> FALSE],
+         [r |-> "b1", k |-> "obj", s |-> {}, acc |-> TRUE] >>,
+  L |-> <<>> ]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> TRUE, L |-> FALSE]
+/\ outq = [S |-> <<>>, L |-> <<>>]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [S |-> <<[r |-> "b2", k |-> "row", s |-> {}, acc |-> TRUE]>>, L |-> <<>>]
+/\ breg = [S |-> TRUE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> FALSE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> TRUE, L |-> FALSE]
+/\ pq = [S |-> <<>>, L |-> <<>>]
+/\ win = [S |-> FALSE, L |-> FALSE]
+/\ unsolS = {}
+/\ ctlOn = [S |-> TRUE, L |-> FALSE]
+/\ pending = [S |-> 1, L |-> 0]
+/\ asess = [S |-> "none", L |-> "none"]
+/\ areg = [S |-> TRUE, L |-> FALSE]
+/\ awire = [S |-> <<>>, L |-> <<>>]
+/\ awanted = [S |-> {}, L |-> {}]
+/\ opened = [S |-> FALSE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [S |-> <<>>, L |-> <<>>]
+/\ accMoved = [S |-> FALSE, L |-> FALSE]
+/\ averd = [S |-> "keep", L |-> "none"]
+/\ bsess = [S |-> "run", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> TRUE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> FALSE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "keep", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+State 15: <AVerdictTask line 313, col 5 to line 325, col 66 of module AccordCrossing>
+/\ bvdone = [S |-> TRUE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> TRUE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [ S |->
+      << [r |-> "", k |-> "have", s |-> {"b1", "b2", "b0"}, acc |-> FALSE],
+         [r |-> "b1", k |-> "obj", s |-> {}, acc |-> TRUE] >>,
+  L |-> <<>> ]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> TRUE, L |-> FALSE]
+/\ outq = [S |-> <<>>, L |-> <<>>]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [S |-> <<[r |-> "b2", k |-> "row", s |-> {}, acc |-> TRUE]>>, L |-> <<>>]
+/\ breg = [S |-> TRUE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> TRUE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> TRUE, L |-> FALSE]
+/\ pq = [S |-> <<>>, L |-> <<>>]
+/\ win = [S |-> TRUE, L |-> FALSE]
+/\ unsolS = {}
+/\ ctlOn = [S |-> TRUE, L |-> FALSE]
+/\ pending = [S |-> 1, L |-> 0]
+/\ asess = [S |-> "run", L |-> "none"]
+/\ areg = [S |-> TRUE, L |-> FALSE]
+/\ awire = [S |-> <<>>, L |-> <<>>]
+/\ awanted = [S |-> {}, L |-> {}]
+/\ opened = [S |-> TRUE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [S |-> <<>>, L |-> <<>>]
+/\ accMoved = [S |-> FALSE, L |-> FALSE]
+/\ averd = [S |-> "keep", L |-> "none"]
+/\ bsess = [S |-> "run", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> TRUE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> FALSE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "keep", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+State 16: <Deliver line 333, col 5 to line 349, col 29 of module AccordCrossing>
+/\ bvdone = [S |-> TRUE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> TRUE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [S |-> <<[r |-> "b1", k |-> "obj", s |-> {}, acc |-> TRUE]>>, L |-> <<>>]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> TRUE, L |-> FALSE]
+/\ outq = [S |-> <<>>, L |-> <<>>]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [S |-> <<[r |-> "b2", k |-> "row", s |-> {}, acc |-> TRUE]>>, L |-> <<>>]
+/\ breg = [S |-> TRUE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> TRUE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> TRUE, L |-> FALSE]
+/\ pq = [S |-> <<>>, L |-> <<>>]
+/\ win = [S |-> TRUE, L |-> FALSE]
+/\ unsolS = {}
+/\ ctlOn = [S |-> TRUE, L |-> FALSE]
+/\ pending = [S |-> 1, L |-> 0]
+/\ asess = [S |-> "run", L |-> "none"]
+/\ areg = [S |-> TRUE, L |-> FALSE]
+/\ awire = [S |-> <<>>, L |-> <<>>]
+/\ awanted = [S |-> {}, L |-> {}]
+/\ opened = [S |-> TRUE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [ S |-> <<[r |-> "", k |-> "have", s |-> {"b1", "b2", "b0"}, acc |-> FALSE]>>,
+  L |-> <<>> ]
+/\ accMoved = [S |-> FALSE, L |-> FALSE]
+/\ averd = [S |-> "keep", L |-> "none"]
+/\ bsess = [S |-> "run", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> TRUE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> FALSE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "keep", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+State 17: <Deliver line 333, col 5 to line 349, col 29 of module AccordCrossing>
+/\ bvdone = [S |-> TRUE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> TRUE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [S |-> <<>>, L |-> <<>>]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> TRUE, L |-> FALSE]
+/\ outq = [S |-> <<>>, L |-> <<>>]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [S |-> <<[r |-> "b2", k |-> "row", s |-> {}, acc |-> TRUE]>>, L |-> <<>>]
+/\ breg = [S |-> TRUE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> TRUE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> TRUE, L |-> FALSE]
+/\ pq = [S |-> <<>>, L |-> <<>>]
+/\ win = [S |-> TRUE, L |-> FALSE]
+/\ unsolS = {}
+/\ ctlOn = [S |-> TRUE, L |-> FALSE]
+/\ pending = [S |-> 1, L |-> 0]
+/\ asess = [S |-> "run", L |-> "none"]
+/\ areg = [S |-> TRUE, L |-> FALSE]
+/\ awire = [S |-> <<>>, L |-> <<>>]
+/\ awanted = [S |-> {}, L |-> {}]
+/\ opened = [S |-> TRUE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [ S |->
+      << [r |-> "", k |-> "have", s |-> {"b1", "b2", "b0"}, acc |-> FALSE],
+         [r |-> "b1", k |-> "obj", s |-> {}, acc |-> TRUE] >>,
+  L |-> <<>> ]
+/\ accMoved = [S |-> FALSE, L |-> FALSE]
+/\ averd = [S |-> "keep", L |-> "none"]
+/\ bsess = [S |-> "run", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> TRUE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> TRUE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "keep", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+State 18: <ARead line 358, col 5 to line 388, col 73 of module AccordCrossing>
+/\ bvdone = [S |-> TRUE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> TRUE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [S |-> <<>>, L |-> <<>>]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> TRUE, L |-> FALSE]
+/\ outq = [S |-> <<>>, L |-> <<>>]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [S |-> <<[r |-> "b2", k |-> "row", s |-> {}, acc |-> TRUE]>>, L |-> <<>>]
+/\ breg = [S |-> TRUE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> TRUE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> TRUE, L |-> FALSE]
+/\ pq = [S |-> <<>>, L |-> <<>>]
+/\ win = [S |-> FALSE, L |-> FALSE]
+/\ unsolS = {}
+/\ ctlOn = [S |-> TRUE, L |-> FALSE]
+/\ pending = [S |-> 1, L |-> 0]
+/\ asess = [S |-> "run", L |-> "none"]
+/\ areg = [S |-> TRUE, L |-> FALSE]
+/\ awire = [S |-> <<{"b1", "b2", "b0"}>>, L |-> <<>>]
+/\ awanted = [S |-> {"b1", "b2", "b0"}, L |-> {}]
+/\ opened = [S |-> TRUE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [S |-> <<[r |-> "b1", k |-> "obj", s |-> {}, acc |-> TRUE]>>, L |-> <<>>]
+/\ accMoved = [S |-> FALSE, L |-> FALSE]
+/\ averd = [S |-> "keep", L |-> "none"]
+/\ bsess = [S |-> "run", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> TRUE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> TRUE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "keep", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+State 19: <ARead line 358, col 5 to line 388, col 73 of module AccordCrossing>
+/\ bvdone = [S |-> TRUE, L |-> FALSE]
+/\ bstore = {"b1", "b2", "b0"}
+/\ aattr = [S |-> TRUE, L |-> FALSE]
+/\ bdef = [S |-> FALSE, L |-> FALSE]
+/\ wire = [S |-> <<>>, L |-> <<>>]
+/\ idle = [S |-> 0, L |-> 0]
+/\ nba = [S |-> TRUE, L |-> FALSE]
+/\ outq = [S |-> <<>>, L |-> <<>>]
+/\ alive = [S |-> TRUE, L |-> TRUE]
+/\ bq = [S |-> <<[r |-> "b2", k |-> "row", s |-> {}, acc |-> TRUE]>>, L |-> <<>>]
+/\ breg = [S |-> TRUE, L |-> FALSE]
+/\ recent = [S |-> {}, L |-> {}]
+/\ avdone = [S |-> TRUE, L |-> FALSE]
+/\ astore = {"a0"}
+/\ battr = [S |-> TRUE, L |-> FALSE]
+/\ pq = [S |-> <<>>, L |-> <<>>]
+/\ win = [S |-> FALSE, L |-> FALSE]
+/\ unsolS = {"b1"}
+/\ ctlOn = [S |-> TRUE, L |-> FALSE]
+/\ pending = [S |-> 1, L |-> 0]
+/\ asess = [S |-> "run", L |-> "none"]
+/\ areg = [S |-> TRUE, L |-> FALSE]
+/\ awire = [S |-> <<{"b1", "b2", "b0"}>>, L |-> <<>>]
+/\ awanted = [S |-> {"b1", "b2", "b0"}, L |-> {}]
+/\ opened = [S |-> TRUE, L |-> FALSE]
+/\ bwanted = [S |-> FALSE, L |-> FALSE]
+/\ chan = [S |-> <<>>, L |-> <<>>]
+/\ accMoved = [S |-> TRUE, L |-> FALSE]
+/\ averd = [S |-> "keep", L |-> "none"]
+/\ bsess = [S |-> "run", L |-> "none"]
+/\ breadv = [S |-> FALSE, L |-> FALSE]
+/\ paceOpen = [S |-> TRUE, L |-> FALSE]
+/\ held = [ S |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE],
+  L |-> [r |-> "", k |-> "none", s |-> {}, acc |-> FALSE] ]
+/\ fedAcc = [S |-> TRUE, L |-> FALSE]
+/\ chanOpen = [S |-> TRUE, L |-> TRUE]
+/\ bverd = [S |-> "keep", L |-> "none"]
+/\ hold = [S |-> FALSE, L |-> FALSE]
+
+295436 states generated, 60230 distinct states found, 12280 states left on queue.
+The depth of the complete state graph search is 19.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 6 and the 95th percentile is 3).
+Finished in 01s at (2026-11-30 16:45:17)
+grace-sched: 164503-2c4cf7 queued: edge:edge 47 model: accord crossing, peak 1.3 GB (learned (173 runs, below the declared 2)), cap 3.5 GB, critical
+grace-sched: 164503-2c4cf7 waits: memory: needs 3.5 GB for its cap and 1.3 GB plus the 6 GB floor for its expected peak, 4.7 GB projected free once running jobs reach their peaks
+grace-sched: 164503-2c4cf7 running (cap 3.5 GB, KSM merge on): timeout -k 10 300 java -Xmx1500m -Xss64m -XX:+UseParallelGC -cp /home/emoore/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 4 -config out/real_committed_nofix__NoAccordRowDroppedUncounted.c
+grace-sched: 164503-2c4cf7 done: rc 12, 2 s, need 0.52 GB (memory.peak 0.55, estimate 1.3)

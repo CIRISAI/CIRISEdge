@@ -1,0 +1,29 @@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 0 and seed 6065763343806594024 with 4 workers on 32 cores with 1333MB heap and 64MB offheap memory [pid: 2334249] (Linux 7.0.0-42-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/emoore/CIRISEdge-callmodel/docs/design/call_congestion/rules_47_crossing/AccordCrossing.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/TLC.tla
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module AccordCrossing
+Starting... (2026-11-30 16:43:47)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-11-30 16:43:47.
+Progress(28) at 2026-11-30 16:43:50: 1,078,489 states generated (1,078,489 s/min), 218,964 distinct states found (218,964 ds/min), 24,014 states left on queue.
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 7.4E-8
+  based on the actual fingerprints:  val = 1.1E-8
+3024914 states generated, 553987 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 55.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 8 and the 95th percentile is 3).
+Finished in 07s at (2026-11-30 16:43:53)
+grace-sched: 164319-cdb444 queued: edge:edge 47 model: accord crossing, peak 1.7 GB (learned (163 runs, below the declared 2)), cap 3.5 GB, critical
+grace-sched: 164319-cdb444 waits: memory: needs 3.5 GB for its cap and 1.7 GB plus the 6 GB floor for its expected peak, 4.6 GB projected free once running jobs reach their peaks
+grace-sched: 164319-cdb444 running (cap 3.5 GB, KSM merge on): timeout -k 10 300 java -Xmx1500m -Xss64m -XX:+UseParallelGC -cp /home/emoore/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 4 -config out/mem_unpaced__NoRealStoreSymptom.cfg -metadir out/me
+grace-sched: 164319-cdb444 done: rc 0, 8 s, need 0.99 GB (memory.peak 1.16, estimate 1.7)

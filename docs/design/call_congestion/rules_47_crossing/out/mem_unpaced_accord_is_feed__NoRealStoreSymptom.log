@@ -1,0 +1,28 @@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 113 and seed -6179251299860289517 with 4 workers on 32 cores with 1333MB heap and 64MB offheap memory [pid: 2336808] (Linux 7.0.0-42-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/emoore/CIRISEdge-callmodel/docs/design/call_congestion/rules_47_crossing/AccordCrossing.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/TLC.tla
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module AccordCrossing
+Starting... (2026-11-30 16:44:45)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-11-30 16:44:46.
+Progress(25) at 2026-11-30 16:44:49: 730,442 states generated (730,442 s/min), 151,508 distinct states found (151,508 ds/min), 19,816 states left on queue.
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 7.4E-8
+  based on the actual fingerprints:  val = 2.0E-8
+3024914 states generated, 553987 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 55.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 8 and the 95th percentile is 3).
+Finished in 08s at (2026-11-30 16:44:53)
+grace-sched: 164445-589439 queued: edge:edge 47 model: accord crossing, peak 1.1 GB (learned (171 runs, below the declared 2)), cap 3.5 GB, critical, small (half the floor)
+grace-sched: 164445-589439 running (cap 3.5 GB, KSM merge on): timeout -k 10 300 java -Xmx1500m -Xss64m -XX:+UseParallelGC -cp /home/emoore/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 4 -config out/mem_unpaced_accord_is_feed__NoRealStoreSymptom.cfg
+grace-sched: 164445-589439 done: rc 0, 9 s, need 0.98 GB (memory.peak 1.15, estimate 1.1)

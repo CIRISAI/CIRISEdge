@@ -1,0 +1,28 @@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 66 and seed 8662204411824763849 with 4 workers on 32 cores with 1333MB heap and 64MB offheap memory [pid: 2336478] (Linux 7.0.0-42-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/emoore/CIRISEdge-callmodel/docs/design/call_congestion/rules_47_crossing/AccordCrossing.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/TLC.tla
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module AccordCrossing
+Starting... (2026-11-30 16:44:37)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-11-30 16:44:37.
+Progress(29) at 2026-11-30 16:44:40: 1,396,573 states generated (1,396,573 s/min), 278,153 distinct states found (278,153 ds/min), 25,853 states left on queue.
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 7.4E-8
+  based on the actual fingerprints:  val = 1.7E-8
+3024914 states generated, 553987 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 55.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 8 and the 95th percentile is 3).
+Finished in 07s at (2026-11-30 16:44:44)
+grace-sched: 164437-ca14e0 queued: edge:edge 47 model: accord crossing, peak 1.1 GB (learned (170 runs, below the declared 2)), cap 3.5 GB, critical, small (half the floor)
+grace-sched: 164437-ca14e0 running (cap 3.5 GB, KSM merge on): timeout -k 10 300 java -Xmx1500m -Xss64m -XX:+UseParallelGC -cp /home/emoore/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 4 -config out/mem_unpaced_accord_is_feed__NothingBeforeAccord.cfg
+grace-sched: 164437-ca14e0 done: rc 0, 8 s, need 0.99 GB (memory.peak 1.16, estimate 1.1)

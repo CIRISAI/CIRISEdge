@@ -1,0 +1,28 @@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 91 and seed 8654474068291699805 with 4 workers on 32 cores with 1333MB heap and 64MB offheap memory [pid: 2348104] (Linux 7.0.0-42-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/emoore/CIRISEdge-callmodel/docs/design/call_congestion/rules_47_crossing/AccordCrossing.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/TLC.tla
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module AccordCrossing
+Starting... (2026-11-30 16:50:57)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-11-30 16:50:57.
+Progress(30) at 2026-11-30 16:51:00: 1,390,814 states generated (1,390,814 s/min), 278,092 distinct states found (278,092 ds/min), 32,844 states left on queue.
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 1.5E-7
+  based on the actual fingerprints:  val = 3.7E-8
+4293657 states generated, 765245 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 54.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 8 and the 95th percentile is 2).
+Finished in 08s at (2026-11-30 16:51:05)
+grace-sched: 165056-b838d0 queued: edge:edge 47 model: accord crossing, peak 1.9 GB (learned (192 runs, below the declared 2)), cap 3.5 GB, critical
+grace-sched: 165056-b838d0 running (cap 3.5 GB, KSM merge on): timeout -k 10 300 java -Xmx1500m -Xss64m -XX:+UseParallelGC -cp /home/emoore/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 4 -config out/S1_real_nofix__GoalAtEnd.cfg -metadir out/S1_real_n
+grace-sched: 165056-b838d0 done: rc 0, 9 s, need 1.24 GB (memory.peak 1.45, estimate 1.9)

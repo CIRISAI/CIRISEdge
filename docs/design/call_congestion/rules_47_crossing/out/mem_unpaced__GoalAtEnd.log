@@ -1,0 +1,28 @@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 100 and seed 1510126909608137078 with 4 workers on 32 cores with 1333MB heap and 64MB offheap memory [pid: 2334572] (Linux 7.0.0-42-generic amd64, Ubuntu 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/emoore/CIRISEdge-callmodel/docs/design/call_congestion/rules_47_crossing/AccordCrossing.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/TLC.tla
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module AccordCrossing
+Starting... (2026-11-30 16:43:55)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-11-30 16:43:55.
+Progress(27) at 2026-11-30 16:43:58: 1,049,133 states generated (1,049,133 s/min), 213,284 distinct states found (213,284 ds/min), 23,759 states left on queue.
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 7.4E-8
+  based on the actual fingerprints:  val = 2.8E-6
+3024914 states generated, 553987 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 55.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 9 and the 95th percentile is 3).
+Finished in 07s at (2026-11-30 16:44:02)
+grace-sched: 164354-ace3f5 queued: edge:edge 47 model: accord crossing, peak 1.7 GB (learned (164 runs, below the declared 2)), cap 3.5 GB, critical
+grace-sched: 164354-ace3f5 running (cap 3.5 GB, KSM merge on): timeout -k 10 300 java -Xmx1500m -Xss64m -XX:+UseParallelGC -cp /home/emoore/.cache/ciris-kernel/tla2tools-1.7.4.jar tlc2.TLC -workers 4 -config out/mem_unpaced__GoalAtEnd.cfg -metadir out/mem_unpaced
+grace-sched: 164354-ace3f5 done: rc 0, 8 s, need 1.15 GB (memory.peak 1.32, estimate 1.7)
