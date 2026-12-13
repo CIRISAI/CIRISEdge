@@ -11,21 +11,20 @@ the last hour) on its shaped links, until now only on a change, so a steady
 reporter went stale. It now also resends every 300 s: two reports per 600 s
 window, 8 bytes each inside a cell.
 
-The seat keeps each peer's last report with its arrival time
-(`relief::SlotTable`, at most 4,096 peers, oldest evicted). A report older
+The seat keeps each peer's last report and its arrival time
+(`relief::SlotTable`, 4,096 peers, oldest evicted). A report older
 than 600 s makes no node eligible (`SLOT_REPORT_FRESH_MS`), and neither does
 a report of zero free slots.
 
 ## Eligibility
 
-A node is eligible when all of these hold:
+Eligible means all of:
 
 1. It is a relay candidate. The store names candidates through the new seam
    `StorePort::relay_candidates`: node, kind (`Home` or `ServeSeat`) and
-   device class. Persist 62.12.0 answers it. An owned node is listed only
-   under its owner's relay offer, and an anonymous identity never. Until
-   then the default answers `Unavailable`, and only the roster's serve seats
-   are candidates. Edge never infers a relay offer.
+   device class (persist 62.12.0). An owned node is listed only under its
+   owner's relay offer, an anonymous identity never. Until then the default
+   answers `Unavailable` and only the roster's serve seats are candidates.
 2. Its report is fresh and shows at least one free slot.
 3. It is neither the asker nor this node.
 4. The store holds a usable route for it.
@@ -43,16 +42,19 @@ replaced by this order.
 
 ## Wire
 
-**Shaping plane, unchanged.** The book's `BuildReferral`, until now dropped
-(`mesh_shape_referral_skipped`), is carried out. The node reads each
-candidate's `node_route` statements and keeps those that `may_receive` allows
-for the refused peer, up to 8 per entry. It sends one `CSHR` v1 before the
-`CSHO`. Messages for that link wait behind the reads, so their order holds.
+**Shaping plane: no `CSHR` on the wire yet.** No edge decodes `CSHR`. A
+dialler that gets one on a link still negotiating reads it as a frame, finds
+an unknown magic and closes the link. A non-shaped-only dialler would then
+lose the unshaped link that `off` gives it. So the book's `BuildReferral`
+(until now dropped, `mesh_shape_referral_skipped`) is carried out as `CSRI`
+(below), sent as a frame once the `off` has released the link unshaped. A
+shaped-only refusal closes the link at once, and its referral stays unsent
+(`mesh_shape_referral_bare`) until diallers decode `CSHR`. That rollout is
+the owner's call.
 
-**Replication and request plane: no new frame, no version bump.** With hybrid
-signatures, a `CSHR` carrying its rows runs to about 15 KiB per entry. That is
-over the 8 KiB opaque payload old decoders accept, and too much to send to a
-peer being shed. These planes carry `CSRI` instead, the same entry by
+**Replication and request plane: no new frame, no version bump.** A `CSHR`
+with hybrid rows inline runs to about 15 KiB per entry, over the 8 KiB payload
+old decoders accept and too much for a shed peer. `CSRI` is the same entry by
 reference:
 
 ```
@@ -61,9 +63,8 @@ per entry: free_slots u8 | inbound_dials u16 | n u8 (1..=8)
            | n * (row_id[32] | statement_id[32])
 ```
 
-`CSRI` is at most 1,554 bytes. The asker checks each id against its store and
-trust root and wants the ones it lacks from the refusing peer's session, as
-PERSON_ROWS does. They are class 0 rows, which no lever sheds.
+`CSRI` is at most 1,554 bytes. The asker wants the ids it lacks from the refusing peer's session, as
+PERSON_ROWS does: class 0 rows, which no lever sheds.
 
 - **Request plane.** A `Busy` to an attributed peer carries `CSRI` as its
   payload, and old askers ignore a `Busy` payload. Only `Busy` refers, so no
