@@ -451,3 +451,95 @@ on eligible custody nodes.
 13. **Owner budgets.** At least 1.5× the mean custody load per owner, about 1 MB at
     k=4.
 14. **Directory copy.** A complete copy is required only on custody-eligible classes.
+
+## (N) Second opinion and secret shopper (pinned rank and order)
+
+Setup: the seat does not hold the row. The ground row's first three places are the
+attacker's, and its signer answers 53% of the time.
+
+**N1. Second opinion.** The third ask goes either to (a) a claim-holder picked by local
+randomness, or to (b) a place ranked with a per-period beacon salt.
+
+| case | 1% attacker owners: P(unavailable) | 5% | 20% | find with no signer route, 5% | asks/miss |
+|---|---|---|---|---|---|
+| random owners, any variant | 4.8e-6 | 1.1e-4 | 4.3e-3 | 99.98% | 1.5 |
+| ground row, base | 0.47 | 0.47 | 0.47 | 0 | 2.41 |
+| ground, (a) honest claims persist (4 of 7) | 0.20 | 0.20 | 0.20 | 56% | 2.41 |
+| ground, (a) + 10 minted claims | 0.36 | 0.36 | 0.36 | 23% | 2.41 |
+| ground, (b) one beacon place | 0.010 | 0.029 | 0.098 | 94% | 2.41 |
+| ground, (b) two beacon places | 2.2e-4 | 1.8e-3 | 0.021 | 99.6% | 1.97 |
+
+**Variant (a) is gameable twice:**
+- *Claim minting.* Each minted claim costs the attacker one owner and one node. N6
+  challenges cost it nothing, because it really holds the row: possession is not
+  service.
+- *Claim filtering.* Whoever answers the claim-set lookup decides what the asker sees.
+  If that is the custodians, the attacker hides the honest claims. A seat index of all
+  claims would be 178 GB per seat at 1M nodes.
+
+**Variant (b) costs:**
+- One copy per row per period: 0.57 MB/s federation-wide at 1M nodes, about 246 KB a
+  day per custody node.
+- One signed beacon row per period.
+- A new beacon place pulls the row from deeper custodians.
+
+**N2. Secret shopper.** To catch one withholder of one chosen row within one period at
+99%, probes must sample rows uniformly at ln(100) × R per period, each asking all three
+places:
+
+| period | probes | asks | seat cores (new / standing link) | bytes |
+|---|---|---|---|---|
+| 1 h | 15,351/s | 46,052/s | 69 / 14 | 189 MB/s |
+| 24 h | 640/s | 1,919/s | 2.9 / 0.6 | 7.9 MB/s |
+
+- Uniform probes catch only indiscriminate withholding. An attacker that withholds only
+  from its victim's proxy is never caught.
+- A miss-triggered audit is cheaper: probe the first three of exactly the rows whose
+  fetch fell to the seat. Its load is the fallback rate (0 to 65/s at 1M) and it
+  catches about one withholder per incident.
+
+**What "caught" does:**
+- *Local only:* the row never becomes available again. Other askers still ask the same
+  three, and the pinned order has no fourth ask, so even the prober cannot fetch it.
+- *Shared:* the row is available again after one verdict cycle, until the attacker's
+  next pre-ground three take over. Re-grinding three places takes 12 s of keygen at 1M,
+  which beats re-placement (0.5 h) every time. With a stock of pre-registered nodes, the
+  row stays unavailable while the stock lasts.
+- Each verdict burns 3 owners, so owner age ≥ D now prices the attack: the stock must
+  be minted D days ahead.
+
+| detection | verdict cycle | aged owners burned per day of denial |
+|---|---|---|
+| shopper, 1 d period | 12 h | 6 |
+| shopper, 1 h period | 31 min | 139 |
+| miss-triggered audit, or signed Miss | 1.5 min | 2,880 |
+
+**What a shared verdict opens:**
+- *Framing.* An unsigned report frames anyone. A verdict must be the target's own pair:
+  its in-force claim plus its signed Miss bound to the asker's nonce. That pair is
+  unforgeable.
+- *Over budget.* An over-budget node never claimed the row, so it is never counted. A
+  node that lost the row must withdraw its claim before answering.
+- *The hole.* A ground node that never claims answers Miss legally, exactly as an
+  over-budget node does. The pinned order still asks it, so neither shopper nor verdict
+  ever catches it.
+
+**N3. The cheapest rule without a beacon.** Of the second opinion (N1) and the secret
+shopper (N2), only the beacon closes the attack. The cheapest bound without it has
+three parts:
+1. Custody Misses are signed and bound to the asker's nonce.
+2. A ranked node with no in-force claim answers a signed "no claim" and does not use up
+   one of the three asks. The walk continues down the rank to k + 3 = 7 nodes.
+3. A signed-Miss pair is a shared verdict that skips the owner's places for that row.
+
+Withholders must then claim (and be burned) or not claim (and be skipped). The attack
+still succeeds with 7 places that never claim: 7 reusable owners and 1.4M tries at 1M
+nodes. So the rule raises the price from 3 to 7 owners. **Closing the attack needs
+unpredictability: two beacon-salted places, which cost one row copy per row per period.**
+
+CC text needed:
+- "a Miss for a custody ask is signed and names the row and the asker's nonce";
+- "a node with no in-force claim is passed over and does not count toward the three";
+- "the pair of a node's in-force claim and its signed Miss for that row is a row any
+  node may publish; its owner's places for that row are skipped";
+- and, to close: "two of the three places are ranked with the period beacon salt".

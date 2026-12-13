@@ -1202,6 +1202,115 @@ def section_m() -> None:
         rows.append([name, fmt_n(val)])
     table(["budget", "breaks above N"], rows)
 
+# --------------------------------------------------------------------------
+# N. Second opinion and secret shopper against the ground row (pinned rank and order)
+# --------------------------------------------------------------------------
+PERIOD_S = 86_400          # [assumption] beacon / probe period
+T_PROP_S = 60.0            # [assumption] a shared verdict row reaches askers in two rounds
+T_REG_S = 600.0            # [assumption] mint an owner, bind a node, announce its route and occurrence
+CLAIM_BYTES = 3_700        # [assumption] one signed holding claim (hybrid signature)
+
+
+def seq(ps: list[float]) -> tuple[float, float]:
+    """Asks in order with success chances ps: (find, mean asks)."""
+    miss, asks = 1.0, 0.0
+    for p in ps:
+        asks += miss
+        miss *= 1 - p
+    return 1 - miss, asks
+
+
+def section_n() -> None:
+    h1("N. Second opinion and secret shopper (pinned rank, eligibility and order)")
+    a, au = A_CUSTODIAN, A_AUTHOR
+    print("variants: base = signer, first 3 of the custody order; (a) third ask to a claim-holder picked with local "
+          "randomness from the row's in-force claims; (b) third place ranked with a per-period beacon salt. The seat "
+          "is assumed NOT to hold the row (referral-only); unavailable = every ask fails.")
+    h2("N1. Find rate (signer route held) / P(unavailable) / asks per miss")
+    rows = []
+    for sh in (0.01, 0.05, 0.2):
+        h = (1 - sh) * a
+        cases = [
+            ("random owners, base", [au, h, h, h]),
+            ("random owners, (a) or (b)", [au, h, h, h]),
+            ("ground row, base", [au, 0, 0, 0]),
+            ("ground, (a) claims persist", [au, 0, 0, a * 4 / 7]),
+            ("ground, (a) +10 minted claims", [au, 0, 0, a * 4 / 17]),
+            ("ground, (a) claims follow rank", [au, 0, 0, a * 1 / 4]),
+            ("ground, (b) beacon place", [au, 0, 0, h]),
+            ("ground, (b) two beacon places", [au, 0, h, h]),
+        ]
+        for name, ps in cases:
+            f, k = seq(ps)
+            fa, _ = seq(ps[1:])
+            rows.append([pct(sh, 0), name, pct(f, 3), sci(1 - f), pct(fa, 3), f"{k:.2f}"])
+    table(["attacker owners", "case", "find", "P(unavailable)", "find, no signer route", "asks/miss"], rows)
+    print("'claims persist' = the 4 honest holders placed before the grind keep in-force claims (7 claims, 3 attacker); "
+          "'follow rank' = only the current top k may claim (1 honest of 4). Minting claims needs one owner + node per "
+          "claim; N6 challenges cost it nothing, since it really holds the row: possession is not service.")
+    h2("N1b. Extra load per 1M nodes")
+    rows_n = 1e6 * ROWS_PER_NODE
+    ec = CUSTODY_SHARE * 1e6
+    misses_s = 1e6 * FETCH_PER_H / 3600 * (1 - walk_random(1_000_000, 0, 0.02)[0])
+    print(f"  (a): the asker needs the row's claim set: one more lookup for every miss that reaches the third ask "
+          f"(every fetch of a ground row; {pct((1 - au) * (1 - a) ** 2, 4)} of honest misses), answered by whoever holds claims. If the custodians answer it, "
+          "the attacker filters out the honest claims. A seat index of all claims is "
+          f"{rows_n * K_CUSTODY * CLAIM_BYTES / 1e9:,.0f} GB per seat. N6 challenges of every claim once a period: "
+          f"{rows_n * K_CUSTODY / PERIOD_S:,.0f}/s federation-wide.")
+    print(f"  (b): each period, one place per row moves: {rows_n:,.0f} row copies per period = "
+          f"{rows_n * ROW_BYTES / PERIOD_S / 1e6:.2f} MB/s federation-wide, {rows_n / ec:.0f} rows "
+          f"({rows_n / ec * ROW_BYTES / 1e3:.0f} KB) per custody node per day; plus one signed beacon row per period.")
+
+    h2("N2. Secret shopper: probe rate to catch one withholder of one chosen row within one period, 99%")
+    rows = []
+    for t in (3_600, 86_400):
+        probes = math.log(100) * rows_n / t
+        asks = 3 * probes
+        rows.append([f"{t // 3600} h", f"{probes:,.0f}/s", f"{asks:,.0f}/s", f"{asks * C_HEAD_S:.1f}",
+                     f"{asks * 0.3e-3:.1f}", f"{asks * ROW_BYTES / 1e6:.1f} MB/s", f"{asks / ec:.3f}/s"])
+    table(["period", "probes", "custody asks", "seat cores (new link)", "(standing)", "bytes", "per custody node"], rows)
+    print("probes sample rows uniformly (the prober cannot know which row is ground): ln(100) x R probes per period, "
+          "each asking all three places. It catches only indiscriminate withholding: an attacker that withholds only "
+          "from its victim's proxy is never caught unless probes ride through that same proxy.")
+    print(f"miss-triggered audit instead: probe the first three of exactly the rows whose fetch fell to the seat: "
+          f"load = the seat fallback rate (L1, 0 to 65/s at 1M), catch ~ 1 per incident.")
+
+    h2("N2b. What 'caught' does: time until the row is available again, and the re-grind race")
+    regrind = 3 * ec * KEYGEN_S
+    rows = []
+    for name, detect in (("shopper, 1 d period", 86_400 / 2), ("shopper, 1 h period", 1_800),
+                         ("miss-triggered / signed Miss", 30.0)):
+        cycle = detect + T_PROP_S
+        rows.append([name, "never (others keep asking the same 3)", f"{cycle / 60:.1f} min",
+                     f"{3 * 86_400 / cycle:,.0f}", f"{3 * 86_400 / cycle * 7:,.0f}"])
+    table(["detection", "local only: available again", "shared: verdict cycle", "aged owners burned per day of denial",
+           "stock for 7 days"], rows)
+    print("shared, no stock: available again after one cycle, unavailable again T_REG (10 min) later; with a stock of "
+          "pre-ground nodes (ranks 1..m all its own) the row stays unavailable while the stock lasts.")
+    print(f"re-grind of three places at 1M: {regrind:.0f} s of keygen; the attacker pre-registers a stock (ranks 1..m all "
+          f"its own), so the next three are ready when a verdict skips the first: re-grinding beats re-placement "
+          f"({TX_H} h) every time, and denial lasts while its stock of owners lasts. With owner age >= D, the stock must "
+          "be minted D days ahead: owner age now prices the attack, because each verdict burns 3 owners.")
+    print("local only: the pinned order has no fourth ask, so even the prober still cannot fetch the row.")
+    h2("N2c. What a shared verdict opens")
+    print("  framing: an unsigned 'X answered Miss' report lets anyone frame any node. A verdict must carry X's own "
+          "signatures: X's in-force claim on the row plus X's signed Miss for the row, bound to the asker's nonce and "
+          "time. That pair cannot be forged, so framing needs X's key.")
+    print("  over budget: a node over budget never claimed the row, so its Miss contradicts nothing and is not counted. "
+          "A node that lost the row must withdraw its claim (signed) before answering; a Miss under an in-force claim "
+          "is then always the node's own fault.")
+    print("  the hole: a ground node that never claims answers an unsigned Miss legally, as an over-budget node does. "
+          "The pinned order still asks it (rank is over eligible nodes, not claim-holders), so the attacker withholds "
+          "without ever being caught.")
+
+    h2("N3. Cheapest rule without the beacon")
+    print(f"  close the hole: a ranked node with no in-force claim answers a signed 'no claim' and does not use up one "
+          f"of the three asks; the walk goes on down the rank, up to k + 3 = {K_CUSTODY + 3} nodes. A withholder must "
+          "then either claim (and be caught by the signed-Miss pair) or not claim (and be skipped). The attack then "
+          f"needs {K_CUSTODY + 3} places that never claim: {K_CUSTODY + 3} owners and {(K_CUSTODY + 3) * ec:,.0f} tries at "
+          "1M, reusable, because nothing gets burned. So no rule without unpredictability closes it; this one raises "
+          "the price from 3 to 7 owners.")
+
 
 def main() -> None:
     print("CIRISEdge seat relief model, edge v47.4.1; seed", SEED)
@@ -1220,6 +1329,7 @@ def main() -> None:
     section_k()
     section_l()
     section_m()
+    section_n()
 
 
 if __name__ == "__main__":
