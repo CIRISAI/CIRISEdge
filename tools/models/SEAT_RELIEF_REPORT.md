@@ -333,3 +333,121 @@ should stand.
 10. **Claims.** A live claim needs a TTL of 1 h or less; a lapsed claim reads as
     unknown. No class rule is needed.
 11. **Mailbox.** It may leave the seat only under the three conditions in (K).
+
+# CC's pinned custody text (2026-12-13): runs L and M
+
+Pinned inputs, used exactly as given:
+- **Rank:** SHA-256("ciris-custody/v1/rank" ‖ custody key ‖ node kid), lowest first,
+  at most one place per owner.
+- **Eligible:** device class server, embedded or service; phones and laptops are out.
+- **Fetch order:** one signer node, then the first 3 of the custody order, then one
+  seat.
+
+What the pin changes in earlier sections:
+- Phones cannot enter the ranking, so J2's dilution of the walk is gone.
+- G's fan-out of 10 no longer applies. Refusals now go to the seat instead (L1).
+
+## (L) Budgets, grinding, false device_class
+
+**L1. Budgets under the pinned order (k=4).** At 1M nodes, 4,721 misses/s reach a
+proxy. The seat's share of them:
+
+| refused b | found by peers | seat load at 1M | no route to signer: found | seat load |
+|---|---|---|---|---|
+| 0 | 99.9999% | 0/s | 99.9998% | 0/s |
+| 10% | 99.936% | 3/s | 99.865% | 6/s |
+| 30% | 98.62% | 65/s | 97.07% | 138/s |
+
+A fetch that reaches the seat succeeds only if the seat holds the row. So budgets of
+at least 1.5× mean custody load (b ≈ 0, about 1 MB per owner) are needed, or seats
+stay replicas.
+
+**L2. Grinding one chosen row.** Only the first three places are ever asked, so the
+attacker needs just those three:
+
+| N | rank set (20% of N) | hash tries | core time (keygen per try) | owners | nodes |
+|---|---|---|---|---|---|
+| 10k | 2,000 | 6,000 | 0.1 s | 3 | 3 |
+| 100k | 20,000 | 60,000 | 1.2 s | 3 | 3 |
+| 1M | 200,000 | 600,000 | 12 s | 3 | 3 |
+
+The row is then unavailable whenever the signer's node is offline (a phone signer is
+offline 67% of the time) and no seat holds it.
+
+A withdrawal is kept by the old row's custodians. So capturing an old row also hides
+its withdrawal from everyone who looks it up by that row. This is the revocation-hiding
+attack.
+
+**L3. Age condition D.**
+- Owner age alone bounds nothing. Three aged owners are bought once and reused for
+  every chosen row, and each row still costs only the hash tries above.
+- Adding node age ≥ D protects only rows younger than D days, because a fresh row's
+  custody key is unpredictable. Old rows, and so their withdrawals, stay open to
+  capture.
+- Cost to honest owners: the share shut out of custody is 1 − e^(−gD). At 1%/day
+  growth that is 6.8% at D = 7 d, 26% at 30 d and 59% at 90 d, which raises the
+  custody load on the rest by 1.07×, 1.35× and 2.46×. At 0.1%/day growth it is 0.7%,
+  3% and 8.6%.
+- **What bounds it:** a rank salt that cannot be known when the attacker's nodes are
+  made (a per-period beacon), with node age of at least one period. Capture is then
+  random: an attacker with 1%, 5% or 20% of eligible owners captures the first three
+  places of a row with probability 1e-6, 1.3e-4 or 8e-3 per period.
+
+**L4. False device_class: one owner with many "server" nodes.** With a share s of the
+rank set, under the one-place cap:
+
+| s | rows it sits in | found | seat load at 1M | rows all Sybil (cap) | rows all Sybil (no cap) |
+|---|---|---|---|---|---|
+| 1% | 3.0% | 99.9997% | 0.01/s | 0 | 1e-6 |
+| 5% | 14.3% | 99.999% | 0.05/s | 0 | 1.3e-4 |
+| 20% | 48.8% | 99.997% | 0.15/s | 0 | 8e-3 |
+
+The cap ends the single-owner attack: it now costs one Miss ask in the rows the owner
+sits in. What remains is the multi-owner shape of L2.
+
+**L5. Demotion.**
+- Uptime demotion does not help: a withholder is up and answers.
+- Per-owner demotion of a node that holds a claim but answers Miss costs each asker one
+  ask per attacker owner. Its honest cost is false positives on owners with one node
+  over budget.
+- Neither recovers a row whose first three places are all the attacker's.
+
+## (M) The complete X-Wing directory copy (CC 5.4.6)
+
+**Plainly: sections A, D and G did not assume this copy.** W1 assumed only the eligible
+id set (32 B × 0.3N), and proxy load counted row asks only. The copy supplies the id
+set for free, but its sync is new load.
+
+Costs per peer. Keys are 1,216 B each; in the signed row on the wire each is about
+4.9 KB [assumption]; churn is 2 keys per node per 90 days [assumption]. Sync rides the
+2 homing links at the node class's real rate:
+
+| N | stored | first sync | first sync: phone Wi-Fi / home | churn | share of phone-Wi-Fi budget / cellular | per month |
+|---|---|---|---|---|---|---|
+| 10k | 12 MB | 49 MB | 0.4 d / 0.2 d | 1.1 MB/d | 0.9% / 4% | 33 MB |
+| 100k | 122 MB | 489 MB | 4.0 d / 2.0 d | 11 MB/d | 9% / 36% | 0.33 GB |
+| 1M | 1.2 GB | 4.9 GB | 40 d / 20 d | 109 MB/d | 90% / 359% | 3.3 GB |
+
+Where it breaks a budget, by N:
+
+| budget | breaks above |
+|---|---|
+| first sync within 1 h, phone Wi-Fi / home | 1k / 2k |
+| cellular churn ≤ 10% of the link | 28k |
+| phone-Wi-Fi churn ≤ 10% of the link | 111k |
+| cellular data, 1 GB a month | 307k |
+| phone storage, 500 MB | 411k |
+| home storage, 10 GB | 8.2M |
+
+A complete copy on phones fails first at first contact: a new phone cannot use the
+directory for days once N passes about 10k. Proposal: phones and laptops keep a
+partial copy and fetch keys on demand through their proxy. The complete copy belongs
+on eligible custody nodes.
+
+## Rule text inputs added (L, M)
+
+12. **Rank salt.** The rank should take a period beacon unknown when nodes are made,
+    with node age of at least one period. Owner age alone is no bound.
+13. **Owner budgets.** At least 1.5× the mean custody load per owner, about 1 MB at
+    k=4.
+14. **Directory copy.** A complete copy is required only on custody-eligible classes.

@@ -1054,6 +1054,154 @@ def section_k() -> None:
           "rank won, cheap unless each try costs a standing node; the ranking must use only nodes whose standing predates "
           "the period's salt.")
 
+# --------------------------------------------------------------------------
+# L. CC's pinned rank and fetch order; grinding; false device_class
+# --------------------------------------------------------------------------
+# Pinned by CC (relayed 2026-12-13): rank = SHA-256("ciris-custody/v1/rank" || custody key || node kid), lowest
+# first, at most one place per owner; eligible = owner-bound, live occurrence with a route, no opt-out, device
+# class server/embedded/service, not a serve seat; fetch = 1 signer node, first 3 of the custody order, 1 seat.
+CUSTODY_SHARE = 0.20        # [assumption] nodes of class server/embedded/service that are eligible
+NODES_PER_OWNER = 2.5       # [assumption] honest
+KEYGEN_S = 20e-6            # [assumption] one Ed25519 keygen + kid hash: the cost of one grinding try
+SHA_S = 5e-8                # [assumption] one SHA-256 of the rank preimage (if the kid can be varied cheaply)
+FETCH_CUSTODY = 3           # [CC pinned] first three of the custody order
+
+
+def pinned_walk(b: float, att_first3: float = 0.0, signer: bool = True) -> tuple[float, float]:
+    """Signer node, then the first 3 of the custody order, then one seat. Each of the 3 holds the row with 1-b
+    (placement skipped refusers, so a refuser in the first 3 holds nothing); a withholding attacker in one of the
+    first 3 (probability att_first3, at most one place per owner) answers Miss. Returns (P(found by a peer),
+    mean peer asks)."""
+    a = A_CUSTODIAN
+    miss = 1.0
+    asks = 0.0
+    if signer:
+        asks += 1
+        miss *= 1 - A_AUTHOR
+    honest_places = FETCH_CUSTODY - att_first3   # expected honest places among the first three
+    # each honest place answers with (1-b) a; attacker places never answer
+    p_one = (1 - b) * a
+    # mixture over whether an attacker place is present
+    m_with = (1 - p_one) ** (FETCH_CUSTODY - 1)
+    m_without = (1 - p_one) ** FETCH_CUSTODY
+    mm = att_first3 * m_with + (1 - att_first3) * m_without
+    asks += miss * FETCH_CUSTODY   # the walk stops at the first answer; upper bound is 3 asks after a signer miss
+    return 1 - miss * mm, asks
+
+
+def section_l() -> None:
+    h1("L. CC's pinned custody order: budgets, grinding, false device_class")
+    misses_s = 1e6 * FETCH_PER_H / 3600 * (1 - walk_random(1_000_000, 0, 0.02)[0])
+    h2("L1. Pinned fetch order (signer, first 3, one seat) under owner-budget refusals b, k = 4")
+    rows = []
+    for b in (0.0, 0.1, 0.2, 0.3):
+        f1, _ = pinned_walk(b)
+        f2, _ = pinned_walk(b, signer=False)
+        rows.append([pct(b, 0), pct(f1, 4), pct(1 - f1, 4), f"{misses_s * (1 - f1):,.1f}/s",
+                     pct(f2, 4), f"{misses_s * (1 - f2):,.1f}/s"])
+    table(["refused b", "found by peers", "to seat", "seat load @1M", "no signer route: found", "seat load"], rows)
+    print(f"seat load = misses at the proxy ({misses_s:,.0f}/s at 1M) x share reaching the seat; it is served only if "
+          "the seat holds the row (seats as replicas), else the row is unavailable for that fetch.")
+
+    h2("L2. Grinding one chosen row: the attacker takes the first 3 places (the only custodians ever asked)")
+    rows = []
+    for n in (10_000, 100_000, 1_000_000):
+        ec = CUSTODY_SHARE * n
+        for places in (3, K_CUSTODY):
+            tries = places * ec
+            rows.append([fmt_n(n), f"{ec:,.0f}", places, f"{tries:,.0f}", f"{tries * KEYGEN_S:.1f} s",
+                         f"{tries * SHA_S * 1e3:.1f} ms", places, places])
+    table(["N", "rank set", "places taken", "hash tries", "core time (keygen/try)", "(cheap kid)", "owners", "nodes"], rows)
+    print("each try beats every honest rank with chance 1/(rank set + 1); the cap of one place per owner costs the "
+          "attacker one minted owner per place, nothing else. Unavailable then needs only the signer's node offline "
+          f"(a phone signer is offline {pct(1 - phone_elig())} of the time) and no seat holding the row.")
+    print("A withdrawal or supersession is kept by the old row's custodians too, so capturing an OLD row's first three "
+          "places also hides its withdrawal from everyone who looks it up by the old row.")
+
+    h2("L3. Owner-age (and node-age) condition D against grinding, and what D costs honest owners")
+    rows = []
+    for d in (0, 1, 7, 30, 90):
+        young_slow = 1 - math.exp(-0.001 * d)
+        young_fast = 1 - math.exp(-0.01 * d)
+        rows.append([f"{d} d", f"3 owners aged {d} d, once", f"{d} d lead, then any row",
+                     f"rows younger than {d} d", pct(young_slow, 1), pct(young_fast, 1),
+                     f"{1 / (1 - young_fast):.2f}x"])
+    table(["D", "owner-age only: cost", "owner + node age: cost", "node age protects", "honest owners shut out (0.1%/d growth)",
+           "(1%/d growth)", "custody load on the rest (1%/d)"], rows)
+    print("owner age alone bounds nothing: three aged owners are bought once and reused, each new chosen row costs "
+          "only the hash tries above. Node age >= D stops grinding only for rows whose custody key did not exist D "
+          "days ago (a fresh row's id is not predictable); old rows, and so their withdrawals, stay capturable.")
+    print("what bounds it: a rank salt the attacker cannot know when its nodes are made (a per-period beacon, with "
+          "node age >= one period). Then capture is random: P(first 3 all attacker owners) = s_o^3 per row per period.")
+    rows = [[pct(so, 0), sci(so ** 3), sci(so ** K_CUSTODY)] for so in (0.01, 0.05, 0.2)]
+    table(["attacker share of eligible owners", "first 3 captured", f"all {K_CUSTODY} captured"], rows)
+
+    h2("L4. False device_class: one owner registers many 'server' nodes (share s of the rank set), they withhold")
+    rows = []
+    for sh in (0.01, 0.05, 0.2):
+        q_cap = 1 - (1 - sh) ** FETCH_CUSTODY           # its best node lands in the first 3; one place at most
+        f_cap, _ = pinned_walk(0.0, att_first3=q_cap)
+        # without the cap the same nodes could take several places: first-3 all attacker with s^3
+        all3 = sh ** FETCH_CUSTODY
+        f_nocap = (1 - all3) * f_cap + all3 * (1 - (1 - A_AUTHOR))
+        rows.append([pct(sh, 0), pct(q_cap, 1), pct(f_cap, 5), f"{misses_s * (1 - f_cap):,.2f}/s", "0",
+                     sci(all3), pct(f_nocap, 3), f"{misses_s * (1 - f_nocap):,.0f}/s"])
+    table(["s", "rows it sits in (cap)", "found (cap)", "seat load @1M", "all-Sybil rows (cap)",
+           "all-Sybil rows (no cap)", "found (no cap)", "seat load"], rows)
+    print("with the cap, one owner never holds two of a row's places: it costs a Miss ask in the rows it sits in and "
+          "no row becomes unavailable. Left over: the multi-owner shape of L2 (one minted owner per place).")
+    h2("L5. Local demotion of a custodian that held a claim and answered Miss")
+    print("per node: the asker pays one wasted ask per attacker NODE before it skips it, i.e. up to s x rank set "
+          "asks (10k at s = 5%, N = 1M); per owner: one wasted ask per attacker OWNER, so a 1-owner attack costs each "
+          "asker one ask, and an L2 attack costs 3 asks per chosen row per asker. Demotion only reorders within the "
+          "pinned 4 + 1 asks; it cannot recover a row whose first three are all attacker.")
+    print("uptime demotion alone does not help: a withholder is up and answers. The honest cost of per-owner demotion "
+          "is a false positive on an owner with one node over budget, which the asker cannot tell from withholding.")
+
+
+# --------------------------------------------------------------------------
+# M. The complete X-Wing directory copy (CC 5.4.6)
+# --------------------------------------------------------------------------
+XWING_KEY = 1_216            # [CC 5.4.6] bytes per X-Wing public key in the directory
+DIR_ROW_WIRE = XWING_KEY + 3_309 + 64 + 300   # [assumption] key inside a signed row: ML-DSA-65 + Ed25519 sigs + fields
+KEY_CHURN_DAY = 2 / 90       # [assumption] new keys + rotations per node per day
+PHONE_STORE_BUDGET = 500e6   # [assumption]
+HOME_STORE_BUDGET = 10e9     # [assumption]
+CELL_MONTH_BUDGET = 1e9      # [assumption] metered data a phone may spend on the directory per month
+
+
+def section_m() -> None:
+    h1("M. The complete X-Wing directory copy every L1 peer keeps (CC 5.4.6)")
+    print("Sections A, D and G did NOT assume this copy. W1 assumed only the eligible id set (32 B x 0.3N); proxy "
+          "load counted row asks, not directory sync. With the copy, the id set comes free; the sync is new load.")
+    links_phone = K_HOME * 1_400 * RHO
+    links_cell = K_HOME * 350 * RHO
+    links_home = K_HOME * 2_800 * RHO
+    rows = []
+    for n in (10_000, 100_000, 1_000_000):
+        store = n * XWING_KEY
+        first = n * DIR_ROW_WIRE
+        churn = n * KEY_CHURN_DAY * DIR_ROW_WIRE
+        rows.append([fmt_n(n), f"{store / 1e6:,.0f} MB", f"{first / 1e6:,.0f} MB",
+                     f"{first / links_phone / 86_400:.1f} d", f"{first / links_home / 86_400:.1f} d",
+                     f"{churn / 1e6:.1f} MB/d", pct(churn / 86_400 / links_phone, 1), pct(churn / 86_400 / links_cell, 0),
+                     f"{churn * 30 / 1e9:.2f} GB"])
+    table(["N", "stored keys", "first sync (rows)", "first sync, phone wifi", "home", "churn", "of phone-wifi real budget",
+           "of cellular", "per month"], rows)
+    print("first sync and churn ride the node's 2 homing links at its class's real rate (rho 0.5); a stranger cannot "
+          "use the directory until its first sync ends.")
+    per_node_s = KEY_CHURN_DAY * DIR_ROW_WIRE / 86_400
+    rows = []
+    for name, val in (("phone storage 500 MB", PHONE_STORE_BUDGET / XWING_KEY),
+                      ("home storage 10 GB", HOME_STORE_BUDGET / XWING_KEY),
+                      ("phone-wifi churn <= 10% of 2 links", 0.1 * links_phone / per_node_s),
+                      ("cellular churn <= 10% of 2 links", 0.1 * links_cell / per_node_s),
+                      ("cellular 1 GB/month", CELL_MONTH_BUDGET / 30 / (KEY_CHURN_DAY * DIR_ROW_WIRE)),
+                      ("first sync on phone wifi <= 1 h", 3_600 * links_phone / DIR_ROW_WIRE),
+                      ("first sync on home <= 1 h", 3_600 * links_home / DIR_ROW_WIRE)):
+        rows.append([name, fmt_n(val)])
+    table(["budget", "breaks above N"], rows)
+
 
 def main() -> None:
     print("CIRISEdge seat relief model, edge v47.4.1; seed", SEED)
@@ -1070,6 +1218,8 @@ def main() -> None:
     section_i()
     section_j()
     section_k()
+    section_l()
+    section_m()
 
 
 if __name__ == "__main__":
