@@ -1285,6 +1285,7 @@ pub(super) fn mesh_config(
             tick_ms: 5,
             store_retry_ms: 2,
             counters: Arc::new(Counters::default()),
+            relief: None,
         },
         session: SessionConfig::default(),
         request_door: RequestDoorConfig::default(),
@@ -1302,6 +1303,7 @@ pub(super) fn mesh_config(
         shaping: None,
         onion: None,
         layer_idle_timeout: None,
+        relief: crate::mesh::relief::ReliefConfig::default(),
     }
 }
 

@@ -195,6 +195,7 @@ fn cfg(s: &N, layer: Arc<dyn LinkLayer>) -> MeshConfig {
             tick_ms: 5,
             store_retry_ms: 2,
             counters: Arc::new(Counters::default()),
+            relief: None,
         },
         session: SessionConfig {
             crossing_settle_ms: 0,
@@ -213,6 +214,7 @@ fn cfg(s: &N, layer: Arc<dyn LinkLayer>) -> MeshConfig {
         shaping: None,
         onion: None,
         layer_idle_timeout: None,
+        relief: crate::mesh::relief::ReliefConfig::default(),
     }
 }
 

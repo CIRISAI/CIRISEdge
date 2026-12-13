@@ -463,6 +463,26 @@ pub struct DriverConfig {
     pub rewants: Option<tokio::sync::broadcast::Sender<Vec<StatementId>>>,
     /// The node's remembered final refusals (a deletion duty).
     pub finals: Option<Arc<FinalBook>>,
+    /// The relief lever and what sends a referral. `None`: this session never
+    /// sheds (a serve seat's session, or a node with no relief).
+    pub relief: Option<DriverRelief>,
+}
+
+/// The relief lever as one session sees it (CIRISEdge#1108).
+#[derive(Clone)]
+pub struct DriverRelief {
+    /// The lever: read before each frame from the peer.
+    pub shed: watch::Receiver<bool>,
+    /// Sends the peer a referral, after a `Miss` the lever shed.
+    pub refer: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl std::fmt::Debug for DriverRelief {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DriverRelief")
+            .field("shed", &*self.shed.borrow())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for DriverConfig {
@@ -480,6 +500,7 @@ impl Default for DriverConfig {
             pulse: None,
             rewants: None,
             finals: None,
+            relief: None,
         }
     }
 }
@@ -651,6 +672,8 @@ struct Driver {
     pulse: Option<DriverPulse>,
     /// The late reader's re-wants, subscribed when the session runs.
     rewants: Option<tokio::sync::broadcast::Sender<Vec<StatementId>>>,
+    /// The relief lever and the referral sender.
+    relief: Option<DriverRelief>,
 }
 
 impl Driver {
@@ -694,6 +717,12 @@ impl Driver {
         match act {
             Action::Send(f) => {
                 self.outbox.push(0, f);
+                Ok(Vec::new())
+            }
+            Action::Refer => {
+                if let Some(r) = &self.relief {
+                    (r.refer)();
+                }
                 Ok(Vec::new())
             }
             Action::SendClassed { class, frame } => {
@@ -1043,6 +1072,9 @@ impl Driver {
                     match f {
                         Some(f) => {
                             let now_ms = clock.now_ms();
+                            if let Some(r) = &self.relief {
+                                self.session.set_shed(*r.shed.borrow());
+                            }
                             let f = self.without_final(f);
                             if let Some(f) = f {
                                 stop = self.handle(Event::Frame { frame: &f, now_ms }).await.err();
@@ -1264,6 +1296,7 @@ pub async fn run_peer(
         offers: cfg.offers,
         pulse: cfg.pulse,
         rewants: cfg.rewants,
+        relief: cfg.relief,
     };
     driver
         .run(frames_in, frames_out, changed, clock, cfg.tick_ms, shutdown)
@@ -1315,6 +1348,7 @@ mod tests {
             tick_ms: 5,
             store_retry_ms: 2,
             counters: Arc::new(Counters::default()),
+            relief: None,
         }
     }
 

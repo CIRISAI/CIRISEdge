@@ -36,6 +36,7 @@ pub mod peer;
 pub mod person_rows;
 pub mod planes;
 pub mod pressure;
+pub mod relief;
 pub mod replicate;
 pub mod request;
 #[cfg(feature = "transport-reticulum")]

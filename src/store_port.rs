@@ -1124,6 +1124,50 @@ pub struct PersonPage {
     pub work: PersonWork,
 }
 
+/// What a relay candidate is (CIRISEdge#1108, CC 5.4.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RelayKind {
+    /// A node its owner's relay offer covers.
+    Home,
+    /// A serve seat of the bundle in force.
+    ServeSeat,
+}
+
+/// The hardware class a relay candidate's rows name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DeviceClass {
+    /// A server.
+    Server,
+    /// A home node.
+    Home,
+    /// A phone.
+    Phone,
+    /// Any other class, or none named.
+    Other,
+}
+
+/// One node a referral may name, as the store answers it
+/// ([`StorePort::relay_candidates`]). An owned node is listed only under its
+/// owner's relay offer, and an anonymous identity never.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RelayCandidate {
+    /// The node.
+    pub node: PeerRef,
+    /// Why it may be named.
+    pub kind: RelayKind,
+    /// Its hardware class.
+    pub device_class: DeviceClass,
+}
+
+/// One page of relay candidates and where the next starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelayCandidatePage {
+    /// The candidates, in the store's order.
+    pub candidates: Vec<RelayCandidate>,
+    /// The cursor to pass for the next page; `None` when this is the last.
+    pub next: Option<Cursor>,
+}
+
 /// A failure of the port itself, not an answer about a row.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum PortError {
@@ -1928,6 +1972,47 @@ pub trait StorePort: Send + Sync + 'static {
     async fn onion_relays(&self, at_ms: i64) -> Result<Vec<OnionRelayFacts>, PortError> {
         let _ = at_ms;
         Err(PortError::Unavailable("onion_relays not provided".into()))
+    }
+
+    /// **The nodes a referral may name** (CIRISEdge#1108, CC 5.4.3): each node
+    /// that offers relay, a node its owner's relay offer covers (`Home`) or a
+    /// serve seat, with its device class. An owned node is listed only under
+    /// its owner's offer, and an anonymous identity never. Paged from
+    /// `cursor` (`None`: the first page), at most `limit` per page.
+    ///
+    /// Waits on: persist `Engine::relay_candidates` (62.12.0). The default
+    /// answers `Unavailable` (a wait): edge then names only the roster's serve
+    /// seats, and never infers a relay offer.
+    async fn relay_candidates(
+        &self,
+        cursor: Option<Cursor>,
+        limit: usize,
+    ) -> Result<RelayCandidatePage, PortError> {
+        let _ = (cursor, limit);
+        Err(PortError::Unavailable(
+            "relay_candidates not provided".into(),
+        ))
+    }
+
+    /// **The revocations held** (CC 5.2, *Two sources for revocations*): the
+    /// key revocations and revocation snapshots ([CC 2.6.1.11]) this store
+    /// holds, in admission order after `cursor` (`None`: from the start), at
+    /// most `limit`. A node that checks with this node lists them and wants
+    /// the ones it lacks through its replication session; the store's door
+    /// checks each snapshot's one signer and its `seq`/`refs.prev` chain.
+    ///
+    /// Waits on: a persist read of revocation rows by admission order (none
+    /// named yet). The default answers `Unavailable`: the check's source then
+    /// answers `Busy`, and the asker asks another at the next check.
+    async fn revocations_since(
+        &self,
+        cursor: Option<Cursor>,
+        limit: usize,
+    ) -> Result<Page, PortError> {
+        let _ = (cursor, limit);
+        Err(PortError::Unavailable(
+            "revocations_since not provided".into(),
+        ))
     }
 
     /// **The tier's exit**: a publication that reached its final hop (CC

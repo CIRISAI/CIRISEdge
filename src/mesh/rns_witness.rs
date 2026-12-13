@@ -219,6 +219,7 @@ fn mesh_config(s: &Side, prefer: Vec<[u8; 16]>) -> MeshConfig {
             tick_ms: 5,
             store_retry_ms: 2,
             counters: Arc::new(Counters::default()),
+            relief: None,
         },
         session: SessionConfig::default(),
         request_door: RequestDoorConfig::default(),
@@ -234,6 +235,7 @@ fn mesh_config(s: &Side, prefer: Vec<[u8; 16]>) -> MeshConfig {
         shaping: None,
         onion: None,
         layer_idle_timeout: None,
+        relief: crate::mesh::relief::ReliefConfig::default(),
     }
 }
 

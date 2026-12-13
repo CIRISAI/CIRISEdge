@@ -23,9 +23,9 @@ use super::{
     BlobWriter, BootstrapHints, ChunkEntry, ConcludedGrant, ContactCode, Cursor, DialHints,
     EarlierGrant, FeedItem, Holders, MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute,
     NodeStanding, ObjectId, OnionRelayFacts, OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut,
-    PersonWork, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember,
-    RoomVoices, RouteAnswer, RowId, SetKept, Statement, StatementId, StorePort, TransitKey,
-    Unreached, WaitKind, WriteOutcome,
+    PersonWork, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName,
+    RelayCandidate, RelayCandidatePage, RoomMember, RoomVoices, RouteAnswer, RowId, SetKept,
+    Statement, StatementId, StorePort, TransitKey, Unreached, WaitKind, WriteOutcome,
 };
 
 /// The identity type of a transit identity (persist's `identity_type::NODE`).
@@ -155,6 +155,8 @@ struct Inner {
     earlier_grants: HashMap<String, Vec<EarlierGrant>>,
     concluded_grants: HashMap<String, Vec<ConcludedGrant>>,
     onion_relays: Option<Vec<OnionRelayFacts>>,
+    relay_candidates: Option<Vec<RelayCandidate>>,
+    revocations: Option<Vec<FeedItem>>,
     onion_exits: Vec<Vec<u8>>,
     counters: Counters,
     blob: blob::BlobState,
@@ -557,6 +559,8 @@ impl MemStore {
                 earlier_grants: HashMap::new(),
                 concluded_grants: HashMap::new(),
                 onion_relays: None,
+                relay_candidates: None,
+                revocations: None,
                 onion_exits: Vec::new(),
                 counters: Counters::default(),
                 blob: blob::BlobState::default(),
@@ -961,6 +965,19 @@ impl MemStore {
     /// wait (`Unavailable`), as on the real adapter.
     pub fn set_onion_relays(&self, facts: Vec<OnionRelayFacts>) {
         self.lock().onion_relays = Some(facts);
+    }
+
+    /// Program the relay candidates `relay_candidates` answers (one page per
+    /// `limit`, the cursor being the index of the next candidate). Unset, it
+    /// answers `Unavailable`, as the port's default does.
+    pub fn set_relay_candidates(&self, candidates: Vec<RelayCandidate>) {
+        self.lock().relay_candidates = Some(candidates);
+    }
+
+    /// Program the revocation rows `revocations_since` lists, in admission
+    /// order. Unset, it answers `Unavailable`, as the port's default does.
+    pub fn set_revocations(&self, items: Vec<FeedItem>) {
+        self.lock().revocations = Some(items);
     }
 
     /// The publications the final hop handed to the store, in order.
@@ -1525,6 +1542,47 @@ impl StorePort for MemStore {
             .onion_relays
             .clone()
             .ok_or_else(|| PortError::Unavailable("onion_relays not programmed".to_owned()))
+    }
+
+    async fn revocations_since(
+        &self,
+        cursor: Option<Cursor>,
+        limit: usize,
+    ) -> Result<Page, PortError> {
+        let all = self
+            .lock()
+            .revocations
+            .clone()
+            .ok_or_else(|| PortError::Unavailable("revocations not programmed".to_owned()))?;
+        let after: Vec<FeedItem> = all
+            .into_iter()
+            .filter(|i| cursor.is_none_or(|c| i.cursor > c))
+            .collect();
+        let more = after.len() > limit;
+        Ok(Page {
+            items: after.into_iter().take(limit).collect(),
+            more,
+        })
+    }
+
+    async fn relay_candidates(
+        &self,
+        cursor: Option<Cursor>,
+        limit: usize,
+    ) -> Result<RelayCandidatePage, PortError> {
+        let all =
+            self.lock().relay_candidates.clone().ok_or_else(|| {
+                PortError::Unavailable("relay_candidates not programmed".to_owned())
+            })?;
+        let from = cursor.map_or(0, |c| usize::try_from(c.admitted_us).unwrap_or(usize::MAX));
+        let limit = limit.max(1);
+        let candidates: Vec<RelayCandidate> = all.iter().skip(from).take(limit).cloned().collect();
+        let end = from.saturating_add(candidates.len());
+        let next = (end < all.len()).then(|| Cursor {
+            admitted_us: i64::try_from(end).unwrap_or(i64::MAX),
+            statement_id: [0; 32],
+        });
+        Ok(RelayCandidatePage { candidates, next })
     }
 
     async fn onion_exit(&self, payload: &[u8]) -> Result<PutOutcome, PortError> {

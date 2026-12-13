@@ -35,17 +35,15 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rand::{RngCore, SeedableRng};
-use rand_chacha::ChaCha20Rng;
-
 use super::cell::{OfferKind, Sender, ShapeOffer, OFFER_LEN, TOKEN_OFFER_MALFORMED};
 use super::shaper::Agreement;
 use super::{
-    BudgetClass, DEFAULT_RHO_MILLI, MAX_SHAPED_FILE_BYTES, MIN_CELL_BYTES, RATE_SERVER,
-    SEAL_OVERHEAD, SHAPED_CELL_BYTES,
+    BudgetClass, DEFAULT_RHO_MILLI, MAX_REFERRALS, MAX_SHAPED_FILE_BYTES, MIN_CELL_BYTES,
+    RATE_SERVER, SEAL_OVERHEAD, SHAPED_CELL_BYTES,
 };
 use crate::load_ladder::{PeerObligation, ServiceTier};
 use crate::mesh::link::LinkHandle;
+use crate::mesh::relief::{seeded_order, SlotTable};
 use crate::store_port::PeerRef;
 
 /// Most shaped links a node holds, apart from seat links.
@@ -62,6 +60,10 @@ pub const DEFAULT_REFUSED_MEMORY_MS: u64 = 120_000;
 pub const SHED_STEP_MS: u64 = 1_000;
 /// The least time between two slot reports.
 pub const SLOT_REPORT_GAP_MS: u64 = 60_000;
+/// The longest time between two slot reports while the value is unchanged:
+/// half the 600 s freshness window, so a live reporter never goes stale at a
+/// referrer (CC 5.4.3).
+pub const SLOT_REPORT_REFRESH_MS: u64 = 300_000;
 /// The default window of the unsolicited inbound dial count: one hour.
 pub const DEFAULT_INBOUND_DIAL_WINDOW_MS: u64 = 3_600_000;
 /// Most entries in the per-peer slot table and in the refused-peer memory.
@@ -608,13 +610,15 @@ impl LinkEntry {
 /// The per-node shaping book. See the module docs.
 pub struct ShapingBook {
     policy: ShapingPolicy,
-    rng: ChaCha20Rng,
+    seed: [u8; 32],
+    cursor: usize,
     tier: ServiceTier,
     links: HashMap<LinkHandle, LinkEntry>,
     next_seq: u64,
     seats: HashSet<PeerRef>,
-    /// peer -> (free slots, inbound dials, touch order)
-    slots: HashMap<PeerRef, (u8, u16, u64)>,
+    /// Each peer's last slot report and when it came (CC 5.4.3: a report
+    /// older than 600 s makes no node eligible).
+    slots: SlotTable,
     /// peer -> (refused until, touch order)
     refused: HashMap<PeerRef, (u64, u64)>,
     touch: u64,
@@ -640,17 +644,18 @@ fn count(out: &mut Vec<BookAction>, token: &'static str) {
 }
 
 impl ShapingBook {
-    /// A book for `policy`. `seed` orders referral ties; take it from the
+    /// A book for `policy`. `seed` orders the referral candidates; take it from the
     /// operating system in production.
     pub fn new(policy: ShapingPolicy, seed: [u8; 32]) -> Self {
         Self {
             policy,
-            rng: ChaCha20Rng::from_seed(seed),
+            seed,
+            cursor: 0,
             tier: ServiceTier::FullOps,
             links: HashMap::new(),
             next_seq: 0,
             seats: HashSet::new(),
-            slots: HashMap::new(),
+            slots: SlotTable::new(),
             refused: HashMap::new(),
             touch: 0,
             inbound: VecDeque::new(),
@@ -846,7 +851,7 @@ impl ShapingBook {
                 now_ms,
             } => {
                 now = Some(now_ms);
-                self.record_slots(peer, free_slots, inbound_dials);
+                self.slots.record(peer, free_slots, inbound_dials, now_ms);
             }
             BookEvent::Closed { link } => {
                 self.links.remove(&link);
@@ -1128,7 +1133,7 @@ impl ShapingBook {
         let refuse = !seat_link_possible
             && (self.at_bound() || (!self.tier.admits_new_shaped_links() && owed_nothing));
         if refuse {
-            self.refuse(link, &entry, part_size, out);
+            self.refuse(link, &entry, part_size, now, out);
             return;
         }
         // Row 6: this node offers by default, is shaped-only, or the peer asks.
@@ -1203,6 +1208,7 @@ impl ShapingBook {
         link: LinkHandle,
         entry: &LinkEntry,
         _part_size: usize,
+        now: u64,
         out: &mut Vec<BookAction>,
     ) {
         self.links.remove(&link);
@@ -1229,7 +1235,7 @@ impl ShapingBook {
             });
             return;
         };
-        let candidates = self.candidates(entry.peer.as_ref());
+        let candidates = self.candidates(entry.peer.as_ref(), now);
         count(out, TOKEN_REFERRED);
         out.push(BookAction::BuildReferral {
             link,
@@ -1336,40 +1342,25 @@ impl ShapingBook {
 
     // ----------------------------------------------------- referral
 
-    /// Up to eight peers with free slots, most free first, ties in a seeded
-    /// random order, a seat only last, never the peer being refused.
-    fn candidates(&mut self, exclude: Option<&PeerRef>) -> Vec<PeerRef> {
-        let mut v: Vec<(PeerRef, u8, bool, u64)> = self
+    /// Up to eight peers whose report is fresh and shows a free slot, never
+    /// the peer being refused, in the order this book's seed makes, taken in
+    /// turn (CC 5.4.3): what a peer reports of itself decides only whether it
+    /// is named, never where.
+    fn candidates(&mut self, exclude: Option<&PeerRef>, now: u64) -> Vec<PeerRef> {
+        let mut v: Vec<PeerRef> = self
             .slots
-            .iter()
-            .filter(|(p, (free, _, _))| *free > 0 && Some(*p) != exclude)
-            .map(|(p, (free, _, _))| (p.clone(), *free, self.seats.contains(p), 0u64))
+            .eligible_peers(now)
+            .filter(|(p, _)| Some(*p) != exclude)
+            .map(|(p, _)| p.clone())
             .collect();
-        // A stable base order, so the shuffle key is the only randomness.
-        v.sort_by(|a, b| a.0.cmp(&b.0));
-        for e in &mut v {
-            e.3 = self.rng.next_u64();
+        if v.is_empty() {
+            return v;
         }
-        v.sort_by(|a, b| a.2.cmp(&b.2).then(b.1.cmp(&a.1)).then(a.3.cmp(&b.3)));
-        v.into_iter()
-            .take(REFERRAL_CANDIDATES)
-            .map(|e| e.0)
-            .collect()
-    }
-
-    fn record_slots(&mut self, peer: PeerRef, free: u8, dials: u16) {
-        self.touch = self.touch.saturating_add(1);
-        if !self.slots.contains_key(&peer) && self.slots.len() >= PEER_FACTS_MAX {
-            if let Some(oldest) = self
-                .slots
-                .iter()
-                .min_by_key(|(_, (_, _, t))| *t)
-                .map(|(p, _)| p.clone())
-            {
-                self.slots.remove(&oldest);
-            }
-        }
-        self.slots.insert(peer, (free, dials, self.touch));
+        seeded_order(&self.seed, &mut v);
+        let start = self.cursor % v.len();
+        self.cursor = start.wrapping_add(MAX_REFERRALS);
+        let n = v.len().min(REFERRAL_CANDIDATES);
+        v.into_iter().cycle().skip(start).take(n).collect()
     }
 
     // ------------------------------------------------- links closing
@@ -1522,13 +1513,22 @@ impl ShapingBook {
     }
 
     /// Report slots when the value changed: at once if the slots fell to zero
-    /// (tier), else no more than once per `SLOT_REPORT_GAP_MS`.
+    /// (tier), else no more than once per `SLOT_REPORT_GAP_MS`. An unchanged
+    /// value is reported again every `SLOT_REPORT_REFRESH_MS`.
     fn slot_report(&mut self, now: u64, out: &mut Vec<BookAction>) {
         if !self.reports_slots() {
             return;
         }
         let want = (self.free_slots(), self.inbound_dials(now));
         if self.last_report == Some(want) {
+            if now.saturating_sub(self.last_report_ms) < SLOT_REPORT_REFRESH_MS {
+                return;
+            }
+            self.last_report_ms = now;
+            out.push(BookAction::ReportSlots {
+                free_slots: want.0,
+                inbound_dials: want.1,
+            });
             return;
         }
         let urgent = want.0 == 0 && self.last_report.is_some_and(|(s, _)| s != 0);
@@ -1594,6 +1594,8 @@ impl ShapingBook {
             let want = (self.free_slots(), dials);
             if self.last_report.is_some_and(|r| r != want) {
                 take(self.last_report_ms.saturating_add(SLOT_REPORT_GAP_MS));
+            } else if self.last_report.is_some() {
+                take(self.last_report_ms.saturating_add(SLOT_REPORT_REFRESH_MS));
             }
         }
         t
@@ -1929,10 +1931,10 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].1.class, BudgetClass::Off);
         assert_eq!(r[0].1.kind, OfferKind::Answer);
-        // Two peers with six slots first, then the one with two; never zero.
-        assert_eq!(r[0].0.len(), 3);
-        assert_eq!(r[0].0[2], pr(21));
-        assert!(r[0].0[..2].contains(&pr(22)) && r[0].0[..2].contains(&pr(23)));
+        // Every peer with a free slot, in the seed's order; never zero.
+        let mut named = r[0].0.clone();
+        named.sort();
+        assert_eq!(named, vec![pr(21), pr(22), pr(23)]);
         assert_eq!(unshaped(&a), vec![l(2)]);
         assert!(closes(&a).is_empty() && shapes(&a).is_empty());
         assert!(b.is_shaped(l(1)) && !b.is_shaped(l(2)));
@@ -2394,32 +2396,30 @@ mod tests {
         assert_eq!(reports(&a), vec![(7, 1)]);
     }
 
-    /// Catches a referral ranking that is not most-free-first, that puts a
-    /// seat before others, names the requester, exceeds eight, or is not the
-    /// same for the same seed.
+    /// Catches a referral order led by what peers report of themselves
+    /// (CC 5.4.3 rc24: "a referrer never orders the nodes it names by what
+    /// they report of themselves"), one that names the requester, exceeds
+    /// eight, is not the same for the same seed, or names the same peers first
+    /// at every refusal.
     #[test]
-    fn referral_candidates_are_ranked_by_free_slots_with_seeded_ties_and_a_seat_last() {
-        let run = |seed: [u8; 32]| {
+    fn referral_candidates_follow_the_seed_in_turn_and_never_a_self_report() {
+        let run = |seed: [u8; 32], loud: bool, refusals: u64| {
             let mut p = policy(BudgetClass::Server, true, true);
             p.max_links = 1;
             let mut b = ShapingBook::new(p, seed);
             for n in 0..12u32 {
+                let free = if loud {
+                    u8::try_from(1 + n * 20).unwrap()
+                } else {
+                    1
+                };
                 b.on(BookEvent::PeerSlots {
                     peer: pr(100 + n),
-                    free_slots: u8::try_from(1 + n % 4).unwrap(),
-                    inbound_dials: 0,
+                    free_slots: free,
+                    inbound_dials: if loud { 9_000 } else { 0 },
                     now_ms: 0,
                 });
             }
-            b.on(BookEvent::PeerSlots {
-                peer: pr(200),
-                free_slots: 200,
-                inbound_dials: 0,
-                now_ms: 0,
-            });
-            b.on(BookEvent::SeatsChanged {
-                seats: vec![pr(200)],
-            });
             b.on(BookEvent::PeerSlots {
                 peer: pr(3),
                 free_slots: 250,
@@ -2427,31 +2427,33 @@ mod tests {
                 now_ms: 0,
             });
             shape_inbound(&mut b, 1, 2, ORDINARY, 0);
-            keyed(&mut b, 2, 3, false, ORDINARY, 1);
-            let a = offer(&mut b, 2, offer_bytes(BudgetClass::Home, true), 2);
-            referrals(&a).remove(0).0
-        };
-        let c1 = run([1; 32]);
-        assert_eq!(c1.len(), REFERRAL_CANDIDATES);
-        assert!(!c1.contains(&pr(3)), "the requester was named");
-        assert_eq!(run([1; 32]), c1, "same seed, same ranking");
-        // Free slots never increase down the list, apart from the seat.
-        let free = |p: &PeerRef| -> u32 {
-            let n: u32 = p.0.trim_start_matches("peer-").parse().unwrap();
-            if n == 200 {
-                0
-            } else {
-                1 + (n - 100) % 4
+            let mut all = Vec::new();
+            for k in 0..refusals {
+                keyed(&mut b, 10 + k, 3, false, ORDINARY, 1 + k);
+                let a = offer(&mut b, 10 + k, offer_bytes(BudgetClass::Home, true), 1 + k);
+                all.push(referrals(&a).remove(0).0);
             }
+            all
         };
-        let body: Vec<u32> = c1.iter().filter(|p| **p != pr(200)).map(free).collect();
-        assert!(body.windows(2).all(|w| w[0] >= w[1]), "{body:?}");
-        // The seat, with the most slots, comes only after every other candidate
-        // that fits; with eight places and thirteen peers it is cut or last.
-        if let Some(i) = c1.iter().position(|p| *p == pr(200)) {
-            assert_eq!(i, c1.len() - 1);
+        let c = run([1; 32], false, 4);
+        assert_eq!(c[0].len(), REFERRAL_CANDIDATES);
+        assert!(
+            c.iter().all(|v| !v.contains(&pr(3))),
+            "the requester was named"
+        );
+        assert_eq!(run([1; 32], false, 4), c, "same seed, same order");
+        assert_eq!(run([1; 32], true, 4), c, "a self-report moved a peer");
+        assert_ne!(run([2; 32], false, 1)[0], c[0], "the seed orders nothing");
+        // In turn: each refusal starts three on from the one before.
+        let mut whole: Vec<PeerRef> = (0..12u32).map(|n| pr(100 + n)).collect();
+        seeded_order(&[1; 32], &mut whole);
+        for (k, v) in c.iter().enumerate() {
+            assert_eq!(
+                v[0],
+                whole[(k * MAX_REFERRALS) % whole.len()],
+                "refusal {k}"
+            );
         }
-        assert_ne!(run([2; 32]), c1, "ties follow the seed");
     }
 
     // ---- test 28
@@ -2614,8 +2616,8 @@ mod tests {
             });
         }
         assert_eq!(b.slots.len(), PEER_FACTS_MAX);
-        assert!(!b.slots.contains_key(&pr(0)));
-        assert!(b.slots.contains_key(&pr(cap32 + 499)));
+        assert!(b.slots.get(&pr(0)).is_none());
+        assert!(b.slots.get(&pr(cap32 + 499)).is_some());
         for n in 0..(PEER_FACTS_MAX as u64 + 300) {
             b.remember_refused(&pr(u32::try_from(n).unwrap()), n);
         }
@@ -2678,6 +2680,45 @@ mod tests {
         assert_eq!(reports(&a), vec![(7, 1)]);
         // Unchanged: no report.
         assert!(reports(&tick(&mut b, 130_000)).is_empty());
+    }
+
+    /// Catches a steady reporter that goes stale at a referrer: an unchanged
+    /// value must be reported again well inside the 600 s window, and the
+    /// book must wake for it (CC 5.4.3).
+    #[test]
+    fn an_unchanged_slot_report_is_sent_again_inside_the_freshness_window() {
+        let mut b = book(policy(BudgetClass::Server, true, false));
+        assert_eq!(reports(&tick(&mut b, 0)), vec![(8, 0)]);
+        let a = tick(&mut b, 1);
+        assert_eq!(wake_of(&a), Some(SLOT_REPORT_REFRESH_MS));
+        assert!(reports(&tick(&mut b, SLOT_REPORT_REFRESH_MS - 1)).is_empty());
+        let a = tick(&mut b, SLOT_REPORT_REFRESH_MS);
+        assert_eq!(reports(&a), vec![(8, 0)]);
+        assert_eq!(wake_of(&a), Some(2 * SLOT_REPORT_REFRESH_MS));
+        const { assert!(2 * SLOT_REPORT_REFRESH_MS <= crate::mesh::relief::SLOT_REPORT_FRESH_MS) };
+    }
+
+    /// Catches a referral that names a peer whose report is older than 600 s
+    /// (CC 5.4.3), or one with no free slot.
+    #[test]
+    fn a_stale_slot_report_names_no_referral_candidate() {
+        use crate::mesh::relief::SLOT_REPORT_FRESH_MS;
+        let mut p = policy(BudgetClass::Server, true, true);
+        p.max_links = 1;
+        let mut b = book(p);
+        for (n, free, at) in [(21u32, 2u8, 0u64), (22, 2, 400_000), (23, 0, 400_000)] {
+            b.on(BookEvent::PeerSlots {
+                peer: pr(n),
+                free_slots: free,
+                inbound_dials: 0,
+                now_ms: at,
+            });
+        }
+        let t = SLOT_REPORT_FRESH_MS + 1;
+        shape_inbound(&mut b, 1, 2, ORDINARY, t);
+        keyed(&mut b, 2, 3, false, ORDINARY, t);
+        let a = offer(&mut b, 2, offer_bytes(BudgetClass::Home, true), t);
+        assert_eq!(referrals(&a).remove(0).0, vec![pr(22)]);
     }
 
     /// Catches a chat carriage rule that is not the one the policy names.

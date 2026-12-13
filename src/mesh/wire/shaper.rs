@@ -439,6 +439,16 @@ pub enum ShapeOut {
         /// The counter.
         token: &'static str,
     },
+    /// A peer reported its slots (a `CSHC` inside a shaped link): for the
+    /// node's referrer, which keeps it with the time it came (CC 5.4.3).
+    PeerSlots {
+        /// The peer.
+        peer: PeerRef,
+        /// Shaped links it can still take.
+        free_slots: u8,
+        /// Unsolicited inbound dials it reports.
+        inbound_dials: u16,
+    },
     /// A message inside a cell that is an onion frame, for the onion wire.
     DeliverOnion {
         /// The shaped link it came on.
@@ -468,7 +478,7 @@ impl std::fmt::Debug for ShapeWire {
 }
 
 impl ShapeWire {
-    /// A wire for `policy`. `book_seed` orders referral ties; `seed_of` seeds
+    /// A wire for `policy`. `book_seed` orders the referral candidates; `seed_of` seeds
     /// each shaper.
     pub fn new(policy: ShapingPolicy, book_seed: [u8; 32], seed_of: SeedFn) -> Self {
         Self {
@@ -845,6 +855,11 @@ impl ShapeWire {
         if message.get(..4) == Some(&SLOTS_MAGIC[..]) {
             if let (Ok(r), Some(peer)) = (SlotReport::decode(message), self.peers.get(&link)) {
                 let peer = peer.clone();
+                out.push(ShapeOut::PeerSlots {
+                    peer: peer.clone(),
+                    free_slots: r.free_slots,
+                    inbound_dials: r.inbound_dials,
+                });
                 self.book_event(
                     BookEvent::PeerSlots {
                         peer,

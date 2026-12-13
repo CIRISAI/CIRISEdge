@@ -114,6 +114,7 @@ use std::sync::Arc;
 
 use super::accord::AccordBudget;
 use super::frame::{self, Frame, MAX_IDS_PER_FRAME, MAX_STATEMENT_LEN};
+use super::relief::TOKEN_PULL_SHED;
 use crate::store_port::{
     Cursor, FeedItem, MayReceive, ObjectId, PeerRef, PutOutcome, RowId, Statement, StatementId,
 };
@@ -555,6 +556,10 @@ pub enum Event<'a> {
 pub enum Action {
     /// Send this frame to the peer (control: a `Miss`; first in line).
     Send(Frame),
+    /// The relief lever shed some of a `Want` and its `Miss` went out: send
+    /// the peer a referral after it (CIRISEdge#1108). The caller decides
+    /// whether one may go (one per asker per window) and what it names.
+    Refer,
     /// Send this frame to the peer in its serving class: lower classes go
     /// first, whatever was queued before them.
     SendClassed {
@@ -824,6 +829,8 @@ struct Batch {
     items: BTreeSet<StatementId>,
     remaining: usize,
     misses: Vec<StatementId>,
+    /// Some of the misses were shed by the relief lever: a referral follows.
+    shed: bool,
 }
 
 /// The lane of a statement by its family and its encoded size.
@@ -855,6 +862,9 @@ impl std::fmt::Debug for LanePolicy {
 pub struct PeerSession {
     peer: PeerRef,
     lane: Option<LanePolicy>,
+    /// The relief lever (CIRISEdge#1108): while on, a `Want` for a class 2
+    /// row is answered `Miss`, and a referral follows the batch's `Miss`.
+    shed: bool,
     cfg: ReplicateConfig,
     link_up: bool,
     now: u64,
@@ -1074,6 +1084,7 @@ impl PeerSession {
         Self {
             peer,
             lane: None,
+            shed: false,
             cfg,
             link_up: false,
             now: 0,
@@ -1195,6 +1206,7 @@ impl PeerSession {
         let Self {
             peer,
             lane: _,
+            shed: _,
             cfg: _,
             link_up: _,
             now,
@@ -1648,6 +1660,15 @@ impl PeerSession {
     /// Give this session its lane (or none: it owns every statement).
     pub fn set_lane(&mut self, lane: Option<LanePolicy>) {
         self.lane = lane;
+    }
+
+    /// Pull or release the relief lever (CIRISEdge#1108, CC 5.4.3 "a seat MAY
+    /// shed every pull this way"). While it is on, a `Want` for a class 2
+    /// row is answered `Miss` (which never says why) and the batch's `Miss`
+    /// is followed by [`Action::Refer`]. Classes 0 and 1, identity, trust,
+    /// membership, grants and consent, are always served.
+    pub fn set_shed(&mut self, shed: bool) {
+        self.shed = shed;
     }
 
     /// Whether this session advertises `item`: with no lane, always; with one,
@@ -3564,6 +3585,7 @@ impl PeerSession {
             items: BTreeSet::new(),
             remaining: 0,
             misses: Vec::new(),
+            shed: false,
         };
         // Lowest class first, so the accord's rows are looked up before the
         // serving bound can run out. A class the node never advertised is 2.
@@ -3571,6 +3593,12 @@ impl PeerSession {
         order.sort_by_key(|id| self.known_class.get(id).copied().unwrap_or(2));
         for id in order {
             let class = self.known_class.get(&id).copied().unwrap_or(2);
+            if self.shed && class >= 2 && !batch.items.contains(&id) {
+                count(a, TOKEN_PULL_SHED);
+                batch.misses.push(id);
+                batch.shed = true;
+                continue;
+            }
             if self.serving >= self.bound(self.cfg.max_serving, class) || batch.items.contains(&id)
             {
                 count(a, TOKEN_SERVE_OVERFLOW);
@@ -3675,6 +3703,9 @@ impl PeerSession {
                 ids: chunk.iter().copied().map(to_wire).collect(),
                 retry_after_ms: self.cfg.serve_miss_retry_ms,
             }));
+        }
+        if batch.shed {
+            a.push(Action::Refer);
         }
     }
 
@@ -4064,7 +4095,7 @@ mod tests {
                 Action::Count { token } => {
                     *self.counts.entry((who, token)).or_default() += 1;
                 }
-                Action::WakeAt { .. } | Action::NoteFinal { .. } => {}
+                Action::WakeAt { .. } | Action::NoteFinal { .. } | Action::Refer => {}
             }
         }
 
@@ -5268,6 +5299,80 @@ mod tests {
             matches!(rows.as_slice(), [(0, Frame::Row { .. })]),
             "{rows:?}"
         );
+    }
+
+    /// Catches a relief lever that sheds an identity, trust or membership row,
+    /// that answers a shed want with anything but a reasonless `Miss`, that
+    /// sends no referral after it, or that keeps shedding once released
+    /// (CIRISEdge#1108, CC 5.4.3).
+    #[test]
+    fn the_relief_lever_sheds_class_2_wants_with_a_miss_then_a_referral() {
+        let (mut s, _) = advertise(fast(), &[item(1, 2), item(2, 1), item(3, 0)]);
+        s.set_shed(true);
+        let want = Frame::Want {
+            ids: vec![
+                frame::StatementId([1; 32]),
+                frame::StatementId([2; 32]),
+                frame::StatementId([3; 32]),
+            ],
+        };
+        let acts = s.on(Event::Frame {
+            frame: &want,
+            now_ms: 1,
+        });
+        let gets: Vec<u8> = acts
+            .iter()
+            .filter_map(|a| match a {
+                Action::Get { statement_id } => Some(statement_id.0[0]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gets, vec![3, 2], "classes 0 and 1 are served");
+        assert!(acts.contains(&Action::Count {
+            token: TOKEN_PULL_SHED
+        }));
+        assert!(
+            !acts.contains(&Action::Refer),
+            "the Miss waits for the batch"
+        );
+        let st = |n: u8| Statement {
+            statement_id: StatementId([n; 32]),
+            row_id: RowId([n; 32]),
+            bytes: Arc::from(&b"x"[..]),
+        };
+        let _ = s.on(Event::Statement {
+            statement_id: StatementId([3; 32]),
+            found: Some(st(3)),
+        });
+        let acts = s.on(Event::Statement {
+            statement_id: StatementId([2; 32]),
+            found: Some(st(2)),
+        });
+        let miss_at = acts
+            .iter()
+            .position(|a| {
+                matches!(a, Action::Send(Frame::Miss { ids, .. })
+                    if ids == &vec![frame::StatementId([1; 32])])
+            })
+            .expect("the shed id is missed");
+        let refer_at = acts
+            .iter()
+            .position(|a| *a == Action::Refer)
+            .expect("a referral follows");
+        assert!(miss_at < refer_at);
+        // Released: the same want is served whole, and nothing refers.
+        s.set_shed(false);
+        let want1 = Frame::Want {
+            ids: vec![frame::StatementId([1; 32])],
+        };
+        let acts = s.on(Event::Frame {
+            frame: &want1,
+            now_ms: 2,
+        });
+        assert!(acts.contains(&Action::Get {
+            statement_id: StatementId([1; 32])
+        }));
+        assert!(!acts.contains(&Action::Refer));
     }
 
     /// Catches a repeating re-advertisement whose cost is invisible: each

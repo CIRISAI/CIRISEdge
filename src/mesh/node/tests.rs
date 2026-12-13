@@ -217,6 +217,7 @@ pub(super) fn driver_cfg(tick_ms: u64, replicate: ReplicateConfig) -> DriverConf
         tick_ms,
         store_retry_ms: 2,
         counters: Arc::new(Counters::default()),
+        relief: None,
     }
 }
 
@@ -270,6 +271,7 @@ fn config_scaled(
         shaping: None,
         onion: None,
         layer_idle_timeout: None,
+        relief: crate::mesh::relief::ReliefConfig::default(),
     }
 }
 
@@ -1944,6 +1946,82 @@ async fn node_one_shaping_node_and_one_plain_node_exchange_rows_unshaped() {
         ma.shutdown(Duration::from_secs(2)).await;
         mb.shutdown(Duration::from_secs(2)).await;
     }
+}
+
+/// Would catch a shaping refusal at the bound that is bare (CC 5.4.3: "a
+/// refusal is never bare"), a referral sent as a `CSHR` an old dialler would
+/// close the link on, one that carries a row the asker may not have (the
+/// route row's audience is closed here), or one sent where the link closes at
+/// once. B is at its bound (no free shaped slot), offers shaping and is not
+/// shaped-only: it answers `off`, the link runs unshaped, and the referral
+/// follows as a `CSRI` under the reserved id.
+#[tokio::test]
+async fn node_a_shaping_off_at_the_bound_is_followed_by_a_referral() {
+    use crate::mesh::relief::TOKEN_SHAPE_REFERRAL_BARE;
+    use crate::store_port::{DeviceClass, RelayCandidate, RelayKind};
+    let net = MemNet::new(5);
+    let (a, b, c) = (
+        spec(&net, "a", 0xa1),
+        spec(&net, "b", 0xb2),
+        spec(&net, "c", 0xc3),
+    );
+    learn(&a, &b);
+    learn(&b, &a);
+    for st in &c.route.statements {
+        b.store.put(Arc::clone(&st.bytes), None).await.unwrap();
+    }
+    b.store.set_node_route(c.me.clone(), c.route.clone());
+    b.store.set_relay_candidates(vec![RelayCandidate {
+        node: c.me.clone(),
+        kind: RelayKind::Home,
+        device_class: DeviceClass::Home,
+    }]);
+    let la: Arc<dyn LinkLayer> = Arc::new(OneHop {
+        inner: a.layer.clone(),
+    });
+    let lb: Arc<dyn LinkLayer> = Arc::new(OneHop {
+        inner: b.layer.clone(),
+    });
+    let mut ca = config(&a, la, vec![b.dest]);
+    ca.shaping = shaping_on();
+    ca.own_kid = crate::store_port::peer_thumbprint(&a.me).unwrap();
+    let mut cb = config(&b, lb, vec![]);
+    cb.shaping = shaping_on().map(|p| ShapingPolicy { max_links: 0, ..p });
+    cb.own_kid = crate::store_port::peer_thumbprint(&b.me).unwrap();
+    let mb = Mesh::start(cb).await.unwrap();
+    super::relief::refresh_candidates(&mb.sh).await;
+    super::relief::note_slots(&mb.sh, c.me.clone(), 4, 1);
+    let ma = Mesh::start(ca).await.unwrap();
+    eventually("a holds b's referral", || async {
+        !ma.referrals_received().is_empty()
+    })
+    .await;
+    let got = ma.referrals_received();
+    assert_eq!(got[0].0, b.me);
+    let e = &got[0].1.entries[0];
+    assert_eq!((e.free_slots, e.inbound_dials), (4, 1));
+    let key_c = &c.route.statements[0];
+    assert_eq!(
+        e.rows,
+        vec![(key_c.row_id, key_c.statement_id)],
+        "the closed route row is left out"
+    );
+    assert_eq!((ma.shaped_links(), mb.shaped_links()), (0, 0));
+    assert_eq!(
+        mb.metrics_totals()
+            .get(TOKEN_SHAPE_REFERRAL_BARE)
+            .copied()
+            .unwrap_or(0),
+        0
+    );
+    // The link the `off` left unshaped still carries rows.
+    put(&a, &ma, b"row-after-referral").await;
+    eventually("b holds the row", || async {
+        holds(&b, b"row-after-referral").await
+    })
+    .await;
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
 }
 
 /// Would catch an accord set sent at keying on a link the dial policy then

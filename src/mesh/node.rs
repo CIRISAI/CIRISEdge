@@ -65,7 +65,7 @@ use super::bulk::{BulkBook, Lane, BULK_STATEMENT_KIND, BULK_STATEMENT_V1};
 use super::dialer::{DialAction, DialEvent, Dialer, DialerConfig};
 use super::driver::{
     accord_frames_to_send_first, run_peer, AdmittedWake, Clock, Counters, DriverConfig,
-    DriverPulse, FinalBook, PeerChannels, RowBook,
+    DriverPulse, DriverRelief, FinalBook, PeerChannels, RowBook,
 };
 use super::frame::{
     Frame, SealedScope, Status, MAX_HELLO_LEN, MAX_HELLO_STATEMENTS, RECIPIENT_LEN,
@@ -136,6 +136,7 @@ use super::wire::shaper::{
 };
 use crate::blob::wire::piece_max as blob_piece_max;
 use crate::blob::{LinkFacts, RoomRef};
+pub use crate::mesh::relief::ReliefConfig;
 use crate::onion::carriage::Carry;
 use crate::onion::hop_key::OwnHopKey;
 use crate::onion::liveness::LivenessEvidence;
@@ -497,6 +498,9 @@ pub struct MeshConfig {
     /// key, [`NodeLinkKeys::onion_hop`]) and, only in anonymous mode, sending.
     /// `None`: no relaying, no sending, and a `CONP` frame is refused by name.
     pub onion: Option<OnionConfig>,
+    /// Seat relief (CIRISEdge#1108): the relief lever at start and the
+    /// two-source revocation check's interval (15 minutes by default).
+    pub relief: ReliefConfig,
 }
 
 /// [`MeshError::OwnRouteNotNode`]: this node's key is not a node key.
@@ -841,6 +845,12 @@ struct Shared {
     pace_routes: PaceRoutes,
     pace_wake: Arc<tokio::sync::Notify>,
     own_kid: [u8; 32],
+    /// Seat relief (CIRISEdge#1108).
+    relief: relief::ReliefState,
+    /// This node, as a referral never names it.
+    me: PeerRef,
+    /// This node's own destination.
+    own_destination: [u8; 16],
     pairing: Mutex<PairingBook>,
     pairing_tx: mpsc::Sender<PairingEvent>,
     pairing_rx: Mutex<Option<mpsc::Receiver<PairingEvent>>>,
@@ -932,6 +942,7 @@ impl Shared {
 
 mod fold;
 mod lifecycle;
+mod relief;
 mod route_keys_memo;
 use super::pressure::{sleep_unless_quiet, tick_unless_quiet};
 use lifecycle::{ladder_tick, LifeState};
@@ -1011,6 +1022,7 @@ impl Mesh {
             shaping,
             onion,
             layer_idle_timeout,
+            relief: relief_cfg,
         } = cfg;
         // Time spent suspended is not time: every deadline in the runtime is
         // read on this clock (see `mesh::awake`).
@@ -1293,6 +1305,9 @@ impl Mesh {
             pace_routes: Arc::new(Mutex::new(HashMap::new())),
             pace_wake: Arc::new(tokio::sync::Notify::new()),
             own_kid,
+            relief: relief::ReliefState::new(relief_cfg, os_seed()),
+            me: me.clone(),
+            own_destination,
             pairing: Mutex::new(PairingBook::new(wire.pairing)),
             pairing_tx,
             pairing_rx: Mutex::new(Some(pairing_rx)),
@@ -1475,6 +1490,17 @@ impl Mesh {
                 sd,
             ));
         }
+        // HOOKUP relief (#1108): a peer's two-source revocation check lists
+        // what this node holds; the relief task keeps the candidates fresh
+        // and runs this node's own check.
+        sh.lock().handlers.insert(
+            crate::mesh::relief::REVOCATION_IDS_KIND,
+            Arc::new(relief::RevocationIdsHandler {
+                store: Arc::clone(&sh.store),
+                rec: Arc::clone(&sh.rec),
+            }),
+        );
+        sh.spawn(relief::relief_task(Arc::clone(&sh), shutdown_rx.clone()));
         // HOOKUP owner rows (#1104): a node dialled by a contact code hands
         // the dialler the rows that tie it to its person.
         sh.lock().handlers.insert(
@@ -2593,17 +2619,39 @@ fn apply_shape(
     routes: &mut HashMap<LinkHandle, mpsc::Sender<ShapeToLink>>,
     outs: Vec<ShapeOut>,
 ) {
+    let closing: std::collections::HashSet<LinkHandle> = outs
+        .iter()
+        .filter_map(|o| match o {
+            ShapeOut::CloseLink { link, .. } => Some(*link),
+            _ => None,
+        })
+        .collect();
+    let mut refer_after: Vec<(LinkHandle, PeerRef)> = Vec::new();
     for o in outs {
         match o {
             ShapeOut::SendControl { link, bytes } => {
                 send_shape(sh, routes, link, ShapeToLink::Control(bytes));
             }
-            // A referral needs the store's key and route rows; until that is
-            // read, the refused peer gets the next message alone, counted.
+            // HOOKUP relief: the `CSHO` goes at once. No dialler decodes a
+            // `CSHR`, so the referral rides a `CSRI` once the `off` has
+            // released the link unshaped; a refusal that closes the link
+            // stays bare until diallers can read one there.
             ShapeOut::BuildReferral { link, then, .. } => {
-                sh.rec.count("mesh_shape_referral_skipped", Scope::Node);
                 send_shape(sh, routes, link, ShapeToLink::Control(then));
+                if closing.contains(&link) {
+                    sh.rec.count(
+                        crate::mesh::relief::TOKEN_SHAPE_REFERRAL_BARE,
+                        Scope::Link(link),
+                    );
+                } else if let Some(peer) = link_peer(sh, link).map(|(p, _)| p) {
+                    refer_after.push((link, peer));
+                }
             }
+            ShapeOut::PeerSlots {
+                peer,
+                free_slots,
+                inbound_dials,
+            } => relief::note_slots(sh, peer, free_slots, inbound_dials),
             ShapeOut::Release { link, shaped, rate } => {
                 if shaped {
                     sh.link_rate_tx(link).send_replace(rate);
@@ -2662,6 +2710,9 @@ fn apply_shape(
                 }
             }
         }
+    }
+    for (link, peer) in refer_after {
+        relief::refer_on(sh, link, peer);
     }
 }
 
@@ -4988,6 +5039,22 @@ fn spawn_session(
             book: Arc::clone(&sh2.offers),
             wake,
         });
+        // HOOKUP relief: the lever sheds class 2 wants from a peer that is
+        // not a serve seat, and a referral follows the `Miss`.
+        if !bulk
+            && !sh2
+                .relief
+                .referrer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_seat(&peer)
+        {
+            let (sh3, p) = (Arc::clone(&sh2), peer.clone());
+            dcfg.relief = Some(DriverRelief {
+                shed: sh2.relief.shed.subscribe(),
+                refer: Arc::new(move || relief::refer_on(&sh3, link, p.clone())),
+            });
+        }
         // The node's kick (one per resume) and the ladder's page cap.
         dcfg.pulse = Some(DriverPulse {
             kick: sh2.life.kick.subscribe(),
@@ -5170,6 +5237,12 @@ fn route_inbound(sh: &Arc<Shared>, link: LinkHandle, repl: &mpsc::Sender<Frame>,
     match &frame {
         Frame::Request { .. } => handle_request(sh, link, peer, &frame),
         Frame::Response { .. } => {
+            // HOOKUP relief: a referral in a `Busy`. One under the reserved
+            // id answers no request; one in a refusal of ours still goes to
+            // its waiter.
+            if relief::note_response(sh, link, &frame) {
+                return;
+            }
             let now = sh.clock.now_ms();
             let waiter = {
                 let mut g = sh.lock();
@@ -5675,8 +5748,10 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
             } else {
                 sh.rec.refused(token, sh.scope_of(link));
             }
+            // HOOKUP relief: a `Busy` to an attributed peer carries a
+            // referral (CC 5.4.3: every refusal may refer).
             if let Some(f) = respond {
-                send_on(sh, link, f);
+                relief::respond_refused(sh, link, peer.clone(), f);
             }
         }
         // HOOKUP fold: the asker proved a pending or answered request again
@@ -7264,6 +7339,8 @@ mod wire_witness_anchor;
 
 #[cfg(test)]
 mod wire_witness_person;
+#[cfg(test)]
+mod wire_witness_relief;
 
 #[cfg(all(test, feature = "rooms-mls"))]
 mod wire_witness_mls;
