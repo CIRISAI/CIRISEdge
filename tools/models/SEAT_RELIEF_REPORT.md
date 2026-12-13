@@ -183,7 +183,153 @@ What binds:
   but does not create it; homes/servers are required.
 - Revocation freshness keeps the seat on a per-node periodic duty. It is cheap, but it
   is not referral-only.
-- The rendezvous mailbox (federation-scope anonymous delivery) stays on the seat and is
-  not modelled.
+- The rendezvous mailbox (federation-scope anonymous delivery) stays on the seat; section
+  (K) models moving it to custodians.
 - W1 depends on edge machinery that does not exist at v47.4.1: holding-claim repair,
   HRW custodian ranking, and pull-through (#1108 gap).
+
+# Follow-up runs (CC review, 2026-12-13)
+
+## (G) W1 under owner budgets; rows with no author
+
+A custodian is a node whose owner's budget admits the row (CC 6.1.5 B3). Placement
+walks H(row‖peer) over nodes that offered, and a node over budget refuses, so the
+next in rank takes the row. The finder walks the same ranking. Custody demand is
+k × 12 rows per node over the home share: 168 rows (0.69 MB) per home at k=4,
+independent of N.
+
+Refusal share b, given a per-owner budget B and HRW-spread (Poisson) load
+[assumption]:
+
+| B / mean load | 0.9 | 1.0 | 1.2 | 1.5 |
+|---|---|---|---|---|
+| b | 92% | 53% | 0.54% | ~0 |
+
+A b of 10–30% needs budgets near the mean load. Find rate / asks per miss, k=4, with
+F ranked nodes asked:
+
+| b | author, F=3 | author, F=5 | anonymous, F=3 | anonymous, F=5 | F for 99.999%: author / anonymous |
+|---|---|---|---|---|---|
+| 0 | 99.9999% / 1.48 | 100% / 1.48 | 99.9997% / 1.01 | 100% / 1.01 | 3 / 3 |
+| 10% | 99.933% / 1.53 | 99.9992% / 1.53 | 99.858% / 1.12 | 99.998% / 1.13 | 5 / 6 |
+| 20% | 99.56% / 1.59 | 99.980% / 1.60 | 99.06% / 1.26 | 99.958% / 1.27 | 7 / 8 |
+| 30% | 98.60% / 1.66 | 99.866% / 1.68 | 97.03% / 1.41 | 99.716% / 1.44 | 10 / 10 |
+
+- Refusals lengthen the tail of the walk, not its mean: asks per miss stay under 1.7.
+- An anonymous row costs fewer asks, because no author ask comes first, but it needs
+  one more rank to reach the same tail.
+- So the bound should be stated as a fan-out of F = 10 ranked nodes, not 3. Mean cost
+  barely moves.
+
+## (H) Sybils against a peer-measured record
+
+Sybils vouch for each other, so every Sybil's record is σ·N_e − 1, above any honest
+record at N ≥ 10k. The table shows the share of first-dialled referred peers that are
+Sybil, with revocation rounds (one rotating source / peer + seat) in parentheses.
+
+| Sybil share | record selects | round-robin selects, record orders | selection capped at 2× fair share | first-hand records only |
+|---|---|---|---|---|
+| 1% | 100% (never) | 3.0% (1.7 / 1.01) | 2.0% | 1.0% |
+| 5% | 100% (never) | 14.3% (1.8 / 1.01) | 10% | 5.0% |
+| 20% | 100% (never) | 48.8% (2.7 / 1.01) | 40% | 20% |
+
+- If the record selects, the list is all Sybil at any σ, and every stranger's first
+  peer is a Sybil.
+- The CC reading ("orders the nodes named") already bounds the Sybil share at
+  1 − (1 − σ)³ ≈ 3σ.
+- Counting only first-hand records brings it to σ, the round-robin floor.
+
+## (I) Revocation check interval
+
+Two sources per check, one a seat where reachable. Figures are per 1M nodes, summed
+over all seats.
+
+| interval | seat asks | cores (new / standing link) | bytes | mean / p99 exposure | peers only, f=30% |
+|---|---|---|---|---|---|
+| 5 min | 3,333/s | 5.0 / 1.0 | 13.7 MB/s | 3.0 / 5 min | 3.5 min |
+| **15 min** | 1,111/s | 1.67 / 0.33 | 4.6 MB/s | 8.0 / 15 min | 9.5 min |
+| 1 h | 278/s | 0.42 / 0.08 | 1.1 MB/s | 31 / 60 min | 36 min |
+| 6 h | 46/s | 0.07 / 0.01 | 0.2 MB/s | 3.0 / 6 h | 3.6 h |
+
+**Recommendation: 15 minutes.** A revoked key stays accepted for 8 minutes on
+average and at most 15. It costs 1.67 cores per 1M nodes, shared across the seats.
+That is 2.3% of nine 8-core seats, and the ceiling for that rule drops from 19M to
+4.8M per seat. 1 h is the cheapest interval that still keeps exposure under an hour.
+
+## (J) Phone custody under the uniform rule
+
+The uniform rule: a live, possession-weighted claim counts toward k; a lapsed claim
+reads as unknown, and the slot re-places on the next in rank. Phones are 44% of
+nodes offering. The model assumes a phone off its charger does not renew its claim.
+
+| claim TTL | counted and reachable | counted, absent (dilutes k) | phone share of reachable custody | unreachable at k=4 | re-placements/row/day |
+|---|---|---|---|---|---|
+| 15 min | 99.31% | 0.23% | 3.3% | 2.2e-9 | 0.87 |
+| 1 h | 98.95% | 0.74% | 2.4% | 1.2e-8 | 0.60 |
+| 6 h | 98.69% | 1.28% | 0.3% | 2.9e-8 | 0.05 |
+| 24 h | 98.82% | 1.18% | 0% | 1.9e-8 | ~0 |
+
+For comparison, a homes/servers-only class rule gives 1.9e-8 unreachable.
+
+- The uniform rule alone keeps phones from diluting k. A phone's claim lapses within
+  hours, and its slot migrates to a node that stays, so phones hold 0–3% of
+  reachable custody.
+- Durability matches section (E) at k=4: the counted set is refilled within TTL +
+  0.5 h, and lapsed copies still exist.
+- Re-placement traffic at a 1 h TTL is 0.34 MB/s per 1M nodes, or 1.2 B/s per home.
+
+The cost moves to the walk. If custody ranks over the nodes offering now, offering
+phones that hold nothing look like refusals (b = 43%). The walk then finds 96.1% at
+F=3 and needs F=14 to reach 99.999%. The uniform fix: rank custody over nodes that
+offered custody for the period (#935-style period salt), so a phone that offers only
+while charging does not enter the ranking.
+
+## (K) Federation-scope mailbox on k custodians
+
+The mailbox is ranked H(mailbox‖node‖period) over nodes that offered for the period.
+The sender deposits to all k; the receiver polls. Delivery success when the receiver
+fetches 1 min / 1 h after the deposit, by withholding share f:
+
+| k | f = 0 | f = 10% | f = 30% |
+|---|---|---|---|
+| 1 | 98.7 / 98.1% | 88.8 / 88.3% | 69.1 / 68.7% |
+| 3 | 100 / 99.999% | 99.86 / 99.84% | 97.05 / 96.93% |
+| 5 | 100 / 100% | 99.998 / 99.998% | 99.72 / 99.70% |
+
+Load at 1M nodes (10% of nodes receive anonymously, 2 envelopes an hour each, poll
+every 60 s, k=3):
+- Latency averages 32 s, and is half the poll interval plus one dial.
+- Each custodian sees 0.018 polls/s and 2.1 deposits an hour, and holds about one
+  mailbox (34.5 KB), far inside the 8,192-recipient and 16 MiB bounds of
+  `mailbox.rs`.
+- The same traffic on seats is 1,667 polls/s.
+
+What breaks:
+1. **The receiver reveals itself.** Polling arbitrary peers links the mailbox id to
+   the receiver's transport identity. A seat is one trusted watcher; k custodians are
+   k untrusted ones that rotate every period. Polls must go through the receiver's own
+   proxy or the onion tier, which costs one hop or more of latency.
+2. **Capture by grinding.** An attacker holding all k ranks drops or logs the mail. At
+   random, an attacker with share σ captures a mailbox with probability σ^k (5% gives
+   1.3e-4 at k=3). If keys minted after the period salt is known can rank, though,
+   winning one rank takes about 71k hash tries, cheap unless each try costs a standing
+   node. The ranking must admit only nodes whose standing predates the salt.
+3. **Withholding.** Mail tolerates no withholding without k ≥ 5 (f = 30% at k=3 loses
+   3%). Unlike rows, mail has no possession proof that a custodian can be challenged on.
+4. **No repair at hour scale.** A custodian that leaves takes its mail with it.
+
+Verdict: an hour-scale mailbox on k=5 custodians matches the seat on delivery and
+removes its load. It is only safe with three new rules: polling via a proxy,
+pre-salt standing, and k ≥ 5. Without them, the CC MUST (mailbox on a serve seat)
+should stand.
+
+## Rule text inputs added
+
+7. **Walk fan-out.** The proxy may ask up to F = 10 ranked nodes. Custody ranks only
+   nodes that offered custody for the period.
+8. **Referral order.** Round-robin selects; a record only orders the nodes named, and
+   only first-hand records count.
+9. **Revocation check.** Every 15 minutes, two sources, one a seat where reachable.
+10. **Claims.** A live claim needs a TTL of 1 h or less; a lapsed claim reads as
+    unknown. No class rule is needed.
+11. **Mailbox.** It may leave the seat only under the three conditions in (K).

@@ -823,6 +823,238 @@ def section_ceiling(sim: dict) -> None:
     print(f"break-even: e >= {K_HOME / SERVE_SLOTS:.3f}; this holds at every N and no seat count changes it.")
 
 
+# --------------------------------------------------------------------------
+# G. W1 under owner budgets, and rows with no author to ask
+# --------------------------------------------------------------------------
+K_CUSTODY = 4   # section E target
+
+
+def walk_ranked(b: float, fan: int, k: int = K_CUSTODY, author: bool = True,
+                view_dead: float = 0.002) -> tuple[float, float]:
+    """Placement walked the ranking H(row||peer) over nodes that offered and put the row on the first k that
+    accepted (a node over its owner's budget refuses, CC 6.1.5 B3). The finder walks the same ranking, up to
+    `fan` ranked nodes after the optional author ask. Returns (find, mean asks per miss), exact by DP."""
+    a = A_CUSTODIAN * (1 - view_dead)
+    miss = 1.0
+    asks = 0.0
+    if author:
+        asks += 1
+        miss *= 1 - A_AUTHOR
+    # dist[j] = P(still missing, j custodians passed so far)
+    dist = {0: miss}
+    for _ in range(fan):
+        nxt: dict[int, float] = {}
+        for j, pr in dist.items():
+            if j >= k:          # every custodian already passed: the rest of the ranking holds nothing
+                nxt[j] = nxt.get(j, 0.0) + pr
+                continue
+            asks += pr
+            nxt[j] = nxt.get(j, 0.0) + pr * b                  # over budget at placement: never held it
+            nxt[j + 1] = nxt.get(j + 1, 0.0) + pr * (1 - b) * (1 - a)   # custodian, unreachable now
+        dist = nxt
+    return 1 - sum(dist.values()), asks
+
+
+def poisson_tail(lam: float, b: int) -> float:
+    """P(X >= b), X ~ Poisson(lam), normal approximation with continuity correction."""
+    z = (b - 0.5 - lam) / math.sqrt(lam)
+    return 0.5 * math.erfc(z / math.sqrt(2))
+
+
+def section_g() -> None:
+    h1("G. W1 under owner budgets; rows with no author (anonymous publication key)")
+    hosts = (1 - ANON) * FRAC_HOME * 0.6 + (1 - ANON) * (1 - FRAC_HOME) * phone_elig() * 0.0
+    lam = K_CUSTODY * ROWS_PER_NODE / ((1 - ANON) * FRAC_HOME)
+    print(f"owner budget [assumption]: B custody rows per owner per cohort_scope; mean custody load per home/server "
+          f"= k x rows/node / home share = {lam:.0f} rows ({lam * ROW_BYTES / 1e6:.2f} MB) at k = {K_CUSTODY}, any N.")
+    print("refusal share b under HRW spreading (Poisson load, one node per owner): "
+          + ", ".join(f"B = {m:.2f}x mean -> {pct(poisson_tail(lam, int(m * lam)), 2)}" for m in (0.9, 1.0, 1.2, 1.5)))
+    print("b of 10-30% therefore means budgets below the mean load, or owners whose budget covers several nodes; swept:")
+    rows = []
+    for b in (0.0, 0.1, 0.2, 0.3):
+        r = [pct(b, 0)]
+        for author in (True, False):
+            for fan in (3, 5, 8):
+                f, a = walk_ranked(b, fan, author=author)
+                r.append(f"{pct(f, 4)} / {a:.2f}")
+        rows.append(r)
+    table(["refused b", "author F=3", "author F=5", "author F=8", "anon F=3", "anon F=5", "anon F=8"], rows)
+    print("cell = find rate / mean asks per miss; F = ranked nodes asked after the author ask; k = 4 custodians.")
+    h2("G2. Smallest fan-out F reaching 99.999% of misses, k = 4")
+    rows = []
+    for b in (0.0, 0.1, 0.2, 0.3):
+        r = [pct(b, 0)]
+        for author in (True, False):
+            fan = next((f for f in range(1, 30) if walk_ranked(b, f, author=author)[0] >= 0.99999), None)
+            f, a = walk_ranked(b, fan, author=author)
+            r.append(f"F={fan}: {pct(f, 4)}, {a:.2f} asks")
+        rows.append(r)
+    table(["refused b", "with author", "anonymous (no author)"], rows)
+
+
+# --------------------------------------------------------------------------
+# H. Sybils against a peer-measured record
+# --------------------------------------------------------------------------
+def section_h() -> None:
+    h1("H. Sybils against a record measured by the peers served")
+    print("Sybils vouch for each other: each Sybil's record = sigma x N_e - 1 vouches, above any honest record "
+          "(honest ~ distinct peers served per window, ~8/day here) once sigma x N_e > ~20; true at every N >= 10k.")
+    print("R1 = the record SELECTS the 3 named (global ranking); R2 = round-robin selects 3, the record only ORDERS "
+          "them (the asker dials in that order); B-cap = R1 with no node above c = 2x its fair share of referrals; "
+          "B-first = R2 counting only records the asker observed itself (its own served links).")
+    rows = []
+    for sig in (0.01, 0.05, 0.2):
+        r1 = 1.0
+        r2 = 1 - (1 - sig) ** 3
+        cap = min(1.0, 2 * sig)
+        first = sig
+        cells = [pct(sig, 0)]
+        for fe in (r1, r2, cap, first):
+            m, _ = rev_rounds(min(fe, 0.999), "rotate1")
+            ms, _ = rev_rounds(min(fe, 0.999), "seat2")
+            cells.append(f"{pct(fe)} ({m:.1f}/{ms:.2f})")
+        rows.append(cells)
+    table(["Sybil share", "R1 select", "R2 order only", "B-cap 2x", "B-first-hand"], rows)
+    print("cell = share of first-dialled referred peers that are Sybil (revocation rounds: one rotating source / "
+          "peer + seat). Under R1 the referred list is all Sybil at any sigma; strangers' first peers are all Sybil.")
+
+
+# --------------------------------------------------------------------------
+# I. The revocation check interval
+# --------------------------------------------------------------------------
+HEAD_BYTES = 4_096   # [assumption] one signed snapshot head (hybrid signature) plus framing
+
+
+def section_i() -> None:
+    h1("I. Revocation check interval, two sources (one a seat where reachable), per 1M nodes")
+    rows = []
+    for t in (300, 900, 3_600, 21_600):
+        rate = 1e6 / t
+        p_seat = 1 - (1 - 0.7) * (1 - SEAT_REACH)            # f = 30% on the peer source
+        p_peers = 1 - 0.3 ** 2                                # two rotating peers, f = 30%
+        st_seat = t / 2 + t * (1 / p_seat - 1) + ROUND_S
+        st_peer = t / 2 + t * (1 / p_peers - 1) + ROUND_S
+        rows.append([f"{t // 60} min", f"{rate:,.0f}/s", f"{rate * C_HEAD_S:.2f}", f"{rate * 0.3e-3:.2f}",
+                     f"{rate * HEAD_BYTES / 1e6:.1f} MB/s", f"{st_seat / 60:.1f} min", f"{(0.99 * t + ROUND_S) / 60:.0f} min",
+                     f"{st_peer / 60:.1f} min"])
+    table(["interval", "seat asks", "cores (new link)", "cores (standing link)", "bytes", "mean exposure",
+           "p99 exposure", "peers only, f=30%"], rows)
+    print("exposure = time a revoked key is still accepted by an asker after the snapshot is out; spread over all seats.")
+
+
+# --------------------------------------------------------------------------
+# J. Phone custody under the uniform rule (live, possession-weighted claims)
+# --------------------------------------------------------------------------
+TX_H = 0.5   # [assumption] re-placement after a claim lapses: rank walk + one row transfer
+PHONE_OFFER_SHARE = ((1 - FRAC_HOME) * phone_elig()) / ((1 - FRAC_HOME) * phone_elig() + FRAC_HOME * home_up())
+
+
+def slot_timeline(ttl_h: float) -> dict:
+    """One custody slot as a renewal process (closed form). A claim counts while renewed within ttl_h; a phone
+    renews only while it offers (charging, unmetered) [assumption]; an absent node's claim keeps counting until
+    ttl_h, then reads as unknown and the slot re-places after TX_H onto the next node in rank."""
+    acc = dict(good=0.0, dilute=0.0, hole=0.0, phone_good=0.0, cycle=0.0)
+    for phone, w in ((True, PHONE_OFFER_SHARE), (False, 1 - PHONE_OFFER_SHARE)):
+        on_m, off_m = (PHONE_ON_H, PHONE_OFF_H) if phone else (HOME_MTBF_H, HOME_MTTR_H)
+        p_lapse = math.exp(-ttl_h / off_m)                 # an absence outlasts the TTL
+        n_on = 1 / p_lapse                                 # on-spells per placement
+        short_off = off_m - ttl_h * p_lapse / (1 - p_lapse)    # E[off | off < ttl]
+        good = on_m * n_on
+        dilute = (n_on - 1) * short_off + ttl_h
+        acc["good"] += w * good
+        acc["dilute"] += w * dilute
+        acc["hole"] += w * TX_H
+        acc["phone_good"] += w * good if phone else 0.0
+        acc["cycle"] += w * (good + dilute + TX_H)
+    tot = acc["cycle"]
+    return dict(good=acc["good"] / tot, dilute=acc["dilute"] / tot, hole=acc["hole"] / tot,
+                phone=acc["phone_good"] / acc["good"], per_day=24 / tot)
+
+
+def section_j() -> None:
+    h1("J. Phone custody under the uniform rule: live, possession-weighted claims; a lapsed claim reads unknown")
+    print(f"phones are {pct(PHONE_OFFER_SHARE)} of nodes offering at a random instant, so HRW places that share of "
+          f"custody on phones; re-placement {TX_H} h after a lapse; a phone off the charger does not renew [assumption]")
+    rows = []
+    for ttl in (0.25, 1.0, 6.0, 24.0):
+        r = slot_timeline(ttl)
+        bad = 1 - r["good"]
+        rows.append([f"{ttl:g} h", pct(r["good"], 2), pct(r["dilute"], 2), pct(r["hole"], 2), pct(r["phone"], 1),
+                     sci(bad ** K_CUSTODY), f"{K_CUSTODY * r['per_day']:.2f}"])
+    homes_only = (1 - home_up()) ** K_CUSTODY
+    table(["claim TTL", "counted+reachable", "counted, absent (dilutes k)", "lapsed, re-placing", "phone share of reachable",
+           f"unreachable k={K_CUSTODY}", "re-placements/row/day"], rows)
+    print(f"class rule (homes/servers only) for comparison: unreachable {sci(homes_only)}, "
+          f"{K_CUSTODY * 24 / (HOME_MTBF_H + HOME_MTTR_H):.2f} re-placements/row/day (counting every outage)")
+    r1 = slot_timeline(1.0)
+    traffic = 1e6 * ROWS_PER_NODE * K_CUSTODY * r1["per_day"] * ROW_BYTES / 86_400
+    print(f"re-placement traffic at 1M nodes, TTL 1 h: {traffic / 1e6:.2f} MB/s across the federation "
+          f"({traffic / (1e6 * (1 - ANON) * FRAC_HOME):.1f} B/s per home/server).")
+    print("home permanent loss is left out of the re-placement rate (it adds 0.5/yr per slot).")
+    h2("J2. The cost moves to the walk: ranked offering phones that hold nothing act as refusals")
+    b_eff = PHONE_OFFER_SHARE * (1 - r1["phone"])
+    for author in (True, False):
+        fan = next(f for f in range(1, 40) if walk_ranked(b_eff, f, author=author)[0] >= 0.99999)
+        f3, a3 = walk_ranked(b_eff, 3, author=author)
+        print(f"  {'with author' if author else 'anonymous  '}: b_eff {pct(b_eff)}; F=3 finds {pct(f3, 3)}; "
+              f"F={fan} reaches 99.999% ({walk_ranked(b_eff, fan, author=author)[1]:.2f} asks/miss)")
+    print("unless custody ranks over standing homes/servers only, or over nodes that offered custody for the period.")
+
+
+# --------------------------------------------------------------------------
+# K. A federation-scope mailbox on k custodians instead of a serve seat
+# --------------------------------------------------------------------------
+MB_ANON_SHARE = 0.10      # [assumption] receivers that use federation-scope anonymous delivery
+MB_MSG_H = 2.0            # [assumption] envelopes per such receiver per hour
+MB_ENVELOPE = 8_192       # [assumption] mean envelope (MAX_OPAQUE_PAYLOAD-sized) bytes
+MB_HOLD_S = 7_200         # [edge src/mesh/mailbox.rs max_hold_ms default, MAX_SEALED_TTL_S]
+MB_MAX_TOTAL = 16 * 2 ** 20   # [edge mailbox.rs max_held_total_bytes default]
+MB_MAX_RECIPIENTS = 8_192     # [edge mailbox.rs max_recipients_tracked default]
+
+
+def section_k() -> None:
+    h1("K. Federation-scope mailbox on k custodians (ranked H(mailbox||node||period) over nodes that offered for the period)")
+    view_dead = 0.001   # [assumption] sender and receiver standing views differ on the hour scale
+    rows = []
+    for k in (1, 2, 3, 5):
+        r = [k]
+        for f in (0.0, 0.1, 0.3):
+            fails = []
+            for gap_s in (60, 1_800, 3_600):
+                a = home_up() * math.exp(-gap_s / 3600 / HOME_MTBF_H)   # up at deposit and still up at fetch
+                p = (1 - f) * (1 - view_dead) * a
+                fails.append(1 - (1 - p) ** k)
+            r.append(f"{pct(fails[0], 3)} / {pct(fails[2], 3)}")
+        rows.append(r)
+    table(["k", "f=0 (1 min / 1 h gap)", "f=10%", "f=30%"], rows)
+    print("cell = delivery success when the receiver fetches 1 min / 1 h after the deposit; the sender deposits to all k.")
+    h2("K2. Latency and load at 1M nodes")
+    hosts = 1e6 * (1 - ANON) * FRAC_HOME
+    recv = 1e6 * MB_ANON_SHARE
+    rows = []
+    for poll in (60, 300, 900):
+        for k in (3, 5):
+            polls = recv * k / poll
+            dep = recv * MB_MSG_H * k / 3600
+            per_polls = polls / hosts
+            held_recip = recv * k / hosts
+            held_bytes = recv * MB_MSG_H * (MB_HOLD_S / 3600) * MB_ENVELOPE * k / hosts
+            rows.append([f"{poll} s", k, f"{poll / 2 + DIAL_S:.0f} s", f"{polls:,.0f}/s", f"{per_polls:.3f}/s",
+                         f"{dep / hosts * 3600:.1f}/h", f"{held_recip:.1f} (cap {MB_MAX_RECIPIENTS})",
+                         f"{held_bytes / 1e3:.1f} KB (cap {MB_MAX_TOTAL // 2**20} MiB)"])
+    table(["poll", "k", "mean latency", "polls, all", "polls per custodian", "deposits per custodian",
+           "mailboxes held", "bytes held"], rows)
+    print(f"the same polls on seats: {recv / 60:,.0f}/s at 60 s, spread over the seats; per-custodian load is ~1e-5 of that.")
+    h2("K3. Capture: an attacker holding all k ranks of one mailbox")
+    rows = []
+    for share in (0.01, 0.05, 0.2):
+        rows.append([pct(share, 0)] + [sci(share ** k) for k in (1, 3, 5)])
+    table(["attacker share of standing homes", "k=1", "k=3", "k=5"], rows)
+    print(f"if keys minted after the period salt can rank, the attacker grinds: ~{hosts / K_CUSTODY:,.0f} hash tries per "
+          "rank won, cheap unless each try costs a standing node; the ranking must use only nodes whose standing predates "
+          "the period's salt.")
+
+
 def main() -> None:
     print("CIRISEdge seat relief model, edge v47.4.1; seed", SEED)
     section_a()
@@ -833,6 +1065,11 @@ def main() -> None:
     section_e()
     section_f(sim)
     section_ceiling(sim)
+    section_g()
+    section_h()
+    section_i()
+    section_j()
+    section_k()
 
 
 if __name__ == "__main__":
