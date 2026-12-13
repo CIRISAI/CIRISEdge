@@ -1739,3 +1739,83 @@ fn an_unpublish_without_a_leave_is_still_a_lost_attendee_when_the_link_goes() {
         .any(|e| matches!(e, CallEvent::AttendeeLost { peer } if peer.0.as_ref() == "alice")));
     assert!(bob.iter().any(|e| matches!(e, CallEvent::Stranded)));
 }
+
+/// CC 5.3.3: at a call group's epoch roll the core derives, mints the chunk key
+/// and binding, rolls, swaps, drops the legs of members the group no longer
+/// holds, and only then sends the binding: the departed member is sent no
+/// binding of the new epoch, and the member that stays is sent one.
+#[test]
+fn a_call_group_roll_drops_departed_legs_before_the_binding_is_sent() {
+    let mut n = full_mesh(&[("alice", 1), ("bob", 2), ("carol", 3)]);
+    let sa = n.publish_audio(0);
+    n.run(300);
+    n.nodes[0].keys = keys_for(&[("alice", 1), ("bob", 1), ("carol", 1), ("alice", 2)]);
+    let ctl = n.controls.len();
+    n.host(
+        0,
+        HostCmd::RollEpoch {
+            key: stream_key_name(&room(), &PeerRef::new("alice"), 2),
+            members: vec![PeerRef::new("alice"), PeerRef::new("bob")],
+        },
+    );
+    let bindings_to = |n: &Net, to: usize| {
+        n.controls[ctl..]
+            .iter()
+            .filter(|(f, t, b)| *f == 0 && *t == to && b.get(1) == Some(&0x01))
+            .count()
+    };
+    assert_eq!(bindings_to(&n, 1), 1, "the member that stays");
+    assert_eq!(bindings_to(&n, 2), 0, "the departed member is sent none");
+    assert_eq!(n.count(0, "call_member_left_call_group"), 1);
+    let own = StreamKeyBinding::parse(n.nodes[0].core.own_binding(sa).unwrap())
+        .unwrap()
+        .binding;
+    assert_eq!(own.epoch, 2);
+    assert!(n.nodes[0]
+        .events
+        .iter()
+        .any(|e| matches!(e, CallEvent::KeyRolled { epoch: 2 })));
+    // A roll that names every linked member drops nobody.
+    n.nodes[0].keys = keys_for(&[("alice", 2), ("alice", 3)]);
+    n.host(
+        0,
+        HostCmd::RollEpoch {
+            key: stream_key_name(&room(), &PeerRef::new("alice"), 3),
+            members: vec![PeerRef::new("alice"), PeerRef::new("bob")],
+        },
+    );
+    assert_eq!(n.count(0, "call_member_left_call_group"), 1);
+}
+
+/// The key source, not the copy the sender took at the last roll, decides
+/// whether own media is sealed: while it holds no key for the current epoch (a
+/// call group's pause), no frame is sealed or sent; once it holds it again the
+/// stream goes on.
+#[test]
+fn own_media_is_not_sealed_while_the_key_source_holds_no_key() {
+    let mut n = full_mesh(&[("alice", 1), ("bob", 2)]);
+    let sa = n.publish_audio(0);
+    n.run(300);
+    n.say(0, sa, "keyed");
+    n.run(100);
+    let held = n.nodes[0].keys.clone();
+    n.nodes[0].keys =
+        held.clone()
+            .without_key(&stream_key_name(&room(), &PeerRef::new("alice"), 1));
+    let dg = n.datagrams.len();
+    n.say(0, sa, "paused");
+    n.run(100);
+    assert_eq!(
+        n.datagrams[dg..].iter().filter(|d| d.0 == 0).count(),
+        0,
+        "nothing sealed or sent"
+    );
+    assert_eq!(n.count(0, "call_own_media_unkeyed"), 1);
+    n.nodes[0].keys = held;
+    n.say(0, sa, "resumed");
+    n.run(300);
+    assert_eq!(
+        n.heard(1, "alice"),
+        vec!["keyed".to_owned(), "resumed".to_owned()]
+    );
+}

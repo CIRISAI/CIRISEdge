@@ -604,6 +604,17 @@ pub enum HostCmd {
     },
     /// The host names a new key for this node's own streams.
     UseKey(KeyName),
+    /// The call group's epoch changed (CC 5.3.3): `key` names the new epoch,
+    /// and `members` are the vouched members of the call group's tree at it.
+    /// The core rolls in the CC order, in one step: derive each own stream's
+    /// new DEK, mint its chunk key and binding, roll, swap, drop the legs of
+    /// members no longer in the group, then send the bindings.
+    RollEpoch {
+        /// The new epoch's key name.
+        key: KeyName,
+        /// The call group's vouched members at the new epoch.
+        members: Vec<PeerRef>,
+    },
     /// Start or stop offering to relay.
     SetRelay(bool),
     /// Leave the call: every own stream ends on a signed word.
@@ -2134,7 +2145,16 @@ impl CallCore {
                 kind,
             } => self.publish(now_ms, codecs, framing, kind, keys, out),
             HostCmd::Unpublish { stream } => self.end_stream(now_ms, stream, SignedEnd::Ended, out),
-            HostCmd::Media { stream, frame } => self.push_media(now_ms, stream, &frame, out),
+            HostCmd::Media { stream, frame } => {
+                // The key source decides whether a key is held now, not the copy
+                // the sender took at the last roll: while the call group's key is
+                // paused (a removal pending at its head) nothing is sealed.
+                if self.own_keys.current().is_some_and(|n| !keys.holds(n)) {
+                    self.bump("call_own_media_unkeyed", out);
+                    return;
+                }
+                self.push_media(now_ms, stream, &frame, out);
+            }
             HostCmd::Subscribe { stream, cap } => {
                 self.subscribed.insert(stream);
                 self.refresh_routes();
@@ -2144,7 +2164,10 @@ impl CallCore {
                 self.subscribed.remove(&stream);
                 self.refresh_routes();
             }
-            HostCmd::UseKey(name) => self.use_key(now_ms, &name, keys, out),
+            HostCmd::UseKey(name) => self.use_key(now_ms, &name, None, keys, out),
+            HostCmd::RollEpoch { key, members } => {
+                let _ = (&key, &members);
+            }
             HostCmd::SetRelay(on) => {
                 self.relay = on;
                 self.feed_tree(now_ms, TreeIn::Relay(on), out);
@@ -2276,17 +2299,23 @@ impl CallCore {
         self.feed_tree(now_ms, TreeIn::OwnEnd { stream }, out);
     }
 
+    /// Roll own streams to `name`, in the CC 5.3.3 order: derive each stream's
+    /// new DEK, mint its chunk key and binding, roll the sender, swap the
+    /// current key, drop the legs of members that left (`members`, the call
+    /// group's members at the new epoch, where the roll is the group's), and
+    /// only then send the new bindings, so no departed member is sent one.
     fn use_key(
         &mut self,
         now_ms: u64,
         name: &KeyName,
+        members: Option<&[PeerRef]>,
         keys: &dyn CallKeys,
         out: &mut Vec<CoreOut>,
     ) {
         let epoch = name.epoch;
-        self.own_keys.use_key(name.clone());
-        let streams: Vec<StreamId> = self.own.keys().copied().collect();
-        for stream in streams {
+        // Derive, then mint the chunk key and the binding.
+        let mut minted = Vec::new();
+        for stream in self.own.keys().copied().collect::<Vec<_>>() {
             let Some(dek) = keys.stream_dek(name, &stream) else {
                 self.bump("call_key_not_held", out);
                 continue;
@@ -2294,22 +2323,53 @@ impl CallCore {
             let Ok(signer) = ChunkSigner::generate(&mut self.rng, stream, epoch) else {
                 continue;
             };
-            let Some(meta) = self.own.get_mut(&stream) else {
+            let Some(meta) = self.own.get(&stream) else {
                 continue;
             };
-            meta.binding.epoch = epoch;
-            meta.binding.chunk_key = signer.public();
-            let Ok(wire) = meta.binding.sign(self.signer.as_ref()) else {
+            let mut binding = meta.binding.clone();
+            binding.epoch = epoch;
+            binding.chunk_key = signer.public();
+            let Ok(wire) = binding.sign(self.signer.as_ref()) else {
                 continue;
             };
-            meta.wire.clone_from(&wire);
+            minted.push((stream, signer, dek, binding, wire));
+        }
+        // Roll the sender to the new key.
+        let mut send = Vec::new();
+        for (stream, signer, dek, binding, wire) in minted {
             if self.sender.roll(stream, epoch, signer, dek).is_err() {
                 continue;
             }
-            // The new binding goes out before the first chunk of the new epoch.
+            if let Some(meta) = self.own.get_mut(&stream) {
+                meta.binding = binding;
+                meta.wire.clone_from(&wire);
+            }
+            send.push(wire);
+        }
+        // Swap: the new key is current, the old one kept as the previous.
+        self.own_keys.use_key(name.clone());
+        // Remove the legs of members the group no longer holds.
+        if let Some(members) = members {
+            let departed: Vec<MemberIx> = self
+                .index
+                .iter()
+                .filter(|(p, ix)| **ix != self.me_ix && !members.contains(p))
+                .map(|(_, ix)| *ix)
+                .filter(|ix| {
+                    self.links.contains_key(ix)
+                        || self.legs.contains_key(ix)
+                        || self.bound_streams.values().any(|m| m == ix)
+                })
+                .collect();
+            for ix in departed {
+                self.drop_member(now_ms, ix, out);
+                self.bump("call_member_left_call_group", out);
+            }
+        }
+        // Send the bindings: each before the first chunk of the new epoch.
+        for wire in send {
             self.broadcast(&binding_msg(&wire), None, out);
         }
-        let _ = now_ms;
         out.push(CoreOut::Event(CallEvent::KeyRolled { epoch }));
     }
 

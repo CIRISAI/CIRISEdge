@@ -45,7 +45,39 @@ pub trait CallKeys: Send + Sync + 'static {
     fn stream_dek(&self, key: &KeyName, stream: &StreamId) -> Option<StreamDek>;
     /// Whether the named room key is held.
     fn holds(&self, key: &KeyName) -> bool;
+    /// Who may take part in the call in `room`, as this key source knows it.
+    /// A source keyed by a call group answers with the group's vouched members
+    /// (CC 5.3.3: the publisher is in the group; a node dials only the group's
+    /// members). The default, a source that names no group, leaves it to the
+    /// room's roster and the store.
+    fn call_members(&self, room: &RoomRef) -> CallMembers {
+        let _ = room;
+        CallMembers::Roster
+    }
 }
+
+/// Who may take part in a call, as the key source knows it
+/// ([`CallKeys::call_members`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallMembers {
+    /// The source names no call group: the room's roster and the store decide.
+    Roster,
+    /// The room's call group has held no standing epoch here yet: a wait, never
+    /// "not a member".
+    Waiting,
+    /// The vouched members of the room's call group at the newest epoch held.
+    Of(Vec<PeerRef>),
+}
+
+impl CallMembers {
+    /// Whether this answer rules `peer` out: only a group's member list can.
+    #[must_use]
+    pub fn excludes(&self, peer: &PeerRef) -> bool {
+        matches!(self, CallMembers::Of(m) if !m.contains(peer))
+    }
+}
+
+pub use super::mls_keys::MlsCallKeys;
 
 /// Why a chunk could not be opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]

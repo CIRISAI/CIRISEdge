@@ -852,6 +852,57 @@ impl Standing for MemStanding {
     }
 }
 
+/// Whether a group may hand out a call key now ([`RoomGroup::call_epoch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallKeyGate {
+    /// The current epoch's Commit stands (or there is no reading to ask) and
+    /// no removal is pending at its head.
+    Open,
+    /// The node is stranded, or the current epoch's Commit does not stand (or
+    /// waits on a row): no call key (`mls_call_key_refused_not_standing`).
+    NotStanding,
+    /// The delta from the current epoch's head to the roster's current head
+    /// holds a removal: no call key until a Commit stands at the new head
+    /// (`mls_call_key_refused_removal_pending`; Kernel's strict reading, K-3).
+    RemovalPending,
+}
+
+/// One standing epoch of a call group, read under one lock of the group: the
+/// epoch, its exporter seed under [`STREAM_DEK_LABEL`], and the members its tree
+/// holds (the signer of each leaf's vouch, never the leaf key).
+pub struct CallEpoch {
+    /// The group's epoch: a stream binding's `epoch` (CC 5.3.3).
+    pub epoch: u64,
+    /// `MLS-Exporter("ciris-stream-dek/v1", "", 32)` at that epoch.
+    pub seed: RoomSecret,
+    /// The vouched members of the tree at that epoch, in leaf order.
+    pub members: Vec<String>,
+}
+
+impl std::fmt::Debug for CallEpoch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallEpoch")
+            .field("epoch", &self.epoch)
+            .field("members", &self.members.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What [`RoomGroup::call_epoch`] read.
+#[derive(Debug)]
+pub enum CallSeed {
+    /// The epoch stands: its seed and members.
+    Open(CallEpoch),
+    /// No call key at this epoch, and why ([`CallKeyGate::NotStanding`] or
+    /// [`CallKeyGate::RemovalPending`]), with the epoch the group is at.
+    Closed {
+        /// The group's epoch.
+        epoch: u64,
+        /// Why no key.
+        gate: CallKeyGate,
+    },
+}
+
 /// What [`RoomGroup::resolve_forks`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "Stranded means this node holds no standing state"]
@@ -1698,27 +1749,33 @@ impl RoomGroupInner {
 
     /// May this group hand out a call key now? Counts the refusal.
     fn call_key_allowed(&self) -> bool {
+        self.call_key_gate() == CallKeyGate::Open
+    }
+
+    /// Whether this group may hand out a call key now, and if not why. Counts
+    /// the refusal.
+    fn call_key_gate(&self) -> CallKeyGate {
         if self.ledger.stranded {
             self.door.count(MLS_CALL_KEY_REFUSED_NOT_STANDING);
-            return false;
+            return CallKeyGate::NotStanding;
         }
         let Some(port) = &self.standing else {
-            return true;
+            return CallKeyGate::Open;
         };
         let Some(head) = self.head_row() else {
             // No Commit yet, or one this node authored and has not placed:
             // there is no row the port could be asked of.
-            return true;
+            return CallKeyGate::Open;
         };
         if port.branch(&self.gref, &head) != StandingAnswer::Stands {
             self.door.count(MLS_CALL_KEY_REFUSED_NOT_STANDING);
-            return false;
+            return CallKeyGate::NotStanding;
         }
         if port.removal_pending(&self.gref, &head) {
             self.door.count(MLS_CALL_KEY_REFUSED_REMOVAL_PENDING);
-            return false;
+            return CallKeyGate::RemovalPending;
         }
-        true
+        CallKeyGate::Open
     }
 
     /// Add a member: the committer's half of [`RoomGroup::add_member_at`].
@@ -2609,6 +2666,28 @@ impl RoomGroup {
         let inner = self.inner.lock().await;
         let seed = inner.scope_secret(STREAM_DEK_LABEL)?;
         Ok((inner.epoch(), seed))
+    }
+
+    /// The call key's inputs at the current epoch, read under ONE lock: the
+    /// standing gate ([`Self::call_key_allowed`], counted the same way), and
+    /// where it is open the epoch, its exporter seed and the tree's vouched
+    /// members. A commit cannot fall between the gate, the seed and the
+    /// members, so the three are of one epoch (CC 5.3.3: derive only from a
+    /// standing branch).
+    ///
+    /// # Errors
+    /// [`RoomGroupError::ExportFailed`] on a corrupted group state.
+    pub async fn call_epoch(&self) -> Result<CallSeed, RoomGroupError> {
+        let inner = self.inner.lock().await;
+        let epoch = inner.epoch();
+        match inner.call_key_gate() {
+            CallKeyGate::Open => Ok(CallSeed::Open(CallEpoch {
+                epoch,
+                seed: inner.scope_secret(STREAM_DEK_LABEL)?,
+                members: inner.credential_ids(),
+            })),
+            gate => Ok(CallSeed::Closed { epoch, gate }),
+        }
     }
 
     /// Tests: the row of this node's head Commit.

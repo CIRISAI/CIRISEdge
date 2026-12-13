@@ -14,7 +14,7 @@
 use ciris_crypto::stream_dek::{stream_dek as derive, StreamDekError, STREAM_DEK_LEN};
 use zeroize::Zeroizing;
 
-use super::group::{RoomGroup, RoomGroupError};
+use super::group::{CallSeed, RoomGroup, RoomGroupError};
 use crate::call::types::{stream_label, StreamId};
 
 pub use ciris_crypto::stream_dek::STREAM_DEK_LABEL;
@@ -24,8 +24,9 @@ pub type StreamDek = Zeroizing<[u8; STREAM_DEK_LEN]>;
 
 /// The DEK of `stream` at the group's current epoch, with that epoch.
 ///
-/// The exporter read and the epoch come under one lock of the group, so the
-/// epoch returned is the one the seed is of.
+/// The standing gate, the exporter read and the epoch come under one lock of
+/// the group ([`RoomGroup::call_epoch`]), so the epoch returned is the one the
+/// seed is of and the one the gate was read at.
 ///
 /// # Errors
 /// [`RoomGroupError::ExportFailed`] where the exporter cannot be read, or where
@@ -34,13 +35,12 @@ pub async fn stream_dek(
     group: &RoomGroup,
     stream: StreamId,
 ) -> Result<Option<(u64, StreamDek)>, RoomGroupError> {
-    if !group.call_key_allowed().await {
+    let CallSeed::Open(at) = group.call_epoch().await? else {
         return Ok(None);
-    }
-    let (epoch, seed) = group.stream_key_seed().await?;
-    let dek = dek_of(seed.as_bytes(), stream, epoch)
+    };
+    let dek = dek_of(at.seed.as_bytes(), stream, at.epoch)
         .map_err(|e| RoomGroupError::ExportFailed(format!("stream DEK: {e}")))?;
-    Ok(Some((epoch, dek)))
+    Ok(Some((at.epoch, dek)))
 }
 
 /// The DEK from a seed already read: the pure half of [`stream_dek`].

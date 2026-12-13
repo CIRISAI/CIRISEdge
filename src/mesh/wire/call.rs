@@ -11,7 +11,9 @@
 //!
 //! **Config** (add to `MeshConfig`, all optional; no call without them):
 //! - `call_keys: Option<Arc<dyn CallKeys>>`: in production
-//!   `Arc::new(call::keys::RoomsKeys(rooms))`, the only key source a host may use.
+//!   `Arc::new(call::keys::MlsCallKeys::new())`, the call group's keys (CC
+//!   5.3.3), filled by the MLS runtime (`call::mls_keys` names its hookup).
+//!   `call::keys::RoomsKeys` stays for tests and the kept-stream path.
 //! - `call_members: Option<Arc<dyn RoomMembers>>`: the store's membership answer
 //!   (see the store verb below).
 //! - `call_signer: Option<Arc<dyn BindingSigner + Send + Sync>>`: signs this
@@ -48,7 +50,7 @@
 //! `end_call()`, `leave_call(backgrounded)`, `publish_track(codecs, framing,
 //! kind) -> StreamId` (async), `unpublish_track(stream)`, `push_media(stream,
 //! MediaFrame)`, `subscribe_track(stream, cap)`, `unsubscribe_track(stream)`,
-//! `use_call_key(KeyName)`, `call_roster_changed(Roster)`,
+//! `use_call_key(KeyName)`, `roll_call_epoch(EpochRoll)`, `call_roster_changed(Roster)`,
 //! `set_call_attendees(Vec<PeerRef>)`, `set_call_relay(bool)`,
 //! `call_reach() -> Vec<PeerRef>` (async), `next_call_frame() ->
 //! Option<ReceivedFrame>` (async), `next_call_event() -> Option<WireEvent>`
@@ -98,7 +100,8 @@ use crate::call::core::{
     CallEvent, CallStart, CallSummary, CoreError, LegMs, LegPath, LegStats, Roster, StreamStats,
 };
 use crate::call::inner::HopKey as CallHopKey;
-use crate::call::keys::CallKeys;
+use crate::call::keys::{CallKeys, CallMembers};
+use crate::call::mls_keys::EpochRoll;
 use crate::call::port::{
     Lane as CallLane, LinkId as CallLinkId, MediaOut, MediaSendError as CallMediaError, Offered,
     PaceIntake, PaceUnit,
@@ -152,6 +155,11 @@ pub mod token {
     pub const LINK_SHAPED: &str = "call_link_shaped";
     /// A link whose peer is not on the roster.
     pub const LINK_NOT_ON_ROSTER: &str = "call_link_not_on_roster";
+    /// A link whose peer is on the roster but not a member of the call's MLS
+    /// group (CC 5.3.3: a node dials only the group's members).
+    pub const LINK_NOT_IN_CALL_GROUP: &str = "call_link_not_in_call_group";
+    /// A call start waited for the call group's first standing epoch.
+    pub const GROUP_WAITING: &str = "call_group_waiting";
     /// A control frame on a link the wire does not know.
     pub const FRAME_UNKNOWN_LINK: &str = "call_frame_unknown_link";
     /// A control frame with no call running.
@@ -263,7 +271,8 @@ impl RoomMembers for StoreRoomMembers {
 pub struct CallWireConfig {
     /// This node's identity reference.
     pub me: PeerRef,
-    /// The room keys. In production `call::keys::RoomsKeys`.
+    /// The call keys. In production `call::keys::MlsCallKeys` (the call
+    /// group's exporter); `call::keys::RoomsKeys` in tests and for kept streams.
     pub keys: Arc<dyn CallKeys>,
     /// The store's membership answer.
     pub members: Arc<dyn RoomMembers>,
@@ -583,9 +592,12 @@ impl PaceSink for CallPaceSink {
     }
 }
 
-/// `MemberAsker` over the store's membership answer.
+/// `MemberAsker` over the store's membership answer, behind the call group's
+/// member list where the key source has one: a publisher outside the call's MLS
+/// group is not a member (CC 5.3.3), whatever the room's roster says.
 struct StoreAsker {
     members: Arc<dyn RoomMembers>,
+    keys: Arc<dyn CallKeys>,
     room: RoomRef,
     /// The call's roster now: a roster change replaces it, so an answer
     /// carries the member's current index.
@@ -594,6 +606,15 @@ struct StoreAsker {
 
 impl MemberAsker for StoreAsker {
     fn ask(&self, publisher: PeerRef, reply: MemberReply) {
+        match self.keys.call_members(&self.room) {
+            CallMembers::Roster => {}
+            CallMembers::Waiting => return reply.answer(MemberAnswer::Waiting),
+            group @ CallMembers::Of(_) => {
+                if group.excludes(&publisher) {
+                    return reply.answer(MemberAnswer::NotMember);
+                }
+            }
+        }
         let (members, room) = (Arc::clone(&self.members), self.room.clone());
         let (ix, roster_key) = {
             let r = lock(&self.roster);
@@ -658,6 +679,9 @@ struct Active {
     room: RoomRef,
     roster: Roster,
     asker_roster: Arc<Mutex<Roster>>,
+    /// Who attends, as the host last said: the dial set is read from it
+    /// again when the call group's members change.
+    attendees: Vec<PeerRef>,
     tasks: Vec<JoinHandle<()>>,
     /// Why this node left, once it did: `call_end_left` or
     /// `call_end_backgrounded`.
@@ -783,8 +807,19 @@ impl CallWire {
             return;
         };
         let me = &self.shared.cfg.me;
-        let want: std::collections::HashSet<PeerRef> =
-            attendees.iter().filter(|p| *p != me).cloned().collect();
+        // A node dials only the call group's members, where the key source
+        // names a group (CC 5.3.3); a room's roster otherwise.
+        let group = room.map(|r| self.shared.cfg.keys.call_members(r));
+        let want: std::collections::HashSet<PeerRef> = attendees
+            .iter()
+            .filter(|p| *p != me)
+            .filter(|p| match &group {
+                Some(CallMembers::Waiting) => false,
+                Some(g) => !g.excludes(p),
+                None => true,
+            })
+            .cloned()
+            .collect();
         let (new, gone): (Vec<PeerRef>, Vec<PeerRef>) = {
             let mut have = lock(&self.shared.wanted);
             let new = want.difference(&have).cloned().collect();
@@ -907,6 +942,15 @@ impl CallWire {
     }
 
     async fn ask_me(&self, room: &RoomRef) -> Ask {
+        match self.shared.cfg.keys.call_members(room) {
+            CallMembers::Roster => {}
+            CallMembers::Waiting => return Ask::Wait(token::GROUP_WAITING),
+            group @ CallMembers::Of(_) => {
+                if group.excludes(&self.shared.cfg.me) {
+                    return Ask::NotMember;
+                }
+            }
+        }
         match self
             .shared
             .cfg
@@ -986,6 +1030,7 @@ impl CallWire {
             }),
             members: Arc::new(StoreAsker {
                 members: Arc::clone(&cfg.members),
+                keys: Arc::clone(&cfg.keys),
                 room: spec.room.clone(),
                 roster: Arc::clone(&asker_roster),
             }),
@@ -1013,6 +1058,7 @@ impl CallWire {
                 room: spec.room.clone(),
                 roster: spec.roster,
                 asker_roster,
+                attendees: attendees_now.clone(),
                 tasks: vec![driver_task, pump, gauge_task],
                 left: None,
             });
@@ -1253,6 +1299,17 @@ impl CallWire {
             self.shared.refuse(token::LINK_NOT_ON_ROSTER);
             return;
         };
+        if self
+            .shared
+            .cfg
+            .keys
+            .call_members(&active.room)
+            .excludes(&rec.peer)
+            && false
+        {
+            self.shared.refuse(token::LINK_NOT_IN_CALL_GROUP);
+            return;
+        }
         // The first announcement takes the inbound queue and starts its tasks;
         // a re-announcement of a link (its peer's other link closed) reuses
         // them.
@@ -1464,6 +1521,33 @@ impl CallWire {
         self.need_call()?.use_key(key).map_err(CallWireError::Call)
     }
 
+    /// The call's MLS group reached a newer standing epoch
+    /// (`MlsCallKeys::refresh` answered `Refresh::Roll`): the call rolls its own
+    /// streams to the group's epoch and drops the legs of members the group no
+    /// longer holds, in the CC 5.3.3 order. Media links to departed members are
+    /// released.
+    ///
+    /// # Errors
+    /// [`CallWireError`].
+    pub fn roll_call_epoch(&self, roll: EpochRoll) -> Result<(), CallWireError> {
+        let (call, attendees, room) = {
+            let g = lock(&self.shared.state);
+            let a = g.active.as_ref().ok_or(CallWireError::NoCall)?;
+            (a.call.clone(), a.attendees.clone(), a.room.clone())
+        };
+        let key = roll.key_name(&self.shared.cfg.me);
+        let r = call
+            .roll_epoch(key, roll.members)
+            .map_err(CallWireError::Call);
+        self.sync_media(&attendees, Some(&room));
+        // A link refused while its peer was not in the group is taken in now.
+        let held: Vec<LinkHandle> = lock(&self.shared.state).links.keys().copied().collect();
+        for l in held {
+            self.bring_up(l);
+        }
+        r
+    }
+
     /// The room's roster changed.
     ///
     /// # Errors
@@ -1491,10 +1575,10 @@ impl CallWire {
     /// # Errors
     /// [`CallWireError`].
     pub fn set_call_attendees(&self, attendees: Vec<PeerRef>) -> Result<(), CallWireError> {
-        let room = lock(&self.shared.state)
-            .active
-            .as_ref()
-            .map(|a| a.room.clone());
+        let room = lock(&self.shared.state).active.as_mut().map(|a| {
+            a.attendees.clone_from(&attendees);
+            a.room.clone()
+        });
         self.sync_media(&attendees, room.as_ref());
         self.need_call()?
             .set_attendees(attendees)

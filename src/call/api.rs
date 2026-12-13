@@ -94,6 +94,30 @@ impl MemberReply {
     }
 }
 
+/// Tests: the answers a [`MemberReply`] handed, read as the call would.
+#[cfg(test)]
+pub(crate) struct ReplyProbe(mpsc::Receiver<Cmd>);
+
+#[cfg(test)]
+impl ReplyProbe {
+    /// A reply for `publisher`, and the probe that reads what it answers.
+    pub(crate) fn pair(publisher: PeerRef) -> (MemberReply, Self) {
+        let (tx, rx) = mpsc::channel(4);
+        (MemberReply { tx, publisher }, Self(rx))
+    }
+
+    /// The next answer, waiting for it; `None` when the reply was dropped
+    /// unanswered.
+    pub(crate) async fn next(&mut self) -> Option<MemberAnswer> {
+        while let Some(cmd) = self.0.recv().await {
+            if let Cmd::Member { answer, .. } = cmd {
+                return Some(answer);
+            }
+        }
+        None
+    }
+}
+
 /// Time, in milliseconds.
 pub trait Clock: Send + Sync + 'static {
     /// The call's clock, which is also the publisher's source clock.
@@ -429,6 +453,13 @@ impl Call {
     /// The host names a new key for this node's own streams.
     pub fn use_key(&self, key: KeyName) -> Result<(), CallError> {
         self.send(Cmd::Host(HostCmd::UseKey(key)))
+    }
+
+    /// The call group's epoch changed: roll own streams to `key` and drop the
+    /// legs of members not in `members` (the group's vouched members at the
+    /// new epoch), in the CC 5.3.3 order.
+    pub fn roll_epoch(&self, key: KeyName, members: Vec<PeerRef>) -> Result<(), CallError> {
+        self.send(Cmd::Host(HostCmd::RollEpoch { key, members }))
     }
 
     /// The room's roster changed.

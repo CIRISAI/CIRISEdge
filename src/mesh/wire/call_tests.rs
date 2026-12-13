@@ -27,10 +27,12 @@ use rand::rngs::StdRng;
 use rand::SeedableRng;
 
 use super::*;
+use crate::call::api::ReplyProbe;
 use crate::call::api::TokioClock;
 use crate::call::auth::CodecToken;
 use crate::call::core::RosterMember;
-use crate::call::keys::RoomsKeys;
+use crate::call::keys::{MlsCallKeys, RoomsKeys};
+use crate::call::mls_keys::Refresh;
 use crate::call::port::{HopLink, HopSent};
 use crate::call::send::{OwnStream, Sender};
 use crate::call::types::{CodecClass, Layer};
@@ -109,6 +111,8 @@ struct Node {
     pk: RecipientKey,
     wire: CallWire,
     clock: Arc<TokioClock>,
+    /// The call group's keys, where the node is keyed by them.
+    mls: Option<Arc<MlsCallKeys>>,
 }
 
 /// One end of a link.
@@ -132,6 +136,16 @@ impl World {
     /// Members `names`, each with a wire, a pacer, a room-key store holding every
     /// member's epoch 1 key except those `withhold` names as `(minter, to)`.
     async fn new(names: &[&'static str], withhold: &[(usize, usize)]) -> Self {
+        Self::build(names, withhold, false).await
+    }
+
+    /// Members `names`, each keyed by its own [`MlsCallKeys`] (empty until the
+    /// test installs an epoch).
+    async fn new_mls(names: &[&'static str]) -> Self {
+        Self::build(names, &[], true).await
+    }
+
+    async fn build(names: &[&'static str], withhold: &[(usize, usize)], mls: bool) -> Self {
         let net = MemNet::new(1);
         let members = Arc::new(TestMembers {
             verdicts: Mutex::new(HashMap::new()),
@@ -181,9 +195,14 @@ impl World {
             let sk = XWingSecretKey::generate().unwrap();
             let pk = RecipientKey::of(&sk);
             let clock = Arc::new(TokioClock::new(BASE_MS));
+            let mls = mls.then(|| Arc::new(MlsCallKeys::new()));
+            let keys: Arc<dyn CallKeys> = match &mls {
+                Some(k) => k.clone(),
+                None => Arc::new(RoomsKeys(Arc::clone(&rooms))),
+            };
             let wire = CallWire::new(CallWireConfig {
                 me: PeerRef::new(name),
-                keys: Arc::new(RoomsKeys(Arc::clone(&rooms))),
+                keys,
                 members: members.clone(),
                 signer: Arc::new(composite(name)),
                 clock: clock.clone(),
@@ -203,6 +222,7 @@ impl World {
                 pk,
                 wire,
                 clock,
+                mls,
             });
         }
         let w = Self {
@@ -1436,4 +1456,178 @@ async fn the_gauge_feed_has_no_timer_while_the_node_is_suspended() {
     quiet.send_replace(false);
     tokio::time::sleep(GAUGE_EVERY * 4 + Duration::from_millis(10)).await;
     assert_eq!(reads(), parked + 4, "one read each period once awake");
+}
+
+// ------------------------------------------------- the call group's members
+
+/// The call group of the test room, and its seed at `epoch`.
+const GROUP: [u8; 32] = [0x47; 32];
+
+fn group_seed(epoch: u64) -> [u8; 32] {
+    [u8::try_from(epoch).unwrap(); 32]
+}
+
+fn peers(names: &[&str]) -> Vec<PeerRef> {
+    names.iter().map(|n| PeerRef::new(n)).collect()
+}
+
+/// Install the call group's epoch `epoch` with `members` at every node.
+fn install_all(w: &World, epoch: u64, members: &[&str]) -> Vec<Refresh> {
+    w.nodes
+        .iter()
+        .map(|n| {
+            n.mls.as_ref().unwrap().install(
+                &room(),
+                GROUP,
+                epoch,
+                &group_seed(epoch),
+                peers(members),
+            )
+        })
+        .collect()
+}
+
+/// The media links a node asked for and let go of, in order.
+#[derive(Default)]
+struct DialLog(Mutex<Vec<(bool, PeerRef)>>);
+
+impl MediaLinks for DialLog {
+    fn want(&self, peer: &PeerRef, _room: &RoomRef) {
+        lock(&self.0).push((true, peer.clone()));
+    }
+    fn release(&self, peer: &PeerRef) {
+        lock(&self.0).push((false, peer.clone()));
+    }
+}
+
+/// CC 5.3.3: the publisher of a binding is in the call's MLS group. The store
+/// says carol is a member of the room, and she is on the call's roster; the
+/// call group's tree does not hold her, so her binding's publisher is not a
+/// member. A member of the group is asked of the store as before, and a node
+/// whose group holds no standing epoch yet waits.
+#[tokio::test]
+async fn a_binding_from_a_publisher_outside_the_call_group_is_refused() {
+    let w = World::new(&["alice", "bob", "carol"], &[]).await;
+    let keys = Arc::new(MlsCallKeys::new());
+    let asker = |keys: &Arc<MlsCallKeys>| StoreAsker {
+        members: w.members.clone(),
+        keys: keys.clone(),
+        room: room(),
+        roster: Arc::new(Mutex::new(w.roster.clone())),
+    };
+    // No standing epoch yet: a wait, never "not a member".
+    let (reply, mut probe) = ReplyProbe::pair(PeerRef::new("carol"));
+    asker(&keys).ask(PeerRef::new("carol"), reply);
+    assert!(matches!(probe.next().await, Some(MemberAnswer::Waiting)));
+
+    let _ = keys.install(&room(), GROUP, 3, &group_seed(3), peers(&["alice", "bob"]));
+    let (reply, mut probe) = ReplyProbe::pair(PeerRef::new("carol"));
+    asker(&keys).ask(PeerRef::new("carol"), reply);
+    assert!(matches!(probe.next().await, Some(MemberAnswer::NotMember)));
+    let (reply, mut probe) = ReplyProbe::pair(PeerRef::new("bob"));
+    asker(&keys).ask(PeerRef::new("bob"), reply);
+    assert!(matches!(
+        probe.next().await,
+        Some(MemberAnswer::Member { ix: 1, .. })
+    ));
+    // The room-key path names no group: the store alone answers, as before.
+    let rooms_keys: Arc<dyn CallKeys> = Arc::new(RoomsKeys(Arc::clone(&w.nodes[0].rooms)));
+    let by_store = StoreAsker {
+        members: w.members.clone(),
+        keys: rooms_keys,
+        room: room(),
+        roster: Arc::new(Mutex::new(w.roster.clone())),
+    };
+    let (reply, mut probe) = ReplyProbe::pair(PeerRef::new("carol"));
+    by_store.ask(PeerRef::new("carol"), reply);
+    assert!(matches!(
+        probe.next().await,
+        Some(MemberAnswer::Member { ix: 2, .. })
+    ));
+}
+
+/// CC 5.3.3: a node dials only the call group's members. Carol is on the
+/// room's roster and attends, but the group does not hold her: she is not
+/// dialled and her link does not join the call. When the group's next epoch
+/// holds her, the roll dials her; when a later one drops bob, his media link is
+/// let go and his leg leaves the call.
+#[tokio::test(start_paused = true)]
+async fn a_node_dials_only_the_call_groups_members() {
+    let mut w = World::new_mls(&["alice", "bob", "carol"]).await;
+    let _ = install_all(&w, 3, &["alice", "bob"]);
+    let dials = Arc::new(DialLog::default());
+    w.nodes[0].wire.set_media_links(dials.clone());
+    let mut spec = w.spec(0);
+    spec.key = call_key("alice", 3);
+    assert_eq!(
+        w.nodes[0].wire.join(spec).await.unwrap(),
+        JoinOutcome::Started
+    );
+    assert_eq!(*lock(&dials.0), vec![(true, PeerRef::new("bob"))]);
+    w.connect(0, 1).await;
+    w.connect(0, 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        w.nodes[0].wire.call_reach().await.unwrap(),
+        vec![PeerRef::new("bob")]
+    );
+    assert_eq!(w.nodes[0].wire.count(token::LINK_NOT_IN_CALL_GROUP), 1);
+
+    // The group's next epoch holds carol: the roll dials her and her held
+    // link joins the call.
+    let Refresh::Roll(roll) = install_all(&w, 4, &["alice", "bob", "carol"]).remove(0) else {
+        panic!("a newer epoch rolls");
+    };
+    w.nodes[0].wire.roll_call_epoch(roll).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(lock(&dials.0).last(), Some(&(true, PeerRef::new("carol"))));
+    assert_eq!(
+        w.nodes[0].wire.call_reach().await.unwrap(),
+        peers(&["bob", "carol"])
+    );
+
+    // A later epoch drops bob: his media link is let go and his leg leaves.
+    let Refresh::Roll(roll) = install_all(&w, 5, &["alice", "carol"]).remove(0) else {
+        panic!("a newer epoch rolls");
+    };
+    w.nodes[0].wire.roll_call_epoch(roll).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(lock(&dials.0).last(), Some(&(false, PeerRef::new("bob"))));
+    assert_eq!(
+        w.nodes[0].wire.call_reach().await.unwrap(),
+        vec![PeerRef::new("carol")]
+    );
+    assert_eq!(w.nodes[0].wire.count("call_member_left_call_group"), 1);
+}
+
+/// A start waits for the call group's first standing epoch (a named wait,
+/// never a refusal), and a node its own group does not hold is not a member.
+#[tokio::test(start_paused = true)]
+async fn a_call_start_waits_for_the_call_groups_first_epoch() {
+    let w = World::new_mls(&["alice", "bob"]).await;
+    let mut spec = w.spec(0);
+    spec.key = call_key("alice", 3);
+    assert_eq!(
+        w.nodes[0].wire.join(spec.clone()).await.unwrap(),
+        JoinOutcome::Waiting {
+            cause: token::GROUP_WAITING
+        }
+    );
+    let _ = install_all(&w, 3, &["alice", "bob"]);
+    w.nodes[0].wire.retry_pending().await;
+    assert_eq!(w.nodes[0].wire.count(token::STARTED), 1);
+    // Bob's own group does not hold him: he is not a member of the call.
+    let _ = w.nodes[1].mls.as_ref().unwrap().install(
+        &room(),
+        GROUP,
+        4,
+        &group_seed(4),
+        peers(&["alice"]),
+    );
+    let mut spec = w.spec(1);
+    spec.key = call_key("bob", 4);
+    assert_eq!(
+        w.nodes[1].wire.join(spec).await.unwrap_err(),
+        CallWireError::NotAMember
+    );
 }
