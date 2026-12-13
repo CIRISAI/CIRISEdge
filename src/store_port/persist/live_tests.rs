@@ -2334,3 +2334,63 @@ async fn store_port_live_bootstrap_hints_are_the_genesis_seats_and_empty_before_
     let got = pre.store.bootstrap_hints().await.expect("answers");
     assert!(got.hints.is_empty() && got.skipped.is_empty());
 }
+
+/// CIRISEdge#1131: the adapter names what the required-set rule reads. Would
+/// catch a feed item without its row facts (the rule would then keep the
+/// whole diff), facts that differ from the bytes' own reading, a key record
+/// not read as placed for everyone, seats not read from the bundle in force,
+/// and an own node the identities do not name.
+#[tokio::test]
+async fn store_port_live_feed_items_carry_row_facts_and_the_seats_and_identities_read() {
+    let live = open(0x7d).await;
+    let feed = whole_feed(&live.store, 64).await;
+    assert!(!feed.is_empty());
+    let mut key_records = 0;
+    for item in &feed {
+        let facts = item
+            .facts
+            .as_deref()
+            .expect("a row statement carries its facts");
+        let st = live
+            .store
+            .get(&item.statement_id)
+            .await
+            .expect("get")
+            .expect("held");
+        assert_eq!(
+            live.store.row_facts(&st.bytes).as_ref(),
+            Some(facts),
+            "the feed's facts are the bytes' own"
+        );
+        assert!(facts.names.contains(&facts.signer), "the signer is named");
+        if &*facts.family == "key:record" {
+            key_records += 1;
+            assert!(facts.everyone, "a key record is placed for everyone");
+            assert!(facts.key_plane());
+        }
+    }
+    assert!(key_records > 0, "the baked genesis cites key records");
+    let seats = live.store.serve_seats().await.expect("seats");
+    assert!(!seats.is_empty(), "the bundle in force names its seats");
+    let own = live.store.node_identities(None).await.expect("own");
+    let node = own.node.expect("the own node");
+    assert_eq!(own.names.first(), Some(&node.0));
+    let theirs = live
+        .store
+        .node_identities(Some(&seats[0]))
+        .await
+        .expect("a seat's identities");
+    assert!(theirs.names.contains(&seats[0].0));
+    let pre = open_pre_genesis(0x7e).await;
+    assert!(pre.store.serve_seats().await.expect("answers").is_empty());
+}
+
+/// Put one statement into a store as it stands (no admission door), for a
+/// witness outside this module.
+pub(crate) async fn keep_statement(store: &PersistStore, statement: &[u8]) {
+    store
+        .engine
+        .put_edition2_statement(statement, None)
+        .await
+        .expect("kept");
+}

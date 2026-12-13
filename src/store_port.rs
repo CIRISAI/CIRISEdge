@@ -769,6 +769,81 @@ pub struct FeedItem {
     /// The statement's encoded length in bytes: a row over
     /// [`plane::LARGE_ROW_BYTES`] rides the bulk plane to an offering peer.
     pub size: usize,
+    /// What the row says of whom it concerns and where it is placed
+    /// ([`StorePort::row_facts`]), read from the bytes the feed holds. `None`:
+    /// the store does not say, and the row is advertised as its audience
+    /// allows.
+    pub facts: Option<Arc<RowFacts>>,
+}
+
+/// What a row's own bytes say of who it concerns and where it is placed, for
+/// the requested-or-required rule (CC 5.2): a commons row moves to a person's
+/// node only when that node requires it. Read off the signed bytes; never a
+/// judgement of validity or audience.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RowFacts {
+    /// Placed for everyone: the stated `cohort_scope` is absent, `federation`,
+    /// `species` or `biosphere`, and the row is addressed to no one
+    /// (`for_key_id`). The commons and the key plane.
+    pub everyone: bool,
+    /// A revocation (a key revocation, an occurrence revocation, a revocation
+    /// snapshot): it spreads to every peer, required or not.
+    pub revocation: bool,
+    /// The signer's identity reference (`iss`).
+    pub signer: Arc<str>,
+    /// The family header as signed.
+    pub family: Arc<str>,
+    /// Every identity reference the row names: `iss`, `sub`, `author` and the
+    /// addressee (`for_key_id`), each once.
+    pub names: Vec<Arc<str>>,
+}
+
+impl RowFacts {
+    /// Whether the row is of the key plane (`key:*`, `identity:*`,
+    /// `ownership:*`): what proves a signer's key and whose it is.
+    #[must_use]
+    pub fn key_plane(&self) -> bool {
+        is_key_plane_family(&self.family)
+    }
+}
+
+/// Whether a family header is of the key plane: `key:*` (records,
+/// revocations), `identity:*` (occurrences, their revocations, canonical
+/// bindings) or `ownership:*` (owner bindings).
+#[must_use]
+pub fn is_key_plane_family(family: &str) -> bool {
+    family.starts_with("key:")
+        || family.starts_with("identity:")
+        || family.starts_with("ownership:")
+}
+
+/// Whether a family header is of the accord every node takes, whoever it
+/// names: accord rows and their invocations (`accord:*`), root and trust
+/// grants (`trust:*`), mesh configuration (`mesh_config:*`) and a seat's
+/// transport re-bind (`transport:*`). The genesis bundle itself is an
+/// object: it travels in the accord window of every link, not the feed.
+#[must_use]
+pub fn is_accord_family(family: &str) -> bool {
+    family.starts_with("accord:")
+        || family.starts_with("trust:")
+        || family.starts_with("mesh_config:")
+        || family.starts_with("transport:")
+}
+
+/// Whether a family header names a revocation.
+#[must_use]
+pub fn is_revocation_family(family: &str) -> bool {
+    family.contains("revocation")
+}
+
+/// The identities a node's required set is read by (CC 5.2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeIdentities {
+    /// The node.
+    pub node: Option<PeerRef>,
+    /// The node, its live owner, the person its key acts for and that
+    /// person's live devices, each once.
+    pub names: Vec<Arc<str>>,
 }
 
 /// The id of an object: exactly 32 bytes. An object is a group of statements
@@ -1255,6 +1330,37 @@ pub trait StorePort: Send + Sync + 'static {
     fn presents_disclosures(&self, bytes: &[u8]) -> bool {
         let _ = bytes;
         false
+    }
+
+    /// What a statement's bytes say of who the row concerns and where it is
+    /// placed ([`RowFacts`]). A pure read of the bytes; `None` for bytes that
+    /// are not a row statement, and the default.
+    fn row_facts(&self, bytes: &[u8]) -> Option<RowFacts> {
+        let _ = bytes;
+        None
+    }
+
+    /// **The serve seats of the bundle in force** (its `serve_nodes`). Seats
+    /// run anti-entropy over the commons among themselves; a seat offers any
+    /// other node only the rows it requires (CC 5.2). A store before genesis
+    /// answers empty. The default answers `Unavailable`: replication then
+    /// keeps the whole diff, as before this read existed.
+    async fn serve_seats(&self) -> Result<Vec<PeerRef>, PortError> {
+        Err(PortError::Unavailable(
+            "serve_seats not provided".to_owned(),
+        ))
+    }
+
+    /// **The identities `node`'s required set is read by** (CC 5.2): the node
+    /// itself, its live owner, the person its key acts for and that person's
+    /// live devices. `None` asks about this store's own node. A reading that
+    /// waits on rows answers what it could read (the node at least). The
+    /// default answers `Unavailable`.
+    async fn node_identities(&self, node: Option<&PeerRef>) -> Result<NodeIdentities, PortError> {
+        let _ = node;
+        Err(PortError::Unavailable(
+            "node_identities not provided".to_owned(),
+        ))
     }
 
     /// Whether a statement with this id is held (held rows included).

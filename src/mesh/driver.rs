@@ -38,6 +38,7 @@ use tokio::sync::{mpsc, watch};
 use super::frame::Frame;
 use super::person_rows::OfferFeed;
 use super::replicate::{Action, Event, LanePolicy, PeerSession, ReplicateConfig};
+use super::required::{self, Intake, Reach};
 use crate::store_port::{
     MayReceive, PeerRef, PortError, PutOutcome, StatementId, StorePort, WaitKind,
 };
@@ -651,9 +652,179 @@ struct Driver {
     pulse: Option<DriverPulse>,
     /// The late reader's re-wants, subscribed when the session runs.
     rewants: Option<tokio::sync::broadcast::Sender<Vec<StatementId>>>,
+    /// The link's reading of the required-set rule (CC 5.2); `None`: the
+    /// whole diff both ways.
+    reach: Option<Reach>,
+    /// What this node takes from the link, when it is not a seat.
+    intake: Option<Intake>,
+    /// When the rule was last read, in the clock's milliseconds.
+    reach_read_ms: Option<u64>,
+    /// The store changed since the rule was last read.
+    reach_stale: bool,
 }
 
 impl Driver {
+    /// Read the link's required-set rule (CC 5.2) and give it to the
+    /// session. The first reading is made before the link comes up, so no
+    /// row is advertised before it. A later one adds what joined; a link that
+    /// turned seat to seat reads the feed again from its start.
+    async fn read_reach(&mut self, first: bool) -> Result<(), Stop> {
+        self.reach_read_ms = Some(self.clock.now_ms());
+        self.reach_stale = false;
+        let got = required::read_reach(&*self.ctx.store, &self.ctx.peer).await;
+        self.ctx.counters.add(required::TOKEN_REACH_READ);
+        let Some(r) = got else {
+            if first {
+                self.ctx.counters.add(required::TOKEN_REACH_UNAVAILABLE);
+            }
+            return Ok(());
+        };
+        if first {
+            if r.full {
+                self.ctx.counters.add(required::TOKEN_REACH_SEAT_LINK);
+                self.session.set_reach(None);
+            } else {
+                self.session.set_reach(Some(r.set()));
+            }
+            self.intake = (!r.self_seat).then(|| Intake::new(r.set()));
+            self.reach = Some(r);
+            return Ok(());
+        }
+        let was_full = self.reach.as_ref().is_some_and(|o| o.full);
+        let new_of = |now: &[Arc<str>], old: Option<&[Arc<str>]>| -> Vec<Arc<str>> {
+            now.iter()
+                .filter(|n| !old.is_some_and(|o| o.contains(n)))
+                .cloned()
+                .collect()
+        };
+        let grew = new_of(&r.people, self.reach.as_ref().map(|o| o.people.as_slice()));
+        let grew_seats = new_of(&r.seats, self.reach.as_ref().map(|o| o.seats.as_slice()));
+        if r.full && !was_full {
+            self.ctx.counters.add(required::TOKEN_REACH_SEAT_LINK);
+            self.session.set_reach(None);
+            self.handle(Event::LaneChanged).await?;
+        } else if !r.full && was_full {
+            self.session.set_reach(Some(r.set()));
+        } else if !(r.full || grew.is_empty() && grew_seats.is_empty()) {
+            self.ctx.counters.add_by(
+                required::TOKEN_REACH_GREW,
+                (grew.len() + grew_seats.len()) as u64,
+            );
+            self.handle(Event::ReachGrew {
+                people: grew.clone(),
+                keys: grew_seats.clone(),
+            })
+            .await?;
+        }
+        if r.self_seat {
+            self.intake = None;
+        } else {
+            let intake = self.intake.get_or_insert_with(|| Intake::new(r.set()));
+            let again = intake.grow(&grew, &grew_seats);
+            self.reoffer(again).await?;
+        }
+        self.reach = Some(r);
+        Ok(())
+    }
+
+    /// Offer rows not taken again: a row received later names them.
+    async fn reoffer(&mut self, ids: Vec<StatementId>) -> Result<(), Stop> {
+        let store = Arc::clone(&self.ctx.store);
+        let peer = self.ctx.peer.clone();
+        let mut fetch = Vec::new();
+        let mut admitted = false;
+        for id in ids {
+            let kept = self.intake.as_mut().and_then(|i| i.take_kept(&id));
+            let Some((r, b)) = kept else {
+                fetch.push(id);
+                continue;
+            };
+            self.ctx.counters.add(required::TOKEN_KEPT_APPLIED);
+            let o = self
+                .ctx
+                .retry(|| store.apply(&peer, Arc::clone(&b), r))
+                .await?;
+            admitted |= matches!(o, PutOutcome::Admitted);
+        }
+        if admitted {
+            self.admitted.bump();
+            self.handle(Event::StoreChanged).await?;
+        }
+        if fetch.is_empty() {
+            return Ok(());
+        }
+        self.ctx
+            .counters
+            .add_by(required::TOKEN_REOFFERED, fetch.len() as u64);
+        let entries = fetch.into_iter().map(|id| (id, 0u8)).collect();
+        self.handle(Event::Offer { entries }).await
+    }
+
+    /// A `Have` without the ids this node did not take on this link. `None`
+    /// when nothing is left of the frame.
+    fn without_not_required(&self, f: Frame) -> Option<Frame> {
+        let (Some(intake), Frame::Have { entries }) = (&self.intake, &f) else {
+            return Some(f);
+        };
+        if intake.skipped_len() == 0 || entries.iter().all(|e| intake.wants(&StatementId(e.id.0))) {
+            return Some(f);
+        }
+        let kept: Vec<_> = entries
+            .iter()
+            .filter(|e| intake.wants(&StatementId(e.id.0)))
+            .copied()
+            .collect();
+        self.ctx.counters.add_by(
+            required::TOKEN_HAVE_NOT_REQUIRED,
+            (entries.len() - kept.len()) as u64,
+        );
+        (!kept.is_empty()).then_some(Frame::Have { entries: kept })
+    }
+
+    /// The rows held about `identity` on the key plane that the peer may
+    /// receive (the store's own audience read), with their signers: the
+    /// proofs of a signer of what the peer is sent.
+    async fn rows_about(&self, identity: &str) -> Event<'static> {
+        let s = &*self.ctx.store;
+        let mut entries: Vec<(StatementId, u8)> = Vec::new();
+        let mut signers: Vec<Arc<str>> = Vec::new();
+        let mut cursor: Option<crate::store_port::RowId> = None;
+        for _ in 0..required::PROOF_PAGES {
+            let Ok(page) = s
+                .person_rows(
+                    identity,
+                    &self.ctx.peer,
+                    required::PROOF_PAGE,
+                    cursor.as_ref(),
+                )
+                .await
+            else {
+                self.ctx.counters.add(required::TOKEN_PROOF_UNAVAILABLE);
+                break;
+            };
+            for row in &page.rows {
+                if !crate::store_port::is_key_plane_family(&row.family) {
+                    continue;
+                }
+                for sid in &row.statements {
+                    entries.push((*sid, row.class));
+                    if let Ok(Some(st)) = s.get(sid).await {
+                        if let Some(f) = s.row_facts(&st.bytes) {
+                            if &*f.signer != identity && !signers.contains(&f.signer) {
+                                signers.push(f.signer);
+                            }
+                        }
+                    }
+                }
+            }
+            match page.next {
+                Some(n) if cursor != Some(n) => cursor = Some(n),
+                _ => break,
+            }
+        }
+        Event::Advertise { entries, signers }
+    }
+
     /// Feed one event and carry out everything it sets going, in order.
     async fn handle(&mut self, ev: Event<'_>) -> Result<(), Stop> {
         let mut queue: VecDeque<Action> = self.session.on(ev).into();
@@ -870,20 +1041,66 @@ impl Driver {
                 }
                 Ok(events)
             }
+            Action::RowsAbout { identity } => Ok(vec![self.rows_about(&identity).await]),
             Action::Apply {
                 row_id,
                 statement_id,
                 bytes,
+                wanted,
             } => {
+                // CC 5.2: a row placed for everyone is taken from an
+                // automatic `Have` only when this node requires it or asked
+                // for it. Judged before the door: no verify, no write.
+                let mut again = Vec::new();
+                if wanted {
+                    if let Some(intake) = self.intake.as_mut() {
+                        let facts = s.row_facts(&bytes);
+                        let mut full = false;
+                        let take = intake.take_row(
+                            statement_id,
+                            Some((row_id, &bytes)),
+                            facts.as_ref(),
+                            &mut again,
+                            &mut full,
+                        );
+                        if full {
+                            self.ctx.counters.add(required::TOKEN_SIGNERS_FULL);
+                        }
+                        if !take {
+                            return Ok(vec![Event::NotRequired { statement_id }]);
+                        }
+                    }
+                }
                 let outcome = self
                     .ctx
                     .retry(|| s.apply(&peer, Arc::clone(&bytes), row_id))
                     .await?;
-                let admitted = matches!(outcome, PutOutcome::Admitted);
+                let mut admitted = matches!(outcome, PutOutcome::Admitted);
                 let mut events = vec![Event::Applied {
                     statement_id,
                     outcome,
                 }];
+                // The rows not taken that this one names: applied from the
+                // bytes kept, or else wanted again.
+                let mut fetch = Vec::new();
+                for id in again {
+                    let kept = self.intake.as_mut().and_then(|i| i.take_kept(&id));
+                    let Some((r, b)) = kept else {
+                        fetch.push(id);
+                        continue;
+                    };
+                    self.ctx.counters.add(required::TOKEN_KEPT_APPLIED);
+                    let o = self.ctx.retry(|| s.apply(&peer, Arc::clone(&b), r)).await?;
+                    admitted |= matches!(o, PutOutcome::Admitted);
+                }
+                if !fetch.is_empty() {
+                    self.ctx
+                        .counters
+                        .add_by(required::TOKEN_REOFFERED, fetch.len() as u64);
+                    events.push(Event::Offer {
+                        entries: fetch.into_iter().map(|id| (id, 0u8)).collect(),
+                    });
+                }
                 if admitted {
                     self.admitted.bump();
                     events.push(Event::StoreChanged);
@@ -978,12 +1195,15 @@ impl Driver {
         let mut shutdown_gone = false;
         let mut changed_gone = false;
         let mut dirty = false;
-        let started = self
-            .handle(Event::LinkUp {
-                now_ms: clock.now_ms(),
-            })
-            .await;
-        let mut stop = started.err();
+        let mut stop = self.read_reach(true).await.err();
+        if stop.is_none() {
+            stop = self
+                .handle(Event::LinkUp {
+                    now_ms: clock.now_ms(),
+                })
+                .await
+                .err();
+        }
         if stop.is_none() {
             if let Some(r) = link_rate.as_mut() {
                 let rate = *r.borrow_and_update();
@@ -1000,6 +1220,9 @@ impl Driver {
             if let Some(o) = offers.as_ref() {
                 let owed = o.book.take(&self.ctx.peer, clock.now_ms());
                 if !owed.is_empty() {
+                    if let Some(i) = self.intake.as_mut() {
+                        i.requested(owed.iter().map(|(id, _)| *id));
+                    }
                     stop = self.handle(Event::Offer { entries: owed }).await.err();
                 }
             }
@@ -1043,7 +1266,7 @@ impl Driver {
                     match f {
                         Some(f) => {
                             let now_ms = clock.now_ms();
-                            let f = self.without_final(f);
+                            let f = self.without_final(f).and_then(|f| self.without_not_required(f));
                             if let Some(f) = f {
                                 stop = self.handle(Event::Frame { frame: &f, now_ms }).await.err();
                             }
@@ -1082,6 +1305,9 @@ impl Driver {
                                 .map(|o| o.book.take(&self.ctx.peer, now_ms))
                                 .unwrap_or_default();
                             if !entries.is_empty() {
+                                if let Some(i) = self.intake.as_mut() {
+                                    i.requested(entries.iter().map(|(id, _)| *id));
+                                }
                                 stop = self.handle(Event::Offer { entries }).await.err();
                             }
                         }
@@ -1114,7 +1340,16 @@ impl Driver {
             }
             if dirty {
                 dirty = false;
+                self.reach_stale = true;
                 stop = self.handle(Event::StoreChanged).await.err();
+            }
+            if stop.is_none() && self.reach_stale && self.reach.is_some() {
+                let due = self
+                    .reach_read_ms
+                    .is_none_or(|t| clock.now_ms() >= t.saturating_add(required::REACH_REFRESH_MS));
+                if due {
+                    stop = self.read_reach(false).await.err();
+                }
             }
             let held_class = self.held_read.as_ref().map(|(class, _, _)| *class);
             let waiting = held_class.is_some_and(|class| self.page_must_wait(class));
@@ -1264,6 +1499,10 @@ pub async fn run_peer(
         offers: cfg.offers,
         pulse: cfg.pulse,
         rewants: cfg.rewants,
+        reach: None,
+        intake: None,
+        reach_read_ms: None,
+        reach_stale: false,
     };
     driver
         .run(frames_in, frames_out, changed, clock, cfg.tick_ms, shutdown)
@@ -1284,7 +1523,7 @@ mod tests {
     use crate::mesh::replicate::TOKEN_ROW_REFUSED;
     use crate::store_port::mem::{IdRule, MemStore};
     use crate::store_port::{
-        Audience, Cursor, MayReceive, Page, RowId, Statement, StatementId, StorePort,
+        Audience, Cursor, MayReceive, Page, RowFacts, RowId, Statement, StatementId, StorePort,
     };
     use async_trait::async_trait;
     use std::collections::BTreeSet;
@@ -2854,6 +3093,562 @@ mod tests {
         })
         .await;
         assert_eq!(rows_in(&l, late.0), 1, "served once");
+        let _ = link.stop.send(true);
+    }
+
+    // ------------------------------------------- the required set (#1131)
+
+    fn facts(everyone: bool, signer: &str, names: &[&str], family: &str) -> RowFacts {
+        RowFacts {
+            everyone,
+            revocation: false,
+            signer: Arc::from(signer),
+            family: Arc::from(family),
+            names: names.iter().map(|n| Arc::from(*n)).collect(),
+        }
+    }
+
+    /// Put a row with these facts at `n`'s store; its ids.
+    fn put_row(n: &Node, f: &RowFacts, body: &str) -> (StatementId, RowId) {
+        n.put(&crate::store_port::mem::facts_bytes(f, body.as_bytes()))
+    }
+
+    fn haves_naming(log: &Log, to: &PeerRef, id: StatementId) -> usize {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, f)| {
+                t == to && matches!(f, Frame::Have { entries } if entries.iter().any(|e| e.id.0 == id.0))
+            })
+            .count()
+    }
+
+    /// A seat `S` and a fresh device `D` (no contacts, no rooms) whose owner
+    /// the seat can read. Both name the one seat.
+    fn seat_and_device() -> (Node, Node) {
+        let (s, d) = (node("urn:seat"), node("urn:device"));
+        for n in [&s, &d] {
+            n.mem.set_serve_seats(vec![s.peer.clone()]);
+        }
+        s.mem.set_own_node(s.peer.clone(), &[]);
+        s.mem.set_node_identities(d.peer.clone(), &["urn:owner"]);
+        d.mem.set_own_node(d.peer.clone(), &["urn:owner"]);
+        (s, d)
+    }
+
+    /// CIRISEdge#1131, the field shape: a fresh device linked to a seat that
+    /// holds 300 federation key records from 300 authors ends holding only
+    /// its required set: its own record, its owner's, the seat's, a
+    /// revocation and its signer's record, a row it may receive and the key
+    /// record that proves that row's signer (so it holds no row whose signer
+    /// it cannot prove). The seat sends no `Have` for any other of the 300,
+    /// and none crosses the link.
+    /// Would catch the whole-tier diff the 47 rebuild ran (17,757 statements
+    /// on a phone in 44 minutes).
+    #[tokio::test]
+    async fn a_fresh_device_linked_to_a_seat_ends_holding_only_its_required_set() {
+        let (s, d) = seat_and_device();
+        let mut tier = Vec::new();
+        for i in 0..300 {
+            let a = format!("urn:author{i}");
+            tier.push(put_row(&s, &facts(true, &a, &[&a], "key:record"), "rec").0);
+        }
+        let own = put_row(
+            &s,
+            &facts(true, "urn:device", &["urn:device"], "key:record"),
+            "rec",
+        )
+        .0;
+        let owner = put_row(
+            &s,
+            &facts(true, "urn:owner", &["urn:owner"], "key:record"),
+            "rec",
+        )
+        .0;
+        let seat = put_row(
+            &s,
+            &facts(true, "urn:seat", &["urn:seat"], "key:record"),
+            "rec",
+        )
+        .0;
+        let mut rev = facts(true, "urn:author7", &["urn:author7"], "key:revocation");
+        rev.revocation = true;
+        let rev = put_row(&s, &rev, "rev").0;
+        // A row the device may receive (its audience decides), signed by a
+        // key the device has no record of, and that key's record.
+        let signer_rec = facts(true, "urn:writer", &["urn:writer"], "key:record");
+        let (proof, proof_row) = put_row(&s, &signer_rec, "rec");
+        s.mem.set_person_rows(
+            "urn:writer",
+            vec![crate::store_port::PersonRowOut {
+                row: proof_row,
+                family: Arc::from("key:record"),
+                statements: vec![proof],
+                class: 0,
+            }],
+        );
+        let room = put_row(
+            &s,
+            &facts(false, "urn:writer", &["urn:writer"], "chat:message"),
+            "hi",
+        )
+        .0;
+        let l = log();
+        let link = connect(&s, &d, 64, Some(&l), (None, None));
+        // The revocation's signer is proven too: its key record is required.
+        let want: BTreeSet<StatementId> = [own, owner, seat, rev, tier[7], proof, room].into();
+        until("the device holds its required set", || d.ids() == want).await;
+        // Several re-advertise passes (200 ms apart): still nothing more.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(d.ids(), want, "the device holds exactly its required set");
+        for id in &tier {
+            if *id == tier[7] {
+                continue;
+            }
+            assert_eq!(haves_naming(&l, &d.peer, *id), 0, "a Have named a tier row");
+            assert_eq!(rows_in(&l, *id), 0, "a tier row crossed");
+        }
+        assert!(
+            s.counters
+                .get(crate::mesh::replicate::TOKEN_ADVERTISE_NOT_REQUIRED)
+                >= 300
+        );
+        assert!(
+            s.counters
+                .get(crate::mesh::replicate::TOKEN_ADVERTISE_PROOF_SIGNER)
+                >= 1
+        );
+        // A proof that came before the row it proves was kept and applied
+        // from memory: no row crossed twice.
+        for id in &want {
+            assert!(rows_in(&l, *id) <= 1, "a row crossed twice");
+        }
+        let _ = link.stop.send(true);
+    }
+
+    /// Seat to seat stays the whole diff: two seats converge on the full
+    /// tier, both ways.
+    #[tokio::test]
+    async fn two_seats_converge_on_the_whole_tier() {
+        let (s1, s2) = (node("urn:seat1"), node("urn:seat2"));
+        for n in [&s1, &s2] {
+            n.mem
+                .set_serve_seats(vec![s1.peer.clone(), s2.peer.clone()]);
+            n.mem.set_own_node(n.peer.clone(), &[]);
+        }
+        for i in 0..100 {
+            let a = format!("urn:a{i}");
+            put_row(&s1, &facts(true, &a, &[&a], "key:record"), "rec");
+            let b = format!("urn:b{i}");
+            put_row(&s2, &facts(true, &b, &[&b], "identity:occurrence"), "occ");
+        }
+        let link = connect(&s1, &s2, 64, None, (None, None));
+        until("both seats hold all 200", || {
+            s1.ids().len() == 200 && s2.ids().len() == 200
+        })
+        .await;
+        assert_eq!(s1.ids(), s2.ids());
+        assert_eq!(
+            s1.counters
+                .get(crate::mesh::replicate::TOKEN_ADVERTISE_NOT_REQUIRED),
+            0
+        );
+        assert_eq!(s1.counters.get(required::TOKEN_REACH_SEAT_LINK), 1);
+        let _ = link.stop.send(true);
+    }
+
+    /// A device with a contact still gets that contact's identity rows: the
+    /// seat does not advertise them (the device's set does not name the
+    /// contact), and PERSON_ROWS offers them, so the device asks and takes
+    /// them.
+    #[tokio::test]
+    async fn a_contacts_rows_offered_by_person_rows_are_taken() {
+        use crate::mesh::person_rows::OfferBook;
+        let (s, d) = seat_and_device();
+        let c = put_row(
+            &s,
+            &facts(true, "urn:contact", &["urn:contact"], "key:record"),
+            "rec",
+        )
+        .0;
+        let book = OfferBook::new();
+        let wake = book.session_up(&s.peer);
+        *d.offers.lock().unwrap() = Some(OfferFeed {
+            book: Arc::clone(&book),
+            wake,
+        });
+        let l = log();
+        let link = connect(&s, &d, 64, Some(&l), (None, None));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!d.ids().contains(&c), "not advertised: not required");
+        assert_eq!(haves_naming(&l, &d.peer, c), 0);
+        book.offer(&s.peer, &[(c, 0)], 0);
+        until("the device holds the contact's record", || {
+            d.ids().contains(&c)
+        })
+        .await;
+        assert_eq!(
+            d.counters
+                .get(crate::mesh::replicate::TOKEN_ROW_NOT_REQUIRED),
+            0
+        );
+        let _ = link.stop.send(true);
+    }
+
+    /// A device fetching a stranger `K` by PERSON_ROWS (`fetch_person_from`)
+    /// ends holding `K`'s rows of every family offered, though none names an
+    /// identity of the device: asked for is required.
+    #[tokio::test]
+    async fn a_device_fetching_a_stranger_by_person_rows_holds_the_strangers_rows() {
+        use crate::mesh::person_rows::OfferBook;
+        let (s, d) = seat_and_device();
+        let k: Vec<StatementId> = [
+            "key:record",
+            "identity:occurrence",
+            "scores:test",
+            "consent:.kind",
+        ]
+        .iter()
+        .map(|fam| put_row(&s, &facts(true, "urn:k", &["urn:k"], fam), fam).0)
+        .collect();
+        let book = OfferBook::new();
+        let wake = book.session_up(&s.peer);
+        *d.offers.lock().unwrap() = Some(OfferFeed {
+            book: Arc::clone(&book),
+            wake,
+        });
+        let link = connect(&s, &d, 64, None, (None, None));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            k.iter().all(|id| !d.ids().contains(id)),
+            "not required unasked"
+        );
+        let offered: Vec<(StatementId, u8)> = k.iter().map(|id| (*id, 0)).collect();
+        book.offer(&s.peer, &offered, 0);
+        until("the device holds every row of the stranger", || {
+            k.iter().all(|id| d.ids().contains(id))
+        })
+        .await;
+        assert_eq!(
+            d.counters
+                .get(crate::mesh::replicate::TOKEN_ROW_NOT_REQUIRED),
+            0
+        );
+        let _ = link.stop.send(true);
+    }
+
+    /// Defence in depth, the receiving side: a seat that still diffs the
+    /// whole tier (a store that cannot name its seats, as an older node
+    /// does) floods a device; the device applies only its own rows, a
+    /// revocation and the record of the revocation's signer; every other tier
+    /// row crosses once and is not applied, and the repeated `Have`s for them
+    /// are not wanted again.
+    #[tokio::test]
+    async fn a_device_does_not_apply_a_tier_flood_from_a_peer_that_diffs_everything() {
+        let (old, d) = (node("urn:oldseat"), node("urn:device"));
+        d.mem.set_serve_seats(vec![PeerRef::new("urn:someseat")]);
+        d.mem.set_own_node(d.peer.clone(), &[]);
+        let mut tier = Vec::new();
+        for i in 0..50 {
+            let a = format!("urn:author{i}");
+            tier.push(put_row(&old, &facts(true, &a, &[&a], "key:record"), "rec").0);
+        }
+        let own = put_row(
+            &old,
+            &facts(true, "urn:device", &["urn:device"], "key:record"),
+            "r",
+        )
+        .0;
+        let mut rev = facts(true, "urn:author3", &["urn:author3"], "key:revocation");
+        rev.revocation = true;
+        let rev = put_row(&old, &rev, "rev").0;
+        let l = log();
+        let link = connect(&old, &d, 64, Some(&l), (None, None));
+        // The revocation's signer's record is its proof, and is taken.
+        let want: BTreeSet<StatementId> = [own, rev, tier[3]].into();
+        until("the device holds its own record and the revocation", || {
+            d.ids() == want
+        })
+        .await;
+        until("every other tier row was judged", || {
+            d.counters
+                .get(crate::mesh::replicate::TOKEN_ROW_NOT_REQUIRED)
+                >= 49
+        })
+        .await;
+        // Re-advertise passes (200 ms apart) repeat the Haves.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(d.ids(), want, "no other tier row was applied");
+        for id in &tier {
+            assert_eq!(rows_in(&l, *id), 1, "a tier row crossed more than once");
+        }
+        assert!(d.counters.get(required::TOKEN_HAVE_NOT_REQUIRED) > 0);
+        let _ = link.stop.send(true);
+    }
+
+    /// Script `identity`'s key-plane rows as the seat's `person_rows` answers
+    /// them.
+    fn person_key_plane(n: &Node, identity: &str, rows: &[(StatementId, RowId, &str)]) {
+        n.mem.set_person_rows(
+            identity,
+            rows.iter()
+                .map(|(sid, rid, fam)| crate::store_port::PersonRowOut {
+                    row: *rid,
+                    family: Arc::from(*fam),
+                    statements: vec![*sid],
+                    class: 0,
+                })
+                .collect(),
+        );
+    }
+
+    /// What a server needs a non-seat device to get without asking
+    /// (CIRISEdge#1131 review), over a seat:
+    /// - the accord: a halt invocation and a mesh config row, written at the
+    ///   seat after the link is up, naming none of the device's identities;
+    /// - the seat's own occurrence (its key plane), but not a seat row of
+    ///   another family;
+    /// - the owner's key record and ownership row authored by ANOTHER of the
+    ///   owner's nodes;
+    /// - a consent row of the owner naming contact `C`, with `C`'s key record
+    ///   and occurrence (the parties a row of the device's person names are
+    ///   proven), and later the revocation of `C`'s key;
+    /// - a contact request addressed to the owner from a stranger `K` never
+    ///   seen, with `K`'s key record, so the request reads as proven;
+    /// - a revocation of a key the device holds a record of.
+    #[tokio::test]
+    async fn a_device_gets_the_accord_its_owners_parties_and_their_revocations_unasked() {
+        let (s, d) = seat_and_device();
+        let other_node = "urn:owner-node2";
+        let owner_rec = put_row(
+            &s,
+            &facts(true, other_node, &[other_node, "urn:owner"], "key:record"),
+            "o",
+        )
+        .0;
+        let ownership = put_row(
+            &s,
+            &facts(
+                true,
+                other_node,
+                &[other_node, "urn:owner"],
+                "ownership:.relation:.target_kind:.version",
+            ),
+            "own",
+        )
+        .0;
+        let seat_occ = put_row(
+            &s,
+            &facts(true, "urn:seat", &["urn:seat"], "identity:occurrence"),
+            "occ",
+        )
+        .0;
+        let seat_other = put_row(
+            &s,
+            &facts(true, "urn:seat", &["urn:seat"], "receipt:.kind"),
+            "rcpt",
+        )
+        .0;
+        let consent = put_row(
+            &s,
+            &facts(true, "urn:owner", &["urn:owner", "urn:c"], "consent:.kind"),
+            "c",
+        )
+        .0;
+        let (c_rec, c_rec_row) =
+            put_row(&s, &facts(true, "urn:c", &["urn:c"], "key:record"), "rec");
+        let (c_occ, c_occ_row) = put_row(
+            &s,
+            &facts(true, "urn:c", &["urn:c"], "identity:occurrence"),
+            "occ",
+        );
+        person_key_plane(
+            &s,
+            "urn:c",
+            &[
+                (c_rec, c_rec_row, "key:record"),
+                (c_occ, c_occ_row, "identity:occurrence"),
+            ],
+        );
+        let c_post = put_row(&s, &facts(true, "urn:c", &["urn:c"], "scores:test"), "post").0;
+        // Addressed to the owner: not placed for everyone.
+        let request = put_row(
+            &s,
+            &facts(false, "urn:k", &["urn:k", "urn:owner"], "consent:.kind"),
+            "req",
+        )
+        .0;
+        let (k_rec, k_rec_row) =
+            put_row(&s, &facts(true, "urn:k", &["urn:k"], "key:record"), "rec");
+        person_key_plane(&s, "urn:k", &[(k_rec, k_rec_row, "key:record")]);
+        let link = connect(&s, &d, 64, None, (None, None));
+        let mut want: BTreeSet<StatementId> = [
+            owner_rec, ownership, seat_occ, consent, c_rec, c_occ, request, k_rec,
+        ]
+        .into();
+        until(
+            "the device holds its owner's rows, the parties and their proofs",
+            || want.is_subset(&d.ids()),
+        )
+        .await;
+        // Written at the seat while the link is up.
+        let halt = put_row(
+            &s,
+            &facts(
+                true,
+                "urn:steward",
+                &["urn:steward"],
+                "accord:invoke:constitutional:.halt_id",
+            ),
+            "halt",
+        )
+        .0;
+        let config = put_row(
+            &s,
+            &facts(true, "urn:steward", &["urn:steward"], "mesh_config:{key}"),
+            "cfg",
+        )
+        .0;
+        let mut revoked = facts(true, "urn:c", &["urn:c"], "key:revocation");
+        revoked.revocation = true;
+        let revocation = put_row(&s, &revoked, "rev").0;
+        want.extend([halt, config, revocation]);
+        until("the accord and the revocation reach the device", || {
+            want.is_subset(&d.ids())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let held = d.ids();
+        assert!(
+            !held.contains(&seat_other),
+            "a seat row off the key plane is not required"
+        );
+        assert!(
+            !held.contains(&c_post),
+            "a party's rows off the key plane are not required"
+        );
+        let _ = link.stop.send(true);
+    }
+
+    /// The receiving side never refuses a revocation, whoever sent it and
+    /// whatever it names (a key whose revocation is missing reads as live:
+    /// it fails open). A device with no reach to the key still takes it.
+    #[tokio::test]
+    async fn a_device_never_refuses_a_revocation_from_an_automatic_have() {
+        let (old, d) = (node("urn:oldseat"), node("urn:device"));
+        d.mem.set_serve_seats(vec![PeerRef::new("urn:someseat")]);
+        d.mem.set_own_node(d.peer.clone(), &[]);
+        let mut revs = Vec::new();
+        for (i, fam) in [
+            "key:revocation",
+            "identity:occurrence_revocation",
+            "key:revocation_snapshot",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let who = format!("urn:stranger{i}");
+            let mut f = facts(true, &who, &[&who], fam);
+            f.revocation = crate::store_port::is_revocation_family(fam);
+            assert!(f.revocation);
+            revs.push(put_row(&old, &f, "rev").0);
+        }
+        let link = connect(&old, &d, 64, None, (None, None));
+        until("every revocation is held", || {
+            revs.iter().all(|r| d.ids().contains(r))
+        })
+        .await;
+        assert_eq!(
+            d.counters
+                .get(crate::mesh::replicate::TOKEN_ROW_NOT_REQUIRED),
+            0
+        );
+        let _ = link.stop.send(true);
+    }
+
+    /// The rule holds between two nodes neither of which is a listed seat (a
+    /// harness canonical): each offers the other only what it requires.
+    #[tokio::test]
+    async fn two_non_seats_offer_each_other_only_what_each_requires() {
+        let (a, b) = (node("urn:a"), node("urn:b"));
+        for n in [&a, &b] {
+            n.mem.set_serve_seats(vec![PeerRef::new("urn:listedseat")]);
+            n.mem.set_own_node(n.peer.clone(), &[]);
+        }
+        let mut tier = Vec::new();
+        for i in 0..40 {
+            let x = format!("urn:x{i}");
+            tier.push(put_row(&a, &facts(true, &x, &[&x], "key:record"), "rec").0);
+        }
+        let a_own = put_row(&a, &facts(true, "urn:a", &["urn:a"], "key:record"), "rec").0;
+        let b_own = put_row(&a, &facts(true, "urn:b", &["urn:b"], "key:record"), "rec").0;
+        let l = log();
+        let link = connect(&a, &b, 64, Some(&l), (None, None));
+        until("b holds its own record and a's", || {
+            b.ids().contains(&a_own) && b.ids().contains(&b_own)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        for id in &tier {
+            assert!(!b.ids().contains(id));
+            assert_eq!(haves_naming(&l, &b.peer, *id), 0);
+        }
+        let _ = link.stop.send(true);
+    }
+
+    /// The production path, CIRISEdge#1131: two nodes on the REAL persist
+    /// adapter, neither a seat of the genesis in force, linked by the driver.
+    /// The serving node holds federation key records of five other nodes;
+    /// the device ends holding the serving node's own record (its peer's) and
+    /// none of the five: not advertised, not sent, each skip counted.
+    #[tokio::test]
+    async fn live_a_non_seat_device_on_the_persist_adapter_receives_only_its_required_set() {
+        use crate::store_port::persist::live_tests::real_node;
+        let (s, d) = (real_node(0xe0).await, real_node(0xe1).await);
+        let mut tier = Vec::new();
+        for seed in 0xe2..0xe7u8 {
+            let x = real_node(seed).await;
+            crate::store_port::persist::live_tests::keep_statement(&s.store, &x.record).await;
+            tier.push(StatementId(
+                ciris_persist::federation::edition2::receipts::statement_id_of(&x.record).unwrap(),
+            ));
+        }
+        let seats = s.store.serve_seats().await.expect("the seats read");
+        assert!(!seats.contains(&PeerRef::new(&s.key)) && !seats.contains(&PeerRef::new(&d.key)));
+        let as_node = |n: &crate::store_port::persist::live_tests::RealNode| {
+            let mut x = node(&n.key);
+            x.port = n.store.clone();
+            x
+        };
+        let (sn, dn) = (as_node(&s), as_node(&d));
+        let s_rec = StatementId(
+            ciris_persist::federation::edition2::receipts::statement_id_of(&s.record).unwrap(),
+        );
+        let held = |id: StatementId| {
+            let st = d.store.clone();
+            async move { st.get(&id).await.unwrap().is_some() }
+        };
+        assert!(!held(s_rec).await);
+        let l = log();
+        let link = connect(&sn, &dn, 64, Some(&l), (None, None));
+        for _ in 0..2_000 {
+            if held(s_rec).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(held(s_rec).await, "the device holds its peer's key record");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        for id in &tier {
+            assert!(!held(*id).await, "a stranger's record is not required");
+            assert_eq!(haves_naming(&l, &dn.peer, *id), 0, "nor advertised");
+            assert_eq!(rows_in(&l, *id), 0, "nor sent");
+        }
+        assert!(
+            sn.counters
+                .get(crate::mesh::replicate::TOKEN_ADVERTISE_NOT_REQUIRED)
+                >= 5
+        );
         let _ = link.stop.send(true);
     }
 }
