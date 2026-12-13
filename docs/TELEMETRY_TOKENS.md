@@ -602,6 +602,17 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_readvertise_ids_slice` | `src/mesh/replicate.rs` |
 | `mesh_readvertise_ids_young` | `src/mesh/replicate.rs` |
 | `mesh_readvertise_pass` | `src/mesh/replicate.rs` |
+| `mesh_relief_candidates_unavailable` | `src/mesh/relief.rs` |
+| `mesh_relief_pull_shed` | `src/mesh/relief.rs` |
+| `mesh_relief_referral_empty` | `src/mesh/relief.rs` |
+| `mesh_relief_referral_malformed` | `src/mesh/relief.rs` |
+| `mesh_relief_referral_received` | `src/mesh/relief.rs` |
+| `mesh_relief_referral_repeat_held` | `src/mesh/relief.rs` |
+| `mesh_relief_referral_rows_offered` | `src/mesh/relief.rs` |
+| `mesh_relief_referred` | `src/mesh/relief.rs` |
+| `mesh_relief_slot_report` | `src/mesh/relief.rs` |
+| `mesh_relief_slot_stale` | `src/mesh/relief.rs` |
+| `mesh_relief_supply_short` | `src/mesh/relief.rs` |
 | `mesh_rep` | `src/store_port/persist/live_call.rs` |
 | `mesh_request` | `src/mesh/frame.rs` |
 | `mesh_request_answer_again` | `src/mesh/request.rs` |
@@ -628,6 +639,14 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_request_reissued` | `src/mesh/node/fold.rs` |
 | `mesh_request_reproven` | `src/mesh/request.rs` |
 | `mesh_response` | `src/mesh/frame.rs` |
+| `mesh_revocation_check` | `src/mesh/relief.rs` |
+| `mesh_revocation_check_no_source` | `src/mesh/relief.rs` |
+| `mesh_revocation_check_one_source` | `src/mesh/relief.rs` |
+| `mesh_revocation_ids_malformed` | `src/mesh/relief.rs` |
+| `mesh_revocation_ids_offered` | `src/mesh/relief.rs` |
+| `mesh_revocation_ids_served` | `src/mesh/relief.rs` |
+| `mesh_revocation_source_refused` | `src/mesh/relief.rs` |
+| `mesh_revocation_source_unanswered` | `src/mesh/relief.rs` |
 | `mesh_rooms_events_dropped` | `src/mesh/node.rs` |
 | `mesh_rooms_tick_failed` | `src/mesh/node.rs` |
 | `mesh_rooms_voice_grants_dropped` | `src/mesh/node.rs` |
@@ -687,7 +706,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_shape_offer_malformed` | `src/mesh/shape/cell.rs` |
 | `mesh_shape_peer_unshaped` | `src/mesh/peer.rs` |
 | `mesh_shape_policy_changed` | `src/mesh/shape/book.rs` |
-| `mesh_shape_referral_skipped` | `src/mesh/node.rs` |
+| `mesh_shape_referral_bare` | `src/mesh/relief.rs` |
 | `mesh_shape_referred` | `src/mesh/shape/book.rs` |
 | `mesh_shape_refused_at_bound` | `src/mesh/shape/book.rs` |
 | `mesh_shape_refused_by_peer` | `src/mesh/shape/book.rs` |
@@ -904,4 +923,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-895 tokens.
+914 tokens.

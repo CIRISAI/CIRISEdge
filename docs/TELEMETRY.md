@@ -72,6 +72,25 @@ at `ae8f53ac`. Every token here is a name the code books; nothing is added for t
 | `mesh_readvertise_ids_slice` | `src/mesh/replicate.rs` | Count (by amount): ids a repeating pass sent from its slice of the old range (classes 1 and 2). |
 | `mesh_readvertise_ids_young` | `src/mesh/replicate.rs` | Count (by amount): ids a repeating pass sent from the YOUNG range: class 0 in full, and rows added since the previous pass began. |
 | `mesh_readvertise_pass` | `src/mesh/replicate.rs` | Count: one repeating re-advertisement pass began. Each pass re-reads the feed from its start, so this makes the cost visible. |
+| `mesh_relief_candidates_unavailable` | `src/mesh/node/relief.rs` | Count: the store could not list its relay candidates (`relay_candidates` answered an error, `Unavailable` until persist 62.12.0). Only the roster's serve seats are named until the next refresh, 60 s on. Node scope. |
+| `mesh_relief_pull_shed` | `src/mesh/replicate.rs` | Count: a class 2 want answered with a `Miss` because the seat-relief lever is on (`MeshHandle::set_seat_relief`); a referral follows the batch's misses. Classes 0 and 1 are never shed. |
+| `mesh_relief_referral_empty` | `src/mesh/node/relief.rs` | Count: a refusal that may refer found no eligible node with a usable route and the rows the asker may have, so it went bare. Node scope. |
+| `mesh_relief_referral_malformed` | `src/mesh/node/relief.rs` | Count: a `Busy` from this peer carried a payload that is not a well-formed `CSRI` referral; it was dropped. |
+| `mesh_relief_referral_received` | `src/mesh/node/relief.rs` | Count: a `CSRI` referral from this peer was kept (the last per peer, at most 256 peers). |
+| `mesh_relief_referral_repeat_held` | `src/mesh/node/relief.rs` | Count: an asker already referred inside the last 600 s got a bare refusal (one referral per asker per window). Node scope. |
+| `mesh_relief_referral_rows_offered` | `src/mesh/node/relief.rs` | Count (by amount): ids a received referral named that this node lacks, offered to the referring peer's replication session to be wanted. |
+| `mesh_relief_referred` | `src/mesh/node/relief.rs` | Count: a refusal (request-plane `Busy`, a shed pull, or a shaping `off`) sent to this peer carried a referral naming one to three nodes. |
+| `mesh_relief_slot_report` | `src/mesh/node/relief.rs` | Count: a peer's free-slot report was kept in the referrer's table (bounded at 4,096; a report older than 600 s makes no node eligible). Node scope. |
+| `mesh_relief_slot_stale` | `src/mesh/node/relief.rs` | Count (by amount): reports older than 600 s pruned from the referrer's table on the 60 s tick. Node scope. |
+| `mesh_relief_supply_short` | `src/mesh/node/relief.rs` | Count: a referral was built while under a third of the eligible slots were on homes or servers (the informative supply rule; `MeshHandle::relief_supply_milli` reads the share). Nothing is refused for it. Node scope. |
+| `mesh_revocation_check` | `src/mesh/node/relief.rs` | Count: a revocation check ran (every 15 min by default, `MeshConfig::relief.revocation_check_interval_ms`; 0 turns it off). Node scope. |
+| `mesh_revocation_check_no_source` | `src/mesh/node/relief.rs` | Count: a revocation check found no attributed source to ask. Node scope. |
+| `mesh_revocation_check_one_source` | `src/mesh/node/relief.rs` | Count: a revocation check could ask only one source, not the two the rule wants (a reachable serve seat and a peer). Node scope. |
+| `mesh_revocation_ids_malformed` | `src/mesh/node/relief.rs` | Count: a revocation-ids request or answer that does not decode (`CRVQ`/`CRVA`); the request is refused, the answer dropped. |
+| `mesh_revocation_ids_offered` | `src/mesh/node/relief.rs` | Count (by amount): revocation ids a source listed that this node lacks, offered to that source's replication session to be wanted. |
+| `mesh_revocation_ids_served` | `src/mesh/node/relief.rs` | Count: a page of revocation ids served to a checking peer. Node scope. |
+| `mesh_revocation_source_refused` | `src/mesh/node/relief.rs` | Count: this source refused the revocation-ids request (an old peer with no handler); the check goes on with its other source. |
+| `mesh_revocation_source_unanswered` | `src/mesh/node/relief.rs` | Count: this source answered the revocation-ids request `Busy` or not at all within 30 s. |
 | `mesh_row_admitted` | `src/mesh/replicate.rs` | Count: the store admitted a received row. |
 | `mesh_row_duplicate` | `src/mesh/replicate.rs` | Count: a `Row` with the same id and the same bytes as one being applied, or a late second copy of a row this session already took (the peer served two Wants for it). Not a fault and not unsolicited. |
 | `mesh_row_header_variant` | `src/mesh/replicate.rs` | Count: a `Row` with the same id and different bytes; both go to the store. |
@@ -86,7 +105,9 @@ at `ae8f53ac`. Every token here is a name the code books; nothing is added for t
 | `mesh_row_unsolicited` | `src/mesh/replicate.rs` | Count: a `Row` arrived that this session had not wanted. |
 | `mesh_row_wait_kept` | `src/mesh/replicate.rs` | Count: a statement the store answered `Waiting` for turned out to be held (the new door keeps it and admits it by itself), so it was not wanted again. |
 | `mesh_row_waiting` | `src/mesh/replicate.rs` | Count: the store kept nothing and is waiting for something it does not hold. The statement is owed and is wanted again. Not a refusal. |
+| `mesh_shape_referral_bare` | `src/mesh/node.rs` | Count: a shaping refusal on a link that closes at once (shaped-only) went without a referral: no shaped dialler decodes `CSHR` yet, and the link is gone before a `CSRI` could follow. |
 
-The full set of tokens the library books (link bring-up, the request door, the mailbox, calls,
-the blob plane, shaping) is larger; each is a `TOKEN_*` constant or a literal beside the code
+The `mesh_relief_*`, `mesh_revocation_*` and `mesh_shape_referral_bare` rows are seat relief
+(`docs/design/SEAT_RELIEF_REFERRALS.md`). The full set of tokens the library books (link
+bring-up, the request door, the mailbox, calls, the blob plane, shaping) is larger; each is a `TOKEN_*` constant or a literal beside the code
 that books it.

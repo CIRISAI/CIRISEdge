@@ -105,8 +105,8 @@ handler) is counted and the next check asks another.
 ## Supply (informative)
 
 At least one eligible slot in three must come from a home or a server. The
-gauge `mesh_relief_supply_home_server_milli` is the share of free eligible
-slots held by `Home` and `ServeSeat` candidates. `mesh_relief_supply_short`
+gauge `MeshHandle::relief_supply_milli` is the share of free eligible slots
+on homes and servers, in thousandths. `mesh_relief_supply_short`
 counts each pick that finds it under 333.
 
 ## Counters
