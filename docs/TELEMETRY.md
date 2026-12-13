@@ -51,10 +51,11 @@ at `ae8f53ac`. Every token here is a name the code books; nothing is added for t
 | `mesh_accord_unavailable` | `src/mesh/accord.rs` | Count: the store has no accord read; nothing was sent. |
 | `mesh_accord_waiting_dropped` | `src/mesh/node.rs` | Count (by amount): accord statements still waiting after the last retry pass, dropped. |
 | `mesh_accord_window_opened` | `src/mesh/replicate.rs` | Count: an accord window was opened: one per link, by `LinkUp`. A new link reopens it with fresh counts, so the bound on windows is link admission's rate, not the session's. |
+| `mesh_advertise_commons_unnamed` | `src/mesh/replicate.rs` | Count (by amount): feed rows placed for everyone, off the key plane, that name none of this peer's required identities were advertised to it. The required-set rule narrows the key plane only; this sizes what narrowing the other families would cut. |
 | `mesh_advertise_ids_class0` | `src/mesh/replicate.rs` | Count (by amount): ids advertised to this peer that are class 0, in any phase. |
 | `mesh_advertise_ids_first_sync` | `src/mesh/replicate.rs` | Count (by amount): ids advertised to this peer before the first repeating pass: the first sync. |
 | `mesh_advertise_ids_live` | `src/mesh/replicate.rs` | Count (by amount): ids advertised to this peer after the first pass, outside any pass: new rows as they arrive, and what a new link repeats. |
-| `mesh_advertise_not_required` | `src/mesh/replicate.rs` | Count (by amount): feed rows placed for everyone (the commons and the key plane) that this peer does not require were not advertised to it: not asked about, not withheld, no `Have` (CC 5.2; a seat offers a person's node only what it requires, and seats diff the commons among themselves). |
+| `mesh_advertise_not_required` | `src/mesh/replicate.rs` | Count (by amount): key-plane feed rows placed for everyone (key records, occurrences, owner bindings) that this peer does not require were not advertised to it: not asked about, not withheld, no `Have` (CC 5.2; a peer that is not a serve seat is offered only what it requires, and a seat is offered everything). |
 | `mesh_advertise_proof_full` | `src/mesh/replicate.rs` | Count: a signer was not added to a peer's required set because the session's proof set is full; the peer asks for that person's rows itself (PERSON_ROWS). |
 | `mesh_advertise_proof_ids` | `src/mesh/replicate.rs` | Count (by amount): signer-proof rows (a signer's key records, occurrences, owner bindings) put into this peer's `Have`s. |
 | `mesh_advertise_proof_signer` | `src/mesh/replicate.rs` | Count: a signer of a row advertised to this peer joined the identities it requires, and the store's key-plane rows about that signer were read to be offered (signer proofs). |
@@ -77,11 +78,11 @@ at `ae8f53ac`. Every token here is a name the code books; nothing is added for t
 | `mesh_reach_grew` | `src/mesh/required.rs` | Count (by amount): identities joined a link's required set on a later reading (a fresh owner binding, a new device); the rows about each are offered. |
 | `mesh_reach_kept_applied` | `src/mesh/required.rs` | Count: a row not taken earlier was applied from its kept bytes (bounded) because a row received later named its identity: a proof that crossed before the row it proves does not cross twice. |
 | `mesh_reach_proof_unavailable` | `src/mesh/required.rs` | Count: reading the rows held about a signer (`person_rows`) failed; the feed walk still advertises what the peer requires. |
-| `mesh_reach_read` | `src/mesh/required.rs` | Count: a link's required set was read (at the start of the session, then at most every 30 s while the store changes). |
+| `mesh_reach_read` | `src/mesh/required.rs` | Count: a link's required set was read: at the start of the session, then while the store changes, 30 s after a row from the peer or a reading that found something new, backing off to 15 minutes. |
 | `mesh_reach_reoffered` | `src/mesh/required.rs` | Count (by amount): rows not taken earlier were wanted again because a row received later named one of their identities (its signer). |
-| `mesh_reach_seat_link` | `src/mesh/required.rs` | Count: a link between two serve seats of the bundle in force: the whole diff, both ways. |
+| `mesh_reach_seat_link` | `src/mesh/required.rs` | Count: the peer of a link is a serve seat of the bundle in force: it is advertised everything its audience allows. |
 | `mesh_reach_signers_full` | `src/mesh/required.rs` | Count: a signer was not added to what this node takes from the link, the set being full. |
-| `mesh_reach_unavailable` | `src/mesh/required.rs` | Count: the store could not name its serve seats; the link keeps the whole diff both ways. |
+| `mesh_reach_unavailable` | `src/mesh/required.rs` | Count: the store could not name its serve seats; the link keeps the whole diff both ways and the reading is tried again. |
 | `mesh_readvertise_cycle_passes` | `src/mesh/replicate.rs` | Count (by amount): how many passes the last full cycle over the old range took. Fires each time every class's slice has wrapped; a gauge in effect. |
 | `mesh_readvertise_ids` | `src/mesh/replicate.rs` | Count (by amount): the ids a repeating re-advertisement pass sent in `Have` frames, added as they go out. |
 | `mesh_readvertise_ids_slice` | `src/mesh/replicate.rs` | Count (by amount): ids a repeating pass sent from its slice of the old range (classes 1 and 2). |
@@ -91,7 +92,7 @@ at `ae8f53ac`. Every token here is a name the code books; nothing is added for t
 | `mesh_row_duplicate` | `src/mesh/replicate.rs` | Count: a `Row` with the same id and the same bytes as one being applied, or a late second copy of a row this session already took (the peer served two Wants for it). Not a fault and not unsolicited. |
 | `mesh_row_header_variant` | `src/mesh/replicate.rs` | Count: a `Row` with the same id and different bytes; both go to the store. |
 | `mesh_row_held` | `src/mesh/replicate.rs` | Count: the store kept a received row held. Not a refusal. |
-| `mesh_row_not_required` | `src/mesh/replicate.rs` | Count: a wanted row placed for everyone that this node (not a seat) neither requires nor asked for was not applied: no verify, no write. Its id is remembered and not wanted again on the link. |
+| `mesh_row_not_required` | `src/mesh/replicate.rs` | Count: a wanted key-plane row placed for everyone that this node (not a seat) neither requires nor asked for was not applied: no verify, no write. Its id is remembered and not wanted again on the link. |
 | `mesh_row_received` | `src/mesh/replicate.rs` | Count: a wanted row received from this peer. |
 | `mesh_row_received_bytes` | `src/mesh/replicate.rs` | Count (by amount): body bytes of the wanted rows received from this peer. |
 | `mesh_row_refused` | `src/mesh/replicate.rs` | Count: the store refused a received row for good. |

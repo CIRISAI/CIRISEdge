@@ -10,31 +10,49 @@ default that keeps the old whole diff; `FeedItem` gains `facts` (a store that bu
 `facts: None` or its reading). The persist adapter implements all three.
 
 ## Fixed
-- A person's node is no longer sent the whole federation tier. Only two serve seats diff the commons
-  and the key plane between them (CC 5.2). This rule also holds between two nodes that are not seats.
-  Any other peer is offered a row placed for everyone only when it requires it:
-  - the row names one of the peer's identities or this node's own (any family);
-  - it is a key-plane row (key, identity or ownership) of a seat;
-  - it is a key-plane row of a party named by a row the peer is sent because it names the peer's
-    person (a consent or a contact row);
-  - it is a key-plane row proving the signer of a row the peer is sent.
+- A person's node is no longer sent the whole key directory of the federation (CC 5.2: an automatic
+  diff is not a request). A peer that is not a serve seat is offered a key record, occurrence or
+  owner binding placed for everyone only when it requires it:
+  - the row names one of the peer's identities, one of this node's own, or a serve seat;
+  - it proves the signer of a row the peer is sent;
+  - it belongs to a party named by a row the peer is sent that names the peer's person (the other
+    side of a consent or a contact).
 
-  Every peer still gets revocations and the accord, whoever they name. The accord here means the
-  `accord:*`, `trust:*`, `mesh_config:*` and `transport:*` families; the genesis bundle travels in
-  the accord window as before. A contact's other rows come by PERSON_ROWS. A fresh node with no
-  contacts now ends up holding its own rows, its owner's, the seats' key plane, the accord and the
-  proofs of what it receives, instead of every key record the seat holds.
-- A node that is not a seat does not verify or write a row placed for everyone unless it asked for
-  the row (PERSON_ROWS, owner rows, the dialled hello) or requires it under the same rule. This holds
-  even when the peer still sends the whole tier. It never refuses a revocation or the accord, and it
-  does not ask again on that link for a row it did not take.
-- **Old seats.** The bandwidth fix is on the serving side, so it needs the seat upgraded: a seat
-  still on 47.4.1 or earlier keeps sending the whole tier. The verify-and-write fix needs only the
-  device: an upgraded device that is not a seat does not verify or write the rows an old seat
-  floods, though each still crosses the link once.
+  A serve seat is still offered everything, by any node. Every peer still gets revocations, whoever
+  they name. Rows of every other family (the accord and its invocations, root grants, mesh config,
+  consent and the rest) move as before: this release narrows the key plane only, which was the whole
+  of the flood measured in the field. The rule also holds between two nodes that are not seats. A
+  fresh node with no contacts now ends up holding its own rows, its owner's, the seats' key plane
+  and the proofs of what it receives, instead of every key record the seat holds.
+- A node that is not a seat does not verify or write a key-plane row placed for everyone unless it
+  asked for the row or requires it under the same rule. This holds even when the peer still sends
+  everything. Rows it asked for (the ids a PERSON_ROWS fetch offered, and any row naming an identity
+  it fetched) are taken on whichever link they arrive, however late. It never refuses a revocation.
 - `suspend(deadline)` returns within its deadline. Link closes run all at once, and the closes and
   the transport stop are bounded by the deadline. A stop that runs late finishes on its own, and
   `resume` waits for it before it reopens the transport.
+
+## Rolling it out
+- **Seats first.** The bandwidth fix is on the serving side: a seat still on 47.4.1 or earlier keeps
+  sending the whole key directory, to old and new devices alike. A seat on 47.4.2 stops sending it
+  to every device at once, whatever the device runs.
+- **Devices.** An upgraded device does not verify or write the rows an old peer floods, though each
+  still crosses the link once, and again when that peer walks its feed from the start (after it
+  restarts), because the device does not keep them. With both ends upgraded nothing unrequired is
+  sent.
+- **Not a listed seat.** A node the bundle in force does not list as a serve seat is narrowed like
+  any device, both ways. It still gets the proofs of every row it is sent, and fetches a person's
+  or a key's rows with PERSON_ROWS (`fetch_person_from`).
+- **Contacts.** A contact's or a room member's later key-plane rows (a new device) reach a device
+  from a seat with the first row that device signs, or by PERSON_ROWS; they are not sent unasked.
+
+## Counters to watch
+- On a seat: `mesh_advertise_not_required` (key-plane rows not offered to a peer that does not
+  require them), `mesh_advertise_proof_ids` (rows offered as proofs), and
+  `mesh_advertise_commons_unnamed` (rows of other families, offered as before, that name none of
+  the peer's identities).
+- On a device: `mesh_row_not_required` (rows received and not applied; zero against an upgraded
+  seat).
 
 # v47.4.1: persist v62.9.0
 
