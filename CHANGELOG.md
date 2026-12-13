@@ -19,8 +19,9 @@ v23.16.0 and leviculum unchanged. No wire break. The store port gains reads with
     owner, its person and that person's live devices), one of this node's own, or a serve seat;
   - it names the signer of a row the peer is sent (the store's key-plane rows about that signer
     are offered as its proof);
-  - it names a party of a row the peer is sent that names one of the peer's or this node's
-    identities (the other side of a consent or a contact). One hop: not passed on through proofs.
+  - it names a party of a row the peer is sent that names one of the peer's identities (the other
+    side of a consent or a contact). One hop: not passed on through proofs, and the parties this
+    node's own rows name are not covered (they are not every peer's).
 
   A serve seat is still advertised everything, by any node. Revocations still go to everyone. Rows
   of every other family (the accord, root grants, mesh config, consent, capacity and the rest)
@@ -29,8 +30,9 @@ v23.16.0 and leviculum unchanged. No wire break. The store port gains reads with
   that name none of a peer's identities. The rule also holds between two nodes that are not
   seats. The set is read when a session starts and again while the store changes: 30 s after a
   row from the peer or a reading that found something new, backing off to 15 minutes. A reading
-  the store cannot answer keeps the whole diff and is tried again. The seat must be upgraded for
-  this half to take effect.
+  the store cannot answer keeps the whole diff and is tried again. A seat is known by its identity
+  reference in the bundle or by the reference of the key its record holds. The seat must be
+  upgraded for this half to take effect.
 - **A node that is not a seat does not apply a key-plane row it did not ask for and does not
   require** (defence in depth against a peer that still diffs everything; it needs only the device
   upgraded). The rule is the serving side's. Asked-for rows are always taken: the ids a

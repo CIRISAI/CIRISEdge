@@ -31,17 +31,19 @@
 //! live devices), this node's own identities (the peer is linked to it), or
 //! a serve seat; and the proofs of what it is sent: the signer of each row
 //! advertised to the peer joins its set, with every party a row naming one
-//! of the peer's or this node's identities names (the other side of a
-//! consent or a contact), and the rows held about each on the key plane
-//! (`person_rows`, the store's own audience read) are offered. A contact's or
-//! a room member's key-plane rows that this store cannot tie to the peer and
+//! of the PEER's identities names (the other side of a consent or a
+//! contact), and the rows held about each on the key plane (`person_rows`,
+//! the store's own audience read) are offered. The parties this node's own
+//! rows name are not covered: they are not every peer's. A contact's or a
+//! room member's key-plane rows that this store cannot tie to the peer and
 //! that no row sent in the session names come through PERSON_ROWS, on
 //! demand.
 //!
 //! **What this node takes** (when it is not a seat): from an automatic
 //! `Have`, a key-plane row placed for everyone that names none of its
-//! required identities (its own, the peer's, the seats', the signers and
-//! named parties of the rows it received on this link), that is not a
+//! required identities (its own, the peer's, the seats', the signers of
+//! the rows it received on this link and the parties its own rows name),
+//! that is not a
 //! revocation, and that no PERSON_ROWS answer offered is not applied: no
 //! verify, no write. A `Have` names no row facts, so that row has crossed
 //! the link once; its id is remembered (bounded) and a later `Have` naming
@@ -126,17 +128,35 @@ pub struct Reach {
     pub peer_seat: bool,
     /// This node is a serve seat: it takes whatever its audience allows.
     pub self_seat: bool,
-    /// The peer's identities and this node's.
-    pub people: Vec<Arc<str>>,
+    /// The peer's identities, as this store reads them (no seat among them).
+    pub theirs: Vec<Arc<str>>,
+    /// This node's identities (no seat among them).
+    pub own: Vec<Arc<str>>,
     /// The serve seats.
     pub seats: Vec<Arc<str>>,
 }
 
 impl Reach {
-    /// The set a session and an intake start from.
+    /// What a session advertising to the peer starts from. The peer's
+    /// identities are the people: their key-plane rows are required, and so
+    /// are those of the parties a row naming them names. The seats and this
+    /// node's own identities are required on the key plane and cover no one
+    /// else: the parties this node's own rows name are not every peer's.
     #[must_use]
-    pub fn set(&self) -> ReachSet {
-        ReachSet::new(&self.people, &self.seats)
+    pub fn outward(&self) -> ReachSet {
+        ReachSet::new(&self.theirs, &self.both(&self.own))
+    }
+
+    /// What this node's intake from the peer starts from: its own identities
+    /// are the people; the seats and the peer's are required on the key
+    /// plane.
+    #[must_use]
+    pub fn inward(&self) -> ReachSet {
+        ReachSet::new(&self.own, &self.both(&self.theirs))
+    }
+
+    fn both(&self, other: &[Arc<str>]) -> Vec<Arc<str>> {
+        self.seats.iter().chain(other.iter()).cloned().collect()
     }
 }
 
@@ -149,27 +169,26 @@ pub async fn read_reach(store: &dyn StorePort, peer: &PeerRef) -> Option<Reach> 
     let own_node = own.as_ref().and_then(|o| o.node.clone());
     let self_seat = own_node.as_ref().is_some_and(|n| seats.contains(n));
     let peer_seat = seats.contains(peer);
-    let mut people: Vec<Arc<str>> = Vec::new();
-    let mut push = |n: &Arc<str>| {
-        if !n.is_empty() && !people.contains(n) {
-            people.push(Arc::clone(n));
-        }
-    };
-    push(&peer.0);
-    for n in theirs.iter().flat_map(|t| t.names.iter()) {
-        push(n);
-    }
-    for n in own.iter().flat_map(|o| o.names.iter()) {
-        push(n);
-    }
+    let seats: Vec<Arc<str>> = seats.iter().map(|s| Arc::clone(&s.0)).collect();
     // A seat is not one of the people, even when it is the peer or this
     // node: the parties a seat's rows name are not every device's.
-    let seats: Vec<Arc<str>> = seats.iter().map(|s| Arc::clone(&s.0)).collect();
-    people.retain(|n| !seats.contains(n));
+    let once = |first: Option<&Arc<str>>, names: Option<&crate::store_port::NodeIdentities>| {
+        let mut out: Vec<Arc<str>> = Vec::new();
+        for n in first
+            .into_iter()
+            .chain(names.into_iter().flat_map(|t| t.names.iter()))
+        {
+            if !n.is_empty() && !seats.contains(n) && !out.contains(n) {
+                out.push(Arc::clone(n));
+            }
+        }
+        out
+    };
     Some(Reach {
         peer_seat,
         self_seat,
-        people,
+        theirs: once(Some(&peer.0), theirs.as_ref()),
+        own: once(None, own.as_ref()),
         seats,
     })
 }
@@ -452,6 +471,50 @@ mod tests {
         let mut rev = facts(true, "q", &["q"]);
         rev.revocation = true;
         assert!(i.take(sid(5), Some(&rev), &mut re, &mut full));
+    }
+
+    /// The two ends of a link read one rule from opposite sides: what is
+    /// advertised to the peer starts from the peer's identities as the
+    /// people, and what this node takes starts from its own. A seat is never
+    /// one of the people, and this node's own identities cover no parties
+    /// on the way out.
+    #[tokio::test]
+    async fn a_reading_keeps_the_peers_identities_this_nodes_and_the_seats_apart() {
+        use crate::store_port::mem::{IdRule, MemStore};
+        let store = MemStore::new(IdRule::Sha256);
+        let (me, peer, seat) = (
+            PeerRef::new("urn:me"),
+            PeerRef::new("urn:peer"),
+            PeerRef::new("urn:seat"),
+        );
+        assert!(read_reach(&store, &peer).await.is_none(), "no seats named");
+        store.set_serve_seats(vec![seat.clone()]);
+        store.set_own_node(me.clone(), &["urn:my-owner", "urn:seat"]);
+        store.set_node_identities(peer.clone(), &["urn:their-owner"]);
+        let r = read_reach(&store, &peer).await.unwrap();
+        assert!(!r.peer_seat && !r.self_seat);
+        let names = |v: &[Arc<str>]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(names(&r.theirs), ["urn:peer", "urn:their-owner"]);
+        assert_eq!(
+            names(&r.own),
+            ["urn:me", "urn:my-owner"],
+            "the seat is left out"
+        );
+        assert_eq!(names(&r.seats), ["urn:seat"]);
+        let party = facts(true, "urn:their-owner", &["urn:their-owner", "urn:t"]);
+        let mine = facts(true, "urn:my-owner", &["urn:my-owner", "urn:t"]);
+        let (out, inw) = (r.outward(), r.inward());
+        assert!(out.requires(&party) && out.requires(&mine));
+        assert!(out.by_people(&party), "the peer's parties are covered");
+        assert!(!out.by_people(&mine), "this node's parties are not");
+        assert!(inw.by_people(&mine) && !inw.by_people(&party));
+        assert!(inw.requires(&party), "the peer's key plane is taken");
+        // The peer of a link to a seat, and a seat itself.
+        let r = read_reach(&store, &seat).await.unwrap();
+        assert!(r.peer_seat && !r.self_seat && r.theirs.is_empty());
+        store.set_own_node(seat.clone(), &[]);
+        let r = read_reach(&store, &peer).await.unwrap();
+        assert!(r.self_seat && r.own.is_empty());
     }
 
     #[test]

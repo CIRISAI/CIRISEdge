@@ -695,9 +695,9 @@ impl Driver {
                 self.ctx.counters.add(required::TOKEN_REACH_SEAT_LINK);
                 self.session.set_reach(None);
             } else {
-                self.session.set_reach(Some(r.set()));
+                self.session.set_reach(Some(r.outward()));
             }
-            self.intake = (!r.self_seat).then(|| Intake::new(r.set()));
+            self.intake = (!r.self_seat).then(|| Intake::new(r.inward()));
             self.reach_wait_ms = required::REACH_REFRESH_MS;
             self.reach = Some(r);
             return Ok(());
@@ -705,32 +705,36 @@ impl Driver {
         let new_of = |now: &[Arc<str>], was: &[Arc<str>]| -> Vec<Arc<str>> {
             now.iter().filter(|n| !was.contains(n)).cloned().collect()
         };
-        let grew = new_of(&r.people, &old.people);
-        let grew_seats = new_of(&r.seats, &old.seats);
-        let grown = !grew.is_empty() || !grew_seats.is_empty();
+        let theirs = new_of(&r.theirs, &old.theirs);
+        let own = new_of(&r.own, &old.own);
+        let seats = new_of(&r.seats, &old.seats);
+        let with = |other: &[Arc<str>]| -> Vec<Arc<str>> {
+            seats.iter().chain(other.iter()).cloned().collect()
+        };
+        let grown = !(theirs.is_empty() && own.is_empty() && seats.is_empty());
         let found = grown || r.peer_seat != old.peer_seat || r.self_seat != old.self_seat;
         if r.peer_seat && !old.peer_seat {
             self.ctx.counters.add(required::TOKEN_REACH_SEAT_LINK);
             self.session.set_reach(None);
             self.handle(Event::LaneChanged).await?;
         } else if !r.peer_seat && old.peer_seat {
-            self.session.set_reach(Some(r.set()));
+            self.session.set_reach(Some(r.outward()));
         } else if grown && !r.peer_seat {
             self.ctx.counters.add_by(
                 required::TOKEN_REACH_GREW,
-                (grew.len() + grew_seats.len()) as u64,
+                (theirs.len() + own.len() + seats.len()) as u64,
             );
             self.handle(Event::ReachGrew {
-                people: grew.clone(),
-                keys: grew_seats.clone(),
+                people: theirs.clone(),
+                keys: with(&own),
             })
             .await?;
         }
         if r.self_seat {
             self.intake = None;
         } else {
-            let intake = self.intake.get_or_insert_with(|| Intake::new(r.set()));
-            let again = intake.grow(&grew, &grew_seats);
+            let intake = self.intake.get_or_insert_with(|| Intake::new(r.inward()));
+            let again = intake.grow(&own, &with(&theirs));
             self.reoffer(again).await?;
         }
         self.reach_wait_ms = if found {
@@ -3649,6 +3653,49 @@ mod tests {
             assert!(!b.ids().contains(id));
             assert_eq!(haves_naming(&l, &b.peer, *id), 0);
         }
+        let _ = link.stop.send(true);
+    }
+
+    /// The parties a serving node's OWN rows name are not every peer's: a
+    /// seat whose owner has a consent row with `T` does not offer a device
+    /// `T`'s key plane, though the consent row itself (off the key plane)
+    /// moves as before and the seat owner's own key record is offered.
+    /// Would catch a hub: an owner of a seat that is party to rows with
+    /// thousands of people turning every one of them into a proof sent to
+    /// every device, which is the directory flood by another road.
+    #[tokio::test]
+    async fn the_parties_a_serving_nodes_own_rows_name_are_not_offered_to_every_peer() {
+        let (s, d) = seat_and_device();
+        s.mem.set_own_node(s.peer.clone(), &["urn:seatowner"]);
+        let owner_rec = put_row(
+            &s,
+            &facts(true, "urn:seatowner", &["urn:seatowner"], "key:record"),
+            "rec",
+        )
+        .0;
+        let consent = put_row(
+            &s,
+            &facts(
+                true,
+                "urn:seatowner",
+                &["urn:seatowner", "urn:t"],
+                "consent:.kind",
+            ),
+            "c",
+        )
+        .0;
+        let (t_rec, t_row) = put_row(&s, &facts(true, "urn:t", &["urn:t"], "key:record"), "rec");
+        person_key_plane(&s, "urn:t", &[(t_rec, t_row, "key:record")]);
+        let l = log();
+        let link = connect(&s, &d, 64, Some(&l), (None, None));
+        until(
+            "the device holds the seat owner's record and the consent",
+            || d.ids().contains(&owner_rec) && d.ids().contains(&consent),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!d.ids().contains(&t_rec), "the party's record was sent");
+        assert_eq!(haves_naming(&l, &d.peer, t_rec), 0, "a Have named it");
         let _ = link.stop.send(true);
     }
 
