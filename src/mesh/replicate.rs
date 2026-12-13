@@ -158,8 +158,11 @@ pub const TOKEN_REWANT_SENT: &str = "mesh_disclosure_rewant";
 /// Count: a re-want the session had no room for (the late reader asks again
 /// within its own bound).
 pub const TOKEN_REWANT_DROPPED: &str = "mesh_disclosure_rewant_dropped";
-/// Re-wants remembered for a late answer.
+/// Re-wants remembered for a late answer, and re-wants held for a check.
 const LATE_ONCE_MAX: usize = 64;
+/// Count: a re-want that landed while the store was asked about its id; it
+/// goes out when the answer comes.
+pub const TOKEN_REWANT_AFTER_CHECK: &str = "mesh_disclosure_rewant_after_check";
 /// Count: a re-want's row came after its timeout and was taken.
 pub const TOKEN_REWANT_LATE_TAKEN: &str = "mesh_disclosure_rewant_late";
 /// Count: a timed-out re-want forgotten because the remembered set was full.
@@ -833,6 +836,9 @@ pub struct PeerSession {
     recent_rows: BTreeSet<StatementId>,
     /// Re-wants that timed out: a late answer to one is still the answer.
     late_once: VecDeque<StatementId>,
+    /// Re-wants that landed while the store was asked whether it holds the
+    /// id: sent when it answers. Bounded by `LATE_ONCE_MAX`.
+    rewant_checked: BTreeSet<StatementId>,
     recent_order: VecDeque<StatementId>,
     /// Repeating passes begun on this session, ever.
     passes_run: u64,
@@ -947,6 +953,7 @@ impl PeerSession {
             in_pass: false,
             recent_rows: BTreeSet::new(),
             late_once: VecDeque::new(),
+            rewant_checked: BTreeSet::new(),
             recent_order: VecDeque::new(),
             passes_run: 0,
             single_floor: None,
@@ -2158,11 +2165,27 @@ impl PeerSession {
 
     fn on_want_again(&mut self, ids: &[StatementId], a: &mut Vec<Action>) {
         if !self.link_up {
+            for _ in ids {
+                count(a, TOKEN_REWANT_DROPPED);
+            }
             return;
         }
         let mut sent: Vec<(u8, frame::StatementId)> = Vec::new();
         for id in ids {
+            if self.checking.contains_key(id) || self.owed_checking.contains_key(id) {
+                // The store is being asked about this id (the peer's `Have`
+                // named it). Skipping it here lost the re-want whenever the
+                // answer was "held": it goes out when the answer comes.
+                if self.rewant_checked.len() < LATE_ONCE_MAX {
+                    self.rewant_checked.insert(*id);
+                    count(a, TOKEN_REWANT_AFTER_CHECK);
+                } else {
+                    count(a, TOKEN_REWANT_DROPPED);
+                }
+                continue;
+            }
             if self.known_want(id) {
+                // A want for it is out or queued: its answer is the answer.
                 continue;
             }
             if self.wanted.len() >= self.bound(self.cfg.max_in_flight, 2) {
@@ -2187,6 +2210,15 @@ impl PeerSession {
     }
 
     fn on_held(&mut self, id: StatementId, has: bool, a: &mut Vec<Action>) {
+        let rewant = self.rewant_checked.remove(&id);
+        self.on_held_answer(id, has, a);
+        // Not held: the answer above wants it the ordinary way.
+        if rewant && has {
+            self.on_want_again(&[id], a);
+        }
+    }
+
+    fn on_held_answer(&mut self, id: StatementId, has: bool, a: &mut Vec<Action>) {
         if let Some((class, attempts)) = self.owed_checking.remove(&id) {
             if has {
                 count(a, TOKEN_ROW_WAIT_KEPT);
@@ -6638,6 +6670,42 @@ mod tests {
         assert_eq!(s.in_flight(), 1);
         let again = s.on(Event::WantAgain { ids: vec![id] });
         assert!(wants_in(&again).is_empty(), "already out");
+    }
+
+    /// Would catch a re-want lost to a check in flight (the late reader's
+    /// live witness lost its tries this way): the peer's `Have` names the id,
+    /// the store is asked whether it holds it, and the re-want lands before
+    /// the answer. Once the answer (held) comes, the `Want` goes out; and a
+    /// not-held answer wants it the ordinary way, once.
+    #[test]
+    fn a_re_want_that_lands_while_its_id_is_checked_is_sent_after_the_check() {
+        for held in [true, false] {
+            let mut s = session_up();
+            let id = StatementId([7; 32]);
+            let have = Frame::Have {
+                entries: vec![frame::HaveEntry {
+                    id: to_wire(id),
+                    class: 2,
+                }],
+            };
+            s.on(Event::Frame {
+                frame: &have,
+                now_ms: 0,
+            });
+            let a = s.on(Event::WantAgain { ids: vec![id] });
+            assert!(wants_in(&a).is_empty(), "not before the check");
+            let b = s.on(Event::Held {
+                statement_id: id,
+                has: held,
+            });
+            let mut wants = wants_in(&b);
+            let mut t = 0;
+            while wants.is_empty() && t < 10_000 {
+                t += 100;
+                wants = wants_in(&s.on(Event::Tick { now_ms: t }));
+            }
+            assert_eq!(wants, vec![id], "held: {held}");
+        }
     }
 
     /// Would catch a re-want that is owed: a `Miss`, or no answer, ends it
