@@ -2,6 +2,15 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.4.1
+
+v47.4.0 with persist moved to v62.9.0 by tag (CIRISKernel kernel-v0.6.23 through it). CIRISVerify
+v23.16.0 and leviculum unchanged. No wire break, no edge API change.
+
+### Changed
+- **Persist v62.9.0.** The seat reading ignores an occurrence's build cite (CC 3.3.6), and the
+  file-tree manifest row is admitted. Persist's API change is additive only.
+
 ## 47.4.0
 
 Persist v62.8.0 and CIRISVerify v23.16.0 by tag. Host API change (below); no wire break.

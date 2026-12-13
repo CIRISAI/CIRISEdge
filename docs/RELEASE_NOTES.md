@@ -1,5 +1,14 @@
 # CIRISEdge Release Notes
 
+# v47.4.1: persist v62.9.0
+
+47.4.1 is v47.4.0 with persist moved to **v62.9.0** by tag, which brings CIRISKernel **kernel-v0.6.23**.
+CIRISVerify v23.16.0 and leviculum v0.34.0+ciris.6 are unchanged. No wire break, no edge API change,
+no migration.
+
+**For hosts.** Persist v62.9.0's seat reading ignores an occurrence's build cite (CC 3.3.6), and the
+file-tree manifest row is admitted. Persist's new producers and reads are additive; nothing is removed.
+
 # v47.4.0: persist v62.8.0
 
 47.4.0 pins persist **v62.8.0** and CIRISVerify **v23.16.0** by tag (leviculum v0.34.0+ciris.6 and
