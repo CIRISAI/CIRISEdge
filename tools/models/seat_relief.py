@@ -1311,6 +1311,146 @@ def section_n() -> None:
           "1M, reusable, because nothing gets burned. So no rule without unpredictability closes it; this one raises "
           "the price from 3 to 7 owners.")
 
+# --------------------------------------------------------------------------
+# O. The period value (CC 6.1.9 census composite) and the questions CC holds the rank on
+# --------------------------------------------------------------------------
+# Read from CIRISConstitution rc24-seat-relief f5dff079: 6.1.9 (two aggregators per class per period, drawn by
+# H(period || class) but not gated; composite = partial_a + partial_b, both carry member_commitment over accepted
+# tokens; k floor 10); 2.6.1.11 (receipts are COSE receipts in each Transparency Service's own log with iat;
+# receipt_quorum = floor(|TS|/2) + 1); 5.4.x custody text (ten places in turn; a row that ends another ranks under
+# that row's custody key as well as its own; the fetch stops at the first node that serves).
+N_CLASSES = 8   # [assumption] census classes per period
+
+
+def capture_share(s2: float, c: float, rule: str) -> float:
+    """Long-run share of periods in which a chosen row's two salted places are both attacker-held.
+    s2 = P(both, under a fresh unpredictable value); c = share of periods one lying seat can contest."""
+    if rule == "unsalted":       # no composite -> the pinned rank -> the L2 ground attack works in that period
+        return c + (1 - c) * s2
+    if rule == "freeze last":    # the liar contests to keep a lucky draw
+        return s2 / (1 - c + c * s2)
+    if rule == "chain":          # H(last || t): known ahead, so the liar contests when that known value suits it
+        return (1 - c) * s2 + c * (s2 + (1 - s2) * s2)
+    raise ValueError(rule)
+
+
+def first_server_attacker(s_: float, a: float, ground_first: int, salted_first: int) -> float:
+    """P(the first place that serves is the attacker's). Places in fetch order: `salted_first` salted places
+    (attacker with chance s_), then pinned places of which the first `ground_first` are ground (attacker)."""
+    p_reach = 1.0
+    out = 0.0
+    for _ in range(salted_first):
+        out += p_reach * s_
+        p_reach *= (1 - s_) * (1 - a)
+    if ground_first > 0:
+        return out + p_reach
+    return out + p_reach * s_ / (s_ + (1 - s_) * a)
+
+
+def walk_ten(b: float, s_: float, asks: int, k: int = K_CUSTODY, signer: bool = True) -> tuple[float, float]:
+    """Fetch over the custody order under budget refusals b and a random attacker share s_ (attacker places accept
+    and withhold). Holders are the first k acceptors. Returns (find, mean asks)."""
+    a = A_CUSTODIAN
+    miss = 1.0
+    n_asks = 0.0
+    if signer:
+        n_asks += 1
+        miss *= 1 - A_AUTHOR
+    dist = {0: miss}
+    for _ in range(asks):
+        nxt: dict[int, float] = {}
+        for j, pr in dist.items():
+            if j >= k:
+                nxt[j] = nxt.get(j, 0.0) + pr
+                continue
+            n_asks += pr
+            ref = (1 - s_) * b
+            att = s_
+            hon = (1 - s_) * (1 - b)
+            nxt[j] = nxt.get(j, 0.0) + pr * ref
+            nxt[j + 1] = nxt.get(j + 1, 0.0) + pr * (att + hon * (1 - a))
+        dist = nxt
+    return 1 - sum(dist.values()), n_asks
+
+
+def section_o() -> None:
+    h1("O. The period value, node age, the withdrawal path, and three places against ten")
+    seats_c = {sv: 2 / sv for sv in (3, 9)}
+    h2("O1. Which composite, and a period with none: share of periods a chosen row's two salted places are attacker-held")
+    print("one lying seat contests (forces no standing composite) only in periods it aggregates the chosen class: "
+          f"c = 2/S for one class (S=3: {pct(2 / 3, 0)}, S=9: {pct(2 / 9, 0)}); for a hash over all {N_CLASSES} classes "
+          f"c = 1-(1-2/S)^{N_CLASSES} (S=9: {pct(1 - (7 / 9) ** N_CLASSES, 0)})")
+    rows = []
+    for so in (0.01, 0.05, 0.2):
+        s2 = so * so
+        r = [pct(so, 0), sci(s2)]
+        for rule in ("unsalted", "freeze last", "chain"):
+            for sv in (3, 9):
+                r.append(sci(capture_share(s2, seats_c[sv], rule)))
+        r.append(sci(capture_share(s2, 1 - (7 / 9) ** N_CLASSES, "chain")))
+        rows.append(r)
+    table(["attacker owners", "no liar", "unsalted S=3", "S=9", "freeze last S=3", "S=9", "chain S=3", "S=9",
+           "chain, all-class hash S=9"], rows)
+    print("chain = salt_t = H(salt_last || t), with the eligible set frozen at the last standing composite, so a "
+          "node made after it never ranks and a known future value cannot be ground against.")
+    pairs9 = 1 / math.comb(9, 2)
+    print(f"a colluding PAIR of aggregators can vary the accepted token set: 2^d candidate values per period. With G "
+          f"candidates, P(both salted places) = 1-(1-s^2)^G; at s = 5%, G = 10,000 gives "
+          f"{pct(1 - (1 - 0.0025) ** 10_000, 1)}. Two liar seats of 9 are drawn together for one class in "
+          f"{pct(pairs9, 1)} of periods.")
+
+    h2("O2. Node age: what a LYING seat holding aged owners can take")
+    ec = CUSTODY_SHARE * 1e6
+    print(f"  L/N assumed an honest beacon and an age every reader judges alike, with no backdating. Neither "
+          "candidate was modelled there.")
+    print(f"  (a) Transparency Service receipt, occurrence before composite in the same log: a lying TS that delays "
+          f"logging the composite can grind after seeing it and log its new nodes first. That takes every place it grinds "
+          f"for chosen rows, {ec:,.0f} keygens per place at 1M, one aged owner each. Requiring the receipt_quorum "
+          "(a strict majority of TSs, each ordering the composite after the occurrence) takes that power from one TS.")
+    hon_min = ec   # hashes to recompute the honest minimum under a new value
+    print(f"  (b) eligible-set commitment inside the composite: a single liar aggregator cannot publish alone (both "
+          f"partials must agree); it can only contest (O1). A liar PAIR can choose the set: it drops honest nodes "
+          f"ranked above its own, or adds ground nodes, and each variant is a fresh value. One salted place costs about "
+          f"{ec:,.0f} variants x {hon_min:,.0f} rank hashes = {ec * hon_min * SHA_S:,.0f} core-s at 1M; but dropping honest "
+          "nodes needs no grinding at all, unless readers recompute the set from their own rows (and then it is (a) again).")
+    print("  so (a) with the receipt quorum is the stronger, and it keeps node ids out of the census.")
+
+    h2("O3. The withdrawal path: fetches that receive the row but not what ended it")
+    a = A_CUSTODIAN
+    f0 = 1 - A_AUTHOR
+    rows = []
+    for so in (0.01, 0.05, 0.2):
+        second_fail = so + (1 - so) * (1 - a)
+        r = [pct(so, 0)]
+        for ground in (0, 3):
+            pinned = first_server_attacker(so, a, ground, 0)
+            one = first_server_attacker(so, a, ground, 1)
+            two = first_server_attacker(so, a, ground, 2)
+            one_2nd = one * second_fail
+            r += [pct(f0 * pinned, 2), pct(f0 * one, 2), pct(f0 * two, 2), pct(f0 * one_2nd, 3)]
+        rows.append(r)
+    table(["attacker owners", "random: pinned", "1 salted first", "2 salted first", "1 salted + 2nd ask",
+           "ground: pinned", "1 salted first", "2 salted first", "1 salted + 2nd ask"], rows)
+    print(f"x P(signer offline) = {pct(f0)}; with no signer route, divide by it. Salted places must come FIRST in the fetch "
+          "order: a salted place behind a ground one changes nothing. The second ask goes to a salted custodian other "
+          "than the one that served, for what has ended the row.")
+    misses_s = 1e6 * FETCH_PER_H / 3600 * (1 - walk_random(1_000_000, 0, 0.02)[0])
+    print(f"cost of the second ask: one small ask per served fetch, {misses_s:,.0f}/s at 1M "
+          f"({misses_s / ec:.3f}/s per custody node), answered 'nothing ended it' almost always. It is a negative, so it "
+          "is not provable, as a revocation check is not.")
+
+    h2("O4. Three places against ten under budget refusals (CC rejects the budget floor: b is real)")
+    rows = []
+    for b in (0.0, 0.1, 0.3):
+        for so in (0.0, 0.05, 0.2):
+            f3, a3 = walk_ten(b, so, 3)
+            f10, a10 = walk_ten(b, so, 10)
+            rows.append([pct(b, 0), pct(so, 0), pct(f3, 4), f"{a3:.2f}", pct(f10, 4), f"{a10:.2f}"])
+    table(["refused b", "attacker owners", "3: find", "3: asks/miss", "10: find", "10: asks/miss"], rows)
+    print(f"attacker cost to deny a chosen row, unsalted: 3 places (3 owners, {3 * ec:,.0f} tries) for 3 asks; "
+          f"k = {K_CUSTODY} places ({K_CUSTODY} owners, {K_CUSTODY * ec:,.0f} tries) for 10 asks, because only the first "
+          "k acceptors hold and the rest of the ten answer a miss. Salted: it cannot choose; see O1 and O3.")
+
 
 def main() -> None:
     print("CIRISEdge seat relief model, edge v47.4.1; seed", SEED)
@@ -1330,6 +1470,7 @@ def main() -> None:
     section_l()
     section_m()
     section_n()
+    section_o()
 
 
 if __name__ == "__main__":

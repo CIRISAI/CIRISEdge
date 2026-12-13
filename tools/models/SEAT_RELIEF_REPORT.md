@@ -12,16 +12,19 @@ first 3 of the custody order, then one seat.
 
 | # | Item | Recommendation | Numbers CC may cite | Section |
 |---|---|---|---|---|
-| 1 | Proxy walk | Ask the signer node, then the first 3 of the custody order, then 1 seat. No random sideways walk. | 99.9999% of misses found at k=4, 1.48 asks/miss; a random walk finds 48.7% at 1M | A, L1 |
-| 2 | Owner budget | At least 1.5× mean custody load per owner (about 1 MB at k=4) | refusals ≈ 0 at 1.5×, 0.54% at 1.2×; at 30% refusals the seat gets 65/s at 1M | G, L1 |
-| ~~2′~~ | ~~Fan-out of 10 ranked nodes~~ | **Superseded** by the pinned 3-ask order plus row 2 | — | G |
+| 1 | Proxy walk | Ask the signer node, then up to ten places of the custody order in turn, then 1 seat (CC's branch text). No random sideways walk. | at 30% budget refusals: ten finds 99.9996% in 1.68 asks/miss, three finds 98.62%; a random walk finds 48.7% at 1M | A, O4 |
+| ~~2~~ | ~~Owner budget floor of 1.5× mean load~~ | **Superseded**: CC rejects it, because a budget is consent and no row; row 1's ten places replace it | (refusals ≈ 0 at 1.5×, 0.54% at 1.2×) | G, L1 |
+| 2′ | Fan-out of 10 | **Reinstated** (O4); it was struck in the previous revision | — | G, O4 |
 | 3 | Referral selection | Round-robin selects. A record only orders the nodes named, and only first-hand records count. | Sybil share of first dials: σ first-hand, 3σ ordering-only, 100% if the record selects | B2, H |
 | 4 | Referral freshness | Do not refer a self-report older than 600 s | 1.1% of entries bad; all 3 bad 1.5e-6 | F |
 | 5 | Revocation | Check every 15 min against two sources, one a seat where reachable. Never one fixed source. | mean exposure 8 min, p99 15 min; 1.67 cores per 1M nodes (new link); 1.01 rounds at 50% withholding | B, I |
 | 6 | Custody count | k = 4 live claims on custody-class nodes, spread across owners, repaired within 1 day | 0.37 rows lost per year at 1M; unreachable 1.9e-8 | E |
 | 7 | Claims | A live claim needs a TTL of 1 h or less; a lapsed claim reads as unknown | unreachable 1.2e-8 at k=4 | J |
 | ~~7′~~ | ~~Phone dilution of the walk (J2)~~ | **Gone under the pin**: phones are not eligible | — | J |
-| 8 | Rank salt | Two of the three places are ranked with a per-period beacon salt, and nodes must be at least one period old | ground row unavailable 2.2e-4 to 2.1%, against 47% unsalted | L, N |
+| 8 | Rank salt | The first two places of the order are salted; salted places must come FIRST in the fetch order | ground row unavailable 2.2e-4 to 2.1%, against 47% unsalted | L, N, O3 |
+| 8a | Period value | salt_t = H(label ‖ row id of the standing census composite of ONE charter-named class for period t). With no standing composite: salt_t = H(salt_last ‖ t), and the eligible set stays frozen at the last standing composite. Never fall back to the unsalted rank. | the attacker's capture share rises from s² to about (1 + 2/S)s²; an unsalted fallback hands the attacker 2/S of all periods | O1 |
+| 8b | Node age | The node's occurrence is ordered before the composite by receipts from the receipt quorum of Transparency Services (CC 2.6.1.11); no set commitment in the composite | one lying TS can grind after seeing the value; the quorum stops it. A liar aggregator pair can pick the set under (b). | O2 |
+| 8c | Withdrawal fetch | After a fetch serves a row, a second ask, to a salted custodian other than the one that served, asks what has ended the row | received without its withdrawal: 0.48% → 0.010% at 1% attacker owners, 47% → 0.022% for a ground row; costs 4,721 asks/s at 1M | O3 |
 | 9 | Custody Miss | Signed and bound to the asker's nonce. A node with no claim is passed over, to k+3. A pair of an in-force claim and a signed Miss is a publishable verdict. | raises a ground-row attack from 3 to 7 owners; does not close it | N3 |
 | 10 | Owner age | Not a bound on its own; it prices the attack only once verdicts burn owners | 2,880 aged owners burned per day of denial | L3, N2 |
 | 11 | Directory copy | A complete X-Wing copy only on custody classes; phones and laptops fetch keys on demand | a phone's first sync takes 40 days at 1M; cellular churn budget breaks at 28k | M |
@@ -185,6 +188,64 @@ Grinding one chosen row:
   can frame anyone. Over-budget nodes never claimed, so they are never counted.
 - **The hole** that remains: a ground node that never claims withholds legally.
 - **Beacon cost:** one row copy per row per period, 0.57 MB/s per 1M nodes.
+
+**(O) The period value; node age; the withdrawal path; three against ten.** Read from
+CC rc24-seat-relief at f5dff079: sections 6.1.9 and 2.6.1.11, and the custody and fetch
+text.
+
+*O1. Which composite, and a period with none.* Use one class named in the charter, the
+node-count class, which every eligible node returns. Take the salt from the composite's
+row id, which covers both partials' field sums, so a single aggregator cannot compute
+it ahead.
+
+A hash over all classes is the wrong choice: a reader missing one composite computes a
+different order, and one liar seat sits in some class's pair most periods. With one
+class it can contest only the 2/S of periods in which it aggregates that class.
+
+| attacker owners | no liar | unsalted fallback, S=9 | freeze last, S=9 | chain, S=3 / S=9 | chain, all-class hash |
+|---|---|---|---|---|---|
+| 1% | 1.0e-4 | 0.22 | 1.3e-4 | 1.7e-4 / 1.2e-4 | 1.9e-4 |
+| 5% | 2.5e-3 | 0.22 | 3.2e-3 | 4.2e-3 / 3.1e-3 | 4.7e-3 |
+| 20% | 0.04 | 0.25 | 0.05 | 0.07 / 0.05 | 0.07 |
+
+The table shows the share of periods in which a chosen row's two salted places are both
+the attacker's. A colluding pair of aggregators breaks every variant, because varying
+the accepted token set yields 2^d values: at 5% owners, 10,000 candidates capture with
+certainty. Two liar seats of nine are drawn together for a class in 2.8% of periods.
+
+*O2. Node age.* Sections L and N assumed an honest beacon and an age every reader
+judges alike.
+- Under (a), a lying Transparency Service that delays logging the composite grinds
+  after seeing it: 200,000 keygens per place at 1M, plus one aged owner. Requiring the
+  receipt quorum removes that power from any single service.
+- Under (b), one liar aggregator can only contest. A liar pair chooses the set: it drops
+  the honest nodes ranked above its own, which needs no grinding.
+- Prefer (a) with the quorum. It also keeps node ids out of the census.
+
+*O3. Withdrawal path.* One place suffices to serve a row without its withdrawal.
+
+| attacker owners | random: pinned or salted | random + second ask | ground: pinned | 1 salted first | 2 salted first | 1 salted + second ask |
+|---|---|---|---|---|---|---|
+| 1% | 0.48% | 0.010% | 47% | 1.02% | 0.48% | 0.022% |
+| 5% | 2.38% | 0.145% | 47% | 2.88% | 2.38% | 0.176% |
+| 20% | 9.49% | 1.99% | 47% | 9.85% | 9.50% | 2.06% |
+
+A salted place behind a ground one changes nothing. Yes, a fetch needs two sources for
+what ended the row, as a revocation check does. It costs one small ask per served
+fetch: 4,721/s at 1M, or 0.024/s per custody node.
+
+*O4. Three against ten.* Ten is correct, beacon or not. Refusals are real once the
+budget floor is gone, and ten costs about 0.02 more asks per miss.
+
+| refused | attacker owners | 3: find / asks | 10: find / asks |
+|---|---|---|---|
+| 10% | 5% | 99.825% / 1.55 | 99.9991% / 1.56 |
+| 30% | 0 | 98.62% / 1.66 | 99.9996% / 1.68 |
+| 30% | 20% | 95.81% / 1.77 | 99.740% / 1.84 |
+
+With an unsalted rank, denying a chosen row costs 3 places against three asks and
+k = 4 places against ten, since only the first k acceptors hold. With a salt the
+attacker cannot choose the row at all.
 
 ## Ceiling (referral-only)
 
