@@ -1,5 +1,11 @@
 # CIRISEdge Release Notes
 
+# v47.4.2: persist v62.10.0
+
+47.4.2 is v47.4.1 with persist moved to **v62.10.0** by tag, which brings CIRISKernel **kernel-v0.6.25**.
+CIRISVerify v23.16.0 and leviculum v0.34.0+ciris.6 are unchanged. No wire break, no edge API change,
+no migration.
+
 # v47.4.1: persist v62.9.0
 
 47.4.1 is v47.4.0 with persist moved to **v62.9.0** by tag, which brings CIRISKernel **kernel-v0.6.23**.
