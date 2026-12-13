@@ -1818,6 +1818,31 @@ impl PeerSession {
         reach.requires(f)
     }
 
+    /// Count what the rule did with one feed page: the key-plane rows not
+    /// advertised, and the rows of other families advertised though they
+    /// name none of the peer's identities.
+    fn count_reach(&self, owed: &[&FeedItem], not_required: u64, a: &mut Vec<Action>) {
+        if not_required > 0 {
+            a.push(Action::CountBy {
+                token: TOKEN_ADVERTISE_NOT_REQUIRED,
+                n: not_required,
+            });
+        }
+        let Some(reach) = &self.reach else {
+            return;
+        };
+        let unnamed = owed
+            .iter()
+            .filter(|i| i.facts.as_ref().is_some_and(|f| reach.unnamed_commons(f)))
+            .count() as u64;
+        if unnamed > 0 {
+            a.push(Action::CountBy {
+                token: TOKEN_ADVERTISE_COMMONS_UNNAMED,
+                n: unnamed,
+            });
+        }
+    }
+
     /// The identities a row with these facts makes required once it is sent:
     /// its signer; and, for a row naming one of the people (a consent, a
     /// contact or a trust row of the peer's person), every party it names.
@@ -2395,24 +2420,7 @@ impl PeerSession {
                 })
                 .collect()
         };
-        if not_required > 0 {
-            a.push(Action::CountBy {
-                token: TOKEN_ADVERTISE_NOT_REQUIRED,
-                n: not_required,
-            });
-        }
-        if let Some(reach) = &self.reach {
-            let unnamed = owed
-                .iter()
-                .filter(|i| i.facts.as_ref().is_some_and(|f| reach.unnamed_commons(f)))
-                .count() as u64;
-            if unnamed > 0 {
-                a.push(Action::CountBy {
-                    token: TOKEN_ADVERTISE_COMMONS_UNNAMED,
-                    n: unnamed,
-                });
-            }
-        }
+        self.count_reach(&owed, not_required, a);
         let page = PageState {
             before: self
                 .reading

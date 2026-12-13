@@ -707,17 +707,15 @@ impl Driver {
         };
         let grew = new_of(&r.people, &old.people);
         let grew_seats = new_of(&r.seats, &old.seats);
-        let found = !grew.is_empty()
-            || !grew_seats.is_empty()
-            || r.peer_seat != old.peer_seat
-            || r.self_seat != old.self_seat;
+        let grown = !grew.is_empty() || !grew_seats.is_empty();
+        let found = grown || r.peer_seat != old.peer_seat || r.self_seat != old.self_seat;
         if r.peer_seat && !old.peer_seat {
             self.ctx.counters.add(required::TOKEN_REACH_SEAT_LINK);
             self.session.set_reach(None);
             self.handle(Event::LaneChanged).await?;
         } else if !r.peer_seat && old.peer_seat {
             self.session.set_reach(Some(r.set()));
-        } else if !r.peer_seat && !(grew.is_empty() && grew_seats.is_empty()) {
+        } else if grown && !r.peer_seat {
             self.ctx.counters.add_by(
                 required::TOKEN_REACH_GREW,
                 (grew.len() + grew_seats.len()) as u64,
@@ -1689,7 +1687,7 @@ mod tests {
         cap: usize,
         log: Option<&Log>,
         resume: (Option<PeerSession>, Option<PeerSession>),
-        clock: Option<Arc<dyn Clock>>,
+        clock: Option<&Arc<dyn Clock>>,
     ) -> Link {
         let (a_tx, a_rx) = mpsc::channel(cap);
         let (b_tx, b_rx) = mpsc::channel(cap);
@@ -1730,7 +1728,7 @@ mod tests {
                 me.wake.subscribe(),
                 Arc::clone(&me.wake),
                 clock
-                    .clone()
+                    .cloned()
                     .unwrap_or_else(|| Arc::new(SystemClock::new())),
                 cfg,
                 resume,
@@ -3736,15 +3734,9 @@ mod tests {
         d.mem.set_serve_seats(vec![s.peer.clone()]);
         d.mem.set_own_node(d.peer.clone(), &[]);
         let clock = Arc::new(ManualClock::new(1_000));
+        let on: Arc<dyn Clock> = Arc::clone(&clock) as Arc<dyn Clock>;
         let l = log();
-        let link = connect_on(
-            &s,
-            &d,
-            64,
-            Some(&l),
-            (None, None),
-            Some(Arc::clone(&clock) as Arc<dyn Clock>),
-        );
+        let link = connect_on(&s, &d, 64, Some(&l), (None, None), Some(&on));
         let early = put_row(&s, &facts(true, "urn:x1", &["urn:x1"], "key:record"), "rec").0;
         until("the unread link still offers the whole plane", || {
             haves_naming(&l, &d.peer, early) >= 1
