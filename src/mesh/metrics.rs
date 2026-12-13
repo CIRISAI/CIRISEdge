@@ -29,6 +29,9 @@ pub struct Recorder {
     /// Refusals by token, summed over scopes. Tokens are static names, so
     /// this is bounded by the number of refusal kinds, not by traffic.
     refusals: Mutex<BTreeMap<&'static str, u64>>,
+    /// Levels: values read now, not counted up (sessions kept, bytes held).
+    /// Set by token, replaced each time, reported under the node's scope.
+    levels: Mutex<BTreeMap<&'static str, u64>>,
     feed: RefusalFeed,
     path_feed: PathFeed,
     clock: Arc<dyn Clock>,
@@ -48,6 +51,7 @@ impl Recorder {
             counters: Mutex::new(Counters::new()),
             gates: Mutex::new(GateTable::new()),
             refusals: Mutex::new(BTreeMap::new()),
+            levels: Mutex::new(BTreeMap::new()),
             feed: RefusalFeed::new(),
             path_feed: PathFeed::new(),
             clock,
@@ -69,6 +73,16 @@ impl Recorder {
     /// Count `n` of `token` in `scope` in one step (bytes, ids). Not a refusal.
     pub fn count_by(&self, token: &'static str, scope: Scope, n: u64) {
         self.lock().add_by(token, scope, n);
+    }
+
+    /// Set the level `token` to `value` now. It is reported with the counters
+    /// (under [`Scope::Node`]), replacing what it was: a reader takes it as
+    /// the value now, not as a total.
+    pub fn set_level(&self, token: &'static str, value: u64) {
+        self.levels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(token, value);
     }
 
     /// Count a refusal in `scope` and offer it to the refusal feed. The
@@ -128,6 +142,14 @@ impl Recorder {
         let dropped = self.path_feed.dropped();
         if dropped > 0 {
             m.insert((TOKEN_PATH_EVENTS_DROPPED, Scope::Node), dropped);
+        }
+        for (token, value) in self
+            .levels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            m.insert((*token, Scope::Node), *value);
         }
         m
     }

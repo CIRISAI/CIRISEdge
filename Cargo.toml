@@ -26,6 +26,10 @@ serde       = { version = "1", features = ["derive"] }
 serde_json  = "1"
 chrono      = { version = "0.4", features = ["serde"] }
 sha2        = "0.10"
+# Insertion-ordered map for the kept-session table (#1117): a stopgap until the shared
+# bounded maps land in leviculum_core::bounded_map (CIRISAI/leviculum#124). 0.12.2 is the
+# version rusqlite already brings in, so the lock keeps one copy.
+hashlink    = "0.12.2"
 # The per-hop media seal key (CIRIS-E1-HOP-SEAL-V1) is one HKDF-SHA256 expand;
 # 0.12 is the version ciris-crypto already pins.
 hkdf        = { version = "0.12", default-features = false }

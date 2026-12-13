@@ -8153,7 +8153,7 @@ mod tests {
     /// same few hundred bytes, and the kept map stays at its cap.
     #[test]
     fn churn_of_peers_that_sync_and_leave_keeps_kept_memory_bounded() {
-        use crate::mesh::kept::{KeptSessions, KeptSessionsConfig};
+        use crate::mesh::kept::{entry_bytes, KeptSessions, KeptSessionsConfig};
         let rows = 600u16;
         let cap = 8;
         let mut kept_map = KeptSessions::new(KeptSessionsConfig {
@@ -8183,7 +8183,7 @@ mod tests {
                 PeerSession::new(PeerRef::new("urn:gone"), cfg),
             );
             let k = s.into_kept();
-            sizes.insert(k.bytes());
+            sizes.insert(entry_bytes(&k));
             kept_map.keep(k, p as u64);
             assert!(kept_map.len() <= cap);
         }

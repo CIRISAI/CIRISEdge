@@ -2,6 +2,28 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased
+
+### Changed
+- **The kept-session map is one insertion-ordered map (CIRISEdge#1117).** `mesh::kept` now
+  holds each lane in one `hashlink::LinkedHashMap` in place of a map plus a separate order
+  index. A keep inserts at the back, a resume takes the entry out, and the count bound and idle
+  expiry pop from the front: O(1) per entry dropped, never a scan of the map. `hashlink` is a
+  direct dependency at 0.12.2, the version rusqlite already brings in (one copy in the lock); it
+  is a stopgap until `leviculum_core::bounded_map` carries the shared type
+  (CIRISAI/leviculum#124). Measured: 1,359 bytes per kept entry with its map node and table slot
+  (1,296 fixed plus a 15-byte peer name), about 22 MB per lane at the default cap of 16,384.
+- The kept-session sweep runs every quarter of `kept_sessions.idle_ms` (between 250 ms and one
+  minute) instead of every minute, so a host's test can set the idle bound to seconds.
+
+### Added
+- Replication session levels on the node's counters (`metrics_snapshot`, `metrics_totals`,
+  under the node's scope, each the value now): `mesh_node_repl_live`,
+  `mesh_node_repl_live_bulk`, `mesh_node_repl_kept`, `mesh_node_repl_kept_bulk` and
+  `mesh_node_repl_kept_bytes`, published on every session start, end and sweep, beside the
+  counters `mesh_node_repl_kept_evicted` and `mesh_node_repl_kept_expired`.
+  `Recorder::set_level` puts a level beside the counters.
+
 ## 47.4.1
 
 v47.4.0 with persist moved to v62.9.0 by tag (CIRISKernel kernel-v0.6.23 through it). CIRISVerify

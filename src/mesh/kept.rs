@@ -2,15 +2,23 @@
 //! a peer that comes back resumes where it left off (CIRISEdge#1117).
 //!
 //! Each entry is a [`KeptSession`]: cursors and pass positions, a fixed size
-//! (1,296 bytes and the peer's name; about 1.4 KB with the map's own
-//! overhead), never an id set. The map is bounded two ways, both by freshness
-//! of access:
+//! (1,296 bytes and the peer's name; 1,359 bytes with its map node
+//! and table slot for a 15-byte name), never an id set. The map is bounded
+//! two ways, both by freshness of access:
 //!
 //! * **Count.** At most [`KeptSessionsConfig::max`] entries per lane; past it
 //!   the least recently kept goes first (`mesh_node_repl_kept_evicted`).
 //! * **Idle.** An entry kept longer than [`KeptSessionsConfig::idle_ms`] ago
 //!   is dropped (`mesh_node_repl_kept_expired`), at the next keep or the
-//!   node's sweep.
+//!   node's sweep ([`KeptSessionsConfig::sweep_every_ms`]).
+//!
+//! Both bounds are the host's
+//! ([`WireConfig::kept_sessions`](super::node::WireConfig::kept_sessions)).
+//! The node reports, with its counters (`metrics_snapshot`, `metrics_totals`),
+//! the levels `mesh_node_repl_live`, `mesh_node_repl_live_bulk`,
+//! `mesh_node_repl_kept`, `mesh_node_repl_kept_bulk` and
+//! `mesh_node_repl_kept_bytes` (values now, under the node's scope), beside
+//! the counters `mesh_node_repl_kept_evicted` and `mesh_node_repl_kept_expired`.
 //!
 //! Losing an entry loses only the position: the peer's next session is a new
 //! one and starts from the feed's start, which is what a peer that never
@@ -19,7 +27,7 @@
 //! An entry is used only by taking it out (a resumed session runs with it),
 //! so the least recently kept is the least recently used.
 
-use std::collections::{BTreeMap, HashMap};
+use hashlink::LinkedHashMap;
 
 use super::replicate::KeptSession;
 use crate::store_port::PeerRef;
@@ -31,6 +39,17 @@ pub const TOKEN_KEPT_EVICTED: &str = "mesh_node_repl_kept_evicted";
 /// longer than the idle bound.
 pub const TOKEN_KEPT_EXPIRED: &str = "mesh_node_repl_kept_expired";
 
+/// Level: identity-link replication sessions running now.
+pub const TOKEN_LIVE: &str = "mesh_node_repl_live";
+/// Level: bulk-link replication sessions running now.
+pub const TOKEN_LIVE_BULK: &str = "mesh_node_repl_live_bulk";
+/// Level: identity-link sessions kept for a resume now.
+pub const TOKEN_KEPT: &str = "mesh_node_repl_kept";
+/// Level: bulk-link sessions kept for a resume now.
+pub const TOKEN_KEPT_BULK: &str = "mesh_node_repl_kept_bulk";
+/// Level: bytes the kept entries of both lanes hold now.
+pub const TOKEN_KEPT_BYTES: &str = "mesh_node_repl_kept_bytes";
+
 /// Most sessions kept per lane by default. At about 1.4 KB an entry that is
 /// about 22 MB a lane at the cap.
 pub const KEPT_SESSIONS_MAX: usize = 16_384;
@@ -38,8 +57,9 @@ pub const KEPT_SESSIONS_MAX: usize = 16_384;
 /// How long a session is kept after its link ended, by default: six hours.
 pub const KEPT_IDLE_MS: u64 = 6 * 60 * 60 * 1_000;
 
-/// How often the node drops kept sessions past the idle bound, in
-/// milliseconds, when no session ends to do it.
+/// The longest the node waits between sweeps for kept sessions past the
+/// idle bound, in milliseconds, when no session ends to do it. A shorter
+/// idle bound sweeps more often ([`KeptSessionsConfig::sweep_every_ms`]).
 pub const KEPT_SWEEP_EVERY_MS: u64 = 60_000;
 
 /// The bounds on kept sessions. One applies to each lane on its own.
@@ -49,6 +69,17 @@ pub struct KeptSessionsConfig {
     pub max: usize,
     /// An entry kept longer than this, in milliseconds, is dropped.
     pub idle_ms: u64,
+}
+
+impl KeptSessionsConfig {
+    /// How often the node sweeps: a quarter of the idle bound, between a
+    /// quarter of a second and [`KEPT_SWEEP_EVERY_MS`]. An entry is dropped
+    /// at most a quarter of the idle bound after it is due (a test that sets
+    /// the bound to seconds sees it go in seconds).
+    #[must_use]
+    pub fn sweep_every_ms(&self) -> u64 {
+        (self.idle_ms / 4).clamp(250, KEPT_SWEEP_EVERY_MS)
+    }
 }
 
 impl Default for KeptSessionsConfig {
@@ -69,21 +100,31 @@ pub struct Swept {
     pub expired: u64,
 }
 
+/// What one kept entry costs the map: the session's fixed size and the
+/// peer's name, its node (key, value and the two order links) and its slot
+/// in the table. The table's spare slots (a pointer each) are not counted.
+#[must_use]
+pub fn entry_bytes(kept: &KeptSession) -> usize {
+    std::mem::size_of::<(PeerRef, Entry)>() + kept.peer().0.len() + 3 * std::mem::size_of::<usize>()
+}
+
 #[derive(Debug)]
 struct Entry {
     kept: KeptSession,
     at_ms: u64,
-    seq: u64,
 }
 
-/// One lane's kept sessions, least recently kept first.
+/// One lane's kept sessions, least recently kept first: one
+/// insertion-ordered map (`hashlink`), so taking, keeping, evicting the
+/// oldest and expiring from the front are each O(1) per entry.
+///
+/// `hashlink` is a stopgap: this moves to the shared expiring map in
+/// `leviculum_core::bounded_map` when it lands (CIRISAI/leviculum#124).
 #[derive(Debug)]
 pub struct KeptSessions {
     cfg: KeptSessionsConfig,
-    map: HashMap<PeerRef, Entry>,
-    /// Keep order: the first is the least recently kept.
-    order: BTreeMap<u64, PeerRef>,
-    seq: u64,
+    /// Keep order: the front is the least recently kept.
+    map: LinkedHashMap<PeerRef, Entry>,
     bytes: usize,
     evicted: u64,
     expired: u64,
@@ -95,9 +136,7 @@ impl KeptSessions {
     pub fn new(cfg: KeptSessionsConfig) -> Self {
         Self {
             cfg,
-            map: HashMap::new(),
-            order: BTreeMap::new(),
-            seq: 0,
+            map: LinkedHashMap::new(),
             bytes: 0,
             evicted: 0,
             expired: 0,
@@ -107,13 +146,12 @@ impl KeptSessions {
     /// Take `peer`'s kept session out, to resume it.
     pub fn take(&mut self, peer: &PeerRef) -> Option<KeptSession> {
         let e = self.map.remove(peer)?;
-        self.order.remove(&e.seq);
-        self.bytes = self.bytes.saturating_sub(e.kept.bytes());
+        self.bytes = self.bytes.saturating_sub(entry_bytes(&e.kept));
         Some(e.kept)
     }
 
-    /// Keep a session at `now_ms` (replacing one kept for the same peer), then
-    /// drop what is past the bounds.
+    /// Keep a session at `now_ms` (replacing one kept for the same peer, at
+    /// the back), then drop what is past the bounds.
     pub fn keep(&mut self, kept: KeptSession, now_ms: u64) -> Swept {
         let peer = kept.peer().clone();
         let _ = self.take(&peer);
@@ -124,50 +162,43 @@ impl KeptSessions {
                 expired: 0,
             };
         }
-        self.seq = self.seq.wrapping_add(1);
-        self.bytes = self.bytes.saturating_add(kept.bytes());
-        self.order.insert(self.seq, peer.clone());
+        self.bytes = self.bytes.saturating_add(entry_bytes(&kept));
         self.map.insert(
             peer,
             Entry {
                 kept,
                 at_ms: now_ms,
-                seq: self.seq,
             },
         );
         self.sweep(now_ms)
     }
 
     /// Drop every entry kept longer than the idle bound, then the least
-    /// recently kept past the count bound.
+    /// recently kept past the count bound. Both from the front: O(1) an entry
+    /// dropped, never a scan.
     pub fn sweep(&mut self, now_ms: u64) -> Swept {
         let mut out = Swept::default();
-        while let Some((_, peer)) = self.order.first_key_value() {
-            let stale = self
-                .map
-                .get(peer)
-                .is_none_or(|e| now_ms.saturating_sub(e.at_ms) >= self.cfg.idle_ms);
-            if !stale {
-                break;
-            }
-            let peer = peer.clone();
-            if self.take(&peer).is_none() {
-                self.order.pop_first();
-            }
+        while self
+            .map
+            .front()
+            .is_some_and(|(_, e)| now_ms.saturating_sub(e.at_ms) >= self.cfg.idle_ms)
+        {
+            self.pop_front();
             out.expired += 1;
         }
         while self.map.len() > self.cfg.max {
-            let Some((_, peer)) = self.order.pop_first() else {
-                break;
-            };
-            if let Some(e) = self.map.remove(&peer) {
-                self.bytes = self.bytes.saturating_sub(e.kept.bytes());
-            }
+            self.pop_front();
             out.evicted += 1;
         }
         self.evicted = self.evicted.saturating_add(out.evicted);
         self.expired = self.expired.saturating_add(out.expired);
         out
+    }
+
+    fn pop_front(&mut self) {
+        if let Some((_, e)) = self.map.pop_front() {
+            self.bytes = self.bytes.saturating_sub(entry_bytes(&e.kept));
+        }
     }
 
     /// Whether a session is kept for `peer`.
@@ -188,8 +219,7 @@ impl KeptSessions {
         self.map.is_empty()
     }
 
-    /// The bytes the kept entries hold (their fixed size and the peers'
-    /// names; the map's own table is not counted).
+    /// The bytes the kept entries hold ([`entry_bytes`] each).
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.bytes
@@ -249,6 +279,9 @@ mod tests {
         let fixed = std::mem::size_of::<KeptSession>();
         assert_eq!(k.bytes(), fixed + name(1).len());
         assert!(fixed < 2_048, "{fixed} bytes");
+        // With its map node and table slot: well under 2 KiB, against
+        // the 64 KiB a peer a seat budgets.
+        assert!(entry_bytes(&k) < 2_048, "{}", entry_bytes(&k));
     }
 
     /// Catches a kept map that grows past its cap, and an eviction that takes
@@ -289,7 +322,9 @@ mod tests {
         assert_eq!(left, [true, true, true]);
         assert_eq!(
             m.bytes(),
-            (97..100).map(|i| kept(&name(i)).bytes()).sum::<usize>()
+            (97..100)
+                .map(|i| entry_bytes(&kept(&name(i))))
+                .sum::<usize>()
         );
     }
 
@@ -323,6 +358,16 @@ mod tests {
         assert_eq!(m.expired(), 2);
     }
 
+    /// Catches a sweep too slow for a short idle bound, or too eager for a
+    /// long one.
+    #[test]
+    fn the_sweep_follows_the_idle_bound_within_its_limits() {
+        let at = |idle_ms| KeptSessionsConfig { max: 1, idle_ms }.sweep_every_ms();
+        assert_eq!(at(2_000), 500);
+        assert_eq!(at(100), 250);
+        assert_eq!(at(KEPT_IDLE_MS), KEPT_SWEEP_EVERY_MS);
+    }
+
     /// Catches a cap of zero that keeps anything.
     #[test]
     fn a_cap_of_zero_keeps_nothing() {
@@ -344,7 +389,7 @@ mod tests {
             max: cap,
             idle_ms: 60_000,
         });
-        let per = kept(&name(0)).bytes();
+        let per = entry_bytes(&kept(&name(0)));
         for i in 0..5_000usize {
             m.keep(kept(&name(i)), i as u64);
             assert!(m.len() <= cap);

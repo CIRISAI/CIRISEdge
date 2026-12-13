@@ -72,8 +72,8 @@ use super::frame::{
 };
 use super::gauge::{GateError, GateVerdict, Scope, TelemetryEvent};
 use super::kept::{
-    KeptSessions, KeptSessionsConfig, ReplicationSessions, Swept, KEPT_SWEEP_EVERY_MS,
-    TOKEN_KEPT_EVICTED, TOKEN_KEPT_EXPIRED,
+    KeptSessions, KeptSessionsConfig, ReplicationSessions, Swept, TOKEN_KEPT, TOKEN_KEPT_BULK,
+    TOKEN_KEPT_BYTES, TOKEN_KEPT_EVICTED, TOKEN_KEPT_EXPIRED, TOKEN_LIVE, TOKEN_LIVE_BULK,
 };
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::late_reader::{LateHost, LateReader, LateReaderConfig};
@@ -401,8 +401,12 @@ pub struct WireConfig {
     /// read are asked for again, bounded (see [`super::late_reader`]). `None`
     /// turns it off.
     pub late_reader: Option<LateReaderConfig>,
-    /// The bounds on replication sessions kept for peers whose link ended
-    /// ([`super::kept`]): a count per lane and an idle expiry.
+    /// The bounds on replication sessions kept for peers whose link ended,
+    /// so a returning peer resumes where it left off ([`super::kept`]):
+    /// `max` entries per lane (default 16,384; the least recently kept goes
+    /// first) and `idle_ms`, how long one is kept (default six hours). A test
+    /// may set both low (`idle_ms` in seconds is swept within a quarter of
+    /// it). A dropped entry costs only the resume position.
     pub kept_sessions: KeptSessionsConfig,
 }
 
@@ -1229,6 +1233,7 @@ impl Mesh {
             c.max_dials = wire.code_dials_max;
             Arc::new(CodeAnchors::new(c))
         };
+        let wire_kept = wire.kept_sessions;
         let sh = Arc::new(Shared {
             layer: layer.clone(),
             store: store.clone(),
@@ -1261,7 +1266,7 @@ impl Mesh {
             person_pace_ms: wire.person_pace_ms,
             own_shaped_only: shaping.as_ref().is_some_and(|p| p.shaped_only),
             bulk: BulkBook::new(),
-            bulk_sessions: Mutex::new(KeptSessions::new(wire.kept_sessions)),
+            bulk_sessions: Mutex::new(KeptSessions::new(wire_kept)),
             live_sessions: [AtomicU64::new(0), AtomicU64::new(0)],
             offers: OfferBook::new(),
             person_fetches: Mutex::new(HashMap::new()),
@@ -1311,7 +1316,7 @@ impl Mesh {
                 pending: PendingRequests::default(),
                 waiters: HashMap::new(),
                 handlers: HashMap::new(),
-                sessions: KeptSessions::new(wire.kept_sessions),
+                sessions: KeptSessions::new(wire_kept),
                 consumers: Vec::new(),
                 verdicts: HashMap::new(),
                 link_order: 0,
@@ -1589,7 +1594,11 @@ impl Mesh {
         // HOOKUP pacer: the one task that releases what the pacers hold.
         sh.spawn(pace_loop(Arc::clone(&sh), shutdown_rx.clone()));
         // HOOKUP kept sessions: the idle bound holds with no session ending.
-        sh.spawn(kept_sweep_loop(Arc::clone(&sh), shutdown_rx.clone()));
+        sh.spawn(kept_sweep_loop(
+            Arc::clone(&sh),
+            wire_kept.sweep_every_ms(),
+            shutdown_rx.clone(),
+        ));
         // HOOKUP direct: the task, and the notices it sends the runtime.
         if let Some(mut task) = direct_task {
             task.set_quiet(sh.life.quiet.subscribe());
@@ -4948,6 +4957,7 @@ fn spawn_session(
     }
     .map(|kept| PeerSession::resume(kept, sh.driver_cfg.replicate.clone()));
     sh.live_sessions[usize::from(bulk)].fetch_add(1, Ordering::Relaxed);
+    publish_repl_levels(sh);
     sh.rec.count(
         if bulk {
             TOKEN_BULK_REPL_STARTED
@@ -5057,10 +5067,12 @@ fn spawn_session(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .keep(kept, now);
             count_swept(&sh2, swept);
+            publish_repl_levels(&sh2);
         } else {
             sh2.rec.count(TOKEN_REPL_ENDED, Scope::Peer(peer.clone()));
             let swept = sh2.lock().sessions.keep(kept, now);
             count_swept(&sh2, swept);
+            publish_repl_levels(&sh2);
             // Off the link last: a reader that sees it gone sees it counted.
             let mut on = sh2
                 .repl_links
@@ -5088,10 +5100,51 @@ fn count_swept(sh: &Shared, swept: Swept) {
     }
 }
 
+/// The replication sessions now, live and kept, per lane, read without
+/// holding two locks at once.
+fn repl_sessions_now(sh: &Shared) -> ReplicationSessions {
+    let (kept, kept_bytes, evicted, expired) = {
+        let g = sh.lock();
+        (
+            g.sessions.len(),
+            g.sessions.bytes(),
+            g.sessions.evicted(),
+            g.sessions.expired(),
+        )
+    };
+    let (kept_bulk, bulk_bytes, bulk_evicted, bulk_expired) = {
+        let b = sh
+            .bulk_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (b.len(), b.bytes(), b.evicted(), b.expired())
+    };
+    ReplicationSessions {
+        live: sh.live_sessions[0].load(Ordering::Relaxed),
+        live_bulk: sh.live_sessions[1].load(Ordering::Relaxed),
+        kept: kept as u64,
+        kept_bulk: kept_bulk as u64,
+        kept_bytes: kept_bytes.saturating_add(bulk_bytes) as u64,
+        evicted: evicted.saturating_add(bulk_evicted),
+        expired: expired.saturating_add(bulk_expired),
+    }
+}
+
+/// Put the replication sessions' levels on the node's telemetry, beside its
+/// counters (the evictions and expiries are counters already).
+fn publish_repl_levels(sh: &Shared) {
+    let g = repl_sessions_now(sh);
+    sh.rec.set_level(TOKEN_LIVE, g.live);
+    sh.rec.set_level(TOKEN_LIVE_BULK, g.live_bulk);
+    sh.rec.set_level(TOKEN_KEPT, g.kept);
+    sh.rec.set_level(TOKEN_KEPT_BULK, g.kept_bulk);
+    sh.rec.set_level(TOKEN_KEPT_BYTES, g.kept_bytes);
+}
+
 /// Drop kept sessions past the idle bound when no session ends to do it.
 /// Parks while the node is quiet.
-async fn kept_sweep_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
-    let mut tick = tokio::time::interval(Duration::from_millis(KEPT_SWEEP_EVERY_MS));
+async fn kept_sweep_loop(sh: Arc<Shared>, every_ms: u64, mut shutdown: watch::Receiver<bool>) {
+    let mut tick = tokio::time::interval(Duration::from_millis(every_ms));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let quiet = sh.life.quiet.subscribe();
     loop {
@@ -5106,6 +5159,7 @@ async fn kept_sweep_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .sweep(now);
                 count_swept(&sh, swept);
+                publish_repl_levels(&sh);
             }
             r = shutdown.changed() => {
                 if r.is_err() || *shutdown.borrow() {
@@ -6501,31 +6555,7 @@ impl MeshHandle {
     /// bound and by the idle bound ([`super::kept`]).
     #[must_use]
     pub fn replication_sessions(&self) -> ReplicationSessions {
-        let (kept, kept_bytes, mut evicted, mut expired) = {
-            let g = self.sh.lock();
-            (
-                g.sessions.len(),
-                g.sessions.bytes(),
-                g.sessions.evicted(),
-                g.sessions.expired(),
-            )
-        };
-        let b = self
-            .sh
-            .bulk_sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        evicted = evicted.saturating_add(b.evicted());
-        expired = expired.saturating_add(b.expired());
-        ReplicationSessions {
-            live: self.sh.live_sessions[0].load(Ordering::Relaxed),
-            live_bulk: self.sh.live_sessions[1].load(Ordering::Relaxed),
-            kept: kept as u64,
-            kept_bulk: b.len() as u64,
-            kept_bytes: (kept_bytes.saturating_add(b.bytes())) as u64,
-            evicted,
-            expired,
-        }
+        repl_sessions_now(&self.sh)
     }
 
     /// Whether a link is attributed to `peer` now, or a replication session

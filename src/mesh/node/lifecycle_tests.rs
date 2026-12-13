@@ -781,7 +781,8 @@ async fn a_held_envelopes_ttl_runs_through_the_sleep() {
 /// idle bound the node's sweep drops it, with no session ending to do it.
 #[tokio::test(start_paused = true)]
 async fn an_ended_session_is_kept_compact_and_dropped_after_the_idle_bound() {
-    const IDLE_MS: u64 = 300_000;
+    // Seconds, as a host's test would set it.
+    const IDLE_MS: u64 = 8_000;
     let p = pair_custom(
         |l| l,
         |c| {
@@ -800,6 +801,9 @@ async fn an_ended_session_is_kept_compact_and_dropped_after_the_idle_bound() {
     let g = p.ma.replication_sessions();
     assert!(g.live >= 1, "{g:?}");
     assert_eq!(g.kept, 0, "{g:?}");
+    // The same levels ride the node's counters, the telemetry a host scrapes.
+    assert_eq!(total(&p.ma, TOKEN_LIVE), g.live);
+    assert_eq!(total(&p.ma, TOKEN_KEPT), 0);
 
     let Pair {
         a,
@@ -821,11 +825,29 @@ async fn an_ended_session_is_kept_compact_and_dropped_after_the_idle_bound() {
         "one fixed-size entry: {g:?}"
     );
     assert_eq!((g.evicted, g.expired), (0, 0), "{g:?}");
+    assert_eq!(
+        (
+            total(&ma, TOKEN_LIVE),
+            total(&ma, TOKEN_KEPT),
+            total(&ma, TOKEN_KEPT_BYTES)
+        ),
+        (0, 1, g.kept_bytes)
+    );
 
-    step_by(&clock, IDLE_MS + KEPT_SWEEP_EVERY_MS, 1_000).await;
+    // Dropped within a quarter of the idle bound after it is due.
+    let every = KeptSessionsConfig {
+        max: 4,
+        idle_ms: IDLE_MS,
+    }
+    .sweep_every_ms();
+    step_by(&clock, IDLE_MS + every, 1_000).await;
     let g = ma.replication_sessions();
     assert_eq!((g.kept, g.kept_bytes, g.expired), (0, 0, 1), "{g:?}");
     assert_eq!(total(&ma, TOKEN_KEPT_EXPIRED), 1);
+    assert_eq!(
+        (total(&ma, TOKEN_KEPT), total(&ma, TOKEN_KEPT_BYTES)),
+        (0, 0)
+    );
     assert!(!ma.sh.lock().sessions.contains(&b.me));
     let _ = a;
     ma.shutdown(Duration::from_secs(2)).await;
