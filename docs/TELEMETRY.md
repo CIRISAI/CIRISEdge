@@ -72,16 +72,19 @@ at `ae8f53ac`. Every token here is a name the code books; nothing is added for t
 | `mesh_readvertise_ids_slice` | `src/mesh/replicate.rs` | Count (by amount): ids a repeating pass sent from its slice of the old range (classes 1 and 2). |
 | `mesh_readvertise_ids_young` | `src/mesh/replicate.rs` | Count (by amount): ids a repeating pass sent from the YOUNG range: class 0 in full, and rows added since the previous pass began. |
 | `mesh_readvertise_pass` | `src/mesh/replicate.rs` | Count: one repeating re-advertisement pass began. Each pass re-reads the feed from its start, so this makes the cost visible. |
-| `mesh_relief_candidates_unavailable` | `src/mesh/node/relief.rs` | Count: the store could not list its relay candidates (`relay_candidates` answered an error, `Unavailable` until persist 62.12.0). Only the roster's serve seats are named until the next refresh, 60 s on. Node scope. |
-| `mesh_relief_pull_shed` | `src/mesh/replicate.rs` | Count: a class 2 want answered with a `Miss` because the seat-relief lever is on (`MeshHandle::set_seat_relief`); a referral follows the batch's misses. Classes 0 and 1 are never shed. |
+| `mesh_relief_candidates_unavailable` | `src/mesh/node/relief.rs` | Count: the store could not list its announced nodes (`relay_candidates` answered an error, `Unavailable` until persist 62.12.0). Only the roster's serve seats are named until the next refresh, 60 s on. Node scope. |
+| `mesh_relief_pull_shed` | `src/mesh/replicate.rs` | Count: a class 2 want answered with a `Miss` because the relief lever's lease holds (`MeshHandle::pull_shed_pulls`) and a referral can name a node; the referral follows the batch's misses. Classes 0 and 1 are never shed, and with no node to name the pull is served. |
 | `mesh_relief_referral_empty` | `src/mesh/node/relief.rs` | Count: a refusal that may refer found no eligible node with a usable route and the rows the asker may have, so it went bare. Node scope. |
-| `mesh_relief_referral_malformed` | `src/mesh/node/relief.rs` | Count: a `Busy` from this peer carried a payload that is not a well-formed `CSRI` referral; it was dropped. |
+| `mesh_relief_referral_malformed` | `src/mesh/node/relief.rs` | Count: a `Busy` payload or a `CSHR` from this peer that does not decode as a referral; it was dropped and the link stays up. |
 | `mesh_relief_referral_received` | `src/mesh/node/relief.rs` | Count: a `CSRI` referral from this peer was kept (the last per peer, at most 256 peers). |
 | `mesh_relief_referral_repeat_held` | `src/mesh/node/relief.rs` | Count: an asker already referred inside the last 600 s got a bare refusal (one referral per asker per window). Node scope. |
 | `mesh_relief_referral_rows_offered` | `src/mesh/node/relief.rs` | Count (by amount): ids a received referral named that this node lacks, offered to the referring peer's replication session to be wanted. |
 | `mesh_relief_referred` | `src/mesh/node/relief.rs` | Count: a refusal (request-plane `Busy`, a shed pull, or a shaping `off`) sent to this peer carried a referral naming one to three nodes. |
-| `mesh_relief_slot_report` | `src/mesh/node/relief.rs` | Count: a peer's free-slot report was kept in the referrer's table (bounded at 4,096; a report older than 600 s makes no node eligible). Node scope. |
+| `mesh_relief_shed_unreferred` | `src/mesh/node/relief.rs` | Count: a pull the relief lever shed found no node to name at the store (no usable route, or no row the asker may have); that asker is served for the next 600 s. |
+| `mesh_relief_slot_report` | `src/mesh/node/relief.rs` | Count: a peer's free-slot report (its relay offer) was kept in the referrer's table, memory only, with no store write (a report older than 600 s makes no node eligible). Node scope. |
+| `mesh_relief_slot_report_anonymous` | `src/mesh/node/relief.rs` | Count: a relay offer (slot report) from an identity the store lists as anonymous was refused (CC 5.4.6). Node scope. |
 | `mesh_relief_slot_stale` | `src/mesh/node/relief.rs` | Count (by amount): reports older than 600 s pruned from the referrer's table on the 60 s tick. Node scope. |
+| `mesh_relief_slot_table_full` | `src/mesh/node/relief.rs` | Count: a new peer's report was not kept because the slot table (4,096 peers, memory only) is full of fresh reports. A newcomer takes only a stale report's place. Node scope. |
 | `mesh_relief_supply_short` | `src/mesh/node/relief.rs` | Count: a referral was built while under a third of the eligible slots were on homes or servers (the informative supply rule; `MeshHandle::relief_supply_milli` reads the share). Nothing is refused for it. Node scope. |
 | `mesh_revocation_check` | `src/mesh/node/relief.rs` | Count: a revocation check ran (every 15 min by default, `MeshConfig::relief.revocation_check_interval_ms`; 0 turns it off). Node scope. |
 | `mesh_revocation_check_no_source` | `src/mesh/node/relief.rs` | Count: a revocation check found no attributed source to ask. Node scope. |
@@ -106,6 +109,8 @@ at `ae8f53ac`. Every token here is a name the code books; nothing is added for t
 | `mesh_row_wait_kept` | `src/mesh/replicate.rs` | Count: a statement the store answered `Waiting` for turned out to be held (the new door keeps it and admits it by itself), so it was not wanted again. |
 | `mesh_row_waiting` | `src/mesh/replicate.rs` | Count: the store kept nothing and is waiting for something it does not hold. The statement is owed and is wanted again. Not a refusal. |
 | `mesh_shape_referral_bare` | `src/mesh/node.rs` | Count: a shaping refusal on a link that closes at once (shaped-only) went without a referral: no shaped dialler decodes `CSHR` yet, and the link is gone before a `CSRI` could follow. |
+| `mesh_shape_referral_received` | `src/mesh/node/relief.rs` | Count: a `CSHR` (a referral inline, before a shaping refusal) from this peer was decoded and kept. This release receives `CSHR` and sends none. |
+| `mesh_shape_referral_unshaped` | `src/mesh/peer.rs` | Count: a `CSHR` arrived on a node with shaping off; it was dropped and the link stays up. Booked under the link, or its peer once attributed. |
 
 The `mesh_relief_*`, `mesh_revocation_*` and `mesh_shape_referral_bare` rows are seat relief
 (`docs/design/SEAT_RELIEF_REFERRALS.md`). The full set of tokens the library books (link

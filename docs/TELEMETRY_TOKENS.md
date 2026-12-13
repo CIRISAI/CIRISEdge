@@ -610,8 +610,11 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_relief_referral_repeat_held` | `src/mesh/relief.rs` |
 | `mesh_relief_referral_rows_offered` | `src/mesh/relief.rs` |
 | `mesh_relief_referred` | `src/mesh/relief.rs` |
+| `mesh_relief_shed_unreferred` | `src/mesh/relief.rs` |
 | `mesh_relief_slot_report` | `src/mesh/relief.rs` |
+| `mesh_relief_slot_report_anonymous` | `src/mesh/relief.rs` |
 | `mesh_relief_slot_stale` | `src/mesh/relief.rs` |
+| `mesh_relief_slot_table_full` | `src/mesh/relief.rs` |
 | `mesh_relief_supply_short` | `src/mesh/relief.rs` |
 | `mesh_rep` | `src/store_port/persist/live_call.rs` |
 | `mesh_request` | `src/mesh/frame.rs` |
@@ -707,6 +710,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_shape_peer_unshaped` | `src/mesh/peer.rs` |
 | `mesh_shape_policy_changed` | `src/mesh/shape/book.rs` |
 | `mesh_shape_referral_bare` | `src/mesh/relief.rs` |
+| `mesh_shape_referral_received` | `src/mesh/relief.rs` |
+| `mesh_shape_referral_unshaped` | `src/mesh/peer.rs` |
 | `mesh_shape_referred` | `src/mesh/shape/book.rs` |
 | `mesh_shape_refused_at_bound` | `src/mesh/shape/book.rs` |
 | `mesh_shape_refused_by_peer` | `src/mesh/shape/book.rs` |
@@ -923,4 +928,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-914 tokens.
+919 tokens.

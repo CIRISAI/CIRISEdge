@@ -2,6 +2,18 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased
+
+### Added
+- **Seat relief, part one (#1108, CC rc24).** A refusal names up to three announced nodes with
+  a fresh relay offer, by reference (`CSRI`), in a request-plane `Busy` and after a shed pull or
+  a shaping `off`; a two-source revocation check runs every 15 min; the relief lever
+  `relief.shed_pulls` is a host lease, off at start. New `StorePort::relay_candidates` and
+  `revocations_since` answer `Unavailable` until persist 62.12.0.
+- **`CSHR` receiver only.** This release decodes and keeps a shaping referral (`CSHR`) and closes
+  nothing; it sends none, so a shaped-only refusal stays bare (`mesh_shape_referral_bare`). The
+  `CSHR` sender ships one release later, once enough peers receive it.
+
 ## 47.4.1
 
 v47.4.0 with persist moved to v62.9.0 by tag (CIRISKernel kernel-v0.6.23 through it). CIRISVerify
