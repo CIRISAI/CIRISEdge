@@ -1,5 +1,14 @@
 # CIRISEdge Release Notes
 
+# v47.4.4: port mapping covers the facilitator's second port
+
+47.4.4 is v47.4.3 with one fix (#1135). A node that serves the direct-link facilitator with its
+second port (`serve_second_port`) and has router port mapping on now asks the router for UDP
+`serve_facilitator + 1` as well as the listeners and the first port. Before, the second port stayed
+closed behind a home router, so the facilitator could not tell a peer how its NAT maps. A host
+changes nothing: `with_port_mapping(true)` and the direct config it already passes are enough.
+persist v62.10.0, unchanged. No wire break, no migration.
+
 # v47.4.3: a second device gets its room key through an unlisted relay
 
 47.4.3 is v47.4.2 with one change taken back. 47.4.2's last commit stopped covering the parties of

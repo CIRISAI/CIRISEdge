@@ -2,6 +2,14 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.4.4
+
+### Fixed
+- Router port mapping asks for the direct-link facilitator's second UDP port (#1135). With mapping
+  on, the listeners and the facilitator's first port were mapped and the port above it, served
+  under `serve_second_port`, was not: a peer outside a home router reached the first and never the
+  second, and could not learn whether its NAT maps by destination port. No host setting changes.
+
 ## 47.4.3
 
 ### Fixed
