@@ -1,5 +1,15 @@
 # CIRISEdge Release Notes
 
+# v47.4.3: a second device gets its room key through an unlisted relay
+
+47.4.3 is v47.4.2 with one change taken back. 47.4.2's last commit stopped covering the parties of
+rows that name this node's own identities. Through a node that is not a listed serve seat, a
+person's first device then never received the room key its second device forwarded
+(`add_device_then_contact` in the server harness: posting answered `community.seating` for as long
+as the run lasted). The peer's identities and this node's own are one set again, as in the
+candidate the harness passed. Everything else in v47.4.2 stands, including the roll-out notes
+below. persist v62.10.0, unchanged. No wire break, no migration.
+
 # v47.4.2: persist v62.10.0
 
 47.4.2 is v47.4.1 with persist moved to **v62.10.0** by tag, which brings CIRISKernel **kernel-v0.6.25**.

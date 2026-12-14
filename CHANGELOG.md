@@ -2,6 +2,17 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.4.3
+
+### Fixed
+- A person's second device gets its room key again when the two devices meet through a node that
+  is not a listed serve seat. 47.4.2 stopped covering the parties of rows naming this node's own
+  identities, on both the serving and the receiving side, and a relay that is not a seat then
+  refused key-plane rows a device relayed for its own person's parties. The 47.4.2 rule is
+  otherwise unchanged: the peer's identities and this node's own are read as one set again. A
+  seat is still recognised by its identity reference or by the reference of the key its record
+  holds.
+
 ## 47.4.2
 
 v47.4.1 with persist moved to v62.10.0 by tag (CIRISKernel kernel-v0.6.25 through it). CIRISVerify
@@ -19,9 +30,8 @@ v23.16.0 and leviculum unchanged. No wire break. The store port gains reads with
     owner, its person and that person's live devices), one of this node's own, or a serve seat;
   - it names the signer of a row the peer is sent (the store's key-plane rows about that signer
     are offered as its proof);
-  - it names a party of a row the peer is sent that names one of the peer's identities (the other
-    side of a consent or a contact). One hop: not passed on through proofs, and the parties this
-    node's own rows name are not covered (they are not every peer's).
+  - it names a party of a row the peer is sent that names one of the peer's or this node's
+    identities (the other side of a consent or a contact). One hop: not passed on through proofs.
 
   A serve seat is still advertised everything, by any node. Revocations still go to everyone. Rows
   of every other family (the accord, root grants, mesh config, consent, capacity and the rest)
