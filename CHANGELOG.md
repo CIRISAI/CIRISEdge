@@ -9,9 +9,9 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   is not a listed serve seat. 47.4.2 stopped covering the parties of rows naming this node's own
   identities, on both the serving and the receiving side, and a relay that is not a seat then
   refused key-plane rows a device relayed for its own person's parties. The 47.4.2 rule is
-  otherwise unchanged: the peer's identities and this node's own are read as one set again. A
-  seat is still recognised by its identity reference or by the reference of the key its record
-  holds.
+  otherwise unchanged: the peer's identities and this node's own are read as one set again, and
+  a seat is recognised by its identity reference in the bundle only, as before 47.4.2's last
+  commit. This is the code the server harness and the field phone test ran.
 
 ## 47.4.2
 
@@ -40,8 +40,7 @@ v23.16.0 and leviculum unchanged. No wire break. The store port gains reads with
   that name none of a peer's identities. The rule also holds between two nodes that are not
   seats. The set is read when a session starts and again while the store changes: 30 s after a
   row from the peer or a reading that found something new, backing off to 15 minutes. A reading
-  the store cannot answer keeps the whole diff and is tried again. A seat is known by its identity
-  reference in the bundle or by the reference of the key its record holds. The seat must be
+  the store cannot answer keeps the whole diff and is tried again. The seat must be
   upgraded for this half to take effect.
 - **A node that is not a seat does not apply a key-plane row it did not ask for and does not
   require** (defence in depth against a peer that still diffs everything; it needs only the device

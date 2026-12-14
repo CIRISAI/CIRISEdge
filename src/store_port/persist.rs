@@ -2479,22 +2479,10 @@ impl StorePort for PersistStore {
             .genesis_in_force()
             .await
             .map_err(|e| PortError::Unavailable(format!("serve_seats: {e}")))?;
-        // A seat is named by its identity reference, and a link's peer by
-        // the reference of the key that signed its hello. They are one
-        // string until a seat's key is replaced; both are answered, so a
-        // seat is a seat under either.
-        let mut out: Vec<PeerRef> = Vec::new();
-        for s in g.seats() {
-            for r in [
-                PeerRef::new(&s.identity_ref),
-                PeerRef::new(&ciris_verify_core::edition2::identity_ref(&s.kid)),
-            ] {
-                if !out.contains(&r) {
-                    out.push(r);
-                }
-            }
-        }
-        Ok(out)
+        Ok(g.seats()
+            .iter()
+            .map(|s| PeerRef::new(&s.identity_ref))
+            .collect())
     }
 
     async fn node_identities(
