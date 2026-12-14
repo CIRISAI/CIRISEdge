@@ -2244,3 +2244,41 @@ async fn an_empty_seat_answer_adds_nothing_and_the_host_config_stands() {
     assert!(got.unavailable && !got.empty);
     assert_eq!(c.all_interfaces().len(), 1);
 }
+
+/// A facilitator serving its second port asks the router for it too (#1135):
+/// UDP `port + 1`, beside the listeners and the first port leviculum maps on
+/// its own. Without it a peer outside reaches the first port and never the
+/// second, and cannot learn how its NAT maps.
+#[test]
+fn port_mapping_asks_for_the_facilitators_second_port_when_it_is_served() {
+    use leviculum_std::port_mapping::MappingProtocol;
+    let d = tempfile::tempdir().unwrap();
+    let direct = |port: Option<u16>, second: bool| RnsDirectConfig {
+        facilitator: None,
+        facilitator2: None,
+        serve_facilitator: port,
+        serve_second_port: second,
+        accept: true,
+    };
+    let mut c = config(d.path(), None, None).with_port_mapping(true);
+    c.direct = Some(direct(Some(4242), true));
+    let pm = port_mapping_settings(&c);
+    assert!(pm.enabled && pm.map_listeners);
+    assert_eq!(pm.extra_ports, vec![(MappingProtocol::Udp, 4243)]);
+    // Not served, no facilitator, port zero, or no room above the port: none.
+    for (port, second) in [
+        (Some(4242), false),
+        (None, true),
+        (Some(0), true),
+        (Some(u16::MAX), true),
+    ] {
+        c.direct = Some(direct(port, second));
+        assert!(port_mapping_settings(&c).extra_ports.is_empty());
+    }
+    c.direct = None;
+    assert!(port_mapping_settings(&c).extra_ports.is_empty());
+    // Mapping off stays off, whatever is served.
+    let mut off = config(d.path(), None, None);
+    off.direct = Some(direct(Some(4242), true));
+    assert!(!port_mapping_settings(&off).enabled);
+}

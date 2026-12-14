@@ -1324,7 +1324,7 @@ fn node_builder(
         .identity(identity.clone())
         .storage_path(storage)
         .enable_transport(config.enable_transport)
-        .enable_port_mapping(config.port_mapping)
+        .port_mapping(port_mapping_settings(config))
         .link_keepalive(limits.keepalive_secs)
         .data_channel_capacity(limits.data_capacity)
         .max_links(Some(limits.max_links));
@@ -1341,6 +1341,28 @@ fn node_builder(
             .map_err(LinkError::Interface)?;
     }
     Ok(builder)
+}
+
+/// Leviculum's port-mapping settings from ours. Leviculum maps the listeners
+/// and the facilitator's first UDP port; the facilitator's second port (the
+/// one above it, served under `serve_second_port`) is asked for here, since a
+/// probe to it from outside is how a peer learns whether its NAT maps by
+/// destination port (#1135).
+fn port_mapping_settings(config: &RnsConfig) -> leviculum_std::port_mapping::PortMappingConfig {
+    use leviculum_std::port_mapping::{MappingProtocol, PortMappingConfig};
+    let mut pm = PortMappingConfig::default();
+    pm.enabled = config.port_mapping;
+    let second = config
+        .direct
+        .as_ref()
+        .filter(|d| d.serve_second_port)
+        .and_then(|d| d.serve_facilitator)
+        .filter(|p| *p != 0)
+        .and_then(|p| p.checked_add(1));
+    if let Some(port) = second {
+        pm.extra_ports.push((MappingProtocol::Udp, port));
+    }
+    pm
 }
 
 /// Leviculum's direct-link settings from ours.
