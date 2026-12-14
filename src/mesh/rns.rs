@@ -1350,8 +1350,10 @@ fn node_builder(
 /// destination port (#1135).
 fn port_mapping_settings(config: &RnsConfig) -> leviculum_std::port_mapping::PortMappingConfig {
     use leviculum_std::port_mapping::{MappingProtocol, PortMappingConfig};
-    let mut pm = PortMappingConfig::default();
-    pm.enabled = config.port_mapping;
+    let mut pm = PortMappingConfig {
+        enabled: config.port_mapping,
+        ..Default::default()
+    };
     let second = config
         .direct
         .as_ref()
