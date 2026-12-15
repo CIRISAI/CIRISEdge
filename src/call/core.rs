@@ -839,7 +839,7 @@ pub struct CallCore {
 }
 
 impl CallCore {
-    /// A core for the call `start` describes. In a test or `mesh-harness` build
+    /// A core for the call `start` describes. In a test build
     /// `seed` seeds the node's own randomness (join nonces, chunk signing keys,
     /// jitter) so a witness can repeat a run. In every other build that
     /// randomness (the join nonce and the chunk signing keys among it) comes from
@@ -851,9 +851,9 @@ impl CallCore {
     /// # Errors
     /// The roster errors; [`CoreError::NoRandomness`] when the system RNG fails.
     pub fn new(start: CallStart, seed: u64) -> Result<Self, CoreError> {
-        #[cfg(any(test, feature = "mesh-harness"))]
+        #[cfg(test)]
         let rng = StdRng::seed_from_u64(seed ^ 0x5eed_ca11);
-        #[cfg(not(any(test, feature = "mesh-harness")))]
+        #[cfg(not(test))]
         let rng = {
             let mut os = [0u8; 32];
             ciris_crypto::random::fill(&mut os).map_err(|_| CoreError::NoRandomness)?;

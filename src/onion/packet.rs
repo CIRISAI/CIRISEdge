@@ -486,8 +486,8 @@ fn crypto(e: impl std::fmt::Display) -> OnionError {
 
 /// Where a build draws its randomness: the encapsulation seeds and the
 /// random header slots. Production draws from `ciris_crypto::random` (the
-/// OS generator behind a health latch); only test and `mesh-harness` builds
-/// can name another source (`FixedEntropy` and the `*_with` builders).
+/// OS generator behind a health latch); only test builds can name another
+/// source (`FixedEntropy`, through the crate-internal `*_from` builders).
 pub trait Entropy {
     /// Fill `buf`.
     ///
@@ -509,13 +509,13 @@ impl Entropy for SystemEntropy {
 /// A deterministic stream: `SHAKE256(seed)` read in order. For known answers
 /// only — never for a packet that leaves the node, so it does not exist in a
 /// release build.
-#[cfg(any(test, feature = "mesh-harness"))]
+#[cfg(test)]
 pub struct FixedEntropy {
     stream: Vec<u8>,
     at: usize,
 }
 
-#[cfg(any(test, feature = "mesh-harness"))]
+#[cfg(test)]
 impl FixedEntropy {
     /// A stream of `len` bytes from `seed`.
     #[must_use]
@@ -526,7 +526,7 @@ impl FixedEntropy {
     }
 }
 
-#[cfg(any(test, feature = "mesh-harness"))]
+#[cfg(test)]
 impl Entropy for FixedEntropy {
     fn fill(&mut self, buf: &mut [u8]) -> Result<(), OnionError> {
         let end = self.at + buf.len();
@@ -835,7 +835,7 @@ pub fn build_packet(hops: &[HopSpec], payload: &[u8]) -> Result<Vec<u8>, OnionEr
 ///
 /// # Errors
 /// As [`build_packet`].
-#[cfg(any(test, feature = "mesh-harness"))]
+#[cfg(test)]
 pub fn build_packet_with(
     hops: &[HopSpec],
     payload: &[u8],

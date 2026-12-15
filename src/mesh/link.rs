@@ -3,12 +3,12 @@
 //! A link layer gives the mesh reliable, ordered messages between two nodes
 //! and a stream of events. It keys nothing, seals nothing and knows no
 //! identities: a raw link is `Up` and nothing on it is keyed until the
-//! handshake ([`super::handshake`]) has run. [`mem`] is an in-process layer
-//! for tests; the real one rides Reticulum.
+//! handshake ([`super::handshake`]) has run. `mem` is an in-process layer
+//! for tests (test builds only); the real one rides Reticulum.
 
 use tokio::sync::mpsc;
 
-#[cfg(any(test, feature = "mesh-harness"))]
+#[cfg(test)]
 pub mod mem;
 
 /// The largest single message a link carries, in bytes (2 MiB).

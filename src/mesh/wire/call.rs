@@ -269,9 +269,9 @@ pub struct CallWireConfig {
     /// The call's clock: the wall clock.
     pub clock: Arc<dyn CallClock>,
     /// The seed of the call's own choices. `None`: from the OS. A test names
-    /// one. The field exists only in test and `mesh-harness` builds: a release
+    /// one. The field exists only in test builds: a release
     /// host cannot set it.
-    #[cfg(any(test, feature = "mesh-harness"))]
+    #[cfg(test)]
     pub seed: Option<u64>,
 }
 
@@ -974,9 +974,9 @@ impl CallWire {
             return Err(CallWireError::Refused(token::ROOM_HAS_NO_KEY));
         }
         let cfg = &self.shared.cfg;
-        #[cfg(any(test, feature = "mesh-harness"))]
+        #[cfg(test)]
         let seed = cfg.seed.unwrap_or_else(|| rand::rngs::OsRng.next_u64());
-        #[cfg(not(any(test, feature = "mesh-harness")))]
+        #[cfg(not(test))]
         let seed = rand::rngs::OsRng.next_u64();
         let start = CallStart {
             room: spec.room.clone(),

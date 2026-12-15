@@ -65,7 +65,6 @@ Declared in `Cargo.toml`:
 |---|---|
 | `transport-reticulum` | The Reticulum link layer over leviculum, with every interface under this one gate: TCP server and client and UDP (traffic tested), Auto (discovery tested where the host has multicast), Local, Pipe and I2P (build only), and RNode, serial, KISS and AX.25 KISS (build only, never tested against hardware). There is no per-interface feature and no packet-radio feature |
 | `rooms-mls` | The lifted MLS room code (`src/rooms/mls/`); off by default, not on the day-one path |
-| `mesh-harness` | A tracing subscriber for harness runs |
 | `test-anchor` | The test trust anchor of persist and CIRISVerify; never in production |
 
 The default feature set is empty.
@@ -76,7 +75,7 @@ The repository's hooks run these:
 
 ```
 cargo fmt --all -- --check
-cargo clippy --features "transport-reticulum mesh-harness test-anchor" --all-targets -- -D warnings
+cargo clippy --features "transport-reticulum test-anchor" --all-targets -- -D warnings
 ```
 
 Tests are run filtered, one module at a time, for example:
@@ -90,7 +89,7 @@ cargo test --lib -- store_port
 
 CI runs `cargo fmt`, clippy over four feature sets (the line above, the default features,
 `transport-reticulum` alone, and the three with `rooms-mls`), `cargo doc` with warnings as
-errors, `cargo test --lib --features "transport-reticulum mesh-harness test-anchor"`,
+errors, `cargo test --lib --features "transport-reticulum test-anchor"`,
 `cargo deny`, and two test-only cross-builds: Android (arm64-v8a and x86_64, through
 `cargo ndk`) and iOS (device and simulator, on a push). Edge publishes nothing from them. There
 is no `tests/` directory; every test is a unit test beside its module.

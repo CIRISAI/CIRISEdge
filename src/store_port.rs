@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-#[cfg(any(test, feature = "mesh-harness"))]
+#[cfg(test)]
 pub mod mem;
 pub mod mls;
 pub mod persist;

@@ -97,7 +97,7 @@ feature `transport-reticulum`. There is no per-interface feature and no packet-r
 | # | Feature | State | Module | Witness |
 |---|---|---|---|---|
 | 1.1 | The link layer interface (`LinkLayer`): whole messages up to 2 MiB, one event stream | DRIVEN | `src/mesh/link.rs` | `peer_driver_first_contact_both_ways_over_the_link_layer` |
-| 1.2 | The in-memory network (`MemNet`, `MemLink`); test and `mesh-harness` builds only | DRIVEN | `src/mesh/link/mem.rs` | `data_arrives_whole_and_in_order` |
+| 1.2 | The in-memory network (`MemNet`, `MemLink`); test builds only | DRIVEN | `src/mesh/link/mem.rs` | `data_arrives_whole_and_in_order` |
 | 1.3 | Reticulum link layer over leviculum (`RnsLink`) | DRIVEN | `src/mesh/rns.rs` | `node_two_nodes_over_rns_tcp_loopback_come_up_and_converge` |
 | 1.4 | Interfaces (table above), validated before the node is built | DRIVEN | `src/mesh/rns/iface.rs` | `a_missing_device_is_a_named_error_for_every_device_backed_interface` |
 | 1.5 | Transport identity kept across restarts | DRIVEN | `src/mesh/rns.rs` | `a_node_keeps_its_destination_across_restarts` |
@@ -152,7 +152,7 @@ the runtime (see Known limits).
 | # | Feature | State | Module | Witness |
 |---|---|---|---|---|
 | 4.1 | The store port (34 verbs, bytes and ids) | DRIVEN | `src/store_port.rs` | `store_port_bytes_put_are_the_bytes_got` |
-| 4.2 | The in-memory store (`MemStore`); test and `mesh-harness` builds only | DRIVEN | `src/store_port/mem.rs` | `store_port_may_receive_follows_the_audience_and_a_narrowing_changes_it` |
+| 4.2 | The in-memory store (`MemStore`); test builds only | DRIVEN | `src/store_port/mem.rs` | `store_port_may_receive_follows_the_audience_and_a_narrowing_changes_it` |
 | 4.3 | The persist adapter (the verbs listed under "Read this first") | DRIVEN | `src/store_port/persist.rs` | `node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh` |
 | 4.4 | Binary frames; a statement may be 1 MiB plus 16 KiB | DRIVEN | `src/mesh/frame.rs` | `the_statement_bound_is_one_mib_plus_sixteen_kib` |
 | 4.5 | The replication exchange | DRIVEN | `src/mesh/replicate.rs` | `two_stores_with_disjoint_rows_converge_to_the_union` |

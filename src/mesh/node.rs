@@ -6547,7 +6547,7 @@ impl MeshHandle {
     /// take one as a mark, and rows crossed on a link since the mark when
     /// its number grew. Read at both ends, it says which link each end
     /// attributed and that rows crossed it both ways.
-    #[cfg(any(test, feature = "mesh-harness"))]
+    #[cfg(test)]
     #[must_use]
     pub fn attributed_links(&self, peer: &PeerRef) -> Vec<(LinkHandle, u64)> {
         let mut links: Vec<LinkHandle> = self

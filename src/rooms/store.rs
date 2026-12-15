@@ -1,9 +1,9 @@
 //! The storage port for room state: namespaced keys to opaque PLAINTEXT values.
 //! The engine-backed implementation seals them under the engine's one key root.
 
-#[cfg(any(test, feature = "mesh-harness"))]
+#[cfg(test)]
 use std::collections::BTreeMap;
-#[cfg(any(test, feature = "mesh-harness"))]
+#[cfg(test)]
 use std::sync::{Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -34,13 +34,12 @@ pub trait RoomStateStore: Send + Sync {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreFault>;
 }
 
-#[cfg(any(test, feature = "mesh-harness"))]
+#[cfg(test)]
 type RowKey = (String, Vec<u8>);
 
-#[cfg(any(test, feature = "mesh-harness"))]
+#[cfg(test)]
 /// An in-memory [`RoomStateStore`] holding PLAINTEXT. **For tests only**: it
-/// seals nothing and survives nothing. It exists only in test builds and the
-/// `mesh-harness` feature, so a release build cannot hold room keys in the clear. Production state goes through the
+/// seals nothing and survives nothing. It exists only in test builds, so a release build cannot hold room keys in the clear. Production state goes through the
 /// engine-backed store.
 #[derive(Debug, Default)]
 pub struct MemoryRoomStateStore {
@@ -50,7 +49,7 @@ pub struct MemoryRoomStateStore {
     fail_after: Mutex<Vec<(Vec<u8>, usize)>>,
 }
 
-#[cfg(any(test, feature = "mesh-harness"))]
+#[cfg(test)]
 impl MemoryRoomStateStore {
     /// An empty store.
     #[must_use]
@@ -76,7 +75,7 @@ impl MemoryRoomStateStore {
     }
 }
 
-#[cfg(any(test, feature = "mesh-harness"))]
+#[cfg(test)]
 #[async_trait]
 impl RoomStateStore for MemoryRoomStateStore {
     async fn get(&self, namespace: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreFault> {
