@@ -28,7 +28,6 @@ pub mod recv;
 pub mod send;
 #[cfg(test)]
 mod testkit;
-#[allow(dead_code)] // wired by the call core
 pub mod tree;
 pub mod types;
 pub mod wire;

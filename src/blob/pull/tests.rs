@@ -174,11 +174,7 @@ impl World {
 
     fn start(&mut self) {
         let r = self.row;
-        self.feed(PullIn::Start {
-            row: r,
-            room: None,
-            origin: Origin::Host,
-        });
+        self.feed(PullIn::Start { row: r, room: None });
     }
 
     fn serve(&mut self, from: &PeerRef, w: &BlobWantEntry) {
@@ -1109,7 +1105,6 @@ fn the_pulls_the_tags_the_bytes_the_plan_window_and_the_holders_are_bounded() {
         w.feed(PullIn::Start {
             row: row(n),
             room: None,
-            origin: Origin::Owed,
         });
     }
     let queued = (1..=6u8)
@@ -1131,7 +1126,6 @@ fn the_pulls_the_tags_the_bytes_the_plan_window_and_the_holders_are_bounded() {
             PullIn::Start {
                 row: row(n),
                 room: None,
-                origin: Origin::Host,
             },
             &mut out,
         );
@@ -1146,7 +1140,6 @@ fn the_pulls_the_tags_the_bytes_the_plan_window_and_the_holders_are_bounded() {
         PullIn::Start {
             row: row(1),
             room: None,
-            origin: Origin::Host,
         },
         &mut out,
     );
@@ -1422,15 +1415,7 @@ fn a_chunk_over_the_wire_limit_ends_the_pull_by_name_and_is_not_asked() {
     let mut book = PullBook::new(PullConfig::default(), 1);
     let r = row(1);
     let mut out = Vec::new();
-    book.handle(
-        0,
-        PullIn::Start {
-            row: r,
-            room: None,
-            origin: Origin::Host,
-        },
-        &mut out,
-    );
+    book.handle(0, PullIn::Start { row: r, room: None }, &mut out);
     book.handle(
         0,
         PullIn::Plan {

@@ -130,8 +130,7 @@ pub const GAUGE_EVERY: Duration = Duration::from_millis(250);
 /// A leg whose oldest unproved message has waited this long is stalled
 /// (the relay tree's `UPLINK_STALL_MS`).
 pub const LEG_STALL_MS: f64 = 400.0;
-/// Stalled legs that make it the uplink that is stalled, not one slow peer
-/// (the relay tree's `UPLINK_STALL_LEGS`).
+/// Stalled legs that make it the uplink that is stalled, not one slow peer.
 pub const UPLINK_STALL_LEGS: usize = 2;
 /// The link gauges (round trip, queue age) are read every this many
 /// [`GAUGE_EVERY`] ticks: once a second.

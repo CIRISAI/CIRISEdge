@@ -176,15 +176,6 @@ impl Default for PullConfig {
     }
 }
 
-/// Who asked for the pull.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Origin {
-    /// The host called `pull`.
-    Host,
-    /// The store listed the row as owed.
-    Owed,
-}
-
 /// What the book is told.
 #[derive(Debug)]
 pub enum PullIn<'a> {
@@ -194,8 +185,6 @@ pub enum PullIn<'a> {
         row: RowId,
         /// The room, for the hub's carrier choice.
         room: Option<RoomRef>,
-        /// Who asked.
-        origin: Origin,
     },
     /// The store's answer to [`PullOut::AskPlan`].
     Plan {
@@ -489,8 +478,6 @@ impl Holder {
 #[allow(clippy::struct_excessive_bools)]
 struct Pull {
     room: Option<RoomRef>,
-    #[allow(dead_code)]
-    origin: Origin,
     state: PState,
     head: Option<PlanHead>,
     announced: bool,
@@ -680,7 +667,7 @@ impl PullBook {
     pub fn handle(&mut self, now_ms: u64, input: PullIn<'_>, out: &mut Vec<PullOut>) {
         self.now = self.now.max(now_ms);
         match input {
-            PullIn::Start { row, room, origin } => self.start(row, room, origin, out),
+            PullIn::Start { row, room } => self.start(row, room, out),
             PullIn::Plan { row, step } => self.plan(row, step, out),
             PullIn::Chunks {
                 row,
@@ -737,7 +724,7 @@ impl PullBook {
         out.push(PullOut::Event { row, ev });
     }
 
-    fn start(&mut self, row: RowId, room: Option<RoomRef>, origin: Origin, out: &mut Vec<PullOut>) {
+    fn start(&mut self, row: RowId, room: Option<RoomRef>, out: &mut Vec<PullOut>) {
         if self.pulls.contains_key(&row) {
             out.push(PullOut::Count(PULL_JOINED));
             return;
@@ -758,7 +745,6 @@ impl PullBook {
             row,
             Pull {
                 room,
-                origin,
                 state: PState::Queued,
                 head: None,
                 announced: false,

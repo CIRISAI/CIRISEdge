@@ -681,6 +681,63 @@ fn relaying_room() -> Room {
     r
 }
 
+/// **A relay counts what it forwards, per child** (`AlmCounts::relayed_bytes`,
+/// `RoomTree::relayed_to`): R relays A's stream to B and C, so every chunk R
+/// forwards adds its wire size once per child, and the members that relay
+/// nothing count nothing.
+#[test]
+fn a_relay_counts_the_bytes_it_forwards_per_child() {
+    const N: u64 = 10;
+    let mut r = relaying_room();
+    let sa = sid(1);
+    let before = r.nodes[1].counts().clone();
+    let was: BTreeMap<MemberIx, (u64, u64)> = r.nodes[1]
+        .relayed_to()
+        .into_iter()
+        .map(|e| (e.child, (e.bytes, e.chunks)))
+        .collect();
+    assert!(before.relayed_bytes > 0, "R relayed A during the run");
+    assert_eq!(
+        before.relayed_bytes,
+        was.values().map(|(b, _)| b).sum::<u64>(),
+        "the total is the sum over the children"
+    );
+    for _ in 0..N {
+        r.now += 50;
+        r.chunk(0, sa);
+    }
+    let after = r.nodes[1].counts();
+    assert_eq!(
+        after.forwarded - before.forwarded,
+        N,
+        "R forwarded each chunk"
+    );
+    assert_eq!(
+        after.relayed_bytes - before.relayed_bytes,
+        2 * N * CHUNK_BYTES,
+        "each chunk counted once per child"
+    );
+    let now = r.nodes[1].relayed_to();
+    assert_eq!(
+        now.iter().map(|e| e.child).collect::<Vec<_>>(),
+        vec![ix(2), ix(3)],
+        "R's children are B and C"
+    );
+    for e in &now {
+        let (bytes, chunks) = was.get(&e.child).copied().unwrap_or_default();
+        assert_eq!(e.chunks - chunks, N, "child {}", e.child);
+        assert_eq!(e.bytes - bytes, N * CHUNK_BYTES, "child {}", e.child);
+        assert_eq!(e.streams, vec![sa], "child {}", e.child);
+    }
+    for m in [0, 2, 3] {
+        assert!(
+            r.nodes[m].relayed_to().is_empty(),
+            "member {m} relays nothing"
+        );
+        assert_eq!(r.nodes[m].counts().relayed_bytes, 0, "member {m}");
+    }
+}
+
 /// **Tree.tla `NoRelayUnderHeldCap`**: a member found constrained holds no
 /// relay child for the rest of the cap. R reads a stall verdict, sheds both
 /// children at once, and while its budget stays in force (the verdict itself

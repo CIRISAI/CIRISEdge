@@ -162,7 +162,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::blob::pull::{Origin, PullBook, PullConfig, PullEvent, PullIn, PullOut};
+use crate::blob::pull::{PullBook, PullConfig, PullEvent, PullIn, PullOut};
 use crate::blob::serve::{ServeBook, ServeConfig, ServeIn, ServeOut};
 use crate::blob::wire::{encode_set, BlobFrame};
 use crate::blob::{LinkFacts, RoomRef};
@@ -1820,11 +1820,7 @@ impl BlobWireTask {
                 self.scanning = false;
                 self.owed_after = next;
                 for row in rows {
-                    let p = self.pull_in(PullIn::Start {
-                        row,
-                        room: None,
-                        origin: Origin::Owed,
-                    });
+                    let p = self.pull_in(PullIn::Start { row, room: None });
                     // A refused owed pull is simply not started: the next scan
                     // tries again.
                     self.run_pull(p);
@@ -2140,11 +2136,7 @@ impl BlobWireTask {
                 let (ev_tx, ev_rx) = mpsc::channel(64);
                 let (progress_tx, progress_rx) = watch::channel(Progress::default());
                 let (end_tx, end_rx) = watch::channel(None);
-                let outs = self.pull_in(PullIn::Start {
-                    row,
-                    room,
-                    origin: Origin::Host,
-                });
+                let outs = self.pull_in(PullIn::Start { row, room });
                 if outs
                     .iter()
                     .any(|o| matches!(o, PullOut::Busy(r) if *r == row))
@@ -2184,11 +2176,7 @@ impl BlobWireTask {
             }
             Cmd::Prioritize { row, seqs } => {
                 // A reader wants these chunks: make sure a pull exists.
-                let start = self.pull_in(PullIn::Start {
-                    row,
-                    room: None,
-                    origin: Origin::Host,
-                });
+                let start = self.pull_in(PullIn::Start { row, room: None });
                 self.run_pull(start);
                 let outs = self.pull_in(PullIn::Prioritize { row, seqs });
                 self.run_pull(outs);

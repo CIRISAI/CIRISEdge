@@ -1,12 +1,7 @@
 //! Fixtures the pipeline tests share: a room, publishers with their keys and
 //! bindings, and bound tables.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    dead_code
-)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::sync::Arc;
 
@@ -39,8 +34,6 @@ pub struct Publisher {
     pub ix: MemberIx,
     pub seed: u8,
     pub stream: StreamId,
-    pub epoch: u64,
-    pub chunk_public: [u8; 32],
     pub binding: Vec<u8>,
     pub own: Option<OwnStream>,
 }
@@ -107,8 +100,6 @@ pub fn publisher(
         ix,
         seed,
         stream,
-        epoch,
-        chunk_public,
         binding,
         own: Some(OwnStream::new(stream, epoch, signer, dek, framing)),
     }

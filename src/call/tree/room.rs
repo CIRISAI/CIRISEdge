@@ -527,7 +527,7 @@ pub(super) struct AlmState {
     relayed: BTreeMap<MemberIx, (u64, u64, BTreeSet<StreamId>)>,
     /// G8 — this node's uplink is stalled: its legs' Channels hold messages
     /// unproved far past the RTT floor ([`UPLINK_STALL_MS`] on at least
-    /// [`UPLINK_STALL_LEGS`] legs). On a datagram uplink this is the only
+    /// [`UPLINK_STALL_LEGS`](crate::mesh::wire::call::UPLINK_STALL_LEGS) legs). On a datagram uplink this is the only
     /// sender-side sign of a bottleneck past the process (a router, a
     /// bufferbloated cellular queue): the egress meter's refusals never
     /// come (`path_meter` "Limit: datagram legs").
@@ -544,8 +544,6 @@ pub(super) struct AlmState {
     budget_in_force: bool,
     /// 45.3 row DR — [`UplinkDrain`].
     drain: UplinkDrain,
-    /// Test seam: rows DR, STALE and AGE off (the backlog is still read).
-    drain_off_for_test: bool,
     /// G8 — frames made between ticks (the shed on a stall's rise), sent
     /// with the next tick's.
     pending_out: Vec<Outgoing>,
@@ -590,16 +588,12 @@ pub(super) const STREAM_LIVE_MS: u64 = 2_000;
 /// stalled: far above any propagation floor this mesh runs at, and under
 /// leviculum's ~1.3 s retry budget (leviculum#113).
 pub(super) const UPLINK_STALL_MS: u64 = 400;
-/// G8 — how many stalled legs make it the UPLINK (not one slow peer). With
-/// one leg (a two-person call) there is no verdict, and none is needed: a
-/// publisher with one child has nothing to shed.
-pub(super) const UPLINK_STALL_LEGS: usize = 2;
 /// G8 — the earlier verdict: a leg's oldest unproved Channel message is
 /// BACKLOGGED when it was already unproved at the previous watch tick (its
 /// age is rising) and has waited this long past the leg's own RTT floor
 /// (`min_rtt`, so a long but uncongested path is not a queue). The uplink is
 /// stalled when EVERY leg with something unproved is backlogged and there
-/// are at least [`UPLINK_STALL_LEGS`] of them: one slow peer is one leg, and
+/// are at least [`UPLINK_STALL_LEGS`](crate::mesh::wire::call::UPLINK_STALL_LEGS) of them: one slow peer is one leg, and
 /// a leg that proves its messages in time vetoes the verdict.
 pub(super) const UPLINK_BACKLOG_MS: u64 = 200;
 /// G8 — how long a stall verdict holds after its last detection: about the
@@ -774,7 +768,6 @@ impl AlmState {
             relay_hold: false,
             budget_in_force: false,
             drain: UplinkDrain::default(),
-            drain_off_for_test: false,
             pending_out: Vec::new(),
             estimate_age_ms: 0,
             offered_at: BTreeMap::new(),
@@ -821,12 +814,6 @@ impl AlmState {
         }
     }
 
-    /// G8 serial redial — whether this node's own stream carried media in
-    /// its last measured window (a silent listener's legs carry no media).
-    pub(super) fn publishing(&self) -> bool {
-        self.own_rate.full_bps > 0.0 || self.own_rate.win_full > 0
-    }
-
     /// G8 — whether the stall verdict holds now (detected, or latched).
     pub(super) fn uplink_stalled(&self) -> bool {
         self.uplink_stall
@@ -835,11 +822,6 @@ impl AlmState {
     /// 45.3 row DR — fold this tick's uplink backlog reading ([`UplinkDrain`]).
     pub(super) fn observe_uplink_backlog(&mut self, backlog_ms: Option<u64>) -> Option<bool> {
         let now = self.now_ms();
-        if self.drain_off_for_test {
-            self.drain = UplinkDrain::default();
-            self.drain.backlog_ms = backlog_ms;
-            return None;
-        }
         let changed = self.drain.observe(now, backlog_ms);
         if changed == Some(true) {
             self.label(super::labels::ALM_DRAIN_ENTERED);
@@ -847,23 +829,14 @@ impl AlmState {
         changed
     }
 
-    /// Test seam: turn rows DR, STALE and AGE off (`true`) or back on.
-    pub(super) fn set_drain_off_for_test(&mut self, off: bool) {
-        self.drain_off_for_test = off;
-    }
-
-    /// Whether the queue rules (DR, STALE, AGE) are off (a test seam).
-    pub(super) fn queue_rules_off(&self) -> bool {
-        self.drain_off_for_test
-    }
-
     /// 45.3 row STALE — whether media handed to the uplink now would reach
     /// its receivers stale ([`stale_at_sender`] on this tick's backlog).
     pub(super) fn sends_stale(&self) -> bool {
-        !self.drain_off_for_test && stale_at_sender(self.drain.backlog_ms())
+        stale_at_sender(self.drain.backlog_ms())
     }
 
     /// 45.3 row DR — whether this node withholds media now.
+    #[cfg(test)]
     pub(super) fn draining(&self) -> bool {
         self.drain.active()
     }
@@ -1049,6 +1022,7 @@ impl AlmState {
     }
 
     /// Whether this node offers relay now.
+    #[cfg(test)]
     pub(super) fn relay_capable(&self) -> bool {
         self.relay_capable
     }
@@ -1127,23 +1101,10 @@ impl AlmState {
         u16::try_from(kids.len()).unwrap_or(u16::MAX)
     }
 
-    /// The streams this node receives, with the publisher each names.
-    pub(super) fn streams_of(&self, publisher: MemberIx) -> Vec<StreamId> {
-        self.publisher_of
-            .iter()
-            .filter(|(_, p)| **p == publisher)
-            .map(|(s, _)| *s)
-            .collect()
-    }
-
     /// The primary parent this node chose for `stream`, if any.
+    #[cfg(test)]
     pub(super) fn primary_of(&self, stream: StreamId) -> Option<MemberIx> {
         self.sels.get(&stream).and_then(|s| s.primary().copied())
-    }
-
-    /// The publisher `stream` names.
-    pub(super) fn publisher_of(&self, stream: StreamId) -> Option<MemberIx> {
-        self.publisher_of.get(&stream).copied()
     }
 
     /// The call's monotonic clock (ms).
@@ -1256,12 +1217,8 @@ impl AlmState {
         self.log.hash_hex()
     }
 
-    /// Records in the decision log.
-    pub(super) fn log_len(&self) -> u64 {
-        self.log.len()
-    }
-
     /// Records of one kind.
+    #[cfg(test)]
     pub(super) fn log_count(&self, kind: DecisionKind) -> u64 {
         self.log.count(kind)
     }
@@ -1469,6 +1426,7 @@ impl AlmState {
     }
 
     /// The service tier now.
+    #[cfg(test)]
     pub(super) fn tier(&self) -> ServiceTier {
         self.tier
     }
@@ -1853,7 +1811,7 @@ impl AlmState {
         // chunks to make them stale would otherwise never be silent). It is
         // the publisher's word that its media is late, which excuses the
         // silence only by the rule's own bound (`note_stale_end_to_end`).
-        if is_stale_end_to_end(Some(age_ms)) && !self.queue_rules_off() {
+        if is_stale_end_to_end(Some(age_ms)) {
             return Some(age_ms);
         }
         let Some(sel) = self.sels.get_mut(&stream) else {
@@ -2320,18 +2278,6 @@ impl AlmState {
             })
             .copied()
             .collect()
-    }
-
-    /// The publisher a verified binding names for `stream`, if any.
-    pub(super) fn bound_publisher_of(&self, stream: StreamId) -> Option<MemberIx> {
-        self.bound_publisher.get(&stream).copied()
-    }
-
-    /// When `stream`'s chunks last arrived on any path (call ms), if ever.
-    pub(super) fn stream_last_activity_ms(&self, stream: StreamId) -> Option<u64> {
-        self.sels
-            .get(&stream)
-            .and_then(ParentSelector::last_activity_ms)
     }
 
     /// Ask this node's parents for `stream` for at most `cap` (`None`:
@@ -3385,7 +3331,7 @@ impl RoomTree {
                 let age = self
                     .st
                     .on_chunk(stream, from, epoch, seq, bytes, source_ms, base, hop_lost);
-                let stale = is_stale_end_to_end(age) && !self.st.queue_rules_off();
+                let stale = is_stale_end_to_end(age);
                 let witness = stale
                     && age.is_some_and(|a| {
                         self.st.counts.stale_dropped += 1;
@@ -3398,6 +3344,9 @@ impl RoomTree {
                     .forward_targets(stream, epoch, seq, from, codec_id, layer)
                 {
                     self.st.counts.forwarded += 1;
+                    for child in &to {
+                        self.st.note_relayed(*child, stream, bytes);
+                    }
                     out.push(TreeOut::Forward {
                         stream,
                         epoch,
