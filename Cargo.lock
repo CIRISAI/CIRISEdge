@@ -772,7 +772,6 @@ dependencies = [
  "openmls_basic_credential",
  "openmls_libcrux_crypto",
  "openmls_traits",
- "parking_lot",
  "proptest",
  "rand 0.8.7",
  "rand_chacha 0.3.1",

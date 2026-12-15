@@ -74,8 +74,7 @@ libcrux-kem = "=0.0.10"
 libcrux-sha3 = "=0.0.11"
 openmls_traits           = { version = "0.5.0", optional = true }
 tls_codec                = { version = "0.4.2", features = ["derive"], optional = true }
-# Locks and randomness; rand_chacha drives the Poisson emission schedule.
-parking_lot = "0.12"
+# Randomness; rand_chacha drives the Poisson emission schedule.
 rand = { version = "0.8", default-features = false, features = ["std", "std_rng"] }
 rand_chacha = { version = "0.3", default-features = false, features = ["std"] }
 # Reticulum, via Leviculum.

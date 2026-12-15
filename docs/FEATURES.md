@@ -248,7 +248,7 @@ Without `WireConfig::direct` the runtime refuses a direct-link proposal at once 
 | 12.1 | Bounded decoding and size limits | DRIVEN | `src/mesh/frame.rs`, `src/mesh/seal.rs` | `every_prefix_of_every_valid_frame_is_refused_without_a_panic` |
 | 12.2 | Request-door rate windows | DRIVEN | `src/mesh/request.rs` | `forged_requests_with_a_victims_key_record_do_not_spend_the_victims_budget` |
 | 12.3 | One keyed rate limiter (admission's per-key ledger) | DRIVEN | `src/rate_limit.rs` (through `mesh::admit`) | `a1_a_flooding_key_is_denied_and_others_are_untouched` |
-| 12.4 | The service ladder, shed levers, reachability tracker, runtime thread budget (carried) | BUILT | `src/load_ladder.rs`, `src/load_levers.rs`, `src/reachability.rs`, `src/runtime_budget.rs` | `host_pressure_raises_at_once_and_lowers_one_step_per_cooldown` |
+| 12.4 | The service ladder and shed levers (carried) | BUILT | `src/load_ladder.rs`, `src/load_levers.rs` | `host_pressure_raises_at_once_and_lowers_one_step_per_cooldown` |
 | 12.5 | The link layer's egress hooks (queue age, rate), read by the pacer | DRIVEN | `src/mesh/rns.rs`, `src/mesh/wire/pacer.rs` | `the_egress_hooks_set_a_rate_and_read_the_queue_age` |
 | 12.6 | Relief levers read from mesh configuration | ABSENT | | |
 
