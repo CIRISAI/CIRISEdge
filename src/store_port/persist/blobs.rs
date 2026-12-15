@@ -215,9 +215,15 @@ pub fn plane_error(e: &BlobPlaneError) -> PortError {
 /// `bytes_in_row`): its bytes ride in its row, so the plan answers `No`
 /// (the only answer that ends a pull) and neither gate is asked. The host
 /// reads the bytes from the row.
+///
+/// Whether the row carries its bytes is the store's own answer
+/// (`FileRow::bytes`), never re-derived from the size: the door holds a
+/// `file:v1` row's bytes exactly when it is at most 16 KiB, and a file-tree
+/// manifest row (persist 63 presents it as a file row at its manifest digest)
+/// carries none at any size; its manifest is a blob (CIRISEdge#1128).
 pub fn plan_of(f: &FileRow) -> Result<PlanStep, PortError> {
     match &f.address {
-        FileAddress::Digest(_) if f.size <= crate::store_port::plane::SHAPED_FILE_MAX => {
+        FileAddress::Digest(_) if f.bytes.is_some() => {
             Ok(PlanStep::No(RefusalName::new(BLOB_WORD_BYTES_IN_ROW)))
         }
         FileAddress::Digest(d) => Ok(PlanStep::Ready(PlanHead {
@@ -881,13 +887,18 @@ mod tests {
     use super::*;
     use ciris_persist::federation::edition2::names::RowId as ERow;
 
+    /// A file row as the store presents it: a `file:v1` row addressed by
+    /// digest carries its bytes exactly when it is at most 16 KiB (the door's
+    /// rule).
     fn file(address: FileAddress, size: u64) -> FileRow {
+        let in_row = matches!(address, FileAddress::Digest(_))
+            && size <= crate::store_port::plane::SHAPED_FILE_MAX;
         FileRow {
             address,
             size,
             scope: "community".into(),
             sealed: false,
-            bytes: None,
+            bytes: in_row.then(|| vec![0; usize::try_from(size).unwrap()]),
         }
     }
 
@@ -922,6 +933,34 @@ mod tests {
         }
         let big = file(FileAddress::Digest([7; 32]), 16_385);
         assert!(matches!(plan_of(&big).unwrap(), PlanStep::Ready(_)));
+    }
+
+    /// A file-tree manifest row is presented as a file row at its manifest
+    /// digest with no bytes in it (persist 63): its plan is the blob at any
+    /// size, a small manifest too (CIRISEdge#1128). Before: the plan re-read
+    /// the size and answered `bytes_in_row` for every manifest of at most
+    /// 16 KiB, so the pull ended there and nothing was fetched.
+    #[test]
+    fn blobs_a_small_tree_manifest_row_is_planned_as_its_blob() {
+        for size in [1, 316, 16_384, 16_385] {
+            let tree = FileRow {
+                address: FileAddress::Digest([7; 32]),
+                size,
+                scope: "federation".into(),
+                sealed: false,
+                bytes: None,
+            };
+            assert_eq!(
+                plan_of(&tree).unwrap(),
+                PlanStep::Ready(PlanHead {
+                    root: BlobId([7; 32]),
+                    chunks: 1,
+                    plain_len: size,
+                    stored_len: size
+                }),
+                "size {size}"
+            );
+        }
     }
 
     #[test]

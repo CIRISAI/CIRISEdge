@@ -3586,6 +3586,8 @@ mod live_mls;
 #[cfg(test)]
 mod live_person;
 #[cfg(test)]
+pub(crate) mod live_tree;
+#[cfg(test)]
 mod live_voice;
 
 #[cfg(test)]

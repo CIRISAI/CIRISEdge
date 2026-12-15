@@ -974,6 +974,267 @@ async fn a_pull_on_two_real_adapters_with_no_holder_list_lands_the_bytes() {
     stop.store(true, Ordering::Relaxed);
 }
 
+// ---- a file-tree manifest row on three REAL adapters (CIRISEdge#1128) ----
+
+/// Run `body` in a child process of this test binary that runs the test
+/// `name` alone, with Verify's test-anchor mode on in that child's
+/// environment only. The tree world needs persist's fixture genesis, whose
+/// custody evidence chains to the MOCK attestation root, which Verify trusts
+/// only while `CIRIS_TESTING_MODE=true`. A lib test must not set that
+/// variable: every test in this process reads it (CIRISPersist#738).
+fn in_test_anchor_child<F, Fut>(name: &str, body: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    const CHILD: &str = "CIRIS_EDGE_TREE_WITNESS_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(body());
+        return;
+    }
+    let path = format!("{}::{name}", module_path!());
+    let path = path
+        .split_once("::")
+        .map_or(path.as_str(), |(_, rest)| rest);
+    let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([path, "--exact", "--include-ignored", "--nocapture"])
+        .args(["--test-threads=1"])
+        .env("CIRIS_TESTING_MODE", "true")
+        .env(CHILD, "1")
+        .output()
+        .expect("the child runs");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    print!("{stdout}");
+    eprint!("{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "the witness failed in its child");
+    assert!(
+        stdout.contains("1 passed"),
+        "the child ran the witness itself, not nothing"
+    );
+}
+
+/// CIRISEdge#1128, the store's half: a file-tree manifest row on three REAL
+/// persist adapters (persist 63). A signed the row and keeps its manifest
+/// blob; B and C hold the row and not the blob. Every read the wire's
+/// linked-peer candidate scan makes is answered so the scan carries the pull:
+/// `holders_of` lists nobody (a tree row has no `file:v1` receipts), B's
+/// `blob_plan` is `Ready` at the manifest digest (it answered `bytes_in_row`
+/// for a manifest of at most 16 KiB before), and B's `may_serve_blob` puts
+/// both linked peers in the row's audience. A node holding the row and not
+/// the bytes answers `Waiting(blob_not_held)`, and again after its tree cache
+/// is evicted.
+#[test]
+fn a_tree_manifest_row_is_planned_and_served_as_its_blob_on_real_adapters() {
+    in_test_anchor_child(
+        "a_tree_manifest_row_is_planned_and_served_as_its_blob_on_real_adapters",
+        tree_row_store_witness,
+    );
+}
+
+async fn tree_row_store_witness() {
+    use crate::store_port::persist::live_tree::{evict_tree_cache, presented_as_file, tree_world};
+    let w = tree_world(0x5a, &["bin/agent", "lib/agent.so", "share/agent.dat"]).await;
+    let id = BlobId(w.hash);
+    let size = u64::try_from(w.blob.len()).unwrap();
+    assert!(
+        size <= crate::store_port::plane::SHAPED_FILE_MAX,
+        "a small manifest"
+    );
+    let (pa, pb, pc) = (
+        PeerRef::new(&w.a.key),
+        PeerRef::new(&w.b.key),
+        PeerRef::new(&w.c.key),
+    );
+    let not_held = MayServe::Waiting(WaitKind::Other(Arc::from(MAY_SERVE_NOT_HELD)));
+    let head = PlanStep::Ready(crate::store_port::PlanHead {
+        root: id,
+        chunks: 1,
+        plain_len: size,
+        stored_len: size,
+    });
+    for (n, s) in [("B", &w.b.store), ("C", &w.c.store)] {
+        assert!(presented_as_file(s, &w.row).await, "{n}: a file row");
+        assert_eq!(s.blob_plan(&w.row).await.unwrap(), head, "{n}'s plan");
+        assert!(
+            !matches!(s.holders_of(&w.row).await, Ok(Holders::Peers(ref l)) if !l.is_empty()),
+            "{n}: the store lists no holder of a tree row"
+        );
+        assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![false], "{n}");
+    }
+    // The candidate scan's question, put to B's store: both linked peers are
+    // in the row's audience (B holds no bytes, so the answer is the wait).
+    assert_eq!(
+        w.b.store.may_serve_blob(&pa, &w.row, &id).await.unwrap(),
+        not_held
+    );
+    assert_eq!(
+        w.b.store.may_serve_blob(&pc, &w.row, &id).await.unwrap(),
+        not_held
+    );
+    // The holder's and the empty node's serve answers.
+    assert_eq!(
+        w.a.store.may_serve_blob(&pb, &w.row, &id).await.unwrap(),
+        MayServe::Yes {
+            stored_len: u32::try_from(size).unwrap()
+        },
+        "A holds the bytes"
+    );
+    assert_eq!(
+        w.c.store.may_serve_blob(&pb, &w.row, &id).await.unwrap(),
+        not_held,
+        "C holds the row, not the bytes"
+    );
+    // B adopts the bytes through the port, then evicts its tree cache: the
+    // row is still planned, and its serve answer is the wait again.
+    let got =
+        w.b.store
+            .adopt_blobs(
+                &w.row,
+                &[AdoptItem {
+                    id,
+                    bytes: Arc::from(&w.blob[..]),
+                    from: pa.clone(),
+                }],
+            )
+            .await
+            .unwrap();
+    assert_eq!(got, vec![AdoptOutcome::Admitted]);
+    assert_eq!(
+        &*w.b.store.get_blob(&id).await.unwrap().unwrap(),
+        &w.blob[..]
+    );
+    assert!(matches!(
+        w.b.store.may_serve_blob(&pc, &w.row, &id).await.unwrap(),
+        MayServe::Yes { .. }
+    ));
+    assert_eq!(evict_tree_cache(&w.b.store, 0).await, vec![w.hash]);
+    assert_eq!(w.b.store.has_blobs(&[id]).await.unwrap(), vec![false]);
+    assert_eq!(
+        w.b.store.may_serve_blob(&pc, &w.row, &id).await.unwrap(),
+        not_held,
+        "evicted: the row is held, the bytes are not"
+    );
+    assert_eq!(w.b.store.blob_plan(&w.row).await.unwrap(), head);
+    // The author's own blob is kept by an evict.
+    assert!(evict_tree_cache(&w.a.store, 0).await.is_empty());
+    assert_eq!(w.a.store.has_blobs(&[id]).await.unwrap(), vec![true]);
+}
+
+/// CIRISEdge#1128, the wire's half: B pulls the tree row with no holder
+/// list. C, linked first, is asked and misses; the pull parks; A links up and
+/// the bytes land in B's store; no scan ever answers
+/// `blob_no_candidate_holder`.
+///
+/// BLOCKED on persist 63: the Kernel's receipt gates and `custody:ack` read
+/// `file:v1` rows only. For the tree manifest's digest B's
+/// `may_receive_blob(from A)` and A's `may_offer_blob(to B)` both answer
+/// `bytes_in_row` (a manifest of at most 16 KiB; over it, `unsolicited_blob`
+/// and `no_file_row`), and A's own `here` for the tree row is refused ("the
+/// statement named is not a `file:v1` row"), so the pull ends
+/// `Refused(bytes_in_row)` before any want is sent.
+#[test]
+#[ignore = "CIRISEdge#1128: persist 63's blob receipt gates and custody:ack read file:v1 rows only"]
+fn a_tree_manifest_row_is_pulled_through_the_candidate_scan_on_real_adapters() {
+    in_test_anchor_child(
+        "a_tree_manifest_row_is_pulled_through_the_candidate_scan_on_real_adapters",
+        tree_row_pull_witness,
+    );
+}
+
+async fn tree_row_pull_witness() {
+    use crate::store_port::persist::live_tree::{hand, tree_here, tree_world};
+    let w = tree_world(0x5b, &["bin/agent", "lib/agent.so", "share/agent.dat"]).await;
+    let id = BlobId(w.hash);
+    let (pa, pb, pc) = (
+        PeerRef::new(&w.a.key),
+        PeerRef::new(&w.b.key),
+        PeerRef::new(&w.c.key),
+    );
+    // A's own `here`, held by B and C (the receipt gate's source).
+    let here = tree_here(&w.a.store, &w.row, &id)
+        .await
+        .expect("A signs its own here for the tree row's blob");
+    hand(&w.b.store, &here).await;
+    hand(&w.c.store, &here).await;
+
+    let a_store: Arc<dyn StorePort> = Arc::new(w.a.store);
+    let b_store: Arc<dyn StorePort> = Arc::new(w.b.store);
+    let c_store: Arc<dyn StorePort> = Arc::new(w.c.store);
+    let dummy = || Arc::new(MemStore::new(IdRule::Sha256));
+    let node_a = rename(
+        node_over(1, BlobWireConfig::default(), a_store, dummy()),
+        &pa,
+    );
+    let node_b = rename(
+        node_over(2, BlobWireConfig::default(), b_store.clone(), dummy()),
+        &pb,
+    );
+    let node_c = rename(
+        node_over(3, BlobWireConfig::default(), c_store, dummy()),
+        &pc,
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let no_candidate = |l: &[PullEvent]| {
+        l.iter().any(|e| {
+            matches!(
+                e,
+                PullEvent::Parked(crate::blob::pull::ParkCause::Waiting(WaitKind::Other(t)))
+                    if &**t == NO_CANDIDATE
+            )
+        })
+    };
+    // C first: asked, misses, and the pull parks on no holder.
+    let (_from_c, to_c) = connect(&node_b, &node_c, (11, 30), &stop);
+    let mut pull = node_b.blobs.pull(w.row, None).await.expect("started");
+    let mut events = pull.events().expect("events");
+    let mut log = Vec::new();
+    for _ in 0..400 {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(50), events.recv()).await {
+            let parked = matches!(
+                ev,
+                PullEvent::Parked(crate::blob::pull::ParkCause::NoHolder)
+            );
+            log.push(ev);
+            if parked {
+                break;
+            }
+        }
+    }
+    assert!(
+        matches!(
+            log.last(),
+            Some(PullEvent::Parked(crate::blob::pull::ParkCause::NoHolder))
+        ),
+        "C missed and the pull parked on no holder: {log:?}"
+    );
+    assert!(to_c.load(Ordering::Relaxed) > 0, "C was asked");
+    // A links up: the pull completes from A.
+    let (_from_a, to_a) = connect(&node_b, &node_a, (10, 20), &stop);
+    let end = within(60, pull.done()).await.expect("ended in time");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    while let Ok(ev) = events.try_recv() {
+        log.push(ev);
+    }
+    assert!(to_a.load(Ordering::Relaxed) > 0, "A was asked");
+    assert_eq!(b_store.has_blobs(&[id]).await.unwrap(), vec![true]);
+    assert_eq!(&*b_store.get_blob(&id).await.unwrap().unwrap(), &w.blob[..]);
+    assert!(
+        node_b.count(CANDIDATE_SCAN) >= 1,
+        "the candidate scan carried it"
+    );
+    assert_eq!(
+        node_b.count(CANDIDATE_PLAN_WAIT),
+        0,
+        "the plan answered every scan"
+    );
+    assert!(!no_candidate(&log), "no scan found nobody: {log:?}");
+    stop.store(true, Ordering::Relaxed);
+}
+
 /// The node's link-layer name, set to `who`.
 fn rename(mut n: Node, who: &PeerRef) -> Node {
     n.peer = who.clone();
