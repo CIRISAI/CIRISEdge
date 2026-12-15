@@ -38,6 +38,7 @@ pub mod planes;
 pub mod pressure;
 pub mod replicate;
 pub mod request;
+pub mod required;
 #[cfg(feature = "transport-reticulum")]
 pub mod rns;
 #[cfg(all(test, feature = "transport-reticulum"))]

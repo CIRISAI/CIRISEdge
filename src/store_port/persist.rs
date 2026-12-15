@@ -1450,6 +1450,47 @@ pub fn serving_class(c: EngineFeedClass) -> u8 {
 /// own `feed_item`. `Ok(None)` when it is a signed object, not a row (it has
 /// no row id and no class); a statement that does not decode is a named
 /// error, never a default class.
+/// What a row statement's bytes say of who it concerns and where it is
+/// placed (CC 5.2's requested-or-required rule reads these): its stated
+/// placement, its `iss`, `sub`, `author` and addressee. A pure decode of the
+/// wire, as admitted; `None` for bytes that are not a row statement.
+#[must_use]
+pub fn row_facts_of(bytes: &[u8]) -> Option<super::RowFacts> {
+    use ciris_persist::ask::rows::decode_statement;
+    use ciris_persist::federation::edition2::store::placement_of;
+    // A signed object (a genesis bundle) is not a row: it has no family and
+    // is never judged by the rule.
+    EngineRowId::of_statement(bytes)?;
+    let row = decode_statement(bytes).ok()?;
+    let (scope, recipient) = placement_of(&row);
+    let commons = matches!(
+        scope.as_deref(),
+        None | Some("federation" | "species" | "biosphere")
+    );
+    let everyone = commons && recipient.is_none();
+    let mut names: Vec<Arc<str>> = Vec::with_capacity(4);
+    for n in [
+        Some(&row.iss),
+        Some(&row.sub),
+        row.author.as_ref(),
+        recipient.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !n.is_empty() && !names.iter().any(|x| x.as_ref() == n.as_str()) {
+            names.push(Arc::from(n.as_str()));
+        }
+    }
+    Some(super::RowFacts {
+        everyone,
+        revocation: super::is_revocation_family(&row.family),
+        signer: Arc::from(row.iss.as_str()),
+        family: Arc::from(row.family.as_str()),
+        names,
+    })
+}
+
 pub fn feed_item_of(s: &ServedStatement) -> Result<Option<FeedItem>, PortError> {
     match feed_item(&s.bytes) {
         Ok(fi) => Ok(Some(FeedItem {
@@ -1462,6 +1503,7 @@ pub fn feed_item_of(s: &ServedStatement) -> Result<Option<FeedItem>, PortError> 
             class: serving_class(fi.class),
             family: Arc::from(fi.family.as_str()),
             size: fi.size,
+            facts: row_facts_of(&s.bytes).map(Arc::new),
         })),
         Err(ReadError::NotARowStatement) => Ok(None),
         Err(e) => Err(PortError::Corrupt(format!(
@@ -2424,6 +2466,96 @@ impl StorePort for PersistStore {
         }
         Ok(OwnerOutcome::Refused {
             token: refusal.unwrap_or("code_owner_binding_not_for_node"),
+        })
+    }
+
+    fn row_facts(&self, bytes: &[u8]) -> Option<super::RowFacts> {
+        row_facts_of(bytes)
+    }
+
+    async fn serve_seats(&self) -> Result<Vec<PeerRef>, PortError> {
+        let g = self
+            .engine
+            .genesis_in_force()
+            .await
+            .map_err(|e| PortError::Unavailable(format!("serve_seats: {e}")))?;
+        Ok(g.seats()
+            .iter()
+            .map(|s| PeerRef::new(&s.identity_ref))
+            .collect())
+    }
+
+    async fn node_identities(
+        &self,
+        node: Option<&PeerRef>,
+    ) -> Result<super::NodeIdentities, PortError> {
+        use ciris_persist::ask::seats::{
+            devices_of, owner_heads, owner_reading, person_of_key, AskError,
+        };
+        let node =
+            match node {
+                Some(n) => n.0.to_string(),
+                None => self.engine.local_derived_key_id().await.map_err(|e| {
+                    PortError::Unavailable(format!("node_identities: node key: {e}"))
+                })?,
+            };
+        let dir = self.dir();
+        let mut names: Vec<Arc<str>> = vec![Arc::from(node.as_str())];
+        let add = |k: &str, names: &mut Vec<Arc<str>>| {
+            if !k.is_empty() && !names.iter().any(|x| x.as_ref() == k) {
+                names.push(Arc::from(k));
+            }
+        };
+        // Each reading that waits on rows not held yet leaves its names out:
+        // a later refresh reads them. Any other failure is the store's.
+        let soft = |e: AskError| -> Result<(), PortError> {
+            if matches!(e, AskError::Waiting { .. }) {
+                Ok(())
+            } else {
+                Err(PortError::Unavailable(format!("node_identities: {e}")))
+            }
+        };
+        match owner_heads(dir.as_ref(), &node).await {
+            Ok(h) => {
+                if let Some(row) = h.head {
+                    match owner_reading(dir.as_ref(), &node, std::slice::from_ref(&row)).await {
+                        Ok(o) => {
+                            if let Some(owner) = o.owner {
+                                add(&owner, &mut names);
+                            }
+                        }
+                        Err(e) => soft(e)?,
+                    }
+                }
+            }
+            Err(e) => soft(e)?,
+        }
+        let mut persons: Vec<String> = Vec::new();
+        for k in names.clone() {
+            match person_of_key(dir.as_ref(), &k.to_string()).await {
+                Ok(Some(p)) => {
+                    add(&p, &mut names);
+                    if !persons.contains(&p) {
+                        persons.push(p);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => soft(e)?,
+            }
+        }
+        for p in persons {
+            match devices_of(dir.as_ref(), &p, false).await {
+                Ok(ds) => {
+                    for d in ds.iter().filter(|d| d.live) {
+                        add(&d.key, &mut names);
+                    }
+                }
+                Err(e) => soft(e)?,
+            }
+        }
+        Ok(super::NodeIdentities {
+            node: Some(PeerRef::new(&node)),
+            names,
         })
     }
 

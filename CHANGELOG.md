@@ -2,6 +2,88 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.4.4
+
+### Fixed
+- Router port mapping asks for the direct-link facilitator's second UDP port (#1135). With mapping
+  on, the listeners and the facilitator's first port were mapped and the port above it, served
+  under `serve_second_port`, was not: a peer outside a home router reached the first and never the
+  second, and could not learn whether its NAT maps by destination port. No host setting changes.
+
+## 47.4.3
+
+### Fixed
+- A person's second device gets its room key again when the two devices meet through a node that
+  is not a listed serve seat. 47.4.2 stopped covering the parties of rows naming this node's own
+  identities, on both the serving and the receiving side, and a relay that is not a seat then
+  refused key-plane rows a device relayed for its own person's parties. The 47.4.2 rule is
+  otherwise unchanged: the peer's identities and this node's own are read as one set again, and
+  a seat is recognised by its identity reference in the bundle only, as before 47.4.2's last
+  commit. This is the code the server harness and the field phone test ran.
+
+## 47.4.2
+
+v47.4.1 with persist moved to v62.10.0 by tag (CIRISKernel kernel-v0.6.25 through it). CIRISVerify
+v23.16.0 and leviculum unchanged. No wire break. The store port gains reads with defaults (below).
+
+### Fixed
+- **A seat no longer sends a person's node the whole key directory (CIRISEdge#1131).** The
+  replication diff advertised every row the audience read allowed, and the audience answers `Yes`
+  to any peer for a key record, occurrence or owner binding placed for everyone: a fresh private
+  node with no contacts took tens of thousands of them, each a hybrid verify and a write. CC 5.2:
+  a row moves when requested, or required, and appropriate; an automatic diff is not a request.
+  Now a key-plane row (`key:*`, `identity:*`, `ownership:*`) placed for everyone is advertised to
+  a peer that is not a serve seat of the bundle in force only when the peer requires it:
+  - it names (`iss`, `sub`, `author`, addressee) one of the peer's identities (its node, its live
+    owner, its person and that person's live devices), one of this node's own, or a serve seat;
+  - it names the signer of a row the peer is sent (the store's key-plane rows about that signer
+    are offered as its proof);
+  - it names a party of a row the peer is sent that names one of the peer's or this node's
+    identities (the other side of a consent or a contact). One hop: not passed on through proofs.
+
+  A serve seat is still advertised everything, by any node. Revocations still go to everyone. Rows
+  of every other family (the accord, root grants, mesh config, consent, capacity and the rest)
+  move as their audience allows, as before: the rule narrows the key plane only, which was the
+  whole of the field flood. `mesh_advertise_commons_unnamed` counts the rows of those families
+  that name none of a peer's identities. The rule also holds between two nodes that are not
+  seats. The set is read when a session starts and again while the store changes: 30 s after a
+  row from the peer or a reading that found something new, backing off to 15 minutes. A reading
+  the store cannot answer keeps the whole diff and is tried again. The seat must be
+  upgraded for this half to take effect.
+- **A node that is not a seat does not apply a key-plane row it did not ask for and does not
+  require** (defence in depth against a peer that still diffs everything; it needs only the device
+  upgraded). The rule is the serving side's. Asked-for rows are always taken: the ids a
+  PERSON_ROWS fetch offered and every row naming an identity the node fetched are remembered for
+  as long as the node runs, so a link that drops between the offer and the row loses nothing. A
+  revocation is never refused: a missing one would fail open. A row is judged from its bytes
+  before the door: no verify, no write. Its id is remembered on the link and later `Have`s for it
+  are not wanted; when a later row's signer is one it names, it is applied from its kept bytes or
+  wanted again. A `Have` carries no row facts, so such a row crosses the link once.
+- **`suspend` returns on time (CIRISEdge#1132).** Link closes ran one after another and the
+  transport stop was not bounded by the deadline: a 5 s suspend took 5,277 ms on a phone. Closes
+  now run all at once, both they and the stop are bounded by the deadline, and past it `suspend`
+  answers not quiescent on time; the stop finishes on its own task, which the next `resume` waits
+  for before it reopens the transport.
+
+### Known limits
+- A device linked to a peer on an older release that still diffs everything receives each
+  unrequired key-plane row once per walk of that peer's feed and does not keep it, so it receives
+  it again when that peer walks its feed from the start (after the peer restarts). Both ends
+  upgraded, nothing unrequired is sent.
+- A contact's or a room member's later key-plane rows (a new device) reach a device from a seat
+  with the first row that device signs, or by PERSON_ROWS; they are not sent unasked. A node's
+  own subject pulls for its contacts are CIRISEdge#1134.
+
+### Added
+- `StorePort::row_facts`, `serve_seats` and `node_identities` (defaults: no facts, `Unavailable`,
+  `Unavailable`, which keep the whole diff); `FeedItem::facts`; `RowFacts`, `NodeIdentities`. The
+  persist adapter reads them from the feed's own bytes (`ask::rows::decode_statement`,
+  `edition2::store::placement_of`), the bundle in force's seats and `ask::seats` readings.
+- `OfferBook::ask_about`, `asked_about` and `was_offered`: what the node asked for, bounded.
+- Counters `mesh_advertise_not_required`, `mesh_advertise_commons_unnamed`,
+  `mesh_advertise_proof_*`, `mesh_row_not_required`, `mesh_reach_*`, `mesh_have_not_required`,
+  `mesh_node_suspend_closes_cut`, `mesh_node_suspend_stop_late` (docs/TELEMETRY.md).
+
 ## 47.4.1
 
 v47.4.0 with persist moved to v62.9.0 by tag (CIRISKernel kernel-v0.6.23 through it). CIRISVerify

@@ -73,6 +73,13 @@ pub const TOKEN_SUSPENDED: &str = "mesh_node_suspended";
 pub const TOKEN_SUSPEND_QUIESCENT: &str = "mesh_node_suspend_quiescent";
 /// Count: `suspend` hit its deadline first; what remained was cancelled.
 pub const TOKEN_SUSPEND_DEADLINE: &str = "mesh_node_suspend_deadline";
+/// Count: `suspend` reached its deadline with link closes still running;
+/// they were cut and the transport stop closes those links.
+pub const TOKEN_SUSPEND_CLOSES_CUT: &str = "mesh_node_suspend_closes_cut";
+/// Count: the transport stop of a `suspend` ran past the deadline; `suspend`
+/// returned on time (not quiescent) and the stop finished on its own task,
+/// which the next `resume` waits for.
+pub const TOKEN_SUSPEND_STOP_LATE: &str = "mesh_node_suspend_stop_late";
 /// Count: `resume` was called.
 pub const TOKEN_RESUMED: &str = "mesh_node_resumed";
 /// Count: a link that came up while suspended was closed (a wait: the peer

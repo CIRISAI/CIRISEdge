@@ -197,8 +197,94 @@ pub const TOKEN_REWANT_MISSED: &str = "mesh_disclosure_rewant_missed";
 pub const TOKEN_ROW_PURGE_TOMBSTONED_FINAL: &str = "mesh_row_purge_tombstoned_final";
 /// Count: a want skipped because its id is a remembered final refusal.
 pub const TOKEN_ROW_PURGE_TOMBSTONED_SKIPPED: &str = "mesh_row_purge_tombstoned_skipped";
+/// The identities a narrowed session reads the requested-or-required rule
+/// by (CC 5.2).
+#[derive(Debug, Clone, Default)]
+pub struct ReachSet {
+    /// The peer's own identities and this node's: a key-plane row placed for
+    /// everyone that names one is required, and the parties any row naming
+    /// one of them names are covered too.
+    pub people: BTreeSet<Arc<str>>,
+    /// The seats, the signers of what the peer is sent, and the parties a
+    /// row of `people` names: a key-plane row placed for everyone that names
+    /// one is required. Nothing is covered through them in turn but their
+    /// own signers.
+    pub keys: BTreeSet<Arc<str>>,
+}
+
+impl ReachSet {
+    /// A set over `people` and `keys`.
+    #[must_use]
+    pub fn new(people: &[Arc<str>], keys: &[Arc<str>]) -> Self {
+        Self {
+            people: people.iter().cloned().collect(),
+            keys: keys.iter().cloned().collect(),
+        }
+    }
+
+    /// Whether a row with these facts is required. The rule narrows the key
+    /// plane only (key records, occurrences, owner bindings: the directory
+    /// that grows with the federation). Every other row is left to its
+    /// audience, as before: a row not placed for everyone, a revocation, and
+    /// any family off the key plane (the accord, root grants, mesh config,
+    /// consent, capacity and the rest). A key-plane row placed for everyone
+    /// is required when it names one of `people` or one of `keys`.
+    #[must_use]
+    pub fn requires(&self, f: &crate::store_port::RowFacts) -> bool {
+        if !f.everyone || f.revocation || !f.key_plane() {
+            return true;
+        }
+        f.names.iter().any(|n| self.knows(n))
+    }
+
+    /// Whether a row placed for everyone, off the key plane, names none of
+    /// the set: the rule does not narrow it, and
+    /// [`TOKEN_ADVERTISE_COMMONS_UNNAMED`] counts it.
+    #[must_use]
+    pub fn unnamed_commons(&self, f: &crate::store_port::RowFacts) -> bool {
+        f.everyone && !f.revocation && !f.key_plane() && !f.names.iter().any(|n| self.knows(n))
+    }
+
+    /// Whether a row with these facts names one of `people`: the parties it
+    /// names are then covered too (once: not through a proof).
+    #[must_use]
+    pub fn by_people(&self, f: &crate::store_port::RowFacts) -> bool {
+        f.names.iter().any(|n| self.people.contains(n))
+    }
+
+    fn knows(&self, n: &str) -> bool {
+        self.people.contains(n) || self.keys.contains(n)
+    }
+}
+
 /// Count: a want timed out and was sent once more.
 pub const TOKEN_WANT_TIMEOUT_RETRY: &str = "mesh_want_timeout_retry";
+/// Count, by the number of feed items: rows placed for everyone that this
+/// peer does not require were not advertised to it (CC 5.2: a seat offers a
+/// person's node only the rows it requires; seats diff the commons among
+/// themselves).
+pub const TOKEN_ADVERTISE_NOT_REQUIRED: &str = "mesh_advertise_not_required";
+/// Count, by the number of feed items: rows placed for everyone, off the key
+/// plane, naming none of this peer's required identities, were advertised to
+/// it. The rule narrows the key plane only; this sizes what narrowing the
+/// rest of the commons would cut.
+pub const TOKEN_ADVERTISE_COMMONS_UNNAMED: &str = "mesh_advertise_commons_unnamed";
+/// Count: a signer of a row advertised to this peer joined the rows it
+/// requires, so the rows that prove its key are offered too.
+pub const TOKEN_ADVERTISE_PROOF_SIGNER: &str = "mesh_advertise_proof_signer";
+/// Count: a signer was not added because the session's proof set is full;
+/// the peer asks for that person's rows itself (PERSON_ROWS).
+pub const TOKEN_ADVERTISE_PROOF_FULL: &str = "mesh_advertise_proof_full";
+/// Count, by the number of ids: proof rows (a signer's key plane) put into
+/// this peer's `Have`s.
+pub const TOKEN_ADVERTISE_PROOF_IDS: &str = "mesh_advertise_proof_ids";
+/// Count: a received row placed for everyone that this node neither
+/// requires nor asked for was not applied (no verify, no write).
+pub const TOKEN_ROW_NOT_REQUIRED: &str = "mesh_row_not_required";
+
+/// Most signers one session adds to a peer's required set as proofs of the
+/// rows it is sent. Past it the peer fetches a person's rows itself.
+pub const MAX_PROOF_SIGNERS: usize = 4_096;
 /// Count: a want timed out twice and is now owed: wanted again with backoff,
 /// for as long as the session lives.
 pub const TOKEN_WANT_TIMEOUT_OWED: &str = "mesh_want_timeout_owed";
@@ -548,6 +634,32 @@ pub enum Event<'a> {
     },
     /// The link to the peer is down.
     LinkDown,
+    /// Identities joined the peer's required set (CC 5.2) after the session
+    /// was given it: the rows about each are offered
+    /// (`Action::RowsAbout`), and later feed rows naming them pass.
+    ReachGrew {
+        /// Identities whose rows are required whatever their family.
+        people: Vec<Arc<str>>,
+        /// Identities whose key-plane rows are required (seats).
+        keys: Vec<Arc<str>>,
+    },
+    /// The answer to `Action::RowsAbout`: rows held about an identity that
+    /// the peer may receive (the store's own audience read answered `Yes`),
+    /// to go into this peer's `Have`s, and the signers of those rows, which
+    /// join the required set in turn.
+    Advertise {
+        /// `(statement id, serving class)`.
+        entries: Vec<(StatementId, u8)>,
+        /// The signers of those rows.
+        signers: Vec<Arc<str>>,
+    },
+    /// The answer to `Action::Apply` when the driver did not apply the row:
+    /// placed for everyone, neither required by this node nor asked for. Its
+    /// slot is freed and nothing is booked against the peer.
+    NotRequired {
+        /// The statement.
+        statement_id: StatementId,
+    },
 }
 
 /// Something the caller must do, returned by [`PeerSession::on`].
@@ -608,7 +720,8 @@ pub enum Action {
         statement_id: StatementId,
     },
     /// Offer this statement to the store as received from the peer, and feed
-    /// back `Event::Applied`.
+    /// back `Event::Applied` (or `Event::NotRequired` when the caller's
+    /// required-set rule keeps a wanted row out of the store).
     Apply {
         /// The row id the peer offered.
         row_id: RowId,
@@ -616,6 +729,9 @@ pub enum Action {
         statement_id: StatementId,
         /// The bytes, untouched.
         bytes: Arc<[u8]>,
+        /// This session wanted the row (from a `Have` or an offer); false for
+        /// the accord window's first frames.
+        wanted: bool,
     },
     /// Ask the store what ids it computes for these bytes without admitting
     /// them (a hash, no signature check), and feed back `Event::AccordIdOf`.
@@ -658,6 +774,13 @@ pub enum Action {
     WakeAt {
         /// The time, in milliseconds.
         now_ms: u64,
+    },
+    /// Read the rows held about `identity` that the peer may receive (the
+    /// key plane: its key records, occurrences, owner bindings and their
+    /// revocations), and feed back `Event::Advertise`.
+    RowsAbout {
+        /// The identity reference.
+        identity: Arc<str>,
     },
 }
 
@@ -718,6 +841,9 @@ struct PageState {
     last: Cursor,
     unresolved: usize,
     classes: BTreeMap<StatementId, u8>,
+    /// The identities each asked item's row makes required on Yes: its
+    /// signer, and every party it names when it names one of the people.
+    signers: BTreeMap<StatementId, Vec<Arc<str>>>,
     yes: Vec<(StatementId, u8)>,
     more: bool,
     slice: bool,
@@ -855,6 +981,12 @@ impl std::fmt::Debug for LanePolicy {
 pub struct PeerSession {
     peer: PeerRef,
     lane: Option<LanePolicy>,
+    /// The identities whose rows placed for everyone this peer requires
+    /// (CC 5.2), with the signers added as proofs. `None`: the whole diff (a
+    /// seat link, or a store that cannot name its seats).
+    reach: Option<ReachSet>,
+    /// Signers added to `reach` as proofs.
+    proofs: usize,
     cfg: ReplicateConfig,
     link_up: bool,
     now: u64,
@@ -1074,6 +1206,8 @@ impl PeerSession {
         Self {
             peer,
             lane: None,
+            reach: None,
+            proofs: 0,
             cfg,
             link_up: false,
             now: 0,
@@ -1195,6 +1329,9 @@ impl PeerSession {
         let Self {
             peer,
             lane: _,
+            // The driver reads the required set again on every link.
+            reach: _,
+            proofs: _,
             cfg: _,
             link_up: _,
             now,
@@ -1547,6 +1684,9 @@ impl PeerSession {
             Event::WantAgain { ids } => self.on_want_again(&ids, &mut a),
             Event::StoreChanged => self.on_store_changed(&mut a),
             Event::LaneChanged => self.rewind(None, &mut a),
+            Event::ReachGrew { people, keys } => self.on_reach_grew(&people, &keys, &mut a),
+            Event::Advertise { entries, signers } => self.on_advertise(&entries, &signers, &mut a),
+            Event::NotRequired { statement_id } => self.on_not_required(statement_id, &mut a),
             Event::Offer { entries } => {
                 let es: Vec<frame::HaveEntry> = entries
                     .iter()
@@ -1648,6 +1788,154 @@ impl PeerSession {
     /// Give this session its lane (or none: it owns every statement).
     pub fn set_lane(&mut self, lane: Option<LanePolicy>) {
         self.lane = lane;
+    }
+
+    /// Give this session the identities whose rows placed for everyone the
+    /// peer requires (CC 5.2: requested, or required, and appropriate), or
+    /// `None` for the whole diff (seat to seat). Set before the link comes
+    /// up; later growth is `Event::ReachGrew`. A caller that widens a live
+    /// session to the whole diff feeds `Event::LaneChanged` after it, so the
+    /// feed is read again from its start.
+    pub fn set_reach(&mut self, reach: Option<ReachSet>) {
+        self.reach = reach;
+        self.proofs = 0;
+    }
+
+    /// Whether the rule narrows what this session advertises.
+    #[must_use]
+    pub fn narrowed(&self) -> bool {
+        self.reach.is_some()
+    }
+
+    /// Whether this peer requires `item`: always without a rule and without
+    /// row facts; otherwise as [`ReachSet::requires`] reads it (only a
+    /// key-plane row placed for everyone is narrowed, to the rows naming an
+    /// identity in the peer's required set).
+    fn reaches(&self, item: &FeedItem) -> bool {
+        let (Some(reach), Some(f)) = (&self.reach, &item.facts) else {
+            return true;
+        };
+        reach.requires(f)
+    }
+
+    /// Count what the rule did with one feed page: the key-plane rows not
+    /// advertised, and the rows of other families advertised though they
+    /// name none of the peer's identities.
+    fn count_reach(&self, owed: &[&FeedItem], not_required: u64, a: &mut Vec<Action>) {
+        if not_required > 0 {
+            a.push(Action::CountBy {
+                token: TOKEN_ADVERTISE_NOT_REQUIRED,
+                n: not_required,
+            });
+        }
+        let Some(reach) = &self.reach else {
+            return;
+        };
+        let unnamed = owed
+            .iter()
+            .filter(|i| i.facts.as_ref().is_some_and(|f| reach.unnamed_commons(f)))
+            .count() as u64;
+        if unnamed > 0 {
+            a.push(Action::CountBy {
+                token: TOKEN_ADVERTISE_COMMONS_UNNAMED,
+                n: unnamed,
+            });
+        }
+    }
+
+    /// The identities a row with these facts makes required once it is sent:
+    /// its signer; and, for a row naming one of the people (a consent, a
+    /// contact or a trust row of the peer's person), every party it names.
+    fn covers_of(&self, f: &crate::store_port::RowFacts) -> Vec<Arc<str>> {
+        let Some(reach) = &self.reach else {
+            return Vec::new();
+        };
+        let mut out = vec![Arc::clone(&f.signer)];
+        if reach.by_people(f) {
+            for n in &f.names {
+                if !out.contains(n) {
+                    out.push(Arc::clone(n));
+                }
+            }
+        }
+        out.retain(|n| !reach.knows(n));
+        out
+    }
+
+    /// `name` signed a row this peer is sent: it joins the required set, and
+    /// the rows that prove its key are offered.
+    fn cover(&mut self, name: &Arc<str>, a: &mut Vec<Action>) {
+        let Some(reach) = self.reach.as_mut() else {
+            return;
+        };
+        if name.is_empty() || reach.knows(name) {
+            return;
+        }
+        if self.proofs >= MAX_PROOF_SIGNERS {
+            count(a, TOKEN_ADVERTISE_PROOF_FULL);
+            return;
+        }
+        self.proofs += 1;
+        reach.keys.insert(Arc::clone(name));
+        count(a, TOKEN_ADVERTISE_PROOF_SIGNER);
+        a.push(Action::RowsAbout {
+            identity: Arc::clone(name),
+        });
+    }
+
+    fn on_reach_grew(&mut self, people: &[Arc<str>], keys: &[Arc<str>], a: &mut Vec<Action>) {
+        let Some(reach) = self.reach.as_mut() else {
+            return;
+        };
+        for n in people {
+            if !n.is_empty() && reach.people.insert(Arc::clone(n)) {
+                a.push(Action::RowsAbout {
+                    identity: Arc::clone(n),
+                });
+            }
+        }
+        for n in keys {
+            if !n.is_empty() && !reach.people.contains(n) && reach.keys.insert(Arc::clone(n)) {
+                a.push(Action::RowsAbout {
+                    identity: Arc::clone(n),
+                });
+            }
+        }
+    }
+
+    fn on_advertise(
+        &mut self,
+        entries: &[(StatementId, u8)],
+        signers: &[Arc<str>],
+        a: &mut Vec<Action>,
+    ) {
+        if !self.link_up {
+            return;
+        }
+        if !entries.is_empty() {
+            a.push(Action::CountBy {
+                token: TOKEN_ADVERTISE_PROOF_IDS,
+                n: entries.len() as u64,
+            });
+            self.out_have
+                .extend(entries.iter().map(|(id, c)| (*id, clamp_class(*c))));
+        }
+        for sig in signers {
+            self.cover(sig, a);
+        }
+    }
+
+    fn on_not_required(&mut self, id: StatementId, a: &mut Vec<Action>) {
+        count(a, TOKEN_ROW_NOT_REQUIRED);
+        let Some(w) = self.wanted.get_mut(&id) else {
+            return;
+        };
+        if !w.applying.is_empty() {
+            w.applying.remove(0);
+        }
+        if w.applying.is_empty() {
+            self.wanted.remove(&id);
+        }
     }
 
     /// Whether this session advertises `item`: with no lane, always; with one,
@@ -2107,14 +2395,32 @@ impl PeerSession {
         // A pass on the single feed READS the whole feed but ASKS about and
         // SENDS only what a pass owes: class 0, the young range, and one slice
         // of the old range.
+        let mut not_required = 0u64;
         let owed: Vec<&FeedItem> = if self.in_pass && self.reading.is_none() {
+            let mut owed = Vec::new();
+            for i in items {
+                if !(self.owns(i) && self.single_pass_owes(i)) {
+                    continue;
+                }
+                if self.reaches(i) {
+                    owed.push(i);
+                } else {
+                    not_required += 1;
+                }
+            }
+            owed
+        } else {
             items
                 .iter()
-                .filter(|i| self.owns(i) && self.single_pass_owes(i))
+                .filter(|i| self.owns(i))
+                .filter(|i| {
+                    let r = self.reaches(i);
+                    not_required += u64::from(!r);
+                    r
+                })
                 .collect()
-        } else {
-            items.iter().filter(|i| self.owns(i)).collect()
         };
+        self.count_reach(&owed, not_required, a);
         let page = PageState {
             before: self
                 .reading
@@ -2125,6 +2431,18 @@ impl PeerSession {
                 .iter()
                 .map(|i| (i.statement_id, clamp_class(i.class)))
                 .collect(),
+            signers: if self.reach.is_some() {
+                owed.iter()
+                    .filter_map(|i| {
+                        i.facts
+                            .as_ref()
+                            .map(|f| (i.statement_id, self.covers_of(f)))
+                    })
+                    .filter(|(_, c)| !c.is_empty())
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
             yes: Vec::new(),
             more,
             slice: self
@@ -2230,7 +2548,11 @@ impl PeerSession {
         match answer {
             MayReceive::Yes => {
                 page.yes.push((id, class));
+                let covers = page.signers.remove(&id);
                 self.forget_withheld(id);
+                for n in covers.iter().flatten() {
+                    self.cover(n, a);
+                }
             }
             MayReceive::No(_) => {
                 count(a, TOKEN_ADVERTISE_WITHHELD);
@@ -3010,6 +3332,7 @@ impl PeerSession {
             row_id: row_from_wire(row_id),
             statement_id: id,
             bytes: Arc::clone(statement),
+            wanted: true,
         });
     }
 
@@ -3280,6 +3603,7 @@ impl PeerSession {
                     row_id,
                     statement_id: id,
                     bytes,
+                    wanted: false,
                 });
             }
             IntakeItem::Object { id, statements } => {
@@ -3359,6 +3683,7 @@ impl PeerSession {
                 row_id: r.row_id,
                 statement_id: r.id,
                 bytes: Arc::clone(&r.bytes),
+                wanted: false,
             });
         }
     }
@@ -4028,6 +4353,7 @@ mod tests {
                     row_id,
                     statement_id,
                     bytes,
+                    ..
                 } => {
                     let outcome = block_on(store.apply(&peer, bytes, row_id)).unwrap();
                     self.feed(
@@ -4065,6 +4391,15 @@ mod tests {
                     *self.counts.entry((who, token)).or_default() += 1;
                 }
                 Action::WakeAt { .. } | Action::NoteFinal { .. } => {}
+                Action::RowsAbout { .. } => {
+                    self.feed(
+                        who,
+                        Event::Advertise {
+                            entries: Vec::new(),
+                            signers: Vec::new(),
+                        },
+                    );
+                }
             }
         }
 
@@ -5010,6 +5345,7 @@ mod tests {
             class,
             family: Arc::from("scores:test"),
             size: 0,
+            facts: None,
         }
     }
 
@@ -5685,6 +6021,7 @@ mod tests {
             class,
             family: Arc::from("scores:test"),
             size: 0,
+            facts: None,
         }
     }
 

@@ -1,5 +1,79 @@
 # CIRISEdge Release Notes
 
+# v47.4.4: port mapping covers the facilitator's second port
+
+47.4.4 is v47.4.3 with one fix (#1135). A node that serves the direct-link facilitator with its
+second port (`serve_second_port`) and has router port mapping on now asks the router for UDP
+`serve_facilitator + 1` as well as the listeners and the first port. Before, the second port stayed
+closed behind a home router, so the facilitator could not tell a peer how its NAT maps. A host
+changes nothing: `with_port_mapping(true)` and the direct config it already passes are enough.
+persist v62.10.0, unchanged. No wire break, no migration.
+
+# v47.4.3: a second device gets its room key through an unlisted relay
+
+47.4.3 is v47.4.2 with one change taken back. 47.4.2's last commit stopped covering the parties of
+rows that name this node's own identities. Through a node that is not a listed serve seat, a
+person's first device then never received the room key its second device forwarded
+(`add_device_then_contact` in the server harness: posting answered `community.seating` for as long
+as the run lasted). The peer's identities and this node's own are one set again, and a seat
+is recognised by its identity reference only: both of 47.4.2's last changes are taken back, so this
+is the code the harness passed and the field phone test ran. Everything else in v47.4.2 stands, including the roll-out notes
+below. persist v62.10.0, unchanged. No wire break, no migration.
+
+# v47.4.2: persist v62.10.0
+
+47.4.2 is v47.4.1 with persist moved to **v62.10.0** by tag, which brings CIRISKernel **kernel-v0.6.25**.
+CIRISVerify v23.16.0 and leviculum v0.34.0+ciris.6 are unchanged. No wire break, no migration.
+
+**For hosts.** The store port gains `row_facts`, `serve_seats` and `node_identities`, each with a
+default that keeps the old whole diff; `FeedItem` gains `facts` (a store that builds feed items adds
+`facts: None` or its reading). The persist adapter implements all three.
+
+## Fixed
+- A person's node is no longer sent the whole key directory of the federation (CC 5.2: an automatic
+  diff is not a request). A peer that is not a serve seat is offered a key record, occurrence or
+  owner binding placed for everyone only when it requires it:
+  - the row names one of the peer's identities, one of this node's own, or a serve seat;
+  - it proves the signer of a row the peer is sent;
+  - it belongs to a party named by a row the peer is sent that names the peer's person (the other
+    side of a consent or a contact).
+
+  A serve seat is still offered everything, by any node. Every peer still gets revocations, whoever
+  they name. Rows of every other family (the accord and its invocations, root grants, mesh config,
+  consent and the rest) move as before: this release narrows the key plane only, which was the whole
+  of the flood measured in the field. The rule also holds between two nodes that are not seats. A
+  fresh node with no contacts now ends up holding its own rows, its owner's, the seats' key plane
+  and the proofs of what it receives, instead of every key record the seat holds.
+- A node that is not a seat does not verify or write a key-plane row placed for everyone unless it
+  asked for the row or requires it under the same rule. This holds even when the peer still sends
+  everything. Rows it asked for (the ids a PERSON_ROWS fetch offered, and any row naming an identity
+  it fetched) are taken on whichever link they arrive, however late. It never refuses a revocation.
+- `suspend(deadline)` returns within its deadline. Link closes run all at once, and the closes and
+  the transport stop are bounded by the deadline. A stop that runs late finishes on its own, and
+  `resume` waits for it before it reopens the transport.
+
+## Rolling it out
+- **Seats first.** The bandwidth fix is on the serving side: a seat still on 47.4.1 or earlier keeps
+  sending the whole key directory, to old and new devices alike. A seat on 47.4.2 stops sending it
+  to every device at once, whatever the device runs.
+- **Devices.** An upgraded device does not verify or write the rows an old peer floods, though each
+  still crosses the link once, and again when that peer walks its feed from the start (after it
+  restarts), because the device does not keep them. With both ends upgraded nothing unrequired is
+  sent.
+- **Not a listed seat.** A node the bundle in force does not list as a serve seat is narrowed like
+  any device, both ways. It still gets the proofs of every row it is sent, and fetches a person's
+  or a key's rows with PERSON_ROWS (`fetch_person_from`).
+- **Contacts.** A contact's or a room member's later key-plane rows (a new device) reach a device
+  from a seat with the first row that device signs, or by PERSON_ROWS; they are not sent unasked.
+
+## Counters to watch
+- On a seat: `mesh_advertise_not_required` (key-plane rows not offered to a peer that does not
+  require them), `mesh_advertise_proof_ids` (rows offered as proofs), and
+  `mesh_advertise_commons_unnamed` (rows of other families, offered as before, that name none of
+  the peer's identities).
+- On a device: `mesh_row_not_required` (rows received and not applied; zero against an upgraded
+  seat).
+
 # v47.4.1: persist v62.9.0
 
 47.4.1 is v47.4.0 with persist moved to **v62.9.0** by tag, which brings CIRISKernel **kernel-v0.6.23**.

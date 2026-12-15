@@ -454,11 +454,32 @@ struct Slot {
     wake: watch::Sender<u64>,
 }
 
+/// Most statement ids a node remembers as offered by its own fetches.
+pub const ASKED_IDS_MAX: usize = 16_384;
+
+/// Most identities a node remembers having asked about.
+pub const ASKED_PEOPLE_MAX: usize = 4_096;
+
+/// What this node asked for, remembered for as long as it runs (bounded,
+/// oldest out): the statement ids its fetches offered, and the identities
+/// it fetched. A row asked for is requested (CC 5.2), whichever session it
+/// arrives on and however late: a link that drops between the offer and the
+/// row keeps no session memory, and a voice admitted at the peer after the
+/// fetch passed its place comes by ordinary replication.
+#[derive(Debug, Default)]
+struct Asked {
+    ids: std::collections::HashSet<StatementId>,
+    id_order: std::collections::VecDeque<StatementId>,
+    people: std::collections::HashSet<Arc<str>>,
+    people_order: std::collections::VecDeque<Arc<str>>,
+}
+
 /// The ids a fetch offers a peer's replication session, kept for
 /// [`OFFER_OWED_MS`] when no session runs yet.
 #[derive(Debug, Default)]
 pub struct OfferBook {
     inner: Mutex<HashMap<PeerRef, Slot>>,
+    asked: Mutex<Asked>,
 }
 
 impl OfferBook {
@@ -470,6 +491,56 @@ impl OfferBook {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PeerRef, Slot>> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn asked(&self) -> std::sync::MutexGuard<'_, Asked> {
+        self.asked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// This node fetched the rows held about `identity`: rows naming it are
+    /// requested from now on.
+    pub fn ask_about(&self, identity: &str) {
+        if identity.is_empty() {
+            return;
+        }
+        let mut g = self.asked();
+        if g.people.contains(identity) {
+            return;
+        }
+        let name: Arc<str> = Arc::from(identity);
+        g.people.insert(Arc::clone(&name));
+        g.people_order.push_back(name);
+        while g.people_order.len() > ASKED_PEOPLE_MAX {
+            if let Some(old) = g.people_order.pop_front() {
+                g.people.remove(&old);
+            }
+        }
+    }
+
+    /// Whether this node fetched the rows held about `identity`.
+    #[must_use]
+    pub fn asked_about(&self, identity: &str) -> bool {
+        self.asked().people.contains(identity)
+    }
+
+    /// Whether one of this node's fetches offered `id`.
+    #[must_use]
+    pub fn was_offered(&self, id: &StatementId) -> bool {
+        self.asked().ids.contains(id)
+    }
+
+    fn remember(&self, entries: &[(StatementId, u8)]) {
+        let mut g = self.asked();
+        for (id, _) in entries {
+            if g.ids.insert(*id) {
+                g.id_order.push_back(*id);
+            }
+        }
+        while g.id_order.len() > ASKED_IDS_MAX {
+            if let Some(old) = g.id_order.pop_front() {
+                g.ids.remove(&old);
+            }
+        }
     }
 
     /// A session to `peer` started. The receiver fires when ids are offered.
@@ -504,6 +575,7 @@ impl OfferBook {
     /// Offer `entries` to `peer`'s session, or keep them for the one that
     /// starts. Returns how many were kept (the book is bounded).
     pub fn offer(&self, peer: &PeerRef, entries: &[(StatementId, u8)], now_ms: u64) -> usize {
+        self.remember(entries);
         let mut g = self.lock();
         if !g.contains_key(peer) && g.len() >= OFFER_BOOK_PEERS {
             return 0;

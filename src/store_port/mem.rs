@@ -21,11 +21,11 @@ use super::HelloSet;
 use super::{
     AccordItem, AccordSet, AdoptItem, AdoptOutcome, AnchorOutcome, AnswersFor, Audience, BlobId,
     BlobWriter, BootstrapHints, ChunkEntry, ConcludedGrant, ContactCode, Cursor, DialHints,
-    EarlierGrant, FeedItem, Holders, MayReceive, MayServe, MayShow, NodeAtAnswer, NodeRoute,
-    NodeStanding, ObjectId, OnionRelayFacts, OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut,
-    PersonWork, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember,
-    RoomVoices, RouteAnswer, RowId, SetKept, Statement, StatementId, StorePort, TransitKey,
-    Unreached, WaitKind, WriteOutcome,
+    EarlierGrant, FeedItem, Holders, MayReceive, MayServe, MayShow, NodeAtAnswer, NodeIdentities,
+    NodeRoute, NodeStanding, ObjectId, OnionRelayFacts, OwnerOutcome, Page, PeerRef, PersonPage,
+    PersonRowOut, PersonWork, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName,
+    RoomMember, RoomVoices, RouteAnswer, RowFacts, RowId, SetKept, Statement, StatementId,
+    StorePort, TransitKey, Unreached, WaitKind, WriteOutcome,
 };
 
 /// The identity type of a transit identity (persist's `identity_type::NODE`).
@@ -156,6 +156,13 @@ struct Inner {
     concluded_grants: HashMap<String, Vec<ConcludedGrant>>,
     onion_relays: Option<Vec<OnionRelayFacts>>,
     onion_exits: Vec<Vec<u8>>,
+    /// The serve seats `serve_seats` answers; `None`: `Unavailable`.
+    seats: Option<Vec<PeerRef>>,
+    /// This store's own node, for `node_identities(None)`.
+    own_node: Option<PeerRef>,
+    /// The extra identities `node_identities` names per node (the node itself
+    /// is always named).
+    identities: HashMap<PeerRef, Vec<Arc<str>>>,
     counters: Counters,
     blob: blob::BlobState,
     anchor: AnchorScript,
@@ -236,6 +243,58 @@ pub struct PersonAsk {
     pub cursor: Option<RowId>,
     /// The work the answer reported.
     pub work: PersonWork,
+}
+
+/// The magic a mem statement carrying [`RowFacts`] starts with.
+const FACTS_MAGIC: &[u8; 4] = b"CEF1";
+
+/// Statement bytes a [`MemStore`] reads [`RowFacts`] from: the facts, then
+/// `body` (which keeps two statements of like facts apart). The real adapter
+/// reads the same facts off a signed row.
+#[must_use]
+pub fn facts_bytes(facts: &RowFacts, body: &[u8]) -> Vec<u8> {
+    let mut out = FACTS_MAGIC.to_vec();
+    out.push(u8::from(facts.everyone) | (u8::from(facts.revocation) << 1));
+    let mut texts: Vec<&str> = vec![&facts.family, &facts.signer];
+    texts.extend(facts.names.iter().map(AsRef::as_ref));
+    out.push(u8::try_from(texts.len()).unwrap_or(u8::MAX));
+    for t in texts.iter().take(usize::from(u8::MAX)) {
+        let b = t.as_bytes();
+        let n = b.len().min(usize::from(u8::MAX));
+        out.push(u8::try_from(n).unwrap_or(u8::MAX));
+        out.extend_from_slice(&b[..n]);
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+/// The [`RowFacts`] of bytes made by [`facts_bytes`]; `None` for any other.
+#[must_use]
+pub fn facts_of(bytes: &[u8]) -> Option<RowFacts> {
+    let rest = bytes.strip_prefix(FACTS_MAGIC.as_slice())?;
+    let (&flags, rest) = rest.split_first()?;
+    let (&count, mut rest) = rest.split_first()?;
+    let mut texts: Vec<Arc<str>> = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        let (&n, r) = rest.split_first()?;
+        let n = usize::from(n);
+        if r.len() < n {
+            return None;
+        }
+        texts.push(Arc::from(std::str::from_utf8(&r[..n]).ok()?));
+        rest = &r[n..];
+    }
+    if texts.len() < 2 {
+        return None;
+    }
+    let names = texts.split_off(2);
+    Some(RowFacts {
+        everyone: flags & 1 != 0,
+        revocation: flags & 2 != 0,
+        family: Arc::clone(&texts[0]),
+        signer: Arc::clone(&texts[1]),
+        names,
+    })
 }
 
 fn sha(bytes: &[u8]) -> [u8; 32] {
@@ -325,6 +384,12 @@ impl Inner {
                     .get(&rid)
                     .and_then(|r| r.statements.iter().find(|(s, _)| *s == sid))
                     .map_or(0, |(_, b)| b.len()),
+                facts: self
+                    .rows
+                    .get(&rid)
+                    .and_then(|r| r.statements.iter().find(|(s, _)| *s == sid))
+                    .and_then(|(_, b)| facts_of(b))
+                    .map(Arc::new),
             },
         );
     }
@@ -558,6 +623,9 @@ impl MemStore {
                 concluded_grants: HashMap::new(),
                 onion_relays: None,
                 onion_exits: Vec::new(),
+                seats: None,
+                own_node: None,
+                identities: HashMap::new(),
                 counters: Counters::default(),
                 blob: blob::BlobState::default(),
                 disc: DiscState::default(),
@@ -966,6 +1034,29 @@ impl MemStore {
     /// The publications the final hop handed to the store, in order.
     pub fn onion_exits(&self) -> Vec<Vec<u8>> {
         self.lock().onion_exits.clone()
+    }
+
+    /// Program the serve seats `serve_seats` answers. Until set the verb is
+    /// `Unavailable`, and replication keeps the whole diff.
+    pub fn set_serve_seats(&self, seats: Vec<PeerRef>) {
+        self.lock().seats = Some(seats);
+    }
+
+    /// Name this store's own node (`node_identities(None)`), and the extra
+    /// identities it is read by (its owner, its person's devices).
+    pub fn set_own_node(&self, node: PeerRef, extra: &[&str]) {
+        let mut g = self.lock();
+        g.identities
+            .insert(node.clone(), extra.iter().map(|e| Arc::from(*e)).collect());
+        g.own_node = Some(node);
+    }
+
+    /// Program the extra identities `node_identities(Some(node))` names
+    /// besides the node itself.
+    pub fn set_node_identities(&self, node: PeerRef, extra: &[&str]) {
+        self.lock()
+            .identities
+            .insert(node, extra.iter().map(|e| Arc::from(*e)).collect());
     }
 
     /// Program the genesis seats' dial hints the store answers. Until set the
@@ -1530,6 +1621,34 @@ impl StorePort for MemStore {
     async fn onion_exit(&self, payload: &[u8]) -> Result<PutOutcome, PortError> {
         self.lock().onion_exits.push(payload.to_vec());
         Ok(PutOutcome::Admitted)
+    }
+
+    fn row_facts(&self, bytes: &[u8]) -> Option<RowFacts> {
+        facts_of(bytes)
+    }
+
+    async fn serve_seats(&self) -> Result<Vec<PeerRef>, PortError> {
+        self.lock()
+            .seats
+            .clone()
+            .ok_or_else(|| PortError::Unavailable("serve_seats".into()))
+    }
+
+    async fn node_identities(&self, node: Option<&PeerRef>) -> Result<NodeIdentities, PortError> {
+        let g = self.lock();
+        let Some(node) = node.cloned().or_else(|| g.own_node.clone()) else {
+            return Err(PortError::Unavailable("node_identities".into()));
+        };
+        let mut names: Vec<Arc<str>> = vec![Arc::clone(&node.0)];
+        for e in g.identities.get(&node).into_iter().flatten() {
+            if !names.contains(e) {
+                names.push(Arc::clone(e));
+            }
+        }
+        Ok(NodeIdentities {
+            node: Some(node),
+            names,
+        })
     }
 
     async fn bootstrap_hints(&self) -> Result<BootstrapHints, PortError> {

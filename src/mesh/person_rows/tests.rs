@@ -645,3 +645,40 @@ fn a_fetch_with_no_session_and_no_link_ends_no_session_and_an_unattributed_link_
     assert_eq!(offerable(true, false), Offerable::Running);
     assert_eq!(offerable(true, true), Offerable::Running);
 }
+
+/// What a node asked for is remembered for as long as it runs, bounded,
+/// oldest out: the ids its fetches offered (whether or not a session took
+/// them) and the identities it fetched.
+#[test]
+fn the_book_remembers_what_the_node_asked_for_bounded_oldest_out() {
+    let book = OfferBook::new();
+    let peer = PeerRef::new(&ident(1));
+    assert!(!book.was_offered(&sid(1)));
+    assert!(!book.asked_about(&ident(2)));
+    book.offer(&peer, &[(sid(1), 0)], 0);
+    book.ask_about(&ident(2));
+    book.ask_about("");
+    assert!(!book.asked_about(""));
+    // Taken by a session, or past its owed time: still asked for.
+    assert_eq!(book.take(&peer, OFFER_OWED_MS + 1).len(), 0);
+    assert!(book.was_offered(&sid(1)));
+    assert!(book.asked_about(&ident(2)));
+    let many: Vec<(StatementId, u8)> = (0..ASKED_IDS_MAX)
+        .map(|n| {
+            let mut b = [0xffu8; 32];
+            b[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            (StatementId(b), 0)
+        })
+        .collect();
+    book.offer(&peer, &many, 0);
+    assert!(!book.was_offered(&sid(1)), "the oldest id is forgotten");
+    assert!(book.was_offered(&many[ASKED_IDS_MAX - 1].0));
+    for n in 0..ASKED_PEOPLE_MAX {
+        book.ask_about(&format!("urn:asked{n}"));
+    }
+    assert!(
+        !book.asked_about(&ident(2)),
+        "the oldest identity is forgotten"
+    );
+    assert!(book.asked_about(&format!("urn:asked{}", ASKED_PEOPLE_MAX - 1)));
+}
