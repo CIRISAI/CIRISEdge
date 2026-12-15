@@ -71,6 +71,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_serve_link_unknown` | `src/blob/serve.rs` |
 | `blob_serve_links_full` | `src/blob/serve.rs` |
 | `blob_serve_overflow` | `src/blob/serve.rs` |
+| `blob_serve_repeat_joined` | `src/blob/serve.rs` |
 | `blob_serve_replaced` | `src/blob/serve.rs` |
 | `blob_serve_sent_unknown` | `src/blob/serve.rs` |
 | `blob_serve_stale` | `src/blob/serve.rs` |
@@ -921,4 +922,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-912 tokens.
+913 tokens.

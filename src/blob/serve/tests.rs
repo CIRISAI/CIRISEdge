@@ -334,6 +334,71 @@ fn a_repeat_want_of_a_live_tag_restarts_at_its_offset_and_never_sends_the_chunk_
     assert_eq!(sorted.len(), all.len(), "no piece twice");
 }
 
+/// S4 with S1 (CIRISEdge#1125). Catches a repeat that drops a tag's ask still
+/// out: the asker's silence rule re-wants a tag whose store answer has not
+/// come, and the repeat joins that ask at its new offset. One ask, its answer
+/// taken after the repeat, and the pieces start at the repeat's offset.
+/// Before: the ask was dropped and asked again, so its answer was stale, and a
+/// store slower than the asker's silence rule never served.
+#[test]
+fn a_repeat_of_a_tag_whose_ask_is_still_out_joins_that_ask_at_its_offset() {
+    let mut r = Rig::new(ServeConfig::default());
+    r.up(1, 100);
+    let o = r.want(1, 1, 1, &[entry(4, 2, 0)]);
+    let a = asks(&o);
+    assert_eq!(a.len(), 1);
+    let o = r.want(1, 1, 1, &[entry(4, 2, 300)]);
+    assert_eq!(count(&o, SERVE_REPEAT_JOINED), 1);
+    assert_eq!(count(&o, SERVE_REPLACED), 0);
+    assert!(asks(&o).is_empty(), "the ask still out covers the repeat");
+    assert_eq!(r.book.serving(link(1)), 1, "one transfer per tag");
+    let o = r.answer(a[0].0, MayServe::Yes { stored_len: 1000 });
+    assert_eq!(count(&o, SERVE_STALE), 0, "the answer is the want's");
+    let data = bytes_of(1000, 3);
+    let o = r.read(reads(&o)[0].0, Some(Arc::clone(&data)));
+    let sent = offers(&o);
+    assert_eq!(
+        sent.first().map(|x| x.3),
+        Some(300),
+        "the pieces start at the repeat's offset"
+    );
+    for (_, _, tag, offset, total, bytes) in &sent {
+        let at = usize::try_from(*offset).unwrap();
+        assert_eq!((*tag, *total), (4, 1000));
+        assert_eq!(
+            &bytes[..],
+            &data[at..at + bytes.len()],
+            "each piece is the blob's bytes at its own offset"
+        );
+    }
+    // The same for a repeat that finds its want still queued for an ask slot:
+    // the ask it is given later reads the repeat's offset.
+    let mut r = Rig::new(ServeConfig {
+        asks_in_flight: 1,
+        ..ServeConfig::default()
+    });
+    r.up(1, 100);
+    let first = asks(&r.want(1, 1, 1, &[entry(1, 1, 0)]))[0].0;
+    assert!(
+        asks(&r.want(1, 1, 1, &[entry(2, 2, 0)])).is_empty(),
+        "queued"
+    );
+    let o = r.want(1, 1, 1, &[entry(2, 2, 500)]);
+    assert_eq!(count(&o, SERVE_REPEAT_JOINED), 1);
+    assert_eq!(r.book.queued(), 1, "still one queued want");
+    let o = r.answer(first, MayServe::No(RefusalName::new("n")));
+    let a = asks(&o);
+    assert_eq!(a.len(), 1, "the freed slot asks the queued want");
+    let o = r.answer(a[0].0, MayServe::Yes { stored_len: 1000 });
+    let o = r.read(reads(&o)[0].0, Some(Arc::clone(&data)));
+    let sent = offers(&o);
+    assert_eq!(sent.first().map(|x| (x.2, x.3)), Some((2, 500)));
+    for (_, _, _, offset, _, bytes) in &sent {
+        let at = usize::try_from(*offset).unwrap();
+        assert_eq!(&bytes[..], &data[at..at + bytes.len()]);
+    }
+}
+
 /// S3. Catches a server that blocks or closes when its ask queue is full: it
 /// misses at once, and the link keeps serving what it has.
 #[test]

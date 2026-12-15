@@ -174,8 +174,11 @@ struct Route {
 
 impl World {
     fn new(cfg_a: BlobWireConfig, cfg_b: BlobWireConfig) -> Self {
-        let a = node(1, cfg_a);
-        let b = node(2, cfg_b);
+        Self::of(node(1, cfg_a), node(2, cfg_b))
+    }
+
+    /// Two nodes already built, joined by the pump.
+    fn of(a: Node, b: Node) -> Self {
         let (la, lb) = (LinkHandle(1), LinkHandle(2));
         let (tx_a, rx_a) = mpsc::channel(256);
         let (tx_b, rx_b) = mpsc::channel(256);
@@ -2536,6 +2539,115 @@ async fn a_starved_receiver_asks_for_its_hole_from_the_pieces_it_already_receive
     assert_eq!(
         asked, hole,
         "the hole starts at the first piece shed ({shed} of {pieces} shed)"
+    );
+}
+
+/// A's store, whose `may_serve_blob` answers only after `delay` (a store
+/// slow to decide); every other blob verb is the in-memory store's.
+struct SlowServe {
+    inner: Arc<MemStore>,
+    delay: Duration,
+    asks: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl StorePort for SlowServe {
+    async fn blob_plan(&self, row: &RowId) -> Result<PlanStep, PortError> {
+        self.inner.blob_plan(row).await
+    }
+    async fn plan_chunks(
+        &self,
+        row: &RowId,
+        from_seq: u32,
+        limit: u32,
+    ) -> Result<Vec<crate::store_port::ChunkEntry>, PortError> {
+        self.inner.plan_chunks(row, from_seq, limit).await
+    }
+    async fn holders_of(&self, row: &RowId) -> Result<Holders, PortError> {
+        self.inner.holders_of(row).await
+    }
+    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        self.inner.has_blobs(ids).await
+    }
+    async fn may_serve_blob(
+        &self,
+        peer: &PeerRef,
+        row: &RowId,
+        id: &BlobId,
+    ) -> Result<MayServe, PortError> {
+        self.asks.fetch_add(1, Ordering::Relaxed);
+        tokio::time::sleep(self.delay).await;
+        self.inner.may_serve_blob(peer, row, id).await
+    }
+    async fn get_blob(&self, id: &BlobId) -> Result<Option<Arc<[u8]>>, PortError> {
+        self.inner.get_blob(id).await
+    }
+    async fn owed_blobs(
+        &self,
+        after: Option<RowId>,
+        limit: usize,
+        max_size: Option<u64>,
+    ) -> Result<Vec<RowId>, PortError> {
+        self.inner.owed_blobs(after, limit, max_size).await
+    }
+    async fn may_offer_blob(
+        &self,
+        peer: &PeerRef,
+        id: &BlobId,
+        link: &BlobLink,
+        bytes_held: bool,
+    ) -> Result<BlobVerdict, PortError> {
+        self.inner.may_offer_blob(peer, id, link, bytes_held).await
+    }
+    async fn cut_blob_if_withdrawn(&self, row: &RowId) -> Result<bool, PortError> {
+        self.inner.cut_blob_if_withdrawn(row).await
+    }
+}
+
+/// CIRISEdge#1125, the holder's half. A's store takes 25 s to decide a serve:
+/// longer than B's silence rule (10 s), shorter than its retirement (three
+/// windows). B's silence re-want of the same tag reaches A while A's first
+/// ask is still out; A keeps that ask, which no answer has been taken from
+/// yet, and the file lands. Before: a repeat of a live tag dropped the ask in
+/// flight and asked again, so its answer always came after B's next silence
+/// rule or its retirement of A, and a store slower than one silence window
+/// never served (the 6 MiB pull between two real stores under contention:
+/// `blob_serve_replaced` and `blob_serve_stale` at A, `blob_pull_silent_retired`
+/// at B, no chunk in 120 s).
+#[tokio::test(start_paused = true)]
+async fn a_holder_slow_to_decide_keeps_its_ask_through_the_pullers_silence_rewant() {
+    let a_mem = Arc::new(MemStore::new(IdRule::Sha256));
+    let slow = Arc::new(SlowServe {
+        inner: a_mem.clone(),
+        delay: Duration::from_secs(25),
+        asks: AtomicUsize::new(0),
+    });
+    let a = node_over(1, BlobWireConfig::default(), slow.clone(), a_mem);
+    let w = World::of(a, node(2, BlobWireConfig::default()));
+    let chunks = data(1, 3_000);
+    let ids = seed(&w, row(1), &chunks);
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    let Some(end) = within(300, pull.done()).await else {
+        panic!(
+            "never ended: B {:?} A {:?} asks {}",
+            tally(&w.b),
+            tally(&w.a),
+            slow.asks.load(Ordering::Relaxed)
+        );
+    };
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert_eq!(
+        &*w.b.store.get_blob(&ids[0]).await.unwrap().unwrap(),
+        &*chunks[0]
+    );
+    assert!(
+        w.b.count(crate::blob::pull::PULL_REWANT_SILENCE) >= 1,
+        "B's silence rule did re-want while A was deciding"
+    );
+    assert_eq!(
+        slow.asks.load(Ordering::Relaxed),
+        1,
+        "A asked its store once"
     );
 }
 

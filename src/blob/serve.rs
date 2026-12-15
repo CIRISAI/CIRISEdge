@@ -21,7 +21,11 @@
 //!   pacer's tickets come back.
 //! - **S4. One transfer per tag.** A repeat want of a live `(link, tag)`
 //!   replaces it (the asker's resume at an offset after a gap or silence); it
-//!   never starts a second transfer.
+//!   never starts a second transfer. A repeat that finds the tag's ask still
+//!   out (nothing answered, nothing read) is that same want: it joins the ask
+//!   at its new offset rather than drop it, so a store slower to decide than
+//!   the asker's silence rule still serves (CIRISEdge#1125). Once an answer
+//!   is taken, a repeat is asked afresh (S1).
 //! - **S5. Cancel and link down** drop the serving slot and release its
 //!   bytes. Pieces already handed to the pacer go out (at most
 //!   `pieces_queued_per_link`).
@@ -59,6 +63,10 @@ pub const SERVE_STALE: &str = "blob_serve_stale";
 pub const SERVE_SENT_UNKNOWN: &str = "blob_serve_sent_unknown";
 /// A repeat want replaced a live tag.
 pub const SERVE_REPLACED: &str = "blob_serve_replaced";
+/// A repeat want of a live tag whose ask was still out joined that ask
+/// (CIRISEdge#1125): a holder slow to decide is not restarted by the asker's
+/// silence rule.
+pub const SERVE_REPEAT_JOINED: &str = "blob_serve_repeat_joined";
 /// A serve was dropped because its link closed, one count per serve. Its
 /// puller is not answered (the link is gone); it asks again on the link that
 /// survives.
@@ -348,7 +356,26 @@ impl ServeBook {
         }
         let mut missed = Vec::new();
         for w in wants {
-            // S4: a repeat of a live tag replaces it, and is asked afresh (S1).
+            // S4: a repeat of a live tag whose ask is still to be answered is
+            // that same want: it keeps the ask, which is answered after the
+            // repeat arrived and before any byte is read (S1), and takes the
+            // new offset.
+            if let Some(s) = self
+                .links
+                .get_mut(&link)
+                .and_then(|l| l.serves.get_mut(&w.tag))
+                .filter(|s| {
+                    matches!(s.stage, Stage::Queued | Stage::Asking(_))
+                        && s.id == w.blob_id
+                        && s.row == row
+                        && s.peer == *from
+                })
+            {
+                s.offset = w.offset;
+                out.push(ServeOut::Count(SERVE_REPEAT_JOINED));
+                continue;
+            }
+            // Any other repeat of a live tag replaces it, and is asked afresh.
             if self
                 .links
                 .get(&link)
