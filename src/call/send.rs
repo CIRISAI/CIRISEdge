@@ -31,8 +31,12 @@ use thiserror::Error;
 use super::auth::{AuthError, ChunkSigner, Framing};
 use super::fragment::{max_frame_len, split, MAX_FRAME_FRAGMENTS};
 use super::inner::{seal_inner, SealError, StreamDek, MAX_CHUNKS_PER_KEY};
-use super::port::{wire_bytes, Lane, LinkId, Offered, PaceIntake, PaceUnit};
-use super::types::{Class, CodecClass, Layer, LayerPolicy, StreamId};
+use super::port::wire_bytes;
+#[cfg(test)]
+use super::port::{Lane, LinkId, Offered, PaceIntake, PaceUnit};
+#[cfg(test)]
+use super::types::LayerPolicy;
+use super::types::{Class, CodecClass, Layer, StreamId};
 use super::wire::{write_header, ChunkHeader, BASE_FRAME_BUDGET, HEADER_LEN};
 
 /// How long audio is good for after its source time, in milliseconds.
@@ -156,6 +160,7 @@ impl OwnStream {
     /// The same stream, with the next chunk number set: for a witness of the
     /// chunk limit.
     #[must_use]
+    #[cfg(test)]
     pub fn starting_at(mut self, seq: u64) -> Self {
         self.next_seq = seq;
         self
@@ -517,6 +522,7 @@ impl Sender {
 
     /// Offer `unit` to the pacer once per child link whose layer cap admits it.
     /// A unit past its deadline is dropped and counted, never offered.
+    #[cfg(test)]
     pub fn fan_out(
         &mut self,
         now_ms: u64,

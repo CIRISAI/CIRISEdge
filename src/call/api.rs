@@ -588,6 +588,7 @@ impl Call {
     }
 
     /// An event if one is waiting.
+    #[cfg(test)]
     pub async fn try_event(&self) -> Option<CallEvent> {
         self.try_timed_event().await.map(|t| t.event)
     }

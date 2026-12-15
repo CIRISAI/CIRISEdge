@@ -304,6 +304,7 @@ impl ControllerConfig {
     /// The T1 mutation: hysteresis, dwell, jitter and admission all off. A
     /// herding test that passes with this config is not testing herding.
     #[must_use]
+    #[cfg(test)]
     pub fn herding_mutant(mut self) -> Self {
         self.hysteresis = 0.0;
         self.hysteresis_hold_windows = 1;

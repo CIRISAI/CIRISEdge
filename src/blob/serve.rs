@@ -274,12 +274,14 @@ impl ServeBook {
 
     /// Pieces handed to the pacer and not yet reported sent.
     #[must_use]
+    #[cfg(test)]
     pub fn pieces_in_pacer(&self) -> usize {
         self.node_pieces
     }
 
     /// Pieces in the pacer for `link`.
     #[must_use]
+    #[cfg(test)]
     pub fn link_pieces_in_pacer(&self, link: LinkHandle) -> usize {
         self.links.get(&link).map_or(0, |l| l.in_pacer)
     }

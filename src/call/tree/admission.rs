@@ -163,6 +163,7 @@ impl ClassPolicy {
     /// A non-member contact forwarding a room's call (§4.4 M2): one
     /// downstream leg per stream.
     #[must_use]
+    #[cfg(test)]
     pub fn nonmember_forwarder() -> Self {
         Self {
             max_children: Some(1),

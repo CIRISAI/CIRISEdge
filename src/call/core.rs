@@ -994,6 +994,7 @@ impl CallCore {
     }
 
     /// The bytes of the binding of own `stream`, as last announced.
+    #[cfg(test)]
     pub fn own_binding(&self, stream: StreamId) -> Option<&[u8]> {
         self.own.get(&stream).map(|m| m.wire.as_slice())
     }

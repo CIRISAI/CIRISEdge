@@ -445,6 +445,7 @@ impl CallFrame<'_> {
 
     /// The owned form.
     #[must_use]
+    #[cfg(test)]
     pub fn to_owned_frame(&self) -> CallFrameOwned {
         match self {
             Self::Binding(b) => CallFrameOwned::Binding(b.to_vec()),
@@ -695,6 +696,7 @@ pub fn decode(bytes: &[u8]) -> Result<CallFrame<'_>, WireError> {
 }
 
 /// The kind byte of an encoded control message, without decoding it.
+#[cfg(test)]
 pub fn peek_kind(bytes: &[u8]) -> Option<u8> {
     match bytes {
         [CALL_VERSION, kind, ..] => Some(*kind),

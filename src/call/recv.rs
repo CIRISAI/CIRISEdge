@@ -682,6 +682,7 @@ impl ReceiveStage {
     }
 
     /// The reorder window's counters.
+    #[cfg(test)]
     pub fn reorder_counts(&self) -> ReorderCounts {
         self.reorder.counts()
     }
@@ -816,6 +817,7 @@ impl ReceiveStage {
     }
 
     /// Frames open in reassembly.
+    #[cfg(test)]
     pub fn open_frames(&self) -> usize {
         self.reassemblers.open()
     }

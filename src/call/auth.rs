@@ -226,6 +226,7 @@ impl AuthError {
     }
 
     /// An invalid trailer: not the publisher's chunk.
+    #[cfg(test)]
     pub const fn is_forged(&self) -> bool {
         matches!(self, Self::TrailerInvalid | Self::TrailerMissing)
     }
@@ -1679,6 +1680,7 @@ impl Bindings {
     }
 
     /// The members whose bindings are held, sorted, each once.
+    #[cfg(test)]
     pub fn publishers(&self) -> Vec<MemberIx> {
         let mut out: Vec<MemberIx> = self.bound.values().map(|b| b.publisher).collect();
         out.sort_unstable();
@@ -1687,6 +1689,7 @@ impl Bindings {
     }
 
     /// Whether any epoch of `stream` is bound here.
+    #[cfg(test)]
     pub fn is_bound(&self, stream: StreamId) -> bool {
         self.bound.keys().any(|(s, _)| *s == stream)
     }
@@ -1704,11 +1707,13 @@ impl Bindings {
     }
 
     /// The codec map `stream`'s bindings named, if any came.
+    #[cfg(test)]
     pub fn codecs_of(&self, stream: StreamId) -> Option<&CodecMap> {
         self.codecs.get(&stream)
     }
 
     /// How many streams are bound, across publishers.
+    #[cfg(test)]
     pub fn streams_held(&self) -> usize {
         self.streams.values().map(VecDeque::len).sum()
     }

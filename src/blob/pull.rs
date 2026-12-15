@@ -580,18 +580,21 @@ impl PullBook {
 
     /// Pulls tracked (fetching, parked and queued).
     #[must_use]
+    #[cfg(test)]
     pub fn pull_count(&self) -> usize {
         self.pulls.len()
     }
 
     /// Live wants across the node.
     #[must_use]
+    #[cfg(test)]
     pub fn live_tags(&self) -> usize {
         self.tags.len()
     }
 
     /// Live wants to one peer.
     #[must_use]
+    #[cfg(test)]
     pub fn live_tags_to(&self, peer: &PeerRef) -> usize {
         self.links.get(peer).map_or(0, |l| l.live)
     }
@@ -604,12 +607,14 @@ impl PullBook {
 
     /// Chunk table entries held in memory for `row`.
     #[must_use]
+    #[cfg(test)]
     pub fn table_len(&self, row: &RowId) -> usize {
         self.pulls.get(row).map_or(0, |p| p.chunks.len())
     }
 
     /// Holders tracked for `row`.
     #[must_use]
+    #[cfg(test)]
     pub fn holders_len(&self, row: &RowId) -> usize {
         self.pulls.get(row).map_or(0, |p| p.holders.len())
     }
