@@ -7165,6 +7165,19 @@ impl MeshHandle {
         self.sh.egress.get().cloned()
     }
 
+    /// The 1,216 bytes this node's route row carries as
+    /// `onion_hop_xwing_pubkey`, if it holds a hop key. The host builds the
+    /// row; edge never does.
+    #[must_use]
+    pub fn onion_hop_key(&self) -> Option<[u8; 1216]> {
+        self.sh
+            .onion
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hop_key_bytes()
+    }
+
     /// Links on a punched path now (0 without the direct-link wire).
     #[must_use]
     pub fn direct_links(&self) -> usize {
