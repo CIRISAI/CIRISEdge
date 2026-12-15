@@ -35,17 +35,17 @@ jobs:
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
       - name: cargo clippy
-        run: cargo clippy --all-targets --features "transport-reticulum test-anchor" -- -D warnings
+        run: cargo clippy --all-targets --features "transport-reticulum mesh-harness test-anchor" -- -D warnings
       - name: cargo clippy (default features)
         run: cargo clippy --all-targets -- -D warnings
       - name: cargo clippy (transport-reticulum)
         run: cargo clippy --all-targets --features transport-reticulum -- -D warnings
       - name: cargo clippy (three features + rooms-mls)
-        run: cargo clippy --all-targets --features "transport-reticulum test-anchor rooms-mls" -- -D warnings
+        run: cargo clippy --all-targets --features "transport-reticulum mesh-harness test-anchor rooms-mls" -- -D warnings
       - name: cargo doc (warnings are errors)
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --features "transport-reticulum test-anchor"
+        run: cargo doc --no-deps --features "transport-reticulum mesh-harness test-anchor"
       - name: the token list matches the source
         run: python3 -I tools/token_list.py check
       - name: operator log lines cite issues as history or tracked
@@ -67,7 +67,7 @@ jobs:
         with:
           key: test
       - name: cargo test --lib
-        run: cargo test --lib --features "transport-reticulum test-anchor"
+        run: cargo test --lib --features "transport-reticulum mesh-harness test-anchor"
 
   license-audit:
     name: cargo deny (license + advisories)

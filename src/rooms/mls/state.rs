@@ -8,7 +8,7 @@
 //! [`RoomStateStore`] takes and returns PLAINTEXT values, and the
 //! engine-backed implementation (written beside the engine port, not here)
 //! seals them: the old code's `open_mls_state` / `MlsStateCustody` shape. The
-//! only implementation in this crate, `MemoryRoomStateStore`, keeps plaintext
+//! only implementation in this crate, [`MemoryRoomStateStore`], keeps plaintext
 //! in a map and is **for tests only**.
 //!
 //! # How MLS state is durable
@@ -42,14 +42,14 @@
 //! - `open_mls_state`, `MlsStateUnavailable`, `MlsStateCustody`: the engine's
 //!   opener and its custody class belong to the engine adapter.
 //! - `ScopeStateProvider::ephemeral()`: a production degraded posture over an
-//!   engine store; here it is `MemoryRoomStateStore`, tests only.
+//!   engine store; here it is [`MemoryRoomStateStore`], tests only.
 //! - Member joins and archive mode were JSON at rest; they are compact binary
 //!   now (they never leave the node).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "mesh-harness"))]
 use super::super::store::MemoryRoomStateStore;
 use super::super::store::{RoomStateStore, StoreFault};
 use chrono::{DateTime, Utc};
@@ -129,7 +129,7 @@ impl RoomState {
 
     /// A [`RoomState`] over a fresh [`MemoryRoomStateStore`]. **Tests only**:
     /// plaintext, process-lifetime state.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "mesh-harness"))]
     #[must_use]
     pub fn in_memory_for_tests() -> Self {
         Self::new(Arc::new(MemoryRoomStateStore::new()))

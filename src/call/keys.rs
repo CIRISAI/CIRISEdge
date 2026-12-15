@@ -21,17 +21,17 @@
 //! removal each publisher rolls when its own host hands it a new mint; the old
 //! and the new epoch overlap, and two stay.
 
-#[cfg(test)]
+#[cfg(any(test, feature = "mesh-harness"))]
 use std::collections::HashMap;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "mesh-harness"))]
 use ciris_crypto::kdf::hkdf_sha256;
 use thiserror::Error;
-#[cfg(test)]
+#[cfg(any(test, feature = "mesh-harness"))]
 use zeroize::Zeroizing;
 
 pub use super::inner::StreamDek;
-#[cfg(test)]
+#[cfg(any(test, feature = "mesh-harness"))]
 use super::inner::KEY_LEN;
 use super::inner::{open_inner, Opened, SealError};
 use super::types::{KeyName, RoomRef, StreamId};
@@ -172,12 +172,12 @@ impl CallKeys for RoomsKeys {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "mesh-harness"))]
 /// The label of `FixedKeys`' own derivation (not the room store's).
 pub const STREAM_DEK_LABEL: &[u8] = b"CEG-stream-dek/1";
 
 /// A [`CallKeys`] over a fixed set of seeds: a TEST DOUBLE. It exists only in
-/// test builds, never in a release build, because
+/// test builds and the `mesh-harness` feature, never in a release build, because
 /// it derives with its own info and is not the ruled derivation (use
 /// [`RoomsKeys`]).
 ///
@@ -185,13 +185,13 @@ pub const STREAM_DEK_LABEL: &[u8] = b"CEG-stream-dek/1";
 /// minter, the epoch and the stream id, each length-prefixed. It stands in for
 /// the room-key store's derivation and is **not** that derivation's known
 /// answer, which belongs to the store.
-#[cfg(test)]
+#[cfg(any(test, feature = "mesh-harness"))]
 #[derive(Debug, Clone, Default)]
 pub struct FixedKeys {
     seeds: HashMap<KeyName, Zeroizing<[u8; KEY_LEN]>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "mesh-harness"))]
 impl FixedKeys {
     /// No keys.
     pub fn new() -> Self {
@@ -224,7 +224,7 @@ impl FixedKeys {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "mesh-harness"))]
 impl CallKeys for FixedKeys {
     fn stream_dek(&self, key: &KeyName, stream: &StreamId) -> Option<StreamDek> {
         let seed = self.seeds.get(key)?;
@@ -532,5 +532,15 @@ mod tests {
             ..name.clone()
         };
         assert!(!keys.holds(&other) && keys.stream_dek(&other, &stream).is_none());
+    }
+
+    /// The test double exists in a test or harness build (and, by the gate, in no
+    /// other: a default-feature `cargo check` of `use crate::call::keys::FixedKeys`
+    /// does not resolve).
+    #[cfg(feature = "mesh-harness")]
+    #[test]
+    fn the_fixed_keys_double_exists_in_the_harness_build() {
+        let k = FixedKeys::new().with_key(name("m", 1), [1; 32]);
+        assert!(k.holds(&name("m", 1)));
     }
 }

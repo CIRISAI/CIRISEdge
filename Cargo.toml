@@ -88,6 +88,8 @@ default = []
 rooms-mls = ["dep:openmls", "dep:openmls_libcrux_crypto", "dep:openmls_basic_credential", "dep:openmls_traits", "dep:tls_codec"]
 # Forwards the test trust-root relaxation to the one persist and verify-core; never in a release build.
 test-anchor = ["ciris-persist/test-anchor", "ciris-verify-core/test-anchor"]
+# The in-memory mesh kit (MemNet, MemStore) outside test builds.
+mesh-harness = []
 # Links the Reticulum module and the Leviculum deps.
 transport-reticulum = ["dep:leviculum-std", "dep:leviculum-core"]
 
