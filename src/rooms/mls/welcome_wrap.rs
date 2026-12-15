@@ -15,17 +15,14 @@
 //! this wrap carries no signature of its own. The static key is generated from
 //! its 32-byte seed by X-Wing keygen, never by `DeriveKeyPair`.
 //!
-//! # Verify pin
+//! # Verify owns the wrap (J12)
 //!
-//! Verify v23.11.0 ships these functions itself (`mls_welcome_info`,
-//! `mls_welcome_parts`, `seal_mls_welcome_with_rng`, `open_mls_welcome`).
-//! Persist's staging pins Verify v23.10.0 and two Verify versions must not be
-//! in one tree, so the bodies below are byte-identical copies over v23.10.0's
-//! [`ciris_crypto::hpke`] and [`ciris_verify_core::cde`]. They are proven
-//! against Verify's own vendored vector file
-//! (`vectors/mls_welcome_v1.json`, sha256 pinned in the tests). **J12 replaces
-//! the bodies with calls to Verify's functions** once persist and edge both pin
-//! v23.11.0; the tests do not change across the switch.
+//! Every function here is a call to Verify's own (`mls_welcome_info`,
+//! `mls_welcome_parts`, `seal_mls_welcome_with_rng`, `open_mls_welcome`, in
+//! [`ciris_verify_core::edition2::room`]); edge keeps only its error and
+//! token names. The tests run Verify's vendored vector file
+//! (`vectors/mls_welcome_v1.json`, sha256 pinned) through these calls, the
+//! same file the copied bodies passed before the switch.
 //!
 //! A Welcome that does not open under its own row's `info` and `aad` concludes
 //! nothing at the joiner ([`MLS_WELCOME_UNOPENED`]): the row stays Valid for
@@ -35,18 +32,18 @@
 //! `edition2_payload_invalid` ([`MLS_WELCOME_PAYLOAD_INVALID`], not decided
 //! here).
 
-use ciris_crypto::hpke::{self, HpkeSealed};
-use ciris_crypto::xwing::{XWingPublicKey, XWingSecretKey, XWING_CIPHERTEXT_LEN};
-use ciris_verify_core::cde::{self, Value};
+use ciris_crypto::xwing::{XWingPublicKey, XWingSecretKey, XWING_ENCAPSULATION_RANDOMNESS_LEN};
+use ciris_verify_core::edition2::room;
 use rand::{CryptoRng, RngCore};
 use zeroize::Zeroizing;
 
-/// The label of a Welcome's HPKE `info` (CC 5.4.4).
-pub const MLS_WELCOME_INFO_LABEL: &str = "CEG-mls-welcome/2";
+/// The label of a Welcome's HPKE `info` (CC 5.4.4), Verify's.
+pub const MLS_WELCOME_INFO_LABEL: &str = room::MLS_WELCOME_INFO_LABEL;
 
 /// A Welcome that does not open at its joiner: kind `concludes_nothing`
-/// (CC 5.4.4). Local to the joiner; nothing for a reader of the store.
-pub const MLS_WELCOME_UNOPENED: &str = "mls_welcome_unopened";
+/// (CC 5.4.4), Verify's token. Local to the joiner; nothing for a reader of
+/// the store.
+pub const MLS_WELCOME_UNOPENED: &str = room::MLS_WELCOME_UNOPENED;
 
 /// A Welcome row whose `message` has no `[enc, ct]` shape, as persist's door
 /// reads it (`edition2_payload_invalid`). Counted where edge reads one itself.
@@ -60,7 +57,8 @@ pub enum WelcomeError {
     /// byte and a malformed `message` are not told apart).
     #[error("mls_welcome_unopened")]
     Unopened,
-    /// The seal failed (the invitee's key is no X-Wing key, or an AEAD fault).
+    /// The seal failed (the invitee's key is no X-Wing key, an AEAD fault, or
+    /// the random-number health check).
     #[error("the Welcome could not be sealed")]
     Seal,
 }
@@ -76,39 +74,18 @@ impl WelcomeError {
     }
 }
 
-/// The HPKE `info` of an MLS Welcome (CC 5.4.4): the deterministic encoding of
-/// `["CEG-mls-welcome/2", group_id, joiner]`, `group_id` the 32-byte id of the
-/// chat or call group, `joiner` the identity reference the row's `sub` states.
+/// The HPKE `info` of an MLS Welcome (CC 5.4.4): Verify's
+/// [`room::mls_welcome_info`].
 #[must_use]
 pub fn mls_welcome_info(group_id: &[u8; 32], joiner: &str) -> Vec<u8> {
-    cde::encode(&Value::Array(vec![
-        Value::Text(MLS_WELCOME_INFO_LABEL.into()),
-        Value::Bytes(group_id.to_vec()),
-        Value::Text(joiner.into()),
-    ]))
+    room::mls_welcome_info(group_id, joiner)
 }
 
-/// The `message` of an `mls:welcome:v1` row read as CC 5.4.4 shapes it: the
-/// deterministic encoding of `[enc, ct]`, `enc` a byte string of exactly 1120
-/// bytes and `ct` a byte string. `None` for any other shape.
+/// The `message` of an `mls:welcome:v1` row read as CC 5.4.4 shapes it:
+/// Verify's [`room::mls_welcome_parts`].
 #[must_use]
 pub fn mls_welcome_parts(message: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    match cde::decode(message).ok()? {
-        Value::Array(a) => match a.as_slice() {
-            [Value::Bytes(enc), Value::Bytes(ct)] if enc.len() == XWING_CIPHERTEXT_LEN => {
-                Some((enc.clone(), ct.clone()))
-            }
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn sealed_message(s: HpkeSealed) -> Vec<u8> {
-    cde::encode(&Value::Array(vec![
-        Value::Bytes(s.encapsulation),
-        Value::Bytes(s.ciphertext),
-    ]))
+    room::mls_welcome_parts(message)
 }
 
 /// Seal a Welcome to the invitee's static X-Wing key, with the encapsulation's
@@ -116,8 +93,8 @@ fn sealed_message(s: HpkeSealed) -> Vec<u8> {
 /// Returns the row's `message`, the deterministic encoding of `[enc, ct]`.
 ///
 /// `invitee` is the joiner's static X-Wing public key: in a private room the
-/// room key record's `kem_xwing_pubkey`. Which key a public-room joiner's
-/// Welcome is sealed to is open (Q-CC-8); the caller passes it.
+/// room key record's `kem_xwing_pubkey`; in a public room the KeyPackage row's
+/// `kem_xwing_pubkey` (CC 5.4.4).
 ///
 /// # Errors
 /// [`WelcomeError::Seal`].
@@ -129,16 +106,54 @@ pub fn wrap_welcome_with_rng(
     welcome: &[u8],
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<Vec<u8>, WelcomeError> {
-    hpke::seal_base_with_rng(
-        invitee,
-        &mls_welcome_info(group_id, joiner),
+    room::seal_mls_welcome_with_rng(
+        invitee.as_bytes(),
+        group_id,
+        joiner,
         commit_row_id,
         welcome,
         rng,
     )
-    .map(sealed_message)
     .map_err(|_| WelcomeError::Seal)
 }
+
+/// The one draw of a real seal: the encapsulation's randomness, taken whole
+/// from `ciris_crypto::random` (health-checked) before the seal starts, and
+/// handed out in the order the seal asks for it.
+struct Drawn(Zeroizing<Vec<u8>>);
+
+impl RngCore for Drawn {
+    fn next_u32(&mut self) -> u32 {
+        let mut b = [0u8; 4];
+        self.fill_bytes(&mut b);
+        u32::from_le_bytes(b)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut b = [0u8; 8];
+        self.fill_bytes(&mut b);
+        u64::from_le_bytes(b)
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        // The seal draws exactly XWING_ENCAPSULATION_RANDOMNESS_LEN bytes; a
+        // draw past them is a change in the seal, refused rather than padded.
+        assert!(
+            dest.len() <= self.0.len(),
+            "the Welcome seal drew more randomness than X-Wing encapsulation takes"
+        );
+        let rest = self.0.split_off(dest.len());
+        dest.copy_from_slice(&self.0);
+        self.0 = Zeroizing::new(rest);
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+        if dest.len() > self.0.len() {
+            return Err(rand::Error::new(WelcomeError::Seal));
+        }
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl CryptoRng for Drawn {}
 
 /// Seal a Welcome to the invitee's static X-Wing key (CC 5.4.4): the row's
 /// `message`, the deterministic encoding of `[enc, ct]`.
@@ -152,18 +167,14 @@ pub fn wrap_welcome(
     commit_row_id: &[u8; 32],
     welcome: &[u8],
 ) -> Result<Vec<u8>, WelcomeError> {
-    hpke::seal_base(
-        invitee,
-        &mls_welcome_info(group_id, joiner),
-        commit_row_id,
-        welcome,
-    )
-    .map(sealed_message)
-    .map_err(|_| WelcomeError::Seal)
+    let seed = ciris_crypto::random::bytes(XWING_ENCAPSULATION_RANDOMNESS_LEN)
+        .map_err(|_| WelcomeError::Seal)?;
+    let mut rng = Drawn(Zeroizing::new(seed));
+    wrap_welcome_with_rng(invitee, group_id, joiner, commit_row_id, welcome, &mut rng)
 }
 
 /// Open a Welcome at its joiner (CC 5.4.4), under the `info` and `aad` its own
-/// row gives.
+/// row gives: Verify's [`room::open_mls_welcome`].
 ///
 /// # Errors
 /// [`WelcomeError::Unopened`], opaque.
@@ -174,18 +185,8 @@ pub fn unwrap_welcome(
     commit_row_id: &[u8; 32],
     message: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, WelcomeError> {
-    let (encapsulation, ciphertext) = mls_welcome_parts(message).ok_or(WelcomeError::Unopened)?;
-    hpke::open_base(
-        joiner_secret,
-        &HpkeSealed {
-            encapsulation,
-            ciphertext,
-        },
-        &mls_welcome_info(group_id, joiner),
-        commit_row_id,
-    )
-    .map(Zeroizing::new)
-    .map_err(|_| WelcomeError::Unopened)
+    room::open_mls_welcome(joiner_secret, group_id, joiner, commit_row_id, message)
+        .map_err(|_| WelcomeError::Unopened)
 }
 
 #[cfg(test)]
@@ -455,5 +456,20 @@ mod tests {
             unwrap_welcome(&sk, &g, "joiner-b", &c, &m),
             Err(WelcomeError::Unopened)
         );
+    }
+
+    /// J12: the wrap is Verify's. Would catch: a copied HPKE or CDE body
+    /// coming back beside Verify's functions.
+    #[test]
+    fn the_wrap_is_verifys_and_edge_seals_nothing_itself() {
+        let src = include_str!("welcome_wrap.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(!code.contains("hpke::") && !code.contains("cde::"));
+        assert_eq!(MLS_WELCOME_INFO_LABEL, "CEG-mls-welcome/2");
+        assert_eq!(MLS_WELCOME_UNOPENED, "mls_welcome_unopened");
+        // Two real seals of one Welcome differ (fresh randomness each time).
+        let sk = XWingSecretKey::generate().unwrap();
+        let seal = || wrap_welcome(&sk.public_key(), &[1; 32], "j", &[2; 32], b"w").unwrap();
+        assert_ne!(seal(), seal());
     }
 }
