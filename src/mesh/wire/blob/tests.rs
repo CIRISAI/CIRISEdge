@@ -2217,13 +2217,18 @@ async fn a_chunked_file_of_several_mib_moves_between_two_real_stores_from_a_rest
     let pull = bn.blobs.pull(row, None).await.expect("started");
     let progress = pull.progress();
     let Some(end) = within(120, pull.done()).await else {
+        let rates: Vec<Option<u64>> = an.egress.settings().iter().map(|s| s.rate_bps).collect();
         panic!(
-            "never ended: progress {:?}\nB plan {:?}\nB holders {:?}\nA {:?}\nB {:?}",
+            "never ended: progress {:?}\nB plan {:?}\nB holders {:?}\nA {:?}\nB {:?}\n\
+             A egress: {} units sent, rate settings {} (last {:?})",
             *progress.borrow(),
             b.store.blob_plan(&row).await,
             b.store.holders_of(&row).await,
             tally(&an),
-            tally(&bn)
+            tally(&bn),
+            an.egress.sent().len(),
+            rates.len(),
+            &rates[rates.len().saturating_sub(12)..]
         );
     };
     assert_eq!(
@@ -2452,6 +2457,86 @@ async fn an_owed_file_over_the_bound_is_not_pulled() {
         "not the large one"
     );
     assert!(w.b.store.owed_asks().iter().all(|(_, m)| *m == Some(5_000)));
+}
+
+// ---- a starved receiver reads what it already holds first (#1125) --------
+
+/// B pulls one blob of `len` bytes from peer 1 over link 10, whose frames
+/// out are captured (nothing reaches a holder); answers B's want's tag, the
+/// blob's stored length and the receiver of B's frames out.
+async fn starved_puller(len: usize) -> (Node, u32, u32, mpsc::Receiver<Frame>) {
+    let b = node(2, BlobWireConfig::default());
+    let chunk = data(1, len);
+    b.store
+        .set_blob_row(row(1), &chunk, Audience::Everyone, false);
+    b.store.set_holders(row(1), Holders::Peers(vec![peer(1)]));
+    let (tx, mut out) = mpsc::channel(4_096);
+    let link = LinkHandle(10);
+    b.hub.links.lock().unwrap().insert(peer(1), (link, FACTS));
+    b.hub.outs.lock().unwrap().insert(link, tx);
+    b.wire.link_up(link, peer(1), FACTS);
+    pass(100).await;
+    let _pull = b.blobs.pull(row(1), None).await.expect("started");
+    let tag = within(10, async {
+        loop {
+            if let Some(Frame::Blob(BlobFrame::Want { wants, .. })) = out.recv().await {
+                return wants[0].tag;
+            }
+        }
+    })
+    .await
+    .expect("B wants the blob");
+    (b, tag, u32::try_from(len).unwrap(), out)
+}
+
+/// Piece `i` (of `FACTS.piece_max` bytes) of tag `tag`, as A would send it.
+fn piece_of(tag: u32, i: u32, total: u32) -> BlobFrame {
+    let max = u32::try_from(FACTS.piece_max).unwrap();
+    let offset = i * max;
+    let len = max.min(total - offset);
+    BlobFrame::Piece {
+        tag,
+        offset,
+        total,
+        bytes: Arc::from(vec![0u8; usize::try_from(len).unwrap()]),
+    }
+}
+
+/// CIRISEdge#1125, the shed path. A whole stream lands on B while its task is
+/// not scheduled: the first pieces fill its inbox and the rest, the last
+/// included, are shed. B asks for the hole from where the pieces it received
+/// end, not from the bytes its book had read before it drained the inbox.
+/// Before: the hole was asked from the offset after the one piece the turn had
+/// taken, so the holder re-sent what B already had queued, behind a full
+/// inbox, and under contention the re-sent stream was shed again, round after
+/// round (the 6 MiB chunked pull between two real stores never ended).
+#[tokio::test(start_paused = true)]
+async fn a_starved_receiver_asks_for_its_hole_from_the_pieces_it_already_received() {
+    let (b, tag, total, mut out) = starved_puller(400_000).await;
+    let max = u32::try_from(FACTS.piece_max).unwrap();
+    let pieces = total.div_ceil(max);
+    for i in 0..pieces {
+        b.wire
+            .on_frame(LinkHandle(10), Some(peer(1)), piece_of(tag, i, total));
+    }
+    let shed = u32::try_from(b.count(IN_SHED)).unwrap();
+    assert!(shed > 0, "the stream overran the inbox");
+    let hole = (pieces - shed) * max;
+    let asked = within(10, async {
+        loop {
+            if let Some(Frame::Blob(BlobFrame::Want { wants, .. })) = out.recv().await {
+                if let Some(w) = wants.iter().find(|w| w.tag == tag) {
+                    return w.offset;
+                }
+            }
+        }
+    })
+    .await
+    .expect("B asks for its hole");
+    assert_eq!(
+        asked, hole,
+        "the hole starts at the first piece shed ({shed} of {pieces} shed)"
+    );
 }
 
 /// Would catch a livelock under shed at a slow receiver: B's inbox holds 64

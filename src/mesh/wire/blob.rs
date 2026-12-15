@@ -1552,6 +1552,10 @@ impl BlobWireTask {
                     if quiet_live && self.take_wake(&mut watch_quiet) {
                         continue;
                     }
+                    // What has already arrived is applied before any clock
+                    // is read: a piece waiting in the inbox is an answer, so
+                    // its want is not silent (CIRISEdge#1125).
+                    self.drain_inbox();
                     // A want held at the receive gate is not silence.
                     let held: Vec<(PeerRef, RowId)> = self
                         .gated
@@ -1583,8 +1587,33 @@ impl BlobWireTask {
             while let Some(i) = self.local.pop_front() {
                 self.handle(i);
             }
+            // A shed note asks for its want's hole from the bytes held, so
+            // every frame that arrived before the shed is applied first.
+            self.drain_inbox();
             self.take_shed();
             self.pump_jobs();
+        }
+    }
+
+    /// Apply every input already in the inbox (at most its capacity, so a
+    /// flood cannot hold the task here), and what each one queues locally.
+    ///
+    /// CIRISEdge#1125: the pull's holes and silences were read from the book
+    /// while up to an inbox of received pieces still waited behind the one
+    /// input the turn took. A starved receiver whose stream's last piece was
+    /// shed asked for its hole from bytes it already had queued, so the
+    /// re-sent stream came in behind a full inbox and was shed again, round
+    /// after round; and the silence tick read a want as quiet whose pieces
+    /// were waiting to be read, which restarts the holder's serve.
+    fn drain_inbox(&mut self) {
+        for _ in 0..self.rx.max_capacity() {
+            let Ok(i) = self.rx.try_recv() else {
+                break;
+            };
+            self.local.push_back(i);
+            while let Some(j) = self.local.pop_front() {
+                self.handle(j);
+            }
         }
     }
 
