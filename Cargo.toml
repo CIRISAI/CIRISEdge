@@ -32,12 +32,9 @@ hkdf        = { version = "0.12", default-features = false }
 # Bytes as base64 in the MLS lift's serde forms (src/rooms/mls/group.rs) and in the runtime's key-id decode.
 base64      = "0.22"
 hex         = "0.4"
-# Unicode emoji property tables for the chat reaction rule.
-unicode-properties = { version = "0.1.4", default-features = false, features = ["emoji"] }
 # Errors and logs.
 thiserror   = "1"
 tracing     = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 zeroize     = "1"
 # CIRISEdge#66 — MLS (RFC 9420) over openmls 0.8.1, with the
 # X-Wing PQ-hybrid ciphersuite 0x004D
@@ -93,12 +90,10 @@ default = []
 rooms-mls = ["dep:openmls", "dep:openmls_libcrux_crypto", "dep:openmls_basic_credential", "dep:openmls_traits", "dep:tls_codec"]
 # Forwards the test trust-root relaxation to the one persist and verify-core; never in a release build.
 test-anchor = ["ciris-persist/test-anchor", "ciris-verify-core/test-anchor"]
-# The mesh harness log subscriber.
-mesh-harness = ["dep:tracing-subscriber"]
+# The in-memory mesh kit (MemNet, MemStore) outside test builds.
+mesh-harness = []
 # Links the Reticulum module and the Leviculum deps.
-transport-reticulum = ["dep:leviculum-std", "dep:leviculum-core", "_reticulum-module"]
-# Internal: every cfg site that needs the Reticulum module gates on this.
-_reticulum-module = []
+transport-reticulum = ["dep:leviculum-std", "dep:leviculum-core"]
 
 [lib]
 crate-type = ["rlib"]
@@ -108,10 +103,6 @@ crate-type = ["rlib"]
 tokio    = { version = "1", features = ["full", "test-util"] }
 proptest = "1"
 tempfile           = "3"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-hex                = "0.4"
-sha2               = "0.10"
-async-trait        = "0.1"
 # Lockstep with the runtime pin above, plus the features the tests drive.
 ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v63.0.0", features = ["sqlite", "encrypted-kv", "test-anchor", "host"] }
 # Bench harness (benches/, docs/BENCHMARKS.md); the same pins as the v44 line so the two compare.

@@ -278,7 +278,6 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_bulk_not_offering` | `src/mesh/node.rs` |
 | `mesh_bulk_probe_failed` | `src/mesh/node.rs` |
 | `mesh_bulk_refused_shaped_only` | `src/mesh/node.rs` |
-| `mesh_bulk_repl` | `src/store_port/persist/live_call.rs` |
 | `mesh_bulk_repl_ended` | `src/mesh/node.rs` |
 | `mesh_bulk_repl_started` | `src/mesh/node.rs` |
 | `mesh_bulk_row_served` | `src/mesh/node.rs` |
@@ -619,11 +618,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_readvertise_ids_slice` | `src/mesh/replicate.rs` |
 | `mesh_readvertise_ids_young` | `src/mesh/replicate.rs` |
 | `mesh_readvertise_pass` | `src/mesh/replicate.rs` |
-| `mesh_rep` | `src/store_port/persist/live_call.rs` |
 | `mesh_request` | `src/mesh/frame.rs` |
 | `mesh_request_answer_again` | `src/mesh/request.rs` |
 | `mesh_request_answer_kept` | `src/mesh/node/fold.rs` |
-| `mesh_request_bad_proof` | `src/mesh/gauge.rs` |
+| `mesh_request_bad_proof` | `src/mesh/request.rs` |
 | `mesh_request_duplicate_id` | `src/mesh/request.rs` |
 | `mesh_request_key_pending` | `src/mesh/request.rs` |
 | `mesh_request_not_a_request` | `src/mesh/request.rs` |
@@ -638,8 +636,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_request_person_rows_pending_full` | `src/mesh/request.rs` |
 | `mesh_request_person_rows_rate_key` | `src/mesh/request.rs` |
 | `mesh_request_person_rows_rate_link` | `src/mesh/request.rs` |
-| `mesh_request_rate_key` | `src/mesh/gauge.rs` |
-| `mesh_request_rate_link` | `src/mesh/gauge.rs` |
+| `mesh_request_rate_key` | `src/mesh/request.rs` |
+| `mesh_request_rate_link` | `src/mesh/request.rs` |
 | `mesh_request_reissue_failed` | `src/mesh/node/fold.rs` |
 | `mesh_request_reissue_no_link` | `src/mesh/node/fold.rs` |
 | `mesh_request_reissued` | `src/mesh/node/fold.rs` |
@@ -655,8 +653,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_row_held` | `src/mesh/replicate.rs` |
 | `mesh_row_late_accepted` | `src/mesh/replicate.rs` |
 | `mesh_row_not_required` | `src/mesh/replicate.rs` |
-| `mesh_row_purge_tombstoned_final` | `src/mesh/driver.rs` |
-| `mesh_row_purge_tombstoned_skipped` | `src/mesh/driver.rs` |
+| `mesh_row_purge_tombstoned_final` | `src/mesh/replicate.rs` |
+| `mesh_row_purge_tombstoned_skipped` | `src/mesh/replicate.rs` |
 | `mesh_row_received` | `src/mesh/replicate.rs` |
 | `mesh_row_received_bytes` | `src/mesh/replicate.rs` |
 | `mesh_row_refused` | `src/mesh/replicate.rs` |
@@ -724,7 +722,6 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_telemetry_counts_lost` | `src/mesh/gauge.rs` |
 | `mesh_telemetry_events_dropped` | `src/mesh/gauge.rs` |
 | `mesh_telemetry_scope_folded` | `src/mesh/gauge.rs` |
-| `mesh_unheard_of` | `src/mesh/wire/pacer.rs` |
 | `mesh_want` | `src/mesh/frame.rs` |
 | `mesh_want_after_wait` | `src/mesh/replicate.rs` |
 | `mesh_want_ids_received` | `src/mesh/replicate.rs` |
@@ -745,7 +742,6 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_wire_shape_needs_unshaped_link` | `src/mesh/wire/shaper.rs` |
 | `mesh_wire_shape_never_shaped` | `src/mesh/wire/shaper.rs` |
 | `mls_add_no_usable_key_package` | `src/mesh/wire/mls.rs` |
-| `mls_call_group_id` | `src/rooms/mls/ids.rs` |
 | `mls_call_key_refused_not_standing` | `src/rooms/mls/group.rs` |
 | `mls_call_key_refused_removal_pending` | `src/rooms/mls/group.rs` |
 | `mls_call_key_refused_sends_held` | `src/rooms/mls/group.rs` |
@@ -769,7 +765,6 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_failed_key_package_evicted` | `src/mesh/wire/mls.rs` |
 | `mls_foreign_line` | `src/mesh/wire/mls.rs` |
 | `mls_fork_deciding_line_applied` | `src/rooms/mls/group.rs` |
-| `mls_group_id` | `src/rooms/mls/ids.rs` |
 | `mls_group_left` | `src/mesh/wire/mls.rs` |
 | `mls_group_not_of_room` | `src/rooms/mls/group.rs` |
 | `mls_group_stranded` | `src/rooms/mls/group.rs` |
@@ -793,7 +788,6 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_key_package_vouch_waiting` | `src/mesh/wire/mls.rs` |
 | `mls_key_package_welcome_key_length` | `src/store_port/mls.rs` |
 | `mls_leaf_refused` | `src/rooms/mls/leaf.rs` |
-| `mls_node_keys` | `src/rooms/mls/tree_keys.rs` |
 | `mls_node_kid` | `src/store_port/persist/mls.rs` |
 | `mls_outbox_replayed` | `src/mesh/wire/mls.rs` |
 | `mls_readd_requested` | `src/mesh/wire/mls.rs` |
@@ -832,7 +826,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `onion_anonymous_enabled` | `src/onion/tokens.rs` |
 | `onion_anonymous_no_direct` | `src/onion/tokens.rs` |
 | `onion_anonymous_no_media` | `src/onion/tokens.rs` |
-| `onion_body_tampered` | `src/onion/packet.rs` |
+| `onion_body_tampered` | `src/onion/tokens.rs` |
 | `onion_body_too_large` | `src/onion/tokens.rs` |
 | `onion_exit_admitted` | `src/onion/tokens.rs` |
 | `onion_exit_pending_persist` | `src/onion/tokens.rs` |
@@ -841,7 +835,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `onion_file_too_large` | `src/onion/tokens.rs` |
 | `onion_first_hop_unshaped` | `src/onion/tokens.rs` |
 | `onion_forwarded` | `src/onion/tokens.rs` |
-| `onion_hdr_open_failed` | `src/onion/packet.rs` |
+| `onion_hdr_open_failed` | `src/onion/tokens.rs` |
 | `onion_hold_deferred` | `src/onion/tokens.rs` |
 | `onion_hop_xwing_pubkey` | `src/onion/hop_key.rs` |
 | `onion_intake_full` | `src/mesh/node.rs` |
@@ -922,4 +916,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-913 tokens.
+907 tokens.

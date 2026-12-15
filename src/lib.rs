@@ -1,7 +1,6 @@
-//! `ciris-edge` — the clean-mesh transport crate (47.0, being rebuilt).
-//!
-//! This tree was cut to the pieces that need neither the storage engine nor the
-//! older wire. See `FSD/EDGE_47_CLEAN_MESH.md`.
+//! `ciris-edge` — the CIRIS federation transport: the mesh over Reticulum (Leviculum),
+//! calls, rooms, the blob plane and the onion tier, with the store behind one port
+//! (`store_port`).
 
 #![deny(unsafe_code)]
 #![deny(rust_2018_idioms)]

@@ -15,6 +15,5 @@ pub mod mls;
 pub mod onion;
 pub mod pacer;
 pub mod pairing;
-pub mod replication_counters;
 pub mod rooms;
 pub mod shaper;

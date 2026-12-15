@@ -14,13 +14,94 @@ PREFIXES = ("mesh", "call", "blob", "onion", "seal", "rooms", "store_port", "mls
 PAT = re.compile(r'"((?:%s)_[a-z0-9_]*[a-z0-9])"' % "|".join(PREFIXES))
 
 
-def collect():
-    found = {}
-    for path in sorted((ROOT / "src").rglob("*.rs")):
-        rel = path.relative_to(ROOT).as_posix()
-        if "test" in rel or "witness" in rel:
+# `#[cfg(test)]`, then any further attributes, then `mod name;` or `mod name {`.
+CFG_TEST_MOD = re.compile(
+    r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*([;{])"
+)
+PATH_ATTR = re.compile(r'#\[path\s*=\s*"([^"]+)"\]')
+
+
+def block_end(text, open_at):
+    """Index just past the brace that closes the one at `open_at`, skipping strings,
+    char literals and comments."""
+    depth, i, n = 0, open_at, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            i = text.find("\n", i)
+            i = n if i < 0 else i
             continue
-        for tok in PAT.findall(path.read_text(encoding="utf-8")):
+        if text.startswith("/*", i):
+            i = text.find("*/", i + 2)
+            i = n if i < 0 else i + 2
+            continue
+        if c == "r" and text.startswith(('r"', 'r#"'), i) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            hashes = 0
+            j = i + 1
+            while text[j] == "#":
+                hashes += 1
+                j += 1
+            end = text.find('"' + "#" * hashes, j + 1)
+            i = n if end < 0 else end + 1 + hashes
+            continue
+        if c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            i = j + 1
+            continue
+        if c == "'" and i + 2 < n and (text[i + 2] == "'" or (text[i + 1] == "\\" and "'" in text[i + 2:i + 12])):
+            i = text.index("'", i + 2) + 1 if text[i + 1] == "\\" else i + 3
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def child_file(path, text, m):
+    """The file a `#[cfg(test)] mod name;` declaration loads."""
+    attrs = text[m.start():m.end()]
+    pa = PATH_ATTR.search(attrs)
+    if pa:
+        return (path.parent / pa.group(1)).resolve()
+    name = m.group(1)
+    base = path.parent if path.name in ("mod.rs", "lib.rs") else path.parent / path.stem
+    for cand in (base / (name + ".rs"), base / name / "mod.rs"):
+        if cand.exists():
+            return cand.resolve()
+    return None
+
+
+def collect():
+    """Tokens in production code: test files, `#[cfg(test)]` modules (inline or in their
+    own file) and the witnesses are left out."""
+    paths = sorted((ROOT / "src").rglob("*.rs"))
+    texts = {path: path.read_text(encoding="utf-8") for path in paths}
+    test_files = set()
+    prod_text = {}
+    for path, text in texts.items():
+        kept, last = [], 0
+        for m in CFG_TEST_MOD.finditer(text):
+            if m.group(2) == ";":
+                child = child_file(path, text, m)
+                if child is not None:
+                    test_files.add(child)
+            elif m.start() >= last:
+                kept.append(text[last:m.start()])
+                last = block_end(text, m.end() - 1)
+        kept.append(text[last:])
+        prod_text[path] = "".join(kept)
+    found = {}
+    for path in paths:
+        rel = path.relative_to(ROOT).as_posix()
+        if "test" in rel or "witness" in rel or path.resolve() in test_files:
+            continue
+        for tok in PAT.findall(prod_text[path]):
             found.setdefault(tok, rel)
     return found
 

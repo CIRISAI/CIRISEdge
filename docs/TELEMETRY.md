@@ -103,6 +103,9 @@ at `ae8f53ac`. Every token here is a name the code books; nothing is added for t
 | `mesh_row_unsolicited` | `src/mesh/replicate.rs` | Count: a `Row` arrived that this session had not wanted. |
 | `mesh_row_wait_kept` | `src/mesh/replicate.rs` | Count: a statement the store answered `Waiting` for turned out to be held (the new door keeps it and admits it by itself), so it was not wanted again. |
 | `mesh_row_waiting` | `src/mesh/replicate.rs` | Count: the store kept nothing and is waiting for something it does not hold. The statement is owed and is wanted again. Not a refusal. |
+| `mesh_serve_not_found` | `src/mesh/replicate.rs` | Count: this peer wanted a statement the store does not hold. |
+| `mesh_want_ids_received` | `src/mesh/replicate.rs` | Count (by amount): ids in `Want` frames received from this peer. |
+| `mesh_want_ids_sent` | `src/mesh/replicate.rs` | Count (by amount): ids in `Want` frames sent to this peer. |
 
 The full set of tokens the library books (link bring-up, the request door, the mailbox, calls,
 the blob plane, shaping) is larger; each is a `TOKEN_*` constant or a literal beside the code
