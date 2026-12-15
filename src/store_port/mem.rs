@@ -2042,6 +2042,21 @@ impl StorePort for MemStore {
         self.mls_backend()?.mls_node_kid().await
     }
 
+    async fn mls_door_read(
+        &self,
+        presentation: &[u8],
+        at: super::mls::MlsDoorAt,
+    ) -> Result<super::mls::MlsDoorRead, PortError> {
+        self.mls_backend()?.mls_door_read(presentation, at).await
+    }
+
+    async fn mls_key_package_message(
+        &self,
+        row: &RowId,
+    ) -> Result<super::mls::MlsRead<Option<Vec<u8>>>, PortError> {
+        self.mls_backend()?.mls_key_package_message(row).await
+    }
+
     async fn mls_draft_key_package(
         &self,
         pen: &super::mls::MlsPen,
@@ -2095,6 +2110,14 @@ impl StorePort for MemStore {
         self.mls_backend()?
             .mls_welcome_starts(room, group, welcome, trees)
             .await
+    }
+
+    async fn mls_welcome_counts(
+        &self,
+        welcome: &super::mls::WelcomeRow,
+        trees: super::mls::MlsTrees<'_>,
+    ) -> Result<super::mls::MlsRead<bool>, PortError> {
+        self.mls_backend()?.mls_welcome_counts(welcome, trees).await
     }
 
     async fn mls_branch_standing(

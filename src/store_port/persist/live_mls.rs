@@ -1072,3 +1072,317 @@ async fn persist_adapter_a_row_drafted_for_a_member_but_signed_by_the_node_key_d
         "a node-signed Commit is no head (put answered {outcome:?}): {h:?}"
     );
 }
+
+// ---- the production leaf door over the real store (W1) ---------------------
+
+/// The production door over `w`'s store, at a fixed clock.
+fn door_at(w: &World, clock: u64) -> crate::rooms::mls::store_door::StoreDoor {
+    crate::rooms::mls::store_door::StoreDoor::new(
+        Arc::new(PersistStore::new(Arc::clone(&w.p.store.engine))),
+        Arc::new(move || clock),
+        Arc::new(|_| {}),
+    )
+}
+
+/// One door read through the sync seam: a miss, a prime, the answer.
+async fn read_at(
+    d: &crate::rooms::mls::store_door::StoreDoor,
+    p: &[u8],
+    at: crate::rooms::mls::leaf::DoorAt,
+) -> Result<
+    (
+        ciris_verify_core::edition2::VerifiedRow,
+        crate::rooms::mls::leaf::VouchEnd,
+        crate::rooms::mls::leaf::VouchSigner,
+    ),
+    crate::rooms::mls::leaf::DoorRead,
+> {
+    use crate::rooms::mls::leaf::{DoorRead, LeafDoorPort};
+    match d.verified(p, at) {
+        Err(DoorRead::Waiting) => {}
+        other => return other,
+    }
+    d.prime().await;
+    d.verified(p, at)
+}
+
+/// A leaf vouch by `signer` for `leaf` in the room, its term
+/// `[from, until)`; its presentation (the statement with its one
+/// disclosure) and row.
+async fn vouch(
+    w: &World,
+    signer: &LocalMlsSigner,
+    leaf: [u8; 32],
+    from: u64,
+    until: u64,
+) -> (Vec<u8>, RowId) {
+    let put = w
+        .rows
+        .put_leaf_vouch(
+            signer,
+            &LeafVouchDraft {
+                rooms: vec![(leaf, w.text.clone())],
+                valid_from_ms: from,
+                valid_until_ms: until,
+                placement: MlsVouchPlacement::Room(w.room()),
+                voice: MlsVoice::Public,
+                asserted_at_ms: now_ms(),
+            },
+        )
+        .await
+        .expect("a vouch");
+    assert_eq!(put.outcome, PutOutcome::Admitted, "the vouch is admitted");
+    let (_, row) = w.p.store.id_of(&put.statement).await.unwrap().unwrap();
+    (put.statement.to_vec(), row)
+}
+
+/// `check_leaf` at the door for `leaf` in the chat group, member `member`.
+fn door_check(
+    w: &World,
+    d: &crate::rooms::mls::store_door::StoreDoor,
+    p: &[u8],
+    leaf: &[u8],
+    member: &str,
+    at: crate::rooms::mls::leaf::DoorAt,
+) -> Result<String, crate::rooms::mls::RoomGroupError> {
+    use crate::rooms::mls::leaf::{check_leaf, DoorGroup, LeafPresentation, CLASSICAL_STOP_MS};
+    let gid = w.chat().group_id().unwrap();
+    check_leaf(
+        d,
+        &DoorGroup {
+            room: &w.text,
+            call: None,
+            group_id: &gid,
+            suite: w.chat().suite(),
+            classical_stop_ms: CLASSICAL_STOP_MS,
+        },
+        Some(&LeafPresentation::new(p.to_vec())),
+        leaf,
+        Some(member),
+        at,
+    )
+}
+
+/// W1: a person's vouch read by edge's own door over persist and Verify:
+/// the row, its signer's key, and no end; the door admits the leaf for its
+/// member and refuses it for another. Would catch: a door that needs a host
+/// to verify a presentation, or reads the signer's key from anywhere but the
+/// directory the statement verified under.
+#[tokio::test]
+async fn store_door_reads_a_persons_vouch_through_persist_and_verify() {
+    use crate::rooms::mls::leaf::DoorAt;
+    use ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal;
+    let w = world(0x50).await;
+    let t = now_ms();
+    let leaf = [0x61u8; 32];
+    let (p, row) = vouch(&w, &w.sa, leaf, t - 1_000, t + DAY).await;
+    let d = door_at(&w, t);
+    let (r, end, signer) = read_at(&d, &p, DoorAt::Now).await.expect("read");
+    assert_eq!(r.row_id, row.0);
+    assert_eq!(r.iss, w.a.key);
+    assert!(!end.ended);
+    assert_eq!(end.at_ms, t);
+    assert!(!signer.room_key);
+    assert_eq!(ciris_verify_core::edition2::thumbprint(&signer.key), r.kid);
+    assert_eq!(
+        door_check(&w, &d, &p, &leaf, &w.a.key, DoorAt::Now).unwrap(),
+        w.a.key
+    );
+    assert!(matches!(
+        door_check(&w, &d, &p, &leaf, &w.c.key, DoorAt::Now),
+        Err(crate::rooms::mls::RoomGroupError::LeafRefused(
+            LeafVouchRefusal::NotByMember
+        ))
+    ));
+    // Read once: a second ask is answered from what was read.
+    assert_eq!(d.unread(), 0);
+}
+
+/// W1: a vouch whose term has not begun is `leaf_vouch_absent`, never ended.
+#[tokio::test]
+async fn store_door_a_vouch_before_its_valid_from_is_absent() {
+    use crate::rooms::mls::leaf::DoorAt;
+    use ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal;
+    let w = world(0x51).await;
+    let t = now_ms();
+    let leaf = [0x62u8; 32];
+    let (p, _) = vouch(&w, &w.sa, leaf, t + 60_000, t + DAY).await;
+    let d = door_at(&w, t);
+    read_at(&d, &p, DoorAt::Now).await.expect("read");
+    assert!(matches!(
+        door_check(&w, &d, &p, &leaf, &w.a.key, DoorAt::Now),
+        Err(crate::rooms::mls::RoomGroupError::LeafRefused(
+            LeafVouchRefusal::Absent
+        ))
+    ));
+}
+
+/// The device's withdrawal of its vouch, signed and returned unplaced.
+async fn withdrawal(w: &World, vouch_statement: &[u8], signer: &RealNode) -> Vec<u8> {
+    let draft =
+        w.p.store
+            .engine
+            .mls_leaf_vouch_withdrawal(
+                &pen_of(signer),
+                vouch_statement,
+                ciris_persist::ask::produce::mls::MlsRoom {
+                    kind: GroupKind::Community,
+                    group: &w.text,
+                },
+                now_ms(),
+            )
+            .await
+            .expect("a withdrawal draft");
+    signer
+        .store
+        .engine
+        .sign_draft(&draft)
+        .await
+        .expect("signed")
+}
+
+/// A Commit row of the chat group that follows `follows`, by `a`.
+async fn commit_following(w: &World, follows: Vec<RowId>) -> (RowId, PutOutcome) {
+    let m = mls_commits(&w.chat(), 1).await;
+    let put = w
+        .rows
+        .put_commit(
+            &w.sa,
+            &CommitDraft {
+                room: w.room(),
+                message: m[0].clone(),
+                head: w.head,
+                prev: None,
+                further_prev: Vec::new(),
+                spends: Vec::new(),
+                follows,
+                group: w.chat().group_id().unwrap(),
+                call: None,
+                voice: MlsVoice::Public,
+                asserted_at_ms: now_ms(),
+            },
+        )
+        .await
+        .expect("a commit");
+    let row = w.p.store.id_of(&put.statement).await.unwrap().unwrap().1;
+    (row, put.outcome)
+}
+
+/// W1 (CC M11″): at a Commit with no withdrawal in its past the vouch is in
+/// force (read and kept for good: that Commit's past does not change); once
+/// the withdrawal is held, now reads it ended, and a Commit that follows it
+/// never reads the vouch as in force. Would catch: a door that reads no
+/// withdrawal, or reads an earlier Commit differently once one arrives.
+///
+/// Persist 63.0 cuts the vouch row when its withdrawal is admitted, so
+/// `mls_vouch_ends` at a Commit after it answers "the vouch row is not held"
+/// (a wait here) instead of `Withdrawn`; the plan's report asks persist to
+/// read a withdrawn vouch at an anchor. Until then the later Commit waits.
+#[tokio::test]
+async fn store_door_a_withdrawal_ends_the_vouch_now_and_never_reads_as_in_force_after_it() {
+    use crate::rooms::mls::leaf::{DoorAt, DoorRead};
+    use ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal;
+    let w = world(0x52).await;
+    let t = now_ms();
+    let leaf = [0x63u8; 32];
+    let (p, _) = vouch(&w, &w.sa, leaf, t - 1_000, t + DAY).await;
+    let (before, out) = commit_following(&w, Vec::new()).await;
+    assert_eq!(out, PutOutcome::Admitted);
+    let d = door_at(&w, t);
+    let (_, end, _) = read_at(&d, &p, DoorAt::Commit(before.0)).await.unwrap();
+    assert!(!end.ended, "no withdrawal in the earlier Commit's past");
+    door_check(&w, &d, &p, &leaf, &w.a.key, DoorAt::Commit(before.0)).unwrap();
+    let wd = withdrawal(&w, &p, &w.a).await;
+    w.p.store
+        .put(Arc::from(&wd[..]), None)
+        .await
+        .expect("the withdrawal is put");
+    let (_, wrow) = w.p.store.id_of(&wd).await.unwrap().unwrap();
+    let (after, out) = commit_following(&w, vec![wrow]).await;
+    assert_eq!(out, PutOutcome::Admitted);
+    // The earlier Commit's answer stands.
+    door_check(&w, &d, &p, &leaf, &w.a.key, DoorAt::Commit(before.0)).unwrap();
+    // Now, a fresh door: the held withdrawal ends it.
+    let d = door_at(&w, t);
+    let (_, end, _) = read_at(&d, &p, DoorAt::Now).await.unwrap();
+    assert!(end.ended, "now, the held withdrawal ends it");
+    assert!(matches!(
+        door_check(&w, &d, &p, &leaf, &w.a.key, DoorAt::Now),
+        Err(crate::rooms::mls::RoomGroupError::LeafRefused(
+            LeafVouchRefusal::Ended
+        ))
+    ));
+    // At the Commit that follows it, the vouch is never in force.
+    match read_at(&d, &p, DoorAt::Commit(after.0)).await {
+        Ok((_, end, _)) => assert!(end.ended, "the withdrawal is in its past"),
+        Err(e) => assert_eq!(e, DoorRead::Waiting),
+    }
+}
+
+/// W1: a Commit whose past names a withdrawal this node does not hold reads
+/// as a wait at the door, never as "no end". Would catch: an unheld
+/// withdrawal read as a vouch in force.
+#[tokio::test]
+async fn store_door_an_unheld_withdrawal_in_a_commits_past_is_a_wait() {
+    use crate::rooms::mls::leaf::{DoorAt, DoorRead, LeafDoorPort};
+    let w = world(0x53).await;
+    let t = now_ms();
+    let leaf = [0x64u8; 32];
+    let (p, _) = vouch(&w, &w.sa, leaf, t - 1_000, t + DAY).await;
+    // The withdrawal is signed but never reaches this store.
+    let wd = withdrawal(&w, &p, &w.a).await;
+    let wrow = RowId(EngineRow::of_statement(&wd).expect("a row").0);
+    let (after, _) = commit_following(&w, vec![wrow]).await;
+    let d = door_at(&w, t);
+    assert_eq!(
+        read_at(&d, &p, DoorAt::Commit(after.0)).await.unwrap_err(),
+        DoorRead::Waiting
+    );
+    // And asked again it still waits: a wait is never kept as an answer.
+    assert_eq!(
+        d.verified(&p, DoorAt::Commit(after.0)).unwrap_err(),
+        DoorRead::Waiting
+    );
+    assert_eq!(d.unread(), 1);
+}
+
+/// W1 (formal leaf_vouch `NODE`): a vouch the node key signed is no
+/// member's, whatever it names: `leaf_vouch_not_by_member`. Would catch: a
+/// door that takes a node-signed vouch for a leaf.
+#[tokio::test]
+async fn store_door_a_node_key_signed_vouch_is_refused() {
+    use crate::rooms::mls::leaf::{DoorAt, DoorRead};
+    use ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal;
+    let w = world(0x54).await;
+    let t = now_ms();
+    let req = LeafVouchDraft {
+        rooms: vec![([0x65; 32], w.text.clone())],
+        valid_from_ms: t - 1_000,
+        valid_until_ms: t + DAY,
+        placement: MlsVouchPlacement::Room(w.room()),
+        voice: MlsVoice::Public,
+        asserted_at_ms: t,
+    };
+    // Drafted and signed past edge's own refusal (`mls_signer_is_node_key`,
+    // which refuses only this node's own key), as a peer's node might: the
+    // rows are drafted over a's store, where p's key is not the node's.
+    let rows_at_a = MlsRows::new(
+        Arc::new(PersistStore::new(Arc::clone(&w.a.store.engine))),
+        Arc::new(|_| {}),
+    );
+    let node_signer = LocalMlsSigner::new(Arc::clone(&w.p.signer)).await.unwrap();
+    let put = rows_at_a
+        .put_leaf_vouch(&node_signer, &req)
+        .await
+        .expect("drafted at a peer");
+    let presentation = put.statement.to_vec();
+    w.p.store
+        .put(Arc::from(&presentation[..]), None)
+        .await
+        .expect("offered to p");
+    let d = door_at(&w, t);
+    assert_eq!(
+        read_at(&d, &presentation, DoorAt::Now).await.unwrap_err(),
+        DoorRead::Refused(LeafVouchRefusal::NotByMember)
+    );
+}

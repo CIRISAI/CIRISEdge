@@ -2183,6 +2183,41 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
+    /// The `message` of the KeyPackage row `row`: [`mls::MlsRead::Waits`]
+    /// where the row is not held, `None` where it is held and is no
+    /// KeyPackage row. A Commit's Adds are compared with these (CC 5.1 P5:97).
+    ///
+    /// Waits on: persist `ask::rows::load_row`. The default answers
+    /// `Unavailable`.
+    async fn mls_key_package_message(
+        &self,
+        row: &RowId,
+    ) -> Result<mls::MlsRead<Option<Vec<u8>>>, PortError> {
+        let _ = row;
+        Err(PortError::Unavailable(
+            "mls_key_package_message not provided".to_owned(),
+        ))
+    }
+
+    /// **The leaf door's read of a presented vouch** (CC 5.1): the vouching
+    /// row verified under the store's held key records, the key it verified
+    /// under, whether that key is a room key, and its end read at `at` (a
+    /// withdrawal in a Commit's causal past or held now; the term's instant).
+    /// A row or key not held is [`mls::MlsDoorRead::Waits`], never "no end".
+    ///
+    /// Waits on: persist `ask::admit::key_directory_over`,
+    /// `Engine::mls_vouch_ends(_draft)`. The default answers `Unavailable`.
+    async fn mls_door_read(
+        &self,
+        presentation: &[u8],
+        at: mls::MlsDoorAt,
+    ) -> Result<mls::MlsDoorRead, PortError> {
+        let _ = (presentation, at);
+        Err(PortError::Unavailable(
+            "mls_door_read not provided".to_owned(),
+        ))
+    }
+
     /// The current Commit head of one group of `room`.
     ///
     /// Waits on: persist `Engine::mls_commit_head`. The default answers `Unavailable` (a wait).
@@ -2216,6 +2251,26 @@ pub trait StorePort: Send + Sync + 'static {
         let _ = (room, group, welcome, trees);
         Err(PortError::Unavailable(
             "mls_welcome_starts not provided".to_owned(),
+        ))
+    }
+
+    /// Whether the Welcome `welcome` counts (CC 5.1, "A Welcome counts
+    /// only where…"): the Kernel's `welcome_counts` over its cited Commit,
+    /// the joiner's KeyPackage it cites, the joiner seated at the cited
+    /// Commit's roster head, and every leaf of the tree `trees` states for
+    /// that Commit vouched, with no removed or ended leaf. A row not held is
+    /// [`mls::MlsRead::Waits`].
+    ///
+    /// Waits on: persist `Engine::mls_welcome_counts`. The default answers
+    /// `Unavailable` (a wait).
+    async fn mls_welcome_counts(
+        &self,
+        welcome: &mls::WelcomeRow,
+        trees: mls::MlsTrees<'_>,
+    ) -> Result<mls::MlsRead<bool>, PortError> {
+        let _ = (welcome, trees);
+        Err(PortError::Unavailable(
+            "mls_welcome_counts not provided".to_owned(),
         ))
     }
 

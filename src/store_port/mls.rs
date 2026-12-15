@@ -19,6 +19,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ciris_crypto::composite::CompositePublicKey;
+use ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal;
+use ciris_verify_core::edition2::{
+    verify_row_statement, KeyDirectory, KeyLookup, Verdict, VerifiedRow,
+};
+
 use super::RowId;
 
 /// Counted when a row is drafted.
@@ -40,6 +46,14 @@ pub const MLS_KEY_PACKAGE_WELCOME_KEY_LENGTH: &str = "mls_key_package_welcome_ke
 pub const MLS_KEY_PACKAGE_NOT_SERVED_UNSTATED: &str = "mls_key_package_not_served_unstated";
 /// A Commit whose stated `group` is not its MLS message's group id.
 pub const MLS_COMMIT_GROUP_MISMATCH: &str = "mls_commit_group_mismatch";
+/// A Commit whose row states a suite (`mls.suite`) that is not its group's
+/// (CC 5.1 P5:93): it does not stand at this node.
+pub const MLS_COMMIT_SUITE_MISMATCH: &str = "mls_commit_suite_mismatch";
+/// A Commit naming under `also.cites` a row this node does not hold (a
+/// KeyPackage it spends, a withdrawal it follows): read again as rows
+/// arrive, never applied without them (CC pre17: a row waits for every row
+/// its refs name).
+pub const MLS_COMMIT_WAITS_CITED: &str = "mls_commit_waits_cited";
 
 /// The length of the X-Wing public key a public room's KeyPackage states
 /// (`ciris_persist::ask::produce::mls::KEM_XWING_PUBKEY_LEN`).
@@ -352,6 +366,9 @@ pub struct CommitRow {
     pub further_prev: Vec<RowId>,
     /// The KeyPackage rows it spends (`refs.also.cites`).
     pub spends: Vec<RowId>,
+    /// The suite its `mls` states (CC 5.1, P5:101); `None` where it states
+    /// no `mls`.
+    pub suite: Option<u64>,
 }
 
 /// A Welcome row as the store holds it.
@@ -417,4 +434,112 @@ pub fn unspent_with_last_resort(
     } else {
         unspent
     }
+}
+
+// ---- the leaf door's read (W1) ---------------------------------------------
+
+/// Where the door reads a presented vouch's end ([`super::StorePort::mls_door_read`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlsDoorAt {
+    /// This node's own act at its clock (POSIX ms): the withdrawals it holds.
+    Now(u64),
+    /// A Commit row: a withdrawal counts only in its causal past, and the term
+    /// is read at its own `asserted_at`.
+    Commit(RowId),
+}
+
+/// A presented vouch as the store read it.
+#[derive(Clone, Debug)]
+pub struct MlsDoorRow {
+    /// The vouching row, verified with its one disclosure.
+    pub row: VerifiedRow,
+    /// The composite key it verified under (its thumbprint is the row's `kid`).
+    pub signer: CompositePublicKey,
+    /// That key's record names a room: a room key, which vouches for one room.
+    pub room_key: bool,
+    /// An admitted withdrawal of it, placed at the room's scope, is read at
+    /// the anchor (CC 5.1, M11″).
+    pub withdrawn: bool,
+    /// The instant the term is read at: the Commit's `asserted_at`, or the
+    /// clock given.
+    pub at_ms: u64,
+}
+
+/// The store's answer to the door.
+#[derive(Clone, Debug)]
+pub enum MlsDoorRead {
+    /// Read.
+    Read(Box<MlsDoorRow>),
+    /// A refusal the statement earns before the door's own checks.
+    Refused(LeafVouchRefusal),
+    /// A key of the signer's chain, the vouch row, the anchor, or a row in the
+    /// anchor's causal past is not held: asked again, never read as "no end".
+    Waits,
+}
+
+/// Read a vouching statement (its disclosures in `sd_claims`) under `keys`:
+/// Verify's `verify_row_statement`, and the composite key the row verified
+/// under. The production door and the vector replay read a presentation
+/// through this one function.
+///
+/// # Errors
+/// [`MlsDoorRead::Waits`] where a key of the signer's chain is not held or
+/// its record does not cover the statement's instant;
+/// [`MlsDoorRead::Refused`] with `leaf_vouch_presentation_invalid` where the
+/// statement does not verify (it is no presentation of a row).
+pub fn read_vouch(
+    statement: &[u8],
+    keys: &dyn KeyDirectory,
+) -> Result<(VerifiedRow, CompositePublicKey), MlsDoorRead> {
+    let row = match verify_row_statement(statement, keys) {
+        Verdict::Valid(r) => *r,
+        Verdict::Waiting { .. } => return Err(MlsDoorRead::Waits),
+        Verdict::Invalid(_) => {
+            return Err(MlsDoorRead::Refused(LeafVouchRefusal::PresentationInvalid))
+        }
+    };
+    match keys.lookup(&row.kid, row.asserted_at) {
+        KeyLookup::Held(k) => Ok((row, *k)),
+        KeyLookup::Waiting(_) | KeyLookup::NotHeld | KeyLookup::Uncovered { .. } => {
+            Err(MlsDoorRead::Waits)
+        }
+        // A Valid statement under a key the directory reads Invalid or
+        // revoked: not a presentation the door can take.
+        _ => Err(MlsDoorRead::Refused(LeafVouchRefusal::PresentationInvalid)),
+    }
+}
+
+/// A presentation split as persist's vouch reads take it (CC pre17): the
+/// statement with no unprotected member, and its one disclosure. `None` where
+/// it is no COSE_Sign1 carrying exactly one disclosure.
+#[must_use]
+pub fn split_presentation(presentation: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    use ciris_verify_core::cde::{self, Value};
+    const TAG_COSE_SIGN1: u64 = 18;
+    const H_SD_CLAIMS: i64 = 17;
+    let Value::Tag(TAG_COSE_SIGN1, inner) = cde::decode(presentation).ok()? else {
+        return None;
+    };
+    let [prot, unprot, payload, sig] = inner.as_array()? else {
+        return None;
+    };
+    let claims = unprot
+        .as_map()?
+        .iter()
+        .find(|(k, _)| k.as_i64() == Some(H_SD_CLAIMS))
+        .and_then(|(_, v)| v.as_array())?;
+    let [one] = claims else {
+        return None;
+    };
+    let opening = one.as_bytes()?.to_vec();
+    let bare = cde::encode(&Value::Tag(
+        TAG_COSE_SIGN1,
+        Box::new(Value::Array(vec![
+            prot.clone(),
+            Value::Map(Vec::new()),
+            payload.clone(),
+            sig.clone(),
+        ])),
+    ));
+    Some((bare, opening))
 }

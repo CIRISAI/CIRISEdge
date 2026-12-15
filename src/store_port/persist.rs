@@ -2805,6 +2805,21 @@ impl StorePort for PersistStore {
         Self::mls_draft_leaf_vouch_impl(pen, req)
     }
 
+    async fn mls_door_read(
+        &self,
+        presentation: &[u8],
+        at: crate::store_port::mls::MlsDoorAt,
+    ) -> Result<crate::store_port::mls::MlsDoorRead, PortError> {
+        self.mls_door_read_impl(presentation, at).await
+    }
+
+    async fn mls_key_package_message(
+        &self,
+        row: &RowId,
+    ) -> Result<crate::store_port::mls::MlsRead<Option<Vec<u8>>>, PortError> {
+        self.mls_key_package_message_impl(row).await
+    }
+
     async fn mls_commit_head(
         &self,
         room: &str,
@@ -2823,6 +2838,14 @@ impl StorePort for PersistStore {
     ) -> Result<crate::store_port::mls::MlsRead<bool>, PortError> {
         self.mls_welcome_starts_impl(room, group, welcome, trees)
             .await
+    }
+
+    async fn mls_welcome_counts(
+        &self,
+        welcome: &crate::store_port::mls::WelcomeRow,
+        trees: crate::store_port::mls::MlsTrees<'_>,
+    ) -> Result<crate::store_port::mls::MlsRead<bool>, PortError> {
+        self.mls_welcome_counts_impl(welcome, trees).await
     }
 
     async fn mls_branch_standing(

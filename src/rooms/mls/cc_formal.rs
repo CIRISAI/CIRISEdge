@@ -74,7 +74,7 @@ const MLS_COMMIT: &[(&str, By)] = &[
             "persist's standing (the Kernel's commit head) reads no digest; edge ranks nothing",
         ),
     ),
-    ("MlsCommit_join_reads_prev_only", By::Owed("W4")),
+    ("MlsCommit_join_reads_prev_only", By::Model("the Kernel's commit head and welcome_starts, read through persist; edge re-implements neither (CIRISAI/CIRISConstitution#280 Q9)")),
     ("MlsCommit_key_from_held", By::Owed("W7")),
     (
         "MlsCommit_W_TwoBranches",
@@ -99,13 +99,13 @@ const MLS_COMMIT: &[(&str, By)] = &[
 
 /// `formal/leaf_vouch/leaf_vouch_expected.tsv`, the witnesses, by name.
 const LEAF_VOUCH_WITNESSES: &[(&str, By)] = &[
-    ("door: accepted_under_a_person_key", By::Owed("W1")),
-    ("door: accepted_under_a_agent_key", By::Owed("W1")),
-    ("door: accepted_under_a_room_key", By::Owed("W1")),
+    ("door: accepted_under_a_person_key", By::Edge("store_port/persist/live_mls.rs", "store_door_reads_a_persons_vouch_through_persist_and_verify")),
+    ("door: accepted_under_a_agent_key", By::Owed("W2")),
+    ("door: accepted_under_a_room_key", By::Edge("rooms/mls/leaf.rs", "verifys_leaf_door_cases_pass_edges_door")),
     ("door: accepted_at_a_call_group", By::Edge("rooms/mls/leaf.rs", "a_vouch_for_the_room_covers_its_call_groups")),
-    ("door: accepted_with_1_digests", By::Owed("W1")),
-    ("door: accepted_with_8_digests", By::Owed("W1")),
-    ("door: accepted_with_32_digests", By::Owed("W1")),
+    ("door: accepted_with_1_digests", By::Edge("rooms/mls/leaf.rs", "verifys_leaf_door_cases_pass_edges_door")),
+    ("door: accepted_with_8_digests", By::Edge("rooms/mls/leaf.rs", "verifys_leaf_door_cases_pass_edges_door")),
+    ("door: accepted_with_32_digests", By::Model("no 32-entry presentation is in Verify's vectors; the door reads entries alike for any padded length, and edge places one-entry vouches (CC #280 Q6)")),
     ("door: accepted_with_a_shorter_term", By::Owed("W5")),
     ("life: the_device_joins_the_chat_group", By::Edge("mesh/wire/mls_tests.rs", "wire_a_founder_adds_a_joiner_who_opens_its_welcome_and_both_hold_one_epoch")),
     ("life: the_same_leaf_and_vouch_join_a_call_group", By::Owed("W6")),
@@ -130,7 +130,7 @@ const LEAF_VOUCH_WITNESSES: &[(&str, By)] = &[
     ("life: a_withdrawn_leaf_signs_no_update", By::Owed("W5")),
     ("life: a_withdrawn_leaf_is_replaced_by_its_own_update", By::Owed("W5")),
     ("life: a_vouch_over_the_cap_is_refused", By::Edge("store_port/persist/live_mls.rs", "persist_adapter_a_vouch_over_32_rooms_or_30_days_is_not_drafted")),
-    ("life: a_vouch_without_an_end_is_refused", By::Owed("W1")),
+    ("life: a_vouch_without_an_end_is_refused", By::Model("edge cannot draft one: `LeafVouchDraft.valid_until_ms` is required, and Verify's door reads a row with no end as absent")),
     ("life: a_copied_key_whose_vouch_ended_signs_an_update_that_installs_the_thiefs_own_leaf", By::Model(ATTACK)),
 ];
 

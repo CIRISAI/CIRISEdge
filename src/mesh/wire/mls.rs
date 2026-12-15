@@ -196,11 +196,15 @@ pub const MLS_WELCOME_WAITS_PREV: &str = "mls_welcome_waits_prev";
 /// (CC R5, M13 item 1): refused for good, before any key material is used.
 /// Counted once per row, with [`MLS_WELCOME_REFUSED`].
 pub const MLS_WELCOME_NOT_BY_COMMITTER: &str = "mls_welcome_not_by_committer";
-/// A Welcome whose cited Commit does not cite the KeyPackage the joiner
-/// opened it under (CC M13 item 3; edge's token): refused for good. Counted
-/// once per row, with [`MLS_WELCOME_REFUSED`]. Edge's own reading until the
-/// Kernel's `welcome_counts` arrives with the pin, then deleted.
-pub const MLS_WELCOME_NOT_FOR_PACKAGE: &str = "mls_welcome_not_for_package";
+/// A Welcome that does not count (CC 5.1; the Kernel's `welcome_counts`
+/// through the store): its Commit cites no KeyPackage of the joiner, the
+/// joiner is not seated at the Commit's roster head, or its tree carries a
+/// removed, ended or unvouched leaf. Refused for good. Counted once per row,
+/// with [`MLS_WELCOME_REFUSED`].
+pub const MLS_WELCOME_DOES_NOT_COUNT: &str = "mls_welcome_does_not_count";
+/// A Welcome whose counting reading waits on a row this node does not hold:
+/// read again as rows arrive. Counted once per row.
+pub const MLS_WELCOME_WAITS_COUNT: &str = "mls_welcome_waits_count";
 /// A Welcome that opened but that the MLS library does not take (not
 /// applied, counted; never a refusal).
 pub const MLS_WELCOME_NOT_APPLIED: &str = "mls_welcome_not_applied";
@@ -264,6 +268,12 @@ pub const MLS_FOREIGN_LINE: &str = "mls_foreign_line";
 /// committer that extends its line.
 pub const MLS_SENDS_RELEASED: &str = "mls_sends_released";
 
+/// The most passes of one round: the first, and one more each time the
+/// leaf door read something it had answered with a wait.
+const MLS_DOOR_PASSES: usize = 4;
+/// A round's pass ran again because the leaf door read what it had not.
+pub const MLS_DOOR_PASS_AGAIN: &str = "mls_door_pass_again";
+
 /// The sealed-store namespaces the runtime keeps (beside the groups' own).
 const NS_LEAF: &str = "mls/__wire__/leaf";
 const NS_KP: &str = "mls/__wire__/kp";
@@ -298,9 +308,9 @@ const NS_FORK_TOLD: &str = "mls/__wire__/fork_told";
 /// The runtime's settings.
 #[derive(Clone)]
 pub struct MlsWireConfig {
-    /// The host's reading of presented vouches: the room's door (J7). The
-    /// host builds it over Verify's `verify_row_statement` and the key rows it
-    /// holds; a `Waiting` verdict is never a pass.
+    /// The room's leaf door (CC 5.1). Edge's own is
+    /// [`StoreDoor`](crate::rooms::mls::store_door::StoreDoor) over the
+    /// store; a `Waiting` verdict is never a pass.
     pub door: Arc<dyn LeafDoorPort>,
     /// The coalescing window, ms (patience clock).
     pub coalesce_ms: u64,
@@ -326,6 +336,22 @@ impl MlsWireConfig {
             vouch_term_ms: VOUCH_MAX_TERM_MS,
             retained_epochs: DEFAULT_RETAINED_EPOCHS,
         }
+    }
+}
+
+impl MlsWireConfig {
+    /// The defaults over edge's own door over `store`
+    /// ([`StoreDoor`](crate::rooms::mls::store_door::StoreDoor)): `clock` is
+    /// the host's world clock (POSIX ms), `counter` counts the door's tokens.
+    #[must_use]
+    pub fn with_store_door(
+        store: Arc<dyn StorePort>,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+        counter: Arc<dyn Fn(&'static str) + Send + Sync>,
+    ) -> Self {
+        Self::new(Arc::new(crate::rooms::mls::store_door::StoreDoor::new(
+            store, clock, counter,
+        )))
     }
 }
 
@@ -1091,26 +1117,36 @@ impl MlsWire {
             .filter(|(_, r)| reads || r.due(now_patience, now_world))
             .map(|(k, _)| k.clone())
             .collect();
-        if reads {
-            for r in rt.rooms.values_mut() {
-                for j in r.joins.values_mut() {
-                    j.waited = false;
+        // A door that reads the store answers what it has not read yet with a
+        // wait and reads it after the pass (`LeafDoorPort::prime`); the pass
+        // runs again when that read anything, at most MLS_DOOR_PASSES times,
+        // so a leaf the door had not read costs a pass, not a tick.
+        for pass in 0..MLS_DOOR_PASSES {
+            if reads {
+                for r in rt.rooms.values_mut() {
+                    for j in r.joins.values_mut() {
+                        j.waited = false;
+                    }
+                }
+                self.ingest_welcomes(&mut rt, &rooms, now_world).await;
+            }
+            for room in &rooms {
+                if let Err(e) = self
+                    .room_tick(&mut rt, room, now_patience, now_world, reads)
+                    .await
+                {
+                    self.bump(MLS_ROOM_ROUND_FAILED);
+                    tracing::debug!(
+                        token = MLS_ROOM_ROUND_FAILED,
+                        error = %e,
+                        "mls room tick did not finish; retried next tick"
+                    );
                 }
             }
-            self.ingest_welcomes(&mut rt, &rooms, now_world).await;
-        }
-        for room in &rooms {
-            if let Err(e) = self
-                .room_tick(&mut rt, room, now_patience, now_world, reads)
-                .await
-            {
-                self.bump(MLS_ROOM_ROUND_FAILED);
-                tracing::debug!(
-                    token = MLS_ROOM_ROUND_FAILED,
-                    error = %e,
-                    "mls room tick did not finish; retried next tick"
-                );
+            if pass + 1 == MLS_DOOR_PASSES || !self.cfg.door.prime().await {
+                break;
             }
+            self.bump(MLS_DOOR_PASS_AGAIN);
         }
         let out = std::mem::take(&mut rt.events);
         drop(rt);
@@ -1514,10 +1550,6 @@ impl MlsWire {
         let Ok(group_id) = g.group_ref().group_id() else {
             return Pick::NoneUsable;
         };
-        let call = match g.group_ref() {
-            GroupRef::Call { call, .. } => Some(*call),
-            GroupRef::Chat { .. } => None,
-        };
         // Ordinary packages first, in the store's order; the last resort after.
         let mut ordinary = Vec::new();
         let mut resort = Vec::new();
@@ -1552,8 +1584,10 @@ impl MlsWire {
             .is_some_and(|s| matches!(s.voice, MlsVoice::Private(_)));
         let door = DoorGroup {
             room: &room,
-            call: call.as_ref(),
+            call: g.group_ref().call(),
             group_id: &group_id,
+            suite: g.group_ref().suite(),
+            classical_stop_ms: crate::rooms::mls::leaf::CLASSICAL_STOP_MS,
         };
         for (n, (is_resort, (k, parsed))) in ordinary
             .into_iter()
@@ -1768,9 +1802,9 @@ impl MlsWire {
                 {
                     continue;
                 }
-                if !crate::rooms::mls::rows::commit_group_matches(&c.message, &group_id) {
+                if let Some(token) = row_disagrees(c, &gref, &group_id) {
                     seen.bad.insert(c.row);
-                    self.bump(crate::store_port::mls::MLS_COMMIT_GROUP_MISMATCH);
+                    self.bump(token);
                     continue;
                 }
                 grouped.insert(c.row);
@@ -1785,10 +1819,16 @@ impl MlsWire {
                     }
                     continue;
                 }
+                let Some(facts) = self
+                    .row_facts(rt.seen.entry(slot.clone()).or_default(), c)
+                    .await
+                else {
+                    continue;
+                };
                 fed.insert(c.row);
                 progress = true;
                 match g
-                    .apply_remote_commit(&c.message, c.row.0, c.prev.map(|p| p.0))
+                    .apply_remote_commit_row(&c.message, c.row.0, c.prev.map(|p| p.0), facts)
                     .await
                 {
                     Ok(crate::rooms::mls::CommitApplyOutcome::Applied(_)) => {
@@ -1803,15 +1843,7 @@ impl MlsWire {
                 break;
             }
         }
-        let applied: HashSet<GRowId> = g.stated_trees().await.into_keys().collect();
-        let forks: HashSet<GRowId> = g.fork_heads().await.into_iter().collect();
-        read_lines(
-            rt.seen.entry(slot.clone()).or_default(),
-            &rows,
-            &grouped,
-            &applied,
-            &forks,
-        );
+        Self::record_lines(rt.seen.entry(slot.clone()).or_default(), g, &rows, &grouped).await;
         if let Some(next) = page.next {
             rt.seen.entry(slot).or_default().cursor = Some(next);
         }
@@ -1825,6 +1857,58 @@ impl MlsWire {
             self.bump(MLS_SENDS_RELEASED);
         }
         Ok(rows)
+    }
+
+    /// Record the lines the listed rows lie on, against what `g` applied and
+    /// holds as forks ([`read_lines`]).
+    async fn record_lines(
+        seen: &mut GroupSeen,
+        g: &RoomGroup,
+        rows: &[CommitRow],
+        grouped: &HashSet<RowId>,
+    ) {
+        let applied: HashSet<GRowId> = g.stated_trees().await.into_keys().collect();
+        let forks: HashSet<GRowId> = g.fork_heads().await.into_iter().collect();
+        read_lines(seen, rows, grouped, &applied, &forks);
+    }
+
+    /// What `c`'s row states that its message must agree with (CC 5.1 P5:93,
+    /// P5:97): its signer, and the KeyPackages it cites. `None` while a cited
+    /// row is not held: the Commit waits, counted once.
+    async fn row_facts(
+        &self,
+        seen: &mut GroupSeen,
+        c: &CommitRow,
+    ) -> Option<crate::rooms::mls::CommitRowFacts> {
+        let Some(cited) = self.cited_packages(c).await else {
+            if seen.waits.insert(c.row) {
+                self.bump(crate::store_port::mls::MLS_COMMIT_WAITS_CITED);
+            }
+            return None;
+        };
+        Some(crate::rooms::mls::CommitRowFacts {
+            signer: Some(c.committer.clone()),
+            cited_packages: Some(cited),
+        })
+    }
+
+    /// The `message` of each KeyPackage row `c` cites, or `None` while one is
+    /// not held (or the store does not answer): the Commit waits.
+    async fn cited_packages(&self, c: &CommitRow) -> Option<Vec<Vec<u8>>> {
+        let mut out = Vec::with_capacity(c.spends.len());
+        for r in &c.spends {
+            match self.store.mls_key_package_message(r).await {
+                Ok(MlsRead::Answer(Some(m))) => out.push(m),
+                // A cited row that is no KeyPackage carries no Add.
+                Ok(MlsRead::Answer(None)) => {}
+                Ok(MlsRead::Waits(_)) => return None,
+                Err(_) => {
+                    self.bump(MLS_WIRE_STORE_UNAVAILABLE);
+                    return None;
+                }
+            }
+        }
+        Some(out)
     }
 
     /// Hold this device's sends on `g` and tell the host once per group and
@@ -2436,7 +2520,7 @@ impl MlsWire {
                 // The door counts its own refusals; these two are the joiner's.
                 if matches!(
                     token,
-                    MLS_WELCOME_NOT_BY_COMMITTER | MLS_WELCOME_NOT_FOR_PACKAGE
+                    MLS_WELCOME_NOT_BY_COMMITTER | MLS_WELCOME_DOES_NOT_COUNT
                 ) {
                     self.bump(token);
                 }
@@ -2496,6 +2580,33 @@ impl MlsWire {
         Cited::Row(Box::new(c), missing, named)
     }
 
+    /// CC 5.1 / M13 items 2, 3, 5 and 6: whether the Welcome counts is the
+    /// Kernel's `welcome_counts`, read through the store over the candidate's
+    /// tree (`state`); edge keeps no reading of its own
+    /// (CIRISAI/CIRISConstitution#280 Q9). `None` where it counts.
+    async fn welcome_not_counted(
+        &self,
+        w: &crate::store_port::mls::WelcomeRow,
+        state: &MlsState,
+    ) -> Option<WelcomeRead> {
+        match self
+            .store
+            .mls_welcome_counts(w, MlsTrees::Stated(state))
+            .await
+        {
+            Ok(MlsRead::Answer(true)) => None,
+            Ok(MlsRead::Answer(false)) => Some(self.welcome_outcome(Outcome::Refused {
+                token: MLS_WELCOME_DOES_NOT_COUNT,
+                again: false,
+            })),
+            Ok(MlsRead::Waits(_)) => Some(WelcomeRead::Later(Some(MLS_WELCOME_WAITS_COUNT))),
+            Err(_) => {
+                self.bump(MLS_WIRE_STORE_UNAVAILABLE);
+                Some(WelcomeRead::Later(None))
+            }
+        }
+    }
+
     /// Whether this node already joined a group from the Welcome `row` (kept
     /// in the sealed store, so a restart does not read it as new).
     async fn welcome_done(&self, row: &RowId) -> bool {
@@ -2534,7 +2645,7 @@ impl MlsWire {
                 Cited::NotListed => return WelcomeRead::Later(Some(MLS_WELCOME_WAITS_COMMIT)),
                 Cited::Unavailable => return WelcomeRead::Later(None),
             };
-            if let Err(o) = joiner_concludes(w, &cited, None) {
+            if let Err(o) = joiner_concludes(w, &cited) {
                 return self.welcome_outcome(o);
             }
             let committer = cited.committer.clone();
@@ -2575,13 +2686,6 @@ impl MlsWire {
                         o => return self.welcome_outcome(o),
                     },
                 };
-                // A material key that names no row names no package the
-                // cited Commit can cite.
-                let package =
-                    <[u8; 32]>::try_from(&k[room.len() + 1..]).map_or(RowId([0; 32]), RowId);
-                if let Err(o) = joiner_concludes(w, &cited, Some(&package)) {
-                    return self.welcome_outcome(o);
-                }
                 // CC pre16 5.1: the Welcome gives this device a start (the one
                 // reading, [`StorePort::mls_welcome_starts`]), read once every
                 // check has passed and before anything held changes (staging
@@ -2591,6 +2695,9 @@ impl MlsWire {
                 // stated does not stand, Kernel 0.6.22 `Stands::core`).
                 let mut state = self.room_state(rt, room).await;
                 state.trees.insert(w.commit, candidate.joined_tree());
+                if let Some(read) = self.welcome_not_counted(w, &state).await {
+                    return read;
+                }
                 let sel = gref
                     .persist_selector()
                     .map_or(MlsGroupSel::Chat, MlsGroupSel::from);
@@ -3371,18 +3478,16 @@ fn read_lines(
 /// What a joiner concludes about the Commit its Welcome cites (CC M13), read
 /// against the one tree the Welcome gives it and the rows it holds. It joins
 /// only where every item holds; it does not conclude that the Commits before
-/// the cited one stood. `package` is the joiner's KeyPackage row the Welcome
-/// opened under: `None` before any material is tried (the items that need it
-/// are read on the second call).
+/// the cited one stood. Read before any key material is used.
 ///
-/// Each item is one arm, so none is forgotten. Items (2), (5) and (6) wait on
-/// the pins and conclude nothing yet; (4) and (7) are the leaf door's, run on
+/// Each item is one arm, so none is forgotten. Items (2), (3), (5) and (6)
+/// are the Kernel's `welcome_counts`, read through the store in
+/// `open_welcome` over the candidate's tree; (4) and (7) are the leaf door's, run on
 /// the candidate in [`JoinCandidate::stage`](crate::rooms::mls::JoinCandidate).
 #[allow(clippy::match_same_arms)] // one arm per CC M13 item, so none is forgotten
 fn joiner_concludes(
     w: &crate::store_port::mls::WelcomeRow,
     cited: &CommitRow,
-    package: Option<&RowId>,
 ) -> Result<(), Outcome> {
     for item in JoinerItem::ALL {
         match item {
@@ -3396,37 +3501,22 @@ fn joiner_concludes(
                     });
                 }
             }
-            // (2) Its `mls` equals the roster head's, and the joiner is seated
-            // at that head. Waits on the pin: the Kernel's `welcome_counts`
-            // (persist on Kernel 0.6.21, with the `mls` row member).
-            JoinerItem::SeatedAtHead => {}
-            // (3) It cites the joiner's KeyPackage. Edge's reading until the
-            // pin, where `welcome_counts` reads it: DELETE THIS ARM AT THE PIN
-            // so there is one reading.
-            JoinerItem::CitesPackage => {
-                if let Some(package) = package {
-                    if !cited.spends.contains(package) {
-                        return Err(Outcome::Refused {
-                            token: MLS_WELCOME_NOT_FOR_PACKAGE,
-                            again: false,
-                        });
-                    }
-                }
-            }
+            // (2) Its `mls` equals the roster head's and the joiner is seated
+            // at that head; (3) it cites the joiner's KeyPackage: the
+            // Kernel's `welcome_counts`, read in `open_welcome` once the
+            // candidate's tree is known.
+            JoinerItem::SeatedAtHead | JoinerItem::CitesPackage => {}
             // (4) The GroupInfo's signer leaf is that committer's vouched leaf:
             // the leaf door on the candidate, member = the committer.
             // (7) Every leaf of the joined tree has a vouch in force for the
             // room: the leaf door on every leaf of the candidate.
             JoinerItem::SignerLeafVouched | JoinerItem::EveryLeafVouched => {}
             // (5) The group id and suite are the ones the Commit's `mls`
-            // derives. The candidate's group id is checked against the room's
-            // today; the `mls` derivation waits on the `mls` row member
-            // (persist on Kernel 0.6.21).
-            JoinerItem::GroupAndSuite => {}
-            // (6) No leaf of a member whose removal is concluded in the past of
-            // the roster head, and none whose vouch's end is in the Commit's
-            // past. Waits on Kernel 0.6.21 (`mls_leaf_vouches` read at `at`).
-            JoinerItem::NoRemovedOrEndedLeaf => {}
+            // derives: the candidate's id against the room's (the door) and
+            // the store's `welcome_counts`. (6) No removed leaf, and none
+            // whose vouch's end is in the Commit's past: `welcome_counts`,
+            // and the door over every leaf read at the cited Commit (item 7).
+            JoinerItem::GroupAndSuite | JoinerItem::NoRemovedOrEndedLeaf => {}
         }
     }
     Ok(())
@@ -3532,6 +3622,20 @@ impl Outcome {
     }
 }
 
+/// Why a Commit row's message is not of the group its row states (CC 5.1
+/// P5:93), counted under the token returned: the group id in the message is
+/// not the one the row's `mls.gen`, `call` and room derive (the store lists a
+/// row under that group), or the row's suite is not the group's.
+fn row_disagrees(c: &CommitRow, gref: &GroupRef, group_id: &[u8; 32]) -> Option<&'static str> {
+    if !crate::rooms::mls::rows::commit_group_matches(&c.message, group_id) {
+        return Some(crate::store_port::mls::MLS_COMMIT_GROUP_MISMATCH);
+    }
+    if c.suite.is_some_and(|s| s != gref.suite()) {
+        return Some(crate::store_port::mls::MLS_COMMIT_SUITE_MISMATCH);
+    }
+    None
+}
+
 /// The [`Outcome`] of a group error, for a Commit (`welcome` false) or a
 /// Welcome.
 fn outcome_of(e: &RoomGroupError, welcome: bool) -> Outcome {
@@ -3554,6 +3658,9 @@ fn outcome_of(e: &RoomGroupError, welcome: bool) -> Outcome {
         RoomGroupError::LeafWaiting => Outcome::Waits(MLS_COMMIT_WAITS_LEAF),
         RoomGroupError::WelcomeRejected(_) => Outcome::Nothing(MLS_WELCOME_UNOPENED),
         RoomGroupError::CarriesEndedLeaf => Outcome::NotApplied(MLS_COMMIT_CARRIES_ENDED_LEAF),
+        RoomGroupError::AddNotCited => {
+            Outcome::NotApplied(crate::rooms::mls::group::MLS_COMMIT_ADD_NOT_CITED)
+        }
         RoomGroupError::Store(_) | RoomGroupError::ForkTableFull => {
             Outcome::Nothing(MLS_COMMIT_APPLY_DEFERRED)
         }

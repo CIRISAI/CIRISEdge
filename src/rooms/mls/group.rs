@@ -72,7 +72,7 @@
 //! upgrade backfill of a join map for groups persisted before it existed, and the
 //! `#[serde(default)]` reads of older ledgers; the engine opener. See the REPORT.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, PoisonError};
 
 use chrono::{DateTime, Utc};
@@ -343,6 +343,11 @@ pub enum RoomGroupError {
     /// a refusal; nothing was merged.
     #[error("the Commit's tree carries a leaf whose vouch ended in its past")]
     CarriesEndedLeaf,
+    /// An Add in the Commit is no KeyPackage its row cites, byte for byte
+    /// (CC 5.1 P5:97, [`MLS_COMMIT_ADD_NOT_CITED`]): the Commit does not
+    /// stand. Not a row refusal; nothing was merged.
+    #[error("mls_commit_add_not_cited")]
+    AddNotCited,
     /// A leaf's credential is not a `basic` credential carrying a presented
     /// vouch: it has none to present.
     #[error("the leaf's credential carries no presented vouch")]
@@ -1340,6 +1345,7 @@ struct DoorGroupOwned {
     room: String,
     call: Option<crate::call::types::CallId>,
     group_id: Vec<u8>,
+    suite: u64,
 }
 
 /// [`check_leaf`] over a credential: its presentation, and the leaf's key,
@@ -1358,6 +1364,8 @@ fn check_door_leaf(
             room: &group.room,
             call: group.call.as_ref(),
             group_id: &group.group_id,
+            suite: group.suite,
+            classical_stop_ms: super::leaf::CLASSICAL_STOP_MS,
         },
         presentation_of(credential).as_ref(),
         leaf_key,
@@ -1452,9 +1460,59 @@ struct RoomGroupInner {
     /// the joiner. Persisted beside every snapshot; the reference point a
     /// re-published KeyPackage is compared against (a restart signal).
     member_joins: HashMap<String, DateTime<Utc>>,
+    /// What each Commit row this node was handed states that its message must
+    /// agree with ([`CommitRowFacts`]), by row: read wherever that row's
+    /// message is processed (applied, held then applied, read as a sibling).
+    /// Not persisted: a sibling is checked when it is recorded, and a held
+    /// Commit lives no longer than the process. Bounded by
+    /// [`MAX_ROW_FACTS`], oldest first.
+    row_facts: VecDeque<(RowId, CommitRowFacts)>,
 }
 
+/// The most [`CommitRowFacts`] a group keeps.
+const MAX_ROW_FACTS: usize = 1024;
+
+/// What a Commit's row states that its MLS message must agree with (CC 5.1,
+/// "the door", P5:93 and P5:97).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommitRowFacts {
+    /// The member the row's signer speaks for (its `iss`): the committer's
+    /// leaf must be vouched by that member, read at the row
+    /// (`leaf_vouch_not_by_member` otherwise). `None`: read from the vouch
+    /// (a group-local test). Party-level (one person, several devices) waits
+    /// on the voice reading of W2.
+    pub signer: Option<String>,
+    /// The KeyPackage messages the row cites (`spends`), as their rows carry
+    /// them: each Add in the message must be one of them byte for byte, or
+    /// the Commit does not stand (`mls_commit_add_not_cited`). `None`: not
+    /// checked (a group-local test).
+    pub cited_packages: Option<Vec<Vec<u8>>>,
+}
+
+/// A Commit whose Add is no KeyPackage its row cites (CC 5.1 P5:97): it does
+/// not stand; nothing was merged.
+pub const MLS_COMMIT_ADD_NOT_CITED: &str = "mls_commit_add_not_cited";
+
 impl RoomGroupInner {
+    /// The facts recorded for `row`, if any.
+    fn facts_of(&self, row: RowId) -> CommitRowFacts {
+        self.row_facts
+            .iter()
+            .rev()
+            .find(|(r, _)| *r == row)
+            .map(|(_, f)| f.clone())
+            .unwrap_or_default()
+    }
+
+    /// Record what `row` states, replacing an earlier record of it.
+    fn note_facts(&mut self, row: RowId, facts: CommitRowFacts) {
+        self.row_facts.retain(|(r, _)| *r != row);
+        self.row_facts.push_back((row, facts));
+        while self.row_facts.len() > MAX_ROW_FACTS {
+            self.row_facts.pop_front();
+        }
+    }
+
     /// Current epoch as a plain `u64`.
     fn epoch(&self) -> u64 {
         self.group.epoch().as_u64()
@@ -1694,6 +1752,10 @@ impl RoomGroupInner {
         let door = Arc::clone(&self.door);
         let names = Arc::clone(&self.names);
         let at_door = self.door_group();
+        let facts = match at {
+            DoorAt::Commit(row) => self.facts_of(row),
+            DoorAt::Now => CommitRowFacts::default(),
+        };
         let out =
             crypto_panic::guard_group_op(&mut self.provider, &mut self.group, |group, provider| {
                 let processed = group
@@ -1722,6 +1784,7 @@ impl RoomGroupInner {
                             sender_key.as_deref(),
                             &staged,
                             at,
+                            &facts,
                         )?;
                         group.merge_staged_commit(provider, *staged).map_err(|e| {
                             RoomGroupError::ApplyFailed(format!("merge_staged: {e:?}"))
@@ -1737,7 +1800,8 @@ impl RoomGroupInner {
             Err(RoomGroupError::LeafRefused(_)
                 | RoomGroupError::GroupNotOfRoom
                 | RoomGroupError::LeafWaiting
-                | RoomGroupError::CarriesEndedLeaf)
+                | RoomGroupError::CarriesEndedLeaf
+                | RoomGroupError::AddNotCited)
         ) {
             restore_storage(self.provider.storage(), before);
             let id = self.gref.mls_id()?;
@@ -2073,6 +2137,7 @@ impl RoomGroupInner {
                 GroupRef::Chat { .. } => None,
             },
             group_id: self.group.group_id().as_slice().to_vec(),
+            suite: self.gref.suite(),
         }
     }
 
@@ -2193,6 +2258,8 @@ impl RoomGroup {
                     GroupRef::Chat { .. } => None,
                 },
                 group_id: group_id.as_slice(),
+                suite: gref.suite(),
+                classical_stop_ms: super::leaf::CLASSICAL_STOP_MS,
             },
             Some(presentation),
             &signer.to_public_vec(),
@@ -2239,6 +2306,7 @@ impl RoomGroup {
             store,
             retained_epochs: retained_epochs.max(1),
             held_commits: Vec::new(),
+            row_facts: VecDeque::new(),
             standing: None,
             #[cfg(test)]
             auto_place: true,
@@ -2453,6 +2521,7 @@ impl JoinCandidate {
                 GroupRef::Chat { .. } => None,
             },
             group_id: expected.as_slice().to_vec(),
+            suite: gref.suite(),
         };
         {
             let signer_leaf = staged
@@ -2508,6 +2577,7 @@ impl JoinCandidate {
             store,
             retained_epochs: retained_epochs.max(1),
             held_commits: Vec::new(),
+            row_facts: VecDeque::new(),
             standing: None,
             #[cfg(test)]
             auto_place: true,
@@ -2750,6 +2820,7 @@ async fn load_inner(
         store,
         retained_epochs: retained_epochs.max(1),
         held_commits: Vec::new(),
+        row_facts: VecDeque::new(),
         standing: None,
         #[cfg(test)]
         auto_place: true,
@@ -3155,9 +3226,27 @@ impl RoomGroup {
         row: RowId,
         prev: Option<RowId>,
     ) -> Result<CommitApplyOutcome, RoomGroupError> {
+        self.apply_remote_commit_row(commit, row, prev, CommitRowFacts::default())
+            .await
+    }
+
+    /// [`Self::apply_remote_commit`] with what the Commit's row states that
+    /// its message must agree with ([`CommitRowFacts`]): the runtime's path.
+    ///
+    /// # Errors
+    /// As [`Self::apply_remote_commit`]; [`RoomGroupError::AddNotCited`] and
+    /// `leaf_vouch_not_by_member` where the message disagrees with its row.
+    pub async fn apply_remote_commit_row(
+        &self,
+        commit: &[u8],
+        row: RowId,
+        prev: Option<RowId>,
+        facts: CommitRowFacts,
+    ) -> Result<CommitApplyOutcome, RoomGroupError> {
         let mut guard = self.inner.lock().await;
         let inner = &mut *guard;
         inner.check_commit_frame(commit)?;
+        inner.note_facts(row, facts);
 
         if let Some(done) = inner.ledger.applied.iter().find(|a| a.row == Some(row)) {
             return Ok(CommitApplyOutcome::AlreadyApplied(done.epoch));
@@ -3811,8 +3900,33 @@ fn door_check_staged(
     sender_key: Option<&[u8]>,
     staged: &StagedCommit,
     at: DoorAt,
+    facts: &CommitRowFacts,
 ) -> Result<(), RoomGroupError> {
-    let committer = names.of(sender_credential);
+    // CC 5.1 P5:93: the MLS sender is a leaf vouched by the member the row's
+    // signer speaks for, read at that row; the door's `not_by_member` tells
+    // another member's leaf apart.
+    let committer = facts
+        .signer
+        .clone()
+        .unwrap_or_else(|| names.of(sender_credential));
+    // CC 5.1 P5:97: each Add is a KeyPackage the row cites, byte for byte.
+    if let Some(cited) = &facts.cited_packages {
+        let cited: Vec<Vec<u8>> = cited
+            .iter()
+            .filter_map(|m| key_package_bytes_of(m))
+            .collect();
+        for add in staged.add_proposals() {
+            let kp = add
+                .add_proposal()
+                .key_package()
+                .tls_serialize_detached()
+                .map_err(|e| RoomGroupError::ApplyFailed(format!("key package encode: {e:?}")))?;
+            if !cited.contains(&kp) {
+                door.count(MLS_COMMIT_ADD_NOT_CITED);
+                return Err(RoomGroupError::AddNotCited);
+            }
+        }
+    }
     for add in staged.add_proposals() {
         let leaf = add.add_proposal().key_package().leaf_node();
         check_door_leaf(
@@ -3861,6 +3975,17 @@ fn door_check_staged(
         )?,
     };
     Ok(())
+}
+
+/// The KeyPackage a row's `message` carries (the `MlsMessage` framing edge
+/// mints), as its own TLS encoding: what an Add's KeyPackage is compared
+/// with. `None` for bytes that are no KeyPackage message.
+fn key_package_bytes_of(message: &[u8]) -> Option<Vec<u8>> {
+    let msg = MlsMessageIn::tls_deserialize(&mut &*message).ok()?;
+    let openmls::prelude::MlsMessageBodyIn::KeyPackage(kp) = msg.extract() else {
+        return None;
+    };
+    kp.tls_serialize_detached().ok()
 }
 
 /// Overwrite an openmls in-memory storage map wholesale.

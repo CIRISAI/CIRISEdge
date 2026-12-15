@@ -91,6 +91,23 @@ impl GroupRef {
         id.map_err(|_| RoomGroupError::RoomNotAGroupRef(self.room().to_owned()))
     }
 
+    /// The call of a call group; `None` for the chat group.
+    #[must_use]
+    pub fn call(&self) -> Option<&CallId> {
+        match self {
+            Self::Chat { .. } => None,
+            Self::Call { call, .. } => Some(call),
+        }
+    }
+
+    /// The suite the group runs, as a vouch's entry and a row's `mls.suite`
+    /// state it (CC 5.1). Every group is under 0x004D until the 0xF04D roll
+    /// (W9) reads it from the roster head.
+    #[must_use]
+    pub fn suite(&self) -> u64 {
+        u64::from(super::CIPHERSUITE_ID)
+    }
+
     /// The group's id as openmls names it.
     ///
     /// # Errors
