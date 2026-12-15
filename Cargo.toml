@@ -144,6 +144,19 @@ opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
 
+# CIRISEdge#1125: ML-DSA-65 signs and verifies every receipt and hybrid row a
+# real-store witness moves (a chunked file's `here` per chunk); at opt-level 0
+# that cost, not the mesh, set the pace of those witnesses on a loaded host.
+# The same reason as the dalek crates above.
+[profile.dev.package.ml-dsa]
+opt-level = 3
+
+[profile.dev.package.keccak]
+opt-level = 3
+
+[profile.dev.package.sha3]
+opt-level = 3
+
 # Benches (docs/BENCHMARKS.md). `harness = false`: criterion (or iai-callgrind) owns main.
 # calibration is the runner-noise anchor and runs first in any A/B.
 [[bench]]
