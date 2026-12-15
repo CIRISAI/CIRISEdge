@@ -2068,7 +2068,7 @@ mod tests {
         // The real pipeline: 90 frames/s, one refused every 5 s (a lone
         // `Busy`). The uplink meter never calls that a verdict, so the
         // ceiling goes stale on time.
-        let mut meter = super::super::EgressMeter::new(1_000, 150);
+        let mut meter = super::super::EgressMeter::new(1_000);
         let mut at = 1_000;
         while at < 1_000 + CEILING_STALE_MS {
             for _ in 0..90 {
@@ -2167,7 +2167,7 @@ mod tests {
         // Offered 6 streams, 4 delivered and the rest refused, every second.
         let frame = 100u64;
         let per_stream_frames = cfg.stream_bps / 8 / frame;
-        let mut meter = super::super::EgressMeter::new(1_000, 150);
+        let mut meter = super::super::EgressMeter::new(1_000);
         let mut verdict = None;
         for t in 0..super::super::path_meter::UPLINK_MIN_WINDOWS as u64 {
             for _ in 0..4 * per_stream_frames {

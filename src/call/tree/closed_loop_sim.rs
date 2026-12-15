@@ -475,7 +475,7 @@ impl Sim {
             blackhole: false,
             uplink_free_at: 0.0,
             in_flight: std::collections::VecDeque::new(),
-            egress: EgressMeter::new(cfg.meter_window_ms, cfg.congestion_queue_ms),
+            egress: EgressMeter::new(cfg.meter_window_ms),
             adm,
             sel,
             cands,

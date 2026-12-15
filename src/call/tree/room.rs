@@ -710,7 +710,7 @@ impl AlmState {
         own.set_probe_streams(PUBLISHER_INITIAL_PROBE);
         Self {
             me,
-            egress: EgressMeter::new(cfg.meter_window_ms, cfg.congestion_queue_ms),
+            egress: EgressMeter::new(cfg.meter_window_ms),
             cfg,
             now: 0,
             hashes: Hashes::default(),

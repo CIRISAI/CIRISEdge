@@ -13,8 +13,7 @@ publish = false
 [dependencies]
 # Substrate: the store engine and its host surface.
 ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v63.0.0", features = ["sqlite", "encrypted-kv", "host"] }
-# CIRISVerify family, one tag across all three.
-ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v24.1.0", version = "24", features = ["software", "pqc-ml-dsa"] }
+# CIRISVerify family, one tag across both.
 ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v24.1.0", version = "24", features = ["ed25519", "pqc-ml-dsa", "hybrid-kex", "key-grant", "aes-gcm", "xchacha", "hpke", "scope-privacy", "hmac", "kdf", "transit", "stream-dek"] }
 ciris-verify-core = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v24.1.0", version = "24" }
 # Runtime.

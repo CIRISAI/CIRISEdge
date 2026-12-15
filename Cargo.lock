@@ -756,7 +756,6 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "ciris-crypto",
- "ciris-keyring",
  "ciris-persist",
  "ciris-verify-core",
  "criterion",

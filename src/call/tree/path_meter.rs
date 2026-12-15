@@ -418,10 +418,9 @@ pub struct EgressMeter {
 }
 
 impl EgressMeter {
-    /// A meter with the given window. `_congestion_queue_ms` is kept for the
-    /// config's shape; queue delay no longer decides a verdict.
+    /// A meter with the given window. Queue delay decides no verdict.
     #[must_use]
-    pub fn new(window_ms: u64, _congestion_queue_ms: u64) -> Self {
+    pub fn new(window_ms: u64) -> Self {
         Self {
             window_ms: window_ms.max(1),
             window_start: None,
@@ -774,7 +773,7 @@ mod tests {
 
     #[test]
     fn egress_reports_its_rates() {
-        let mut e = EgressMeter::new(1_000, 100);
+        let mut e = EgressMeter::new(1_000);
         let w = second(&mut e, 0, 100, 1_250, 0, 1_250 * 100);
         assert!(!w.congested);
         assert!((w.sent_bps - 1_000_000.0).abs() < 1e-6);
@@ -790,7 +789,7 @@ mod tests {
     /// two such made a ceiling: m0 learned 647808 → 464440 bps in 5 s.
     #[test]
     fn a_stall_is_not_a_ceiling() {
-        let mut e = EgressMeter::new(1_000, 150);
+        let mut e = EgressMeter::new(1_000);
         for t in 0..60u64 {
             // 90 frames/s; seconds 10-12 of every 20 one refusal each.
             for _ in 0..90 {
@@ -818,7 +817,7 @@ mod tests {
     fn the_avmesh4rel_trace_learns_no_ceiling() {
         const FRAME: u64 = 300;
         let trace = [647_808u64, 554_240, 621_056, 484_352, 381_184, 451_200];
-        let mut e = EgressMeter::new(1_000, 150);
+        let mut e = EgressMeter::new(1_000);
         let mut refusals = 43u64;
         let mut t = 0u64;
         // The 30 s span holds the run's first seconds too, clean.
@@ -852,7 +851,7 @@ mod tests {
     #[test]
     #[allow(clippy::cast_precision_loss)]
     fn a_rate_cap_is_a_ceiling_at_its_delivered_rate() {
-        let mut e = EgressMeter::new(1_000, 150);
+        let mut e = EgressMeter::new(1_000);
         let mut first = None;
         for t in 0..10u64 {
             let w = second(&mut e, t * 1_000, 50, 300, 40, 50 * 300);
@@ -880,7 +879,7 @@ mod tests {
     /// the tighter windows leave the span.
     #[test]
     fn the_capacity_rises_with_the_uplink() {
-        let mut e = EgressMeter::new(1_000, 150);
+        let mut e = EgressMeter::new(1_000);
         let mut last = 0.0;
         for t in 0..10u64 {
             last = second(&mut e, t * 1_000, 50, 300, 40, 50 * 300)
@@ -901,7 +900,7 @@ mod tests {
     #[test]
     #[allow(clippy::cast_precision_loss)]
     fn the_capacity_is_in_sent_units() {
-        let mut e = EgressMeter::new(1_000, 150);
+        let mut e = EgressMeter::new(1_000);
         let mut w = None;
         for t in 0..UPLINK_MIN_WINDOWS as u64 {
             // Every delivered byte reads 1.25 on the link.

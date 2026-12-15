@@ -9,7 +9,7 @@ or tracked (the issue is open work): `history: CIRISEdge#N` / `tracked: CIRISEdg
   python3 -I tools/log_citations.py list            # every cited (repo, number)
   python3 -I tools/log_citations.py rewrite STATES  # STATES = TSV repo\\tnum\\tOPEN|CLOSED
   python3 -I tools/log_citations.py check           # exit 1 on a bare citation
-The `check` mode is what `tests/log_citations.rs` runs in CI (state-free); the state of
+The `check` mode is what CI runs (`.github/workflows/ci.yml`, state-free); the state of
 each issue is applied by `rewrite`, from a states file produced with `gh`.
 """
 import re, sys, glob, collections

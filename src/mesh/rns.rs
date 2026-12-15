@@ -91,24 +91,11 @@ pub enum RnsIdentity {
         /// The identity file.
         path: PathBuf,
     },
-    /// A keystore entry. A file at `path` is adopted into the keystore once
-    /// and archived, so the destination hash is kept.
-    Keystore {
-        /// The legacy identity file, adopted if the keystore has no entry.
-        path: PathBuf,
-        /// The keystore entry.
-        key_id: String,
-        /// The keystore.
-        keystore: Arc<dyn ciris_keyring::TransportIdentityKeystore>,
-    },
 }
 
 impl std::fmt::Debug for RnsIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::File { .. } => "RnsIdentity::File",
-            Self::Keystore { .. } => "RnsIdentity::Keystore",
-        })
+        f.write_str("RnsIdentity::File")
     }
 }
 
@@ -551,19 +538,13 @@ fn layer(what: &str, e: impl std::fmt::Display) -> LinkError {
 // ---- identity ---------------------------------------------------------------
 
 impl RnsIdentity {
-    /// Load, adopt or generate the identity.
+    /// Load or generate the identity.
     ///
     /// # Errors
     /// [`LinkError::Layer`].
     pub fn load(&self) -> Result<Identity, LinkError> {
-        match self {
-            Self::File { path } => load_or_generate_file(path),
-            Self::Keystore {
-                path,
-                key_id,
-                keystore,
-            } => load_with_keystore(path, key_id, keystore.as_ref()),
-        }
+        let Self::File { path } = self;
+        load_or_generate_file(path)
     }
 }
 
@@ -600,48 +581,6 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), LinkError> {
     f.write_all(bytes)
         .and_then(|()| f.sync_all())
         .map_err(|e| layer("write identity", e))
-}
-
-fn load_with_keystore(
-    path: &Path,
-    key_id: &str,
-    keystore: &dyn ciris_keyring::TransportIdentityKeystore,
-) -> Result<Identity, LinkError> {
-    let from_store = keystore
-        .load(key_id)
-        .map_err(|e| layer("keystore load", e))?;
-    let bytes: [u8; 64] = if let Some(b) = from_store {
-        b
-    } else if path.exists() {
-        let file = std::fs::read(path).map_err(|e| layer("adopt: read identity", e))?;
-        let arr: [u8; 64] = file
-            .as_slice()
-            .try_into()
-            .map_err(|_| LinkError::Layer("adopt: identity file is not 64 bytes".to_owned()))?;
-        keystore
-            .store(key_id, &arr)
-            .map_err(|e| layer("adopt: keystore store", e))?;
-        // The keystore copy is durable; archive the file as a recovery copy.
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let archived = path.with_extension(format!("migrated-{secs}"));
-        if let Err(e) = std::fs::rename(path, &archived) {
-            tracing::warn!(error = %e, "adopted the transport identity but could not archive its file");
-        }
-        arr
-    } else {
-        keystore
-            .generate_and_store(key_id)
-            .map_err(|e| layer("keystore generate", e))?;
-        keystore
-            .load(key_id)
-            .map_err(|e| layer("keystore post-generate load", e))?
-            .ok_or_else(|| {
-                LinkError::Layer("keystore returned nothing after generate".to_owned())
-            })?
-    };
-    parse_identity(&bytes)
 }
 
 // ---- the link table -----------------------------------------------------------
@@ -1313,13 +1252,12 @@ fn node_builder(
         i.validate().map_err(LinkError::Interface)?;
     }
     consent::check(config, &all).map_err(LinkError::Interface)?;
-    let storage = match &config.identity {
-        RnsIdentity::File { path } | RnsIdentity::Keystore { path, .. } => path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
-            .join("reticulum_storage"),
-    };
+    let RnsIdentity::File { path } = &config.identity;
+    let storage = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        .join("reticulum_storage");
     let mut builder = ReticulumNodeBuilder::new()
         .identity(identity.clone())
         .storage_path(storage)
