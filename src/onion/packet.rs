@@ -72,8 +72,6 @@ use crate::mesh::handshake::StaticDecap;
 /// The combiner, KDF, AEAD and body cipher are all in the name: a change to
 /// any of them is another construction with another identifier.
 pub const CONSTRUCTION_ID: &[u8] = b"onion_xwing06_hkdf_sha3_256_aes256gcm_lioness_shake256";
-/// The packet format's name on the rendezvous row (`format`, CC 3.1.4).
-pub const FORMAT: &str = "outfox-xwing-v1";
 /// The X-Wing combiner (draft-connolly-cfrg-xwing-kem revision 11 (libcrux: `XWingKemDraft06`)) label, `"\.//^\"`.
 pub const XWING_LABEL: [u8; 6] = [0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c];
 /// ML-KEM-768 ciphertext.
@@ -753,19 +751,6 @@ pub fn build_route_blob(hops: &[HopSpec]) -> Result<(RouteBlob, RouteKeys), Onio
     build_route_blob_from(hops, &mut SystemEntropy)
 }
 
-/// [`build_route_blob`] with an explicit entropy source. Test and harness builds
-/// only: a release build draws from the OS generator alone.
-///
-/// # Errors
-/// As [`build_route_blob`].
-#[cfg(any(test, feature = "mesh-harness"))]
-pub fn build_route_blob_with(
-    hops: &[HopSpec],
-    rng: &mut dyn Entropy,
-) -> Result<(RouteBlob, RouteKeys), OnionError> {
-    build_route_blob_from(hops, rng)
-}
-
 /// The body of [`build_route_blob`] over any entropy source. Crate-internal: the
 /// sender passes the OS generator; only test and harness builds can pass
 /// another.
@@ -895,21 +880,6 @@ pub fn build_packet_onto_blob(
     payload: &[u8],
 ) -> Result<Vec<u8>, OnionError> {
     build_packet_onto_blob_from(hops, blob, payload, &mut SystemEntropy)
-}
-
-/// [`build_packet_onto_blob`] with an explicit entropy source. Test and harness builds
-/// only: a release build draws from the OS generator alone.
-///
-/// # Errors
-/// As [`build_packet_onto_blob`].
-#[cfg(any(test, feature = "mesh-harness"))]
-pub fn build_packet_onto_blob_with(
-    hops: &[HopSpec],
-    blob: &RouteBlob,
-    payload: &[u8],
-    rng: &mut dyn Entropy,
-) -> Result<Vec<u8>, OnionError> {
-    build_packet_onto_blob_from(hops, blob, payload, rng)
 }
 
 /// The body of [`build_packet_onto_blob`] over any entropy source. Crate-internal: the

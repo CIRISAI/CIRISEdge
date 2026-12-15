@@ -837,7 +837,6 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `onion_forwarded` | `src/onion/tokens.rs` |
 | `onion_hdr_open_failed` | `src/onion/tokens.rs` |
 | `onion_hold_deferred` | `src/onion/tokens.rs` |
-| `onion_hop_xwing_pubkey` | `src/onion/hop_key.rs` |
 | `onion_intake_full` | `src/mesh/node.rs` |
 | `onion_liveness_table_full` | `src/onion/tokens.rs` |
 | `onion_mailbox_unspecified` | `src/onion/tokens.rs` |
@@ -916,4 +915,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-907 tokens.
+906 tokens.

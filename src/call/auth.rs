@@ -1686,11 +1686,6 @@ impl Bindings {
         out
     }
 
-    /// The framing of `(stream, epoch)` when its binding is installed.
-    pub fn framing_of(&self, stream: StreamId, epoch: u64) -> Option<Framing> {
-        self.bound.get(&(stream, epoch)).map(|b| b.framing)
-    }
-
     /// Whether any epoch of `stream` is bound here.
     pub fn is_bound(&self, stream: StreamId) -> bool {
         self.bound.keys().any(|(s, _)| *s == stream)

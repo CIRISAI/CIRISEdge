@@ -6,7 +6,7 @@
 //! several statements, each its own feed item.
 //!
 //! Its clock is an injected counter, never the wall clock: each admission
-//! takes the next tick (see [`MemStore::set_clock`]). Rows are programmed by
+//! takes the next tick, counting from 0. Rows are programmed by
 //! row id or by a predicate over the bytes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -119,10 +119,8 @@ struct Inner {
     /// the real door keeps a route row only after its signer's key record.
     strict_routes: bool,
     accord: Vec<AccordItem>,
-    accord_lacks: usize,
     wait_kept: bool,
     object_wait_row: Option<RowId>,
-    refuse_object: bool,
     bundle_bytes: std::collections::HashSet<Vec<u8>>,
     in_object: bool,
     /// Row ids the MLS backend reads statements under ([`MemStore::mls_by`]):
@@ -181,10 +179,6 @@ struct DiscState {
     withdrawn: std::collections::HashSet<RowId>,
     /// Rows the store lists as wanting a set (while it holds none).
     wanting: std::collections::BTreeSet<RowId>,
-    /// A set `put_disclosures` must equal for a row (its commitment).
-    commitment: HashMap<RowId, Vec<Vec<u8>>>,
-    /// Calls to `fetch_disclosures` and `put_disclosures`.
-    fetches: u64,
     puts: Vec<(PeerRef, RowId, Vec<Vec<u8>>)>,
 }
 
@@ -227,7 +221,6 @@ struct PersonScript {
     rows: HashMap<String, Vec<PersonRowOut>>,
     hidden: std::collections::HashSet<String>,
     asked: Vec<PersonAsk>,
-    unavailable: bool,
 }
 
 /// One `person_rows` call a [`MemStore`] answered.
@@ -592,10 +585,8 @@ impl MemStore {
                 route_hooks: Vec::new(),
                 strict_routes: true,
                 accord: Vec::new(),
-                accord_lacks: 0,
                 wait_kept: false,
                 object_wait_row: None,
-                refuse_object: false,
                 bundle_bytes: std::collections::HashSet::new(),
                 in_object: false,
                 backend_rows: HashMap::new(),
@@ -653,14 +644,6 @@ impl MemStore {
             .insert(identity.to_owned());
     }
 
-    /// Make `person_rows` answer `Unavailable` (or answer again).
-    pub fn person_rows_unavailable(&self, on: bool) {
-        self.person
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unavailable = on;
-    }
-
     /// Every `person_rows` call answered so far.
     pub fn person_asked(&self) -> Vec<PersonAsk> {
         self.person
@@ -704,12 +687,6 @@ impl MemStore {
     /// The codes `record_dial_hints` was called with.
     pub fn hint_calls(&self) -> Vec<ContactCode> {
         self.lock().anchor.hint_calls.clone()
-    }
-
-    /// Set the injected clock; the next admission takes `us + 1`. Never moves
-    /// the clock back below what was already issued is the caller's duty.
-    pub fn set_clock(&self, us: i64) {
-        self.lock().clock = us;
     }
 
     /// The ids this store gives these bytes (test helper; `None` for empty).
@@ -925,17 +902,6 @@ impl MemStore {
         self.lock().object_wait_row = row;
     }
 
-    /// Make `apply_object` refuse for good.
-    pub fn refuse_objects(&self, refuse: bool) {
-        self.lock().refuse_object = refuse;
-    }
-
-    /// Say which rows a bundle cites that this store does not hold (test
-    /// helper for the `lacks` telemetry).
-    pub fn set_accord_lacks(&self, n: usize) {
-        self.lock().accord_lacks = n;
-    }
-
     /// When a statement whose bytes begin with `prefix` is admitted, the
     /// store then holds `route` for `node`, as the real store does when it
     /// reads a route row. A held, refused or already-held statement installs
@@ -1104,11 +1070,6 @@ impl MemStore {
         self.lock().disc.wanting.insert(row);
     }
 
-    /// The set `row` commits to: a presented set must equal it.
-    pub fn commit_disclosures(&self, row: RowId, set: Vec<Vec<u8>>) {
-        self.lock().disc.commitment.insert(row, set);
-    }
-
     /// Erase `row`'s set: held bytes go and nothing is kept again.
     pub fn erase_disclosures(&self, row: RowId) {
         let mut g = self.lock();
@@ -1119,12 +1080,6 @@ impl MemStore {
     /// Hold an admitted withdrawal of `row`.
     pub fn withdraw_row(&self, row: RowId) {
         self.lock().disc.withdrawn.insert(row);
-    }
-
-    /// Calls to `fetch_disclosures`.
-    #[must_use]
-    pub fn disclosure_fetches(&self) -> u64 {
-        self.lock().disc.fetches
     }
 
     /// Every `put_disclosures` call: presenter, row, set.
@@ -1237,8 +1192,7 @@ impl StorePort for MemStore {
         peer: &PeerRef,
         row: &RowId,
     ) -> Result<Option<Vec<Vec<u8>>>, PortError> {
-        let mut g = self.lock();
-        g.disc.fetches += 1;
+        let g = self.lock();
         let Some(r) = g.rows.get(row) else {
             return Ok(None);
         };
@@ -1276,9 +1230,6 @@ impl StorePort for MemStore {
         }
         if g.disc.erased.contains(row) {
             return Ok(SetKept::Erased);
-        }
-        if g.disc.commitment.get(row).is_some_and(|c| c != set) {
-            return Ok(SetKept::Refused(Arc::from("not_opened")));
         }
         let held = g.disc.held.get(row).map_or(0, Vec::len);
         g.disc.held.insert(*row, set.to_vec());
@@ -1406,9 +1357,6 @@ impl StorePort for MemStore {
             .person
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if g.unavailable {
-            return Err(PortError::Unavailable("person_rows".to_owned()));
-        }
         // Paged as the engine pages: `limit` counts statement ids, a page is
         // cut on a row boundary, a lone row over the limit comes back alone,
         // and `next` is the last row of a full page.
@@ -1815,10 +1763,6 @@ impl StorePort for MemStore {
         statements: &[Arc<[u8]>],
     ) -> Result<PutOutcome, PortError> {
         let mut g = self.lock();
-        if g.refuse_object {
-            g.counters.refused += 1;
-            return Ok(refused("object_refused", false));
-        }
         if let Some(r) = g.object_wait_row {
             let held = g
                 .rows
@@ -1900,7 +1844,7 @@ impl StorePort for MemStore {
             not_included: not_included_count,
             not_included_count,
             items,
-            lacks: g.accord_lacks,
+            lacks: 0,
             cited_other: 0,
         })
     }

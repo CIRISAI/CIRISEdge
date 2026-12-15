@@ -23,8 +23,6 @@ pub const SEAT_WITHOUT_HOP_KEY: &str = "seat_without_hop_key";
 pub const NOT_OPTED_IN: &str = "onion_tier_not_opted_in";
 /// Anonymous mode was enabled; the tier was up when it was asked.
 pub const ANONYMOUS_ENABLED: &str = "onion_anonymous_enabled";
-/// A `CONP` frame at a node that is not relaying (its relay setting is off).
-pub const RELAY_DORMANT: &str = "onion_relay_dormant";
 /// The device policy keeps this node from relaying (a phone not on Wi-Fi and
 /// charging, CC 5.4.6 item 1).
 pub const RELAY_DEVICE_POLICY: &str = "onion_relay_device_policy";
@@ -98,10 +96,6 @@ pub const EXIT_ADMITTED: &str = "onion_exit_admitted";
 pub const EXIT_REFUSED: &str = "onion_exit_refused";
 /// The store reported damage while taking a publication from the exit.
 pub const EXIT_STORE_CORRUPT: &str = "onion_exit_store_corrupt";
-
-/// Below this many answering relays in some layer the client says the
-/// anonymity set is small (CC 5.4.6 items 4 and 8). Not a refusal.
-pub const SMALL_SET_PER_LAYER: usize = 10;
 
 // ─── edge: anonymous mode is row-plane only (CC 5.4.3 / 5.4.6) ───
 /// A call or a stream on a node in anonymous mode, or offered to the tier:

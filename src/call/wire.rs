@@ -497,19 +497,6 @@ impl StampFields {
             last_sealed_seq: u64_at(52),
         }
     }
-
-    /// Write the fields with an all-zero signature (tests, and the auth
-    /// layer's own signing builds on the same layout).
-    #[must_use]
-    pub fn write_unsigned(&self) -> [u8; STAMP_LEN] {
-        let mut v = [0u8; STAMP_LEN];
-        v[..32].copy_from_slice(&self.stream.0);
-        v[32..40].copy_from_slice(&self.epoch.to_be_bytes());
-        v[40..48].copy_from_slice(&self.sent_ms.to_be_bytes());
-        v[48..52].copy_from_slice(&self.backlog_ms.to_be_bytes());
-        v[52..60].copy_from_slice(&self.last_sealed_seq.to_be_bytes());
-        v
-    }
 }
 
 /// Append the encoding of `f`. It refuses a value that breaks a limit, so

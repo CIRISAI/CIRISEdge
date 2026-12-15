@@ -317,23 +317,6 @@ impl ControllerConfig {
         self
     }
 
-    /// The transport-relay class (`FSD/CIRIS_MESH.md` §4.2): the same
-    /// controller choosing a RELAYED TRANSPORT PATH (a relay reservation)
-    /// instead of an A/V parent. Depth is 1 by rule (one relay, never two),
-    /// the primary is the reservation's measured rate and the standby is a
-    /// keepalive-only link (measured by real keepalive delivery).
-    #[must_use]
-    pub fn transport_relay() -> Self {
-        Self {
-            // The `server` shaping class' per-link rate (7000 B/s): the
-            // default allowance an unreserved relayed link gets.
-            stream_bps: 56_000,
-            standby_bps: 1_000,
-            max_depth: 1,
-            ..Self::interactive()
-        }
-    }
-
     /// Cost of a subscription in `role`.
     #[must_use]
     pub fn role_bps(&self, role: Role) -> u64 {

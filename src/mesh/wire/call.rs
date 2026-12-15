@@ -123,8 +123,6 @@ pub const WIRE_EVENT_QUEUE: usize = 256;
 pub const END_DRAIN: std::time::Duration = std::time::Duration::from_secs(3);
 /// Control frames waiting per link before the call's sender is told it is busy.
 pub const CONTROL_BACKLOG: usize = 64;
-/// How long a started call's pending retry waits between asks.
-pub const RETRY_EVERY: Duration = Duration::from_secs(2);
 /// How often the call reads the node's budget and drains its refusals.
 pub const GAUGE_EVERY: Duration = Duration::from_millis(250);
 /// A leg whose oldest unproved message has waited this long is stalled

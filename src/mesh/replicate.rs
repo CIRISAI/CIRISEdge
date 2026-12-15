@@ -1801,12 +1801,6 @@ impl PeerSession {
         self.proofs = 0;
     }
 
-    /// Whether the rule narrows what this session advertises.
-    #[must_use]
-    pub fn narrowed(&self) -> bool {
-        self.reach.is_some()
-    }
-
     /// Whether this peer requires `item`: always without a rule and without
     /// row facts; otherwise as [`ReachSet::requires`] reads it (only a
     /// key-plane row placed for everyone is narrowed, to the rows naming an

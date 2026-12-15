@@ -300,12 +300,6 @@ impl<P: PeerRef> Admission<P> {
         self.members = members.into_iter().collect();
     }
 
-    /// Whether `p` is in the roster.
-    #[must_use]
-    pub fn is_member(&self, p: &P) -> bool {
-        self.members.contains(p)
-    }
-
     /// Admission for the publisher (depth 0, always has its stream).
     #[must_use]
     pub fn publisher(me: P, cfg: ControllerConfig, advertised_bps: Option<u64>) -> Self {
@@ -381,17 +375,6 @@ impl<P: PeerRef> Admission<P> {
         a.depth = Some(0);
         a.upstream_healthy = true;
         a
-    }
-
-    /// Set this forwarder's class policy.
-    pub fn set_class_policy(&mut self, class: ClassPolicy) {
-        self.class = class;
-    }
-
-    /// The class policy.
-    #[must_use]
-    pub fn class_policy(&self) -> ClassPolicy {
-        self.class
     }
 
     /// The forwarder kind.

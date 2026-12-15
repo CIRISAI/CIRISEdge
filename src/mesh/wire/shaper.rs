@@ -44,7 +44,7 @@
 //!    `facts` is `PeerFacts { seat, obligation }` from the store verbs
 //!    `seat_of(peer)` and `obligation_of(peer)` (not in the port yet: pass
 //!    `PeerFacts::UNRESOLVED` until they are, which sheds nothing).
-//!    Use `keyed_from(&up, layer.part_size(up.link), facts)` on `LinkOut::Up`
+//!    Feed that `Keyed` input on `LinkOut::Up`
 //!    and `ShapeInput::Closed` on `LinkOut::Down`. A path change calls
 //!    `path_changed(link, layer.path_of(link, dest))`; feed what it returns.
 //! 3. Offers. Each `ShapeOut::SendControl { link, bytes }` is one `CSHO`
@@ -105,7 +105,6 @@ use std::sync::Arc;
 use crate::load_ladder::ServiceTier;
 use crate::mesh::frame::Frame;
 use crate::mesh::link::{LinkHandle, PathKind};
-use crate::mesh::node::AttributedLink;
 use crate::mesh::shape::book::{BookAction, BookEvent, PeerFacts, ShapingBook, ShapingPolicy};
 use crate::mesh::shape::cell::{OfferKind, Sender, ShapeOffer, SlotReport, SLOTS_MAGIC};
 use crate::mesh::shape::shaper::{
@@ -260,23 +259,6 @@ pub fn carriage_of(frame: &Frame, row: Option<&RowFacts>, one_end_shaped_only: b
 /// `Unknown` is not direct, so nothing is shaped on a guess.
 pub fn is_direct(path: PathKind) -> bool {
     matches!(path, PathKind::Neighbour | PathKind::Direct)
-}
-
-/// The `Keyed` input for a link that just became attributed.
-///
-/// `part_size` is `LinkLayer::part_size(up.link)`; `facts` is the store's
-/// answer (`PeerFacts::UNRESOLVED` until the verbs exist). The plane is
-/// identity: the caller must not call this for any other plane.
-pub fn keyed_from(up: &AttributedLink, part_size: usize, facts: PeerFacts) -> ShapeInput {
-    ShapeInput::Keyed {
-        link: up.link,
-        peer: Some(up.peer.clone()),
-        initiator: up.initiator,
-        part_size,
-        direct: is_direct(up.path),
-        identity_plane: true,
-        facts,
-    }
 }
 
 /// The input a path change calls for: a shaped link whose path is no longer

@@ -1071,14 +1071,6 @@ impl ReceiveStage {
         self.floor_order.push_back(key);
         raw
     }
-
-    /// Whether the refusal tokens of fragmentation are among the counters.
-    pub fn frame_refusals(&self) -> u64 {
-        FrameRefusal::ALL
-            .iter()
-            .map(|r| self.count(r.token()))
-            .sum()
-    }
 }
 
 #[cfg(test)]

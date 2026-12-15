@@ -3,7 +3,7 @@
 //!
 //! **Shape.** A hop key is one X-Wing public key (draft-connolly-cfrg-xwing-kem revision 11; libcrux names the algorithm `XWingKemDraft06`; `06` in `onion_xwing06...` is the identifier's name), `pk_M ‖ pk_X`,
 //! 1,216 bytes, carried whole on the node's route row as
-//! `onion_hop_xwing_pubkey` ([`HOP_KEY_MEMBER`]). This module never parses or
+//! `onion_hop_xwing_pubkey`. This module never parses or
 //! builds a row: a peer's hop key reaches the tier as bytes from the store
 //! port (`StorePort::onion_relays`), and this node's own goes to the host as
 //! bytes ([`OwnHopKey::route_row_bytes`]) for the host to put on its row.
@@ -27,10 +27,6 @@ use crate::mesh::keys::{KeyError, StaticKeySource};
 
 const _: () = assert!(XWING_PK == STATIC_PUBLIC_LEN);
 const _: () = assert!(XWING_PK == 1_216);
-
-/// The route-row member that carries a node's hop key (CC 3.3.6.2). Named
-/// here for the host and the docs; edge never reads or writes a row member.
-pub const HOP_KEY_MEMBER: &str = "onion_hop_xwing_pubkey";
 
 /// The ML-KEM-768 half's length inside a 1,216-byte X-Wing public key.
 const PK_M: usize = ciris_crypto::ml_kem::ML_KEM_768_PUBKEY_LEN;
@@ -115,7 +111,7 @@ impl OwnHopKey {
     }
 
     /// The 1,216 bytes the host puts on this node's route row as
-    /// [`HOP_KEY_MEMBER`].
+    /// `onion_hop_xwing_pubkey`.
     #[must_use]
     pub fn route_row_bytes(&self) -> [u8; XWING_PK] {
         let mut out = [0u8; XWING_PK];

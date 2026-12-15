@@ -29,7 +29,7 @@
 //! | class | held? | bound | deadline |
 //! |---|---|---|---|
 //! | `Control` | never: charged, sent at once | none | ignored |
-//! | `Audio` | waits on the bucket | 64 units | source + 400 ms ([`AUDIO_STALE_MS`]) |
+//! | `Audio` | waits on the bucket | 64 units | source + 400 ms ([`AUDIO_DEADLINE_MS`](crate::call::send::AUDIO_DEADLINE_MS)) |
 //! | `Video` | waits on the bucket | 1024 units | source + 800 ms ([`VIDEO_STALE_MS`]) |
 //! | `Bulk` | waits, in order, within the floor | 64 units | optional |
 //!
@@ -78,10 +78,6 @@ pub const BULK_RUN_MAX: u32 = 3;
 pub const PIECES_PER_LINK: usize = 8;
 /// Pieces offered and not yet sent, per node (half of [`BULK_QUEUE`]).
 pub const PIECES_PER_NODE: usize = 32;
-/// An audio unit's deadline past its source time (ms). The ruling is owed
-/// (design F.5); 400 is the day-one recommendation. This is the only
-/// constant that changes with it.
-pub const AUDIO_STALE_MS: u64 = 400;
 /// A video unit's deadline past its source time, and the bound the link
 /// layer's own scheduler is told (ms).
 pub const VIDEO_STALE_MS: u64 = 800;

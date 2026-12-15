@@ -300,9 +300,6 @@ struct Partial {
     bytes: usize,
 }
 
-/// The count token for a partial message evicted from its link because a
-/// newer message id arrived while the link already held its maximum.
-pub const LINK_REASSEMBLY_TORN: &str = "link_reassembly_torn";
 /// The count token for a partial message refused because the node-wide byte
 /// budget was spent.
 pub const LINK_REASSEMBLY_OVER_BUDGET: &str = "link_reassembly_over_budget";
@@ -347,9 +344,6 @@ pub struct ReassemblyBudget {
 }
 
 impl ReassemblyBudget {
-    /// The node-wide default: 32 MiB.
-    pub const DEFAULT_LIMIT: usize = MAX_IN_FLIGHT_BYTES;
-
     /// A budget of `limit` bytes.
     #[must_use]
     pub fn new(limit: usize) -> Self {

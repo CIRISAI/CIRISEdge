@@ -993,11 +993,6 @@ impl CallCore {
         &self.tree
     }
 
-    /// The own streams.
-    pub fn own_streams(&self) -> Vec<StreamId> {
-        self.own.keys().copied().collect()
-    }
-
     /// The bytes of the binding of own `stream`, as last announced.
     pub fn own_binding(&self, stream: StreamId) -> Option<&[u8]> {
         self.own.get(&stream).map(|m| m.wire.as_slice())

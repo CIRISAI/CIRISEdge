@@ -40,8 +40,6 @@ pub const MAX_OPAQUE_PAYLOAD: usize = 8 * 1024;
 pub const MAX_CALL_FRAME_LEN: usize = 8192 + 16;
 /// Longest request proof, in bytes.
 pub const MAX_PROOF_LEN: usize = 8 * 1024;
-/// Longest recipient key id in a request proof preimage, in bytes.
-pub const MAX_KEY_ID_LEN: usize = 1024;
 /// Longest refusal name, in bytes.
 pub const MAX_NAME_LEN: usize = 64;
 

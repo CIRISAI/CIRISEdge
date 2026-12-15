@@ -32,7 +32,7 @@
 //!
 //! The core's [`Verdict::NotYet`] (a request held while the store said
 //! `Waiting`) is answered with [`DirectAnswer::NotYet`], which the proposer
-//! reads as a wait (reject reason [`REJECT_NOT_YET`], base delay, no
+//! reads as a wait (reject reason [`REJECT_NOT_YET`](crate::mesh::direct::REJECT_NOT_YET), base delay, no
 //! doubling). A layer that answers [`LinkError::Unsupported`] gets a plain
 //! reject instead, counted `direct_wire_not_yet_as_reject`.
 //!
@@ -141,7 +141,6 @@ use tokio::task::JoinSet;
 use crate::mesh::direct::PeerDirect;
 use crate::mesh::direct::{
     standing_of, DirectAction, DirectConfig, DirectEvent, DirectLinks, Standing, Verdict,
-    REJECT_NOT_YET,
 };
 use crate::mesh::driver::Clock;
 use crate::mesh::link::PunchStats;
@@ -871,10 +870,6 @@ fn retire_cause(token: &'static str) -> &'static str {
         _ => "retired",
     }
 }
-
-/// The reject reason the core would send for a held request, for the layer
-/// owner: see the module's "Known gap".
-pub const NOT_YET_REASON: u8 = REJECT_NOT_YET;
 
 #[cfg(test)]
 #[path = "direct/tests.rs"]

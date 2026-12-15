@@ -20,12 +20,6 @@ pub const SHAPED_FILE_MAX: u64 = kp::SHAPED_FILE_MAX_BYTES;
 /// an offering peer (the kernel's constant).
 pub const LARGE_ROW_BYTES: u64 = kp::LARGE_ROW_BYTES;
 
-/// Whether `family` is a file family (`file:{version}`): the kernel's word.
-#[must_use]
-pub fn is_file_family(family: &str) -> bool {
-    kp::file_family(family)
-}
-
 /// What was agreed on a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkShaping {
