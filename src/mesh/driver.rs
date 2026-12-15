@@ -1094,6 +1094,14 @@ impl Driver {
                             self.ctx.counters.add(required::TOKEN_SIGNERS_FULL);
                         }
                         if !take {
+                            // Which row, by id, family and signer: the counter
+                            // alone cannot say what a node refused.
+                            tracing::debug!(
+                                statement = %statement_id,
+                                family = facts.as_ref().map_or("", |f| &*f.family),
+                                signer = facts.as_ref().map_or("", |f| &*f.signer),
+                                "a key-plane row this node neither requires nor asked for was not applied"
+                            );
                             return Ok(vec![Event::NotRequired { statement_id }]);
                         }
                     }
