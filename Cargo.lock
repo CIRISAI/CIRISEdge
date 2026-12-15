@@ -721,8 +721,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-crypto"
-version = "23.16.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.16.0#00b686b9c527b39db09b02b222df41a02dfe46f3"
+version = "24.1.0"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v24.1.0#a9e1ca6f7edc0927aa473fec28af23f05f2bcfe4"
 dependencies = [
  "aes-gcm 0.10.3",
  "chacha20poly1305 0.10.1",
@@ -791,13 +791,13 @@ dependencies = [
 
 [[package]]
 name = "ciris-kernel"
-version = "0.6.25"
-source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.6.25#dfb9bafdad489fb9afe1977d723f95f9cde6f626"
+version = "0.7.0"
+source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.7.0#9d6ca5cc8b8a19b4fcb9b57f6958bb2f09d08eb1"
 
 [[package]]
 name = "ciris-keyring"
-version = "23.16.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.16.0#00b686b9c527b39db09b02b222df41a02dfe46f3"
+version = "24.1.0"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v24.1.0#a9e1ca6f7edc0927aa473fec28af23f05f2bcfe4"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
@@ -813,6 +813,7 @@ dependencies = [
  "hkdf 0.12.4",
  "jni",
  "keyring",
+ "libc",
  "libloading",
  "objc2",
  "objc2-foundation",
@@ -832,8 +833,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-persist"
-version = "62.10.0"
-source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v62.10.0#065640f9febee8922422655cb50d38d79d62f7b5"
+version = "63.0.0"
+source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v63.0.0#4c34a512402ac1fd0af093d104e2478a8f15e41c"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -868,11 +869,10 @@ dependencies = [
 
 [[package]]
 name = "ciris-verify-core"
-version = "23.16.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v23.16.0#00b686b9c527b39db09b02b222df41a02dfe46f3"
+version = "24.1.0"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v24.1.0#a9e1ca6f7edc0927aa473fec28af23f05f2bcfe4"
 dependencies = [
  "android_system_properties",
- "async-trait",
  "base64 0.21.7",
  "chacha20poly1305 0.10.1",
  "ciborium",
@@ -894,7 +894,6 @@ dependencies = [
  "rpassword",
  "rusqlite",
  "rustls",
- "ryu-js",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -909,7 +908,6 @@ dependencies = [
  "x509-parser",
  "zeroize",
  "zip",
- "zmij",
 ]
 
 [[package]]
@@ -5501,7 +5499,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand 2.5.0",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.2",
