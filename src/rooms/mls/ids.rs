@@ -1,11 +1,12 @@
 //! The ids of MLS groups (CC 5.1, CC 2.6.1.11).
 //!
-//! A room has one chat group and one call group for each of its calls. A
-//! group's id is derived, not chosen:
+//! A room has one chat group and one call group for each of its calls, each
+//! at a generation `gen` (CC 2.6.1.11; a successor group is the next `gen`).
+//! A group's id is derived, not chosen:
 //!
 //! ```text
-//! chat group id = SHA-256( CDE( ["CEG-mls-group/2", room] ) )
-//! call group id = SHA-256( CDE( ["CEG-mls-call-group/2", room, call] ) )
+//! chat group id = SHA-256( CDE( ["CEG-mls-group/3", room, gen] ) )
+//! call group id = SHA-256( CDE( ["CEG-mls-call-group/3", room, call, gen] ) )
 //! ```
 //!
 //! Verify owns both derivations

@@ -1,20 +1,21 @@
-//! Not on the day-one path: no wire form yet (see the jobs after J7). The leaf signer is a
-//! parameter (a member's own fresh key, never the node's), group ids are Verify's
-//! (`ids`), a leaf's credential is a presented vouch (`leaf`), and the Welcome is
-//! sealed as CC 5.4.4 states (`welcome_wrap`).
+//! The MLS half of the room cryptography (CC 5.1): a room's chat group and
+//! one group per call, over RFC 9420 under suite 0x004D. The leaf signer is a
+//! member's own fresh key per device and room, never the node's; group ids are
+//! Verify's (`ids`); a leaf's credential is a presented vouch (`leaf`); the
+//! Welcome is sealed as CC 5.4.4 states (`welcome_wrap`). KeyPackages, Commits
+//! and Welcomes ride `mls:*` rows; the runtime that drives them is
+//! `mesh::wire::mls`. Nothing in `rooms::{keys, seal, store}` imports this
+//! module, and MLS never keys a chat body (CC 5.1).
 //!
-//! The MLS half of the room cryptography (not on the day-one path: MLS commits,
-//! Welcomes and KeyPackages have no wire form at this pin). Nothing in
-//! `rooms::{keys, seal, store}` imports this module.
-//!
-//! Lifted from the pre-cut tree (`src/mls/*`, 138f5afa). Nothing here talks to
-//! the storage engine or to a transport: state at rest goes through the
-//! `RoomStateStore` trait, and every outbound action
-//! is a returned value.
+//! Nothing here talks to the storage engine or to a transport: state at rest
+//! goes through the `RoomStateStore` trait, and every outbound action is a
+//! returned value.
 
 use openmls::prelude::Ciphersuite;
 
 pub mod archive_mode;
+#[cfg(test)]
+mod cc_formal;
 pub(crate) mod crypto_panic;
 pub mod group;
 pub mod ids;
