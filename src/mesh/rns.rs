@@ -1139,19 +1139,6 @@ impl RnsLink {
             .is_some()
     }
 
-    /// Open a link to `destination` with the signing key given, for a
-    /// destination whose identity the node has not heard announced.
-    ///
-    /// # Errors
-    /// As [`LinkLayer::dial`].
-    pub async fn dial_with_key(
-        &self,
-        destination: [u8; 16],
-        signing_key: &[u8; 32],
-    ) -> Result<LinkHandle, LinkError> {
-        self.inner.dial(destination, signing_key, true).await
-    }
-
     fn id_of(&self, link: LinkHandle) -> Option<LinkId> {
         lock(&self.inner.table).by_handle.get(&link.0).map(|r| r.id)
     }

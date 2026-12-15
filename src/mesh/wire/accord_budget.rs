@@ -23,8 +23,8 @@
 //!    `apply` and `apply_object`. The adapter must make `id_of` answer for a bundle
 //!    statement too (a statement id for a statement that is not a row), or the held
 //!    check cannot see an already-held bundle and it goes to the door every time.
-//! 5. **Telemetry (optional).** `MeshHandle::accord_budget_bytes() -> usize` returning
-//!    `hook.bytes_in_use()`.
+//! 5. **Telemetry.** A frame dropped because the budget is spent counts
+//!    `mesh_accord_budget_bytes`.
 //!
 //! Worst case with the defaults, from strangers together: 12.8 door calls per
 //! second (128 per 10 s) and 4 MiB buffered. See `AccordBudget`.

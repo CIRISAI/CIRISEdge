@@ -2,7 +2,7 @@
 //!
 //! [`Mesh::start`] composes every other module into one running node:
 //!
-//! * [`peer::run_links`](super::peer) brings each raw link up to a keyed,
+//! * [`peer::run_links_with`](super::peer) brings each raw link up to a keyed,
 //!   sealed link and hands it here;
 //! * the dial policy ([`Dialer`]) decides which links to keep, and this module
 //!   runs its actions against the link layer;
@@ -129,7 +129,7 @@ use super::wire::onion::{
     exit as onion_exit, fetch_relays as fetch_onion_relays, AnonymousRefusal, OnionConfig, OnionIn,
     OnionOut, OnionWire, TierInput,
 };
-use super::wire::pacer::{LinkPacers, PacerConfig, PacerStats};
+use super::wire::pacer::{LinkPacers, PacerConfig};
 #[cfg(test)]
 use super::wire::pairing::PairingCode;
 use super::wire::pairing::{PairingBook, PairingConfig, PairingError, PairingEvent};
@@ -6928,19 +6928,6 @@ impl MeshHandle {
         r
     }
 
-    /// The 1,216 bytes this node's route row carries as
-    /// `onion_hop_xwing_pubkey`, if it holds a hop key. The host builds the
-    /// row; edge never does.
-    #[must_use]
-    pub fn onion_hop_key(&self) -> Option<[u8; 1216]> {
-        self.sh
-            .onion
-            .as_ref()?
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .hop_key_bytes()
-    }
-
     /// Whether the peer's shaped identity link says the peer is shaped-only
     /// (its `CSHO` offer asked for shaping): it holds no call, and a call
     /// toward it is refused by name (`call_refused_peer_shaped_only`).
@@ -7178,26 +7165,10 @@ impl MeshHandle {
         self.sh.egress.get().cloned()
     }
 
-    /// What the pacers counted: unknown links, a full table, path changes.
-    #[must_use]
-    pub fn pacer_stats(&self) -> PacerStats {
-        self.sh
-            .pacers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .stats()
-    }
-
     /// Links on a punched path now (0 without the direct-link wire).
     #[must_use]
     pub fn direct_links(&self) -> usize {
         self.sh.direct.as_ref().map_or(0, |d| d.direct_count())
-    }
-
-    /// Accord bytes held by intake from unattributed links now.
-    #[must_use]
-    pub fn accord_budget_bytes(&self) -> usize {
-        self.sh.accord_budget.bytes_in_use()
     }
 
     /// Every refusal counted so far, by token, summed over scopes.

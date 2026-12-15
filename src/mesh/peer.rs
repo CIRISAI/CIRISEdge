@@ -10,7 +10,7 @@
 //! below.
 //!
 //! [`LinkSession`] is a state machine with no I/O and no clock. It is fed
-//! [`SessionEvent`]s and returns [`SessionAction`]s. [`run_links`] is the
+//! [`SessionEvent`]s and returns [`SessionAction`]s. [`run_links_with`] is the
 //! thin async loop that runs one session per link over a
 //! [`LinkLayer`] and a [`StorePort`].
 //!
@@ -1917,7 +1917,7 @@ pub struct LinkUp {
     pub plane: u8,
 }
 
-/// Why [`run_links`] could not start.
+/// Why [`run_links_with`] could not start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RunError {
     /// The link layer's event stream was already taken.
@@ -2032,29 +2032,6 @@ async fn route_of(
             None
         }
     }
-}
-
-/// Run sessions over a link layer and a store. See [`run_links_with`].
-///
-/// # Errors
-/// [`RunError::EventsTaken`].
-pub async fn run_links(
-    node: Arc<NodeIdentity>,
-    layer: Arc<dyn LinkLayer>,
-    store: Arc<dyn StorePort>,
-    up: mpsc::Sender<LinkUp>,
-    wall: Arc<dyn Clock>,
-) -> Result<(), RunError> {
-    run_links_with(
-        node,
-        layer,
-        store,
-        up,
-        SessionConfig::default(),
-        Arc::new(PeerStats::default()),
-        wall,
-    )
-    .await
 }
 
 /// Run one [`LinkSession`] per link until the layer's event stream ends.

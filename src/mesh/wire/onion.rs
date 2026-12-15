@@ -82,8 +82,8 @@
 //!
 //! **`MeshHandle` methods to add:** `onion_submit(&self, payload: Vec<u8>,
 //! carry: Carry)`, `onion_enable_anonymous(&self, tier: TierInput) ->
-//! Result<&'static str, AnonymousRefusal>`, `onion_tier(&self) -> TierInput`,
-//! `onion_hop_key(&self) -> Option<[u8; 1216]>` (the route-row bytes).
+//! Result<&'static str, AnonymousRefusal>`, `onion_tier(&self) -> TierInput`.
+//! The route-row hop-key bytes come from `onion::hop_key::OwnHopKey::route_row_bytes`.
 //!
 //! **Store-port verbs used:** `onion_relays` (the relay set and its keys) and
 //! `onion_exit` (the final hop's publication), both new here with default

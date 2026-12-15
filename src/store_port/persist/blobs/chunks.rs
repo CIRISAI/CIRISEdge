@@ -34,8 +34,7 @@ use std::collections::BTreeMap;
 use ciris_persist::ask::audience::{self, MayReceive};
 use ciris_persist::ask::blobs::{FileAddress, FileRow};
 use ciris_persist::ask::chunks::{
-    ChunkError, ChunkOutcome, FileBlobKind, Holdings, ManifestOutcome, PlannedFile, StreamKey,
-    DEFAULT_CHUNK_BYTES,
+    ChunkError, ChunkOutcome, FileBlobKind, Holdings, ManifestOutcome, PlannedFile,
 };
 use ciris_persist::ask::produce::{Pen, RoomVoice};
 use ciris_persist::federation::edition2::produce::signer_identity;
@@ -698,34 +697,16 @@ impl PersistStore {
     }
 
     /// Keep the manifest, its head and every chunk of a file this node
-    /// produced, for the file row `row` (already held). The head is this
-    /// node's, signed over the chunk digests. Returns the manifest's digest.
-    ///
-    /// `key` is the stream-epoch DEK of a private room's file; `None` at a
-    /// clear scope. The row's `size` must be the plan's stored size
-    /// ([`PlannedFile::size`]).
-    ///
-    /// # Errors
-    /// [`PortError::Unavailable`] when the plan, the head or a door cannot
-    /// answer; a refusal of the store is also `Unavailable` (nothing is kept
-    /// that it did not accept).
-    pub async fn publish_chunked_file(
-        &self,
-        row: &RowId,
-        stream_id: &str,
-        bytes: &[u8],
-        key: Option<&StreamKey>,
-    ) -> Result<[u8; 32], PortError> {
-        let plan =
-            ciris_persist::ask::chunks::plan_file(stream_id, bytes, DEFAULT_CHUNK_BYTES, key)
-                .map_err(|e| chunk_error(&e))?;
-        self.keep_planned(row, stream_id, &plan).await
-    }
-
-    /// As [`Self::publish_chunked_file`], for a plan already made.
+    /// produced and planned (persist's `ask::chunks::plan_file`, with the
+    /// stream-epoch DEK of a private room's file or none at a clear scope),
+    /// for the file row `row` (already held). The head is this node's, signed
+    /// over the chunk digests. Returns the manifest's digest. The row's `size`
+    /// must be the plan's stored size ([`PlannedFile::size`]).
     ///
     /// # Errors
-    /// As [`Self::publish_chunked_file`].
+    /// [`PortError::Unavailable`] when the head or a door cannot answer; a
+    /// refusal of the store is also `Unavailable` (nothing is kept that it
+    /// did not accept).
     pub async fn keep_planned(
         &self,
         row: &RowId,
