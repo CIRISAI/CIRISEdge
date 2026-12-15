@@ -187,6 +187,7 @@ impl ReplaySet {
     }
 
     /// Tags held, this period and the last.
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.current.len() + self.previous.len()
     }
@@ -231,6 +232,7 @@ impl OnionRelay {
 
     /// With a different hold bound.
     #[must_use]
+    #[cfg(test)]
     pub fn with_hold_bound(mut self, bound: usize) -> Self {
         self.hold_bound = bound;
         self
@@ -255,6 +257,7 @@ impl OnionRelay {
     /// CIRISEdge#955 — replay tags now held, this period and the last (at most
     /// twice [`REPLAY_BOUND`]).
     #[must_use]
+    #[cfg(test)]
     pub fn replay_tags_held(&self) -> usize {
         self.replay
             .lock()

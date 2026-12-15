@@ -215,6 +215,7 @@ impl Policy {
     /// Pass them longest-last; the reported denial names the shortest window
     /// that refused, which is the one an operator can act on.
     #[must_use]
+    #[cfg(test)]
     pub fn with_long_windows(mut self, windows: [Option<Quota>; 2]) -> Self {
         self.long_windows = windows;
         self
@@ -222,6 +223,7 @@ impl Policy {
 
     /// Add exponential suppression on consecutive denial.
     #[must_use]
+    #[cfg(test)]
     pub fn with_backoff(mut self, backoff: Backoff) -> Self {
         self.backoff = Some(backoff);
         self

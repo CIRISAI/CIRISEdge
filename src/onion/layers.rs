@@ -83,6 +83,7 @@ impl RelayCandidate {
 
 /// The rendezvous period of a unix time.
 #[must_use]
+#[cfg(test)]
 pub const fn period_of(unix_seconds: u64) -> u64 {
     unix_seconds / PERIOD_SECONDS
 }

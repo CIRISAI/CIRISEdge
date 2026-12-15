@@ -386,6 +386,7 @@ impl Default for LadderConfig {
 impl LadderConfig {
     /// LS5-mut: every hysteresis and cooldown at zero. LS3 MUST fail with it.
     #[must_use]
+    #[cfg(test)]
     pub fn no_hysteresis(mut self) -> Self {
         self.sustain_windows = 1;
         self.lower_factor = 1.0;

@@ -19,18 +19,21 @@
 //!
 //! What stays served at every level is the minimum viable role, and no lever
 //! can name it: forwarding, subject Pulls and announces. A round owed to a peer
-//! ([`PeerObligation`]) keeps its cadence too.
+//! ([`PeerObligation`](crate::load_ladder::PeerObligation)) keeps its cadence too.
 //!
 //! The clock is tokio's, so a paused runtime can drive a lease in a test, and
 //! it works outside a runtime too.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
+#[cfg(test)]
 use crate::load_ladder::{PeerObligation, PeerObligations};
 
 /// The top step of every lever. Each step halves a cost, so the top is ⅛.
@@ -90,6 +93,7 @@ pub const LEVER_CAUSES: [&str; 3] = ["host", "released", "lease_expired"];
 
 /// The `lever:cause` keys of `load_lever_changes_total`.
 #[must_use]
+#[cfg(test)]
 pub fn lever_change_keys() -> Vec<String> {
     let mut out = Vec::with_capacity(ShedLever::ALL.len() * LEVER_CAUSES.len());
     for lever in ShedLever::ALL {
@@ -167,6 +171,7 @@ pub struct LoadLevers {
     raise_ms: AtomicU64,
     release_ms: AtomicU64,
     changes: Mutex<HashMap<String, u64>>,
+    #[cfg(test)]
     obligations: OnceLock<Arc<dyn PeerObligations>>,
 }
 
@@ -184,6 +189,7 @@ impl Default for LoadLevers {
             raise_ms: AtomicU64::new(millis(RAISE_STEP)),
             release_ms: AtomicU64::new(millis(RELEASE_STEP)),
             changes: Mutex::new(HashMap::new()),
+            #[cfg(test)]
             obligations: OnceLock::new(),
         }
     }
@@ -195,6 +201,7 @@ fn millis(d: Duration) -> u64 {
 
 impl LoadLevers {
     /// The pacing, for a harness that cannot wait out the real steps.
+    #[cfg(test)]
     pub fn set_steps(&self, raise: Duration, release: Duration) {
         self.raise_ms.store(millis(raise), Ordering::Relaxed);
         self.release_ms.store(millis(release), Ordering::Relaxed);
@@ -202,6 +209,7 @@ impl LoadLevers {
 
     /// Install what the walk reads of a peer. With none, every peer is
     /// [`PeerObligation::Unresolved`], and no round stretches.
+    #[cfg(test)]
     pub fn install_obligations(&self, reader: Arc<dyn PeerObligations>) {
         let _ = self.obligations.set(reader);
     }
@@ -316,6 +324,7 @@ impl LoadLevers {
     /// The factor on the cadence toward `peer`: 1 unless the walk
     /// lever is pulled and the peer is owed nothing on a complete read. The read is made only with the lever pulled, and a read
     /// that failed stretches nothing ([`PeerObligation::Unresolved`]).
+    #[cfg(test)]
     pub async fn walk_stretch(&self, peer: &str) -> u32 {
         let level = self.level(ShedLever::Walk);
         if level == 0 {
@@ -332,6 +341,7 @@ impl LoadLevers {
 
     /// The Attestation page under the `page` lever.
     #[must_use]
+    #[cfg(test)]
     pub fn page_budget(&self, budget: u32) -> u32 {
         let shrunk = budget >> self.level(ShedLever::Page);
         shrunk.max(PAGE_FLOOR).min(budget)
@@ -339,6 +349,7 @@ impl LoadLevers {
 
     /// Concurrent pulls under the `bulk` lever, never below one.
     #[must_use]
+    #[cfg(test)]
     pub fn bulk_in_flight(&self, max: usize) -> usize {
         (max >> self.level(ShedLever::Bulk)).max(1)
     }

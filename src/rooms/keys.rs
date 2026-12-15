@@ -719,6 +719,7 @@ impl Rooms {
 
     /// How many exclusions were reported since open.
     #[must_use]
+    #[cfg(test)]
     pub fn excluded_count(&self) -> u64 {
         self.excluded.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -990,6 +991,7 @@ impl Rooms {
     ///
     /// # Errors
     /// As `open`, plus [`RoomsError::OpenFailed`].
+    #[cfg(test)]
     pub fn open_or_fail(
         &self,
         name: &KeyName,
@@ -1230,6 +1232,7 @@ impl Rooms {
     ///
     /// # Errors
     /// Crypto.
+    #[cfg(test)]
     pub fn stream_deks(
         &self,
         name: &KeyName,

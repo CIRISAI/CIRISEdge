@@ -115,6 +115,7 @@ impl WireTransport {
     /// `interfaces/direct_udp.rs:107`); every other UDP interface is
     /// configured UDP. The name is read for that prefix only and never kept.
     #[must_use]
+    #[cfg(test)]
     pub fn of_interface(kind: &str, name: &str) -> Self {
         match kind {
             "tcp" => Self::Tcp,

@@ -701,12 +701,16 @@ pub enum BlobVerdict {
 /// The Kernel word for a file of at most 16 KiB: its bytes ride in its row.
 pub const BLOB_WORD_BYTES_IN_ROW: &str = "bytes_in_row";
 /// The Kernel word: no file row names the digest (the sender's side).
+#[cfg(test)]
 pub const BLOB_WORD_NO_FILE_ROW: &str = "no_file_row";
 /// The Kernel word: no file row names the digest (the receiver's side).
+#[cfg(test)]
 pub const BLOB_WORD_UNSOLICITED: &str = "unsolicited_blob";
 /// The Kernel word: the bytes are not held locally.
+#[cfg(test)]
 pub const BLOB_WORD_BYTES_NOT_HELD: &str = "bytes_not_held";
 /// The Kernel word: the sender has no held `here` at the content's scope.
+#[cfg(test)]
 pub const BLOB_WORD_SENDER_NO_RECEIPT: &str = "sender_no_receipt";
 
 /// A chunk the held manifest does not name at its position (the store's
@@ -1008,6 +1012,7 @@ pub struct OnionRelayFacts {
 pub const ROUTE_ADMISSION_TOO_LARGE: &str = "route_admission_set_too_large";
 
 /// A hello's statements, each with its row id.
+#[cfg(test)]
 pub type HelloSet = Vec<(RowId, Arc<[u8]>)>;
 
 /// A node code a person scanned or pasted, as the host got it: opaque bytes.

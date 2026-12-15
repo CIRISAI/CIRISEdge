@@ -256,6 +256,7 @@ impl HopSecret {
     ///
     /// # Errors
     /// [`OnionError::Crypto`] from the primitives.
+    #[cfg(test)]
     pub fn from_root_seed(root: &[u8; 64]) -> Result<Self, OnionError> {
         let s = Zeroizing::new(
             kdf::hkdf_sha3_256(root, b"", b"ciris-onion-hop/v1/xwing-seed", 32).map_err(crypto)?,
@@ -297,6 +298,7 @@ impl HopSecret {
     ///
     /// # Errors
     /// As [`Self::from_split`].
+    #[cfg(test)]
     pub fn split_of_xwing_seed(seed: &[u8; 32]) -> Result<Self, OnionError> {
         let mut e = Zeroizing::new(libcrux_sha3::shake256::<96>(seed));
         let mut dz = [0u8; 64];
