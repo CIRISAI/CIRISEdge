@@ -47,6 +47,13 @@ on:
   # Every main push records a trend point so each release's curves are captured.
   push:
     branches: [main]
+    # CIRISClient#429: a push that changes documentation only moves no
+    # benched number. Judged per push (the pushed commits' own diff).
+    paths-ignore:
+      - '**/*.md'
+      - 'FSD/**'
+      - 'formal/**'
+      - 'LICENSE'
   # PR runs on the paths that move the benched numbers — the action saves
   # results locally + comments the regression analysis, but the default
   # ephemeral token can't push to gh-pages, so no publish (handled gracefully).

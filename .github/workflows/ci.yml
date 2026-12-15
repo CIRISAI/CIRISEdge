@@ -6,7 +6,10 @@ on:
     # Fire on v-prefixed release tags so the tag-gated release jobs (gated on
     # `refs/tags/v*`) run — mobile-release, cohab, build-ios, xcframework, etc.
     tags: ['v*']
+  # CIRISClient#429: a draft runs the cheap checks only (see `gate`); the
+  # heavy jobs run when it is marked ready.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
   # CIRISEdge#293 — dedup redundant runs, but NEVER cancel a release tag's run.
@@ -41,6 +44,37 @@ env:
   CARGO_NET_RETRY: "10"
 
 jobs:
+  # ─── gate — which job sets this push needs (CIRISClient#429) ─────────
+  # One cheap job decides, per push, from the code hash of the commit under
+  # test (every tracked file but documentation no build or test reads):
+  #   * a release tag, a schedule or a manual run: everything runs;
+  #   * a draft pull request: the cheap checks only (license-audit, the
+  #     pin-skew check); the rest runs when it is marked ready;
+  #   * code already built green by a run of this repository (a pull
+  #     request's run, for a merge to main whose base did not move; or an
+  #     earlier push whose change was documentation only): the jobs that run
+  #     covered are skipped. The main-only jobs (darwin test, desktop builds)
+  #     are skipped only when a MAIN run built that code green.
+  # A fully green run uploads the marker (`ci-green`, at the end). The gate
+  # answers "run everything" on any error, so it can never hide a check.
+  gate:
+    name: gate (which jobs this push needs)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      pr_jobs: ${{ steps.decide.outputs.pr_jobs }}
+      main_jobs: ${{ steps.decide.outputs.main_jobs }}
+      marker: ${{ steps.decide.outputs.marker }}
+      code: ${{ steps.decide.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/ci_gate.py
+
   # ─── linux-x86_64 — feature-combo gauntlet ──────────────────────────
   # 45.x LTS — edge no longer SHIPS Python (the last release with wheels
   # was v45.1.9). The integration suite moved off the pyo3 feature onto the
@@ -88,6 +122,8 @@ jobs:
   # integration.html`. Source citations live in the PR description.
   linux-x86_64-test:
     name: linux-x86_64 (${{ matrix.combo.name }})
+    needs: gate
+    if: needs.gate.outputs.pr_jobs == 'true'
     runs-on: ubuntu-latest
     # Test binaries link with line tables only, not full debuginfo. Each
     # integration-test binary links persist + verify; at full debuginfo
@@ -102,6 +138,8 @@ jobs:
     # `packages: write` no longer needed here.
     strategy:
       fail-fast: false
+      # CIRISClient#429: never more than a quarter of the org's ~20 slots.
+      max-parallel: 5
       matrix:
         combo:
           - { name: core,           features: "transport-http" }
@@ -246,6 +284,8 @@ jobs:
   # a distinct, leaner lane from `full`'s `--tests`.
   network-gauntlet:
     name: network gauntlet (DST fault-soak + on-wire)
+    needs: gate
+    if: needs.gate.outputs.pr_jobs == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -353,6 +393,8 @@ jobs:
   # lane over).
   test-anchor-lane:
     name: test-anchor lane (#386 ALLOW path)
+    needs: gate
+    if: needs.gate.outputs.pr_jobs == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -391,7 +433,8 @@ jobs:
   # compiles) runs via the `desktop-release-build` matrix entry below.
   darwin-aarch64-test:
     name: darwin-aarch64 (no pyo3)
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')  # CIRISEdge: off PR (cut runners)
+    needs: gate
+    if: needs.gate.outputs.main_jobs == 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))  # CIRISEdge: off PR (cut runners)
     runs-on: macos-15
     # CIRISEdge#229 — restore only; canonical macos-aarch64 save lives
     # on `desktop-release-build` `darwin-aarch64` (release-profile target/).
@@ -498,6 +541,8 @@ jobs:
   # documentation of the ABI.
   android-ndk:
     name: android ${{ matrix.abi }}
+    needs: gate
+    if: needs.gate.outputs.pr_jobs == 'true'
     runs-on: ubuntu-latest
     # CIRISEdge#229 — save edge-self-warm on main (no persist/verify
     # upstream for android-* PLATs; edge owns its own warm cycle).
@@ -506,6 +551,8 @@ jobs:
       packages: write
     strategy:
       fail-fast: false
+      # CIRISClient#429: never more than a quarter of the org's ~20 slots.
+      max-parallel: 5
       # CIRISEdge (cut runners): PR + main build ONE arm64-v8a canary (the
       # #618-class cfg-subset guard: `transport-reticulum` alone, cross-compiled
       # for Android); the full 3-ABI matrix builds only on tags where the
@@ -698,6 +745,8 @@ jobs:
   # stable.
   build-ios:
     name: ios ${{ matrix.target }}
+    needs: gate
+    if: needs.gate.outputs.pr_jobs == 'true'
     runs-on: macos-latest
     # CIRISEdge#229 — the canonical CIRISCache save for ios-aarch64 /
     # ios-aarch64-sim (main + tags). It lived on the `ios-pyo3` lane until
@@ -708,6 +757,8 @@ jobs:
       packages: write
     strategy:
       fail-fast: false
+      # CIRISClient#429: never more than a quarter of the org's ~20 slots.
+      max-parallel: 5
       # CIRISEdge (cut runners): PR + main build ONE simulator canary (the iOS
       # cfg-subset check; it was the `ios-pyo3` sim cell before the 45.x LTS
       # dropped Python); tags build device + simulator for the XCFramework.
@@ -883,6 +934,8 @@ jobs:
   # ─── lint: clippy + fmt (mission rejection gate) ────────────────────
   lint:
     name: clippy + fmt
+    needs: gate
+    if: needs.gate.outputs.pr_jobs == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -987,6 +1040,8 @@ jobs:
   # ships with regenerated bindings in the same PR.
   uniffi-drift:
     name: uniffi-bindgen drift gate
+    needs: gate
+    if: needs.gate.outputs.pr_jobs == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -1071,6 +1126,8 @@ jobs:
   # (the leak guarantee), not noisy wall-clock numbers.
   benches:
     name: cargo bench --no-run (all features)
+    needs: gate
+    if: needs.gate.outputs.pr_jobs == 'true'
     runs-on: ubuntu-latest
     # CIRISEdge#216 — sccache (see desktop-release-build). This job is the
     # poster child: it deliberately never SAVES a CIRISCache layer (#238
@@ -1184,7 +1241,8 @@ jobs:
     # it, so a change to this job is proven before a tag depends on it: the
     # v45.1.10 tag was this job's first run after maturin left, and its
     # darwin leg did not link.
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.head_ref, 'ci-release/')
+    needs: gate
+    if: needs.gate.outputs.main_jobs == 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.head_ref, 'ci-release/'))
     # CIRISEdge#229 — save the cross-repo cache on main-branch + tag
     # builds (one per canonical PLAT: linux-x86_64, linux-aarch64,
     # macos-aarch64, windows-x64). PR runs read but don't write.
@@ -1212,6 +1270,8 @@ jobs:
     # since 2020; persist + verify already dropped it. Edge matches.
     strategy:
       fail-fast: false
+      # CIRISClient#429: never more than a quarter of the org's ~20 slots.
+      max-parallel: 5
       matrix:
         include:
           # v8.1.x (CIRISPersist#328) — `features` per entry. Linux/macOS
@@ -2204,3 +2264,32 @@ jobs:
             echo "No Python assets: the last release with wheels is v45.1.9."
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # ─── ci-green — the marker a fully green run leaves (CIRISClient#429) ──
+  # Named after the code hash `gate` computed; a later push of the same code
+  # skips what this run covered. Uploaded only when every job that ran
+  # passed and the gate asked for a marker (never for a draft or a skip).
+  ci-green:
+    name: ci-green (marker for this code)
+    needs:
+      - gate
+      - linux-x86_64-test
+      - network-gauntlet
+      - test-anchor-lane
+      - darwin-aarch64-test
+      - android-ndk
+      - build-ios
+      - lint
+      - uniffi-drift
+      - license-audit
+      - benches
+      - cargo-pyproject-skew-check
+      - desktop-release-build
+    if: always() && needs.gate.result == 'success' && needs.gate.outputs.marker != '' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ needs.gate.outputs.code }} ${{ github.sha }} ${{ github.run_id }}" > ci-green.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.gate.outputs.marker }}
+          path: ci-green.txt
+          retention-days: 90
