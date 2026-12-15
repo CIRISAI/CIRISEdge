@@ -584,18 +584,21 @@ impl DirectLinks {
 
     /// Peers tracked.
     #[must_use]
+    #[cfg(test)]
     pub fn peer_count(&self) -> usize {
         self.peers.len()
     }
 
     /// Requests held.
     #[must_use]
+    #[cfg(test)]
     pub fn held_count(&self) -> usize {
         self.held.len()
     }
 
     /// Whether the upgrade guard is on for `link`.
     #[must_use]
+    #[cfg(test)]
     pub fn guard_on(&self, link: LinkHandle) -> bool {
         self.links
             .get(&link)

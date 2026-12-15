@@ -163,6 +163,7 @@ pub fn is_conp_frame(bytes: &[u8]) -> bool {
 ///
 /// Does not parse or open the onion packet itself.
 #[must_use]
+#[cfg(test)]
 pub fn check_conp_frame(bytes: &[u8], ctx: ConpContext) -> ConpVerdict {
     if !is_conp_frame(bytes) {
         return ConpVerdict::NotConp;

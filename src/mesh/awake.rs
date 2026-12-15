@@ -88,6 +88,7 @@ impl AwakeClock {
 
     /// Whether the clock is frozen now.
     #[must_use]
+    #[cfg(test)]
     pub fn is_frozen(&self) -> bool {
         self.lock().frozen.is_some()
     }

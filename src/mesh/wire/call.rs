@@ -94,9 +94,9 @@ use crate::call::api::{
     MemberAsker, MemberReply, Ports, SharedMediaOut,
 };
 use crate::call::auth::{BindingSigner, CodecMap, Framing, MemberAnswer, StreamKind};
-use crate::call::core::{
-    CallEvent, CallStart, CallSummary, CoreError, LegMs, LegPath, LegStats, Roster, StreamStats,
-};
+use crate::call::core::{CallEvent, CallStart, CallSummary, CoreError, LegMs, LegPath, Roster};
+#[cfg(test)]
+use crate::call::core::{LegStats, StreamStats};
 use crate::call::inner::HopKey as CallHopKey;
 use crate::call::keys::CallKeys;
 use crate::call::port::{
@@ -122,6 +122,7 @@ pub const WIRE_EVENT_QUEUE: usize = 256;
 /// before the links are released.
 pub const END_DRAIN: std::time::Duration = std::time::Duration::from_secs(3);
 /// Control frames waiting per link before the call's sender is told it is busy.
+#[cfg(test)]
 pub const CONTROL_BACKLOG: usize = 64;
 /// How often the call reads the node's budget and drains its refusals.
 pub const GAUGE_EVERY: Duration = Duration::from_millis(250);
@@ -1468,6 +1469,7 @@ impl CallWire {
     ///
     /// # Errors
     /// [`CallWireError`].
+    #[cfg(test)]
     pub fn unsubscribe_track(&self, stream: StreamId) -> Result<(), CallWireError> {
         self.need_call()?
             .unsubscribe(stream)
@@ -1478,6 +1480,7 @@ impl CallWire {
     ///
     /// # Errors
     /// [`CallWireError`].
+    #[cfg(test)]
     pub fn use_call_key(&self, key: KeyName) -> Result<(), CallWireError> {
         self.need_call()?.use_key(key).map_err(CallWireError::Call)
     }
@@ -1535,6 +1538,7 @@ impl CallWire {
     ///
     /// # Errors
     /// [`CallWireError`].
+    #[cfg(test)]
     pub async fn call_reach(&self) -> Result<Vec<PeerRef>, CallWireError> {
         self.need_call()?.reach().await.map_err(CallWireError::Call)
     }
@@ -1570,6 +1574,7 @@ impl CallWire {
     /// Frames waiting for the host, and how many were dropped because it was
     /// behind.
     #[must_use]
+    #[cfg(test)]
     pub fn call_frames_waiting(&self) -> (usize, u64) {
         self.call().map_or((0, 0), |c| c.frames_waiting())
     }
@@ -1610,6 +1615,7 @@ impl CallWire {
     /// second: path, round trip, bitrates, loss, jitter, and the media link's
     /// own congestion counters.
     #[must_use]
+    #[cfg(test)]
     pub fn call_leg_stats(&self) -> Vec<LegStats> {
         let Some(call) = self.call() else {
             return Vec::new();
@@ -1629,12 +1635,14 @@ impl CallWire {
     /// One row per stream the running call sent or heard, an ended stream for
     /// 30 s after it ended (empty with no call).
     #[must_use]
+    #[cfg(test)]
     pub fn call_stream_stats(&self) -> Vec<StreamStats> {
         self.call().map(|c| c.stream_stats()).unwrap_or_default()
     }
 
     /// Whether a call start is waiting for the store.
     #[must_use]
+    #[cfg(test)]
     pub fn start_pending(&self) -> bool {
         lock(&self.shared.state).pending.is_some()
     }

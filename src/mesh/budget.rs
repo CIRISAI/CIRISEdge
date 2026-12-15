@@ -406,12 +406,14 @@ impl BudgetCore {
 
     /// The main bucket's level (bits), after the last refill.
     #[must_use]
+    #[cfg(test)]
     pub fn tokens_bits(&self) -> f64 {
         self.tokens
     }
 
     /// The bulk floor bucket's level (bits); negative is debt.
     #[must_use]
+    #[cfg(test)]
     pub fn floor_bits(&self) -> f64 {
         self.floor_tokens
     }
@@ -438,6 +440,7 @@ impl BudgetCore {
 
     /// Every bit [`Self::take`] has served, all classes.
     #[must_use]
+    #[cfg(test)]
     pub fn taken_bits(&self) -> f64 {
         self.total_bits
     }

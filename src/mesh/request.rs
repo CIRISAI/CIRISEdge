@@ -1056,6 +1056,7 @@ impl PendingRequests {
     }
 
     /// How many requests are outstanding.
+    #[cfg(test)]
     pub fn outstanding(&self) -> usize {
         self.table.len()
     }

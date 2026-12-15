@@ -1185,6 +1185,7 @@ impl KeptSession {
 
     /// Whether the dropped `No` ids are to be found by re-walking the feed.
     #[must_use]
+    #[cfg(test)]
     pub fn rewalk_owed(&self) -> bool {
         self.withheld_overflow
     }
@@ -1193,6 +1194,7 @@ impl KeptSession {
     /// (`None` when no read is owed; `Some(None)` is the feed's start).
     #[must_use]
     #[allow(clippy::option_option)]
+    #[cfg(test)]
     pub fn reread_from(&self) -> Option<Option<Cursor>> {
         self.drop_rewind
     }
@@ -1564,6 +1566,7 @@ impl PeerSession {
     /// How many ids this session's id sets hold, all together. Zero on a
     /// session just resumed.
     #[must_use]
+    #[cfg(test)]
     pub fn id_set_len(&self) -> usize {
         self.recent_rows.len()
             + self.late_once.len()
@@ -1595,6 +1598,7 @@ impl PeerSession {
     /// `VecDeque`s and `Vec`s keep theirs after a `clear`). Zero on a session
     /// just resumed.
     #[must_use]
+    #[cfg(test)]
     pub fn queue_capacity(&self) -> usize {
         self.late_once.capacity()
             + self.recent_order.capacity()
@@ -3468,6 +3472,7 @@ impl PeerSession {
     /// Install (or remove) the node-wide accord budget. A session for an
     /// UNATTRIBUTED link gets the budget the runtime shares across all such
     /// sessions; a session for an attributed link gets `None`.
+    #[cfg(test)]
     pub fn set_accord_budget(&mut self, budget: Option<Arc<AccordBudget>>) {
         self.clear_accord_state();
         self.accord_budget = budget;

@@ -193,7 +193,8 @@ pub fn stall_step(
 pub struct LinkStallGuard {
     runs: std::sync::Mutex<HashMap<[u8; 16], StallRun>>,
     /// When each link last carried verified proof that its peer is alive (a
-    /// media chunk signed by the member at the far end).
+    /// media chunk signed by the member at the far end). Only tests note it.
+    #[cfg(test)]
     alive: std::sync::Mutex<HashMap<[u8; 16], Instant>>,
 }
 
@@ -253,6 +254,7 @@ impl LinkStallGuard {
     }
 
     /// Verified proof just arrived on `link` that its peer is alive.
+    #[cfg(test)]
     pub fn note_peer_alive(&self, link: [u8; 16]) {
         let mut alive = self
             .alive
@@ -268,6 +270,7 @@ impl LinkStallGuard {
     /// Whether any of `links` (one peer's links) carried proof of that peer
     /// within `within`.
     #[must_use]
+    #[cfg(test)]
     pub fn peer_alive_within(&self, links: &[[u8; 16]], within: Duration) -> bool {
         let alive = self
             .alive

@@ -1220,6 +1220,7 @@ impl RnsLink {
 
     /// What the datagram path has dropped so far.
     #[must_use]
+    #[cfg(test)]
     pub fn datagram_counters(&self) -> DatagramCounters {
         DatagramCounters {
             shed: self.inner.dgram_shed.load(Ordering::Relaxed),

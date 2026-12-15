@@ -106,7 +106,9 @@ use crate::load_ladder::ServiceTier;
 use crate::mesh::frame::Frame;
 use crate::mesh::link::{LinkHandle, PathKind};
 use crate::mesh::shape::book::{BookAction, BookEvent, PeerFacts, ShapingBook, ShapingPolicy};
-use crate::mesh::shape::cell::{OfferKind, Sender, ShapeOffer, SlotReport, SLOTS_MAGIC};
+#[cfg(test)]
+use crate::mesh::shape::cell::{OfferKind, Sender, ShapeOffer};
+use crate::mesh::shape::cell::{SlotReport, SLOTS_MAGIC};
 use crate::mesh::shape::shaper::{
     Shaper, ShaperAction, ShaperConfig, ShaperEvent, TOKEN_LANE_FULL,
 };
@@ -270,6 +272,7 @@ pub fn path_changed(link: LinkHandle, now: PathKind) -> Option<ShapeInput> {
 /// An `off` answer to a dialler's `CSHO`, for a node that runs no book. The
 /// default (shaping `None`) never needs it; it is for a node that wants to
 /// answer an offer without shaping. `None` when the bytes are not an offer.
+#[cfg(test)]
 pub fn off_answer(offer: &[u8]) -> Option<Vec<u8>> {
     ShapeOffer::decode(offer, Sender::Dialler).ok()?;
     ShapeOffer::off(OfferKind::Answer)

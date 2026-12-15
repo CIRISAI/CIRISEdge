@@ -637,11 +637,13 @@ impl MemEgress {
     }
 
     /// Release every held unit: the layer put them on the wire.
+    #[cfg(test)]
     pub fn release_all(&self) {
         lock(&self.held).clear();
     }
 
     /// Make the reading this age (ms) whatever is held; `None` un-forces.
+    #[cfg(test)]
     pub fn force_age(&self, age_ms: Option<u64>) {
         self.forced_age
             .store(age_ms.unwrap_or(NO_FORCE), Ordering::Relaxed);
@@ -656,6 +658,7 @@ impl MemEgress {
     /// The units handed over from the `from`-th on (a pump that reads only
     /// what is new, without copying the whole history each time).
     #[must_use]
+    #[cfg(test)]
     pub fn sent_since(&self, from: usize) -> Vec<(u64, Queued)> {
         lock(&self.sent)
             .get(from..)
@@ -664,6 +667,7 @@ impl MemEgress {
 
     /// Units dropped, with the reason.
     #[must_use]
+    #[cfg(test)]
     pub fn dropped_units(&self) -> Vec<(Queued, &'static str)> {
         lock(&self.dropped).clone()
     }
@@ -788,12 +792,14 @@ impl PieceGate {
 
     /// Tickets out now, node-wide.
     #[must_use]
+    #[cfg(test)]
     pub fn outstanding(&self) -> usize {
         lock(&self.state).out.len()
     }
 
     /// Tickets out now on `link`.
     #[must_use]
+    #[cfg(test)]
     pub fn outstanding_on(&self, link: LinkHandle) -> usize {
         lock(&self.state)
             .out

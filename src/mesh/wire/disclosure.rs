@@ -281,6 +281,7 @@ impl DiscPlane {
 
     /// Fetches out now.
     #[must_use]
+    #[cfg(test)]
     pub fn pending_len(&self) -> usize {
         self.pending.len()
     }

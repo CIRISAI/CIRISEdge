@@ -287,6 +287,7 @@ impl ShapingPolicy {
     /// Check whether this node may hold a call or media link under this
     /// policy. A shaped-only node holds no call and refuses with
     /// [`TOKEN_SHAPED_ONLY_NO_MEDIA`].
+    #[cfg(test)]
     pub const fn check_call_allowed(&self) -> Result<(), &'static str> {
         if self.shaped_only {
             return Err(TOKEN_SHAPED_ONLY_NO_MEDIA);
@@ -314,6 +315,7 @@ impl ShapingPolicy {
 
     /// Monthly on-the-wire cover byte budget each way for this policy's own
     /// class at its `max_links` cap.
+    #[cfg(test)]
     pub fn max_monthly_cover_bytes_each_way(&self) -> u64 {
         Self::monthly_cover_bytes_each_way(self.class, self.max_links)
     }
@@ -674,6 +676,7 @@ impl ShapingBook {
     }
 
     /// True if the link is an asked link (closes on idle).
+    #[cfg(test)]
     pub fn is_asked(&self, link: LinkHandle) -> bool {
         self.links.get(&link).is_some_and(|l| l.asked)
     }
@@ -720,6 +723,7 @@ impl ShapingBook {
     }
 
     /// Whether chat may ride this shaped link under the policy's carriage rule.
+    #[cfg(test)]
     pub fn chat_may_ride(&self, link: LinkHandle) -> bool {
         let Some(l) = self.links.get(&link) else {
             return false;

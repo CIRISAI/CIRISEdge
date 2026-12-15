@@ -32,14 +32,19 @@ use crate::store_port::{
 };
 
 /// The engine's token: the key record answered is not the code's node key's own.
+#[cfg(test)]
 pub const CODE_NODE_KEY_MISMATCH: &str = "code_node_key_mismatch";
 /// The engine's token: the route answered is not the node's own bind of itself.
+#[cfg(test)]
 pub const CODE_ROUTE_SIGNER_MISMATCH: &str = "code_route_signer_mismatch";
 /// The engine's token: the bind carries no route or no transit key.
+#[cfg(test)]
 pub const CODE_ROUTE_CARRIES_NO_TRANSIT_KEY: &str = "code_route_carries_no_transit_key";
 /// The engine's token (after the seal): the owner key record is not the code's identity's.
+#[cfg(test)]
 pub const CODE_OWNER_MISMATCH: &str = "code_owner_mismatch";
 /// The engine's token (after the seal): the owner binding does not bind the node.
+#[cfg(test)]
 pub const CODE_OWNER_BINDING_NOT_FOR_NODE: &str = "code_owner_binding_not_for_node";
 
 /// A hello that arrived twice on one dial.

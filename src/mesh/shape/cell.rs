@@ -708,6 +708,7 @@ pub struct Referral {
 
 const REFERRAL_HEAD: usize = 6;
 
+#[cfg(test)]
 fn entry_len(e: &ReferralEntry) -> usize {
     4usize.saturating_add(
         e.rows
@@ -722,6 +723,7 @@ impl Referral {
     /// `MAX_REFERRALS` and `max_len` (itself at most `MAX_REFERRAL_BYTES`);
     /// never a frame cut in the middle of an entry. Returns the bytes and how
     /// many entries were kept. An entry that is itself malformed is an error.
+    #[cfg(test)]
     pub fn encode_within(&self, max_len: usize) -> Result<(Vec<u8>, usize), ControlError> {
         let max_len = max_len.min(MAX_REFERRAL_BYTES);
         for e in &self.entries {

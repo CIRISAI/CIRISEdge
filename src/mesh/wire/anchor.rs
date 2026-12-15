@@ -429,6 +429,7 @@ impl CodeAnchors {
 
     /// How many dials closed with each token.
     #[must_use]
+    #[cfg(test)]
     pub fn refusal_counts(&self) -> BTreeMap<&'static str, u64> {
         lock(&self.state).counts.clone()
     }
@@ -460,6 +461,7 @@ impl CodeAnchors {
 
     /// The earliest time a held dial needs waking, if any.
     #[must_use]
+    #[cfg(test)]
     pub fn next_wake_ms(&self) -> Option<u64> {
         lock(&self.state)
             .dials
@@ -721,6 +723,7 @@ impl CodeAnchors {
     }
 
     /// More rows arrived or the store moved: ask again for every held dial.
+    #[cfg(test)]
     pub async fn on_retry(&self, store: &dyn StorePort, now_ms: u64) -> Vec<(LinkHandle, Verdict)> {
         self.each(store, now_ms, |_| Event::Retry { now_ms }).await
     }

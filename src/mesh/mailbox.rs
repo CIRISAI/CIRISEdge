@@ -584,6 +584,7 @@ impl Mailbox {
     }
 
     /// The ids held for `recipient`, oldest first.
+    #[cfg(test)]
     pub fn held_for(&self, recipient: &[u8; RECIPIENT_LEN]) -> Vec<[u8; 16]> {
         self.boxes
             .get(recipient)
@@ -592,11 +593,13 @@ impl Mailbox {
     }
 
     /// How many recipients have a mailbox.
+    #[cfg(test)]
     pub fn recipients_held_for(&self) -> usize {
         self.boxes.len()
     }
 
     /// How many envelopes this node is sending and awaiting an ack for.
+    #[cfg(test)]
     pub fn outstanding(&self) -> usize {
         self.outs.len()
     }

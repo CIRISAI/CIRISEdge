@@ -164,6 +164,7 @@ impl AccordBudget {
 
     /// Statements charged in the window of `now_ms`.
     #[must_use]
+    #[cfg(test)]
     pub fn statements_in_window(&self, now_ms: u64) -> u64 {
         let g = self.lock();
         if g.window == now_ms / self.cfg.window_ms.max(1) {

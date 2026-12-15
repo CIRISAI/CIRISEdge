@@ -239,16 +239,19 @@ impl Admission {
     }
 
     /// Links not yet keyed.
+    #[cfg(test)]
     pub fn raw_links(&self) -> usize {
         self.raw.len()
     }
 
     /// Keyed but unattributed links.
+    #[cfg(test)]
     pub fn unattributed_links(&self) -> usize {
         self.unattributed.len()
     }
 
     /// Decapsulations running or waiting.
+    #[cfg(test)]
     pub fn decaps_in_flight(&self) -> usize {
         self.in_flight
     }

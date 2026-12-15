@@ -44,9 +44,10 @@ use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 
 use super::cell::{cell_capacity, Reassembler, Segment, ShapedCell};
+#[cfg(test)]
+use super::DEFAULT_RHO_MILLI;
 use super::{
-    BudgetClass, CellLane, CONTACT_RUN_MAX, DEFAULT_RHO_MILLI, MAX_SHAPED_MESSAGE, MIN_CELL_BYTES,
-    SHAPED_CELL_BYTES,
+    BudgetClass, CellLane, CONTACT_RUN_MAX, MAX_SHAPED_MESSAGE, MIN_CELL_BYTES, SHAPED_CELL_BYTES,
 };
 
 /// The smallest a lane queue may be, in bytes.
@@ -89,6 +90,7 @@ pub struct Agreement {
 
 impl Agreement {
     /// The agreement a class gives by itself at `cell_bytes`.
+    #[cfg(test)]
     pub fn for_class(class: BudgetClass, cell_bytes: u16) -> Self {
         Self {
             class,
@@ -118,6 +120,7 @@ impl Agreement {
     }
 
     /// The mean gap between cells, in milliseconds, at least 1.
+    #[cfg(test)]
     pub fn mean_gap_ms(&self) -> u64 {
         let bps = u64::from(self.bytes_per_s).max(1);
         (u64::from(self.cell_bytes).saturating_mul(1000) / bps).max(1)
@@ -442,6 +445,7 @@ impl Shaper {
     }
 
     /// Bytes held in inbound reassembly buffers.
+    #[cfg(test)]
     pub fn reassembly_buffered(&self) -> usize {
         self.reasm.buffered()
     }

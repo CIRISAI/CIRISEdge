@@ -11,9 +11,8 @@
 //! Nothing here edits `node.rs` or `peer.rs`. The runtime owner makes these
 //! changes, in this order of importance.
 //!
-//! 1. Register the consumer. In `Mesh::start`, or wherever adapters are set
-//!    up, call `handle.register_consumer(MAIL_CONSUMER)` and keep the
-//!    receiver. Every `Routed` it yields goes to `MailInput::Routed`.
+//! 1. Register the consumer (done: the mesh's start registers
+//!    `MAIL_CONSUMER` and keeps the receiver). Every `Routed` it yields goes to `MailInput::Routed`.
 //!    `route_other` in `node.rs` already offers every frame to consumers
 //!    first, including frames from a link with no attributed peer.
 //! 2. Let a stranger's `Sealed` through. In `peer.rs`, `allowed_unattributed`
@@ -388,6 +387,7 @@ impl MailWire {
 
     /// The room recipient ids this node holds now (from `RoomsWire`). Does
     /// nothing when the set is the one already given.
+    #[cfg(test)]
     pub fn sync_rooms(&mut self, held: &[[u8; RECIPIENT_LEN]], now_ms: u64) {
         let mut want: Vec<[u8; RECIPIENT_LEN]> = held.to_vec();
         want.sort_unstable();
@@ -402,6 +402,7 @@ impl MailWire {
 
     /// Answer every ask `Unknown`: the store does not serve `room_member` yet,
     /// and `Unknown` means no room id is announced to that link.
+    #[cfg(test)]
     pub fn answer_unknown(&mut self, asks: &[MemberAsk], now_ms: u64) {
         for ask in asks {
             self.handle(

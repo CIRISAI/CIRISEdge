@@ -549,6 +549,7 @@ impl RoomsWire {
     /// `EpochClosed` after a removal until a mint (the host waits for
     /// [`RoomsOut::MintDue`]); `NoWrapTarget` before the first grant; `KeyNotHeld`
     /// before the first mint.
+    #[cfg(test)]
     pub fn seal_body(
         &self,
         room: &RoomId,

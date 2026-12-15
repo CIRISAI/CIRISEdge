@@ -290,6 +290,7 @@ impl LinkSeal {
 
     /// Change the frame size bound (default [`DEFAULT_MAX_FRAME`]).
     #[must_use]
+    #[cfg(test)]
     pub fn with_max_frame(mut self, max_frame: usize) -> Self {
         self.max_frame = max_frame;
         self
@@ -425,12 +426,14 @@ impl LinkSeal {
 
     /// Frames dropped as a stale phase.
     #[must_use]
+    #[cfg(test)]
     pub fn stale_phase_count(&self) -> u64 {
         self.opener.seal_stale_phase()
     }
 
     /// Frames dropped by the replay window.
     #[must_use]
+    #[cfg(test)]
     pub fn replay_count(&self) -> u64 {
         self.opener.seal_dropped_replay()
     }

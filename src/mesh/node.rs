@@ -106,9 +106,10 @@ use super::request::{
 };
 use super::shape::book::{PeerFacts, ShapingPolicy};
 use super::wire::accord_budget::AccordBudgetHook;
+#[cfg(test)]
+use super::wire::anchor::CodeDialNotice;
 use super::wire::anchor::{
-    AnchorConfig, CodeAnchors, CodeDialNotice, DialError, Dialled, DEFAULT_MAX_DIALS,
-    DEFAULT_OWNER_WAIT_MS,
+    AnchorConfig, CodeAnchors, DialError, Dialled, DEFAULT_MAX_DIALS, DEFAULT_OWNER_WAIT_MS,
 };
 use super::wire::blob::{
     unit_frame, BlobHub, BlobWire, BlobWireConfig, Blobs, CountFn as BlobCountFn,
@@ -129,7 +130,9 @@ use super::wire::onion::{
     OnionOut, OnionWire, TierInput,
 };
 use super::wire::pacer::{LinkPacers, PacerConfig, PacerStats};
-use super::wire::pairing::{PairingBook, PairingCode, PairingConfig, PairingError, PairingEvent};
+#[cfg(test)]
+use super::wire::pairing::PairingCode;
+use super::wire::pairing::{PairingBook, PairingConfig, PairingError, PairingEvent};
 use super::wire::rooms::{RoomsOut, RoomsWire, RoomsWireConfig};
 use super::wire::shaper::{
     RowFacts, RowLane, SeedFn as ShapeSeedFn, ShapeInput, ShapeOut, ShapeWire,
@@ -620,8 +623,8 @@ pub enum WhenFull {
     CloseLink,
 }
 
-/// A consumer of inbound frames, registered with
-/// [`MeshHandle::register_consumer`]. Replication is built in and takes the
+/// A consumer of inbound frames (the mail wire registers one when the mesh
+/// starts; tests register their own). Replication is built in and takes the
 /// frames no registered consumer accepts (`Have`, `Want`, `Row`, `Miss`);
 /// every other frame no consumer accepts is counted `mesh_peer_no_consumer`
 /// and dropped.
@@ -6388,6 +6391,7 @@ impl MeshHandle {
     ///
     /// # Errors
     /// [`MeshError::ConsumerExists`] when the name is taken.
+    #[cfg(test)]
     pub fn register_consumer(
         &self,
         spec: ConsumerSpec,
@@ -6784,6 +6788,7 @@ impl MeshHandle {
     /// What the contact-code dials have to tell the host (waits, keying,
     /// closes). Taken, so each is read once.
     #[must_use]
+    #[cfg(test)]
     pub fn code_dial_notices(&self) -> Vec<CodeDialNotice> {
         self.sh.anchors.take_notices()
     }
@@ -6791,6 +6796,7 @@ impl MeshHandle {
     /// The pairing code a keyed, unattributed link shows, for the host to put
     /// on screen. The same digits and words show at the other end.
     #[must_use]
+    #[cfg(test)]
     pub fn pairing_code(&self, link: LinkHandle) -> Option<PairingCode> {
         let book = self
             .sh
@@ -6987,6 +6993,7 @@ impl MeshHandle {
 
     /// How many links carry only shaped cells now.
     #[must_use]
+    #[cfg(test)]
     pub fn shaped_links(&self) -> usize {
         self.sh
             .shaped
@@ -7000,6 +7007,7 @@ impl MeshHandle {
     #[must_use]
     ///
     /// A link folded into another names the survivor ([`Self::current_link`]).
+    #[cfg(test)]
     pub fn frame_sender(&self, link: LinkHandle) -> Option<mpsc::Sender<Frame>> {
         let l = self.current_link(link)?;
         self.sh.lock().links.get(&l).map(|i| i.out.clone())
