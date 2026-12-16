@@ -3,7 +3,7 @@
 PRIVATE until Kernel has tagged. Nothing here is pushed.
 
 - Run on persist `c99cf889`, Kernel as that pin resolves it (checkout `194d8b65`), a real SQLite store, 2026-12-16.
-- Expected answers: Kernel's page `PERSONS_AND_DEVICES.md` at `db4d64b1`. CC: rc24 at `c36b42a3`.
+- Expected answers: Kernel's page on persons and devices (not published yet). CC: rc24 at `c36b42a3`.
 - Tests: `~/edge-wt-mls/src/store_port/persist/live_rows_by_key.rs` (only persist's public API, so it can be copied
   into persist's `tests/`). Run: `cargo test --lib --features "transport-reticulum mesh-harness test-anchor rooms-mls" -- rows_by_key_ --include-ignored --nocapture`.
 - Result: 40 cases, 11 as the page expects, 29 not. The 29 are ignored under the function named below.
