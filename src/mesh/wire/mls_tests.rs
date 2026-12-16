@@ -2263,7 +2263,7 @@ async fn welcome_by_hand(from: &Node, joiner: &Node, commit: RowId, welcome: &[u
     let message = wrap_welcome(
         &joiner.secret.public_key(),
         &gid,
-        &joiner.name,
+        member_of(&joiner.name),
         &commit.0,
         welcome,
     )
@@ -2271,7 +2271,7 @@ async fn welcome_by_hand(from: &Node, joiner: &Node, commit: RowId, welcome: &[u
     let d = from.store.draft(Facts::Welcome(WelcomeRow {
         row: RowId([0; 32]),
         device: from.name.clone(),
-        joiner: joiner.name.clone(),
+        joiner: member_of(&joiner.name).to_owned(),
         commit,
         message,
     }));

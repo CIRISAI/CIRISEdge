@@ -509,7 +509,7 @@ impl MlsWire {
                 .adds
                 .iter()
                 .map(|a| IntentWelcome {
-                    joiner: a.k.device.clone(),
+                    joiner: a.member.clone(),
                     key: b64(a.key.as_bytes()),
                     sent: false,
                 })
@@ -772,7 +772,7 @@ impl MlsWire {
     pub(super) async fn ask_over(&self, rt: &mut Rt, room: &str) {
         if let Some(r) = rt.rooms.get_mut(room) {
             r.ends.ask_wanted = false;
-            r.ask_welcome_failed = None;
+            r.ask_welcome_failed.clear();
             if r.ask.take().is_none() {
                 return;
             }
@@ -970,24 +970,25 @@ impl MlsWire {
 
     /// Whether the Commit that answered this device's ask is lost to it: a
     /// Welcome that Commit's committer sent was read and not joined, and the
-    /// Commit spends a KeyPackage this device still holds the material of.
+    /// Commit spends a KeyPackage this device still holds the material of. A
+    /// Welcome to another device of the member spends none of this one's.
     async fn answer_failed(&self, rt: &mut Rt, room: &str) -> bool {
-        let Some(commit) = rt
+        let unjoined = rt
             .rooms
             .get_mut(room)
-            .and_then(|r| r.ask_welcome_failed.take())
-        else {
-            return false;
-        };
+            .map(|r| std::mem::take(&mut r.ask_welcome_failed))
+            .unwrap_or_default();
         let gref = GroupRef::Chat {
             room: room.to_owned(),
         };
-        let Cited::Row(c, _, _) = self.cited_commit(&gref, &commit).await else {
-            return false;
-        };
-        for k in &c.spends {
-            if matches!(self.kv.get(NS_KP, &kp_key(room, k)).await, Ok(Some(_))) {
-                return true;
+        for commit in unjoined {
+            let Cited::Row(c, _, _) = self.cited_commit(&gref, &commit).await else {
+                continue;
+            };
+            for k in &c.spends {
+                if matches!(self.kv.get(NS_KP, &kp_key(room, k)).await, Ok(Some(_))) {
+                    return true;
+                }
             }
         }
         false

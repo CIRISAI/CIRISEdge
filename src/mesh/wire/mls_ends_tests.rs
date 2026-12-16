@@ -349,6 +349,50 @@ async fn second_device_joins(w: &World, a: &Node, name: &str) -> Node {
     n
 }
 
+/// Each Welcome names the member and opens under its own KeyPackage's key
+/// (CC 5.4.4). Two are held at once for one member; each node joins by its
+/// own, whichever was placed first. Would catch: a Welcome sealed or listed
+/// under a key's own name, or one that does not open read as a failure.
+#[tokio::test]
+async fn ends_each_welcome_opens_under_its_own_key_package() {
+    for names in [["bob", "bob#2"], ["bob#2", "bob"]] {
+        let w = world();
+        let a = w.node("alice", MlsVoice::Public).await;
+        a.wire.start_chat_group(&room(), NOW).await.unwrap();
+        let mut joining = Vec::new();
+        for name in names {
+            let n = w.node(name, MlsVoice::Public).await;
+            let kp = n.wire.accept_invitation(&room(), NOW).await.unwrap();
+            let MlsRead::Answer(Some(m)) = n.store.mls_key_package_message(&kp.row).await.unwrap()
+            else {
+                panic!("its package");
+            };
+            joining.push((n, kp.row, key_package_from_bytes(&m).unwrap()));
+        }
+        for (n, kp, package) in &joining {
+            let g = a.chat().await.unwrap();
+            let rc = g.add_member("bob", package.clone()).await.unwrap();
+            let row = place_spending(&a, &rc, vec![*kp]).await;
+            welcome_by_hand(&a, n, row, rc.welcome().unwrap()).await;
+        }
+        assert_eq!(
+            w.welcomes()
+                .iter()
+                .map(|x| x.joiner.clone())
+                .collect::<Vec<_>>(),
+            ["bob", "bob"]
+        );
+        for (n, ..) in &joining {
+            n.tick(0).await;
+            n.tick(0).await;
+            assert_eq!(n.epoch().await, a.epoch().await, "{:?}", n.wire.counts());
+            assert_eq!(n.members().await, ["alice", "bob", "bob#2"]);
+            assert_eq!(n.wire.counted(MLS_WELCOME_REFUSED), 0);
+            assert_eq!(n.wire.counted(MLS_WELCOME_UNOPENED), 1, "the other one");
+        }
+    }
+}
+
 /// One of two devices removed: its leaf goes, the epoch advances, the other
 /// device stays and reads on. Bob's second device's key is ended by bob, with
 /// no row from that device. Would catch: only a withdrawal or a lapse read as

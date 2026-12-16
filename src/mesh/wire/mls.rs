@@ -654,9 +654,9 @@ struct RoomRt {
     ends: EndsRt,
     /// This device's ask to be added again, begun and not answered.
     ask: Option<AskRec>,
-    /// The Commit of a Welcome this device read while asking and could not
+    /// The Commits of the Welcomes this device read while asking and could not
     /// join from.
-    ask_welcome_failed: Option<RowId>,
+    ask_welcome_failed: BTreeSet<RowId>,
     /// A private room's members' Welcome keys, as the host gave them.
     welcome_keys: BTreeMap<String, Box<[u8; WELCOME_KEY_LEN]>>,
 }
@@ -798,6 +798,7 @@ struct Intent {
 
 #[derive(Serialize, Deserialize, Clone)]
 struct IntentWelcome {
+    /// The member whose device joins.
     joiner: String,
     key: String,
     sent: bool,
@@ -2325,11 +2326,14 @@ impl MlsWire {
     /// Open every Welcome for this node's members that is not yet seen, and
     /// join the group it admits to.
     async fn ingest_welcomes(&self, rt: &mut Rt, rooms: &[String], now_world: u64) {
-        // The devices this node is, with the rooms whose chat group it does
+        // The members this device is of, with the rooms whose chat group it does
         // not hold yet, or holds and cannot follow: stranded, asked to
         // rejoin, or no longer a member of (removed). A Welcome is what
         // brings those back; a group this node follows reads none.
-        let mut by_device: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        // Every device of a member is sent its Welcomes under the member's name
+        // (CC 5.4.4), each sealed to its own KeyPackage's key: one that does
+        // not open is another device's, and concludes nothing here.
+        let mut by_member: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for room in rooms {
             let chat = GroupRef::Chat { room: room.clone() };
             if let Ok(Some(held)) = self.groups.open_existing(&chat).await {
@@ -2338,8 +2342,8 @@ impl MlsWire {
                 }
             }
             if let Some(seat) = rt.rooms.get(room).and_then(|r| r.seat.as_ref()) {
-                by_device
-                    .entry(seat.signer.pen().device)
+                by_member
+                    .entry(seat.signer.pen().iss)
                     .or_default()
                     .push(room.clone());
             }
@@ -2347,7 +2351,7 @@ impl MlsWire {
         // What this read lists: the in-memory seen set keeps only those (a
         // row read again later is answered by its persisted mark).
         let mut listed: HashSet<RowId> = HashSet::new();
-        for (me, rooms) in by_device {
+        for (me, rooms) in by_member {
             let Ok(page) = self.store.mls_welcomes_for(&me, None).await else {
                 self.bump(MLS_WIRE_STORE_UNAVAILABLE);
                 continue;
@@ -2379,7 +2383,7 @@ impl MlsWire {
                 ) {
                     for room in &rooms {
                         if let Some(r) = rt.rooms.get_mut(room).filter(|r| r.ask.is_some()) {
-                            r.ask_welcome_failed = Some(w.commit);
+                            r.ask_welcome_failed.insert(w.commit);
                         }
                     }
                 }

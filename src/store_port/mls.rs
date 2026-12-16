@@ -206,7 +206,9 @@ pub struct CommitDraft {
 /// What to draft for a Welcome row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WelcomeDraft {
-    /// The joining device's reference ([`KeyPackageRow::device`]).
+    /// The member whose device joins (the row's `sub` and the `joiner` of the
+    /// seal's `info`, CC 5.4.4): the person, the agent, or a private room's
+    /// voice. Never the device.
     pub joiner: String,
     /// The sealed Welcome, `CDE([enc, ct])`.
     pub message: Vec<u8>,
@@ -411,8 +413,9 @@ pub struct WelcomeRow {
     pub row: RowId,
     /// The device that signed it: the cited Commit's signer, where it counts.
     pub device: String,
-    /// The one joiner (`sub`): the device whose KeyPackage the cited Commit
-    /// spends (the Kernel's `welcome_counts` matches it to that row's signer).
+    /// The member whose device joins (`sub`). Which device is said by the
+    /// KeyPackage the cited Commit spends: the Welcome opens under that one's
+    /// `kem_xwing_pubkey` alone.
     pub joiner: String,
     /// The Commit it follows (`refs.also.cites`, exactly one).
     pub commit: RowId,

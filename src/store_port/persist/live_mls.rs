@@ -1664,6 +1664,7 @@ async fn add_and_welcome(
     signer: &LocalMlsSigner,
     device: &str,
 ) -> (MlsRead<bool>, MlsRead<bool>) {
+    let member = signer.pen().iss;
     let t = now_ms();
     let (_, v) = vouch(w, signer, [0x75; 32], t - 1_000, t + DAY).await;
     let k = w.key_package(signer, b"the joiner's package").await;
@@ -1676,7 +1677,7 @@ async fn add_and_welcome(
         .put_welcome(
             &w.sa,
             &WelcomeDraft {
-                joiner: device.to_owned(),
+                joiner: member.clone(),
                 message: cde::encode(&Value::Array(vec![
                     Value::Bytes(vec![7; 1120]),
                     Value::Bytes(vec![9; 48]),
@@ -1698,12 +1699,12 @@ async fn add_and_welcome(
             .mls_branch_standing(&w.text, &c, trees)
             .await
             .expect("standing");
-    let listed = w.p.store.mls_welcomes_for(device, None).await.unwrap();
+    let listed = w.p.store.mls_welcomes_for(&member, None).await.unwrap();
     let welcome = listed
         .items
         .into_iter()
         .find(|x| x.row == row)
-        .expect("listed for the joining device");
+        .expect("listed for the joining member");
     let counts =
         w.p.store
             .mls_welcome_counts(&welcome, trees)
@@ -1731,13 +1732,10 @@ async fn mls_rows_a_commit_stands_over_a_tree_with_a_persons_second_device() {
 /// W2: the Welcome to a person's second device counts (CC 5.1: "its joiner is
 /// seated at the roster head", "that Commit names the joiner's KeyPackage").
 ///
-/// BLOCKED on the Kernel: `mls::welcome_counts` (0.7.2) asks the one key `sub`
-/// names to be both on the roster, which lists persons, and the signer of the
-/// spent KeyPackage, which is a device. Only a person's first key is both, so
-/// no other device of anyone is ever welcomed. The roster side wants the
-/// person the device speaks for.
+/// Waits on the Kernel: `mls::welcome_counts` (0.7.2) compares `sub`, the
+/// member, with the key that signed the spent KeyPackage, which is a device.
 #[tokio::test]
-#[ignore = "Kernel 0.7.2 welcome_counts reads the joiner as roster member and KeyPackage signer at once"]
+#[ignore = "waits on Kernel 0.7.4 mls::welcome_counts"]
 async fn mls_rows_a_welcome_to_a_persons_second_device_counts() {
     let w = world(0x78).await;
     let (d, sd, _) = second_device(&w, 0x7f).await;
