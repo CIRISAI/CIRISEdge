@@ -237,6 +237,7 @@ impl Room {
                 asserted_at_ms: 1_200,
                 expires_at_ms: 9_000_000,
                 voice: RoomVoice::Private(&first_head.0),
+                voice_entries: ciris_persist::ask::produce::VoiceEntries::NoneCited,
             },
         )
         .expect("proposal");
@@ -262,6 +263,7 @@ impl Room {
                 effective_at_ms: 1_400,
                 asserted_at_ms: 1_400,
                 voice: RoomVoice::Private(&first_head.0),
+                voice_entries: ciris_persist::ask::produce::VoiceEntries::NoneCited,
             },
             &row(&accept).0,
             None,

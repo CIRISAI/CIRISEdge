@@ -3211,12 +3211,13 @@ mod store_port_persist_tests {
     fn store_port_persist_route_read_waits_are_tokens_and_counts() {
         let w = RouteReadError::Waiting {
             lacks: vec![EngineRowId([1; 32]), EngineRowId([2; 32])],
+            not_presentable: vec![(EngineRowId([3; 32]), "no proof yet".into())],
         };
         assert_eq!(
             route_wait_of(&w),
             Some(RouteWait {
                 token: "waiting_on_rows",
-                count: 2
+                count: 3
             })
         );
         let u = RouteReadError::Undecided {
@@ -3458,7 +3459,10 @@ mod store_port_persist_tests {
             .unwrap(),
             Closure::TooLarge
         ));
-        let waiting = HelloError::Route(RouteReadError::Waiting { lacks: vec![id] });
+        let waiting = HelloError::Route(RouteReadError::Waiting {
+            lacks: vec![id],
+            not_presentable: Vec::new(),
+        });
         assert!(matches!(
             closure_of_hello_error(&waiting).unwrap(),
             Closure::Wait(RouteWait {

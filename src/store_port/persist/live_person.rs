@@ -1054,6 +1054,7 @@ async fn persist_adapter_a_second_devices_post_reads_once_its_occurrence_is_held
                     asserted_at_ms: base + 200,
                     expires_at_ms: base + 9_000_000,
                     voice: RoomVoice::Public,
+                    voice_entries: ciris_persist::ask::produce::VoiceEntries::NoneCited,
                 },
             )
             .expect("proposal"),
@@ -1085,6 +1086,7 @@ async fn persist_adapter_a_second_devices_post_reads_once_its_occurrence_is_held
                     effective_at_ms: base + 400,
                     asserted_at_ms: base + 400,
                     voice: RoomVoice::Public,
+                    voice_entries: ciris_persist::ask::produce::VoiceEntries::NoneCited,
                 },
                 &row(&acc).0,
                 None,

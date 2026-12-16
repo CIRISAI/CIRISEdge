@@ -343,6 +343,7 @@ async fn scene(seeds: [u8; 8]) -> Scene {
                     asserted_at_ms: base + 200,
                     expires_at_ms: base + 9_000_000,
                     voice: RoomVoice::Private(&head_a.0),
+                    voice_entries: ciris_persist::ask::produce::VoiceEntries::NoneCited,
                 },
             )
             .expect("proposal"),
@@ -374,6 +375,7 @@ async fn scene(seeds: [u8; 8]) -> Scene {
                     effective_at_ms: base + 400,
                     asserted_at_ms: base + 400,
                     voice: RoomVoice::Private(&head_a.0),
+                    voice_entries: ciris_persist::ask::produce::VoiceEntries::NoneCited,
                 },
                 &row(&acc).0,
                 None,
