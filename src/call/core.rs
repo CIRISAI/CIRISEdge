@@ -2020,6 +2020,22 @@ impl CallCore {
         }
     }
 
+    /// A member can start a call on a link this call has held all along: it left
+    /// and came back (`returned`), or it joined after this node did. No link
+    /// comes up here to say so, and what this node sent it before is gone. Its
+    /// first word is the sign, so it is told again what a link coming up tells
+    /// it: this node's own bindings, and after a leave the ones it holds too.
+    fn vouch_again(&mut self, to: MemberIx, returned: bool, out: &mut Vec<CoreOut>) {
+        let mut again: Vec<Vec<u8>> = self.own.values().map(|o| o.wire.clone()).collect();
+        if returned {
+            let held = self.bindings.bindings_except(to);
+            again.extend(held.iter().map(|w| w.to_vec()));
+        }
+        for w in again {
+            self.send_bytes(to, binding_msg(&w), out);
+        }
+    }
+
     /// A binding was accepted, or refused: tell the tree and the host, and pass
     /// a new one on.
     fn after_binding(
@@ -2045,6 +2061,7 @@ impl CallCore {
         if bound.publisher == self.me_ix {
             return;
         }
+        let mut returned = false;
         if let Some(p) = &publisher_peer {
             match &bound.end {
                 Some(end) if end.how.is_leave() => {
@@ -2052,11 +2069,15 @@ impl CallCore {
                 }
                 Some(_) => {}
                 None => {
-                    self.left_peers.remove(p);
+                    returned = self.left_peers.remove(p);
                 }
             }
         }
+        let first = !self.bound_streams.values().any(|p| *p == bound.publisher);
         self.bound_streams.insert(bound.stream, bound.publisher);
+        if bound.end.is_none() && (returned || first) {
+            self.vouch_again(bound.publisher, returned, out);
+        }
         let mut t = Vec::new();
         self.tree.handle(
             now_ms,

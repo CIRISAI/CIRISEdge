@@ -12,7 +12,7 @@
 //! the hop counter advances only for what is really sent and a unit the pacer
 //! drops never costs a counter.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use thiserror::Error;
 
@@ -184,34 +184,56 @@ pub fn require_base_mtu(out: &dyn MediaOut) -> Result<(), LinkError> {
     Ok(())
 }
 
+/// The next hop counter of one link's sending direction.
+///
+/// It belongs to the link, not to a call: the hop key is the link's, so a call
+/// that takes over a link another call used goes on from where that one is.
+/// Starting over would seal two plaintexts under one key and nonce, and the far
+/// end never opens a counter behind the one it expects. Clones share the
+/// counter, and [`HopLink::send`] holds it across the seal and the send, so two
+/// calls on one link (one sending its last word) never use a value twice.
+#[derive(Clone, Debug, Default)]
+pub struct HopCounter(Arc<Mutex<u64>>);
+
+impl HopCounter {
+    /// A counter whose next value is `next`.
+    pub fn at(next: u64) -> Self {
+        Self(Arc::new(Mutex::new(next)))
+    }
+
+    fn hold(&self) -> MutexGuard<'_, u64> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// One direction of one link's hop seal: the key, the link id and the next
 /// counter.
 pub struct HopLink {
     key: HopKey,
     link_id: [u8; LINK_ID_LEN],
-    next_seq: u64,
+    next: HopCounter,
 }
 
 impl HopLink {
-    /// A hop sender at counter `next_seq`, which starts at 0 on a new link.
+    /// A hop sender on a link of its own, at counter `next_seq`, which starts
+    /// at 0 on a new link.
     pub fn new(key: HopKey, link_id: [u8; LINK_ID_LEN], next_seq: u64) -> Self {
-        Self {
-            key,
-            link_id,
-            next_seq,
-        }
+        Self::on_counter(key, link_id, HopCounter::at(next_seq))
+    }
+
+    /// A hop sender that goes on from the link's own counter.
+    pub fn on_counter(key: HopKey, link_id: [u8; LINK_ID_LEN], next: HopCounter) -> Self {
+        Self { key, link_id, next }
     }
 
     /// The counter the next datagram is sealed at.
     pub fn next_seq(&self) -> u64 {
-        self.next_seq
+        *self.next.hold()
     }
 
-    /// The link's key phase changed: a new key, and the counter as the link
-    /// layer says.
-    pub fn rekey(&mut self, key: HopKey, next_seq: u64) {
+    /// The link's key phase changed: a new key, and the counter goes on.
+    pub fn rekey(&mut self, key: HopKey) {
         self.key = key;
-        self.next_seq = next_seq;
     }
 
     /// Seal `unit` for this hop and hand it to `out`.
@@ -233,19 +255,19 @@ impl HopLink {
             .bytes
             .split_at_checked(HEADER_LEN)
             .ok_or(LinkError::BadUnit)?;
-        let sealed =
-            seal_hop(&self.key, &self.link_id, self.next_seq, rest).map_err(LinkError::Seal)?;
+        let mut next = self.next.hold();
+        let sealed = seal_hop(&self.key, &self.link_id, *next, rest).map_err(LinkError::Seal)?;
         let mut datagram = Vec::with_capacity(header.len() + sealed.len());
         datagram.extend_from_slice(header);
         datagram.extend_from_slice(&sealed);
         match out.try_send(&datagram) {
             Ok(()) => {
-                self.next_seq += 1;
+                *next += 1;
                 Ok(HopSent::Sent)
             }
             Err(e) if e.nothing_left() => Ok(HopSent::Refused(e)),
             Err(e) => {
-                self.next_seq += 1;
+                *next += 1;
                 Ok(HopSent::Refused(e))
             }
         }

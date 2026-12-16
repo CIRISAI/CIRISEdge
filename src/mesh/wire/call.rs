@@ -86,7 +86,7 @@ use async_trait::async_trait;
 use ciris_crypto::composite::CompositePublicKey;
 use rand::RngCore;
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::call::api::{
@@ -100,8 +100,8 @@ use crate::call::core::{
 use crate::call::inner::HopKey as CallHopKey;
 use crate::call::keys::CallKeys;
 use crate::call::port::{
-    Lane as CallLane, LinkId as CallLinkId, MediaOut, MediaSendError as CallMediaError, Offered,
-    PaceIntake, PaceUnit,
+    HopCounter, Lane as CallLane, LinkId as CallLinkId, MediaOut, MediaSendError as CallMediaError,
+    Offered, PaceIntake, PaceUnit,
 };
 use crate::call::recv::LinkRx;
 use crate::call::send::{deadline_after, MediaFrame};
@@ -640,17 +640,34 @@ impl MemberAsker for StoreAsker {
 
 // ----------------------------------------------------------------------- state
 
+/// The call a link is bound to now: what the link's own two tasks (its inbound
+/// media, its key phase) feed. `None` between calls: inbound media is dropped.
+type Bound = Arc<Mutex<Option<Call>>>;
+
+/// One held link. Everything but `up_ix` and `bound` is the link's own and
+/// outlives a call: the hop counter, and the tasks that read the link.
 struct LinkRec {
     peer: PeerRef,
     link_id: [u8; 16],
     frames_out: mpsc::Sender<Frame>,
     media: MediaPort,
+    /// Taken by the link's reader, which starts with the first call.
     media_in: Option<mpsc::Receiver<MediaIn>>,
     seal: SharedSeal,
+    hop: HopCounter,
     up_ix: Option<MemberIx>,
+    bound: Bound,
     tasks: Vec<JoinHandle<()>>,
     path: PathKind,
     dial_ms: Option<u64>,
+}
+
+impl LinkRec {
+    /// The link is no call's: the next one brings it up anew.
+    fn unbind(&mut self) {
+        self.up_ix = None;
+        *lock(&self.bound) = None;
+    }
 }
 
 struct Active {
@@ -669,9 +686,14 @@ struct State {
     links: HashMap<LinkHandle, LinkRec>,
     active: Option<Active>,
     pending: Option<JoinSpec>,
+    /// Closes when the last call that ended has said its last event.
+    ending: Option<oneshot::Receiver<()>>,
     /// The link the call is using for each peer: the last one announced (a
     /// peer may hold two at once, an identity link and a media link).
     current: HashMap<PeerRef, LinkHandle>,
+    /// Calls started, so a fixed seed differs from call to call.
+    #[cfg(any(test, feature = "mesh-harness"))]
+    starts: u64,
 }
 
 /// Where a peer stands against the running call's roster.
@@ -794,15 +816,16 @@ impl CallWire {
         let me = &self.shared.cfg.me;
         let want: std::collections::HashSet<PeerRef> =
             attendees.iter().filter(|p| *p != me).cloned().collect();
-        let (new, gone): (Vec<PeerRef>, Vec<PeerRef>) = {
+        let gone: Vec<PeerRef> = {
             let mut have = lock(&self.shared.wanted);
-            let new = want.difference(&have).cloned().collect();
             let gone = have.difference(&want).cloned().collect();
-            *have = want;
-            (new, gone)
+            have.clone_from(&want);
+            gone
         };
+        // Every one, also those wanted before: the call before this one may
+        // have wanted them for another room.
         if let Some(room) = room {
-            for p in &new {
+            for p in &want {
                 ml.want(p, room);
             }
         }
@@ -977,8 +1000,17 @@ impl CallWire {
             return Err(CallWireError::Refused(token::ROOM_HAS_NO_KEY));
         }
         let cfg = &self.shared.cfg;
+        // A fixed seed repeats a run; each call of it still has its own
+        // randomness, as two calls of one node have in production.
         #[cfg(any(test, feature = "mesh-harness"))]
-        let seed = cfg.seed.unwrap_or_else(|| rand::rngs::OsRng.next_u64());
+        let seed = {
+            let mut g = lock(&self.shared.state);
+            g.starts += 1;
+            cfg.seed.map_or_else(
+                || rand::rngs::OsRng.next_u64(),
+                |s| s.wrapping_add((g.starts - 1) << 32),
+            )
+        };
         #[cfg(not(any(test, feature = "mesh-harness")))]
         let seed = rand::rngs::OsRng.next_u64();
         let start = CallStart {
@@ -1013,7 +1045,13 @@ impl CallWire {
         let driver_task = tokio::spawn(run_driver(driver));
         let shared = Arc::clone(&self.shared);
         let pump_call = call.clone();
+        let before = lock(&self.shared.state).ending.take();
         let pump = tokio::spawn(async move {
+            // The host hears the call that ended to its `Ended` before it hears
+            // this one: a leg the old call takes down is not this call's.
+            if let Some(b) = before {
+                let _ = b.await;
+            }
             while let Some(t) = pump_call.next_timed_event().await {
                 shared.event(WireEvent::Call {
                     at_ms: t.at_ms,
@@ -1068,7 +1106,19 @@ impl CallWire {
     }
 
     fn end_with(&self, backgrounded: bool) -> Result<Option<JoinHandle<()>>, CallWireError> {
-        let active = lock(&self.shared.state).active.take();
+        // The links are no longer this call's from here on, not once its end has
+        // been sent: a call joined meanwhile finds them free and brings them up.
+        let (ended_tx, ended_rx) = oneshot::channel();
+        let active = {
+            let mut g = lock(&self.shared.state);
+            let active = g.active.take();
+            if active.is_some() {
+                g.current.clear();
+                g.links.values_mut().for_each(LinkRec::unbind);
+                g.ending = Some(ended_rx);
+            }
+            active
+        };
         if active.is_some() {
             self.shared.roster_moved();
         }
@@ -1090,11 +1140,11 @@ impl CallWire {
             let _ = active.call.end();
         }
         // The signed end of each own stream (with its final sequence) is sent
-        // by the call's driver AFTER `end`, over the links. The links, their
-        // control senders and the media links are released only when the driver
-        // has finished sending (it ends by itself on `End`), or after a bound:
-        // tearing them down at once would outrun the end message. The host's
-        // `Ended` follows the drain, so the summary holds its counts.
+        // by the call's driver AFTER `end`, over the links. The control senders
+        // and the media links are released only when the driver has finished
+        // sending (it ends by itself on `End`), or after a bound: tearing them
+        // down at once would outrun the end message. The host's `Ended` follows
+        // the drain, so the summary holds its counts.
         let wire = self.clone();
         let call = active.call.clone();
         let cause = active.left.unwrap_or("call_end_host");
@@ -1141,8 +1191,11 @@ impl CallWire {
                 summary.ended_at_ms = now;
             }
             wire.shared.event(WireEvent::Ended(Box::new(summary)));
+            drop(ended_tx);
             wire.release_after_end();
-            drop(tasks);
+            // The gauge feed ends with no call running; a call joined meanwhile
+            // would keep this one's going.
+            tasks.for_each(|t| t.abort());
         });
         Ok(Some(task))
     }
@@ -1175,23 +1228,17 @@ impl CallWire {
         }
     }
 
-    /// The call's links and control senders go once the end has been sent. A
-    /// call started again meanwhile keeps its own.
+    /// The control senders and the media links go once the end has been sent. A
+    /// call started again meanwhile keeps its own: the state is held throughout,
+    /// so a call cannot start between the look and the release.
     fn release_after_end(&self) {
-        if lock(&self.shared.state).active.is_some() {
+        let g = lock(&self.shared.state);
+        if g.active.is_some() {
             return;
         }
-        let mut g = lock(&self.shared.state);
-        g.current.clear();
-        for rec in g.links.values_mut() {
-            rec.up_ix = None;
-            for t in rec.tasks.drain(..) {
-                t.abort();
-            }
-        }
-        drop(g);
         lock(&self.shared.control).clear();
         self.sync_media(&[], None);
+        drop(g);
     }
 
     // ------------------------------------------------------------------ links
@@ -1225,7 +1272,9 @@ impl CallWire {
                 media,
                 media_in: Some(media_in),
                 seal,
+                hop: HopCounter::default(),
                 up_ix: None,
+                bound: Bound::default(),
                 tasks: Vec::new(),
                 path,
                 dial_ms,
@@ -1274,10 +1323,9 @@ impl CallWire {
             self.shared.refuse(token::LINK_NOT_ON_ROSTER);
             return;
         };
-        // The first announcement takes the inbound queue and starts its tasks;
-        // a re-announcement of a link (its peer's other link closed) reuses
-        // them.
-        let media_in = rec.media_in.take();
+        // Held until the call has the link: a key change in between waits for it
+        // and reaches this call, after the link does.
+        let mut bound = lock(&rec.bound);
         let keys = rec.seal.hop_keys();
         let id = CallLinkId(link.0);
         lock(&self.shared.control).insert(id, rec.frames_out.clone());
@@ -1298,6 +1346,7 @@ impl CallWire {
             rx,
             tx_key: CallHopKey::from_bytes(*keys.seal.as_bytes()),
             link_id: rec.link_id,
+            tx_counter: rec.hop.clone(),
             out,
             path: leg_path(rec.path),
             opened_ms: rec.dial_ms,
@@ -1308,24 +1357,36 @@ impl CallWire {
             return;
         }
         rec.up_ix = Some(ix);
+        *bound = Some(call);
+        drop(bound);
         let peer = rec.peer.clone();
         current.insert(peer, link);
-        let Some(media_in) = media_in else {
+        // The first call on the link takes the inbound queue and starts the
+        // link's two tasks. They live as long as the link and feed the call it is
+        // bound to: a later call, or a re-announcement (its peer's other link
+        // closed), finds them running.
+        let Some(media_in) = rec.media_in.take() else {
             return;
         };
         // Inbound media: the link's queue into the call, never waiting.
-        let reader_call = call.clone();
+        let to = Arc::clone(&rec.bound);
         let reader = tokio::spawn(async move {
             let mut rx = media_in;
             while let Some(MediaIn { link_seq, bytes }) = rx.recv().await {
-                reader_call.on_datagram(id, link_seq, &bytes);
+                let call = lock(&to).clone();
+                if let Some(call) = call {
+                    call.on_datagram(id, link_seq, &bytes);
+                }
             }
         });
         // The key phase: re-read the hop keys when it changes.
-        let (seal, phase_call) = (rec.seal.clone(), call);
+        let (seal, to) = (rec.seal.clone(), Arc::clone(&rec.bound));
         let phase = tokio::spawn(async move {
             let mut watch = seal.phase_watch();
             while watch.changed().await.is_ok() {
+                let Some(call) = lock(&to).clone() else {
+                    continue;
+                };
                 let k = seal.hop_keys();
                 let ev = LinkEvent::Rekey {
                     link: id,
@@ -1336,9 +1397,9 @@ impl CallWire {
                         .as_ref()
                         .map(|p| CallHopKey::from_bytes(*p.as_bytes())),
                 };
-                if phase_call.link_event(ev).is_err() {
-                    break;
-                }
+                // Refused: that call has ended, and the next one reads the keys
+                // when it brings the link up.
+                let _ = call.link_event(ev);
             }
         });
         rec.tasks.push(reader);

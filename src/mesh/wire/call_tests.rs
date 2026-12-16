@@ -1437,3 +1437,244 @@ async fn the_gauge_feed_has_no_timer_while_the_node_is_suspended() {
     tokio::time::sleep(GAUGE_EVERY * 4 + Duration::from_millis(10)).await;
     assert_eq!(reads(), parked + 4, "one read each period once awake");
 }
+
+// ------------------------------------------------- a rejoin over a held link
+
+/// What a node's host heard of its leg to `peer`, in order: up is `true`.
+fn leg_words(v: &[WireEvent], of: &str) -> Vec<bool> {
+    call_events(v)
+        .into_iter()
+        .filter_map(|e| match e {
+            CallEvent::LegUp { peer, .. } if *peer == PeerRef::new(of) => Some(true),
+            CallEvent::LegDown { peer, .. } if *peer == PeerRef::new(of) => Some(false),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every member but the speaker hears `n` things said on `stream`, in order.
+async fn all_hear(w: &World, who: usize, stream: StreamId, prefix: &str) {
+    for n in &w.nodes {
+        drain(&n.wire).await;
+    }
+    w.talk(who, stream, prefix, 6).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    for (i, n) in w.nodes.iter().enumerate() {
+        if i != who {
+            assert_eq!(
+                texts(&drain(&n.wire).await),
+                series(prefix, 0..6),
+                "{} hears {}: {:?}",
+                n.name,
+                w.nodes[who].name,
+                n.wire.call_counters()
+            );
+        }
+    }
+}
+
+/// `leavers` end the call, each in turn, and join another call of the same room
+/// while every link stays up. `straight`: the join comes before the end of the
+/// old call has been processed. Each leaver hears its legs go down once and come
+/// up once, in that order, and every member hears every other, both before and
+/// after.
+async fn rejoin_over_held_links(names: &[&'static str], leavers: &[usize], straight: bool) {
+    let mut links = Vec::new();
+    for a in 0..names.len() {
+        for b in a + 1..names.len() {
+            links.push((a, b));
+        }
+    }
+    rejoin_over(names, &links, leavers, straight).await;
+}
+
+/// [`rejoin_over_held_links`] with only `links` standing.
+async fn rejoin_over(
+    names: &[&'static str],
+    links: &[(usize, usize)],
+    leavers: &[usize],
+    straight: bool,
+) {
+    let mut w = World::new(names, &[]).await;
+    for &(a, b) in links {
+        w.connect(a, b).await;
+    }
+    w.join_all().await;
+    let mut streams = Vec::new();
+    for i in 0..names.len() {
+        streams.push(w.publish(i).await);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Enough on every link that a counter that started over is far behind.
+    for (i, s) in streams.iter().enumerate() {
+        w.talk(i, *s, "warm", 40).await;
+        all_hear(&w, i, *s, &format!("before-{i}")).await;
+    }
+    for n in &w.nodes {
+        events_of(&n.wire).await;
+    }
+    for &l in leavers {
+        let wire = w.nodes[l].wire.clone();
+        wire.end_call().unwrap();
+        if !straight {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let mut spec = w.spec(l);
+        spec.call_id = CallId([9; 32]);
+        assert_eq!(wire.join(spec).await.unwrap(), JoinOutcome::Started);
+        if !straight {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for &l in leavers {
+        let evs = events_of(&w.nodes[l].wire).await;
+        for (i, n) in w.nodes.iter().enumerate() {
+            if links.contains(&(i, l)) || links.contains(&(l, i)) {
+                assert_eq!(
+                    leg_words(&evs, n.name),
+                    vec![false, true],
+                    "{}'s leg to {}: {evs:?}",
+                    w.nodes[l].name,
+                    n.name
+                );
+            }
+        }
+        let ended = evs.iter().position(|e| matches!(e, WireEvent::Ended(_)));
+        let up = evs.iter().position(|e| {
+            matches!(
+                e,
+                WireEvent::Call {
+                    event: CallEvent::LegUp { .. },
+                    ..
+                }
+            )
+        });
+        assert!(
+            ended.is_some() && ended < up,
+            "the old call ends before the new call speaks: {evs:?}"
+        );
+        streams[l] = w.publish(l).await;
+    }
+    // Behind a relay a member first picks its parent, at a first join as here.
+    let meshed = links.len() == names.len() * (names.len() - 1) / 2;
+    tokio::time::sleep(Duration::from_millis(if meshed { 300 } else { 8_000 })).await;
+    for (i, s) in streams.iter().enumerate() {
+        all_hear(&w, i, *s, &format!("after-{i}")).await;
+    }
+    for n in &w.nodes {
+        assert_eq!(n.wire.call_counters().get("av_hop_open_failed"), None);
+    }
+}
+
+/// Would catch a link that stays bound to the call that was left: the member
+/// who joins again gets no leg and no media (CIRISEdge#1148).
+#[tokio::test(start_paused = true)]
+async fn a_rejoin_over_a_held_link_hears_and_is_heard() {
+    rejoin_over_held_links(&["alice", "bob"], &[0], false).await;
+}
+
+/// The same from the link's other end.
+#[tokio::test(start_paused = true)]
+async fn a_rejoin_by_the_links_other_end_hears_and_is_heard() {
+    rejoin_over_held_links(&["alice", "bob"], &[1], false).await;
+}
+
+/// Would catch a join that comes before the old call's end is processed and
+/// finds the links still the old call's.
+#[tokio::test(start_paused = true)]
+async fn a_move_straight_into_another_call_hears_and_is_heard() {
+    rejoin_over_held_links(&["alice", "bob"], &[0], true).await;
+    rejoin_over_held_links(&["alice", "bob"], &[1], true).await;
+}
+
+/// Both members move, in either order.
+#[tokio::test(start_paused = true)]
+async fn both_members_rejoin_in_either_order_and_hear_each_other() {
+    for straight in [false, true] {
+        rejoin_over_held_links(&["alice", "bob"], &[0, 1], straight).await;
+        rejoin_over_held_links(&["alice", "bob"], &[1, 0], straight).await;
+    }
+}
+
+/// Three members, one of them rejoins: every leg of it comes up again.
+#[tokio::test(start_paused = true)]
+async fn one_of_three_members_rejoins_and_all_hear_all() {
+    for straight in [false, true] {
+        rejoin_over_held_links(&["alice", "bob", "carol"], &[1], straight).await;
+    }
+}
+
+/// Three members, all of them rejoin, one after the other.
+#[tokio::test(start_paused = true)]
+async fn three_members_rejoin_in_turn_and_all_hear_all() {
+    for straight in [false, true] {
+        rejoin_over_held_links(&["alice", "bob", "carol"], &[2, 0, 1], straight).await;
+    }
+}
+
+/// Would catch a member who comes back behind a relay and is never told again
+/// of the far member's stream: the relay holds that binding, and its publisher
+/// has no leg to the one who came back.
+#[tokio::test(start_paused = true)]
+async fn a_member_behind_a_relay_rejoins_and_hears_the_far_member() {
+    for straight in [false, true] {
+        for who in [0, 2] {
+            rejoin_over(
+                &["alice", "bob", "carol"],
+                &[(0, 1), (1, 2)],
+                &[who],
+                straight,
+            )
+            .await;
+        }
+    }
+}
+
+/// A member who comes back and only listens gives the others nothing to answer:
+/// it hears them once they say their bindings again, which each does every
+/// [`BINDING_REANNOUNCE_MS`](crate::call::auth::BINDING_REANNOUNCE_MS).
+#[tokio::test(start_paused = true)]
+async fn a_rejoiner_who_only_listens_hears_within_one_reannounce() {
+    let mut w = World::new(&["alice", "bob"], &[]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let sb = w.publish(1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    all_hear(&w, 1, sb, "before").await;
+    w.nodes[0].wire.end_call().unwrap();
+    w.nodes[0].wire.join(w.spec(0)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(
+        crate::call::auth::BINDING_REANNOUNCE_MS + 300,
+    ))
+    .await;
+    all_hear(&w, 1, sb, "after").await;
+}
+
+/// Two calls in turn on one link never seal at the same hop counter, and what
+/// arrived between the two is not handed to the second: the counter goes on
+/// from call to call, at both ends.
+#[tokio::test(start_paused = true)]
+async fn the_hop_counter_is_the_links_and_outlives_a_call() {
+    let mut w = World::new(&["alice", "bob"], &[]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let sent = |w: &World| {
+        let g = lock(&w.nodes[0].wire.shared.state);
+        let rec = g.links.values().next().unwrap();
+        let hop = HopLink::on_counter(CallHopKey::from_bytes([0; 32]), [0; 16], rec.hop.clone());
+        (hop.next_seq(), rec.media.counters().sent)
+    };
+    let mut before = 0;
+    for round in 0..3 {
+        let sa = w.publish(0).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        all_hear(&w, 0, sa, &format!("round-{round}")).await;
+        let (hop, link) = sent(&w);
+        assert!(hop >= before + 6, "round {round}: {hop} after {before}");
+        assert_eq!(hop, link, "one counter for each datagram the link carried");
+        before = hop;
+        w.nodes[0].wire.end_call().unwrap();
+        w.nodes[0].wire.join(w.spec(0)).await.unwrap();
+    }
+}
