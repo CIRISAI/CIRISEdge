@@ -177,6 +177,7 @@ async fn pair() -> (Side, Side) {
                 rx: LinkRx::new(m, HopKey::from_bytes([rx_byte; 32]), [rx_byte; 16]),
                 tx_key: HopKey::from_bytes([tx_byte; 32]),
                 link_id: [tx_byte; 16],
+                tx_counter: HopCounter::default(),
                 out: Arc::new(Pipe {
                     to: out_to,
                     // The datagram arrives on the link the other side names for us.
@@ -347,6 +348,7 @@ async fn control_send_to_a_full_link_queue_counts_busy_not_closed() {
         rx: LinkRx::new(ix_of("bob"), HopKey::from_bytes([2; 32]), [2; 16]),
         tx_key: HopKey::from_bytes([1; 32]),
         link_id: [1; 16],
+        tx_counter: HopCounter::default(),
         out: Arc::new(Pipe {
             to: call.clone(),
             link: LinkId(0),
