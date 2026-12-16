@@ -606,9 +606,13 @@ pub fn route_class(a: EngineRoute) -> RouteClass {
 /// when it is a failure.
 pub fn route_wait_of(e: &RouteReadError) -> Option<RouteWait> {
     match e {
-        RouteReadError::Waiting { lacks } => Some(RouteWait {
+        // A row held but not presentable yet is waited on as a missing one is.
+        RouteReadError::Waiting {
+            lacks,
+            not_presentable,
+        } => Some(RouteWait {
             token: "waiting_on_rows",
-            count: lacks.len(),
+            count: lacks.len().saturating_add(not_presentable.len()),
         }),
         RouteReadError::Undecided { row, .. } => Some(RouteWait {
             token: "undecided",
@@ -826,7 +830,9 @@ pub(crate) fn disclosure_fault(
     use ciris_persist::ask::seats::AskError as S;
     match e {
         D::Directory(d) if directory_transient(d) => DisclosureFault::Transient(port_error(d)),
-        D::Directory(_) | D::AtRest(_) => DisclosureFault::Row,
+        // `Person`: the person the node's key speaks for is not readable yet.
+        // It is this row's wait; nothing is cut until it can be read.
+        D::Directory(_) | D::AtRest(_) | D::Person(_) => DisclosureFault::Row,
         D::Rows(r) => rows_fault(r),
         D::Store(b) => blob_fault(b),
         D::Audience(a) => match a {

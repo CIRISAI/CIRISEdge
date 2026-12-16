@@ -207,7 +207,7 @@ impl PersistStore {
         let commit = req.commit.0;
         let vd = voice_digest(&req.voice);
         let facts = WelcomeFacts {
-            joiner: &req.joiner,
+            member: &req.joiner,
             message: &req.message,
             commit: &commit,
             voice: room_voice(vd.as_ref()),
