@@ -3670,6 +3670,8 @@ pub(crate) mod live_call;
 mod live_disclosure;
 #[cfg(test)]
 pub(crate) mod live_files;
+#[cfg(test)]
+mod live_holders;
 #[cfg(all(test, feature = "rooms-mls"))]
 mod live_mls;
 #[cfg(test)]
