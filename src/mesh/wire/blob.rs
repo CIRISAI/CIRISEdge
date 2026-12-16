@@ -3391,4 +3391,4 @@ async fn run_job(
 
 #[cfg(test)]
 #[path = "blob/tests.rs"]
-mod tests;
+pub(crate) mod tests;

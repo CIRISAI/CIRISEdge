@@ -27,7 +27,7 @@ use ciris_persist::ask::produce::{Pen, RoomVoice};
 use ciris_persist::engine::BackendDispatch;
 use ciris_persist::federation::custody_ack::CustodyState;
 use ciris_persist::federation::edition2::emit::Draft;
-use ciris_persist::federation::edition2::produce::signer_identity;
+use ciris_persist::federation::edition2::produce::signer_pen;
 use ciris_persist::federation::{BlobError, BlobStorage};
 use ciris_persist::present::k5::{blob as kblob, copy as kcopy, planes as kplanes};
 
@@ -839,9 +839,10 @@ impl PersistStore {
             .engine
             .composite_signer("custody_ack")
             .map_err(|_| PortError::Unavailable(BLOB_NO_SIGNER.to_owned()))?;
-        let (kid, iss) = signer_identity(signer)
+        // A key bound under an identity signs as that identity (CC 2.6.1.7).
+        let (kid, iss) = signer_pen(self.dir().as_ref(), signer, false)
             .await
-            .map_err(|_| PortError::Unavailable(BLOB_NO_SIGNER.to_owned()))?;
+            .map_err(|e| port_error(&e))?;
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));

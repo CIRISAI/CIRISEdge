@@ -320,6 +320,17 @@ async fn offering_pair(
     net_seed: u64,
     seeds: (u8, u8),
 ) -> (RealNode, RealNode, Vec<crate::mesh::node::MeshHandle>) {
+    let (a, b) = (real_node(seeds.0).await, real_node(seeds.1).await);
+    let meshes = offering_meshes(net_seed, &a, &b).await;
+    (a, b, meshes)
+}
+
+/// [`offering_pair`] over two nodes already made.
+pub(super) async fn offering_meshes(
+    net_seed: u64,
+    a: &RealNode,
+    b: &RealNode,
+) -> Vec<crate::mesh::node::MeshHandle> {
     use crate::mesh::link::mem::MemNet;
     use crate::mesh::link::LinkLayer;
     use crate::mesh::node::tests::{shaping_on, OneHop};
@@ -327,9 +338,8 @@ async fn offering_pair(
     use crate::mesh::wire::blob::BlobWireConfig;
 
     let net = MemNet::new(net_seed);
-    let (a, b) = (real_node(seeds.0).await, real_node(seeds.1).await);
     let mut meshes = Vec::new();
-    for (i, n) in [&a, &b].into_iter().enumerate() {
+    for (i, n) in [a, b].into_iter().enumerate() {
         let layer: Arc<dyn LinkLayer> = Arc::new(OneHop {
             inner: super::live_tests::layer_of(&net, n),
         });
@@ -372,7 +382,7 @@ async fn offering_pair(
         ma.metrics_totals(),
         mb.metrics_totals()
     );
-    (a, b, meshes)
+    meshes
 }
 
 /// Would catch a file that has no path between two offering nodes on real

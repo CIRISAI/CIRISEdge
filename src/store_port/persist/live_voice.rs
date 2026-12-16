@@ -1826,3 +1826,226 @@ async fn voice_key_a_third_key_added_on_the_rosters_tip_is_seated_once_the_roste
         assert_eq!(roster_of(n, &s.gid, &s.va, &rl.pen.iss).await, vec![add_l]);
     }
 }
+
+// ---- v63.1: a receipt signed by a person's second device -------------------
+
+/// Alice's phone (node NP, room key RK, a further key of her voice VA) holds a
+/// private room's file and says `here` with RK, as VA; Bob's node, no serve
+/// seat, pulls it. The receipt counts at Bob's node once it holds the voice's
+/// `identity:occurrence` of RK, and what brings that row is replication.
+///
+/// `binding_late` false: the occurrence crosses with everything else. True:
+/// Bob's node holds the file row and the receipt first. The receipt does not
+/// count and nothing is taken; a pull started then waits, and ends complete
+/// once the occurrence has crossed.
+async fn second_device_receipt(seeds: [u8; 8], net_seed: u64, binding_late: bool) {
+    use super::live_call::{offering_meshes, until};
+    use crate::mesh::replicate::ReachSet;
+    use crate::mesh::wire::blob::PullEnd;
+    use crate::store_port::{
+        AdoptItem, AdoptOutcome, BlobId, BlobLink, BlobVerdict, MayReceive, OwnReceipt, PeerRef,
+        PlanStep, ReceiptState, StatementId,
+    };
+    use ciris_persist::ask::blobs::own_receipt;
+    use ciris_persist::ask::produce::{file_row, ContentFacts, FileAddress, FileBody};
+    use ciris_persist::federation::custody_ack::CustodyState;
+    use sha2::{Digest, Sha256};
+
+    let s = Box::pin(scene(seeds)).await;
+    let (np, nbob) = (&s.np, &s.nbob);
+    let (from, to) = (PeerRef::new(&np.key), PeerRef::new(&nbob.key));
+    // The phone's key joins Alice's voice and owns the phone's node in the
+    // room. The phone holds those rows; Bob's node holds none of them yet.
+    let adds = phone_add(&s.p, &s.ra, &s.rk, &s.xk, &s.group, &s.head_a, s.base).await;
+    // RK owns the node under its own reference, as persist's second-device
+    // witness does (`tests/blob_gate_private_room.rs`): the gates read the keys
+    // a node holds a private room's content under from that row's author.
+    let (bind, bind_node) = in_room_binding(&s.rk, &s.rk.pen.iss, np, &s.group, now_ms()).await;
+    for st in adds.iter().chain([&bind, &bind_node]) {
+        put_kept(np, "the phone's own rows", st).await;
+    }
+    let add_rk = row(&adds[1]);
+
+    // Alice's first device posted the file; the phone holds row and bytes.
+    let bytes: Vec<u8> = (0..20_000u32)
+        .map(|i| u8::try_from(i % 239).unwrap())
+        .collect();
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    let id = BlobId(digest);
+    let named = format!("sha256:{}", hex::encode(digest));
+    let blind = file_row(
+        &s.ra.pen,
+        FileAddress::Digest(&named),
+        bytes.len() as u64,
+        None,
+        &FileBody::Private {
+            epoch: 0,
+            minter: &s.va,
+            sealed: b"sealed descriptor",
+        },
+        &ContentFacts {
+            kind: GroupKind::Community,
+            group: &s.group,
+            head: &s.roster_head.0,
+            prev: None,
+            further_prev: &[],
+            answers: None,
+            voice: RoomVoice::Private(&s.head_a.0),
+            asserted_at_ms: now_ms(),
+        },
+    )
+    .expect("a private file row");
+    let file = blind.assemble(
+        s.ra.signer
+            .sign_composite(blind.sig_structure())
+            .await
+            .unwrap(),
+    );
+    put_all(np, "the file row", &[&file]).await;
+    let (_, file_id) = np.store.id_of(&file).await.unwrap().expect("ids");
+    let got = np
+        .store
+        .adopt_blobs(
+            &file_id,
+            &[AdoptItem {
+                id,
+                bytes: Arc::from(&bytes[..]),
+                from: PeerRef::new(&s.na.key),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(got, vec![AdoptOutcome::Admitted]);
+
+    // A private room's receipt is the host's to sign: RK signs it, as VA.
+    assert!(matches!(
+        np.store
+            .own_blob_receipt(&file_id, &id, ReceiptState::Here)
+            .await
+            .unwrap(),
+        OwnReceipt::ToHost
+    ));
+    let draft = own_receipt(
+        np.store.engine.federation_directory().as_ref(),
+        &s.rk.as_voice(&s.va),
+        &row(&file),
+        CustodyState::Here,
+        RoomVoice::Private(&add_rk.0),
+        now_ms(),
+    )
+    .await
+    .expect("a receipt draft");
+    let receipt = s.rk.sign(&draft).await;
+    put_all(np, "the phone's receipt", &[&receipt]).await;
+    let link = BlobLink {
+        shaped: false,
+        whole_size: 20_000,
+    };
+    assert_eq!(
+        np.store
+            .may_offer_blob(&to, &id, &link, true)
+            .await
+            .unwrap(),
+        BlobVerdict::Go,
+        "the phone's own receipt counts at the phone"
+    );
+
+    // Whoever may have the receipt may have the occurrence that proves its
+    // key, and no rule of replication narrows it: it is placed in the room,
+    // not for everyone, so it needs no name a peer requires.
+    let seats = nbob.store.serve_seats().await.unwrap();
+    assert!(
+        !seats.contains(&to) && !seats.contains(&from),
+        "no seat here"
+    );
+    for (what, st) in [
+        ("the receipt", &receipt),
+        ("RK's record", &adds[0]),
+        ("the occurrence, by the voice", &adds[1]),
+        ("the occurrence, by RK", &adds[2]),
+    ] {
+        let (sid, _) = np.store.id_of(st).await.unwrap().expect("ids");
+        assert_eq!(
+            np.store.may_receive(&to, &sid).await.unwrap(),
+            MayReceive::Yes,
+            "{what}"
+        );
+        let facts = np.store.row_facts(st).expect("facts");
+        assert!(ReachSet::default().requires(&facts), "{what}: {facts:?}");
+    }
+
+    if binding_late {
+        put_all(nbob, "the file row", &[&file]).await;
+        put_kept(nbob, "the receipt", &receipt).await;
+        let early = nbob
+            .store
+            .may_receive_blob(&from, &id, &link)
+            .await
+            .unwrap();
+        assert_ne!(early, BlobVerdict::Go, "the receipt does not count yet");
+    }
+    let held = |st: &[u8]| {
+        StatementId(ciris_persist::federation::edition2::receipts::statement_id_of(st).unwrap())
+    };
+    for st in &adds[1..] {
+        assert!(!nbob.store.has(&held(st)).await.unwrap());
+    }
+    let meshes = offering_meshes(net_seed, np, nbob).await;
+    until("Bob's node holds the file row", 60, || async {
+        matches!(nbob.store.blob_plan(&file_id).await, Ok(PlanStep::Ready(_)))
+    })
+    .await;
+    let pull = meshes[1]
+        .blobs()
+        .expect("the blob plane is on")
+        .pull(file_id, None)
+        .await
+        .expect("the pull starts");
+    until("the occurrence crosses to Bob's node", 60, || async {
+        nbob.store.has(&held(&adds[1])).await.unwrap()
+            && nbob.store.has(&held(&adds[2])).await.unwrap()
+    })
+    .await;
+    until("the receipt counts at Bob's node", 60, || async {
+        matches!(
+            nbob.store.may_receive_blob(&from, &id, &link).await,
+            Ok(BlobVerdict::Go)
+        )
+    })
+    .await;
+    let end = tokio::time::timeout(std::time::Duration::from_mins(1), pull.done())
+        .await
+        .expect("the pull ended in time");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert_eq!(
+        &*nbob.store.get_blob(&id).await.unwrap().expect("held"),
+        &bytes[..]
+    );
+    for m in meshes {
+        m.shutdown(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+/// Would catch a second device's receipt that another member never counts: the
+/// occurrence that binds its key crosses to a member's node that is no seat.
+#[tokio::test]
+async fn voice_key_a_second_devices_receipt_lets_a_member_pull_the_file() {
+    Box::pin(second_device_receipt(
+        [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28],
+        121,
+        false,
+    ))
+    .await;
+}
+
+/// Would catch a pull that gives up, or a receipt that stays uncounted, when
+/// the receipt arrives before the occurrence that binds its key.
+#[tokio::test]
+async fn voice_key_a_second_devices_receipt_counts_once_its_occurrence_arrives() {
+    Box::pin(second_device_receipt(
+        [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38],
+        122,
+        true,
+    ))
+    .await;
+}

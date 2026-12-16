@@ -1391,18 +1391,30 @@ async fn accord_counted(m: &crate::mesh::node::MeshHandle, tokens: &[&str]) {
 /// say who prefers whom: both true is the crossing dial.
 #[allow(clippy::too_many_lines)] // one witness, read top to bottom
 async fn two_nodes_exchange(seeds: (u8, u8), net_seed: u64, a_dials_b: bool, b_dials_a: bool) {
-    let net = MemNet::new(net_seed);
     let (a, b) = (real_node(seeds.0).await, real_node(seeds.1).await);
+    exchange_between(&a, &b, net_seed, a_dials_b, b_dials_a).await;
+}
+
+/// [`two_nodes_exchange`] between two nodes already made.
+#[allow(clippy::too_many_lines)] // one witness, read top to bottom
+async fn exchange_between(
+    a: &RealNode,
+    b: &RealNode,
+    net_seed: u64,
+    a_dials_b: bool,
+    b_dials_a: bool,
+) {
+    let net = MemNet::new(net_seed);
     let ma = Mesh::start(mesh_config(
-        &a,
-        layer_of(&net, &a),
+        a,
+        layer_of(&net, a),
         if a_dials_b { vec![b.dest] } else { vec![] },
     ))
     .await
     .unwrap_or_else(|e| panic!("a start refused: {}", e.token()));
     let mb = Mesh::start(mesh_config(
-        &b,
-        layer_of(&net, &b),
+        b,
+        layer_of(&net, b),
         if b_dials_a { vec![a.dest] } else { vec![] },
     ))
     .await
@@ -1430,6 +1442,22 @@ async fn two_nodes_exchange(seeds: (u8, u8), net_seed: u64, a_dials_b: bool, b_d
         )
         .await;
     }
+    // Each bundle the other end serves is an object of its own, applied on its
+    // own: one applied is not all applied.
+    for (m, other) in [(&ma, b), (&mb, a)] {
+        let served = other.store.accord_set(64, 262_144).await.unwrap();
+        let objects: BTreeSet<_> = served.items.iter().filter_map(|i| i.object_id).collect();
+        let applied = || {
+            let t = m.metrics_totals();
+            t.get("mesh_accord_object_applied").copied().unwrap_or(0)
+        };
+        for _ in 0..400 {
+            if applied() >= objects.len() as u64 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
     println!("store_port_live NODE2 keyed={keyed}");
     let (ta, tb) = (ma.metrics_totals(), mb.metrics_totals());
     println!("store_port_live NODE2 a metrics {ta:?}");
@@ -1445,7 +1473,7 @@ async fn two_nodes_exchange(seeds: (u8, u8), net_seed: u64, a_dials_b: bool, b_d
     // accord set the OTHER node's store serves (the rows and the bundle's
     // statements), read through the adapter by statement id. The store is the
     // truth; the counters below say how it got there.
-    for (at_node, other, who) in [(&a, &b, "a"), (&b, &a, "b")] {
+    for (at_node, other, who) in [(a, b, "a"), (b, a, "b")] {
         let served = other.store.accord_set(64, 262_144).await.unwrap();
         assert!(!served.items.is_empty(), "the other serves an accord set");
         assert!(
@@ -1509,7 +1537,7 @@ async fn two_nodes_exchange(seeds: (u8, u8), net_seed: u64, a_dials_b: bool, b_d
         }
     }
     let mut feeds = Vec::new();
-    for (at_node, other) in [(&a, &b), (&b, &a)] {
+    for (at_node, other) in [(a, b), (b, a)] {
         for bytes in [&other.record, &other.route] {
             let sid = at_node.store.id_of(bytes).await.unwrap().unwrap().0;
             assert!(
@@ -1537,6 +1565,161 @@ async fn two_nodes_exchange(seeds: (u8, u8), net_seed: u64, a_dials_b: bool, b_d
     assert_eq!(feeds[0], feeds[1], "both stores hold the same statements");
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
+}
+
+// ---- a node that holds two bundles of one lineage -------------------------
+
+/// The statements of one test bundle as a peer or a host hands them over: the
+/// rows it names, in put order, then its voices.
+fn bundle_statements(
+    c: &ciris_persist::federation::edition2::fixture_genesis::TestCeremonyV2,
+) -> Vec<Arc<[u8]>> {
+    c.rows_in_put_order()
+        .into_iter()
+        .map(|r| Arc::from(&r.statement[..]))
+        .chain(c.voices.iter().map(|v| Arc::from(&v[..])))
+        .collect()
+}
+
+/// The fixture bundle, and a second one that follows it: the same three
+/// holders, two of them signing, one serve seat added.
+fn two_bundles() -> [ciris_persist::federation::edition2::fixture_genesis::TestCeremonyV2; 2] {
+    use ciris_persist::federation::edition2::fixture_genesis::{bundle_v2, later_v2};
+    let first = bundle_v2();
+    let mut seats = first.spec.serve_nodes.clone();
+    seats.push(seats.iter().max().unwrap() + 1);
+    let second = later_v2(first, &first.spec.holders, &seats, &first.spec.holders[..2]);
+    [first.clone(), second]
+}
+
+/// [`real_node`] that holds `bundles` and no other, each put through the
+/// port's own object door, the first under the anchor a host configures.
+async fn real_node_with(
+    seed_byte: u8,
+    bundles: &[ciris_persist::federation::edition2::fixture_genesis::TestCeremonyV2],
+) -> RealNode {
+    ciris_persist::federation::edition2::genesis::add_test_attestation_root(
+        ciris_persist::federation::edition2::fixture_genesis::mock_attestation_root_der(),
+    );
+    // A production node's reader starts at the genesis its build bakes in; here
+    // that is the first fixture bundle.
+    ciris_persist::federation::edition2::genesis::set_test_reader_anchor(bundles[0].object_id);
+    let (live, signer) = open_pre_genesis_with_signer(seed_byte).await;
+    let Live { store, dir } = live;
+    let store = store.with_anchor(bundles[0].anchor());
+    for (i, c) in bundles.iter().enumerate() {
+        let out = store
+            .apply_object_impl(&PeerRef::new("urn:test:host"), &bundle_statements(c))
+            .await
+            .expect("the door answers");
+        assert_eq!(out, PutOutcome::Admitted, "bundle {i}");
+    }
+    let valid: Vec<[u8; 32]> = bundles.iter().map(|c| c.object_id).collect();
+    assert_eq!(in_force(&store).await, valid, "every bundle reads valid");
+    real_node_on(Live { store, dir }, signer, seed_byte, "node").await
+}
+
+/// `n`'s own route reads, and reads usable.
+async fn own_route_reads(n: &RealNode, when: &str) {
+    let at = i64::try_from(now_ms()).unwrap() + 1_000;
+    let own = n
+        .store
+        .node_route(&PeerRef::new(&n.key), at)
+        .await
+        .expect("the own route reads");
+    assert!(matches!(own, RouteAnswer::Usable { .. }), "{when}: {own:?}");
+}
+
+/// Whether `n` holds every statement of `c`.
+async fn holds_bundle(
+    n: &RealNode,
+    c: &ciris_persist::federation::edition2::fixture_genesis::TestCeremonyV2,
+) -> bool {
+    for st in bundle_statements(c) {
+        let id = ciris_persist::federation::edition2::receipts::statement_id_of(&st).unwrap();
+        if !n.store.has(&StatementId(id)).await.unwrap() {
+            return false;
+        }
+    }
+    true
+}
+
+/// A node that holds a bundle and the one that follows it starts, reads its
+/// own route, links to a second node that holds both, and the two exchange
+/// their rows.
+#[test]
+fn node_a_node_holding_two_bundles_starts_links_and_exchanges_rows() {
+    crate::mesh::wire::blob::tests::in_test_anchor_child_of(
+        module_path!(),
+        "node_a_node_holding_two_bundles_starts_links_and_exchanges_rows",
+        || async {
+            let bundles = two_bundles();
+            let a = real_node_with(0x71, &bundles).await;
+            let b = real_node_with(0x72, &bundles).await;
+            for n in [&a, &b] {
+                own_route_reads(n, "before the start").await;
+                for c in &bundles {
+                    assert!(holds_bundle(n, c).await);
+                }
+            }
+            exchange_between(&a, &b, 71, true, false).await;
+        },
+    );
+}
+
+/// The same with one bundle: the fixture is no reason for a difference.
+#[test]
+fn node_a_node_holding_one_bundle_starts_links_and_exchanges_rows() {
+    crate::mesh::wire::blob::tests::in_test_anchor_child_of(
+        module_path!(),
+        "node_a_node_holding_one_bundle_starts_links_and_exchanges_rows",
+        || async {
+            let bundles = &two_bundles()[..1];
+            let a = real_node_with(0x73, bundles).await;
+            let b = real_node_with(0x74, bundles).await;
+            own_route_reads(&a, "before the start").await;
+            exchange_between(&a, &b, 73, true, false).await;
+        },
+    );
+}
+
+/// A running node that holds one bundle takes the one that follows it from a
+/// peer, over the link. Its own route still reads, the link still carries rows
+/// both ways, and it starts again on the store that now holds both.
+#[test]
+fn node_a_running_node_takes_a_second_bundle_and_starts_again() {
+    crate::mesh::wire::blob::tests::in_test_anchor_child_of(
+        module_path!(),
+        "node_a_running_node_takes_a_second_bundle_and_starts_again",
+        || async {
+            let bundles = two_bundles();
+            let a = real_node_with(0x75, &bundles).await;
+            let b = real_node_with(0x76, &bundles[..1]).await;
+            assert!(!holds_bundle(&b, &bundles[1]).await);
+            exchange_between(&a, &b, 75, true, false).await;
+            assert!(holds_bundle(&b, &bundles[1]).await, "it came over the link");
+            own_route_reads(&b, "with the second bundle").await;
+            // Both start again on the stores that now hold both, and link again.
+            let net = MemNet::new(76);
+            let ma = Mesh::start(mesh_config(&a, layer_of(&net, &a), vec![]))
+                .await
+                .unwrap_or_else(|e| panic!("a starts again: {}", e.token()));
+            let mb = Mesh::start(mesh_config(&b, layer_of(&net, &b), vec![a.dest]))
+                .await
+                .unwrap_or_else(|e| panic!("b starts again: {}", e.token()));
+            let mut up = false;
+            for _ in 0..100 {
+                up = ma.knows_peer(&PeerRef::new(&b.key)) && mb.knows_peer(&PeerRef::new(&a.key));
+                if up {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(up, "the link keys at both ends again");
+            ma.shutdown(Duration::from_secs(2)).await;
+            mb.shutdown(Duration::from_secs(2)).await;
+        },
+    );
 }
 
 /// One node dials the other (no crossing link): the link keys, each reads the

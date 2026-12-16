@@ -38,12 +38,12 @@ use ciris_persist::ask::chunks::{
     DEFAULT_CHUNK_BYTES,
 };
 use ciris_persist::ask::produce::{Pen, RoomVoice};
-use ciris_persist::federation::edition2::produce::signer_identity;
+use ciris_persist::federation::edition2::produce::signer_pen;
 use ciris_verify_core::transparency::SignedTreeHead;
 
 use super::super::{
-    audience_answer, AdoptItem, AdoptOutcome, Arc, EngineRowId, PeerRef, PersistStore, PortError,
-    ReadAnswer, RefusalName, RowId, WaitKind, AUDIENCE_WAITING,
+    audience_answer, port_error, AdoptItem, AdoptOutcome, Arc, EngineRowId, PeerRef, PersistStore,
+    PortError, ReadAnswer, RefusalName, RowId, WaitKind, AUDIENCE_WAITING,
 };
 use super::{
     kernel_link, plane_error, slice_plain, verdict_of, BLOB_NOT_HELD, BLOB_NOT_SERVED,
@@ -618,9 +618,10 @@ impl PersistStore {
             .engine
             .composite_signer("custody_ack")
             .map_err(|_| PortError::Unavailable(BLOB_NO_SIGNER.to_owned()))?;
-        let (kid, iss) = signer_identity(signer)
+        // A key bound under an identity signs as that identity (CC 2.6.1.7).
+        let (kid, iss) = signer_pen(self.dir().as_ref(), signer, false)
             .await
-            .map_err(|_| PortError::Unavailable(BLOB_NO_SIGNER.to_owned()))?;
+            .map_err(|e| port_error(&e))?;
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
