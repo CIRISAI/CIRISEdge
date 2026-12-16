@@ -59,13 +59,16 @@ use ciris_persist::ask::reads::{
     feed_item, may_show_address as engine_may_show_address, node_routes_changed_since,
     FeedClass as EngineFeedClass, NodesAt, ReadError, RouteAnswer as EngineRoute, ShowError,
 };
+use ciris_persist::ask::root::ReaderAcks;
 use ciris_persist::ask::route::{
     route_of as engine_route_of, NodeRoute as EngineNodeRoute, RouteChange,
 };
 use ciris_persist::ask::route_read::{nodes_at, route_of_node, RouteReadError};
 use ciris_persist::encrypted_kv::{EncryptedKVStore, KVError, XChaChaKvStore};
 use ciris_persist::engine::Engine;
-use ciris_persist::federation::edition2::genesis::Anchor;
+use ciris_persist::federation::edition2::genesis::{
+    baked_statements, check_genesis_offer, reader_anchor, Anchor, PlacedSeat, BAKED_BUNDLES,
+};
 use ciris_persist::federation::edition2::ingest::{ReplicatedStatementOutcome, StatementOutcome};
 use ciris_persist::federation::edition2::names::RowId as EngineRowId;
 use ciris_persist::federation::edition2::receipts::statement_id_of;
@@ -260,6 +263,8 @@ pub struct PersistStore {
     uncounted: AtomicU64,
     destination_ambiguous: AtomicU64,
     get_for_peer_unservable: AtomicU64,
+    bootstrap_built_in: AtomicU64,
+    bootstrap_no_bundle: AtomicU64,
     blobs: blobs::BlobState,
 }
 
@@ -294,6 +299,13 @@ pub struct PersistCounters {
     /// (a causal past over its limit, a statement that does not decode). The
     /// peer sees the same Miss.
     pub store_port_get_for_peer_unservable: u64,
+    /// Bootstrap reads answered with the seats of the bundle this build
+    /// carries, because the store could not name the seats in force.
+    pub store_port_bootstrap_built_in: u64,
+    /// Bootstrap reads answered empty because the store holds no genesis
+    /// bundle: its import at first open was refused, or the host opened it
+    /// without one.
+    pub store_port_bootstrap_no_bundle: u64,
 }
 
 impl PersistStore {
@@ -320,6 +332,8 @@ impl PersistStore {
             uncounted: AtomicU64::new(0),
             destination_ambiguous: AtomicU64::new(0),
             get_for_peer_unservable: AtomicU64::new(0),
+            bootstrap_built_in: AtomicU64::new(0),
+            bootstrap_no_bundle: AtomicU64::new(0),
             blobs: blobs::BlobState::default(),
         }
     }
@@ -352,12 +366,51 @@ impl PersistStore {
             store_port_get_for_peer_unservable: self
                 .get_for_peer_unservable
                 .load(Ordering::Relaxed),
+            store_port_bootstrap_built_in: self.bootstrap_built_in.load(Ordering::Relaxed),
+            store_port_bootstrap_no_bundle: self.bootstrap_no_bundle.load(Ordering::Relaxed),
         }
     }
 
     fn dir(&self) -> Arc<dyn FederationDirectory> {
         self.engine.federation_directory()
     }
+
+    /// This node's reader: which of the genesis bundles it holds it has
+    /// accepted (`None`: it accepted none, and reads by the one its build
+    /// starts from). A store can hold two; the pins and seats a node acts by
+    /// are those of the bundle it accepted. Read at each call and never kept:
+    /// an acceptance must count at the next read.
+    async fn root_reader(&self) -> Result<Option<ReaderAcks>, RouteReadError> {
+        Ok(self.engine.node_root_reader().await?)
+    }
+
+    /// Count an empty dial set that is empty because no genesis bundle is
+    /// held, and say so once: a device whose import failed can reach no seat,
+    /// and nothing else here would tell.
+    async fn note_no_bundle(&self) {
+        let Ok(g) = self.engine.genesis_in_force().await else {
+            return;
+        };
+        if !g.is_held() && self.bootstrap_no_bundle.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                short = g.held,
+                "the store holds no genesis bundle in force, so there is no seat to dial: its \
+                 import at first open was refused, or the host opened the store without one"
+            );
+        }
+    }
+}
+
+/// The seats of the genesis bundle this build carries, read without a store.
+/// `None` where the node does not start from that bundle: the host configured
+/// an anchor that does not root it, so its seats are another federation's.
+fn built_in_seats(anchor: Option<&Anchor>) -> Option<Vec<PlacedSeat>> {
+    let starts_from = anchor.cloned().unwrap_or_else(reader_anchor);
+    let (_, bytes) = BAKED_BUNDLES.first()?;
+    let statements = baked_statements(bytes)?;
+    let now = std::time::SystemTime::now().into();
+    let placed = check_genesis_offer(&statements, Some(&starts_from), now).ok()?;
+    Some(placed.into_iter().next()?.seats)
 }
 
 /// The namespace the sealed store keeps edge's state under.
@@ -1561,11 +1614,12 @@ impl PersistStore {
     /// here. For another node's route the statements stay what the store
     /// holds for that route (its row), since only the own hello needs the
     /// closure. A route row is always the node's own, so an owned node needs
-    /// no special case.
+    /// no special case. `reader` is the one `r` was read by.
     async fn admission_set_of_route(
         &self,
         r: &EngineNodeRoute,
         at_ms: i64,
+        reader: Option<&ReaderAcks>,
     ) -> Result<Closure, PortError> {
         let dir = self.dir();
         if dir.node_key_id().is_some_and(|k| k == r.node_key) {
@@ -1573,7 +1627,7 @@ impl PersistStore {
                 dir.as_ref(),
                 &r.node_key,
                 at_ms,
-                None,
+                reader,
                 &BTreeSet::new(),
             )
             .await
@@ -2474,12 +2528,12 @@ impl StorePort for PersistStore {
     }
 
     async fn serve_seats(&self) -> Result<Vec<PeerRef>, PortError> {
-        let g = self
+        let seats = self
             .engine
-            .genesis_in_force()
+            .seats_in_force_for_node()
             .await
             .map_err(|e| PortError::Unavailable(format!("serve_seats: {e}")))?;
-        Ok(g.seats()
+        Ok(seats
             .iter()
             .map(|s| PeerRef::new(&s.identity_ref))
             .collect())
@@ -2561,13 +2615,36 @@ impl StorePort for PersistStore {
 
     async fn bootstrap_hints(&self) -> Result<BootstrapHints, PortError> {
         use ciris_verify_core::edition2::fedcode::Hint;
-        let seats = self
-            .engine
-            .canonical_bootstrap_hints()
-            .await
-            .map_err(|e| PortError::Unavailable(format!("bootstrap_hints: {e}")))?;
+        let seats = match self.engine.seats_in_force_for_node().await {
+            Ok(seats) => seats,
+            // Whom to dial is asked before anything else is known: with no
+            // answer a new device could reach nobody, so the seats its build
+            // carries are named instead.
+            Err(e) => {
+                let Some(seats) = built_in_seats(self.anchor.as_ref()) else {
+                    return Err(PortError::Unavailable(format!("bootstrap_hints: {e}")));
+                };
+                self.bootstrap_built_in.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    seats = seats.len(),
+                    "the store could not name the seats in force; dialling the built-in bundle's"
+                );
+                seats
+            }
+        };
+        if seats.is_empty() {
+            self.note_no_bundle().await;
+        }
         let mut out = BootstrapHints::default();
-        for (seat, hint) in seats {
+        let hints = seats.into_iter().flat_map(|s| {
+            let seat = s.identity_ref;
+            s.dial_hints.into_iter().map(move |h| (seat.clone(), h))
+        });
+        for (seat, hint) in hints {
+            // A hint of a kind no reader knows is skipped, not counted.
+            if matches!(hint, Hint::Unknown { .. }) {
+                continue;
+            }
             let (kind, host, port) = match hint {
                 Hint::Tcp { host, port } => (BootstrapKind::Tcp, host, port),
                 Hint::Udp { host, port } => (BootstrapKind::Udp, host, port),
@@ -2612,10 +2689,18 @@ impl StorePort for PersistStore {
 
     async fn node_route(&self, node: &PeerRef, at_ms: i64) -> Result<RouteAnswer, PortError> {
         let dir = self.dir();
-        match route_of_node(dir.as_ref(), &node.0, at_ms, None).await {
-            Ok(a) => match route_class(a) {
+        let read = async {
+            let reader = self.root_reader().await?;
+            let a = route_of_node(dir.as_ref(), &node.0, at_ms, reader.as_ref()).await?;
+            Ok((a, reader))
+        };
+        match read.await {
+            Ok((a, reader)) => match route_class(a) {
                 RouteClass::Usable { route, pinned } => {
-                    match self.admission_set_of_route(&route, at_ms).await? {
+                    match self
+                        .admission_set_of_route(&route, at_ms, reader.as_ref())
+                        .await?
+                    {
                         Closure::Route(route) => Ok(RouteAnswer::Usable {
                             route: *route,
                             pinned,
@@ -2695,7 +2780,11 @@ impl StorePort for PersistStore {
 
     async fn node_at(&self, destination: &[u8; 16], at_ms: i64) -> Result<NodeAtAnswer, PortError> {
         let dir = self.dir();
-        match nodes_at(dir.as_ref(), *destination, at_ms, None).await {
+        let read = async {
+            let reader = self.root_reader().await?;
+            nodes_at(dir.as_ref(), *destination, at_ms, reader.as_ref()).await
+        };
+        match read.await {
             Ok(n) => Ok(nodes_answer(&n, &self.destination_ambiguous)),
             Err(e) => route_wait_of(&e).map_or_else(
                 || Err(route_read_error(&e)),

@@ -951,11 +951,16 @@ async fn open_pre_genesis(seed_byte: u8) -> Live {
 
 /// [`open_pre_genesis`], and the composite signer the engine opened with.
 pub(super) async fn open_pre_genesis_with_signer(seed_byte: u8) -> (Live, Arc<LocalSigner>) {
+    open_pre_genesis_with_seeds(seed_byte, seed_byte.wrapping_add(100)).await
+}
+
+/// [`open_pre_genesis_with_signer`], each half of the key from its own seed.
+async fn open_pre_genesis_with_seeds(seed_byte: u8, pqc_byte: u8) -> (Live, Arc<LocalSigner>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let seed = dir.path().join("seed.bin");
     let pqc = dir.path().join("pqc.bin");
     std::fs::write(&seed, [seed_byte; 32]).unwrap();
-    std::fs::write(&pqc, [seed_byte.wrapping_add(100); 32]).unwrap();
+    std::fs::write(&pqc, [pqc_byte; 32]).unwrap();
     let signer = Arc::new(
         LocalSigner::from_config(&LocalSignerConfig {
             key_id: format!("live-pre-{seed_byte}"),
@@ -1592,19 +1597,29 @@ fn two_bundles() -> [ciris_persist::federation::edition2::fixture_genesis::TestC
     [first.clone(), second]
 }
 
-/// [`real_node`] that holds `bundles` and no other, each put through the
-/// port's own object door, the first under the anchor a host configures.
+/// [`real_node`] that holds `bundles` and no other ([`live_with`]).
 async fn real_node_with(
     seed_byte: u8,
     bundles: &[ciris_persist::federation::edition2::fixture_genesis::TestCeremonyV2],
 ) -> RealNode {
+    let (live, signer) = open_pre_genesis_with_signer(seed_byte).await;
+    let live = live_with(live, bundles).await;
+    real_node_on(live, signer, seed_byte, "node").await
+}
+
+/// `live`, opened before genesis, holding `bundles` and no other, each put
+/// through the port's own object door, the first under the anchor a host
+/// configures.
+async fn live_with(
+    live: Live,
+    bundles: &[ciris_persist::federation::edition2::fixture_genesis::TestCeremonyV2],
+) -> Live {
     ciris_persist::federation::edition2::genesis::add_test_attestation_root(
         ciris_persist::federation::edition2::fixture_genesis::mock_attestation_root_der(),
     );
     // A production node's reader starts at the genesis its build bakes in; here
     // that is the first fixture bundle.
     ciris_persist::federation::edition2::genesis::set_test_reader_anchor(bundles[0].object_id);
-    let (live, signer) = open_pre_genesis_with_signer(seed_byte).await;
     let Live { store, dir } = live;
     let store = store.with_anchor(bundles[0].anchor());
     for (i, c) in bundles.iter().enumerate() {
@@ -1616,7 +1631,7 @@ async fn real_node_with(
     }
     let valid: Vec<[u8; 32]> = bundles.iter().map(|c| c.object_id).collect();
     assert_eq!(in_force(&store).await, valid, "every bundle reads valid");
-    real_node_on(Live { store, dir }, signer, seed_byte, "node").await
+    Live { store, dir }
 }
 
 /// `n`'s own route reads, and reads usable.
@@ -1718,6 +1733,176 @@ fn node_a_running_node_takes_a_second_bundle_and_starts_again() {
             assert!(up, "the link keys at both ends again");
             ma.shutdown(Duration::from_secs(2)).await;
             mb.shutdown(Duration::from_secs(2)).await;
+        },
+    );
+}
+
+/// The node of `store` accepts `c`, which it holds, by the engine's own verb.
+/// `seat` is a seat of `c`.
+async fn accept_bundle(
+    store: &PersistStore,
+    seat: &str,
+    c: &ciris_persist::federation::edition2::fixture_genesis::TestCeremonyV2,
+) {
+    let list: Vec<Vec<u8>> = bundle_statements(c).iter().map(|s| s.to_vec()).collect();
+    let got = store.engine.add_canonical(seat, &list).await;
+    let got = got.unwrap_or_else(|e| panic!("the node accepts the bundle: {e}"));
+    assert_eq!(got.0, c.object_id);
+}
+
+/// The seats `store` serves by, and the seats it would dial, each sorted.
+async fn seats_read(store: &PersistStore) -> [Vec<PeerRef>; 2] {
+    let mut serve = store.serve_seats().await.expect("the seats read");
+    let hints = store.bootstrap_hints().await.expect("the hints read");
+    assert!(hints.skipped.is_empty(), "{:?}", hints.skipped);
+    let mut dial: Vec<PeerRef> = hints.hints.into_iter().map(|h| h.seat).collect();
+    serve.sort();
+    dial.sort();
+    [serve, dial]
+}
+
+fn seats_of(
+    c: &ciris_persist::federation::edition2::fixture_genesis::TestCeremonyV2,
+) -> [Vec<PeerRef>; 2] {
+    let mut s: Vec<PeerRef> = c
+        .seats
+        .iter()
+        .map(|s| PeerRef::new(&s.identity_ref))
+        .collect();
+    s.sort();
+    [s.clone(), s]
+}
+
+/// Two nodes hold the same two bundles; one accepts the second. Would catch a
+/// read that goes by the newest bundle held, and one that goes by the first
+/// whatever the node accepted. The second adds a seat, whose key has two
+/// bindings at one destination: the one the bundle pins and a rival. The
+/// node that accepted it reads the pinned one, and finds the seat at the
+/// destination; to the other the two contest, and nobody is there.
+///
+/// The change shows in the same open store, at the next read. That is the
+/// store's answer alone: a running link layer takes its seat connections when
+/// it is built, and opens none to an added seat until it is built again.
+#[test]
+fn store_port_live_the_pins_and_seats_are_those_of_the_accepted_bundle() {
+    crate::mesh::wire::blob::tests::in_test_anchor_child_of(
+        module_path!(),
+        "store_port_live_the_pins_and_seats_are_those_of_the_accepted_bundle",
+        || async {
+            use ciris_persist::federation::edition2::fixture_genesis::reseat_xwing_v2;
+            let bundles = two_bundles();
+            let [first, second] = &bundles;
+            let a = real_node_with(0x77, &bundles).await;
+            let b = real_node_with(0x78, &bundles).await;
+            let added = second
+                .seats
+                .iter()
+                .find(|s| !first.seats.iter().any(|f| f.seed == s.seed))
+                .expect("the second bundle adds a seat");
+            let seat = PeerRef::new(&added.identity_ref);
+            // Another binding of the seat's key, signed by it, in no bundle held.
+            let other = reseat_xwing_v2(second, added.seed, 1, &first.spec.holders[..2]);
+            let rival = other.seats.iter().find(|s| s.seed == added.seed).unwrap();
+            assert_ne!(rival.binding.row_id, added.binding.row_id);
+            let at = i64::try_from(now_ms()).unwrap() + 1_000;
+            for n in [&a, &b] {
+                let put = n
+                    .store
+                    .put(Arc::from(&rival.binding.statement[..]), None)
+                    .await;
+                assert_eq!(put.unwrap(), PutOutcome::Admitted, "the rival binding");
+                assert_eq!(seats_read(&n.store).await, seats_of(first), "none accepted");
+            }
+
+            accept_bundle(&a.store, &added.identity_ref, second).await;
+
+            assert_eq!(seats_read(&a.store).await, seats_of(second));
+            let got = a.store.node_route(&seat, at).await.unwrap();
+            let RouteAnswer::Usable { route, pinned } = got else {
+                panic!("the accepted bundle pins the seat's route: {got:?}");
+            };
+            assert!(pinned);
+            assert_eq!(route.row_id, RowId(added.binding.row_id));
+            let dest = route.destination_hash;
+            assert_eq!(
+                a.store.node_at(&dest, at).await.unwrap(),
+                NodeAtAnswer::One(seat.clone())
+            );
+
+            assert_eq!(seats_read(&b.store).await, seats_of(first));
+            assert_eq!(
+                b.store.node_route(&seat, at).await.unwrap(),
+                RouteAnswer::Contested(2)
+            );
+            assert_eq!(
+                b.store.node_at(&dest, at).await.unwrap(),
+                NodeAtAnswer::None
+            );
+            // A seat of both bundles is pinned for both nodes.
+            for n in [&a, &b] {
+                let s = PeerRef::new(&first.seats[0].identity_ref);
+                let got = n.store.node_route(&s, at).await.unwrap();
+                assert!(
+                    matches!(got, RouteAnswer::Usable { pinned: true, .. }),
+                    "{got:?}"
+                );
+            }
+        },
+    );
+}
+
+/// A seat's own node, its binding replaced by the second bundle. Would catch a
+/// hello built on one bundle's pin while the route is read by another's, and
+/// an answer kept from before the acceptance: its route and every statement it
+/// greets a stranger with follow the bundle it has accepted.
+#[test]
+fn store_port_live_a_seats_own_hello_follows_the_bundle_it_accepted() {
+    crate::mesh::wire::blob::tests::in_test_anchor_child_of(
+        module_path!(),
+        "store_port_live_a_seats_own_hello_follows_the_bundle_it_accepted",
+        || async {
+            use ciris_persist::federation::edition2::fixture_genesis::{
+                bundle_v2, reseat_xwing_v2,
+            };
+            let first = bundle_v2().clone();
+            let seed = first.seats[0].seed;
+            let second = reseat_xwing_v2(&first, seed, 1, &first.spec.holders[..2]);
+            let bundles = [first, second];
+            // The fixture's key of this seed (`test_key`).
+            let (live, _signer) = open_pre_genesis_with_seeds(seed.wrapping_add(100), seed).await;
+            let live = live_with(live, &bundles).await;
+            let key = bundles[0].seats[0].identity_ref.clone();
+            assert_eq!(
+                live.store.engine.local_derived_key_id().await.unwrap(),
+                key,
+                "the node is the seat"
+            );
+            let at = i64::try_from(now_ms()).unwrap() + 1_000;
+            for (accepted, c) in bundles.iter().enumerate() {
+                if accepted == 1 {
+                    accept_bundle(&live.store, &key, c).await;
+                }
+                let got = live
+                    .store
+                    .node_route(&PeerRef::new(&key), at)
+                    .await
+                    .unwrap();
+                let RouteAnswer::Usable { route, pinned } = got else {
+                    panic!("bundle {accepted}: {got:?}");
+                };
+                assert!(pinned, "bundle {accepted}");
+                assert_eq!(route.row_id, RowId(c.seats[0].binding.row_id), "{accepted}");
+                assert_eq!(*route.transit_xwing_pubkey, c.seats[0].transit_xwing_pubkey);
+                let held =
+                    |c: &ciris_persist::federation::edition2::fixture_genesis::TestCeremonyV2| {
+                        route
+                            .statements
+                            .iter()
+                            .any(|s| s.bytes[..] == c.seats[0].binding.statement[..])
+                    };
+                assert!(held(c), "the hello carries the binding in force");
+                assert!(!held(&bundles[1 - accepted]), "and not the other");
+            }
         },
     );
 }
@@ -2509,6 +2694,17 @@ async fn store_port_live_bootstrap_hints_are_the_genesis_seats_and_empty_before_
     let live = open(0x7b).await;
     let got = live.store.bootstrap_hints().await.expect("answers");
     assert!(!got.hints.is_empty(), "the baked genesis has seat hints");
+    // A brand-new store: nothing is accepted, and the hints are the built-in
+    // bundle's, each seat with its address, read from the store.
+    assert!(live
+        .store
+        .engine
+        .node_root_reader()
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(got, built_in_hints());
+    assert_eq!(live.store.counters().store_port_bootstrap_built_in, 0);
     assert!(got
         .hints
         .iter()
@@ -2516,6 +2712,74 @@ async fn store_port_live_bootstrap_hints_are_the_genesis_seats_and_empty_before_
     let pre = open_pre_genesis(0x7c).await;
     let got = pre.store.bootstrap_hints().await.expect("answers");
     assert!(got.hints.is_empty() && got.skipped.is_empty());
+    // Empty, and not silently: no bundle is held, and that is counted.
+    assert_eq!(pre.store.counters().store_port_bootstrap_no_bundle, 1);
+    assert_eq!(pre.store.counters().store_port_bootstrap_built_in, 0);
+    assert_eq!(live.store.counters().store_port_bootstrap_no_bundle, 0);
+}
+
+/// The hints of the bundle this build carries, from its own bytes.
+fn built_in_hints() -> crate::store_port::BootstrapHints {
+    use crate::store_port::{BootstrapHint, BootstrapHints, BootstrapKind};
+    use ciris_persist::federation::edition2::genesis::{check_baked_bundle, BAKED_BUNDLES};
+    use ciris_verify_core::edition2::fedcode::Hint;
+    let placed = check_baked_bundle(BAKED_BUNDLES[0].1, std::time::SystemTime::now().into())
+        .expect("the built-in bundle reads valid");
+    let mut out = BootstrapHints::default();
+    for s in &placed[0].seats {
+        for h in &s.dial_hints {
+            let Hint::Tcp { host, port } = h else {
+                panic!("a hint this helper does not read: {h:?}");
+            };
+            out.hints.push(BootstrapHint {
+                seat: PeerRef::new(&s.identity_ref),
+                kind: BootstrapKind::Tcp,
+                host: host.clone(),
+                port: *port,
+            });
+        }
+    }
+    out
+}
+
+/// Would catch a device left with nobody to dial because its store could not
+/// say which seats are in force. The store here holds two bundles of a lineage
+/// its node does not start from and accepted neither: the seats are undecided.
+/// The dial set is then the built-in bundle's, and it is counted. The seats to
+/// replicate by are not guessed: no answer keeps the whole diff, and a wrong
+/// one would narrow it. A host that configured another federation's anchor is
+/// not sent to the built-in seats.
+#[test]
+fn store_port_live_undecided_seats_fall_back_to_the_built_in_dial_set() {
+    crate::mesh::wire::blob::tests::in_test_anchor_child_of(
+        module_path!(),
+        "store_port_live_undecided_seats_fall_back_to_the_built_in_dial_set",
+        || async {
+            use ciris_persist::federation::edition2::genesis::{
+                set_test_reader_anchor, Anchor, BAKED_GENESIS_OBJECT_ID,
+            };
+            let (live, _signer) = open_pre_genesis_with_signer(0x7f).await;
+            let live = live_with(live, &two_bundles()).await;
+            // The node starts from the built-in bundle, which is not held.
+            let built_in = hex::decode(BAKED_GENESIS_OBJECT_ID).unwrap();
+            set_test_reader_anchor(built_in.try_into().unwrap());
+            let plain = live.store.reopened();
+            assert!(plain.engine.seats_in_force_for_node().await.is_err());
+            assert_eq!(plain.bootstrap_hints().await.unwrap(), built_in_hints());
+            assert_eq!(plain.counters().store_port_bootstrap_built_in, 1);
+            assert!(matches!(
+                plain.serve_seats().await,
+                Err(PortError::Unavailable(_))
+            ));
+            let other = live.store.reopened();
+            let other = other.with_anchor(Anchor::ObjectId(two_bundles()[0].object_id));
+            assert!(matches!(
+                other.bootstrap_hints().await,
+                Err(PortError::Unavailable(_))
+            ));
+            assert_eq!(other.counters().store_port_bootstrap_built_in, 0);
+        },
+    );
 }
 
 /// CIRISEdge#1131: the adapter names what the required-set rule reads. Would
