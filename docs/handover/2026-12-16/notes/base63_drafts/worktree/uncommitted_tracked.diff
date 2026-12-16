@@ -1,0 +1,284 @@
+diff --git a/src/mesh/wire/blob/tests.rs b/src/mesh/wire/blob/tests.rs
+index b8aa1bc5..ecaff956 100644
+--- a/src/mesh/wire/blob/tests.rs
++++ b/src/mesh/wire/blob/tests.rs
+@@ -5,6 +5,8 @@
+ //! frames and the pacer's sent units from one to the other. Time is tokio's
+ //! paused clock.
+
++mod receipt_tests;
++
+ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ use std::sync::Mutex;
+
+@@ -660,11 +662,27 @@ async fn a_cancelled_pull_ends_cancelled() {
+ /// and pump their frames. Returns how many frames reached x and y.
+ #[allow(clippy::similar_names)] // x and y are the two ends
+ fn connect(
++    x: &Node,
++    y: &Node,
++    handles: (u64, u64),
++    stop: &Arc<AtomicBool>,
++) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
++    connect_told(x, y, handles, stop, Arc::new(|_, _, _| true))
++}
++
++/// Is told each blob frame a pump carries (from whom, to whom, the frame) and
++/// says whether it arrives.
++type Told = Arc<dyn Fn(&PeerRef, &PeerRef, &BlobFrame) -> bool + Send + Sync>;
++
++/// [`connect`] whose frames are told to `told` as they cross.
++fn connect_told(
+     x: &Node,
+     y: &Node,
+     (hx, hy): (u64, u64),
+     stop: &Arc<AtomicBool>,
++    told: Told,
+ ) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
++    let (px, py) = (x.peer.clone(), y.peer.clone());
+     let (lx, ly) = (LinkHandle(hx), LinkHandle(hy));
+     let (tx_x, rx_x) = mpsc::channel(256);
+     let (tx_y, rx_y) = mpsc::channel(256);
+@@ -719,7 +737,10 @@ fn connect(
+                 while let Ok(f) = r.rx.try_recv() {
+                     if let Frame::Blob(bf) = f {
+                         n.fetch_add(1, Ordering::Relaxed);
+-                        r.to.on_frame(r.to_link, Some(r.from_peer.clone()), bf);
++                        let to = if r.from_peer == px { &py } else { &px };
++                        if told(&r.from_peer, to, &bf) {
++                            r.to.on_frame(r.to_link, Some(r.from_peer.clone()), bf);
++                        }
+                     }
+                 }
+                 let sent = r.egress.sent_since(r.seen);
+@@ -727,7 +748,10 @@ fn connect(
+                     if q.link == r.from_link {
+                         if let Some(Frame::Blob(bf)) = unit_frame(q) {
+                             n.fetch_add(1, Ordering::Relaxed);
+-                            r.to.on_frame(r.to_link, Some(r.from_peer.clone()), bf);
++                            let to = if r.from_peer == px { &py } else { &px };
++                            if told(&r.from_peer, to, &bf) {
++                                r.to.on_frame(r.to_link, Some(r.from_peer.clone()), bf);
++                            }
+                         }
+                     }
+                 }
+diff --git a/src/store_port/persist.rs b/src/store_port/persist.rs
+index 781196d1..1385b9a2 100644
+--- a/src/store_port/persist.rs
++++ b/src/store_port/persist.rs
+@@ -3679,6 +3679,8 @@ mod live_person;
+ #[cfg(test)]
+ pub(crate) mod live_tree;
+ #[cfg(test)]
++pub(crate) mod live_two_devices;
++#[cfg(test)]
+ mod live_voice;
+
+ #[cfg(test)]
+diff --git a/src/store_port/persist/blobs.rs b/src/store_port/persist/blobs.rs
+index d5d56351..87ddfdd6 100644
+--- a/src/store_port/persist/blobs.rs
++++ b/src/store_port/persist/blobs.rs
+@@ -751,7 +751,7 @@ impl PersistStore {
+
+     /// This node's own key, as the store names it (the identity-ref its
+     /// statements carry as `iss`).
+-    async fn own_key(&self) -> Result<String, PortError> {
++    pub(super) async fn own_key(&self) -> Result<String, PortError> {
+         self.engine
+             .local_derived_key_id()
+             .await
+diff --git a/src/store_port/persist/live_holders.rs b/src/store_port/persist/live_holders.rs
+index 40189bc2..c6007fdb 100644
+--- a/src/store_port/persist/live_holders.rs
++++ b/src/store_port/persist/live_holders.rs
+@@ -32,17 +32,17 @@ use ciris_persist::signing::{LocalSigner, LocalSignerConfig};
+ use ciris_persist::Engine;
+ use sha2::{Digest, Sha256};
+
+-const ROOM: GroupKind = GroupKind::Community;
++pub(crate) const ROOM: GroupKind = GroupKind::Community;
+
+ /// A key with no store of its own: a person's, a node's or a room key.
+-struct Key {
+-    signer: Arc<LocalSigner>,
++pub(crate) struct Key {
++    pub(crate) signer: Arc<LocalSigner>,
+     public: CompositePublicKey,
+-    pen: Pen,
++    pub(crate) pen: Pen,
+ }
+
+ impl Key {
+-    async fn new(seed: u8) -> Self {
++    pub(crate) async fn new(seed: u8) -> Self {
+         // The seed files are read once, here.
+         let dir = tempfile::tempdir().expect("temp dir");
+         let (ed, pq) = (dir.path().join("ed.bin"), dir.path().join("pq.bin"));
+@@ -67,14 +67,14 @@ impl Key {
+     }
+
+     /// This key speaking as `voice`: `iss` the voice, `kid` its own.
+-    fn speaking_as(&self, voice: &str) -> Pen {
++    pub(crate) fn speaking_as(&self, voice: &str) -> Pen {
+         Pen {
+             kid: self.pen.kid,
+             iss: voice.to_owned(),
+         }
+     }
+
+-    async fn sign(&self, d: &Draft) -> Vec<u8> {
++    pub(crate) async fn sign(&self, d: &Draft) -> Vec<u8> {
+         let sig = self.signer.sign_composite(&d.sig_structure).await;
+         d.assemble(sig.expect("a software key signs"))
+     }
+@@ -122,12 +122,13 @@ impl Key {
+     }
+ }
+
+-fn row(st: &[u8]) -> RowId {
++pub(crate) fn row(st: &[u8]) -> RowId {
+     RowId::of_statement(st).expect("a row")
+ }
+
+-async fn keep(store: &Engine, what: &str, sts: &[&Vec<u8>]) {
++async fn keep(store: &Engine, kept: &mut Vec<Vec<u8>>, what: &str, sts: &[&Vec<u8>]) {
+     for st in sts {
++        kept.push((*st).clone());
+         let out = store.put_edition2_statement(st, None).await;
+         out.unwrap_or_else(|e| panic!("{what} is kept: {e}"));
+     }
+@@ -154,24 +155,32 @@ async fn bind_in_room(by: &Key, voice: &str, node: &Key, group: &str, at: u64) -
+ /// posted in it. Device one has room key `ra` (the first key of Alice's voice)
+ /// and node `na`; device two has room key `rk` (a further key of the same
+ /// voice) and node `np`. Bob has room key `rb` and node `nb`.
+-struct Room {
++pub(crate) struct Room {
+     store: Engine,
+-    group: String,
+-    ra: Key,
+-    rk: Key,
+-    na: Key,
+-    np: Key,
+-    nb: Key,
++    /// Every statement the room is made of, in the order it was kept.
++    pub(crate) statements: Vec<Vec<u8>>,
++    pub(crate) group: String,
++    pub(crate) ra: Key,
++    pub(crate) rk: Key,
++    /// Bob's room key, the first key of his voice, and its head.
++    pub(crate) rb: Key,
++    pub(crate) bob_head: RowId,
++    pub(crate) na: Key,
++    pub(crate) np: Key,
++    pub(crate) nb: Key,
++    /// The roster head a content row of the room names.
++    pub(crate) head: RowId,
+     /// The roster heads that seat `ra` and `rk` in Alice's voice.
+-    first_head: RowId,
+-    second_head: RowId,
++    pub(crate) first_head: RowId,
++    pub(crate) second_head: RowId,
+     file: RowId,
+ }
+
+ impl Room {
+     /// `s` is the first of nine seeds no other test uses.
+     #[allow(clippy::too_many_lines)] // one room, read top to bottom
+-    async fn new(s: u8) -> Self {
++    pub(crate) async fn new(s: u8) -> Self {
++        let mut kept = Vec::new();
+         let store_key = Key::new(s).await;
+         let store = Engine::with_signer_pre_genesis(store_key.signer.clone(), "sqlite::memory:")
+             .await
+@@ -197,7 +206,7 @@ impl Room {
+             (&np, "node"),
+             (&nb, "node"),
+         ] {
+-            keep(&store, "a key record", &[&k.record(ty).await]).await;
++            keep(&store, &mut kept, "a key record", &[&k.record(ty).await]).await;
+         }
+         let first_record = ra.room_record(&group, &alice, None, 900).await;
+         let bob_record = rb.room_record(&group, &bob, None, 900).await;
+@@ -271,6 +280,7 @@ impl Room {
+         let seated = ra.sign(&seated).await;
+         keep(
+             &store,
++            &mut kept,
+             "the room",
+             &[
+                 &first_record,
+@@ -312,12 +322,18 @@ impl Room {
+         let added = ra.sign(&add).await;
+         let joined = further_voice(&added, &rk.pen).expect("the key's voice");
+         let joined = rk.sign(&joined).await;
+-        keep(&store, "the second key", &[&second_record, &added, &joined]).await;
++        keep(
++            &store,
++            &mut kept,
++            "the second key",
++            &[&second_record, &added, &joined],
++        )
++        .await;
+
+         // Each device's node, bound in the room by that device's own room key.
+         for (by, voice, node) in [(&ra, va, &na), (&rk, va, &np), (&rb, vb, &nb)] {
+             let [o, n] = bind_in_room(by, voice, node, &group, 2_200).await;
+-            keep(&store, "an in-room binding", &[&o, &n]).await;
++            keep(&store, &mut kept, "an in-room binding", &[&o, &n]).await;
+         }
+
+         let digest = format!("sha256:{}", hex::encode(Sha256::digest([s; 64])));
+@@ -345,13 +361,17 @@ impl Room {
+         .expect("a private file row");
+         let sig = rb.signer.sign_composite(blind.sig_structure()).await;
+         let file = blind.assemble(sig.expect("a software key signs"));
+-        keep(&store, "the file row", &[&file]).await;
++        keep(&store, &mut kept, "the file row", &[&file]).await;
+         let (file, second_head) = (row(&file), row(&added));
+         Self {
+             store,
++            statements: kept,
+             group,
++            head: row(&seated),
+             ra,
+             rk,
++            rb,
++            bob_head,
+             na,
+             np,
+             nb,
+diff --git a/src/store_port/persist/live_voice.rs b/src/store_port/persist/live_voice.rs
+index da5e52b5..c694be68 100644
+--- a/src/store_port/persist/live_voice.rs
++++ b/src/store_port/persist/live_voice.rs
+@@ -1033,12 +1033,9 @@ async fn voice_key_a_grant_signed_by_an_added_room_key_concludes_only_citing_its
+     ))
+     .await;
+     let nodes = [&s.na, &s.nbob, &s.np];
+-    // The phone's node is owned in the room by RK, under RK's own `iss`.
+-    // (Persist reads the binding's author as the member: a binding RK signs
+-    // with `iss` Alice's voice reads as standing through the voice's FIRST
+-    // key, and the voice pass then hands the host an empty signer roster.)
+-    let (bind_p, bind_p_node) =
+-        in_room_binding(&s.rk, &s.rk.pen.iss, &s.np, &s.group, now_ms()).await;
++    // The phone's node is owned in the room by Alice's voice, RK signing for
++    // it, as Server's node signs it.
++    let (bind_p, bind_p_node) = in_room_binding(&s.rk, &s.va, &s.np, &s.group, now_ms()).await;
+     for to in nodes {
+         put_all(to, "the phone's in-room binding", &[&bind_p, &bind_p_node]).await;
+     }
+@@ -1857,10 +1854,8 @@ async fn second_device_receipt(seeds: [u8; 8], net_seed: u64, binding_late: bool
+     // The phone's key joins Alice's voice and owns the phone's node in the
+     // room. The phone holds those rows; Bob's node holds none of them yet.
+     let adds = phone_add(&s.p, &s.ra, &s.rk, &s.xk, &s.group, &s.head_a, s.base).await;
+-    // RK owns the node under its own reference, as persist's second-device
+-    // witness does (`tests/blob_gate_private_room.rs`): the gates read the keys
+-    // a node holds a private room's content under from that row's author.
+-    let (bind, bind_node) = in_room_binding(&s.rk, &s.rk.pen.iss, np, &s.group, now_ms()).await;
++    // RK binds the node speaking as Alice's voice, as Server's node signs it.
++    let (bind, bind_node) = in_room_binding(&s.rk, &s.va, np, &s.group, now_ms()).await;
+     for st in adds.iter().chain([&bind, &bind_node]) {
+         put_kept(np, "the phone's own rows", st).await;
+     }

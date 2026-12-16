@@ -1,0 +1,14 @@
+fix(blob): a file that comes just after a scan is fetched in seconds
+
+What a node is owed is read at most once per 30 s, so a photo whose row came
+just after a scan waited that long. A file row admitted by replication now asks
+for one scan 1.5 s later: at most three an interval, and none after one that
+found nothing owed.
+
+The row's family is read off the facts the session already decodes for the
+required-set rule, so an admitted row costs one string comparison and no
+decode. A seat has no such rule and decodes nothing there, so it takes no early
+scan and pays nothing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_019ZeGbSpgraZpqhmKGnART2

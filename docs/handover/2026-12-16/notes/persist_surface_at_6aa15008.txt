@@ -1,0 +1,189 @@
+# Persist paths named in CIRISEdge 6aa15008 production source (excluding tests/ and benches/)
+ciris_persist::ask::accord
+ciris_persist::ask::accord::AccordError
+ciris_persist::ask::accord::AccordItem
+ciris_persist::ask::accord::accord_set
+ciris_persist::ask::admit::identity_types_of
+ciris_persist::ask::admit::lacks
+ciris_persist::ask::admit::VoiceReading
+ciris_persist::ask::admit::VoiceReading::Proven
+ciris_persist::ask::admit::VoiceReading::Waiting
+ciris_persist::ask::audience
+ciris_persist::ask::audience::may_receive
+ciris_persist::ask::audience::MayReceive::No
+ciris_persist::ask::audience::MayReceive::Yes
+ciris_persist::ask::blobs
+ciris_persist::ask::blobs::cut_if_withdrawn
+ciris_persist::ask::blobs::own_receipt
+ciris_persist::ask::blobs::PARK_MAX_BYTES
+ciris_persist::ask::chunks
+ciris_persist::ask::chunks::ChunkAt
+ciris_persist::ask::chunks::FilePlan
+ciris_persist::ask::chunks::Holders
+ciris_persist::ask::chunks::plan_file
+ciris_persist::ask::chunks::PlannedFile
+ciris_persist::ask::chunks::StreamKey
+ciris_persist::ask::disclosures::DisclosureError
+ciris_persist::ask::disclosures::DisclosureError::Rows
+ciris_persist::ask::disclosures::Fetched
+ciris_persist::ask::disclosures::KeepOutcome
+ciris_persist::ask::hello
+ciris_persist::ask::hello::AdmissionItem
+ciris_persist::ask::key_grants
+ciris_persist::ask::key_grants::concluded_grants_to
+ciris_persist::ask::key_grants::unreached
+ciris_persist::ask::mls
+ciris_persist::ask::moderation
+ciris_persist::ask::person::NodeAnswersFor
+ciris_persist::ask::produce
+ciris_persist::ask::produce::FileBody
+ciris_persist::ask::produce::key_grant
+ciris_persist::ask::produce::mls
+ciris_persist::ask::produce::mls::KEM_XWING_PUBKEY_LEN
+ciris_persist::ask::produce::Pen
+ciris_persist::ask::reads
+ciris_persist::ask::reads::NodeAtHit
+ciris_persist::ask::route
+ciris_persist::ask::route_read
+ciris_persist::ask::rows
+ciris_persist::ask::rows::decode_statement
+ciris_persist::ask::rows::Error
+ciris_persist::ask::rows::Error::Directory
+ciris_persist::ask::rows::Error::PastLimit
+ciris_persist::ask::rows::load_row
+ciris_persist::ask::seats
+ciris_persist::ask::seats::AskError
+ciris_persist::ask::seats::AskError::Waiting
+ciris_persist::ask::seats::ConcludedRoom
+ciris_persist::ask::seats::Member
+ciris_persist::ask::seats::owner_reading
+ciris_persist::canonicalize_envelope_for_signing
+ciris_persist::encrypted_kv
+ciris_persist::Engine
+ciris_persist::engine::BackendDispatch
+ciris_persist::engine::BackendDispatch::Sqlite
+ciris_persist::engine::Engine
+ciris_persist::federation
+ciris_persist::federation::admission::MEMBER_ROLE_FOUNDER
+ciris_persist::federation::attestation_apply::AttestationRefusalReason
+ciris_persist::federation::blobs::BlobError
+ciris_persist::federation::custody_ack::CustodyState
+ciris_persist::federation::edition2::contact
+ciris_persist::federation::edition2::door::raw_payload
+ciris_persist::federation::edition2::emit
+ciris_persist::federation::edition2::emit::Draft
+ciris_persist::federation::edition2::emit::family_of_dimension
+ciris_persist::federation::edition2::emit::key_record_draft
+ciris_persist::federation::edition2::emit::KEY_RECORD_FAMILY
+ciris_persist::federation::edition2::fixture_occurrence
+ciris_persist::federation::edition2::fixture_switch
+ciris_persist::federation::edition2::fixture_switch::key_revocation
+ciris_persist::federation::edition2::genesis::Anchor
+ciris_persist::federation::edition2::genesis::GenesisAdmission
+ciris_persist::federation::edition2::group::CommunityFounding
+ciris_persist::federation::edition2::group_id::derive_group_id
+ciris_persist::federation::edition2::ingest
+ciris_persist::federation::edition2::ingest::ReplicatedStatementOutcome
+ciris_persist::federation::edition2::ingest::statement_kid
+ciris_persist::federation::edition2::ingest::StatementOutcome
+ciris_persist::federation::edition2::names::RowId
+ciris_persist::federation::edition2::names::RowId::of_statement
+ciris_persist::federation::edition2::occurrence
+ciris_persist::federation::edition2::produce
+ciris_persist::federation::edition2::produce::composite_public_key
+ciris_persist::federation::edition2::produce::signer_identity
+ciris_persist::federation::edition2::receipts::statement_id_of
+ciris_persist::federation::edition2::store
+ciris_persist::federation::edition2::store::placement_of
+ciris_persist::federation::erasable
+ciris_persist::federation::erasable::BlindDraft
+ciris_persist::federation::erasable::DisclosureSet
+ciris_persist::federation::erasable::split
+ciris_persist::federation::types
+ciris_persist::federation::types::CommunityMember
+ciris_persist::federation::types::identity_type
+ciris_persist::present::k5
+ciris_persist::present::k5::blob
+ciris_persist::present::k5::blob::Verdict
+ciris_persist::present::k5::mls::CommitHead
+ciris_persist::present::k5::planes
+ciris_persist::present::mls
+ciris_persist::present::PresentError
+ciris_persist::present::PRow
+ciris_persist::signing
+ciris_persist::signing::LocalSigner
+ciris_persist::trust_scoring
+
+# grouped use-statements (need manual expansion)
+src/rooms/mls/rows.rs:23:use ciris_persist::federation::erasable::{BlindDraft, DisclosureSet};
+src/store_port/persist.rs:51:use ciris_persist::ask::accord::{accord_set, AccordError, AccordKind, AccordSet};
+src/store_port/persist.rs:53:use ciris_persist::ask::audience::{
+src/store_port/persist.rs:57:use ciris_persist::ask::hello::{route_admission_set, AdmissionSet, HelloError};
+src/store_port/persist.rs:58:use ciris_persist::ask::reads::{
+src/store_port/persist.rs:62:use ciris_persist::ask::route::{
+src/store_port/persist.rs:65:use ciris_persist::ask::route_read::{nodes_at, route_of_node, RouteReadError};
+src/store_port/persist.rs:66:use ciris_persist::encrypted_kv::{EncryptedKVStore, KVError, XChaChaKvStore};
+src/store_port/persist.rs:69:use ciris_persist::federation::edition2::ingest::{ReplicatedStatementOutcome, StatementOutcome};
+src/store_port/persist.rs:72:use ciris_persist::federation::edition2::store::{ServedStatement, StatementCursor};
+src/store_port/persist.rs:74:use ciris_persist::federation::{Error as EngineError, FederationDirectory};
+src/store_port/persist.rs:88:use ciris_persist::federation::edition2::contact::{
+src/store_port/persist.rs:125:    use ciris_persist::federation::edition2::ingest::{
+src/store_port/persist.rs:924:        use ciris_persist::ask::seats::{room_member, AskError, Member};
+src/store_port/persist.rs:1022:        use ciris_persist::ask::seats::{node_member, AskError, NodeStanding as Ns};
+src/store_port/persist.rs:1052:        use ciris_persist::ask::rows::{load_row, Loaded};
+src/store_port/persist.rs:1070:        use ciris_persist::ask::seats::{room_of_key, AskError};
+src/store_port/persist.rs:1086:        use ciris_persist::ask::seats::{concluded_room, group_text, AskError};
+src/store_port/persist.rs:1186:        use ciris_persist::ask::rows::{load_row, Loaded};
+src/store_port/persist.rs:2340:        use ciris_persist::ask::seats::{devices_of, owner_heads, owner_reading};
+src/store_port/persist.rs:2492:        use ciris_persist::ask::seats::{
+src/store_port/persist.rs:2651:        use ciris_persist::ask::rows::{load_row, Error as RowsError, Loaded};
+src/store_port/persist/blobs.rs:21:use ciris_persist::ask::blobs::{
+src/store_port/persist/blobs.rs:26:use ciris_persist::ask::produce::{Pen, RoomVoice};
+src/store_port/persist/blobs.rs:31:use ciris_persist::federation::{BlobError, BlobStorage};
+src/store_port/persist/blobs.rs:32:use ciris_persist::present::k5::{blob as kblob, copy as kcopy, planes as kplanes};
+src/store_port/persist/blobs.rs:929:        use ciris_persist::present::k5::blob::{Pending, Refusal, Verdict};
+src/store_port/persist/blobs/chunks.rs:34:use ciris_persist::ask::audience::{self, MayReceive};
+src/store_port/persist/blobs/chunks.rs:35:use ciris_persist::ask::blobs::{FileAddress, FileRow};
+src/store_port/persist/blobs/chunks.rs:36:use ciris_persist::ask::chunks::{
+src/store_port/persist/blobs/chunks.rs:40:use ciris_persist::ask::produce::{Pen, RoomVoice};
+src/store_port/persist/live_blobs.rs:5:use ciris_persist::ask::produce::{
+src/store_port/persist/live_blobs.rs:50:    use ciris_persist::ask::chunks::{plan_file, DEFAULT_CHUNK_BYTES};
+src/store_port/persist/live_blobs.rs:648:    use ciris_persist::federation::types::{identity_type, CommunityMember};
+src/store_port/persist/live_blobs.rs:915:    use ciris_persist::ask::produce::{key_record, KeyRecord, RoomKeyFacts};
+src/store_port/persist/live_blobs.rs:944:    use ciris_persist::ask::produce::{further_voice, owner_binding, BindingScope};
+src/store_port/persist/live_blobs.rs:982:    use ciris_persist::ask::produce::{
+src/store_port/persist/live_call.rs:243:    use ciris_persist::ask::produce::{further_voice, owner_binding, BindingScope, Pen};
+src/store_port/persist/live_call.rs:387:    use ciris_persist::ask::produce::{
+src/store_port/persist/live_call.rs:536:    use ciris_persist::ask::chunks::{plan_file, DEFAULT_CHUNK_BYTES};
+src/store_port/persist/live_call.rs:537:    use ciris_persist::ask::produce::{
+src/store_port/persist/live_call.rs:1147:    use ciris_persist::ask::produce::{content_row, ContentFacts, GroupKind, Pen, RoomVoice};
+src/store_port/persist/live_call.rs:1259:    use ciris_persist::federation::edition2::occurrence::{publish_bind, BindTerms, BindTransport};
+src/store_port/persist/live_call.rs:1598:    use ciris_persist::ask::produce::{further_voice, owner_binding, BindingScope, Pen};
+src/store_port/persist/live_call.rs:1692:    use ciris_persist::ask::produce::{
+src/store_port/persist/live_disclosure.rs:15:use ciris_persist::ask::produce::{content_row, ContentFacts, GroupKind, Pen, RoomVoice};
+src/store_port/persist/live_disclosure.rs:18:use ciris_persist::federation::erasable::{self, DisclosureSet};
+src/store_port/persist/live_files.rs:340:    use ciris_persist::ask::produce::{
+src/store_port/persist/live_mls.rs:399:use ciris_persist::ask::produce::{found_room, further_voice, Founder, Founding, GroupKind, Pen};
+src/store_port/persist/live_person.rs:15:use ciris_persist::ask::produce::{further_voice, owner_binding, BindingScope, Pen};
+src/store_port/persist/live_person.rs:326:    use ciris_persist::ask::produce::{owner_binding_for, Addressed};
+src/store_port/persist/live_person.rs:928:    use ciris_persist::signing::{LocalSigner, LocalSignerConfig};
+src/store_port/persist/live_person.rs:982:    use ciris_persist::ask::produce::{
+src/store_port/persist/live_person.rs:987:    use ciris_persist::ask::rows::{load_row, Loaded};
+src/store_port/persist/live_tests.rs:8:use ciris_persist::signing::{LocalSigner, LocalSignerConfig};
+src/store_port/persist/live_tests.rs:297:use ciris_persist::federation::edition2::fixture_occurrence::{put_bind, BindOptions};
+src/store_port/persist/live_tests.rs:298:use ciris_persist::federation::edition2::fixture_switch::{key_record, kid};
+src/store_port/persist/live_tests.rs:497:use ciris_persist::federation::edition2::occurrence::{publish_bind, BindTerms, BindTransport};
+src/store_port/persist/live_tests.rs:739:use ciris_persist::ask::accord::{accord_set, AccordKind};
+src/store_port/persist/live_tests.rs:1780:    use ciris_persist::federation::types::{identity_type, CommunityMember};
+src/store_port/persist/live_tests.rs:1884:    use ciris_persist::ask::produce::{content_row, ContentFacts, GroupKind, Pen, RoomVoice};
+src/store_port/persist/live_voice.rs:37:use ciris_persist::ask::key_grants::{grant_reading, ConcludedBy, GrantReading};
+src/store_port/persist/live_voice.rs:38:use ciris_persist::ask::produce::{
+src/store_port/persist/live_voice.rs:45:use ciris_persist::federation::edition2::emit::{family_of_dimension, key_record_draft, Draft};
+src/store_port/persist/live_voice.rs:47:use ciris_persist::federation::edition2::produce::{composite_public_key, signer_identity};
+src/store_port/persist/live_voice.rs:48:use ciris_persist::signing::{LocalSigner, LocalSignerConfig};
+src/store_port/persist/live_voice.rs:1760:    use ciris_persist::ask::moderation::{roster_vote, VoteState};
+src/store_port/persist/mls.rs:11:use ciris_persist::ask::mls::{MlsError, MlsGroup, MlsState as EngineState, Trees};
+src/store_port/persist/mls.rs:12:use ciris_persist::ask::produce::mls::{
+src/store_port/persist/mls.rs:16:use ciris_persist::ask::produce::{GroupKind, Pen, RoomVoice};
+src/store_port/persist/mls.rs:372:use ciris_persist::ask::rows::{self as prow, Loaded};
+src/store_port/persist/mls.rs:373:use ciris_persist::present::mls::{derive as mls_derive, P_COMMIT, P_KEY_PACKAGE, P_WELCOME};

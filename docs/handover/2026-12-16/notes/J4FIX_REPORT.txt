@@ -1,0 +1,15 @@
+J4FIX report: ~/CIRISEdge-47j4fix, branch s47/disclosures-fix, base 489a6ac8
+Red logs live beside this file (F<n>_red.log); green logs F<n>_green.log.
+
+F1 (review 1): IN PROGRESS
+- src/store_port/persist.rs: disclosure_fault() classifies every persist error get_for_peer can see,
+  every arm of DisclosureError, rows::Error, AudienceError, seats::AskError, accord::AccordError and
+  BlobError named (no wildcard). federation::Error (114 variants) is classified by the same set
+  refusal_from waits on (Backend | PoolExhausted | Unsupported); that one is a matches!, so it has an
+  implicit "else = row answer".
+- get_for_peer_answer(): Transient -> Unavailable (session waits, as before); Row -> Ok(None), i.e. the
+  same Miss as "not for you", plus PersistCounters.store_port_get_for_peer_unservable.
+- Witnesses: store_port_persist_a_row_error_on_a_want_is_a_counted_miss_and_a_store_failure_waits
+  (unit table), driver a_row_the_engine_cannot_serve_is_a_miss_and_the_session_goes_on (Flaky gained
+  an explicit get_for_peer with a row_fault id mapped through the production get_for_peer_answer).
+- Red mutation: the Row arm restored to the pre-fix Unavailable mapping.

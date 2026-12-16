@@ -1,0 +1,21 @@
+CIRISEdge#1125, open items (2026-12-15)
+
+Crossing dial (persist_adapter_a_late_crossing_dial_that_{wins,loses}...):
+- Wins: mesh_peer_handshake_timeout (15 s from Up, src/mesh/peer.rs:1133) on the
+  late link after release, no subcause (mid-handshake). No fold, sessions [1,1]
+  vs [2,2]; ShapedPair::settled() still reads true. The harness holds the dial
+  before inner.dial, so the hold is not counted.
+- Loses: a 199-byte non-cell message after the marks.
+- No inbox involved: each link task awaits its bring-up store queries
+  (Resolve, Apply of Hello rows, Route) inline, src/mesh/peer.rs:3199-3201.
+  Apply goes through persist's write door, one writer connection under one
+  mutex (persist store/sqlite.rs:463-480), which the first link's replication
+  also writes through. Unmeasured: needs a handshake-duration gauge or tracing.
+- Fails about 1 in 2 runs at 4 cores / 32 threads / nice 19, with or without
+  the 372c6ed5 fixes.
+
+Futex hang (gate binary b58b8063, one 8-core run): chunked test ran >20 min,
+two threads left (main + test) in futex_do_wait, no blocking-pool threads,
+so within(120) never fired. ptrace attach is blocked (yama); gdb may trace its
+own child. c1125_gdbrun.sh runs the suite under gdb and dumps all stacks if
+the chunked test has no result after 900 s. One retry did not hang.

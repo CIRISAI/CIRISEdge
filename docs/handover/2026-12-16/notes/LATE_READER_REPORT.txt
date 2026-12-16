@@ -1,0 +1,240 @@
+LATE READER REPORT (s47/disclosures, tree ~/CIRISEdge-47disc, base 1b12b8bd)
+
+== STATUS ==
+2026-12-05 11:45: tree NOT clean at handover: src/mesh/replicate.rs carries an
+uncommitted +56 diff written 11:44:24 (per-session `offered` set, MAX_OFFERED
+8192, token mesh_disclosure_rewant_not_held; re-want skipped to a peer that
+never named the id). Not mine; lead asked who owns it. No edits, no builds by
+me until answered. Read-only review done (below).
+
+== T0: reading the three commits (read-only so far; gates not yet run) ==
+Defects found by reading 1b12b8bd's src/mesh/late_reader.rs:
+
+D1 (HIGH, liveness, new in 6b820151/1b12b8bd): every coalesced store change
+   calls rescan() and restarts from the FRONT. persist's `limit` is statements
+   SCANNED (disclosures.rs:628, edition2_statement_ids_since(cursor, limit)),
+   so a pass reads 8 x 256 = 2048 statements. Under steady churn (any change
+   more often than pass_gap 5 s, e.g. the canonical), every scan restarts
+   before it gets past statement 2048: a wanted row beyond the first 2048
+   statement ids is NEVER listed. And the front 2048 are re-read every 5 s:
+   ~410 statement reads/s (each: edition2_statement + load_row + digests +
+   may_receive) forever under churn. A poll by another name, and a starvation.
+D2 (HIGH, finding 2 not closed): a full book (`rows` 4096) refuses new rows
+   (Full) and rows leave only via retain_seen after a WHOLE scan from the
+   front. With D1 a whole scan never completes under churn, so on a busy node
+   the book never frees anything. Even without D1: 4096 never-resolving rows
+   (persist lets one presenter admit 14,400 rows/day,
+   PER_PEER_SUSTAINED_WRITES_PER_WINDOW) starve every later row for ever.
+D3 (MEDIUM): refund() puts tries back to 0 and last_ms 0; next_due_ms() gives
+   such an entry no due time. A row whose every attempt reaches no one (no
+   session, or after T3 no holder) sits in the book with tries 0 for ever,
+   occupying a place, never Fetch (Fetch needs tries > 0). With no bulk link
+   and a set > 16 KiB: Fetch -> fetch() returns 0 -> falls back to rewant
+   (reaches sessions) -> charged; OK there. But with no sessions at all every
+   listed row is refunded: the book fills with tries-0 rows (D2 again).
+D4 (MEDIUM): the timer arm, when a due time fires on a non-scanning reader,
+   does rescan() + pass() from the front: a single owed retry costs a scan of
+   up to 2048 statements instead of acting on the due row. Due retries are a
+   time-ordered queue in the book, not a reason to scan (finding 4's own fix
+   text).
+D5 (LOW): the wake arm sleeps `sleep_until(at + gap)` INSIDE the select arm:
+   shutdown is not observed during it (up to 5 s).
+D6 (LOW): the per-page `seen` in persist dedups a multi-voice row within a
+   page only; across pages act() is called again for the same row (harmless:
+   TooSoon), but `self.seen` grows to every wanted row in the store with no
+   bound (HashSet<RowId> of all wanted rows in a scan: unbounded memory).
+D7 (LOW, doc): the comment on an_attempt_that_reached_no_one_is_given_back
+   still says "Would catch a book that grows without bound ... least recently
+   used out first" (stale LRU text).
+D8 (witness gap): no test drives run() at all (the rescan-on-change, the
+   coalescing, and "no timer at idle" are only asserted on LateBook/pass).
+   a_row_that_becomes_wanted_behind_the_cursor_is_found_after_a_rescan calls
+   rescan() by hand: it does not show the CHANGE triggers it.
+Gates (fmt, clippy x2, rustdoc -D warnings, token_list, log_citations,
+filters): NOT YET RUN, waiting for a clean tree.
+
+== T1 DESIGN (sent to lead before building) ==
+Two inputs feed one bounded book; the store is read only when something
+changed or an attempt is owed.
+
+Inputs
+ I1 admission feed (new): the late reader keeps its own cursor on the store's
+    admission-order feed (StorePort::since, FeedItem{statement_id, row_id,
+    class}). On an `admitted`/`changed` wake (coalesced, pass_gap) it pages
+    the NEW statements only. For each item:
+      class 2 -> point check: disclosures_wanted_since(Some(id - 1), 1) reads
+                 exactly that statement and lists its row iff wanted now
+                 (a bare row that arrived for a node that already reads it,
+                 or a missing voice that just made a row presentable);
+      class 0/1 (identity/trust; membership/roster/grants/consent: the only
+                 classes that move placement) -> set the LAP MARK.
+    Cost: proportional to churn (one feed item + at most one point check per
+    admitted statement), not to store size.
+ I2 lap: the existing id-order scan, run ONLY when the lap mark is set (and
+    once at start). A mark set while a lap is running does not restart it:
+    the lap continues, wraps at the end, and stops when it reaches the cursor
+    position at which the LAST mark was set. So many changes = one lap, never
+    a restart (fixes D1). Paced: pages_per_pass per pass_gap.
+Book (replaces LateBook; no "Full" state, no retain_seen)
+ Q queue   VecDeque<RowId>+HashSet, cap Q=256. Discovered, not yet tried.
+           Backpressure, never loss: a page (lap or admission) is read only
+           when the queue has room for a whole page's worth of rows; else the
+           cursor stays put. Filled round-robin from {admissions, lap,
+           re-entries} so no input starves another.
+ A active  HashMap<RowId,{tries u8, window_start, next_due}> + BTreeSet
+           (due,row), cap A=64 (server) / 16 (phone, config). First try at
+           once; then at +gap, +2gap; then the row leaves active (always,
+           after <= 3 tries: reached or not). Before each try one point check
+           (statements_of + disclosures_wanted_since(id-1,1)): a row no longer
+           wanted (set arrived, tombstone, withdrawal) leaves at once, so
+           retain_seen and whole scans are not needed to empty the book.
+ S spent   HashMap<RowId,{level u8, until}> + VecDeque by `until`. A row that
+           used its tries stays until until = window_start + 24h * 2^level
+           (level 0..3, so 1, 2, 4, 8 days: a row that never resolves costs
+           3 tries per up to 8 days). At `until` the row is point-checked:
+           still wanted -> re-enters Q with level+1; else forgotten.
+           Cap H. When full, the entry with the earliest `until` among those
+           whose window START is > 24 h ago is forgotten (it is outside the
+           (a) window, so a later re-discovery never breaks (a)). H is sized
+           so a row inside its 24 h is never the one forgotten:
+           H >= rows that can complete in 24 h = A * 24h / (2*gap) = A*360.
+ No session at all (host reports 0 sessions): nothing is activated; Q waits;
+ a links-changed wake resumes. Not charged, not refunded: no refund state.
+Bounds
+ (a) a row is tried only from A; it enters A only from Q; it enters Q only if
+     not in A or S; it leaves S for Q only after >= 24h. So <= 3 tries/24h,
+     whatever the number of wanted rows.
+ (b) throughput T = A/(2*gap) rows: A=64, gap=2 min -> 16 rows/min, 23,040
+     rows/day. A wanted row waits at most (rows ahead of it in Q and in the
+     input it came from) / (T/3) (round-robin share). With one hostile
+     presenter at persist's sustained cap (14,400 rows/day) the queue stays
+     bounded and a new row is tried within (Q+A)/(T - 14,400/day) ~ 53 min;
+     with K hostile presenters exceeding T the delay grows with their
+     backlog (linear in N/T). That is the honest limit without per-source
+     fairness; see follow-up F1.
+ (c) bytes: Q 256*~80 B = 20 KiB; A 64*~150 B = 10 KiB; S <= H = 23,040 *
+     ~90 B = ~2.1 MiB (A=16: 5,760 -> ~0.5 MiB). Lap/admission cursors 2*48 B.
+     No per-scan `seen` set (D6 removed).
+ (d) tries 2 and 3 are Fetch (bulk link, up to 3 peers that may read it);
+     a fetch that reached no peer falls back to the re-want in the same try.
+     The row is in A for its tries regardless of any other row: a > 16 KiB
+     set always reaches the fetch.
+ (e) idle = no change and nothing owed: Q empty, A empty, S's next `until`
+     is the only timer (one point check when it falls due). No timer reads
+     the store otherwise; the lap runs only after a class 0/1 admission.
+Attacker with N never-resolving rows: costs this node 3 tries/row per
+24h*2^level (decaying to per 8 days), ~90 B/row for at most H rows, and
+delays honest rows by at most N/(T/3) (FIFO, id-hash order within a lap).
+Follow-ups (persist/other owners)
+ F1 fairness by source: persist's wanted feed returning the row's signer (or
+    room) would let Q be round-robin per source; then N hostile rows from one
+    source delay another source's row by at most one turn.
+ F2 a narrower lap trigger: persist naming whether an admission changed THIS
+    node's placement (a placement generation) would make the lap fire only on
+    our own binding/roster/seat/grant rows, not every class 0/1 admission.
+ F3 a feed tail read (StorePort, j4fix's file): the admission cursor must
+    start at the tail at boot; without it the boot pages the feed from None
+    once (paced), at S feed items.
+
+== T3 notes (re-want targeting) ==
+No state in my files records which peer named or sent an id. RowBook
+(driver.rs) records families only; persist records no presenter. The
+uncommitted per-session `offered` window (8192 newest named ids) is
+over-restrictive: a session pages its feed from cursor None, so on a peer with
+more than 8192 statements the old row's id is evicted by later Haves; the
+re-want then reaches no one, though the peer holds the row.
+Proposal: target by audience instead of by holding. Only a peer that may
+read the row can present its set (sets are served only under may_receive ==
+Yes, so a non-reader never holds one), and a peer in the audience already
+knows the roster that made this node a reader. So: re-want / fetch only to
+peers p with store.may_receive(p, id) == Yes. Leaks nothing new, loses
+nothing. Needs: the rewant message to carry its target peers, and the
+driver to drop one not addressed to its ctx.peer (driver.rs, j4fix's);
+NodeLateHost computes targets from live attributed sessions and returns the
+number actually addressed (so a try is charged only if someone was asked).
+
+== T1 DESIGN, REVISED PER LEAD (approved with five changes) ==
+1 lap mark: only when this node's reading-rights fingerprint changes
+  (indexed reads: ownership bindings about me, live owner, person keys,
+  membership rows about those keys), read once per coalesced wake that
+  carried a class 0/1 feed item. Needs a store method (asked lead). Roster
+  rows seating me with no membership row: node_member per group:roster item
+  if the room is cheaply known, else F2.
+2 boot: admission cursor starts at the feed tail (PersistStore: now_us - 60 s,
+  no persist call); one boot lap covers what is held. MemStore: no tail,
+  fallback pages from None, counted.
+3 point check behind one port-level helper; test pins persist's
+  "limit counts statements scanned".
+4 spent: flat 24 h window, 3 tries: now, +gap, +~1 h (third rides the spent
+  queue's due time, no active slot held). A links-changed wake with a
+  may-read peer may take a remaining try early; never a fourth.
+5 T3 by audience, last, after the lead merges j4fix's driver change
+  (per-session bounded channel, try_send). Until then the host call is
+  shaped rewant_to(peer, ids) -> taken.
+
+== ASKS FOR PERSIST ==
+F1 the wanted feed names each row's signer (or room), for per-source fairness.
+F2 one indexed read that changes exactly when this node's reading rights
+   change (rooms_of without its roster Scan, or a rights generation).
+P  point read: "persist: add `disclosures_wanted(me, row) -> Option<bool>`
+   (the private `wanted()` made public) so edge's point check stops leaning
+   on disclosures_wanted_since counting statements scanned."
+
+== T0 GATES ON ba756a90 (as committed; logs in s47-disc/t0_*.log) ==
+fmt --check: clean.
+clippy default: FAIL, clippy wide: FAIL, same two errors (manual_contains)
+  src/mesh/late_reader.rs:607 and :610 (test of 6b820151).
+rustdoc -D warnings (wide features): only the known
+  src/mesh/wire/disclosure.rs:5 BlobFrame::DiscFetch (lead's fix); none in mine.
+token_list check: STALE, two tokens unregistered:
+  mesh_disclosure_late_book_full (1b12b8bd), mesh_disclosure_rewant_not_held
+  (ba756a90).
+log_citations check: ok.
+tests (late_reader live_disclosure mesh::node:: mesh::replicate::, lib,
+  transport-reticulum mesh-harness test-anchor): 247 passed, 0 failed.
+ba756a90's driver.rs hunk (j4fix's file) for the merge: adds `pub struct
+  Rewant { ids, reply: mpsc::UnboundedSender<u32> }` after DriverPulse
+  (~line 417); DriverConfig.rewants and Driver.rewants become
+  broadcast::Sender<Rewant>; the rewant select arm (~line 921) destructures
+  Rewant, counts ids with self.session.is_offered, replies the count.
+  node.rs NodeLateHost::rewant waits up to 1 s for the replies (a deadline).
+
+== PROGRESS 13:xx ==
+- ea367663: git revert ba756a90, whole, own commit (driver.rs back to base;
+  token mesh_disclosure_rewant_not_held gone with it).
+- Lead rulings taken: reading_rights_fingerprint + feed_tail as the two
+  additive StorePort methods (end of trait and of the persist impl); gaps
+  stated in docs (roster with no membership row; newly held bundle); every
+  interim cites #1073; feed_tail doc corrected (persist stamps max(now,
+  last+1): never misses; may re-check, paced).
+
+== THE LIVE LATE-READER FAILURE (3/10 on one core at 9d6b028f) ==
+Cause (by reading, witnessed by a unit test): PeerSession::on_want_again
+skipped any id for which known_want() was true. known_want includes
+`checking` / `owed_checking`: the id the peer's Have just named, while the
+store is asked whether it is held. In the live witness B holds the row bare
+and A's first Have names it, so B's session is checking it exactly when the
+late reader's first re-wants land (the session just came up). The re-want
+was dropped with no count, but the broadcast's receiver count said
+"reached", so the late reader charged the try. Old book: 3 tries spaced
+gap_ms = 300 ms in the test, the first two (and the third, fetch with no bulk
+link yet -> fallback re-want) all land during session start-up: all three
+spent within about a second, then Capped for 24 h. The harness's
+store_changed afterwards only meets Capped. B never recovers: "never true:
+B holds the set" after the wait. The loss needs the re-want to land between
+the Have and the store's Held answer: an ordering window, wider on one core.
+Witness: replicate.rs a_re_want_that_lands_while_its_id_is_checked_is_sent_after_the_check
+(red log: s47-disc/red_rewant_checked.log).
+By construction now: (1) the session holds a re-want that lands during the
+check and sends it when the store answers held (not held: the ordinary want
+covers it); (2) a re-want while the link is down is counted, never silent;
+(3) the late reader charges a try only when a session listens (no listener:
+the row is not spent, the reader waits for a link or a listener); (4) the
+tries are spread (now, +gap, +1 h), so start-up cannot burn a window.
+Remaining loss after T3's merge: a session that takes the list and then
+loses its link; that costs one try, and the next comes at +gap or +1 h.
+- 1caa6c1e: cherry-picked the lead's doc-link fix (526251a2).
+- RED (kept): s47-disc/red_rewant_checked.log: the witness fails "held: true,
+  left: []": no Want after the check answered held. Fix applied
+  (replicate.rs: rewant_checked set, bounded LATE_ONCE_MAX, token
+  mesh_disclosure_rewant_after_check; link-down re-wants counted dropped).

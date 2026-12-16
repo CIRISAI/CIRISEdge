@@ -1,0 +1,5 @@
+f9dacc61806f09401e7de7c767f9471e2c5024a8 test(store_port): who holds a private room's file, by the key that confirmed it
+154eae423866c42f686bbb56f6905b189c2f5650 feat(store_port): a node reads routes and seats by the bundle it accepted
+5c862a64cbeaf96f892bd8df48c9c6aa3db2bb14 build: run on persist 63.1 (36b5bc72, not yet released)
+a1133cb65957af71e16071a210dff5309331de14 wip: build against persist 63.1, receipts signed as the bound identity
+2f1d26f33267b342d5cfcb5403e551bf723929c7 fix(call): a rejoin over a held link carries media both ways (#1148)

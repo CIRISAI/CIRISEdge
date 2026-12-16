@@ -1,0 +1,13 @@
+CIRISEdge#1154, MeshHandle::hold_owed(bool): plan only, no code. Own commit, after the #1153 series and the second fault.
+
+- Own AtomicBool in the blob plane. hold_pulls (load ladder; holds new HOST pulls) keeps its meaning.
+- Held: no owed scan starts (regular, early, link-up, start) and no automatic pull starts. The result of a scan
+  already running when the switch goes on is dropped.
+- Running pulls with no entry in `hosts` end with a named reason through cancel_pull (comes with blob_patch.py).
+  Stored chunks stay. A pull a host joined goes on. A host pull opened while held starts as usual.
+- Release: exactly one scan, only on a real change from held to not held.
+- Gauge (switch is on), counter (pulls it ended). State is not kept over a restart.
+- For Server: it frees no space; receipts for files already held are still signed.
+Tests: an opened file comes while held; a running automatic pull ends by name and goes on from its stored chunks after
+the release; exactly one scan after the release; a file row that arrives while held starts nothing until the release;
+a joined pull goes on.

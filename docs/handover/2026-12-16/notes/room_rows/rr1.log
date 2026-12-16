@@ -1,0 +1,380 @@
+prune: ~/edge-wt-1131/target: 211 unused build units, freed 0.5 GB (unused > 3 d; or beyond the newest 3 per crate and idle > 2 h)
+grace-sched: 110049-f45c48 queued: edge:room rows, peak 8 GB (declared), cap 9.5 GB, critical
+grace-sched: 110049-f45c48 waits: memory: needs 9.5 GB for its cap and 8.0 GB plus the 6 GB floor for its expected peak, 8.3 GB projected free once running jobs reach their peaks; expected to start in about 1 min, when persist:persist-commit-hook-small ends
+grace-sched: 110049-f45c48 running (cap 9.5 GB, KSM merge on): cargo test --lib --features transport-reticulum mesh-harness test-anchor -- --nocapture --test-threads=1 room_rows_
+   Compiling libc v0.2.189
+   Compiling syn v2.0.119
+   Compiling syn v3.0.3
+   Compiling zeroize_derive v1.5.0
+   Compiling getrandom v0.2.17
+   Compiling getrandom v0.4.3
+   Compiling zeroize v1.9.0
+   Compiling num-traits v0.2.19
+   Compiling generic-array v0.14.7
+   Compiling serde_core v1.0.229
+   Compiling serde_derive v1.0.229
+   Compiling rand_core v0.6.4
+   Compiling crypto-common v0.1.7
+   Compiling serde v1.0.229
+   Compiling synstructure v0.13.2
+   Compiling hybrid-array v0.4.13
+   Compiling parking_lot_core v0.9.12
+   Compiling parking_lot v0.12.5
+   Compiling mio v1.2.2
+   Compiling errno v0.3.14
+   Compiling signal-hook-registry v1.4.8
+   Compiling crypto-common v0.2.2
+   Compiling socket2 v0.6.5
+   Compiling tokio-macros v2.7.1
+   Compiling displaydoc v0.2.6
+   Compiling tokio v1.53.3
+   Compiling block-buffer v0.10.4
+   Compiling digest v0.10.7
+   Compiling zerofrom-derive v0.1.7
+   Compiling block-buffer v0.12.1
+   Compiling yoke-derive v0.8.2
+   Compiling zerofrom v0.1.8
+   Compiling futures-macro v0.3.33
+   Compiling zmij v1.0.23
+   Compiling futures-util v0.3.33
+   Compiling zerocopy v0.8.55
+   Compiling yoke v0.8.3
+   Compiling digest v0.11.3
+   Compiling zerocopy-derive v0.8.55
+   Compiling block-padding v0.3.3
+   Compiling zerovec-derive v0.11.3
+   Compiling tracing-attributes v0.1.31
+   Compiling zerovec v0.11.6
+   Compiling tracing v0.1.44
+   Compiling inout v0.1.4
+   Compiling cipher v0.4.4
+   Compiling hashbrown v0.17.1
+   Compiling curve25519-dalek-derive v0.1.1
+   Compiling indexmap v2.14.0
+   Compiling toml_edit v0.19.15
+   Compiling tinystr v0.8.3
+   Compiling num-integer v0.1.46
+   Compiling icu_locale_core v2.2.0
+   Compiling der v0.8.1
+   Compiling proc-macro-crate v1.3.1
+   Compiling potential_utf v0.1.5
+   Compiling zerotrie v0.2.4
+   Compiling curve25519-dalek v4.1.3
+   Compiling ring v0.17.14
+   Compiling thiserror v2.0.21
+   Compiling icu_collections v2.2.0
+   Compiling crypto-bigint v0.7.7
+   Compiling icu_provider v2.2.0
+   Compiling num-bigint v0.4.8
+   Compiling hmac v0.12.1
+   Compiling thiserror-impl v2.0.21
+   Compiling getrandom v0.3.4
+   Compiling rand v0.10.2
+   Compiling icu_properties_data v2.2.0
+   Compiling icu_normalizer_data v2.2.0
+   Compiling serde_json v1.0.151
+   Compiling spki v0.8.0
+   Compiling aes v0.8.4
+   Compiling sha2 v0.10.9
+   Compiling pkcs8 v0.11.0
+   Compiling icu_properties v2.2.0
+   Compiling icu_normalizer v2.2.0
+   Compiling hkdf v0.12.4
+   Compiling httparse v1.10.1
+   Compiling sec1 v0.8.1
+   Compiling nix v0.26.4
+   Compiling idna_adapter v1.2.2
+   Compiling ed25519-dalek v2.2.0
+   Compiling x25519-dalek v2.0.1
+   Compiling cbc v0.1.2
+   Compiling ppv-lite86 v0.2.21
+   Compiling tokio-util v0.7.20
+   Compiling universal-hash v0.5.1
+   Compiling rustls-pki-types v1.15.0
+   Compiling h2 v0.4.21
+   Compiling idna v1.1.0
+   Compiling elliptic-curve v0.14.1
+   Compiling primefield v0.14.0
+   Compiling hmac v0.13.0
+   Compiling signature v3.0.0
+   Compiling curve25519-dalek v5.1.0
+   Compiling enumflags2_derive v0.7.12
+   Compiling thiserror v1.0.69
+   Compiling heapless v0.8.0
+   Compiling libcrux-traits v0.0.9
+   Compiling enumflags2 v0.7.12
+   Compiling rfc6979 v0.6.0
+   Compiling wnaf v0.14.1
+   Compiling hyper v1.11.0
+   Compiling zvariant_derive v3.15.2
+   Compiling num-rational v0.4.2
+   Compiling num-iter v0.1.46
+   Compiling futures-executor v0.3.33
+   Compiling module-lattice v0.2.3
+   Compiling num-complex v0.4.6
+   Compiling thiserror-impl v1.0.69
+   Compiling crossbeam-utils v0.8.22
+   Compiling rustls v0.23.46
+   Compiling hyper-util v0.1.20
+   Compiling rustix v1.1.4
+   Compiling darling_core v0.20.11
+   Compiling zvariant v3.15.2
+   Compiling num v0.4.3
+   Compiling futures v0.3.33
+   Compiling const-random-macro v0.1.16
+   Compiling primeorder v0.14.0
+   Compiling ecdsa v0.17.0
+   Compiling shake v0.1.0
+   Compiling url v2.5.9
+   Compiling rustls-webpki v0.103.16
+   Compiling polyval v0.6.2
+   Compiling rand_chacha v0.3.1
+   Compiling sha3 v0.11.0
+   Compiling sha2 v0.11.0
+   Compiling kem v0.3.0
+   Compiling asn1-rs-derive v0.5.1
+   Compiling aead v0.5.2
+   Compiling ahash v0.8.12
+   Compiling libcrux-macros v0.0.4
+   Compiling asn1-rs-impl v0.2.0
+   Compiling leviculum-core v0.34.0+ciris.6 (https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc52)
+   Compiling asn1-rs v0.6.2
+   Compiling libsqlite3-sys v0.39.1
+   Compiling libcrux-hacl-rs v0.0.6
+   Compiling ml-kem v0.3.2
+   Compiling rand v0.8.7
+   Compiling ghash v0.5.1
+   Compiling x25519-dalek v3.0.0
+   Compiling zbus_macros v3.15.2
+   Compiling const-random v0.1.18
+   Compiling libdbus-sys v0.2.7
+   Compiling zbus_names v2.6.1
+   Compiling darling_macro v0.20.11
+   Compiling sha3 v0.12.0
+   Compiling webpki-roots v1.0.10
+   Compiling poly1305 v0.8.0
+   Compiling clap_derive v4.6.4
+   Compiling nix v0.31.3
+   Compiling ctr v0.9.2
+   Compiling chacha20 v0.9.1
+   Compiling half v2.7.1
+   Compiling sha1 v0.10.7
+   Compiling serde_repr v0.1.21
+   Compiling ref-cast-impl v1.0.26
+   Compiling async-trait v0.1.91
+   Compiling xdg-home v1.3.0
+   Compiling async-recursion v1.1.1
+   Compiling dirs-sys v0.5.0
+   Compiling embedded-io-async v0.6.1
+   Compiling zbus v3.15.2
+   Compiling tower v0.5.3
+   Compiling sha3 v0.10.9
+   Compiling libcrux-intrinsics v0.0.9
+   Compiling ciborium-ll v0.2.2
+   Compiling ref-cast v1.0.26
+   Compiling clap v4.6.4
+   Compiling chacha20poly1305 v0.10.1
+   Compiling aes-gcm v0.10.3
+   Compiling x-wing v0.1.1
+   Compiling crossbeam-epoch v0.9.20
+   Compiling darling v0.20.11
+   Compiling dbus v0.9.12
+   Compiling tokio-rustls v0.26.4
+   Compiling k256 v0.14.0
+   Compiling p256 v0.14.0
+   Compiling ml-dsa v0.1.1
+   Compiling nix v0.29.0
+   Compiling rand_core v0.9.5
+   Compiling unescaper v0.1.10
+   Compiling pbkdf2 v0.12.2
+   Compiling rmp v0.8.15
+   Compiling derive_more-impl v2.1.1
+   Compiling scroll_derive v0.12.1
+   Compiling embassy-sync v0.7.2
+   Compiling libcrux-sha3 v0.0.11
+   Compiling fluent-uri v0.4.1
+   Compiling tracing-subscriber v0.3.23
+   Compiling serde_urlencoded v0.7.1
+   Compiling unicode-general-category v1.1.0
+   Compiling uuid v1.24.0
+   Compiling bluer v0.17.4
+   Compiling scroll v0.12.0
+   Compiling ciris-crypto v23.16.0 (https://github.com/CIRISAI/CIRISVerify?tag=v23.16.0#00b686b9)
+   Compiling serialport v4.9.0
+   Compiling hyper-rustls v0.27.9
+   Compiling custom_debug_derive v0.6.2
+   Compiling crossbeam-deque v0.8.7
+   Compiling secret-service v3.1.0
+   Compiling ciborium v0.2.2
+   Compiling tower-http v0.6.11
+   Compiling dirs v6.0.0
+   Compiling oid-registry v0.7.1
+   Compiling libcrux-sha2 v0.0.9
+   Compiling der-parser v9.0.0
+   Compiling strum_macros v0.26.4
+   Compiling num_enum_derive v0.7.6
+   Compiling tokio-stream v0.1.19
+   Compiling serde_spanned v0.6.9
+   Compiling toml_datetime v0.6.11
+   Compiling libcrux-platform v0.0.4
+   Compiling rtoolbox v0.0.5
+   Compiling pin-project-internal v1.1.13
+   Compiling libcrux-ml-kem v0.0.11
+   Compiling rusqlite v0.41.1
+   Compiling tempfile v3.27.0
+   Compiling goblin v0.8.2
+   Compiling pin-project v1.1.13
+   Compiling toml_edit v0.22.27
+   Compiling ciris-keyring v23.16.0 (https://github.com/CIRISAI/CIRISVerify?tag=v23.16.0#00b686b9)
+   Compiling referencing v0.46.10
+   Compiling zip v9.2.1
+   Compiling proc-macro-error2 v2.0.1
+   Compiling strum v0.26.3
+   Compiling rpassword v7.5.4
+   Compiling num_enum v0.7.6
+   Compiling x509-parser v0.16.0
+   Compiling libcrux-p256 v0.0.9
+   Compiling reqwest v0.12.28
+   Compiling mio-serial v5.0.7
+   Compiling custom_debug v0.6.2
+   Compiling rayon-core v1.13.0
+   Compiling libm v0.2.16
+   Compiling derive_more v2.1.1
+   Compiling dbus-tokio v0.7.6
+   Compiling dbus-crossroads v0.5.3
+   Compiling webpki-roots v0.26.11
+   Compiling libcrux-curve25519 v0.0.9
+   Compiling fraction v0.15.4
+   Compiling email_address v0.2.9
+   Compiling wait-timeout v0.2.1
+   Compiling num-derive v0.4.2
+   Compiling iai-callgrind v0.16.1
+   Compiling ciris-verify-core v23.16.0 (https://github.com/CIRISAI/CIRISVerify?tag=v23.16.0#00b686b9)
+   Compiling jsonschema v0.46.10
+   Compiling chrono v0.4.45
+   Compiling rusty-fork v0.3.1
+   Compiling h3o v0.7.1
+   Compiling serde-pickle v1.2.0
+   Compiling libcrux-ecdh v0.0.9
+   Compiling iai-callgrind-macros v0.6.1
+   Compiling rayon v1.12.0
+   Compiling tokio-serial v5.5.0
+   Compiling crab_nat v0.8.1
+   Compiling leviculum-ble-tx v0.1.0 (https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc52)
+   Compiling plotters v0.3.7
+   Compiling toml v0.8.23
+   Compiling igd-next v0.18.0
+   Compiling iai-callgrind-runner v0.16.1
+   Compiling serde_jcs v0.2.0
+   Compiling leviculum-lxmf v0.34.0+ciris.6 (https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc52)
+   Compiling rmp-serde v1.3.1
+   Compiling rmpv v1.3.1
+   Compiling rand_chacha v0.9.0
+   Compiling rand v0.9.5
+   Compiling rand_xorshift v0.4.0
+   Compiling leviculum-channel-access v0.1.0 (https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc52)
+   Compiling fs4 v0.13.1
+   Compiling tinytemplate v1.2.1
+   Compiling md-5 v0.10.6
+   Compiling bincode v1.3.3
+   Compiling is-terminal v0.4.17
+   Compiling if-addrs v0.15.0
+   Compiling criterion v0.5.1
+   Compiling leviculum-std v0.34.0+ciris.6 (https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc52)
+   Compiling proptest v1.11.0
+   Compiling ciris-persist v62.10.0 (https://github.com/CIRISAI/CIRISPersist?tag=v62.10.0#065640f9)
+   Compiling libcrux-kem v0.0.10
+   Compiling ciris-edge v47.4.4 (~/edge-wt-1131)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3m 12s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/deps/ciris_edge-107118060349bcef)
+
+running 5 tests
+test store_port::persist::live_room_rows::room_rows_a_listed_founder_withdraws_the_founding_record ...   put a key record: Ok(Admitted)
+  put a key record: Ok(Admitted)
+  put founding by a: Ok(Admitted)
+  put founding by c: Ok(Admitted)
+  before: founding signer=c cosigners=["a"] to=["c", "a"]
+  before: members=["a", "c"] over=97a3d3e6cbd48f9bc20bda799582f57397d65ba8d128c35666abb62899882729
+  put c's withdrawal: Ok(Refused { name: RefusalName("edition2_family_invalid"), retryable: false })
+  after: founding signer=c cosigners=["a"] to=["c", "a"]
+  after: withdrawal presented=false concluded=false
+  after: members=["a", "c"] over=97a3d3e6cbd48f9bc20bda799582f57397d65ba8d128c35666abb62899882729
+
+thread 'store_port::persist::live_room_rows::room_rows_a_listed_founder_withdraws_the_founding_record' (1620688) panicked at src/store_port/persist/live_room_rows.rs:204:5:
+assertion `left == right` failed: a founder ends its own seat and no other
+  left: ["a", "c"]
+ right: ["a"]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test store_port::persist::live_room_rows::room_rows_an_unlisted_key_signs_the_founding_record_and_withdraws_it ...   put a key record: Ok(Admitted)
+  put a key record: Ok(Admitted)
+  put a key record: Ok(Admitted)
+  put founding by a: Ok(Admitted)
+  put founding by c: Ok(Admitted)
+  before: founding signer=c cosigners=["a"] to=["a", "c"]
+  before: members=["a", "c"] over=3bb5dc141574d5e5695d1f70706f71e3298917b2ef4ed8d64260e343e0ea6c93
+  put x's statement over the founding payload: Ok(Held { waiting_on: Other("waits_on_key_covering_record") })
+  after x's statement: founding signer=c cosigners=["a"] to=["a", "c"]
+  after x's statement: members=["a", "c"] over=3bb5dc141574d5e5695d1f70706f71e3298917b2ef4ed8d64260e343e0ea6c93
+  put x's withdrawal: Ok(Refused { name: RefusalName("edition2_family_invalid"), retryable: false })
+  after: founding signer=c cosigners=["a"] to=["a", "c"]
+  after: withdrawal presented=false concluded=false
+  after: members=["a", "c"] over=3bb5dc141574d5e5695d1f70706f71e3298917b2ef4ed8d64260e343e0ea6c93
+ok
+test store_port::persist::live_room_rows::room_rows_an_unlisted_key_that_did_not_sign_withdraws_the_founding_record ...   put a key record: Ok(Admitted)
+  put a key record: Ok(Admitted)
+  put a key record: Ok(Admitted)
+  put founding by a: Ok(Admitted)
+  put founding by c: Ok(Admitted)
+  before: founding signer=a cosigners=["c"] to=["a", "c"]
+  before: members=["a", "c"] over=452decb5a191ad4bd86e2f6a55b358ac93dcb55e7c1d26c6c354b387c363f4f8
+  put x's withdrawal: Ok(Refused { name: RefusalName("edition2_family_invalid"), retryable: false })
+  after: founding signer=a cosigners=["c"] to=["a", "c"]
+  after: withdrawal presented=false concluded=false
+  after: members=["a", "c"] over=452decb5a191ad4bd86e2f6a55b358ac93dcb55e7c1d26c6c354b387c363f4f8
+ok
+test store_port::persist::live_room_rows::room_rows_the_unlisted_statement_is_the_one_that_presents ...   put a key record: Ok(Admitted)
+  put a key record: Ok(Admitted)
+  put a key record: Ok(Admitted)
+  put founding by a: Ok(Admitted)
+  put founding by c: Ok(Admitted)
+  tries=1 ids vary=true sorts first=true
+  before: founding signer=c cosigners=["a"] to=["c", "a"]
+  before: members=["a", "c"] over=35dd851ec3f3f59b747e84e2b6294d134bef325028fa228e7cb08f977aabc8a5
+  put x's statement over the founding payload: Ok(Held { waiting_on: Other("waits_on_key_covering_record") })
+  after x's statement: founding signer=c cosigners=["a"] to=["c", "a"]
+  after x's statement: members=["a", "c"] over=35dd851ec3f3f59b747e84e2b6294d134bef325028fa228e7cb08f977aabc8a5
+  put x's withdrawal: Ok(Refused { name: RefusalName("edition2_family_invalid"), retryable: false })
+  after: founding signer=c cosigners=["a"] to=["c", "a"]
+  after: withdrawal presented=false concluded=false
+  after: members=["a", "c"] over=35dd851ec3f3f59b747e84e2b6294d134bef325028fa228e7cb08f977aabc8a5
+ok
+test store_port::persist::live_room_rows::room_rows_the_withdrawal_arrives_before_the_unlisted_statement ...   put a key record: Ok(Admitted)
+  put a key record: Ok(Admitted)
+  put a key record: Ok(Admitted)
+  put founding by a: Ok(Admitted)
+  put founding by c: Ok(Admitted)
+  before: founding signer=c cosigners=["a"] to=["a", "c"]
+  before: members=["a", "c"] over=e88118e13b9c77ff900a26433fef4b73b94475e9927e76fe9645febf051eb8e5
+  put x's withdrawal: Ok(Refused { name: RefusalName("edition2_family_invalid"), retryable: false })
+  between: founding signer=c cosigners=["a"] to=["a", "c"]
+  between: withdrawal presented=false concluded=false
+  between: members=["a", "c"] over=e88118e13b9c77ff900a26433fef4b73b94475e9927e76fe9645febf051eb8e5
+  put x's statement over the founding payload: Ok(Held { waiting_on: Other("pending") })
+  after: founding signer=c cosigners=["a"] to=["a", "c"]
+  after: withdrawal presented=false concluded=false
+  after: members=["a", "c"] over=e88118e13b9c77ff900a26433fef4b73b94475e9927e76fe9645febf051eb8e5
+ok
+
+failures:
+
+failures:
+    store_port::persist::live_room_rows::room_rows_a_listed_founder_withdraws_the_founding_record
+
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 1920 filtered out; finished in 24.82s
+
+error: test failed, to rerun pass `--lib`
+grace-sched: 110049-f45c48 done: rc 101, 217 s, need 4.87 GB (memory.peak 7.72, estimate 8)
+exit=101

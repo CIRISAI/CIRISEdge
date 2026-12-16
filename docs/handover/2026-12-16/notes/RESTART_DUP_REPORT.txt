@@ -1,0 +1,27 @@
+RESTART DUPLICATE-LINK REPORT (s47/link-fold)
+
+STATE (updated after each commit)
+- 5a77734e pairing signer: committed.
+- Restart witness: written, RED on int d53b4fa5 and on the branch (logs below); held uncommitted
+  (src/mesh/node/wire_witness_restart.rs + its registration in tests.rs) until the incarnation fix,
+  so no commit on the branch is red.
+- 5d8718ed MemNet: vanish(dest) + no link end kept after a send answers Closed. Restart witnesses red
+  before and after (no red->green).
+- 6f00fffa attributed_links(peer) helper (+ mesh_node_link_row_in per link); crossing witnesses use it.
+- next: shutdown closes links before the JoinSet drops (failing-first: graceful stop, far end must see the close).
+- Blocked: nothing.
+
+RED EVIDENCE (gates/red_int.txt, gates/red_branch.txt in s47-fold)
+- int d53b4fa5 (worktree ~/CIRISEdge-47fold-intred, witness applied):
+  moving clocks: A mesh_dial_duplicate_link=113, verdict_closed=113, A dial_started=1;
+                 B dial_started=112, verdict_kept=112, verdict_kept_but_gone=112.
+  frozen clocks: A duplicate_link=2, verdict_closed=2; B dial_started=1, kept_but_gone=1.
+  Both: "never true: both ends hold one attributed link, the new one".
+- branch (ec76fd45 + pairing): A mesh_dial_duplicate_held=2, B dial_started=1, verdict_kept=1 in both
+  variants: A holds B's one dial (its survivor is its own dead dial); B stops redialling. Same failure line.
+
+BEFORE PICTURE (production)
+- Wedge bound today = RNS stale close of the dead link: link keepalive 30 s (rns.rs:148, :404), leviculum
+  stale = 2 x keepalive + 5 s grace (leviculum-core constants.rs:272-278) = about 65 s.
+- During it, a non-preferred restarted peer's refused dials back off 1+2+4+8+16+32 s = about 63 s: six of
+  its eight tries burned (GIVE_UP_AFTER = 8, dialer.rs failed()). A preferred peer retries forever <= 300 s.

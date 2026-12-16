@@ -1,0 +1,143 @@
+SCRATCH PIN REPORT -- edge MLS runtime on persist 62.0.5 mls-step head
+=======================================================================
+Tree:   ~/CIRISEdge-47scratch, branch scratch/persist-mls-step (never merges, not pushed)
+Base:   4c7ebda0 (s47/mls-runtime: door rules part A, start rule part B)
+Commits: c2eec371  pin + adapter + forced call sites
+         70cca9dc  four probes of the new persist surfaces (live_mls.rs, `scratch_probe_*`)
+
+1. PIN AND COPY COUNTS
+----------------------
+ciris-persist      rev = a7b8dceef0d96d50ff7b45e3d1b683ca9aaba5c1 (62.0.5)      1 copy
+ciris-kernel       tag kernel-v0.6.22 #69bcd6a5 (through persist)                 1 copy
+ciris-verify-core  rev = 0302027f1523afdb34329147f253bd58864f1d02 (23.15.0)       1 copy
+ciris-crypto       rev = 0302027f... (23.15.0)                                     1 copy
+ciris-keyring      rev = 0302027f... (23.15.0)                                     1 copy
+(Counted from Cargo.lock: `^name = "<crate>"$`.)
+NOTE: pinning Verify by `tag = "v23.15.0"` as briefed gave TWO copies of each Verify crate. Persist pins
+Verify by `rev = 0302027f...` and cargo treats a tag source and a rev source as different sources, even
+for the same commit. Edge must pin by the same rev (or persist by the tag) to get one copy.
+
+2. WHAT CHANGED IN EDGE
+-----------------------
+Persist adapter (src/store_port/persist/mls.rs):
+ - KeyPackage: suite = 77; last_resort read from the message's extension (message_is_last_resort);
+   cites_commit -> joined_at (the 62.0.4 "needs 62.0.5" refusal is gone).
+ - Commit: `group` is no longer written; it writes mls = {gen: 0, suite: 77}, `call` for a call group,
+   tree: None, voice.
+ - Welcome: voice. LeafVouch: suite = 77; rooms passed as (&[u8], &str).
+ - Reads: mls_commit_head / mls_branch_standing / mls_commit_delta now get `me: &[Key]` from
+   MlsState.me (0 or 1 key); MlsGroupSel::Chat -> MlsGroup::Chat { gen: 0 }.
+ - mls_commits_after (interim scan): the group is now derived from the row's mls.gen and call
+   (pm::mls_group_id / mls_call_group_id) instead of the dropped `group` member.
+ - Voice: Public -> RoomVoice::Public, Private(r) -> RoomVoice::Private. INTERIM: edge does not read
+   Engine::mls_signer_voice, so a person's device-signed row in a public room names no Roster voice (CC M10).
+Port types (src/store_port/mls.rs): CommitDraft gained `call: Option<[u8;32]>` and `voice`;
+   WelcomeDraft gained `voice`. Callers: src/mesh/wire/mls.rs (call from GroupRef::call_id(), voice from
+   the seat) plus test fixtures.
+Changes forced by Verify 23.15 (not persist):
+ - rooms/mls/ids.rs: mls_group_id(room, gen) / mls_call_group_id(room, call, gen). New const
+   GROUP_GEN = 0 (edge has no successor group). New GroupRef::call_id().
+ - rooms/mls/leaf.rs: LeafDoor now needs suite, signer (CompositePublicKey), signer_is_room_key, and
+   classical_stop_ms. LeafDoorPort::verified now also returns a VouchSigner { key, room_key }.
+   suite = CIPHERSUITE_ID (77). INTERIM: classical_stop_ms = None (edge does not apply Verify's
+   classical_leaf_stop_ms policy yet).
+ - test doubles (rooms/mls/test_support.rs, mesh/wire/mls_tests.rs): one fixed composite vouch signer.
+   Row kid = its thumbprint; the payload and disclosure carry suite 77.
+Kept interim (the head lacks it): mls_welcome_starts_impl is still edge's own interim (Joiner arm,
+   first half), because this head has no Engine `welcome_starts`. See finding E1.
+
+3. FINDINGS, PERSIST-SIDE FIRST
+-------------------------------
+--- Persist (b), can be sent as is ---
+P-1 (b, doc only) src/ask/produce/mls.rs:139-140, KeyPackageFacts::joined_at:
+   "two cites are a shape fault Verify's door refuses as `edition2_payload_invalid:refs`".
+   Persist's announcement says the refusal is reason `edition2_statement_invalid` with a message
+   containing `PayloadInvalid { member: "refs" }`. The doc should say that. Not exercised: the producer
+   cannot write two cites, and edge has no hand-built two-cite KeyPackage.
+   Edge grep: nothing in edge matches `edition2_payload_invalid:refs` or `edition2_statement_invalid`.
+   The only hits are doc comments in src/rooms/mls/welcome_wrap.rs:35,52 about the Welcome payload.
+No persist behaviour bug found. Each new persist surface we could reach behaved as announced
+(probes below).
+
+--- Verify-side (for the Verify owner) ---
+V-1 Verify 0302027f tests/vectors/edition2/room/private_room_v1.json still carries the pre-gen
+   "CEG-mls-group/2" mls_group_id / mls_call_group_id answers. Verify's own test only counts those
+   entries (tests/edition2_private_room_vectors.rs:160-161) and no longer replays them. Anyone who
+   replays that file against 23.15 fails. The current answers are in leaf_vouch_suites_v1.json.
+
+--- Announced behaviour changes (c) ---
+F1 (c) src/store_port/persist/live_mls.rs:180
+   persist_adapter_a_commit_states_its_group_and_cites_only_the_spent_key_packages
+   assert_eq!(p.get_text("group"), Some([0x42;32]), "the group is always stated") -> left None.
+   A 62.0.5 Commit has no `group` member; the group is derived from mls.gen and call.
+   Reproduce: pm::commit with any CommitFacts, then decode the payload: there is no "group" key.
+   Edge action: assert mls = {gen, suite} (and `call` on a call group) instead.
+F2 (c) src/store_port/persist/live_mls.rs:921
+   persist_adapter_a_used_last_resort_package_is_listed_only_while_no_other_is_unspent
+   assert spent_by(lr) == {c1}, "persist reads the used last resort as spent" -> left {}.
+   Kernel 0.6.22 key_package_spent_by (CC M12): a package stating last_resort is never spent, and the
+   adapter now states it. Edge's interim premise is gone, and the edge-side relisting
+   (store_port::mls::unspent_with_last_resort) is now redundant. Persist's mls_key_package_servable
+   carries the M12 "served while no other is unspent" rule.
+F3 (c, observed in probe P2) A joiner's delta at its start, where the start's prev IS held:
+   mls_commit_delta(c2, me = [joiner]) = Answer { adds: {}, removes: {} }. This matches persist's
+   announcement ("a start whose prev IS held reads the plain delta; adds empty"). Edge consequence: a
+   joiner cannot learn the group's members from the delta at its start; it must read them from its
+   own tree.
+
+--- Test assumptions (d) ---
+F4 (d) src/rooms/mls/ids.rs:188 a_chat_group_id_is_verifys_derivation_for_the_room
+       src/rooms/mls/ids.rs:202 a_call_group_id_is_verifys_derivation_for_the_room_and_call
+   Stale file: edge's vendored src/rooms/mls/vectors/private_room_v1.json, a copy of Verify's
+   private_room_v1.json with pre-gen "/2" ids (see V-1).
+   Right vector: Verify 0302027f src/ciris-verify-core/tests/vectors/edition2/room/leaf_vouch_suites_v1.json,
+   whose mls_group_id and mls_call_group_id entries carry `gen`.
+   Edge's code is right: GroupRef::group_id() at gen 0 gives f3cadf9c... (chat) and 9279907d... (call
+   00..0f), exactly that file's gen-0 answers. Only the test vectors change: vendor
+   leaf_vouch_suites_v1.json and replay its entries with their gen (including gen 1 and 2^32). No
+   product code changes.
+
+--- Edge adapter (a) ---
+E1 (a, interim, known) mls_welcome_starts_impl over-grants. Probe P3: a Welcome from a to b, where b
+   is NOT seated at the Commit's head and the Commit cites no KeyPackage of b. Persist:
+   mls_welcome_counts = Ok(false). Edge's interim welcome_starts: Answer(true). The interim reads only
+   "joiner == me and me signed no Commit". It skips Kernel M13 welcome_counts (cited Commit stands
+   alone; Welcome signer == Commit signer; joiner seated at the head; Commit cites a KeyPackage signed
+   by the joiner) and arms (b) and (c). Possible interim fix on this head: AND the interim with
+   Engine::mls_welcome_counts, which exists here. Not wired, because it is a runtime behaviour change,
+   not a forced one.
+
+4. RUNS (all foreground through grace, one at a time)
+-----------------------------------------------------
+store_port::persist::live_mls   14 passed, 2 failed (F1, F2)
+rooms::mls                      147 passed, 2 failed (F4 x2)
+wire::mls (incl. mesh::wire::mls_tests)  58 passed, 0 failed
+tests/ integration (mls/room/call)       none: the tree has no tests/ directory
+scratch_probe_* (4 new)          4 passed:
+  P1 join row: a KeyPackage with joined_at = a held Commit is drafted with exactly one also.cites and
+     Admitted. One citing an unheld row is Held { waiting_on: MissingRow(..) }, not refused.
+  P2 Joiner start (M13' arm a): with me = [c], c2 stands (true) and is the head One(c2). Without me it
+     does not stand (false). Delta: see F3.
+  P3 welcome_counts: Ok(true) for a counting Welcome with stated trees; Ok(false) with Trees::Unstated;
+     Err(Waiting) for an unheld Welcome. Edge's interim over-grants: see E1.
+  P4 a member is not a joiner: a signed c1, and a Welcome to a citing c2 makes no start (false).
+clippy --all-targets -D warnings (default)                         clean
+clippy --all-targets --features transport-reticulum,mesh-harness,test-anchor,rooms-mls -D warnings  clean
+Note: grace reported that a PEAK 8 (cap 9.5 GB) job CANNOT FIT on the box at the time, so the probe runs
+used PEAK 4-7. Measured peaks were 1.8-7.0 GB.
+
+5. NOT EXERCISED (not in this head)
+-----------------------------------
+- Engine welcome_starts (Kernel mls::welcome_starts): absent; edge keeps its interim (E1).
+- Leaf-vouch withdrawal producer, Commit withdrawal cites, the uncited-withdrawals read: absent.
+  Edge's door end-reading stays on its own test doubles.
+- Vouch-end reads (mls_vouch_ends, mls_leaf_vouches(.., presented), mls_vouch_ends_draft): on
+  v62.0.5-mls-reads, not pinned here. This head's Engine::mls_leaf_vouches(room, leaf_key, at)
+  exists but edge does not call it.
+- Two-cite KeyPackage refusal reason (P-1): the producer cannot write two cites. Not hand-built.
+- revoke_key / resign: present in this head; edge's MLS runtime calls neither, so they were not
+  exercised.
+- Suite 61517 (composite leaf, tree digest in evidence_refs): edge is 77-only.
+- Roster voice (Engine::mls_signer_voice, CC M10): not wired. Every live test row used Public voice
+  and was admitted.
+- Successor groups (gen > 0): edge is fixed at gen 0.

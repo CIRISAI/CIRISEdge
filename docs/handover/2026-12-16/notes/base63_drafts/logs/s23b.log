@@ -1,0 +1,377 @@
+prune: ~/edge-wt-1131/target: 107 unused build units, freed 0.4 GB (unused > 3 d; or beyond the newest 3 per crate and idle > 2 h)
+grace-sched: 132037-46c72d queued: edge:test, peak 7.1 GB (learned (68 runs, below the declared 8)), cap 9.5 GB, normal
+grace-sched: 132037-46c72d waits: 5 jobs running, the most this box runs at once
+grace-sched: 132037-46c72d waits: the critical persist:persist-commit-hook-small is waiting for memory; nothing lower takes memory until it starts
+grace-sched: 132037-46c72d waits: 4 jobs running, the most this box runs at once
+grace-sched: 132037-46c72d waits: the critical persist:persist-commit-hook-small is waiting for memory; nothing lower takes memory until it starts
+grace-sched: 132037-46c72d waits: 4 jobs running, the most this box runs at once
+grace-sched: 132037-46c72d waits: memory: needs 9.5 GB for its cap and 7.1 GB plus the 6 GB floor for its expected peak, 8.7 GB projected free once running jobs reach their peaks
+grace-sched: 132037-46c72d waits: 4 jobs running, the most this box runs at once
+grace-sched: 132037-46c72d waits: memory: needs 9.5 GB for its cap and 7.1 GB plus the 6 GB floor for its expected peak, 8.6 GB projected free once running jobs reach their peaks
+grace-sched: 132037-46c72d waits: 4 jobs running, the most this box runs at once
+grace-sched: 132037-46c72d waits: memory: needs 9.5 GB for its cap and 7.1 GB plus the 6 GB floor for its expected peak, 1.5 GB projected free once running jobs reach their peaks
+grace-sched: 132037-46c72d waits: the critical persist:persist-commit-hook-small is waiting for memory; nothing lower takes memory until it starts
+grace-sched: 132037-46c72d waits: memory: needs 9.5 GB for its cap and 7.1 GB plus the 6 GB floor for its expected peak, 5.1 GB projected free once running jobs reach their peaks
+grace-sched: 132037-46c72d waits: 4 jobs running, the most this box runs at once
+grace-sched: 132037-46c72d waits: memory: needs 9.5 GB for its cap and 7.1 GB plus the 6 GB floor for its expected peak, 8.8 GB projected free once running jobs reach their peaks
+grace-sched: 132037-46c72d waits: 4 jobs running, the most this box runs at once
+grace-sched: 132037-46c72d waits: memory: needs 9.5 GB for its cap and 7.1 GB plus the 6 GB floor for its expected peak, 8.9 GB projected free once running jobs reach their peaks
+grace-sched: 132037-46c72d waits: 4 jobs running, the most this box runs at once
+grace-sched: 132037-46c72d waits: the critical persist:persist-commit-hook-small is waiting for memory; nothing lower takes memory until it starts
+grace-sched: 132037-46c72d waits: memory: needs 9.5 GB for its cap and 7.1 GB plus the 6 GB floor for its expected peak, 7.6 GB projected free once running jobs reach their peaks
+grace-sched: 132037-46c72d waits: 4 jobs running, the most this box runs at once
+grace-sched: 132037-46c72d waits: memory: needs 9.5 GB for its cap and 7.1 GB plus the 6 GB floor for its expected peak, 9.5 GB projected free once running jobs reach their peaks
+grace-sched: 132037-46c72d waits: 4 jobs running, the most this box runs at once
+grace-sched: 132037-46c72d waits: the critical persist:persist-commit-hook-small is waiting for memory; nothing lower takes memory until it starts
+grace-sched: 132037-46c72d waits: memory: needs 9.5 GB for its cap and 7.1 GB plus the 6 GB floor for its expected peak, 3.0 GB projected free once running jobs reach their peaks
+grace-sched: 132037-46c72d running (cap 9.5 GB, KSM merge on): cargo test --lib --features transport-reticulum mesh-harness test-anchor -- --nocapture holders_a_receipt the_accepted_bundle hello_follows_the_bundle undecided_seats_fall bootstrap_hints row_facts_an
+   Compiling libc v0.2.189
+   Compiling syn v2.0.119
+   Compiling syn v3.0.3
+   Compiling zeroize_derive v1.5.0
+   Compiling getrandom v0.2.17
+   Compiling getrandom v0.4.3
+   Compiling zeroize v1.9.0
+   Compiling generic-array v0.14.7
+   Compiling serde_core v1.0.229
+   Compiling serde_derive v1.0.229
+   Compiling rand_core v0.6.4
+   Compiling crypto-common v0.1.7
+   Compiling serde v1.0.229
+   Compiling synstructure v0.13.2
+   Compiling hybrid-array v0.4.13
+   Compiling parking_lot_core v0.9.12
+   Compiling parking_lot v0.12.5
+   Compiling mio v1.2.2
+   Compiling errno v0.3.14
+   Compiling signal-hook-registry v1.4.8
+   Compiling crypto-common v0.2.2
+   Compiling socket2 v0.6.5
+   Compiling tokio-macros v2.7.1
+   Compiling displaydoc v0.2.6
+   Compiling cpufeatures v0.3.0
+   Compiling tokio v1.53.3
+   Compiling block-buffer v0.10.4
+   Compiling digest v0.10.7
+   Compiling zerofrom-derive v0.1.7
+   Compiling zerofrom v0.1.8
+   Compiling block-buffer v0.12.1
+   Compiling yoke-derive v0.8.2
+   Compiling futures-macro v0.3.33
+   Compiling zmij v1.0.23
+   Compiling futures-util v0.3.33
+   Compiling yoke v0.8.3
+   Compiling digest v0.11.3
+   Compiling zerocopy-derive v0.8.55
+   Compiling block-padding v0.3.3
+   Compiling tracing-attributes v0.1.31
+   Compiling zerocopy v0.8.55
+   Compiling zerovec-derive v0.11.3
+   Compiling tracing v0.1.44
+   Compiling inout v0.1.4
+   Compiling bitflags v2.13.1
+   Compiling zerovec v0.11.6
+   Compiling cipher v0.4.4
+   Compiling hashbrown v0.17.1
+   Compiling curve25519-dalek-derive v0.1.1
+   Compiling indexmap v2.14.0
+   Compiling toml_edit v0.19.15
+   Compiling tinystr v0.8.3
+   Compiling der v0.8.1
+   Compiling icu_locale_core v2.2.0
+   Compiling proc-macro-crate v1.3.1
+   Compiling potential_utf v0.1.5
+   Compiling zerotrie v0.2.4
+   Compiling curve25519-dalek v4.1.3
+   Compiling ring v0.17.14
+   Compiling thiserror v2.0.21
+   Compiling crypto-bigint v0.7.12
+   Compiling icu_collections v2.2.0
+   Compiling icu_provider v2.2.0
+   Compiling hmac v0.12.1
+   Compiling chacha20 v0.10.2
+   Compiling thiserror-impl v2.0.21
+   Compiling getrandom v0.3.4
+   Compiling rand v0.10.2
+   Compiling serde_json v1.0.157
+   Compiling spki v0.8.0
+   Compiling aes v0.8.4
+   Compiling sha2 v0.10.9
+   Compiling pkcs8 v0.11.0
+   Compiling icu_properties v2.2.0
+   Compiling icu_normalizer v2.2.0
+   Compiling hkdf v0.12.4
+   Compiling aho-corasick v1.1.4
+   Compiling httparse v1.10.1
+   Compiling sec1 v0.8.1
+   Compiling nix v0.26.4
+   Compiling regex-automata v0.4.16
+   Compiling idna_adapter v1.2.2
+   Compiling ed25519-dalek v2.2.0
+   Compiling x25519-dalek v2.0.1
+   Compiling cbc v0.1.2
+   Compiling ppv-lite86 v0.2.21
+   Compiling tokio-util v0.7.20
+   Compiling universal-hash v0.5.1
+   Compiling rustls-pki-types v1.15.0
+   Compiling h2 v0.4.21
+   Compiling idna v1.1.0
+   Compiling elliptic-curve v0.14.3
+   Compiling primefield v0.14.0
+   Compiling hmac v0.13.0
+   Compiling signature v3.0.0
+   Compiling curve25519-dalek v5.1.0
+   Compiling enumflags2_derive v0.7.12
+   Compiling thiserror v1.0.69
+   Compiling enumflags2 v0.7.12
+   Compiling libcrux-traits v0.0.9
+   Compiling wnaf v0.14.1
+   Compiling rfc6979 v0.6.0
+   Compiling hyper v1.11.0
+   Compiling zvariant_derive v3.15.2
+   Compiling futures-executor v0.3.33
+   Compiling module-lattice v0.2.3
+   Compiling thiserror-impl v1.0.69
+   Compiling crossbeam-utils v0.8.22
+   Compiling hyper-util v0.1.20
+   Compiling zvariant v3.15.2
+   Compiling darling_core v0.20.11
+   Compiling rustls v0.23.46
+   Compiling futures v0.3.33
+   Compiling heapless v0.8.0
+   Compiling ecdsa v0.17.1
+   Compiling primeorder v0.14.0
+   Compiling shake v0.1.0
+   Compiling url v2.5.9
+   Compiling rustls-webpki v0.103.16
+   Compiling polyval v0.6.2
+   Compiling rand_chacha v0.3.1
+   Compiling sha3 v0.11.0
+   Compiling sha2 v0.11.0
+   Compiling kem v0.3.0
+   Compiling asn1-rs-derive v0.5.1
+   Compiling aead v0.5.2
+   Compiling ahash v0.8.12
+   Compiling libcrux-macros v0.0.4
+   Compiling asn1-rs-impl v0.2.0
+   Compiling leviculum-core v0.34.0+ciris.6 (https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc52)
+   Compiling rustix v1.1.4
+   Compiling asn1-rs v0.6.2
+   Compiling libsqlite3-sys v0.39.1
+   Compiling libcrux-hacl-rs v0.0.6
+   Compiling ml-kem v0.3.2
+   Compiling rand v0.8.7
+   Compiling ghash v0.5.1
+   Compiling x25519-dalek v3.0.0
+   Compiling zbus_macros v3.15.2
+   Compiling darling_macro v0.20.11
+   Compiling zbus_names v2.6.1
+   Compiling sha3 v0.12.0
+   Compiling webpki-roots v1.0.10
+   Compiling clap_derive v4.6.4
+   Compiling poly1305 v0.8.0
+   Compiling nix v0.31.3
+   Compiling chacha20 v0.9.1
+   Compiling ctr v0.9.2
+   Compiling half v2.7.1
+   Compiling sha1 v0.10.7
+   Compiling async-trait v0.1.91
+   Compiling ref-cast-impl v1.0.26
+   Compiling serde_repr v0.1.21
+   Compiling xdg-home v1.3.0
+   Compiling async-recursion v1.1.1
+   Compiling dirs-sys v0.5.0
+   Compiling tower v0.5.3
+   Compiling ciborium-ll v0.2.2
+   Compiling sha3 v0.10.9
+   Compiling zbus v3.15.2
+   Compiling ref-cast v1.0.26
+   Compiling aes-gcm v0.10.3
+   Compiling clap v4.6.4
+   Compiling chacha20poly1305 v0.10.1
+   Compiling x-wing v0.1.1
+   Compiling crossbeam-epoch v0.9.20
+   Compiling darling v0.20.11
+   Compiling dbus v0.9.12
+   Compiling tokio-rustls v0.26.4
+   Compiling k256 v0.14.0
+   Compiling p256 v0.14.0
+   Compiling ml-dsa v0.1.1
+   Compiling regex v1.13.1
+   Compiling matchers v0.2.0
+   Compiling nix v0.29.0
+   Compiling rand_core v0.9.5
+   Compiling unescaper v0.1.10
+   Compiling pbkdf2 v0.12.2
+   Compiling scroll_derive v0.12.1
+   Compiling derive_more-impl v2.1.1
+   Compiling libcrux-sha3 v0.0.11
+   Compiling fluent-uri v0.4.1
+   Compiling embassy-sync v0.7.2
+   Compiling bluer v0.17.4
+   Compiling uuid v1.24.0
+   Compiling tracing-subscriber v0.3.23
+   Compiling serde_urlencoded v0.7.1
+   Compiling scroll v0.12.0
+   Compiling ciris-crypto v24.1.0 (https://github.com/CIRISAI/CIRISVerify?tag=v24.1.0#a9e1ca6f)
+   Compiling serialport v4.9.0
+   Compiling hyper-rustls v0.27.9
+   Compiling custom_debug_derive v0.6.2
+   Compiling crossbeam-deque v0.8.7
+   Compiling secret-service v3.1.0
+   Compiling oid-registry v0.7.1
+   Compiling ciborium v0.2.2
+   Compiling tower-http v0.6.11
+   Compiling dirs v6.0.0
+   Compiling libcrux-sha2 v0.0.9
+   Compiling der-parser v9.0.0
+   Compiling strum_macros v0.26.4
+   Compiling num_enum_derive v0.7.6
+   Compiling tokio-stream v0.1.19
+   Compiling toml_datetime v0.6.11
+   Compiling serde_spanned v0.6.9
+   Compiling rtoolbox v0.0.5
+   Compiling libcrux-platform v0.0.4
+   Compiling pin-project-internal v1.1.13
+   Compiling base64 v0.21.7
+   Compiling libcrux-ml-kem v0.0.11
+   Compiling referencing v0.46.10
+   Compiling toml_edit v0.22.27
+   Compiling rusqlite v0.41.1
+   Compiling pin-project v1.1.13
+   Compiling ciris-keyring v24.1.0 (https://github.com/CIRISAI/CIRISVerify?tag=v24.1.0#a9e1ca6f)
+   Compiling goblin v0.8.2
+   Compiling zip v9.2.1
+   Compiling tempfile v3.27.0
+   Compiling proc-macro-error2 v2.0.1
+   Compiling strum v0.26.3
+   Compiling rpassword v7.5.4
+   Compiling num_enum v0.7.6
+   Compiling x509-parser v0.16.0
+   Compiling libcrux-p256 v0.0.9
+   Compiling reqwest v0.12.28
+   Compiling mio-serial v5.0.7
+   Compiling custom_debug v0.6.2
+   Compiling rayon-core v1.13.0
+   Compiling derive_more v2.1.1
+   Compiling dbus-tokio v0.7.6
+   Compiling dbus-crossroads v0.5.3
+   Compiling fancy-regex v0.18.0
+   Compiling webpki-roots v0.26.11
+   Compiling libcrux-curve25519 v0.0.9
+   Compiling email_address v0.2.9
+   Compiling wait-timeout v0.2.1
+   Compiling num-derive v0.4.2
+   Compiling iai-callgrind v0.16.1
+   Compiling h3o v0.7.1
+   Compiling chrono v0.4.45
+   Compiling jsonschema v0.46.10
+   Compiling rusty-fork v0.3.1
+   Compiling serde_jcs v0.2.0
+   Compiling serde-pickle v1.2.0
+   Compiling ciris-verify-core v24.1.0 (https://github.com/CIRISAI/CIRISVerify?tag=v24.1.0#a9e1ca6f)
+   Compiling libcrux-ecdh v0.0.9
+   Compiling iai-callgrind-macros v0.6.1
+   Compiling rayon v1.12.0
+   Compiling tokio-serial v5.5.0
+   Compiling crab_nat v0.8.1
+   Compiling igd-next v0.18.0
+   Compiling iai-callgrind-runner v0.16.1
+   Compiling leviculum-ble-tx v0.1.0 (https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc52)
+   Compiling toml v0.8.23
+   Compiling leviculum-lxmf v0.34.0+ciris.6 (https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc52)
+   Compiling rmp-serde v1.3.1
+   Compiling rand_chacha v0.9.0
+   Compiling rand_xorshift v0.4.0
+   Compiling rand v0.9.5
+   Compiling leviculum-channel-access v0.1.0 (https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc52)
+   Compiling fs4 v0.13.1
+   Compiling tinytemplate v1.2.1
+   Compiling md-5 v0.10.6
+   Compiling bincode v1.3.3
+   Compiling if-addrs v0.15.0
+   Compiling is-terminal v0.4.17
+   Compiling ciris-persist v63.1.0 (https://github.com/CIRISAI/CIRISPersist?rev=36b5bc729ef6e966e9500c18a43bf0dc33d672f9#36b5bc72)
+   Compiling criterion v0.5.1
+   Compiling proptest v1.11.0
+   Compiling leviculum-std v0.34.0+ciris.6 (https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc52)
+   Compiling libcrux-kem v0.0.10
+   Compiling ciris-edge v47.4.4 (~/edge-wt-1131)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 26s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/deps/ciris_edge-0b54141a4299323a)
+
+running 10 tests
+test store_port::persist::live_tests::store_port_live_bootstrap_hints_are_the_genesis_seats_and_empty_before_it ... ok
+test store_port::persist::live_tests::store_port_live_feed_items_carry_row_facts_and_the_seats_and_identities_read ... ok
+
+running 1 test
+test store_port::persist::live_tests::store_port_live_undecided_seats_fall_back_to_the_built_in_dial_set ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1936 filtered out; finished in 1.02s
+
+test store_port::persist::live_tests::store_port_live_undecided_seats_fall_back_to_the_built_in_dial_set ... ok
+
+running 1 test
+test store_port::persist::live_tests::store_port_live_a_seats_own_hello_follows_the_bundle_it_accepted ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1936 filtered out; finished in 1.16s
+
+test store_port::persist::live_tests::store_port_live_a_seats_own_hello_follows_the_bundle_it_accepted ... ok
+room group-xRIiy0CLkBYzGZNdfJ75X3grOgZ4nfJBN8zUlDpOjF0: received by {"first", "second"}, held by {"first", "second"}
+
+thread 'store_port::persist::live_holders::holders_a_receipt_from_the_first_device_names_only_its_node' (2325008) panicked at src/store_port/persist/live_holders.rs:427:5:
+assertion `left == right` failed
+  left: {"first", "second"}
+ right: {"first"}
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test store_port::persist::live_holders::holders_a_receipt_from_the_first_device_names_only_its_node ... FAILED
+
+running 1 test
+test store_port::persist::live_tests::store_port_live_the_pins_and_seats_are_those_of_the_accepted_bundle ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1936 filtered out; finished in 2.15s
+
+test store_port::persist::live_tests::store_port_live_the_pins_and_seats_are_those_of_the_accepted_bundle ... ok
+room group-mQ03uy6yRImtveuigmpaHmgjumn7_AhB0K7TB35OdMo: received by {"first", "second"}, held by {"first", "second"}
+test store_port::persist::live_holders::holders_a_receipt_from_each_device_names_both_nodes ... ok
+room group-gSKmbN4pDe4htzwg-cC9sHFPpDZRAqEt7lYrqelM3mM: received by {}, held by {}
+
+thread 'store_port::persist::live_holders::holders_a_receipt_from_the_second_device_names_only_its_node' (2325009) panicked at src/store_port/persist/live_holders.rs:437:5:
+assertion `left == right` failed
+  left: {}
+ right: {"second"}
+test store_port::persist::live_holders::holders_a_receipt_from_the_second_device_names_only_its_node ... FAILED
+
+running 1 test
+test store_port::persist::live_tests::node_a_node_holding_two_bundles_starts_links_and_exchanges_rows ... store_port_live NODE2 keyed=true
+store_port_live NODE2 a metrics {"direct_link_seen_unknown": 2, "mesh_accord_already_held": 9, "mesh_accord_object_applied": 2, "mesh_accord_object_received": 2, "mesh_accord_object_sent": 4, "mesh_accord_row_received": 9, "mesh_accord_row_sent": 18, "mesh_accord_window_opened": 1, "mesh_advertise_ids_class0": 8, "mesh_advertise_ids_first_sync": 8, "mesh_advertise_not_required": 5, "mesh_dial_duplicate_link": 1, "mesh_driver_class_feed_unavailable": 1, "mesh_feed_class_unavailable": 1, "mesh_link_superseded": 1, "mesh_node_dial_keys_read": 1, "mesh_node_dial_preferred": 1, "mesh_node_dial_started": 1, "mesh_node_link_row_in": 18, "mesh_node_path_changed": 2, "mesh_node_repl_fed_have": 1, "mesh_node_repl_fed_object": 4, "mesh_node_repl_fed_row": 18, "mesh_node_repl_skipped": 1, "mesh_node_repl_started": 1, "mesh_node_verdict_closed": 1, "mesh_node_verdict_kept": 1, "mesh_peer_apply_admitted": 2, "mesh_peer_apply_already_held": 2, "mesh_reach_read": 1}
+store_port_live NODE2 b metrics {"direct_link_seen_unknown": 2, "link_closed_peer": 1, "mesh_accord_already_held": 9, "mesh_accord_object_applied": 2, "mesh_accord_object_received": 2, "mesh_accord_object_sent": 4, "mesh_accord_row_received": 9, "mesh_accord_row_sent": 18, "mesh_accord_window_opened": 1, "mesh_advertise_ids_class0": 8, "mesh_advertise_ids_first_sync": 8, "mesh_advertise_not_required": 5, "mesh_dial_duplicate_held": 1, "mesh_driver_class_feed_unavailable": 1, "mesh_feed_class_unavailable": 1, "mesh_link_superseded": 1, "mesh_node_dial_heard_announce": 1, "mesh_node_dial_keys_read": 1, "mesh_node_dial_started": 1, "mesh_node_link_row_in": 9, "mesh_node_path_changed": 2, "mesh_node_repl_fed_have": 1, "mesh_node_repl_fed_object": 2, "mesh_node_repl_fed_row": 9, "mesh_node_repl_skipped": 1, "mesh_node_repl_started": 1, "mesh_node_verdict_closed": 1, "mesh_node_verdict_kept": 1, "mesh_peer_apply_admitted": 2, "mesh_peer_apply_already_held": 2, "mesh_reach_read": 1}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1936 filtered out; finished in 7.73s
+
+test store_port::persist::live_tests::node_a_node_holding_two_bundles_starts_links_and_exchanges_rows ... ok
+
+running 1 test
+test store_port::persist::live_tests::node_a_running_node_takes_a_second_bundle_and_starts_again ... store_port_live NODE2 keyed=true
+store_port_live NODE2 a metrics {"direct_link_seen_unknown": 2, "link_closed_local": 1, "mesh_accord_already_held": 7, "mesh_accord_object_applied": 1, "mesh_accord_object_received": 1, "mesh_accord_object_sent": 2, "mesh_accord_row_received": 7, "mesh_accord_row_sent": 9, "mesh_accord_window_opened": 1, "mesh_advertise_ids_class0": 16, "mesh_advertise_ids_first_sync": 8, "mesh_advertise_not_required": 10, "mesh_advertise_rewind": 2, "mesh_dial_duplicate_link": 1, "mesh_driver_class_feed_unavailable": 2, "mesh_feed_class_unavailable": 2, "mesh_link_superseded": 1, "mesh_node_dial_keys_read": 1, "mesh_node_dial_preferred": 1, "mesh_node_dial_started": 1, "mesh_node_link_row_in": 7, "mesh_node_path_changed": 2, "mesh_node_repl_fed_have": 2, "mesh_node_repl_fed_object": 1, "mesh_node_repl_fed_row": 7, "mesh_node_repl_skipped": 1, "mesh_node_repl_started": 1, "mesh_node_verdict_kept": 2, "mesh_node_verdict_kept_but_gone": 1, "mesh_peer_apply_admitted": 2, "mesh_peer_apply_already_held": 2, "mesh_reach_read": 1, "mesh_readvertise_ids": 8, "mesh_readvertise_ids_young": 8, "mesh_readvertise_pass": 1}
+store_port_live NODE2 b metrics {"direct_link_seen_unknown": 2, "link_closed_peer": 1, "mesh_accord_already_held": 7, "mesh_accord_object_applied": 2, "mesh_accord_object_received": 2, "mesh_accord_object_sent": 1, "mesh_accord_row_applied": 2, "mesh_accord_row_received": 9, "mesh_accord_row_sent": 7, "mesh_accord_window_opened": 1, "mesh_advertise_ids_class0": 16, "mesh_advertise_ids_first_sync": 8, "mesh_advertise_not_required": 10, "mesh_advertise_rewind": 2, "mesh_dial_duplicate_held": 1, "mesh_driver_class_feed_unavailable": 2, "mesh_feed_class_unavailable": 2, "mesh_link_superseded": 1, "mesh_node_dial_heard_announce": 1, "mesh_node_dial_keys_read": 1, "mesh_node_dial_started": 1, "mesh_node_link_row_in": 9, "mesh_node_path_changed": 2, "mesh_node_repl_fed_have": 2, "mesh_node_repl_fed_object": 2, "mesh_node_repl_fed_row": 9, "mesh_node_repl_skipped": 1, "mesh_node_repl_started": 1, "mesh_node_verdict_closed": 1, "mesh_node_verdict_kept": 1, "mesh_peer_apply_admitted": 2, "mesh_peer_apply_already_held": 2, "mesh_reach_read": 1, "mesh_readvertise_ids": 8, "mesh_readvertise_ids_young": 8, "mesh_readvertise_pass": 1}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1936 filtered out; finished in 12.74s
+
+test store_port::persist::live_tests::node_a_running_node_takes_a_second_bundle_and_starts_again ... ok
+
+failures:
+
+failures:
+    store_port::persist::live_holders::holders_a_receipt_from_the_first_device_names_only_its_node
+    store_port::persist::live_holders::holders_a_receipt_from_the_second_device_names_only_its_node
+
+test result: FAILED. 8 passed; 2 failed; 0 ignored; 0 measured; 1927 filtered out; finished in 12.75s
+
+error: test failed, to rerun pass `--lib`
+grace-sched: 132037-46c72d done: rc 101, 160 s, need 4.34 GB (memory.peak 7.36, estimate 7.1)
+exit=101

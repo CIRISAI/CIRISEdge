@@ -1,0 +1,112 @@
+prune: ~/edge-wt-1131/target: 1 unused build units, freed 0.0 GB (unused > 3 d; or beyond the newest 3 per crate and idle > 2 h)
+grace-sched: 155347-c8bc64 queued: edge:test, peak 6 GB (learned (75 runs, below the declared 8)), cap 9.5 GB, normal
+grace-sched: 155347-c8bc64 waits: the critical persist:persist-commit-hook-small is waiting for memory; nothing lower takes memory until it starts
+grace-sched: 155347-c8bc64 waits: 4 jobs running, the most this box runs at once
+grace-sched: 155347-c8bc64 waits: memory: needs 9.5 GB for its cap and 6.0 GB plus the 6 GB floor for its expected peak, 11.7 GB projected free once running jobs reach their peaks
+grace-sched: 155347-c8bc64 running (cap 9.5 GB, KSM merge on): cargo test --lib --features transport-reticulum mesh-harness test-anchor rooms-mls -- --nocapture --test-threads=2 unopened_
+   Compiling ciris-edge v47.4.4 (~/edge-wt-1131)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 24s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/deps/ciris_edge-96aa4de316f78c3f)
+
+running 8 tests
+
+thread 'tokio-rt-worker' (2929753) panicked at src/store_port/persist/live_two_devices.rs:131:21:
+the sender keeps its file: Unavailable("manifest_refused")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'tokio-rt-worker' (2929762) panicked at src/store_port/persist/live_two_devices.rs:131:21:
+the sender keeps its file: Unavailable("manifest_refused")
+
+thread 'tokio-rt-worker' (2929760) panicked at src/store_port/persist/live_two_devices.rs:131:21:
+the sender keeps its file: Unavailable("manifest_refused")
+
+thread 'tokio-rt-worker' (2929746) panicked at src/store_port/persist/live_two_devices.rs:131:21:
+the sender keeps its file: Unavailable("manifest_refused")
+
+thread 'tokio-rt-worker' (2929763) panicked at src/store_port/persist/live_two_devices.rs:131:21:
+the sender keeps its file: Unavailable("manifest_refused")
+
+thread 'tokio-rt-worker' (2929761) panicked at src/store_port/persist/live_two_devices.rs:131:21:
+the sender keeps its file: Unavailable("manifest_refused")
+
+thread 'mesh::wire::blob::tests::receipt_tests::unopened_a_chunked_file_reaches_every_node_after_its_receipts' (2929699) panicked at src/mesh/wire/blob/receipt_tests.rs:907:40:
+the run ended: JoinError::Panic(Id(69), "the sender keeps its file: Unavailable(\"manifest_refused\")", ...)
+test mesh::wire::blob::tests::receipt_tests::unopened_a_chunked_file_reaches_every_node_after_its_receipts ... FAILED
+
+thread 'tokio-rt-worker' (2929758) panicked at src/store_port/persist/live_two_devices.rs:131:21:
+the sender keeps its file: Unavailable("manifest_refused")
+
+thread 'tokio-rt-worker' (2929758) panicked at src/store_port/persist/live_two_devices.rs:131:21:
+the sender keeps its file: Unavailable("manifest_refused")
+
+thread 'mesh::wire::blob::tests::receipt_tests::unopened_a_chunked_file_reaches_every_node_after_the_second_devices_receipts' (2929700) panicked at src/mesh/wire/blob/receipt_tests.rs:907:40:
+the run ended: JoinError::Panic(Id(62), "the sender keeps its file: Unavailable(\"manifest_refused\")", ...)
+test mesh::wire::blob::tests::receipt_tests::unopened_a_chunked_file_reaches_every_node_after_the_second_devices_receipts ... FAILED
+
+thread 'tokio-rt-worker' (2929943) panicked at src/store_port/persist/live_two_devices.rs:131:21:
+the sender keeps its file: Unavailable("manifest_refused")
+
+thread 'tokio-rt-worker' (2929943) panicked at src/store_port/persist/live_two_devices.rs:131:21:
+the sender keeps its file: Unavailable("manifest_refused")
+
+thread 'tokio-rt-worker' (2929939) panicked at src/store_port/persist/live_two_devices.rs:131:21:
+the sender keeps its file: Unavailable("manifest_refused")
+
+thread 'tokio-rt-worker' (2929941) panicked at src/store_port/persist/live_two_devices.rs:131:21:
+the sender keeps its file: Unavailable("manifest_refused")
+
+thread 'mesh::wire::blob::tests::receipt_tests::unopened_a_chunked_file_reaches_every_node_in_the_fields_order' (2929911) panicked at src/mesh/wire/blob/receipt_tests.rs:907:40:
+the run ended: JoinError::Panic(Id(41826), "the sender keeps its file: Unavailable(\"manifest_refused\")", ...)
+test mesh::wire::blob::tests::receipt_tests::unopened_a_chunked_file_reaches_every_node_in_the_fields_order ... FAILED
+
+thread 'tokio-rt-worker' (2929985) panicked at src/store_port/persist/live_two_devices.rs:131:21:
+the sender keeps its file: Unavailable("manifest_refused")
+
+thread 'tokio-rt-worker' (2929985) panicked at src/store_port/persist/live_two_devices.rs:131:21:
+the sender keeps its file: Unavailable("manifest_refused")
+
+thread 'tokio-rt-worker' (2929987) panicked at src/store_port/persist/live_two_devices.rs:131:21:
+the sender keeps its file: Unavailable("manifest_refused")
+
+thread 'tokio-rt-worker' (2929987) panicked at src/store_port/persist/live_two_devices.rs:131:21:
+the sender keeps its file: Unavailable("manifest_refused")
+
+thread 'mesh::wire::blob::tests::receipt_tests::unopened_a_chunked_file_reaches_every_node_when_the_first_answer_is_lost' (2929955) panicked at src/mesh/wire/blob/receipt_tests.rs:907:40:
+the run ended: JoinError::Panic(Id(42180), "the sender keeps its file: Unavailable(\"manifest_refused\")", ...)
+test mesh::wire::blob::tests::receipt_tests::unopened_a_chunked_file_reaches_every_node_when_the_first_answer_is_lost ... FAILED
+OneBlob ReceiptsFirst seed 1: 2950 ms: the sender's receipts at second device
+OneBlob ReceiptsFirst seed 4: 2758 ms: the sender's receipts at second device
+OneBlob ReceiptsFirst seed 1: 3234 ms: the sender's receipts at other member
+OneBlob ReceiptsFirst seed 4: 3134 ms: the sender's receipts at other member
+OneBlob ReceiptsFirst seed 3: 2837 ms: the sender's receipts at second device
+OneBlob ReceiptsFirst seed 2: 2868 ms: the sender's receipts at second device
+OneBlob ReceiptsFirst seed 2: 3114 ms: the sender's receipts at other member
+OneBlob ReceiptsFirst seed 1: 3874 ms: the file row at second device
+OneBlob ReceiptsFirst seed 3: 3152 ms: the sender's receipts at other member
+OneBlob ReceiptsFirst seed 4: 3839 ms: the file row at second device
+OneBlob ReceiptsFirst seed 1: 4272 ms: the file row at other member
+OneBlob ReceiptsFirst seed 2: 3809 ms: the file row at second device
+OneBlob ReceiptsFirst seed 4: 4241 ms: the file row at other member
+OneBlob ReceiptsFirst seed 3: 3979 ms: the file row at second device
+OneBlob ReceiptsFirst seed 2: 4299 ms: the file row at other member
+OneBlob ReceiptsFirst seed 3: 4588 ms: the file row at other member
+OneBlob SecondDeviceFirst seed 4: 3213 ms: the file row at second device
+OneBlob SecondDeviceFirst seed 1: 3187 ms: the file row at second device
+OneBlob SecondDeviceFirst seed 4: 3776 ms: the sender's receipts at second device
+OneBlob SecondDeviceFirst seed 2: 3505 ms: the file row at second device
+OneBlob SecondDeviceFirst seed 1: 3596 ms: the sender's receipts at second device
+OneBlob SecondDeviceFirst seed 3: 2986 ms: the file row at second device
+OneBlob SecondDeviceFirst seed 2: 3899 ms: the sender's receipts at second device
+OneBlob SecondDeviceFirst seed 3: 3447 ms: the sender's receipts at second device
+OneBlob ReceiptsFirst seed 1: 17671 ms: second device holds [false]; file_holders: Nodes{"sender"}; gate: from sender: ["Ok(Go)"]; from other member: ["Ok(Refuse(RefusalName(\"sender_no_receipt\")))"];
+OneBlob ReceiptsFirst seed 4: 17552 ms: second device holds [false]; file_holders: Nodes{"sender"}; gate: from sender: ["Ok(Go)"]; from other member: ["Ok(Refuse(RefusalName(\"sender_no_receipt\")))"];
+OneBlob ReceiptsFirst seed 2: 17302 ms: second device holds [false]; file_holders: Nodes{"sender"}; gate: from sender: ["Ok(Go)"]; from other member: ["Ok(Refuse(RefusalName(\"sender_no_receipt\")))"];
+OneBlob ReceiptsFirst seed 3: 17289 ms: second device holds [false]; file_holders: Nodes{"sender"}; gate: from sender: ["Ok(Go)"]; from other member: ["Ok(Refuse(RefusalName(\"sender_no_receipt\")))"];
+OneBlob ReceiptsFirst seed 1: 25918 ms: other member holds [false]; file_holders: Nodes{"second device", "sender"}; gate: from sender: ["Ok(Go)"]; from second device: ["Ok(Go)"];
+OneBlob ReceiptsFirst seed 2: 25413 ms: other member holds [false]; file_holders: Nodes{"second device", "sender"}; gate: from sender: ["Ok(Go)"]; from second device: ["Ok(Go)"];
+OneBlob ReceiptsFirst seed 3: 25395 ms: other member holds [false]; file_holders: Nodes{"second device", "sender"}; gate: from sender: ["Ok(Go)"]; from second device: ["Ok(Go)"];
+OneBlob ReceiptsFirst seed 4: 25768 ms: other member holds [false]; file_holders: Nodes{"second device", "sender"}; gate: from sender: ["Ok(Go)"]; from second device: ["Ok(Go)"];
+test mesh::wire::blob::tests::receipt_tests::unopened_a_one_blob_file_reaches_every_node_after_its_receipts has been running for over 60 seconds
+test mesh::wire::blob::tests::receipt_tests::unopened_a_one_blob_file_reaches_every_node_after_the_second_devices_receipts has been running for over 60 seconds

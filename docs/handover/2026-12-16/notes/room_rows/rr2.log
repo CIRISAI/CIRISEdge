@@ -1,0 +1,593 @@
+prune: ~/edge-wt-1131/target: 12 unused build units, freed 1.8 GB (unused > 3 d; or beyond the newest 3 per crate and idle > 2 h)
+grace-sched: 111628-422461 queued: edge:room rows, peak 8 GB (declared), cap 9.5 GB, normal
+grace-sched: 111628-422461 waits: the last slot is kept for the critical persist:persist-commit-hook-small, which is waiting
+grace-sched: 111628-422461 waits: the critical persist:persist-commit-hook-small is waiting for memory; nothing lower takes memory until it starts
+grace-sched: 111628-422461 waits: the last slot is kept for the critical persist:persist-private-tests, which is waiting
+grace-sched: 111628-422461 waits: behind the critical persist:persist-private-tests: no other heavy job starts until it does
+grace-sched: 111628-422461 waits: the last slot is kept for the critical persist:persist-private-tests, which is waiting
+grace-sched: 111628-422461 waits: 4 jobs running, the most this box runs at once
+grace-sched: 111628-422461 waits: the last slot is kept for the critical persist:persist-commit-hook-small, which is waiting
+grace-sched: 111628-422461 running (cap 9.5 GB, KSM merge on): cargo test --lib --features transport-reticulum mesh-harness test-anchor -- --nocapture --test-threads=1 room_rows_ voice_rows_
+   Compiling num-traits v0.2.19
+   Compiling zerocopy v0.8.55
+   Compiling num-integer v0.1.46
+   Compiling icu_properties_data v2.2.0
+   Compiling icu_normalizer_data v2.2.0
+   Compiling syn v1.0.109
+   Compiling crypto-bigint v0.7.7
+   Compiling num-bigint v0.4.8
+   Compiling icu_normalizer v2.2.0
+   Compiling icu_properties v2.2.0
+   Compiling libc v0.2.189
+   Compiling idna_adapter v1.2.2
+   Compiling zvariant_utils v1.0.1
+   Compiling ppv-lite86 v0.2.21
+   Compiling elliptic-curve v0.14.1
+   Compiling idna v1.1.0
+   Compiling primefield v0.14.0
+   Compiling rfc6979 v0.6.0
+   Compiling getrandom v0.2.17
+   Compiling wnaf v0.14.1
+   Compiling zvariant_derive v3.15.2
+   Compiling num-rational v0.4.2
+   Compiling num-iter v0.1.46
+   Compiling num-complex v0.4.6
+   Compiling module-lattice v0.2.3
+   Compiling rustls v0.23.46
+   Compiling num v0.4.3
+   Compiling libdbus-sys v0.2.7
+   Compiling zvariant v3.15.2
+   Compiling primeorder v0.14.0
+   Compiling const-random-macro v0.1.16
+   Compiling ecdsa v0.17.0
+   Compiling url v2.5.9
+   Compiling rand_chacha v0.3.1
+   Compiling asn1-rs v0.6.2
+   Compiling ml-kem v0.3.2
+   Compiling rand v0.8.7
+   Compiling zbus_macros v3.15.2
+   Compiling const-random v0.1.18
+   Compiling zbus_names v2.6.1
+   Compiling derivative v2.2.0
+   Compiling half v2.7.1
+   Compiling libcrux-intrinsics v0.0.9
+   Compiling ciborium-ll v0.2.2
+   Compiling zbus v3.15.2
+   Compiling x-wing v0.1.1
+   Compiling ahash v0.8.12
+   Compiling tokio-rustls v0.26.4
+   Compiling k256 v0.14.0
+   Compiling p256 v0.14.0
+   Compiling ml-dsa v0.1.1
+   Compiling rmp v0.8.15
+   Compiling libm v0.2.16
+   Compiling unicode-general-category v1.1.0
+   Compiling ciris-crypto v23.16.0 (https://github.com/CIRISAI/CIRISVerify?tag=v23.16.0#00b686b9)
+   Compiling hyper-rustls v0.27.9
+   Compiling secret-service v3.1.0
+   Compiling dbus v0.9.12
+   Compiling tower-http v0.6.11
+   Compiling oid-registry v0.7.1
+   Compiling ciborium v0.2.2
+   Compiling der-parser v9.0.0
+   Compiling ciris-keyring v23.16.0 (https://github.com/CIRISAI/CIRISVerify?tag=v23.16.0#00b686b9)
+   Compiling x509-parser v0.16.0
+   Compiling referencing v0.46.10
+   Compiling libcrux-sha3 v0.0.11
+   Compiling dbus-tokio v0.7.6
+   Compiling dbus-crossroads v0.5.3
+   Compiling reqwest v0.12.28
+   Compiling fraction v0.15.4
+   Compiling serde-pickle v1.2.0
+   Compiling jsonschema v0.46.10
+   Compiling chrono v0.4.45
+   Compiling h3o v0.7.1
+   Compiling ciris-verify-core v23.16.0 (https://github.com/CIRISAI/CIRISVerify?tag=v23.16.0#00b686b9)
+   Compiling bluer v0.17.4
+   Compiling libcrux-ml-kem v0.0.11
+   Compiling plotters v0.3.7
+   Compiling igd-next v0.18.0
+   Compiling rmp-serde v1.3.1
+   Compiling rmpv v1.3.1
+   Compiling leviculum-lxmf v0.34.0+ciris.6 (https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc52)
+   Compiling rand_chacha v0.9.0
+   Compiling leviculum-std v0.34.0+ciris.6 (https://github.com/CIRISAI/leviculum?tag=v0.34.0%2Bciris.6#1f5abc52)
+   Compiling ciris-persist v62.10.0 (https://github.com/CIRISAI/CIRISPersist?tag=v62.10.0#065640f9)
+   Compiling proptest v1.11.0
+   Compiling criterion v0.5.1
+   Compiling libcrux-kem v0.0.10
+   Compiling ciris-edge v47.4.4 (~/edge-wt-1131)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 13s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/deps/ciris_edge-107118060349bcef)
+
+running 18 tests
+test store_port::persist::live_room_rows::room_rows_a_former_member ...   put a key record: Admitted
+  put a key record: Admitted
+  put a key record: Admitted
+  put founding by a: Admitted
+  put founding by c: Admitted
+  put a's invitation of x: Admitted
+  put x's acceptance: Admitted
+  put a's widening: Admitted
+  put c's widening: Admitted
+  x joined: founding signer=a cosigners=["c"]
+  x joined: Seen { members: ["a", "c", "x"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c"), ("x", "x")], removals: 0 }
+  put x's resignation: Admitted
+  before: founding signer=a cosigners=["c"]
+  before: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 1 }
+  put the extra statement: Admitted
+  after the extra statement: founding signer=x cosigners=["c", "a"]
+  after the extra statement: authored withdrawal presented=false concluded=false
+  after the extra statement: counted withdrawal presented=false concluded=false
+  after the extra statement: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 1 }
+  put authored withdrawal: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal: founding signer=x cosigners=["c", "a"]
+  after authored withdrawal: authored withdrawal presented=false concluded=false
+  after authored withdrawal: counted withdrawal presented=false concluded=false
+  after authored withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 1 }
+  put counted withdrawal: Admitted
+  after counted withdrawal: founding signer=x cosigners=["c", "a"]
+  after counted withdrawal: authored withdrawal presented=false concluded=false
+  after counted withdrawal: counted withdrawal presented=true concluded=false
+  after counted withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 1 }
+ok
+test store_port::persist::live_room_rows::room_rows_a_founders_second_device_as_the_founder ...   put a key record: Held { waiting_on: Other("waits_on_key_proof") }
+  put a key record: Admitted
+  put a key record: Admitted
+  put founding by a: Admitted
+  put founding by c: Admitted
+  put c's occurrence of the device: Admitted
+  put the device's voice of it: Admitted
+  before: founding signer=c cosigners=["a"]
+  before: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c"), ("c", "c's device")], removals: 0 }
+  put the extra statement: Held { waiting_on: Other("waits_on_key_proof") }
+  after the extra statement: founding signer=c cosigners=["a"]
+  after the extra statement: authored withdrawal presented=false concluded=false
+  after the extra statement: counted withdrawal presented=false concluded=false
+  after the extra statement: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c"), ("c", "c's device")], removals: 0 }
+  put authored withdrawal: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal: founding signer=c cosigners=["a"]
+  after authored withdrawal: authored withdrawal presented=false concluded=false
+  after authored withdrawal: counted withdrawal presented=false concluded=false
+  after authored withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c"), ("c", "c's device")], removals: 0 }
+  put counted withdrawal: Admitted
+  after counted withdrawal: founding signer=c cosigners=["a"]
+  after counted withdrawal: authored withdrawal presented=false concluded=false
+  after counted withdrawal: counted withdrawal presented=true concluded=false
+  after counted withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c"), ("c", "c's device")], removals: 0 }
+ok
+test store_port::persist::live_room_rows::room_rows_a_founders_second_device_under_its_own_reference ...   put a key record: Held { waiting_on: Other("waits_on_key_proof") }
+  put a key record: Admitted
+  put a key record: Admitted
+  put founding by a: Admitted
+  put founding by c: Admitted
+  put c's occurrence of the device: Admitted
+  put the device's voice of it: Admitted
+  before: founding signer=a cosigners=["c"]
+  before: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c"), ("c", "c's device")], removals: 0 }
+  put the extra statement: Admitted
+  after the extra statement: founding signer=c's device cosigners=["c", "a"]
+  after the extra statement: authored withdrawal presented=false concluded=false
+  after the extra statement: counted withdrawal presented=false concluded=false
+  after the extra statement: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c"), ("c", "c's device")], removals: 0 }
+  put authored withdrawal: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal: founding signer=c's device cosigners=["c", "a"]
+  after authored withdrawal: authored withdrawal presented=false concluded=false
+  after authored withdrawal: counted withdrawal presented=false concluded=false
+  after authored withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c"), ("c", "c's device")], removals: 0 }
+  put counted withdrawal: Admitted
+  after counted withdrawal: founding signer=c's device cosigners=["c", "a"]
+  after counted withdrawal: authored withdrawal presented=false concluded=false
+  after counted withdrawal: counted withdrawal presented=true concluded=false
+  after counted withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c"), ("c", "c's device")], removals: 0 }
+ok
+test store_port::persist::live_room_rows::room_rows_a_key_made_after_the_founding_signs_it ...  == record stated before the founding: false
+  put a key record: Admitted
+  put a key record: Admitted
+  put a key record: Admitted
+  put founding by a: Admitted
+  put founding by c: Admitted
+  before: founding signer=a cosigners=["c"]
+  before: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put the extra statement: Held { waiting_on: Other("pending") }
+  after the extra statement: founding signer=a cosigners=["c"]
+  after the extra statement: authored withdrawal presented=false concluded=false
+  after the extra statement: counted withdrawal presented=false concluded=false
+  after the extra statement: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put authored withdrawal: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal: founding signer=a cosigners=["c"]
+  after authored withdrawal: authored withdrawal presented=false concluded=false
+  after authored withdrawal: counted withdrawal presented=false concluded=false
+  after authored withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put counted withdrawal: Admitted
+  after counted withdrawal: founding signer=a cosigners=["c"]
+  after counted withdrawal: authored withdrawal presented=false concluded=false
+  after counted withdrawal: counted withdrawal presented=true concluded=false
+  after counted withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+ == record stated before the founding: true
+  put a key record: Admitted
+  put a key record: Admitted
+  put a key record: Admitted
+  put founding by a: Admitted
+  put founding by c: Admitted
+  before: founding signer=a cosigners=["c"]
+  before: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put the extra statement: Admitted
+  after the extra statement: founding signer=a cosigners=["x", "c"]
+  after the extra statement: authored withdrawal presented=false concluded=false
+  after the extra statement: counted withdrawal presented=false concluded=false
+  after the extra statement: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put authored withdrawal: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal: founding signer=a cosigners=["x", "c"]
+  after authored withdrawal: authored withdrawal presented=false concluded=false
+  after authored withdrawal: counted withdrawal presented=false concluded=false
+  after authored withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put counted withdrawal: Admitted
+  after counted withdrawal: founding signer=a cosigners=["x", "c"]
+  after counted withdrawal: authored withdrawal presented=false concluded=false
+  after counted withdrawal: counted withdrawal presented=true concluded=false
+  after counted withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+ok
+test store_port::persist::live_room_rows::room_rows_a_listed_founder_resigns ...   put a key record: Admitted
+  put a key record: Admitted
+  put founding by a: Admitted
+  put founding by c: Admitted
+  before: founding signer=c cosigners=["a"]
+  before: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put c's resignation: Admitted
+  after: founding signer=c cosigners=["a"]
+  after: Seen { members: ["a"], founders: [], duty: ["a"], wraps: [("a", "a")], removals: 1 }
+ok
+test store_port::persist::live_room_rows::room_rows_a_listed_founder_withdraws_the_founding_record ...   put a key record: Admitted
+  put a key record: Admitted
+  put founding by a: Admitted
+  put founding by c: Admitted
+  before: founding signer=c cosigners=["a"]
+  before: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put authored withdrawal: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal: founding signer=c cosigners=["a"]
+  after authored withdrawal: authored withdrawal presented=false concluded=false
+  after authored withdrawal: counted withdrawal presented=false concluded=false
+  after authored withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put counted withdrawal: Admitted
+  after counted withdrawal: founding signer=c cosigners=["a"]
+  after counted withdrawal: authored withdrawal presented=false concluded=false
+  after counted withdrawal: counted withdrawal presented=true concluded=false
+  after counted withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  a listed founder's withdrawal leaves ["a", "c"]
+ok
+test store_port::persist::live_room_rows::room_rows_an_invited_key_that_never_joined ...   put a key record: Admitted
+  put a key record: Admitted
+  put a key record: Admitted
+  put founding by a: Admitted
+  put founding by c: Admitted
+  put a's invitation of x: Admitted
+  before: founding signer=a cosigners=["c"]
+  before: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put the extra statement: Admitted
+  after the extra statement: founding signer=a cosigners=["c", "x"]
+  after the extra statement: authored withdrawal presented=false concluded=false
+  after the extra statement: counted withdrawal presented=false concluded=false
+  after the extra statement: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put authored withdrawal: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal: founding signer=a cosigners=["c", "x"]
+  after authored withdrawal: authored withdrawal presented=false concluded=false
+  after authored withdrawal: counted withdrawal presented=false concluded=false
+  after authored withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put counted withdrawal: Admitted
+  after counted withdrawal: founding signer=a cosigners=["c", "x"]
+  after counted withdrawal: authored withdrawal presented=false concluded=false
+  after counted withdrawal: counted withdrawal presented=true concluded=false
+  after counted withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+ok
+test store_port::persist::live_room_rows::room_rows_an_unlisted_key_signs_the_founding_record_and_withdraws_it ...  == Local
+  put a key record: Admitted
+  put a key record: Admitted
+  put a key record: Admitted
+  put founding by a: Admitted
+  put founding by c: Admitted
+  before: founding signer=a cosigners=["c"]
+  before: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put the extra statement: Admitted
+  after the extra statement: founding signer=a cosigners=["c", "x"]
+  after the extra statement: authored withdrawal presented=false concluded=false
+  after the extra statement: counted withdrawal presented=false concluded=false
+  after the extra statement: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put authored withdrawal: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal: founding signer=a cosigners=["c", "x"]
+  after authored withdrawal: authored withdrawal presented=false concluded=false
+  after authored withdrawal: counted withdrawal presented=false concluded=false
+  after authored withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put counted withdrawal: Admitted
+  after counted withdrawal: founding signer=a cosigners=["c", "x"]
+  after counted withdrawal: authored withdrawal presented=false concluded=false
+  after counted withdrawal: counted withdrawal presented=true concluded=false
+  after counted withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+ == Peer
+  put a key record: Admitted
+  put a key record: Admitted
+  put a key record: Admitted
+  put founding by a: Admitted
+  put founding by c: Admitted
+  before: founding signer=c cosigners=["a"]
+  before: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put the extra statement: Admitted
+  after the extra statement: founding signer=c cosigners=["x", "a"]
+  after the extra statement: authored withdrawal presented=false concluded=false
+  after the extra statement: counted withdrawal presented=false concluded=false
+  after the extra statement: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put authored withdrawal: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal: founding signer=c cosigners=["x", "a"]
+  after authored withdrawal: authored withdrawal presented=false concluded=false
+  after authored withdrawal: counted withdrawal presented=false concluded=false
+  after authored withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put counted withdrawal: Admitted
+  after counted withdrawal: founding signer=c cosigners=["x", "a"]
+  after counted withdrawal: authored withdrawal presented=false concluded=false
+  after counted withdrawal: counted withdrawal presented=true concluded=false
+  after counted withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+ok
+test store_port::persist::live_room_rows::room_rows_an_unlisted_key_that_did_not_sign_withdraws_the_founding_record ...  == Local
+  put a key record: Admitted
+  put a key record: Admitted
+  put a key record: Admitted
+  put founding by a: Admitted
+  put founding by c: Admitted
+  before: founding signer=c cosigners=["a"]
+  before: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put authored withdrawal: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal: founding signer=c cosigners=["a"]
+  after authored withdrawal: authored withdrawal presented=false concluded=false
+  after authored withdrawal: counted withdrawal presented=false concluded=false
+  after authored withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put counted withdrawal: Admitted
+  after counted withdrawal: founding signer=c cosigners=["a"]
+  after counted withdrawal: authored withdrawal presented=false concluded=false
+  after counted withdrawal: counted withdrawal presented=true concluded=false
+  after counted withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+ == Peer
+  put a key record: Admitted
+  put a key record: Admitted
+  put a key record: Admitted
+  put founding by a: Admitted
+  put founding by c: Admitted
+  before: founding signer=c cosigners=["a"]
+  before: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put authored withdrawal: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal: founding signer=c cosigners=["a"]
+  after authored withdrawal: authored withdrawal presented=false concluded=false
+  after authored withdrawal: counted withdrawal presented=false concluded=false
+  after authored withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put counted withdrawal: Admitted
+  after counted withdrawal: founding signer=c cosigners=["a"]
+  after counted withdrawal: authored withdrawal presented=false concluded=false
+  after counted withdrawal: counted withdrawal presented=true concluded=false
+  after counted withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+ok
+test store_port::persist::live_room_rows::room_rows_the_unlisted_statement_sorts_first_or_last ...   put a key record: Admitted
+  put a key record: Admitted
+  put a key record: Admitted
+  put founding by a: Admitted
+  put founding by c: Admitted
+ == want first=true: tries=1 sorts first=true (a re-sign changes the id: false)
+  before: founding signer=a cosigners=["c"]
+  before: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put the extra statement: Admitted
+  after the extra statement: founding signer=x cosigners=["c", "a"]
+  after the extra statement: authored withdrawal presented=false concluded=false
+  after the extra statement: counted withdrawal presented=false concluded=false
+  after the extra statement: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put authored withdrawal: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal: founding signer=x cosigners=["c", "a"]
+  after authored withdrawal: authored withdrawal presented=false concluded=false
+  after authored withdrawal: counted withdrawal presented=false concluded=false
+  after authored withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put counted withdrawal: Admitted
+  after counted withdrawal: founding signer=x cosigners=["c", "a"]
+  after counted withdrawal: authored withdrawal presented=false concluded=false
+  after counted withdrawal: counted withdrawal presented=true concluded=false
+  after counted withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put a key record: Admitted
+  put a key record: Admitted
+  put a key record: Admitted
+  put founding by a: Admitted
+  put founding by c: Admitted
+ == want first=false: tries=500 sorts first=true (a re-sign changes the id: false)
+  before: founding signer=c cosigners=["a"]
+  before: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put the extra statement: Admitted
+  after the extra statement: founding signer=x cosigners=["c", "a"]
+  after the extra statement: authored withdrawal presented=false concluded=false
+  after the extra statement: counted withdrawal presented=false concluded=false
+  after the extra statement: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put authored withdrawal: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal: founding signer=x cosigners=["c", "a"]
+  after authored withdrawal: authored withdrawal presented=false concluded=false
+  after authored withdrawal: counted withdrawal presented=false concluded=false
+  after authored withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put counted withdrawal: Admitted
+  after counted withdrawal: founding signer=x cosigners=["c", "a"]
+  after counted withdrawal: authored withdrawal presented=false concluded=false
+  after counted withdrawal: counted withdrawal presented=true concluded=false
+  after counted withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+ok
+test store_port::persist::live_room_rows::room_rows_the_withdrawal_arrives_before_the_unlisted_statement ...   put a key record: Admitted
+  put a key record: Admitted
+  put a key record: Admitted
+  put founding by a: Admitted
+  put founding by c: Admitted
+  before: founding signer=c cosigners=["a"]
+  before: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put authored withdrawal: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal: founding signer=c cosigners=["a"]
+  after authored withdrawal: authored withdrawal presented=false concluded=false
+  after authored withdrawal: counted withdrawal presented=false concluded=false
+  after authored withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put counted withdrawal: Admitted
+  after counted withdrawal: founding signer=c cosigners=["a"]
+  after counted withdrawal: authored withdrawal presented=false concluded=false
+  after counted withdrawal: counted withdrawal presented=true concluded=false
+  after counted withdrawal: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+  put the extra statement: Admitted
+  after the extra statement: founding signer=c cosigners=["a", "x"]
+  after the extra statement: authored withdrawal presented=false concluded=false
+  after the extra statement: counted withdrawal presented=true concluded=false
+  after the extra statement: Seen { members: ["a", "c"], founders: [], duty: ["a", "c"], wraps: [("a", "a"), ("c", "c")], removals: 0 }
+ok
+test store_port::persist::live_voice::voice_rows_a_former_member ...   as a member: bob's node holds the founding record=true, may have it: Ok(Yes)
+  put bob's resignation: Admitted
+  after leaving: may bob's node have it: Ok(No(RefusalName("audience_not_in_audience")))
+  before: founding signer=alice cosigners=[]
+  before: Seen { members: ["alice"], founders: [], duty: ["alice"], wraps: [("alice", "alice")], removals: 1 }
+  put the extra statement: Admitted
+  after the extra statement: founding signer=alice cosigners=["bob"]
+  after the extra statement: Seen { members: ["alice"], founders: [], duty: ["alice"], wraps: [("alice", "alice")], removals: 1 }
+  put authored withdrawal, no voice head: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal, no voice head: founding signer=alice cosigners=["bob"]
+  after authored withdrawal, no voice head: authored withdrawal, no voice head presented=false concluded=false
+  after authored withdrawal, no voice head: Seen { members: ["alice"], founders: [], duty: ["alice"], wraps: [("alice", "alice")], removals: 1 }
+
+thread 'store_port::persist::live_voice::voice_rows_a_former_member' (1717706) panicked at src/store_port/persist/live_voice.rs:1906:10:
+a withdrawal naming its voice head: Payload("malformed:also")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test store_port::persist::live_voice::voice_rows_a_member_who_is_no_founder ...   before: founding signer=alice cosigners=[]
+  before: Seen { members: ["alice", "bob"], founders: [], duty: ["alice"], wraps: [("alice", "alice"), ("bob", "bob")], removals: 0 }
+  put the extra statement: Admitted
+  after the extra statement: founding signer=alice cosigners=["bob"]
+  after the extra statement: Seen { members: ["alice", "bob"], founders: [], duty: ["alice"], wraps: [("alice", "alice"), ("bob", "bob")], removals: 0 }
+  put authored withdrawal, no voice head: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal, no voice head: founding signer=alice cosigners=["bob"]
+  after authored withdrawal, no voice head: authored withdrawal, no voice head presented=false concluded=false
+  after authored withdrawal, no voice head: Seen { members: ["alice", "bob"], founders: [], duty: ["alice"], wraps: [("alice", "alice"), ("bob", "bob")], removals: 0 }
+
+thread 'store_port::persist::live_voice::voice_rows_a_member_who_is_no_founder' (1718216) panicked at src/store_port/persist/live_voice.rs:1906:10:
+a withdrawal naming its voice head: Payload("malformed:also")
+FAILED
+test store_port::persist::live_voice::voice_rows_an_invited_voice_that_did_not_sign ...   put dana's person record: Admitted
+  put dana's room key record: Admitted
+  not invited: may her room key have the founding record? Ok(No(RefusalName("audience_not_in_audience")))
+  not invited: may her person have the founding record? Ok(No(RefusalName("audience_not_in_audience")))
+  not invited: may her node have the founding record? Ok(No(RefusalName("audience_not_in_audience")))
+  put alice's invitation of dana: Admitted
+  invited: may her room key have the founding record? Ok(No(RefusalName("audience_not_in_audience")))
+  invited: may her person have the founding record? Ok(No(RefusalName("audience_not_in_audience")))
+  invited: may her node have the founding record? Ok(No(RefusalName("audience_not_in_audience")))
+  put dana's in-room binding of her node: Admitted
+  put her node's voice of it: Admitted
+  invited, her node bound in the room: may her room key have the founding record? Ok(No(RefusalName("audience_not_in_audience")))
+  invited, her node bound in the room: may her person have the founding record? Ok(No(RefusalName("audience_not_in_audience")))
+  invited, her node bound in the room: may her node have the founding record? Ok(No(RefusalName("audience_not_in_audience")))
+  before: founding signer=alice cosigners=[]
+  before: Seen { members: ["alice", "bob"], founders: [], duty: ["alice"], wraps: [("alice", "alice"), ("bob", "bob")], removals: 0 }
+  put authored withdrawal, no voice head: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal, no voice head: founding signer=alice cosigners=[]
+  after authored withdrawal, no voice head: authored withdrawal, no voice head presented=false concluded=false
+  after authored withdrawal, no voice head: Seen { members: ["alice", "bob"], founders: [], duty: ["alice"], wraps: [("alice", "alice"), ("bob", "bob")], removals: 0 }
+
+thread 'store_port::persist::live_voice::voice_rows_an_invited_voice_that_did_not_sign' (1718559) panicked at src/store_port/persist/live_voice.rs:1906:10:
+a withdrawal naming its voice head: Payload("malformed:also")
+FAILED
+test store_port::persist::live_voice::voice_rows_an_invited_voice_that_never_joined ...   put dana's person record: Admitted
+  put dana's room key record: Admitted
+  not invited: may her room key have the founding record? Ok(No(RefusalName("audience_not_in_audience")))
+  not invited: may her person have the founding record? Ok(No(RefusalName("audience_not_in_audience")))
+  not invited: may her node have the founding record? Ok(No(RefusalName("audience_not_in_audience")))
+  put alice's invitation of dana: Admitted
+  invited: may her room key have the founding record? Ok(No(RefusalName("audience_not_in_audience")))
+  invited: may her person have the founding record? Ok(No(RefusalName("audience_not_in_audience")))
+  invited: may her node have the founding record? Ok(No(RefusalName("audience_not_in_audience")))
+  put dana's in-room binding of her node: Admitted
+  put her node's voice of it: Admitted
+  invited, her node bound in the room: may her room key have the founding record? Ok(No(RefusalName("audience_not_in_audience")))
+  invited, her node bound in the room: may her person have the founding record? Ok(No(RefusalName("audience_not_in_audience")))
+  invited, her node bound in the room: may her node have the founding record? Ok(No(RefusalName("audience_not_in_audience")))
+  before: founding signer=alice cosigners=[]
+  before: Seen { members: ["alice", "bob"], founders: [], duty: ["alice"], wraps: [("alice", "alice"), ("bob", "bob")], removals: 0 }
+  put the extra statement: Admitted
+  after the extra statement: founding signer=dana cosigners=["alice"]
+  after the extra statement: Seen { members: ["alice", "bob"], founders: [], duty: ["alice"], wraps: [("alice", "alice"), ("bob", "bob")], removals: 0 }
+  put authored withdrawal, no voice head: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal, no voice head: founding signer=dana cosigners=["alice"]
+  after authored withdrawal, no voice head: authored withdrawal, no voice head presented=false concluded=false
+  after authored withdrawal, no voice head: Seen { members: ["alice", "bob"], founders: [], duty: ["alice"], wraps: [("alice", "alice"), ("bob", "bob")], removals: 0 }
+
+thread 'store_port::persist::live_voice::voice_rows_an_invited_voice_that_never_joined' (1718807) panicked at src/store_port/persist/live_voice.rs:1906:10:
+a withdrawal naming its voice head: Payload("malformed:also")
+FAILED
+test store_port::persist::live_voice::voice_rows_the_founders_second_key_as_the_voice ...   before: founding signer=alice cosigners=[]
+  before: Seen { members: ["alice", "bob"], founders: [], duty: ["alice"], wraps: [("alice", "alice"), ("alice", "alice's phone"), ("bob", "bob")], removals: 0 }
+  put the extra statement: Held { waiting_on: Other("waits_on_key_proof") }
+  after the extra statement: founding signer=alice cosigners=[]
+  after the extra statement: Seen { members: ["alice", "bob"], founders: [], duty: ["alice"], wraps: [("alice", "alice"), ("alice", "alice's phone"), ("bob", "bob")], removals: 0 }
+  put authored withdrawal, no voice head: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal, no voice head: founding signer=alice cosigners=[]
+  after authored withdrawal, no voice head: authored withdrawal, no voice head presented=false concluded=false
+  after authored withdrawal, no voice head: Seen { members: ["alice", "bob"], founders: [], duty: ["alice"], wraps: [("alice", "alice"), ("alice", "alice's phone"), ("bob", "bob")], removals: 0 }
+
+thread 'store_port::persist::live_voice::voice_rows_the_founders_second_key_as_the_voice' (1718951) panicked at src/store_port/persist/live_voice.rs:1906:10:
+a withdrawal naming its voice head: Payload("malformed:also")
+FAILED
+test store_port::persist::live_voice::voice_rows_the_founders_second_key_under_its_own_reference ...   before: founding signer=alice cosigners=[]
+  before: Seen { members: ["alice", "bob"], founders: [], duty: ["alice"], wraps: [("alice", "alice"), ("alice", "alice's phone"), ("bob", "bob")], removals: 0 }
+  put the extra statement: Admitted
+  after the extra statement: founding signer=alice cosigners=["alice's phone"]
+  after the extra statement: Seen { members: ["alice", "bob"], founders: [], duty: ["alice"], wraps: [("alice", "alice"), ("alice", "alice's phone"), ("bob", "bob")], removals: 0 }
+  put authored withdrawal, no voice head: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal, no voice head: founding signer=alice cosigners=["alice's phone"]
+  after authored withdrawal, no voice head: authored withdrawal, no voice head presented=false concluded=false
+  after authored withdrawal, no voice head: Seen { members: ["alice", "bob"], founders: [], duty: ["alice"], wraps: [("alice", "alice"), ("alice", "alice's phone"), ("bob", "bob")], removals: 0 }
+
+thread 'store_port::persist::live_voice::voice_rows_the_founders_second_key_under_its_own_reference' (1719260) panicked at src/store_port/persist/live_voice.rs:1906:10:
+a withdrawal naming its voice head: Payload("malformed:also")
+FAILED
+test store_port::persist::live_voice::voice_rows_the_listed_founder ...   before: founding signer=alice cosigners=[]
+  before: Seen { members: ["alice", "bob"], founders: [], duty: ["alice"], wraps: [("alice", "alice"), ("bob", "bob")], removals: 0 }
+  put authored withdrawal, no voice head: Refused { name: RefusalName("edition2_family_invalid"), retryable: false }
+    persist says: Err(MalformedRow { plane: "edition2", reason: "edition2_family_invalid", message: "author_column" })
+  after authored withdrawal, no voice head: founding signer=alice cosigners=[]
+  after authored withdrawal, no voice head: authored withdrawal, no voice head presented=false concluded=false
+  after authored withdrawal, no voice head: Seen { members: ["alice", "bob"], founders: [], duty: ["alice"], wraps: [("alice", "alice"), ("bob", "bob")], removals: 0 }
+
+thread 'store_port::persist::live_voice::voice_rows_the_listed_founder' (1719917) panicked at src/store_port/persist/live_voice.rs:1906:10:
+a withdrawal naming its voice head: Payload("malformed:also")
+FAILED
+
+failures:
+
+failures:
+    store_port::persist::live_voice::voice_rows_a_former_member
+    store_port::persist::live_voice::voice_rows_a_member_who_is_no_founder
+    store_port::persist::live_voice::voice_rows_an_invited_voice_that_did_not_sign
+    store_port::persist::live_voice::voice_rows_an_invited_voice_that_never_joined
+    store_port::persist::live_voice::voice_rows_the_founders_second_key_as_the_voice
+    store_port::persist::live_voice::voice_rows_the_founders_second_key_under_its_own_reference
+    store_port::persist::live_voice::voice_rows_the_listed_founder
+
+test result: FAILED. 11 passed; 7 failed; 0 ignored; 0 measured; 1920 filtered out; finished in 131.41s
+
+error: test failed, to rerun pass `--lib`
+grace-sched: 111628-422461 done: rc 101, 266 s, need 4.74 GB (memory.peak 7.74, estimate 8)
+exit=101
