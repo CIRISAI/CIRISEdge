@@ -41,7 +41,7 @@ use super::core::{
 use super::inner::{HopKey, LINK_ID_LEN};
 use super::keys::CallKeys;
 use super::port::{
-    require_base_mtu, HopLink, HopSent, LinkId, MediaOut, Offered, PaceIntake, PaceUnit,
+    require_base_mtu, HopCounter, HopLink, HopSent, LinkId, MediaOut, Offered, PaceIntake, PaceUnit,
 };
 use super::recv::{FrameQueue, LinkRx};
 use super::send::MediaFrame;
@@ -170,6 +170,8 @@ pub enum LinkEvent {
         tx_key: HopKey,
         /// The link id both hop seals bind to.
         link_id: [u8; LINK_ID_LEN],
+        /// The link's own hop counter for what this end sends.
+        tx_counter: HopCounter,
         /// The link's way out for media.
         out: SharedMediaOut,
         /// The path the link travels.
@@ -982,6 +984,7 @@ impl CallDriver {
                 rx,
                 tx_key,
                 link_id,
+                tx_counter,
                 out,
                 path,
                 opened_ms,
@@ -991,8 +994,10 @@ impl CallDriver {
                     self.shared.bump(e.token());
                     return;
                 }
-                self.out_links
-                    .insert(link, (HopLink::new(tx_key, link_id, 0), out));
+                self.out_links.insert(
+                    link,
+                    (HopLink::on_counter(tx_key, link_id, tx_counter), out),
+                );
                 self.links.insert(m, link);
                 self.link_member.insert(link, m);
                 self.step(CoreIn::LinkUp {
@@ -1010,8 +1015,7 @@ impl CallDriver {
                 rx_previous,
             }) => {
                 if let Some((hop, _)) = self.out_links.get_mut(&link) {
-                    let next = hop.next_seq();
-                    hop.rekey(tx_key, next);
+                    hop.rekey(tx_key);
                 }
                 self.step(CoreIn::Rekey {
                     link,
