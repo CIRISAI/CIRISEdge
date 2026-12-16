@@ -13,6 +13,39 @@ For someone who uses the app. Edge is the part that moves things between devices
 server that contains edge (the "host") decides which parts to switch on, so whether you have
 something also depends on your app.
 
+### The three must-haves of this release
+
+None of the three is finished in this base. What is missing is not counted in the tables below.
+
+| Must-have | What works today | What is missing |
+|---|---|---|
+| **The newer group encryption (MLS) switched on**, for chats and calls (#1139) | A chat group works in the code: people join, are removed, and a device keeps its place over a restart. It is left out of a normal build, and the host must also set it | Switching it on. Calls still take their keys from the room key, not from the group. The second cipher suite and moving a group to it. A branch, `mls/47.5`, is not merged: it adds the checks on who may join and who may change the group, removes devices whose permission has ended, lets a device ask to be added again, and runs the MLS tests in CI. On that branch, too, MLS is off, calls use the room key and there is one suite; it leaves some real-store tests switched off until the store and the kernel can answer them |
+| **A node never fills its own disk** (#1154, CIRISServer#1025) | Edge limits the size of a file it fetches by itself, set once at start: 16 MiB on a phone, if the host says it is a phone; no limit otherwise. Under the highest pressure the host can report, no new download starts, but other work is held too | A switch that pauses only automatic downloads while everything else goes on (#1154). Edge never looks at free space. Measuring all a node writes, acting on it and recovering is the server's part (CIRISServer#1025) |
+| **Direct connections between contacts** (#1149) | On by default, when the host names a meeting point. Two nodes go direct when each one's own person has accepted the other. If a direct connection stalls, it goes back to the relay | A contact accepted on a person's second device: that person's first device still says no. The fix is shared by server, store and edge. Edge's part: tell "not yet" from "no" (#1061), try again at once when the answer turns to yes, also during a call, and let the host read why a connection is not direct |
+
+### Also coming in this release, not merged yet
+
+Not counted in the tables below.
+
+| What | What is in the code today | What is missing |
+|---|---|---|
+| A file from another device starts downloading by itself, and a stuck download moves to a holder that has the file (#1153) | The search for missing files, and downloads that start without the host | A download can wait two minutes on someone who does not have the file, and then end |
+| Contacts learn when a person removes a device | A removal notice is never held back by the rule on needed keys | Nothing makes sure that contacts get it |
+| Removing a lost device, with persist 63.1 | This base is built on an unreleased persist 63.1 | No edge code for the removal was found |
+| Hiding traffic works without the host setting it up (#1140, #1141) | The rule that servers offer it and other devices do not | Nothing applies that rule unless the host does. A node with no setting also refuses a peer that asks for it |
+| Passing on anonymous messages follows the node's real role (#1142, #1143) | A server's duty to pass them on, a way to opt out, and the rule for phones (only on Wi-Fi while charging) | The host has to say that a node is a server seat. Opting out tells nobody. A phone's Wi-Fi and charging state is read once, at start |
+
+### Wanted, may come later
+
+These do not hold up the release.
+
+| What | What is in the code today | What is missing |
+|---|---|---|
+| Sending anonymously (#1144 to #1146) | Building, passing on and opening a message through three devices. Which device may sit at which step changes each hour on the global clock | The store does not yet say which devices may pass messages on, nor take a message at the end. Cover messages (#1144). The right name for a refused, reused key (#1145). Connections that hide traffic by default, which it rides on (#1146, after #1140 and #1141) |
+| Faster rings, with sound (#1150) | A ring is sent when a connection is up | With no connection it fails at once. Edge does not wait for one, check whether a connection is still alive, or act when the relay connection is lost. Edge has no ring sound; ringing is the host's part |
+
+### Everything, in plain words
+
 - **On by default**: it works as soon as the host starts edge.
 - **On when the host sets it**: it is finished here; the host has to switch it on or supply something.
 - **Built, off**: the code is there, but it is not ready to be used for real.
@@ -26,7 +59,7 @@ something also depends on your app.
 | A new device is sent only the keys it needs | On by default | It no longer receives the whole key directory. This needs the server side to be up to date too |
 | A message you could not read yet opens later | On by default | Your device asks for the missing part again, more and more slowly, until it arrives |
 | Small files, up to 16 KiB | On by default | They travel inside the message |
-| Larger files | On when the host sets it | In pieces, from several holders at once. Files you are missing are fetched without asking; on a phone only up to 16 MiB each |
+| Larger files | On when the host sets it | In pieces, from several holders at once. Files you are missing are fetched without asking; up to 16 MiB each if the host says the device is a phone |
 | Direct connections between two devices | On when the host sets it | Edge tries by default, but the host must name a meeting point. Only with your own devices and people you accepted as contacts |
 | Opening a port on your home router | On when the host sets it | Off until you say yes |
 | Finding devices on your home network | On when the host sets it | Off until you say yes |
@@ -49,25 +82,6 @@ something also depends on your app.
 | Proof that a call was delivered | Not there | |
 | Being sent to a less busy server | Not there | A full server only says no |
 | A stranger's device receiving public information on its own | Not there | It gets only what it needs to connect |
-
-**Coming in this release, not merged yet** (not counted below; no code for them was found here
-unless it says so):
-
-| What | What this base does today |
-|---|---|
-| A file from another device starts downloading by itself, and a stuck download moves to a holder that has the file (#1153) | The search for missing files is here. A download can still wait two minutes on someone who does not have the file and then end |
-| A switch that pauses automatic downloads (#1154) | None. Only the largest automatic size can be set, at start |
-| Contacts learn when a person removes a device | No special step. A removal notice is never held back by the rule on needed keys, but nothing makes sure that contacts get it |
-| Removing a lost device, with persist 63.1 | This base is already built on an unreleased persist 63.1. No edge code for the removal was found |
-
-**Planned after this release:**
-
-| What | What this base does today |
-|---|---|
-| Faster ringing, and the ring sound (#1150) | A ring with no connection ready fails at once; edge does not hold it. Sound is the app's part |
-| Direct connections when a contact was accepted on your second device (#1149) | The connection stays relayed |
-| MLS switched on, for calls too (#1139) | Built, off; chat only |
-| Anonymous sending (#1144 to #1146) | Built in part, off |
 
 ## Read this first
 
@@ -411,7 +425,7 @@ carried over unchanged were checked by their names and bounds in the source.
 - The replication want timeout is 20 s on an unshaped link. On a shaped link it grows with the link's agreed rate (the base plus the time the rate needs for the rows in flight at an assumed 4,096 bytes each, at most 120 s), because a row in cells takes longer than a plain one. A Have does not carry a row's size, so one large row (up to 64 KiB) on the slowest shaped class can still outlast the timeout and be served twice; a row that comes late is taken (`mesh_row_late_accepted`), and a second copy is counted `mesh_row_duplicate` and not applied. A radio interface is not rate-aware yet.
 - On the real store the blob verbs serve inline files (a file row with a digest, at most 1 MiB) and chunked files: plan, serve check, get, adopt, plain read of a public file, assembly in parts (inline only), the holder list, the owed list and "received by". A holder list is read only once the file's manifest is held here (a receipt names a digest, not the file row): before that the pull asks the linked peers the row's audience allows. A pull moves to another holder when one misses a chunk, and asks another holder too at a want's first silence (CIRISEdge#1072). A file this node dropped (its own `none` in force) is not on the owed list. A puller keeps what it wants within a window of the pieces its inbox can queue; on a link whose pieces are small one chunk is larger than that window, so a slow receiver can still shed, and the pieces past a hole are kept and the hole asked for once the stream ends. Backpressure from the blob inbox into the RNS Channel on the bulk link is not built. The owed list, the holder list and a digest's file rows are reads persist marks slow (they scan the file rows). A private file is never opened by the store: a plain read of one is refused (`blob_sealed_not_plain`). A withdrawn file's bytes are cut by the store when the author's withdraw is admitted. The bytes of a finished blob are parked by the store itself (64 MiB in all, at most 1 MiB each, ten minutes, in memory) and kept when a file row naming their digest is admitted through either put; a full park is a wait (`blob_park_full`). A statement the store holds on a key answers `waits_on_key_covering_record` or `waits_on_key_proof` to `held_reason`.
 - Edge is pinned to persist 63.1 by an untagged rev (`36b5bc72`), so this base cannot be released as it is. CIRISVerify is `v24.1.0` (tag). CIRISKernel 0.7.2 comes through persist, and edge reaches the kernel only through persist.
-- A file pull can wait 120 s on a member that does not have the file and then end (`sender_no_receipt`), though another member could serve it (CIRISEdge#1153). Automatic pulls cannot be paused while the node runs, only bounded in size at start (CIRISEdge#1154).
+- A file pull can wait 120 s on a member that does not have the file and then end (`sender_no_receipt`), though another member could serve it (CIRISEdge#1153). Automatic pulls cannot be paused while the node runs, only bounded in size at start (CIRISEdge#1154); the 16 MiB bound of a phone applies only when the host states the device class (the shaping policy's, or `BlobWireConfig::device_class`). Edge reads no free disk space.
 - Direct links need a facilitator named by the host; without one nothing is proposed. A contact accepted on a person's second device does not go direct, and sharing a room is not enough in practice because no node writes the route row it needs, both per the issue (CIRISEdge#1149).
 - A pinned seat does not start after a counted canonical re-bind (CIRISEdge#1043), and an unowned node that is announced is not held to the pairing plane (CIRISEdge#1051).
 - Port mapping asks for the TCP server ports and the facilitator's ports only. The socket a direct link is punched from is not mapped, so a phone that serves neither maps nothing.
