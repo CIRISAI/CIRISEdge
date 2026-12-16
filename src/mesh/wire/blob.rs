@@ -359,6 +359,12 @@ impl OwedMax {
     }
 }
 
+/// The least time between two reads of the store for its changes, in
+/// milliseconds. The store's mark moves on every admitted row; each read asks
+/// again for every parked pull and every held want, so the changes inside the
+/// gap are one read when it is up.
+const STORE_CHANGE_GAP_MS: u64 = 500;
+
 /// The wire's settings.
 #[derive(Debug, Clone)]
 pub struct BlobWireConfig {
@@ -1117,6 +1123,8 @@ pub struct BlobWire {
     count: CountFn,
     /// Pieces shed at the inbox, noted for the puller.
     shed: ShedNotes,
+    /// True while a change mark waits in the inbox.
+    mark_queued: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl BlobWire {
@@ -1154,8 +1162,10 @@ impl BlobWire {
             pulls_held: Arc::clone(&pulls_held),
             events: Arc::new(std::sync::Mutex::new(Some(ev_rx))),
         };
+        let mark_queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let task = BlobWireTask {
             shed: Arc::clone(&shed),
+            mark_queued: Arc::clone(&mark_queued),
             quiet: crate::mesh::pressure::never_quiet(),
             pulls_held,
             serve: ServeBook::new(cfg.serve),
@@ -1186,6 +1196,8 @@ impl BlobWire {
             owed_max: cfg.owed_max.resolve(cfg.device_class),
             owed_every_ms: cfg.owed_scan_every_ms,
             owed_last_ms: None,
+            changed_last_ms: None,
+            changed_due_ms: None,
             owed_pending: false,
             owed_after: None,
             plans: HashMap::new(),
@@ -1204,7 +1216,13 @@ impl BlobWire {
             disc_waiting: VecDeque::new(),
             disc_tickets: HashMap::new(),
         };
-        (Self { tx, count, shed }, blobs, task)
+        let wire = Self {
+            tx,
+            count,
+            shed,
+            mark_queued,
+        };
+        (wire, blobs, task)
     }
 
     fn put(&self, input: BlobIn) {
@@ -1287,9 +1305,16 @@ impl BlobWire {
         self.put(BlobIn::LinkDown { link, peer });
     }
 
-    /// The store's change mark moved.
+    /// The store's change mark moved. One mark waits in the inbox at a time:
+    /// the store admits rows faster than this plane reads for them, and a row
+    /// takes no place a frame could have.
     pub fn store_changed(&self) {
-        self.put(BlobIn::StoreChanged);
+        if !self
+            .mark_queued
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.put(BlobIn::StoreChanged);
+        }
     }
 }
 
@@ -1322,6 +1347,8 @@ pub struct BlobWireTask {
     quiet: watch::Receiver<bool>,
     /// The load ladder holds new pulls off.
     pulls_held: Arc<std::sync::atomic::AtomicBool>,
+    /// A change mark waits in the inbox ([`BlobWire::store_changed`]).
+    mark_queued: Arc<std::sync::atomic::AtomicBool>,
     serve: ServeBook,
     pull: PullBook,
     store_jobs: usize,
@@ -1358,6 +1385,10 @@ pub struct BlobWireTask {
     owed_every_ms: u64,
     /// When the last owed scan started.
     owed_last_ms: Option<u64>,
+    /// When the store's changes were last read, and when those since are due
+    /// to be, if there are any ([`STORE_CHANGE_GAP_MS`]).
+    changed_last_ms: Option<u64>,
+    changed_due_ms: Option<u64>,
     /// A scan was asked for while one ran or within the interval.
     owed_pending: bool,
     /// Where the next owed scan starts.
@@ -1510,6 +1541,7 @@ impl BlobWireTask {
                 self.disc.next_deadline(),
                 receipt_due,
                 self.owed_due(),
+                self.changed_due_ms,
             ]
             .into_iter()
             .flatten()
@@ -1570,6 +1602,9 @@ impl BlobWireTask {
                     }
                     self.expire_pending();
                     self.reask_gated();
+                    if self.changed_due_ms.is_some_and(|at| at <= self.clock.now_ms()) {
+                        self.store_moved();
+                    }
                     if self.owed_due().is_some_and(|at| at <= self.clock.now_ms()) {
                         self.start_owed_scan(false);
                     }
@@ -1673,11 +1708,10 @@ impl BlobWireTask {
             }
             BlobIn::LinkDown { link, peer } => self.link_down(link, peer),
             BlobIn::StoreChanged => {
-                let p = self.pull_in(PullIn::StoreChanged);
-                self.run_pull(p);
-                self.start_owed_scan(false);
-                self.reask_gated();
-                self.start_cut_scan();
+                // Cleared before the read: a change after this is a new mark.
+                self.mark_queued
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                self.store_moved();
             }
             BlobIn::ServeAnswer { ask, may } => {
                 let s = self.serve_in(ServeIn::Answer { ask, may });
@@ -2193,6 +2227,25 @@ impl BlobWireTask {
             after: self.owed_after,
             max_size: self.owed_max,
         });
+    }
+
+    /// The store's mark moved: the parked pulls, the held wants, the owed list
+    /// and the cut files are read again, at once or when the gap is up.
+    fn store_moved(&mut self) {
+        let now = self.clock.now_ms();
+        self.changed_due_ms = self
+            .changed_last_ms
+            .map(|last| last.saturating_add(STORE_CHANGE_GAP_MS))
+            .filter(|due| *due > now);
+        if self.changed_due_ms.is_some() {
+            return;
+        }
+        self.changed_last_ms = Some(now);
+        let p = self.pull_in(PullIn::StoreChanged);
+        self.run_pull(p);
+        self.start_owed_scan(false);
+        self.reask_gated();
+        self.start_cut_scan();
     }
 
     /// When a coalesced owed scan is due, if one is.

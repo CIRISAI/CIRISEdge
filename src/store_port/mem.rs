@@ -205,6 +205,8 @@ struct AnchorScript {
 /// The in-memory store. See the module docs.
 pub struct MemStore {
     many_calls: std::sync::atomic::AtomicU64,
+    /// Every time the store's state was read or written, by any method.
+    asks: std::sync::atomic::AtomicU64,
     class_feed_off: std::sync::atomic::AtomicBool,
     refuse_peer_gets: std::sync::atomic::AtomicBool,
     /// While set, `may_receive_blob` computes its answer at once but hands it
@@ -572,6 +574,7 @@ impl MemStore {
     pub fn new(rule: IdRule) -> Self {
         Self {
             many_calls: std::sync::atomic::AtomicU64::new(0),
+            asks: std::sync::atomic::AtomicU64::new(0),
             class_feed_off: std::sync::atomic::AtomicBool::new(false),
             refuse_peer_gets: std::sync::atomic::AtomicBool::new(false),
             receive_hold: std::sync::atomic::AtomicBool::new(false),
@@ -671,6 +674,7 @@ impl MemStore {
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.asks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -729,6 +733,12 @@ impl MemStore {
     /// same bytes offered again are admitted.
     pub fn wait_until(&self, row: RowId, on: WaitKind) {
         self.lock().wait_ids.insert(row, on);
+    }
+
+    /// How many times the store was asked anything at all, by any method
+    /// (test helper): an upper bound on the questions a plane put to it.
+    pub fn asks(&self) -> u64 {
+        self.asks.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// How many times `may_receive_many` was called (test helper).

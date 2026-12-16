@@ -444,6 +444,90 @@ async fn a_row_the_store_lists_as_owed_is_pulled_with_no_host_call() {
     );
 }
 
+/// The store's mark moves on every admitted row, replicated ones included. A
+/// parked pull's holder question is asked a bounded number of times however
+/// many rows come, and the last change is read too. Catches one store question
+/// per row for every parked pull.
+#[tokio::test(start_paused = true)]
+async fn a_burst_of_store_changes_is_read_a_bounded_number_of_times() {
+    let b = node(2, BlobWireConfig::default());
+    b.store.set_holders_unavailable(true);
+    b.store
+        .set_blob_row(row(1), &data(1, 60_000), Audience::Everyone, false);
+    let _pull = b.blobs.pull(row(1), None).await.expect("started");
+    pass(1_000).await;
+    let before = b.count(CANDIDATE_SCAN);
+    assert!(before >= 1, "the pull asked who holds the file");
+    for _ in 0..1_000 {
+        b.wire.store_changed();
+        pass(5).await;
+    }
+    let asked = b.count(CANDIDATE_SCAN) - before;
+    assert!(
+        (5..=15).contains(&asked),
+        "{asked} asks for 1,000 rows in 5 s"
+    );
+}
+
+/// 1,000 changes that matter to no file, then one row that does, then
+/// silence: the file is fetched within the owed scan's interval and one gap.
+/// Nothing else would start it. Catches a bound that drops the last change
+/// instead of reading it late.
+#[tokio::test(start_paused = true)]
+async fn the_last_change_after_a_burst_is_acted_on_within_the_interval() {
+    const EVERY: u64 = 2_000;
+    let w = World::new(
+        BlobWireConfig::default(),
+        BlobWireConfig {
+            owed_scan_every_ms: EVERY,
+            ..BlobWireConfig::default()
+        },
+    );
+    for _ in 0..1_000 {
+        w.b.wire.store_changed();
+        pass(5).await;
+    }
+    let ids = seed(&w, row(1), &data(3, 600));
+    w.b.store.set_owed(row(1), true);
+    w.b.wire.store_changed();
+    let t0 = tokio::time::Instant::now();
+    while w.b.store.held_blobs().len() < ids.len() {
+        assert!(
+            t0.elapsed() < Duration::from_millis(EVERY + 1_000),
+            "{} of {} held {} ms after the last change",
+            w.b.store.held_blobs().len(),
+            ids.len(),
+            t0.elapsed().as_millis()
+        );
+        pass(10).await;
+    }
+}
+
+/// The canonical's case: a node that holds no file and is owed none admits
+/// 200 rows a second for a minute. Its blob plane asks the store no more than
+/// a fixed number of times, and nothing at all once the rows stop. Catches a
+/// plane whose reads grow with the rows other people write.
+#[tokio::test(start_paused = true)]
+async fn a_node_with_no_files_reads_a_fixed_amount_however_many_rows_it_admits() {
+    let n = node(9, BlobWireConfig::default());
+    pass(60_000).await;
+    let start = n.store.asks();
+    for _ in 0..12_000 {
+        n.wire.store_changed();
+        pass(5).await;
+    }
+    let busy = n.store.asks() - start;
+    assert!(
+        (1..=10).contains(&busy),
+        "{busy} store asks in a minute of 12,000 rows"
+    );
+    // The change still owed a read is read; after that, nothing is.
+    pass(60_000).await;
+    let idle = n.store.asks();
+    pass(600_000).await;
+    assert_eq!(n.store.asks() - idle, 0, "store asks with no change");
+}
+
 /// Frames on a shaped link carry no blobs; frames on an unattributed link are
 /// dropped; both are counted, neither closes anything.
 #[tokio::test(start_paused = true)]
