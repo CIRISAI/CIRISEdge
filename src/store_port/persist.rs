@@ -3586,6 +3586,8 @@ mod live_mls;
 #[cfg(test)]
 mod live_person;
 #[cfg(test)]
+mod live_room_rows;
+#[cfg(test)]
 mod live_voice;
 
 #[cfg(test)]

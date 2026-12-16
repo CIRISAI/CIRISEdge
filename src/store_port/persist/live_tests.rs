@@ -1144,6 +1144,22 @@ pub(crate) struct RealNode {
     pub(crate) signer: Arc<LocalSigner>,
 }
 
+impl RealNode {
+    /// Copy this node's store directory to `$ROOM_STORES_OUT/{name}`, where
+    /// that is set (so another build can open it).
+    pub(super) fn keep_as(&self, name: &str) {
+        let Ok(out) = std::env::var("ROOM_STORES_OUT") else {
+            return;
+        };
+        let to = std::path::Path::new(&out).join(name);
+        std::fs::create_dir_all(&to).expect("a directory");
+        for f in std::fs::read_dir(self._dir.path()).expect("the store's files") {
+            let f = f.expect("a file");
+            std::fs::copy(f.path(), to.join(f.file_name())).expect("copied");
+        }
+    }
+}
+
 /// A node with its own key record and route row from the engine's producers,
 /// whose route states the REAL static link key of `seed` as its transit key
 /// and a destination derived from its transport keys.
