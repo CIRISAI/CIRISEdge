@@ -30,16 +30,17 @@ use super::ids::GroupRef;
 use super::state::RoomState;
 use crate::store_port::mls::{
     CommitDraft, CommitHeadAnswer, KeyPackageDraft, LeafVouchDraft, MlsBlindDraft, MlsDraft,
-    MlsGroupSel, MlsPen, MlsRead, MlsTrees, WelcomeDraft, MLS_COMMIT_GROUP_MISMATCH,
+    MlsGroupSel, MlsPen, MlsRead, MlsTrees, MlsVoice, WelcomeDraft, MLS_COMMIT_GROUP_MISMATCH,
     MLS_KEY_PACKAGE_NOT_SERVABLE, MLS_KEY_PACKAGE_NOT_SERVED_UNSTATED, MLS_ROW_DRAFTED,
-    MLS_ROW_PUT, MLS_SIGNER_IS_NODE_KEY, MLS_STORE_WAITS, MLS_VOUCH_OUT_OF_BOUNDS,
+    MLS_ROW_PUT, MLS_SIGNER_IS_NODE_KEY, MLS_SIGNER_NOT_AS_IDENTITY, MLS_STORE_WAITS,
+    MLS_VOUCH_OUT_OF_BOUNDS,
 };
 use crate::store_port::{PortError, PutOutcome, RowId, StorePort};
 
 /// A signer of MLS rows: the member's key, never the node's.
 #[async_trait]
 pub trait MlsRowSigner: Send + Sync {
-    /// The member's thumbprint and identity reference.
+    /// The signing key's thumbprint and reference, and the member it signs as.
     fn pen(&self) -> MlsPen;
     /// The composite signature of `message`.
     async fn sign_composite(&self, message: &[u8]) -> Result<Vec<u8>, String>;
@@ -52,16 +53,39 @@ pub struct LocalMlsSigner {
 }
 
 impl LocalMlsSigner {
-    /// The member signer over `signer` (its identity is read once).
+    /// The member signer over a key that signs as itself: an agent's, a
+    /// person's first key, a room key that is its voice's first.
     ///
     /// # Errors
     /// The signer has no PQC half, so no composite identity.
     pub async fn new(signer: Arc<ciris_persist::signing::LocalSigner>) -> Result<Self, String> {
-        let (kid, iss) = signer_identity(&signer).await.map_err(|e| e.to_string())?;
+        let (kid, device) = signer_identity(&signer).await.map_err(|e| e.to_string())?;
         Ok(Self {
             signer,
-            pen: MlsPen { kid, iss },
+            pen: MlsPen {
+                kid,
+                iss: device.clone(),
+                device,
+            },
         })
+    }
+
+    /// The member signer over a roster key: it signs as the person whose
+    /// roster seats it in `store` (CC 2.6.1.7), or as itself where none does.
+    ///
+    /// # Errors
+    /// As [`Self::new`]; the store could not read the key's seat.
+    pub async fn seated(
+        signer: Arc<ciris_persist::signing::LocalSigner>,
+        store: &dyn StorePort,
+    ) -> Result<Self, String> {
+        let mut s = Self::new(signer).await?;
+        s.pen.iss = store
+            .mls_signer_seat(&s.pen.device)
+            .await
+            .map_err(|e| e.to_string())?
+            .identity;
+        Ok(s)
     }
 }
 
@@ -160,15 +184,34 @@ impl MlsRows {
         self.placed.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Refuse a signer that is the node key, before anything is signed.
-    async fn member_pen(&self, signer: &dyn MlsRowSigner) -> Result<MlsPen, MlsRowError> {
+    /// Who signs the next row and the voice it names. A signer that is the
+    /// node key is refused before anything is signed. In a private room the
+    /// room key names its voice roster's head (`voice`, the seat's). Any other
+    /// signer's voice is the store's: the newest head of its person's key
+    /// roster that seats it, or none for a key in no roster (an agent). A
+    /// signer whose stated identity is not the one its key signs as is
+    /// refused: its row would speak for no party.
+    async fn member_pen(
+        &self,
+        signer: &dyn MlsRowSigner,
+        voice: MlsVoice,
+    ) -> Result<(MlsPen, MlsVoice), MlsRowError> {
         let pen = signer.pen();
         let node = self.store.mls_node_kid().await?;
         if node == pen.kid {
             (self.count)(MLS_SIGNER_IS_NODE_KEY);
             return Err(MlsRowError::Refused(MLS_SIGNER_IS_NODE_KEY));
         }
-        Ok(pen)
+        if matches!(voice, MlsVoice::Private(_)) {
+            return Ok((pen, voice));
+        }
+        let seat = self.store.mls_signer_seat(&pen.device).await?;
+        if seat.identity != pen.iss {
+            (self.count)(MLS_SIGNER_NOT_AS_IDENTITY);
+            return Err(MlsRowError::Refused(MLS_SIGNER_NOT_AS_IDENTITY));
+        }
+        let voice = seat.head.map_or(MlsVoice::Public, MlsVoice::Roster);
+        Ok((pen, voice))
     }
 
     async fn sign_put(
@@ -228,8 +271,12 @@ impl MlsRows {
             (self.count)(MLS_COMMIT_GROUP_MISMATCH);
             return Err(MlsRowError::Refused(MLS_COMMIT_GROUP_MISMATCH));
         }
-        let pen = self.member_pen(signer).await?;
-        let d = self.store.mls_draft_commit(&pen, req).await?;
+        let (pen, voice) = self.member_pen(signer, req.voice).await?;
+        let req = CommitDraft {
+            voice,
+            ..req.clone()
+        };
+        let d = self.store.mls_draft_commit(&pen, &req).await?;
         self.sign(signer, &d, &[]).await
     }
 
@@ -300,8 +347,12 @@ impl MlsRows {
         signer: &dyn MlsRowSigner,
         req: &KeyPackageDraft,
     ) -> Result<Put, MlsRowError> {
-        let pen = self.member_pen(signer).await?;
-        let d = self.store.mls_draft_key_package(&pen, req).await?;
+        let (pen, voice) = self.member_pen(signer, req.voice).await?;
+        let req = KeyPackageDraft {
+            voice,
+            ..req.clone()
+        };
+        let d = self.store.mls_draft_key_package(&pen, &req).await?;
         self.sign_put(signer, &d, Vec::new()).await
     }
 
@@ -319,8 +370,12 @@ impl MlsRows {
             (self.count)(MLS_COMMIT_GROUP_MISMATCH);
             return Err(MlsRowError::Refused(MLS_COMMIT_GROUP_MISMATCH));
         }
-        let pen = self.member_pen(signer).await?;
-        let d = self.store.mls_draft_commit(&pen, req).await?;
+        let (pen, voice) = self.member_pen(signer, req.voice).await?;
+        let req = CommitDraft {
+            voice,
+            ..req.clone()
+        };
+        let d = self.store.mls_draft_commit(&pen, &req).await?;
         self.sign_put(signer, &d, Vec::new()).await
     }
 
@@ -333,8 +388,12 @@ impl MlsRows {
         signer: &dyn MlsRowSigner,
         req: &WelcomeDraft,
     ) -> Result<Put, MlsRowError> {
-        let pen = self.member_pen(signer).await?;
-        let d = self.store.mls_draft_welcome(&pen, req).await?;
+        let (pen, voice) = self.member_pen(signer, req.voice).await?;
+        let req = WelcomeDraft {
+            voice,
+            ..req.clone()
+        };
+        let d = self.store.mls_draft_welcome(&pen, &req).await?;
         self.sign_put(signer, &d, Vec::new()).await
     }
 
@@ -353,9 +412,13 @@ impl MlsRows {
             (self.count)(t);
             return Err(MlsRowError::Refused(t));
         }
-        let pen = self.member_pen(signer).await?;
+        let (pen, voice) = self.member_pen(signer, req.voice).await?;
+        let req = LeafVouchDraft {
+            voice,
+            ..req.clone()
+        };
         let MlsBlindDraft { draft, disclosures } =
-            self.store.mls_draft_leaf_vouch(&pen, req).await?;
+            self.store.mls_draft_leaf_vouch(&pen, &req).await?;
         self.sign_put(signer, &draft, disclosures).await
     }
 }
@@ -535,9 +598,9 @@ mod tests {
     use super::*;
     use crate::rooms::mls::test_support::{apply, g, joined, t_create, t_join, t_mint};
     use crate::store_port::mls::{
-        CommitHeadAnswer, MlsDelta, MlsGroupSel, MlsRoomKind, MlsRoomRef, MlsState, MlsVoice,
-        MlsVouchPlacement, MLS_KEY_PACKAGE_NOT_SERVABLE, MLS_KEY_PACKAGE_NOT_SERVED_UNSTATED,
-        MLS_KEY_PACKAGE_WELCOME_KEY_LENGTH, WELCOME_KEY_LEN,
+        CommitHeadAnswer, MlsDelta, MlsGroupSel, MlsRoomKind, MlsRoomRef, MlsSignerSeat, MlsState,
+        MlsVoice, MlsVouchPlacement, MLS_KEY_PACKAGE_NOT_SERVABLE,
+        MLS_KEY_PACKAGE_NOT_SERVED_UNSTATED, MLS_KEY_PACKAGE_WELCOME_KEY_LENGTH, WELCOME_KEY_LEN,
     };
 
     const NODE: [u8; 32] = [9; 32];
@@ -552,6 +615,11 @@ mod tests {
         standing: Mutex<Option<MlsRead<bool>>>,
         delta: Mutex<Option<MlsRead<MlsDelta>>>,
         servable: Mutex<Option<MlsRead<bool>>>,
+        /// The identity the signer's key signs as (its own where none) and
+        /// its head, as `mls_signer_seat` answers.
+        seat: Mutex<Option<MlsSignerSeat>>,
+        /// The pen and voice each draft was asked with.
+        drafted: Mutex<Vec<(MlsPen, MlsVoice)>>,
     }
 
     fn fixed() -> MlsDraft {
@@ -575,11 +643,18 @@ mod tests {
         async fn mls_node_kid(&self) -> Result<[u8; 32], PortError> {
             Ok(NODE)
         }
+        async fn mls_signer_seat(&self, device: &str) -> Result<MlsSignerSeat, PortError> {
+            Ok(self.seat.lock().unwrap().clone().unwrap_or(MlsSignerSeat {
+                identity: device.to_owned(),
+                head: None,
+            }))
+        }
         async fn mls_draft_key_package(
             &self,
-            _: &MlsPen,
+            pen: &MlsPen,
             req: &KeyPackageDraft,
         ) -> Result<MlsDraft, PortError> {
+            self.drafted.lock().unwrap().push((pen.clone(), req.voice));
             req.check_welcome_key()
                 .map_err(|t| PortError::Unavailable(t.to_owned()))?;
             self.drafts.fetch_add(1, Ordering::SeqCst);
@@ -654,6 +729,7 @@ mod tests {
             MlsPen {
                 kid: self.kid,
                 iss: "urn:ietf:params:oauth:ckt:sha-256:x".into(),
+                device: "urn:ietf:params:oauth:ckt:sha-256:x".into(),
             }
         }
         async fn sign_composite(&self, _: &[u8]) -> Result<Vec<u8>, String> {
@@ -716,6 +792,70 @@ mod tests {
             voice: MlsVoice::Public,
             asserted_at_ms: 1,
         }
+    }
+
+    /// W2 (R23): a roster key's row names the head the store answers, an
+    /// agent's names none, a room key's keeps its seat's, whatever the caller
+    /// stated for a public room. Would catch: a row drafted with the voice of
+    /// the room alone, whose signer then speaks for no party.
+    #[tokio::test]
+    async fn a_row_names_the_signers_roster_head() {
+        let store = Arc::new(Fake::default());
+        let (rows, _) = rows(&store);
+        let s = Signer {
+            kid: MEMBER,
+            signed: AtomicUsize::new(0),
+        };
+        let head = RowId([0x5e; 32]);
+        rows.put_key_package(&s, &kp_req(None)).await.unwrap();
+        *store.seat.lock().unwrap() = Some(MlsSignerSeat {
+            identity: s.pen().iss,
+            head: Some(head),
+        });
+        rows.put_key_package(&s, &kp_req(None)).await.unwrap();
+        let private = KeyPackageDraft {
+            voice: MlsVoice::Private(RowId([7; 32])),
+            ..kp_req(None)
+        };
+        rows.put_key_package(&s, &private).await.unwrap();
+        let voices: Vec<MlsVoice> = store
+            .drafted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, v)| *v)
+            .collect();
+        assert_eq!(
+            voices,
+            [
+                MlsVoice::Public,
+                MlsVoice::Roster(head),
+                MlsVoice::Private(RowId([7; 32]))
+            ]
+        );
+    }
+
+    /// W2 (CC 2.6.1.7): a signer stating an identity its key does not sign as
+    /// signs nothing. Would catch: a device evicted from its person's roster
+    /// (or seated since its seat was installed) still placing rows that speak
+    /// for no party.
+    #[tokio::test]
+    async fn a_signer_that_does_not_sign_as_its_stated_identity_signs_nothing() {
+        let store = Arc::new(Fake::default());
+        let (rows, seen) = rows(&store);
+        let s = Signer {
+            kid: MEMBER,
+            signed: AtomicUsize::new(0),
+        };
+        *store.seat.lock().unwrap() = Some(MlsSignerSeat {
+            identity: "a person".into(),
+            head: Some(RowId([0x5e; 32])),
+        });
+        let e = rows.put_key_package(&s, &kp_req(None)).await.unwrap_err();
+        assert_eq!(e, MlsRowError::Refused(MLS_SIGNER_NOT_AS_IDENTITY));
+        assert_eq!(s.signed.load(Ordering::SeqCst), 0, "nothing was signed");
+        assert_eq!(store.drafts.load(Ordering::SeqCst), 0, "nor drafted");
+        assert!(seen.lock().unwrap().contains(&MLS_SIGNER_NOT_AS_IDENTITY));
     }
 
     #[tokio::test]

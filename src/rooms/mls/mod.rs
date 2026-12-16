@@ -52,7 +52,7 @@ pub use group::{
     MLS_FORK_TABLE_MAX,
 };
 pub use ids::GroupRef;
-pub use leaf::{LeafDoorPort, LeafPresentation};
+pub use leaf::{LeafDoorPort, LeafPresentation, LeafWho};
 pub use state::RoomState;
 pub use stream_key::{stream_dek, StreamDek};
 pub use welcome_wrap::{unwrap_welcome, wrap_welcome, WelcomeError};

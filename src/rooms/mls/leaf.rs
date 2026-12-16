@@ -164,6 +164,9 @@ pub struct VouchEnd {
 pub struct VouchSigner {
     /// The signer's composite public key.
     pub key: CompositePublicKey,
+    /// That key's own reference: the device the leaf is. The row's `iss` is
+    /// the member it is a device of (CC 2.6.1.7).
+    pub device: String,
     /// The signer's key record carries `room`.
     pub room_key: bool,
 }
@@ -229,6 +232,17 @@ pub trait LeafDoorPort: Send + Sync {
     }
 }
 
+/// Who a leaf is: the member its vouch speaks for, and that member's device.
+/// A roster seats members; a tree, and the store's readings of one, hold
+/// devices (CC 5.1: "A member's leaf is one per device").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeafWho {
+    /// The device: the reference of the key that signed the vouch.
+    pub device: String,
+    /// The member: the party that key speaks for.
+    pub member: String,
+}
+
 /// The group a leaf is being admitted to.
 #[derive(Debug, Clone, Copy)]
 pub struct DoorGroup<'a> {
@@ -255,7 +269,7 @@ pub const CLASSICAL_STOP_MS: Option<u64> = None;
 /// `member` is who the leaf is said to be (the one that published a
 /// KeyPackage, the committer a row names); `None` reads it from the vouch's own
 /// signer, which leaves `leaf_vouch_not_by_member` unreachable for that leaf.
-/// Returns the member the leaf is. `at` is where the vouch's end and term
+/// Returns who the leaf is. `at` is where the vouch's end and term
 /// are read ([`DoorAt`]).
 ///
 /// Refusals are counted on `port` under their tokens (and under
@@ -271,7 +285,7 @@ pub fn check_leaf(
     leaf_key: &[u8],
     member: Option<&str>,
     at: DoorAt,
-) -> Result<String, RoomGroupError> {
+) -> Result<LeafWho, RoomGroupError> {
     let refuse = |r: LeafVouchRefusal| {
         port.count(leaf_refusal_token(r));
         port.count(MLS_LEAF_REFUSED);
@@ -308,7 +322,10 @@ pub fn check_leaf(
         port.count(MLS_GROUP_NOT_OF_ROOM);
         return Err(RoomGroupError::GroupNotOfRoom);
     }
-    Ok(who)
+    Ok(LeafWho {
+        device: signer.device,
+        member: who,
+    })
 }
 
 #[cfg(test)]
@@ -746,6 +763,9 @@ mod tests {
                     row,
                     self.end,
                     VouchSigner {
+                        device: ciris_verify_core::edition2::identity_ref(
+                            &ciris_verify_core::edition2::thumbprint(&key),
+                        ),
                         key,
                         room_key: self.room_key,
                     },

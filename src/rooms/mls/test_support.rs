@@ -51,6 +51,9 @@ pub fn slot(name: &str) -> String {
 /// What a test vouch says, for the cases the door refuses.
 #[derive(Clone)]
 pub struct Spec {
+    /// The device that signed the vouch.
+    pub device: String,
+    /// The member it signed as.
     pub iss: String,
     pub author: Option<String>,
     pub room: String,
@@ -61,9 +64,15 @@ pub struct Spec {
     pub disclosures: usize,
 }
 
+/// The member a test device is of: a device named `alice#2` is alice's second,
+/// a name with no `#` is a member's one device, named as the member is.
+pub fn member_of(device: &str) -> &str {
+    device.split('#').next().unwrap_or(device)
+}
+
 /// The one key every test vouch is signed under (scratch pin: Verify 23.15's
-/// door checks the row's `kid` is this key's thumbprint).
-pub fn vouch_signer() -> VouchSigner {
+/// door checks the row's `kid` is this key's thumbprint), as `device`'s.
+pub fn vouch_signer(device: &str) -> VouchSigner {
     static K: std::sync::OnceLock<ciris_crypto::composite::CompositeSigningKey> =
         std::sync::OnceLock::new();
     let k = K.get_or_init(|| {
@@ -71,6 +80,7 @@ pub fn vouch_signer() -> VouchSigner {
     });
     VouchSigner {
         key: k.public_key().clone(),
+        device: device.to_owned(),
         room_key: false,
     }
 }
@@ -88,7 +98,7 @@ impl Spec {
         VerifiedRow {
             row_id: [1; 32],
             statement_id: [2; 32],
-            kid: ciris_verify_core::edition2::thumbprint(&vouch_signer().key),
+            kid: ciris_verify_core::edition2::thumbprint(&vouch_signer(&self.device).key),
             iss: self.iss.clone(),
             sub: self.iss.clone(),
             row_type: "scores".into(),
@@ -196,11 +206,13 @@ pub fn pres(member: &str, leaf_pub: &[u8]) -> LeafPresentation {
     LeafPresentation::new(format!("pres|{member}|{}", hex::encode(leaf_pub)).into_bytes())
 }
 
-/// A default spec: `member` vouched for `leaf_key` in `room`, in force at [`NOW`].
-pub fn spec(member: &str, room: &str, leaf_key: [u8; 32]) -> Spec {
+/// A default spec: `device` vouched for `leaf_key` in `room` as its member, in
+/// force at [`NOW`].
+pub fn spec(device: &str, room: &str, leaf_key: [u8; 32]) -> Spec {
     Spec {
-        iss: member.into(),
-        author: Some(member.into()),
+        device: device.into(),
+        iss: member_of(device).into(),
+        author: Some(member_of(device).into()),
         room: room.into(),
         leaf_key,
         from: NOW - 10,
@@ -227,12 +239,12 @@ impl LeafDoorPort for TestDoor {
             at_ms: self.now.load(Ordering::SeqCst),
         };
         if let Some(s) = self.specs.lock().unwrap().get(presentation) {
-            return Ok((s.row(), end, vouch_signer()));
+            return Ok((s.row(), end, vouch_signer(&s.device)));
         }
         let (member, key) =
             parse(presentation).ok_or(DoorRead::Refused(LeafVouchRefusal::Absent))?;
         let room = self.room.lock().unwrap().clone();
-        Ok((spec(&member, &room, key).row(), end, vouch_signer()))
+        Ok((spec(&member, &room, key).row(), end, vouch_signer(&member)))
     }
     fn count(&self, token: &'static str) {
         self.counts

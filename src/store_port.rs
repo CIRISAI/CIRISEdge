@@ -2127,6 +2127,33 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
+    /// The identity the key `device` signs its next row as, and the newest
+    /// head of its person's key roster that seats it (CC 2.6.1.7, CC 5.1).
+    ///
+    /// Waits on: persist `ask::party::bound_identity` and
+    /// `Engine::mls_signer_voice`. The default answers `Unavailable`.
+    async fn mls_signer_seat(&self, device: &str) -> Result<mls::MlsSignerSeat, PortError> {
+        let _ = device;
+        Err(PortError::Unavailable(
+            "mls_signer_seat not provided".to_owned(),
+        ))
+    }
+
+    /// Who the signer of the held `mls:*` row `row` speaks for at that row
+    /// (CC 5.1 P5:93): `Some(party)`, or `None` where it speaks for no party,
+    /// and then the row is refused. Read in the row's own causal past, never
+    /// at a later head. A row of that past not held is
+    /// [`mls::MlsRead::Waits`].
+    ///
+    /// Waits on: persist `Engine::mls_row_voice` (63.2). The default answers
+    /// `Unavailable`.
+    async fn mls_row_voice(&self, row: &RowId) -> Result<mls::MlsRead<Option<String>>, PortError> {
+        let _ = row;
+        Err(PortError::Unavailable(
+            "mls_row_voice not provided".to_owned(),
+        ))
+    }
+
     /// Draft a KeyPackage row for the member `pen` to sign.
     ///
     /// Waits on: persist `ask::produce::mls::key_package`. The default answers `Unavailable` (a wait).

@@ -190,6 +190,7 @@ impl LeafDoorPort for StoreDoor {
                                 d.row,
                                 VouchSigner {
                                     key: d.signer,
+                                    device: d.device,
                                     room_key: d.room_key,
                                 },
                             )),

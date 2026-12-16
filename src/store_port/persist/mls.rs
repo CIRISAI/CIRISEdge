@@ -26,7 +26,8 @@ use crate::store_port::mls::{read_vouch, split_presentation, MlsDoorAt, MlsDoorR
 use crate::store_port::mls::{
     CommitDraft, CommitHeadAnswer, CommitRow, KeyPackageDraft, KeyPackageRow, LeafVouchDraft,
     MlsBlindDraft, MlsCursor, MlsDelta, MlsDraft, MlsGroupSel, MlsPage, MlsPen, MlsRead,
-    MlsRoomKind, MlsRoomRef, MlsTrees, MlsVoice, MlsVouchPlacement, WelcomeDraft, WelcomeRow,
+    MlsRoomKind, MlsRoomRef, MlsSignerSeat, MlsTrees, MlsVoice, MlsVouchPlacement, WelcomeDraft,
+    WelcomeRow,
 };
 use crate::store_port::room_group_id;
 
@@ -58,7 +59,7 @@ fn room_of(r: &MlsRoomRef) -> MlsRoom<'_> {
 fn voice_digest(v: &MlsVoice) -> Option<[u8; 32]> {
     match v {
         MlsVoice::Public => None,
-        MlsVoice::Private(r) => Some(r.0),
+        MlsVoice::Private(r) | MlsVoice::Roster(r) => Some(r.0),
     }
 }
 
@@ -70,11 +71,19 @@ const SUITE: u64 = 77;
 /// group, so every group is generation 0.
 const GEN: u64 = 0;
 
-/// Persist's voice for a row edge drafts. Scratch pin: a public room's row is
-/// `Public`; edge does not yet read `Engine::mls_signer_voice` for a device's
-/// `Roster` head (CC M10).
-fn room_voice(vd: Option<&[u8; 32]>) -> RoomVoice<'_> {
-    vd.map_or(RoomVoice::Public, RoomVoice::Private)
+/// Persist's voice for a row edge drafts: the head `vd` (of [`voice_digest`])
+/// under the voice's own kind.
+fn room_voice<'a>(v: &MlsVoice, vd: Option<&'a [u8; 32]>) -> RoomVoice<'a> {
+    match (v, vd) {
+        (MlsVoice::Private(_), Some(h)) => RoomVoice::Private(h),
+        (MlsVoice::Roster(_), Some(h)) => RoomVoice::Roster(h),
+        _ => RoomVoice::Public,
+    }
+}
+
+/// The reference of the key with thumbprint `kid`: a device's own name.
+fn device_ref(kid: &[u8; 32]) -> String {
+    ciris_verify_core::edition2::identity_ref(kid)
 }
 
 fn draft_of(d: &Draft) -> MlsDraft {
@@ -150,6 +159,37 @@ impl PersistStore {
             .map_err(unavailable)
     }
 
+    pub(super) async fn mls_signer_seat_impl(
+        &self,
+        device: &str,
+    ) -> Result<MlsSignerSeat, PortError> {
+        let key = device.to_owned();
+        let dir = self.dir();
+        let identity = ciris_persist::ask::party::bound_identity(dir.as_ref(), &key)
+            .await
+            .map_err(unavailable)?
+            .unwrap_or_else(|| key.clone());
+        let head = self
+            .engine
+            .mls_signer_voice(&key)
+            .await
+            .map_err(unavailable)?
+            .map(|r| RowId(r.0));
+        Ok(MlsSignerSeat { identity, head })
+    }
+
+    pub(super) async fn mls_row_voice_impl(
+        &self,
+        row: &RowId,
+    ) -> Result<MlsRead<Option<String>>, PortError> {
+        read(
+            self.engine
+                .mls_row_voice(&EngineRowId(row.0))
+                .await
+                .map(|v| v.party().cloned()),
+        )
+    }
+
     pub(super) fn mls_draft_key_package_impl(
         pen: &MlsPen,
         req: &KeyPackageDraft,
@@ -161,7 +201,7 @@ impl PersistStore {
         let facts = KeyPackageFacts {
             room: room_of(&req.room),
             message: &req.message,
-            voice: room_voice(vd.as_ref()),
+            voice: room_voice(&req.voice, vd.as_ref()),
             suite: SUITE,
             last_resort: crate::store_port::mls::message_is_last_resort(&req.message),
             kem_xwing_pubkey: req.kem_xwing_pubkey.as_deref(),
@@ -197,7 +237,7 @@ impl PersistStore {
             },
             call: req.call.as_ref(),
             tree: None,
-            voice: room_voice(vd.as_ref()),
+            voice: room_voice(&req.voice, vd.as_ref()),
             asserted_at_ms: req.asserted_at_ms,
         };
         pm::commit(&pen_of(pen), &facts)
@@ -215,7 +255,7 @@ impl PersistStore {
             joiner: &req.joiner,
             message: &req.message,
             commit: &commit,
-            voice: room_voice(vd.as_ref()),
+            voice: room_voice(&req.voice, vd.as_ref()),
             asserted_at_ms: req.asserted_at_ms,
         };
         pm::welcome(&pen_of(pen), &facts)
@@ -244,7 +284,7 @@ impl PersistStore {
                 MlsVouchPlacement::SelfCollective => VouchPlacement::SelfCollective,
                 MlsVouchPlacement::Room(r) => VouchPlacement::Room(room_of(r)),
             },
-            voice: room_voice(vd.as_ref()),
+            voice: room_voice(&req.voice, vd.as_ref()),
             asserted_at_ms: req.asserted_at_ms,
         };
         let b = pm::leaf_vouch(&pen_of(pen), &facts).map_err(unavailable)?;
@@ -469,6 +509,7 @@ impl PersistStore {
             let row = KeyPackageRow {
                 row: RowId(p.id.0),
                 member: p.sub.clone(),
+                device: p.signer.clone(),
                 kem_xwing_pubkey: bytes_of(&p, "kem_xwing_pubkey"),
                 message,
             };
@@ -499,7 +540,7 @@ impl PersistStore {
             };
             items.push(WelcomeRow {
                 row: RowId(p.id.0),
-                committer: p.author.clone().unwrap_or_else(|| p.sub.clone()),
+                device: p.signer.clone(),
                 joiner: p.sub.clone(),
                 commit: *commit,
                 message,
@@ -555,6 +596,7 @@ impl PersistStore {
             items.push(CommitRow {
                 row: RowId(p.id.0),
                 committer: p.sub.clone(),
+                device: p.signer.clone(),
                 message,
                 group: stated,
                 head: named(&p, "head").first().copied(),
@@ -648,21 +690,63 @@ fn door_of(e: &MlsError) -> Option<MlsDoorRead> {
 }
 
 impl PersistStore {
-    pub(super) async fn mls_door_read_impl(
+    /// The presented statement under the key records persist holds, and, for
+    /// a key that signs as another identity (a person's further device, a
+    /// voice's further room key), under that identity's occurrence rows of it
+    /// (CC 2.6.1.7, a statement's key is a key of its `iss`). Persist's
+    /// `key_directory_over` holds no occurrence. This proves the signature
+    /// only: whether the seat stands for this row is the Kernel's voice
+    /// reading, asked after.
+    async fn read_presented_vouch(
         &self,
         presentation: &[u8],
-        at: MlsDoorAt,
-    ) -> Result<MlsDoorRead, PortError> {
-        use ciris_persist::ask::admit::{identity_types_of, key_directory_over};
-        use ciris_verify_core::edition2::leaf_vouch::read_leaf_vouch_entry;
+    ) -> Result<
+        Result<
+            (
+                ciris_verify_core::edition2::VerifiedRow,
+                ciris_crypto::composite::CompositePublicKey,
+            ),
+            MlsDoorRead,
+        >,
+        PortError,
+    > {
+        use ciris_persist::ask::admit::key_directory_over;
+        use ciris_persist::ask::seats::devices_of;
         let dir = self.dir();
-        let kd = key_directory_over(dir.as_ref(), &[presentation])
+        let mut kd = key_directory_over(dir.as_ref(), &[presentation])
             .await
             .map_err(unavailable)?;
-        let (row, signer) = match read_vouch(presentation, &kd) {
-            Ok(v) => v,
-            Err(d) => return Ok(d),
+        let first = read_vouch(presentation, &kd);
+        let Ok(stated) = ciris_persist::ask::rows::decode_statement(presentation) else {
+            return Ok(first);
         };
+        let device = device_ref(&stated.kid);
+        if !matches!(first, Err(MlsDoorRead::Waits)) || device == stated.iss {
+            return Ok(first);
+        }
+        let devices = devices_of(dir.as_ref(), &stated.iss, true)
+            .await
+            .map_err(unavailable)?;
+        for occurrence in devices
+            .iter()
+            .filter(|d| d.key == device)
+            .filter_map(|d| d.occurrence_row.as_ref())
+        {
+            for st in dir.edition2_voices(occurrence).await.map_err(unavailable)? {
+                kd.insert_occurrence(st);
+            }
+        }
+        Ok(read_vouch(presentation, &kd))
+    }
+
+    /// What the vouch's signer alone refuses (or waits on), before the vouch's
+    /// end is read: `None` where it is a member's.
+    async fn vouch_signer_refused(
+        &self,
+        row: &ciris_verify_core::edition2::VerifiedRow,
+    ) -> Result<Option<MlsDoorRead>, PortError> {
+        use ciris_persist::ask::admit::identity_types_of;
+        let dir = self.dir();
         // A node key never vouches (CC 5.1; formal leaf_vouch `NODE`): the
         // leaf it names is no member's. Verify's door has no node refusal of
         // its own, so the store's reading of the signer's identity types
@@ -673,7 +757,35 @@ impl PersistStore {
             .map_err(unavailable)?
             .is_some_and(|t| t.iter().any(|x| x == identity_type::NODE))
         {
-            return Ok(MlsDoorRead::Refused(LeafVouchRefusal::NotByMember));
+            return Ok(Some(MlsDoorRead::Refused(LeafVouchRefusal::NotByMember)));
+        }
+        // Who the vouch's signer speaks for at the vouch's own row (CC 5.1
+        // P5:93). One that speaks for no party (a person's roster key whose
+        // row names no voice head among them) is read as not in force: no
+        // vouch is in force for the leaf, `leaf_vouch_absent`. A vouch row not
+        // held (or withdrawn, which persist reads as not held) is left to the
+        // end's reading below.
+        Ok(match self.mls_row_voice_impl(&RowId(row.row_id)).await? {
+            MlsRead::Answer(Some(p)) if p == row.iss => None,
+            MlsRead::Answer(_) => Some(MlsDoorRead::Refused(LeafVouchRefusal::Absent)),
+            MlsRead::Waits(w) if w.0 == row.row_id => None,
+            MlsRead::Waits(_) => Some(MlsDoorRead::Waits),
+        })
+    }
+
+    pub(super) async fn mls_door_read_impl(
+        &self,
+        presentation: &[u8],
+        at: MlsDoorAt,
+    ) -> Result<MlsDoorRead, PortError> {
+        use ciris_verify_core::edition2::leaf_vouch::read_leaf_vouch_entry;
+        let dir = self.dir();
+        let (row, signer) = match self.read_presented_vouch(presentation).await? {
+            Ok(v) => v,
+            Err(d) => return Ok(d),
+        };
+        if let Some(d) = self.vouch_signer_refused(&row).await? {
+            return Ok(d);
         }
         let room_key = self.room_of_key_impl(&row.kid).await?.is_some();
         // The anchor's instant.
@@ -688,6 +800,7 @@ impl PersistStore {
             Ok(MlsDoorRead::Read(Box::new(MlsDoorRow {
                 row: row.clone(),
                 signer: signer.clone(),
+                device: device_ref(&row.kid),
                 room_key,
                 withdrawn,
                 at_ms,
@@ -753,7 +866,7 @@ impl PersistStore {
                         .await
                         .map_err(unavailable)?
                         .iter()
-                        .any(|w| w.signer == row.iss);
+                        .any(|w| w.signer == device_ref(&row.kid));
                 if withdrawn {
                     read(true)
                 } else {

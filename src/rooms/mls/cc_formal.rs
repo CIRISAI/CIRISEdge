@@ -100,7 +100,13 @@ const MLS_COMMIT: &[(&str, By)] = &[
 /// `formal/leaf_vouch/leaf_vouch_expected.tsv`, the witnesses, by name.
 const LEAF_VOUCH_WITNESSES: &[(&str, By)] = &[
     ("door: accepted_under_a_person_key", By::Edge("store_port/persist/live_mls.rs", "store_door_reads_a_persons_vouch_through_persist_and_verify")),
-    ("door: accepted_under_a_agent_key", By::Owed("W2")),
+    (
+        "door: accepted_under_a_agent_key",
+        By::Edge(
+            "store_port/persist/live_mls.rs",
+            "mls_rows_an_agent_key_names_no_voice_and_speaks_for_itself",
+        ),
+    ),
     ("door: accepted_under_a_room_key", By::Edge("rooms/mls/leaf.rs", "verifys_leaf_door_cases_pass_edges_door")),
     ("door: accepted_at_a_call_group", By::Edge("rooms/mls/leaf.rs", "a_vouch_for_the_room_covers_its_call_groups")),
     ("door: accepted_with_1_digests", By::Edge("rooms/mls/leaf.rs", "verifys_leaf_door_cases_pass_edges_door")),

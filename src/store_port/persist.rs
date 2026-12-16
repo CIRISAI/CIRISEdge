@@ -2773,6 +2773,20 @@ impl StorePort for PersistStore {
         self.mls_node_kid_impl().await
     }
 
+    async fn mls_signer_seat(
+        &self,
+        device: &str,
+    ) -> Result<crate::store_port::mls::MlsSignerSeat, PortError> {
+        self.mls_signer_seat_impl(device).await
+    }
+
+    async fn mls_row_voice(
+        &self,
+        row: &RowId,
+    ) -> Result<crate::store_port::mls::MlsRead<Option<String>>, PortError> {
+        self.mls_row_voice_impl(row).await
+    }
+
     async fn mls_draft_key_package(
         &self,
         pen: &crate::store_port::mls::MlsPen,

@@ -21,10 +21,10 @@ use async_trait::async_trait;
 use super::model;
 use super::*;
 use crate::rooms::mls::leaf::{VouchEnd, MLS_LEAF_REFUSED, MLS_LEAF_VOUCH_ENDED};
-use crate::rooms::mls::test_support::{room_ref, spec, TestDoor, NOW};
+use crate::rooms::mls::test_support::{member_of, room_ref, spec, TestDoor, NOW};
 use crate::rooms::store::MemoryRoomStateStore;
 use crate::store_port::mls::{
-    CommitHeadAnswer, MlsBlindDraft, MlsDraft, MlsPage, MlsPen, WelcomeRow,
+    CommitHeadAnswer, MlsBlindDraft, MlsDraft, MlsPage, MlsPen, MlsSignerSeat, WelcomeRow,
 };
 use crate::store_port::{RefusalName, StatementId, WaitKind};
 
@@ -36,6 +36,7 @@ const LEDGER_KEY: [u8; 8] = (u64::MAX - 1).to_be_bytes();
 #[derive(Clone, Debug)]
 enum Facts {
     Vouch {
+        /// The device that signed it.
         iss: String,
         key: [u8; 32],
         room: String,
@@ -84,6 +85,9 @@ pub(crate) struct Ledger {
     /// Members no roster head seats (a test's plant): the double reads every
     /// other member as seated at every Commit's head.
     unseated: HashSet<String>,
+    /// Rows whose signer speaks for no party (a test's plant: a roster key's
+    /// row that names no voice head).
+    no_party: HashSet<[u8; 32]>,
 }
 
 /// The store one node sees: the shared ledger, less the rows hidden from it.
@@ -204,13 +208,13 @@ impl Store {
                         at: instants.get(&r).copied().unwrap_or(0),
                     };
                     (
-                        c.committer,
+                        c.device,
                         c.head.iter().map(|h| hex::encode(h.0)).collect(),
                         kind,
                     )
                 }
                 Facts::Welcome(w) => (
-                    w.committer,
+                    w.device,
                     Vec::new(),
                     Kind::Welcome {
                         sub: w.joiner,
@@ -218,7 +222,7 @@ impl Store {
                     },
                 ),
                 Facts::Kp(k, _, cites) => (
-                    k.member,
+                    k.device,
                     cites.iter().map(|c| hex::encode(c.0)).collect(),
                     Kind::KeyPackage,
                 ),
@@ -263,14 +267,14 @@ impl Store {
             for (r, f) in self.rows() {
                 match f {
                     Facts::Commit(c, _) => {
-                        everyone.insert(c.committer);
+                        everyone.insert(c.device);
                         commits.push(hex::encode(r));
                     }
                     Facts::Welcome(w) => {
                         everyone.insert(w.joiner);
                     }
                     Facts::Kp(k, _, _) => {
-                        everyone.insert(k.member);
+                        everyone.insert(k.device);
                     }
                     _ => {}
                 }
@@ -425,6 +429,32 @@ impl StorePort for Store {
         Ok(NODE)
     }
 
+    async fn mls_signer_seat(&self, device: &str) -> Result<MlsSignerSeat, PortError> {
+        // As persist reads it: a second device's person seats it, at a head.
+        let identity = member_of(device).to_owned();
+        let head = (identity != device).then(|| RowId(sha(identity.as_bytes())));
+        Ok(MlsSignerSeat { identity, head })
+    }
+
+    async fn mls_row_voice(&self, row: &RowId) -> Result<MlsRead<Option<String>>, PortError> {
+        let Some((_, f)) = self.rows().into_iter().find(|(r, _)| *r == row.0) else {
+            return Ok(MlsRead::Waits(*row));
+        };
+        if self.ledger.lock().unwrap().no_party.contains(&row.0) {
+            return Ok(MlsRead::Answer(None));
+        }
+        let device = match f {
+            Facts::Kp(k, ..) => k.device,
+            Facts::Commit(c, _) => c.device,
+            Facts::Welcome(w) => w.device,
+            Facts::Vouch { iss, .. } => iss,
+            Facts::Withdraw { .. } | Facts::Revoke { .. } => {
+                return Err(PortError::Corrupt("not an mls:* row".to_owned()))
+            }
+        };
+        Ok(MlsRead::Answer(Some(member_of(&device).to_owned())))
+    }
+
     async fn mls_key_package_message(
         &self,
         row: &RowId,
@@ -447,6 +477,7 @@ impl StorePort for Store {
         let k = KeyPackageRow {
             row: RowId([0; 32]),
             member: pen.iss.clone(),
+            device: pen.device.clone(),
             message: req.message.clone(),
             kem_xwing_pubkey: req.kem_xwing_pubkey.clone(),
         };
@@ -461,6 +492,7 @@ impl StorePort for Store {
         let c = CommitRow {
             row: RowId([0; 32]),
             committer: pen.iss.clone(),
+            device: pen.device.clone(),
             message: req.message.clone(),
             group: Some(req.group),
             head: Some(req.head),
@@ -479,7 +511,7 @@ impl StorePort for Store {
     ) -> Result<MlsDraft, PortError> {
         Ok(self.draft(Facts::Welcome(WelcomeRow {
             row: RowId([0; 32]),
-            committer: pen.iss.clone(),
+            device: pen.device.clone(),
             joiner: req.joiner.clone(),
             commit: req.commit,
             message: req.message.clone(),
@@ -495,7 +527,7 @@ impl StorePort for Store {
             .map_err(|t| PortError::Unavailable(t.to_owned()))?;
         let (key, room) = req.rooms[0].clone();
         let draft = self.draft(Facts::Vouch {
-            iss: pen.iss.clone(),
+            iss: pen.device.clone(),
             key,
             room,
             from: req.valid_from_ms,
@@ -847,7 +879,8 @@ impl LeafDoorPort for NodeDoor {
     }
 }
 
-/// A member's signer: its identity reference is its name.
+/// A device's signer: its reference is its name, and it signs as the member
+/// its name says ([`member_of`]).
 pub(crate) struct Signer {
     pub(crate) name: String,
     pub(crate) kid: [u8; 32],
@@ -858,7 +891,8 @@ impl MlsRowSigner for Signer {
     fn pen(&self) -> MlsPen {
         MlsPen {
             kid: self.kid,
-            iss: self.name.clone(),
+            iss: member_of(&self.name).to_owned(),
+            device: self.name.clone(),
         }
     }
     async fn sign_composite(&self, _: &[u8]) -> Result<Vec<u8>, String> {
@@ -1241,7 +1275,7 @@ async fn wire_a_welcome_that_does_not_open_is_counted_once_and_waited_past() {
     let s = w.store();
     let d = s.draft(Facts::Welcome(WelcomeRow {
         row: RowId([0; 32]),
-        committer: "mallory".into(),
+        device: "mallory".into(),
         joiner: "bob".into(),
         commit: RowId([5; 32]),
         message: vec![1, 2, 3],
@@ -1346,6 +1380,7 @@ async fn publish(w: &World, member: &str, message: Vec<u8>, kem: Option<Vec<u8>>
         KeyPackageRow {
             row: RowId([0; 32]),
             member: member.into(),
+            device: member.into(),
             message,
             kem_xwing_pubkey: kem,
         },
@@ -1641,6 +1676,7 @@ async fn wire_a_commit_whose_group_differs_from_its_message_is_not_applied() {
         CommitRow {
             row: RowId([0; 32]),
             committer: "alice".into(),
+            device: "alice".into(),
             message: msg,
             group: Some(gid),
             head: Some(head()),
@@ -1680,7 +1716,8 @@ async fn commit_row_as(
     let d = w.store().draft(Facts::Commit(
         CommitRow {
             row: RowId([0; 32]),
-            committer: committer.to_owned(),
+            committer: member_of(committer).to_owned(),
+            device: committer.to_owned(),
             message: message.to_vec(),
             group: Some(gid),
             head: Some(head()),
@@ -1724,6 +1761,61 @@ async fn wire_a_commit_carried_in_another_members_row_does_not_stand() {
         c.epoch().await,
         Some(e + 1),
         "in its signer's row it applies"
+    );
+}
+
+/// W2 (CC 5.1 P5:93): "a second device of one person may carry that person's
+/// Commit": alice's message in a row signed by alice's other device applies
+/// at carol, and the same message in a row whose signer speaks for no party (a
+/// roster key's that names no voice head) is refused by name and changes
+/// nothing. Would catch: a sender check on the signing key, or one on the
+/// `iss` a row states without the voice that backs it.
+#[tokio::test]
+async fn wire_a_second_device_carries_its_persons_commit_and_a_voiceless_row_is_refused() {
+    let w = world();
+    let (a, o) = seated(&w, &["bob", "carol"]).await;
+    let c = &o[1];
+    let e = c.epoch().await.unwrap();
+    let rc = a.chat().await.unwrap().rotate().await.unwrap();
+    let prev = rc.prev().map(RowId);
+    let voiceless = commit_row_as(&w, "alice#2", rc.commit(), prev, vec![], 77).await;
+    w.ledger.lock().unwrap().no_party.insert(voiceless.0);
+    c.tick(0).await;
+    c.tick(0).await;
+    assert_eq!(c.epoch().await, Some(e), "carol applied nothing");
+    assert_eq!(c.wire.counted(MLS_ROW_SPEAKS_FOR_NO_PARTY), 1);
+    assert_eq!(c.wire.counted(MLS_COMMIT_APPLY_FAILED), 0);
+    let _ = commit_row_as(&w, "alice#2", rc.commit(), prev, vec![], 77).await;
+    c.tick(0).await;
+    assert_eq!(
+        c.epoch().await,
+        Some(e + 1),
+        "her second device's row applies"
+    );
+}
+
+/// W2: a KeyPackage whose row speaks for no party is never spent, and the
+/// member is told its packages are wanted. Would catch: a pick that reads the
+/// row's `sub` and never asks who signed it.
+#[tokio::test]
+async fn wire_a_voiceless_key_package_is_never_spent() {
+    let w = world();
+    let a = w.node("alice", MlsVoice::Public).await;
+    a.wire.start_chat_group(&room(), NOW).await.unwrap();
+    let b = w.node("bob", MlsVoice::Public).await;
+    let kp = b.wire.accept_invitation(&room(), NOW).await.unwrap();
+    w.ledger.lock().unwrap().no_party.insert(kp.row.0);
+    a.wire
+        .note_roster(&room(), roster("alice", &["bob"], &[]), 0)
+        .await
+        .unwrap();
+    let out = a.tick(0).await;
+    assert_eq!(a.members().await, vec!["alice"]);
+    assert_eq!(a.wire.counted(MLS_KEY_PACKAGE_NOT_BY_MEMBER), 1);
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, MlsOut::KeyPackagesWanted { member, .. } if member == "bob")),
+        "{out:?}"
     );
 }
 
@@ -1844,7 +1936,8 @@ async fn place_by_hand(n: &Node, rc: &RoomCommit) -> RowId {
     let d = n.store.draft(Facts::Commit(
         CommitRow {
             row: RowId([0; 32]),
-            committer: n.name.clone(),
+            committer: member_of(&n.name).to_owned(),
+            device: n.name.clone(),
             message: rc.commit().to_vec(),
             group: Some(gid),
             head: Some(head()),
@@ -2004,7 +2097,7 @@ async fn welcome_by_hand(from: &Node, joiner: &Node, commit: RowId, welcome: &[u
     .unwrap();
     let d = from.store.draft(Facts::Welcome(WelcomeRow {
         row: RowId([0; 32]),
-        committer: from.name.clone(),
+        device: from.name.clone(),
         joiner: joiner.name.clone(),
         commit,
         message,
@@ -2581,7 +2674,8 @@ async fn commit_by_hand_spending(
     let d = n.store.draft(Facts::Commit(
         CommitRow {
             row: RowId([0; 32]),
-            committer: n.name.clone(),
+            committer: member_of(&n.name).to_owned(),
+            device: n.name.clone(),
             message: message.to_vec(),
             group: Some(gid),
             head: Some(head()),
@@ -3254,7 +3348,7 @@ fn rows_by(w: &World, member: &str) -> Vec<RowId> {
         .filter(|r| match &l.held[*r] {
             Facts::Kp(k, ..) => k.member == member,
             Facts::Commit(c, _) => c.committer == member,
-            Facts::Welcome(x) => x.committer == member,
+            Facts::Welcome(x) => x.device == member,
             Facts::Vouch { iss, .. } | Facts::Withdraw { iss, .. } | Facts::Revoke { iss, .. } => {
                 iss == member
             }

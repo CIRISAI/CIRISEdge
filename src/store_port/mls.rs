@@ -33,6 +33,13 @@ pub const MLS_ROW_DRAFTED: &str = "mls_row_drafted";
 pub const MLS_ROW_PUT: &str = "mls_row_put";
 /// A draft whose signer is the node key: refused before signing.
 pub const MLS_SIGNER_IS_NODE_KEY: &str = "mls_signer_is_node_key";
+/// The identity a signer states is not the one its key signs as, by the rows
+/// this node holds (a key no roster seats any more, or one seated since): its
+/// row would speak for no party (CC 2.6.1.7), so none is signed.
+pub const MLS_SIGNER_NOT_AS_IDENTITY: &str = "mls_signer_not_as_identity";
+/// An `mls:*` row whose signer speaks for no party at that row (CC 5.1 P5:93):
+/// refused, and nothing it carries is applied or spent.
+pub const MLS_ROW_SPEAKS_FOR_NO_PARTY: &str = "mls_row_speaks_for_no_party";
 /// The store waited on a row it does not hold (a read or a put).
 pub const MLS_STORE_WAITS: &str = "mls_store_waits";
 /// A vouch over 32 rooms or a term over 30 days: not drafted.
@@ -89,6 +96,23 @@ pub enum MlsVoice {
     Public,
     /// A private room, by its room key record's row id.
     Private(RowId),
+    /// A person's roster key signs, in any room: the newest head of that
+    /// person's key roster that seats the signing key (`refs.also.voice`, CC
+    /// M10). Never a seat's: `MlsRows` reads it from the store for each row it
+    /// drafts ([`super::StorePort::mls_signer_seat`]).
+    Roster(RowId),
+}
+
+/// What the store reads of a signing key, for the next row it signs (CC
+/// 2.6.1.7, CC 5.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MlsSignerSeat {
+    /// The identity the key signs as: the person whose roster seats it, else
+    /// the key's own reference (an agent, a person's first key).
+    pub identity: String,
+    /// The newest head of that person's key roster that seats the key; `None`
+    /// for a key in no roster (an agent key), whose rows name none.
+    pub head: Option<RowId>,
 }
 
 /// Who signs: the member's key thumbprint and identity reference.
@@ -96,8 +120,12 @@ pub enum MlsVoice {
 pub struct MlsPen {
     /// The signer's thumbprint (the draft's `kid`).
     pub kid: [u8; 32],
-    /// The member's identity reference.
+    /// The member's identity reference: the person a roster key signs as, an
+    /// agent's own, a room key's voice.
     pub iss: String,
+    /// The signing key's own reference (its thumbprint's): which device this
+    /// is. The store's readings take devices, a roster takes members.
+    pub device: String,
 }
 
 /// A drafted MLS row: edge signs `sig_structure` and never reads the rest.
@@ -178,7 +206,7 @@ pub struct CommitDraft {
 /// What to draft for a Welcome row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WelcomeDraft {
-    /// The joiner's identity reference.
+    /// The joining device's reference ([`KeyPackageRow::device`]).
     pub joiner: String,
     /// The sealed Welcome, `CDE([enc, ct])`.
     pub message: Vec<u8>,
@@ -339,6 +367,8 @@ pub struct KeyPackageRow {
     pub row: RowId,
     /// The member the row is of (its `sub`).
     pub member: String,
+    /// The device that signed it (its signing key's reference).
+    pub device: String,
     /// The KeyPackage message (`MlsMessage` framing, as edge minted it).
     pub message: Vec<u8>,
     /// A public room's Welcome key ([`WELCOME_KEY_LEN`] bytes), none in a
@@ -351,8 +381,11 @@ pub struct KeyPackageRow {
 pub struct CommitRow {
     /// The row.
     pub row: RowId,
-    /// The committing member (the row's `sub`).
+    /// The committing member, as the row states it (its `sub`). Who its
+    /// signer speaks for is [`super::StorePort::mls_row_voice`]'s answer.
     pub committer: String,
+    /// The device that signed it (its signing key's reference).
+    pub device: String,
     /// The MLS Commit message.
     pub message: Vec<u8>,
     /// The MLS group id the row states (`group`); `None` reads as the chat
@@ -376,9 +409,10 @@ pub struct CommitRow {
 pub struct WelcomeRow {
     /// The row.
     pub row: RowId,
-    /// The committer that wrote it.
-    pub committer: String,
-    /// The one joiner (`sub`).
+    /// The device that signed it: the cited Commit's signer, where it counts.
+    pub device: String,
+    /// The one joiner (`sub`): the device whose KeyPackage the cited Commit
+    /// spends (the Kernel's `welcome_counts` matches it to that row's signer).
     pub joiner: String,
     /// The Commit it follows (`refs.also.cites`, exactly one).
     pub commit: RowId,
@@ -418,7 +452,7 @@ pub fn message_is_last_resort(message: &[u8]) -> bool {
     }
 }
 
-/// A device's unspent KeyPackages as edge lists them (CC M12). `unspent` is
+/// A member's unspent KeyPackages as edge lists them, device by device (CC M12). `unspent` is
 /// what the store reads as not spent; persist 62.0.5 never spends a
 /// last-resort package, so a used one is among them and the adder's own
 /// order prefers an ordinary package. `spent_last_resort` is any last-resort
@@ -429,11 +463,14 @@ pub fn unspent_with_last_resort(
     unspent: Vec<KeyPackageRow>,
     spent_last_resort: Vec<KeyPackageRow>,
 ) -> Vec<KeyPackageRow> {
-    if unspent.is_empty() {
+    let mut out = unspent;
+    let have: BTreeSet<String> = out.iter().map(|k| k.device.clone()).collect();
+    out.extend(
         spent_last_resort
-    } else {
-        unspent
-    }
+            .into_iter()
+            .filter(|k| !have.contains(&k.device)),
+    );
+    out
 }
 
 // ---- the leaf door's read (W1) ---------------------------------------------
@@ -455,6 +492,8 @@ pub struct MlsDoorRow {
     pub row: VerifiedRow,
     /// The composite key it verified under (its thumbprint is the row's `kid`).
     pub signer: CompositePublicKey,
+    /// That key's own reference: the device the leaf is.
+    pub device: String,
     /// That key's record names a room: a room key, which vouches for one room.
     pub room_key: bool,
     /// An admitted withdrawal of it, placed at the room's scope, is read at
