@@ -34,14 +34,22 @@ fn total(m: &MeshHandle, token: &str) -> u64 {
 /// Two nodes that dial each other's route and are attributed, each with the
 /// blob plane on.
 async fn two_with_blobs(net: &MemNet) -> (Spec, Spec, MeshHandle, MeshHandle) {
+    two_with_blobs_as(net, BlobWireConfig::default()).await
+}
+
+/// [`two_with_blobs`], both planes set up as `cfg`.
+async fn two_with_blobs_as(
+    net: &MemNet,
+    cfg: BlobWireConfig,
+) -> (Spec, Spec, MeshHandle, MeshHandle) {
     let a = spec(net, "wb-a", 0xC1);
     let b = spec(net, "wb-b", 0xC2);
     learn(&a, &b);
     learn(&b, &a);
     let mut ca = config(&a, a.layer.clone(), vec![b.dest]);
-    ca.wire.blob = Some(BlobWireConfig::default());
+    ca.wire.blob = Some(cfg.clone());
     let mut cb = config(&b, b.layer.clone(), vec![]);
-    cb.wire.blob = Some(BlobWireConfig::default());
+    cb.wire.blob = Some(cfg);
     let ma = Mesh::start(ca).await.unwrap();
     let mb = Mesh::start(cb).await.unwrap();
     eventually("a and b attributed", || async {
@@ -111,6 +119,47 @@ async fn node_a_published_blob_is_pulled_by_the_other_node_through_the_handle_an
     );
     for m in [&ma, &mb] {
         assert_eq!(refusals(m), 0, "{:?}", m.metrics_totals());
+    }
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// A file nobody opens: its row comes to B by replication, B's host writes
+/// nothing and calls nothing, and B fetches the bytes. Would catch a blob plane
+/// that hears of the store's changes only from the host: it scans what it is
+/// owed when a peer links and then never again (CIRISEdge#1153).
+#[tokio::test]
+async fn node_a_file_whose_row_comes_by_replication_is_fetched_without_a_host_call() {
+    let net = MemNet::new(33);
+    let cfg = BlobWireConfig {
+        owed_scan_every_ms: 200,
+        ..BlobWireConfig::default()
+    };
+    let (a, b, ma, mb) = two_with_blobs_as(&net, cfg).await;
+    // The scans the start and the link asked for are over.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let chunks: Vec<Arc<[u8]>> = (0u8..3).map(|i| Arc::from(vec![i + 1; 4_000])).collect();
+    let row = RowId([0x5C; 32]);
+    let ids = a.store.set_blob_row(row, &chunks, Audience::Everyone, true);
+    b.store
+        .set_blob_row(row, &chunks, Audience::Everyone, false);
+    b.store.set_holders(row, Holders::Peers(vec![a.me.clone()]));
+    b.store.set_owed(row, true);
+    put(&a, &ma, b"the file's row").await;
+    eventually("B holds the row", || async {
+        holds(&b, b"the file's row").await
+    })
+    .await;
+    let t0 = tokio::time::Instant::now();
+    while b.store.held_blobs().len() < ids.len() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "B holds {} of {}: {:?}",
+            b.store.held_blobs().len(),
+            ids.len(),
+            mb.metrics_totals()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;

@@ -921,6 +921,33 @@ impl Shared {
         }
     }
 
+    /// The store holds a row it did not hold before: the one place every plane
+    /// hears of it, whoever wrote the row (CIRISEdge#1153). A new plane
+    /// subscribes to `changed` or is called here, and bounds its own reads.
+    ///
+    /// | plane | hears by | reads |
+    /// |---|---|---|
+    /// | replication, media links waiting to open | `changed` | at once |
+    /// | dial policy | `changed` | one per `HELD_RECHECK_MS` |
+    /// | mailbox, rooms voice | `changed` | on their own tick |
+    /// | MLS | `changed` | one per `MLS_READ_GAP_MS` |
+    /// | late reader (disclosures) | `changed`, `admitted` | its own pace |
+    /// | direct | called here | standing of the peers it has |
+    /// | blob | called here | one per 500 ms; owed files one per 30 s |
+    /// | onion | not told: reads its relays every 30 s | |
+    /// | call roster | not told: the host hands it over | |
+    fn store_moved(&self) {
+        self.changed.bump();
+        // HOOKUP direct: standing may have changed.
+        if let Some(d) = &self.direct {
+            d.standing_changed(None);
+        }
+        // HOOKUP blob: parked pulls ask again, owed blobs are scanned.
+        if let Some(b) = self.blob.get() {
+            b.store_changed();
+        }
+    }
+
     fn bump_links(&self) {
         self.links_changed.send_modify(|n| *n = n.wrapping_add(1));
     }
@@ -1652,11 +1679,7 @@ impl Mesh {
                     tokio::select! {
                         r = rx.changed() => {
                             if r.is_err() { break }
-                            sh2.changed.bump();
-                            // HOOKUP direct: standing may have changed.
-                            if let Some(d) = &sh2.direct {
-                                d.standing_changed(None);
-                            }
+                            sh2.store_moved();
                         }
                         r = sd.changed() => if r.is_err() || *sd.borrow() { break },
                     }
@@ -6465,15 +6488,7 @@ impl MeshHandle {
 
     /// The host wrote a row: wake every peer session now.
     pub fn store_changed(&self) {
-        self.sh.changed.bump();
-        // HOOKUP direct: standing may have changed.
-        if let Some(d) = &self.sh.direct {
-            d.standing_changed(None);
-        }
-        // HOOKUP blob: parked pulls ask again, owed blobs are scanned.
-        if let Some(b) = self.sh.blob.get() {
-            b.store_changed();
-        }
+        self.sh.store_moved();
     }
 
     /// Every link that is keyed, in link order.
