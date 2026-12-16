@@ -6661,6 +6661,22 @@ impl MeshHandle {
         Ok(())
     }
 
+    /// Ask for this device to be added to `room`'s chat group again (CC 5.1):
+    /// the host's own reason to, such as a line this node cannot follow
+    /// ([`MlsOut::RejoinRequested`]). On its next round the runtime places a
+    /// fresh vouch, a fresh KeyPackage and the withdrawal of the earlier vouch.
+    /// See [`MlsWire::ask_again`].
+    ///
+    /// # Errors
+    /// [`MlsWireError::Off`]; no seat in `room`.
+    #[cfg(feature = "rooms-mls")]
+    pub async fn mls_ask_again(&self, room: &str) -> Result<(), MlsWireError> {
+        let m = self.sh.mls.as_ref().ok_or(MlsWireError::Off)?;
+        m.ask_again(room).await?;
+        self.sh.mls_wake.notify_one();
+        Ok(())
+    }
+
     /// The host read a roster head of `room`: who it seats, who it removes, who
     /// proposed it. Removals coalesce over one window on the node's awake
     /// clock; a member that did not propose waits one window more.

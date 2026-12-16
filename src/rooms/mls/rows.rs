@@ -30,10 +30,10 @@ use super::ids::GroupRef;
 use super::state::RoomState;
 use crate::store_port::mls::{
     CommitDraft, CommitHeadAnswer, KeyPackageDraft, LeafVouchDraft, MlsBlindDraft, MlsDraft,
-    MlsGroupSel, MlsPen, MlsRead, MlsTrees, MlsVoice, WelcomeDraft, MLS_COMMIT_GROUP_MISMATCH,
-    MLS_KEY_PACKAGE_NOT_SERVABLE, MLS_KEY_PACKAGE_NOT_SERVED_UNSTATED, MLS_ROW_DRAFTED,
-    MLS_ROW_PUT, MLS_SIGNER_IS_NODE_KEY, MLS_SIGNER_NOT_AS_IDENTITY, MLS_STORE_WAITS,
-    MLS_VOUCH_OUT_OF_BOUNDS,
+    MlsGroupSel, MlsPen, MlsRead, MlsRoomRef, MlsTrees, MlsVoice, MlsWithdrawalDraft, WelcomeDraft,
+    MLS_COMMIT_GROUP_MISMATCH, MLS_KEY_PACKAGE_NOT_SERVABLE, MLS_KEY_PACKAGE_NOT_SERVED_UNSTATED,
+    MLS_ROW_DRAFTED, MLS_ROW_PUT, MLS_SIGNER_IS_NODE_KEY, MLS_SIGNER_NOT_AS_IDENTITY,
+    MLS_STORE_WAITS, MLS_VOUCH_OUT_OF_BOUNDS,
 };
 use crate::store_port::{PortError, PutOutcome, RowId, StorePort};
 
@@ -421,6 +421,43 @@ impl MlsRows {
             self.store.mls_draft_leaf_vouch(&pen, &req).await?;
         self.sign_put(signer, &draft, disclosures).await
     }
+
+    /// Draft and sign the withdrawal of `signer`'s vouch `presentation` at
+    /// `room`'s scope, without offering it: the runtime keeps the statement
+    /// first, so a restart offers the very same row ([`Self::put_signed`]).
+    ///
+    /// # Errors
+    /// [`MlsRowError`].
+    pub async fn sign_withdrawal(
+        &self,
+        signer: &dyn MlsRowSigner,
+        voice: MlsVoice,
+        presentation: &[u8],
+        room: &MlsRoomRef,
+        asserted_at_ms: u64,
+    ) -> Result<SignedWithdrawal, MlsRowError> {
+        let (pen, _) = self.member_pen(signer, voice).await?;
+        match self
+            .store
+            .mls_draft_vouch_withdrawal(&pen, presentation, room, asserted_at_ms)
+            .await?
+        {
+            MlsWithdrawalDraft::Draft(d) => {
+                Ok(SignedWithdrawal::Signed(self.sign(signer, &d, &[]).await?))
+            }
+            MlsWithdrawalDraft::Unanswered(row) => Ok(SignedWithdrawal::Unanswered(row)),
+        }
+    }
+}
+
+/// What [`MlsRows::sign_withdrawal`] made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignedWithdrawal {
+    /// The signed statement, not offered yet.
+    Signed(Arc<[u8]>),
+    /// None: the device's withdrawal in this row is named by no Commit yet
+    /// (CC 5.1: at most one unanswered).
+    Unanswered(RowId),
 }
 
 /// The group id an MLS Commit message is framed in, `None` for bytes that are

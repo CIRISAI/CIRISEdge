@@ -2050,6 +2050,46 @@ impl StorePort for MemStore {
         self.mls_backend()?.mls_door_read(presentation, at).await
     }
 
+    async fn mls_draft_ends(
+        &self,
+        room: &str,
+        commit: super::mls::MlsEndsDraft<'_>,
+    ) -> Result<super::mls::MlsRead<Vec<super::mls::MlsVouchEnd>>, PortError> {
+        self.mls_backend()?.mls_draft_ends(room, commit).await
+    }
+
+    async fn mls_uncited_withdrawals(
+        &self,
+        room: &str,
+        group: super::mls::MlsGroupSel,
+        adds: &[String],
+        trees: super::mls::MlsTrees<'_>,
+    ) -> Result<super::mls::MlsRead<Vec<super::mls::MlsWithdrawal>>, PortError> {
+        self.mls_backend()?
+            .mls_uncited_withdrawals(room, group, adds, trees)
+            .await
+    }
+
+    async fn mls_device_seated(
+        &self,
+        room: &str,
+        device: &str,
+    ) -> Result<super::mls::MlsRead<bool>, PortError> {
+        self.mls_backend()?.mls_device_seated(room, device).await
+    }
+
+    async fn mls_draft_vouch_withdrawal(
+        &self,
+        pen: &super::mls::MlsPen,
+        presentation: &[u8],
+        room: &super::mls::MlsRoomRef,
+        asserted_at_ms: u64,
+    ) -> Result<super::mls::MlsWithdrawalDraft, PortError> {
+        self.mls_backend()?
+            .mls_draft_vouch_withdrawal(pen, presentation, room, asserted_at_ms)
+            .await
+    }
+
     async fn mls_signer_seat(&self, device: &str) -> Result<super::mls::MlsSignerSeat, PortError> {
         self.mls_backend()?.mls_signer_seat(device).await
     }

@@ -2245,6 +2245,79 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
+    /// **The ends a Commit not yet placed would stand over** (CC 5.1, "What a
+    /// committer removes"): which of the vouches its tree presents are at
+    /// their end for it, however they ended, sorted by vouch row. A row its
+    /// past names that is not held is [`mls::MlsRead::Waits`], never "no end".
+    ///
+    /// Waits on: persist `Engine::mls_vouch_ends_draft`. The default answers
+    /// `Unavailable`.
+    async fn mls_draft_ends(
+        &self,
+        room: &str,
+        commit: mls::MlsEndsDraft<'_>,
+    ) -> Result<mls::MlsRead<Vec<mls::MlsVouchEnd>>, PortError> {
+        let _ = (room, commit);
+        Err(PortError::Unavailable(
+            "mls_draft_ends not provided".to_owned(),
+        ))
+    }
+
+    /// **The withdrawals a committer has yet to name** (CC 5.1): the held
+    /// withdrawals of leaf vouches of the devices in the group's tree, and of
+    /// `adds`, that no held Commit of the room names. Oldest first.
+    ///
+    /// Waits on: persist `Engine::mls_uncited_withdrawals`. The default
+    /// answers `Unavailable`.
+    async fn mls_uncited_withdrawals(
+        &self,
+        room: &str,
+        group: mls::MlsGroupSel,
+        adds: &[String],
+        trees: mls::MlsTrees<'_>,
+    ) -> Result<mls::MlsRead<Vec<mls::MlsWithdrawal>>, PortError> {
+        let _ = (room, group, adds, trees);
+        Err(PortError::Unavailable(
+            "mls_uncited_withdrawals not provided".to_owned(),
+        ))
+    }
+
+    /// Whether the device `device` (its key's reference) holds a seat in
+    /// `room` now: its key speaks for a member the room's newest roster seats.
+    /// A leaf that ended is added again only for such a device (CC 5.1).
+    ///
+    /// Waits on: persist `ask::seats::room_member`. The default answers
+    /// `Unavailable`.
+    async fn mls_device_seated(
+        &self,
+        room: &str,
+        device: &str,
+    ) -> Result<mls::MlsRead<bool>, PortError> {
+        let _ = (room, device);
+        Err(PortError::Unavailable(
+            "mls_device_seated not provided".to_owned(),
+        ))
+    }
+
+    /// Draft the withdrawal of the vouch `presentation` for the device `pen`
+    /// to sign, placed at the room's scope: the device's ask to be added
+    /// again (CC 5.1).
+    ///
+    /// Waits on: persist `Engine::mls_leaf_vouch_withdrawal`. The default
+    /// answers `Unavailable`.
+    async fn mls_draft_vouch_withdrawal(
+        &self,
+        pen: &mls::MlsPen,
+        presentation: &[u8],
+        room: &mls::MlsRoomRef,
+        asserted_at_ms: u64,
+    ) -> Result<mls::MlsWithdrawalDraft, PortError> {
+        let _ = (pen, presentation, room, asserted_at_ms);
+        Err(PortError::Unavailable(
+            "mls_draft_vouch_withdrawal not provided".to_owned(),
+        ))
+    }
+
     /// The current Commit head of one group of `room`.
     ///
     /// Waits on: persist `Engine::mls_commit_head`. The default answers `Unavailable` (a wait).

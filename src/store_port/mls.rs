@@ -582,3 +582,68 @@ pub fn split_presentation(presentation: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     ));
     Some((bare, opening))
 }
+
+// ---- the end of a vouch (W5, CC 5.1) ---------------------------------------
+
+/// How a presented vouch is at its end for a Commit not placed yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlsEndHow {
+    /// Its withdrawal is in the Commit's causal past.
+    Withdrawn,
+    /// Its term is over at the Commit's instant.
+    Lapsed,
+    /// The key that signed it no longer speaks for its member (CC 5.1: a leaf
+    /// is "removed when that key's occurrence is revoked").
+    KeyEnded,
+}
+
+/// One presented vouch that is at its end ([`super::StorePort::mls_draft_ends`]).
+/// Whatever ended it, a Commit carries that device's leaf no further.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MlsVouchEnd {
+    /// The vouch row.
+    pub vouch: RowId,
+    /// The device whose leaf it is (the key that signed it).
+    pub device: String,
+    /// How it ended.
+    pub how: MlsEndHow,
+    /// The row that ended it, where the store names one: the Commit that
+    /// removes the leaf names it too (`refs.also.cites`).
+    pub by: Option<RowId>,
+}
+
+/// A Commit not placed yet, as the store reads the ends it would stand over.
+#[derive(Clone, Copy, Debug)]
+pub struct MlsEndsDraft<'a> {
+    /// The rows it will name: its roster head, `prev` and `further_prev`, the
+    /// KeyPackages it spends and the withdrawals it follows.
+    pub parents: &'a [RowId],
+    /// Its instant, POSIX ms.
+    pub at_ms: u64,
+    /// The presented vouch of every leaf of its tree, with the disclosure.
+    pub presented: &'a [Vec<u8>],
+}
+
+/// A held withdrawal of a leaf vouch that no held Commit of the room names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MlsWithdrawal {
+    /// The withdrawal.
+    pub row: RowId,
+    /// The vouch it ends.
+    pub vouch: RowId,
+    /// The device that signed it: the one whose leaf the vouch is.
+    pub device: String,
+    /// The member that device speaks for (the vouch's author).
+    pub member: String,
+}
+
+/// A device's withdrawal of its vouch, drafted
+/// ([`super::StorePort::mls_draft_vouch_withdrawal`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MlsWithdrawalDraft {
+    /// The draft, for the device to sign.
+    Draft(MlsDraft),
+    /// None: this withdrawal of the device's in the room is named by no
+    /// Commit yet, and a device has at most one (CC 5.1).
+    Unanswered(RowId),
+}

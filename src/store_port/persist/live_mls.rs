@@ -25,6 +25,9 @@ use crate::store_port::mls::{
     MLS_VOUCH_OUT_OF_BOUNDS,
 };
 
+#[path = "live_mls_ends.rs"]
+mod ends;
+
 struct Fx {
     live: Live,
     signer: Arc<ciris_persist::signing::LocalSigner>,

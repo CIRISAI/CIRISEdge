@@ -24,9 +24,13 @@ use crate::rooms::mls::leaf::{VouchEnd, MLS_LEAF_REFUSED, MLS_LEAF_VOUCH_ENDED};
 use crate::rooms::mls::test_support::{member_of, room_ref, spec, TestDoor, NOW};
 use crate::rooms::store::MemoryRoomStateStore;
 use crate::store_port::mls::{
-    CommitHeadAnswer, MlsBlindDraft, MlsDraft, MlsPage, MlsPen, MlsSignerSeat, WelcomeRow,
+    CommitHeadAnswer, MlsBlindDraft, MlsDraft, MlsPage, MlsPen, MlsSignerSeat, MlsVouchEnd,
+    WelcomeRow,
 };
 use crate::store_port::{RefusalName, StatementId, WaitKind};
+
+#[path = "mls_ends_tests.rs"]
+mod ends_tests;
 
 const NODE: [u8; 32] = [9; 32];
 
@@ -88,6 +92,9 @@ pub(crate) struct Ledger {
     /// Rows whose signer speaks for no party (a test's plant: a roster key's
     /// row that names no voice head).
     no_party: HashSet<[u8; 32]>,
+    /// The devices that hold a seat now, where a test states them; unstated,
+    /// the double cannot say, and no device asks or is added for an ask.
+    seats: Option<HashSet<String>>,
 }
 
 /// The store one node sees: the shared ledger, less the rows hidden from it.
@@ -498,7 +505,8 @@ impl StorePort for Store {
             head: Some(req.head),
             prev: req.prev,
             further_prev: req.further_prev.clone(),
-            spends: req.spends.clone(),
+            // One list in this double, as one `refs.also.cites` on the row.
+            spends: req.spends.iter().chain(&req.follows).copied().collect(),
             suite: Some(77),
         };
         Ok(self.draft_at(Facts::Commit(c, req.room.group.clone()), req.asserted_at_ms))
@@ -537,6 +545,140 @@ impl StorePort for Store {
             draft,
             disclosures: vec![b"one-disclosure".to_vec()],
         })
+    }
+
+    /// As persist reads it: a withdrawal in the past of the rows the Commit
+    /// will name, or a term over at its instant. A revoked key ends the vouches
+    /// it signed wherever the revocation is held (this double holds no roster
+    /// rows, so it is in no past), and no row of it is named. `parents[0]` is
+    /// the roster head, which is not a row here.
+    async fn mls_draft_ends(
+        &self,
+        _room: &str,
+        commit: MlsEndsDraft<'_>,
+    ) -> Result<MlsRead<Vec<MlsVouchEnd>>, PortError> {
+        self.ledger.lock().unwrap().reads += 1;
+        let held: HashMap<[u8; 32], Facts> = self.rows().into_iter().collect();
+        let mut past = HashSet::new();
+        for p in &commit.parents[1..] {
+            if let Some(r) = self.unheld_in_past(p.0) {
+                return Ok(MlsRead::Waits(RowId(r)));
+            }
+            past.extend(self.past_of(p.0));
+        }
+        let mut out = Vec::new();
+        for p in commit.presented {
+            // A vouch a test registered with the door has no row to end.
+            let Some(v) = self.vouch_row(p) else { continue };
+            let Some(Facts::Vouch { iss, until, .. }) = held.get(&v) else {
+                return Ok(MlsRead::Waits(RowId(v)));
+            };
+            let by = past.iter().find(|r| {
+                matches!(held.get(*r), Some(Facts::Withdraw { iss: i, target })
+                    if *target == v && i == iss)
+            });
+            let revoked = held
+                .values()
+                .any(|f| matches!(f, Facts::Revoke { ends, .. } if ends.contains(&v)));
+            let how = if by.is_some() {
+                MlsEndHow::Withdrawn
+            } else if revoked {
+                MlsEndHow::KeyEnded
+            } else if *until <= commit.at_ms {
+                MlsEndHow::Lapsed
+            } else {
+                continue;
+            };
+            out.push(MlsVouchEnd {
+                vouch: RowId(v),
+                device: iss.clone(),
+                how,
+                by: by.copied().map(RowId),
+            });
+        }
+        out.sort_by_key(|e| e.vouch.0);
+        Ok(MlsRead::Answer(out))
+    }
+
+    /// As persist lists them: the withdrawals no held Commit names, of vouches
+    /// of a device in `adds` or in a tip Commit's stated tree.
+    async fn mls_uncited_withdrawals(
+        &self,
+        _room: &str,
+        _group: MlsGroupSel,
+        adds: &[String],
+        trees: MlsTrees<'_>,
+    ) -> Result<MlsRead<Vec<MlsWithdrawal>>, PortError> {
+        self.ledger.lock().unwrap().reads += 1;
+        let rows = self.rows();
+        let commits: Vec<([u8; 32], &CommitRow)> = rows
+            .iter()
+            .filter_map(|(r, f)| match f {
+                Facts::Commit(c, _) => Some((*r, c)),
+                _ => None,
+            })
+            .collect();
+        let mut devices: HashSet<String> = adds.iter().cloned().collect();
+        if let MlsTrees::Stated(state) = trees {
+            for (r, _) in &commits {
+                let named = commits
+                    .iter()
+                    .any(|(_, c)| c.prev.iter().chain(&c.further_prev).any(|p| p.0 == *r));
+                if !named {
+                    devices.extend(state.trees.get(&RowId(*r)).into_iter().flatten().cloned());
+                }
+            }
+        }
+        Ok(MlsRead::Answer(
+            self.withdrawals()
+                .into_iter()
+                .filter(|w| !commits.iter().any(|(_, c)| c.spends.contains(&w.row)))
+                .filter(|w| devices.contains(&w.device))
+                .collect(),
+        ))
+    }
+
+    async fn mls_device_seated(
+        &self,
+        _room: &str,
+        device: &str,
+    ) -> Result<MlsRead<bool>, PortError> {
+        match &self.ledger.lock().unwrap().seats {
+            Some(s) => Ok(MlsRead::Answer(s.contains(device))),
+            None => Err(PortError::Unavailable("no seats stated".to_owned())),
+        }
+    }
+
+    async fn mls_draft_vouch_withdrawal(
+        &self,
+        pen: &MlsPen,
+        presentation: &[u8],
+        _room: &MlsRoomRef,
+        _asserted_at_ms: u64,
+    ) -> Result<MlsWithdrawalDraft, PortError> {
+        let cited: HashSet<RowId> = self
+            .rows()
+            .into_iter()
+            .filter_map(|(_, f)| match f {
+                Facts::Commit(c, _) => Some(c.spends),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if let Some(w) = self
+            .withdrawals()
+            .into_iter()
+            .find(|w| w.device == pen.device && !cited.contains(&w.row))
+        {
+            return Ok(MlsWithdrawalDraft::Unanswered(w.row));
+        }
+        let target = self
+            .vouch_row(presentation)
+            .ok_or_else(|| PortError::Corrupt("the presentation is of no vouch".to_owned()))?;
+        Ok(MlsWithdrawalDraft::Draft(self.draft(Facts::Withdraw {
+            iss: pen.device.clone(),
+            target,
+        })))
     }
 
     async fn mls_commit_head(
@@ -716,6 +858,32 @@ impl Store {
             .vouch_statements
             .get(statement)
             .copied()
+    }
+
+    /// The withdrawals of vouches by their own signers this node holds, in the
+    /// store's order.
+    fn withdrawals(&self) -> Vec<MlsWithdrawal> {
+        let rows = self.rows();
+        let vouched: HashMap<[u8; 32], &String> = rows
+            .iter()
+            .filter_map(|(r, f)| match f {
+                Facts::Vouch { iss, .. } => Some((*r, iss)),
+                _ => None,
+            })
+            .collect();
+        rows.iter()
+            .filter_map(|(r, f)| match f {
+                Facts::Withdraw { iss, target } if vouched.get(target) == Some(&iss) => {
+                    Some(MlsWithdrawal {
+                        row: RowId(*r),
+                        vouch: RowId(*target),
+                        device: iss.clone(),
+                        member: member_of(iss).to_owned(),
+                    })
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Whether this node holds a withdrawal of the vouch whose statement is
@@ -988,6 +1156,11 @@ impl World {
     async fn restart(&self, n: &mut Node, voice: MlsVoice) {
         n.wire = self.open(&n.store, &n.kv).await;
         n.seat(voice).await;
+    }
+
+    /// The devices that hold a seat in the room from now on.
+    pub(crate) fn seat_devices(&self, devices: &[&str]) {
+        self.ledger.lock().unwrap().seats = Some(devices.iter().map(|d| (*d).to_owned()).collect());
     }
 
     /// No roster head seats `member` from now on (the double's plant).
@@ -3295,6 +3468,15 @@ fn the_wire_tokens_are_distinct() {
         MLS_KEY_PACKAGE_MATERIAL_DROPPED,
         MLS_GROUP_LEFT,
         MLS_READD_REQUESTED,
+        MLS_COMMIT_WAITS_ENDS,
+        MLS_COMMIT_OWN_LEAF_ENDED,
+        MLS_ENDED_LEAF_REMOVED,
+        MLS_ASK_ANSWERED,
+        MLS_ASK_NO_KEY_PACKAGE,
+        MLS_ASK_PLACED,
+        MLS_ASK_PUT_NOT_KEPT,
+        MLS_ASK_WAITS_ANSWER,
+        MLS_ASK_WAITS_SEAT,
         MLS_STRANDED_GROUP_REPLACED,
         MLS_WELCOME_REFUSED,
         MLS_COMMIT_WAITS_LEAF,

@@ -44,6 +44,9 @@
 //! * **KeyPackage pool.** A seated device keeps [`MLS_KP_POOL_TARGET`]
 //!   unspent room-scope KeyPackages and one last-resort one (Q-CC-7), and
 //!   replenishes each spend ([`MLS_KEY_PACKAGE_REPLENISHED`]).
+//! * **The end of a vouch.** A Commit removes every leaf whose vouch has ended
+//!   for it, names the withdrawals it follows and adds the devices that asked;
+//!   a device out of the tree that holds its seat asks (`mls_ends.rs`).
 //!
 //! Time is an input. Two clocks, never mixed: **patience** (the coalescing
 //! window, the deferral to the proposer) reads the node's awake clock, which
@@ -70,23 +73,33 @@ use tokio::sync::Mutex;
 use crate::rooms::mls::group::{
     key_material_from_bytes, key_material_to_bytes, key_package_from_bytes, key_package_to_bytes,
     leaf_signer_from_bytes, leaf_signer_to_bytes, mint_key_package, mint_leaf_signer, ForkOutcome,
-    JoinCandidate, RoomCommit, RoomGroup, RoomGroupError, RoomGroups, RowId as GRowId,
+    GroupChange, JoinCandidate, RoomCommit, RoomGroup, RoomGroupError, RoomGroups, RowId as GRowId,
     StandingAnswer, DEFAULT_RETAINED_EPOCHS,
 };
 use crate::rooms::mls::ids::GroupRef;
 use crate::rooms::mls::leaf::{
     check_leaf, presentation_of, DoorAt, DoorGroup, LeafDoorPort, LeafPresentation,
 };
-use crate::rooms::mls::rows::{MlsRowError, MlsRowSigner, MlsRows, PortStanding};
+use crate::rooms::mls::rows::{MlsRowError, MlsRowSigner, MlsRows, PortStanding, SignedWithdrawal};
 use crate::rooms::mls::state::RoomState;
 use crate::rooms::mls::welcome_wrap::{unwrap_welcome, wrap_welcome, MLS_WELCOME_UNOPENED};
 use crate::rooms::store::RoomStateStore;
 use crate::store_port::mls::{
-    CommitDraft, CommitRow, KeyPackageDraft, KeyPackageRow, LeafVouchDraft, MlsCursor, MlsGroupSel,
-    MlsRead, MlsRoomKind, MlsRoomRef, MlsState, MlsTrees, MlsVoice, MlsVouchPlacement,
-    WelcomeDraft, MLS_ROW_SPEAKS_FOR_NO_PARTY, VOUCH_MAX_TERM_MS, WELCOME_KEY_LEN,
+    CommitDraft, CommitRow, KeyPackageDraft, KeyPackageRow, LeafVouchDraft, MlsCursor, MlsEndHow,
+    MlsEndsDraft, MlsGroupSel, MlsRead, MlsRoomKind, MlsRoomRef, MlsState, MlsTrees, MlsVoice,
+    MlsVouchPlacement, MlsWithdrawal, MlsWithdrawalDraft, WelcomeDraft,
+    MLS_ROW_SPEAKS_FOR_NO_PARTY, VOUCH_MAX_TERM_MS, WELCOME_KEY_LEN,
 };
 use crate::store_port::{PortError, PutOutcome, RowId, StorePort};
+
+#[path = "mls_ends.rs"]
+mod ends;
+use ends::{Added, AskRec, EndsRt, Want};
+pub use ends::{
+    MLS_ASK_ANSWERED, MLS_ASK_NO_KEY_PACKAGE, MLS_ASK_PLACED, MLS_ASK_PUT_NOT_KEPT,
+    MLS_ASK_WAITS_ANSWER, MLS_ASK_WAITS_SEAT, MLS_COMMIT_OWN_LEAF_ENDED, MLS_COMMIT_WAITS_ENDS,
+    MLS_ENDED_LEAF_REMOVED,
+};
 
 /// The coalescing window for removals, in ms (CC 5.1, T = 2 s): the same
 /// constant as the rooms wire's.
@@ -308,6 +321,8 @@ const NS_START: &str = "mls/__wire__/start";
 /// whatever the cause: the start stands in for the generation until persist
 /// states it).
 const NS_FORK_TOLD: &str = "mls/__wire__/fork_told";
+/// A private room's members' Welcome keys, by room and member.
+const NS_WELCOME_KEY: &str = "mls/__wire__/welcome_key";
 
 /// The runtime's settings.
 #[derive(Clone)]
@@ -456,8 +471,10 @@ pub enum MlsOut {
         /// The member.
         member: String,
     },
-    /// This node is stranded on a branch that does not stand: a standing
-    /// member re-adds it.
+    /// This node is stranded on a branch that does not stand: it asks to be
+    /// added again where it holds its seat ([`MlsOut::AskPlaced`]), or the
+    /// rows it reads say the line moved on without it, and its host asks
+    /// ([`MlsWire::ask_again`]) if that is so.
     RejoinRequested {
         /// The group.
         group: GroupRef,
@@ -470,7 +487,15 @@ pub enum MlsOut {
         /// The store's name for the refusal.
         name: String,
     },
-    /// This node's leaf was removed from the group.
+    /// This device asked to be added to the group again (CC 5.1): its earlier
+    /// vouch's withdrawal is placed, beside a fresh KeyPackage. Told once per
+    /// ask; [`MlsOut::Joined`] follows when a member answers it.
+    AskPlaced {
+        /// The group.
+        group: GroupRef,
+    },
+    /// This node's leaf was removed from the group, and it holds no seat in
+    /// the room (or the store cannot say that it does).
     Left {
         /// The group.
         group: GroupRef,
@@ -553,6 +578,13 @@ struct SeatLeaf {
     valid_until: u64,
 }
 
+impl SeatLeaf {
+    /// When it is renewed: half its term (CC 5.1).
+    fn half(&self) -> u64 {
+        self.valid_from + self.valid_until.saturating_sub(self.valid_from) / 2
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct SeatLeafRec {
     signer: String,
@@ -616,22 +648,33 @@ struct RoomRt {
     /// After a failed renewal: when the next try may run (world clock), and
     /// the backoff that set it.
     renew_retry: Option<(u64, u64)>,
+    /// A Commit waited on the store: none is tried again before it changes.
+    held: bool,
+    /// The ends of other leaves' vouches, as last read.
+    ends: EndsRt,
+    /// This device's ask to be added again, begun and not answered.
+    ask: Option<AskRec>,
+    /// The Commit of a Welcome this device read while asking and could not
+    /// join from.
+    ask_welcome_failed: Option<RowId>,
+    /// A private room's members' Welcome keys, as the host gave them.
+    welcome_keys: BTreeMap<String, Box<[u8; WELCOME_KEY_LEN]>>,
 }
 
 impl RoomRt {
     /// Whether a duty of this room is due with no store change: a removal
     /// window or a join whose patience ran out, or the own leaf at half term.
     fn due(&self, now_patience: u64, now_world: u64) -> bool {
-        self.removal.is_some_and(|w| w.due <= now_patience)
-            || self
-                .joins
-                .values()
-                .any(|j| j.due <= now_patience && !j.told_no_package && !j.waited)
-            || (self.roster.is_some()
-                && self.renew_retry.is_none_or(|(at, _)| now_world >= at)
-                && self.leaf.as_ref().is_some_and(|l| {
-                    now_world >= l.valid_from + l.valid_until.saturating_sub(l.valid_from) / 2
-                }))
+        !self.held
+            && (self.removal.is_some_and(|w| w.due <= now_patience)
+                || self
+                    .joins
+                    .values()
+                    .any(|j| j.due <= now_patience && !j.told_no_package && !j.waited)
+                || (self.roster.is_some()
+                    && (self.ends.due(now_patience, now_world)
+                        || (self.renew_retry.is_none_or(|(at, _)| now_world >= at)
+                            && self.leaf.as_ref().is_some_and(|l| now_world >= l.half())))))
     }
 }
 
@@ -739,6 +782,13 @@ struct Intent {
     epoch: u64,
     head: String,
     spends: Vec<String>,
+    /// The withdrawals it follows.
+    #[serde(default)]
+    follows: Vec<String>,
+    /// The instant the vouches' ends were read at, which the row states (0 in
+    /// a record kept before there was one: the instant it is signed at).
+    #[serde(default)]
+    at: u64,
     welcomes: Vec<IntentWelcome>,
     welcome_mls: Option<String>,
     statement: Option<String>,
@@ -954,6 +1004,7 @@ impl MlsWire {
         if r.leaf.is_none() {
             r.leaf = leaf;
         }
+        self.load_asks(&mut rt, room).await?;
         let chat = GroupRef::Chat {
             room: room.to_owned(),
         };
@@ -1059,6 +1110,7 @@ impl MlsWire {
             if j.member == me {
                 continue;
             }
+            let member = j.member.clone();
             let pending = r.joins.entry(j.member).or_insert(PendingJoin {
                 welcome_key: None,
                 due: now_patience,
@@ -1068,8 +1120,13 @@ impl MlsWire {
             });
             // A later note that gives the joiner's Welcome key (the host has
             // its room key record now) reaches a join already pending.
-            if j.welcome_key.is_some() {
-                pending.welcome_key = j.welcome_key;
+            if let Some(key) = j.welcome_key {
+                let at = ends::room_key(room, &member);
+                if self.kv.put(NS_WELCOME_KEY, &at, &key[..]).await.is_err() {
+                    self.bump(MLS_WIRE_STORE_UNAVAILABLE);
+                }
+                r.welcome_keys.insert(member, key.clone());
+                pending.welcome_key = Some(key);
                 pending.waited = false;
             }
         }
@@ -1139,6 +1196,7 @@ impl MlsWire {
         for pass in 0..MLS_DOOR_PASSES {
             if reads {
                 for r in rt.rooms.values_mut() {
+                    r.held = false;
                     for j in r.joins.values_mut() {
                         j.waited = false;
                     }
@@ -1188,6 +1246,10 @@ impl MlsWire {
             return Ok(());
         };
         if rt.rooms.get(room).is_some_and(|r| r.left) {
+            // It may still hold its seat: the store could not say before.
+            if reads && self.drive_ask(rt, room, now_world).await? {
+                self.keep_pool(rt, room, now_world).await?;
+            }
             return Ok(());
         }
         // A join row still owed (a restart after the join) is the first row
@@ -1211,17 +1273,26 @@ impl MlsWire {
                     }
                 }
             }
-            if let Some(r) = rt.rooms.get_mut(room) {
-                r.left = true;
+            if reads {
+                self.out_of_the_tree(rt, chat, now_world).await?;
+                if rt.rooms.get(room).is_some_and(|r| r.ask.is_some()) {
+                    self.keep_pool(rt, room, now_world).await?;
+                }
             }
-            self.bump(MLS_GROUP_LEFT);
-            rt.events.push(MlsOut::Left { group: chat });
             return Ok(());
         }
         if reads {
-            self.settle_forks(rt, &g).await?;
+            self.settle_forks(rt, &g, now_world).await?;
+            if rt.rooms.get(room).is_some_and(|r| r.left) {
+                return Ok(());
+            }
             self.tell_moved_on(rt, &g).await;
         }
+        let asking = if reads {
+            self.drive_ask(rt, room, now_world).await?
+        } else {
+            rt.rooms.get(room).is_some_and(|r| r.ask.is_some())
+        };
         // The group the rest of the round drives: a Welcome read above may
         // have replaced the one held.
         let Some(g) = self.groups.open_existing(&chat).await? else {
@@ -1234,12 +1305,18 @@ impl MlsWire {
             if reads {
                 self.replay(rt, &g, now_world).await;
             }
-            self.renew_if_due(rt, &g, now_world).await?;
-            self.removals_if_due(rt, &g, now_patience, now_world)
-                .await?;
-            self.joins_if_due(rt, &g, now_patience, now_world).await?;
-            if reads {
-                self.readds_now(rt, &g, now_world).await?;
+            // A device that asked to be added again makes no Commit: its
+            // vouch is withdrawn.
+            if !asking {
+                self.renew_if_due(rt, &g, now_patience, now_world).await?;
+                self.removals_if_due(rt, &g, now_patience, now_world)
+                    .await?;
+                self.joins_if_due(rt, &g, now_patience, now_world).await?;
+                if reads {
+                    self.readds_now(rt, &g, now_patience, now_world).await?;
+                }
+                self.ends_if_due(rt, &g, now_patience, now_world, reads)
+                    .await?;
             }
         }
         if reads {
@@ -1435,7 +1512,20 @@ impl MlsWire {
         {
             // The pool is this device's: another device of the member keeps
             // its own.
-            Ok(MlsRead::Answer(v)) => v.into_iter().filter(|k| k.device == me.device).collect(),
+            // A package under an earlier vouch of this device is not counted:
+            // that vouch is withdrawn, or nearer its end than the leaf's.
+            Ok(MlsRead::Answer(v)) => {
+                let leaf = self.ensure_leaf(rt, room, now_world).await?;
+                v.into_iter()
+                    .filter(|k| k.device == me.device)
+                    .filter(|k| {
+                        key_package_from_bytes(&k.message).is_ok_and(|p| {
+                            presentation_of(p.leaf_node().credential())
+                                .is_some_and(|p| p.as_bytes() == leaf.presentation.as_bytes())
+                        })
+                    })
+                    .collect()
+            }
             Ok(MlsRead::Waits(_)) => return Ok(()),
             Err(_) => {
                 self.bump(MLS_WIRE_STORE_UNAVAILABLE);
@@ -2068,7 +2158,12 @@ impl MlsWire {
     /// follow it. A node whose deciding line removes it has left; one whose
     /// line cannot be read while a Commit names its head as the branch decided
     /// against asks to be re-added.
-    async fn settle_forks(&self, rt: &mut Rt, g: &RoomGroup) -> Result<(), MlsWireError> {
+    async fn settle_forks(
+        &self,
+        rt: &mut Rt,
+        g: &RoomGroup,
+        now_world: u64,
+    ) -> Result<(), MlsWireError> {
         let forks = g.fork_heads().await;
         let gref = g.group_ref().clone();
         let slot = g.slot().to_owned();
@@ -2141,11 +2236,7 @@ impl MlsWire {
                     _ => false,
                 };
                 if removed {
-                    if let Some(r) = rt.rooms.get_mut(gref.room()) {
-                        r.left = true;
-                    }
-                    self.bump(MLS_GROUP_LEFT);
-                    rt.events.push(MlsOut::Left { group: gref });
+                    self.out_of_the_tree(rt, gref, now_world).await?;
                 } else {
                     self.tell_stranded(rt, &gref, &slot);
                 }
@@ -2161,7 +2252,9 @@ impl MlsWire {
     /// Tell the host, once per deciding row, that the line moved on without
     /// this node ([`moved_on`]) and that this node cannot apply that line
     /// itself ([`cannot_follow`]), read after the fork reading so a line J8
-    /// applied is not told. It changes no group state.
+    /// applied is not told. It changes no group state, and this device asks for
+    /// nothing by itself: the reading is from rows alone, which any member can
+    /// make up. The host asks ([`Self::ask_again`]) where it finds it true.
     async fn tell_moved_on(&self, rt: &mut Rt, g: &RoomGroup) {
         // A member the deciding line removed has left; it asks for nothing.
         if rt.rooms.get(g.room_id()).is_some_and(|r| r.left) || !g.is_active().await {
@@ -2198,10 +2291,19 @@ impl MlsWire {
         let seen = rt.seen.entry(slot.to_owned()).or_default();
         if !seen.stranded_told {
             seen.stranded_told = true;
+            Self::want_ask(rt, gref.room());
             self.bump(MLS_REJOIN_REQUESTED);
             rt.events.push(MlsOut::RejoinRequested {
                 group: gref.clone(),
             });
+        }
+    }
+
+    /// This device cannot follow the room's line: it asks to be added again
+    /// where it holds its seat (CC 5.1), on this round or a later one.
+    fn want_ask(rt: &mut Rt, room: &str) {
+        if let Some(r) = rt.rooms.get_mut(room) {
+            r.ends.ask_wanted = r.ask.is_none();
         }
     }
 
@@ -2231,7 +2333,7 @@ impl MlsWire {
         for room in rooms {
             let chat = GroupRef::Chat { room: room.clone() };
             if let Ok(Some(held)) = self.groups.open_existing(&chat).await {
-                if !Self::replaceable(&held).await {
+                if !Self::replaceable(rt, room, &held).await {
                     continue;
                 }
             }
@@ -2270,7 +2372,18 @@ impl MlsWire {
                     self.second_start(rt, room).await;
                     continue;
                 }
-                match self.open_welcome(rt, &me, &rooms, &w, now_world).await {
+                let read = self.open_welcome(rt, &me, &rooms, &w, now_world).await;
+                if matches!(
+                    read,
+                    WelcomeRead::NotApplied | WelcomeRead::Refused | WelcomeRead::Unopened
+                ) {
+                    for room in &rooms {
+                        if let Some(r) = rt.rooms.get_mut(room).filter(|r| r.ask.is_some()) {
+                            r.ask_welcome_failed = Some(w.commit);
+                        }
+                    }
+                }
+                match read {
                     WelcomeRead::Joined => {
                         rt.welcomes_seen.insert(w.row);
                         joined.extend(start_room);
@@ -2438,8 +2551,15 @@ impl MlsWire {
     /// this node a start ([`Self::open_welcome`] reads that once its checks
     /// pass, before anything held changes). A line that moved on without this
     /// node, or the host event, never weakens a group it follows.
-    async fn replaceable(held: &RoomGroup) -> bool {
-        held.stranded().await || !held.is_active().await
+    ///
+    /// A device that asked to be added again gives its group up by that: its
+    /// vouch is withdrawn.
+    async fn replaceable(rt: &Rt, room: &str, held: &RoomGroup) -> bool {
+        rt.rooms
+            .get(room)
+            .is_some_and(|r| r.ask.as_ref().is_some_and(|a| a.placed))
+            || held.stranded().await
+            || !held.is_active().await
     }
 
     /// Make a checked candidate the room's group, where the group held (if
@@ -2462,7 +2582,7 @@ impl MlsWire {
             return WelcomeRead::Later(None);
         };
         let replace = match &held {
-            Some(h) if !Self::replaceable(h).await => {
+            Some(h) if !Self::replaceable(rt, room, h).await => {
                 // A group this node follows refuses a second Welcome;
                 // the Welcome is read again if that changes.
                 return WelcomeRead::Later(None);
@@ -2495,6 +2615,7 @@ impl MlsWire {
         if let Some(r) = rt.rooms.get_mut(room) {
             r.left = false;
         }
+        self.ask_over(rt, room).await;
         g.set_standing(Arc::clone(&self.standing) as _).await;
         if flag == 0 {
             let _ = self.kv.delete(NS_KP, k).await;
@@ -2873,32 +2994,22 @@ impl MlsWire {
             self.bump(MLS_COMMIT_DEFERRED_TO_PROPOSER);
             return Ok(());
         }
-        let Some(head) = self.roster_head(rt, &room) else {
+        let Some(plan) = self.plan_commit(rt, g, Vec::new(), now, now_world).await? else {
             return Ok(());
         };
-        let intent = Intent {
-            room: room.clone(),
-            epoch: g.epoch().await.saturating_add(1),
-            head: row_hex(&head),
-            ..Intent::default()
+        let want = Want {
+            members: still.clone(),
+            renew: None,
         };
-        self.write_intent(g.slot(), &intent).await?;
-        let rc = match g.remove_members(&still).await {
-            Ok(rc) => rc,
-            Err(e) => {
-                self.drop_intent(g.slot(), intent.epoch).await;
-                return Err(e.into());
-            }
-        };
+        if !self.commit_planned(rt, g, want, plan, now_world).await? {
+            return Ok(());
+        }
         for _ in &still {
             self.bump(MLS_REMOVAL_COALESCED);
         }
-        {
-            let r = rt.rooms.get_mut(&room).expect("present");
-            r.removals.clear();
-            r.removal = None;
-        }
-        self.place(rt, g, intent, Some(&rc), now_world).await;
+        let r = rt.rooms.get_mut(&room).expect("present");
+        r.removals.clear();
+        r.removal = None;
         Ok(())
     }
 
@@ -2938,9 +3049,9 @@ impl MlsWire {
                     continue;
                 }
             }
-            let Some(head) = self.roster_head(rt, &room) else {
+            if self.roster_head(rt, &room).is_none() {
                 return Ok(());
-            };
+            }
             let wk = rt
                 .rooms
                 .get(&room)
@@ -2973,34 +3084,40 @@ impl MlsWire {
                 }
                 Pick::Use(used) => {
                     let (k, kp, key) = *used;
-                    let intent = Intent {
-                        room: room.clone(),
-                        epoch: g.epoch().await.saturating_add(1),
-                        head: row_hex(&head),
-                        spends: vec![row_hex(&k.row)],
-                        welcomes: vec![IntentWelcome {
-                            joiner: k.device.clone(),
-                            key: b64(key.as_bytes()),
-                            sent: false,
-                        }],
-                        ..Intent::default()
+                    let add = Added {
+                        member: member.clone(),
+                        k,
+                        kp,
+                        key,
                     };
-                    self.write_intent(g.slot(), &intent).await?;
-                    let rc = match g.add_member(&member, kp).await {
-                        Ok(rc) => rc,
-                        Err(e) => {
-                            self.drop_intent(g.slot(), intent.epoch).await;
-                            return Err(e.into());
+                    if self.add_now(rt, g, add, now, now_world).await? {
+                        if let Some(r) = rt.rooms.get_mut(&room) {
+                            r.joins.remove(&member);
                         }
-                    };
-                    if let Some(r) = rt.rooms.get_mut(&room) {
-                        r.joins.remove(&member);
                     }
-                    self.place(rt, g, intent, Some(&rc), now_world).await;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Commit the Add of one picked package. `false`: no Commit was made, and
+    /// the Add stays owed.
+    async fn add_now(
+        &self,
+        rt: &mut Rt,
+        g: &RoomGroup,
+        add: Added,
+        now: u64,
+        now_world: u64,
+    ) -> Result<bool, MlsWireError> {
+        match self.plan_commit(rt, g, vec![add], now, now_world).await? {
+            Some(plan) => {
+                self.commit_planned(rt, g, Want::default(), plan, now_world)
+                    .await
+            }
+            None => Ok(false),
+        }
     }
 
     /// The re-adds the host asked for: pick a package of the device (both
@@ -3009,6 +3126,7 @@ impl MlsWire {
         &self,
         rt: &mut Rt,
         g: &RoomGroup,
+        now: u64,
         now_world: u64,
     ) -> Result<(), MlsWireError> {
         let room = g.room_id().to_owned();
@@ -3031,10 +3149,17 @@ impl MlsWire {
             None => return Ok(()),
         };
         for (device, member) in asked {
-            let Some(head) = self.roster_head(rt, &room) else {
+            if self.roster_head(rt, &room).is_none() {
                 return Ok(());
-            };
-            match self.pick_package(rt, g, &member, Some(&device), None).await {
+            }
+            let wk = rt
+                .rooms
+                .get(&room)
+                .and_then(|r| r.welcome_keys.get(&member).cloned());
+            match self
+                .pick_package(rt, g, &member, Some(&device), wk.as_deref())
+                .await
+            {
                 Pick::Wait => {
                     if let Some(p) = rt
                         .rooms
@@ -3060,30 +3185,17 @@ impl MlsWire {
                 }
                 Pick::Use(used) => {
                     let (k, kp, key) = *used;
-                    let intent = Intent {
-                        room: room.clone(),
-                        epoch: g.epoch().await.saturating_add(1),
-                        head: row_hex(&head),
-                        spends: vec![row_hex(&k.row)],
-                        welcomes: vec![IntentWelcome {
-                            joiner: k.device.clone(),
-                            key: b64(key.as_bytes()),
-                            sent: false,
-                        }],
-                        ..Intent::default()
+                    let add = Added {
+                        member: member.clone(),
+                        k,
+                        kp,
+                        key,
                     };
-                    self.write_intent(g.slot(), &intent).await?;
-                    let rc = match g.readd_member(&member, kp).await {
-                        Ok(rc) => rc,
-                        Err(e) => {
-                            self.drop_intent(g.slot(), intent.epoch).await;
-                            return Err(e.into());
+                    if self.add_now(rt, g, add, now, now_world).await? {
+                        if let Some(r) = rt.rooms.get_mut(&room) {
+                            r.readds.remove(&device);
                         }
-                    };
-                    if let Some(r) = rt.rooms.get_mut(&room) {
-                        r.readds.remove(&device);
                     }
-                    self.place(rt, g, intent, Some(&rc), now_world).await;
                 }
             }
         }
@@ -3094,14 +3206,14 @@ impl MlsWire {
         &self,
         rt: &mut Rt,
         g: &RoomGroup,
+        now: u64,
         now_world: u64,
     ) -> Result<(), MlsWireError> {
         let room = g.room_id().to_owned();
         let Some(leaf) = rt.rooms.get(&room).and_then(|r| r.leaf.clone()) else {
             return Ok(());
         };
-        let half = leaf.valid_from + (leaf.valid_until.saturating_sub(leaf.valid_from)) / 2;
-        if now_world < half {
+        if now_world < leaf.half() {
             return Ok(());
         }
         if rt
@@ -3112,9 +3224,9 @@ impl MlsWire {
         {
             return Ok(());
         }
-        let Some(head) = self.roster_head(rt, &room) else {
+        if self.roster_head(rt, &room).is_none() {
             return Ok(());
-        };
+        }
         // No vouch row is placed until the Update can be made: the head
         // Commit must be placed for the Update to name its `prev`.
         if !g.head_placed().await {
@@ -3125,51 +3237,58 @@ impl MlsWire {
             }
             return Ok(());
         }
+        // Nor until the store says whose vouch has ended for it.
+        let Some(plan) = self.plan_commit(rt, g, Vec::new(), now, now_world).await? else {
+            return Ok(());
+        };
+        if self.own_leaf_over(rt, &room, &plan, true) {
+            return Ok(());
+        }
         let seat = rt
             .rooms
             .get(&room)
             .and_then(|r| r.seat.clone())
             .ok_or(MlsWireError::NoSeat)?;
-        let fresh = match rt.rooms.get_mut(&room).and_then(|r| r.fresh_leaf.take()) {
+        // A fresh leaf kept from a failed try is used while its own half term
+        // has not come.
+        let kept = rt
+            .rooms
+            .get_mut(&room)
+            .and_then(|r| r.fresh_leaf.take())
+            .filter(|l| now_world < l.half());
+        let fresh = match kept {
             Some(f) => f,
             None => self.mint_leaf(rt, &room, &seat, now_world).await?,
         };
-        let intent = Intent {
-            room: room.clone(),
-            epoch: g.epoch().await.saturating_add(1),
-            head: row_hex(&head),
-            ..Intent::default()
+        let want = Want {
+            members: Vec::new(),
+            renew: Some(fresh.clone()),
         };
-        let made = match self.write_intent(g.slot(), &intent).await {
-            Ok(()) => g
-                .renew_leaf(fresh.signer.clone(), &fresh.presentation)
-                .await
-                .map_err(MlsWireError::from),
-            Err(e) => Err(e),
-        };
-        let rc = match made {
-            Ok(rc) => rc,
-            Err(e) => {
-                self.drop_intent(g.slot(), intent.epoch).await;
-                self.bump(MLS_VOUCH_RENEWAL_FAILED);
-                if let Some(r) = rt.rooms.get_mut(&room) {
+        let made = self.commit_planned(rt, g, want, plan, now_world).await;
+        if !matches!(made, Ok(true)) {
+            let r = rt.rooms.get_mut(&room);
+            let taken = r.as_ref().is_some_and(|r| {
+                r.leaf
+                    .as_ref()
+                    .is_some_and(|l| l.vouch_row == fresh.vouch_row)
+            });
+            if let Some(r) = r.filter(|_| !taken) {
+                r.fresh_leaf = Some(fresh);
+                if made.is_err() {
                     let step = r.renew_retry.map_or(RENEW_RETRY_MIN_MS, |(_, s)| {
                         s.saturating_mul(2).min(RENEW_RETRY_MAX_MS)
                     });
                     r.renew_retry = Some((now_world.saturating_add(step), step));
-                    r.fresh_leaf = Some(fresh);
+                    self.bump(MLS_VOUCH_RENEWAL_FAILED);
                 }
-                return Err(e);
             }
-        };
-        self.save_leaf(&room, &fresh).await?;
+            return made.map(|_| ());
+        }
         if let Some(r) = rt.rooms.get_mut(&room) {
-            r.leaf = Some(fresh);
             r.renew_retry = None;
             r.told_waits.remove(MLS_VOUCH_RENEWAL_WAITS_HEAD);
         }
         self.bump(MLS_VOUCH_RENEWED);
-        self.place(rt, g, intent, Some(&rc), now_world).await;
         Ok(())
     }
 
@@ -3350,11 +3469,15 @@ impl MlsWire {
                     .iter()
                     .map(|s| row_of_hex(s))
                     .collect::<Result<_, _>>()?,
-                follows: Vec::new(),
+                follows: intent
+                    .follows
+                    .iter()
+                    .map(|s| row_of_hex(s))
+                    .collect::<Result<_, _>>()?,
                 group: gref.group_id()?,
                 call: gref.call_id(),
                 voice: seat.voice,
-                asserted_at_ms: now_world,
+                asserted_at_ms: if intent.at == 0 { now_world } else { intent.at },
             };
             let st = self.rows.sign_commit(seat.signer.as_ref(), &req).await?;
             intent.statement = Some(b64(&st));

@@ -29,6 +29,9 @@ use crate::store_port::mls::{
     MlsRoomKind, MlsRoomRef, MlsSignerSeat, MlsTrees, MlsVoice, MlsVouchPlacement, WelcomeDraft,
     WelcomeRow,
 };
+use crate::store_port::mls::{
+    MlsEndHow, MlsEndsDraft, MlsVouchEnd, MlsWithdrawal, MlsWithdrawalDraft,
+};
 use crate::store_port::room_group_id;
 
 fn unavailable(what: impl std::fmt::Display) -> PortError {
@@ -890,5 +893,175 @@ impl PersistStore {
             return Ok(MlsRead::Answer(None));
         }
         Ok(MlsRead::Answer(bytes_of(&p, "message")))
+    }
+}
+
+// ---- the end of a vouch (W5) -----------------------------------------------
+
+impl PersistStore {
+    /// The withdrawal this node holds of `vouch` by the device that signed
+    /// it, the oldest by row id.
+    async fn held_withdrawal(
+        &self,
+        vouch: &EngineRowId,
+        device: &str,
+    ) -> Result<Option<RowId>, PortError> {
+        Ok(
+            ciris_persist::ask::withdrawals::withdrawals_naming(self.dir().as_ref(), vouch)
+                .await
+                .map_err(unavailable)?
+                .iter()
+                .filter(|w| w.signer == device)
+                .map(|w| w.id.0)
+                .min()
+                .map(RowId),
+        )
+    }
+
+    /// Persist's `mls_vouch_ends_draft` over the Commit's own parents.
+    ///
+    /// A withdrawn vouch row reads there as "not held" (persist 63.2 at
+    /// c99cf889 cuts it), and one such vouch fails the whole read. Until
+    /// persist reads it, a vouch it cannot read whose own device's withdrawal
+    /// this node holds is at its end by that row, and the rest are asked
+    /// again without it.
+    pub(super) async fn mls_draft_ends_impl(
+        &self,
+        room: &str,
+        commit: MlsEndsDraft<'_>,
+    ) -> Result<MlsRead<Vec<MlsVouchEnd>>, PortError> {
+        let gid = Self::mls_room(room)?;
+        let parents: Vec<EngineRowId> = commit.parents.iter().map(|r| EngineRowId(r.0)).collect();
+        let at_ms = i64::try_from(commit.at_ms).unwrap_or(i64::MAX);
+        let mut ask = Vec::with_capacity(commit.presented.len());
+        for p in commit.presented {
+            let (statement, opening) = split_presentation(p)
+                .ok_or_else(|| unavailable("a leaf of the tree presents no vouch"))?;
+            ask.push(PresentedVouch { statement, opening });
+        }
+        let mut out = Vec::new();
+        loop {
+            match self
+                .engine
+                .mls_vouch_ends_draft(&gid, &parents, at_ms, &ask)
+                .await
+            {
+                Ok(ends) => {
+                    for e in ends {
+                        let by = match e.how {
+                            VouchEndHow::Withdrawn => {
+                                self.held_withdrawal(&e.vouch, &e.signer).await?
+                            }
+                            VouchEndHow::Lapsed => None,
+                        };
+                        out.push(MlsVouchEnd {
+                            vouch: RowId(e.vouch.0),
+                            device: e.signer,
+                            how: match e.how {
+                                VouchEndHow::Withdrawn => MlsEndHow::Withdrawn,
+                                VouchEndHow::Lapsed => MlsEndHow::Lapsed,
+                            },
+                            by,
+                        });
+                    }
+                    out.sort_by_key(|e| e.vouch.0);
+                    return Ok(MlsRead::Answer(out));
+                }
+                Err(MlsError::PresentedVouch {
+                    index,
+                    vouch: Some(vouch),
+                    why,
+                }) if why.contains("not held") && index < ask.len() => {
+                    let stated =
+                        ciris_persist::ask::rows::decode_statement(&ask.remove(index).statement)
+                            .map_err(unavailable)?;
+                    let device = device_ref(&stated.kid);
+                    let Some(by) = self.held_withdrawal(&vouch, &device).await? else {
+                        return Ok(MlsRead::Waits(RowId(vouch.0)));
+                    };
+                    out.push(MlsVouchEnd {
+                        vouch: RowId(vouch.0),
+                        device,
+                        how: MlsEndHow::Withdrawn,
+                        by: Some(by),
+                    });
+                }
+                Err(e) => {
+                    return match lacked(&e) {
+                        Some(row) => Ok(MlsRead::Waits(row)),
+                        None => Err(unavailable(e)),
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) async fn mls_uncited_withdrawals_impl(
+        &self,
+        room: &str,
+        group: MlsGroupSel,
+        adds: &[String],
+        trees: MlsTrees<'_>,
+    ) -> Result<MlsRead<Vec<MlsWithdrawal>>, PortError> {
+        let gid = Self::mls_room(room)?;
+        let owned = stated(trees);
+        let sel = match &group {
+            MlsGroupSel::Chat => MlsGroup::Chat { gen: GEN },
+            MlsGroupSel::Of(id) => MlsGroup::Of(id),
+        };
+        read(
+            self.engine
+                .mls_uncited_withdrawals(&gid, adds, sel, trees_of(trees, owned.as_ref()))
+                .await
+                .map(|ws| {
+                    ws.into_iter()
+                        .map(|w| MlsWithdrawal {
+                            row: RowId(w.id.0),
+                            vouch: RowId(w.vouch.0),
+                            device: w.signer,
+                            member: w.member,
+                        })
+                        .collect()
+                }),
+        )
+    }
+
+    pub(super) async fn mls_device_seated_impl(
+        &self,
+        room: &str,
+        device: &str,
+    ) -> Result<MlsRead<bool>, PortError> {
+        let gid = Self::mls_room(room)?;
+        let kid = ciris_verify_core::edition2::identity_ref_thumbprint(device)
+            .ok_or_else(|| unavailable("the device is not a key reference"))?;
+        match self.room_member_impl(&gid, &kid).await? {
+            crate::store_port::RoomMember::Member { .. } => Ok(MlsRead::Answer(true)),
+            crate::store_port::RoomMember::NotMember => Ok(MlsRead::Answer(false)),
+            crate::store_port::RoomMember::Waiting(_) => {
+                Err(unavailable("the device's seat waits on a row"))
+            }
+        }
+    }
+
+    pub(super) async fn mls_draft_vouch_withdrawal_impl(
+        &self,
+        pen: &MlsPen,
+        presentation: &[u8],
+        room: &MlsRoomRef,
+        asserted_at_ms: u64,
+    ) -> Result<MlsWithdrawalDraft, PortError> {
+        let (statement, _) = split_presentation(presentation)
+            .ok_or_else(|| unavailable("the presentation is of no vouch"))?;
+        match self
+            .engine
+            .mls_leaf_vouch_withdrawal(&pen_of(pen), &statement, room_of(room), asserted_at_ms)
+            .await
+        {
+            Ok(d) => Ok(MlsWithdrawalDraft::Draft(draft_of(&d))),
+            Err(MlsError::WithdrawalUnanswered(row)) => {
+                Ok(MlsWithdrawalDraft::Unanswered(RowId(row.0)))
+            }
+            Err(e) => Err(unavailable(e)),
+        }
     }
 }

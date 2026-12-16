@@ -692,6 +692,13 @@ mod tests {
     async fn a_lapsed_leaf_that_renews_its_leaf_is_accepted() {
         let (a, door_a) = founder().await;
         let (mat_b, kp_b) = t_mint("bob").unwrap();
+        let p_b = presentation_of(kp_b.leaf_node().credential()).unwrap();
+        let key_b: [u8; 32] = kp_b
+            .leaf_node()
+            .signature_key()
+            .as_slice()
+            .try_into()
+            .unwrap();
         let add_b = a.add_member("bob", kp_b).await.unwrap();
         let door_b = TestDoor::new(ROOM);
         let b = RoomGroup::join(
@@ -705,6 +712,10 @@ mod tests {
         .await
         .unwrap();
         joined(&b, &add_b).await;
+        // Bob's own vouch runs on: a Commit that kept his ended leaf is refused.
+        let mut runs_on = spec("bob", &room_ref(ROOM), key_b);
+        runs_on.until = NOW + 5_000_000;
+        door_b.register(&p_b, runs_on);
         // Alice's vouch has lapsed at B's door; she holds a fresh one for a new leaf key.
         door_b
             .now

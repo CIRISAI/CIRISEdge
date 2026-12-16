@@ -2827,6 +2827,48 @@ impl StorePort for PersistStore {
         self.mls_door_read_impl(presentation, at).await
     }
 
+    async fn mls_draft_ends(
+        &self,
+        room: &str,
+        commit: crate::store_port::mls::MlsEndsDraft<'_>,
+    ) -> Result<crate::store_port::mls::MlsRead<Vec<crate::store_port::mls::MlsVouchEnd>>, PortError>
+    {
+        self.mls_draft_ends_impl(room, commit).await
+    }
+
+    async fn mls_uncited_withdrawals(
+        &self,
+        room: &str,
+        group: crate::store_port::mls::MlsGroupSel,
+        adds: &[String],
+        trees: crate::store_port::mls::MlsTrees<'_>,
+    ) -> Result<
+        crate::store_port::mls::MlsRead<Vec<crate::store_port::mls::MlsWithdrawal>>,
+        PortError,
+    > {
+        self.mls_uncited_withdrawals_impl(room, group, adds, trees)
+            .await
+    }
+
+    async fn mls_device_seated(
+        &self,
+        room: &str,
+        device: &str,
+    ) -> Result<crate::store_port::mls::MlsRead<bool>, PortError> {
+        self.mls_device_seated_impl(room, device).await
+    }
+
+    async fn mls_draft_vouch_withdrawal(
+        &self,
+        pen: &crate::store_port::mls::MlsPen,
+        presentation: &[u8],
+        room: &crate::store_port::mls::MlsRoomRef,
+        asserted_at_ms: u64,
+    ) -> Result<crate::store_port::mls::MlsWithdrawalDraft, PortError> {
+        self.mls_draft_vouch_withdrawal_impl(pen, presentation, room, asserted_at_ms)
+            .await
+    }
+
     async fn mls_key_package_message(
         &self,
         row: &RowId,
