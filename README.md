@@ -5,23 +5,24 @@ client) links in. It moves signed rows between nodes over Reticulum, keys and se
 with a post-quantum handshake, and asks the store, never itself, who may have each row. It does
 not store, build or parse rows, and it does not decide trust.
 
-This tree is **47.0.0**, a clean-break rebuild: a 47 node does not talk to a 45 node. It ships
-as a Rust crate only, consumed by git tag. Edge ships no mobile or Python assets; the server
+This tree is the **47** line (the version is in `Cargo.toml`), a clean-break rebuild: a 47 node
+does not talk to a 45 node. It ships as a Rust crate only, consumed by git tag. Edge ships no mobile or Python assets; the server
 builds and publishes the mobile assets and embeds edge as a Rust dependency. What 47 drives,
 and what of the 45 line it does not have, is in [`docs/FEATURES.md`](docs/FEATURES.md); the 45
 line itself is described under [The released line](#the-released-line).
 
 ## State of the rebuild
 
-1. 47 runs on persist v62.0, CIRISVerify 23.9.0 and CIRISKernel 0.6, with a new signed-row
-   form, `ceg-row/2`, carried as opaque bytes. There is no JSON between nodes.
+1. 47 runs on CIRISPersist, CIRISVerify and CIRISKernel (the pins are in `Cargo.toml` and
+   `Cargo.lock`), with a signed-row form, `ceg-row/2`, carried as opaque bytes. There is no JSON
+   between nodes.
 2. Driven by the runtime (`Mesh::start`): the Reticulum link layer and its hardening, the
    dial policy, link bring-up with the handshake, the seal and node-wide admission,
    replication (class 0 first, the accord set first on every link), the device-join door,
    sealed link datagrams, typed telemetry and the host's gate verdicts.
 3. A node starts on the real persist store, and two nodes key a link and exchange what the
-   store allows. The persist adapter serves 14 of the store port's 34 verbs; the blob plane,
-   the direct-link standing check and the contact-code dial wait on persist on the real store.
+   store allows. The persist adapter serves the blob plane, the direct-link standing check and
+   the contact-code dial; what still waits on persist is in `docs/FEATURES.md`.
 4. Also driven, through the hookups in `src/mesh/wire/` and several only when the host
    configures them: calls, the blob plane, the mailbox, the pacer, direct links, the
    contact-code dial, the pairing code, room keys, shaping (off by default) and hidden groups
@@ -64,7 +65,7 @@ Declared in `Cargo.toml`:
 | Feature | What it does in 47 |
 |---|---|
 | `transport-reticulum` | The Reticulum link layer over leviculum, with every interface under this one gate: TCP server and client and UDP (traffic tested), Auto (discovery tested where the host has multicast), Local, Pipe and I2P (build only), and RNode, serial, KISS and AX.25 KISS (build only, never tested against hardware). There is no per-interface feature and no packet-radio feature |
-| `rooms-mls` | The lifted MLS room code (`src/rooms/mls/`); off by default, not on the day-one path |
+| `rooms-mls` | MLS for a room's chat group (`src/rooms/mls/`, `src/mesh/wire/mls.rs`); off by default |
 | `mesh-harness` | A tracing subscriber for harness runs |
 | `test-anchor` | The test trust anchor of persist and CIRISVerify; never in production |
 
