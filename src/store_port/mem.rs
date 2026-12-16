@@ -2062,11 +2062,12 @@ impl StorePort for MemStore {
         &self,
         room: &str,
         group: super::mls::MlsGroupSel,
+        on: Option<RowId>,
         adds: &[String],
         trees: super::mls::MlsTrees<'_>,
     ) -> Result<super::mls::MlsRead<Vec<super::mls::MlsWithdrawal>>, PortError> {
         self.mls_backend()?
-            .mls_uncited_withdrawals(room, group, adds, trees)
+            .mls_uncited_withdrawals(room, group, on, adds, trees)
             .await
     }
 

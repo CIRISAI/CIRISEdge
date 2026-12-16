@@ -996,10 +996,14 @@ impl PersistStore {
         }
     }
 
+    /// Persist c99cf889 takes no `on`: it lists what no held Commit of the
+    /// room names, whether that Commit stands or not, so a withdrawal only a
+    /// lost Commit names is not listed until persist reads the branch.
     pub(super) async fn mls_uncited_withdrawals_impl(
         &self,
         room: &str,
         group: MlsGroupSel,
+        _on: Option<RowId>,
         adds: &[String],
         trees: MlsTrees<'_>,
     ) -> Result<MlsRead<Vec<MlsWithdrawal>>, PortError> {

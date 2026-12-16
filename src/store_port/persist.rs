@@ -2840,13 +2840,14 @@ impl StorePort for PersistStore {
         &self,
         room: &str,
         group: crate::store_port::mls::MlsGroupSel,
+        on: Option<RowId>,
         adds: &[String],
         trees: crate::store_port::mls::MlsTrees<'_>,
     ) -> Result<
         crate::store_port::mls::MlsRead<Vec<crate::store_port::mls::MlsWithdrawal>>,
         PortError,
     > {
-        self.mls_uncited_withdrawals_impl(room, group, adds, trees)
+        self.mls_uncited_withdrawals_impl(room, group, on, adds, trees)
             .await
     }
 

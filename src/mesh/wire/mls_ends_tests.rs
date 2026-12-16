@@ -394,12 +394,22 @@ async fn ends_each_welcome_opens_under_its_own_key_package() {
 }
 
 /// One of two devices removed: its leaf goes, the epoch advances, the other
-/// device stays and reads on. Bob's second device's key is ended by bob, with
-/// no row from that device. Would catch: only a withdrawal or a lapse read as
-/// an end; every leaf of the member removed for one device's end; the device
-/// added back from a package it left behind.
+/// device stays and reads on. Bob ends the key of his second device, with no
+/// row from that device. Would catch: only a withdrawal or a lapse read as an
+/// end, or only a key's own revocation; every leaf of the member removed for
+/// one device's end; the device added back from a package it left behind.
 #[tokio::test]
 async fn ends_one_of_two_devices_removed_goes_and_the_other_reads_on() {
+    one_of_two_goes(|w| w.evict("bob", "bob#2")).await;
+}
+
+/// The same where the device revoked its own key.
+#[tokio::test]
+async fn ends_a_device_that_revoked_its_key_goes_and_the_other_reads_on() {
+    one_of_two_goes(|w| w.revoke("bob#2")).await;
+}
+
+async fn one_of_two_goes(end: fn(&World) -> RowId) {
     let w = world();
     let (a, mut o) = seated(&w, &["bob"]).await;
     let b = o.pop().unwrap();
@@ -411,7 +421,7 @@ async fn ends_one_of_two_devices_removed_goes_and_the_other_reads_on() {
     }
     assert_eq!(b.members().await, vec!["alice", "bob", "bob#2"]);
     w.seat_devices(&["alice", "bob"]);
-    w.revoke("bob#2");
+    end(&w);
     let e = a.epoch().await.unwrap();
     a.tick(0).await;
     assert_eq!(a.epoch().await, Some(e + 1), "the epoch advances");
@@ -450,7 +460,7 @@ async fn ends_a_member_commits_an_end_a_window_after_the_proposer_did_not() {
     told(&b).await;
     b.tick(0).await;
     w.seat_devices(&["alice", "bob"]);
-    w.revoke("bob#2");
+    w.evict("bob", "bob#2");
     let commits = w.commits().len();
     b.tick(0).await;
     b.wire.on_timer(MLS_COALESCE_MS - 1, NOW).await;
@@ -618,4 +628,133 @@ async fn ends_an_ask_stopped_midway_goes_on_after_a_restart() {
         c.wire.counts()
     );
     assert_eq!(withdrawals_of(&w, "carol").len(), 1);
+}
+
+/// "Only the key that signed a leaf vouch withdraws it": bob's withdrawal of
+/// his other device's vouch ends nothing, and no committer is told of it.
+/// Would catch: a withdrawal read by member, which lets one device of a person
+/// take another's leaf, or bring it back.
+#[tokio::test]
+async fn ends_a_withdrawal_by_the_members_other_device_ends_nothing() {
+    let w = world();
+    let (a, mut o) = seated(&w, &["bob"]).await;
+    let b = o.pop().unwrap();
+    let b2 = second_device_joins(&w, &a, "bob#2").await;
+    for n in [&a, &b, &b2] {
+        n.tick(0).await;
+        told(n).await;
+    }
+    w.seat_devices(&["alice", "bob", "bob#2"]);
+    w.withdraw("bob", w.last_vouch_of("bob#2"));
+    let commits = w.commits().len();
+    for at in [0, 60_000, 120_000] {
+        for n in [&a, &b, &b2] {
+            n.tick(at).await;
+        }
+    }
+    assert_eq!(w.commits().len(), commits, "nothing is owed");
+    assert_eq!(a.members().await, vec!["alice", "bob", "bob#2"]);
+    assert!(withdrawals_of(&w, "bob#2").is_empty(), "it did not ask");
+    // A Commit made for another reason keeps the leaf.
+    let rc = a.chat().await.unwrap().rotate().await.unwrap();
+    place_by_hand(&a, &rc).await;
+    b2.tick(130_000).await;
+    b.tick(130_000).await;
+    same_secret(&a, &b2).await;
+    same_secret(&a, &b).await;
+}
+
+/// A removal that is undone: the device asks, and comes back under a new vouch.
+/// The vouch its removal ended stays ended. Would catch: a device let back on
+/// its old vouch, or one that can never come back.
+#[tokio::test]
+async fn ends_a_device_whose_removal_is_undone_comes_back_with_a_new_vouch() {
+    let w = world();
+    let (a, mut o) = seated(&w, &["bob"]).await;
+    let b = o.pop().unwrap();
+    let b2 = second_device_joins(&w, &a, "bob#2").await;
+    for n in [&a, &b, &b2] {
+        n.tick(0).await;
+        told(n).await;
+    }
+    w.seat_devices(&["alice", "bob"]);
+    w.evict("bob", "bob#2");
+    let old = w.last_vouch_of("bob#2");
+    a.tick(0).await;
+    b.tick(0).await;
+    b2.tick(0).await;
+    assert_eq!(a.members().await, vec!["alice", "bob"]);
+    w.seat_devices(&["alice", "bob", "bob#2"]);
+    b2.wire.ask_again(&room()).await.unwrap();
+    for at in [60_000, 120_000, 180_000] {
+        for n in [&b2, &a, &b] {
+            n.tick(at).await;
+        }
+    }
+    b2.tick(181_000).await;
+    assert_ne!(w.last_vouch_of("bob#2"), old, "a new vouch");
+    assert_eq!(
+        a.members().await,
+        vec!["alice", "bob", "bob#2"],
+        "{:?} {:?}",
+        a.wire.counts(),
+        b2.wire.counts()
+    );
+    same_secret(&a, &b2).await;
+    same_secret(&a, &b).await;
+}
+
+/// "A Commit that lost, or stands on another branch, answers nothing": bob
+/// answers carol's ask on one branch while alice commits on another. Alice's
+/// next Commit decides for her own branch and answers the ask again. Would
+/// catch: an ask counted as answered by any Commit that names it, which takes
+/// carol's leaf out and never adds her.
+#[tokio::test]
+async fn ends_an_ask_only_a_lost_commit_names_is_answered_by_the_next_committer() {
+    let w = world();
+    let (a, b, c) = three(&w).await;
+    c.wire.ask_again(&room()).await.unwrap();
+    c.tick(0).await;
+    let ask = withdrawals_of(&w, "carol")[0].0;
+    // Alice's Commit is made before she reads the ask; bob's answers it.
+    let ra = a.chat().await.unwrap().rotate().await.unwrap();
+    b.wire
+        .note_roster(&room(), roster("bob", &[], &[]), 0)
+        .await
+        .unwrap();
+    b.tick(0).await;
+    let lost = commit_naming(&w, ask).expect("bob answers");
+    assert_eq!(lost.committer, "bob");
+    let row_a = place_by_hand(&a, &ra).await;
+    assert_eq!(a.chat().await.unwrap().head_row().await, Some(row_a.0));
+    a.tick(0).await;
+    a.wire.on_timer(MLS_COALESCE_MS, NOW).await;
+    let answer = w
+        .commits()
+        .into_iter()
+        .find(|x| x.prev == Some(row_a))
+        .expect("alice commits on her branch");
+    assert_eq!(answer.further_prev, vec![lost.row], "and decides the fork");
+    assert!(answer.spends.contains(&ask), "naming the ask again");
+    b.tick(10_000).await;
+    same_secret(&a, &b).await;
+    assert_eq!(a.members().await, vec!["alice", "bob", "carol"]);
+    // Carol reads both Welcomes. The second gives her no start: a Commit in
+    // its past names her package and has her ask (CC 5.1, "Asked"). She stays
+    // on the lost line and her host is told; its next ask brings her back.
+    let out = c.tick(10_000).await;
+    assert!(
+        out.iter().any(|o| matches!(o, MlsOut::StartsForked { .. })),
+        "{out:?}"
+    );
+    c.wire.ask_again(&room()).await.unwrap();
+    for at in [70_000, 130_000] {
+        for n in [&c, &a, &b] {
+            n.tick(at).await;
+        }
+    }
+    c.tick(131_000).await;
+    assert_eq!(a.members().await, vec!["alice", "bob", "carol"]);
+    same_secret(&a, &b).await;
+    same_secret(&a, &c).await;
 }

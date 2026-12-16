@@ -212,7 +212,12 @@ impl MlsWire {
             mine: None,
             dropped: false,
         };
-        if self.plan_asks(rt, g, &tree, &mut plan, now).await.is_none() {
+        let on = prev.map(RowId);
+        if self
+            .plan_asks(rt, g, on, &tree, &mut plan, now)
+            .await
+            .is_none()
+        {
             return Ok(None);
         }
         let mut parents: Vec<RowId> = vec![head];
@@ -234,12 +239,14 @@ impl MlsWire {
         Ok(Some(plan))
     }
 
-    /// The withdrawals the Commit names, and the devices it adds again.
-    /// `None`: the store waits.
+    /// The withdrawals the Commit names, and the devices it adds again. `on`
+    /// is the Commit it extends: an ask that only a Commit of another branch
+    /// has is owed again. `None`: the store waits.
     async fn plan_asks(
         &self,
         rt: &mut Rt,
         g: &RoomGroup,
+        on: Option<RowId>,
         tree: &[Leaf],
         plan: &mut Plan,
         now: u64,
@@ -260,7 +267,7 @@ impl MlsWire {
             .map_or(MlsGroupSel::Chat, MlsGroupSel::from);
         let read = self
             .store
-            .mls_uncited_withdrawals(&room, sel, &out, MlsTrees::Stated(&state))
+            .mls_uncited_withdrawals(&room, sel, on, &out, MlsTrees::Stated(&state))
             .await;
         let unnamed = self.ended_read(rt, &room, read)?;
         self.forget_settled_asks(rt, &room, tree, &unnamed).await;

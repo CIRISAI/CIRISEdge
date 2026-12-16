@@ -101,10 +101,10 @@ async fn ends_rows_a_withdrawal_is_listed_ends_the_vouch_and_is_one_at_a_time() 
     let (p, v, c, st) = in_a_tree(&w, &w.sc).await;
     let store = &w.p.store;
     let trees = MlsTrees::Stated(&st);
-    let list = || store.mls_uncited_withdrawals(&w.text, MlsGroupSel::Chat, &[], trees);
-    assert_eq!(list().await.unwrap(), MlsRead::Answer(vec![]));
+    let list = |on| store.mls_uncited_withdrawals(&w.text, MlsGroupSel::Chat, on, &[], trees);
+    assert_eq!(list(Some(c)).await.unwrap(), MlsRead::Answer(vec![]));
     let ask = withdraw(&w, &w.sc, &p).await;
-    let MlsRead::Answer(listed) = list().await.unwrap() else {
+    let MlsRead::Answer(listed) = list(Some(c)).await.unwrap() else {
         panic!("answered");
     };
     assert_eq!(listed.len(), 1);
@@ -150,7 +150,8 @@ async fn ends_rows_a_withdrawal_is_listed_ends_the_vouch_and_is_one_at_a_time() 
         .await
         .unwrap();
     assert_eq!(put.outcome, PutOutcome::Admitted);
-    assert_eq!(list().await.unwrap(), MlsRead::Answer(vec![]));
+    let answered = row_in_p(&w, &put.statement).await;
+    assert_eq!(list(Some(answered)).await.unwrap(), MlsRead::Answer(vec![]));
     assert!(matches!(
         w.rows
             .sign_withdrawal(&w.sc, MlsVoice::Public, &fresh, &w.room(), now_ms())
@@ -171,11 +172,17 @@ async fn ends_rows_a_withdrawal_is_listed_ends_the_vouch_and_is_one_at_a_time() 
 async fn ends_rows_a_second_devices_withdrawal_is_listed_for_its_member() {
     let w = world(0xa8).await;
     let (d, sd, _) = second_device(&w, 0xaf).await;
-    let (p, v, _, st) = in_a_tree(&w, &sd).await;
+    let (p, v, c, st) = in_a_tree(&w, &sd).await;
     let ask = withdraw(&w, &sd, &p).await;
     let MlsRead::Answer(listed) =
         w.p.store
-            .mls_uncited_withdrawals(&w.text, MlsGroupSel::Chat, &[], MlsTrees::Stated(&st))
+            .mls_uncited_withdrawals(
+                &w.text,
+                MlsGroupSel::Chat,
+                Some(c),
+                &[],
+                MlsTrees::Stated(&st),
+            )
             .await
             .unwrap()
     else {
@@ -207,9 +214,7 @@ async fn w_seated(w: &World, device: &str) -> MlsRead<bool> {
 }
 
 /// The key of the second device `d` is ended by the key lane: its own
-/// `identity:key_revocation`. (The person's counted eviction of it needs the
-/// window's opener and landing, which persist has no producer for; both end
-/// the key, and the reads below are of the key's end.)
+/// `identity:key_revocation`. ([`evict_by_count`] is its person's.)
 async fn end_device(w: &World, d: &RealNode) {
     use ciris_persist::ask::produce::{revoke_key, GrantPlacement, KeyRevocation};
     let at = now_ms();
@@ -274,4 +279,193 @@ async fn ends_rows_a_commit_before_the_withdrawal_still_stands() {
     assert_eq!(stands().await.unwrap(), MlsRead::Answer(true));
     withdraw(&w, &w.sc, &p).await;
     assert_eq!(stands().await.unwrap(), MlsRead::Answer(true));
+}
+
+/// `voter`, a device of `w.a`'s person, says yes to the change `row` of that
+/// person's list, which `proposer` signed.
+async fn assent(w: &World, voter: &RealNode, proposer: &RealNode, row: [u8; 32]) -> RowId {
+    use ciris_persist::ask::moderation::{roster_vote, VoteState};
+    let dir = w.p.store.engine.federation_directory();
+    let draft = roster_vote(
+        dir.as_ref(),
+        &pen_of(voter),
+        VoteState::Assent,
+        &w.a.key,
+        &row,
+        &proposer.key,
+        None,
+        now_ms(),
+    )
+    .await
+    .expect("an answer");
+    put_signed_by(w, voter, &draft).await
+}
+
+async fn put_signed_by(w: &World, by: &RealNode, draft: &Draft) -> RowId {
+    let st = by.store.engine.sign_draft(draft).await.expect("signed");
+    let out = w.p.store.put(Arc::from(&st[..]), None).await.expect("put");
+    assert!(!matches!(out, PutOutcome::Refused { .. }), "{out:?}");
+    RowId(EngineRow::of_statement(&st).expect("a row").0)
+}
+
+/// Three devices of `w.a`'s person: its first, `d` and `e`. `e` asks to remove
+/// `d`, and the first says yes: two of three.
+async fn evict_by_count(w: &World, d: &RealNode, d_row: RowId, e: &RealNode) {
+    use ciris_persist::ask::produce::{
+        evict_device, key_record, occurrence, BindingScope, Eviction, GrantPlacement, KeyRecord,
+        Occurrence, OccurrenceKind,
+    };
+    use ciris_persist::federation::edition2::produce::composite_public_key;
+    let key = composite_public_key(&e.signer).await.expect("key");
+    let rec = key_record(&KeyRecord {
+        key: &key,
+        identity_types: &["user"],
+        asserted_at_ms: now_ms(),
+        valid_until_ms: None,
+        evidence: None,
+        room: None,
+        issuer: Some(&w.a.key),
+    })
+    .expect("a device record");
+    let rec = put_signed_by(w, e, &rec).await;
+    let occ = occurrence(
+        &pen_of(&w.a),
+        &Occurrence {
+            kind: OccurrenceKind::DeviceUnderPerson {
+                bound_key_types: &["user"],
+            },
+            identity_key_id: &w.a.key,
+            occurrence_key_id: &e.key,
+            device_class: "phone",
+            asserted_at_ms: now_ms(),
+            valid_until_ms: None,
+            hardware_attestation: None,
+            encryption_pubkeys: None,
+            transport: None,
+            dial_hints: &[],
+            head: &d_row.0,
+            further_heads: &[],
+            cites: &[rec.0],
+            room_binding_xwing_pubkey: None,
+            for_key_id: None,
+            at: BindingScope::SelfScope,
+        },
+    )
+    .expect("an occurrence");
+    let e_row = put_signed_by(w, &w.a, &occ).await;
+    let by_a = w.a.store.engine.sign_draft(&occ).await.expect("signed");
+    put_signed_by(w, e, &further_voice(&by_a, &pen_of(e)).expect("voice")).await;
+    let yes = assent(w, d, &w.a, e_row.0).await;
+    let removal = evict_device(
+        &Pen {
+            kid: e.kid,
+            iss: w.a.key.clone(),
+        },
+        &Eviction {
+            placement: GrantPlacement::SelfScope,
+            identity_key_id: &w.a.key,
+            occurrence_key_id: &d.key,
+            author: None,
+            for_key_id: None,
+            revoked_at_ms: now_ms(),
+            effective_at_ms: now_ms(),
+            head: &e_row.0,
+            further_heads: &[],
+            cites: &[d_row.0, yes.0],
+            trusted_through: &[],
+            asserted_at_ms: now_ms(),
+        },
+    )
+    .expect("a removal");
+    let removal = put_signed_by(w, e, &removal).await;
+    assent(w, &w.a, e, removal.0).await;
+}
+
+/// The person removes a device by the count of its list, with no row from that
+/// device: it holds no seat, the other two keep theirs, and the store names
+/// that device's vouch, and no other, at its end. Would catch: a key's own
+/// revocation read as the only end of a key.
+#[tokio::test]
+#[ignore = "waits on the next persist rev"]
+async fn ends_rows_a_vouch_of_a_device_its_person_removed_is_at_its_end() {
+    let w = world(0xc8).await;
+    let (d, sd, d_row) = second_device(&w, 0xcf).await;
+    let e = real_node_as(0xd1, "user").await;
+    let (p, v, c, _) = in_a_tree(&w, &sd).await;
+    let (mine, _) = vouch(&w, &w.sa, [0x77; 32], now_ms() - 1_000, now_ms() + DAY).await;
+    evict_by_count(&w, &d, d_row, &e).await;
+    assert_eq!(w_seated(&w, &d.key).await, MlsRead::Answer(false), "landed");
+    assert_eq!(w_seated(&w, &e.key).await, MlsRead::Answer(true));
+    assert_eq!(w_seated(&w, &w.a.key).await, MlsRead::Answer(true));
+    assert_eq!(
+        draft_ends(&w, &[w.head, c], now_ms(), &[p, mine]).await,
+        MlsRead::Answer(vec![MlsVouchEnd {
+            vouch: v,
+            device: d.key.clone(),
+            how: MlsEndHow::KeyEnded,
+            by: None,
+        }])
+    );
+}
+
+/// Only the key that signed a vouch withdraws it: the first key of a person
+/// withdraws its second device's vouch, which ends nothing and is listed to no
+/// committer.
+#[tokio::test]
+#[ignore = "persist c99cf889 `uncited` compares the withdrawal's signer with the vouch's author, not with its signer"]
+async fn ends_rows_a_withdrawal_by_another_device_of_the_person_ends_nothing() {
+    let w = world(0xd4).await;
+    let (_d, sd, _) = second_device(&w, 0xdb).await;
+    let (p, _, c, st) = in_a_tree(&w, &sd).await;
+    let by_a = put_bytes(&w, &withdrawal(&w, &p, &w.a).await).await;
+    let listed =
+        w.p.store
+            .mls_uncited_withdrawals(
+                &w.text,
+                MlsGroupSel::Chat,
+                Some(c),
+                &[],
+                MlsTrees::Stated(&st),
+            )
+            .await
+            .unwrap();
+    let ends = draft_ends(&w, &[w.head, c, by_a], now_ms(), &[p]).await;
+    assert_eq!(
+        (listed, ends),
+        (MlsRead::Answer(vec![]), MlsRead::Answer(vec![]))
+    );
+}
+
+async fn put_bytes(w: &World, st: &[u8]) -> RowId {
+    let out = w.p.store.put(Arc::from(st), None).await.expect("put");
+    assert!(!matches!(out, PutOutcome::Refused { .. }), "{out:?}");
+    RowId(EngineRow::of_statement(st).expect("a row").0)
+}
+
+/// An ask named only by a Commit of another branch is owed on this one.
+#[tokio::test]
+#[ignore = "persist c99cf889 `uncited` drops what any held Commit names, whether it stands or not"]
+async fn ends_rows_an_ask_only_another_branch_names_is_still_listed() {
+    let w = world(0xe0).await;
+    let (p, _, c, st) = in_a_tree(&w, &w.sc).await;
+    let ask = withdraw(&w, &w.sc, &p).await;
+    let m = mls_commits(&w.chat(), 2).await;
+    let other = w
+        .commit(&w.sa, &w.chat(), &m[1], None, vec![], vec![ask])
+        .await;
+    assert_ne!(other, c);
+    let on = |row| {
+        w.p.store.mls_uncited_withdrawals(
+            &w.text,
+            MlsGroupSel::Chat,
+            Some(row),
+            &[],
+            MlsTrees::Stated(&st),
+        )
+    };
+    assert_eq!(on(other).await.unwrap(), MlsRead::Answer(vec![]));
+    let MlsRead::Answer(listed) = on(c).await.unwrap() else {
+        panic!("answered");
+    };
+    assert_eq!(listed.iter().map(|x| x.row).collect::<Vec<_>>(), vec![ask]);
 }

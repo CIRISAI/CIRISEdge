@@ -2263,9 +2263,15 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
-    /// **The withdrawals a committer has yet to name** (CC 5.1): the held
+    /// **The withdrawals a committer owes an answer** (CC 5.1): the held
     /// withdrawals of leaf vouches of the devices in the group's tree, and of
-    /// `adds`, that no held Commit of the room names. Oldest first.
+    /// `adds`, each signed by the key that signed the vouch (no other key
+    /// withdraws one, another device of the same member included). Oldest
+    /// first.
+    ///
+    /// `on` is the Commit the new one extends (its `prev`). A withdrawal is
+    /// answered where `on` stands and has it in its causal past, named by it
+    /// or not; one that only a Commit of another branch has is still owed.
     ///
     /// Waits on: persist `Engine::mls_uncited_withdrawals`. The default
     /// answers `Unavailable`.
@@ -2273,10 +2279,11 @@ pub trait StorePort: Send + Sync + 'static {
         &self,
         room: &str,
         group: mls::MlsGroupSel,
+        on: Option<RowId>,
         adds: &[String],
         trees: mls::MlsTrees<'_>,
     ) -> Result<mls::MlsRead<Vec<mls::MlsWithdrawal>>, PortError> {
-        let _ = (room, group, adds, trees);
+        let _ = (room, group, on, adds, trees);
         Err(PortError::Unavailable(
             "mls_uncited_withdrawals not provided".to_owned(),
         ))

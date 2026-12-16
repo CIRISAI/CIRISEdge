@@ -627,7 +627,8 @@ pub struct MlsEndsDraft<'a> {
     pub presented: &'a [Vec<u8>],
 }
 
-/// A held withdrawal of a leaf vouch that no held Commit of the room names.
+/// A held withdrawal of a leaf vouch that the committer's branch has not
+/// answered: the ask of the device that signed the vouch (CC 5.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MlsWithdrawal {
     /// The withdrawal.

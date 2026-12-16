@@ -56,10 +56,12 @@ enum Facts {
         iss: String,
         target: [u8; 32],
     },
-    /// A key revocation by `iss` of its own key, ending its rows `ends`. The
+    /// The end of the key `iss`, by `by` (itself, or the person whose device it
+    /// is), ending its rows `ends`. The
     /// Kernel's reading ends a vouch by it (CC M13 item 6); edge's leaf door
     /// reads withdrawals only, so in this double only the model reads it.
     Revoke {
+        by: String,
         iss: String,
         ends: Vec<[u8; 32]>,
     },
@@ -251,8 +253,8 @@ impl Store {
                         target: hex::encode(target),
                     },
                 ),
-                Facts::Revoke { iss, ends } => (
-                    iss.clone(),
+                Facts::Revoke { by, iss, ends } => (
+                    by,
                     Vec::new(),
                     Kind::Revoke {
                         key: iss,
@@ -600,12 +602,14 @@ impl StorePort for Store {
         Ok(MlsRead::Answer(out))
     }
 
-    /// As persist lists them: the withdrawals no held Commit names, of vouches
-    /// of a device in `adds` or in a tip Commit's stated tree.
+    /// The withdrawals the Commit `on` does not have in its past (CC 5.1), of
+    /// vouches of a device in `adds` or in a tip Commit's stated tree. `on` is
+    /// the committer's own line, which stands for it.
     async fn mls_uncited_withdrawals(
         &self,
         _room: &str,
         _group: MlsGroupSel,
+        on: Option<RowId>,
         adds: &[String],
         trees: MlsTrees<'_>,
     ) -> Result<MlsRead<Vec<MlsWithdrawal>>, PortError> {
@@ -629,10 +633,11 @@ impl StorePort for Store {
                 }
             }
         }
+        let past = on.map(|c| self.past_of(c.0)).unwrap_or_default();
         Ok(MlsRead::Answer(
             self.withdrawals()
                 .into_iter()
-                .filter(|w| !commits.iter().any(|(_, c)| c.spends.contains(&w.row)))
+                .filter(|w| !past.contains(&w.row.0))
                 .filter(|w| devices.contains(&w.device))
                 .collect(),
         ))
@@ -1204,12 +1209,25 @@ impl World {
         l.held.insert(
             row,
             Facts::Revoke {
+                by: iss.to_owned(),
                 iss: iss.to_owned(),
                 ends,
             },
         );
         l.order.push(row);
         RowId(row)
+    }
+
+    /// `by`, a person, ends the key `key` of one of its devices, and with it
+    /// every vouch that key signed; every node holds the row.
+    pub(crate) fn evict(&self, by: &str, key: &str) -> RowId {
+        assert_ne!(by, key);
+        let row = self.revoke(key);
+        let mut l = self.ledger.lock().unwrap();
+        if let Some(Facts::Revoke { by: b, .. }) = l.held.get_mut(&row.0) {
+            by.clone_into(b);
+        }
+        row
     }
 
     /// The last vouch row `iss` put.
@@ -3531,9 +3549,9 @@ fn rows_by(w: &World, member: &str) -> Vec<RowId> {
             Facts::Kp(k, ..) => k.member == member,
             Facts::Commit(c, _) => c.committer == member,
             Facts::Welcome(x) => x.device == member,
-            Facts::Vouch { iss, .. } | Facts::Withdraw { iss, .. } | Facts::Revoke { iss, .. } => {
-                iss == member
-            }
+            Facts::Vouch { iss, .. }
+            | Facts::Withdraw { iss, .. }
+            | Facts::Revoke { by: iss, .. } => iss == member,
         })
         .map(|r| RowId(*r))
         .collect()
