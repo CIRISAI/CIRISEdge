@@ -576,6 +576,7 @@ async fn node_with_own_route(seed_byte: u8) -> OwnRoute {
             aspects: vec!["serve".into()],
             transit_xwing_pubkey: Some(xw(7, 1)),
             onion_hop_xwing_pubkey: Some(xw(11, 3)),
+            onion_relay_opt_out: false,
         }),
         head: Some(head),
         dial_hints: vec![ciris_verify_core::edition2::fedcode::Hint::Tcp {
@@ -1203,6 +1204,7 @@ async fn real_node_on(
             aspects: vec!["serve".into()],
             transit_xwing_pubkey: Some(transit),
             onion_hop_xwing_pubkey: None,
+            onion_relay_opt_out: false,
         }),
         head: Some(EngineRow::of_statement(&record).unwrap()),
         cohort_scope: Some("federation".into()),

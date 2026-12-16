@@ -284,10 +284,15 @@ pub(crate) async fn tree_world(seed: u8, paths: &[&str]) -> TreeWorld {
     let held = all_statements(&node_a.store).await;
     hand_over(&node_b.store, &held).await;
     hand_over(&node_c.store, &held).await;
-    // A holds B's and C's key records too (a peer's key is known).
-    for other in [&node_b, &node_c] {
-        let theirs = all_statements(&other.store).await;
-        hand_over(&node_a.store, &theirs).await;
+    // Every node holds the others' key records too (a peer's key is known).
+    for (from, to) in [
+        (&node_b, &node_a),
+        (&node_c, &node_a),
+        (&node_c, &node_b),
+        (&node_b, &node_c),
+    ] {
+        let theirs = all_statements(&from.store).await;
+        hand_over(&to.store, &theirs).await;
     }
     TreeWorld {
         a: node_a,

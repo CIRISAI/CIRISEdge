@@ -1127,25 +1127,66 @@ async fn tree_row_store_witness() {
     assert_eq!(w.a.store.has_blobs(&[id]).await.unwrap(), vec![true]);
 }
 
-/// CIRISEdge#1128, the wire's half: B pulls the tree row with no holder
-/// list. C, linked first, is asked and misses; the pull parks; A links up and
-/// the bytes land in B's store; no scan ever answers
-/// `blob_no_candidate_holder`.
+/// CIRISEdge#1128, the wire's half: B pulls the tree row. The holders its
+/// store lists are the two that signed a `here` for it, A and C. C, linked
+/// first and having evicted the bytes since, is asked and misses; the pull
+/// parks; A links up and the bytes land in B's store.
 ///
-/// BLOCKED on persist 63: the Kernel's receipt gates and `custody:ack` read
-/// `file:v1` rows only. For the tree manifest's digest B's
-/// `may_receive_blob(from A)` and A's `may_offer_blob(to B)` both answer
-/// `bytes_in_row` (a manifest of at most 16 KiB; over it, `unsolicited_blob`
-/// and `no_file_row`), and A's own `here` for the tree row is refused ("the
-/// statement named is not a `file:v1` row"), so the pull ends
-/// `Refused(bytes_in_row)` before any want is sent.
+/// Persist 63.1 reads a tree row as the file row it is planned as, in both
+/// receipt gates and in `custody:ack`. Before it, B's `may_receive_blob` and
+/// A's `may_offer_blob` both answered `bytes_in_row` and the pull was refused
+/// before any want was sent. No blob moves without its sender's receipt
+/// (CC 3.1.3.3), and a receipted holder is a listed one, so the linked-peer
+/// candidate scan has nothing to add here: it is never reached.
 #[test]
-#[ignore = "CIRISEdge#1128: persist 63's blob receipt gates and custody:ack read file:v1 rows only"]
-fn a_tree_manifest_row_is_pulled_through_the_candidate_scan_on_real_adapters() {
+fn a_tree_manifest_row_is_pulled_from_its_receipted_holders_on_real_adapters() {
     in_test_anchor_child(
-        "a_tree_manifest_row_is_pulled_through_the_candidate_scan_on_real_adapters",
+        "a_tree_manifest_row_is_pulled_from_its_receipted_holders_on_real_adapters",
         tree_row_pull_witness,
     );
+}
+
+/// C once held the tree row's bytes and said so, then evicted them: B holds
+/// C's `here`, so the receipt gate lets B ask C, and C will miss. B's store
+/// then lists the two that signed a `here`, A and C.
+async fn c_receipted_then_evicted(w: &crate::store_port::persist::live_tree::TreeWorld) {
+    use crate::store_port::persist::live_tree::{evict_tree_cache, hand, tree_here};
+    let id = BlobId(w.hash);
+    let (pa, pc) = (PeerRef::new(&w.a.key), PeerRef::new(&w.c.key));
+    let got =
+        w.c.store
+            .adopt_blobs(
+                &w.row,
+                &[AdoptItem {
+                    id,
+                    bytes: Arc::from(&w.blob[..]),
+                    from: pa.clone(),
+                }],
+            )
+            .await
+            .unwrap();
+    assert_eq!(got, vec![AdoptOutcome::Admitted]);
+    let c_here = tree_here(&w.c.store, &w.row, &id)
+        .await
+        .expect("C signs its own here for the tree row's blob");
+    let handed = hand(&w.b.store, &c_here).await;
+    let link = BlobLink {
+        shaped: false,
+        whole_size: u64::try_from(w.blob.len()).unwrap(),
+    };
+    assert_eq!(
+        w.b.store.may_receive_blob(&pc, &id, &link).await.unwrap(),
+        BlobVerdict::Go,
+        "B holds C's `here` ({handed})"
+    );
+    assert_eq!(evict_tree_cache(&w.c.store, 0).await, vec![w.hash]);
+    let Ok(Holders::Peers(mut listed)) = w.b.store.holders_of(&w.row).await else {
+        panic!("B's store lists the tree row's holders");
+    };
+    listed.sort_unstable_by(|x, y| x.0.cmp(&y.0));
+    let mut signed = vec![pa, pc];
+    signed.sort_unstable_by(|x, y| x.0.cmp(&y.0));
+    assert_eq!(listed, signed, "the two that signed a `here`");
 }
 
 async fn tree_row_pull_witness() {
@@ -1163,6 +1204,7 @@ async fn tree_row_pull_witness() {
         .expect("A signs its own here for the tree row's blob");
     hand(&w.b.store, &here).await;
     hand(&w.c.store, &here).await;
+    c_receipted_then_evicted(&w).await;
 
     let a_store: Arc<dyn StorePort> = Arc::new(w.a.store);
     let b_store: Arc<dyn StorePort> = Arc::new(w.b.store);
@@ -1225,14 +1267,10 @@ async fn tree_row_pull_witness() {
     assert!(to_a.load(Ordering::Relaxed) > 0, "A was asked");
     assert_eq!(b_store.has_blobs(&[id]).await.unwrap(), vec![true]);
     assert_eq!(&*b_store.get_blob(&id).await.unwrap().unwrap(), &w.blob[..]);
-    assert!(
-        node_b.count(CANDIDATE_SCAN) >= 1,
-        "the candidate scan carried it"
-    );
     assert_eq!(
-        node_b.count(CANDIDATE_PLAN_WAIT),
+        node_b.count(CANDIDATE_SCAN),
         0,
-        "the plan answered every scan"
+        "the receipts named the holders"
     );
     assert!(!no_candidate(&log), "no scan found nobody: {log:?}");
     stop.store(true, Ordering::Relaxed);
