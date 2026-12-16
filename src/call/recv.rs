@@ -856,9 +856,18 @@ impl ReceiveStage {
     /// The stage-1 order filter: a datagram at or behind the newest is behind,
     /// its hop counter already spent; a gap before it is frames the consumer
     /// will never see.
+    ///
+    /// The first datagram this stage hears on a link need not be the link's
+    /// first: another call may have used the link before, or the datagrams
+    /// before it were lost. The link numbers its datagrams from 0 and each one
+    /// spends one hop counter, so its number is how far the counter is ahead.
+    /// Those datagrams are no loss of this call and are not counted as one.
     fn order(rx: &mut LinkRx, seq: u32) -> Option<u64> {
         let lost = match rx.highest {
-            None => 0,
+            None => {
+                rx.gap.report(u64::from(seq));
+                0
+            }
             Some(highest) => {
                 let ahead = seq.wrapping_sub(highest);
                 if ahead == 0 || ahead >= DATAGRAM_SERIAL_HALF {

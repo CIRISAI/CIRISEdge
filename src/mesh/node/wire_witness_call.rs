@@ -1838,6 +1838,74 @@ async fn node_end_call_alone_delivers_the_signed_end_to_the_other_member() {
     stop(c).await;
 }
 
+/// Would catch a member who leaves a call, joins another in the same room while
+/// its media link to the other is still held, and then hears nothing and is not
+/// heard (CIRISEdge#1148): on the running node, with the real keeper, media goes
+/// both ways again over the SAME link, and it outlives the keeper's idle bound.
+#[tokio::test(start_paused = true)]
+async fn node_a_rejoin_over_a_held_media_link_carries_media_both_ways() {
+    for (who, straight) in [(0usize, false), (1, false), (0, true), (1, true)] {
+        let c = cast(
+            &["alice", "bob"],
+            &[Some(1), None],
+            &[],
+            &[0, 1],
+            &[],
+            &[true, true],
+        )
+        .await;
+        attributed(&c, &[(0, 1)]).await;
+        for i in 0..2usize {
+            c.meshes[i]
+                .call()
+                .unwrap()
+                .join(join_spec(&c.people, i, &[0, 1]))
+                .await
+                .unwrap();
+        }
+        reaches(&c, 0, 1).await;
+        reaches(&c, 1, 0).await;
+        let stay = 1 - who;
+        let (old, kept) = (publish(&c, who).await, publish(&c, stay).await);
+        for (from, s) in [(who, old), (stay, kept)] {
+            let got = talk_until(&c, from, s, 1 - from, 20, 40, |f| f.stream == s).await;
+            assert!(got.len() >= 20, "before: {from} is heard");
+        }
+        let dials = |c: &Cast| -> u64 {
+            c.meshes
+                .iter()
+                .map(|m| count_node(m, "mesh_media_dial_started"))
+                .sum()
+        };
+        let dialled = dials(&c);
+        let wire = c.meshes[who].call().unwrap().clone();
+        wire.end_call().unwrap();
+        if !straight {
+            // Inside the keeper's idle bound (15 s): the link is still held.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        let mut spec = join_spec(&c.people, who, &[0, 1]);
+        spec.call_id = CallId([9; 32]);
+        wire.join(spec).await.unwrap();
+        reaches(&c, who, stay).await;
+        let new = publish(&c, who).await;
+        // Once at once, and once more past the idle bound.
+        for past in [0, 20] {
+            tokio::time::sleep(Duration::from_secs(past)).await;
+            for (from, s) in [(who, new), (stay, kept)] {
+                let got = talk_until(&c, from, s, 1 - from, 20, 5, |f| f.stream == s).await;
+                assert!(
+                    got.len() >= 20,
+                    "{who} rejoined (straight: {straight}): {from} is heard {} times after {past} s",
+                    got.len()
+                );
+            }
+        }
+        assert_eq!(dials(&c), dialled, "the held link is the one in use");
+        stop(c).await;
+    }
+}
+
 /// Would catch a link held before its peer was on the roster staying out of the
 /// call: A starts the call with a roster of her own, the link to B is attributed
 /// and refused for want of a seat; when the roster changes to name B, the held
