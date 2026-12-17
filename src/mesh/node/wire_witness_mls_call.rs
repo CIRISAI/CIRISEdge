@@ -17,6 +17,7 @@ use crate::call::types::{CallId, CodecClass, Layer, LayerPolicy, RoomRef, Stream
 use crate::mesh::wire::call::{
     CallWireConfig, JoinOutcome, JoinSpec, MemberVerdict, RoomMembers, WireEvent,
 };
+use crate::rooms::mls::test_support::member_of;
 use crate::store_port::PortError;
 use ciris_crypto::composite::CompositeSigningKey;
 
@@ -78,12 +79,17 @@ struct Trio {
 }
 
 async fn trio() -> Trio {
+    running(NAMES).await
+}
+
+/// [`trio`] of these devices; `alice#2` is alice's second.
+async fn running(names: [&'static str; 3]) -> Trio {
     let w = world();
-    w.seat_devices(&NAMES);
+    w.seat_devices(&names);
     // A vouch minted during the test is not from the door's future.
     w.set_now(NOW + 600_000);
     let net = MemNet::new(9);
-    let specs: Vec<_> = NAMES
+    let specs: Vec<_> = names
         .iter()
         .enumerate()
         .map(|(i, n)| spec(&net, n, 0xd1 + u8::try_from(i).unwrap()))
@@ -115,7 +121,7 @@ async fn trio() -> Trio {
                 thumbprint: s.kid,
                 key: Box::new(binding_key(s.name).public_key().clone()),
                 device: Arc::from(s.name),
-                member: Arc::from(s.name),
+                member: Arc::from(member_of(s.name)),
             })
             .collect(),
     };
@@ -172,7 +178,7 @@ async fn trio() -> Trio {
     let told = std::time::Instant::now();
     until_true("the KeyPackages reached every node", || async {
         let packages = t.w.key_package_rows();
-        packages.len() >= NAMES.len()
+        packages.len() >= t.nodes.len()
             && t.nodes
                 .iter()
                 .all(|n| packages.iter().all(|r| n.s.store.holds_row(r)))
@@ -406,5 +412,106 @@ async fn node_mls_call_an_ended_vouch_moves_the_running_call_to_an_epoch_without
         assert!(n.mesh.mls().unwrap().group(&chat).await.unwrap().is_none());
     }
     voice.abort();
+    t.done().await;
+}
+
+/// Alice is in the call on her phone and joins it on her desktop as well. Each
+/// device is its own peer and its own leaf, both hers; bob hears both. When the
+/// desktop leaves, the phone's call goes on.
+///
+/// The Welcome to the desktop is read by the store double as Kernel 0.7.4 reads it.
+/// On the real store that waits on the pin
+/// (`mls_rows_a_welcome_to_a_persons_second_device_counts`).
+///
+/// Would catch: a device looked up by its person, which finds the phone and lets
+/// nobody in; a second device taken for a second link of the first; a person's
+/// call ended, or its leg lost, because one of two devices left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_mls_call_a_persons_second_device_joins_is_heard_and_leaves_alone() {
+    let t = running(["alice", "bob", "alice#2"]).await;
+    let (phone, bob, desktop) = (0, 1, 2);
+    assert_ne!(t.nodes[phone].s.me, t.nodes[desktop].s.me);
+    t.wire(phone).join(t.spec(phone, CALL, true)).await.unwrap();
+    let s_phone = t.publish(phone).await;
+    let v_phone = t.talk(phone, s_phone);
+    let first_sound = |e: &WireEvent| matches!(e, WireEvent::FirstSound { .. }).then_some(());
+    t.wire(bob).join(t.spec(bob, CALL, false)).await.unwrap();
+    told(t.wire(bob), "bob's first sound", first_sound).await;
+    t.wire(desktop)
+        .join(t.spec(desktop, CALL, false))
+        .await
+        .unwrap();
+    told(t.wire(desktop), "the desktop's first sound", first_sound).await;
+    let s_desktop = t.publish(desktop).await;
+    let v_desktop = t.talk(desktop, s_desktop);
+
+    let mut heard = HashSet::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while heard.len() < 2 {
+            let f = t.wire(bob).next_call_frame().await.unwrap();
+            let by = if f.stream == s_desktop {
+                desktop
+            } else {
+                phone
+            };
+            assert_eq!(f.publisher, t.nodes[by].s.me, "each stream is its device's");
+            if by == desktop || f.stream == s_phone {
+                heard.insert(f.stream);
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("bob hears both devices, not only {heard:?}"));
+    let call = GroupRef::Call {
+        room: room(),
+        call: CALL,
+    };
+    let group = t.nodes[bob].mesh.mls().unwrap().group(&call).await.unwrap();
+    let mut leaves: Vec<(String, String)> = group
+        .unwrap()
+        .leaves()
+        .await
+        .into_iter()
+        .map(|l| (l.device, l.member))
+        .collect();
+    leaves.sort();
+    let leaf = |d: &str, m: &str| (d.to_owned(), m.to_owned());
+    assert_eq!(
+        leaves,
+        vec![
+            leaf("alice", "alice"),
+            leaf("alice#2", "alice"),
+            leaf("bob", "bob")
+        ]
+    );
+
+    v_desktop.abort();
+    t.wire(desktop).leave_call(false).unwrap();
+    told(t.wire(bob), "the desktop's leg down", |e| match e {
+        WireEvent::Call {
+            event: CallEvent::LegDown { peer, .. },
+            ..
+        } => {
+            assert_eq!(*peer, t.nodes[desktop].s.me, "only the desktop's");
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    let left_at = crate::call::api::Clock::now_ms(&SystemClock);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let f = t.wire(bob).next_call_frame().await.unwrap();
+            if f.stream == s_phone && f.source_ms > left_at + 1_000 {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("bob goes on hearing the phone");
+    while let Some(e) = t.wire(phone).try_call_event().await {
+        assert!(!matches!(e, WireEvent::Ended(_)), "the phone's call: {e:?}");
+    }
+    v_phone.abort();
     t.done().await;
 }

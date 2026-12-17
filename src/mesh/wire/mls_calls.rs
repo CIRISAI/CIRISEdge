@@ -142,6 +142,14 @@ impl CallRt {
         }
     }
 
+    /// The host gave the key `device`'s Welcome is sealed to.
+    pub(super) fn welcome_key_came(&mut self, device: &str, now: u64) {
+        if let Some(a) = self.adds.get_mut(device) {
+            a.waited = false;
+            self.wake = Some(now);
+        }
+    }
+
     /// The roster removed `member`. The media side hears of it at once.
     pub(super) fn note_removed(&mut self, member: &str, now: u64) {
         self.duty.removals.insert(member.to_owned());

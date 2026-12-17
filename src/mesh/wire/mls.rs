@@ -674,7 +674,8 @@ struct RoomRt {
     /// The Commits of the Welcomes this device read while asking and could not
     /// join from.
     ask_welcome_failed: BTreeSet<RowId>,
-    /// A private room's members' Welcome keys, as the host gave them.
+    /// A private room's Welcome keys, as the host gave them, by device. A
+    /// member's first device is named as the member is.
     welcome_keys: BTreeMap<String, Box<[u8; WELCOME_KEY_LEN]>>,
     /// The call groups of the room this device knows, by call id.
     calls: BTreeMap<CallId, CallRt>,
@@ -1178,6 +1179,37 @@ impl MlsWire {
                 due: now_patience.saturating_add(coalesce),
                 deferred: false,
             });
+        }
+        Ok(())
+    }
+
+    /// A private room: the X-Wing key of `device`'s room key record, which a
+    /// Welcome to that device is sealed to. For a member's further devices; the
+    /// first one's may come with the roster note as well. What waited for it goes
+    /// on.
+    ///
+    /// # Errors
+    /// No seat.
+    pub async fn note_welcome_key(
+        &self,
+        room: &str,
+        device: &str,
+        key: Box<[u8; WELCOME_KEY_LEN]>,
+        now_patience: u64,
+    ) -> Result<(), MlsWireError> {
+        let mut rt = self.rt.lock().await;
+        let r = rt.rooms.get_mut(room).ok_or(MlsWireError::NoSeat)?;
+        r.undrive();
+        let at = ends::room_key(room, device);
+        if self.kv.put(NS_WELCOME_KEY, &at, &key[..]).await.is_err() {
+            self.bump(MLS_WIRE_STORE_UNAVAILABLE);
+        }
+        r.welcome_keys.insert(device.to_owned(), key);
+        if let Some(p) = r.readds.get_mut(device) {
+            p.waited = false;
+        }
+        for c in r.calls.values_mut() {
+            c.welcome_key_came(device, now_patience);
         }
         Ok(())
     }
@@ -1752,6 +1784,13 @@ impl MlsWire {
             suite: g.group_ref().suite(),
             classical_stop_ms: crate::rooms::mls::leaf::CLASSICAL_STOP_MS,
         };
+        // A private room's package states no key: each device has its own, and one
+        // device's Welcome is never sealed to another's.
+        let given = rt
+            .rooms
+            .get(&room)
+            .map(|r| r.welcome_keys.clone())
+            .unwrap_or_default();
         for (n, (is_resort, (k, parsed))) in ordinary
             .into_iter()
             .map(|x| (false, x))
@@ -1765,10 +1804,11 @@ impl MlsWire {
                 self.bump(MLS_KEY_PACKAGE_NEXT_TRIED);
             }
             passed_over = false;
-            match self
-                .at_use(&door, member, welcome_key, private, &k, parsed)
-                .await
-            {
+            let key = given
+                .get(&k.device)
+                .map(|b| &**b)
+                .or(welcome_key.filter(|_| k.device == member));
+            match self.at_use(&door, member, key, private, &k, parsed).await {
                 AtUse::Pass(pass) => {
                     let (kp, key) = *pass;
                     if is_resort {

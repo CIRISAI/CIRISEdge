@@ -700,3 +700,73 @@ async fn call_a_device_that_left_no_key_package_is_told_apart() {
         Some(true)
     );
 }
+
+/// A private room, bob with two devices: each Welcome is sealed to the key of the
+/// device it is for. The second device is let in once the host gave its key, and a
+/// removal of bob takes both leaves.
+///
+/// Would catch: a second device's Welcome sealed to the first one's key, which
+/// nobody can open; a package charged for a key that had not come; one of two
+/// leaves left behind by the removal.
+#[tokio::test]
+async fn call_a_private_rooms_second_device_is_welcomed_under_its_own_key() {
+    let w = world();
+    let voice = MlsVoice::Private(RowId([0x77; 32]));
+    w.seat_devices(&["alice", "bob", "bob#2"]);
+    let mut nodes = Vec::new();
+    for name in ["alice", "bob", "bob#2"] {
+        let n = w.node(name, voice).await;
+        n.wire
+            .note_roster(&room(), roster("alice", &[], &[]), 0)
+            .await
+            .unwrap();
+        n.tick(0).await;
+        nodes.push(n);
+    }
+    let key = |n: &Node| {
+        Box::new(<[u8; WELCOME_KEY_LEN]>::try_from(&n.secret.public_key().as_bytes()[..]).unwrap())
+    };
+    let [a, b, b2] = &nodes[..] else {
+        panic!("three nodes")
+    };
+    let va = a.wire.start_call_group(&room(), CALL, NOW).await.unwrap();
+    let vb = b.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+    let vb2 = b2.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+    a.wire
+        .note_welcome_key(&room(), "bob", key(b), 0)
+        .await
+        .unwrap();
+    for device in ["bob", "bob#2"] {
+        a.wire
+            .call_add(&room(), &CALL, "bob", device, 0)
+            .await
+            .unwrap();
+    }
+    a.tick(0).await;
+    b.tick(0).await;
+    b2.tick(0).await;
+    assert_eq!(members_of(&va), vec!["alice", "bob"]);
+    assert_eq!(vb.borrow().state, CallGroupState::In);
+    assert_eq!(vb2.borrow().state, CallGroupState::Waiting);
+    assert_eq!(a.wire.counted(MLS_KEY_PACKAGE_FAILED_AT_USE), 0);
+    a.wire
+        .note_welcome_key(&room(), "bob#2", key(b2), 10_000)
+        .await
+        .unwrap();
+    a.wire.on_timer(10_000, NOW).await;
+    b.tick(10_000).await;
+    b2.tick(10_000).await;
+    assert_eq!(vb2.borrow().state, CallGroupState::In);
+    for v in [&va, &vb, &vb2] {
+        assert_eq!(members_of(v), vec!["alice", "bob", "bob"]);
+    }
+    let seed = seed_of(&va).expect("the epoch stands");
+    assert_eq!((seed_of(&vb), seed_of(&vb2)), (Some(seed), Some(seed)));
+    w.seat_devices(&["alice"]);
+    a.wire
+        .note_roster(&room(), roster("alice", &[], &["bob"]), 20_000)
+        .await
+        .unwrap();
+    a.tick(20_000).await;
+    assert_eq!(members_of(&va), vec!["alice"]);
+}

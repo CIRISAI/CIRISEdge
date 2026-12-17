@@ -1657,13 +1657,13 @@ async fn mls_rows_an_agent_key_names_no_voice_and_speaks_for_itself() {
 }
 
 /// One Commit by `a` that adds `joiner`'s leaf, the tree it leaves, and the
-/// Welcome to that device: whether the Commit stands and the Welcome counts,
-/// read through the Kernel.
+/// Welcome to that device: whether the Commit stands, the Welcome counts, and it
+/// gives that device a start, read through the Kernel.
 async fn add_and_welcome(
     w: &World,
     signer: &LocalMlsSigner,
     device: &str,
-) -> (MlsRead<bool>, MlsRead<bool>) {
+) -> (MlsRead<bool>, MlsRead<bool>, MlsRead<bool>) {
     let member = signer.pen().iss;
     let t = now_ms();
     let (_, v) = vouch(w, signer, [0x75; 32], t - 1_000, t + DAY).await;
@@ -1710,7 +1710,19 @@ async fn add_and_welcome(
             .mls_welcome_counts(&welcome, trees)
             .await
             .expect("counts");
-    (stands, counts)
+    let mut reader = state(&[(c, vec![w.a.key.clone(), device.to_owned()])], &vouches);
+    reader.me = Some(device.to_owned());
+    let starts =
+        w.p.store
+            .mls_welcome_starts(
+                &w.text,
+                crate::store_port::mls::MlsGroupSel::Chat,
+                &welcome,
+                MlsTrees::Stated(&reader),
+            )
+            .await
+            .expect("starts");
+    (stands, counts, starts)
 }
 
 /// W2: a tree states devices: the Kernel reads a Commit whose tree holds a
@@ -1720,12 +1732,13 @@ async fn add_and_welcome(
 async fn mls_rows_a_commit_stands_over_a_tree_with_a_persons_second_device() {
     let w = world(0x70).await;
     // The control: c's one key is its person's first, the joining device.
-    let (stands, counts) = add_and_welcome(&w, &w.sc, &w.c.key).await;
+    let (stands, counts, starts) = add_and_welcome(&w, &w.sc, &w.c.key).await;
+    assert_eq!(starts, MlsRead::Answer(true));
     assert_eq!(stands, MlsRead::Answer(true));
     assert_eq!(counts, MlsRead::Answer(true));
     let w = world(0x74).await;
     let (d, sd, _) = second_device(&w, 0x7e).await;
-    let (stands, _) = add_and_welcome(&w, &sd, &d.key).await;
+    let (stands, _, _) = add_and_welcome(&w, &sd, &d.key).await;
     assert_eq!(stands, MlsRead::Answer(true), "its leaf is its person's");
 }
 
@@ -1733,12 +1746,14 @@ async fn mls_rows_a_commit_stands_over_a_tree_with_a_persons_second_device() {
 /// seated at the roster head", "that Commit names the joiner's KeyPackage").
 ///
 /// Waits on the Kernel: `mls::welcome_counts` (0.7.2) compares `sub`, the
-/// member, with the key that signed the spent KeyPackage, which is a device.
+/// member, with the key that signed the spent KeyPackage, which is a device, and
+/// `mls::welcome_starts` compares it with the reader's device keys.
 #[tokio::test]
-#[ignore = "waits on Kernel 0.7.4 mls::welcome_counts"]
+#[ignore = "waits on Kernel 0.7.4 mls::welcome_counts and mls::welcome_starts"]
 async fn mls_rows_a_welcome_to_a_persons_second_device_counts() {
     let w = world(0x78).await;
     let (d, sd, _) = second_device(&w, 0x7f).await;
-    let (_, counts) = add_and_welcome(&w, &sd, &d.key).await;
+    let (_, counts, starts) = add_and_welcome(&w, &sd, &d.key).await;
     assert_eq!(counts, MlsRead::Answer(true));
+    assert_eq!(starts, MlsRead::Answer(true));
 }
