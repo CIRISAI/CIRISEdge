@@ -1028,6 +1028,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `rooms_admission_grants` | `src/mesh/wire/rooms.rs` |
 | `rooms_archive_full` | `src/mesh/wire/rooms.rs` |
 | `rooms_keys_expired` | `src/mesh/wire/rooms.rs` |
+| `rooms_keys_unread` | `src/mesh/wire/rooms.rs` |
 | `rooms_mint_due` | `src/mesh/wire/rooms.rs` |
 | `rooms_minted` | `src/mesh/wire/rooms.rs` |
 | `rooms_pending_full` | `src/mesh/wire/rooms.rs` |
@@ -1077,4 +1078,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1068 tokens.
+1069 tokens.

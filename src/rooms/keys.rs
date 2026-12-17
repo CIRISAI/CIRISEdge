@@ -47,8 +47,19 @@
 //! State at rest is PLAINTEXT through [`RoomStateStore`] (the engine seals it
 //! under its one key root); one blob per room under namespace `rooms/keys`.
 //! Local state in a compact binary form; no JSON.
+//!
+//! # A record that does not read
+//! It costs its own room only, and it is never deleted or written over: it may
+//! hold the only key to old messages, and a later build may read it. The room
+//! begins again in the next PLACE (namespace `rooms/keys/1`, then `/2`), and
+//! [`Rooms::unread_rooms`] names it to the host. The grants this device was
+//! given are rows it still holds, so installing them again brings back every
+//! key but the ones it minted itself. A key installed so may be older than a
+//! removal this device has forgotten: it opens and does not seal until the
+//! device has minted there again. A build that reads the old record takes its
+//! keys in, for opening only.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ciris_crypto::hpke::{self, HpkeSealed};
@@ -74,6 +85,16 @@ pub const PROTECTED_OWN_MINTS: usize = 8;
 pub const MAX_LOADED_ROOMS: usize = 4096;
 
 const NS: &str = "rooms/keys";
+
+/// The namespace of a room's record in `place`: 0, or the next after each record
+/// that does not read.
+fn place_ns(place: usize) -> String {
+    if place == 0 {
+        NS.to_owned()
+    } else {
+        format!("{NS}/{place}")
+    }
+}
 const MAGIC: &[u8; 4] = b"RKY3";
 const CHAT_KEY_LABEL: &str = "CEG-chat-key/1";
 const STREAM_DEK_LABEL: &str = "CEG-stream-dek/1";
@@ -375,6 +396,76 @@ struct Entry {
 struct RoomKeys {
     entries: Vec<Entry>,
     next_order: u64,
+    /// Where the record is written ([`place_ns`]).
+    place: usize,
+    /// An earlier record of the room is kept and does not read.
+    unread: bool,
+}
+
+impl RoomKeys {
+    /// Take in an earlier record's keys, for opening only: what it says of
+    /// sealing is from before this record began.
+    fn take_in(&mut self, earlier: RoomKeys) {
+        for e in &mut self.entries {
+            e.order = e.order.saturating_add(earlier.next_order);
+        }
+        self.next_order = self.next_order.saturating_add(earlier.next_order);
+        for mut e in earlier.entries {
+            let held = self
+                .entries
+                .iter()
+                .any(|h| h.minter == e.minter && h.epoch == e.epoch && ct_eq(&h.key, &e.key));
+            if !held {
+                e.closed = true;
+                self.entries.push(e);
+            }
+        }
+    }
+}
+
+/// A room's record as the store keeps it, over all its places.
+async fn read_room(state: &dyn RoomStateStore, room: &str) -> Result<RoomKeys, RoomsError> {
+    let mut read: Vec<(usize, RoomKeys)> = Vec::new();
+    let mut places = 0;
+    loop {
+        match state.get(&place_ns(places), room.as_bytes()).await {
+            Ok(None) => break,
+            Ok(Some(b)) => {
+                let b = Zeroizing::new(b);
+                if let Ok(r) = decode(&b) {
+                    read.push((places, r));
+                }
+            }
+            Err(e) if e.is_unreadable() => {}
+            Err(e) => return Err(e.into()),
+        }
+        places += 1;
+    }
+    let unread = read.len() < places;
+    let earliest = read.first().map_or(places, |(p, _)| *p);
+    let several = read.len() > 1;
+    // The places at the end that are taken in below, last first.
+    let spare: Vec<usize> = read
+        .iter()
+        .rev()
+        .enumerate()
+        .take_while(|(n, (p, _))| *p > earliest && p + n + 1 == places)
+        .map(|(_, (p, _))| *p)
+        .collect();
+    let mut keys = read.pop().map(|(_, r)| r).unwrap_or_default();
+    while let Some((_, earlier)) = read.pop() {
+        keys.take_in(earlier);
+    }
+    keys.place = earliest;
+    keys.unread = unread;
+    if several {
+        let b = Zeroizing::new(encode(&keys));
+        state.put(&place_ns(earliest), room.as_bytes(), &b).await?;
+        for p in spare {
+            state.delete(&place_ns(p), room.as_bytes()).await?;
+        }
+    }
+    Ok(keys)
 }
 
 /// The room key store.
@@ -384,6 +475,8 @@ pub struct Rooms {
     rooms: Mutex<HashMap<String, RoomKeys>>,
     gate: tokio::sync::Mutex<()>,
     unloaded: usize,
+    /// The rooms with a kept record that does not read.
+    unread: Mutex<BTreeSet<String>>,
     excluded: std::sync::atomic::AtomicU64,
 }
 
@@ -473,8 +566,12 @@ impl Rooms {
     /// [`Rooms::open_loaded`]). The sync `open`, `grant_to_*`, `seal` and
     /// `stream_dek` see only loaded rooms.
     ///
+    /// A record that does not read costs its own room ([`Rooms::unread_rooms`]).
+    /// Where its seal fails, the store lists none of them, and every room is
+    /// loaded on demand.
+    ///
     /// # Errors
-    /// A store fault or corrupt stored state.
+    /// A store fault.
     pub async fn open_store(state: Arc<dyn RoomStateStore>) -> Result<Rooms, RoomsError> {
         Self::open_store_bounded(state, MAX_LOADED_ROOMS).await
     }
@@ -487,23 +584,62 @@ impl Rooms {
         state: Arc<dyn RoomStateStore>,
         max_rooms: usize,
     ) -> Result<Rooms, RoomsError> {
-        let mut rooms = HashMap::new();
-        let mut unloaded = 0usize;
-        for (k, v) in state.list(NS, b"").await? {
-            if rooms.len() >= max_rooms {
-                unloaded += 1;
-                continue;
+        let listed = match state.list(NS, b"").await {
+            Err(e) if e.is_unreadable() => {
+                tracing::warn!(
+                    "a kept room key record does not open, so none are listed: each room is \
+                     loaded when it is used"
+                );
+                Vec::new()
             }
-            let room = String::from_utf8(k).map_err(|_| RoomsError::StateCorrupt)?;
-            rooms.insert(room, decode(&v)?);
-        }
-        Ok(Rooms {
+            listed => listed?,
+        };
+        // The rooms that began again. Usually none, and then no room is read twice.
+        let again: Option<HashSet<Vec<u8>>> = match state.list(&place_ns(1), b"").await {
+            Ok(l) => Some(l.into_iter().map(|(k, _)| k).collect()),
+            Err(e) if e.is_unreadable() => None,
+            Err(e) => return Err(e.into()),
+        };
+        let out = Rooms {
             state,
-            rooms: Mutex::new(rooms),
+            rooms: Mutex::new(HashMap::new()),
             gate: tokio::sync::Mutex::new(()),
-            unloaded,
+            unloaded: listed.len().saturating_sub(max_rooms),
+            unread: Mutex::new(BTreeSet::new()),
             excluded: std::sync::atomic::AtomicU64::new(0),
-        })
+        };
+        for (k, v) in listed.into_iter().take(max_rooms) {
+            let v = Zeroizing::new(v);
+            let Ok(room) = String::from_utf8(k) else {
+                tracing::warn!("a kept room key record names no room; it is left as it is");
+                continue;
+            };
+            let began_again = again.as_ref().is_none_or(|a| a.contains(room.as_bytes()));
+            match decode(&v) {
+                Ok(r) if !began_again => {
+                    out.lock().insert(room, r);
+                }
+                _ => out.load(&RoomId(room)).await?,
+            }
+        }
+        Ok(out)
+    }
+
+    /// The rooms with a kept key record this build cannot read, sorted: told once
+    /// in the log, named here. Each began again without its earlier keys. The
+    /// host installs the grants it holds for this device there, as on any
+    /// opening of the room, and tells the person that messages under keys this
+    /// device minted before may stay closed. A room loaded on demand is listed
+    /// from then on.
+    #[must_use]
+    pub fn unread_rooms(&self) -> Vec<RoomId> {
+        self.unread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .map(RoomId)
+            .collect()
     }
 
     /// How many stored rooms were left unloaded at open (they load on demand).
@@ -515,7 +651,7 @@ impl Rooms {
     /// Load a room's keys from the store if they are not loaded yet.
     ///
     /// # Errors
-    /// A store fault or corrupt stored state.
+    /// A store fault.
     pub async fn ensure_loaded(&self, room: &RoomId) -> Result<(), RoomsError> {
         self.load(room).await
     }
@@ -544,21 +680,35 @@ impl Rooms {
         if self.lock().contains_key(&room.0) {
             return Ok(());
         }
-        let loaded = match self.state.get(NS, room.0.as_bytes()).await? {
-            Some(b) => decode(&b)?,
-            None => RoomKeys::default(),
-        };
-        self.lock().entry(room.0.clone()).or_insert(loaded);
+        // Held over the read: it may write the room's record.
+        let _g = self.gate.lock().await;
+        if self.lock().contains_key(&room.0) {
+            return Ok(());
+        }
+        let loaded = read_room(self.state.as_ref(), &room.0).await?;
+        if loaded.unread {
+            let mut unread = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
+            if unread.insert(room.0.clone()) {
+                tracing::warn!(
+                    rooms = unread.len(),
+                    "a room's kept keys do not read: they are left as they are and the room \
+                     begins again without them"
+                );
+            }
+        }
+        self.lock().insert(room.0.clone(), loaded);
         Ok(())
     }
 
     async fn persist(&self, room: &RoomId) -> Result<(), RoomsError> {
         let _g = self.gate.lock().await;
-        let mut blob = Zeroizing::new(match self.lock().get(&room.0) {
-            Some(r) => encode(r),
+        let (place, mut blob) = match self.lock().get(&room.0) {
+            Some(r) => (r.place, Zeroizing::new(encode(r))),
             None => return Ok(()),
-        });
-        self.state.put(NS, room.0.as_bytes(), &blob).await?;
+        };
+        self.state
+            .put(&place_ns(place), room.0.as_bytes(), &blob)
+            .await?;
         blob.zeroize();
         Ok(())
     }
@@ -630,6 +780,9 @@ impl Rooms {
             }
         }
         let handle = rng::<16>()?;
+        // Which removals came after this key is forgotten with the record that
+        // does not read.
+        let closed = r.unread && !minted && !r.entries.iter().any(|e| e.minted);
         let order = r.next_order;
         r.next_order += 1;
         r.entries.push(Entry {
@@ -637,7 +790,7 @@ impl Rooms {
             epoch,
             handle,
             key: Zeroizing::new(key),
-            closed: false,
+            closed,
             minted,
             order,
             installed_at_ms: now_ms,
@@ -1387,6 +1540,7 @@ fn decode(mut b: &[u8]) -> Result<RoomKeys, RoomsError> {
     Ok(RoomKeys {
         entries,
         next_order,
+        ..RoomKeys::default()
     })
 }
 
@@ -1633,6 +1787,145 @@ mod tests {
             opened.extend(open_chunk(&stream, &key, i as u64, slot, stored).unwrap());
         }
         assert!(opened == file, "the file as it was written");
+    }
+
+    /// Bob's kept record of room-1 (alice's key and his own) made unreadable by
+    /// `harm`, beside a sound one of room-2. Returns what is needed to look at
+    /// him after the restart.
+    async fn one_room_harmed(
+        harm: impl Fn(&MemoryRoomStateStore),
+    ) -> (Rooms, Arc<MemoryRoomStateStore>, Grant, XWingSecretKey) {
+        let (a, _) = fresh().await;
+        let (b, kept) = fresh().await;
+        let (sk, pk) = keypair();
+        let (name, h) = a.mint(&room(), "alice", 1, 0).await.unwrap();
+        let g = a.grant_to_room_key(&h, &pk.0).await.unwrap();
+        install(&b, &name, &g.wrapped_dek, &sk).await;
+        b.mint_granted(&room(), "bob", 1, 0).await.unwrap();
+        b.mint_granted(&RoomId("room-2".into()), "bob", 1, 0)
+            .await
+            .unwrap();
+        drop(b);
+        harm(&kept);
+        (rooms_over(&kept).await, kept, g, sk)
+    }
+
+    fn garble(kept: &MemoryRoomStateStore) -> Vec<u8> {
+        let mut b = kept.raw(NS, b"room-1").unwrap();
+        b[3] = b'9';
+        b
+    }
+
+    /// Would catch: a node that does not start over one room's record; the
+    /// record written over or deleted by the room that begins again; a room that
+    /// cannot take its held grants a second time, or loses them at the next
+    /// restart; a key that may be older than a forgotten removal used to seal.
+    #[tokio::test]
+    async fn a_record_that_does_not_read_costs_its_room_only_and_is_kept() {
+        let alice = KeyName {
+            room: room(),
+            minter: "alice".into(),
+            epoch: 1,
+        };
+        for seal in [false, true] {
+            let (b, kept, g, sk) = one_room_harmed(|k| {
+                if seal {
+                    k.break_seal(NS, b"room-1");
+                } else {
+                    let bytes = garble(k);
+                    k.set_raw(NS, b"room-1", &bytes);
+                }
+            })
+            .await;
+            let old = kept.raw(NS, b"room-1").unwrap();
+            let two = RoomId("room-2".into());
+            b.ensure_loaded(&two).await.unwrap();
+            assert_eq!(b.keys_of(&two).len(), 1, "the other room");
+            b.ensure_loaded(&room()).await.unwrap();
+            assert_eq!(b.unread_rooms(), vec![room()]);
+            assert!(b.keys_of(&room()).is_empty());
+
+            // The grant is a row he still holds.
+            install(&b, &alice, &g.wrapped_dek, &sk).await;
+            assert!(b.holds(&alice));
+            assert!(
+                b.current_key(&room(), "alice").is_none(),
+                "it opens; it does not seal"
+            );
+            b.mint_granted(&room(), "bob", 2, 0).await.unwrap();
+            assert!(b.current_key(&room(), "bob").is_some());
+            drop(b);
+
+            let b = rooms_over(&kept).await;
+            b.ensure_loaded(&room()).await.unwrap();
+            assert!(b.holds(&alice));
+            assert_eq!(b.keys_of(&room()).len(), 2);
+            assert_eq!(b.unread_rooms(), vec![room()], "named at each start");
+            assert_eq!(kept.raw(NS, b"room-1").unwrap(), old, "never touched");
+        }
+    }
+
+    /// Would catch: a store that does not answer taken for a record that does not
+    /// read, so that the room begins again beside keys it still has.
+    #[tokio::test]
+    async fn a_store_that_does_not_answer_starts_no_room_again() {
+        struct Silent;
+        #[async_trait::async_trait]
+        impl RoomStateStore for Silent {
+            async fn get(&self, _: &str, _: &[u8]) -> Result<Option<Vec<u8>>, StoreFault> {
+                Err(StoreFault("busy".into()))
+            }
+            async fn put(&self, _: &str, _: &[u8], _: &[u8]) -> Result<(), StoreFault> {
+                panic!("nothing is written")
+            }
+            async fn delete(&self, _: &str, _: &[u8]) -> Result<(), StoreFault> {
+                panic!("nothing is deleted")
+            }
+            async fn list(&self, _: &str, _: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreFault> {
+                Ok(Vec::new())
+            }
+        }
+        let r = Rooms::open_store(Arc::new(Silent)).await.unwrap();
+        assert!(matches!(
+            r.ensure_loaded(&room()).await,
+            Err(RoomsError::Store(_))
+        ));
+        assert!(r.unread_rooms().is_empty());
+    }
+
+    /// The old record reads again (a later build). Would catch: its keys not
+    /// taken in; one of them used to seal, over the key minted since; the room
+    /// still named as unread; a key lost with the place that is given up.
+    #[tokio::test]
+    async fn an_old_record_that_reads_again_gives_its_keys_back_for_opening() {
+        let good = Arc::new(Mutex::new(Vec::new()));
+        let (b, kept, _, _) = one_room_harmed(|k| {
+            *good.lock().unwrap() = k.raw(NS, b"room-1").unwrap();
+            let bytes = garble(k);
+            k.set_raw(NS, b"room-1", &bytes);
+        })
+        .await;
+        let (new, _) = b.mint_granted(&room(), "bob", 1, 0).await.unwrap();
+        let body = b
+            .seal_current(&room(), "bob", "bob", &KID, b"since", &aad())
+            .unwrap();
+        drop(b);
+        let good = good.lock().unwrap().clone();
+        kept.set_raw(NS, b"room-1", &good);
+        for _ in 0..2 {
+            let b = rooms_over(&kept).await;
+            assert!(b.unread_rooms().is_empty());
+            assert_eq!(b.keys_of(&room()).len(), 3, "alice's, bob's two");
+            let again = b
+                .seal_current(&room(), "bob", "bob", &KID, b"again", &aad())
+                .unwrap();
+            assert_eq!(again.epoch, new.epoch);
+            assert!(matches!(
+                b.open(&new, "bob", &KID, &body.sealed, &aad()).unwrap(),
+                OpenOutcome::Plain { .. }
+            ));
+        }
+        assert!(kept.raw(&place_ns(1), b"room-1").is_none());
     }
 
     #[tokio::test]

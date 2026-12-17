@@ -430,7 +430,7 @@ pub struct SealedKv {
 fn kv_token(e: &KVError) -> &'static str {
     match e {
         KVError::WrongPassphrase => "sealed_kv_wrong_passphrase",
-        KVError::AuthFailure(_) => "sealed_kv_auth_failure",
+        KVError::AuthFailure(_) => StoreFault::UNREADABLE,
         KVError::Crypto(_) => "sealed_kv_crypto",
         KVError::Backend(_) => "sealed_kv_backend",
         KVError::InvalidArgument(_) => "sealed_kv_invalid_namespace",

@@ -14,6 +14,20 @@ use async_trait::async_trait;
 #[error("room state store: {0}")]
 pub struct StoreFault(pub String);
 
+impl StoreFault {
+    /// The text of a fault that says the value itself does not open: it is
+    /// there, and its seal does not verify. Every other text says the store did
+    /// not answer.
+    pub const UNREADABLE: &'static str = "sealed_kv_auth_failure";
+
+    /// Whether the value is held and does not open. Asking again does not help,
+    /// and the value must not be written over.
+    #[must_use]
+    pub fn is_unreadable(&self) -> bool {
+        self.0 == Self::UNREADABLE
+    }
+}
+
 /// The storage port for room MLS state: namespaced keys to opaque PLAINTEXT
 /// values. The engine-backed implementation seals them under the engine's one
 /// key root; nothing in this crate encrypts state at rest.
@@ -48,6 +62,8 @@ pub struct MemoryRoomStateStore {
     /// Tests: puts to a key that fail once, after so many more succeed (a
     /// write lost to a crash or a store fault at exactly that step).
     fail_after: Mutex<Vec<(Vec<u8>, usize)>>,
+    /// Tests: values whose seal does not verify.
+    unsealed: Mutex<std::collections::BTreeSet<RowKey>>,
 }
 
 #[cfg(any(test, feature = "mesh-harness"))]
@@ -67,6 +83,41 @@ impl MemoryRoomStateStore {
             .push((key.to_vec(), skip));
     }
 
+    /// The value at `(namespace, key)` does not open any more: a read of it, and
+    /// a list that meets it, fail with [`StoreFault::UNREADABLE`].
+    pub fn break_seal(&self, namespace: &str, key: &[u8]) {
+        self.unsealed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((namespace.to_owned(), key.to_vec()));
+    }
+
+    /// The bytes kept at `(namespace, key)`, whether or not they open.
+    #[must_use]
+    pub fn raw(&self, namespace: &str, key: &[u8]) -> Option<Vec<u8>> {
+        self.rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(namespace.to_owned(), key.to_vec()))
+            .cloned()
+    }
+
+    /// Replace the bytes at `(namespace, key)`.
+    pub fn set_raw(&self, namespace: &str, key: &[u8], value: &[u8]) {
+        self.rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((namespace.to_owned(), key.to_vec()), value.to_vec());
+    }
+
+    fn opens(&self, hit: impl Fn(&RowKey) -> bool) -> Result<(), StoreFault> {
+        let broken = self.unsealed.lock().unwrap_or_else(PoisonError::into_inner);
+        if broken.iter().any(hit) {
+            return Err(StoreFault(StoreFault::UNREADABLE.into()));
+        }
+        Ok(())
+    }
+
     /// Clear every armed failure.
     pub fn disarm_puts(&self) {
         self.fail_after
@@ -80,6 +131,7 @@ impl MemoryRoomStateStore {
 #[async_trait]
 impl RoomStateStore for MemoryRoomStateStore {
     async fn get(&self, namespace: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreFault> {
+        self.opens(|(ns, k)| ns == namespace && k == key)?;
         Ok(self
             .rows
             .lock()
@@ -122,6 +174,7 @@ impl RoomStateStore for MemoryRoomStateStore {
         namespace: &str,
         prefix: &[u8],
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreFault> {
+        self.opens(|(ns, k)| ns == namespace && k.starts_with(prefix))?;
         Ok(self
             .rows
             .lock()

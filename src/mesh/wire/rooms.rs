@@ -381,7 +381,8 @@ impl RoomsWire {
     /// reference: the minter of its keys.
     ///
     /// # Errors
-    /// A store fault or corrupt stored state.
+    /// A store fault. A room whose record does not read is named by
+    /// [`Rooms::unread_rooms`] and stops nothing.
     pub async fn open(
         state: Arc<dyn RoomStateStore>,
         me: impl Into<String>,
@@ -410,7 +411,12 @@ impl RoomsWire {
     /// The counters, for telemetry (names only, no identities).
     #[must_use]
     pub fn counts(&self) -> BTreeMap<&'static str, u64> {
-        self.w().counts.clone()
+        let mut counts = self.w().counts.clone();
+        let unread = self.rooms.unread_rooms().len();
+        if unread > 0 {
+            counts.insert("rooms_keys_unread", unread as u64);
+        }
+        counts
     }
 
     async fn round(
