@@ -411,8 +411,8 @@ impl PersistStore {
 //
 // Persist 62.1 brings `mls_unspent_key_packages`, `mls_welcomes_for` and
 // `mls_commits_after` as indexed reads. Until then these read the held rows of
-// the family (`edition2_statements_about` by `sub`, or a scan for a room's
-// Commits, as persist's own `ask::mls` gathers them) and ask
+// the family (`edition2_statements_about` by `sub`; for a room's Commits every
+// Commit row held, as persist has no read of them by room or group) and ask
 // `mls_key_package_spent` per package. A cursor is not kept: every page is the
 // whole held set with `next: None`, and the runtime is idempotent over a row it
 // has seen (an applied Commit is `AlreadyApplied`, a sibling recorded once).
@@ -586,13 +586,12 @@ impl PersistStore {
             MlsGroupSel::Of(g) => g,
         };
         let dir = self.dir();
-        let scan = prow::Scan::of(&*dir).await.map_err(unavailable)?;
-        let fc = family_id(P_COMMIT);
+        let mut held = prow::rows_by_family(&*dir, &family_id(P_COMMIT))
+            .await
+            .map_err(unavailable)?;
+        held.sort_unstable();
         let mut items = Vec::new();
-        for (id, r) in &scan.rows {
-            if r.family != fc {
-                continue;
-            }
+        for id in &held {
             let Some(mut p) = self.load_prow(id).await? else {
                 continue;
             };
