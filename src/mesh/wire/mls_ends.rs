@@ -767,19 +767,24 @@ impl MlsWire {
             .await
             .map_err(state)?;
         let lost = self.kv.get(NS_LOST, room.as_bytes()).await.map_err(state)?;
+        let own = match own {
+            Some(v) => match serde_json::from_slice::<AskRec>(&v) {
+                Ok(rec) => Some(rec),
+                Err(_) => {
+                    self.bump(MLS_LEAF_STATE_UNREADABLE);
+                    self.keep_unread(NS_ASK, room.as_bytes(), &v).await?;
+                    None
+                }
+            },
+            None => None,
+        };
         let Some(r) = rt.rooms.get_mut(room) else {
             return Ok(());
         };
         r.lost = lost.is_some();
         if r.ask.is_none() {
             let me = r.seat.as_ref().map(|s| s.signer.pen().device);
-            r.ask = own
-                .and_then(|v| {
-                    serde_json::from_slice::<AskRec>(&v)
-                        .inspect_err(|_| self.bump(MLS_LEAF_STATE_UNREADABLE))
-                        .ok()
-                })
-                .filter(|a| me.as_ref() == Some(&a.device));
+            r.ask = own.filter(|a| me.as_ref() == Some(&a.device));
         }
         for (k, v) in asked {
             let device = String::from_utf8_lossy(&k[room.len() + 1..]).into_owned();
@@ -1053,8 +1058,8 @@ impl MlsWire {
         }
     }
 
-    /// Drop the room's kept group. The mark is written first: a stop in between
-    /// finds the state unreadable again.
+    /// Hold the room's kept group no longer; its state stays at rest as it is. The
+    /// mark is written first: a stop in between finds the state unreadable again.
     pub(super) async fn lose_group(
         &self,
         rt: &mut Rt,

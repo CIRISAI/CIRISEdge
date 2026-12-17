@@ -29,6 +29,10 @@
 //!   its Welcome is in flight;
 //! - [`KIND_MEMBER_JOINS`] -- per-member add instants.
 //!
+//! A room whose kept state does not read begins again in the next PLACE
+//! ([`RoomState::set_aside`]): `mls/{room_id}/{kind}/{place}`. What was kept
+//! before stays where it is, untouched, for a later build to read.
+//!
 //! The store has no cross-namespace listing, so the rooms this node holds are
 //! indexed under [`ROOMS_INDEX_NAMESPACE`] by [`RoomState::group_state_put`] and
 //! enumerated by [`RoomState::persisted_room_ids`].
@@ -47,7 +51,7 @@
 //!   now (they never leave the node).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(any(test, feature = "mesh-harness"))]
 use super::super::store::MemoryRoomStateStore;
@@ -77,6 +81,10 @@ pub const KIND_MEMBER_JOINS: &str = "member_joins";
 /// nor enumerate another.
 pub const ROOMS_INDEX_NAMESPACE: &str = "mls/__rooms__/index";
 
+/// The place a room's state is kept in, where it is not the first: one key per
+/// room id, valued with the number.
+const ROOMS_PLACE_NAMESPACE: &str = "mls/__rooms__/place";
+
 /// The single-slot key used by the per-room kinds that hold one value.
 const SLOT_KEY: &[u8] = b"v1";
 
@@ -104,6 +112,8 @@ pub enum RoomStateError {
 #[derive(Clone)]
 pub struct RoomState {
     store: Arc<dyn RoomStateStore>,
+    /// The places read so far ([`ROOMS_PLACE_NAMESPACE`]).
+    places: Arc<Mutex<HashMap<String, u64>>>,
     /// Test-only failure injection: while set, `group_state_put` fails (a
     /// store double for the "ack write failed" witness).
     #[cfg(test)]
@@ -122,6 +132,7 @@ impl RoomState {
     pub fn new(store: Arc<dyn RoomStateStore>) -> Self {
         Self {
             store,
+            places: Arc::default(),
             #[cfg(test)]
             fail_group_state_puts: Arc::default(),
         }
@@ -133,6 +144,64 @@ impl RoomState {
     #[must_use]
     pub fn in_memory_for_tests() -> Self {
         Self::new(Arc::new(MemoryRoomStateStore::new()))
+    }
+
+    async fn place(&self, room_id: &str) -> Result<u64, RoomStateError> {
+        let known = self
+            .places
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(room_id)
+            .copied();
+        if let Some(n) = known {
+            return Ok(n);
+        }
+        let n = match self
+            .store
+            .get(ROOMS_PLACE_NAMESPACE, room_id.as_bytes())
+            .await?
+        {
+            None => 0,
+            Some(b) => b
+                .try_into()
+                .map(u64::from_be_bytes)
+                .map_err(|_| StoreFault("the place of a room's state".into()))?,
+        };
+        self.places
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(room_id.to_owned(), n);
+        Ok(n)
+    }
+
+    /// The namespace of `kind` in the room's present place.
+    async fn namespace(&self, room_id: &str, kind: &str) -> Result<String, RoomStateError> {
+        Ok(match self.place(room_id).await? {
+            0 => namespace_for(room_id, kind),
+            n => format!("mls/{room_id}/{kind}/{n}"),
+        })
+    }
+
+    /// The room's kept state does not read: from now on it holds none, and what
+    /// it keeps next goes to a new place. Nothing kept so far is deleted or
+    /// written over.
+    ///
+    /// # Errors
+    /// A store fault; then nothing changed.
+    pub async fn set_aside(&self, room_id: &str) -> Result<(), RoomStateError> {
+        let next = self.place(room_id).await?.saturating_add(1);
+        self.store
+            .put(
+                ROOMS_PLACE_NAMESPACE,
+                room_id.as_bytes(),
+                &next.to_be_bytes(),
+            )
+            .await?;
+        self.places
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(room_id.to_owned(), next);
+        Ok(())
     }
 
     /// Read the per-room [`ArchiveMode`], or `None` if none is configured.
@@ -174,7 +243,7 @@ impl RoomState {
         room_id: &str,
         epoch: u64,
     ) -> Result<Option<Vec<u8>>, RoomStateError> {
-        let ns = namespace_for(room_id, KIND_GROUP_STATE);
+        let ns = self.namespace(room_id, KIND_GROUP_STATE).await?;
         Ok(self.store.get(&ns, &epoch.to_be_bytes()).await?)
     }
 
@@ -196,7 +265,7 @@ impl RoomState {
         {
             return Err(RoomStateError::Codec("injected put failure".into()));
         }
-        let ns = namespace_for(room_id, KIND_GROUP_STATE);
+        let ns = self.namespace(room_id, KIND_GROUP_STATE).await?;
         self.store.put(&ns, &epoch.to_be_bytes(), bytes).await?;
         self.store
             .put(ROOMS_INDEX_NAMESPACE, room_id.as_bytes(), b"1")
@@ -214,7 +283,7 @@ impl RoomState {
         room_id: &str,
         epoch: u64,
     ) -> Result<(), RoomStateError> {
-        let ns = namespace_for(room_id, KIND_GROUP_STATE);
+        let ns = self.namespace(room_id, KIND_GROUP_STATE).await?;
         self.store.delete(&ns, &epoch.to_be_bytes()).await?;
         Ok(())
     }
@@ -236,19 +305,19 @@ impl RoomState {
 
     /// Leave a room: delete every persisted slot for it (group state at every
     /// epoch, the ledger/head slots, the pending material, the member joins)
-    /// and drop it from the index.
+    /// and drop it from the index. State set aside before ([`Self::set_aside`])
+    /// stays.
     ///
     /// # Errors
     /// A store fault.
     pub async fn forget_room(&self, room_id: &str) -> Result<(), RoomStateError> {
-        let ns = namespace_for(room_id, KIND_GROUP_STATE);
+        let ns = self.namespace(room_id, KIND_GROUP_STATE).await?;
         for (key, _) in self.store.list(&ns, b"").await? {
             self.store.delete(&ns, &key).await?;
         }
         self.pending_join_delete(room_id).await?;
-        self.store
-            .delete(&namespace_for(room_id, KIND_MEMBER_JOINS), SLOT_KEY)
-            .await?;
+        let joins = self.namespace(room_id, KIND_MEMBER_JOINS).await?;
+        self.store.delete(&joins, SLOT_KEY).await?;
         self.store
             .delete(ROOMS_INDEX_NAMESPACE, room_id.as_bytes())
             .await?;
@@ -261,7 +330,7 @@ impl RoomState {
     /// # Errors
     /// A store fault.
     pub async fn pending_join_get(&self, room_id: &str) -> Result<Option<Vec<u8>>, RoomStateError> {
-        let ns = namespace_for(room_id, KIND_PENDING_JOIN);
+        let ns = self.namespace(room_id, KIND_PENDING_JOIN).await?;
         Ok(self.store.get(&ns, SLOT_KEY).await?)
     }
 
@@ -275,7 +344,7 @@ impl RoomState {
         room_id: &str,
         bytes: &[u8],
     ) -> Result<(), RoomStateError> {
-        let ns = namespace_for(room_id, KIND_PENDING_JOIN);
+        let ns = self.namespace(room_id, KIND_PENDING_JOIN).await?;
         self.store.put(&ns, SLOT_KEY, bytes).await?;
         Ok(())
     }
@@ -286,7 +355,7 @@ impl RoomState {
     /// # Errors
     /// A store fault.
     pub async fn pending_join_delete(&self, room_id: &str) -> Result<(), RoomStateError> {
-        let ns = namespace_for(room_id, KIND_PENDING_JOIN);
+        let ns = self.namespace(room_id, KIND_PENDING_JOIN).await?;
         self.store.delete(&ns, SLOT_KEY).await?;
         Ok(())
     }
@@ -300,7 +369,7 @@ impl RoomState {
         &self,
         room_id: &str,
     ) -> Result<Option<HashMap<String, DateTime<Utc>>>, RoomStateError> {
-        let ns = namespace_for(room_id, KIND_MEMBER_JOINS);
+        let ns = self.namespace(room_id, KIND_MEMBER_JOINS).await?;
         match self.store.get(&ns, SLOT_KEY).await? {
             None => Ok(None),
             Some(bytes) => decode_joins(&bytes).map(Some),
@@ -311,7 +380,7 @@ impl RoomState {
     /// before the map existed.
     #[cfg(test)]
     pub(crate) async fn member_joins_delete(&self, room_id: &str) -> Result<(), RoomStateError> {
-        let ns = namespace_for(room_id, KIND_MEMBER_JOINS);
+        let ns = self.namespace(room_id, KIND_MEMBER_JOINS).await?;
         self.store.delete(&ns, SLOT_KEY).await?;
         Ok(())
     }
@@ -325,7 +394,7 @@ impl RoomState {
         room_id: &str,
         joins: &HashMap<String, DateTime<Utc>>,
     ) -> Result<(), RoomStateError> {
-        let ns = namespace_for(room_id, KIND_MEMBER_JOINS);
+        let ns = self.namespace(room_id, KIND_MEMBER_JOINS).await?;
         self.store.put(&ns, SLOT_KEY, &encode_joins(joins)?).await?;
         Ok(())
     }
@@ -493,6 +562,32 @@ mod tests {
         );
         assert_eq!(provider.group_state_get("person-x", 1).await.unwrap(), None);
         assert_eq!(provider.pending_join_get("person-x").await.unwrap(), None);
+    }
+
+    /// Would catch: a room that begins again reading, deleting or writing over
+    /// what it kept before; the new place forgotten at a restart; another room
+    /// moved with it.
+    #[tokio::test]
+    async fn a_room_set_aside_begins_again_and_keeps_what_it_had() {
+        let kv = Arc::new(MemoryRoomStateStore::new());
+        let s = RoomState::new(kv.clone());
+        for room in ["room-a", "room-b"] {
+            s.group_state_put(room, 0, b"old").await.unwrap();
+            s.pending_join_put(room, b"old").await.unwrap();
+        }
+        s.set_aside("room-a").await.unwrap();
+        assert_eq!(s.group_state_get("room-a", 0).await.unwrap(), None);
+        assert_eq!(s.pending_join_get("room-a").await.unwrap(), None);
+        s.group_state_put("room-a", 0, b"new").await.unwrap();
+
+        let s = RoomState::new(kv.clone());
+        let at = |r: &'static str| s.group_state_get(r, 0);
+        assert_eq!(at("room-a").await.unwrap().as_deref(), Some(&b"new"[..]));
+        assert_eq!(at("room-b").await.unwrap().as_deref(), Some(&b"old"[..]));
+        s.forget_room("room-a").await.unwrap();
+        assert_eq!(at("room-a").await.unwrap(), None);
+        let first = namespace_for("room-a", KIND_GROUP_STATE);
+        assert_eq!(kv.raw(&first, &0u64.to_be_bytes()).unwrap(), b"old");
     }
 
     /// The two side slots round-trip and are per room.

@@ -602,6 +602,39 @@ async fn call_a_removal_is_realised_in_the_chat_group_and_in_the_call() {
     assert_eq!(members_of(&va), vec!["alice"]);
 }
 
+/// The record of a Commit alice owes in a call does not read. Would catch: the
+/// room's chat group dropped for it; the record deleted.
+#[tokio::test]
+async fn call_an_owed_commit_that_does_not_read_costs_the_chat_group_nothing() {
+    let w = world();
+    let (a, _o) = seated(&w, &["bob"]).await;
+    w.seat_devices(&["alice", "bob", "carol"]);
+    a.wire.start_call_group(&room(), CALL, NOW).await.unwrap();
+    let c = device(&w, "carol").await;
+    let _vc = c.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+    a.tick(0).await;
+    w.ledger.lock().unwrap().wait_commits = 1;
+    a.wire
+        .call_add(&room(), &CALL, member_of("carol"), "carol", 10_000)
+        .await
+        .unwrap();
+    a.tick(10_000).await;
+    let owed =
+        a.kv.list(NS_INTENT, call_ref(CALL).slot().unwrap().as_bytes())
+            .await
+            .unwrap();
+    assert_eq!(owed.len(), 1, "a Commit of the call is owed");
+    a.kv.put(NS_INTENT, &owed[0].0, b"unreadable")
+        .await
+        .unwrap();
+    a.tick(20_000).await;
+    assert_eq!(a.members().await, vec!["alice", "bob"], "the chat group");
+    assert_eq!(a.wire.counted(MLS_GROUP_STATE_UNREADABLE), 0);
+    let beside = a.kv.list(NS_UNREAD, b"").await.unwrap();
+    assert_eq!(beside.len(), 1);
+    assert_eq!(beside[0].1, b"unreadable");
+}
+
 /// Would catch: an Add made inside a removal's window that leaves the removed
 /// member's leaf in the tree. Such a Commit names a roster head whose removal
 /// it does not realise, so it does not stand (CC 5.1).

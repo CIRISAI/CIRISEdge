@@ -1452,6 +1452,17 @@ pub(crate) async fn break_group_state(kv: &MemoryRoomStateStore) {
     }
 }
 
+/// How many records [`break_group_state`] broke are still kept as they were.
+pub(crate) async fn broken_records_kept(kv: &MemoryRoomStateStore) -> usize {
+    let slot = GroupRef::Chat { room: room() }.slot().unwrap();
+    let kept = kv
+        .list(&format!("mls/{slot}/group_state"), b"")
+        .await
+        .unwrap();
+    assert!(kept.iter().all(|(_, v)| v == b"unreadable"));
+    kept.len()
+}
+
 // ---- joining ------------------------------------------------------------
 
 /// Would catch: a runtime that makes no Commit for a seated joiner, or a

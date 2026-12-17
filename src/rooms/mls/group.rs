@@ -414,7 +414,7 @@ impl RoomGroupError {
                 | Self::LedgerMalformed(_)
                 | Self::MemberJoinsMissing(_)
                 | Self::Store(RoomStateError::Codec(_))
-        )
+        ) || matches!(self, Self::Store(RoomStateError::Store(f)) if f.is_unreadable())
     }
 }
 
@@ -4579,17 +4579,18 @@ impl RoomGroups {
         Ok(handle)
     }
 
-    /// Forget everything kept for `group`, in memory and at rest: for a state
-    /// this build cannot read ([`RoomGroupError::is_unreadable_state`]). No
-    /// epoch of it is used again; the device comes back by a new Add.
+    /// Hold `group` no longer, for a kept state this build cannot read
+    /// ([`RoomGroupError::is_unreadable_state`]): no epoch of it is used again and
+    /// the device comes back by a new Add. The state itself stays at rest as it
+    /// is ([`RoomState::set_aside`]); a later build may read it.
     ///
     /// # Errors
-    /// A store fault (what was not deleted is deleted by the next call).
+    /// A store fault; then nothing changed at rest.
     pub async fn discard(&self, group: &GroupRef) -> Result<(), RoomGroupError> {
         let slot = group.slot()?;
         let mut live = self.live.lock().await;
         live.remove(&slot);
-        self.store.forget_room(&slot).await?;
+        self.store.set_aside(&slot).await?;
         Ok(())
     }
 
@@ -5826,6 +5827,9 @@ mod tests {
             RoomGroupError::HeadMalformed("x".into()),
             RoomGroupError::LedgerMalformed("x".into()),
             RoomGroupError::Store(RoomStateError::Codec("x".into())),
+            RoomGroupError::Store(RoomStateError::Store(StoreFault(
+                StoreFault::UNREADABLE.into(),
+            ))),
         ] {
             assert!(e.is_unreadable_state(), "{e}");
         }

@@ -776,13 +776,15 @@ async fn rounds(out: &Node, others: &[&Node]) {
 /// told once; carol withdraws the vouch her lost leaf had, and one Commit
 /// replaces that leaf. Would catch: a seat that is not installed; a room whose
 /// every round fails; a second group founded beside the one the others hold; an
-/// epoch of the lost state used again.
+/// epoch of the lost state used again; the state that does not read deleted or
+/// written over by the new one.
 #[tokio::test]
 async fn ends_a_device_whose_group_state_does_not_read_asks_and_comes_back() {
     let w = world();
     let (a, b, mut c) = three(&w).await;
     let old = w.last_vouch_of("carol");
     break_group_state(&c.kv).await;
+    let broken = broken_records_kept(&c.kv).await;
     w.restart(&mut c, MlsVoice::Public).await;
     assert!(c.chat().await.is_none(), "it counts as none");
     c.wire
@@ -803,9 +805,32 @@ async fn ends_a_device_whose_group_state_does_not_read_asks_and_comes_back() {
     c.tick(180_000).await;
     assert_eq!(withdrawals_of(&w, "carol").len(), 1);
     same_secret(&a, &c).await;
+    assert_eq!(broken_records_kept(&c.kv).await, broken);
 }
 
-/// The own leaf and an ask do not read either. The vouch is read from a kept
+/// The same where the kept records do not open at all. Would catch: a failed
+/// seal read as a store that does not answer, which is asked for ever.
+#[tokio::test]
+async fn ends_a_device_whose_group_state_does_not_open_comes_back() {
+    let w = world();
+    let (a, b, mut c) = three(&w).await;
+    let slot = GroupRef::Chat { room: room() }.slot().unwrap();
+    let ns = format!("mls/{slot}/group_state");
+    let kept = c.kv.list(&ns, b"").await.unwrap();
+    for (k, _) in &kept {
+        c.kv.break_seal(&ns, k);
+    }
+    w.restart(&mut c, MlsVoice::Public).await;
+    rounds(&c, &[&a, &b]).await;
+    assert_eq!(a.members().await, ["alice", "bob", "carol"]);
+    same_secret(&a, &c).await;
+    for (k, v) in kept {
+        assert_eq!(c.kv.raw(&ns, &k), Some(v), "never touched");
+    }
+}
+
+/// The own leaf and an ask do not read either; both are kept beside the new
+/// ones. The vouch is read from a kept
 /// KeyPackage's material. Would catch: a seat refused for either record, or a
 /// device that can name no vouch and is never added back.
 #[tokio::test]
@@ -821,6 +846,9 @@ async fn ends_a_device_with_no_readable_record_of_a_room_still_comes_back() {
     }
     w.restart(&mut c, MlsVoice::Public).await;
     assert_eq!(c.wire.counted(MLS_LEAF_STATE_UNREADABLE), 2);
+    let beside = c.kv.list(NS_UNREAD, b"").await.unwrap();
+    assert_eq!(beside.len(), 2, "both records are kept");
+    assert!(beside.iter().all(|(_, v)| v == b"unreadable"));
     rounds(&c, &[&a, &b]).await;
     let asks = withdrawals_of(&w, "carol");
     assert_eq!(asks.len(), 1);

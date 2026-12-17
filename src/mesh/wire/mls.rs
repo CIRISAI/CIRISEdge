@@ -326,6 +326,10 @@ const NS_KP_USED: &str = "mls/__wire__/kp_used";
 /// The most used-package marks kept per room.
 const MLS_KP_USED_MAX: usize = 256;
 const NS_INTENT: &str = "mls/__wire__/intent";
+/// Records of the runtime's own that did not read, kept as they were beside the
+/// new ones for a later build: the namespace, the key and the bytes' digest name
+/// each.
+const NS_UNREAD: &str = "mls/__wire__/unread";
 const NS_VOUCH_ROWS: &str = "mls/__wire__/vouch_rows";
 /// The Welcome rows this node joined a group from (a restart reads none of
 /// them as new).
@@ -1414,6 +1418,20 @@ impl MlsWire {
     /// not read is taken from the newest KeyPackage material of the room, which
     /// carries the same signer and vouch; its term is not kept there, so it is
     /// renewed at once.
+    /// Keep `bytes`, the record at `(ns, key)` that does not read, before
+    /// anything takes its place.
+    async fn keep_unread(&self, ns: &str, key: &[u8], bytes: &[u8]) -> Result<(), MlsWireError> {
+        let mut k = ns.as_bytes().to_vec();
+        k.push(0);
+        k.extend_from_slice(key);
+        k.push(0);
+        k.extend_from_slice(&sha256(bytes));
+        self.kv
+            .put(NS_UNREAD, &k, bytes)
+            .await
+            .map_err(|e| MlsWireError::State(e.to_string()))
+    }
+
     async fn load_leaf(&self, room: &str, device: &str) -> Result<Option<SeatLeaf>, MlsWireError> {
         let Some(v) = self
             .kv
@@ -1444,6 +1462,7 @@ impl MlsWire {
                     error = %e,
                     "the kept leaf of a room does not read; it counts as none"
                 );
+                self.keep_unread(NS_LEAF, room.as_bytes(), &v).await?;
                 let leaf = self.leaf_of_material(room, device).await?;
                 if let Some(l) = &leaf {
                     self.save_leaf(room, l).await?;
@@ -3508,7 +3527,8 @@ impl MlsWire {
     /// Place every Commit and Welcome the group still owes (after a restart, or
     /// a put that waited). `true`: the group is dropped ([`Self::lose_group`]).
     /// It owed a Commit whose record does not read, and nothing else says what
-    /// that row must state, so the group could never make another.
+    /// that row must state, so the group could never make another. A call's group
+    /// is kept: its other members commit, and the room's chat group is another.
     async fn replay(&self, rt: &mut Rt, g: &RoomGroup, now_world: u64) -> bool {
         let Ok(list) = self.kv.list(NS_INTENT, g.slot().as_bytes()).await else {
             return false;
@@ -3517,6 +3537,10 @@ impl MlsWire {
         let mut read: HashSet<u64> = HashSet::new();
         for (k, v) in list {
             let Ok(intent) = serde_json::from_slice::<Intent>(&v) else {
+                if self.keep_unread(NS_INTENT, &k, &v).await.is_err() {
+                    self.bump(MLS_WIRE_STORE_UNAVAILABLE);
+                    return false;
+                }
                 let _ = self.kv.delete(NS_INTENT, &k).await;
                 unreadable = true;
                 continue;
@@ -3551,6 +3575,7 @@ impl MlsWire {
                 .iter()
                 .any(|c| !read.contains(&c.epoch()));
         orphan
+            && g.group_ref().call().is_none()
             && self
                 .lose_group(rt, g.group_ref().room(), "an owed Commit's record")
                 .await
