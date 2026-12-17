@@ -271,7 +271,8 @@ pub const RECEIPT_PENDING: &str = "mesh_blob_receipt_pending";
 pub const RECEIPT_REASKED: &str = "mesh_blob_receipt_reasked";
 /// A piece handed to the pacer was dropped unsent.
 pub const PIECE_DROPPED: &str = "mesh_blob_piece_dropped";
-/// A pending transfer found no receipt by its deadline and ended by name.
+/// A holder a transfer waited on had no receipt by its deadline: that holder
+/// is retired for the row, and with no other left the transfer ended by name.
 pub const RECEIPT_EXPIRED: &str = "mesh_blob_receipt_expired";
 /// How long a transfer waits for the sender's receipt, in milliseconds.
 pub const RECEIPT_PENDING_DEADLINE_MS: u64 = 120_000;
@@ -1041,6 +1042,9 @@ enum BlobIn {
     Holders {
         row: RowId,
         answer: Holders,
+        /// The store listed them by the receipts it holds (else they are the
+        /// linked peers the row's audience allows).
+        receipted: bool,
     },
     Has {
         row: RowId,
@@ -1065,7 +1069,7 @@ enum BlobIn {
         to: PeerRef,
         row: RowId,
         frame: BlobFrame,
-        verdict: Result<BlobVerdict, ()>,
+        answer: GateAnswer,
     },
     /// An own receipt was produced (or could not be yet).
     ReceiptDone {
@@ -1202,7 +1206,7 @@ impl BlobWire {
             owed_after: None,
             plans: HashMap::new(),
             gated: HashMap::new(),
-            gating: std::collections::HashSet::new(),
+            gating: HashMap::new(),
             stale: std::collections::HashSet::new(),
             receipts_inflight: std::collections::HashSet::new(),
             receipt_at: HashMap::new(),
@@ -1399,7 +1403,7 @@ pub struct BlobWireTask {
     /// Wants held back by a receive gate that waits, by holder and row.
     gated: HashMap<(PeerRef, RowId), BlobFrame>,
     /// Receive-gate asks in flight, by holder and row.
-    gating: std::collections::HashSet<(PeerRef, RowId)>,
+    gating: HashMap<(PeerRef, RowId), Asking>,
     /// Asks that were out when the store's mark moved: the answer that comes
     /// back was computed before the change, so a wait or a pending refusal in
     /// it is asked again at once rather than parked for a mark already spent.
@@ -1422,8 +1426,8 @@ pub struct BlobWireTask {
     disc_waiting: VecDeque<(LinkHandle, u32)>,
     /// The gate ticket of each disclosure piece in flight.
     disc_tickets: HashMap<u64, (LinkHandle, u32)>,
-    /// When each (holder, row) transfer first found the sender's receipt
-    /// missing.
+    /// When each holder of a row was first found to lack a receipt, since the
+    /// row's pull last kept a blob.
     pending_since: HashMap<(PeerRef, RowId), u64>,
 }
 
@@ -1433,6 +1437,31 @@ struct PlanMemo {
     /// The file row's size (its stored bytes): what the gates and the shaped
     /// tier's bound read.
     stored_len: u64,
+}
+
+/// A receive-gate ask in flight.
+struct Asking {
+    /// The wants it is about.
+    tags: Vec<u32>,
+    /// Wants that arrived since.
+    next: Option<BlobFrame>,
+}
+
+/// The receive gate's answer for the blobs of one `Want`, each for itself: a
+/// holder's receipt for a file's manifest says nothing of its chunks. A blob
+/// in neither set waits on something else.
+#[derive(Default)]
+struct GateAnswer {
+    /// The gate's word for a blob that may never move: the pull ends.
+    refused: Option<RefusalName>,
+    /// These may be asked of the holder.
+    go: std::collections::BTreeSet<BlobId>,
+    /// The holder's receipt for these is not held, or not proven.
+    no_receipt: std::collections::BTreeSet<BlobId>,
+    /// The gate's word for the first of `no_receipt`.
+    word: String,
+    /// The store could not answer for one: a wait, never a refusal.
+    unanswered: bool,
 }
 
 enum Job {
@@ -1533,8 +1562,10 @@ impl BlobWireTask {
         loop {
             let receipt_due = self
                 .pending_since
-                .values()
-                .map(|t| t.saturating_add(RECEIPT_PENDING_DEADLINE_MS))
+                .iter()
+                // With no want held for it, a holder has no deadline to meet.
+                .filter(|(k, _)| self.gated.contains_key(*k))
+                .map(|(_, t)| t.saturating_add(RECEIPT_PENDING_DEADLINE_MS))
                 .min();
             let due = [
                 self.pull.poll_timeout(),
@@ -1585,14 +1616,12 @@ impl BlobWireTask {
                         continue;
                     }
                     // A want held at the receive gate is not silence.
-                    let held: Vec<(PeerRef, RowId)> = self
-                        .gated
-                        .keys()
-                        .chain(self.gating.iter())
-                        .cloned()
-                        .collect();
-                    for (peer, row) in held {
-                        let o = self.pull_in(PullIn::Touch { peer, row });
+                    for ((peer, row), tags) in self.wants_not_sent() {
+                        let o = self.pull_in(PullIn::Touch {
+                            peer,
+                            row,
+                            tags: &tags,
+                        });
                         self.run_pull(o);
                     }
                     let outs = self.pull_in(PullIn::Tick);
@@ -1746,9 +1775,24 @@ impl BlobWireTask {
                 });
                 self.run_pull(p);
             }
-            BlobIn::Holders { row, answer } => {
+            BlobIn::Holders {
+                row,
+                answer,
+                receipted,
+            } => {
+                let listed = match &answer {
+                    Holders::Peers(l) if receipted => l.clone(),
+                    _ => Vec::new(),
+                };
                 let p = self.pull_in(PullIn::Holders { row, answer });
                 self.run_pull(p);
+                if !listed.is_empty() {
+                    let p = self.pull_in(PullIn::Receipted {
+                        row,
+                        peers: &listed,
+                    });
+                    self.run_pull(p);
+                }
             }
             BlobIn::Has { row, held } => {
                 let p = self.pull_in(PullIn::Has { row, held });
@@ -1765,6 +1809,8 @@ impl BlobWireTask {
                 // The bytes verified and are kept: the node holds a copy, so
                 // it signs its own `here`.
                 for (row, sha) in kept {
+                    // The pull moves: a holder it waits on has time again.
+                    self.pending_since.retain(|(_, r), _| *r != row);
                     self.want_receipt(row, sha, ReceiptState::Here);
                 }
             }
@@ -1777,8 +1823,8 @@ impl BlobWireTask {
                 to,
                 row,
                 frame,
-                verdict,
-            } => self.receive_gate_answer(to, row, frame, verdict),
+                answer,
+            } => self.receive_gate_answer(&to, row, &frame, answer),
             BlobIn::ReceiptDone {
                 row,
                 sha,
@@ -2175,18 +2221,7 @@ impl BlobWireTask {
                 }));
                 self.run_pull(outs);
             }
-            Cmd::Cancel { row } => {
-                self.forget_pull(row);
-                let outs = self.pull_in(PullIn::Cancel { row });
-                self.run_pull(outs);
-                if let Some(h) = self.hosts.remove(&row) {
-                    // An end already named (a file over a shaped-only node's
-                    // bound) is kept: a cancel does not rename it.
-                    if h.end.borrow().is_none() {
-                        let _ = h.end.send(Some(PullEnd::Cancelled));
-                    }
-                }
-            }
+            Cmd::Cancel { row } => self.cancel_pull(row),
             Cmd::Prioritize { row, seqs } => {
                 // A reader wants these chunks: make sure a pull exists.
                 let start = self.pull_in(PullIn::Start {
@@ -2472,12 +2507,26 @@ impl BlobWireTask {
         }
     }
 
+    /// End `row`'s pull and free what it holds here and in the book.
+    fn cancel_pull(&mut self, row: RowId) {
+        self.forget_pull(row);
+        let outs = self.pull_in(PullIn::Cancel { row });
+        self.run_pull(outs);
+        if let Some(h) = self.hosts.remove(&row) {
+            // An end already named (a file over a shaped-only node's bound) is
+            // kept: a cancel does not rename it.
+            if h.end.borrow().is_none() {
+                let _ = h.end.send(Some(PullEnd::Cancelled));
+            }
+        }
+    }
+
     /// What a pull that ended leaves behind here.
     fn forget_pull(&mut self, row: RowId) {
         self.stale.retain(|(_, r)| *r != row);
         self.plans.remove(&row);
         self.gated.retain(|(_, r), _| *r != row);
-        self.gating.retain(|(_, r)| *r != row);
+        self.gating.retain(|(_, r), _| *r != row);
         self.pending_since.retain(|(_, r), _| *r != row);
     }
 
@@ -2496,98 +2545,236 @@ impl BlobWireTask {
             return;
         };
         let key = (to.clone(), row);
-        if self.gating.contains(&key) {
-            // An ask is in flight: its answer sends the newest want.
-            self.gated.insert(key, frame);
+        if let Some(a) = self.gating.get_mut(&key) {
+            // An ask is in flight: what it is not about is asked next.
+            a.next = merge_wants(a.next.take(), Some(frame));
             return;
         }
-        self.gating.insert(key);
+        self.ask_receive_gate(key, m.stored_len, rec.shaped, frame);
+    }
+
+    /// Ask the receive gate about every blob `frame` wants.
+    fn ask_receive_gate(
+        &mut self,
+        key: (PeerRef, RowId),
+        whole: u64,
+        shaped: bool,
+        frame: BlobFrame,
+    ) {
+        let (to, row) = key.clone();
+        self.gating.insert(
+            key,
+            Asking {
+                tags: want_tags(&frame),
+                next: None,
+            },
+        );
         self.job(Job::GateReceive {
-            to: to.clone(),
+            to,
             row,
             ids: want_ids(&frame),
-            whole: m.stored_len,
-            shaped: rec.shaped,
+            whole,
+            shaped,
             frame,
         });
     }
 
-    /// The receive gate answered for a held-back want.
+    /// The receive gate answered for the wants of `frame`. Only a blob it said
+    /// `go` for is asked of the holder; the others stay here.
     fn receive_gate_answer(
         &mut self,
-        to: PeerRef,
+        to: &PeerRef,
         row: RowId,
-        frame: BlobFrame,
-        verdict: Result<BlobVerdict, ()>,
+        frame: &BlobFrame,
+        answer: GateAnswer,
     ) {
-        self.gating.remove(&(to.clone(), row));
-        let stale = self.stale.remove(&(to.clone(), row));
+        let key = (to.clone(), row);
+        let next = self.gating.remove(&key).and_then(|a| a.next);
+        let stale = self.stale.remove(&key);
         if !self.plans.contains_key(&row) {
             // The pull ended while the ask was out.
             return;
         }
-        // A newer want that arrived while the ask was out.
-        let frame = self.gated.remove(&(to.clone(), row)).unwrap_or(frame);
-        match verdict {
-            Ok(BlobVerdict::Go) => {
-                self.pending_since.remove(&(to.clone(), row));
-                self.count(GATE_GO);
-                match self.link_of.get(&to).copied() {
-                    Some(rec) if !rec.shaped => self.send_link(rec.link, frame),
-                    Some(_) => self.count(ON_SHAPED_LINK),
-                    None => {
-                        self.count(SEND_FAILED);
-                        self.local.push_back(BlobIn::PeerUnreachable { peer: to });
-                    }
-                }
-            }
-            Ok(BlobVerdict::Refuse(name))
-                if receipt_pending(&name.0) && self.receipt_still_pending(&to, row) =>
-            {
-                // Pending: the bytes were never asked for; ask again when the
-                // store's mark moves.
-                self.count(RECEIPT_PENDING);
-                self.gated.insert((to, row), frame);
-            }
-            Ok(BlobVerdict::Wait(w)) if w.word() == "sender_receipt_pending" => {
-                self.count(RECEIPT_PENDING);
-                self.gated.insert((to, row), frame);
-            }
-            Ok(BlobVerdict::Refuse(name)) => {
-                self.count(refused_token(&name));
-                self.end_pull_by_name(row, &name.0);
-                // A pull no host holds (owed bytes) ends here too.
-                let _ = self.cancel_tx.try_send(Cmd::Cancel { row });
-            }
-            Ok(BlobVerdict::Wait(_)) => {
-                self.count(GATE_WAITED);
-                self.gated.insert((to, row), frame);
-            }
-            Err(()) => {
-                // The store could not answer: a wait, never a refusal.
-                self.count(STORE_WAIT);
-                self.gated.insert((to, row), frame);
-            }
+        if let Some(name) = answer.refused {
+            self.count(refused_token(&name));
+            self.end_pull_by_name(row, &name.0);
+            // A pull no host holds (owed bytes) ends here too.
+            let _ = self.cancel_tx.try_send(Cmd::Cancel { row });
+            return;
         }
-        // The mark moved while this ask was out; if the answer parked the
-        // want, the mark that would wake it is already spent.
+        // Only what the pull still wants of this holder: the rest moved to
+        // another, or is held by now. A want that arrived since is answered
+        // here too when it is for a blob this ask was about.
+        let asked = want_ids(frame).into_iter().collect();
+        let (known, later) = split_wants(next, &asked);
+        let wants = merge_wants(self.live_wants(to, frame), known);
+        let (go, rest) = split_wants(wants, &answer.go);
+        let (no_receipt, waits) = split_wants(rest, &answer.no_receipt);
+        if let Some(f) = waits {
+            self.count(if answer.unanswered {
+                STORE_WAIT
+            } else {
+                GATE_WAITED
+            });
+            self.hold_want(key, f);
+        }
+        if let Some(f) = go {
+            self.count(GATE_GO);
+            self.pending_since.remove(&(to.clone(), row));
+            self.send_want(to, row, f);
+        }
+        if let Some(f) = no_receipt {
+            self.receipt_waits(to, row, f, &answer.word);
+        }
+        if let (Some(f), Some(rec)) = (
+            later.and_then(|f| self.live_wants(to, &f)),
+            self.link_of.get(to).copied(),
+        ) {
+            self.send_pull_frame(to, rec, f);
+        }
+        // The mark moved while this ask was out; if the answer parked a want,
+        // the mark that would wake it is already spent.
         if stale {
             self.reask_gated();
         }
     }
 
+    /// The wants held back here or being asked about, by holder and row: the
+    /// holder was not sent them.
+    fn wants_not_sent(&self) -> HashMap<(PeerRef, RowId), Vec<u32>> {
+        let mut all: HashMap<(PeerRef, RowId), Vec<u32>> = HashMap::new();
+        for (k, f) in &self.gated {
+            all.entry(k.clone()).or_default().extend(want_tags(f));
+        }
+        for (k, a) in &self.gating {
+            let tags = all.entry(k.clone()).or_default();
+            tags.extend(&a.tags);
+            if let Some(f) = &a.next {
+                tags.extend(want_tags(f));
+            }
+        }
+        all
+    }
+
+    /// The wants of `frame` the pull still has out to `to`; `None`: none.
+    fn live_wants(&self, to: &PeerRef, frame: &BlobFrame) -> Option<BlobFrame> {
+        let BlobFrame::Want { row_id, wants } = frame else {
+            return None;
+        };
+        let row = RowId(row_id.0);
+        let wants: Vec<_> = wants
+            .iter()
+            .filter(|w| self.pull.want_live(to, w.tag, &row, &w.blob_id))
+            .copied()
+            .collect();
+        (!wants.is_empty()).then_some(BlobFrame::Want {
+            row_id: *row_id,
+            wants,
+        })
+    }
+
+    /// Keep `frame` with what is already held back for `key`.
+    fn hold_want(&mut self, key: (PeerRef, RowId), frame: BlobFrame) {
+        let old = self
+            .gated
+            .remove(&key)
+            .and_then(|f| self.live_wants(&key.0, &f));
+        if let Some(f) = merge_wants(old, Some(frame)) {
+            self.gated.insert(key, f);
+        }
+    }
+
+    /// A want the receive gate passed goes to its holder.
+    fn send_want(&mut self, to: &PeerRef, row: RowId, frame: BlobFrame) {
+        match self.link_of.get(to).copied() {
+            Some(rec) if !rec.shaped => {
+                let o = self.pull_in(PullIn::GateOpen {
+                    peer: to.clone(),
+                    row,
+                    tags: &want_tags(&frame),
+                });
+                self.run_pull(o);
+                self.send_link(rec.link, frame);
+            }
+            Some(_) => self.count(ON_SHAPED_LINK),
+            None => {
+                self.count(SEND_FAILED);
+                self.local
+                    .push_back(BlobIn::PeerUnreachable { peer: to.clone() });
+            }
+        }
+    }
+
+    /// The gate holds these wants back for the holder's receipts: no byte was
+    /// asked for. The pull is told, and takes back what another holder can be
+    /// asked for (CIRISEdge#1153); what stays is asked about again when the
+    /// store's mark moves. Past the deadline the holder is retired for the row.
+    fn receipt_waits(&mut self, to: &PeerRef, row: RowId, frame: BlobFrame, word: &str) {
+        let key = (to.clone(), row);
+        if !self.pending_since.contains_key(&key) {
+            tracing::info!(
+                peer = %to.0, row = %hex::encode(row.0), why = %word,
+                "blob pull: a holder is waited on for its receipt"
+            );
+        }
+        if !self.receipt_still_pending(to, row) {
+            self.receipt_late(to, row, word);
+            return;
+        }
+        self.count(RECEIPT_PENDING);
+        let tags = want_tags(&frame);
+        self.hold_want(key.clone(), frame);
+        let o = self.pull_in(PullIn::Held {
+            peer: to.clone(),
+            row,
+            tags: &tags,
+        });
+        self.run_pull(o);
+        if let Some(f) = self.gated.remove(&key) {
+            if let Some(f) = self.live_wants(to, &f) {
+                self.gated.insert(key, f);
+            }
+        }
+    }
+
+    /// No receipt of `to` came for `row` by the deadline. The holder is
+    /// retired for the row while another is left; with none, the pull ends by
+    /// the gate's word.
+    fn receipt_late(&mut self, to: &PeerRef, row: RowId, word: &str) {
+        let key = (to.clone(), row);
+        self.pending_since.remove(&key);
+        self.gated.remove(&key);
+        self.count(RECEIPT_EXPIRED);
+        let others = self.pull.other_holder_left(&row, to);
+        tracing::info!(
+            peer = %to.0, row = %hex::encode(row.0), why = %word, others,
+            "blob pull: no receipt of this holder came by the deadline"
+        );
+        if others {
+            let o = self.pull_in(PullIn::ReceiptLate {
+                peer: to.clone(),
+                row,
+            });
+            self.run_pull(o);
+            return;
+        }
+        if self.hosts.contains_key(&row) {
+            self.end_pull_by_name(row, word);
+        } else {
+            // A pull no host holds (owed bytes) ends too and frees what it
+            // held; the next owed scan starts it again.
+            self.cancel_pull(row);
+        }
+    }
+
     /// Whether a pending transfer from `to` for `row` is still inside its
-    /// deadline (the first pending answer starts it); past it, the pull ends
-    /// by the gate's own word.
+    /// deadline. The first pending answer starts it, and a blob the pull keeps
+    /// starts it again; a want that moved to another holder and came back does
+    /// not.
     fn receipt_still_pending(&mut self, to: &PeerRef, row: RowId) -> bool {
         let now = self.clock.now_ms();
         let since = *self.pending_since.entry((to.clone(), row)).or_insert(now);
-        if now.saturating_sub(since) < RECEIPT_PENDING_DEADLINE_MS {
-            return true;
-        }
-        self.pending_since.remove(&(to.clone(), row));
-        self.count(RECEIPT_EXPIRED);
-        false
+        now.saturating_sub(since) < RECEIPT_PENDING_DEADLINE_MS
     }
 
     /// Take a change of the quiet watch the run loop has not seen yet. `true`
@@ -2616,22 +2803,27 @@ impl BlobWireTask {
         self.reask_gated();
     }
 
-    /// The deadline of every pending transfer that has run out: each ends by
-    /// the gate's word. Armed by the run loop's timer, so a quiet node whose
-    /// receipt never arrives still ends.
+    /// The deadline of every pending transfer that has run out: its holder is
+    /// retired for the row ([`Self::receipt_late`]). Armed by the run loop's
+    /// timer, so a quiet node whose receipt never arrives still ends. A holder
+    /// no want is held for any more is not waited on.
     fn expire_pending(&mut self) {
         let now = self.clock.now_ms();
-        let late: Vec<(PeerRef, RowId)> = self
+        let mut late: Vec<(PeerRef, RowId)> = self
             .pending_since
             .iter()
             .filter(|(_, t)| now.saturating_sub(**t) >= RECEIPT_PENDING_DEADLINE_MS)
             .map(|(k, _)| k.clone())
             .collect();
+        late.sort();
         for (to, row) in late {
-            self.pending_since.remove(&(to.clone(), row));
-            self.count(RECEIPT_EXPIRED);
-            self.gated.remove(&(to, row));
-            self.end_pull_by_name(row, "sender_no_receipt");
+            let key = (to.clone(), row);
+            let held = self.gated.remove(&key);
+            let Some(f) = held.and_then(|f| self.live_wants(&to, &f)) else {
+                continue;
+            };
+            self.gated.insert(key, f);
+            self.receipt_late(&to, row, crate::store_port::BLOB_WORD_SENDER_NO_RECEIPT);
         }
     }
 
@@ -2639,37 +2831,32 @@ impl BlobWireTask {
     fn reask_gated(&mut self) {
         // An ask still out cannot be asked again; it is marked, and its
         // answer is treated as stale.
-        self.stale.extend(self.gating.iter().cloned());
+        self.stale.extend(self.gating.keys().cloned());
         let keys: Vec<(PeerRef, RowId)> = self
             .gated
             .keys()
-            .filter(|k| !self.gating.contains(*k))
+            .filter(|k| !self.gating.contains_key(*k))
             .take(MAX_CANDIDATES)
             .cloned()
             .collect();
         for key in keys {
-            let Some(frame) = self.gated.remove(&key) else {
+            let Some(frame) = self
+                .gated
+                .remove(&key)
+                .and_then(|f| self.live_wants(&key.0, &f))
+            else {
                 continue;
             };
             if self.pending_since.contains_key(&key) {
                 self.count(RECEIPT_REASKED);
             }
-            let (to, row) = key;
             let (Some(m), Some(rec)) = (
-                self.plans.get(&row).copied(),
-                self.link_of.get(&to).copied(),
+                self.plans.get(&key.1).copied(),
+                self.link_of.get(&key.0).copied(),
             ) else {
                 continue;
             };
-            self.gating.insert((to.clone(), row));
-            self.job(Job::GateReceive {
-                to,
-                row,
-                ids: want_ids(&frame),
-                whole: m.stored_len,
-                shaped: rec.shaped,
-                frame,
-            });
+            self.ask_receive_gate(key, m.stored_len, rec.shaped, frame);
         }
     }
 
@@ -2833,6 +3020,44 @@ impl BlobWireTask {
 #[must_use]
 pub fn receipt_pending(word: &str) -> bool {
     matches!(word, "sender_no_receipt" | "sender_receipt_pending")
+}
+
+/// The tags of a `Want`, in order.
+fn want_tags(frame: &BlobFrame) -> Vec<u32> {
+    match frame {
+        BlobFrame::Want { wants, .. } => wants.iter().map(|w| w.tag).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Two `Want`s to one holder for one row as one: a tag in both is as `newer`
+/// has it. No more than the live wants of one link fit, and a frame holds as
+/// many.
+fn merge_wants(older: Option<BlobFrame>, newer: Option<BlobFrame>) -> Option<BlobFrame> {
+    match (older, newer) {
+        (Some(BlobFrame::Want { row_id, wants }), Some(BlobFrame::Want { wants: newer, .. })) => {
+            let mut wants: Vec<_> = wants
+                .into_iter()
+                .filter(|w| newer.iter().all(|n| n.tag != w.tag))
+                .collect();
+            wants.extend(newer);
+            Some(BlobFrame::Want { row_id, wants })
+        }
+        (older, newer) => newer.or(older),
+    }
+}
+
+/// A `Want` as the wants for blobs in `ids` and the others.
+fn split_wants(
+    frame: Option<BlobFrame>,
+    ids: &std::collections::BTreeSet<BlobId>,
+) -> (Option<BlobFrame>, Option<BlobFrame>) {
+    let Some(BlobFrame::Want { row_id, wants }) = frame else {
+        return (None, None);
+    };
+    let (a, b): (Vec<_>, Vec<_>) = wants.into_iter().partition(|w| ids.contains(&w.blob_id));
+    let part = |wants: Vec<_>| (!wants.is_empty()).then_some(BlobFrame::Want { row_id, wants });
+    (part(a), part(b))
 }
 
 /// The blobs a `Want` asks for, in order.
@@ -3213,17 +3438,21 @@ async fn run_job(
             // The store's list rules when it gives one. When it cannot (a
             // wait) or lists nobody, the candidates are the linked peers the
             // row's own audience allows.
-            let answer = match store.holders_of(&row).await {
-                Ok(Holders::Peers(list)) if !list.is_empty() => Holders::Peers(list),
+            let (answer, receipted) = match store.holders_of(&row).await {
+                Ok(Holders::Peers(list)) if !list.is_empty() => (Holders::Peers(list), true),
                 other => {
                     if other.is_err() {
                         count(STORE_WAIT);
                     }
                     count(CANDIDATE_SCAN);
-                    candidates(&store, &row, linked, count).await
+                    (candidates(&store, &row, linked, count).await, false)
                 }
             };
-            BlobIn::Holders { row, answer }
+            BlobIn::Holders {
+                row,
+                answer,
+                receipted,
+            }
         }
         Job::Has { row, ids } => {
             let mut held = Vec::with_capacity(ids.len());
@@ -3329,33 +3558,38 @@ async fn run_job(
                 shaped,
                 whole_size: whole,
             };
-            // Every blob the want names is asked about: a refusal for any
-            // ends it, else a wait for any holds it, else it goes.
-            let mut verdict = Ok(BlobVerdict::Go);
+            // Every blob the want names is asked about, and answered for
+            // itself; a refusal for any ends the pull.
+            let mut answer = GateAnswer::default();
             for id in &ids {
-                match ask_gate(count, || store.may_receive_blob(&to, id, &link)).await {
-                    Ok(BlobVerdict::Go) => {}
-                    Ok(v @ BlobVerdict::Refuse(_)) => {
-                        verdict = Ok(v);
+                let word = match ask_gate(count, || store.may_receive_blob(&to, id, &link)).await {
+                    Ok(BlobVerdict::Go) => {
+                        answer.go.insert(*id);
+                        continue;
+                    }
+                    Ok(BlobVerdict::Wait(w)) => w.word().to_owned(),
+                    Ok(BlobVerdict::Refuse(name)) if receipt_pending(&name.0) => name.0.to_string(),
+                    Ok(BlobVerdict::Refuse(name)) => {
+                        answer.refused = Some(name);
                         break;
                     }
-                    Ok(v @ BlobVerdict::Wait(_)) => {
-                        if matches!(verdict, Ok(BlobVerdict::Go)) {
-                            verdict = Ok(v);
-                        }
-                    }
                     Err(()) => {
-                        if matches!(verdict, Ok(BlobVerdict::Go)) {
-                            verdict = Err(());
-                        }
+                        answer.unanswered = true;
+                        continue;
                     }
+                };
+                if receipt_pending(&word) {
+                    if answer.no_receipt.is_empty() {
+                        answer.word = word;
+                    }
+                    answer.no_receipt.insert(*id);
                 }
             }
             BlobIn::ReceiveGate {
                 to,
                 row,
                 frame,
-                verdict,
+                answer,
             }
         }
         Job::Receipt { row, id, state } => {
