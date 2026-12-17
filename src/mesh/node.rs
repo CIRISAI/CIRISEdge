@@ -281,6 +281,9 @@ const ONION_FETCH_EVERY: Duration = Duration::from_secs(30);
 const ACCORD_INTAKE_QUEUE: usize = 256;
 /// How often an accord item the store's door is waiting on is tried again.
 const ACCORD_RETRY: Duration = Duration::from_millis(500);
+/// How long after an accord row is taken the node's planes are told: the rest
+/// of the set is in by then, and is told of with it.
+const ACCORD_TELL: Duration = Duration::from_millis(250);
 /// Timed passes before an item still waiting is dropped, counted.
 const ACCORD_RETRY_PASSES: u32 = 20;
 /// Frames other senders may queue on a link behind its accord set.
@@ -936,8 +939,12 @@ impl Shared {
     /// | blob | called here | one per 500 ms; owed files one per 30 s |
     /// | onion | not told: reads its relays every 30 s | |
     /// | call roster | not told: the host hands it over | |
-    fn store_moved(&self) {
-        self.changed.bump();
+    ///
+    /// Told of: a host's write, rows admitted by replication or from the accord
+    /// set, the blob plane's own receipts, and the MLS rows the node places.
+    /// Returns the count `changed` fired to, so a plane can tell its own fire.
+    fn store_moved(&self) -> u64 {
+        let at = self.changed.bump_get();
         // HOOKUP direct: standing may have changed.
         if let Some(d) = &self.direct {
             d.standing_changed(None);
@@ -946,6 +953,7 @@ impl Shared {
         if let Some(b) = self.blob.get() {
             b.store_changed();
         }
+        at
     }
 
     fn bump_links(&self) {
@@ -1442,6 +1450,12 @@ impl Mesh {
                 );
                 let mut task = task;
                 task.set_quiet(sh.life.quiet.subscribe());
+                let node = Arc::downgrade(&sh);
+                task.set_on_write(Arc::new(move || {
+                    if let Some(sh) = node.upgrade() {
+                        sh.store_moved();
+                    }
+                }));
                 sh.spawn(task.run());
                 let _ = sh.blob.set(Arc::new(w));
                 let _ = sh.blobs.set(blobs);
@@ -2084,7 +2098,7 @@ async fn mls_loop(sh: Arc<Shared>, m: Arc<MlsWire>, mut sd: watch::Receiver<bool
         let placed = m.rows_placed();
         if placed != announced {
             announced = placed;
-            own = Some((seen, sh.changed.bump_get()));
+            own = Some((seen, sh.store_moved()));
         }
         let woken = loop {
             break tokio::select! {
@@ -5232,13 +5246,15 @@ enum AccordItem {
 /// `first` is the item's first pass: it is counted and charged once. The
 /// answer is true when the store's door is WAITING on something the item
 /// cites (a row or object not here yet), so the caller tries it again after
-/// the next item lands.
+/// the next item lands. `wrote` is set when the store took a row it did not
+/// hold.
 #[allow(clippy::too_many_lines)] // one intake worker with its retry loop
 async fn accord_intake_unattributed(
     sh: Arc<Shared>,
     link: LinkHandle,
     item: AccordItem,
     first: bool,
+    wrote: &mut bool,
 ) -> bool {
     use super::replicate::{
         TOKEN_ACCORD_ALREADY_HELD, TOKEN_ACCORD_BUDGET_BYTES, TOKEN_ACCORD_BUDGET_STATEMENTS,
@@ -5319,6 +5335,7 @@ async fn accord_intake_unattributed(
             }
             if let super::peer::StoreAnswer::Applied { tokens } = ans {
                 waiting = tokens.contains(&"mesh_peer_apply_waiting");
+                *wrote |= tokens.contains(&"mesh_peer_apply_admitted");
                 if !waiting {
                     sh.rec.count(accord_row_outcome(&tokens), scope.clone());
                 }
@@ -5334,6 +5351,7 @@ async fn accord_intake_unattributed(
         AccordItem::Object(statements) => match sh.store.apply_object(&from, &statements).await {
             Ok(out) => match accord_object_verdict(&out) {
                 ObjectVerdict::Applied => {
+                    *wrote |= matches!(out, PutOutcome::Admitted);
                     sh.rec.count(TOKEN_ACCORD_OBJECT_APPLIED, scope.clone());
                     sh.rec.count("mesh_peer_apply_admitted", scope);
                 }
@@ -5357,26 +5375,40 @@ async fn accord_intake_unattributed(
 async fn accord_worker(sh: Arc<Shared>, link: LinkHandle, mut rx: mpsc::Receiver<AccordItem>) {
     let mut waiting: Vec<AccordItem> = Vec::new();
     let mut passes = 0u32;
+    // When the planes are told of the rows taken since they last were: one
+    // wake for the whole set, not one a row.
+    let mut tell_at: Option<tokio::time::Instant> = None;
     loop {
         // With items waiting the worker also wakes on a timer, so a bundle
         // that is the LAST item of the set is tried again without another
         // item having to arrive.
-        let item = if waiting.is_empty() {
-            match rx.recv().await {
+        let item = tokio::select! {
+            i = rx.recv() => match i {
                 Some(i) => Some(i),
-                None => return,
-            }
-        } else {
-            tokio::select! {
-                i = rx.recv() => match i {
-                    Some(i) => Some(i),
-                    None => return,
-                },
-                () = tokio::time::sleep(ACCORD_RETRY) => None,
+                None => {
+                    if tell_at.is_some() {
+                        sh.admitted.bump();
+                    }
+                    return;
+                }
+            },
+            () = tokio::time::sleep(ACCORD_RETRY), if !waiting.is_empty() => None,
+            () = async {
+                match tell_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                tell_at = None;
+                sh.admitted.bump();
+                continue;
             }
         };
+        let mut wrote = false;
         let progressed = if let Some(item) = item {
-            if accord_intake_unattributed(Arc::clone(&sh), link, item.clone(), true).await {
+            if accord_intake_unattributed(Arc::clone(&sh), link, item.clone(), true, &mut wrote)
+                .await
+            {
                 waiting.push(item);
                 false
             } else {
@@ -5389,11 +5421,16 @@ async fn accord_worker(sh: Arc<Shared>, link: LinkHandle, mut rx: mpsc::Receiver
         if progressed && !waiting.is_empty() {
             let mut still = Vec::new();
             for w in waiting.drain(..) {
-                if accord_intake_unattributed(Arc::clone(&sh), link, w.clone(), false).await {
+                if accord_intake_unattributed(Arc::clone(&sh), link, w.clone(), false, &mut wrote)
+                    .await
+                {
                     still.push(w);
                 }
             }
             waiting = still;
+        }
+        if wrote && tell_at.is_none() {
+            tell_at = Some(tokio::time::Instant::now() + ACCORD_TELL);
         }
         if passes >= ACCORD_RETRY_PASSES && !waiting.is_empty() {
             sh.rec.count_by(
@@ -6468,7 +6505,7 @@ impl MeshHandle {
     }
 
     /// Tests: how many times the node's change wake has fired.
-    #[cfg(all(test, feature = "rooms-mls"))]
+    #[cfg(test)]
     pub(crate) fn change_count(&self) -> u64 {
         self.sh.changed.count()
     }

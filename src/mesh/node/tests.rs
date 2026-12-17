@@ -1296,6 +1296,40 @@ async fn node_the_accord_set_goes_both_ways_first_even_to_an_unattributed_end() 
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
+/// Forty accord rows from a stranger: the node's planes are told, so its other
+/// links offer them on, and told of the set, not of each row. Then silence.
+/// Catches an intake that tells nobody, and one that wakes every session for
+/// every row a stranger sends.
+#[tokio::test]
+async fn node_an_accord_set_wakes_the_node_for_the_set_not_for_each_row() {
+    let net = MemNet::new(53);
+    let (a, b) = (spec(&net, "a", 0xa3), spec(&net, "b", 0xb4));
+    learn(&a, &b);
+    let rows: Vec<Vec<u8>> = (0..40)
+        .map(|i| format!("accord:row-{i}").into_bytes())
+        .collect();
+    let items: Vec<(u8, &[u8])> = rows.iter().map(|r| (1, r.as_slice())).collect();
+    a.store.set_accord_items(&items);
+    let mb = start(&b, vec![]).await;
+    let before = mb.change_count();
+    let ma = start(&a, vec![b.dest]).await;
+    for r in &rows {
+        eventually("b holds the row", || async { holds(&b, r).await }).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!mb.knows_peer(&a.me), "through the unattributed door");
+    let after = mb.change_count();
+    assert!(
+        (1..=4).contains(&(after - before)),
+        "{} wakes for 40 rows",
+        after - before
+    );
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(mb.change_count(), after, "silence");
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
 /// Would catch a feed that guesses what a refusal is from a token's spelling:
 /// a count never reaches the feed, even with `refus` in its name, and a
 /// refusal always does, whatever its name.

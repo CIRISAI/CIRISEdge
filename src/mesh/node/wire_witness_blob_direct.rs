@@ -222,6 +222,115 @@ async fn node_a_file_that_comes_just_after_a_scan_does_not_wait_for_the_next() {
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
+/// [`two_with_blobs`] with the replication timers a node runs with: nothing is
+/// offered again for 30 s unless a change is told of. B holds the bytes of a
+/// three-chunk file; A is owed it and cannot name a holder yet.
+async fn two_and_an_owed_file(
+    net: &MemNet,
+) -> (
+    Spec,
+    Spec,
+    MeshHandle,
+    MeshHandle,
+    Vec<crate::store_port::BlobId>,
+) {
+    let a = spec(net, "wr-a", 0xC5);
+    let b = spec(net, "wr-b", 0xC6);
+    learn(&a, &b);
+    learn(&b, &a);
+    let chunks: Vec<Arc<[u8]>> = (0u8..3).map(|i| Arc::from(vec![i + 1; 4_000])).collect();
+    let row = RowId([0x5E; 32]);
+    b.store.set_blob_row(row, &chunks, Audience::Everyone, true);
+    let ids = a
+        .store
+        .set_blob_row(row, &chunks, Audience::Everyone, false);
+    a.store.set_holders(row, Holders::Peers(vec![b.me.clone()]));
+    a.store.set_holders_unavailable(true);
+    a.store.set_owed(row, true);
+    let slow = |s: &Spec, prefer| {
+        let mut c = config(s, s.layer.clone(), prefer);
+        c.wire.blob = Some(BlobWireConfig::default());
+        c.driver.replicate.readvertise_ms = 30_000;
+        c.driver.replicate.readvertise_max_ms = 600_000;
+        c
+    };
+    let ma = Mesh::start(slow(&a, vec![b.dest])).await.unwrap();
+    let mb = Mesh::start(slow(&b, vec![])).await.unwrap();
+    eventually("a and b attributed", || async {
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+    })
+    .await;
+    (a, b, ma, mb, ids)
+}
+
+/// A signs its own receipts; B is offered them within seconds, with no host
+/// call and no other change. Catches a plane that tells nobody of the rows it
+/// writes: they wait for the next change, or 30 s and more.
+#[tokio::test]
+async fn node_a_receipt_the_node_signs_itself_reaches_the_peer_in_seconds() {
+    let net = MemNet::new(35);
+    let (a, b, ma, mb, ids) = two_and_an_owed_file(&net).await;
+    // The sessions have said all they hold: what follows is news.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    a.store.set_holders_unavailable(false);
+    eventually("A holds the bytes", || async {
+        a.store.held_blobs().len() == ids.len()
+    })
+    .await;
+    let t0 = tokio::time::Instant::now();
+    for id in &ids {
+        while !b.store.sender_receipt_held(&a.me, id) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "B holds no receipt of A's for {id:?}: {:?}",
+                ma.metrics_totals()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// The receipts of one file wake the node a bounded number of times, and their
+/// own wake leads to no other: the store is then left alone. Catches a plane
+/// that writes because it was told of its own write.
+#[tokio::test]
+async fn node_a_files_own_receipts_wake_the_node_at_most_twice_and_then_never() {
+    let net = MemNet::new(36);
+    let (a, b, ma, mb, ids) = two_and_an_owed_file(&net).await;
+    // Past anything the first contact itself still has to tell.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let before = ma.change_count();
+    a.store.set_holders_unavailable(false);
+    eventually("A holds its own receipts", || async {
+        ids.iter().all(|id| a.store.own_receipt_held(id))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let after = ma.change_count();
+    assert!(
+        (1..=2).contains(&(after - before)),
+        "{} wakes for {} receipts",
+        after - before,
+        ids.len()
+    );
+    let signed = a.store.receipts_signed().len();
+    let asks = a.store.owed_asks().len();
+    // Past the owed scan the wake asked for, and well past it.
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    assert_eq!(ma.change_count(), after, "no wake of its own making");
+    assert_eq!(a.store.receipts_signed().len(), signed, "no new receipt");
+    assert!(
+        a.store.owed_asks().len() <= asks + 1,
+        "{} owed scans after {asks}",
+        a.store.owed_asks().len()
+    );
+    drop(b);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
 /// A node whose own store says No ends the pull; a peer's silence or a
 /// holder's refusal does not. The node-level form of `OnlyOwnStoreEndsPull`:
 /// A withdrew the row (it misses everything); B's pull stays alive, parked,

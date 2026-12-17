@@ -1120,11 +1120,13 @@ enum BlobIn {
         row: RowId,
         sha: BlobId,
         state: ReceiptState,
-        done: bool,
+        made: Made,
     },
     /// Blobs whose bytes a cut scan found gone: `none` was signed for these.
     CutScanned {
         gone: Vec<(RowId, BlobId)>,
+        /// A `none` was written to the store.
+        wrote: bool,
     },
     Owed {
         rows: Vec<RowId>,
@@ -1258,6 +1260,8 @@ impl BlobWire {
             owed_last_ms: None,
             changed_last_ms: None,
             changed_due_ms: None,
+            tell_write_at: None,
+            on_write: Arc::new(|| {}),
             owed_pending: false,
             owed_after: None,
             plans: HashMap::new(),
@@ -1472,6 +1476,10 @@ pub struct BlobWireTask {
     /// to be, if there are any ([`STORE_CHANGE_GAP_MS`]).
     changed_last_ms: Option<u64>,
     changed_due_ms: Option<u64>,
+    /// When the node is told of the receipts this plane wrote, if it wrote any.
+    tell_write_at: Option<u64>,
+    /// Tells the node that its store holds a new row.
+    on_write: Arc<dyn Fn() + Send + Sync>,
     /// A scan was asked for while one ran or within the interval.
     owed_pending: bool,
     /// Where the next owed scan starts.
@@ -1632,6 +1640,12 @@ impl BlobWireTask {
         self.quiet = quiet;
     }
 
+    /// `f` is called after this plane wrote rows of its own, at most once per
+    /// [`STORE_CHANGE_GAP_MS`]: the node tells its other planes.
+    pub fn set_on_write(&mut self, f: Arc<dyn Fn() + Send + Sync>) {
+        self.on_write = f;
+    }
+
     /// Run until shutdown.
     pub async fn run(mut self) {
         let mut owed_hold = self.owed_hold.clone();
@@ -1656,6 +1670,7 @@ impl BlobWireTask {
                 receipt_due,
                 self.owed_due(),
                 self.changed_due_ms,
+                self.tell_write_at,
             ]
             .into_iter()
             .flatten()
@@ -1947,10 +1962,13 @@ impl BlobWireTask {
                 row,
                 sha,
                 state,
-                done,
-            } => self.receipt_done(row, sha, state, done),
-            BlobIn::CutScanned { gone } => {
+                made,
+            } => self.receipt_done(row, sha, state, made),
+            BlobIn::CutScanned { gone, wrote } => {
                 self.cutting = false;
+                if wrote {
+                    self.note_write();
+                }
                 for (_, sha) in gone {
                     self.receipted.remove(&sha);
                 }
@@ -2468,8 +2486,23 @@ impl BlobWireTask {
         }
     }
 
+    /// The plane wrote a row of its own: the node is told when the gap is up,
+    /// once for every row written until then.
+    fn note_write(&mut self) {
+        if self.tell_write_at.is_none() {
+            self.tell_write_at = Some(self.clock.now_ms().saturating_add(STORE_CHANGE_GAP_MS));
+        }
+    }
+
     /// The work on the store whose time is up.
     fn store_work_due(&mut self) {
+        if self
+            .tell_write_at
+            .is_some_and(|at| at <= self.clock.now_ms())
+        {
+            self.tell_write_at = None;
+            (self.on_write)();
+        }
         if self
             .changed_due_ms
             .is_some_and(|at| at <= self.clock.now_ms())
@@ -3086,11 +3119,13 @@ impl BlobWireTask {
         });
     }
 
-    fn receipt_done(&mut self, row: RowId, sha: BlobId, state: ReceiptState, done: bool) {
+    fn receipt_done(&mut self, row: RowId, sha: BlobId, state: ReceiptState, made: Made) {
         let here = state == ReceiptState::Here;
         self.receipts_inflight.remove(&(sha, here));
-        if !done {
-            return;
+        match made {
+            Made::NotYet => return,
+            Made::Wrote => self.note_write(),
+            Made::Elsewhere => {}
         }
         if here {
             if self.receipted.len() >= RECEIPTED_MAX {
@@ -3374,8 +3409,18 @@ async fn offer_gate(
     })
 }
 
-/// Draft the node's own receipt, sign it and put it. `Ok(true)`: it is held
-/// (or handed to the host); `Ok(false)`: the store could not yet.
+/// What became of an own receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Made {
+    /// The store holds a row it did not hold before.
+    Wrote,
+    /// The store held it already, or the host signs it.
+    Elsewhere,
+    /// The store could not yet, or did not keep it.
+    NotYet,
+}
+
+/// Draft the node's own receipt, sign it and put it.
 async fn produce_receipt(
     store: &Arc<dyn StorePort>,
     row: &RowId,
@@ -3383,7 +3428,7 @@ async fn produce_receipt(
     state: ReceiptState,
     count: &CountFn,
     host: &mpsc::Sender<BlobEvent>,
-) -> bool {
+) -> Made {
     let signed = if state == ReceiptState::Here {
         RECEIPT_HERE_SIGNED
     } else {
@@ -3403,33 +3448,35 @@ async fn produce_receipt(
             {
                 count(BLOB_EVENT_LOST);
             }
-            return true;
+            return Made::Elsewhere;
         }
         Err(_) => {
             count(RECEIPT_WAITING);
-            return false;
+            return Made::NotYet;
         }
     };
     let Ok(statement) = store.sign_blob_receipt(&draft).await else {
         count(RECEIPT_WAITING);
-        return false;
+        return Made::NotYet;
     };
     match store.put(statement, None).await {
         Ok(
-            crate::store_port::PutOutcome::Admitted
-            | crate::store_port::PutOutcome::AlreadyHeld
-            | crate::store_port::PutOutcome::Held { .. },
+            crate::store_port::PutOutcome::Admitted | crate::store_port::PutOutcome::Held { .. },
         ) => {
             count(signed);
-            true
+            Made::Wrote
+        }
+        Ok(crate::store_port::PutOutcome::AlreadyHeld) => {
+            count(signed);
+            Made::Elsewhere
         }
         Ok(crate::store_port::PutOutcome::Waiting { .. }) | Err(_) => {
             count(RECEIPT_WAITING);
-            false
+            Made::NotYet
         }
         Ok(crate::store_port::PutOutcome::Refused { .. }) => {
             count(RECEIPT_NOT_KEPT);
-            false
+            Made::NotYet
         }
     }
 }
@@ -3794,16 +3841,17 @@ async fn run_job(
             }
         }
         Job::Receipt { row, id, state } => {
-            let done = produce_receipt(&store, &row, &id, state, count, host).await;
+            let made = produce_receipt(&store, &row, &id, state, count, host).await;
             BlobIn::ReceiptDone {
                 row,
                 sha: id,
                 state,
-                done,
+                made,
             }
         }
         Job::CutScan { items } => {
             let mut gone = Vec::new();
+            let mut wrote = false;
             for (row, id) in items {
                 // A held withdrawal cuts the bytes; an eviction already has.
                 let _ = store.cut_blob_if_withdrawn(&row).await;
@@ -3813,13 +3861,18 @@ async fn run_job(
                     count(STORE_WAIT);
                     true
                 };
-                if !held
-                    && produce_receipt(&store, &row, &id, ReceiptState::None, count, host).await
-                {
-                    gone.push((row, id));
+                if held {
+                    continue;
                 }
+                let none = ReceiptState::None;
+                match produce_receipt(&store, &row, &id, none, count, host).await {
+                    Made::NotYet => continue,
+                    Made::Wrote => wrote = true,
+                    Made::Elsewhere => {}
+                }
+                gone.push((row, id));
             }
-            BlobIn::CutScanned { gone }
+            BlobIn::CutScanned { gone, wrote }
         }
         Job::Owed { after, max_size } => {
             // At most OWED_PAGES pages from `after`; the next scan goes on
