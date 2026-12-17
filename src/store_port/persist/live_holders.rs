@@ -32,17 +32,17 @@ use ciris_persist::signing::{LocalSigner, LocalSignerConfig};
 use ciris_persist::Engine;
 use sha2::{Digest, Sha256};
 
-const ROOM: GroupKind = GroupKind::Community;
+pub(crate) const ROOM: GroupKind = GroupKind::Community;
 
 /// A key with no store of its own: a person's, a node's or a room key.
-struct Key {
-    signer: Arc<LocalSigner>,
+pub(crate) struct Key {
+    pub(crate) signer: Arc<LocalSigner>,
     public: CompositePublicKey,
-    pen: Pen,
+    pub(crate) pen: Pen,
 }
 
 impl Key {
-    async fn new(seed: u8) -> Self {
+    pub(crate) async fn new(seed: u8) -> Self {
         // The seed files are read once, here.
         let dir = tempfile::tempdir().expect("temp dir");
         let (ed, pq) = (dir.path().join("ed.bin"), dir.path().join("pq.bin"));
@@ -67,14 +67,14 @@ impl Key {
     }
 
     /// This key speaking as `voice`: `iss` the voice, `kid` its own.
-    fn speaking_as(&self, voice: &str) -> Pen {
+    pub(crate) fn speaking_as(&self, voice: &str) -> Pen {
         Pen {
             kid: self.pen.kid,
             iss: voice.to_owned(),
         }
     }
 
-    async fn sign(&self, d: &Draft) -> Vec<u8> {
+    pub(crate) async fn sign(&self, d: &Draft) -> Vec<u8> {
         let sig = self.signer.sign_composite(&d.sig_structure).await;
         d.assemble(sig.expect("a software key signs"))
     }
@@ -122,12 +122,13 @@ impl Key {
     }
 }
 
-fn row(st: &[u8]) -> RowId {
+pub(crate) fn row(st: &[u8]) -> RowId {
     RowId::of_statement(st).expect("a row")
 }
 
-async fn keep(store: &Engine, what: &str, sts: &[&Vec<u8>]) {
+async fn keep(store: &Engine, kept: &mut Vec<Vec<u8>>, what: &str, sts: &[&Vec<u8>]) {
     for st in sts {
+        kept.push((*st).clone());
         let out = store.put_edition2_statement(st, None).await;
         out.unwrap_or_else(|e| panic!("{what} is kept: {e}"));
     }
@@ -154,24 +155,32 @@ async fn bind_in_room(by: &Key, voice: &str, node: &Key, group: &str, at: u64) -
 /// posted in it. Device one has room key `ra` (the first key of Alice's voice)
 /// and node `na`; device two has room key `rk` (a further key of the same
 /// voice) and node `np`. Bob has room key `rb` and node `nb`.
-struct Room {
+pub(crate) struct Room {
     store: Engine,
-    group: String,
-    ra: Key,
-    rk: Key,
-    na: Key,
-    np: Key,
-    nb: Key,
+    /// Every statement the room is made of, in the order it was kept.
+    pub(crate) statements: Vec<Vec<u8>>,
+    pub(crate) group: String,
+    pub(crate) ra: Key,
+    pub(crate) rk: Key,
+    /// Bob's room key, the first key of his voice, and its head.
+    pub(crate) rb: Key,
+    pub(crate) bob_head: RowId,
+    pub(crate) na: Key,
+    pub(crate) np: Key,
+    pub(crate) nb: Key,
+    /// The roster head a content row of the room names.
+    pub(crate) head: RowId,
     /// The roster heads that seat `ra` and `rk` in Alice's voice.
-    first_head: RowId,
-    second_head: RowId,
+    pub(crate) first_head: RowId,
+    pub(crate) second_head: RowId,
     file: RowId,
 }
 
 impl Room {
     /// `s` is the first of nine seeds no other test uses.
     #[allow(clippy::too_many_lines)] // one room, read top to bottom
-    async fn new(s: u8) -> Self {
+    pub(crate) async fn new(s: u8) -> Self {
+        let mut kept = Vec::new();
         let store_key = Key::new(s).await;
         let store = Engine::with_signer_pre_genesis(store_key.signer.clone(), "sqlite::memory:")
             .await
@@ -197,7 +206,7 @@ impl Room {
             (&np, "node"),
             (&nb, "node"),
         ] {
-            keep(&store, "a key record", &[&k.record(ty).await]).await;
+            keep(&store, &mut kept, "a key record", &[&k.record(ty).await]).await;
         }
         let first_record = ra.room_record(&group, &alice, None, 900).await;
         let bob_record = rb.room_record(&group, &bob, None, 900).await;
@@ -271,6 +280,7 @@ impl Room {
         let seated = ra.sign(&seated).await;
         keep(
             &store,
+            &mut kept,
             "the room",
             &[
                 &first_record,
@@ -312,12 +322,18 @@ impl Room {
         let added = ra.sign(&add).await;
         let joined = further_voice(&added, &rk.pen).expect("the key's voice");
         let joined = rk.sign(&joined).await;
-        keep(&store, "the second key", &[&second_record, &added, &joined]).await;
+        keep(
+            &store,
+            &mut kept,
+            "the second key",
+            &[&second_record, &added, &joined],
+        )
+        .await;
 
         // Each device's node, bound in the room by that device's own room key.
         for (by, voice, node) in [(&ra, va, &na), (&rk, va, &np), (&rb, vb, &nb)] {
             let [o, n] = bind_in_room(by, voice, node, &group, 2_200).await;
-            keep(&store, "an in-room binding", &[&o, &n]).await;
+            keep(&store, &mut kept, "an in-room binding", &[&o, &n]).await;
         }
 
         let digest = format!("sha256:{}", hex::encode(Sha256::digest([s; 64])));
@@ -345,13 +361,17 @@ impl Room {
         .expect("a private file row");
         let sig = rb.signer.sign_composite(blind.sig_structure()).await;
         let file = blind.assemble(sig.expect("a software key signs"));
-        keep(&store, "the file row", &[&file]).await;
+        keep(&store, &mut kept, "the file row", &[&file]).await;
         let (file, second_head) = (row(&file), row(&added));
         Self {
             store,
+            statements: kept,
             group,
+            head: row(&seated),
             ra,
             rk,
+            rb,
+            bob_head,
             na,
             np,
             nb,

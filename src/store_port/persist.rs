@@ -3679,6 +3679,8 @@ mod live_person;
 #[cfg(test)]
 pub(crate) mod live_tree;
 #[cfg(test)]
+pub(crate) mod live_two_devices;
+#[cfg(test)]
 mod live_voice;
 
 #[cfg(test)]

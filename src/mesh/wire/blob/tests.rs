@@ -6,6 +6,7 @@
 //! paused clock.
 
 mod hold_tests;
+mod live_receipt_tests;
 mod receipt_tests;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

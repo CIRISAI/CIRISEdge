@@ -751,7 +751,7 @@ impl PersistStore {
 
     /// This node's own key, as the store names it (the identity-ref its
     /// statements carry as `iss`).
-    async fn own_key(&self) -> Result<String, PortError> {
+    pub(super) async fn own_key(&self) -> Result<String, PortError> {
         self.engine
             .local_derived_key_id()
             .await
