@@ -283,6 +283,17 @@ async fn node_a_running_call_is_back_seconds_after_one_device_changes_network() 
             let first = v.first().copied().unwrap_or(u32::MAX);
             println!("{what}: {i} is silent for {} ms", u64::from(first) * 20);
             assert!(first <= 150, "{what}: {i} hears again from frame {first}");
+            let last = v.last().copied().unwrap_or(0);
+            let seen: Vec<_> = c
+                .meshes
+                .iter()
+                .map(|m| (m.metrics_totals(), m.call().unwrap().call_counters()))
+                .collect();
+            assert!(
+                v.len() == usize::try_from(1_000 - first).unwrap() && last == 999,
+                "{what}: {i} heard {} from {first} to {last}\n{seen:#?}",
+                v.len()
+            );
             assert_eq!(*v, (first..1_000).collect::<Vec<u32>>(), "{what}: {i}");
         }
         assert_eq!(count_node(&c.meshes[moved], "mesh_node_network_changed"), 1);

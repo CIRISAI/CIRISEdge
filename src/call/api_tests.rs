@@ -271,7 +271,7 @@ async fn a_host_that_never_reads_stalls_nothing() {
 /// A refused publish says why, and ending the call ends the driver.
 #[tokio::test(start_paused = true)]
 async fn a_publish_without_the_key_is_refused_by_name_and_end_stops_the_driver() {
-    let keys = keys_for(&[1]);
+    let keys = keys_for(&[2]);
     let (mut a, da) = side("alice", keys);
     let handle = tokio::spawn(da.run());
     spawn_pacer(&a.call, a.pace_rx.take().unwrap());

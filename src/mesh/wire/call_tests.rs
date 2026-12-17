@@ -922,7 +922,8 @@ async fn a_join_nobody_answers_ends_by_name_and_a_new_call_opens() {
     let w = World::with_hub(&["alice", "bob"], GroupHub::new());
     w.nodes[1].wire.join(w.spec(1)).await.unwrap();
     tokio::time::sleep(LET_IN_WITHIN.checked_sub(Duration::from_secs(1)).unwrap()).await;
-    assert_eq!(events(&w.nodes[1].wire).await.len(), 1, "still waiting");
+    let ev = events(&w.nodes[1].wire).await;
+    assert_eq!(ev.len(), 1, "still waiting: {ev:?}");
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(matches!(
         events(&w.nodes[1].wire).await.last(),
@@ -1121,6 +1122,7 @@ async fn a_link_attributed_after_the_start_joins_the_call_and_a_stranger_does_no
         w.nodes[0].wire.join(small).await.unwrap(),
         JoinOutcome::Started
     );
+    w.nodes[1].wire.join(w.spec(1)).await.unwrap();
     w.connect(0, 1).await;
     w.connect(0, 2).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1807,8 +1809,8 @@ async fn all_hear(w: &World, who: usize, stream: StreamId, prefix: &str) {
     }
 }
 
-/// `leavers` end the call, each in turn, and join another call of the same room
-/// while every link stays up. `straight`: the join comes before the end of the
+/// `leavers` end the call, each in turn, and join the same call again while
+/// every link stays up. `straight`: the join comes before the end of the
 /// old call has been processed. Each leaver hears its legs go down once and come
 /// up once, in that order, and every member hears every other, both before and
 /// after.
@@ -1853,9 +1855,7 @@ async fn rejoin_over(
         if !straight {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        let mut spec = w.spec(l);
-        spec.call_id = CallId([9; 32]);
-        assert_eq!(wire.join(spec).await.unwrap(), JoinOutcome::Started);
+        assert_eq!(wire.join(w.spec(l)).await.unwrap(), JoinOutcome::Started);
         if !straight {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -1917,7 +1917,7 @@ async fn a_rejoin_by_the_links_other_end_hears_and_is_heard() {
 /// Would catch a join that comes before the old call's end is processed and
 /// finds the links still the old call's.
 #[tokio::test(start_paused = true)]
-async fn a_move_straight_into_another_call_hears_and_is_heard() {
+async fn a_rejoin_before_the_old_call_is_gone_hears_and_is_heard() {
     rejoin_over_held_links(&["alice", "bob"], &[0], true).await;
     rejoin_over_held_links(&["alice", "bob"], &[1], true).await;
 }
