@@ -1039,6 +1039,9 @@ impl PersistStore {
                                 self.held_withdrawal(&e.vouch, &e.signer).await?
                             }
                             VouchEndHow::Lapsed => None,
+                            // The key's own revocation; none for a removal
+                            // from its person's list.
+                            VouchEndHow::KeyEnded => e.by.map(|r| RowId(r.0)),
                         };
                         out.push(MlsVouchEnd {
                             vouch: RowId(e.vouch.0),
@@ -1046,6 +1049,7 @@ impl PersistStore {
                             how: match e.how {
                                 VouchEndHow::Withdrawn => MlsEndHow::Withdrawn,
                                 VouchEndHow::Lapsed => MlsEndHow::Lapsed,
+                                VouchEndHow::KeyEnded => MlsEndHow::KeyEnded,
                             },
                             by,
                         });
@@ -1219,6 +1223,31 @@ impl PersistStore {
                 .collect();
             MlsRead::Answer(out)
         }))
+    }
+
+    pub(super) async fn mls_uncited_key_endings_impl(
+        &self,
+        room: &str,
+        group: MlsGroupSel,
+        adds: &[String],
+        trees: MlsTrees<'_>,
+    ) -> Result<MlsRead<Vec<RowId>>, PortError> {
+        let gid = Self::mls_room(room)?;
+        let owned = stated(trees);
+        let sel = match &group {
+            MlsGroupSel::Chat => MlsGroup::Chat { gen: GEN },
+            MlsGroupSel::Of(id) => MlsGroup::Of(id),
+        };
+        read(
+            self.engine
+                .mls_uncited_key_endings(&gid, adds, sel, trees_of(trees, owned.as_ref()))
+                .await
+                .map(|ends| {
+                    let rows: std::collections::BTreeSet<[u8; 32]> =
+                        ends.iter().flat_map(|e| &e.cite).map(|r| r.0).collect();
+                    rows.into_iter().map(RowId).collect()
+                }),
+        )
     }
 
     pub(super) async fn mls_device_seated_impl(

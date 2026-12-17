@@ -3100,6 +3100,17 @@ impl StorePort for PersistStore {
         self.mls_roster_heads_impl(room, ask).await
     }
 
+    async fn mls_uncited_key_endings(
+        &self,
+        room: &str,
+        group: crate::store_port::mls::MlsGroupSel,
+        adds: &[String],
+        trees: crate::store_port::mls::MlsTrees<'_>,
+    ) -> Result<crate::store_port::mls::MlsRead<Vec<RowId>>, PortError> {
+        self.mls_uncited_key_endings_impl(room, group, adds, trees)
+            .await
+    }
+
     async fn mls_device_seated(
         &self,
         room: &str,

@@ -2284,6 +2284,18 @@ impl StorePort for MemStore {
         self.mls_backend()?.mls_roster_heads(room, ask).await
     }
 
+    async fn mls_uncited_key_endings(
+        &self,
+        room: &str,
+        group: super::mls::MlsGroupSel,
+        adds: &[String],
+        trees: super::mls::MlsTrees<'_>,
+    ) -> Result<super::mls::MlsRead<Vec<RowId>>, PortError> {
+        self.mls_backend()?
+            .mls_uncited_key_endings(room, group, adds, trees)
+            .await
+    }
+
     async fn mls_device_seated(
         &self,
         room: &str,

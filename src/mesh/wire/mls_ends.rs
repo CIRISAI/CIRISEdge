@@ -257,6 +257,9 @@ impl MlsWire {
         {
             return Ok(None);
         }
+        if self.plan_key_ends(rt, g, &mut plan).await.is_none() {
+            return Ok(None);
+        }
         let Some(voice) = self.plan_voice(rt, &room).await else {
             return Ok(None);
         };
@@ -428,6 +431,29 @@ impl MlsWire {
             }
         }
         rt.rooms.get_mut(&room)?.ends.ask_due = later;
+        Some(())
+    }
+
+    /// Name what ended a key of the tree or of an Add, where this branch does not
+    /// have it yet: without it the Commit stands over that leaf as before.
+    /// `None`: the store waits.
+    async fn plan_key_ends(&self, rt: &mut Rt, g: &RoomGroup, plan: &mut Plan) -> Option<()> {
+        let room = g.room_id().to_owned();
+        let state = self.room_state(rt, &room).await;
+        let sel = g
+            .group_ref()
+            .persist_selector()
+            .map_or(MlsGroupSel::Chat, MlsGroupSel::from);
+        let adds: Vec<String> = plan.adds.iter().map(|a| a.k.device.clone()).collect();
+        let read = self
+            .store
+            .mls_uncited_key_endings(&room, sel, &adds, MlsTrees::Stated(&state))
+            .await;
+        for row in self.ended_read(rt, &room, read)? {
+            if !plan.follows.contains(&row) {
+                plan.follows.push(row);
+            }
+        }
         Some(())
     }
 

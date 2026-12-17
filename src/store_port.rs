@@ -2489,6 +2489,28 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
+    /// **The rows a committer names so that an ended key is ended in its past**
+    /// (CC 5.1): for each device of the group's tree and of `adds` whose key
+    /// was ended by a row the branch does not have yet (its own revocation, a
+    /// landed removal from its person's list), the rows that say so. Ascending,
+    /// each once. [`Self::mls_draft_ends`] then reads that device's vouch at its
+    /// end.
+    ///
+    /// Waits on: persist `Engine::mls_uncited_key_endings`. The default answers
+    /// `Unavailable`.
+    async fn mls_uncited_key_endings(
+        &self,
+        room: &str,
+        group: mls::MlsGroupSel,
+        adds: &[String],
+        trees: mls::MlsTrees<'_>,
+    ) -> Result<mls::MlsRead<Vec<RowId>>, PortError> {
+        let _ = (room, group, adds, trees);
+        Err(PortError::Unavailable(
+            "mls_uncited_key_endings not provided".to_owned(),
+        ))
+    }
+
     /// Whether the device `device` (its key's reference) holds a seat in
     /// `room` now: its key speaks for a member the room's newest roster seats.
     /// A leaf that ended is added again only for such a device (CC 5.1).

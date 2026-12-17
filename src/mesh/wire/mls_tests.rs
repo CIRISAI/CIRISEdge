@@ -611,10 +611,8 @@ impl StorePort for Store {
     }
 
     /// As persist reads it: a withdrawal in the past of the rows the Commit
-    /// will name, or a term over at its instant. A revoked key ends the vouches
-    /// it signed wherever the revocation is held (this double holds no roster
-    /// rows, so it is in no past), and no row of it is named. `parents[0]` is
-    /// the roster head, which is not a row here.
+    /// will name, a key ended there, or a term over at its instant. `parents[0]`
+    /// is the roster head, which is not a row here.
     async fn mls_draft_ends(
         &self,
         _room: &str,
@@ -644,9 +642,9 @@ impl StorePort for Store {
                 matches!(held.get(*r), Some(Facts::Withdraw { iss: i, target })
                     if *target == v && i == iss)
             });
-            let revoked = held
-                .values()
-                .any(|f| matches!(f, Facts::Revoke { ends, .. } if ends.contains(&v)));
+            let revoked = past.iter().any(
+                |r| matches!(held.get(r), Some(Facts::Revoke { ends, .. }) if ends.contains(&v)),
+            );
             let how = if by.is_some() {
                 MlsEndHow::Withdrawn
             } else if revoked {
@@ -745,6 +743,49 @@ impl StorePort for Store {
         }
         out.seats
             .retain(|m| l.seated_by.get(m).is_none_or(|d| packages.contains(d)));
+        Ok(MlsRead::Answer(out))
+    }
+
+    /// The held ends of a key of a tip's stated tree, or of `adds`, that no tip
+    /// has in its past.
+    async fn mls_uncited_key_endings(
+        &self,
+        _room: &str,
+        _group: MlsGroupSel,
+        adds: &[String],
+        trees: MlsTrees<'_>,
+    ) -> Result<MlsRead<Vec<RowId>>, PortError> {
+        self.ledger.lock().unwrap().reads += 1;
+        let rows = self.rows();
+        let named: HashSet<[u8; 32]> = rows
+            .iter()
+            .filter_map(|(_, f)| match f {
+                Facts::Commit(c, _) => Some(c.prev.iter().chain(&c.further_prev).map(|p| p.0)),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let mut devices: HashSet<String> = adds.iter().cloned().collect();
+        let mut past = HashSet::new();
+        for (r, _) in rows
+            .iter()
+            .filter(|(r, f)| matches!(f, Facts::Commit(..)) && !named.contains(r))
+        {
+            past.extend(self.past_of(*r));
+            if let MlsTrees::Stated(state) = trees {
+                devices.extend(state.trees.get(&RowId(*r)).into_iter().flatten().cloned());
+            }
+        }
+        let mut out: Vec<RowId> = rows
+            .iter()
+            .filter(|(r, _)| !past.contains(r))
+            .filter(|(_, f)| {
+                matches!(f, Facts::Revoke { iss, ends, .. }
+                    if !ends.is_empty() && devices.contains(iss))
+            })
+            .map(|(r, _)| RowId(*r))
+            .collect();
+        out.sort_by_key(|r| r.0);
         Ok(MlsRead::Answer(out))
     }
 

@@ -402,7 +402,9 @@ async fn ends_each_welcome_opens_under_its_own_key_package() {
 /// device stays and reads on. Bob ends the key of his second device, with no
 /// row from that device. Would catch: only a withdrawal or a lapse read as an
 /// end, or only a key's own revocation; every leaf of the member removed for
-/// one device's end; the device added back from a package it left behind.
+/// one device's end; the device added back from a package it left behind; a
+/// Commit that removes the leaf and does not name what ended it, so that a
+/// reader finds no reason in its past.
 #[tokio::test]
 async fn ends_one_of_two_devices_removed_goes_and_the_other_reads_on() {
     one_of_two_goes(|w| w.evict("bob", "bob#2")).await;
@@ -426,12 +428,13 @@ async fn one_of_two_goes(end: fn(&World) -> RowId) {
     }
     assert_eq!(b.members().await, vec!["alice", "bob", "bob#2"]);
     w.seat_devices(&["alice", "bob"]);
-    end(&w);
+    let ended_by = end(&w);
     let e = a.epoch().await.unwrap();
     a.tick(0).await;
     assert_eq!(a.epoch().await, Some(e + 1), "the epoch advances");
     assert_eq!(a.members().await, vec!["alice", "bob"]);
     assert_eq!(a.wire.counted(MLS_ENDED_LEAF_REMOVED), 1);
+    assert!(commit_naming(&w, ended_by).is_some(), "it names the end");
     let out = b.tick(0).await;
     assert!(!out.iter().any(|o| matches!(o, MlsOut::Left { .. })));
     same_secret(&a, &b).await;

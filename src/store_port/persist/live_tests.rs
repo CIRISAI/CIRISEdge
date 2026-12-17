@@ -1144,6 +1144,8 @@ pub(crate) struct RealNode {
     /// The 32-byte thumbprint inside the node's identity reference.
     pub(crate) kid: [u8; 32],
     pub(crate) record: Vec<u8>,
+    /// Its route row; empty for a person's or an agent's key: only a node
+    /// carries a transport binding (CC 3.3.6.2).
     pub(crate) route: Vec<u8>,
     /// The engine's own composite signer, for what signs outside the engine.
     pub(crate) signer: Arc<LocalSigner>,
@@ -1213,10 +1215,18 @@ async fn real_node_on(
         cohort_scope: Some("federation".into()),
         ..Default::default()
     };
-    let out = publish_bind(dir.as_ref(), Some(&signer), Some(&signer), &terms)
-        .await
-        .unwrap_or_else(|e| panic!("publish_bind: {} / {e}", e.kind()));
-    assert!(out.landed);
+    let bound = publish_bind(dir.as_ref(), Some(&signer), Some(&signer), &terms).await;
+    let route = if identity_type == "node" {
+        let out = bound.unwrap_or_else(|e| panic!("publish_bind: {} / {e}", e.kind()));
+        assert!(out.landed);
+        out.own_voice.unwrap()
+    } else {
+        assert!(
+            !bound.is_ok_and(|out| out.landed),
+            "only a node's key is given a route"
+        );
+        Vec::new()
+    };
     let Live { store, dir: tmp } = live;
     let kid = thumbprint_of(&key);
     RealNode {
@@ -1227,7 +1237,7 @@ async fn real_node_on(
         seed: link_seed,
         kid,
         record,
-        route: out.own_voice.unwrap(),
+        route,
         signer,
     }
 }
@@ -1327,53 +1337,36 @@ async fn node_one_node_starts_on_the_persist_adapter() {
     m.shutdown(Duration::from_secs(2)).await;
 }
 
-/// #1082: would catch a split home starting on an agent key's route. An
-/// `agent` key whose engine published a transport-bearing self-occurrence
-/// has a usable route through the adapter, and `Mesh::start` refuses it by
-/// name; the adapter reads a node key's own route as `Node`, the agent key's
-/// as `NotANode`, and a route row asked about for another key as `OtherKey`.
+/// #1082: would catch a split home starting on an agent key's route. The store
+/// gives an agent's key no route ([`real_node_on`] asserts the refusal); the
+/// adapter reads a node's own route as `Node`, and asked about for another key
+/// as `OtherKey`. `Mesh::start` refuses a key that reads `NotANode` by name
+/// (`mesh/node/tests.rs`).
 #[tokio::test]
-async fn node_an_agent_keys_own_route_refuses_to_start_on_the_persist_adapter() {
+async fn node_an_agents_key_has_no_route_on_the_persist_adapter() {
     use crate::store_port::TransitKey;
-    let net = MemNet::new(1);
     let n = real_node(0xc3).await;
     let ag = real_node_as(0xc4, "agent").await;
-    let route_row = |r: &[u8]| RowId(EngineRow::of_statement(r).expect("a row id").0);
+    let route = RowId(EngineRow::of_statement(&n.route).expect("a row id").0);
     let at = i64::try_from(now_ms()).unwrap();
-    let me = PeerRef::new(&ag.key);
-    let usable = ag.store.node_route(&me, at).await.expect("a route answer");
+    let held = ag.store.node_route(&PeerRef::new(&ag.key), at).await;
     assert!(
-        matches!(usable, RouteAnswer::Usable { .. }),
-        "the agent key's route reads usable (persist admits it): {usable:?}"
+        !matches!(held, Ok(RouteAnswer::Usable { .. })),
+        "an agent's key has a route: {held:?}"
     );
-    assert_eq!(
-        ag.store
-            .transit_key(&me, &route_row(&ag.route))
-            .await
-            .unwrap(),
-        TransitKey::NotANode
-    );
-    assert_eq!(
-        n.store
-            .transit_key(&PeerRef::new(&n.key), &route_row(&n.route))
-            .await
-            .unwrap(),
-        TransitKey::Node
-    );
-    assert_eq!(
-        n.store
-            .transit_key(&PeerRef::new("urn:test:another"), &route_row(&n.route))
-            .await
-            .unwrap(),
-        TransitKey::OtherKey
-    );
-    let layer = layer_of(&net, &ag);
-    match Mesh::start(mesh_config(&ag, layer, vec![])).await {
-        Err(e @ crate::mesh::node::MeshError::OwnRouteNotNode(_)) => {
-            assert_eq!(e.token(), "mesh_node_own_route_not_node");
-        }
-        Err(e) => panic!("another refusal: {} / {e}", e.token()),
-        Ok(_) => panic!("an agent key's route started"),
+    for (key, reads) in [
+        (n.key.as_str(), TransitKey::Node),
+        (ag.key.as_str(), TransitKey::OtherKey),
+        ("urn:test:another", TransitKey::OtherKey),
+    ] {
+        assert_eq!(
+            n.store
+                .transit_key(&PeerRef::new(key), &route)
+                .await
+                .unwrap(),
+            reads,
+            "{key}"
+        );
     }
 }
 
