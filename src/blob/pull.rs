@@ -561,7 +561,6 @@ impl Holder {
 #[allow(clippy::struct_excessive_bools)]
 struct Pull {
     room: Option<RoomRef>,
-    #[allow(dead_code)]
     origin: Origin,
     state: PState,
     head: Option<PlanHead>,
@@ -729,6 +728,17 @@ impl PullBook {
             .is_some_and(Holder::demoted)
     }
 
+    /// The pulls the store's owed list started and the host has not asked for
+    /// since, in row order.
+    #[must_use]
+    pub fn owed(&self) -> Vec<RowId> {
+        self.pulls
+            .iter()
+            .filter(|(_, p)| p.origin == Origin::Owed)
+            .map(|(r, _)| *r)
+            .collect()
+    }
+
     /// Whether the want `tag` to `peer` is still live: for `row` and `id`.
     #[must_use]
     pub fn want_live(&self, peer: &PeerRef, tag: u32, row: &RowId, id: &BlobId) -> bool {
@@ -860,7 +870,10 @@ impl PullBook {
     }
 
     fn start(&mut self, row: RowId, room: Option<RoomRef>, origin: Origin, out: &mut Vec<PullOut>) {
-        if self.pulls.contains_key(&row) {
+        if let Some(p) = self.pulls.get_mut(&row) {
+            if origin == Origin::Host {
+                p.origin = origin;
+            }
             out.push(PullOut::Count(PULL_JOINED));
             return;
         }
