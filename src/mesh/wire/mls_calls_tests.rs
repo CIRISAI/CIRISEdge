@@ -816,3 +816,64 @@ async fn call_pools_of_many_rooms_fill_in_turn_and_in_full_after_a_call() {
     a.tick(4_100).await;
     assert_eq!(per_room(), [2, 2, 2, 2, 5]);
 }
+
+/// The store reads a round makes for a running call do not grow with the calls the
+/// room has had: after 1, 5 and 20 finished ones each device makes the same.
+///
+/// Would catch: a round that reads for every call group kept.
+#[tokio::test]
+async fn call_rounds_read_the_same_after_many_finished_calls() {
+    let w = world();
+    w.seat_devices(&["alice", "bob", "carol"]);
+    let mut nodes = Vec::new();
+    for name in ["alice", "bob", "carol"] {
+        nodes.push(device(&w, name).await);
+    }
+    let mut now = 10_000;
+    let mut calls = 0u8;
+    let mut seen = Vec::new();
+    for finished in [1u8, 5, 20] {
+        loop {
+            calls += 1;
+            let call = CallId([calls; 32]);
+            let v = nodes[0]
+                .wire
+                .start_call_group(&room(), call, NOW)
+                .await
+                .unwrap();
+            for n in &nodes[1..] {
+                n.wire.enter_call(&room(), call, NOW).await.unwrap();
+                nodes[0]
+                    .wire
+                    .call_add(&room(), &call, &n.name, &n.name, now)
+                    .await
+                    .unwrap();
+            }
+            for n in &nodes {
+                n.tick(now).await;
+            }
+            assert_eq!(members_of(&v), ["alice", "bob", "carol"], "call {calls}");
+            now += 10_000;
+            let over = calls <= finished;
+            if !over {
+                // This one runs: everybody has settled, and reads again.
+                for n in &nodes {
+                    n.tick(now).await;
+                }
+                let before = w.reads();
+                for n in &nodes {
+                    n.tick(now).await;
+                }
+                seen.push(w.reads() - before);
+            }
+            for n in &nodes {
+                n.wire.leave_call(&room(), &call).await;
+            }
+            if !over {
+                break;
+            }
+        }
+    }
+    println!("store reads of one round of three devices after 1, 5, 20 calls: {seen:?}");
+    assert_eq!(seen, vec![seen[0]; 3]);
+}

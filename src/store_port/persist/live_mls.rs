@@ -911,6 +911,52 @@ async fn persist_adapter_the_interim_reads_list_by_group_and_by_spend() {
     );
 }
 
+/// Calls that are over cost a read of a running call's group nothing: once their
+/// rows were seen, only the group's own Commit is loaded, after one finished call
+/// and after five.
+///
+/// Would catch: a call that gets slower with every call its room has had.
+#[tokio::test]
+async fn persist_adapter_finished_calls_are_not_loaded_again_for_a_running_one() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let w = world(0x7a).await;
+    let call = |n: u8| GroupRef::Call {
+        room: w.text.clone(),
+        call: CallId([n; 32]),
+    };
+    let (store, text) = (&w.p.store, w.text.as_str());
+    let loads = |g: GroupRef| async move {
+        let before = store.commit_groups.loaded.load(Relaxed);
+        let page = store
+            .mls_commits_after(text, MlsGroupSel::from(g.persist_selector().unwrap()), None)
+            .await
+            .unwrap();
+        (
+            page.items.len(),
+            store.commit_groups.loaded.load(Relaxed) - before,
+        )
+    };
+    let running = mls_commits(&call(0), 1).await;
+    w.commit(&w.sa, &call(0), &running[0], None, vec![], vec![])
+        .await;
+    let mut finished = 0;
+    for upto in [1u8, 5] {
+        while finished < upto {
+            finished += 1;
+            let m = mls_commits(&call(finished), 1).await;
+            w.commit(&w.sa, &call(finished), &m[0], None, vec![], vec![])
+                .await;
+        }
+        assert_eq!(loads(call(0)).await.0, 1);
+        assert_eq!(loads(call(0)).await, (1, 1), "{finished} finished calls");
+    }
+    assert_eq!(
+        loads(call(3)).await,
+        (1, 1),
+        "a finished call is still read"
+    );
+}
+
 /// Would catch (CC M12): a last-resort package read as spent by the Commit
 /// that used it, or dropped from the device's unspent list. Persist 62.0.5
 /// never spends one, so it stays listed, alone and beside an ordinary

@@ -6,7 +6,7 @@
 //! cannot come from edge. A reading that waits on a row not held is
 //! [`MlsRead::Waits`], never a "no".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ciris_persist::ask::mls::{
     MlsError, MlsGroup, MlsState as EngineState, PresentedVouch, Trees, VouchEndHow,
@@ -439,6 +439,40 @@ fn bytes_of(row: &PRow, key: &str) -> Option<Vec<u8>> {
         .map(<[u8]>::to_vec)
 }
 
+/// A room and an MLS group of it.
+type GroupAt = (String, [u8; 32]);
+
+/// The room and the MLS group of each Commit row read so far, `None` for a row that
+/// states no group. A row never changes, so a read for one group loads its own rows
+/// and those not seen before, however many calls the rooms have had.
+#[derive(Default)]
+pub(super) struct CommitGroups {
+    of: std::sync::Mutex<HashMap<[u8; 32], Option<GroupAt>>>,
+    /// The Commit rows loaded, in all.
+    pub(super) loaded: std::sync::atomic::AtomicU64,
+}
+
+impl CommitGroups {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], Option<GroupAt>>> {
+        self.of
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The room a Commit row is placed at and the MLS group it is of; `None` where it
+/// names none.
+fn commit_group(p: &PRow) -> Option<GroupAt> {
+    let m = p.mls.commit_mls.filter(|_| is_assertion(p))?;
+    let room = room_text_of(p)?;
+    let group = match &p.mls.call {
+        Some(c) => pm::mls_call_group_id(&room, c, m.gen),
+        None => pm::mls_group_id(&room, m.gen),
+    }
+    .ok()?;
+    Some((room, group))
+}
+
 /// The room a row is placed at (`community_id` or `family_id`).
 fn room_text_of(row: &PRow) -> Option<String> {
     text_of(row, "community_id").or_else(|| text_of(row, "family_id"))
@@ -590,27 +624,30 @@ impl PersistStore {
             .await
             .map_err(unavailable)?;
         held.sort_unstable();
+        let here = (room.to_owned(), want);
+        // Rows known to be of another group are not loaded again.
+        held.retain(|id| {
+            self.commit_groups
+                .lock()
+                .get(&id.0)
+                .is_none_or(|g| g.as_ref() == Some(&here))
+        });
         let mut items = Vec::new();
         for id in &held {
+            self.commit_groups
+                .loaded
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(mut p) = self.load_prow(id).await? else {
                 continue;
             };
-            if !is_assertion(&p) || room_text_of(&p).as_deref() != Some(room) {
-                continue;
-            }
             mls_derive(&mut p);
-            let Some(m) = p.mls.commit_mls else {
+            let of = commit_group(&p);
+            let ours = of.as_ref() == Some(&here);
+            self.commit_groups.lock().insert(id.0, of);
+            let Some(m) = p.mls.commit_mls.filter(|_| ours) else {
                 continue;
             };
-            let derived = match &p.mls.call {
-                Some(c) => pm::mls_call_group_id(room, c, m.gen),
-                None => pm::mls_group_id(room, m.gen),
-            }
-            .map_err(unavailable)?;
-            if derived != want {
-                continue;
-            }
-            let stated = p.mls.call.is_some().then_some(derived);
+            let stated = p.mls.call.is_some().then_some(want);
             let Some(message) = bytes_of(&p, "message") else {
                 continue;
             };

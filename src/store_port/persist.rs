@@ -261,6 +261,7 @@ pub struct PersistStore {
     destination_ambiguous: AtomicU64,
     get_for_peer_unservable: AtomicU64,
     blobs: blobs::BlobState,
+    commit_groups: mls::CommitGroups,
 }
 
 /// Counters the adapter keeps.
@@ -321,6 +322,7 @@ impl PersistStore {
             destination_ambiguous: AtomicU64::new(0),
             get_for_peer_unservable: AtomicU64::new(0),
             blobs: blobs::BlobState::default(),
+            commit_groups: mls::CommitGroups::default(),
         }
     }
 
