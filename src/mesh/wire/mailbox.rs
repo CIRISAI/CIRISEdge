@@ -131,12 +131,17 @@ pub const MEMBER_RETRY_MS: u64 = 30_000;
 /// How long after the store could not say whether a link's peer answers for a
 /// claimed recipient id the question is put again.
 pub const CLAIM_RETRY_MS: u64 = 5_000;
-/// How long after the store said a link's peer does NOT answer for a claimed
-/// recipient id the question is put again (an owner binding may land later).
+/// How long after the store first said a link's peer does NOT answer for a
+/// claimed recipient id the question may be put again: the row that ties the
+/// key to the peer's node often lands a moment later (CIRISEdge#1164). Each
+/// further refusal doubles the wait, up to [`CLAIM_REFUSED_RETRY_MS`].
+pub const CLAIM_REFUSED_FIRST_RETRY_MS: u64 = 1_000;
+/// The longest wait after a refused claim. On a store that changes all the
+/// time a false claim costs one read per this long, after the first few.
 pub const CLAIM_REFUSED_RETRY_MS: u64 = 30_000;
 /// The least time between two store reads for one claim honoured unchecked
 /// (the store held nothing about the id). It is put to the store again only
-/// after the store has CHANGED since its last answer: once the key's record
+/// after the store has CHANGED since it was last asked: once the key's record
 /// or the room's rows land, the claim is proven or refused like any other. On
 /// a store that does not change, a held link costs no read.
 pub const CLAIM_UNVERIFIED_RECHECK_MS: u64 = 60_000;
@@ -288,18 +293,28 @@ pub enum Claim {
     Unknown,
 }
 
+/// One question put to the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Question {
+    /// When it was asked.
+    at: u64,
+    /// The store's change count then. The answer may miss a row stored after
+    /// it, so a wait for a change counts from here, not from the answer.
+    seen: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClaimState {
-    /// Asked at this time, no answer yet.
-    Pending(u64),
+    /// Asked, no answer yet.
+    Pending(Question),
     /// The store said the peer answers for the id.
     Proven,
     /// Honoured unchecked (the store held nothing about the id): ask again
     /// from `at`, once the store has changed from `seen` (`None`: the store
     /// could not say, so ask at `at` whatever it holds).
     Unverified { at: u64, seen: Option<u64> },
-    /// Honoured unchecked and being asked again (asked at this time).
-    Rechecking(u64),
+    /// Honoured unchecked and being asked again.
+    Rechecking(Question),
     /// Not proven: ask again from `at`, once the store has changed from
     /// `seen` (`None`: the store could not say, so ask at `at`).
     Retry { at: u64, seen: Option<u64> },
@@ -328,8 +343,11 @@ pub struct MailWire {
     claims: HashMap<LinkHandle, Vec<[u8; RECIPIENT_LEN]>>,
     /// The store's word on each claim. The core is told only the proven ones.
     claim_state: HashMap<(LinkHandle, [u8; RECIPIENT_LEN]), ClaimState>,
-    /// Claims the store refused, so a repeated refusal is counted once.
-    claim_refused: HashSet<(LinkHandle, [u8; RECIPIENT_LEN])>,
+    /// Claims the store refused, each with the wait its last refusal set. A
+    /// repeated refusal is counted once and doubles the wait. An entry ends
+    /// when the claim is honoured or withdrawn, or the link closes; sending
+    /// the same claim again leaves it as it is.
+    claim_refused: HashMap<(LinkHandle, [u8; RECIPIENT_LEN]), u64>,
     /// The store's change count, as the runtime last told it: an answer the
     /// store gave is not asked for again until this moves.
     store_gen: u64,
@@ -361,7 +379,7 @@ impl MailWire {
             asks: HashMap::new(),
             claims: HashMap::new(),
             claim_state: HashMap::new(),
-            claim_refused: HashSet::new(),
+            claim_refused: HashMap::new(),
             store_gen: 0,
             hold_opt_out: false,
             wake: None,
@@ -521,8 +539,8 @@ impl MailWire {
 
     /// The store's change count (any number that moves when a statement is
     /// stored). A claim the store answered "not this peer's" or "nothing held
-    /// about it" is asked again only after this moves: the answer cannot
-    /// change on a store that has not.
+    /// about it" is asked again only after this moves from what it was when the
+    /// question was put: the answer cannot change on a store that has not.
     pub fn store_changed_to(&mut self, count: u64) {
         self.store_gen = count;
     }
@@ -548,21 +566,25 @@ impl MailWire {
                 let due = match state {
                     None => true,
                     Some(ClaimState::Proven) => false,
-                    Some(ClaimState::Pending(t) | ClaimState::Rechecking(t)) => {
-                        now_ms.saturating_sub(t) >= MEMBER_ASK_TIMEOUT_MS
+                    Some(ClaimState::Pending(q) | ClaimState::Rechecking(q)) => {
+                        now_ms.saturating_sub(q.at) >= MEMBER_ASK_TIMEOUT_MS
                     }
                     Some(ClaimState::Retry { at, seen } | ClaimState::Unverified { at, seen }) => {
                         at <= now_ms && seen != Some(self.store_gen)
                     }
                 };
                 if due {
+                    let question = Question {
+                        at: now_ms,
+                        seen: self.store_gen,
+                    };
                     // A claim honoured unchecked stays honoured while it is
                     // asked about again.
                     let asking = match state {
                         Some(ClaimState::Unverified { .. } | ClaimState::Rechecking(_)) => {
-                            ClaimState::Rechecking(now_ms)
+                            ClaimState::Rechecking(question)
                         }
-                        _ => ClaimState::Pending(now_ms),
+                        _ => ClaimState::Pending(question),
                     };
                     self.claim_state.insert((link, id), asking);
                     out.push(ClaimAsk {
@@ -594,7 +616,7 @@ impl MailWire {
         self.claim_state
             .retain(|(l, r), _| *l != link || ids.contains(r));
         self.claim_refused
-            .retain(|(l, r)| *l != link || ids.contains(r));
+            .retain(|(l, r), _| *l != link || ids.contains(r));
         self.claims.insert(link, ids);
         self.tell_proven(link, now_ms);
     }
@@ -619,6 +641,10 @@ impl MailWire {
             self.claim_state.get(&(link, id)),
             Some(ClaimState::Unverified { .. } | ClaimState::Rechecking(_))
         );
+        let seen = match self.claim_state.get(&(link, id)) {
+            Some(ClaimState::Pending(q) | ClaimState::Rechecking(q)) => q.seen,
+            _ => self.store_gen,
+        };
         match holds {
             Claim::Holds => {
                 self.claim_state.insert((link, id), ClaimState::Proven);
@@ -635,7 +661,7 @@ impl MailWire {
                     (link, id),
                     ClaimState::Unverified {
                         at: now_ms.saturating_add(CLAIM_UNVERIFIED_RECHECK_MS),
-                        seen: Some(self.store_gen),
+                        seen: Some(seen),
                     },
                 );
                 self.claim_refused.remove(&(link, id));
@@ -645,14 +671,19 @@ impl MailWire {
                 }
             }
             Claim::Refused => {
+                let before = self.claim_refused.get(&(link, id)).copied();
+                let wait = before.map_or(CLAIM_REFUSED_FIRST_RETRY_MS, |w| {
+                    w.saturating_mul(2).min(CLAIM_REFUSED_RETRY_MS)
+                });
+                self.claim_refused.insert((link, id), wait);
                 self.claim_state.insert(
                     (link, id),
                     ClaimState::Retry {
-                        at: now_ms.saturating_add(CLAIM_REFUSED_RETRY_MS),
-                        seen: Some(self.store_gen),
+                        at: now_ms.saturating_add(wait),
+                        seen: Some(seen),
                     },
                 );
-                if self.claim_refused.insert((link, id)) {
+                if before.is_none() {
                     self.host.count(TOKEN_CLAIM_REFUSED);
                 }
                 if was_honoured {
@@ -782,7 +813,7 @@ impl MailWire {
         self.asks.retain(|(l, _), _| *l != link);
         self.claims.remove(&link);
         self.claim_state.retain(|(l, _), _| *l != link);
-        self.claim_refused.retain(|(l, _)| *l != link);
+        self.claim_refused.retain(|(l, _), _| *l != link);
         if known {
             let a = self.core.on(MailEvent::LinkClosed { link, now_ms });
             self.apply(a);
@@ -1054,9 +1085,9 @@ mod tests {
     /// what a seat held for it). A link's `SealedRecipients` is a claim: the
     /// store is asked, and until it proves the claim an envelope for that id
     /// is held, not sent to the claimant. A refused claim is never honoured
-    /// and is asked again only after `CLAIM_REFUSED_RETRY_MS` AND a change of
-    /// the store (a refusal cannot change on a store that has not); a proven
-    /// one drains the held envelope to the link.
+    /// and is asked again only after its wait AND a change of the store (a
+    /// refusal cannot change on a store that has not); a second refusal
+    /// doubles the wait; a proven claim drains the held envelope to the link.
     #[test]
     #[allow(clippy::too_many_lines)]
     fn a_claimed_recipient_id_is_honoured_only_when_the_store_proves_it() {
@@ -1115,18 +1146,23 @@ mod tests {
                 .count()
         };
         assert_eq!(refused(&host), 1);
-        assert!(w.claim_asks(14 + CLAIM_REFUSED_RETRY_MS - 1).is_empty());
-        // The wait is over but the store has not changed: no read.
+        // The wait is over but the store has not changed: no read, however
+        // long it stays so.
+        assert!(w.claim_asks(14 + CLAIM_REFUSED_FIRST_RETRY_MS).is_empty());
         assert!(w.claim_asks(14 + CLAIM_REFUSED_RETRY_MS).is_empty());
+        // Changed, but the wait is not over: no read.
         w.store_changed_to(1);
-        let again = w.claim_asks(14 + CLAIM_REFUSED_RETRY_MS);
+        assert!(w
+            .claim_asks(14 + CLAIM_REFUSED_FIRST_RETRY_MS - 1)
+            .is_empty());
+        let again = w.claim_asks(14 + CLAIM_REFUSED_FIRST_RETRY_MS);
         assert_eq!(
             again.len(),
             1,
             "asked again after the refusal's wait, the store having changed"
         );
         // Refused again: not counted twice.
-        let t = 15 + CLAIM_REFUSED_RETRY_MS;
+        let t = 15 + CLAIM_REFUSED_FIRST_RETRY_MS;
         w.handle(
             MailInput::Claim {
                 link: LinkHandle(2),
@@ -1136,14 +1172,15 @@ mod tests {
             t,
         );
         assert_eq!(refused(&host), 1);
-        // The first envelope's 60 s are nearly over: another is sent and held.
+        // Another envelope is sent and held with the first.
         w.handle(routed(1, None, sealed(3, 9)), t);
         assert_eq!(sent_to_2(&mut rxs), 0);
         // The owner binding lands and the store proves it: the held envelope
         // goes to the link.
-        let t2 = t + CLAIM_REFUSED_RETRY_MS;
+        let t2 = t + 2 * CLAIM_REFUSED_FIRST_RETRY_MS;
         assert!(w.claim_asks(t2).is_empty(), "the store has not changed");
         w.store_changed_to(2);
+        assert!(w.claim_asks(t2 - 1).is_empty(), "the wait has doubled");
         assert_eq!(w.claim_asks(t2).len(), 1);
         w.handle(
             MailInput::Claim {
@@ -1153,7 +1190,7 @@ mod tests {
             },
             t2 + 1,
         );
-        assert_eq!(sent_to_2(&mut rxs), 1, "the proven claim drains the mail");
+        assert_eq!(sent_to_2(&mut rxs), 2, "the proven claim drains the mail");
         assert!(host.counts.lock().unwrap().contains(&TOKEN_CLAIM_PROVEN));
         assert!(
             w.claim_asks(t2 + 10_000_000).is_empty(),
@@ -1180,6 +1217,142 @@ mod tests {
             t2 + 4,
         );
         assert_eq!(sent_to_2(&mut rxs), 0);
+    }
+
+    const KEY: [u8; 32] = [9; 32];
+
+    /// Link 2's peer claims `ids`.
+    fn claims(w: &mut MailWire, ids: &[[u8; 32]], at: u64) {
+        let recipients = ids.to_vec();
+        w.handle(
+            routed(
+                2,
+                Some("peer-claimant"),
+                Frame::SealedRecipients { recipients },
+            ),
+            at,
+        );
+    }
+
+    /// The store's answer about link 2 and `KEY`.
+    fn answer(w: &mut MailWire, holds: Claim, at: u64) {
+        let (link, id) = (LinkHandle(2), KEY);
+        w.handle(MailInput::Claim { link, id, holds }, at);
+    }
+
+    /// Send a `RoomBody` for `KEY`: what became of it at once, and how many
+    /// frames went to link 2.
+    fn room_body(
+        w: &mut MailWire,
+        host: &Host,
+        rxs: &mut HashMap<u64, Rx>,
+        n: u8,
+        at: u64,
+    ) -> (Vec<SendOutcome>, usize) {
+        host.outcomes.lock().unwrap().clear();
+        w.handle(
+            MailInput::Send {
+                id: [n; 16],
+                recipient: KEY,
+                ttl_s: 45,
+                scope: SealedScope::RoomBody,
+                bytes: Arc::from(vec![1u8; 4]),
+            },
+            at,
+        );
+        let mut sent = 0;
+        while let Ok(f) = rxs.get_mut(&2).unwrap().try_recv() {
+            sent += usize::from(matches!(f, Frame::Sealed { .. }));
+        }
+        (host.outcomes.lock().unwrap().clone(), sent)
+    }
+
+    /// Catches an answer to a first call that is lost for 30 s
+    /// (CIRISEdge#1164): the claim of the caller's room key is refused, and
+    /// the row that ties the key to its node lands 300 ms later. With the
+    /// runtime asking once a second, a `RoomBody` gets through within 2 s.
+    #[test]
+    fn a_room_body_gets_through_soon_after_the_row_that_proves_the_claim() {
+        let (mut w, host, mut rxs) = wire(MailboxConfig::for_node(true, false), &[2]);
+        claims(&mut w, &[KEY], 10);
+        assert_eq!(w.claim_asks(10).len(), 1);
+        answer(&mut w, Claim::Refused, 10);
+        let (out, sent) = room_body(&mut w, &host, &mut rxs, 1, 20);
+        assert_eq!((out, sent), (vec![SendOutcome::NoRoute], 0));
+        // 310 ms: the row lands.
+        w.store_changed_to(1);
+        // The runtime's tick, at its worst place: just before the wait ends.
+        let mut now = 9 + CLAIM_REFUSED_FIRST_RETRY_MS;
+        while w.claim_asks(now).is_empty() {
+            now += 1_000;
+            assert!(now < 60_000, "never asked again");
+        }
+        assert!(now <= 2_010, "asked again at {now} ms");
+        answer(&mut w, Claim::Holds, now);
+        let (out, sent) = room_body(&mut w, &host, &mut rxs, 2, now);
+        assert_eq!((out, sent), (vec![], 1), "sent on the link");
+    }
+
+    /// Catches a row that is missed because it was stored between the
+    /// question and its answer: the store changed after it was asked, so the
+    /// answer may be older than the row, and no later change is needed. The
+    /// same for a claim honoured unchecked.
+    #[test]
+    fn a_row_stored_between_a_claims_question_and_its_answer_is_not_missed() {
+        let first = CLAIM_REFUSED_FIRST_RETRY_MS;
+        for (holds, wait) in [
+            (Claim::Refused, first),
+            (Claim::Unverifiable, CLAIM_UNVERIFIED_RECHECK_MS),
+        ] {
+            let (mut w, _host, _rxs) = wire(MailboxConfig::for_node(true, false), &[2]);
+            claims(&mut w, &[KEY], 10);
+            w.store_changed_to(7);
+            assert_eq!(w.claim_asks(10).len(), 1);
+            w.store_changed_to(8);
+            answer(&mut w, holds, 20);
+            assert!(w.claim_asks(19 + wait).is_empty());
+            assert_eq!(w.claim_asks(20 + wait).len(), 1, "{holds:?}");
+            // Asked at count 8 and nothing stored since: not asked again.
+            answer(&mut w, holds, 21 + wait);
+            assert!(w.claim_asks(u64::MAX).is_empty(), "{holds:?}");
+        }
+    }
+
+    /// Catches a peer that gets cheap questions out of a false claim: the
+    /// store changes all the time and the peer sends its list again every
+    /// second. In ten minutes the store is asked 24 times: at 0, 1, 3, 7, 15
+    /// and 31 s, then once per 30 s (a fixed wait of 30 s asked 20 times).
+    /// The waits start over only once the claim was proven or withdrawn.
+    #[test]
+    fn a_false_claim_on_a_busy_store_costs_a_bounded_number_of_questions() {
+        let (mut w, host, _rxs) = wire(MailboxConfig::for_node(true, false), &[2]);
+        let mut asked = Vec::new();
+        for s in 0..600u64 {
+            w.store_changed_to(s + 1);
+            claims(&mut w, &[KEY], s * 1_000);
+            if !w.claim_asks(s * 1_000).is_empty() {
+                asked.push(s);
+                answer(&mut w, Claim::Refused, s * 1_000);
+            }
+        }
+        assert_eq!(asked[..7], [0, 1, 3, 7, 15, 31, 61]);
+        assert_eq!(asked.len(), 24);
+        let refused = |h: &Host| {
+            let c = h.counts.lock().unwrap();
+            c.iter().filter(|t| **t == TOKEN_CLAIM_REFUSED).count()
+        };
+        assert_eq!(refused(&host), 1, "one false claim, counted once");
+        // Withdrawn and made again: a new claim, with the first wait.
+        claims(&mut w, &[], 600_000);
+        claims(&mut w, &[KEY], 600_000);
+        assert_eq!(w.claim_asks(600_000).len(), 1);
+        answer(&mut w, Claim::Refused, 600_000);
+        assert_eq!(refused(&host), 2);
+        w.store_changed_to(1_000);
+        let again = 600_000 + CLAIM_REFUSED_FIRST_RETRY_MS;
+        assert_eq!(w.claim_asks(again).len(), 1);
+        answer(&mut w, Claim::Holds, again);
+        assert!(w.claim_refused.is_empty(), "proven: no wait is kept");
     }
 
     /// Catches a room id announced before the store says the peer is a

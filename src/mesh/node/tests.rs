@@ -1816,6 +1816,77 @@ async fn node_a_sealed_envelope_goes_through_the_mailbox_and_is_delivered_once()
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
+/// Catches a first call's answer lost for 30 s (CIRISEdge#1164): the caller's
+/// room key is claimed before the row that ties it to the caller's node is
+/// here, so the claim is refused. The row lands a moment later, and a
+/// `RoomBody` must get through in seconds: the running node asks again by
+/// itself, with no new link and no new claim.
+#[tokio::test]
+async fn node_a_room_body_gets_through_soon_after_a_refused_claim_is_proven() {
+    use crate::store_port::{NodeStanding, RoomMember, RowId};
+    let net = MemNet::new(5);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let (key, room) = ([0x77u8; RECIPIENT_LEN], [0x66u8; 32]);
+    let node = crate::store_port::peer_thumbprint(&b.me).unwrap();
+    a.store.set_room_of_key(key, Some(room));
+    a.store.set_node_member(room, node, NodeStanding::NotMember);
+    let log = Arc::new(MailLog::default());
+    let mut cb = config(&b, b.layer.clone(), vec![a.dest]);
+    cb.wire.mail_host = Some(log.clone());
+    let ma = Mesh::start(config(&a, a.layer.clone(), vec![b.dest]))
+        .await
+        .unwrap();
+    let mb = Mesh::start(cb).await.unwrap();
+    mb.set_identity_recipients(vec![key]).unwrap();
+    eventually("the claim is refused", || async {
+        totals(&ma, crate::mesh::wire::mailbox::TOKEN_CLAIM_REFUSED) == 1
+    })
+    .await;
+    let send = |n: u8| {
+        let body: Arc<[u8]> = Arc::from(&b"answered"[..]);
+        ma.send_sealed([n; 16], key, 45, SealedScope::RoomBody, body)
+            .unwrap();
+    };
+    send(1);
+    eventually("no route while it is refused", || async {
+        totals(&ma, crate::mesh::mailbox::TOKEN_ROOM_BODY_NO_ROUTE) == 1
+    })
+    .await;
+    // The row lands.
+    let member = RoomMember::Member {
+        identity: "m".into(),
+        verifying_key: vec![1, 2, 3],
+        over: [7; 32],
+    };
+    a.store.set_node_member(
+        room,
+        node,
+        NodeStanding::Through {
+            binding: RowId([5; 32]),
+            member,
+            signing_key: None,
+        },
+    );
+    ma.store_changed();
+    let landed = std::time::Instant::now();
+    for n in 2..=20u8 {
+        send(n);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if !log.delivered.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    assert!(
+        !log.delivered.lock().unwrap().is_empty(),
+        "still no route {:?} after the row",
+        landed.elapsed()
+    );
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
 /// A link layer that reports every link as one hop, so the shaping book
 /// finds it shapeable. Everything else is the in-memory layer's.
 pub(crate) struct OneHop {
