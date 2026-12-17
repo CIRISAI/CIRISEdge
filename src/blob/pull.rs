@@ -1926,11 +1926,18 @@ impl PullBook {
         }
         // A full batch goes at once; a short one goes when nothing is out to
         // fill it (the in-flight cap counts verified chunks, so waiting for a
-        // full batch could wait for ever).
-        let busy = p
-            .chunks
-            .values()
-            .any(|c| c.stage == Stage::Open && !c.wants.is_empty());
+        // full batch could wait for ever). A want held at the receive gate, or
+        // one whose holder went quiet, fills nothing: were it waited for, two
+        // devices of one person could each have the chunk the other needs, and
+        // neither would store it and say so (CIRISEdge#1153).
+        let busy = p.chunks.values().any(|c| {
+            c.stage == Stage::Open
+                && c.wants.iter().any(|(q, tag)| {
+                    self.tags
+                        .get(&(q.clone(), *tag))
+                        .is_some_and(|t| !t.held && !t.rewanted)
+                })
+        });
         if verified.len() < batch_cap.min(k) && busy {
             return;
         }
