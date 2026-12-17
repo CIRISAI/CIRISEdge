@@ -83,6 +83,12 @@ impl MediaTable {
         let (d, _) = self.beside.iter().find(|(_, e)| e.link == link)?;
         self.link_to(d)
     }
+    /// The path of `link`, unknown when it came up, is this.
+    pub fn path_known(&mut self, link: LinkHandle, path: PathKind) {
+        for e in self.by_dest.values_mut().filter(|e| e.link == link) {
+            e.path = path;
+        }
+    }
 
     /// Whether a link to `dest` is still kept beside the one in use.
     #[must_use]

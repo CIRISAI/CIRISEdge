@@ -967,3 +967,55 @@ async fn a_standing_change_the_full_inbox_cannot_take_still_asks_again() {
     pass(10).await;
     assert_eq!(r.proposes(), 1);
 }
+
+/// Catches a link that came up before the peer's route and stays relayed for
+/// good: its path is read again on the timer, and at once when a route lands.
+#[tokio::test(start_paused = true)]
+async fn an_unknown_path_is_read_again_on_the_timer_and_when_a_route_lands() {
+    for lands in [false, true] {
+        let r = rig(DirectConfig::default(), PathKind::Unknown);
+        r.store.set_may_show(peer(1), MayShow::Yes);
+        r.wire.attributed(link(1), peer(1), true, Some(DEST));
+        pass(10).await;
+        assert_eq!(r.proposes(), 0);
+        *r.layer
+            .path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = FWD;
+        if lands {
+            r.wire.route_landed();
+            pass(10).await;
+        } else {
+            pass(PATH_READ_SOON_MS).await;
+        }
+        assert_eq!(r.proposes(), 1, "lands: {lands}");
+    }
+}
+
+/// Catches a network change that waits out the old network's failure, and one
+/// lost to a full inbox.
+#[tokio::test(start_paused = true)]
+async fn a_network_change_the_full_inbox_cannot_take_still_ends_the_wait() {
+    for full in [false, true] {
+        let r = rig(DirectConfig::default(), FWD);
+        r.store.set_may_show(peer(1), MayShow::Yes);
+        r.wire.attributed(link(1), peer(1), true, Some(DEST));
+        pass(10).await;
+        r.wire.link_event(LinkEvent::DirectFailed {
+            link: link(1),
+            failure: DirectFailure::PunchFailed,
+            proposed: true,
+            punch: PunchStats::default(),
+        });
+        pass(120_000).await;
+        assert_eq!(r.proposes(), 1, "a failed punch waits an hour");
+        if full {
+            for _ in 0..64 {
+                r.wire.closed(link(99));
+            }
+        }
+        r.wire.network_changed();
+        pass(DirectConfig::default().network_spread_ms + 10).await;
+        assert_eq!(r.proposes(), 2, "full: {full}");
+    }
+}

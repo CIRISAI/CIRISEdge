@@ -1589,3 +1589,36 @@ fn a_peer_back_on_a_new_link_and_a_try_the_change_broke_start_afresh() {
     let cooled = d.cfg.peer_cooldown_ms + COOLDOWN_MARGIN_MS;
     assert!(until(&d, 1) <= cooled + 10, "{}", until(&d, 1));
 }
+
+/// CIRISEdge#1149. Catches a link whose path was unknown when it came up and
+/// that is never proposed on: the route lands later, and the path is read once
+/// and for all only at attribution.
+#[test]
+fn a_link_whose_path_is_learned_later_is_proposed_on() {
+    let mut d = DirectLinks::new(cfg());
+    let a = d.on(attr(1, 1, true, PathKind::Unknown, 0));
+    assert!(asks(&a).is_empty());
+    assert_eq!(d.why(&peer(1)), Some(NotDirect::PathUnknown));
+    let read = |path, now_ms| DirectEvent::PathRead {
+        link: h(1),
+        path,
+        now_ms,
+    };
+    let a = d.on(read(PathKind::Unknown, 2_000));
+    assert_eq!(count(&a, PATH_LEARNED), 0);
+    let a = d.on(read(FWD, 4_000));
+    assert_eq!(count(&a, PATH_LEARNED), 1);
+    assert_eq!(asks(&a), vec![peer(1)]);
+    let a = d.on(answer(1, Standing::Yes, 4_001));
+    assert_eq!(proposes(&a), vec![h(1)]);
+    // Known, it is never overwritten by a later read.
+    assert_eq!(
+        count(&d.on(read(PathKind::Neighbour, 5_000)), PATH_LEARNED),
+        0
+    );
+    // A neighbour's link has nothing to move.
+    let mut d = DirectLinks::new(cfg());
+    d.on(attr(1, 1, true, PathKind::Unknown, 0));
+    assert!(asks(&d.on(read(PathKind::Neighbour, 2_000))).is_empty());
+    assert_eq!(d.why(&peer(1)), Some(NotDirect::Neighbour));
+}

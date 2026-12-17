@@ -205,11 +205,13 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `direct_link_off_no_facilitator` | `src/mesh/direct.rs` |
 | `direct_link_retired_no_standing` | `src/mesh/direct.rs` |
 | `direct_link_retired_stalled` | `src/mesh/direct.rs` |
+| `direct_link_retired_standing_waiting` | `src/mesh/direct.rs` |
 | `direct_link_seen_direct` | `src/mesh/direct.rs` |
 | `direct_link_seen_forwarded` | `src/mesh/direct.rs` |
 | `direct_link_seen_neighbour` | `src/mesh/direct.rs` |
 | `direct_link_seen_unknown` | `src/mesh/direct.rs` |
 | `direct_links_full` | `src/mesh/direct.rs` |
+| `direct_path_learned` | `src/mesh/direct.rs` |
 | `direct_peer_links_full` | `src/mesh/direct.rs` |
 | `direct_peers_full` | `src/mesh/direct.rs` |
 | `direct_proposal_stale` | `src/mesh/direct.rs` |
@@ -229,6 +231,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `direct_standing_waiting` | `src/mesh/direct.rs` |
 | `direct_up` | `src/mesh/path_events.rs` |
 | `direct_wait_peer_cooldown` | `src/mesh/direct.rs` |
+| `direct_wake_network` | `src/mesh/direct.rs` |
+| `direct_wake_standing` | `src/mesh/direct.rs` |
 | `direct_wire_answer_failed` | `src/mesh/wire/direct.rs` |
 | `direct_wire_inbox_full` | `src/mesh/wire/direct.rs` |
 | `direct_wire_not_yet_as_reject` | `src/mesh/wire/direct.rs` |
@@ -989,4 +993,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-980 tokens.
+984 tokens.

@@ -305,6 +305,7 @@ enum WireIn {
         peer: Option<PeerRef>,
     },
     NetworkChanged,
+    RouteLanded,
     ProposeRefused {
         link: LinkHandle,
     },
@@ -324,6 +325,8 @@ pub struct DirectWire {
     missed: Arc<Notify>,
     /// Set for a network change the full inbox could not take.
     missed_network: Arc<AtomicBool>,
+    /// Whether some link's path is unknown: only then is a route of interest.
+    unknown: Arc<AtomicBool>,
 }
 
 impl DirectWire {
@@ -343,6 +346,7 @@ impl DirectWire {
         let direct = Arc::new(AtomicUsize::new(0));
         let missed = Arc::new(Notify::new());
         let missed_network = Arc::new(AtomicBool::new(false));
+        let unknown = Arc::new(AtomicBool::new(false));
         let wire = Self {
             tx: tx.clone(),
             layer: Arc::clone(&layer),
@@ -350,6 +354,7 @@ impl DirectWire {
             direct: Arc::clone(&direct),
             missed: Arc::clone(&missed),
             missed_network: Arc::clone(&missed_network),
+            unknown: Arc::clone(&unknown),
         };
         let task = DirectWireTask {
             core: DirectLinks::new(cfg.core),
@@ -366,9 +371,11 @@ impl DirectWire {
             direct,
             missed,
             missed_network,
+            unknown,
             quiet: crate::mesh::pressure::never_quiet(),
             paths: None,
             tracks: HashMap::new(),
+            read_at: None,
             me: None,
         };
         (wire, task)
@@ -487,6 +494,14 @@ impl DirectWire {
         }
     }
 
+    /// The layer heard a route: a link that came up before it has a path now.
+    /// A route lost to a full inbox is read on the timer.
+    pub fn route_landed(&self) {
+        if self.unknown.load(Ordering::Relaxed) {
+            self.send(WireIn::RouteLanded);
+        }
+    }
+
     /// The network changed under this node: no peer waits out a failure of the
     /// old one. Never lost, as [`Self::standing_changed`].
     pub fn network_changed(&self) {
@@ -511,6 +526,13 @@ impl DirectWire {
     }
 }
 
+/// How soon the unknown path of a new link is read again.
+pub const PATH_READ_SOON_MS: u64 = 2_000;
+/// How many times that soon: the first minute.
+const PATH_READS_SOON: u32 = 30;
+/// How often after that.
+const PATH_READ_LATER_MS: u64 = 15_000;
+
 /// The task that owns the core. See [`DirectWire::new`].
 pub struct DirectWireTask {
     core: DirectLinks,
@@ -527,10 +549,13 @@ pub struct DirectWireTask {
     direct: Arc<AtomicUsize>,
     missed: Arc<Notify>,
     missed_network: Arc<AtomicBool>,
+    unknown: Arc<AtomicBool>,
     /// True while the node is suspended: no timer runs.
     quiet: watch::Receiver<bool>,
     paths: Option<PathSink>,
     tracks: HashMap<LinkHandle, Track>,
+    /// When the unknown paths are read again, if there are any.
+    read_at: Option<u64>,
     /// This node, as the store names it: whose address a direct link shows.
     me: Option<PeerRef>,
 }
@@ -539,7 +564,11 @@ pub struct DirectWireTask {
 /// the links the layer holds: dropped when the link closes.
 struct Track {
     peer: Option<PeerRef>,
+    /// Where the link leads, for reading its path again.
+    destination: Option<[u8; 16]>,
     path: PathKind,
+    /// How often an unknown path was read again.
+    reads: u32,
     /// When an upgrade began here, and whether this node proposed it.
     started: Option<(u64, bool)>,
     /// When the link went onto a punched path.
@@ -588,7 +617,7 @@ impl DirectWireTask {
     /// the inbox, so this loop never waits on either.
     pub async fn run(mut self) {
         loop {
-            let sleep = match self.wake {
+            let sleep = match self.wake.into_iter().chain(self.read_at).min() {
                 Some(at) => Duration::from_millis(at.saturating_sub(self.clock.now_ms())),
                 None => Duration::from_hours(1),
             };
@@ -611,6 +640,9 @@ impl DirectWireTask {
                 }
                 () = crate::mesh::pressure::sleep_unless_quiet(sleep, &self.quiet) => {
                     let now_ms = self.clock.now_ms();
+                    if self.read_at.is_some_and(|t| t <= now_ms) {
+                        self.read_paths(now_ms);
+                    }
                     self.feed(DirectEvent::Tick { now_ms });
                 }
             }
@@ -618,6 +650,7 @@ impl DirectWireTask {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // one arm per input
     fn handle(&mut self, input: WireIn) {
         let now_ms = self.clock.now_ms();
         match input {
@@ -686,7 +719,9 @@ impl DirectWireTask {
                     link,
                     Track {
                         peer: Some(peer.clone()),
+                        destination,
                         path,
+                        reads: 0,
                         started: None,
                         up_since: None,
                         retired: None,
@@ -701,6 +736,7 @@ impl DirectWireTask {
                     path,
                     now_ms,
                 });
+                self.book_read(now_ms);
             }
             WireIn::Closed { link } => {
                 self.report_closed(link, now_ms);
@@ -737,12 +773,54 @@ impl DirectWireTask {
             WireIn::StandingChanged { peer } => {
                 self.feed(DirectEvent::StandingChanged { peer, now_ms });
             }
+            WireIn::RouteLanded => self.read_paths(now_ms),
             WireIn::NetworkChanged => self.feed(DirectEvent::NetworkChanged { now_ms }),
             WireIn::ProposeRefused { link } => {
                 self.feed(DirectEvent::ProposeRefused { link, now_ms });
             }
             WireIn::Stalled { link } => self.feed(DirectEvent::StalledDirect { link, now_ms }),
         }
+    }
+
+    /// Read every unknown path again: the route may have come since.
+    fn read_paths(&mut self, now_ms: u64) {
+        let mut known = Vec::new();
+        for (link, t) in &mut self.tracks {
+            let (PathKind::Unknown, Some(d)) = (t.path, t.destination) else {
+                continue;
+            };
+            t.reads = t.reads.saturating_add(1);
+            let path = self.layer.path_of(*link, d);
+            if path != PathKind::Unknown {
+                known.push((*link, path));
+            }
+        }
+        known.sort_by_key(|(l, _)| l.0);
+        for (link, path) in known {
+            self.feed(DirectEvent::PathRead { link, path, now_ms });
+        }
+        self.read_at = None;
+        self.book_read(now_ms);
+    }
+
+    /// Book the next read of the unknown paths: soon while a link is new, then
+    /// seldom, and none when every path is known.
+    fn book_read(&mut self, now_ms: u64) {
+        let next = self
+            .tracks
+            .values()
+            .filter(|t| t.path == PathKind::Unknown && t.destination.is_some())
+            .map(|t| {
+                if t.reads < PATH_READS_SOON {
+                    PATH_READ_SOON_MS
+                } else {
+                    PATH_READ_LATER_MS
+                }
+            })
+            .min()
+            .map(|d| now_ms.saturating_add(d));
+        self.read_at = self.read_at.into_iter().chain(next).min();
+        self.unknown.store(next.is_some(), Ordering::Relaxed);
     }
 
     /// An upgrade began on `link`: this node proposed it, or accepted the
@@ -891,8 +969,8 @@ impl DirectWireTask {
             REQUEST_NOT_YET | REQUEST_REFUSED_NO_STANDING => t.lacks.clone(),
             _ => None,
         };
-        let line = (why, lacks);
-        if t.logged.as_ref() == Some(&line) {
+        let said = (why, lacks);
+        if t.logged.as_ref() == Some(&said) {
             return;
         }
         let peer = t.peer.as_ref().map(|p| short(&p.0)).unwrap_or_default();
@@ -900,10 +978,10 @@ impl DirectWireTask {
             peer = %peer,
             answer,
             why,
-            lacks = line.1.as_deref().unwrap_or("-"),
+            lacks = said.1.as_deref().unwrap_or("-"),
             "direct link: refused a peer's request; the link stays relayed"
         );
-        t.logged = Some(line);
+        t.logged = Some(said);
     }
 
     fn notice(&self, n: DirectNotice) {

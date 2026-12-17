@@ -1768,6 +1768,9 @@ async fn dial_loop(
                 // hop is a neighbour, more came through a transport node. A
                 // distance it cannot tell is treated as relayed.
                 LinkNote::Announce { destination, .. } => {
+                    if let Some(d) = &sh.direct {
+                        d.route_landed();
+                    }
                     let now_ms = sh.clock.now_ms();
                     if sh.layer.hops_to(destination).is_some_and(|h| h <= 1) {
                         dialer.on(DialEvent::Announce {
@@ -3422,6 +3425,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
         let mut to_close: Vec<LinkHandle> = Vec::new();
         let mut to_bulk_dial: Vec<[u8; 16]> = Vec::new();
         let mut to_move: Vec<[u8; 16]> = Vec::new();
+        let mut learned: Vec<(LinkHandle, PathKind)> = Vec::new();
         {
             let mut st = sh
                 .media_state
@@ -3440,7 +3444,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                     .count_by(TOKEN_MEDIA_DIAL_WINDOW_EXPIRED, Scope::Node, expired);
             }
             st.no_media.retain(|_, until| *until > now);
-            let table = sh
+            let mut table = sh
                 .media
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3452,7 +3456,16 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                     if now.duration_since(since) >= Duration::from_millis(MEDIA_EARLY_CLOSE_MS) {
                         st.stayed_up(d);
                     }
-                    if let Some(held) = table.held(d) {
+                    if let Some(mut held) = table.held(d) {
+                        // The route came after the link: the call's account of
+                        // its paths names it from here on.
+                        if held.path == PathKind::Unknown {
+                            held.path = sh.layer.path_of(held.link, *d);
+                            if held.path != PathKind::Unknown {
+                                table.path_known(held.link, held.path);
+                                learned.push((held.link, held.path));
+                            }
+                        }
                         if !media_move_due(held, st.is_direct(d), || sh.layer.dials_direct(*d)) {
                             // Not before the older link is gone: until then the
                             // newer can still turn out refused.
@@ -3577,6 +3590,11 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                     media_dial_failed(&sh2, d);
                 }
             });
+        }
+        if let Some(c) = sh.call.get() {
+            for (link, path) in learned {
+                c.on_path_changed(link, path);
+            }
         }
         for d in to_move {
             // The call's own standing was read when its link was opened, and

@@ -97,6 +97,8 @@ pub const RETIRED_NO_STANDING: &str = "direct_link_retired_no_standing";
 /// A direct link retired because the store has not been able to say Yes for
 /// `waiting_max_ms`: not a No, so it is asked on and the link may return.
 pub const RETIRED_STANDING_WAITING: &str = "direct_link_retired_standing_waiting";
+/// A link that came up on an unknown path has one now.
+pub const PATH_LEARNED: &str = "direct_path_learned";
 /// A wait cut short because the store's answer about the peer turned to Yes.
 pub const WAKE_STANDING: &str = "direct_wake_standing";
 /// A wait cut short because the network changed at this end, or the peer came
@@ -292,6 +294,15 @@ pub enum DirectEvent {
         /// Now.
         now_ms: u64,
     },
+    /// The path of a link attributed on an unknown one, read again.
+    PathRead {
+        /// The link.
+        link: LinkHandle,
+        /// Its path now.
+        path: PathKind,
+        /// Now.
+        now_ms: u64,
+    },
     /// The link closed. Its punched interface went with it.
     LinkClosed {
         /// The link.
@@ -381,6 +392,7 @@ impl DirectEvent {
         match self {
             Self::Start { now_ms }
             | Self::LinkAttributed { now_ms, .. }
+            | Self::PathRead { now_ms, .. }
             | Self::LinkClosed { now_ms, .. }
             | Self::Requested { now_ms, .. }
             | Self::Up { now_ms, .. }
@@ -758,6 +770,7 @@ impl DirectLinks {
                 path,
                 ..
             } => self.attributed(link, &peer, initiator, path, &mut out),
+            DirectEvent::PathRead { link, path, .. } => self.path_read(link, path, &mut out),
             DirectEvent::LinkClosed { link, .. } => self.closed(link, &mut out),
             DirectEvent::Requested { link, .. } => self.requested(link, &mut out),
             DirectEvent::Up { link, .. } => self.up(link, &mut out),
@@ -961,6 +974,30 @@ impl DirectLinks {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// A responder often holds no route to the peer when its link comes up, so
+    /// the link's path is unknown. Once the route is here the link is like any
+    /// other: proposed on if it is forwarded.
+    fn path_read(&mut self, link: LinkHandle, path: PathKind, out: &mut Vec<DirectAction>) {
+        let Some(l) = self.links.get_mut(&link) else {
+            return;
+        };
+        if l.path != PathKind::Unknown || path == PathKind::Unknown {
+            return;
+        }
+        l.path = path;
+        if is_forwarded(path) {
+            l.relay = path;
+        }
+        let peer = l.peer.clone();
+        out.push(DirectAction::Count {
+            token: PATH_LEARNED,
+        });
+        out.push(DirectAction::PathIs { link, path });
+        if is_forwarded(path) && matches!(self.phase_of(&peer), Some(Phase::Idle)) {
+            self.begin(&peer, false, out);
         }
     }
 
