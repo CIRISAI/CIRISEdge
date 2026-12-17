@@ -1560,3 +1560,32 @@ fn an_arrived_chunk_is_stored_while_another_want_is_held_or_quiet() {
         assert_eq!(w.adopted, vec![came], "held: {held}");
     }
 }
+
+/// A want is lost on its way and its repeat is lost too, while the holder
+/// answers another want of the same pull: the field's phone, which had a
+/// receipt for every chunk from two holders and never asked again. Catches a
+/// want that is repeated once and then waited on for ever.
+#[test]
+fn a_want_lost_twice_is_asked_again_though_its_holder_answered_another() {
+    let mut w = World::new(2, 600, &[(1, Behavior::Silent, 0)]);
+    w.start();
+    w.run();
+    assert_eq!(w.held_wants.len(), 2, "both chunks were wanted");
+    // The first is lost; the second is answered.
+    let lost = w.held_wants.remove(0).1.blob_id;
+    w.release(&peer(1));
+    w.run();
+    // The repeat is lost.
+    w.behavior.insert(peer(1), Behavior::Silent);
+    w.advance(10_000);
+    let repeat: Vec<BlobId> = w.held_wants.drain(..).map(|(_, e)| e.blob_id).collect();
+    assert_eq!(repeat, vec![lost]);
+    w.behavior.insert(peer(1), Behavior::Honest);
+    w.advance(20_000);
+    assert!(!w.complete(), "not asked at every window");
+    w.advance(10_000);
+    assert!(w.complete());
+    assert_eq!(w.count(PULL_REWANT_SILENCE), 2);
+    assert_eq!(w.count(PULL_SILENT_RETIRED), 0);
+    w.assert_adopted_exactly_once();
+}
