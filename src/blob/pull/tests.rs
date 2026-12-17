@@ -1593,6 +1593,35 @@ fn a_want_lost_twice_is_asked_again_though_its_holder_answered_another() {
     w.assert_adopted_exactly_once();
 }
 
+/// A holder answers one want and never the other, its link up all night.
+/// Catches a repeat at a fixed short interval, which would cost a phone a
+/// frame every 30 s for each such chunk and start a slow holder's answer anew
+/// each time, and one that stops for good.
+#[test]
+fn a_want_never_answered_is_repeated_ever_more_rarely() {
+    let mut w = World::new(2, 600, &[(1, Behavior::Silent, 0)]);
+    w.start();
+    w.run();
+    w.held_wants.remove(0);
+    w.release(&peer(1));
+    w.run();
+    w.behavior.insert(peer(1), Behavior::Silent);
+    let mut at = Vec::new();
+    for s in (10..=28_800).step_by(10) {
+        let before = w.count(PULL_REWANT_SILENCE);
+        w.advance(10_000);
+        if w.count(PULL_REWANT_SILENCE) > before {
+            at.push(s);
+        }
+    }
+    assert_eq!(at[..7], [10, 40, 100, 220, 460, 760, 1_060]);
+    assert_eq!(at.len(), 99, "in eight hours");
+    assert_eq!(w.count(PULL_REWANT_SILENCE), 99, "one frame each time");
+    w.behavior.insert(peer(1), Behavior::Honest);
+    w.advance(300_000);
+    assert!(w.complete());
+}
+
 /// Three chunks: one arrives, one is held for its holder's receipt, one is
 /// asked for and not answered. Catches a pull that gets nothing and says
 /// nothing, one told of too early or at every tick, and a wait told as another.

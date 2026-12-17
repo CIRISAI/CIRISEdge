@@ -33,8 +33,9 @@
 //! # Silence is not a strike
 //!
 //! A timeout is silence: a live tag with no piece for `piece_silence_ms` is
-//! re-wanted from the bytes held, then again after every `silence_windows`
-//! windows without a piece (a want can be lost more than once, and a holder
+//! re-wanted from the bytes held, then again after `silence_windows` windows
+//! without a piece, and after twice as long each time up to
+//! `park_backoff_max_ms` (a want can be lost more than once, and a holder
 //! that answers other wants is not retired), and a holder with no answer to any
 //! live tag for `silence_windows` windows since its oldest unanswered want is
 //! retired for the pull (`PullProgressesWhileAnyHonestHolderAnswers`, wrong
@@ -174,7 +175,8 @@ pub struct PullConfig {
     pub dishonest_strike_limit: u32,
     /// Distinct blobs missed that demote a holder for the pull.
     pub miss_limit: u32,
-    /// No piece on a live tag this long: re-want once.
+    /// No piece on a live tag this long: re-want. Still none: again, ever more
+    /// rarely.
     pub piece_silence_ms: u64,
     /// A holder is retired after this many windows of silence.
     pub silence_windows: u32,
@@ -682,7 +684,9 @@ struct TagState {
     total: Option<u32>,
     sent_ms: u64,
     last_ms: u64,
-    rewanted: bool,
+    /// Times it was asked for again for silence since it last was sent or
+    /// brought a piece.
+    rewants: u32,
     first_piece: bool,
     /// The wire holds this want at the receive gate: it was never sent.
     held: bool,
@@ -948,14 +952,18 @@ impl PullBook {
     /// How long the want `t` may be quiet before it is asked for again. A want
     /// asked again once and still quiet may have been lost a second time:
     /// its holder answered others, so it is not retired, and nothing else
-    /// would ever ask (CIRISEdge#1153).
+    /// would ever ask (CIRISEdge#1153). Each wait is twice the one before, up
+    /// to the longest a parked pull waits: a holder slow to decide gets the
+    /// time, and one that never answers costs little.
     fn quiet_limit(&self, t: &TagState) -> u64 {
-        let windows = if t.rewanted {
-            u64::from(self.cfg.silence_windows)
-        } else {
-            1
+        let silence = self.cfg.piece_silence_ms;
+        let Some(doublings) = t.rewants.checked_sub(1) else {
+            return silence;
         };
-        windows * self.cfg.piece_silence_ms
+        let first = u64::from(self.cfg.silence_windows) * silence;
+        first
+            .saturating_mul(2u64.saturating_pow(doublings))
+            .min(self.cfg.park_backoff_max_ms.max(first))
     }
 
     fn rand(&mut self) -> u64 {
@@ -1731,7 +1739,7 @@ impl PullBook {
         };
         t.first_piece = true;
         t.last_ms = now;
-        t.rewanted = false;
+        t.rewants = 0;
         let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
         let end = offset.saturating_add(len);
         if end >= total {
@@ -2111,7 +2119,7 @@ impl PullBook {
                 && c.wants.iter().any(|(q, tag)| {
                     self.tags
                         .get(&(q.clone(), *tag))
-                        .is_some_and(|t| !t.held && !t.rewanted)
+                        .is_some_and(|t| !t.held && t.rewants == 0)
                 })
         });
         if verified.len() < batch_cap.min(k) && busy {
@@ -2350,7 +2358,7 @@ impl PullBook {
                 total: None,
                 sent_ms: now,
                 last_ms: now,
-                rewanted: false,
+                rewants: 0,
                 first_piece: false,
                 held: false,
                 ahead: BTreeMap::new(),
@@ -2801,7 +2809,7 @@ impl PullBook {
             if tags.contains(tag) {
                 t.sent_ms = now;
                 t.last_ms = now;
-                t.rewanted = false;
+                t.rewants = 0;
             } else {
                 sent_another |= !t.held;
             }
@@ -2855,7 +2863,7 @@ impl PullBook {
             }
         }
         // Silence: re-want a quiet tag from the bytes held, at first after one
-        // window and then now and then; retire a holder that has answered
+        // window and then ever more rarely; retire a holder that has answered
         // nothing for the whole silence limit.
         let silence = self.cfg.piece_silence_ms;
         let quiet =
@@ -2867,7 +2875,7 @@ impl PullBook {
             let Some(t) = self.tags.get_mut(&(peer.clone(), tag)) else {
                 continue;
             };
-            t.rewanted = true;
+            t.rewants = t.rewants.saturating_add(1);
             t.last_ms = now;
             // A new stream from the bytes held.
             t.ended = false;
