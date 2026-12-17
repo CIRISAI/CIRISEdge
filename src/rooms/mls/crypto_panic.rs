@@ -3,30 +3,28 @@
 //!
 //! # Why this exists
 //!
-//! Both MLS planes (the persistent cohort groups in
-//! the room group and the realtime A/V sessions in
-//! the realtime A/V plane) run on
-//! `openmls_libcrux_crypto` 0.3.1, which pins `hpke-rs-libcrux` 0.6.1 and
-//! through it `libcrux-kem` 0.0.7. That `libcrux-kem` PANICS (slice
-//! indexing) instead of returning an error when it decodes an X-Wing
-//! public key shorter than the 1184-byte ML-KEM-768 half
+//! Both MLS planes run on `openmls_libcrux_crypto`. Its crates.io 0.3.1
+//! pins `hpke-rs-libcrux` 0.6.1 and through it `libcrux-kem` 0.0.7, which
+//! PANICS (slice indexing) instead of returning an error when it decodes an
+//! X-Wing public key shorter than the 1184-byte ML-KEM-768 half
 //! (`PublicKey::decode`), a short private key (`PrivateKey::decode`), or
-//! encapsulates under a seed shorter than 32 bytes
-//! (`encapsulate_derand`). The pinned ciphersuite is 0x004D, X-Wing.
+//! encapsulates under a seed shorter than 32 bytes (`encapsulate_derand`).
+//! The pinned ciphersuite is 0x004D, X-Wing.
 //!
 //! A peer can publish a correctly SIGNED KeyPackage whose HPKE `init_key`
 //! or leaf `encryption_key` is short. Nothing in a KeyPackage signature
-//! check looks at key lengths, so it validates. The panic fires later,
-//! when this node HPKE-encrypts to that key: the Welcome's group secrets
+//! check looks at key lengths, so it validates. The panic fired later,
+//! when this node HPKE-encrypted to that key: the Welcome's group secrets
 //! on an Add (`init_key`), or a path secret on ANY later commit whose
-//! copath resolution contains the leaf (`encryption_key`). Nothing above
-//! openmls caught it, so the panic unwound through the caller's task and
-//! (on the cohort plane) through a held `tokio::sync::Mutex` guard.
+//! copath resolution contains the leaf (`encryption_key`).
 //!
-//! The dependency fix is `libcrux-kem` >= 0.0.10, which no
-//! `openmls_libcrux_crypto` release uses yet; removal of the cargo-deny
-//! ignore is tracked on CIRISEdge#822. Until then this module is the
-//! mitigation, in two layers:
+//! The dependency fix is `libcrux-kem` 0.0.10, which edge now builds
+//! through the CIRISAI fork of `openmls_libcrux_crypto` (0.3.1+ciris.1, on
+//! `hpke-rs` 0.8; see `Cargo.toml`). The lockfile holds no other
+//! `libcrux-kem`, and `deny.toml` carries no ignore for RUSTSEC-2026-0330 or
+//! -0331 (re-checked for edge 47.5). This module stays as defence in depth,
+//! in two layers, so a regression of the pin is contained rather than a
+//! panic through a held lock:
 //!
 //! 1. **Refuse early.** [`check_key_package_key_lengths`] refuses a
 //!    KeyPackage whose `init_key` or leaf `encryption_key` is not exactly

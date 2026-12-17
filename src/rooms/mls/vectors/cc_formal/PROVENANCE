@@ -1,0 +1,10 @@
+The CC formal models' named cases for MLS, copied unedited from CIRISConstitution.
+source commit: a5678d72 (origin/main, tags up to v1.0-rc24-pre2)
+mls_commit_runs.tsv    = formal/mls_commit/runs.tsv          sha256 8200e7c6a1ba3aa66f473104efe05b868f33d4f142170201b5bb2ae73dde527b
+mls_commit_RULE.md     = formal/mls_commit/RULE.md           sha256 b82103dbf586eab1e8b17917a22f67d00da1468e24b94ba9e1cc8bb140a35f26
+leaf_vouch_expected.tsv = formal/leaf_vouch/leaf_vouch_expected.tsv sha256 4ddb261a01a9978b57ae7e5514485a4f8185462e82a88a49d7dbd1834b50672f
+These are models (TLA+, an enumeration), not byte vectors: CC says the model
+fixture "is not yet vendored" (P5:111,121; which artifact is the conformance
+target is CIRISAI/CIRISConstitution#280 Q9). read by: src/rooms/mls/cc_formal.rs,
+which maps each named case to the edge witness that shows it, or names the
+work item that owes one.

@@ -1297,6 +1297,7 @@ async fn shaped_route_rows_cross_in_cells(p: &ShapedPair) {
                 aspects: vec!["serve".into()],
                 transit_xwing_pubkey: Some(transit.clone()),
                 onion_hop_xwing_pubkey: None,
+                onion_relay_opt_out: false,
             }),
             head: Some(head),
             cohort_scope: Some("federation".into()),

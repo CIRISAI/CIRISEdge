@@ -1,11 +1,12 @@
 //! The ids of MLS groups (CC 5.1, CC 2.6.1.11).
 //!
-//! A room has one chat group and one call group for each of its calls. A
-//! group's id is derived, not chosen:
+//! A room has one chat group and one call group for each of its calls, each
+//! at a generation `gen` (CC 2.6.1.11; a successor group is the next `gen`).
+//! A group's id is derived, not chosen:
 //!
 //! ```text
-//! chat group id = SHA-256( CDE( ["CEG-mls-group/2", room] ) )
-//! call group id = SHA-256( CDE( ["CEG-mls-call-group/2", room, call] ) )
+//! chat group id = SHA-256( CDE( ["CEG-mls-group/3", room, gen] ) )
+//! call group id = SHA-256( CDE( ["CEG-mls-call-group/3", room, call, gen] ) )
 //! ```
 //!
 //! Verify owns both derivations
@@ -88,6 +89,23 @@ impl GroupRef {
             }
         };
         id.map_err(|_| RoomGroupError::RoomNotAGroupRef(self.room().to_owned()))
+    }
+
+    /// The call of a call group; `None` for the chat group.
+    #[must_use]
+    pub fn call(&self) -> Option<&CallId> {
+        match self {
+            Self::Chat { .. } => None,
+            Self::Call { call, .. } => Some(call),
+        }
+    }
+
+    /// The suite the group runs, as a vouch's entry and a row's `mls.suite`
+    /// state it (CC 5.1). Every group is under 0x004D until the 0xF04D roll
+    /// (W9) reads it from the roster head.
+    #[must_use]
+    pub fn suite(&self) -> u64 {
+        u64::from(super::CIPHERSUITE_ID)
     }
 
     /// The group's id as openmls names it.

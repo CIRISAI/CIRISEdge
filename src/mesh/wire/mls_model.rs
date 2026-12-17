@@ -13,6 +13,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use crate::rooms::mls::test_support::member_of;
+
 /// What a model row is.
 #[derive(Clone, Debug)]
 pub(crate) enum Kind {
@@ -200,9 +202,13 @@ impl Model {
         if c.signer != wr.signer {
             return Read::Answer(false);
         }
-        let joiner: BTreeSet<String> = std::iter::once(sub.clone()).collect();
-        let pkgs = self.packages_of(&joiner);
-        if !ccites.iter().any(|k| pkgs.contains(k.as_str())) {
+        // The joiner is the member, and the package is one of its devices'.
+        let of_joiner = |k: &String| {
+            self.rows.get(k).is_some_and(|r| {
+                matches!(r.kind, Kind::KeyPackage) && member_of(&r.signer) == sub.as_str()
+            })
+        };
+        if !ccites.iter().any(of_joiner) {
             return Read::Answer(false);
         }
         match self.seated.get(&c.id) {
@@ -239,7 +245,7 @@ impl Model {
         let Some(Kind::Welcome { sub, cites }) = self.rows.get(w).map(|r| &r.kind) else {
             return Read::Wait(w.to_owned());
         };
-        if !me.contains(sub) {
+        if !me.iter().any(|d| member_of(d) == sub.as_str()) {
             return Read::Answer(false);
         }
         match self.welcome_counts(w) {

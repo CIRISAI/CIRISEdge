@@ -72,7 +72,7 @@
 //! upgrade backfill of a join map for groups persisted before it existed, and the
 //! `#[serde(default)]` reads of older ledgers; the engine opener. See the REPORT.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, PoisonError};
 
 use chrono::{DateTime, Utc};
@@ -95,7 +95,7 @@ use super::super::store::MemoryRoomStateStore;
 use super::ids::GroupRef;
 use super::leaf::{
     check_leaf, credential_for, presentation_of, DoorAt, DoorGroup, DoorRead, LeafDoorPort,
-    LeafPresentation, MLS_GROUP_NOT_OF_ROOM,
+    LeafPresentation, LeafWho, MLS_GROUP_NOT_OF_ROOM,
 };
 use super::state::{RoomState, RoomStateError};
 use super::{crypto_panic, CIPHERSUITE, CIPHERSUITE_ID};
@@ -343,6 +343,11 @@ pub enum RoomGroupError {
     /// a refusal; nothing was merged.
     #[error("the Commit's tree carries a leaf whose vouch ended in its past")]
     CarriesEndedLeaf,
+    /// An Add in the Commit is no KeyPackage its row cites, byte for byte
+    /// (CC 5.1 P5:97, [`MLS_COMMIT_ADD_NOT_CITED`]): the Commit does not
+    /// stand. Not a row refusal; nothing was merged.
+    #[error("mls_commit_add_not_cited")]
+    AddNotCited,
     /// A leaf's credential is not a `basic` credential carrying a presented
     /// vouch: it has none to present.
     #[error("the leaf's credential carries no presented vouch")]
@@ -643,7 +648,7 @@ struct AppliedCommit {
     /// The device key (the vouch signer's key thumbprint) of every leaf of the
     /// tree this Commit leaves. Local reading only: no row carries it (K-1).
     leaves: Vec<[u8; 32]>,
-    /// The member (the vouch signer) of every leaf of that tree, as the store's
+    /// The device (the vouch signer) of every leaf of that tree, as the store's
     /// MLS readings take a tree (`MlsState::trees`, J11).
     #[serde(default)]
     members: Vec<String>,
@@ -812,7 +817,7 @@ pub struct LineTree {
     pub row: RowId,
     /// The row it extends.
     pub prev: Option<RowId>,
-    /// The members of the tree once it is applied (each leaf's vouch signer).
+    /// The devices of the tree once it is applied (each leaf's vouch signer).
     pub members: Vec<String>,
     /// The presented vouch of each leaf of that tree.
     pub presentations: Vec<LeafPresentation>,
@@ -1294,12 +1299,13 @@ pub fn key_package_from_bytes(bytes: &[u8]) -> Result<KeyPackage, RoomGroupError
     Ok(key_package)
 }
 
-/// The member each leaf credential names, as the door's port reads it: the
-/// signer of the credential's presented vouch. Memoised by credential bytes,
-/// so a presentation is read once however often the roster is listed.
+/// Who each leaf credential names, as the door's port reads it: the key that
+/// signed the credential's presented vouch, and the member it speaks for.
+/// Memoised by credential bytes, so a presentation is read once however often
+/// the tree is listed.
 struct Names {
     door: Arc<dyn LeafDoorPort>,
-    cache: std::sync::Mutex<HashMap<Vec<u8>, String>>,
+    cache: std::sync::Mutex<HashMap<Vec<u8>, LeafWho>>,
 }
 
 impl Names {
@@ -1310,9 +1316,9 @@ impl Names {
         }
     }
 
-    /// The member `credential` names. A credential the port cannot read is
-    /// named by a digest of its bytes, never by a guess at a person.
-    fn of(&self, credential: &openmls::prelude::Credential) -> String {
+    /// Who `credential` names. A credential the port cannot read is named by a
+    /// digest of its bytes, never by a guess at a person.
+    fn of(&self, credential: &openmls::prelude::Credential) -> LeafWho {
         let bytes = credential.serialized_content();
         if let Some(hit) = self
             .cache
@@ -1322,15 +1328,23 @@ impl Names {
         {
             return hit.clone();
         }
-        if let Ok((row, _, _)) = self.door.verified(bytes, DoorAt::Now) {
+        if let Ok((row, _, signer)) = self.door.verified(bytes, DoorAt::Now) {
+            let who = LeafWho {
+                device: signer.device,
+                member: row.iss,
+            };
             self.cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(bytes.to_vec(), row.iss.clone());
-            row.iss
+                .insert(bytes.to_vec(), who.clone());
+            who
         } else {
             use sha2::{Digest, Sha256};
-            format!("unverified:{}", hex::encode(&Sha256::digest(bytes)[..8]))
+            let name = format!("unverified:{}", hex::encode(&Sha256::digest(bytes)[..8]));
+            LeafWho {
+                device: name.clone(),
+                member: name,
+            }
         }
     }
 }
@@ -1340,6 +1354,7 @@ struct DoorGroupOwned {
     room: String,
     call: Option<crate::call::types::CallId>,
     group_id: Vec<u8>,
+    suite: u64,
 }
 
 /// [`check_leaf`] over a credential: its presentation, and the leaf's key,
@@ -1351,13 +1366,15 @@ fn check_door_leaf(
     leaf_key: &[u8],
     member: Option<&str>,
     at: DoorAt,
-) -> Result<String, RoomGroupError> {
+) -> Result<LeafWho, RoomGroupError> {
     check_leaf(
         port,
         &DoorGroup {
             room: &group.room,
             call: group.call.as_ref(),
             group_id: &group.group_id,
+            suite: group.suite,
+            classical_stop_ms: super::leaf::CLASSICAL_STOP_MS,
         },
         presentation_of(credential).as_ref(),
         leaf_key,
@@ -1390,8 +1407,9 @@ impl LeafDoorPort for Uncounted {
     }
 }
 
-/// CC M11″: a Commit read at `at` stands only where no leaf of the tree it
-/// leaves has a vouch whose end is in its past. A leaf whose vouch this node
+/// CC 5.1: a Commit read at `at` stands only where every leaf of the tree it
+/// leaves has a vouch in force at its instant: none whose withdrawal is in its
+/// past, and none whose term is over by then. A leaf whose vouch this node
 /// does not read is not judged here (the door judged the leaves the Commit
 /// brings in).
 fn tree_keeps_no_ended_leaf(
@@ -1406,8 +1424,14 @@ fn tree_keeps_no_ended_leaf(
         let Some(p) = presentation_of(&m.credential) else {
             continue;
         };
-        if let Ok((_, end, _)) = door.verified(p.as_bytes(), at) {
-            if end.ended {
+        if let Ok((row, end, _)) = door.verified(p.as_bytes(), at) {
+            // The term is half-open: over at its `valid_until`.
+            let over = row
+                .payload
+                .get_text("valid_until")
+                .and_then(ciris_verify_core::cde::Value::as_u64)
+                .is_some_and(|until| until <= end.at_ms);
+            if end.ended || over {
                 return Err(RoomGroupError::CarriesEndedLeaf);
             }
         }
@@ -1452,9 +1476,71 @@ struct RoomGroupInner {
     /// the joiner. Persisted beside every snapshot; the reference point a
     /// re-published KeyPackage is compared against (a restart signal).
     member_joins: HashMap<String, DateTime<Utc>>,
+    /// What each Commit row this node was handed states that its message must
+    /// agree with ([`CommitRowFacts`]), by row: read wherever that row's
+    /// message is processed (applied, held then applied, read as a sibling).
+    /// Not persisted: a sibling is checked when it is recorded, and a held
+    /// Commit lives no longer than the process. Bounded by
+    /// [`MAX_ROW_FACTS`], oldest first.
+    row_facts: VecDeque<(RowId, CommitRowFacts)>,
 }
 
+/// The most [`CommitRowFacts`] a group keeps.
+const MAX_ROW_FACTS: usize = 1024;
+
+/// What one Commit of this node changes ([`RoomGroup::change`]).
+#[derive(Default)]
+pub struct GroupChange {
+    /// The devices whose leaves it removes.
+    pub remove: Vec<String>,
+    /// The KeyPackages it adds, each with the member it is of. A device added
+    /// back while its old leaf is here is also in `remove`.
+    pub add: Vec<(String, KeyPackage)>,
+    /// This node's fresh leaf key and the vouch that names it.
+    pub renew: Option<(SignatureKeyPair, LeafPresentation)>,
+}
+
+/// What a Commit's row states that its MLS message must agree with (CC 5.1,
+/// "the door", P5:93 and P5:97).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommitRowFacts {
+    /// The member the row's signer speaks for at the row (the store's
+    /// `mls_row_voice`): the committer's leaf must be vouched by that member
+    /// (`leaf_vouch_not_by_member` otherwise), by any device of theirs (CC
+    /// 5.1: "a second device of one person may carry that person's Commit").
+    /// `None`: read from the vouch (a group-local test).
+    pub signer: Option<String>,
+    /// The KeyPackage messages the row cites (`spends`), as their rows carry
+    /// them: each Add in the message must be one of them byte for byte, or
+    /// the Commit does not stand (`mls_commit_add_not_cited`). `None`: not
+    /// checked (a group-local test).
+    pub cited_packages: Option<Vec<Vec<u8>>>,
+}
+
+/// A Commit whose Add is no KeyPackage its row cites (CC 5.1 P5:97): it does
+/// not stand; nothing was merged.
+pub const MLS_COMMIT_ADD_NOT_CITED: &str = "mls_commit_add_not_cited";
+
 impl RoomGroupInner {
+    /// The facts recorded for `row`, if any.
+    fn facts_of(&self, row: RowId) -> CommitRowFacts {
+        self.row_facts
+            .iter()
+            .rev()
+            .find(|(r, _)| *r == row)
+            .map(|(_, f)| f.clone())
+            .unwrap_or_default()
+    }
+
+    /// Record what `row` states, replacing an earlier record of it.
+    fn note_facts(&mut self, row: RowId, facts: CommitRowFacts) {
+        self.row_facts.retain(|(r, _)| *r != row);
+        self.row_facts.push_back((row, facts));
+        while self.row_facts.len() > MAX_ROW_FACTS {
+            self.row_facts.pop_front();
+        }
+    }
+
     /// Current epoch as a plain `u64`.
     fn epoch(&self) -> u64 {
         self.group.epoch().as_u64()
@@ -1694,6 +1780,10 @@ impl RoomGroupInner {
         let door = Arc::clone(&self.door);
         let names = Arc::clone(&self.names);
         let at_door = self.door_group();
+        let facts = match at {
+            DoorAt::Commit(row) => self.facts_of(row),
+            DoorAt::Now => CommitRowFacts::default(),
+        };
         let out =
             crypto_panic::guard_group_op(&mut self.provider, &mut self.group, |group, provider| {
                 let processed = group
@@ -1709,7 +1799,7 @@ impl RoomGroupInner {
                 };
                 let members: Vec<(LeafNodeIndex, String)> = group
                     .members()
-                    .map(|m| (m.index, names.of(&m.credential)))
+                    .map(|m| (m.index, names.of(&m.credential).member))
                     .collect();
                 match processed.into_content() {
                     ProcessedMessageContent::StagedCommitMessage(staged) => {
@@ -1722,6 +1812,7 @@ impl RoomGroupInner {
                             sender_key.as_deref(),
                             &staged,
                             at,
+                            &facts,
                         )?;
                         group.merge_staged_commit(provider, *staged).map_err(|e| {
                             RoomGroupError::ApplyFailed(format!("merge_staged: {e:?}"))
@@ -1737,7 +1828,8 @@ impl RoomGroupInner {
             Err(RoomGroupError::LeafRefused(_)
                 | RoomGroupError::GroupNotOfRoom
                 | RoomGroupError::LeafWaiting
-                | RoomGroupError::CarriesEndedLeaf)
+                | RoomGroupError::CarriesEndedLeaf
+                | RoomGroupError::AddNotCited)
         ) {
             restore_storage(self.provider.storage(), before);
             let id = self.gref.mls_id()?;
@@ -1881,110 +1973,151 @@ impl RoomGroupInner {
         true
     }
 
-    /// Add a member: the committer's half of [`RoomGroup::add_member_at`].
-    async fn commit_add(
+    /// The committer's half of [`RoomGroup::change`]: every Commit this node
+    /// authors but a bare rotation is made here.
+    async fn commit_change(
         &mut self,
-        key_id: &str,
-        key_package: KeyPackage,
+        change: GroupChange,
         at: DateTime<Utc>,
     ) -> Result<RoomCommit, RoomGroupError> {
-        // The door, before anything is merged: the new leaf's vouch (CC 5.1).
-        self.check_door(
-            key_package.leaf_node().credential(),
-            key_package.leaf_node().signature_key().as_slice(),
-            Some(key_id),
-        )?;
-        let (prev, further) = self.author_prev()?;
-        // HPKE-encrypts the Welcome to the KeyPackage's init_key and path
-        // secrets to the copath: a panic restores the pre-Add group, and
-        // nothing below (claim, join map, persist) has run.
-        let signer = &self.signer;
-        let (commit_msg, welcome_msg, _group_info) =
-            crypto_panic::guard_group_op(&mut self.provider, &mut self.group, |group, provider| {
-                let out = group
-                    .add_members(provider, signer, &[key_package])
-                    .map_err(|e| RoomGroupError::AddFailed(format!("{e:?}")))?;
-                group.merge_pending_commit(provider).map_err(|e| {
-                    RoomGroupError::AddFailed(format!("merge_pending_commit: {e:?}"))
-                })?;
-                Ok::<_, RoomGroupError>(out)
-            })
-            .map_err(RoomGroupError::CryptoPanic)??;
-        let commit = serialize_mls_message(&commit_msg)?;
-        let welcome = Some(serialize_mls_message(&welcome_msg)?);
-        self.record_applied(None, prev, false);
-        #[cfg(test)]
-        self.place_for_test(&commit);
-        self.member_joins.insert(key_id.to_string(), at);
-        self.persist_and_seal(commit, welcome, vec![key_id.to_string()], prev, further)
-            .await
-    }
-
-    /// Remove a member: the committer's half of [`RoomGroup::remove_member_at`].
-    async fn commit_remove(&mut self, key_id: &str) -> Result<RoomCommit, RoomGroupError> {
-        let idx = self.leaf_of(key_id)?;
-        let (prev, further) = self.author_prev()?;
-        // Path secrets go to every copath leaf's encryption_key: a panic
-        // restores the pre-Remove group before anything else has run.
-        let signer = &self.signer;
-        let (commit_msg, welcome_msg, _group_info) =
-            crypto_panic::guard_group_op(&mut self.provider, &mut self.group, |group, provider| {
-                let out = group
-                    .remove_members(provider, signer, &[idx])
-                    .map_err(|e| RoomGroupError::RemoveFailed(format!("{e:?}")))?;
-                group.merge_pending_commit(provider).map_err(|e| {
-                    RoomGroupError::RemoveFailed(format!("merge_pending_commit: {e:?}"))
-                })?;
-                Ok::<_, RoomGroupError>(out)
-            })
-            .map_err(RoomGroupError::CryptoPanic)??;
-        let commit = serialize_mls_message(&commit_msg)?;
-        let welcome = welcome_msg.map(|m| serialize_mls_message(&m)).transpose()?;
-        self.record_applied(None, prev, false);
-        #[cfg(test)]
-        self.place_for_test(&commit);
-        self.member_joins.remove(key_id);
-        self.persist_and_seal(commit, welcome, Vec::new(), prev, further)
-            .await
-    }
-
-    /// Remove every leaf of each member named, in one Commit.
-    async fn commit_remove_many(
-        &mut self,
-        members: &[String],
-    ) -> Result<RoomCommit, RoomGroupError> {
-        let own = self.group.own_leaf_index();
-        let idx: Vec<LeafNodeIndex> = self
-            .group
-            .members()
-            .filter(|m| m.index != own && members.contains(&self.names.of(&m.credential)))
-            .map(|m| m.index)
-            .collect();
-        if idx.is_empty() {
-            return Err(RoomGroupError::MemberNotFound(members.join(",")));
+        let GroupChange { remove, add, renew } = change;
+        let failed: fn(String) -> RoomGroupError = if !add.is_empty() {
+            RoomGroupError::AddFailed
+        } else if !remove.is_empty() {
+            RoomGroupError::RemoveFailed
+        } else {
+            RoomGroupError::RotateFailed
+        };
+        // The door, before anything is merged: each new leaf's vouch (CC 5.1).
+        let (added, packages) = self.check_adds(add)?;
+        let mut removed = Vec::with_capacity(remove.len());
+        for device in &remove {
+            removed.push(self.leaf_of(device)?);
         }
+        let renewed = match &renew {
+            Some((signer, presentation)) => {
+                let credential = credential_for(presentation);
+                let key = signer.to_public_vec();
+                self.check_door(&credential, &key, None)?;
+                Some(CredentialWithKey {
+                    credential,
+                    signature_key: key.into(),
+                })
+            }
+            None => None,
+        };
         let (prev, further) = self.author_prev()?;
-        let signer = &self.signer;
-        let (commit_msg, welcome_msg, _group_info) =
+        if let Some((signer, _)) = &renew {
+            signer
+                .store(self.provider.storage())
+                .map_err(|e| failed(format!("store new signature key: {e:?}")))?;
+        }
+        // Path secrets go to the copath and each Welcome to its KeyPackage's
+        // init key: a panic restores the group as it was, and nothing below
+        // (join map, ledger, persist) has run.
+        let old_signer = &self.signer;
+        let new_signer = renew.as_ref().map(|(s, _)| s);
+        let bundle =
             crypto_panic::guard_group_op(&mut self.provider, &mut self.group, |group, provider| {
-                let out = group
-                    .remove_members(provider, signer, &idx)
-                    .map_err(|e| RoomGroupError::RemoveFailed(format!("{e:?}")))?;
-                group.merge_pending_commit(provider).map_err(|e| {
-                    RoomGroupError::RemoveFailed(format!("merge_pending_commit: {e:?}"))
-                })?;
-                Ok::<_, RoomGroupError>(out)
+                // Always with an update path: a Commit that only Adds renews
+                // the committer's path too.
+                let builder = group
+                    .commit_builder()
+                    .force_self_update(true)
+                    .propose_removals(removed)
+                    .propose_adds(packages)
+                    .load_psks(provider.storage())
+                    .map_err(|e| failed(format!("{e:?}")))?;
+                let (rand, crypto) = (provider.rand(), provider.crypto());
+                let built = match (new_signer, renewed) {
+                    (Some(signer), Some(credential_with_key)) => builder.build_with_new_signer(
+                        rand,
+                        crypto,
+                        old_signer,
+                        openmls::prelude::NewSignerBundle {
+                            signer,
+                            credential_with_key,
+                        },
+                        |_| true,
+                    ),
+                    _ => builder.build(rand, crypto, old_signer, |_| true),
+                };
+                let bundle = built
+                    .map_err(|e| failed(format!("{e:?}")))?
+                    .stage_commit(provider)
+                    .map_err(|e| failed(format!("{e:?}")))?;
+                group
+                    .merge_pending_commit(provider)
+                    .map_err(|e| failed(format!("merge_pending_commit: {e:?}")))?;
+                Ok::<_, RoomGroupError>(bundle)
             })
             .map_err(RoomGroupError::CryptoPanic)??;
-        let commit = serialize_mls_message(&commit_msg)?;
-        let welcome = welcome_msg.map(|m| serialize_mls_message(&m)).transpose()?;
+        if let Some((signer, _)) = renew {
+            self.signer = signer;
+        }
+        let commit = serialize_mls_message(bundle.commit())?;
+        let welcome = bundle
+            .to_welcome_msg()
+            .map(|m| serialize_mls_message(&m))
+            .transpose()?;
         self.record_applied(None, prev, false);
         #[cfg(test)]
         self.place_for_test(&commit);
-        let after = self.credential_ids();
-        self.member_joins.retain(|m, _| after.contains(m));
-        self.persist_and_seal(commit, welcome, Vec::new(), prev, further)
+        self.note_joins(&remove, &added, at);
+        self.persist_and_seal(commit, welcome, added, prev, further)
             .await
+    }
+
+    /// The packages a Commit adds, each through the leaf door, with the devices
+    /// they seat.
+    fn check_adds(
+        &self,
+        add: Vec<(String, KeyPackage)>,
+    ) -> Result<(Vec<String>, Vec<KeyPackage>), RoomGroupError> {
+        let mut added = Vec::with_capacity(add.len());
+        let mut packages = Vec::with_capacity(add.len());
+        for (member, kp) in add {
+            let got = u16::from(kp.ciphersuite());
+            if got != CIPHERSUITE_ID {
+                return Err(RoomGroupError::CiphersuiteMismatch {
+                    key_id: member,
+                    got,
+                });
+            }
+            let who = self.check_door(
+                kp.leaf_node().credential(),
+                kp.leaf_node().signature_key().as_slice(),
+                Some(&member),
+            )?;
+            added.push(who.device);
+            packages.push(kp);
+        }
+        Ok((added, packages))
+    }
+
+    /// Keep when each device's leaf entered, across a Commit made here.
+    fn note_joins(&mut self, removed: &[String], added: &[String], at: DateTime<Utc>) {
+        for device in removed {
+            self.member_joins.remove(device);
+        }
+        for device in added {
+            if removed.contains(device) {
+                self.door.count(MLS_STALE_LEAF_READDED);
+            }
+            self.member_joins.insert(device.clone(), at);
+        }
+    }
+
+    /// Every device of `members` with a leaf here but this one.
+    fn devices_of(&self, members: &[String]) -> Vec<String> {
+        let own = self.group.own_leaf_index();
+        self.group
+            .members()
+            .filter(|m| m.index != own)
+            .map(|m| self.names.of(&m.credential))
+            .filter(|w| members.contains(&w.member))
+            .map(|w| w.device)
+            .collect()
     }
 
     /// Rotate the own leaf: the committer's half of [`RoomGroup::rotate_at`].
@@ -2047,20 +2180,21 @@ impl RoomGroupInner {
         Ok(())
     }
 
-    /// Resolve a member (the signer of the leaf's vouch) to its MLS leaf index.
-    fn leaf_of(&self, member: &str) -> Result<openmls::prelude::LeafNodeIndex, RoomGroupError> {
+    /// Resolve a device (the key that signed the leaf's vouch) to its MLS leaf
+    /// index.
+    fn leaf_of(&self, device: &str) -> Result<openmls::prelude::LeafNodeIndex, RoomGroupError> {
         self.group
             .members()
-            .find(|m| self.names.of(&m.credential) == member)
+            .find(|m| self.names.of(&m.credential).device == device)
             .map(|m| m.index)
-            .ok_or_else(|| RoomGroupError::MemberNotFound(member.to_string()))
+            .ok_or_else(|| RoomGroupError::MemberNotFound(device.to_string()))
     }
 
-    /// The members of the group, in leaf order.
+    /// The device of every leaf of the group, in leaf order.
     fn credential_ids(&self) -> Vec<String> {
         self.group
             .members()
-            .map(|m| self.names.of(&m.credential))
+            .map(|m| self.names.of(&m.credential).device)
             .collect()
     }
 
@@ -2073,6 +2207,7 @@ impl RoomGroupInner {
                 GroupRef::Chat { .. } => None,
             },
             group_id: self.group.group_id().as_slice().to_vec(),
+            suite: self.gref.suite(),
         }
     }
 
@@ -2082,7 +2217,7 @@ impl RoomGroupInner {
         credential: &openmls::prelude::Credential,
         leaf_key: &[u8],
         member: Option<&str>,
-    ) -> Result<String, RoomGroupError> {
+    ) -> Result<LeafWho, RoomGroupError> {
         check_door_leaf(
             self.door.as_ref(),
             &self.door_group(),
@@ -2184,7 +2319,7 @@ impl RoomGroup {
             .map_err(|e| RoomGroupError::CreateFailed(format!("store signature key: {e:?}")))?;
 
         // The own leaf at the room's door, before the group exists.
-        let own_key_id = check_leaf(
+        let own = check_leaf(
             door.as_ref(),
             &DoorGroup {
                 room: gref.room(),
@@ -2193,6 +2328,8 @@ impl RoomGroup {
                     GroupRef::Chat { .. } => None,
                 },
                 group_id: group_id.as_slice(),
+                suite: gref.suite(),
+                classical_stop_ms: super::leaf::CLASSICAL_STOP_MS,
             },
             Some(presentation),
             &signer.to_public_vec(),
@@ -2239,18 +2376,19 @@ impl RoomGroup {
             store,
             retained_epochs: retained_epochs.max(1),
             held_commits: Vec::new(),
+            row_facts: VecDeque::new(),
             standing: None,
             #[cfg(test)]
             auto_place: true,
             ledger: EpochLedger {
                 // CIRISEdge#696 — the lineage: who created this group, when.
                 creation: Some(GroupCreation {
-                    by: own_key_id.clone(),
+                    by: own.device.clone(),
                     at_ms: created_at.timestamp_millis(),
                 }),
                 ..EpochLedger::default()
             },
-            member_joins: HashMap::from([(own_key_id, created_at)]),
+            member_joins: HashMap::from([(own.device, created_at)]),
         };
 
         // Persist the genesis epoch before handing out a handle: a
@@ -2453,6 +2591,7 @@ impl JoinCandidate {
                 GroupRef::Chat { .. } => None,
             },
             group_id: expected.as_slice().to_vec(),
+            suite: gref.suite(),
         };
         {
             let signer_leaf = staged
@@ -2495,7 +2634,7 @@ impl JoinCandidate {
         let names = Arc::new(Names::new(Arc::clone(&door)));
         let member_joins: HashMap<String, DateTime<Utc>> = group
             .members()
-            .map(|m| (names.of(&m.credential), joined_at))
+            .map(|m| (names.of(&m.credential).device, joined_at))
             .collect();
         let mut inner = RoomGroupInner {
             slot: slot.clone(),
@@ -2508,6 +2647,7 @@ impl JoinCandidate {
             store,
             retained_epochs: retained_epochs.max(1),
             held_commits: Vec::new(),
+            row_facts: VecDeque::new(),
             standing: None,
             #[cfg(test)]
             auto_place: true,
@@ -2526,7 +2666,7 @@ impl JoinCandidate {
         self.inner.epoch()
     }
 
-    /// The tree the candidate joins, the cited Commit's: the identity
+    /// The tree the candidate joins, the cited Commit's: the device
     /// reference of every leaf, as a reader states a Commit's tree to the
     /// store's readings. The start reading is told it (a tree not stated
     /// does not stand, Kernel 0.6.22).
@@ -2750,6 +2890,7 @@ async fn load_inner(
         store,
         retained_epochs: retained_epochs.max(1),
         held_commits: Vec::new(),
+        row_facts: VecDeque::new(),
         standing: None,
         #[cfg(test)]
         auto_place: true,
@@ -2781,7 +2922,18 @@ impl RoomGroup {
             .unwrap_or_default()
     }
 
-    /// The members of the group (the signer of each leaf's vouch), in leaf order.
+    /// Who every leaf of the group is, in leaf order.
+    pub async fn leaves(&self) -> Vec<LeafWho> {
+        let inner = self.inner.lock().await;
+        inner
+            .group
+            .members()
+            .map(|m| inner.names.of(&m.credential))
+            .collect()
+    }
+
+    /// The devices of the group (the key that signed each leaf's vouch), in
+    /// leaf order.
     pub async fn member_key_ids(&self) -> Vec<String> {
         self.inner.lock().await.credential_ids()
     }
@@ -3057,44 +3209,80 @@ impl RoomGroup {
         Ok(true)
     }
 
-    /// Add a member from a KeyPackage that member published, advance
-    /// the epoch, persist, and *then* return the wire artifacts.
+    /// Add one device of `member` from a KeyPackage it published, advance
+    /// the epoch, persist, and *then* return the wire artifacts. The device is
+    /// the one whose key signed the vouch the KeyPackage presents.
     ///
     /// The KeyPackage's ciphersuite is checked **before** the roster
     /// is touched so a mismatched member cannot leave the group in a
     /// partially-advanced state.
     pub async fn add_member(
         &self,
-        key_id: &str,
+        member: &str,
         key_package: KeyPackage,
     ) -> Result<RoomCommit, RoomGroupError> {
-        self.add_member_at(key_id, key_package, now_ms()).await
+        self.add_member_at(member, key_package, now_ms()).await
     }
 
     /// [`Self::add_member`] with an explicit instant for the join map
     /// (CIRISEdge#676). The instant decides nothing about Commits.
     pub async fn add_member_at(
         &self,
-        key_id: &str,
+        member: &str,
         key_package: KeyPackage,
         at: DateTime<Utc>,
     ) -> Result<RoomCommit, RoomGroupError> {
-        let got = u16::from(key_package.ciphersuite());
-        if got != CIPHERSUITE_ID {
-            return Err(RoomGroupError::CiphersuiteMismatch {
-                key_id: key_id.to_string(),
-                got,
-            });
-        }
-        let mut guard = self.inner.lock().await;
-        guard.commit_add(key_id, key_package, at).await
+        let change = GroupChange {
+            add: vec![(member.to_owned(), key_package)],
+            ..GroupChange::default()
+        };
+        self.inner.lock().await.commit_change(change, at).await
     }
 
-    /// Remove a member by CIRIS `key_id`, advance the epoch, persist,
+    /// Make one Commit of several changes: leaves removed, KeyPackages added
+    /// and this node's own leaf renewed, in any mix (CC 5.1: a committer
+    /// removes every ended leaf in the Commit it places, whatever else the
+    /// Commit does). With nothing named it is a bare self-update.
+    ///
+    /// # Errors
+    /// [`RoomGroupError::MemberNotFound`] where a device to remove has no
+    /// leaf; [`RoomGroupError::CiphersuiteMismatch`]; the door's refusal of a
+    /// new leaf; [`RoomGroupError::HeadNotPlaced`]; an MLS failure. Nothing
+    /// advanced on any of them.
+    pub async fn change(&self, change: GroupChange) -> Result<RoomCommit, RoomGroupError> {
+        let mut guard = self.inner.lock().await;
+        guard.commit_change(change, now_ms()).await
+    }
+
+    /// The rows the next Commit this node authors extends and decides against
+    /// (`prev`, `further_prev`); `None` while the head has no known row.
+    pub async fn next_parents(&self) -> Option<(Option<RowId>, Vec<RowId>)> {
+        self.inner.lock().await.author_prev().ok()
+    }
+
+    /// Each leaf of the group: who it is, and the vouch it presents.
+    pub async fn presented_leaves(&self) -> Vec<(LeafWho, Option<LeafPresentation>)> {
+        let inner = self.inner.lock().await;
+        inner
+            .group
+            .members()
+            .map(|m| {
+                (
+                    inner.names.of(&m.credential),
+                    presentation_of(&m.credential),
+                )
+            })
+            .collect()
+    }
+
+    /// Remove the leaf of the device `key_id`, advance the epoch, persist,
     /// and *then* return the wire artifacts.
     pub async fn remove_member(&self, key_id: &str) -> Result<RoomCommit, RoomGroupError> {
-        let mut guard = self.inner.lock().await;
-        guard.commit_remove(key_id).await
+        let change = GroupChange {
+            remove: vec![key_id.to_owned()],
+            ..GroupChange::default()
+        };
+        self.change(change).await
     }
 
     /// Remove every leaf of each of `members` in ONE Commit (CC 5.1: removals
@@ -3107,7 +3295,15 @@ impl RoomGroup {
     /// [`RoomGroupError::HeadNotPlaced`]; an MLS failure (nothing advanced).
     pub async fn remove_members(&self, members: &[String]) -> Result<RoomCommit, RoomGroupError> {
         let mut guard = self.inner.lock().await;
-        guard.commit_remove_many(members).await
+        let remove = guard.devices_of(members);
+        if remove.is_empty() {
+            return Err(RoomGroupError::MemberNotFound(members.join(",")));
+        }
+        let change = GroupChange {
+            remove,
+            ..GroupChange::default()
+        };
+        guard.commit_change(change, now_ms()).await
     }
 
     /// Rotate this node's own leaf (an MLS self-update commit),
@@ -3155,9 +3351,27 @@ impl RoomGroup {
         row: RowId,
         prev: Option<RowId>,
     ) -> Result<CommitApplyOutcome, RoomGroupError> {
+        self.apply_remote_commit_row(commit, row, prev, CommitRowFacts::default())
+            .await
+    }
+
+    /// [`Self::apply_remote_commit`] with what the Commit's row states that
+    /// its message must agree with ([`CommitRowFacts`]): the runtime's path.
+    ///
+    /// # Errors
+    /// As [`Self::apply_remote_commit`]; [`RoomGroupError::AddNotCited`] and
+    /// `leaf_vouch_not_by_member` where the message disagrees with its row.
+    pub async fn apply_remote_commit_row(
+        &self,
+        commit: &[u8],
+        row: RowId,
+        prev: Option<RowId>,
+        facts: CommitRowFacts,
+    ) -> Result<CommitApplyOutcome, RoomGroupError> {
         let mut guard = self.inner.lock().await;
         let inner = &mut *guard;
         inner.check_commit_frame(commit)?;
+        inner.note_facts(row, facts);
 
         if let Some(done) = inner.ledger.applied.iter().find(|a| a.row == Some(row)) {
             return Ok(CommitApplyOutcome::AlreadyApplied(done.epoch));
@@ -3333,30 +3547,37 @@ impl RoomGroup {
         }
     }
 
-    /// Re-add a stale leaf: the Commit a standing member makes to take the leaf
-    /// `key_id` out of the tree and put it back from `key_package` (an unspent or
-    /// last-resort KeyPackage of that device), with the Welcome that gets it back
-    /// in (`mls_stale_leaf_readded`). One Commit carries both the removal and the
+    /// Re-add a stale leaf: the Commit a standing member makes to take a device
+    /// of `member` out of the tree and put it back from `key_package` (an
+    /// unspent or last-resort KeyPackage of that device, which its vouch
+    /// names), with the Welcome that gets it back in
+    /// (`mls_stale_leaf_readded`). One Commit carries both the removal and the
     /// add. The host places it and the Welcome; J11 runs the loop.
     ///
     /// # Errors
-    /// [`RoomGroupError::MemberNotFound`] where no leaf is `key_id`'s;
+    /// [`RoomGroupError::MemberNotFound`] where that device has no leaf;
     /// [`RoomGroupError::CiphersuiteMismatch`]; the door's refusal of the new
     /// leaf; [`RoomGroupError::HeadNotPlaced`]; an MLS failure.
     pub async fn readd_member(
         &self,
-        key_id: &str,
+        member: &str,
         key_package: KeyPackage,
     ) -> Result<RoomCommit, RoomGroupError> {
-        let got = u16::from(key_package.ciphersuite());
-        if got != CIPHERSUITE_ID {
-            return Err(RoomGroupError::CiphersuiteMismatch {
-                key_id: key_id.to_string(),
-                got,
-            });
-        }
         let mut guard = self.inner.lock().await;
-        guard.commit_readd(key_id, key_package, now_ms()).await
+        let leaf = key_package.leaf_node();
+        let device = guard.names.of(leaf.credential()).device;
+        if guard.leaf_of(&device).is_err() {
+            // A leaf the door refuses says so; one it passes has none here.
+            let key = leaf.signature_key().as_slice();
+            guard.check_door(leaf.credential(), key, Some(member))?;
+            return Err(RoomGroupError::MemberNotFound(device));
+        }
+        let change = GroupChange {
+            remove: vec![device],
+            add: vec![(member.to_owned(), key_package)],
+            renew: None,
+        };
+        guard.commit_change(change, now_ms()).await
     }
 
     /// Renew this node's own leaf: a self-update that replaces the leaf's
@@ -3372,8 +3593,11 @@ impl RoomGroup {
         new_signer: SignatureKeyPair,
         presentation: &LeafPresentation,
     ) -> Result<RoomCommit, RoomGroupError> {
-        let mut guard = self.inner.lock().await;
-        guard.commit_renew(new_signer, presentation).await
+        let change = GroupChange {
+            renew: Some((new_signer, presentation.clone())),
+            ..GroupChange::default()
+        };
+        self.change(change).await
     }
 }
 
@@ -3685,112 +3909,6 @@ impl RoomGroupInner {
             epoch: sealed.epoch(),
         })
     }
-
-    /// Remove a stale leaf and add it back from `key_package`, in one Commit.
-    async fn commit_readd(
-        &mut self,
-        key_id: &str,
-        key_package: KeyPackage,
-        at: DateTime<Utc>,
-    ) -> Result<RoomCommit, RoomGroupError> {
-        self.check_door(
-            key_package.leaf_node().credential(),
-            key_package.leaf_node().signature_key().as_slice(),
-            Some(key_id),
-        )?;
-        let idx = self.leaf_of(key_id)?;
-        let (prev, further) = self.author_prev()?;
-        let signer = &self.signer;
-        let bundle =
-            crypto_panic::guard_group_op(&mut self.provider, &mut self.group, |group, provider| {
-                let bundle = group
-                    .commit_builder()
-                    .propose_removals([idx])
-                    .propose_adds([key_package])
-                    .load_psks(provider.storage())
-                    .map_err(|e| RoomGroupError::AddFailed(format!("{e:?}")))?
-                    .build(provider.rand(), provider.crypto(), signer, |_| true)
-                    .map_err(|e| RoomGroupError::AddFailed(format!("{e:?}")))?
-                    .stage_commit(provider)
-                    .map_err(|e| RoomGroupError::AddFailed(format!("{e:?}")))?;
-                group.merge_pending_commit(provider).map_err(|e| {
-                    RoomGroupError::AddFailed(format!("merge_pending_commit: {e:?}"))
-                })?;
-                Ok::<_, RoomGroupError>(bundle)
-            })
-            .map_err(RoomGroupError::CryptoPanic)??;
-        let commit = serialize_mls_message(bundle.commit())?;
-        let welcome = bundle
-            .to_welcome_msg()
-            .map(|m| serialize_mls_message(&m))
-            .transpose()?;
-        self.record_applied(None, prev, false);
-        #[cfg(test)]
-        self.place_for_test(&commit);
-        self.member_joins.insert(key_id.to_string(), at);
-        self.door.count(MLS_STALE_LEAF_READDED);
-        self.persist_and_seal(commit, welcome, vec![key_id.to_string()], prev, further)
-            .await
-    }
-
-    /// The renewal Commit: a self-update that replaces this node's leaf key and
-    /// vouch (CC 5.1, R11).
-    async fn commit_renew(
-        &mut self,
-        new_signer: SignatureKeyPair,
-        presentation: &LeafPresentation,
-    ) -> Result<RoomCommit, RoomGroupError> {
-        let credential = credential_for(presentation);
-        let new_key = new_signer.to_public_vec();
-        // The door, before anything is merged: the new leaf's vouch.
-        self.check_door(&credential, &new_key, None)?;
-        let (prev, further) = self.author_prev()?;
-        new_signer
-            .store(self.provider.storage())
-            .map_err(|e| RoomGroupError::RotateFailed(format!("store new signature key: {e:?}")))?;
-        let old_signer = &self.signer;
-        let bundle =
-            crypto_panic::guard_group_op(&mut self.provider, &mut self.group, |group, provider| {
-                let new_bundle = openmls::prelude::NewSignerBundle {
-                    signer: &new_signer,
-                    credential_with_key: CredentialWithKey {
-                        credential,
-                        signature_key: new_key.into(),
-                    },
-                };
-                let bundle = group
-                    .commit_builder()
-                    .consume_proposal_store(true)
-                    .load_psks(provider.storage())
-                    .map_err(|e| RoomGroupError::RotateFailed(format!("{e:?}")))?
-                    .build_with_new_signer(
-                        provider.rand(),
-                        provider.crypto(),
-                        old_signer,
-                        new_bundle,
-                        |_| true,
-                    )
-                    .map_err(|e| RoomGroupError::RotateFailed(format!("{e:?}")))?
-                    .stage_commit(provider)
-                    .map_err(|e| RoomGroupError::RotateFailed(format!("{e:?}")))?;
-                group.merge_pending_commit(provider).map_err(|e| {
-                    RoomGroupError::RotateFailed(format!("merge_pending_commit: {e:?}"))
-                })?;
-                Ok::<_, RoomGroupError>(bundle)
-            })
-            .map_err(RoomGroupError::CryptoPanic)??;
-        self.signer = new_signer;
-        let commit = serialize_mls_message(bundle.commit())?;
-        let welcome = bundle
-            .to_welcome_msg()
-            .map(|m| serialize_mls_message(&m))
-            .transpose()?;
-        self.record_applied(None, prev, false);
-        #[cfg(test)]
-        self.place_for_test(&commit);
-        self.persist_and_seal(commit, welcome, Vec::new(), prev, further)
-            .await
-    }
 }
 
 /// The door's check of everything a staged Commit brings in or is made by
@@ -3811,8 +3929,33 @@ fn door_check_staged(
     sender_key: Option<&[u8]>,
     staged: &StagedCommit,
     at: DoorAt,
+    facts: &CommitRowFacts,
 ) -> Result<(), RoomGroupError> {
-    let committer = names.of(sender_credential);
+    // CC 5.1 P5:93: the MLS sender is a leaf vouched by the member the row's
+    // signer speaks for, read at that row; the door's `not_by_member` tells
+    // another member's leaf apart.
+    let committer = facts
+        .signer
+        .clone()
+        .unwrap_or_else(|| names.of(sender_credential).member);
+    // CC 5.1 P5:97: each Add is a KeyPackage the row cites, byte for byte.
+    if let Some(cited) = &facts.cited_packages {
+        let cited: Vec<Vec<u8>> = cited
+            .iter()
+            .filter_map(|m| key_package_bytes_of(m))
+            .collect();
+        for add in staged.add_proposals() {
+            let kp = add
+                .add_proposal()
+                .key_package()
+                .tls_serialize_detached()
+                .map_err(|e| RoomGroupError::ApplyFailed(format!("key package encode: {e:?}")))?;
+            if !cited.contains(&kp) {
+                door.count(MLS_COMMIT_ADD_NOT_CITED);
+                return Err(RoomGroupError::AddNotCited);
+            }
+        }
+    }
     for add in staged.add_proposals() {
         let leaf = add.add_proposal().key_package().leaf_node();
         check_door_leaf(
@@ -3861,6 +4004,17 @@ fn door_check_staged(
         )?,
     };
     Ok(())
+}
+
+/// The KeyPackage a row's `message` carries (the `MlsMessage` framing edge
+/// mints), as its own TLS encoding: what an Add's KeyPackage is compared
+/// with. `None` for bytes that are no KeyPackage message.
+fn key_package_bytes_of(message: &[u8]) -> Option<Vec<u8>> {
+    let msg = MlsMessageIn::tls_deserialize(&mut &*message).ok()?;
+    let openmls::prelude::MlsMessageBodyIn::KeyPackage(kp) = msg.extract() else {
+        return None;
+    };
+    kp.tls_serialize_detached().ok()
 }
 
 /// Overwrite an openmls in-memory storage map wholesale.

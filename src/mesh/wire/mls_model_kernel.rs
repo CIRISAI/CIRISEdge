@@ -1,5 +1,5 @@
-//! The Kernel's start-rule fixture (kernel-v0.6.22, `mls_m13.json`; see
-//! `vectors/kernel-0.6.22-mls_m13.PROVENANCE`) run through the store
+//! The Kernel's start-rule fixture (kernel-v0.7.0, `mls_m13.json`; see
+//! `vectors/kernel-0.7.0-mls_m13.PROVENANCE`) run through the store
 //! double's one reading ([`super::model`]). The loader below only maps the
 //! Kernel's model rows onto the double's; the rules are in `mls_model.rs`.
 //! A case the loader cannot map is named and fails the run. At the pin this
@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::model::{Head, Kind, Model, Read, Row, Seated};
 
-const FIXTURE: &str = include_str!("vectors/kernel-0.6.22-mls_m13.json");
+const FIXTURE: &str = include_str!("vectors/kernel-0.7.0-mls_m13.json");
 
 fn s(v: &Value) -> Option<String> {
     v.as_str().map(str::to_owned)

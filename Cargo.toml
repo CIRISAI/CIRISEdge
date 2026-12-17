@@ -87,9 +87,11 @@ leviculum-std  = { git = "https://github.com/CIRISAI/leviculum", rev = "8f61b94e
 
 [features]
 default = []
-# The MLS room group (src/rooms/mls). OFF by default: group.rs still uses the node
-# key as the leaf credential, which the specification forbids; it must not be
-# reachable by accident.
+# The MLS room and call groups (src/rooms/mls, src/mesh/wire/mls.rs). OFF by
+# default until the release turns it on (the W10 item of the 47.5 plan): the
+# leaf credential is a fresh per-device key under a presented vouch (CC 5.1;
+# a node key is refused by name, `mls_signer_is_node_key`), and CI runs the
+# lib tests with this feature on.
 rooms-mls = ["dep:openmls", "dep:openmls_libcrux_crypto", "dep:openmls_basic_credential", "dep:openmls_traits", "dep:tls_codec"]
 # Forwards the test trust-root relaxation to the one persist and verify-core; never in a release build.
 test-anchor = ["ciris-persist/test-anchor", "ciris-verify-core/test-anchor"]

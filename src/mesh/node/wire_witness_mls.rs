@@ -870,11 +870,17 @@ async fn node_mls_admissions_are_read_once_per_read_gap() {
     let _a = joined(&mut l).await;
     let f0 = l.rounds().0;
     let t0 = tokio::time::Instant::now();
+    // The count before the burst's last change: a full round ending after it
+    // read the last change or runs while a later one is owed. Taken after the
+    // burst instead, a loaded host could finish the last read round before
+    // the count is taken, and no further round would ever come.
+    let mut before_last = f0;
     for _ in 0..50 {
+        before_last = l.rounds().0;
         l.mesh.store_changed();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    l.full_round().await;
+    l.full_round_since(before_last).await;
     let elapsed = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
     let rounds = l.rounds().0 - f0;
     assert!(

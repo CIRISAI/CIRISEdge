@@ -2042,6 +2042,73 @@ impl StorePort for MemStore {
         self.mls_backend()?.mls_node_kid().await
     }
 
+    async fn mls_door_read(
+        &self,
+        presentation: &[u8],
+        at: super::mls::MlsDoorAt,
+    ) -> Result<super::mls::MlsDoorRead, PortError> {
+        self.mls_backend()?.mls_door_read(presentation, at).await
+    }
+
+    async fn mls_draft_ends(
+        &self,
+        room: &str,
+        commit: super::mls::MlsEndsDraft<'_>,
+    ) -> Result<super::mls::MlsRead<Vec<super::mls::MlsVouchEnd>>, PortError> {
+        self.mls_backend()?.mls_draft_ends(room, commit).await
+    }
+
+    async fn mls_uncited_withdrawals(
+        &self,
+        room: &str,
+        group: super::mls::MlsGroupSel,
+        on: Option<RowId>,
+        adds: &[String],
+        trees: super::mls::MlsTrees<'_>,
+    ) -> Result<super::mls::MlsRead<Vec<super::mls::MlsWithdrawal>>, PortError> {
+        self.mls_backend()?
+            .mls_uncited_withdrawals(room, group, on, adds, trees)
+            .await
+    }
+
+    async fn mls_device_seated(
+        &self,
+        room: &str,
+        device: &str,
+    ) -> Result<super::mls::MlsRead<bool>, PortError> {
+        self.mls_backend()?.mls_device_seated(room, device).await
+    }
+
+    async fn mls_draft_vouch_withdrawal(
+        &self,
+        pen: &super::mls::MlsPen,
+        presentation: &[u8],
+        room: &super::mls::MlsRoomRef,
+        asserted_at_ms: u64,
+    ) -> Result<super::mls::MlsWithdrawalDraft, PortError> {
+        self.mls_backend()?
+            .mls_draft_vouch_withdrawal(pen, presentation, room, asserted_at_ms)
+            .await
+    }
+
+    async fn mls_signer_seat(&self, device: &str) -> Result<super::mls::MlsSignerSeat, PortError> {
+        self.mls_backend()?.mls_signer_seat(device).await
+    }
+
+    async fn mls_row_voice(
+        &self,
+        row: &RowId,
+    ) -> Result<super::mls::MlsRead<Option<String>>, PortError> {
+        self.mls_backend()?.mls_row_voice(row).await
+    }
+
+    async fn mls_key_package_message(
+        &self,
+        row: &RowId,
+    ) -> Result<super::mls::MlsRead<Option<Vec<u8>>>, PortError> {
+        self.mls_backend()?.mls_key_package_message(row).await
+    }
+
     async fn mls_draft_key_package(
         &self,
         pen: &super::mls::MlsPen,
@@ -2095,6 +2162,14 @@ impl StorePort for MemStore {
         self.mls_backend()?
             .mls_welcome_starts(room, group, welcome, trees)
             .await
+    }
+
+    async fn mls_welcome_counts(
+        &self,
+        welcome: &super::mls::WelcomeRow,
+        trees: super::mls::MlsTrees<'_>,
+    ) -> Result<super::mls::MlsRead<bool>, PortError> {
+        self.mls_backend()?.mls_welcome_counts(welcome, trees).await
     }
 
     async fn mls_branch_standing(
