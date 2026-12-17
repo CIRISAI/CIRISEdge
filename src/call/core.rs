@@ -8,9 +8,8 @@
 //!   [`CoreIn::Member`] (a member, not a member, or not yet). A binding waits in
 //!   the bounded pending table meanwhile, and the chunks of its stream are
 //!   counted unbound and dropped: chunks never wait.
-//! - [`keys`](super::keys): the publisher's own key per stream
-//!   ([`CallKeys`]); [`OwnKeys`] for this node's own streams. A missing key is a
-//!   wait.
+//! - [`keys`](super::keys): the key per stream and epoch of the call's MLS
+//!   group ([`CallKeys`]). A missing key is a wait.
 //! - [`Sender`] and [`ReceiveStage`]: the two media pipelines.
 //! - [`RoomTree`]: who relays whose media to whom. The
 //!   core feeds it links, estimates, bound publishers, the roster, attendees and
@@ -25,9 +24,10 @@
 //! the re-announcements.
 //!
 //! **Revocation.** A member the roster drops loses its bindings and its links at
-//! once. The host then hands the survivors a new key (`UseKey`); every publisher
-//! rolls its own streams under its new mint, and the removed member never holds
-//! it.
+//! once. The call group's next epoch is made without it, every publisher moves its
+//! own streams there ([`HostCmd::UseEpoch`]), and the removed member never holds a
+//! key of that epoch. Until such an epoch stands own media may be held
+//! ([`HostCmd::HoldMedia`]).
 //!
 //! Chunks and bytes: the core never touches a link. It names links by
 //! [`LinkId`], emits [`CoreOut::Pace`] for a chunk and [`CoreOut::Control`] for a
@@ -48,13 +48,13 @@ use super::auth::{
     BINDING_REANNOUNCE_MS, FINAL_SEQ_NONE,
 };
 use super::inner::HopKey;
-use super::keys::{CallKeys, OwnKeys};
+use super::keys::CallKeys;
 use super::port::{wire_bytes, Lane, LinkId, PaceUnit};
 use super::recv::{Ctx, LinkRx, ReceiveStage, RecvOut, Route};
 use super::send::{class_of, MediaFrame, OwnStream, SealedUnit, Sender};
 use super::tree::{RoomTree, RosterEntry, RosterView, TreeConfig, TreeIn, TreeOut};
 use super::types::{
-    CallId, CodecClass, KeyName, Layer, LayerPolicy, MemberIx, ReceivedFrame, RoomRef, StreamId,
+    CallId, CodecClass, Layer, LayerPolicy, MemberIx, ReceivedFrame, RoomRef, StreamId,
 };
 use super::wire::{decode, encode, CallFrame};
 use crate::store_port::PeerRef;
@@ -248,15 +248,30 @@ pub struct LegMs {
     pub unknown: u64,
 }
 
+/// The way to the first sound, each step in milliseconds after the host's join
+/// was accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FirstSound {
+    /// The first hello that asks to be let in was sent; `None` where this node
+    /// held its leaf from the start.
+    pub knocked_ms: Option<u64>,
+    /// This node held a leaf of the call group and a key of it.
+    pub member_ms: Option<u64>,
+    /// The first frame of another member was opened.
+    pub heard_ms: Option<u64>,
+}
+
 /// What a call came to, carried on `WireEvent::Ended`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallSummary {
-    /// The host's handle for the call.
+    /// The id of the call.
     pub call_id: CallId,
     /// The room.
     pub room: RoomRef,
     /// Why it ended: `call_end_host`, `call_end_left`, `call_end_backgrounded`,
-    /// `call_not_a_member` or `call_start_failed`.
+    /// `call_not_a_member`, `call_start_failed`, `call_not_let_in` (nobody let
+    /// this node into the call group in time), `call_group_left` (its leaf was
+    /// removed) or `call_group_stranded` (it cannot follow the group's line).
     pub cause: &'static str,
     /// When the call started, on the node clock.
     pub started_at_ms: u64,
@@ -277,12 +292,14 @@ pub struct CallSummary {
     /// Time with attendees to reach and a link to none, once it was reported
     /// stranded.
     pub stranded_ms: u64,
-    /// Time media was paused for a key removal pending commit. Filled by the
-    /// MLS key plane; 0 until then.
+    /// Time own media was held because a member was removed from the room and no
+    /// epoch of the call group without it stood yet.
     pub paused_ms: u64,
+    /// How long the way to the first sound took.
+    pub first_sound: FirstSound,
     /// Times this node's own streams rolled to a new key.
     pub key_rolls: u32,
-    /// The epoch of this node's own key at the end.
+    /// The epoch this node's own streams were sealed at last.
     pub last_epoch: u64,
     /// Own streams, each as last counted.
     pub own: Vec<StreamTotals>,
@@ -375,8 +392,14 @@ pub struct RosterMember {
     pub peer: PeerRef,
     /// The member's 32-byte identity thumbprint. The roster is indexed by it.
     pub thumbprint: [u8; 32],
-    /// The member's verifying key.
+    /// The key the member's device signs its stream bindings with.
     pub key: Box<CompositePublicKey>,
+    /// The device: the reference of the key its leaf of the call group is vouched
+    /// by.
+    pub device: Arc<str>,
+    /// Who that key signs as: its person, an agent itself, a private room's
+    /// voice. It is the `sub` of the device's KeyPackage rows.
+    pub member: Arc<str>,
 }
 
 /// The room's roster as the host gives it.
@@ -403,14 +426,15 @@ impl Roster {
 pub struct CallStart {
     /// The room.
     pub room: RoomRef,
-    /// The host's handle for the call. Never key input.
+    /// The id of the call.
     pub call_id: CallId,
     /// This node's identity reference: the binding's publisher.
     pub me: PeerRef,
     /// Signs this node's bindings.
     pub signer: Arc<dyn BindingSigner + Send + Sync>,
-    /// The room key the host names current for this node's own streams.
-    pub key: KeyName,
+    /// The epoch this node's own streams are sealed at from the start; `None`
+    /// where this node is not in the call group yet ([`HostCmd::UseEpoch`]).
+    pub epoch: Option<u64>,
     /// The roster.
     pub roster: Roster,
     /// Who has joined, the host's reading of its rows.
@@ -538,6 +562,33 @@ pub enum CallEvent {
         opened_ms: Option<u64>,
         /// When, on the call clock.
         at_ms: u64,
+        /// The call both ends are in.
+        call_id: CallId,
+        /// Both ends said they are in this call's group, and the peer is a leaf
+        /// of it. No leg comes up otherwise.
+        call_checked: bool,
+    },
+    /// A member of the room this node has a link to is in another call: no leg
+    /// comes up, and the link is not asked for again until this node joins
+    /// again, its attendees are set again, or the peer says it is in this call.
+    PeerInOtherCall {
+        /// The member.
+        peer: PeerRef,
+    },
+    /// An attendee left no KeyPackage that reached this node, so nobody here can
+    /// let it into the call: its app is older than calls of this kind, or has not
+    /// been started since it was updated. Told once per attendee list. It is let
+    /// in as any other once its package arrives and it asks.
+    PeerMustUpdate {
+        /// The attendee.
+        peer: PeerRef,
+    },
+    /// The first frame of another member was opened and is there for the host.
+    FirstFrame {
+        /// The stream.
+        stream: StreamId,
+        /// Who publishes it.
+        publisher: PeerRef,
     },
     /// A leg went down.
     LegDown {
@@ -547,10 +598,14 @@ pub enum CallEvent {
         link: u64,
         /// How long it was up, in milliseconds.
         up_for_ms: u64,
-        /// Why: `link_closed`, `replaced`, `roster_dropped` or `call_ended`.
+        /// Why: `link_closed`, `replaced`, `roster_dropped`, `call_ended`,
+        /// `member_removed` (its removal is held), `left_group` (it is no leaf
+        /// of the call group any more) or `other_call`.
         cause: &'static str,
         /// When, on the call clock.
         at_ms: u64,
+        /// The call it was a leg of.
+        call_id: CallId,
     },
     /// A leg's path changed (it went direct, or fell back).
     LegPathChanged {
@@ -602,8 +657,14 @@ pub enum HostCmd {
         /// The stream.
         stream: StreamId,
     },
-    /// The host names a new key for this node's own streams.
-    UseKey(KeyName),
+    /// This node's own streams are sealed at this epoch of the call group from
+    /// now on. An epoch that is not above the one in use changes nothing: a
+    /// stream's chunk counter starts at 0 in each epoch, so an epoch is used
+    /// once.
+    UseEpoch(u64),
+    /// Seal nothing more (`true`), or go on (`false`): a member is removed and
+    /// no epoch without it stands yet.
+    HoldMedia(bool),
     /// Start or stop offering to relay.
     SetRelay(bool),
     /// Leave the call: every own stream ends on a signed word.
@@ -664,7 +725,11 @@ pub enum CoreIn<'a> {
         m: MemberIx,
         /// The link.
         link: LinkId,
+        /// Why, as [`CallEvent::LegDown`] says it.
+        cause: &'static str,
     },
+    /// The call group changed: who may publish is asked again.
+    GroupMoved,
     /// The key phase of `link` changed: the new key for what it opens, and the
     /// old one kept for datagrams in flight.
     Rekey {
@@ -801,7 +866,13 @@ pub struct CallCore {
     me: PeerRef,
     me_ix: MemberIx,
     signer: Arc<dyn BindingSigner + Send + Sync>,
-    own_keys: OwnKeys,
+    own_epoch: Option<u64>,
+    /// Since when own media is held for a removal, if it is, and how long it
+    /// was before.
+    held_since: Option<u64>,
+    held_ms: u64,
+    /// The first frame of another member was handed to the host.
+    heard: bool,
     relay: bool,
     roster_version: u64,
     members: Vec<Member>,
@@ -865,14 +936,17 @@ impl CallCore {
             me: start.me,
             me_ix: 0,
             signer: start.signer,
-            own_keys: OwnKeys::new(start.key),
+            own_epoch: start.epoch,
+            held_since: None,
+            held_ms: 0,
+            heard: false,
             relay: start.relay,
             roster_version: 0,
             members: Vec::new(),
             index: HashMap::new(),
             attendees: Vec::new(),
             bindings: Bindings::new(start.room.clone()),
-            recv: ReceiveStage::new(start.room),
+            recv: ReceiveStage::new(),
             sender: Sender::new(),
             withheld_since: None,
             tree: RoomTree::new(
@@ -1181,6 +1255,7 @@ impl CallCore {
                             up_for_ms: now_ms.saturating_sub(leg.up_at_ms),
                             cause: "roster_dropped",
                             at_ms: now_ms,
+                            call_id: self.call_id,
                         }));
                     }
                 }
@@ -1300,6 +1375,9 @@ impl CallCore {
             path,
             opened_ms,
             at_ms: now_ms,
+            call_id: self.call_id,
+            // The wire brings a link up only once both ends named one group.
+            call_checked: true,
         }));
         self.down_since.remove(&m);
         self.lost_reported.remove(&m);
@@ -1322,7 +1400,14 @@ impl CallCore {
         self.emit_reach(out);
     }
 
-    fn on_link_down(&mut self, now_ms: u64, m: MemberIx, gone: LinkId, out: &mut Vec<CoreOut>) {
+    fn on_link_down(
+        &mut self,
+        now_ms: u64,
+        m: MemberIx,
+        gone: LinkId,
+        cause: &'static str,
+        out: &mut Vec<CoreOut>,
+    ) {
         if self.links.get(&m) != Some(&gone) {
             // Not the link in use: forget it, the member stays up.
             self.link_member.remove(&gone);
@@ -1334,7 +1419,7 @@ impl CallCore {
             self.recv.remove_link(link);
         }
         if let Some(leg) = self.legs.remove(&m) {
-            self.leg_down(now_ms, m, &leg, "link_closed", out);
+            self.leg_down(now_ms, m, &leg, cause, out);
         }
         self.down_since.entry(m).or_insert(now_ms);
         let mut t = Vec::new();
@@ -1358,6 +1443,7 @@ impl CallCore {
                 up_for_ms: now_ms.saturating_sub(leg.up_at_ms),
                 cause,
                 at_ms: now_ms,
+                call_id: self.call_id,
             }));
         }
     }
@@ -1542,9 +1628,14 @@ impl CallCore {
         self.last_target_bps
     }
 
-    /// The epoch of this node's own key now.
+    /// The epoch this node's own streams are sealed at now.
     pub fn last_epoch(&self) -> u64 {
-        self.own_keys.current().map_or(0, |k| k.epoch)
+        self.own_epoch.unwrap_or(0)
+    }
+
+    /// How long own media was held for a removal so far.
+    pub fn held_ms(&self, now_ms: u64) -> u64 {
+        self.held_ms + self.held_since.map_or(0, |at| now_ms.saturating_sub(at))
     }
 
     fn emit_reach(&self, out: &mut Vec<CoreOut>) {
@@ -1693,7 +1784,7 @@ impl CallCore {
 
     // ----------------------------------------------------------------- handle
 
-    /// Fold one event at `now_ms`. `keys` is the room-key store, read
+    /// Fold one event at `now_ms`. `keys` is the call group's, read
     /// synchronously.
     #[allow(clippy::too_many_lines)] // one arm per input, in one place
     pub fn handle(
@@ -1721,7 +1812,12 @@ impl CallCore {
             } => self.on_link_up(now_ms, m, link, rx, path, opened_ms, out),
             CoreIn::PathChanged { link, path } => self.on_path_changed(now_ms, link, path, out),
             CoreIn::Ended => self.on_ended(now_ms, out),
-            CoreIn::LinkDown { m, link } => self.on_link_down(now_ms, m, link, out),
+            CoreIn::LinkDown { m, link, cause } => self.on_link_down(now_ms, m, link, cause, out),
+            CoreIn::GroupMoved => {
+                for publisher in self.bindings.ask_again() {
+                    out.push(CoreOut::AskMember { publisher });
+                }
+            }
             CoreIn::Rekey {
                 link,
                 key,
@@ -1922,7 +2018,15 @@ impl CallCore {
         }
         for o in routs {
             match o {
-                RecvOut::Deliver(f) => out.push(CoreOut::Frame(f)),
+                RecvOut::Deliver(f) => {
+                    if !std::mem::replace(&mut self.heard, true) {
+                        out.push(CoreOut::Event(CallEvent::FirstFrame {
+                            stream: f.stream,
+                            publisher: f.publisher.clone(),
+                        }));
+                    }
+                    out.push(CoreOut::Frame(f));
+                }
                 RecvOut::Forward { .. } => {}
                 RecvOut::Verified {
                     from,
@@ -2165,7 +2269,14 @@ impl CallCore {
                 self.subscribed.remove(&stream);
                 self.refresh_routes();
             }
-            HostCmd::UseKey(name) => self.use_key(now_ms, &name, keys, out),
+            HostCmd::UseEpoch(epoch) => self.use_epoch(epoch, keys, out),
+            HostCmd::HoldMedia(on) => {
+                if on {
+                    self.held_since.get_or_insert(now_ms);
+                } else if let Some(at) = self.held_since.take() {
+                    self.held_ms += now_ms.saturating_sub(at);
+                }
+            }
             HostCmd::SetRelay(on) => {
                 self.relay = on;
                 self.feed_tree(now_ms, TreeIn::Relay(on), out);
@@ -2192,7 +2303,8 @@ impl CallCore {
         keys: &dyn CallKeys,
         out: &mut Vec<CoreOut>,
     ) {
-        let Some(name) = self.own_keys.current().cloned() else {
+        let Some(epoch) = self.own_epoch else {
+            self.bump("call_key_not_held", out);
             out.push(CoreOut::Event(CallEvent::PublishRefused {
                 reason: "call_key_not_held",
             }));
@@ -2208,14 +2320,14 @@ impl CallCore {
             }));
             return;
         };
-        let Some(dek) = keys.stream_dek(&name, &stream) else {
+        let Some(dek) = keys.stream_dek(epoch, &stream) else {
             self.bump("call_key_not_held", out);
             out.push(CoreOut::Event(CallEvent::PublishRefused {
                 reason: "call_key_not_held",
             }));
             return;
         };
-        let Ok(signer) = ChunkSigner::generate(&mut self.rng, stream, name.epoch) else {
+        let Ok(signer) = ChunkSigner::generate(&mut self.rng, stream, epoch) else {
             return;
         };
         let binding = StreamKeyBinding {
@@ -2223,7 +2335,7 @@ impl CallCore {
             publisher: self.me.clone(),
             join_nonce: nonce,
             stream,
-            epoch: name.epoch,
+            epoch,
             chunk_key: signer.public(),
             codecs: Some(codecs),
             replaces: None,
@@ -2243,7 +2355,7 @@ impl CallCore {
         };
         if self
             .sender
-            .add_stream(OwnStream::new(stream, name.epoch, signer, dek, framing))
+            .add_stream(OwnStream::new(stream, epoch, signer, dek, framing))
             .is_err()
         {
             out.push(CoreOut::Event(CallEvent::PublishRefused {
@@ -2251,7 +2363,7 @@ impl CallCore {
             }));
             return;
         }
-        self.sender.start_stats(stream, name.epoch, now_ms);
+        self.sender.start_stats(stream, epoch, now_ms);
         self.stream_meta.insert(
             stream,
             StreamMeta {
@@ -2297,18 +2409,14 @@ impl CallCore {
         self.feed_tree(now_ms, TreeIn::OwnEnd { stream }, out);
     }
 
-    fn use_key(
-        &mut self,
-        now_ms: u64,
-        name: &KeyName,
-        keys: &dyn CallKeys,
-        out: &mut Vec<CoreOut>,
-    ) {
-        let epoch = name.epoch;
-        self.own_keys.use_key(name.clone());
+    fn use_epoch(&mut self, epoch: u64, keys: &dyn CallKeys, out: &mut Vec<CoreOut>) {
+        if self.own_epoch.is_some_and(|now| epoch <= now) {
+            return;
+        }
+        let first = self.own_epoch.replace(epoch).is_none();
         let streams: Vec<StreamId> = self.own.keys().copied().collect();
         for stream in streams {
-            let Some(dek) = keys.stream_dek(name, &stream) else {
+            let Some(dek) = keys.stream_dek(epoch, &stream) else {
                 self.bump("call_key_not_held", out);
                 continue;
             };
@@ -2330,8 +2438,9 @@ impl CallCore {
             // The new binding goes out before the first chunk of the new epoch.
             self.broadcast(&binding_msg(&wire), None, out);
         }
-        let _ = now_ms;
-        out.push(CoreOut::Event(CallEvent::KeyRolled { epoch }));
+        if !first {
+            out.push(CoreOut::Event(CallEvent::KeyRolled { epoch }));
+        }
     }
 
     /// Own media flows again: close the withheld episode, once.
@@ -2351,6 +2460,15 @@ impl CallCore {
         out: &mut Vec<CoreOut>,
     ) {
         let video = class_of(frame.codec) == super::types::Class::Video;
+        if self.held_since.is_some() {
+            // Every epoch this node could seal at has a removed member in it.
+            self.bump("call_own_media_held_for_removal", out);
+            if self.sender.keyframe_wanted(stream, video, false, now_ms) {
+                self.sender.note_keyframe(stream);
+                out.push(CoreOut::Event(CallEvent::KeyframeWanted { stream }));
+            }
+            return;
+        }
         if self.tree.withholds_own_publishing() {
             // The uplink is backed up: publishing deepens the backlog the
             // drain exists to clear. Dropped at the source, counted, and a

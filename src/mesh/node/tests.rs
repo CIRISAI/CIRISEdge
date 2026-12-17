@@ -105,9 +105,9 @@ fn identity_ref_of(name: &str) -> String {
 
 /// One test node before it is started.
 pub(super) struct Spec {
-    name: &'static str,
+    pub(super) name: &'static str,
     pub(super) me: PeerRef,
-    kid: [u8; 32],
+    pub(super) kid: [u8; 32],
     pub(super) dest: [u8; 16],
     pub(super) seed: [u8; 32],
     pub(super) store: Arc<MemStore>,
@@ -173,7 +173,7 @@ pub(super) fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
 }
 
 /// `at` already holds the route of `of`.
-fn know(at: &Spec, of: &Spec) {
+pub(super) fn know(at: &Spec, of: &Spec) {
     at.store.set_node_route(of.me.clone(), of.route.clone());
 }
 
@@ -213,6 +213,7 @@ pub(super) fn driver_cfg(tick_ms: u64, replicate: ReplicateConfig) -> DriverConf
         pulse: None,
         rewants: None,
         finals: None,
+        strangers: None,
         replicate,
         tick_ms,
         store_retry_ms: 2,
@@ -1777,6 +1778,8 @@ mod wire_witness_pacer_pairing;
 mod wire_witness_restart;
 #[path = "wire_witness_shutdown.rs"]
 mod wire_witness_shutdown;
+#[path = "wire_witness_strangers.rs"]
+mod wire_witness_strangers;
 
 /// One envelope handed to the host: its id, its recipient and its bytes.
 type Delivered = ([u8; 16], [u8; RECIPIENT_LEN], Vec<u8>);

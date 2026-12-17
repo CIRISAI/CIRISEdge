@@ -1036,6 +1036,7 @@ async fn private_pair(seed: u8) -> PrivatePair {
             asserted_at_ms: t + 200,
             expires_at_ms: t + 9_000_000,
             voice: RoomVoice::Private(&head_a.0),
+            voice_entries: ciris_persist::ask::produce::VoiceEntries::NoneCited,
         },
     )
     .expect("a proposal");
@@ -1063,6 +1064,7 @@ async fn private_pair(seed: u8) -> PrivatePair {
             effective_at_ms: t + 400,
             asserted_at_ms: t + 400,
             voice: RoomVoice::Private(&head_a.0),
+            voice_entries: ciris_persist::ask::produce::VoiceEntries::NoneCited,
         },
         &acc_row.0,
         None,

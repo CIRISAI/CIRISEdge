@@ -12,7 +12,9 @@ use crate::store_port::PeerRef;
 /// The room a call lives in: its text, as the binding and the stream id carry it.
 pub type RoomRef = Arc<str>;
 
-/// The host's handle for a call. It names the call and is never key input.
+/// The id of a call. It names the call's own MLS group (the group id is made
+/// from the room and it), so two ids are two groups and share no key. It is not
+/// itself an input of any stream key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CallId(pub [u8; 32]);
 
@@ -54,20 +56,6 @@ impl fmt::Display for StreamId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&hex::encode(self.0))
     }
-}
-
-/// The name of a room key: the room, who minted it, and its epoch number.
-///
-/// The chunk header's `epoch` and the binding's `epoch` field carry `epoch`.
-/// Two held keys may share a number when two members mint at once.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyName {
-    /// The room.
-    pub room: RoomRef,
-    /// The member that minted the key.
-    pub minter: PeerRef,
-    /// The key's epoch number.
-    pub epoch: u64,
 }
 
 /// The layer class of a chunk. It names how the layers are laid out, never the

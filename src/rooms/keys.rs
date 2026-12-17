@@ -7,8 +7,8 @@
 //! devices, and always seals under its own current mint. `minter` in a
 //! [`KeyName`] is the sealing device's own identity reference; a receiver holds
 //! one key per `(minter, epoch)` it has been granted and looks it up by the
-//! row's `minter` and `epoch`. A call's stream key derives from the PUBLISHER
-//! device's own current key. A room key rotates on a REMOVAL only, never on an
+//! row's `minter` and `epoch`. A chunked file's stream key derives from the
+//! WRITING device's own key. A room key rotates on a REMOVAL only, never on an
 //! admission.
 //!
 //! # Names and handles
@@ -28,6 +28,10 @@
 //!   about 2^32 seals; one signing key in one room epoch never approaches that.
 //! * stream key = HKDF-SHA256(ikm = epoch key, salt = empty,
 //!   info = `cde::encode([ "CEG-stream-dek/1", room group id, minter, epoch, stream_id ])`).
+//!   It seals the chunks of a private room's file that is past one blob: the host
+//!   keeps such files for good, so this derivation must go on opening them. A
+//!   call's streams do not use it; theirs come from the call's own MLS group
+//!   (`call::keys`).
 //! * grants: `xwing_hpke_aes256_gcm_hkdf_sha256` (`ciris_crypto::hpke`, RFC 9180
 //!   base mode over X-Wing); `wrapped_dek = encapsulation (1120) || AEAD
 //!   ciphertext (32-byte key + 16 tag)`; HPKE `info` is the caller's, HPKE `aad`
@@ -1207,7 +1211,8 @@ impl Rooms {
         Ok(removed)
     }
 
-    /// The stream key of a held key (a call's key derives from the PUBLISHER device's own current key).
+    /// The stream key of a held key: a chunked file's (`stream_id` is the file's),
+    /// under the writer's own epoch key. Not a call's.
     ///
     /// # Errors
     /// [`RoomsError::KeyNotHeld`], crypto.
@@ -1584,6 +1589,50 @@ mod tests {
         }
         assert_eq!(a.keys_of(&room()).len(), 2);
         assert_eq!(a.stream_deks(&name, &[1; 32]).unwrap().len(), 2);
+    }
+
+    /// A private room's large file, through the calls its host makes: sealed in
+    /// chunks under the stream key of the writer's epoch key, and opened again by
+    /// a process that has only the kept room state.
+    ///
+    /// Would catch: the stream key gone, or derived otherwise after a restart,
+    /// which leaves every large file kept so far unreadable.
+    #[tokio::test]
+    async fn a_large_file_opens_after_a_restart() {
+        use ciris_persist::ask::chunks::{open_chunk, plan_file, StreamKey};
+        const CHUNK: usize = 64 * 1024;
+        let (a, kept) = fresh().await;
+        let (name, _) = a.mint_granted(&room(), "alice", 4, 0).await.unwrap();
+        let sid = [0x5f; 32];
+        let stream = format!("file-{}", hex::encode(sid));
+        let len = usize::try_from(ciris_persist::ask::produce::FILE_BYTES_IN_ROW_MAX).unwrap();
+        let file: Vec<u8> = (0..len + 3 * CHUNK + 17)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        a.ensure_loaded(&room()).await.unwrap();
+        let h = a.keys_under(&name)[0];
+        let key = StreamKey {
+            dek: *a.stream_dek(&h, &sid).unwrap().as_bytes(),
+            epoch: name.epoch,
+        };
+        let plan = plan_file(&stream, &file, CHUNK, Some(&key)).unwrap();
+        assert!(plan.chunks.len() > 3);
+        drop((a, key));
+
+        let a = rooms_over(&kept).await;
+        a.ensure_loaded(&room()).await.unwrap();
+        let h = a.keys_under(&name)[0];
+        let key = StreamKey {
+            dek: *a.stream_dek(&h, &sid).unwrap().as_bytes(),
+            epoch: name.epoch,
+        };
+        let n = plan.chunks.len();
+        let mut opened = Vec::with_capacity(file.len());
+        for (i, stored) in plan.chunks.iter().enumerate() {
+            let slot = (u32::try_from(i).unwrap(), i + 1 == n);
+            opened.extend(open_chunk(&stream, &key, i as u64, slot, stored).unwrap());
+        }
+        assert!(opened == file, "the file as it was written");
     }
 
     #[tokio::test]

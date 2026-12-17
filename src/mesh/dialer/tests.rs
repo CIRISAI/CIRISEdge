@@ -500,6 +500,31 @@ fn backoff_doubles_caps_resets_and_gives_up_only_on_non_preferred() {
     assert_eq!(dials(&a), vec![d(5)]);
 }
 
+/// Would catch a contact, or a node dialled by its code, that is given up on
+/// because it could not be reached for a while: one the host named is retried
+/// until the host unwants it.
+#[test]
+fn a_peer_the_host_named_is_never_given_up_on_until_it_is_unwanted() {
+    let mut x = Dialer::new(d(1), cfg());
+    x.on(DialEvent::KeepPeer { destination: d(5) });
+    let (mut t, mut gave_up) = (0, 0);
+    for _ in 0..30 {
+        let a = x.on(fail(5, t));
+        gave_up += count(&a, GIVEN_UP);
+        t = wake(&a).expect("a redial is pending");
+        assert_eq!(dials(&x.on(DialEvent::Tick { now_ms: t })), vec![d(5)]);
+    }
+    assert_eq!(gave_up, 0);
+    // A plain want by another part of the node does not make it less.
+    x.on(DialEvent::WantPeer { destination: d(5) });
+    let a = x.on(fail(5, t));
+    assert_eq!(count(&a, GIVEN_UP), 0);
+    t = wake(&a).expect("a redial is pending");
+    x.on(DialEvent::Tick { now_ms: t });
+    x.on(DialEvent::UnwantPeer { destination: d(5) });
+    assert_eq!(count(&x.on(fail(5, t)), GIVEN_UP), 1);
+}
+
 /// Catches jitter that is not seeded: two seeds must differ, one must repeat.
 #[test]
 fn jitter_is_seeded_reproducible_and_different_across_seeds() {
@@ -975,6 +1000,21 @@ fn a_network_change_announces_clears_backoffs_once_per_gap_and_an_announce_does_
     let a = x.on(DialEvent::NetworkChanged { now_ms: 400 });
     assert!(dials(&a).is_empty(), "still inside the ten seconds");
     let a = x.on(DialEvent::NetworkChanged { now_ms: 10_005 });
+    assert_eq!(announces(&a), 1);
+    assert_eq!(dials(&a), vec![d(2)]);
+}
+
+/// Would catch a move to another network swallowed because the node woke just
+/// before it: the links are closed and their peers wait out a backoff.
+#[test]
+fn a_move_to_another_network_is_never_inside_a_gap() {
+    let mut x = Dialer::new(d(1), cfg());
+    x.on(DialEvent::Start { now_ms: 0 });
+    x.on(heard(2, 0));
+    x.on(fail(2, 1));
+    x.on(DialEvent::NetworkChanged { now_ms: 5 });
+    x.on(fail(2, 6));
+    let a = x.on(DialEvent::NetworkMoved { now_ms: 7 });
     assert_eq!(announces(&a), 1);
     assert_eq!(dials(&a), vec![d(2)]);
 }

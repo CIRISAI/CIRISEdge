@@ -6,9 +6,11 @@
 //! cannot come from edge. A reading that waits on a row not held is
 //! [`MlsRead::Waits`], never a "no".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use ciris_persist::ask::mls::{MlsError, MlsGroup, MlsState as EngineState, Trees};
+use ciris_persist::ask::mls::{
+    MlsError, MlsGroup, MlsState as EngineState, PresentedVouch, Trees, VouchEndHow,
+};
 use ciris_persist::ask::produce::mls::{
     self as pm, CommitFacts, CommitMls, KeyPackageFacts, LeafVouchFacts, MlsRoom, VouchPlacement,
     WelcomeFacts,
@@ -16,12 +18,19 @@ use ciris_persist::ask::produce::mls::{
 use ciris_persist::ask::produce::{GroupKind, Pen, RoomVoice};
 use ciris_persist::federation::edition2::emit::Draft;
 use ciris_persist::federation::edition2::produce::signer_identity;
+use ciris_persist::federation::types::identity_type;
+use ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal;
 
 use super::{EngineRowId, PersistStore, PortError, RowId};
+use crate::store_port::mls::{read_vouch, split_presentation, MlsDoorAt, MlsDoorRead, MlsDoorRow};
 use crate::store_port::mls::{
     CommitDraft, CommitHeadAnswer, CommitRow, KeyPackageDraft, KeyPackageRow, LeafVouchDraft,
     MlsBlindDraft, MlsCursor, MlsDelta, MlsDraft, MlsGroupSel, MlsPage, MlsPen, MlsRead,
-    MlsRoomKind, MlsRoomRef, MlsTrees, MlsVoice, MlsVouchPlacement, WelcomeDraft, WelcomeRow,
+    MlsRoomKind, MlsRoomRef, MlsSignerSeat, MlsTrees, MlsVoice, MlsVouchPlacement, WelcomeDraft,
+    WelcomeRow,
+};
+use crate::store_port::mls::{
+    MlsEndHow, MlsEndsDraft, MlsVouchEnd, MlsWithdrawal, MlsWithdrawalDraft,
 };
 use crate::store_port::room_group_id;
 
@@ -53,7 +62,7 @@ fn room_of(r: &MlsRoomRef) -> MlsRoom<'_> {
 fn voice_digest(v: &MlsVoice) -> Option<[u8; 32]> {
     match v {
         MlsVoice::Public => None,
-        MlsVoice::Private(r) => Some(r.0),
+        MlsVoice::Private(r) | MlsVoice::Roster(r) => Some(r.0),
     }
 }
 
@@ -65,11 +74,19 @@ const SUITE: u64 = 77;
 /// group, so every group is generation 0.
 const GEN: u64 = 0;
 
-/// Persist's voice for a row edge drafts. Scratch pin: a public room's row is
-/// `Public`; edge does not yet read `Engine::mls_signer_voice` for a device's
-/// `Roster` head (CC M10).
-fn room_voice(vd: Option<&[u8; 32]>) -> RoomVoice<'_> {
-    vd.map_or(RoomVoice::Public, RoomVoice::Private)
+/// Persist's voice for a row edge drafts: the head `vd` (of [`voice_digest`])
+/// under the voice's own kind.
+fn room_voice<'a>(v: &MlsVoice, vd: Option<&'a [u8; 32]>) -> RoomVoice<'a> {
+    match (v, vd) {
+        (MlsVoice::Private(_), Some(h)) => RoomVoice::Private(h),
+        (MlsVoice::Roster(_), Some(h)) => RoomVoice::Roster(h),
+        _ => RoomVoice::Public,
+    }
+}
+
+/// The reference of the key with thumbprint `kid`: a device's own name.
+fn device_ref(kid: &[u8; 32]) -> String {
+    ciris_verify_core::edition2::identity_ref(kid)
 }
 
 fn draft_of(d: &Draft) -> MlsDraft {
@@ -145,6 +162,60 @@ impl PersistStore {
             .map_err(unavailable)
     }
 
+    pub(super) async fn mls_signer_seat_impl(
+        &self,
+        device: &str,
+    ) -> Result<MlsSignerSeat, PortError> {
+        use ciris_persist::ask::seats::AskError;
+        let key = device.to_owned();
+        let dir = self.dir();
+        // Not `party::bound_identity`: it reads a seat that waits on a row as
+        // no seat, and the key would then sign as itself.
+        let identity = match ciris_persist::ask::seats::person_of_key(dir.as_ref(), &key).await {
+            Ok(person) => person.unwrap_or_else(|| key.clone()),
+            // No roster read here decides the key: it signs as itself.
+            Err(AskError::Undecided { .. } | AskError::UndecidedAt { .. }) => key.clone(),
+            Err(e) => return Err(unavailable(e)),
+        };
+        let head = self
+            .engine
+            .mls_signer_voice(&key)
+            .await
+            .map_err(unavailable)?
+            .map(|r| RowId(r.0));
+        Ok(MlsSignerSeat { identity, head })
+    }
+
+    pub(super) async fn mls_row_voice_impl(
+        &self,
+        row: &RowId,
+    ) -> Result<MlsRead<Option<String>>, PortError> {
+        use ciris_persist::ask::party::statement_voice_at;
+        use ciris_persist::ask::rows::{load_row, Loaded};
+        use ciris_persist::ask::seats::AskError;
+        use ciris_persist::present::k5::seat::StatementVoice;
+        let dir = self.dir();
+        let id = EngineRowId(row.0);
+        let held = match load_row(dir.as_ref(), &id).await.map_err(unavailable)? {
+            Loaded::Row(r) => r,
+            Loaded::Absent | Loaded::NotPresentable { .. } => return Ok(MlsRead::Waits(*row)),
+            _ => return Err(unavailable("the row is not presentable as one row")),
+        };
+        let Some(by) = held.voices.first() else {
+            return Ok(MlsRead::Answer(None));
+        };
+        match statement_voice_at(dir.as_ref(), &id, &by.key, &by.iss, false).await {
+            Ok(StatementVoice::SpeaksFor(p)) => Ok(MlsRead::Answer(Some(p))),
+            Ok(_) | Err(AskError::Undecided { .. } | AskError::UndecidedAt { .. }) => {
+                Ok(MlsRead::Answer(None))
+            }
+            Err(AskError::Waiting { lacks, .. }) => {
+                Ok(MlsRead::Waits(lacks.first().map_or(*row, |r| RowId(r.0))))
+            }
+            Err(e) => Err(unavailable(e)),
+        }
+    }
+
     pub(super) fn mls_draft_key_package_impl(
         pen: &MlsPen,
         req: &KeyPackageDraft,
@@ -156,7 +227,7 @@ impl PersistStore {
         let facts = KeyPackageFacts {
             room: room_of(&req.room),
             message: &req.message,
-            voice: room_voice(vd.as_ref()),
+            voice: room_voice(&req.voice, vd.as_ref()),
             suite: SUITE,
             last_resort: crate::store_port::mls::message_is_last_resort(&req.message),
             kem_xwing_pubkey: req.kem_xwing_pubkey.as_deref(),
@@ -192,7 +263,7 @@ impl PersistStore {
             },
             call: req.call.as_ref(),
             tree: None,
-            voice: room_voice(vd.as_ref()),
+            voice: room_voice(&req.voice, vd.as_ref()),
             asserted_at_ms: req.asserted_at_ms,
         };
         pm::commit(&pen_of(pen), &facts)
@@ -207,10 +278,10 @@ impl PersistStore {
         let commit = req.commit.0;
         let vd = voice_digest(&req.voice);
         let facts = WelcomeFacts {
-            joiner: &req.joiner,
+            member: &req.joiner,
             message: &req.message,
             commit: &commit,
-            voice: room_voice(vd.as_ref()),
+            voice: room_voice(&req.voice, vd.as_ref()),
             asserted_at_ms: req.asserted_at_ms,
         };
         pm::welcome(&pen_of(pen), &facts)
@@ -239,7 +310,7 @@ impl PersistStore {
                 MlsVouchPlacement::SelfCollective => VouchPlacement::SelfCollective,
                 MlsVouchPlacement::Room(r) => VouchPlacement::Room(room_of(r)),
             },
-            voice: room_voice(vd.as_ref()),
+            voice: room_voice(&req.voice, vd.as_ref()),
             asserted_at_ms: req.asserted_at_ms,
         };
         let b = pm::leaf_vouch(&pen_of(pen), &facts).map_err(unavailable)?;
@@ -363,8 +434,8 @@ impl PersistStore {
 //
 // Persist 62.1 brings `mls_unspent_key_packages`, `mls_welcomes_for` and
 // `mls_commits_after` as indexed reads. Until then these read the held rows of
-// the family (`edition2_statements_about` by `sub`, or a scan for a room's
-// Commits, as persist's own `ask::mls` gathers them) and ask
+// the family (`edition2_statements_about` by `sub`; for a room's Commits every
+// Commit row held, as persist has no read of them by room or group) and ask
 // `mls_key_package_spent` per package. A cursor is not kept: every page is the
 // whole held set with `next: None`, and the runtime is idempotent over a row it
 // has seen (an applied Commit is `AlreadyApplied`, a sibling recorded once).
@@ -389,6 +460,40 @@ fn bytes_of(row: &PRow, key: &str) -> Option<Vec<u8>> {
         .and_then(|p| p.get_text(key))
         .and_then(Value::as_bytes)
         .map(<[u8]>::to_vec)
+}
+
+/// A room and an MLS group of it.
+type GroupAt = (String, [u8; 32]);
+
+/// The room and the MLS group of each Commit row read so far, `None` for a row that
+/// states no group. A row never changes, so a read for one group loads its own rows
+/// and those not seen before, however many calls the rooms have had.
+#[derive(Default)]
+pub(super) struct CommitGroups {
+    of: std::sync::Mutex<HashMap<[u8; 32], Option<GroupAt>>>,
+    /// The Commit rows loaded, in all.
+    pub(super) loaded: std::sync::atomic::AtomicU64,
+}
+
+impl CommitGroups {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], Option<GroupAt>>> {
+        self.of
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The room a Commit row is placed at and the MLS group it is of; `None` where it
+/// names none.
+fn commit_group(p: &PRow) -> Option<GroupAt> {
+    let m = p.mls.commit_mls.filter(|_| is_assertion(p))?;
+    let room = room_text_of(p)?;
+    let group = match &p.mls.call {
+        Some(c) => pm::mls_call_group_id(&room, c, m.gen),
+        None => pm::mls_group_id(&room, m.gen),
+    }
+    .ok()?;
+    Some((room, group))
 }
 
 /// The room a row is placed at (`community_id` or `family_id`).
@@ -431,6 +536,24 @@ impl PersistStore {
         Ok(out)
     }
 
+    /// Whether a Commit row held here cites the KeyPackage `id`.
+    async fn cited_by_a_commit(&self, id: &EngineRowId) -> Result<bool, PortError> {
+        let by = prow::rows_naming_role(&*self.dir(), id, "also:cites")
+            .await
+            .map_err(unavailable)?;
+        let commit = family_id(P_COMMIT);
+        for r in by {
+            if self
+                .load_prow(&r)
+                .await?
+                .is_some_and(|p| is_assertion(&p) && p.family == commit)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) async fn mls_unspent_key_packages_impl(
         &self,
         room: &str,
@@ -464,8 +587,10 @@ impl PersistStore {
             let row = KeyPackageRow {
                 row: RowId(p.id.0),
                 member: p.sub.clone(),
+                device: p.signer.clone(),
                 kem_xwing_pubkey: bytes_of(&p, "kem_xwing_pubkey"),
                 message,
+                cited: !spent && self.cited_by_a_commit(&p.id).await?,
             };
             if !spent {
                 out.push(row);
@@ -494,7 +619,7 @@ impl PersistStore {
             };
             items.push(WelcomeRow {
                 row: RowId(p.id.0),
-                committer: p.author.clone().unwrap_or_else(|| p.sub.clone()),
+                device: p.signer.clone(),
                 joiner: p.sub.clone(),
                 commit: *commit,
                 message,
@@ -518,44 +643,48 @@ impl PersistStore {
             MlsGroupSel::Of(g) => g,
         };
         let dir = self.dir();
-        let scan = prow::Scan::of(&*dir).await.map_err(unavailable)?;
-        let fc = family_id(P_COMMIT);
+        let mut held = prow::rows_by_family(&*dir, &family_id(P_COMMIT))
+            .await
+            .map_err(unavailable)?;
+        held.sort_unstable();
+        let here = (room.to_owned(), want);
+        // Rows known to be of another group are not loaded again.
+        held.retain(|id| {
+            self.commit_groups
+                .lock()
+                .get(&id.0)
+                .is_none_or(|g| g.as_ref() == Some(&here))
+        });
         let mut items = Vec::new();
-        for (id, r) in &scan.rows {
-            if r.family != fc {
-                continue;
-            }
+        for id in &held {
+            self.commit_groups
+                .loaded
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(mut p) = self.load_prow(id).await? else {
                 continue;
             };
-            if !is_assertion(&p) || room_text_of(&p).as_deref() != Some(room) {
-                continue;
-            }
             mls_derive(&mut p);
-            let Some(m) = p.mls.commit_mls else {
+            let of = commit_group(&p);
+            let ours = of.as_ref() == Some(&here);
+            self.commit_groups.lock().insert(id.0, of);
+            let Some(m) = p.mls.commit_mls.filter(|_| ours) else {
                 continue;
             };
-            let derived = match &p.mls.call {
-                Some(c) => pm::mls_call_group_id(room, c, m.gen),
-                None => pm::mls_group_id(room, m.gen),
-            }
-            .map_err(unavailable)?;
-            if derived != want {
-                continue;
-            }
-            let stated = p.mls.call.is_some().then_some(derived);
+            let stated = p.mls.call.is_some().then_some(want);
             let Some(message) = bytes_of(&p, "message") else {
                 continue;
             };
             items.push(CommitRow {
                 row: RowId(p.id.0),
                 committer: p.sub.clone(),
+                device: p.signer.clone(),
                 message,
                 group: stated,
                 head: named(&p, "head").first().copied(),
                 prev: p.mls.prev.map(|r| RowId(r.0)),
                 further_prev: p.mls.further_prev.iter().map(|r| RowId(r.0)).collect(),
                 spends: p.mls.cites.iter().map(|r| RowId(r.0)).collect(),
+                suite: Some(m.suite),
             });
         }
         Ok(MlsPage { items, next: None })
@@ -588,6 +717,23 @@ impl PersistStore {
                 .map(|starts| starts.contains(&EngineRowId(welcome.commit.0))),
         )
     }
+
+    /// Whether `welcome` counts: persist's `Engine::mls_welcome_counts` (the
+    /// Kernel's `welcome_counts`) over the stated trees. Edge reads none of
+    /// its rules itself (CC #280 Q9: the Kernel is the reading).
+    pub(super) async fn mls_welcome_counts_impl(
+        &self,
+        welcome: &WelcomeRow,
+        trees: MlsTrees<'_>,
+    ) -> Result<MlsRead<bool>, PortError> {
+        let owned = stated(trees);
+        let t = trees_of(trees, owned.as_ref());
+        read(
+            self.engine
+                .mls_welcome_counts(&EngineRowId(welcome.row.0), t)
+                .await,
+        )
+    }
 }
 
 fn stated(t: MlsTrees<'_>) -> Option<EngineState> {
@@ -601,5 +747,403 @@ fn trees_of<'a>(t: MlsTrees<'_>, owned: Option<&'a EngineState>) -> Trees<'a> {
     match (t, owned) {
         (MlsTrees::Stated(_), Some(s)) => Trees::Stated(s),
         _ => Trees::Unstated,
+    }
+}
+
+// ---- the leaf door's read (W1) ---------------------------------------------
+
+/// A persist vouch read's error as the door takes it: a wait (a row not held,
+/// the vouch row among them) is [`MlsDoorRead::Waits`]; a presented vouch
+/// persist cannot open is `leaf_vouch_presentation_invalid`.
+fn door_of(e: &MlsError) -> Option<MlsDoorRead> {
+    if lacked(e).is_some() {
+        return Some(MlsDoorRead::Waits);
+    }
+    match e {
+        MlsError::PresentedVouch { why, .. } if why.contains("not held") => {
+            Some(MlsDoorRead::Waits)
+        }
+        MlsError::PresentedVouch { .. } | MlsError::LeafKeyWidth(_) => {
+            Some(MlsDoorRead::Refused(LeafVouchRefusal::PresentationInvalid))
+        }
+        _ => None,
+    }
+}
+
+impl PersistStore {
+    /// The presented statement under the key records persist holds, and, for
+    /// a key that signs as another identity (a person's further device, a
+    /// voice's further room key), under that identity's occurrence rows of it
+    /// (CC 2.6.1.7, a statement's key is a key of its `iss`). Persist's
+    /// `key_directory_over` holds no occurrence. This proves the signature
+    /// only: whether the seat stands for this row is the Kernel's voice
+    /// reading, asked after.
+    async fn read_presented_vouch(
+        &self,
+        presentation: &[u8],
+    ) -> Result<
+        Result<
+            (
+                ciris_verify_core::edition2::VerifiedRow,
+                ciris_crypto::composite::CompositePublicKey,
+            ),
+            MlsDoorRead,
+        >,
+        PortError,
+    > {
+        use ciris_persist::ask::admit::key_directory_over;
+        use ciris_persist::ask::seats::devices_of;
+        let dir = self.dir();
+        let mut kd = key_directory_over(dir.as_ref(), &[presentation])
+            .await
+            .map_err(unavailable)?;
+        let first = read_vouch(presentation, &kd);
+        let Ok(stated) = ciris_persist::ask::rows::decode_statement(presentation) else {
+            return Ok(first);
+        };
+        let device = device_ref(&stated.kid);
+        if !matches!(first, Err(MlsDoorRead::Waits)) || device == stated.iss {
+            return Ok(first);
+        }
+        let devices = devices_of(dir.as_ref(), &stated.iss, true)
+            .await
+            .map_err(unavailable)?;
+        for occurrence in devices
+            .iter()
+            .filter(|d| d.key == device)
+            .filter_map(|d| d.occurrence_row.as_ref())
+        {
+            for st in dir.edition2_voices(occurrence).await.map_err(unavailable)? {
+                kd.insert_occurrence(st);
+            }
+        }
+        Ok(read_vouch(presentation, &kd))
+    }
+
+    /// What the vouch's signer alone refuses (or waits on), before the vouch's
+    /// end is read: `None` where it is a member's.
+    async fn vouch_signer_refused(
+        &self,
+        row: &ciris_verify_core::edition2::VerifiedRow,
+    ) -> Result<Option<MlsDoorRead>, PortError> {
+        use ciris_persist::ask::admit::identity_types_of;
+        let dir = self.dir();
+        // A node key never vouches (CC 5.1; formal leaf_vouch `NODE`): the
+        // leaf it names is no member's. Verify's door has no node refusal of
+        // its own, so the store's reading of the signer's identity types
+        // refuses it under `leaf_vouch_not_by_member` (CIRISAI/CIRISConstitution#280:
+        // the token is edge's reading).
+        if identity_types_of(dir.as_ref(), &row.iss)
+            .await
+            .map_err(unavailable)?
+            .is_some_and(|t| t.iter().any(|x| x == identity_type::NODE))
+        {
+            return Ok(Some(MlsDoorRead::Refused(LeafVouchRefusal::NotByMember)));
+        }
+        // Who the vouch's signer speaks for at the vouch's own row (CC 5.1
+        // P5:93). One that speaks for no party (a person's roster key whose
+        // row names no voice head among them) is read as not in force: no
+        // vouch is in force for the leaf, `leaf_vouch_absent`. A vouch row not
+        // held (or withdrawn, which persist reads as not held) is left to the
+        // end's reading below.
+        Ok(match self.mls_row_voice_impl(&RowId(row.row_id)).await? {
+            MlsRead::Answer(Some(p)) if p == row.iss => None,
+            MlsRead::Answer(_) => Some(MlsDoorRead::Refused(LeafVouchRefusal::Absent)),
+            MlsRead::Waits(w) if w.0 == row.row_id => None,
+            MlsRead::Waits(_) => Some(MlsDoorRead::Waits),
+        })
+    }
+
+    pub(super) async fn mls_door_read_impl(
+        &self,
+        presentation: &[u8],
+        at: MlsDoorAt,
+    ) -> Result<MlsDoorRead, PortError> {
+        use ciris_verify_core::edition2::leaf_vouch::read_leaf_vouch_entry;
+        let dir = self.dir();
+        let (row, signer) = match self.read_presented_vouch(presentation).await? {
+            Ok(v) => v,
+            Err(d) => return Ok(d),
+        };
+        if let Some(d) = self.vouch_signer_refused(&row).await? {
+            return Ok(d);
+        }
+        let room_key = self.room_of_key_impl(&row.kid).await?.is_some();
+        // The anchor's instant.
+        let at_ms = match at {
+            MlsDoorAt::Now(ms) => ms,
+            MlsDoorAt::Commit(c) => match self.load_prow(&EngineRowId(c.0)).await? {
+                Some(p) => u64::try_from(p.asserted_at_ms).unwrap_or(0),
+                None => return Ok(MlsDoorRead::Waits),
+            },
+        };
+        let read = |withdrawn: bool| {
+            Ok(MlsDoorRead::Read(Box::new(MlsDoorRow {
+                row: row.clone(),
+                signer: signer.clone(),
+                device: device_ref(&row.kid),
+                room_key,
+                withdrawn,
+                at_ms,
+            })))
+        };
+        // Not a presentation of one entry of a room: Verify's door refuses it
+        // (`leaf_vouch_presentation_invalid`, `_other_room`); no end to read.
+        let Some(room) = (match row.disclosures.as_slice() {
+            [d] if d.key.is_none() => read_leaf_vouch_entry(&d.value).map(|e| e.room),
+            _ => None,
+        }) else {
+            return read(false);
+        };
+        let (Some(gid), Some((statement, opening))) =
+            (room_group_id(&room), split_presentation(presentation))
+        else {
+            return read(false);
+        };
+        let presented = [PresentedVouch { statement, opening }];
+        let vouch = EngineRowId(row.row_id);
+        let ends = match at {
+            MlsDoorAt::Commit(c) => {
+                self.engine
+                    .mls_vouch_ends(&gid, &EngineRowId(c.0), &presented)
+                    .await
+            }
+            MlsDoorAt::Now(ms) => {
+                // Now: the withdrawals this node holds of the vouch, read as
+                // the past of a draft naming the vouch and each of them.
+                let mut parents = vec![vouch];
+                match ciris_persist::ask::withdrawals::withdrawals_naming(dir.as_ref(), &vouch)
+                    .await
+                {
+                    Ok(w) => parents.extend(w.iter().map(|r| r.id)),
+                    Err(e) => return Err(unavailable(e)),
+                }
+                parents.sort();
+                parents.dedup();
+                self.engine
+                    .mls_vouch_ends_draft(
+                        &gid,
+                        &parents,
+                        i64::try_from(ms).unwrap_or(i64::MAX),
+                        &presented,
+                    )
+                    .await
+            }
+        };
+        match ends {
+            Ok(ends) => read(
+                ends.iter()
+                    .any(|e| e.vouch == vouch && e.how == VouchEndHow::Withdrawn),
+            ),
+            // Persist 63.0 cuts a vouch row once its withdrawal is admitted,
+            // and then reads the presented vouch as not held. Now, a held
+            // withdrawal by the vouch's own signer ends it; at a Commit it
+            // stays a wait until persist reads a withdrawn vouch at an anchor.
+            Err(MlsError::PresentedVouch { why, .. })
+                if why.contains("not held") && matches!(at, MlsDoorAt::Now(_)) =>
+            {
+                let withdrawn =
+                    ciris_persist::ask::withdrawals::withdrawals_naming(dir.as_ref(), &vouch)
+                        .await
+                        .map_err(unavailable)?
+                        .iter()
+                        .any(|w| w.signer == device_ref(&row.kid));
+                if withdrawn {
+                    read(true)
+                } else {
+                    Ok(MlsDoorRead::Waits)
+                }
+            }
+            Err(e) => door_of(&e).map_or_else(|| Err(unavailable(e)), Ok),
+        }
+    }
+}
+
+impl PersistStore {
+    pub(super) async fn mls_key_package_message_impl(
+        &self,
+        row: &RowId,
+    ) -> Result<MlsRead<Option<Vec<u8>>>, PortError> {
+        let Some(p) = self.load_prow(&EngineRowId(row.0)).await? else {
+            return Ok(MlsRead::Waits(*row));
+        };
+        if p.family != family_id(P_KEY_PACKAGE) {
+            return Ok(MlsRead::Answer(None));
+        }
+        Ok(MlsRead::Answer(bytes_of(&p, "message")))
+    }
+}
+
+// ---- the end of a vouch (W5) -----------------------------------------------
+
+impl PersistStore {
+    /// The withdrawal this node holds of `vouch` by the device that signed
+    /// it, the oldest by row id.
+    async fn held_withdrawal(
+        &self,
+        vouch: &EngineRowId,
+        device: &str,
+    ) -> Result<Option<RowId>, PortError> {
+        Ok(
+            ciris_persist::ask::withdrawals::withdrawals_naming(self.dir().as_ref(), vouch)
+                .await
+                .map_err(unavailable)?
+                .iter()
+                .filter(|w| w.signer == device)
+                .map(|w| w.id.0)
+                .min()
+                .map(RowId),
+        )
+    }
+
+    /// Persist's `mls_vouch_ends_draft` over the Commit's own parents.
+    ///
+    /// A withdrawn vouch row reads there as "not held" (persist 63.2 at
+    /// c99cf889 cuts it), and one such vouch fails the whole read. Until
+    /// persist reads it, a vouch it cannot read whose own device's withdrawal
+    /// this node holds is at its end by that row, and the rest are asked
+    /// again without it.
+    pub(super) async fn mls_draft_ends_impl(
+        &self,
+        room: &str,
+        commit: MlsEndsDraft<'_>,
+    ) -> Result<MlsRead<Vec<MlsVouchEnd>>, PortError> {
+        let gid = Self::mls_room(room)?;
+        let parents: Vec<EngineRowId> = commit.parents.iter().map(|r| EngineRowId(r.0)).collect();
+        let at_ms = i64::try_from(commit.at_ms).unwrap_or(i64::MAX);
+        let mut ask = Vec::with_capacity(commit.presented.len());
+        for p in commit.presented {
+            let (statement, opening) = split_presentation(p)
+                .ok_or_else(|| unavailable("a leaf of the tree presents no vouch"))?;
+            ask.push(PresentedVouch { statement, opening });
+        }
+        let mut out = Vec::new();
+        loop {
+            match self
+                .engine
+                .mls_vouch_ends_draft(&gid, &parents, at_ms, &ask)
+                .await
+            {
+                Ok(ends) => {
+                    for e in ends {
+                        let by = match e.how {
+                            VouchEndHow::Withdrawn => {
+                                self.held_withdrawal(&e.vouch, &e.signer).await?
+                            }
+                            VouchEndHow::Lapsed => None,
+                        };
+                        out.push(MlsVouchEnd {
+                            vouch: RowId(e.vouch.0),
+                            device: e.signer,
+                            how: match e.how {
+                                VouchEndHow::Withdrawn => MlsEndHow::Withdrawn,
+                                VouchEndHow::Lapsed => MlsEndHow::Lapsed,
+                            },
+                            by,
+                        });
+                    }
+                    out.sort_by_key(|e| e.vouch.0);
+                    return Ok(MlsRead::Answer(out));
+                }
+                Err(MlsError::PresentedVouch {
+                    index,
+                    vouch: Some(vouch),
+                    why,
+                }) if why.contains("not held") && index < ask.len() => {
+                    let stated =
+                        ciris_persist::ask::rows::decode_statement(&ask.remove(index).statement)
+                            .map_err(unavailable)?;
+                    let device = device_ref(&stated.kid);
+                    let Some(by) = self.held_withdrawal(&vouch, &device).await? else {
+                        return Ok(MlsRead::Waits(RowId(vouch.0)));
+                    };
+                    out.push(MlsVouchEnd {
+                        vouch: RowId(vouch.0),
+                        device,
+                        how: MlsEndHow::Withdrawn,
+                        by: Some(by),
+                    });
+                }
+                Err(e) => {
+                    return match lacked(&e) {
+                        Some(row) => Ok(MlsRead::Waits(row)),
+                        None => Err(unavailable(e)),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Persist takes no `on`: it lists what no held Commit of the
+    /// room names, whether that Commit stands or not, so a withdrawal only a
+    /// lost Commit names is not listed until persist reads the branch.
+    pub(super) async fn mls_uncited_withdrawals_impl(
+        &self,
+        room: &str,
+        group: MlsGroupSel,
+        _on: Option<RowId>,
+        adds: &[String],
+        trees: MlsTrees<'_>,
+    ) -> Result<MlsRead<Vec<MlsWithdrawal>>, PortError> {
+        let gid = Self::mls_room(room)?;
+        let owned = stated(trees);
+        let sel = match &group {
+            MlsGroupSel::Chat => MlsGroup::Chat { gen: GEN },
+            MlsGroupSel::Of(id) => MlsGroup::Of(id),
+        };
+        read(
+            self.engine
+                .mls_uncited_withdrawals(&gid, adds, sel, trees_of(trees, owned.as_ref()))
+                .await
+                .map(|ws| {
+                    ws.into_iter()
+                        .map(|w| MlsWithdrawal {
+                            row: RowId(w.id.0),
+                            vouch: RowId(w.vouch.0),
+                            device: w.vouch_signer,
+                            member: w.member,
+                        })
+                        .collect()
+                }),
+        )
+    }
+
+    pub(super) async fn mls_device_seated_impl(
+        &self,
+        room: &str,
+        device: &str,
+    ) -> Result<MlsRead<bool>, PortError> {
+        let gid = Self::mls_room(room)?;
+        let kid = ciris_verify_core::edition2::identity_ref_thumbprint(device)
+            .ok_or_else(|| unavailable("the device is not a key reference"))?;
+        match self.room_member_impl(&gid, &kid).await? {
+            crate::store_port::RoomMember::Member { .. } => Ok(MlsRead::Answer(true)),
+            crate::store_port::RoomMember::NotMember => Ok(MlsRead::Answer(false)),
+            crate::store_port::RoomMember::Waiting(_) => {
+                Err(unavailable("the device's seat waits on a row"))
+            }
+        }
+    }
+
+    pub(super) async fn mls_draft_vouch_withdrawal_impl(
+        &self,
+        pen: &MlsPen,
+        presentation: &[u8],
+        room: &MlsRoomRef,
+        asserted_at_ms: u64,
+    ) -> Result<MlsWithdrawalDraft, PortError> {
+        let (statement, _) = split_presentation(presentation)
+            .ok_or_else(|| unavailable("the presentation is of no vouch"))?;
+        match self
+            .engine
+            .mls_leaf_vouch_withdrawal(&pen_of(pen), &statement, room_of(room), asserted_at_ms)
+            .await
+        {
+            Ok(d) => Ok(MlsWithdrawalDraft::Draft(draft_of(&d))),
+            Err(MlsError::WithdrawalUnanswered(row)) => {
+                Ok(MlsWithdrawalDraft::Unanswered(RowId(row.0)))
+            }
+            Err(e) => Err(unavailable(e)),
+        }
     }
 }

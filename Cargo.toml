@@ -12,7 +12,7 @@ publish = false
 
 [dependencies]
 # Substrate: the store engine and its host surface.
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "36b5bc729ef6e966e9500c18a43bf0dc33d672f9", features = ["sqlite", "encrypted-kv", "host"] }
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "3a31025d21efeec87f1a1bd905d0509f6e23d7e2", features = ["sqlite", "encrypted-kv", "host"] }
 # CIRISVerify family, one tag across all three.
 ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v24.1.0", version = "24", features = ["software", "pqc-ml-dsa"] }
 ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v24.1.0", version = "24", features = ["ed25519", "pqc-ml-dsa", "hybrid-kex", "key-grant", "aes-gcm", "xchacha", "hpke", "scope-privacy", "hmac", "kdf", "transit", "stream-dek"] }
@@ -82,14 +82,16 @@ parking_lot = "0.12"
 rand = { version = "0.8", default-features = false, features = ["std", "std_rng"] }
 rand_chacha = { version = "0.3", default-features = false, features = ["std"] }
 # Reticulum, via Leviculum.
-leviculum-core ={ git = "https://github.com/CIRISAI/leviculum", tag = "v0.34.0+ciris.6", version = "0.34", optional = true }
-leviculum-std  = { git = "https://github.com/CIRISAI/leviculum", tag = "v0.34.0+ciris.6", version = "0.34", optional = true }
+leviculum-core ={ git = "https://github.com/CIRISAI/leviculum", rev = "8f61b94e36159831c05faec658aaaecd34a3c5fc", version = "0.34", optional = true }
+leviculum-std  = { git = "https://github.com/CIRISAI/leviculum", rev = "8f61b94e36159831c05faec658aaaecd34a3c5fc", version = "0.34", optional = true }
 
 [features]
 default = []
-# The MLS room group (src/rooms/mls). OFF by default: group.rs still uses the node
-# key as the leaf credential, which the specification forbids; it must not be
-# reachable by accident.
+# The MLS room and call groups (src/rooms/mls, src/mesh/wire/mls.rs). OFF by
+# default until the release turns it on (the W10 item of the 47.5 plan): the
+# leaf credential is a fresh per-device key under a presented vouch (CC 5.1;
+# a node key is refused by name, `mls_signer_is_node_key`), and CI runs the
+# lib tests with this feature on.
 rooms-mls = ["dep:openmls", "dep:openmls_libcrux_crypto", "dep:openmls_basic_credential", "dep:openmls_traits", "dep:tls_codec"]
 # Forwards the test trust-root relaxation to the one persist and verify-core; never in a release build.
 test-anchor = ["ciris-persist/test-anchor", "ciris-verify-core/test-anchor"]
@@ -113,7 +115,7 @@ hex                = "0.4"
 sha2               = "0.10"
 async-trait        = "0.1"
 # Lockstep with the runtime pin above, plus the features the tests drive.
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "36b5bc729ef6e966e9500c18a43bf0dc33d672f9", features = ["sqlite", "encrypted-kv", "test-anchor", "host"] }
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "3a31025d21efeec87f1a1bd905d0509f6e23d7e2", features = ["sqlite", "encrypted-kv", "test-anchor", "host"] }
 # Bench harness (benches/, docs/BENCHMARKS.md); the same pins as the v44 line so the two compare.
 criterion          = { version = "0.5", features = ["html_reports", "async_tokio"] }
 # Deterministic instruction-count lane (benches/icount.rs). Compiles without valgrind; running it

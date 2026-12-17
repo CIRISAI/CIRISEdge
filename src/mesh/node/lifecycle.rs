@@ -49,6 +49,19 @@
 //! kicks coalesce to one per session (a peer and a lane) however many
 //! `resume` calls came in.
 //!
+//! # `network_changed()`
+//!
+//! The device is on another network. Where `resume` leaves what is up alone,
+//! this ends what cannot live on: the transport drops and redials every
+//! connection it opened and closes the links that ran over one or over a
+//! punched path ([`LinkLayer::network_changed`]). A link is bound to its
+//! connection at both ends and at the transport node between them, so there is
+//! nothing to test: it never survives. When the connections are back every
+//! backoff of the old network ends (identity, media and direct), the node
+//! announces and redials, a running call's media link first. At most one run
+//! per [`NETWORK_CHANGE_GAP`]: the calls inside it make one more run at its
+//! end. While suspended it does nothing, since `resume` reopens everything.
+//!
 //! # `set_load_pressure(p)`
 //!
 //! Hands the host's verdict to the [`SharedLadder`] (on the node's clock) and
@@ -68,13 +81,31 @@ use crate::load_ladder::{
 };
 use crate::mesh::awake::AwakeClock;
 use crate::mesh::driver::Clock;
+#[cfg(doc)]
+use crate::mesh::link::LinkLayer;
 use crate::mesh::path_events::PathEventKind;
 use crate::mesh::pressure::{
-    ShedPlan, TOKEN_CALL_ENDED_SUSPENDED, TOKEN_PRESSURE_CRITICAL, TOKEN_PRESSURE_NORMAL,
+    ShedPlan, TOKEN_CALL_ENDED_SUSPENDED, TOKEN_NETWORK_CHANGED, TOKEN_NETWORK_COALESCED,
+    TOKEN_NETWORK_LINKS_CLOSED, TOKEN_PRESSURE_CRITICAL, TOKEN_PRESSURE_NORMAL,
     TOKEN_PRESSURE_WARNING, TOKEN_RESUMED, TOKEN_SUSPENDED, TOKEN_SUSPEND_CLOSES_CUT,
     TOKEN_SUSPEND_DEADLINE, TOKEN_SUSPEND_QUIESCENT, TOKEN_SUSPEND_STOP_LATE,
 };
 use crate::transport::lifecycle::{settle, Lifecycle, SuspendReport};
+
+/// At most one full run of `network_changed` per this long.
+pub(super) const NETWORK_CHANGE_GAP: Duration = Duration::from_secs(10);
+
+/// How long a run waits for the tasks of the links it closed to end: a peer
+/// with a link in the books is not redialled.
+const NETWORK_LINKS_GONE_BY: Duration = Duration::from_secs(1);
+
+/// The runs of `network_changed`.
+#[derive(Debug, Default)]
+pub(super) struct NetworkRuns {
+    last: Option<tokio::time::Instant>,
+    /// A run waits for the end of the gap.
+    queued: bool,
+}
 
 /// What the lifecycle verbs and the loops share.
 pub(super) struct LifeState {
@@ -107,6 +138,8 @@ pub(super) struct LifeState {
     /// waits for it before it reopens the transport, so a late stop never
     /// lands on a resumed node.
     pub stopping: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// When `network_changed` last ran, and whether one is owed.
+    pub network: Mutex<NetworkRuns>,
 }
 
 impl LifeState {
@@ -126,6 +159,7 @@ impl LifeState {
             applied: Mutex::new(ServiceTier::FullOps),
             tier_fed: Mutex::new(None),
             stopping: Mutex::new(None),
+            network: Mutex::new(NetworkRuns::default()),
         }
     }
 
@@ -204,6 +238,42 @@ pub(super) fn ladder_tick(sh: &Shared) {
     }
     let tier = sh.life.ladder.report(EdgeLoadSignals::default());
     apply_tier(sh, tier);
+}
+
+/// One full run of `network_changed`.
+async fn network_run(sh: &Arc<Shared>) {
+    sh.rec.count(TOKEN_NETWORK_CHANGED, Scope::Node);
+    let closed = sh.layer.network_changed().await;
+    sh.rec.count_by(
+        TOKEN_NETWORK_LINKS_CLOSED,
+        Scope::Node,
+        u64::try_from(closed.len()).unwrap_or(u64::MAX),
+    );
+    let by = tokio::time::Instant::now() + NETWORK_LINKS_GONE_BY;
+    while closed.iter().any(|l| sh.lock().links.contains_key(l)) && tokio::time::Instant::now() < by
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if sh.life.is_quiet() {
+        return;
+    }
+    sh.dial_event(DialEvent::NetworkMoved {
+        now_ms: sh.clock.now_ms(),
+    });
+    if let Some(d) = &sh.direct {
+        d.network_changed();
+    }
+    {
+        let mut st = sh
+            .media_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.fails.clear();
+        st.no_media.clear();
+        st.moves.clear();
+    }
+    sh.media_wake.notify_one();
+    sh.life.kick.send_modify(|n| *n = n.wrapping_add(1));
 }
 
 impl MeshHandle {
@@ -357,7 +427,74 @@ impl MeshHandle {
                 now_ms: sh.clock.now_ms(),
             });
         }
+        if let Some(d) = &sh.direct {
+            d.network_changed();
+        }
         sh.life.kick.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// The device is on another network (Wi-Fi to mobile, or another Wi-Fi):
+    /// drop and redial every connection, close the links that ran over them,
+    /// end every backoff and announce. A running call is back on a new link,
+    /// through the relay first. Returns when the old links are closed and the
+    /// connections are back (or given up waiting for). Harmless when nothing
+    /// changed, and at most one full run in ten seconds: a call
+    /// inside it returns at once and one more run follows at its end.
+    pub async fn network_changed(&self) {
+        let sh = &self.sh;
+        if sh.life.is_quiet() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let wait_until = {
+            let mut n = sh
+                .life
+                .network
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match n.last.map(|l| l + NETWORK_CHANGE_GAP) {
+                Some(_) if n.queued => {
+                    sh.rec.count(TOKEN_NETWORK_COALESCED, Scope::Node);
+                    return;
+                }
+                Some(end) if now < end => {
+                    n.queued = true;
+                    Some(end)
+                }
+                _ => {
+                    n.last = Some(now);
+                    None
+                }
+            }
+        };
+        let Some(end) = wait_until else {
+            network_run(sh).await;
+            return;
+        };
+        sh.rec.count(TOKEN_NETWORK_COALESCED, Scope::Node);
+        let sh2 = Arc::clone(sh);
+        sh.spawn(async move {
+            let mut quiet = sh2.life.quiet.subscribe();
+            let run = tokio::select! {
+                () = tokio::time::sleep_until(end) => true,
+                // Suspended meanwhile: resume reopens everything.
+                _ = quiet.wait_for(|q| *q) => false,
+            };
+            {
+                let mut n = sh2
+                    .life
+                    .network
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                n.queued = false;
+                if run {
+                    n.last = Some(tokio::time::Instant::now());
+                }
+            }
+            if run {
+                network_run(&sh2).await;
+            }
+        });
     }
 
     /// The host's load verdict. Edge picks what to shed (the table in

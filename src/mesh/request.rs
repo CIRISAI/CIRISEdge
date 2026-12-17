@@ -56,6 +56,23 @@ pub const TOKEN_OWNER_ROWS_RATE_LINK: &str = "mesh_request_owner_rows_rate_link"
 pub const TOKEN_OWNER_ROWS_PENDING_FULL: &str = "mesh_request_owner_rows_pending_full";
 /// Refusal token: this sender key already has an owner-rows request pending.
 pub const TOKEN_OWNER_ROWS_KEY_PENDING: &str = "mesh_request_owner_rows_key_pending";
+/// Refusal token: the sender's key is over the device list lane's budget.
+pub const TOKEN_DEVICE_LIST_RATE_KEY: &str = "mesh_request_device_list_rate_key";
+/// Refusal token: the link is over the device list lane's budget.
+pub const TOKEN_DEVICE_LIST_RATE_LINK: &str = "mesh_request_device_list_rate_link";
+/// Refusal token: the device list lane holds the most pending it allows.
+pub const TOKEN_DEVICE_LIST_PENDING_FULL: &str = "mesh_request_device_list_pending_full";
+/// Refusal token: this key already has a device list ask pending.
+pub const TOKEN_DEVICE_LIST_KEY_PENDING: &str = "mesh_request_device_list_key_pending";
+/// Refusal token: the sender's key is over the device list notice lane's
+/// budget.
+pub const TOKEN_DEVICE_NOTICE_RATE_KEY: &str = "mesh_request_device_list_notice_rate_key";
+/// Refusal token: the link is over the device list notice lane's budget.
+pub const TOKEN_DEVICE_NOTICE_RATE_LINK: &str = "mesh_request_device_list_notice_rate_link";
+/// Refusal token: the notice lane holds the most pending it allows.
+pub const TOKEN_DEVICE_NOTICE_PENDING_FULL: &str = "mesh_request_device_list_notice_pending_full";
+/// Refusal token: this key already has a device list notice pending.
+pub const TOKEN_DEVICE_NOTICE_KEY_PENDING: &str = "mesh_request_device_list_notice_key_pending";
 /// Refusal token: this key already has a person lookup pending.
 pub const TOKEN_PERSON_ROWS_KEY_PENDING: &str = "mesh_request_person_rows_key_pending";
 /// Refusal token: the proof did not verify. No response.
@@ -106,6 +123,19 @@ pub const OWNER_ROWS_PER_LINK_PER_WINDOW: u32 = 24;
 pub const OWNER_ROWS_MAX_PENDING: usize = 4;
 /// Person lookups pending at once, node-wide (its own lane).
 pub const PERSON_ROWS_MAX_PENDING: usize = 8;
+/// Device list asks one sender key may make per window (its own lane): one
+/// ask per answer of at most 7 KiB, so about 220 KiB of list a minute.
+pub const DEVICE_LIST_PER_KEY_PER_WINDOW: u32 = 32;
+/// Device list asks one link may carry per window (its own lane).
+pub const DEVICE_LIST_PER_LINK_PER_WINDOW: u32 = 32;
+/// Device list asks pending at once, node-wide (its own lane).
+pub const DEVICE_LIST_MAX_PENDING: usize = 16;
+/// Device list notices one sender key may make per window (its own lane).
+pub const DEVICE_NOTICE_PER_KEY_PER_WINDOW: u32 = 6;
+/// Device list notices one link may carry per window (its own lane).
+pub const DEVICE_NOTICE_PER_LINK_PER_WINDOW: u32 = 6;
+/// Device list notices pending at once, node-wide (its own lane).
+pub const DEVICE_NOTICE_MAX_PENDING: usize = 16;
 /// Default rate window, in milliseconds.
 pub const DEFAULT_WINDOW_MS: u64 = 60_000;
 /// Default node-wide ceiling on pending requests.
@@ -180,6 +210,22 @@ impl Default for RequestDoorConfig {
                         per_key_per_window: OWNER_ROWS_PER_KEY_PER_WINDOW,
                         per_link_per_window: OWNER_ROWS_PER_LINK_PER_WINDOW,
                         max_pending: OWNER_ROWS_MAX_PENDING,
+                    },
+                ),
+                (
+                    super::device_list::DEVICE_LIST_KIND,
+                    LaneBudget {
+                        per_key_per_window: DEVICE_LIST_PER_KEY_PER_WINDOW,
+                        per_link_per_window: DEVICE_LIST_PER_LINK_PER_WINDOW,
+                        max_pending: DEVICE_LIST_MAX_PENDING,
+                    },
+                ),
+                (
+                    super::device_list::DEVICE_LIST_NOTICE_KIND,
+                    LaneBudget {
+                        per_key_per_window: DEVICE_NOTICE_PER_KEY_PER_WINDOW,
+                        per_link_per_window: DEVICE_NOTICE_PER_LINK_PER_WINDOW,
+                        max_pending: DEVICE_NOTICE_MAX_PENDING,
                     },
                 ),
             ],
@@ -356,6 +402,45 @@ fn gate_refusal(attributed: bool, request_id: [u8; 16], token: &str) -> Option<F
 
 pub use super::gauge::GateVerdict;
 
+/// The refusal tokens of a lane: the key's rate, the link's rate, the pending
+/// ceiling, and one pending per key. A lane with no names of its own counts as
+/// a person lookup.
+fn lane_tokens(lane: Option<u32>) -> (&'static str, &'static str, &'static str, &'static str) {
+    use super::device_list::{DEVICE_LIST_KIND, DEVICE_LIST_NOTICE_KIND};
+    match lane {
+        None => (
+            TOKEN_RATE_KEY,
+            TOKEN_RATE_LINK,
+            TOKEN_PENDING_FULL,
+            TOKEN_KEY_PENDING,
+        ),
+        Some(super::owner_rows::OWNER_ROWS_KIND) => (
+            TOKEN_OWNER_ROWS_RATE_KEY,
+            TOKEN_OWNER_ROWS_RATE_LINK,
+            TOKEN_OWNER_ROWS_PENDING_FULL,
+            TOKEN_OWNER_ROWS_KEY_PENDING,
+        ),
+        Some(DEVICE_LIST_KIND) => (
+            TOKEN_DEVICE_LIST_RATE_KEY,
+            TOKEN_DEVICE_LIST_RATE_LINK,
+            TOKEN_DEVICE_LIST_PENDING_FULL,
+            TOKEN_DEVICE_LIST_KEY_PENDING,
+        ),
+        Some(DEVICE_LIST_NOTICE_KIND) => (
+            TOKEN_DEVICE_NOTICE_RATE_KEY,
+            TOKEN_DEVICE_NOTICE_RATE_LINK,
+            TOKEN_DEVICE_NOTICE_PENDING_FULL,
+            TOKEN_DEVICE_NOTICE_KEY_PENDING,
+        ),
+        Some(_) => (
+            TOKEN_PERSON_ROWS_RATE_KEY,
+            TOKEN_PERSON_ROWS_RATE_LINK,
+            TOKEN_PERSON_ROWS_PENDING_FULL,
+            TOKEN_PERSON_ROWS_KEY_PENDING,
+        ),
+    }
+}
+
 fn silent(token: &'static str) -> RequestDecision {
     RequestDecision::Refused {
         token,
@@ -440,29 +525,7 @@ impl RequestDoor {
                 self.cfg.max_pending,
             ),
         };
-        let (tk_rate_key, tk_rate_link, tk_full, tk_key_pending) =
-            if lane == Some(super::owner_rows::OWNER_ROWS_KIND) {
-                (
-                    TOKEN_OWNER_ROWS_RATE_KEY,
-                    TOKEN_OWNER_ROWS_RATE_LINK,
-                    TOKEN_OWNER_ROWS_PENDING_FULL,
-                    TOKEN_OWNER_ROWS_KEY_PENDING,
-                )
-            } else if lane.is_some() {
-                (
-                    TOKEN_PERSON_ROWS_RATE_KEY,
-                    TOKEN_PERSON_ROWS_RATE_LINK,
-                    TOKEN_PERSON_ROWS_PENDING_FULL,
-                    TOKEN_PERSON_ROWS_KEY_PENDING,
-                )
-            } else {
-                (
-                    TOKEN_RATE_KEY,
-                    TOKEN_RATE_LINK,
-                    TOKEN_PENDING_FULL,
-                    TOKEN_KEY_PENDING,
-                )
-            };
+        let (tk_rate_key, tk_rate_link, tk_full, tk_key_pending) = lane_tokens(lane);
         let (max_keys, max_links) = (self.cfg.max_tracked_keys, self.cfg.max_tracked_links);
         let book = match lane {
             Some(k) => &mut self.lanes.get_mut(&k).expect("a lane").1,
@@ -2657,10 +2720,38 @@ mod tests {
             token(&d.go(L1, &reqk(2, 2, PERSON_ROWS_KIND, b"good"), 0, &v)),
             TOKEN_RATE_LINK
         );
-        // And the defaults hold two lanes: PERSON_ROWS_KIND, then
-        // OWNER_ROWS_KIND, each with its own budget.
+        // And the defaults hold four lanes: PERSON_ROWS_KIND, then
+        // OWNER_ROWS_KIND, then the device list's ask and its notice, each
+        // with its own budget and its own refusal names.
         let c = RequestDoorConfig::default();
-        assert_eq!(c.lanes.len(), 2);
+        assert_eq!(c.lanes.len(), 4);
+        let names: std::collections::HashSet<&str> = std::iter::once(None)
+            .chain(c.lanes.iter().map(|(k, _)| Some(*k)))
+            .flat_map(|l| <[&str; 4]>::from(lane_tokens(l)))
+            .collect();
+        assert_eq!(names.len(), 5 * 4);
+        assert_eq!(
+            c.lanes[2],
+            (
+                crate::mesh::device_list::DEVICE_LIST_KIND,
+                LaneBudget {
+                    per_key_per_window: DEVICE_LIST_PER_KEY_PER_WINDOW,
+                    per_link_per_window: DEVICE_LIST_PER_LINK_PER_WINDOW,
+                    max_pending: DEVICE_LIST_MAX_PENDING,
+                }
+            )
+        );
+        assert_eq!(
+            c.lanes[3],
+            (
+                crate::mesh::device_list::DEVICE_LIST_NOTICE_KIND,
+                LaneBudget {
+                    per_key_per_window: DEVICE_NOTICE_PER_KEY_PER_WINDOW,
+                    per_link_per_window: DEVICE_NOTICE_PER_LINK_PER_WINDOW,
+                    max_pending: DEVICE_NOTICE_MAX_PENDING,
+                }
+            )
+        );
         assert_eq!(
             c.lanes[1],
             (

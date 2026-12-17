@@ -10,6 +10,7 @@ pub mod anchor;
 pub mod awake;
 pub mod budget;
 pub mod bulk;
+pub mod device_list;
 pub mod dialer;
 pub mod direct;
 pub mod driver;
@@ -46,6 +47,7 @@ mod rns_witness;
 pub mod seal;
 pub mod shape;
 pub mod stall;
+pub mod strangers;
 pub mod wire;
 
 pub use gauge::{GateVerdict, Scope, TelemetryEvent};

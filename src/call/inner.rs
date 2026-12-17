@@ -48,7 +48,7 @@ pub const HOP_KEY_INFO: &[u8] = b"CIRIS-E1-HOP-SEAL-V1";
 
 /// A per-stream content key. 32 bytes, zeroized on drop, never printed.
 ///
-/// The room-key store derives it. This type is the call's own copy of that
+/// The call group's keys give it. This type is the call's own copy of that
 /// shape, so the seal names no store.
 #[derive(Clone)]
 pub struct StreamDek(Zeroizing<[u8; KEY_LEN]>);

@@ -709,6 +709,12 @@ pub trait LinkLayer: Send + Sync + 'static {
         HintPath::Unsupported
     }
 
+    /// The directory the layer's transport identity lives in, where it has one.
+    /// The node keeps small files of its own there. The default has none.
+    fn state_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// The destination the layer derives from a peer's Reticulum keys (with its
     /// own application name and aspects), if it can say. A host that holds a
     /// contact code's keys but no announce uses this to name what to dial with
@@ -732,6 +738,12 @@ pub trait LinkLayer: Send + Sync + 'static {
         PathKind::Unknown
     }
 
+    /// Whether a link dialled to `destination` now would travel the punched
+    /// path another link to it was moved onto. The default has no such paths.
+    fn dials_direct(&self, _destination: [u8; 16]) -> bool {
+        false
+    }
+
     /// Stop the transport for the host's background: no socket, interface or
     /// listener stays open and nothing is received. The node closes every
     /// link first (while the interfaces can still carry the closes), then
@@ -742,4 +754,19 @@ pub trait LinkLayer: Send + Sync + 'static {
     /// Reopen what [`Self::suspend_transport`] stopped, keeping the layer's
     /// identity, destinations and announce policy.
     async fn resume_transport(&self) {}
+
+    /// This device is on another network now. Every connection this layer
+    /// opened is dropped and opened again at once, without its backoff, and
+    /// every link that ran over one, or over a punched path, is closed (each
+    /// with its `Closed` event): a link is bound to the connection it was made
+    /// on at both ends and at the transport node between them, so none
+    /// survives it. A link over a connection the far end opened stays, and
+    /// ends with that connection. Returns the links it closed, when the
+    /// connections are back or after [`NETWORK_BACK_BOUND`].
+    async fn network_changed(&self) -> Vec<LinkHandle> {
+        Vec::new()
+    }
 }
+
+/// How long [`LinkLayer::network_changed`] waits for connections to come back.
+pub const NETWORK_BACK_BOUND: std::time::Duration = std::time::Duration::from_secs(3);

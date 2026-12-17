@@ -21,7 +21,7 @@ use crate::call::auth::{
     StreamKind,
 };
 use crate::call::inner::HopKey;
-use crate::call::keys::{stream_key_name, CallKeys, FixedKeys};
+use crate::call::keys::{CallKeys, FixedKeys};
 use crate::call::port::{HopLink, Lane, LinkId, PaceUnit};
 use crate::call::recv::LinkRx;
 use crate::call::send::{MediaFrame, OwnStream, Sender};
@@ -51,6 +51,8 @@ fn roster_of(names: &[(&str, u8)], version: u64) -> Roster {
                 peer: PeerRef::new(n),
                 thumbprint: thumb(*t),
                 key: Box::new(composite(seed_of(n)).public_key().clone()),
+                device: Arc::from(*n),
+                member: Arc::from(*n),
             })
             .collect(),
     }
@@ -140,17 +142,16 @@ impl Net {
     /// `names` with the thumbprint byte each member has; the first listed holds
     /// room key epoch `epoch` of every member in `holds`.
     fn new(names: &[(&str, u8)], relay: &[bool], epoch: u64) -> Self {
-        let held: Vec<(&str, u64)> = names.iter().map(|(n, _)| (*n, epoch)).collect();
         let roster = roster_of(names, 1);
         let mut nodes = Vec::new();
         for (i, (name, _)) in names.iter().enumerate() {
-            let keys = keys_for(&held);
+            let keys = keys_for(&[epoch]);
             let start = CallStart {
                 room: room(),
                 call_id: CallId([9; 32]),
                 me: PeerRef::new(name),
                 signer: signer_of(name),
-                key: stream_key_name(&room(), &PeerRef::new(name), epoch),
+                epoch: Some(epoch),
                 roster: roster.clone(),
                 attendees: names.iter().map(|(n, _)| PeerRef::new(n)).collect(),
                 relay: relay.get(i).copied().unwrap_or(true),
@@ -236,6 +237,7 @@ impl Net {
                 CoreIn::LinkDown {
                     m,
                     link: LinkId(y as u64),
+                    cause: "link_closed",
                 },
             );
         }
@@ -592,7 +594,7 @@ fn the_roster_is_indexed_bytewise_by_thumbprint_and_every_member_agrees() {
                 call_id: CallId([1; 32]),
                 me: PeerRef::new(me),
                 signer: signer_of(me),
-                key: stream_key_name(&room(), &PeerRef::new(me), 1),
+                epoch: Some(1),
                 roster: roster_of(names, 1),
                 attendees: vec![],
                 relay: true,
@@ -622,7 +624,7 @@ fn the_roster_is_indexed_bytewise_by_thumbprint_and_every_member_agrees() {
                 call_id: CallId([1; 32]),
                 me: PeerRef::new("amy"),
                 signer: signer_of("amy"),
-                key: stream_key_name(&room(), &PeerRef::new("amy"), 1),
+                epoch: Some(1),
                 roster: bad.clone(),
                 attendees: vec![],
                 relay: true,
@@ -734,9 +736,7 @@ fn a_capped_publisher_is_relayed_and_the_relay_holds_no_stream_key() {
     // The relay opened nothing and never looked for a key.
     assert!(n.nodes[1].frames.is_empty());
     assert_eq!(n.count(1, "call_key_not_held"), 0);
-    assert!(!n.nodes[1]
-        .keys
-        .holds(&stream_key_name(&room(), &PeerRef::new("alice"), 1)));
+    assert!(!n.nodes[1].keys.holds(1));
 }
 
 /// A binding whose membership answer is "waiting" is held; chunks that arrive
@@ -821,13 +821,10 @@ fn every_own_stream_re_sends_its_binding_after_use_key_before_its_first_chunk() 
     let old = StreamKeyBinding::parse(&old_binding).unwrap().binding;
     // Everyone is granted alice's new mint.
     for i in 0..2 {
-        n.nodes[i].keys = keys_for(&[("alice", 1), ("bob", 1), ("alice", 2), ("bob", 2)]);
+        n.nodes[i].keys = keys_for(&[1, 2]);
     }
     let (ctl, dg) = (n.controls.len(), n.datagrams.len());
-    n.host(
-        0,
-        HostCmd::UseKey(stream_key_name(&room(), &PeerRef::new("alice"), 2)),
-    );
+    n.host(0, HostCmd::UseEpoch(2));
     n.say(0, sa, "new key");
     n.run(300);
     // The binding went out, once to the one peer, ahead of any chunk.
@@ -891,20 +888,10 @@ fn a_member_removed_mid_call_hears_nothing_after_the_roll_and_keeps_what_it_had(
     assert_eq!(n.heard(2, "alice"), before);
     // The host mints on the removal and grants it to the two who stay.
     for i in 0..2 {
-        n.nodes[i].keys = keys_for(&[
-            ("alice", 1),
-            ("bob", 1),
-            ("carol", 1),
-            ("alice", 2),
-            ("bob", 2),
-        ]);
+        n.nodes[i].keys = keys_for(&[1, 2]);
     }
     for i in 0..2 {
-        let me = n.nodes[i].name.clone();
-        n.host(
-            i,
-            HostCmd::UseKey(stream_key_name(&room(), &PeerRef::new(&me), 2)),
-        );
+        n.host(i, HostCmd::UseEpoch(2));
     }
     n.run(200);
     for i in 0..5 {
@@ -917,9 +904,7 @@ fn a_member_removed_mid_call_hears_nothing_after_the_roll_and_keeps_what_it_had(
     assert_eq!(n.heard(1, "alice").len(), 10);
     assert_eq!(n.heard(2, "alice"), before, "what it held, and nothing new");
     assert!(n.count(2, "call_key_not_held") >= 5);
-    assert!(!n.nodes[2]
-        .keys
-        .holds(&stream_key_name(&room(), &PeerRef::new("alice"), 2)));
+    assert!(!n.nodes[2].keys.holds(2));
     // Now the roster drops it: nothing more goes its way.
     let stay = roster_of(&[("alice", 1), ("bob", 2)], 2);
     let sent_to_carol = |n: &Net| n.datagrams.iter().filter(|(_, to, _, _)| *to == 2).count();
@@ -941,30 +926,18 @@ fn a_member_removed_mid_call_hears_nothing_after_the_roll_and_keeps_what_it_had(
 #[test]
 fn a_late_joiner_is_granted_the_current_key_only_and_hears_from_the_next_chunk() {
     let mut n = Net::new(&[("alice", 1), ("bob", 2), ("carol", 3)], &[], 1);
-    n.nodes[2].keys = keys_for(&[("alice", 2), ("bob", 2), ("carol", 2)]);
+    n.nodes[2].keys = keys_for(&[2]);
     n.connect(0, 1);
     n.run(100);
     let sa = n.publish_audio(0);
     n.run(200);
     n.say(0, sa, "epoch one");
     n.run(100);
-    let grant = keys_for(&[
-        ("alice", 1),
-        ("alice", 2),
-        ("bob", 1),
-        ("bob", 2),
-        ("carol", 2),
-    ]);
+    let grant = keys_for(&[1, 2]);
     n.nodes[0].keys = grant.clone();
     n.nodes[1].keys = grant;
-    n.host(
-        0,
-        HostCmd::UseKey(stream_key_name(&room(), &PeerRef::new("alice"), 2)),
-    );
-    n.host(
-        1,
-        HostCmd::UseKey(stream_key_name(&room(), &PeerRef::new("bob"), 2)),
-    );
+    n.host(0, HostCmd::UseEpoch(2));
+    n.host(1, HostCmd::UseEpoch(2));
     n.run(300);
     // Carol joins late.
     n.connect(0, 2);
@@ -981,9 +954,7 @@ fn a_late_joiner_is_granted_the_current_key_only_and_hears_from_the_next_chunk()
         (0..5).map(|i| format!("hello-{i}")).collect::<Vec<_>>()
     );
     assert!(n.nodes[2].frames.iter().all(|f| f.epoch == 2));
-    assert!(!n.nodes[2]
-        .keys
-        .holds(&stream_key_name(&room(), &PeerRef::new("alice"), 1)));
+    assert!(!n.nodes[2].keys.holds(1));
     assert!(!heard.contains(&"epoch one".to_owned()));
     // Alice's old stream is bound only at its current epoch.
     assert!(n.nodes[2].core.bindings().bound(sa, 2).is_some());
@@ -1004,10 +975,7 @@ fn a_forged_chunk_claiming_another_members_stream_is_dropped_at_the_first_hop() 
     assert_eq!(n.heard(1, "alice"), vec!["real".to_owned()]);
     // Carol holds the room's keys and alice's stream id. She signs with a chunk
     // key of her own.
-    let dek = n.nodes[2]
-        .keys
-        .stream_dek(&stream_key_name(&room(), &PeerRef::new("alice"), 1), &sa)
-        .unwrap();
+    let dek = n.nodes[2].keys.stream_dek(1, &sa).unwrap();
     let mut forger = Sender::new();
     forger
         .add_stream(OwnStream::new(
@@ -1350,6 +1318,8 @@ fn leg_up_event_names_the_path_and_the_open_latency_from_the_media_dial() {
             path: LegPath::Forwarded { hops: 2 },
             opened_ms: Some(180),
             at_ms: at,
+            call_id: n.nodes[0].core.call_id(),
+            call_checked: true,
         }
     );
     let rows = n.nodes[0].core.leg_stats(n.now);

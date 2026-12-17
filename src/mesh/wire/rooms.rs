@@ -396,8 +396,8 @@ impl RoomsWire {
         })
     }
 
-    /// The key store itself, for the calls this wire does not wrap (the call's
-    /// `RoomsKeys` adapter takes it).
+    /// The key store itself, for the functions this wire does not wrap (a chunked
+    /// file's stream key).
     #[must_use]
     pub fn store(&self) -> &Rooms {
         &self.rooms

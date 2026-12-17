@@ -266,6 +266,7 @@ pub struct PersistStore {
     bootstrap_built_in: AtomicU64,
     bootstrap_no_bundle: AtomicU64,
     blobs: blobs::BlobState,
+    commit_groups: mls::CommitGroups,
 }
 
 /// Counters the adapter keeps.
@@ -335,6 +336,7 @@ impl PersistStore {
             bootstrap_built_in: AtomicU64::new(0),
             bootstrap_no_bundle: AtomicU64::new(0),
             blobs: blobs::BlobState::default(),
+            commit_groups: mls::CommitGroups::default(),
         }
     }
 
@@ -606,9 +608,13 @@ pub fn route_class(a: EngineRoute) -> RouteClass {
 /// when it is a failure.
 pub fn route_wait_of(e: &RouteReadError) -> Option<RouteWait> {
     match e {
-        RouteReadError::Waiting { lacks } => Some(RouteWait {
+        // A row held but not presentable yet is waited on as a missing one is.
+        RouteReadError::Waiting {
+            lacks,
+            not_presentable,
+        } => Some(RouteWait {
             token: "waiting_on_rows",
-            count: lacks.len(),
+            count: lacks.len().saturating_add(not_presentable.len()),
         }),
         RouteReadError::Undecided { row, .. } => Some(RouteWait {
             token: "undecided",
@@ -826,7 +832,9 @@ pub(crate) fn disclosure_fault(
     use ciris_persist::ask::seats::AskError as S;
     match e {
         D::Directory(d) if directory_transient(d) => DisclosureFault::Transient(port_error(d)),
-        D::Directory(_) | D::AtRest(_) => DisclosureFault::Row,
+        // `Person`: the person the node's key speaks for is not readable yet.
+        // It is this row's wait; nothing is cut until it can be read.
+        D::Directory(_) | D::AtRest(_) | D::Person(_) => DisclosureFault::Row,
         D::Rows(r) => rows_fault(r),
         D::Store(b) => blob_fault(b),
         D::Audience(a) => match a {
@@ -1541,6 +1549,69 @@ pub fn row_facts_of(bytes: &[u8]) -> Option<super::RowFacts> {
         signer: Arc::from(row.iss.as_str()),
         family: Arc::from(row.family.as_str()),
         names,
+    })
+}
+
+/// The route of `node` a hello set carries, checked as the pre-seal answer's
+/// door checks it (CC 5.3.3.10 E1 steps 5 to 9) and stored nowhere: the key
+/// record and the bind are the node's own, both verify under the recorded key
+/// alone, and both cover `at_ms`.
+fn checked_route_of(
+    node: &str,
+    statements: &[(RowId, Arc<[u8]>)],
+    at_ms: i64,
+) -> Option<EngineNodeRoute> {
+    use ciris_persist::ask::rows::decode_statement;
+    use ciris_persist::federation::edition2::door::admit_row;
+    use ciris_persist::present::PRow;
+    use ciris_verify_core::edition2::family::SelectContext;
+    let stmts: Vec<&[u8]> = statements.iter().map(|(_, b)| &b[..]).collect();
+    let (record, bind) = engine_contact::pre_seal_rows(node, &stmts).ok()?;
+    let rec = ciris_verify_core::edition2::keys::check_key_record(
+        &decode_statement(record).ok()?.payload,
+    )
+    .ok()?;
+    let mut keys = std::collections::BTreeMap::new();
+    keys.insert(rec.kid, rec.key);
+    let record = admit_row(record, &keys, None, SelectContext::default()).ok()?;
+    let bind = admit_row(bind, &keys, None, SelectContext::default()).ok()?;
+    let at = u64::try_from(at_ms).ok()?;
+    let until = record
+        .payload
+        .get_text("valid_until")
+        .and_then(ciris_verify_core::cde::Value::as_u64);
+    if until.is_some_and(|u| u <= at) || bind.author.as_deref() != Some(node) {
+        return None;
+    }
+    let row = PRow::from_voices(std::slice::from_ref(&bind), &[None]).ok()?;
+    let route = engine_route_of(&row).ok().flatten()?;
+    (route.node_key == node
+        && route.identity == node
+        && route.valid_until_ms.is_none_or(|u| u > at_ms))
+    .then_some(route)
+}
+
+/// What the limit on strangers' rows reads off a statement.
+pub fn stranger_facts_of(bytes: &[u8]) -> Option<super::StrangerFacts> {
+    use ciris_persist::ask::rows::decode_statement;
+    let everyone = row_facts_of(bytes)?.everyone;
+    let row = decode_statement(bytes).ok()?;
+    let own = ciris_verify_core::edition2::identity_ref(&row.kid);
+    let room = cuts::room_of(&row.payload);
+    let cuts = cuts::kind_of(&row).is_some();
+    let rule = cuts
+        || super::is_key_plane_family(&row.family)
+        || row.row_type == "delegates_to"
+        || ["self:", "membership:", "group:"]
+            .iter()
+            .any(|f| row.family.starts_with(f));
+    Some(super::StrangerFacts {
+        everyone,
+        signed_by: (own == row.iss).then(|| Arc::from(own.as_str())),
+        key: Some(Arc::from(own.as_str())),
+        room,
+        cuts,
+        rule,
     })
 }
 
@@ -2527,6 +2598,86 @@ impl StorePort for PersistStore {
         row_facts_of(bytes)
     }
 
+    fn stranger_facts(&self, bytes: &[u8]) -> Option<super::StrangerFacts> {
+        stranger_facts_of(bytes)
+    }
+
+    async fn key_held_since(&self, key: &PeerRef) -> Result<Option<i64>, PortError> {
+        self.first_held_ms(&key.0).await
+    }
+
+    async fn takes_out(&self, bytes: &[u8], at_ms: i64) -> Result<bool, PortError> {
+        self.takes_out_impl(bytes, at_ms).await
+    }
+
+    async fn signers_naming(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+        self.signers_naming_impl(row).await
+    }
+
+    async fn signers_of(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+        self.signers_of_rows([EngineRowId(row.0)]).await
+    }
+
+    async fn rows_signed_by(&self, key: &PeerRef) -> Result<Vec<RowId>, PortError> {
+        self.rows_signed_by_impl(key).await
+    }
+
+    async fn check_hello(
+        &self,
+        statements: &[(RowId, Arc<[u8]>)],
+        at_ms: i64,
+    ) -> Result<Option<super::CheckedHello>, PortError> {
+        use ciris_persist::ask::reads::KeyState;
+        use ciris_persist::ask::route_read::key_state_of;
+        let mut seen: Vec<Arc<str>> = Vec::new();
+        for (_, b) in statements {
+            let Some(node) = stranger_facts_of(b).and_then(|f| f.signed_by) else {
+                continue;
+            };
+            if seen.contains(&node) {
+                continue;
+            }
+            seen.push(Arc::clone(&node));
+            let Some(route) = checked_route_of(&node, statements, at_ms) else {
+                continue;
+            };
+            let held = self.statements_of(&RowId(route.row_id.0)).await?;
+            if !held.is_empty() {
+                continue;
+            }
+            match key_state_of(self.dir().as_ref(), &node, at_ms).await {
+                Ok(KeyState::Revoked) => continue,
+                Ok(KeyState::Live | KeyState::Lapsed) => {}
+                Err(e) if route_wait_of(&e).is_some() => continue,
+                Err(e) => return Err(route_read_error(&e)),
+            }
+            let Some(transit) = route.transit_xwing_pubkey else {
+                continue;
+            };
+            return Ok(Some(super::CheckedHello {
+                node: PeerRef(node),
+                destination_hash: route.destination_hash,
+                transit,
+            }));
+        }
+        Ok(None)
+    }
+
+    async fn trusted_signers(&self) -> Result<Vec<PeerRef>, PortError> {
+        let mut out = self.serve_seats().await?;
+        if let Ok(own) = self.node_identities(None).await {
+            out.extend(own.names.iter().map(|n| PeerRef(Arc::clone(n))));
+        }
+        // A holder's invocation must reach a node whoever carries it.
+        let holders = self
+            .engine
+            .accord_holders()
+            .await
+            .map_err(|e| PortError::Unavailable(format!("trusted_signers: {e}")))?;
+        out.extend(holders.iter().map(|h| PeerRef::new(&h.identity_ref)));
+        Ok(out)
+    }
+
     async fn serve_seats(&self) -> Result<Vec<PeerRef>, PortError> {
         let seats = self
             .engine
@@ -2862,6 +3013,20 @@ impl StorePort for PersistStore {
         self.mls_node_kid_impl().await
     }
 
+    async fn mls_signer_seat(
+        &self,
+        device: &str,
+    ) -> Result<crate::store_port::mls::MlsSignerSeat, PortError> {
+        self.mls_signer_seat_impl(device).await
+    }
+
+    async fn mls_row_voice(
+        &self,
+        row: &RowId,
+    ) -> Result<crate::store_port::mls::MlsRead<Option<String>>, PortError> {
+        self.mls_row_voice_impl(row).await
+    }
+
     async fn mls_draft_key_package(
         &self,
         pen: &crate::store_port::mls::MlsPen,
@@ -2894,6 +3059,64 @@ impl StorePort for PersistStore {
         Self::mls_draft_leaf_vouch_impl(pen, req)
     }
 
+    async fn mls_door_read(
+        &self,
+        presentation: &[u8],
+        at: crate::store_port::mls::MlsDoorAt,
+    ) -> Result<crate::store_port::mls::MlsDoorRead, PortError> {
+        self.mls_door_read_impl(presentation, at).await
+    }
+
+    async fn mls_draft_ends(
+        &self,
+        room: &str,
+        commit: crate::store_port::mls::MlsEndsDraft<'_>,
+    ) -> Result<crate::store_port::mls::MlsRead<Vec<crate::store_port::mls::MlsVouchEnd>>, PortError>
+    {
+        self.mls_draft_ends_impl(room, commit).await
+    }
+
+    async fn mls_uncited_withdrawals(
+        &self,
+        room: &str,
+        group: crate::store_port::mls::MlsGroupSel,
+        on: Option<RowId>,
+        adds: &[String],
+        trees: crate::store_port::mls::MlsTrees<'_>,
+    ) -> Result<
+        crate::store_port::mls::MlsRead<Vec<crate::store_port::mls::MlsWithdrawal>>,
+        PortError,
+    > {
+        self.mls_uncited_withdrawals_impl(room, group, on, adds, trees)
+            .await
+    }
+
+    async fn mls_device_seated(
+        &self,
+        room: &str,
+        device: &str,
+    ) -> Result<crate::store_port::mls::MlsRead<bool>, PortError> {
+        self.mls_device_seated_impl(room, device).await
+    }
+
+    async fn mls_draft_vouch_withdrawal(
+        &self,
+        pen: &crate::store_port::mls::MlsPen,
+        presentation: &[u8],
+        room: &crate::store_port::mls::MlsRoomRef,
+        asserted_at_ms: u64,
+    ) -> Result<crate::store_port::mls::MlsWithdrawalDraft, PortError> {
+        self.mls_draft_vouch_withdrawal_impl(pen, presentation, room, asserted_at_ms)
+            .await
+    }
+
+    async fn mls_key_package_message(
+        &self,
+        row: &RowId,
+    ) -> Result<crate::store_port::mls::MlsRead<Option<Vec<u8>>>, PortError> {
+        self.mls_key_package_message_impl(row).await
+    }
+
     async fn mls_commit_head(
         &self,
         room: &str,
@@ -2912,6 +3135,14 @@ impl StorePort for PersistStore {
     ) -> Result<crate::store_port::mls::MlsRead<bool>, PortError> {
         self.mls_welcome_starts_impl(room, group, welcome, trees)
             .await
+    }
+
+    async fn mls_welcome_counts(
+        &self,
+        welcome: &crate::store_port::mls::WelcomeRow,
+        trees: crate::store_port::mls::MlsTrees<'_>,
+    ) -> Result<crate::store_port::mls::MlsRead<bool>, PortError> {
+        self.mls_welcome_counts_impl(welcome, trees).await
     }
 
     async fn mls_branch_standing(
@@ -3205,12 +3436,13 @@ mod store_port_persist_tests {
     fn store_port_persist_route_read_waits_are_tokens_and_counts() {
         let w = RouteReadError::Waiting {
             lacks: vec![EngineRowId([1; 32]), EngineRowId([2; 32])],
+            not_presentable: vec![(EngineRowId([3; 32]), "no proof yet".into())],
         };
         assert_eq!(
             route_wait_of(&w),
             Some(RouteWait {
                 token: "waiting_on_rows",
-                count: 2
+                count: 3
             })
         );
         let u = RouteReadError::Undecided {
@@ -3452,7 +3684,10 @@ mod store_port_persist_tests {
             .unwrap(),
             Closure::TooLarge
         ));
-        let waiting = HelloError::Route(RouteReadError::Waiting { lacks: vec![id] });
+        let waiting = HelloError::Route(RouteReadError::Waiting {
+            lacks: vec![id],
+            not_presentable: Vec::new(),
+        });
         assert!(matches!(
             closure_of_hello_error(&waiting).unwrap(),
             Closure::Wait(RouteWait {
@@ -3660,6 +3895,7 @@ mod store_port_persist_tests {
 }
 
 mod blobs;
+mod cuts;
 mod mls;
 
 #[cfg(test)]

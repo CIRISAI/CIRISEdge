@@ -178,7 +178,7 @@ impl TwoDevices {
                 (digests, blobs)
             }
         };
-        let mut posted = Self {
+        let mut made = Self {
             file,
             kept,
             size: plan.size,
@@ -189,15 +189,15 @@ impl TwoDevices {
             row,
             blobs,
         };
-        for sha in posted.digests.clone() {
-            let st = posted
+        for sha in made.digests.clone() {
+            let st = made
                 .signs(poster.at(), &sha)
                 .await
                 .expect("the poster signs");
-            posted.receipt_reaches(poster.at(), &st).await;
-            posted.receipts.push(st);
+            made.receipt_reaches(poster.at(), &st).await;
+            made.receipts.push(st);
         }
-        posted
+        made
     }
 
     /// The store of device `at`, as [`NAMES`] orders them.
@@ -265,7 +265,10 @@ impl TwoDevices {
                 let v = self.stores[at].may_receive_blob(peer, id, &link).await;
                 words.push(format!("{v:?}"));
             }
-            out += &format!("from {}: {words:?}; ", NAMES[n]);
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!("from {}: {words:?}; ", NAMES[n]),
+            );
         }
         out
     }

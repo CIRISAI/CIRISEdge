@@ -26,6 +26,10 @@ use super::{
     LinkHandle, LinkLayer, PathKind, PeerKeys, MAX_MESSAGE,
 };
 
+/// How long a node's connections take to come back after
+/// [`LinkLayer::network_changed`].
+pub const MEM_RECONNECT: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// The part size a [`MemLink`] reports.
 pub const MEM_PART_SIZE: usize = BASE_DATAGRAM_MTU - 4;
 
@@ -73,6 +77,9 @@ struct State {
     /// Nodes whose transport is suspended: they dial, send and announce
     /// nothing, and nothing reaches them.
     paused: HashSet<Dest>,
+    /// Nodes whose device moved to another network and whose connections are
+    /// not made anew yet: nothing leaves them and nothing reaches them.
+    roaming: HashSet<Dest>,
     next: u64,
     /// Per node, the dials it has run to the end (made or refused).
     dials_done: HashMap<Dest, u64>,
@@ -189,24 +196,37 @@ impl MemNet {
         lock(&self.shared.direct).script(a, b, script, part_size_after);
     }
 
-    /// What `path_of` reads for links between `a` and `b` while they are not
-    /// direct: `Forwarded { hops }`.
+    /// What `path_of` reads for a link between `a` and `b` that is not on the
+    /// punched path: `Forwarded { hops }`.
     pub fn set_relayed(&self, a: [u8; 16], b: [u8; 16], hops: u8) {
         lock(&self.shared.direct).set_relayed(a, b, hops);
     }
 
     /// The direct path between `a` and `b` goes down, as a punched interface
-    /// dying does: both ends get `DirectDown` and the link stays up.
+    /// dying does: both ends get `DirectDown` and the link that was moved
+    /// stays up. What is sent on a link dialled over that path is lost.
     pub fn direct_down(&self, a: [u8; 16], b: [u8; 16]) {
-        let key = {
-            let st = lock(&self.shared.state);
-            st.links
-                .iter()
-                .find(|(k, e)| k.0 == a && e.peer.0 == b)
-                .map(|(k, _)| *k)
-        };
+        let key = lock(&self.shared.direct).moved(a, b);
         if let Some(k) = key {
             let _ = direct::retire(&self.shared, k);
+        }
+    }
+
+    /// `b` closes the link between `a` and `b` that was dialled last.
+    pub fn close_newest(&self, a: [u8; 16], b: [u8; 16]) {
+        let key = lock(&self.shared.state)
+            .links
+            .iter()
+            .filter(|(k, e)| k.0 == b && e.peer.0 == a)
+            .map(|(k, _)| *k)
+            .max_by_key(|k| k.1);
+        if let Some(k) = key {
+            close_key(
+                &self.shared,
+                k,
+                CloseReason::LocalClose,
+                CloseReason::PeerClosed,
+            );
         }
     }
 
@@ -305,25 +325,24 @@ impl MemNet {
             .copied()
             .collect();
         for k in ends {
-            let Some(e) = st.links.remove(&k) else {
-                continue;
-            };
-            // The end lives on under a destination no node holds (the link
-            // number is unique on the net), swallowing what reaches it.
-            let ghost = (GHOST, k.1);
-            let (tx, mut rx) = mpsc::unbounded_channel::<Item>();
-            tokio::spawn(async move { while rx.recv().await.is_some() {} });
-            if let Some(far) = st.links.get_mut(&e.peer) {
-                far.peer = ghost;
-            }
-            st.links.insert(
-                ghost,
-                Endpoint {
-                    peer: e.peer,
-                    inbox: tx,
-                },
-            );
+            let _ = cut_end(&mut st, k);
         }
+    }
+
+    /// The device of `destination` moves to another network: what its links
+    /// carry is lost from here on, both ways, and neither end is told. It
+    /// reaches nobody until its [`LinkLayer::network_changed`].
+    pub fn roam(&self, destination: [u8; 16]) {
+        let ends: Vec<Key> = {
+            let mut st = lock(&self.shared.state);
+            st.roaming.insert(destination);
+            st.links
+                .iter()
+                .filter(|(k, _)| k.0 == destination)
+                .flat_map(|(k, e)| [*k, e.peer])
+                .collect()
+        };
+        lock(&self.shared.direct).darken(&ends);
     }
 
     /// The dials `destination`'s node has run to their end, made or refused:
@@ -341,6 +360,27 @@ impl MemNet {
 
 /// The destination a vanished node's link ends live on: no node holds it.
 const GHOST: Dest = [0xff; 16];
+
+/// Cut the end `k` from its node without telling the far end. The end lives on
+/// under a destination no node holds (the link number is unique on the net),
+/// swallowing what reaches it.
+fn cut_end(st: &mut State, k: Key) -> Option<Endpoint> {
+    let e = st.links.remove(&k)?;
+    let ghost = (GHOST, k.1);
+    let (tx, mut rx) = mpsc::unbounded_channel::<Item>();
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    if let Some(far) = st.links.get_mut(&e.peer) {
+        far.peer = ghost;
+    }
+    st.links.insert(
+        ghost,
+        Endpoint {
+            peer: e.peer,
+            inbox: tx,
+        },
+    );
+    Some(e)
+}
 
 /// Create one endpoint and the task that delivers its events in order.
 fn make_endpoint(shared: &Arc<Shared>, st: &mut State, dest: Dest, peer: Key) -> Key {
@@ -408,9 +448,9 @@ fn close_key(shared: &Shared, k: Key, mine: CloseReason, theirs: CloseReason) {
             gone.push(e.peer);
         }
     }
-    let mut dg = lock(&shared.dg);
     for g in &gone {
-        dg.forget(g);
+        lock(&shared.dg).forget(g);
+        lock(&shared.direct).closed(*g);
     }
 }
 
@@ -457,6 +497,9 @@ impl MemLink {
         {
             return Err(LinkError::Unreachable);
         }
+        if st.roaming.contains(&self.dest) || st.roaming.contains(&to.hash) {
+            return Err(LinkError::Unreachable);
+        }
         if st.partitions.contains(&pair(self.dest, to.hash)) {
             return Err(LinkError::Partitioned);
         }
@@ -470,6 +513,7 @@ impl MemLink {
         let me = st.links.get(&a).map(|e| e.inbox.clone());
         let them = st.links.get(&b).map(|e| e.inbox.clone());
         drop(st);
+        lock(&shared.direct).dialled(a, b);
         if let (Some(me), Some(them)) = (me, them) {
             let _ = me.send(Item::Up {
                 initiator: true,
@@ -566,6 +610,9 @@ impl LinkLayer for MemLink {
             return Err(LinkError::PathChanged);
         }
         let mine = (self.dest, link.0);
+        if lock(&self.shared.direct).is_dark(&mine) {
+            return Ok(());
+        }
         let st = lock(&self.shared.state);
         let peer = st
             .links
@@ -630,7 +677,11 @@ impl LinkLayer for MemLink {
         if !known {
             return PathKind::Unknown;
         }
-        lock(&self.shared.direct).path(self.dest, peer)
+        lock(&self.shared.direct).path((self.dest, link.0), peer)
+    }
+
+    fn dials_direct(&self, destination: [u8; 16]) -> bool {
+        lock(&self.shared.direct).is_direct(self.dest, destination)
     }
 
     async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
@@ -639,12 +690,16 @@ impl LinkLayer for MemLink {
             if st.paused.contains(&self.dest) {
                 return Err(LinkError::Suspended);
             }
+            if st.roaming.contains(&self.dest) {
+                return Ok(());
+            }
             st.nodes
                 .iter()
                 .filter(|(d, _)| {
                     **d != self.dest
                         && !st.partitions.contains(&pair(self.dest, **d))
                         && !st.paused.contains(*d)
+                        && !st.roaming.contains(*d)
                 })
                 .map(|(_, n)| n.events.clone())
                 .collect()
@@ -677,6 +732,10 @@ impl LinkLayer for MemLink {
     }
 
     fn try_send_datagram(&self, link: LinkHandle, bytes: &[u8]) -> Result<u32, DatagramError> {
+        if lock(&self.shared.direct).is_dark(&(self.dest, link.0)) {
+            // Handed to a path that is gone: nothing says so.
+            return Ok(0);
+        }
         let (peer, rx, tx) = {
             let st = lock(&self.shared.state);
             let peer = st
@@ -727,6 +786,38 @@ impl LinkLayer for MemLink {
 
     async fn resume_transport(&self) {
         lock(&self.shared.state).paused.remove(&self.dest);
+    }
+
+    async fn network_changed(&self) -> Vec<LinkHandle> {
+        // Every link ran over a connection that is dropped now. Its far end
+        // hears nothing: the close has no way to it.
+        let cut: Vec<(Key, Endpoint)> = {
+            let mut st = lock(&self.shared.state);
+            st.roaming.insert(self.dest);
+            let keys: Vec<Key> = st
+                .links
+                .keys()
+                .filter(|k| k.0 == self.dest)
+                .copied()
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| Some((k, cut_end(&mut st, k)?)))
+                .collect()
+        };
+        let mut closed = Vec::new();
+        for (k, e) in cut {
+            lock(&self.shared.dg).forget(&k);
+            {
+                let mut d = lock(&self.shared.direct);
+                d.closed(k);
+                d.darken(&[e.peer]);
+            }
+            let _ = e.inbox.send(Item::Closed(CloseReason::LocalClose));
+            closed.push(LinkHandle(k.1));
+        }
+        tokio::time::sleep(MEM_RECONNECT).await;
+        lock(&self.shared.state).roaming.remove(&self.dest);
+        closed
     }
 }
 

@@ -786,8 +786,8 @@ fn connect_told(
     y.hub.outs.lock().unwrap().insert(ly, tx_y);
     x.wire.link_up(lx, y.peer.clone(), FACTS);
     y.wire.link_up(ly, x.peer.clone(), FACTS);
-    let to_x = Arc::new(AtomicUsize::new(0));
-    let to_y = Arc::new(AtomicUsize::new(0));
+    let held_x = Arc::new(AtomicUsize::new(0));
+    let held_y = Arc::new(AtomicUsize::new(0));
     let mut routes = vec![
         (
             Route {
@@ -800,7 +800,7 @@ fn connect_told(
                 from_peer: x.peer.clone(),
                 seen: 0,
             },
-            to_y.clone(),
+            held_y.clone(),
         ),
         (
             Route {
@@ -813,7 +813,7 @@ fn connect_told(
                 from_peer: y.peer.clone(),
                 seen: 0,
             },
-            to_x.clone(),
+            held_x.clone(),
         ),
     ];
     let s = stop.clone();
@@ -847,7 +847,7 @@ fn connect_told(
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     });
-    (to_x, to_y)
+    (held_x, held_y)
 }
 
 /// Three nodes: the puller B (2), A (1) and C (3). B's store knows the row,

@@ -20,12 +20,13 @@ mod blob;
 use super::HelloSet;
 use super::{
     AccordItem, AccordSet, AdoptItem, AdoptOutcome, AnchorOutcome, AnswersFor, Audience, BlobId,
-    BlobWriter, BootstrapHints, ChunkEntry, ConcludedGrant, ContactCode, Cursor, DialHints,
-    EarlierGrant, FeedItem, Holders, MayReceive, MayServe, MayShow, NodeAtAnswer, NodeIdentities,
-    NodeRoute, NodeStanding, ObjectId, OnionRelayFacts, OwnerOutcome, Page, PeerRef, PersonPage,
-    PersonRowOut, PersonWork, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName,
-    RoomMember, RoomVoices, RouteAnswer, RowFacts, RowId, SetKept, Statement, StatementId,
-    StorePort, TransitKey, Unreached, WaitKind, WriteOutcome,
+    BlobWriter, BootstrapHints, ChunkEntry, ConcludedGrant, ContactCode, Cursor, DeviceListMissing,
+    DialHints, EarlierGrant, FeedItem, Holders, MayReceive, MayServe, MayShow, NodeAtAnswer,
+    NodeIdentities, NodeRoute, NodeStanding, ObjectId, OnionRelayFacts, OwnDeviceList,
+    OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut, PersonWork, PlanStep, PortError,
+    Published, PutOutcome, ReadAnswer, RefusalName, RoomMember, RoomVoices, RouteAnswer, RowFacts,
+    RowId, SetKept, Statement, StatementId, StorePort, TransitKey, Unreached, WaitKind,
+    WriteOutcome,
 };
 
 /// The identity type of a transit identity (persist's `identity_type::NODE`).
@@ -167,6 +168,38 @@ struct Inner {
     blob: blob::BlobState,
     anchor: AnchorScript,
     disc: DiscState,
+    devices: DeviceState,
+}
+
+/// The device lists of a mem store: which rows make up a person's list, who
+/// is owed it, and which rows this store needs.
+#[derive(Default)]
+struct DeviceState {
+    /// The person this store's node belongs to.
+    own: Option<PeerRef>,
+    /// The rows of each person's list, in the list's order. A row counts once
+    /// the store holds it admitted.
+    lists: HashMap<PeerRef, Vec<RowId>>,
+    /// The peers owed each person's list.
+    owed: HashMap<PeerRef, std::collections::HashSet<PeerRef>>,
+    /// The rows this store needs of each person's list.
+    needed: BTreeMap<PeerRef, Vec<RowId>>,
+    /// Part of the mark: changed with no change of any list.
+    mark_salt: u64,
+    /// Whether the three verbs answer `Unavailable`.
+    unavailable: bool,
+    reads: DeviceReads,
+}
+
+/// How often the device list verbs of a [`MemStore`] were asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceReads {
+    /// Calls to `own_device_list`.
+    pub own: u64,
+    /// Calls to `device_list_owed`.
+    pub owed: u64,
+    /// Calls to `device_lists_missing`.
+    pub missing: u64,
 }
 
 /// The disclosure plane of a mem store: what it holds, what a tombstone or a
@@ -322,6 +355,24 @@ fn refused(name: &str, retryable: bool) -> PutOutcome {
 }
 
 impl Inner {
+    fn admitted(&self, row: &RowId) -> bool {
+        self.rows
+            .get(row)
+            .is_some_and(|r| matches!(r.state, State::Admitted))
+    }
+
+    /// The rows of `person`'s device list this store holds admitted.
+    fn admitted_list(&self, person: &PeerRef) -> Vec<RowId> {
+        self.devices
+            .lists
+            .get(person)
+            .into_iter()
+            .flatten()
+            .filter(|r| self.admitted(r))
+            .copied()
+            .collect()
+    }
+
     fn tick(&mut self) -> i64 {
         self.clock += 1;
         self.clock
@@ -633,6 +684,7 @@ impl MemStore {
                 blob: blob::BlobState::default(),
                 disc: DiscState::default(),
                 anchor: AnchorScript::default(),
+                devices: DeviceState::default(),
             }),
         }
     }
@@ -1050,6 +1102,48 @@ impl MemStore {
     /// `Unavailable`, and replication keeps the whole diff.
     pub fn set_serve_seats(&self, seats: Vec<PeerRef>) {
         self.lock().seats = Some(seats);
+    }
+
+    /// This store's node belongs to `person` (`None`: to nobody).
+    pub fn set_own_person(&self, person: Option<PeerRef>) {
+        self.lock().devices.own = person;
+    }
+
+    /// The rows of `person`'s device list, in order. A row named here is in
+    /// the list from when the store holds it admitted.
+    pub fn set_device_list(&self, person: &PeerRef, rows: Vec<RowId>) {
+        self.lock().devices.lists.insert(person.clone(), rows);
+    }
+
+    /// `peer` is owed `person`'s device list.
+    pub fn owe_device_list(&self, person: &PeerRef, peer: &PeerRef) {
+        self.lock()
+            .devices
+            .owed
+            .entry(person.clone())
+            .or_default()
+            .insert(peer.clone());
+    }
+
+    /// This store needs `rows` of `person`'s device list:
+    /// `device_lists_missing` names those it does not hold.
+    pub fn need_device_list(&self, person: &PeerRef, rows: Vec<RowId>) {
+        self.lock().devices.needed.insert(person.clone(), rows);
+    }
+
+    /// Change the mark of the own list and nothing else, as a store may.
+    pub fn move_device_list_mark(&self) {
+        self.lock().devices.mark_salt += 1;
+    }
+
+    /// Make the device list verbs answer `Unavailable` (or answer again).
+    pub fn device_lists_unavailable(&self, on: bool) {
+        self.lock().devices.unavailable = on;
+    }
+
+    /// How often the device list verbs were asked.
+    pub fn device_reads(&self) -> DeviceReads {
+        self.lock().devices.reads
     }
 
     /// Name this store's own node (`node_identities(None)`), and the extra
@@ -1556,12 +1650,19 @@ impl StorePort for MemStore {
     }
 
     async fn room_voices(&self, room: &[u8; 32]) -> Result<RoomVoices, PortError> {
-        let mut g = self.lock();
-        g.room_voices_reads += 1;
-        g.room_voices
-            .get(room)
-            .cloned()
-            .ok_or_else(|| PortError::Unavailable("room_voices not programmed".to_owned()))
+        let programmed = {
+            let mut g = self.lock();
+            g.room_voices_reads += 1;
+            g.room_voices.get(room).cloned()
+        };
+        // A test of the MLS rows states the room's keys where it states the rows.
+        match (programmed, self.mls_backend()) {
+            (Some(v), _) => Ok(v),
+            (None, Ok(mls)) => mls.room_voices(room).await,
+            (None, Err(_)) => Err(PortError::Unavailable(
+                "room_voices not programmed".to_owned(),
+            )),
+        }
     }
 
     async fn earlier_grants_about(
@@ -1637,6 +1738,35 @@ impl StorePort for MemStore {
         facts_of(bytes)
     }
 
+    /// The route a hook installs for the set's route row, where the set also
+    /// carries what that route lists before it. Nothing is stored.
+    async fn check_hello(
+        &self,
+        statements: &[(RowId, Arc<[u8]>)],
+        _at_ms: i64,
+    ) -> Result<Option<crate::store_port::CheckedHello>, PortError> {
+        let g = self.lock();
+        for (_, b) in statements {
+            let held = derive(self.rule, b).is_some_and(|(s, _)| g.stmt_row.contains_key(&s));
+            let Some(h) = g.route_hooks.iter().find(|h| b.starts_with(&h.prefix)) else {
+                continue;
+            };
+            let whole = h
+                .route
+                .statements
+                .iter()
+                .all(|s| statements.iter().any(|(_, x)| **x == *s.bytes));
+            if !held && whole {
+                return Ok(Some(crate::store_port::CheckedHello {
+                    node: h.node.clone(),
+                    destination_hash: h.route.destination_hash,
+                    transit: h.route.transit_xwing_pubkey.clone(),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     async fn serve_seats(&self) -> Result<Vec<PeerRef>, PortError> {
         self.lock()
             .seats
@@ -1659,6 +1789,71 @@ impl StorePort for MemStore {
             node: Some(node),
             names,
         })
+    }
+
+    async fn own_device_list(&self) -> Result<Option<OwnDeviceList>, PortError> {
+        let mut g = self.lock();
+        g.devices.reads.own += 1;
+        if g.devices.unavailable {
+            return Err(PortError::Unavailable("own_device_list".into()));
+        }
+        let Some(person) = g.devices.own.clone() else {
+            return Ok(None);
+        };
+        let mut h = Sha256::new();
+        h.update(g.devices.mark_salt.to_be_bytes());
+        for row in g.admitted_list(&person) {
+            h.update(row.0);
+            let mut voices: Vec<StatementId> = g
+                .rows
+                .get(&row)
+                .map(|r| r.statements.iter().map(|(s, _)| *s).collect())
+                .unwrap_or_default();
+            voices.sort();
+            h.update((voices.len() as u64).to_be_bytes());
+            for v in voices {
+                h.update(v.0);
+            }
+        }
+        Ok(Some(OwnDeviceList {
+            person,
+            mark: h.finalize().into(),
+        }))
+    }
+
+    async fn device_list_owed(
+        &self,
+        person: &PeerRef,
+        peer: &PeerRef,
+    ) -> Result<Vec<RowId>, PortError> {
+        let mut g = self.lock();
+        g.devices.reads.owed += 1;
+        if g.devices.unavailable {
+            return Err(PortError::Unavailable("device_list_owed".into()));
+        }
+        if !g.devices.owed.get(person).is_some_and(|p| p.contains(peer)) {
+            return Ok(Vec::new());
+        }
+        Ok(g.admitted_list(person))
+    }
+
+    async fn device_lists_missing(&self) -> Result<Vec<DeviceListMissing>, PortError> {
+        let mut g = self.lock();
+        g.devices.reads.missing += 1;
+        if g.devices.unavailable {
+            return Err(PortError::Unavailable("device_lists_missing".into()));
+        }
+        Ok(g.devices
+            .needed
+            .iter()
+            .filter_map(|(person, rows)| {
+                let rows: Vec<RowId> = rows.iter().filter(|r| !g.admitted(r)).copied().collect();
+                (!rows.is_empty()).then(|| DeviceListMissing {
+                    person: person.clone(),
+                    rows,
+                })
+            })
+            .collect())
     }
 
     async fn bootstrap_hints(&self) -> Result<BootstrapHints, PortError> {
@@ -2052,6 +2247,73 @@ impl StorePort for MemStore {
         self.mls_backend()?.mls_node_kid().await
     }
 
+    async fn mls_door_read(
+        &self,
+        presentation: &[u8],
+        at: super::mls::MlsDoorAt,
+    ) -> Result<super::mls::MlsDoorRead, PortError> {
+        self.mls_backend()?.mls_door_read(presentation, at).await
+    }
+
+    async fn mls_draft_ends(
+        &self,
+        room: &str,
+        commit: super::mls::MlsEndsDraft<'_>,
+    ) -> Result<super::mls::MlsRead<Vec<super::mls::MlsVouchEnd>>, PortError> {
+        self.mls_backend()?.mls_draft_ends(room, commit).await
+    }
+
+    async fn mls_uncited_withdrawals(
+        &self,
+        room: &str,
+        group: super::mls::MlsGroupSel,
+        on: Option<RowId>,
+        adds: &[String],
+        trees: super::mls::MlsTrees<'_>,
+    ) -> Result<super::mls::MlsRead<Vec<super::mls::MlsWithdrawal>>, PortError> {
+        self.mls_backend()?
+            .mls_uncited_withdrawals(room, group, on, adds, trees)
+            .await
+    }
+
+    async fn mls_device_seated(
+        &self,
+        room: &str,
+        device: &str,
+    ) -> Result<super::mls::MlsRead<bool>, PortError> {
+        self.mls_backend()?.mls_device_seated(room, device).await
+    }
+
+    async fn mls_draft_vouch_withdrawal(
+        &self,
+        pen: &super::mls::MlsPen,
+        presentation: &[u8],
+        room: &super::mls::MlsRoomRef,
+        asserted_at_ms: u64,
+    ) -> Result<super::mls::MlsWithdrawalDraft, PortError> {
+        self.mls_backend()?
+            .mls_draft_vouch_withdrawal(pen, presentation, room, asserted_at_ms)
+            .await
+    }
+
+    async fn mls_signer_seat(&self, device: &str) -> Result<super::mls::MlsSignerSeat, PortError> {
+        self.mls_backend()?.mls_signer_seat(device).await
+    }
+
+    async fn mls_row_voice(
+        &self,
+        row: &RowId,
+    ) -> Result<super::mls::MlsRead<Option<String>>, PortError> {
+        self.mls_backend()?.mls_row_voice(row).await
+    }
+
+    async fn mls_key_package_message(
+        &self,
+        row: &RowId,
+    ) -> Result<super::mls::MlsRead<Option<Vec<u8>>>, PortError> {
+        self.mls_backend()?.mls_key_package_message(row).await
+    }
+
     async fn mls_draft_key_package(
         &self,
         pen: &super::mls::MlsPen,
@@ -2105,6 +2367,14 @@ impl StorePort for MemStore {
         self.mls_backend()?
             .mls_welcome_starts(room, group, welcome, trees)
             .await
+    }
+
+    async fn mls_welcome_counts(
+        &self,
+        welcome: &super::mls::WelcomeRow,
+        trees: super::mls::MlsTrees<'_>,
+    ) -> Result<super::mls::MlsRead<bool>, PortError> {
+        self.mls_backend()?.mls_welcome_counts(welcome, trees).await
     }
 
     async fn mls_branch_standing(
@@ -2208,6 +2478,39 @@ mod store_port_tests {
                 return out;
             }
         }
+    }
+
+    /// Catches a device list read that tells "not owed" from "not known", that
+    /// leaves out a row the peer may already hold or includes one not
+    /// admitted, and a mark that stays when a row gains a voice.
+    #[tokio::test]
+    async fn store_port_a_device_list_is_owed_whole_and_its_mark_moves_with_a_voice() {
+        let s = MemStore::new(IdRule::RowPrefix(8));
+        let (p, owed, stranger) = (peer("person"), peer("owed"), peer("stranger"));
+        let row = |v: &[u8]| s.ids_for(v).unwrap().1;
+        let (r1, r2) = (row(b"LISTROW1-a"), row(b"LISTROW2-a"));
+        s.put(b(b"LISTROW1-a"), None).await.unwrap();
+        s.set_own_person(Some(p.clone()));
+        s.set_device_list(&p, vec![r1, r2]);
+        s.owe_device_list(&p, &owed);
+        s.need_device_list(&p, vec![r1, r2]);
+        assert_eq!(s.device_list_owed(&p, &owed).await.unwrap(), vec![r1]);
+        assert_eq!(s.device_lists_missing().await.unwrap()[0].rows, vec![r2]);
+        let first = s.own_device_list().await.unwrap().unwrap();
+        assert_eq!(first.person, p);
+        s.put(b(b"LISTROW2-a"), None).await.unwrap();
+        let second = s.own_device_list().await.unwrap().unwrap();
+        assert_ne!(first.mark, second.mark, "a row joined");
+        s.put(b(b"LISTROW1-b"), None).await.unwrap();
+        let third = s.own_device_list().await.unwrap().unwrap();
+        assert_ne!(second.mark, third.mark, "a row gained a voice");
+        assert_eq!(s.device_list_owed(&p, &owed).await.unwrap(), vec![r1, r2]);
+        assert!(s.device_lists_missing().await.unwrap().is_empty());
+        assert!(s.device_list_owed(&p, &stranger).await.unwrap().is_empty());
+        let nobody = peer("nobody");
+        assert!(s.device_list_owed(&nobody, &owed).await.unwrap().is_empty());
+        s.set_own_person(None);
+        assert_eq!(s.own_device_list().await.unwrap(), None);
     }
 
     /// Rule 1. Breaks if the store copies, trims, pads or re-encodes bytes.

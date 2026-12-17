@@ -17,13 +17,16 @@ use ciris_verify_core::cde::{self, Value};
 
 use super::live_tests::{founded_room, now_ms, Live};
 use super::*;
-use crate::rooms::mls::rows::{LocalMlsSigner, MlsRowError, MlsRows};
+use crate::rooms::mls::rows::{LocalMlsSigner, MlsRowError, MlsRowSigner as _, MlsRows};
 use crate::store_port::mls::{
     CommitDraft, CommitHeadAnswer, CommitRow, KeyPackageDraft, LeafVouchDraft, MlsDraft,
     MlsGroupSel, MlsPage, MlsPen, MlsRead, MlsRoomKind, MlsRoomRef, MlsState, MlsTrees, MlsVoice,
     MlsVouchPlacement, WelcomeDraft, MLS_KEY_PACKAGE_NOT_SERVABLE, MLS_SIGNER_IS_NODE_KEY,
     MLS_VOUCH_OUT_OF_BOUNDS,
 };
+
+#[path = "live_mls_ends.rs"]
+mod ends;
 
 struct Fx {
     live: Live,
@@ -39,7 +42,11 @@ async fn fx(seed: u8) -> Fx {
     Fx {
         live,
         signer,
-        pen: MlsPen { kid, iss },
+        pen: MlsPen {
+            kid,
+            iss: iss.clone(),
+            device: iss,
+        },
         room: MlsRoomRef {
             kind: MlsRoomKind::Community,
             group,
@@ -904,6 +911,52 @@ async fn persist_adapter_the_interim_reads_list_by_group_and_by_spend() {
     );
 }
 
+/// Calls that are over cost a read of a running call's group nothing: once their
+/// rows were seen, only the group's own Commit is loaded, after one finished call
+/// and after five.
+///
+/// Would catch: a call that gets slower with every call its room has had.
+#[tokio::test]
+async fn persist_adapter_finished_calls_are_not_loaded_again_for_a_running_one() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let w = world(0x7a).await;
+    let call = |n: u8| GroupRef::Call {
+        room: w.text.clone(),
+        call: CallId([n; 32]),
+    };
+    let (store, text) = (&w.p.store, w.text.as_str());
+    let loads = |g: GroupRef| async move {
+        let before = store.commit_groups.loaded.load(Relaxed);
+        let page = store
+            .mls_commits_after(text, MlsGroupSel::from(g.persist_selector().unwrap()), None)
+            .await
+            .unwrap();
+        (
+            page.items.len(),
+            store.commit_groups.loaded.load(Relaxed) - before,
+        )
+    };
+    let running = mls_commits(&call(0), 1).await;
+    w.commit(&w.sa, &call(0), &running[0], None, vec![], vec![])
+        .await;
+    let mut finished = 0;
+    for upto in [1u8, 5] {
+        while finished < upto {
+            finished += 1;
+            let m = mls_commits(&call(finished), 1).await;
+            w.commit(&w.sa, &call(finished), &m[0], None, vec![], vec![])
+                .await;
+        }
+        assert_eq!(loads(call(0)).await.0, 1);
+        assert_eq!(loads(call(0)).await, (1, 1), "{finished} finished calls");
+    }
+    assert_eq!(
+        loads(call(3)).await,
+        (1, 1),
+        "a finished call is still read"
+    );
+}
+
 /// Would catch (CC M12): a last-resort package read as spent by the Commit
 /// that used it, or dropped from the device's unspent list. Persist 62.0.5
 /// never spends one, so it stays listed, alone and beside an ordinary
@@ -991,7 +1044,7 @@ async fn persist_adapter_a_welcome_reaches_the_joiner_and_no_other_member() {
     let got = &listed.items[0];
     assert_eq!(got.row, row);
     assert_eq!(got.joiner, w.b.key);
-    assert_eq!(got.committer, w.a.key);
+    assert_eq!(got.device, w.a.key);
     assert_eq!(got.commit, c1);
     assert_eq!(got.message, message_sent);
     assert!(w
@@ -1032,6 +1085,7 @@ async fn persist_adapter_a_row_drafted_for_a_member_but_signed_by_the_node_key_d
                 &MlsPen {
                     kid: w.a.kid,
                     iss: w.a.key.clone(),
+                    device: w.a.key.clone(),
                 },
                 &CommitDraft {
                     room: w.room(),
@@ -1071,4 +1125,681 @@ async fn persist_adapter_a_row_drafted_for_a_member_but_signed_by_the_node_key_d
         !matches!(h, CommitHeadAnswer::One(_) | CommitHeadAnswer::Fork(_)),
         "a node-signed Commit is no head (put answered {outcome:?}): {h:?}"
     );
+}
+
+// ---- the production leaf door over the real store (W1) ---------------------
+
+/// The production door over `w`'s store, at a fixed clock.
+fn door_at(w: &World, clock: u64) -> crate::rooms::mls::store_door::StoreDoor {
+    crate::rooms::mls::store_door::StoreDoor::new(
+        Arc::new(PersistStore::new(Arc::clone(&w.p.store.engine))),
+        Arc::new(move || clock),
+        Arc::new(|_| {}),
+    )
+}
+
+/// One door read through the sync seam: a miss, a prime, the answer.
+async fn read_at(
+    d: &crate::rooms::mls::store_door::StoreDoor,
+    p: &[u8],
+    at: crate::rooms::mls::leaf::DoorAt,
+) -> Result<
+    (
+        ciris_verify_core::edition2::VerifiedRow,
+        crate::rooms::mls::leaf::VouchEnd,
+        crate::rooms::mls::leaf::VouchSigner,
+    ),
+    crate::rooms::mls::leaf::DoorRead,
+> {
+    use crate::rooms::mls::leaf::{DoorRead, LeafDoorPort};
+    match d.verified(p, at) {
+        Err(DoorRead::Waiting) => {}
+        other => return other,
+    }
+    d.prime().await;
+    d.verified(p, at)
+}
+
+/// A leaf vouch by `signer` for `leaf` in the room, its term
+/// `[from, until)`; its presentation (the statement with its one
+/// disclosure) and row.
+async fn vouch(
+    w: &World,
+    signer: &LocalMlsSigner,
+    leaf: [u8; 32],
+    from: u64,
+    until: u64,
+) -> (Vec<u8>, RowId) {
+    let put = w
+        .rows
+        .put_leaf_vouch(
+            signer,
+            &LeafVouchDraft {
+                rooms: vec![(leaf, w.text.clone())],
+                valid_from_ms: from,
+                valid_until_ms: until,
+                placement: MlsVouchPlacement::Room(w.room()),
+                voice: MlsVoice::Public,
+                asserted_at_ms: now_ms(),
+            },
+        )
+        .await
+        .expect("a vouch");
+    assert_eq!(put.outcome, PutOutcome::Admitted, "the vouch is admitted");
+    let (_, row) = w.p.store.id_of(&put.statement).await.unwrap().unwrap();
+    (put.statement.to_vec(), row)
+}
+
+/// `check_leaf` at the door for `leaf` in the chat group, member `member`.
+fn door_check(
+    w: &World,
+    d: &crate::rooms::mls::store_door::StoreDoor,
+    p: &[u8],
+    leaf: &[u8],
+    member: &str,
+    at: crate::rooms::mls::leaf::DoorAt,
+) -> Result<crate::rooms::mls::LeafWho, crate::rooms::mls::RoomGroupError> {
+    use crate::rooms::mls::leaf::{check_leaf, DoorGroup, LeafPresentation, CLASSICAL_STOP_MS};
+    let gid = w.chat().group_id().unwrap();
+    check_leaf(
+        d,
+        &DoorGroup {
+            room: &w.text,
+            call: None,
+            group_id: &gid,
+            suite: w.chat().suite(),
+            classical_stop_ms: CLASSICAL_STOP_MS,
+        },
+        Some(&LeafPresentation::new(p.to_vec())),
+        leaf,
+        Some(member),
+        at,
+    )
+}
+
+/// W1: a person's vouch read by edge's own door over persist and Verify:
+/// the row, its signer's key, and no end; the door admits the leaf for its
+/// member and refuses it for another. Would catch: a door that needs a host
+/// to verify a presentation, or reads the signer's key from anywhere but the
+/// directory the statement verified under.
+#[tokio::test]
+async fn store_door_reads_a_persons_vouch_through_persist_and_verify() {
+    use crate::rooms::mls::leaf::DoorAt;
+    use ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal;
+    let w = world(0x50).await;
+    let t = now_ms();
+    let leaf = [0x61u8; 32];
+    let (p, row) = vouch(&w, &w.sa, leaf, t - 1_000, t + DAY).await;
+    let d = door_at(&w, t);
+    let (r, end, signer) = read_at(&d, &p, DoorAt::Now).await.expect("read");
+    assert_eq!(r.row_id, row.0);
+    assert_eq!(r.iss, w.a.key);
+    assert!(!end.ended);
+    assert_eq!(end.at_ms, t);
+    assert!(!signer.room_key);
+    assert_eq!(ciris_verify_core::edition2::thumbprint(&signer.key), r.kid);
+    assert_eq!(
+        door_check(&w, &d, &p, &leaf, &w.a.key, DoorAt::Now).unwrap(),
+        crate::rooms::mls::LeafWho {
+            device: w.a.key.clone(),
+            member: w.a.key.clone(),
+        }
+    );
+    assert!(matches!(
+        door_check(&w, &d, &p, &leaf, &w.c.key, DoorAt::Now),
+        Err(crate::rooms::mls::RoomGroupError::LeafRefused(
+            LeafVouchRefusal::NotByMember
+        ))
+    ));
+    // Read once: a second ask is answered from what was read.
+    assert_eq!(d.unread(), 0);
+}
+
+/// W1: a vouch whose term has not begun is `leaf_vouch_absent`, never ended.
+#[tokio::test]
+async fn store_door_a_vouch_before_its_valid_from_is_absent() {
+    use crate::rooms::mls::leaf::DoorAt;
+    use ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal;
+    let w = world(0x51).await;
+    let t = now_ms();
+    let leaf = [0x62u8; 32];
+    let (p, _) = vouch(&w, &w.sa, leaf, t + 60_000, t + DAY).await;
+    let d = door_at(&w, t);
+    read_at(&d, &p, DoorAt::Now).await.expect("read");
+    assert!(matches!(
+        door_check(&w, &d, &p, &leaf, &w.a.key, DoorAt::Now),
+        Err(crate::rooms::mls::RoomGroupError::LeafRefused(
+            LeafVouchRefusal::Absent
+        ))
+    ));
+}
+
+/// The device's withdrawal of its vouch, signed and returned unplaced.
+async fn withdrawal(w: &World, vouch_statement: &[u8], signer: &RealNode) -> Vec<u8> {
+    let draft =
+        w.p.store
+            .engine
+            .mls_leaf_vouch_withdrawal(
+                &pen_of(signer),
+                vouch_statement,
+                ciris_persist::ask::produce::mls::MlsRoom {
+                    kind: GroupKind::Community,
+                    group: &w.text,
+                },
+                now_ms(),
+            )
+            .await
+            .expect("a withdrawal draft");
+    signer
+        .store
+        .engine
+        .sign_draft(&draft)
+        .await
+        .expect("signed")
+}
+
+/// A Commit row of the chat group that follows `follows`, by `a`.
+async fn commit_following(w: &World, follows: Vec<RowId>) -> (RowId, PutOutcome) {
+    let m = mls_commits(&w.chat(), 1).await;
+    let put = w
+        .rows
+        .put_commit(
+            &w.sa,
+            &CommitDraft {
+                room: w.room(),
+                message: m[0].clone(),
+                head: w.head,
+                prev: None,
+                further_prev: Vec::new(),
+                spends: Vec::new(),
+                follows,
+                group: w.chat().group_id().unwrap(),
+                call: None,
+                voice: MlsVoice::Public,
+                asserted_at_ms: now_ms(),
+            },
+        )
+        .await
+        .expect("a commit");
+    let row = w.p.store.id_of(&put.statement).await.unwrap().unwrap().1;
+    (row, put.outcome)
+}
+
+/// W1 (CC M11″): at a Commit with no withdrawal in its past the vouch is in
+/// force (read and kept for good: that Commit's past does not change); once
+/// the withdrawal is held, now reads it ended, and a Commit that follows it
+/// never reads the vouch as in force. Would catch: a door that reads no
+/// withdrawal, or reads an earlier Commit differently once one arrives.
+///
+/// Persist 63.0 cuts the vouch row when its withdrawal is admitted, so
+/// `mls_vouch_ends` at a Commit after it answers "the vouch row is not held"
+/// (a wait here) instead of `Withdrawn`; the plan's report asks persist to
+/// read a withdrawn vouch at an anchor. Until then the later Commit waits.
+#[tokio::test]
+async fn store_door_a_withdrawal_ends_the_vouch_now_and_never_reads_as_in_force_after_it() {
+    use crate::rooms::mls::leaf::{DoorAt, DoorRead};
+    use ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal;
+    let w = world(0x52).await;
+    let t = now_ms();
+    let leaf = [0x63u8; 32];
+    let (p, _) = vouch(&w, &w.sa, leaf, t - 1_000, t + DAY).await;
+    let (before, out) = commit_following(&w, Vec::new()).await;
+    assert_eq!(out, PutOutcome::Admitted);
+    let d = door_at(&w, t);
+    let (_, end, _) = read_at(&d, &p, DoorAt::Commit(before.0)).await.unwrap();
+    assert!(!end.ended, "no withdrawal in the earlier Commit's past");
+    door_check(&w, &d, &p, &leaf, &w.a.key, DoorAt::Commit(before.0)).unwrap();
+    let wd = withdrawal(&w, &p, &w.a).await;
+    w.p.store
+        .put(Arc::from(&wd[..]), None)
+        .await
+        .expect("the withdrawal is put");
+    let (_, wrow) = w.p.store.id_of(&wd).await.unwrap().unwrap();
+    let (after, out) = commit_following(&w, vec![wrow]).await;
+    assert_eq!(out, PutOutcome::Admitted);
+    // The earlier Commit's answer stands.
+    door_check(&w, &d, &p, &leaf, &w.a.key, DoorAt::Commit(before.0)).unwrap();
+    // Now, a fresh door: the held withdrawal ends it.
+    let d = door_at(&w, t);
+    let (_, end, _) = read_at(&d, &p, DoorAt::Now).await.unwrap();
+    assert!(end.ended, "now, the held withdrawal ends it");
+    assert!(matches!(
+        door_check(&w, &d, &p, &leaf, &w.a.key, DoorAt::Now),
+        Err(crate::rooms::mls::RoomGroupError::LeafRefused(
+            LeafVouchRefusal::Ended
+        ))
+    ));
+    // At the Commit that follows it, the vouch is never in force.
+    match read_at(&d, &p, DoorAt::Commit(after.0)).await {
+        Ok((_, end, _)) => assert!(end.ended, "the withdrawal is in its past"),
+        Err(e) => assert_eq!(e, DoorRead::Waiting),
+    }
+}
+
+/// W1: a Commit whose past names a withdrawal this node does not hold reads
+/// as a wait at the door, never as "no end". Would catch: an unheld
+/// withdrawal read as a vouch in force.
+#[tokio::test]
+async fn store_door_an_unheld_withdrawal_in_a_commits_past_is_a_wait() {
+    use crate::rooms::mls::leaf::{DoorAt, DoorRead, LeafDoorPort};
+    let w = world(0x53).await;
+    let t = now_ms();
+    let leaf = [0x64u8; 32];
+    let (p, _) = vouch(&w, &w.sa, leaf, t - 1_000, t + DAY).await;
+    // The withdrawal is signed but never reaches this store.
+    let wd = withdrawal(&w, &p, &w.a).await;
+    let wrow = RowId(EngineRow::of_statement(&wd).expect("a row").0);
+    let (after, _) = commit_following(&w, vec![wrow]).await;
+    let d = door_at(&w, t);
+    assert_eq!(
+        read_at(&d, &p, DoorAt::Commit(after.0)).await.unwrap_err(),
+        DoorRead::Waiting
+    );
+    // And asked again it still waits: a wait is never kept as an answer.
+    assert_eq!(
+        d.verified(&p, DoorAt::Commit(after.0)).unwrap_err(),
+        DoorRead::Waiting
+    );
+    assert_eq!(d.unread(), 1);
+}
+
+/// W1 (formal leaf_vouch `NODE`): a vouch the node key signed is no
+/// member's, whatever it names: `leaf_vouch_not_by_member`. Would catch: a
+/// door that takes a node-signed vouch for a leaf.
+#[tokio::test]
+async fn store_door_a_node_key_signed_vouch_is_refused() {
+    use crate::rooms::mls::leaf::{DoorAt, DoorRead};
+    use ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal;
+    let w = world(0x54).await;
+    let t = now_ms();
+    let req = LeafVouchDraft {
+        rooms: vec![([0x65; 32], w.text.clone())],
+        valid_from_ms: t - 1_000,
+        valid_until_ms: t + DAY,
+        placement: MlsVouchPlacement::Room(w.room()),
+        voice: MlsVoice::Public,
+        asserted_at_ms: t,
+    };
+    // Drafted and signed past edge's own refusal (`mls_signer_is_node_key`,
+    // which refuses only this node's own key), as a peer's node might: the
+    // rows are drafted over a's store, where p's key is not the node's.
+    let rows_at_a = MlsRows::new(
+        Arc::new(PersistStore::new(Arc::clone(&w.a.store.engine))),
+        Arc::new(|_| {}),
+    );
+    let node_signer = LocalMlsSigner::new(Arc::clone(&w.p.signer)).await.unwrap();
+    let put = rows_at_a
+        .put_leaf_vouch(&node_signer, &req)
+        .await
+        .expect("drafted at a peer");
+    let presentation = put.statement.to_vec();
+    w.p.store
+        .put(Arc::from(&presentation[..]), None)
+        .await
+        .expect("offered to p");
+    let d = door_at(&w, t);
+    assert_eq!(
+        read_at(&d, &presentation, DoorAt::Now).await.unwrap_err(),
+        DoorRead::Refused(LeafVouchRefusal::NotByMember)
+    );
+}
+
+// ---- who an `mls:*` row speaks for (W2, CC 5.1 P5:93, CC M10) -------------
+
+/// A second device of `a`'s person: its key record issued by the person, its
+/// occurrence voiced by both, all held at `p`. Its signer, and the occurrence.
+async fn second_device(w: &World, seed: u8) -> (RealNode, LocalMlsSigner, RowId) {
+    use ciris_persist::ask::produce::{
+        key_record, occurrence, BindingScope, KeyRecord, Occurrence, OccurrenceKind,
+    };
+    use ciris_persist::federation::edition2::produce::composite_public_key;
+    let d = real_node_as(seed, "user").await;
+    let base = now_ms();
+    let key = composite_public_key(&d.signer).await.expect("key");
+    let rec = key_record(&KeyRecord {
+        key: &key,
+        identity_types: &["user"],
+        asserted_at_ms: base,
+        valid_until_ms: None,
+        evidence: None,
+        room: None,
+        issuer: Some(&w.a.key),
+    })
+    .expect("a device record");
+    let rec = d.store.engine.sign_draft(&rec).await.expect("signed");
+    let rec_row = EngineRow::of_statement(&rec).expect("a row");
+    let head = EngineRow::of_statement(&w.a.record).expect("a's record");
+    let occ = occurrence(
+        &pen_of(&w.a),
+        &Occurrence {
+            kind: OccurrenceKind::DeviceUnderPerson {
+                bound_key_types: &["user"],
+            },
+            identity_key_id: &w.a.key,
+            occurrence_key_id: &d.key,
+            device_class: "phone",
+            asserted_at_ms: base,
+            valid_until_ms: None,
+            hardware_attestation: None,
+            encryption_pubkeys: None,
+            transport: None,
+            dial_hints: &[],
+            head: &head.0,
+            further_heads: &[],
+            cites: &[rec_row.0],
+            room_binding_xwing_pubkey: None,
+            for_key_id: None,
+            at: BindingScope::SelfScope,
+        },
+    )
+    .expect("an occurrence");
+    let by_a = w.a.store.engine.sign_draft(&occ).await.expect("a signs");
+    let by_d = d
+        .store
+        .engine
+        .sign_draft(&further_voice(&by_a, &pen_of(&d)).expect("voice"))
+        .await
+        .expect("d signs");
+    for st in [&rec, &by_a, &by_d] {
+        let out = w.p.store.put(Arc::from(&st[..]), None).await.expect("put");
+        assert!(
+            !matches!(out, PutOutcome::Refused { .. }),
+            "p keeps the device's rows: {out:?}"
+        );
+    }
+    let signer = LocalMlsSigner::seated(Arc::clone(&d.signer), w.p.store.as_ref())
+        .await
+        .expect("a seated signer");
+    (
+        d,
+        signer,
+        RowId(EngineRow::of_statement(&by_a).expect("a row").0),
+    )
+}
+
+/// The row id `statement` is held at in `p`.
+async fn row_in_p(w: &World, statement: &[u8]) -> RowId {
+    w.p.store.id_of(statement).await.unwrap().unwrap().1
+}
+
+/// The one head a row names under `refs.also.voice`, read from the store.
+async fn voice_of(w: &World, row: RowId) -> Vec<RowId> {
+    use ciris_persist::ask::rows::{load_row, Loaded};
+    let Loaded::Row(p) = load_row(w.p.store.dir().as_ref(), &EngineRowId(row.0))
+        .await
+        .expect("load")
+    else {
+        panic!("the row is presented");
+    };
+    p.refs
+        .iter()
+        .filter(|n| n.role == "also:voice")
+        .map(|n| RowId(n.row.0))
+        .collect()
+}
+
+/// One row of each of the four families, signed by `signer`.
+async fn one_of_each(w: &World, signer: &LocalMlsSigner) -> [RowId; 4] {
+    let t = now_ms();
+    let (_, v) = vouch(w, signer, [0x71; 32], t - 1_000, t + DAY).await;
+    let k = w.key_package(signer, b"a key package").await;
+    let m = mls_commits(&w.chat(), 1).await;
+    let c = w
+        .commit(signer, &w.chat(), &m[0], None, vec![], vec![k])
+        .await;
+    let put = w
+        .rows
+        .put_welcome(
+            signer,
+            &WelcomeDraft {
+                joiner: w.c.key.clone(),
+                message: cde::encode(&Value::Array(vec![
+                    Value::Bytes(vec![7; 1120]),
+                    Value::Bytes(vec![9; 48]),
+                ])),
+                commit: c,
+                voice: MlsVoice::Public,
+                asserted_at_ms: now_ms(),
+            },
+        )
+        .await
+        .expect("a welcome");
+    [v, k, c, row_in_p(w, &put.statement).await]
+}
+
+/// W2 (R23, M10): every `mls:*` row a person's roster key signs names the
+/// newest head of that person's key roster that seats it, and persist reads
+/// each as the person's: her first key's and her second device's alike. The
+/// second device is told apart from the person: it signs as her and stays its
+/// own device. Would catch: a family drafted with no voice, or a device that
+/// signs under its own reference.
+#[tokio::test]
+async fn mls_rows_a_persons_keys_name_their_roster_head_and_speak_for_the_person() {
+    let w = world(0x60).await;
+    let first_head = RowId(EngineRow::of_statement(&w.a.record).unwrap().0);
+    for row in one_of_each(&w, &w.sa).await {
+        assert_eq!(voice_of(&w, row).await, vec![first_head]);
+        assert_eq!(
+            w.p.store.mls_row_voice(&row).await.unwrap(),
+            MlsRead::Answer(Some(w.a.key.clone()))
+        );
+    }
+    let (d, sd, occ) = second_device(&w, 0x6a).await;
+    assert_eq!(sd.pen().iss, w.a.key, "signs as the person");
+    assert_eq!(sd.pen().device, d.key, "and is its own device");
+    for row in one_of_each(&w, &sd).await {
+        assert_eq!(voice_of(&w, row).await, vec![occ]);
+        assert_eq!(
+            w.p.store.mls_row_voice(&row).await.unwrap(),
+            MlsRead::Answer(Some(w.a.key.clone()))
+        );
+    }
+    // The door reads the second device's leaf as the person's, by device.
+    let t = now_ms();
+    let leaf = [0x72u8; 32];
+    let (p, _) = vouch(&w, &sd, leaf, t - 1_000, t + DAY).await;
+    let door = door_at(&w, t);
+    let at = crate::rooms::mls::leaf::DoorAt::Now;
+    read_at(&door, &p, at).await.expect("read");
+    assert_eq!(
+        door_check(&w, &door, &p, &leaf, &w.a.key, at).unwrap(),
+        crate::rooms::mls::LeafWho {
+            device: d.key.clone(),
+            member: w.a.key.clone(),
+        }
+    );
+}
+
+/// W2, the plant: the second device's rows with the voice omitted. Persist
+/// reads each as speaking for no party, and the door reads its vouch as not
+/// in force (`leaf_vouch_absent`, CC 5.1 P5:93). Would catch: a reader that
+/// takes the `iss` a row states for who it speaks for.
+#[tokio::test]
+async fn mls_rows_a_roster_keys_row_with_no_voice_speaks_for_no_party() {
+    use crate::rooms::mls::leaf::{DoorAt, DoorRead};
+    use ciris_persist::federation::erasable::{BlindDraft, DisclosureSet};
+    use ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal;
+    let w = world(0x64).await;
+    let (_, sd, _) = second_device(&w, 0x6e).await;
+    let t = now_ms();
+    let draft =
+        w.p.store
+            .mls_draft_leaf_vouch(
+                &sd.pen(),
+                &LeafVouchDraft {
+                    rooms: vec![([0x73; 32], w.text.clone())],
+                    valid_from_ms: t - 1_000,
+                    valid_until_ms: t + DAY,
+                    placement: MlsVouchPlacement::Room(w.room()),
+                    voice: MlsVoice::Public,
+                    asserted_at_ms: t,
+                },
+            )
+            .await
+            .expect("drafted");
+    let sig = sd
+        .sign_composite(&draft.draft.sig_structure)
+        .await
+        .expect("signed");
+    let st = BlindDraft {
+        draft: Draft {
+            protected: draft.draft.protected,
+            payload: draft.draft.payload,
+            sig_structure: draft.draft.sig_structure,
+        },
+        disclosures: DisclosureSet {
+            disclosures: draft.disclosures,
+        },
+    }
+    .assemble(sig);
+    w.p.store.put(Arc::from(&st[..]), None).await.expect("put");
+    let row = row_in_p(&w, &st).await;
+    assert!(voice_of(&w, row).await.is_empty());
+    assert_eq!(
+        w.p.store.mls_row_voice(&row).await.unwrap(),
+        MlsRead::Answer(None)
+    );
+    let door = door_at(&w, t);
+    assert_eq!(
+        read_at(&door, &st, DoorAt::Now).await.unwrap_err(),
+        DoorRead::Refused(LeafVouchRefusal::Absent)
+    );
+}
+
+/// W2 (formal `leaf_vouch`, an agent's leaf): an agent key is in no roster:
+/// its rows name no voice, speak for the agent itself, and its vouch is in
+/// force at the door as the agent's. Would catch: a reading of an unseated key
+/// as speaking for no party, which would keep every agent out of every group.
+#[tokio::test]
+async fn mls_rows_an_agent_key_names_no_voice_and_speaks_for_itself() {
+    use crate::rooms::mls::leaf::DoorAt;
+    let w = world(0x68).await;
+    let agent = real_node_as(0x6c, "agent").await;
+    w.p.store
+        .put(Arc::from(&agent.record[..]), None)
+        .await
+        .expect("the agent's record");
+    let s = LocalMlsSigner::seated(Arc::clone(&agent.signer), w.p.store.as_ref())
+        .await
+        .expect("a signer");
+    for row in one_of_each(&w, &s).await {
+        assert!(voice_of(&w, row).await.is_empty());
+        assert_eq!(
+            w.p.store.mls_row_voice(&row).await.unwrap(),
+            MlsRead::Answer(Some(agent.key.clone()))
+        );
+    }
+    let t = now_ms();
+    let leaf = [0x74u8; 32];
+    let (p, _) = vouch(&w, &s, leaf, t - 1_000, t + DAY).await;
+    let door = door_at(&w, t);
+    read_at(&door, &p, DoorAt::Now).await.expect("read");
+    assert_eq!(
+        door_check(&w, &door, &p, &leaf, &agent.key, DoorAt::Now)
+            .unwrap()
+            .member,
+        agent.key
+    );
+}
+
+/// One Commit by `a` that adds `joiner`'s leaf, the tree it leaves, and the
+/// Welcome to that device: whether the Commit stands, the Welcome counts, and it
+/// gives that device a start, read through the Kernel.
+async fn add_and_welcome(
+    w: &World,
+    signer: &LocalMlsSigner,
+    device: &str,
+) -> (MlsRead<bool>, MlsRead<bool>, MlsRead<bool>) {
+    let member = signer.pen().iss;
+    let t = now_ms();
+    let (_, v) = vouch(w, signer, [0x75; 32], t - 1_000, t + DAY).await;
+    let k = w.key_package(signer, b"the joiner's package").await;
+    let m = mls_commits(&w.chat(), 1).await;
+    let c = w
+        .commit(&w.sa, &w.chat(), &m[0], None, vec![], vec![k])
+        .await;
+    let put = w
+        .rows
+        .put_welcome(
+            &w.sa,
+            &WelcomeDraft {
+                joiner: member.clone(),
+                message: cde::encode(&Value::Array(vec![
+                    Value::Bytes(vec![7; 1120]),
+                    Value::Bytes(vec![9; 48]),
+                ])),
+                commit: c,
+                voice: MlsVoice::Public,
+                asserted_at_ms: now_ms(),
+            },
+        )
+        .await
+        .expect("a welcome");
+    let row = row_in_p(w, &put.statement).await;
+    let mut vouches = w.vouches.clone();
+    vouches.push(v);
+    let st = state(&[(c, vec![w.a.key.clone(), device.to_owned()])], &vouches);
+    let trees = MlsTrees::Stated(&st);
+    let stands =
+        w.p.store
+            .mls_branch_standing(&w.text, &c, trees)
+            .await
+            .expect("standing");
+    let listed = w.p.store.mls_welcomes_for(&member, None).await.unwrap();
+    let welcome = listed
+        .items
+        .into_iter()
+        .find(|x| x.row == row)
+        .expect("listed for the joining member");
+    let counts =
+        w.p.store
+            .mls_welcome_counts(&welcome, trees)
+            .await
+            .expect("counts");
+    let mut reader = state(&[(c, vec![w.a.key.clone(), device.to_owned()])], &vouches);
+    reader.me = Some(device.to_owned());
+    let starts =
+        w.p.store
+            .mls_welcome_starts(
+                &w.text,
+                crate::store_port::mls::MlsGroupSel::Chat,
+                &welcome,
+                MlsTrees::Stated(&reader),
+            )
+            .await
+            .expect("starts");
+    (stands, counts, starts)
+}
+
+/// W2: a tree states devices: the Kernel reads a Commit whose tree holds a
+/// person's second device as standing, under that device's own vouch. Would
+/// catch: a tree stated by member, whose leaves no vouch is signed by.
+#[tokio::test]
+async fn mls_rows_a_commit_stands_over_a_tree_with_a_persons_second_device() {
+    let w = world(0x70).await;
+    // The control: c's one key is its person's first, the joining device.
+    let (stands, counts, starts) = add_and_welcome(&w, &w.sc, &w.c.key).await;
+    assert_eq!(starts, MlsRead::Answer(true));
+    assert_eq!(stands, MlsRead::Answer(true));
+    assert_eq!(counts, MlsRead::Answer(true));
+    let w = world(0x74).await;
+    let (d, sd, _) = second_device(&w, 0x7e).await;
+    let (stands, _, _) = add_and_welcome(&w, &sd, &d.key).await;
+    assert_eq!(stands, MlsRead::Answer(true), "its leaf is its person's");
+}
+
+/// W2: the Welcome to a person's second device counts (CC 5.1: "its joiner is
+/// seated at the roster head", "that Commit names the joiner's KeyPackage").
+///
+/// Waits on the Kernel: `mls::welcome_counts` (0.7.2) compares `sub`, the
+/// member, with the key that signed the spent KeyPackage, which is a device, and
+/// `mls::welcome_starts` compares it with the reader's device keys.
+#[tokio::test]
+#[ignore = "waits on Kernel 0.7.4 mls::welcome_counts and mls::welcome_starts"]
+async fn mls_rows_a_welcome_to_a_persons_second_device_counts() {
+    let w = world(0x78).await;
+    let (d, sd, _) = second_device(&w, 0x7f).await;
+    let (_, counts, starts) = add_and_welcome(&w, &sd, &d.key).await;
+    assert_eq!(counts, MlsRead::Answer(true));
+    assert_eq!(starts, MlsRead::Answer(true));
 }

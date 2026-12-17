@@ -43,7 +43,12 @@
 //!   ([`MLS_OUTBOX_REPLAYED`]).
 //! * **KeyPackage pool.** A seated device keeps [`MLS_KP_POOL_TARGET`]
 //!   unspent room-scope KeyPackages and one last-resort one (Q-CC-7), and
-//!   replenishes each spend ([`MLS_KEY_PACKAGE_REPLENISHED`]).
+//!   replenishes each spend ([`MLS_KEY_PACKAGE_REPLENISHED`]). In a room with no
+//!   chat group it keeps one and the last resort, the full number only after a
+//!   call of the last week, and it fills a few such rooms a second (`mls_calls.rs`).
+//! * **The end of a vouch.** A Commit removes every leaf whose vouch has ended
+//!   for it, names the withdrawals it follows and adds the devices that asked;
+//!   a device out of the tree that holds its seat asks (`mls_ends.rs`).
 //!
 //! Time is an input. Two clocks, never mixed: **patience** (the coalescing
 //! window, the deferral to the proposer) reads the node's awake clock, which
@@ -67,30 +72,53 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use tokio::sync::Mutex;
 
+use crate::call::types::CallId;
 use crate::rooms::mls::group::{
     key_material_from_bytes, key_material_to_bytes, key_package_from_bytes, key_package_to_bytes,
     leaf_signer_from_bytes, leaf_signer_to_bytes, mint_key_package, mint_leaf_signer, ForkOutcome,
-    JoinCandidate, RoomCommit, RoomGroup, RoomGroupError, RoomGroups, RowId as GRowId,
+    GroupChange, JoinCandidate, RoomCommit, RoomGroup, RoomGroupError, RoomGroups, RowId as GRowId,
     StandingAnswer, DEFAULT_RETAINED_EPOCHS,
 };
 use crate::rooms::mls::ids::GroupRef;
 use crate::rooms::mls::leaf::{
     check_leaf, presentation_of, DoorAt, DoorGroup, LeafDoorPort, LeafPresentation,
 };
-use crate::rooms::mls::rows::{MlsRowError, MlsRowSigner, MlsRows, PortStanding};
+use crate::rooms::mls::rows::{MlsRowError, MlsRowSigner, MlsRows, PortStanding, SignedWithdrawal};
 use crate::rooms::mls::state::RoomState;
 use crate::rooms::mls::welcome_wrap::{unwrap_welcome, wrap_welcome, MLS_WELCOME_UNOPENED};
 use crate::rooms::store::RoomStateStore;
 use crate::store_port::mls::{
-    CommitDraft, CommitRow, KeyPackageDraft, KeyPackageRow, LeafVouchDraft, MlsCursor, MlsGroupSel,
-    MlsRead, MlsRoomKind, MlsRoomRef, MlsState, MlsTrees, MlsVoice, MlsVouchPlacement,
-    WelcomeDraft, VOUCH_MAX_TERM_MS, WELCOME_KEY_LEN,
+    CommitDraft, CommitRow, KeyPackageDraft, KeyPackageRow, LeafVouchDraft, MlsCursor, MlsEndHow,
+    MlsEndsDraft, MlsGroupSel, MlsRead, MlsRoomKind, MlsRoomRef, MlsState, MlsTrees, MlsVoice,
+    MlsVouchPlacement, MlsWithdrawal, MlsWithdrawalDraft, WelcomeDraft,
+    MLS_ROW_SPEAKS_FOR_NO_PARTY, VOUCH_MAX_TERM_MS, WELCOME_KEY_LEN,
 };
-use crate::store_port::{PortError, PutOutcome, RowId, StorePort};
+use crate::store_port::{room_group_id, PortError, PutOutcome, RoomVoices, RowId, StorePort};
+
+#[path = "mls_ends.rs"]
+mod ends;
+use ends::{Added, AskRec, EndsRt, Want};
+pub use ends::{
+    MLS_ASK_ANSWERED, MLS_ASK_NO_KEY_PACKAGE, MLS_ASK_PLACED, MLS_ASK_PUT_NOT_KEPT,
+    MLS_ASK_WAITS_ANSWER, MLS_ASK_WAITS_SEAT, MLS_COMMIT_OWN_LEAF_ENDED, MLS_COMMIT_WAITS_ENDS,
+    MLS_ENDED_LEAF_REMOVED,
+};
+#[path = "mls_calls.rs"]
+mod calls;
+use calls::CallRt;
+pub use calls::{
+    MLS_CALL_ADD_REFUSED, MLS_CALL_FORK_DECIDED, MLS_CALL_GROUP_FORGOTTEN, MLS_CALL_GROUP_STARTED,
+    MLS_CALL_HOLD_BACK_MS, MLS_CALL_REMOVAL_REALISED,
+};
 
 /// The coalescing window for removals, in ms (CC 5.1, T = 2 s): the same
 /// constant as the rooms wire's.
 pub const MLS_COALESCE_MS: u64 = super::rooms::COALESCE_MS;
+/// T of a call's group, ms (CC 5.1): the time from one Commit that realises a
+/// removal to the next, and the least time before a Commit made for a join. A
+/// removal with no such Commit behind it is committed at once; there is no
+/// window to wait for.
+pub const MLS_CALL_SPACING_MS: u64 = 2_000;
 /// The unspent room-scope KeyPackages a seated device keeps (Q-CC-7), beside
 /// one last-resort package.
 pub const MLS_KP_POOL_TARGET: usize = 4;
@@ -138,16 +166,20 @@ pub const MLS_REJOIN_REQUESTED: &str = "mls_rejoin_requested";
 /// An owed Commit (or its Welcomes) was placed after a restart.
 pub const MLS_OUTBOX_REPLAYED: &str = "mls_outbox_replayed";
 /// A public-room KeyPackage stating no Welcome key: it cannot be added (the
-/// package is failed). A private room's joiner whose Welcome key the host has
-/// not given is a wait of the join, [`MLS_JOIN_WAITS_WELCOME_KEY`].
+/// package is failed). In a private room the key is in the joining device's room
+/// key record; one not held is a wait, [`MLS_JOIN_WAITS_WELCOME_KEY`].
 pub const MLS_KEY_PACKAGE_NO_WELCOME_KEY: &str = "mls_key_package_no_welcome_key";
-/// A join waits for the Welcome key of a private room's joiner (the host has
-/// given none and the row states none): no package is charged with it.
+/// A join waits for the joining device's room key record, which states the key
+/// its Welcome is sealed to in a private room: no package is charged with it.
 pub const MLS_JOIN_WAITS_WELCOME_KEY: &str = "mls_join_waits_welcome_key";
 /// A KeyPackage whose RFC 9420 signature does not verify under its leaf key.
 pub const MLS_KEY_PACKAGE_SIGNATURE_INVALID: &str = "mls_key_package_signature_invalid";
 /// A KeyPackage whose leaf has no live vouch by the same member for the room.
 pub const MLS_KEY_PACKAGE_VOUCH_ABSENT: &str = "mls_key_package_vouch_absent";
+/// A KeyPackage whose row's signer does not speak for the member it is listed
+/// under, or whose leaf is vouched by another device than the one that signed
+/// the row (CC 5.1 P5:93, P5:95).
+pub const MLS_KEY_PACKAGE_NOT_BY_MEMBER: &str = "mls_key_package_not_by_member";
 /// A KeyPackage that failed a check at use (beside the check's own token).
 pub const MLS_KEY_PACKAGE_FAILED_AT_USE: &str = "mls_key_package_failed_at_use";
 /// After a package was passed over, the device's next one was tried.
@@ -196,11 +228,15 @@ pub const MLS_WELCOME_WAITS_PREV: &str = "mls_welcome_waits_prev";
 /// (CC R5, M13 item 1): refused for good, before any key material is used.
 /// Counted once per row, with [`MLS_WELCOME_REFUSED`].
 pub const MLS_WELCOME_NOT_BY_COMMITTER: &str = "mls_welcome_not_by_committer";
-/// A Welcome whose cited Commit does not cite the KeyPackage the joiner
-/// opened it under (CC M13 item 3; edge's token): refused for good. Counted
-/// once per row, with [`MLS_WELCOME_REFUSED`]. Edge's own reading until the
-/// Kernel's `welcome_counts` arrives with the pin, then deleted.
-pub const MLS_WELCOME_NOT_FOR_PACKAGE: &str = "mls_welcome_not_for_package";
+/// A Welcome that does not count (CC 5.1; the Kernel's `welcome_counts`
+/// through the store): its Commit cites no KeyPackage of the joiner, the
+/// joiner is not seated at the Commit's roster head, or its tree carries a
+/// removed, ended or unvouched leaf. Refused for good. Counted once per row,
+/// with [`MLS_WELCOME_REFUSED`].
+pub const MLS_WELCOME_DOES_NOT_COUNT: &str = "mls_welcome_does_not_count";
+/// A Welcome whose counting reading waits on a row this node does not hold:
+/// read again as rows arrive. Counted once per row.
+pub const MLS_WELCOME_WAITS_COUNT: &str = "mls_welcome_waits_count";
 /// A Welcome that opened but that the MLS library does not take (not
 /// applied, counted; never a refusal).
 pub const MLS_WELCOME_NOT_APPLIED: &str = "mls_welcome_not_applied";
@@ -215,6 +251,12 @@ pub const MLS_WELCOME_PUT_NOT_KEPT: &str = "mls_welcome_put_not_kept";
 /// A room's round ended on an error (the store, the sealed store, the
 /// group): it is run again on the next round.
 pub const MLS_ROOM_ROUND_FAILED: &str = "mls_room_round_failed";
+/// The kept state of a room's group does not read: it counts as none, and this
+/// device asks to be added again. Counted and logged once per loss.
+pub const MLS_GROUP_STATE_UNREADABLE: &str = "mls_group_state_unreadable";
+/// The kept own leaf, or the kept ask, of a room does not read: it counts as
+/// none.
+pub const MLS_LEAF_STATE_UNREADABLE: &str = "mls_leaf_state_unreadable";
 /// A Commit row refused for good (the door's final refusals, the decode, MLS):
 /// it is not fed again. Counted once.
 pub const MLS_COMMIT_APPLY_FAILED: &str = "mls_commit_apply_failed";
@@ -264,6 +306,12 @@ pub const MLS_FOREIGN_LINE: &str = "mls_foreign_line";
 /// committer that extends its line.
 pub const MLS_SENDS_RELEASED: &str = "mls_sends_released";
 
+/// The most passes of one round: the first, and one more each time the
+/// leaf door read something it had answered with a wait.
+const MLS_DOOR_PASSES: usize = 4;
+/// A round's pass ran again because the leaf door read what it had not.
+pub const MLS_DOOR_PASS_AGAIN: &str = "mls_door_pass_again";
+
 /// The sealed-store namespaces the runtime keeps (beside the groups' own).
 const NS_LEAF: &str = "mls/__wire__/leaf";
 const NS_KP: &str = "mls/__wire__/kp";
@@ -282,15 +330,15 @@ const NS_VOUCH_ROWS: &str = "mls/__wire__/vouch_rows";
 /// The Welcome rows this node joined a group from (a restart reads none of
 /// them as new).
 const NS_WELCOME_DONE: &str = "mls/__wire__/welcome_done";
-/// A room whose group this node adopted from a Welcome and whose join row it
-/// has not placed yet, valued with the joined Commit's row (CC pre16 5.1).
+/// A group this node adopted from a Welcome and whose join row it has not
+/// placed yet, by [`mark_key`], valued with the joined Commit's row (CC pre16 5.1).
 /// Written before the group is adopted, deleted once the row is placed: a
 /// restart places it first thing in the room's round.
 const NS_JOIN_OWED: &str = "mls/__wire__/join_row_owed";
-/// The Commit this node's chat group in a room was joined from (its start),
-/// by room; none for a founder.
+/// The Commit this node's group was joined from (its start), by
+/// [`mark_key`]; none for a founder.
 const NS_START: &str = "mls/__wire__/start";
-/// The start a fork was told for, by room (told once per group and start,
+/// The start a fork was told for, by [`mark_key`] (told once per group and start,
 /// whatever the cause: the start stands in for the generation until persist
 /// states it).
 const NS_FORK_TOLD: &str = "mls/__wire__/fork_told";
@@ -298,12 +346,14 @@ const NS_FORK_TOLD: &str = "mls/__wire__/fork_told";
 /// The runtime's settings.
 #[derive(Clone)]
 pub struct MlsWireConfig {
-    /// The host's reading of presented vouches: the room's door (J7). The
-    /// host builds it over Verify's `verify_row_statement` and the key rows it
-    /// holds; a `Waiting` verdict is never a pass.
+    /// The room's leaf door (CC 5.1). Edge's own is
+    /// [`StoreDoor`](crate::rooms::mls::store_door::StoreDoor) over the
+    /// store; a `Waiting` verdict is never a pass.
     pub door: Arc<dyn LeafDoorPort>,
     /// The coalescing window, ms (patience clock).
     pub coalesce_ms: u64,
+    /// T of a call's group, ms (patience clock): see [`MLS_CALL_SPACING_MS`].
+    pub call_spacing_ms: u64,
     /// Unspent room-scope KeyPackages kept per seated room.
     pub kp_pool_target: usize,
     /// Failed KeyPackage ids kept per room.
@@ -321,6 +371,7 @@ impl MlsWireConfig {
         Self {
             door,
             coalesce_ms: MLS_COALESCE_MS,
+            call_spacing_ms: MLS_CALL_SPACING_MS,
             kp_pool_target: MLS_KP_POOL_TARGET,
             failed_kp_max: MLS_FAILED_KP_MAX,
             vouch_term_ms: VOUCH_MAX_TERM_MS,
@@ -329,10 +380,27 @@ impl MlsWireConfig {
     }
 }
 
+impl MlsWireConfig {
+    /// The defaults over edge's own door over `store`
+    /// ([`StoreDoor`](crate::rooms::mls::store_door::StoreDoor)): `clock` is
+    /// the host's world clock (POSIX ms), `counter` counts the door's tokens.
+    #[must_use]
+    pub fn with_store_door(
+        store: Arc<dyn StorePort>,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+        counter: Arc<dyn Fn(&'static str) + Send + Sync>,
+    ) -> Self {
+        Self::new(Arc::new(crate::rooms::mls::store_door::StoreDoor::new(
+            store, clock, counter,
+        )))
+    }
+}
+
 impl std::fmt::Debug for MlsWireConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MlsWireConfig")
             .field("coalesce_ms", &self.coalesce_ms)
+            .field("call_spacing_ms", &self.call_spacing_ms)
             .field("kp_pool_target", &self.kp_pool_target)
             .field("failed_kp_max", &self.failed_kp_max)
             .field("vouch_term_ms", &self.vouch_term_ms)
@@ -349,7 +417,8 @@ pub struct MlsSeat {
     /// The room's voice (a private room's key record).
     pub voice: MlsVoice,
     /// The member's signer: the device key (a private room: the room key).
-    /// Never the node key (refused, `mls_signer_is_node_key`).
+    /// Never the node key (refused, `mls_signer_is_node_key`). A person's
+    /// roster key states the person it signs as (`LocalMlsSigner::seated`).
     pub signer: Arc<dyn MlsRowSigner>,
     /// The X-Wing secret a Welcome to this member in this room opens with (a
     /// private room: the room key record's; a public room: the device's static
@@ -366,28 +435,18 @@ impl std::fmt::Debug for MlsSeat {
     }
 }
 
-/// A member the roster head seats.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MlsJoiner {
-    /// The member's identity reference.
-    pub member: String,
-    /// A private room: the joiner's room key record's X-Wing key, which its
-    /// Welcome is sealed to. `None` in a public room (the KeyPackage states
-    /// the key).
-    pub welcome_key: Option<Box<[u8; WELCOME_KEY_LEN]>>,
-}
-
-/// One roster head, as the host read it.
+/// The room's roster as the host read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RosterNote {
-    /// The room's roster head: every Commit made for the room names it.
-    pub head: RowId,
-    /// The member that proposed the change the head concludes. It commits
+    /// Every head of the room's roster: two changes made at once leave two. Told
+    /// again whenever the set changes, and at each start.
+    pub heads: Vec<RowId>,
+    /// The member that proposed the change the note tells of. It commits
     /// first; every other member waits one window.
     pub proposer: String,
-    /// Members the head seats, to be added.
-    pub joined: Vec<MlsJoiner>,
-    /// Members the head removes.
+    /// Members the change seats, to be added, by identity reference.
+    pub joined: Vec<String>,
+    /// Members the change removes.
     pub removed: Vec<String>,
 }
 
@@ -425,8 +484,10 @@ pub enum MlsOut {
         /// The member.
         member: String,
     },
-    /// This node is stranded on a branch that does not stand: a standing
-    /// member re-adds it.
+    /// This node is stranded on a branch that does not stand: it asks to be
+    /// added again where it holds its seat ([`MlsOut::AskPlaced`]), or the
+    /// rows it reads say the line moved on without it, and its host asks
+    /// ([`MlsWire::ask_again`]) if that is so.
     RejoinRequested {
         /// The group.
         group: GroupRef,
@@ -439,7 +500,15 @@ pub enum MlsOut {
         /// The store's name for the refusal.
         name: String,
     },
-    /// This node's leaf was removed from the group.
+    /// This device asked to be added to the group again (CC 5.1): its earlier
+    /// vouch's withdrawal is placed, beside a fresh KeyPackage. Told once per
+    /// ask; [`MlsOut::Joined`] follows when a member answers it.
+    AskPlaced {
+        /// The group.
+        group: GroupRef,
+    },
+    /// This node's leaf was removed from the group, and it holds no seat in
+    /// the room (or the store cannot say that it does).
     Left {
         /// The group.
         group: GroupRef,
@@ -515,6 +584,8 @@ pub enum MlsWireError {
 /// The own leaf of a seat: its signer and the vouch that names it.
 #[derive(Clone)]
 struct SeatLeaf {
+    /// The device whose key signed the vouch: only that key withdraws it.
+    device: String,
     signer: SignatureKeyPair,
     presentation: LeafPresentation,
     vouch_row: RowId,
@@ -522,8 +593,16 @@ struct SeatLeaf {
     valid_until: u64,
 }
 
+impl SeatLeaf {
+    /// When it is renewed: half its term (CC 5.1).
+    fn half(&self) -> u64 {
+        self.valid_from + self.valid_until.saturating_sub(self.valid_from) / 2
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct SeatLeafRec {
+    device: String,
     signer: String,
     presentation: String,
     vouch_row: String,
@@ -533,7 +612,6 @@ struct SeatLeafRec {
 
 /// A join the roster asks for.
 struct PendingJoin {
-    welcome_key: Option<Box<[u8; WELCOME_KEY_LEN]>>,
     due: u64,
     deferred: bool,
     told_no_package: bool,
@@ -558,22 +636,34 @@ struct Window {
 }
 
 /// One room's runtime state (memory; what must survive is in the sealed store).
+#[allow(clippy::struct_excessive_bools)] // independent facts of one room, each named
 #[derive(Default)]
 struct RoomRt {
     seat: Option<MlsSeat>,
     leaf: Option<SeatLeaf>,
-    roster: Option<(RowId, String)>,
+    /// The roster's heads, sorted and never none, and who proposed the change last
+    /// told of.
+    roster: Option<(Vec<RowId>, String)>,
     removals: BTreeSet<String>,
     /// The removal window: when it ends (patience clock), and whether this
     /// node already waited one window for the proposer.
     removal: Option<Window>,
     joins: BTreeMap<String, PendingJoin>,
-    /// Members whose stale leaf the host asked this member to re-add: whether
+    /// Devices whose stale leaf the host asked this member to re-add: whether
     /// the last pick waited, and whether the host was told no package serves.
     readds: BTreeMap<String, PendingReadd>,
     failed: VecDeque<RowId>,
     failed_set: HashSet<RowId>,
     pool_filled: bool,
+    /// The pool of a room with no chat group as last found full: the leaf's vouch
+    /// it is under, and the ordinary packages it was to hold. `None`: to be read.
+    pool_full: Option<(RowId, usize)>,
+    /// When such a pool is looked at next with no store change (patience clock).
+    pool_due: Option<u64>,
+    /// When this device was last in a call of the room (world clock).
+    last_call: Option<u64>,
+    /// The order the host installed its seats in.
+    seat_no: u64,
     /// Waits counted once until they clear, by token: the roster head
     /// ([`MLS_COMMIT_WAITS_ROSTER_HEAD`]) and a renewal on the head Commit
     /// ([`MLS_VOUCH_RENEWAL_WAITS_HEAD`]).
@@ -585,22 +675,41 @@ struct RoomRt {
     /// After a failed renewal: when the next try may run (world clock), and
     /// the backoff that set it.
     renew_retry: Option<(u64, u64)>,
+    /// A Commit waited on the store: none is tried again before it changes.
+    held: bool,
+    /// The ends of other leaves' vouches, as last read.
+    ends: EndsRt,
+    /// The group's kept state did not read and was dropped; this device is not
+    /// back in the group yet.
+    lost: bool,
+    /// This device's ask to be added again, begun and not answered.
+    ask: Option<AskRec>,
+    /// The Commits of the Welcomes this device read while asking and could not
+    /// join from.
+    ask_welcome_failed: BTreeSet<RowId>,
+    /// The call groups of the room this device knows, by call id.
+    calls: BTreeMap<CallId, CallRt>,
+    /// The call whose duties are in this room's duty fields now (`calls::Duty`);
+    /// `None`: the chat group's are.
+    driving: Option<CallId>,
 }
 
 impl RoomRt {
     /// Whether a duty of this room is due with no store change: a removal
     /// window or a join whose patience ran out, or the own leaf at half term.
     fn due(&self, now_patience: u64, now_world: u64) -> bool {
-        self.removal.is_some_and(|w| w.due <= now_patience)
-            || self
-                .joins
-                .values()
-                .any(|j| j.due <= now_patience && !j.told_no_package && !j.waited)
-            || (self.roster.is_some()
-                && self.renew_retry.is_none_or(|(at, _)| now_world >= at)
-                && self.leaf.as_ref().is_some_and(|l| {
-                    now_world >= l.valid_from + l.valid_until.saturating_sub(l.valid_from) / 2
-                }))
+        !self.held
+            && (self.removal.is_some_and(|w| w.due <= now_patience)
+                || self
+                    .joins
+                    .values()
+                    .any(|j| j.due <= now_patience && !j.told_no_package && !j.waited)
+                || (self.roster.is_some()
+                    && (self.ends.due(now_patience, now_world)
+                        || (self.renew_retry.is_none_or(|(at, _)| now_world >= at)
+                            && self.leaf.as_ref().is_some_and(|l| now_world >= l.half())))))
+            || self.pool_due.is_some_and(|at| at <= now_patience)
+            || self.calls.values().any(|c| c.due(now_patience, now_world))
     }
 }
 
@@ -676,6 +785,16 @@ enum Cited {
     Unavailable,
 }
 
+/// Who an `mls:*` row's signer speaks for at that row.
+enum RowParty {
+    /// This party.
+    Is(String),
+    /// No party: the row is refused.
+    None,
+    /// A row its past names is not held, or the store did not answer.
+    Later,
+}
+
 #[derive(Default)]
 struct Rt {
     rooms: BTreeMap<String, RoomRt>,
@@ -687,6 +806,10 @@ struct Rt {
     welcomes_waiting: HashMap<RowId, &'static str>,
     vouch_rows: HashMap<[u8; 32], RowId>,
     events: Vec<MlsOut>,
+    /// The seats installed so far.
+    seats: u64,
+    /// The pools looked at in the second that began at the first (patience clock).
+    pool_turns: (u64, usize),
 }
 
 /// An authored Commit's record from before it is made until its Welcomes are
@@ -698,6 +821,10 @@ struct Intent {
     epoch: u64,
     head: String,
     spends: Vec<String>,
+    /// The withdrawals it follows.
+    follows: Vec<String>,
+    /// The instant the vouches' ends were read at, which the row states.
+    at: u64,
     welcomes: Vec<IntentWelcome>,
     welcome_mls: Option<String>,
     statement: Option<String>,
@@ -707,6 +834,7 @@ struct Intent {
 
 #[derive(Serialize, Deserialize, Clone)]
 struct IntentWelcome {
+    /// The member whose device joins.
     joiner: String,
     key: String,
     sent: bool,
@@ -742,6 +870,15 @@ fn intent_key(slot: &str, epoch: u64) -> Vec<u8> {
     k.push(b'/');
     k.extend_from_slice(&epoch.to_be_bytes());
     k
+}
+
+/// Where the runtime's marks on a group are kept: a room's own id for its chat
+/// group, the group's slot for a call's.
+fn mark_key(gref: &GroupRef) -> Result<Vec<u8>, RoomGroupError> {
+    Ok(match gref {
+        GroupRef::Chat { room } => room.clone().into_bytes(),
+        GroupRef::Call { .. } => gref.slot()?.into_bytes(),
+    })
 }
 
 fn kp_key(room: &str, row: &RowId) -> Vec<u8> {
@@ -907,20 +1044,35 @@ impl MlsWire {
         now_world: u64,
     ) -> Result<(), MlsWireError> {
         let mut rt = self.rt.lock().await;
-        let leaf = self.load_leaf(room).await?;
+        let device = seat.signer.pen().device;
+        let leaf = self.load_leaf(room, &device).await?;
+        rt.seats += 1;
+        let seat_no = rt.seats;
         let r = rt.rooms.entry(room.to_owned()).or_default();
+        if r.seat.is_none() {
+            r.seat_no = seat_no;
+        }
+        r.pool_full = None;
+        // Another device key than before in this room: what the earlier one
+        // vouched for is not this one's to present or withdraw.
+        if r.seat
+            .as_ref()
+            .is_some_and(|s| s.signer.pen().device != device)
+        {
+            r.leaf = None;
+            r.fresh_leaf = None;
+            r.ask = None;
+        }
         r.seat = Some(seat);
         if r.leaf.is_none() {
             r.leaf = leaf;
         }
-        let chat = GroupRef::Chat {
-            room: room.to_owned(),
-        };
-        if let Some(g) = self.groups.open_existing(&chat).await? {
+        self.load_asks(&mut rt, room).await?;
+        if let Some(g) = self.held_chat(&mut rt, room).await? {
             g.set_standing(Arc::clone(&self.standing) as _).await;
             self.replay(&mut rt, &g, now_world).await;
         }
-        Ok(())
+        self.load_calls(&mut rt, room, now_world).await
     }
 
     /// Found the room's chat group with this member as its first leaf (the
@@ -930,6 +1082,12 @@ impl MlsWire {
     /// No seat; the own leaf; the group.
     pub async fn start_chat_group(&self, room: &str, now_world: u64) -> Result<u64, MlsWireError> {
         let mut rt = self.rt.lock().await;
+        if rt.rooms.get(room).is_some_and(|r| r.lost) && self.has_commits(room).await? {
+            return Err(MlsWireError::State(
+                "the room has a group: this device lost its state and asks to be added again"
+                    .into(),
+            ));
+        }
         let leaf = self.ensure_leaf(&mut rt, room, now_world).await?;
         let chat = GroupRef::Chat {
             room: room.to_owned(),
@@ -940,6 +1098,7 @@ impl MlsWire {
             .await?;
         g.set_standing(Arc::clone(&self.standing) as _).await;
         let epoch = g.epoch().await;
+        self.not_lost(&mut rt, room).await;
         rt.events.push(MlsOut::Epoch { group: chat, epoch });
         Ok(epoch)
     }
@@ -960,8 +1119,8 @@ impl MlsWire {
             .await
     }
 
-    /// The host learned that `member`'s device in `room` cannot follow the
-    /// group (it was told [`MlsOut::RejoinRequested`] there): re-add its stale
+    /// The host learned that the device `device` (a leaf's signing key) in
+    /// `room` cannot follow the group (it was told [`MlsOut::RejoinRequested`] there): re-add its stale
     /// leaf (CC 5.1, Q-CC-5(b)). On the next full round this member picks one
     /// of that device's KeyPackages with both checks at use, commits the
     /// removal of the stale leaf and its add in one Commit (J8's
@@ -970,8 +1129,8 @@ impl MlsWire {
     /// request at pre12.
     ///
     /// # Errors
-    /// No seat in `room`; `member` is this member.
-    pub async fn readd(&self, room: &str, member: &str) -> Result<(), MlsWireError> {
+    /// No seat in `room`; `device` is this device.
+    pub async fn readd(&self, room: &str, device: &str) -> Result<(), MlsWireError> {
         let mut rt = self.rt.lock().await;
         let r = rt.rooms.get_mut(room).ok_or(MlsWireError::NoSeat)?;
         let me = r
@@ -980,13 +1139,13 @@ impl MlsWire {
             .ok_or(MlsWireError::NoSeat)?
             .signer
             .pen()
-            .iss;
-        if me == member {
+            .device;
+        if me == device {
             return Err(MlsWireError::State(
-                "a member does not re-add itself".into(),
+                "a device does not re-add itself".into(),
             ));
         }
-        r.readds.insert(member.to_owned(), PendingReadd::default());
+        r.readds.insert(device.to_owned(), PendingReadd::default());
         self.bump(MLS_READD_REQUESTED);
         Ok(())
     }
@@ -1012,29 +1171,30 @@ impl MlsWire {
             .signer
             .pen()
             .iss;
-        r.roster = Some((note.head, note.proposer.clone()));
-        r.told_waits.remove(MLS_COMMIT_WAITS_ROSTER_HEAD);
-        for j in note.joined {
-            if j.member == me {
+        let mut heads = note.heads;
+        heads.sort_unstable_by_key(|h| h.0);
+        heads.dedup();
+        if !heads.is_empty() {
+            r.roster = Some((heads, note.proposer.clone()));
+            r.told_waits.remove(MLS_COMMIT_WAITS_ROSTER_HEAD);
+        }
+        for member in note.joined {
+            if member == me {
                 continue;
             }
-            let pending = r.joins.entry(j.member).or_insert(PendingJoin {
-                welcome_key: None,
+            r.joins.entry(member).or_insert(PendingJoin {
                 due: now_patience,
                 deferred: false,
                 told_no_package: false,
                 waited: false,
             });
-            // A later note that gives the joiner's Welcome key (the host has
-            // its room key record now) reaches a join already pending.
-            if j.welcome_key.is_some() {
-                pending.welcome_key = j.welcome_key;
-                pending.waited = false;
-            }
         }
         let mut any = false;
         for m in note.removed {
             if m != me {
+                for c in r.calls.values_mut() {
+                    c.note_removed(&m, now_patience);
+                }
                 r.joins.remove(&m);
                 any |= r.removals.insert(m);
             }
@@ -1084,33 +1244,56 @@ impl MlsWire {
 
     async fn run(&self, now_patience: u64, now_world: u64, reads: bool) -> Vec<MlsOut> {
         let mut rt = self.rt.lock().await;
-        let rooms: Vec<String> = rt
+        // A round dropped half way left a call's duties in the room's fields.
+        rt.rooms.values_mut().for_each(RoomRt::undrive);
+        let mut rooms: Vec<(std::cmp::Reverse<Option<u64>>, u64, String)> = rt
             .rooms
             .iter()
             .filter(|(_, r)| r.seat.is_some())
             .filter(|(_, r)| reads || r.due(now_patience, now_world))
-            .map(|(k, _)| k.clone())
+            .map(|(k, r)| (std::cmp::Reverse(r.last_call), r.seat_no, k.clone()))
             .collect();
-        if reads {
-            for r in rt.rooms.values_mut() {
-                for j in r.joins.values_mut() {
-                    j.waited = false;
+        // Where not every room has its turn at once (the pools), the one with the
+        // latest call goes first, then as the host installed its seats.
+        rooms.sort();
+        let rooms: Vec<String> = rooms.into_iter().map(|(_, _, k)| k).collect();
+        // A door that reads the store answers what it has not read yet with a
+        // wait and reads it after the pass (`LeafDoorPort::prime`); the pass
+        // runs again when that read anything, at most MLS_DOOR_PASSES times,
+        // so a leaf the door had not read costs a pass, not a tick.
+        for pass in 0..MLS_DOOR_PASSES {
+            if reads {
+                for r in rt.rooms.values_mut() {
+                    r.held = false;
+                    for j in r.joins.values_mut() {
+                        j.waited = false;
+                    }
+                    for c in r.calls.values_mut() {
+                        c.read_again();
+                    }
                 }
+                let targets = Self::welcome_targets(&rt, &rooms);
+                self.ingest_welcomes(&mut rt, &targets, now_world).await;
             }
-            self.ingest_welcomes(&mut rt, &rooms, now_world).await;
-        }
-        for room in &rooms {
-            if let Err(e) = self
-                .room_tick(&mut rt, room, now_patience, now_world, reads)
-                .await
-            {
-                self.bump(MLS_ROOM_ROUND_FAILED);
-                tracing::debug!(
-                    token = MLS_ROOM_ROUND_FAILED,
-                    error = %e,
-                    "mls room tick did not finish; retried next tick"
-                );
+            for room in &rooms {
+                if let Err(e) = self
+                    .room_tick(&mut rt, room, now_patience, now_world, reads)
+                    .await
+                {
+                    self.bump(MLS_ROOM_ROUND_FAILED);
+                    tracing::debug!(
+                        token = MLS_ROOM_ROUND_FAILED,
+                        error = %e,
+                        "mls room tick did not finish; retried next tick"
+                    );
+                }
+                self.calls_tick(&mut rt, room, now_patience, now_world, reads)
+                    .await;
             }
+            if pass + 1 == MLS_DOOR_PASSES || !self.cfg.door.prime().await {
+                break;
+            }
+            self.bump(MLS_DOOR_PASS_AGAIN);
         }
         let out = std::mem::take(&mut rt.events);
         drop(rt);
@@ -1133,10 +1316,23 @@ impl MlsWire {
         let chat = GroupRef::Chat {
             room: room.to_owned(),
         };
-        let Some(g) = self.groups.open_existing(&chat).await? else {
+        let Some(g) = self.held_chat(rt, room).await? else {
+            if reads {
+                self.back_from_lost(rt, room, now_world).await?;
+            }
+            // Seated and not in the chat group yet: a call can add it from its
+            // KeyPackages meanwhile.
+            if rt.rooms.get(room).is_some_and(|r| r.roster.is_some()) {
+                self.pool_in_turn(rt, room, now_patience, now_world, reads)
+                    .await?;
+            }
             return Ok(());
         };
         if rt.rooms.get(room).is_some_and(|r| r.left) {
+            // It may still hold its seat: the store could not say before.
+            if reads && self.drive_ask(rt, room, now_world).await? {
+                self.keep_pool(rt, room, now_world).await?;
+            }
             return Ok(());
         }
         // A join row still owed (a restart after the join) is the first row
@@ -1152,7 +1348,7 @@ impl MlsWire {
             // re-add replaces the leaf in one Commit): its Welcome, read now
             // the group no longer holds this member, keeps it in the room.
             if reads {
-                self.ingest_welcomes(rt, &[room.to_owned()], now_world)
+                self.ingest_welcomes(rt, std::slice::from_ref(&chat), now_world)
                     .await;
                 if let Some(now) = self.groups.open_existing(&chat).await? {
                     if now.is_active().await {
@@ -1160,17 +1356,26 @@ impl MlsWire {
                     }
                 }
             }
-            if let Some(r) = rt.rooms.get_mut(room) {
-                r.left = true;
+            if reads {
+                self.out_of_the_tree(rt, chat, now_world).await?;
+                if rt.rooms.get(room).is_some_and(|r| r.ask.is_some()) {
+                    self.keep_pool(rt, room, now_world).await?;
+                }
             }
-            self.bump(MLS_GROUP_LEFT);
-            rt.events.push(MlsOut::Left { group: chat });
             return Ok(());
         }
         if reads {
-            self.settle_forks(rt, &g).await?;
+            self.settle_forks(rt, &g, now_world).await?;
+            if rt.rooms.get(room).is_some_and(|r| r.left) {
+                return Ok(());
+            }
             self.tell_moved_on(rt, &g).await;
         }
+        let asking = if reads {
+            self.drive_ask(rt, room, now_world).await?
+        } else {
+            rt.rooms.get(room).is_some_and(|r| r.ask.is_some())
+        };
         // The group the rest of the round drives: a Welcome read above may
         // have replaced the one held.
         let Some(g) = self.groups.open_existing(&chat).await? else {
@@ -1180,15 +1385,21 @@ impl MlsWire {
         // join row (placed above) until its line is extended by another
         // committer (CC pre16 5.1); its pool is kept.
         if g.sends_held().await.is_none() {
-            if reads {
-                self.replay(rt, &g, now_world).await;
+            if reads && self.replay(rt, &g, now_world).await {
+                return Ok(());
             }
-            self.renew_if_due(rt, &g, now_world).await?;
-            self.removals_if_due(rt, &g, now_patience, now_world)
-                .await?;
-            self.joins_if_due(rt, &g, now_patience, now_world).await?;
-            if reads {
-                self.readds_now(rt, &g, now_world).await?;
+            // A device that asked to be added again makes no Commit: its
+            // vouch is withdrawn.
+            if !asking {
+                self.renew_if_due(rt, &g, now_patience, now_world).await?;
+                self.removals_if_due(rt, &g, now_patience, now_world)
+                    .await?;
+                self.joins_if_due(rt, &g, now_patience, now_world).await?;
+                if reads {
+                    self.readds_now(rt, &g, now_patience, now_world).await?;
+                }
+                self.ends_if_due(rt, &g, now_patience, now_world, reads)
+                    .await?;
             }
         }
         if reads {
@@ -1199,7 +1410,11 @@ impl MlsWire {
 
     // ---- the own leaf ---------------------------------------------------
 
-    async fn load_leaf(&self, room: &str) -> Result<Option<SeatLeaf>, MlsWireError> {
+    /// The kept leaf of `room`, where `device` vouched for it. One that does
+    /// not read is taken from the newest KeyPackage material of the room, which
+    /// carries the same signer and vouch; its term is not kept there, so it is
+    /// renewed at once.
+    async fn load_leaf(&self, room: &str, device: &str) -> Result<Option<SeatLeaf>, MlsWireError> {
         let Some(v) = self
             .kv
             .get(NS_LEAF, room.as_bytes())
@@ -1208,19 +1423,72 @@ impl MlsWire {
         else {
             return Ok(None);
         };
-        let rec: SeatLeafRec =
-            serde_json::from_slice(&v).map_err(|e| MlsWireError::State(e.to_string()))?;
+        let read = || -> Result<SeatLeaf, MlsWireError> {
+            let rec: SeatLeafRec =
+                serde_json::from_slice(&v).map_err(|e| MlsWireError::State(e.to_string()))?;
+            Ok(SeatLeaf {
+                device: rec.device,
+                signer: leaf_signer_from_bytes(&unb64(&rec.signer)?)?,
+                presentation: LeafPresentation::new(unb64(&rec.presentation)?),
+                vouch_row: row_of_hex(&rec.vouch_row)?,
+                valid_from: rec.valid_from,
+                valid_until: rec.valid_until,
+            })
+        };
+        match read() {
+            Ok(leaf) => Ok(Some(leaf).filter(|l| l.device == device)),
+            Err(e) => {
+                self.bump(MLS_LEAF_STATE_UNREADABLE);
+                tracing::warn!(
+                    token = MLS_LEAF_STATE_UNREADABLE,
+                    error = %e,
+                    "the kept leaf of a room does not read; it counts as none"
+                );
+                let leaf = self.leaf_of_material(room, device).await?;
+                if let Some(l) = &leaf {
+                    self.save_leaf(room, l).await?;
+                }
+                Ok(leaf)
+            }
+        }
+    }
+
+    async fn leaf_of_material(
+        &self,
+        room: &str,
+        device: &str,
+    ) -> Result<Option<SeatLeaf>, MlsWireError> {
+        let kept = self
+            .kv
+            .list(NS_KP, &kp_key(room, &RowId([0; 32]))[..=room.len()])
+            .await
+            .map_err(|e| MlsWireError::State(e.to_string()))?;
+        let newest = kept
+            .iter()
+            .filter_map(|(_, b)| {
+                let (_, at, rest) = material_read(b)?;
+                Some((at, key_material_from_bytes(rest).ok()?))
+            })
+            .max_by_key(|(at, _)| *at);
+        let Some((_, m)) = newest else {
+            return Ok(None);
+        };
+        let Some((_, vouch_row)) = self.store.id_of(m.presentation.as_bytes()).await? else {
+            return Ok(None);
+        };
         Ok(Some(SeatLeaf {
-            signer: leaf_signer_from_bytes(&unb64(&rec.signer)?)?,
-            presentation: LeafPresentation::new(unb64(&rec.presentation)?),
-            vouch_row: row_of_hex(&rec.vouch_row)?,
-            valid_from: rec.valid_from,
-            valid_until: rec.valid_until,
+            device: device.to_owned(),
+            signer: m.signer,
+            presentation: m.presentation,
+            vouch_row,
+            valid_from: 0,
+            valid_until: 0,
         }))
     }
 
     async fn save_leaf(&self, room: &str, leaf: &SeatLeaf) -> Result<(), MlsWireError> {
         let rec = SeatLeafRec {
+            device: leaf.device.clone(),
             signer: b64(&leaf_signer_to_bytes(&leaf.signer)?),
             presentation: b64(leaf.presentation.as_bytes()),
             vouch_row: row_hex(&leaf.vouch_row),
@@ -1271,6 +1539,7 @@ impl MlsWire {
         self.note_vouch_row(rt, presentation.as_bytes(), vouch_row)
             .await;
         Ok(SeatLeaf {
+            device: seat.signer.pen().device,
             signer,
             presentation,
             vouch_row,
@@ -1332,7 +1601,9 @@ impl MlsWire {
             mint_key_package(&leaf.presentation, leaf.signer.clone(), last_resort)?;
         let message = key_package_to_bytes(kp)?;
         let kem = match seat.voice {
-            MlsVoice::Public => Some(seat.welcome_secret.public_key().as_bytes().to_vec()),
+            MlsVoice::Public | MlsVoice::Roster(_) => {
+                Some(seat.welcome_secret.public_key().as_bytes().to_vec())
+            }
             MlsVoice::Private(_) => None,
         };
         let req = KeyPackageDraft {
@@ -1370,21 +1641,50 @@ impl MlsWire {
     /// Keep the room's pool: [`MlsWireConfig::kp_pool_target`] unspent
     /// ordinary packages and one last-resort package of this member.
     async fn keep_pool(&self, rt: &mut Rt, room: &str, now_world: u64) -> Result<(), MlsWireError> {
+        self.fill_pool(rt, room, self.cfg.kp_pool_target, now_world)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::keep_pool`] with `target` ordinary packages. `false`: the store
+    /// could not say yet what it holds.
+    async fn fill_pool(
+        &self,
+        rt: &mut Rt,
+        room: &str,
+        target: usize,
+        now_world: u64,
+    ) -> Result<bool, MlsWireError> {
         let Some(seat) = rt.rooms.get(room).and_then(|r| r.seat.clone()) else {
-            return Ok(());
+            return Ok(false);
         };
-        let me = seat.signer.pen().iss;
+        let me = seat.signer.pen();
         let state = self.room_state(rt, room).await;
-        let held = match self
+        let held: Vec<KeyPackageRow> = match self
             .store
-            .mls_unspent_key_packages(room, &me, MlsTrees::Stated(&state))
+            .mls_unspent_key_packages(room, &me.iss, MlsTrees::Stated(&state))
             .await
         {
-            Ok(MlsRead::Answer(v)) => v,
-            Ok(MlsRead::Waits(_)) => return Ok(()),
+            // The pool is this device's: another device of the member keeps
+            // its own.
+            // A package under an earlier vouch of this device is not counted:
+            // that vouch is withdrawn, or nearer its end than the leaf's.
+            Ok(MlsRead::Answer(v)) => {
+                let leaf = self.ensure_leaf(rt, room, now_world).await?;
+                v.into_iter()
+                    .filter(|k| k.device == me.device)
+                    .filter(|k| {
+                        key_package_from_bytes(&k.message).is_ok_and(|p| {
+                            presentation_of(p.leaf_node().credential())
+                                .is_some_and(|p| p.as_bytes() == leaf.presentation.as_bytes())
+                        })
+                    })
+                    .collect()
+            }
+            Ok(MlsRead::Waits(_)) => return Ok(false),
             Err(_) => {
                 self.bump(MLS_WIRE_STORE_UNAVAILABLE);
-                return Ok(());
+                return Ok(false);
             }
         };
         let mut ordinary = 0usize;
@@ -1400,7 +1700,7 @@ impl MlsWire {
                 Err(_) => {}
             }
         }
-        let short = ordinary < self.cfg.kp_pool_target || last == 0;
+        let short = ordinary < target || last == 0;
         // A pool filled before (in this run, or one before a restart: its
         // materials are kept) is refilled; the first fill is not a refill.
         let refill = short
@@ -1410,7 +1710,7 @@ impl MlsWire {
                     .list(NS_KP, &kp_key(room, &RowId([0; 32]))[..=room.len()])
                     .await
                     .is_ok_and(|l| !l.is_empty()));
-        for _ in ordinary..self.cfg.kp_pool_target {
+        for _ in ordinary..target {
             self.mint_package(rt, room, false, now_world, None).await?;
             if refill {
                 self.bump(MLS_KEY_PACKAGE_REPLENISHED);
@@ -1426,7 +1726,7 @@ impl MlsWire {
             r.pool_filled = true;
         }
         self.prune_materials(room, &held).await;
-        Ok(())
+        Ok(true)
     }
 
     /// The rows this node was Added from ([`NS_KP_USED`]); past
@@ -1490,12 +1790,13 @@ impl MlsWire {
 
     /// Choose `member`'s KeyPackage for an Add into `g`: its next unspent
     /// package that passes both checks at use, else its last-resort one.
+    #[allow(clippy::too_many_lines)] // one decision, read top to bottom
     async fn pick_package(
         &self,
         rt: &mut Rt,
         g: &RoomGroup,
         member: &str,
-        welcome_key: Option<&[u8; WELCOME_KEY_LEN]>,
+        device: Option<&str>,
     ) -> Pick {
         let room = g.room_id().to_owned();
         let state = self.room_state(rt, &room).await;
@@ -1504,7 +1805,10 @@ impl MlsWire {
             .mls_unspent_key_packages(&room, member, MlsTrees::Stated(&state))
             .await
         {
-            Ok(MlsRead::Answer(v)) => v,
+            Ok(MlsRead::Answer(mut v)) => {
+                v.retain(|k| device.is_none_or(|d| d == k.device));
+                v
+            }
             Ok(MlsRead::Waits(_)) => return Pick::Wait,
             Err(_) => {
                 self.bump(MLS_WIRE_STORE_UNAVAILABLE);
@@ -1514,13 +1818,13 @@ impl MlsWire {
         let Ok(group_id) = g.group_ref().group_id() else {
             return Pick::NoneUsable;
         };
-        let call = match g.group_ref() {
-            GroupRef::Call { call, .. } => Some(*call),
-            GroupRef::Chat { .. } => None,
-        };
-        // Ordinary packages first, in the store's order; the last resort after.
+        // Ordinary packages first, in the store's order; the last resort after,
+        // and an ordinary one a Commit already cites only then: it may be used
+        // in a call this node is not in, and a package's key is for one use,
+        // where a last resort's is not.
         let mut ordinary = Vec::new();
         let mut resort = Vec::new();
+        let mut cited = Vec::new();
         // An ordinary package failed in an earlier pick is passed over as
         // surely as one failing now.
         let mut failed_before = false;
@@ -1536,6 +1840,7 @@ impl MlsWire {
             }
             match key_package_from_bytes(&k.message) {
                 Ok(p) if p.last_resort() => resort.push((k, Ok(p))),
+                Ok(p) if k.cited => cited.push((k, Ok(p))),
                 Ok(p) => ordinary.push((k, Ok(p))),
                 Err(e) => ordinary.push((k, Err(e))),
             }
@@ -1545,20 +1850,25 @@ impl MlsWire {
         let mut passed_over = false;
         let mut waited = false;
         let mut no_key = false;
-        let private = rt
-            .rooms
-            .get(&room)
-            .and_then(|r| r.seat.as_ref())
-            .is_some_and(|s| matches!(s.voice, MlsVoice::Private(_)));
+        let private = seated_private(rt, &room);
         let door = DoorGroup {
             room: &room,
-            call: call.as_ref(),
+            call: g.group_ref().call(),
             group_id: &group_id,
+            suite: g.group_ref().suite(),
+            classical_stop_ms: crate::rooms::mls::leaf::CLASSICAL_STOP_MS,
+        };
+        // A private room's package states no key.
+        let keys = if private && !(ordinary.is_empty() && resort.is_empty() && cited.is_empty()) {
+            self.room_key_kems(&room).await
+        } else {
+            HashMap::new()
         };
         for (n, (is_resort, (k, parsed))) in ordinary
             .into_iter()
             .map(|x| (false, x))
             .chain(resort.into_iter().map(|x| (true, x)))
+            .chain(cited.into_iter().map(|x| (false, x)))
             .enumerate()
         {
             // The next is tried only after one was passed over (failed), not
@@ -1567,7 +1877,8 @@ impl MlsWire {
                 self.bump(MLS_KEY_PACKAGE_NEXT_TRIED);
             }
             passed_over = false;
-            match self.at_use(&door, member, welcome_key, private, &k, parsed) {
+            let key = keys.get(&k.device).map(|b| &**b);
+            match self.at_use(&door, member, key, private, &k, parsed).await {
                 AtUse::Pass(pass) => {
                     let (kp, key) = *pass;
                     if is_resort {
@@ -1592,8 +1903,8 @@ impl MlsWire {
             }
         }
         if no_key {
-            // A package passed but the join has no key: it waits for the
-            // host's, and no package is charged with it.
+            // A package passed but no key record of its device is held: the join
+            // waits for the row, and no package is charged with it.
             self.bump(MLS_JOIN_WAITS_WELCOME_KEY);
             return Pick::Wait;
         }
@@ -1604,9 +1915,30 @@ impl MlsWire {
         }
     }
 
-    /// The two checks at use of one package (CC ruling 12-02), and the key
-    /// its Welcome is sealed to.
-    fn at_use(
+    /// The X-Wing key each device of the private room `room` states in its own
+    /// room key record, by device: what a Welcome to that device is sealed to.
+    /// Empty while the room's rows are not all held.
+    async fn room_key_kems(&self, room: &str) -> HashMap<String, Box<[u8; WELCOME_KEY_LEN]>> {
+        let Some(gid) = room_group_id(room) else {
+            return HashMap::new();
+        };
+        match self.store.room_voices(&gid).await {
+            Ok(RoomVoices::Seated(voices)) => voices
+                .into_iter()
+                .flat_map(|v| v.keys)
+                .filter_map(|k| k.kem_xwing.map(|kem| (k.key, kem)))
+                .collect(),
+            Ok(RoomVoices::Waiting(_)) => HashMap::new(),
+            Err(_) => {
+                self.bump(MLS_WIRE_STORE_UNAVAILABLE);
+                HashMap::new()
+            }
+        }
+    }
+
+    /// The checks at use of one package (CC 5.1 P5:93, P5:95), and the key its
+    /// Welcome is sealed to.
+    async fn at_use(
         &self,
         door: &DoorGroup<'_>,
         member: &str,
@@ -1615,6 +1947,15 @@ impl MlsWire {
         k: &KeyPackageRow,
         parsed: Result<KeyPackage, RoomGroupError>,
     ) -> AtUse {
+        // The row's signer speaks for the member it is listed under; one that
+        // speaks for another or for no party is never spent.
+        match self.party_at(&k.row).await {
+            RowParty::Is(p) if p == member => {}
+            RowParty::Later => return AtUse::Wait(MLS_KEY_PACKAGE_VOUCH_WAITING),
+            RowParty::Is(_) | RowParty::None => {
+                return AtUse::Fail(MLS_KEY_PACKAGE_NOT_BY_MEMBER);
+            }
+        }
         // (i) the RFC 9420 signature under its leaf key (checked as it is read).
         let Ok(kp) = parsed else {
             return AtUse::Fail(MLS_KEY_PACKAGE_SIGNATURE_INVALID);
@@ -1629,7 +1970,9 @@ impl MlsWire {
             Some(member),
             DoorAt::Now,
         ) {
-            Ok(_) => {}
+            // The vouch is by the device that signed the KeyPackage's row.
+            Ok(who) if who.device == k.device => {}
+            Ok(_) => return AtUse::Fail(MLS_KEY_PACKAGE_NOT_BY_MEMBER),
             Err(RoomGroupError::LeafWaiting) => return AtUse::Wait(MLS_KEY_PACKAGE_VOUCH_WAITING),
             Err(RoomGroupError::LeafRefused(LeafVouchRefusal::Absent)) => {
                 return AtUse::Wait(MLS_KEY_PACKAGE_VOUCH_ABSENT)
@@ -1637,7 +1980,7 @@ impl MlsWire {
             Err(_) => return AtUse::Fail(MLS_KEY_PACKAGE_VOUCH_ABSENT),
         }
         // The key its Welcome is sealed to: the one the row states (FSD 3.3),
-        // and only where it states none, the one the host gave.
+        // and only where it states none, the one of the device's room key record.
         match &k.kem_xwing_pubkey {
             Some(b) => match XWingPublicKey::from_bytes(b) {
                 Ok(key) if b.len() == WELCOME_KEY_LEN => AtUse::Pass(Box::new((kp, key))),
@@ -1645,8 +1988,8 @@ impl MlsWire {
             },
             None => match welcome_key.map(|w| XWingPublicKey::from_bytes(w)) {
                 Some(Ok(key)) => AtUse::Pass(Box::new((kp, key))),
-                // The host's key did not read: the join's fault, not the
-                // package's.
+                // A record not held, or one whose key does not read: not the
+                // package's fault.
                 Some(Err(_)) | None if private => AtUse::NoKey,
                 _ => AtUse::Fail(MLS_KEY_PACKAGE_NO_WELCOME_KEY),
             },
@@ -1682,10 +2025,13 @@ impl MlsWire {
         let chat = GroupRef::Chat {
             room: room.to_owned(),
         };
-        let groups: Vec<RoomGroup> = match self.groups.open_existing(&chat).await {
+        let mut groups: Vec<RoomGroup> = match self.groups.open_existing(&chat).await {
             Ok(Some(g)) => vec![g],
             _ => Vec::new(),
         };
+        // A KeyPackage is spent by a standing Commit of any group of the room,
+        // and a Commit stands here only over a tree this node states.
+        groups.extend(self.call_groups(rt, room).await);
         for g in groups {
             for (row, members) in g.stated_trees().await {
                 state.trees.insert(RowId(row), members);
@@ -1709,7 +2055,7 @@ impl MlsWire {
             if let Some(l) = &r.leaf {
                 state.vouches.insert(l.vouch_row);
             }
-            state.me = r.seat.as_ref().map(|s| s.signer.pen().iss);
+            state.me = r.seat.as_ref().map(|s| s.signer.pen().device);
         }
         state
     }
@@ -1737,10 +2083,8 @@ impl MlsWire {
             self.bump(MLS_WIRE_STORE_UNAVAILABLE);
             return Ok(Vec::new());
         };
-        // A Commit by another committer that this node applies extends its
-        // line ("another committer": the signer string now; the person at
-        // the pin).
-        let me = seat_iss(rt, gref.room());
+        // A Commit by another device that this node applies extends its line.
+        let me = seat_device(rt, gref.room());
         let mut by_another = false;
         let group_id = gref.group_id()?;
         let mut rows: Vec<CommitRow> = page.items;
@@ -1768,9 +2112,9 @@ impl MlsWire {
                 {
                     continue;
                 }
-                if !crate::rooms::mls::rows::commit_group_matches(&c.message, &group_id) {
+                if let Some(token) = row_disagrees(c, &gref, &group_id) {
                     seen.bad.insert(c.row);
-                    self.bump(crate::store_port::mls::MLS_COMMIT_GROUP_MISMATCH);
+                    self.bump(token);
                     continue;
                 }
                 grouped.insert(c.row);
@@ -1785,15 +2129,21 @@ impl MlsWire {
                     }
                     continue;
                 }
+                let Some(facts) = self
+                    .row_facts(rt.seen.entry(slot.clone()).or_default(), c)
+                    .await
+                else {
+                    continue;
+                };
                 fed.insert(c.row);
                 progress = true;
                 match g
-                    .apply_remote_commit(&c.message, c.row.0, c.prev.map(|p| p.0))
+                    .apply_remote_commit_row(&c.message, c.row.0, c.prev.map(|p| p.0), facts)
                     .await
                 {
                     Ok(crate::rooms::mls::CommitApplyOutcome::Applied(_)) => {
                         moved = true;
-                        by_another |= me.as_deref() != Some(c.committer.as_str());
+                        by_another |= me.as_deref() != Some(c.device.as_str());
                     }
                     Ok(_) => {}
                     Err(e) => self.not_applied(rt.seen.entry(slot.clone()).or_default(), c.row, &e),
@@ -1803,15 +2153,7 @@ impl MlsWire {
                 break;
             }
         }
-        let applied: HashSet<GRowId> = g.stated_trees().await.into_keys().collect();
-        let forks: HashSet<GRowId> = g.fork_heads().await.into_iter().collect();
-        read_lines(
-            rt.seen.entry(slot.clone()).or_default(),
-            &rows,
-            &grouped,
-            &applied,
-            &forks,
-        );
+        Self::record_lines(rt.seen.entry(slot.clone()).or_default(), g, &rows, &grouped).await;
         if let Some(next) = page.next {
             rt.seen.entry(slot).or_default().cursor = Some(next);
         }
@@ -1827,6 +2169,90 @@ impl MlsWire {
         Ok(rows)
     }
 
+    /// Record the lines the listed rows lie on, against what `g` applied and
+    /// holds as forks ([`read_lines`]).
+    async fn record_lines(
+        seen: &mut GroupSeen,
+        g: &RoomGroup,
+        rows: &[CommitRow],
+        grouped: &HashSet<RowId>,
+    ) {
+        let applied: HashSet<GRowId> = g.stated_trees().await.into_keys().collect();
+        let forks: HashSet<GRowId> = g.fork_heads().await.into_iter().collect();
+        read_lines(seen, rows, grouped, &applied, &forks);
+    }
+
+    /// What `c`'s row states that its message must agree with (CC 5.1 P5:93,
+    /// P5:97): the party its signer speaks for at the row, and the KeyPackages
+    /// it cites. `None` while a row it names is not held (the Commit waits,
+    /// counted once), and where its signer speaks for no party (refused).
+    async fn row_facts(
+        &self,
+        seen: &mut GroupSeen,
+        c: &CommitRow,
+    ) -> Option<crate::rooms::mls::CommitRowFacts> {
+        let signer = match self.party_at(&c.row).await {
+            RowParty::Is(p) => p,
+            RowParty::None => {
+                seen.bad.insert(c.row);
+                return None;
+            }
+            RowParty::Later => {
+                if seen.waits.insert(c.row) {
+                    self.bump(crate::store_port::mls::MLS_COMMIT_WAITS_CITED);
+                }
+                return None;
+            }
+        };
+        let Some(cited) = self.cited_packages(c).await else {
+            if seen.waits.insert(c.row) {
+                self.bump(crate::store_port::mls::MLS_COMMIT_WAITS_CITED);
+            }
+            return None;
+        };
+        Some(crate::rooms::mls::CommitRowFacts {
+            signer: Some(signer),
+            cited_packages: Some(cited),
+        })
+    }
+
+    /// Who the signer of the `mls:*` row `row` speaks for at it (CC 5.1
+    /// P5:93), the store's one reading. A row that speaks for no party is
+    /// refused, counted here.
+    async fn party_at(&self, row: &RowId) -> RowParty {
+        match self.store.mls_row_voice(row).await {
+            Ok(MlsRead::Answer(Some(p))) => RowParty::Is(p),
+            Ok(MlsRead::Answer(None)) => {
+                self.bump(MLS_ROW_SPEAKS_FOR_NO_PARTY);
+                RowParty::None
+            }
+            Ok(MlsRead::Waits(_)) => RowParty::Later,
+            Err(_) => {
+                self.bump(MLS_WIRE_STORE_UNAVAILABLE);
+                RowParty::Later
+            }
+        }
+    }
+
+    /// The `message` of each KeyPackage row `c` cites, or `None` while one is
+    /// not held (or the store does not answer): the Commit waits.
+    async fn cited_packages(&self, c: &CommitRow) -> Option<Vec<Vec<u8>>> {
+        let mut out = Vec::with_capacity(c.spends.len());
+        for r in &c.spends {
+            match self.store.mls_key_package_message(r).await {
+                Ok(MlsRead::Answer(Some(m))) => out.push(m),
+                // A cited row that is no KeyPackage carries no Add.
+                Ok(MlsRead::Answer(None)) => {}
+                Ok(MlsRead::Waits(_)) => return None,
+                Err(_) => {
+                    self.bump(MLS_WIRE_STORE_UNAVAILABLE);
+                    return None;
+                }
+            }
+        }
+        Some(out)
+    }
+
     /// Hold this device's sends on `g` and tell the host once per group and
     /// start (CC v1.0-rc23-pre16 5.1, the narrowed second start).
     async fn starts_forked(
@@ -1835,17 +2261,16 @@ impl MlsWire {
         g: &RoomGroup,
         cause: StartsForkedCause,
     ) -> Result<(), MlsWireError> {
-        let room = g.room_id().to_owned();
+        let key = mark_key(g.group_ref())?;
         let start = self
             .kv
-            .get(NS_START, room.as_bytes())
+            .get(NS_START, &key)
             .await
             .map_err(|e| MlsWireError::State(e.to_string()))?
             .unwrap_or_default();
         // One tell per group and start, whichever cause comes first (the
         // second start's other Commit is also off this node's line; the text
         // is silent on telling both, so the reading is: once).
-        let key = room.into_bytes();
         let told = self
             .kv
             .get(NS_FORK_TOLD, &key)
@@ -1876,12 +2301,12 @@ impl MlsWire {
         rows: &[CommitRow],
     ) -> Result<(), MlsWireError> {
         let room = g.room_id().to_owned();
-        let Some(me) = seat_iss(rt, &room) else {
+        let Some(me) = seat_device(rt, &room) else {
             return Ok(());
         };
         let Some(start) = self
             .kv
-            .get(NS_START, room.as_bytes())
+            .get(NS_START, &mark_key(g.group_ref())?)
             .await
             .map_err(|e| MlsWireError::State(e.to_string()))?
             .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
@@ -1921,7 +2346,12 @@ impl MlsWire {
     /// follow it. A node whose deciding line removes it has left; one whose
     /// line cannot be read while a Commit names its head as the branch decided
     /// against asks to be re-added.
-    async fn settle_forks(&self, rt: &mut Rt, g: &RoomGroup) -> Result<(), MlsWireError> {
+    async fn settle_forks(
+        &self,
+        rt: &mut Rt,
+        g: &RoomGroup,
+        now_world: u64,
+    ) -> Result<(), MlsWireError> {
         let forks = g.fork_heads().await;
         let gref = g.group_ref().clone();
         let slot = g.slot().to_owned();
@@ -1929,11 +2359,7 @@ impl MlsWire {
             rt.seen.entry(slot).or_default().unreadable.clear();
             return Ok(());
         }
-        let me = rt
-            .rooms
-            .get(gref.room())
-            .and_then(|r| r.seat.as_ref())
-            .map(|s| s.signer.pen().iss);
+        let me = seat_device(rt, gref.room());
         let lines = g.sibling_lines().await?;
         rt.seen.entry(slot.clone()).or_default().unreadable =
             lines.unreadable.iter().copied().collect();
@@ -1955,16 +2381,19 @@ impl MlsWire {
             }
             prev_of
         };
+        let mut candidates: Vec<GRowId> = forks.clone();
+        if let Some(h) = head {
+            candidates.push(h);
+        }
+        // Until the reading below decides, no branch stands: an answer read
+        // before the sibling came says nothing about the fork.
+        self.standing.wait_for(&candidates);
         if !lines.unreadable.is_empty() {
             // A sibling line this node cannot state: its reading lacks that
             // line, so it decides nothing (its own branch would read as the
             // only head). Whether the line moved on without it is read from
             // rows alone ([`Self::tell_moved_on`]).
             return Ok(());
-        }
-        let mut candidates: Vec<GRowId> = forks.clone();
-        if let Some(h) = head {
-            candidates.push(h);
         }
         if self
             .standing
@@ -1998,11 +2427,7 @@ impl MlsWire {
                     _ => false,
                 };
                 if removed {
-                    if let Some(r) = rt.rooms.get_mut(gref.room()) {
-                        r.left = true;
-                    }
-                    self.bump(MLS_GROUP_LEFT);
-                    rt.events.push(MlsOut::Left { group: gref });
+                    self.out_of_the_tree(rt, gref, now_world).await?;
                 } else {
                     self.tell_stranded(rt, &gref, &slot);
                 }
@@ -2018,7 +2443,9 @@ impl MlsWire {
     /// Tell the host, once per deciding row, that the line moved on without
     /// this node ([`moved_on`]) and that this node cannot apply that line
     /// itself ([`cannot_follow`]), read after the fork reading so a line J8
-    /// applied is not told. It changes no group state.
+    /// applied is not told. It changes no group state, and this device asks for
+    /// nothing by itself: the reading is from rows alone, which any member can
+    /// make up. The host asks ([`Self::ask_again`]) where it finds it true.
     async fn tell_moved_on(&self, rt: &mut Rt, g: &RoomGroup) {
         // A member the deciding line removed has left; it asks for nothing.
         if rt.rooms.get(g.room_id()).is_some_and(|r| r.left) || !g.is_active().await {
@@ -2055,10 +2482,23 @@ impl MlsWire {
         let seen = rt.seen.entry(slot.to_owned()).or_default();
         if !seen.stranded_told {
             seen.stranded_told = true;
+            // An ask withdraws the vouch for the whole room, its chat group
+            // included: a call that cannot be followed is its host's to leave.
+            if gref.call().is_none() {
+                Self::want_ask(rt, gref.room());
+            }
             self.bump(MLS_REJOIN_REQUESTED);
             rt.events.push(MlsOut::RejoinRequested {
                 group: gref.clone(),
             });
+        }
+    }
+
+    /// This device cannot follow the room's line: it asks to be added again
+    /// where it holds its seat (CC 5.1), on this round or a later one.
+    fn want_ask(rt: &mut Rt, room: &str) {
+        if let Some(r) = rt.rooms.get_mut(room) {
+            r.ends.ask_wanted = r.ask.is_none();
         }
     }
 
@@ -2079,16 +2519,19 @@ impl MlsWire {
 
     /// Open every Welcome for this node's members that is not yet seen, and
     /// join the group it admits to.
-    async fn ingest_welcomes(&self, rt: &mut Rt, rooms: &[String], now_world: u64) {
-        // The members this node is, with the rooms whose chat group it does
+    async fn ingest_welcomes(&self, rt: &mut Rt, targets: &[GroupRef], now_world: u64) {
+        // The members this device is of, with the groups among `targets` it does
         // not hold yet, or holds and cannot follow: stranded, asked to
         // rejoin, or no longer a member of (removed). A Welcome is what
         // brings those back; a group this node follows reads none.
-        let mut by_member: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for room in rooms {
-            let chat = GroupRef::Chat { room: room.clone() };
-            if let Ok(Some(held)) = self.groups.open_existing(&chat).await {
-                if !Self::replaceable(&held).await {
+        // Every device of a member is sent its Welcomes under the member's name
+        // (CC 5.4.4), each sealed to its own KeyPackage's key: one that does
+        // not open is another device's, and concludes nothing here.
+        let mut by_member: BTreeMap<String, Vec<GroupRef>> = BTreeMap::new();
+        for gref in targets {
+            let room = gref.room();
+            if let Ok(Some(held)) = self.groups.open_existing(gref).await {
+                if !Self::replaceable(rt, room, &held).await {
                     continue;
                 }
             }
@@ -2096,13 +2539,16 @@ impl MlsWire {
                 by_member
                     .entry(seat.signer.pen().iss)
                     .or_default()
-                    .push(room.clone());
+                    .push(gref.clone());
             }
+        }
+        if by_member.is_empty() {
+            return;
         }
         // What this read lists: the in-memory seen set keeps only those (a
         // row read again later is answered by its persisted mark).
         let mut listed: HashSet<RowId> = HashSet::new();
-        for (me, rooms) in by_member {
+        for (me, targets) in by_member {
             let Ok(page) = self.store.mls_welcomes_for(&me, None).await else {
                 self.bump(MLS_WIRE_STORE_UNAVAILABLE);
                 continue;
@@ -2119,18 +2565,36 @@ impl MlsWire {
                 }
                 fresh.push(w);
             }
-            let mut joined: HashSet<String> = HashSet::new();
-            for (w, start_room) in self.window_order(rt, &me, &rooms, fresh).await {
-                // A second start in a room this read joined: left an unread
+            let mut joined: HashSet<GroupRef> = HashSet::new();
+            for (w, start_in) in self.window_order(rt, &me, &targets, fresh).await {
+                // A second start in a group this read joined: left an unread
                 // row, nothing kept for it (CC pre16 5.1, the window case).
-                if let Some(room) = start_room.as_ref().filter(|r| joined.contains(*r)) {
-                    self.second_start(rt, room).await;
+                if let Some(gref) = start_in.as_ref().filter(|g| joined.contains(*g)) {
+                    self.second_start(rt, gref).await;
                     continue;
                 }
-                match self.open_welcome(rt, &me, &rooms, &w, now_world).await {
+                let read = self.open_welcome(rt, &me, &targets, &w, now_world).await;
+                if matches!(
+                    read,
+                    WelcomeRead::NotApplied | WelcomeRead::Refused | WelcomeRead::Unopened
+                ) {
+                    for room in targets.iter().filter(|g| g.call().is_none()) {
+                        let room = room.room();
+                        if let Some(r) = rt.rooms.get_mut(room).filter(|r| r.ask.is_some()) {
+                            r.ask_welcome_failed.insert(w.commit);
+                        }
+                    }
+                }
+                match read {
                     WelcomeRead::Joined => {
                         rt.welcomes_seen.insert(w.row);
-                        joined.extend(start_room);
+                        // It was added from one of its packages.
+                        for g in &targets {
+                            if let Some(r) = rt.rooms.get_mut(g.room()) {
+                                r.pool_full = None;
+                            }
+                        }
+                        joined.extend(start_in);
                     }
                     WelcomeRead::NotApplied => {
                         rt.welcomes_seen.insert(w.row);
@@ -2167,21 +2631,21 @@ impl MlsWire {
     /// a start are read first, in the ruled order: (a) the one whose cited
     /// Commit's `prev` and `further_prev` rows this node holds, (b) else the
     /// one whose cited Commit a held Commit by another committer names in
-    /// `prev`, (c) else the store's order. Each is returned with the room it
+    /// `prev`, (c) else the store's order. Each is returned with the group it
     /// starts in (none: it gives no start, or the read was of one Welcome).
     async fn window_order(
         &self,
         rt: &mut Rt,
         me: &str,
-        rooms: &[String],
+        targets: &[GroupRef],
         fresh: Vec<crate::store_port::mls::WelcomeRow>,
-    ) -> Vec<(crate::store_port::mls::WelcomeRow, Option<String>)> {
+    ) -> Vec<(crate::store_port::mls::WelcomeRow, Option<GroupRef>)> {
         if fresh.len() < 2 {
             return fresh.into_iter().map(|w| (w, None)).collect();
         }
         let mut keyed = Vec::with_capacity(fresh.len());
         for (i, w) in fresh.into_iter().enumerate() {
-            let key = self.start_key(rt, me, rooms, &w).await;
+            let key = self.start_key(rt, me, targets, &w).await;
             keyed.push((w, i, key));
         }
         keyed.sort_by_key(|(_, i, k)| match k {
@@ -2190,11 +2654,11 @@ impl MlsWire {
         });
         keyed
             .into_iter()
-            .map(|(w, _, k)| (w, k.map(|(room, ..)| room)))
+            .map(|(w, _, k)| (w, k.map(|(gref, ..)| gref)))
             .collect()
     }
 
-    /// Where the Welcome `w` gives this node a start: its room, whether this
+    /// Where the Welcome `w` gives this node a start: its group, whether this
     /// node holds the rows its cited Commit names in `prev`/`further_prev`,
     /// and whether a held Commit by another committer names that Commit in
     /// `prev`.
@@ -2202,35 +2666,40 @@ impl MlsWire {
         &self,
         rt: &mut Rt,
         me: &str,
-        rooms: &[String],
+        targets: &[GroupRef],
         w: &crate::store_port::mls::WelcomeRow,
-    ) -> Option<(String, bool, bool)> {
-        for room in rooms {
-            let gref = GroupRef::Chat { room: room.clone() };
+    ) -> Option<(GroupRef, bool, bool)> {
+        for gref in targets {
+            let room = gref.room();
             let gid = gref.group_id().ok()?;
             let seat = rt.rooms.get(room).and_then(|r| r.seat.clone())?;
             let Ok(mls) = unwrap_welcome(&seat.welcome_secret, &gid, me, &w.commit.0, &w.message)
             else {
                 continue;
             };
-            let Cited::Row(cited, missing, named) = self.cited_commit(&gref, &w.commit).await
-            else {
+            let Cited::Row(cited, missing, named) = self.cited_commit(gref, &w.commit).await else {
+                return None;
+            };
+            let RowParty::Is(committer) = self.party_at(&cited.row).await else {
                 return None;
             };
             // The cited Commit's tree, as the Welcome states it (a tree not
             // stated does not stand, Kernel 0.6.22): staged without counting,
             // as the Welcome is read once, in `open_welcome`.
-            let tree = self
-                .staged_tree(&gref, room, &mls, w, &cited.committer)
-                .await?;
+            let tree = self.staged_tree(gref, room, &mls, w, &committer).await?;
             let mut state = self.room_state(rt, room).await;
             state.trees.insert(w.commit, tree);
             let starts = self
                 .store
-                .mls_welcome_starts(room, MlsGroupSel::Chat, w, MlsTrees::Stated(&state))
+                .mls_welcome_starts(
+                    room,
+                    gref.persist_selector().ok()?.into(),
+                    w,
+                    MlsTrees::Stated(&state),
+                )
                 .await;
             return matches!(starts, Ok(MlsRead::Answer(true)))
-                .then(|| (room.clone(), missing.is_none(), named));
+                .then(|| (gref.clone(), missing.is_none(), named));
         }
         None
     }
@@ -2269,13 +2738,10 @@ impl MlsWire {
         None
     }
 
-    /// A second start in `room`, left unread: hold this node's sends on the
+    /// A second start in `gref`, left unread: hold this node's sends on the
     /// group it adopted and tell the host once.
-    async fn second_start(&self, rt: &mut Rt, room: &str) {
-        let chat = GroupRef::Chat {
-            room: room.to_owned(),
-        };
-        let r = match self.groups.open_existing(&chat).await {
+    async fn second_start(&self, rt: &mut Rt, gref: &GroupRef) {
+        let r = match self.groups.open_existing(gref).await {
             Ok(Some(g)) => {
                 self.starts_forked(rt, &g, StartsForkedCause::SecondStart)
                     .await
@@ -2294,8 +2760,15 @@ impl MlsWire {
     /// this node a start ([`Self::open_welcome`] reads that once its checks
     /// pass, before anything held changes). A line that moved on without this
     /// node, or the host event, never weakens a group it follows.
-    async fn replaceable(held: &RoomGroup) -> bool {
-        held.stranded().await || !held.is_active().await
+    ///
+    /// A device that asked to be added again gives its group up by that: its
+    /// vouch is withdrawn.
+    async fn replaceable(rt: &Rt, room: &str, held: &RoomGroup) -> bool {
+        rt.rooms
+            .get(room)
+            .is_some_and(|r| r.ask.as_ref().is_some_and(|a| a.placed))
+            || held.stranded().await
+            || !held.is_active().await
     }
 
     /// Make a checked candidate the room's group, where the group held (if
@@ -2313,12 +2786,15 @@ impl MlsWire {
         w: &crate::store_port::mls::WelcomeRow,
         now_world: u64,
     ) -> WelcomeRead {
+        let Ok(mark) = mark_key(&gref) else {
+            return WelcomeRead::Later(None);
+        };
         let Ok(held) = self.groups.open_existing(&gref).await else {
             self.bump(MLS_WIRE_STORE_UNAVAILABLE);
             return WelcomeRead::Later(None);
         };
         let replace = match &held {
-            Some(h) if !Self::replaceable(h).await => {
+            Some(h) if !Self::replaceable(rt, room, h).await => {
                 // A group this node follows refuses a second Welcome;
                 // the Welcome is read again if that changes.
                 return WelcomeRead::Later(None);
@@ -2329,12 +2805,7 @@ impl MlsWire {
         // The join row is owed from the moment the group is adopted: the
         // mark is written first, so a stop in between leaves a mark the next
         // round checks against the group held.
-        if self
-            .kv
-            .put(NS_JOIN_OWED, room.as_bytes(), &w.commit.0)
-            .await
-            .is_err()
-        {
+        if self.kv.put(NS_JOIN_OWED, &mark, &w.commit.0).await.is_err() {
             self.bump(MLS_WIRE_STORE_UNAVAILABLE);
             return WelcomeRead::Later(None);
         }
@@ -2349,7 +2820,11 @@ impl MlsWire {
             *seen = GroupSeen::default();
         }
         if let Some(r) = rt.rooms.get_mut(room) {
-            r.left = false;
+            r.set_left(gref.call(), false);
+        }
+        if gref.call().is_none() {
+            self.ask_over(rt, room).await;
+            self.not_lost(rt, room).await;
         }
         g.set_standing(Arc::clone(&self.standing) as _).await;
         if flag == 0 {
@@ -2366,12 +2841,7 @@ impl MlsWire {
         if self.kv.put(NS_WELCOME_DONE, &w.row.0, b"1").await.is_err() {
             self.bump(MLS_WIRE_STORE_UNAVAILABLE);
         }
-        if self
-            .kv
-            .put(NS_START, room.as_bytes(), &w.commit.0)
-            .await
-            .is_err()
-        {
+        if self.kv.put(NS_START, &mark, &w.commit.0).await.is_err() {
             self.bump(MLS_WIRE_STORE_UNAVAILABLE);
         }
         self.bump(MLS_WELCOME_OPENED);
@@ -2390,7 +2860,10 @@ impl MlsWire {
     /// A mark naming a Commit `g` does not hold is dropped (the adopt it was
     /// written for did not happen); one not placed is kept for next round.
     async fn place_join_row(&self, rt: &mut Rt, room: &str, g: &RoomGroup, now_world: u64) {
-        let joined = match self.kv.get(NS_JOIN_OWED, room.as_bytes()).await {
+        let Ok(mark) = mark_key(g.group_ref()) else {
+            return;
+        };
+        let joined = match self.kv.get(NS_JOIN_OWED, &mark).await {
             Ok(Some(v)) => <[u8; 32]>::try_from(v.as_slice()).ok().map(RowId),
             Ok(None) => return,
             Err(_) => {
@@ -2399,12 +2872,12 @@ impl MlsWire {
             }
         };
         let Some(joined) = joined else {
-            let _ = self.kv.delete(NS_JOIN_OWED, room.as_bytes()).await;
+            let _ = self.kv.delete(NS_JOIN_OWED, &mark).await;
             self.bump(MLS_JOIN_ROW_MARK_DROPPED);
             return;
         };
         if !g.stated_trees().await.contains_key(&joined.0) {
-            let _ = self.kv.delete(NS_JOIN_OWED, room.as_bytes()).await;
+            let _ = self.kv.delete(NS_JOIN_OWED, &mark).await;
             self.bump(MLS_JOIN_ROW_MARK_DROPPED);
             return;
         }
@@ -2413,7 +2886,7 @@ impl MlsWire {
             .await
         {
             Ok(_) => {
-                if self.kv.delete(NS_JOIN_OWED, room.as_bytes()).await.is_err() {
+                if self.kv.delete(NS_JOIN_OWED, &mark).await.is_err() {
                     self.bump(MLS_WIRE_STORE_UNAVAILABLE);
                 }
                 self.bump(MLS_JOIN_ROW_PLACED);
@@ -2436,7 +2909,7 @@ impl MlsWire {
                 // The door counts its own refusals; these two are the joiner's.
                 if matches!(
                     token,
-                    MLS_WELCOME_NOT_BY_COMMITTER | MLS_WELCOME_NOT_FOR_PACKAGE
+                    MLS_WELCOME_NOT_BY_COMMITTER | MLS_WELCOME_DOES_NOT_COUNT
                 ) {
                     self.bump(token);
                 }
@@ -2472,7 +2945,7 @@ impl MlsWire {
             for c in page.items {
                 listed.insert(c.row);
                 if c.prev == Some(*commit) {
-                    named_by.push(c.committer.clone());
+                    named_by.push(c.device.clone());
                 }
                 if c.row == *commit {
                     found = Some(c);
@@ -2492,8 +2965,35 @@ impl MlsWire {
             .chain(&c.further_prev)
             .find(|r| !listed.contains(r))
             .copied();
-        let named = named_by.iter().any(|by| *by != c.committer);
+        let named = named_by.iter().any(|by| *by != c.device);
         Cited::Row(Box::new(c), missing, named)
+    }
+
+    /// CC 5.1 / M13 items 2, 3, 5 and 6: whether the Welcome counts is the
+    /// Kernel's `welcome_counts`, read through the store over the candidate's
+    /// tree (`state`); edge keeps no reading of its own
+    /// (CIRISAI/CIRISConstitution#280 Q9). `None` where it counts.
+    async fn welcome_not_counted(
+        &self,
+        w: &crate::store_port::mls::WelcomeRow,
+        state: &MlsState,
+    ) -> Option<WelcomeRead> {
+        match self
+            .store
+            .mls_welcome_counts(w, MlsTrees::Stated(state))
+            .await
+        {
+            Ok(MlsRead::Answer(true)) => None,
+            Ok(MlsRead::Answer(false)) => Some(self.welcome_outcome(Outcome::Refused {
+                token: MLS_WELCOME_DOES_NOT_COUNT,
+                again: false,
+            })),
+            Ok(MlsRead::Waits(_)) => Some(WelcomeRead::Later(Some(MLS_WELCOME_WAITS_COUNT))),
+            Err(_) => {
+                self.bump(MLS_WIRE_STORE_UNAVAILABLE);
+                Some(WelcomeRead::Later(None))
+            }
+        }
     }
 
     /// Whether this node already joined a group from the Welcome `row` (kept
@@ -2510,12 +3010,12 @@ impl MlsWire {
         &self,
         rt: &mut Rt,
         me: &str,
-        rooms: &[String],
+        targets: &[GroupRef],
         w: &crate::store_port::mls::WelcomeRow,
         now_world: u64,
     ) -> WelcomeRead {
-        for room in rooms {
-            let gref = GroupRef::Chat { room: room.clone() };
+        for gref in targets {
+            let (gref, room) = (gref.clone(), gref.room());
             let Ok(gid) = gref.group_id() else {
                 return WelcomeRead::Later(None);
             };
@@ -2534,10 +3034,22 @@ impl MlsWire {
                 Cited::NotListed => return WelcomeRead::Later(Some(MLS_WELCOME_WAITS_COMMIT)),
                 Cited::Unavailable => return WelcomeRead::Later(None),
             };
-            if let Err(o) = joiner_concludes(w, &cited, None) {
+            if let Err(o) = joiner_concludes(w, &cited) {
                 return self.welcome_outcome(o);
             }
-            let committer = cited.committer.clone();
+            // The party the Welcome and the Commit it cites speak for: one
+            // device signed both, so one reading of each is one party, and a
+            // row that speaks for no party is refused.
+            let mut committer = String::new();
+            for r in [&cited.row, &w.row] {
+                match self.party_at(r).await {
+                    RowParty::Is(p) => committer = p,
+                    RowParty::None => return WelcomeRead::Refused,
+                    RowParty::Later => {
+                        return WelcomeRead::Later(Some(MLS_WELCOME_WAITS_COMMIT));
+                    }
+                }
+            }
             let prefix = {
                 let mut p = room.as_bytes().to_vec();
                 p.push(b'/');
@@ -2575,13 +3087,6 @@ impl MlsWire {
                         o => return self.welcome_outcome(o),
                     },
                 };
-                // A material key that names no row names no package the
-                // cited Commit can cite.
-                let package =
-                    <[u8; 32]>::try_from(&k[room.len() + 1..]).map_or(RowId([0; 32]), RowId);
-                if let Err(o) = joiner_concludes(w, &cited, Some(&package)) {
-                    return self.welcome_outcome(o);
-                }
                 // CC pre16 5.1: the Welcome gives this device a start (the one
                 // reading, [`StorePort::mls_welcome_starts`]), read once every
                 // check has passed and before anything held changes (staging
@@ -2591,6 +3096,9 @@ impl MlsWire {
                 // stated does not stand, Kernel 0.6.22 `Stands::core`).
                 let mut state = self.room_state(rt, room).await;
                 state.trees.insert(w.commit, candidate.joined_tree());
+                if let Some(read) = self.welcome_not_counted(w, &state).await {
+                    return read;
+                }
                 let sel = gref
                     .persist_selector()
                     .map_or(MlsGroupSel::Chat, MlsGroupSel::from);
@@ -2632,10 +3140,11 @@ impl MlsWire {
 
     // ---- the owed Commits ------------------------------------------------
 
-    /// The roster head every Commit names, or a wait (counted once per head).
+    /// The roster head a Commit names, or a wait (counted once). A Commit row has
+    /// room for one head; of several the lowest is named.
     fn roster_head(&self, rt: &mut Rt, room: &str) -> Option<RowId> {
         let r = rt.rooms.get_mut(room)?;
-        if let Some((h, _)) = &r.roster {
+        if let Some(h) = r.roster.as_ref().and_then(|(h, _)| h.first()) {
             return Some(*h);
         }
         if r.told_waits.insert(MLS_COMMIT_WAITS_ROSTER_HEAD) {
@@ -2670,7 +3179,7 @@ impl MlsWire {
         if now < due {
             return Ok(());
         }
-        let leaves: HashSet<String> = g.member_key_ids().await.into_iter().collect();
+        let leaves: HashSet<String> = g.leaves().await.into_iter().map(|l| l.member).collect();
         let still: Vec<String> = r
             .removals
             .iter()
@@ -2694,32 +3203,22 @@ impl MlsWire {
             self.bump(MLS_COMMIT_DEFERRED_TO_PROPOSER);
             return Ok(());
         }
-        let Some(head) = self.roster_head(rt, &room) else {
+        let Some(plan) = self.plan_commit(rt, g, Vec::new(), now, now_world).await? else {
             return Ok(());
         };
-        let intent = Intent {
-            room: room.clone(),
-            epoch: g.epoch().await.saturating_add(1),
-            head: row_hex(&head),
-            ..Intent::default()
+        let want = Want {
+            members: still.clone(),
+            renew: None,
         };
-        self.write_intent(g.slot(), &intent).await?;
-        let rc = match g.remove_members(&still).await {
-            Ok(rc) => rc,
-            Err(e) => {
-                self.drop_intent(g.slot(), intent.epoch).await;
-                return Err(e.into());
-            }
-        };
+        if !self.commit_planned(rt, g, want, plan, now_world).await? {
+            return Ok(());
+        }
         for _ in &still {
             self.bump(MLS_REMOVAL_COALESCED);
         }
-        {
-            let r = rt.rooms.get_mut(&room).expect("present");
-            r.removals.clear();
-            r.removal = None;
-        }
-        self.place(rt, g, intent, Some(&rc), now_world).await;
+        let r = rt.rooms.get_mut(&room).expect("present");
+        r.removals.clear();
+        r.removal = None;
         Ok(())
     }
 
@@ -2731,7 +3230,7 @@ impl MlsWire {
         now_world: u64,
     ) -> Result<(), MlsWireError> {
         let room = g.room_id().to_owned();
-        let leaves: HashSet<String> = g.member_key_ids().await.into_iter().collect();
+        let leaves: HashSet<String> = g.leaves().await.into_iter().map(|l| l.member).collect();
         let due: Vec<String> = match rt.rooms.get_mut(&room) {
             Some(r) => {
                 r.joins.retain(|m, _| !leaves.contains(m));
@@ -2759,15 +3258,10 @@ impl MlsWire {
                     continue;
                 }
             }
-            let Some(head) = self.roster_head(rt, &room) else {
+            if self.roster_head(rt, &room).is_none() {
                 return Ok(());
-            };
-            let wk = rt
-                .rooms
-                .get(&room)
-                .and_then(|r| r.joins.get(&member))
-                .and_then(|j| j.welcome_key.clone());
-            match self.pick_package(rt, g, &member, wk.as_deref()).await {
+            }
+            match self.pick_package(rt, g, &member, None).await {
                 Pick::Wait => {
                     if let Some(j) = rt
                         .rooms
@@ -2794,34 +3288,40 @@ impl MlsWire {
                 }
                 Pick::Use(used) => {
                     let (k, kp, key) = *used;
-                    let intent = Intent {
-                        room: room.clone(),
-                        epoch: g.epoch().await.saturating_add(1),
-                        head: row_hex(&head),
-                        spends: vec![row_hex(&k.row)],
-                        welcomes: vec![IntentWelcome {
-                            joiner: member.clone(),
-                            key: b64(key.as_bytes()),
-                            sent: false,
-                        }],
-                        ..Intent::default()
+                    let add = Added {
+                        member: member.clone(),
+                        k,
+                        kp,
+                        key,
                     };
-                    self.write_intent(g.slot(), &intent).await?;
-                    let rc = match g.add_member(&member, kp).await {
-                        Ok(rc) => rc,
-                        Err(e) => {
-                            self.drop_intent(g.slot(), intent.epoch).await;
-                            return Err(e.into());
+                    if self.add_now(rt, g, add, now, now_world).await? {
+                        if let Some(r) = rt.rooms.get_mut(&room) {
+                            r.joins.remove(&member);
                         }
-                    };
-                    if let Some(r) = rt.rooms.get_mut(&room) {
-                        r.joins.remove(&member);
                     }
-                    self.place(rt, g, intent, Some(&rc), now_world).await;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Commit the Add of one picked package. `false`: no Commit was made, and
+    /// the Add stays owed.
+    async fn add_now(
+        &self,
+        rt: &mut Rt,
+        g: &RoomGroup,
+        add: Added,
+        now: u64,
+        now_world: u64,
+    ) -> Result<bool, MlsWireError> {
+        match self.plan_commit(rt, g, vec![add], now, now_world).await? {
+            Some(plan) => {
+                self.commit_planned(rt, g, Want::default(), plan, now_world)
+                    .await
+            }
+            None => Ok(false),
+        }
     }
 
     /// The re-adds the host asked for: pick a package of the device (both
@@ -2830,28 +3330,38 @@ impl MlsWire {
         &self,
         rt: &mut Rt,
         g: &RoomGroup,
+        now: u64,
         now_world: u64,
     ) -> Result<(), MlsWireError> {
         let room = g.room_id().to_owned();
-        let leaves: HashSet<String> = g.member_key_ids().await.into_iter().collect();
-        let asked: Vec<String> = match rt.rooms.get_mut(&room) {
+        // Each device with a leaf here, and the member it is a device of.
+        let leaves: HashMap<String, String> = g
+            .leaves()
+            .await
+            .into_iter()
+            .map(|l| (l.device, l.member))
+            .collect();
+        let asked: Vec<(String, String)> = match rt.rooms.get_mut(&room) {
             Some(r) => {
-                // A member with no leaf here has nothing to re-add.
-                r.readds.retain(|m, _| leaves.contains(m));
-                r.readds.keys().cloned().collect()
+                // A device with no leaf here has nothing to re-add.
+                r.readds.retain(|d, _| leaves.contains_key(d));
+                r.readds
+                    .keys()
+                    .filter_map(|d| leaves.get(d).map(|m| (d.clone(), m.clone())))
+                    .collect()
             }
             None => return Ok(()),
         };
-        for member in asked {
-            let Some(head) = self.roster_head(rt, &room) else {
+        for (device, member) in asked {
+            if self.roster_head(rt, &room).is_none() {
                 return Ok(());
-            };
-            match self.pick_package(rt, g, &member, None).await {
+            }
+            match self.pick_package(rt, g, &member, Some(&device)).await {
                 Pick::Wait => {
                     if let Some(p) = rt
                         .rooms
                         .get_mut(&room)
-                        .and_then(|r| r.readds.get_mut(&member))
+                        .and_then(|r| r.readds.get_mut(&device))
                     {
                         p.waited = true;
                     }
@@ -2860,7 +3370,7 @@ impl MlsWire {
                     let told = rt
                         .rooms
                         .get_mut(&room)
-                        .and_then(|r| r.readds.get_mut(&member))
+                        .and_then(|r| r.readds.get_mut(&device))
                         .is_some_and(|p| std::mem::replace(&mut p.told_no_package, true));
                     if !told {
                         self.bump(MLS_ADD_NO_USABLE_KEY_PACKAGE);
@@ -2872,30 +3382,17 @@ impl MlsWire {
                 }
                 Pick::Use(used) => {
                     let (k, kp, key) = *used;
-                    let intent = Intent {
-                        room: room.clone(),
-                        epoch: g.epoch().await.saturating_add(1),
-                        head: row_hex(&head),
-                        spends: vec![row_hex(&k.row)],
-                        welcomes: vec![IntentWelcome {
-                            joiner: member.clone(),
-                            key: b64(key.as_bytes()),
-                            sent: false,
-                        }],
-                        ..Intent::default()
+                    let add = Added {
+                        member: member.clone(),
+                        k,
+                        kp,
+                        key,
                     };
-                    self.write_intent(g.slot(), &intent).await?;
-                    let rc = match g.readd_member(&member, kp).await {
-                        Ok(rc) => rc,
-                        Err(e) => {
-                            self.drop_intent(g.slot(), intent.epoch).await;
-                            return Err(e.into());
+                    if self.add_now(rt, g, add, now, now_world).await? {
+                        if let Some(r) = rt.rooms.get_mut(&room) {
+                            r.readds.remove(&device);
                         }
-                    };
-                    if let Some(r) = rt.rooms.get_mut(&room) {
-                        r.readds.remove(&member);
                     }
-                    self.place(rt, g, intent, Some(&rc), now_world).await;
                 }
             }
         }
@@ -2906,14 +3403,14 @@ impl MlsWire {
         &self,
         rt: &mut Rt,
         g: &RoomGroup,
+        now: u64,
         now_world: u64,
     ) -> Result<(), MlsWireError> {
         let room = g.room_id().to_owned();
         let Some(leaf) = rt.rooms.get(&room).and_then(|r| r.leaf.clone()) else {
             return Ok(());
         };
-        let half = leaf.valid_from + (leaf.valid_until.saturating_sub(leaf.valid_from)) / 2;
-        if now_world < half {
+        if now_world < leaf.half() {
             return Ok(());
         }
         if rt
@@ -2924,9 +3421,9 @@ impl MlsWire {
         {
             return Ok(());
         }
-        let Some(head) = self.roster_head(rt, &room) else {
+        if self.roster_head(rt, &room).is_none() {
             return Ok(());
-        };
+        }
         // No vouch row is placed until the Update can be made: the head
         // Commit must be placed for the Update to name its `prev`.
         if !g.head_placed().await {
@@ -2937,51 +3434,58 @@ impl MlsWire {
             }
             return Ok(());
         }
+        // Nor until the store says whose vouch has ended for it.
+        let Some(plan) = self.plan_commit(rt, g, Vec::new(), now, now_world).await? else {
+            return Ok(());
+        };
+        if self.own_leaf_over(rt, &room, &plan, true) {
+            return Ok(());
+        }
         let seat = rt
             .rooms
             .get(&room)
             .and_then(|r| r.seat.clone())
             .ok_or(MlsWireError::NoSeat)?;
-        let fresh = match rt.rooms.get_mut(&room).and_then(|r| r.fresh_leaf.take()) {
+        // A fresh leaf kept from a failed try is used while its own half term
+        // has not come.
+        let kept = rt
+            .rooms
+            .get_mut(&room)
+            .and_then(|r| r.fresh_leaf.take())
+            .filter(|l| now_world < l.half());
+        let fresh = match kept {
             Some(f) => f,
             None => self.mint_leaf(rt, &room, &seat, now_world).await?,
         };
-        let intent = Intent {
-            room: room.clone(),
-            epoch: g.epoch().await.saturating_add(1),
-            head: row_hex(&head),
-            ..Intent::default()
+        let want = Want {
+            members: Vec::new(),
+            renew: Some(fresh.clone()),
         };
-        let made = match self.write_intent(g.slot(), &intent).await {
-            Ok(()) => g
-                .renew_leaf(fresh.signer.clone(), &fresh.presentation)
-                .await
-                .map_err(MlsWireError::from),
-            Err(e) => Err(e),
-        };
-        let rc = match made {
-            Ok(rc) => rc,
-            Err(e) => {
-                self.drop_intent(g.slot(), intent.epoch).await;
-                self.bump(MLS_VOUCH_RENEWAL_FAILED);
-                if let Some(r) = rt.rooms.get_mut(&room) {
+        let made = self.commit_planned(rt, g, want, plan, now_world).await;
+        if !matches!(made, Ok(true)) {
+            let r = rt.rooms.get_mut(&room);
+            let taken = r.as_ref().is_some_and(|r| {
+                r.leaf
+                    .as_ref()
+                    .is_some_and(|l| l.vouch_row == fresh.vouch_row)
+            });
+            if let Some(r) = r.filter(|_| !taken) {
+                r.fresh_leaf = Some(fresh);
+                if made.is_err() {
                     let step = r.renew_retry.map_or(RENEW_RETRY_MIN_MS, |(_, s)| {
                         s.saturating_mul(2).min(RENEW_RETRY_MAX_MS)
                     });
                     r.renew_retry = Some((now_world.saturating_add(step), step));
-                    r.fresh_leaf = Some(fresh);
+                    self.bump(MLS_VOUCH_RENEWAL_FAILED);
                 }
-                return Err(e);
             }
-        };
-        self.save_leaf(&room, &fresh).await?;
+            return made.map(|_| ());
+        }
         if let Some(r) = rt.rooms.get_mut(&room) {
-            r.leaf = Some(fresh);
             r.renew_retry = None;
             r.told_waits.remove(MLS_VOUCH_RENEWAL_WAITS_HEAD);
         }
         self.bump(MLS_VOUCH_RENEWED);
-        self.place(rt, g, intent, Some(&rc), now_world).await;
         Ok(())
     }
 
@@ -3002,15 +3506,22 @@ impl MlsWire {
     }
 
     /// Place every Commit and Welcome the group still owes (after a restart, or
-    /// a put that waited).
-    async fn replay(&self, rt: &mut Rt, g: &RoomGroup, now_world: u64) {
+    /// a put that waited). `true`: the group is dropped ([`Self::lose_group`]).
+    /// It owed a Commit whose record does not read, and nothing else says what
+    /// that row must state, so the group could never make another.
+    async fn replay(&self, rt: &mut Rt, g: &RoomGroup, now_world: u64) -> bool {
         let Ok(list) = self.kv.list(NS_INTENT, g.slot().as_bytes()).await else {
-            return;
+            return false;
         };
+        let mut unreadable = false;
+        let mut read: HashSet<u64> = HashSet::new();
         for (k, v) in list {
             let Ok(intent) = serde_json::from_slice::<Intent>(&v) else {
+                let _ = self.kv.delete(NS_INTENT, &k).await;
+                unreadable = true;
                 continue;
             };
+            read.insert(intent.epoch);
             let owed = g
                 .unplaced_commits()
                 .await
@@ -3034,6 +3545,16 @@ impl MlsWire {
             self.bump(MLS_OUTBOX_REPLAYED);
             self.place(rt, g, intent, owed.as_ref(), now_world).await;
         }
+        let orphan = unreadable
+            && g.unplaced_commits()
+                .await
+                .iter()
+                .any(|c| !read.contains(&c.epoch()));
+        orphan
+            && self
+                .lose_group(rt, g.group_ref().room(), "an owed Commit's record")
+                .await
+                .is_ok()
     }
 
     /// Put the Commit row (keeping its signed statement first), mark it placed,
@@ -3075,8 +3596,7 @@ impl MlsWire {
         }
         if intent.commit_row.is_none() {
             let rc = rc.ok_or_else(|| MlsWireError::State("an owed Commit is gone".into()))?;
-            self.place_commit(rt, g, intent, rc, &seat, now_world)
-                .await?;
+            self.place_commit(rt, g, intent, rc, &seat).await?;
         }
         let commit_row = row_of_hex(intent.commit_row.as_deref().unwrap_or_default())?;
         if let Some(rc) = rc {
@@ -3142,7 +3662,6 @@ impl MlsWire {
         intent: &mut Intent,
         rc: &RoomCommit,
         seat: &MlsSeat,
-        now_world: u64,
     ) -> Result<(), MlsWireError> {
         let gref = g.group_ref().clone();
         let statement: Arc<[u8]> = if let Some(s) = &intent.statement {
@@ -3162,11 +3681,15 @@ impl MlsWire {
                     .iter()
                     .map(|s| row_of_hex(s))
                     .collect::<Result<_, _>>()?,
-                follows: Vec::new(),
+                follows: intent
+                    .follows
+                    .iter()
+                    .map(|s| row_of_hex(s))
+                    .collect::<Result<_, _>>()?,
                 group: gref.group_id()?,
                 call: gref.call_id(),
                 voice: seat.voice,
-                asserted_at_ms: now_world,
+                asserted_at_ms: intent.at,
             };
             let st = self.rows.sign_commit(seat.signer.as_ref(), &req).await?;
             intent.statement = Some(b64(&st));
@@ -3256,16 +3779,26 @@ fn material_read(blob: &[u8]) -> Option<(u8, u64, &[u8])> {
 /// names in `refs.further_prev` a Commit this node applied, and in
 /// `refs.prev` one it did not. It changes no group state: its one effect is
 /// the host event, told once per such row.
-/// The member this node is in `room` (its seat's signer), where it is seated.
-fn seat_iss(rt: &Rt, room: &str) -> Option<String> {
+/// Whether this node is seated in `room` by a room key (a private room).
+fn seated_private(rt: &Rt, room: &str) -> bool {
     rt.rooms
         .get(room)
         .and_then(|r| r.seat.as_ref())
-        .map(|s| s.signer.pen().iss)
+        .is_some_and(|s| matches!(s.voice, MlsVoice::Private(_)))
+}
+
+/// The device this node is in `room` (its seat's signing key), where it is
+/// seated: what a tree, a Commit's signer and a Welcome's joiner are compared
+/// with.
+fn seat_device(rt: &Rt, room: &str) -> Option<String> {
+    rt.rooms
+        .get(room)
+        .and_then(|r| r.seat.as_ref())
+        .map(|s| s.signer.pen().device)
 }
 
 /// CC v1.0-rc23-pre16 5.1, the narrowed second start's foreign-line cause:
-/// whether `rows` hold a Commit by a committer other than `me` that this node
+/// whether `rows` hold a Commit by a device other than `me` that this node
 /// has not applied, that does not descend from its start `start`, and that is
 /// not in the past of its start or of any Commit it applied (a branch its
 /// own line decided against). Its own walk of `prev` and `further_prev`.
@@ -3293,7 +3826,7 @@ fn foreign_line(start: RowId, me: &str, rows: &[CommitRow], applied: &HashSet<GR
     line.push(start);
     let line_past = past_of(&mut line);
     rows.iter().any(|c| {
-        c.committer != me
+        c.device != me
             && !applied.contains(&c.row.0)
             && !line_past.contains(&c.row)
             && !past_of(&mut vec![c.row]).contains(&start)
@@ -3371,62 +3904,45 @@ fn read_lines(
 /// What a joiner concludes about the Commit its Welcome cites (CC M13), read
 /// against the one tree the Welcome gives it and the rows it holds. It joins
 /// only where every item holds; it does not conclude that the Commits before
-/// the cited one stood. `package` is the joiner's KeyPackage row the Welcome
-/// opened under: `None` before any material is tried (the items that need it
-/// are read on the second call).
+/// the cited one stood. Read before any key material is used.
 ///
-/// Each item is one arm, so none is forgotten. Items (2), (5) and (6) wait on
-/// the pins and conclude nothing yet; (4) and (7) are the leaf door's, run on
+/// Each item is one arm, so none is forgotten. Items (2), (3), (5) and (6)
+/// are the Kernel's `welcome_counts`, read through the store in
+/// `open_welcome` over the candidate's tree; (4) and (7) are the leaf door's, run on
 /// the candidate in [`JoinCandidate::stage`](crate::rooms::mls::JoinCandidate).
 #[allow(clippy::match_same_arms)] // one arm per CC M13 item, so none is forgotten
 fn joiner_concludes(
     w: &crate::store_port::mls::WelcomeRow,
     cited: &CommitRow,
-    package: Option<&RowId>,
 ) -> Result<(), Outcome> {
     for item in JoinerItem::ALL {
         match item {
             // (1) One cited Commit, held and admitted (the store lists it),
             // whose committer signed the Welcome.
             JoinerItem::CitedBySigner => {
-                if cited.committer != w.committer {
+                if cited.device != w.device {
                     return Err(Outcome::Refused {
                         token: MLS_WELCOME_NOT_BY_COMMITTER,
                         again: false,
                     });
                 }
             }
-            // (2) Its `mls` equals the roster head's, and the joiner is seated
-            // at that head. Waits on the pin: the Kernel's `welcome_counts`
-            // (persist on Kernel 0.6.21, with the `mls` row member).
-            JoinerItem::SeatedAtHead => {}
-            // (3) It cites the joiner's KeyPackage. Edge's reading until the
-            // pin, where `welcome_counts` reads it: DELETE THIS ARM AT THE PIN
-            // so there is one reading.
-            JoinerItem::CitesPackage => {
-                if let Some(package) = package {
-                    if !cited.spends.contains(package) {
-                        return Err(Outcome::Refused {
-                            token: MLS_WELCOME_NOT_FOR_PACKAGE,
-                            again: false,
-                        });
-                    }
-                }
-            }
+            // (2) Its `mls` equals the roster head's and the joiner is seated
+            // at that head; (3) it cites the joiner's KeyPackage: the
+            // Kernel's `welcome_counts`, read in `open_welcome` once the
+            // candidate's tree is known.
+            JoinerItem::SeatedAtHead | JoinerItem::CitesPackage => {}
             // (4) The GroupInfo's signer leaf is that committer's vouched leaf:
             // the leaf door on the candidate, member = the committer.
             // (7) Every leaf of the joined tree has a vouch in force for the
             // room: the leaf door on every leaf of the candidate.
             JoinerItem::SignerLeafVouched | JoinerItem::EveryLeafVouched => {}
             // (5) The group id and suite are the ones the Commit's `mls`
-            // derives. The candidate's group id is checked against the room's
-            // today; the `mls` derivation waits on the `mls` row member
-            // (persist on Kernel 0.6.21).
-            JoinerItem::GroupAndSuite => {}
-            // (6) No leaf of a member whose removal is concluded in the past of
-            // the roster head, and none whose vouch's end is in the Commit's
-            // past. Waits on Kernel 0.6.21 (`mls_leaf_vouches` read at `at`).
-            JoinerItem::NoRemovedOrEndedLeaf => {}
+            // derives: the candidate's id against the room's (the door) and
+            // the store's `welcome_counts`. (6) No removed leaf, and none
+            // whose vouch's end is in the Commit's past: `welcome_counts`,
+            // and the door over every leaf read at the cited Commit (item 7).
+            JoinerItem::GroupAndSuite | JoinerItem::NoRemovedOrEndedLeaf => {}
         }
     }
     Ok(())
@@ -3532,6 +4048,20 @@ impl Outcome {
     }
 }
 
+/// Why a Commit row's message is not of the group its row states (CC 5.1
+/// P5:93), counted under the token returned: the group id in the message is
+/// not the one the row's `mls.gen`, `call` and room derive (the store lists a
+/// row under that group), or the row's suite is not the group's.
+fn row_disagrees(c: &CommitRow, gref: &GroupRef, group_id: &[u8; 32]) -> Option<&'static str> {
+    if !crate::rooms::mls::rows::commit_group_matches(&c.message, group_id) {
+        return Some(crate::store_port::mls::MLS_COMMIT_GROUP_MISMATCH);
+    }
+    if c.suite.is_some_and(|s| s != gref.suite()) {
+        return Some(crate::store_port::mls::MLS_COMMIT_SUITE_MISMATCH);
+    }
+    None
+}
+
 /// The [`Outcome`] of a group error, for a Commit (`welcome` false) or a
 /// Welcome.
 fn outcome_of(e: &RoomGroupError, welcome: bool) -> Outcome {
@@ -3554,6 +4084,9 @@ fn outcome_of(e: &RoomGroupError, welcome: bool) -> Outcome {
         RoomGroupError::LeafWaiting => Outcome::Waits(MLS_COMMIT_WAITS_LEAF),
         RoomGroupError::WelcomeRejected(_) => Outcome::Nothing(MLS_WELCOME_UNOPENED),
         RoomGroupError::CarriesEndedLeaf => Outcome::NotApplied(MLS_COMMIT_CARRIES_ENDED_LEAF),
+        RoomGroupError::AddNotCited => {
+            Outcome::NotApplied(crate::rooms::mls::group::MLS_COMMIT_ADD_NOT_CITED)
+        }
         RoomGroupError::Store(_) | RoomGroupError::ForkTableFull => {
             Outcome::Nothing(MLS_COMMIT_APPLY_DEFERRED)
         }

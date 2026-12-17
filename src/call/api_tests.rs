@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use super::*;
 use crate::call::auth::{BindingSigner, CodecToken};
 use crate::call::core::RosterMember;
-use crate::call::keys::{stream_key_name, FixedKeys};
+use crate::call::keys::FixedKeys;
 use crate::call::testkit::{composite, keys_for, room};
 use crate::call::types::{CallId, Class, CodecClass, Layer};
 
@@ -34,6 +34,8 @@ fn roster() -> Roster {
                 peer: PeerRef::new(n),
                 thumbprint: [*t; 32],
                 key: Box::new(composite(seed_of(n)).public_key().clone()),
+                device: Arc::from(*n),
+                member: Arc::from(*n),
             })
             .collect(),
     }
@@ -116,7 +118,7 @@ fn side(name: &str, keys: FixedKeys) -> (Side, CallDriver) {
         call_id: CallId([5; 32]),
         me: PeerRef::new(name),
         signer: Arc::new(composite(seed_of(name))) as Arc<dyn BindingSigner + Send + Sync>,
-        key: stream_key_name(&room(), &PeerRef::new(name), 1),
+        epoch: Some(1),
         roster: roster(),
         attendees: vec![PeerRef::new("alice"), PeerRef::new("bob")],
         relay: true,
@@ -152,7 +154,7 @@ fn spawn_pacer(call: &Call, mut rx: mpsc::UnboundedReceiver<PaceUnit>) {
 
 /// Alice and bob, joined and linked.
 async fn pair() -> (Side, Side) {
-    let keys = keys_for(&[("alice", 1), ("bob", 1)]);
+    let keys = keys_for(&[1]);
     let (mut a, da) = side("alice", keys.clone());
     let (mut b, db) = side("bob", keys);
     tokio::spawn(da.run());
@@ -269,7 +271,7 @@ async fn a_host_that_never_reads_stalls_nothing() {
 /// A refused publish says why, and ending the call ends the driver.
 #[tokio::test(start_paused = true)]
 async fn a_publish_without_the_key_is_refused_by_name_and_end_stops_the_driver() {
-    let keys = keys_for(&[("bob", 1)]);
+    let keys = keys_for(&[1]);
     let (mut a, da) = side("alice", keys);
     let handle = tokio::spawn(da.run());
     spawn_pacer(&a.call, a.pace_rx.take().unwrap());
@@ -326,7 +328,7 @@ fn start_of(name: &str) -> CallStart {
         call_id: CallId([5; 32]),
         me: PeerRef::new(name),
         signer: Arc::new(composite(seed_of(name))) as Arc<dyn BindingSigner + Send + Sync>,
-        key: stream_key_name(&room(), &PeerRef::new(name), 1),
+        epoch: Some(1),
         roster: roster(),
         attendees: vec![PeerRef::new("alice"), PeerRef::new("bob")],
         relay: true,
@@ -339,7 +341,7 @@ fn start_of(name: &str) -> CallStart {
 #[tokio::test(start_paused = true)]
 async fn control_send_to_a_full_link_queue_counts_busy_not_closed() {
     let ctl = Arc::new(SetCtl(std::sync::atomic::AtomicU8::new(1)));
-    let (ports, _prx) = ports_with(ctl.clone(), keys_for(&[("alice", 1), ("bob", 1)]));
+    let (ports, _prx) = ports_with(ctl.clone(), keys_for(&[1]));
     let (call, driver) = Call::join(start_of("alice"), ports, 1).unwrap();
     tokio::spawn(driver.run());
     call.link_event(LinkEvent::Up {
@@ -397,7 +399,7 @@ async fn control_send_to_a_full_link_queue_counts_busy_not_closed() {
 #[tokio::test(start_paused = true)]
 async fn a_full_driver_queue_names_which_input_was_shed() {
     let ctl = Arc::new(SetCtl(std::sync::atomic::AtomicU8::new(0)));
-    let (ports, _prx) = ports_with(ctl, keys_for(&[("alice", 1)]));
+    let (ports, _prx) = ports_with(ctl, keys_for(&[1]));
     // The driver is held and never run: nothing takes from the queue.
     let (call, _driver) = Call::join(start_of("alice"), ports, 1).unwrap();
     for _ in 0..COMMAND_QUEUE {

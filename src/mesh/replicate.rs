@@ -660,6 +660,13 @@ pub enum Event<'a> {
         /// The statement.
         statement_id: StatementId,
     },
+    /// The answer to `Action::Apply` when the limit on strangers' rows put
+    /// the row back. Its slot is freed; the peer offers it again on its next
+    /// pass, and it is wanted again then.
+    PutBack {
+        /// The statement.
+        statement_id: StatementId,
+    },
 }
 
 /// Something the caller must do, returned by [`PeerSession::on`].
@@ -721,7 +728,8 @@ pub enum Action {
     },
     /// Offer this statement to the store as received from the peer, and feed
     /// back `Event::Applied` (or `Event::NotRequired` when the caller's
-    /// required-set rule keeps a wanted row out of the store).
+    /// required-set rule keeps a wanted row out of the store, or
+    /// `Event::PutBack` when the limit on strangers' rows does).
     Apply {
         /// The row id the peer offered.
         row_id: RowId,
@@ -1686,7 +1694,11 @@ impl PeerSession {
             Event::LaneChanged => self.rewind(None, &mut a),
             Event::ReachGrew { people, keys } => self.on_reach_grew(&people, &keys, &mut a),
             Event::Advertise { entries, signers } => self.on_advertise(&entries, &signers, &mut a),
-            Event::NotRequired { statement_id } => self.on_not_required(statement_id, &mut a),
+            Event::NotRequired { statement_id } => {
+                count(&mut a, TOKEN_ROW_NOT_REQUIRED);
+                self.on_not_applied(statement_id);
+            }
+            Event::PutBack { statement_id } => self.on_not_applied(statement_id),
             Event::Offer { entries } => {
                 let es: Vec<frame::HaveEntry> = entries
                     .iter()
@@ -1925,8 +1937,8 @@ impl PeerSession {
         }
     }
 
-    fn on_not_required(&mut self, id: StatementId, a: &mut Vec<Action>) {
-        count(a, TOKEN_ROW_NOT_REQUIRED);
+    /// A wanted row did not go to the store: free its slot.
+    fn on_not_applied(&mut self, id: StatementId) {
         let Some(w) = self.wanted.get_mut(&id) else {
             return;
         };

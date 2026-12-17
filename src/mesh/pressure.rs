@@ -82,6 +82,12 @@ pub const TOKEN_SUSPEND_CLOSES_CUT: &str = "mesh_node_suspend_closes_cut";
 pub const TOKEN_SUSPEND_STOP_LATE: &str = "mesh_node_suspend_stop_late";
 /// Count: `resume` was called.
 pub const TOKEN_RESUMED: &str = "mesh_node_resumed";
+/// The host said the network changed, and the connections were made anew.
+pub const TOKEN_NETWORK_CHANGED: &str = "mesh_node_network_changed";
+/// The host said so again inside the gap: one more run follows at its end.
+pub const TOKEN_NETWORK_COALESCED: &str = "mesh_node_network_coalesced";
+/// Links closed because they ran over a connection of the old network.
+pub const TOKEN_NETWORK_LINKS_CLOSED: &str = "mesh_node_network_links_closed";
 /// Count: a link that came up while suspended was closed (a wait: the peer
 /// dials again after resume).
 pub const TOKEN_LINK_CLOSED_SUSPENDED: &str = "mesh_node_link_closed_suspended";
@@ -206,6 +212,10 @@ impl LinkLayer for GuardedLayer {
             .await
     }
 
+    fn state_dir(&self) -> Option<std::path::PathBuf> {
+        self.inner.state_dir()
+    }
+
     fn own_destination(&self) -> [u8; 16] {
         self.inner.own_destination()
     }
@@ -280,12 +290,20 @@ impl LinkLayer for GuardedLayer {
         self.inner.path_of(link, peer)
     }
 
+    fn dials_direct(&self, destination: [u8; 16]) -> bool {
+        self.inner.dials_direct(destination)
+    }
+
     async fn suspend_transport(&self) {
         self.inner.suspend_transport().await;
     }
 
     async fn resume_transport(&self) {
         self.inner.resume_transport().await;
+    }
+
+    async fn network_changed(&self) -> Vec<LinkHandle> {
+        self.inner.network_changed().await
     }
 }
 

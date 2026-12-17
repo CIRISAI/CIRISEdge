@@ -189,6 +189,7 @@ fn cfg(s: &N, prefer: Vec<[u8; 16]>, clock: Option<Arc<dyn Clock>>) -> MeshConfi
             offers: None,
             rewants: None,
             finals: None,
+            strangers: None,
             pulse: None,
             replicate: ReplicateConfig {
                 // Nothing is advertised again on a timer: a row reaches the

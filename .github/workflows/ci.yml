@@ -46,6 +46,10 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps --features "transport-reticulum mesh-harness test-anchor"
+      - name: cargo doc (rooms-mls, warnings are errors)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --features "transport-reticulum mesh-harness test-anchor rooms-mls"
       - name: the token list matches the source
         run: python3 -I tools/token_list.py check
 
@@ -66,6 +70,10 @@ jobs:
           key: test
       - name: cargo test --lib
         run: cargo test --lib --features "transport-reticulum mesh-harness test-anchor"
+      # The MLS room and call groups (src/rooms/mls, src/mesh/wire/mls*) build
+      # only with rooms-mls; without this step none of their tests runs.
+      - name: cargo test --lib (rooms-mls)
+        run: cargo test --lib --features "transport-reticulum mesh-harness test-anchor rooms-mls"
 
   license-audit:
     name: cargo deny (license + advisories)
@@ -112,6 +120,14 @@ jobs:
         run: >-
           cargo ndk -t arm64-v8a -t x86_64 --platform 24 build --lib
           --features transport-reticulum
+      # Phones hold leaves (people join, not infrastructure): openmls and
+      # libcrux must build for them.
+      - name: cargo ndk build with rooms-mls (arm64-v8a, x86_64)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: >-
+          cargo ndk -t arm64-v8a -t x86_64 --platform 24 build --lib
+          --features "transport-reticulum rooms-mls"
 
   ios:
     name: ios cross-build (test only)
@@ -130,3 +146,7 @@ jobs:
         run: cargo build --lib --target aarch64-apple-ios --features transport-reticulum
       - name: cargo build (simulator)
         run: cargo build --lib --target aarch64-apple-ios-sim --features transport-reticulum
+      - name: cargo build with rooms-mls (device)
+        run: cargo build --lib --target aarch64-apple-ios --features "transport-reticulum rooms-mls"
+      - name: cargo build with rooms-mls (simulator)
+        run: cargo build --lib --target aarch64-apple-ios-sim --features "transport-reticulum rooms-mls"

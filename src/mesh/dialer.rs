@@ -54,9 +54,11 @@
 //!    jitter of plus or minus 20 percent from a seeded xorshift. Only a link
 //!    that stayed attributed for `stable_ms` forgives the failure count; one
 //!    that dies sooner counts as a failure and backs off further each time, so
-//!    a flapping peer is not redialled about once a second. A preferred destination is retried forever;
-//!    another is given up on after 8 consecutive failures until it is heard
-//!    or wanted again (hearing it does not skip a pending delay).
+//!    a flapping peer is not redialled about once a second. A preferred
+//!    destination is retried forever, and one the host named itself
+//!    ([`DialEvent::KeepPeer`]: a contact, a contact code) until the host
+//!    unwants it. Any other is given up on after 8 consecutive failures until
+//!    it is heard or wanted again (hearing it does not skip a pending delay).
 //! 4. **Capacity.** At `max_links`, an announced destination is not dialled.
 //!    A wanted or preferred one is, and when its link is attributed the link
 //!    least recently wanted and not preferred is closed to make room, never
@@ -289,6 +291,12 @@ pub enum DialEvent {
         /// Who.
         destination: [u8; 16],
     },
+    /// [`Self::WantPeer`] by the host itself, for a node it named (a contact,
+    /// a contact code): retried for as long as the host does not unwant it.
+    KeepPeer {
+        /// Who.
+        destination: [u8; 16],
+    },
     /// The layer above no longer wants a link to this node (a removed
     /// contact, a room left). A link it has stays until it closes or is
     /// evicted; it is then redialled only under the announced rule.
@@ -378,6 +386,13 @@ pub enum DialEvent {
         /// Now.
         now_ms: u64,
     },
+    /// The links of the old network were closed, and the connections are made
+    /// anew. As [`Self::NetworkChanged`], with no gap of its own: the node asks
+    /// at most once per such gap, and a wake just before must not swallow it.
+    NetworkMoved {
+        /// Now.
+        now_ms: u64,
+    },
     /// Time passed.
     Tick {
         /// Now.
@@ -461,6 +476,8 @@ pub enum DialAction {
 struct Peer {
     prefer: bool,
     wanted: bool,
+    /// The host named it: never given up on.
+    keep: bool,
     touch: u64,
     req_seq: u64,
     fails: u32,
@@ -491,6 +508,7 @@ impl Peer {
         Self {
             prefer,
             wanted: false,
+            keep: false,
             touch: seq,
             req_seq: seq,
             fails: 0,
@@ -651,9 +669,16 @@ impl Dialer {
                 self.heard(destination, true, &mut out);
             }
             DialEvent::WantPeer { destination } => self.want(destination, &mut out),
+            DialEvent::KeepPeer { destination } => {
+                self.want(destination, &mut out);
+                if let Some(p) = self.peers.get_mut(&destination) {
+                    p.keep = true;
+                }
+            }
             DialEvent::UnwantPeer { destination } => {
                 if let Some(p) = self.peers.get_mut(&destination) {
                     p.wanted = false;
+                    p.keep = false;
                 }
             }
             DialEvent::NoAnchor {
@@ -731,6 +756,16 @@ impl Dialer {
                 self.change_pending = true;
             }
             DialEvent::NetworkChanged { now_ms } => {
+                self.now = now_ms;
+                let gap = self.cfg.network_min_gap_ms;
+                if self
+                    .last_network
+                    .is_none_or(|l| now_ms >= l.saturating_add(gap))
+                {
+                    self.network_changed(&mut out);
+                }
+            }
+            DialEvent::NetworkMoved { now_ms } => {
                 self.now = now_ms;
                 self.network_changed(&mut out);
             }
@@ -873,7 +908,7 @@ impl Dialer {
             .peers
             .iter()
             .filter(|(_, p)| !p.prefer && !p.in_flight && !p.raw && p.linked == 0)
-            .min_by_key(|(_, p)| (p.held, p.wanted, p.touch))
+            .min_by_key(|(_, p)| (p.keep, p.held, p.wanted, p.touch))
             .map(|(d, _)| *d);
         match victim {
             Some(d) => {
@@ -1035,7 +1070,7 @@ impl Dialer {
         let now = self.now;
         if let Some(p) = self.peers.get_mut(&dest) {
             p.fails = fails;
-            if !p.prefer && fails >= GIVE_UP_AFTER {
+            if !p.prefer && !p.keep && fails >= GIVE_UP_AFTER {
                 p.dropped = true;
                 out.push(DialAction::Count { token: GIVEN_UP });
             } else {
@@ -1326,13 +1361,6 @@ impl Dialer {
 
     fn network_changed(&mut self, out: &mut Vec<DialAction>) {
         if self.parked {
-            return;
-        }
-        let gap = self.cfg.network_min_gap_ms;
-        if self
-            .last_network
-            .is_some_and(|l| self.now < l.saturating_add(gap))
-        {
             return;
         }
         self.last_network = Some(self.now);

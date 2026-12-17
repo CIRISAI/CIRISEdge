@@ -1,6 +1,6 @@
 //! Node-level witnesses for the call, through `Mesh::start` and `MeshHandle`
 //! (never through the wire file directly): members on `MemNet` and `MemStore`,
-//! each with its own room-key store read through `RoomsKeys`, the real media
+//! call groups that are a table the nodes share (`GroupHub`), the real media
 //! endpoints and link seals, the node's one pacer, and the runtime's own
 //! routing of `Frame::Call` and its two-second retry of a waiting start.
 //!
@@ -42,7 +42,6 @@ use tokio::time::Instant;
 
 use async_trait::async_trait;
 use ciris_crypto::composite::CompositeSigningKey;
-use ciris_crypto::xwing::XWingSecretKey;
 
 use super::{
     ckt_urn, learn, sha, AttributedLink, IdRule, LinkOut, MemStore, NodeRoute, PeerKeys, RowId,
@@ -51,11 +50,9 @@ use super::{
 use crate::call::api::{Clock as _, TokioClock};
 use crate::call::auth::{CodecMap, CodecToken, Framing, StreamKind};
 use crate::call::core::{Roster, RosterMember};
-use crate::call::keys::RoomsKeys;
+use crate::call::group::doubles::GroupHub;
 use crate::call::send::MediaFrame;
-use crate::call::types::{
-    CallId, CodecClass, KeyName as CallKeyName, Layer, LayerPolicy, ReceivedFrame, StreamId,
-};
+use crate::call::types::{CallId, CodecClass, Layer, LayerPolicy, ReceivedFrame, StreamId};
 use crate::mesh::frame::Frame;
 use crate::mesh::handshake::StaticDecap as _;
 use crate::mesh::node::{Mesh, MeshHandle};
@@ -63,8 +60,6 @@ use crate::mesh::wire::call::{
     token as call_token, CallWireConfig, CallWireError, JoinOutcome, JoinSpec, MemberVerdict,
     RoomMembers, WireEvent,
 };
-use crate::rooms::keys::{KeyName as RoomsKeyName, RecipientKey, RoomId, Rooms};
-use crate::rooms::store::MemoryRoomStateStore;
 use crate::store_port::Audience;
 use crate::store_port::{PeerRef, PortError};
 use std::collections::BTreeSet;
@@ -184,9 +179,6 @@ fn thumb(name: &str) -> [u8; 32] {
 /// One person: a node's spec, its room-key store and its store's answers.
 struct Person {
     s: Spec,
-    rooms: Arc<Rooms>,
-    sk: XWingSecretKey,
-    pk: RecipientKey,
     table: Arc<Table>,
 }
 
@@ -212,8 +204,10 @@ pub(crate) struct Cast {
     /// The call's clock, one for the whole cast so source times agree.
     pub(crate) clock: Arc<TokioClock>,
     people: Vec<Person>,
+    /// The call groups the nodes share.
+    hub: GroupHub,
     pub(crate) meshes: Vec<MeshHandle>,
-    pub(crate) _net: crate::mesh::link::mem::MemNet,
+    pub(crate) net: crate::mesh::link::mem::MemNet,
 }
 
 impl Cast {
@@ -227,8 +221,9 @@ impl Cast {
         Self {
             clock,
             people: Vec::new(),
+            hub: GroupHub::new(),
             meshes,
-            _net: net,
+            net,
         }
     }
 }
@@ -242,78 +237,26 @@ fn roster(people: &[Person], who: &[usize]) -> Roster {
                 peer: people[i].s.me.clone(),
                 thumbprint: thumb(people[i].s.name),
                 key: Box::new(composite(people[i].s.name).public_key().clone()),
+                device: Arc::from(&*people[i].s.me.0),
+                member: Arc::from(&*people[i].s.me.0),
             })
             .collect(),
     }
 }
 
-fn call_key(p: &Person, epoch: u64) -> CallKeyName {
-    CallKeyName {
-        room: Arc::from(ROOM),
-        minter: p.s.me.clone(),
-        epoch,
-    }
-}
-
-/// `minter` mints its key `epoch` and grants it to each of `to` (not itself).
-async fn mint_grant(people: &[Person], minter: usize, epoch: u64, to: &[usize]) {
-    let m = &people[minter];
-    let (name, handle) = m
-        .rooms
-        .mint(&RoomId(ROOM.into()), &m.s.me.0, epoch, 0)
-        .await
-        .unwrap();
-    for &j in to {
-        if j == minter {
-            continue;
-        }
-        let wrapped = m
-            .rooms
-            .grant_to_room_key(&handle, &people[j].pk.0)
-            .await
-            .unwrap()
-            .wrapped_dek;
-        people[j]
-            .rooms
-            .install_room_grant(&name, &wrapped, &people[j].sk, 0)
-            .await
-            .unwrap();
-    }
-}
-
-fn holds(p: &Person, minter: &Person, epoch: u64) -> bool {
-    p.rooms.holds(&RoomsKeyName {
-        room: RoomId(ROOM.into()),
-        minter: minter.s.me.0.to_string(),
-        epoch,
-    })
-}
-
 /// Build and start the nodes. `names` are all nodes; `prefer[i]` is the index
 /// node `i` dials; `apart` are pairs that cannot reach each other; `members`
-/// are the indices on the room's roster, each granted every member's epoch 1
-/// key except `withhold` as `(minter, to)`; `with_call[i]` gives node `i` a
+/// are the indices on the room's roster and in every call group from its first
+/// epoch on; `with_call[i]` gives node `i` a
 /// call wire.
 async fn cast(
     names: &[&'static str],
     prefer: &[Option<usize>],
     apart: &[(usize, usize)],
     members: &[usize],
-    withhold: &[(usize, usize)],
     with_call: &[bool],
 ) -> Cast {
-    cast_with(
-        names,
-        prefer,
-        apart,
-        members,
-        withhold,
-        with_call,
-        false,
-        &[],
-        &[],
-    )
-    .await
+    cast_with(names, prefer, apart, members, with_call, false, &[], &[]).await
 }
 
 #[allow(clippy::too_many_arguments)] // a test fixture's knobs
@@ -322,7 +265,6 @@ async fn cast_with(
     prefer: &[Option<usize>],
     apart: &[(usize, usize)],
     members: &[usize],
-    withhold: &[(usize, usize)],
     with_call: &[bool],
     shaping: bool,
     media_off: &[usize],
@@ -333,7 +275,6 @@ async fn cast_with(
         prefer,
         apart,
         members,
-        withhold,
         with_call,
         shaping,
         media_off,
@@ -351,7 +292,6 @@ async fn cast_full(
     prefer: &[Option<usize>],
     apart: &[(usize, usize)],
     members: &[usize],
-    withhold: &[(usize, usize)],
     with_call: &[bool],
     shaping: bool,
     media_off: &[usize],
@@ -363,7 +303,6 @@ async fn cast_full(
         prefer,
         apart,
         members,
-        withhold,
         with_call,
         shaping,
         media_off,
@@ -382,13 +321,44 @@ async fn cast_build(
     prefer: &[Option<usize>],
     apart: &[(usize, usize)],
     members: &[usize],
-    withhold: &[(usize, usize)],
     with_call: &[bool],
     shaping: bool,
     media_off: &[usize],
     shaped_only: &[usize],
     provisional_max: Option<usize>,
     bulk: bool,
+) -> Cast {
+    cast_tuned(
+        names,
+        prefer,
+        apart,
+        members,
+        with_call,
+        shaping,
+        media_off,
+        shaped_only,
+        provisional_max,
+        bulk,
+        |_, _, _| {},
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // a test fixture's knobs
+/// [`cast_build`], with `tune` run on each node's configuration before any
+/// node starts.
+async fn cast_tuned(
+    names: &[&'static str],
+    prefer: &[Option<usize>],
+    apart: &[(usize, usize)],
+    members: &[usize],
+    with_call: &[bool],
+    shaping: bool,
+    media_off: &[usize],
+    shaped_only: &[usize],
+    provisional_max: Option<usize>,
+    bulk: bool,
+    tune: impl Fn(&crate::mesh::link::mem::MemNet, &[Person], &mut crate::mesh::node::MeshConfig),
 ) -> Cast {
     let net = crate::mesh::link::mem::MemNet::new(61);
     let mut people = Vec::new();
@@ -399,24 +369,11 @@ async fn cast_build(
             0x90 + u8::try_from(i).unwrap(),
             keys_of(0x11 * (u8::try_from(i).unwrap() + 1)),
         );
-        let sk = XWingSecretKey::generate().unwrap();
-        let pk = RecipientKey::of(&sk);
-        let rooms = Arc::new(
-            Rooms::open_store(Arc::new(MemoryRoomStateStore::new()))
-                .await
-                .unwrap(),
-        );
         let table = Arc::new(Table {
             verdicts: StdMutex::new(HashMap::new()),
             no_read: AtomicBool::new(false),
         });
-        people.push(Person {
-            s,
-            rooms,
-            sk,
-            pk,
-            table,
-        });
+        people.push(Person { s, table });
     }
     for i in 0..people.len() {
         for j in 0..people.len() {
@@ -454,14 +411,8 @@ async fn cast_build(
             );
         }
     }
-    for &m in members {
-        let to: Vec<usize> = members
-            .iter()
-            .copied()
-            .filter(|t| !withhold.contains(&(m, *t)))
-            .collect();
-        mint_grant(&people, m, 1, &to).await;
-    }
+    let devices: Vec<&str> = members.iter().map(|&m| &*people[m].s.me.0).collect();
+    let hub = GroupHub::founded_with(&devices);
     let clock = Arc::new(TokioClock::new(1_700_000_000_000));
     let mut meshes = Vec::new();
     for (i, p) in people.iter().enumerate() {
@@ -495,21 +446,23 @@ async fn cast_build(
         if with_call[i] {
             cfg.wire.call = Some(CallWireConfig {
                 me: p.s.me.clone(),
-                keys: Arc::new(RoomsKeys(Arc::clone(&p.rooms))),
                 members: p.table.clone(),
                 signer: Arc::new(composite(p.s.name)),
                 clock: clock.clone(),
                 // A fixed seed: the tree controller's choices do not depend on the OS.
                 seed: Some(u64::try_from(i).unwrap() + 1),
+                groups: Some(hub.node(&p.s.me.0)),
             });
         }
+        tune(&net, &people, &mut cfg);
         meshes.push(Mesh::start(cfg).await.unwrap());
     }
     Cast {
         clock,
         people,
+        hub,
         meshes,
-        _net: net,
+        net,
     }
 }
 
@@ -517,12 +470,15 @@ fn net_partition(net: &crate::mesh::link::mem::MemNet, a: &Spec, b: &Spec) {
     net.partition(a.dest, b.dest, true);
 }
 
+const CALL: CallId = CallId([7; 32]);
+
 fn join_spec(people: &[Person], i: usize, who: &[usize]) -> JoinSpec {
     let r = roster(people, who);
     JoinSpec {
         room: Arc::from(ROOM),
-        call_id: CallId([7; 32]),
-        key: call_key(&people[i], 1),
+        call_id: CALL,
+        opened: who.first() == Some(&i),
+        signer: None,
         attendees: r.members.iter().map(|m| m.peer.clone()).collect(),
         roster: r,
         relay: true,
@@ -744,7 +700,6 @@ async fn node_two_members_a_call_carries_the_publishers_chunks_under_the_publish
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
     )
     .await;
@@ -793,36 +748,24 @@ async fn node_two_members_a_call_carries_the_publishers_chunks_under_the_publish
         n.windows(2).all(|w| w[1] == w[0] + 1),
         "in order, none lost: {n:?}"
     );
-    // B holds A's key, and A's chunks were never opened under B's own.
-    assert!(holds(b, a, 1) && holds(b, b, 1));
     assert_eq!(count(&c.meshes[1], "call_key_not_held"), 0);
 
-    // A rolls to epoch 2 and grants it to B.
-    mint_grant(&c.people, 0, 2, &[1]).await;
-    c.meshes[0]
-        .call()
-        .unwrap()
-        .use_call_key(call_key(a, 2))
-        .unwrap();
+    // The group's next epoch, which both hold.
+    c.hub.advance(CALL, None);
     let got = talk_until(&c, 0, sa, 1, 3, 40, |f| f.epoch == 2).await;
-    assert!(got.len() >= 3, "B was handed epoch 2");
+    assert!(got.len() >= 3, "B opens epoch 2");
     assert!(got.iter().all(|f| f.publisher == a.s.me));
 
-    // A rolls to epoch 3 and does not grant it: B waits, by name, and is handed
-    // nothing at epoch 3.
-    mint_grant(&c.people, 0, 3, &[]).await;
-    c.meshes[0]
-        .call()
-        .unwrap()
-        .use_call_key(call_key(a, 3))
-        .unwrap();
+    // The one after, whose Commit does not reach B: B waits, by name, and is
+    // handed nothing at epoch 3. (A seals at it two seconds on.)
+    c.hub.advance(CALL, Some(&b.s.me.0));
     let before = count(&c.meshes[1], "call_key_not_held");
     // A negative: 6 s of virtual time (150 frames) in which nothing may
     // arrive, far past the 250 ms a granted epoch took above.
     let got = talk_until(&c, 0, sa, 1, 1, 6, |f| f.epoch == 3).await;
     assert!(got.is_empty(), "no frame at an epoch B holds no key for");
     assert!(count(&c.meshes[1], "call_key_not_held") > before);
-    assert!(!holds(b, a, 3));
+    assert!(c.hub.seed(CALL, &b.s.me.0, 3).is_none());
     stop(c).await;
 }
 
@@ -837,7 +780,6 @@ async fn node_a_non_members_frames_are_refused_and_its_start_is_refused_by_name(
         &[Some(1), None, Some(0)],
         &[],
         &[0, 1],
-        &[],
         &[true, true, true],
     )
     .await;
@@ -912,7 +854,6 @@ async fn node_on_the_real_adapters_answer_a_call_start_is_the_named_wait() {
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
     )
     .await;
@@ -969,7 +910,6 @@ async fn node_three_members_the_far_member_hears_through_the_relay_that_holds_no
         &[Some(1), None, Some(1)],
         &[(0, 2)],
         &[0, 1, 2],
-        &[(0, 1)],
         &[true, true, true],
     )
     .await;
@@ -1001,10 +941,6 @@ async fn node_three_members_the_far_member_hears_through_the_relay_that_holds_no
         vec![c.people[1].s.me.clone()],
         "C has a link to B only"
     );
-    assert!(
-        !holds(&c.people[1], &c.people[0], 1),
-        "B holds no key of A's"
-    );
     assert_eq!(
         c.meshes[1].call().unwrap().call_frames_waiting(),
         (0, 0),
@@ -1024,7 +960,6 @@ async fn node_a_call_rides_its_own_media_link_beside_a_shaped_identity_link() {
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
         true,
         &[],
@@ -1083,7 +1018,6 @@ async fn node_the_media_link_closes_after_the_call_ends() {
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
     )
     .await;
@@ -1124,7 +1058,6 @@ async fn node_a_failed_bulk_dial_never_falls_back_onto_shaped_frames() {
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
         true,
         &[1],
@@ -1169,7 +1102,6 @@ async fn node_a_bulk_open_before_the_agreement_is_held_not_refused() {
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[false, false],
         true,
         &[],
@@ -1301,7 +1233,6 @@ async fn node_a_peer_with_no_media_plane_is_called_over_its_unshaped_identity_li
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
         false,
         &[1],
@@ -1335,7 +1266,6 @@ async fn node_a_bulk_open_from_a_stranger_is_refused_at_open() {
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
     )
     .await;
@@ -1368,7 +1298,6 @@ async fn node_a_shaped_only_node_holds_no_call() {
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, false],
     )
     .await;
@@ -1417,7 +1346,6 @@ async fn node_a_call_toward_a_shaped_only_peer_is_refused_by_name_at_the_caller(
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
         true,
         &[],
@@ -1520,7 +1448,6 @@ async fn node_a_room_member_gets_the_media_link_while_the_standing_read_is_unava
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
     )
     .await;
@@ -1560,7 +1487,6 @@ async fn node_a_peer_on_the_roster_is_dialled_though_the_store_says_its_node_key
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
     )
     .await;
@@ -1595,7 +1521,6 @@ async fn node_a_peer_not_on_the_roster_is_not_dialled() {
         &[Some(1), None, Some(0)],
         &[],
         &[0, 1],
-        &[],
         &[true, true, true],
     )
     .await;
@@ -1640,7 +1565,6 @@ async fn node_a_media_open_from_a_peer_not_on_the_call_is_refused_at_open() {
         &[Some(1), None, Some(0)],
         &[],
         &[0, 1],
-        &[],
         &[true, true, true],
     )
     .await;
@@ -1661,7 +1585,6 @@ async fn node_a_media_open_from_a_peer_not_on_the_call_is_refused_at_open() {
             .unwrap();
     }
     // Xavier holds a key of his own for the call he believes he is in.
-    mint_grant(&c.people, 2, 1, &[]).await;
     c.people[2].table.set(
         &c.people[2].s.me,
         MemberVerdict::Member {
@@ -1712,7 +1635,6 @@ async fn node_a_media_open_from_a_peer_the_lagging_roster_names_later_is_held_th
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
     )
     .await;
@@ -1793,7 +1715,6 @@ async fn node_end_call_alone_delivers_the_signed_end_to_the_other_member() {
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
     )
     .await;
@@ -1850,7 +1771,6 @@ async fn node_a_rejoin_over_a_held_media_link_carries_media_both_ways() {
             &[Some(1), None],
             &[],
             &[0, 1],
-            &[],
             &[true, true],
         )
         .await;
@@ -1917,7 +1837,6 @@ async fn node_a_link_held_before_its_peer_joined_the_roster_is_taken_in_when_the
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
         false,
         &[0, 1],
@@ -1965,23 +1884,22 @@ async fn node_a_link_held_before_its_peer_joined_the_roster_is_taken_in_when_the
     stop(c).await;
 }
 
-/// Would catch a call start in a room with no epoch key that fails deep in
-/// key derivation: it is refused at the start by one token, before any link is
-/// asked for.
+/// Would catch a call start in a room this device has no seat in (so no key)
+/// that fails later, with a link already asked for: it is refused at the start
+/// by one token.
 #[tokio::test(start_paused = true)]
-async fn node_a_call_start_in_a_room_with_no_epoch_key_is_refused_by_name() {
+async fn node_a_call_start_in_a_room_without_a_seat_is_refused_by_name() {
     let c = cast(
         &["alice", "bob"],
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
     )
     .await;
     attributed(&c, &[(0, 1)]).await;
-    let mut spec = join_spec(&c.people, 0, &[0, 1]);
-    spec.key.epoch = 99; // never minted: the room has no key at this epoch
+    c.hub.without_seat(&c.people[0].s.me.0);
+    let spec = join_spec(&c.people, 0, &[0, 1]);
     let e = c.meshes[0].call().unwrap().join(spec).await.unwrap_err();
     assert_eq!(e.token(), "call_room_has_no_key");
     assert!(count(&c.meshes[0], "call_room_has_no_key") >= 1);
@@ -2000,7 +1918,6 @@ async fn node_provisional_media_links_are_capped_and_refused_over_the_cap() {
         &[None, Some(0), Some(0)],
         &[],
         &[0, 1, 2],
-        &[],
         &[true, true, true],
         false,
         &[],
@@ -2218,7 +2135,6 @@ async fn node_a_call_and_bulk_replication_share_the_plane_one_link() {
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
         true,
         &[],
@@ -2303,7 +2219,6 @@ async fn node_a_bulk_agreement_after_the_link_is_up_starts_the_session() {
         &[Some(1), None],
         &[],
         &[],
-        &[],
         &[false, false],
         true,
         &[],
@@ -2368,7 +2283,6 @@ async fn node_a_running_call_hears_the_pacer_budget_and_emits_target_bitrate() {
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
     )
     .await;
@@ -2493,7 +2407,6 @@ async fn tier_changes_are_readable_from_the_mesh_handle_with_cause() {
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[false, false],
     )
     .await;
@@ -2581,7 +2494,6 @@ async fn node_suspend_ends_a_running_call_with_a_backgrounded_word_and_it_stays_
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
     )
     .await;
@@ -2672,7 +2584,6 @@ async fn node_a_call_start_while_suspended_is_refused_by_name() {
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
     )
     .await;
@@ -2707,7 +2618,6 @@ async fn node_a_start_waiting_for_the_store_is_dropped_by_suspend_and_not_starte
         &[Some(1), None],
         &[],
         &[0, 1],
-        &[],
         &[true, true],
     )
     .await;
@@ -2733,3 +2643,6 @@ async fn node_a_start_waiting_for_the_store_is_dropped_by_suspend_and_not_starte
     assert_eq!(a.call_reach().await.unwrap_err(), CallWireError::NoCall);
     stop(c).await;
 }
+
+#[path = "wire_witness_call_move.rs"]
+mod moves;

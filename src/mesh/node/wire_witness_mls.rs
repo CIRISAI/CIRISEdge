@@ -21,9 +21,12 @@ use super::tests::{config, spec};
 use super::*;
 use crate::mesh::driver::ManualClock;
 use crate::mesh::link::mem::MemNet;
-use crate::mesh::wire::mls::tests::{room, roster, world, Node, NodeDoor, Signer, World};
+use crate::mesh::wire::mls::tests::{
+    break_group_state, room, roster, seated, world, Node, NodeDoor, Signer, World,
+};
 use crate::mesh::wire::mls::{
-    MlsOut, MlsSeat, MlsWireConfig, MLS_REMOVAL_COALESCED, MLS_VOUCH_RENEWED,
+    MlsOut, MlsSeat, MlsWireConfig, MLS_GROUP_STATE_UNREADABLE, MLS_REMOVAL_COALESCED,
+    MLS_VOUCH_RENEWED,
 };
 use crate::rooms::mls::leaf::LeafDoorPort;
 use crate::rooms::mls::test_support::NOW;
@@ -61,7 +64,11 @@ fn seat(name: &str) -> MlsSeat {
 }
 
 async fn lone(name: &'static str) -> Lone {
-    let w = world();
+    lone_over(world(), name, Arc::new(MemoryRoomStateStore::new())).await
+}
+
+/// `name`'s node started over the sealed state `kv` it left.
+async fn lone_over(w: World, name: &'static str, kv: Arc<MemoryRoomStateStore>) -> Lone {
     let net = MemNet::new(5);
     let s = spec(&net, name, 0xc1);
     s.store.mls_by(w.store());
@@ -69,7 +76,7 @@ async fn lone(name: &'static str) -> Lone {
     let clock = Arc::new(ManualClock::with_wall(0, i64::try_from(NOW).unwrap()));
     let mut cfg = config(&s, s.layer.clone(), vec![]);
     cfg.clock = Arc::clone(&clock) as Arc<dyn Clock>;
-    cfg.wire.room_state = Some(Arc::new(MemoryRoomStateStore::new()));
+    cfg.wire.room_state = Some(kv);
     cfg.wire.mls = Some(MlsWireConfig::new(
         Arc::clone(&w.door) as Arc<dyn LeafDoorPort>
     ));
@@ -774,6 +781,36 @@ async fn node_mls_two_running_nodes_hold_one_chat_group_through_join_restart_and
     b.mesh.shutdown(Duration::from_secs(2)).await;
 }
 
+/// Would catch: a node that does not start, or a seat that is not installed,
+/// because the state it kept of a room's group no longer reads; a device that
+/// then never comes back. Bob's node starts over such bytes, asks to be added
+/// again, and alice's next Commit brings it back.
+#[tokio::test]
+async fn node_mls_starts_over_an_unreadable_group_state_and_is_added_back() {
+    let town = world();
+    let (alice, mut others) = seated(&town, &["bob"]).await;
+    let bob = others.pop().unwrap();
+    town.seat_devices(&["alice", "bob"]);
+    break_group_state(&bob.kv).await;
+    let kv = Arc::clone(&bob.kv);
+    drop(bob);
+    let mut l = lone_over(town, "bob", kv).await;
+    l.next("the ask", |e| matches!(e, MlsOut::AskPlaced { .. }))
+        .await;
+    assert!(!l.holds_chat().await, "the broken state counts as none");
+    assert_eq!(
+        l.mesh.mls().unwrap().counted(MLS_GROUP_STATE_UNREADABLE),
+        1,
+        "told once"
+    );
+    alice.tick(0).await;
+    l.mesh.store_changed();
+    l.next("joined", |e| matches!(e, MlsOut::Joined { .. }))
+        .await;
+    assert_eq!(alice.members().await, ["alice", "bob"]);
+    l.done().await;
+}
+
 /// Would catch a runtime that wakes on its own announce: a round that placed
 /// rows bumps the node's change count once, and that bump alone runs no
 /// further full round (it would read the store again for nothing).
@@ -870,11 +907,17 @@ async fn node_mls_admissions_are_read_once_per_read_gap() {
     let _a = joined(&mut l).await;
     let f0 = l.rounds().0;
     let t0 = tokio::time::Instant::now();
+    // The count before the burst's last change: a full round ending after it
+    // read the last change or runs while a later one is owed. Taken after the
+    // burst instead, a loaded host could finish the last read round before
+    // the count is taken, and no further round would ever come.
+    let mut before_last = f0;
     for _ in 0..50 {
+        before_last = l.rounds().0;
         l.mesh.store_changed();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    l.full_round().await;
+    l.full_round_since(before_last).await;
     let elapsed = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
     let rounds = l.rounds().0 - f0;
     assert!(
@@ -883,3 +926,6 @@ async fn node_mls_admissions_are_read_once_per_read_gap() {
     );
     l.done().await;
 }
+
+#[path = "wire_witness_mls_call.rs"]
+mod call;

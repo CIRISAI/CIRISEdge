@@ -30,13 +30,15 @@
 //! group's id is recomputed from the room the vouch names and compared with the
 //! group's own (`mls_group_not_of_room`).
 //!
-//! # Q-P-4 / Q-V-3 (open): who turns a presented statement into a `VerifiedRow`
+//! # Who turns a presented statement into a `VerifiedRow` (Q-P-4 / Q-V-3)
 //!
-//! Verifying a presentation (its signature under a key the reader resolved, and
-//! that its one disclosure opens an element of `leaves`) is not edge's to do and
-//! no persist or verify function does it for a presentation that did not arrive
-//! through the door. It is one named seam, [`LeafDoorPort::verified`], which
-//! the host supplies. Nothing in this module checks a signature.
+//! [`LeafDoorPort::verified`] is the one seam. Its reading of the statement is
+//! [`crate::store_port::mls::read_vouch`]: Verify's `verify_row_statement`
+//! under a key directory, and the key the row verified under. Edge ships the production port
+//! ([`super::store_door::StoreDoor`]) over the store, which supplies the
+//! directory (persist's held key records) and the vouch's end read at the
+//! door's anchor; a host supplies none of it. Nothing in this module checks a
+//! signature itself.
 
 use ciris_crypto::composite::CompositePublicKey;
 use ciris_verify_core::edition2::leaf_vouch::{check_leaf_at_door, LeafDoor, LeafVouchRefusal};
@@ -162,6 +164,9 @@ pub struct VouchEnd {
 pub struct VouchSigner {
     /// The signer's composite public key.
     pub key: CompositePublicKey,
+    /// That key's own reference: the device the leaf is. The row's `iss` is
+    /// the member it is a device of (CC 2.6.1.7).
+    pub device: String,
     /// The signer's key record carries `room`.
     pub room_key: bool,
 }
@@ -183,6 +188,7 @@ pub struct VouchSigner {
 /// that Commit's instant. At the pin this is persist's
 /// `mls_leaf_vouches(room, leaf_key, at)`: the entry for this vouch's row,
 /// `NotLive` being `ended`, and the row's asserted instant `at_ms`.
+#[async_trait::async_trait]
 pub trait LeafDoorPort: Send + Sync {
     /// The vouching row of `presentation` as the statement reader verified it,
     /// its end as read at `at`, and the key it verified under.
@@ -210,11 +216,31 @@ pub trait LeafDoorPort: Send + Sync {
     /// Count one refusal under its token. Nothing by default.
     fn count(&self, _token: &'static str) {}
 
+    /// Read what [`Self::verified`] answered [`DoorRead::Waiting`] for because
+    /// it was not read yet: a port whose reads are asynchronous (the store's)
+    /// answers a sync miss with a wait, notes it, and reads it here. `true`
+    /// where an answer was read that was not held before, so the caller runs
+    /// its round again; a port that reads synchronously has nothing to read.
+    async fn prime(&self) -> bool {
+        false
+    }
+
     /// Tests: how many times `token` was counted, where the port keeps count.
     #[cfg(test)]
     fn counted(&self, _token: &str) -> usize {
         0
     }
+}
+
+/// Who a leaf is: the member its vouch speaks for, and that member's device.
+/// A roster seats members; a tree, and the store's readings of one, hold
+/// devices (CC 5.1: "A member's leaf is one per device").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeafWho {
+    /// The device: the reference of the key that signed the vouch.
+    pub device: String,
+    /// The member: the party that key speaks for.
+    pub member: String,
 }
 
 /// The group a leaf is being admitted to.
@@ -226,14 +252,24 @@ pub struct DoorGroup<'a> {
     pub call: Option<&'a CallId>,
     /// The group's own id.
     pub group_id: &'a [u8],
+    /// The group's suite, as its roster head states it (`mls.suite`): a leaf
+    /// signs under it, and a vouch for another suite is `leaf_vouch_other_leaf`.
+    pub suite: u64,
+    /// The classical suite's stop the release states (CC 5.1), or none.
+    pub classical_stop_ms: Option<u64>,
 }
+
+/// The classical suite's stop this release states (CC 5.1: "The release
+/// states the instant"; Verify's `classical_leaf_stop_ms(roll)`). `None`: no
+/// stop yet. The 47.5 release states it with the 0xF04D roll (W9).
+pub const CLASSICAL_STOP_MS: Option<u64> = None;
 
 /// Check one leaf at the room's door.
 ///
 /// `member` is who the leaf is said to be (the one that published a
 /// KeyPackage, the committer a row names); `None` reads it from the vouch's own
 /// signer, which leaves `leaf_vouch_not_by_member` unreachable for that leaf.
-/// Returns the member the leaf is. `at` is where the vouch's end and term
+/// Returns who the leaf is. `at` is where the vouch's end and term
 /// are read ([`DoorAt`]).
 ///
 /// Refusals are counted on `port` under their tokens (and under
@@ -249,7 +285,7 @@ pub fn check_leaf(
     leaf_key: &[u8],
     member: Option<&str>,
     at: DoorAt,
-) -> Result<String, RoomGroupError> {
+) -> Result<LeafWho, RoomGroupError> {
     let refuse = |r: LeafVouchRefusal| {
         port.count(leaf_refusal_token(r));
         port.count(MLS_LEAF_REFUSED);
@@ -264,24 +300,20 @@ pub fn check_leaf(
         Err(DoorRead::Refused(r)) => return Err(refuse(r)),
     };
     let who = member.unwrap_or(&row.iss).to_owned();
-    // A leaf key that is not 32 bytes is no key the vouch names.
-    let Ok(key) = <[u8; 32]>::try_from(leaf_key) else {
-        return Err(refuse(LeafVouchRefusal::OtherLeaf));
-    };
+    // The leaf key goes to Verify's door at its own width: 32 bytes under
+    // 0x004D, 1984 under 0xF04D; the door tells another width apart.
     let entry = check_leaf_at_door(
         Some(&row),
         &LeafDoor {
             room: group.room,
-            leaf_key: &key,
-            suite: u64::from(super::CIPHERSUITE_ID),
+            leaf_key,
+            suite: group.suite,
             signer: &signer.key,
             signer_is_room_key: signer.room_key,
             member: &who,
             now_ms: end.at_ms,
             withdrawn: end.ended,
-            // Scratch pin: edge states no classical stop yet (Verify's
-            // `classical_leaf_stop_ms` is CC's policy; not wired).
-            classical_stop_ms: None,
+            classical_stop_ms: group.classical_stop_ms,
         },
     )
     .map_err(refuse)?;
@@ -290,7 +322,10 @@ pub fn check_leaf(
         port.count(MLS_GROUP_NOT_OF_ROOM);
         return Err(RoomGroupError::GroupNotOfRoom);
     }
-    Ok(who)
+    Ok(LeafWho {
+        device: signer.device,
+        member: who,
+    })
 }
 
 #[cfg(test)]
@@ -513,6 +548,8 @@ mod tests {
                 room: &room,
                 call: None,
                 group_id: &right,
+                suite: u64::from(crate::rooms::mls::CIPHERSUITE_ID),
+                classical_stop_ms: None,
             },
             Some(&p),
             &key,
@@ -526,6 +563,8 @@ mod tests {
                 room: &room,
                 call: None,
                 group_id: &[0u8; 32],
+                suite: u64::from(crate::rooms::mls::CIPHERSUITE_ID),
+                classical_stop_ms: None,
             },
             Some(&p),
             &key,
@@ -653,6 +692,13 @@ mod tests {
     async fn a_lapsed_leaf_that_renews_its_leaf_is_accepted() {
         let (a, door_a) = founder().await;
         let (mat_b, kp_b) = t_mint("bob").unwrap();
+        let p_b = presentation_of(kp_b.leaf_node().credential()).unwrap();
+        let key_b: [u8; 32] = kp_b
+            .leaf_node()
+            .signature_key()
+            .as_slice()
+            .try_into()
+            .unwrap();
         let add_b = a.add_member("bob", kp_b).await.unwrap();
         let door_b = TestDoor::new(ROOM);
         let b = RoomGroup::join(
@@ -666,6 +712,10 @@ mod tests {
         .await
         .unwrap();
         joined(&b, &add_b).await;
+        // Bob's own vouch runs on: a Commit that kept his ended leaf is refused.
+        let mut runs_on = spec("bob", &room_ref(ROOM), key_b);
+        runs_on.until = NOW + 5_000_000;
+        door_b.register(&p_b, runs_on);
         // Alice's vouch has lapsed at B's door; she holds a fresh one for a new leaf key.
         door_b
             .now
@@ -692,5 +742,117 @@ mod tests {
             apply(&b, &rot).await.unwrap(),
             CommitApplyOutcome::Applied(_)
         ));
+    }
+
+    // ---- Verify's leaf door cases, through edge's door ------------------
+
+    /// Verify's `leaf_vouch_suites_v1.json` (sha256 pinned), copied whole.
+    const SUITES: &str = include_str!("vectors/leaf_vouch_suites_v1.json");
+    const SUITES_SHA256: &str = "5496b0a36637a26c517d65df1f0abec17454e4f7b7e691269c84642076abaa90";
+
+    /// A port that reads the case's statement as the production door does
+    /// ([`crate::store_port::mls::read_vouch`] under the held keys) and takes
+    /// the vouch's end and instant from the case.
+    struct VectorPort {
+        held: std::collections::BTreeMap<
+            ciris_verify_core::edition2::Digest32,
+            ciris_crypto::composite::CompositePublicKey,
+        >,
+        room_key: bool,
+        end: VouchEnd,
+    }
+
+    impl LeafDoorPort for VectorPort {
+        fn verified(
+            &self,
+            presentation: &[u8],
+            _at: DoorAt,
+        ) -> Result<(VerifiedRow, VouchEnd, VouchSigner), DoorRead> {
+            use crate::store_port::mls::{read_vouch, MlsDoorRead};
+            match read_vouch(presentation, &self.held) {
+                Ok((row, key)) => Ok((
+                    row,
+                    self.end,
+                    VouchSigner {
+                        device: ciris_verify_core::edition2::identity_ref(
+                            &ciris_verify_core::edition2::thumbprint(&key),
+                        ),
+                        key,
+                        room_key: self.room_key,
+                    },
+                )),
+                Err(MlsDoorRead::Refused(r)) => Err(DoorRead::Refused(r)),
+                Err(_) => Err(DoorRead::Waiting),
+            }
+        }
+    }
+
+    /// W1: every one of Verify's 30 leaf-door cases, 0x004D and 0xF04D, read
+    /// through edge's statement reader and [`check_leaf`], gives Verify's
+    /// answer. Would catch: edge's door narrowing a leaf key to 32 bytes, a
+    /// suite or a stop fixed in edge instead of the group's, or the reader
+    /// that turns a presentation into a row disagreeing with Verify's.
+    #[test]
+    fn verifys_leaf_door_cases_pass_edges_door() {
+        use ciris_crypto::composite::CompositeSigningKey;
+        use ciris_verify_core::edition2::room::mls_group_id;
+        use serde_json::Value as J;
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            hex::encode(Sha256::digest(SUITES.as_bytes())),
+            SUITES_SHA256
+        );
+        let f: J = serde_json::from_str(SUITES).unwrap();
+        let cases = f["leaf_door"].as_array().unwrap();
+        assert_eq!(cases.len(), 30);
+        for c in cases {
+            let id = c["id"].as_str().unwrap();
+            let held = c["held_key_seeds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| {
+                    let n = u8::try_from(n.as_u64().unwrap()).unwrap();
+                    let k = CompositeSigningKey::from_seeds(&[n; 32], &[n.wrapping_add(100); 32]);
+                    (
+                        ciris_verify_core::edition2::thumbprint(k.public_key()),
+                        k.public_key().clone(),
+                    )
+                })
+                .collect();
+            let port = VectorPort {
+                held,
+                room_key: c["signer_is_room_key"].as_bool().unwrap(),
+                end: VouchEnd {
+                    ended: c["withdrawn"].as_bool().unwrap(),
+                    at_ms: c["now_ms"].as_u64().unwrap(),
+                },
+            };
+            let room = c["room"].as_str().unwrap();
+            let gid = mls_group_id(room, 0).unwrap();
+            let presentation = c["statement_hex"]
+                .as_str()
+                .map(|h| LeafPresentation::new(hex::decode(h).unwrap()));
+            let leaf_key = hex::decode(c["leaf_key_hex"].as_str().unwrap()).unwrap();
+            let got = match check_leaf(
+                &port,
+                &DoorGroup {
+                    room,
+                    call: None,
+                    group_id: &gid,
+                    suite: c["suite"].as_u64().unwrap(),
+                    classical_stop_ms: c["classical_stop_ms"].as_u64(),
+                },
+                presentation.as_ref(),
+                &leaf_key,
+                Some(c["member"].as_str().unwrap()),
+                DoorAt::Now,
+            ) {
+                Ok(_) => "ok",
+                Err(RoomGroupError::LeafRefused(r)) => r.token(),
+                Err(e) => panic!("{id}: {e:?}"),
+            };
+            assert_eq!(got, c["expect"].as_str().unwrap(), "{id}");
+        }
     }
 }

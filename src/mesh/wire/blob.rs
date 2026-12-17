@@ -2866,8 +2866,8 @@ impl BlobWireTask {
         let (known, later) = split_wants(next, &asked);
         let wants = merge_wants(self.live_wants(to, frame), known);
         let (go, rest) = split_wants(wants, &answer.go);
-        let (no_receipt, waits) = split_wants(rest, &answer.no_receipt);
-        if let Some(f) = waits {
+        let (no_receipt, held) = split_wants(rest, &answer.no_receipt);
+        if let Some(f) = held {
             self.count(if answer.unanswered {
                 STORE_WAIT
             } else {

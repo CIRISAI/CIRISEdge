@@ -537,6 +537,60 @@ async fn resume_kicks_coalesce_to_one_per_peer_and_lane() {
     }
 }
 
+/// Would catch a node that dials in a storm when the host reports every flap of
+/// the network, or that loses the last report: five calls in a row run once at
+/// once and once more at the end of the ten seconds, and replication goes on.
+/// Nothing had changed, and nothing is lost by it.
+#[tokio::test(start_paused = true)]
+async fn network_changes_in_a_row_run_once_and_once_more_at_the_end_of_the_gap() {
+    let p = pair().await;
+    step(&p.clock, 500).await;
+    for _ in 0..5 {
+        p.ma.network_changed().await;
+    }
+    assert_eq!(total(&p.ma, "mesh_node_network_changed"), 1);
+    assert_eq!(total(&p.ma, "mesh_node_network_coalesced"), 4);
+    put(&p.a, &p.ma, b"after-a-change").await;
+    until(&p.clock, "the row reaches b", 5_000, || async {
+        holds(&p.b, b"after-a-change").await
+    })
+    .await;
+    step(&p.clock, 60_000).await;
+    assert_eq!(
+        total(&p.ma, "mesh_node_network_changed"),
+        2,
+        "the last call was carried out, and nothing after it"
+    );
+    put(&p.a, &p.ma, b"after-the-last").await;
+    until(&p.clock, "the row reaches b", 5_000, || async {
+        holds(&p.b, b"after-the-last").await
+    })
+    .await;
+    assert_eq!(p.ma.peers().len(), 1, "one link to the peer");
+    for m in [p.ma, p.mb] {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
+/// Would catch a network change that wakes a suspended node, at once or from
+/// the end of the gap.
+#[tokio::test(start_paused = true)]
+async fn a_network_change_does_nothing_on_a_suspended_node() {
+    let p = pair().await;
+    step(&p.clock, 500).await;
+    p.ma.network_changed().await;
+    p.ma.network_changed().await;
+    assert!(p.ma.suspend(Duration::from_secs(5)).await);
+    p.ma.network_changed().await;
+    let before = starts(&p.ma);
+    step(&p.clock, 60_000).await;
+    assert_eq!(total(&p.ma, "mesh_node_network_changed"), 1);
+    assert_eq!(starts(&p.ma), before);
+    for m in [p.ma, p.mb] {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
 /// Would catch a lever that is not documented, a tier that sheds more than
 /// its row of the table, or a Normal that does not restore: each tier returns
 /// its ServiceTier, sets exactly its levers, never touches an identity row,

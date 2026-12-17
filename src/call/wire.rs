@@ -10,7 +10,7 @@
 //! ```text
 //! off  len  field
 //! 0    32   stream_id
-//! 32   8    epoch         the room key's epoch number
+//! 32   8    epoch         the call group's epoch
 //! 40   8    chunk_seq     (from 0 in each epoch)
 //! 48   1    codec_id      0x01 scalable, 0x04 temporal-layered, 0xFF opaque
 //! 49   1    spatial
@@ -74,6 +74,9 @@ const KIND_REFUSE: u8 = 0x05;
 const KIND_SHED: u8 = 0x06;
 const KIND_OFFER: u8 = 0x07;
 const KIND_STAMP: u8 = 0x08;
+const KIND_HELLO: u8 = 0x09;
+/// [`Hello`]'s flag: the sender holds a leaf of the group it names.
+const HELLO_MEMBER: u8 = 0x01;
 
 /// Why a chunk or a control message was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -149,7 +152,7 @@ impl WireError {
 pub struct ChunkHeader {
     /// The stream the chunk belongs to.
     pub stream: StreamId,
-    /// The epoch of the room key the chunk is sealed under.
+    /// The epoch of the call group the chunk is sealed at.
     pub epoch: u64,
     /// The chunk's number in its epoch, from 0.
     pub seq: u64,
@@ -603,6 +606,61 @@ fn write_frame(f: &CallFrame<'_>, out: &mut Vec<u8>) -> Result<(), WireError> {
     Ok(())
 }
 
+/// Kind 0x09, the call hello. Each end of a link says which call group it is in
+/// before the link becomes a leg of a call. The sender is the link's attributed
+/// peer, so the frame names no device. A sender that holds no leaf yet asks with
+/// it to be let in.
+///
+/// It is between the two ends of a link and is never forwarded, so it is no
+/// [`CallFrame`]: the call core and the relay tree never see one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hello {
+    /// The call group's id.
+    pub group: [u8; 32],
+    /// The newest epoch the sender opens media of; 0 while it opens none.
+    pub epoch: u64,
+    /// The sender holds a leaf of the group.
+    pub member: bool,
+}
+
+impl Hello {
+    /// The message: `ver || kind || group || epoch_be8 || flags`.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(43);
+        prefix(&mut out, KIND_HELLO);
+        out.extend_from_slice(&self.group);
+        out.extend_from_slice(&self.epoch.to_be_bytes());
+        out.push(if self.member { HELLO_MEMBER } else { 0 });
+        out
+    }
+
+    /// The hello in `bytes`; `None` where the message is of another kind.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Result<Self, WireError>> {
+        match bytes {
+            [CALL_VERSION, KIND_HELLO, body @ ..] => Some(Self::body(body)),
+            _ => None,
+        }
+    }
+
+    fn body(body: &[u8]) -> Result<Self, WireError> {
+        let mut cur = Reader { rest: body };
+        let (group, epoch, flags) = (cur.array32()?, cur.u64()?, cur.u8()?);
+        if flags & !HELLO_MEMBER != 0 {
+            return Err(WireError::FieldInvalid { field: "flags" });
+        }
+        if !cur.rest.is_empty() {
+            return Err(WireError::TrailingBytes);
+        }
+        Ok(Self {
+            group,
+            epoch,
+            member: flags & HELLO_MEMBER != 0,
+        })
+    }
+}
+
 /// Decode exactly one control message from the whole buffer.
 #[allow(clippy::too_many_lines)] // one arm per kind, in wire order, in one place
 pub fn decode(bytes: &[u8]) -> Result<CallFrame<'_>, WireError> {
@@ -761,6 +819,44 @@ mod tests {
 
     fn sid(n: u8) -> StreamId {
         StreamId([n; 32])
+    }
+
+    /// Would catch: a hello whose layout moves; one read with an unknown flag, cut
+    /// short or with bytes left over; one taken for a message of the call core.
+    #[test]
+    fn a_hello_is_43_bytes_and_read_whole_or_not_at_all() {
+        for member in [false, true] {
+            let h = Hello {
+                group: [7; 32],
+                epoch: 0x0102_0304_0506_0708,
+                member,
+            };
+            let b = h.encode();
+            assert_eq!(b.len(), 43);
+            assert_eq!(b[..2], [CALL_VERSION, 0x09]);
+            assert_eq!(b[2..34], [7; 32]);
+            assert_eq!(b[34..42], [1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(b[42], u8::from(member));
+            assert_eq!(Hello::decode(&b), Some(Ok(h)));
+            for n in 2..b.len() {
+                assert!(matches!(Hello::decode(&b[..n]), Some(Err(_))), "{n} bytes");
+            }
+            let mut flag = b.clone();
+            flag[42] |= 0x02;
+            assert_eq!(
+                Hello::decode(&flag),
+                Some(Err(WireError::FieldInvalid { field: "flags" }))
+            );
+            let mut long = b.clone();
+            long.push(0);
+            assert_eq!(Hello::decode(&long), Some(Err(WireError::TrailingBytes)));
+            assert!(decode(&b).is_err(), "the call core reads no hello");
+        }
+        for f in all_frames() {
+            let mut b = Vec::new();
+            encode(&f, &mut b).unwrap();
+            assert_eq!(Hello::decode(&b), None);
+        }
     }
 
     fn xorshift(state: &mut u64) -> u64 {

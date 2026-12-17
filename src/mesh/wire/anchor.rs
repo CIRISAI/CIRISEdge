@@ -685,6 +685,14 @@ impl CodeAnchors {
         Verdict::Proceed { peer: peer.clone() }
     }
 
+    /// Whether `link` to `destination` is a contact-code dial of this node's,
+    /// also before the dial has registered its link.
+    #[must_use]
+    pub fn is_code_dial(&self, link: LinkHandle, destination: [u8; 16]) -> bool {
+        let st = lock(&self.state);
+        st.dials.contains_key(&link) || st.pending.contains_key(&destination)
+    }
+
     /// Whether `link` is a live dial of a `user` code: its owner rows are
     /// owed (the runtime asks the dialled node for them).
     #[must_use]

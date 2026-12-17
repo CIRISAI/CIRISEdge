@@ -61,9 +61,13 @@ use crate::store_port::{
     room_group_id, NodeStanding, PutOutcome, RoomMember, RoomVoices, StorePort,
 };
 
+#[cfg(feature = "rooms-mls")]
+#[path = "live_voice_mls.rs"]
+mod calls;
+
 /// A room key: a composite signer of its own (no engine), its pen and key.
 struct RoomKey {
-    signer: LocalSigner,
+    signer: Arc<LocalSigner>,
     pen: Pen,
     key: CompositePublicKey,
     _dir: tempfile::TempDir,
@@ -84,7 +88,7 @@ async fn room_key(seed: u8) -> RoomKey {
     let (kid, iss) = signer_identity(&signer).await.expect("identity");
     let key = composite_public_key(&signer).await.expect("key");
     RoomKey {
-        signer,
+        signer: Arc::new(signer),
         pen: Pen { kid, iss },
         key,
         _dir: dir,
@@ -343,6 +347,7 @@ async fn scene(seeds: [u8; 8]) -> Scene {
                     asserted_at_ms: base + 200,
                     expires_at_ms: base + 9_000_000,
                     voice: RoomVoice::Private(&head_a.0),
+                    voice_entries: ciris_persist::ask::produce::VoiceEntries::NoneCited,
                 },
             )
             .expect("proposal"),
@@ -374,6 +379,7 @@ async fn scene(seeds: [u8; 8]) -> Scene {
                     effective_at_ms: base + 400,
                     asserted_at_ms: base + 400,
                     voice: RoomVoice::Private(&head_a.0),
+                    voice_entries: ciris_persist::ask::produce::VoiceEntries::NoneCited,
                 },
                 &row(&acc).0,
                 None,

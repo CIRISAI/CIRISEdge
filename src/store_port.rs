@@ -805,6 +805,53 @@ impl RowFacts {
     pub fn key_plane(&self) -> bool {
         is_key_plane_family(&self.family)
     }
+
+    /// Whether the row is a key record.
+    #[must_use]
+    pub fn key_record(&self) -> bool {
+        &*self.family == "key:record"
+    }
+}
+
+/// What a row's own bytes say to the limit on strangers' rows
+/// (`mesh::strangers`). Read off the bytes; never a judgement of validity.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StrangerFacts {
+    /// Placed for everyone ([`RowFacts::everyone`]).
+    pub everyone: bool,
+    /// The identity reference of the signing key, whoever it signs for.
+    pub key: Option<Arc<str>>,
+    /// The identity reference of the signing key, where the row's signer is
+    /// that key itself. The store refuses a bad signature by a key it holds,
+    /// so a row that names a held key here cannot be forged into the store.
+    pub signed_by: Option<Arc<str>>,
+    /// The room the row is placed in, by its 32-byte group id.
+    pub room: Option<[u8; 32]>,
+    /// Of a kind that takes something out of what a node keeps (CC 2.7.3):
+    /// the end of a seat, a withdrawal, a recant, a takedown notice or a
+    /// revocation. Whether it does so here, [`StorePort::takes_out`] says.
+    pub cuts: bool,
+    /// Of a kind that can change who has standing here: a key, device, owner,
+    /// contact or membership row, or one that takes something out.
+    pub rule: bool,
+}
+
+/// What a hello that was checked but not stored says of its sender
+/// ([`StorePort::check_hello`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct CheckedHello {
+    /// The node the hello is of.
+    pub node: PeerRef,
+    /// The destination its route row states.
+    pub destination_hash: [u8; 16],
+    /// Its transit key.
+    pub transit: Box<[u8; 1216]>,
+}
+
+impl std::fmt::Debug for CheckedHello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckedHello").finish_non_exhaustive()
+    }
 }
 
 /// Whether a family header is of the key plane: `key:*` (records,
@@ -1122,6 +1169,27 @@ pub enum AnchorOutcome {
     Waiting(WaitKind),
 }
 
+/// The device list of this node's person ([`StorePort::own_device_list`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnDeviceList {
+    /// The person this node belongs to, as an identity reference.
+    pub person: PeerRef,
+    /// Never stays the same when the list changes as it is owed to anybody: a
+    /// row joins or leaves it, or a row of it gains a voice. It may change
+    /// when nobody is owed anything new. Says nothing else.
+    pub mark: [u8; 32],
+}
+
+/// The rows of one person's device list this store lacks
+/// ([`StorePort::device_lists_missing`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceListMissing {
+    /// The person, as an identity reference.
+    pub person: PeerRef,
+    /// The rows lacking, each once, in a fixed order. Never empty.
+    pub rows: Vec<RowId>,
+}
+
 /// The rows that tie a node to its person ([`StorePort::own_owner_rows`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnerRows {
@@ -1324,6 +1392,80 @@ pub trait StorePort: Send + Sync + 'static {
     fn presents_disclosures(&self, bytes: &[u8]) -> bool {
         let _ = bytes;
         false
+    }
+
+    /// What a statement's bytes say to the limit on strangers' rows
+    /// ([`StrangerFacts`]). A pure read of the bytes; `None` for bytes that
+    /// are not a row statement. The default says only where the row is placed.
+    fn stranger_facts(&self, bytes: &[u8]) -> Option<StrangerFacts> {
+        self.row_facts(bytes).map(|f| StrangerFacts {
+            everyone: f.everyone,
+            ..StrangerFacts::default()
+        })
+    }
+
+    /// When this store first held the key record of `key` (POSIX ms), so that
+    /// it checks that key's signatures at its door; `None` where it holds
+    /// none. The default says none.
+    async fn key_held_since(&self, key: &PeerRef) -> Result<Option<i64>, PortError> {
+        let _ = key;
+        Ok(None)
+    }
+
+    /// Whether the offered row `bytes`, of a kind that takes something out
+    /// ([`StrangerFacts::cuts`]), would do so here (CC 2.7.3): what it takes
+    /// out is held and in force, and its signer is one who can take it out.
+    /// The signer's later rows of one kind about one thing say no. An error is
+    /// "cannot say". The default says no.
+    async fn takes_out(&self, bytes: &[u8], at_ms: i64) -> Result<bool, PortError> {
+        let _ = (bytes, at_ms);
+        Ok(false)
+    }
+
+    /// The keys that signed the held rows naming `row`, each once. The default
+    /// says none.
+    async fn signers_naming(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+        let _ = row;
+        Ok(Vec::new())
+    }
+
+    /// The keys the held statements of `row` name as their signers, each once,
+    /// proven or not. The default says none.
+    async fn signers_of(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+        let _ = row;
+        Ok(Vec::new())
+    }
+
+    /// The held rows with a statement that names `key` as its signer, proven
+    /// or not. The default says none.
+    async fn rows_signed_by(&self, key: &PeerRef) -> Result<Vec<RowId>, PortError> {
+        let _ = key;
+        Ok(Vec::new())
+    }
+
+    /// Check a hello set and store nothing: the node's own key record and its
+    /// own route, both signed by that key, as the store's doors check them.
+    /// `None` where they do not pass, where the key revoked itself, or where
+    /// this store holds the route row (its own answer about it then counts).
+    /// The default cannot check one.
+    async fn check_hello(
+        &self,
+        statements: &[(RowId, Arc<[u8]>)],
+        at_ms: i64,
+    ) -> Result<Option<CheckedHello>, PortError> {
+        let _ = (statements, at_ms);
+        Ok(None)
+    }
+
+    /// The keys whose own rows are never counted as a stranger's, whoever
+    /// carries them: the serve seats and this node's own identities, and what
+    /// else the store trusts by itself (the accord holders).
+    async fn trusted_signers(&self) -> Result<Vec<PeerRef>, PortError> {
+        let mut out = self.serve_seats().await?;
+        if let Ok(own) = self.node_identities(None).await {
+            out.extend(own.names.iter().map(|n| PeerRef(Arc::clone(n))));
+        }
+        Ok(out)
     }
 
     /// What a statement's bytes say of who the row concerns and where it is
@@ -1988,6 +2130,39 @@ pub trait StorePort: Send + Sync + 'static {
         Err(PortError::Unavailable("own_owner_rows".into()))
     }
 
+    /// **This node's person and the mark of that person's device list.**
+    /// `None` when the node belongs to no person. A node that was removed from
+    /// its person belongs to none. Read after a store change, never on a beat
+    /// (`mesh::device_list`). The default answers `Unavailable`.
+    async fn own_device_list(&self) -> Result<Option<OwnDeviceList>, PortError> {
+        Err(PortError::Unavailable("own_device_list".into()))
+    }
+
+    /// **The rows of `person`'s device list that `peer` is owed**, in a fixed
+    /// order. A peer that holds a row a device signed as `person` is owed the
+    /// whole list, and the answer is the whole list whatever the peer already
+    /// holds. Empty when nothing is owed or the person is not known: the two
+    /// are not told apart. Never a wait. `may_receive` stays No for these
+    /// rows; this read is the only leave to send them
+    /// (`mesh::device_list`). The default answers `Unavailable`.
+    async fn device_list_owed(
+        &self,
+        person: &PeerRef,
+        peer: &PeerRef,
+    ) -> Result<Vec<RowId>, PortError> {
+        let _ = (person, peer);
+        Err(PortError::Unavailable("device_list_owed".into()))
+    }
+
+    /// **The device list rows this store lacks, by person**: persons whose
+    /// devices signed rows held here, and whose list is known to be
+    /// incomplete. Empty when none is. A person's list can be out of date
+    /// without being named here (a removal nothing held here refers to). The
+    /// default answers `Unavailable`.
+    async fn device_lists_missing(&self) -> Result<Vec<DeviceListMissing>, PortError> {
+        Err(PortError::Unavailable("device_lists_missing".into()))
+    }
+
     /// The owner rows a node that DIALLED this one sent of itself
     /// (`mesh::owner_rows`): the binding must be of `peer`'s node key and by
     /// the person whose key record comes with it. Nothing is stored on a
@@ -2134,6 +2309,33 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
+    /// The identity the key `device` signs its next row as, and the newest
+    /// head of its person's key roster that seats it (CC 2.6.1.7, CC 5.1).
+    ///
+    /// Waits on: persist `ask::seats::person_of_key` and
+    /// `Engine::mls_signer_voice`. The default answers `Unavailable`.
+    async fn mls_signer_seat(&self, device: &str) -> Result<mls::MlsSignerSeat, PortError> {
+        let _ = device;
+        Err(PortError::Unavailable(
+            "mls_signer_seat not provided".to_owned(),
+        ))
+    }
+
+    /// Who the signer of the held `mls:*` row `row` speaks for at that row
+    /// (CC 5.1 P5:93): `Some(party)`, or `None` where it speaks for no party,
+    /// and then the row is refused. Read in the row's own causal past, never
+    /// at a later head. A row of that past not held is
+    /// [`mls::MlsRead::Waits`].
+    ///
+    /// Waits on: persist `Engine::mls_row_voice` (63.2). The default answers
+    /// `Unavailable`.
+    async fn mls_row_voice(&self, row: &RowId) -> Result<mls::MlsRead<Option<String>>, PortError> {
+        let _ = row;
+        Err(PortError::Unavailable(
+            "mls_row_voice not provided".to_owned(),
+        ))
+    }
+
     /// Draft a KeyPackage row for the member `pen` to sign.
     ///
     /// Waits on: persist `ask::produce::mls::key_package`. The default answers `Unavailable` (a wait).
@@ -2190,6 +2392,121 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
+    /// The `message` of the KeyPackage row `row`: [`mls::MlsRead::Waits`]
+    /// where the row is not held, `None` where it is held and is no
+    /// KeyPackage row. A Commit's Adds are compared with these (CC 5.1 P5:97).
+    ///
+    /// Waits on: persist `ask::rows::load_row`. The default answers
+    /// `Unavailable`.
+    async fn mls_key_package_message(
+        &self,
+        row: &RowId,
+    ) -> Result<mls::MlsRead<Option<Vec<u8>>>, PortError> {
+        let _ = row;
+        Err(PortError::Unavailable(
+            "mls_key_package_message not provided".to_owned(),
+        ))
+    }
+
+    /// **The leaf door's read of a presented vouch** (CC 5.1): the vouching
+    /// row verified under the store's held key records, the key it verified
+    /// under, whether that key is a room key, and its end read at `at` (a
+    /// withdrawal in a Commit's causal past or held now; the term's instant).
+    /// A row or key not held is [`mls::MlsDoorRead::Waits`], never "no end".
+    ///
+    /// Waits on: persist `ask::admit::key_directory_over`,
+    /// `Engine::mls_vouch_ends(_draft)`. The default answers `Unavailable`.
+    async fn mls_door_read(
+        &self,
+        presentation: &[u8],
+        at: mls::MlsDoorAt,
+    ) -> Result<mls::MlsDoorRead, PortError> {
+        let _ = (presentation, at);
+        Err(PortError::Unavailable(
+            "mls_door_read not provided".to_owned(),
+        ))
+    }
+
+    /// **The ends a Commit not yet placed would stand over** (CC 5.1, "What a
+    /// committer removes"): which of the vouches its tree presents are at
+    /// their end for it, however they ended, sorted by vouch row. A row its
+    /// past names that is not held is [`mls::MlsRead::Waits`], never "no end".
+    ///
+    /// Waits on: persist `Engine::mls_vouch_ends_draft`. The default answers
+    /// `Unavailable`.
+    async fn mls_draft_ends(
+        &self,
+        room: &str,
+        commit: mls::MlsEndsDraft<'_>,
+    ) -> Result<mls::MlsRead<Vec<mls::MlsVouchEnd>>, PortError> {
+        let _ = (room, commit);
+        Err(PortError::Unavailable(
+            "mls_draft_ends not provided".to_owned(),
+        ))
+    }
+
+    /// **The withdrawals a committer owes an answer** (CC 5.1): the held
+    /// withdrawals of leaf vouches of the devices in the group's tree, and of
+    /// `adds`, each signed by the key that signed the vouch (no other key
+    /// withdraws one, another device of the same member included). Oldest
+    /// first.
+    ///
+    /// `on` is the Commit the new one extends (its `prev`). A withdrawal is
+    /// answered where `on` stands and has it in its causal past, named by it
+    /// or not; one that only a Commit of another branch has is still owed.
+    ///
+    /// Waits on: persist `Engine::mls_uncited_withdrawals`. The default
+    /// answers `Unavailable`.
+    async fn mls_uncited_withdrawals(
+        &self,
+        room: &str,
+        group: mls::MlsGroupSel,
+        on: Option<RowId>,
+        adds: &[String],
+        trees: mls::MlsTrees<'_>,
+    ) -> Result<mls::MlsRead<Vec<mls::MlsWithdrawal>>, PortError> {
+        let _ = (room, group, on, adds, trees);
+        Err(PortError::Unavailable(
+            "mls_uncited_withdrawals not provided".to_owned(),
+        ))
+    }
+
+    /// Whether the device `device` (its key's reference) holds a seat in
+    /// `room` now: its key speaks for a member the room's newest roster seats.
+    /// A leaf that ended is added again only for such a device (CC 5.1).
+    ///
+    /// Waits on: persist `ask::seats::room_member`. The default answers
+    /// `Unavailable`.
+    async fn mls_device_seated(
+        &self,
+        room: &str,
+        device: &str,
+    ) -> Result<mls::MlsRead<bool>, PortError> {
+        let _ = (room, device);
+        Err(PortError::Unavailable(
+            "mls_device_seated not provided".to_owned(),
+        ))
+    }
+
+    /// Draft the withdrawal of the vouch `presentation` for the device `pen`
+    /// to sign, placed at the room's scope: the device's ask to be added
+    /// again (CC 5.1).
+    ///
+    /// Waits on: persist `Engine::mls_leaf_vouch_withdrawal`. The default
+    /// answers `Unavailable`.
+    async fn mls_draft_vouch_withdrawal(
+        &self,
+        pen: &mls::MlsPen,
+        presentation: &[u8],
+        room: &mls::MlsRoomRef,
+        asserted_at_ms: u64,
+    ) -> Result<mls::MlsWithdrawalDraft, PortError> {
+        let _ = (pen, presentation, room, asserted_at_ms);
+        Err(PortError::Unavailable(
+            "mls_draft_vouch_withdrawal not provided".to_owned(),
+        ))
+    }
+
     /// The current Commit head of one group of `room`.
     ///
     /// Waits on: persist `Engine::mls_commit_head`. The default answers `Unavailable` (a wait).
@@ -2223,6 +2540,26 @@ pub trait StorePort: Send + Sync + 'static {
         let _ = (room, group, welcome, trees);
         Err(PortError::Unavailable(
             "mls_welcome_starts not provided".to_owned(),
+        ))
+    }
+
+    /// Whether the Welcome `welcome` counts (CC 5.1, "A Welcome counts
+    /// only where…"): the Kernel's `welcome_counts` over its cited Commit,
+    /// the joiner's KeyPackage it cites, the joiner seated at the cited
+    /// Commit's roster head, and every leaf of the tree `trees` states for
+    /// that Commit vouched, with no removed or ended leaf. A row not held is
+    /// [`mls::MlsRead::Waits`].
+    ///
+    /// Waits on: persist `Engine::mls_welcome_counts`. The default answers
+    /// `Unavailable` (a wait).
+    async fn mls_welcome_counts(
+        &self,
+        welcome: &mls::WelcomeRow,
+        trees: mls::MlsTrees<'_>,
+    ) -> Result<mls::MlsRead<bool>, PortError> {
+        let _ = (welcome, trees);
+        Err(PortError::Unavailable(
+            "mls_welcome_counts not provided".to_owned(),
         ))
     }
 

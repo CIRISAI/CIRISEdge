@@ -128,6 +128,7 @@ async fn unopened(
     poster: Poster,
     order: Order,
     seed: u64,
+    set_up: &tokio::sync::Barrier,
 ) -> Vec<(&'static str, Option<u64>, String)> {
     let f = Arc::new(Box::pin(TwoDevices::new(0x70, len, kept, poster)).await);
     let peers = f.peers();
@@ -160,6 +161,8 @@ async fn unopened(
     }
     // Past the scan the links started: the file row's own scan is at once.
     pass(2_500).await;
+    // The runs share a thread: the clock starts when all of them are set up.
+    set_up.wait().await;
     let whole = |held: &[bool]| match kept {
         Kept::OneBlob => held.iter().all(|h| *h),
         // The manifest is held when the chunks' places are known.
@@ -220,10 +223,11 @@ async fn unopened(
 
 /// Four runs, their ties drawn from four seeds: the file reaches both others.
 async fn reaches_both(len: usize, kept: Kept, poster: Poster, order: Order) {
-    let runs = (1..=4).map(|seed| tokio::spawn(Box::pin(unopened(len, kept, poster, order, seed))));
+    let set_up = tokio::sync::Barrier::new(4);
+    let runs = (1..=4).map(|seed| Box::pin(unopened(len, kept, poster, order, seed, &set_up)));
     let mut missing = Vec::new();
     for (seed, run) in (1..).zip(futures::future::join_all(runs).await) {
-        for (who, took, counts) in run.expect("the run ended") {
+        for (who, took, counts) in run {
             println!("{kept:?} {poster:?} {order:?} seed {seed}: {who}: {took:?} ms; {counts}");
             if took.is_none() {
                 missing.push((seed, who));

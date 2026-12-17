@@ -67,13 +67,17 @@ use tokio::time::Instant;
 use super::link::{
     CloseReason, Datagram, DatagramError, Destination, DirectAnswer, DirectFailure, HintAddr,
     HintPath, HintTransport, LinkError, LinkEvent, LinkHandle, LinkLayer, LinkProfile, PathKind,
-    PeerKeys, MAX_MESSAGE,
+    PeerKeys, MAX_MESSAGE, NETWORK_BACK_BOUND,
 };
 use super::stall::{ChannelLanding, LinkStallGuard, StallVerdict, PEER_ALIVE_FOR_STALL};
 use crate::transport::frame_fragment::{fragment, Reassembler, FRAGMENT_MAGIC, NAK_MAGIC};
 
 /// How long one fragment may wait for the Channel before the send stalls.
 const FRAGMENT_SEND_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How often the connections are looked at while they come back after a change
+/// of network. The first look is this long after they were told to drop.
+const NETWORK_BACK_POLL: Duration = Duration::from_millis(50);
 
 /// Capacity of the event stream.
 const EVENT_CAPACITY: usize = 1024;
@@ -662,6 +666,9 @@ struct Rec {
     initiator: Option<bool>,
     /// The destination this node dialled, known at the same moment.
     peer_destination: Option<[u8; 16]>,
+    /// The hop count of the relayed path this link was last seen on, kept for
+    /// when the path table names another path to the same destination.
+    relayed_hops: Option<u8>,
     /// While set and in the future, new messages are cut at the direct part
     /// size (rule D10).
     guard_until: Option<Instant>,
@@ -701,6 +708,7 @@ impl Table {
                 initiator: None,
                 peer_destination: None,
                 alt: None,
+                relayed_hops: None,
                 guard_until: None,
                 reasm: Reassembler::new(),
                 up_sent: false,
@@ -853,6 +861,11 @@ impl PathSeeks {
         }
     }
 
+    /// Forget every ask: the next seek of each destination asks afresh.
+    pub fn forget(&mut self) {
+        self.asked.clear();
+    }
+
     /// Destinations remembered.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -898,6 +911,8 @@ struct Inner {
     hints: Mutex<HintIfaces>,
     /// The TCP targets the node was built with: a hint to one is held already.
     static_tcp: Vec<SocketAddr>,
+    /// The directory the transport identity is in.
+    state_dir: PathBuf,
     own: [u8; 16],
     named: DestinationHash,
     identity: Identity,
@@ -1115,6 +1130,7 @@ impl RnsLink {
             local,
             hints: Mutex::new(HintIfaces::default()),
             static_tcp: config.bootstrap.clone(),
+            state_dir: identity_dir(&config),
             own,
             named: named_hash,
             identity: identity.clone(),
@@ -1301,6 +1317,16 @@ fn channel_payload_mdu(link_mdu: usize) -> usize {
         .min(usize::from(u16::MAX))
 }
 
+/// The directory the transport identity's file is in.
+fn identity_dir(config: &RnsConfig) -> PathBuf {
+    match &config.identity {
+        RnsIdentity::File { path } | RnsIdentity::Keystore { path, .. } => path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+    }
+}
+
 /// The leviculum builder for a config: identity, storage, limits, direct-link
 /// settings and interfaces.
 fn node_builder(
@@ -1313,13 +1339,7 @@ fn node_builder(
         i.validate().map_err(LinkError::Interface)?;
     }
     consent::check(config, &all).map_err(LinkError::Interface)?;
-    let storage = match &config.identity {
-        RnsIdentity::File { path } | RnsIdentity::Keystore { path, .. } => path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
-            .join("reticulum_storage"),
-    };
+    let storage = identity_dir(config).join("reticulum_storage");
     let mut builder = ReticulumNodeBuilder::new()
         .identity(identity.clone())
         .storage_path(storage)
@@ -1425,6 +1445,14 @@ fn map_failure(f: leviculum_core::direct_link::Failure) -> DirectFailure {
 impl Inner {
     async fn emit(&self, ev: LinkEvent) {
         let _ = self.tx.send(ev).await;
+    }
+
+    /// The punched interfaces this node's links were moved onto.
+    fn direct_interfaces(&self) -> HashSet<usize> {
+        let ids: Vec<LinkId> = lock(&self.table).by_handle.values().map(|r| r.id).collect();
+        ids.iter()
+            .filter_map(|id| self.node.direct_link_interface(id))
+            .collect()
     }
 
     /// Detach the hint interfaces that have carried no link for
@@ -2194,12 +2222,79 @@ impl LinkLayer for RnsLink {
         self.inner.paused.send_replace(false);
     }
 
+    async fn network_changed(&self) -> Vec<LinkHandle> {
+        let node = &self.inner.node;
+        // Read before the closes: closing a moved link ends its punched path.
+        let punched = self.inner.direct_interfaces();
+        let redialled: HashSet<usize> = node
+            .interface_stats()
+            .into_iter()
+            .map(|s| s.interface_id)
+            .filter(|i| node.reconnect_interface(*i))
+            .map(|i| i.0)
+            .collect();
+        // What was asked for on the old network may be asked for again.
+        lock(&self.inner.seeks).forget();
+        let mut closed = Vec::new();
+        for l in node.link_list() {
+            let lost = l
+                .interface_index
+                .is_none_or(|i| redialled.contains(&i) || punched.contains(&i));
+            if !lost {
+                continue;
+            }
+            let known = {
+                let t = lock(&self.inner.table);
+                [l.link_id, l.wire_link_id]
+                    .iter()
+                    .find_map(|id| t.by_id.get(id).copied())
+            };
+            match known {
+                Some(h) => {
+                    self.close(LinkHandle(h)).await;
+                    closed.push(LinkHandle(h));
+                }
+                // Still being made: its dial ends now, not at its timeout.
+                None => {
+                    let _ = node.close_link(&l.link_id).await;
+                }
+            }
+        }
+        // A dial on a connection that is still down only fails. One that never
+        // comes back does not hold the others up for long.
+        let started = Instant::now();
+        loop {
+            tokio::time::sleep(NETWORK_BACK_POLL).await;
+            let (mut back, mut down) = (0usize, 0usize);
+            for s in node.interface_stats() {
+                if redialled.contains(&s.interface_id.0) {
+                    if s.online {
+                        back += 1;
+                    } else {
+                        down += 1;
+                    }
+                }
+            }
+            let waited = started.elapsed();
+            if down == 0
+                || (back > 0 && waited >= NETWORK_BACK_BOUND / 3)
+                || waited >= NETWORK_BACK_BOUND
+            {
+                return closed;
+            }
+        }
+    }
+
     async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
         self.inner
             .node
             .announce_destination(&self.inner.named, Some(&app_data))
             .await
             .map_err(|e| layer("announce", e))
+    }
+
+    fn state_dir(&self) -> Option<PathBuf> {
+        Some(self.inner.state_dir.clone())
     }
 
     fn own_destination(&self) -> [u8; 16] {
@@ -2392,14 +2487,56 @@ impl LinkLayer for RnsLink {
         let Some(id) = lock(&self.inner.table).by_handle.get(&link.0).map(|r| r.id) else {
             return PathKind::Unknown;
         };
-        if self.inner.node.direct_link_interface(&id).is_some() {
+        let node = &self.inner.node;
+        if node.direct_link_interface(&id).is_some() {
             return PathKind::Direct;
         }
-        match self.inner.node.hops_to(&DestinationHash::new(peer)) {
-            Some(1) => PathKind::Neighbour,
-            Some(hops) if hops > 1 => PathKind::Forwarded { hops },
-            _ => PathKind::Unknown,
+        let info = node
+            .link_list()
+            .into_iter()
+            .find(|l| l.link_id == id || l.wire_link_id == id);
+        let on = info.as_ref().and_then(|l| l.interface_index);
+        // A link dialled after another to the same peer went direct travels the
+        // punched path too, though no upgrade moved it there.
+        if on.is_some_and(|i| self.inner.direct_interfaces().contains(&i)) {
+            return PathKind::Direct;
         }
+        let route = node.get_path_clone(&DestinationHash::new(peer));
+        // The path table names the path a NEW link would take. It speaks for
+        // this one only while both are on the same interface.
+        match route {
+            Some(r) if on.is_none_or(|i| i == r.interface_index) => match r.hops {
+                0 => PathKind::Unknown,
+                1 => PathKind::Neighbour,
+                hops => {
+                    if let Some(rec) = lock(&self.inner.table).by_handle.get_mut(&link.0) {
+                        rec.relayed_hops = Some(hops);
+                    }
+                    PathKind::Forwarded { hops }
+                }
+            },
+            _ => {
+                let seen = lock(&self.inner.table)
+                    .by_handle
+                    .get(&link.0)
+                    .and_then(|r| r.relayed_hops);
+                let relayed = info.is_some_and(|l| l.via_relay.is_some());
+                // Through a relay is two hops at least.
+                match seen.or(relayed.then_some(2)) {
+                    Some(hops) => PathKind::Forwarded { hops },
+                    None => PathKind::Unknown,
+                }
+            }
+        }
+    }
+
+    fn dials_direct(&self, destination: [u8; 16]) -> bool {
+        self.inner
+            .node
+            .get_path_clone(&DestinationHash::new(destination))
+            .is_some_and(|r| {
+                r.hops == 1 && self.inner.direct_interfaces().contains(&r.interface_index)
+            })
     }
 }
 
