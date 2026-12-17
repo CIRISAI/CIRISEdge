@@ -1408,6 +1408,78 @@ async fn path_of_reads_forwarded_through_a_transport_node_and_neighbour_to_it() 
     let _ = saw(&mut ea, is_closed);
 }
 
+/// The fact `network_changed` rests on, live: a link through a transport node
+/// does not survive its connection. A's client connection is dropped and made
+/// anew, nothing else; what A then sends on the old link never reaches B. Then
+/// `network_changed`: the link is closed by name, the connection is back when
+/// it returns, and the first dial comes up. Would catch links kept over a new
+/// connection, where a call is silent until the stale close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_does_not_survive_its_connection_and_network_changed_closes_and_redials() {
+    let (dt, da, db) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let mut ct = config(dt.path(), None, None);
+    ct.enable_transport = true;
+    let (t, port) = listener(ct).await;
+    let a = RnsLink::new(config(da.path(), None, Some(port)))
+        .await
+        .unwrap();
+    let b = RnsLink::new(config(db.path(), None, Some(port)))
+        .await
+        .unwrap();
+    let mut ea = a.take_events().unwrap();
+    let mut eb = b.take_events().unwrap();
+    let _et = t.take_events().unwrap();
+    let deadline = Instant::now() + Duration::from_mins(1);
+    while !a.knows(b.own_destination()) {
+        assert!(Instant::now() < deadline, "the announce never crossed");
+        b.announce(b"b".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let to_b = Destination {
+        hash: b.own_destination(),
+    };
+    let data = |want: &'static [u8]| {
+        move |e: LinkEvent| {
+            matches!(e, LinkEvent::Data { bytes, .. } if bytes == want).then_some(())
+        }
+    };
+    let old = a.dial(&to_b).await.expect("dial B through T");
+    a.send(old, b"before".to_vec()).await.unwrap();
+    wait_for(&mut eb, "the first message", data(b"before")).await;
+
+    assert_eq!(a.inner.node.reconnect_all_clients(), 1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    interface_online(&a).await;
+    let _ = a.send(old, b"lost".to_vec()).await;
+    let heard = tokio::time::timeout(Duration::from_secs(3), async {
+        wait_for(&mut eb, "nothing", data(b"lost")).await;
+    })
+    .await;
+    assert!(heard.is_err(), "the old link carries nothing");
+
+    let t0 = Instant::now();
+    assert_eq!(a.network_changed().await, vec![old]);
+    let back = t0.elapsed();
+    wait_for(&mut ea, "the close", |e| {
+        matches!(e, LinkEvent::Closed { link, reason: CloseReason::LocalClose } if link == old)
+            .then_some(())
+    })
+    .await;
+    let new = a.dial(&to_b).await.expect("the first dial comes up");
+    a.send(new, b"after".to_vec()).await.unwrap();
+    wait_for(&mut eb, "a message on the new link", data(b"after")).await;
+    println!(
+        "connections back after {} ms, a message across after {} ms",
+        back.as_millis(),
+        t0.elapsed().as_millis()
+    );
+    assert!(back < NETWORK_BACK_BOUND, "the connection came back");
+}
+
 // ---- interfaces beyond TCP -------------------------------------------------
 
 fn udp_port() -> u16 {

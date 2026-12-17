@@ -92,7 +92,7 @@ pub(super) struct DirectState {
     escalation: HashMap<Key, bool>,
     /// Sends to fail with `PathChanged`, per sending node.
     path_changed: HashMap<Dest, u64>,
-    /// Links whose punched path is gone: what is sent on them is lost.
+    /// Links whose path is gone: what is sent on them is lost.
     dark: HashSet<Key>,
 }
 
@@ -169,6 +169,11 @@ impl DirectState {
                 path_gone(p, &mut self.dark);
             }
         }
+    }
+
+    /// What is sent on these link ends is lost from here on.
+    pub(super) fn darken(&mut self, ends: &[Key]) {
+        self.dark.extend(ends);
     }
 
     pub(super) fn is_dark(&self, k: &Key) -> bool {

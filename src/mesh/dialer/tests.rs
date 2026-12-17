@@ -979,6 +979,21 @@ fn a_network_change_announces_clears_backoffs_once_per_gap_and_an_announce_does_
     assert_eq!(dials(&a), vec![d(2)]);
 }
 
+/// Would catch a move to another network swallowed because the node woke just
+/// before it: the links are closed and their peers wait out a backoff.
+#[test]
+fn a_move_to_another_network_is_never_inside_a_gap() {
+    let mut x = Dialer::new(d(1), cfg());
+    x.on(DialEvent::Start { now_ms: 0 });
+    x.on(heard(2, 0));
+    x.on(fail(2, 1));
+    x.on(DialEvent::NetworkChanged { now_ms: 5 });
+    x.on(fail(2, 6));
+    let a = x.on(DialEvent::NetworkMoved { now_ms: 7 });
+    assert_eq!(announces(&a), 1);
+    assert_eq!(dials(&a), vec![d(2)]);
+}
+
 /// H3 with a linked peer: a network change leaves a peer that has a link, or a
 /// raw one, alone. Catches a redial of a live peer.
 #[test]

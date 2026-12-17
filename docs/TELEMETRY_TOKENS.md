@@ -532,6 +532,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_node_link_dropped` | `src/mesh/node.rs` |
 | `mesh_node_link_row_in` | `src/mesh/node.rs` |
 | `mesh_node_links_dropped` | `src/mesh/node.rs` |
+| `mesh_node_network_changed` | `src/mesh/pressure.rs` |
+| `mesh_node_network_coalesced` | `src/mesh/pressure.rs` |
+| `mesh_node_network_links_closed` | `src/mesh/pressure.rs` |
 | `mesh_node_no_link` | `src/mesh/node.rs` |
 | `mesh_node_onion_hop_key` | `src/mesh/node.rs` |
 | `mesh_node_own_hello_over_bound` | `src/mesh/node.rs` |
@@ -993,4 +996,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-984 tokens.
+987 tokens.

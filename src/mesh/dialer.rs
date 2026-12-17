@@ -378,6 +378,13 @@ pub enum DialEvent {
         /// Now.
         now_ms: u64,
     },
+    /// The links of the old network were closed, and the connections are made
+    /// anew. As [`Self::NetworkChanged`], with no gap of its own: the node asks
+    /// at most once per such gap, and a wake just before must not swallow it.
+    NetworkMoved {
+        /// Now.
+        now_ms: u64,
+    },
     /// Time passed.
     Tick {
         /// Now.
@@ -731,6 +738,16 @@ impl Dialer {
                 self.change_pending = true;
             }
             DialEvent::NetworkChanged { now_ms } => {
+                self.now = now_ms;
+                let gap = self.cfg.network_min_gap_ms;
+                if self
+                    .last_network
+                    .is_none_or(|l| now_ms >= l.saturating_add(gap))
+                {
+                    self.network_changed(&mut out);
+                }
+            }
+            DialEvent::NetworkMoved { now_ms } => {
                 self.now = now_ms;
                 self.network_changed(&mut out);
             }
@@ -1326,13 +1343,6 @@ impl Dialer {
 
     fn network_changed(&mut self, out: &mut Vec<DialAction>) {
         if self.parked {
-            return;
-        }
-        let gap = self.cfg.network_min_gap_ms;
-        if self
-            .last_network
-            .is_some_and(|l| self.now < l.saturating_add(gap))
-        {
             return;
         }
         self.last_network = Some(self.now);

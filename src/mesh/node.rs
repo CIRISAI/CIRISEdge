@@ -4513,7 +4513,14 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                         .media
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .attributed(sh.layer.own_destination(), dest, link, path, initiator);
+                        .attributed(
+                            sh.layer.own_destination(),
+                            dest,
+                            link,
+                            path,
+                            initiator,
+                            sh.clock.now_ms(),
+                        );
                     let drop_link = |l: LinkHandle| {
                         let sh2 = Arc::clone(&sh);
                         sh.spawn(async move { sh2.layer.close(l).await });
@@ -4554,7 +4561,11 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                             if let (Some(old), Some(c)) = (close, sh.call.get()) {
                                 c.on_link_closed(old);
                             }
-                            if sh.crossing_settle > Duration::ZERO {
+                            // A call moves to a path that is not direct only when
+                            // its direct one is gone: one end dials, so nothing
+                            // crosses, and every moment of waiting is silence.
+                            let path_lost = beside.is_some() && path != PathKind::Direct;
+                            if sh.crossing_settle > Duration::ZERO && !path_lost {
                                 tokio::time::sleep(sh.crossing_settle).await;
                             }
                             let still = sh

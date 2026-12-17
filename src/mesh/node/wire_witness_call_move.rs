@@ -72,8 +72,7 @@ async fn relayed_call(dialler: usize) -> (Cast, [StreamId; 2]) {
     reaches(&c, 0, 1).await;
     reaches(&c, 1, 0).await;
     let streams = [publish(&c, 0).await, publish(&c, 1).await];
-    for from in 0..2usize {
-        let s = streams[from];
+    for (from, &s) in streams.iter().enumerate() {
         let got = talk_until(&c, from, s, 1 - from, 10, 40, |f| f.stream == s).await;
         assert!(got.len() >= 10, "{from} is heard before anything moves");
     }
@@ -206,9 +205,10 @@ async fn node_a_call_on_the_direct_path_is_back_on_the_relay_when_that_path_is_l
     c.net.direct_down(c.people[0].s.dest, c.people[1].s.dest);
     let got = talk_both(&c, streams, 20, "down", || {}).await;
     for (i, v) in got.iter().enumerate() {
-        // The settle, and the dial: 3 s of 20 ms frames at the very most.
+        // One dial, and no settle: 1 s of 20 ms frames at the very most.
         let first = v.first().copied().unwrap_or(u32::MAX);
-        assert!(first <= 150, "{i} hears again from frame {first}");
+        println!("{i} is silent for {} ms", u64::from(first) * 20);
+        assert!(first <= 50, "{i} hears again from frame {first}");
         assert_eq!(*v, (first..1_000).collect::<Vec<u32>>(), "{i}");
     }
     assert_eq!(leg_paths(&c), [LegPath::Forwarded { hops: 2 }; 2]);
@@ -216,9 +216,8 @@ async fn node_a_call_on_the_direct_path_is_back_on_the_relay_when_that_path_is_l
 }
 
 /// Would catch a move that takes the call down with it when the newer link is
-/// closed at once (a peer of an older version keeps the older of the two by
-/// its own rule, or refuses): the call goes on over the link it had, and the
-/// tries slow down.
+/// closed at once (the peer refuses it, or the punched path drops it): the call
+/// goes on over the link it had, and the tries slow down.
 #[tokio::test(start_paused = true)]
 async fn node_a_move_the_peer_refuses_leaves_the_call_on_its_link() {
     let (c, streams) = relayed_call(0).await;
@@ -244,4 +243,55 @@ async fn node_a_move_the_peer_refuses_leaves_the_call_on_its_link() {
         "nobody is barred"
     );
     stop(c).await;
+}
+
+/// Would catch a call that stays silent after its device changed network
+/// (Wi-Fi to mobile): the links are gone at the device that moved, its peer
+/// still holds them and is told nothing, and whichever of the two dialled, the
+/// call is back within seconds both ways. What each is handed from then on is
+/// complete.
+#[tokio::test(start_paused = true)]
+async fn node_a_running_call_is_back_seconds_after_one_device_changes_network() {
+    for (moved, dialler, direct) in [
+        (0usize, 0usize, false),
+        (0, 1, false),
+        (1, 0, false),
+        (1, 1, false),
+        (0, 0, true),
+        (1, 0, true),
+    ] {
+        let what = format!("{moved} moved, {dialler} dialled, direct {direct}");
+        let (c, streams) = relayed_call(dialler).await;
+        if direct {
+            standing(&c, &MayShow::Yes);
+        }
+        let got = talk_both(&c, streams, 20, "before", || {}).await;
+        assert!(got.iter().all(|v| v.len() == 1_000), "{what}");
+        assert_eq!(
+            leg_paths(&c)[0] == LegPath::Direct,
+            direct,
+            "{what}: {:?}",
+            leg_paths(&c)
+        );
+        c.net.roam(c.people[moved].s.dest);
+        let told = async {
+            // The system tells the host a moment after the fact.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            c.meshes[moved].network_changed().await;
+        };
+        let ((), got) = tokio::join!(told, talk_both(&c, streams, 20, "after", || {}));
+        for (i, v) in got.iter().enumerate() {
+            let first = v.first().copied().unwrap_or(u32::MAX);
+            println!("{what}: {i} is silent for {} ms", u64::from(first) * 20);
+            assert!(first <= 150, "{what}: {i} hears again from frame {first}");
+            assert_eq!(*v, (first..1_000).collect::<Vec<u32>>(), "{what}: {i}");
+        }
+        assert_eq!(count_node(&c.meshes[moved], "mesh_node_network_changed"), 1);
+        assert_eq!(
+            leg_paths(&c)[0] == LegPath::Direct,
+            direct,
+            "{what}: direct again where it was"
+        );
+        stop(c).await;
+    }
 }

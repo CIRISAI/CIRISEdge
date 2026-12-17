@@ -67,13 +67,17 @@ use tokio::time::Instant;
 use super::link::{
     CloseReason, Datagram, DatagramError, Destination, DirectAnswer, DirectFailure, HintAddr,
     HintPath, HintTransport, LinkError, LinkEvent, LinkHandle, LinkLayer, LinkProfile, PathKind,
-    PeerKeys, MAX_MESSAGE,
+    PeerKeys, MAX_MESSAGE, NETWORK_BACK_BOUND,
 };
 use super::stall::{ChannelLanding, LinkStallGuard, StallVerdict, PEER_ALIVE_FOR_STALL};
 use crate::transport::frame_fragment::{fragment, Reassembler, FRAGMENT_MAGIC, NAK_MAGIC};
 
 /// How long one fragment may wait for the Channel before the send stalls.
 const FRAGMENT_SEND_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How often the connections are looked at while they come back after a change
+/// of network. The first look is this long after they were told to drop.
+const NETWORK_BACK_POLL: Duration = Duration::from_millis(50);
 
 /// Capacity of the event stream.
 const EVENT_CAPACITY: usize = 1024;
@@ -855,6 +859,11 @@ impl PathSeeks {
                 }
             }
         }
+    }
+
+    /// Forget every ask: the next seek of each destination asks afresh.
+    pub fn forget(&mut self) {
+        self.asked.clear();
     }
 
     /// Destinations remembered.
@@ -2204,6 +2213,69 @@ impl LinkLayer for RnsLink {
             tracing::warn!("mesh rns: the node did not restart on resume");
         }
         self.inner.paused.send_replace(false);
+    }
+
+    async fn network_changed(&self) -> Vec<LinkHandle> {
+        let node = &self.inner.node;
+        // Read before the closes: closing a moved link ends its punched path.
+        let punched = self.inner.direct_interfaces();
+        let redialled: HashSet<usize> = node
+            .interface_stats()
+            .into_iter()
+            .map(|s| s.interface_id)
+            .filter(|i| node.reconnect_interface(*i))
+            .map(|i| i.0)
+            .collect();
+        // What was asked for on the old network may be asked for again.
+        lock(&self.inner.seeks).forget();
+        let mut closed = Vec::new();
+        for l in node.link_list() {
+            let lost = l
+                .interface_index
+                .is_none_or(|i| redialled.contains(&i) || punched.contains(&i));
+            if !lost {
+                continue;
+            }
+            let known = {
+                let t = lock(&self.inner.table);
+                [l.link_id, l.wire_link_id]
+                    .iter()
+                    .find_map(|id| t.by_id.get(id).copied())
+            };
+            match known {
+                Some(h) => {
+                    self.close(LinkHandle(h)).await;
+                    closed.push(LinkHandle(h));
+                }
+                // Still being made: its dial ends now, not at its timeout.
+                None => {
+                    let _ = node.close_link(&l.link_id).await;
+                }
+            }
+        }
+        // A dial on a connection that is still down only fails. One that never
+        // comes back does not hold the others up for long.
+        let started = Instant::now();
+        loop {
+            tokio::time::sleep(NETWORK_BACK_POLL).await;
+            let (mut back, mut down) = (0usize, 0usize);
+            for s in node.interface_stats() {
+                if redialled.contains(&s.interface_id.0) {
+                    if s.online {
+                        back += 1;
+                    } else {
+                        down += 1;
+                    }
+                }
+            }
+            let waited = started.elapsed();
+            if down == 0
+                || (back > 0 && waited >= NETWORK_BACK_BOUND / 3)
+                || waited >= NETWORK_BACK_BOUND
+            {
+                return closed;
+            }
+        }
     }
 
     async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {

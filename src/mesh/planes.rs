@@ -8,7 +8,9 @@
 //! it did so on purpose (the path moved under a running call): both ends take
 //! the newer one, and the older is kept beside it until the end that dialled
 //! closes it, so nothing is lost in between and a newer link that dies leaves
-//! the older one in use.
+//! the older one in use. The other end dialling long after the link in use came
+//! up is no crossing: it has lost that link (its network changed), so its new one
+//! takes over in the same way.
 
 use std::collections::HashMap;
 
@@ -33,6 +35,7 @@ struct Entry {
     link: LinkHandle,
     initiator: bool,
     path: PathKind,
+    since_ms: u64,
 }
 
 /// The link in use for a destination, as the keeper reads it.
@@ -45,6 +48,9 @@ pub struct MediaHeld {
     /// The path it came up on.
     pub path: PathKind,
 }
+
+/// Two links whose ends came up this close together may have crossed.
+pub const MEDIA_CROSSING_MS: u64 = 15_000;
 
 /// One media link per destination.
 #[derive(Debug, Default)]
@@ -77,17 +83,18 @@ impl MediaTable {
         })
     }
 
-    /// The link that took over from `link`, while `link` is kept beside it.
-    #[must_use]
-    pub fn taken_over_by(&self, link: LinkHandle) -> Option<LinkHandle> {
-        let (d, _) = self.beside.iter().find(|(_, e)| e.link == link)?;
-        self.link_to(d)
-    }
     /// The path of `link`, unknown when it came up, is this.
     pub fn path_known(&mut self, link: LinkHandle, path: PathKind) {
         for e in self.by_dest.values_mut().filter(|e| e.link == link) {
             e.path = path;
         }
+    }
+
+    /// The link that took over from `link`, while `link` is kept beside it.
+    #[must_use]
+    pub fn taken_over_by(&self, link: LinkHandle) -> Option<LinkHandle> {
+        let (d, _) = self.beside.iter().find(|(_, e)| e.link == link)?;
+        self.link_to(d)
     }
 
     /// Whether a link to `dest` is still kept beside the one in use.
@@ -116,6 +123,7 @@ impl MediaTable {
 
     /// A media link to `dest` was attributed. `own` is this node's
     /// destination; `path` is the path the link came up on.
+    #[allow(clippy::too_many_arguments)] // one link's facts, as they are read
     pub fn attributed(
         &mut self,
         own: [u8; 16],
@@ -123,11 +131,13 @@ impl MediaTable {
         link: LinkHandle,
         path: PathKind,
         initiator: bool,
+        now_ms: u64,
     ) -> MediaVerdict {
         let new = Entry {
             link,
             initiator,
             path,
+            since_ms: now_ms,
         };
         let keep = MediaVerdict::Keep {
             close: None,
@@ -140,7 +150,9 @@ impl MediaTable {
         if old.link == link {
             return keep;
         }
-        if new.initiator == old.initiator {
+        if new.initiator == old.initiator
+            || now_ms.saturating_sub(old.since_ms) >= MEDIA_CROSSING_MS
+        {
             self.by_dest.insert(dest, new);
             self.beside.push((dest, old));
             return MediaVerdict::Keep {
@@ -201,11 +213,14 @@ mod tests {
         let mut at_a = MediaTable::new();
         let mut at_b = MediaTable::new();
         // At A: link 1 initiator, link 2 responder.
-        assert_eq!(at_a.attributed(A, B, LinkHandle(1), RELAYED, true), KEEP);
-        let v_a = at_a.attributed(A, B, LinkHandle(2), RELAYED, false);
+        assert_eq!(at_a.attributed(A, B, LinkHandle(1), RELAYED, true, 0), KEEP);
+        let v_a = at_a.attributed(A, B, LinkHandle(2), RELAYED, false, 0);
         // At B: link 12 is the one A dialled (responder), link 11 B's own.
-        assert_eq!(at_b.attributed(B, A, LinkHandle(11), RELAYED, true), KEEP);
-        let v_b = at_b.attributed(B, A, LinkHandle(12), RELAYED, false);
+        assert_eq!(
+            at_b.attributed(B, A, LinkHandle(11), RELAYED, true, 0),
+            KEEP
+        );
+        let v_b = at_b.attributed(B, A, LinkHandle(12), RELAYED, false, 0);
         // A is the lower: A's own dial wins at both ends.
         assert_eq!(v_a, MediaVerdict::CloseNew, "A closes the link B dialled");
         assert_eq!(
@@ -229,9 +244,12 @@ mod tests {
         for initiator in [true, false] {
             let moved = || {
                 let mut t = MediaTable::new();
-                assert_eq!(t.attributed(A, B, LinkHandle(1), RELAYED, initiator), KEEP);
                 assert_eq!(
-                    t.attributed(A, B, LinkHandle(2), PathKind::Direct, initiator),
+                    t.attributed(A, B, LinkHandle(1), RELAYED, initiator, 0),
+                    KEEP
+                );
+                assert_eq!(
+                    t.attributed(A, B, LinkHandle(2), PathKind::Direct, initiator, 0),
                     MediaVerdict::Keep {
                         close: None,
                         beside: Some(LinkHandle(1))
@@ -265,5 +283,26 @@ mod tests {
             assert_eq!(t.held(&B).unwrap().path, RELAYED);
             assert_eq!(t.taken_over_by(LinkHandle(1)), None);
         }
+    }
+
+    /// The far end dials long after the link in use came up: it no longer holds
+    /// that link. Would catch a peer that changed its network kept out by a
+    /// link only this end still has.
+    #[test]
+    fn planes_a_link_the_far_end_dials_later_takes_over_whoever_dialled_the_first() {
+        // B is the higher destination: by the rule of a crossing it loses.
+        let mut t = MediaTable::new();
+        assert_eq!(t.attributed(A, B, LinkHandle(1), RELAYED, true, 0), KEEP);
+        assert_eq!(
+            t.attributed(A, B, LinkHandle(2), RELAYED, false, MEDIA_CROSSING_MS - 1),
+            MediaVerdict::CloseNew
+        );
+        assert_eq!(
+            t.attributed(A, B, LinkHandle(3), RELAYED, false, MEDIA_CROSSING_MS),
+            MediaVerdict::Keep {
+                close: None,
+                beside: Some(LinkHandle(1))
+            }
+        );
     }
 }
