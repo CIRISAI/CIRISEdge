@@ -1877,8 +1877,9 @@ async fn node_a_room_body_gets_through_soon_after_a_refused_claim_is_proven() {
         .unwrap();
     let mb = Mesh::start(cb).await.unwrap();
     mb.set_identity_recipients(vec![key]).unwrap();
-    eventually("the claim is refused", || async {
-        totals(&ma, crate::mesh::wire::mailbox::TOKEN_CLAIM_REFUSED) == 1
+    // Both dial, so for a moment there can be two links with a claim each.
+    eventually_dumping("the claim is refused", &[&ma, &mb], &[&a, &b], || async {
+        totals(&ma, crate::mesh::wire::mailbox::TOKEN_CLAIM_REFUSED) >= 1
     })
     .await;
     let send = |n: u8| {

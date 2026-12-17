@@ -273,8 +273,17 @@ async fn device_list_change_reaches_a_linked_contact_by_the_rows_lacking_alone()
     linked(&mc, &w.phone).await;
     within(SECONDS, "the list arrives", || holds(&w.contact, SECOND)).await;
     w.remove(&mp).await;
-    // What is lacking is read at most every thirty seconds.
-    tokio::time::sleep(Duration::from_secs(31)).await;
+    // What is lacking is read at most every thirty seconds: wait until the
+    // last reading is that long ago, so the next one is free to come at once.
+    let mut reads = w.contact.store.device_reads().missing;
+    loop {
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        let now = w.contact.store.device_reads().missing;
+        if now == reads {
+            break;
+        }
+        reads = now;
+    }
     let before = total(&mc, device_list::TOKEN_NOTICE_GOT);
     assert!(!holds(&w.contact, REMOVAL).await, "no trigger yet");
     w.contact
@@ -296,7 +305,10 @@ async fn device_list_change_made_while_a_contact_was_away_arrives_on_reconnect()
     let w = pair();
     let (mp, mc) = w.up().await;
     w.net.partition(w.phone.dest, w.contact.dest, true);
-    eventually("cut off", || async { !mp.knows_peer(&w.contact.me) }).await;
+    eventually("cut off", || async {
+        mp.attributed_links(&w.contact.me).is_empty()
+    })
+    .await;
     w.remove(&mp).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!holds(&w.contact, REMOVAL).await);
@@ -456,7 +468,14 @@ async fn device_list_arrives_whole_though_one_answer_is_lost() {
     })
     .await;
     let asks = lossy.asks();
-    assert_eq!(asks[1], asks[2], "the lost answer is asked for again");
+    let words: Vec<_> = asks.iter().map(|a| decode_ask(a)).collect();
+    assert_eq!(
+        asks[1],
+        asks[2],
+        "the lost answer is asked for again: {words:?}\n{:#?}\n{:#?}",
+        mp.metrics_totals(),
+        mc.metrics_totals()
+    );
     stop(vec![mp, mc]).await;
 }
 
@@ -552,7 +571,18 @@ async fn device_list_is_asked_for_by_each_device_of_the_contact() {
     learn(&second, &w.phone);
     learn(&w.phone, &second);
     m2.want_peer(&w.phone.me).await.unwrap();
-    eventually("the second device has the list", || holds(&second, FIRST)).await;
+    for _ in 0..1_500 {
+        if holds(&second, FIRST).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        holds(&second, FIRST).await,
+        "the second device has no list\n{:#?}\n{:#?}",
+        mp.metrics_totals(),
+        m2.metrics_totals()
+    );
     assert!(total(&m2, device_list::TOKEN_ASKED) >= 1);
     assert!(total(&mc, device_list::TOKEN_ASKED) >= 1);
     stop(vec![mp, mc, m2]).await;
@@ -640,7 +670,13 @@ async fn device_list_leaves_an_older_node_alone_after_one_refusal() {
     mc.store_changed();
     tokio::time::sleep(Duration::from_secs(33)).await;
     assert!(reads() > read, "the row lacking was read");
-    assert_eq!((no_asks.asks().len(), no_notices.asks().len()), (1, 1));
+    assert_eq!(
+        (no_asks.asks().len(), no_notices.asks().len()),
+        (1, 1),
+        "{:#?}\n{:#?}",
+        mp.metrics_totals(),
+        mc.metrics_totals()
+    );
     assert!(mc.knows_peer(&w.phone.me), "the link stays");
     stop(vec![mp, mc]).await;
 }
