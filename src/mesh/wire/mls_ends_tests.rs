@@ -857,6 +857,32 @@ async fn ends_a_device_with_no_readable_record_of_a_room_still_comes_back() {
     same_secret(&a, &c).await;
 }
 
+/// A device that lost the group starts a call before it has asked, and takes a
+/// fresh leaf for it. Would catch: the withdrawal naming the fresh vouch, which
+/// no leaf in the group has, so that nobody replaces the one it lost.
+#[tokio::test]
+async fn ends_a_device_that_took_a_new_leaf_first_still_withdraws_the_lost_one() {
+    let w = world();
+    let (a, b, mut c) = three(&w).await;
+    let old = w.last_vouch_of("carol");
+    break_group_state(&c.kv).await;
+    c.kv.put(NS_LEAF, room().as_bytes(), b"unreadable")
+        .await
+        .unwrap();
+    w.restart(&mut c, MlsVoice::Public).await;
+    c.wire
+        .start_call_group(&room(), CallId([0xC1; 32]), NOW)
+        .await
+        .unwrap();
+    assert_ne!(w.last_vouch_of("carol"), old, "a fresh leaf for the call");
+    rounds(&c, &[&a, &b]).await;
+    let asks = withdrawals_of(&w, "carol");
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0].1, old);
+    assert_eq!(a.members().await, ["alice", "bob", "carol"]);
+    same_secret(&a, &c).await;
+}
+
 /// A group nobody else was ever in has nobody to ask: it is founded again.
 /// Would catch: the founder's room left without a group for good.
 #[tokio::test]

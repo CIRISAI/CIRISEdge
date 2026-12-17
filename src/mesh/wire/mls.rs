@@ -97,7 +97,7 @@ use crate::store_port::{room_group_id, PortError, PutOutcome, RoomVoices, RowId,
 
 #[path = "mls_ends.rs"]
 mod ends;
-use ends::{Added, AskRec, EndsRt, Want};
+use ends::{Added, AskRec, EndsRt, LostRec, Want};
 pub use ends::{
     MLS_ASK_ANSWERED, MLS_ASK_NO_KEY_PACKAGE, MLS_ASK_PLACED, MLS_ASK_PUT_NOT_KEPT,
     MLS_ASK_WAITS_ANSWER, MLS_ASK_WAITS_SEAT, MLS_COMMIT_OWN_LEAF_ENDED, MLS_COMMIT_WAITS_ENDS,
@@ -683,9 +683,9 @@ struct RoomRt {
     held: bool,
     /// The ends of other leaves' vouches, as last read.
     ends: EndsRt,
-    /// The group's kept state did not read and was dropped; this device is not
+    /// The group's kept state did not read and is held no more; this device is not
     /// back in the group yet.
-    lost: bool,
+    lost: Option<LostRec>,
     /// This device's ask to be added again, begun and not answered.
     ask: Option<AskRec>,
     /// The Commits of the Welcomes this device read while asking and could not
@@ -1086,7 +1086,7 @@ impl MlsWire {
     /// No seat; the own leaf; the group.
     pub async fn start_chat_group(&self, room: &str, now_world: u64) -> Result<u64, MlsWireError> {
         let mut rt = self.rt.lock().await;
-        if rt.rooms.get(room).is_some_and(|r| r.lost) && self.has_commits(room).await? {
+        if rt.rooms.get(room).is_some_and(|r| r.lost.is_some()) && self.has_commits(room).await? {
             return Err(MlsWireError::State(
                 "the room has a group: this device lost its state and asks to be added again"
                     .into(),

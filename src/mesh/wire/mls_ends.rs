@@ -50,7 +50,7 @@ pub(super) const NS_ASK: &str = "mls/__wire__/ask";
 /// withdrawn vouch row and its member.
 const NS_ASKED: &str = "mls/__wire__/asked";
 /// The rooms whose group's kept state did not read, until this device is back
-/// in the group.
+/// in the group: a [`LostRec`] each.
 const NS_LOST: &str = "mls/__wire__/lost";
 
 /// A KeyPackage that passed both checks at use, for an Add.
@@ -142,6 +142,16 @@ pub(super) struct AskRec {
     withdrawal: Option<String>,
     /// Whether the store keeps the withdrawal.
     pub(super) placed: bool,
+}
+
+/// The place this device has in a group whose state it lost.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub(super) struct LostRec {
+    /// The device that was in it.
+    device: String,
+    /// The vouch its leaf has there, where it is known: the one to withdraw,
+    /// whatever leaf the device takes for a call meanwhile.
+    old: Option<String>,
 }
 
 /// One leaf of the tree a Commit is planned over.
@@ -781,9 +791,14 @@ impl MlsWire {
         let Some(r) = rt.rooms.get_mut(room) else {
             return Ok(());
         };
-        r.lost = lost.is_some();
+        let me = r.seat.as_ref().map(|s| s.signer.pen().device);
+        r.lost = lost.map(|v| {
+            serde_json::from_slice::<LostRec>(&v)
+                .ok()
+                .filter(|l| me.as_ref() == Some(&l.device))
+                .unwrap_or_default()
+        });
         if r.ask.is_none() {
-            let me = r.seat.as_ref().map(|s| s.signer.pen().device);
             r.ask = own.filter(|a| me.as_ref() == Some(&a.device));
         }
         for (k, v) in asked {
@@ -937,7 +952,18 @@ impl MlsWire {
         let Some(r) = rt.rooms.get(room).filter(|r| r.ends.ask_wanted || failed) else {
             return Ok(None);
         };
-        let Some(old) = r.leaf.as_ref().map(|l| l.presentation.clone()) else {
+        // A device that lost the group withdraws the vouch its leaf has there.
+        // After an answer it could not open, its leaf is the one it offered.
+        let old = match r.lost.as_ref().filter(|_| !failed) {
+            Some(l) => l
+                .old
+                .as_deref()
+                .map(unb64)
+                .transpose()?
+                .map(LeafPresentation::new),
+            None => r.leaf.as_ref().map(|l| l.presentation.clone()),
+        };
+        let Some(old) = old else {
             return Ok(None);
         };
         let pen = seat.signer.pen();
@@ -1066,8 +1092,26 @@ impl MlsWire {
         room: &str,
         why: &str,
     ) -> Result<(), MlsWireError> {
+        let rec = rt
+            .rooms
+            .get(room)
+            .map(|r| {
+                let device = r
+                    .seat
+                    .as_ref()
+                    .map(|s| s.signer.pen().device)
+                    .unwrap_or_default();
+                let old = match (&r.lost, &r.ask) {
+                    (Some(l), _) => l.old.clone(),
+                    (None, Some(a)) => Some(a.old.clone()),
+                    (None, None) => r.leaf.as_ref().map(|l| b64(l.presentation.as_bytes())),
+                };
+                LostRec { device, old }
+            })
+            .unwrap_or_default();
+        let v = serde_json::to_vec(&rec).map_err(|e| MlsWireError::State(e.to_string()))?;
         self.kv
-            .put(NS_LOST, room.as_bytes(), b"1")
+            .put(NS_LOST, room.as_bytes(), &v)
             .await
             .map_err(|e| MlsWireError::State(e.to_string()))?;
         self.groups
@@ -1076,7 +1120,7 @@ impl MlsWire {
             })
             .await?;
         if let Some(r) = rt.rooms.get_mut(room) {
-            r.lost = true;
+            r.lost = Some(rec);
         }
         self.bump(MLS_GROUP_STATE_UNREADABLE);
         tracing::warn!(
@@ -1090,10 +1134,10 @@ impl MlsWire {
 
     /// This device holds the room's group again.
     pub(super) async fn not_lost(&self, rt: &mut Rt, room: &str) {
-        let Some(r) = rt.rooms.get_mut(room).filter(|r| r.lost) else {
+        let Some(r) = rt.rooms.get_mut(room).filter(|r| r.lost.is_some()) else {
             return;
         };
-        r.lost = false;
+        r.lost = None;
         if self.kv.delete(NS_LOST, room.as_bytes()).await.is_err() {
             self.bump(MLS_WIRE_STORE_UNAVAILABLE);
         }
@@ -1122,9 +1166,9 @@ impl MlsWire {
         room: &str,
         now_world: u64,
     ) -> Result<(), MlsWireError> {
-        if !rt.rooms.get(room).is_some_and(|r| r.lost) {
+        let Some(lost) = rt.rooms.get(room).and_then(|r| r.lost.clone()) else {
             return Ok(());
-        }
+        };
         if !self.has_commits(room).await? {
             let leaf = self.ensure_leaf(rt, room, now_world).await?;
             let chat = GroupRef::Chat {
@@ -1143,8 +1187,7 @@ impl MlsWire {
         if let Some(r) = rt.rooms.get_mut(room) {
             r.ends.ask_wanted = r.ask.is_none();
         }
-        let no_leaf = rt.rooms.get(room).is_some_and(|r| r.leaf.is_none());
-        if self.drive_ask(rt, room, now_world).await? || no_leaf {
+        if self.drive_ask(rt, room, now_world).await? || lost.old.is_none() {
             self.keep_pool(rt, room, now_world).await?;
         }
         Ok(())
