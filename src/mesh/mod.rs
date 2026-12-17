@@ -10,6 +10,7 @@ pub mod anchor;
 pub mod awake;
 pub mod budget;
 pub mod bulk;
+pub mod device_list;
 pub mod dialer;
 pub mod direct;
 pub mod driver;
