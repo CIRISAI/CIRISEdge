@@ -293,20 +293,7 @@ impl World {
                 self.sends.push((to.clone(), frame.clone()));
                 match frame {
                     BlobFrame::Want { row_id, wants } => {
-                        let row = RowId(row_id.0);
-                        let lost = self.second_lost.contains(&row);
-                        for w in &wants {
-                            if lost && w.blob_id == self.id(1) {
-                                self.gated.push((to.clone(), row, *w));
-                                self.feed(PullIn::Held {
-                                    peer: to.clone(),
-                                    row,
-                                    tags: &[w.tag],
-                                });
-                            } else {
-                                self.serve(&to, w);
-                            }
-                        }
+                        self.wanted(&to, RowId(row_id.0), &wants);
                     }
                     BlobFrame::Cancel { tags } => {
                         for t in tags {
@@ -1784,6 +1771,24 @@ fn a_slot_is_given_up_only_to_a_pull_that_waits() {
 }
 
 impl World {
+    /// Wants for `row` reach `to`: served, or held at the receive gate where
+    /// the row's second chunk waits on a receipt.
+    fn wanted(&mut self, to: &PeerRef, row: RowId, wants: &[BlobWantEntry]) {
+        let lost = self.second_lost.contains(&row);
+        for w in wants {
+            if lost && w.blob_id == self.id(1) {
+                self.gated.push((to.clone(), row, *w));
+                self.feed(PullIn::Held {
+                    peer: to.clone(),
+                    row,
+                    tags: &[w.tag],
+                });
+            } else {
+                self.serve(to, w);
+            }
+        }
+    }
+
     /// The receipts came: every held want goes.
     fn open_gates(&mut self) {
         self.second_lost.clear();
