@@ -662,6 +662,9 @@ struct Rec {
     initiator: Option<bool>,
     /// The destination this node dialled, known at the same moment.
     peer_destination: Option<[u8; 16]>,
+    /// The hop count of the relayed path this link was last seen on, kept for
+    /// when the path table names another path to the same destination.
+    relayed_hops: Option<u8>,
     /// While set and in the future, new messages are cut at the direct part
     /// size (rule D10).
     guard_until: Option<Instant>,
@@ -701,6 +704,7 @@ impl Table {
                 initiator: None,
                 peer_destination: None,
                 alt: None,
+                relayed_hops: None,
                 guard_until: None,
                 reasm: Reassembler::new(),
                 up_sent: false,
@@ -1425,6 +1429,14 @@ fn map_failure(f: leviculum_core::direct_link::Failure) -> DirectFailure {
 impl Inner {
     async fn emit(&self, ev: LinkEvent) {
         let _ = self.tx.send(ev).await;
+    }
+
+    /// The punched interfaces this node's links were moved onto.
+    fn direct_interfaces(&self) -> HashSet<usize> {
+        let ids: Vec<LinkId> = lock(&self.table).by_handle.values().map(|r| r.id).collect();
+        ids.iter()
+            .filter_map(|id| self.node.direct_link_interface(id))
+            .collect()
     }
 
     /// Detach the hint interfaces that have carried no link for
@@ -2392,14 +2404,56 @@ impl LinkLayer for RnsLink {
         let Some(id) = lock(&self.inner.table).by_handle.get(&link.0).map(|r| r.id) else {
             return PathKind::Unknown;
         };
-        if self.inner.node.direct_link_interface(&id).is_some() {
+        let node = &self.inner.node;
+        if node.direct_link_interface(&id).is_some() {
             return PathKind::Direct;
         }
-        match self.inner.node.hops_to(&DestinationHash::new(peer)) {
-            Some(1) => PathKind::Neighbour,
-            Some(hops) if hops > 1 => PathKind::Forwarded { hops },
-            _ => PathKind::Unknown,
+        let info = node
+            .link_list()
+            .into_iter()
+            .find(|l| l.link_id == id || l.wire_link_id == id);
+        let on = info.as_ref().and_then(|l| l.interface_index);
+        // A link dialled after another to the same peer went direct travels the
+        // punched path too, though no upgrade moved it there.
+        if on.is_some_and(|i| self.inner.direct_interfaces().contains(&i)) {
+            return PathKind::Direct;
         }
+        let route = node.get_path_clone(&DestinationHash::new(peer));
+        // The path table names the path a NEW link would take. It speaks for
+        // this one only while both are on the same interface.
+        match route {
+            Some(r) if on.is_none_or(|i| i == r.interface_index) => match r.hops {
+                0 => PathKind::Unknown,
+                1 => PathKind::Neighbour,
+                hops => {
+                    if let Some(rec) = lock(&self.inner.table).by_handle.get_mut(&link.0) {
+                        rec.relayed_hops = Some(hops);
+                    }
+                    PathKind::Forwarded { hops }
+                }
+            },
+            _ => {
+                let seen = lock(&self.inner.table)
+                    .by_handle
+                    .get(&link.0)
+                    .and_then(|r| r.relayed_hops);
+                let relayed = info.is_some_and(|l| l.via_relay.is_some());
+                // Through a relay is two hops at least.
+                match seen.or(relayed.then_some(2)) {
+                    Some(hops) => PathKind::Forwarded { hops },
+                    None => PathKind::Unknown,
+                }
+            }
+        }
+    }
+
+    fn dials_direct(&self, destination: [u8; 16]) -> bool {
+        self.inner
+            .node
+            .get_path_clone(&DestinationHash::new(destination))
+            .is_some_and(|r| {
+                r.hops == 1 && self.inner.direct_interfaces().contains(&r.interface_index)
+            })
     }
 }
 

@@ -213,7 +213,7 @@ pub(crate) struct Cast {
     pub(crate) clock: Arc<TokioClock>,
     people: Vec<Person>,
     pub(crate) meshes: Vec<MeshHandle>,
-    pub(crate) _net: crate::mesh::link::mem::MemNet,
+    pub(crate) net: crate::mesh::link::mem::MemNet,
 }
 
 impl Cast {
@@ -228,7 +228,7 @@ impl Cast {
             clock,
             people: Vec::new(),
             meshes,
-            _net: net,
+            net,
         }
     }
 }
@@ -390,6 +390,40 @@ async fn cast_build(
     provisional_max: Option<usize>,
     bulk: bool,
 ) -> Cast {
+    cast_tuned(
+        names,
+        prefer,
+        apart,
+        members,
+        withhold,
+        with_call,
+        shaping,
+        media_off,
+        shaped_only,
+        provisional_max,
+        bulk,
+        |_, _, _| {},
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // a test fixture's knobs
+/// [`cast_build`], with `tune` run on each node's configuration before any
+/// node starts.
+async fn cast_tuned(
+    names: &[&'static str],
+    prefer: &[Option<usize>],
+    apart: &[(usize, usize)],
+    members: &[usize],
+    withhold: &[(usize, usize)],
+    with_call: &[bool],
+    shaping: bool,
+    media_off: &[usize],
+    shaped_only: &[usize],
+    provisional_max: Option<usize>,
+    bulk: bool,
+    tune: impl Fn(&crate::mesh::link::mem::MemNet, &[Person], &mut crate::mesh::node::MeshConfig),
+) -> Cast {
     let net = crate::mesh::link::mem::MemNet::new(61);
     let mut people = Vec::new();
     for (i, name) in names.iter().enumerate() {
@@ -503,13 +537,14 @@ async fn cast_build(
                 seed: Some(u64::try_from(i).unwrap() + 1),
             });
         }
+        tune(&net, &people, &mut cfg);
         meshes.push(Mesh::start(cfg).await.unwrap());
     }
     Cast {
         clock,
         people,
         meshes,
-        _net: net,
+        net,
     }
 }
 
@@ -2733,3 +2768,6 @@ async fn node_a_start_waiting_for_the_store_is_dropped_by_suspend_and_not_starte
     assert_eq!(a.call_reach().await.unwrap_err(), CallWireError::NoCall);
     stop(c).await;
 }
+
+#[path = "wire_witness_call_move.rs"]
+mod moves;

@@ -79,6 +79,7 @@ use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::late_reader::{LateHost, LateReader, LateReaderConfig};
 use super::link::{CloseReason, Destination, LinkError, LinkHandle, LinkLayer, PathKind, PeerKeys};
 use super::mailbox::{Membership, SendOutcome};
+use super::media::MediaPort;
 use super::metrics::Recorder;
 use super::pace::{BudgetReading, EgressPort, PaceSink, PacerTask, PieceGate, Queued};
 use super::path_events::{
@@ -95,7 +96,7 @@ use super::person_rows::{
     self as prow, OfferBook, OfferFeed, PersonFetch, PersonRowsHandler, WireCursor,
     PERSON_ROWS_KIND,
 };
-use super::planes::{MediaTable, MediaVerdict};
+use super::planes::{MediaHeld, MediaTable, MediaVerdict};
 use super::pressure::{
     GuardedLayer, TOKEN_BULK_DIAL_HELD, TOKEN_DIAL_ABANDONED, TOKEN_LINK_CLOSED_SUSPENDED,
 };
@@ -819,6 +820,10 @@ struct Shared {
     planes: PlaneClaims,
     media: Mutex<MediaTable>,
     media_state: Mutex<MediaState>,
+    /// The path to a peer moved: the media keeper looks now, not at its tick.
+    media_wake: tokio::sync::Notify,
+    /// Bumped when a newer media link takes over from an older one.
+    media_moved: watch::Sender<u64>,
     stash: Mutex<HashMap<LinkHandle, Stashed>>,
     blob: OnceLock<Arc<BlobWire>>,
     blobs: OnceLock<Blobs>,
@@ -1273,6 +1278,8 @@ impl Mesh {
             planes: Arc::new(Mutex::new(HashMap::new())),
             media: Mutex::new(MediaTable::new()),
             media_state: Mutex::new(MediaState::default()),
+            media_wake: tokio::sync::Notify::new(),
+            media_moved: watch::channel(0).0,
             stash: Mutex::new(HashMap::new()),
             blob: OnceLock::new(),
             blobs: OnceLock::new(),
@@ -3007,6 +3014,7 @@ fn direct_notice(sh: &Arc<Shared>, n: DirectNotice) {
                 now_ms: sh.clock.now_ms(),
             });
             sh.rec.count("mesh_node_path_changed", sh.scope_of(link));
+            media_path_moved(sh, link, path);
             if let Some(c) = sh.call.get() {
                 c.on_path_changed(link, path);
             }
@@ -3143,6 +3151,71 @@ const MEDIA_EARLY_CLOSE_MS: u64 = 5_000;
 // so it never counts as a failed dial there (a 47.0.2 dialler included).
 const _: () = assert!(MEDIA_OPEN_HOLD.as_millis() > MEDIA_EARLY_CLOSE_MS as u128);
 
+/// How long the media link a newer one took over from stays open at the end
+/// that dialled both: what was sent on it before the far end changed over
+/// still arrives.
+const MEDIA_MOVE_LINGER: Duration = Duration::from_secs(3);
+/// By when the far end must have changed over. One that still sends on the
+/// older link then has not taken the newer one, which is closed instead.
+const MEDIA_MOVE_PROVEN_BY: Duration = Duration::from_secs(12);
+/// The end that did not dial closes neither of the two, unless the dialler has
+/// not closed the older one by then.
+const MEDIA_MOVE_FAR_BOUND: Duration = Duration::from_secs(30);
+/// How often a link that is being left is looked at.
+const MEDIA_MOVE_CHECK: Duration = Duration::from_secs(1);
+/// The longest wait between two tries to move a call to a peer's new path.
+const MEDIA_MOVE_RETRY_MAX: Duration = Duration::from_mins(1);
+// The newer link is handed to the call a crossing settle after it is
+// attributed, and the open may be held: both fit before the verdict.
+const _: () = assert!(MEDIA_MOVE_PROVEN_BY.as_millis() > MEDIA_OPEN_HOLD.as_millis());
+
+/// A dial that moves a running call onto the path its peer is reached by now.
+struct MoveTry {
+    /// Tries so far in this episode.
+    tries: u32,
+    /// The dial under way, since when.
+    since: Option<tokio::time::Instant>,
+    /// No other try before this.
+    next: tokio::time::Instant,
+    /// The link the last dial came up as.
+    link: Option<LinkHandle>,
+}
+
+/// Whether the media link in use should give way to one on another path: a
+/// relayed one once the peer is reached directly (`direct`) and a new dial
+/// would go that way (`dials_direct`); one on the punched path once that path
+/// is gone, whatever way is left. The end that dialled the link moves it, so
+/// the two ends never both dial.
+fn media_move_due(held: MediaHeld, direct: bool, dials_direct: impl FnOnce() -> bool) -> bool {
+    held.initiator
+        && match held.path {
+            PathKind::Neighbour => false,
+            PathKind::Direct => !direct,
+            _ => direct && dials_direct(),
+        }
+}
+
+/// The identity link `link` travels `path` now: the keeper moves a running
+/// call's media link after it.
+fn media_path_moved(sh: &Arc<Shared>, link: LinkHandle, path: PathKind) {
+    let Some(dest) = sh.lock().links.get(&link).and_then(|i| i.destination) else {
+        return;
+    };
+    {
+        let mut st = sh
+            .media_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if path == PathKind::Direct {
+            st.direct.insert(link, dest);
+        } else {
+            st.direct.remove(&link);
+        }
+        st.moves.remove(&dest);
+    }
+    sh.media_wake.notify_one();
+}
+
 /// An identity link kept for a call to a peer that cannot open a media link.
 struct Stashed {
     dest: [u8; 16],
@@ -3175,9 +3248,40 @@ struct MediaState {
     /// Peers that agreed to carry replication on a bulk link, by destination:
     /// the keeper holds a link to each (the lower destination dials).
     bulk_dests: std::collections::HashSet<[u8; 16]>,
+    /// The identity links on a punched path, with their destination. That path
+    /// is the link's own: it is gone when the link is.
+    direct: HashMap<LinkHandle, [u8; 16]>,
+    /// Calls being moved to their peer's new path.
+    moves: HashMap<[u8; 16], MoveTry>,
 }
 
 impl MediaState {
+    /// Whether `dest` is reached over a punched path now.
+    fn is_direct(&self, dest: &[u8; 16]) -> bool {
+        self.direct.values().any(|d| d == dest)
+    }
+
+    /// Start a try to move the call with `dest`, unless one is under way or the
+    /// wait after the last is not over.
+    fn try_move(&mut self, dest: [u8; 16], now: tokio::time::Instant) -> bool {
+        let m = self.moves.entry(dest).or_insert(MoveTry {
+            tries: 0,
+            since: None,
+            next: now,
+            link: None,
+        });
+        if m.since
+            .is_some_and(|s| now.duration_since(s) < MEDIA_DIAL_WINDOW)
+            || now < m.next
+        {
+            return false;
+        }
+        m.since = Some(now);
+        m.next = now + Duration::from_secs(1u64 << m.tries.min(6)).min(MEDIA_MOVE_RETRY_MAX);
+        m.tries = m.tries.saturating_add(1);
+        true
+    }
+
     /// Bar `dest` from media dials after failed dials: for [`NO_MEDIA_FIRST`]
     /// the first time, doubling each time in a row, up to [`NO_MEDIA_FOR`].
     /// Returns when the bar ends.
@@ -3285,6 +3389,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     loop {
         tokio::select! {
             () = tick_unless_quiet(&mut tick, &quiet) => {}
+            () = sh.media_wake.notified(), if !*quiet.borrow() => {}
             () = wait_true(&mut shutdown) => return,
         }
         let now = sh.life.awake.instant();
@@ -3316,6 +3421,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
         let mut to_dial: Vec<([u8; 16], PeerRef, Option<crate::call::types::RoomRef>)> = Vec::new();
         let mut to_close: Vec<LinkHandle> = Vec::new();
         let mut to_bulk_dial: Vec<[u8; 16]> = Vec::new();
+        let mut to_move: Vec<[u8; 16]> = Vec::new();
         {
             let mut st = sh
                 .media_state
@@ -3345,6 +3451,17 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                     let since = *st.up_since.entry(*d).or_insert(now);
                     if now.duration_since(since) >= Duration::from_millis(MEDIA_EARLY_CLOSE_MS) {
                         st.stayed_up(d);
+                    }
+                    if let Some(held) = table.held(d) {
+                        if !media_move_due(held, st.is_direct(d), || sh.layer.dials_direct(*d)) {
+                            // Not before the older link is gone: until then the
+                            // newer can still turn out refused.
+                            if !table.is_moving(d) {
+                                st.moves.remove(d);
+                            }
+                        } else if st.try_move(*d, now) {
+                            to_move.push(*d);
+                        }
                     }
                     continue;
                 }
@@ -3458,6 +3575,37 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&d);
                     media_dial_failed(&sh2, d);
+                }
+            });
+        }
+        for d in to_move {
+            // The call's own standing was read when its link was opened, and
+            // the path is one the two nodes already share: nothing is shown
+            // here that the peer does not have.
+            let sh2 = Arc::clone(&sh);
+            sh.spawn(async move {
+                sh2.planes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(d, PLANE_MEDIA);
+                sh2.rec.count("mesh_media_move_started", Scope::Node);
+                if dial_keyed(&sh2, d).await.is_err() {
+                    sh2.planes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&d);
+                    // The link in use still is: no failed media dial, only
+                    // another try after its wait.
+                    if let Some(m) = sh2
+                        .media_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .moves
+                        .get_mut(&d)
+                    {
+                        m.since = None;
+                    }
+                    sh2.rec.count("mesh_media_move_failed", Scope::Node);
                 }
             });
         }
@@ -4193,6 +4341,92 @@ async fn media_open_held(
     }
 }
 
+/// A media link a newer one to the same peer took over from.
+struct Leaving {
+    since: tokio::time::Instant,
+    /// What had come in on it at the last look.
+    heard: u64,
+    next: tokio::time::Instant,
+}
+
+impl Leaving {
+    /// `link`, if a newer one took over from it.
+    fn of(sh: &Shared, link: LinkHandle, port: Option<&MediaPort>) -> Option<Self> {
+        sh.media
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .taken_over_by(link)?;
+        let now = tokio::time::Instant::now();
+        Some(Self {
+            since: now,
+            heard: port.map_or(0, |p| p.counters().delivered),
+            next: now + MEDIA_MOVE_CHECK,
+        })
+    }
+
+    /// When it is looked at next; never, if no link is being left.
+    async fn due(this: Option<&Self>) {
+        match this {
+            Some(l) => tokio::time::sleep_until(l.next).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// One look. The end that dialled both closes the older link once the far
+    /// end no longer sends on it, or the newer one if the far end never left
+    /// the older. `None` ends the watch.
+    fn look(
+        mut self,
+        sh: &Arc<Shared>,
+        link: LinkHandle,
+        initiator: bool,
+        port: Option<&MediaPort>,
+    ) -> Option<Self> {
+        // The newer link died: this one is in use again.
+        let newer = sh
+            .media
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .taken_over_by(link)?;
+        let now = tokio::time::Instant::now();
+        let heard = port.map_or(0, |p| p.counters().delivered);
+        let silent = heard == self.heard;
+        let age = now.duration_since(self.since);
+        let (close, token) = if !initiator {
+            if age < MEDIA_MOVE_FAR_BOUND {
+                (None, "")
+            } else {
+                (Some(link), "mesh_media_move_old_link_closed")
+            }
+        } else if silent && age >= MEDIA_MOVE_LINGER {
+            (Some(link), "mesh_media_move_done")
+        } else if age >= MEDIA_MOVE_PROVEN_BY {
+            for m in sh
+                .media_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .moves
+                .values_mut()
+                .filter(|m| m.link == Some(newer))
+            {
+                m.next = now + MEDIA_MOVE_RETRY_MAX;
+            }
+            (Some(newer), "mesh_media_move_not_taken")
+        } else {
+            (None, "")
+        };
+        if let Some(l) = close {
+            sh.rec.count(token, Scope::Link(l));
+            let sh2 = Arc::clone(sh);
+            sh.spawn(async move { sh2.layer.close(l).await });
+            return None;
+        }
+        self.heard = heard;
+        self.next = now + MEDIA_MOVE_CHECK;
+        Some(self)
+    }
+}
+
 /// One media-plane link, from hand-up to close. It carries call frames and
 /// media datagrams only, takes no part in the dial policy, replication, the
 /// accord set, the mailbox, blobs or shaping, and has one per peer.
@@ -4237,6 +4471,9 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
     let mut bulk_peer: Option<PeerRef> = None;
     let mut agreed_rx = sh.agreed_tx.subscribe();
     let mut agreed_open = true;
+    let mut moved_rx = sh.media_moved.subscribe();
+    let mut leaving: Option<Leaving> = None;
+    let port = media.as_ref().map(|m| m.port.clone());
     let mut cur = current;
     loop {
         if let (LinkState::Attributed { peer }, false) = (&cur, attributed) {
@@ -4253,11 +4490,12 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
             }
             if let (Some(dest), Some(lid), Some(m)) = (destination, link_id, media.take()) {
                 {
+                    let path = sh.layer.path_of(link, dest);
                     let verdict = sh
                         .media
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .attributed(sh.layer.own_destination(), dest, link, lid, initiator);
+                        .attributed(sh.layer.own_destination(), dest, link, path, initiator);
                     let drop_link = |l: LinkHandle| {
                         let sh2 = Arc::clone(&sh);
                         sh.spawn(async move { sh2.layer.close(l).await });
@@ -4267,7 +4505,11 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                             sh.rec.count("mesh_media_duplicate_link", Scope::Link(link));
                             drop_link(link);
                         }
-                        MediaVerdict::Keep { close } => {
+                        MediaVerdict::Keep { close, beside } => {
+                            if let Some(old) = beside {
+                                sh.rec.count("mesh_media_link_taken_over", Scope::Link(old));
+                                sh.media_moved.send_modify(|n| *n = n.wrapping_add(1));
+                            }
                             if let Some(old) = close {
                                 sh.rec.count("mesh_media_duplicate_link", Scope::Link(old));
                                 drop_link(old);
@@ -4277,7 +4519,11 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                                     .media_state
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                let dial = st.dialling.remove(&dest).map(|t| {
+                                let moving = st.moves.get_mut(&dest).and_then(|m| {
+                                    m.link = Some(link);
+                                    m.since.take()
+                                });
+                                let dial = st.dialling.remove(&dest).or(moving).map(|t| {
                                     u64::try_from(sh.life.awake.since(t).as_millis())
                                         .unwrap_or(u64::MAX)
                                 });
@@ -4298,7 +4544,8 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .link_to(&dest)
-                                == Some(link);
+                                == Some(link)
+                                && !matches!(*state.borrow(), LinkState::Closed { .. });
                             if !still {
                                 continue;
                             }
@@ -4322,7 +4569,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                                     media_in: m.inbound,
                                     seal: m.seal,
                                     shaped: false,
-                                    path: sh.layer.path_of(link, dest),
+                                    path,
                                     dial_ms,
                                 });
                             }
@@ -4366,6 +4613,14 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                         );
                     }
                 }
+            }
+            // A newer link took over from this one: it is watched until the
+            // far end sends on the newer one, then closed.
+            _ = moved_rx.changed(), if leaving.is_none() => {
+                leaving = Leaving::of(&sh, link, port.as_ref());
+            }
+            () = Leaving::due(leaving.as_ref()) => {
+                leaving = leaving.take().and_then(|l| l.look(&sh, link, initiator, port.as_ref()));
             }
             r = state.changed(), if state_open => {
                 if r.is_err() {
@@ -4420,7 +4675,6 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
         if let Some(b) = sh.blob.get() {
             b.link_down(link, p.clone());
         }
-        bulk_link_gone(&sh, p);
     }
     sh.provisional
         .lock()
@@ -4428,10 +4682,17 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
         .remove(&link);
     sh.lock().links.remove(&link);
     sh.bump_links();
-    sh.media
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .closed(link);
+    let other = {
+        let mut t = sh
+            .media
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        t.closed(link);
+        destination.and_then(|d| t.link_to(&d))
+    };
+    if let (Some(p), None) = (&bulk_peer, other) {
+        bulk_link_gone(&sh, p);
+    }
     if let Some(c) = sh.call.get() {
         c.on_link_closed(link);
     }
@@ -4825,6 +5086,17 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     // HOOKUP direct: the link closed (attributed or not).
     if let Some(d) = &sh.direct {
         d.closed(link);
+    }
+    let was_direct = sh
+        .media_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .direct
+        .remove(&link)
+        .is_some();
+    if was_direct {
+        // Its punched path went with it, and with that a call's media link.
+        sh.media_wake.notify_one();
     }
     let reason = *closed.borrow();
     if let Some(r) = reason {

@@ -1,0 +1,247 @@
+//! Node-level witnesses for a running call that follows its peer's path: onto
+//! the punched path when the two nodes go direct, and back when it is lost.
+//!
+//! The nodes are `MemNet` nodes on a relayed path with the direct-link wire on.
+//! A link's path is its own there, as on the real layer: a media link dialled
+//! before the pair went direct stays relayed, and one dialled over the punched
+//! path goes silent when that path does.
+
+use super::*;
+use crate::call::core::LegPath;
+use crate::mesh::link::mem::DirectScript;
+use crate::mesh::wire::direct::DirectWireConfig;
+use crate::store_port::{MayShow, WaitKind};
+
+/// The settle a link waits before the call takes it, as the node ships it.
+const SETTLE_MS: u64 = 1_000;
+
+fn standing(c: &Cast, answer: &MayShow) {
+    for (i, p) in c.people.iter().enumerate() {
+        for q in c.people.iter().filter(|q| q.s.me != p.s.me) {
+            p.s.store.set_may_show(q.s.me.clone(), answer.clone());
+        }
+        c.meshes[i].store_changed();
+    }
+}
+
+/// Two members in a call over a relayed path, each publishing. Neither store
+/// can say yet whether the other may see its address, so the nodes are not
+/// direct; `dialler` dials.
+async fn relayed_call(dialler: usize) -> (Cast, [StreamId; 2]) {
+    let prefer = if dialler == 0 {
+        [Some(1), None]
+    } else {
+        [None, Some(0)]
+    };
+    let c = cast_tuned(
+        &["alice", "bob"],
+        &prefer,
+        &[],
+        &[0, 1],
+        &[],
+        &[true, true],
+        false,
+        &[],
+        &[],
+        None,
+        false,
+        |net, people, cfg| {
+            let (a, b) = (&people[0].s, &people[1].s);
+            net.set_relayed(a.dest, b.dest, 2);
+            net.script_direct(a.dest, b.dest, DirectScript::Accept, None);
+            for (p, q) in [(a, b), (b, a)] {
+                p.store.set_may_show(
+                    q.me.clone(),
+                    MayShow::Waiting(WaitKind::Other(Arc::from("not yet"))),
+                );
+            }
+            cfg.session.crossing_settle_ms = SETTLE_MS;
+            cfg.wire.direct = Some(DirectWireConfig::default());
+        },
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    for i in 0..2usize {
+        c.meshes[i]
+            .call()
+            .unwrap()
+            .join(join_spec(&c.people, i, &[0, 1]))
+            .await
+            .unwrap();
+    }
+    reaches(&c, 0, 1).await;
+    reaches(&c, 1, 0).await;
+    let streams = [publish(&c, 0).await, publish(&c, 1).await];
+    for from in 0..2usize {
+        let s = streams[from];
+        let got = talk_until(&c, from, s, 1 - from, 10, 40, |f| f.stream == s).await;
+        assert!(got.len() >= 10, "{from} is heard before anything moves");
+    }
+    (c, streams)
+}
+
+/// Both say a numbered frame every 20 ms for `secs`, then fall quiet for 2 s.
+/// The numbers each one was handed of the other's, in order.
+/// `each` runs after every frame.
+async fn talk_both(
+    c: &Cast,
+    streams: [StreamId; 2],
+    secs: u64,
+    word: &str,
+    mut each: impl FnMut(),
+) -> [Vec<u32>; 2] {
+    let mut got: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+    let say_for = u32::try_from(secs * 50).unwrap();
+    for n in 0..say_for + 100 {
+        each();
+        for from in 0..2usize {
+            if n < say_for {
+                say(c, from, streams[from], &format!("{word}-{n}"));
+            }
+            for f in heard(c, 1 - from, Duration::from_millis(10)).await {
+                let text = String::from_utf8(f.bytes.clone()).unwrap();
+                if let (true, Some(k)) = (
+                    f.stream == streams[from],
+                    text.strip_prefix(word).and_then(|t| t.strip_prefix('-')),
+                ) {
+                    got[1 - from].push(k.parse().unwrap());
+                }
+            }
+        }
+    }
+    got
+}
+
+fn both(c: &Cast, token: &str) -> u64 {
+    c.meshes.iter().map(|m| count_node(m, token)).sum()
+}
+
+fn leg_paths(c: &Cast) -> Vec<LegPath> {
+    c.meshes
+        .iter()
+        .flat_map(|m| m.call().unwrap().call_leg_stats())
+        .map(|l| l.path)
+        .collect()
+}
+
+/// Would catch a call that stays on the relay for its whole life because it
+/// started before the two nodes went direct (CIRISEdge#1149): the standing
+/// arrives in the middle of the call, the nodes go direct, and the call follows
+/// without losing one frame either way, whichever end dialled, under fresh
+/// keys and counters that the far end opens. The relayed link is closed only
+/// afterwards, and the call's own account says how long it was on each path.
+#[tokio::test(start_paused = true)]
+async fn node_a_running_call_moves_to_the_direct_path_and_loses_no_frame() {
+    for dialler in [0usize, 1] {
+        let (c, streams) = relayed_call(dialler).await;
+        assert!(c.meshes.iter().all(|m| m.direct_links() == 0));
+        let links = |c: &Cast| c.meshes.iter().map(MeshHandle::open_links).sum::<usize>();
+        let before = links(&c);
+        standing(&c, &MayShow::Yes);
+        let got = talk_both(&c, streams, 20, "move", || {}).await;
+        assert!(c.meshes.iter().all(|m| m.direct_links() == 1));
+        for (i, v) in got.iter().enumerate() {
+            assert_eq!(
+                *v,
+                (0..1_000).collect::<Vec<u32>>(),
+                "dialler {dialler}: every frame reached {i}, once and in order"
+            );
+        }
+        assert_eq!(both(&c, "mesh_media_move_started"), 1, "one end dialled");
+        assert_eq!(both(&c, "mesh_media_move_done"), 1, "the relayed link went");
+        assert_eq!(both(&c, "mesh_media_move_not_taken"), 0);
+        assert_eq!(links(&c), before, "one media link each again");
+        for m in &c.meshes {
+            for (token, n) in m.call().unwrap().call_counters() {
+                assert!(
+                    !token.starts_with("av_hop_") || n == 0,
+                    "dialler {dialler}: {token} {n}"
+                );
+            }
+        }
+        assert_eq!(leg_paths(&c), [LegPath::Direct, LegPath::Direct]);
+        for i in 0..2usize {
+            c.meshes[i].call().unwrap().end_call().unwrap();
+            let ended = drain_until_ended(&c.meshes[i]).await;
+            let ms = ended.leg_ms_by_path;
+            assert!(ms.direct >= 15_000, "{i}: {ms:?}");
+            assert!(ms.forwarded > 0, "{i}: {ms:?}");
+            assert_eq!((ms.unknown, ms.neighbour), (0, 0), "{i}: {ms:?}");
+        }
+        stop(c).await;
+    }
+}
+
+async fn drain_until_ended(m: &MeshHandle) -> crate::call::core::CallSummary {
+    loop {
+        let e = tokio::time::timeout(Duration::from_secs(30), m.call().unwrap().next_call_event())
+            .await
+            .expect("the call ends")
+            .expect("the wire is open");
+        if let WireEvent::Ended(s) = e {
+            return *s;
+        }
+    }
+}
+
+/// Would catch a call left on a path that is gone: what is sent on a link
+/// dialled over the punched path is lost with that path, and nothing says so
+/// for minutes. The call is back on the relay in seconds, and it goes direct
+/// again with the nodes.
+#[tokio::test(start_paused = true)]
+async fn node_a_call_on_the_direct_path_is_back_on_the_relay_when_that_path_is_lost() {
+    let (c, streams) = relayed_call(0).await;
+    standing(&c, &MayShow::Yes);
+    let got = talk_both(&c, streams, 10, "up", || {}).await;
+    assert_eq!(leg_paths(&c), [LegPath::Direct, LegPath::Direct]);
+    assert!(got.iter().all(|v| v.len() == 500));
+    // The path goes, and the stores no longer vouch: it stays gone.
+    for (i, p) in c.people.iter().enumerate() {
+        let q = &c.people[1 - i];
+        p.s.store.set_may_show(
+            q.s.me.clone(),
+            MayShow::Waiting(WaitKind::Other(Arc::from("not yet"))),
+        );
+    }
+    c.net.direct_down(c.people[0].s.dest, c.people[1].s.dest);
+    let got = talk_both(&c, streams, 20, "down", || {}).await;
+    for (i, v) in got.iter().enumerate() {
+        // The settle, and the dial: 3 s of 20 ms frames at the very most.
+        let first = v.first().copied().unwrap_or(u32::MAX);
+        assert!(first <= 150, "{i} hears again from frame {first}");
+        assert_eq!(*v, (first..1_000).collect::<Vec<u32>>(), "{i}");
+    }
+    assert_eq!(leg_paths(&c), [LegPath::Forwarded { hops: 2 }; 2]);
+    stop(c).await;
+}
+
+/// Would catch a move that takes the call down with it when the newer link is
+/// closed at once (a peer of an older version keeps the older of the two by
+/// its own rule, or refuses): the call goes on over the link it had, and the
+/// tries slow down.
+#[tokio::test(start_paused = true)]
+async fn node_a_move_the_peer_refuses_leaves_the_call_on_its_link() {
+    let (c, streams) = relayed_call(0).await;
+    standing(&c, &MayShow::Yes);
+    let (a, b) = (c.people[0].s.dest, c.people[1].s.dest);
+    let mut seen = 0;
+    let got = talk_both(&c, streams, 20, "stay", || {
+        let n = both(&c, "mesh_media_link_taken_over");
+        if n >= seen + 2 {
+            seen = n;
+            c.net.close_newest(a, b);
+        }
+    })
+    .await;
+    for (i, v) in got.iter().enumerate() {
+        assert_eq!(*v, (0..1_000).collect::<Vec<u32>>(), "{i}");
+    }
+    let tries = both(&c, "mesh_media_move_started");
+    assert!((2..=8).contains(&tries), "{tries} tries in 22 s");
+    assert_eq!(
+        both(&c, "mesh_media_peer_unsupported"),
+        0,
+        "nobody is barred"
+    );
+    stop(c).await;
+}

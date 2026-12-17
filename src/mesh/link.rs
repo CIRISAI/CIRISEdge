@@ -732,6 +732,12 @@ pub trait LinkLayer: Send + Sync + 'static {
         PathKind::Unknown
     }
 
+    /// Whether a link dialled to `destination` now would travel the punched
+    /// path another link to it was moved onto. The default has no such paths.
+    fn dials_direct(&self, _destination: [u8; 16]) -> bool {
+        false
+    }
+
     /// Stop the transport for the host's background: no socket, interface or
     /// listener stays open and nothing is received. The node closes every
     /// link first (while the interfaces can still carry the closes), then

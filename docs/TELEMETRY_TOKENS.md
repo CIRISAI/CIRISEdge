@@ -469,9 +469,15 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_media_during_promotion` | `src/mesh/media.rs` |
 | `mesh_media_fallback_identity` | `src/mesh/node.rs` |
 | `mesh_media_link_idle_closed` | `src/mesh/node.rs` |
+| `mesh_media_link_taken_over` | `src/mesh/node.rs` |
 | `mesh_media_link_unusable` | `src/mesh/node.rs` |
 | `mesh_media_link_up` | `src/mesh/node.rs` |
 | `mesh_media_malformed` | `src/mesh/media.rs` |
+| `mesh_media_move_done` | `src/mesh/node.rs` |
+| `mesh_media_move_failed` | `src/mesh/node.rs` |
+| `mesh_media_move_not_taken` | `src/mesh/node.rs` |
+| `mesh_media_move_old_link_closed` | `src/mesh/node.rs` |
+| `mesh_media_move_started` | `src/mesh/node.rs` |
 | `mesh_media_no_standing` | `src/mesh/node.rs` |
 | `mesh_media_not_ready` | `src/mesh/media.rs` |
 | `mesh_media_open_failed` | `src/mesh/media.rs` |
@@ -983,4 +989,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-974 tokens.
+980 tokens.

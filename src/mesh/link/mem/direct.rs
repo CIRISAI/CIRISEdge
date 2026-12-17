@@ -71,7 +71,11 @@ impl DirectItem {
 #[derive(Default)]
 struct PairState {
     script: Option<DirectScript>,
-    direct: bool,
+    /// The two ends of the link an upgrade moved, while the pair is direct.
+    moved: Option<(Key, Key)>,
+    /// Links dialled while the pair was direct: they travel the punched path
+    /// as well, and die with it.
+    born: HashSet<Key>,
     /// The part size after the move, if the test sets one.
     part_size_after: Option<usize>,
     /// The hop count the relayed path reads as.
@@ -88,6 +92,14 @@ pub(super) struct DirectState {
     escalation: HashMap<Key, bool>,
     /// Sends to fail with `PathChanged`, per sending node.
     path_changed: HashMap<Dest, u64>,
+    /// Links whose punched path is gone: what is sent on them is lost.
+    dark: HashSet<Key>,
+}
+
+/// A punched path is gone: the links that were dialled over it go dark.
+fn path_gone(p: &mut PairState, dark: &mut HashSet<Key>) -> Option<(Key, Key)> {
+    dark.extend(p.born.drain());
+    p.moved.take()
 }
 
 impl DirectState {
@@ -108,12 +120,18 @@ impl DirectState {
     }
 
     pub(super) fn is_direct(&self, a: Dest, b: Dest) -> bool {
-        self.pairs.get(&pair(a, b)).is_some_and(|p| p.direct)
+        self.pairs
+            .get(&pair(a, b))
+            .is_some_and(|p| p.moved.is_some())
     }
 
-    pub(super) fn path(&self, a: Dest, b: Dest) -> PathKind {
-        match self.pairs.get(&pair(a, b)) {
-            Some(p) if p.direct => PathKind::Direct,
+    /// The path of the one link `k`, not of the pair: a link dialled before the
+    /// pair went direct stays relayed unless it is the one that was moved.
+    pub(super) fn path(&self, k: Key, b: Dest) -> PathKind {
+        match self.pairs.get(&pair(k.0, b)) {
+            Some(p) if p.born.contains(&k) || p.moved.is_some_and(|(x, y)| x == k || y == k) => {
+                PathKind::Direct
+            }
             Some(PairState {
                 relayed_hops: Some(hops),
                 ..
@@ -127,8 +145,39 @@ impl DirectState {
     pub(super) fn part_size(&self, a: Dest, b: Dest) -> Option<usize> {
         self.pairs
             .get(&pair(a, b))
-            .filter(|p| p.direct)
+            .filter(|p| p.moved.is_some())
             .and_then(|p| p.part_size_after)
+    }
+
+    /// A link was dialled: over the punched path if the pair has one.
+    pub(super) fn dialled(&mut self, a: Key, b: Key) {
+        if let Some(p) = self
+            .pairs
+            .get_mut(&pair(a.0, b.0))
+            .filter(|p| p.moved.is_some())
+        {
+            p.born.extend([a, b]);
+        }
+    }
+
+    /// A link closed. The punched path is the moved link's: it goes with it.
+    pub(super) fn closed(&mut self, k: Key) {
+        self.dark.remove(&k);
+        for p in self.pairs.values_mut() {
+            p.born.remove(&k);
+            if p.moved.is_some_and(|(x, y)| x == k || y == k) {
+                path_gone(p, &mut self.dark);
+            }
+        }
+    }
+
+    pub(super) fn is_dark(&self, k: &Key) -> bool {
+        self.dark.contains(k)
+    }
+
+    /// One end of the link the pair was moved on.
+    pub(super) fn moved(&self, a: Dest, b: Dest) -> Option<Key> {
+        self.pairs.get(&pair(a, b))?.moved.map(|(k, _)| k)
     }
 
     pub(super) fn set_guard(&mut self, k: Key, on: bool) {
@@ -183,7 +232,7 @@ fn go_direct(shared: &Shared, proposer: Key, other: Key) {
     let part_size = {
         let mut d = lock(&shared.direct);
         let p = d.pairs.entry(pair(proposer.0, other.0)).or_default();
-        p.direct = true;
+        p.moved = Some((proposer, other));
         p.part_size_after.unwrap_or(super::MEM_PART_SIZE)
     };
     send_item(
@@ -274,14 +323,17 @@ pub(super) fn answer(shared: &Shared, me: Key, answer: DirectAnswer) -> Result<(
 
 pub(super) fn retire(shared: &Shared, me: Key) -> Result<(), LinkError> {
     let peer = peer_of(shared, me).ok_or(LinkError::Closed)?;
-    {
+    let ends = {
         let mut d = lock(&shared.direct);
-        let Some(p) = d.pairs.get_mut(&pair(me.0, peer.0)).filter(|p| p.direct) else {
-            return Err(LinkError::Layer("not direct".to_owned()));
-        };
-        p.direct = false;
-    }
-    send_item(shared, me, DirectItem::Down);
-    send_item(shared, peer, DirectItem::Down);
+        let DirectState { pairs, dark, .. } = &mut *d;
+        pairs
+            .get_mut(&pair(me.0, peer.0))
+            .and_then(|p| path_gone(p, dark))
+    };
+    let Some((x, y)) = ends else {
+        return Err(LinkError::Layer("not direct".to_owned()));
+    };
+    send_item(shared, x, DirectItem::Down);
+    send_item(shared, y, DirectItem::Down);
     Ok(())
 }

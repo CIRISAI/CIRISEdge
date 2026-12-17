@@ -280,6 +280,10 @@ impl LinkLayer for GuardedLayer {
         self.inner.path_of(link, peer)
     }
 
+    fn dials_direct(&self, destination: [u8; 16]) -> bool {
+        self.inner.dials_direct(destination)
+    }
+
     async fn suspend_transport(&self) {
         self.inner.suspend_transport().await;
     }

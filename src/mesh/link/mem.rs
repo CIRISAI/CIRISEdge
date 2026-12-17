@@ -189,24 +189,37 @@ impl MemNet {
         lock(&self.shared.direct).script(a, b, script, part_size_after);
     }
 
-    /// What `path_of` reads for links between `a` and `b` while they are not
-    /// direct: `Forwarded { hops }`.
+    /// What `path_of` reads for a link between `a` and `b` that is not on the
+    /// punched path: `Forwarded { hops }`.
     pub fn set_relayed(&self, a: [u8; 16], b: [u8; 16], hops: u8) {
         lock(&self.shared.direct).set_relayed(a, b, hops);
     }
 
     /// The direct path between `a` and `b` goes down, as a punched interface
-    /// dying does: both ends get `DirectDown` and the link stays up.
+    /// dying does: both ends get `DirectDown` and the link that was moved
+    /// stays up. What is sent on a link dialled over that path is lost.
     pub fn direct_down(&self, a: [u8; 16], b: [u8; 16]) {
-        let key = {
-            let st = lock(&self.shared.state);
-            st.links
-                .iter()
-                .find(|(k, e)| k.0 == a && e.peer.0 == b)
-                .map(|(k, _)| *k)
-        };
+        let key = lock(&self.shared.direct).moved(a, b);
         if let Some(k) = key {
             let _ = direct::retire(&self.shared, k);
+        }
+    }
+
+    /// `b` closes the link between `a` and `b` that was dialled last.
+    pub fn close_newest(&self, a: [u8; 16], b: [u8; 16]) {
+        let key = lock(&self.shared.state)
+            .links
+            .iter()
+            .filter(|(k, e)| k.0 == b && e.peer.0 == a)
+            .map(|(k, _)| *k)
+            .max_by_key(|k| k.1);
+        if let Some(k) = key {
+            close_key(
+                &self.shared,
+                k,
+                CloseReason::LocalClose,
+                CloseReason::PeerClosed,
+            );
         }
     }
 
@@ -408,9 +421,9 @@ fn close_key(shared: &Shared, k: Key, mine: CloseReason, theirs: CloseReason) {
             gone.push(e.peer);
         }
     }
-    let mut dg = lock(&shared.dg);
     for g in &gone {
-        dg.forget(g);
+        lock(&shared.dg).forget(g);
+        lock(&shared.direct).closed(*g);
     }
 }
 
@@ -470,6 +483,7 @@ impl MemLink {
         let me = st.links.get(&a).map(|e| e.inbox.clone());
         let them = st.links.get(&b).map(|e| e.inbox.clone());
         drop(st);
+        lock(&shared.direct).dialled(a, b);
         if let (Some(me), Some(them)) = (me, them) {
             let _ = me.send(Item::Up {
                 initiator: true,
@@ -566,6 +580,9 @@ impl LinkLayer for MemLink {
             return Err(LinkError::PathChanged);
         }
         let mine = (self.dest, link.0);
+        if lock(&self.shared.direct).is_dark(&mine) {
+            return Ok(());
+        }
         let st = lock(&self.shared.state);
         let peer = st
             .links
@@ -630,7 +647,11 @@ impl LinkLayer for MemLink {
         if !known {
             return PathKind::Unknown;
         }
-        lock(&self.shared.direct).path(self.dest, peer)
+        lock(&self.shared.direct).path((self.dest, link.0), peer)
+    }
+
+    fn dials_direct(&self, destination: [u8; 16]) -> bool {
+        lock(&self.shared.direct).is_direct(self.dest, destination)
     }
 
     async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
@@ -696,6 +717,10 @@ impl LinkLayer for MemLink {
                 .ok_or(DatagramError::Closed)?;
             (peer, rx, tx)
         };
+        if lock(&self.shared.direct).is_dark(&(self.dest, link.0)) {
+            // Handed to a path that is gone: nothing says so.
+            return Ok(0);
+        }
         datagram::send(&self.shared, (self.dest, link.0), peer, &tx, &rx, bytes)
     }
 
