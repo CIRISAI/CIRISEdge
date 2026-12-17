@@ -238,6 +238,7 @@ fn roster(people: &[Person], who: &[usize]) -> Roster {
                 thumbprint: thumb(people[i].s.name),
                 key: Box::new(composite(people[i].s.name).public_key().clone()),
                 device: Arc::from(&*people[i].s.me.0),
+                member: Arc::from(&*people[i].s.me.0),
             })
             .collect(),
     }

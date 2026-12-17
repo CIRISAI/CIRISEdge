@@ -3245,11 +3245,12 @@ impl crate::call::group::CallGroups for NodeCallGroups {
         &self,
         room: &crate::call::types::RoomRef,
         call: crate::call::types::CallId,
+        member: &str,
         device: &str,
     ) {
         if let Some(m) = self.0.mls.as_ref() {
             // Refused or not answered: the device asks again.
-            if m.call_add(room, &call, device, self.0.clock.now_ms())
+            if m.call_add(room, &call, member, device, self.0.clock.now_ms())
                 .await
                 .is_ok()
             {
@@ -3274,9 +3275,14 @@ impl crate::call::group::CallGroups for NodeCallGroups {
     async fn can_be_let_in(
         &self,
         room: &crate::call::types::RoomRef,
+        member: &str,
         device: &str,
     ) -> Option<bool> {
-        self.0.mls.as_ref()?.can_be_let_in(room, device).await
+        self.0
+            .mls
+            .as_ref()?
+            .can_be_let_in(room, member, device)
+            .await
     }
 
     async fn leave(&self, room: &crate::call::types::RoomRef, call: crate::call::types::CallId) {

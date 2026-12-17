@@ -35,6 +35,7 @@ fn roster() -> Roster {
                 thumbprint: [*t; 32],
                 key: Box::new(composite(seed_of(n)).public_key().clone()),
                 device: Arc::from(*n),
+                member: Arc::from(*n),
             })
             .collect(),
     }

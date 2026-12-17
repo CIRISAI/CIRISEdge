@@ -130,14 +130,14 @@ pub trait CallGroups: Send + Sync + 'static {
         call: CallId,
         opened: bool,
     ) -> Result<EnteredGroup, CallGroupError>;
-    /// Let `device` in: whichever member's turn it is adds it. Asking twice does
+    /// Let `member`'s `device` in: whichever member's turn it is adds it. Asking twice does
     /// nothing more.
-    async fn let_in(&self, room: &RoomRef, call: CallId, device: &str);
+    async fn let_in(&self, room: &RoomRef, call: CallId, member: &str, device: &str);
     /// The devices this one reaches in the call now.
     async fn reach(&self, room: &RoomRef, call: CallId, devices: HashSet<String>);
-    /// Whether `device` left a KeyPackage for the room that reached this node, so
+    /// Whether `member`'s `device` left a KeyPackage for the room that reached this node, so
     /// that it can be let in; `None` where that cannot be read yet.
-    async fn can_be_let_in(&self, room: &RoomRef, device: &str) -> Option<bool>;
+    async fn can_be_let_in(&self, room: &RoomRef, member: &str, device: &str) -> Option<bool>;
     /// This device is no longer in the call. Its leaf stays.
     async fn leave(&self, room: &RoomRef, call: CallId);
 }
@@ -354,7 +354,7 @@ pub mod doubles {
             })
         }
 
-        async fn let_in(&self, _room: &RoomRef, call: CallId, device: &str) {
+        async fn let_in(&self, _room: &RoomRef, call: CallId, _member: &str, device: &str) {
             if let Some(s) = self.hub.lock().get_mut(&call) {
                 let has = |d: &str| s.leaves.iter().any(|l| *l.device == *d);
                 if has(&self.device) && !has(device) {
@@ -367,7 +367,12 @@ pub mod doubles {
 
         async fn reach(&self, _room: &RoomRef, _call: CallId, _devices: HashSet<String>) {}
 
-        async fn can_be_let_in(&self, _room: &RoomRef, device: &str) -> Option<bool> {
+        async fn can_be_let_in(
+            &self,
+            _room: &RoomRef,
+            _member: &str,
+            device: &str,
+        ) -> Option<bool> {
             let none = self
                 .hub
                 .without_package

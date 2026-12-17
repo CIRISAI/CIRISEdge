@@ -819,9 +819,10 @@ struct Turn {
     again: Option<Instant>,
     /// The call is over, for this cause.
     end: Option<&'static str>,
-    let_in: Vec<String>,
-    /// Attendees that are no leaf, and their devices: can they be let in?
-    look: Vec<(PeerRef, String)>,
+    /// Members and their devices.
+    let_in: Vec<(Arc<str>, Arc<str>)>,
+    /// Attendees that are no leaf, with member and device: can they be let in?
+    look: Vec<(PeerRef, Arc<str>, Arc<str>)>,
     reach: Option<HashSet<String>>,
     release: Vec<PeerRef>,
     want: Vec<PeerRef>,
@@ -1625,13 +1626,15 @@ impl CallWire {
                 }
                 continue;
             };
-            let device = a
+            let Some((member, device)) = a
                 .roster
                 .members
                 .iter()
                 .find(|m| m.peer == rec.peer)
-                .map(|m| Arc::clone(&m.device))
-                .unwrap_or_default();
+                .map(|m| (Arc::clone(&m.member), Arc::clone(&m.device)))
+            else {
+                continue;
+            };
             say_hello(rec, mine, now, &mut turn, &a.gate);
             let cause = match rec.heard {
                 None => None,
@@ -1653,7 +1656,7 @@ impl CallWire {
                         turn.want.push(rec.peer.clone());
                     }
                     if v.state == CallGroupState::In && std::mem::take(&mut rec.asks) {
-                        turn.let_in.push(device.to_string());
+                        turn.let_in.push((member, Arc::clone(&device)));
                     }
                     if v.admits(&device) && h.member {
                         reach.insert(device.to_string());
@@ -1682,7 +1685,8 @@ impl CallWire {
                     && !v.leaves.iter().any(|l| l.device == m.device)
                     && a.gate.looked.insert(m.peer.clone())
                 {
-                    turn.look.push((m.peer.clone(), m.device.to_string()));
+                    turn.look
+                        .push((m.peer.clone(), Arc::clone(&m.member), Arc::clone(&m.device)));
                 }
             }
         }
@@ -1818,11 +1822,11 @@ impl CallWire {
             if let Some(r) = turn.reach {
                 groups.reach(&room, call, r).await;
             }
-            for d in turn.let_in {
-                groups.let_in(&room, call, &d).await;
+            for (member, device) in turn.let_in {
+                groups.let_in(&room, call, &member, &device).await;
             }
-            for (peer, device) in turn.look {
-                let can = groups.can_be_let_in(&room, &device).await;
+            for (peer, member, device) in turn.look {
+                let can = groups.can_be_let_in(&room, &member, &device).await;
                 wire.looked(turn.run, peer, can);
             }
         });

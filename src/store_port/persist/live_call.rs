@@ -807,6 +807,7 @@ async fn persist_adapter_an_offering_pair_calls_over_a_media_link_beside_shaping
                     .expect("the store's verifying key is a composite public key"),
             ),
             device: Arc::from(&*n.key),
+            member: Arc::from(&*n.key),
         });
     }
     let roster = Roster {

@@ -52,6 +52,7 @@ fn roster_of(names: &[(&str, u8)], version: u64) -> Roster {
                 thumbprint: thumb(*t),
                 key: Box::new(composite(seed_of(n)).public_key().clone()),
                 device: Arc::from(*n),
+                member: Arc::from(*n),
             })
             .collect(),
     }

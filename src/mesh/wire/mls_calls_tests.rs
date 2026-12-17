@@ -40,7 +40,10 @@ async fn in_call(w: &World, others: &[&str]) -> (Node, View, Vec<(Node, View)>) 
         let n = device(w, name).await;
         let v = n.wire.enter_call(&room(), CALL, NOW).await.unwrap();
         assert_eq!(v.borrow().state, CallGroupState::Waiting);
-        a.wire.call_add(&room(), &CALL, name, 0).await.unwrap();
+        a.wire
+            .call_add(&room(), &CALL, member_of(name), name, 0)
+            .await
+            .unwrap();
         out.push((n, v));
     }
     a.tick(0).await;
@@ -118,7 +121,7 @@ async fn call_adds_and_removals_advance_the_epoch_on_every_node() {
     let vd = d.wire.enter_call(&room(), CALL, NOW).await.unwrap();
     for n in [&a, b, c] {
         n.wire
-            .call_add(&room(), &CALL, "dave", 10_000)
+            .call_add(&room(), &CALL, member_of("dave"), "dave", 10_000)
             .await
             .unwrap();
     }
@@ -193,7 +196,7 @@ async fn call_the_next_in_order_commits_where_the_first_does_not() {
     let vd = d.wire.enter_call(&room(), CALL, NOW).await.unwrap();
     for n in [b, c] {
         n.wire
-            .call_add(&room(), &CALL, "dave", 10_000)
+            .call_add(&room(), &CALL, member_of("dave"), "dave", 10_000)
             .await
             .unwrap();
     }
@@ -224,7 +227,7 @@ async fn call_the_next_in_order_commits_where_the_first_does_not() {
         )
         .await;
     b.wire
-        .call_add(&room(), &CALL, "erin", 20_000)
+        .call_add(&room(), &CALL, member_of("erin"), "erin", 20_000)
         .await
         .unwrap();
     b.tick(20_000).await;
@@ -240,7 +243,10 @@ async fn call_a_joins_commit_waits_for_the_spacing() {
     let (a, va, _others) = in_call(&w, &["bob"]).await;
     w.seat_devices(&["alice", "bob", "carol"]);
     let _c = device(&w, "carol").await;
-    a.wire.call_add(&room(), &CALL, "carol", 100).await.unwrap();
+    a.wire
+        .call_add(&room(), &CALL, member_of("carol"), "carol", 100)
+        .await
+        .unwrap();
     a.tick(100).await;
     assert_eq!(va.borrow().epoch, 1);
     // The timer alone finds it: nothing in the store changes.
@@ -268,7 +274,7 @@ async fn call_a_fork_gives_no_seed_and_is_decided_at_once_by_one() {
     // Alice lets dave in. Bob has not her Commit yet, cannot reach her, and
     // lets erin in.
     a.wire
-        .call_add(&room(), &CALL, "dave", 10_000)
+        .call_add(&room(), &CALL, member_of("dave"), "dave", 10_000)
         .await
         .unwrap();
     a.tick(10_000).await;
@@ -279,7 +285,7 @@ async fn call_a_fork_gives_no_seed_and_is_decided_at_once_by_one() {
         .call_reach(&room(), &CALL, ["carol".to_owned()].into(), 10_000)
         .await;
     b.wire
-        .call_add(&room(), &CALL, "erin", 10_000)
+        .call_add(&room(), &CALL, member_of("erin"), "erin", 10_000)
         .await
         .unwrap();
     b.tick(10_000).await;
@@ -528,7 +534,7 @@ async fn call_a_device_with_no_seat_is_not_added() {
     let (a, va, _o) = in_call(&w, &["bob"]).await;
     let _m = device(&w, "mallory").await;
     a.wire
-        .call_add(&room(), &CALL, "mallory", 10_000)
+        .call_add(&room(), &CALL, member_of("mallory"), "mallory", 10_000)
         .await
         .unwrap();
     a.tick(10_000).await;
@@ -566,7 +572,10 @@ async fn call_a_removal_is_realised_in_the_chat_group_and_in_the_call() {
     w.seat_devices(&["alice", "bob"]);
     let va = a.wire.start_call_group(&room(), CALL, NOW).await.unwrap();
     let vb = b.wire.enter_call(&room(), CALL, NOW).await.unwrap();
-    a.wire.call_add(&room(), &CALL, "bob", 0).await.unwrap();
+    a.wire
+        .call_add(&room(), &CALL, member_of("bob"), "bob", 0)
+        .await
+        .unwrap();
     a.tick(0).await;
     b.tick(0).await;
     assert_eq!(vb.borrow().state, CallGroupState::In);
@@ -611,7 +620,10 @@ async fn call_a_package_used_in_a_call_one_is_not_in_is_not_used_again() {
     w.seat_devices(&["alice", "bob", "carol"]);
     let c = device(&w, "carol").await;
     c.wire.start_call_group(&room(), OTHER, NOW).await.unwrap();
-    c.wire.call_add(&room(), &OTHER, "bob", 0).await.unwrap();
+    c.wire
+        .call_add(&room(), &OTHER, member_of("bob"), "bob", 0)
+        .await
+        .unwrap();
     c.tick(0).await;
     let used = |call| -> Vec<RowId> {
         call_commits(&w, call)
@@ -636,7 +648,10 @@ async fn call_a_cited_package_is_used_where_there_is_no_other() {
     let (a, c) = (device(&w, "alice").await, device(&w, "carol").await);
     for (n, call) in [(&a, CALL), (&c, OTHER)] {
         n.wire.start_call_group(&room(), call, NOW).await.unwrap();
-        n.wire.call_add(&room(), &call, "bob", 0).await.unwrap();
+        n.wire
+            .call_add(&room(), &call, member_of("bob"), "bob", 0)
+            .await
+            .unwrap();
         n.tick(0).await;
         let made = call_commits(&w, call);
         assert_eq!(made.len(), 1);
@@ -656,9 +671,18 @@ async fn call_a_device_that_left_no_key_package_is_told_apart() {
     w.seat_devices(&["alice", "bob", "carol"]);
     let a = device(&w, "alice").await;
     let _b = device(&w, "bob").await;
-    assert_eq!(a.wire.can_be_let_in(&room(), "bob").await, Some(true));
-    assert_eq!(a.wire.can_be_let_in(&room(), "carol").await, Some(false));
+    assert_eq!(
+        a.wire.can_be_let_in(&room(), "bob", "bob").await,
+        Some(true)
+    );
+    assert_eq!(
+        a.wire.can_be_let_in(&room(), "carol", "carol").await,
+        Some(false)
+    );
     // Once she updates, her packages are there after her first round.
     let _c = device(&w, "carol").await;
-    assert_eq!(a.wire.can_be_let_in(&room(), "carol").await, Some(true));
+    assert_eq!(
+        a.wire.can_be_let_in(&room(), "carol", "carol").await,
+        Some(true)
+    );
 }

@@ -101,6 +101,7 @@ async fn trio() -> Trio {
                 thumbprint: s.kid,
                 key: Box::new(binding_key(s.name).public_key().clone()),
                 device: Arc::from(s.name),
+                member: Arc::from(s.name),
             })
             .collect(),
     };

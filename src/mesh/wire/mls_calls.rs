@@ -315,8 +315,11 @@ impl MlsWire {
         self.drop_call(&mut rt, room, *call).await;
     }
 
-    /// `device` asks to be let into the call: it is added from its member's
-    /// room KeyPackages by whichever reachable member's turn it is. Asking for a
+    /// `device`, a device of `member`, asks to be let into the call: it is added
+    /// from its member's room KeyPackages by whichever reachable member's turn it
+    /// is. `member` is who its vouch is made by, as the host's roster names it (a
+    /// private room: the voice); the package is refused where its signer does not
+    /// speak for that member. Asking for a
     /// device already in the group, or already asked for, does nothing.
     ///
     /// # Errors
@@ -325,6 +328,7 @@ impl MlsWire {
         &self,
         room: &str,
         call: &CallId,
+        member: &str,
         device: &str,
         now: u64,
     ) -> Result<(), MlsWireError> {
@@ -341,7 +345,6 @@ impl MlsWire {
         if rt.rooms[room].calls[call].adds.contains_key(device) {
             return Ok(());
         }
-        let member = self.store.mls_signer_seat(device).await?.identity;
         let seated = matches!(
             self.store.mls_device_seated(room, device).await?,
             MlsRead::Answer(true)
@@ -353,7 +356,7 @@ impl MlsWire {
         let Some(c) = r.calls.get_mut(call) else {
             return Ok(());
         };
-        if !seated || c.duty.removals.contains(&member) {
+        if !seated || c.duty.removals.contains(member) {
             self.bump(MLS_CALL_ADD_REFUSED);
             return Ok(());
         }
@@ -363,7 +366,7 @@ impl MlsWire {
         c.adds.insert(
             device.to_owned(),
             CallAdd {
-                member,
+                member: member.to_owned(),
                 since: now,
                 waited: false,
                 told: false,
@@ -383,17 +386,16 @@ impl MlsWire {
         }
     }
 
-    /// Whether this node holds a KeyPackage of `device` for `room`: without one
+    /// Whether this node holds a KeyPackage of `member`'s `device` for `room`: without one
     /// nobody here can let it into a call. `None` where the store cannot say yet.
     /// A device that runs a version with calls puts its packages as soon as its
     /// host seats it in the room, and one is always left to use.
-    pub async fn can_be_let_in(&self, room: &str, device: &str) -> Option<bool> {
+    pub async fn can_be_let_in(&self, room: &str, member: &str, device: &str) -> Option<bool> {
         let mut rt = self.rt.lock().await;
-        let member = self.store.mls_signer_seat(device).await.ok()?.identity;
         let state = self.room_state(&mut rt, room).await;
         match self
             .store
-            .mls_unspent_key_packages(room, &member, MlsTrees::Stated(&state))
+            .mls_unspent_key_packages(room, member, MlsTrees::Stated(&state))
             .await
         {
             Ok(MlsRead::Answer(v)) => Some(v.iter().any(|k| k.device == device)),

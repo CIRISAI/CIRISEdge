@@ -394,8 +394,12 @@ pub struct RosterMember {
     pub thumbprint: [u8; 32],
     /// The key the member's device signs its stream bindings with.
     pub key: Box<CompositePublicKey>,
-    /// The device: the reference its leaf of the call group is vouched under.
+    /// The device: the reference of the key its leaf of the call group is vouched
+    /// by.
     pub device: Arc<str>,
+    /// Who that key signs as: its person, an agent itself, a private room's
+    /// voice. It is the `sub` of the device's KeyPackage rows.
+    pub member: Arc<str>,
 }
 
 /// The room's roster as the host gives it.

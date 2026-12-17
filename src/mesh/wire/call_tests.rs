@@ -152,6 +152,7 @@ impl World {
                 thumbprint: [u8::try_from(i + 1).unwrap(); 32],
                 key: Box::new(key),
                 device: Arc::from(*n),
+                member: Arc::from(*n),
             });
         }
         let mut nodes = Vec::new();
