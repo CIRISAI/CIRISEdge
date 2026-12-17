@@ -833,7 +833,7 @@ impl PersistStore {
         // A private room's receipt is signed by the room key, which the node
         // keeps and edge does not hold: the host signs.
         if f.sealed {
-            return Ok(OwnReceipt::ToHost);
+            return Ok(OwnReceipt::ToHost(*id));
         }
         let signer = self
             .engine

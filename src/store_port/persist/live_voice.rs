@@ -1919,7 +1919,7 @@ async fn second_device_receipt(seeds: [u8; 8], net_seed: u64, binding_late: bool
             .own_blob_receipt(&file_id, &id, ReceiptState::Here)
             .await
             .unwrap(),
-        OwnReceipt::ToHost
+        OwnReceipt::ToHost(sha) if sha == id
     ));
     let draft = own_receipt(
         np.store.engine.federation_directory().as_ref(),

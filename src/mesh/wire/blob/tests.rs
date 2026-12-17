@@ -2151,6 +2151,39 @@ async fn no_chunk_frame_is_offered_to_a_shaped_link() {
     assert_eq!(b.count(CHUNK_HELD), 0);
 }
 
+/// In a private room the host signs the receipts of a chunked file. Catches an
+/// event that names the manifest by the address it was pulled by: the store
+/// drafts a receipt for a digest and refuses the address.
+#[tokio::test(start_paused = true)]
+async fn the_host_is_told_the_manifests_digest_to_sign_for_not_its_address() {
+    let w = gated_world();
+    let chunks = chunked_data();
+    let (mid, ids) = seed_chunked(&w, row(1), &chunks);
+    w.b.store.set_private_file(row(1));
+    b_holds_a_receipt(&w, &mid).await;
+    for id in &ids {
+        b_holds_a_receipt(&w, id).await;
+    }
+    let mut events = w.b.blobs.events().expect("the host's events");
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    let end = within(300, pull.done()).await.expect("ended");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    let mut told = Vec::new();
+    for _ in 0..=ids.len() {
+        let BlobEvent::ReceiptToSign { row: r, sha, state } = within(10, events.recv())
+            .await
+            .expect("an event for each blob")
+            .expect("open");
+        assert_eq!((r, state), (row(1), ReceiptState::Here));
+        told.push(sha);
+    }
+    told.sort();
+    let mut want = ids;
+    want.push(MemStore::manifest_digest(&mid));
+    want.sort();
+    assert_eq!(told, want, "each chunk, and the manifest by its digest");
+}
+
 /// A puller that holds the manifest and a chunk asks only for the chunks it
 /// still lacks, after its link dropped and came back.
 #[tokio::test(start_paused = true)]
