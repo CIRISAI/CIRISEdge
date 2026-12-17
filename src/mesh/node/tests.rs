@@ -173,7 +173,7 @@ pub(super) fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
 }
 
 /// `at` already holds the route of `of`.
-fn know(at: &Spec, of: &Spec) {
+pub(super) fn know(at: &Spec, of: &Spec) {
     at.store.set_node_route(of.me.clone(), of.route.clone());
 }
 

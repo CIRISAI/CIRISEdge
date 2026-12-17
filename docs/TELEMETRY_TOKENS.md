@@ -304,6 +304,22 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_code_hint_suspended` | `src/mesh/link.rs` |
 | `mesh_code_hint_unresolved` | `src/mesh/link.rs` |
 | `mesh_code_hint_unsupported` | `src/mesh/link.rs` |
+| `mesh_device_list_admitted` | `src/mesh/node/device_list.rs` |
+| `mesh_device_list_asked` | `src/mesh/node/device_list.rs` |
+| `mesh_device_list_asked_untied` | `src/mesh/node/device_list.rs` |
+| `mesh_device_list_bad_answer` | `src/mesh/node/device_list.rs` |
+| `mesh_device_list_empty` | `src/mesh/device_list.rs` |
+| `mesh_device_list_malformed` | `src/mesh/device_list.rs` |
+| `mesh_device_list_no_handler` | `src/mesh/node/device_list.rs` |
+| `mesh_device_list_notice_dropped` | `src/mesh/node/device_list.rs` |
+| `mesh_device_list_notice_got` | `src/mesh/node/device_list.rs` |
+| `mesh_device_list_notice_lost` | `src/mesh/node/device_list.rs` |
+| `mesh_device_list_notice_sent` | `src/mesh/node/device_list.rs` |
+| `mesh_device_list_refused` | `src/mesh/node/device_list.rs` |
+| `mesh_device_list_served` | `src/mesh/device_list.rs` |
+| `mesh_device_list_short` | `src/mesh/node/device_list.rs` |
+| `mesh_device_list_taken` | `src/mesh/node/device_list.rs` |
+| `mesh_device_list_unavailable` | `src/mesh/device_list.rs` |
 | `mesh_dial_announced_not_dialled` | `src/mesh/dialer.rs` |
 | `mesh_dial_duplicate_held` | `src/mesh/dialer.rs` |
 | `mesh_dial_duplicate_link` | `src/mesh/dialer.rs` |
@@ -624,6 +640,14 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_request_answer_again` | `src/mesh/request.rs` |
 | `mesh_request_answer_kept` | `src/mesh/node/fold.rs` |
 | `mesh_request_bad_proof` | `src/mesh/gauge.rs` |
+| `mesh_request_device_list_key_pending` | `src/mesh/request.rs` |
+| `mesh_request_device_list_notice_key_pending` | `src/mesh/request.rs` |
+| `mesh_request_device_list_notice_pending_full` | `src/mesh/request.rs` |
+| `mesh_request_device_list_notice_rate_key` | `src/mesh/request.rs` |
+| `mesh_request_device_list_notice_rate_link` | `src/mesh/request.rs` |
+| `mesh_request_device_list_pending_full` | `src/mesh/request.rs` |
+| `mesh_request_device_list_rate_key` | `src/mesh/request.rs` |
+| `mesh_request_device_list_rate_link` | `src/mesh/request.rs` |
 | `mesh_request_duplicate_id` | `src/mesh/request.rs` |
 | `mesh_request_key_pending` | `src/mesh/request.rs` |
 | `mesh_request_not_a_request` | `src/mesh/request.rs` |
@@ -922,4 +946,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-913 tokens.
+937 tokens.

@@ -930,6 +930,7 @@ impl Shared {
     }
 }
 
+pub mod device_list;
 mod fold;
 mod lifecycle;
 mod route_keys_memo;
@@ -1484,6 +1485,31 @@ impl Mesh {
                 incoming: Mutex::new(HashMap::new()),
             }),
         );
+        // HOOKUP device list: asks answered, notices taken, and the two tasks
+        // that ask contacts' nodes and tell contacts to ask.
+        {
+            let (to, notices) = mpsc::channel(device_list::NOTICES_WAITING);
+            let weak = Arc::downgrade(&sh);
+            let mut g = sh.lock();
+            g.handlers.insert(
+                super::device_list::DEVICE_LIST_KIND,
+                Arc::new(device_list::AskHandler { sh: weak.clone() }),
+            );
+            g.handlers.insert(
+                super::device_list::DEVICE_LIST_NOTICE_KIND,
+                Arc::new(device_list::NoticeHandler { sh: weak, to }),
+            );
+            drop(g);
+            sh.spawn(device_list::ask_loop(
+                Arc::clone(&sh),
+                notices,
+                shutdown_rx.clone(),
+            ));
+            sh.spawn(device_list::notice_loop(
+                Arc::clone(&sh),
+                shutdown_rx.clone(),
+            ));
+        }
         if sh.bulk_repl {
             // The bulk statement: a node that carries replication on the bulk
             // link says so when asked, and notes who asked.
@@ -6225,9 +6251,8 @@ impl MeshHandle {
     }
 
     /// [`Self::request`] on a named link (resolved through the fold table:
-    /// a link folded into another names the survivor). For the witnesses that
-    /// order a request onto one of two links to a peer.
-    #[cfg(test)]
+    /// a link folded into another names the survivor). Never dials:
+    /// [`MeshError::NoLink`] when neither is up.
     pub(crate) async fn request_on(
         &self,
         link: LinkHandle,
@@ -7267,6 +7292,9 @@ mod wire_witness_anchor;
 
 #[cfg(test)]
 mod wire_witness_person;
+
+#[cfg(test)]
+mod wire_witness_device_list;
 
 #[cfg(all(test, feature = "rooms-mls"))]
 mod wire_witness_mls;
