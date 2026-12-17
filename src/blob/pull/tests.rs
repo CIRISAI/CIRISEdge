@@ -1529,3 +1529,34 @@ fn a_held_want_neither_hides_a_holders_silence_nor_counts_as_it() {
         assert_eq!(w.count(PULL_SILENT_RETIRED), sent, "{sent} sent");
     }
 }
+
+/// One chunk has arrived and the want for the other is held at the receive
+/// gate, or its holder went quiet. Catches an arrived chunk that is not stored
+/// until the other comes: no device could ask this one for it.
+#[test]
+fn an_arrived_chunk_is_stored_while_another_want_is_held_or_quiet() {
+    for held in [true, false] {
+        let mut w = World::new(2, 500, &[(1, Behavior::Silent, 0)]);
+        w.start();
+        w.run();
+        assert_eq!(w.held_wants.len(), 2, "both chunks were wanted");
+        let (_, late) = w.held_wants.pop().unwrap();
+        let came = w.held_wants[0].1.blob_id;
+        w.release(&peer(1));
+        w.run();
+        w.behavior.insert(peer(1), Behavior::Silent);
+        assert!(w.adopted.is_empty(), "the other may still fill the batch");
+        if held {
+            let r = w.row;
+            w.feed(PullIn::Held {
+                peer: peer(1),
+                row: r,
+                tags: &[late.tag],
+            });
+            w.run();
+        } else {
+            w.advance(PullConfig::default().piece_silence_ms);
+        }
+        assert_eq!(w.adopted, vec![came], "held: {held}");
+    }
+}
