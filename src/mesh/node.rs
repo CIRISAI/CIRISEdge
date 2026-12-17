@@ -5079,6 +5079,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             // HOOKUP fold: a request of ours whose link closed with no other
             // to carry it is proven again here, whichever end dialled.
             fold::link_up(sh, link, peer, destination);
+            sh.strangers.proved(link, peer);
             // HOOKUP direct: the wire hears the link is attributed.
             if let Some(d) = &sh.direct {
                 d.attributed(link, peer.clone(), initiator, destination);
@@ -7632,6 +7633,7 @@ impl MeshHandle {
         {
             Ok(RouteAnswer::Usable { route, .. }) => {
                 self.sh.strangers.invite(route.destination_hash);
+                self.sh.strangers.choose(peer);
                 self.sh.dial_event(DialEvent::KeepPeer {
                     destination: route.destination_hash,
                 });
@@ -7652,6 +7654,7 @@ impl MeshHandle {
         if self.sh.is_shutdown() {
             return Err(MeshError::Shutdown);
         }
+        self.sh.strangers.unchoose(peer);
         match self
             .sh
             .store

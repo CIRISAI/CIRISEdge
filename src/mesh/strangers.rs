@@ -15,8 +15,8 @@
 //!    nothing, and neither does a row the store did not keep.
 //! 2. **A share per link.** One link can fill only a part of the bucket.
 //! 3. **Who is not counted.** A link this node chose to dial (a contact code,
-//!    a wanted or preferred node; never one dialled on its announce alone), a
-//!    peer that may be shown this node's address (its own devices, its
+//!    a wanted or preferred node; never one dialled on its announce alone) and
+//!    any other link of the key it proved, a peer that may be shown this node's address (its own devices, its
 //!    contacts) or is a serve seat, a room member's rows in that room, rows
 //!    this node asked for by id, and rows signed by a seat, an accord holder
 //!    or this node's own person.
@@ -275,6 +275,12 @@ struct Inner {
     reserve: Bucket,
     links: HashMap<LinkHandle, Link>,
     invites: VecDeque<[u8; 16]>,
+    /// The keys of nodes this node chose to dial: named by the host, or proven
+    /// on a link it chose. Where both ends dial at once the other's link may be
+    /// the one that stays, and its rows are still the chosen node's. A link the
+    /// far end dialled does not prove the destination it states, so the key is
+    /// what is remembered.
+    chosen: VecDeque<PeerRef>,
     known: Known,
     /// Counts the changes of standing: an answer read before one is not kept.
     changes: u64,
@@ -513,6 +519,7 @@ impl StrangerGate {
                 reserve,
                 links: HashMap::new(),
                 invites: VecDeque::new(),
+                chosen: VecDeque::new(),
                 known: Known::default(),
                 changes: 0,
                 since: HashMap::new(),
@@ -541,6 +548,30 @@ impl StrangerGate {
     /// The host no longer wants a link to `destination`.
     pub fn uninvite(&self, destination: [u8; 16]) {
         self.lock().invites.retain(|d| *d != destination);
+    }
+
+    /// `peer` is a node this node chose: what it brings is not counted, on
+    /// whichever link.
+    pub fn choose(&self, peer: &PeerRef) {
+        let mut g = self.lock();
+        if !g.chosen.contains(peer) {
+            if g.chosen.len() >= INVITES_MAX {
+                g.chosen.pop_front();
+            }
+            g.chosen.push_back(peer.clone());
+        }
+    }
+
+    /// The host no longer wants `peer`.
+    pub fn unchoose(&self, peer: &PeerRef) {
+        self.lock().chosen.retain(|p| p != peer);
+    }
+
+    /// `link` proved that its far end holds `peer`.
+    pub fn proved(&self, link: LinkHandle, peer: &PeerRef) {
+        if self.lock().links.get(&link).is_some_and(|l| l.invited) {
+            self.choose(peer);
+        }
     }
 
     /// A link came up; `dialled` is its destination where this node dialled.
@@ -636,6 +667,9 @@ impl StrangerGate {
         why: Why,
     ) -> Option<Permit> {
         if why == Why::Asked || self.lock().links.get(&link).is_some_and(|l| l.invited) {
+            return Some(self.free(link, bytes));
+        }
+        if peer.is_some_and(|p| self.lock().chosen.contains(p)) {
             return Some(self.free(link, bytes));
         }
         if let Some(p) = peer {

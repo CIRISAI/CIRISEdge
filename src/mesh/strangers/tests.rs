@@ -459,10 +459,33 @@ async fn while_full_the_signers_record_comes_with_a_named_row() {
     assert!(!r.keeps(1, None, &again, Why::Offered).await, "by one key");
     told(&other, &["a", "b", "c", "d"]);
     assert!(!r.keeps(1, None, &other, Why::Offered).await, "the bound");
-    told(&other, &["a", "b", "c"]);
     told(&other, &["no-key"]);
     assert!(!r.keeps(1, None, &other, Why::Offered).await, "twice");
+    told(&other, &["a", "b", "c"]);
     assert!(r.keeps(1, None, &other, Why::Offered).await);
+}
+
+/// Property: where both ends dialled and the far end's link is the one that
+/// stays, the rows of the node this one chose are still not counted; another
+/// key on a link like it is, and so is the chosen one once it is unwanted.
+#[tokio::test]
+async fn a_chosen_nodes_rows_are_free_on_the_link_it_dialled_itself() {
+    let r = rig_with(&small());
+    r.fill().await;
+    let chosen = PeerRef::new("chosen");
+    r.gate.invite([9; 16]);
+    r.gate.link_up(LinkHandle(1), Some([9; 16]));
+    r.gate.proved(LinkHandle(1), &chosen);
+    r.gate.link_up(LinkHandle(2), None);
+    r.gate.proved(LinkHandle(2), &PeerRef::new("other"));
+    r.gate.link_down(LinkHandle(1));
+    let row = |n: &str| r.row(n, by("author"), &[], "scores:x");
+    let (a, b, c) = (row("a"), row("b"), row("c"));
+    assert!(r.keeps(2, Some("chosen"), &a, Why::Offered).await);
+    assert!(!r.keeps(2, Some("other"), &b, Why::Offered).await);
+    assert!(!r.keeps(2, None, &b, Why::Offered).await);
+    r.gate.unchoose(&chosen);
+    assert!(!r.keeps(2, Some("chosen"), &c, Why::Offered).await);
 }
 
 /// Property: who has standing is not read for every row, and an answer kept
