@@ -30,7 +30,8 @@ use crate::store_port::mls::{
     WelcomeRow,
 };
 use crate::store_port::mls::{
-    MlsEndHow, MlsEndsDraft, MlsVouchEnd, MlsWithdrawal, MlsWithdrawalDraft,
+    MlsEndHow, MlsEndsDraft, MlsHeadsDraft, MlsRosterHead, MlsRosterHeads, MlsVersion, MlsVouchEnd,
+    MlsWithdrawal, MlsWithdrawalDraft,
 };
 use crate::store_port::room_group_id;
 
@@ -220,6 +221,10 @@ impl PersistStore {
         pen: &MlsPen,
         req: &CommitDraft,
     ) -> Result<MlsDraft, PortError> {
+        if !req.further_heads.is_empty() {
+            // Never a Commit that says less than it was asked to.
+            return Err(unavailable("a Commit row names one roster head"));
+        }
         let head = req.head.0;
         let prev = req.prev.map(|r| r.0);
         let further: Vec<[u8; 32]> = req.further_prev.iter().map(|r| r.0).collect();
@@ -1083,6 +1088,96 @@ impl PersistStore {
                         .collect()
                 }),
         )
+    }
+
+    /// Each head by the crate's own reading of a Commit's members
+    /// (`seat::members_at`), over the past a Commit naming it and `ask.past` has.
+    pub(super) async fn mls_roster_heads_impl(
+        &self,
+        room: &str,
+        ask: MlsHeadsDraft<'_>,
+    ) -> Result<MlsRead<MlsRosterHeads>, PortError> {
+        use ciris_persist::present::k5::cut::CutSpec as _;
+        use ciris_persist::present::k5::key_end;
+        use ciris_persist::present::k5::layers::Past;
+        use ciris_persist::present::k5::seat::{self, Obj, Persons};
+
+        let gid = Self::mls_room(room)?;
+        let engine = |r: &RowId| EngineRowId(r.0);
+        let named: Vec<EngineRowId> = ask.heads.iter().chain(ask.past).map(engine).collect();
+        let dir = self.dir();
+        let cr = match ciris_persist::ask::seats::concluded_room_with(&*dir, &gid, named).await {
+            Ok(cr) => cr,
+            Err(e) => return read(Err(MlsError::Ask(e))),
+        };
+        let stated: BTreeMap<EngineRowId, (u64, u64)> = cr
+            .presented()
+            .rows()
+            .iter()
+            .filter(|r| r.family == family_id("group:roster"))
+            .filter_map(|r| {
+                let mut r = r.clone();
+                mls_derive(&mut r);
+                r.mls.version_mls.map(|m| (r.id, (m.gen, m.suite)))
+            })
+            .collect();
+        let obj = Obj::Row(cr.room());
+        Ok(cr.ask(|c, spec, law| {
+            let g = &c.g;
+            let concluded = |q: &usize| c.cs().binary_search(q).is_ok();
+            // The concluded rows at and under row `i`.
+            let under = |i: usize| g.ancestors(i).iter().chain([i]).filter(concluded);
+            let beside: std::collections::BTreeSet<usize> = ask
+                .past
+                .iter()
+                .filter_map(|r| g.idx(&engine(r)))
+                .flat_map(under)
+                .collect();
+            let mut out = MlsRosterHeads::default();
+            let mut versions: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+            for head in ask.heads {
+                let id = engine(head);
+                let Some(i) = g.idx(&id).filter(concluded) else {
+                    return MlsRead::Waits(*head);
+                };
+                let mut at = beside.clone();
+                at.extend(under(i));
+                let at: Vec<usize> = at.into_iter().collect();
+                let past = Past::new(g, i, &at);
+                let ids = [id];
+                let mut roster = seat::members_at(&past, law, spec, &obj, &ids, "member");
+                roster.extend(seat::members_at(&past, law, spec, &obj, &ids, seat::AGENT));
+                let gone = key_end::revoked_among(c, &roster, &at);
+                roster.retain(|k| !gone.contains(k));
+                let rows: Vec<&PRow> = at.iter().map(|&q| g.row(q)).collect();
+                let keys = spec.key_view().unwrap_or(key_end::none());
+                let persons = Persons::over(&rows, law, spec, None, keys).base(&roster);
+                versions.extend(under(i).filter(|&q| stated.contains_key(&g.row(q).id)));
+                out.heads.push(MlsRosterHead {
+                    row: *head,
+                    seats: ask
+                        .members
+                        .iter()
+                        .filter(|m| persons.contains(*m))
+                        .cloned()
+                        .collect(),
+                    gen: stated.get(&id).map(|(gen, _)| *gen),
+                });
+            }
+            out.versions = versions
+                .iter()
+                .filter(|&&v| !versions.iter().any(|&o| o != v && g.in_past(v, o)))
+                .filter_map(|&v| {
+                    let row = g.row(v).id;
+                    stated.get(&row).map(|&(gen, suite)| MlsVersion {
+                        row: RowId(row.0),
+                        gen,
+                        suite,
+                    })
+                })
+                .collect();
+            MlsRead::Answer(out)
+        }))
     }
 
     pub(super) async fn mls_device_seated_impl(

@@ -2853,6 +2853,15 @@ impl StorePort for PersistStore {
             .await
     }
 
+    async fn mls_roster_heads(
+        &self,
+        room: &str,
+        ask: crate::store_port::mls::MlsHeadsDraft<'_>,
+    ) -> Result<crate::store_port::mls::MlsRead<crate::store_port::mls::MlsRosterHeads>, PortError>
+    {
+        self.mls_roster_heads_impl(room, ask).await
+    }
+
     async fn mls_device_seated(
         &self,
         room: &str,

@@ -2289,6 +2289,23 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
+    /// The heads of `room`'s roster, each as a Commit that names it reads it: whom
+    /// it seats and which MLS group it states (CC 5.1). `Waits` where a head is not
+    /// held, or has not concluded.
+    ///
+    /// Waits on: persist `ask::seats::concluded_room_with`. The default answers
+    /// `Unavailable`.
+    async fn mls_roster_heads(
+        &self,
+        room: &str,
+        ask: mls::MlsHeadsDraft<'_>,
+    ) -> Result<mls::MlsRead<mls::MlsRosterHeads>, PortError> {
+        let _ = (room, ask);
+        Err(PortError::Unavailable(
+            "mls_roster_heads not provided".to_owned(),
+        ))
+    }
+
     /// Whether the device `device` (its key's reference) holds a seat in
     /// `room` now: its key speaks for a member the room's newest roster seats.
     /// A leaf that ended is added again only for such a device (CC 5.1).

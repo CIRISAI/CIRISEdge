@@ -2078,6 +2078,14 @@ impl StorePort for MemStore {
             .await
     }
 
+    async fn mls_roster_heads(
+        &self,
+        room: &str,
+        ask: super::mls::MlsHeadsDraft<'_>,
+    ) -> Result<super::mls::MlsRead<super::mls::MlsRosterHeads>, PortError> {
+        self.mls_backend()?.mls_roster_heads(room, ask).await
+    }
+
     async fn mls_device_seated(
         &self,
         room: &str,

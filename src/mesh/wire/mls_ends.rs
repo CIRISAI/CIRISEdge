@@ -69,13 +69,16 @@ pub(super) struct Want {
 
 /// What a Commit placed now names, removes and adds.
 pub(super) struct Plan {
-    head: RowId,
-    follows: Vec<RowId>,
+    /// The roster heads, the one under `refs.head` first.
+    pub(super) heads: Vec<RowId>,
+    pub(super) follows: Vec<RowId>,
     /// Devices whose leaf's vouch is at its end.
     gone: BTreeSet<String>,
-    adds: Vec<Added>,
+    pub(super) adds: Vec<Added>,
     /// The devices among `adds` that asked.
-    answers: BTreeSet<String>,
+    pub(super) answers: BTreeSet<String>,
+    /// Devices it was also to add that the heads do not seat.
+    pub(super) left_out: BTreeSet<String>,
     /// This device's own vouch, where it is at its end.
     mine: Option<MlsEndHow>,
     /// A package the Commit was to be made for fell out (its vouch is at its
@@ -150,13 +153,17 @@ impl MlsWire {
 
     /// No Commit is made in `room` until the store changes; `token` is counted
     /// once until then.
-    fn hold_commits(&self, rt: &mut Rt, room: &str, token: &'static str) {
-        if let Some(r) = rt.rooms.get_mut(room) {
-            r.held = true;
-            if r.told_waits.insert(token) {
-                self.bump(token);
-            }
+    /// Whether it was counted now.
+    pub(super) fn hold_commits(&self, rt: &mut Rt, room: &str, token: &'static str) -> bool {
+        let Some(r) = rt.rooms.get_mut(room) else {
+            return false;
+        };
+        r.held = true;
+        let first = r.told_waits.insert(token);
+        if first {
+            self.bump(token);
         }
+        first
     }
 
     /// A read that the store could not answer holds the room's Commits.
@@ -191,6 +198,7 @@ impl MlsWire {
         rt: &mut Rt,
         g: &RoomGroup,
         adds: Vec<Added>,
+        owed: bool,
         now: u64,
         now_world: u64,
     ) -> Result<Option<Plan>, MlsWireError> {
@@ -198,9 +206,9 @@ impl MlsWire {
         if rt.rooms.get(&room).is_some_and(|r| r.held) {
             return Ok(None);
         }
-        let Some(head) = self.roster_head(rt, &room) else {
+        if !self.knows_roster(rt, &room) {
             return Ok(None);
-        };
+        }
         let (prev, further) = g
             .next_parents()
             .await
@@ -216,11 +224,12 @@ impl MlsWire {
             });
         }
         let mut plan = Plan {
-            head,
+            heads: Vec::new(),
             follows: Vec::new(),
             gone: BTreeSet::new(),
             adds,
             answers: BTreeSet::new(),
+            left_out: BTreeSet::new(),
             mine: None,
             dropped: false,
         };
@@ -232,8 +241,16 @@ impl MlsWire {
         {
             return Ok(None);
         }
-        let mut parents: Vec<RowId> = vec![head];
-        parents.extend(prev.iter().chain(&further).copied().map(RowId));
+        let extends: Vec<RowId> = prev.iter().chain(&further).copied().map(RowId).collect();
+        if self
+            .plan_heads(rt, g, &extends, &mut plan, owed)
+            .await
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let mut parents = plan.heads.clone();
+        parents.extend(extends);
         if self
             .plan_ends(rt, &room, &tree, &parents, &mut plan, now_world)
             .await
@@ -529,7 +546,8 @@ impl MlsWire {
             room: room.clone(),
             call: g.group_ref().call().map(|c| hex::encode(c.0)),
             epoch: g.epoch().await.saturating_add(1),
-            head: row_hex(&plan.head),
+            head: plan.heads.first().map(row_hex).unwrap_or_default(),
+            further_heads: plan.heads.iter().skip(1).map(row_hex).collect(),
             spends: plan.adds.iter().map(|a| row_hex(&a.k.row)).collect(),
             follows: plan.follows.iter().map(row_hex).collect(),
             at: now_world,
@@ -604,7 +622,14 @@ impl MlsWire {
             // The head Commit is placed on a full round.
             return Ok(());
         }
-        let Some(plan) = self.plan_commit(rt, g, Vec::new(), now, now_world).await? else {
+        let owed = rt
+            .rooms
+            .get(&room)
+            .is_some_and(|r| r.ends.due(now, now_world));
+        let Some(plan) = self
+            .plan_commit(rt, g, Vec::new(), owed, now, now_world)
+            .await?
+        else {
             return Ok(());
         };
         if plan.gone.is_empty() && plan.adds.is_empty() {
