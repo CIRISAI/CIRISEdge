@@ -1,11 +1,12 @@
 //! Room witnesses for the call on the runtime's own components: the in-memory
 //! network with its datagram model, the real media endpoint and link seal, the
-//! real pacer, the room-key store, and the call core. Two and three members.
+//! real pacer, and the call core. Two and three members.
 //!
 //! What stands in for the runtime: control frames (`Frame::Call`) go from one
 //! wire to the other through an in-process bridge of the link's frame channel
-//! (reliable, ordered), the gate of each media port is opened by the test, and
-//! the membership answer is a table the test edits. Media is not bridged: every
+//! (reliable, ordered), the gate of each media port is opened by the test, the
+//! membership answer is a table the test edits, and the call groups are a table
+//! the nodes share ([`GroupHub`]). Media is not bridged: every
 //! chunk crosses `MemNet`'s datagram path, sealed by the link seal, with its own
 //! hop seal inside.
 //!
@@ -22,7 +23,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ciris_crypto::composite::CompositeSigningKey;
-use ciris_crypto::xwing::XWingSecretKey;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 
@@ -30,7 +30,8 @@ use super::*;
 use crate::call::api::TokioClock;
 use crate::call::auth::CodecToken;
 use crate::call::core::RosterMember;
-use crate::call::keys::RoomsKeys;
+use crate::call::group::doubles::GroupHub;
+use crate::call::keys::CallKeys;
 use crate::call::port::{HopLink, HopSent};
 use crate::call::send::{OwnStream, Sender};
 use crate::call::types::{CodecClass, Layer};
@@ -43,8 +44,6 @@ use crate::mesh::link::{Destination, LinkEvent as NetEvent, LinkLayer};
 use crate::mesh::media::{media_endpoint, GateState, MediaSink};
 use crate::mesh::pace::{EgressPort, Pacer, PacerTask};
 use crate::mesh::seal::LinkSeal;
-use crate::rooms::keys::{KeyName as RoomsKeyName, RecipientKey, RoomId, Rooms};
-use crate::rooms::store::MemoryRoomStateStore;
 
 const ROOM: &str = "room-wire";
 const BASE_MS: u64 = 1_000_000_000;
@@ -64,13 +63,8 @@ fn room() -> RoomRef {
     Arc::from(ROOM)
 }
 
-fn call_key(name: &str, epoch: u64) -> KeyName {
-    KeyName {
-        room: room(),
-        minter: PeerRef::new(name),
-        epoch,
-    }
-}
+/// The call id [`World::spec`] names.
+const CALL: CallId = CallId([7; 32]);
 
 /// The store's membership answers, edited by the test.
 struct TestMembers {
@@ -104,9 +98,6 @@ struct Node {
     mem: Arc<MemLink>,
     events: mpsc::Receiver<NetEvent>,
     sinks: Arc<Mutex<HashMap<LinkHandle, MediaSink>>>,
-    rooms: Arc<Rooms>,
-    sk: XWingSecretKey,
-    pk: RecipientKey,
     wire: CallWire,
     clock: Arc<TokioClock>,
 }
@@ -126,12 +117,18 @@ struct World {
     ends: HashMap<(usize, usize), End>,
     roster: Roster,
     members: Arc<TestMembers>,
+    hub: GroupHub,
 }
 
 impl World {
-    /// Members `names`, each with a wire, a pacer, a room-key store holding every
-    /// member's epoch 1 key except those `withhold` names as `(minter, to)`.
-    async fn new(names: &[&'static str], withhold: &[(usize, usize)]) -> Self {
+    /// Members `names`, each with a wire and a pacer, in call groups that hold
+    /// them all from the start.
+    async fn new(names: &[&'static str]) -> Self {
+        Self::with_hub(names, GroupHub::founded_with(names))
+    }
+
+    /// [`Self::new`] over the call groups of `hub`.
+    fn with_hub(names: &[&'static str], hub: GroupHub) -> Self {
         let net = MemNet::new(1);
         let members = Arc::new(TestMembers {
             verdicts: Mutex::new(HashMap::new()),
@@ -154,6 +151,7 @@ impl World {
                 peer: PeerRef::new(n),
                 thumbprint: [u8::try_from(i + 1).unwrap(); 32],
                 key: Box::new(key),
+                device: Arc::from(*n),
             });
         }
         let mut nodes = Vec::new();
@@ -173,21 +171,14 @@ impl World {
                     }
                 }
             });
-            let rooms = Arc::new(
-                Rooms::open_store(Arc::new(MemoryRoomStateStore::new()))
-                    .await
-                    .unwrap(),
-            );
-            let sk = XWingSecretKey::generate().unwrap();
-            let pk = RecipientKey::of(&sk);
             let clock = Arc::new(TokioClock::new(BASE_MS));
             let wire = CallWire::new(CallWireConfig {
                 me: PeerRef::new(name),
-                keys: Arc::new(RoomsKeys(Arc::clone(&rooms))),
                 members: members.clone(),
                 signer: Arc::new(composite(name)),
                 clock: clock.clone(),
                 seed: Some(u64::try_from(i).unwrap() + 1),
+                groups: Some(hub.node(name)),
             });
             let (pacer, handle) = PacerTask::new(Arc::new(NoEgress), wire.pace_sink());
             tokio::spawn(pacer.run());
@@ -198,65 +189,22 @@ impl World {
                 mem,
                 events,
                 sinks,
-                rooms,
-                sk,
-                pk,
                 wire,
                 clock,
             });
         }
-        let w = Self {
+        Self {
             net,
             nodes,
             ends: HashMap::new(),
             roster,
             members,
-        };
-        for i in 0..names.len() {
-            let skip: Vec<usize> = withhold
-                .iter()
-                .filter(|(m, _)| *m == i)
-                .map(|(_, to)| *to)
-                .collect();
-            w.mint_and_grant(i, 1, &skip, &(0..names.len()).collect::<Vec<_>>())
-                .await;
-        }
-        w
-    }
-
-    /// Member `minter` mints its key `epoch` and grants it to `to` (not to
-    /// `skip`).
-    async fn mint_and_grant(&self, minter: usize, epoch: u64, skip: &[usize], to: &[usize]) {
-        let name = self.nodes[minter].name;
-        let (key, handle) = self.nodes[minter]
-            .rooms
-            .mint(&RoomId(ROOM.into()), name, epoch, 0)
-            .await
-            .unwrap();
-        for &j in to {
-            if j == minter || skip.contains(&j) {
-                continue;
-            }
-            let wrapped = self.nodes[minter]
-                .rooms
-                .grant_to_room_key(&handle, &self.nodes[j].pk.0)
-                .await
-                .unwrap()
-                .wrapped_dek;
-            self.nodes[j]
-                .rooms
-                .install_room_grant(&key, &wrapped, &self.nodes[j].sk, 0)
-                .await
-                .unwrap();
+            hub,
         }
     }
 
-    fn holds(&self, node: usize, minter: &str, epoch: u64) -> bool {
-        self.nodes[node].rooms.holds(&RoomsKeyName {
-            room: RoomId(ROOM.into()),
-            minter: minter.to_owned(),
-            epoch,
-        })
+    fn holds(&self, node: usize, epoch: u64) -> bool {
+        self.hub.seed(CALL, self.nodes[node].name, epoch).is_some()
     }
 
     /// A link between `a` and `b`: the real handshake keys, the real media
@@ -391,8 +339,9 @@ impl World {
     fn spec(&self, node: usize) -> JoinSpec {
         JoinSpec {
             room: room(),
-            call_id: CallId([7; 32]),
-            key: call_key(self.nodes[node].name, 1),
+            call_id: CALL,
+            opened: node == 0,
+            signer: None,
             roster: self.roster.clone(),
             attendees: self.nodes.iter().map(|n| PeerRef::new(n.name)).collect(),
             relay: true,
@@ -470,7 +419,7 @@ fn series(prefix: &str, range: std::ops::Range<usize>) -> Vec<String> {
 /// hop, ride the link seal's datagram lane across `MemNet`, and arrive in order.
 #[tokio::test(start_paused = true)]
 async fn two_members_hear_each_other_over_real_links() {
-    let mut w = World::new(&["alice", "bob"], &[]).await;
+    let mut w = World::new(&["alice", "bob"]).await;
     w.connect(0, 1).await;
     w.join_all().await;
     let (sa, sb) = (w.publish(0).await, w.publish(1).await);
@@ -492,7 +441,7 @@ async fn two_members_hear_each_other_over_real_links() {
 /// opens, and the window gives up on the lost one by its deadline.
 #[tokio::test(start_paused = true)]
 async fn a_lost_datagram_is_never_resent_and_the_hop_resyncs_past_it() {
-    let mut w = World::new(&["alice", "bob"], &[]).await;
+    let mut w = World::new(&["alice", "bob"]).await;
     w.connect(0, 1).await;
     w.join_all().await;
     let sa = w.publish(0).await;
@@ -516,7 +465,7 @@ async fn a_lost_datagram_is_never_resent_and_the_hop_resyncs_past_it() {
 /// by name, and nothing is delivered.
 #[tokio::test(start_paused = true)]
 async fn a_member_cannot_forge_another_members_stream_through_a_relay() {
-    let mut w = World::new(&["alice", "bob", "carol"], &[]).await;
+    let mut w = World::new(&["alice", "bob", "carol"]).await;
     for (a, b) in [(0, 1), (0, 2), (1, 2)] {
         w.connect(a, b).await;
     }
@@ -529,9 +478,12 @@ async fn a_member_cannot_forge_another_members_stream_through_a_relay() {
         texts(&drain(&w.nodes[1].wire).await),
         vec!["real".to_owned()]
     );
-    // Carol builds a chunk of alice's stream under alice's key, signed by herself.
-    let keys = RoomsKeys(Arc::clone(&w.nodes[2].rooms));
-    let dek = keys.stream_dek(&call_key("alice", 1), &sa).unwrap();
+    // Carol builds a chunk of alice's stream under its own key, signed by herself.
+    let seed = w.hub.seed(CALL, "carol", 1).unwrap().seed;
+    let dek = crate::call::keys::FixedKeys::new()
+        .with_key(1, **seed)
+        .stream_dek(1, &sa)
+        .unwrap();
     let mut forger = Sender::new();
     forger
         .add_stream(OwnStream::new(
@@ -593,13 +545,12 @@ async fn a_member_cannot_forge_another_members_stream_through_a_relay() {
     );
 }
 
-/// A member removed mid-call. First its crypto: the publishers roll under new
-/// mints it is never granted, so it cannot open the new chunks and still holds
-/// what it heard. Then its roster entry goes and nothing more is sent its way.
-/// `Receive.NoDeliveryPastRevocation`.
+/// A member removed mid-call. The call group's next epoch is made without it:
+/// it holds no key of it, its leg goes down, its own call ends, and it still
+/// holds what it heard. `Receive.NoDeliveryPastRevocation`.
 #[tokio::test(start_paused = true)]
-async fn a_removed_member_hears_nothing_after_the_roll() {
-    let mut w = World::new(&["alice", "bob", "carol"], &[]).await;
+async fn a_removed_member_hears_nothing_after_the_removal() {
+    let mut w = World::new(&["alice", "bob", "carol"]).await;
     for (a, b) in [(0, 1), (0, 2), (1, 2)] {
         w.connect(a, b).await;
     }
@@ -608,59 +559,353 @@ async fn a_removed_member_hears_nothing_after_the_roll() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     w.talk(0, sa, "before", 4).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(
-        texts(&drain(&w.nodes[2].wire).await),
-        series("before", 0..4)
-    );
-    assert_eq!(
-        texts(&drain(&w.nodes[1].wire).await),
-        series("before", 0..4)
-    );
-    // Alice and bob mint under epoch 2 and grant it to each other, not to carol.
-    w.mint_and_grant(0, 2, &[2], &[0, 1, 2]).await;
-    w.mint_and_grant(1, 2, &[2], &[0, 1, 2]).await;
-    for i in 0..2 {
-        w.nodes[i]
-            .wire
-            .use_call_key(call_key(w.nodes[i].name, 2))
-            .unwrap();
+    for i in [1, 2] {
+        assert_eq!(
+            texts(&drain(&w.nodes[i].wire).await),
+            series("before", 0..4)
+        );
     }
+    let _ = events(&w.nodes[0].wire).await;
+    w.hub.remove(CALL, "carol");
     tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        leg_downs(&events(&w.nodes[0].wire).await),
+        vec![("carol".to_owned(), "left_group")]
+    );
+    assert!(matches!(
+        events(&w.nodes[2].wire).await.last(),
+        Some(WireEvent::Ended(s)) if s.cause == token::GROUP_LEFT
+    ));
     w.talk(0, sa, "after", 4).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(texts(&drain(&w.nodes[1].wire).await), series("after", 0..4));
-    assert!(
-        drain(&w.nodes[2].wire).await.is_empty(),
-        "carol heard nothing new"
-    );
-    assert!(
-        w.nodes[2].wire.count("call_key_not_held") >= 4,
-        "she could not open it"
-    );
-    assert!(
-        !w.holds(2, "alice", 2) && w.holds(2, "alice", 1),
-        "and still holds the old key"
-    );
-    // The roster drops carol: nothing more is sent her way at all.
-    let stay = Roster {
-        version: 2,
-        members: w.roster.members[..2].to_vec(),
-    };
-    for i in 0..2 {
-        w.nodes[i].wire.call_roster_changed(stay.clone()).unwrap();
+    let heard = drain(&w.nodes[1].wire).await;
+    assert_eq!(texts(&heard), series("after", 0..4));
+    assert!(heard.iter().all(|f| f.epoch == 2), "at the new epoch");
+    assert!(w.holds(2, 1) && !w.holds(2, 2), "carol's keys stop there");
+}
+
+/// While a removal is held and no Commit realises it: the removed member's leg
+/// goes down at once, the others are still spoken to at the old epoch for two
+/// seconds, then nothing is sealed, and the Commit ends the silence.
+#[tokio::test(start_paused = true)]
+async fn a_removal_without_a_commit_silences_own_media_after_two_seconds() {
+    let mut w = World::new(&["alice", "bob", "carol"]).await;
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        w.connect(a, b).await;
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let before =
-        w.nodes[2].wire.count("call_key_not_held") + w.nodes[2].wire.count("av_chunk_unbound");
-    w.talk(0, sa, "gone", 3).await;
+    w.join_all().await;
+    let sa = w.publish(0).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let after =
-        w.nodes[2].wire.count("call_key_not_held") + w.nodes[2].wire.count("av_chunk_unbound");
+    let _ = events(&w.nodes[0].wire).await;
+    w.hub.hold_removal(CALL, "carol");
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
-        before, after,
-        "no datagram reached carol after the roster dropped her"
+        leg_downs(&events(&w.nodes[0].wire).await),
+        vec![("carol".to_owned(), "member_removed")]
     );
-    assert!(texts(&drain(&w.nodes[1].wire).await).contains(&"gone-2".to_owned()));
+    w.talk(0, sa, "grace", 3).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    w.talk(0, sa, "held", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(texts(&drain(&w.nodes[1].wire).await), series("grace", 0..3));
+    assert_eq!(w.nodes[0].wire.count("call_own_media_held_for_removal"), 3);
+    w.hub.remove(CALL, "carol");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    w.talk(0, sa, "on", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let heard = drain(&w.nodes[1].wire).await;
+    assert_eq!(texts(&heard), series("on", 0..3));
+    assert!(heard.iter().all(|f| f.epoch == 2));
+    assert!(drain(&w.nodes[2].wire).await.is_empty());
+    w.nodes[0].wire.end_call().unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let Some(WireEvent::Ended(s)) = events(&w.nodes[0].wire).await.pop() else {
+        panic!("the call ended");
+    };
+    assert!((600..1_500).contains(&s.paused_ms), "{}", s.paused_ms);
+}
+
+/// Two removals, the second held before the first one's Commit. Each has its own
+/// two seconds: the Commit that realises the first does not end the second's, nor
+/// is the second cut short by the first.
+#[tokio::test(start_paused = true)]
+async fn each_removal_has_its_own_two_seconds() {
+    let mut w = World::new(&["alice", "bob", "carol", "dave"]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.hub.hold_removal(CALL, "carol");
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    w.hub.hold_removal(CALL, "dave");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    w.hub.remove(CALL, "carol");
+    // Two seconds after carol's removal, half a second before dave's are over.
+    tokio::time::sleep(Duration::from_millis(1_400)).await;
+    w.talk(0, sa, "still", 3).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    w.talk(0, sa, "held", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let heard = drain(&w.nodes[1].wire).await;
+    assert_eq!(texts(&heard), series("still", 0..3));
+    assert!(heard.iter().all(|f| f.epoch == 2), "carol's epoch is over");
+    assert_eq!(w.nodes[0].wire.count("call_own_media_held_for_removal"), 3);
+    w.hub.remove(CALL, "dave");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    w.talk(0, sa, "on", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let heard = drain(&w.nodes[1].wire).await;
+    assert_eq!(texts(&heard), series("on", 0..3));
+    assert!(heard.iter().all(|f| f.epoch == 3));
+}
+
+/// An attendee who left no KeyPackage is told by a name of its own, once, and the
+/// call goes on without it.
+///
+/// Would catch: an older app that reads as merely not reachable; a name for
+/// every look at the group.
+#[tokio::test(start_paused = true)]
+async fn an_attendee_without_a_key_package_is_told_as_one_that_must_update() {
+    let hub = GroupHub::new();
+    hub.without_package("carol");
+    let mut w = World::with_hub(&["alice", "bob", "carol"], hub);
+    w.connect(0, 1).await;
+    let spec = JoinSpec {
+        opened: true,
+        ..w.spec(0)
+    };
+    w.nodes[0].wire.join(spec).await.unwrap();
+    let spec = JoinSpec {
+        opened: false,
+        ..w.spec(1)
+    };
+    w.nodes[1].wire.join(spec).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    for n in &w.nodes[..2] {
+        let told: Vec<String> = events(&n.wire)
+            .await
+            .iter()
+            .filter_map(|e| match e {
+                WireEvent::Call {
+                    event: CallEvent::PeerMustUpdate { peer },
+                    ..
+                } => Some(peer.0.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, vec!["carol".to_owned()], "{}", n.name);
+        assert_eq!(n.wire.count(token::NO_KEY_PACKAGE), 1);
+    }
+    assert_eq!(
+        w.nodes[0].wire.call_reach().await.unwrap(),
+        vec![PeerRef::new("bob")]
+    );
+}
+
+/// Counts what the call asks of the runtime's media links.
+#[derive(Default)]
+struct Asked(Mutex<Vec<(&'static str, String)>>);
+impl MediaLinks for Asked {
+    fn want(&self, peer: &PeerRef, _room: &RoomRef) {
+        lock(&self.0).push(("want", peer.0.to_string()));
+    }
+    fn release(&self, peer: &PeerRef) {
+        lock(&self.0).push(("release", peer.0.to_string()));
+    }
+}
+
+/// Two members each in a call of its own, each naming the other as an attendee:
+/// no leg comes up, each host is told once, and no link is asked for again.
+#[tokio::test(start_paused = true)]
+async fn members_of_two_calls_get_no_leg_and_no_redial() {
+    let mut w = World::with_hub(&["alice", "bob"], GroupHub::new());
+    let asked: Vec<Arc<Asked>> = (0..2).map(|_| Arc::default()).collect();
+    for i in 0..2 {
+        w.nodes[i].wire.set_media_links(asked[i].clone());
+        let spec = JoinSpec {
+            call_id: CallId([i as u8 + 1; 32]),
+            opened: true,
+            ..w.spec(i)
+        };
+        assert_eq!(
+            w.nodes[i].wire.join(spec).await.unwrap(),
+            JoinOutcome::Started
+        );
+    }
+    w.connect(0, 1).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    for i in 0..2 {
+        let other = w.nodes[1 - i].name;
+        let ev = events(&w.nodes[i].wire).await;
+        assert!(leg_ups(&ev).is_empty(), "{ev:?}");
+        let told = ev
+            .iter()
+            .filter(|e| matches!(e, WireEvent::Call { event: CallEvent::PeerInOtherCall { peer }, .. } if *peer == PeerRef::new(other)))
+            .count();
+        assert_eq!(told, 1);
+        assert_eq!(w.nodes[i].wire.count(token::LEG_OTHER_CALL), 1);
+        assert_eq!(
+            *lock(&asked[i].0),
+            vec![("want", other.to_owned()), ("release", other.to_owned())]
+        );
+        assert!(w.nodes[i].wire.call_reach().await.unwrap().is_empty());
+    }
+    // Bob moves to alice's call: he is let in and the one link is a leg.
+    w.nodes[1].wire.end_call().unwrap();
+    let spec = JoinSpec {
+        call_id: CallId([1; 32]),
+        opened: false,
+        ..w.spec(1)
+    };
+    assert!(matches!(
+        w.nodes[1].wire.join(spec).await.unwrap(),
+        JoinOutcome::Waiting { .. }
+    ));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for i in 0..2 {
+        assert_eq!(leg_ups(&events(&w.nodes[i].wire).await).len(), 1);
+    }
+}
+
+/// Two members of one call: one leg, checked, named by the call.
+#[tokio::test(start_paused = true)]
+async fn members_of_one_call_get_one_checked_leg() {
+    let mut w = World::with_hub(&["alice", "bob"], GroupHub::new());
+    w.nodes[0].wire.join(w.spec(0)).await.unwrap();
+    w.nodes[1].wire.join(w.spec(1)).await.unwrap();
+    w.connect(0, 1).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    for i in 0..2 {
+        let ev = events(&w.nodes[i].wire).await;
+        assert!(matches!(
+            leg_ups(&ev)[..],
+            [CallEvent::LegUp {
+                call_id: CALL,
+                call_checked: true,
+                ..
+            }]
+        ));
+        assert!(leg_downs(&ev).is_empty());
+        assert_eq!(w.nodes[i].wire.count(token::LEG_OTHER_CALL), 0);
+    }
+}
+
+/// A member that did not open the call asks over the link, is let in, and both
+/// hear each other. What the host is told: waiting, started, the first sound
+/// with its steps in order.
+#[tokio::test(start_paused = true)]
+async fn a_joiner_asks_is_let_in_and_hears() {
+    let mut w = World::with_hub(&["alice", "bob"], GroupHub::new());
+    w.nodes[0].wire.join(w.spec(0)).await.unwrap();
+    let sa = w.publish(0).await;
+    assert_eq!(
+        w.nodes[1].wire.join(w.spec(1)).await.unwrap(),
+        JoinOutcome::Waiting {
+            cause: token::WAITING_LET_IN
+        }
+    );
+    assert!(matches!(
+        w.nodes[1]
+            .wire
+            .publish_track(
+                CodecMap::new([CodecToken::Opus]).unwrap(),
+                Framing::None,
+                StreamKind::Media
+            )
+            .await,
+        Err(CallWireError::Call(CallError::PublishRefused(
+            "call_key_not_held"
+        )))
+    ));
+    w.connect(0, 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let sb = w.publish(1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.talk(0, sa, "a", 3).await;
+    w.talk(1, sb, "b", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(texts(&drain(&w.nodes[1].wire).await), series("a", 0..3));
+    assert_eq!(texts(&drain(&w.nodes[0].wire).await), series("b", 0..3));
+    let ev = events(&w.nodes[1].wire).await;
+    assert!(matches!(ev[0], WireEvent::Waiting { .. }));
+    assert_eq!(
+        ev.iter()
+            .filter(|e| matches!(e, WireEvent::Started { .. }))
+            .count(),
+        1
+    );
+    let steps: Vec<FirstSound> = ev
+        .iter()
+        .filter_map(|e| match e {
+            WireEvent::FirstSound { steps, .. } => Some(*steps),
+            _ => None,
+        })
+        .collect();
+    let [FirstSound {
+        knocked_ms: Some(k),
+        member_ms: Some(m),
+        heard_ms: Some(h),
+    }] = steps[..]
+    else {
+        panic!("{steps:?}");
+    };
+    assert!(k <= m && m < h, "{k} {m} {h}");
+}
+
+/// Nobody is there to let a member in: the join ends by name and the host opens
+/// a call of its own.
+#[tokio::test(start_paused = true)]
+async fn a_join_nobody_answers_ends_by_name_and_a_new_call_opens() {
+    let w = World::with_hub(&["alice", "bob"], GroupHub::new());
+    w.nodes[1].wire.join(w.spec(1)).await.unwrap();
+    tokio::time::sleep(LET_IN_WITHIN - Duration::from_secs(1)).await;
+    assert_eq!(events(&w.nodes[1].wire).await.len(), 1, "still waiting");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(matches!(
+        events(&w.nodes[1].wire).await.last(),
+        Some(WireEvent::Ended(s)) if s.cause == token::NOT_LET_IN
+    ));
+    let spec = JoinSpec {
+        call_id: CallId([9; 32]),
+        opened: true,
+        ..w.spec(1)
+    };
+    assert_eq!(
+        w.nodes[1].wire.join(spec).await.unwrap(),
+        JoinOutcome::Started
+    );
+}
+
+async fn events(w: &CallWire) -> Vec<WireEvent> {
+    let mut v = Vec::new();
+    while let Some(e) = w.try_call_event().await {
+        v.push(e);
+    }
+    v
+}
+
+fn leg_ups(v: &[WireEvent]) -> Vec<CallEvent> {
+    v.iter()
+        .filter_map(|e| match e {
+            WireEvent::Call {
+                event: e @ CallEvent::LegUp { .. },
+                ..
+            } => Some(e.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn leg_downs(v: &[WireEvent]) -> Vec<(String, &'static str)> {
+    v.iter()
+        .filter_map(|e| match e {
+            WireEvent::Call {
+                event: CallEvent::LegDown { peer, cause, .. },
+                ..
+            } => Some((peer.0.to_string(), *cause)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A host that reads nothing stalls nothing: the publisher never waits, the
@@ -668,7 +913,7 @@ async fn a_removed_member_hears_nothing_after_the_roll() {
 /// `Receive.LoopNeverBlocks`.
 #[tokio::test(start_paused = true)]
 async fn a_member_whose_host_never_reads_frames_keeps_its_place() {
-    let mut w = World::new(&["alice", "bob"], &[]).await;
+    let mut w = World::new(&["alice", "bob"]).await;
     w.connect(0, 1).await;
     w.join_all().await;
     let sa = w.publish(0).await;
@@ -689,14 +934,14 @@ async fn a_member_whose_host_never_reads_frames_keeps_its_place() {
     assert!(texts(&drain(&w.nodes[0].wire).await).contains(&"still here".to_owned()));
 }
 
-/// A member unreachable directly is heard through another member that holds no
-/// stream key: bob has no link to carol's stream key, never asked for frames, and
-/// still carries alice's media to carol, who opens it. `relay_multi_tier` intent:
-/// a relay never holds the stream key. `EnvelopeCost.NoUnverifiedForward`.
+/// A member unreachable directly is heard through another member that asked for
+/// no frames of the stream: bob opens nothing of alice's and still carries her
+/// media to carol. (That a relay needs no key is the core's own witness.)
+/// `EnvelopeCost.NoUnverifiedForward`.
 #[tokio::test(start_paused = true)]
-async fn a_member_unreachable_directly_is_heard_through_a_relay_that_holds_no_key() {
-    // Bob is never granted alice's key; alice and carol have no link.
-    let mut w = World::new(&["alice", "bob", "carol"], &[(0, 1)]).await;
+async fn a_member_unreachable_directly_is_heard_through_a_relay() {
+    // Alice and carol have no link.
+    let mut w = World::new(&["alice", "bob", "carol"]).await;
     w.connect(0, 1).await;
     w.connect(1, 2).await;
     w.join_all().await;
@@ -718,12 +963,6 @@ async fn a_member_unreachable_directly_is_heard_through_a_relay_that_holds_no_ke
         drain(&w.nodes[1].wire).await.is_empty(),
         "bob delivered nothing"
     );
-    assert_eq!(
-        w.nodes[1].wire.count("call_key_not_held"),
-        0,
-        "and never looked a key up"
-    );
-    assert!(!w.holds(1, "alice", 1), "he holds no key of alice's");
 }
 
 /// A call start waits for a store that cannot say yet, by name, and is never
@@ -731,7 +970,7 @@ async fn a_member_unreachable_directly_is_heard_through_a_relay_that_holds_no_ke
 /// name, and a second call is refused while one runs.
 #[tokio::test(start_paused = true)]
 async fn a_call_start_waits_for_the_store_and_is_never_refused_for_waiting() {
-    let w = World::new(&["alice", "bob"], &[]).await;
+    let w = World::new(&["alice", "bob"]).await;
     w.members.unavailable.store(true, Ordering::SeqCst);
     let out = w.nodes[0].wire.join(w.spec(0)).await.unwrap();
     assert_eq!(
@@ -782,7 +1021,7 @@ async fn a_call_start_waits_for_the_store_and_is_never_refused_for_waiting() {
 /// carries nothing.
 #[tokio::test(start_paused = true)]
 async fn a_call_rides_unshaped_links_only() {
-    let mut w = World::new(&["alice", "bob"], &[]).await;
+    let mut w = World::new(&["alice", "bob"]).await;
     w.connect(0, 1).await;
     // Take the link back out of the wire, then offer it again as shaped.
     let end = w.ends[&(0, 1)].clone();
@@ -811,7 +1050,7 @@ async fn a_call_rides_unshaped_links_only() {
 /// peer is not on the roster does not.
 #[tokio::test(start_paused = true)]
 async fn a_link_attributed_after_the_start_joins_the_call_and_a_stranger_does_not() {
-    let mut w = World::new(&["alice", "bob", "dave"], &[]).await;
+    let mut w = World::new(&["alice", "bob", "dave"]).await;
     // Dave is a node on the network but not on the call's roster.
     let mut small = w.spec(0);
     small.roster.members.truncate(2);
@@ -844,7 +1083,7 @@ async fn a_link_attributed_after_the_start_joins_the_call_and_a_stranger_does_no
 /// newer one carries the call: the member stays, and still hears.
 #[tokio::test(start_paused = true)]
 async fn closing_the_older_of_two_links_to_a_member_keeps_the_member_in_the_call() {
-    let mut w = World::new(&["alice", "bob"], &[]).await;
+    let mut w = World::new(&["alice", "bob"]).await;
     w.connect(0, 1).await;
     let first = (w.ends[&(0, 1)].link, w.ends[&(1, 0)].link);
     w.join_all().await;
@@ -865,12 +1104,44 @@ async fn closing_the_older_of_two_links_to_a_member_keeps_the_member_in_the_call
     assert_eq!(texts(&drain(&w.nodes[1].wire).await), series("a", 0..6));
 }
 
+/// A call that moves to a second link: the leg is replaced, the member stays one
+/// member of the group, and a later epoch does not wait for the older link.
+///
+/// Would catch: a second link refused, or let in as a second device; a leg told
+/// up before the first one is told down.
+#[tokio::test(start_paused = true)]
+async fn a_second_link_to_a_member_replaces_the_leg_and_adds_nobody() {
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _ = events(&w.nodes[0].wire).await;
+    w.connect(0, 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let ev = events(&w.nodes[0].wire).await;
+    assert_eq!(leg_downs(&ev), vec![("bob".to_owned(), "replaced")]);
+    assert_eq!(leg_words(&ev, "bob"), vec![false, true], "down, then up");
+    assert_eq!(w.hub.epoch(CALL), 1, "nobody was added");
+    w.hub.advance(CALL, None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.talk(0, sa, "a", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let heard = drain(&w.nodes[1].wire).await;
+    assert_eq!(texts(&heard), series("a", 0..3));
+    assert!(heard.iter().all(|f| f.epoch == 2), "moved at once");
+    assert_eq!(
+        w.nodes[0].wire.call_reach().await.unwrap(),
+        vec![PeerRef::new("bob")]
+    );
+}
+
 /// Would catch a member dropped for good when the link the call is using
 /// closes first while an older link to it is still held: the older link is
 /// announced in its place and the member keeps hearing.
 #[tokio::test(start_paused = true)]
 async fn closing_the_link_in_use_hands_the_member_to_its_other_link() {
-    let mut w = World::new(&["alice", "bob"], &[]).await;
+    let mut w = World::new(&["alice", "bob"]).await;
     w.connect(0, 1).await;
     w.join_all().await;
     w.connect(0, 1).await;
@@ -896,7 +1167,7 @@ async fn closing_the_link_in_use_hands_the_member_to_its_other_link() {
 /// and what one of them publishes is still heard by the other, attributed to it.
 #[tokio::test(start_paused = true)]
 async fn a_member_whose_index_shifted_is_still_attributed_to_it() {
-    let mut w = World::new(&["alice", "bob", "carol"], &[]).await;
+    let mut w = World::new(&["alice", "bob", "carol"]).await;
     w.connect(0, 1).await;
     w.connect(0, 2).await;
     w.connect(1, 2).await;
@@ -1032,7 +1303,7 @@ fn target_of(v: &[WireEvent]) -> Option<u64> {
 /// the encoder's target; a call with no gauges hears none.
 #[tokio::test(start_paused = true)]
 async fn a_running_call_hears_the_budget_and_emits_target_bitrate() {
-    let mut w = World::new(&["alice", "bob"], &[]).await;
+    let mut w = World::new(&["alice", "bob"]).await;
     w.connect(0, 1).await;
     let g = PacerGauges::new();
     g.set_age(Some(600));
@@ -1067,7 +1338,7 @@ async fn a_running_call_hears_the_budget_and_emits_target_bitrate() {
 /// is entered again by a second backlog, which it can only be after it left.
 #[tokio::test(start_paused = true)]
 async fn a_backlogged_uplink_sheds_and_then_drains() {
-    let mut w = World::new(&["alice", "bob", "carol"], &[]).await;
+    let mut w = World::new(&["alice", "bob", "carol"]).await;
     w.connect(0, 1).await;
     w.connect(0, 2).await;
     w.connect(1, 2).await;
@@ -1152,7 +1423,7 @@ async fn a_backlogged_uplink_sheds_and_then_drains() {
 /// The call hears each leg's round trip from the link layer, once a second.
 #[tokio::test(start_paused = true)]
 async fn call_core_hears_rtt_from_the_link_layer() {
-    let mut w = World::new(&["alice", "bob"], &[]).await;
+    let mut w = World::new(&["alice", "bob"]).await;
     w.connect(0, 1).await;
     let g = PacerGauges::new();
     *lock(&g.rtt) = Some(42.0);
@@ -1175,7 +1446,7 @@ async fn call_core_hears_rtt_from_the_link_layer() {
 
 #[tokio::test(start_paused = true)]
 async fn call_wire_leg_stats_is_empty_with_no_call() {
-    let w = World::new(&["alice", "bob"], &[]).await;
+    let w = World::new(&["alice", "bob"]).await;
     assert!(w.nodes[0].wire.call_leg_stats().is_empty());
     assert!(w.nodes[0].wire.call_stream_stats().is_empty());
 }
@@ -1183,7 +1454,7 @@ async fn call_wire_leg_stats_is_empty_with_no_call() {
 /// Every event the host hears carries the time it happened on the node clock.
 #[tokio::test(start_paused = true)]
 async fn every_wire_event_carries_the_call_clock_time() {
-    let mut w = World::new(&["alice", "bob"], &[]).await;
+    let mut w = World::new(&["alice", "bob"]).await;
     w.members.unavailable.store(true, Ordering::SeqCst);
     w.connect(0, 1).await;
     let t0 = w.nodes[0].clock.now_ms();
@@ -1230,7 +1501,7 @@ async fn every_wire_event_carries_the_call_clock_time() {
 /// the call.
 #[tokio::test(start_paused = true)]
 async fn the_wire_hands_the_leg_its_path_and_dial_time_and_a_path_change_reaches_the_call() {
-    let mut w = World::new(&["alice", "bob"], &[]).await;
+    let mut w = World::new(&["alice", "bob"]).await;
     w.connect_as(0, 1, PathKind::Forwarded { hops: 2 }, Some(250))
         .await;
     w.join_all().await;
@@ -1272,7 +1543,7 @@ async fn the_wire_hands_the_leg_its_path_and_dial_time_and_a_path_change_reaches
 /// drain, and it comes after the call's own last events.
 #[tokio::test(start_paused = true)]
 async fn ended_event_carries_a_summary_with_the_final_counts_after_the_drain() {
-    let mut w = World::new(&["alice", "bob"], &[]).await;
+    let mut w = World::new(&["alice", "bob"]).await;
     w.connect(0, 1).await;
     w.join_all().await;
     let (sa, sb) = (w.publish(0).await, w.publish(1).await);
@@ -1325,7 +1596,7 @@ async fn ended_event_carries_a_summary_with_the_final_counts_after_the_drain() {
 /// A call that was left says so: backgrounded, then ended.
 #[tokio::test(start_paused = true)]
 async fn the_summary_names_why_the_call_ended() {
-    let mut w = World::new(&["alice", "bob"], &[]).await;
+    let mut w = World::new(&["alice", "bob"]).await;
     w.connect(0, 1).await;
     w.join_all().await;
     w.nodes[0].wire.leave_call(true).unwrap();
@@ -1343,7 +1614,7 @@ async fn the_summary_names_why_the_call_ended() {
 /// summary that names it, and no legs.
 #[tokio::test(start_paused = true)]
 async fn a_start_that_waited_and_was_refused_ends_with_a_summary_that_says_so() {
-    let w = World::new(&["alice", "bob"], &[]).await;
+    let w = World::new(&["alice", "bob"]).await;
     w.members.unavailable.store(true, Ordering::SeqCst);
     w.nodes[1].wire.join(w.spec(1)).await.unwrap();
     lock(&w.members.verdicts).insert(PeerRef::new("bob"), MemberVerdict::NotMember);
@@ -1360,7 +1631,7 @@ async fn a_start_that_waited_and_was_refused_ends_with_a_summary_that_says_so() 
 /// The call's refusals reach a timestamped feed and its waits do not.
 #[tokio::test(start_paused = true)]
 async fn call_refusals_reach_a_timestamped_feed_and_waits_do_not() {
-    let w = World::new(&["alice", "bob"], &[]).await;
+    let w = World::new(&["alice", "bob"]).await;
     let mut feed = w.nodes[0].wire.refusals().expect("the reading end, once");
     assert!(w.nodes[0].wire.refusals().is_none());
     w.members.unavailable.store(true, Ordering::SeqCst);
@@ -1412,7 +1683,7 @@ impl CallGauges for CountingGauges {
 /// node whatever else runs.)
 #[tokio::test(start_paused = true)]
 async fn the_gauge_feed_has_no_timer_while_the_node_is_suspended() {
-    let mut w = World::new(&["alice", "bob"], &[]).await;
+    let mut w = World::new(&["alice", "bob"]).await;
     w.connect(0, 1).await;
     let g = Arc::new(CountingGauges {
         reads: std::sync::atomic::AtomicU64::new(0),
@@ -1495,7 +1766,7 @@ async fn rejoin_over(
     leavers: &[usize],
     straight: bool,
 ) {
-    let mut w = World::new(names, &[]).await;
+    let mut w = World::new(names).await;
     for &(a, b) in links {
         w.connect(a, b).await;
     }
@@ -1636,7 +1907,7 @@ async fn a_member_behind_a_relay_rejoins_and_hears_the_far_member() {
 /// [`BINDING_REANNOUNCE_MS`](crate::call::auth::BINDING_REANNOUNCE_MS).
 #[tokio::test(start_paused = true)]
 async fn a_rejoiner_who_only_listens_hears_within_one_reannounce() {
-    let mut w = World::new(&["alice", "bob"], &[]).await;
+    let mut w = World::new(&["alice", "bob"]).await;
     w.connect(0, 1).await;
     w.join_all().await;
     let sb = w.publish(1).await;
@@ -1655,7 +1926,7 @@ async fn a_rejoiner_who_only_listens_hears_within_one_reannounce() {
 /// the link carried, and the far end keeps hearing.
 #[tokio::test(start_paused = true)]
 async fn the_hop_counter_is_the_links_and_outlives_a_call() {
-    let mut w = World::new(&["alice", "bob"], &[]).await;
+    let mut w = World::new(&["alice", "bob"]).await;
     w.connect(0, 1).await;
     w.join_all().await;
     let sent = |w: &World| {

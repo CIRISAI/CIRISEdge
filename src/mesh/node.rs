@@ -1440,6 +1440,10 @@ impl Mesh {
                     sh.spawn(media_keeper(Arc::clone(&sh), shutdown_rx.clone()));
                     keeper_started = true;
                 }
+                #[cfg(feature = "rooms-mls")]
+                if sh.mls.is_some() {
+                    cw.set_call_groups(Arc::new(NodeCallGroups(Arc::clone(&sh))));
+                }
                 let _ = sh.call.set(Arc::new(cw));
                 // A call whose start waited for the store asks again.
                 let (sh2, mut sd2) = (Arc::clone(&sh), shutdown_rx.clone());
@@ -3198,6 +3202,87 @@ impl MediaState {
     fn stayed_up(&mut self, dest: &[u8; 16]) {
         self.fails.remove(dest);
         self.bars.remove(dest);
+    }
+}
+
+/// The node's MLS runtime as a call asks it. Each verb wakes the MLS loop, so
+/// a join or an add is a round now and not at the next tick.
+#[cfg(feature = "rooms-mls")]
+struct NodeCallGroups(Arc<Shared>);
+
+#[cfg(feature = "rooms-mls")]
+#[async_trait::async_trait]
+impl crate::call::group::CallGroups for NodeCallGroups {
+    async fn enter(
+        &self,
+        room: &crate::call::types::RoomRef,
+        call: crate::call::types::CallId,
+        opened: bool,
+    ) -> Result<crate::call::group::EnteredGroup, crate::call::group::CallGroupError> {
+        use crate::call::group::{CallGroupError, EnteredGroup};
+        let m = self.0.mls.as_ref().ok_or(CallGroupError::NoSeat)?;
+        let world = u64::try_from(self.0.life.awake.host().wall_ms()).unwrap_or(0);
+        let view = if opened {
+            m.start_call_group(room, call, world).await
+        } else {
+            m.enter_call(room, call, world).await
+        }
+        .map_err(|e| match e {
+            MlsWireError::NoSeat => CallGroupError::NoSeat,
+            e => CallGroupError::Unavailable(e.to_string()),
+        })?;
+        let group = crate::rooms::mls::ids::GroupRef::Call {
+            room: room.to_string(),
+            call,
+        }
+        .group_id()
+        .map_err(|_| CallGroupError::NoSeat)?;
+        self.0.mls_wake.notify_one();
+        Ok(EnteredGroup { group, view })
+    }
+
+    async fn let_in(
+        &self,
+        room: &crate::call::types::RoomRef,
+        call: crate::call::types::CallId,
+        device: &str,
+    ) {
+        if let Some(m) = self.0.mls.as_ref() {
+            // Refused or not answered: the device asks again.
+            if m.call_add(room, &call, device, self.0.clock.now_ms())
+                .await
+                .is_ok()
+            {
+                self.0.mls_wake.notify_one();
+            }
+        }
+    }
+
+    async fn reach(
+        &self,
+        room: &crate::call::types::RoomRef,
+        call: crate::call::types::CallId,
+        devices: std::collections::HashSet<String>,
+    ) {
+        if let Some(m) = self.0.mls.as_ref() {
+            m.call_reach(room, &call, devices, self.0.clock.now_ms())
+                .await;
+            self.0.mls_wake.notify_one();
+        }
+    }
+
+    async fn can_be_let_in(
+        &self,
+        room: &crate::call::types::RoomRef,
+        device: &str,
+    ) -> Option<bool> {
+        self.0.mls.as_ref()?.can_be_let_in(room, device).await
+    }
+
+    async fn leave(&self, room: &crate::call::types::RoomRef, call: crate::call::types::CallId) {
+        if let Some(m) = self.0.mls.as_ref() {
+            m.leave_call(room, &call).await;
+        }
     }
 }
 

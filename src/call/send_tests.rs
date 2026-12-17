@@ -17,7 +17,7 @@ use crate::call::testkit::{bind, keys_for, publisher, room, Path, Publisher};
 use crate::call::wire::{parse_chunk, split_opened, BASE_CHUNK_PLAINTEXT};
 
 fn setup(framing: Framing) -> (Sender, Publisher, crate::call::keys::FixedKeys) {
-    let keys = keys_for(&[("alice", 3)]);
+    let keys = keys_for(&[3]);
     let mut p = publisher("alice", 0, 1, 1, 3, framing, &keys);
     let mut s = Sender::new();
     s.add_stream(p.own.take().unwrap()).unwrap();
@@ -133,12 +133,7 @@ fn a_sealed_unit_verifies_under_the_binding_and_opens_under_the_stream_key() {
     let (ct, _) = split_opened(opened).unwrap();
     assert_eq!(h.stream, p.stream);
     assert_eq!(table.check(&h, opened).unwrap().source_ms, 90);
-    let dek = keys
-        .stream_dek(
-            &crate::call::keys::stream_key_name(&room(), &p.peer, 3),
-            &p.stream,
-        )
-        .unwrap();
+    let dek = keys.stream_dek(3, &p.stream).unwrap();
     let o = crate::call::inner::open_inner(&dek, p.stream, 3, 0, ct).unwrap();
     assert_eq!(o.plaintext, vec![0xA7; 60]);
     assert_eq!(table.check(&h, opened).unwrap().publisher, 0);
@@ -176,7 +171,7 @@ fn keyframe_wanted_fires_at_most_once_a_second() {
 /// carries the last flag.
 #[test]
 fn a_key_stops_at_two_to_the_24_chunks_and_reports_it() {
-    let keys = keys_for(&[("alice", 3)]);
+    let keys = keys_for(&[3]);
     let mut p = publisher("alice", 0, 1, 1, 3, Framing::Fragments, &keys);
     let own = p.own.take().unwrap().starting_at(MAX_CHUNKS_PER_KEY - 2);
     let mut s = Sender::new();
@@ -195,12 +190,7 @@ fn a_key_stops_at_two_to_the_24_chunks_and_reports_it() {
     let units = s.push(0, p.stream, &video(237 * 2, 0), true).unwrap();
     assert_eq!(units.len(), 2);
     assert_eq!(units[1].seq, MAX_CHUNKS_PER_KEY - 1);
-    let dek = keys
-        .stream_dek(
-            &crate::call::keys::stream_key_name(&room(), &p.peer, 3),
-            &p.stream,
-        )
-        .unwrap();
+    let dek = keys.stream_dek(3, &p.stream).unwrap();
     let ct = |u: &SealedUnit| u.bytes[52..u.bytes.len() - 72].to_vec();
     let first =
         crate::call::inner::open_inner(&dek, p.stream, 3, units[0].seq, &ct(&units[0])).unwrap();
@@ -218,31 +208,21 @@ fn a_key_stops_at_two_to_the_24_chunks_and_reports_it() {
 /// numbers keep counting.
 #[test]
 fn a_roll_restarts_the_chunk_numbers_and_keeps_counting_frames() {
-    let keys = keys_for(&[("alice", 3), ("alice", 4)]);
+    let keys = keys_for(&[3, 4]);
     let mut p = publisher("alice", 0, 1, 1, 3, Framing::Fragments, &keys);
     let mut s = Sender::new();
     s.add_stream(p.own.take().unwrap()).unwrap();
     s.push(0, p.stream, &video(10, 0), false).unwrap();
     s.push(0, p.stream, &video(10, 0), false).unwrap();
     assert_eq!(s.stream(p.stream).unwrap().next_seq(), 2);
-    let dek4 = keys
-        .stream_dek(
-            &crate::call::keys::stream_key_name(&room(), &p.peer, 4),
-            &p.stream,
-        )
-        .unwrap();
+    let dek4 = keys.stream_dek(4, &p.stream).unwrap();
     let signer = ChunkSigner::from_seed(p.stream, 4, &[9; 32]).unwrap();
     s.roll(p.stream, 4, signer, dek4).unwrap();
     assert_eq!(s.stream(p.stream).unwrap().epoch(), 4);
     let u = s.push(0, p.stream, &video(10, 0), false).unwrap();
     assert_eq!(u[0].seq, 0);
     let (_, _, fs) = crate::call::fragment::parse(&{
-        let dek = keys
-            .stream_dek(
-                &crate::call::keys::stream_key_name(&room(), &p.peer, 4),
-                &p.stream,
-            )
-            .unwrap();
+        let dek = keys.stream_dek(4, &p.stream).unwrap();
         crate::call::inner::open_inner(&dek, p.stream, 4, 0, &u[0].bytes[52..u[0].bytes.len() - 72])
             .unwrap()
             .plaintext
@@ -394,7 +374,7 @@ fn bad_input_is_refused_by_name() {
     );
     // The table of own streams is bounded.
     for n in 2..=MAX_OWN_STREAMS as u8 {
-        let k = keys_for(&[("alice", 3)]);
+        let k = keys_for(&[3]);
         let mut q = publisher("alice", 0, 1, n, 3, Framing::None, &k);
         s.add_stream(q.own.take().unwrap()).unwrap();
     }

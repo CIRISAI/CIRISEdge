@@ -16,7 +16,7 @@ use super::auth::{
     stream_id, Accepted, Bindings, CodecMap, CodecToken, Framing, MemberAnswer, Profile,
     StreamKeyBinding, StreamKind,
 };
-use super::keys::{stream_key_name, CallKeys, FixedKeys};
+use super::keys::{CallKeys, FixedKeys};
 use super::send::OwnStream;
 use super::types::{MemberIx, RoomRef, StreamId};
 use crate::call::auth::ChunkSigner;
@@ -45,26 +45,13 @@ pub struct Publisher {
     pub own: Option<OwnStream>,
 }
 
-/// The seed a test room key has.
-pub fn room_key_seed(minter: &str, epoch: u64) -> [u8; 32] {
-    let mut s = [0u8; 32];
-    for (i, b) in minter.bytes().enumerate().take(24) {
-        s[i] = b;
-    }
-    s[24..].copy_from_slice(&epoch.to_be_bytes());
-    s
-}
-
-/// A store holding `(minter, epoch)` room keys.
-pub fn keys_for(held: &[(&str, u64)]) -> FixedKeys {
-    let mut k = FixedKeys::new();
-    for (m, e) in held {
-        k = k.with_key(
-            stream_key_name(&room(), &PeerRef::new(m), *e),
-            room_key_seed(m, *e),
-        );
-    }
-    k
+/// A store holding these epochs of the call group, each with its test seed.
+pub fn keys_for(held: &[u64]) -> FixedKeys {
+    held.iter().fold(FixedKeys::new(), |k, e| {
+        let mut seed = [0x5e; 32];
+        seed[24..].copy_from_slice(&e.to_be_bytes());
+        k.with_key(*e, seed)
+    })
 }
 
 /// A publisher `name` at member index `ix` with member seed `seed`, publishing a
@@ -99,9 +86,7 @@ pub fn publisher(
     }
     .sign(&composite(seed))
     .unwrap();
-    let dek = keys
-        .stream_dek(&stream_key_name(&room(), &peer, epoch), &stream)
-        .unwrap();
+    let dek = keys.stream_dek(epoch, &stream).unwrap();
     Publisher {
         peer,
         ix,

@@ -12,7 +12,7 @@
 //! - [`CallControlOut`]: reliable control messages;
 //! - [`MemberAsker`]: the store's membership question, answered later through a
 //!   [`MemberReply`]. Nothing awaits it;
-//! - [`CallKeys`]: the room keys, read synchronously;
+//! - [`CallKeys`]: the call group's keys, read synchronously;
 //! - `Clock`: time.
 //!
 //! **The receive path never waits.** [`Call::on_datagram`] and
@@ -34,9 +34,9 @@ use tokio::sync::{mpsc, oneshot, Notify};
 
 use super::auth::{CodecMap, Framing, MemberAnswer, StreamKind};
 use super::core::{
-    capped, CallCore, CallEvent, CallStart, CallSummary, CoreError, CoreIn, CoreOut, HostCmd,
-    LegMs, LegPath, LegStats, Roster, StreamStats, StreamTotals, TimedEvent, CALL_LEG_ROWS_MAX,
-    CALL_STREAM_ROWS_MAX, STATS_ROLL_MS,
+    capped, CallCore, CallEvent, CallStart, CallSummary, CoreError, CoreIn, CoreOut, FirstSound,
+    HostCmd, LegMs, LegPath, LegStats, Roster, StreamStats, StreamTotals, TimedEvent,
+    CALL_LEG_ROWS_MAX, CALL_STREAM_ROWS_MAX, STATS_ROLL_MS,
 };
 use super::inner::{HopKey, LINK_ID_LEN};
 use super::keys::CallKeys;
@@ -45,7 +45,7 @@ use super::port::{
 };
 use super::recv::{FrameQueue, LinkRx};
 use super::send::MediaFrame;
-use super::types::{CallId, KeyName, LayerPolicy, MemberIx, ReceivedFrame, StreamId};
+use super::types::{CallId, LayerPolicy, MemberIx, ReceivedFrame, StreamId};
 use crate::store_port::PeerRef;
 
 /// Commands the handle may have waiting for the driver.
@@ -148,7 +148,7 @@ pub struct Ports {
     pub control: Arc<dyn CallControlOut>,
     /// The store's membership question.
     pub members: Arc<dyn MemberAsker>,
-    /// The room keys.
+    /// The call group's keys.
     pub keys: Arc<dyn CallKeys>,
     /// Time.
     pub clock: Arc<dyn Clock>,
@@ -186,8 +186,10 @@ pub enum LinkEvent {
     Down {
         /// The member.
         m: MemberIx,
-        /// The link that closed.
+        /// The link.
         link: LinkId,
+        /// Why, as [`CallEvent::LegDown`] says it.
+        cause: &'static str,
     },
     /// The link's key phase changed: both hop keys move, and the open
     /// direction keeps the old key for datagrams in flight.
@@ -243,6 +245,7 @@ enum Cmd {
     },
     Roster(Roster),
     Attendees(Vec<PeerRef>),
+    GroupMoved,
     Released(PaceUnit),
     Reach(oneshot::Sender<Vec<PeerRef>>),
     Estimate {
@@ -429,9 +432,19 @@ impl Call {
         self.send(Cmd::Host(HostCmd::Unsubscribe { stream }))
     }
 
-    /// The host names a new key for this node's own streams.
-    pub fn use_key(&self, key: KeyName) -> Result<(), CallError> {
-        self.send(Cmd::Host(HostCmd::UseKey(key)))
+    /// Seal this node's own streams at `epoch` of the call group from now on.
+    pub fn use_epoch(&self, epoch: u64) -> Result<(), CallError> {
+        self.send(Cmd::Host(HostCmd::UseEpoch(epoch)))
+    }
+
+    /// Seal nothing more (`true`), or go on.
+    pub fn hold_media(&self, on: bool) -> Result<(), CallError> {
+        self.send(Cmd::Host(HostCmd::HoldMedia(on)))
+    }
+
+    /// The call group changed.
+    pub fn group_moved(&self) -> Result<(), CallError> {
+        self.send(Cmd::GroupMoved)
     }
 
     /// The room's roster changed.
@@ -937,7 +950,8 @@ impl CallDriver {
             path_changes: self.stats.path_changes,
             failovers: counts.get("call_failover").copied().unwrap_or(0),
             stranded_ms: self.core.stranded_ms(now),
-            paused_ms: 0,
+            paused_ms: self.core.held_ms(now),
+            first_sound: FirstSound::default(),
             key_rolls: self.stats.key_rolls,
             last_epoch: self.core.last_epoch(),
             own,
@@ -1023,7 +1037,7 @@ impl CallDriver {
                     previous: rx_previous,
                 });
             }
-            Cmd::Link(LinkEvent::Down { m, link }) => {
+            Cmd::Link(LinkEvent::Down { m, link, cause }) => {
                 // Only the link in use takes the member down; another link of
                 // the same member closing leaves the member's link alone.
                 if self.links.get(&m) == Some(&link) {
@@ -1031,7 +1045,7 @@ impl CallDriver {
                 }
                 self.out_links.remove(&link);
                 self.link_member.remove(&link);
-                self.step(CoreIn::LinkDown { m, link });
+                self.step(CoreIn::LinkDown { m, link, cause });
             }
             Cmd::Datagram { link, seq, bytes } => self.step(CoreIn::Media {
                 link,
@@ -1062,6 +1076,7 @@ impl CallDriver {
                 }
             }
             Cmd::Attendees(a) => self.step(CoreIn::Attendees(a)),
+            Cmd::GroupMoved => self.step(CoreIn::GroupMoved),
             Cmd::Released(unit) => self.on_released(&unit),
             Cmd::Reach(reply) => {
                 let _ = reply.send(self.core.linked());

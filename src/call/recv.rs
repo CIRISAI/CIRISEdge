@@ -536,7 +536,6 @@ pub struct Route {
 
 /// The receiving side of one call.
 pub struct ReceiveStage {
-    room: RoomRef,
     links: HashMap<LinkId, LinkRx>,
     routes: HashMap<StreamId, Route>,
     peers: HashMap<MemberIx, PeerRef>,
@@ -606,15 +605,20 @@ impl RxStreamStat {
 pub struct Ctx<'a> {
     /// The call's bound-key table.
     pub bindings: &'a mut Bindings,
-    /// The room-key store.
+    /// The call group's keys.
     pub keys: &'a dyn CallKeys,
 }
 
+impl Default for ReceiveStage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ReceiveStage {
-    /// An empty stage for the call in `room`.
-    pub fn new(room: RoomRef) -> Self {
+    /// An empty stage.
+    pub fn new() -> Self {
         Self {
-            room,
             links: HashMap::new(),
             routes: HashMap::new(),
             peers: HashMap::new(),
@@ -1022,9 +1026,7 @@ impl ReceiveStage {
         let Some((ct, _)) = super::wire::split_opened(&opened) else {
             return;
         };
-        let opened_inner = match open_chunk(
-            ctx.keys, &self.room, &publisher, h.stream, h.epoch, h.seq, ct,
-        ) {
+        let opened_inner = match open_chunk(ctx.keys, h.stream, h.epoch, h.seq, ct) {
             Ok(o) => o,
             Err(e) => {
                 self.bump(e.token());

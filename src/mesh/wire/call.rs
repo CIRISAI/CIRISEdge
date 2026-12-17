@@ -10,8 +10,6 @@
 //! The integrator wires these, and only these.
 //!
 //! **Config** (add to `MeshConfig`, all optional; no call without them):
-//! - `call_keys: Option<Arc<dyn CallKeys>>`: in production
-//!   `Arc::new(call::keys::RoomsKeys(rooms))`, the only key source a host may use.
 //! - `call_members: Option<Arc<dyn RoomMembers>>`: the store's membership answer
 //!   (see the store verb below).
 //! - `call_signer: Option<Arc<dyn BindingSigner + Send + Sync>>`: signs this
@@ -20,7 +18,7 @@
 //!   Source times are on this clock, so it is the wall clock.
 //!
 //! **Construction** in `Mesh::start`, after the pacer exists:
-//! 1. `let wire = CallWire::new(CallWireConfig { me, keys, members, signer, clock })`.
+//! 1. `let wire = CallWire::new(CallWireConfig { me, members, signer, clock })`.
 //! 2. `wire.set_pacer(pacer_handle.clone())` with the node's one `PacerHandle`.
 //! 3. In the node's `PaceSink` router: items of lane `Datagram` whose link is a call
 //!    link go to `wire.pace_sink()`; everything else goes where it went before.
@@ -48,7 +46,7 @@
 //! `end_call()`, `leave_call(backgrounded)`, `publish_track(codecs, framing,
 //! kind) -> StreamId` (async), `unpublish_track(stream)`, `push_media(stream,
 //! MediaFrame)`, `subscribe_track(stream, cap)`, `unsubscribe_track(stream)`,
-//! `use_call_key(KeyName)`, `call_roster_changed(Roster)`,
+//! `call_roster_changed(Roster)`,
 //! `set_call_attendees(Vec<PeerRef>)`, `set_call_relay(bool)`,
 //! `call_reach() -> Vec<PeerRef>` (async), `next_call_frame() ->
 //! Option<ReceivedFrame>` (async), `next_call_event() -> Option<WireEvent>`
@@ -67,6 +65,22 @@
 //! (`media_endpoint(link, layer, seal)`), the select over `take_datagrams()` into
 //! `MediaSink::on_datagram`, opening the gate, and the pacer's `PaceSink` router.
 //!
+//! # The call group
+//!
+//! A call has an MLS group of its own ([`CallGroups`], the node's MLS runtime).
+//! The node that drew the call id founds it; everybody else is let in by a member
+//! already there. Each end of a link to a member of the room says which call
+//! group it is in ([`Hello`]), and the link becomes a leg of the call only when
+//! both named the same group and the peer's device is a leaf of it. A hello of a
+//! device that holds no leaf asks for one. A peer in another call gets no leg and
+//! is told to the host once ([`CallEvent::PeerInOtherCall`]). An attendee nobody
+//! can let in, for want of a KeyPackage, is told as
+//! [`CallEvent::PeerMustUpdate`].
+//!
+//! A device may have two links here for a while (a call moving from a relay to a
+//! direct path). Both say the hello; the newer one is the leg, and the device is
+//! one leaf and one member of the call throughout.
+//!
 //! # What this file assumes of `LinkUp` and the media types
 //!
 //! - `MediaPort::try_send(&[u8]) -> Result<u32, MediaSendError>` never waits and,
@@ -78,7 +92,7 @@
 //!   room's call would need a room tag on the wire. A second `join_call` is
 //!   refused by name (`call_already_in_a_call`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -86,8 +100,9 @@ use async_trait::async_trait;
 use ciris_crypto::composite::CompositePublicKey;
 use rand::RngCore;
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::call::api::{
     Call, CallControlOut, CallDriver, CallError, Clock as CallClock, ControlSendError, LinkEvent,
@@ -95,19 +110,21 @@ use crate::call::api::{
 };
 use crate::call::auth::{BindingSigner, CodecMap, Framing, MemberAnswer, StreamKind};
 use crate::call::core::{
-    CallEvent, CallStart, CallSummary, CoreError, LegMs, LegPath, LegStats, Roster, StreamStats,
+    CallEvent, CallStart, CallSummary, CoreError, FirstSound, LegMs, LegPath, LegStats, Roster,
+    StreamStats,
 };
+use crate::call::group::{CallGroupError, CallGroupState, CallGroupView, CallGroups};
 use crate::call::inner::HopKey as CallHopKey;
-use crate::call::keys::CallKeys;
+use crate::call::keys::GroupKeys;
 use crate::call::port::{
     HopCounter, Lane as CallLane, LinkId as CallLinkId, MediaOut, MediaSendError as CallMediaError,
     Offered, PaceIntake, PaceUnit,
 };
 use crate::call::recv::LinkRx;
 use crate::call::send::{deadline_after, MediaFrame};
-use crate::call::types::{CallId, Class as CallClass, KeyName, LayerPolicy, ReceivedFrame};
+use crate::call::types::{CallId, Class as CallClass, LayerPolicy, ReceivedFrame};
 use crate::call::types::{MemberIx, RoomRef, StreamId};
-use crate::call::wire::{trailer_source_ms, TRAILER_LEN};
+use crate::call::wire::{trailer_source_ms, Hello, TRAILER_LEN};
 use crate::mesh::budget::Class as PaceClass;
 use crate::mesh::frame::Frame;
 use crate::mesh::gauge::{RefusalFeed, Scope, TelemetryEvent};
@@ -137,13 +154,44 @@ pub const UPLINK_STALL_LEGS: usize = 2;
 /// [`GAUGE_EVERY`] ticks: once a second.
 pub const LEG_GAUGE_TICKS: u64 = 4;
 
+/// How long a join waits to be let into the call group before it ends with
+/// [`token::NOT_LET_IN`]. Nobody in the call is reachable, or nobody can add
+/// this device; the host may open a new call.
+pub const LET_IN_WITHIN: Duration = Duration::from_secs(20);
+/// How often a node that holds no leaf asks again to be let in, and how soon a
+/// hello a busy link did not take is tried again.
+pub const ASK_AGAIN_EVERY: Duration = Duration::from_secs(2);
+const HELLO_RETRY: Duration = Duration::from_millis(250);
+/// How long own streams stay at the epoch before, while a connected peer has not
+/// said it opens the new one. After a removal it counts from when the removal
+/// was first held, and then nothing more is sealed at the old epoch.
+pub const OLD_EPOCH_FOR: Duration = Duration::from_secs(2);
+/// Control messages kept per link between the peer's hello and the leg coming up
+/// here: the peer may have brought its end up first.
+const EARLY_FRAMES: usize = 32;
+
 /// Refusal and drop tokens of this file. None carries a name or an address.
 pub mod token {
     /// A second call while one is running.
     pub const ALREADY_IN_A_CALL: &str = "call_already_in_a_call";
-    /// A call start in a room with no epoch key (a public room): refused by
-    /// rule until CIRISConstitution#245 closes.
+    /// A call start in a room this device has no MLS seat in (a public room
+    /// has none until CIRISConstitution#245 closes): it can hold no call group
+    /// there, so no key.
     pub const ROOM_HAS_NO_KEY: &str = "call_room_has_no_key";
+    /// A call start on a node that runs no MLS groups.
+    pub const NO_GROUPS: &str = "call_no_groups";
+    /// The join waits for a member of the call to let this device in.
+    pub const WAITING_LET_IN: &str = "call_waiting_to_be_let_in";
+    /// Nobody let this device into the call group in time: the call ended.
+    pub const NOT_LET_IN: &str = "call_not_let_in";
+    /// This device's leaf was removed from the call group: the call ended.
+    pub const GROUP_LEFT: &str = "call_group_left";
+    /// This device cannot follow the call group's line: the call ended.
+    pub const GROUP_STRANDED: &str = "call_group_stranded";
+    /// An attendee left no KeyPackage: it cannot be let in.
+    pub const NO_KEY_PACKAGE: &str = "call_peer_has_no_key_package";
+    /// A linked member is in another call: no leg.
+    pub const LEG_OTHER_CALL: &str = "call_leg_other_call";
     /// A call function with no call running.
     pub const NO_CALL: &str = "call_no_call";
     /// This node is not on the roster, or the store says it is not a member.
@@ -263,11 +311,9 @@ impl RoomMembers for StoreRoomMembers {
 pub struct CallWireConfig {
     /// This node's identity reference.
     pub me: PeerRef,
-    /// The room keys. In production `call::keys::RoomsKeys`.
-    pub keys: Arc<dyn CallKeys>,
     /// The store's membership answer.
     pub members: Arc<dyn RoomMembers>,
-    /// Signs this node's bindings.
+    /// Signs this node's bindings where a join names no signer of its own.
     pub signer: Arc<dyn BindingSigner + Send + Sync>,
     /// The call's clock: the wall clock.
     pub clock: Arc<dyn CallClock>,
@@ -276,6 +322,10 @@ pub struct CallWireConfig {
     /// host cannot set it.
     #[cfg(any(test, feature = "mesh-harness"))]
     pub seed: Option<u64>,
+    /// Call groups to use in place of the node's MLS runtime: a test double's.
+    /// The field exists only in test and `mesh-harness` builds.
+    #[cfg(any(test, feature = "mesh-harness"))]
+    pub groups: Option<Arc<dyn CallGroups>>,
 }
 
 /// What the host gives to start a call.
@@ -283,11 +333,16 @@ pub struct CallWireConfig {
 pub struct JoinSpec {
     /// The room.
     pub room: RoomRef,
-    /// The host's handle for the call.
+    /// The id of the call: 32 random bytes whoever starts it draws.
     pub call_id: CallId,
-    /// This node's own current key.
-    pub key: KeyName,
-    /// The room's roster, with each member's thumbprint and verifying key.
+    /// This node drew the call id: it founds the call's group. Everybody else
+    /// waits to be let in. At most one node may say so for a call id.
+    pub opened: bool,
+    /// Signs this node's stream bindings in this room (the device's own key
+    /// there); `None` for the node's.
+    pub signer: Option<Arc<dyn BindingSigner + Send + Sync>>,
+    /// The room's roster, with each member's thumbprint, device and that
+    /// device's verifying key.
     pub roster: Roster,
     /// Who has joined.
     pub attendees: Vec<PeerRef>,
@@ -331,6 +386,14 @@ pub enum WireEvent {
         /// What.
         event: CallEvent,
     },
+    /// The first frame of another member was opened, and how long the way to it
+    /// took. Once a call.
+    FirstSound {
+        /// When, on the node clock.
+        at_ms: u64,
+        /// The steps.
+        steps: FirstSound,
+    },
     /// The call ended, with what it came to.
     Ended(Box<CallSummary>),
 }
@@ -342,6 +405,7 @@ impl WireEvent {
         match self {
             WireEvent::Waiting { at_ms, .. }
             | WireEvent::Started { at_ms }
+            | WireEvent::FirstSound { at_ms, .. }
             | WireEvent::Call { at_ms, .. } => *at_ms,
             WireEvent::Ended(s) => s.ended_at_ms,
         }
@@ -590,21 +654,44 @@ struct StoreAsker {
     /// The call's roster now: a roster change replaces it, so an answer
     /// carries the member's current index.
     roster: Arc<Mutex<Roster>>,
+    /// The call group: who publishes is a leaf of it.
+    view: watch::Receiver<CallGroupView>,
 }
 
 impl MemberAsker for StoreAsker {
     fn ask(&self, publisher: PeerRef, reply: MemberReply) {
         let (members, room) = (Arc::clone(&self.members), self.room.clone());
-        let (ix, roster_key) = {
+        let (ix, named) = {
             let r = lock(&self.roster);
             (
                 r.index_of(&publisher),
                 r.members
                     .iter()
                     .find(|m| m.peer == publisher)
-                    .map(|m| (*m.key).clone()),
+                    .map(|m| ((*m.key).clone(), Arc::clone(&m.device))),
             )
         };
+        if let Some((_, device)) = &named {
+            let v = self.view.borrow();
+            if !v.admits(device) {
+                // A removed member publishes nothing here. A device that is no
+                // leaf may have been added by a Commit not read yet: its binding
+                // waits, is asked about again when the group changes, and is
+                // refused when the wait runs out.
+                let gone = v
+                    .leaves
+                    .iter()
+                    .any(|l| l.device == *device && v.removing.contains(&l.member));
+                drop(v);
+                reply.answer(if gone {
+                    MemberAnswer::NotMember
+                } else {
+                    MemberAnswer::Waiting
+                });
+                return;
+            }
+        }
+        let roster_key = named.map(|(key, _)| key);
         tokio::spawn(async move {
             let answer = match members.room_member(&room, &publisher).await {
                 Ok(MemberVerdict::Member {
@@ -660,13 +747,90 @@ struct LinkRec {
     tasks: Vec<JoinHandle<()>>,
     path: PathKind,
     dial_ms: Option<u64>,
+    /// What the peer said last of the call group it is in. Kept between calls.
+    heard: Option<Hello>,
+    /// Its asking to be let in was not passed on yet.
+    asks: bool,
+    /// What this end said last, and when.
+    said: Option<(Hello, Instant)>,
+    /// Control messages that came before the leg was up here.
+    early: Vec<Vec<u8>>,
+    /// Counted as off the running call's roster.
+    off_roster: bool,
 }
 
 impl LinkRec {
     /// The link is no call's: the next one brings it up anew.
     fn unbind(&mut self) {
         self.up_ix = None;
+        self.said = None;
+        self.early.clear();
+        self.off_roster = false;
         *lock(&self.bound) = None;
+    }
+}
+
+/// The running call's side of its MLS group.
+struct Gate {
+    groups: Arc<dyn CallGroups>,
+    /// The group's id, as the hello names it.
+    group: [u8; 32],
+    view: watch::Receiver<CallGroupView>,
+    /// The epoch own streams are sealed at.
+    own: Option<u64>,
+    /// A higher epoch this node holds, and since when.
+    next: Option<(u64, Instant)>,
+    /// The removed members the epoch in use still has: since when each removal is
+    /// held, and the epoch that realised it once one did.
+    removed: BTreeMap<Arc<str>, (Instant, Option<u64>)>,
+    /// Own media is held.
+    holding: bool,
+    /// The host is told when the call starts.
+    announce: bool,
+    /// When the host's join was accepted.
+    joined: Instant,
+    first: Arc<Mutex<FirstSound>>,
+    /// The devices last named as reached.
+    reach: Option<HashSet<String>>,
+    /// Members in another call: no link is asked for.
+    other_call: HashSet<PeerRef>,
+    /// Attendees whose KeyPackage was asked about.
+    looked: HashSet<PeerRef>,
+}
+
+impl Gate {
+    /// Since when the oldest removal is held that the epoch in use has not
+    /// realised.
+    fn first_held(&self) -> Option<Instant> {
+        self.removed.values().map(|(since, _)| *since).min()
+    }
+}
+
+fn since_ms(at: Instant) -> u64 {
+    u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// What one look at the group asks of the rest, done once the state is let go.
+#[derive(Default)]
+struct Turn {
+    /// The start it was taken for.
+    run: u64,
+    /// When to look again.
+    again: Option<Instant>,
+    /// The call is over, for this cause.
+    end: Option<&'static str>,
+    let_in: Vec<String>,
+    /// Attendees that are no leaf, and their devices: can they be let in?
+    look: Vec<(PeerRef, String)>,
+    reach: Option<HashSet<String>>,
+    release: Vec<PeerRef>,
+    want: Vec<PeerRef>,
+    events: Vec<WireEvent>,
+}
+
+impl Turn {
+    fn look_at(&mut self, at: Instant) {
+        self.again = Some(self.again.map_or(at, |a| a.min(at)));
     }
 }
 
@@ -674,10 +838,13 @@ struct Active {
     call: Call,
     room: RoomRef,
     roster: Roster,
+    attendees: Vec<PeerRef>,
     asker_roster: Arc<Mutex<Roster>>,
+    gate: Gate,
+    /// Which start this is: a call id may be joined again.
+    run: u64,
     tasks: Vec<JoinHandle<()>>,
-    /// Why this node left, once it did: `call_end_left` or
-    /// `call_end_backgrounded`.
+    /// Why this node left, once it did.
     left: Option<&'static str>,
 }
 
@@ -685,7 +852,9 @@ struct Active {
 struct State {
     links: HashMap<LinkHandle, LinkRec>,
     active: Option<Active>,
-    pending: Option<JoinSpec>,
+    /// A start the store could not answer for yet, and when it was asked for.
+    pending: Option<(JoinSpec, Instant)>,
+    runs: u64,
     /// Closes when the last call that ended has said its last event.
     ending: Option<oneshot::Receiver<()>>,
     /// The link the call is using for each peer: the last one announced (a
@@ -720,6 +889,12 @@ pub trait MediaLinks: Send + Sync {
 struct Shared {
     cfg: CallWireConfig,
     media_links: Mutex<Option<Arc<dyn MediaLinks>>>,
+    groups: Mutex<Option<Arc<dyn CallGroups>>>,
+    /// Held while a call enters its group or leaves it, so a call joined again
+    /// is not left by the end of the one before.
+    entering: tokio::sync::Mutex<()>,
+    /// Something the call's group is read against moved.
+    moved: Notify,
     refusal: Mutex<Option<&'static str>>,
     wanted: Mutex<std::collections::HashSet<PeerRef>>,
     state: Mutex<State>,
@@ -779,6 +954,9 @@ impl CallWire {
             shared: Arc::new(Shared {
                 cfg,
                 media_links: Mutex::new(None),
+                groups: Mutex::new(None),
+                entering: tokio::sync::Mutex::new(()),
+                moved: Notify::new(),
                 refusal: Mutex::new(None),
                 wanted: Mutex::new(std::collections::HashSet::new()),
                 state: Mutex::new(State::default()),
@@ -805,6 +983,11 @@ impl CallWire {
     /// links it is handed and asks for none.
     pub fn set_media_links(&self, links: Arc<dyn MediaLinks>) {
         *lock(&self.shared.media_links) = Some(links);
+    }
+
+    /// The node's MLS runtime. Without it a call start is refused by name.
+    pub fn set_call_groups(&self, groups: Arc<dyn CallGroups>) {
+        *lock(&self.shared.groups) = Some(groups);
     }
 
     /// Ask for a media link to each attendee (not this node) and release the
@@ -925,18 +1108,14 @@ impl CallWire {
             self.shared.refuse(token::NOT_A_MEMBER);
             return Err(CallWireError::NotAMember);
         }
-        match self.ask_me(&spec.room).await {
-            Ask::Member => {
-                self.start(spec)?;
-                Ok(JoinOutcome::Started)
-            }
-            Ask::NotMember => {
-                self.shared.refuse(token::NOT_A_MEMBER);
-                Err(CallWireError::NotAMember)
-            }
-            Ask::Wait(cause) => {
-                lock(&self.shared.state).pending = Some(spec);
-                self.shared.bump(token::START_WAITING);
+        let joined = Instant::now();
+        match self.begin(&spec, joined).await? {
+            Begun::Started => Ok(JoinOutcome::Started),
+            Begun::Wait(cause) => {
+                if cause != token::WAITING_LET_IN {
+                    lock(&self.shared.state).pending = Some((spec, joined));
+                    self.shared.bump(token::START_WAITING);
+                }
                 self.shared.event(WireEvent::Waiting {
                     cause,
                     at_ms: self.shared.cfg.clock.now_ms(),
@@ -944,6 +1123,62 @@ impl CallWire {
                 Ok(JoinOutcome::Waiting { cause })
             }
         }
+    }
+
+    /// Ask the store, enter the call's group and start the call. A store or a
+    /// group that cannot answer yet is a wait with nothing started; a call that
+    /// waits to be let in is running, and [`WireEvent::Started`] follows.
+    async fn begin(&self, spec: &JoinSpec, joined: Instant) -> Result<Begun, CallWireError> {
+        match self.ask_me(&spec.room).await {
+            Ask::Member => {}
+            Ask::NotMember => {
+                self.shared.refuse(token::NOT_A_MEMBER);
+                return Err(CallWireError::NotAMember);
+            }
+            Ask::Wait(cause) => return Ok(Begun::Wait(cause)),
+        }
+        let groups = lock(&self.shared.groups).clone();
+        #[cfg(any(test, feature = "mesh-harness"))]
+        let groups = self.shared.cfg.groups.clone().or(groups);
+        let Some(groups) = groups else {
+            self.shared.refuse(token::NO_GROUPS);
+            return Err(CallWireError::Refused(token::NO_GROUPS));
+        };
+        let _entering = self.shared.entering.lock().await;
+        let entered = match groups.enter(&spec.room, spec.call_id, spec.opened).await {
+            Ok(e) => e,
+            Err(CallGroupError::NoSeat) => {
+                self.shared.refuse(token::ROOM_HAS_NO_KEY);
+                return Err(CallWireError::Refused(token::ROOM_HAS_NO_KEY));
+            }
+            Err(CallGroupError::Unavailable(_)) => {
+                return Ok(Begun::Wait("call_group_unavailable"))
+            }
+        };
+        let gate = Gate {
+            groups,
+            group: entered.group,
+            view: entered.view,
+            own: None,
+            next: None,
+            removed: BTreeMap::new(),
+            holding: false,
+            announce: false,
+            joined,
+            first: Arc::default(),
+            reach: None,
+            other_call: HashSet::new(),
+            looked: HashSet::new(),
+        };
+        self.start(spec, gate)?;
+        let mut g = lock(&self.shared.state);
+        Ok(match g.active.as_mut() {
+            Some(a) if a.gate.own.is_none() => {
+                a.gate.announce = true;
+                Begun::Wait(token::WAITING_LET_IN)
+            }
+            _ => Begun::Started,
+        })
     }
 
     async fn ask_me(&self, room: &RoomRef) -> Ask {
@@ -964,41 +1199,41 @@ impl CallWire {
     /// Ask again for a start that waited. The runtime calls it on a timer and
     /// when the store changes.
     pub async fn retry_pending(&self) {
-        let Some(spec) = lock(&self.shared.state).pending.clone() else {
+        let Some((spec, joined)) = lock(&self.shared.state).pending.clone() else {
             return;
         };
-        match self.ask_me(&spec.room).await {
-            Ask::Wait(_) => {}
-            Ask::NotMember => {
-                lock(&self.shared.state).pending = None;
-                self.shared.refuse(token::NOT_A_MEMBER);
-                self.shared.event(WireEvent::Ended(Box::new(
-                    self.unstarted_summary(&spec, token::NOT_A_MEMBER),
-                )));
+        let begun = self.begin(&spec, joined).await;
+        if matches!(begun, Ok(Begun::Wait(cause)) if cause != token::WAITING_LET_IN) {
+            return;
+        }
+        lock(&self.shared.state).pending = None;
+        match begun {
+            Ok(Begun::Started) => {
+                self.shared.bump(token::STARTED);
+                self.shared.event(WireEvent::Started {
+                    at_ms: self.shared.cfg.clock.now_ms(),
+                });
             }
-            Ask::Member => {
-                lock(&self.shared.state).pending = None;
-                if self.start(spec.clone()).is_ok() {
-                    self.shared.bump(token::STARTED);
-                    self.shared.event(WireEvent::Started {
-                        at_ms: self.shared.cfg.clock.now_ms(),
-                    });
-                } else {
-                    self.shared.event(WireEvent::Ended(Box::new(
-                        self.unstarted_summary(&spec, "call_start_failed"),
-                    )));
-                }
+            Ok(Begun::Wait(cause)) => self.shared.event(WireEvent::Waiting {
+                cause,
+                at_ms: self.shared.cfg.clock.now_ms(),
+            }),
+            Err(e) => {
+                let cause = match e {
+                    CallWireError::NotAMember | CallWireError::Refused(_) => e.token(),
+                    _ => "call_start_failed",
+                };
+                self.shared
+                    .event(WireEvent::Ended(Box::new(self.empty_summary(
+                        spec.call_id,
+                        &spec.room,
+                        cause,
+                    ))));
             }
         }
     }
 
-    fn start(&self, spec: JoinSpec) -> Result<(), CallWireError> {
-        // A room with no epoch key (a public room) is refused here, by one
-        // token, before any key is derived and before any link is asked for.
-        if !self.shared.cfg.keys.holds(&spec.key) {
-            self.shared.refuse(token::ROOM_HAS_NO_KEY);
-            return Err(CallWireError::Refused(token::ROOM_HAS_NO_KEY));
-        }
+    fn start(&self, spec: &JoinSpec, gate: Gate) -> Result<(), CallWireError> {
         let cfg = &self.shared.cfg;
         // A fixed seed repeats a run; each call of it still has its own
         // randomness, as two calls of one node have in production.
@@ -1017,8 +1252,8 @@ impl CallWire {
             room: spec.room.clone(),
             call_id: spec.call_id,
             me: cfg.me.clone(),
-            signer: Arc::clone(&cfg.signer),
-            key: spec.key.clone(),
+            signer: Arc::clone(spec.signer.as_ref().unwrap_or(&cfg.signer)),
+            epoch: None,
             roster: spec.roster.clone(),
             attendees: spec.attendees.clone(),
             relay: spec.relay,
@@ -1037,8 +1272,9 @@ impl CallWire {
                 members: Arc::clone(&cfg.members),
                 room: spec.room.clone(),
                 roster: Arc::clone(&asker_roster),
+                view: gate.view.clone(),
             }),
-            keys: Arc::clone(&cfg.keys),
+            keys: Arc::new(GroupKeys(gate.view.clone())),
             clock: Arc::clone(&cfg.clock),
         };
         let (call, driver) = Call::join(start, ports, seed).map_err(CallWireError::Core)?;
@@ -1046,6 +1282,7 @@ impl CallWire {
         let shared = Arc::clone(&self.shared);
         let pump_call = call.clone();
         let before = lock(&self.shared.state).ending.take();
+        let (first, joined, view) = (Arc::clone(&gate.first), gate.joined, gate.view.clone());
         let pump = tokio::spawn(async move {
             // The host hears the call that ended to its `Ended` before it hears
             // this one: a leg the old call takes down is not this call's.
@@ -1053,6 +1290,17 @@ impl CallWire {
                 let _ = b.await;
             }
             while let Some(t) = pump_call.next_timed_event().await {
+                if matches!(t.event, CallEvent::FirstFrame { .. }) {
+                    let steps = {
+                        let mut f = lock(&first);
+                        f.heard_ms = Some(since_ms(joined));
+                        *f
+                    };
+                    shared.event(WireEvent::FirstSound {
+                        at_ms: t.at_ms,
+                        steps,
+                    });
+                }
                 shared.event(WireEvent::Call {
                     at_ms: t.at_ms,
                     event: t.event,
@@ -1063,12 +1311,18 @@ impl CallWire {
         let gauge_task = tokio::spawn(run_gauges(Arc::clone(&self.shared), call.clone(), quiet));
         {
             let mut g = lock(&self.shared.state);
+            g.runs += 1;
+            let run = g.runs;
+            let group_task = tokio::spawn(run_group(self.clone(), run, view));
             g.active = Some(Active {
                 call,
                 room: spec.room.clone(),
-                roster: spec.roster,
+                roster: spec.roster.clone(),
+                attendees: spec.attendees.clone(),
                 asker_roster,
-                tasks: vec![driver_task, pump, gauge_task],
+                gate,
+                run,
+                tasks: vec![driver_task, pump, gauge_task, group_task],
                 left: None,
             });
         }
@@ -1076,11 +1330,8 @@ impl CallWire {
         // The media links are wanted once the roster is on the call: the
         // caller's standing is read off it.
         self.sync_media(&attendees_now, Some(&room_now));
-        // Links attributed before the call started come up now.
-        let ready: Vec<LinkHandle> = lock(&self.shared.state).links.keys().copied().collect();
-        for l in ready {
-            self.bring_up(l);
-        }
+        // Links attributed before the call started are read now.
+        self.take_turn();
         Ok(())
     }
 
@@ -1149,6 +1400,7 @@ impl CallWire {
         let call = active.call.clone();
         let cause = active.left.unwrap_or("call_end_host");
         let (room, call_id) = (active.room.clone(), call.call_id());
+        let (groups, first) = (active.gate.groups, active.gate.first);
         let mut tasks = active.tasks.into_iter();
         let task = tokio::spawn(async move {
             let driver = tasks.next();
@@ -1162,29 +1414,10 @@ impl CallWire {
                 let _ = tokio::time::timeout(Duration::from_millis(500), p).await;
             }
             let now = wire.shared.cfg.clock.now_ms();
-            let mut summary = call.summary().unwrap_or_else(|| CallSummary {
-                call_id,
-                room,
-                cause,
-                started_at_ms: now,
-                ended_at_ms: now,
-                members_seen: 0,
-                legs_up: 0,
-                legs_down: 0,
-                leg_ms_by_path: LegMs::default(),
-                path_changes: 0,
-                failovers: 0,
-                stranded_ms: 0,
-                paused_ms: 0,
-                key_rolls: 0,
-                last_epoch: 0,
-                own: Vec::new(),
-                received: Vec::new(),
-                keyframes_wanted: 0,
-                target_bitrate_last_bps: None,
-                frames_dropped_host_behind: 0,
-                counts: BTreeMap::new(),
-            });
+            let mut summary = call
+                .summary()
+                .unwrap_or_else(|| wire.empty_summary(call_id, &room, cause));
+            summary.first_sound = *lock(&first);
             summary.cause = cause;
             if !finished {
                 // The driver did not stop in time: the last window's reading.
@@ -1192,6 +1425,16 @@ impl CallWire {
             }
             wire.shared.event(WireEvent::Ended(Box::new(summary)));
             drop(ended_tx);
+            {
+                let _entering = wire.shared.entering.lock().await;
+                let again = lock(&wire.shared.state)
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.room == room && a.call.call_id() == call_id);
+                if !again {
+                    groups.leave(&room, call_id).await;
+                }
+            }
             wire.release_after_end();
             // The gauge feed ends with no call running; a call joined meanwhile
             // would keep this one's going.
@@ -1201,11 +1444,11 @@ impl CallWire {
     }
 
     /// What a call that never ran came to.
-    fn unstarted_summary(&self, spec: &JoinSpec, cause: &'static str) -> CallSummary {
+    fn empty_summary(&self, call_id: CallId, room: &RoomRef, cause: &'static str) -> CallSummary {
         let now = self.shared.cfg.clock.now_ms();
         CallSummary {
-            call_id: spec.call_id,
-            room: spec.room.clone(),
+            call_id,
+            room: room.clone(),
             cause,
             started_at_ms: now,
             ended_at_ms: now,
@@ -1217,6 +1460,7 @@ impl CallWire {
             failovers: 0,
             stranded_ms: 0,
             paused_ms: 0,
+            first_sound: FirstSound::default(),
             key_rolls: 0,
             last_epoch: 0,
             own: Vec::new(),
@@ -1244,8 +1488,9 @@ impl CallWire {
     // ------------------------------------------------------------------ links
 
     /// A link became attributed. A shaped link is ignored; an unshaped one is
-    /// kept, and brought into the call if one is running and the peer is on its
-    /// roster.
+    /// kept. With a call running and the peer on its roster, this end says which
+    /// call group it is in, and the link becomes a leg once both ends named the
+    /// same one and the peer is a leaf of it.
     pub fn on_link_attributed(&self, input: CallLinkInput) {
         if input.shaped {
             self.shared.refuse(token::LINK_SHAPED);
@@ -1278,9 +1523,14 @@ impl CallWire {
                 tasks: Vec::new(),
                 path,
                 dial_ms,
+                heard: None,
+                asks: false,
+                said: None,
+                early: Vec::new(),
+                off_roster: false,
             },
         );
-        self.bring_up(link);
+        self.take_turn();
     }
 
     /// The path `link` travels changed (it went direct, or fell back). A link
@@ -1302,7 +1552,25 @@ impl CallWire {
         }
     }
 
-    fn bring_up(&self, link: LinkHandle) {
+    /// Read the running call's links against its group, now.
+    fn take_turn(&self) {
+        let run = lock(&self.shared.state).active.as_ref().map(|a| a.run);
+        if let Some(turn) = run.and_then(|r| self.group_turn(r)) {
+            self.do_turn(turn);
+        }
+        // The call's own task sets its timer anew.
+        self.shared.moved.notify_one();
+    }
+
+    /// One look at the call group and the links: say this end's hello where it
+    /// changed, bring links up and down, choose the epoch own streams are sealed
+    /// at. `None` once the start `run` is no longer the running call.
+    fn group_turn(&self, run: u64) -> Option<Turn> {
+        let now = Instant::now();
+        let mut turn = Turn {
+            run,
+            ..Turn::default()
+        };
         let mut g = lock(&self.shared.state);
         let State {
             links,
@@ -1310,19 +1578,313 @@ impl CallWire {
             current,
             ..
         } = &mut *g;
-        let Some(active) = active.as_ref() else {
-            return;
+        let a = active.as_mut().filter(|a| a.run == run)?;
+        if a.left.is_some() {
+            return Some(turn);
+        }
+        let v = a.gate.view.borrow().clone();
+        match v.state {
+            CallGroupState::Waiting => {
+                let until = a.gate.joined + LET_IN_WITHIN;
+                if now >= until {
+                    turn.end = Some(token::NOT_LET_IN);
+                    return Some(turn);
+                }
+                turn.look_at(until);
+            }
+            CallGroupState::In => {}
+            CallGroupState::Out => turn.end = Some(token::GROUP_LEFT),
+            CallGroupState::Stranded => turn.end = Some(token::GROUP_STRANDED),
+        }
+        if turn.end.is_some() {
+            return Some(turn);
+        }
+        let keyed = v.keyed_epoch();
+        let mine = Hello {
+            group: a.gate.group,
+            epoch: keyed.unwrap_or(0),
+            member: v.state == CallGroupState::In,
         };
-        let Some(rec) = links.get_mut(&link) else {
-            return;
+        let mut order: Vec<LinkHandle> = links.keys().copied().collect();
+        order.sort_unstable_by_key(|l| l.0);
+        let mut reach = HashSet::new();
+        // A peer with two links is in this call where either says so: the other
+        // may be one nothing arrives on any more.
+        let here: HashSet<PeerRef> = links
+            .values()
+            .filter(|r| r.heard.is_some_and(|h| h.group == a.gate.group))
+            .map(|r| r.peer.clone())
+            .collect();
+        for link in order {
+            let Some(rec) = links.get_mut(&link) else {
+                continue;
+            };
+            let Some(ix) = a.roster.index_of(&rec.peer) else {
+                if !std::mem::replace(&mut rec.off_roster, true) {
+                    self.shared.refuse(token::LINK_NOT_ON_ROSTER);
+                }
+                continue;
+            };
+            let device = a
+                .roster
+                .members
+                .iter()
+                .find(|m| m.peer == rec.peer)
+                .map(|m| Arc::clone(&m.device))
+                .unwrap_or_default();
+            say_hello(rec, mine, now, &mut turn, &a.gate);
+            let cause = match rec.heard {
+                None => None,
+                Some(h) if h.group != a.gate.group => {
+                    if !here.contains(&rec.peer) && a.gate.other_call.insert(rec.peer.clone()) {
+                        self.shared.bump(token::LEG_OTHER_CALL);
+                        turn.release.push(rec.peer.clone());
+                        turn.events.push(WireEvent::Call {
+                            at_ms: self.shared.cfg.clock.now_ms(),
+                            event: CallEvent::PeerInOtherCall {
+                                peer: rec.peer.clone(),
+                            },
+                        });
+                    }
+                    Some("other_call")
+                }
+                Some(h) => {
+                    if a.gate.other_call.remove(&rec.peer) && a.attendees.contains(&rec.peer) {
+                        turn.want.push(rec.peer.clone());
+                    }
+                    if v.state == CallGroupState::In && std::mem::take(&mut rec.asks) {
+                        turn.let_in.push(device.to_string());
+                    }
+                    if v.admits(&device) && h.member {
+                        reach.insert(device.to_string());
+                        if rec.up_ix.is_none() {
+                            self.raise(link, rec, ix, &a.call, current);
+                        }
+                        None
+                    } else if v.leaves.iter().any(|l| l.device == device) && h.member {
+                        Some("member_removed")
+                    } else {
+                        Some("left_group")
+                    }
+                }
+            };
+            if let (Some(cause), Some(_)) = (cause, rec.up_ix) {
+                self.lower(link, rec, ix, &a.call, current, cause);
+            }
+        }
+        if v.state == CallGroupState::In && a.gate.reach.as_ref() != Some(&reach) {
+            a.gate.reach = Some(reach.clone());
+            turn.reach = Some(reach);
+        }
+        if v.state == CallGroupState::In {
+            for m in &a.roster.members {
+                if a.attendees.contains(&m.peer)
+                    && !v.leaves.iter().any(|l| l.device == m.device)
+                    && a.gate.looked.insert(m.peer.clone())
+                {
+                    turn.look.push((m.peer.clone(), m.device.to_string()));
+                }
+            }
+        }
+        // Every connected peer said it opens this epoch, on whichever link.
+        let all_open = |e: u64| {
+            current.keys().all(|p| {
+                links
+                    .values()
+                    .any(|r| r.peer == *p && r.heard.is_some_and(|h| h.epoch >= e))
+            })
         };
-        if rec.up_ix.is_some() {
+        self.choose_epoch(a, &v, now, all_open, &mut turn);
+        Some(turn)
+    }
+
+    /// The epoch own streams are sealed at: the first this node holds, at once;
+    /// a later one when every connected peer opens it or after
+    /// [`OLD_EPOCH_FOR`]. With a removal held, that time counts from the removal,
+    /// and when it is over nothing is sealed at an epoch the removed member
+    /// opens.
+    fn choose_epoch(
+        &self,
+        a: &mut Active,
+        v: &CallGroupView,
+        now: Instant,
+        all_open: impl Fn(u64) -> bool,
+        turn: &mut Turn,
+    ) {
+        let gate = &mut a.gate;
+        let keyed = v.keyed_epoch();
+        if gate.own.is_some() {
+            for m in &v.removing {
+                gate.removed.entry(Arc::clone(m)).or_insert((now, None)).1 = None;
+            }
+            for (m, (_, realised)) in &mut gate.removed {
+                if !v.removing.contains(m) {
+                    realised.get_or_insert(v.epoch);
+                }
+            }
+        }
+        match (gate.own, keyed) {
+            // An epoch with a removed member in it is not started at.
+            (None, Some(e)) if v.removing.is_empty() => {
+                gate.own = Some(e);
+                let _ = a.call.use_epoch(e);
+                lock(&gate.first)
+                    .member_ms
+                    .get_or_insert_with(|| since_ms(gate.joined));
+                if std::mem::take(&mut gate.announce) {
+                    self.shared.bump(token::STARTED);
+                    turn.events.push(WireEvent::Started {
+                        at_ms: self.shared.cfg.clock.now_ms(),
+                    });
+                }
+            }
+            (Some(own), Some(e)) if e > own => {
+                let since = match gate.next {
+                    Some((n, at)) if n == e => at,
+                    _ => {
+                        gate.next = Some((e, now));
+                        now
+                    }
+                };
+                let until = gate.first_held().map_or(since, |r| r.min(since)) + OLD_EPOCH_FOR;
+                if now >= until || all_open(e) {
+                    gate.own = Some(e);
+                    gate.next = None;
+                    let _ = a.call.use_epoch(e);
+                } else {
+                    turn.look_at(until);
+                }
+            }
+            _ => {}
+        }
+        // Each removal has its own time: one that the epoch in use realised is
+        // done with, whatever came after it.
+        let own = gate.own;
+        gate.removed
+            .retain(|_, (_, realised)| realised.is_none_or(|e| own.is_none_or(|own| own < e)));
+        let over = gate.first_held().map(|r| r + OLD_EPOCH_FOR);
+        if let Some(at) = over.filter(|at| *at > now) {
+            turn.look_at(at);
+        }
+        let hold = over.is_some_and(|at| at <= now);
+        if hold != gate.holding {
+            gate.holding = hold;
+            let _ = a.call.hold_media(hold);
+        }
+    }
+
+    /// Do what a look asked for. Nothing here waits.
+    fn do_turn(&self, turn: Turn) {
+        for e in turn.events {
+            self.shared.event(e);
+        }
+        if let Some(cause) = turn.end {
+            self.shared.bump(cause);
+            let mine = lock(&self.shared.state)
+                .active
+                .as_mut()
+                .filter(|a| a.run == turn.run)
+                .map(|a| a.left = Some(cause));
+            if mine.is_some() {
+                let _ = self.end_with(false);
+            }
             return;
         }
-        let Some(ix) = active.roster.index_of(&rec.peer) else {
-            self.shared.refuse(token::LINK_NOT_ON_ROSTER);
+        let at = lock(&self.shared.state)
+            .active
+            .as_ref()
+            .map(|a| (a.room.clone(), a.call.call_id(), Arc::clone(&a.gate.groups)));
+        let Some((room, call, groups)) = at else {
             return;
         };
+        if let Some(ml) = lock(&self.shared.media_links).clone() {
+            let mut have = lock(&self.shared.wanted);
+            for p in &turn.release {
+                if have.remove(p) {
+                    ml.release(p);
+                }
+            }
+            for p in &turn.want {
+                if have.insert(p.clone()) {
+                    ml.want(p, &room);
+                }
+            }
+        }
+        if turn.let_in.is_empty() && turn.reach.is_none() && turn.look.is_empty() {
+            return;
+        }
+        let wire = self.clone();
+        tokio::spawn(async move {
+            if let Some(r) = turn.reach {
+                groups.reach(&room, call, r).await;
+            }
+            for d in turn.let_in {
+                groups.let_in(&room, call, &d).await;
+            }
+            for (peer, device) in turn.look {
+                let can = groups.can_be_let_in(&room, &device).await;
+                wire.looked(turn.run, peer, can);
+            }
+        });
+    }
+
+    /// What was read of an attendee's KeyPackage: none is told to the host, and
+    /// no answer is asked for again at the next look.
+    fn looked(&self, run: u64, peer: PeerRef, can: Option<bool>) {
+        let mut g = lock(&self.shared.state);
+        let Some(a) = g.active.as_mut().filter(|a| a.run == run) else {
+            return;
+        };
+        match can {
+            Some(true) => {}
+            None => {
+                a.gate.looked.remove(&peer);
+            }
+            Some(false) => {
+                drop(g);
+                self.shared.bump(token::NO_KEY_PACKAGE);
+                self.shared.event(WireEvent::Call {
+                    at_ms: self.shared.cfg.clock.now_ms(),
+                    event: CallEvent::PeerMustUpdate { peer },
+                });
+            }
+        }
+    }
+
+    /// Take a link out of the call. It is held on: the peer may come back.
+    fn lower(
+        &self,
+        link: LinkHandle,
+        rec: &mut LinkRec,
+        ix: MemberIx,
+        call: &Call,
+        current: &mut HashMap<PeerRef, LinkHandle>,
+        cause: &'static str,
+    ) {
+        rec.up_ix = None;
+        rec.early.clear();
+        *lock(&rec.bound) = None;
+        let id = CallLinkId(link.0);
+        lock(&self.shared.control).remove(&id);
+        if current.get(&rec.peer) == Some(&link) {
+            current.remove(&rec.peer);
+        }
+        let _ = call.link_event(LinkEvent::Down {
+            m: ix,
+            link: id,
+            cause,
+        });
+    }
+
+    /// Bring a held link into the call as the leg of the member at `ix`.
+    fn raise(
+        &self,
+        link: LinkHandle,
+        rec: &mut LinkRec,
+        ix: MemberIx,
+        call: &Call,
+        current: &mut HashMap<PeerRef, LinkHandle>,
+    ) {
         // Held until the call has the link: a key change in between waits for it
         // and reaches this call, after the link does.
         let mut bound = lock(&rec.bound);
@@ -1351,14 +1913,17 @@ impl CallWire {
             path: leg_path(rec.path),
             opened_ms: rec.dial_ms,
         };
-        let call = active.call.clone();
         if call.link_event(up).is_err() {
             self.shared.refuse("call_link_event_refused");
             return;
         }
         rec.up_ix = Some(ix);
-        *bound = Some(call);
+        *bound = Some(call.clone());
         drop(bound);
+        // What the peer said on the leg before it was up here.
+        for m in rec.early.drain(..) {
+            call.on_control(ix, &m);
+        }
         let peer = rec.peer.clone();
         current.insert(peer, link);
         // The first call on the link takes the inbound queue and starts the
@@ -1432,14 +1997,12 @@ impl CallWire {
                 .filter(|(_, r)| r.peer == rec.peer && r.up_ix.is_some())
                 .map(|(l, _)| *l)
                 .max_by_key(|l| l.0);
-            if let Some(n) = next {
-                if let Some(r) = g.links.get_mut(&n) {
-                    r.up_ix = None;
-                }
+            if let Some(r) = next.and_then(|n| g.links.get_mut(&n)) {
+                r.up_ix = None;
             }
-            next
+            next.is_some()
         } else {
-            None
+            false
         };
         drop(g);
         lock(&self.shared.control).remove(&CallLinkId(link.0));
@@ -1447,28 +2010,52 @@ impl CallWire {
             let _ = call.link_event(LinkEvent::Down {
                 m,
                 link: CallLinkId(link.0),
+                cause: "link_closed",
             });
         }
-        if let Some(n) = successor {
-            self.bring_up(n);
+        if successor {
+            self.take_turn();
+        } else {
+            self.shared.moved.notify_one();
         }
     }
 
     /// A `Frame::Call` arrived on an attributed link.
     pub fn on_call_frame(&self, link: LinkHandle, bytes: &[u8]) {
         let (call, ix) = {
-            let g = lock(&self.shared.state);
-            let Some(rec) = g.links.get(&link) else {
+            let mut g = lock(&self.shared.state);
+            let State { links, active, .. } = &mut *g;
+            let Some(rec) = links.get_mut(&link) else {
                 self.shared.refuse(token::FRAME_UNKNOWN_LINK);
                 return;
             };
+            if let Some(hello) = Hello::decode(bytes) {
+                match hello {
+                    Ok(h) => {
+                        rec.heard = Some(h);
+                        rec.asks = !h.member;
+                        drop(g);
+                        self.take_turn();
+                    }
+                    Err(e) => self.shared.refuse(e.token()),
+                }
+                return;
+            }
+            if let Some(a) = active.as_ref().filter(|_| rec.up_ix.is_none()) {
+                // The peer brought its end up first: kept until this end is.
+                if rec.heard.is_some_and(|h| h.group == a.gate.group)
+                    && rec.early.len() < EARLY_FRAMES
+                {
+                    rec.early.push(bytes.to_vec());
+                    return;
+                }
+            }
             // The member index is read from the roster now, not kept from when
             // the link was announced: a roster change can shift indexes.
-            let ix = g
-                .active
+            let ix = active
                 .as_ref()
                 .and_then(|a| rec.up_ix.and_then(|_| a.roster.index_of(&rec.peer)));
-            (g.active.as_ref().map(|a| a.call.clone()), ix)
+            (active.as_ref().map(|a| a.call.clone()), ix)
         };
         match (call, ix) {
             (Some(call), Some(ix)) => call.on_control(ix, bytes),
@@ -1538,14 +2125,6 @@ impl CallWire {
             .map_err(CallWireError::Call)
     }
 
-    /// The host names a new key for this node's own streams.
-    ///
-    /// # Errors
-    /// [`CallWireError`].
-    pub fn use_call_key(&self, key: KeyName) -> Result<(), CallWireError> {
-        self.need_call()?.use_key(key).map_err(CallWireError::Call)
-    }
-
     /// The room's roster changed.
     ///
     /// # Errors
@@ -1556,16 +2135,14 @@ impl CallWire {
             let a = g.active.as_mut().ok_or(CallWireError::NoCall)?;
             a.roster = roster.clone();
             *lock(&a.asker_roster) = roster.clone();
-            a.call.clone()
+            let call = a.call.clone();
+            g.links.values_mut().for_each(|r| r.off_roster = false);
+            call
         };
         self.shared.roster_moved();
         let r = call.roster_changed(roster).map_err(CallWireError::Call);
-        // A link held since before its peer was on the roster is taken in now:
-        // every held link not yet in the call is tried against the new roster.
-        let held: Vec<LinkHandle> = lock(&self.shared.state).links.keys().copied().collect();
-        for l in held {
-            self.bring_up(l);
-        }
+        // A link held since before its peer was on the roster is read again.
+        self.take_turn();
         r
     }
 
@@ -1574,16 +2151,27 @@ impl CallWire {
     /// # Errors
     /// [`CallWireError`].
     pub fn set_call_attendees(&self, attendees: Vec<PeerRef>) -> Result<(), CallWireError> {
-        let room = lock(&self.shared.state)
-            .active
-            .as_ref()
-            .map(|a| a.room.clone());
-        self.sync_media(&attendees, room.as_ref());
-        let r = self
-            .need_call()?
-            .set_attendees(attendees)
-            .map_err(CallWireError::Call);
+        let (call, room, wanted) = {
+            let mut g = lock(&self.shared.state);
+            let a = g.active.as_mut().ok_or(CallWireError::NoCall)?;
+            if a.attendees != attendees {
+                // The host's word moved: a member that was in another call may
+                // be in this one now.
+                a.attendees.clone_from(&attendees);
+                a.gate.other_call.clear();
+                a.gate.looked.clear();
+            }
+            let wanted: Vec<PeerRef> = attendees
+                .iter()
+                .filter(|p| !a.gate.other_call.contains(*p))
+                .cloned()
+                .collect();
+            (a.call.clone(), a.room.clone(), wanted)
+        };
+        self.sync_media(&wanted, Some(&room));
+        let r = call.set_attendees(attendees).map_err(CallWireError::Call);
         self.shared.roster_moved();
+        self.take_turn();
         r
     }
 
@@ -1701,6 +2289,77 @@ impl CallWire {
     #[must_use]
     pub fn start_pending(&self) -> bool {
         lock(&self.shared.state).pending.is_some()
+    }
+}
+
+/// Say this end's hello on a link where it changed, or where this end still asks
+/// to be let in and asked long enough ago.
+fn say_hello(rec: &mut LinkRec, mine: Hello, now: Instant, turn: &mut Turn, gate: &Gate) {
+    let due = match rec.said {
+        Some((said, at)) if said == mine => {
+            if mine.member {
+                return;
+            }
+            at + ASK_AGAIN_EVERY
+        }
+        _ => now,
+    };
+    if due > now {
+        turn.look_at(due);
+        return;
+    }
+    let frame = Frame::Call {
+        bytes: mine.encode(),
+    };
+    match rec.frames_out.try_send(frame) {
+        Ok(()) => {
+            rec.said = Some((mine, now));
+            if !mine.member {
+                lock(&gate.first)
+                    .knocked_ms
+                    .get_or_insert_with(|| since_ms(gate.joined));
+                turn.look_at(now + ASK_AGAIN_EVERY);
+            }
+        }
+        Err(mpsc::error::TrySendError::Full(_)) => turn.look_at(now + HELLO_RETRY),
+        // The link closed; the runtime says so.
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
+
+/// What a start came to.
+enum Begun {
+    /// Running, in the call's group.
+    Started,
+    /// Waiting, for this reason.
+    Wait(&'static str),
+}
+
+/// Follow the call's group while the start `run` is the running call.
+async fn run_group(wire: CallWire, run: u64, mut view: watch::Receiver<CallGroupView>) {
+    loop {
+        let again = {
+            let turn = wire.group_turn(run);
+            let Some(turn) = turn else { return };
+            let again = turn.again;
+            wire.do_turn(turn);
+            again
+        };
+        tokio::select! {
+            r = view.changed() => {
+                if r.is_err() { return }
+                if let Some(call) = wire.call() {
+                    let _ = call.group_moved();
+                }
+            }
+            () = wire.shared.moved.notified() => {}
+            () = async {
+                match again {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+        }
     }
 }
 

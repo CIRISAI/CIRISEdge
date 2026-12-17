@@ -118,6 +118,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_frame_unknown_link` | `src/mesh/wire/call.rs` |
 | `call_frames_delivered` | `src/call/recv.rs` |
 | `call_frames_dropped_host_behind` | `src/call/api.rs` |
+| `call_group_left` | `src/mesh/wire/call.rs` |
+| `call_group_stranded` | `src/mesh/wire/call.rs` |
+| `call_group_unavailable` | `src/mesh/wire/call.rs` |
 | `call_header_malformed` | `src/call/send.rs` |
 | `call_inner_open_failed` | `src/call/api.rs` |
 | `call_inner_seq_past_counter` | `src/call/inner.rs` |
@@ -125,6 +128,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_input_shed_datagram` | `src/call/api.rs` |
 | `call_input_shed_released` | `src/call/api.rs` |
 | `call_key_not_held` | `src/call/api.rs` |
+| `call_leg_other_call` | `src/mesh/wire/call.rs` |
 | `call_leg_stats_overflow` | `src/call/api.rs` |
 | `call_link_closed` | `src/call/api.rs` |
 | `call_link_event_refused` | `src/mesh/wire/call.rs` |
@@ -148,12 +152,16 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_message_version_unknown` | `src/call/wire.rs` |
 | `call_need_link` | `src/call/api.rs` |
 | `call_no_call` | `src/mesh/wire/call.rs` |
+| `call_no_groups` | `src/mesh/wire/call.rs` |
 | `call_no_link` | `src/call/api.rs` |
 | `call_no_pacer` | `src/mesh/wire/call.rs` |
 | `call_no_randomness` | `src/call/core.rs` |
 | `call_not_a_member` | `src/call/core.rs` |
+| `call_not_let_in` | `src/mesh/wire/call.rs` |
 | `call_offer` | `src/call/wire.rs` |
+| `call_own_media_held_for_removal` | `src/call/core.rs` |
 | `call_own_media_withheld` | `src/call/core.rs` |
+| `call_peer_has_no_key_package` | `src/mesh/wire/call.rs` |
 | `call_publisher_unnamed` | `src/call/recv.rs` |
 | `call_refuse` | `src/call/wire.rs` |
 | `call_refused` | `src/mesh/wire/call.rs` |
@@ -170,6 +178,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_roster_too_large` | `src/call/core.rs` |
 | `call_seal_failed` | `src/call/api.rs` |
 | `call_shed` | `src/call/wire.rs` |
+| `call_spacing_ms` | `src/mesh/wire/mls.rs` |
 | `call_stamp` | `src/call/wire.rs` |
 | `call_start_dropped_suspended` | `src/mesh/wire/call.rs` |
 | `call_start_failed` | `src/mesh/wire/call.rs` |
@@ -184,6 +193,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_unit_malformed` | `src/call/port.rs` |
 | `call_unit_stale` | `src/call/api.rs` |
 | `call_unsubscribe` | `src/call/wire.rs` |
+| `call_waiting_to_be_let_in` | `src/mesh/wire/call.rs` |
 | `call_wire_events_shed` | `src/mesh/wire/call.rs` |
 | `mesh_accord_already_held` | `src/mesh/replicate.rs` |
 | `mesh_accord_budget_bytes` | `src/mesh/replicate.rs` |
@@ -751,10 +761,15 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_ask_put_not_kept` | `src/mesh/wire/mls_ends.rs` |
 | `mls_ask_waits_answer` | `src/mesh/wire/mls_ends.rs` |
 | `mls_ask_waits_seat` | `src/mesh/wire/mls_ends.rs` |
+| `mls_call_add_refused` | `src/mesh/wire/mls_calls.rs` |
+| `mls_call_fork_decided` | `src/mesh/wire/mls_calls.rs` |
+| `mls_call_group_forgotten` | `src/mesh/wire/mls_calls.rs` |
 | `mls_call_group_id` | `src/rooms/mls/ids.rs` |
+| `mls_call_group_started` | `src/mesh/wire/mls_calls.rs` |
 | `mls_call_key_refused_not_standing` | `src/rooms/mls/group.rs` |
 | `mls_call_key_refused_removal_pending` | `src/rooms/mls/group.rs` |
 | `mls_call_key_refused_sends_held` | `src/rooms/mls/group.rs` |
+| `mls_call_removal_realised` | `src/mesh/wire/mls_calls.rs` |
 | `mls_commit_add_not_cited` | `src/rooms/mls/group.rs` |
 | `mls_commit_applied` | `src/rooms/mls/group.rs` |
 | `mls_commit_apply_deferred` | `src/mesh/wire/mls.rs` |
@@ -941,4 +956,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-932 tokens.
+947 tokens.

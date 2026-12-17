@@ -30,7 +30,7 @@ struct Node {
 
 impl Node {
     fn new(keys: FixedKeys) -> Self {
-        let mut stage = ReceiveStage::new(room());
+        let mut stage = ReceiveStage::new();
         stage.set_peer(ALICE, PeerRef::new("alice"));
         Self {
             stage,
@@ -94,7 +94,7 @@ fn video(n: usize, at: u64) -> MediaFrame {
 /// Alice, her sender and a subscriber that trusts her binding. The subscriber
 /// receives on link 1 from a path keyed `k`.
 fn call(framing: Framing) -> (Sender, Publisher, Node, Path) {
-    let keys = keys_for(&[("alice", 3)]);
+    let keys = keys_for(&[3]);
     let mut p = publisher("alice", 0, 1, 1, 3, framing, &keys);
     let mut sender = Sender::new();
     sender.add_stream(p.own.take().unwrap()).unwrap();
@@ -191,7 +191,7 @@ fn a_chunk_whose_key_is_not_held_is_counted_and_never_opened() {
     assert_eq!(n.stage.count("call_key_not_held"), 3);
     assert!(n.frames().is_empty());
     // The grant arrives: the next chunk opens (no refusal was recorded).
-    n.keys = keys_for(&[("alice", 3)]);
+    n.keys = keys_for(&[3]);
     let more = s.push(1040, p.stream, &audio(3, 1040), false).unwrap();
     let wire = ship(&mut path, 1040, &more);
     n.feed_all(1040, LinkId(1), &wire);
@@ -351,7 +351,7 @@ fn a_host_that_reads_nothing_never_stalls_the_call_or_its_relaying() {
 /// behind it opens them. The relay never looks a key up.
 #[test]
 fn a_relay_with_no_stream_key_forwards_chunks_a_subscriber_then_opens() {
-    let keys = keys_for(&[("alice", 3)]);
+    let keys = keys_for(&[3]);
     let mut p = publisher("alice", 0, 1, 1, 3, Framing::None, &keys);
     let mut sender = Sender::new();
     sender.add_stream(p.own.take().unwrap()).unwrap();
@@ -440,17 +440,12 @@ use crate::call::port::PaceUnit;
 /// (`EnvelopeCost.NoUnverifiedForward`).
 #[test]
 fn a_member_cannot_forge_another_members_stream_through_a_relay() {
-    let keys = keys_for(&[("alice", 3)]);
+    let keys = keys_for(&[3]);
     let mut p = publisher("alice", 0, 1, 1, 3, Framing::None, &keys);
     let mut real = Sender::new();
     real.add_stream(p.own.take().unwrap()).unwrap();
     // Bob holds the room key and Alice's stream id, and signs with a key of his.
-    let dek = keys
-        .stream_dek(
-            &crate::call::keys::stream_key_name(&room(), &p.peer, 3),
-            &p.stream,
-        )
-        .unwrap();
+    let dek = keys.stream_dek(3, &p.stream).unwrap();
     let mut forger = Sender::new();
     forger
         .add_stream(crate::call::send::OwnStream::new(
@@ -545,7 +540,7 @@ fn a_datagram_behind_the_newest_is_dropped_by_name() {
 /// and the stage never waits. The binding arrives; the chunks behind it flow.
 #[test]
 fn a_chunk_before_its_binding_is_counted_unbound_and_never_waits() {
-    let keys = keys_for(&[("alice", 3)]);
+    let keys = keys_for(&[3]);
     let mut p = publisher("alice", 0, 1, 1, 3, Framing::None, &keys);
     let mut sender = Sender::new();
     sender.add_stream(p.own.take().unwrap()).unwrap();
@@ -615,7 +610,7 @@ fn a_flood_of_junk_is_bounded_and_every_drop_is_named() {
 
 #[test]
 fn the_tables_are_bounded_and_refuse_by_returning_false() {
-    let mut st = ReceiveStage::new(room());
+    let mut st = ReceiveStage::new();
     for i in 0..MAX_LINKS as u64 {
         assert!(st.add_link(LinkId(i), Path::rx(1, ALICE)));
     }
@@ -763,7 +758,7 @@ fn an_unknown_link_and_a_wrong_hop_key_are_named_drops() {
     n.feed(1000, LinkId(1), 2, &vec![0u8; 500]);
     assert_eq!(n.stage.count("call_chunk_too_long"), 1);
     // A chunk with no route here.
-    let mut m = Node::new(keys_for(&[("alice", 3)]));
+    let mut m = Node::new(keys_for(&[3]));
     bind(&mut m.table, &p);
     m.stage.add_link(LinkId(1), Path::rx(1, ALICE));
     let mut good = Path::new(1, 401);
@@ -776,7 +771,7 @@ fn an_unknown_link_and_a_wrong_hop_key_are_named_drops() {
 /// forwarded back out the link it came in on.
 #[test]
 fn a_relay_forwards_by_each_childs_layer_cap_and_never_back_the_way_it_came() {
-    let keys = keys_for(&[("alice", 3)]);
+    let keys = keys_for(&[3]);
     let mut p = publisher("alice", 0, 1, 1, 3, Framing::None, &keys);
     let mut sender = Sender::new();
     sender.add_stream(p.own.take().unwrap()).unwrap();

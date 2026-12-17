@@ -889,3 +889,6 @@ async fn node_mls_admissions_are_read_once_per_read_gap() {
     );
     l.done().await;
 }
+
+#[path = "wire_witness_mls_call.rs"]
+mod call;

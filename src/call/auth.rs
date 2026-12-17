@@ -769,7 +769,7 @@ pub struct StreamKeyBinding {
     pub join_nonce: [u8; 32],
     /// The stream.
     pub stream: StreamId,
-    /// The epoch the chunk key signs. It is the room key's epoch number.
+    /// The epoch the chunk key signs. It is the call group's epoch.
     pub epoch: u64,
     /// The Ed25519 public key that signs the stream's chunks in `epoch`.
     pub chunk_key: [u8; 32],
@@ -1244,6 +1244,19 @@ impl Bindings {
             }
         }
         out
+    }
+
+    /// Who may publish may have changed: no answer held is used again, and
+    /// whoever has a binding waiting is to be asked about once more.
+    pub fn ask_again(&mut self) -> Vec<PeerRef> {
+        self.members.clear();
+        let mut who: Vec<PeerRef> = Vec::new();
+        for p in &self.pending {
+            if !who.contains(&p.publisher) {
+                who.push(p.publisher.clone());
+            }
+        }
+        who
     }
 
     /// Refuse every pending binding whose deadline has passed, by name

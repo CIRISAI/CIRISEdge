@@ -742,35 +742,23 @@ impl crate::call::auth::BindingSigner for LocalBinding {
 async fn persist_adapter_an_offering_pair_calls_over_a_media_link_beside_shaping() {
     use crate::call::api::TokioClock;
     use crate::call::core::{Roster, RosterMember};
-    use crate::call::keys::RoomsKeys;
-    use crate::call::types::{CallId, KeyName, LayerPolicy};
+    use crate::call::group::doubles::GroupHub;
+    use crate::call::types::{CallId, LayerPolicy};
     use crate::mesh::link::mem::MemNet;
     use crate::mesh::link::LinkLayer;
     use crate::mesh::node::tests::wire_witness_call::{publish, talk_until, Cast};
     use crate::mesh::node::tests::{shaping_on, OneHop};
     use crate::mesh::node::Mesh;
     use crate::mesh::wire::call::{CallWireConfig, JoinOutcome, JoinSpec, StoreRoomMembers};
-    use crate::rooms::keys::{RecipientKey, RoomId, Rooms};
-    use crate::rooms::store::MemoryRoomStateStore;
-    use ciris_crypto::xwing::XWingSecretKey;
 
     let net = MemNet::new(92);
     let (a, b) = (real_node(0xe3).await, real_node(0xe4).await);
     let clock = Arc::new(TokioClock::new(
         u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap(),
     ));
-    // Each node's own room-key store, before the nodes start.
-    let mut rooms = Vec::new();
-    for _ in 0..2 {
-        let sk = XWingSecretKey::generate().unwrap();
-        let pk = RecipientKey::of(&sk);
-        let r = Arc::new(
-            Rooms::open_store(Arc::new(MemoryRoomStateStore::new()))
-                .await
-                .unwrap(),
-        );
-        rooms.push((r, sk, pk));
-    }
+    // The call's group is a table the two share: this test is of the links and
+    // of the store's standing.
+    let hub = GroupHub::founded_with(&[&a.key, &b.key]);
     // The members' composite keys, found from what the real store will say
     // (checked below against the store's own answer).
     let mut meshes = Vec::new();
@@ -783,11 +771,11 @@ async fn persist_adapter_an_offering_pair_calls_over_a_media_link_beside_shaping
         cfg.shaping = shaping_on();
         cfg.wire.call = Some(CallWireConfig {
             me: PeerRef::new(&n.key),
-            keys: Arc::new(RoomsKeys(Arc::clone(&rooms[i].0))),
             members: Arc::new(StoreRoomMembers(n.store.clone())),
             signer: Arc::new(LocalBinding(n.signer.clone())),
             clock: clock.clone(),
             seed: Some(u64::try_from(i).unwrap() + 1),
+            groups: Some(hub.node(&n.key)),
         });
         meshes.push(Mesh::start(cfg).await.unwrap());
     }
@@ -818,42 +806,20 @@ async fn persist_adapter_an_offering_pair_calls_over_a_media_link_beside_shaping
                 ciris_crypto::composite::CompositePublicKey::from_bytes(&verifying_key)
                     .expect("the store's verifying key is a composite public key"),
             ),
+            device: Arc::from(&*n.key),
         });
     }
     let roster = Roster {
         version: 1,
         members: roster_members,
     };
-    // Each mints epoch 1 and grants it to the other.
-    for (m, to) in [(0usize, 1usize), (1, 0)] {
-        let who = if m == 0 { &a } else { &b };
-        let (name, handle) = rooms[m]
-            .0
-            .mint(&RoomId(text.clone()), &who.key, 1, 0)
-            .await
-            .unwrap();
-        let wrapped = rooms[m]
-            .0
-            .grant_to_room_key(&handle, &rooms[to].2 .0)
-            .await
-            .unwrap()
-            .wrapped_dek;
-        rooms[to]
-            .0
-            .install_room_grant(&name, &wrapped, &rooms[to].1, 0)
-            .await
-            .unwrap();
-    }
     let room_ref: crate::call::types::RoomRef = Arc::from(text.as_str());
-    for (i, who) in [&a, &b].into_iter().enumerate() {
+    for i in 0..2 {
         let spec = JoinSpec {
             room: room_ref.clone(),
             call_id: CallId([7; 32]),
-            key: KeyName {
-                room: room_ref.clone(),
-                minter: PeerRef::new(&who.key),
-                epoch: 1,
-            },
+            opened: i == 0,
+            signer: None,
             attendees: roster.members.iter().map(|m| m.peer.clone()).collect(),
             roster: roster.clone(),
             relay: true,
