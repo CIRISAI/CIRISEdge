@@ -1591,6 +1591,50 @@ mod tests {
         assert_eq!(a.stream_deks(&name, &[1; 32]).unwrap().len(), 2);
     }
 
+    /// A private room's large file, through the calls its host makes: sealed in
+    /// chunks under the stream key of the writer's epoch key, and opened again by
+    /// a process that has only the kept room state.
+    ///
+    /// Would catch: the stream key gone, or derived otherwise after a restart,
+    /// which leaves every large file kept so far unreadable.
+    #[tokio::test]
+    async fn a_large_file_opens_after_a_restart() {
+        use ciris_persist::ask::chunks::{open_chunk, plan_file, StreamKey};
+        const CHUNK: usize = 64 * 1024;
+        let (a, kept) = fresh().await;
+        let (name, _) = a.mint_granted(&room(), "alice", 4, 0).await.unwrap();
+        let sid = [0x5f; 32];
+        let stream = format!("file-{}", hex::encode(sid));
+        let len = usize::try_from(ciris_persist::ask::produce::FILE_BYTES_IN_ROW_MAX).unwrap();
+        let file: Vec<u8> = (0..len + 3 * CHUNK + 17)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        a.ensure_loaded(&room()).await.unwrap();
+        let h = a.keys_under(&name)[0];
+        let key = StreamKey {
+            dek: *a.stream_dek(&h, &sid).unwrap().as_bytes(),
+            epoch: name.epoch,
+        };
+        let plan = plan_file(&stream, &file, CHUNK, Some(&key)).unwrap();
+        assert!(plan.chunks.len() > 3);
+        drop((a, key));
+
+        let a = rooms_over(&kept).await;
+        a.ensure_loaded(&room()).await.unwrap();
+        let h = a.keys_under(&name)[0];
+        let key = StreamKey {
+            dek: *a.stream_dek(&h, &sid).unwrap().as_bytes(),
+            epoch: name.epoch,
+        };
+        let n = plan.chunks.len();
+        let mut opened = Vec::with_capacity(file.len());
+        for (i, stored) in plan.chunks.iter().enumerate() {
+            let slot = (u32::try_from(i).unwrap(), i + 1 == n);
+            opened.extend(open_chunk(&stream, &key, i as u64, slot, stored).unwrap());
+        }
+        assert!(opened == file, "the file as it was written");
+    }
+
     #[tokio::test]
     async fn a_sibling_key_arriving_later_opens_its_bodies() {
         let (a, _) = fresh().await;
