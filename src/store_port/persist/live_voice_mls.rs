@@ -77,7 +77,7 @@ async fn device(
     wire.note_roster(
         group,
         RosterNote {
-            head: roster_head,
+            heads: vec![roster_head],
             proposer: voice.to_owned(),
             joined: Vec::new(),
             removed: Vec::new(),

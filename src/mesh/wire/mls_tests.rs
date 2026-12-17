@@ -1409,7 +1409,7 @@ pub(crate) fn head() -> RowId {
 
 pub(crate) fn roster(proposer: &str, joined: &[&str], removed: &[&str]) -> RosterNote {
     RosterNote {
-        head: head(),
+        heads: vec![head()],
         proposer: proposer.to_owned(),
         joined: joined.iter().map(|m| (*m).to_owned()).collect(),
         removed: removed.iter().map(|m| (*m).to_owned()).collect(),

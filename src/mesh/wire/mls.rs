@@ -429,17 +429,18 @@ impl std::fmt::Debug for MlsSeat {
     }
 }
 
-/// One roster head, as the host read it.
+/// The room's roster as the host read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RosterNote {
-    /// The room's roster head: every Commit made for the room names it.
-    pub head: RowId,
-    /// The member that proposed the change the head concludes. It commits
+    /// Every head of the room's roster: two changes made at once leave two. Told
+    /// again whenever the set changes, and at each start.
+    pub heads: Vec<RowId>,
+    /// The member that proposed the change the note tells of. It commits
     /// first; every other member waits one window.
     pub proposer: String,
-    /// Members the head seats, to be added, by identity reference.
+    /// Members the change seats, to be added, by identity reference.
     pub joined: Vec<String>,
-    /// Members the head removes.
+    /// Members the change removes.
     pub removed: Vec<String>,
 }
 
@@ -630,7 +631,9 @@ struct Window {
 struct RoomRt {
     seat: Option<MlsSeat>,
     leaf: Option<SeatLeaf>,
-    roster: Option<(RowId, String)>,
+    /// The roster's heads, sorted and never none, and who proposed the change last
+    /// told of.
+    roster: Option<(Vec<RowId>, String)>,
     removals: BTreeSet<String>,
     /// The removal window: when it ends (patience clock), and whether this
     /// node already waited one window for the proposer.
@@ -1143,8 +1146,13 @@ impl MlsWire {
             .signer
             .pen()
             .iss;
-        r.roster = Some((note.head, note.proposer.clone()));
-        r.told_waits.remove(MLS_COMMIT_WAITS_ROSTER_HEAD);
+        let mut heads = note.heads;
+        heads.sort_unstable_by_key(|h| h.0);
+        heads.dedup();
+        if !heads.is_empty() {
+            r.roster = Some((heads, note.proposer.clone()));
+            r.told_waits.remove(MLS_COMMIT_WAITS_ROSTER_HEAD);
+        }
         for member in note.joined {
             if member == me {
                 continue;
@@ -3043,10 +3051,11 @@ impl MlsWire {
 
     // ---- the owed Commits ------------------------------------------------
 
-    /// The roster head every Commit names, or a wait (counted once per head).
+    /// The roster head a Commit names, or a wait (counted once). A Commit row has
+    /// room for one head; of several the lowest is named.
     fn roster_head(&self, rt: &mut Rt, room: &str) -> Option<RowId> {
         let r = rt.rooms.get_mut(room)?;
-        if let Some((h, _)) = &r.roster {
+        if let Some(h) = r.roster.as_ref().and_then(|(h, _)| h.first()) {
             return Some(*h);
         }
         if r.told_waits.insert(MLS_COMMIT_WAITS_ROSTER_HEAD) {

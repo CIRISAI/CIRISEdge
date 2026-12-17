@@ -129,8 +129,8 @@ pub(super) struct CallRt {
     mine: Option<GRowId>,
     /// When a fork was first seen open (patience).
     forked: Option<u64>,
-    /// The (group head, roster head) the leaves' seats were last checked at.
-    checked: Option<(Option<GRowId>, Option<RowId>)>,
+    /// The (group head, roster heads) the leaves' seats were last checked at.
+    checked: Option<(Option<GRowId>, Option<Vec<RowId>>)>,
     /// When a timer round next has something to do (patience).
     wake: Option<u64>,
     view: watch::Sender<CallGroupView>,
@@ -785,7 +785,7 @@ impl MlsWire {
     }
 
     /// Check that each leaf's device is seated in the room, whenever the tree or
-    /// the roster head changed: a removal the host told of while the call was
+    /// the roster's heads changed: a removal the host told of while the call was
     /// not run, or one that a fork's other branch had not made, is owed here.
     ///
     /// A device whose member still holds its seat through another is left to the
@@ -794,9 +794,12 @@ impl MlsWire {
         let room = g.room_id().to_owned();
         let at = {
             let Some(r) = rt.rooms.get(&room) else { return };
-            (g.head_row().await, r.roster.as_ref().map(|(h, _)| *h))
+            (
+                g.head_row().await,
+                r.roster.as_ref().map(|(h, _)| h.clone()),
+            )
         };
-        if Self::call_rt(rt, &room, call).is_none_or(|c| c.checked == Some(at)) {
+        if Self::call_rt(rt, &room, call).is_none_or(|c| c.checked.as_ref() == Some(&at)) {
             return;
         }
         let me = rt

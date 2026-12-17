@@ -877,3 +877,45 @@ async fn call_rounds_read_the_same_after_many_finished_calls() {
     println!("store reads of one round of three devices after 1, 5, 20 calls: {seen:?}");
     assert_eq!(seen, vec![seen[0]; 3]);
 }
+
+/// A room whose roster has two heads when the node starts: the packages go out, a
+/// call is founded, and a member is let in by a Commit that names one of the two.
+///
+/// Would catch: a device that waits for one roster head and so leaves no package.
+#[tokio::test]
+async fn call_a_roster_of_two_heads_at_the_start_does_not_keep_anybody_out() {
+    let w = world();
+    w.seat_devices(&["alice", "bob"]);
+    let heads = vec![RowId([0x22; 32]), head()];
+    let mut nodes = Vec::new();
+    for name in ["alice", "bob"] {
+        let n = w.node(name, MlsVoice::Public).await;
+        let note = RosterNote {
+            heads: heads.clone(),
+            ..roster("alice", &[], &[])
+        };
+        n.wire.note_roster(&room(), note, 0).await.unwrap();
+        n.tick(0).await;
+        nodes.push(n);
+    }
+    assert_eq!(w.key_package_rows().len(), 4, "a pool of two each");
+    let va = nodes[0]
+        .wire
+        .start_call_group(&room(), CALL, NOW)
+        .await
+        .unwrap();
+    let vb = nodes[1].wire.enter_call(&room(), CALL, NOW).await.unwrap();
+    nodes[0]
+        .wire
+        .call_add(&room(), &CALL, "bob", "bob", 0)
+        .await
+        .unwrap();
+    for n in &nodes {
+        n.tick(0).await;
+    }
+    assert_eq!(vb.borrow().state, CallGroupState::In);
+    assert_eq!(seed_of(&vb), seed_of(&va));
+    assert!(seed_of(&va).is_some());
+    let named = call_commits(&w, CALL)[0].head.expect("a head");
+    assert!(heads.contains(&named));
+}
