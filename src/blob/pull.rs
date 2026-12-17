@@ -33,7 +33,9 @@
 //! # Silence is not a strike
 //!
 //! A timeout is silence: a live tag with no piece for `piece_silence_ms` is
-//! re-wanted once from the bytes held, and a holder with no answer to any
+//! re-wanted from the bytes held, then again after every `silence_windows`
+//! windows without a piece (a want can be lost more than once, and a holder
+//! that answers other wants is not retired), and a holder with no answer to any
 //! live tag for `silence_windows` windows since its oldest unanswered want is
 //! retired for the pull (`PullProgressesWhileAnyHonestHolderAnswers`, wrong
 //! variant `timerstrike`: every timeout a strike).
@@ -785,11 +787,22 @@ impl PullBook {
             }
         }
         for t in self.tags.values() {
-            if !t.rewanted {
-                note(t.sent_ms.max(t.last_ms) + silence);
-            }
+            note(t.sent_ms.max(t.last_ms) + self.quiet_limit(t));
         }
         at
+    }
+
+    /// How long the want `t` may be quiet before it is asked for again. A want
+    /// asked again once and still quiet may have been lost a second time:
+    /// its holder answered others, so it is not retired, and nothing else
+    /// would ever ask (CIRISEdge#1153).
+    fn quiet_limit(&self, t: &TagState) -> u64 {
+        let windows = if t.rewanted {
+            u64::from(self.cfg.silence_windows)
+        } else {
+            1
+        };
+        windows * self.cfg.piece_silence_ms
     }
 
     fn rand(&mut self) -> u64 {
@@ -2678,18 +2691,19 @@ impl PullBook {
                 }
             }
         }
-        // Silence: re-want a quiet tag once from the bytes held; retire a holder
-        // that has answered nothing for the whole silence limit.
+        // Silence: re-want a quiet tag from the bytes held, at first after one
+        // window and then now and then; retire a holder that has answered
+        // nothing for the whole silence limit.
         let silence = self.cfg.piece_silence_ms;
-        let mut keys: Vec<(PeerRef, u32)> = self.tags.keys().cloned().collect();
+        let quiet =
+            |t: &TagState| now.saturating_sub(t.sent_ms.max(t.last_ms)) >= self.quiet_limit(t);
+        let due = self.tags.iter().filter(|(_, t)| quiet(t));
+        let mut keys: Vec<(PeerRef, u32)> = due.map(|(k, _)| k.clone()).collect();
         keys.sort();
         for (peer, tag) in keys {
             let Some(t) = self.tags.get_mut(&(peer.clone(), tag)) else {
                 continue;
             };
-            if t.rewanted || now.saturating_sub(t.sent_ms.max(t.last_ms)) < silence {
-                continue;
-            }
             t.rewanted = true;
             t.last_ms = now;
             // A new stream from the bytes held.
