@@ -34,7 +34,7 @@ struct Call {
     phone: Device,
     va: String,
     vb: String,
-    _nodes: (RealNode, RealNode, RealNode),
+    nodes: (RealNode, RealNode, RealNode),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -147,7 +147,7 @@ async fn call(seeds: [u8; 8]) -> Call {
         phone,
         va,
         vb,
-        _nodes: (na, nbob, np),
+        nodes: (na, nbob, np),
     }
 }
 
@@ -182,6 +182,35 @@ async fn voice_key_a_private_rooms_call_seals_each_welcome_to_the_devices_own_re
     let to_phone = welcome(c.va.clone()).await;
     assert!(opens(&c.phone, &c.va, &to_phone));
     assert!(!opens(&c.alice, &c.va, &to_phone), "not the first device's");
+    print_sizes(&c).await;
+}
+
+/// What the rows of this call and of the three devices' pools take, by family: the
+/// signed statements as the store keeps them, without its indexes.
+async fn print_sizes(c: &Call) {
+    use ciris_persist::present::mls::{P_COMMIT, P_KEY_PACKAGE, P_LEAF_VOUCH, P_WELCOME};
+    use ciris_verify_core::namespace_match::family_id;
+    let dir = c.nodes.0.store.dir();
+    for (what, family) in [
+        ("vouch", P_LEAF_VOUCH),
+        ("KeyPackage", P_KEY_PACKAGE),
+        ("Commit", P_COMMIT),
+        ("Welcome", P_WELCOME),
+    ] {
+        let mut sizes = Vec::new();
+        for member in [&c.va, &c.vb] {
+            let held = dir
+                .edition2_statements_about(&family_id(family), member)
+                .await
+                .unwrap();
+            sizes.extend(held.iter().map(Vec::len));
+        }
+        println!(
+            "{what}: {} rows, {} bytes in all, one by one {sizes:?}",
+            sizes.len(),
+            sizes.iter().sum::<usize>()
+        );
+    }
 }
 
 /// The same call on the real store to its end: both joiners are in, and the three
