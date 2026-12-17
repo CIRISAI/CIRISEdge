@@ -156,20 +156,21 @@ async fn a_file_the_host_opens_or_joins_comes_while_owed_pulls_are_held() {
     assert_eq!(w.held_of(&other), 0, "the one nobody opened stays away");
 }
 
-/// Catches a scan while held (a store change, a new link, the timer), a
-/// release that scans twice or not at all, and a repeated call that counts.
+/// Catches a scan while held (a store change, a file row, a new link, the
+/// timer), a release that scans twice or not at all, and a repeated call that counts.
 #[tokio::test(start_paused = true)]
 async fn no_scan_runs_while_held_and_one_runs_at_the_release() {
     let w = Pair::new().await;
     // A change inside the interval leaves a scan waiting for its turn.
     w.b.wire.store_changed();
-    w.b.wire.store_changed();
+    w.b.wire.file_row_came();
+    pass(10).await;
     w.b.blobs.hold_owed(true);
     pass(1_000).await;
     let before = w.b.count(OWED_SCAN_RAN);
     let ids = w.owe(row(1));
     for _ in 0..50 {
-        w.b.wire.store_changed();
+        w.b.wire.file_row_came();
         pass(100).await;
     }
     w.b.blobs.hold_owed(true);

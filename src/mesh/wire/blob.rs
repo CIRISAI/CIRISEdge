@@ -324,6 +324,19 @@ pub const PHONE_OWED_MAX: u64 = 16 * 1024 * 1024;
 /// The least time between two owed scans, in milliseconds (a link-up scans
 /// once at once).
 pub const OWED_SCAN_EVERY_MS: u64 = 30_000;
+/// How long after a file row is admitted its early owed scan runs: the rows
+/// that come with it (its room's keys, the sender's receipt) are in by then.
+const OWED_EARLY_MS: u64 = 1_500;
+/// How many early scans one interval takes. One that finds nothing owed ends
+/// them until the interval is up.
+///
+/// Two waits of up to [`OWED_SCAN_EVERY_MS`] are left on purpose, since each
+/// scan has the store read through its file rows: a file whose grant (the row
+/// that lets this node have it) comes after its early scan, and a file that
+/// comes once the interval's early scans are used up.
+const OWED_EARLY_MAX: u8 = 3;
+/// An owed scan ran before its interval was up, for a file row just admitted.
+pub const OWED_SCAN_EARLY: &str = "blob_wire_owed_scan_early";
 /// An owed scan was asked for while one ran or within the interval: it runs
 /// once when the interval is up.
 pub const OWED_SCAN_COALESCED: &str = "blob_wire_owed_scan_coalesced";
@@ -1160,6 +1173,8 @@ pub struct BlobWire {
     shed: ShedNotes,
     /// True while a change mark waits in the inbox.
     mark_queued: Arc<std::sync::atomic::AtomicBool>,
+    /// A file row was admitted since the last change mark was read.
+    file_came: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl BlobWire {
@@ -1200,9 +1215,15 @@ impl BlobWire {
             events: Arc::new(std::sync::Mutex::new(Some(ev_rx))),
         };
         let mark_queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let file_came = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let task = BlobWireTask {
             shed: Arc::clone(&shed),
             mark_queued: Arc::clone(&mark_queued),
+            file_came: Arc::clone(&file_came),
+            early_at: None,
+            early_since: 0,
+            early_taken: 0,
+            early_runs: false,
             quiet: crate::mesh::pressure::never_quiet(),
             pulls_held,
             owed_hold,
@@ -1260,6 +1281,7 @@ impl BlobWire {
             count,
             shed,
             mark_queued,
+            file_came,
         };
         (wire, blobs, task)
     }
@@ -1344,6 +1366,14 @@ impl BlobWire {
         self.put(BlobIn::LinkDown { link, peer });
     }
 
+    /// Replication admitted a file row: what this node is owed is read soon,
+    /// not at the end of the interval. Called before [`Self::store_changed`].
+    pub fn file_row_came(&self) {
+        self.file_came
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.store_changed();
+    }
+
     /// The store's change mark moved. One mark waits in the inbox at a time:
     /// the store admits rows faster than this plane reads for them, and a row
     /// takes no place a frame could have.
@@ -1393,6 +1423,15 @@ pub struct BlobWireTask {
     owed_held: bool,
     /// A change mark waits in the inbox ([`BlobWire::store_changed`]).
     mark_queued: Arc<std::sync::atomic::AtomicBool>,
+    file_came: Arc<std::sync::atomic::AtomicBool>,
+    /// When the early owed scan is due, if a file row asked for one.
+    early_at: Option<u64>,
+    /// When the interval the early scans are counted in began, and how many
+    /// it took.
+    early_since: u64,
+    early_taken: u8,
+    /// The scan that runs now is an early one.
+    early_runs: bool,
     serve: ServeBook,
     pull: PullBook,
     store_jobs: usize,
@@ -1684,12 +1723,7 @@ impl BlobWireTask {
                     }
                     self.expire_pending();
                     self.reask_gated();
-                    if self.changed_due_ms.is_some_and(|at| at <= self.clock.now_ms()) {
-                        self.store_moved();
-                    }
-                    if self.owed_due().is_some_and(|at| at <= self.clock.now_ms()) {
-                        self.start_owed_scan(false);
-                    }
+                    self.store_work_due();
                 }
             }
             // The same for an answer that arrived with the wake: the clocks
@@ -1818,6 +1852,12 @@ impl BlobWireTask {
                 // Cleared before the read: a change after this is a new mark.
                 self.mark_queued
                     .store(false, std::sync::atomic::Ordering::SeqCst);
+                if self
+                    .file_came
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.ask_early_scan();
+                }
                 self.store_moved();
             }
             BlobIn::ServeAnswer { ask, may } => {
@@ -1947,6 +1987,9 @@ impl BlobWireTask {
             }
             BlobIn::Owed { rows, next } => {
                 self.scanning = false;
+                if std::mem::take(&mut self.early_runs) && rows.is_empty() {
+                    self.early_taken = OWED_EARLY_MAX;
+                }
                 if self.owed_held {
                     // Held since the scan began: the rows are still owed, and
                     // the scan after the release reads them again.
@@ -2343,6 +2386,11 @@ impl BlobWireTask {
         self.scanning = true;
         self.owed_pending = false;
         self.owed_last_ms = Some(at);
+        self.early_runs = self.early_due();
+        if self.early_runs {
+            self.early_at = None;
+            self.count(OWED_SCAN_EARLY);
+        }
         self.count(OWED_SCAN_RAN);
         self.job(Job::Owed {
             after: self.owed_after,
@@ -2363,6 +2411,7 @@ impl BlobWireTask {
             return;
         }
         self.owed_pending = false;
+        self.early_at = None;
         // The scan after the release reads the list from its start: the pulls
         // ended here are behind where the last scan stopped.
         self.owed_after = None;
@@ -2397,15 +2446,53 @@ impl BlobWireTask {
         self.start_cut_scan();
     }
 
-    /// When a coalesced owed scan is due, if one is.
+    /// Whether the early scan's time is up.
+    fn early_due(&self) -> bool {
+        self.early_at.is_some_and(|at| at <= self.clock.now_ms())
+    }
+
+    /// A file row came: one early scan, unless this interval had its share.
+    /// None while the host holds owed pulls back: the release scans at once.
+    fn ask_early_scan(&mut self) {
+        if self.owed_held {
+            return;
+        }
+        let now = self.clock.now_ms();
+        if now.saturating_sub(self.early_since) >= self.owed_every_ms {
+            self.early_since = now;
+            self.early_taken = 0;
+        }
+        if self.early_at.is_none() && self.early_taken < OWED_EARLY_MAX {
+            self.early_taken += 1;
+            self.early_at = Some(now.saturating_add(OWED_EARLY_MS));
+        }
+    }
+
+    /// The work on the store whose time is up.
+    fn store_work_due(&mut self) {
+        if self
+            .changed_due_ms
+            .is_some_and(|at| at <= self.clock.now_ms())
+        {
+            self.store_moved();
+        }
+        if self.owed_due().is_some_and(|at| at <= self.clock.now_ms()) {
+            let early = self.early_due();
+            self.start_owed_scan(early);
+        }
+    }
+
+    /// When the next owed scan is due, if one is: a coalesced one at the end
+    /// of the interval, or the early one a file row asked for.
     fn owed_due(&self) -> Option<u64> {
-        if !self.owed_pending || self.scanning {
+        if self.scanning {
             return None;
         }
-        Some(
+        let regular = self.owed_pending.then(|| {
             self.owed_last_ms
-                .map_or(0, |l| l.saturating_add(self.owed_every_ms)),
-        )
+                .map_or(0, |l| l.saturating_add(self.owed_every_ms))
+        });
+        regular.into_iter().chain(self.early_at).min()
     }
 
     fn job(&mut self, j: Job) {

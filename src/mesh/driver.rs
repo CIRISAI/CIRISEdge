@@ -188,6 +188,8 @@ impl Clock for ManualClock {
 #[derive(Debug)]
 pub struct AdmittedWake {
     tx: watch::Sender<u64>,
+    /// How many of the rows admitted were file rows.
+    files: std::sync::atomic::AtomicU64,
 }
 
 impl AdmittedWake {
@@ -195,7 +197,19 @@ impl AdmittedWake {
     pub fn new() -> Self {
         Self {
             tx: watch::Sender::new(0),
+            files: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// A file row is among the rows the next [`Self::bump`] tells of. Called
+    /// before it, so whoever wakes reads the count with the row in it.
+    pub fn note_file(&self) {
+        self.files.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many file rows were admitted.
+    pub fn files(&self) -> u64 {
+        self.files.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Fire the wake once.
@@ -1067,8 +1081,14 @@ impl Driver {
                 // automatic `Have` only when this node requires it or asked
                 // for it. Judged before the door: no verify, no write.
                 let mut again = Vec::new();
+                // Read off the facts this rule decodes anyway. A seat has no
+                // such rule and decodes nothing here, so it never tells of one.
+                let mut file_row = false;
                 if wanted && self.intake.is_some() {
                     let facts = s.row_facts(&bytes);
+                    file_row = facts
+                        .as_ref()
+                        .is_some_and(|f| crate::store_port::is_file_family(&f.family));
                     // Asked for by one of this node's own fetches, by id or
                     // by an identity the row names: requested, whichever
                     // session it arrives on.
@@ -1111,6 +1131,9 @@ impl Driver {
                     .retry(|| s.apply(&peer, Arc::clone(&bytes), row_id))
                     .await?;
                 let mut admitted = matches!(outcome, PutOutcome::Admitted);
+                if admitted && file_row {
+                    self.admitted.note_file();
+                }
                 let mut events = vec![Event::Applied {
                     statement_id,
                     outcome,

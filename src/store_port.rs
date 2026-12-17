@@ -817,6 +817,13 @@ pub fn is_key_plane_family(family: &str) -> bool {
         || family.starts_with("ownership:")
 }
 
+/// Whether a family header is a file row's (`file:{version}`): a row whose
+/// bytes this node may be owed.
+#[must_use]
+pub fn is_file_family(family: &str) -> bool {
+    family.starts_with("file:")
+}
+
 /// Whether a family header names a revocation.
 #[must_use]
 pub fn is_revocation_family(family: &str) -> bool {

@@ -165,6 +165,63 @@ async fn node_a_file_whose_row_comes_by_replication_is_fetched_without_a_host_ca
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
+/// The same with the interval a node runs with: a file that comes just after a
+/// scan is fetched seconds later, not at the end of the interval.
+#[tokio::test]
+async fn node_a_file_that_comes_just_after_a_scan_does_not_wait_for_the_next() {
+    let net = MemNet::new(34);
+    let a = spec(&net, "we-a", 0xC3);
+    let b = spec(&net, "we-b", 0xC4);
+    learn(&a, &b);
+    learn(&b, &a);
+    // B reads the rule for what it takes in, as a node that is no seat does:
+    // it decodes each row it wanted, and knows a file row by that.
+    b.store.set_own_node(b.me.clone(), &[]);
+    b.store
+        .set_serve_seats(vec![PeerRef::new("urn:test:a-seat")]);
+    let mut ca = config(&a, a.layer.clone(), vec![b.dest]);
+    ca.wire.blob = Some(BlobWireConfig::default());
+    let mut cb = config(&b, b.layer.clone(), vec![]);
+    cb.wire.blob = Some(BlobWireConfig::default());
+    let ma = Mesh::start(ca).await.unwrap();
+    let mb = Mesh::start(cb).await.unwrap();
+    eventually("a and b attributed", || async {
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+    })
+    .await;
+    // The scans the start and the link asked for are over.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let chunks: Vec<Arc<[u8]>> = (0u8..3).map(|i| Arc::from(vec![i + 1; 4_000])).collect();
+    let row = RowId([0x5D; 32]);
+    let ids = a.store.set_blob_row(row, &chunks, Audience::Everyone, true);
+    b.store
+        .set_blob_row(row, &chunks, Audience::Everyone, false);
+    b.store.set_holders(row, Holders::Peers(vec![a.me.clone()]));
+    b.store.set_owed(row, true);
+    let facts = crate::store_port::RowFacts {
+        everyone: false,
+        revocation: false,
+        signer: Arc::clone(&a.me.0),
+        family: Arc::from("file:v1"),
+        names: vec![],
+    };
+    let bytes = crate::store_port::mem::facts_bytes(&facts, b"the file's row");
+    put(&a, &ma, &bytes).await;
+    let t0 = tokio::time::Instant::now();
+    while b.store.held_blobs().len() < ids.len() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "B holds {} of {}: {:?}",
+            b.store.held_blobs().len(),
+            ids.len(),
+            mb.metrics_totals()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
 /// A node whose own store says No ends the pull; a peer's silence or a
 /// holder's refusal does not. The node-level form of `OnlyOwnStoreEndsPull`:
 /// A withdrew the row (it misses everything); B's pull stays alive, parked,

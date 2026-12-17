@@ -1675,10 +1675,17 @@ impl Mesh {
             let mut rx = sh.admitted.subscribe();
             let mut sd = shutdown_rx.clone();
             sh.spawn(async move {
+                let mut files = 0;
                 loop {
                     tokio::select! {
                         r = rx.changed() => {
                             if r.is_err() { break }
+                            let now = sh2.admitted.files();
+                            if std::mem::replace(&mut files, now) != now {
+                                if let Some(b) = sh2.blob.get() {
+                                    b.file_row_came();
+                                }
+                            }
                             sh2.store_moved();
                         }
                         r = sd.changed() => if r.is_err() || *sd.borrow() { break },

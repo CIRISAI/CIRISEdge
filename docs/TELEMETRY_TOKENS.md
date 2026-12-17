@@ -96,6 +96,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_wire_owed_hold_on` | `src/mesh/wire/blob.rs` |
 | `blob_wire_owed_pull_held` | `src/mesh/wire/blob.rs` |
 | `blob_wire_owed_scan_coalesced` | `src/mesh/wire/blob.rs` |
+| `blob_wire_owed_scan_early` | `src/mesh/wire/blob.rs` |
 | `blob_wire_owed_scan_ran` | `src/mesh/wire/blob.rs` |
 | `blob_wire_pacer_refused` | `src/mesh/wire/blob.rs` |
 | `blob_wire_send_failed` | `src/mesh/wire/blob.rs` |
@@ -928,4 +929,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-919 tokens.
+920 tokens.

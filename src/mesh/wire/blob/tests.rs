@@ -2840,3 +2840,35 @@ async fn a_slow_receiver_that_sheds_still_completes_with_bounded_sheds() {
         "sheds are bounded by the pieces of the file: {sheds}"
     );
 }
+
+/// File rows nobody owes this node, ten a second for a minute: one early scan
+/// an interval, since the one before found nothing. Catches a scan per row.
+#[tokio::test(start_paused = true)]
+async fn file_rows_that_owe_nothing_take_one_early_scan_an_interval() {
+    let n = node(9, BlobWireConfig::default());
+    pass(60_000).await;
+    assert_eq!(n.count(OWED_SCAN_EARLY), 0, "no file row, no early scan");
+    for _ in 0..600 {
+        n.wire.file_row_came();
+        pass(100).await;
+    }
+    let early = n.count(OWED_SCAN_EARLY);
+    assert!((1..=3).contains(&early), "{early} early scans in a minute");
+}
+
+/// Files that are owed, ten a second for a minute, none of which can be had:
+/// the early scans have a share of each interval and no more.
+#[tokio::test(start_paused = true)]
+async fn file_rows_that_are_owed_take_a_bounded_share_of_early_scans() {
+    let n = node(9, BlobWireConfig::default());
+    n.store
+        .set_blob_row(row(1), &data(2, 600), Audience::Everyone, false);
+    n.store.set_owed(row(1), true);
+    pass(60_000).await;
+    for _ in 0..600 {
+        n.wire.file_row_came();
+        pass(100).await;
+    }
+    let early = n.count(OWED_SCAN_EARLY);
+    assert!((3..=9).contains(&early), "{early} early scans in a minute");
+}
