@@ -121,6 +121,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_group_left` | `src/mesh/wire/call.rs` |
 | `call_group_stranded` | `src/mesh/wire/call.rs` |
 | `call_group_unavailable` | `src/mesh/wire/call.rs` |
+| `call_group_went_on` | `src/mesh/wire/call.rs` |
 | `call_header_malformed` | `src/call/send.rs` |
 | `call_inner_open_failed` | `src/call/api.rs` |
 | `call_inner_seq_past_counter` | `src/call/inner.rs` |
@@ -956,4 +957,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-947 tokens.
+948 tokens.

@@ -294,6 +294,16 @@ pub mod doubles {
             }
         }
 
+        /// The branch `device` is on was decided against: the rows it holds say
+        /// so, and it has nothing else of the group's line.
+        pub fn went_on_without(&self, call: CallId, device: &str) {
+            if let Some(s) = self.lock().get(&call) {
+                if let Some(tx) = s.views.get(device) {
+                    tx.send_modify(|v| v.behind = true);
+                }
+            }
+        }
+
         /// A Commit without `member` is applied everywhere.
         pub fn remove(&self, call: CallId, member: &str) {
             if let Some(s) = self.lock().get_mut(&call) {

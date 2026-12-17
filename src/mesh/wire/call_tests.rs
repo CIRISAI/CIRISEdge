@@ -661,6 +661,33 @@ async fn a_forked_group_gives_the_call_no_key_until_a_branch_stands() {
     assert!(heard.iter().all(|f| f.epoch == 2));
 }
 
+/// A device let in on the branch that was decided against is told so by a name of
+/// its own, once, and its call is not ended: rows any member can write must not end
+/// it.
+///
+/// Would catch: a participant who hears nobody and is never told why; a name for
+/// every look at the group; a call ended on such a row.
+#[tokio::test(start_paused = true)]
+async fn a_device_on_the_losing_branch_is_told_that_the_call_went_on() {
+    let mut w = World::new(&["alice", "bob", "carol"]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.hub.went_on_without(CALL, "bob");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    for (i, want) in [(0, 0), (1, 1)] {
+        let seen = events(&w.nodes[i].wire).await;
+        let told = |f: fn(&WireEvent) -> bool| seen.iter().filter(|e| f(e)).count();
+        assert_eq!(
+            told(|e| matches!(e, WireEvent::GroupWentOn { .. })),
+            want,
+            "{seen:?}"
+        );
+        assert_eq!(told(|e| matches!(e, WireEvent::Ended(_))), 0, "{seen:?}");
+    }
+    assert_eq!(w.nodes[1].wire.count(token::GROUP_WENT_ON), 1);
+}
+
 /// Two removals, the second held before the first one's Commit. Each has its own
 /// two seconds: the Commit that realises the first does not end the second's, nor
 /// is the second cut short by the first.

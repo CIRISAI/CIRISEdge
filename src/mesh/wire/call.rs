@@ -188,6 +188,9 @@ pub mod token {
     pub const GROUP_LEFT: &str = "call_group_left";
     /// This device cannot follow the call group's line: the call ended.
     pub const GROUP_STRANDED: &str = "call_group_stranded";
+    /// The call group went on without this device, by the rows it holds
+    /// ([`super::WireEvent::GroupWentOn`]). The call is not ended.
+    pub const GROUP_WENT_ON: &str = "call_group_went_on";
     /// An attendee left no KeyPackage: it cannot be let in.
     pub const NO_KEY_PACKAGE: &str = "call_peer_has_no_key_package";
     /// A linked member is in another call: no leg.
@@ -394,6 +397,15 @@ pub enum WireEvent {
         /// The steps.
         steps: FirstSound,
     },
+    /// The call group went on without this device: two members committed at
+    /// once, and the branch this device is on was decided against. It hears
+    /// nobody of the other branch; a new call brings everybody together. Told
+    /// once. The call is not ended: the rows that say so are any member's to
+    /// write.
+    GroupWentOn {
+        /// When, on the node clock.
+        at_ms: u64,
+    },
     /// The call ended, with what it came to.
     Ended(Box<CallSummary>),
 }
@@ -405,6 +417,7 @@ impl WireEvent {
         match self {
             WireEvent::Waiting { at_ms, .. }
             | WireEvent::Started { at_ms }
+            | WireEvent::GroupWentOn { at_ms }
             | WireEvent::FirstSound { at_ms, .. }
             | WireEvent::Call { at_ms, .. } => *at_ms,
             WireEvent::Ended(s) => s.ended_at_ms,
@@ -796,6 +809,8 @@ struct Gate {
     other_call: HashSet<PeerRef>,
     /// Attendees whose KeyPackage was asked about.
     looked: HashSet<PeerRef>,
+    /// The host was told that the group went on without this device.
+    told_went_on: bool,
 }
 
 impl Gate {
@@ -1170,6 +1185,7 @@ impl CallWire {
             reach: None,
             other_call: HashSet::new(),
             looked: HashSet::new(),
+            told_went_on: false,
         };
         self.start(spec, gate)?;
         let mut g = lock(&self.shared.state);
@@ -1599,6 +1615,12 @@ impl CallWire {
         }
         if turn.end.is_some() {
             return Some(turn);
+        }
+        if v.behind && !std::mem::replace(&mut a.gate.told_went_on, true) {
+            self.shared.bump(token::GROUP_WENT_ON);
+            turn.events.push(WireEvent::GroupWentOn {
+                at_ms: self.shared.cfg.clock.now_ms(),
+            });
         }
         let keyed = v.keyed_epoch();
         let mine = Hello {
