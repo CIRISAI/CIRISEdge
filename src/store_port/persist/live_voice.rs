@@ -1033,12 +1033,9 @@ async fn voice_key_a_grant_signed_by_an_added_room_key_concludes_only_citing_its
     ))
     .await;
     let nodes = [&s.na, &s.nbob, &s.np];
-    // The phone's node is owned in the room by RK, under RK's own `iss`.
-    // (Persist reads the binding's author as the member: a binding RK signs
-    // with `iss` Alice's voice reads as standing through the voice's FIRST
-    // key, and the voice pass then hands the host an empty signer roster.)
-    let (bind_p, bind_p_node) =
-        in_room_binding(&s.rk, &s.rk.pen.iss, &s.np, &s.group, now_ms()).await;
+    // The phone's node is owned in the room by Alice's voice, RK signing for
+    // it, as Server's node signs it.
+    let (bind_p, bind_p_node) = in_room_binding(&s.rk, &s.va, &s.np, &s.group, now_ms()).await;
     for to in nodes {
         put_all(to, "the phone's in-room binding", &[&bind_p, &bind_p_node]).await;
     }
@@ -1047,17 +1044,12 @@ async fn voice_key_a_grant_signed_by_an_added_room_key_concludes_only_citing_its
         matches!(&standing, NodeStanding::Through { member: RoomMember::Member { identity, .. }, .. } if identity == &s.va),
         "the phone stands in the room through Alice's voice: {standing:?}"
     );
-    if let NodeStanding::Through {
-        member: RoomMember::Member { verifying_key, .. },
-        ..
-    } = &standing
-    {
-        let pk = CompositePublicKey::from_bytes(verifying_key).unwrap();
-        let k = ciris_verify_core::edition2::identity_ref(
-            &ciris_verify_core::edition2::thumbprint(&pk),
-        );
+    // `member` names the voice, so its `verifying_key` is the voice's first
+    // key; the key that owns the node is the binding's signer.
+    if let NodeStanding::Through { signing_key, .. } = &standing {
         assert_eq!(
-            k, s.rk.pen.iss,
+            signing_key.as_ref(),
+            Some(&s.rk.pen.iss),
             "the phone stands through RK: the voice pass's own room key"
         );
     } else {
@@ -1857,10 +1849,8 @@ async fn second_device_receipt(seeds: [u8; 8], net_seed: u64, binding_late: bool
     // The phone's key joins Alice's voice and owns the phone's node in the
     // room. The phone holds those rows; Bob's node holds none of them yet.
     let adds = phone_add(&s.p, &s.ra, &s.rk, &s.xk, &s.group, &s.head_a, s.base).await;
-    // RK owns the node under its own reference, as persist's second-device
-    // witness does (`tests/blob_gate_private_room.rs`): the gates read the keys
-    // a node holds a private room's content under from that row's author.
-    let (bind, bind_node) = in_room_binding(&s.rk, &s.rk.pen.iss, np, &s.group, now_ms()).await;
+    // RK binds the node speaking as Alice's voice, as Server's node signs it.
+    let (bind, bind_node) = in_room_binding(&s.rk, &s.va, np, &s.group, now_ms()).await;
     for st in adds.iter().chain([&bind, &bind_node]) {
         put_kept(np, "the phone's own rows", st).await;
     }
