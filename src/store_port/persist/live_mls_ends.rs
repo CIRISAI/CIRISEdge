@@ -163,10 +163,9 @@ async fn ends_rows_a_withdrawal_is_listed_ends_the_vouch_and_is_one_at_a_time() 
 
 /// The same for a person's second device.
 ///
-/// BLOCKED on persist 63.2 (`src/ask/mls.rs`, `uncited`): it keeps a
-/// withdrawal only where the signer equals the vouch's `author`. A second
-/// device signs as itself under its person's `author`, so its ask is listed to
-/// no committer, and nothing stops it signing a second one.
+/// It waits on persist's reading of a withdrawn vouch: persist lists the ask
+/// by the vouch's signer, and `mls_step` finds the list still empty for a
+/// second device.
 #[tokio::test]
 #[ignore = "persist c99cf889 `uncited` compares the withdrawal's signer, a device, with the vouch's author, a person"]
 async fn ends_rows_a_second_devices_withdrawal_is_listed_for_its_member() {

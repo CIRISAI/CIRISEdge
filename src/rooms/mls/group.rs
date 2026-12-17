@@ -650,11 +650,9 @@ struct AppliedCommit {
     leaves: Vec<[u8; 32]>,
     /// The device (the vouch signer) of every leaf of that tree, as the store's
     /// MLS readings take a tree (`MlsState::trees`, J11).
-    #[serde(default)]
     members: Vec<String>,
     /// The sha256 of every leaf's presented vouch in that tree, so the runtime
     /// can present every vouch the trees it states rest on (J11).
-    #[serde(default)]
     presentations: Vec<[u8; 32]>,
 }
 
@@ -708,7 +706,6 @@ struct EpochLedger {
     /// the window, or a foreign line), with the cause's byte; cleared once it
     /// applies a Commit by another committer that extends its line. A group
     /// that replaces this one starts without it.
-    #[serde(default)]
     sends_held: Option<u8>,
     creation: Option<GroupCreation>,
     /// CIRISEdge#697 (§4.3) — every Commit this node authored whose epoch is

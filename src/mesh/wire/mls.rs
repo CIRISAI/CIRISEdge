@@ -783,11 +783,8 @@ struct Intent {
     head: String,
     spends: Vec<String>,
     /// The withdrawals it follows.
-    #[serde(default)]
     follows: Vec<String>,
-    /// The instant the vouches' ends were read at, which the row states (0 in
-    /// a record kept before there was one: the instant it is signed at).
-    #[serde(default)]
+    /// The instant the vouches' ends were read at, which the row states.
     at: u64,
     welcomes: Vec<IntentWelcome>,
     welcome_mls: Option<String>,
@@ -3386,8 +3383,7 @@ impl MlsWire {
         }
         if intent.commit_row.is_none() {
             let rc = rc.ok_or_else(|| MlsWireError::State("an owed Commit is gone".into()))?;
-            self.place_commit(rt, g, intent, rc, &seat, now_world)
-                .await?;
+            self.place_commit(rt, g, intent, rc, &seat).await?;
         }
         let commit_row = row_of_hex(intent.commit_row.as_deref().unwrap_or_default())?;
         if let Some(rc) = rc {
@@ -3453,7 +3449,6 @@ impl MlsWire {
         intent: &mut Intent,
         rc: &RoomCommit,
         seat: &MlsSeat,
-        now_world: u64,
     ) -> Result<(), MlsWireError> {
         let gref = g.group_ref().clone();
         let statement: Arc<[u8]> = if let Some(s) = &intent.statement {
@@ -3481,7 +3476,7 @@ impl MlsWire {
                 group: gref.group_id()?,
                 call: gref.call_id(),
                 voice: seat.voice,
-                asserted_at_ms: if intent.at == 0 { now_world } else { intent.at },
+                asserted_at_ms: intent.at,
             };
             let st = self.rows.sign_commit(seat.signer.as_ref(), &req).await?;
             intent.statement = Some(b64(&st));
