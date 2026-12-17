@@ -2059,6 +2059,13 @@ impl CallWire {
             if let Some(hello) = Hello::decode(bytes) {
                 match hello {
                     Ok(h) => {
+                        // Its first word on this link: what this end said before
+                        // may have come when its call did not have the link yet
+                        // and is lost. Said once more; a member's hello is not
+                        // repeated otherwise.
+                        if rec.heard.is_none() {
+                            rec.said = None;
+                        }
                         rec.heard = Some(h);
                         rec.asks = !h.member;
                         drop(g);

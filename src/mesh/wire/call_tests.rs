@@ -923,7 +923,19 @@ async fn a_join_nobody_answers_ends_by_name_and_a_new_call_opens() {
     w.nodes[1].wire.join(w.spec(1)).await.unwrap();
     tokio::time::sleep(LET_IN_WITHIN.checked_sub(Duration::from_secs(1)).unwrap()).await;
     let ev = events(&w.nodes[1].wire).await;
-    assert_eq!(ev.len(), 1, "still waiting: {ev:?}");
+    assert!(
+        matches!(
+            ev[..],
+            [
+                WireEvent::Waiting { .. },
+                WireEvent::Call {
+                    event: CallEvent::Stranded,
+                    ..
+                }
+            ]
+        ),
+        "still waiting, and told that nobody is reached: {ev:?}"
+    );
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(matches!(
         events(&w.nodes[1].wire).await.last(),
