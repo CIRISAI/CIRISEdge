@@ -330,6 +330,13 @@ pub const OWED_SCAN_COALESCED: &str = "blob_wire_owed_scan_coalesced";
 /// An owed scan ran.
 pub const OWED_SCAN_RAN: &str = "blob_wire_owed_scan_ran";
 
+/// The host held the owed pulls back ([`Blobs::hold_owed`]).
+pub const OWED_HOLD_ON: &str = "blob_wire_owed_hold_on";
+/// The host let the owed pulls go on.
+pub const OWED_HOLD_OFF: &str = "blob_wire_owed_hold_off";
+/// A running owed pull ended because the host holds them back.
+pub const OWED_PULL_HELD: &str = "blob_wire_owed_pull_held";
+
 /// Which owed files a node pulls on its own, by size. A host's own pull is
 /// never bounded by this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -599,6 +606,8 @@ pub struct Blobs {
     me: PeerRef,
     /// The load ladder holds new pulls off (shared with the task).
     pulls_held: Arc<std::sync::atomic::AtomicBool>,
+    /// The host holds owed pulls back ([`Self::hold_owed`]).
+    owed_hold: Arc<watch::Sender<bool>>,
     events: Arc<std::sync::Mutex<Option<mpsc::Receiver<BlobEvent>>>>,
 }
 
@@ -608,6 +617,28 @@ impl Blobs {
     pub(crate) fn hold_pulls(&self, on: bool) {
         self.pulls_held
             .store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Hold back (`true`) or let go on (`false`) the pulls nobody asked for:
+    /// the files the store lists as owed. For a host whose disk runs short
+    /// (CIRISEdge#1154).
+    ///
+    /// While held, the owed list is not read and no owed pull starts. One that
+    /// runs ends, counted [`OWED_PULL_HELD`]; the chunks it stored stay, and
+    /// the next pull of the file goes on from them. A pull the host asked for,
+    /// or joined, is not touched. Letting go reads the owed list once. A call
+    /// that changes nothing does nothing. Not kept over a restart.
+    ///
+    /// It frees no space, and receipts for files already held are still signed.
+    pub fn hold_owed(&self, on: bool) {
+        self.owed_hold
+            .send_if_modified(|held| std::mem::replace(held, on) != on);
+    }
+
+    /// Whether the host holds owed pulls back ([`Self::hold_owed`]).
+    #[must_use]
+    pub fn owed_held(&self) -> bool {
+        *self.owed_hold.borrow()
     }
 
     /// Read `declared_len` bytes from `reader`, one store chunk at a time,
@@ -1157,6 +1188,7 @@ impl BlobWire {
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let cancel_tx = cmd_tx.clone();
         let pulls_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (owed_hold_tx, owed_hold) = watch::channel(false);
         let (ev_tx, ev_rx) = mpsc::channel(64);
         let blobs = Blobs {
             store: Arc::clone(&store),
@@ -1164,6 +1196,7 @@ impl BlobWire {
             publish_defer: Duration::from_millis(cfg.publish_defer_ms),
             me,
             pulls_held: Arc::clone(&pulls_held),
+            owed_hold: Arc::new(owed_hold_tx),
             events: Arc::new(std::sync::Mutex::new(Some(ev_rx))),
         };
         let mark_queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1172,6 +1205,8 @@ impl BlobWire {
             mark_queued: Arc::clone(&mark_queued),
             quiet: crate::mesh::pressure::never_quiet(),
             pulls_held,
+            owed_hold,
+            owed_held: false,
             serve: ServeBook::new(cfg.serve),
             pull: PullBook::new(cfg.pull.clone(), cfg.seed),
             store_jobs: cfg.store_jobs.max(1),
@@ -1344,6 +1379,7 @@ struct DiscSend {
 }
 
 /// The task that owns both books. See [`BlobWire::new`].
+#[allow(clippy::struct_excessive_bools)] // independent facts, not one state
 pub struct BlobWireTask {
     /// Pieces the inbox shed, noted for the puller.
     shed: ShedNotes,
@@ -1351,6 +1387,10 @@ pub struct BlobWireTask {
     quiet: watch::Receiver<bool>,
     /// The load ladder holds new pulls off.
     pulls_held: Arc<std::sync::atomic::AtomicBool>,
+    /// The host's switch for owed pulls ([`Blobs::hold_owed`]).
+    owed_hold: watch::Receiver<bool>,
+    /// The switch as this task last applied it.
+    owed_held: bool,
     /// A change mark waits in the inbox ([`BlobWire::store_changed`]).
     mark_queued: Arc<std::sync::atomic::AtomicBool>,
     serve: ServeBook,
@@ -1555,6 +1595,10 @@ impl BlobWireTask {
 
     /// Run until shutdown.
     pub async fn run(mut self) {
+        let mut owed_hold = self.owed_hold.clone();
+        let mut owed_hold_live = true;
+        let held = *owed_hold.borrow_and_update();
+        self.owed_hold_set(held);
         // The first scan: rows the store says are owed.
         self.start_owed_scan(true);
         let mut watch_quiet = self.quiet.clone();
@@ -1599,6 +1643,11 @@ impl BlobWireTask {
                     if let Some(d) = d {
                         self.piece_done(d);
                     }
+                }
+                r = owed_hold.changed(), if owed_hold_live => {
+                    owed_hold_live = r.is_ok();
+                    let on = *owed_hold.borrow_and_update();
+                    self.owed_hold_set(on);
                 }
                 r = watch_quiet.changed(), if quiet_live => {
                     if r.is_err() {
@@ -1898,6 +1947,11 @@ impl BlobWireTask {
             }
             BlobIn::Owed { rows, next } => {
                 self.scanning = false;
+                if self.owed_held {
+                    // Held since the scan began: the rows are still owed, and
+                    // the scan after the release reads them again.
+                    return;
+                }
                 self.owed_after = next;
                 for row in rows {
                     let p = self.pull_in(PullIn::Start {
@@ -2272,6 +2326,9 @@ impl BlobWireTask {
     /// first scan, a link-up) runs at once unless one is running. Each scan
     /// reads from where the last stopped.
     fn start_owed_scan(&mut self, now: bool) {
+        if self.owed_held {
+            return;
+        }
         let at = self.clock.now_ms();
         let early = self
             .owed_last_ms
@@ -2291,6 +2348,34 @@ impl BlobWireTask {
             after: self.owed_after,
             max_size: self.owed_max,
         });
+    }
+
+    /// The host holds the owed pulls back, or lets them go on
+    /// ([`Blobs::hold_owed`]).
+    fn owed_hold_set(&mut self, on: bool) {
+        if on == self.owed_held {
+            return;
+        }
+        self.owed_held = on;
+        self.count(if on { OWED_HOLD_ON } else { OWED_HOLD_OFF });
+        if !on {
+            self.start_owed_scan(true);
+            return;
+        }
+        self.owed_pending = false;
+        // The scan after the release reads the list from its start: the pulls
+        // ended here are behind where the last scan stopped.
+        self.owed_after = None;
+        let rows = self.pull.owed();
+        tracing::info!(
+            why = OWED_PULL_HELD,
+            pulls = rows.len(),
+            "blob pull: the host holds the pulls it did not ask for"
+        );
+        for row in rows {
+            self.count(OWED_PULL_HELD);
+            self.cancel_pull(row);
+        }
     }
 
     /// The store's mark moved: the parked pulls, the held wants, the owed list

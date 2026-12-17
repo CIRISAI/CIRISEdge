@@ -5,6 +5,7 @@
 //! frames and the pacer's sent units from one to the other. Time is tokio's
 //! paused clock.
 
+mod hold_tests;
 mod receipt_tests;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

@@ -7158,6 +7158,21 @@ impl MeshHandle {
         self.sh.blobs.get().cloned()
     }
 
+    /// Hold back (`true`) or let go on (`false`) the file pulls nobody asked
+    /// for ([`Blobs::hold_owed`], CIRISEdge#1154). Messages, calls and the
+    /// files a host opens go on. Nothing to hold without a `blob` config.
+    pub fn hold_owed(&self, on: bool) {
+        if let Some(b) = self.sh.blobs.get() {
+            b.hold_owed(on);
+        }
+    }
+
+    /// Whether the host holds those pulls back ([`Self::hold_owed`]).
+    #[must_use]
+    pub fn owed_held(&self) -> bool {
+        self.sh.blobs.get().is_some_and(Blobs::owed_held)
+    }
+
     /// The call wire: `join`, `end_call`, `publish_track`, `push_media`,
     /// `subscribe_track` and the rest. `None` without a `call` config.
     #[must_use]
