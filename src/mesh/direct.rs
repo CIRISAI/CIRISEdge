@@ -94,6 +94,14 @@ pub const SKIPPED_NO_STANDING: &str = "direct_skipped_no_standing";
 pub const RETRY_DROPPED_NO_STANDING: &str = "direct_retry_dropped_no_standing";
 /// A direct link retired because its peer lost standing (D9).
 pub const RETIRED_NO_STANDING: &str = "direct_link_retired_no_standing";
+/// A direct link retired because the store has not been able to say Yes for
+/// `waiting_max_ms`: not a No, so it is asked on and the link may return.
+pub const RETIRED_STANDING_WAITING: &str = "direct_link_retired_standing_waiting";
+/// A wait cut short because the store's answer about the peer turned to Yes.
+pub const WAKE_STANDING: &str = "direct_wake_standing";
+/// A wait cut short because the network changed at this end, or the peer came
+/// back on a new link (its own may have).
+pub const WAKE_NETWORK: &str = "direct_wake_network";
 /// A direct link retired because it stopped acking (D11).
 pub const RETIRED_STALLED: &str = "direct_link_retired_stalled";
 /// Proposing is on but there is no facilitator, so nothing is proposed (D14).
@@ -169,6 +177,14 @@ pub struct DirectConfig {
     pub standing_poll_ms: u64,
     /// How often a direct link's standing is read again.
     pub standing_recheck_ms: u64,
+    /// How long a direct link outlives its last Yes while the store answers
+    /// Waiting. The peer has the address already; this bounds how long it goes
+    /// on seeing it in use. Long enough for a missing row to come with any of
+    /// ten replication rounds, and for the store or its node to restart.
+    pub waiting_max_ms: u64,
+    /// The peers woken by one network change start within this of it, not all
+    /// in the same instant.
+    pub network_spread_ms: u64,
     /// How long the peer's transport refuses this node's proposals on a link
     /// after the peer proposed on it (leviculum's `PROPOSAL_COOLDOWN_MS`). A
     /// node that refused the peer's proposal waits this out, plus
@@ -200,6 +216,8 @@ impl Default for DirectConfig {
             standing_wait_ms: 4_000,
             standing_poll_ms: 250,
             standing_recheck_ms: 5_000,
+            waiting_max_ms: 300_000,
+            network_spread_ms: 3_000,
             peer_cooldown_ms: super::link::PEER_PROPOSAL_COOLDOWN_MS,
             max_peers: 4_096,
             max_links: 1_024,
@@ -331,6 +349,12 @@ pub enum DirectEvent {
         /// Now.
         now_ms: u64,
     },
+    /// The network changed under this node: another address, another NAT. What
+    /// failed on the old one says nothing about this one.
+    NetworkChanged {
+        /// Now.
+        now_ms: u64,
+    },
     /// The layer refused `propose_direct` (cooldown, busy).
     ProposeRefused {
         /// The link.
@@ -364,6 +388,7 @@ impl DirectEvent {
             | Self::Down { now_ms, .. }
             | Self::Standing { now_ms, .. }
             | Self::StandingChanged { now_ms, .. }
+            | Self::NetworkChanged { now_ms }
             | Self::ProposeRefused { now_ms, .. }
             | Self::StalledDirect { now_ms, .. }
             | Self::Tick { now_ms } => *now_ms,
@@ -544,14 +569,19 @@ struct Peer {
     phase: Phase,
     attempts: u32,
     last_failure: Option<DirectFailure>,
-    /// When the one free release of a closed link was last used.
+    /// When the one free start of this window was last used: a closed direct
+    /// link, a changed network. One per `retry_base_ms`, so neither a flapping
+    /// link nor a flapping network is proposed on every time.
     released_at: Option<u64>,
     /// When the peer last proposed to this node (its request arrived). The
     /// peer's transport refuses this node's proposals for its cooldown after.
     requested_at: Option<u64>,
-    /// The store's last answer about the peer, for [`DirectLinks::why`] only:
-    /// nothing is ever decided on it (D1, D5).
+    /// The store's last answer about the peer, for [`DirectLinks::why`] and to
+    /// see it turn. Nothing is proposed or accepted on it (D1, D5): a turn to
+    /// Yes only ends a wait, and the store is asked again first.
     last_answer: Option<Standing>,
+    /// The first Waiting after the last Yes. Only a Yes clears it.
+    waiting_since: Option<u64>,
     links: Vec<LinkHandle>,
     touch: u64,
 }
@@ -567,6 +597,9 @@ struct Link {
     /// The peer asked to take this link direct while its path was unknown
     /// here: its word that the link is forwarded.
     asked: bool,
+    /// When this node last proposed on the link: its transport refuses another
+    /// proposal for the same cooldown as the peer's.
+    proposed_at: Option<u64>,
 }
 
 struct Held {
@@ -586,6 +619,8 @@ pub struct DirectLinks {
     seq: u64,
     now: u64,
     next_recheck: Option<u64>,
+    /// When the network last changed.
+    network_at: Option<u64>,
 }
 
 const fn is_forwarded(p: PathKind) -> bool {
@@ -610,6 +645,7 @@ impl DirectLinks {
             seq: 0,
             now: 0,
             next_recheck: None,
+            network_at: None,
         }
     }
 
@@ -729,6 +765,7 @@ impl DirectLinks {
             DirectEvent::Down { link, .. } => self.down(link, &mut out),
             DirectEvent::Standing { peer, answer, .. } => self.standing(&peer, answer, &mut out),
             DirectEvent::StandingChanged { peer, .. } => self.standing_changed(peer, &mut out),
+            DirectEvent::NetworkChanged { .. } => self.network_changed(),
             DirectEvent::ProposeRefused { link, .. } => self.propose_refused(link, &mut out),
             DirectEvent::StalledDirect { link, .. } => self.stalled(link, &mut out),
         }
@@ -801,6 +838,7 @@ impl DirectLinks {
                 released_at: None,
                 requested_at: None,
                 last_answer: None,
+                waiting_since: None,
                 links: Vec::new(),
                 touch,
             },
@@ -885,6 +923,7 @@ impl DirectLinks {
                 guard_until: None,
                 escalation: false,
                 asked: false,
+                proposed_at: None,
             },
         );
         if let Some(p) = self.peers.get_mut(peer) {
@@ -910,8 +949,80 @@ impl DirectLinks {
             }
             return;
         }
-        if is_forwarded(path) && matches!(self.phase_of(peer), Some(Phase::Idle)) {
-            self.begin(peer, false, out);
+        if is_forwarded(path) {
+            match self.phase_of(peer) {
+                Some(Phase::Idle) => self.begin(peer, false, out),
+                // The peer is back on a new link: its network may have
+                // changed, which it has no other way to say.
+                Some(Phase::BackingOff { .. })
+                    if self.peers.get(peer).is_some_and(|p| p.links.len() == 1) =>
+                {
+                    self.fresh_start(peer);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // ---- early ends of a wait
+
+    /// When the peer may be proposed to on the link [`Self::begin`] would pick:
+    /// after this node's own cooldown on it.
+    fn cooled_at(&self, peer: &PeerRef) -> u64 {
+        self.peers
+            .get(peer)
+            .and_then(|p| {
+                p.links
+                    .iter()
+                    .filter(|l| self.movable(**l))
+                    .min_by_key(|l| l.0)
+            })
+            .and_then(|l| self.links.get(l)?.proposed_at)
+            .map_or(0, |t| {
+                t.saturating_add(self.cfg.peer_cooldown_ms)
+                    .saturating_add(COOLDOWN_MARGIN_MS)
+            })
+    }
+
+    /// End the peer's wait at `at`, or when this node's cooldown is over if
+    /// that is later. Never lengthens a wait.
+    fn wait_until(&mut self, peer: &PeerRef, at: u64) {
+        let at = at.max(self.cooled_at(peer));
+        if let Some(Phase::BackingOff { until }) = self.phase_of(peer) {
+            if at < until {
+                self.set_phase(peer, Phase::BackingOff { until: at });
+            }
+        }
+    }
+
+    /// The path to `peer` is not the one its failures were on: forget them and
+    /// try soon. Once per base window; a second change inside it is tried when
+    /// the window ends, so a network that flaps costs one punch a window.
+    fn fresh_start(&mut self, peer: &PeerRef) {
+        let (now, base) = (self.now, self.cfg.retry_base_ms);
+        if !matches!(self.phase_of(peer), Some(Phase::BackingOff { .. })) {
+            return;
+        }
+        let spread = self.next_rand() % self.cfg.network_spread_ms.max(1);
+        let Some(p) = self.peers.get_mut(peer) else {
+            return;
+        };
+        p.attempts = 0;
+        let from = match p.released_at {
+            Some(t) if now.saturating_sub(t) < base => t.saturating_add(base),
+            _ => {
+                p.released_at = Some(now);
+                now
+            }
+        };
+        self.wait_until(peer, from.saturating_add(spread));
+    }
+
+    fn network_changed(&mut self) {
+        self.network_at = Some(self.now);
+        let peers: Vec<PeerRef> = self.peers.keys().cloned().collect();
+        for p in peers {
+            self.fresh_start(&p);
         }
     }
 
@@ -1215,7 +1326,20 @@ impl DirectLinks {
         if !mine {
             return;
         }
+        // The network changed while the try ran: it failed on a path that is
+        // gone, which is no reason to wait out the hour of a failed punch.
+        let began = match self.phase_of(&peer) {
+            Some(Phase::Proposing { since, .. } | Phase::Accepting { since, .. }) => since,
+            _ => self.now,
+        };
+        let crossed = self.network_at.is_some_and(|t| t >= began);
         self.back_off(&peer, failure);
+        if crossed {
+            out.push(DirectAction::Count {
+                token: WAKE_NETWORK,
+            });
+            self.fresh_start(&peer);
+        }
     }
 
     fn back_off(&mut self, peer: &PeerRef, failure: DirectFailure) {
@@ -1313,10 +1437,27 @@ impl DirectLinks {
         let Some(phase) = self.phase_of(peer) else {
             return;
         };
+        let now = self.now;
+        let mut turned = false;
         if let Some(p) = self.peers.get_mut(peer) {
+            turned = answer == Standing::Yes
+                && matches!(p.last_answer, Some(Standing::No | Standing::Waiting));
             p.last_answer = Some(answer);
+            match answer {
+                Standing::Yes => p.waiting_since = None,
+                Standing::Waiting => {
+                    p.waiting_since.get_or_insert(now);
+                }
+                Standing::No => {}
+            }
         }
         match phase {
+            Phase::BackingOff { .. } if turned => {
+                out.push(DirectAction::Count {
+                    token: WAKE_STANDING,
+                });
+                self.wait_until(peer, now);
+            }
             Phase::Asking {
                 link,
                 retry,
@@ -1398,6 +1539,10 @@ impl DirectLinks {
     fn propose(&mut self, peer: &PeerRef, link: LinkHandle, out: &mut Vec<DirectAction>) {
         self.escalate(link, true, out);
         self.guard_on_for(link, out);
+        let now = self.now;
+        if let Some(l) = self.links.get_mut(&link) {
+            l.proposed_at = Some(now);
+        }
         out.push(DirectAction::Propose { link });
         self.set_phase(
             peer,
@@ -1442,6 +1587,8 @@ impl DirectLinks {
                     self.escalate(link, true, out);
                 }
             }
+            // Never a yes and never a lasting no: the link stays for
+            // `waiting_max_ms` (`pump_waiting`).
             Standing::Waiting => {}
             Standing::No => {
                 // A held request waits out its window (the peer may be joining
@@ -1480,13 +1627,15 @@ impl DirectLinks {
                 Phase::Asking { .. }
                 | Phase::Proposing { .. }
                 | Phase::Direct { .. }
-                | Phase::Accepting { .. } => {
+                | Phase::Accepting { .. }
+                | Phase::BackingOff { .. } => {
                     if !asked.contains(&p) {
                         asked.push(p.clone());
                         out.push(DirectAction::AskStanding { peer: p.clone() });
                     }
                 }
-                Phase::Yielding { .. } | Phase::BackingOff { .. } => {}
+                // It asks by itself when the yield ends.
+                Phase::Yielding { .. } => {}
             }
         }
     }
@@ -1589,6 +1738,7 @@ impl DirectLinks {
             }
         }
         self.pump_held(&mut asked, out);
+        self.pump_waiting(out);
         self.pump_recheck(&mut asked, out);
     }
 
@@ -1633,6 +1783,34 @@ impl DirectLinks {
         }
     }
 
+    /// A direct link whose last Yes is too long ago goes back to its relay. The
+    /// peer is asked about on, and proposed to again on a Yes.
+    fn pump_waiting(&mut self, out: &mut Vec<DirectAction>) {
+        let now = self.now;
+        let over: Vec<(PeerRef, LinkHandle)> = self
+            .peers
+            .iter()
+            .filter_map(|(k, p)| match p.phase {
+                Phase::Direct { link }
+                    if p.waiting_since
+                        .is_some_and(|t| now.saturating_sub(t) >= self.cfg.waiting_max_ms) =>
+                {
+                    Some((k.clone(), link))
+                }
+                _ => None,
+            })
+            .collect();
+        for (peer, link) in over {
+            self.escalate(link, false, out);
+            out.push(DirectAction::Retire {
+                link,
+                token: RETIRED_STANDING_WAITING,
+            });
+            // `Down` follows, and asks the store again.
+            self.set_phase(&peer, Phase::Idle);
+        }
+    }
+
     fn pump_recheck(&mut self, asked: &mut [PeerRef], out: &mut Vec<DirectAction>) {
         let direct: Vec<PeerRef> = self
             .peers
@@ -1663,6 +1841,9 @@ impl DirectLinks {
             }
         }
         for p in self.peers.values() {
+            if let (Phase::Direct { .. }, Some(t)) = (p.phase, p.waiting_since) {
+                note(t.saturating_add(self.cfg.waiting_max_ms));
+            }
             match p.phase {
                 Phase::Asking { reask_at, .. } => {
                     if let Some(t) = reask_at {

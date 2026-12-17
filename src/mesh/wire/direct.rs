@@ -131,7 +131,7 @@
 //! `answer_direct`, `retire_direct`, `set_escalation`, `set_upgrade_guard`.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -304,6 +304,7 @@ enum WireIn {
     StandingChanged {
         peer: Option<PeerRef>,
     },
+    NetworkChanged,
     ProposeRefused {
         link: LinkHandle,
     },
@@ -321,6 +322,8 @@ pub struct DirectWire {
     direct: Arc<AtomicUsize>,
     /// Woken for a standing change the full inbox could not take.
     missed: Arc<Notify>,
+    /// Set for a network change the full inbox could not take.
+    missed_network: Arc<AtomicBool>,
 }
 
 impl DirectWire {
@@ -339,12 +342,14 @@ impl DirectWire {
         let (tx, rx) = mpsc::channel(cfg.inbox.max(1));
         let direct = Arc::new(AtomicUsize::new(0));
         let missed = Arc::new(Notify::new());
+        let missed_network = Arc::new(AtomicBool::new(false));
         let wire = Self {
             tx: tx.clone(),
             layer: Arc::clone(&layer),
             count: Arc::clone(&count),
             direct: Arc::clone(&direct),
             missed: Arc::clone(&missed),
+            missed_network: Arc::clone(&missed_network),
         };
         let task = DirectWireTask {
             core: DirectLinks::new(cfg.core),
@@ -360,6 +365,7 @@ impl DirectWire {
             wake: None,
             direct,
             missed,
+            missed_network,
             quiet: crate::mesh::pressure::never_quiet(),
             paths: None,
             tracks: HashMap::new(),
@@ -481,6 +487,15 @@ impl DirectWire {
         }
     }
 
+    /// The network changed under this node: no peer waits out a failure of the
+    /// old one. Never lost, as [`Self::standing_changed`].
+    pub fn network_changed(&self) {
+        if !self.send(WireIn::NetworkChanged) {
+            self.missed_network.store(true, Ordering::Release);
+            self.missed.notify_one();
+        }
+    }
+
     /// Why `peer` is or is not direct now, from the task that decides it.
     /// `None` when the task has ended. This is the peer's identity link; a
     /// call's media link reports its own path in the call's gauges.
@@ -511,6 +526,7 @@ pub struct DirectWireTask {
     wake: Option<u64>,
     direct: Arc<AtomicUsize>,
     missed: Arc<Notify>,
+    missed_network: Arc<AtomicBool>,
     /// True while the node is suspended: no timer runs.
     quiet: watch::Receiver<bool>,
     paths: Option<PathSink>,
@@ -588,6 +604,9 @@ impl DirectWireTask {
                 },
                 () = self.missed.notified() => {
                     let now_ms = self.clock.now_ms();
+                    if self.missed_network.swap(false, Ordering::AcqRel) {
+                        self.feed(DirectEvent::NetworkChanged { now_ms });
+                    }
                     self.feed(DirectEvent::StandingChanged { peer: None, now_ms });
                 }
                 () = crate::mesh::pressure::sleep_unless_quiet(sleep, &self.quiet) => {
@@ -718,6 +737,7 @@ impl DirectWireTask {
             WireIn::StandingChanged { peer } => {
                 self.feed(DirectEvent::StandingChanged { peer, now_ms });
             }
+            WireIn::NetworkChanged => self.feed(DirectEvent::NetworkChanged { now_ms }),
             WireIn::ProposeRefused { link } => {
                 self.feed(DirectEvent::ProposeRefused { link, now_ms });
             }
@@ -1015,6 +1035,7 @@ fn retire_cause(token: &'static str) -> &'static str {
     match token {
         crate::mesh::direct::RETIRED_STALLED => "retired_stalled",
         crate::mesh::direct::RETIRED_NO_STANDING => "retired_no_standing",
+        crate::mesh::direct::RETIRED_STANDING_WAITING => "retired_standing_waiting",
         _ => "retired",
     }
 }

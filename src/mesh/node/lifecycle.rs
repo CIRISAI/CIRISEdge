@@ -357,6 +357,9 @@ impl MeshHandle {
                 now_ms: sh.clock.now_ms(),
             });
         }
+        if let Some(d) = &sh.direct {
+            d.network_changed();
+        }
         sh.life.kick.send_modify(|n| *n = n.wrapping_add(1));
     }
 

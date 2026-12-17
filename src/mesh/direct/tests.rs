@@ -1378,3 +1378,214 @@ fn why_names_the_side_and_the_reason_a_peer_is_not_direct() {
     d.on(attr(1, 1, true, FWD, 0));
     assert_eq!(d.why(&peer(1)), Some(NotDirect::NoFacilitator));
 }
+
+fn changed(p: u32, now_ms: u64) -> DirectEvent {
+    DirectEvent::StandingChanged {
+        peer: Some(peer(p)),
+        now_ms,
+    }
+}
+
+/// CIRISEdge#1149. Catches a peer left in the hour of a failed punch after its
+/// person accepted the contact: a turn to Yes ends the wait, as soon as this
+/// node's own transport takes another proposal, and the store is asked again
+/// before anything is proposed. An answer that was Yes all along ends nothing.
+#[test]
+fn a_turn_to_yes_ends_a_wait_and_an_unchanged_yes_does_not() {
+    let mut d = DirectLinks::new(cfg());
+    proposing(&mut d, 1, 1, 0);
+    fail_at(&mut d, 1, 1, DirectFailure::PunchFailed, 1_000);
+    let hour = until(&d, 1);
+    let a = d.on(changed(1, 2_000));
+    assert_eq!(asks(&a), vec![peer(1)], "a change is read in a wait too");
+    d.on(answer(1, Standing::Yes, 2_001));
+    assert_eq!(until(&d, 1), hour, "Yes before and Yes now: nothing turned");
+    d.on(changed(1, 3_000));
+    d.on(answer(1, Standing::No, 3_001));
+    assert_eq!(until(&d, 1), hour);
+    d.on(changed(1, 4_000));
+    let a = d.on(answer(1, Standing::Yes, 4_001));
+    assert_eq!(count(&a, WAKE_STANDING), 1);
+    assert!(proposes(&a).is_empty(), "never on the answer that woke it");
+    let cooled = d.cfg.peer_cooldown_ms + COOLDOWN_MARGIN_MS;
+    assert!(until(&d, 1) <= cooled + 10, "{}", until(&d, 1));
+    let a = d.on(tick(until(&d, 1)));
+    assert_eq!(asks(&a), vec![peer(1)]);
+    let a = d.on(answer(1, Standing::Yes, cooled + 100));
+    assert_eq!(proposes(&a), vec![h(1)]);
+}
+
+/// Catches a wait that is never shown to be one: from every phase a Waiting
+/// answer neither proposes nor accepts.
+#[test]
+fn a_waiting_answer_never_proposes_and_never_accepts() {
+    // Before a proposal, and again on every re-ask.
+    let mut d = DirectLinks::new(cfg());
+    d.on(attr(1, 1, true, FWD, 0));
+    let mut now = 1;
+    for _ in 0..200 {
+        let a = d.on(answer(1, Standing::Waiting, now));
+        assert!(proposes(&a).is_empty() && answers(&a).is_empty());
+        now = wake(&a).expect("it is asked again");
+        let a = d.on(tick(now));
+        assert!(proposes(&a).is_empty() && answers(&a).is_empty());
+    }
+    // On the peer's request.
+    let mut d = DirectLinks::new(cfg());
+    d.on(attr(1, 1, false, FWD, 0));
+    d.on(DirectEvent::Requested {
+        link: h(1),
+        now_ms: 10,
+    });
+    for t in (20..6_000).step_by(100) {
+        let mut a = d.on(answer(1, Standing::Waiting, t));
+        a.extend(d.on(tick(t)));
+        assert!(proposes(&a).is_empty());
+        assert!(answers(&a).iter().all(|(_, v)| *v == Verdict::NotYet));
+    }
+    // In a wait, after a No.
+    let mut d = DirectLinks::new(cfg());
+    proposing(&mut d, 1, 1, 0);
+    fail_at(&mut d, 1, 1, DirectFailure::PunchFailed, 1_000);
+    let hour = until(&d, 1);
+    d.on(answer(1, Standing::No, 2_000));
+    let a = d.on(answer(1, Standing::Waiting, 3_000));
+    assert!(proposes(&a).is_empty());
+    assert_eq!(until(&d, 1), hour, "a Waiting is no turn to Yes");
+}
+
+/// Catches a direct link that lives on for good on a store that can no longer
+/// say Yes, a clock that repeated questions, a lost path or a No restart, and a
+/// wait read as a No.
+#[test]
+fn a_direct_link_outlives_its_last_yes_by_the_bound_and_goes_under_its_own_name() {
+    let retired = |a: &[DirectAction]| -> Vec<&'static str> {
+        a.iter()
+            .filter_map(|x| match x {
+                DirectAction::Retire { token, .. } => Some(*token),
+                _ => None,
+            })
+            .collect()
+    };
+    let direct = || {
+        let mut d = DirectLinks::new(cfg());
+        proposing(&mut d, 1, 1, 0);
+        d.on(DirectEvent::Up {
+            link: h(1),
+            proposed: true,
+            now_ms: 100,
+        });
+        d
+    };
+    let max = cfg().waiting_max_ms;
+    let mut d = direct();
+    // The first Waiting starts the clock; none after it starts it again.
+    let mut t = 1_000;
+    while t < 1_000 + max {
+        let a = d.on(answer(1, Standing::Waiting, t));
+        assert!(retired(&a).is_empty(), "at {t}");
+        assert_eq!(d.state(&peer(1)), Some(PeerDirect::Direct));
+        d.on(changed(1, t + 1));
+        t += 4_999;
+    }
+    let a = d.on(tick(1_000 + max));
+    assert_eq!(retired(&a), [RETIRED_STANDING_WAITING]);
+    // Back on the relay it is asked about on, and not proposed on until Yes.
+    let now = 1_000 + max + 10;
+    let a = d.on(DirectEvent::Down {
+        link: h(1),
+        now_ms: now,
+    });
+    assert_eq!(asks(&a), vec![peer(1)]);
+    let a = d.on(answer(1, Standing::Waiting, now + 1));
+    assert!(proposes(&a).is_empty());
+    assert_eq!(d.why(&peer(1)), Some(NotDirect::StandingWaiting));
+    let a = d.on(answer(1, Standing::Yes, now + 2));
+    assert_eq!(proposes(&a), vec![h(1)]);
+
+    // A Yes in between clears the clock.
+    let mut d = direct();
+    d.on(answer(1, Standing::Waiting, 1_000));
+    d.on(answer(1, Standing::Yes, max));
+    d.on(answer(1, Standing::Waiting, max + 1_000));
+    assert!(retired(&d.on(tick(max + 2_000))).is_empty());
+    assert_eq!(
+        retired(&d.on(tick(max * 2 + 1_000))),
+        [RETIRED_STANDING_WAITING]
+    );
+
+    // A No is not waited out.
+    let mut d = direct();
+    d.on(answer(1, Standing::Waiting, 1_000));
+    let a = d.on(answer(1, Standing::No, 1_001));
+    assert_eq!(retired(&a), [RETIRED_NO_STANDING]);
+}
+
+/// Catches a node that moved to another network and waits out the failures of
+/// the old one, and one whose flapping network punches every time.
+#[test]
+fn a_network_change_ends_the_waits_once_per_window() {
+    let mut d = DirectLinks::new(cfg());
+    for p in 1..=20u32 {
+        proposing(&mut d, u64::from(p), p, 0);
+        fail_at(&mut d, u64::from(p), p, DirectFailure::PunchFailed, 1_000);
+    }
+    // Long after the cooldown of those proposals.
+    let t = 600_000;
+    d.on(DirectEvent::NetworkChanged { now_ms: t });
+    let spread = d.cfg.network_spread_ms;
+    let at: std::collections::BTreeSet<u64> = (1..=20).map(|p| until(&d, p)).collect();
+    assert!(at.iter().all(|u| (t..t + spread).contains(u)), "{at:?}");
+    assert!(at.len() > 10, "they do not all start together: {at:?}");
+    // The network flaps every second for ten minutes: peer 1 is proposed to
+    // once a window, and each proposal fails.
+    let (mut now, mut proposals) = (t, 0u32);
+    while now < t + 600_000 {
+        now += 1_000;
+        let mut a = d.on(DirectEvent::NetworkChanged { now_ms: now });
+        a.extend(d.on(tick(now)));
+        if asks(&a).contains(&peer(1)) {
+            let a = d.on(answer(1, Standing::Yes, now));
+            if proposes(&a).contains(&h(1)) {
+                proposals += 1;
+                d.on(DirectEvent::Failed {
+                    link: h(1),
+                    failure: DirectFailure::PunchFailed,
+                    proposed: true,
+                    now_ms: now,
+                });
+            }
+        }
+    }
+    assert!((8..=11).contains(&proposals), "{proposals} in ten windows");
+}
+
+/// Catches the far end of a network change waiting out its hour: it sees only
+/// that the peer is back on a new link. And a punch that the change itself
+/// broke being held against the new network.
+#[test]
+fn a_peer_back_on_a_new_link_and_a_try_the_change_broke_start_afresh() {
+    let mut d = DirectLinks::new(cfg());
+    proposing(&mut d, 1, 1, 0);
+    fail_at(&mut d, 1, 1, DirectFailure::PunchFailed, 1_000);
+    let t = 600_000;
+    d.on(DirectEvent::LinkClosed {
+        link: h(1),
+        now_ms: t,
+    });
+    d.on(attr(2, 1, true, FWD, t + 10));
+    assert!(until(&d, 1) < t + 10 + d.cfg.network_spread_ms);
+
+    let mut d = DirectLinks::new(cfg());
+    proposing(&mut d, 1, 1, 0);
+    d.on(DirectEvent::NetworkChanged { now_ms: 500 });
+    let a = d.on(DirectEvent::Failed {
+        link: h(1),
+        failure: DirectFailure::PunchFailed,
+        proposed: true,
+        now_ms: 1_000,
+    });
+    assert_eq!(count(&a, WAKE_NETWORK), 1);
+    let cooled = d.cfg.peer_cooldown_ms + COOLDOWN_MARGIN_MS;
+    assert!(until(&d, 1) <= cooled + 10, "{}", until(&d, 1));
+}
