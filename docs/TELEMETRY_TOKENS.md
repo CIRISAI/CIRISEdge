@@ -786,6 +786,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_group_id` | `src/rooms/mls/ids.rs` |
 | `mls_group_left` | `src/mesh/wire/mls.rs` |
 | `mls_group_not_of_room` | `src/rooms/mls/group.rs` |
+| `mls_group_state_unreadable` | `src/mesh/wire/mls.rs` |
 | `mls_group_stranded` | `src/rooms/mls/group.rs` |
 | `mls_join_row_mark_dropped` | `src/mesh/wire/mls.rs` |
 | `mls_join_row_not_placed` | `src/mesh/wire/mls.rs` |
@@ -808,6 +809,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_key_package_vouch_waiting` | `src/mesh/wire/mls.rs` |
 | `mls_key_package_welcome_key_length` | `src/store_port/mls.rs` |
 | `mls_leaf_refused` | `src/rooms/mls/leaf.rs` |
+| `mls_leaf_state_unreadable` | `src/mesh/wire/mls.rs` |
 | `mls_node_keys` | `src/rooms/mls/tree_keys.rs` |
 | `mls_node_kid` | `src/store_port/persist/mls.rs` |
 | `mls_outbox_replayed` | `src/mesh/wire/mls.rs` |
@@ -941,4 +943,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-932 tokens.
+934 tokens.

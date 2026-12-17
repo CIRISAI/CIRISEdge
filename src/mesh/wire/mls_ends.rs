@@ -45,10 +45,13 @@ pub const MLS_ASK_PUT_NOT_KEPT: &str = "mls_ask_put_not_kept";
 
 /// This device's ask in a room, from before its first step until a Welcome
 /// answers it.
-const NS_ASK: &str = "mls/__wire__/ask";
+pub(super) const NS_ASK: &str = "mls/__wire__/ask";
 /// A device that asked and is not back in the tree, by room and device: its
 /// withdrawn vouch row and its member.
 const NS_ASKED: &str = "mls/__wire__/asked";
+/// The rooms whose group's kept state did not read, until this device is back
+/// in the group.
+const NS_LOST: &str = "mls/__wire__/lost";
 
 /// A KeyPackage that passed both checks at use, for an Add.
 pub(super) struct Added {
@@ -116,6 +119,9 @@ impl EndsRt {
 /// This device's ask, as kept.
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub(super) struct AskRec {
+    /// The device asking: the key that signed the vouch, which alone
+    /// withdraws it.
+    device: String,
     /// The vouch it withdraws.
     old: String,
     /// The fresh KeyPackage's row.
@@ -736,6 +742,7 @@ impl MlsWire {
             .list(NS_WELCOME_KEY, &room_key(room, ""))
             .await
             .map_err(state)?;
+        let lost = self.kv.get(NS_LOST, room.as_bytes()).await.map_err(state)?;
         let Some(r) = rt.rooms.get_mut(room) else {
             return Ok(());
         };
@@ -745,19 +752,23 @@ impl MlsWire {
                 r.welcome_keys.entry(member).or_insert(key);
             }
         }
+        r.lost = lost.is_some();
         if r.ask.is_none() {
+            let me = r.seat.as_ref().map(|s| s.signer.pen().device);
             r.ask = own
-                .map(|v| serde_json::from_slice(&v))
-                .transpose()
-                .map_err(|e| MlsWireError::State(e.to_string()))?;
+                .and_then(|v| {
+                    serde_json::from_slice::<AskRec>(&v)
+                        .inspect_err(|_| self.bump(MLS_LEAF_STATE_UNREADABLE))
+                        .ok()
+                })
+                .filter(|a| me.as_ref() == Some(&a.device));
         }
         for (k, v) in asked {
             let device = String::from_utf8_lossy(&k[room.len() + 1..]).into_owned();
             if let Ok((vouch, member)) = serde_json::from_slice::<(String, String)>(&v) {
-                r.ends
-                    .asked
-                    .entry(device)
-                    .or_insert((row_of_hex(&vouch)?, member));
+                if let Ok(vouch) = row_of_hex(&vouch) {
+                    r.ends.asked.entry(device).or_insert((vouch, member));
+                }
             }
         }
         Ok(())
@@ -933,6 +944,7 @@ impl MlsWire {
             return Ok(None);
         }
         let rec = AskRec {
+            device: pen.device.clone(),
             old: b64(old.as_bytes()),
             ..AskRec::default()
         };
@@ -999,6 +1011,120 @@ impl MlsWire {
             }
         }
         false
+    }
+
+    // ---- a group whose kept state does not read ---------------------------
+
+    /// The room's chat group as held. A kept state this build cannot read
+    /// counts as none ([`Self::lose_group`]); a store that does not answer, and
+    /// a leaf the door has not read, stay errors and are asked again.
+    pub(super) async fn held_chat(
+        &self,
+        rt: &mut Rt,
+        room: &str,
+    ) -> Result<Option<RoomGroup>, MlsWireError> {
+        let chat = GroupRef::Chat {
+            room: room.to_owned(),
+        };
+        match self.groups.open_existing(&chat).await {
+            Err(e) if e.is_unreadable_state() => {
+                self.lose_group(rt, room, &e.to_string()).await?;
+                Ok(None)
+            }
+            read => Ok(read?),
+        }
+    }
+
+    /// Drop the room's kept group. The mark is written first: a stop in between
+    /// finds the state unreadable again.
+    pub(super) async fn lose_group(
+        &self,
+        rt: &mut Rt,
+        room: &str,
+        why: &str,
+    ) -> Result<(), MlsWireError> {
+        self.kv
+            .put(NS_LOST, room.as_bytes(), b"1")
+            .await
+            .map_err(|e| MlsWireError::State(e.to_string()))?;
+        self.groups
+            .discard(&GroupRef::Chat {
+                room: room.to_owned(),
+            })
+            .await?;
+        if let Some(r) = rt.rooms.get_mut(room) {
+            r.lost = true;
+        }
+        self.bump(MLS_GROUP_STATE_UNREADABLE);
+        tracing::warn!(
+            token = MLS_GROUP_STATE_UNREADABLE,
+            error = %why,
+            "the kept state of a room's group does not read; it counts as none and \
+             this device asks to be added again"
+        );
+        Ok(())
+    }
+
+    /// This device holds the room's group again.
+    pub(super) async fn not_lost(&self, rt: &mut Rt, room: &str) {
+        let Some(r) = rt.rooms.get_mut(room).filter(|r| r.lost) else {
+            return;
+        };
+        r.lost = false;
+        if self.kv.delete(NS_LOST, room.as_bytes()).await.is_err() {
+            self.bump(MLS_WIRE_STORE_UNAVAILABLE);
+        }
+    }
+
+    /// Whether the store holds a Commit of the room's chat group: then the
+    /// group has, or had, another member.
+    pub(super) async fn has_commits(&self, room: &str) -> Result<bool, MlsWireError> {
+        let page = self
+            .store
+            .mls_commits_after(room, MlsGroupSel::Chat, None)
+            .await?;
+        Ok(!page.items.is_empty())
+    }
+
+    /// Bring this device back into a group whose state it lost: it asks to be
+    /// added again under the vouch its leaf has. A group with no Commit was
+    /// this device's alone, with nobody to ask: it is founded again.
+    ///
+    /// A device that kept neither its leaf nor a KeyPackage's material cannot
+    /// say which vouch it withdraws. It offers fresh packages and comes back
+    /// when a member adds it, at the latest after that vouch lapsed.
+    pub(super) async fn back_from_lost(
+        &self,
+        rt: &mut Rt,
+        room: &str,
+        now_world: u64,
+    ) -> Result<(), MlsWireError> {
+        if !rt.rooms.get(room).is_some_and(|r| r.lost) {
+            return Ok(());
+        }
+        if !self.has_commits(room).await? {
+            let leaf = self.ensure_leaf(rt, room, now_world).await?;
+            let chat = GroupRef::Chat {
+                room: room.to_owned(),
+            };
+            let g = self
+                .groups
+                .open(&chat, &leaf.presentation, &leaf.signer)
+                .await?;
+            g.set_standing(Arc::clone(&self.standing) as _).await;
+            let epoch = g.epoch().await;
+            self.not_lost(rt, room).await;
+            rt.events.push(MlsOut::Epoch { group: chat, epoch });
+            return Ok(());
+        }
+        if let Some(r) = rt.rooms.get_mut(room) {
+            r.ends.ask_wanted = r.ask.is_none();
+        }
+        let no_leaf = rt.rooms.get(room).is_some_and(|r| r.leaf.is_none());
+        if self.drive_ask(rt, room, now_world).await? || no_leaf {
+            self.keep_pool(rt, room, now_world).await?;
+        }
+        Ok(())
     }
 
     /// This device's leaf is out of `gref`: it asks to be added again where it

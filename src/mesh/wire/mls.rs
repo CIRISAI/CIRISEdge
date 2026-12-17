@@ -236,6 +236,12 @@ pub const MLS_WELCOME_PUT_NOT_KEPT: &str = "mls_welcome_put_not_kept";
 /// A room's round ended on an error (the store, the sealed store, the
 /// group): it is run again on the next round.
 pub const MLS_ROOM_ROUND_FAILED: &str = "mls_room_round_failed";
+/// The kept state of a room's group does not read: it counts as none, and this
+/// device asks to be added again. Counted and logged once per loss.
+pub const MLS_GROUP_STATE_UNREADABLE: &str = "mls_group_state_unreadable";
+/// The kept own leaf, or the kept ask, of a room does not read: it counts as
+/// none.
+pub const MLS_LEAF_STATE_UNREADABLE: &str = "mls_leaf_state_unreadable";
 /// A Commit row refused for good (the door's final refusals, the decode, MLS):
 /// it is not fed again. Counted once.
 pub const MLS_COMMIT_APPLY_FAILED: &str = "mls_commit_apply_failed";
@@ -571,6 +577,8 @@ pub enum MlsWireError {
 /// The own leaf of a seat: its signer and the vouch that names it.
 #[derive(Clone)]
 struct SeatLeaf {
+    /// The device whose key signed the vouch: only that key withdraws it.
+    device: String,
     signer: SignatureKeyPair,
     presentation: LeafPresentation,
     vouch_row: RowId,
@@ -587,6 +595,7 @@ impl SeatLeaf {
 
 #[derive(Serialize, Deserialize)]
 struct SeatLeafRec {
+    device: String,
     signer: String,
     presentation: String,
     vouch_row: String,
@@ -652,6 +661,9 @@ struct RoomRt {
     held: bool,
     /// The ends of other leaves' vouches, as last read.
     ends: EndsRt,
+    /// The group's kept state did not read and was dropped; this device is not
+    /// back in the group yet.
+    lost: bool,
     /// This device's ask to be added again, begun and not answered.
     ask: Option<AskRec>,
     /// The Commits of the Welcomes this device read while asking and could not
@@ -996,17 +1008,25 @@ impl MlsWire {
         now_world: u64,
     ) -> Result<(), MlsWireError> {
         let mut rt = self.rt.lock().await;
-        let leaf = self.load_leaf(room).await?;
+        let device = seat.signer.pen().device;
+        let leaf = self.load_leaf(room, &device).await?;
         let r = rt.rooms.entry(room.to_owned()).or_default();
+        // Another device key than before in this room: what the earlier one
+        // vouched for is not this one's to present or withdraw.
+        if r.seat
+            .as_ref()
+            .is_some_and(|s| s.signer.pen().device != device)
+        {
+            r.leaf = None;
+            r.fresh_leaf = None;
+            r.ask = None;
+        }
         r.seat = Some(seat);
         if r.leaf.is_none() {
             r.leaf = leaf;
         }
         self.load_asks(&mut rt, room).await?;
-        let chat = GroupRef::Chat {
-            room: room.to_owned(),
-        };
-        if let Some(g) = self.groups.open_existing(&chat).await? {
+        if let Some(g) = self.held_chat(&mut rt, room).await? {
             g.set_standing(Arc::clone(&self.standing) as _).await;
             self.replay(&mut rt, &g, now_world).await;
         }
@@ -1020,6 +1040,12 @@ impl MlsWire {
     /// No seat; the own leaf; the group.
     pub async fn start_chat_group(&self, room: &str, now_world: u64) -> Result<u64, MlsWireError> {
         let mut rt = self.rt.lock().await;
+        if rt.rooms.get(room).is_some_and(|r| r.lost) && self.has_commits(room).await? {
+            return Err(MlsWireError::State(
+                "the room has a group: this device lost its state and asks to be added again"
+                    .into(),
+            ));
+        }
         let leaf = self.ensure_leaf(&mut rt, room, now_world).await?;
         let chat = GroupRef::Chat {
             room: room.to_owned(),
@@ -1030,6 +1056,7 @@ impl MlsWire {
             .await?;
         g.set_standing(Arc::clone(&self.standing) as _).await;
         let epoch = g.epoch().await;
+        self.not_lost(&mut rt, room).await;
         rt.events.push(MlsOut::Epoch { group: chat, epoch });
         Ok(epoch)
     }
@@ -1240,7 +1267,10 @@ impl MlsWire {
         let chat = GroupRef::Chat {
             room: room.to_owned(),
         };
-        let Some(g) = self.groups.open_existing(&chat).await? else {
+        let Some(g) = self.held_chat(rt, room).await? else {
+            if reads {
+                self.back_from_lost(rt, room, now_world).await?;
+            }
             return Ok(());
         };
         if rt.rooms.get(room).is_some_and(|r| r.left) {
@@ -1300,8 +1330,8 @@ impl MlsWire {
         // join row (placed above) until its line is extended by another
         // committer (CC pre16 5.1); its pool is kept.
         if g.sends_held().await.is_none() {
-            if reads {
-                self.replay(rt, &g, now_world).await;
+            if reads && self.replay(rt, &g, now_world).await {
+                return Ok(());
             }
             // A device that asked to be added again makes no Commit: its
             // vouch is withdrawn.
@@ -1325,7 +1355,11 @@ impl MlsWire {
 
     // ---- the own leaf ---------------------------------------------------
 
-    async fn load_leaf(&self, room: &str) -> Result<Option<SeatLeaf>, MlsWireError> {
+    /// The kept leaf of `room`, where `device` vouched for it. One that does
+    /// not read is taken from the newest KeyPackage material of the room, which
+    /// carries the same signer and vouch; its term is not kept there, so it is
+    /// renewed at once.
+    async fn load_leaf(&self, room: &str, device: &str) -> Result<Option<SeatLeaf>, MlsWireError> {
         let Some(v) = self
             .kv
             .get(NS_LEAF, room.as_bytes())
@@ -1334,19 +1368,72 @@ impl MlsWire {
         else {
             return Ok(None);
         };
-        let rec: SeatLeafRec =
-            serde_json::from_slice(&v).map_err(|e| MlsWireError::State(e.to_string()))?;
+        let read = || -> Result<SeatLeaf, MlsWireError> {
+            let rec: SeatLeafRec =
+                serde_json::from_slice(&v).map_err(|e| MlsWireError::State(e.to_string()))?;
+            Ok(SeatLeaf {
+                device: rec.device,
+                signer: leaf_signer_from_bytes(&unb64(&rec.signer)?)?,
+                presentation: LeafPresentation::new(unb64(&rec.presentation)?),
+                vouch_row: row_of_hex(&rec.vouch_row)?,
+                valid_from: rec.valid_from,
+                valid_until: rec.valid_until,
+            })
+        };
+        match read() {
+            Ok(leaf) => Ok(Some(leaf).filter(|l| l.device == device)),
+            Err(e) => {
+                self.bump(MLS_LEAF_STATE_UNREADABLE);
+                tracing::warn!(
+                    token = MLS_LEAF_STATE_UNREADABLE,
+                    error = %e,
+                    "the kept leaf of a room does not read; it counts as none"
+                );
+                let leaf = self.leaf_of_material(room, device).await?;
+                if let Some(l) = &leaf {
+                    self.save_leaf(room, l).await?;
+                }
+                Ok(leaf)
+            }
+        }
+    }
+
+    async fn leaf_of_material(
+        &self,
+        room: &str,
+        device: &str,
+    ) -> Result<Option<SeatLeaf>, MlsWireError> {
+        let kept = self
+            .kv
+            .list(NS_KP, &kp_key(room, &RowId([0; 32]))[..=room.len()])
+            .await
+            .map_err(|e| MlsWireError::State(e.to_string()))?;
+        let newest = kept
+            .iter()
+            .filter_map(|(_, b)| {
+                let (_, at, rest) = material_read(b)?;
+                Some((at, key_material_from_bytes(rest).ok()?))
+            })
+            .max_by_key(|(at, _)| *at);
+        let Some((_, m)) = newest else {
+            return Ok(None);
+        };
+        let Some((_, vouch_row)) = self.store.id_of(m.presentation.as_bytes()).await? else {
+            return Ok(None);
+        };
         Ok(Some(SeatLeaf {
-            signer: leaf_signer_from_bytes(&unb64(&rec.signer)?)?,
-            presentation: LeafPresentation::new(unb64(&rec.presentation)?),
-            vouch_row: row_of_hex(&rec.vouch_row)?,
-            valid_from: rec.valid_from,
-            valid_until: rec.valid_until,
+            device: device.to_owned(),
+            signer: m.signer,
+            presentation: m.presentation,
+            vouch_row,
+            valid_from: 0,
+            valid_until: 0,
         }))
     }
 
     async fn save_leaf(&self, room: &str, leaf: &SeatLeaf) -> Result<(), MlsWireError> {
         let rec = SeatLeafRec {
+            device: leaf.device.clone(),
             signer: b64(&leaf_signer_to_bytes(&leaf.signer)?),
             presentation: b64(leaf.presentation.as_bytes()),
             vouch_row: row_hex(&leaf.vouch_row),
@@ -1397,6 +1484,7 @@ impl MlsWire {
         self.note_vouch_row(rt, presentation.as_bytes(), vouch_row)
             .await;
         Ok(SeatLeaf {
+            device: seat.signer.pen().device,
             signer,
             presentation,
             vouch_row,
@@ -2617,6 +2705,7 @@ impl MlsWire {
             r.left = false;
         }
         self.ask_over(rt, room).await;
+        self.not_lost(rt, room).await;
         g.set_standing(Arc::clone(&self.standing) as _).await;
         if flag == 0 {
             let _ = self.kv.delete(NS_KP, k).await;
@@ -3310,15 +3399,22 @@ impl MlsWire {
     }
 
     /// Place every Commit and Welcome the group still owes (after a restart, or
-    /// a put that waited).
-    async fn replay(&self, rt: &mut Rt, g: &RoomGroup, now_world: u64) {
+    /// a put that waited). `true`: the group is dropped ([`Self::lose_group`]).
+    /// It owed a Commit whose record does not read, and nothing else says what
+    /// that row must state, so the group could never make another.
+    async fn replay(&self, rt: &mut Rt, g: &RoomGroup, now_world: u64) -> bool {
         let Ok(list) = self.kv.list(NS_INTENT, g.slot().as_bytes()).await else {
-            return;
+            return false;
         };
+        let mut unreadable = false;
+        let mut read: HashSet<u64> = HashSet::new();
         for (k, v) in list {
             let Ok(intent) = serde_json::from_slice::<Intent>(&v) else {
+                let _ = self.kv.delete(NS_INTENT, &k).await;
+                unreadable = true;
                 continue;
             };
+            read.insert(intent.epoch);
             let owed = g
                 .unplaced_commits()
                 .await
@@ -3342,6 +3438,16 @@ impl MlsWire {
             self.bump(MLS_OUTBOX_REPLAYED);
             self.place(rt, g, intent, owed.as_ref(), now_world).await;
         }
+        let orphan = unreadable
+            && g.unplaced_commits()
+                .await
+                .iter()
+                .any(|c| !read.contains(&c.epoch()));
+        orphan
+            && self
+                .lose_group(rt, g.group_ref().room(), "an owed Commit's record")
+                .await
+                .is_ok()
     }
 
     /// Put the Commit row (keeping its signed statement first), mark it placed,

@@ -1389,6 +1389,17 @@ pub(crate) async fn seated(w: &World, others: &[&str]) -> (Node, Vec<Node>) {
     (a, out)
 }
 
+/// Every record `kv` keeps of the room's chat group, made unreadable.
+pub(crate) async fn break_group_state(kv: &MemoryRoomStateStore) {
+    let slot = GroupRef::Chat { room: room() }.slot().unwrap();
+    let ns = format!("mls/{slot}/group_state");
+    let kept = kv.list(&ns, b"").await.unwrap();
+    assert!(!kept.is_empty(), "a group was kept");
+    for (k, _) in kept {
+        kv.put(&ns, &k, b"unreadable").await.unwrap();
+    }
+}
+
 // ---- joining ------------------------------------------------------------
 
 /// Would catch: a runtime that makes no Commit for a seated joiner, or a

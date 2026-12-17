@@ -396,6 +396,29 @@ pub enum RoomGroupError {
 }
 
 impl RoomGroupError {
+    /// Whether a group's KEPT state is what cannot be read: bytes that do not
+    /// decode, or a part of the snapshot that is missing. Asking again answers
+    /// the same. Never a store that did not answer, nor a leaf the door has
+    /// not read yet or refuses: those say nothing about the bytes.
+    #[must_use]
+    pub fn is_unreadable_state(&self) -> bool {
+        matches!(
+            self,
+            Self::SnapshotMagic
+                | Self::SnapshotVersion(_)
+                | Self::SnapshotMalformed(_)
+                | Self::HeadMalformed(_)
+                | Self::HeadDangling(_)
+                | Self::GroupMissing(_)
+                | Self::SignerMissing(_)
+                | Self::LedgerMalformed(_)
+                | Self::MemberJoinsMissing(_)
+                | Self::Store(RoomStateError::Codec(_))
+        )
+    }
+}
+
+impl RoomGroupError {
     /// The edge token a refusal is counted under, for the refusals that have one.
     #[must_use]
     pub fn token(&self) -> Option<&'static str> {
@@ -2821,7 +2844,7 @@ async fn load_inner(
 
     let group_id = gref.mls_id()?;
     let group = MlsGroup::load(provider.storage(), &group_id)
-        .map_err(|e| RoomGroupError::ApplyFailed(format!("MlsGroup::load: {e:?}")))?
+        .map_err(|e| RoomGroupError::SnapshotMalformed(format!("MlsGroup::load: {e:?}")))?
         .ok_or_else(|| RoomGroupError::GroupMissing(room_id.to_string()))?;
 
     // The own-leaf signature key is the lookup key for the stored
@@ -4528,6 +4551,20 @@ impl RoomGroups {
         Ok(handle)
     }
 
+    /// Forget everything kept for `group`, in memory and at rest: for a state
+    /// this build cannot read ([`RoomGroupError::is_unreadable_state`]). No
+    /// epoch of it is used again; the device comes back by a new Add.
+    ///
+    /// # Errors
+    /// A store fault (what was not deleted is deleted by the next call).
+    pub async fn discard(&self, group: &GroupRef) -> Result<(), RoomGroupError> {
+        let slot = group.slot()?;
+        let mut live = self.live.lock().await;
+        live.remove(&slot);
+        self.store.forget_room(&slot).await?;
+        Ok(())
+    }
+
     /// Drop the in-memory handle for `room_id` without touching
     /// its persisted state — the next [`Self::open`] reloads from the
     /// KV. Used by tests to simulate a process restart; also useful
@@ -5750,6 +5787,28 @@ mod tests {
     async fn load_returns_none_for_an_unknown_community() {
         let store = open_store();
         assert!(t_load(store, "never-created", 4).await.unwrap().is_none());
+    }
+
+    /// Would catch: a store that did not answer, or a leaf the door has not
+    /// read yet, taken for a broken state and thrown away.
+    #[test]
+    fn only_bytes_that_do_not_read_count_as_an_unreadable_state() {
+        for e in [
+            RoomGroupError::SnapshotMagic,
+            RoomGroupError::HeadMalformed("x".into()),
+            RoomGroupError::LedgerMalformed("x".into()),
+            RoomGroupError::Store(RoomStateError::Codec("x".into())),
+        ] {
+            assert!(e.is_unreadable_state(), "{e}");
+        }
+        for e in [
+            RoomGroupError::LeafWaiting,
+            RoomGroupError::HeadNotPlaced,
+            RoomGroupError::ApplyFailed("x".into()),
+            RoomGroupError::Store(RoomStateError::Store(StoreFault("x".into()))),
+        ] {
+            assert!(!e.is_unreadable_state(), "{e}");
+        }
     }
 
     #[tokio::test]

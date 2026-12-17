@@ -758,3 +758,113 @@ async fn ends_an_ask_only_a_lost_commit_names_is_answered_by_the_next_committer(
     same_secret(&a, &b).await;
     same_secret(&a, &c).await;
 }
+
+// ---- a kept state that does not read ----------------------------------------
+
+/// Rounds of `out` (first) and `others` until an ask is answered and read.
+async fn rounds(out: &Node, others: &[&Node]) {
+    for at in [0, 60_000, 120_000] {
+        out.tick(at).await;
+        for n in others {
+            n.tick(at).await;
+        }
+    }
+    out.tick(121_000).await;
+}
+
+/// The group's kept state does not read after a restart: it counts as none,
+/// told once; carol withdraws the vouch her lost leaf had, and one Commit
+/// replaces that leaf. Would catch: a seat that is not installed; a room whose
+/// every round fails; a second group founded beside the one the others hold; an
+/// epoch of the lost state used again.
+#[tokio::test]
+async fn ends_a_device_whose_group_state_does_not_read_asks_and_comes_back() {
+    let w = world();
+    let (a, b, mut c) = three(&w).await;
+    let old = w.last_vouch_of("carol");
+    break_group_state(&c.kv).await;
+    w.restart(&mut c, MlsVoice::Public).await;
+    assert!(c.chat().await.is_none(), "it counts as none");
+    c.wire
+        .start_chat_group(&room(), NOW)
+        .await
+        .expect_err("the others hold a group");
+    rounds(&c, &[&a, &b]).await;
+    assert_eq!(c.wire.counted(MLS_GROUP_STATE_UNREADABLE), 1);
+    assert_eq!(c.wire.counted(MLS_ROOM_ROUND_FAILED), 0);
+    let asks = withdrawals_of(&w, "carol");
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0].1, old, "the vouch of the leaf she lost");
+    assert_eq!(a.members().await, ["alice", "bob", "carol"]);
+    same_secret(&a, &c).await;
+    same_secret(&a, &b).await;
+    // Back in the group, a restart asks for nothing.
+    w.restart(&mut c, MlsVoice::Public).await;
+    c.tick(180_000).await;
+    assert_eq!(withdrawals_of(&w, "carol").len(), 1);
+    same_secret(&a, &c).await;
+}
+
+/// The own leaf and an ask do not read either. The vouch is read from a kept
+/// KeyPackage's material. Would catch: a seat refused for either record, or a
+/// device that can name no vouch and is never added back.
+#[tokio::test]
+async fn ends_a_device_with_no_readable_record_of_a_room_still_comes_back() {
+    let w = world();
+    let (a, b, mut c) = three(&w).await;
+    let old = w.last_vouch_of("carol");
+    break_group_state(&c.kv).await;
+    for ns in [NS_LEAF, ends::NS_ASK] {
+        c.kv.put(ns, room().as_bytes(), b"unreadable")
+            .await
+            .unwrap();
+    }
+    w.restart(&mut c, MlsVoice::Public).await;
+    assert_eq!(c.wire.counted(MLS_LEAF_STATE_UNREADABLE), 2);
+    rounds(&c, &[&a, &b]).await;
+    let asks = withdrawals_of(&w, "carol");
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0].1, old);
+    assert_eq!(a.members().await, ["alice", "bob", "carol"]);
+    same_secret(&a, &c).await;
+}
+
+/// A group nobody else was ever in has nobody to ask: it is founded again.
+/// Would catch: the founder's room left without a group for good.
+#[tokio::test]
+async fn ends_a_founder_alone_founds_again_where_the_state_does_not_read() {
+    let w = world();
+    let (mut a, _) = seated(&w, &[]).await;
+    w.seat_devices(&["alice"]);
+    break_group_state(&a.kv).await;
+    w.restart(&mut a, MlsVoice::Public).await;
+    a.tick(0).await;
+    assert_eq!(a.members().await, ["alice"]);
+    assert!(withdrawals_of(&w, "alice").is_empty());
+}
+
+/// "Only the key that signed a leaf vouch withdraws it": a seat installed with
+/// another key of the member, over the state the first key left. Would catch:
+/// the first key's vouch withdrawn, or presented, by the second.
+#[tokio::test]
+async fn ends_a_seat_with_another_key_withdraws_no_vouch_of_the_first() {
+    let w = world();
+    let (_a, _b, mut c) = three(&w).await;
+    let old = w.last_vouch_of("carol");
+    c.wire.ask_again(&room()).await.unwrap();
+    w.ledger.lock().unwrap().wait_packages = 1;
+    c.tick(0).await;
+    assert!(withdrawals_of(&w, "carol").is_empty(), "begun, not signed");
+    "carol#2".clone_into(&mut c.name);
+    w.restart(&mut c, MlsVoice::Public).await;
+    w.seat_devices(&["alice", "bob", "carol", "carol#2"]);
+    c.tick(60_000).await;
+    c.tick(120_000).await;
+    let l = w.ledger.lock().unwrap();
+    assert!(
+        !l.held
+            .values()
+            .any(|f| matches!(f, Facts::Withdraw { target, .. } if *target == old)),
+        "the first key's vouch"
+    );
+}
