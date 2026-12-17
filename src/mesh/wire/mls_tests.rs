@@ -29,6 +29,8 @@ use crate::store_port::mls::{
 };
 use crate::store_port::{RefusalName, StatementId, WaitKind};
 
+#[path = "mls_calls_tests.rs"]
+mod calls_tests;
 #[path = "mls_ends_tests.rs"]
 mod ends_tests;
 
@@ -489,6 +491,7 @@ impl StorePort for Store {
             device: pen.device.clone(),
             message: req.message.clone(),
             kem_xwing_pubkey: req.kem_xwing_pubkey.clone(),
+            cited: false,
         };
         Ok(self.draft(Facts::Kp(k, req.room.group.clone(), req.cites_commit)))
     }
@@ -762,7 +765,12 @@ impl StorePort for Store {
                                 spent_last_resort.push(k);
                             }
                         }
-                        MlsRead::Answer(false) => out.push(k),
+                        MlsRead::Answer(false) => {
+                            k.cited = self.rows().iter().any(|(_, f)| {
+                                matches!(f, Facts::Commit(c, _) if c.spends.contains(&k.row))
+                            });
+                            out.push(k);
+                        }
                         // As persist: one waiting spend makes the list wait.
                         MlsRead::Waits(w) => return Ok(MlsRead::Waits(w)),
                     }
@@ -1161,6 +1169,16 @@ impl World {
     async fn restart(&self, n: &mut Node, voice: MlsVoice) {
         n.wire = self.open(&n.store, &n.kv).await;
         n.seat(voice).await;
+    }
+
+    /// Every KeyPackage row put so far, by anybody.
+    pub(crate) fn key_package_rows(&self) -> Vec<RowId> {
+        let l = self.ledger.lock().unwrap();
+        l.held
+            .iter()
+            .filter(|(_, f)| matches!(f, Facts::Kp(..)))
+            .map(|(r, _)| RowId(*r))
+            .collect()
     }
 
     /// The devices that hold a seat in the room from now on.
@@ -1574,6 +1592,7 @@ async fn publish(w: &World, member: &str, message: Vec<u8>, kem: Option<Vec<u8>>
             device: member.into(),
             message,
             kem_xwing_pubkey: kem,
+            cited: false,
         },
         room(),
         None,

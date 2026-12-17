@@ -376,6 +376,12 @@ pub struct KeyPackageRow {
     /// A public room's Welcome key ([`WELCOME_KEY_LEN`] bytes), none in a
     /// private room.
     pub kem_xwing_pubkey: Option<Vec<u8>>,
+    /// A Commit row held here cites it, in whatever group of the room and
+    /// whether that Commit stands or not. The store reads a package as spent
+    /// only by a Commit that stands for this node, and a node outside a call
+    /// cannot tell that of the call's Commits: the package it sees unspent may
+    /// be used there.
+    pub cited: bool,
 }
 
 /// A Commit row as the store holds it.

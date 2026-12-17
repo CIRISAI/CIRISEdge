@@ -479,6 +479,24 @@ impl PersistStore {
         Ok(out)
     }
 
+    /// Whether a Commit row held here cites the KeyPackage `id`.
+    async fn cited_by_a_commit(&self, id: &EngineRowId) -> Result<bool, PortError> {
+        let by = prow::rows_naming_role(&*self.dir(), id, "also:cites")
+            .await
+            .map_err(unavailable)?;
+        let commit = family_id(P_COMMIT);
+        for r in by {
+            if self
+                .load_prow(&r)
+                .await?
+                .is_some_and(|p| is_assertion(&p) && p.family == commit)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) async fn mls_unspent_key_packages_impl(
         &self,
         room: &str,
@@ -515,6 +533,7 @@ impl PersistStore {
                 device: p.signer.clone(),
                 kem_xwing_pubkey: bytes_of(&p, "kem_xwing_pubkey"),
                 message,
+                cited: !spent && self.cited_by_a_commit(&p.id).await?,
             };
             if !spent {
                 out.push(row);

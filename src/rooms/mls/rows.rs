@@ -9,7 +9,7 @@
 //!
 //! [`PortStanding`] answers J8's [`Standing`] from the store's readings. The
 //! trait is synchronous and the store's readings are not, so the answers are
-//! read ahead ([`PortStanding::refresh_branch`], [`PortStanding::refresh_removal`])
+//! read ahead ([`PortStanding::refresh_branch`], [`PortStanding::note_removal`])
 //! and `branch` / `removal_pending` read what was last asked: a Commit not asked
 //! yet is `Waits` (never `Stands`), and a removal not asked yet is pending (no
 //! key is derived on a guess).
@@ -581,30 +581,24 @@ impl PortStanding {
         Ok(on_line)
     }
 
-    /// Ask the store whether the Commit `commit` removes a leaf, and keep it
-    /// as the removal pending at the epoch head `commit`.
-    ///
-    /// # Errors
-    /// As [`Self::refresh_branch`].
-    pub async fn refresh_removal(
-        &self,
-        store: &dyn StorePort,
-        group: &GroupRef,
-        commit: &[u8; 32],
-        trees: MlsTrees<'_>,
-    ) -> Result<bool, PortError> {
-        let pending = match store
-            .mls_commit_delta(group.room(), &RowId(*commit), trees)
-            .await?
-        {
-            MlsRead::Answer(d) => !d.removes.is_empty(),
-            MlsRead::Waits(_) => true,
-        };
+    /// Every one of `commits` waits: a fork is open between them.
+    pub fn wait_for(&self, commits: &[[u8; 32]]) {
+        let mut b = self.branches.lock().unwrap_or_else(PoisonError::into_inner);
+        for c in commits {
+            b.insert(*c, StandingAnswer::Waits(*c));
+        }
+    }
+
+    /// Keep whether a removal is owed at the epoch head `commit`: a member is
+    /// removed from the room (or a vouch has ended) and its leaf is still in the
+    /// tree that Commit left. It is the runtime's reading of its tree against
+    /// the roster. What the Commit itself removed is no answer to it: that
+    /// removal is done.
+    pub fn note_removal(&self, commit: &[u8; 32], owed: bool) {
         self.removals
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(*commit, pending);
-        Ok(pending)
+            .insert(*commit, owed);
     }
 }
 
@@ -1062,26 +1056,11 @@ mod tests {
             .await
             .is_err());
         assert_eq!(st.branch(&group, &c), StandingAnswer::Waits([6; 32]));
-        // Removals: none held is not pending, one is, a wait is.
-        *store.delta.lock().unwrap() = Some(MlsRead::Answer(MlsDelta::default()));
-        assert!(!st
-            .refresh_removal(&*store, &group, &c, MlsTrees::Unstated)
-            .await
-            .unwrap());
+        // Removals: owed until the runtime says none is.
+        st.note_removal(&c, false);
         assert!(!st.removal_pending(&group, &c));
-        *store.delta.lock().unwrap() = Some(MlsRead::Answer(MlsDelta {
-            adds: std::collections::BTreeSet::default(),
-            removes: ["urn:x".to_owned()].into(),
-        }));
-        assert!(st
-            .refresh_removal(&*store, &group, &c, MlsTrees::Unstated)
-            .await
-            .unwrap());
-        *store.delta.lock().unwrap() = Some(MlsRead::Waits(RowId([8; 32])));
-        assert!(st
-            .refresh_removal(&*store, &group, &c, MlsTrees::Unstated)
-            .await
-            .unwrap());
+        st.note_removal(&c, true);
+        assert!(st.removal_pending(&group, &c));
         assert_eq!(
             MlsGroupSel::from(group.persist_selector().unwrap()),
             MlsGroupSel::Chat

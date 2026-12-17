@@ -70,6 +70,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use tokio::sync::Mutex;
 
+use crate::call::types::CallId;
 use crate::rooms::mls::group::{
     key_material_from_bytes, key_material_to_bytes, key_package_from_bytes, key_package_to_bytes,
     leaf_signer_from_bytes, leaf_signer_to_bytes, mint_key_package, mint_leaf_signer, ForkOutcome,
@@ -100,10 +101,22 @@ pub use ends::{
     MLS_ASK_WAITS_ANSWER, MLS_ASK_WAITS_SEAT, MLS_COMMIT_OWN_LEAF_ENDED, MLS_COMMIT_WAITS_ENDS,
     MLS_ENDED_LEAF_REMOVED,
 };
+#[path = "mls_calls.rs"]
+mod calls;
+use calls::CallRt;
+pub use calls::{
+    MLS_CALL_ADD_REFUSED, MLS_CALL_FORK_DECIDED, MLS_CALL_GROUP_FORGOTTEN, MLS_CALL_GROUP_STARTED,
+    MLS_CALL_HOLD_BACK_MS, MLS_CALL_REMOVAL_REALISED,
+};
 
 /// The coalescing window for removals, in ms (CC 5.1, T = 2 s): the same
 /// constant as the rooms wire's.
 pub const MLS_COALESCE_MS: u64 = super::rooms::COALESCE_MS;
+/// T of a call's group, ms (CC 5.1): the time from one Commit that realises a
+/// removal to the next, and the least time before a Commit made for a join. A
+/// removal with no such Commit behind it is committed at once; there is no
+/// window to wait for.
+pub const MLS_CALL_SPACING_MS: u64 = 2_000;
 /// The unspent room-scope KeyPackages a seated device keeps (Q-CC-7), beside
 /// one last-resort package.
 pub const MLS_KP_POOL_TARGET: usize = 4;
@@ -309,15 +322,15 @@ const NS_VOUCH_ROWS: &str = "mls/__wire__/vouch_rows";
 /// The Welcome rows this node joined a group from (a restart reads none of
 /// them as new).
 const NS_WELCOME_DONE: &str = "mls/__wire__/welcome_done";
-/// A room whose group this node adopted from a Welcome and whose join row it
-/// has not placed yet, valued with the joined Commit's row (CC pre16 5.1).
+/// A group this node adopted from a Welcome and whose join row it has not
+/// placed yet, by [`mark_key`], valued with the joined Commit's row (CC pre16 5.1).
 /// Written before the group is adopted, deleted once the row is placed: a
 /// restart places it first thing in the room's round.
 const NS_JOIN_OWED: &str = "mls/__wire__/join_row_owed";
-/// The Commit this node's chat group in a room was joined from (its start),
-/// by room; none for a founder.
+/// The Commit this node's group was joined from (its start), by
+/// [`mark_key`]; none for a founder.
 const NS_START: &str = "mls/__wire__/start";
-/// The start a fork was told for, by room (told once per group and start,
+/// The start a fork was told for, by [`mark_key`] (told once per group and start,
 /// whatever the cause: the start stands in for the generation until persist
 /// states it).
 const NS_FORK_TOLD: &str = "mls/__wire__/fork_told";
@@ -333,6 +346,8 @@ pub struct MlsWireConfig {
     pub door: Arc<dyn LeafDoorPort>,
     /// The coalescing window, ms (patience clock).
     pub coalesce_ms: u64,
+    /// T of a call's group, ms (patience clock): see [`MLS_CALL_SPACING_MS`].
+    pub call_spacing_ms: u64,
     /// Unspent room-scope KeyPackages kept per seated room.
     pub kp_pool_target: usize,
     /// Failed KeyPackage ids kept per room.
@@ -350,6 +365,7 @@ impl MlsWireConfig {
         Self {
             door,
             coalesce_ms: MLS_COALESCE_MS,
+            call_spacing_ms: MLS_CALL_SPACING_MS,
             kp_pool_target: MLS_KP_POOL_TARGET,
             failed_kp_max: MLS_FAILED_KP_MAX,
             vouch_term_ms: VOUCH_MAX_TERM_MS,
@@ -378,6 +394,7 @@ impl std::fmt::Debug for MlsWireConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MlsWireConfig")
             .field("coalesce_ms", &self.coalesce_ms)
+            .field("call_spacing_ms", &self.call_spacing_ms)
             .field("kp_pool_target", &self.kp_pool_target)
             .field("failed_kp_max", &self.failed_kp_max)
             .field("vouch_term_ms", &self.vouch_term_ms)
@@ -659,6 +676,11 @@ struct RoomRt {
     ask_welcome_failed: BTreeSet<RowId>,
     /// A private room's members' Welcome keys, as the host gave them.
     welcome_keys: BTreeMap<String, Box<[u8; WELCOME_KEY_LEN]>>,
+    /// The call groups of the room this device knows, by call id.
+    calls: BTreeMap<CallId, CallRt>,
+    /// The call whose duties are in this room's duty fields now (`calls::Duty`);
+    /// `None`: the chat group's are.
+    driving: Option<CallId>,
 }
 
 impl RoomRt {
@@ -675,6 +697,7 @@ impl RoomRt {
                     && (self.ends.due(now_patience, now_world)
                         || (self.renew_retry.is_none_or(|(at, _)| now_world >= at)
                             && self.leaf.as_ref().is_some_and(|l| now_world >= l.half())))))
+            || self.calls.values().any(|c| c.due(now_patience, now_world))
     }
 }
 
@@ -834,6 +857,15 @@ fn intent_key(slot: &str, epoch: u64) -> Vec<u8> {
     k.push(b'/');
     k.extend_from_slice(&epoch.to_be_bytes());
     k
+}
+
+/// Where the runtime's marks on a group are kept: a room's own id for its chat
+/// group, the group's slot for a call's.
+fn mark_key(gref: &GroupRef) -> Result<Vec<u8>, RoomGroupError> {
+    Ok(match gref {
+        GroupRef::Chat { room } => room.clone().into_bytes(),
+        GroupRef::Call { .. } => gref.slot()?.into_bytes(),
+    })
 }
 
 fn kp_key(room: &str, row: &RowId) -> Vec<u8> {
@@ -1013,7 +1045,7 @@ impl MlsWire {
             g.set_standing(Arc::clone(&self.standing) as _).await;
             self.replay(&mut rt, &g, now_world).await;
         }
-        Ok(())
+        self.load_calls(&mut rt, room, now_world).await
     }
 
     /// Found the room's chat group with this member as its first leaf (the
@@ -1134,6 +1166,9 @@ impl MlsWire {
         let mut any = false;
         for m in note.removed {
             if m != me {
+                for c in r.calls.values_mut() {
+                    c.note_removed(&m, now_patience);
+                }
                 r.joins.remove(&m);
                 any |= r.removals.insert(m);
             }
@@ -1183,6 +1218,8 @@ impl MlsWire {
 
     async fn run(&self, now_patience: u64, now_world: u64, reads: bool) -> Vec<MlsOut> {
         let mut rt = self.rt.lock().await;
+        // A round dropped half way left a call's duties in the room's fields.
+        rt.rooms.values_mut().for_each(RoomRt::undrive);
         let rooms: Vec<String> = rt
             .rooms
             .iter()
@@ -1201,8 +1238,12 @@ impl MlsWire {
                     for j in r.joins.values_mut() {
                         j.waited = false;
                     }
+                    for c in r.calls.values_mut() {
+                        c.read_again();
+                    }
                 }
-                self.ingest_welcomes(&mut rt, &rooms, now_world).await;
+                let targets = Self::welcome_targets(&rt, &rooms);
+                self.ingest_welcomes(&mut rt, &targets, now_world).await;
             }
             for room in &rooms {
                 if let Err(e) = self
@@ -1216,6 +1257,8 @@ impl MlsWire {
                         "mls room tick did not finish; retried next tick"
                     );
                 }
+                self.calls_tick(&mut rt, room, now_patience, now_world, reads)
+                    .await;
             }
             if pass + 1 == MLS_DOOR_PASSES || !self.cfg.door.prime().await {
                 break;
@@ -1244,6 +1287,12 @@ impl MlsWire {
             room: room.to_owned(),
         };
         let Some(g) = self.groups.open_existing(&chat).await? else {
+            // Seated and not in the chat group yet: a call can add it from its
+            // KeyPackages meanwhile.
+            if reads && rt.rooms.get(room).is_some_and(|r| r.roster.is_some()) {
+                self.leaf_in_term(rt, room, now_world).await?;
+                self.keep_pool(rt, room, now_world).await?;
+            }
             return Ok(());
         };
         if rt.rooms.get(room).is_some_and(|r| r.left) {
@@ -1266,8 +1315,7 @@ impl MlsWire {
             // re-add replaces the leaf in one Commit): its Welcome, read now
             // the group no longer holds this member, keeps it in the room.
             if reads {
-                self.ingest_welcomes(rt, &[room.to_owned()], now_world)
-                    .await;
+                self.ingest_welcomes(rt, &[chat.clone()], now_world).await;
                 if let Some(now) = self.groups.open_existing(&chat).await? {
                     if now.is_active().await {
                         return Ok(());
@@ -1664,9 +1712,13 @@ impl MlsWire {
         let Ok(group_id) = g.group_ref().group_id() else {
             return Pick::NoneUsable;
         };
-        // Ordinary packages first, in the store's order; the last resort after.
+        // Ordinary packages first, in the store's order; the last resort after,
+        // and an ordinary one a Commit already cites only then: it may be used
+        // in a call this node is not in, and a package's key is for one use,
+        // where a last resort's is not.
         let mut ordinary = Vec::new();
         let mut resort = Vec::new();
+        let mut cited = Vec::new();
         // An ordinary package failed in an earlier pick is passed over as
         // surely as one failing now.
         let mut failed_before = false;
@@ -1682,6 +1734,7 @@ impl MlsWire {
             }
             match key_package_from_bytes(&k.message) {
                 Ok(p) if p.last_resort() => resort.push((k, Ok(p))),
+                Ok(p) if k.cited => cited.push((k, Ok(p))),
                 Ok(p) => ordinary.push((k, Ok(p))),
                 Err(e) => ordinary.push((k, Err(e))),
             }
@@ -1703,6 +1756,7 @@ impl MlsWire {
             .into_iter()
             .map(|x| (false, x))
             .chain(resort.into_iter().map(|x| (true, x)))
+            .chain(cited.into_iter().map(|x| (false, x)))
             .enumerate()
         {
             // The next is tried only after one was passed over (failed), not
@@ -1840,10 +1894,13 @@ impl MlsWire {
         let chat = GroupRef::Chat {
             room: room.to_owned(),
         };
-        let groups: Vec<RoomGroup> = match self.groups.open_existing(&chat).await {
+        let mut groups: Vec<RoomGroup> = match self.groups.open_existing(&chat).await {
             Ok(Some(g)) => vec![g],
             _ => Vec::new(),
         };
+        // A KeyPackage is spent by a standing Commit of any group of the room,
+        // and a Commit stands here only over a tree this node states.
+        groups.extend(self.call_groups(rt, room).await);
         for g in groups {
             for (row, members) in g.stated_trees().await {
                 state.trees.insert(RowId(row), members);
@@ -2073,17 +2130,16 @@ impl MlsWire {
         g: &RoomGroup,
         cause: StartsForkedCause,
     ) -> Result<(), MlsWireError> {
-        let room = g.room_id().to_owned();
+        let key = mark_key(g.group_ref())?;
         let start = self
             .kv
-            .get(NS_START, room.as_bytes())
+            .get(NS_START, &key)
             .await
             .map_err(|e| MlsWireError::State(e.to_string()))?
             .unwrap_or_default();
         // One tell per group and start, whichever cause comes first (the
         // second start's other Commit is also off this node's line; the text
         // is silent on telling both, so the reading is: once).
-        let key = room.into_bytes();
         let told = self
             .kv
             .get(NS_FORK_TOLD, &key)
@@ -2119,7 +2175,7 @@ impl MlsWire {
         };
         let Some(start) = self
             .kv
-            .get(NS_START, room.as_bytes())
+            .get(NS_START, &mark_key(g.group_ref())?)
             .await
             .map_err(|e| MlsWireError::State(e.to_string()))?
             .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
@@ -2194,16 +2250,19 @@ impl MlsWire {
             }
             prev_of
         };
+        let mut candidates: Vec<GRowId> = forks.clone();
+        if let Some(h) = head {
+            candidates.push(h);
+        }
+        // Until the reading below decides, no branch stands: an answer read
+        // before the sibling came says nothing about the fork.
+        self.standing.wait_for(&candidates);
         if !lines.unreadable.is_empty() {
             // A sibling line this node cannot state: its reading lacks that
             // line, so it decides nothing (its own branch would read as the
             // only head). Whether the line moved on without it is read from
             // rows alone ([`Self::tell_moved_on`]).
             return Ok(());
-        }
-        let mut candidates: Vec<GRowId> = forks.clone();
-        if let Some(h) = head {
-            candidates.push(h);
         }
         if self
             .standing
@@ -2292,7 +2351,11 @@ impl MlsWire {
         let seen = rt.seen.entry(slot.to_owned()).or_default();
         if !seen.stranded_told {
             seen.stranded_told = true;
-            Self::want_ask(rt, gref.room());
+            // An ask withdraws the vouch for the whole room, its chat group
+            // included: a call that cannot be followed is its host's to leave.
+            if gref.call().is_none() {
+                Self::want_ask(rt, gref.room());
+            }
             self.bump(MLS_REJOIN_REQUESTED);
             rt.events.push(MlsOut::RejoinRequested {
                 group: gref.clone(),
@@ -2325,18 +2388,18 @@ impl MlsWire {
 
     /// Open every Welcome for this node's members that is not yet seen, and
     /// join the group it admits to.
-    async fn ingest_welcomes(&self, rt: &mut Rt, rooms: &[String], now_world: u64) {
-        // The members this device is of, with the rooms whose chat group it does
+    async fn ingest_welcomes(&self, rt: &mut Rt, targets: &[GroupRef], now_world: u64) {
+        // The members this device is of, with the groups among `targets` it does
         // not hold yet, or holds and cannot follow: stranded, asked to
         // rejoin, or no longer a member of (removed). A Welcome is what
         // brings those back; a group this node follows reads none.
         // Every device of a member is sent its Welcomes under the member's name
         // (CC 5.4.4), each sealed to its own KeyPackage's key: one that does
         // not open is another device's, and concludes nothing here.
-        let mut by_member: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for room in rooms {
-            let chat = GroupRef::Chat { room: room.clone() };
-            if let Ok(Some(held)) = self.groups.open_existing(&chat).await {
+        let mut by_member: BTreeMap<String, Vec<GroupRef>> = BTreeMap::new();
+        for gref in targets {
+            let room = gref.room();
+            if let Ok(Some(held)) = self.groups.open_existing(gref).await {
                 if !Self::replaceable(rt, room, &held).await {
                     continue;
                 }
@@ -2345,13 +2408,16 @@ impl MlsWire {
                 by_member
                     .entry(seat.signer.pen().iss)
                     .or_default()
-                    .push(room.clone());
+                    .push(gref.clone());
             }
+        }
+        if by_member.is_empty() {
+            return;
         }
         // What this read lists: the in-memory seen set keeps only those (a
         // row read again later is answered by its persisted mark).
         let mut listed: HashSet<RowId> = HashSet::new();
-        for (me, rooms) in by_member {
+        for (me, targets) in by_member {
             let Ok(page) = self.store.mls_welcomes_for(&me, None).await else {
                 self.bump(MLS_WIRE_STORE_UNAVAILABLE);
                 continue;
@@ -2368,20 +2434,21 @@ impl MlsWire {
                 }
                 fresh.push(w);
             }
-            let mut joined: HashSet<String> = HashSet::new();
-            for (w, start_room) in self.window_order(rt, &me, &rooms, fresh).await {
-                // A second start in a room this read joined: left an unread
+            let mut joined: HashSet<GroupRef> = HashSet::new();
+            for (w, start_in) in self.window_order(rt, &me, &targets, fresh).await {
+                // A second start in a group this read joined: left an unread
                 // row, nothing kept for it (CC pre16 5.1, the window case).
-                if let Some(room) = start_room.as_ref().filter(|r| joined.contains(*r)) {
-                    self.second_start(rt, room).await;
+                if let Some(gref) = start_in.as_ref().filter(|g| joined.contains(*g)) {
+                    self.second_start(rt, gref).await;
                     continue;
                 }
-                let read = self.open_welcome(rt, &me, &rooms, &w, now_world).await;
+                let read = self.open_welcome(rt, &me, &targets, &w, now_world).await;
                 if matches!(
                     read,
                     WelcomeRead::NotApplied | WelcomeRead::Refused | WelcomeRead::Unopened
                 ) {
-                    for room in &rooms {
+                    for room in targets.iter().filter(|g| g.call().is_none()) {
+                        let room = room.room();
                         if let Some(r) = rt.rooms.get_mut(room).filter(|r| r.ask.is_some()) {
                             r.ask_welcome_failed.insert(w.commit);
                         }
@@ -2390,7 +2457,7 @@ impl MlsWire {
                 match read {
                     WelcomeRead::Joined => {
                         rt.welcomes_seen.insert(w.row);
-                        joined.extend(start_room);
+                        joined.extend(start_in);
                     }
                     WelcomeRead::NotApplied => {
                         rt.welcomes_seen.insert(w.row);
@@ -2427,21 +2494,21 @@ impl MlsWire {
     /// a start are read first, in the ruled order: (a) the one whose cited
     /// Commit's `prev` and `further_prev` rows this node holds, (b) else the
     /// one whose cited Commit a held Commit by another committer names in
-    /// `prev`, (c) else the store's order. Each is returned with the room it
+    /// `prev`, (c) else the store's order. Each is returned with the group it
     /// starts in (none: it gives no start, or the read was of one Welcome).
     async fn window_order(
         &self,
         rt: &mut Rt,
         me: &str,
-        rooms: &[String],
+        targets: &[GroupRef],
         fresh: Vec<crate::store_port::mls::WelcomeRow>,
-    ) -> Vec<(crate::store_port::mls::WelcomeRow, Option<String>)> {
+    ) -> Vec<(crate::store_port::mls::WelcomeRow, Option<GroupRef>)> {
         if fresh.len() < 2 {
             return fresh.into_iter().map(|w| (w, None)).collect();
         }
         let mut keyed = Vec::with_capacity(fresh.len());
         for (i, w) in fresh.into_iter().enumerate() {
-            let key = self.start_key(rt, me, rooms, &w).await;
+            let key = self.start_key(rt, me, targets, &w).await;
             keyed.push((w, i, key));
         }
         keyed.sort_by_key(|(_, i, k)| match k {
@@ -2450,11 +2517,11 @@ impl MlsWire {
         });
         keyed
             .into_iter()
-            .map(|(w, _, k)| (w, k.map(|(room, ..)| room)))
+            .map(|(w, _, k)| (w, k.map(|(gref, ..)| gref)))
             .collect()
     }
 
-    /// Where the Welcome `w` gives this node a start: its room, whether this
+    /// Where the Welcome `w` gives this node a start: its group, whether this
     /// node holds the rows its cited Commit names in `prev`/`further_prev`,
     /// and whether a held Commit by another committer names that Commit in
     /// `prev`.
@@ -2462,19 +2529,18 @@ impl MlsWire {
         &self,
         rt: &mut Rt,
         me: &str,
-        rooms: &[String],
+        targets: &[GroupRef],
         w: &crate::store_port::mls::WelcomeRow,
-    ) -> Option<(String, bool, bool)> {
-        for room in rooms {
-            let gref = GroupRef::Chat { room: room.clone() };
+    ) -> Option<(GroupRef, bool, bool)> {
+        for gref in targets {
+            let room = gref.room();
             let gid = gref.group_id().ok()?;
             let seat = rt.rooms.get(room).and_then(|r| r.seat.clone())?;
             let Ok(mls) = unwrap_welcome(&seat.welcome_secret, &gid, me, &w.commit.0, &w.message)
             else {
                 continue;
             };
-            let Cited::Row(cited, missing, named) = self.cited_commit(&gref, &w.commit).await
-            else {
+            let Cited::Row(cited, missing, named) = self.cited_commit(gref, &w.commit).await else {
                 return None;
             };
             let RowParty::Is(committer) = self.party_at(&cited.row).await else {
@@ -2483,15 +2549,20 @@ impl MlsWire {
             // The cited Commit's tree, as the Welcome states it (a tree not
             // stated does not stand, Kernel 0.6.22): staged without counting,
             // as the Welcome is read once, in `open_welcome`.
-            let tree = self.staged_tree(&gref, room, &mls, w, &committer).await?;
+            let tree = self.staged_tree(gref, room, &mls, w, &committer).await?;
             let mut state = self.room_state(rt, room).await;
             state.trees.insert(w.commit, tree);
             let starts = self
                 .store
-                .mls_welcome_starts(room, MlsGroupSel::Chat, w, MlsTrees::Stated(&state))
+                .mls_welcome_starts(
+                    room,
+                    gref.persist_selector().ok()?.into(),
+                    w,
+                    MlsTrees::Stated(&state),
+                )
                 .await;
             return matches!(starts, Ok(MlsRead::Answer(true)))
-                .then(|| (room.clone(), missing.is_none(), named));
+                .then(|| (gref.clone(), missing.is_none(), named));
         }
         None
     }
@@ -2530,13 +2601,10 @@ impl MlsWire {
         None
     }
 
-    /// A second start in `room`, left unread: hold this node's sends on the
+    /// A second start in `gref`, left unread: hold this node's sends on the
     /// group it adopted and tell the host once.
-    async fn second_start(&self, rt: &mut Rt, room: &str) {
-        let chat = GroupRef::Chat {
-            room: room.to_owned(),
-        };
-        let r = match self.groups.open_existing(&chat).await {
+    async fn second_start(&self, rt: &mut Rt, gref: &GroupRef) {
+        let r = match self.groups.open_existing(gref).await {
             Ok(Some(g)) => {
                 self.starts_forked(rt, &g, StartsForkedCause::SecondStart)
                     .await
@@ -2581,6 +2649,9 @@ impl MlsWire {
         w: &crate::store_port::mls::WelcomeRow,
         now_world: u64,
     ) -> WelcomeRead {
+        let Ok(mark) = mark_key(&gref) else {
+            return WelcomeRead::Later(None);
+        };
         let Ok(held) = self.groups.open_existing(&gref).await else {
             self.bump(MLS_WIRE_STORE_UNAVAILABLE);
             return WelcomeRead::Later(None);
@@ -2597,12 +2668,7 @@ impl MlsWire {
         // The join row is owed from the moment the group is adopted: the
         // mark is written first, so a stop in between leaves a mark the next
         // round checks against the group held.
-        if self
-            .kv
-            .put(NS_JOIN_OWED, room.as_bytes(), &w.commit.0)
-            .await
-            .is_err()
-        {
+        if self.kv.put(NS_JOIN_OWED, &mark, &w.commit.0).await.is_err() {
             self.bump(MLS_WIRE_STORE_UNAVAILABLE);
             return WelcomeRead::Later(None);
         }
@@ -2617,9 +2683,11 @@ impl MlsWire {
             *seen = GroupSeen::default();
         }
         if let Some(r) = rt.rooms.get_mut(room) {
-            r.left = false;
+            r.set_left(gref.call(), false);
         }
-        self.ask_over(rt, room).await;
+        if gref.call().is_none() {
+            self.ask_over(rt, room).await;
+        }
         g.set_standing(Arc::clone(&self.standing) as _).await;
         if flag == 0 {
             let _ = self.kv.delete(NS_KP, k).await;
@@ -2635,12 +2703,7 @@ impl MlsWire {
         if self.kv.put(NS_WELCOME_DONE, &w.row.0, b"1").await.is_err() {
             self.bump(MLS_WIRE_STORE_UNAVAILABLE);
         }
-        if self
-            .kv
-            .put(NS_START, room.as_bytes(), &w.commit.0)
-            .await
-            .is_err()
-        {
+        if self.kv.put(NS_START, &mark, &w.commit.0).await.is_err() {
             self.bump(MLS_WIRE_STORE_UNAVAILABLE);
         }
         self.bump(MLS_WELCOME_OPENED);
@@ -2659,7 +2722,10 @@ impl MlsWire {
     /// A mark naming a Commit `g` does not hold is dropped (the adopt it was
     /// written for did not happen); one not placed is kept for next round.
     async fn place_join_row(&self, rt: &mut Rt, room: &str, g: &RoomGroup, now_world: u64) {
-        let joined = match self.kv.get(NS_JOIN_OWED, room.as_bytes()).await {
+        let Ok(mark) = mark_key(g.group_ref()) else {
+            return;
+        };
+        let joined = match self.kv.get(NS_JOIN_OWED, &mark).await {
             Ok(Some(v)) => <[u8; 32]>::try_from(v.as_slice()).ok().map(RowId),
             Ok(None) => return,
             Err(_) => {
@@ -2668,12 +2734,12 @@ impl MlsWire {
             }
         };
         let Some(joined) = joined else {
-            let _ = self.kv.delete(NS_JOIN_OWED, room.as_bytes()).await;
+            let _ = self.kv.delete(NS_JOIN_OWED, &mark).await;
             self.bump(MLS_JOIN_ROW_MARK_DROPPED);
             return;
         };
         if !g.stated_trees().await.contains_key(&joined.0) {
-            let _ = self.kv.delete(NS_JOIN_OWED, room.as_bytes()).await;
+            let _ = self.kv.delete(NS_JOIN_OWED, &mark).await;
             self.bump(MLS_JOIN_ROW_MARK_DROPPED);
             return;
         }
@@ -2682,7 +2748,7 @@ impl MlsWire {
             .await
         {
             Ok(_) => {
-                if self.kv.delete(NS_JOIN_OWED, room.as_bytes()).await.is_err() {
+                if self.kv.delete(NS_JOIN_OWED, &mark).await.is_err() {
                     self.bump(MLS_WIRE_STORE_UNAVAILABLE);
                 }
                 self.bump(MLS_JOIN_ROW_PLACED);
@@ -2806,12 +2872,12 @@ impl MlsWire {
         &self,
         rt: &mut Rt,
         me: &str,
-        rooms: &[String],
+        targets: &[GroupRef],
         w: &crate::store_port::mls::WelcomeRow,
         now_world: u64,
     ) -> WelcomeRead {
-        for room in rooms {
-            let gref = GroupRef::Chat { room: room.clone() };
+        for gref in targets {
+            let (gref, room) = (gref.clone(), gref.room());
             let Ok(gid) = gref.group_id() else {
                 return WelcomeRead::Later(None);
             };

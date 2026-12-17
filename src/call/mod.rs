@@ -6,7 +6,8 @@
 //!
 //! - `types`: ids, names, layers and the small wire enums.
 //! - `inner`: the inner and outer seals and the hop key.
-//! - `keys`: the room keys as the call reads them.
+//! - `group`: the call's MLS group as the call reads it.
+//! - `keys`: the keys of a call's streams, by epoch.
 //! - `api`: the host-facing handle, a thin async driver over the core.
 //! - [`core`]: the call core, one pure core for a call.
 //! - `auth`: source authentication of a stream's chunks.
@@ -21,6 +22,7 @@ pub mod api;
 pub mod auth;
 pub mod core;
 pub mod fragment;
+pub mod group;
 pub mod inner;
 pub mod keys;
 pub mod port;

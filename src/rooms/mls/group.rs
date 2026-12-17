@@ -1962,7 +1962,7 @@ impl RoomGroupInner {
             // there is no row the port could be asked of.
             return true;
         };
-        if port.branch(&self.gref, &head) != StandingAnswer::Stands {
+        if !self.branch_stands() {
             self.door.count(MLS_CALL_KEY_REFUSED_NOT_STANDING);
             return false;
         }
@@ -1971,6 +1971,18 @@ impl RoomGroupInner {
             return false;
         }
         true
+    }
+
+    /// Whether this node's head is on a standing branch (CC 5.1: "A call's
+    /// media key is derived only from a standing branch").
+    fn branch_stands(&self) -> bool {
+        if self.ledger.stranded || self.ledger.sends_held.is_some() {
+            return false;
+        }
+        match (&self.standing, self.head_row()) {
+            (Some(port), Some(head)) => port.branch(&self.gref, &head) == StandingAnswer::Stands,
+            _ => true,
+        }
     }
 
     /// The committer's half of [`RoomGroup::change`]: every Commit this node
@@ -3173,6 +3185,22 @@ impl RoomGroup {
     /// stranded one is.
     pub async fn call_key_allowed(&self) -> bool {
         self.inner.lock().await.call_key_allowed()
+    }
+
+    /// The current epoch and its stream key seed, where this node's head is on
+    /// a standing branch, and `None` where it is not. A removal still owed does
+    /// not withhold them: a receiver opens what was sealed before the Commit
+    /// that realises it, and a sender stops on its own clock (CC 5.1: the
+    /// previous epoch's key for at most T from the instant it holds a removal).
+    ///
+    /// # Errors
+    /// [`RoomGroupError::ExportFailed`] on a corrupted group state.
+    pub async fn standing_stream_seed(&self) -> Result<Option<(u64, RoomSecret)>, RoomGroupError> {
+        let inner = self.inner.lock().await;
+        if !inner.branch_stands() {
+            return Ok(None);
+        }
+        Ok(Some((inner.epoch(), inner.scope_secret(STREAM_DEK_LABEL)?)))
     }
 
     /// Whether this device's sends on the group are held, and why (the

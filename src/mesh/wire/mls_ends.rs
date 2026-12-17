@@ -104,7 +104,19 @@ pub(super) struct EndsRt {
     asked: BTreeMap<String, (RowId, String)>,
 }
 
+impl Plan {
+    /// Whether the plan itself adds and removes nothing.
+    pub(super) fn is_empty(&self) -> bool {
+        self.gone.is_empty() && self.adds.is_empty()
+    }
+}
+
 impl EndsRt {
+    /// Whether an ended leaf or an answered ask waits for its Commit.
+    pub(super) fn owes(&self) -> bool {
+        self.window.is_some()
+    }
+
     /// Whether a timer round has something to do here.
     pub(super) fn due(&self, now_patience: u64, now_world: u64) -> bool {
         self.window.is_some_and(|w| w <= now_patience)
@@ -257,7 +269,13 @@ impl MlsWire {
         // Devices outside the tree that may have asked: those it once held,
         // and those this Commit adds.
         let in_tree: HashSet<&str> = tree.iter().map(|l| l.device.as_str()).collect();
-        let mut out: BTreeSet<String> = state.trees.values().flatten().cloned().collect();
+        let mut out: BTreeSet<String> = if g.group_ref().call().is_some() {
+            // A call's own trees only: a device of the chat group is not in the
+            // call because it asked.
+            g.stated_trees().await.into_values().flatten().collect()
+        } else {
+            state.trees.values().flatten().cloned().collect()
+        };
         out.extend(plan.adds.iter().map(|a| a.k.device.clone()));
         out.retain(|d| !in_tree.contains(d.as_str()));
         let out: Vec<String> = out.into_iter().collect();
@@ -495,8 +513,17 @@ impl MlsWire {
         }
         let me = seat_device(rt, &room);
         let mut remove = plan.gone.clone();
+        // A Commit stands only where it realises every removal in its roster
+        // head's past, so one made for another reason takes them with it.
+        let owed = rt
+            .rooms
+            .get(&room)
+            .map(|r| r.removals.clone())
+            .unwrap_or_default();
         for l in g.leaves().await {
-            if want.members.contains(&l.member) || plan.adds.iter().any(|a| a.k.device == l.device)
+            if want.members.contains(&l.member)
+                || owed.contains(&l.member)
+                || plan.adds.iter().any(|a| a.k.device == l.device)
             {
                 remove.insert(l.device);
             }
@@ -507,6 +534,7 @@ impl MlsWire {
         }
         let intent = Intent {
             room: room.clone(),
+            call: g.group_ref().call().map(|c| hex::encode(c.0)),
             epoch: g.epoch().await.saturating_add(1),
             head: row_hex(&plan.head),
             spends: plan.adds.iter().map(|a| row_hex(&a.k.row)).collect(),
@@ -612,6 +640,9 @@ impl MlsWire {
     /// This device's place among the leaves that may commit the ends: the
     /// roster head's proposer's first, then by device.
     async fn my_turn(rt: &Rt, g: &RoomGroup, room: &str, plan: &Plan) -> u64 {
+        if g.group_ref().call().is_some() {
+            return Self::call_turn(rt, g, room).await;
+        }
         let proposer = rt
             .rooms
             .get(room)
@@ -662,6 +693,11 @@ impl MlsWire {
             return;
         }
         r.ends.asked.insert(w.device.clone(), entry);
+        // The kept record is the chat group's; a call reads its own again from
+        // the rows.
+        if r.driving.is_some() {
+            return;
+        }
         let kept = serde_json::to_vec(&(row_hex(&w.vouch), &w.member)).unwrap_or_default();
         if self
             .kv
@@ -674,10 +710,10 @@ impl MlsWire {
     }
 
     async fn forget_asked(&self, rt: &mut Rt, room: &str, device: &str) {
-        let held = rt
-            .rooms
-            .get_mut(room)
-            .and_then(|r| r.ends.asked.remove(device));
+        let held = rt.rooms.get_mut(room).and_then(|r| {
+            let held = r.ends.asked.remove(device);
+            held.filter(|_| r.driving.is_none())
+        });
         if held.is_some()
             && self
                 .kv
@@ -1010,6 +1046,16 @@ impl MlsWire {
         now_world: u64,
     ) -> Result<(), MlsWireError> {
         let room = gref.room().to_owned();
+        if gref.call().is_some() {
+            // Its host ends or leaves the call: an ask would withdraw the
+            // vouch the room's chat group rests on too.
+            if let Some(r) = rt.rooms.get_mut(&room).filter(|r| !r.left) {
+                r.left = true;
+                self.bump(MLS_GROUP_LEFT);
+                rt.events.push(MlsOut::Left { group: gref });
+            }
+            return Ok(());
+        }
         if let Some(r) = rt.rooms.get_mut(&room) {
             if r.left {
                 return Ok(());
