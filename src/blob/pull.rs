@@ -143,12 +143,18 @@ pub const PULL_STUCK_UNSTORED: &str = "blob_pull_stuck_unstored";
 
 /// How long an active pull may get nothing before it is told of.
 const STUCK_MS: u64 = 30_000;
+/// Counter: a pull that got nothing for [`STUCK_MS`] gave its fetching slot to
+/// one that waits.
+pub const PULL_SLOT_GIVEN_UP: &str = "blob_pull_slot_given_up";
 
 /// The pull core's limits and delays.
 #[derive(Debug, Clone)]
 pub struct PullConfig {
     /// Pulls fetching at once, node-wide.
     pub max_pulls: usize,
+    /// Slots beside those that only a pull the host asked for takes, so that a
+    /// file somebody opens never waits behind files nobody asked for.
+    pub host_pulls: usize,
     /// Pulls parked on a wait or queued for a slot (row ids only).
     pub max_parked: usize,
     /// K: chunks in flight per pull.
@@ -203,6 +209,7 @@ impl Default for PullConfig {
     fn default() -> Self {
         Self {
             max_pulls: 4,
+            host_pulls: 2,
             max_parked: 4096,
             chunks_in_flight: 8,
             bytes_in_flight: 8 * 1024 * 1024,
@@ -402,7 +409,7 @@ pub enum ParkCause {
         /// The store's hint.
         retry_after_ms: u32,
     },
-    /// Waiting for one of the `max_pulls` fetching slots.
+    /// Waiting for a fetching slot.
     Queued,
 }
 
@@ -662,6 +669,9 @@ struct Pull {
     prio: Vec<Range<u32>>,
     batch_out: Option<u32>,
     parked_announced: bool,
+    /// Slots it gave up with nothing to show for them since something last
+    /// came: who has none goes first.
+    given_up: u32,
     /// When something last came for it, or it was last told of as stuck.
     moved_ms: u64,
     /// When something last came for it.
@@ -852,6 +862,9 @@ impl PullBook {
             }
             if matches!(p.state, PState::Active) {
                 note(p.moved_ms + STUCK_MS);
+                if self.slot_wanted(p) {
+                    note(p.came_ms + STUCK_MS);
+                }
             }
             if let Some(t) = self.holders_due_at(row, p) {
                 note(t);
@@ -880,6 +893,7 @@ impl PullBook {
         let now = self.now;
         if let Some(p) = self.pulls.get_mut(row) {
             (p.moved_ms, p.came_ms) = (now, now);
+            p.given_up = 0;
         }
     }
 
@@ -1012,6 +1026,7 @@ impl PullBook {
                 // First: what the timers ask now is no wait yet.
                 self.tell_stuck(out);
                 self.timers(out);
+                self.give_up_slots(out);
             }
             PullIn::Touch { peer, row, tags } => self.touch(&peer, &row, tags),
             PullIn::Held { peer, row, tags } => self.held(&peer, &row, tags),
@@ -1041,6 +1056,110 @@ impl PullBook {
             .values()
             .filter(|p| matches!(p.state, PState::Active))
             .count()
+    }
+
+    /// Whether a pull of this origin may take a slot now.
+    fn has_slot(&self, origin: Origin) -> bool {
+        let extra = match origin {
+            Origin::Host => self.cfg.host_pulls,
+            Origin::Owed => 0,
+        };
+        self.active_count() < self.cfg.max_pulls + extra
+    }
+
+    /// The waiting pull that goes next, whether or not a slot is free: its
+    /// place in the queue. What the host asked for first, then who gave up the
+    /// fewest slots, then who waited longest.
+    fn first_waiting(&self) -> Option<(usize, &Pull)> {
+        self.queue
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| self.pulls.get(r).map(|p| (i, p)))
+            .filter(|(_, p)| matches!(p.state, PState::Queued))
+            .min_by_key(|(i, p)| (p.origin != Origin::Host, p.given_up, *i))
+    }
+
+    /// Take the waiting pull that goes next out of the queue, if it has a slot.
+    fn next_queued(&mut self) -> Option<RowId> {
+        let (at, origin) = self.first_waiting().map(|(i, p)| (i, p.origin))?;
+        if !self.has_slot(origin) {
+            return None;
+        }
+        self.queue.remove(at)
+    }
+
+    /// Whether the running pull `p` is to leave its slot once it got nothing for
+    /// [`STUCK_MS`]: a pull waits that could take it and has not been given more
+    /// turns for nothing than this one, plus one. Files that are all stuck
+    /// take turns, each slot changing hands at most once per [`STUCK_MS`],
+    /// and a file that waited longer for nothing is never starved by one
+    /// that just came.
+    fn slot_wanted(&self, p: &Pull) -> bool {
+        if !matches!(p.state, PState::Active) || p.batch_out.is_some() {
+            return false;
+        }
+        self.first_waiting().is_some_and(|(_, w)| {
+            let host = w.origin == Origin::Host;
+            (host || self.active_count() <= self.cfg.max_pulls)
+                && (host && p.origin != Origin::Host || w.given_up <= p.given_up.saturating_add(1))
+        })
+    }
+
+    /// Give the slots of pulls that got nothing for [`STUCK_MS`] to pulls that
+    /// wait, the quietest first. What such a pull has out is cancelled, and the
+    /// holder asked for a chunk is not asked for that chunk again before the
+    /// others were: it goes on from the chunks it has at its next turn. A
+    /// holder that answers now and then is never retired, so without this a few
+    /// files nobody delivers would stop every other (CIRISEdge#1153).
+    fn give_up_slots(&mut self, out: &mut Vec<PullOut>) {
+        let now = self.now;
+        let mut quiet: Vec<(u64, RowId)> = self
+            .pulls
+            .iter()
+            .filter(|(_, p)| now.saturating_sub(p.came_ms) >= STUCK_MS && self.slot_wanted(p))
+            .map(|(r, p)| (p.came_ms, *r))
+            .collect();
+        quiet.sort_unstable();
+        for (_, row) in quiet {
+            if self.pulls.get(&row).is_some_and(|p| self.slot_wanted(p)) {
+                self.give_up_slot(&row, out);
+                if let Some(next) = self.next_queued() {
+                    self.activate(&next, out);
+                }
+                self.queue.push_back(row);
+            }
+        }
+    }
+
+    fn give_up_slot(&mut self, row: &RowId, out: &mut Vec<PullOut>) {
+        let keys: Vec<(PeerRef, u32)> = self
+            .tags
+            .iter()
+            .filter(|(_, t)| t.row == *row)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut cancels: BTreeMap<PeerRef, Vec<u32>> = BTreeMap::new();
+        for (peer, tag) in keys {
+            let Some(t) = self.release_tag(&peer, tag).filter(|t| !t.held) else {
+                continue;
+            };
+            if let Some(h) = self
+                .pulls
+                .get_mut(row)
+                .and_then(|p| p.holders.get_mut(&peer))
+            {
+                h.missed.insert(t.id);
+            }
+            cancels.entry(peer).or_default().push(tag);
+        }
+        Self::flush_cancels(cancels, out);
+        if let Some(p) = self.pulls.get_mut(row) {
+            p.state = PState::Queued;
+            p.given_up = p.given_up.saturating_add(1);
+            p.parked_announced = true;
+        }
+        out.push(PullOut::Count(PULL_SLOT_GIVEN_UP));
+        Self::event(*row, PullEvent::Parked(ParkCause::Queued), out);
     }
 
     fn event(row: RowId, ev: PullEvent, out: &mut Vec<PullOut>) {
@@ -1093,11 +1212,12 @@ impl PullBook {
                 prio: Vec::new(),
                 batch_out: None,
                 parked_announced: false,
+                given_up: 0,
                 moved_ms: self.now,
                 came_ms: self.now,
             },
         );
-        if self.active_count() < self.cfg.max_pulls {
+        if self.has_slot(origin) {
             self.activate(&row, out);
         } else {
             self.queue.push_back(row);
@@ -1187,13 +1307,8 @@ impl PullBook {
         if !matches!(p.state, PState::Parked(_)) {
             return;
         }
-        if self
-            .pulls
-            .values()
-            .filter(|x| matches!(x.state, PState::Active))
-            .count()
-            < self.cfg.max_pulls
-        {
+        let origin = p.origin;
+        if self.has_slot(origin) {
             if let Some(p) = self.pulls.get_mut(row) {
                 p.state = PState::Active;
                 (p.moved_ms, p.came_ms) = (self.now, self.now);
@@ -2451,19 +2566,8 @@ impl PullBook {
     fn settle(&mut self, out: &mut Vec<PullOut>) {
         for _ in 0..8 {
             // Promote queued pulls into free slots.
-            while self.active_count() < self.cfg.max_pulls {
-                let Some(row) = self.queue.pop_front() else {
-                    break;
-                };
-                if self.pulls.contains_key(&row) {
-                    let was_parked = self
-                        .pulls
-                        .get(&row)
-                        .is_some_and(|p| matches!(p.state, PState::Queued));
-                    if was_parked {
-                        self.activate(&row, out);
-                    }
-                }
+            while let Some(row) = self.next_queued() {
+                self.activate(&row, out);
             }
             let rows: Vec<RowId> = self
                 .pulls

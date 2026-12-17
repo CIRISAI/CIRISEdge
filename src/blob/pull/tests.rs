@@ -109,6 +109,11 @@ struct World {
     carried: usize,
     /// Tell the book of each shed piece, as the wire's side table does.
     shed_notes: bool,
+    /// Rows whose second chunk's wants the receive gate holds back: the
+    /// holder's receipt for it is not here, as in the field (CIRISEdge#1153).
+    second_lost: BTreeSet<RowId>,
+    /// Those held wants, to open once the receipt comes.
+    gated: Vec<(PeerRef, RowId, BlobWantEntry)>,
 }
 
 impl World {
@@ -161,6 +166,8 @@ impl World {
             shed_every: None,
             carried: 0,
             shed_notes: false,
+            second_lost: BTreeSet::new(),
+            gated: Vec::new(),
         }
     }
 
@@ -285,9 +292,20 @@ impl World {
             PullOut::Send { to, frame } => {
                 self.sends.push((to.clone(), frame.clone()));
                 match frame {
-                    BlobFrame::Want { wants, .. } => {
+                    BlobFrame::Want { row_id, wants } => {
+                        let row = RowId(row_id.0);
+                        let lost = self.second_lost.contains(&row);
                         for w in &wants {
-                            self.serve(&to, w);
+                            if lost && w.blob_id == self.id(1) {
+                                self.gated.push((to.clone(), row, *w));
+                                self.feed(PullIn::Held {
+                                    peer: to.clone(),
+                                    row,
+                                    tags: &[w.tag],
+                                });
+                            } else {
+                                self.serve(&to, w);
+                            }
                         }
                     }
                     BlobFrame::Cancel { tags } => {
@@ -1672,4 +1690,111 @@ fn a_pull_that_gets_nothing_says_what_it_waits_on() {
     assert_eq!(s.tokens(), vec![PULL_STUCK_ASKED, PULL_STUCK_HELD]);
     second(&mut w);
     assert_eq!(w.count(PULL_STUCK), 1, "told once per 30 s");
+}
+
+/// Start the pulls of `rows`, each of which gets its first chunk and waits on
+/// the receive gate for the second: held wants retire no holder.
+fn with_stuck(rows: std::ops::RangeInclusive<u8>) -> World {
+    let mut w = World::new(2, 600, &[(1, Behavior::Honest, 0)]);
+    for n in rows {
+        w.second_lost.insert(row(n));
+        start_owed(&mut w, n);
+    }
+    w
+}
+
+fn start_owed(w: &mut World, n: u8) {
+    w.feed(PullIn::Start {
+        row: row(n),
+        room: None,
+        origin: Origin::Owed,
+    });
+    w.run();
+}
+
+/// How long until the pull of `n` is done, a second at a time.
+fn done_after(w: &mut World, n: u8, within_s: u64) -> Option<u64> {
+    (0..=within_s).find(|s| {
+        if *s > 0 {
+            w.advance(1_000);
+        }
+        w.book.state_of(&row(n)).is_none()
+    })
+}
+
+/// Catches four files nobody delivers that stop every other file
+/// (CIRISEdge#1153): each gives its slot up after 30 s to one that waits. A new
+/// file goes before all that had a turn for nothing, however many there are.
+#[test]
+fn files_that_get_nothing_do_not_stop_the_others() {
+    for stuck in [4u8, 40] {
+        let mut w = with_stuck(1..=stuck);
+        for _ in 0..if stuck > 4 { 400 } else { 0 } {
+            w.advance(1_000);
+        }
+        start_owed(&mut w, 100);
+        let s = done_after(&mut w, 100, 60).expect("the new file is fetched");
+        assert!(s <= 31, "{stuck} stuck: {s} s");
+        assert!(w.count(PULL_SLOT_GIVEN_UP) >= 1);
+        // They are not lost: once the receipts come, each is fetched.
+        w.open_gates();
+        for _ in 0..1_200 {
+            w.advance(1_000);
+        }
+        assert_eq!(w.book.pull_count(), 0, "{stuck} stuck: all are fetched");
+    }
+}
+
+/// Catches a file somebody opens that waits behind files nobody asked for: it
+/// starts at once, and so does a second one. A file that waited already and is
+/// opened goes at once too.
+#[test]
+fn a_file_the_host_asks_for_has_a_slot_of_its_own() {
+    let mut w = with_stuck(1..=4);
+    start_owed(&mut w, 5);
+    assert_eq!(w.book.state_of(&row(5)), Some(PullState::Queued));
+    for n in [5, 100] {
+        w.feed(PullIn::Start {
+            row: row(n),
+            room: None,
+            origin: Origin::Host,
+        });
+        w.run();
+        assert_eq!(w.book.state_of(&row(n)), None, "{n} is fetched at once");
+    }
+    assert_eq!(w.count(PULL_SLOT_GIVEN_UP), 0);
+}
+
+/// Catches a slot given up for nothing: with nobody waiting a quiet pull keeps
+/// what it has out, and files that are all stuck trade places at most once per
+/// 30 s each.
+#[test]
+fn a_slot_is_given_up_only_to_a_pull_that_waits() {
+    let mut w = with_stuck(1..=4);
+    for _ in 0..120 {
+        w.advance(1_000);
+    }
+    assert_eq!(w.count(PULL_SLOT_GIVEN_UP), 0);
+    let mut w = with_stuck(1..=8);
+    for _ in 0..300 {
+        w.advance(1_000);
+    }
+    let n = w.count(PULL_SLOT_GIVEN_UP);
+    assert!((8..=40).contains(&n), "{n} in 300 s of 4 slots");
+}
+
+impl World {
+    /// The receipts came: every held want goes.
+    fn open_gates(&mut self) {
+        self.second_lost.clear();
+        for (peer, row, w) in std::mem::take(&mut self.gated) {
+            self.feed(PullIn::GateOpen {
+                peer: peer.clone(),
+                row,
+                tags: &[w.tag],
+            });
+            self.serve(&peer, &w);
+        }
+        self.run();
+    }
 }

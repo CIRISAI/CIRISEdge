@@ -55,6 +55,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_pull_rewant_silence` | `src/blob/pull.rs` |
 | `blob_pull_silence_spill` | `src/blob/pull.rs` |
 | `blob_pull_silent_retired` | `src/blob/pull.rs` |
+| `blob_pull_slot_given_up` | `src/blob/pull.rs` |
 | `blob_pull_stale` | `src/blob/pull.rs` |
 | `blob_pull_stale_batch` | `src/blob/pull.rs` |
 | `blob_pull_store_mismatch` | `src/blob/pull.rs` |
@@ -1087,4 +1088,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1078 tokens.
+1079 tokens.
