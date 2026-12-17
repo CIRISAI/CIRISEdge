@@ -762,3 +762,57 @@ async fn call_a_private_rooms_second_device_is_welcomed_under_its_own_key() {
     a.tick(20_000).await;
     assert_eq!(members_of(&va), vec!["alice"]);
 }
+
+/// A device seated in five rooms, none of which ever had a call: two pools are
+/// filled in a second, in the order the host installed the seats, each with one
+/// ordinary package and a last resort. A room this device has a call in holds the
+/// full number, without waiting for a turn.
+///
+/// Would catch: a start that mints every room's packages in one round; a pool
+/// that never gets its turn when the store stays as it is; a room that is called
+/// in often and answers with its last resort.
+#[tokio::test]
+async fn call_pools_of_many_rooms_fill_in_turn_and_in_full_after_a_call() {
+    let w = world();
+    let a = w.node("alice", MlsVoice::Public).await;
+    let mut rooms = vec![room()];
+    rooms.extend(["two", "three", "four", "five"].map(room_ref));
+    for r in &rooms[1..] {
+        a.wire
+            .install_seat(r, a.seat_of(MlsVoice::Public), NOW)
+            .await
+            .unwrap();
+    }
+    for r in &rooms {
+        a.wire
+            .note_roster(r, roster("alice", &[], &[]), 0)
+            .await
+            .unwrap();
+    }
+    let per_room = || {
+        let l = w.ledger.lock().unwrap();
+        rooms
+            .iter()
+            .map(|r| {
+                l.held
+                    .values()
+                    .filter(|f| matches!(f, Facts::Kp(_, at, _) if at == r))
+                    .count()
+            })
+            .collect::<Vec<_>>()
+    };
+    a.tick(0).await;
+    assert_eq!(per_room(), [2, 2, 0, 0, 0]);
+    a.wire.on_timer(500, NOW).await;
+    assert_eq!(per_room(), [2, 2, 0, 0, 0], "not before the second is over");
+    a.wire.on_timer(1_000, NOW).await;
+    assert_eq!(per_room(), [2, 2, 2, 2, 0]);
+    a.wire.on_timer(2_000, NOW).await;
+    assert_eq!(per_room(), [2; 5]);
+    a.wire.on_timer(3_000, NOW).await;
+    a.tick(4_000).await;
+    assert_eq!(per_room(), [2; 5], "a full pool is left alone");
+    a.wire.start_call_group(&rooms[4], CALL, NOW).await.unwrap();
+    a.tick(4_100).await;
+    assert_eq!(per_room(), [2, 2, 2, 2, 5]);
+}

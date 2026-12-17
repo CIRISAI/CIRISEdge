@@ -65,6 +65,18 @@ const NS_CALL: &str = "mls/__wire__/call";
 const MLS_CALLS_IDLE_MAX: usize = 16;
 /// How long an idle call group is kept, ms: a day.
 const MLS_CALL_IDLE_MS: u64 = 24 * 60 * 60 * 1000;
+/// The instant this device was last in a call of a room (world clock), by room. It
+/// outlives the call groups kept.
+const NS_LAST_CALL: &str = "mls/__wire__/last_call";
+/// How long after a call a room keeps the full KeyPackage pool, ms: a week.
+const MLS_POOL_FULL_FOR_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// The ordinary packages kept in a room with no call that lately.
+const MLS_POOL_IDLE: usize = 1;
+/// The rooms whose pool is looked at in a second: a first fill is a vouch and two
+/// packages, so six rows.
+const MLS_POOL_ROOMS_PER_S: usize = 2;
+/// After a pool that could not be filled, ms.
+const MLS_POOL_RETRY_MS: u64 = 5_000;
 /// The epochs whose stream key seed is kept: the current one and the two before
 /// it. A removal's Commit may come right after a join's, while a sender is still
 /// at the epoch before both.
@@ -279,6 +291,12 @@ impl MlsWire {
             .put(NS_CALL, &call_key(room, &call), &now_world.to_be_bytes())
             .await
             .map_err(|e| MlsWireError::State(e.to_string()))?;
+        self.kv
+            .put(NS_LAST_CALL, room.as_bytes(), &now_world.to_be_bytes())
+            .await
+            .map_err(|e| MlsWireError::State(e.to_string()))?;
+        r.last_call = Some(now_world);
+        r.pool_full = None;
         let c = r.calls.entry(call).or_default();
         c.running = true;
         c.used = now_world;
@@ -418,7 +436,15 @@ impl MlsWire {
             .list(NS_CALL, &ends::room_key(room, ""))
             .await
             .map_err(|e| MlsWireError::State(e.to_string()))?;
+        let last = self
+            .kv
+            .get(NS_LAST_CALL, room.as_bytes())
+            .await
+            .map_err(|e| MlsWireError::State(e.to_string()))?
+            .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
+            .map(u64::from_be_bytes);
         if let Some(r) = rt.rooms.get_mut(room) {
+            r.last_call = r.last_call.max(last);
             for (k, v) in kept {
                 let id = hex::decode(&k[room.len() + 1..])
                     .ok()
@@ -556,6 +582,73 @@ impl MlsWire {
                 Err(e)
             }
         }
+    }
+
+    /// Keep the leaf and the KeyPackages of a room with no chat group, so a call
+    /// can let this device in. A node may be seated in many rooms: a pool found
+    /// full is not read again before something used or ended a package of it, and
+    /// of the others [`MLS_POOL_ROOMS_PER_S`] have their turn each second. A room
+    /// whose call runs waits for no turn.
+    pub(super) async fn pool_in_turn(
+        &self,
+        rt: &mut Rt,
+        room: &str,
+        now: u64,
+        now_world: u64,
+        reads: bool,
+    ) -> Result<(), MlsWireError> {
+        let Some(r) = rt.rooms.get_mut(room) else {
+            return Ok(());
+        };
+        let lately = r
+            .last_call
+            .is_some_and(|at| now_world.saturating_sub(at) < MLS_POOL_FULL_FOR_MS);
+        let target = if lately {
+            self.cfg.kp_pool_target
+        } else {
+            self.cfg.kp_pool_target.min(MLS_POOL_IDLE)
+        };
+        let leaf = r.leaf.as_ref().filter(|l| now_world < l.half());
+        // A pool that is to hold fewer now keeps what it has until it is used.
+        if let (Some((vouch, held)), Some(l)) = (r.pool_full, leaf) {
+            if vouch == l.vouch_row && held >= target {
+                r.pool_due = None;
+                return Ok(());
+            }
+        }
+        let busy = r.calls.values().any(|c| c.running);
+        if !busy {
+            if !reads && r.pool_due.is_some_and(|at| at > now) {
+                return Ok(());
+            }
+            let (since, n) = &mut rt.pool_turns;
+            if now.saturating_sub(*since) >= 1_000 {
+                (*since, *n) = (now, 0);
+            }
+            let next = since.saturating_add(1_000);
+            if *n >= MLS_POOL_ROOMS_PER_S {
+                if let Some(r) = rt.rooms.get_mut(room) {
+                    r.pool_due = Some(next);
+                }
+                return Ok(());
+            }
+            *n += 1;
+        }
+        let filled = match self.leaf_in_term(rt, room, now_world).await {
+            Ok(l) => self
+                .fill_pool(rt, room, target, now_world)
+                .await
+                .map(|full| full.then_some((l.vouch_row, target))),
+            Err(e) => Err(e),
+        };
+        if let Some(r) = rt.rooms.get_mut(room) {
+            r.pool_full = *filled.as_ref().unwrap_or(&None);
+            // What the store could not say ends with a store change.
+            r.pool_due = filled
+                .is_err()
+                .then(|| now.saturating_add(MLS_POOL_RETRY_MS));
+        }
+        filled.map(|_| ())
     }
 
     // ---- the round ---------------------------------------------------------

@@ -43,7 +43,9 @@
 //!   ([`MLS_OUTBOX_REPLAYED`]).
 //! * **KeyPackage pool.** A seated device keeps [`MLS_KP_POOL_TARGET`]
 //!   unspent room-scope KeyPackages and one last-resort one (Q-CC-7), and
-//!   replenishes each spend ([`MLS_KEY_PACKAGE_REPLENISHED`]).
+//!   replenishes each spend ([`MLS_KEY_PACKAGE_REPLENISHED`]). In a room with no
+//!   chat group it keeps one and the last resort, the full number only after a
+//!   call of the last week, and it fills a few such rooms a second (`mls_calls.rs`).
 //! * **The end of a vouch.** A Commit removes every leaf whose vouch has ended
 //!   for it, names the withdrawals it follows and adds the devices that asked;
 //!   a device out of the tree that holds its seat asks (`mls_ends.rs`).
@@ -640,6 +642,15 @@ struct RoomRt {
     failed: VecDeque<RowId>,
     failed_set: HashSet<RowId>,
     pool_filled: bool,
+    /// The pool of a room with no chat group as last found full: the leaf's vouch
+    /// it is under, and the ordinary packages it was to hold. `None`: to be read.
+    pool_full: Option<(RowId, usize)>,
+    /// When such a pool is looked at next with no store change (patience clock).
+    pool_due: Option<u64>,
+    /// When this device was last in a call of the room (world clock).
+    last_call: Option<u64>,
+    /// The order the host installed its seats in.
+    seat_no: u64,
     /// Waits counted once until they clear, by token: the roster head
     /// ([`MLS_COMMIT_WAITS_ROSTER_HEAD`]) and a renewal on the head Commit
     /// ([`MLS_VOUCH_RENEWAL_WAITS_HEAD`]).
@@ -681,6 +692,7 @@ impl RoomRt {
                     && (self.ends.due(now_patience, now_world)
                         || (self.renew_retry.is_none_or(|(at, _)| now_world >= at)
                             && self.leaf.as_ref().is_some_and(|l| now_world >= l.half())))))
+            || self.pool_due.is_some_and(|at| at <= now_patience)
             || self.calls.values().any(|c| c.due(now_patience, now_world))
     }
 }
@@ -778,6 +790,10 @@ struct Rt {
     welcomes_waiting: HashMap<RowId, &'static str>,
     vouch_rows: HashMap<[u8; 32], RowId>,
     events: Vec<MlsOut>,
+    /// The seats installed so far.
+    seats: u64,
+    /// The pools looked at in the second that began at the first (patience clock).
+    pool_turns: (u64, usize),
 }
 
 /// An authored Commit's record from before it is made until its Welcomes are
@@ -1016,7 +1032,13 @@ impl MlsWire {
     ) -> Result<(), MlsWireError> {
         let mut rt = self.rt.lock().await;
         let leaf = self.load_leaf(room).await?;
+        rt.seats += 1;
+        let seat_no = rt.seats;
         let r = rt.rooms.entry(room.to_owned()).or_default();
+        if r.seat.is_none() {
+            r.seat_no = seat_no;
+        }
+        r.pool_full = None;
         r.seat = Some(seat);
         if r.leaf.is_none() {
             r.leaf = leaf;
@@ -1191,13 +1213,17 @@ impl MlsWire {
         let mut rt = self.rt.lock().await;
         // A round dropped half way left a call's duties in the room's fields.
         rt.rooms.values_mut().for_each(RoomRt::undrive);
-        let rooms: Vec<String> = rt
+        let mut rooms: Vec<(std::cmp::Reverse<Option<u64>>, u64, String)> = rt
             .rooms
             .iter()
             .filter(|(_, r)| r.seat.is_some())
             .filter(|(_, r)| reads || r.due(now_patience, now_world))
-            .map(|(k, _)| k.clone())
+            .map(|(k, r)| (std::cmp::Reverse(r.last_call), r.seat_no, k.clone()))
             .collect();
+        // Where not every room has its turn at once (the pools), the one with the
+        // latest call goes first, then as the host installed its seats.
+        rooms.sort();
+        let rooms: Vec<String> = rooms.into_iter().map(|(_, _, k)| k).collect();
         // A door that reads the store answers what it has not read yet with a
         // wait and reads it after the pass (`LeafDoorPort::prime`); the pass
         // runs again when that read anything, at most MLS_DOOR_PASSES times,
@@ -1260,9 +1286,9 @@ impl MlsWire {
         let Some(g) = self.groups.open_existing(&chat).await? else {
             // Seated and not in the chat group yet: a call can add it from its
             // KeyPackages meanwhile.
-            if reads && rt.rooms.get(room).is_some_and(|r| r.roster.is_some()) {
-                self.leaf_in_term(rt, room, now_world).await?;
-                self.keep_pool(rt, room, now_world).await?;
+            if rt.rooms.get(room).is_some_and(|r| r.roster.is_some()) {
+                self.pool_in_turn(rt, room, now_patience, now_world, reads)
+                    .await?;
             }
             return Ok(());
         };
@@ -1520,8 +1546,22 @@ impl MlsWire {
     /// Keep the room's pool: [`MlsWireConfig::kp_pool_target`] unspent
     /// ordinary packages and one last-resort package of this member.
     async fn keep_pool(&self, rt: &mut Rt, room: &str, now_world: u64) -> Result<(), MlsWireError> {
+        self.fill_pool(rt, room, self.cfg.kp_pool_target, now_world)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::keep_pool`] with `target` ordinary packages. `false`: the store
+    /// could not say yet what it holds.
+    async fn fill_pool(
+        &self,
+        rt: &mut Rt,
+        room: &str,
+        target: usize,
+        now_world: u64,
+    ) -> Result<bool, MlsWireError> {
         let Some(seat) = rt.rooms.get(room).and_then(|r| r.seat.clone()) else {
-            return Ok(());
+            return Ok(false);
         };
         let me = seat.signer.pen();
         let state = self.room_state(rt, room).await;
@@ -1546,10 +1586,10 @@ impl MlsWire {
                     })
                     .collect()
             }
-            Ok(MlsRead::Waits(_)) => return Ok(()),
+            Ok(MlsRead::Waits(_)) => return Ok(false),
             Err(_) => {
                 self.bump(MLS_WIRE_STORE_UNAVAILABLE);
-                return Ok(());
+                return Ok(false);
             }
         };
         let mut ordinary = 0usize;
@@ -1565,7 +1605,7 @@ impl MlsWire {
                 Err(_) => {}
             }
         }
-        let short = ordinary < self.cfg.kp_pool_target || last == 0;
+        let short = ordinary < target || last == 0;
         // A pool filled before (in this run, or one before a restart: its
         // materials are kept) is refilled; the first fill is not a refill.
         let refill = short
@@ -1575,7 +1615,7 @@ impl MlsWire {
                     .list(NS_KP, &kp_key(room, &RowId([0; 32]))[..=room.len()])
                     .await
                     .is_ok_and(|l| !l.is_empty()));
-        for _ in ordinary..self.cfg.kp_pool_target {
+        for _ in ordinary..target {
             self.mint_package(rt, room, false, now_world, None).await?;
             if refill {
                 self.bump(MLS_KEY_PACKAGE_REPLENISHED);
@@ -1591,7 +1631,7 @@ impl MlsWire {
             r.pool_filled = true;
         }
         self.prune_materials(room, &held).await;
-        Ok(())
+        Ok(true)
     }
 
     /// The rows this node was Added from ([`NS_KP_USED`]); past
@@ -2452,6 +2492,12 @@ impl MlsWire {
                 match read {
                     WelcomeRead::Joined => {
                         rt.welcomes_seen.insert(w.row);
+                        // It was added from one of its packages.
+                        for g in &targets {
+                            if let Some(r) = rt.rooms.get_mut(g.room()) {
+                                r.pool_full = None;
+                            }
+                        }
                         joined.extend(start_in);
                     }
                     WelcomeRead::NotApplied => {
