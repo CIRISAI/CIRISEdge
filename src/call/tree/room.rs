@@ -1372,8 +1372,25 @@ impl AlmState {
     /// The link to `peer` is up: a member that is now provisional on this
     /// node's own streams (it has not chosen a parent yet), so its first
     /// chunks reach it while its selector learns of them.
+    ///
+    /// Where it was up already, a newer link took the place of the one in use.
+    /// The far end may have lost that one (it changed its network) and with it
+    /// what this node subscribed to: it sends on for the provisional window and
+    /// then stops, and nothing here tells. So each subscription is said again.
+    /// An end that forgot nothing admits it again and changes nothing.
     pub(super) fn on_peer_up(&mut self, peer: MemberIx) {
         if !self.peers.insert(peer) {
+            let again: Vec<(StreamId, Role)> = self
+                .sels
+                .iter()
+                .flat_map(|(st, s)| s.subscriptions().into_iter().map(|(p, r)| (*st, p, r)))
+                .filter(|(_, p, _)| *p == peer)
+                .map(|(st, _, r)| (st, r))
+                .collect();
+            for (stream, role) in again {
+                let frame = self.subscribe_frame(stream, role);
+                self.pending_out.push(Outgoing { to: peer, frame });
+            }
             return;
         }
         if self.members.contains(&peer) {
@@ -3957,6 +3974,37 @@ mod tests {
             legs,
             "an ended share goes to nobody C3"
         );
+    }
+
+    /// Would catch a listener that goes silent ten seconds after its talker
+    /// changed networks (CIRISEdge#1161): the talker lost the link and with it
+    /// the subscription, the listener's link was only replaced. It subscribes
+    /// again, once per stream of that peer, and a first link asks for nothing.
+    #[test]
+    fn a_replaced_link_says_the_subscriptions_again() {
+        let mut talker = test_node(A, s(1), &roster(), true, 1);
+        let mut listener = test_node(B, s(2), &roster(), true, 1);
+        talker.on_peer_up(B);
+        listener.on_peer_up(A);
+        assert!(listener.pending_out.is_empty(), "a first link");
+        let mut sel = ParentSelector::new(B, ControllerConfig::interactive(), true);
+        sel.adopt_primary_for_test(A);
+        listener.sels.insert(s(1), sel);
+        listener.on_peer_up(C);
+        assert!(listener.pending_out.is_empty(), "another peer");
+        // The talker's link went; the listener's was replaced.
+        talker.on_peer_down(B);
+        talker.on_peer_up(B);
+        listener.on_peer_up(A);
+        let again = std::mem::take(&mut listener.pending_out);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].to, A);
+        let WireFrame::Control(f) = decode(&again[0].frame, B).unwrap() else {
+            panic!()
+        };
+        talker.on_control(B, f, 10.0);
+        talker.now = talker.now_ms() + PROVISIONAL_MS + 1;
+        assert!(talker.own_exclude(&[B], true).is_empty(), "still sent to");
     }
 
     /// A refusal names its token; a subscribe to a stream this node does not

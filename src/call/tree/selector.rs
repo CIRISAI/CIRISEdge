@@ -943,6 +943,13 @@ impl<P: PeerRef> ParentSelector<P> {
         self.last_switch_ms = now_ms;
     }
 
+    /// Hold `p` as the primary, as after its admit.
+    #[cfg(test)]
+    pub(super) fn adopt_primary_for_test(&mut self, p: P) {
+        self.cand(&p, 0).link = Link::Primary;
+        self.primary = Some(p);
+    }
+
     #[allow(clippy::cast_precision_loss)]
     fn e2e_latency(c: &Cand<P>) -> f64 {
         let s = c.meter.snapshot();
