@@ -137,6 +137,7 @@ async fn ends_rows_a_withdrawal_is_listed_ends_the_vouch_and_is_one_at_a_time() 
                 room: w.room(),
                 message: m[1].clone(),
                 head: w.head,
+                further_heads: Vec::new(),
                 prev: Some(c),
                 further_prev: Vec::new(),
                 spends: Vec::new(),

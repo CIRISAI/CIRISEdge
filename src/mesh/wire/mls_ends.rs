@@ -803,14 +803,14 @@ impl MlsWire {
             .map_err(state)?;
         let lost = self.kv.get(NS_LOST, room.as_bytes()).await.map_err(state)?;
         let own = match own {
-            Some(v) => match serde_json::from_slice::<AskRec>(&v) {
-                Ok(rec) => Some(rec),
-                Err(_) => {
+            Some(v) => {
+                let rec = serde_json::from_slice::<AskRec>(&v).ok();
+                if rec.is_none() {
                     self.bump(MLS_LEAF_STATE_UNREADABLE);
                     self.keep_unread(NS_ASK, room.as_bytes(), &v).await?;
-                    None
                 }
-            },
+                rec
+            }
             None => None,
         };
         let Some(r) = rt.rooms.get_mut(room) else {

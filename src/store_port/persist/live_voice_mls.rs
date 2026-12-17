@@ -275,6 +275,7 @@ async fn admit_dave(s: &Scene, seed: u8) -> Dave {
                     asserted_at_ms: s.base + 210,
                     expires_at_ms: s.base + 9_000_000,
                     voice: RoomVoice::Private(&s.head_a.0),
+                    voice_entries: ciris_persist::ask::produce::VoiceEntries::NoneCited,
                 },
             )
             .expect("proposal"),
@@ -306,6 +307,7 @@ async fn admit_dave(s: &Scene, seed: u8) -> Dave {
                     effective_at_ms: s.base + 410,
                     asserted_at_ms: s.base + 410,
                     voice: RoomVoice::Private(&s.head_a.0),
+                    voice_entries: ciris_persist::ask::produce::VoiceEntries::NoneCited,
                 },
                 &row(&accepted).0,
                 None,

@@ -5827,8 +5827,8 @@ mod tests {
             RoomGroupError::HeadMalformed("x".into()),
             RoomGroupError::LedgerMalformed("x".into()),
             RoomGroupError::Store(RoomStateError::Codec("x".into())),
-            RoomGroupError::Store(RoomStateError::Store(StoreFault(
-                StoreFault::UNREADABLE.into(),
+            RoomGroupError::Store(RoomStateError::Store(crate::rooms::store::StoreFault(
+                crate::rooms::store::StoreFault::UNREADABLE.into(),
             ))),
         ] {
             assert!(e.is_unreadable_state(), "{e}");

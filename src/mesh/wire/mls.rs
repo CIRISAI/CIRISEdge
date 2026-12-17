@@ -1436,10 +1436,6 @@ impl MlsWire {
 
     // ---- the own leaf ---------------------------------------------------
 
-    /// The kept leaf of `room`, where `device` vouched for it. One that does
-    /// not read is taken from the newest KeyPackage material of the room, which
-    /// carries the same signer and vouch; its term is not kept there, so it is
-    /// renewed at once.
     /// Keep `bytes`, the record at `(ns, key)` that does not read, before
     /// anything takes its place.
     async fn keep_unread(&self, ns: &str, key: &[u8], bytes: &[u8]) -> Result<(), MlsWireError> {
@@ -1447,13 +1443,17 @@ impl MlsWire {
         k.push(0);
         k.extend_from_slice(key);
         k.push(0);
-        k.extend_from_slice(&sha256(bytes));
+        k.extend_from_slice(&sha(bytes));
         self.kv
             .put(NS_UNREAD, &k, bytes)
             .await
             .map_err(|e| MlsWireError::State(e.to_string()))
     }
 
+    /// The kept leaf of `room`, where `device` vouched for it. One that does
+    /// not read is taken from the newest KeyPackage material of the room, which
+    /// carries the same signer and vouch; its term is not kept there, so it is
+    /// renewed at once.
     async fn load_leaf(&self, room: &str, device: &str) -> Result<Option<SeatLeaf>, MlsWireError> {
         let Some(v) = self
             .kv
