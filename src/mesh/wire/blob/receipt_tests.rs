@@ -550,8 +550,10 @@ async fn an_owed_pull_past_the_receipt_deadline_is_freed_and_starts_again() {
 }
 
 /// The store's mark moves on every admitted row. A waiting pull asks who holds
-/// its file once per interval, however many rows come, and not at all once it
-/// has a holder with a receipt. Catches one store question per row and pull.
+/// its file once per half second at most, however many rows come, and not at
+/// all once it has a holder with a receipt. Catches one store question per row
+/// and pull. No holder can be asked here, so the pull is parked: its questions
+/// are counted as the store's candidate scans.
 #[tokio::test(start_paused = true)]
 async fn a_busy_store_does_not_turn_every_row_into_a_holder_question() {
     let (a, p, m) = (
@@ -560,6 +562,7 @@ async fn a_busy_store_does_not_turn_every_row_into_a_holder_question() {
         member(MEMBER, BlobWireConfig::default()),
     );
     let reasked = |n: &Node| n.count(crate::blob::pull::PULL_HOLDERS_REASKED);
+    let scans = |n: &Node| n.count(CANDIDATE_SCAN);
     let stop = Arc::new(AtomicBool::new(false));
     let chunks = file();
     let ids = knows(&a, &chunks, true).await;
@@ -567,12 +570,13 @@ async fn a_busy_store_does_not_turn_every_row_into_a_holder_question() {
     knows(&m, &chunks, false).await;
     connect(&p, &m, (11, 30), &stop);
     let pull = p.blobs.pull(row(1), None).await.expect("started");
+    let before = scans(&p);
     for _ in 0..500 {
         p.wire.store_changed();
         pass(20).await;
     }
-    let n = reasked(&p);
-    assert!((3..=6).contains(&n), "{n} questions in 10 s of 500 rows");
+    let n = scans(&p) - before;
+    assert!((3..=21).contains(&n), "{n} questions in 10 s of 500 rows");
     // Now it has a linked holder with a receipt, and the gate is slow.
     p.store.hold_receive_answers();
     receipts_reach(&p, &a, &ids).await;
