@@ -206,6 +206,10 @@ impl LinkLayer for GuardedLayer {
             .await
     }
 
+    fn state_dir(&self) -> Option<std::path::PathBuf> {
+        self.inner.state_dir()
+    }
+
     fn own_destination(&self) -> [u8; 16] {
         self.inner.own_destination()
     }

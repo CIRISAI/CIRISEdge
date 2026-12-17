@@ -27,6 +27,8 @@ use std::sync::Arc;
 
 use ciris_verify_core::cde::{self, Value};
 
+use super::strangers::{LinkGate, Why};
+
 /// The request kind: `OWNR`.
 pub const OWNER_ROWS_KIND: u32 = 0x4f57_4e52;
 
@@ -45,6 +47,9 @@ pub const TOKEN_ASKED: &str = "mesh_owner_rows_asked";
 pub const TOKEN_ADMITTED: &str = "mesh_owner_rows_admitted";
 /// The dialled node kept the owner rows its dialler sent of itself.
 pub const TOKEN_TAKEN: &str = "mesh_owner_rows_taken";
+/// The dialled node put back the owner rows its dialler sent of itself: the
+/// limit on strangers' rows is reached. The dialler is told.
+pub const TOKEN_PUT_BACK: &str = "mesh_owner_rows_put_back";
 /// The dialled node refused the owner rows its dialler sent of itself.
 pub const TOKEN_TAKEN_REFUSED: &str = "mesh_owner_rows_taken_refused";
 /// A device occurrence that came with owner rows was not kept.
@@ -61,6 +66,8 @@ pub const TOKEN_NOT_GOT: &str = "mesh_owner_rows_not_got";
 
 /// The refusal names on the wire.
 pub const REFUSED_NOT_DIALLED: &str = "owner_rows_not_dialled";
+/// See [`TOKEN_PUT_BACK`].
+pub const REFUSED_PUT_BACK: &str = "owner_rows_put_back";
 /// See [`TOKEN_NONE`].
 pub const REFUSED_NONE: &str = "owner_rows_none";
 /// See [`TOKEN_UNAVAILABLE`].
@@ -297,12 +304,14 @@ pub struct Taken {
 /// so it is the dialler's own. Without it the node's voice of its owner
 /// binding is no voice (persist 62.8: a key speaks only once its record is
 /// held, CC 2.6.1.8 step 8), and the binding waits for a record that never
-/// comes. The rows are then admitted for `peer` alone.
+/// comes. The rows are then admitted for `peer` alone. All of them count
+/// toward the limit on strangers' rows; where it has no room, none is kept.
 pub async fn take_from_dialler(
     store: &dyn crate::store_port::StorePort,
     peer: &crate::store_port::PeerRef,
     dialler_record: &Arc<[u8]>,
     enc: &[u8],
+    strangers: Option<&LinkGate>,
 ) -> Taken {
     use crate::store_port::{OwnerOutcome, PutOutcome};
     let mut tokens = Vec::new();
@@ -313,14 +322,36 @@ pub async fn take_from_dialler(
             occurrences: None,
         };
     };
+    let mut permits = Vec::new();
+    if let Some(g) = strangers {
+        for row in [dialler_record, &record].into_iter().chain(&binding) {
+            let Some(p) = g.admit(row, Why::OwnerRows).await else {
+                tokens.push(TOKEN_PUT_BACK);
+                return Taken {
+                    tokens,
+                    occurrences: None,
+                };
+            };
+            permits.push(p);
+        }
+    }
+    // The record is the first of them: what it took is given back below
+    // unless the store kept it.
+    let put = store.put(Arc::clone(dialler_record), None).await;
+    if let (false, Ok(o)) = (permits.is_empty(), &put) {
+        permits.remove(0).settle(o);
+    }
     if !matches!(
-        store.put(Arc::clone(dialler_record), None).await,
+        put,
         Ok(PutOutcome::Admitted | PutOutcome::AlreadyHeld | PutOutcome::Held { .. })
     ) {
         tokens.push(TOKEN_DIALLER_RECORD_NOT_KEPT);
     }
     let occurrences = match store.admit_peer_owner(peer, &record, &binding).await {
         Ok(OwnerOutcome::Admitted { .. }) => {
+            for p in &mut permits {
+                p.keep();
+            }
             tokens.push(TOKEN_TAKEN);
             Some(occurrences)
         }

@@ -105,6 +105,9 @@ use super::request::{
     StartError, DEFAULT_ASK_TIMEOUT_MS,
 };
 use super::shape::book::{PeerFacts, ShapingPolicy};
+use super::strangers::{
+    Limit, LinkGate, StrangerGate, StrangerRowsConfig, StrangerRowsReading, Why,
+};
 use super::wire::accord_budget::AccordBudgetHook;
 use super::wire::anchor::{
     AnchorConfig, CodeAnchors, CodeDialNotice, DialError, Dialled, DEFAULT_MAX_DIALS,
@@ -404,6 +407,9 @@ pub struct WireConfig {
     /// The bounds on replication sessions kept for peers whose link ended
     /// ([`super::kept`]): a count per lane and an idle expiry.
     pub kept_sessions: KeptSessionsConfig,
+    /// The limit on what strangers leave in the store
+    /// ([`super::strangers`]). Its size follows the device class.
+    pub stranger_rows: StrangerRowsConfig,
 }
 
 impl Default for WireConfig {
@@ -430,6 +436,7 @@ impl Default for WireConfig {
             mail_host: None,
             late_reader: Some(LateReaderConfig::default()),
             kept_sessions: KeptSessionsConfig::default(),
+            stranger_rows: StrangerRowsConfig::default(),
         }
     }
 }
@@ -763,6 +770,8 @@ struct Inner {
 
 #[allow(clippy::struct_excessive_bools)] // the node's independent switches
 struct Shared {
+    /// The limit on what strangers leave in the store.
+    strangers: Arc<StrangerGate>,
     layer: Arc<dyn LinkLayer>,
     store: Arc<dyn StorePort>,
     clock: Arc<dyn Clock>,
@@ -1229,7 +1238,28 @@ impl Mesh {
             c.max_dials = wire.code_dials_max;
             Arc::new(CodeAnchors::new(c))
         };
+        let strangers = {
+            let mut cfg = wire.stranger_rows.clone();
+            if cfg.counter_file.is_none() {
+                cfg.counter_file = layer.state_dir().map(|d| d.join("stranger_rows"));
+            }
+            let seat = store
+                .serve_seats()
+                .await
+                .is_ok_and(|s| s.iter().any(|p| *p == me));
+            StrangerGate::new(
+                me.clone(),
+                store.clone(),
+                clock.clone(),
+                Arc::clone(&rec),
+                Some(Arc::clone(&anchors)),
+                prefer.clone(),
+                &cfg,
+                Limit::of(own_class, seat),
+            )
+        };
         let sh = Arc::new(Shared {
+            strangers,
             layer: layer.clone(),
             store: store.clone(),
             clock: clock.clone(),
@@ -1342,6 +1372,7 @@ impl Mesh {
                 planes: Some(Arc::clone(&sh.planes)),
                 onion: bare_tx.map(super::peer::OnionSink),
                 quiet: Some(sh.life.quiet.subscribe()),
+                strangers: Some(Arc::clone(&sh.strangers)),
                 pacing: Some(super::peer::Pacing {
                     pacers: Arc::clone(&sh.pacers),
                     routes: Arc::clone(&sh.pace_routes),
@@ -1786,6 +1817,11 @@ async fn dial_loop(
             () = tick_unless_quiet(&mut ticker, &quiet) => {
                 sh.rec.sweep();
                 ladder_tick(&sh);
+                // One small file, at most once in ten seconds.
+                if sh.strangers.write_due() {
+                    let limit = Arc::clone(&sh.strangers);
+                    tokio::task::spawn_blocking(move || limit.write_if_due(false));
+                }
                 // HOOKUP hidden: keys whose overlap ended retire.
                 if let Some(h) = &sh.hidden {
                     let now = sh.clock.now_ms();
@@ -3557,7 +3593,10 @@ impl RequestHandler for OwnerRowsHandler {
                     }
                 };
                 if let Some(enc) = whole {
-                    take_dialler_rows(&sh, &req, &enc).await;
+                    // Told, so the dialler does not take them for delivered.
+                    if !take_dialler_rows(&sh, &req, &enc).await {
+                        return (Status::Refused(or::REFUSED_PUT_BACK.to_owned()), Vec::new());
+                    }
                 }
                 (Status::Ok, Vec::new())
             }
@@ -3593,30 +3632,50 @@ impl RequestHandler for OwnerRowsHandler {
 /// The dialler's own owner rows, whole: its key record (from the request)
 /// first, then the rows admitted for the link's peer, then the device
 /// occurrence kept (`owner_rows::take_from_dialler`).
-async fn take_dialler_rows(sh: &Arc<Shared>, req: &IncomingRequest, enc: &[u8]) {
+/// False when the limit on strangers' rows put them back.
+async fn take_dialler_rows(sh: &Arc<Shared>, req: &IncomingRequest, enc: &[u8]) -> bool {
     use super::owner_rows as or;
     let peer = req
         .peer
         .clone()
         .unwrap_or_else(|| PeerRef::new(&req.sender_key_id));
-    let taken = or::take_from_dialler(sh.store.as_ref(), &peer, &req.key_record, enc).await;
+    let limit = sh.strangers.for_link(req.link, req.peer.clone());
+    let taken =
+        or::take_from_dialler(sh.store.as_ref(), &peer, &req.key_record, enc, Some(&limit)).await;
+    let put_back = taken.tokens.contains(&or::TOKEN_PUT_BACK);
     for t in taken.tokens {
         sh.rec.count(t, Scope::Node);
     }
     if let Some(occurrences) = taken.occurrences {
-        keep_occurrences(sh, occurrences).await;
+        keep_occurrences(sh, occurrences, Some(&limit)).await;
         MeshHandle {
             sh: Arc::clone(sh),
             destination: sh.layer.own_destination(),
         }
         .store_changed();
     }
+    !put_back
 }
 
 /// Keep the device occurrence voices that came with admitted owner rows.
-async fn keep_occurrences(sh: &Shared, occurrences: Vec<Arc<[u8]>>) {
+async fn keep_occurrences(sh: &Shared, occurrences: Vec<Arc<[u8]>>, strangers: Option<&LinkGate>) {
     for v in occurrences {
-        match sh.store.put(v, None).await {
+        let permit = match strangers {
+            None => None,
+            Some(g) => match g.admit(&v, Why::OwnerRows).await {
+                Some(p) => Some(p),
+                None => {
+                    sh.rec
+                        .count(super::owner_rows::TOKEN_OCCURRENCE_NOT_KEPT, Scope::Node);
+                    continue;
+                }
+            },
+        };
+        let put = sh.store.put(v, None).await;
+        if let (Some(p), Ok(o)) = (permit, &put) {
+            p.settle(o);
+        }
+        match put {
             Ok(PutOutcome::Admitted | PutOutcome::AlreadyHeld | PutOutcome::Held { .. }) => {}
             _ => sh
                 .rec
@@ -3719,7 +3778,8 @@ async fn code_owner_rows(sh: Arc<Shared>, link: LinkHandle) {
                 sh.layer.close(link).await;
             } else {
                 sh.rec.count(or::TOKEN_ADMITTED, Scope::Node);
-                keep_occurrences(&sh, occurrences).await;
+                // This node dialled by the code: nothing is counted.
+                keep_occurrences(&sh, occurrences, None).await;
                 // The person is now tied to the node here: what was addressed
                 // to it, and whether the link may go direct, read again.
                 me.store_changed();
@@ -4616,6 +4676,12 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                     initiator,
                     now_ms: sh.clock.now_ms(),
                 });
+                // A contact dialled by its code is redialled until the host
+                // unwants it, and what its later links bring is not counted.
+                if initiator && sh.anchors.is_code_dial(link, d) {
+                    sh.strangers.invite(d);
+                    sh.dial_event(DialEvent::KeepPeer { destination: d });
+                }
                 rx
             });
             if let Some(rx) = repl_rx.take() {
@@ -4988,6 +5054,7 @@ fn spawn_session(
             book: Arc::clone(&sh2.offers),
             wake,
         });
+        dcfg.strangers = Some(sh2.strangers.for_link(link, Some(peer.clone())));
         // The node's kick (one per resume) and the ladder's page cap.
         dcfg.pulse = Some(DriverPulse {
             kick: sh2.life.kick.subscribe(),
@@ -5282,8 +5349,13 @@ async fn accord_intake_unattributed(
                 from,
                 rows: vec![(row, bytes)],
             };
-            let (ans, extra) =
-                super::peer::answer_query(sh.store.as_ref(), q, sh.clock.wall_ms()).await;
+            let (ans, extra) = super::peer::answer_query(
+                sh.store.as_ref(),
+                q,
+                sh.clock.wall_ms(),
+                Some(&sh.strangers.for_link(link, None)),
+            )
+            .await;
             for t in extra {
                 sh.rec.count(t, scope.clone());
             }
@@ -6466,6 +6538,7 @@ impl MeshHandle {
     /// The host wrote a row: wake every peer session now.
     pub fn store_changed(&self) {
         self.sh.changed.bump();
+        self.sh.strangers.standing_changed();
         // HOOKUP direct: standing may have changed.
         if let Some(d) = &self.sh.direct {
             d.standing_changed(None);
@@ -7069,7 +7142,8 @@ impl MeshHandle {
             .await
         {
             Ok(RouteAnswer::Usable { route, .. }) => {
-                self.sh.dial_event(DialEvent::WantPeer {
+                self.sh.strangers.invite(route.destination_hash);
+                self.sh.dial_event(DialEvent::KeepPeer {
                     destination: route.destination_hash,
                 });
                 Ok(true)
@@ -7096,6 +7170,7 @@ impl MeshHandle {
             .await
         {
             Ok(RouteAnswer::Usable { route, .. }) => {
+                self.sh.strangers.uninvite(route.destination_hash);
                 self.sh.dial_event(DialEvent::UnwantPeer {
                     destination: route.destination_hash,
                 });
@@ -7186,6 +7261,12 @@ impl MeshHandle {
         self.sh.direct.as_ref().map_or(0, |d| d.direct_count())
     }
 
+    /// What the limit on strangers' rows reads now ([`super::strangers`]).
+    #[must_use]
+    pub fn stranger_rows(&self) -> StrangerRowsReading {
+        self.sh.strangers.reading()
+    }
+
     /// Accord bytes held by intake from unattributed links now.
     #[must_use]
     pub fn accord_budget_bytes(&self) -> usize {
@@ -7255,6 +7336,8 @@ impl MeshHandle {
                 a.abort();
             }
         }
+        let limit = Arc::clone(&sh.strangers);
+        let _ = tokio::task::spawn_blocking(move || limit.write_if_due(true)).await;
     }
 }
 

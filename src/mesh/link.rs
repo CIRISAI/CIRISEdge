@@ -709,6 +709,12 @@ pub trait LinkLayer: Send + Sync + 'static {
         HintPath::Unsupported
     }
 
+    /// The directory the layer's transport identity lives in, where it has one.
+    /// The node keeps small files of its own there. The default has none.
+    fn state_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// The destination the layer derives from a peer's Reticulum keys (with its
     /// own application name and aspects), if it can say. A host that holds a
     /// contact code's keys but no announce uses this to name what to dial with

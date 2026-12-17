@@ -1544,6 +1544,69 @@ pub fn row_facts_of(bytes: &[u8]) -> Option<super::RowFacts> {
     })
 }
 
+/// The route of `node` a hello set carries, checked as the pre-seal answer's
+/// door checks it (CC 5.3.3.10 E1 steps 5 to 9) and stored nowhere: the key
+/// record and the bind are the node's own, both verify under the recorded key
+/// alone, and both cover `at_ms`.
+fn checked_route_of(
+    node: &str,
+    statements: &[(RowId, Arc<[u8]>)],
+    at_ms: i64,
+) -> Option<EngineNodeRoute> {
+    use ciris_persist::ask::rows::decode_statement;
+    use ciris_persist::federation::edition2::door::admit_row;
+    use ciris_persist::present::PRow;
+    use ciris_verify_core::edition2::family::SelectContext;
+    let stmts: Vec<&[u8]> = statements.iter().map(|(_, b)| &b[..]).collect();
+    let (record, bind) = engine_contact::pre_seal_rows(node, &stmts).ok()?;
+    let rec = ciris_verify_core::edition2::keys::check_key_record(
+        &decode_statement(record).ok()?.payload,
+    )
+    .ok()?;
+    let mut keys = std::collections::BTreeMap::new();
+    keys.insert(rec.kid, rec.key);
+    let record = admit_row(record, &keys, None, SelectContext::default()).ok()?;
+    let bind = admit_row(bind, &keys, None, SelectContext::default()).ok()?;
+    let at = u64::try_from(at_ms).ok()?;
+    let until = record
+        .payload
+        .get_text("valid_until")
+        .and_then(ciris_verify_core::cde::Value::as_u64);
+    if until.is_some_and(|u| u <= at) || bind.author.as_deref() != Some(node) {
+        return None;
+    }
+    let row = PRow::from_voices(std::slice::from_ref(&bind), &[None]).ok()?;
+    let route = engine_route_of(&row).ok().flatten()?;
+    (route.node_key == node
+        && route.identity == node
+        && route.valid_until_ms.is_none_or(|u| u > at))
+    .then_some(route)
+}
+
+/// What the limit on strangers' rows reads off a statement.
+pub fn stranger_facts_of(bytes: &[u8]) -> Option<super::StrangerFacts> {
+    use ciris_persist::ask::rows::decode_statement;
+    let everyone = row_facts_of(bytes)?.everyone;
+    let row = decode_statement(bytes).ok()?;
+    let own = ciris_verify_core::edition2::identity_ref(&row.kid);
+    let room = cuts::room_of(&row.payload);
+    let cuts = cuts::kind_of(&row).is_some();
+    let rule = cuts
+        || super::is_key_plane_family(&row.family)
+        || row.row_type == "delegates_to"
+        || ["self:", "membership:", "group:"]
+            .iter()
+            .any(|f| row.family.starts_with(f));
+    Some(super::StrangerFacts {
+        everyone,
+        signed_by: (own == row.iss).then(|| Arc::from(own.as_str())),
+        key: Some(Arc::from(own.as_str())),
+        room,
+        cuts,
+        rule,
+    })
+}
+
 pub fn feed_item_of(s: &ServedStatement) -> Result<Option<FeedItem>, PortError> {
     match feed_item(&s.bytes) {
         Ok(fi) => Ok(Some(FeedItem {
@@ -2525,6 +2588,86 @@ impl StorePort for PersistStore {
 
     fn row_facts(&self, bytes: &[u8]) -> Option<super::RowFacts> {
         row_facts_of(bytes)
+    }
+
+    fn stranger_facts(&self, bytes: &[u8]) -> Option<super::StrangerFacts> {
+        stranger_facts_of(bytes)
+    }
+
+    async fn key_held_since(&self, key: &PeerRef) -> Result<Option<i64>, PortError> {
+        self.first_held_ms(&key.0).await
+    }
+
+    async fn takes_out(&self, bytes: &[u8], at_ms: i64) -> Result<bool, PortError> {
+        self.takes_out_impl(bytes, at_ms).await
+    }
+
+    async fn signers_naming(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+        self.signers_naming_impl(row).await
+    }
+
+    async fn signers_of(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+        self.signers_of_rows([EngineRowId(row.0)]).await
+    }
+
+    async fn rows_signed_by(&self, key: &PeerRef) -> Result<Vec<RowId>, PortError> {
+        self.rows_signed_by_impl(key).await
+    }
+
+    async fn check_hello(
+        &self,
+        statements: &[(RowId, Arc<[u8]>)],
+        at_ms: i64,
+    ) -> Result<Option<super::CheckedHello>, PortError> {
+        use ciris_persist::ask::reads::KeyState;
+        use ciris_persist::ask::route_read::key_state_of;
+        let mut seen: Vec<Arc<str>> = Vec::new();
+        for (_, b) in statements {
+            let Some(node) = stranger_facts_of(b).and_then(|f| f.signed_by) else {
+                continue;
+            };
+            if seen.contains(&node) {
+                continue;
+            }
+            seen.push(Arc::clone(&node));
+            let Some(route) = checked_route_of(&node, statements, at_ms) else {
+                continue;
+            };
+            let held = self.statements_of(&RowId(route.row_id.0)).await?;
+            if !held.is_empty() {
+                continue;
+            }
+            match key_state_of(self.dir().as_ref(), &node, at_ms).await {
+                Ok(KeyState::Revoked) => continue,
+                Ok(KeyState::Live | KeyState::Lapsed) => {}
+                Err(e) if route_wait_of(&e).is_some() => continue,
+                Err(e) => return Err(route_read_error(&e)),
+            }
+            let Some(transit) = route.transit_xwing_pubkey else {
+                continue;
+            };
+            return Ok(Some(super::CheckedHello {
+                node: PeerRef(node),
+                destination_hash: route.destination_hash,
+                transit,
+            }));
+        }
+        Ok(None)
+    }
+
+    async fn trusted_signers(&self) -> Result<Vec<PeerRef>, PortError> {
+        let mut out = self.serve_seats().await?;
+        if let Ok(own) = self.node_identities(None).await {
+            out.extend(own.names.iter().map(|n| PeerRef(Arc::clone(n))));
+        }
+        // A holder's invocation must reach a node whoever carries it.
+        let holders = self
+            .engine
+            .accord_holders()
+            .await
+            .map_err(|e| PortError::Unavailable(format!("trusted_signers: {e}")))?;
+        out.extend(holders.iter().map(|h| PeerRef::new(&h.identity_ref)));
+        Ok(out)
     }
 
     async fn serve_seats(&self) -> Result<Vec<PeerRef>, PortError> {
@@ -3660,6 +3803,7 @@ mod store_port_persist_tests {
 }
 
 mod blobs;
+mod cuts;
 mod mls;
 
 #[cfg(test)]

@@ -805,6 +805,53 @@ impl RowFacts {
     pub fn key_plane(&self) -> bool {
         is_key_plane_family(&self.family)
     }
+
+    /// Whether the row is a key record.
+    #[must_use]
+    pub fn key_record(&self) -> bool {
+        &*self.family == "key:record"
+    }
+}
+
+/// What a row's own bytes say to the limit on strangers' rows
+/// (`mesh::strangers`). Read off the bytes; never a judgement of validity.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StrangerFacts {
+    /// Placed for everyone ([`RowFacts::everyone`]).
+    pub everyone: bool,
+    /// The identity reference of the signing key, whoever it signs for.
+    pub key: Option<Arc<str>>,
+    /// The identity reference of the signing key, where the row's signer is
+    /// that key itself. The store refuses a bad signature by a key it holds,
+    /// so a row that names a held key here cannot be forged into the store.
+    pub signed_by: Option<Arc<str>>,
+    /// The room the row is placed in, by its 32-byte group id.
+    pub room: Option<[u8; 32]>,
+    /// Of a kind that takes something out of what a node keeps (CC 2.7.3):
+    /// the end of a seat, a withdrawal, a recant, a takedown notice or a
+    /// revocation. Whether it does so here, [`StorePort::takes_out`] says.
+    pub cuts: bool,
+    /// Of a kind that can change who has standing here: a key, device, owner,
+    /// contact or membership row, or one that takes something out.
+    pub rule: bool,
+}
+
+/// What a hello that was checked but not stored says of its sender
+/// ([`StorePort::check_hello`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct CheckedHello {
+    /// The node the hello is of.
+    pub node: PeerRef,
+    /// The destination its route row states.
+    pub destination_hash: [u8; 16],
+    /// Its transit key.
+    pub transit: Box<[u8; 1216]>,
+}
+
+impl std::fmt::Debug for CheckedHello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckedHello").finish_non_exhaustive()
+    }
 }
 
 /// Whether a family header is of the key plane: `key:*` (records,
@@ -1317,6 +1364,80 @@ pub trait StorePort: Send + Sync + 'static {
     fn presents_disclosures(&self, bytes: &[u8]) -> bool {
         let _ = bytes;
         false
+    }
+
+    /// What a statement's bytes say to the limit on strangers' rows
+    /// ([`StrangerFacts`]). A pure read of the bytes; `None` for bytes that
+    /// are not a row statement. The default says only where the row is placed.
+    fn stranger_facts(&self, bytes: &[u8]) -> Option<StrangerFacts> {
+        self.row_facts(bytes).map(|f| StrangerFacts {
+            everyone: f.everyone,
+            ..StrangerFacts::default()
+        })
+    }
+
+    /// When this store first held the key record of `key` (POSIX ms), so that
+    /// it checks that key's signatures at its door; `None` where it holds
+    /// none. The default says none.
+    async fn key_held_since(&self, key: &PeerRef) -> Result<Option<i64>, PortError> {
+        let _ = key;
+        Ok(None)
+    }
+
+    /// Whether the offered row `bytes`, of a kind that takes something out
+    /// ([`StrangerFacts::cuts`]), would do so here (CC 2.7.3): what it takes
+    /// out is held and in force, and its signer is one who can take it out.
+    /// The signer's later rows of one kind about one thing say no. An error is
+    /// "cannot say". The default says no.
+    async fn takes_out(&self, bytes: &[u8], at_ms: i64) -> Result<bool, PortError> {
+        let _ = (bytes, at_ms);
+        Ok(false)
+    }
+
+    /// The keys that signed the held rows naming `row`, each once. The default
+    /// says none.
+    async fn signers_naming(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+        let _ = row;
+        Ok(Vec::new())
+    }
+
+    /// The keys the held statements of `row` name as their signers, each once,
+    /// proven or not. The default says none.
+    async fn signers_of(&self, row: &RowId) -> Result<Vec<PeerRef>, PortError> {
+        let _ = row;
+        Ok(Vec::new())
+    }
+
+    /// The held rows with a statement that names `key` as its signer, proven
+    /// or not. The default says none.
+    async fn rows_signed_by(&self, key: &PeerRef) -> Result<Vec<RowId>, PortError> {
+        let _ = key;
+        Ok(Vec::new())
+    }
+
+    /// Check a hello set and store nothing: the node's own key record and its
+    /// own route, both signed by that key, as the store's doors check them.
+    /// `None` where they do not pass, where the key revoked itself, or where
+    /// this store holds the route row (its own answer about it then counts).
+    /// The default cannot check one.
+    async fn check_hello(
+        &self,
+        statements: &[(RowId, Arc<[u8]>)],
+        at_ms: i64,
+    ) -> Result<Option<CheckedHello>, PortError> {
+        let _ = (statements, at_ms);
+        Ok(None)
+    }
+
+    /// The keys whose own rows are never counted as a stranger's, whoever
+    /// carries them: the serve seats and this node's own identities, and what
+    /// else the store trusts by itself (the accord holders).
+    async fn trusted_signers(&self) -> Result<Vec<PeerRef>, PortError> {
+        let mut out = self.serve_seats().await?;
+        if let Ok(own) = self.node_identities(None).await {
+            out.extend(own.names.iter().map(|n| PeerRef(Arc::clone(n))));
+        }
+        Ok(out)
     }
 
     /// What a statement's bytes say of who the row concerns and where it is

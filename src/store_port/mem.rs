@@ -1627,6 +1627,35 @@ impl StorePort for MemStore {
         facts_of(bytes)
     }
 
+    /// The route a hook installs for the set's route row, where the set also
+    /// carries what that route lists before it. Nothing is stored.
+    async fn check_hello(
+        &self,
+        statements: &[(RowId, Arc<[u8]>)],
+        _at_ms: i64,
+    ) -> Result<Option<crate::store_port::CheckedHello>, PortError> {
+        let g = self.lock();
+        for (_, b) in statements {
+            let held = derive(self.rule, b).is_some_and(|(s, _)| g.stmt_row.contains_key(&s));
+            let Some(h) = g.route_hooks.iter().find(|h| b.starts_with(&h.prefix)) else {
+                continue;
+            };
+            let whole = h
+                .route
+                .statements
+                .iter()
+                .all(|s| statements.iter().any(|(_, x)| **x == *s.bytes));
+            if !held && whole {
+                return Ok(Some(crate::store_port::CheckedHello {
+                    node: h.node.clone(),
+                    destination_hash: h.route.destination_hash,
+                    transit: h.route.transit_xwing_pubkey.clone(),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     async fn serve_seats(&self) -> Result<Vec<PeerRef>, PortError> {
         self.lock()
             .seats

@@ -898,6 +898,8 @@ struct Inner {
     hints: Mutex<HintIfaces>,
     /// The TCP targets the node was built with: a hint to one is held already.
     static_tcp: Vec<SocketAddr>,
+    /// The directory the transport identity is in.
+    state_dir: PathBuf,
     own: [u8; 16],
     named: DestinationHash,
     identity: Identity,
@@ -1115,6 +1117,7 @@ impl RnsLink {
             local,
             hints: Mutex::new(HintIfaces::default()),
             static_tcp: config.bootstrap.clone(),
+            state_dir: identity_dir(&config),
             own,
             named: named_hash,
             identity: identity.clone(),
@@ -1301,6 +1304,16 @@ fn channel_payload_mdu(link_mdu: usize) -> usize {
         .min(usize::from(u16::MAX))
 }
 
+/// The directory the transport identity's file is in.
+fn identity_dir(config: &RnsConfig) -> PathBuf {
+    match &config.identity {
+        RnsIdentity::File { path } | RnsIdentity::Keystore { path, .. } => path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+    }
+}
+
 /// The leviculum builder for a config: identity, storage, limits, direct-link
 /// settings and interfaces.
 fn node_builder(
@@ -1313,13 +1326,7 @@ fn node_builder(
         i.validate().map_err(LinkError::Interface)?;
     }
     consent::check(config, &all).map_err(LinkError::Interface)?;
-    let storage = match &config.identity {
-        RnsIdentity::File { path } | RnsIdentity::Keystore { path, .. } => path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
-            .join("reticulum_storage"),
-    };
+    let storage = identity_dir(config).join("reticulum_storage");
     let mut builder = ReticulumNodeBuilder::new()
         .identity(identity.clone())
         .storage_path(storage)
@@ -2200,6 +2207,10 @@ impl LinkLayer for RnsLink {
             .announce_destination(&self.inner.named, Some(&app_data))
             .await
             .map_err(|e| layer("announce", e))
+    }
+
+    fn state_dir(&self) -> Option<PathBuf> {
+        Some(self.inner.state_dir.clone())
     }
 
     fn own_destination(&self) -> [u8; 16] {

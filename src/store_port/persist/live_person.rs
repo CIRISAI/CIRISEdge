@@ -281,12 +281,13 @@ async fn keep(store: &crate::store_port::persist::PersistStore, statement: &[u8]
 }
 
 /// `owner` binds `node` at `scope` (the node voices it too), kept in `store`.
+/// Returns the owner's voice.
 async fn bind_at(
     store: &crate::store_port::persist::PersistStore,
     owner: &RealNode,
     node: &RealNode,
     scope: &BindingScope<'_>,
-) {
+) -> Vec<u8> {
     let (kid_o, iss_o) = signer_identity(&owner.signer).await.expect("identity");
     let (kid_n, iss_n) = signer_identity(&node.signer).await.expect("identity");
     let draft = owner_binding(
@@ -312,6 +313,7 @@ async fn bind_at(
     let by_node = node.store.engine.sign_draft(&voice).await.expect("node");
     keep(store, &by_owner).await;
     keep(store, &by_node).await;
+    by_owner
 }
 
 /// `owner` addresses a binding of its node `node` to `contact` (at `self`,
@@ -697,6 +699,7 @@ async fn persist_adapter_a_dialled_node_takes_its_dialler_owner_rows_for_that_no
         &PeerRef::new(&other.key),
         &record_of(&other),
         &enc,
+        None,
     )
     .await;
     assert!(
@@ -709,6 +712,7 @@ async fn persist_adapter_a_dialled_node_takes_its_dialler_owner_rows_for_that_no
         &PeerRef::new(&na.key),
         &record_of(&na),
         &enc,
+        None,
     )
     .await;
     assert_eq!(ok.tokens, vec![TOKEN_TAKEN], "{ok:?}");
@@ -1203,3 +1207,49 @@ async fn persist_adapter_a_second_devices_post_reads_once_its_occurrence_is_held
         other => panic!("M2 reads the post once its occurrence is held: {other:?}"),
     }
 }
+
+/// Would catch a first contact from memory that stores something, or that
+/// takes a hello the store's own door would refuse: the node's own pair
+/// passes and nothing is held after it; a changed route, another node's route
+/// and a route this store holds already do not.
+#[tokio::test]
+async fn persist_adapter_checks_a_hello_and_stores_nothing() {
+    use crate::store_port::RowId;
+    let (s, c, other) = (
+        real_node(0xe0).await,
+        real_node(0xe1).await,
+        real_node(0xe2).await,
+    );
+    let at = i64::try_from(now_ms()).unwrap();
+    let set = |route: &[u8]| -> Vec<(RowId, Arc<[u8]>)> {
+        vec![
+            (RowId([1; 32]), Arc::from(&c.record[..])),
+            (RowId([2; 32]), Arc::from(route)),
+        ]
+    };
+    let got = s
+        .store
+        .check_hello(&set(&c.route), at)
+        .await
+        .unwrap()
+        .expect("the node's own pair");
+    assert_eq!(
+        (&*got.node.0, got.destination_hash),
+        (c.key.as_str(), c.dest)
+    );
+    assert!(!s.store.has(&sid(&c.record)).await.unwrap());
+    assert!(!s.store.has(&sid(&c.route)).await.unwrap());
+    let mut changed = c.route.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    for route in [&changed, &other.route] {
+        let got = s.store.check_hello(&set(route), at).await.unwrap();
+        assert!(got.is_none(), "{got:?}");
+    }
+    keep(&s.store, &c.record).await;
+    keep(&s.store, &c.route).await;
+    let got = s.store.check_hello(&set(&c.route), at).await.unwrap();
+    assert!(got.is_none(), "held: the store's own answer counts");
+}
+
+#[path = "live_strangers.rs"]
+mod live_strangers;

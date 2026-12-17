@@ -39,6 +39,7 @@ use super::frame::Frame;
 use super::person_rows::OfferFeed;
 use super::replicate::{Action, Event, LanePolicy, PeerSession, ReplicateConfig};
 use super::required::{self, Intake, Reach};
+use super::strangers::{LinkGate, Why};
 use crate::store_port::{
     MayReceive, PeerRef, PortError, PutOutcome, StatementId, StorePort, WaitKind,
 };
@@ -464,6 +465,9 @@ pub struct DriverConfig {
     pub rewants: Option<tokio::sync::broadcast::Sender<Vec<StatementId>>>,
     /// The node's remembered final refusals (a deletion duty).
     pub finals: Option<Arc<FinalBook>>,
+    /// The limit on strangers' rows, as this session's link asks it. `None`:
+    /// there is none.
+    pub strangers: Option<LinkGate>,
 }
 
 impl Default for DriverConfig {
@@ -481,6 +485,7 @@ impl Default for DriverConfig {
             pulse: None,
             rewants: None,
             finals: None,
+            strangers: None,
         }
     }
 }
@@ -501,11 +506,37 @@ struct Ctx {
     shutdown: watch::Receiver<bool>,
     row_book: Option<Arc<RowBook>>,
     finals: Option<Arc<FinalBook>>,
+    strangers: Option<LinkGate>,
     /// The audience-fault reasons already logged by this session.
     faults_logged: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl Ctx {
+    /// Apply a row within the limit on strangers' rows. `None`: the limit is
+    /// reached and the row did not go to the store.
+    async fn apply_counted(
+        &self,
+        peer: &PeerRef,
+        bytes: &Arc<[u8]>,
+        row: RowId,
+        why: Why,
+    ) -> Result<Option<PutOutcome>, Stop> {
+        let permit = match &self.strangers {
+            None => None,
+            Some(g) => match g.admit(bytes, why).await {
+                Some(p) => Some(p),
+                None => return Ok(None),
+            },
+        };
+        let outcome = self
+            .retry(|| self.store.apply(peer, Arc::clone(bytes), row))
+            .await?;
+        if let Some(p) = permit {
+            p.settle(&outcome);
+        }
+        Ok(Some(outcome))
+    }
+
     /// Run a store call, repeating it while the store is unavailable. A
     /// corrupt answer ends the session, counted and logged with the store's
     /// own words (they name the read, never an address).
@@ -744,7 +775,6 @@ impl Driver {
 
     /// Offer rows not taken again: a row received later names them.
     async fn reoffer(&mut self, ids: Vec<StatementId>) -> Result<(), Stop> {
-        let store = Arc::clone(&self.ctx.store);
         let peer = self.ctx.peer.clone();
         let mut fetch = Vec::new();
         let mut admitted = false;
@@ -755,11 +785,11 @@ impl Driver {
                 continue;
             };
             self.ctx.counters.add(required::TOKEN_KEPT_APPLIED);
-            let o = self
-                .ctx
-                .retry(|| store.apply(&peer, Arc::clone(&b), r))
-                .await?;
-            admitted |= matches!(o, PutOutcome::Admitted);
+            // Put back by the limit on strangers' rows: wanted again.
+            match self.ctx.apply_counted(&peer, &b, r, Why::Offered).await? {
+                Some(o) => admitted |= matches!(o, PutOutcome::Admitted),
+                None => fetch.push(id),
+            }
         }
         if admitted {
             self.admitted.bump();
@@ -1106,10 +1136,21 @@ impl Driver {
                         }
                     }
                 }
-                let outcome = self
-                    .ctx
-                    .retry(|| s.apply(&peer, Arc::clone(&bytes), row_id))
-                    .await?;
+                let why = if self
+                    .asked
+                    .as_ref()
+                    .is_some_and(|b| b.was_offered(&statement_id))
+                {
+                    Why::Asked
+                } else {
+                    Why::Offered
+                };
+                // Put back by the limit on strangers' rows: the peer offers
+                // it again, and it is wanted again then.
+                let Some(outcome) = self.ctx.apply_counted(&peer, &bytes, row_id, why).await?
+                else {
+                    return Ok(vec![Event::PutBack { statement_id }]);
+                };
                 let mut admitted = matches!(outcome, PutOutcome::Admitted);
                 let mut events = vec![Event::Applied {
                     statement_id,
@@ -1125,8 +1166,10 @@ impl Driver {
                         continue;
                     };
                     self.ctx.counters.add(required::TOKEN_KEPT_APPLIED);
-                    let o = self.ctx.retry(|| s.apply(&peer, Arc::clone(&b), r)).await?;
-                    admitted |= matches!(o, PutOutcome::Admitted);
+                    match self.ctx.apply_counted(&peer, &b, r, Why::Offered).await? {
+                        Some(o) => admitted |= matches!(o, PutOutcome::Admitted),
+                        None => fetch.push(id),
+                    }
                 }
                 if !fetch.is_empty() {
                     self.ctx
@@ -1530,6 +1573,7 @@ pub async fn run_peer(
             shutdown: shutdown.clone(),
             row_book: cfg.row_book.clone(),
             finals: cfg.finals.clone(),
+            strangers: cfg.strangers.clone(),
             faults_logged: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         },
         admitted,
@@ -1597,6 +1641,7 @@ mod tests {
             pulse: None,
             rewants: None,
             finals: None,
+            strangers: None,
             replicate: fast(),
             tick_ms: 5,
             store_retry_ms: 2,
@@ -1624,6 +1669,7 @@ mod tests {
             wake: Arc::new(AdmittedWake::new()),
             counters: Arc::new(Counters::default()),
             finals: None,
+            strangers: None,
             offers: Mutex::new(None),
             pulse: Mutex::new(None),
         }

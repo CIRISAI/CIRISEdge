@@ -524,6 +524,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_owner_rows_not_dialled` | `src/mesh/owner_rows.rs` |
 | `mesh_owner_rows_not_got` | `src/mesh/owner_rows.rs` |
 | `mesh_owner_rows_occurrence_not_kept` | `src/mesh/owner_rows.rs` |
+| `mesh_owner_rows_put_back` | `src/mesh/owner_rows.rs` |
 | `mesh_owner_rows_refused` | `src/mesh/owner_rows.rs` |
 | `mesh_owner_rows_served` | `src/mesh/owner_rows.rs` |
 | `mesh_owner_rows_taken` | `src/mesh/owner_rows.rs` |
@@ -553,6 +554,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_peer_apply_admitted` | `src/mesh/node.rs` |
 | `mesh_peer_apply_already_held` | `src/mesh/node.rs` |
 | `mesh_peer_apply_held` | `src/mesh/node.rs` |
+| `mesh_peer_apply_put_back` | `src/mesh/peer.rs` |
 | `mesh_peer_apply_refused` | `src/mesh/peer.rs` |
 | `mesh_peer_apply_waiting` | `src/mesh/node.rs` |
 | `mesh_peer_data_unknown_link` | `src/mesh/peer.rs` |
@@ -721,6 +723,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_shape_unattributed_unshaped` | `src/mesh/shape/book.rs` |
 | `mesh_shape_unexpected_negotiation` | `src/mesh/shape/book.rs` |
 | `mesh_shape_unknown_link` | `src/mesh/shape/book.rs` |
+| `mesh_stranger_hello_unstored` | `src/mesh/strangers.rs` |
+| `mesh_stranger_rows_file_failed` | `src/mesh/strangers.rs` |
+| `mesh_stranger_rows_full` | `src/mesh/strangers.rs` |
+| `mesh_stranger_rows_over` | `src/mesh/strangers.rs` |
 | `mesh_telemetry_counts_lost` | `src/mesh/gauge.rs` |
 | `mesh_telemetry_events_dropped` | `src/mesh/gauge.rs` |
 | `mesh_telemetry_scope_folded` | `src/mesh/gauge.rs` |
@@ -922,4 +928,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-913 tokens.
+919 tokens.

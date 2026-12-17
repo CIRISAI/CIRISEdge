@@ -148,6 +148,7 @@ use super::pace::{PaceOut, Queued};
 use super::seal::{Lane, LinkSeal, SealError};
 use super::shape::cell::{OfferKind, ShapeOffer, OFFER_MAGIC};
 use super::shape::MAX_SHAPED_MESSAGE;
+use super::strangers::{LinkGate, StrangerGate, Why};
 use super::wire::pacer::LinkPacers;
 use crate::store_port::{
     NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort,
@@ -193,6 +194,9 @@ pub const TOKEN_TIMEOUT_NO_ROUTE: &str = "mesh_peer_handshake_timeout_no_route";
 pub const TOKEN_TIMEOUT_DIALLER_SILENT: &str = "mesh_peer_handshake_timeout_dialler_silent";
 /// The token a store's refusal of a statement is counted under.
 pub const TOKEN_APPLY_REFUSED: &str = "mesh_peer_apply_refused";
+/// Count: a row was put back by the limit on strangers' rows
+/// ([`super::strangers`]); it did not reach the store.
+pub const TOKEN_APPLY_PUT_BACK: &str = "mesh_peer_apply_put_back";
 /// Most accord objects an unattributed link carries each way (the replication
 /// session's own buffer limit).
 pub const MAX_ACCORD_OBJECTS: usize = 8;
@@ -448,6 +452,8 @@ pub struct ResolvedRoute {
     pub destination_hash: [u8; 16],
     /// The node's transit key.
     pub transit: Box<[u8; STATIC_PUBLIC_LEN]>,
+    /// False where the route is from a hello that was checked and not stored.
+    pub stored: bool,
 }
 
 impl std::fmt::Debug for ResolvedRoute {
@@ -630,6 +636,8 @@ pub struct LinkSession {
     mode: Option<Mode>,
     confirmed: bool,
     promotion_sent: bool,
+    /// The peer's route is from a hello that was not stored.
+    route_unstored: bool,
     rekeyed: bool,
     seal: Option<SharedSeal>,
     gate: MediaGate,
@@ -690,6 +698,7 @@ impl LinkSession {
             mode: None,
             confirmed: false,
             promotion_sent: false,
+            route_unstored: false,
             rekeyed: false,
             seal: None,
             gate: MediaGate::default(),
@@ -1469,6 +1478,7 @@ impl LinkSession {
             return self.fail(e.token());
         }
         self.promotion_sent = true;
+        self.route_unstored = !route.stored;
         out
     }
 
@@ -1489,7 +1499,7 @@ impl LinkSession {
                 let mut out = vec![
                     SessionAction::Verified {
                         key: PeerRef::new(&kid),
-                        standing: true,
+                        standing: !self.route_unstored,
                     },
                     Self::count("mesh_peer_promoted"),
                 ];
@@ -1958,11 +1968,13 @@ enum Owned {
 }
 
 /// Answer one store query. The statements of an `Apply` go in order; each
-/// outcome becomes one counter token and none is interpreted.
+/// outcome becomes one counter token and none is interpreted. A row the limit
+/// on strangers' rows puts back does not reach the store.
 pub async fn answer_query(
     store: &dyn StorePort,
     q: StoreQuery,
     at_ms: i64,
+    strangers: Option<&LinkGate>,
 ) -> (StoreAnswer, Vec<&'static str>) {
     let mut extra = Vec::new();
     let answer = match q {
@@ -1989,8 +2001,30 @@ pub async fn answer_query(
         }
         StoreQuery::Apply { from, rows } => {
             let mut tokens = Vec::with_capacity(rows.len());
+            let mut full = false;
             for (row, bytes) in rows {
-                tokens.push(match store.apply(&from, bytes, row).await {
+                // A hello is of no use in part: the first row put back keeps
+                // the rest of the set with it.
+                if full {
+                    tokens.push(TOKEN_APPLY_PUT_BACK);
+                    continue;
+                }
+                let permit = match strangers {
+                    None => None,
+                    Some(g) => match g.admit(&bytes, Why::Offered).await {
+                        Some(p) => Some(p),
+                        None => {
+                            full = true;
+                            tokens.push(TOKEN_APPLY_PUT_BACK);
+                            continue;
+                        }
+                    },
+                };
+                let outcome = store.apply(&from, bytes, row).await;
+                if let (Some(p), Ok(o)) = (permit, &outcome) {
+                    p.settle(o);
+                }
+                tokens.push(match outcome {
                     Ok(PutOutcome::Admitted) => "mesh_peer_apply_admitted",
                     Ok(PutOutcome::AlreadyHeld) => "mesh_peer_apply_already_held",
                     Ok(PutOutcome::Held { .. }) => "mesh_peer_apply_held",
@@ -2018,6 +2052,7 @@ async fn route_of(
             peer: node.clone(),
             destination_hash: r.destination_hash,
             transit: r.transit_xwing_pubkey,
+            stored: true,
         }),
         Ok(RouteAnswer::NoRoute) => None,
         Ok(RouteAnswer::Contested(_)) => {
@@ -2094,6 +2129,7 @@ pub async fn run_links_with(
         planes: None,
         onion: None,
         quiet: None,
+        strangers: None,
     };
     run_links_full(node, layer, store, up, cfg, stats, opts).await
 }
@@ -2162,6 +2198,8 @@ pub struct RunOptions {
     /// True while the node is suspended: the admission tick parks. `None`:
     /// never suspended.
     pub quiet: Option<watch::Receiver<bool>>,
+    /// The limit on strangers' rows. `None`: there is none.
+    pub strangers: Option<Arc<StrangerGate>>,
 }
 
 /// Where a bare onion frame goes: the link and the frame (a newtype so the
@@ -2267,6 +2305,7 @@ pub async fn run_links_full(
         planes,
         onion,
         quiet,
+        strangers,
     } = opts;
     let quiet = quiet.unwrap_or_else(crate::mesh::pressure::never_quiet);
     let gate = admit.map(|c| AdmissionGate::new(c, layer.clone(), stats.clone()));
@@ -2378,8 +2417,18 @@ pub async fn run_links_full(
                     shape_state: ShapeState::Idle,
                     shape_hold: false,
                     pending_offer: None,
+                    strangers: strangers.clone(),
                 };
-                set.spawn(t.run(initiator, peer_destination, rx));
+                if let Some(g) = &strangers {
+                    g.link_up(link, t.dialled);
+                }
+                let strangers = strangers.clone();
+                set.spawn(async move {
+                    t.run(initiator, peer_destination, rx).await;
+                    if let Some(g) = &strangers {
+                        g.link_down(link);
+                    }
+                });
             }
             LinkEvent::Data { link, bytes } => {
                 // Nothing here waits on one link: a full queue closes that
@@ -2523,6 +2572,7 @@ struct LinkTask {
     shutdown: Option<watch::Receiver<bool>>,
     notes: Option<mpsc::Sender<LinkNote>>,
     dialled: Option<[u8; 16]>,
+    strangers: Option<Arc<StrangerGate>>,
     sinks: Sinks,
     gate: Option<Arc<AdmissionGate>>,
     adm_keyed: bool,
@@ -3082,7 +3132,43 @@ impl LinkTask {
     }
 
     async fn ask(&self, q: StoreQuery) -> StoreAnswer {
-        let (answer, extra) = answer_query(self.store.as_ref(), q, self.wall.wall_ms()).await;
+        let gate = self
+            .strangers
+            .as_ref()
+            .map(|g| g.for_link(self.link, self.session.peer().cloned()));
+        let at_ms = self.wall.wall_ms();
+        let (hello, asked) = match &q {
+            StoreQuery::Apply { rows, .. } if gate.is_some() => (Some(rows.clone()), None),
+            StoreQuery::Route { node } => (None, Some(Ok(node.clone()))),
+            StoreQuery::Resolve { destination } => (None, Some(Err(*destination))),
+            StoreQuery::Apply { .. } => (None, None),
+        };
+        let (mut answer, extra) = answer_query(self.store.as_ref(), q, at_ms, gate.as_ref()).await;
+        if let Some(g) = gate {
+            match &answer {
+                StoreAnswer::Applied { tokens } if tokens.contains(&TOKEN_APPLY_PUT_BACK) => {
+                    g.keep_hello(hello.unwrap_or_default());
+                }
+                // A hello that had no room in the store answers for itself,
+                // where the store has nothing to say against its node's route.
+                StoreAnswer::Resolved(_) if extra.is_empty() => {
+                    let of_it = g.hello_route(at_ms).await.filter(|h| match &asked {
+                        Some(Ok(node)) => *node == h.node,
+                        Some(Err(destination)) => *destination == h.destination_hash,
+                        None => false,
+                    });
+                    if let Some(h) = of_it {
+                        answer = StoreAnswer::Resolved(Some(ResolvedRoute {
+                            peer: h.node,
+                            destination_hash: h.destination_hash,
+                            transit: h.transit,
+                            stored: false,
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
         for t in extra {
             self.bump(t);
         }

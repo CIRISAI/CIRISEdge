@@ -14,7 +14,7 @@ use crate::store_port::{NodeAtAnswer, RouteAnswer};
 pub(crate) struct Live {
     pub(crate) store: PersistStore,
     /// Keeps the temp directory alive.
-    dir: tempfile::TempDir,
+    pub(super) dir: tempfile::TempDir,
 }
 
 async fn open(seed_byte: u8) -> Live {
@@ -1279,6 +1279,7 @@ pub(super) fn mesh_config(
             pulse: None,
             rewants: None,
             finals: None,
+            strangers: None,
             replicate: ReplicateConfig {
                 readvertise_ms: 200,
                 want_timeout_ms: 300,
@@ -2339,6 +2340,11 @@ async fn store_port_live_a_bundle_without_an_anchor_is_refused_not_anchored() {
         in_force(&b.store).await.is_empty(),
         "nothing is in force without an anchor"
     );
+    // Nor is it kept.
+    for st in &list {
+        let id = StatementId(statement_id_of(st).unwrap());
+        assert!(!b.store.has(&id).await.unwrap(), "nothing of it is kept");
+    }
     assert_eq!(
         out,
         PutOutcome::Refused {

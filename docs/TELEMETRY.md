@@ -75,6 +75,8 @@ at `ae8f53ac`. Every token here is a name the code books; nothing is added for t
 | `mesh_node_repl_unattributed` | `src/mesh/node.rs` | Count: a replication frame arrived on a link that is not attributed. |
 | `mesh_node_suspend_closes_cut` | `src/mesh/pressure.rs` | Count: `suspend` reached its deadline with link closes still running (they run all at once); they were cut and the transport stop closes those links. |
 | `mesh_node_suspend_stop_late` | `src/mesh/pressure.rs` | Count: the transport stop of a `suspend` ran past the deadline; `suspend` returned on time, not quiescent, and the stop finished on its own task, which the next `resume` waits for. |
+| `mesh_owner_rows_put_back` | `src/mesh/owner_rows.rs` | Count: the owner rows a dialler sent of itself were put back, the limit on strangers' rows being reached. The dialler is told, and sends them again on its next link. |
+| `mesh_peer_apply_put_back` | `src/mesh/peer.rs` | Count: a row of a hello, or an accord row, was put back by the limit on strangers' rows. It did not reach the store. |
 | `mesh_reach_grew` | `src/mesh/required.rs` | Count (by amount): identities joined a link's required set on a later reading (a fresh owner binding, a new device); the rows about each are offered. |
 | `mesh_reach_kept_applied` | `src/mesh/required.rs` | Count: a row not taken earlier was applied from its kept bytes (bounded) because a row received later named its identity: a proof that crossed before the row it proves does not cross twice. |
 | `mesh_reach_proof_unavailable` | `src/mesh/required.rs` | Count: reading the rows held about a signer (`person_rows`) failed; the feed walk still advertises what the peer requires. |
@@ -103,6 +105,10 @@ at `ae8f53ac`. Every token here is a name the code books; nothing is added for t
 | `mesh_row_unsolicited` | `src/mesh/replicate.rs` | Count: a `Row` arrived that this session had not wanted. |
 | `mesh_row_wait_kept` | `src/mesh/replicate.rs` | Count: a statement the store answered `Waiting` for turned out to be held (the new door keeps it and admits it by itself), so it was not wanted again. |
 | `mesh_row_waiting` | `src/mesh/replicate.rs` | Count: the store kept nothing and is waiting for something it does not hold. The statement is owed and is wanted again. Not a refusal. |
+| `mesh_stranger_hello_unstored` | `src/mesh/strangers.rs` | Count: a link was brought up with a hello that was checked and kept with the link, not stored. |
+| `mesh_stranger_rows_file_failed` | `src/mesh/strangers.rs` | Count: the file that keeps the limit's count over a restart could not be read or written. |
+| `mesh_stranger_rows_full` | `src/mesh/strangers.rs` | Count: a stranger's row was put back because the limit on strangers' rows is reached. Not a refusal: the peer offers it again. Rising all day on a node in normal use, the limit is set too low. |
+| `mesh_stranger_rows_over` | `src/mesh/strangers.rs` | Count: a stranger's row was taken although the limit on strangers' rows is reached: it takes something out of what this node holds, or a trusted key names it. It fills the limit further. |
 
 The full set of tokens the library books (link bring-up, the request door, the mailbox, calls,
 the blob plane, shaping) is larger; each is a `TOKEN_*` constant or a literal beside the code

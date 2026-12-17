@@ -164,7 +164,7 @@ impl Pair {
                     },
                     SessionAction::AskStore(q) => {
                         let store = if side == Side::A { &self.sa } else { &self.sb };
-                        let (ans, extra) = answer_query(store.as_ref(), q, NOW_MS).await;
+                        let (ans, extra) = answer_query(store.as_ref(), q, NOW_MS, None).await;
                         let mut more: Vec<SessionAction> = extra
                             .into_iter()
                             .map(|t| SessionAction::Count { token: t })
@@ -461,6 +461,7 @@ async fn peer_a_route_for_another_destination_is_refused_even_from_the_store() {
             peer: b.me.clone(),
             destination_hash: wrong.destination_hash,
             transit: wrong.transit_xwing_pubkey,
+            stored: true,
         },
     ))));
     assert!(matches!(
@@ -588,6 +589,7 @@ async fn peer_a_second_plain_hello_or_one_at_the_dialled_end_closes_the_link() {
             peer: b.me.clone(),
             destination_hash: b.dest,
             transit: b.route.transit_xwing_pubkey.clone(),
+            stored: true,
         },
     ))));
     assert!(acts.iter().any(|x| matches!(x, SessionAction::SendRaw(_))));
@@ -749,6 +751,7 @@ async fn peer_hello_statements_are_applied_in_order_and_each_outcome_counted() {
             rows,
         },
         NOW_MS,
+        None,
     )
     .await;
     assert_eq!(
@@ -1506,6 +1509,7 @@ fn spawn_node_admit(net: &MemNet, t: &Tn, admit: crate::mesh::admit::AdmitConfig
             planes: None,
             onion: None,
             quiet: None,
+            strangers: None,
         },
     ));
     Dn { layer, stats, ups }
@@ -2133,6 +2137,7 @@ async fn peer_only_an_identity_dial_that_closes_before_keying_sends_raw_closed()
                 planes: Some(claims),
                 onion: None,
                 quiet: None,
+                strangers: None,
             },
         ));
         let link = layer
