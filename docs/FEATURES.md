@@ -176,7 +176,7 @@ witness exercises it; its witnesses are the wire's own tests.
 | 5.1 | Room epoch keys, grants to a room key and to a device, the chat seal and the stream key | DRIVEN when configured | `src/rooms/keys.rs` | `a_device_grant_round_trips_and_only_that_device_opens_it` |
 | 5.2 | Room-key policy: removals coalesced into one mint (2 s), an admission grants the current key only, past-epoch keys deleted after the archive window | DRIVEN when configured | `src/mesh/wire/rooms.rs` | `a_burst_of_removals_closes_keys_at_once_and_makes_one_mint_due_after_the_window` |
 | 5.3 | The seal's write refusals (`recipient_excluded`, no wrap target) | DRIVEN when configured | `src/rooms/keys.rs`, `src/mesh/wire/rooms.rs` | `a_recipient_that_cannot_be_wrapped_to_is_named_and_the_others_still_get_their_grant` |
-| 5.4 | MLS, lifted and off (cargo feature `rooms-mls`, off by default; not day one) | BUILT | `src/rooms/mls/` | `a_short_init_key_past_the_gate_is_refused_and_the_group_survives` |
+| 5.4 | The MLS groups of a room and of each call (cargo feature `rooms-mls`, on by default; `WireConfig::mls`) | DRIVEN when configured | `src/rooms/mls/`, `src/mesh/wire/mls.rs` | `call_a_two_node_group_forms_over_rows_with_no_chat_group` |
 | 5.5 | Room and chat row producers (persist's, by ruling) | ABSENT | | |
 
 ## 6. Sealed envelopes and the mailbox

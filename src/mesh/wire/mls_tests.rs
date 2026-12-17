@@ -24,8 +24,8 @@ use crate::rooms::mls::leaf::{VouchEnd, MLS_LEAF_REFUSED, MLS_LEAF_VOUCH_ENDED};
 use crate::rooms::mls::test_support::{member_of, room_ref, spec, TestDoor, NOW};
 use crate::rooms::store::MemoryRoomStateStore;
 use crate::store_port::mls::{
-    CommitHeadAnswer, MlsBlindDraft, MlsDraft, MlsPage, MlsPen, MlsSignerSeat, MlsVouchEnd,
-    WelcomeRow,
+    CommitHeadAnswer, MlsBlindDraft, MlsDraft, MlsHeadsDraft, MlsPage, MlsPen, MlsRosterHead,
+    MlsRosterHeads, MlsSignerSeat, MlsVersion, MlsVouchEnd, WelcomeRow,
 };
 use crate::store_port::{RefusalName, StatementId, VoiceKey, VoiceKeys, WaitKind};
 
@@ -101,6 +101,16 @@ pub(crate) struct Ledger {
     seats: Option<HashSet<String>>,
     /// The X-Wing key each device states in its room key record, by device.
     key_records: BTreeMap<String, Box<[u8; WELCOME_KEY_LEN]>>,
+    /// The roster heads a test tells apart, by row; any other seats everybody
+    /// and states no group.
+    heads: BTreeMap<[u8; 32], PlantedHead>,
+}
+
+/// A roster head as a test plants it.
+#[derive(Clone, Default)]
+struct PlantedHead {
+    without: BTreeSet<String>,
+    states: Option<(u64, u64)>,
 }
 
 /// The store one node sees: the shared ledger, less the rows hidden from it.
@@ -588,7 +598,11 @@ impl StorePort for Store {
         self.ledger.lock().unwrap().reads += 1;
         let held: HashMap<[u8; 32], Facts> = self.rows().into_iter().collect();
         let mut past = HashSet::new();
+        let heads = self.ledger.lock().unwrap().heads.clone();
         for p in &commit.parents[1..] {
+            if heads.contains_key(&p.0) {
+                continue;
+            }
             if let Some(r) = self.unheld_in_past(p.0) {
                 return Ok(MlsRead::Waits(RowId(r)));
             }
@@ -667,6 +681,35 @@ impl StorePort for Store {
                 .filter(|w| devices.contains(&w.device))
                 .collect(),
         ))
+    }
+
+    async fn mls_roster_heads(
+        &self,
+        _room: &str,
+        ask: MlsHeadsDraft<'_>,
+    ) -> Result<MlsRead<MlsRosterHeads>, PortError> {
+        let mut l = self.ledger.lock().unwrap();
+        l.reads += 1;
+        let mut out = MlsRosterHeads::default();
+        for row in ask.heads {
+            let h = l.heads.get(&row.0).cloned().unwrap_or_default();
+            out.heads.push(MlsRosterHead {
+                row: *row,
+                seats: ask
+                    .members
+                    .iter()
+                    .filter(|m| !h.without.contains(*m) && !l.unseated.contains(*m))
+                    .cloned()
+                    .collect(),
+                gen: h.states.map(|(gen, _)| gen),
+            });
+            out.versions.extend(h.states.map(|(gen, suite)| MlsVersion {
+                row: *row,
+                gen,
+                suite,
+            }));
+        }
+        Ok(MlsRead::Answer(out))
     }
 
     async fn mls_device_seated(
@@ -1224,6 +1267,19 @@ impl World {
     /// The devices that hold a seat in the room from now on.
     pub(crate) fn seat_devices(&self, devices: &[&str]) {
         self.ledger.lock().unwrap().seats = Some(devices.iter().map(|d| (*d).to_owned()).collect());
+    }
+
+    /// The roster head `row` does not seat `members`.
+    pub(crate) fn head_without(&self, row: RowId, members: &[&str]) {
+        let mut l = self.ledger.lock().unwrap();
+        l.heads.entry(row.0).or_default().without =
+            members.iter().map(|m| (*m).to_owned()).collect();
+    }
+
+    /// The roster head `row` states the room's MLS group itself.
+    pub(crate) fn head_states(&self, row: RowId, gen: u64, suite: u64) {
+        let mut l = self.ledger.lock().unwrap();
+        l.heads.entry(row.0).or_default().states = Some((gen, suite));
     }
 
     /// No roster head seats `member` from now on (the double's plant).
@@ -3545,6 +3601,10 @@ fn the_wire_tokens_are_distinct() {
         MLS_KEY_PACKAGE_VOUCH_WAITING,
         MLS_FAILED_KEY_PACKAGE_EVICTED,
         MLS_COMMIT_WAITS_ROSTER_HEAD,
+        MLS_ADD_WAITS_ROSTER_HEADS,
+        MLS_COMMIT_WAITS_ROSTER_HEADS,
+        MLS_COMMIT_WAITS_ROSTER_VERSIONS,
+        MLS_COMMIT_WAITS_ROSTER_READ,
         MLS_COMMIT_PUT_REFUSED,
         MLS_COMMIT_APPLY_FAILED,
         MLS_COMMIT_WAITS_PREV,

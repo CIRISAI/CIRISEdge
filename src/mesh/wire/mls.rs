@@ -97,11 +97,17 @@ use crate::store_port::{room_group_id, PortError, PutOutcome, RoomVoices, RowId,
 
 #[path = "mls_ends.rs"]
 mod ends;
-use ends::{Added, AskRec, EndsRt, LostRec, Want};
+use ends::{Added, AskRec, EndsRt, LostRec, Plan, Want};
 pub use ends::{
     MLS_ASK_ANSWERED, MLS_ASK_NO_KEY_PACKAGE, MLS_ASK_PLACED, MLS_ASK_PUT_NOT_KEPT,
     MLS_ASK_WAITS_ANSWER, MLS_ASK_WAITS_SEAT, MLS_COMMIT_OWN_LEAF_ENDED, MLS_COMMIT_WAITS_ENDS,
     MLS_ENDED_LEAF_REMOVED,
+};
+#[path = "mls_heads.rs"]
+mod heads;
+pub use heads::{
+    CommitWaitCause, MLS_ADD_WAITS_ROSTER_HEADS, MLS_COMMIT_WAITS_ROSTER_HEADS,
+    MLS_COMMIT_WAITS_ROSTER_READ, MLS_COMMIT_WAITS_ROSTER_VERSIONS,
 };
 #[path = "mls_calls.rs"]
 mod calls;
@@ -527,6 +533,16 @@ pub enum MlsOut {
         /// Why.
         cause: StartsForkedCause,
     },
+    /// Two changes of the room's roster were made at once, and a Commit of the
+    /// group, or one device's place in it, waits until a later change names both.
+    /// Told once per cause until a Commit can be made again, and once per device
+    /// until the heads change.
+    CommitWaits {
+        /// The group.
+        group: GroupRef,
+        /// What waits.
+        cause: CommitWaitCause,
+    },
 }
 
 /// Why a device's start forked ([`MlsOut::StartsForked`]).
@@ -672,6 +688,8 @@ struct RoomRt {
     /// ([`MLS_COMMIT_WAITS_ROSTER_HEAD`]) and a renewal on the head Commit
     /// ([`MLS_VOUCH_RENEWAL_WAITS_HEAD`]).
     told_waits: HashSet<&'static str>,
+    /// Devices the host was told no head of the roster seats beside the others.
+    told_left_out: BTreeSet<String>,
     left: bool,
     /// A leaf minted for a renewal (its vouch row placed) that the group has
     /// not taken: the next try uses it, and places no second vouch.
@@ -824,6 +842,7 @@ struct Intent {
     call: Option<String>,
     epoch: u64,
     head: String,
+    further_heads: Vec<String>,
     spends: Vec<String>,
     /// The withdrawals it follows.
     follows: Vec<String>,
@@ -1179,6 +1198,9 @@ impl MlsWire {
         heads.sort_unstable_by_key(|h| h.0);
         heads.dedup();
         if !heads.is_empty() {
+            if r.roster.as_ref().is_some_and(|(was, _)| *was != heads) {
+                r.heads_changed(now_patience);
+            }
             r.roster = Some((heads, note.proposer.clone()));
             r.told_waits.remove(MLS_COMMIT_WAITS_ROSTER_HEAD);
         }
@@ -3159,17 +3181,17 @@ impl MlsWire {
 
     // ---- the owed Commits ------------------------------------------------
 
-    /// The roster head a Commit names, or a wait (counted once). A Commit row has
-    /// room for one head; of several the lowest is named.
-    fn roster_head(&self, rt: &mut Rt, room: &str) -> Option<RowId> {
-        let r = rt.rooms.get_mut(room)?;
-        if let Some(h) = r.roster.as_ref().and_then(|(h, _)| h.first()) {
-            return Some(*h);
-        }
-        if r.told_waits.insert(MLS_COMMIT_WAITS_ROSTER_HEAD) {
+    /// Whether a roster head of the room is known; a Commit waits for one (counted
+    /// once). Which it names is [`Self::plan_heads`]'s.
+    fn knows_roster(&self, rt: &mut Rt, room: &str) -> bool {
+        let Some(r) = rt.rooms.get_mut(room) else {
+            return false;
+        };
+        let known = r.roster.is_some();
+        if !known && r.told_waits.insert(MLS_COMMIT_WAITS_ROSTER_HEAD) {
             self.bump(MLS_COMMIT_WAITS_ROSTER_HEAD);
         }
-        None
+        known
     }
 
     fn i_proposed(rt: &Rt, room: &str) -> bool {
@@ -3222,7 +3244,10 @@ impl MlsWire {
             self.bump(MLS_COMMIT_DEFERRED_TO_PROPOSER);
             return Ok(());
         }
-        let Some(plan) = self.plan_commit(rt, g, Vec::new(), now, now_world).await? else {
+        let Some(plan) = self
+            .plan_commit(rt, g, Vec::new(), true, now, now_world)
+            .await?
+        else {
             return Ok(());
         };
         let want = Want {
@@ -3277,7 +3302,7 @@ impl MlsWire {
                     continue;
                 }
             }
-            if self.roster_head(rt, &room).is_none() {
+            if !self.knows_roster(rt, &room) {
                 return Ok(());
             }
             match self.pick_package(rt, g, &member, None).await {
@@ -3334,7 +3359,21 @@ impl MlsWire {
         now: u64,
         now_world: u64,
     ) -> Result<bool, MlsWireError> {
-        match self.plan_commit(rt, g, vec![add], now, now_world).await? {
+        let room = g.room_id().to_owned();
+        let (member, device) = (add.member.clone(), add.k.device.clone());
+        match self
+            .plan_commit(rt, g, vec![add], true, now, now_world)
+            .await?
+        {
+            Some(plan) if plan.left_out.contains(&device) => {
+                // Only a roster change helps: no timer asks again.
+                if let Some(r) = rt.rooms.get_mut(&room) {
+                    if let Some(j) = r.joins.get_mut(&member) {
+                        j.waited = true;
+                    }
+                }
+                Ok(false)
+            }
             Some(plan) => {
                 self.commit_planned(rt, g, Want::default(), plan, now_world)
                     .await
@@ -3372,7 +3411,7 @@ impl MlsWire {
             None => return Ok(()),
         };
         for (device, member) in asked {
-            if self.roster_head(rt, &room).is_none() {
+            if !self.knows_roster(rt, &room) {
                 return Ok(());
             }
             match self.pick_package(rt, g, &member, Some(&device)).await {
@@ -3440,7 +3479,7 @@ impl MlsWire {
         {
             return Ok(());
         }
-        if self.roster_head(rt, &room).is_none() {
+        if !self.knows_roster(rt, &room) {
             return Ok(());
         }
         // No vouch row is placed until the Update can be made: the head
@@ -3454,7 +3493,10 @@ impl MlsWire {
             return Ok(());
         }
         // Nor until the store says whose vouch has ended for it.
-        let Some(plan) = self.plan_commit(rt, g, Vec::new(), now, now_world).await? else {
+        let Some(plan) = self
+            .plan_commit(rt, g, Vec::new(), true, now, now_world)
+            .await?
+        else {
             return Ok(());
         };
         if self.own_leaf_over(rt, &room, &plan, true) {
@@ -3699,6 +3741,11 @@ impl MlsWire {
                 },
                 message: rc.commit().to_vec(),
                 head: row_of_hex(&intent.head)?,
+                further_heads: intent
+                    .further_heads
+                    .iter()
+                    .map(|h| row_of_hex(h))
+                    .collect::<Result<_, _>>()?,
                 prev: rc.prev().map(RowId),
                 further_prev: rc.further_prev().iter().copied().map(RowId).collect(),
                 spends: intent

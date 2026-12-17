@@ -64,11 +64,11 @@ Declared in `Cargo.toml`:
 | Feature | What it does in 47 |
 |---|---|
 | `transport-reticulum` | The Reticulum link layer over leviculum, with every interface under this one gate: TCP server and client and UDP (traffic tested), Auto (discovery tested where the host has multicast), Local, Pipe and I2P (build only), and RNode, serial, KISS and AX.25 KISS (build only, never tested against hardware). There is no per-interface feature and no packet-radio feature |
-| `rooms-mls` | The lifted MLS room code (`src/rooms/mls/`); off by default, not on the day-one path |
+| `rooms-mls` | The MLS groups of a room and of each call (`src/rooms/mls/`, `src/mesh/wire/mls.rs`); on by default. Without it a node joins no call: a call has no other source for its keys |
 | `mesh-harness` | A tracing subscriber for harness runs |
 | `test-anchor` | The test trust anchor of persist and CIRISVerify; never in production |
 
-The default feature set is empty.
+The default feature set is `rooms-mls`.
 
 ## Build and test
 
@@ -88,9 +88,11 @@ cargo test --lib -- mesh::seal
 cargo test --lib -- store_port
 ```
 
-CI runs `cargo fmt`, clippy over four feature sets (the line above, the default features,
-`transport-reticulum` alone, and the three with `rooms-mls`), `cargo doc` with warnings as
-errors, `cargo test --lib --features "transport-reticulum mesh-harness test-anchor"`,
+CI runs `cargo fmt`, clippy over five feature sets (the line above, the default features, and
+without `rooms-mls`: no feature, `transport-reticulum` alone, and the three), `cargo doc` with
+warnings as errors and
+`cargo test --lib --features "transport-reticulum mesh-harness test-anchor"`, both also without
+`rooms-mls`,
 `cargo deny`, and two test-only cross-builds: Android (arm64-v8a and x86_64, through
 `cargo ndk`) and iOS (device and simulator, on a push). Edge publishes nothing from them. There
 is no `tests/` directory; every test is a unit test beside its module.

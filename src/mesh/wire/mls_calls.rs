@@ -88,6 +88,7 @@ const CALL_SEEDS: usize = 3;
 pub(super) struct Duty {
     held: bool,
     told_waits: HashSet<&'static str>,
+    told_left_out: BTreeSet<String>,
     ends: EndsRt,
     removal: Option<Window>,
     removals: BTreeSet<String>,
@@ -154,6 +155,16 @@ impl CallRt {
         }
     }
 
+    /// The room's roster has other heads: whoever the old ones did not seat is
+    /// tried again at once.
+    pub(super) fn heads_changed(&mut self, now: u64) {
+        self.read_again();
+        self.duty.told_left_out.clear();
+        if !self.adds.is_empty() {
+            self.wake = Some(now);
+        }
+    }
+
     /// The roster removed `member`. The media side hears of it at once.
     pub(super) fn note_removed(&mut self, member: &str, now: u64) {
         self.duty.removals.insert(member.to_owned());
@@ -182,6 +193,7 @@ impl RoomRt {
         let d = &mut c.duty;
         std::mem::swap(&mut self.held, &mut d.held);
         std::mem::swap(&mut self.told_waits, &mut d.told_waits);
+        std::mem::swap(&mut self.told_left_out, &mut d.told_left_out);
         std::mem::swap(&mut self.ends, &mut d.ends);
         std::mem::swap(&mut self.removal, &mut d.removal);
         std::mem::swap(&mut self.removals, &mut d.removals);
@@ -959,16 +971,25 @@ impl MlsWire {
         if owed.is_none_or(|at| now < at) || rt.rooms.get(&room).is_some_and(|r| r.held) {
             return Ok(());
         }
-        if self.roster_head(rt, &room).is_none() || !g.head_placed().await {
+        if !self.knows_roster(rt, &room) || !g.head_placed().await {
             // Both end with a store change or a host verb.
             Self::sleep_call(rt, &room, call);
             return Ok(());
         }
         let adds = self.pick_call_adds(rt, g, call).await;
-        let added: Vec<String> = adds.iter().map(|a| a.k.device.clone()).collect();
-        let Some(plan) = self.plan_commit(rt, g, adds, now, now_world).await? else {
+        let mut added: Vec<String> = adds.iter().map(|a| a.k.device.clone()).collect();
+        let Some(plan) = self.plan_commit(rt, g, adds, true, now, now_world).await? else {
             return Ok(());
         };
+        // No head seats these beside the rest: only a roster change helps.
+        added.retain(|d| !plan.left_out.contains(d));
+        if let Some(c) = Self::call_rt(rt, &room, call) {
+            for d in &plan.left_out {
+                if let Some(a) = c.adds.get_mut(d) {
+                    a.waited = true;
+                }
+            }
+        }
         let members: Vec<String> = rt
             .rooms
             .get(&room)

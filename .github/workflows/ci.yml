@@ -34,22 +34,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
+      # rooms-mls is a default feature: --no-default-features is a build without it.
       - name: cargo clippy
         run: cargo clippy --all-targets --features "transport-reticulum mesh-harness test-anchor" -- -D warnings
       - name: cargo clippy (default features)
         run: cargo clippy --all-targets -- -D warnings
-      - name: cargo clippy (transport-reticulum)
-        run: cargo clippy --all-targets --features transport-reticulum -- -D warnings
-      - name: cargo clippy (three features + rooms-mls)
-        run: cargo clippy --all-targets --features "transport-reticulum mesh-harness test-anchor rooms-mls" -- -D warnings
+      - name: cargo clippy (no features)
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - name: cargo clippy (transport-reticulum, no rooms-mls)
+        run: cargo clippy --all-targets --no-default-features --features transport-reticulum -- -D warnings
+      - name: cargo clippy (three features, no rooms-mls)
+        run: cargo clippy --all-targets --no-default-features --features "transport-reticulum mesh-harness test-anchor" -- -D warnings
       - name: cargo doc (warnings are errors)
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps --features "transport-reticulum mesh-harness test-anchor"
-      - name: cargo doc (rooms-mls, warnings are errors)
+      - name: cargo doc (no rooms-mls, warnings are errors)
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --features "transport-reticulum mesh-harness test-anchor rooms-mls"
+        run: cargo doc --no-deps --no-default-features --features "transport-reticulum mesh-harness test-anchor"
       - name: the token list matches the source
         run: python3 -I tools/token_list.py check
 
@@ -70,10 +73,9 @@ jobs:
           key: test
       - name: cargo test --lib
         run: cargo test --lib --features "transport-reticulum mesh-harness test-anchor"
-      # The MLS room and call groups (src/rooms/mls, src/mesh/wire/mls*) build
-      # only with rooms-mls; without this step none of their tests runs.
-      - name: cargo test --lib (rooms-mls)
-        run: cargo test --lib --features "transport-reticulum mesh-harness test-anchor rooms-mls"
+      # A build without the MLS room and call groups stays a supported one.
+      - name: cargo test --lib (no rooms-mls)
+        run: cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor"
 
   license-audit:
     name: cargo deny (license + advisories)
@@ -114,20 +116,20 @@ jobs:
         run: cargo install cargo-ndk
       # --platform 24: leviculum-std pulls `if-addrs`, whose getifaddrs exist
       # in bionic only from API 24.
+      # Phones hold leaves (people join, not infrastructure): openmls and
+      # libcrux, in the default features, must build for them.
       - name: cargo ndk build (arm64-v8a, x86_64)
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: >-
           cargo ndk -t arm64-v8a -t x86_64 --platform 24 build --lib
           --features transport-reticulum
-      # Phones hold leaves (people join, not infrastructure): openmls and
-      # libcrux must build for them.
-      - name: cargo ndk build with rooms-mls (arm64-v8a, x86_64)
+      - name: cargo ndk build without rooms-mls (arm64-v8a, x86_64)
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: >-
           cargo ndk -t arm64-v8a -t x86_64 --platform 24 build --lib
-          --features "transport-reticulum rooms-mls"
+          --no-default-features --features transport-reticulum
 
   ios:
     name: ios cross-build (test only)
@@ -146,7 +148,7 @@ jobs:
         run: cargo build --lib --target aarch64-apple-ios --features transport-reticulum
       - name: cargo build (simulator)
         run: cargo build --lib --target aarch64-apple-ios-sim --features transport-reticulum
-      - name: cargo build with rooms-mls (device)
-        run: cargo build --lib --target aarch64-apple-ios --features "transport-reticulum rooms-mls"
-      - name: cargo build with rooms-mls (simulator)
-        run: cargo build --lib --target aarch64-apple-ios-sim --features "transport-reticulum rooms-mls"
+      - name: cargo build without rooms-mls (device)
+        run: cargo build --lib --target aarch64-apple-ios --no-default-features --features transport-reticulum
+      - name: cargo build without rooms-mls (simulator)
+        run: cargo build --lib --target aarch64-apple-ios-sim --no-default-features --features transport-reticulum

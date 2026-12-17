@@ -790,6 +790,7 @@ mod tests {
             room: room(),
             message,
             head: RowId([1; 32]),
+            further_heads: Vec::new(),
             prev: None,
             further_prev: Vec::new(),
             spends: Vec::new(),

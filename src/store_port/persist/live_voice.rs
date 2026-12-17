@@ -268,6 +268,12 @@ struct Scene {
     gid: [u8; 32],
     head_a: EngineRow,
     head_bob: EngineRow,
+    /// The room's founding.
+    #[cfg_attr(not(feature = "rooms-mls"), allow(dead_code))]
+    founding: EngineRow,
+    /// Bob's acceptance, as he signed it.
+    #[cfg_attr(not(feature = "rooms-mls"), allow(dead_code))]
+    accepted: Vec<u8>,
     /// The room's roster head after Bob is counted in.
     roster_head: EngineRow,
     room: RoomId,
@@ -448,6 +454,8 @@ async fn scene(seeds: [u8; 8]) -> Scene {
         gid,
         head_a,
         head_bob,
+        founding: founding_row,
+        accepted: acc,
         roster_head,
         room: RoomId(group),
         cfg: RoomsWireConfig {

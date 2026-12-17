@@ -10,7 +10,7 @@ use crate::mesh::wire::mls::{MlsSeat, MlsWire, MlsWireConfig, RosterNote};
 use crate::rooms::mls::ids::GroupRef;
 use crate::rooms::mls::rows::{LocalMlsSigner, MlsRowSigner as _};
 use crate::rooms::mls::welcome_wrap::unwrap_welcome;
-use crate::store_port::mls::{MlsRoomKind, MlsVoice, WelcomeRow};
+use crate::store_port::mls::{MlsHeadsDraft, MlsRead, MlsRoomKind, MlsVoice, WelcomeRow};
 use crate::store_port::RowId;
 
 const CALL: CallId = CallId([0x3c; 32]);
@@ -240,4 +240,232 @@ async fn voice_key_a_private_rooms_call_takes_in_a_member_and_a_second_device() 
         keys.push(seed.map(|s| **s.seed));
     }
     assert!(keys[0].is_some() && keys.iter().all(|k| *k == keys[0]));
+}
+
+/// Dave, admitted by Alice at the moment Bob was: her voice counts him in over the
+/// founding too, so the room has two roster heads.
+struct Dave {
+    key: RoomKey,
+    secret: XWingSecretKey,
+    seated_at: RowId,
+    /// The row that counts him in.
+    head: RowId,
+}
+
+async fn admit_dave(s: &Scene, seed: u8) -> Dave {
+    let person = room_key(seed).await;
+    let key = room_key(seed.wrapping_add(1)).await;
+    let secret = XWingSecretKey::generate().unwrap();
+    let rec_person = person
+        .sign(&key_record_draft(&person.key, &["user"], s.base, None, None).unwrap())
+        .await;
+    let rec = room_record(&key, &secret, &s.group, &person.pen.iss, None, s.base).await;
+    let seated_at = row(&rec);
+    let member = key.pen.iss.clone();
+    let invited =
+        s.ra.sign(
+            &propose_member(
+                &s.ra.pen,
+                &member,
+                &Proposal {
+                    kind: GroupKind::Community,
+                    group: &s.group,
+                    head: &s.founding.0,
+                    role: None,
+                    asserted_at_ms: s.base + 210,
+                    expires_at_ms: s.base + 9_000_000,
+                    voice: RoomVoice::Private(&s.head_a.0),
+                },
+            )
+            .expect("proposal"),
+        )
+        .await;
+    let accepted = key
+        .sign(
+            &accept_invitation(
+                &key.pen,
+                GroupKind::Community,
+                &s.group,
+                &row(&invited).0,
+                None,
+                &RoomVoice::Private(&seated_at.0),
+                s.base + 310,
+            )
+            .expect("acceptance"),
+        )
+        .await;
+    let counted =
+        s.ra.sign(
+            &counted_widening(
+                &s.ra.pen,
+                &Change {
+                    kind: GroupKind::Community,
+                    group: &s.group,
+                    member: &member,
+                    head: &s.founding.0,
+                    effective_at_ms: s.base + 410,
+                    asserted_at_ms: s.base + 410,
+                    voice: RoomVoice::Private(&s.head_a.0),
+                },
+                &row(&accepted).0,
+                None,
+                s.base + 410,
+            )
+            .expect("widening"),
+        )
+        .await;
+    put_all(
+        &s.na,
+        "Dave's admission",
+        &[&rec_person, &rec, &invited, &accepted, &counted],
+    )
+    .await;
+    Dave {
+        key,
+        secret,
+        seated_at: RowId(seated_at.0),
+        head: RowId(row(&counted).0),
+    }
+}
+
+/// Two admissions at once, read head by head as a Commit that names one reads it:
+/// each seats its own newcomer beside Alice and not the other's, neither states the
+/// room's MLS group, and the founding under both does.
+///
+/// Would catch: a head read as the whole room's roster, so that a Commit is made
+/// that no store takes; a membership row taken for a version.
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_key_two_admissions_at_once_are_read_head_by_head() {
+    fn ask<'a>(heads: &'a [RowId], members: &'a [String]) -> MlsHeadsDraft<'a> {
+        MlsHeadsDraft {
+            heads,
+            past: &[],
+            members,
+        }
+    }
+    let s = Box::pin(scene([0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38])).await;
+    let dave = admit_dave(&s, 0x39).await;
+    let vd = dave.key.pen.iss.clone();
+    let bobs = RowId(s.roster_head.0);
+    let mut heads = vec![bobs, dave.head];
+    heads.sort();
+    let dir = s.na.store.dir();
+    let held = ciris_persist::ask::seats::roster_heads(&*dir, &s.gid)
+        .await
+        .expect("the room's heads");
+    let mut held: Vec<RowId> = held.heads.iter().map(|h| RowId(h.0)).collect();
+    held.sort();
+    assert_eq!(held, heads, "the store has both heads");
+
+    let store: Arc<dyn StorePort> = s.na.store.clone();
+    let members = [s.va.clone(), s.vb.clone(), vd.clone()];
+    let read = match store
+        .mls_roster_heads(&s.group, ask(&heads, &members))
+        .await
+    {
+        Ok(MlsRead::Answer(r)) => r,
+        other => panic!("the heads are read: {other:?}"),
+    };
+    for h in &read.heads {
+        let newcomer = if h.row == bobs { &s.vb } else { &vd };
+        let seats: Vec<&String> = h.seats.iter().collect();
+        let mut want = vec![&s.va, newcomer];
+        want.sort();
+        assert_eq!(seats, want);
+        assert_eq!(h.gen, None, "it states no group");
+    }
+    let founding = RowId(s.founding.0);
+    let versions: Vec<RowId> = read.versions.iter().map(|v| v.row).collect();
+    assert_eq!(versions, [founding], "one version under both");
+    let alone = store
+        .mls_roster_heads(&s.group, ask(&[founding], &members))
+        .await;
+    assert!(
+        matches!(&alone, Ok(MlsRead::Answer(r)) if r.heads[0].gen == Some(read.versions[0].gen)),
+        "{alone:?}"
+    );
+}
+
+/// Dave is admitted while Bob, who is in the call, leaves the room: Dave hears and is
+/// heard, and Bob's leaf is gone.
+///
+/// Waits on the Kernel: both heads are rows that count somebody in, at which no
+/// Commit stands before 0.7.4 (`version_below`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "waits on Kernel 0.7.4: a Commit at a membership head"]
+async fn voice_key_a_member_admitted_while_another_leaves_hears_the_call() {
+    let s = Box::pin(scene([0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48])).await;
+    let store: Arc<dyn StorePort> = s.na.store.clone();
+    let dave = admit_dave(&s, 0x49).await;
+    let left = s
+        .rbob
+        .sign(
+            &ciris_persist::ask::produce::claim_withdraw(
+                &s.rbob.pen,
+                &s.accepted,
+                None,
+                s.base + 420,
+            )
+            .expect("Bob takes his acceptance back"),
+        )
+        .await;
+    let Scene {
+        ra,
+        rbob,
+        va,
+        vb,
+        xa,
+        xbob,
+        group,
+        head_a,
+        head_bob,
+        roster_head,
+        na,
+        ..
+    } = s;
+    let vd = dave.key.pen.iss.clone();
+    let bobs = RowId(roster_head.0);
+    let alice = device(&store, &group, &ra, &va, RowId(head_a.0), xa, bobs, true).await;
+    let seat_b = RowId(head_bob.0);
+    let bob = device(&store, &group, &rbob, &vb, seat_b, xbob, bobs, false).await;
+    let ask = alice.wire.call_add(&group, &CALL, &vb, &vb, 1).await;
+    ask.expect("asked for");
+    alice.wire.on_tick(1, now_ms()).await;
+    bob.wire.on_tick(1, now_ms()).await;
+    assert_eq!(bob.view.borrow().state, CallGroupState::In);
+
+    put_all(&na, "Bob's leaving", &[&left]).await;
+    let Dave {
+        key,
+        secret,
+        seated_at,
+        head,
+    } = dave;
+    let newcomer = device(&store, &group, &key, &vd, seated_at, secret, head, false).await;
+    let note = RosterNote {
+        heads: vec![bobs, head],
+        proposer: va.clone(),
+        joined: Vec::new(),
+        removed: vec![vb.clone()],
+    };
+    alice.wire.note_roster(&group, note, 5_000).await.unwrap();
+    let ask = alice.wire.call_add(&group, &CALL, &vd, &vd, 5_000).await;
+    ask.expect("asked for");
+    for now in [5_000, 10_000] {
+        alice.wire.on_tick(now, now_ms()).await;
+        newcomer.wire.on_tick(now, now_ms()).await;
+    }
+    let mut want = vec![va, vd];
+    want.sort();
+    let mut keys = Vec::new();
+    for d in [&alice, &newcomer] {
+        let v = d.view.borrow();
+        assert_eq!(v.state, CallGroupState::In, "{:?}", d.wire.counts());
+        let mut members: Vec<String> = v.leaves.iter().map(|l| l.member.to_string()).collect();
+        members.sort();
+        assert_eq!(members, want);
+        let seed = v.seeds.iter().find(|s| s.epoch == v.epoch);
+        keys.push(seed.map(|s| **s.seed));
+    }
+    assert!(keys[0].is_some() && keys[0] == keys[1]);
 }

@@ -864,6 +864,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_wire_shape_needs_unshaped_link` | `src/mesh/wire/shaper.rs` |
 | `mesh_wire_shape_never_shaped` | `src/mesh/wire/shaper.rs` |
 | `mls_add_no_usable_key_package` | `src/mesh/wire/mls.rs` |
+| `mls_add_waits_roster_heads` | `src/mesh/wire/mls_heads.rs` |
 | `mls_ask_answered` | `src/mesh/wire/mls_ends.rs` |
 | `mls_ask_no_key_package` | `src/mesh/wire/mls_ends.rs` |
 | `mls_ask_placed` | `src/mesh/wire/mls_ends.rs` |
@@ -899,6 +900,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_commit_waits_leaf` | `src/mesh/wire/mls.rs` |
 | `mls_commit_waits_prev` | `src/mesh/wire/mls.rs` |
 | `mls_commit_waits_roster_head` | `src/mesh/wire/mls.rs` |
+| `mls_commit_waits_roster_heads` | `src/mesh/wire/mls_heads.rs` |
+| `mls_commit_waits_roster_read` | `src/mesh/wire/mls_heads.rs` |
+| `mls_commit_waits_roster_versions` | `src/mesh/wire/mls_heads.rs` |
 | `mls_commit_wants_vouch` | `src/mesh/wire/mls.rs` |
 | `mls_door_pass_again` | `src/mesh/wire/mls.rs` |
 | `mls_door_read_unavailable` | `src/rooms/mls/store_door.rs` |
@@ -1078,4 +1082,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1069 tokens.
+1073 tokens.
