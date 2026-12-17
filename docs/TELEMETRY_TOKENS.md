@@ -211,8 +211,11 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_waiting_to_be_let_in` | `src/mesh/wire/call.rs` |
 | `call_wire_events_shed` | `src/mesh/wire/call.rs` |
 | `direct_accepted` | `src/mesh/path_events.rs` |
+| `direct_attempt_ended_no_standing` | `src/mesh/direct.rs` |
 | `direct_down` | `src/mesh/path_events.rs` |
 | `direct_event_unknown_link` | `src/mesh/direct.rs` |
+| `direct_failed_ended` | `src/mesh/link.rs` |
+| `direct_failed_ended_not_yet` | `src/mesh/link.rs` |
 | `direct_failed_glare` | `src/mesh/link.rs` |
 | `direct_failed_held_too_long` | `src/mesh/link.rs` |
 | `direct_failed_interface_lost` | `src/mesh/link.rs` |
@@ -258,6 +261,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `direct_wait_peer_cooldown` | `src/mesh/direct.rs` |
 | `direct_wake_network` | `src/mesh/direct.rs` |
 | `direct_wake_standing` | `src/mesh/direct.rs` |
+| `direct_wire_address_held_no` | `src/mesh/wire/direct.rs` |
+| `direct_wire_address_held_waiting` | `src/mesh/wire/direct.rs` |
 | `direct_wire_answer_failed` | `src/mesh/wire/direct.rs` |
 | `direct_wire_inbox_full` | `src/mesh/wire/direct.rs` |
 | `direct_wire_not_yet_as_reject` | `src/mesh/wire/direct.rs` |
@@ -1082,4 +1087,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1073 tokens.
+1078 tokens.

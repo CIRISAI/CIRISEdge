@@ -2202,29 +2202,29 @@ async fn an_announce_issued_before_the_interface_connected_is_heard_after_it_con
     panic!("no free port for the server");
 }
 
-/// At the pin leviculum's reject carries no reason, so a not-yet cannot be
-/// told from a no on the wire. The layer says so and sends nothing: it does
-/// not send a plain reject in its place. Catches a faked not-yet. (With no
-/// request waiting the layer still answers `Unsupported`, not `Layer`.)
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_not_yet_answer_is_refused_by_name_and_never_sent_as_a_reject() {
-    let mut p = pair().await;
-    let (la, _lb) = linked(&mut p).await;
+/// Each answer that is not a yes travels under its own reason. Catches a
+/// not-yet sent as a no, which the proposer backs off from.
+#[test]
+fn a_not_yet_and_a_no_are_told_apart_on_the_wire() {
+    use leviculum_core::node::DirectLinkRefusal as R;
+    assert_eq!(refusal_of(DirectAnswer::NotYet), R::NotYet);
+    assert_eq!(refusal_of(DirectAnswer::Reject), R::Policy);
     assert_eq!(
-        p.a.answer_direct(la, DirectAnswer::NotYet)
-            .await
-            .unwrap_err(),
-        LinkError::Unsupported
+        crate::mesh::link::REJECT_NOT_YET,
+        leviculum_core::direct_link::wire::REJECT_NOT_YET
     );
-    // (Stray announces may be queued; no direct event is.)
-    while let Ok(ev) = p.eb.try_recv() {
-        assert!(
-            !matches!(
-                ev,
-                LinkEvent::DirectFailed { .. } | LinkEvent::DirectRequested { .. }
-            ),
-            "{ev:?}"
-        );
+}
+
+/// Every node asks before an address goes out. Catches a node built without
+/// the question, whose address goes on the yes from before the probe.
+#[test]
+fn a_node_with_direct_settings_confirms_every_address() {
+    for accept in [false, true] {
+        let d = RnsDirectConfig {
+            accept,
+            ..RnsDirectConfig::default()
+        };
+        assert!(direct_settings(&d).confirm_address);
     }
 }
 

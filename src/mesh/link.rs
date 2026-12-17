@@ -101,6 +101,14 @@ pub enum LinkEvent {
         /// The probe holds this NAT random: the punch may open birthday sockets.
         birthday: bool,
     },
+    /// This node's address is about to go to the far end of an upgrade, from
+    /// whichever end proposed. Nothing is sent until
+    /// [`LinkLayer::show_address`]; [`LinkLayer::end_direct`], or no answer
+    /// within two seconds, ends the attempt instead.
+    DirectAddressDue {
+        /// The link.
+        link: LinkHandle,
+    },
     /// The punched path went down. The link is back on its relayed path.
     DirectDown {
         /// The link.
@@ -173,6 +181,9 @@ pub enum DirectFailure {
     HeldTooLong,
     /// The peer left the direct path while this end waited.
     PeerFellBack,
+    /// This node ended the attempt itself ([`LinkLayer::end_direct`]), for the
+    /// reason the peer was told, if it knew of the attempt.
+    Ended(u8),
 }
 
 impl DirectFailure {
@@ -191,6 +202,8 @@ impl DirectFailure {
             Self::InterfaceLost => "direct_failed_interface_lost",
             Self::HeldTooLong => "direct_failed_held_too_long",
             Self::PeerFellBack => "direct_failed_peer_fell_back",
+            Self::Ended(REJECT_NOT_YET) => "direct_failed_ended_not_yet",
+            Self::Ended(_) => "direct_failed_ended",
         }
     }
 }
@@ -651,6 +664,26 @@ pub trait LinkLayer: Send + Sync + 'static {
         _link: LinkHandle,
         _answer: DirectAnswer,
     ) -> Result<(), LinkError> {
+        Err(LinkError::Unsupported)
+    }
+
+    /// The yes to a [`LinkEvent::DirectAddressDue`]: this node's address goes
+    /// to the far end and the attempt goes on.
+    ///
+    /// # Errors
+    /// [`LinkError::Unsupported`], or [`LinkError::Layer`] when no address
+    /// waits (the attempt ended, or the answer came too late); nothing is sent.
+    async fn show_address(&self, _link: LinkHandle) -> Result<(), LinkError> {
+        Err(LinkError::Unsupported)
+    }
+
+    /// End the attempt running on `link` now, the probe and an address not yet
+    /// sent included. The far end is told `answer` where it knows of the
+    /// attempt. A link already direct is moved back by [`Self::retire_direct`].
+    ///
+    /// # Errors
+    /// [`LinkError::Unsupported`], or [`LinkError::Layer`] when nothing runs.
+    async fn end_direct(&self, _link: LinkHandle, _answer: DirectAnswer) -> Result<(), LinkError> {
         Err(LinkError::Unsupported)
     }
 

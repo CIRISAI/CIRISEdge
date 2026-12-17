@@ -2473,6 +2473,7 @@ pub async fn run_links_full(
             // HOOKUP direct: the wire decides; without one, a proposal is
             // answered with an explicit refusal now, not left to time out.
             ev @ (LinkEvent::DirectRequested { .. }
+            | LinkEvent::DirectAddressDue { .. }
             | LinkEvent::DirectUp { .. }
             | LinkEvent::DirectFailed { .. }
             | LinkEvent::DirectProbed { .. }
@@ -2489,6 +2490,16 @@ pub async fn run_links_full(
                 set.spawn(async move {
                     let _ = layer
                         .answer_direct(link, super::link::DirectAnswer::Reject)
+                        .await;
+                });
+            }
+            // Nobody here can say whether the peer may have it: it does not.
+            LinkEvent::DirectAddressDue { link } => {
+                stats.refuse_scoped("mesh_peer_direct_declined", Scope::Link(link));
+                let layer = layer.clone();
+                set.spawn(async move {
+                    let _ = layer
+                        .end_direct(link, super::link::DirectAnswer::Reject)
                         .await;
                 });
             }

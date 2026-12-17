@@ -67,9 +67,7 @@ pub use super::link::{DirectFailure, PathKind};
 
 /// The reject reason a node sends for a request it held while the store
 /// answered `Waiting`: "not yet", not "no". The proposer reads
-/// `Rejected(REJECT_NOT_YET)` like a glare. 0x13 is the next free reason after
-/// leviculum's `REJECT_HOLDING` (0x12); leviculum must carry it (its
-/// `reject_direct_link` takes no reason today).
+/// `Rejected(REJECT_NOT_YET)` like a glare.
 pub const REJECT_NOT_YET: u8 = 0x13;
 
 /// A link was attributed on a forwarded path: the only kind proposed on (D2).
@@ -92,6 +90,8 @@ pub const COOLDOWN_MARGIN_MS: u64 = 2_000;
 pub const SKIPPED_NO_STANDING: &str = "direct_skipped_no_standing";
 /// A retry dropped because the peer no longer has standing (D5).
 pub const RETRY_DROPPED_NO_STANDING: &str = "direct_retry_dropped_no_standing";
+/// An attempt ended under way because its peer lost standing.
+pub const ENDED_NO_STANDING: &str = "direct_attempt_ended_no_standing";
 /// A direct link retired because its peer lost standing (D9).
 pub const RETIRED_NO_STANDING: &str = "direct_link_retired_no_standing";
 /// A direct link retired because the store has not been able to say Yes for
@@ -444,6 +444,12 @@ pub enum DirectAction {
         verdict: Verdict,
         /// Why, as the token counted beside it. `None` for an accept.
         why: Option<&'static str>,
+    },
+    /// End the attempt running on the link, before any more of it: the peer
+    /// has no standing. Nothing running is no error.
+    End {
+        /// The link.
+        link: LinkHandle,
     },
     /// Move the link back onto its relayed path.
     Retire {
@@ -1331,9 +1337,9 @@ impl DirectLinks {
             DirectFailure::PunchFailed => (self.cfg.punch_failed_ms, true),
             // Busy is "not now" (an upgrade in flight, or the peer's proposal
             // cooldown): not a refusal, never doubled.
-            DirectFailure::Glare | DirectFailure::Rejected(REJECT_NOT_YET | REJECT_BUSY) => {
-                (base, false)
-            }
+            DirectFailure::Glare
+            | DirectFailure::Rejected(REJECT_NOT_YET | REJECT_BUSY)
+            | DirectFailure::Ended(_) => (base, false),
             _ => {
                 let factor = 1u64.checked_shl(attempts.min(16)).unwrap_or(u64::MAX);
                 (base.saturating_mul(factor).min(self.cfg.retry_cap_ms), true)
@@ -1640,6 +1646,14 @@ impl DirectLinks {
                         token: RETIRED_NO_STANDING,
                     });
                     // Retired: nothing is retried until the predicate holds.
+                    self.set_phase(peer, Phase::Idle);
+                } else {
+                    // The probe takes seconds: the address must not follow a
+                    // yes that has ended.
+                    out.push(DirectAction::Count {
+                        token: ENDED_NO_STANDING,
+                    });
+                    out.push(DirectAction::End { link });
                     self.set_phase(peer, Phase::Idle);
                 }
             }

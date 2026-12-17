@@ -27,6 +27,10 @@
 //!   the relay (`retire_direct`) and backs off by the base.
 //! * **A store that cannot answer is a wait**: it never refuses a request and
 //!   never shows an address (`standing_of`).
+//! * **An address goes out on a yes given at that moment.** The layer asks
+//!   ([`LinkEvent::DirectAddressDue`]) when the probe is done and the address
+//!   would go to the peer, for a proposal and for an accept alike. A no or a
+//!   wait then ends the attempt, and a no while the probe runs ends it at once.
 //!
 //! # "Not yet"
 //!
@@ -162,6 +166,10 @@ pub type PathSink = Arc<dyn Fn(LinkHandle, Option<PeerRef>, PathEventKind) + Sen
 /// A request answered `NotYet` by the core could not be answered so (the
 /// layer cannot carry it) and was refused instead.
 pub const NOT_YET_AS_REJECT: &str = "direct_wire_not_yet_as_reject";
+/// An address was not sent: the store said no right before it would go.
+pub const ADDRESS_HELD_NO: &str = "direct_wire_address_held_no";
+/// An address was not sent: the store could not say right before it would go.
+pub const ADDRESS_HELD_WAITING: &str = "direct_wire_address_held_waiting";
 /// The layer failed to answer a request.
 pub const ANSWER_FAILED: &str = "direct_wire_answer_failed";
 /// The layer failed to retire a direct link.
@@ -292,6 +300,9 @@ enum WireIn {
     Closed {
         link: LinkHandle,
     },
+    AddressDue {
+        link: LinkHandle,
+    },
     Standing {
         peer: PeerRef,
         answer: Standing,
@@ -412,6 +423,10 @@ impl DirectWire {
                         let _ = layer.answer_direct(link, DirectAnswer::Reject).await;
                     });
                 }
+            }
+            // Lost to a full inbox, the layer ends the attempt by itself.
+            LinkEvent::DirectAddressDue { link } => {
+                self.send(WireIn::AddressDue { link });
             }
             LinkEvent::DirectUp {
                 link,
@@ -770,6 +785,7 @@ impl DirectWireTask {
                 };
                 let _ = reply.send(status);
             }
+            WireIn::AddressDue { link } => self.address_due(link),
             WireIn::StandingChanged { peer } => {
                 self.feed(DirectEvent::StandingChanged { peer, now_ms });
             }
@@ -780,6 +796,44 @@ impl DirectWireTask {
             }
             WireIn::Stalled { link } => self.feed(DirectEvent::StalledDirect { link, now_ms }),
         }
+    }
+
+    /// An address is about to go out: the store is asked now, and only its yes
+    /// to this question sends it. An answer asked for earlier says nothing about
+    /// the seconds since.
+    fn address_due(&mut self, link: LinkHandle) {
+        let peer = self.tracks.get(&link).and_then(|t| t.peer.clone());
+        let store = Arc::clone(&self.store);
+        let layer = Arc::clone(&self.layer);
+        let (tx, me) = (self.tx.clone(), self.me.clone());
+        let count = Arc::clone(&self.count);
+        self.jobs.spawn(async move {
+            let Some(peer) = peer else {
+                count(ADDRESS_HELD_NO);
+                let _ = layer.end_direct(link, DirectAnswer::Reject).await;
+                return;
+            };
+            let (answer, lacks) = ask(&*store, me.as_ref(), &peer, &count).await;
+            // An error: the attempt is over already, and nothing is sent.
+            let _ = match answer {
+                Standing::Yes => layer.show_address(link).await,
+                Standing::No => {
+                    count(ADDRESS_HELD_NO);
+                    layer.end_direct(link, DirectAnswer::Reject).await
+                }
+                Standing::Waiting => {
+                    count(ADDRESS_HELD_WAITING);
+                    layer.end_direct(link, DirectAnswer::NotYet).await
+                }
+            };
+            let _ = tx
+                .send(WireIn::Standing {
+                    peer,
+                    answer,
+                    lacks,
+                })
+                .await;
+        });
     }
 
     /// Read every unknown path again: the route may have come since.
@@ -906,7 +960,8 @@ impl DirectWireTask {
                 PathEventKind::DirectFailed {
                     failure: failure.token(),
                     reject_reason: match failure {
-                        crate::mesh::link::DirectFailure::Rejected(b) => Some(b),
+                        crate::mesh::link::DirectFailure::Rejected(b)
+                        | crate::mesh::link::DirectFailure::Ended(b) => Some(b),
                         _ => None,
                     },
                     proposed_by_us: proposed,
@@ -1008,17 +1063,7 @@ impl DirectWireTask {
                 let me = self.me.clone();
                 let count = Arc::clone(&self.count);
                 self.jobs.spawn(async move {
-                    // An unavailable store reads as Waiting, never No and
-                    // never Yes.
-                    let read = match &me {
-                        Some(me) => store.may_go_direct(me, &peer).await,
-                        None => store.may_show_address(&peer).await,
-                    };
-                    if read.is_err() {
-                        count(STANDING_UNREADABLE);
-                    }
-                    let answer = standing_of(&read);
-                    let lacks = lacks_of(&read);
+                    let (answer, lacks) = ask(&*store, me.as_ref(), &peer, &count).await;
                     let _ = tx
                         .send(WireIn::Standing {
                             peer,
@@ -1080,6 +1125,13 @@ impl DirectWireTask {
                     }
                 });
             }
+            DirectAction::End { link } => {
+                let layer = Arc::clone(&self.layer);
+                self.jobs.spawn(async move {
+                    // Nothing running any more is what was asked for.
+                    let _ = layer.end_direct(link, DirectAnswer::Reject).await;
+                });
+            }
             DirectAction::Retire { link, token } => {
                 (self.count)(token);
                 if let Some(t) = self.tracks.get_mut(&link) {
@@ -1106,6 +1158,24 @@ impl DirectWireTask {
             DirectAction::WakeAt { now_ms } => self.wake = Some(now_ms),
         }
     }
+}
+
+/// Ask the store whether the link to `peer` may go direct, and what is lacking.
+/// An unavailable store reads as Waiting, never No and never Yes.
+async fn ask(
+    store: &dyn StorePort,
+    me: Option<&PeerRef>,
+    peer: &PeerRef,
+    count: &CountFn,
+) -> (Standing, Option<String>) {
+    let read = match me {
+        Some(me) => store.may_go_direct(me, peer).await,
+        None => store.may_show_address(peer).await,
+    };
+    if read.is_err() {
+        count(STANDING_UNREADABLE);
+    }
+    (standing_of(&read), lacks_of(&read))
 }
 
 /// The path event's cause for a core retire token.

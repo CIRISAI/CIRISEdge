@@ -90,6 +90,18 @@ impl LinkLayer for Fake {
         self.log(format!("answer {} {name}", link.0));
         Ok(())
     }
+    async fn show_address(&self, link: LinkHandle) -> Result<(), LinkError> {
+        self.log(format!("show {}", link.0));
+        Ok(())
+    }
+    async fn end_direct(
+        &self,
+        link: LinkHandle,
+        answer: crate::mesh::link::DirectAnswer,
+    ) -> Result<(), LinkError> {
+        self.log(format!("end {} {answer:?}", link.0));
+        Ok(())
+    }
     async fn retire_direct(&self, link: LinkHandle) -> Result<(), LinkError> {
         self.log(format!("retire {}", link.0));
         Ok(())
@@ -1018,4 +1030,77 @@ async fn a_network_change_the_full_inbox_cannot_take_still_ends_the_wait() {
         pass(DirectConfig::default().network_spread_ms + 10).await;
         assert_eq!(r.proposes(), 2, "full: {full}");
     }
+}
+
+/// Standing is asked once more right before an address goes out, and only that
+/// answer sends it, for a proposal and for an accept. Would catch a contact
+/// removed during the probe, or a store that cannot say, and the address sent
+/// on the yes from before it.
+#[tokio::test(start_paused = true)]
+async fn an_address_goes_out_only_on_the_stores_yes_at_that_moment() {
+    let waiting = || MayShow::Waiting(WaitKind::Other(Arc::from("room")));
+    for (answer, call, token) in [
+        (MayShow::Yes, "show 1", None),
+        (MayShow::No, "end 1 Reject", Some(ADDRESS_HELD_NO)),
+        (waiting(), "end 1 NotYet", Some(ADDRESS_HELD_WAITING)),
+    ] {
+        for by_us in [true, false] {
+            let r = rig(DirectConfig::default(), FWD);
+            r.store.set_may_show(peer(1), MayShow::Yes);
+            r.wire.attributed(link(1), peer(1), by_us, Some(DEST));
+            if !by_us {
+                r.wire.link_event(requested(1));
+            }
+            pass(10).await;
+            r.store.set_may_show(peer(1), answer.clone());
+            let before = r.calls().len();
+            r.wire
+                .link_event(LinkEvent::DirectAddressDue { link: link(1) });
+            pass(10).await;
+            let after = r.calls().split_off(before);
+            assert_eq!(after.first().map(String::as_str), Some(call), "{by_us}");
+            assert_eq!(after.iter().any(|c| c.starts_with("show")), token.is_none());
+            if let Some(t) = token {
+                assert_eq!(r.count(t), 1);
+            }
+        }
+    }
+}
+
+/// A no while the probe runs ends the attempt then, not when the probe is done.
+#[tokio::test(start_paused = true)]
+async fn a_no_during_the_probe_ends_the_attempt_at_once() {
+    for by_us in [true, false] {
+        let r = rig(DirectConfig::default(), FWD);
+        r.store.set_may_show(peer(1), MayShow::Yes);
+        r.wire.attributed(link(1), peer(1), by_us, Some(DEST));
+        if !by_us {
+            r.wire.link_event(requested(1));
+        }
+        pass(10).await;
+        r.store.set_may_show(peer(1), MayShow::No);
+        r.wire.standing_changed(Some(peer(1)));
+        pass(10).await;
+        assert!(r.calls().contains(&"end 1 Reject".to_owned()), "{by_us}");
+        assert_eq!(r.count("direct_attempt_ended_no_standing"), 1);
+        if !by_us {
+            continue;
+        }
+        // Back with standing, it is tried again.
+        let before = r.proposes();
+        r.store.set_may_show(peer(1), MayShow::Yes);
+        r.wire.standing_changed(Some(peer(1)));
+        pass(10).await;
+        assert_eq!(r.proposes(), before + 1);
+    }
+}
+
+/// An address for a link nobody is known behind is never sent.
+#[tokio::test(start_paused = true)]
+async fn an_address_on_an_unattributed_link_is_not_sent() {
+    let r = rig(DirectConfig::default(), FWD);
+    r.wire
+        .link_event(LinkEvent::DirectAddressDue { link: link(5) });
+    pass(10).await;
+    assert_eq!(r.calls(), ["end 5 Reject"]);
 }

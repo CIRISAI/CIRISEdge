@@ -1404,6 +1404,8 @@ fn direct_settings(d: &RnsDirectConfig) -> leviculum_std::direct_link::DirectLin
     st.facilitator2.clone_from(&d.facilitator2);
     st.protocol2 = ProbeProtocol::Rnsp;
     st.facilitator_second_port = d.serve_second_port;
+    // The probe takes seconds: standing is asked again before an address goes.
+    st.confirm_address = true;
     st
 }
 
@@ -1428,6 +1430,15 @@ fn punch_stats(p: leviculum_core::direct_link::PunchCounts) -> super::link::Punc
     }
 }
 
+/// An answer that is not a yes, as the reason the peer is told.
+fn refusal_of(answer: DirectAnswer) -> leviculum_core::node::DirectLinkRefusal {
+    use leviculum_core::node::DirectLinkRefusal as R;
+    match answer {
+        DirectAnswer::NotYet => R::NotYet,
+        DirectAnswer::Reject | DirectAnswer::Accept => R::Policy,
+    }
+}
+
 fn map_failure(f: leviculum_core::direct_link::Failure) -> DirectFailure {
     use leviculum_core::direct_link::Failure as F;
     match f {
@@ -1439,6 +1450,7 @@ fn map_failure(f: leviculum_core::direct_link::Failure) -> DirectFailure {
         F::InterfaceLost => DirectFailure::InterfaceLost,
         F::HeldTooLong => DirectFailure::HeldTooLong,
         F::PeerFellBack => DirectFailure::PeerFellBack,
+        F::Ended(r) => DirectFailure::Ended(r),
     }
 }
 
@@ -1720,6 +1732,7 @@ impl Inner {
                 self.on_data(link_id, &data).await;
             }
             ev @ (NodeEvent::DirectLinkRequested { .. }
+            | NodeEvent::DirectLinkAddressDue { .. }
             | NodeEvent::DirectLinkEstablished { .. }
             | NodeEvent::DirectLinkFailed { .. }
             | NodeEvent::DirectLinkLost { .. }
@@ -1763,6 +1776,10 @@ impl Inner {
         match ev {
             NodeEvent::DirectLinkRequested { link_id, .. } => {
                 self.direct_event(link_id, |link| LinkEvent::DirectRequested { link })
+                    .await;
+            }
+            NodeEvent::DirectLinkAddressDue { link_id, .. } => {
+                self.direct_event(link_id, |link| LinkEvent::DirectAddressDue { link })
                     .await;
             }
             NodeEvent::DirectLinkEstablished {
@@ -2416,15 +2433,32 @@ impl LinkLayer for RnsLink {
         let id = self.id_of(link).ok_or(LinkError::Closed)?;
         let r = match answer {
             DirectAnswer::Accept => self.inner.node.accept_direct_link(&id).await,
-            DirectAnswer::Reject => self.inner.node.reject_direct_link(&id).await,
-            // At the pin leviculum's `reject_direct_link` sends the fixed
-            // reason POLICY and takes none, so a not-yet cannot be told from
-            // a no on the wire. It is NOT sent as a reject: the request stays
-            // pending (the host may still accept within the layer's answer
-            // window) and the caller is told.
-            DirectAnswer::NotYet => return Err(LinkError::Unsupported),
+            no => {
+                self.inner
+                    .node
+                    .reject_direct_link_as(&id, refusal_of(no))
+                    .await
+            }
         };
         r.map_err(|e| layer("answer direct", e))
+    }
+
+    async fn show_address(&self, link: LinkHandle) -> Result<(), LinkError> {
+        let id = self.id_of(link).ok_or(LinkError::Closed)?;
+        self.inner
+            .node
+            .show_direct_link_address(&id)
+            .await
+            .map_err(|e| layer("show address", e))
+    }
+
+    async fn end_direct(&self, link: LinkHandle, answer: DirectAnswer) -> Result<(), LinkError> {
+        let id = self.id_of(link).ok_or(LinkError::Closed)?;
+        self.inner
+            .node
+            .end_direct_link_attempt(&id, refusal_of(answer))
+            .await
+            .map_err(|e| layer("end direct", e))
     }
 
     async fn retire_direct(&self, link: LinkHandle) -> Result<(), LinkError> {

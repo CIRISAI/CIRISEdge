@@ -1622,3 +1622,35 @@ fn a_link_whose_path_is_learned_later_is_proposed_on() {
     assert!(asks(&d.on(read(PathKind::Neighbour, 2_000))).is_empty());
     assert_eq!(d.why(&peer(1)), Some(NotDirect::Neighbour));
 }
+
+/// A No that arrives while an attempt runs ends it, whichever end proposed, and
+/// nothing is tried until the store says otherwise. Catches a probe that goes
+/// on for a peer who no longer has standing.
+#[test]
+fn a_no_ends_a_running_attempt() {
+    for by_us in [true, false] {
+        let mut d = DirectLinks::new(cfg());
+        if by_us {
+            proposing(&mut d, 1, 1, 0);
+        } else {
+            d.on(attr(1, 1, false, FWD, 0));
+            d.on(DirectEvent::Requested {
+                link: h(1),
+                now_ms: 0,
+            });
+            d.on(answer(1, Standing::Yes, 1));
+        }
+        let a = d.on(answer(1, Standing::No, 1_000));
+        assert!(a.contains(&DirectAction::End { link: h(1) }), "{by_us}");
+        assert_eq!(count(&a, ENDED_NO_STANDING), 1);
+        let a = d.on(DirectEvent::Failed {
+            link: h(1),
+            failure: DirectFailure::Ended(0x10),
+            proposed: by_us,
+            now_ms: 1_001,
+        });
+        assert!(proposes(&a).is_empty());
+        assert_eq!(d.state(&peer(1)), Some(PeerDirect::Idle));
+        assert_eq!(d.why(&peer(1)), Some(NotDirect::NoStanding));
+    }
+}

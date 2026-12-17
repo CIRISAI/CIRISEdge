@@ -262,6 +262,14 @@ impl LinkLayer for GuardedLayer {
             .await
     }
 
+    async fn show_address(&self, link: LinkHandle) -> Result<(), LinkError> {
+        self.inner.show_address(link).await
+    }
+
+    async fn end_direct(&self, link: LinkHandle, answer: DirectAnswer) -> Result<(), LinkError> {
+        self.inner.end_direct(link, answer).await
+    }
+
     async fn retire_direct(&self, link: LinkHandle) -> Result<(), LinkError> {
         self.inner.retire_direct(link).await
     }
