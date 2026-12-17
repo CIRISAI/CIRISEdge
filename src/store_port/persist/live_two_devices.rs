@@ -206,9 +206,9 @@ impl TwoDevices {
     }
 
     /// The `here` of device `at` (as [`NAMES`] orders them) for the
-    /// stored object `sha`, signed by its room key as its voice. The manifest
-    /// may be named by its digest or by its wire address. `Err`: what the
-    /// store said instead.
+    /// stored object with digest `sha`, signed by its room key as its voice.
+    /// The store takes the manifest by its digest alone, never by its wire
+    /// address. `Err`: what the store said instead.
     pub(crate) async fn signs(&self, at: usize, sha: &[u8; 32]) -> Result<Vec<u8>, String> {
         let r = &self.room;
         let (key, voice, head) = [
@@ -219,11 +219,6 @@ impl TwoDevices {
         let pen = key.speaking_as(&voice.pen.iss);
         let (row, here) = (EngineRowId(self.row.0), CustodyState::Here);
         let voice = RoomVoice::Private(&head.0);
-        let sha = if *sha == self.blobs[0].0 {
-            &self.digests[0]
-        } else {
-            sha
-        };
         let engine = &self.stores[at].engine;
         let d = match self.kept {
             Kept::OneBlob => {

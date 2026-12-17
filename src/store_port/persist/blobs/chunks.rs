@@ -612,7 +612,7 @@ impl PersistStore {
             id.0
         };
         if f.sealed {
-            return Ok(OwnReceipt::ToHost);
+            return Ok(OwnReceipt::ToHost(BlobId(sha)));
         }
         let signer = self
             .engine

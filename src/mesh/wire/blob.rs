@@ -547,7 +547,9 @@ pub enum BlobEvent {
     ReceiptToSign {
         /// The file row.
         row: RowId,
-        /// The blob.
+        /// The digest of the blob's stored bytes, as the store's producer
+        /// takes it. A chunked file's manifest is pulled by its stream's
+        /// address; what is named here is its digest.
         sha: BlobId,
         /// `Here` once the bytes verified, `None` after a cut.
         state: ReceiptState,
@@ -3459,12 +3461,12 @@ async fn produce_receipt(
     };
     let draft = match store.own_blob_receipt(row, id, state).await {
         Ok(OwnReceipt::Draft(d)) => d,
-        Ok(OwnReceipt::ToHost) => {
+        Ok(OwnReceipt::ToHost(sha)) => {
             count(RECEIPT_TO_HOST);
             if host
                 .try_send(BlobEvent::ReceiptToSign {
                     row: *row,
-                    sha: *id,
+                    sha,
                     state,
                 })
                 .is_err()

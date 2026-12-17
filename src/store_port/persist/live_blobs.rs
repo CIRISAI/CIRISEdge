@@ -1274,7 +1274,7 @@ async fn persist_adapter_a_private_room_blob_moves_only_between_receipt_holders(
         .await
         .expect("an answer");
     assert!(
-        matches!(own, OwnReceipt::ToHost),
+        matches!(own, OwnReceipt::ToHost(sha) if sha == id),
         "a private room's receipt is the room key's: {own:?}"
     );
     let receipt_a = host_signs_receipt(&w.na, &w.ra, &w.head_a, &row).await;
@@ -1319,7 +1319,7 @@ async fn persist_adapter_a_private_room_blob_moves_only_between_receipt_holders(
         b.own_blob_receipt(&row, &id, ReceiptState::Here)
             .await
             .expect("an answer"),
-        OwnReceipt::ToHost
+        OwnReceipt::ToHost(sha) if sha == id
     ));
     assert_eq!(
         b.may_offer_blob(&na, &id, &link(20_000), true)

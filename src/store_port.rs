@@ -745,8 +745,9 @@ pub enum OwnReceipt {
     /// A clear scope: the node key signs this draft ([`StorePort::sign_blob_receipt`]).
     Draft(ReceiptDraft),
     /// A private room: the room key signs, and edge does not hold it. The host
-    /// is told and signs.
-    ToHost,
+    /// is told and signs for this blob: the digest of its stored bytes, also
+    /// when the manifest was asked about by its stream's address.
+    ToHost(BlobId),
 }
 
 /// One entry of the store's feed.

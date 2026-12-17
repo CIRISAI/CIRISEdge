@@ -185,6 +185,15 @@ impl MemStore {
         (mid, ids)
     }
 
+    /// The digest a receipt for the manifest at `address` names. The real
+    /// store asks for a manifest by its stream's address, which is not the
+    /// digest of its bytes: the two differ here too.
+    pub fn manifest_digest(address: &BlobId) -> BlobId {
+        let mut body = b"MEM-MANIFEST-DIGEST:".to_vec();
+        body.extend_from_slice(&address.0);
+        sha(&body)
+    }
+
     /// Forget the bytes of blob `id` (as after an eviction), keeping the plan.
     pub fn drop_blob(&self, id: &BlobId) {
         self.lock().blob.blobs.remove(id);
@@ -463,7 +472,12 @@ impl MemStore {
             ));
         }
         if g.blob.private_rows.contains(row) {
-            return Ok(OwnReceipt::ToHost);
+            let manifest = r.manifest.as_ref().is_some_and(|m| m.id == *id);
+            return Ok(OwnReceipt::ToHost(if manifest {
+                Self::manifest_digest(id)
+            } else {
+                *id
+            }));
         }
         let body = Self::receipt_statement(id, state).to_vec();
         Ok(OwnReceipt::Draft(ReceiptDraft {
