@@ -2472,8 +2472,8 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
-    /// The heads of `room`'s roster, each as a Commit that names it reads it: whom
-    /// it seats and which MLS group it states (CC 5.1). `Waits` where a head is not
+    /// The heads of `room`'s roster as a Commit that names them all reads them: whom
+    /// they seat and which MLS group they state (CC 5.1). `Waits` where a head is not
     /// held, or has not concluded.
     ///
     /// Waits on: persist `ask::seats::concluded_room_with`. The default answers

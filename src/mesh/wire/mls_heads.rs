@@ -1,8 +1,8 @@
 //! Which heads of the room's roster a Commit names (CC 5.1).
 //!
 //! Two changes of a roster made at once leave it two heads until a later change
-//! names both. A Commit stands only where the roster at the heads it names seats
-//! every member in its tree. The order in which heads are named is one for every
+//! names both. A Commit names every head, and stands only where the roster at them,
+//! taken together, seats every member in its tree. The order is one for every
 //! committer:
 //!
 //! 1. The heads that state the room's MLS group themselves, the highest
@@ -11,21 +11,19 @@
 //! 3. Two versions made at once that state different groups: no Commit is made
 //!    until a version names both, as the store waits there too.
 //!
-//! While a Commit row has room for one head ([`MLS_COMMIT_NAMES_ALL_HEADS`]), it
-//! names the first in that order that seats everybody in its tree. A device no
-//! such head seats beside them is left out of the Commit, so that nobody else's
-//! place and no removal waits for it. Whatever waits is told to the host by name
-//! ([`MlsOut::CommitWaits`]).
+//! The first goes under `refs.head`, the others under `refs.further_heads`. A
+//! device the heads do not seat (one change admits its member, the other removes
+//! it) is left out of the Commit, so that nobody else's place and no removal waits
+//! for it. Whatever waits is told to the host by name ([`MlsOut::CommitWaits`]).
 
 use super::*;
-use crate::store_port::mls::{MlsHeadsDraft, MlsRosterHeads, MLS_COMMIT_NAMES_ALL_HEADS};
+use crate::store_port::mls::{MlsHeadsDraft, MlsRosterHeads};
 
-/// Devices a Commit left out, since no one head of the room's roster seats them
-/// beside everybody already in the group. Counted once a device until the heads
-/// change.
+/// Devices a Commit left out, since the heads of the room's roster, taken
+/// together, do not seat them. Counted once a device until the heads change.
 pub const MLS_ADD_WAITS_ROSTER_HEADS: &str = "mls_add_waits_roster_heads";
-/// Commits not made because no one head of the room's roster seats everybody in
-/// the group, counted once until one does.
+/// Commits not made because the heads of the room's roster, taken together, do not
+/// seat everybody in the group, counted once until they do.
 pub const MLS_COMMIT_WAITS_ROSTER_HEADS: &str = "mls_commit_waits_roster_heads";
 /// Commits not made because two versions of the room's roster made at once state
 /// different MLS groups, counted once until a later version names both.
@@ -37,8 +35,8 @@ pub const MLS_COMMIT_WAITS_ROSTER_READ: &str = "mls_commit_waits_roster_read";
 /// Why a Commit waits for the room's roster ([`MlsOut::CommitWaits`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommitWaitCause {
-    /// Somebody changed the roster at the same moment as whoever admitted this
-    /// device: it is let in once a roster change names both. The rest go on.
+    /// Two changes of the roster made at once do not seat this device together: one
+    /// admits its member, the other removes it. The rest go on.
     DeviceNotSeated {
         /// The member it is a device of.
         member: String,
@@ -67,52 +65,27 @@ impl CommitWaitCause {
     }
 }
 
-/// The heads a Commit names, the one under `refs.head` first, and whom of those
-/// asked for the roster seats there.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct Named {
-    pub(super) heads: Vec<RowId>,
-    pub(super) seats: BTreeSet<String>,
-}
-
-/// The heads to name for a tree that keeps `staying` and takes in as many of
-/// `joining` as the roster seats with them. `all`: the row has room for each.
+/// The heads a Commit of the group names, the one under `refs.head` first, where
+/// they seat everybody in `staying`.
 pub(super) fn name_heads(
     read: &MlsRosterHeads,
     staying: &BTreeSet<String>,
-    joining: &BTreeSet<String>,
-    all: bool,
-) -> Result<Named, CommitWaitCause> {
+) -> Result<Vec<RowId>, CommitWaitCause> {
     let mut pairs = read.versions.iter().map(|v| (v.gen, v.suite));
     let first = pairs.next();
     if pairs.any(|p| Some(p) != first) {
         return Err(CommitWaitCause::VersionsDiffer);
     }
+    if !staying.is_subset(&read.seats) {
+        return Err(CommitWaitCause::MembersNotSeated);
+    }
     let mut heads: Vec<_> = read.heads.iter().collect();
     heads.sort_by_key(|h| (std::cmp::Reverse(h.gen), h.row.0));
-    let named = if all {
-        Some(Named {
-            heads: heads.iter().map(|h| h.row).collect(),
-            seats: heads.iter().flat_map(|h| h.seats.clone()).collect(),
-        })
-        .filter(|n| staying.is_subset(&n.seats))
-    } else {
-        let mut best: Option<(usize, Named)> = None;
-        for h in heads.into_iter().filter(|h| staying.is_subset(&h.seats)) {
-            let takes = joining.intersection(&h.seats).count();
-            if best.as_ref().is_none_or(|(most, _)| takes > *most) {
-                let seats = h.seats.clone();
-                let heads = vec![h.row];
-                best = Some((takes, Named { heads, seats }));
-            }
-        }
-        best.map(|(_, n)| n)
-    };
-    named.ok_or(CommitWaitCause::MembersNotSeated)
+    Ok(heads.into_iter().map(|h| h.row).collect())
 }
 
 impl MlsWire {
-    /// Choose the heads of the planned Commit, and leave out the devices they do
+    /// Name the heads of the planned Commit, and leave out the devices they do
     /// not seat. `extends` are the Commits it names. `owed`: a Commit is to be made
     /// for a reason the plan does not show; without one nothing waits, and nothing
     /// is told. `None`: no Commit this round.
@@ -151,9 +124,7 @@ impl MlsWire {
             members: &members,
         };
         let named = match self.store.mls_roster_heads(&room, ask).await {
-            Ok(MlsRead::Answer(read)) => {
-                name_heads(&read, &staying, &joining, MLS_COMMIT_NAMES_ALL_HEADS)
-            }
+            Ok(MlsRead::Answer(read)) => name_heads(&read, &staying).map(|h| (h, read.seats)),
             Ok(MlsRead::Waits(_)) => Err(CommitWaitCause::HeadsNotRead),
             Err(e) => {
                 tracing::debug!(error = %e, "the roster's heads were not read");
@@ -162,7 +133,7 @@ impl MlsWire {
             }
         };
         let group = g.group_ref().clone();
-        let named = match named {
+        let (named, seats) = match named {
             Ok(n) => n,
             Err(cause) => {
                 let owed = owed
@@ -177,9 +148,9 @@ impl MlsWire {
         };
         let (adds, out): (Vec<Added>, Vec<Added>) = std::mem::take(&mut plan.adds)
             .into_iter()
-            .partition(|a| named.seats.contains(&a.member));
+            .partition(|a| seats.contains(&a.member));
         plan.adds = adds;
-        plan.heads = named.heads;
+        plan.heads = named;
         let r = rt.rooms.get_mut(&room)?;
         for token in [
             MLS_COMMIT_WAITS_ROSTER_HEADS,

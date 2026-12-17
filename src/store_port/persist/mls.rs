@@ -244,11 +244,8 @@ impl PersistStore {
         pen: &MlsPen,
         req: &CommitDraft,
     ) -> Result<MlsDraft, PortError> {
-        if !req.further_heads.is_empty() {
-            // Never a Commit that says less than it was asked to.
-            return Err(unavailable("a Commit row names one roster head"));
-        }
         let head = req.head.0;
+        let further_heads: Vec<[u8; 32]> = req.further_heads.iter().map(|r| r.0).collect();
         let prev = req.prev.map(|r| r.0);
         let further: Vec<[u8; 32]> = req.further_prev.iter().map(|r| r.0).collect();
         let spends: Vec<[u8; 32]> = req.spends.iter().map(|r| r.0).collect();
@@ -258,6 +255,7 @@ impl PersistStore {
             room: room_of(&req.room),
             message: &req.message,
             head: &head,
+            further_heads: &further_heads,
             prev: prev.as_ref(),
             further_prev: &further,
             spends: &spends,
@@ -1113,8 +1111,8 @@ impl PersistStore {
         )
     }
 
-    /// Each head by the crate's own reading of a Commit's members
-    /// (`seat::members_at`), over the past a Commit naming it and `ask.past` has.
+    /// The heads by the crate's own reading of a Commit's members
+    /// (`seat::members_at`), over the past a Commit naming them and `ask.past` has.
     pub(super) async fn mls_roster_heads_impl(
         &self,
         room: &str,
@@ -1150,7 +1148,7 @@ impl PersistStore {
             let concluded = |q: &usize| c.cs().binary_search(q).is_ok();
             // The concluded rows at and under row `i`.
             let under = |i: usize| g.ancestors(i).iter().chain([i]).filter(concluded);
-            let beside: std::collections::BTreeSet<usize> = ask
+            let mut at: std::collections::BTreeSet<usize> = ask
                 .past
                 .iter()
                 .filter_map(|r| g.idx(&engine(r)))
@@ -1158,35 +1156,39 @@ impl PersistStore {
                 .collect();
             let mut out = MlsRosterHeads::default();
             let mut versions: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+            let mut last = None;
             for head in ask.heads {
                 let id = engine(head);
                 let Some(i) = g.idx(&id).filter(concluded) else {
                     return MlsRead::Waits(*head);
                 };
-                let mut at = beside.clone();
                 at.extend(under(i));
-                let at: Vec<usize> = at.into_iter().collect();
-                let past = Past::new(g, i, &at);
-                let ids = [id];
-                let mut roster = seat::members_at(&past, law, spec, &obj, &ids, "member");
-                roster.extend(seat::members_at(&past, law, spec, &obj, &ids, seat::AGENT));
-                let gone = key_end::revoked_among(c, &roster, &at);
-                roster.retain(|k| !gone.contains(k));
-                let rows: Vec<&PRow> = at.iter().map(|&q| g.row(q)).collect();
-                let keys = spec.key_view().unwrap_or(key_end::none());
-                let persons = Persons::over(&rows, law, spec, None, keys).base(&roster);
                 versions.extend(under(i).filter(|&q| stated.contains_key(&g.row(q).id)));
                 out.heads.push(MlsRosterHead {
                     row: *head,
-                    seats: ask
-                        .members
-                        .iter()
-                        .filter(|m| persons.contains(*m))
-                        .cloned()
-                        .collect(),
                     gen: stated.get(&id).map(|(gen, _)| *gen),
                 });
+                last = last.max(Some(i));
             }
+            let Some(last) = last else {
+                return MlsRead::Answer(out);
+            };
+            let at: Vec<usize> = at.into_iter().collect();
+            let past = Past::new(g, last, &at);
+            let ids: Vec<EngineRowId> = ask.heads.iter().map(engine).collect();
+            let mut roster = seat::members_at(&past, law, spec, &obj, &ids, "member");
+            roster.extend(seat::members_at(&past, law, spec, &obj, &ids, seat::AGENT));
+            let gone = key_end::revoked_among(c, &roster, &at);
+            roster.retain(|k| !gone.contains(k));
+            let rows: Vec<&PRow> = at.iter().map(|&q| g.row(q)).collect();
+            let keys = spec.key_view().unwrap_or(key_end::none());
+            let persons = Persons::over(&rows, law, spec, None, keys).base(&roster);
+            out.seats = ask
+                .members
+                .iter()
+                .filter(|m| persons.contains(*m))
+                .cloned()
+                .collect();
             out.versions = versions
                 .iter()
                 .filter(|&&v| !versions.iter().any(|&o| o != v && g.in_past(v, o)))

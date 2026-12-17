@@ -181,7 +181,7 @@ pub struct CommitDraft {
     pub message: Vec<u8>,
     /// The room's roster head (also for a call group).
     pub head: RowId,
-    /// The room's other roster heads (none before [`MLS_COMMIT_NAMES_ALL_HEADS`]).
+    /// The room's other roster heads: its members are read from them all.
     pub further_heads: Vec<RowId>,
     /// The Commit this one extends (`None` for a group's first).
     pub prev: Option<RowId>,
@@ -635,13 +635,7 @@ pub struct MlsEndsDraft<'a> {
     pub presented: &'a [Vec<u8>],
 }
 
-/// Whether a Commit row has room for every head of the room's roster. The store's
-/// `CommitFacts` takes one so far: a Commit names the one head that seats everybody
-/// in its tree, and waits where there is none. With this `true` and the rows of
-/// [`CommitDraft::further_heads`] handed on by the adapter, it names them all.
-pub const MLS_COMMIT_NAMES_ALL_HEADS: bool = false;
-
-/// The heads of a room's roster a Commit not placed yet could name.
+/// The heads of a room's roster a Commit not placed yet will name.
 #[derive(Clone, Copy, Debug)]
 pub struct MlsHeadsDraft<'a> {
     /// The roster's heads.
@@ -663,23 +657,24 @@ pub struct MlsVersion {
     pub suite: u64,
 }
 
-/// One head of a room's roster, as a Commit that names it reads it.
+/// One head of a room's roster.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MlsRosterHead {
     /// The head.
     pub row: RowId,
-    /// Those of the members asked for whom the roster seats there.
-    pub seats: std::collections::BTreeSet<String>,
     /// The generation it states itself; none on a row that only admits or
     /// removes a member.
     pub gen: Option<u64>,
 }
 
-/// The heads of a room's roster, each read by itself.
+/// The heads of a room's roster, as a Commit that names them all reads them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MlsRosterHeads {
     /// The heads asked for.
     pub heads: Vec<MlsRosterHead>,
+    /// Those of the members asked for whom the roster seats at the heads taken
+    /// together.
+    pub seats: std::collections::BTreeSet<String>,
     /// The versions at or under the heads that state the MLS group, those in the
     /// past of another left out: more than one are versions made at once.
     pub versions: Vec<MlsVersion>,

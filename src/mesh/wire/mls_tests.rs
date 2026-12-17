@@ -101,9 +101,11 @@ pub(crate) struct Ledger {
     seats: Option<HashSet<String>>,
     /// The X-Wing key each device states in its room key record, by device.
     key_records: BTreeMap<String, Box<[u8; WELCOME_KEY_LEN]>>,
-    /// The roster heads a test tells apart, by row; any other seats everybody
-    /// and states no group.
+    /// The roster heads asked for or planted, by row: one no test planted seats
+    /// everybody and states no group.
     heads: BTreeMap<[u8; 32], PlantedHead>,
+    /// The roster heads each drafted Commit names, in the order drafted.
+    named_heads: Vec<Vec<RowId>>,
 }
 
 /// A roster head as a test plants it.
@@ -534,6 +536,9 @@ impl StorePort for Store {
         pen: &MlsPen,
         req: &CommitDraft,
     ) -> Result<MlsDraft, PortError> {
+        let mut named = vec![req.head];
+        named.extend(&req.further_heads);
+        self.ledger.lock().unwrap().named_heads.push(named);
         let c = CommitRow {
             row: RowId([0; 32]),
             committer: pen.iss.clone(),
@@ -692,15 +697,15 @@ impl StorePort for Store {
         l.reads += 1;
         let mut out = MlsRosterHeads::default();
         for row in ask.heads {
-            let h = l.heads.get(&row.0).cloned().unwrap_or_default();
+            let h = l.heads.entry(row.0).or_default().clone();
+            // Together they seat whom any of them does.
+            for m in ask.members.iter().filter(|m| !h.without.contains(*m)) {
+                if !l.unseated.contains(m) {
+                    out.seats.insert(m.clone());
+                }
+            }
             out.heads.push(MlsRosterHead {
                 row: *row,
-                seats: ask
-                    .members
-                    .iter()
-                    .filter(|m| !h.without.contains(*m) && !l.unseated.contains(*m))
-                    .cloned()
-                    .collect(),
                 gen: h.states.map(|(gen, _)| gen),
             });
             out.versions.extend(h.states.map(|(gen, suite)| MlsVersion {
@@ -1267,6 +1272,12 @@ impl World {
     /// The devices that hold a seat in the room from now on.
     pub(crate) fn seat_devices(&self, devices: &[&str]) {
         self.ledger.lock().unwrap().seats = Some(devices.iter().map(|d| (*d).to_owned()).collect());
+    }
+
+    /// The roster heads the last drafted Commit names.
+    pub(crate) fn last_named_heads(&self) -> Vec<RowId> {
+        let l = self.ledger.lock().unwrap();
+        l.named_heads.last().cloned().unwrap_or_default()
     }
 
     /// The roster head `row` does not seat `members`.
