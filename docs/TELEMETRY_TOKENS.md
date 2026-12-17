@@ -42,11 +42,14 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_pull_endgame_dup` | `src/blob/pull.rs` |
 | `blob_pull_gap` | `src/blob/pull.rs` |
 | `blob_pull_hash_mismatch` | `src/blob/pull.rs` |
+| `blob_pull_held_want_moved` | `src/blob/pull.rs` |
 | `blob_pull_holders_full` | `src/blob/pull.rs` |
+| `blob_pull_holders_reasked` | `src/blob/pull.rs` |
 | `blob_pull_hole_rewant` | `src/blob/pull.rs` |
 | `blob_pull_joined` | `src/blob/pull.rs` |
 | `blob_pull_miss_demoted` | `src/blob/pull.rs` |
 | `blob_pull_plan_unusable` | `src/blob/pull.rs` |
+| `blob_pull_receipt_retired` | `src/blob/pull.rs` |
 | `blob_pull_resent_piece_dropped` | `src/blob/pull.rs` |
 | `blob_pull_rewant_link_folded` | `src/mesh/wire/blob.rs` |
 | `blob_pull_rewant_silence` | `src/blob/pull.rs` |
@@ -922,4 +925,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-913 tokens.
+916 tokens.

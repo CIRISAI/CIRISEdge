@@ -1491,3 +1491,41 @@ fn a_pull_waiting_on_both_the_plan_and_the_holders_resumes_on_one_mark() {
     assert!(w.complete());
     w.assert_adopted_exactly_once();
 }
+
+/// A holder was sent one want and not the other, which the receive gate holds
+/// back. Catches a held want, or the gate's word for a want asked again, that
+/// keeps the holder's silence clock from running out, and a holder taken for
+/// silent that was sent nothing.
+#[test]
+fn a_held_want_neither_hides_a_holders_silence_nor_counts_as_it() {
+    for sent in [1, 0] {
+        let mut w = World::new(2, 500, &[(1, Behavior::Silent, 0)]);
+        w.start();
+        w.run();
+        let tags: Vec<u32> = w.held_wants.iter().map(|(_, e)| e.tag).collect();
+        assert_eq!(tags.len(), 2, "both chunks were wanted");
+        let (r, held) = (w.row, &tags[sent..]);
+        w.feed(PullIn::Held {
+            peer: peer(1),
+            row: r,
+            tags: held,
+        });
+        // As the wire does before every tick.
+        for _ in 0..8 {
+            w.now += 5_000;
+            w.feed(PullIn::Touch {
+                peer: peer(1),
+                row: r,
+                tags: held,
+            });
+            // The want it has is asked for again, and passes the gate again.
+            w.feed(PullIn::GateOpen {
+                peer: peer(1),
+                row: r,
+                tags: &tags[..sent],
+            });
+            w.advance(0);
+        }
+        assert_eq!(w.count(PULL_SILENT_RETIRED), sent, "{sent} sent");
+    }
+}

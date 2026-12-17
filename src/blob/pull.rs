@@ -37,6 +37,23 @@
 //! live tag for `silence_windows` windows since its oldest unanswered want is
 //! retired for the pull (`PullProgressesWhileAnyHonestHolderAnswers`, wrong
 //! variant `timerstrike`: every timeout a strike).
+//!
+//! # A want held at the receive gate moves (CIRISEdge#1153)
+//!
+//! A want goes out only when this node holds the holder's receipt for that
+//! blob; until then the wire holds it and tells the book ([`PullIn::Held`]).
+//! The holder was sent nothing, so it is neither silent nor struck. The want
+//! goes to another holder at once, and stays only when nobody else can be
+//! asked: its receipt's arrival then finds one to send.
+//!
+//! This is decided per blob. The store lists who holds a file by the receipt
+//! for its manifest, so a node that has only begun to pull the file is listed
+//! too: two devices of one person list each other while neither has a chunk.
+//!
+//! The holder question is asked again when the store's mark moves and when a
+//! manifest is kept (no receipt can be read as the file's before it). The
+//! answer after a change lets every listed holder be asked again for what it
+//! lacked.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
@@ -92,6 +109,13 @@ pub const PULL_RESENT_DROPPED: &str = "blob_pull_resent_piece_dropped";
 pub const PULL_HOLE_REWANT: &str = "blob_pull_hole_rewant";
 /// A silent want was also asked of another holder.
 pub const PULL_SILENCE_SPILL: &str = "blob_pull_silence_spill";
+/// A running pull asked for its holders again after the store's mark moved.
+pub const PULL_HOLDERS_REASKED: &str = "blob_pull_holders_reasked";
+/// A want held for the holder's receipt was taken back: another holder can be
+/// asked for the chunk.
+pub const PULL_HELD_MOVED: &str = "blob_pull_held_want_moved";
+/// A holder retired for the pull: no receipt of its came by the deadline.
+pub const PULL_RECEIPT_RETIRED: &str = "blob_pull_receipt_retired";
 /// The name a pull ends by when its plan lists a chunk over the blob limit.
 pub const PULL_END_CHUNK_OVER_WIRE: &str = "chunk_over_wire_limit";
 /// An adopt outcome for a batch the book does not hold.
@@ -146,6 +170,9 @@ pub struct PullConfig {
     pub park_backoff_min_ms: u64,
     /// The longest a parked pull waits without a mark change.
     pub park_backoff_max_ms: u64,
+    /// The least time between two asks of a running pull's holder question,
+    /// however often the store's mark moves.
+    pub holder_reask_min_ms: u64,
     /// The longest a pull parked on its holder question waits between asks.
     pub holder_rescan_max_ms: u64,
 }
@@ -171,6 +198,7 @@ impl Default for PullConfig {
             plan_page: 1024,
             park_backoff_min_ms: 5_000,
             park_backoff_max_ms: 300_000,
+            holder_reask_min_ms: 2_000,
             holder_rescan_max_ms: 10_000,
         }
     }
@@ -275,11 +303,49 @@ pub enum PullIn<'a> {
     StoreChanged,
     /// Time passed.
     Tick,
-    /// A want to `peer` for `row` is held back at the receive gate: it is
-    /// not silence. The want's clocks restart, so a holder is not retired for
-    /// a want it was never sent.
+    /// The wants `tags` to `peer` for `row` are held back at the receive gate,
+    /// or being asked about there: that is not silence. Their clocks restart,
+    /// so a holder is not retired for a want it was never sent.
     Touch {
-        /// The holder the want is for.
+        /// The holder the wants are for.
+        peer: PeerRef,
+        /// The row.
+        row: RowId,
+        /// The wants not sent.
+        tags: &'a [u32],
+    },
+    /// The wire holds the wants `tags` to `peer` for `row` back: this node
+    /// holds no receipt of the peer for their blobs, so nothing was sent.
+    Held {
+        /// The holder the wants are for.
+        peer: PeerRef,
+        /// The row.
+        row: RowId,
+        /// The wants held.
+        tags: &'a [u32],
+    },
+    /// The wants `tags` to `peer` for `row` passed the receive gate and went.
+    GateOpen {
+        /// The holder.
+        peer: PeerRef,
+        /// The row.
+        row: RowId,
+        /// The wants sent.
+        tags: &'a [u32],
+    },
+    /// The last [`PullIn::Holders`] answer lists these nodes by the receipts
+    /// held, not as linked peers the row's audience allows.
+    Receipted {
+        /// The row.
+        row: RowId,
+        /// The nodes listed.
+        peers: &'a [PeerRef],
+    },
+    /// No receipt of `peer` came for `row` by the wire's deadline: the holder
+    /// is retired for this pull. The wire sends this only while another holder
+    /// is left ([`PullBook::other_holder_left`]).
+    ReceiptLate {
+        /// The holder.
         peer: PeerRef,
         /// The row.
         row: RowId,
@@ -469,6 +535,7 @@ enum PState {
     Parked(Park),
 }
 
+#[allow(clippy::struct_excessive_bools)] // independent facts of one holder
 struct Holder {
     hard: bool,
     soft: bool,
@@ -478,6 +545,11 @@ struct Holder {
     in_flight: u32,
     pending_since: Option<u64>,
     listed: bool,
+    /// The store listed it by a receipt it holds.
+    receipted: bool,
+    /// The blobs the receive gate held a want to it for: asked for one of them
+    /// only when nobody else can be.
+    lacking: BTreeSet<BlobId>,
 }
 
 impl Holder {
@@ -500,6 +572,12 @@ struct Pull {
     awaiting_plan: bool,
     awaiting_chunks: bool,
     awaiting_holders: bool,
+    /// The store's mark moved, or a link came up, since the holder question
+    /// was last asked: its answer may be older than that.
+    holders_due: bool,
+    /// The question that is out was asked because of such a change.
+    holders_fresh: bool,
+    holders_asked_ms: u64,
     awaiting_has: usize,
     held_chunks: u32,
     held_bytes: u64,
@@ -517,6 +595,7 @@ struct LinkEntry {
     next_tag: u32,
 }
 
+#[allow(clippy::struct_excessive_bools)] // independent facts of one want
 struct TagState {
     row: RowId,
     seq: u32,
@@ -528,6 +607,8 @@ struct TagState {
     last_ms: u64,
     rewanted: bool,
     first_piece: bool,
+    /// The wire holds this want at the receive gate: it was never sent.
+    held: bool,
     /// Pieces kept past a hole, by offset, until the hole fills. Bounded by
     /// the blob's total (each offset once, inside it).
     ahead: BTreeMap<u32, Vec<u8>>,
@@ -537,6 +618,18 @@ struct TagState {
     /// arrived, or was shed): a hole can be asked for without restarting a
     /// stream still flowing.
     ended: bool,
+}
+
+/// A holder that can be asked for a chunk.
+struct Eligible {
+    peer: PeerRef,
+    /// Least first: not listed by its receipt, some blob's want held back for
+    /// it, its path rank.
+    order: (bool, bool, u8),
+    ewma: Option<f64>,
+    room: bool,
+    /// The gate held this chunk's want to it back.
+    gated: bool,
 }
 
 /// The pull core. See the module docs.
@@ -636,15 +729,37 @@ impl PullBook {
             .is_some_and(Holder::demoted)
     }
 
+    /// Whether the want `tag` to `peer` is still live: for `row` and `id`.
+    #[must_use]
+    pub fn want_live(&self, peer: &PeerRef, tag: u32, row: &RowId, id: &BlobId) -> bool {
+        self.tags
+            .get(&(peer.clone(), tag))
+            .is_some_and(|t| t.row == *row && t.id == *id)
+    }
+
+    /// Whether `row`'s pull has a holder besides `peer` to go on with or to
+    /// wait for: not demoted, and linked or known by its receipt.
+    #[must_use]
+    pub fn other_holder_left(&self, row: &RowId, peer: &PeerRef) -> bool {
+        self.pulls.get(row).is_some_and(|p| {
+            p.holders.iter().any(|(q, h)| {
+                q != peer && !h.demoted() && (h.receipted || self.links.contains_key(q))
+            })
+        })
+    }
+
     /// When the book next needs a `Tick`.
     #[must_use]
     pub fn poll_timeout(&self) -> Option<u64> {
         let mut at: Option<u64> = None;
         let mut note = |t: u64| at = Some(at.map_or(t, |a| a.min(t)));
         let silence = self.cfg.piece_silence_ms;
-        for p in self.pulls.values() {
+        for (row, p) in &self.pulls {
             if let PState::Parked(k) = &p.state {
                 note(k.retry_at);
+            }
+            if let Some(t) = self.holders_due_at(row, p) {
+                note(t);
             }
             for c in p.chunks.values() {
                 if c.stage == Stage::Retry {
@@ -710,7 +825,14 @@ impl PullBook {
             }
             PullIn::StoreChanged => self.store_changed(out),
             PullIn::Tick => self.timers(out),
-            PullIn::Touch { peer, row } => self.touch(&peer, &row),
+            PullIn::Touch { peer, row, tags } => self.touch(&peer, &row, tags),
+            PullIn::Held { peer, row, tags } => self.held(&peer, &row, tags),
+            PullIn::GateOpen { peer, row, tags } => self.gate_open(&peer, &row, tags),
+            PullIn::Receipted { row, peers } => self.receipted(&row, peers),
+            PullIn::ReceiptLate { peer, row } => {
+                out.push(PullOut::Count(PULL_RECEIPT_RETIRED));
+                self.demote_soft(&row, &peer, out);
+            }
             PullIn::Cancel { row } => self.cancel(&row, out),
             PullIn::Shed {
                 from,
@@ -768,6 +890,9 @@ impl PullBook {
                 awaiting_plan: false,
                 awaiting_chunks: false,
                 awaiting_holders: false,
+                holders_due: false,
+                holders_fresh: false,
+                holders_asked_ms: 0,
                 awaiting_has: 0,
                 held_chunks: 0,
                 held_bytes: 0,
@@ -805,9 +930,25 @@ impl PullBook {
             out.push(PullOut::AskPlan(*row));
         }
         if !p.holders_known && !p.awaiting_holders {
-            p.awaiting_holders = true;
-            out.push(PullOut::AskHolders(*row));
+            self.ask_holders(row, out);
         }
+    }
+
+    /// Ask who holds `row`. With the question out already, its answer may be
+    /// older than what made this ask: that is noted as a mark's move is.
+    fn ask_holders(&mut self, row: &RowId, out: &mut Vec<PullOut>) {
+        let now = self.now;
+        let Some(p) = self.pulls.get_mut(row) else {
+            return;
+        };
+        if p.awaiting_holders {
+            p.holders_due = true;
+            return;
+        }
+        p.awaiting_holders = true;
+        p.holders_fresh = std::mem::take(&mut p.holders_due);
+        p.holders_asked_ms = now;
+        out.push(PullOut::AskHolders(*row));
     }
 
     /// Park `row` on a wait. Never a failure.
@@ -887,8 +1028,9 @@ impl PullBook {
             .collect();
         let mut cancels: BTreeMap<PeerRef, Vec<u32>> = BTreeMap::new();
         for (peer, tag) in keys {
-            self.release_tag(&peer, tag);
-            cancels.entry(peer).or_default().push(tag);
+            if self.release_tag(&peer, tag).is_some_and(|t| !t.held) {
+                cancels.entry(peer).or_default().push(tag);
+            }
         }
         if notify {
             Self::flush_cancels(cancels, out);
@@ -1181,9 +1323,14 @@ impl PullBook {
                     h.listed = false;
                 }
                 let room = p.room;
+                let fresh = std::mem::take(&mut p.holders_fresh);
                 for peer in list {
                     if let Some(h) = p.holders.get_mut(&peer) {
                         h.listed = true;
+                        if fresh {
+                            // What it lacked may have come since.
+                            h.lacking.clear();
+                        }
                         continue;
                     }
                     if p.holders.len() >= max {
@@ -1201,6 +1348,8 @@ impl PullBook {
                             in_flight: 0,
                             pending_since: None,
                             listed: true,
+                            receipted: false,
+                            lacking: BTreeSet::new(),
                         },
                     );
                     if !self.links.contains_key(&peer) {
@@ -1238,6 +1387,18 @@ impl PullBook {
         }
     }
 
+    /// The store lists `peers` by the receipts it holds.
+    fn receipted(&mut self, row: &RowId, peers: &[PeerRef]) {
+        let Some(p) = self.pulls.get_mut(row) else {
+            return;
+        };
+        for peer in peers {
+            if let Some(h) = p.holders.get_mut(peer) {
+                h.receipted = true;
+            }
+        }
+    }
+
     // ---- links
 
     fn link(&mut self, peer: &PeerRef, up: Option<LinkFacts>, out: &mut Vec<PullOut>) {
@@ -1253,6 +1414,11 @@ impl PullBook {
                         next_tag: 0,
                     },
                 );
+            }
+            // A running pull that does not know the peer asks for its holders
+            // again, if it lacks one ([`Self::reask_holders`]).
+            for p in self.pulls.values_mut() {
+                p.holders_due |= matches!(p.state, PState::Active) && !p.holders.contains_key(peer);
             }
             // A parked pull with this holder can move.
             let rows: Vec<RowId> = self
@@ -1322,15 +1488,14 @@ impl PullBook {
 
     /// Cancel every live want to `peer` for `row`; the chunks go back to open.
     fn drop_holder_tags(&mut self, row: &RowId, peer: &PeerRef, out: &mut Vec<PullOut>) {
-        let keys: Vec<u32> = self
+        let mut keys: Vec<u32> = self
             .tags
             .iter()
             .filter(|((p, _), t)| p == peer && t.row == *row)
             .map(|((_, tag), _)| *tag)
             .collect();
-        for t in &keys {
-            self.release_tag(peer, *t);
-        }
+        // A want held at the receive gate was never sent: nothing to cancel.
+        keys.retain(|t| self.release_tag(peer, *t).is_some_and(|t| !t.held));
         if !keys.is_empty() {
             let mut m = BTreeMap::new();
             m.insert(peer.clone(), keys);
@@ -1511,10 +1676,12 @@ impl PullBook {
     }
 
     /// The pieces still owed on every live want, node-wide: each want's
-    /// remaining bytes over its link's piece size.
-    fn owed_pieces(&self) -> usize {
+    /// remaining bytes over its link's piece size. A want held at the receive
+    /// gate was never sent and owes none; it is counted only `with_held`.
+    fn owed_pieces(&self, with_held: bool) -> usize {
         self.tags
             .iter()
+            .filter(|(_, t)| with_held || !t.held)
             .map(|((peer, _), t)| {
                 let total = t.total.unwrap_or_else(|| {
                     self.pulls
@@ -1540,9 +1707,15 @@ impl PullBook {
     }
 
     /// Whether a new want of `len` bytes to `peer` fits the window. One want
-    /// is always allowed.
-    fn window_allows(&self, peer: &PeerRef, len: u32) -> bool {
-        let owed = self.owed_pieces();
+    /// is always allowed. A want that will itself be held counts the held
+    /// ones: they may all go at once when the receipts come.
+    fn window_allows(&self, row: &RowId, id: &BlobId, peer: &PeerRef, len: u32) -> bool {
+        let gated = self
+            .pulls
+            .get(row)
+            .and_then(|p| p.holders.get(peer))
+            .is_some_and(|h| h.lacking.contains(id));
+        let owed = self.owed_pieces(gated);
         owed == 0
             || owed.saturating_add(Self::pieces_of(len, self.piece_max(peer)))
                 <= self.cfg.pieces_in_flight
@@ -1591,8 +1764,9 @@ impl PullBook {
             .unwrap_or_default();
         let mut cancels: BTreeMap<PeerRef, Vec<u32>> = BTreeMap::new();
         for (peer, tg) in others {
-            self.release_tag(&peer, tg);
-            cancels.entry(peer).or_default().push(tg);
+            if self.release_tag(&peer, tg).is_some_and(|t| !t.held) {
+                cancels.entry(peer).or_default().push(tg);
+            }
         }
         Self::flush_cancels(cancels, out);
         if let Some(c) = self.pulls.get_mut(row).and_then(|p| p.chunks.get_mut(&seq)) {
@@ -1774,7 +1948,7 @@ impl PullBook {
 
     // ---- wanting
 
-    fn eligible_holders(&self, row: &RowId, seq: u32) -> Vec<(PeerRef, u8, Option<f64>, bool)> {
+    fn eligible_holders(&self, row: &RowId, seq: u32) -> Vec<Eligible> {
         let Some(p) = self.pulls.get(row) else {
             return Vec::new();
         };
@@ -1792,25 +1966,39 @@ impl PullBook {
             .map(|(peer, h)| {
                 let l = &self.links[peer];
                 let room = h.in_flight < self.cfg.per_holder && l.live < self.cfg.per_link_wants;
-                (peer.clone(), l.facts.path_rank, h.ewma, room)
+                Eligible {
+                    peer: peer.clone(),
+                    order: (!h.receipted, !h.lacking.is_empty(), l.facts.path_rank),
+                    ewma: h.ewma,
+                    room,
+                    gated: h.lacking.contains(&c.id),
+                }
             })
             .collect()
     }
 
-    /// The old ranking: only the best path rank among holders still eligible
-    /// for this chunk (a busy direct holder is waited for, never spilled past),
-    /// then untimed holders, then the lowest round-trip average; ties go to
-    /// the seeded draw.
-    fn pick_holder(&mut self, row: &RowId, seq: u32) -> Option<PeerRef> {
-        let eligible = self.eligible_holders(row, seq);
-        let best = eligible.iter().map(|e| e.1).min()?;
-        let mut cands: Vec<&(PeerRef, u8, Option<f64>, bool)> =
-            eligible.iter().filter(|e| e.1 == best && e.3).collect();
+    /// A holder the store lists by its receipt goes before one it does not,
+    /// and one the receive gate has held nothing back for before one it has.
+    /// Then only the best path rank among holders still eligible for this
+    /// chunk (a busy direct holder is waited for, never spilled past), then
+    /// untimed holders, then the lowest round-trip average; ties go to the
+    /// seeded draw. A holder this chunk was held back for is taken only
+    /// `or_gated`, and only when no other is eligible.
+    fn pick_holder(&mut self, row: &RowId, seq: u32, or_gated: bool) -> Option<PeerRef> {
+        let mut eligible = self.eligible_holders(row, seq);
+        if eligible.iter().any(|e| !e.gated) || !or_gated {
+            eligible.retain(|e| !e.gated);
+        }
+        let best = eligible.iter().map(|e| e.order).min()?;
+        let mut cands: Vec<&Eligible> = eligible
+            .iter()
+            .filter(|e| e.order == best && e.room)
+            .collect();
         if cands.is_empty() {
             return None;
         }
         // Untimed first, then the lowest average.
-        cands.sort_by(|a, b| match (a.2, b.2) {
+        cands.sort_by(|a, b| match (a.ewma, b.ewma) {
             (None, None) => std::cmp::Ordering::Equal,
             (None, Some(_)) => std::cmp::Ordering::Less,
             (Some(_), None) => std::cmp::Ordering::Greater,
@@ -1819,7 +2007,7 @@ impl PullBook {
         let first = cands[0];
         let n = cands
             .iter()
-            .take_while(|c| match (c.2, first.2) {
+            .take_while(|c| match (c.ewma, first.ewma) {
                 (None, None) => true,
                 (Some(x), Some(y)) => x.total_cmp(&y).is_eq(),
                 _ => false,
@@ -1827,7 +2015,31 @@ impl PullBook {
             .count();
         let r = self.rand();
         let pick = usize::try_from(r % u64::try_from(n).unwrap_or(1)).unwrap_or(0);
-        Some(cands[pick].0.clone())
+        Some(cands[pick].peer.clone())
+    }
+
+    /// Take back every held want of `row` whose chunk another holder can be
+    /// asked for, or already is: the chunk is wanted there next. Nothing was
+    /// sent, so nothing is cancelled.
+    fn move_held(&mut self, row: &RowId, out: &mut Vec<PullOut>) {
+        let mut held: Vec<(PeerRef, u32, u32)> = self
+            .tags
+            .iter()
+            .filter(|(_, t)| t.held && t.row == *row)
+            .map(|((p, tag), t)| (p.clone(), *tag, t.seq))
+            .collect();
+        held.sort();
+        for (peer, tag, seq) in held {
+            let wanted = self
+                .pulls
+                .get(row)
+                .and_then(|p| p.chunks.get(&seq))
+                .is_some_and(|c| c.wants.iter().any(|(q, _)| *q != peer));
+            if wanted || self.eligible_holders(row, seq).iter().any(|e| !e.gated) {
+                out.push(PullOut::Count(PULL_HELD_MOVED));
+                self.release_tag(&peer, tag);
+            }
+        }
     }
 
     fn alloc_tag(&mut self, peer: &PeerRef) -> Option<u32> {
@@ -1891,10 +2103,10 @@ impl PullBook {
         let mut frames: BTreeMap<PeerRef, Vec<BlobWantEntry>> = BTreeMap::new();
         let now = self.now;
         while let Some((seq, id, len)) = self.next_open(row) {
-            let Some(peer) = self.pick_holder(row, seq) else {
+            let Some(peer) = self.pick_holder(row, seq, true) else {
                 break;
             };
-            if !self.window_allows(&peer, len) {
+            if !self.window_allows(row, &id, &peer, len) {
                 out.push(PullOut::Count(PULL_WINDOW_FULL));
                 break;
             }
@@ -1944,6 +2156,7 @@ impl PullBook {
                 last_ms: now,
                 rewanted: false,
                 first_piece: false,
+                held: false,
                 ahead: BTreeMap::new(),
                 ahead_bytes: 0,
                 ended: false,
@@ -1996,19 +2209,19 @@ impl PullBook {
             if !single {
                 continue;
             }
-            let Some(peer) = self.pick_holder(row, seq) else {
+            let Some(peer) = self.pick_holder(row, seq, false) else {
                 continue;
             };
             let len = self.pulls[row].chunks[&seq]
                 .stored_len
                 .unwrap_or(MAX_BLOB_LEN);
-            if !self.window_allows(&peer, len) {
+            let id = self.pulls[row].chunks[&seq].id;
+            if !self.window_allows(row, &id, &peer, len) {
                 continue;
             }
             let Some(tag) = self.alloc_tag(&peer) else {
                 continue;
             };
-            let id = self.pulls[row].chunks[&seq].id;
             self.register_want(row, seq, id, &peer, tag, now);
             out.push(PullOut::Count(PULL_ENDGAME_DUP));
             frames.entry(peer).or_default().push(BlobWantEntry {
@@ -2091,9 +2304,11 @@ impl PullBook {
             out.push(PullOut::AskPlan(*row));
         }
         if !p.holders_known && !p.awaiting_holders {
-            p.awaiting_holders = true;
-            out.push(PullOut::AskHolders(*row));
+            self.ask_holders(row, out);
         }
+        let Some(p) = self.pulls.get_mut(row) else {
+            return;
+        };
         // The next page of the chunk list, when fewer than a page is unfinished.
         if let Some(h) = p.head {
             if !p.manifest
@@ -2110,6 +2325,7 @@ impl PullBook {
                 });
             }
         }
+        self.move_held(row, out);
         self.want_more(row, out);
         self.adopt_ready(row, out);
         self.finish_or_park(row, out);
@@ -2139,6 +2355,9 @@ impl PullBook {
                 p.held_chunks = 0;
                 p.held_bytes = 0;
                 out.push(PullOut::AskPlan(*row));
+                // Only now can the store read a receipt as this file's: what
+                // it answered before was the linked peers.
+                self.ask_holders(row, out);
             }
             return;
         }
@@ -2221,15 +2440,22 @@ impl PullBook {
             p.awaiting_plan = true;
             out.push(PullOut::AskPlan(*row));
         }
-        if need_holders && !p.awaiting_holders {
-            p.awaiting_holders = true;
-            out.push(PullOut::AskHolders(*row));
+        if need_holders {
+            self.ask_holders(row, out);
         }
     }
 
     /// The store's mark moved: every parked pull asks its parking question
     /// once. Between marks a parked pull asks nothing but its backoff.
+    ///
+    /// What moved may be a receipt, so a running pull with no holder the store
+    /// lists by one asks for its holders again ([`Self::reask_holders`]).
     fn store_changed(&mut self, out: &mut Vec<PullOut>) {
+        // Noted for every pull; [`Self::reask_holders`] asks for a running one
+        // when its interval is up, for a mark moves on every admitted row.
+        for p in self.pulls.values_mut() {
+            p.holders_due = true;
+        }
         let rows: Vec<RowId> = self
             .pulls
             .iter()
@@ -2243,16 +2469,149 @@ impl PullBook {
                 k.retry_at = now + k.backoff;
             }
         }
+        self.reask_holders(out);
     }
 
-    fn touch(&mut self, peer: &PeerRef, row: &RowId) {
+    /// Whether `p` has no linked holder that the store lists by its receipt and
+    /// the receive gate has held nothing back for.
+    fn lacks_holder(&self, p: &Pull) -> bool {
+        !p.holders.iter().any(|(q, h)| {
+            h.receipted && h.lacking.is_empty() && !h.demoted() && self.links.contains_key(q)
+        })
+    }
+
+    /// Whether every want `row` has out is held back at the receive gate.
+    /// The other holders missed what it wants, or are retired: it is as stuck
+    /// as a pull parked on its holder question, and is asked about as one.
+    fn stalled(&self, row: &RowId) -> bool {
+        let mut out = self.tags.values().filter(|t| t.row == *row).peekable();
+        out.peek().is_some() && out.all(|t| t.held)
+    }
+
+    /// When a running pull's holders may be asked for again: after a mark or a
+    /// new link while it lacks a holder ([`Self::lacks_holder`]), and now and
+    /// then while it is stalled. `None`: not at all, or the question is out.
+    fn holders_due_at(&self, row: &RowId, p: &Pull) -> Option<u64> {
+        if p.awaiting_holders || !matches!(p.state, PState::Active) {
+            return None;
+        }
+        let stalled = self.stalled(row);
+        let wait = if p.holders_due && (stalled || self.lacks_holder(p)) {
+            self.cfg.holder_reask_min_ms
+        } else if stalled {
+            self.cfg.holder_rescan_max_ms
+        } else {
+            return None;
+        };
+        Some(p.holders_asked_ms + wait)
+    }
+
+    /// Ask who holds each running pull's file again, where a mark moved since
+    /// and the interval is up. However many rows the store admits, a pull
+    /// asks once per interval, and not at all while it has a holder to ask.
+    fn reask_holders(&mut self, out: &mut Vec<PullOut>) {
         let now = self.now;
-        for ((p, _), t) in &mut self.tags {
-            if p == peer && t.row == *row {
+        let rows: Vec<RowId> = self
+            .pulls
+            .iter()
+            .filter(|(r, p)| self.holders_due_at(r, p).is_some_and(|at| at <= now))
+            .map(|(r, _)| *r)
+            .collect();
+        for row in rows {
+            // A stalled pull forgives its holders what they missed, as a
+            // parked one does: "not yet" is not "never".
+            if self.stalled(&row) {
+                if let Some(p) = self.pulls.get_mut(&row) {
+                    for h in p.holders.values_mut() {
+                        h.soft = false;
+                        h.missed.clear();
+                    }
+                }
+            }
+            out.push(PullOut::Count(PULL_HOLDERS_REASKED));
+            self.ask_holders(&row, out);
+        }
+    }
+
+    /// The receive gate holds `tags` to `peer` back for its receipts: not
+    /// silence, and no mark against the holder. [`Self::move_held`] takes them
+    /// back when another holder can be asked.
+    fn held(&mut self, peer: &PeerRef, row: &RowId, tags: &[u32]) {
+        for tag in tags {
+            let Some(t) = self.tags.get_mut(&(peer.clone(), *tag)) else {
+                continue;
+            };
+            if t.row != *row {
+                continue;
+            }
+            t.held = true;
+            let id = t.id;
+            if let Some(h) = self
+                .pulls
+                .get_mut(row)
+                .and_then(|p| p.holders.get_mut(peer))
+            {
+                h.lacking.insert(id);
+            }
+        }
+        self.touch(peer, row, tags);
+    }
+
+    /// `tags` to `peer` passed the receive gate and went. The clocks of those
+    /// held back until now start; a want the holder has already and is asked
+    /// for again keeps its own, or a silent holder would never be retired.
+    fn gate_open(&mut self, peer: &PeerRef, row: &RowId, tags: &[u32]) {
+        let mut released = Vec::new();
+        for tag in tags {
+            let Some(t) = self.tags.get_mut(&(peer.clone(), *tag)) else {
+                continue;
+            };
+            if std::mem::take(&mut t.held) {
+                released.push(*tag);
+            }
+            let id = t.id;
+            if let Some(h) = self
+                .pulls
+                .get_mut(row)
+                .and_then(|p| p.holders.get_mut(peer))
+            {
+                h.lacking.remove(&id);
+            }
+        }
+        if released.is_empty() {
+            return;
+        }
+        self.touch(peer, row, &released);
+        let now = self.now;
+        if let Some(h) = self
+            .pulls
+            .get_mut(row)
+            .and_then(|p| p.holders.get_mut(peer))
+        {
+            h.pending_since.get_or_insert(now);
+        }
+    }
+
+    /// Restart the clocks of the wants `tags`: none of them was with the
+    /// holder until now. The holder's own silence clock restarts only when it
+    /// was sent no other want: one it has and does not answer keeps counting.
+    fn touch(&mut self, peer: &PeerRef, row: &RowId, tags: &[u32]) {
+        let now = self.now;
+        let mut sent_another = false;
+        for ((p, tag), t) in &mut self.tags {
+            if p != peer || t.row != *row {
+                continue;
+            }
+            if tags.contains(tag) {
                 t.sent_ms = now;
                 t.last_ms = now;
                 t.rewanted = false;
+            } else {
+                sent_another |= !t.held;
             }
+        }
+        if sent_another {
+            return;
         }
         if let Some(h) = self
             .pulls
@@ -2290,6 +2649,7 @@ impl PullBook {
                 k.retry_at = now + k.backoff;
             }
         }
+        self.reask_holders(out);
         // Chunks whose adopt retry is due go back to the queue for the store.
         for p in self.pulls.values_mut() {
             for c in p.chunks.values_mut() {
@@ -2339,8 +2699,8 @@ impl PullBook {
                 .and_then(|c| c.stored_len)
                 .unwrap_or(MAX_BLOB_LEN);
             if let Some(other) = self
-                .pick_holder(&row, seq)
-                .filter(|o| self.window_allows(o, len))
+                .pick_holder(&row, seq, false)
+                .filter(|o| self.window_allows(&row, &id, o, len))
             {
                 if let Some(tag2) = self.alloc_tag(&other) {
                     self.register_want(&row, seq, id, &other, tag2, now);

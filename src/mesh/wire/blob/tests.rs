@@ -5,6 +5,8 @@
 //! frames and the pacer's sent units from one to the other. Time is tokio's
 //! paused clock.
 
+mod receipt_tests;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -746,9 +748,25 @@ async fn a_cancelled_pull_ends_cancelled() {
 fn connect(
     x: &Node,
     y: &Node,
-    (hx, hy): (u64, u64),
+    handles: (u64, u64),
     stop: &Arc<AtomicBool>,
 ) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    connect_told(x, y, handles, stop, Arc::new(|_, _, _| true))
+}
+
+/// Is told each blob frame a pump carries (from whom, to whom, the frame) and
+/// says whether it arrives.
+type Told = Arc<dyn Fn(&PeerRef, &PeerRef, &BlobFrame) -> bool + Send + Sync>;
+
+/// [`connect`] whose frames are told to `told` as they cross.
+fn connect_told(
+    x: &Node,
+    y: &Node,
+    (hx, hy): (u64, u64),
+    stop: &Arc<AtomicBool>,
+    told: Told,
+) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let (px, py) = (x.peer.clone(), y.peer.clone());
     let (lx, ly) = (LinkHandle(hx), LinkHandle(hy));
     let (tx_x, rx_x) = mpsc::channel(256);
     let (tx_y, rx_y) = mpsc::channel(256);
@@ -803,7 +821,10 @@ fn connect(
                 while let Ok(f) = r.rx.try_recv() {
                     if let Frame::Blob(bf) = f {
                         n.fetch_add(1, Ordering::Relaxed);
-                        r.to.on_frame(r.to_link, Some(r.from_peer.clone()), bf);
+                        let to = if r.from_peer == px { &py } else { &px };
+                        if told(&r.from_peer, to, &bf) {
+                            r.to.on_frame(r.to_link, Some(r.from_peer.clone()), bf);
+                        }
                     }
                 }
                 let sent = r.egress.sent_since(r.seen);
@@ -811,7 +832,10 @@ fn connect(
                     if q.link == r.from_link {
                         if let Some(Frame::Blob(bf)) = unit_frame(q) {
                             n.fetch_add(1, Ordering::Relaxed);
-                            r.to.on_frame(r.to_link, Some(r.from_peer.clone()), bf);
+                            let to = if r.from_peer == px { &py } else { &px };
+                            if told(&r.from_peer, to, &bf) {
+                                r.to.on_frame(r.to_link, Some(r.from_peer.clone()), bf);
+                            }
                         }
                     }
                 }
