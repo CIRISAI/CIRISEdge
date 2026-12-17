@@ -1115,6 +1115,27 @@ pub enum AnchorOutcome {
     Waiting(WaitKind),
 }
 
+/// The device list of this node's person ([`StorePort::own_device_list`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnDeviceList {
+    /// The person this node belongs to, as an identity reference.
+    pub person: PeerRef,
+    /// Never stays the same when the list changes as it is owed to anybody: a
+    /// row joins or leaves it, or a row of it gains a voice. It may change
+    /// when nobody is owed anything new. Says nothing else.
+    pub mark: [u8; 32],
+}
+
+/// The rows of one person's device list this store lacks
+/// ([`StorePort::device_lists_missing`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceListMissing {
+    /// The person, as an identity reference.
+    pub person: PeerRef,
+    /// The rows lacking, each once, in a fixed order. Never empty.
+    pub rows: Vec<RowId>,
+}
+
 /// The rows that tie a node to its person ([`StorePort::own_owner_rows`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnerRows {
@@ -1979,6 +2000,39 @@ pub trait StorePort: Send + Sync + 'static {
     /// (`mesh::owner_rows`). The default answers `Unavailable`.
     async fn own_owner_rows(&self) -> Result<Option<OwnerRows>, PortError> {
         Err(PortError::Unavailable("own_owner_rows".into()))
+    }
+
+    /// **This node's person and the mark of that person's device list.**
+    /// `None` when the node belongs to no person. A node that was removed from
+    /// its person belongs to none. Read after a store change, never on a beat
+    /// (`mesh::device_list`). The default answers `Unavailable`.
+    async fn own_device_list(&self) -> Result<Option<OwnDeviceList>, PortError> {
+        Err(PortError::Unavailable("own_device_list".into()))
+    }
+
+    /// **The rows of `person`'s device list that `peer` is owed**, in a fixed
+    /// order. A peer that holds a row a device signed as `person` is owed the
+    /// whole list, and the answer is the whole list whatever the peer already
+    /// holds. Empty when nothing is owed or the person is not known: the two
+    /// are not told apart. Never a wait. `may_receive` stays No for these
+    /// rows; this read is the only leave to send them
+    /// (`mesh::device_list`). The default answers `Unavailable`.
+    async fn device_list_owed(
+        &self,
+        person: &PeerRef,
+        peer: &PeerRef,
+    ) -> Result<Vec<RowId>, PortError> {
+        let _ = (person, peer);
+        Err(PortError::Unavailable("device_list_owed".into()))
+    }
+
+    /// **The device list rows this store lacks, by person**: persons whose
+    /// devices signed rows held here, and whose list is known to be
+    /// incomplete. Empty when none is. A person's list can be out of date
+    /// without being named here (a removal nothing held here refers to). The
+    /// default answers `Unavailable`.
+    async fn device_lists_missing(&self) -> Result<Vec<DeviceListMissing>, PortError> {
+        Err(PortError::Unavailable("device_lists_missing".into()))
     }
 
     /// The owner rows a node that DIALLED this one sent of itself
