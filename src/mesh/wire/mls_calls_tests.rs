@@ -296,7 +296,12 @@ async fn call_a_fork_gives_no_seed_and_is_decided_at_once_by_one() {
         .unwrap();
     b.tick(10_000).await;
     e.tick(10_000).await;
-    assert_eq!(call_commits(&w, CALL).len(), 3, "two Commits on one epoch");
+    assert_eq!(
+        call_commits(&w, CALL).len(),
+        3,
+        "two Commits on one epoch: {:?}",
+        b.wire.counts.lock().unwrap()
+    );
     // Now each has the other's. Whoever made the lowest head decides; the
     // other two see the fork first.
     b.store.hidden.lock().unwrap().clear();
@@ -486,7 +491,12 @@ async fn call_two_members_that_realise_one_removal_at_once_end_on_one_branch() {
     a.store.hidden.lock().unwrap().insert(his.0);
     removed(&w, &[&a, c], &left, "dave", 20_600).await;
     a.tick(20_600).await;
-    assert_eq!(call_commits(&w, CALL).len(), before + 2, "two branches");
+    assert_eq!(
+        call_commits(&w, CALL).len(),
+        before + 2,
+        "two branches: {:?}",
+        a.wire.counts.lock().unwrap()
+    );
     a.store.hidden.lock().unwrap().clear();
     // Whatever order they read it in, two rounds of everybody settle it.
     for at in [20_700, 20_800, 20_900] {

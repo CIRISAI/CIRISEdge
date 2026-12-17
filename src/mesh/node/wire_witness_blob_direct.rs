@@ -240,12 +240,13 @@ async fn two_and_an_owed_file(
     learn(&b, &a);
     let chunks: Vec<Arc<[u8]>> = (0u8..3).map(|i| Arc::from(vec![i + 1; 4_000])).collect();
     let row = RowId([0x5E; 32]);
-    b.store.set_blob_row(row, &chunks, Audience::Everyone, true);
+    // B has the row and no byte yet: nothing for A to fetch or to confirm.
+    b.store
+        .set_blob_row(row, &chunks, Audience::Everyone, false);
     let ids = a
         .store
         .set_blob_row(row, &chunks, Audience::Everyone, false);
     a.store.set_holders(row, Holders::Peers(vec![b.me.clone()]));
-    a.store.set_holders_unavailable(true);
     a.store.set_owed(row, true);
     let slow = |s: &Spec, prefer| {
         let mut c = config(s, s.layer.clone(), prefer);
@@ -263,6 +264,13 @@ async fn two_and_an_owed_file(
     (a, b, ma, mb, ids)
 }
 
+/// B has the bytes of [`two_and_an_owed_file`]'s file from now on.
+fn b_has_the_bytes(b: &Spec) {
+    let chunks: Vec<Arc<[u8]>> = (0u8..3).map(|i| Arc::from(vec![i + 1; 4_000])).collect();
+    b.store
+        .set_blob_row(RowId([0x5E; 32]), &chunks, Audience::Everyone, true);
+}
+
 /// A signs its own receipts; B is offered them within seconds, with no host
 /// call and no other change. Catches a plane that tells nobody of the rows it
 /// writes: they wait for the next change, or 30 s and more.
@@ -272,7 +280,7 @@ async fn node_a_receipt_the_node_signs_itself_reaches_the_peer_in_seconds() {
     let (a, b, ma, mb, ids) = two_and_an_owed_file(&net).await;
     // The sessions have said all they hold: what follows is news.
     tokio::time::sleep(Duration::from_secs(2)).await;
-    a.store.set_holders_unavailable(false);
+    b_has_the_bytes(&b);
     eventually("A holds the bytes", || async {
         a.store.held_blobs().len() == ids.len()
     })
@@ -301,8 +309,9 @@ async fn node_a_files_own_receipts_wake_the_node_at_most_twice_and_then_never() 
     let (a, b, ma, mb, ids) = two_and_an_owed_file(&net).await;
     // Past anything the first contact itself still has to tell.
     tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!ids.iter().any(|id| a.store.own_receipt_held(id)));
     let before = ma.change_count();
-    a.store.set_holders_unavailable(false);
+    b_has_the_bytes(&b);
     eventually("A holds its own receipts", || async {
         ids.iter().all(|id| a.store.own_receipt_held(id))
     })

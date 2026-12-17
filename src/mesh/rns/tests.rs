@@ -1462,11 +1462,14 @@ async fn a_link_does_not_survive_its_connection_and_network_changed_closes_and_r
     assert!(heard.is_err(), "the old link carries nothing");
 
     let t0 = Instant::now();
-    assert_eq!(a.network_changed().await, vec![old]);
+    // The link's own retries may have run out by now: then it is closed already.
+    let closed = a.network_changed().await;
+    assert!(closed.is_empty() || closed == vec![old], "{closed:?}");
     let back = t0.elapsed();
     wait_for(&mut ea, "the close", |e| {
-        matches!(e, LinkEvent::Closed { link, reason: CloseReason::LocalClose } if link == old)
-            .then_some(())
+        matches!(e, LinkEvent::Closed { link, reason } if link == old
+            && (closed.is_empty() || reason == CloseReason::LocalClose))
+        .then_some(())
     })
     .await;
     let new = a.dial(&to_b).await.expect("the first dial comes up");

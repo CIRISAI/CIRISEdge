@@ -49,7 +49,12 @@ async fn same_secret(a: &Node, b: &Node) {
     assert_eq!(a.epoch().await, b.epoch().await, "one epoch");
     let (ga, gb) = (a.chat().await.unwrap(), b.chat().await.unwrap());
     assert_eq!(ga.head_row().await, gb.head_row().await, "one line");
-    assert!(gb.is_active().await);
+    assert!(
+        gb.is_active().await,
+        "{}: {:?}",
+        b.name,
+        b.wire.counts.lock().unwrap()
+    );
 }
 
 /// Alice and bob renew at half term; carol is offline.
