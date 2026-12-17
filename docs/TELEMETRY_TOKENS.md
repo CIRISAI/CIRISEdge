@@ -58,6 +58,13 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_pull_stale` | `src/blob/pull.rs` |
 | `blob_pull_stale_batch` | `src/blob/pull.rs` |
 | `blob_pull_store_mismatch` | `src/blob/pull.rs` |
+| `blob_pull_stuck` | `src/blob/pull.rs` |
+| `blob_pull_stuck_asked` | `src/blob/pull.rs` |
+| `blob_pull_stuck_held` | `src/blob/pull.rs` |
+| `blob_pull_stuck_no_holder` | `src/blob/pull.rs` |
+| `blob_pull_stuck_store` | `src/blob/pull.rs` |
+| `blob_pull_stuck_unasked` | `src/blob/pull.rs` |
+| `blob_pull_stuck_unstored` | `src/blob/pull.rs` |
 | `blob_pull_window_full` | `src/blob/pull.rs` |
 | `blob_receipt_no_signer` | `src/store_port/persist/blobs.rs` |
 | `blob_receipt_not_the_digest` | `src/store_port/mem/blob.rs` |
@@ -929,4 +936,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-920 tokens.
+927 tokens.

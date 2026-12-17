@@ -1630,6 +1630,28 @@ fn wait_unavailable() -> WaitKind {
     WaitKind::Other(Arc::from(STORE_UNAVAILABLE))
 }
 
+/// One line for a pull that gets nothing: counts and states, no peer.
+fn log_stuck(s: &crate::blob::pull::PullStuck) {
+    tracing::info!(
+        why = crate::blob::pull::PULL_STUCK,
+        row = %hex::encode(&s.row.0[..4]),
+        quiet_ms = s.quiet_ms,
+        fetching_list = s.fetching_list,
+        store_asks = s.store_asks,
+        stored = s.stored,
+        unstored = s.unstored,
+        asked = s.asked,
+        held = s.held,
+        unasked = s.unasked,
+        holders = s.holders,
+        linked = s.linked,
+        receipted = s.receipted,
+        retired = s.retired,
+        usable = s.usable,
+        "blob pull: nothing has come for a while"
+    );
+}
+
 fn is_wait(e: &PortError) -> bool {
     matches!(e, PortError::Unavailable(_) | PortError::Corrupt(_))
 }
@@ -2723,6 +2745,7 @@ impl BlobWireTask {
                 PullOut::Event { row, ev } => self.host_event(row, &ev),
                 PullOut::Busy(_) | PullOut::WakeAt(_) => {}
                 PullOut::Count(t) => self.count(t),
+                PullOut::Stuck(s) => log_stuck(&s),
             }
         }
     }

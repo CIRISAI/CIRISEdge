@@ -98,6 +98,7 @@ struct World {
     counts: BTreeMap<&'static str, usize>,
     sends: Vec<(PeerRef, BlobFrame)>,
     store_asks: Vec<&'static str>,
+    stuck: Vec<PullStuck>,
     piece_len: usize,
     auto_links: bool,
     /// Piece offsets the network sheds once (any tag).
@@ -153,6 +154,7 @@ impl World {
             counts: BTreeMap::new(),
             sends: Vec::new(),
             store_asks: Vec::new(),
+            stuck: Vec::new(),
             piece_len: 300,
             auto_links: true,
             shed_offsets: BTreeSet::new(),
@@ -321,6 +323,7 @@ impl World {
             PullOut::Count(t) => *self.counts.entry(t).or_default() += 1,
             PullOut::Busy(_) => *self.counts.entry("busy").or_default() += 1,
             PullOut::WakeAt(_) => {}
+            PullOut::Stuck(s) => self.stuck.push(s),
         }
     }
 
@@ -1588,4 +1591,56 @@ fn a_want_lost_twice_is_asked_again_though_its_holder_answered_another() {
     assert_eq!(w.count(PULL_REWANT_SILENCE), 2);
     assert_eq!(w.count(PULL_SILENT_RETIRED), 0);
     w.assert_adopted_exactly_once();
+}
+
+/// Three chunks: one arrives, one is held for its holder's receipt, one is
+/// asked for and not answered. Catches a pull that gets nothing and says
+/// nothing, one told of too early or at every tick, and a wait told as another.
+#[test]
+fn a_pull_that_gets_nothing_says_what_it_waits_on() {
+    let mut w = World::new(3, 500, &[(1, Behavior::Silent, 0)]);
+    w.start();
+    w.run();
+    assert_eq!(w.held_wants.len(), 3, "every chunk was wanted");
+    let held = w.held_wants.remove(2).1.tag;
+    w.held_wants.remove(1);
+    let r = w.row;
+    w.feed(PullIn::Held {
+        peer: peer(1),
+        row: r,
+        tags: &[held],
+    });
+    w.advance(5_000);
+    w.release(&peer(1));
+    w.run();
+    w.behavior.insert(peer(1), Behavior::Silent);
+    // The wire says again and again that the held want is held.
+    let second = |w: &mut World| {
+        w.feed(PullIn::Touch {
+            peer: peer(1),
+            row: r,
+            tags: &[held],
+        });
+        w.advance(1_000);
+    };
+    for _ in 0..20 {
+        if w.adopted.is_empty() {
+            second(&mut w);
+        }
+    }
+    assert_eq!(w.adopted.len(), 1, "the chunk that came is stored");
+    for _ in 0..29 {
+        second(&mut w);
+    }
+    assert!(w.stuck.is_empty(), "29 s is too early: {:?}", w.stuck);
+    second(&mut w);
+    assert_eq!(w.stuck.len(), 1);
+    let s = w.stuck[0];
+    assert_eq!(s.quiet_ms, 30_000);
+    assert_eq!((s.stored, s.unstored, s.store_asks), (1, 0, 0), "{s:?}");
+    assert_eq!((s.asked, s.held, s.unasked), (1, 1, 0), "{s:?}");
+    assert_eq!((s.holders, s.linked, s.usable), (1, 1, 1), "{s:?}");
+    assert_eq!(s.tokens(), vec![PULL_STUCK_ASKED, PULL_STUCK_HELD]);
+    second(&mut w);
+    assert_eq!(w.count(PULL_STUCK), 1, "told once per 30 s");
 }
