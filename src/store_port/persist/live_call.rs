@@ -866,6 +866,18 @@ async fn persist_adapter_an_offering_pair_calls_over_a_media_link_beside_shaping
         assert_eq!(x.get("mesh_media_fallback_identity"), None, "{x:?}");
         assert_eq!(x.get("mesh_wire_shape_never_shaped"), None, "{x:?}");
     }
+    // Nobody keeps this call: no key of it was wrapped to anybody (CC 5.1).
+    for n in [&a, &b] {
+        let dir = n.store.dir();
+        for dimension in ["key_grant:stream:v1", "key_grant:epoch:v1"] {
+            let family = ciris_persist::federation::edition2::emit::family_of_dimension(dimension)
+                .expect("the dimension has a family");
+            let held = ciris_persist::ask::rows::rows_by_family(&*dir, &family)
+                .await
+                .unwrap();
+            assert!(held.is_empty(), "{dimension}: {held:?}");
+        }
+    }
     for m in cast.meshes {
         m.shutdown(Duration::from_secs(2)).await;
     }
