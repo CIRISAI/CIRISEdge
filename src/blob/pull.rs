@@ -124,6 +124,24 @@ pub const PULL_END_CHUNK_OVER_WIRE: &str = "chunk_over_wire_limit";
 pub const PULL_STALE_BATCH: &str = "blob_pull_stale_batch";
 /// An adopt outcome that deferred or asked for a later retry.
 pub const PULL_ADOPT_RETRY: &str = "blob_pull_adopt_retry";
+/// An active pull got nothing for 30 s, told once per that time. What it waits
+/// on is counted beside it, each kind once ([`PullStuck::tokens`]).
+pub const PULL_STUCK: &str = "blob_pull_stuck";
+/// It waits on a question the store has not answered.
+pub const PULL_STUCK_STORE: &str = "blob_pull_stuck_store";
+/// No holder it may ask is linked.
+pub const PULL_STUCK_NO_HOLDER: &str = "blob_pull_stuck_no_holder";
+/// A chunk is asked for and its holder sends nothing.
+pub const PULL_STUCK_ASKED: &str = "blob_pull_stuck_asked";
+/// A chunk's want is held for its holder's receipt.
+pub const PULL_STUCK_HELD: &str = "blob_pull_stuck_held";
+/// A chunk is asked of nobody.
+pub const PULL_STUCK_UNASKED: &str = "blob_pull_stuck_unasked";
+/// A chunk has arrived and is not stored.
+pub const PULL_STUCK_UNSTORED: &str = "blob_pull_stuck_unstored";
+
+/// How long an active pull may get nothing before it is told of.
+const STUCK_MS: u64 = 30_000;
 
 /// The pull core's limits and delays.
 #[derive(Debug, Clone)]
@@ -479,6 +497,60 @@ pub enum PullOut {
     WakeAt(u64),
     /// Count this token.
     Count(&'static str),
+    /// An active pull that gets nothing, for the log.
+    Stuck(PullStuck),
+}
+
+/// What an active pull that got nothing for 30 s waits on: counts and states
+/// only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PullStuck {
+    /// The row.
+    pub row: RowId,
+    /// How long nothing came.
+    pub quiet_ms: u64,
+    /// It still fetches its manifest, the list of its chunks.
+    pub fetching_list: bool,
+    /// Store questions that are out.
+    pub store_asks: usize,
+    /// Chunks stored.
+    pub stored: u32,
+    /// Chunks that arrived and are not stored.
+    pub unstored: usize,
+    /// Chunks asked for and not answered.
+    pub asked: usize,
+    /// Chunks whose only wants are held for a receipt.
+    pub held: usize,
+    /// Chunks asked of nobody.
+    pub unasked: usize,
+    /// Holders known.
+    pub holders: usize,
+    /// Of them, linked.
+    pub linked: usize,
+    /// Of them, listed by the store for a receipt.
+    pub receipted: usize,
+    /// Of them, retired for this pull.
+    pub retired: usize,
+    /// Of them, linked and not retired.
+    pub usable: usize,
+}
+
+impl PullStuck {
+    /// The kinds of wait it is in, as counters.
+    #[must_use]
+    pub fn tokens(&self) -> Vec<&'static str> {
+        [
+            (self.store_asks > 0, PULL_STUCK_STORE),
+            (self.usable == 0, PULL_STUCK_NO_HOLDER),
+            (self.asked > 0, PULL_STUCK_ASKED),
+            (self.held > 0, PULL_STUCK_HELD),
+            (self.unasked > 0, PULL_STUCK_UNASKED),
+            (self.unstored > 0, PULL_STUCK_UNSTORED),
+        ]
+        .into_iter()
+        .filter_map(|(is, token)| is.then_some(token))
+        .collect()
+    }
 }
 
 /// Where a pull is, for the driver and tests.
@@ -588,6 +660,10 @@ struct Pull {
     prio: Vec<Range<u32>>,
     batch_out: Option<u32>,
     parked_announced: bool,
+    /// When something last came for it, or it was last told of as stuck.
+    moved_ms: u64,
+    /// When something last came for it.
+    came_ms: u64,
 }
 
 struct LinkEntry {
@@ -770,6 +846,9 @@ impl PullBook {
             if let PState::Parked(k) = &p.state {
                 note(k.retry_at);
             }
+            if matches!(p.state, PState::Active) {
+                note(p.moved_ms + STUCK_MS);
+            }
             if let Some(t) = self.holders_due_at(row, p) {
                 note(t);
             }
@@ -790,6 +869,80 @@ impl PullBook {
             note(t.sent_ms.max(t.last_ms) + self.quiet_limit(t));
         }
         at
+    }
+
+    /// Something came for the pull of `row`.
+    fn came(&mut self, row: &RowId) {
+        let now = self.now;
+        if let Some(p) = self.pulls.get_mut(row) {
+            (p.moved_ms, p.came_ms) = (now, now);
+        }
+    }
+
+    /// Tell of each active pull that got nothing for [`STUCK_MS`], once per
+    /// that time.
+    fn tell_stuck(&mut self, out: &mut Vec<PullOut>) {
+        let now = self.now;
+        let due: Vec<RowId> = self
+            .pulls
+            .iter()
+            .filter(|(_, p)| {
+                matches!(p.state, PState::Active) && now.saturating_sub(p.moved_ms) >= STUCK_MS
+            })
+            .map(|(r, _)| *r)
+            .collect();
+        for row in due {
+            let Some(p) = self.pulls.get_mut(&row) else {
+                continue;
+            };
+            p.moved_ms = now;
+            let s = self.stuck(&row, &self.pulls[&row]);
+            out.push(PullOut::Count(PULL_STUCK));
+            out.extend(s.tokens().into_iter().map(PullOut::Count));
+            out.push(PullOut::Stuck(s));
+        }
+    }
+
+    fn stuck(&self, row: &RowId, p: &Pull) -> PullStuck {
+        let mut s = PullStuck {
+            row: *row,
+            quiet_ms: self.now.saturating_sub(p.came_ms),
+            fetching_list: p.manifest,
+            store_asks: usize::from(p.awaiting_plan)
+                + usize::from(p.awaiting_chunks)
+                + usize::from(p.awaiting_holders)
+                + p.awaiting_has
+                + usize::from(p.batch_out.is_some()),
+            stored: p.held_chunks,
+            unstored: 0,
+            asked: 0,
+            held: 0,
+            unasked: 0,
+            holders: p.holders.len(),
+            linked: 0,
+            receipted: 0,
+            retired: 0,
+            usable: 0,
+        };
+        for c in p.chunks.values() {
+            let sent = |(q, tag): &(PeerRef, u32)| {
+                self.tags.get(&(q.clone(), *tag)).is_some_and(|t| !t.held)
+            };
+            *match c.stage {
+                Stage::Verified | Stage::Adopting(_) | Stage::Retry => &mut s.unstored,
+                Stage::Open if c.wants.iter().any(sent) => &mut s.asked,
+                Stage::Open if !c.wants.is_empty() => &mut s.held,
+                Stage::Open | Stage::Unchecked => &mut s.unasked,
+            } += 1;
+        }
+        for (q, h) in &p.holders {
+            let linked = self.links.contains_key(q);
+            s.linked += usize::from(linked);
+            s.receipted += usize::from(h.receipted);
+            s.retired += usize::from(h.demoted());
+            s.usable += usize::from(linked && !h.demoted());
+        }
+        s
     }
 
     /// How long the want `t` may be quiet before it is asked for again. A want
@@ -847,7 +1000,11 @@ impl PullBook {
                 }
             }
             PullIn::StoreChanged => self.store_changed(out),
-            PullIn::Tick => self.timers(out),
+            PullIn::Tick => {
+                // First: what the timers ask now is no wait yet.
+                self.tell_stuck(out);
+                self.timers(out);
+            }
             PullIn::Touch { peer, row, tags } => self.touch(&peer, &row, tags),
             PullIn::Held { peer, row, tags } => self.held(&peer, &row, tags),
             PullIn::GateOpen { peer, row, tags } => self.gate_open(&peer, &row, tags),
@@ -928,6 +1085,8 @@ impl PullBook {
                 prio: Vec::new(),
                 batch_out: None,
                 parked_announced: false,
+                moved_ms: self.now,
+                came_ms: self.now,
             },
         );
         if self.active_count() < self.cfg.max_pulls {
@@ -947,6 +1106,7 @@ impl PullBook {
             return;
         };
         p.state = PState::Active;
+        (p.moved_ms, p.came_ms) = (self.now, self.now);
         if p.parked_announced {
             p.parked_announced = false;
             Self::event(*row, PullEvent::Resumed, out);
@@ -1028,6 +1188,7 @@ impl PullBook {
         {
             if let Some(p) = self.pulls.get_mut(row) {
                 p.state = PState::Active;
+                (p.moved_ms, p.came_ms) = (self.now, self.now);
                 if p.parked_announced {
                     p.parked_announced = false;
                     Self::event(*row, PullEvent::Resumed, out);
@@ -1601,6 +1762,7 @@ impl PullBook {
         // still on their way would be re-sent behind it.
         let gap = Self::hole_to_ask(t, finished);
         let id = t.id;
+        self.came(&row);
         if let Some(h) = self
             .pulls
             .get_mut(&row)
@@ -1839,6 +2001,7 @@ impl PullBook {
         if let Some(p) = self.pulls.get_mut(&row) {
             p.batch_out = None;
         }
+        self.came(&row);
         let now = self.now;
         let mut end: Option<RefusalName> = None;
         let mut struck: Vec<PeerRef> = Vec::new();
