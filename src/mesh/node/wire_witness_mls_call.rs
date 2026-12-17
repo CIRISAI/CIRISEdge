@@ -5,7 +5,8 @@
 //! Times are read on the runtime's clock and printed, so a run says how long a
 //! joiner waits for the first sound and where the time goes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex as StdMutex;
 
 use super::*;
 use crate::call::api::SystemClock;
@@ -69,6 +70,8 @@ struct Caller {
 /// and its KeyPackages at the others.
 struct Trio {
     w: World,
+    /// Rows the test put in the ledger by hand, which every node holds.
+    given: Arc<StdMutex<HashSet<[u8; 32]>>>,
     nodes: Vec<Caller>,
     roster: Roster,
     _net: MemNet,
@@ -83,8 +86,19 @@ async fn trio() -> Trio {
     let specs: Vec<_> = NAMES
         .iter()
         .enumerate()
-        .map(|(i, n)| member_spec(&w, &net, n, 0xd1 + u8::try_from(i).unwrap()))
+        .map(|(i, n)| spec(&net, n, 0xd1 + u8::try_from(i).unwrap()))
         .collect();
+    let given: Arc<StdMutex<HashSet<[u8; 32]>>> = Arc::default();
+    // A node reads the rows its own store holds, and those given to all.
+    let holds = |s: &super::tests::Spec| -> crate::mesh::wire::mls::tests::Holds {
+        let (own, given) = (Arc::downgrade(&s.store), Arc::clone(&given));
+        Arc::new(move |r: &RowId| {
+            given.lock().unwrap().contains(&r.0) || own.upgrade().is_some_and(|m| m.holds_row(r))
+        })
+    };
+    for s in &specs {
+        s.store.mls_by(w.store_holding(holds(s)));
+    }
     for a in &specs {
         for b in specs.iter().filter(|b| b.me != a.me) {
             super::tests::learn(a, b);
@@ -118,12 +132,9 @@ async fn trio() -> Trio {
         let mut cfg = config(&s, s.layer.clone(), dests[i + 1..].to_vec());
         cfg.clock = Arc::new(Running(std::time::Instant::now()));
         cfg.wire.room_state = Some(Arc::new(MemoryRoomStateStore::new()));
-        let own = Arc::downgrade(&s.store);
         cfg.wire.mls = Some(MlsWireConfig::new(Arc::new(NodeDoor {
             door: Arc::clone(&w.door),
-            store: w.store_holding(Arc::new(move |r| {
-                own.upgrade().is_some_and(|m| m.holds_row(r))
-            })),
+            store: w.store_holding(holds(&s)),
         }) as Arc<dyn LeafDoorPort>));
         cfg.wire.call = Some(CallWireConfig {
             me: s.me.clone(),
@@ -142,6 +153,7 @@ async fn trio() -> Trio {
     }
     let t = Trio {
         w,
+        given,
         nodes,
         roster,
         _net: net,
@@ -224,6 +236,36 @@ impl Trio {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
+    }
+
+    /// Bob hears alice at an epoch after `before` in whose group carol has no
+    /// leaf: that epoch, and the time since the last frame before it in ms.
+    async fn heard_without_carol(&self, before: u64) -> (u64, u128) {
+        let call = GroupRef::Call {
+            room: room(),
+            call: CALL,
+        };
+        let mut last = tokio::time::Instant::now();
+        let heard = async {
+            loop {
+                let f = self.wire(1).next_call_frame().await.unwrap();
+                let m = self.nodes[1].mesh.mls().unwrap();
+                let leaves = m.group(&call).await.unwrap().unwrap().leaves().await;
+                if f.epoch > before && !leaves.iter().any(|l| l.member == "carol") {
+                    return (f.epoch, last.elapsed().as_millis());
+                }
+                last = tokio::time::Instant::now();
+            }
+        };
+        let counts = || {
+            self.nodes[..2]
+                .iter()
+                .map(|n| n.mesh.mls().unwrap().counts())
+                .collect::<Vec<_>>()
+        };
+        tokio::time::timeout(Duration::from_secs(30), heard)
+            .await
+            .unwrap_or_else(|_| panic!("bob never hears alice without carol: {:#?}", counts()))
     }
 
     async fn done(self) {
@@ -314,41 +356,55 @@ async fn node_mls_call_three_nodes_join_hear_and_lose_a_removed_member() {
         "carol's legs down {} ms after the removal was held",
         removed_at.elapsed().as_millis()
     );
-    let mut last_old = removed_at;
-    let new = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let f = t.wire(1).next_call_frame().await.unwrap();
-            let leaves = t.nodes[1]
-                .mesh
-                .mls()
-                .unwrap()
-                .group(&GroupRef::Call {
-                    room: room(),
-                    call: CALL,
-                })
-                .await
-                .unwrap()
-                .unwrap()
-                .leaves()
-                .await;
-            if f.epoch > epoch_before && !leaves.iter().any(|l| l.member == "carol") {
-                break f.epoch;
-            }
-            last_old = tokio::time::Instant::now();
-        }
-    })
-    .await
-    .expect("bob hears alice at an epoch without carol");
+    let (new, gap) = t.heard_without_carol(epoch_before).await;
     println!(
-        "epoch {new} without carol heard {} ms after the removal, {} ms after the last sound at the old one",
+        "epoch {new} without carol heard {} ms after the removal, {gap} ms after the last sound before it",
         removed_at.elapsed().as_millis(),
-        last_old.elapsed().as_millis()
     );
     told(t.wire(2), "carol's call over", |e| match e {
         WireEvent::Ended(s) => Some(s.cause),
         _ => None,
     })
     .await;
+    voice.abort();
+    t.done().await;
+}
+
+/// Carol revokes her key while the call runs. Nobody reports a roster and her
+/// seat stays, so only the end of her vouch takes her leaf out. Alice and bob go
+/// on at the epoch without it, which they have a key of only because their
+/// nodes read for themselves that its branch stands.
+///
+/// Would catch: an ended vouch that a running node never acts on; a Commit it
+/// makes or applies whose standing nothing reads, which leaves the call at the
+/// old epoch (or silent) for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_mls_call_an_ended_vouch_moves_the_running_call_to_an_epoch_without_it() {
+    let t = trio().await;
+    t.wire(0).join(t.spec(0, CALL, true)).await.unwrap();
+    let stream = t.publish(0).await;
+    let voice = t.talk(0, stream);
+    for i in [1, 2] {
+        t.wire(i).join(t.spec(i, CALL, false)).await.unwrap();
+    }
+    for i in [1, 2] {
+        told(t.wire(i), "the first sound", |e| {
+            matches!(e, WireEvent::FirstSound { .. }).then_some(())
+        })
+        .await;
+    }
+    let before = t.wire(1).next_call_frame().await.unwrap().epoch;
+    let row = t.w.revoke("carol");
+    t.given.lock().unwrap().insert(row.0);
+    for n in &t.nodes {
+        n.mesh.store_changed();
+    }
+    let (epoch, _) = t.heard_without_carol(before).await;
+    assert!(epoch > before);
+    for n in &t.nodes[..2] {
+        let chat = GroupRef::Chat { room: room() };
+        assert!(n.mesh.mls().unwrap().group(&chat).await.unwrap().is_none());
+    }
     voice.abort();
     t.done().await;
 }

@@ -7,8 +7,8 @@
 //! devices, and always seals under its own current mint. `minter` in a
 //! [`KeyName`] is the sealing device's own identity reference; a receiver holds
 //! one key per `(minter, epoch)` it has been granted and looks it up by the
-//! row's `minter` and `epoch`. A call's stream key derives from the PUBLISHER
-//! device's own current key. A room key rotates on a REMOVAL only, never on an
+//! row's `minter` and `epoch`. A chunked file's stream key derives from the
+//! WRITING device's own key. A room key rotates on a REMOVAL only, never on an
 //! admission.
 //!
 //! # Names and handles
@@ -26,6 +26,12 @@
 //!   AES-256-GCM, nonce = 12 RANDOM bytes per seal, `sealed = nonce || ct || tag`.
 //!   There is no nonce state. With random nonces one content key is good for
 //!   about 2^32 seals; one signing key in one room epoch never approaches that.
+//! * stream key = HKDF-SHA256(ikm = epoch key, salt = empty,
+//!   info = `cde::encode([ "CEG-stream-dek/1", room group id, minter, epoch, stream_id ])`).
+//!   It seals the chunks of a private room's file that is past one blob: the host
+//!   keeps such files for good, so this derivation must go on opening them. A
+//!   call's streams do not use it; theirs come from the call's own MLS group
+//!   (`call::keys`).
 //! * grants: `xwing_hpke_aes256_gcm_hkdf_sha256` (`ciris_crypto::hpke`, RFC 9180
 //!   base mode over X-Wing); `wrapped_dek = encapsulation (1120) || AEAD
 //!   ciphertext (32-byte key + 16 tag)`; HPKE `info` is the caller's, HPKE `aad`
@@ -34,10 +40,9 @@
 //! The library's `edition2::room` defines no per-(room, author) info, so none is
 //! reused; the arrays above are the specification's. `room group id` is a text
 //! the HOST passes as [`RoomId`]; it is not computed here. The names enter the
-//! content key (room, author, kid), so a key installed under the wrong name
-//! derives a different content key; the AAD is additionally the host's. A call's
-//! stream keys are not derived here: they come from the call's own MLS group
-//! (`call::keys`).
+//! content key (room, author, kid) and the stream key (room, minter, epoch,
+//! stream id), so a key installed under the wrong name derives a different
+//! content key; the AAD is additionally the host's.
 //!
 //! State at rest is PLAINTEXT through [`RoomStateStore`] (the engine seals it
 //! under its one key root); one blob per room under namespace `rooms/keys`.
@@ -71,6 +76,7 @@ pub const MAX_LOADED_ROOMS: usize = 4096;
 const NS: &str = "rooms/keys";
 const MAGIC: &[u8; 4] = b"RKY3";
 const CHAT_KEY_LABEL: &str = "CEG-chat-key/1";
+const STREAM_DEK_LABEL: &str = "CEG-stream-dek/1";
 
 /// The room's group id as text, supplied by the host.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -335,6 +341,23 @@ impl RoomsError {
 pub const NO_WRAP_TARGET_TOKEN: &str = "write_author_has_no_wrap_target";
 const RECIPIENT_EXCLUDED_PREFIX: &str = "hard_case:recipient_excluded:";
 
+/// A stream key. Zeroed on drop; no Debug of bytes.
+pub struct StreamDek(Zeroizing<[u8; 32]>);
+
+impl StreamDek {
+    /// The key bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for StreamDek {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StreamDek(<redacted>)")
+    }
+}
+
 struct Entry {
     minter: String,
     epoch: u64,
@@ -392,6 +415,18 @@ pub fn chat_key_info(room: &RoomId, author: &str, kid: &[u8; 32]) -> Vec<u8> {
         t(&room.0),
         t(author),
         Value::Bytes(kid.to_vec()),
+    ]))
+}
+
+/// The HKDF info of a stream key. ONE place.
+#[must_use]
+pub fn stream_dek_info(room: &RoomId, minter: &str, epoch: u64, stream_id: &[u8; 32]) -> Vec<u8> {
+    cde::encode(&Value::Array(vec![
+        t(STREAM_DEK_LABEL),
+        t(&room.0),
+        t(minter),
+        Value::Uint(epoch),
+        Value::Bytes(stream_id.to_vec()),
     ]))
 }
 
@@ -1176,6 +1211,41 @@ impl Rooms {
         Ok(removed)
     }
 
+    /// The stream key of a held key: a chunked file's (`stream_id` is the file's),
+    /// under the writer's own epoch key. Not a call's.
+    ///
+    /// # Errors
+    /// [`RoomsError::KeyNotHeld`], crypto.
+    pub fn stream_dek(
+        &self,
+        handle: &KeyHandle,
+        stream_id: &[u8; 32],
+    ) -> Result<StreamDek, RoomsError> {
+        self.with_entry(handle, |room, _, e| {
+            hkdf(
+                &e.key,
+                &stream_dek_info(&RoomId(room.to_owned()), &e.minter, e.epoch, stream_id),
+            )
+        })
+        .ok_or(RoomsError::KeyNotHeld)?
+        .map(StreamDek)
+    }
+
+    /// The stream key of every key under a name, for a receiver that tries each.
+    ///
+    /// # Errors
+    /// Crypto.
+    pub fn stream_deks(
+        &self,
+        name: &KeyName,
+        stream_id: &[u8; 32],
+    ) -> Result<Vec<(KeyHandle, StreamDek)>, RoomsError> {
+        self.keys_under(name)
+            .into_iter()
+            .map(|h| Ok((h, self.stream_dek(&h, stream_id)?)))
+            .collect()
+    }
+
     /// Seal `plaintext` to a recipient's key (an invitation and its return).
     ///
     /// # Errors
@@ -1518,6 +1588,7 @@ mod tests {
             }
         }
         assert_eq!(a.keys_of(&room()).len(), 2);
+        assert_eq!(a.stream_deks(&name, &[1; 32]).unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -1725,8 +1796,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn names_are_bounded() {
+    async fn the_chat_key_and_the_stream_dek_differ_and_names_are_bounded() {
         let (a, _) = fresh().await;
+        let (_n, h) = a.mint_granted(&room(), "alice", 1, 0).await.unwrap();
+        let dek = a.stream_dek(&h, &[7; 32]).unwrap();
+        let key = a.with_entry(&h, |_, _, e| e.key.clone()).unwrap();
+        let ck = content_key(&key, &room(), "alice", &KID).unwrap();
+        assert_ne!(dek.as_bytes(), &*ck);
         for e in 1..=MAX_NAMES_PER_ROOM as u64 + 5 {
             a.mint_granted(&room(), "bob", e + 10, 0).await.unwrap();
         }
@@ -1758,7 +1834,8 @@ mod tests {
     async fn no_secret_in_debug() {
         let (a, _) = fresh().await;
         let (_n, h) = a.mint_granted(&room(), "alice", 1, 0).await.unwrap();
-        let out = format!("{h:?} {a:?}");
+        let d = a.stream_dek(&h, &[0; 32]).unwrap();
+        let out = format!("{d:?} {h:?} {a:?}");
         assert!(out.contains("redacted"));
         let k = a.with_entry(&h, |_, _, e| e.key.to_vec()).unwrap();
         assert!(!out.contains(&hex::encode(k)));
@@ -2233,9 +2310,12 @@ mod tests {
         let key_info = chat_key_info(&room, author, &kid);
         let ck = content_key(&seed, &room, author, &kid).unwrap();
         let sealed = seal_with_nonce(&seed, &room, author, &kid, &nonce, b"hello", &ad).unwrap();
+        let sid: [u8; 32] = std::array::from_fn(|i| 0x80 + i as u8);
+        let sinfo = stream_dek_info(&room, minter, epoch, &sid);
+        let dek = hkdf(&seed, &sinfo).unwrap();
         format!(
-            "CHAT BODY KAT (final arrays)\nepoch key = 00..1f\nroom group id = {:?}\nauthor = {author:?}\nkid = 40..5f\nnonce = {}\nplaintext = \"hello\"\nminter = {minter:?}\nepoch = {epoch}\nfamily id = {family:?}\nHKDF salt = empty\nkey info fn = rooms::keys::chat_key_info = cde::encode([\"CEG-chat-key/1\", room, author, kid])\nkey info = {}\ncontent key = {}\nAD fn = cde::encode([\"CEG-chat-body/1\", room, author, minter, epoch, family])\nAD = {}\nsealed = {}\n",
-            room.0, hx(&nonce), hx(&key_info), hx(&*ck), hx(&ad), hx(&sealed)
+            "CHAT BODY KAT (final arrays)\nepoch key = 00..1f\nroom group id = {:?}\nauthor = {author:?}\nkid = 40..5f\nnonce = {}\nplaintext = \"hello\"\nminter = {minter:?}\nepoch = {epoch}\nfamily id = {family:?}\nHKDF salt = empty\nkey info fn = rooms::keys::chat_key_info = cde::encode([\"CEG-chat-key/1\", room, author, kid])\nkey info = {}\ncontent key = {}\nAD fn = cde::encode([\"CEG-chat-body/1\", room, author, minter, epoch, family])\nAD = {}\nsealed = {}\n\nSTREAM DEK\nseed = 00..1f\nroom = {:?}\nminter = {minter:?}\nepoch = {epoch}\nstream id = 80..9f\ninfo fn = rooms::keys::stream_dek_info = cde::encode([\"CEG-stream-dek/1\", room, minter, epoch, stream_id])\ninfo = {}\ndek = {}\n",
+            room.0, hx(&nonce), hx(&key_info), hx(&*ck), hx(&ad), hx(&sealed), room.0, hx(&sinfo), hx(&*dek)
         )
     }
 
@@ -2251,6 +2331,18 @@ mod tests {
         ] {
             let want = want.replace(' ', "");
             assert!(k.replace(' ', "").contains(&want), "missing {want}");
+        }
+    }
+
+    /// Known answer, final arrays (CEG-stream-dek/1).
+    #[test]
+    fn the_stream_dek_has_this_known_answer() {
+        let k = kat_text();
+        for want in [
+            "info = 85704345472d73747265616d2d64656b2f316f726f6f6d2d67726f75702d69642d316b626f62406578616d706c65075820808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+            "dek = c7d62b54ba07d5d065dc2bf81e07de679bd3edc64f1edc278801475765b66c6d",
+        ] {
+            assert!(k.contains(want), "missing {want}");
         }
     }
 

@@ -626,6 +626,41 @@ async fn a_removal_without_a_commit_silences_own_media_after_two_seconds() {
     assert!((600..1_500).contains(&s.paused_ms), "{}", s.paused_ms);
 }
 
+/// A fork of the call's group: nothing is sealed at the undecided epoch. Where
+/// nobody is being removed the call goes on at the epoch before it; with a removal
+/// held it falls silent after two seconds, until a branch stands.
+///
+/// Would catch: an epoch used because the group moved to it, with no key of a
+/// branch that stands; a fork that buys a removed member more than two seconds.
+#[tokio::test(start_paused = true)]
+async fn a_forked_group_gives_the_call_no_key_until_a_branch_stands() {
+    let mut w = World::new(&["alice", "bob", "carol"]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.hub.fork(CALL);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    w.talk(0, sa, "before", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let heard = drain(&w.nodes[1].wire).await;
+    assert_eq!(texts(&heard), series("before", 0..3));
+    assert!(heard.iter().all(|f| f.epoch == 1));
+    w.hub.hold_removal(CALL, "carol");
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    w.talk(0, sa, "held", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(drain(&w.nodes[1].wire).await.is_empty());
+    assert_eq!(w.nodes[0].wire.count("call_own_media_held_for_removal"), 3);
+    w.hub.remove(CALL, "carol");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    w.talk(0, sa, "on", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let heard = drain(&w.nodes[1].wire).await;
+    assert_eq!(texts(&heard), series("on", 0..3));
+    assert!(heard.iter().all(|f| f.epoch == 2));
+}
+
 /// Two removals, the second held before the first one's Commit. Each has its own
 /// two seconds: the Commit that realises the first does not end the second's, nor
 /// is the second cut short by the first.

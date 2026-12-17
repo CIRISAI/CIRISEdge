@@ -160,6 +160,8 @@ pub mod doubles {
         epoch: u64,
         leaves: Vec<GroupLeaf>,
         removing: BTreeSet<Arc<str>>,
+        /// Two branches of the next epoch, none of which stands.
+        forked: bool,
         /// Each device's seeds, newest first: the epochs it was a leaf at.
         held: HashMap<String, Vec<CallSeed>>,
         views: HashMap<String, watch::Sender<CallGroupView>>,
@@ -167,6 +169,7 @@ pub mod doubles {
 
     impl Sim {
         fn commit(&mut self) {
+            self.forked = false;
             self.epoch = if self.epoch == 0 {
                 FIRST_EPOCH
             } else {
@@ -195,7 +198,7 @@ pub mod doubles {
                         (false, false) => CallGroupState::Waiting,
                     },
                     behind: false,
-                    epoch: self.epoch,
+                    epoch: self.epoch + u64::from(self.forked),
                     leaves: self.leaves.clone().into(),
                     seeds: if leaf {
                         self.held.get(device).cloned().unwrap_or_default()
@@ -279,6 +282,15 @@ pub mod doubles {
                 if let Some(tx) = s.views.get(device) {
                     tx.send_modify(|v| v.epoch = epoch);
                 }
+            }
+        }
+
+        /// Two members committed at once: every node is at the next epoch and has
+        /// no key of it, until a Commit settles it.
+        pub fn fork(&self, call: CallId) {
+            if let Some(s) = self.lock().get_mut(&call) {
+                s.forked = true;
+                s.tell();
             }
         }
 

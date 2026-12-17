@@ -74,6 +74,12 @@ fn seed_of(v: &View) -> Option<[u8; 32]> {
         .map(|s| **s.seed)
 }
 
+/// The key the call reads for a stream at `epoch`, as it reads it.
+fn call_key(v: &View, epoch: u64) -> Option<crate::call::keys::StreamDek> {
+    use crate::call::keys::{CallKeys, GroupKeys};
+    GroupKeys(v.clone()).stream_dek(epoch, &crate::call::types::StreamId([5; 32]))
+}
+
 fn call_commits(w: &World, call: CallId) -> Vec<CommitRow> {
     let id = call_ref(call).group_id().unwrap();
     w.commits()
@@ -305,6 +311,7 @@ async fn call_a_fork_gives_no_seed_and_is_decided_at_once_by_one() {
         n.tick(10_100).await;
         assert_eq!(v.borrow().epoch, 2);
         assert_eq!(seed_of(v), None, "no seed from an undecided branch");
+        assert!(call_key(v, 2).is_none() && call_key(v, 1).is_some());
         assert_eq!(
             v.borrow().keyed_epoch(),
             Some(1),
@@ -324,6 +331,13 @@ async fn call_a_fork_gives_no_seed_and_is_decided_at_once_by_one() {
     }
     assert_eq!(call_commits(&w, CALL).len(), 4, "one Commit decided it");
     let seed = seed_of(vfirst).expect("the decided branch stands");
+    let sid = crate::call::types::StreamId([5; 32]);
+    let sealed =
+        crate::call::inner::seal_inner(&call_key(vfirst, 3).unwrap(), sid, 3, 0, false, b"decided")
+            .unwrap();
+    let opened =
+        crate::call::inner::open_inner(&call_key(vother, 3).unwrap(), sid, 3, 0, &sealed).unwrap();
+    assert_eq!(opened.plaintext, b"decided");
     let (came, vcame, vlost) = if alice_decides {
         ("dave", &vd, &ve)
     } else {
