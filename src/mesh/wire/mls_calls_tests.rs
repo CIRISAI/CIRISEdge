@@ -1072,6 +1072,43 @@ async fn call_a_device_the_heads_do_not_seat_waits_by_name_and_the_rest_go_in() 
     assert_eq!(seed_of(&vd), seed_of(&va));
 }
 
+/// The heads are read over the rows the Commit names, no more and no fewer. Dave is
+/// seated by neither head, and what seats Carol is only in the past of Dave's package:
+/// the Commit leaves him out, so it does not seat her either, and lets in Erin alone.
+/// Alice signs from a second device, whose row names the head of her key roster.
+///
+/// Would catch: the package of a device left out still read for the rest, or the row
+/// the signer's voice stands on not read: a Commit that no store then takes.
+#[tokio::test]
+async fn call_the_heads_are_read_over_the_rows_the_commit_names() {
+    let w = world();
+    w.seat_devices(&["alice#2", "carol", "dave", "erin"]);
+    let a = device(&w, "alice#2").await;
+    let va = a.wire.start_call_group(&room(), CALL, NOW).await.unwrap();
+    for head in [HEAD_A, HEAD_B] {
+        w.head_without(head, &["dave"]);
+    }
+    w.seated_by_package_of("carol", "dave");
+    note_heads(&[&a], &[HEAD_A, HEAD_B], &[], 10_000).await;
+    let mut asked = Vec::new();
+    for name in ["carol", "dave", "erin"] {
+        asked.push(knocks(&w, &a, name, 10_000).await);
+    }
+    let told = waits(&a.tick(20_000).await);
+    let left: BTreeSet<String> = told
+        .iter()
+        .map(|c| match c {
+            CommitWaitCause::DeviceNotSeated { device, .. } => device.clone(),
+            other => panic!("only devices wait: {other:?}"),
+        })
+        .collect();
+    assert_eq!(left, names(&["carol", "dave"]));
+    assert_eq!(members_of(&va), ["alice", "erin"]);
+    let (read, named) = w.last_pasts();
+    assert!(named.contains(&sha(b"alice")), "the voice's row is named");
+    assert_eq!(read, named);
+}
+
 /// Dave is admitted while Carol is removed. The one Commit names both heads, lets Dave
 /// in and takes Carol's leaf out.
 ///

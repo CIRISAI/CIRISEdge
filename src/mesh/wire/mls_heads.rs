@@ -48,7 +48,8 @@ pub enum CommitWaitCause {
     /// Two versions made at once state different MLS groups: no Commit is made
     /// until a version names both.
     VersionsDiffer,
-    /// The store does not hold, or has not concluded, a head it was told of.
+    /// The store does not hold, or has not concluded, a head it was told of or
+    /// another row the Commit is to name.
     HeadsNotRead,
 }
 
@@ -86,14 +87,21 @@ pub(super) fn name_heads(
 
 impl MlsWire {
     /// Name the heads of the planned Commit, and leave out the devices they do
-    /// not seat. `extends` are the Commits it names. `owed`: a Commit is to be made
-    /// for a reason the plan does not show; without one nothing waits, and nothing
-    /// is told. `None`: no Commit this round.
+    /// not seat. `extends` are the Commits it names, `voice` the row its signer's
+    /// voice stands on. `owed`: a Commit is to be made for a reason the plan does not
+    /// show; without one nothing waits, and nothing is told. `None`: no Commit this
+    /// round.
+    ///
+    /// The heads are read over exactly the rows the Commit will name. A device left
+    /// out takes its package with it, and a package can have in its past what seats
+    /// another member, so the heads are read again without it until nobody more is
+    /// left out.
     pub(super) async fn plan_heads(
         &self,
         rt: &mut Rt,
         g: &RoomGroup,
         extends: &[RowId],
+        voice: Option<RowId>,
         plan: &mut Plan,
         owed: bool,
     ) -> Option<()> {
@@ -113,44 +121,52 @@ impl MlsWire {
             .map(|l| l.member)
             .filter(|m| *m == me || !removals.contains(m))
             .collect();
-        let joining: BTreeSet<String> = plan.adds.iter().map(|a| a.member.clone()).collect();
-        let members: Vec<String> = staying.union(&joining).cloned().collect();
-        let mut past = extends.to_vec();
-        past.extend(plan.adds.iter().map(|a| a.k.row));
-        past.extend(&plan.follows);
-        let ask = MlsHeadsDraft {
-            heads: &heads,
-            past: &past,
-            members: &members,
-        };
-        let named = match self.store.mls_roster_heads(&room, ask).await {
-            Ok(MlsRead::Answer(read)) => name_heads(&read, &staying).map(|h| (h, read.seats)),
-            Ok(MlsRead::Waits(_)) => Err(CommitWaitCause::HeadsNotRead),
-            Err(e) => {
-                tracing::debug!(error = %e, "the roster's heads were not read");
-                self.bump(MLS_WIRE_STORE_UNAVAILABLE);
-                Err(CommitWaitCause::HeadsNotRead)
-            }
-        };
         let group = g.group_ref().clone();
-        let (named, seats) = match named {
-            Ok(n) => n,
-            Err(cause) => {
-                let owed = owed
-                    || !plan.adds.is_empty()
-                    || !plan.follows.is_empty()
-                    || !removals.is_empty();
-                if owed && self.hold_commits(rt, &room, cause.token()) {
-                    rt.events.push(MlsOut::CommitWaits { group, cause });
+        let mut out: Vec<Added> = Vec::new();
+        loop {
+            let joining: BTreeSet<String> = plan.adds.iter().map(|a| a.member.clone()).collect();
+            let members: Vec<String> = staying.union(&joining).cloned().collect();
+            let mut past = extends.to_vec();
+            past.extend(voice);
+            past.extend(plan.adds.iter().map(|a| a.k.row));
+            past.extend(&plan.follows);
+            let ask = MlsHeadsDraft {
+                heads: &heads,
+                past: &past,
+                members: &members,
+            };
+            let named = match self.store.mls_roster_heads(&room, ask).await {
+                Ok(MlsRead::Answer(read)) => name_heads(&read, &staying).map(|h| (h, read.seats)),
+                Ok(MlsRead::Waits(_)) => Err(CommitWaitCause::HeadsNotRead),
+                Err(e) => {
+                    tracing::debug!(error = %e, "the roster's heads were not read");
+                    self.bump(MLS_WIRE_STORE_UNAVAILABLE);
+                    Err(CommitWaitCause::HeadsNotRead)
                 }
-                return None;
+            };
+            let (named, seats) = match named {
+                Ok(n) => n,
+                Err(cause) => {
+                    let owed = owed
+                        || !plan.adds.is_empty()
+                        || !plan.follows.is_empty()
+                        || !removals.is_empty();
+                    if owed && self.hold_commits(rt, &room, cause.token()) {
+                        rt.events.push(MlsOut::CommitWaits { group, cause });
+                    }
+                    return None;
+                }
+            };
+            plan.heads = named;
+            let (adds, unseated): (Vec<Added>, Vec<Added>) = std::mem::take(&mut plan.adds)
+                .into_iter()
+                .partition(|a| seats.contains(&a.member));
+            plan.adds = adds;
+            if unseated.is_empty() {
+                break;
             }
-        };
-        let (adds, out): (Vec<Added>, Vec<Added>) = std::mem::take(&mut plan.adds)
-            .into_iter()
-            .partition(|a| seats.contains(&a.member));
-        plan.adds = adds;
-        plan.heads = named;
+            out.extend(unseated);
+        }
         let r = rt.rooms.get_mut(&room)?;
         for token in [
             MLS_COMMIT_WAITS_ROSTER_HEADS,

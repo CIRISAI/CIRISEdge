@@ -19,6 +19,7 @@ async fn draft_ends(
             &w.text,
             MlsEndsDraft {
                 parents,
+                voice: None,
                 at_ms,
                 presented,
             },

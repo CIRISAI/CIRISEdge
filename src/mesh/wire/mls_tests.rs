@@ -106,6 +106,13 @@ pub(crate) struct Ledger {
     heads: BTreeMap<[u8; 32], PlantedHead>,
     /// The roster heads each drafted Commit names, in the order drafted.
     named_heads: Vec<Vec<RowId>>,
+    /// Every other row the last drafted Commit names.
+    named_rows: BTreeSet<[u8; 32]>,
+    /// The rows beside the heads that the roster's heads were last read over.
+    read_over: BTreeSet<[u8; 32]>,
+    /// Members the heads seat only where the Commit names a package of this device
+    /// (its past holds what seats them), by member.
+    seated_by: BTreeMap<String, String>,
 }
 
 /// A roster head as a test plants it.
@@ -538,7 +545,20 @@ impl StorePort for Store {
     ) -> Result<MlsDraft, PortError> {
         let mut named = vec![req.head];
         named.extend(&req.further_heads);
-        self.ledger.lock().unwrap().named_heads.push(named);
+        {
+            let mut l = self.ledger.lock().unwrap();
+            l.named_heads.push(named);
+            l.named_rows = req
+                .prev
+                .iter()
+                .chain(&req.further_prev)
+                .chain(&req.spends)
+                .chain(&req.follows)
+                .copied()
+                .chain(req.voice.row())
+                .map(|r| r.0)
+                .collect();
+        }
         let c = CommitRow {
             row: RowId([0; 32]),
             committer: pen.iss.clone(),
@@ -695,6 +715,15 @@ impl StorePort for Store {
     ) -> Result<MlsRead<MlsRosterHeads>, PortError> {
         let mut l = self.ledger.lock().unwrap();
         l.reads += 1;
+        l.read_over = ask.past.iter().map(|r| r.0).collect();
+        let packages: BTreeSet<String> = ask
+            .past
+            .iter()
+            .filter_map(|r| match l.held.get(&r.0) {
+                Some(Facts::Kp(k, ..)) => Some(k.device.clone()),
+                _ => None,
+            })
+            .collect();
         let mut out = MlsRosterHeads::default();
         for row in ask.heads {
             let h = l.heads.entry(row.0).or_default().clone();
@@ -714,6 +743,8 @@ impl StorePort for Store {
                 suite,
             }));
         }
+        out.seats
+            .retain(|m| l.seated_by.get(m).is_none_or(|d| packages.contains(d)));
         Ok(MlsRead::Answer(out))
     }
 
@@ -1278,6 +1309,19 @@ impl World {
     pub(crate) fn last_named_heads(&self) -> Vec<RowId> {
         let l = self.ledger.lock().unwrap();
         l.named_heads.last().cloned().unwrap_or_default()
+    }
+
+    /// The rows beside the roster heads: those the heads were last read over, and
+    /// those the last drafted Commit names.
+    pub(crate) fn last_pasts(&self) -> (BTreeSet<[u8; 32]>, BTreeSet<[u8; 32]>) {
+        let l = self.ledger.lock().unwrap();
+        (l.read_over.clone(), l.named_rows.clone())
+    }
+
+    /// The heads seat `member` only for a Commit that names a package of `device`.
+    pub(crate) fn seated_by_package_of(&self, member: &str, device: &str) {
+        let mut l = self.ledger.lock().unwrap();
+        l.seated_by.insert(member.to_owned(), device.to_owned());
     }
 
     /// The roster head `row` does not seat `members`.

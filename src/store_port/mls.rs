@@ -103,6 +103,17 @@ pub enum MlsVoice {
     Roster(RowId),
 }
 
+impl MlsVoice {
+    /// The row it stands on, which a signed row names.
+    #[must_use]
+    pub const fn row(&self) -> Option<RowId> {
+        match self {
+            Self::Public => None,
+            Self::Private(r) | Self::Roster(r) => Some(*r),
+        }
+    }
+}
+
 /// What the store reads of a signing key, for the next row it signs (CC
 /// 2.6.1.7, CC 5.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -629,6 +640,9 @@ pub struct MlsEndsDraft<'a> {
     /// The rows it will name: its roster head, `prev` and `further_prev`, the
     /// KeyPackages it spends and the withdrawals it follows.
     pub parents: &'a [RowId],
+    /// The row its signer's voice stands on (`refs.also.voice`), in its past like
+    /// the others: an end of one of the signer's own devices is there.
+    pub voice: Option<RowId>,
     /// Its instant, POSIX ms.
     pub at_ms: u64,
     /// The presented vouch of every leaf of its tree, with the disclosure.
@@ -640,7 +654,10 @@ pub struct MlsEndsDraft<'a> {
 pub struct MlsHeadsDraft<'a> {
     /// The roster's heads.
     pub heads: &'a [RowId],
-    /// The other rows the Commit will name: their past is its own too.
+    /// Every other row the Commit will name, and none besides: the Commits it
+    /// extends, the KeyPackages it spends, the withdrawals it follows and the row
+    /// its signer's voice stands on. Their past is its own too, so a row too many or
+    /// too few here reads another roster than the placed Commit has.
     pub past: &'a [RowId],
     /// The members whose seat is asked for.
     pub members: &'a [String],

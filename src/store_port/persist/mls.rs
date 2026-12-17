@@ -1012,7 +1012,12 @@ impl PersistStore {
         commit: MlsEndsDraft<'_>,
     ) -> Result<MlsRead<Vec<MlsVouchEnd>>, PortError> {
         let gid = Self::mls_room(room)?;
-        let parents: Vec<EngineRowId> = commit.parents.iter().map(|r| EngineRowId(r.0)).collect();
+        let parents: Vec<EngineRowId> = commit
+            .parents
+            .iter()
+            .chain(&commit.voice)
+            .map(|r| EngineRowId(r.0))
+            .collect();
         let at_ms = i64::try_from(commit.at_ms).unwrap_or(i64::MAX);
         let mut ask = Vec::with_capacity(commit.presented.len());
         for p in commit.presented {
@@ -1113,15 +1118,20 @@ impl PersistStore {
 
     /// The heads by the crate's own reading of a Commit's members
     /// (`seat::members_at`), over the past a Commit naming them and `ask.past` has.
+    /// The same steps as the crate takes for a placed Commit
+    /// (`mls::members_for_commit`), which asks by the Commit's row and so cannot be
+    /// asked here: the roster at the heads, less the keys revoked in that past, read as
+    /// persons, less the nodes.
     pub(super) async fn mls_roster_heads_impl(
         &self,
         room: &str,
         ask: MlsHeadsDraft<'_>,
     ) -> Result<MlsRead<MlsRosterHeads>, PortError> {
         use ciris_persist::present::k5::cut::CutSpec as _;
+        use ciris_persist::present::k5::graph::Graph;
         use ciris_persist::present::k5::key_end;
-        use ciris_persist::present::k5::layers::Past;
-        use ciris_persist::present::k5::seat::{self, Obj, Persons};
+        use ciris_persist::present::k5::layers::{Concluded, Past};
+        use ciris_persist::present::k5::seat::{self, Obj, Persons, Seats};
 
         let gid = Self::mls_room(room)?;
         let engine = |r: &RowId| EngineRowId(r.0);
@@ -1146,6 +1156,10 @@ impl PersistStore {
         Ok(cr.ask(|c, spec, law| {
             let g = &c.g;
             let concluded = |q: &usize| c.cs().binary_search(q).is_ok();
+            // A row the Commit names that is not held: the placed Commit waits on it.
+            if let Some(r) = ask.past.iter().find(|&r| g.idx(&engine(r)).is_none()) {
+                return MlsRead::Waits(*r);
+            }
             // The concluded rows at and under row `i`.
             let under = |i: usize| g.ancestors(i).iter().chain([i]).filter(concluded);
             let mut at: std::collections::BTreeSet<usize> = ask
@@ -1183,10 +1197,12 @@ impl PersistStore {
             let rows: Vec<&PRow> = at.iter().map(|&q| g.row(q)).collect();
             let keys = spec.key_view().unwrap_or(key_end::none());
             let persons = Persons::over(&rows, law, spec, None, keys).base(&roster);
+            let sub = Concluded::with(Graph::new(rows.iter().copied()), None);
+            let nodes = Seats::new(&sub, law, spec, None).holders(seat::NODE, &obj, None);
             out.seats = ask
                 .members
                 .iter()
-                .filter(|m| persons.contains(*m))
+                .filter(|m| persons.contains(*m) && !nodes.contains(*m))
                 .cloned()
                 .collect();
             out.versions = versions

@@ -257,22 +257,35 @@ impl MlsWire {
         {
             return Ok(None);
         }
+        let Some(voice) = self.plan_voice(rt, &room).await else {
+            return Ok(None);
+        };
+        let voice = voice.row();
         let extends: Vec<RowId> = prev.iter().chain(&further).copied().map(RowId).collect();
-        if self
-            .plan_heads(rt, g, &extends, &mut plan, owed)
-            .await
-            .is_none()
-        {
-            return Ok(None);
-        }
-        let mut parents = plan.heads.clone();
-        parents.extend(extends);
-        if self
-            .plan_ends(rt, &room, &tree, &parents, &mut plan, now_world)
-            .await
-            .is_none()
-        {
-            return Ok(None);
+        // The heads are read over every row the Commit names, and the ends may
+        // change those: read again until they do not. It ends, since the adds only
+        // shrink and the withdrawals followed only grow.
+        loop {
+            if self
+                .plan_heads(rt, g, &extends, voice, &mut plan, owed)
+                .await
+                .is_none()
+            {
+                return Ok(None);
+            }
+            let read_over = (plan.adds.len(), plan.follows.len());
+            let mut parents = plan.heads.clone();
+            parents.extend(&extends);
+            if self
+                .plan_ends(rt, &room, &tree, (&parents, voice), &mut plan, now_world)
+                .await
+                .is_none()
+            {
+                return Ok(None);
+            }
+            if plan.heads.len() == 1 || read_over == (plan.adds.len(), plan.follows.len()) {
+                break;
+            }
         }
         if let Some(r) = rt.rooms.get_mut(&room) {
             r.told_waits.remove(MLS_COMMIT_WAITS_ENDS);
@@ -282,6 +295,20 @@ impl MlsWire {
         }
         self.note_next_end(rt, &room, &tree, now_world);
         Ok(Some(plan))
+    }
+
+    /// The voice the Commit's row will name, as [`MlsRows`] signs it: the seat's in
+    /// a private room, else the newest head of this device's person's key roster
+    /// (none for a key in no roster). `None`: the store waits.
+    async fn plan_voice(&self, rt: &mut Rt, room: &str) -> Option<MlsVoice> {
+        let seat = rt.rooms.get(room)?.seat.clone()?;
+        if matches!(seat.voice, MlsVoice::Private(_)) {
+            return Some(seat.voice);
+        }
+        let device = seat.signer.pen().device;
+        let read = self.store.mls_signer_seat(&device).await;
+        let seat = self.ended_read(rt, room, read.map(MlsRead::Answer))?;
+        Some(seat.head.map_or(MlsVoice::Public, MlsVoice::Roster))
     }
 
     /// The withdrawals the Commit names, and the devices it adds again. `on`
@@ -439,18 +466,22 @@ impl MlsWire {
 
     /// Which vouches are at their end for the planned Commit, by the store's
     /// one reading; read again while the answer adds a row to its past.
-    /// `None`: the store waits.
+    /// `named`: its roster heads and the Commits it extends, and the row its
+    /// signer's voice stands on. `None`: the store waits.
     async fn plan_ends(
         &self,
         rt: &mut Rt,
         room: &str,
         tree: &[Leaf],
-        parents: &[RowId],
+        (parents, voice): (&[RowId], Option<RowId>),
         plan: &mut Plan,
         now_world: u64,
     ) -> Option<()> {
         let me = seat_device(rt, room)?;
         loop {
+            // Only what the last reading says holds for the Commit.
+            plan.gone.clear();
+            plan.mine = None;
             let mut named = parents.to_vec();
             named.extend(plan.adds.iter().map(|a| a.k.row));
             named.extend(&plan.follows);
@@ -473,6 +504,7 @@ impl MlsWire {
                     room,
                     MlsEndsDraft {
                         parents: &named,
+                        voice,
                         at_ms: now_world,
                         presented: &presented,
                     },
