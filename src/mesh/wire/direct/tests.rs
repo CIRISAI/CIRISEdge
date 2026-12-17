@@ -927,3 +927,43 @@ async fn a_wire_that_knows_its_node_asks_whether_its_address_may_be_shown() {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .is_empty());
 }
+
+/// Catches a refusal nobody can explain (#1149): the host reads which answer
+/// this node's store gave and what it lacked, and a wait never reads as a no.
+#[tokio::test(start_paused = true)]
+async fn status_names_the_answer_and_what_the_store_lacked() {
+    let r = rig(DirectConfig::default(), FWD);
+    let wait = MayShow::Waiting(WaitKind::MissingKey("urn:test:key:abcdefghijkl".into()));
+    r.store.set_may_show(peer(1), wait);
+    r.wire.attributed(link(1), peer(1), true, Some(DEST));
+    r.wire.attributed(link(2), peer(2), true, Some([8; 16]));
+    pass(10).await;
+    let s = r.wire.status(peer(1)).await.expect("the task runs");
+    assert_eq!(s.not_direct, Some(NotDirect::StandingWaiting));
+    assert_eq!(s.lacks.as_deref(), Some("key abcdefgh"));
+    let s = r.wire.status(peer(2)).await.expect("the task runs");
+    assert_eq!(s.not_direct, Some(NotDirect::NoStanding));
+    assert_eq!(s.lacks.as_deref(), Some("no_standing"));
+    let s = r.wire.status(peer(3)).await.expect("the task runs");
+    assert_eq!(s.not_direct, Some(NotDirect::NoLink));
+    assert_eq!(s.lacks, None);
+}
+
+/// Catches a standing change lost to a full inbox: a peer answered No is asked
+/// again only on a change, so the pair would stay relayed after the accept.
+#[tokio::test(start_paused = true)]
+async fn a_standing_change_the_full_inbox_cannot_take_still_asks_again() {
+    let r = rig(DirectConfig::default(), FWD);
+    r.wire.attributed(link(1), peer(1), true, Some(DEST));
+    pass(10).await;
+    assert_eq!(r.proposes(), 0, "the store said no");
+    // Fill the inbox without letting the task run, then accept.
+    for _ in 0..64 {
+        r.wire.closed(link(99));
+    }
+    r.store.set_may_show(peer(1), MayShow::Yes);
+    r.wire.standing_changed(None);
+    assert_eq!(r.count(INBOX_FULL), 1);
+    pass(10).await;
+    assert_eq!(r.proposes(), 1);
+}

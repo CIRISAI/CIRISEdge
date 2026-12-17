@@ -64,7 +64,7 @@ fn proposes(a: &[DirectAction]) -> Vec<LinkHandle> {
 fn answers(a: &[DirectAction]) -> Vec<(LinkHandle, Verdict)> {
     a.iter()
         .filter_map(|x| match x {
-            DirectAction::Answer { link, verdict } => Some((*link, *verdict)),
+            DirectAction::Answer { link, verdict, .. } => Some((*link, *verdict)),
             _ => None,
         })
         .collect()
@@ -768,7 +768,8 @@ fn a_request_from_a_peer_whose_standing_is_waiting_is_held_and_accepted_when_yes
             },
             DirectAction::Answer {
                 link: h(1),
-                verdict: Verdict::Accept
+                verdict: Verdict::Accept,
+                why: None
             },
         ]
     );
@@ -1295,4 +1296,85 @@ fn no_timer_ever_proposes_without_a_fresh_standing_answer() {
         }
     }
     panic!("the retry never asked within 200 ticks");
+}
+
+/// Catches a pair left relayed after the second person accepts (#1149): the
+/// refusing node is the link's responder and holds no path to the proposer,
+/// so it never proposed, and the pair waited out the proposer's doubled
+/// backoff. The peer's request is its word that the link is forwarded: once
+/// the store turns to Yes this node asks, waits out the peer's cooldown and
+/// proposes. A link nobody asked about stays unproposed, and a No still
+/// proposes nothing.
+#[test]
+fn a_responder_that_refused_on_an_unknown_path_proposes_when_its_answer_turns_to_yes() {
+    let mut d = DirectLinks::new(cfg());
+    d.on(attr(1, 1, false, PathKind::Unknown, 0));
+    assert_eq!(d.why(&peer(1)), Some(NotDirect::PathUnknown));
+    d.on(DirectEvent::StandingChanged {
+        peer: None,
+        now_ms: 500,
+    });
+    let a = d.on(tick(900));
+    assert!(asks(&a).is_empty(), "nobody asked: not proposed on");
+    d.on(DirectEvent::Requested {
+        link: h(1),
+        now_ms: 1_000,
+    });
+    d.on(answer(1, Standing::No, 1_010));
+    let a = d.on(tick(5_000));
+    assert_eq!(answers(&a), vec![(h(1), Verdict::Reject)]);
+    assert_eq!(d.why(&peer(1)), Some(NotDirect::NoStanding));
+    // Still No after the cooldown: nothing is proposed.
+    let at = 1_000 + 60_000 + COOLDOWN_MARGIN_MS;
+    let a = d.on(tick(at));
+    assert_eq!(asks(&a), vec![peer(1)]);
+    let a = d.on(answer(1, Standing::No, at + 5));
+    assert!(proposes(&a).is_empty());
+    // The person accepts: asked and proposed at once.
+    let a = d.on(DirectEvent::StandingChanged {
+        peer: None,
+        now_ms: 90_000,
+    });
+    assert_eq!(asks(&a), vec![peer(1)]);
+    let a = d.on(answer(1, Standing::Yes, 90_005));
+    assert_eq!(proposes(&a), vec![h(1)]);
+    assert_eq!(d.why(&peer(1)), Some(NotDirect::InProgress));
+}
+
+/// Catches a status that hides which side said no: the peer's refusal reads as
+/// a booked retry with the peer's reason, this node's own No or wait as its
+/// own standing, and a direct peer gives no reason.
+#[test]
+fn why_names_the_side_and_the_reason_a_peer_is_not_direct() {
+    let mut d = DirectLinks::new(cfg());
+    assert_eq!(d.why(&peer(1)), Some(NotDirect::NoLink));
+    d.on(attr(1, 1, true, FWD, 0));
+    assert_eq!(d.why(&peer(1)), Some(NotDirect::Starting));
+    d.on(answer(1, Standing::Waiting, 5));
+    assert_eq!(d.why(&peer(1)), Some(NotDirect::StandingWaiting));
+    d.on(tick(5_005));
+    d.on(answer(1, Standing::Yes, 5_010));
+    let delay = fail_at(&mut d, 1, 1, DirectFailure::Rejected(1), 6_000);
+    assert_eq!(
+        d.why(&peer(1)),
+        Some(NotDirect::BackingOff {
+            failure: Some(DirectFailure::Rejected(1)),
+            retry_in_ms: delay,
+        })
+    );
+    d.on(DirectEvent::Up {
+        link: h(1),
+        proposed: false,
+        now_ms: 7_000,
+    });
+    assert_eq!(d.why(&peer(1)), None);
+    // Near, and without a facilitator.
+    d.on(attr(2, 2, true, PathKind::Neighbour, 7_000));
+    assert_eq!(d.why(&peer(2)), Some(NotDirect::Neighbour));
+    let mut d = DirectLinks::new(DirectConfig {
+        has_facilitator: false,
+        ..cfg()
+    });
+    d.on(attr(1, 1, true, FWD, 0));
+    assert_eq!(d.why(&peer(1)), Some(NotDirect::NoFacilitator));
 }

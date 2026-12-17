@@ -135,13 +135,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::JoinSet;
 
 use crate::mesh::direct::PeerDirect;
 use crate::mesh::direct::{
-    standing_of, DirectAction, DirectConfig, DirectEvent, DirectLinks, Standing, Verdict,
-    REJECT_NOT_YET,
+    standing_of, DirectAction, DirectConfig, DirectEvent, DirectLinks, NotDirect, Standing,
+    Verdict, REJECT_NOT_YET, REQUEST_NOT_YET, REQUEST_REFUSED_NO_STANDING,
 };
 use crate::mesh::driver::Clock;
 use crate::mesh::link::PunchStats;
@@ -149,7 +149,7 @@ use crate::mesh::link::{
     DirectAnswer, LinkError, LinkEvent, LinkHandle, LinkLayer, LinkProfile, PathKind,
 };
 use crate::mesh::path_events::PathEventKind;
-use crate::store_port::{PeerRef, StorePort};
+use crate::store_port::{MayShow, PeerRef, PortError, StorePort, WaitKind};
 
 /// The sink for a count: the runtime passes its recorder.
 pub type CountFn = Arc<dyn Fn(&'static str) + Send + Sync>;
@@ -174,6 +174,49 @@ pub const NOTICE_LOST: &str = "direct_wire_notice_lost";
 pub const INBOX_FULL: &str = "direct_wire_inbox_full";
 /// A request could not reach the core and was refused directly.
 pub const REQUEST_REFUSED_DIRECT: &str = "direct_wire_request_refused_direct";
+
+/// A standing read the store failed or could not answer, read as a wait.
+pub const STANDING_UNREADABLE: &str = "direct_standing_unreadable";
+
+/// Why a peer is or is not on a direct path, for the host
+/// ([`DirectWire::status`]). It holds no address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectStatus {
+    /// Why the peer's identity link is not direct; `None` when it is.
+    pub not_direct: Option<NotDirect>,
+    /// What this node's store lacked when it last said no or not yet: a row
+    /// or key it does not hold (shortened), or a fixed name.
+    pub lacks: Option<String>,
+}
+
+/// The store's answer named no contact, own device or other standing.
+const LACKS_STANDING: &str = "no_standing";
+
+/// The last part of an identity reference or key, cut to 8 characters.
+fn short(id: &str) -> String {
+    id.rsplit(':')
+        .next()
+        .unwrap_or(id)
+        .chars()
+        .take(8)
+        .collect()
+}
+
+/// What the store lacked, for the log and the host. A store's error text is
+/// never passed on.
+fn lacks_of(read: &Result<MayShow, PortError>) -> Option<String> {
+    match read {
+        Ok(MayShow::Yes) => None,
+        Ok(MayShow::No) => Some(LACKS_STANDING.to_owned()),
+        Ok(MayShow::Waiting(WaitKind::MissingRow(id))) => {
+            Some(format!("row {}", short(&hex::encode(id.0))))
+        }
+        Ok(MayShow::Waiting(WaitKind::MissingKey(k))) => Some(format!("key {}", short(k))),
+        Ok(MayShow::Waiting(WaitKind::Other(what))) => Some(what.to_string()),
+        Err(PortError::Unavailable(_)) => Some("store_unavailable".to_owned()),
+        Err(PortError::Corrupt(_)) => Some("store_corrupt".to_owned()),
+    }
+}
 
 /// The wire's settings.
 #[derive(Debug, Clone)]
@@ -252,6 +295,11 @@ enum WireIn {
     Standing {
         peer: PeerRef,
         answer: Standing,
+        lacks: Option<String>,
+    },
+    Status {
+        peer: PeerRef,
+        reply: oneshot::Sender<DirectStatus>,
     },
     StandingChanged {
         peer: Option<PeerRef>,
@@ -271,6 +319,8 @@ pub struct DirectWire {
     layer: Arc<dyn LinkLayer>,
     count: CountFn,
     direct: Arc<AtomicUsize>,
+    /// Woken for a standing change the full inbox could not take.
+    missed: Arc<Notify>,
 }
 
 impl DirectWire {
@@ -288,11 +338,13 @@ impl DirectWire {
     ) -> (Self, DirectWireTask) {
         let (tx, rx) = mpsc::channel(cfg.inbox.max(1));
         let direct = Arc::new(AtomicUsize::new(0));
+        let missed = Arc::new(Notify::new());
         let wire = Self {
             tx: tx.clone(),
             layer: Arc::clone(&layer),
             count: Arc::clone(&count),
             direct: Arc::clone(&direct),
+            missed: Arc::clone(&missed),
         };
         let task = DirectWireTask {
             core: DirectLinks::new(cfg.core),
@@ -307,6 +359,7 @@ impl DirectWire {
             jobs: JoinSet::new(),
             wake: None,
             direct,
+            missed,
             quiet: crate::mesh::pressure::never_quiet(),
             paths: None,
             tracks: HashMap::new(),
@@ -419,8 +472,22 @@ impl DirectWire {
     }
 
     /// A room, contact or tier changed (`None`: for everyone).
+    ///
+    /// Never lost: a peer whose last answer was No is asked again only on
+    /// this, so a change the full inbox cannot take is kept as a wake.
     pub fn standing_changed(&self, peer: Option<PeerRef>) {
-        self.send(WireIn::StandingChanged { peer });
+        if !self.send(WireIn::StandingChanged { peer }) {
+            self.missed.notify_one();
+        }
+    }
+
+    /// Why `peer` is or is not direct now, from the task that decides it.
+    /// `None` when the task has ended. This is the peer's identity link; a
+    /// call's media link reports its own path in the call's gauges.
+    pub async fn status(&self, peer: PeerRef) -> Option<DirectStatus> {
+        let (reply, rx) = oneshot::channel();
+        self.tx.send(WireIn::Status { peer, reply }).await.ok()?;
+        rx.await.ok()
     }
 
     /// The stall guard saw a direct link stop acking.
@@ -443,6 +510,7 @@ pub struct DirectWireTask {
     jobs: JoinSet<()>,
     wake: Option<u64>,
     direct: Arc<AtomicUsize>,
+    missed: Arc<Notify>,
     /// True while the node is suspended: no timer runs.
     quiet: watch::Receiver<bool>,
     paths: Option<PathSink>,
@@ -462,6 +530,11 @@ struct Track {
     up_since: Option<u64>,
     /// Why the core retired the punched path, if it did.
     retired: Option<&'static str>,
+    /// What the store lacked when it last said no or not yet.
+    lacks: Option<String>,
+    /// The refusal last logged on this link: one line per change, so a peer
+    /// that keeps asking does not fill the log.
+    logged: Option<(&'static str, Option<String>)>,
 }
 
 impl DirectWireTask {
@@ -513,6 +586,10 @@ impl DirectWireTask {
                     None => return,
                     Some(i) => self.handle(i),
                 },
+                () = self.missed.notified() => {
+                    let now_ms = self.clock.now_ms();
+                    self.feed(DirectEvent::StandingChanged { peer: None, now_ms });
+                }
                 () = crate::mesh::pressure::sleep_unless_quiet(sleep, &self.quiet) => {
                     let now_ms = self.clock.now_ms();
                     self.feed(DirectEvent::Tick { now_ms });
@@ -594,6 +671,8 @@ impl DirectWireTask {
                         started: None,
                         up_since: None,
                         retired: None,
+                        lacks: None,
+                        logged: None,
                     },
                 );
                 self.feed(DirectEvent::LinkAttributed {
@@ -609,11 +688,33 @@ impl DirectWireTask {
                 self.feed(DirectEvent::LinkClosed { link, now_ms });
                 self.tracks.remove(&link);
             }
-            WireIn::Standing { peer, answer } => self.feed(DirectEvent::Standing {
+            WireIn::Standing {
                 peer,
                 answer,
-                now_ms,
-            }),
+                lacks,
+            } => {
+                for t in self.tracks.values_mut() {
+                    if t.peer.as_ref() == Some(&peer) {
+                        t.lacks.clone_from(&lacks);
+                    }
+                }
+                self.feed(DirectEvent::Standing {
+                    peer,
+                    answer,
+                    now_ms,
+                });
+            }
+            WireIn::Status { peer, reply } => {
+                let status = DirectStatus {
+                    not_direct: self.core.why(&peer),
+                    lacks: self
+                        .tracks
+                        .values()
+                        .find(|t| t.peer.as_ref() == Some(&peer))
+                        .and_then(|t| t.lacks.clone()),
+                };
+                let _ = reply.send(status);
+            }
             WireIn::StandingChanged { peer } => {
                 self.feed(DirectEvent::StandingChanged { peer, now_ms });
             }
@@ -753,6 +854,38 @@ impl DirectWireTask {
         }
     }
 
+    /// Say once, until it changes, that this node refused a peer's request:
+    /// whose (shortened), no or not yet, why, and what the store lacked.
+    fn log_refusal(&mut self, link: LinkHandle, verdict: Verdict, why: &'static str) {
+        let answer = match verdict {
+            Verdict::Accept => return,
+            Verdict::Reject => "no",
+            Verdict::NotYet => "waiting",
+        };
+        let Some(t) = self.tracks.get_mut(&link) else {
+            tracing::debug!(link = link.0, answer, why, "direct link: refused a request");
+            return;
+        };
+        // The store's lack explains a standing answer only.
+        let lacks = match why {
+            REQUEST_NOT_YET | REQUEST_REFUSED_NO_STANDING => t.lacks.clone(),
+            _ => None,
+        };
+        let line = (why, lacks);
+        if t.logged.as_ref() == Some(&line) {
+            return;
+        }
+        let peer = t.peer.as_ref().map(|p| short(&p.0)).unwrap_or_default();
+        tracing::info!(
+            peer = %peer,
+            answer,
+            why,
+            lacks = line.1.as_deref().unwrap_or("-"),
+            "direct link: refused a peer's request; the link stays relayed"
+        );
+        t.logged = Some(line);
+    }
+
     fn notice(&self, n: DirectNotice) {
         if self.notices.try_send(n).is_err() {
             (self.count)(NOTICE_LOST);
@@ -775,6 +908,7 @@ impl DirectWireTask {
                 let store = Arc::clone(&self.store);
                 let tx = self.tx.clone();
                 let me = self.me.clone();
+                let count = Arc::clone(&self.count);
                 self.jobs.spawn(async move {
                     // An unavailable store reads as Waiting, never No and
                     // never Yes.
@@ -782,8 +916,18 @@ impl DirectWireTask {
                         Some(me) => store.may_go_direct(me, &peer).await,
                         None => store.may_show_address(&peer).await,
                     };
+                    if read.is_err() {
+                        count(STANDING_UNREADABLE);
+                    }
                     let answer = standing_of(&read);
-                    let _ = tx.send(WireIn::Standing { peer, answer }).await;
+                    let lacks = lacks_of(&read);
+                    let _ = tx
+                        .send(WireIn::Standing {
+                            peer,
+                            answer,
+                            lacks,
+                        })
+                        .await;
                 });
             }
             DirectAction::SetEscalation { link, allowed } => {
@@ -803,7 +947,10 @@ impl DirectWireTask {
                     }
                 });
             }
-            DirectAction::Answer { link, verdict } => {
+            DirectAction::Answer { link, verdict, why } => {
+                if let Some(why) = why {
+                    self.log_refusal(link, verdict, why);
+                }
                 if verdict == Verdict::Accept {
                     self.report_begun(link, false);
                 }

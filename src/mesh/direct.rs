@@ -15,7 +15,8 @@
 //! - **D1** One predicate gates every proposal, every answer and every
 //!   escalation: the store's `may_go_direct`, as [`Standing`].
 //! - **D2** A link is proposed on only when attributed and
-//!   [`PathKind::Forwarded`]. A neighbour or a direct link never is.
+//!   [`PathKind::Forwarded`], or when its path is unknown here and the peer
+//!   itself asked to move it. A neighbour or a direct link never is.
 //! - **D3** The link's initiator proposes. The responder yields for
 //!   `glare_wait_ms` (plus or minus `jitter_pct`), then proposes; a REQUEST
 //!   from the initiator clears the yield.
@@ -404,6 +405,8 @@ pub enum DirectAction {
         link: LinkHandle,
         /// What to answer.
         verdict: Verdict,
+        /// Why, as the token counted beside it. `None` for an accept.
+        why: Option<&'static str>,
     },
     /// Move the link back onto its relayed path.
     Retire {
@@ -456,6 +459,58 @@ pub enum PeerDirect {
     },
 }
 
+/// Why a peer is not on a direct path ([`DirectLinks::why`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotDirect {
+    /// No attributed identity link to the peer is up.
+    NoLink,
+    /// The link does not cross a transport node: there is nothing to move.
+    Neighbour,
+    /// This node does not know the link's path, so it does not propose. The
+    /// peer still may.
+    PathUnknown,
+    /// No facilitator is configured: nothing is proposed or accepted.
+    NoFacilitator,
+    /// Proposing is off on this node. The peer still may propose.
+    Off,
+    /// This node's store answered No: its person has not accepted the peer's.
+    NoStanding,
+    /// This node's store cannot say yet. It is asked again.
+    StandingWaiting,
+    /// An upgrade is running, or the peer's request is held for an answer.
+    InProgress,
+    /// The last try ended without a direct path and the next is booked. A
+    /// failure of `Rejected` is the PEER's refusal, with its reason byte.
+    BackingOff {
+        /// How the last try ended; `None` after a lost path.
+        failure: Option<DirectFailure>,
+        /// When the next try begins, from now.
+        retry_in_ms: u64,
+    },
+    /// The first try is about to begin.
+    Starting,
+}
+
+impl NotDirect {
+    /// The stable name, for a status read. It names no peer and no address.
+    #[must_use]
+    pub const fn token(&self) -> &'static str {
+        match self {
+            Self::NoLink => "not_direct_no_link",
+            Self::Neighbour => "not_direct_neighbour",
+            Self::PathUnknown => "not_direct_path_unknown",
+            Self::NoFacilitator => "not_direct_no_facilitator",
+            Self::Off => "not_direct_off",
+            Self::NoStanding => "not_direct_no_standing",
+            Self::StandingWaiting => "not_direct_standing_waiting",
+            Self::InProgress => "not_direct_in_progress",
+            Self::BackingOff { .. } => "not_direct_backing_off",
+            Self::Starting => "not_direct_starting",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Idle,
@@ -494,6 +549,9 @@ struct Peer {
     /// When the peer last proposed to this node (its request arrived). The
     /// peer's transport refuses this node's proposals for its cooldown after.
     requested_at: Option<u64>,
+    /// The store's last answer about the peer, for [`DirectLinks::why`] only:
+    /// nothing is ever decided on it (D1, D5).
+    last_answer: Option<Standing>,
     links: Vec<LinkHandle>,
     touch: u64,
 }
@@ -506,6 +564,9 @@ struct Link {
     relay: PathKind,
     guard_until: Option<u64>,
     escalation: bool,
+    /// The peer asked to take this link direct while its path was unknown
+    /// here: its word that the link is forwarded.
+    asked: bool,
 }
 
 struct Held {
@@ -563,6 +624,52 @@ impl DirectLinks {
             Phase::Accepting { .. } => PeerDirect::Accepting,
             Phase::Direct { .. } => PeerDirect::Direct,
             Phase::BackingOff { until } => PeerDirect::BackingOff { until_ms: until },
+        })
+    }
+
+    /// Why `peer` is not on a direct path now; `None` when it is. A reading
+    /// for the host: the core decides nothing on it.
+    #[must_use]
+    pub fn why(&self, peer: &PeerRef) -> Option<NotDirect> {
+        let Some(p) = self.peers.get(peer).filter(|p| !p.links.is_empty()) else {
+            return Some(NotDirect::NoLink);
+        };
+        match p.phase {
+            Phase::Direct { .. } => return None,
+            Phase::Proposing { .. } | Phase::Accepting { .. } => {
+                return Some(NotDirect::InProgress)
+            }
+            _ => {}
+        }
+        if !p.links.iter().any(|l| self.movable(*l)) {
+            let near = p.links.iter().any(|l| {
+                self.links
+                    .get(l)
+                    .is_some_and(|k| k.path == PathKind::Neighbour)
+            });
+            return Some(if near {
+                NotDirect::Neighbour
+            } else {
+                NotDirect::PathUnknown
+            });
+        }
+        if !self.cfg.has_facilitator {
+            return Some(NotDirect::NoFacilitator);
+        }
+        if !self.cfg.proposing {
+            return Some(NotDirect::Off);
+        }
+        match p.last_answer {
+            Some(Standing::No) => return Some(NotDirect::NoStanding),
+            Some(Standing::Waiting) => return Some(NotDirect::StandingWaiting),
+            Some(Standing::Yes) | None => {}
+        }
+        Some(match p.phase {
+            Phase::BackingOff { until } => NotDirect::BackingOff {
+                failure: p.last_failure,
+                retry_in_ms: until.saturating_sub(self.now),
+            },
+            _ => NotDirect::Starting,
         })
     }
 
@@ -693,6 +800,7 @@ impl DirectLinks {
                 last_failure: None,
                 released_at: None,
                 requested_at: None,
+                last_answer: None,
                 links: Vec::new(),
                 touch,
             },
@@ -710,6 +818,17 @@ impl DirectLinks {
 
     fn phase_of(&self, peer: &PeerRef) -> Option<Phase> {
         self.peers.get(peer).map(|p| p.phase)
+    }
+
+    /// Whether this node may propose on `link`: its path is forwarded, or is
+    /// unknown here and the peer asked to move it. A responder often holds no
+    /// path to the proposer. It refused while its person had not accepted the
+    /// contact, and when they did it could not propose: the pair waited out
+    /// the proposer's doubled backoff, up to 30 minutes.
+    fn movable(&self, link: LinkHandle) -> bool {
+        self.links
+            .get(&link)
+            .is_some_and(|l| is_forwarded(l.path) || (l.asked && l.path == PathKind::Unknown))
     }
 
     fn peer_of(&self, link: LinkHandle) -> Option<PeerRef> {
@@ -765,6 +884,7 @@ impl DirectLinks {
                 },
                 guard_until: None,
                 escalation: false,
+                asked: false,
             },
         );
         if let Some(p) = self.peers.get_mut(peer) {
@@ -809,11 +929,7 @@ impl DirectLinks {
             .links
             .iter()
             .copied()
-            .filter(|l| {
-                self.links
-                    .get(l)
-                    .is_some_and(|k| is_forwarded(k.path) && !self.held.contains_key(l))
-            })
+            .filter(|l| self.movable(*l) && !self.held.contains_key(l))
             .min_by_key(|l| l.0);
         let Some(link) = link else {
             return;
@@ -938,6 +1054,7 @@ impl DirectLinks {
             out.push(DirectAction::Answer {
                 link,
                 verdict: Verdict::Reject,
+                why: Some(REQUEST_UNATTRIBUTED),
             });
             return;
         };
@@ -954,6 +1071,7 @@ impl DirectLinks {
             out.push(DirectAction::Answer {
                 link,
                 verdict: Verdict::Reject,
+                why: Some(REQUEST_REFUSED_OFF),
             });
             return;
         }
@@ -964,6 +1082,7 @@ impl DirectLinks {
             out.push(DirectAction::Answer {
                 link,
                 verdict: Verdict::Reject,
+                why: Some(REQUEST_NO_FACILITATOR),
             });
             return;
         }
@@ -987,6 +1106,7 @@ impl DirectLinks {
             out.push(DirectAction::Answer {
                 link,
                 verdict: Verdict::Reject,
+                why: Some(REQUEST_BUSY),
             });
             return;
         }
@@ -994,12 +1114,16 @@ impl DirectLinks {
             out.push(DirectAction::Count {
                 token: REQUEST_PATH_UNKNOWN,
             });
+            if let Some(l) = self.links.get_mut(&link) {
+                l.asked = true;
+            }
         }
         if self.held.len() >= self.cfg.max_held_requests {
             out.push(DirectAction::Count { token: HELD_FULL });
             out.push(DirectAction::Answer {
                 link,
                 verdict: Verdict::Reject,
+                why: Some(HELD_FULL),
             });
             return;
         }
@@ -1189,13 +1313,16 @@ impl DirectLinks {
         let Some(phase) = self.phase_of(peer) else {
             return;
         };
+        if let Some(p) = self.peers.get_mut(peer) {
+            p.last_answer = Some(answer);
+        }
         match phase {
             Phase::Asking {
                 link,
                 retry,
                 reask_at: _,
             } => {
-                let ok = self.links.get(&link).is_some_and(|l| is_forwarded(l.path));
+                let ok = self.movable(link);
                 match answer {
                     _ if !ok => self.set_phase(peer, Phase::Idle),
                     Standing::Yes => self.propose(peer, link, out),
@@ -1288,6 +1415,7 @@ impl DirectLinks {
         out.push(DirectAction::Answer {
             link,
             verdict: Verdict::Accept,
+            why: None,
         });
         self.set_phase(
             peer,
@@ -1409,7 +1537,7 @@ impl DirectLinks {
             match phase {
                 Phase::Yielding { link, .. } => {
                     // The initiator did not propose in time: this end does.
-                    let ok = self.links.get(&link).is_some_and(|l| is_forwarded(l.path));
+                    let ok = self.movable(link);
                     if ok {
                         let retry = self
                             .peers
@@ -1481,7 +1609,11 @@ impl DirectLinks {
                     (Verdict::Reject, REQUEST_REFUSED_NO_STANDING)
                 };
                 out.push(DirectAction::Count { token });
-                out.push(DirectAction::Answer { link, verdict });
+                out.push(DirectAction::Answer {
+                    link,
+                    verdict,
+                    why: Some(token),
+                });
                 if matches!(self.phase_of(&peer), Some(Phase::Accepting { link: pl, .. }) if pl == link)
                 {
                     self.set_phase(&peer, Phase::Idle);

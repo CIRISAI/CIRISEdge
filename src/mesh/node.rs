@@ -7186,6 +7186,14 @@ impl MeshHandle {
         self.sh.direct.as_ref().map_or(0, |d| d.direct_count())
     }
 
+    /// Why `peer`'s identity link is or is not on a direct path: the peer's
+    /// refusal, this node's own standing answer and what its store lacked, no
+    /// facilitator, an unknown path, or when the next try begins. Never an
+    /// address. `None` without the direct-link wire.
+    pub async fn direct_status(&self, peer: &PeerRef) -> Option<super::wire::direct::DirectStatus> {
+        self.sh.direct.as_ref()?.status(peer.clone()).await
+    }
+
     /// Accord bytes held by intake from unattributed links now.
     #[must_use]
     pub fn accord_budget_bytes(&self) -> usize {
