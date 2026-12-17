@@ -702,8 +702,9 @@ async fn call_a_device_that_left_no_key_package_is_told_apart() {
 }
 
 /// A private room, bob with two devices: each Welcome is sealed to the key of the
-/// device it is for. The second device is let in once the host gave its key, and a
-/// removal of bob takes both leaves.
+/// device it is for, read from that device's room key record. The second device is
+/// let in once its record is held, and a removal of bob takes both leaves. No host
+/// says who joins: the room existed before any of them knew of MLS.
 ///
 /// Would catch: a second device's Welcome sealed to the first one's key, which
 /// nobody can open; a package charged for a key that had not come; one of two
@@ -723,19 +724,13 @@ async fn call_a_private_rooms_second_device_is_welcomed_under_its_own_key() {
         n.tick(0).await;
         nodes.push(n);
     }
-    let key = |n: &Node| {
-        Box::new(<[u8; WELCOME_KEY_LEN]>::try_from(&n.secret.public_key().as_bytes()[..]).unwrap())
-    };
+    w.no_key_record("bob#2");
     let [a, b, b2] = &nodes[..] else {
         panic!("three nodes")
     };
     let va = a.wire.start_call_group(&room(), CALL, NOW).await.unwrap();
     let vb = b.wire.enter_call(&room(), CALL, NOW).await.unwrap();
     let vb2 = b2.wire.enter_call(&room(), CALL, NOW).await.unwrap();
-    a.wire
-        .note_welcome_key(&room(), "bob", key(b), 0)
-        .await
-        .unwrap();
     for device in ["bob", "bob#2"] {
         a.wire
             .call_add(&room(), &CALL, "bob", device, 0)
@@ -749,11 +744,8 @@ async fn call_a_private_rooms_second_device_is_welcomed_under_its_own_key() {
     assert_eq!(vb.borrow().state, CallGroupState::In);
     assert_eq!(vb2.borrow().state, CallGroupState::Waiting);
     assert_eq!(a.wire.counted(MLS_KEY_PACKAGE_FAILED_AT_USE), 0);
-    a.wire
-        .note_welcome_key(&room(), "bob#2", key(b2), 10_000)
-        .await
-        .unwrap();
-    a.wire.on_timer(10_000, NOW).await;
+    w.key_record("bob#2", &b2.secret);
+    a.tick(10_000).await;
     b.tick(10_000).await;
     b2.tick(10_000).await;
     assert_eq!(vb2.borrow().state, CallGroupState::In);

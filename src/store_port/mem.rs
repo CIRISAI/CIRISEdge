@@ -1546,12 +1546,19 @@ impl StorePort for MemStore {
     }
 
     async fn room_voices(&self, room: &[u8; 32]) -> Result<RoomVoices, PortError> {
-        let mut g = self.lock();
-        g.room_voices_reads += 1;
-        g.room_voices
-            .get(room)
-            .cloned()
-            .ok_or_else(|| PortError::Unavailable("room_voices not programmed".to_owned()))
+        let programmed = {
+            let mut g = self.lock();
+            g.room_voices_reads += 1;
+            g.room_voices.get(room).cloned()
+        };
+        // A test of the MLS rows states the room's keys where it states the rows.
+        match (programmed, self.mls_backend()) {
+            (Some(v), _) => Ok(v),
+            (None, Ok(mls)) => mls.room_voices(room).await,
+            (None, Err(_)) => Err(PortError::Unavailable(
+                "room_voices not programmed".to_owned(),
+            )),
+        }
     }
 
     async fn earlier_grants_about(

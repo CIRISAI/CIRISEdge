@@ -390,14 +390,7 @@ impl MlsWire {
                 return Answer::NoPackage;
             }
         }
-        let key = rt
-            .rooms
-            .get(&room)
-            .and_then(|r| r.welcome_keys.get(member).cloned());
-        match self
-            .pick_package(rt, g, member, Some(device), key.as_deref())
-            .await
-        {
+        match self.pick_package(rt, g, member, Some(device)).await {
             Pick::Use(used) => {
                 let (k, kp, key) = *used;
                 Answer::Add(Box::new(Added {
@@ -767,20 +760,9 @@ impl MlsWire {
             .list(NS_ASKED, &room_key(room, ""))
             .await
             .map_err(state)?;
-        let keys = self
-            .kv
-            .list(NS_WELCOME_KEY, &room_key(room, ""))
-            .await
-            .map_err(state)?;
         let Some(r) = rt.rooms.get_mut(room) else {
             return Ok(());
         };
-        for (k, v) in keys {
-            let member = String::from_utf8_lossy(&k[room.len() + 1..]).into_owned();
-            if let Ok(key) = <Box<[u8; WELCOME_KEY_LEN]>>::try_from(v.into_boxed_slice()) {
-                r.welcome_keys.entry(member).or_insert(key);
-            }
-        }
         if r.ask.is_none() {
             r.ask = own
                 .map(|v| serde_json::from_slice(&v))

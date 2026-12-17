@@ -91,7 +91,7 @@ use crate::store_port::mls::{
     MlsVouchPlacement, MlsWithdrawal, MlsWithdrawalDraft, WelcomeDraft,
     MLS_ROW_SPEAKS_FOR_NO_PARTY, VOUCH_MAX_TERM_MS, WELCOME_KEY_LEN,
 };
-use crate::store_port::{PortError, PutOutcome, RowId, StorePort};
+use crate::store_port::{room_group_id, PortError, PutOutcome, RoomVoices, RowId, StorePort};
 
 #[path = "mls_ends.rs"]
 mod ends;
@@ -164,11 +164,11 @@ pub const MLS_REJOIN_REQUESTED: &str = "mls_rejoin_requested";
 /// An owed Commit (or its Welcomes) was placed after a restart.
 pub const MLS_OUTBOX_REPLAYED: &str = "mls_outbox_replayed";
 /// A public-room KeyPackage stating no Welcome key: it cannot be added (the
-/// package is failed). A private room's joiner whose Welcome key the host has
-/// not given is a wait of the join, [`MLS_JOIN_WAITS_WELCOME_KEY`].
+/// package is failed). In a private room the key is in the joining device's room
+/// key record; one not held is a wait, [`MLS_JOIN_WAITS_WELCOME_KEY`].
 pub const MLS_KEY_PACKAGE_NO_WELCOME_KEY: &str = "mls_key_package_no_welcome_key";
-/// A join waits for the Welcome key of a private room's joiner (the host has
-/// given none and the row states none): no package is charged with it.
+/// A join waits for the joining device's room key record, which states the key
+/// its Welcome is sealed to in a private room: no package is charged with it.
 pub const MLS_JOIN_WAITS_WELCOME_KEY: &str = "mls_join_waits_welcome_key";
 /// A KeyPackage whose RFC 9420 signature does not verify under its leaf key.
 pub const MLS_KEY_PACKAGE_SIGNATURE_INVALID: &str = "mls_key_package_signature_invalid";
@@ -334,8 +334,6 @@ const NS_START: &str = "mls/__wire__/start";
 /// whatever the cause: the start stands in for the generation until persist
 /// states it).
 const NS_FORK_TOLD: &str = "mls/__wire__/fork_told";
-/// A private room's members' Welcome keys, by room and member.
-const NS_WELCOME_KEY: &str = "mls/__wire__/welcome_key";
 
 /// The runtime's settings.
 #[derive(Clone)]
@@ -429,17 +427,6 @@ impl std::fmt::Debug for MlsSeat {
     }
 }
 
-/// A member the roster head seats.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MlsJoiner {
-    /// The member's identity reference.
-    pub member: String,
-    /// A private room: the joiner's room key record's X-Wing key, which its
-    /// Welcome is sealed to. `None` in a public room (the KeyPackage states
-    /// the key).
-    pub welcome_key: Option<Box<[u8; WELCOME_KEY_LEN]>>,
-}
-
 /// One roster head, as the host read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RosterNote {
@@ -448,8 +435,8 @@ pub struct RosterNote {
     /// The member that proposed the change the head concludes. It commits
     /// first; every other member waits one window.
     pub proposer: String,
-    /// Members the head seats, to be added.
-    pub joined: Vec<MlsJoiner>,
+    /// Members the head seats, to be added, by identity reference.
+    pub joined: Vec<String>,
     /// Members the head removes.
     pub removed: Vec<String>,
 }
@@ -613,7 +600,6 @@ struct SeatLeafRec {
 
 /// A join the roster asks for.
 struct PendingJoin {
-    welcome_key: Option<Box<[u8; WELCOME_KEY_LEN]>>,
     due: u64,
     deferred: bool,
     told_no_package: bool,
@@ -674,9 +660,6 @@ struct RoomRt {
     /// The Commits of the Welcomes this device read while asking and could not
     /// join from.
     ask_welcome_failed: BTreeSet<RowId>,
-    /// A private room's Welcome keys, as the host gave them, by device. A
-    /// member's first device is named as the member is.
-    welcome_keys: BTreeMap<String, Box<[u8; WELCOME_KEY_LEN]>>,
     /// The call groups of the room this device knows, by call id.
     calls: BTreeMap<CallId, CallRt>,
     /// The call whose duties are in this room's duty fields now (`calls::Duty`);
@@ -1140,29 +1123,16 @@ impl MlsWire {
             .iss;
         r.roster = Some((note.head, note.proposer.clone()));
         r.told_waits.remove(MLS_COMMIT_WAITS_ROSTER_HEAD);
-        for j in note.joined {
-            if j.member == me {
+        for member in note.joined {
+            if member == me {
                 continue;
             }
-            let member = j.member.clone();
-            let pending = r.joins.entry(j.member).or_insert(PendingJoin {
-                welcome_key: None,
+            r.joins.entry(member).or_insert(PendingJoin {
                 due: now_patience,
                 deferred: false,
                 told_no_package: false,
                 waited: false,
             });
-            // A later note that gives the joiner's Welcome key (the host has
-            // its room key record now) reaches a join already pending.
-            if let Some(key) = j.welcome_key {
-                let at = ends::room_key(room, &member);
-                if self.kv.put(NS_WELCOME_KEY, &at, &key[..]).await.is_err() {
-                    self.bump(MLS_WIRE_STORE_UNAVAILABLE);
-                }
-                r.welcome_keys.insert(member, key.clone());
-                pending.welcome_key = Some(key);
-                pending.waited = false;
-            }
         }
         let mut any = false;
         for m in note.removed {
@@ -1179,37 +1149,6 @@ impl MlsWire {
                 due: now_patience.saturating_add(coalesce),
                 deferred: false,
             });
-        }
-        Ok(())
-    }
-
-    /// A private room: the X-Wing key of `device`'s room key record, which a
-    /// Welcome to that device is sealed to. For a member's further devices; the
-    /// first one's may come with the roster note as well. What waited for it goes
-    /// on.
-    ///
-    /// # Errors
-    /// No seat.
-    pub async fn note_welcome_key(
-        &self,
-        room: &str,
-        device: &str,
-        key: Box<[u8; WELCOME_KEY_LEN]>,
-        now_patience: u64,
-    ) -> Result<(), MlsWireError> {
-        let mut rt = self.rt.lock().await;
-        let r = rt.rooms.get_mut(room).ok_or(MlsWireError::NoSeat)?;
-        r.undrive();
-        let at = ends::room_key(room, device);
-        if self.kv.put(NS_WELCOME_KEY, &at, &key[..]).await.is_err() {
-            self.bump(MLS_WIRE_STORE_UNAVAILABLE);
-        }
-        r.welcome_keys.insert(device.to_owned(), key);
-        if let Some(p) = r.readds.get_mut(device) {
-            p.waited = false;
-        }
-        for c in r.calls.values_mut() {
-            c.welcome_key_came(device, now_patience);
         }
         Ok(())
     }
@@ -1722,7 +1661,6 @@ impl MlsWire {
         g: &RoomGroup,
         member: &str,
         device: Option<&str>,
-        welcome_key: Option<&[u8; WELCOME_KEY_LEN]>,
     ) -> Pick {
         let room = g.room_id().to_owned();
         let state = self.room_state(rt, &room).await;
@@ -1784,13 +1722,12 @@ impl MlsWire {
             suite: g.group_ref().suite(),
             classical_stop_ms: crate::rooms::mls::leaf::CLASSICAL_STOP_MS,
         };
-        // A private room's package states no key: each device has its own, and one
-        // device's Welcome is never sealed to another's.
-        let given = rt
-            .rooms
-            .get(&room)
-            .map(|r| r.welcome_keys.clone())
-            .unwrap_or_default();
+        // A private room's package states no key.
+        let keys = if private && !(ordinary.is_empty() && resort.is_empty() && cited.is_empty()) {
+            self.room_key_kems(&room).await
+        } else {
+            HashMap::new()
+        };
         for (n, (is_resort, (k, parsed))) in ordinary
             .into_iter()
             .map(|x| (false, x))
@@ -1804,10 +1741,7 @@ impl MlsWire {
                 self.bump(MLS_KEY_PACKAGE_NEXT_TRIED);
             }
             passed_over = false;
-            let key = given
-                .get(&k.device)
-                .map(|b| &**b)
-                .or(welcome_key.filter(|_| k.device == member));
+            let key = keys.get(&k.device).map(|b| &**b);
             match self.at_use(&door, member, key, private, &k, parsed).await {
                 AtUse::Pass(pass) => {
                     let (kp, key) = *pass;
@@ -1833,8 +1767,8 @@ impl MlsWire {
             }
         }
         if no_key {
-            // A package passed but the join has no key: it waits for the
-            // host's, and no package is charged with it.
+            // A package passed but no key record of its device is held: the join
+            // waits for the row, and no package is charged with it.
             self.bump(MLS_JOIN_WAITS_WELCOME_KEY);
             return Pick::Wait;
         }
@@ -1842,6 +1776,27 @@ impl MlsWire {
             Pick::Wait
         } else {
             Pick::NoneUsable
+        }
+    }
+
+    /// The X-Wing key each device of the private room `room` states in its own
+    /// room key record, by device: what a Welcome to that device is sealed to.
+    /// Empty while the room's rows are not all held.
+    async fn room_key_kems(&self, room: &str) -> HashMap<String, Box<[u8; WELCOME_KEY_LEN]>> {
+        let Some(gid) = room_group_id(room) else {
+            return HashMap::new();
+        };
+        match self.store.room_voices(&gid).await {
+            Ok(RoomVoices::Seated(voices)) => voices
+                .into_iter()
+                .flat_map(|v| v.keys)
+                .filter_map(|k| k.kem_xwing.map(|kem| (k.key, kem)))
+                .collect(),
+            Ok(RoomVoices::Waiting(_)) => HashMap::new(),
+            Err(_) => {
+                self.bump(MLS_WIRE_STORE_UNAVAILABLE);
+                HashMap::new()
+            }
         }
     }
 
@@ -1889,7 +1844,7 @@ impl MlsWire {
             Err(_) => return AtUse::Fail(MLS_KEY_PACKAGE_VOUCH_ABSENT),
         }
         // The key its Welcome is sealed to: the one the row states (FSD 3.3),
-        // and only where it states none, the one the host gave.
+        // and only where it states none, the one of the device's room key record.
         match &k.kem_xwing_pubkey {
             Some(b) => match XWingPublicKey::from_bytes(b) {
                 Ok(key) if b.len() == WELCOME_KEY_LEN => AtUse::Pass(Box::new((kp, key))),
@@ -1897,8 +1852,8 @@ impl MlsWire {
             },
             None => match welcome_key.map(|w| XWingPublicKey::from_bytes(w)) {
                 Some(Ok(key)) => AtUse::Pass(Box::new((kp, key))),
-                // The host's key did not read: the join's fault, not the
-                // package's.
+                // A record not held, or one whose key does not read: not the
+                // package's fault.
                 Some(Err(_)) | None if private => AtUse::NoKey,
                 _ => AtUse::Fail(MLS_KEY_PACKAGE_NO_WELCOME_KEY),
             },
@@ -3162,12 +3117,7 @@ impl MlsWire {
             if self.roster_head(rt, &room).is_none() {
                 return Ok(());
             }
-            let wk = rt
-                .rooms
-                .get(&room)
-                .and_then(|r| r.joins.get(&member))
-                .and_then(|j| j.welcome_key.clone());
-            match self.pick_package(rt, g, &member, None, wk.as_deref()).await {
+            match self.pick_package(rt, g, &member, None).await {
                 Pick::Wait => {
                     if let Some(j) = rt
                         .rooms
@@ -3262,14 +3212,7 @@ impl MlsWire {
             if self.roster_head(rt, &room).is_none() {
                 return Ok(());
             }
-            let wk = rt
-                .rooms
-                .get(&room)
-                .and_then(|r| r.welcome_keys.get(&member).cloned());
-            match self
-                .pick_package(rt, g, &member, Some(&device), wk.as_deref())
-                .await
-            {
+            match self.pick_package(rt, g, &member, Some(&device)).await {
                 Pick::Wait => {
                     if let Some(p) = rt
                         .rooms

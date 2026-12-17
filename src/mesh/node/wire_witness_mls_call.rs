@@ -79,13 +79,20 @@ struct Trio {
 }
 
 async fn trio() -> Trio {
-    running(NAMES).await
+    running(NAMES, MlsVoice::Public).await
 }
 
-/// [`trio`] of these devices; `alice#2` is alice's second.
-async fn running(names: [&'static str; 3]) -> Trio {
+/// A private room's seat: its KeyPackages state no key, so a Welcome is sealed to
+/// the one in the device's room key record, which the store holds.
+const PRIVATE: MlsVoice = MlsVoice::Private(RowId([0x77; 32]));
+
+/// [`trio`] of these devices, seated by `voice`; `alice#2` is alice's second.
+async fn running(names: [&'static str; 3], voice: MlsVoice) -> Trio {
     let w = world();
     w.seat_devices(&names);
+    for n in names {
+        w.key_record(n, &seat(n).welcome_secret);
+    }
     // A vouch minted during the test is not from the door's future.
     w.set_now(NOW + 600_000);
     let net = MemNet::new(9);
@@ -151,7 +158,11 @@ async fn running(names: [&'static str; 3]) -> Trio {
             groups: None,
         });
         let mesh = Mesh::start(cfg).await.unwrap();
-        mesh.mls_install_seat(&room(), seat(s.name)).await.unwrap();
+        let seat = MlsSeat {
+            voice,
+            ..seat(s.name)
+        };
+        mesh.mls_install_seat(&room(), seat).await.unwrap();
         mesh.mls_note_roster(&room(), super::roster("alice", &[], &[]))
             .await
             .unwrap();
@@ -313,7 +324,21 @@ async fn told<T>(
 /// media sealed at an epoch the removed member holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn node_mls_call_three_nodes_join_hear_and_lose_a_removed_member() {
-    let t = trio().await;
+    join_hear_and_lose(MlsVoice::Public).await;
+}
+
+/// The same call in a private room that was there before: the hosts report only
+/// its roster head, nobody joined and no key.
+///
+/// Would catch: a joiner kept out for good because no host hands over the key its
+/// Welcome is sealed to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_mls_call_three_nodes_of_an_existing_private_room_join_and_hear() {
+    join_hear_and_lose(PRIVATE).await;
+}
+
+async fn join_hear_and_lose(voice: MlsVoice) {
+    let t = running(NAMES, voice).await;
     assert_eq!(
         t.wire(0).join(t.spec(0, CALL, true)).await.unwrap(),
         JoinOutcome::Started,
@@ -428,7 +453,18 @@ async fn node_mls_call_an_ended_vouch_moves_the_running_call_to_an_epoch_without
 /// call ended, or its leg lost, because one of two devices left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn node_mls_call_a_persons_second_device_joins_is_heard_and_leaves_alone() {
-    let t = running(["alice", "bob", "alice#2"]).await;
+    second_device(MlsVoice::Public).await;
+}
+
+/// The same in a private room, where the desktop's Welcome is sealed to the key of
+/// the desktop's own record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_mls_call_a_private_rooms_second_device_joins_and_is_heard() {
+    second_device(PRIVATE).await;
+}
+
+async fn second_device(voice: MlsVoice) {
+    let t = running(["alice", "bob", "alice#2"], voice).await;
     let (phone, bob, desktop) = (0, 1, 2);
     assert_ne!(t.nodes[phone].s.me, t.nodes[desktop].s.me);
     t.wire(phone).join(t.spec(phone, CALL, true)).await.unwrap();

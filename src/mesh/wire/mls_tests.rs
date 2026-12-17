@@ -27,7 +27,7 @@ use crate::store_port::mls::{
     CommitHeadAnswer, MlsBlindDraft, MlsDraft, MlsPage, MlsPen, MlsSignerSeat, MlsVouchEnd,
     WelcomeRow,
 };
-use crate::store_port::{RefusalName, StatementId, WaitKind};
+use crate::store_port::{RefusalName, StatementId, VoiceKey, VoiceKeys, WaitKind};
 
 #[path = "mls_calls_tests.rs"]
 mod calls_tests;
@@ -99,6 +99,8 @@ pub(crate) struct Ledger {
     /// The devices that hold a seat now, where a test states them; unstated,
     /// the double cannot say, and no device asks or is added for an ask.
     seats: Option<HashSet<String>>,
+    /// The X-Wing key each device states in its room key record, by device.
+    key_records: BTreeMap<String, Box<[u8; WELCOME_KEY_LEN]>>,
 }
 
 /// The store one node sees: the shared ledger, less the rows hidden from it.
@@ -438,6 +440,27 @@ impl StorePort for Store {
 
     async fn mls_node_kid(&self) -> Result<[u8; 32], PortError> {
         Ok(NODE)
+    }
+
+    async fn room_voices(&self, _room: &[u8; 32]) -> Result<RoomVoices, PortError> {
+        // As persist reads it: each device is a key of its person's voice.
+        let mut by_voice: BTreeMap<String, Vec<VoiceKey>> = BTreeMap::new();
+        for (device, kem) in &self.ledger.lock().unwrap().key_records {
+            by_voice
+                .entry(member_of(device).to_owned())
+                .or_default()
+                .push(VoiceKey {
+                    key: device.clone(),
+                    kem_xwing: Some(kem.clone()),
+                    roster: Vec::new(),
+                });
+        }
+        Ok(RoomVoices::Seated(
+            by_voice
+                .into_iter()
+                .map(|(voice, keys)| VoiceKeys { voice, keys })
+                .collect(),
+        ))
     }
 
     async fn mls_signer_seat(&self, device: &str) -> Result<MlsSignerSeat, PortError> {
@@ -1147,8 +1170,25 @@ impl World {
             kv,
             secret,
         };
+        self.key_record(name, &n.secret);
         n.seat(voice).await;
         n
+    }
+
+    /// `device`'s room key record states `secret`'s public key; every node holds
+    /// it from now on.
+    pub(crate) fn key_record(&self, device: &str, secret: &XWingSecretKey) {
+        let key = <[u8; WELCOME_KEY_LEN]>::try_from(&secret.public_key().as_bytes()[..]).unwrap();
+        self.ledger
+            .lock()
+            .unwrap()
+            .key_records
+            .insert(device.to_owned(), Box::new(key));
+    }
+
+    /// Nobody holds `device`'s room key record.
+    fn no_key_record(&self, device: &str) {
+        self.ledger.lock().unwrap().key_records.remove(device);
     }
 
     async fn open(&self, store: &Arc<Store>, kv: &Arc<MemoryRoomStateStore>) -> MlsWire {
@@ -1371,13 +1411,7 @@ pub(crate) fn roster(proposer: &str, joined: &[&str], removed: &[&str]) -> Roste
     RosterNote {
         head: head(),
         proposer: proposer.to_owned(),
-        joined: joined
-            .iter()
-            .map(|m| MlsJoiner {
-                member: (*m).to_owned(),
-                welcome_key: None,
-            })
-            .collect(),
+        joined: joined.iter().map(|m| (*m).to_owned()).collect(),
         removed: removed.iter().map(|m| (*m).to_owned()).collect(),
     }
 }
@@ -3218,18 +3252,18 @@ async fn wire_a_failed_renewal_backs_off_and_places_one_vouch_row() {
     assert_eq!(a.wire.counted(MLS_VOUCH_RENEWAL_FAILED), 4);
 }
 
-/// Would catch (F10): a private room's joiner whose Welcome key the host has
-/// not given charged to its KeyPackages (failed, never tried again). The join
-/// waits without failing a package, and goes ahead once the host gives the
-/// key.
+/// Would catch (F10): a private room's joiner whose room key record is not held
+/// yet charged to its KeyPackages (failed, never tried again). The join waits
+/// without failing a package, and goes ahead once the store holds the record.
 #[tokio::test]
-async fn wire_a_private_joiner_with_no_welcome_key_waits_and_joins_once_given_one() {
+async fn wire_a_private_joiner_waits_for_its_key_record_and_joins_once_it_is_held() {
     let w = world();
     let voice = MlsVoice::Private(RowId([0x77; 32]));
     let a = w.node("alice", voice).await;
     a.wire.start_chat_group(&room(), NOW).await.unwrap();
     let b = w.node("bob", voice).await;
     b.wire.accept_invitation(&room(), NOW).await.unwrap();
+    w.no_key_record("bob");
     a.wire
         .note_roster(&room(), roster("alice", &["bob"], &[]), 0)
         .await
@@ -3239,16 +3273,7 @@ async fn wire_a_private_joiner_with_no_welcome_key_waits_and_joins_once_given_on
     assert_eq!(a.wire.counted(MLS_KEY_PACKAGE_FAILED_AT_USE), 0);
     assert!(a.wire.counted(MLS_JOIN_WAITS_WELCOME_KEY) >= 1);
     assert!(b.chat().await.is_none(), "no Welcome without a key");
-    let mut note = roster("alice", &["bob"], &[]);
-    note.joined[0].welcome_key = Some(Box::new(
-        b.secret
-            .public_key()
-            .as_bytes()
-            .as_slice()
-            .try_into()
-            .unwrap(),
-    ));
-    a.wire.note_roster(&room(), note, 0).await.unwrap();
+    w.key_record("bob", &b.secret);
     a.tick(8_000).await;
     let out = b.tick(8_000).await;
     assert!(

@@ -6782,26 +6782,6 @@ impl MeshHandle {
         Ok(())
     }
 
-    /// A private room: the X-Wing key of `device`'s room key record, for every
-    /// device whose key the host holds, a member's further ones too. Without it no
-    /// Welcome to that device can be sealed.
-    ///
-    /// # Errors
-    /// No seat.
-    #[cfg(feature = "rooms-mls")]
-    pub async fn mls_note_welcome_key(
-        &self,
-        room: &str,
-        device: &str,
-        key: Box<[u8; crate::store_port::mls::WELCOME_KEY_LEN]>,
-    ) -> Result<(), MlsWireError> {
-        let m = self.sh.mls.as_ref().ok_or(MlsWireError::Off)?;
-        m.note_welcome_key(room, device, key, self.sh.clock.now_ms())
-            .await?;
-        self.sh.mls_wake.notify_one();
-        Ok(())
-    }
-
     /// The world's time as the MLS runtime reads it: the host's clock, POSIX
     /// ms (a vouch's term).
     #[cfg(feature = "rooms-mls")]

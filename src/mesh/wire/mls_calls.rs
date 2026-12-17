@@ -142,14 +142,6 @@ impl CallRt {
         }
     }
 
-    /// The host gave the key `device`'s Welcome is sealed to.
-    pub(super) fn welcome_key_came(&mut self, device: &str, now: u64) {
-        if let Some(a) = self.adds.get_mut(device) {
-            a.waited = false;
-            self.wake = Some(now);
-        }
-    }
-
     /// The roster removed `member`. The media side hears of it at once.
     pub(super) fn note_removed(&mut self, member: &str, now: u64) {
         self.duty.removals.insert(member.to_owned());
@@ -952,13 +944,7 @@ impl MlsWire {
             .unwrap_or_default();
         let mut out = Vec::with_capacity(asked.len());
         for (device, member) in asked {
-            let key = rt
-                .rooms
-                .get(&room)
-                .and_then(|r| r.welcome_keys.get(&member).cloned());
-            let pick = self
-                .pick_package(rt, g, &member, Some(&device), key.as_deref())
-                .await;
+            let pick = self.pick_package(rt, g, &member, Some(&device)).await;
             let none = matches!(pick, Pick::NoneUsable);
             if let Pick::Use(used) = pick {
                 let (k, kp, key) = *used;
