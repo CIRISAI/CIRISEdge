@@ -1,9 +1,43 @@
-# CIRIS Edge 47.0.1: the features it has, and where each stands
+# CIRIS Edge 47.5.0: the features it has, and where each stands
 
-Read from the code of the 47.0.1 integration tree `8cd839c2` (`int/47.0.1-build`), 2026-12-01, with the bulk sender merged; its gate is not yet green (see the release notes).
-47.0.0 is tagged at `ad0b2103`; 47.0.1 is not tagged yet. Every state below was decided by
-reading that code, not from earlier reports. Where a state changed since 47.0.0 the row says
-"(47.0.1)". No test was run for this document; that a named test passes is not verified here.
+**47.5.0** (persist v63.2.0, CIRISKernel kernel-v0.7.14, CIRISVerify v25.0.0, leviculum
+v0.34.0+ciris.7). The section "What 47.5.0 changes" was checked against the 47.5.0 tree and its
+tests on 2026-12-18. The sections after it were read at 47.0.1 (`8cd839c2`) and are kept for
+what did not change; where they and the 47.5.0 section disagree, the 47.5.0 section holds.
+
+## What 47.5.0 changes
+
+Tested: the library suite on the 47.5.0 tree passes except the named reds below; Server's call
+scenarios (two-person call, a ring to both devices, joining from a second device, declining on one
+device, back-to-back calls with room setup in the same minute) passed on the 47.5 line.
+
+- **Calls on MLS groups, on by default.** A call is its own MLS group in the room. Its media key
+  comes only from a standing branch: during a fork no key is given, and once a branch is decided
+  every member on it reads the key (CC 5.1). A ring reaches every device of the person called.
+  Joining a running call from a second device works.
+- **Mail budget.** A link takes 20 envelopes a minute of ordinary mail and, apart from that, 240
+  room bodies (a call's rings, asks and answers). A rate refusal is reported as `RateLimited`.
+- **Leaf ends (CC 5.1).** A withdrawn vouch is read as withdrawn; a lapsed device renews by its
+  own Update alone; a Commit removes every leaf whose vouch has ended.
+- **Withdrawn files** are cut on other nodes, under the device keys the host reports to persist.
+- **File pulls.** A file that gets nothing gives its slot to one that waits; a lost want is asked
+  again; a pull does not wait out a backoff when a link comes up while its holders are asked.
+- **Strangers' rows** are bounded by one limit (#1157); a stranger's row goes in with its signer's
+  key record and route.
+- **Device lists** are asked for by each device of a contact, and a fetch keeps its place.
+- **Direct links**: standing is asked again at the moment an address would go out (#1149).
+
+### Not working or not verified in 47.5.0
+
+- **Real-store file delivery to a person's second device (chunked files) is not verified.** The
+  real-store receipt tests (`live_receipt_tests`) fail for chunked files on persist 63.2, also run
+  alone; a one-blob file passes alone, close to its limit. Under investigation.
+- #1169: a call Welcome can be sealed to a key package the joiner no longer holds (once in eleven
+  loaded runs); that joiner is not let in until both leave.
+- #1170: a member who joined on the winning side of a call fork reads its key once persist carries
+  the Kernel release with the Constitution's ruling.
+- A node's room messages reaching a node its owner bound in-room (persist's reading, with persist).
+- #1171: four real-node link tests time out when the whole suite runs at once; CI runs them alone.
 
 ## Read this first
 

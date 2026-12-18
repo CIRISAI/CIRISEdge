@@ -1,5 +1,24 @@
 # CIRISEdge Release Notes
 
+# v47.5.0: calls on MLS groups, persist v63.2.0
+
+47.5.0 moves calls onto MLS groups (on by default), and the stack to **persist v63.2.0**
+(CIRISKernel **kernel-v0.7.14**), **CIRISVerify v25.0.0** and **leviculum v0.34.0+ciris.7**.
+A 63.1 store opens as it is. See CHANGELOG.md for the full list.
+
+**For hosts.**
+- `SendOutcome` has a new variant, `RateLimited`: the recipient is there, its link refused the
+  envelope for its rate. Wait out the window (at most 60 s) before sending again; do not treat it
+  as `NoRoute`.
+- persist 63.x reads whether a withdrawn copy stays on this device from the device keys the host
+  reports (`Engine::set_local_device_keys`). Report them at start and whenever this device's keys
+  change, the empty set where the node holds no person's device key. Until then nothing withdrawn
+  is cut.
+- Two 47.5 nodes are needed for a call: a 47.4 node is not in a 47.5 call.
+
+**Wire.** The sealed-envelope ack gains status byte 3 (rate limited), and a device-list notice may
+carry a list hash. A 47.4 node does not decode either; it treats them as a lost answer.
+
 # v47.4.4: port mapping covers the facilitator's second port
 
 47.4.4 is v47.4.3 with one fix (#1135). A node that serves the direct-link facilitator with its
