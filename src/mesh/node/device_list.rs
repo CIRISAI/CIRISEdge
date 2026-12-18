@@ -105,6 +105,8 @@ pub const TOKEN_NOTICE_DROPPED: &str = "mesh_device_list_notice_dropped";
 pub(super) struct Notice {
     peer: PeerRef,
     person: PeerRef,
+    /// The hash of the list it is of, where the sender said.
+    list: Option<[u8; 32]>,
 }
 
 /// The link's peer, when its key also signed the request.
@@ -144,7 +146,7 @@ impl RequestHandler for NoticeHandler {
         let Some(sh) = self.sh.upgrade() else {
             return (Status::Busy, Vec::new());
         };
-        let Some(person) = dl::decode_notice(&req.payload) else {
+        let Some((person, list)) = dl::decode_notice(&req.payload) else {
             sh.rec.count(dl::TOKEN_MALFORMED, Scope::Node);
             return (
                 Status::Refused(dl::REFUSED_MALFORMED.to_owned()),
@@ -153,7 +155,7 @@ impl RequestHandler for NoticeHandler {
         };
         if let Some(peer) = proven(&req).cloned() {
             sh.rec.count(TOKEN_NOTICE_GOT, Scope::Node);
-            if self.to.try_send(Notice { peer, person }).is_err() {
+            if self.to.try_send(Notice { peer, person, list }).is_err() {
                 sh.rec.count(TOKEN_NOTICE_DROPPED, Scope::Node);
             }
         }
@@ -476,7 +478,7 @@ pub(super) async fn ask_loop(
                 // does not.
                 let names = tie(&sh, &mut book, &n.peer, since(zero)).await;
                 let tied = names.contains(&n.person.0);
-                book.notice(&n.peer, &n.person, tied, since(zero));
+                book.notice_of(&n.peer, &n.person, tied, n.list, since(zero));
             }
             Some((id, end)) = done.recv() => book.end(id, end, since(zero)),
             () = until(zero, due.into_iter().flatten().min()) => {}
@@ -487,6 +489,8 @@ pub(super) async fn ask_loop(
 /// What a linked peer is owed in notices.
 struct Told {
     link: LinkHandle,
+    /// The hash of the list last owed to the peer, said in the notice.
+    list: Option<[u8; 32]>,
     /// The far end does not know notices.
     stopped: bool,
     due_ms: Option<u64>,
@@ -556,6 +560,7 @@ pub(super) async fn notice_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<b
                     peer,
                     Told {
                         link,
+                        list: None,
                         stopped: false,
                         due_ms: None,
                         tries: 0,
@@ -588,6 +593,7 @@ pub(super) async fn notice_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<b
                 fails = 0;
                 if !rows.is_empty() {
                     (t.due_ms, t.tries) = (Some(now), 0);
+                    t.list = dl::list_hash(sh.store.as_ref(), &rows).await.ok();
                 }
             }
         }
@@ -605,7 +611,8 @@ pub(super) async fn notice_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<b
                 running += 1;
                 sh.rec.count(TOKEN_NOTICE_SENT, Scope::Node);
                 let (sh2, done_tx) = (Arc::clone(&sh), done_tx.clone());
-                let (peer, link, body) = (peer.clone(), t.link, dl::encode_notice(&o.person));
+                let (peer, link, body) =
+                    (peer.clone(), t.link, dl::encode_notice(&o.person, t.list));
                 sh.spawn(async move {
                     let r = request_to(&sh2, link, &peer, dl::DEVICE_LIST_NOTICE_KIND, body).await;
                     let sent = match r {

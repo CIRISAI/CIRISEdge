@@ -2472,8 +2472,8 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
-    /// The heads of `room`'s roster, each as a Commit that names it reads it: whom
-    /// it seats and which MLS group it states (CC 5.1). `Waits` where a head is not
+    /// The heads of `room`'s roster as a Commit that names them all reads them: whom
+    /// they seat and which MLS group they state (CC 5.1). `Waits` where a head is not
     /// held, or has not concluded.
     ///
     /// Waits on: persist `ask::seats::concluded_room_with`. The default answers
@@ -2486,6 +2486,28 @@ pub trait StorePort: Send + Sync + 'static {
         let _ = (room, ask);
         Err(PortError::Unavailable(
             "mls_roster_heads not provided".to_owned(),
+        ))
+    }
+
+    /// **The rows a committer names so that an ended key is ended in its past**
+    /// (CC 5.1): for each device of the group's tree and of `adds` whose key
+    /// was ended by a row the branch does not have yet (its own revocation, a
+    /// landed removal from its person's list), the rows that say so. Ascending,
+    /// each once. [`Self::mls_draft_ends`] then reads that device's vouch at its
+    /// end.
+    ///
+    /// Waits on: persist `Engine::mls_uncited_key_endings`. The default answers
+    /// `Unavailable`.
+    async fn mls_uncited_key_endings(
+        &self,
+        room: &str,
+        group: mls::MlsGroupSel,
+        adds: &[String],
+        trees: mls::MlsTrees<'_>,
+    ) -> Result<mls::MlsRead<Vec<RowId>>, PortError> {
+        let _ = (room, group, adds, trees);
+        Err(PortError::Unavailable(
+            "mls_uncited_key_endings not provided".to_owned(),
         ))
     }
 

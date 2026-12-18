@@ -978,6 +978,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_welcome_second_start` | `src/mesh/wire/mls.rs` |
 | `mls_welcome_sent` | `src/mesh/wire/mls.rs` |
 | `mls_welcome_unopened` | `src/rooms/mls/welcome_wrap.rs` |
+| `mls_welcome_vouch_unnamed` | `src/mesh/wire/mls.rs` |
 | `mls_welcome_waits_commit` | `src/mesh/wire/mls.rs` |
 | `mls_welcome_waits_count` | `src/mesh/wire/mls.rs` |
 | `mls_welcome_waits_leaf` | `src/mesh/wire/mls.rs` |
@@ -1088,4 +1089,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1079 tokens.
+1080 tokens.

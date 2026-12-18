@@ -77,7 +77,7 @@ use crate::rooms::mls::group::{
     key_material_from_bytes, key_material_to_bytes, key_package_from_bytes, key_package_to_bytes,
     leaf_signer_from_bytes, leaf_signer_to_bytes, mint_key_package, mint_leaf_signer, ForkOutcome,
     GroupChange, JoinCandidate, RoomCommit, RoomGroup, RoomGroupError, RoomGroups, RowId as GRowId,
-    StandingAnswer, DEFAULT_RETAINED_EPOCHS,
+    StandingAnswer, DEFAULT_RETAINED_EPOCHS, UNVERIFIED_LEAF,
 };
 use crate::rooms::mls::ids::GroupRef;
 use crate::rooms::mls::leaf::{
@@ -215,6 +215,9 @@ pub const MLS_STRANDED_GROUP_REPLACED: &str = "mls_stranded_group_replaced";
 pub const MLS_WELCOME_REFUSED: &str = "mls_welcome_refused";
 /// A Welcome whose sealing leaf the door cannot read yet: read again.
 pub const MLS_WELCOME_WAITS_LEAF: &str = "mls_welcome_waits_leaf";
+/// A Welcome's tree has a leaf whose vouch row this node cannot name yet: it
+/// waits, and is judged once each is named.
+pub const MLS_WELCOME_VOUCH_UNNAMED: &str = "mls_welcome_vouch_unnamed";
 /// A Welcome whose cited Commit this node does not list (CC R5): it waits,
 /// replaces nothing, and is read again. Counted once per row.
 pub const MLS_WELCOME_WAITS_COMMIT: &str = "mls_welcome_waits_commit";
@@ -766,6 +769,12 @@ struct GroupSeen {
     /// Fork heads whose line the last fork reading could not state (fork
     /// point gone, or the head does not apply to it).
     unreadable: HashSet<GRowId>,
+    /// The trees the last fork reading stated (both lines), and the vouches it
+    /// presented, kept after the fork is decided: the deciding Commit names
+    /// the other line in its `further_prev`, and a node that rolled back no
+    /// longer holds its own old line, so standing is read over these too.
+    line_trees: HashMap<GRowId, Vec<String>>,
+    line_vouches: BTreeSet<RowId>,
 }
 
 impl GroupSeen {
@@ -774,6 +783,10 @@ impl GroupSeen {
         let listed: HashSet<RowId> = rows.iter().map(|c| c.row).collect();
         self.bad.retain(|r| listed.contains(r));
         self.waits.retain(|r| listed.contains(r));
+        self.line_trees.retain(|r, _| listed.contains(&RowId(*r)));
+        if self.line_trees.is_empty() {
+            self.line_vouches.clear();
+        }
     }
 }
 
@@ -1115,10 +1128,7 @@ impl MlsWire {
         let chat = GroupRef::Chat {
             room: room.to_owned(),
         };
-        let g = self
-            .groups
-            .open(&chat, &leaf.presentation, &leaf.signer)
-            .await?;
+        let g = self.open_primed(&chat, &leaf).await?;
         g.set_standing(Arc::clone(&self.standing) as _).await;
         let epoch = g.epoch().await;
         self.not_lost(&mut rt, room).await;
@@ -1587,6 +1597,33 @@ impl MlsWire {
             valid_from: now_world,
             valid_until,
         })
+    }
+
+    /// Found the group `gref` on this device's own leaf. The door reads a
+    /// vouch it has not seen only between passes ([`LeafDoorPort::prime`]), so
+    /// a first open of a new leaf waits: it is read and tried again, as a round
+    /// does, at most [`MLS_DOOR_PASSES`] times.
+    async fn open_primed(
+        &self,
+        gref: &GroupRef,
+        leaf: &SeatLeaf,
+    ) -> Result<RoomGroup, MlsWireError> {
+        let mut pass = 0;
+        loop {
+            match self
+                .groups
+                .open(gref, &leaf.presentation, &leaf.signer)
+                .await
+            {
+                Err(RoomGroupError::LeafWaiting)
+                    if pass + 1 < MLS_DOOR_PASSES && self.cfg.door.prime().await =>
+                {
+                    pass += 1;
+                    self.bump(MLS_DOOR_PASS_AGAIN);
+                }
+                other => return Ok(other?),
+            }
+        }
     }
 
     async fn ensure_leaf(
@@ -2413,6 +2450,13 @@ impl MlsWire {
                 }
             }
         }
+        {
+            let seen = rt.seen.entry(slot.clone()).or_default();
+            for (r, m) in &state.trees {
+                seen.line_trees.insert(r.0, m.clone());
+            }
+            seen.line_vouches.extend(state.vouches.iter().copied());
+        }
         let head = g.head_row().await;
         let prev_of = {
             let seen = rt.seen.entry(slot.clone()).or_default();
@@ -2544,6 +2588,63 @@ impl MlsWire {
     }
 
     /// The vouch row a presentation is of (mapped once through the store).
+    /// The vouches of the tree a Welcome joins, presented with it. A device
+    /// that holds no group of the room yet presents none of its own, and a
+    /// tree with no vouch presented stands on nothing: the Welcome would not
+    /// count (a joiner in a private room it was invited into).
+    async fn present_joined(
+        &self,
+        rt: &mut Rt,
+        candidate: &crate::rooms::mls::group::JoinCandidate,
+        state: &mut MlsState,
+    ) -> Option<WelcomeRead> {
+        let tree = candidate.joined_tree();
+        let leaves = tree.len();
+        let presented = candidate.joined_presentations();
+        // A leaf the door has not read yet is named by a digest of its bytes,
+        // not by its key: judged over that name, the joiner is in no tree and
+        // the Welcome would be refused for good. The door reads it between
+        // passes, so the Welcome waits.
+        let mut unmapped = leaves.saturating_sub(presented.len())
+            + tree
+                .iter()
+                .filter(|d| d.starts_with(UNVERIFIED_LEAF))
+                .count();
+        for p in presented {
+            let row = match self.vouch_row_of(rt, &p).await {
+                Some(r) => Some(r),
+                // A presentation carries its opening beside the statement: the
+                // row is the bare statement's.
+                None => match crate::store_port::mls::split_presentation(p.as_bytes()) {
+                    Some((bare, _)) => self.store.id_of(&bare).await.ok().flatten().map(|(_, r)| r),
+                    None => None,
+                },
+            };
+            match row {
+                Some(r) => {
+                    state.vouches.insert(r);
+                }
+                None => unmapped += 1,
+            }
+        }
+        tracing::info!(
+            leaves,
+            vouches = state.vouches.len(),
+            unmapped,
+            tree = ?tree,
+            vouch_rows = ?state.vouches.iter().map(|r| hex::encode(&r.0[..4])).collect::<Vec<_>>(),
+            trees = state.trees.len(),
+            me = ?state.me,
+            "mls: a Welcome's tree is presented with its vouches"
+        );
+        // A leaf whose vouch row cannot be named yet: judged once it can,
+        // never refused for it.
+        (unmapped > 0).then(|| {
+            self.bump(MLS_WELCOME_VOUCH_UNNAMED);
+            WelcomeRead::Later(Some(MLS_WELCOME_WAITS_LEAF))
+        })
+    }
+
     async fn vouch_row_of(&self, rt: &mut Rt, p: &LeafPresentation) -> Option<RowId> {
         let d = sha(p.as_bytes());
         if let Some(r) = rt.vouch_rows.get(&d) {
@@ -3025,10 +3126,23 @@ impl MlsWire {
             .await
         {
             Ok(MlsRead::Answer(true)) => None,
-            Ok(MlsRead::Answer(false)) => Some(self.welcome_outcome(Outcome::Refused {
-                token: MLS_WELCOME_DOES_NOT_COUNT,
-                again: false,
-            })),
+            Ok(MlsRead::Answer(false)) => Some({
+                tracing::info!(
+                    welcome = %hex::encode(&w.row.0[..4]),
+                    commit = %hex::encode(&w.commit.0[..4]),
+                    joiner = %w.joiner,
+                    trees = ?state
+                        .trees
+                        .iter()
+                        .map(|(r, ks)| (hex::encode(&r.0[..4]), ks.clone()))
+                        .collect::<Vec<_>>(),
+                    "mls: the store says a Welcome does not count"
+                );
+                self.welcome_outcome(Outcome::Refused {
+                    token: MLS_WELCOME_DOES_NOT_COUNT,
+                    again: false,
+                })
+            }),
             Ok(MlsRead::Waits(_)) => Some(WelcomeRead::Later(Some(MLS_WELCOME_WAITS_COUNT))),
             Err(_) => {
                 self.bump(MLS_WIRE_STORE_UNAVAILABLE);
@@ -3047,6 +3161,7 @@ impl MlsWire {
     /// checked as a candidate first; a group this node holds, its sealed state
     /// and its seen-state change only once every check has passed, and then
     /// only where the held group may give way ([`Self::replaceable`]).
+    #[allow(clippy::too_many_lines)] // one Welcome, read top to bottom
     async fn open_welcome(
         &self,
         rt: &mut Rt,
@@ -3137,6 +3252,9 @@ impl MlsWire {
                 // stated does not stand, Kernel 0.6.22 `Stands::core`).
                 let mut state = self.room_state(rt, room).await;
                 state.trees.insert(w.commit, candidate.joined_tree());
+                if let Some(wait) = self.present_joined(rt, &candidate, &mut state).await {
+                    return wait;
+                }
                 if let Some(read) = self.welcome_not_counted(w, &state).await {
                     return read;
                 }
@@ -3981,7 +4099,7 @@ fn read_lines(
 /// Each item is one arm, so none is forgotten. Items (2), (3), (5) and (6)
 /// are the Kernel's `welcome_counts`, read through the store in
 /// `open_welcome` over the candidate's tree; (4) and (7) are the leaf door's, run on
-/// the candidate in [`JoinCandidate::stage`](crate::rooms::mls::JoinCandidate).
+/// the candidate in [`JoinCandidate::stage`](crate::rooms::mls::group::JoinCandidate).
 #[allow(clippy::match_same_arms)] // one arm per CC M13 item, so none is forgotten
 fn joiner_concludes(
     w: &crate::store_port::mls::WelcomeRow,
@@ -4054,7 +4172,11 @@ impl JoinerItem {
 /// - a row refused for good (a sibling never recorded: its fork point fell out
 ///   of the retained window, or it does not process there): yes;
 /// - a row it applied, or one it does not list (yet): no. A line pending on a
-///   row not held asks for nothing.
+///   row not held asks for nothing;
+/// - the group's first Commit, reached with nothing applied on the way: yes.
+///   The line forked before this node joined, and it never held the fork
+///   point's state (CC 5.1, "A reader's start": it reads that the line moved
+///   on, and asks to be added again).
 fn cannot_follow(
     prev: Option<GRowId>,
     seen: &GroupSeen,
@@ -4078,7 +4200,7 @@ fn cannot_follow(
         };
         at = *p;
     }
-    false
+    true
 }
 
 /// What an MLS row that did not go in comes to (FSD section 3; CC 5.1). Built

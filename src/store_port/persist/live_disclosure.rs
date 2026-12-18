@@ -36,7 +36,7 @@ struct Fixture {
 /// Two nodes in one private-or-public room (A founded it), an outsider, and
 /// a chat row A put WITH its disclosure set.
 async fn fixture(seed: u8) -> Fixture {
-    fixture_with(seed, 33).await
+    Box::pin(fixture_with(seed, 33)).await
 }
 
 /// [`fixture`] with a blind note of `note_len` bytes.
@@ -103,7 +103,7 @@ fn set_of(bytes: &[u8]) -> DisclosureSet {
 /// The reader gets the statement with its set; the holder's own read is bare.
 #[tokio::test]
 async fn get_for_peer_presents_the_set_to_a_reader_and_the_bare_statement_to_a_holder() {
-    let f = fixture(0xa0).await;
+    let f = Box::pin(fixture(0xa0)).await;
     let held = f.a.store.get(&f.id).await.unwrap().expect("held");
     assert_eq!(&*held.bytes, &f.bare[..], "the held statement is bare");
     assert!(set_of(&held.bytes).is_empty());
@@ -121,7 +121,7 @@ async fn get_for_peer_presents_the_set_to_a_reader_and_the_bare_statement_to_a_h
 /// An unknown id, a peer outside the audience: one answer, `None`.
 #[tokio::test]
 async fn an_unknown_id_a_non_audience_peer_and_a_waiting_row_are_answered_identically() {
-    let f = fixture(0xa4).await;
+    let f = Box::pin(fixture(0xa4)).await;
     let unknown =
         f.a.store
             .get_for_peer(&PeerRef::new(&f.b.key), &StatementId([7; 32]))
@@ -175,7 +175,7 @@ async fn an_unknown_id_a_non_audience_peer_and_a_waiting_row_are_answered_identi
 /// id, and a key record is served by its id, to a member.
 #[tokio::test]
 async fn each_signer_of_a_multi_signer_row_is_served_by_its_own_statement_id() {
-    let f = fixture(0xa8).await;
+    let f = Box::pin(fixture(0xa8)).await;
     let founding = f.a.store.statements_of(&f.row).await.unwrap();
     // The chat row is one statement; the room's founding is the row with two.
     assert_eq!(founding, vec![f.id]);
@@ -210,7 +210,7 @@ async fn each_signer_of_a_multi_signer_row_is_served_by_its_own_statement_id() {
 /// bytes unchanged.
 #[tokio::test]
 async fn every_want_including_a_key_record_is_served_through_statement_for_peer_by_statement() {
-    let f = fixture(0xac).await;
+    let f = Box::pin(fixture(0xac)).await;
     let (rec_id, _) = f.a.store.id_of(&f.a.record).await.unwrap().expect("ids");
     let peer = PeerRef::new(&f.outsider.key);
     let got =
@@ -233,7 +233,7 @@ async fn every_want_including_a_key_record_is_served_through_statement_for_peer_
 /// A genesis bundle voice is public: served by its own statement id.
 #[tokio::test]
 async fn a_genesis_bundle_voice_is_served_by_its_own_statement_id() {
-    let f = fixture(0xb0).await;
+    let f = Box::pin(fixture(0xb0)).await;
     let accord =
         f.a.store
             .accord_set(1000, 4 * 1024 * 1024)
@@ -260,7 +260,7 @@ async fn a_genesis_bundle_voice_is_served_by_its_own_statement_id() {
 /// B), and B reads the set; a node outside the room is given nothing.
 #[tokio::test]
 async fn persist_adapter_a_disclosure_set_reaches_a_reader_and_not_a_holder() {
-    let f = fixture(0xb4).await;
+    let f = Box::pin(fixture(0xb4)).await;
     let sent =
         f.a.store
             .get_for_peer(&PeerRef::new(&f.b.key), &f.id)
@@ -299,7 +299,7 @@ async fn persist_adapter_a_disclosure_set_reaches_a_reader_and_not_a_holder() {
 /// The peer that handed a row over is the one the engine hears it from.
 #[tokio::test]
 async fn apply_names_the_peer_as_presenter() {
-    let f = fixture(0xb8).await;
+    let f = Box::pin(fixture(0xb8)).await;
     let sent =
         f.a.store
             .get_for_peer(&PeerRef::new(&f.b.key), &f.id)
@@ -361,7 +361,7 @@ struct Net {
 /// beside it and the blob wire on, with A holding a blind row whose set is
 /// `note_len` bytes long, and B holding the row bare.
 async fn net(seed: u8, net_seed: u64, note_len: usize, late: bool) -> Net {
-    let f = fixture_with(seed, note_len).await;
+    let f = Box::pin(fixture_with(seed, note_len)).await;
     // B holds the row bare before replication starts: replication offers a
     // held row nothing, so only the late reader or a fetch can bring the set.
     f.b.store
@@ -425,7 +425,7 @@ fn total(m: &MeshHandle, token: &str) -> u64 {
 /// fetches it from A, and persist admits it from A as the presenter.
 #[tokio::test]
 async fn a_member_fetches_a_set_over_16_kib_on_the_bulk_link_and_persist_admits_it() {
-    let n = net(0xc0, 97, 20_000, false).await;
+    let n = Box::pin(net(0xc0, 97, 20_000, false)).await;
     let f = &n.f;
     let reader = PeerRef::new(&f.b.key);
     // Over 16 KiB, the row travels bare to the reader.
@@ -467,7 +467,7 @@ async fn a_member_fetches_a_set_over_16_kib_on_the_bulk_link_and_persist_admits_
 /// room), asks its peer for the row again, and A presents it with the set.
 #[tokio::test]
 async fn a_late_reader_gets_the_set_from_the_peer_that_holds_it() {
-    let n = net(0xc4, 98, 200, true).await;
+    let n = Box::pin(net(0xc4, 98, 200, true)).await;
     let f = &n.f;
     n.mb.store_changed();
     until("B holds the set", 60, || async {

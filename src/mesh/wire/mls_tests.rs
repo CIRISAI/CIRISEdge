@@ -101,9 +101,21 @@ pub(crate) struct Ledger {
     seats: Option<HashSet<String>>,
     /// The X-Wing key each device states in its room key record, by device.
     key_records: BTreeMap<String, Box<[u8; WELCOME_KEY_LEN]>>,
-    /// The roster heads a test tells apart, by row; any other seats everybody
-    /// and states no group.
+    /// The roster heads asked for or planted, by row: one no test planted seats
+    /// everybody and states no group.
     heads: BTreeMap<[u8; 32], PlantedHead>,
+    /// The roster heads each drafted Commit names, in the order drafted.
+    named_heads: Vec<Vec<RowId>>,
+    /// Every other row the last drafted Commit names.
+    named_rows: BTreeSet<[u8; 32]>,
+    /// The rows beside the heads that the roster's heads were last read over.
+    read_over: BTreeSet<[u8; 32]>,
+    /// `read_over` as it stood when the last Commit was drafted: a later
+    /// round's reading for another add does not stand in for it.
+    read_for_commit: BTreeSet<[u8; 32]>,
+    /// Members the heads seat only where the Commit names a package of this device
+    /// (its past holds what seats them), by member.
+    seated_by: BTreeMap<String, String>,
 }
 
 /// A roster head as a test plants it.
@@ -534,6 +546,23 @@ impl StorePort for Store {
         pen: &MlsPen,
         req: &CommitDraft,
     ) -> Result<MlsDraft, PortError> {
+        let mut named = vec![req.head];
+        named.extend(&req.further_heads);
+        {
+            let mut l = self.ledger.lock().unwrap();
+            l.named_heads.push(named);
+            l.read_for_commit = l.read_over.clone();
+            l.named_rows = req
+                .prev
+                .iter()
+                .chain(&req.further_prev)
+                .chain(&req.spends)
+                .chain(&req.follows)
+                .copied()
+                .chain(req.voice.row())
+                .map(|r| r.0)
+                .collect();
+        }
         let c = CommitRow {
             row: RowId([0; 32]),
             committer: pen.iss.clone(),
@@ -586,10 +615,8 @@ impl StorePort for Store {
     }
 
     /// As persist reads it: a withdrawal in the past of the rows the Commit
-    /// will name, or a term over at its instant. A revoked key ends the vouches
-    /// it signed wherever the revocation is held (this double holds no roster
-    /// rows, so it is in no past), and no row of it is named. `parents[0]` is
-    /// the roster head, which is not a row here.
+    /// will name, a key ended there, or a term over at its instant. `parents[0]`
+    /// is the roster head, which is not a row here.
     async fn mls_draft_ends(
         &self,
         _room: &str,
@@ -619,9 +646,9 @@ impl StorePort for Store {
                 matches!(held.get(*r), Some(Facts::Withdraw { iss: i, target })
                     if *target == v && i == iss)
             });
-            let revoked = held
-                .values()
-                .any(|f| matches!(f, Facts::Revoke { ends, .. } if ends.contains(&v)));
+            let revoked = past.iter().any(
+                |r| matches!(held.get(r), Some(Facts::Revoke { ends, .. }) if ends.contains(&v)),
+            );
             let how = if by.is_some() {
                 MlsEndHow::Withdrawn
             } else if revoked {
@@ -690,17 +717,26 @@ impl StorePort for Store {
     ) -> Result<MlsRead<MlsRosterHeads>, PortError> {
         let mut l = self.ledger.lock().unwrap();
         l.reads += 1;
+        l.read_over = ask.past.iter().map(|r| r.0).collect();
+        let packages: BTreeSet<String> = ask
+            .past
+            .iter()
+            .filter_map(|r| match l.held.get(&r.0) {
+                Some(Facts::Kp(k, ..)) => Some(k.device.clone()),
+                _ => None,
+            })
+            .collect();
         let mut out = MlsRosterHeads::default();
         for row in ask.heads {
-            let h = l.heads.get(&row.0).cloned().unwrap_or_default();
+            let h = l.heads.entry(row.0).or_default().clone();
+            // Together they seat whom any of them does.
+            for m in ask.members.iter().filter(|m| !h.without.contains(*m)) {
+                if !l.unseated.contains(m) {
+                    out.seats.insert(m.clone());
+                }
+            }
             out.heads.push(MlsRosterHead {
                 row: *row,
-                seats: ask
-                    .members
-                    .iter()
-                    .filter(|m| !h.without.contains(*m) && !l.unseated.contains(*m))
-                    .cloned()
-                    .collect(),
                 gen: h.states.map(|(gen, _)| gen),
             });
             out.versions.extend(h.states.map(|(gen, suite)| MlsVersion {
@@ -709,6 +745,51 @@ impl StorePort for Store {
                 suite,
             }));
         }
+        out.seats
+            .retain(|m| l.seated_by.get(m).is_none_or(|d| packages.contains(d)));
+        Ok(MlsRead::Answer(out))
+    }
+
+    /// The held ends of a key of a tip's stated tree, or of `adds`, that no tip
+    /// has in its past.
+    async fn mls_uncited_key_endings(
+        &self,
+        _room: &str,
+        _group: MlsGroupSel,
+        adds: &[String],
+        trees: MlsTrees<'_>,
+    ) -> Result<MlsRead<Vec<RowId>>, PortError> {
+        self.ledger.lock().unwrap().reads += 1;
+        let rows = self.rows();
+        let named: HashSet<[u8; 32]> = rows
+            .iter()
+            .filter_map(|(_, f)| match f {
+                Facts::Commit(c, _) => Some(c.prev.iter().chain(&c.further_prev).map(|p| p.0)),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let mut devices: HashSet<String> = adds.iter().cloned().collect();
+        let mut past = HashSet::new();
+        for (r, _) in rows
+            .iter()
+            .filter(|(r, f)| matches!(f, Facts::Commit(..)) && !named.contains(r))
+        {
+            past.extend(self.past_of(*r));
+            if let MlsTrees::Stated(state) = trees {
+                devices.extend(state.trees.get(&RowId(*r)).into_iter().flatten().cloned());
+            }
+        }
+        let mut out: Vec<RowId> = rows
+            .iter()
+            .filter(|(r, _)| !past.contains(r))
+            .filter(|(_, f)| {
+                matches!(f, Facts::Revoke { iss, ends, .. }
+                    if !ends.is_empty() && devices.contains(iss))
+            })
+            .map(|(r, _)| RowId(*r))
+            .collect();
+        out.sort_by_key(|r| r.0);
         Ok(MlsRead::Answer(out))
     }
 
@@ -1269,6 +1350,25 @@ impl World {
         self.ledger.lock().unwrap().seats = Some(devices.iter().map(|d| (*d).to_owned()).collect());
     }
 
+    /// The roster heads the last drafted Commit names.
+    pub(crate) fn last_named_heads(&self) -> Vec<RowId> {
+        let l = self.ledger.lock().unwrap();
+        l.named_heads.last().cloned().unwrap_or_default()
+    }
+
+    /// The rows beside the roster heads: those the heads were last read over, and
+    /// those the last drafted Commit names.
+    pub(crate) fn last_pasts(&self) -> (BTreeSet<[u8; 32]>, BTreeSet<[u8; 32]>) {
+        let l = self.ledger.lock().unwrap();
+        (l.read_for_commit.clone(), l.named_rows.clone())
+    }
+
+    /// The heads seat `member` only for a Commit that names a package of `device`.
+    pub(crate) fn seated_by_package_of(&self, member: &str, device: &str) {
+        let mut l = self.ledger.lock().unwrap();
+        l.seated_by.insert(member.to_owned(), device.to_owned());
+    }
+
     /// The roster head `row` does not seat `members`.
     pub(crate) fn head_without(&self, row: RowId, members: &[&str]) {
         let mut l = self.ledger.lock().unwrap();
@@ -1358,12 +1458,12 @@ impl World {
         self.door.now.store(world_ms, Ordering::SeqCst);
     }
 
+    /// The Commits placed, in the order they were placed (never by row id).
     pub(crate) fn commits(&self) -> Vec<CommitRow> {
-        self.ledger
-            .lock()
-            .unwrap()
-            .held
+        let l = self.ledger.lock().unwrap();
+        l.order
             .iter()
+            .filter_map(|r| l.held.get(r).map(|f| (r, f)))
             .filter_map(|(r, f)| match f {
                 Facts::Commit(c, _) => {
                     let mut c = c.clone();

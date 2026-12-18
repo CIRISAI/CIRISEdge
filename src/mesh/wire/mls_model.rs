@@ -413,13 +413,48 @@ impl Model {
         if starts.contains(c) {
             return Read::Answer(leaves.is_some());
         }
-        for n in prev.iter().chain(further) {
+        if let Some(n) = prev {
+            match self.stands_with(n, starts, depth + 1) {
+                Read::Answer(true) => {}
+                other => return other,
+            }
+        }
+        // CC 5.1 "A reader's start" (ruled 2026-12-18): for a reader with
+        // starts, a `further_prev` whose line reaches none of them (another
+        // branch, from before its join) is not read for its tree: it need only
+        // be held. One on a start's line is read as any other.
+        for n in further {
+            if !starts.is_empty() && !self.reaches_start(n, starts) {
+                if self.commit(n).is_none() {
+                    return Read::Wait(n.clone());
+                }
+                continue;
+            }
             match self.stands_with(n, starts, depth + 1) {
                 Read::Answer(true) => {}
                 other => return other,
             }
         }
         Read::Answer(leaves.is_some())
+    }
+
+    /// Whether `c`'s `prev` chain (itself included) reaches one of `starts`.
+    fn reaches_start(&self, c: &str, starts: &BTreeSet<String>) -> bool {
+        let mut at = Some(c.to_owned());
+        let mut seen = BTreeSet::new();
+        while let Some(r) = at {
+            if starts.contains(&r) {
+                return true;
+            }
+            if !seen.insert(r.clone()) {
+                return false;
+            }
+            at = match self.commit(&r) {
+                Some((_, Kind::Commit { prev, .. })) => prev.clone(),
+                _ => None,
+            };
+        }
+        false
     }
 
     /// [`Self::stands_with`] the reader's own starts.

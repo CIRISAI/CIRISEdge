@@ -1001,14 +1001,13 @@ async fn knocks(w: &World, by: &Node, name: &str, now: u64) -> (Node, View) {
     (n, v)
 }
 
-/// Two members each admitted somebody at the same moment. No one head seats both:
-/// the one goes in, the host is told once by name which device waits, and the change
-/// that names both heads lets it in.
+/// Two members each admitted somebody at the same moment. One Commit names both heads
+/// and lets both in; they, and Bob, who was there before, read one key.
 ///
-/// Would catch: a Commit that no store accepts, made at a head that does not seat
-/// its tree; both kept out; a wait nobody hears of, or hears of every round.
+/// Would catch: a Commit that names one head, at which the other newcomer has no
+/// seat, so that no store takes it or one of the two stays out.
 #[tokio::test]
-async fn call_two_admitted_at_once_go_in_one_by_one_and_the_wait_is_told() {
+async fn call_two_admitted_at_once_go_in_together_and_hear_each_other() {
     let w = world();
     let (a, va, others) = in_call(&w, &["bob"]).await;
     let before = call_commits(&w, CALL).len();
@@ -1018,7 +1017,38 @@ async fn call_two_admitted_at_once_go_in_one_by_one_and_the_wait_is_told() {
     note_heads(&[&a, &others[0].0], &[HEAD_B, HEAD_A], &[], 10_000).await;
     let (carol, vc) = knocks(&w, &a, "carol", 10_000).await;
     let (dave, vd) = knocks(&w, &a, "dave", 10_000).await;
+    let told = waits(&a.tick(20_000).await);
+    assert!(told.is_empty(), "nothing waits: {told:?}");
+    assert_eq!(call_commits(&w, CALL).len(), before + 1, "one Commit");
+    assert_eq!(w.last_named_heads(), [HEAD_A, HEAD_B]);
+    for n in [&others[0].0, &carol, &dave] {
+        n.tick(20_000).await;
+    }
+    let seed = seed_of(&va);
+    assert!(seed.is_some());
+    for v in [&others[0].1, &vc, &vd] {
+        assert_eq!(v.borrow().state, CallGroupState::In);
+        assert_eq!(members_of(v), ["alice", "bob", "carol", "dave"]);
+        assert_eq!(seed_of(v), seed);
+    }
+}
 
+/// The heads do not seat Dave, whom one change admits and the other removes: Carol goes
+/// in without him, the host is told once by name which device waits, and the change that
+/// names both heads lets him in.
+///
+/// Would catch: everybody kept out for one; a wait nobody hears of, or hears of every
+/// round.
+#[tokio::test]
+async fn call_a_device_the_heads_do_not_seat_waits_by_name_and_the_rest_go_in() {
+    let w = world();
+    let (a, va, others) = in_call(&w, &["bob"]).await;
+    w.seat_devices(&["alice", "bob", "carol", "dave"]);
+    w.head_without(HEAD_A, &["dave"]);
+    w.head_without(HEAD_B, &["dave"]);
+    note_heads(&[&a, &others[0].0], &[HEAD_A, HEAD_B], &[], 10_000).await;
+    let (carol, vc) = knocks(&w, &a, "carol", 10_000).await;
+    let (dave, vd) = knocks(&w, &a, "dave", 10_000).await;
     let mut told = Vec::new();
     for now in [20_000, 20_001, 30_000] {
         told.extend(waits(&a.tick(now).await));
@@ -1030,10 +1060,6 @@ async fn call_two_admitted_at_once_go_in_one_by_one_and_the_wait_is_told() {
     assert_eq!(told, vec![want], "once");
     assert_eq!(a.wire.counted(MLS_ADD_WAITS_ROSTER_HEADS), 1);
     assert_eq!(members_of(&va), ["alice", "bob", "carol"]);
-    assert_eq!(call_commits(&w, CALL).len(), before + 1);
-    assert!(call_commits(&w, CALL)
-        .iter()
-        .any(|c| c.head == Some(HEAD_A)));
     carol.tick(30_000).await;
     assert_eq!(vc.borrow().state, CallGroupState::In);
     assert_eq!(vd.borrow().state, CallGroupState::Waiting);
@@ -1046,11 +1072,48 @@ async fn call_two_admitted_at_once_go_in_one_by_one_and_the_wait_is_told() {
     assert_eq!(seed_of(&vd), seed_of(&va));
 }
 
-/// Dave is admitted while Carol is removed. The Commit names the head that seats
-/// Dave: it seats Carol too, whose leaf goes all the same.
+/// The heads are read over the rows the Commit names, no more and no fewer. Dave is
+/// seated by neither head, and what seats Carol is only in the past of Dave's package:
+/// the Commit leaves him out, so it does not seat her either, and lets in Erin alone.
+/// Alice signs from a second device, whose row names the head of her key roster.
 ///
-/// Would catch: the lowest head named without a look at whom it seats; a removal
-/// that waits for the two heads to be joined.
+/// Would catch: the package of a device left out still read for the rest, or the row
+/// the signer's voice stands on not read: a Commit that no store then takes.
+#[tokio::test]
+async fn call_the_heads_are_read_over_the_rows_the_commit_names() {
+    let w = world();
+    w.seat_devices(&["alice#2", "carol", "dave", "erin"]);
+    let a = device(&w, "alice#2").await;
+    let va = a.wire.start_call_group(&room(), CALL, NOW).await.unwrap();
+    for head in [HEAD_A, HEAD_B] {
+        w.head_without(head, &["dave"]);
+    }
+    w.seated_by_package_of("carol", "dave");
+    note_heads(&[&a], &[HEAD_A, HEAD_B], &[], 10_000).await;
+    let mut asked = Vec::new();
+    for name in ["carol", "dave", "erin"] {
+        asked.push(knocks(&w, &a, name, 10_000).await);
+    }
+    let told = waits(&a.tick(20_000).await);
+    let left: BTreeSet<String> = told
+        .iter()
+        .map(|c| match c {
+            CommitWaitCause::DeviceNotSeated { device, .. } => device.clone(),
+            other => panic!("only devices wait: {other:?}"),
+        })
+        .collect();
+    assert_eq!(left, names(&["carol", "dave"]));
+    assert_eq!(members_of(&va), ["alice", "erin"]);
+    let (read, named) = w.last_pasts();
+    assert!(named.contains(&sha(b"alice")), "the voice's row is named");
+    assert_eq!(read, named);
+}
+
+/// Dave is admitted while Carol is removed. The one Commit names both heads, lets Dave
+/// in and takes Carol's leaf out.
+///
+/// Would catch: one head named, which does not seat Dave; a removal that waits for
+/// the two heads to be joined.
 #[tokio::test]
 async fn call_somebody_admitted_while_another_is_removed_hears_and_is_heard() {
     let w = world();
@@ -1073,8 +1136,7 @@ async fn call_somebody_admitted_while_another_is_removed_hears_and_is_heard() {
     assert!(seed.is_some());
     assert_eq!(seed_of(&vd), seed, "Dave hears");
     assert_eq!(seed_of(&others[0].1), seed, "and is heard");
-    let named: Vec<_> = call_commits(&w, CALL).iter().map(|c| c.head).collect();
-    assert!(named.contains(&Some(HEAD_B)) && !named.contains(&Some(HEAD_A)));
+    assert_eq!(w.last_named_heads(), [HEAD_A, HEAD_B]);
 }
 
 /// Two versions of the roster made at once state different groups: no Commit, not
@@ -1104,16 +1166,20 @@ async fn call_two_versions_with_different_groups_hold_every_commit_and_say_so() 
     assert_eq!(members_of(&va), ["alice", "bob"]);
 }
 
-fn read_of(heads: &[(u8, Option<u64>, &[&str])], versions: &[(u8, u64, u64)]) -> MlsRosterHeads {
+fn read_of(
+    heads: &[(u8, Option<u64>)],
+    seats: &[&str],
+    versions: &[(u8, u64, u64)],
+) -> MlsRosterHeads {
     MlsRosterHeads {
         heads: heads
             .iter()
-            .map(|(row, gen, seats)| MlsRosterHead {
-                row: RowId([*row; 32]),
-                seats: names(seats),
-                gen: *gen,
+            .map(|&(row, gen)| MlsRosterHead {
+                row: RowId([row; 32]),
+                gen,
             })
             .collect(),
+        seats: names(seats),
         versions: versions
             .iter()
             .map(|&(row, gen, suite)| MlsVersion {
@@ -1129,62 +1195,46 @@ fn names(of: &[&str]) -> BTreeSet<String> {
     of.iter().map(|m| (*m).to_owned()).collect()
 }
 
-/// The order the heads are named in, with room for all of them and for one.
+/// The order the heads are named in, and when none are.
 ///
 /// Would catch: two committers that name the same heads in two orders; a head that
-/// states the group named after one that does not.
+/// states the group named after one that does not; one of two groups picked.
 #[test]
 fn call_heads_are_named_in_one_order() {
-    let rows = |r: Result<heads::Named, CommitWaitCause>| {
-        r.map(|n| n.heads.iter().map(|h| h.0[0]).collect::<Vec<_>>())
+    let rows = |r: Result<Vec<RowId>, CommitWaitCause>| {
+        r.map(|h| h.iter().map(|h| h.0[0]).collect::<Vec<_>>())
     };
     let both = names(&["alice", "bob"]);
-    let none = BTreeSet::new();
-    let all: &[&str] = &["alice", "bob"];
 
     // The highest generation first, then the smallest row, then the plain changes.
-    let read = read_of(
-        &[
-            (1, None, all),
-            (5, Some(2), all),
-            (4, Some(2), all),
-            (2, Some(1), all),
-            (3, None, all),
-        ],
-        &[(4, 2, 77), (5, 2, 77)],
-    );
-    let order = rows(heads::name_heads(&read, &both, &none, true));
-    assert_eq!(order, Ok(vec![4, 5, 2, 1, 3]));
+    let heads = [
+        (1, None),
+        (5, Some(2)),
+        (4, Some(2)),
+        (2, Some(1)),
+        (3, None),
+    ];
+    let one_group = [(4, 2, 77), (5, 2, 77)];
+    let read = read_of(&heads, &["alice", "bob"], &one_group);
     assert_eq!(
-        rows(heads::name_heads(&read, &both, &none, false)),
-        Ok(vec![4])
+        rows(heads::name_heads(&read, &both)),
+        Ok(vec![4, 5, 2, 1, 3])
     );
-
-    // Changes made at once: together they seat everybody, one alone does not.
-    let read = read_of(&[(2, None, &["alice"]), (1, None, &["bob"])], &[(9, 1, 77)]);
+    // Nobody who stays may be without a seat there.
+    let read = read_of(&heads, &["alice"], &one_group);
     assert_eq!(
-        rows(heads::name_heads(&read, &both, &none, true)),
-        Ok(vec![1, 2])
-    );
-    assert_eq!(
-        rows(heads::name_heads(&read, &both, &none, false)),
+        rows(heads::name_heads(&read, &both)),
         Err(CommitWaitCause::MembersNotSeated)
     );
-    // Whom it keeps comes before whom it takes in.
-    let (alice, bob) = (names(&["alice"]), names(&["bob"]));
-    assert_eq!(
-        rows(heads::name_heads(&read, &alice, &bob, false)),
-        Ok(vec![2])
-    );
-
-    // Two groups stated at once: neither, with room for one or for all.
-    let read = read_of(
-        &[(1, Some(1), all), (2, Some(2), all)],
-        &[(1, 1, 77), (2, 2, 77)],
-    );
-    for room_for_all in [true, false] {
+    // Two groups stated at once, by generation or by suite: neither.
+    for other in [(2, 2, 77), (2, 1, 78)] {
+        let read = read_of(
+            &[(1, Some(1)), (2, Some(other.1))],
+            &["alice", "bob"],
+            &[(1, 1, 77), other],
+        );
         assert_eq!(
-            rows(heads::name_heads(&read, &both, &none, room_for_all)),
+            rows(heads::name_heads(&read, &both)),
             Err(CommitWaitCause::VersionsDiffer)
         );
     }

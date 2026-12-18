@@ -1689,6 +1689,13 @@ impl PullBook {
                 }
             }
             Holders::Waiting(kind) => {
+                // A newer ask was wanted while this one was out (a link came
+                // up): this wait is older than that, so it is asked again now
+                // rather than parked on until the backoff (#1165).
+                if std::mem::take(&mut p.holders_due) {
+                    self.ask_holders(&row, out);
+                    return;
+                }
                 if p.holders.is_empty() {
                     p.holders_known = true;
                     self.park(&row, ParkCause::Waiting(kind), ParkAsk::Holders, None, out);

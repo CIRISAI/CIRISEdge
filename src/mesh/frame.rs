@@ -229,6 +229,9 @@ pub enum SealedStatus {
     Held,
     /// The envelope was not taken. Wire byte 2.
     Refused,
+    /// The envelope was not taken: the sending link spent its rate for this
+    /// window. Wire byte 3.
+    RateLimited,
 }
 
 impl SealedStatus {
@@ -237,6 +240,7 @@ impl SealedStatus {
             SealedStatus::Delivered => 0,
             SealedStatus::Held => 1,
             SealedStatus::Refused => 2,
+            SealedStatus::RateLimited => 3,
         }
     }
 
@@ -245,6 +249,7 @@ impl SealedStatus {
             0 => Ok(SealedStatus::Delivered),
             1 => Ok(SealedStatus::Held),
             2 => Ok(SealedStatus::Refused),
+            3 => Ok(SealedStatus::RateLimited),
             _ => Err(DecodeError::BadStatus),
         }
     }
@@ -2044,7 +2049,7 @@ mod tests {
         }
         .encode()
         .unwrap();
-        for bad in 3..=255u8 {
+        for bad in 4..=255u8 {
             let mut b = ack.clone();
             *b.last_mut().unwrap() = bad;
             assert_eq!(Frame::decode(&b), Err(DecodeError::BadStatus));

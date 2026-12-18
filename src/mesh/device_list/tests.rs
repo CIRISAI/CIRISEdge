@@ -109,10 +109,17 @@ fn device_list_frames_read_back_and_other_shapes_do_not() {
         };
         assert_eq!(decode_ask(&encode_ask(&a)), Some(a));
     }
-    assert_eq!(decode_notice(&encode_notice(&person(2))), Some(person(2)));
+    assert_eq!(
+        decode_notice(&encode_notice(&person(2), None)),
+        Some((person(2), None))
+    );
+    assert_eq!(
+        decode_notice(&encode_notice(&person(2), Some([7; 32]))),
+        Some((person(2), Some([7; 32])))
+    );
     let not_a_person = PeerRef::new("someone");
-    assert_eq!(decode_notice(&encode_notice(&not_a_person)), None);
-    assert_eq!(decode_ask(&encode_notice(&person(1))), None);
+    assert_eq!(decode_notice(&encode_notice(&not_a_person, None)), None);
+    assert_eq!(decode_ask(&encode_notice(&person(1), None)), None);
     assert_eq!(decode_ask(b""), None);
     assert_eq!(decode_answer(&empty_answer()), Some(Answer::default()));
     let piece = |total, offset, bytes: &[u8]| Answer {

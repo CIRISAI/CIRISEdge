@@ -642,10 +642,14 @@ impl PersistStore {
 
     /// Cut a withdrawn chunked file's manifest and chunks.
     pub(super) async fn chunk_cut(&self, row: &RowId) -> Result<bool, PortError> {
-        self.engine
-            .cut_withdrawn_file_chunks(&EngineRowId(row.0))
-            .await
-            .map_err(|e| chunk_error(&e))
+        // As the whole-file cut: under the device keys the host reported.
+        let keys = self.reported_keys();
+        ciris_persist::ask::own_copy::with_device_keys(
+            keys,
+            self.engine.cut_withdrawn_file_chunks(&EngineRowId(row.0)),
+        )
+        .await
+        .map_err(|e| chunk_error(&e))
     }
 
     /// A range of a chunked file's plaintext, for `viewer`.

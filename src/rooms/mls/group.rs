@@ -102,6 +102,10 @@ use super::{crypto_panic, CIPHERSUITE, CIPHERSUITE_ID};
 use ciris_crypto::stream_dek::STREAM_DEK_LABEL;
 use ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal;
 
+/// The start of the name a leaf the door has not read is given: a digest of
+/// its bytes follows. Never a key reference, so it seats nobody.
+pub const UNVERIFIED_LEAF: &str = "unverified:";
+
 /// The openmls storage type backing [`LibcruxProvider`]. Named
 /// through the trait so this module does not need a direct
 /// `openmls_memory_storage` dependency line in `Cargo.toml` (the
@@ -1348,7 +1352,11 @@ impl Names {
         {
             return hit.clone();
         }
-        if let Ok((row, _, signer)) = self.door.verified(bytes, DoorAt::Now) {
+        let read = match self.door.verified(bytes, DoorAt::Now) {
+            Ok((row, _, signer)) => Some((row, signer)),
+            Err(_) => self.door.known(bytes),
+        };
+        if let Some((row, signer)) = read {
             let who = LeafWho {
                 device: signer.device,
                 member: row.iss,
@@ -1360,7 +1368,10 @@ impl Names {
             who
         } else {
             use sha2::{Digest, Sha256};
-            let name = format!("unverified:{}", hex::encode(&Sha256::digest(bytes)[..8]));
+            let name = format!(
+                "{UNVERIFIED_LEAF}{}",
+                hex::encode(&Sha256::digest(bytes)[..8])
+            );
             LeafWho {
                 device: name.clone(),
                 member: name,
@@ -1420,6 +1431,15 @@ impl LeafDoorPort for Uncounted {
         DoorRead,
     > {
         self.0.verified(presentation, at)
+    }
+    fn known(
+        &self,
+        presentation: &[u8],
+    ) -> Option<(
+        ciris_verify_core::edition2::VerifiedRow,
+        super::leaf::VouchSigner,
+    )> {
+        self.0.known(presentation)
     }
     #[cfg(test)]
     fn counted(&self, token: &str) -> usize {
@@ -2705,6 +2725,18 @@ impl JoinCandidate {
     #[must_use]
     pub fn joined_tree(&self) -> Vec<String> {
         self.inner.credential_ids()
+    }
+
+    /// The presented vouch of every leaf of the tree the candidate joins: the
+    /// reader presents their rows with that tree, or no leaf of it is vouched
+    /// and the cited Commit stands on nothing.
+    #[must_use]
+    pub fn joined_presentations(&self) -> Vec<LeafPresentation> {
+        self.inner
+            .group
+            .members()
+            .filter_map(|m| presentation_of(&m.credential))
+            .collect()
     }
 
     /// Persist the joined epoch (with the cited row, in one ledger write) and

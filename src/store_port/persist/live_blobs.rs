@@ -603,13 +603,32 @@ async fn store_port_live_blobs_a_withdrawn_file_is_kept_by_its_signer_and_cut_fo
     assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![true]);
 
     // The same withdrawn file IS cut for any other node: the engine's cut
-    // with another node's key takes the bytes.
-    let other = "e".repeat(43);
+    // with another node's key takes the bytes. A real node whose key record
+    // this store holds (the Kernel's erasure reading reads the node's key; one
+    // it cannot read cuts nothing).
+    // The host has reported the device keys this node holds: none of the
+    // author's (persist 63.1: until it reports, a withdrawn copy waits).
+    s.engine
+        .set_local_device_keys(std::collections::BTreeSet::new())
+        .await
+        .expect("keys told");
+    let o = super::live_tests::real_node(0xb7).await;
+    s.put(Arc::from(&o.record[..]), None)
+        .await
+        .expect("the other node's key record");
+    let other = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(o.kid)
+    };
     let cut = match s.engine.backend() {
         ciris_persist::engine::BackendDispatch::Sqlite(b) => {
-            ciris_persist::ask::blobs::cut_if_withdrawn(b.as_ref(), &row_engine(&row), &other)
-                .await
-                .expect("the cut")
+            // Under the reported keys, as the port's own cut runs.
+            ciris_persist::ask::own_copy::with_device_keys(
+                Some(std::collections::BTreeSet::new()),
+                ciris_persist::ask::blobs::cut_if_withdrawn(b.as_ref(), &row_engine(&row), &other),
+            )
+            .await
+            .expect("the cut")
         }
         #[allow(unreachable_patterns)]
         _ => panic!("sqlite backend"),

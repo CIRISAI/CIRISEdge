@@ -706,13 +706,14 @@ impl StrangerGate {
             if let Some(l) = self.lock().links.get_mut(&link) {
                 l.reaches_us = true;
             }
-            // Without its key record and route there is no way to answer: they
-            // go in first, or this row waits with them.
-            if let Some(p) = peer {
-                if !self.store_hello(link, p, false).await {
-                    self.put_back(link);
-                    return None;
-                }
+        }
+        // Without its signer's key record and route, held beside the link
+        // since its hello found no room, a row can neither be read nor
+        // answered: they go in first, or this row waits with them.
+        if let Some(p) = peer {
+            if !self.store_hello(link, p, false).await {
+                self.put_back(link);
+                return None;
             }
         }
         if let Some(p) = self.take_main(link, bytes, &facts).await {

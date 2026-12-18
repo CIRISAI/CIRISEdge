@@ -126,6 +126,8 @@ const SECONDS: Duration = Duration::from_secs(8);
 /// answer to ask number `late` held back until the asker has given up on it.
 struct Recording {
     asks: StdMutex<Vec<Vec<u8>>>,
+    /// The link each ask came on, in the order of `asks`.
+    links: StdMutex<Vec<LinkHandle>>,
     with: Option<(Status, Vec<u8>)>,
     inner: Option<Arc<dyn RequestHandler>>,
     late: usize,
@@ -135,6 +137,7 @@ impl Recording {
     fn answering(status: Status, body: Vec<u8>) -> Arc<Self> {
         Arc::new(Self {
             asks: StdMutex::new(Vec::new()),
+            links: StdMutex::new(Vec::new()),
             with: Some((status, body)),
             inner: None,
             late: 0,
@@ -152,6 +155,7 @@ impl RequestHandler for Recording {
         let n = {
             let mut g = self.asks.lock().unwrap();
             g.push(req.payload.clone());
+            self.links.lock().unwrap().push(req.link);
             g.len()
         };
         if let Some(w) = &self.with {
@@ -450,6 +454,7 @@ async fn device_list_arrives_whole_though_one_answer_is_lost() {
     let mp = start(&w.phone, &[]).await;
     let lossy = Arc::new(Recording {
         asks: StdMutex::new(Vec::new()),
+        links: StdMutex::new(Vec::new()),
         with: None,
         inner: Some(Arc::new(device_list::AskHandler {
             sh: Arc::downgrade(&mp.sh),
@@ -468,11 +473,18 @@ async fn device_list_arrives_whole_though_one_answer_is_lost() {
     })
     .await;
     let asks = lossy.asks();
+    let links = lossy.links.lock().unwrap().clone();
     let words: Vec<_> = asks.iter().map(|a| decode_ask(a)).collect();
+    // The ask whose answer was late, and the next ask: the same ask again,
+    // on whichever link is the peer's now (the place in the list is the
+    // peer's, not a link's). One that started over would ask from the start.
+    let lost = lossy.late - 1;
+    let again = lost + 1;
+    assert!(again < asks.len(), "it asks again: {words:?} on {links:?}");
     assert_eq!(
-        asks[1],
-        asks[2],
-        "the lost answer is asked for again: {words:?}\n{:#?}\n{:#?}",
+        asks[lost],
+        asks[again],
+        "the lost answer is asked for again: {words:?} on {links:?}\n{:#?}\n{:#?}",
         mp.metrics_totals(),
         mc.metrics_totals()
     );
@@ -493,7 +505,7 @@ async fn device_list_notices_in_a_burst_cost_few_asks_and_idle_costs_no_reads() 
                 w.contact.dest,
                 &kid,
                 DEVICE_LIST_NOTICE_KIND,
-                encode_notice(&p()),
+                encode_notice(&p(), None),
                 Duration::from_secs(5),
             )
             .await
@@ -567,7 +579,10 @@ async fn device_list_is_asked_for_by_each_device_of_the_contact() {
     mc.store_changed();
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(!holds(&second, FIRST).await, "nobody passes it on");
+    // Each end holds the other's key: a link either dials is attributed at
+    // both, so P's node tells the device what it owes it.
     know(&second, &w.phone);
+    know(&w.phone, &second);
     learn(&second, &w.phone);
     learn(&w.phone, &second);
     m2.want_peer(&w.phone.me).await.unwrap();
@@ -613,7 +628,7 @@ async fn device_list_notices_of_a_stranger_tell_it_nothing_about_the_person() {
                     contact.dest,
                     &thumbprint_of(&contact.me).unwrap(),
                     DEVICE_LIST_NOTICE_KIND,
-                    encode_notice(&named),
+                    encode_notice(&named, None),
                     Duration::from_secs(10),
                 )
                 .await
@@ -659,7 +674,7 @@ async fn device_list_leaves_an_older_node_alone_after_one_refusal() {
     learn(&w.phone, &w.contact);
     mc.want_peer(&w.phone.me).await.unwrap();
     eventually("each refused once", || async {
-        no_asks.asks().len() == 1 && no_notices.asks().len() == 1
+        !no_asks.asks().is_empty() && !no_notices.asks().is_empty()
     })
     .await;
     assert!(decode_ask(&no_asks.asks()[0]).is_some());
@@ -670,10 +685,15 @@ async fn device_list_leaves_an_older_node_alone_after_one_refusal() {
     mc.store_changed();
     tokio::time::sleep(Duration::from_secs(33)).await;
     assert!(reads() > read, "the row lacking was read");
-    assert_eq!(
-        (no_asks.asks().len(), no_notices.asks().len()),
-        (1, 1),
-        "{:#?}\n{:#?}",
+    // At most once per link: where both ends dialled at once, the link that
+    // stays is a new one and may be asked once more (or not, where it took
+    // over before the first ask).
+    let links = 1 + total(&mc, "mesh_link_superseded");
+    let links = usize::try_from(links).unwrap();
+    let (asks, notices) = (no_asks.asks().len(), no_notices.asks().len());
+    assert!(
+        (1..=links).contains(&asks) && (1..=links).contains(&notices),
+        "asks {asks}, notices {notices}, links {links}\n{:#?}\n{:#?}",
         mp.metrics_totals(),
         mc.metrics_totals()
     );

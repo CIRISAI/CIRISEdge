@@ -2,6 +2,41 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.5.0
+
+### Changed
+- **Calls run on MLS groups, on by default.** Each call is its own MLS group in the room; two people
+  hear each other only inside one call. A ring reaches every device of the person called.
+- **persist v63.2.0** (CIRISKernel kernel-v0.7.14), **CIRISVerify v25.0.0**, **leviculum
+  v0.34.0+ciris.7**. No store migration from 63.1.
+- **Mail:** room bodies (a call's rings, asks and answers) have their own budget per attributed
+  link, 240 a minute, apart from the 20 for other mail. A send refused for the receiver's rate
+  ends `SendOutcome::RateLimited` (ack status byte 3), not `NoRoute`. Hosts match the new
+  variant. A 47.4 peer still answers a rate refusal as before.
+- **Device-list notices** carry the hash of the list they are of; the receiver reads both forms.
+
+### Fixed
+- A call no longer splits when room setup and a few calls fill a link's mail budget.
+- During a fork of a call group no key is given from an undecided branch; once decided, every
+  member on the decided line reads its key (CC 5.1, "A reader's start").
+- A device back after its vouch lapsed renews its leaf by the Update alone, removing nobody.
+- A vouch withdrawn now is read as withdrawn at the door.
+- A withdrawn file's bytes are cut on other nodes (the cut runs under the device keys the host
+  reported to persist).
+- A file pull no longer starts 5 to 10 s late when a link comes up while its holders are asked
+  (#1165).
+- A file that gets nothing gives its slot to one that waits (#1153); a lost want is asked again.
+- A stranger's row goes in with its signer's key record and route, or waits with them.
+- A device-list fetch keeps its place when the same list is noticed again on a new link.
+- A replaced link says its call subscriptions and hello again (#1161).
+- Standing is asked again at the moment an address would go out (#1149).
+
+### Known
+- #1169: a call Welcome can be sealed to a key package the joiner no longer holds (seen once in
+  eleven loaded runs); the joiner is not let in until both leave.
+- #1170: a member who joined on the winning side of a call fork reads the decided key once the
+  Kernel carries the Constitution's ruling; edge already follows it.
+
 ## 47.4.4
 
 ### Fixed

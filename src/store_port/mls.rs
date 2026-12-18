@@ -103,6 +103,17 @@ pub enum MlsVoice {
     Roster(RowId),
 }
 
+impl MlsVoice {
+    /// The row it stands on, which a signed row names.
+    #[must_use]
+    pub const fn row(&self) -> Option<RowId> {
+        match self {
+            Self::Public => None,
+            Self::Private(r) | Self::Roster(r) => Some(*r),
+        }
+    }
+}
+
 /// What the store reads of a signing key, for the next row it signs (CC
 /// 2.6.1.7, CC 5.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,7 +192,7 @@ pub struct CommitDraft {
     pub message: Vec<u8>,
     /// The room's roster head (also for a call group).
     pub head: RowId,
-    /// The room's other roster heads (none before [`MLS_COMMIT_NAMES_ALL_HEADS`]).
+    /// The room's other roster heads: its members are read from them all.
     pub further_heads: Vec<RowId>,
     /// The Commit this one extends (`None` for a group's first).
     pub prev: Option<RowId>,
@@ -629,24 +640,24 @@ pub struct MlsEndsDraft<'a> {
     /// The rows it will name: its roster head, `prev` and `further_prev`, the
     /// KeyPackages it spends and the withdrawals it follows.
     pub parents: &'a [RowId],
+    /// The row its signer's voice stands on (`refs.also.voice`), in its past like
+    /// the others: an end of one of the signer's own devices is there.
+    pub voice: Option<RowId>,
     /// Its instant, POSIX ms.
     pub at_ms: u64,
     /// The presented vouch of every leaf of its tree, with the disclosure.
     pub presented: &'a [Vec<u8>],
 }
 
-/// Whether a Commit row has room for every head of the room's roster. The store's
-/// `CommitFacts` takes one so far: a Commit names the one head that seats everybody
-/// in its tree, and waits where there is none. With this `true` and the rows of
-/// [`CommitDraft::further_heads`] handed on by the adapter, it names them all.
-pub const MLS_COMMIT_NAMES_ALL_HEADS: bool = false;
-
-/// The heads of a room's roster a Commit not placed yet could name.
+/// The heads of a room's roster a Commit not placed yet will name.
 #[derive(Clone, Copy, Debug)]
 pub struct MlsHeadsDraft<'a> {
     /// The roster's heads.
     pub heads: &'a [RowId],
-    /// The other rows the Commit will name: their past is its own too.
+    /// Every other row the Commit will name, and none besides: the Commits it
+    /// extends, the KeyPackages it spends, the withdrawals it follows and the row
+    /// its signer's voice stands on. Their past is its own too, so a row too many or
+    /// too few here reads another roster than the placed Commit has.
     pub past: &'a [RowId],
     /// The members whose seat is asked for.
     pub members: &'a [String],
@@ -663,23 +674,24 @@ pub struct MlsVersion {
     pub suite: u64,
 }
 
-/// One head of a room's roster, as a Commit that names it reads it.
+/// One head of a room's roster.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MlsRosterHead {
     /// The head.
     pub row: RowId,
-    /// Those of the members asked for whom the roster seats there.
-    pub seats: std::collections::BTreeSet<String>,
     /// The generation it states itself; none on a row that only admits or
     /// removes a member.
     pub gen: Option<u64>,
 }
 
-/// The heads of a room's roster, each read by itself.
+/// The heads of a room's roster, as a Commit that names them all reads them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MlsRosterHeads {
     /// The heads asked for.
     pub heads: Vec<MlsRosterHead>,
+    /// Those of the members asked for whom the roster seats at the heads taken
+    /// together.
+    pub seats: std::collections::BTreeSet<String>,
     /// The versions at or under the heads that state the MLS group, those in the
     /// past of another left out: more than one are versions made at once.
     pub versions: Vec<MlsVersion>,

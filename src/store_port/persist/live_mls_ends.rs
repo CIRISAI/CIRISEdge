@@ -19,6 +19,7 @@ async fn draft_ends(
             &w.text,
             MlsEndsDraft {
                 parents,
+                voice: None,
                 at_ms,
                 presented,
             },
@@ -225,6 +226,7 @@ async fn end_device(w: &World, d: &RealNode) {
             revoked_after_ms: None,
             placement: GrantPlacement::Federation,
             trusted_through: &[],
+            cites: &[],
             asserted_at_ms: at,
         },
     )
@@ -246,25 +248,52 @@ async fn ends_rows_a_device_whose_key_was_ended_holds_no_seat() {
     assert_eq!(w_seated(&w, &w.a.key).await, MlsRead::Answer(true));
 }
 
+/// A committer is given the rows that ended a key. A Commit on `c` that names
+/// them is over that device's vouch (`gone`) and no other; one that does not is
+/// over none.
+async fn only_the_ended_key(
+    w: &World,
+    st: &MlsState,
+    c: RowId,
+    presented: &[Vec<u8>],
+    gone: (RowId, &str),
+) {
+    let mut parents = vec![w.head, c];
+    assert_eq!(
+        draft_ends(w, &parents, now_ms(), presented).await,
+        MlsRead::Answer(vec![]),
+        "not in its past"
+    );
+    let MlsRead::Answer(rows) =
+        w.p.store
+            .mls_uncited_key_endings(&w.text, MlsGroupSel::Chat, &[], MlsTrees::Stated(st))
+            .await
+            .unwrap()
+    else {
+        panic!("every row is held");
+    };
+    assert!(!rows.is_empty(), "the rows to name");
+    parents.extend(rows);
+    let MlsRead::Answer(ends) = draft_ends(w, &parents, now_ms(), presented).await else {
+        panic!("every row is held");
+    };
+    let ends: Vec<_> = ends
+        .iter()
+        .map(|e| (e.vouch, e.device.as_str(), e.how))
+        .collect();
+    assert_eq!(ends, [(gone.0, gone.1, MlsEndHow::KeyEnded)]);
+}
+
 /// The store's one reading of ended vouches names each device's own, so a
-/// committer drops that leaf alone. Waits on the next persist rev.
+/// committer drops that leaf alone.
 #[tokio::test]
-#[ignore = "waits on the next persist rev"]
 async fn ends_rows_a_vouch_whose_signers_key_was_ended_is_at_its_end() {
     let w = world(0xbc).await;
     let (d, sd, _) = second_device(&w, 0xc3).await;
-    let (p, v, c, _) = in_a_tree(&w, &sd).await;
+    let (p, v, c, st) = in_a_tree(&w, &sd).await;
     let (mine, _) = vouch(&w, &w.sa, [0x77; 32], now_ms() - 1_000, now_ms() + DAY).await;
     end_device(&w, &d).await;
-    assert_eq!(
-        draft_ends(&w, &[w.head, c], now_ms(), &[p, mine]).await,
-        MlsRead::Answer(vec![MlsVouchEnd {
-            vouch: v,
-            device: d.key.clone(),
-            how: MlsEndHow::KeyEnded,
-            by: None,
-        }])
-    );
+    only_the_ended_key(&w, &st, c, &[p, mine], (v, &d.key)).await;
 }
 
 /// "A Commit that does not have it in its past is read as before": a Commit
@@ -416,26 +445,17 @@ async fn evict_by_count(w: &World, d: &RealNode, d_row: RowId, e: &RealNode) {
 /// that device's vouch, and no other, at its end. Would catch: a key's own
 /// revocation read as the only end of a key.
 #[tokio::test]
-#[ignore = "waits on the next persist rev"]
 async fn ends_rows_a_vouch_of_a_device_its_person_removed_is_at_its_end() {
     let w = world(0xc8).await;
     let (d, sd, d_row) = second_device(&w, 0xcf).await;
     let e = real_node_as(0xd1, "user").await;
-    let (p, v, c, _) = in_a_tree(&w, &sd).await;
+    let (p, v, c, st) = in_a_tree(&w, &sd).await;
     let (mine, _) = vouch(&w, &w.sa, [0x77; 32], now_ms() - 1_000, now_ms() + DAY).await;
     evict_by_count(&w, &d, d_row, &e).await;
     assert_eq!(w_seated(&w, &d.key).await, MlsRead::Answer(false), "landed");
     assert_eq!(w_seated(&w, &e.key).await, MlsRead::Answer(true));
     assert_eq!(w_seated(&w, &w.a.key).await, MlsRead::Answer(true));
-    assert_eq!(
-        draft_ends(&w, &[w.head, c], now_ms(), &[p, mine]).await,
-        MlsRead::Answer(vec![MlsVouchEnd {
-            vouch: v,
-            device: d.key.clone(),
-            how: MlsEndHow::KeyEnded,
-            by: None,
-        }])
-    );
+    only_the_ended_key(&w, &st, c, &[p, mine], (v, &d.key)).await;
 }
 
 /// Only the key that signed a vouch withdraws it: the first key of a person

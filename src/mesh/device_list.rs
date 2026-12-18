@@ -210,18 +210,22 @@ pub fn decode_ask(payload: &[u8]) -> Option<Ask> {
 
 /// The payload of a notice.
 #[must_use]
-pub fn encode_notice(person: &PeerRef) -> Vec<u8> {
-    cde::encode(&Value::Array(vec![Value::Text(person.0.to_string())]))
+pub fn encode_notice(person: &PeerRef, list: Option<[u8; 32]>) -> Vec<u8> {
+    cde::encode(&Value::Array(vec![
+        Value::Text(person.0.to_string()),
+        opt32(list),
+    ]))
 }
 
 /// The person a notice names; `None` for any other shape.
 #[must_use]
-pub fn decode_notice(payload: &[u8]) -> Option<PeerRef> {
+pub fn decode_notice(payload: &[u8]) -> Option<(PeerRef, Option<[u8; 32]>)> {
     let Value::Array(a) = cde::decode(payload).ok()? else {
         return None;
     };
     match a.as_slice() {
-        [Value::Text(person)] => read_person(person),
+        [Value::Text(person)] => Some((read_person(person)?, None)),
+        [Value::Text(person), list] => Some((read_person(person)?, read_opt32(list).ok()?)),
         _ => None,
     }
 }
@@ -369,7 +373,10 @@ impl Assembler {
 }
 
 /// The hash of a whole list: every row with the ids of its held statements.
-async fn list_hash(store: &dyn StorePort, rows: &[RowId]) -> Result<[u8; 32], PortError> {
+pub(crate) async fn list_hash(
+    store: &dyn StorePort,
+    rows: &[RowId],
+) -> Result<[u8; 32], PortError> {
     let mut h = Sha256::new();
     h.update(b"ciris-edge device list v1");
     for row in rows {

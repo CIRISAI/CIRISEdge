@@ -164,6 +164,7 @@ impl Town {
             head: &self.head.0,
             // P has one key, so its own list begins and ends at its record.
             voice: &row(&self.keys[1]).0,
+            voice_cites: &[],
             trusted_through: &[],
         };
         let at = self.base + 3_000;
@@ -248,6 +249,7 @@ fn revocation(key: &str) -> KeyRevocation<'_> {
         revoked_after_ms: None,
         placement: GrantPlacement::Federation,
         trusted_through: &[],
+        cites: &[],
         asserted_at_ms: now_ms(),
     }
 }
@@ -467,6 +469,9 @@ async fn persist_adapter_reads_what_the_limit_on_strangers_rows_asks() {
     let at = since(&a.key).await.expect("held now");
     let now = i64::try_from(now_ms()).unwrap();
     assert!((now - 60_000..=now).contains(&at), "{at} at {now}");
+    // This node is P's (bound at `self`): a row addressed to P is held only
+    // by P's nodes and the signer's (CC 6.1.9).
+    bind_at(store, &p, &nb, &BindingScope::SelfScope).await;
     address_to(store, &a, &na, &p.key).await;
     let mut signers = Vec::new();
     for i in store.since(None, 1000).await.unwrap().items {
@@ -474,6 +479,14 @@ async fn persist_adapter_reads_what_the_limit_on_strangers_rows_asks() {
         let facts = store.stranger_facts(&bytes).expect("a row");
         let names = store.row_facts(&bytes).unwrap().names;
         if facts.everyone || !names.iter().any(|n| **n == *p.key) {
+            continue;
+        }
+        // This node's own binding by its person is not the request.
+        if facts
+            .signed_by
+            .as_ref()
+            .is_some_and(|k| [&p.key, &nb.key].contains(&&k.to_string()))
+        {
             continue;
         }
         assert_eq!((facts.room, facts.cuts, facts.rule), (None, false, true));
@@ -484,10 +497,12 @@ async fn persist_adapter_reads_what_the_limit_on_strangers_rows_asks() {
     let mut want = vec![a.key.clone(), na.key.clone()];
     want.sort();
     assert_eq!(signers, want, "the two voices of the request");
-    // The binding names its owner's key record.
-    let naming = store.signers_naming(&RowId(row(&a.record).0)).await;
+    // A held row that names another is found with the key that signed it:
+    // this node's occurrence names its key record. (An owner binding, the
+    // addressed one too, names no row.)
+    let naming = store.signers_naming(&RowId(row(&nb.record).0)).await;
     let naming: Vec<String> = naming.unwrap().iter().map(|k| k.0.to_string()).collect();
-    assert!(naming.contains(&a.key), "{naming:?}");
+    assert_eq!(naming, vec![nb.key.clone()], "its occurrence's signer");
 }
 
 /// The bytes a SQLite database takes: the pages its last commit states, read

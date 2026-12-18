@@ -71,11 +71,41 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: test
+      # The real-node link tests run on their own (CIRISEdge#1171): they bring
+      # up two real stores and a link with a 15 s handshake, and with the rest
+      # of the suite running beside them a debug build starves that handshake.
+      # Their deadlines are not moved; they get the machine.
       - name: cargo test --lib
-        run: cargo test --lib --features "transport-reticulum mesh-harness test-anchor"
+        run: >-
+          cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
+          --skip node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
+          --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
+          --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
+          --skip persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+      - name: cargo test --lib (real-node link tests, alone)
+        run: >-
+          cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
+          --test-threads 1
+          node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
+          node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
+          node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
+          persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
       # A build without the MLS room and call groups stays a supported one.
       - name: cargo test --lib (no rooms-mls)
-        run: cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor"
+        run: >-
+          cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
+          --skip node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
+          --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
+          --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
+          --skip persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+      - name: cargo test --lib (no rooms-mls, real-node link tests, alone)
+        run: >-
+          cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
+          --test-threads 1
+          node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
+          node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
+          node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
+          persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
 
   license-audit:
     name: cargo deny (license + advisories)

@@ -80,7 +80,9 @@ const GEN: u64 = 0;
 fn room_voice<'a>(v: &MlsVoice, vd: Option<&'a [u8; 32]>) -> RoomVoice<'a> {
     match (v, vd) {
         (MlsVoice::Private(_), Some(h)) => RoomVoice::Private(h),
-        (MlsVoice::Roster(_), Some(h)) => RoomVoice::Roster(h),
+        // The answers its place landed through are not cited yet: a place that
+        // landed by a window is read as at its own past only (CIRISEdge#1168).
+        (MlsVoice::Roster(_), Some(h)) => RoomVoice::Roster(h, &[]),
         _ => RoomVoice::Public,
     }
 }
@@ -172,7 +174,13 @@ impl PersistStore {
         let dir = self.dir();
         // Not `party::bound_identity`: it reads a seat that waits on a row as
         // no seat, and the key would then sign as itself.
-        let identity = match ciris_persist::ask::seats::person_of_key(dir.as_ref(), &key).await {
+        let identity = match ciris_persist::ask::seats::person_of_key(
+            dir.as_ref(),
+            &key,
+            ciris_persist::ask::seats::Reader::Everyone,
+        )
+        .await
+        {
             Ok(person) => person.unwrap_or_else(|| key.clone()),
             // No roster read here decides the key: it signs as itself.
             Err(AskError::Undecided { .. } | AskError::UndecidedAt { .. }) => key.clone(),
@@ -183,7 +191,7 @@ impl PersistStore {
             .mls_signer_voice(&key)
             .await
             .map_err(unavailable)?
-            .map(|r| RowId(r.0));
+            .map(|r| RowId(r.head));
         Ok(MlsSignerSeat { identity, head })
     }
 
@@ -244,11 +252,8 @@ impl PersistStore {
         pen: &MlsPen,
         req: &CommitDraft,
     ) -> Result<MlsDraft, PortError> {
-        if !req.further_heads.is_empty() {
-            // Never a Commit that says less than it was asked to.
-            return Err(unavailable("a Commit row names one roster head"));
-        }
         let head = req.head.0;
+        let further_heads: Vec<[u8; 32]> = req.further_heads.iter().map(|r| r.0).collect();
         let prev = req.prev.map(|r| r.0);
         let further: Vec<[u8; 32]> = req.further_prev.iter().map(|r| r.0).collect();
         let spends: Vec<[u8; 32]> = req.spends.iter().map(|r| r.0).collect();
@@ -258,6 +263,7 @@ impl PersistStore {
             room: room_of(&req.room),
             message: &req.message,
             head: &head,
+            further_heads: &further_heads,
             prev: prev.as_ref(),
             further_prev: &further,
             spends: &spends,
@@ -810,9 +816,14 @@ impl PersistStore {
         if !matches!(first, Err(MlsDoorRead::Waits)) || device == stated.iss {
             return Ok(first);
         }
-        let devices = devices_of(dir.as_ref(), &stated.iss, true)
-            .await
-            .map_err(unavailable)?;
+        let devices = devices_of(
+            dir.as_ref(),
+            &stated.iss,
+            true,
+            ciris_persist::ask::seats::Reader::Everyone,
+        )
+        .await
+        .map_err(unavailable)?;
         for occurrence in devices
             .iter()
             .filter(|d| d.key == device)
@@ -915,12 +926,19 @@ impl PersistStore {
             }
             MlsDoorAt::Now(ms) => {
                 // Now: the withdrawals this node holds of the vouch, read as
-                // the past of a draft naming the vouch and each of them.
+                // the past of a draft naming the vouch, each of them and the
+                // room's roster heads (the seat the vouch is live from is in
+                // a head's past; without it the vouch is never live, so never
+                // read as withdrawn).
                 let mut parents = vec![vouch];
                 match ciris_persist::ask::withdrawals::withdrawals_naming(dir.as_ref(), &vouch)
                     .await
                 {
                     Ok(w) => parents.extend(w.iter().map(|r| r.id)),
+                    Err(e) => return Err(unavailable(e)),
+                }
+                match ciris_persist::ask::seats::roster_heads(dir.as_ref(), &gid).await {
+                    Ok(h) => parents.extend(h.heads),
                     Err(e) => return Err(unavailable(e)),
                 }
                 parents.sort();
@@ -1014,7 +1032,12 @@ impl PersistStore {
         commit: MlsEndsDraft<'_>,
     ) -> Result<MlsRead<Vec<MlsVouchEnd>>, PortError> {
         let gid = Self::mls_room(room)?;
-        let parents: Vec<EngineRowId> = commit.parents.iter().map(|r| EngineRowId(r.0)).collect();
+        let parents: Vec<EngineRowId> = commit
+            .parents
+            .iter()
+            .chain(&commit.voice)
+            .map(|r| EngineRowId(r.0))
+            .collect();
         let at_ms = i64::try_from(commit.at_ms).unwrap_or(i64::MAX);
         let mut ask = Vec::with_capacity(commit.presented.len());
         for p in commit.presented {
@@ -1036,6 +1059,9 @@ impl PersistStore {
                                 self.held_withdrawal(&e.vouch, &e.signer).await?
                             }
                             VouchEndHow::Lapsed => None,
+                            // The key's own revocation; none for a removal
+                            // from its person's list.
+                            VouchEndHow::KeyEnded => e.by.map(|r| RowId(r.0)),
                         };
                         out.push(MlsVouchEnd {
                             vouch: RowId(e.vouch.0),
@@ -1043,6 +1069,7 @@ impl PersistStore {
                             how: match e.how {
                                 VouchEndHow::Withdrawn => MlsEndHow::Withdrawn,
                                 VouchEndHow::Lapsed => MlsEndHow::Lapsed,
+                                VouchEndHow::KeyEnded => MlsEndHow::KeyEnded,
                             },
                             by,
                         });
@@ -1113,17 +1140,22 @@ impl PersistStore {
         )
     }
 
-    /// Each head by the crate's own reading of a Commit's members
-    /// (`seat::members_at`), over the past a Commit naming it and `ask.past` has.
+    /// The heads by the crate's own reading of a Commit's members
+    /// (`seat::members_at`), over the past a Commit naming them and `ask.past` has.
+    /// The same steps as the crate takes for a placed Commit
+    /// (`mls::members_for_commit`), which asks by the Commit's row and so cannot be
+    /// asked here: the roster at the heads, less the keys revoked in that past, read as
+    /// persons, less the nodes.
     pub(super) async fn mls_roster_heads_impl(
         &self,
         room: &str,
         ask: MlsHeadsDraft<'_>,
     ) -> Result<MlsRead<MlsRosterHeads>, PortError> {
         use ciris_persist::present::k5::cut::CutSpec as _;
+        use ciris_persist::present::k5::graph::Graph;
         use ciris_persist::present::k5::key_end;
-        use ciris_persist::present::k5::layers::Past;
-        use ciris_persist::present::k5::seat::{self, Obj, Persons};
+        use ciris_persist::present::k5::layers::{Concluded, Past};
+        use ciris_persist::present::k5::seat::{self, Obj, Persons, Seats};
 
         let gid = Self::mls_room(room)?;
         let engine = |r: &RowId| EngineRowId(r.0);
@@ -1148,9 +1180,13 @@ impl PersistStore {
         Ok(cr.ask(|c, spec, law| {
             let g = &c.g;
             let concluded = |q: &usize| c.cs().binary_search(q).is_ok();
+            // A row the Commit names that is not held: the placed Commit waits on it.
+            if let Some(r) = ask.past.iter().find(|&r| g.idx(&engine(r)).is_none()) {
+                return MlsRead::Waits(*r);
+            }
             // The concluded rows at and under row `i`.
             let under = |i: usize| g.ancestors(i).iter().chain([i]).filter(concluded);
-            let beside: std::collections::BTreeSet<usize> = ask
+            let mut at: std::collections::BTreeSet<usize> = ask
                 .past
                 .iter()
                 .filter_map(|r| g.idx(&engine(r)))
@@ -1158,35 +1194,41 @@ impl PersistStore {
                 .collect();
             let mut out = MlsRosterHeads::default();
             let mut versions: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+            let mut last = None;
             for head in ask.heads {
                 let id = engine(head);
                 let Some(i) = g.idx(&id).filter(concluded) else {
                     return MlsRead::Waits(*head);
                 };
-                let mut at = beside.clone();
                 at.extend(under(i));
-                let at: Vec<usize> = at.into_iter().collect();
-                let past = Past::new(g, i, &at);
-                let ids = [id];
-                let mut roster = seat::members_at(&past, law, spec, &obj, &ids, "member");
-                roster.extend(seat::members_at(&past, law, spec, &obj, &ids, seat::AGENT));
-                let gone = key_end::revoked_among(c, &roster, &at);
-                roster.retain(|k| !gone.contains(k));
-                let rows: Vec<&PRow> = at.iter().map(|&q| g.row(q)).collect();
-                let keys = spec.key_view().unwrap_or(key_end::none());
-                let persons = Persons::over(&rows, law, spec, None, keys).base(&roster);
                 versions.extend(under(i).filter(|&q| stated.contains_key(&g.row(q).id)));
                 out.heads.push(MlsRosterHead {
                     row: *head,
-                    seats: ask
-                        .members
-                        .iter()
-                        .filter(|m| persons.contains(*m))
-                        .cloned()
-                        .collect(),
                     gen: stated.get(&id).map(|(gen, _)| *gen),
                 });
+                last = last.max(Some(i));
             }
+            let Some(last) = last else {
+                return MlsRead::Answer(out);
+            };
+            let at: Vec<usize> = at.into_iter().collect();
+            let past = Past::new(g, last, &at);
+            let ids: Vec<EngineRowId> = ask.heads.iter().map(engine).collect();
+            let mut roster = seat::members_at(&past, law, spec, &obj, &ids, "member");
+            roster.extend(seat::members_at(&past, law, spec, &obj, &ids, seat::AGENT));
+            let gone = key_end::revoked_among(c, &roster, &at);
+            roster.retain(|k| !gone.contains(k));
+            let rows: Vec<&PRow> = at.iter().map(|&q| g.row(q)).collect();
+            let keys = spec.key_view().unwrap_or(key_end::none());
+            let persons = Persons::over(&rows, law, spec, None, keys).base(&roster);
+            let sub = Concluded::with(Graph::new(rows.iter().copied()), None);
+            let nodes = Seats::new(&sub, law, spec, None).holders(seat::NODE, &obj, None);
+            out.seats = ask
+                .members
+                .iter()
+                .filter(|m| persons.contains(*m) && !nodes.contains(*m))
+                .cloned()
+                .collect();
             out.versions = versions
                 .iter()
                 .filter(|&&v| !versions.iter().any(|&o| o != v && g.in_past(v, o)))
@@ -1203,6 +1245,31 @@ impl PersistStore {
         }))
     }
 
+    pub(super) async fn mls_uncited_key_endings_impl(
+        &self,
+        room: &str,
+        group: MlsGroupSel,
+        adds: &[String],
+        trees: MlsTrees<'_>,
+    ) -> Result<MlsRead<Vec<RowId>>, PortError> {
+        let gid = Self::mls_room(room)?;
+        let owned = stated(trees);
+        let sel = match &group {
+            MlsGroupSel::Chat => MlsGroup::Chat { gen: GEN },
+            MlsGroupSel::Of(id) => MlsGroup::Of(id),
+        };
+        read(
+            self.engine
+                .mls_uncited_key_endings(&gid, adds, sel, trees_of(trees, owned.as_ref()))
+                .await
+                .map(|ends| {
+                    let rows: std::collections::BTreeSet<[u8; 32]> =
+                        ends.iter().flat_map(|e| &e.cite).map(|r| r.0).collect();
+                    rows.into_iter().map(RowId).collect()
+                }),
+        )
+    }
+
     pub(super) async fn mls_device_seated_impl(
         &self,
         room: &str,
@@ -1212,6 +1279,26 @@ impl PersistStore {
         let kid = ciris_verify_core::edition2::identity_ref_thumbprint(device)
             .ok_or_else(|| unavailable("the device is not a key reference"))?;
         match self.room_member_impl(&gid, &kid).await? {
+            // The person holds the seat; the device leafs for it only while it
+            // is on the person's list now. A removal keeps the person's seat
+            // (Kernel R3a), never the removed key's place in a group: a
+            // Welcome to it would hand the group's key to a removed phone.
+            crate::store_port::RoomMember::Member { identity, .. } if identity != device => {
+                let dir = self.dir();
+                let devices = ciris_persist::ask::seats::devices_of(
+                    dir.as_ref(),
+                    &identity,
+                    false,
+                    ciris_persist::ask::seats::Reader::Everyone,
+                )
+                .await;
+                match devices {
+                    Ok(ds) => Ok(MlsRead::Answer(
+                        ds.iter().any(|d| d.live && d.key == device),
+                    )),
+                    Err(e) => Err(unavailable(e)),
+                }
+            }
             crate::store_port::RoomMember::Member { .. } => Ok(MlsRead::Answer(true)),
             crate::store_port::RoomMember::NotMember => Ok(MlsRead::Answer(false)),
             crate::store_port::RoomMember::Waiting(_) => {
