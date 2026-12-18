@@ -2605,6 +2605,10 @@ impl MlsWire {
             leaves,
             vouches = state.vouches.len(),
             unmapped,
+            tree = ?candidate.joined_tree(),
+            vouch_rows = ?state.vouches.iter().map(|r| hex::encode(&r.0[..4])).collect::<Vec<_>>(),
+            trees = state.trees.len(),
+            me = ?state.me,
             "mls: a Welcome's tree is presented with its vouches"
         );
         // A leaf whose vouch row cannot be named yet: judged once it can,
@@ -3096,10 +3100,23 @@ impl MlsWire {
             .await
         {
             Ok(MlsRead::Answer(true)) => None,
-            Ok(MlsRead::Answer(false)) => Some(self.welcome_outcome(Outcome::Refused {
-                token: MLS_WELCOME_DOES_NOT_COUNT,
-                again: false,
-            })),
+            Ok(MlsRead::Answer(false)) => Some({
+                tracing::info!(
+                    welcome = %hex::encode(&w.row.0[..4]),
+                    commit = %hex::encode(&w.commit.0[..4]),
+                    joiner = %w.joiner,
+                    trees = ?state
+                        .trees
+                        .iter()
+                        .map(|(r, ks)| (hex::encode(&r.0[..4]), ks.clone()))
+                        .collect::<Vec<_>>(),
+                    "mls: the store says a Welcome does not count"
+                );
+                self.welcome_outcome(Outcome::Refused {
+                    token: MLS_WELCOME_DOES_NOT_COUNT,
+                    again: false,
+                })
+            }),
             Ok(MlsRead::Waits(_)) => Some(WelcomeRead::Later(Some(MLS_WELCOME_WAITS_COUNT))),
             Err(_) => {
                 self.bump(MLS_WIRE_STORE_UNAVAILABLE);
