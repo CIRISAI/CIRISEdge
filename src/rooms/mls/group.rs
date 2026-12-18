@@ -2707,6 +2707,18 @@ impl JoinCandidate {
         self.inner.credential_ids()
     }
 
+    /// The presented vouch of every leaf of the tree the candidate joins: the
+    /// reader presents their rows with that tree, or no leaf of it is vouched
+    /// and the cited Commit stands on nothing.
+    #[must_use]
+    pub fn joined_presentations(&self) -> Vec<LeafPresentation> {
+        self.inner
+            .group
+            .members()
+            .filter_map(|m| presentation_of(&m.credential))
+            .collect()
+    }
+
     /// Persist the joined epoch (with the cited row, in one ledger write) and
     /// hand out the group. The same ordering as `create`: a group that exists
     /// only in RAM is membership the node loses on restart while its peers

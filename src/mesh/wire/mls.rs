@@ -3161,6 +3161,15 @@ impl MlsWire {
                 // stated does not stand, Kernel 0.6.22 `Stands::core`).
                 let mut state = self.room_state(rt, room).await;
                 state.trees.insert(w.commit, candidate.joined_tree());
+                // The tree's vouches are presented with it. A device that holds
+                // no group of the room yet presents none of its own, and a tree
+                // with no vouch presented stands on nothing: the Welcome would
+                // not count (a joiner in a private room it was invited into).
+                for p in candidate.joined_presentations() {
+                    if let Some(row) = self.vouch_row_of(rt, &p).await {
+                        state.vouches.insert(row);
+                    }
+                }
                 if let Some(read) = self.welcome_not_counted(w, &state).await {
                     return read;
                 }
