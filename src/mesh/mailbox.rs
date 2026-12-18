@@ -110,6 +110,10 @@ pub enum SendOutcome {
     Expired,
     /// No link would take it, or the core is full.
     NoRoute,
+    /// The links that answer for the recipient refused it for their rate:
+    /// the recipient is there. Sending again after the rate window
+    /// (`MailboxConfig::window_ms`, at most) may be taken.
+    RateLimited,
     /// The send itself is out of range (empty, over `MAX_SEALED_LEN`, or a
     /// lifetime of zero or over `MAX_SEALED_TTL_S`). Sending it again unchanged
     /// gets the same answer.
@@ -135,6 +139,11 @@ pub struct MailboxConfig {
     pub max_hold_ms: u64,
     /// Most envelopes accepted from one link per window. Default 20.
     pub per_link_per_window: u32,
+    /// Most `RoomBody` envelopes accepted from one attributed link per window,
+    /// counted apart from `per_link_per_window`. A room body is never held, and
+    /// a call's words (rings, asks, answers) travel in it: they must not wait
+    /// behind a link's other mail. Default 240.
+    pub room_body_per_link_per_window: u32,
     /// The rate window, in milliseconds. Default 60 000.
     pub window_ms: u64,
     /// How many envelope ids are remembered for duplicate suppression. An id
@@ -182,6 +191,7 @@ impl Default for MailboxConfig {
             max_recipients_tracked: 8_192,
             max_hold_ms: 7_200_000,
             per_link_per_window: 20,
+            room_body_per_link_per_window: 240,
             window_ms: 60_000,
             seen_ids: 32_768,
             max_outstanding: 64,
@@ -448,6 +458,8 @@ struct LinkState {
     member_of: HashMap<[u8; RECIPIENT_LEN], Membership>,
     window_start: u64,
     window_count: u32,
+    /// Room bodies charged in this window (`room_body_per_link_per_window`).
+    room_window_count: u32,
 }
 
 struct Held {
@@ -481,6 +493,9 @@ struct Out {
     /// The links this envelope is out on, awaiting an ack. Empty when it is
     /// waiting for a link. Holds more than one only for a `RoomBody`.
     currents: Vec<Current>,
+    /// A link refused it for its rate: with no other link, the outcome is
+    /// `RateLimited`, not `NoRoute`.
+    limited: bool,
 }
 
 /// The fields of an arriving `Sealed` other than its bytes.
@@ -914,6 +929,7 @@ impl Mailbox {
                 member_of: HashMap::new(),
                 window_start: now,
                 window_count: 0,
+                room_window_count: 0,
             },
         );
     }
@@ -939,6 +955,7 @@ impl Mailbox {
                 member_of: HashMap::new(),
                 window_start: now,
                 window_count: 0,
+                room_window_count: 0,
             },
         );
         self.sync_link(link, out);
@@ -1094,7 +1111,13 @@ impl Mailbox {
 
     /// Charge one envelope to a link's budget and the node's. Returns the
     /// token of the refusal when a budget is spent.
-    fn charge(&mut self, link: LinkHandle, stranger: bool, now: u64) -> Option<&'static str> {
+    fn charge(
+        &mut self,
+        link: LinkHandle,
+        stranger: bool,
+        scope: SealedScope,
+        now: u64,
+    ) -> Option<&'static str> {
         let window_ms = self.cfg.window_ms;
         let Some(ls) = self.links.get_mut(&link) else {
             return Some(TOKEN_UNATTRIBUTED_LINK);
@@ -1102,6 +1125,14 @@ impl Mailbox {
         if now.saturating_sub(ls.window_start) >= window_ms {
             ls.window_start = now;
             ls.window_count = 0;
+            ls.room_window_count = 0;
+        }
+        if !stranger && scope == SealedScope::RoomBody {
+            if ls.room_window_count >= self.cfg.room_body_per_link_per_window {
+                return Some(TOKEN_RATE_LIMITED);
+            }
+            ls.room_window_count = ls.room_window_count.saturating_add(1);
+            return None;
         }
         if stranger {
             if now.saturating_sub(self.node_window_start) >= window_ms {
@@ -1138,9 +1169,13 @@ impl Mailbox {
             scope,
         } = head;
         // 1. The rate, charged before anything else.
-        if let Some(token) = self.charge(link, stranger, now) {
+        if let Some(token) = self.charge(link, stranger, scope, now) {
             count(out, token);
-            refuse(out, link, id, stranger);
+            if token == TOKEN_RATE_LIMITED {
+                ack(out, link, id, SealedStatus::RateLimited);
+            } else {
+                refuse(out, link, id, stranger);
+            }
             return;
         }
         // 2. A stranger may hand in only a fresh `Stranger` envelope.
@@ -1385,9 +1420,10 @@ impl Mailbox {
                 match status {
                     SealedStatus::Delivered => self.finish_out(id, SendOutcome::Delivered, out),
                     SealedStatus::Held => self.finish_out(id, SendOutcome::Held, out),
-                    SealedStatus::Refused => {
+                    SealedStatus::Refused | SealedStatus::RateLimited => {
                         let emptied = self.outs.iter_mut().find(|o| o.id == id).is_some_and(|o| {
                             o.currents.retain(|c| c.link != link);
+                            o.limited |= status == SealedStatus::RateLimited;
                             o.currents.is_empty()
                         });
                         if emptied {
@@ -1484,6 +1520,7 @@ impl Mailbox {
             scope,
             tried: Vec::new(),
             currents: Vec::new(),
+            limited: false,
         });
         self.route_out(id, now, out);
     }
@@ -1544,11 +1581,18 @@ impl Mailbox {
             }
         }
         if targets.is_empty() {
+            let ended = if o.limited {
+                SendOutcome::RateLimited
+            } else {
+                SendOutcome::NoRoute
+            };
             if room {
-                count(out, TOKEN_ROOM_BODY_NO_ROUTE);
-                self.finish_out(id, SendOutcome::NoRoute, out);
+                if !o.limited {
+                    count(out, TOKEN_ROOM_BODY_NO_ROUTE);
+                }
+                self.finish_out(id, ended, out);
             } else if !o.tried.is_empty() {
-                self.finish_out(id, SendOutcome::NoRoute, out);
+                self.finish_out(id, ended, out);
             }
             // Otherwise it waits for a forwarder to appear.
             return;
@@ -1780,7 +1824,7 @@ mod tests {
             assert_eq!(acks(&a), vec![(L1, SealedStatus::Held)]);
         }
         let a = feed(&mut m, L1, &sealed(3, 7, 60, 0, 5), 20);
-        assert_eq!(acks(&a), vec![(L1, SealedStatus::Refused)]);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::RateLimited)]);
         assert_eq!(counts(&a, TOKEN_RATE_LIMITED), 1);
         assert_eq!(m.held_for(&rid(7)).len(), 3);
         // A duplicate of a known id is charged too.
@@ -1804,7 +1848,7 @@ mod tests {
         attr(&mut m, L2, false, 0);
         feed(&mut m, L1, &sealed(1, 7, 60, 0, 5), 1);
         let a = feed(&mut m, L1, &sealed(2, 7, 60, 0, 5), 2);
-        assert_eq!(acks(&a), vec![(L1, SealedStatus::Refused)]);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::RateLimited)]);
         let a = feed(&mut m, L2, &sealed(3, 7, 60, 0, 5), 3);
         assert_eq!(acks(&a), vec![(L2, SealedStatus::Held)]);
     }
@@ -2737,6 +2781,57 @@ mod tests {
         );
         let a = feed(&mut m, L1, &ack_frame(1, SealedStatus::Delivered), 7);
         assert_eq!(outcomes(&a), vec![SendOutcome::Delivered]);
+    }
+
+    /// Catches a call's words refused behind a link's other mail: a node that
+    /// founds a room or adds a contact spends a link's envelope budget, and the
+    /// rings, asks and answers of the calls that follow must still arrive. Room
+    /// bodies from an attributed link are counted apart, and are bounded too.
+    #[test]
+    fn room_bodies_have_their_own_budget_on_an_attributed_link() {
+        let mut m = Mailbox::new(MailboxConfig {
+            per_link_per_window: 2,
+            room_body_per_link_per_window: 3,
+            ..MailboxConfig::default()
+        });
+        m.on(MailEvent::LocalRecipients {
+            recipients: vec![rid(7)],
+        });
+        attr(&mut m, L1, false, 0);
+        for i in 0..2 {
+            let a = feed(&mut m, L1, &sealed(i, 7, 60, 0, 5), 1);
+            assert_eq!(acks(&a), vec![(L1, SealedStatus::Delivered)]);
+        }
+        let a = feed(&mut m, L1, &sealed(2, 7, 60, 0, 5), 2);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::RateLimited)]);
+        for i in 10..13 {
+            let a = feed(&mut m, L1, &room(i, 7, 0), 3);
+            assert_eq!(
+                acks(&a),
+                vec![(L1, SealedStatus::Delivered)],
+                "room body {i}"
+            );
+        }
+        let a = feed(&mut m, L1, &room(13, 7, 0), 4);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::RateLimited)]);
+        assert_eq!(counts(&a, TOKEN_RATE_LIMITED), 1);
+        // Both budgets open again with the window.
+        let a = feed(&mut m, L1, &room(14, 7, 0), 60_004);
+        assert_eq!(acks(&a), vec![(L1, SealedStatus::Delivered)]);
+    }
+
+    /// Catches a send refused for the receiver's rate reported as `NoRoute`,
+    /// which reads as "nobody is there" and is sent again at once.
+    #[test]
+    fn a_room_body_refused_for_the_rate_ends_rate_limited_not_no_route() {
+        let mut m = Mailbox::new(MailboxConfig::default());
+        attr(&mut m, L1, false, 0);
+        recips(&mut m, L1, &[7], 1);
+        send_room(&mut m, 1, 7, 2);
+        let a = feed(&mut m, L1, &ack_frame(1, SealedStatus::RateLimited), 3);
+        assert_eq!(outcomes(&a), vec![SendOutcome::RateLimited]);
+        assert_eq!(counts(&a, TOKEN_ROOM_BODY_NO_ROUTE), 0);
+        assert_eq!(m.outstanding(), 0);
     }
 
     /// Catches a room body that is refused by every carrier not reporting
