@@ -213,6 +213,14 @@ pub trait LeafDoorPort: Send + Sync {
         at: DoorAt,
     ) -> Result<(VerifiedRow, VouchEnd, VouchSigner), DoorRead>;
 
+    /// Who `presentation` was read as at any anchor before: the vouching row
+    /// and the key it verified under. Who signed a vouch and for whom does not
+    /// depend on where it is read, so a tree is named by it while the door has
+    /// not read the same presentation now. `None` by default.
+    fn known(&self, _presentation: &[u8]) -> Option<(VerifiedRow, VouchSigner)> {
+        None
+    }
+
     /// Count one refusal under its token. Nothing by default.
     fn count(&self, _token: &'static str) {}
 

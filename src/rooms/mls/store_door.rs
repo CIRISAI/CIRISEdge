@@ -59,6 +59,10 @@ struct Inner {
     fixed_order: VecDeque<([u8; 32], [u8; 32])>,
     now: HashMap<[u8; 32], (Answer, u64)>,
     misses: BTreeMap<([u8; 32], Anchor), Arc<[u8]>>,
+    /// Who each presentation read was, at whichever anchor (bounded as the
+    /// fixed answers are).
+    who: HashMap<[u8; 32], (VerifiedRow, VouchSigner)>,
+    who_order: VecDeque<[u8; 32]>,
 }
 
 /// The production [`LeafDoorPort`].
@@ -157,6 +161,10 @@ impl LeafDoorPort for StoreDoor {
         Err(DoorRead::Waiting)
     }
 
+    fn known(&self, presentation: &[u8]) -> Option<(VerifiedRow, VouchSigner)> {
+        self.inner().who.get(&digest(presentation)).cloned()
+    }
+
     fn count(&self, token: &'static str) {
         (self.counter)(token);
     }
@@ -201,6 +209,16 @@ impl LeafDoorPort for StoreDoor {
                 }
             };
             let mut inner = self.inner();
+            if let Answer::Read(rs, _) = &answer {
+                if inner.who.insert(h, (rs.0.clone(), rs.1.clone())).is_none() {
+                    inner.who_order.push_back(h);
+                }
+                while inner.who_order.len() > FIXED_MAX {
+                    if let Some(old) = inner.who_order.pop_front() {
+                        inner.who.remove(&old);
+                    }
+                }
+            }
             if let Some(c) = anchor {
                 if inner.fixed.insert((h, c), (answer, at_ms)).is_none() {
                     inner.fixed_order.push_back((h, c));

@@ -1352,7 +1352,11 @@ impl Names {
         {
             return hit.clone();
         }
-        if let Ok((row, _, signer)) = self.door.verified(bytes, DoorAt::Now) {
+        let read = match self.door.verified(bytes, DoorAt::Now) {
+            Ok((row, _, signer)) => Some((row, signer)),
+            Err(_) => self.door.known(bytes),
+        };
+        if let Some((row, signer)) = read {
             let who = LeafWho {
                 device: signer.device,
                 member: row.iss,
@@ -1427,6 +1431,15 @@ impl LeafDoorPort for Uncounted {
         DoorRead,
     > {
         self.0.verified(presentation, at)
+    }
+    fn known(
+        &self,
+        presentation: &[u8],
+    ) -> Option<(
+        ciris_verify_core::edition2::VerifiedRow,
+        super::leaf::VouchSigner,
+    )> {
+        self.0.known(presentation)
     }
     #[cfg(test)]
     fn counted(&self, token: &str) -> usize {
