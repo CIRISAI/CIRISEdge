@@ -1685,8 +1685,10 @@ async fn persist_adapter_an_owner_reading_that_waits_is_a_wait_never_corrupt() {
     use ciris_persist::federation::edition2::names::RowId as EngineRow;
     use ciris_persist::federation::edition2::produce::signer_identity;
     use ciris_verify_core::cde::Value;
+    // A is a person: only a person's key owns a key (CC 3.2, "Who owns a
+    // key"); a key registered as a node owns nothing, in a room or out.
     let (a, b, c) = (
-        real_node(0xc5).await,
+        real_node_as(0xc5, "user").await,
         real_node(0xc6).await,
         real_node(0xc7).await,
     );
@@ -1839,8 +1841,8 @@ async fn persist_adapter_an_owner_reading_that_waits_is_a_wait_never_corrupt() {
     // A's voice lands: the binding concludes and C receives the room row.
     let out = a.store.put(Arc::from(&by_owner[..]), None).await;
     println!("owner voice put -> {out:?}");
-    // The owner reading no longer waits. It names no federation owner: an
-    // in-room binding owns C inside the room only.
+    // The owner reading no longer waits: both voices are held, and it names
+    // A, the person whose key owns C.
     let owner = ciris_persist::ask::seats::owner_reading(
         dir.as_ref(),
         &c.key,
