@@ -413,7 +413,7 @@ impl Model {
         if starts.contains(c) {
             return Read::Answer(leaves.is_some());
         }
-        for n in prev.iter() {
+        if let Some(n) = prev {
             match self.stands_with(n, starts, depth + 1) {
                 Read::Answer(true) => {}
                 other => return other,
