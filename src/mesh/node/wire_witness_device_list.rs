@@ -580,7 +580,10 @@ async fn device_list_is_asked_for_by_each_device_of_the_contact() {
     mc.store_changed();
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(!holds(&second, FIRST).await, "nobody passes it on");
+    // Each end holds the other's key: a link either dials is attributed at
+    // both, so P's node tells the device what it owes it.
     know(&second, &w.phone);
+    know(&w.phone, &second);
     learn(&second, &w.phone);
     learn(&w.phone, &second);
     m2.want_peer(&w.phone.me).await.unwrap();
