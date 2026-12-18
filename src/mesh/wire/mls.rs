@@ -77,7 +77,7 @@ use crate::rooms::mls::group::{
     key_material_from_bytes, key_material_to_bytes, key_package_from_bytes, key_package_to_bytes,
     leaf_signer_from_bytes, leaf_signer_to_bytes, mint_key_package, mint_leaf_signer, ForkOutcome,
     GroupChange, JoinCandidate, RoomCommit, RoomGroup, RoomGroupError, RoomGroups, RowId as GRowId,
-    StandingAnswer, DEFAULT_RETAINED_EPOCHS,
+    StandingAnswer, DEFAULT_RETAINED_EPOCHS, UNVERIFIED_LEAF,
 };
 use crate::rooms::mls::ids::GroupRef;
 use crate::rooms::mls::leaf::{
@@ -2581,9 +2581,18 @@ impl MlsWire {
         candidate: &crate::rooms::mls::group::JoinCandidate,
         state: &mut MlsState,
     ) -> Option<WelcomeRead> {
-        let leaves = candidate.joined_tree().len();
+        let tree = candidate.joined_tree();
+        let leaves = tree.len();
         let presented = candidate.joined_presentations();
-        let mut unmapped = leaves.saturating_sub(presented.len());
+        // A leaf the door has not read yet is named by a digest of its bytes,
+        // not by its key: judged over that name, the joiner is in no tree and
+        // the Welcome would be refused for good. The door reads it between
+        // passes, so the Welcome waits.
+        let mut unmapped = leaves.saturating_sub(presented.len())
+            + tree
+                .iter()
+                .filter(|d| d.starts_with(UNVERIFIED_LEAF))
+                .count();
         for p in presented {
             let row = match self.vouch_row_of(rt, &p).await {
                 Some(r) => Some(r),
@@ -2605,7 +2614,7 @@ impl MlsWire {
             leaves,
             vouches = state.vouches.len(),
             unmapped,
-            tree = ?candidate.joined_tree(),
+            tree = ?tree,
             vouch_rows = ?state.vouches.iter().map(|r| hex::encode(&r.0[..4])).collect::<Vec<_>>(),
             trees = state.trees.len(),
             me = ?state.me,

@@ -102,6 +102,10 @@ use super::{crypto_panic, CIPHERSUITE, CIPHERSUITE_ID};
 use ciris_crypto::stream_dek::STREAM_DEK_LABEL;
 use ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal;
 
+/// The start of the name a leaf the door has not read is given: a digest of
+/// its bytes follows. Never a key reference, so it seats nobody.
+pub const UNVERIFIED_LEAF: &str = "unverified:";
+
 /// The openmls storage type backing [`LibcruxProvider`]. Named
 /// through the trait so this module does not need a direct
 /// `openmls_memory_storage` dependency line in `Cargo.toml` (the
@@ -1360,7 +1364,10 @@ impl Names {
             who
         } else {
             use sha2::{Digest, Sha256};
-            let name = format!("unverified:{}", hex::encode(&Sha256::digest(bytes)[..8]));
+            let name = format!(
+                "{UNVERIFIED_LEAF}{}",
+                hex::encode(&Sha256::digest(bytes)[..8])
+            );
             LeafWho {
                 device: name.clone(),
                 member: name,
