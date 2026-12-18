@@ -1107,7 +1107,15 @@ impl MlsWire {
         if !(reads || moved) || !g.fork_heads().await.is_empty() {
             return;
         }
-        let state = self.room_state(rt, &room).await;
+        let mut state = self.room_state(rt, &room).await;
+        // A decided fork's other line is in the head's past: its trees stay
+        // stated, as the fork reading stated them.
+        if let Some(seen) = rt.seen.get(g.slot()) {
+            for (r, m) in &seen.line_trees {
+                state.trees.entry(RowId(*r)).or_insert_with(|| m.clone());
+            }
+            state.vouches.extend(seen.line_vouches.iter().copied());
+        }
         if self
             .standing
             .refresh_branch(
@@ -1187,9 +1195,13 @@ impl MlsWire {
             v.removing = removing;
             // A branch that lost keeps no key: what is held for this epoch
             // number or a later one, and is not this branch's, goes.
+            // Nor does a branch that no longer stands: a seed given while this
+            // head stood alone goes once a sibling opens a fork, until the fork
+            // is decided for it (CC 5.1: a media key only from a standing branch).
+            let stands = seed.is_some();
             let kept = v.seeds.len();
             v.seeds
-                .retain(|s| s.epoch < epoch || (s.epoch == epoch && s.commit == head));
+                .retain(|s| s.epoch < epoch || (stands && s.epoch == epoch && s.commit == head));
             news |= v.seeds.len() != kept;
             if state != CallGroupState::In {
                 news |= !v.seeds.is_empty();

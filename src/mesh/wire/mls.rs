@@ -769,6 +769,12 @@ struct GroupSeen {
     /// Fork heads whose line the last fork reading could not state (fork
     /// point gone, or the head does not apply to it).
     unreadable: HashSet<GRowId>,
+    /// The trees the last fork reading stated (both lines), and the vouches it
+    /// presented, kept after the fork is decided: the deciding Commit names
+    /// the other line in its `further_prev`, and a node that rolled back no
+    /// longer holds its own old line, so standing is read over these too.
+    line_trees: HashMap<GRowId, Vec<String>>,
+    line_vouches: BTreeSet<RowId>,
 }
 
 impl GroupSeen {
@@ -777,6 +783,10 @@ impl GroupSeen {
         let listed: HashSet<RowId> = rows.iter().map(|c| c.row).collect();
         self.bad.retain(|r| listed.contains(r));
         self.waits.retain(|r| listed.contains(r));
+        self.line_trees.retain(|r, _| listed.contains(&RowId(*r)));
+        if self.line_trees.is_empty() {
+            self.line_vouches.clear();
+        }
     }
 }
 
@@ -2439,6 +2449,13 @@ impl MlsWire {
                     state.vouches.insert(r);
                 }
             }
+        }
+        {
+            let seen = rt.seen.entry(slot.clone()).or_default();
+            for (r, m) in &state.trees {
+                seen.line_trees.insert(r.0, m.clone());
+            }
+            seen.line_vouches.extend(state.vouches.iter().copied());
         }
         let head = g.head_row().await;
         let prev_of = {
@@ -4155,7 +4172,11 @@ impl JoinerItem {
 /// - a row refused for good (a sibling never recorded: its fork point fell out
 ///   of the retained window, or it does not process there): yes;
 /// - a row it applied, or one it does not list (yet): no. A line pending on a
-///   row not held asks for nothing.
+///   row not held asks for nothing;
+/// - the group's first Commit, reached with nothing applied on the way: yes.
+///   The line forked before this node joined, and it never held the fork
+///   point's state (CC 5.1, "A reader's start": it reads that the line moved
+///   on, and asks to be added again).
 fn cannot_follow(
     prev: Option<GRowId>,
     seen: &GroupSeen,
@@ -4179,7 +4200,7 @@ fn cannot_follow(
         };
         at = *p;
     }
-    false
+    true
 }
 
 /// What an MLS row that did not go in comes to (FSD section 3; CC 5.1). Built
