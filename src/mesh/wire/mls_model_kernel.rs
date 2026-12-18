@@ -247,6 +247,14 @@ fn model_reads_a_welcome_on_an_unstated_tree_as_not_counting() {
     );
 }
 
+/// CC 5.1 "A reader's start" (ruled 2026-12-18): a deciding Commit's
+/// `further_prev` outside the reader's starts' lines is read as held, not for
+/// its tree. The Kernel changes M13.9a/b with its next release.
+const RULED: &[(&str, &str)] = &[(
+    "M13.9a the same with me = the first key alone: it does not stand",
+    "stands(dec): got Answer(true), the Kernel Wait(\"gq\")",
+)];
+
 /// Would catch: the double's start reading (or its standing, head or delta
 /// over starts) drifting from the Kernel's model before the pin. Every case
 /// of every list runs; none is skipped.
@@ -275,6 +283,17 @@ fn model_reads_every_kernel_start_case_as_the_kernel_does() {
         }
     }
     assert_eq!(ran, 60, "the fixture at kernel-v0.6.22 holds 60 cases");
+    // Cases the Constitution has ruled on since this fixture: the double
+    // follows the ruling, and each must differ from the fixture exactly so.
+    // An entry goes when the Kernel's fixture carrying the ruling is vendored.
+    for (case, want) in RULED {
+        let got = failures.remove(*case);
+        assert_eq!(
+            got.as_deref(),
+            Some(&[(*want).to_owned()][..]),
+            "{case}: the ruled divergence, exactly"
+        );
+    }
     assert!(
         failures.is_empty(),
         "{} of {ran} cases differ from the Kernel:\n{}",
