@@ -1793,6 +1793,39 @@ impl PersistStore {
 
 #[async_trait]
 impl StorePort for PersistStore {
+    /// Persist's `own_list_mark`: this node's person (its first key) and a
+    /// mark over every row of that person's list and their held statements.
+    async fn own_device_list(&self) -> Result<Option<super::OwnDeviceList>, PortError> {
+        let read = self
+            .engine
+            .own_list_mark()
+            .await
+            .map_err(|e| PortError::Unavailable(format!("own_device_list: {e}")))?;
+        Ok(read.map(|(person, mark)| super::OwnDeviceList {
+            person: PeerRef::new(&person),
+            mark,
+        }))
+    }
+
+    /// Persist's `lists_missing_here`: each person whose list rows this node
+    /// lacks, with the ids to ask for. Rows that are held and wait on a key
+    /// are not asked for.
+    async fn device_lists_missing(&self) -> Result<Vec<super::DeviceListMissing>, PortError> {
+        let missing = self
+            .engine
+            .lists_missing_here()
+            .await
+            .map_err(|e| PortError::Unavailable(format!("device_lists_missing: {e}")))?;
+        Ok(missing
+            .into_iter()
+            .filter(|m| !m.lacks.is_empty())
+            .map(|m| super::DeviceListMissing {
+                person: PeerRef::new(&m.person),
+                rows: m.lacks.into_iter().map(|r| RowId(r.0)).collect(),
+            })
+            .collect())
+    }
+
     async fn put(
         &self,
         statement: Arc<[u8]>,
