@@ -157,6 +157,11 @@ struct Job {
     /// Its run is under way: not due until that ends.
     running: bool,
     resume: Resume,
+    /// The list every notice since the run began named, and whether one
+    /// named none or another: notices of the list being fetched (a second
+    /// link's repeat) keep the run's place; any other starts it over.
+    noticed_as: Option<[u8; 32]>,
+    noticed_other: bool,
 }
 
 #[derive(Debug)]
@@ -229,6 +234,8 @@ impl Node {
                     wanted: false,
                     running: false,
                     resume: Resume::default(),
+                    noticed_as: None,
+                    noticed_other: false,
                 });
             }
         }
@@ -374,6 +381,19 @@ impl AskBook {
     /// `peer` sent a notice about `person`; `tied` is whether the store ties
     /// it to that person. Returns whether an ask is owed for it.
     pub fn notice(&mut self, peer: &PeerRef, person: &PeerRef, tied: bool, now_ms: u64) -> bool {
+        self.notice_of(peer, person, tied, None, now_ms)
+    }
+
+    /// [`Self::notice`], naming the hash of the list the notice is of
+    /// (`None`: not said).
+    pub fn notice_of(
+        &mut self,
+        peer: &PeerRef,
+        person: &PeerRef,
+        tied: bool,
+        list: Option<[u8; 32]>,
+        now_ms: u64,
+    ) -> bool {
         let gap_ms = self.cfg.gap_ms;
         let Some(n) = self.nodes.get_mut(peer) else {
             return false;
@@ -386,6 +406,11 @@ impl AskBook {
             .map_or(now_ms, |t| now_ms.max(t.saturating_add(n.notice_gap_ms)));
         if tied {
             if let Some(j) = n.jobs.iter_mut().find(|j| j.tied && j.person == *person) {
+                match (list, j.noticed_as) {
+                    (Some(l), None) if !j.noticed_other => j.noticed_as = Some(l),
+                    (Some(l), Some(was)) if l == was => {}
+                    _ => j.noticed_other = true,
+                }
                 j.noticed = true;
                 j.wanted = true;
                 j.due_ms = j.due_ms.min(due_ms);
@@ -406,6 +431,8 @@ impl AskBook {
             wanted: true,
             running: false,
             resume: Resume::default(),
+            noticed_as: list,
+            noticed_other: list.is_none(),
         });
         true
     }
@@ -505,6 +532,8 @@ impl AskBook {
         // Kept, not due, until the run ends: its gap and tries go on.
         job.due_ms = u64::MAX;
         job.noticed = false;
+        job.noticed_as = None;
+        job.noticed_other = false;
         job.running = true;
         job.tries += 1;
         if let Some(n) = self.nodes.get_mut(&peer) {
@@ -574,8 +603,14 @@ impl AskBook {
             End::NoHandler => false,
         };
         if job.noticed {
-            // The list changed: from its start, at the notices' pace.
-            job.resume = Resume::default();
+            // The list changed: from its start, at the notices' pace. A notice
+            // of the very list being fetched (sent again on a newer link)
+            // changes nothing: the run goes on from where it was.
+            let same =
+                !job.noticed_other && job.noticed_as.is_some() && job.noticed_as == job.resume.list;
+            if !same {
+                job.resume = Resume::default();
+            }
         } else if again {
             job.due_ms = now_ms.saturating_add(job.gap_ms);
             job.gap_ms = (2 * job.gap_ms).min(self.cfg.max_gap_ms);
