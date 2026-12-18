@@ -2568,6 +2568,23 @@ impl MlsWire {
     }
 
     /// The vouch row a presentation is of (mapped once through the store).
+    /// The vouches of the tree a Welcome joins, presented with it. A device
+    /// that holds no group of the room yet presents none of its own, and a
+    /// tree with no vouch presented stands on nothing: the Welcome would not
+    /// count (a joiner in a private room it was invited into).
+    async fn present_joined(
+        &self,
+        rt: &mut Rt,
+        candidate: &crate::rooms::mls::group::JoinCandidate,
+        state: &mut MlsState,
+    ) {
+        for p in candidate.joined_presentations() {
+            if let Some(row) = self.vouch_row_of(rt, &p).await {
+                state.vouches.insert(row);
+            }
+        }
+    }
+
     async fn vouch_row_of(&self, rt: &mut Rt, p: &LeafPresentation) -> Option<RowId> {
         let d = sha(p.as_bytes());
         if let Some(r) = rt.vouch_rows.get(&d) {
@@ -3161,15 +3178,7 @@ impl MlsWire {
                 // stated does not stand, Kernel 0.6.22 `Stands::core`).
                 let mut state = self.room_state(rt, room).await;
                 state.trees.insert(w.commit, candidate.joined_tree());
-                // The tree's vouches are presented with it. A device that holds
-                // no group of the room yet presents none of its own, and a tree
-                // with no vouch presented stands on nothing: the Welcome would
-                // not count (a joiner in a private room it was invited into).
-                for p in candidate.joined_presentations() {
-                    if let Some(row) = self.vouch_row_of(rt, &p).await {
-                        state.vouches.insert(row);
-                    }
-                }
+                self.present_joined(rt, &candidate, &mut state).await;
                 if let Some(read) = self.welcome_not_counted(w, &state).await {
                     return read;
                 }
@@ -4014,7 +4023,7 @@ fn read_lines(
 /// Each item is one arm, so none is forgotten. Items (2), (3), (5) and (6)
 /// are the Kernel's `welcome_counts`, read through the store in
 /// `open_welcome` over the candidate's tree; (4) and (7) are the leaf door's, run on
-/// the candidate in [`JoinCandidate::stage`](crate::rooms::mls::JoinCandidate).
+/// the candidate in [`JoinCandidate::stage`](crate::rooms::mls::group::JoinCandidate).
 #[allow(clippy::match_same_arms)] // one arm per CC M13 item, so none is forgotten
 fn joiner_concludes(
     w: &crate::store_port::mls::WelcomeRow,

@@ -1620,9 +1620,8 @@ async fn mls_rows_a_persons_keys_name_their_roster_head_and_speak_for_the_person
 /// takes the `iss` a row states for who it speaks for.
 #[tokio::test]
 async fn mls_rows_a_roster_keys_row_with_no_voice_speaks_for_its_person() {
-    use crate::rooms::mls::leaf::{DoorAt, DoorRead};
+    use crate::rooms::mls::leaf::DoorAt;
     use ciris_persist::federation::erasable::{BlindDraft, DisclosureSet};
-    use ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal;
     let w = world(0x64).await;
     let (_, sd, _) = second_device(&w, 0x6e).await;
     let t = now_ms();
