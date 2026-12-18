@@ -1115,10 +1115,7 @@ impl MlsWire {
         let chat = GroupRef::Chat {
             room: room.to_owned(),
         };
-        let g = self
-            .groups
-            .open(&chat, &leaf.presentation, &leaf.signer)
-            .await?;
+        let g = self.open_primed(&chat, &leaf).await?;
         g.set_standing(Arc::clone(&self.standing) as _).await;
         let epoch = g.epoch().await;
         self.not_lost(&mut rt, room).await;
@@ -1587,6 +1584,33 @@ impl MlsWire {
             valid_from: now_world,
             valid_until,
         })
+    }
+
+    /// Found the group `gref` on this device's own leaf. The door reads a
+    /// vouch it has not seen only between passes ([`LeafDoorPort::prime`]), so
+    /// a first open of a new leaf waits: it is read and tried again, as a round
+    /// does, at most [`MLS_DOOR_PASSES`] times.
+    async fn open_primed(
+        &self,
+        gref: &GroupRef,
+        leaf: &SeatLeaf,
+    ) -> Result<RoomGroup, MlsWireError> {
+        let mut pass = 0;
+        loop {
+            match self
+                .groups
+                .open(gref, &leaf.presentation, &leaf.signer)
+                .await
+            {
+                Err(RoomGroupError::LeafWaiting)
+                    if pass + 1 < MLS_DOOR_PASSES && self.cfg.door.prime().await =>
+                {
+                    pass += 1;
+                    self.bump(MLS_DOOR_PASS_AGAIN);
+                }
+                other => return Ok(other?),
+            }
+        }
     }
 
     async fn ensure_leaf(

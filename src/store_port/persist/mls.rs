@@ -882,6 +882,11 @@ impl PersistStore {
             Err(d) => return Ok(d),
         };
         if let Some(d) = self.vouch_signer_refused(&row).await? {
+            eprintln!(
+                "DOORDBG signer {} kid-ref {} -> {d:?}",
+                row.iss,
+                device_ref(&row.kid)
+            );
             return Ok(d);
         }
         let room_key = self.room_of_key_impl(&row.kid).await?.is_some();
@@ -1272,6 +1277,26 @@ impl PersistStore {
         let kid = ciris_verify_core::edition2::identity_ref_thumbprint(device)
             .ok_or_else(|| unavailable("the device is not a key reference"))?;
         match self.room_member_impl(&gid, &kid).await? {
+            // The person holds the seat; the device leafs for it only while it
+            // is on the person's list now. A removal keeps the person's seat
+            // (Kernel R3a), never the removed key's place in a group: a
+            // Welcome to it would hand the group's key to a removed phone.
+            crate::store_port::RoomMember::Member { identity, .. } if identity != device => {
+                let dir = self.dir();
+                let devices = ciris_persist::ask::seats::devices_of(
+                    dir.as_ref(),
+                    &identity,
+                    false,
+                    ciris_persist::ask::seats::Reader::Everyone,
+                )
+                .await;
+                match devices {
+                    Ok(ds) => Ok(MlsRead::Answer(
+                        ds.iter().any(|d| d.live && d.key == device),
+                    )),
+                    Err(e) => Err(unavailable(e)),
+                }
+            }
             crate::store_port::RoomMember::Member { .. } => Ok(MlsRead::Answer(true)),
             crate::store_port::RoomMember::NotMember => Ok(MlsRead::Answer(false)),
             crate::store_port::RoomMember::Waiting(_) => {

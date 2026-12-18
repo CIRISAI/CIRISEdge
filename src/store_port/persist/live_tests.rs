@@ -349,7 +349,7 @@ async fn publish_route_with(
 ) -> (String, u64) {
     let rec = live
         .store
-        .put(Arc::from(key_record(seed, &["user"])), None)
+        .put(Arc::from(key_record(seed, &["node"])), None)
         .await
         .unwrap();
     assert!(

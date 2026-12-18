@@ -254,10 +254,7 @@ impl MlsWire {
         };
         if self.groups.open_existing(&gref).await?.is_none() {
             let leaf = self.leaf_in_term(&mut rt, room, now_world).await?;
-            let g = self
-                .groups
-                .open(&gref, &leaf.presentation, &leaf.signer)
-                .await?;
+            let g = self.open_primed(&gref, &leaf).await?;
             g.set_standing(Arc::clone(&self.standing) as _).await;
             self.bump(MLS_CALL_GROUP_STARTED);
         }
