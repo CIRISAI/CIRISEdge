@@ -882,11 +882,6 @@ impl PersistStore {
             Err(d) => return Ok(d),
         };
         if let Some(d) = self.vouch_signer_refused(&row).await? {
-            eprintln!(
-                "DOORDBG signer {} kid-ref {} -> {d:?}",
-                row.iss,
-                device_ref(&row.kid)
-            );
             return Ok(d);
         }
         let room_key = self.room_of_key_impl(&row.kid).await?.is_some();
