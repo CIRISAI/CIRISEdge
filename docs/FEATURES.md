@@ -24,7 +24,9 @@ device, back-to-back calls with room setup in the same minute) passed on the 47.
   again; a pull does not wait out a backoff when a link comes up while its holders are asked.
 - **Strangers' rows** are bounded by one limit (#1157); a stranger's row goes in with its signer's
   key record and route.
-- **Device lists** are asked for by each device of a contact, and a fetch keeps its place.
+- **Device lists**: the exchange with contacts (each device of a contact asks; a fetch keeps its
+  place) works on the in-memory store only. The persist adapter does not implement its four reads
+  yet, so on the real store contacts get no device list from edge (#1178).
 - **Direct links**: standing is asked again at the moment an address would go out (#1149).
 
 ### Not working or not verified in 47.5.0
@@ -38,6 +40,9 @@ device, back-to-back calls with room setup in the same minute) passed on the 47.
   the Kernel release with the Constitution's ruling.
 - A node's room messages reaching a node its owner bound in-room (persist's reading, with persist).
 - #1171: four real-node link tests time out when the whole suite runs at once; CI runs them alone.
+- #1178: device lists do not reach contacts on the real store (see above).
+- #1176: a device removed and added back with its old key does not rejoin its rooms (Kernel fix
+  pending; CC 3.3.6.4 asks for a new key on return).
 
 ## Read this first
 
