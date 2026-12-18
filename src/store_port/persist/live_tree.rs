@@ -241,7 +241,7 @@ async fn accepted_grant(node: &TreeNode, seed: u8) -> ([u8; 32], EngineRow) {
 /// `paths` sizes the manifest.
 pub(crate) async fn tree_world(seed: u8, paths: &[&str]) -> TreeWorld {
     let (node_a, signer_a) = genesis_node(seed, "a").await;
-    let (bundle, acceptance) = accepted_grant(&node_a, seed.wrapping_add(1)).await;
+    let (bundle, acceptance) = Box::pin(accepted_grant(&node_a, seed.wrapping_add(1))).await;
     let engine = &node_a.store.engine;
     // The tree row, signed by A's node key over the manifest blob.
     let blob = tree_blob("t-witness", paths);

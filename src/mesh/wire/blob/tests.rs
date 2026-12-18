@@ -1160,7 +1160,11 @@ fn a_tree_manifest_row_is_planned_and_served_as_its_blob_on_real_adapters() {
 
 async fn tree_row_store_witness() {
     use crate::store_port::persist::live_tree::{evict_tree_cache, presented_as_file, tree_world};
-    let w = tree_world(0x5a, &["bin/agent", "lib/agent.so", "share/agent.dat"]).await;
+    let w = Box::pin(tree_world(
+        0x5a,
+        &["bin/agent", "lib/agent.so", "share/agent.dat"],
+    ))
+    .await;
     let id = BlobId(w.hash);
     let size = u64::try_from(w.blob.len()).unwrap();
     assert!(
@@ -1311,7 +1315,11 @@ async fn c_receipted_then_evicted(w: &crate::store_port::persist::live_tree::Tre
 
 async fn tree_row_pull_witness() {
     use crate::store_port::persist::live_tree::{hand, tree_here, tree_world};
-    let w = tree_world(0x5b, &["bin/agent", "lib/agent.so", "share/agent.dat"]).await;
+    let w = Box::pin(tree_world(
+        0x5b,
+        &["bin/agent", "lib/agent.so", "share/agent.dat"],
+    ))
+    .await;
     let id = BlobId(w.hash);
     let (pa, pb, pc) = (
         PeerRef::new(&w.a.key),
