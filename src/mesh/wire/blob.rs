@@ -1475,7 +1475,7 @@ pub struct BlobWireTask {
     /// When the last owed scan started.
     owed_last_ms: Option<u64>,
     /// When the store's changes were last read, and when those since are due
-    /// to be, if there are any ([`STORE_CHANGE_GAP_MS`]).
+    /// to be, if there are any (`STORE_CHANGE_GAP_MS`).
     changed_last_ms: Option<u64>,
     changed_due_ms: Option<u64>,
     /// When the node is told of the receipts this plane wrote, if it wrote any.
@@ -1665,7 +1665,7 @@ impl BlobWireTask {
     }
 
     /// `f` is called after this plane wrote rows of its own, at most once per
-    /// [`STORE_CHANGE_GAP_MS`]: the node tells its other planes.
+    /// `STORE_CHANGE_GAP_MS`: the node tells its other planes.
     pub fn set_on_write(&mut self, f: Arc<dyn Fn() + Send + Sync>) {
         self.on_write = f;
     }
