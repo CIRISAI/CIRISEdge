@@ -1454,12 +1454,12 @@ impl World {
         self.door.now.store(world_ms, Ordering::SeqCst);
     }
 
+    /// The Commits placed, in the order they were placed (never by row id).
     pub(crate) fn commits(&self) -> Vec<CommitRow> {
-        self.ledger
-            .lock()
-            .unwrap()
-            .held
+        let l = self.ledger.lock().unwrap();
+        l.order
             .iter()
+            .filter_map(|r| l.held.get(r).map(|f| (r, f)))
             .filter_map(|(r, f)| match f {
                 Facts::Commit(c, _) => {
                     let mut c = c.clone();
