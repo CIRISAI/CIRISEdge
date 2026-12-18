@@ -143,7 +143,7 @@ pub const PULL_STUCK_UNSTORED: &str = "blob_pull_stuck_unstored";
 
 /// How long an active pull may get nothing before it is told of.
 const STUCK_MS: u64 = 30_000;
-/// Counter: a pull that got nothing for [`STUCK_MS`] gave its fetching slot to
+/// Counter: a pull that got nothing for `STUCK_MS` gave its fetching slot to
 /// one that waits.
 pub const PULL_SLOT_GIVEN_UP: &str = "blob_pull_slot_given_up";
 
@@ -897,7 +897,7 @@ impl PullBook {
         }
     }
 
-    /// Tell of each active pull that got nothing for [`STUCK_MS`], once per
+    /// Tell of each active pull that got nothing for `STUCK_MS`, once per
     /// that time.
     fn tell_stuck(&mut self, out: &mut Vec<PullOut>) {
         let now = self.now;
@@ -1089,9 +1089,9 @@ impl PullBook {
     }
 
     /// Whether the running pull `p` is to leave its slot once it got nothing for
-    /// [`STUCK_MS`]: a pull waits that could take it and has not been given more
+    /// `STUCK_MS`: a pull waits that could take it and has not been given more
     /// turns for nothing than this one, plus one. Files that are all stuck
-    /// take turns, each slot changing hands at most once per [`STUCK_MS`],
+    /// take turns, each slot changing hands at most once per `STUCK_MS`,
     /// and a file that waited longer for nothing is never starved by one
     /// that just came.
     fn slot_wanted(&self, p: &Pull) -> bool {
@@ -1105,7 +1105,7 @@ impl PullBook {
         })
     }
 
-    /// Give the slots of pulls that got nothing for [`STUCK_MS`] to pulls that
+    /// Give the slots of pulls that got nothing for `STUCK_MS` to pulls that
     /// wait, the quietest first. What such a pull has out is cancelled, and the
     /// holder asked for a chunk is not asked for that chunk again before the
     /// others were: it goes on from the chunks it has at its next turn. A

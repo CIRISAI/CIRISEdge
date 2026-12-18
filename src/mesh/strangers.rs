@@ -32,7 +32,7 @@
 //!    * a row that a held row by a trusted key names (CC 5.2), and the key
 //!      record of its signer, once that row is held. Such a row by a key not
 //!      held here cannot be checked yet, so one statement per key is taken,
-//!      and only a few of one row by keys not held ([`UNPROVEN_MAX`]).
+//!      and only a few of one row by keys not held (`UNPROVEN_MAX`).
 //!
 //!    What takes something out needs no such help: its signer's record is held,
 //!    or it concludes nothing here yet. A second revocation of a key, with an
@@ -59,7 +59,7 @@
 //! 10. **A restart grants nothing.** The buckets are written to a small file
 //!     beside the transport identity.
 //! 11. **Who has standing is read once and kept for a short time.** A row that
-//!     can change it ends what was kept at once ([`StrangerGate::kept_row`]),
+//!     can change it ends what was kept at once (`StrangerGate::kept_row`),
 //!     and so does the host's own write ([`StrangerGate::standing_changed`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};

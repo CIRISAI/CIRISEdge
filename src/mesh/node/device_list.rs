@@ -8,16 +8,16 @@
 //!
 //! # What many links cost
 //!
-//! The store is read per linked peer in batches of [`READ_BATCH`] every
-//! [`READ_PACE_MS`], never in one burst, so link-ups and list changes leave
+//! The store is read per linked peer in batches of `READ_BATCH` every
+//! `READ_PACE_MS`, never in one burst, so link-ups and list changes leave
 //! the store free for ordinary sync. For a node with 1,000 links:
 //!
 //! * a change of its person's list costs one `own_device_list` and 1,000
 //!   `device_list_owed` reads, spread over 12.5 s. The last contact is told
 //!   that much later than the first. Every peer owed the list is then sent one
-//!   signed notice, [`NOTICES_RUNNING`] at a time, and asks once: two reads,
+//!   signed notice, `NOTICES_RUNNING` at a time, and asks once: two reads,
 //!   and the reads of the list itself. A change that is not of the list costs
-//!   the one `own_device_list` read, at most every [`READ_GAP_MS`];
+//!   the one `own_device_list` read, at most every `READ_GAP_MS`;
 //! * a restart, with 1,000 links coming up, costs the same;
 //! * rows lacking here cost two reads per linked peer (who it is, and whether
 //!   it is a contact's), 12.5 s again, to find the nodes of the persons
@@ -26,7 +26,7 @@
 //!
 //! What is lacking (`device_lists_missing`) is a dear read that strangers can
 //! make longer: it is made after a store change, at most every
-//! [`LACKING_GAP_MS`], and the book keeps a bounded part of it, contacts first.
+//! `LACKING_GAP_MS`, and the book keeps a bounded part of it, contacts first.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
