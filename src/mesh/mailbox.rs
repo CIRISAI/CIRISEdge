@@ -986,6 +986,23 @@ impl Mailbox {
             .map(|(l, _)| *l)
     }
 
+    /// Every link whose peer answers for `recipient`, newest first, leaving
+    /// out `skip`, at most `max`.
+    fn links_for(
+        &self,
+        recipient: &[u8; RECIPIENT_LEN],
+        skip: &[LinkHandle],
+        max: usize,
+    ) -> Vec<LinkHandle> {
+        let mut found: Vec<(&LinkHandle, &LinkState)> = self
+            .links
+            .iter()
+            .filter(|(l, s)| !skip.contains(l) && s.recipients.contains(recipient))
+            .collect();
+        found.sort_by_key(|(_, s)| std::cmp::Reverse(s.seq));
+        found.into_iter().take(max).map(|(l, _)| *l).collect()
+    }
+
     // --------------------------------------------------------- frames
 
     fn on_frame(&mut self, link: LinkHandle, frame: &Frame, now: u64, out: &mut Vec<MailAction>) {
@@ -1488,9 +1505,9 @@ impl Mailbox {
     /// recipient, else to the forwarder attributed longest, one link at a
     /// time. With none left it waits if nothing was tried yet, else `NoRoute`.
     ///
-    /// A `RoomBody` goes once: to a link whose peer answers for the recipient
-    /// if there is one, else to all carrier links, at most `max_carriers`. It
-    /// never waits.
+    /// A `RoomBody` goes once: to every link whose peer answers for the
+    /// recipient if there is one, else to all carrier links, at most
+    /// `max_carriers` either way. It never waits.
     fn route_out(&mut self, id: [u8; 16], now: u64, out: &mut Vec<MailAction>) {
         let Some(o) = self.outs.iter().find(|o| o.id == id) else {
             return;
@@ -1498,8 +1515,20 @@ impl Mailbox {
         let room = o.scope == SealedScope::RoomBody;
         let mut targets: Vec<LinkHandle> = Vec::new();
         if !room || o.tried.is_empty() {
-            if let Some(l) = self.link_for(&o.recipient, None, &o.tried) {
-                targets.push(l);
+            let answering = if room {
+                // Every peer that answers for the recipient, newest first: the
+                // devices of one person share its room key, and only the one
+                // the envelope is sealed to opens it. One link alone could be
+                // the device it is not for (a ring to the first device landing
+                // on the second).
+                self.links_for(&o.recipient, &o.tried, self.cfg.max_carriers)
+            } else {
+                self.link_for(&o.recipient, None, &o.tried)
+                    .into_iter()
+                    .collect()
+            };
+            if !answering.is_empty() {
+                targets.extend(answering);
             } else if room {
                 let mut c: Vec<(&LinkHandle, &LinkState)> =
                     self.links.iter().filter(|(_, s)| s.carrier).collect();
@@ -2684,6 +2713,30 @@ mod tests {
         let s = sealed_sends(&a);
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].0, L2);
+    }
+
+    /// Catches a ring to one device of a person that lands only on another:
+    /// both devices answer for the person's room key, and a room body goes to
+    /// each, newest first. Only the one it is sealed to opens it; the send ends
+    /// on that one's ack.
+    #[test]
+    fn a_room_body_goes_to_every_peer_that_answers_for_the_recipient() {
+        let mut m = Mailbox::new(MailboxConfig::default());
+        attr(&mut m, L1, false, 0);
+        attr(&mut m, L2, false, 1);
+        attr_c(&mut m, L3, false, true, 2);
+        recips(&mut m, L1, &[7], 3);
+        recips(&mut m, L2, &[7], 4);
+        let a = send_room(&mut m, 1, 7, 5);
+        let links: Vec<LinkHandle> = sealed_sends(&a).iter().map(|(l, _)| *l).collect();
+        assert_eq!(links, vec![L2, L1], "both devices, no carrier");
+        let a = feed(&mut m, L2, &ack_frame(1, SealedStatus::Refused), 6);
+        assert!(
+            outcomes(&a).is_empty(),
+            "the other device still may open it"
+        );
+        let a = feed(&mut m, L1, &ack_frame(1, SealedStatus::Delivered), 7);
+        assert_eq!(outcomes(&a), vec![SendOutcome::Delivered]);
     }
 
     /// Catches a room body that is refused by every carrier not reporting
