@@ -475,13 +475,12 @@ async fn device_list_arrives_whole_though_one_answer_is_lost() {
     let asks = lossy.asks();
     let links = lossy.links.lock().unwrap().clone();
     let words: Vec<_> = asks.iter().map(|a| decode_ask(a)).collect();
-    // The ask whose answer was late, and the next ask on its own link: the
-    // same ask again. Both ends may dial; a second link's asks start over and
-    // say nothing of this one.
+    // The ask whose answer was late, and the next ask: the same ask again,
+    // on whichever link is the peer's now (the place in the list is the
+    // peer's, not a link's). One that started over would ask from the start.
     let lost = lossy.late - 1;
-    let again = (lost + 1..asks.len())
-        .find(|&i| links[i] == links[lost])
-        .expect("its link asks again");
+    let again = lost + 1;
+    assert!(again < asks.len(), "it asks again: {words:?} on {links:?}");
     assert_eq!(
         asks[lost],
         asks[again],
