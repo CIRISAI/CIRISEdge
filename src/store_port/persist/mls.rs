@@ -926,12 +926,19 @@ impl PersistStore {
             }
             MlsDoorAt::Now(ms) => {
                 // Now: the withdrawals this node holds of the vouch, read as
-                // the past of a draft naming the vouch and each of them.
+                // the past of a draft naming the vouch, each of them and the
+                // room's roster heads (the seat the vouch is live from is in
+                // a head's past; without it the vouch is never live, so never
+                // read as withdrawn).
                 let mut parents = vec![vouch];
                 match ciris_persist::ask::withdrawals::withdrawals_naming(dir.as_ref(), &vouch)
                     .await
                 {
                     Ok(w) => parents.extend(w.iter().map(|r| r.id)),
+                    Err(e) => return Err(unavailable(e)),
+                }
+                match ciris_persist::ask::seats::roster_heads(dir.as_ref(), &gid).await {
+                    Ok(h) => parents.extend(h.heads),
                     Err(e) => return Err(unavailable(e)),
                 }
                 parents.sort();
