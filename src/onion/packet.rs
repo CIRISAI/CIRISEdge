@@ -1,15 +1,25 @@
-//! CC 5.4.6 item 3 (rc16) — the **`outfox-xwing-v1` onion packet**, edge's
-//! submission for the CC to pin. The byte layout, every key-derivation label,
+//! CC 5.4.6 item 3 — the **`outfox-xwing-v1` onion packet**, the normative
+//! packet form of the 2026-11-30 ruling (suite
+//! `onion_xwing06_hkdf_sha3_256_aes256gcm_lioness_shake256`, the
+//! `ciris-onion/v1/*` labels). The byte layout, every key-derivation label,
 //! the AEAD, the acceptance order and the refusal tokens are written out in
 //! `docs/onion_packet_wire.md`; the fixed-seed known answers are the
-//! `kat_*` tests at the bottom of this file.
+//! `kat_*` tests at the bottom of this file. Ported unchanged in its bytes
+//! from the 44-line tree; what changed is where the hop secret comes from
+//! ([`HopSecret::from_decap`]: the node's own custody through
+//! [`crate::mesh::keys::StaticKeySource`]) and that a fixed entropy source
+//! exists only in test and harness builds.
+//!
+//! **Silent refusal.** Nothing in this module logs. A packet that fails a
+//! check comes back as an [`OnionError`] whose [`OnionError::label`] is a
+//! fixed token; no byte of the packet, no key and no hop is in it.
 //!
 //! A fixed-length layered packet: [`SLOTS`] header slots of [`SLOT`] bytes and
 //! a [`BODY`]-byte body, [`PACKET`] bytes at every hop, so a relay cannot tell
 //! a publication from a targeted delivery or its position on the path.
 //!
 //! **The hop KEM is X-Wing as the draft defines it** (CC 5.4.6 item 3, binding
-//! property (a)): draft-connolly-cfrg-xwing-kem-06, ML-KEM-768 ‖ X25519 with
+//! property (a)): draft-connolly-cfrg-xwing-kem revision 11 (libcrux: `XWingKemDraft06`; `06` in `onion_xwing06...` is the identifier's name), ML-KEM-768 ‖ X25519 with
 //! the draft's SHA3-256 combiner `SHA3-256(ss_M ‖ ss_X ‖ ct_X ‖ pk_X ‖ "\.//^\")`,
 //! from libcrux (`libcrux_kem::Algorithm::XWingKemDraft06`). The ciphertext is
 //! `ct_M ‖ ct_X` (1088 + 32 bytes). Because ML-KEM cannot be blinded, the
@@ -50,8 +60,13 @@
 //! the sender's. With at most [`SLOTS`] hops the appended pads are never read,
 //! so no Sphinx filler is needed.
 
+use std::sync::Arc;
+
 use ciris_crypto::{aes_gcm, kdf, ml_kem, x25519};
 use zeroize::{Zeroize, Zeroizing};
+
+use super::tokens;
+use crate::mesh::handshake::StaticDecap;
 
 /// CC 5.1 — the construction's identifier, bound into every key derivation.
 /// The combiner, KDF, AEAD and body cipher are all in the name: a change to
@@ -59,7 +74,7 @@ use zeroize::{Zeroize, Zeroizing};
 pub const CONSTRUCTION_ID: &[u8] = b"onion_xwing06_hkdf_sha3_256_aes256gcm_lioness_shake256";
 /// The packet format's name on the rendezvous row (`format`, CC 3.1.4).
 pub const FORMAT: &str = "outfox-xwing-v1";
-/// The X-Wing draft-06 combiner label, `"\.//^\"`.
+/// The X-Wing combiner (draft-connolly-cfrg-xwing-kem revision 11 (libcrux: `XWingKemDraft06`)) label, `"\.//^\"`.
 pub const XWING_LABEL: [u8; 6] = [0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c];
 /// ML-KEM-768 ciphertext.
 pub const ML_KEM_CT: usize = ml_kem::ML_KEM_768_CIPHERTEXT_LEN;
@@ -136,7 +151,7 @@ impl std::fmt::Debug for HopKey {
 }
 
 impl HopKey {
-    /// The X-Wing public key bytes, `pk_M ‖ pk_X` (draft-06 order).
+    /// The X-Wing public key bytes, `pk_M ‖ pk_X` (revision 11 order).
     #[must_use]
     pub fn xwing_bytes(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(XWING_PK);
@@ -162,6 +177,10 @@ enum SecretForm {
         ml_kem_dz: Zeroizing<[u8; 64]>,
         x25519: Zeroizing<[u8; 32]>,
     },
+    /// The node's own custody ([`crate::mesh::keys::StaticKeySource`]
+    /// resolved): edge's sealed seed, a host-supplied seed, or a host that
+    /// keeps the secret and decapsulates. The secret never enters this module.
+    Custody(Arc<dyn StaticDecap>),
 }
 
 /// A relay's onion hop secret and its public key.
@@ -190,8 +209,37 @@ fn split_public(pk: &[u8]) -> Result<HopKey, OnionError> {
     })
 }
 
+impl HopKey {
+    /// A hop key from its 1,216 published bytes (`pk_M ‖ pk_X`), refused
+    /// unless libcrux decodes it as an X-Wing public key (draft-connolly-cfrg-xwing-kem revision 11 (libcrux: `XWingKemDraft06`)).
+    ///
+    /// # Errors
+    /// [`OnionError::Malformed`] for a wrong length; [`OnionError::Crypto`]
+    /// when the key does not decode.
+    pub fn from_xwing_bytes(bytes: &[u8]) -> Result<Self, OnionError> {
+        let key = split_public(bytes)?;
+        key.libcrux()?;
+        Ok(key)
+    }
+}
+
 impl HopSecret {
-    /// The X-Wing key pair of a 32-byte draft seed (`KeyGen` of draft-06,
+    /// A hop secret held in the node's custody: the decapsulator
+    /// [`crate::mesh::keys::StaticKeySource::resolve`] returns for the
+    /// onion hop key. Its public key is read once, here.
+    ///
+    /// # Errors
+    /// [`OnionError::Malformed`] / [`OnionError::Crypto`] when the custody's
+    /// public key is not a well-formed X-Wing key.
+    pub fn from_decap(decap: Arc<dyn StaticDecap>) -> Result<Self, OnionError> {
+        let public = HopKey::from_xwing_bytes(&decap.public())?;
+        Ok(Self {
+            form: SecretForm::Custody(decap),
+            public,
+        })
+    }
+
+    /// The X-Wing key pair of a 32-byte draft seed (`KeyGen` of draft-connolly-cfrg-xwing-kem revision 11 (libcrux: `XWingKemDraft06`),
     /// through libcrux).
     ///
     /// # Errors
@@ -245,7 +293,7 @@ impl HopSecret {
         })
     }
 
-    /// The split form of an X-Wing seed, expanded exactly as draft-06 does
+    /// The split form of an X-Wing seed, expanded exactly as revision 11 does (libcrux: `XWingKemDraft06`)
     /// (`SHAKE256(seed, 96)`: the first 64 bytes are ML-KEM's `d ‖ z`, the
     /// last 32 the X25519 scalar). For the cross-form witness.
     ///
@@ -304,11 +352,14 @@ impl HopSecret {
                 );
                 Ok(xwing_combiner(&ss_m, &ss_x, &ct_x, &self.public.x25519))
             }
+            SecretForm::Custody(decap) => decap
+                .decap(&ct[..])
+                .map_err(|_| OnionError::HeaderOpenFailed),
         }
     }
 }
 
-/// The X-Wing draft-06 combiner:
+/// The X-Wing combiner (draft-connolly-cfrg-xwing-kem revision 11 (libcrux: `XWingKemDraft06`)):
 /// `SHA3-256(ss_M ‖ ss_X ‖ ct_X ‖ pk_X ‖ "\.//^\")`.
 #[must_use]
 pub fn xwing_combiner(
@@ -421,12 +472,12 @@ impl OnionError {
     #[must_use]
     pub fn label(&self) -> &'static str {
         match self {
-            Self::HeaderOpenFailed => "onion_hdr_open_failed",
-            Self::NextSlotMismatch => "onion_next_slot_mismatch",
-            Self::BodyTampered => "onion_body_tampered",
-            Self::Crypto(_) | Self::Malformed(_) => "onion_packet_malformed",
-            Self::RouteLength(_) => "onion_route_length",
-            Self::BodyTooLarge(_) => "onion_body_too_large",
+            Self::HeaderOpenFailed => tokens::HDR_OPEN_FAILED,
+            Self::NextSlotMismatch => tokens::NEXT_SLOT_MISMATCH,
+            Self::BodyTampered => tokens::BODY_TAMPERED,
+            Self::Crypto(_) | Self::Malformed(_) => tokens::PACKET_MALFORMED,
+            Self::RouteLength(_) => tokens::ROUTE_LENGTH,
+            Self::BodyTooLarge(_) => tokens::BODY_TOO_LARGE,
         }
     }
 }
@@ -436,8 +487,9 @@ fn crypto(e: impl std::fmt::Display) -> OnionError {
 }
 
 /// Where a build draws its randomness: the encapsulation seeds and the
-/// random header slots. Production draws from `ciris_crypto::random`; the
-/// known-answer tests draw from a fixed SHAKE256 stream.
+/// random header slots. Production draws from `ciris_crypto::random` (the
+/// OS generator behind a health latch); only test and `mesh-harness` builds
+/// can name another source (`FixedEntropy` and the `*_with` builders).
 pub trait Entropy {
     /// Fill `buf`.
     ///
@@ -457,12 +509,15 @@ impl Entropy for SystemEntropy {
 }
 
 /// A deterministic stream: `SHAKE256(seed)` read in order. For known answers
-/// only — never for a packet that leaves the node.
+/// only — never for a packet that leaves the node, so it does not exist in a
+/// release build.
+#[cfg(any(test, feature = "mesh-harness"))]
 pub struct FixedEntropy {
     stream: Vec<u8>,
     at: usize,
 }
 
+#[cfg(any(test, feature = "mesh-harness"))]
 impl FixedEntropy {
     /// A stream of `len` bytes from `seed`.
     #[must_use]
@@ -473,6 +528,7 @@ impl FixedEntropy {
     }
 }
 
+#[cfg(any(test, feature = "mesh-harness"))]
 impl Entropy for FixedEntropy {
     fn fill(&mut self, buf: &mut [u8]) -> Result<(), OnionError> {
         let end = self.at + buf.len();
@@ -694,14 +750,29 @@ pub struct RouteBlob {
 /// # Errors
 /// [`OnionError::RouteLength`] unless `hops` is 1..=3; a primitive's refusal.
 pub fn build_route_blob(hops: &[HopSpec]) -> Result<(RouteBlob, RouteKeys), OnionError> {
-    build_route_blob_with(hops, &mut SystemEntropy)
+    build_route_blob_from(hops, &mut SystemEntropy)
 }
 
-/// [`build_route_blob`] with an explicit entropy source.
+/// [`build_route_blob`] with an explicit entropy source. Test and harness builds
+/// only: a release build draws from the OS generator alone.
 ///
 /// # Errors
 /// As [`build_route_blob`].
+#[cfg(any(test, feature = "mesh-harness"))]
 pub fn build_route_blob_with(
+    hops: &[HopSpec],
+    rng: &mut dyn Entropy,
+) -> Result<(RouteBlob, RouteKeys), OnionError> {
+    build_route_blob_from(hops, rng)
+}
+
+/// The body of [`build_route_blob`] over any entropy source. Crate-internal: the
+/// sender passes the OS generator; only test and harness builds can pass
+/// another.
+///
+/// # Errors
+/// As [`build_route_blob`].
+pub(crate) fn build_route_blob_from(
     hops: &[HopSpec],
     rng: &mut dyn Entropy,
 ) -> Result<(RouteBlob, RouteKeys), OnionError> {
@@ -771,14 +842,30 @@ fn assemble(header: Vec<u8>, keys: &RouteKeys, payload: &[u8]) -> Result<Vec<u8>
 /// # Errors
 /// [`OnionError::RouteLength`] / [`OnionError::BodyTooLarge`]; a primitive's refusal.
 pub fn build_packet(hops: &[HopSpec], payload: &[u8]) -> Result<Vec<u8>, OnionError> {
-    build_packet_with(hops, payload, &mut SystemEntropy)
+    build_packet_from(hops, payload, &mut SystemEntropy)
 }
 
-/// [`build_packet`] with an explicit entropy source.
+/// [`build_packet`] with an explicit entropy source. Test and harness builds
+/// only: a release build draws from the OS generator alone.
 ///
 /// # Errors
 /// As [`build_packet`].
+#[cfg(any(test, feature = "mesh-harness"))]
 pub fn build_packet_with(
+    hops: &[HopSpec],
+    payload: &[u8],
+    rng: &mut dyn Entropy,
+) -> Result<Vec<u8>, OnionError> {
+    build_packet_from(hops, payload, rng)
+}
+
+/// The body of [`build_packet`] over any entropy source. Crate-internal: the
+/// sender passes the OS generator; only test and harness builds can pass
+/// another.
+///
+/// # Errors
+/// As [`build_packet`].
+pub(crate) fn build_packet_from(
     hops: &[HopSpec],
     payload: &[u8],
     rng: &mut dyn Entropy,
@@ -807,14 +894,31 @@ pub fn build_packet_onto_blob(
     blob: &RouteBlob,
     payload: &[u8],
 ) -> Result<Vec<u8>, OnionError> {
-    build_packet_onto_blob_with(hops, blob, payload, &mut SystemEntropy)
+    build_packet_onto_blob_from(hops, blob, payload, &mut SystemEntropy)
 }
 
-/// [`build_packet_onto_blob`] with an explicit entropy source.
+/// [`build_packet_onto_blob`] with an explicit entropy source. Test and harness builds
+/// only: a release build draws from the OS generator alone.
 ///
 /// # Errors
 /// As [`build_packet_onto_blob`].
+#[cfg(any(test, feature = "mesh-harness"))]
 pub fn build_packet_onto_blob_with(
+    hops: &[HopSpec],
+    blob: &RouteBlob,
+    payload: &[u8],
+    rng: &mut dyn Entropy,
+) -> Result<Vec<u8>, OnionError> {
+    build_packet_onto_blob_from(hops, blob, payload, rng)
+}
+
+/// The body of [`build_packet_onto_blob`] over any entropy source. Crate-internal: the
+/// sender passes the OS generator; only test and harness builds can pass
+/// another.
+///
+/// # Errors
+/// As [`build_packet_onto_blob`].
+pub(crate) fn build_packet_onto_blob_from(
     hops: &[HopSpec],
     blob: &RouteBlob,
     payload: &[u8],
@@ -1165,7 +1269,37 @@ mod tests {
         );
     }
 
-    // ─── Known answers (for the CC submission; docs/onion_packet_wire.md §8) ───
+    /// The node's own custody (`StaticKeySource` resolved to a
+    /// [`StaticDecap`]; ciris-crypto's X-Wing, the RustCrypto `x-wing`
+    /// crate) and libcrux's `XWingKemDraft06` seed form agree on the public key and
+    /// on every peel, byte for byte: a hop key held in custody answers the
+    /// packets built to the key the route row publishes.
+    #[test]
+    fn a_custody_hop_secret_agrees_with_the_libcrux_seed_form() {
+        use crate::mesh::handshake::SoftStatic;
+        for n in [0x37u8, 0x01, 0xfe] {
+            let seed = [n; 32];
+            let seed_form = HopSecret::from_xwing_seed(&seed).unwrap();
+            let decap: Arc<dyn StaticDecap> = Arc::new(SoftStatic::from_seed(&seed));
+            let custody = HopSecret::from_decap(decap).unwrap();
+            assert_eq!(seed_form.public(), custody.public(), "seed {n}");
+            let p = build_packet(&[spec(&custody, [0; 16], FLAG_FINAL)], b"custody").unwrap();
+            let a = peel(&seed_form, &p).unwrap();
+            let b = peel(&custody, &p).unwrap();
+            assert_eq!(a.packet, b.packet, "seed {n}");
+            assert_eq!(a.replay_tag, b.replay_tag);
+            assert_eq!(b.payload().unwrap(), b"custody");
+        }
+        assert!(HopKey::from_xwing_bytes(&[0u8; XWING_PK - 1]).is_err());
+    }
+
+    // ─── Known answers ───
+    //
+    // Both tests and every expected value are carried unchanged from the
+    // 44-line tree: `git show 138f5afa:src/onion/packet.rs` (the `kat_*`
+    // tests and `KAT_EXPECTED`) and `git show 138f5afa:docs/onion_packet_wire.md`
+    // §8 (the same nine values, the seed, the draws and the route). The
+    // ruling of 2026-11-30 names them as the packet's normative known answers.
 
     const KAT_SEED: &[u8] = b"CIRIS outfox-xwing-v1 KAT 2026-11-01";
 
@@ -1273,4 +1407,40 @@ mod tests {
         "13e3ef27d46cab4f8cde8cfce6b423447408fd94e0bdffdee4fcee11f87d8386", // exit_body_sha3
         "d4005ef344b5bacd6c0a0dfa36f869cbd9f6b4a50fa2a3811e351be1ae7ce005", // replay_tag_hop1
     ];
+
+    // ─── X-Wing revision 11 known answers ───
+
+    const XWING_REV11_VECTORS: &str = include_str!("vectors/draft-connolly-cfrg-xwing-kem-11.json");
+    /// sha256 of the vendored file: CIRISVerify v23.11.0 (a51f237d),
+    /// `src/ciris-crypto/tests/vectors/xwing/draft-connolly-cfrg-xwing-kem-11.json`.
+    const XWING_REV11_SHA256: &str =
+        "4029f8b1ad74abf82ecee9ca2bd781a31bd3aa260973e474a32be606836d4647";
+
+    /// libcrux's `XWingKemDraft06` produces the bytes of
+    /// draft-connolly-cfrg-xwing-kem revision 11: key generation from the
+    /// seed, derandomised encapsulation (`eseed`), and decapsulation.
+    #[test]
+    fn xwing_libcrux_draft06_matches_the_revision_11_known_answers() {
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            hex::encode(Sha256::digest(XWING_REV11_VECTORS.as_bytes())),
+            XWING_REV11_SHA256,
+            "the vendored file is verify v23.11.0's"
+        );
+        let cases: Vec<serde_json::Value> = serde_json::from_str(XWING_REV11_VECTORS).unwrap();
+        assert_eq!(cases.len(), 3);
+        let h = |c: &serde_json::Value, k: &str| hex::decode(c[k].as_str().unwrap()).unwrap();
+        let alg = libcrux_kem::Algorithm::XWingKemDraft06;
+        for (n, c) in cases.iter().enumerate() {
+            let seed = h(c, "seed");
+            let (sk, pk) = libcrux_kem::key_gen_derand(alg, &seed).unwrap();
+            assert_eq!(pk.encode(), h(c, "pk"), "case {n}: pk");
+            let (ss, ct) = pk.encapsulate_derand(&h(c, "eseed")).unwrap();
+            assert_eq!(ct.encode(), h(c, "ct"), "case {n}: ct");
+            assert_eq!(ss.encode(), h(c, "ss"), "case {n}: ss (encapsulate)");
+            let ct2 = libcrux_kem::Ct::decode(alg, &h(c, "ct")).unwrap();
+            let ss2 = ct2.decapsulate(&sk).unwrap();
+            assert_eq!(ss2.encode(), h(c, "ss"), "case {n}: ss (decapsulate)");
+        }
+    }
 }

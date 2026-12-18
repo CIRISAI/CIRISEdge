@@ -1,0 +1,2562 @@
+//! The call core: ONE pure core for a call.
+//!
+//! Events in, actions out, time passed in, every table bounded. It composes
+//! what the other modules are:
+//!
+//! - [`Bindings`]: the bound chunk keys. A binding's
+//!   publisher is asked about through [`CoreOut::AskMember`] and answered with
+//!   [`CoreIn::Member`] (a member, not a member, or not yet). A binding waits in
+//!   the bounded pending table meanwhile, and the chunks of its stream are
+//!   counted unbound and dropped: chunks never wait.
+//! - [`keys`](super::keys): the key per stream and epoch of the call's MLS
+//!   group ([`CallKeys`]). A missing key is a wait.
+//! - [`Sender`] and [`ReceiveStage`]: the two media pipelines.
+//! - [`RoomTree`]: who relays whose media to whom. The
+//!   core feeds it links, estimates, bound publishers, the roster, attendees and
+//!   every chunk, and executes its `Send`, `Forward`, `OwnTargets` and
+//!   `Subscribed`.
+//!
+//! **The roster.** The host gives members with their 32-byte identity
+//! thumbprints and verifying keys. The core sorts them bytewise by thumbprint
+//! before indexing, so every member indexes identically
+//! ([`CallCore::roster_order`]). When a change moves a continuing member's index
+//! the tables keyed by index are rebuilt, and bindings are learned again from
+//! the re-announcements.
+//!
+//! **Revocation.** A member the roster drops loses its bindings and its links at
+//! once. The call group's next epoch is made without it, every publisher moves its
+//! own streams there ([`HostCmd::UseEpoch`]), and the removed member never holds a
+//! key of that epoch. Until such an epoch stands own media may be held
+//! ([`HostCmd::HoldMedia`]).
+//!
+//! Chunks and bytes: the core never touches a link. It names links by
+//! [`LinkId`], emits [`CoreOut::Pace`] for a chunk and [`CoreOut::Control`] for a
+//! control message, and the driver does the sealing for the hop and the sending.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use ciris_crypto::composite::CompositePublicKey;
+use rand::rngs::StdRng;
+use rand::{RngCore, SeedableRng};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use super::auth::{
+    stream_id, Accepted, AuthError, BacklogStamp, BindingSigner, Bindings, ChunkSigner, CodecMap,
+    EndStatement, Framing, MemberAnswer, Profile, SignedEnd, StreamKeyBinding, StreamKind,
+    BINDING_REANNOUNCE_MS, FINAL_SEQ_NONE,
+};
+use super::inner::HopKey;
+use super::keys::CallKeys;
+use super::port::{wire_bytes, Lane, LinkId, PaceUnit};
+use super::recv::{Ctx, LinkRx, ReceiveStage, RecvOut, Route};
+use super::send::{class_of, MediaFrame, OwnStream, SealedUnit, Sender};
+use super::tree::{RoomTree, RosterEntry, RosterView, TreeConfig, TreeIn, TreeOut};
+use super::types::{
+    CallId, CodecClass, Layer, LayerPolicy, MemberIx, ReceivedFrame, RoomRef, StreamId,
+};
+use super::wire::{decode, encode, CallFrame};
+use crate::store_port::PeerRef;
+
+/// Members one call attends at once.
+pub const MAX_ATTENDEES: usize = 16;
+/// Members of the room's roster.
+pub const MAX_ROSTER: usize = 256;
+/// How long a peer's link may be gone before the attendee is reported lost.
+pub const ATTENDEE_LOST_AFTER_MS: u64 = 5_000;
+/// How long with no link to anyone, while others attend, before the call is
+/// reported stranded.
+pub const STRANDED_AFTER_MS: u64 = 5_000;
+/// The least change in the budget's media rate that is reported as a new target.
+pub const TARGET_BITRATE_STEP: f64 = 0.10;
+/// How long after a signed end the truncation verdict is taken: the reorder
+/// window's ceiling.
+pub const END_VERDICT_AFTER_MS: u64 = super::recv::REORDER_WINDOW_MAX_MS;
+/// Ended streams awaiting their verdict.
+pub const MAX_ENDING: usize = 32;
+/// Rows of per-leg stats one snapshot holds.
+pub const CALL_LEG_ROWS_MAX: usize = 64;
+/// Rows of per-stream stats one snapshot holds.
+pub const CALL_STREAM_ROWS_MAX: usize = 64;
+/// How long a stream's counters stay readable after it ended, so a short
+/// session is still read.
+pub const STREAM_STATS_KEEP_MS: u64 = 30_000;
+/// How often the stats roll: bitrates are the bytes of the last such window.
+pub const STATS_ROLL_MS: u64 = 1_000;
+
+// ------------------------------------------------------------ what a call counts
+
+/// Where a leg's packets travel, as the link layer sees it. The call crate does
+/// not depend on the mesh, so the mesh's own path kind is mapped onto this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LegPath {
+    /// A punched point-to-point path.
+    Direct,
+    /// Through at least one transport node.
+    Forwarded {
+        /// Hops to the peer.
+        hops: u8,
+    },
+    /// One hop over a shared interface.
+    Neighbour,
+    /// The layer cannot tell.
+    Unknown,
+}
+
+impl LegPath {
+    /// A stable lowercase name, with no hop count.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            LegPath::Direct => "direct",
+            LegPath::Forwarded { .. } => "forwarded",
+            LegPath::Neighbour => "neighbour",
+            LegPath::Unknown => "unknown",
+        }
+    }
+}
+
+/// One live leg of the call: the link to one member, read once a second.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LegStats {
+    /// The member on the far end.
+    pub member: PeerRef,
+    /// The link's id (the runtime's handle, never an address).
+    pub link: u64,
+    /// The stream last heard on this leg, if any.
+    pub stream: Option<StreamId>,
+    /// The path the leg travels.
+    pub path: LegPath,
+    /// How long the leg has been up, in milliseconds.
+    pub up_for_ms: u64,
+    /// How long the media link took to open from its dial, if the runtime
+    /// dialled it.
+    pub opened_ms: Option<u64>,
+    /// The last smoothed round trip the host gave, in milliseconds.
+    pub rtt_ms: Option<f64>,
+    /// The last queueing delay the host gave for this leg, in milliseconds.
+    pub queue_ms: Option<f64>,
+    /// Plaintext payload bits per second sent on the leg in the last window.
+    pub send_bps: u64,
+    /// Plaintext payload bits per second received on the leg in the last
+    /// window.
+    pub recv_bps: u64,
+    /// Datagrams the link lost (gaps in its sequence numbers), since it came up.
+    pub datagrams_lost: u64,
+    /// Datagrams refused as replays or as behind the newest, since it came up.
+    pub datagrams_replayed: u64,
+    /// Frames dropped whole because a fragment never came, on the streams last
+    /// heard on this leg.
+    pub frames_lost: u64,
+    /// Chunks skipped by the reorder window, on the streams last heard on this
+    /// leg.
+    pub chunks_skipped: u64,
+    /// RFC 3550 interarrival jitter against the publishers' signed source time,
+    /// in milliseconds.
+    pub jitter_ms: Option<f64>,
+    /// The reorder window of the stream last heard, in milliseconds.
+    pub reorder_window: u32,
+    /// The layer class byte of the chunk last heard.
+    pub codec: Option<u8>,
+    /// Time the leg's media was paused for a key removal pending commit. Filled
+    /// by the MLS key plane; 0 until then.
+    pub paused_ms: u64,
+    /// Sends the media link refused as congested, since it opened. Filled by
+    /// the runtime (the call crate does not see the link); 0 here.
+    pub media_congested: u64,
+    /// Inbound datagrams the media link shed because its queue was full. Filled
+    /// by the runtime; 0 here.
+    pub media_in_shed: u64,
+}
+
+/// One stream of the call, own or received.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamStats {
+    /// The stream.
+    pub stream: StreamId,
+    /// This node publishes it.
+    pub own: bool,
+    /// Who publishes it.
+    pub publisher: PeerRef,
+    /// Media or a share.
+    pub kind: StreamKind,
+    /// The layer class of the last chunk.
+    pub codec_class: CodecClass,
+    /// The layer class byte, as the chunk header carries it.
+    pub codec_id: Option<u8>,
+    /// The epoch of the last chunk.
+    pub epoch: u64,
+    /// Chunks sent, or heard and opened.
+    pub chunks: u64,
+    /// Media payload bytes of those chunks.
+    pub bytes: u64,
+    /// Frames sent, or delivered whole.
+    pub frames: u64,
+    /// Frames per second times 100, read off capture or source time and never
+    /// off arrival. The host's decoder is authoritative.
+    pub fps_x100: u32,
+    /// Keyframe requests made to the encoder (own streams).
+    pub keyframes_wanted: u64,
+    /// Own: frames dropped at the source past their deadline. Received: chunks
+    /// the reorder window skipped.
+    pub skipped: u64,
+    /// Chunks that arrived after their slot was released or skipped.
+    pub late: u64,
+    /// Second copies dropped.
+    pub duplicates: u64,
+    /// Received: frames dropped whole because a fragment never came.
+    pub frames_incomplete: u64,
+    /// The highest layer cell sent or heard.
+    pub top_layer: Layer,
+    /// The signed end left chunks that never all arrived.
+    pub truncated: bool,
+    /// When the stream started here, on the call clock.
+    pub since_ms: u64,
+    /// When it ended, on the call clock, if it did.
+    pub ended_at_ms: Option<u64>,
+}
+
+/// What one stream came to, in a call's summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamTotals {
+    /// Media or a share.
+    pub kind: StreamKind,
+    /// The layer class.
+    pub codec_class: CodecClass,
+    /// Chunks.
+    pub chunks: u64,
+    /// Media payload bytes.
+    pub bytes: u64,
+    /// Frames.
+    pub frames: u64,
+    /// Skipped.
+    pub skipped: u64,
+    /// The signed end left chunks that never all arrived.
+    pub truncated: bool,
+}
+
+/// Milliseconds a call's legs spent on each kind of path.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LegMs {
+    /// On a punched direct path.
+    pub direct: u64,
+    /// Forwarded through a transport node.
+    pub forwarded: u64,
+    /// One hop over a shared interface.
+    pub neighbour: u64,
+    /// On a path the layer could not name.
+    pub unknown: u64,
+}
+
+/// The way to the first sound, each step in milliseconds after the host's join
+/// was accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FirstSound {
+    /// The first hello that asks to be let in was sent; `None` where this node
+    /// held its leaf from the start.
+    pub knocked_ms: Option<u64>,
+    /// This node held a leaf of the call group and a key of it.
+    pub member_ms: Option<u64>,
+    /// The first frame of another member was opened.
+    pub heard_ms: Option<u64>,
+}
+
+/// What a call came to, carried on `WireEvent::Ended`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallSummary {
+    /// The id of the call.
+    pub call_id: CallId,
+    /// The room.
+    pub room: RoomRef,
+    /// Why it ended: `call_end_host`, `call_end_left`, `call_end_backgrounded`,
+    /// `call_not_a_member`, `call_start_failed`, `call_not_let_in` (nobody let
+    /// this node into the call group in time), `call_group_left` (its leaf was
+    /// removed) or `call_group_stranded` (it cannot follow the group's line).
+    pub cause: &'static str,
+    /// When the call started, on the node clock.
+    pub started_at_ms: u64,
+    /// When it ended, on the node clock.
+    pub ended_at_ms: u64,
+    /// Distinct members a leg was up to.
+    pub members_seen: u16,
+    /// Legs that came up.
+    pub legs_up: u32,
+    /// Legs that went down.
+    pub legs_down: u32,
+    /// Leg time by path kind.
+    pub leg_ms_by_path: LegMs,
+    /// Times a leg's path changed.
+    pub path_changes: u32,
+    /// Times a stream failed over to another parent.
+    pub failovers: u64,
+    /// Time with attendees to reach and a link to none, once it was reported
+    /// stranded.
+    pub stranded_ms: u64,
+    /// Time own media was held because a member was removed from the room and no
+    /// epoch of the call group without it stood yet.
+    pub paused_ms: u64,
+    /// How long the way to the first sound took.
+    pub first_sound: FirstSound,
+    /// Times this node's own streams rolled to a new key.
+    pub key_rolls: u32,
+    /// The epoch this node's own streams were sealed at last.
+    pub last_epoch: u64,
+    /// Own streams, each as last counted.
+    pub own: Vec<StreamTotals>,
+    /// Received streams, each as last counted.
+    pub received: Vec<StreamTotals>,
+    /// Keyframe requests made to the encoder.
+    pub keyframes_wanted: u64,
+    /// The last encoder target the budget gave, bits per second.
+    pub target_bitrate_last_bps: Option<u64>,
+    /// Frames dropped because the host was behind.
+    pub frames_dropped_host_behind: u64,
+    /// Every counter the call held at the end, after the drain.
+    pub counts: BTreeMap<&'static str, u64>,
+}
+
+/// A call event and when it happened on the node clock.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedEvent {
+    /// When, in milliseconds on the call's clock.
+    pub at_ms: u64,
+    /// What.
+    pub event: CallEvent,
+}
+
+/// Keep at most `max` rows; the second value is how many were cut.
+pub fn capped<T>(mut rows: Vec<T>, max: usize) -> (Vec<T>, u64) {
+    let over = rows.len().saturating_sub(max);
+    rows.truncate(max);
+    (rows, over as u64)
+}
+
+/// A byte counter read once a window: the bitrate is the bytes of the last
+/// window.
+#[derive(Debug, Default, Clone, Copy)]
+struct Meter {
+    mark_total: u64,
+    mark_at: u64,
+    bps: u64,
+}
+
+impl Meter {
+    fn starting(total: u64, now_ms: u64) -> Self {
+        Self {
+            mark_total: total,
+            mark_at: now_ms,
+            bps: 0,
+        }
+    }
+
+    fn roll(&mut self, total: u64, now_ms: u64) {
+        let ms = now_ms.saturating_sub(self.mark_at);
+        if ms == 0 {
+            return;
+        }
+        self.bps = total
+            .saturating_sub(self.mark_total)
+            .saturating_mul(8_000)
+            .checked_div(ms)
+            .unwrap_or(0);
+        self.mark_total = total;
+        self.mark_at = now_ms;
+    }
+}
+
+/// The leg to one member.
+struct LegRec {
+    link: LinkId,
+    path: LegPath,
+    up_at_ms: u64,
+    opened_ms: Option<u64>,
+    rtt_ms: Option<f64>,
+    queue_ms: Option<f64>,
+    tx_total: u64,
+    tx: Meter,
+    rx: Meter,
+}
+
+/// What the core remembers of a stream beyond its counters.
+struct StreamMeta {
+    publisher: PeerRef,
+    kind: StreamKind,
+}
+
+// ------------------------------------------------------------- the host's view
+
+/// One roster member as the host gives it.
+#[derive(Clone, Debug)]
+pub struct RosterMember {
+    /// The member's identity reference.
+    pub peer: PeerRef,
+    /// The member's 32-byte identity thumbprint. The roster is indexed by it.
+    pub thumbprint: [u8; 32],
+    /// The key the member's device signs its stream bindings with.
+    pub key: Box<CompositePublicKey>,
+    /// The device: the reference of the key its leaf of the call group is vouched
+    /// by.
+    pub device: Arc<str>,
+    /// Who that key signs as: its person, an agent itself, a private room's
+    /// voice. It is the `sub` of the device's KeyPackage rows.
+    pub member: Arc<str>,
+}
+
+/// The room's roster as the host gives it.
+#[derive(Clone, Debug, Default)]
+pub struct Roster {
+    /// Monotone: an older version is ignored.
+    pub version: u64,
+    /// The members, in any order. At most [`MAX_ROSTER`].
+    pub members: Vec<RosterMember>,
+}
+
+impl Roster {
+    /// The index `peer` has once the roster is sorted bytewise by thumbprint:
+    /// the same index every member gives it.
+    pub fn index_of(&self, peer: &PeerRef) -> Option<MemberIx> {
+        let mut sorted: Vec<&RosterMember> = self.members.iter().collect();
+        sorted.sort_by_key(|m| m.thumbprint);
+        let at = sorted.iter().position(|m| &m.peer == peer)?;
+        u32::try_from(at).ok()
+    }
+}
+
+/// What the host hands the call to start it.
+pub struct CallStart {
+    /// The room.
+    pub room: RoomRef,
+    /// The id of the call.
+    pub call_id: CallId,
+    /// This node's identity reference: the binding's publisher.
+    pub me: PeerRef,
+    /// Signs this node's bindings.
+    pub signer: Arc<dyn BindingSigner + Send + Sync>,
+    /// The epoch this node's own streams are sealed at from the start; `None`
+    /// where this node is not in the call group yet ([`HostCmd::UseEpoch`]).
+    pub epoch: Option<u64>,
+    /// The roster.
+    pub roster: Roster,
+    /// Who has joined, the host's reading of its rows.
+    pub attendees: Vec<PeerRef>,
+    /// Offer to relay other members' streams.
+    pub relay: bool,
+    /// The default receive policy.
+    pub layers: LayerPolicy,
+}
+
+/// Why a call could not start or a roster could not be taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum CoreError {
+    /// The roster is over [`MAX_ROSTER`].
+    #[error("the roster is over {MAX_ROSTER} members")]
+    RosterTooLarge,
+    /// Two members have one thumbprint, or one identity twice.
+    #[error("the roster names a member twice")]
+    DuplicateMember,
+    /// This node is not on the roster.
+    #[error("this node is not on the roster")]
+    NotAMember,
+    /// More attendees than a call holds.
+    #[error("more than {MAX_ATTENDEES} attendees")]
+    TooManyAttendees,
+    /// The system random generator failed its health check or errored.
+    #[error("the system random generator is unavailable")]
+    NoRandomness,
+}
+
+impl CoreError {
+    /// A stable lowercase token for telemetry.
+    pub const fn token(&self) -> &'static str {
+        match self {
+            CoreError::RosterTooLarge => "call_roster_too_large",
+            CoreError::DuplicateMember => "call_roster_duplicate",
+            CoreError::NotAMember => "call_not_a_member",
+            CoreError::TooManyAttendees => "call_attendees_full",
+            CoreError::NoRandomness => "call_no_randomness",
+        }
+    }
+}
+
+/// What a call tells the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallEvent {
+    /// This node's own stream is published.
+    TrackPublished {
+        /// The stream.
+        stream: StreamId,
+    },
+    /// A publish was refused, by this token.
+    PublishRefused {
+        /// Why.
+        reason: &'static str,
+    },
+    /// Another member's stream is bound: its chunks can be told from forgeries.
+    TrackBound {
+        /// The stream.
+        stream: StreamId,
+        /// Who publishes it.
+        publisher: PeerRef,
+        /// Media or a share.
+        kind: StreamKind,
+    },
+    /// A stream ended on its publisher's signed word.
+    TrackEnded {
+        /// The stream.
+        stream: StreamId,
+        /// The publisher left the call (not only this stream).
+        leave: bool,
+        /// Chunks up to the signed end never all arrived.
+        truncated: bool,
+    },
+    /// A video frame went missing: the encoder should send a keyframe.
+    KeyframeWanted {
+        /// The own stream.
+        stream: StreamId,
+    },
+    /// The node budget leaves media this rate: the encoder's target.
+    TargetBitrate {
+        /// Bits per second.
+        bps: u64,
+    },
+    /// The relay tree says this node's uplink is backed up (drain, stall or
+    /// stale rows): its own media is held back at the source until it clears.
+    /// Fires once per episode; the frames dropped are counted as
+    /// `call_own_media_withheld`.
+    MediaWithheld {
+        /// The own stream whose frame was first held.
+        stream: StreamId,
+    },
+    /// The uplink cleared: own media is published again.
+    MediaResumed {
+        /// How long it was withheld, in call-clock milliseconds.
+        withheld_ms: u64,
+    },
+    /// Who this node has a link to now.
+    Reach {
+        /// The linked members.
+        linked: Vec<PeerRef>,
+    },
+    /// An attendee's link has been gone past [`ATTENDEE_LOST_AFTER_MS`].
+    AttendeeLost {
+        /// Who.
+        peer: PeerRef,
+    },
+    /// This node's own streams rolled to a new key.
+    KeyRolled {
+        /// The new epoch.
+        epoch: u64,
+    },
+    /// This node has attendees to reach and a link to none of them.
+    Stranded,
+    /// A leg came up: the call has a link to `peer`.
+    LegUp {
+        /// The member.
+        peer: PeerRef,
+        /// The link's id.
+        link: u64,
+        /// The path it travels.
+        path: LegPath,
+        /// How long the media link took to open from its dial, if the runtime
+        /// dialled it.
+        opened_ms: Option<u64>,
+        /// When, on the call clock.
+        at_ms: u64,
+        /// The call both ends are in.
+        call_id: CallId,
+        /// Both ends said they are in this call's group, and the peer is a leaf
+        /// of it. No leg comes up otherwise.
+        call_checked: bool,
+    },
+    /// A member of the room this node has a link to is in another call: no leg
+    /// comes up, and the link is not asked for again until this node joins
+    /// again, its attendees are set again, or the peer says it is in this call.
+    PeerInOtherCall {
+        /// The member.
+        peer: PeerRef,
+    },
+    /// An attendee left no KeyPackage that reached this node, so nobody here can
+    /// let it into the call: its app is older than calls of this kind, or has not
+    /// been started since it was updated. Told once per attendee list. It is let
+    /// in as any other once its package arrives and it asks.
+    PeerMustUpdate {
+        /// The attendee.
+        peer: PeerRef,
+    },
+    /// The first frame of another member was opened and is there for the host.
+    FirstFrame {
+        /// The stream.
+        stream: StreamId,
+        /// Who publishes it.
+        publisher: PeerRef,
+    },
+    /// A leg went down.
+    LegDown {
+        /// The member.
+        peer: PeerRef,
+        /// The link's id.
+        link: u64,
+        /// How long it was up, in milliseconds.
+        up_for_ms: u64,
+        /// Why: `link_closed`, `replaced`, `roster_dropped`, `call_ended`,
+        /// `member_removed` (its removal is held), `left_group` (it is no leaf
+        /// of the call group any more) or `other_call`.
+        cause: &'static str,
+        /// When, on the call clock.
+        at_ms: u64,
+        /// The call it was a leg of.
+        call_id: CallId,
+    },
+    /// A leg's path changed (it went direct, or fell back).
+    LegPathChanged {
+        /// The member.
+        peer: PeerRef,
+        /// The path before.
+        from: LegPath,
+        /// The path now.
+        to: LegPath,
+        /// When, on the call clock.
+        at_ms: u64,
+    },
+}
+
+/// A command from the host.
+#[derive(Debug, Clone)]
+pub enum HostCmd {
+    /// Publish a track: a camera, a microphone or a share.
+    Publish {
+        /// The codec of each layer class the stream uses.
+        codecs: CodecMap,
+        /// Fragment frames or not.
+        framing: Framing,
+        /// Media or a share.
+        kind: StreamKind,
+    },
+    /// Stop publishing a stream.
+    Unpublish {
+        /// The stream.
+        stream: StreamId,
+    },
+    /// One encoded frame of an own stream.
+    Media {
+        /// The stream.
+        stream: StreamId,
+        /// The frame.
+        frame: MediaFrame,
+    },
+    /// Receive another member's stream (the default is to receive every bound
+    /// stream), at most `cap`.
+    Subscribe {
+        /// The stream.
+        stream: StreamId,
+        /// The most of it to take.
+        cap: Option<LayerPolicy>,
+    },
+    /// Stop handing a stream to the host. It is still relayed if asked.
+    Unsubscribe {
+        /// The stream.
+        stream: StreamId,
+    },
+    /// This node's own streams are sealed at this epoch of the call group from
+    /// now on. An epoch that is not above the one in use changes nothing: a
+    /// stream's chunk counter starts at 0 in each epoch, so an epoch is used
+    /// once.
+    UseEpoch(u64),
+    /// Seal nothing more (`true`), or go on (`false`): a member is removed and
+    /// no epoch without it stands yet.
+    HoldMedia(bool),
+    /// Start or stop offering to relay.
+    SetRelay(bool),
+    /// Leave the call: every own stream ends on a signed word.
+    Leave {
+        /// The app went to the background, not away.
+        backgrounded: bool,
+    },
+}
+
+/// Everything that can happen to a call.
+pub enum CoreIn<'a> {
+    /// Time passed: a tick.
+    Tick,
+    /// The host.
+    Host(HostCmd),
+    /// A datagram arrived on `link`.
+    Media {
+        /// The link.
+        link: LinkId,
+        /// The link layer's sequence number for it.
+        link_seq: u32,
+        /// The datagram.
+        bytes: &'a [u8],
+    },
+    /// A control message arrived from member `from`.
+    Control {
+        /// The link's attributed member.
+        from: MemberIx,
+        /// The message (`ver || kind || body`).
+        bytes: &'a [u8],
+    },
+    /// A link to member `m` came up.
+    LinkUp {
+        /// The member.
+        m: MemberIx,
+        /// The link.
+        link: LinkId,
+        /// The receiving end's hop state.
+        rx: LinkRx,
+        /// The path the link travels.
+        path: LegPath,
+        /// How long the media link took to open from its dial, if known.
+        opened_ms: Option<u64>,
+    },
+    /// The path `link` travels changed.
+    PathChanged {
+        /// The link.
+        link: LinkId,
+        /// The path now.
+        path: LegPath,
+    },
+    /// The call is over: every leg goes down.
+    Ended,
+    /// `link` to member `m` is gone: the member is down only if it was the
+    /// link in use.
+    LinkDown {
+        /// The member.
+        m: MemberIx,
+        /// The link.
+        link: LinkId,
+        /// Why, as [`CallEvent::LegDown`] says it.
+        cause: &'static str,
+    },
+    /// The call group changed: who may publish is asked again.
+    GroupMoved,
+    /// The key phase of `link` changed: the new key for what it opens, and the
+    /// old one kept for datagrams in flight.
+    Rekey {
+        /// The link.
+        link: LinkId,
+        /// The new hop key for the open direction.
+        key: HopKey,
+        /// The previous phase's open key.
+        previous: Option<HopKey>,
+    },
+    /// The store's answer about a binding's publisher.
+    Member {
+        /// Whose membership.
+        publisher: PeerRef,
+        /// The answer.
+        answer: MemberAnswer,
+    },
+    /// The host's roster changed.
+    Roster(Roster),
+    /// Who attends now.
+    Attendees(Vec<PeerRef>),
+    /// The smoothed round trip to `m`.
+    Rtt {
+        /// The member.
+        m: MemberIx,
+        /// Milliseconds.
+        ms: f64,
+    },
+    /// The node budget's reading.
+    Estimate {
+        /// The rate in force, if any.
+        rate_bps: Option<f64>,
+        /// The media share.
+        media_bps: Option<f64>,
+        /// The uplink-stall verdict.
+        stall: bool,
+        /// The egress backlog.
+        backlog_ms: Option<u64>,
+        /// How old the estimate is.
+        estimate_age_ms: u32,
+    },
+    /// The queue gauge of the leg to `m`.
+    Leg {
+        /// The member.
+        m: MemberIx,
+        /// Queueing delay above the floor.
+        queue_ms: f64,
+        /// A message is outstanding.
+        busy: bool,
+    },
+    /// `bytes` of media went out on the leg to `to`.
+    EgressSent {
+        /// The member.
+        to: MemberIx,
+        /// Bytes on the wire.
+        bytes: u64,
+        /// Plaintext payload bytes of the datagram (before the hop seal).
+        plain: u64,
+    },
+    /// `bytes` of media were refused or expired.
+    EgressDropped {
+        /// Bytes.
+        bytes: u64,
+    },
+    /// `bytes` of media were confirmed delivered.
+    EgressDelivered {
+        /// Bytes.
+        bytes: u64,
+    },
+}
+
+/// What the core asks its driver to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreOut {
+    /// Offer a chunk to the pacer. The hop seal is the driver's, at dequeue.
+    Pace(PaceUnit),
+    /// Send a control message to member `to` on its link, reliably.
+    Control {
+        /// The member.
+        to: MemberIx,
+        /// The message bytes (`ver || kind || body`), for a `Frame::Call`.
+        bytes: Vec<u8>,
+    },
+    /// A frame for the host.
+    Frame(ReceivedFrame),
+    /// An event for the host.
+    Event(CallEvent),
+    /// Ask the store whether `publisher` is a member, then answer with
+    /// [`CoreIn::Member`].
+    AskMember {
+        /// Whose membership.
+        publisher: PeerRef,
+    },
+    /// A link to this member is wanted and there is none.
+    NeedLink(PeerRef),
+    /// A counter to bump.
+    Count(&'static str),
+}
+
+// ------------------------------------------------------------------ the core
+
+struct OwnMeta {
+    binding: StreamKeyBinding,
+    wire: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct Member {
+    peer: PeerRef,
+    thumbprint: [u8; 32],
+    key: Arc<CompositePublicKey>,
+}
+
+/// What one handled event hands the tree's outputs.
+#[derive(Default)]
+struct Carry {
+    verified: Option<Verified>,
+    own: Option<(StreamId, SealedUnit)>,
+}
+
+struct Verified {
+    stream: StreamId,
+    epoch: u64,
+    seq: u64,
+    bytes: Arc<[u8]>,
+    class: super::types::Class,
+    deadline_ms: u64,
+}
+
+/// One call's state.
+pub struct CallCore {
+    room: RoomRef,
+    call_id: CallId,
+    me: PeerRef,
+    me_ix: MemberIx,
+    signer: Arc<dyn BindingSigner + Send + Sync>,
+    own_epoch: Option<u64>,
+    /// Since when own media is held for a removal, if it is, and how long it
+    /// was before.
+    held_since: Option<u64>,
+    held_ms: u64,
+    /// The first frame of another member was handed to the host.
+    heard: bool,
+    relay: bool,
+    roster_version: u64,
+    members: Vec<Member>,
+    index: HashMap<PeerRef, MemberIx>,
+    attendees: Vec<PeerRef>,
+    bindings: Bindings,
+    recv: ReceiveStage,
+    sender: Sender,
+    tree: RoomTree,
+    /// Since when own media is withheld (the tree's verdict), if it is.
+    withheld_since: Option<u64>,
+    tree_seed: u64,
+    links: BTreeMap<MemberIx, LinkId>,
+    link_member: HashMap<LinkId, MemberIx>,
+    down_since: BTreeMap<MemberIx, u64>,
+    lost_reported: HashSet<MemberIx>,
+    /// Attendees whose own signed end of a stream said they left (`Left` or
+    /// `Backgrounded`): they are not lost and not to be reached, until they
+    /// bind a stream again.
+    left_peers: HashSet<PeerRef>,
+    own: BTreeMap<StreamId, OwnMeta>,
+    subscribed: HashSet<StreamId>,
+    bound_streams: BTreeMap<StreamId, MemberIx>,
+    ending: Vec<(StreamId, u64)>,
+    rng: StdRng,
+    next_announce_ms: u64,
+    stranded_since: Option<u64>,
+    stranded_reported: bool,
+    last_target_bps: Option<u64>,
+    counts: BTreeMap<&'static str, u64>,
+    legs: BTreeMap<MemberIx, LegRec>,
+    stream_meta: BTreeMap<StreamId, StreamMeta>,
+    stranded_ms: u64,
+    stranded_open: Option<u64>,
+}
+
+impl CallCore {
+    /// A core for the call `start` describes. In a test or `mesh-harness` build
+    /// `seed` seeds the node's own randomness (join nonces, chunk signing keys,
+    /// jitter) so a witness can repeat a run. In every other build that
+    /// randomness (the join nonce and the chunk signing keys among it) comes from
+    /// the operating system's generator through the crypto library's
+    /// health-latched RNG, so a host cannot make a stream's signing key guessable
+    /// with a weak seed. `seed` still seeds the room tree's tie-breaking, which
+    /// holds no secret.
+    ///
+    /// # Errors
+    /// The roster errors; [`CoreError::NoRandomness`] when the system RNG fails.
+    pub fn new(start: CallStart, seed: u64) -> Result<Self, CoreError> {
+        #[cfg(any(test, feature = "mesh-harness"))]
+        let rng = StdRng::seed_from_u64(seed ^ 0x5eed_ca11);
+        #[cfg(not(any(test, feature = "mesh-harness")))]
+        let rng = {
+            let mut os = [0u8; 32];
+            ciris_crypto::random::fill(&mut os).map_err(|_| CoreError::NoRandomness)?;
+            StdRng::from_seed(os)
+        };
+        let mut core = Self {
+            room: start.room.clone(),
+            call_id: start.call_id,
+            me: start.me,
+            me_ix: 0,
+            signer: start.signer,
+            own_epoch: start.epoch,
+            held_since: None,
+            held_ms: 0,
+            heard: false,
+            relay: start.relay,
+            roster_version: 0,
+            members: Vec::new(),
+            index: HashMap::new(),
+            attendees: Vec::new(),
+            bindings: Bindings::new(start.room.clone()),
+            recv: ReceiveStage::new(),
+            sender: Sender::new(),
+            withheld_since: None,
+            tree: RoomTree::new(
+                TreeConfig {
+                    relay: start.relay,
+                    enforce_layers: false,
+                },
+                0,
+                seed,
+            ),
+            tree_seed: seed,
+            links: BTreeMap::new(),
+            link_member: HashMap::new(),
+            down_since: BTreeMap::new(),
+            lost_reported: HashSet::new(),
+            left_peers: HashSet::new(),
+            own: BTreeMap::new(),
+            subscribed: HashSet::new(),
+            bound_streams: BTreeMap::new(),
+            ending: Vec::new(),
+            rng,
+            next_announce_ms: BINDING_REANNOUNCE_MS,
+            stranded_since: None,
+            stranded_reported: false,
+            last_target_bps: None,
+            counts: BTreeMap::new(),
+            legs: BTreeMap::new(),
+            stream_meta: BTreeMap::new(),
+            stranded_ms: 0,
+            stranded_open: None,
+        };
+        core.recv.set_emit_verified(true);
+        core.install_roster(&start.roster, true)?;
+        // The tree is made for the member this node is, which the roster says.
+        core.tree = RoomTree::new(
+            TreeConfig {
+                relay: start.relay,
+                enforce_layers: false,
+            },
+            core.me_ix,
+            seed,
+        );
+        if start.attendees.len() > MAX_ATTENDEES {
+            return Err(CoreError::TooManyAttendees);
+        }
+        core.attendees = start.attendees;
+        let mut sink = Vec::new();
+        core.push_roster_to_tree(0, &mut sink);
+        Ok(core)
+    }
+
+    /// The host's handle for the call.
+    pub fn call_id(&self) -> CallId {
+        self.call_id
+    }
+
+    /// The room.
+    pub fn room(&self) -> &RoomRef {
+        &self.room
+    }
+
+    /// This node's index.
+    pub fn me_ix(&self) -> MemberIx {
+        self.me_ix
+    }
+
+    /// The peer at index `ix`, if there is one.
+    pub fn peer_of(&self, ix: MemberIx) -> Option<PeerRef> {
+        self.members.get(ix as usize).map(|m| m.peer.clone())
+    }
+
+    /// The index of `peer`, if it is on the roster.
+    pub fn member_ix(&self, peer: &PeerRef) -> Option<MemberIx> {
+        self.index.get(peer).copied()
+    }
+
+    /// The roster's thumbprints in index order. Always sorted bytewise.
+    pub fn roster_order(&self) -> Vec<[u8; 32]> {
+        self.members.iter().map(|m| m.thumbprint).collect()
+    }
+
+    /// The members this node has a link to now.
+    pub fn linked(&self) -> Vec<PeerRef> {
+        self.links
+            .keys()
+            .filter_map(|m| self.members.get(*m as usize).map(|x| x.peer.clone()))
+            .collect()
+    }
+
+    /// How many times a token was counted by the core.
+    pub fn count(&self, token: &str) -> u64 {
+        self.counts.get(token).copied().unwrap_or(0)
+            + self.recv.count(token)
+            + self.sender.count(token)
+    }
+
+    /// Every counter the core and its pipelines hold, by token.
+    pub fn counts_all(&self) -> BTreeMap<&'static str, u64> {
+        let mut all = self.counts.clone();
+        for (k, v) in self.recv.counts().iter().chain(self.sender.counts().iter()) {
+            *all.entry(*k).or_insert(0) += *v;
+        }
+        all
+    }
+
+    /// The receive stage, for a witness.
+    pub fn recv(&self) -> &ReceiveStage {
+        &self.recv
+    }
+
+    /// The bound-key table, for a witness.
+    pub fn bindings(&self) -> &Bindings {
+        &self.bindings
+    }
+
+    /// The tree, for a witness.
+    pub fn tree(&self) -> &RoomTree {
+        &self.tree
+    }
+
+    /// The own streams.
+    pub fn own_streams(&self) -> Vec<StreamId> {
+        self.own.keys().copied().collect()
+    }
+
+    /// The bytes of the binding of own `stream`, as last announced.
+    pub fn own_binding(&self, stream: StreamId) -> Option<&[u8]> {
+        self.own.get(&stream).map(|m| m.wire.as_slice())
+    }
+
+    /// The next time the core wants a [`CoreIn::Tick`].
+    pub fn poll_timeout(&self) -> Option<u64> {
+        [
+            self.tree.poll_timeout(),
+            self.recv.next_deadline(),
+            self.bindings.next_deadline(),
+            Some(self.next_announce_ms),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn bump(&mut self, token: &'static str, out: &mut Vec<CoreOut>) {
+        *self.counts.entry(token).or_insert(0) += 1;
+        out.push(CoreOut::Count(token));
+    }
+
+    // ----------------------------------------------------------------- roster
+
+    fn install_roster(&mut self, roster: &Roster, first: bool) -> Result<bool, CoreError> {
+        if roster.members.len() > MAX_ROSTER {
+            return Err(CoreError::RosterTooLarge);
+        }
+        let mut sorted: Vec<&RosterMember> = roster.members.iter().collect();
+        sorted.sort_by_key(|a| a.thumbprint);
+        if sorted.windows(2).any(|w| match w {
+            [a, b] => a.thumbprint == b.thumbprint || a.peer == b.peer,
+            _ => false,
+        }) {
+            return Err(CoreError::DuplicateMember);
+        }
+        let new_members: Vec<Member> = sorted
+            .iter()
+            .map(|m| Member {
+                peer: m.peer.clone(),
+                thumbprint: m.thumbprint,
+                key: Arc::new((*m.key).clone()),
+            })
+            .collect();
+        let new_index: HashMap<PeerRef, MemberIx> = new_members
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| Some((m.peer.clone(), u32::try_from(i).ok()?)))
+            .collect();
+        let Some(&me_ix) = new_index.get(&self.me) else {
+            return Err(CoreError::NotAMember);
+        };
+        // The invariant every member relies on.
+        assert!(
+            new_members
+                .windows(2)
+                .all(|w| w[0].thumbprint < w[1].thumbprint),
+            "the roster is indexed bytewise by thumbprint"
+        );
+        let shifted = !first
+            && self
+                .index
+                .iter()
+                .any(|(p, ix)| new_index.get(p).is_some_and(|n| n != ix));
+        self.roster_version = roster.version;
+        self.members = new_members;
+        self.index = new_index;
+        self.me_ix = me_ix;
+        Ok(shifted)
+    }
+
+    fn push_roster_to_tree(&mut self, now_ms: u64, out: &mut Vec<CoreOut>) {
+        let view = RosterView {
+            members: self
+                .members
+                .iter()
+                .enumerate()
+                .map(|(i, m)| RosterEntry {
+                    ix: u32::try_from(i).unwrap_or(u32::MAX),
+                    id_hash: id_hash(&m.peer),
+                })
+                .collect(),
+        };
+        let mut t = Vec::new();
+        self.tree.handle(now_ms, TreeIn::Members(&view), &mut t);
+        let att = self.attendee_ixs();
+        self.tree.handle(now_ms, TreeIn::Attendees(&att), &mut t);
+        self.exec_tree(now_ms, t, &mut Carry::default(), out);
+    }
+
+    fn attendee_ixs(&self) -> Vec<MemberIx> {
+        let mut v: Vec<MemberIx> = self
+            .attendees
+            .iter()
+            .filter_map(|p| self.index.get(p).copied())
+            .collect();
+        v.push(self.me_ix);
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    fn on_roster(&mut self, now_ms: u64, roster: &Roster, out: &mut Vec<CoreOut>) {
+        if roster.version < self.roster_version {
+            self.bump("call_roster_stale", out);
+            return;
+        }
+        let old_members: Vec<PeerRef> = self.members.iter().map(|m| m.peer.clone()).collect();
+        let old_index = self.index.clone();
+        let shifted = match self.install_roster(roster, false) {
+            Ok(s) => s,
+            Err(e) => {
+                self.bump(e.token(), out);
+                return;
+            }
+        };
+        self.bindings.roster_changed();
+        if shifted {
+            self.resync(now_ms, &old_members, out);
+        } else {
+            // Members that left lose everything now.
+            for (peer, ix) in old_index {
+                if !self.index.contains_key(&peer) {
+                    self.drop_member(now_ms, ix, out);
+                }
+            }
+            self.push_roster_to_tree(now_ms, out);
+        }
+    }
+
+    fn drop_member(&mut self, now_ms: u64, ix: MemberIx, out: &mut Vec<CoreOut>) {
+        self.bindings.drop_member(ix);
+        if let Some(link) = self.links.remove(&ix) {
+            self.link_member.remove(&link);
+            self.recv.remove_link(link);
+        }
+        if let Some(leg) = self.legs.remove(&ix) {
+            self.leg_down(now_ms, ix, &leg, "roster_dropped", out);
+        }
+        let mut t = Vec::new();
+        self.tree.handle(now_ms, TreeIn::PeerDown(ix), &mut t);
+        self.exec_tree(now_ms, t, &mut Carry::default(), out);
+        self.bound_streams.retain(|_, p| *p != ix);
+        self.recv.forget_member(ix);
+        self.bump("call_member_dropped", out);
+    }
+
+    /// A continuing member's index moved: every table keyed by index is rebuilt.
+    /// Links follow their members; bindings are replayed against the new roster;
+    /// the tree starts again from what the core knows.
+    fn resync(&mut self, now_ms: u64, old_members: &[PeerRef], out: &mut Vec<CoreOut>) {
+        self.bump("call_roster_resync", out);
+        let map: HashMap<MemberIx, MemberIx> = old_members
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| Some((u32::try_from(i).ok()?, *self.index.get(p)?)))
+            .collect();
+        // Links follow their members; a member that left loses its link.
+        let old_links: Vec<(MemberIx, LinkId)> = self.links.iter().map(|(m, l)| (*m, *l)).collect();
+        self.links.clear();
+        self.link_member.clear();
+        for (m, l) in old_links {
+            if let Some(n) = map.get(&m) {
+                self.links.insert(*n, l);
+                self.link_member.insert(l, *n);
+            }
+        }
+        // Legs follow their members too; a leg whose member left goes down.
+        for (m, leg) in std::mem::take(&mut self.legs) {
+            match map.get(&m) {
+                Some(n) => {
+                    self.legs.insert(*n, leg);
+                }
+                None => {
+                    // The old index named the peer: it is no longer on the roster.
+                    if let Some(peer) = old_members.get(m as usize) {
+                        out.push(CoreOut::Event(CallEvent::LegDown {
+                            peer: peer.clone(),
+                            link: leg.link.0,
+                            up_for_ms: now_ms.saturating_sub(leg.up_at_ms),
+                            cause: "roster_dropped",
+                            at_ms: now_ms,
+                            call_id: self.call_id,
+                        }));
+                    }
+                }
+            }
+        }
+        self.recv.remap_members(&map);
+        self.refresh_peer_names();
+        // Bindings are replayed against the roster: the keys are on it.
+        let wires = self.bindings.all_wires();
+        self.bindings = Bindings::new(self.room.clone());
+        self.bound_streams.clear();
+        for w in wires {
+            if let Ok(Accepted::NeedMember { publisher }) = self.bindings.accept(now_ms, 0, &w) {
+                let answer = self.roster_answer(&publisher);
+                let _ = self.bindings.on_member(&publisher, &answer);
+            }
+        }
+        self.tree_seed = self.tree_seed.wrapping_add(1);
+        self.tree = RoomTree::new(
+            TreeConfig {
+                relay: self.relay,
+                enforce_layers: false,
+            },
+            self.me_ix,
+            self.tree_seed,
+        );
+        self.push_roster_to_tree(now_ms, out);
+        let mut t = Vec::new();
+        for s in self.own.keys().copied().collect::<Vec<_>>() {
+            self.tree
+                .handle(now_ms, TreeIn::OwnStream { stream: s }, &mut t);
+        }
+        for m in self.links.keys().copied().collect::<Vec<_>>() {
+            self.tree.handle(now_ms, TreeIn::PeerUp(m), &mut t);
+        }
+        for (stream, publisher) in self.bindings.stream_publishers() {
+            self.bound_streams.insert(stream, publisher);
+            self.tree
+                .handle(now_ms, TreeIn::Bound { stream, publisher }, &mut t);
+        }
+        self.exec_tree(now_ms, t, &mut Carry::default(), out);
+        self.refresh_routes();
+        // What this node vouches for goes out again.
+        let own: Vec<Vec<u8>> = self.own.values().map(|o| o.wire.clone()).collect();
+        for w in own {
+            self.broadcast(&binding_msg(&w), None, out);
+        }
+        self.emit_reach(out);
+    }
+
+    /// The store's answer for `publisher`, read off the roster the host gave.
+    fn roster_answer(&self, publisher: &PeerRef) -> MemberAnswer {
+        match self.index.get(publisher) {
+            Some(ix) => MemberAnswer::Member {
+                ix: *ix,
+                key: Box::new((*self.members[*ix as usize].key).clone()),
+                roster_version: self.roster_version,
+            },
+            None => MemberAnswer::NotMember,
+        }
+    }
+
+    fn refresh_peer_names(&mut self) {
+        for (i, m) in self.members.iter().enumerate() {
+            if let Ok(ix) = u32::try_from(i) {
+                self.recv.set_peer(ix, m.peer.clone());
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ links
+
+    #[allow(clippy::too_many_arguments)] // one link's facts, in one place
+    fn on_link_up(
+        &mut self,
+        now_ms: u64,
+        m: MemberIx,
+        link: LinkId,
+        rx: LinkRx,
+        path: LegPath,
+        opened_ms: Option<u64>,
+        out: &mut Vec<CoreOut>,
+    ) {
+        if m == self.me_ix || (m as usize) >= self.members.len() {
+            self.bump("call_link_unknown_member", out);
+            return;
+        }
+        self.recv.set_peer(m, self.members[m as usize].peer.clone());
+        self.refresh_peer_names();
+        if !self.recv.add_link(link, rx) {
+            self.bump("call_links_full", out);
+            return;
+        }
+        // A leg this link replaces goes down first.
+        if let Some(old) = self.legs.remove(&m) {
+            self.leg_down(now_ms, m, &old, "replaced", out);
+        }
+        self.links.insert(m, link);
+        self.link_member.insert(link, m);
+        self.legs.insert(
+            m,
+            LegRec {
+                link,
+                path,
+                up_at_ms: now_ms,
+                opened_ms,
+                rtt_ms: None,
+                queue_ms: None,
+                tx_total: 0,
+                tx: Meter::starting(0, now_ms),
+                rx: Meter::starting(0, now_ms),
+            },
+        );
+        out.push(CoreOut::Event(CallEvent::LegUp {
+            peer: self.members[m as usize].peer.clone(),
+            link: link.0,
+            path,
+            opened_ms,
+            at_ms: now_ms,
+            call_id: self.call_id,
+            // The wire brings a link up only once both ends named one group.
+            call_checked: true,
+        }));
+        self.down_since.remove(&m);
+        self.lost_reported.remove(&m);
+        self.close_stranded(now_ms);
+        self.stranded_since = None;
+        self.stranded_reported = false;
+        let mut t = Vec::new();
+        self.tree.handle(now_ms, TreeIn::PeerUp(m), &mut t);
+        self.exec_tree(now_ms, t, &mut Carry::default(), out);
+        // Everything this node can vouch for goes to the new peer: its own
+        // bindings, and the ones it holds.
+        let own: Vec<Vec<u8>> = self.own.values().map(|o| o.wire.clone()).collect();
+        for w in own {
+            self.send_bytes(m, binding_msg(&w), out);
+        }
+        let held: Vec<Arc<[u8]>> = self.bindings.bindings_except(m);
+        for w in held {
+            self.send_bytes(m, binding_msg(&w), out);
+        }
+        self.emit_reach(out);
+    }
+
+    fn on_link_down(
+        &mut self,
+        now_ms: u64,
+        m: MemberIx,
+        gone: LinkId,
+        cause: &'static str,
+        out: &mut Vec<CoreOut>,
+    ) {
+        if self.links.get(&m) != Some(&gone) {
+            // Not the link in use: forget it, the member stays up.
+            self.link_member.remove(&gone);
+            self.recv.remove_link(gone);
+            return;
+        }
+        if let Some(link) = self.links.remove(&m) {
+            self.link_member.remove(&link);
+            self.recv.remove_link(link);
+        }
+        if let Some(leg) = self.legs.remove(&m) {
+            self.leg_down(now_ms, m, &leg, cause, out);
+        }
+        self.down_since.entry(m).or_insert(now_ms);
+        let mut t = Vec::new();
+        self.tree.handle(now_ms, TreeIn::PeerDown(m), &mut t);
+        self.exec_tree(now_ms, t, &mut Carry::default(), out);
+        self.emit_reach(out);
+    }
+
+    fn leg_down(
+        &self,
+        now_ms: u64,
+        m: MemberIx,
+        leg: &LegRec,
+        cause: &'static str,
+        out: &mut Vec<CoreOut>,
+    ) {
+        if let Some(mem) = self.members.get(m as usize) {
+            out.push(CoreOut::Event(CallEvent::LegDown {
+                peer: mem.peer.clone(),
+                link: leg.link.0,
+                up_for_ms: now_ms.saturating_sub(leg.up_at_ms),
+                cause,
+                at_ms: now_ms,
+                call_id: self.call_id,
+            }));
+        }
+    }
+
+    fn on_path_changed(
+        &mut self,
+        now_ms: u64,
+        link: LinkId,
+        path: LegPath,
+        out: &mut Vec<CoreOut>,
+    ) {
+        let Some(m) = self.link_member.get(&link).copied() else {
+            return;
+        };
+        let Some(leg) = self.legs.get_mut(&m).filter(|l| l.link == link) else {
+            return;
+        };
+        if leg.path == path {
+            return;
+        }
+        let from = std::mem::replace(&mut leg.path, path);
+        if let Some(mem) = self.members.get(m as usize) {
+            out.push(CoreOut::Event(CallEvent::LegPathChanged {
+                peer: mem.peer.clone(),
+                from,
+                to: path,
+                at_ms: now_ms,
+            }));
+        }
+    }
+
+    /// The call is over: every leg goes down, and a stranded spell is closed.
+    fn on_ended(&mut self, now_ms: u64, out: &mut Vec<CoreOut>) {
+        for (m, leg) in std::mem::take(&mut self.legs) {
+            self.leg_down(now_ms, m, &leg, "call_ended", out);
+        }
+        self.close_stranded(now_ms);
+    }
+
+    fn close_stranded(&mut self, now_ms: u64) {
+        if let Some(since) = self.stranded_open.take() {
+            self.stranded_ms += now_ms.saturating_sub(since);
+        }
+    }
+
+    /// Roll the byte meters over the window just ended, forget streams that
+    /// ended long ago. Called once a window ([`STATS_ROLL_MS`]), never per chunk.
+    pub fn roll_stats(&mut self, now_ms: u64) {
+        for leg in self.legs.values_mut() {
+            let rx_total = self.recv.link(leg.link).map_or(0, |r| r.stats().bytes);
+            leg.rx.roll(rx_total, now_ms);
+            leg.tx.roll(leg.tx_total, now_ms);
+        }
+        self.recv.prune_streams(now_ms, STREAM_STATS_KEEP_MS);
+        self.sender.prune_stats(now_ms, STREAM_STATS_KEEP_MS);
+        let live: HashSet<StreamId> = self
+            .recv
+            .stream_stats()
+            .map(|(s, _)| s)
+            .chain(self.sender.stream_stats().map(|(s, _)| s))
+            .collect();
+        self.stream_meta.retain(|s, _| live.contains(s));
+    }
+
+    /// One row per live leg.
+    #[allow(clippy::cast_possible_truncation)] // a window in ms always fits u32
+    pub fn leg_stats(&self, now_ms: u64) -> Vec<LegStats> {
+        let streams: Vec<(StreamId, &super::recv::RxStreamStat)> =
+            self.recv.stream_stats().collect();
+        self.legs
+            .iter()
+            .filter_map(|(m, leg)| {
+                let member = self.members.get(*m as usize)?.peer.clone();
+                let rx = self.recv.link(leg.link).map(LinkRx::stats);
+                let (mut frames_lost, mut chunks_skipped) = (0u64, 0u64);
+                for (s, st) in &streams {
+                    if st.link == leg.link {
+                        frames_lost += st.frames_incomplete;
+                        chunks_skipped += self.recv.stream_reorder(*s).skipped;
+                    }
+                }
+                Some(LegStats {
+                    member,
+                    link: leg.link.0,
+                    stream: rx.and_then(|r| r.stream),
+                    path: leg.path,
+                    up_for_ms: now_ms.saturating_sub(leg.up_at_ms),
+                    opened_ms: leg.opened_ms,
+                    rtt_ms: leg.rtt_ms,
+                    queue_ms: leg.queue_ms,
+                    send_bps: leg.tx.bps,
+                    recv_bps: leg.rx.bps,
+                    datagrams_lost: rx.map_or(0, |r| r.lost),
+                    datagrams_replayed: rx.map_or(0, |r| r.replayed),
+                    frames_lost,
+                    chunks_skipped,
+                    jitter_ms: rx.and_then(|r| r.jitter_ms),
+                    reorder_window: rx
+                        .map_or(0, |r| r.reorder_window_ms.min(u64::from(u32::MAX)) as u32),
+                    codec: rx.and_then(|r| r.codec),
+                    paused_ms: 0,
+                    media_congested: 0,
+                    media_in_shed: 0,
+                })
+            })
+            .collect()
+    }
+
+    /// One row per stream this call sent or heard, an ended stream for
+    /// [`STREAM_STATS_KEEP_MS`] after it ended.
+    pub fn stream_stats(&self) -> Vec<StreamStats> {
+        let mut rows = Vec::new();
+        for (stream, st) in self.sender.stream_stats() {
+            let Some(meta) = self.stream_meta.get(&stream) else {
+                continue;
+            };
+            let codec_class = st.codec.unwrap_or(CodecClass::Opaque);
+            rows.push(StreamStats {
+                stream,
+                own: true,
+                publisher: meta.publisher.clone(),
+                kind: meta.kind,
+                codec_class,
+                codec_id: st.codec.map(CodecClass::byte),
+                epoch: st.epoch,
+                chunks: st.chunks,
+                bytes: st.bytes,
+                frames: st.frames,
+                fps_x100: st.fps_x100(),
+                keyframes_wanted: st.keyframes_wanted,
+                skipped: st.skipped,
+                late: 0,
+                duplicates: 0,
+                frames_incomplete: 0,
+                top_layer: st.top_layer,
+                truncated: false,
+                since_ms: st.since_ms,
+                ended_at_ms: st.ended_at_ms,
+            });
+        }
+        for (stream, st) in self.recv.stream_stats() {
+            let Some(meta) = self.stream_meta.get(&stream) else {
+                continue;
+            };
+            let r = self.recv.stream_reorder(stream);
+            rows.push(StreamStats {
+                stream,
+                own: false,
+                publisher: meta.publisher.clone(),
+                kind: meta.kind,
+                codec_class: st.codec,
+                codec_id: Some(st.codec.byte()),
+                epoch: st.epoch,
+                chunks: st.chunks,
+                bytes: st.bytes,
+                frames: st.frames,
+                fps_x100: st.fps_x100(),
+                keyframes_wanted: 0,
+                skipped: r.skipped,
+                late: r.late,
+                duplicates: r.duplicates,
+                frames_incomplete: st.frames_incomplete,
+                top_layer: st.top_layer,
+                truncated: st.truncated,
+                since_ms: st.since_ms,
+                ended_at_ms: st.ended_at_ms,
+            });
+        }
+        rows
+    }
+
+    /// Time stranded so far, an open spell included once it was reported.
+    pub fn stranded_ms(&self, now_ms: u64) -> u64 {
+        self.stranded_ms
+            + self
+                .stranded_open
+                .map_or(0, |since| now_ms.saturating_sub(since))
+    }
+
+    /// The last encoder target the budget gave.
+    pub fn last_target_bps(&self) -> Option<u64> {
+        self.last_target_bps
+    }
+
+    /// The epoch this node's own streams are sealed at now.
+    pub fn last_epoch(&self) -> u64 {
+        self.own_epoch.unwrap_or(0)
+    }
+
+    /// How long own media was held for a removal so far.
+    pub fn held_ms(&self, now_ms: u64) -> u64 {
+        self.held_ms + self.held_since.map_or(0, |at| now_ms.saturating_sub(at))
+    }
+
+    fn emit_reach(&self, out: &mut Vec<CoreOut>) {
+        out.push(CoreOut::Event(CallEvent::Reach {
+            linked: self.linked(),
+        }));
+    }
+
+    fn send_bytes(&mut self, to: MemberIx, bytes: Vec<u8>, out: &mut Vec<CoreOut>) {
+        if !bytes.is_empty() && self.links.contains_key(&to) {
+            out.push(CoreOut::Control { to, bytes });
+        }
+    }
+
+    fn broadcast(&mut self, bytes: &[u8], except: Option<MemberIx>, out: &mut Vec<CoreOut>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let to: Vec<MemberIx> = self
+            .links
+            .keys()
+            .copied()
+            .filter(|m| Some(*m) != except)
+            .collect();
+        for m in to {
+            out.push(CoreOut::Control {
+                to: m,
+                bytes: bytes.to_vec(),
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------- tree
+
+    fn exec_tree(
+        &mut self,
+        now_ms: u64,
+        outs: Vec<TreeOut>,
+        carry: &mut Carry,
+        out: &mut Vec<CoreOut>,
+    ) {
+        let mut refresh = false;
+        for o in outs {
+            match o {
+                TreeOut::Send { to, frame } => {
+                    let mut bytes = Vec::new();
+                    if encode(&frame.as_frame(), &mut bytes).is_ok() {
+                        if self.links.contains_key(&to) {
+                            out.push(CoreOut::Control { to, bytes });
+                        } else {
+                            self.bump("call_no_link", out);
+                            if let Some(m) = self.members.get(to as usize) {
+                                out.push(CoreOut::NeedLink(m.peer.clone()));
+                            }
+                        }
+                    }
+                }
+                TreeOut::Forward {
+                    stream,
+                    epoch,
+                    seq,
+                    to,
+                    ..
+                } => {
+                    let Some(v) = carry
+                        .verified
+                        .as_ref()
+                        .filter(|v| v.stream == stream && v.epoch == epoch && v.seq == seq)
+                    else {
+                        continue;
+                    };
+                    let (bytes, class, deadline_ms) =
+                        (Arc::clone(&v.bytes), v.class, v.deadline_ms);
+                    for m in to {
+                        self.pace_to(m, &bytes, class, deadline_ms, out);
+                    }
+                }
+                TreeOut::OwnTargets { stream, to } => {
+                    let Some((s, u)) = carry.own.as_ref().filter(|(s, _)| *s == stream) else {
+                        continue;
+                    };
+                    let _ = s;
+                    let (bytes, class, deadline_ms) =
+                        (Arc::clone(&u.bytes), u.class, u.deadline_ms);
+                    for m in to {
+                        self.pace_to(m, &bytes, class, deadline_ms, out);
+                    }
+                }
+                TreeOut::Subscribed { .. } => refresh = true,
+                TreeOut::FailoverGap { .. } => self.bump("call_failover", out),
+                TreeOut::Event(_) => {}
+                TreeOut::Count(t) => out.push(CoreOut::Count(t)),
+            }
+        }
+        let _ = now_ms;
+        if refresh {
+            self.refresh_routes();
+        }
+    }
+
+    fn pace_to(
+        &mut self,
+        m: MemberIx,
+        bytes: &Arc<[u8]>,
+        class: super::types::Class,
+        deadline_ms: u64,
+        out: &mut Vec<CoreOut>,
+    ) {
+        let Some(link) = self.links.get(&m).copied() else {
+            self.bump("call_no_link", out);
+            if let Some(mem) = self.members.get(m as usize) {
+                out.push(CoreOut::NeedLink(mem.peer.clone()));
+            }
+            return;
+        };
+        out.push(CoreOut::Pace(PaceUnit {
+            class,
+            link,
+            bytes: Arc::clone(bytes),
+            wire_bytes: wire_bytes(bytes.len()),
+            deadline_ms: Some(deadline_ms),
+            lane: Lane::Datagram,
+        }));
+    }
+
+    /// The streams' routes follow the tree's parents and the subscriptions.
+    fn refresh_routes(&mut self) {
+        let parents = self.tree.parents();
+        for (stream, _) in self.bound_streams.clone() {
+            let mine: Vec<MemberIx> = parents
+                .iter()
+                .filter(|p| p.stream == stream)
+                .flat_map(|p| [p.primary, p.standby])
+                .flatten()
+                .collect();
+            self.recv.set_route(
+                stream,
+                Route {
+                    parents: mine,
+                    deliver: self.subscribed.contains(&stream),
+                    children: Vec::new(),
+                },
+            );
+        }
+    }
+
+    // ----------------------------------------------------------------- handle
+
+    /// Fold one event at `now_ms`. `keys` is the call group's, read
+    /// synchronously.
+    #[allow(clippy::too_many_lines)] // one arm per input, in one place
+    pub fn handle(
+        &mut self,
+        now_ms: u64,
+        input: CoreIn<'_>,
+        keys: &dyn CallKeys,
+        out: &mut Vec<CoreOut>,
+    ) {
+        match input {
+            CoreIn::Tick => self.on_tick(now_ms, out),
+            CoreIn::Host(cmd) => self.on_host(now_ms, cmd, keys, out),
+            CoreIn::Media {
+                link,
+                link_seq,
+                bytes,
+            } => self.on_media(now_ms, link, link_seq, bytes, keys, out),
+            CoreIn::Control { from, bytes } => self.on_control(now_ms, from, bytes, out),
+            CoreIn::LinkUp {
+                m,
+                link,
+                rx,
+                path,
+                opened_ms,
+            } => self.on_link_up(now_ms, m, link, rx, path, opened_ms, out),
+            CoreIn::PathChanged { link, path } => self.on_path_changed(now_ms, link, path, out),
+            CoreIn::Ended => self.on_ended(now_ms, out),
+            CoreIn::LinkDown { m, link, cause } => self.on_link_down(now_ms, m, link, cause, out),
+            CoreIn::GroupMoved => {
+                for publisher in self.bindings.ask_again() {
+                    out.push(CoreOut::AskMember { publisher });
+                }
+            }
+            CoreIn::Rekey {
+                link,
+                key,
+                previous,
+            } => self.recv.rekey_link(link, key, previous),
+            CoreIn::Member { publisher, answer } => {
+                let results = self.bindings.on_member(&publisher, &answer);
+                for r in results {
+                    self.after_binding(now_ms, None, r.map(Some), out);
+                }
+            }
+            CoreIn::Roster(r) => self.on_roster(now_ms, &r, out),
+            CoreIn::Attendees(a) => {
+                if a.len() > MAX_ATTENDEES {
+                    self.bump(CoreError::TooManyAttendees.token(), out);
+                    return;
+                }
+                self.attendees = a;
+                let att = self.attendee_ixs();
+                let mut t = Vec::new();
+                self.tree.handle(now_ms, TreeIn::Attendees(&att), &mut t);
+                self.exec_tree(now_ms, t, &mut Carry::default(), out);
+            }
+            CoreIn::Rtt { m, ms } => {
+                if let Some(leg) = self.legs.get_mut(&m) {
+                    leg.rtt_ms = Some(ms);
+                }
+                self.feed_tree(now_ms, TreeIn::Rtt { m, ms }, out);
+            }
+            CoreIn::Estimate {
+                rate_bps,
+                media_bps,
+                stall,
+                backlog_ms,
+                estimate_age_ms,
+            } => {
+                self.feed_tree(
+                    now_ms,
+                    TreeIn::Estimate {
+                        rate_bps,
+                        media_bps,
+                        stall,
+                        backlog_ms,
+                        estimate_age_ms,
+                    },
+                    out,
+                );
+                self.target_bitrate(media_bps, out);
+            }
+            CoreIn::Leg { m, queue_ms, busy } => {
+                if let Some(leg) = self.legs.get_mut(&m) {
+                    leg.queue_ms = Some(queue_ms);
+                }
+                self.feed_tree(now_ms, TreeIn::Leg { m, queue_ms, busy }, out);
+            }
+            CoreIn::EgressSent { to, bytes, plain } => {
+                if let Some(leg) = self.legs.get_mut(&to) {
+                    leg.tx_total = leg.tx_total.saturating_add(plain);
+                }
+                self.feed_tree(now_ms, TreeIn::EgressSent { to, bytes }, out);
+            }
+            CoreIn::EgressDropped { bytes } => {
+                self.feed_tree(now_ms, TreeIn::EgressDropped { bytes }, out);
+            }
+            CoreIn::EgressDelivered { bytes } => {
+                self.feed_tree(now_ms, TreeIn::EgressDelivered { bytes }, out);
+            }
+        }
+    }
+
+    fn feed_tree(&mut self, now_ms: u64, ev: TreeIn<'_>, out: &mut Vec<CoreOut>) {
+        let mut t = Vec::new();
+        self.tree.handle(now_ms, ev, &mut t);
+        self.exec_tree(now_ms, t, &mut Carry::default(), out);
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn target_bitrate(&mut self, media_bps: Option<f64>, out: &mut Vec<CoreOut>) {
+        let Some(m) = media_bps else {
+            return;
+        };
+        if !(m.is_finite() && m >= 0.0) {
+            return;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let bps = m as u64;
+        let moved = self.last_target_bps.is_none_or(|l| {
+            let (a, b) = (bps as f64, l as f64);
+            (a - b).abs() > b * TARGET_BITRATE_STEP
+        });
+        if moved {
+            self.last_target_bps = Some(bps);
+            out.push(CoreOut::Event(CallEvent::TargetBitrate { bps }));
+        }
+    }
+
+    fn on_tick(&mut self, now_ms: u64, out: &mut Vec<CoreOut>) {
+        if self.tree.poll_timeout().is_some_and(|t| now_ms >= t) {
+            self.feed_tree(now_ms, TreeIn::Tick, out);
+        }
+        if self.withheld_since.is_some() && !self.tree.withholds_own_publishing() {
+            self.note_resumed(now_ms, out);
+        }
+        let mut r = Vec::new();
+        self.recv.tick(now_ms, &mut r);
+        for o in r {
+            if let RecvOut::Deliver(f) = o {
+                out.push(CoreOut::Frame(f));
+            }
+        }
+        for _ in self.bindings.expire(now_ms) {
+            self.bump("av_binding_hold_expired", out);
+        }
+        if now_ms >= self.next_announce_ms {
+            self.next_announce_ms = now_ms + BINDING_REANNOUNCE_MS;
+            let own: Vec<Vec<u8>> = self.own.values().map(|o| o.wire.clone()).collect();
+            for w in own {
+                self.broadcast(&binding_msg(&w), None, out);
+            }
+        }
+        // Signed ends whose reorder window has passed: the truncation verdict.
+        let due: Vec<StreamId> = self
+            .ending
+            .iter()
+            .filter(|(_, at)| now_ms >= *at)
+            .map(|(s, _)| *s)
+            .collect();
+        self.ending.retain(|(_, at)| now_ms < *at);
+        for s in due {
+            let truncated = self.bindings.settle_end(s);
+            self.recv.note_end(s, now_ms, truncated);
+            self.recv.remove_route(s);
+            self.bound_streams.remove(&s);
+            self.subscribed.remove(&s);
+            if truncated {
+                self.bump("av_stream_truncated", out);
+            }
+        }
+        // Attendees whose link has been gone too long.
+        let lost: Vec<MemberIx> = self
+            .down_since
+            .iter()
+            .filter(|(m, at)| {
+                now_ms.saturating_sub(**at) >= ATTENDEE_LOST_AFTER_MS
+                    && !self.lost_reported.contains(*m)
+            })
+            .map(|(m, _)| *m)
+            .collect();
+        for m in lost {
+            self.lost_reported.insert(m);
+            if let Some(mem) = self.members.get(m as usize) {
+                let peer = mem.peer.clone();
+                // A signed leave is a leave, not a loss (FSD/AV_CALL_API.md
+                // section 12): `Lost` is for no leg and no signed end.
+                if self.attendees.contains(&peer) && !self.left_peers.contains(&peer) {
+                    out.push(CoreOut::Event(CallEvent::AttendeeLost { peer }));
+                }
+            }
+        }
+        // Stranded: attendees to reach, a link to none.
+        let others = self
+            .attendees
+            .iter()
+            .filter(|p| **p != self.me && !self.left_peers.contains(*p))
+            .count();
+        if others > 0 && self.links.is_empty() {
+            let since = *self.stranded_since.get_or_insert(now_ms);
+            if !self.stranded_reported && now_ms.saturating_sub(since) >= STRANDED_AFTER_MS {
+                self.stranded_reported = true;
+                self.stranded_open = Some(since);
+                out.push(CoreOut::Event(CallEvent::Stranded));
+            }
+        } else {
+            self.close_stranded(now_ms);
+            self.stranded_since = None;
+        }
+    }
+
+    // ------------------------------------------------------------------ media
+
+    fn on_media(
+        &mut self,
+        now_ms: u64,
+        link: LinkId,
+        link_seq: u32,
+        bytes: &[u8],
+        keys: &dyn CallKeys,
+        out: &mut Vec<CoreOut>,
+    ) {
+        let mut routs = Vec::new();
+        {
+            let mut ctx = Ctx {
+                bindings: &mut self.bindings,
+                keys,
+            };
+            self.recv
+                .on_datagram(now_ms, link, link_seq, bytes, &mut ctx, &mut routs);
+        }
+        for o in routs {
+            match o {
+                RecvOut::Deliver(f) => {
+                    if !std::mem::replace(&mut self.heard, true) {
+                        out.push(CoreOut::Event(CallEvent::FirstFrame {
+                            stream: f.stream,
+                            publisher: f.publisher.clone(),
+                        }));
+                    }
+                    out.push(CoreOut::Frame(f));
+                }
+                RecvOut::Forward { .. } => {}
+                RecvOut::Verified {
+                    from,
+                    stream,
+                    epoch,
+                    seq,
+                    codec,
+                    layer,
+                    source_ms,
+                    bytes,
+                    class,
+                    deadline_ms,
+                    hop_lost,
+                } => {
+                    let mut carry = Carry {
+                        verified: Some(Verified {
+                            stream,
+                            epoch,
+                            seq,
+                            bytes: Arc::clone(&bytes),
+                            class,
+                            deadline_ms,
+                        }),
+                        own: None,
+                    };
+                    let mut t = Vec::new();
+                    self.tree.handle(
+                        now_ms,
+                        TreeIn::Delivered {
+                            stream,
+                            from,
+                            epoch,
+                            seq,
+                            bytes: u64::try_from(wire_bytes(bytes.len())).unwrap_or(u64::MAX),
+                            source_ms,
+                            codec_id: codec.byte(),
+                            layer,
+                            hop_lost,
+                        },
+                        &mut t,
+                    );
+                    self.exec_tree(now_ms, t, &mut carry, out);
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- control
+
+    fn on_control(&mut self, now_ms: u64, from: MemberIx, bytes: &[u8], out: &mut Vec<CoreOut>) {
+        let frame = match decode(bytes) {
+            Ok(f) => f,
+            Err(e) => {
+                self.bump(e.token(), out);
+                return;
+            }
+        };
+        match frame {
+            CallFrame::Binding(b) => {
+                let r = self.bindings.accept(now_ms, u64::from(from), b);
+                match r {
+                    Ok(Accepted::NeedMember { publisher }) => {
+                        out.push(CoreOut::AskMember { publisher });
+                    }
+                    other => {
+                        self.after_binding(now_ms, Some((from, b)), other_to_result(other), out);
+                    }
+                }
+            }
+            CallFrame::Stamp(b) => {
+                let stamp = BacklogStamp::from_bytes(b);
+                match self.bindings.check_stamp(&stamp) {
+                    Ok(_) => {
+                        let mut t = Vec::new();
+                        self.tree.handle(
+                            now_ms,
+                            TreeIn::Frame {
+                                from,
+                                frame: CallFrame::Stamp(b),
+                            },
+                            &mut t,
+                        );
+                        self.exec_tree(now_ms, t, &mut Carry::default(), out);
+                    }
+                    Err(e) => self.bump(e.token(), out),
+                }
+            }
+            other => {
+                let mut t = Vec::new();
+                self.tree
+                    .handle(now_ms, TreeIn::Frame { from, frame: other }, &mut t);
+                self.exec_tree(now_ms, t, &mut Carry::default(), out);
+                self.refresh_routes();
+            }
+        }
+    }
+
+    /// A member can start a call on a link this call has held all along: it left
+    /// and came back (`returned`), or it joined after this node did. No link
+    /// comes up here to say so, and what this node sent it before is gone. Its
+    /// first word is the sign, so it is told again what a link coming up tells
+    /// it: this node's own bindings, and after a leave the ones it holds too.
+    fn vouch_again(&mut self, to: MemberIx, returned: bool, out: &mut Vec<CoreOut>) {
+        let mut again: Vec<Vec<u8>> = self.own.values().map(|o| o.wire.clone()).collect();
+        if returned {
+            let held = self.bindings.bindings_except(to);
+            again.extend(held.iter().map(|w| w.to_vec()));
+        }
+        for w in again {
+            self.send_bytes(to, binding_msg(&w), out);
+        }
+    }
+
+    /// A binding was accepted, or refused: tell the tree and the host, and pass
+    /// a new one on.
+    fn after_binding(
+        &mut self,
+        now_ms: u64,
+        arrived: Option<(MemberIx, &[u8])>,
+        r: Result<Option<super::auth::Bound>, AuthError>,
+        out: &mut Vec<CoreOut>,
+    ) {
+        let bound = match r {
+            Ok(Some(b)) => b,
+            Ok(None) => return,
+            Err(e) => {
+                self.bump(e.token(), out);
+                return;
+            }
+        };
+        let known = self.bound_streams.contains_key(&bound.stream);
+        let publisher_peer = self
+            .members
+            .get(bound.publisher as usize)
+            .map(|m| m.peer.clone());
+        if bound.publisher == self.me_ix {
+            return;
+        }
+        let mut returned = false;
+        if let Some(p) = &publisher_peer {
+            match &bound.end {
+                Some(end) if end.how.is_leave() => {
+                    self.left_peers.insert(p.clone());
+                }
+                Some(_) => {}
+                None => {
+                    returned = self.left_peers.remove(p);
+                }
+            }
+        }
+        let first = !self.bound_streams.values().any(|p| *p == bound.publisher);
+        self.bound_streams.insert(bound.stream, bound.publisher);
+        if bound.end.is_none() && (returned || first) {
+            self.vouch_again(bound.publisher, returned, out);
+        }
+        let mut t = Vec::new();
+        self.tree.handle(
+            now_ms,
+            TreeIn::Bound {
+                stream: bound.stream,
+                publisher: bound.publisher,
+            },
+            &mut t,
+        );
+        self.exec_tree(now_ms, t, &mut Carry::default(), out);
+        if !known {
+            self.subscribed.insert(bound.stream);
+            if let Some(publisher) = publisher_peer {
+                if self.stream_meta.len() < super::recv::MAX_STREAM_COUNTS * 2 {
+                    self.stream_meta.insert(
+                        bound.stream,
+                        StreamMeta {
+                            publisher: publisher.clone(),
+                            kind: bound.kind,
+                        },
+                    );
+                }
+                out.push(CoreOut::Event(CallEvent::TrackBound {
+                    stream: bound.stream,
+                    publisher,
+                    kind: bound.kind,
+                }));
+            }
+        }
+        self.refresh_routes();
+        if let Some(end) = bound.end {
+            self.recv.note_end(bound.stream, now_ms, false);
+            out.push(CoreOut::Event(CallEvent::TrackEnded {
+                stream: bound.stream,
+                leave: end.how.is_leave(),
+                truncated: false,
+            }));
+            if self.ending.len() < MAX_ENDING {
+                self.ending
+                    .push((bound.stream, now_ms + END_VERDICT_AFTER_MS));
+            }
+        }
+        // Pass a binding on to everyone but where it came from and its owner.
+        if !known || bound.end.is_some() {
+            let wire = arrived.map(|(_, b)| b.to_vec()).or_else(|| {
+                self.bindings
+                    .wire_of(bound.stream, bound.epoch)
+                    .map(|w| w.to_vec())
+            });
+            if let Some(w) = wire {
+                let from = arrived.map(|(f, _)| f);
+                let to: Vec<MemberIx> = self
+                    .links
+                    .keys()
+                    .copied()
+                    .filter(|m| Some(*m) != from && *m != bound.publisher)
+                    .collect();
+                for m in to {
+                    out.push(CoreOut::Control {
+                        to: m,
+                        bytes: binding_msg(&w),
+                    });
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------- host
+
+    fn on_host(&mut self, now_ms: u64, cmd: HostCmd, keys: &dyn CallKeys, out: &mut Vec<CoreOut>) {
+        match cmd {
+            HostCmd::Publish {
+                codecs,
+                framing,
+                kind,
+            } => self.publish(now_ms, codecs, framing, kind, keys, out),
+            HostCmd::Unpublish { stream } => self.end_stream(now_ms, stream, SignedEnd::Ended, out),
+            HostCmd::Media { stream, frame } => self.push_media(now_ms, stream, &frame, out),
+            HostCmd::Subscribe { stream, cap } => {
+                self.subscribed.insert(stream);
+                self.refresh_routes();
+                self.feed_tree(now_ms, TreeIn::Layers { stream, cap }, out);
+            }
+            HostCmd::Unsubscribe { stream } => {
+                self.subscribed.remove(&stream);
+                self.refresh_routes();
+            }
+            HostCmd::UseEpoch(epoch) => self.use_epoch(epoch, keys, out),
+            HostCmd::HoldMedia(on) => {
+                if on {
+                    self.held_since.get_or_insert(now_ms);
+                } else if let Some(at) = self.held_since.take() {
+                    self.held_ms += now_ms.saturating_sub(at);
+                }
+            }
+            HostCmd::SetRelay(on) => {
+                self.relay = on;
+                self.feed_tree(now_ms, TreeIn::Relay(on), out);
+            }
+            HostCmd::Leave { backgrounded } => {
+                let how = if backgrounded {
+                    SignedEnd::Backgrounded
+                } else {
+                    SignedEnd::Left
+                };
+                for s in self.own.keys().copied().collect::<Vec<_>>() {
+                    self.end_stream(now_ms, s, how, out);
+                }
+            }
+        }
+    }
+
+    fn publish(
+        &mut self,
+        now_ms: u64,
+        codecs: CodecMap,
+        framing: Framing,
+        kind: StreamKind,
+        keys: &dyn CallKeys,
+        out: &mut Vec<CoreOut>,
+    ) {
+        let Some(epoch) = self.own_epoch else {
+            self.bump("call_key_not_held", out);
+            out.push(CoreOut::Event(CallEvent::PublishRefused {
+                reason: "call_key_not_held",
+            }));
+            return;
+        };
+        // The join nonce is drawn here, from the operating system's randomness
+        // in production, never handed in: a host restart cannot reuse a stream.
+        let mut nonce = [0u8; 32];
+        self.rng.fill_bytes(&mut nonce);
+        let Ok(stream) = stream_id(&self.room, &self.me.0, &nonce) else {
+            out.push(CoreOut::Event(CallEvent::PublishRefused {
+                reason: "av_binding_malformed",
+            }));
+            return;
+        };
+        let Some(dek) = keys.stream_dek(epoch, &stream) else {
+            self.bump("call_key_not_held", out);
+            out.push(CoreOut::Event(CallEvent::PublishRefused {
+                reason: "call_key_not_held",
+            }));
+            return;
+        };
+        let Ok(signer) = ChunkSigner::generate(&mut self.rng, stream, epoch) else {
+            return;
+        };
+        let binding = StreamKeyBinding {
+            room: self.room.clone(),
+            publisher: self.me.clone(),
+            join_nonce: nonce,
+            stream,
+            epoch,
+            chunk_key: signer.public(),
+            codecs: Some(codecs),
+            replaces: None,
+            end: None,
+            kind,
+            framing,
+            profile: Profile::BestEffort,
+        };
+        let wire = match binding.sign(self.signer.as_ref()) {
+            Ok(w) => w,
+            Err(e) => {
+                out.push(CoreOut::Event(CallEvent::PublishRefused {
+                    reason: e.token(),
+                }));
+                return;
+            }
+        };
+        if self
+            .sender
+            .add_stream(OwnStream::new(stream, epoch, signer, dek, framing))
+            .is_err()
+        {
+            out.push(CoreOut::Event(CallEvent::PublishRefused {
+                reason: "call_streams_full",
+            }));
+            return;
+        }
+        self.sender.start_stats(stream, epoch, now_ms);
+        self.stream_meta.insert(
+            stream,
+            StreamMeta {
+                publisher: self.me.clone(),
+                kind,
+            },
+        );
+        self.own.insert(
+            stream,
+            OwnMeta {
+                binding,
+                wire: wire.clone(),
+            },
+        );
+        self.feed_tree(now_ms, TreeIn::OwnStream { stream }, out);
+        self.broadcast(&binding_msg(&wire), None, out);
+        out.push(CoreOut::Event(CallEvent::TrackPublished { stream }));
+    }
+
+    fn end_stream(
+        &mut self,
+        now_ms: u64,
+        stream: StreamId,
+        how: SignedEnd,
+        out: &mut Vec<CoreOut>,
+    ) {
+        let Some(meta) = self.own.remove(&stream) else {
+            return;
+        };
+        let last = self.sender.stream(stream).map_or(FINAL_SEQ_NONE, |s| {
+            s.next_seq().checked_sub(1).unwrap_or(FINAL_SEQ_NONE)
+        });
+        let mut ended = meta.binding;
+        ended.end = Some(EndStatement {
+            how,
+            final_seq: last,
+        });
+        if let Ok(wire) = ended.sign(self.signer.as_ref()) {
+            self.broadcast(&binding_msg(&wire), None, out);
+        }
+        self.sender.note_ended(stream, now_ms);
+        self.sender.remove_stream(stream);
+        self.feed_tree(now_ms, TreeIn::OwnEnd { stream }, out);
+    }
+
+    fn use_epoch(&mut self, epoch: u64, keys: &dyn CallKeys, out: &mut Vec<CoreOut>) {
+        if self.own_epoch.is_some_and(|now| epoch <= now) {
+            return;
+        }
+        let first = self.own_epoch.replace(epoch).is_none();
+        let streams: Vec<StreamId> = self.own.keys().copied().collect();
+        for stream in streams {
+            let Some(dek) = keys.stream_dek(epoch, &stream) else {
+                self.bump("call_key_not_held", out);
+                continue;
+            };
+            let Ok(signer) = ChunkSigner::generate(&mut self.rng, stream, epoch) else {
+                continue;
+            };
+            let Some(meta) = self.own.get_mut(&stream) else {
+                continue;
+            };
+            meta.binding.epoch = epoch;
+            meta.binding.chunk_key = signer.public();
+            let Ok(wire) = meta.binding.sign(self.signer.as_ref()) else {
+                continue;
+            };
+            meta.wire.clone_from(&wire);
+            if self.sender.roll(stream, epoch, signer, dek).is_err() {
+                continue;
+            }
+            // The new binding goes out before the first chunk of the new epoch.
+            self.broadcast(&binding_msg(&wire), None, out);
+        }
+        if !first {
+            out.push(CoreOut::Event(CallEvent::KeyRolled { epoch }));
+        }
+    }
+
+    /// Own media flows again: close the withheld episode, once.
+    fn note_resumed(&mut self, now_ms: u64, out: &mut Vec<CoreOut>) {
+        if let Some(since) = self.withheld_since.take() {
+            out.push(CoreOut::Event(CallEvent::MediaResumed {
+                withheld_ms: now_ms.saturating_sub(since),
+            }));
+        }
+    }
+
+    fn push_media(
+        &mut self,
+        now_ms: u64,
+        stream: StreamId,
+        frame: &MediaFrame,
+        out: &mut Vec<CoreOut>,
+    ) {
+        let video = class_of(frame.codec) == super::types::Class::Video;
+        if self.held_since.is_some() {
+            // Every epoch this node could seal at has a removed member in it.
+            self.bump("call_own_media_held_for_removal", out);
+            if self.sender.keyframe_wanted(stream, video, false, now_ms) {
+                self.sender.note_keyframe(stream);
+                out.push(CoreOut::Event(CallEvent::KeyframeWanted { stream }));
+            }
+            return;
+        }
+        if self.tree.withholds_own_publishing() {
+            // The uplink is backed up: publishing deepens the backlog the
+            // drain exists to clear. Dropped at the source, counted, and a
+            // video frame owes a keyframe once it clears.
+            if self.withheld_since.is_none() {
+                self.withheld_since = Some(now_ms);
+                out.push(CoreOut::Event(CallEvent::MediaWithheld { stream }));
+            }
+            self.bump("call_own_media_withheld", out);
+            if self.sender.keyframe_wanted(stream, video, false, now_ms) {
+                self.sender.note_keyframe(stream);
+                out.push(CoreOut::Event(CallEvent::KeyframeWanted { stream }));
+            }
+            return;
+        }
+        self.note_resumed(now_ms, out);
+        let units = match self.sender.push(now_ms, stream, frame, false) {
+            Ok(u) => u,
+            Err(e) => {
+                self.bump(e.token(), out);
+                return;
+            }
+        };
+        if units.is_empty() {
+            // Dropped late at the source: a video frame owes a keyframe.
+            if self.sender.keyframe_wanted(stream, video, false, now_ms) {
+                self.sender.note_keyframe(stream);
+                out.push(CoreOut::Event(CallEvent::KeyframeWanted { stream }));
+            }
+            return;
+        }
+        let mut sent_any = false;
+        for u in units {
+            let mut t = Vec::new();
+            self.tree.handle(
+                now_ms,
+                TreeIn::OwnChunk {
+                    stream,
+                    bytes: u64::try_from(wire_bytes(u.bytes.len())).unwrap_or(u64::MAX),
+                    codec_id: u.codec.byte(),
+                    layer: u.layer,
+                },
+                &mut t,
+            );
+            sent_any |= t
+                .iter()
+                .any(|o| matches!(o, TreeOut::OwnTargets { to, .. } if !to.is_empty()));
+            let mut carry = Carry {
+                verified: None,
+                own: Some((stream, u)),
+            };
+            self.exec_tree(now_ms, t, &mut carry, out);
+        }
+        if self.sender.keyframe_wanted(stream, video, sent_any, now_ms) {
+            self.sender.note_keyframe(stream);
+            out.push(CoreOut::Event(CallEvent::KeyframeWanted { stream }));
+        }
+    }
+}
+
+/// A binding as a control message: `ver || kind || binding`.
+fn binding_msg(binding: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(binding.len() + 2);
+    if encode(&CallFrame::Binding(binding), &mut out).is_err() {
+        out.clear();
+    }
+    out
+}
+
+fn other_to_result(
+    a: Result<Accepted, AuthError>,
+) -> Result<Option<super::auth::Bound>, AuthError> {
+    match a {
+        Ok(Accepted::Installed(b) | Accepted::Known(b)) => Ok(Some(b)),
+        Ok(Accepted::Held | Accepted::NeedMember { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The first 16 bytes of `SHA-256` of the member's identity reference: how an
+/// OFFER names an ancestor.
+fn id_hash(peer: &PeerRef) -> [u8; 16] {
+    let d = Sha256::digest(peer.0.as_bytes());
+    let mut h = [0u8; 16];
+    h.copy_from_slice(d.get(..16).unwrap_or(&[0u8; 16]));
+    h
+}
+
+#[cfg(test)]
+#[path = "core_tests.rs"]
+mod tests;

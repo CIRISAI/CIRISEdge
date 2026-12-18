@@ -1206,17 +1206,27 @@ strip on the serve path.
 
 ## 7. Transports (one interface, many media)
 
+*47 note:* the paragraph below this note, the attribution column and the last paragraph of
+this section describe the 45/46 line (the `Transport` trait, `InboundFrame`, the CRPL
+magic, envelope dispatch). In 47 the medium abstraction is `mesh::link::LinkLayer`, its one
+implementation over Reticulum is `mesh::rns`, and attribution is link bring-up
+(`mesh::peer`). The table rows are corrected to the 47 tree.
+
 Edge is transport-agnostic: every medium implements `Transport` (`send` +
 `listen(sink)`) and produces an `InboundFrame` that carries `source_key_id`
 (+ the raw `link_key_id` routing hint).
 
 | Transport | Feature | Attribution source | Status |
 |---|---|---|---|
-| **Reticulum** (canonical) | `transport-reticulum` (+ per-interface: tcp/udp/rnode/i2p/…) | Full `#393` two-item gate + `link_key_id` | Production |
-| **HTTPS** | `transport-http` | `transport_authenticated` (bearer / mTLS) | Production fallback |
-| **Packet radio** | `transport-packet-radio` | `None` (attribution not yet wired) | Experimental |
+| **Reticulum** (canonical) | `transport-reticulum`, one gate for every interface (`InterfaceConfig` in `src/mesh/rns/iface.rs`): TCP server and client, UDP, Auto, Local, Pipe, I2P, and the radio class RNode, serial, KISS, AX.25 KISS | 45/46: full `#393` two-item gate + `link_key_id`. 47: link bring-up | Production in 45/46. In 47: TCP and UDP traffic tested; Auto discovery tested where the host has multicast; the radio interfaces built, never tested against hardware; I2P builds, no traffic witnessed |
+| **HTTPS** | `transport-http` | `transport_authenticated` (bearer / mTLS) | 45/46 only; removed in 47 |
 
-`TransportId`: `HTTP` · `RETICULUM_RS` · `LEVICULUM` · `LORA` · `SERIAL` · `I2P`.
+There is no packet-radio feature and no per-interface cargo feature in 47.
+`TransportId` (`src/transport/mod.rs`) has two values in 47, `RETICULUM_RS` and
+`LEVICULUM`; its only user is the carried `reachability.rs`, which nothing in the mesh
+calls. The 45/46 list (`HTTP` · `RETICULUM_RS` · `LEVICULUM` · `LORA` · `SERIAL` · `I2P`)
+is the released line's. In 47 an interface is named by its `InterfaceConfig` variant,
+not by a `TransportId`.
 A frame is routed as replication only if it carries the CRPL magic **and** an
 attribution (or a §5.4 bootstrap carve-out); otherwise it falls through to envelope
 dispatch or drops.

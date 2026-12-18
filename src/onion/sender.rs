@@ -6,24 +6,30 @@
 //! The deal says who; this node's liveness says whether now. A route is never
 //! built over a layer with fewer than three answering relays: that is the
 //! tier being unavailable, by name, not a thin route.
+//!
+//! Two packets: a publication over the sender's three hops, the last storing
+//! ([`build_publication`]), and a targeted delivery, the sender's three hops
+//! built onto the receiver's published three-slot route
+//! ([`build_delivery`], CC 5.4.6 item 6). Randomness is the OS generator's in
+//! a release build; the entropy argument is only ever something else in test
+//! and harness builds.
 
-use super::packet::{self, Entropy, HopKey, HopSpec, OnionError, RoutingBlock, FLAG_FINAL};
+use super::layers::{LayerDeal, LAYERS};
+use super::liveness::MIN_ANSWERING;
+use super::packet::{
+    self, Entropy, HopKey, HopSpec, OnionError, RouteBlob, RoutingBlock, FLAG_FINAL,
+};
 use super::tokens;
-use crate::transport::onion_layers::{LayerDeal, LAYERS};
-use crate::transport::onion_liveness::MIN_ANSWERING;
-
-/// Resolves a dealt relay's key id to its identity destination hash and its
-/// hop key ([`crate::onion::hop_key::hop_key_for`]).
-pub type HopResolver<'a> = dyn Fn(&str) -> Option<([u8; 16], HopKey)> + Sync + 'a;
+use crate::store_port::PeerRef;
 
 /// One hop of a chosen route, resolved for building.
 #[derive(Debug, Clone)]
 pub struct RouteHop {
-    /// The relay's key id.
-    pub key_id: String,
+    /// The relay.
+    pub key_id: PeerRef,
     /// Its identity destination hash (where the previous hop sends).
     pub dest: [u8; 16],
-    /// Its hop key ([`crate::onion::hop_key::hop_key_for`]).
+    /// Its hop key, from its route row (an input; never read here).
     pub key: HopKey,
 }
 
@@ -47,32 +53,42 @@ fn uniform(n: usize, rng: &mut dyn Entropy) -> Result<usize, OnionError> {
 /// Choose the three relays: one per layer, uniformly among that layer's
 /// members for which `answering` holds, never `own_key_id`.
 ///
+/// A serve seat dealt to a layer is a member like any other and is drawn
+/// like any other (CC 5.4.6: "Servers and home nodes relay by default without
+/// qualification"; a seat's part is relaying, the directory, the mailbox and
+/// the guard of last resort). "Last resort" attaches to the guard position
+/// only, and the guard rule is not given here completely, so hop 1 is drawn
+/// from layer one like the other hops (see the onion seat report).
+///
 /// # Errors
 /// [`tokens::UNAVAILABLE_FLOOR`] when the deal is thin;
 /// [`tokens::UNAVAILABLE_LIVENESS`] when a layer has fewer than three
 /// answering candidates; an entropy failure as [`tokens::ROUTE_FAILED`].
 pub fn pick_route(
     deal: &LayerDeal,
-    own_key_id: &str,
-    answering: &dyn Fn(&str) -> bool,
+    own_key_id: &PeerRef,
+    answering: &dyn Fn(&PeerRef) -> bool,
     rng: &mut dyn Entropy,
-) -> Result<[String; LAYERS], &'static str> {
+) -> Result<[PeerRef; LAYERS], &'static str> {
     if !deal.available {
         return Err(tokens::UNAVAILABLE_FLOOR);
     }
-    let mut out: [String; LAYERS] = Default::default();
+    let mut out: [Option<PeerRef>; LAYERS] = Default::default();
     for (l, members) in deal.layers.iter().enumerate() {
-        let candidates: Vec<&String> = members
+        let candidates: Vec<&PeerRef> = members
             .iter()
-            .filter(|k| k.as_str() != own_key_id && answering(k))
+            .filter(|k| *k != own_key_id && answering(k))
             .collect();
         if candidates.len() < MIN_ANSWERING {
             return Err(tokens::UNAVAILABLE_LIVENESS);
         }
         let i = uniform(candidates.len(), rng).map_err(|_| tokens::ROUTE_FAILED)?;
-        out[l].clone_from(candidates[i]);
+        out[l] = Some(candidates[i].clone());
     }
-    Ok(out)
+    let [Some(a), Some(b), Some(c)] = out else {
+        return Err(tokens::ROUTE_FAILED);
+    };
+    Ok([a, b, c])
 }
 
 /// An exponential mixing delay with mean `mean_ms`, clamped to what a
@@ -103,7 +119,7 @@ pub fn mix_delay_ms(mean_ms: u32, rng: &mut dyn Entropy) -> Result<u16, OnionErr
 /// next hop's destination; the last stores. `period` is the rendezvous period.
 ///
 /// # Errors
-/// [`packet::build_packet_with`]'s.
+/// [`packet::build_packet`]'s.
 pub fn build_publication(
     route: &[RouteHop; LAYERS],
     payload: &[u8],
@@ -130,20 +146,53 @@ pub fn build_publication(
             },
         });
     }
-    packet::build_packet_with(&hops, payload, rng)
+    packet::build_packet_from(&hops, payload, rng)
+}
+
+/// A targeted delivery (CC 5.4.6 item 6): the sender's three hops built onto
+/// the receiver's published route blob (`blob`, three slots, whose first hop
+/// is at `blob_first_dest`). No sender hop is final: the last names the
+/// blob's first hop, and the receiver's own hops carry it to its seat.
+///
+/// # Errors
+/// [`packet::build_packet_onto_blob`]'s.
+pub fn build_delivery(
+    route: &[RouteHop; LAYERS],
+    blob: &RouteBlob,
+    blob_first_dest: [u8; 16],
+    payload: &[u8],
+    period: u64,
+    mix_mean_delay_ms: u32,
+    rng: &mut dyn Entropy,
+) -> Result<Vec<u8>, OnionError> {
+    #[allow(clippy::cast_possible_truncation)] // the period's low 32 bits, by design
+    let period32 = period as u32;
+    let mut hops = Vec::with_capacity(LAYERS);
+    for (i, hop) in route.iter().enumerate() {
+        hops.push(HopSpec {
+            key: hop.key.clone(),
+            block: RoutingBlock {
+                next_dest: route.get(i + 1).map_or(blob_first_dest, |h| h.dest),
+                flags: 0,
+                delay_ms: mix_delay_ms(mix_mean_delay_ms, rng)?,
+                period: period32,
+            },
+        });
+    }
+    packet::build_packet_onto_blob_from(&hops, blob, payload, rng)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::onion::layers::{deal_layers, RelayCandidate};
     use crate::onion::packet::{FixedEntropy, HopSecret};
     use crate::onion::relay::{OnionRelay, RelayAction};
-    use crate::transport::onion_layers::{deal_layers, RelayCandidate};
     use std::collections::HashMap;
 
     fn node(id: &str, seat: bool) -> RelayCandidate {
         RelayCandidate {
-            key_id: id.to_owned(),
+            key_id: PeerRef::new(id),
             is_seat: seat,
             relay_standing: false,
             row_live: true,
@@ -151,6 +200,7 @@ mod tests {
             hop_key_valid: true,
             opted_out: false,
             owner_bound_under_bundle_root: true,
+            owner_aged: true,
         }
     }
 
@@ -159,8 +209,9 @@ mod tests {
         let nine: Vec<_> = (0..9).map(|i| node(&format!("s{i}"), true)).collect();
         let deal = deal_layers(&nine, 3, 2);
         let mut rng = FixedEntropy::new(b"route", 4096);
-        let all = |_: &str| true;
-        let r = pick_route(&deal, "nobody", &all, &mut rng).unwrap();
+        let all = |_: &PeerRef| true;
+        let nobody = PeerRef::new("nobody");
+        let r = pick_route(&deal, &nobody, &all, &mut rng).unwrap();
         for (l, k) in r.iter().enumerate() {
             assert_eq!(deal.layer_of(k), Some(l));
         }
@@ -171,14 +222,14 @@ mod tests {
             pick_route(&deal, &me, &all, &mut rng).unwrap_err(),
             tokens::UNAVAILABLE_LIVENESS
         );
-        let silent = |_: &str| false;
+        let silent = |_: &PeerRef| false;
         assert_eq!(
-            pick_route(&deal, "nobody", &silent, &mut rng).unwrap_err(),
+            pick_route(&deal, &nobody, &silent, &mut rng).unwrap_err(),
             tokens::UNAVAILABLE_LIVENESS
         );
         let thin = deal_layers(&nine[..2], 3, 2);
         assert_eq!(
-            pick_route(&thin, "nobody", &all, &mut rng).unwrap_err(),
+            pick_route(&thin, &nobody, &all, &mut rng).unwrap_err(),
             tokens::UNAVAILABLE_FLOOR
         );
     }
@@ -199,24 +250,24 @@ mod tests {
     /// route over the deal, builds the publication, and the packet crosses
     /// three in-process relays, each on a link marked shaped; the exit stores
     /// the payload. The same packet offered on an unshaped link is refused at
-    /// the first hop. (Over-the-wire RNS loopback is owed with CIRISPersist#1181,
-    /// when a node can publish its own hop key.)
+    /// the first hop.
     #[test]
     fn a_publication_crosses_three_relays_end_to_end_when_forced_available() {
-        let ids: Vec<String> = (0..9).map(|i| format!("relay{i}")).collect();
-        let cands: Vec<_> = ids.iter().map(|k| node(k, true)).collect();
+        let ids: Vec<PeerRef> = (0..9).map(|i| PeerRef::new(&format!("relay{i}"))).collect();
+        let cands: Vec<_> = ids.iter().map(|k| node(&k.0, true)).collect();
         let period = 496_000u64;
         let deal = deal_layers(&cands, period, 2);
         assert!(deal.available);
-        let mut secrets: HashMap<String, HopSecret> = HashMap::new();
-        let mut dest_of: HashMap<String, [u8; 16]> = HashMap::new();
+        let mut secrets: HashMap<PeerRef, HopSecret> = HashMap::new();
+        let mut dest_of: HashMap<PeerRef, [u8; 16]> = HashMap::new();
         for (i, k) in ids.iter().enumerate() {
             let n = u8::try_from(i + 1).unwrap();
             secrets.insert(k.clone(), HopSecret::from_xwing_seed(&[n; 32]).unwrap());
             dest_of.insert(k.clone(), [n; 16]);
         }
         let mut rng = FixedEntropy::new(b"loopback", 64 * 1024);
-        let pick = pick_route(&deal, "publisher", &|_: &str| true, &mut rng).unwrap();
+        let publisher = PeerRef::new("publisher");
+        let pick = pick_route(&deal, &publisher, &|_: &PeerRef| true, &mut rng).unwrap();
         let route: [RouteHop; 3] = std::array::from_fn(|l| RouteHop {
             key_id: pick[l].clone(),
             dest: dest_of[&pick[l]],
@@ -263,5 +314,96 @@ mod tests {
         assert_eq!(hops, 3);
         assert_eq!(at, route[2].dest);
         assert_eq!(stored, payload);
+    }
+
+    /// CC 5.4.6 item 6 through the sender: the sender's three hops onto a
+    /// receiver's three-slot blob; six peels, the sixth at the seat with the
+    /// mailbox flag, and only the receiver reads the body.
+    #[test]
+    fn a_delivery_builds_the_senders_three_hops_onto_the_receivers_route() {
+        use crate::onion::packet::{build_route_blob, open_fetched_body, peel, FLAG_MAILBOX};
+        let s: Vec<_> = (1..=3u8)
+            .map(|n| HopSecret::from_xwing_seed(&[n; 32]).unwrap())
+            .collect();
+        let p: Vec<_> = (4..=6u8)
+            .map(|n| HopSecret::from_xwing_seed(&[n; 32]).unwrap())
+            .collect();
+        let blk = |next: [u8; 16], flags| RoutingBlock {
+            next_dest: next,
+            flags,
+            delay_ms: 0,
+            period: 9,
+        };
+        let (blob, private) = build_route_blob(&[
+            HopSpec {
+                key: p[0].public().clone(),
+                block: blk([5; 16], 0),
+            },
+            HopSpec {
+                key: p[1].public().clone(),
+                block: blk([6; 16], 0),
+            },
+            HopSpec {
+                key: p[2].public().clone(),
+                block: blk([0; 16], FLAG_MAILBOX),
+            },
+        ])
+        .unwrap();
+        let route: [RouteHop; 3] = std::array::from_fn(|i| RouteHop {
+            key_id: PeerRef::new(&format!("s{i}")),
+            dest: [u8::try_from(i + 1).unwrap(); 16],
+            key: s[i].public().clone(),
+        });
+        let mut rng = FixedEntropy::new(b"delivery", 16 * 1024);
+        let mut pkt =
+            build_delivery(&route, &blob, [4; 16], b"to the seat", 9, 500, &mut rng).unwrap();
+        let mut dests = Vec::new();
+        let mut last = None;
+        for hop in s.iter().chain(p.iter()) {
+            let out = peel(hop, &pkt).unwrap();
+            dests.push(out.block.next_dest);
+            pkt.clone_from(&out.packet);
+            last = Some(out);
+        }
+        assert_eq!(dests[..4], [[2; 16], [3; 16], [4; 16], [5; 16]]);
+        let last = last.unwrap();
+        assert!(last.block.flags & FLAG_MAILBOX != 0);
+        assert_eq!(
+            open_fetched_body(last.body(), &private).unwrap(),
+            b"to the seat"
+        );
+    }
+
+    /// CC 5.4.6 (the Constitution's correction of 2026-11-30): a seat dealt
+    /// to a layer is chosen like any other member. With three seats and six
+    /// others dealt three to a layer, every position, the middle and the exit
+    /// included, takes seats and non-seats alike over many draws, each near
+    /// its share of one in three and two in three.
+    #[test]
+    fn a_dealt_seat_is_drawn_like_any_other_member_in_every_position() {
+        let mut v: Vec<_> = (0..3).map(|i| node(&format!("seat{i}"), true)).collect();
+        v.extend((0..6).map(|i| node(&format!("n{i}"), false)));
+        let deal = deal_layers(&v, 4, 2);
+        assert!(deal.available);
+        for layer in &deal.layers {
+            assert_eq!(layer.iter().filter(|k| k.0.starts_with("seat")).count(), 1);
+        }
+        let all = |_: &PeerRef| true;
+        let me = PeerRef::new("publisher");
+        let mut rng = FixedEntropy::new(b"a seat is a relay", 64 * 1024);
+        let draws = 900;
+        let mut seats = [0usize; 3];
+        for _ in 0..draws {
+            let r = pick_route(&deal, &me, &all, &mut rng).unwrap();
+            for (pos, k) in r.iter().enumerate() {
+                seats[pos] += usize::from(k.0.starts_with("seat"));
+            }
+        }
+        for (pos, n) in seats.iter().enumerate() {
+            assert!(
+                (225..=375).contains(n),
+                "position {pos}: a seat {n} times of {draws}, its share is 300"
+            );
+        }
     }
 }

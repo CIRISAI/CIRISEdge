@@ -1,0 +1,426 @@
+//! Datagrams on the in-memory network.
+//!
+//! Unreliable, unordered and deterministic. Every decision (loss, delay,
+//! duplicate, rate admit) is drawn at SEND time from a generator seeded per
+//! direction, so no draw depends on task order. Delivery comes from a
+//! per-node heap ordered by `(deliver_at, send_index)`, drained by one task
+//! on tokio time; tests that start the clock paused get a run that is
+//! identical for a seed. Datagrams never enter the reliable queue: they can
+//! overtake `Data` and each other, and `Data` order is unchanged.
+//!
+//! What it copies from leviculum, so tests see what the field shows: a
+//! per-link `u32` sequence assigned at send, the 64-wide receive window with
+//! serial arithmetic (a repeat is `replayed`, a number too far behind is
+//! `late`), a node-wide datagram queue that sheds and counts when full, and
+//! `TooLarge` over the path's limit.
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::ops::RangeInclusive;
+use std::sync::{Arc, Mutex};
+
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use tokio::sync::{mpsc, Notify};
+use tokio::time::{Duration, Instant};
+
+use super::super::{Datagram, DatagramError, LinkHandle};
+use super::{lock, Dest, Key, Shared};
+
+/// The default datagram payload limit: a base-MTU link's datagram MDU.
+pub const BASE_DATAGRAM_MTU: usize = 427;
+
+/// The receive window's width, as leviculum's.
+const WINDOW: i32 = 64;
+
+/// One direction's path model. The default is a clean path.
+#[derive(Clone, Debug)]
+pub struct DatagramModel {
+    /// The largest datagram payload the path takes.
+    pub mtu: usize,
+    /// Delay, drawn independently per datagram, so reorder emerges.
+    pub delay_ms: RangeInclusive<u64>,
+    /// Loss in the good state, parts per million.
+    pub loss_ppm: u32,
+    /// Chance per datagram of entering a loss burst, parts per million.
+    pub burst_enter_ppm: u32,
+    /// Mean length of a loss burst in datagrams (every one is lost).
+    pub burst_mean: u32,
+    /// Chance a datagram is duplicated, parts per million.
+    pub dup_ppm: u32,
+    /// A capped uplink: bits per second. `None` is unlimited.
+    pub rate_bps: Option<u64>,
+    /// With a rate, a datagram that would wait longer than this is refused
+    /// (`Congested`, not numbered).
+    pub max_age_ms: u64,
+}
+
+impl Default for DatagramModel {
+    fn default() -> Self {
+        Self {
+            mtu: BASE_DATAGRAM_MTU,
+            delay_ms: 0..=0,
+            loss_ppm: 0,
+            burst_enter_ppm: 0,
+            burst_mean: 0,
+            dup_ppm: 0,
+            rate_bps: None,
+            max_age_ms: 800,
+        }
+    }
+}
+
+/// What a node saw of datagrams, for tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DatagramStats {
+    /// Datagrams this node sent (numbered).
+    pub sent: u64,
+    /// Of those, lost on the path.
+    pub lost: u64,
+    /// Refused by the rate cap, not numbered.
+    pub congested: u64,
+    /// Delivered to this node's queue.
+    pub delivered: u64,
+    /// Arrived too far behind the window.
+    pub late: u64,
+    /// Arrived again.
+    pub replayed: u64,
+    /// Dropped because this node's datagram queue was full.
+    pub shed: u64,
+}
+
+struct Pending {
+    at: Instant,
+    idx: u64,
+    to: Key,
+    seq: u32,
+    bytes: Vec<u8>,
+}
+
+impl PartialEq for Pending {
+    fn eq(&self, o: &Self) -> bool {
+        (self.at, self.idx) == (o.at, o.idx)
+    }
+}
+impl Eq for Pending {}
+impl PartialOrd for Pending {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Pending {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        (self.at, self.idx).cmp(&(o.at, o.idx))
+    }
+}
+
+/// One node's datagram side.
+pub(super) struct DgNode {
+    heap: Mutex<BinaryHeap<Reverse<Pending>>>,
+    notify: Notify,
+    stats: Mutex<DatagramStats>,
+    tx: mpsc::Sender<Datagram>,
+}
+
+impl DgNode {
+    pub(super) fn new(cap: usize) -> (Arc<Self>, mpsc::Receiver<Datagram>) {
+        let (tx, rx) = mpsc::channel(cap.max(1));
+        (
+            Arc::new(Self {
+                heap: Mutex::new(BinaryHeap::new()),
+                notify: Notify::new(),
+                stats: Mutex::new(DatagramStats::default()),
+                tx,
+            }),
+            rx,
+        )
+    }
+
+    pub(super) fn stats(&self) -> DatagramStats {
+        *lock(&self.stats)
+    }
+}
+
+struct Window {
+    highest: u32,
+    seen: u64,
+    started: bool,
+}
+
+enum Verdict {
+    Fresh,
+    Late,
+    Replayed,
+}
+
+impl Window {
+    fn new() -> Self {
+        Self {
+            highest: 0,
+            seen: 0,
+            started: false,
+        }
+    }
+
+    fn accept(&mut self, seq: u32) -> Verdict {
+        if !self.started {
+            *self = Self {
+                highest: seq,
+                seen: 1,
+                started: true,
+            };
+            return Verdict::Fresh;
+        }
+        // RFC 1982 serial arithmetic.
+        #[allow(clippy::cast_possible_wrap)]
+        let diff = seq.wrapping_sub(self.highest) as i32;
+        if diff > 0 {
+            self.seen = if diff >= WINDOW { 0 } else { self.seen << diff };
+            self.seen |= 1;
+            self.highest = seq;
+            return Verdict::Fresh;
+        }
+        let back = -i64::from(diff);
+        if back >= i64::from(WINDOW) {
+            return Verdict::Late;
+        }
+        let bit = 1u64 << back;
+        if self.seen & bit != 0 {
+            return Verdict::Replayed;
+        }
+        self.seen |= bit;
+        Verdict::Fresh
+    }
+}
+
+struct Dir {
+    model: DatagramModel,
+    rng: StdRng,
+    bad_left: u32,
+    lose_next: u64,
+    tx_free: Option<Instant>,
+}
+
+/// The datagram state of a whole network.
+pub(super) struct DgState {
+    seed: u64,
+    pub(super) queue_cap: usize,
+    dirs: HashMap<(Dest, Dest), Dir>,
+    next_seq: HashMap<Key, u32>,
+    windows: HashMap<Key, Window>,
+    send_index: u64,
+}
+
+/// FNV-1a over the seed and both ends: a stable per-direction seed.
+fn mix(seed: u64, from: &Dest, to: &Dest) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ seed;
+    for b in from.iter().chain(to.iter()) {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+impl DgState {
+    pub(super) fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            queue_cap: 1024,
+            dirs: HashMap::new(),
+            next_seq: HashMap::new(),
+            windows: HashMap::new(),
+            send_index: 0,
+        }
+    }
+
+    fn dir(&mut self, from: Dest, to: Dest) -> &mut Dir {
+        let seed = self.seed;
+        self.dirs.entry((from, to)).or_insert_with(|| Dir {
+            model: DatagramModel::default(),
+            rng: StdRng::seed_from_u64(mix(seed, &from, &to)),
+            bad_left: 0,
+            lose_next: 0,
+            tx_free: None,
+        })
+    }
+
+    pub(super) fn set_model(&mut self, from: Dest, to: Dest, m: DatagramModel) {
+        self.dir(from, to).model = m;
+    }
+
+    pub(super) fn lose_next(&mut self, from: Dest, to: Dest, n: u64) {
+        self.dir(from, to).lose_next = n;
+    }
+
+    pub(super) fn mtu(&mut self, from: Dest, to: Dest) -> usize {
+        self.dir(from, to).model.mtu
+    }
+
+    pub(super) fn forget(&mut self, k: &Key) {
+        self.next_seq.remove(k);
+        self.windows.remove(k);
+    }
+}
+
+fn ppm(rng: &mut StdRng) -> u32 {
+    rng.gen_range(0..1_000_000)
+}
+
+/// Send one datagram from endpoint `from_key` to `to_key`. Returns the
+/// sequence.
+pub(super) fn send(
+    shared: &Shared,
+    from_key: Key,
+    to_key: Key,
+    tx_node: &DgNode,
+    rx_node: &DgNode,
+    bytes: &[u8],
+) -> Result<u32, DatagramError> {
+    let now = Instant::now();
+    let mut dg = lock(&shared.dg);
+    let max = dg.mtu(from_key.0, to_key.0);
+    if bytes.len() > max {
+        return Err(DatagramError::TooLarge { max });
+    }
+    let idx = dg.send_index;
+    // The rate cap: a queue-free time. A datagram that would wait too long
+    // is refused before it is numbered.
+    let mut base = now;
+    {
+        let d = dg.dir(from_key.0, to_key.0);
+        if let Some(rate) = d.model.rate_bps.filter(|r| *r > 0) {
+            let free = d.tx_free.map_or(now, |f| f.max(now));
+            let wait = free.saturating_duration_since(now);
+            if wait > Duration::from_millis(d.model.max_age_ms) {
+                drop(dg);
+                lock(&tx_node.stats).congested += 1;
+                return Err(DatagramError::Congested);
+            }
+            let bits = u64::try_from(bytes.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(8);
+            let micros = bits.saturating_mul(1_000_000) / rate;
+            let done = free + Duration::from_micros(micros);
+            d.tx_free = Some(done);
+            base = done;
+        }
+    }
+    dg.send_index += 1;
+    let seq = {
+        let n = dg.next_seq.entry(from_key).or_insert(0);
+        let s = *n;
+        *n = n.wrapping_add(1);
+        s
+    };
+    // Five draws, always, so a run does not depend on which branch is taken.
+    let d = dg.dir(from_key.0, to_key.0);
+    let m = d.model.clone();
+    let enter = ppm(&mut d.rng) < m.burst_enter_ppm;
+    let chance = ppm(&mut d.rng) < m.loss_ppm;
+    let (lo, hi) = (
+        *m.delay_ms.start(),
+        *m.delay_ms.end().max(m.delay_ms.start()),
+    );
+    let delay = d.rng.gen_range(lo..=hi);
+    let dup = ppm(&mut d.rng) < m.dup_ppm;
+    let dup_delay = d.rng.gen_range(lo..=hi);
+    let burst_len = d.rng.gen_range(1..=(2 * m.burst_mean).max(1));
+    let lost = if d.lose_next > 0 {
+        d.lose_next -= 1;
+        true
+    } else if d.bad_left > 0 {
+        d.bad_left -= 1;
+        true
+    } else if enter && m.burst_mean > 0 {
+        d.bad_left = burst_len.saturating_sub(1);
+        true
+    } else {
+        chance
+    };
+    drop(dg);
+    let mut copies = Vec::new();
+    if !lost {
+        copies.push(delay);
+        if dup {
+            copies.push(dup_delay);
+        }
+    }
+    {
+        let mut h = lock(&rx_node.heap);
+        for (i, ms) in copies.into_iter().enumerate() {
+            h.push(Reverse(Pending {
+                at: base + Duration::from_millis(ms),
+                idx: idx * 2 + u64::try_from(i).unwrap_or(0),
+                to: to_key,
+                seq,
+                bytes: bytes.to_vec(),
+            }));
+        }
+    }
+    let mut st = lock(&tx_node.stats);
+    st.sent += 1;
+    if lost {
+        st.lost += 1;
+    }
+    drop(st);
+    rx_node.notify.notify_one();
+    Ok(seq)
+}
+
+/// The delivery task of one node: wait for the earliest datagram, hand it to
+/// the node's queue through the receive window.
+pub(super) async fn run(shared: Arc<Shared>, node: Arc<DgNode>) {
+    loop {
+        let next = lock(&node.heap).peek().map(|r| r.0.at);
+        match next {
+            None => node.notify.notified().await,
+            Some(at) => {
+                tokio::select! {
+                    () = tokio::time::sleep_until(at) => {}
+                    () = node.notify.notified() => continue,
+                }
+            }
+        }
+        let now = Instant::now();
+        loop {
+            let due = {
+                let mut h = lock(&node.heap);
+                match h.peek() {
+                    Some(r) if r.0.at <= now => h.pop().map(|r| r.0),
+                    _ => None,
+                }
+            };
+            let Some(p) = due else { break };
+            deliver(&shared, &node, p);
+        }
+    }
+}
+
+fn deliver(shared: &Shared, node: &DgNode, p: Pending) {
+    // The link may be gone.
+    if !lock(&shared.state).links.contains_key(&p.to) {
+        return;
+    }
+    let verdict = lock(&shared.dg)
+        .windows
+        .entry(p.to)
+        .or_insert_with(Window::new)
+        .accept(p.seq);
+    let mut st = lock(&node.stats);
+    match verdict {
+        Verdict::Late => st.late += 1,
+        Verdict::Replayed => st.replayed += 1,
+        Verdict::Fresh => {
+            let d = Datagram {
+                link: LinkHandle(p.to.1),
+                seq: p.seq,
+                bytes: p.bytes,
+            };
+            if node.tx.try_send(d).is_ok() {
+                st.delivered += 1;
+            } else {
+                st.shed += 1;
+            }
+        }
+    }
+}

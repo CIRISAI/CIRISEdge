@@ -2,6 +2,1077 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.5.0
+
+### Changed
+- **Calls run on MLS groups, on by default.** Each call is its own MLS group in the room; two people
+  hear each other only inside one call. A ring reaches every device of the person called.
+- **persist v63.2.0** (CIRISKernel kernel-v0.7.14), **CIRISVerify v25.0.0**, **leviculum
+  v0.34.0+ciris.7**. No store migration from 63.1.
+- **Mail:** room bodies (a call's rings, asks and answers) have their own budget per attributed
+  link, 240 a minute, apart from the 20 for other mail. A send refused for the receiver's rate
+  ends `SendOutcome::RateLimited` (ack status byte 3), not `NoRoute`. Hosts match the new
+  variant. A 47.4 peer still answers a rate refusal as before.
+- **Device-list notices** carry the hash of the list they are of; the receiver reads both forms.
+
+### Fixed
+- A call no longer splits when room setup and a few calls fill a link's mail budget.
+- During a fork of a call group no key is given from an undecided branch; once decided, every
+  member on the decided line reads its key (CC 5.1, "A reader's start").
+- A device back after its vouch lapsed renews its leaf by the Update alone, removing nobody.
+- A vouch withdrawn now is read as withdrawn at the door.
+- A withdrawn file's bytes are cut on other nodes (the cut runs under the device keys the host
+  reported to persist).
+- A file pull no longer starts 5 to 10 s late when a link comes up while its holders are asked
+  (#1165).
+- A file that gets nothing gives its slot to one that waits (#1153); a lost want is asked again.
+- A stranger's row goes in with its signer's key record and route, or waits with them.
+- A device-list fetch keeps its place when the same list is noticed again on a new link.
+- A replaced link says its call subscriptions and hello again (#1161).
+- Standing is asked again at the moment an address would go out (#1149).
+
+### Known
+- #1169: a call Welcome can be sealed to a key package the joiner no longer holds (seen once in
+  eleven loaded runs); the joiner is not let in until both leave.
+- #1170: a member who joined on the winning side of a call fork reads the decided key once the
+  Kernel carries the Constitution's ruling; edge already follows it.
+
+## 47.4.4
+
+### Fixed
+- Router port mapping asks for the direct-link facilitator's second UDP port (#1135). With mapping
+  on, the listeners and the facilitator's first port were mapped and the port above it, served
+  under `serve_second_port`, was not: a peer outside a home router reached the first and never the
+  second, and could not learn whether its NAT maps by destination port. No host setting changes.
+
+## 47.4.3
+
+### Fixed
+- A person's second device gets its room key again when the two devices meet through a node that
+  is not a listed serve seat. 47.4.2 stopped covering the parties of rows naming this node's own
+  identities, on both the serving and the receiving side, and a relay that is not a seat then
+  refused key-plane rows a device relayed for its own person's parties. The 47.4.2 rule is
+  otherwise unchanged: the peer's identities and this node's own are read as one set again, and
+  a seat is recognised by its identity reference in the bundle only, as before 47.4.2's last
+  commit. This is the code the server harness and the field phone test ran.
+
+## 47.4.2
+
+v47.4.1 with persist moved to v62.10.0 by tag (CIRISKernel kernel-v0.6.25 through it). CIRISVerify
+v23.16.0 and leviculum unchanged. No wire break. The store port gains reads with defaults (below).
+
+### Fixed
+- **A seat no longer sends a person's node the whole key directory (CIRISEdge#1131).** The
+  replication diff advertised every row the audience read allowed, and the audience answers `Yes`
+  to any peer for a key record, occurrence or owner binding placed for everyone: a fresh private
+  node with no contacts took tens of thousands of them, each a hybrid verify and a write. CC 5.2:
+  a row moves when requested, or required, and appropriate; an automatic diff is not a request.
+  Now a key-plane row (`key:*`, `identity:*`, `ownership:*`) placed for everyone is advertised to
+  a peer that is not a serve seat of the bundle in force only when the peer requires it:
+  - it names (`iss`, `sub`, `author`, addressee) one of the peer's identities (its node, its live
+    owner, its person and that person's live devices), one of this node's own, or a serve seat;
+  - it names the signer of a row the peer is sent (the store's key-plane rows about that signer
+    are offered as its proof);
+  - it names a party of a row the peer is sent that names one of the peer's or this node's
+    identities (the other side of a consent or a contact). One hop: not passed on through proofs.
+
+  A serve seat is still advertised everything, by any node. Revocations still go to everyone. Rows
+  of every other family (the accord, root grants, mesh config, consent, capacity and the rest)
+  move as their audience allows, as before: the rule narrows the key plane only, which was the
+  whole of the field flood. `mesh_advertise_commons_unnamed` counts the rows of those families
+  that name none of a peer's identities. The rule also holds between two nodes that are not
+  seats. The set is read when a session starts and again while the store changes: 30 s after a
+  row from the peer or a reading that found something new, backing off to 15 minutes. A reading
+  the store cannot answer keeps the whole diff and is tried again. The seat must be
+  upgraded for this half to take effect.
+- **A node that is not a seat does not apply a key-plane row it did not ask for and does not
+  require** (defence in depth against a peer that still diffs everything; it needs only the device
+  upgraded). The rule is the serving side's. Asked-for rows are always taken: the ids a
+  PERSON_ROWS fetch offered and every row naming an identity the node fetched are remembered for
+  as long as the node runs, so a link that drops between the offer and the row loses nothing. A
+  revocation is never refused: a missing one would fail open. A row is judged from its bytes
+  before the door: no verify, no write. Its id is remembered on the link and later `Have`s for it
+  are not wanted; when a later row's signer is one it names, it is applied from its kept bytes or
+  wanted again. A `Have` carries no row facts, so such a row crosses the link once.
+- **`suspend` returns on time (CIRISEdge#1132).** Link closes ran one after another and the
+  transport stop was not bounded by the deadline: a 5 s suspend took 5,277 ms on a phone. Closes
+  now run all at once, both they and the stop are bounded by the deadline, and past it `suspend`
+  answers not quiescent on time; the stop finishes on its own task, which the next `resume` waits
+  for before it reopens the transport.
+
+### Known limits
+- A device linked to a peer on an older release that still diffs everything receives each
+  unrequired key-plane row once per walk of that peer's feed and does not keep it, so it receives
+  it again when that peer walks its feed from the start (after the peer restarts). Both ends
+  upgraded, nothing unrequired is sent.
+- A contact's or a room member's later key-plane rows (a new device) reach a device from a seat
+  with the first row that device signs, or by PERSON_ROWS; they are not sent unasked. A node's
+  own subject pulls for its contacts are CIRISEdge#1134.
+
+### Added
+- `StorePort::row_facts`, `serve_seats` and `node_identities` (defaults: no facts, `Unavailable`,
+  `Unavailable`, which keep the whole diff); `FeedItem::facts`; `RowFacts`, `NodeIdentities`. The
+  persist adapter reads them from the feed's own bytes (`ask::rows::decode_statement`,
+  `edition2::store::placement_of`), the bundle in force's seats and `ask::seats` readings.
+- `OfferBook::ask_about`, `asked_about` and `was_offered`: what the node asked for, bounded.
+- Counters `mesh_advertise_not_required`, `mesh_advertise_commons_unnamed`,
+  `mesh_advertise_proof_*`, `mesh_row_not_required`, `mesh_reach_*`, `mesh_have_not_required`,
+  `mesh_node_suspend_closes_cut`, `mesh_node_suspend_stop_late` (docs/TELEMETRY.md).
+
+## 47.4.1
+
+v47.4.0 with persist moved to v62.9.0 by tag (CIRISKernel kernel-v0.6.23 through it). CIRISVerify
+v23.16.0 and leviculum unchanged. No wire break, no edge API change.
+
+### Changed
+- **Persist v62.9.0.** The seat reading ignores an occurrence's build cite (CC 3.3.6), and the
+  file-tree manifest row is admitted. Persist's API change is additive only.
+
+## 47.4.0
+
+Persist v62.8.0 and CIRISVerify v23.16.0 by tag. Host API change (below); no wire break.
+
+### Changed
+- **Persist v62.8.0.** A row reads only from statements whose signing key is proven a key of
+  their `iss`. A statement whose signer's `key:record` (or, for a device or room key under a
+  person's `iss`, its `identity:occurrence`) is not yet held is stored and reads from the first
+  read after that proof lands. Rows carried to peers are served as stored, as before.
+- **A key grant cites the roster seating its signing key.** `GrantOut::signer_roster` carries
+  the heads of the roster that seats the room key this device signs with (persist's
+  `key_grant_signed`). `RoomsWire::mint_for_recipients` and `grant_current_to` take
+  `signer_roster: &[RowId]`; pass it empty where the signing key is its voice's first key. The
+  `RoomsOut::VoiceKeyGrants` contract names `key_grant_signed`.
+- **The voice pass signs as the room key that owns its node in the room.**
+  `NodeStanding::Through` gains `signing_key`: the key that signed the in-room binding as its
+  author's voice (CC 3.1.3.2), read from the binding row. A room where it is not presented
+  grants nothing and is read again (`rooms_voice_no_signing_key`); an added key with no seating
+  heads held signs nothing (`rooms_voice_signer_roster_not_held`).
+
+### Fixed
+- **A dialled node keeps its dialler's key record before taking the dialler's owner rows.**
+  The record the request proof verified is put first, so the dialler's voice on its own binding
+  reads. A record the store does not keep is counted (`mesh_owner_rows_dialler_record_not_kept`)
+  and the rows are still offered.
+
+## 47.3.2
+
+Persist v62.7.0 by tag (ab881e4a); nothing else changed from 47.3.1. No wire break.
+
+### Changed
+- **Persist v62.7.0.**
+  - The seat and audience lookups read the store's indexes (persist#1330 step 2).
+  - Persist adds `owed_by` (additive). `FederationDirectory` gains two methods that have defaults.
+  - **Migration V309** fills the new index columns the first time a store opens. The first start after the upgrade takes longer on a large store.
+
+## 47.3.1
+
+Pinned to persist v62.6.1. Memory on a long-running seat, and a direct link that dropped while a room formed; no wire break.
+
+### Fixed
+- **Ended replication sessions are kept compact and bounded (CIRISEdge#1117).** A node kept
+  the whole `PeerSession` of every peer that ever connected, id sets included, for the life of
+  the process: 1.7 to 3.4 MB a peer (canonical-1 reached 1.73 GB of 2 GiB). Now a session that
+  ends is kept as a `KeptSession` (`PeerSession::into_kept` / `PeerSession::resume`): its cursors
+  and pass positions only, a fixed 1,296 bytes plus the peer's name, with no id set by
+  construction. What a dropped set held is found again by paths the session already has: the
+  `No` ids mark the kept session overflowed (the next re-ask re-walks the feed), the `Waiting`
+  ids mark the feed to be read again from the first advertised page, what this node still
+  wanted is advertised again by the peer's repeating passes, and deletion duties stay in the
+  node-wide final book.
+- **The kept maps are bounded by freshness.** Each lane (identity, bulk) keeps at most
+  `WireConfig::kept_sessions.max` entries (default 16,384, about 22 MB a lane at the cap with the map's own overhead),
+  dropping the least recently kept first, and drops an entry kept longer than
+  `kept_sessions.idle_ms` (default six hours) at the next keep or the node's one-minute sweep.
+  A dropped entry loses only the resume position: the peer's next session starts from the feed's
+  start, as a new peer's does.
+
+### Added
+- `MeshHandle::replication_sessions()`: live and kept sessions per lane, the kept entries'
+  bytes, and the evicted and expired totals. Counters `mesh_node_repl_kept_evicted` and
+  `mesh_node_repl_kept_expired`.
+- `WireConfig::kept_sessions: KeptSessionsConfig { max, idle_ms }` (`mesh::kept`).
+
+### Changed
+- **Persist v62.6.1** by tag (e5350dfc). A drop-in, no migration.
+  - A node key claimed by another node is answered "no" by persist itself (persist#1326), so
+    edge no longer reads `identity_types_of` for it. A claim persist cannot place still reads
+    "cannot say".
+  - A fresh direct link no longer drops for about a minute while a contact's room forms
+    (persist#1327). A room key's half-signed in-room owner binding made "may this link go
+    direct" read no until its second signature arrived.
+  - The kept scan shares rows between generations, with a budgeted row cache (persist#1330
+    step 1).
+
+## 47.3.0
+
+Pinned to persist v62.6.0 and leviculum v0.34.0+ciris.6 (v0.34.0+ciris.5 plus leviculum#101's
+router port mapping, unchanged except that it is off by default). No wire break, no migration.
+Router port mapping and every other local-network use now need the user's consent, recorded
+by the host in one switch.
+
+### Added
+- **Router port mapping, off by default (NAT gap 1).** `RnsConfig::port_mapping` (`false`).
+  When it is on, leviculum asks the router (PCP, then NAT-PMP, then UPnP-IGD) to forward the
+  node's TCP server ports and the facilitator's UDP port, renews them, and deletes them on stop.
+  Edge always passes the value to the builder, so a leviculum config file cannot turn it on
+  without the host. It opens ports on the user's router, so the host asks on first run: see
+  docs/PORT_MAPPING.md.
+- **Local-network consent: one switch (CIRISAgent#1429).** `RnsConfig::local_network:
+  LocalNetworkConsent` is `NotGiven` by default, or `Given { reason: ConsentReason }`, where the
+  reason is `PortMappingOptIn` or `UserStartedDiscovery`. Set it with
+  `RnsConfig::with_local_network_consent(reason)`; `with_port_mapping(bool)` sits beside it.
+  Without consent the node does not build with any of these:
+  - port mapping;
+  - an `InterfaceConfig::Auto`;
+  - a UDP interface that broadcasts or multicasts;
+  - a TCP client or UDP interface aimed at a LAN address (RFC 1918, 169.254/16, fe80::/10,
+    fc00::/7).
+
+  The error is `InterfaceError::NoLocalNetworkConsent { feature }`, with feature
+  `port_mapping`, `auto`, `udp_broadcast` or `lan_peer`. Its message names the fix. The token is
+  `link_interface_no_local_network_consent`. `port_mapping` needs both switches.
+  `RnsLink::local_network() -> LocalNetworkGauges` reads it back.
+  `InterfaceConfig::local_network_use()` classifies an interface. Loopback, public peers and
+  direct links between accepted contacts are never gated. See docs/LOCAL_NETWORK.md.
+- `RnsLink::port_mapping() -> PortMappingGauges`: leviculum's reachability report reduced to
+  states and counts. It holds no address.
+
+
+### Changed
+- **"Does this node answer for this key" is persist's one reading (#1105).** The store adapter
+  composed it from `identity_types_of`, `person_of_key` and `owned_nodes` (the 47.2.1 rule); it
+  now asks `Engine::node_answers_for` and maps its answer: `Yes` to yes; `NoHeldAsAnothers` and
+  `NoNotAmongKnown` to no (the second until #1098 rules on a person with both announced and
+  unannounced nodes); `CannotSay` to "cannot say" (a mail claim reads it as unverifiable, never
+  refused); `Waiting` to a wait. The mailbox's claim tokens are unchanged. `person_of_key` and
+  `owned_nodes` are no longer read here. One fact stays edge-side: persist answers `CannotSay`
+  for a NODE key whose person's nodes it does not know, and a node key is answered for by that
+  node alone, so on `CannotSay` edge still reads `identity_types_of` and answers no for a node
+  key. Without it another node's claim to that key would be honoured unchecked.
+- persist v62.6.0 also indexes its kept scan, so the seat lookups behind this read (and
+  `node_member`, the owner readings) no longer walk every row.
+
+## 47.2.3
+
+Pinned to persist v62.5.3. Direct-link timing and the code dial's owner step; no wire break.
+
+### Fixed
+- **A responder waits out its peer's proposal cooldown, and a busy refusal is retried at the
+  base delay.** A peer that just proposed, or just took a proposal, refuses another inside
+  leviculum's 60 s cooldown before its host is asked. The responder proposed into that window,
+  got `busy`, and doubled its backoff toward the cap, so an accepted contact took minutes to go
+  direct. It now waits past the cooldown (plus a margin), and `busy` is retried at the base
+  delay like glare and not-yet. Measured on a NAT'd pair: accept to direct in 58 s for an
+  announced pair (it was 123 s) and 1 s for a pair added by ID.
+- **Two people who do not announce learn whose node they reached by code (#1104).** Their owner
+  binding sits at `self`, so nobody served it, and the code dial's owner step was never wired.
+  - The dialled node now answers `OWNER_ROWS` with its person's key record, its owner binding
+    (every voice held) and the person's live device occurrence, only on a link the asker dialled
+    (`mesh_owner_rows_served`). The read goes through `owner_heads`/`owner_reading`; persist
+    v62's `node_owner_binding` is a stub.
+  - The dialler of a `user` code asks once the link is attributed (up to five tries), puts the
+    answer to the code's owner check, closes the link on a refusal, and wakes the store and
+    direct standing on admission (`mesh_owner_rows_admitted` / `_refused` / `_not_got`).
+  - A one-sided add: the dialler sends its own owner rows first. The dialled node admits them
+    through persist's owner-row door for the link's peer only, so the request can be checked
+    and shown (`mesh_owner_rows_taken` / `_taken_refused`). The device occurrence carries
+    `room_binding_xwing_pubkey`, so the request can be sealed
+    (`mesh_owner_rows_occurrence_not_kept` when the store refuses one).
+  - Owner rows with hybrid signatures run to tens of KiB, over the 8 KiB a request payload
+    carries, so they travel in 6 KiB parts (at most 16), each way, with a request lane of their
+    own (24 a key and 24 a link a minute, 4 pending) so the parts never spend, or are refused
+    by, the shared budget (`mesh_request_owner_rows_rate_key` / `_rate_link` /
+    `_pending_full` / `_key_pending`; a malformed part: `mesh_owner_rows_bad_part`).
+
+### Changed
+- **Persist v62.5.3** (seat gathers keep the rows they load). No API change, no migration.
+
+## 47.2.2
+
+Pinned to persist v62.5.2. A privacy fix to direct links; no wire change.
+
+### Fixed
+- **A link goes direct only after the node's person has accepted the contact (#1100).** Since
+  47.2.0 the direct-link predicate was the audience of the node's route rows, and an announced
+  node's route row is anyone's. So an announced node behind NAT proposed to, and accepted a
+  direct link from, any node that reached it through a relay, and the punch showed that node
+  its public address: a person who only held another's code learned their address before they
+  said yes. The address a punch shows is on no row, so the route rows' audience was never its
+  rule. The core now asks `StorePort::may_go_direct(me, peer)`, which the persist adapter
+  answers from `ask::reads::may_show_address` (persist 62.5.2):
+  - Yes for a node of the same person, for a peer this node's person added or accepted, and for
+    a co-member of a room;
+  - No for anyone else, an announced node included;
+  - each end answers for whom its own person addressed, and a punch needs both ends, so nothing
+    opens until the responder's person has accepted.
+
+  **47.2.0 and 47.2.1 must not run on a person's node with direct links on.** A seat is not
+  affected: it is publicly addressed and its links are not forwarded.
+
+- **A responder that does not know the path to the proposer no longer answers "busy".** In
+  the first seconds of a link its responder often holds no path to the other node, so the
+  link's kind is unknown. A proposal arriving then was refused as busy, and the proposer
+  booked a refusal and doubled its 60 s backoff for a link that could go direct. The request is
+  now answered by the store like any other and counted `direct_request_path_unknown`; a link
+  known to be a neighbour's or already direct is still busy.
+
+### Added
+- **Why a link is not proposed on is counted.** At attribution the direct-link core counts the
+  link's path: `direct_link_seen_forwarded` (the only kind proposed on),
+  `direct_link_seen_neighbour`, `direct_link_seen_direct`, `direct_link_seen_unknown`. A
+  proposer whose own store cannot say counts `direct_standing_waiting` each time it asks.
+  Before, a node that never proposed counted nothing at all.
+
+### Changed
+- `StorePort::may_show_route` is gone; `may_go_direct` takes its place with a different
+  meaning. A host with its own store port answers the new question or inherits the default
+  (`may_show_address`).
+- **Persist 62.5.2** (`ask::reads::may_show_address`; `may_show_route` unchanged and no longer
+  a gate).
+
+## 47.2.1
+
+Pinned to persist v62.5.1. One fix to the mailbox's claim check; no wire change.
+
+### Fixed
+- **A person who does not announce gets the mail a seat holds for them.** A seat checks a
+  node's claim to a recipient id against its store (#1089). For a person's key it asked which
+  nodes that person owns and answered "no" when the claiming node was not listed. But a person
+  who does not announce places the owner binding at `self`, and it never reaches a seat: the
+  seat holds the person's key record and no node of theirs, and "not listed" meant "cannot
+  say". 47.1.3 honoured such a claim before the key record landed and never looked again;
+  47.2.0 checks a claim again when the store changes, so the claim was refused as soon as the
+  record arrived and the person's mail was held for good. The persist adapter's
+  `node_answers_for` now answers `UnknownKey` (cannot say, so the claim is honoured unchecked
+  and asked again when the store changes) when the store knows no node of the key's person.
+  It is still "no" when the store knows nodes of that person and this is not one, and when the
+  key is another node's. **Do not deploy 47.2.0 on a seat that serves people who do not
+  announce.**
+
+### Changed
+- **Persist 62.5.1.** Three store reads a seat repeats are cheaper, with no change to what
+  they answer:
+  - `node_at` (which node stands at a destination, asked by every dial) looks only at the
+    nodes that hold an occurrence at that destination, one or two, where it read every node's
+    route (about 1,300 on a seat). It stays cheap while the store is changing, which the dial's
+    own kept answer (47.2.0) does not cover.
+  - A row is hashed once when it is loaded and kept until it changes; it was hashed on every
+    read from every path.
+  - A re-ask pass re-reads only the rows that changed since the last one.
+
+## 47.2.0
+
+Pinned to persist v62.5.0. Direct links work on the real store, and a seat stops paying for
+work nobody asked for. No wire change.
+
+### Fixed
+- **Two failed media dials no longer cost a pair ten minutes of a call.** A peer whose media
+  link dial failed twice in a row was taken to have no media plane and not asked again for ten
+  minutes; the call fell back to the identity link, which the far end refuses unless it fell
+  back too (`call_frame_unknown_link`). On a busy host two members of a three-person call
+  barred each other this way and never heard each other. The first bar is now 10 s, doubling
+  each time in a row up to 10 min, and a media link that stays up starts it over.
+- **Direct links work on the real store** (#1092). Before it proposes or accepts a direct link,
+  a node asks its store whether its address may be shown to the peer. The persist adapter could
+  not answer, a wait is never a yes, and so no pair behind NAT ever went direct: every byte
+  relayed through the seat. The direct-link core now asks the new
+  `StorePort::may_show_route(me, peer)`, which the adapter answers from persist 62.5.0's
+  `ask::reads::may_show_route` (CC 5.4.6): the peer may be shown the address when it may receive
+  one of this node's own standing route rows. An announced node is shown to anyone, a route in a
+  room to its co-members, a route addressed to a contact to that contact, a route at `self` to
+  the person's own nodes. It is one-sided: a node shows its address to those its own rows reach.
+  - `DirectWireTask::with_me(me)` names the node; the runtime sets it.
+  - The call plane's question (`may_show_address`: is a media link's peer a member) is a
+    different one and stays unanswered by persist, so the running call's roster decides as
+    before. An announced node's address is anyone's; a media link is not.
+  - Needs the host to set a facilitator (`RnsConfig.direct`, `WireConfig.direct`).
+- **The load lever on a feed walk waits between pages; it no longer shrinks the page** (#1093).
+  A page has a fixed cost (a feed read, an audience context), so a quarter page made the same
+  walk cost several times more exactly when the node was loaded, which kept it loaded. At a shed
+  tier a session now reads its next page no sooner than 250 ms (tier 1) or 1 s (tier 2) after
+  its last, and reads it whole. The identity class's pages never wait.
+  `ShedPlan::page_cap` is now `page_pause_ms`, `ShedPlan::of` takes the tier alone,
+  `DriverPulse::page_cap` is `page_pause_ms`, and the token `mesh_load_page_lowered` is
+  `mesh_load_page_paused`.
+- **A dial reads its keys from the store once per store change, not on every try.** Each dial
+  asked the store which node stands at the destination (`node_at`), and that read looks at
+  every node's route: on a seat holding 1,300 nodes one dial cost seconds of CPU, and an idle
+  seat redialling destinations that were gone ran at half a core. The answer for a destination
+  is now kept until the store changes (and at most ten minutes, since a route's term can end
+  with no row written); a wait or a failed read is never kept. `mesh_node_dial_keys_read`
+  counts the store reads and `mesh_node_dial_keys_memo` the dials that needed none.
+- **A dial is counted by the class of its destination**: `mesh_node_dial_preferred`,
+  `mesh_node_dial_wanted`, `mesh_node_dial_heard_announce`, and `mesh_node_dial_redial` beside
+  them when the destination's last dial failed. A node that dials with no peer connected can
+  now say whom.
+- **A node that has met many peers loses no counts for the next one.** The counter table holds
+  4,096 rows and a peer's rows are kept for the node's life. Once it filled (about 300 peers on a
+  seat), a count for a new peer was folded into the node's row for that token, and a token only
+  ever counted under a peer (`mesh_node_repl_started`, `mesh_advertise_ids_first_sync`,
+  `mesh_row_served`) had no node row, so the count was thrown away: a seat's totals read as if
+  the new peer had no session at all. The bound is now on link and peer rows; the node's row for
+  a token has its own room (`gauge::MAX_NODE_COUNTERS`), so a full table folds a new peer's
+  counts into the node's total and loses none. `mesh_telemetry_scope_folded` and
+  `mesh_telemetry_counts_lost` now count once per count, not by its amount (a byte count used to
+  add its bytes to them).
+- **A feed page's audience read does not read each statement back** (#1093). The adapter read
+  and decoded every statement of a page again to learn a row id the feed read had just given.
+  New `StorePort::may_receive_rows(peer, &[(statement, row)])`; the session uses it.
+- **A recipient claim honoured unchecked is checked again** (#1089). A claim to an id the store
+  held nothing about was honoured for the life of the link, even after the key's record or the
+  room's rows landed. It is now put to the store again once the store has changed (and no
+  sooner than 60 s, `CLAIM_UNVERIFIED_RECHECK_MS`), stays honoured while it is asked, and is
+  then proven or refused like any other.
+- **A claim the store refused is not read again until the store changes.** A refused claim was
+  re-read every 30 s for the life of the link, a standing cost on a seat for every link. A
+  refusal cannot change on a store that has not; the 30 s is now a floor, not a period.
+- **A caller whose store cannot say a peer's standing yet asks again in 5 s.** With an unshaped
+  identity link to the peer, that wait also barred media for ten minutes. A wait is never a
+  refusal: the standing is read again after 5 s, and the call rides the identity link meanwhile.
+
+## 47.1.3
+
+47.1.3 is pinned to persist **v62.3.2** by tag (CIRISVerify `v23.15.0` and CIRISKernel 0.6.22
+unchanged). Nothing on the wire changed: a 47.1.3 node and 47.1.x nodes are peers. Persist
+62.3.2 pages a person's owned node's key record and route with the person's rows, so a contact
+added through a forwarder can reach the person's node (CIRISServer#949).
+
+**For hosts.** A node no longer dials a destination merely because a relay announced it
+(`DialAnnounced::DirectOnly` is the default). Call `MeshHandle::want_peer` for every node you
+need a link to behind a relay: room members' nodes, contacts' nodes, the person's other devices.
+
+
+### Changed
+- **A node no longer dials a destination merely because a relay announced it.** A seat that
+  runs as a transport node forwards every node's announce to every other node, and the dial
+  policy dialled every announced destination up to `max_links` (64). Every node built a relayed
+  link, and ran a full replication session, with dozens of strangers, all carried by the seat:
+  a canonical ran 100 to 377% CPU for an hour with six fresh nodes. The new
+  `DialerConfig::dial_announced` (`DialAnnounced::{All, DirectOnly, Never}`) decides which
+  merely announced destinations are dialled. The default is **`DirectOnly`**: one heard
+  directly (one hop, which is how a node finds its seat) is dialled; one heard through a
+  transport node is not (`mesh_dial_announced_not_dialled`, once per destination) until the
+  host wants it (`want_peer`: a contact, a room member, the person's own device, a code dial)
+  or it is heard directly. A preferred or wanted destination is dialled however far it is.
+  **`MeshHandle::want_peer(&PeerRef)`** is how the host asks for such a link (`unwant_peer`
+  takes it back): it resolves the node's route and marks it wanted, `Ok(false)` when no usable
+  route is held yet. Before this release nothing but the blob pull marked a peer wanted; room
+  members, contacts and a person's other devices got links only because every announced
+  destination was dialled. **A host must now call `want_peer` for every node it needs a link
+  to behind a relay.**
+  `All` is the earlier behaviour. New `LinkLayer::hops_to` (Reticulum: the path table's hop
+  count; the in-memory layer: one hop).
+- **A recipient claim is checked against the store before any mail is routed on it**
+  (CIRISEdge#1089). An attributed link's `SealedRecipients` used to be taken as given: any
+  attributed peer could claim another person's recipient id at a seat, receive its sealed
+  envelopes and drain the mail held for it. A claim is now only a claim. The mailbox wire asks
+  the store about each claimed id (`MailWire::claim_asks`, answered by the runtime through the
+  new `StorePort::node_answers_for`, and `room_of_key` + `node_member` for a room key), and
+  the core is told only the ids the store has proven. The link's node answers for its own key,
+  for a key of the person whose live owner binding binds it, and for a room key when it stands
+  in that key's room. An unproven claim gets no mail (the seat holds it); a refused one is
+  counted (`mesh_wire_mail_claim_refused`) and asked again after 30 s, in case the owner
+  binding lands later; a proven one (`mesh_wire_mail_claim_proven`) drains what is held. An id
+  the store holds NOTHING about (no key record, no room: a private room's voice at a seat
+  outside the room) cannot be checked and is nobody's the store can name: it is honoured
+  unchecked and counted (`mesh_wire_mail_claim_unverified`), so mail to a voice still crosses
+  a seat. A known identity key is always checked.
+  Still open in #1089: an envelope goes to one of a person's devices, not all of them.
+
+### Added
+- **`MeshHandle::set_owned(bool)`**: a node claimed after its start holds mail for recipients
+  that are away from then on, with no restart. `MeshConfig::owned` was read only at the start,
+  so a seat claimed later refused (`mesh_mail_refused`) until it was restarted.
+
+### Fixed
+- **A row that comes after its want timed out is taken, not dropped and asked for again.** On
+  a slow path (two NATed nodes syncing through a seat) a late row was taken only while its
+  statement was owed. Once the store was being asked about the statement, or it waited in the
+  backlog to be wanted again, the row was counted `mesh_row_unsolicited`, dropped and wanted
+  once more: hundreds of rows fetched over and over. It is now taken in those states too
+  (`mesh_row_late_accepted`). A row only advertised and never wanted is still unsolicited.
+- **A want is not late while the peer keeps delivering.** Each want's clock ran from when it
+  was sent, so a batch of 256 on a slow path timed out and was asked for twice while its rows
+  were still arriving, and the peer served them twice. A want is now late when no wanted row
+  has come for `want_timeout_ms`, counted from the want or the last wanted row, whichever is
+  later; one out for `want_timeout_max_ms` is late whatever else came.
+- **A burst of store changes no longer runs a re-ask pass every second.** During a catch-up a
+  syncing node ran a pass about twice a second. From the third pass in a row that finds nothing
+  newly allowed the gap doubles, from `reask_min_interval_ms` up to the new
+  `ReplicateConfig::reask_max_interval_ms` (30 s). A pass that finds a `Yes`, a new link or a
+  quiet time puts it back to the shortest, so a withheld row whose audience opens is offered
+  within 30 s at worst and within a second in the ordinary case.
+
+## 47.1.2
+
+47.1.2 is 47.1.0 re-pinned to persist **v62.3.1** by tag. No edge code changed; the wire is unchanged.
+
+### Fixed
+- **A seat no longer spends an hour at full CPU after a restart.** Persist 62.3.0's same-self
+  audience check (`node_of_same_owner`) walked the owner and person of every key in a row's
+  audience for every row and peer, about 490 directory calls per row against 27 at 62.1.1.
+  Canonical-1 ran all four cores for about an hour after it rolled to 47.1.0. Persist 62.3.1
+  reads each peer's standing once per audience context, below 62.1.1's cost. Edge's adapter
+  loads a fresh context per page, so it needs no change.
+
+## 47.1.0
+
+47.1.0 is pinned to persist **v62.3.0** by tag (CIRISVerify `v23.15.0` and CIRISKernel 0.6.22
+unchanged) and follows the Constitution at **v1.0-rc23**. It brings files over 1 MiB between any
+holders (persist's file reads, CIRISPersist#1283, #1292) and room key grants in the rc23 shape
+(CIRISPersist#1323, CIRISConstitution#262).
+
+**A flag day for room key grants.** Under rc23 every `key_grant` row is addressed to a VOICE with
+a required `recipient_key` (CC 3.3.2). Persist v62.1.x refuses that shape, and v62.3.0 reads no
+grant of the earlier shape. So grants do not cross between a node on 47.0.x (persist 62.1) and a
+node on 47.1.0 (persist 62.3): roll every device of a private room together. Keys a device has
+already installed stay installed, so existing devices keep reading; a device added after the
+roll needs new-shape grants, which each minter writes again (edge's voice pass when
+`RoomsWireConfig::voice_grants` is on, or the host's own writer). Edge's wire is unchanged.
+
+Also in persist v62.3.0: a node of the same owner may receive a row placed at `self`, so a
+contact binding reaches the owner's later device (CIRISServer#942).
+
+### Files: Added
+- **Chunked files on the real store, between any holders** (CIRISEdge#1063). The holder list
+  (`holders_of`), the owed list (`owed_blobs`) and "received by" (`received_by`) are the
+  store's reads, no longer a named wait. A pull of a chunked file takes chunks from every
+  holder the store lists; before the file's manifest is held it asks the linked peers the
+  row's audience allows, as before.
+- **A file this node dropped is not pulled again.** The owed list leaves out a file whose
+  root object carries this node's own `none` with no later `here` (persist's reading), so an
+  evicted file is not fetched back by the owed scan. A host that wants it back pulls it.
+- **A pull's want moves to another holder at the first silence** (CIRISEdge#1072): a want with
+  no piece for the silence time is asked again of its holder and also of another holder with
+  room, under its own tag; the first to verify wins and the other is cancelled. Before, the
+  pull waited on the quiet holder until it was retired (three silences).
+- **The owed scan has a size bound per node** (`BlobWireConfig::owed_max`, passed to the
+  store as `max_size`). By default it follows the node's device class: 16 MiB on a phone, no
+  bound otherwise. A host still pulls any file by name.
+
+### Files: Changed
+- **The owed scan runs at most once per 30 s** (`BlobWireConfig::owed_scan_every_ms`): store
+  changes inside the interval are one scan when it is up, and a newly linked peer is one scan
+  at once. Each scan reads on from where the last one stopped. Persist's owed read scans
+  every file row, so a scan on every store change cost a full scan each time.
+- **A chunked file's plan states its plaintext size** (`PlanHead::plain_len`,
+  `ChunkEntry::plain_len`) and its stored size apart. They differ for a private room's file;
+  the plaintext size was reported as the stored size. A pull's progress counts plaintext
+  bytes; the gates and the shaped tier's bound read the file row's (stored) size.
+- **A puller signs its own `here` for a chunked file's manifest** as well as for each chunk,
+  so the store lists it as a holder and as having received the file.
+- **`StorePort::owed_blobs` takes `max_size`** (`None`: no bound). A store port implementation
+  outside edge adds the argument.
+
+### Files: Fixed
+- **A restarted holder serves the chunks of the files it holds.** Edge kept which file a
+  chunk belongs to in memory; after a restart a holder answered a chunk as not held and its
+  gate refused it as having no file row. The store's `file_blobs_of` now answers on every
+  call, and the file rows of a stream's address (how a manifest is asked for) are the store's
+  `file_rows_of_stream`; edge keeps nothing of it in memory.
+- **A serve no longer loads a blob to learn its length** (CIRISEdge#1069): the store's
+  `blob_len` answers it without the body.
+- **A pull ends by name where it parked without end** (CIRISEdge#1068): a plan entry over the
+  wire limit ends it `chunk_over_wire_limit`, and a held row that is not a file ends it
+  `blob_row_not_a_file` (a row not held yet is still a wait; the store tells the two apart,
+  `Holders::NotHeld` and `NotAFile`).
+- **A pull no longer livelocks when the receiver sheds pieces.** A holder sends a whole chunk
+  per want (about 1,750 pieces at a 300-byte piece), and eight chunks in flight overran the
+  1,024-frame inbox: every shed piece restarted the holder's stream from the gap, and a
+  6 MiB file never completed. Now the puller keeps its wants within a window of the pieces
+  the inbox can queue (`PullConfig::pieces_in_flight`, three quarters of the inbox, counted
+  per link's piece size; one want is always allowed), keeps pieces that arrive past a hole,
+  and asks for the hole only once the holder's stream has ended (its last piece arrived, or
+  the wire noted that it was shed), so no stream is restarted while it flows. New tokens:
+  `blob_pull_window_full`, `blob_pull_hole_rewant`, `blob_pull_resent_piece_dropped`,
+  `mesh_blob_shed_table_full`. No wire change.
+- **A chunk repeated in one file is kept at every position its manifest names**, so the file
+  is whole at the receiver.
+
+### Room key grants: Added
+- **The voice grant is OFF by default: `RoomsWireConfig::voice_grants` (bool, default
+  `false`).** A host that writes its own key grants (wrapping with `Rooms::grant_to_room_key`
+  over persist's `key_grants::unreached`, as Server does) leaves it off: the voice pass then
+  reads nothing, emits no `RoomsOut::VoiceKeyGrants` and counts nothing, and no grant is held
+  pending. `RoomsWire::install_voice_grants` works either way. A host that wants edge to grant
+  a voice's new keys turns it on; everything below about the pass applies only then.
+- **A person's new device in a private room is granted the room's history** (CIRISEdge#1085,
+  CC 4.4.3.16). When a seated voice gains a room key (its add concluded), each device that
+  minted epochs in the room grants the new key every epoch it minted that the voice's other
+  keys hold, and its current epoch, within the room's archive window. Only the minter grants its
+  own epochs. `RoomsWire::voice_pass` runs on the rooms tick. After a store change it reads the
+  feed from its own saved cursor as a cheap gate: only when a new item's family is
+  `identity:occurrence` or `key:record` are the rooms this device minted in read; otherwise no
+  room is read (`rooms_voice_pass_skipped`). A backstop sweep reads every such room every 10
+  minutes. Both are bounded per pass (16 rooms, 256 grants, 4 feed pages). Counted
+  (`rooms_voice_*`) and idempotent: a re-run grants nothing new.
+- **Reach is read from persist, not assumed (CC rc23 3.3.2, 4.4.3.22).** A mint reached key K
+  exactly when a concluding grant of it names K in `recipient_key`: the minter's work list per
+  live epoch is persist's `key_grants::unreached`. An epoch is named `(minter, epoch)` as the
+  store's grant rows name it (a room's writer mints under its voice). A key that holds an
+  epoch only by an earlier-shape grant is granted it again in the new shape
+  (`rooms_voice_earlier_regranted`); a further key with no roster head held gets no grant yet
+  (`rooms_voice_roster_not_held`). Epochs past the window are counted
+  (`rooms_voice_epoch_past_window`, `rooms_voice_epoch_expired`), never skipped silently.
+- **Install from the store: `RoomsWire::install_voice_grants`.** The grants to the node's VOICE
+  that conclude (persist `key_grants::concluded_grants_to`), kept to its key and opened with
+  its X-Wing secret (`rooms_voice_installed`, `..._install_already_held`,
+  `..._install_not_for_me`). Installed epoch keys live in the sealed room state and survive a
+  restart without re-reading grant rows.
+- Store-port reads: `room_voices` (persist `ConcludedRoom::wrap_to`: each key with its X-Wing
+  key and the roster heads a grant cites), `unreached`, `earlier_grants_about` and
+  `concluded_grants_to`.
+
+### Room key grants: Changed (host API)
+- **`Recipient` and `GrantOut` carry the voice, the key and the roster head.** `Recipient::RoomKey`
+  and `Recipient::Device` gain `voice` and `roster`; `id` is the key (`recipient_key`).
+  `GrantOut` gains `voice` and `roster`. `grant_current_to` takes the minter (a room's writer
+  mints under its voice) and `now_ms`. Every grant edge produces (a mint's round, an
+  admission's, the voice pass's) is written by the host in the new shape:
+
+  ```rust
+  let heads: Vec<RowId> = g.roster.map(|r| RowId(r.0)).into_iter().collect();
+  let draft = ciris_persist::ask::produce::key_grant(
+      &room_key_pen,                 // kid: this device's room key; iss: its voice
+      &GrantTo {
+          voice: &g.voice,           // the row's `sub`: the recipient's voice
+          key: &g.recipient,         // `recipient_key`: the key the wrap is made to
+          roster: &heads,            // cited: the voice-roster head(s) that seat the key
+                                     // (a one-key voice: the key's own record)
+      },
+      &GrantAxis::Epoch { community: &room.0, minter: &g.name.minter, epoch: g.name.epoch },
+      &GrantAt::PrivateRoom {
+          kind: GroupKind::Community, // GroupKind::Family for a family's room
+          id: &room.0,
+          head: &roster_head,        // a room roster head the RECIPIENT voice is seated at
+          voice: &voice_head,        // the head of this device's voice's key roster
+      },
+      g.grant.algorithm,             // "xwing_hpke_aes256_gcm_hkdf_sha256"
+      &g.grant.wrapped_dek,
+      now_ms,
+  )?;
+  // sign `draft` under the room key, then put the statement
+  ```
+
+  The host installs with `install_voice_grants` (the grants to its VOICE that conclude, kept to
+  its key). A grant whose row is
+  not held after `voice_pending_ms` (60 s) is counted `rooms_voice_grant_unwritten` and made
+  again. An event the host's queue cannot take is counted per grant,
+  `mesh_rooms_voice_grants_dropped`.
+
+## 47.0.3
+
+47.0.3 is 47.0.2 re-pinned to persist **v62.1.1**, with fixes found in the 0.6 rollout. Persist
+v62.1.1: a node no longer reads itself unowned after a half-voiced addressed row lands
+(CIRISPersist#1315), and a private room's file reaches its members' nodes over the blob plane
+(CIRISPersist#1312). CIRISVerify `v23.15.0` and CIRISKernel 0.6.22 (through persist) are
+unchanged. Nothing on the wire changed: a 47.0.3 node and 47.0.1 / 47.0.2 nodes are peers.
+
+### Fixed
+- **An audience read that waits on a row is a wait, not a fault (#1079).** Persist v62.1.0
+  raises a wait from inside the owner reading of a room row (`AudienceError::Waiting`) as an
+  error. The adapter read it as corrupt, so the row waited as `audience_read_fault`
+  (`mesh_driver_audience_fault`) and the rows it lacked were lost. Such a read now answers
+  `Waiting` naming the first row it lacks, at the single read, in a page and on the blob gate,
+  and is counted as an audience wait (`store_port_audience_waits`). A page asks its rows one
+  by one over one audience context, so one row's wait answers that row and the rest of the page
+  is answered. Every audience wait on rows now names its first lacked row. Genuine faults keep
+  47.0.2's path.
+- **A peer back from a power cut is linked on its first dial** (#1076). The end that stayed up
+  kept the dead link as the fold's survivor until the transport's stale close, and refused or
+  held every new dial of the restarted peer meanwhile. A link is now known left by the far end
+  when its replication session ran there and later the far end dialled again with both links
+  its own dials, or its session started on a link keyed here after that. Only frame order is
+  read; nothing new goes on the wire, so 47.0.1 and 47.0.2 peers are served too. That link is
+  closed (`mesh_dial_stale_link`) and the new one kept.
+- **A fold holds at most two links to a peer** (#1076): of a held link and a newer one, the one
+  rule 1 ranks lower is closed (`mesh_dial_held_replaced`).
+- **A graceful stop closes its links on the wire before it returns** (#1076). The link tasks
+  were dropped first, which could abort a close that had forgotten its link but not yet sent
+  it, so the far end held a dead link until its stale close.
+- **An invitee is seated when a room's rows reached it before it could read them** (the late
+  reader of #1076). A row held bare whose disclosure set this node may now read was asked for
+  three times per 24 hours; a try counted when it reached any session, holder of the row or
+  not, so tries spent on peers without the row left it unasked until the 24 hours ended or the
+  node restarted. The row is now asked again until it arrives or the store stops listing it:
+  the second try two minutes after the first, each gap after that doubled, at most 15 minutes
+  (`LateReaderConfig::max_gap_ms`, which replaces the fields `tries` and `window_ms`). A row that never arrives costs at most one try per 15
+  minutes (one re-want to the sessions, one fetch of at most three peers, one read of its
+  statements), in the same 4,096-row memory. Each try after the first is counted
+  (`mesh_disclosure_rewant_retry`), and a row whose gap reaches 15 minutes once
+  (`mesh_disclosure_rewant_slow`); `mesh_disclosure_rewant_capped` is gone. A try is still
+  spent when it reached a peer that does not hold the row: asking only the peers that may
+  hold it needs the audience read per peer (#1076, #1073). No wire change: a 47.0.3 node and
+  a 47.0.1 or 47.0.2 node are peers.
+- **A call joiner whose roster lags no longer bars the peer that dials it for ten minutes**
+  (CIRISEdge#1078). A media open from a peer the running call's roster did not name yet was
+  refused at once; the dialler counted the early close as a failed dial, two of them marked the
+  peer as unable to do media for ten minutes, and the call fell back to the identity link,
+  which the peer's call wire refuses (`call_frame_unknown_link`). The responder now holds such
+  an open, as it holds a standing wait (`mesh_media_open_held_roster`), and reads it again the
+  moment the host hands a new roster or attendees. A peer still off the roster when the
+  8 s hold runs out is refused by name (`mesh_media_refused_not_on_roster`); the hold admits no
+  one. The hold outlasts the dialler's 5 s early-close bound, so a refusal after it is never
+  counted as a failed dial, by a 47.0.2 dialler as well. No wire change.
+- **A link that closed before the call took it is counted as `call_link_closed`,** not as
+  `call_link_too_small` (CIRISEdge#1078).
+- **A private room's file moves only between receipt holders (persist v62.1.1, #1312).** The
+  new live witness `persist_adapter_a_private_room_blob_moves_only_between_receipt_holders`
+  runs the receipt path (`OwnReceipt::ToHost`, signed by the host with the room key) through
+  the adapter; it refuses at v62.1.0 with `not_audience` and passes at v62.1.1.
+
+### Changed
+- **`Mesh::start` refuses an own route whose key is not a node key (#1082).** Only node keys
+  are transit identities (CC 3.3.6.2, CC 3.4.7.3). A node started on an `agent` key's
+  transport-bearing route (a split home) used to start and then churn its links
+  (`mesh_peer_no_route_after_hello`, `mesh_peer_promotion_timeout`). It now refuses to start
+  with `mesh_node_own_route_not_node` (`own_key_not_a_node`, or `own_route_of_another_key`
+  when the route is not the key's own). Only those two certain answers refuse: a key the store
+  cannot type yet (its own records give no one type) is never "not a node"; the node starts,
+  counts `mesh_node_own_key_type_waiting` once and logs one warning. New store verb
+  `StorePort::transit_key` (persist: the key's own records' `identity_type`, and the route
+  row's occurrence key; the default answers `Unavailable`). `MemStore` reads a key a route is
+  installed for as a node unless `set_key_types` says otherwise.
+
+### Known limits (unchanged from 47.0.2, plus)
+- **A person's new device does not yet get a private room's earlier epochs** (#1085). Built,
+  and held for the grant shape the Constitution ruled at rc23 (CC 3.3.2: a grant is addressed
+  to the voice with a `recipient_key`), which needs a persist release.
+- **Files over 1 MiB** wait on persist 62.2's file reads (edge 47.1.0).
+- **A dialler never on the far end's call roster** is no longer barred after two refusals: it
+  re-dials about every 8 s, one link at a time, while its call wants that peer.
+
+## 47.0.2
+
+47.0.2 is 47.0.1 with one replication fix. Pins are unchanged (persist `v62.1.0`, CIRISVerify
+`v23.15.0`, CIRISKernel 0.6.22 through persist). A 47.0.2 node and a 47.0.1 node are peers.
+
+### Fixed
+- **A replication session no longer ends on one row's audience read.** When the store answered
+  an audience read (may this peer be sent this row?) as corrupt, the session to that peer
+  ended for good while its link stayed up: rows stopped in both directions while sealed mail
+  and calls went on. On code-linked pairs this stalled chat in about one run in five. Such an
+  answer is now about the rows asked: those rows wait and are asked again when the store
+  changes (`mesh_driver_audience_fault`, wait `audience_read_fault`), a faulted page is asked
+  again row by row, and the session goes on. Every corrupt answer that still ends a session is
+  logged with the store's own words.
+
+### Known limits (unchanged from 47.0.1, plus)
+- **A private room's file bytes do not cross nodes over the blob plane** at persist v62.1.0:
+  the blob gate never places a node in a private room's audience (CIRISPersist#1312). Files of
+  at most 16 KiB ride in their row and cross.
+
+## 47.0.1
+
+47.0.1 is the release Server 0.6.0 is built on. It is pinned to persist
+`v62.1.0` and CIRISVerify `v23.15.0` by tag, with CIRISKernel 0.6.22 through persist, and
+follows the Constitution's text at v1.0-rc23-pre17. **A 47.0.1 node is not a peer for a 47.0.0
+node:** persist 62.1.0 and 62.0.4 refuse each other's trace rows, and the MLS rows changed
+shape. Run 47.0.1 on every node that takes part.
+
+### Added
+- **MLS for a room's chat group.** A room's members hold one MLS group; a member's device joins
+  from a Welcome, places its join row, and follows the group's Commits. Which Welcome gives a
+  device its start, whether a KeyPackage is spent, which branch a later Commit decides, and
+  when a leaf's vouch has ended are read from persist (the Kernel's rules), with the
+  joiner stating the tree of the Commit its Welcome cites. A vouch's end is read in the
+  Commit's own past, and a Commit whose past names a row the node does not hold waits. The
+  host drives the runtime; the suite is the first suite (classical signatures, X-Wing KEM).
+  `FSD/CLASSICAL_SIGNATURES.md` states what this suite does and does not protect and how a
+  room moves to the composite suite.
+- **A row's disclosures travel with it.** A blinded row crosses bare; a peer that may read it
+  is served the row with its sealed disclosure set, as the store says that peer may read it
+  (`get_for_peer`). A set over 16 KiB is fetched in pieces on the bulk link. A node that holds
+  a row bare and later may read it asks for the set again.
+- **Replication and files on the bulk link.** Between two offering nodes that agree to it,
+  rows, chunked files and a call share the one unshaped media link; the shaped link carries
+  rows only. A file moves only against a signed receipt: a pull whose sender's receipt is not
+  held stays pending and keeps no bytes.
+- **Person rows on request.** `MeshHandle::fetch_person` asks a peer for the rows about a
+  person; the answer is what the store says the asking key may receive.
+- **Suspend and resume.** `suspend`, `resume` and `set_load_pressure` on the node: a suspended
+  node owns no wake-ups, time asleep counts toward no deadline, and a running call ends on
+  suspend.
+- **A running call reports itself.** Leg and stream statistics, timed events and a call
+  summary; the call hears the egress budget and round-trip time; own media is withheld while
+  the tree is draining or would send stale.
+- **A dial that cannot key is named and held.** A bring-up deadline names its cause at each
+  end (`mesh_peer_handshake_timeout_no_route`, `mesh_peer_handshake_timeout_dialler_silent`).
+  A destination whose dial ended with no anchor is not redialled on a timer, only by an
+  announce heard after a delay that starts at 60 s and doubles to 1 h, or at once when the
+  host asks, a route or key record for it lands, or a link to it is attributed. Debug lines
+  carry no destination, address or key.
+- **The shaper is handed each row's family and size**; a row a shaped link cannot carry is
+  refused by name and bounded.
+
+### Fixed
+- **A refused row is asked for again after the store changes.** A refusal can depend only on
+  arrival order (a statement whose sibling row has not concluded yet at this store). A link
+  that stayed up never asked again, leaving the row half held for good. Now a refused
+  statement is wanted again after a later store change, at most three times a session
+  (`mesh_row_refused_reasked`); a deletion duty stays final.
+- **Two nodes link by a contact code alone.** A code's address hints were read and never
+  connected, so two nodes with no interface in common (no shared bootstrap) had no path and
+  the dial timed out. The dial now attaches an interface to each TCP or UDP address the code
+  carries (at most four, the store's order) and then dials with the code's keys. Outcomes are
+  counted as `mesh_code_hint_*`; a hint interface that carries no link for two minutes is
+  detached. No address is logged.
+- **A device join is refused unless its signer is the key the link claims**
+  (`mesh_pairing_signer_not_claimed`).
+- **A link fold never leaves a pair unlinked**, and state a link carried for its peer survives
+  the fold.
+- **An engine error for one row on a Want is a counted Miss**
+  (`store_port_get_for_peer_unservable`); only a store that cannot answer now makes the session
+  wait. Before, any error held the asking peer's whole session.
+- **A re-want that reaches a session while the store is checking the same id is sent when the
+  check answers**, where it was dropped and counted as delivered.
+- **The replication driver sleeps to its session's wake time**, not to the next periodic tick.
+- **A refusal for a purged row is final** and never retried.
+- **Blob pulls:** a wake is taken before any deadline is read; a held-back want is not read as
+  silence; a pull toward a peer that can never get a bulk link ends by name.
+
+### Known limits
+- **Room size.** A room on the first suite fits 190 members: the `mls:welcome` row for a 191st
+  is over persist's 1 MiB statement limit. On the composite suite the computed figure is about
+  95 members until the tree travels apart in chunks (#1063, #1071).
+- **MLS reads can wait on a row they do not depend on (persist 62.1.0).** A room that holds a
+  Commit, or a node that holds a leaf vouch, naming a row the node never receives stops that
+  room's (or, for a vouch, every room's) head, standing, delta, spent and start reads until
+  the row arrives. No node decides differently and nothing is lost; the reads answer again,
+  with no repair step, on the persist cut that carries its fix (CIRISPersist#1298; not yet
+  scheduled into a numbered cut). **The move to the composite suite starts only after the
+  node runs that cut**, because it runs through these reads in every room (#1074).
+- **A group keeps the tree of each of its newest 1,024 Commits.** The store's standing reading
+  needs every tree back to the group's first Commit or the reader's start, so past 1,024
+  Commits in one generation a reader's own head reads as not standing (#1075).
+- **A member applies a Commit by edge's own door**, which reads a lapsed or withdrawn vouch but
+  not every reason the Kernel gives (a revoked device, a seat that ended). The store's standing
+  reading is used for forks, spent KeyPackages and a joiner's start. Making it the one
+  authority for applying a Commit is #1075.
+- **Two door checks of the Constitution's v1.0-rc23 are not in 47.0.1** (#1077): that the
+  `mls:commit` row's signer speaks for the Commit's sender, and that each Add carries a cited
+  KeyPackage byte for byte. A joiner's Welcome is checked against its Commit's committer and
+  its own package. Until they land, no room is described as protected against a member who
+  can forge an Ed25519 signature; a leaf admitted that way is removed by its vouch's
+  withdrawal, by any member, or by the move to the composite suite.
+- **A committer does not yet remove ended leaves on every Commit or cite the withdrawals it
+  follows**; the join row is placed but does not yet gate the device's other duties (#1075).
+- **KNOWN ISSUE: an invitee is sometimes not seated.** When a room's rows reach a node before
+  that node may read them (an invitee whose in-room binding concludes just after the
+  founder's rows arrive), the node holds the rows bare and asks again for their disclosure
+  set: three tries per row per 24 hours, the first at once and the others at least two
+  minutes apart. In a two-node measurement before this release's fix 5 of 16 pair rooms never
+  seated the invitee; with the fix in this release the same path passed 18 of 20 runs on one
+  core. It heals when a peer that holds the rows is in session at a try. It does not heal
+  while the only holder is away, and the tries can be spent on peers that do not hold the
+  rows, after which the row is not asked for again until the 24 hours end or the node
+  restarts. Asking only peers that hold the row, and not spending a try on nobody, is the
+  first change after this release (#1076, with #1073). *Fixed in 47.0.3: the row is asked
+  again until it arrives, at a gap that doubles from two minutes to at most 15 minutes.*
+- **After a peer restarts**, the surviving link of a fold can be the dead one until the
+  transport's stale close (about 65 s), and the restarted peer spends dial tries in that
+  window (#1076).
+- **The MLS runtime drives a room's chat group only**; call groups are not on it yet (#1072).
+  Calls in a public room are refused by rule until CIRISConstitution#245 closes.
+- A trace body over 1 MiB stays on the node that ingested it (#1070).
+- See `docs/FEATURES.md` "Known limits" for the longer list, read at an earlier tree, and
+  #1072 for what was left out of the roll by name.
+
+## 47.0.0
+
+**47 is a clean mesh: no JSON and no JCS between nodes, and a signed row is opaque bytes the
+store hands over and takes back unchanged.** It is built on persist v62.0, CIRISVerify 23.9.0 and CIRISKernel 0.6. No older peer is
+supported: a 47 node does not talk to a 45 node. 46.0.0 was never tagged or released; its one
+change, the removal of the store-and-forward queue, is part of 47.0.0 and is listed below.
+
+### Removed (API break)
+- The signed JSON envelope (`EdgeEnvelope`), its verify pipeline, the typed messages and the
+  typed handler dispatch. Rows are carried as `ceg-row/2` bytes; edge parses no row.
+- The HTTP/HTTPS transport and the `transport-http` feature.
+- The LXMF propagation client and host serve path (`lxmf`).
+- The store-and-forward queue (`transport::store_and_forward`, `StoreAndForward`,
+  `MemoryStoreAndForward`, `StoreAndForwardConfig`, `ReticulumTransport::with_store_and_forward`,
+  `transport::PendingDelivery`, `TransportSendOutcome::Queued`). This was 46.0.0's only change.
+- The persist-backed outbound queue and its dispatcher (`send_durable`). A node's own rows are
+  written by the host through the store and reach their audience by replication.
+- The older replication wire (JSON Summary/Diff/Deliver, CRPL round correlation, the per-kind
+  planes) and edge's own serve gates and selectors. Who may receive a row is the store's answer.
+- The responder-only transit key exchange (CTKX version 1), the 64-byte root seed, the
+  pre-seal route fetch (`CTKR`/`CTKA`) and the announce attestation.
+- `Edge`, `EdgeBuilder` and the old `Transport` trait as the host surface; `Mesh::start` and
+  `MeshHandle` replace them.
+- **Bindings and mobile artifacts.** 47.0.0 ships as a Rust crate only (`rlib`, consumed by
+  git tag). The PyO3 binding, the UniFFI layer (Kotlin, Swift) and the release jobs that built
+  Python wheels, Android libraries and the iOS framework are removed. Edge ships no mobile or
+  Python assets. The server builds and publishes the mobile assets and embeds edge as a Rust
+  dependency. Edge is compiled for Android and iOS only as test lanes in CI.
+- Cargo features `transport-http`, `lxmf`, `pyo3`, `ffi-uniffi`, `transport-packet-radio`, the
+  per-interface `transport-reticulum-*` sub-features, `codec-*`, `debug-tools` and
+  `holonomic-consent-decay`. The features that remain are `transport-reticulum`, `rooms-mls`,
+  `mesh-harness` and `test-anchor`.
+- Retired by the steward (they do not return in edge): the v0.20 multimedia tier, the directory
+  cache and its anti-entropy driver, the fountain swarm and holder downweight, the older call
+  leaves (spine, heal, join, delivered), the call capability negotiation, the contextual-integrity
+  record, the JSON wire forms for key boundary and cohort scope, the role-matrix gauntlet, the
+  field-conformance harness, the counting directory, the holonomic set in edge, and the
+  probe-pattern observer in edge (detection is the server's; edge exposes typed telemetry).
+
+### Changed
+- **Links.** Every link is keyed by CIRISVerify's mutual X-Wing handshake (`CTKX` version 2)
+  and every frame after it is sealed (seal frame version `0x02`). A link is attributed only
+  when a confirmation verifies against the route row the store holds for the destination that
+  was dialled. A frame before keying closes the link; there is no before-keys hold.
+- **The node's link key** is an X-Wing key: a 32-byte seed in edge's custody, a seed the host
+  hands over, or a decapsulation the host keeps.
+- **The route row** is an `identity:occurrence` row with `transport_destination` and one
+  1,216-byte `transit_xwing_pubkey`, produced by persist and signed by the host. Edge reads it.
+- **Frames** are fixed big-endian binary layouts with an allocation-bounded decoder. A carried
+  statement may be 1 MiB plus 16 KiB.
+- **Replication** advertises from the store's feed, asks the store whether each peer may
+  receive each row at advertise and again at serve, serves class 0 (identity and trust) first,
+  and never books a wait as a refusal. A `Miss` never says why.
+- **The device-join request door** checks the per-link rate, the node-wide ceiling, a repeated
+  id, the signature, then the per-key rate on the verified key; holds at most one pending
+  request per verified key; binds the request to the link's handshake transcript; and answers a
+  stranger's refused request with silence.
+- **Room keys.** No MLS on the day-one path. A room key is 32 random bytes named (room, minter,
+  epoch), granted to each member device as a row; the MLS code is kept behind the off-by-default
+  `rooms-mls` feature.
+- **Interfaces.** Every Reticulum interface (TCP server and client, UDP, Auto, Local, Pipe, I2P,
+  RNode, serial, KISS, AX.25 KISS) builds under the one `transport-reticulum` feature.
+
+### Added
+- **Two links to one peer in a call.** A member stays in the call until the link the call is
+  using closes, then the other link takes over; member indexes follow the live roster.
+- **The want timeout follows a shaped link's rate**, and a row that answers a want already
+  given up is taken, not counted unsolicited.
+- **A refused row is asked again on any store change**, so a late second voice that widens an
+  audience without a new row still releases the rows held back.
+- **The store parks file bytes and cuts a withdrawn file** (persist 62.0); edge's own park is
+  gone. A statement held on a key wait names its reason (`waits_on_key_covering_record`,
+  `waits_on_key_proof`).
+- **Room membership is read from the store** (`node_member`, persist's `ask::seats`): a node
+  stands in a room by its own seat or through an in-room owner binding to a member, and a
+  wait is held, never refused. The call's member checks, its join gate and a call's media
+  link between two members of a room use it, so two nodes that agreed shaping can call on
+  the real store. The mailbox answers its membership asks the same way, mapping a presented
+  room key to its room with `room_of_key`.
+- **`end_call` alone delivers the signed end** to the other members before the call's links
+  are released, and a link held before its peer joined the roster is taken into the call
+  when the roster changes.
+- **A call start in a room with no epoch key is refused** (`call_room_has_no_key`): a public
+  room's live stream waits on CIRISConstitution#245.
+- **A member who joins late receives the room's earlier rows.** A row the store refuses for
+  a peer is kept in a bounded set and asked again when an identity or membership row lands,
+  so the link need not be re-made (`mesh_advertise_reask_pass`, `mesh_advertise_reask_yes`).
+- **Inline files on the real store** (at most 1 MiB), and a pull that finds a holder among
+  linked peers in the row's audience when the store lists none.
+- **A call rides its own unshaped media link beside the identity link** (`CLNK` v2 plane
+  byte 1; one link per peer and plane). A media link from a key with no standing is refused
+  at open, a failed media dial never falls back onto shaped frames, and a shaped-only node
+  holds no call. Chat and file rows still ride the identity link (Known limits).
+- **The anonymous tier, running as a relay** (`src/onion/`, `MeshConfig::onion`): the
+  `outfox-xwing-v1` packet with both known answers, the hop key in edge's custody beside the
+  transit key (its 1,216-byte public key is for the route row of every seat and relay), the
+  layer deal with its floor of three, liveness, the `CONP` carriage and the relay step.
+  Anonymous mode is listed and refused below the floor with the string "The mesh is not large
+  enough for anonymous mode yet" and the per-layer counts. No node sends through the tier in
+  47.0; the deal's cap and the guard rule change before sending is first enabled (see
+  `docs/FEATURES.md`, Known limits).
+- `Mesh::start` / `MeshHandle`: the runtime over a `LinkLayer` and a `StorePort`, with the dial
+  policy, link bring-up, node-wide admission for bring-up, replication, the request door, the
+  accord set sent first on every link (attributed or not), a typed telemetry surface for the
+  host's detector and the gate verdicts the host pushes back, a frame-consumer registry
+  (`register_consumer`) and a stream of attributed links with their media endpoint (`links`).
+- The store port (`store_port`), its adapter over persist (`store_port::persist::PersistStore`)
+  and the sealed state store over the engine (`store_port::persist::SealedKv`).
+- The Reticulum link layer (`mesh::rns`) with both-end idle reaping, the stall guard, path-aware
+  dial patience, set layer limits, link datagrams and `path_of`.
+- Wired into the runtime through the hookups in `src/mesh/wire/`, several on only when the host
+  configures them: calls (wire, source authentication with the version 3 stream binding, send
+  and receive pipelines, the call core and handle, the relay tree), the egress budget and the
+  per-link pacer, the blob plane for large files, the mailbox for sealed envelopes, link shaping
+  (the shaper and the shaping book; off by default), direct links, hidden groups (off by
+  default), the contact-code dial check, the pairing code, room keys with their grants and chat
+  seal, the node-wide accord intake budget, and per-link replication counters.
+  `docs/FEATURES.md` gives each feature's state; `docs/TELEMETRY.md` lists the counters.
+
+### For hosts
+- **A Rust crate only.** 47.0.0 is consumed by git tag. It has no Android, iOS, xcframework,
+  Kotlin or Swift assets; its release has no assets. Mobile assets come from the server, which
+  embeds edge as a Rust dependency.
+- **Before `Mesh::start`, the store must hold the node's own key record and its own route
+  row**, both written through persist's producers (the live tests use
+  `Engine::register_self_federation_key` and `publish_bind`). The route row's transit key must
+  be the public half of the seed passed as `NodeLinkKeys::transit`, and its destination must be
+  the one the link layer answers on.
+- **Wrap the open engine** with `PersistStore::new(Arc<Engine>)`. Edge never opens an engine.
+  For a first genesis bundle, set the host's trust anchor with `PersistStore::with_anchor`; an
+  anchor is never taken from a peer.
+- **Sealed state** that edge keeps opens with `SealedKv::open(&store, path)`, under the
+  engine's content root; `SealedKv::custody` reports the custody class for the host's log.
+  `SealedKv` is the `RoomStateStore` a host passes as `WireConfig::room_state`.
+- **`MeshConfig`** fields: `store`, `layer`, `me`, `own_kid` (the node key's 32-byte
+  thumbprint, the recipient every join request to it must name), `own_key_record`,
+  `link_keys` (`NodeLinkKeys { transit, onion_hop, own_route }`, with
+  `StaticKeySource::{EdgeCustody, Seed, Custody}` and `OwnRoute::{Publish, Pinned { row_id }}`),
+  `prefer`, `dialer`, `driver`, `session`, `request_door`, `admit`, `wire`, `signer`,
+  `verifier`, `clock`, `layer_idle_timeout` (the link layer's idle bound, when it has one),
+  `announced`, `owned` (the host holds an owner binding: an owned node holds mail for others),
+  `mail_opt_out` (an owned node's opt-out from holding mail) and `shaping` (`None`, the default,
+  is off).
+- **`WireConfig`** (the `wire` field; its default turns the optional parts off):
+  `accord_budget`, `direct` (`None`: no direct links), `pairing`, `code_dial_owner_wait_ms`,
+  `code_dials_max`, `hidden` (`None`: off), `pacer`, `room_state` (`None`: no rooms wire),
+  `rooms`, `blob` (`None`: no blob plane), `call` (`None`: no call) and `mail_host` (the host's
+  side of the mailbox).
+- **The clock** is `SystemClock::with_wall_base(wall_ms)`: the host reads the system clock once
+  and passes the POSIX milliseconds. Nothing below the host reads the system clock.
+  `SystemClock::new()` starts the wall instant at zero and is for tests.
+- **`MeshHandle`** methods: `on_request`, `request`, `register_consumer`, `links`,
+  `set_gate` / `clear_gate`, `admitted`, `store_changed`, `peers`, `knows_peer`,
+  `metrics_snapshot` / `metrics_totals` / `refusal_totals`, `events`, `own_destination`,
+  `shutdown`; rooms: `rooms`, `rooms_events`; hidden groups: `hidden_sync_room`,
+  `hidden_leave_room`, `hidden_resolve`; contact codes: `dial_contact_code` (a `DialError::Waiting`
+  is a named wait, call again), `code_dial_notices`; pairing: `pairing_code`, `confirm_pairing`,
+  `deny_pairing`, `pairing_events`; shaping: `shaped_links`; mail: `send_sealed`,
+  `set_identity_recipients`, `set_room_recipients`, `frame_sender`; blobs: `blobs` (a `Blobs`
+  handle with `publish`, `pull`, `reader`, `own_reader`, `received_by`); calls: `call` (a
+  `CallWire` with `join`, `end_call`, `publish_track`, `push_media`, `subscribe_track` and the
+  rest); and `pacer_stats`, `direct_links`, `accord_budget_bytes`.
+- **A sealed envelope for the members of a room** is one envelope per recipient member's room
+  key, each addressed to that key's 32-byte kid, sent with `SealedScope::RoomBody`. A room key
+  is one long-lived key pair per device per room; an epoch key is the symmetric key a writing
+  device mints per epoch and has no kid. The host supplies its own room-key kids, from the
+  store's key records, to `MeshHandle::set_room_recipients`, and edge announces them only on
+  member links.
+- **Shaping is a fleet decision.** Both ends must set `MeshConfig::shaping`; a peer with it off
+  proceeds unshaped.
+- **`Mesh::start` refuses** with `MeshError::OwnRouteMissing` (no own route under `Publish`),
+  `MeshError::OwnRouteWaiting` (the route waits on rows the store lacks; its token and count
+  say which), `MeshError::OwnRouteContested` (several rows contest the route),
+  `MeshError::OwnHelloSetOverBound` (the statements a stranger needs exceed the hello bounds; it
+  is never truncated), `MeshError::PinnedMismatch` (a pinned route differs, named by its token),
+  `MeshError::IdleTimeoutTooShort` (`layer_idle_timeout` does not cover replication's longest
+  quiet interval, so a quiet healthy link would be reaped every cycle), `MeshError::RoomsOpen`
+  (the rooms' sealed key state could not be opened), `MeshError::Key` (the link key cannot be
+  resolved), `MeshError::Store` (the store failed) and `MeshError::EventsTaken`.
+- **Test and harness types.** `MemStore` (`store_port::mem`), `MemNet` and `MemLink`
+  (`mesh::link::mem`), `ManualClock` (`mesh::driver`), `FixedKeys` (`call::keys`) and
+  `MemoryRoomStateStore` (`rooms::store`) are compiled only in tests and under the
+  `mesh-harness` feature. A production host uses none of them.
+- **The pins.** persist `v62.0.2` (tag; it carries CIRISKernel `kernel-v0.6.2`, which edge reaches
+  only through persist), CIRISVerify `v23.9.0`. Edge and the server must link the same persist.
+- **Known limits at the tag.** A node that is unannounced and a stranger to its dialler times
+  out without keying and is redialled on the ordinary backoff (by design it never keys; the
+  named cause and the hold land in 47.0.1). The plane a row rides is the kernel's rule, but the
+  shaper is not yet handed each row's family and size, so rows ride as before. While a room's
+  widening is pending, the invitee's proposal and room key record answer Undecided at the
+  store and wait (persist 62.0.3 and a kernel rule); a joiner is not given the key records of
+  the voices on its own widening (a rule gap with the Constitution's authors).
+- Remove every use of the removed items above; nothing replaces the store-and-forward queue,
+  the HTTP transport or the bindings.
+
 ## 45.3.1
 
 **A member no longer reads a capped peer's queue as its own.** Found by the server's av_mesh matrix

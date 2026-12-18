@@ -1,7 +1,8 @@
 //! CC 5.4.6 items 4–5 — **the relay step** (FSD/ONION_ROUTING.md §6): what a
-//! relay does with one onion packet that arrived on one link. Pure of I/O:
-//! the transport hands in the packet and whether its link is shaped, and
-//! gets back what to do or a refusal token.
+//! relay does with one onion packet that arrived on one link. Pure of I/O and
+//! silent: the caller hands in the packet, whether its link is shaped and the
+//! period, and gets back what to do or a fixed refusal token. Nothing here
+//! logs, and no refusal carries a byte of the packet.
 //!
 //! The acceptance order (`docs/onion_packet_wire.md` §5):
 //! 1. the link is shaped, else [`tokens::UNSHAPED_LINK`] — before any
@@ -31,12 +32,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::packet::{self, HopSecret, FLAG_FETCH, FLAG_FINAL, FLAG_MAILBOX};
-use super::tokens;
+use super::{tokens, PERIOD_SECONDS};
 
-/// The tag of an onion frame on a link: `CONP` ‖ the packet.
+/// The tag of an onion frame on a link: `CONP` ‖ the packet. No version byte:
+/// the packet is fixed-length and its suite is in its name.
 pub const ONION_FRAME_MAGIC: [u8; 4] = *b"CONP";
 
-/// Whether `bytes` is an onion frame.
+/// An onion frame's exact length: 4 + 15,296 = **15,300** bytes. Any other
+/// length is malformed.
+pub const ONION_FRAME_LEN: usize = ONION_FRAME_MAGIC.len() + packet::PACKET;
+
+const _: () = assert!(ONION_FRAME_LEN == 15_300);
+
+/// Whether `bytes` starts with the onion frame's magic (its length is the
+/// relay's check, [`packet_of_frame`]).
 #[must_use]
 pub fn is_onion_frame(bytes: &[u8]) -> bool {
     bytes.len() >= ONION_FRAME_MAGIC.len() && bytes[..ONION_FRAME_MAGIC.len()] == ONION_FRAME_MAGIC
@@ -51,13 +60,27 @@ pub fn onion_frame(packet: &[u8]) -> Vec<u8> {
     f
 }
 
+/// The packet inside an onion frame: the bytes after the magic.
+///
+/// # Errors
+/// [`tokens::PACKET_MALFORMED`] when the magic is absent or the frame is not
+/// exactly [`ONION_FRAME_LEN`] bytes.
+pub fn packet_of_frame(frame: &[u8]) -> Result<&[u8], &'static str> {
+    if frame.len() != ONION_FRAME_LEN || !is_onion_frame(frame) {
+        return Err(tokens::PACKET_MALFORMED);
+    }
+    Ok(&frame[ONION_FRAME_MAGIC.len()..])
+}
+
 /// CIRISEdge#955 — the byte rate onion packets can legitimately reach a relay
 /// at: the highest class a shaped link is agreed at (`seat`,
-/// `link_shaping::SEAT_BYTES_PER_S` = 33,000 B/s) on every one of the node
-/// cap's eight links (`link_shaping::NODE_CAP_LINKS`). Cover is dropped at the
-/// shaper and a real body is at most ρ of the rate, so this over-counts what
-/// can arrive: the bound errs toward admitting.
-pub const REPLAY_ADMITTED_BYTES_PER_S: u64 = 33_000 * 8;
+/// [`crate::mesh::shape::RATE_SEAT`] = 33,000 B/s) on every one of the node
+/// cap's eight links ([`crate::mesh::shape::book::DEFAULT_MAX_LINKS`]). Cover
+/// is dropped at the shaper and a real body is at most ρ of the rate, so this
+/// over-counts what can arrive: the bound errs toward admitting. Read from the
+/// shaping layer's own constants, so the two cannot drift.
+pub const REPLAY_ADMITTED_BYTES_PER_S: u64 =
+    crate::mesh::shape::RATE_SEAT as u64 * crate::mesh::shape::book::DEFAULT_MAX_LINKS as u64;
 
 /// CIRISEdge#955 — the most replay tags a relay holds for one period: the
 /// admitted rate × the period ([`PERIOD_SECONDS`], 3,600 s) ÷ the fixed packet
@@ -66,21 +89,12 @@ pub const REPLAY_ADMITTED_BYTES_PER_S: u64 = 33_000 * 8;
 /// 62,134 32-byte tags sits in 131,072 buckets of 33 bytes, about 4.1 MiB, so
 /// the whole set stays under 8.3 MiB.
 ///
-/// [`PERIOD_SECONDS`]: crate::transport::onion_layers::PERIOD_SECONDS
 #[allow(clippy::cast_possible_truncation, clippy::cast_lossless)] // 62,134 fits; `From` is not const
-pub const REPLAY_BOUND: usize = (REPLAY_ADMITTED_BYTES_PER_S
-    * crate::transport::onion_layers::PERIOD_SECONDS)
-    .div_ceil(packet::PACKET as u64) as usize;
+pub const REPLAY_BOUND: usize =
+    (REPLAY_ADMITTED_BYTES_PER_S * PERIOD_SECONDS).div_ceil(packet::PACKET as u64) as usize;
 
+const _: () = assert!(REPLAY_ADMITTED_BYTES_PER_S == 264_000);
 const _: () = assert!(REPLAY_BOUND == 62_134);
-// The bound's inputs are the shaping layer's own constants, not copies that
-// can drift (the shaping layer is compiled only with the Reticulum module).
-#[cfg(feature = "_reticulum-module")]
-const _: () = assert!(
-    REPLAY_ADMITTED_BYTES_PER_S
-        == crate::transport::link_shaping::SEAT_BYTES_PER_S as u64
-            * crate::transport::link_shaping::NODE_CAP_LINKS as u64
-);
 
 /// How many packets a relay holds waiting out their delay (FSD §6).
 pub const DEFAULT_HOLD_BOUND: usize = 256;
@@ -415,8 +429,7 @@ mod tests {
     /// per link of rounding.
     #[test]
     fn the_replay_bound_is_the_admitted_rate_over_one_period() {
-        let per_link_per_period =
-            33_000 * crate::transport::onion_layers::PERIOD_SECONDS / packet::PACKET as u64;
+        let per_link_per_period = 33_000 * PERIOD_SECONDS / packet::PACKET as u64;
         let eight_links = usize::try_from(8 * per_link_per_period).unwrap();
         assert!(
             eight_links <= REPLAY_BOUND,
@@ -527,6 +540,33 @@ mod tests {
             Ok(RelayAction::Store { .. })
         ));
         assert_eq!(relay.replay_tags_held(), 3);
+    }
+
+    /// The carriage frame is exactly `"CONP" ‖ packet`, 15,300 bytes; any
+    /// other length or magic is malformed by name.
+    #[test]
+    fn an_onion_frame_is_the_magic_and_one_whole_packet() {
+        let packet = pkt(&relay(1), 10, true);
+        let frame = onion_frame(&packet);
+        assert_eq!(frame.len(), ONION_FRAME_LEN);
+        assert_eq!(&frame[..4], b"CONP");
+        assert_eq!(packet_of_frame(&frame).unwrap(), &packet[..]);
+        assert_eq!(
+            packet_of_frame(&frame[..ONION_FRAME_LEN - 1]).unwrap_err(),
+            tokens::PACKET_MALFORMED
+        );
+        let mut long = frame.clone();
+        long.push(0);
+        assert_eq!(
+            packet_of_frame(&long).unwrap_err(),
+            tokens::PACKET_MALFORMED
+        );
+        let mut wrong_magic = frame;
+        wrong_magic[0] = b'X';
+        assert_eq!(
+            packet_of_frame(&wrong_magic).unwrap_err(),
+            tokens::PACKET_MALFORMED
+        );
     }
 
     fn relay_other() -> HopSecret {

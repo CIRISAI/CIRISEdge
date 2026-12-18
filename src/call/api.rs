@@ -1,0 +1,1218 @@
+//! The host-facing handle of a call: a thin async driver over the core.
+//!
+//! [`Call::join`] starts a call (starting a call is the first join) and returns
+//! the handle and its driver; the host spawns [`CallDriver::run`]. Everything the
+//! core needs from outside is a small trait defined here or in [`super::port`]:
+//!
+//! - [`MediaOut`]: one link's way out for media, never
+//!   waiting;
+//! - [`PaceIntake`]: the node pacer's intake. A unit the
+//!   pacer lets go comes back through [`Call::released`], and the driver seals
+//!   its hop and sends it;
+//! - [`CallControlOut`]: reliable control messages;
+//! - [`MemberAsker`]: the store's membership question, answered later through a
+//!   [`MemberReply`]. Nothing awaits it;
+//! - [`CallKeys`]: the call group's keys, read synchronously;
+//! - `Clock`: time.
+//!
+//! **The receive path never waits.** [`Call::on_datagram`] and
+//! [`Call::on_control`] hand their input to the driver with a `try_send` and
+//! return at once; a full queue drops the input and counts it
+//! (`call_input_shed_datagram`, `_control` or `_released`). The driver hands the datagram to the core synchronously.
+//! Frames for the host go to a bounded queue that drops its oldest when the host
+//! reads nothing, so a host that never reads stalls neither the call nor its
+//! relaying.
+//!
+//! There is no ring: ringing is the host's.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use thiserror::Error;
+use tokio::sync::{mpsc, oneshot, Notify};
+
+use super::auth::{CodecMap, Framing, MemberAnswer, StreamKind};
+use super::core::{
+    capped, CallCore, CallEvent, CallStart, CallSummary, CoreError, CoreIn, CoreOut, FirstSound,
+    HostCmd, LegMs, LegPath, LegStats, Roster, StreamStats, StreamTotals, TimedEvent,
+    CALL_LEG_ROWS_MAX, CALL_STREAM_ROWS_MAX, STATS_ROLL_MS,
+};
+use super::inner::{HopKey, LINK_ID_LEN};
+use super::keys::CallKeys;
+use super::port::{
+    require_base_mtu, HopCounter, HopLink, HopSent, LinkId, MediaOut, Offered, PaceIntake, PaceUnit,
+};
+use super::recv::{FrameQueue, LinkRx};
+use super::send::MediaFrame;
+use super::types::{CallId, LayerPolicy, MemberIx, ReceivedFrame, StreamId};
+use crate::store_port::PeerRef;
+
+/// Commands the handle may have waiting for the driver.
+pub const COMMAND_QUEUE: usize = 1024;
+/// Events the host may have waiting.
+pub const EVENT_QUEUE: usize = 256;
+
+/// Why a control message was not sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum ControlSendError {
+    /// The link is closed.
+    #[error("control link is closed")]
+    Closed,
+    /// The link would not take it now.
+    #[error("control link is busy")]
+    Busy,
+}
+
+/// The reliable way out for control messages (`Frame::Call` on the peer's link).
+pub trait CallControlOut: Send + Sync + 'static {
+    /// Send `message` (`ver || kind || body`) on `link`. Never waits.
+    fn send(&self, link: LinkId, message: &[u8]) -> Result<(), ControlSendError>;
+}
+
+/// The store's membership question.
+pub trait MemberAsker: Send + Sync + 'static {
+    /// Is `publisher` a member of the room? Answer later through `reply`. Never
+    /// waits.
+    fn ask(&self, publisher: PeerRef, reply: MemberReply);
+}
+
+/// Where the store's answer goes.
+#[derive(Clone)]
+pub struct MemberReply {
+    tx: mpsc::Sender<Cmd>,
+    publisher: PeerRef,
+}
+
+impl MemberReply {
+    /// Hand the answer to the call. Never waits.
+    pub fn answer(&self, answer: MemberAnswer) {
+        let _ = self.tx.try_send(Cmd::Member {
+            publisher: self.publisher.clone(),
+            answer,
+        });
+    }
+}
+
+/// Time, in milliseconds.
+pub trait Clock: Send + Sync + 'static {
+    /// The call's clock, which is also the publisher's source clock.
+    fn now_ms(&self) -> u64;
+}
+
+/// The clock of a tokio runtime: a wall-time base plus the runtime's own
+/// elapsed time, so a paused runtime has a paused clock.
+pub struct TokioClock {
+    base_ms: u64,
+    start: tokio::time::Instant,
+}
+
+impl TokioClock {
+    /// A clock that reads `base_ms` now.
+    pub fn new(base_ms: u64) -> Self {
+        Self {
+            base_ms,
+            start: tokio::time::Instant::now(),
+        }
+    }
+}
+
+impl Clock for TokioClock {
+    fn now_ms(&self) -> u64 {
+        self.base_ms
+            .saturating_add(u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+}
+
+/// The system's wall clock, in milliseconds since the Unix epoch. A publisher's
+/// source time is on this clock, so a running node uses it.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+}
+
+/// A shareable media link.
+pub type SharedMediaOut = Arc<dyn MediaOut + Send + Sync>;
+
+/// What the driver is built on.
+pub struct Ports {
+    /// The node pacer's intake.
+    pub pace: Arc<dyn PaceIntake + Send + Sync>,
+    /// Reliable control.
+    pub control: Arc<dyn CallControlOut>,
+    /// The store's membership question.
+    pub members: Arc<dyn MemberAsker>,
+    /// The call group's keys.
+    pub keys: Arc<dyn CallKeys>,
+    /// Time.
+    pub clock: Arc<dyn Clock>,
+}
+
+/// A link coming up or going away.
+// One per link coming up, never per datagram: the size of the largest is no cost.
+#[allow(clippy::large_enum_variant)]
+pub enum LinkEvent {
+    /// A link to member `m` came up, attributed and sealed.
+    Up {
+        /// The member.
+        m: MemberIx,
+        /// The link.
+        link: LinkId,
+        /// The receiving direction's hop state.
+        rx: LinkRx,
+        /// The sending direction's hop key.
+        tx_key: HopKey,
+        /// The link id both hop seals bind to.
+        link_id: [u8; LINK_ID_LEN],
+        /// The link's own hop counter for what this end sends.
+        tx_counter: HopCounter,
+        /// The link's way out for media.
+        out: SharedMediaOut,
+        /// The path the link travels.
+        path: LegPath,
+        /// How long the media link took to open from its dial, if the runtime
+        /// dialled it.
+        opened_ms: Option<u64>,
+    },
+    /// One link to member `m` is gone. If it is the link the call is using for
+    /// the member the member is down; any other link of the member (an older
+    /// one, a second one) is only forgotten.
+    Down {
+        /// The member.
+        m: MemberIx,
+        /// The link.
+        link: LinkId,
+        /// Why, as [`CallEvent::LegDown`] says it.
+        cause: &'static str,
+    },
+    /// The link's key phase changed: both hop keys move, and the open
+    /// direction keeps the old key for datagrams in flight.
+    Rekey {
+        /// The link.
+        link: LinkId,
+        /// The new key for what this end sends.
+        tx_key: HopKey,
+        /// The new key for what this end receives.
+        rx_key: HopKey,
+        /// The previous phase's key for what this end receives.
+        rx_previous: Option<HopKey>,
+    },
+}
+
+/// Why a command could not be taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum CallError {
+    /// The call has ended.
+    #[error("the call has ended")]
+    Ended,
+    /// The driver's queue is full; the command was dropped.
+    #[error("the call is busy")]
+    Busy,
+    /// The publish was refused, by this token.
+    #[error("publish refused: {0}")]
+    PublishRefused(&'static str),
+}
+
+// The link events are rare and the datagrams are not boxed on purpose.
+#[allow(clippy::large_enum_variant)]
+enum Cmd {
+    Host(HostCmd),
+    Publish(
+        oneshot::Sender<Result<StreamId, CallError>>,
+        CodecMap,
+        Framing,
+        StreamKind,
+    ),
+    Link(LinkEvent),
+    Datagram {
+        link: LinkId,
+        seq: u32,
+        bytes: Vec<u8>,
+    },
+    Control {
+        from: MemberIx,
+        bytes: Vec<u8>,
+    },
+    Member {
+        publisher: PeerRef,
+        answer: MemberAnswer,
+    },
+    Roster(Roster),
+    Attendees(Vec<PeerRef>),
+    GroupMoved,
+    Released(PaceUnit),
+    Reach(oneshot::Sender<Vec<PeerRef>>),
+    Estimate {
+        rate_bps: Option<f64>,
+        media_bps: Option<f64>,
+        stall: bool,
+        backlog_ms: Option<u64>,
+        estimate_age_ms: u32,
+    },
+    Rtt(MemberIx, f64),
+    Leg {
+        m: MemberIx,
+        queue_ms: f64,
+        busy: bool,
+    },
+    Path {
+        link: LinkId,
+        path: LegPath,
+    },
+    End,
+}
+
+struct Shared {
+    frames: Mutex<FrameQueue>,
+    notify: Notify,
+    counts: Mutex<BTreeMap<&'static str, u64>>,
+    /// The core's and its pipelines' counters, copied after every step.
+    core_counts: Mutex<BTreeMap<&'static str, u64>>,
+    /// The legs, read once a window.
+    legs: Mutex<Vec<LegStats>>,
+    /// The streams, read once a window.
+    streams: Mutex<Vec<StreamStats>>,
+    /// What the call came to so far, replaced each window.
+    summary: Mutex<Option<CallSummary>>,
+    /// What the call came to, once the driver stopped.
+    final_summary: Mutex<Option<CallSummary>>,
+    /// Refusals with the time they happened, for the runtime's feed.
+    refusals: Mutex<VecDeque<(u64, &'static str)>>,
+    clock: Arc<dyn Clock>,
+}
+
+/// Refusals the driver keeps for the runtime's timestamped feed.
+pub const REFUSALS_KEPT: usize = 256;
+
+/// Whether a token the call counted is a refusal (a door that said no, or a
+/// drop that lost something), as against a wait or a plain count.
+pub fn is_refusal(token: &str) -> bool {
+    token.starts_with("av_binding_")
+        || token.starts_with("call_input_shed_")
+        || matches!(
+            token,
+            "call_link_too_small"
+                | "call_link_closed"
+                | "call_link_unknown_member"
+                | "call_links_full"
+                | "call_link_unknown"
+                | "call_no_link"
+                | "call_need_link"
+                | "call_control_busy"
+                | "call_control_closed"
+                | "call_key_not_held"
+                | "call_epoch_exhausted"
+                | "call_seal_failed"
+                | "call_inner_open_failed"
+                | "av_chunk_key_wrong_epoch"
+                | "av_hop_open_failed"
+                | "av_hop_behind"
+        )
+}
+
+impl Shared {
+    fn bump(&self, token: &'static str) {
+        *self
+            .counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(token)
+            .or_insert(0) += 1;
+        if is_refusal(token) {
+            let at = self.clock.now_ms();
+            let mut q = self.refusals.lock().unwrap_or_else(PoisonError::into_inner);
+            if q.len() >= REFUSALS_KEPT {
+                // The feed's reader is behind: the newest is dropped and the
+                // counter above still has it.
+                return;
+            }
+            q.push_back((at, token));
+        }
+    }
+}
+
+/// The handle a host holds. Cheap to clone.
+#[derive(Clone)]
+pub struct Call {
+    tx: mpsc::Sender<Cmd>,
+    shared: Arc<Shared>,
+    events: Arc<tokio::sync::Mutex<mpsc::Receiver<TimedEvent>>>,
+    id: CallId,
+}
+
+impl Call {
+    /// Start a call: build its core and its driver. The host spawns the driver.
+    pub fn join(
+        start: CallStart,
+        ports: Ports,
+        seed: u64,
+    ) -> Result<(Call, CallDriver), CoreError> {
+        let call_id = start.call_id;
+        let core = CallCore::new(start, seed)?;
+        let (tx, rx) = mpsc::channel(COMMAND_QUEUE);
+        let (etx, erx) = mpsc::channel(EVENT_QUEUE);
+        let shared = Arc::new(Shared {
+            frames: Mutex::new(FrameQueue::new()),
+            notify: Notify::new(),
+            counts: Mutex::new(BTreeMap::new()),
+            core_counts: Mutex::new(BTreeMap::new()),
+            legs: Mutex::new(Vec::new()),
+            streams: Mutex::new(Vec::new()),
+            summary: Mutex::new(None),
+            final_summary: Mutex::new(None),
+            refusals: Mutex::new(VecDeque::new()),
+            clock: Arc::clone(&ports.clock),
+        });
+        let started_ms = ports.clock.now_ms();
+        let call = Call {
+            tx: tx.clone(),
+            shared: Arc::clone(&shared),
+            events: Arc::new(tokio::sync::Mutex::new(erx)),
+            id: call_id,
+        };
+        let driver = CallDriver {
+            core,
+            ports,
+            rx,
+            tx,
+            events: etx,
+            shared,
+            out_links: HashMap::new(),
+            links: HashMap::new(),
+            link_member: HashMap::new(),
+            pending_publish: VecDeque::new(),
+            stats: CallStats::new(started_ms),
+            last_roll_ms: started_ms,
+        };
+        Ok((call, driver))
+    }
+
+    fn send(&self, cmd: Cmd) -> Result<(), CallError> {
+        self.tx.try_send(cmd).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => CallError::Busy,
+            mpsc::error::TrySendError::Closed(_) => CallError::Ended,
+        })
+    }
+
+    /// Publish a track. The reply is the new stream's id.
+    pub async fn publish(
+        &self,
+        codecs: CodecMap,
+        framing: Framing,
+        kind: StreamKind,
+    ) -> Result<StreamId, CallError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(Cmd::Publish(tx, codecs, framing, kind))?;
+        rx.await.map_err(|_| CallError::Ended)?
+    }
+
+    /// Stop publishing a stream.
+    pub fn unpublish(&self, stream: StreamId) -> Result<(), CallError> {
+        self.send(Cmd::Host(HostCmd::Unpublish { stream }))
+    }
+
+    /// One encoded frame of an own stream. Never waits.
+    pub fn media(&self, stream: StreamId, frame: MediaFrame) -> Result<(), CallError> {
+        self.send(Cmd::Host(HostCmd::Media { stream, frame }))
+    }
+
+    /// Take another member's stream, at most `cap`.
+    pub fn subscribe(&self, stream: StreamId, cap: Option<LayerPolicy>) -> Result<(), CallError> {
+        self.send(Cmd::Host(HostCmd::Subscribe { stream, cap }))
+    }
+
+    /// Stop handing a stream to the host.
+    pub fn unsubscribe(&self, stream: StreamId) -> Result<(), CallError> {
+        self.send(Cmd::Host(HostCmd::Unsubscribe { stream }))
+    }
+
+    /// Seal this node's own streams at `epoch` of the call group from now on.
+    pub fn use_epoch(&self, epoch: u64) -> Result<(), CallError> {
+        self.send(Cmd::Host(HostCmd::UseEpoch(epoch)))
+    }
+
+    /// Seal nothing more (`true`), or go on.
+    pub fn hold_media(&self, on: bool) -> Result<(), CallError> {
+        self.send(Cmd::Host(HostCmd::HoldMedia(on)))
+    }
+
+    /// The call group changed.
+    pub fn group_moved(&self) -> Result<(), CallError> {
+        self.send(Cmd::GroupMoved)
+    }
+
+    /// The room's roster changed.
+    pub fn roster_changed(&self, roster: Roster) -> Result<(), CallError> {
+        self.send(Cmd::Roster(roster))
+    }
+
+    /// Who attends now.
+    pub fn set_attendees(&self, attendees: Vec<PeerRef>) -> Result<(), CallError> {
+        self.send(Cmd::Attendees(attendees))
+    }
+
+    /// Start or stop offering to relay.
+    pub fn set_relay(&self, on: bool) -> Result<(), CallError> {
+        self.send(Cmd::Host(HostCmd::SetRelay(on)))
+    }
+
+    /// Who this node has a link to now.
+    pub async fn reach(&self) -> Result<Vec<PeerRef>, CallError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(Cmd::Reach(tx))?;
+        rx.await.map_err(|_| CallError::Ended)
+    }
+
+    /// Leave the call: every own stream ends on a signed word.
+    pub fn leave(&self, backgrounded: bool) -> Result<(), CallError> {
+        self.send(Cmd::Host(HostCmd::Leave { backgrounded }))
+    }
+
+    /// Leave and stop the driver.
+    pub fn end(&self) -> Result<(), CallError> {
+        self.send(Cmd::Host(HostCmd::Leave {
+            backgrounded: false,
+        }))?;
+        self.send(Cmd::End)
+    }
+
+    /// Leave on a signed `Backgrounded` word and stop the driver: the node is
+    /// going to sleep.
+    pub fn end_backgrounded(&self) -> Result<(), CallError> {
+        self.send(Cmd::Host(HostCmd::Leave { backgrounded: true }))?;
+        self.send(Cmd::End)
+    }
+
+    /// A link came up or went away.
+    pub fn link_event(&self, ev: LinkEvent) -> Result<(), CallError> {
+        self.send(Cmd::Link(ev))
+    }
+
+    /// A media datagram arrived. Never waits: a full queue drops it.
+    pub fn on_datagram(&self, link: LinkId, link_seq: u32, bytes: &[u8]) {
+        if self
+            .tx
+            .try_send(Cmd::Datagram {
+                link,
+                seq: link_seq,
+                bytes: bytes.to_vec(),
+            })
+            .is_err()
+        {
+            self.shared.bump("call_input_shed_datagram");
+        }
+    }
+
+    /// A control message arrived from member `from`. Never waits.
+    pub fn on_control(&self, from: MemberIx, bytes: &[u8]) {
+        if self
+            .tx
+            .try_send(Cmd::Control {
+                from,
+                bytes: bytes.to_vec(),
+            })
+            .is_err()
+        {
+            self.shared.bump("call_input_shed_control");
+        }
+    }
+
+    /// The pacer lets `unit` go: the driver seals its hop and sends it.
+    pub fn released(&self, unit: PaceUnit) {
+        if self.tx.try_send(Cmd::Released(unit)).is_err() {
+            self.shared.bump("call_input_shed_released");
+        }
+    }
+
+    /// The node budget's reading.
+    pub fn estimate(
+        &self,
+        rate_bps: Option<f64>,
+        media_bps: Option<f64>,
+        stall: bool,
+        backlog_ms: Option<u64>,
+        estimate_age_ms: u32,
+    ) {
+        let _ = self.tx.try_send(Cmd::Estimate {
+            rate_bps,
+            media_bps,
+            stall,
+            backlog_ms,
+            estimate_age_ms,
+        });
+    }
+
+    /// The smoothed round trip to member `m`.
+    pub fn rtt(&self, m: MemberIx, ms: f64) {
+        let _ = self.tx.try_send(Cmd::Rtt(m, ms));
+    }
+
+    /// The queue gauge of the leg to member `m`: its queueing delay above the
+    /// propagation floor, and whether a message is outstanding on it.
+    pub fn leg(&self, m: MemberIx, queue_ms: f64, busy: bool) {
+        let _ = self.tx.try_send(Cmd::Leg { m, queue_ms, busy });
+    }
+
+    /// The path `link` travels changed (it went direct, or fell back).
+    pub fn path_changed(&self, link: LinkId, path: LegPath) {
+        let _ = self.tx.try_send(Cmd::Path { link, path });
+    }
+
+    /// The next frame for the host, waiting for one. `None` when the call ended
+    /// and nothing is left.
+    pub async fn next_frame(&self) -> Option<ReceivedFrame> {
+        loop {
+            let notified = self.shared.notify.notified();
+            {
+                let mut q = self
+                    .shared
+                    .frames
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(f) = q.pop() {
+                    return Some(f);
+                }
+            }
+            if self.tx.is_closed() {
+                return None;
+            }
+            notified.await;
+        }
+    }
+
+    /// Frames waiting for the host, and how many were dropped because it was
+    /// behind.
+    pub fn frames_waiting(&self) -> (usize, u64) {
+        let q = self
+            .shared
+            .frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (q.len(), q.dropped())
+    }
+
+    /// The next event for the host.
+    pub async fn next_event(&self) -> Option<CallEvent> {
+        self.next_timed_event().await.map(|t| t.event)
+    }
+
+    /// An event if one is waiting.
+    pub async fn try_event(&self) -> Option<CallEvent> {
+        self.try_timed_event().await.map(|t| t.event)
+    }
+
+    /// The next event for the host, with the time it happened on the call's
+    /// clock.
+    pub async fn next_timed_event(&self) -> Option<TimedEvent> {
+        self.events.lock().await.recv().await
+    }
+
+    /// A timed event if one is waiting.
+    pub async fn try_timed_event(&self) -> Option<TimedEvent> {
+        self.events.lock().await.try_recv().ok()
+    }
+
+    /// One row per live leg, as of the last window (once a second). Empty
+    /// before the first window and after the legs went down. At most
+    /// [`CALL_LEG_ROWS_MAX`] rows; the rest are counted `call_leg_stats_overflow`.
+    pub fn leg_stats(&self) -> Vec<LegStats> {
+        self.shared
+            .legs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// One row per stream sent or heard, as of the last window, an ended stream
+    /// for 30 s after it ended. At most [`CALL_STREAM_ROWS_MAX`] rows; the rest
+    /// are counted `call_stream_stats_overflow`.
+    pub fn stream_stats(&self) -> Vec<StreamStats> {
+        self.shared
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// What the call came to: the final summary once the driver stopped, else
+    /// the last window's. `cause` is `call_end_host` until the runtime names it.
+    pub fn summary(&self) -> Option<CallSummary> {
+        let fin = self
+            .shared
+            .final_summary
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        fin.or_else(|| {
+            self.shared
+                .summary
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        })
+    }
+
+    /// The refusals counted since the last call, each with the time it
+    /// happened on the call's clock. At most [`REFUSALS_KEPT`] wait.
+    pub fn drain_refusals(&self) -> Vec<(u64, &'static str)> {
+        self.shared
+            .refusals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+            .collect()
+    }
+
+    /// The host's handle for the call.
+    pub fn call_id(&self) -> CallId {
+        self.id
+    }
+
+    /// Whether the driver stopped and left its final summary.
+    pub fn is_finished(&self) -> bool {
+        self.shared
+            .final_summary
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Every token the driver, the core or its pipelines counted.
+    pub fn counts(&self) -> BTreeMap<&'static str, u64> {
+        let mut all = self
+            .shared
+            .core_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for (k, v) in self
+            .shared
+            .counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            let e = all.entry(*k).or_insert(0);
+            *e = (*e).max(*v);
+        }
+        all
+    }
+
+    /// How many times the driver, the core or its pipelines counted a token.
+    pub fn count(&self, token: &str) -> u64 {
+        let own = self
+            .shared
+            .counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(token)
+            .copied()
+            .unwrap_or(0);
+        let core = self
+            .shared
+            .core_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(token)
+            .copied()
+            .unwrap_or(0);
+        // A token the core bumped is in both maps with one value; a pipeline's
+        // is only in the core's, the tree's only in the driver's.
+        own.max(core)
+    }
+}
+
+/// The one async task of a call. Spawn [`CallDriver::run`].
+pub struct CallDriver {
+    core: CallCore,
+    ports: Ports,
+    rx: mpsc::Receiver<Cmd>,
+    tx: mpsc::Sender<Cmd>,
+    events: mpsc::Sender<TimedEvent>,
+    shared: Arc<Shared>,
+    out_links: HashMap<LinkId, (HopLink, SharedMediaOut)>,
+    links: HashMap<MemberIx, LinkId>,
+    link_member: HashMap<LinkId, MemberIx>,
+    pending_publish: VecDeque<oneshot::Sender<Result<StreamId, CallError>>>,
+    stats: CallStats,
+    last_roll_ms: u64,
+}
+
+/// What the driver tallies from the events it forwards, for the summary.
+struct CallStats {
+    started_ms: u64,
+    members: HashSet<PeerRef>,
+    legs_up: u32,
+    legs_down: u32,
+    path_changes: u32,
+    key_rolls: u32,
+    keyframes: u64,
+    leg_ms: LegMs,
+    /// The leg each member holds now: since when, on which path.
+    open: HashMap<PeerRef, (u64, LegPath)>,
+    /// Each stream as last counted, so a stream pruned from the live rows is
+    /// still in the summary.
+    totals: BTreeMap<(bool, StreamId), StreamTotals>,
+}
+
+impl CallStats {
+    fn new(started_ms: u64) -> Self {
+        Self {
+            started_ms,
+            members: HashSet::new(),
+            legs_up: 0,
+            legs_down: 0,
+            path_changes: 0,
+            key_rolls: 0,
+            keyframes: 0,
+            leg_ms: LegMs::default(),
+            open: HashMap::new(),
+            totals: BTreeMap::new(),
+        }
+    }
+
+    fn add_ms(ms: &mut LegMs, path: LegPath, span: u64) {
+        match path {
+            LegPath::Direct => ms.direct += span,
+            LegPath::Forwarded { .. } => ms.forwarded += span,
+            LegPath::Neighbour => ms.neighbour += span,
+            LegPath::Unknown => ms.unknown += span,
+        }
+    }
+
+    fn observe(&mut self, e: &CallEvent) {
+        match e {
+            CallEvent::LegUp {
+                peer, path, at_ms, ..
+            } => {
+                self.legs_up += 1;
+                if self.members.len() < super::core::MAX_ROSTER {
+                    self.members.insert(peer.clone());
+                }
+                self.open.insert(peer.clone(), (*at_ms, *path));
+            }
+            CallEvent::LegDown { peer, at_ms, .. } => {
+                self.legs_down += 1;
+                if let Some((since, path)) = self.open.remove(peer) {
+                    Self::add_ms(&mut self.leg_ms, path, at_ms.saturating_sub(since));
+                }
+            }
+            CallEvent::LegPathChanged {
+                peer, to, at_ms, ..
+            } => {
+                self.path_changes += 1;
+                if let Some((since, path)) = self.open.get_mut(peer) {
+                    Self::add_ms(&mut self.leg_ms, *path, at_ms.saturating_sub(*since));
+                    *since = *at_ms;
+                    *path = *to;
+                }
+            }
+            CallEvent::KeyRolled { .. } => self.key_rolls += 1,
+            CallEvent::KeyframeWanted { .. } => self.keyframes += 1,
+            _ => {}
+        }
+    }
+
+    fn note_streams(&mut self, rows: &[StreamStats]) {
+        for r in rows {
+            if self.totals.len() >= 256 && !self.totals.contains_key(&(r.own, r.stream)) {
+                continue;
+            }
+            self.totals.insert(
+                (r.own, r.stream),
+                StreamTotals {
+                    kind: r.kind,
+                    codec_class: r.codec_class,
+                    chunks: r.chunks,
+                    bytes: r.bytes,
+                    frames: r.frames,
+                    skipped: r.skipped,
+                    truncated: r.truncated,
+                },
+            );
+        }
+    }
+}
+
+impl CallDriver {
+    /// Run the call until [`Call::end`] or until every handle is dropped.
+    pub async fn run(mut self) {
+        loop {
+            let now = self.ports.clock.now_ms();
+            let wait = self
+                .core
+                .poll_timeout()
+                .map_or(Duration::from_millis(250), |d| {
+                    Duration::from_millis(d.saturating_sub(now))
+                });
+            tokio::select! {
+                cmd = self.rx.recv() => match cmd {
+                    None | Some(Cmd::End) => break,
+                    Some(c) => self.on_cmd(c),
+                },
+                () = tokio::time::sleep(wait) => self.step(CoreIn::Tick),
+            }
+            if self.ports.clock.now_ms().saturating_sub(self.last_roll_ms) >= STATS_ROLL_MS {
+                self.publish_stats();
+            }
+        }
+        // The call is over: its legs go down, its counters are final.
+        self.step(CoreIn::Ended);
+        self.publish_stats();
+        let now = self.ports.clock.now_ms();
+        *self
+            .shared
+            .final_summary
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(self.summary_at(now));
+        // Drain what is left so a waiting host sees the end.
+        self.shared.notify.notify_waiters();
+    }
+
+    /// Roll the window: bitrates, jitter, stream rows and the summary so far.
+    fn publish_stats(&mut self) {
+        let now = self.ports.clock.now_ms();
+        self.last_roll_ms = now;
+        self.core.roll_stats(now);
+        let (legs, over) = capped(self.core.leg_stats(now), CALL_LEG_ROWS_MAX);
+        for _ in 0..over {
+            self.shared.bump("call_leg_stats_overflow");
+        }
+        let all = self.core.stream_stats();
+        self.stats.note_streams(&all);
+        let (streams, over) = capped(all, CALL_STREAM_ROWS_MAX);
+        for _ in 0..over {
+            self.shared.bump("call_stream_stats_overflow");
+        }
+        *self
+            .shared
+            .legs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = legs;
+        *self
+            .shared
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = streams;
+        let summary = self.summary_at(now);
+        *self
+            .shared
+            .summary
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(summary);
+    }
+
+    /// What the call came to at `now`.
+    fn summary_at(&self, now: u64) -> CallSummary {
+        let mut leg_ms = self.stats.leg_ms;
+        for (since, path) in self.stats.open.values() {
+            CallStats::add_ms(&mut leg_ms, *path, now.saturating_sub(*since));
+        }
+        let mut own = Vec::new();
+        let mut received = Vec::new();
+        for ((is_own, _), t) in &self.stats.totals {
+            if *is_own {
+                own.push(t.clone());
+            } else {
+                received.push(t.clone());
+            }
+        }
+        let counts = {
+            let mut all = self.core.counts_all();
+            for (k, v) in self
+                .shared
+                .counts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+            {
+                let e = all.entry(*k).or_insert(0);
+                *e = (*e).max(*v);
+            }
+            all
+        };
+        CallSummary {
+            call_id: self.core.call_id(),
+            room: self.core.room().clone(),
+            cause: "call_end_host",
+            started_at_ms: self.stats.started_ms,
+            ended_at_ms: now,
+            members_seen: u16::try_from(self.stats.members.len()).unwrap_or(u16::MAX),
+            legs_up: self.stats.legs_up,
+            legs_down: self.stats.legs_down,
+            leg_ms_by_path: leg_ms,
+            path_changes: self.stats.path_changes,
+            failovers: counts.get("call_failover").copied().unwrap_or(0),
+            stranded_ms: self.core.stranded_ms(now),
+            paused_ms: self.core.held_ms(now),
+            first_sound: FirstSound::default(),
+            key_rolls: self.stats.key_rolls,
+            last_epoch: self.core.last_epoch(),
+            own,
+            received,
+            keyframes_wanted: self.stats.keyframes,
+            target_bitrate_last_bps: self.core.last_target_bps(),
+            frames_dropped_host_behind: self
+                .shared
+                .frames
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .dropped(),
+            counts,
+        }
+    }
+
+    fn step(&mut self, input: CoreIn<'_>) {
+        let now = self.ports.clock.now_ms();
+        let mut out = Vec::new();
+        self.core.handle(now, input, &*self.ports.keys, &mut out);
+        *self
+            .shared
+            .core_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = self.core.counts_all();
+        self.exec(now, out);
+    }
+
+    #[allow(clippy::too_many_lines)] // one arm per command, in one place
+    fn on_cmd(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Host(h) => self.step(CoreIn::Host(h)),
+            Cmd::Publish(reply, codecs, framing, kind) => {
+                self.pending_publish.push_back(reply);
+                self.step(CoreIn::Host(HostCmd::Publish {
+                    codecs,
+                    framing,
+                    kind,
+                }));
+            }
+            Cmd::Link(LinkEvent::Up {
+                m,
+                link,
+                rx,
+                tx_key,
+                link_id,
+                tx_counter,
+                out,
+                path,
+                opened_ms,
+            }) => {
+                if let Err(e) = require_base_mtu(&*out) {
+                    // A closed link by its own name, never as too small.
+                    self.shared.bump(e.token());
+                    return;
+                }
+                self.out_links.insert(
+                    link,
+                    (HopLink::on_counter(tx_key, link_id, tx_counter), out),
+                );
+                self.links.insert(m, link);
+                self.link_member.insert(link, m);
+                self.step(CoreIn::LinkUp {
+                    m,
+                    link,
+                    rx,
+                    path,
+                    opened_ms,
+                });
+            }
+            Cmd::Link(LinkEvent::Rekey {
+                link,
+                tx_key,
+                rx_key,
+                rx_previous,
+            }) => {
+                if let Some((hop, _)) = self.out_links.get_mut(&link) {
+                    hop.rekey(tx_key);
+                }
+                self.step(CoreIn::Rekey {
+                    link,
+                    key: rx_key,
+                    previous: rx_previous,
+                });
+            }
+            Cmd::Link(LinkEvent::Down { m, link, cause }) => {
+                // Only the link in use takes the member down; another link of
+                // the same member closing leaves the member's link alone.
+                if self.links.get(&m) == Some(&link) {
+                    self.links.remove(&m);
+                }
+                self.out_links.remove(&link);
+                self.link_member.remove(&link);
+                self.step(CoreIn::LinkDown { m, link, cause });
+            }
+            Cmd::Datagram { link, seq, bytes } => self.step(CoreIn::Media {
+                link,
+                link_seq: seq,
+                bytes: &bytes,
+            }),
+            Cmd::Control { from, bytes } => self.step(CoreIn::Control {
+                from,
+                bytes: &bytes,
+            }),
+            Cmd::Member { publisher, answer } => self.step(CoreIn::Member { publisher, answer }),
+            Cmd::Roster(r) => {
+                // The driver's tables are keyed by member index; when the
+                // roster shifts indexes they follow their members, by identity.
+                let by_peer: Vec<(PeerRef, LinkId)> = self
+                    .links
+                    .iter()
+                    .filter_map(|(m, l)| self.core.peer_of(*m).map(|p| (p, *l)))
+                    .collect();
+                self.step(CoreIn::Roster(r));
+                self.links.clear();
+                self.link_member.clear();
+                for (peer, link) in by_peer {
+                    if let Some(n) = self.core.member_ix(&peer) {
+                        self.links.insert(n, link);
+                        self.link_member.insert(link, n);
+                    }
+                }
+            }
+            Cmd::Attendees(a) => self.step(CoreIn::Attendees(a)),
+            Cmd::GroupMoved => self.step(CoreIn::GroupMoved),
+            Cmd::Released(unit) => self.on_released(&unit),
+            Cmd::Reach(reply) => {
+                let _ = reply.send(self.core.linked());
+            }
+            Cmd::Estimate {
+                rate_bps,
+                media_bps,
+                stall,
+                backlog_ms,
+                estimate_age_ms,
+            } => self.step(CoreIn::Estimate {
+                rate_bps,
+                media_bps,
+                stall,
+                backlog_ms,
+                estimate_age_ms,
+            }),
+            Cmd::Rtt(m, ms) => self.step(CoreIn::Rtt { m, ms }),
+            Cmd::Leg { m, queue_ms, busy } => self.step(CoreIn::Leg { m, queue_ms, busy }),
+            Cmd::Path { link, path } => self.step(CoreIn::PathChanged { link, path }),
+            Cmd::End => {}
+        }
+    }
+
+    /// The hop seal and the send, at the moment the pacer lets a unit go.
+    fn on_released(&mut self, unit: &PaceUnit) {
+        let now = self.ports.clock.now_ms();
+        let Some(m) = self.link_member.get(&unit.link).copied() else {
+            self.shared.bump("call_link_unknown");
+            return;
+        };
+        let bytes = u64::try_from(unit.wire_bytes).unwrap_or(u64::MAX);
+        let plain = u64::try_from(unit.bytes.len()).unwrap_or(u64::MAX);
+        let Some((hop, out)) = self.out_links.get_mut(&unit.link) else {
+            return;
+        };
+        let sent = hop.send(now, unit, &**out);
+        match sent {
+            Ok(HopSent::Sent) => {
+                // The link layer's own delivery gauge is not wired yet: a unit
+                // handed to the link is read as delivered.
+                self.step(CoreIn::EgressSent {
+                    to: m,
+                    bytes,
+                    plain,
+                });
+                self.step(CoreIn::EgressDelivered { bytes });
+            }
+            Ok(HopSent::Stale) => {
+                self.shared.bump("call_unit_stale");
+                self.step(CoreIn::EgressDropped { bytes });
+            }
+            Ok(HopSent::Refused(e)) => {
+                self.shared.bump(e.token());
+                self.step(CoreIn::EgressDropped { bytes });
+            }
+            Err(e) => self.shared.bump(e.token()),
+        }
+    }
+
+    fn exec(&mut self, now: u64, outs: Vec<CoreOut>) {
+        for o in outs {
+            match o {
+                CoreOut::Pace(unit) => {
+                    if let Offered::Dropped(why) = self.ports.pace.offer(now, unit) {
+                        self.shared.bump(why);
+                    }
+                }
+                CoreOut::Control { to, bytes } => {
+                    let Some(link) = self.links.get(&to).copied() else {
+                        self.shared.bump("call_no_link");
+                        continue;
+                    };
+                    match self.ports.control.send(link, &bytes) {
+                        Ok(()) => {}
+                        // The link's queue was full: the sender may try again.
+                        Err(ControlSendError::Busy) => self.shared.bump("call_control_busy"),
+                        // The link is closed, or its consumer is gone.
+                        Err(ControlSendError::Closed) => self.shared.bump("call_control_closed"),
+                    }
+                }
+                CoreOut::Frame(f) => {
+                    let dropped = self
+                        .shared
+                        .frames
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(f);
+                    if dropped {
+                        self.shared.bump("call_frames_dropped_host_behind");
+                    }
+                    self.shared.notify.notify_waiters();
+                    self.shared.notify.notify_one();
+                }
+                CoreOut::Event(e) => self.event(e),
+                CoreOut::AskMember { publisher } => {
+                    self.ports.members.ask(
+                        publisher.clone(),
+                        MemberReply {
+                            tx: self.tx.clone(),
+                            publisher,
+                        },
+                    );
+                }
+                CoreOut::NeedLink(_) => self.shared.bump("call_need_link"),
+                CoreOut::Count(t) => self.shared.bump(t),
+            }
+        }
+    }
+
+    fn event(&mut self, e: CallEvent) {
+        self.stats.observe(&e);
+        match &e {
+            CallEvent::TrackPublished { stream } => {
+                if let Some(r) = self.pending_publish.pop_front() {
+                    let _ = r.send(Ok(*stream));
+                }
+            }
+            CallEvent::PublishRefused { reason } => {
+                if let Some(r) = self.pending_publish.pop_front() {
+                    let _ = r.send(Err(CallError::PublishRefused(reason)));
+                }
+            }
+            _ => {}
+        }
+        let at_ms = self.ports.clock.now_ms();
+        if self
+            .events
+            .try_send(TimedEvent { at_ms, event: e })
+            .is_err()
+        {
+            self.shared.bump("call_events_shed");
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "api_tests.rs"]
+mod tests;

@@ -213,7 +213,7 @@ impl ServiceTier {
 /// from fields the flow is already routed on (L-R2), never from a body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FlowClass {
-    /// KEX, route fetch, path requests, first contact, push-to-wake, C3.
+    /// Path requests, first contact, push-to-wake, C3.
     Control,
     /// Revocations of every kind.
     Revocation,
@@ -226,7 +226,7 @@ pub enum FlowClass {
     ChatAndContacts,
     /// Every other replication round to a non-obligation peer.
     OrdinaryRound,
-    /// Blob and file transfer for non-owner peers; the durability pass.
+    /// Blob and file transfer for non-owner peers.
     Bulk,
     /// Audio on a leg this node relays (member relay or forwarder).
     RelayedAudio,
@@ -302,7 +302,7 @@ pub struct ActiveSeats {
 
 /// The read a shed lever makes at decision time. Installed on the transport
 /// (`ReticulumTransport::install_peer_obligations`); production is
-/// [`crate::peer_obligation::LivePeerObligations`].
+/// `crate::peer_obligation::LivePeerObligations`.
 #[async_trait::async_trait]
 pub trait PeerObligations: Send + Sync + std::fmt::Debug {
     /// What this node owes `peer` now.
@@ -427,8 +427,6 @@ pub struct LoadLadder {
     calm_since: Option<u64>,
     changes: Vec<TierChange>,
     counters: BTreeMap<&'static str, u64>,
-    /// Changes [`SharedLadder`] has not told the telemetry of yet.
-    unbooked: Vec<TierChange>,
 }
 
 impl Default for LoadLadder {
@@ -453,7 +451,6 @@ impl LoadLadder {
             calm_since: None,
             changes: Vec::new(),
             counters: BTreeMap::new(),
-            unbooked: Vec::new(),
         }
     }
 
@@ -605,8 +602,7 @@ impl LoadLadder {
             to,
             cause,
         };
-        self.changes.push(change.clone());
-        self.unbooked.push(change);
+        self.changes.push(change);
         tracing::info!(
             from = from.as_u8(),
             to = to.as_u8(),
@@ -624,9 +620,20 @@ impl LoadLadder {
 #[derive(Debug)]
 pub struct SharedLadder {
     t0: std::time::Instant,
+    /// The node's own clock, when it has one: the ladder's leases and
+    /// cooldowns then run on it (a test clock, or the runtime's).
+    time: Option<TimeFn>,
     inner: std::sync::Mutex<(LoadLadder, EdgeLoadSignals, u64)>,
-    /// The node's telemetry, once attached, and how far its ledger has read.
-    telemetry: std::sync::OnceLock<Arc<crate::telemetry::EdgeTelemetry>>,
+}
+
+/// A millisecond clock, for a ladder that runs on its node's time.
+#[derive(Clone)]
+pub struct TimeFn(pub Arc<dyn Fn() -> u64 + Send + Sync>);
+
+impl std::fmt::Debug for TimeFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TimeFn")
+    }
 }
 
 impl Default for SharedLadder {
@@ -641,29 +648,24 @@ impl SharedLadder {
     pub fn new(cfg: LadderConfig) -> Self {
         Self {
             t0: std::time::Instant::now(),
+            time: None,
             inner: std::sync::Mutex::new((LoadLadder::new(cfg), EdgeLoadSignals::default(), 0)),
-            telemetry: std::sync::OnceLock::new(),
         }
     }
 
-    /// Book every tier change, the tier and the pressure into `telemetry`.
-    pub fn attach_telemetry(&self, telemetry: Arc<crate::telemetry::EdgeTelemetry>) {
-        let _ = self.telemetry.set(telemetry);
-    }
-
-    fn book(&self, ladder: &mut LoadLadder) {
-        let Some(t) = self.telemetry.get() else {
-            ladder.unbooked.clear();
-            return;
-        };
-        for change in ladder.unbooked.drain(..) {
-            t.note_tier_change(change.to.token(), change.cause);
-        }
-        t.set_load(ladder.tier().as_u8(), ladder.host_pressure().tier().as_u8());
+    /// A shared ladder at tier 0 whose lease and cooldowns run on `time`.
+    #[must_use]
+    pub fn with_time(cfg: LadderConfig, time: TimeFn) -> Self {
+        let mut l = Self::new(cfg);
+        l.time = Some(time);
+        l
     }
 
     fn now_ms(&self) -> u64 {
-        u64::try_from(self.t0.elapsed().as_millis()).unwrap_or(u64::MAX)
+        match &self.time {
+            Some(t) => (t.0)(),
+            None => u64::try_from(self.t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, (LoadLadder, EdgeLoadSignals, u64)> {
@@ -677,11 +679,7 @@ impl SharedLadder {
         let now = self.now_ms();
         let mut g = self.lock();
         let tier = g.0.set_host_pressure(now, p);
-        self.book(&mut g.0);
         drop(g);
-        if let Some(t) = self.telemetry.get() {
-            t.note_pressure_report();
-        }
         tier
     }
 
@@ -697,7 +695,6 @@ impl SharedLadder {
             let sig = std::mem::take(&mut g.1);
             g.2 = now;
             g.0.observe(now, sig);
-            self.book(&mut g.0);
         }
         g.0.tier()
     }
@@ -981,14 +978,26 @@ mod tests {
         assert_eq!(l.tier(), ServiceTier::ChatAndContacts);
     }
 
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        #[allow(clippy::cast_precision_loss)]
+        fn unit(&mut self) -> f64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            (z >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
     /// LS3's input: pressure around the Warning threshold at 0.2 Hz with
     /// ±10 % noise for 900 s (a noisy sample that lands below the threshold
     /// reads Normal), sampled every second.
     fn ls3_run(cfg: LadderConfig) -> Vec<TierChange> {
         let mut l = LoadLadder::new(cfg);
-        let mut rng = crate::transport::realtime_av_alm::controller::SplitMix64(42);
+        let mut rng = SplitMix64(42);
         for t in 0..900u64 {
-            use crate::transport::realtime_av_alm::controller::JitterSource;
             #[allow(clippy::cast_precision_loss)]
             let phase = (t as f64 * 0.2 * std::f64::consts::TAU).sin();
             let level = 1.0 + 0.05 * phase + 0.1 * (rng.unit() - 0.5);
