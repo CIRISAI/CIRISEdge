@@ -215,6 +215,9 @@ pub const MLS_STRANDED_GROUP_REPLACED: &str = "mls_stranded_group_replaced";
 pub const MLS_WELCOME_REFUSED: &str = "mls_welcome_refused";
 /// A Welcome whose sealing leaf the door cannot read yet: read again.
 pub const MLS_WELCOME_WAITS_LEAF: &str = "mls_welcome_waits_leaf";
+/// A Welcome's tree has a leaf whose vouch row this node cannot name yet: it
+/// waits, and is judged once each is named.
+pub const MLS_WELCOME_VOUCH_UNNAMED: &str = "mls_welcome_vouch_unnamed";
 /// A Welcome whose cited Commit this node does not list (CC R5): it waits,
 /// replaces nothing, and is read again. Counted once per row.
 pub const MLS_WELCOME_WAITS_COMMIT: &str = "mls_welcome_waits_commit";
@@ -2577,12 +2580,39 @@ impl MlsWire {
         rt: &mut Rt,
         candidate: &crate::rooms::mls::group::JoinCandidate,
         state: &mut MlsState,
-    ) {
-        for p in candidate.joined_presentations() {
-            if let Some(row) = self.vouch_row_of(rt, &p).await {
-                state.vouches.insert(row);
+    ) -> Option<WelcomeRead> {
+        let leaves = candidate.joined_tree().len();
+        let presented = candidate.joined_presentations();
+        let mut unmapped = leaves.saturating_sub(presented.len());
+        for p in presented {
+            let row = match self.vouch_row_of(rt, &p).await {
+                Some(r) => Some(r),
+                // A presentation carries its opening beside the statement: the
+                // row is the bare statement's.
+                None => match crate::store_port::mls::split_presentation(p.as_bytes()) {
+                    Some((bare, _)) => self.store.id_of(&bare).await.ok().flatten().map(|(_, r)| r),
+                    None => None,
+                },
+            };
+            match row {
+                Some(r) => {
+                    state.vouches.insert(r);
+                }
+                None => unmapped += 1,
             }
         }
+        tracing::info!(
+            leaves,
+            vouches = state.vouches.len(),
+            unmapped,
+            "mls: a Welcome's tree is presented with its vouches"
+        );
+        // A leaf whose vouch row cannot be named yet: judged once it can,
+        // never refused for it.
+        (unmapped > 0).then(|| {
+            self.bump(MLS_WELCOME_VOUCH_UNNAMED);
+            WelcomeRead::Later(Some(MLS_WELCOME_WAITS_LEAF))
+        })
     }
 
     async fn vouch_row_of(&self, rt: &mut Rt, p: &LeafPresentation) -> Option<RowId> {
@@ -3088,6 +3118,7 @@ impl MlsWire {
     /// checked as a candidate first; a group this node holds, its sealed state
     /// and its seen-state change only once every check has passed, and then
     /// only where the held group may give way ([`Self::replaceable`]).
+    #[allow(clippy::too_many_lines)] // one Welcome, read top to bottom
     async fn open_welcome(
         &self,
         rt: &mut Rt,
@@ -3178,7 +3209,9 @@ impl MlsWire {
                 // stated does not stand, Kernel 0.6.22 `Stands::core`).
                 let mut state = self.room_state(rt, room).await;
                 state.trees.insert(w.commit, candidate.joined_tree());
-                self.present_joined(rt, &candidate, &mut state).await;
+                if let Some(wait) = self.present_joined(rt, &candidate, &mut state).await {
+                    return wait;
+                }
                 if let Some(read) = self.welcome_not_counted(w, &state).await {
                     return read;
                 }

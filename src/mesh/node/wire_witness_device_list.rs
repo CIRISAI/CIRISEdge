@@ -659,7 +659,7 @@ async fn device_list_leaves_an_older_node_alone_after_one_refusal() {
     learn(&w.phone, &w.contact);
     mc.want_peer(&w.phone.me).await.unwrap();
     eventually("each refused once", || async {
-        no_asks.asks().len() == 1 && no_notices.asks().len() == 1
+        !no_asks.asks().is_empty() && !no_notices.asks().is_empty()
     })
     .await;
     assert!(decode_ask(&no_asks.asks()[0]).is_some());
@@ -670,9 +670,13 @@ async fn device_list_leaves_an_older_node_alone_after_one_refusal() {
     mc.store_changed();
     tokio::time::sleep(Duration::from_secs(33)).await;
     assert!(reads() > read, "the row lacking was read");
+    // Once per link: where both ends dialled at once, the link that stays is
+    // a new one and is asked once more.
+    let links = 1 + total(&mc, "mesh_link_superseded");
+    let links = usize::try_from(links).unwrap();
     assert_eq!(
         (no_asks.asks().len(), no_notices.asks().len()),
-        (1, 1),
+        (links, links),
         "{:#?}\n{:#?}",
         mp.metrics_totals(),
         mc.metrics_totals()
