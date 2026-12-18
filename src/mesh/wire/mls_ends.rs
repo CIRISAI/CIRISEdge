@@ -595,6 +595,17 @@ impl MlsWire {
         if self.own_leaf_over(rt, &room, &plan, want.renew.is_some()) {
             return Ok(false);
         }
+        // A lapsed leaf signs exactly the Update that replaces it (CC 5.1):
+        // nothing else rides on it. What else is owed is this device's next
+        // Commit, made with the renewed leaf.
+        let mut plan = plan;
+        let update_alone = plan.mine == Some(MlsEndHow::Lapsed) && want.renew.is_some();
+        if update_alone {
+            plan.gone.clear();
+            plan.adds.clear();
+            plan.answers.clear();
+            plan.follows.clear();
+        }
         let me = seat_device(rt, &room);
         let mut remove = plan.gone.clone();
         // A Commit stands only where it realises every removal in its roster
@@ -613,6 +624,9 @@ impl MlsWire {
             }
         }
         remove.retain(|d| me.as_ref() != Some(d));
+        if update_alone {
+            remove.clear();
+        }
         if plan.dropped || (remove.is_empty() && plan.adds.is_empty() && want.renew.is_none()) {
             return Ok(false);
         }
