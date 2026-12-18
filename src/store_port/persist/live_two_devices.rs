@@ -104,13 +104,19 @@ impl TwoDevices {
         let plan = plan_file(&sid, &bytes, DEFAULT_CHUNK_BYTES, Some(&key)).expect("a plan");
         let whole: [u8; 32] = sha2::Sha256::digest(&bytes).into();
         let digest = format!("sha256:{}", hex::encode(whole));
+        // The size the row states is the size of what is stored at its
+        // address: one blob is the bytes themselves; a stream is the plan's.
+        let size = match kept {
+            Kept::OneBlob => bytes.len() as u64,
+            Kept::Chunks => plan.size,
+        };
         let blind = file_row(
             &by.pen,
             match kept {
                 Kept::OneBlob => ProduceAddress::Digest(&digest),
                 Kept::Chunks => ProduceAddress::Stream(&sid),
             },
-            plan.size,
+            size,
             None,
             &FileBody::Private {
                 epoch: 0,
@@ -181,7 +187,7 @@ impl TwoDevices {
         let mut made = Self {
             file,
             kept,
-            size: plan.size,
+            size,
             digests,
             receipts: Vec::new(),
             room,
