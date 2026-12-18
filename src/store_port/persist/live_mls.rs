@@ -1615,12 +1615,11 @@ async fn mls_rows_a_persons_keys_name_their_roster_head_and_speak_for_the_person
 }
 
 /// W2, the plant: the second device's rows with the voice omitted. Persist
-/// reads each as its person's (a key on a list speaks only as that person,
-/// persist 63.1), and the door reads its vouch as not in force
-/// (`leaf_vouch_absent`, CC 5.1 P5:93): a vouch still names its place. Would
-/// catch: a reader that takes the `iss` a row states for who it speaks for.
+/// reads each as its person's: a key on a list speaks only as that person
+/// (persist 63.1), so its vouch reads at the door. Would catch: a reader that
+/// takes the `iss` a row states for who it speaks for.
 #[tokio::test]
-async fn mls_rows_a_roster_keys_row_with_no_voice_speaks_for_no_party() {
+async fn mls_rows_a_roster_keys_row_with_no_voice_speaks_for_its_person() {
     use crate::rooms::mls::leaf::{DoorAt, DoorRead};
     use ciris_persist::federation::erasable::{BlindDraft, DisclosureSet};
     use ciris_verify_core::edition2::leaf_vouch::LeafVouchRefusal;
@@ -1664,11 +1663,11 @@ async fn mls_rows_a_roster_keys_row_with_no_voice_speaks_for_no_party() {
     // a row that names no voice is still the person's.
     let spoke = w.p.store.mls_row_voice(&row).await.unwrap();
     assert_eq!(spoke, MlsRead::Answer(Some(w.a.key.clone())), "{spoke:?}");
+    // So its vouch is the person's and in force.
     let door = door_at(&w, t);
-    assert_eq!(
-        read_at(&door, &st, DoorAt::Now).await.unwrap_err(),
-        DoorRead::Refused(LeafVouchRefusal::Absent)
-    );
+    read_at(&door, &st, DoorAt::Now)
+        .await
+        .expect("the person's vouch reads");
 }
 
 /// W2 (formal `leaf_vouch`, an agent's leaf): an agent key is in no roster:
