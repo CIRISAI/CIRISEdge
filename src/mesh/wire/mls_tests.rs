@@ -110,6 +110,9 @@ pub(crate) struct Ledger {
     named_rows: BTreeSet<[u8; 32]>,
     /// The rows beside the heads that the roster's heads were last read over.
     read_over: BTreeSet<[u8; 32]>,
+    /// `read_over` as it stood when the last Commit was drafted: a later
+    /// round's reading for another add does not stand in for it.
+    read_for_commit: BTreeSet<[u8; 32]>,
     /// Members the heads seat only where the Commit names a package of this device
     /// (its past holds what seats them), by member.
     seated_by: BTreeMap<String, String>,
@@ -548,6 +551,7 @@ impl StorePort for Store {
         {
             let mut l = self.ledger.lock().unwrap();
             l.named_heads.push(named);
+            l.read_for_commit = l.read_over.clone();
             l.named_rows = req
                 .prev
                 .iter()
@@ -1356,7 +1360,7 @@ impl World {
     /// those the last drafted Commit names.
     pub(crate) fn last_pasts(&self) -> (BTreeSet<[u8; 32]>, BTreeSet<[u8; 32]>) {
         let l = self.ledger.lock().unwrap();
-        (l.read_over.clone(), l.named_rows.clone())
+        (l.read_for_commit.clone(), l.named_rows.clone())
     }
 
     /// The heads seat `member` only for a Commit that names a package of `device`.
