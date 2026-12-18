@@ -80,7 +80,9 @@ const GEN: u64 = 0;
 fn room_voice<'a>(v: &MlsVoice, vd: Option<&'a [u8; 32]>) -> RoomVoice<'a> {
     match (v, vd) {
         (MlsVoice::Private(_), Some(h)) => RoomVoice::Private(h),
-        (MlsVoice::Roster(_), Some(h)) => RoomVoice::Roster(h),
+        // The answers its place landed through are not cited yet: a place that
+        // landed by a window is read as at its own past only (CIRISEdge#1168).
+        (MlsVoice::Roster(_), Some(h)) => RoomVoice::Roster(h, &[]),
         _ => RoomVoice::Public,
     }
 }
@@ -172,7 +174,13 @@ impl PersistStore {
         let dir = self.dir();
         // Not `party::bound_identity`: it reads a seat that waits on a row as
         // no seat, and the key would then sign as itself.
-        let identity = match ciris_persist::ask::seats::person_of_key(dir.as_ref(), &key).await {
+        let identity = match ciris_persist::ask::seats::person_of_key(
+            dir.as_ref(),
+            &key,
+            ciris_persist::ask::seats::Reader::Everyone,
+        )
+        .await
+        {
             Ok(person) => person.unwrap_or_else(|| key.clone()),
             // No roster read here decides the key: it signs as itself.
             Err(AskError::Undecided { .. } | AskError::UndecidedAt { .. }) => key.clone(),
@@ -183,7 +191,7 @@ impl PersistStore {
             .mls_signer_voice(&key)
             .await
             .map_err(unavailable)?
-            .map(|r| RowId(r.0));
+            .map(|r| RowId(r.head));
         Ok(MlsSignerSeat { identity, head })
     }
 
@@ -808,9 +816,14 @@ impl PersistStore {
         if !matches!(first, Err(MlsDoorRead::Waits)) || device == stated.iss {
             return Ok(first);
         }
-        let devices = devices_of(dir.as_ref(), &stated.iss, true)
-            .await
-            .map_err(unavailable)?;
+        let devices = devices_of(
+            dir.as_ref(),
+            &stated.iss,
+            true,
+            ciris_persist::ask::seats::Reader::Everyone,
+        )
+        .await
+        .map_err(unavailable)?;
         for occurrence in devices
             .iter()
             .filter(|d| d.key == device)

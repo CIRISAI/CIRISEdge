@@ -984,7 +984,16 @@ impl PersistStore {
     ) -> Result<RoomMember, PortError> {
         use ciris_persist::ask::seats::{room_member, AskError, Member};
         let dir = self.dir();
-        match room_member(dir.as_ref(), room, *key).await {
+        // This device's own reading (CC 2.7.9): its later rows close older heads for it.
+        let own = self.reported_keys();
+        match room_member(
+            dir.as_ref(),
+            room,
+            *key,
+            ciris_persist::ask::seats::Reader::of_keys(own.as_ref()),
+        )
+        .await
+        {
             Ok(Member::Member {
                 identity,
                 verifying_key,
@@ -1101,6 +1110,17 @@ impl PersistStore {
             )),
             Err(AskError::Directory(d)) => Err(port_error(&d)),
             Err(other) => Err(PortError::Unavailable(format!("node_member: {other}"))),
+        }
+    }
+
+    /// The keys the host reported this device holds, for a reading of this
+    /// device's own: [`ciris_persist::ask::seats::Reader::of_keys`] reads one
+    /// key as this device and anything else as everyone's. The one place a
+    /// reader is chosen; what is owed to others is read as everyone's.
+    fn reported_keys(&self) -> Option<std::collections::BTreeSet<String>> {
+        match self.engine.local_device_keys() {
+            ciris_persist::LocalDeviceKeys::Told(k) => Some(k),
+            ciris_persist::LocalDeviceKeys::NeverTold => None,
         }
     }
 
@@ -2470,6 +2490,8 @@ impl StorePort for PersistStore {
             .await
             .map_err(|e| PortError::Unavailable(format!("own_owner_rows: node key: {e}")))?;
         let dir = self.dir();
+        // This device's own reading (CC 2.7.9): its later rows close older heads for it.
+        let own = self.reported_keys();
         // The node's own owner binding, read over the store's rows about the
         // node: the newest live one.
         let heads = owner_heads(dir.as_ref(), &node)
@@ -2478,10 +2500,15 @@ impl StorePort for PersistStore {
         let Some(row) = heads.head else {
             return Ok(None);
         };
-        let Some(owner) = owner_reading(dir.as_ref(), &node, std::slice::from_ref(&row))
-            .await
-            .map_err(|e| PortError::Unavailable(format!("own_owner_rows: {e}")))?
-            .owner
+        let Some(owner) = owner_reading(
+            dir.as_ref(),
+            &node,
+            std::slice::from_ref(&row),
+            ciris_persist::ask::seats::Reader::of_keys(own.as_ref()),
+        )
+        .await
+        .map_err(|e| PortError::Unavailable(format!("own_owner_rows: {e}")))?
+        .owner
         else {
             return Ok(None);
         };
@@ -2508,9 +2535,14 @@ impl StorePort for PersistStore {
         // The person's live device occurrence on this node: the one a contact
         // seals to. This node's own key first; else every live device of the
         // person that carries the room-binding key.
-        let devices = devices_of(dir.as_ref(), &nob_owner, false)
-            .await
-            .map_err(|e| PortError::Unavailable(format!("own_owner_rows: devices: {e}")))?;
+        let devices = devices_of(
+            dir.as_ref(),
+            &nob_owner,
+            false,
+            ciris_persist::ask::seats::Reader::of_keys(own.as_ref()),
+        )
+        .await
+        .map_err(|e| PortError::Unavailable(format!("own_owner_rows: devices: {e}")))?;
         let sealable: Vec<_> = devices
             .iter()
             .filter(|d| d.live && d.room_binding_xwing_pubkey.is_some())
@@ -2705,6 +2737,8 @@ impl StorePort for PersistStore {
                 })?,
             };
         let dir = self.dir();
+        // This device's own reading (CC 2.7.9): its later rows close older heads for it.
+        let own = self.reported_keys();
         let mut names: Vec<Arc<str>> = vec![Arc::from(node.as_str())];
         let add = |k: &str, names: &mut Vec<Arc<str>>| {
             if !k.is_empty() && !names.iter().any(|x| x.as_ref() == k) {
@@ -2723,7 +2757,14 @@ impl StorePort for PersistStore {
         match owner_heads(dir.as_ref(), &node).await {
             Ok(h) => {
                 if let Some(row) = h.head {
-                    match owner_reading(dir.as_ref(), &node, std::slice::from_ref(&row)).await {
+                    match owner_reading(
+                        dir.as_ref(),
+                        &node,
+                        std::slice::from_ref(&row),
+                        ciris_persist::ask::seats::Reader::of_keys(own.as_ref()),
+                    )
+                    .await
+                    {
                         Ok(o) => {
                             if let Some(owner) = o.owner {
                                 add(&owner, &mut names);
@@ -2737,7 +2778,13 @@ impl StorePort for PersistStore {
         }
         let mut persons: Vec<String> = Vec::new();
         for k in names.clone() {
-            match person_of_key(dir.as_ref(), &k.to_string()).await {
+            match person_of_key(
+                dir.as_ref(),
+                &k.to_string(),
+                ciris_persist::ask::seats::Reader::of_keys(own.as_ref()),
+            )
+            .await
+            {
                 Ok(Some(p)) => {
                     add(&p, &mut names);
                     if !persons.contains(&p) {
@@ -2749,7 +2796,14 @@ impl StorePort for PersistStore {
             }
         }
         for p in persons {
-            match devices_of(dir.as_ref(), &p, false).await {
+            match devices_of(
+                dir.as_ref(),
+                &p,
+                false,
+                ciris_persist::ask::seats::Reader::of_keys(own.as_ref()),
+            )
+            .await
+            {
                 Ok(ds) => {
                     for d in ds.iter().filter(|d| d.live) {
                         add(&d.key, &mut names);

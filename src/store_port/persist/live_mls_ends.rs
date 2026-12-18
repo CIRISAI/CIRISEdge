@@ -226,6 +226,7 @@ async fn end_device(w: &World, d: &RealNode) {
             revoked_after_ms: None,
             placement: GrantPlacement::Federation,
             trusted_through: &[],
+            cites: &[],
             asserted_at_ms: at,
         },
     )

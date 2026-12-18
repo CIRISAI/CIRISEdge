@@ -1805,8 +1805,13 @@ async fn persist_adapter_an_owner_reading_that_waits_is_a_wait_never_corrupt() {
     // #1327): it waits, never a fault (#1079). No port verb reaches it here:
     // `node_answers_for` answers a node-typed key (A's) No before it reads
     // any owner, so persist's own reading is asked, the binding by id.
-    let owner =
-        ciris_persist::ask::seats::owner_reading(dir.as_ref(), &c.key, &[binding_row]).await;
+    let owner = ciris_persist::ask::seats::owner_reading(
+        dir.as_ref(),
+        &c.key,
+        &[binding_row],
+        ciris_persist::ask::seats::Reader::Everyone,
+    )
+    .await;
     println!(
         "owner reading of C, owner voice missing -> {:?}",
         owner.as_ref().map(|r| &r.owner)
@@ -1836,9 +1841,14 @@ async fn persist_adapter_an_owner_reading_that_waits_is_a_wait_never_corrupt() {
     println!("owner voice put -> {out:?}");
     // The owner reading no longer waits. It names no federation owner: an
     // in-room binding owns C inside the room only.
-    let owner = ciris_persist::ask::seats::owner_reading(dir.as_ref(), &c.key, &[binding_row])
-        .await
-        .expect("the owner reading answers, no longer a wait");
+    let owner = ciris_persist::ask::seats::owner_reading(
+        dir.as_ref(),
+        &c.key,
+        &[binding_row],
+        ciris_persist::ask::seats::Reader::Everyone,
+    )
+    .await
+    .expect("the owner reading answers, no longer a wait");
     println!("owner reading of C, both voices -> {:?}", owner.owner);
     assert_eq!(
         a.store.may_receive(&peer_c, &id).await.expect("an answer"),

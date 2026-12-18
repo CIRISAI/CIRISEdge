@@ -360,6 +360,7 @@ async fn publish_route_with(
     let asserted = now_ms();
     let opts = BindOptions {
         asserted_at_ms: asserted,
+        cites: Vec::new(),
         valid_until_ms,
         extra: vec![(
             "transport_destination",

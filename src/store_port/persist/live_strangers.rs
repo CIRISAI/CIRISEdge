@@ -164,6 +164,7 @@ impl Town {
             head: &self.head.0,
             // P has one key, so its own list begins and ends at its record.
             voice: &row(&self.keys[1]).0,
+            voice_cites: &[],
             trusted_through: &[],
         };
         let at = self.base + 3_000;
@@ -248,6 +249,7 @@ fn revocation(key: &str) -> KeyRevocation<'_> {
         revoked_after_ms: None,
         placement: GrantPlacement::Federation,
         trusted_through: &[],
+        cites: &[],
         asserted_at_ms: now_ms(),
     }
 }

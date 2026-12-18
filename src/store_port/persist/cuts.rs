@@ -194,7 +194,13 @@ impl PersistStore {
     /// The person `key` is a key of. A reading that waits on rows not held
     /// says none.
     async fn person(&self, key: &str) -> Result<Option<String>, PortError> {
-        match person_of_key(self.dir().as_ref(), &key.to_owned()).await {
+        match person_of_key(
+            self.dir().as_ref(),
+            &key.to_owned(),
+            ciris_persist::ask::seats::Reader::Everyone,
+        )
+        .await
+        {
             Ok(p) => Ok(p),
             Err(AskError::Directory(d)) => Err(port_error(&d)),
             Err(_) => Ok(None),
@@ -213,7 +219,14 @@ impl PersistStore {
         if bindings.is_empty() {
             return Ok(OwnerReading::default());
         }
-        match owner_reading(dir.as_ref(), &key.to_owned(), &bindings).await {
+        match owner_reading(
+            dir.as_ref(),
+            &key.to_owned(),
+            &bindings,
+            ciris_persist::ask::seats::Reader::Everyone,
+        )
+        .await
+        {
             Ok(o) => Ok(o),
             Err(AskError::Directory(d)) => Err(port_error(&d)),
             Err(_) => Ok(OwnerReading::default()),
@@ -226,7 +239,14 @@ impl PersistStore {
         let Some(thumb) = peer_thumbprint(&PeerRef::new(key)) else {
             return Ok(None);
         };
-        match room_member(self.dir().as_ref(), room, thumb).await {
+        match room_member(
+            self.dir().as_ref(),
+            room,
+            thumb,
+            ciris_persist::ask::seats::Reader::Everyone,
+        )
+        .await
+        {
             Ok(Member::Member { identity, .. }) => Ok(Some(identity)),
             Err(AskError::Directory(d)) => Err(port_error(&d)),
             Ok(_) | Err(_) => Ok(None),
