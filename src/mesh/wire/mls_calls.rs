@@ -1182,7 +1182,12 @@ impl MlsWire {
             .filter(|l| owed.contains(&*l.member))
             .map(|l| Arc::clone(&l.member))
             .collect();
+        // What the call's key set was and became (epochs only, never a key),
+        // logged when it changes: the media side opens a frame only with a seed
+        // of the epoch and commit it was sealed at (CIRISEdge#1180).
+        let mut seeds_moved: Option<(Vec<u64>, Vec<u64>, bool)> = None;
         c.view.send_if_modified(|v| {
+            let before: Vec<u64> = v.seeds.iter().map(|s| s.epoch).collect();
             let mut news = v.state != state
                 || v.behind != behind
                 || v.epoch != epoch
@@ -1220,8 +1225,33 @@ impl MlsWire {
                 v.seeds.truncate(CALL_SEEDS);
                 news = true;
             }
+            let after: Vec<u64> = v.seeds.iter().map(|s| s.epoch).collect();
+            if after != before {
+                seeds_moved = Some((before, after, stands));
+            }
             news
         });
+        if let Some(moved) = seeds_moved {
+            log_seeds_moved(&call, epoch, head, moved);
+        }
         Ok(())
     }
+}
+
+/// The info line for a call whose key seeds changed (epochs only, never a key).
+fn log_seeds_moved(
+    call: &CallId,
+    epoch: u64,
+    head: Option<[u8; 32]>,
+    (before, after, stands): (Vec<u64>, Vec<u64>, bool),
+) {
+    tracing::info!(
+        call = %hex::encode(&call.0[..6]),
+        epoch,
+        head = %head.map(|h| hex::encode(&h[..6])).unwrap_or_default(),
+        stands,
+        seeds_before = ?before,
+        seeds_after = ?after,
+        "mls call: the call's key seeds changed"
+    );
 }
