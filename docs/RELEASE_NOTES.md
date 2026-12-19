@@ -1,5 +1,14 @@
 # CIRISEdge Release Notes
 
+# v47.5.1: persist v63.2.1
+
+47.5.1 is 47.5.0 with persist moved to **v63.2.1**, which reads two first key records of one owner
+key as one founding: a person registered twice keeps a decided self roster, so owner reads and room
+mail no longer stall. It also carries the fixes made on main after the 47.5.0 tag: the persist
+adapter reads this node's device list and the lists it lacks (#1178, contacts get lists once persist
+63.3 lands), and doc corrections. CIRISVerify v25.0.0, leviculum v0.34.0+ciris.7 and the Kernel
+(0.7.14) are unchanged. No wire change, no host API change, no store migration.
+
 # v47.5.0: calls on MLS groups, persist v63.2.0
 
 47.5.0 moves calls onto MLS groups (on by default), and the stack to **persist v63.2.0**
