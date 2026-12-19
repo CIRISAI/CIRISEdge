@@ -1091,6 +1091,13 @@ pub struct PeerSession {
     reask_fruitless: u32,
     /// Whether the pass in progress turned an id to `Yes`.
     reask_found: bool,
+    /// When the last re-walk of the whole feed for an overflowed withheld set
+    /// began. Re-walks are spaced on the repeating-pass clock, not the
+    /// re-ask clock: one reads the whole feed (#1182).
+    rewalk_last_ms: Option<u64>,
+    /// Re-walks in a row; each doubles the gap before the next, from
+    /// `readvertise_ms` up to `readvertise_max_ms`.
+    rewalk_runs: u32,
     /// When a wanted row last arrived on this link: a want is late only when
     /// the peer has sent no wanted row for the want timeout.
     last_row_ms: u64,
@@ -1173,6 +1180,8 @@ pub struct KeptSession {
     reask_last_ms: Option<u64>,
     reask_fruitless: u32,
     reask_found: bool,
+    rewalk_last_ms: Option<u64>,
+    rewalk_runs: u32,
     last_row_ms: u64,
     change_gen: u64,
     next_batch: u64,
@@ -1275,6 +1284,8 @@ impl PeerSession {
             reask_last_ms: None,
             reask_fruitless: 0,
             reask_found: false,
+            rewalk_last_ms: None,
+            rewalk_runs: 0,
             last_row_ms: 0,
             asks: BTreeMap::new(),
             change_gen: 0,
@@ -1399,6 +1410,8 @@ impl PeerSession {
             reask_last_ms,
             reask_fruitless,
             reask_found,
+            rewalk_last_ms,
+            rewalk_runs,
             last_row_ms,
             asks: _,
             change_gen,
@@ -1469,6 +1482,8 @@ impl PeerSession {
             reask_last_ms: *reask_last_ms,
             reask_fruitless: *reask_fruitless,
             reask_found: *reask_found,
+            rewalk_last_ms: *rewalk_last_ms,
+            rewalk_runs: *rewalk_runs,
             last_row_ms: *last_row_ms,
             change_gen: *change_gen,
             next_batch: *next_batch,
@@ -1518,6 +1533,8 @@ impl PeerSession {
             reask_last_ms,
             reask_fruitless,
             reask_found,
+            rewalk_last_ms,
+            rewalk_runs,
             last_row_ms,
             change_gen,
             next_batch,
@@ -1563,6 +1580,8 @@ impl PeerSession {
         s.reask_last_ms = reask_last_ms;
         s.reask_fruitless = reask_fruitless;
         s.reask_found = reask_found;
+        s.rewalk_last_ms = rewalk_last_ms;
+        s.rewalk_runs = rewalk_runs;
         s.last_row_ms = last_row_ms;
         s.change_gen = change_gen;
         s.next_batch = next_batch;
@@ -2716,7 +2735,10 @@ impl PeerSession {
         {
             return;
         }
-        let rewalk = self.withheld_overflow;
+        // An overflowed set is re-walked only when a re-walk is due; until
+        // then the ids it still holds are asked again as usual, and the
+        // overflow waits for its re-walk (#1182).
+        let rewalk = self.withheld_overflow && self.rewalk_due();
         if rewalk && (self.page.is_some() || self.feed_inflight) {
             return;
         }
@@ -2725,6 +2747,8 @@ impl PeerSession {
         count(a, TOKEN_ADVERTISE_REASK_PASS);
         if rewalk {
             self.withheld_overflow = false;
+            self.rewalk_last_ms = Some(self.now);
+            self.rewalk_runs = self.rewalk_runs.saturating_add(1);
             count(a, TOKEN_ADVERTISE_REASK_REWALK);
             let from = self.readv_from;
             self.rewind(from, a);
@@ -2736,8 +2760,32 @@ impl PeerSession {
         for w in self.withheld.values_mut() {
             w.state = ReaskState::Queued;
         }
+        // The overflow still owes its re-walk: keep it owed, so it begins
+        // when due even if no further change comes.
+        if self.withheld_overflow {
+            self.reask_wanted = true;
+        }
         self.reask_found = false;
         self.reask_active = true;
+    }
+
+    /// Whether a re-walk of the whole feed may begin now: `readvertise_ms`
+    /// after the last one, doubled for each in a row, up to
+    /// `readvertise_max_ms`. After a quiet time of twice the top the gap
+    /// starts again from the shortest.
+    fn rewalk_due(&mut self) -> bool {
+        let Some(last) = self.rewalk_last_ms else {
+            return true;
+        };
+        let min = self.cfg.readvertise_ms.max(1);
+        let top = self.cfg.readvertise_max_ms.max(min);
+        let since = self.now.saturating_sub(last);
+        if since >= top.saturating_mul(2) {
+            self.rewalk_runs = 0;
+            return true;
+        }
+        let shift = self.rewalk_runs.saturating_sub(1).min(20);
+        since >= min.saturating_mul(1u64 << shift).min(top)
     }
 
     /// The gap the next re-ask pass waits after the last one began:
@@ -7451,6 +7499,51 @@ mod tests {
     #[test]
     fn fifteen_hundred_withheld_rows_all_come_back_after_a_trigger() {
         overflow_case(1_500, ReplicateConfig::default().max_withheld);
+    }
+
+    /// Catches #1182: with an overflowed withheld set and fresh class 1 rows
+    /// arriving every second, each re-ask was a whole-feed re-walk on the
+    /// re-ask clock (one per 30 s at its top). Re-walks are now spaced on the
+    /// repeating-pass clock, doubling, so twelve minutes see a handful.
+    #[test]
+    fn an_overflowed_set_under_a_stream_of_fresh_rows_is_re_walked_a_handful_of_times() {
+        let count = 1_500u32;
+        let mut st = Script {
+            items: (1..=count).map(|n| item32(n, 2)).collect(),
+            no: (1..=count).map(|n| item32(n, 2).statement_id).collect(),
+        };
+        let mut s = PeerSession::new(peer_a(), ReplicateConfig::default());
+        let acts = st.up(&mut s, 0);
+        assert!(tally(&acts, TOKEN_ADVERTISE_WITHHELD_DROPPED) > 0);
+        let mut rewalks = 0u64;
+        let mut fresh = count;
+        for sec in 1..=720u64 {
+            fresh += 1;
+            st.items.push(item32(fresh, 1));
+            let acts = st.tick(&mut s, sec * 1_000);
+            rewalks += tally(&acts, TOKEN_ADVERTISE_REASK_REWALK);
+            let acts = st.changed(&mut s);
+            rewalks += tally(&acts, TOKEN_ADVERTISE_REASK_REWALK);
+            let acts = st.tick(&mut s, sec * 1_000 + 500);
+            rewalks += tally(&acts, TOKEN_ADVERTISE_REASK_REWALK);
+        }
+        // 30 s, then 60, 120, 240 and 480 s apart (the top is 600 s).
+        assert!((1..=6).contains(&rewalks), "re-walks in 12 min: {rewalks}");
+        // A row that turns Yes is still found: by the next re-walk.
+        st.no.clear();
+        let mut found = false;
+        for sec in 721..=2_000u64 {
+            fresh += 1;
+            st.items.push(item32(fresh, 1));
+            let mut acts = st.tick(&mut s, sec * 1_000);
+            acts.extend(st.changed(&mut s));
+            acts.extend(st.tick(&mut s, sec * 1_000 + 500));
+            if have_ids(&acts).contains(&item32(1, 2).statement_id) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "the first withheld row came back once allowed");
     }
 
     /// And within the bound no re-walk is made: the set alone answers.
