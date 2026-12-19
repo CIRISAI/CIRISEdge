@@ -2,6 +2,23 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.5.2
+
+### Fixed
+- **A seat no longer re-reads its whole feed every 30 s per phone after a restart (#1182).** When more
+  rows answered No than a link's withheld set holds (1,024), each re-ask re-walked the whole feed.
+  Re-walks now wait the repeating-pass interval, doubling up to its top; the ids still held are
+  asked again meanwhile. A row that later turns Yes still comes back.
+- **A call joiner whose standing read waits reads the call's key (#1180).** A standing read that
+  answers Waiting is asked again 1 s later on the call's clock, instead of only on the next
+  change.
+- **A host waiting for a call frame is told when the call ends.** `next_frame` returns `None` once
+  the call's driver has ended, even if the host was already waiting.
+
+### Added
+- An INFO line when a call's key seeds change (`mls call: the call's key seeds changed`), with the
+  call, epoch, head and counts.
+
 ## 47.5.1
 
 ### Changed

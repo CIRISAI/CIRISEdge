@@ -1,5 +1,14 @@
 # CIRISEdge Release Notes
 
+# v47.5.2: three fixes on 47.5.1
+
+47.5.2 is 47.5.1 with three fixes. A seat whose peers' owners have just become decidable no longer
+re-reads its whole feed for every phone link every 30 s while fresh rows arrive (#1182). A call
+joiner whose standing read waits is asked again on the call's clock and reads the key (#1180). A
+host waiting in `next_frame` is told when the call ends. persist v63.2.1, CIRISVerify v25.0.0,
+leviculum v0.34.0+ciris.7 and the Kernel (0.7.14) are unchanged. No wire change, no host API
+change, no store migration.
+
 # v47.5.1: persist v63.2.1
 
 47.5.1 is 47.5.0 with persist moved to **v63.2.1**, which reads two first key records of one owner

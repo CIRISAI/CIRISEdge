@@ -1,4 +1,8 @@
-# CIRIS Edge 47.5.1: the features it has, and where each stands
+# CIRIS Edge 47.5.2: the features it has, and where each stands
+
+**47.5.2** is 47.5.1 with three fixes: a seat re-walks its feed for an overflowed withheld set only
+on the repeating-pass clock (#1182); a call joiner whose standing read waits reads the key (#1180);
+a host waiting for a call frame is told when the call ends.
 
 **47.5.1** (persist v63.2.1; 47.5.0 was on v63.2.0; CIRISKernel kernel-v0.7.14, CIRISVerify v25.0.0, leviculum
 v0.34.0+ciris.7). The section "What 47.5.0 changes" was checked against the 47.5.0 tree and its
