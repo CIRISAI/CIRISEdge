@@ -2,6 +2,20 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.5.1
+
+### Changed
+- **persist v63.2.1** (CIRISKernel kernel-v0.7.14, unchanged). Two first key records of one owner key
+  are read as one founding, so a person whose key was registered twice is no longer left with an
+  undecided self roster (no owner reads, room mail waiting). No store migration.
+- The persist adapter reads this node's own device list (`own_list_mark`) and the device lists it
+  lacks (`lists_missing_here`). Contacts still receive no device list on the real store until
+  persist 63.3 connects the delivery rule (#1178).
+
+### Fixed
+- Public docs no longer link to private items (`cargo doc -D warnings`).
+- docs/FEATURES.md: device lists reach contacts on the in-memory store only (#1178); #1176 named.
+
 ## 47.5.0
 
 ### Changed

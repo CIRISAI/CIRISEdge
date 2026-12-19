@@ -1,6 +1,6 @@
-# CIRIS Edge 47.5.0: the features it has, and where each stands
+# CIRIS Edge 47.5.1: the features it has, and where each stands
 
-**47.5.0** (persist v63.2.0, CIRISKernel kernel-v0.7.14, CIRISVerify v25.0.0, leviculum
+**47.5.1** (persist v63.2.1; 47.5.0 was on v63.2.0; CIRISKernel kernel-v0.7.14, CIRISVerify v25.0.0, leviculum
 v0.34.0+ciris.7). The section "What 47.5.0 changes" was checked against the 47.5.0 tree and its
 tests on 2026-12-18. The sections after it were read at 47.0.1 (`8cd839c2`) and are kept for
 what did not change; where they and the 47.5.0 section disagree, the 47.5.0 section holds.
