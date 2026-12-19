@@ -82,6 +82,9 @@ pub(crate) struct Ledger {
     wait_commits: usize,
     /// KeyPackage rows the double answers `Waiting` to, by count.
     wait_packages: usize,
+    /// Standing reads the double answers `Waits` to, by count (a store read
+    /// that waits once, as a busy store can).
+    wait_standing: usize,
     /// Store reads the runtime made (Welcomes, Commits, KeyPackages).
     pub(crate) reads: u64,
     /// The statement bytes of every vouch row put, and its row: a node's door
@@ -860,6 +863,13 @@ impl StorePort for Store {
         commit: &RowId,
         trees: MlsTrees<'_>,
     ) -> Result<MlsRead<bool>, PortError> {
+        {
+            let mut l = self.ledger.lock().unwrap();
+            if l.wait_standing > 0 {
+                l.wait_standing -= 1;
+                return Ok(MlsRead::Waits(*commit));
+            }
+        }
         Ok(self.stands(commit, trees))
     }
 
@@ -1367,6 +1377,11 @@ impl World {
     pub(crate) fn seated_by_package_of(&self, member: &str, device: &str) {
         let mut l = self.ledger.lock().unwrap();
         l.seated_by.insert(member.to_owned(), device.to_owned());
+    }
+
+    /// The next `n` standing reads, by any node, wait.
+    pub(crate) fn standing_waits(&self, n: usize) {
+        self.ledger.lock().unwrap().wait_standing = n;
     }
 
     /// The roster head `row` does not seat `members`.

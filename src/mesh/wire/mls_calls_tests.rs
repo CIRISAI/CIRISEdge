@@ -110,6 +110,41 @@ async fn call_a_two_node_group_forms_over_rows_with_no_chat_group() {
     assert_eq!(a.wire.counted(MLS_CALL_GROUP_STARTED), 1);
 }
 
+/// CIRISEdge#1180: a joiner whose standing read waits once, in a call where
+/// nothing in the store changes after, still reads the call's key: the read
+/// is asked again on the call's own clock, not only on a store change.
+///
+/// Would catch: a joiner left without a seed (frames reach it, it opens none)
+/// because its one standing read came back a wait under load.
+#[tokio::test]
+async fn call_a_joiner_whose_standing_read_waits_once_still_reads_the_key() {
+    let w = world();
+    w.seat_devices(&["alice", "bob"]);
+    let a = device(&w, "alice").await;
+    let va = a.wire.start_call_group(&room(), CALL, NOW).await.unwrap();
+    let b = device(&w, "bob").await;
+    let vb = b.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+    a.wire
+        .call_add(&room(), &CALL, member_of("bob"), "bob", 0)
+        .await
+        .unwrap();
+    a.tick(0).await;
+    assert!(seed_of(&va).is_some(), "the founder reads its key");
+    // Bob's read of his new head's standing waits once.
+    w.standing_waits(1);
+    b.tick(0).await;
+    assert_eq!(vb.borrow().state, CallGroupState::In);
+    // Nothing in the store changes from here: only the clocks move.
+    for now in [1_000, 2_000, 5_000, 10_000] {
+        b.wire.on_timer(now, NOW).await;
+    }
+    assert_eq!(
+        seed_of(&vb),
+        seed_of(&va),
+        "the joiner reads the key without a store change"
+    );
+}
+
 /// W6 witness: an Add and a Remove each advance the epoch on every node, and
 /// the removed member's leaf is gone as soon as the proposer holds the removal.
 ///

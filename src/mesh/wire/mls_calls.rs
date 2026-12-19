@@ -55,6 +55,10 @@ pub const MLS_CALL_REMOVAL_REALISED: &str = "mls_call_removal_realised";
 /// first four are through before T runs out for whoever held the removal when
 /// they did.
 pub const MLS_CALL_HOLD_BACK_MS: u64 = 500;
+/// A standing read of the call's head that came back a wait is asked again
+/// this long after, on the call's own clock (CIRISEdge#1180): a store that
+/// was busy for that read may change nothing after it.
+pub const MLS_CALL_STANDING_RETRY_MS: u64 = 1_000;
 /// Call groups no longer kept: the call ended, or the group was idle too long.
 pub const MLS_CALL_GROUP_FORGOTTEN: &str = "mls_call_group_forgotten";
 
@@ -134,6 +138,8 @@ pub(super) struct CallRt {
     checked: Option<(Option<GRowId>, Option<Vec<RowId>>)>,
     /// When a timer round next has something to do (patience).
     wake: Option<u64>,
+    /// When a standing read of the head that waited is asked again (patience).
+    standing_retry: Option<u64>,
     view: watch::Sender<CallGroupView>,
 }
 
@@ -1104,7 +1110,9 @@ impl MlsWire {
             .is_some_and(|r| !r.removals.is_empty() || r.ends.owes());
         self.standing.note_removal(&head, owed);
         let moved = Self::call_rt(rt, &room, call).is_some_and(|c| c.moved == Some(now));
-        if !(reads || moved) || !g.fork_heads().await.is_empty() {
+        let retry = Self::call_rt(rt, &room, call)
+            .is_some_and(|c| c.standing_retry.is_some_and(|at| at <= now));
+        if !(reads || moved || retry) || !g.fork_heads().await.is_empty() {
             return;
         }
         let mut state = self.room_state(rt, &room).await;
@@ -1128,6 +1136,21 @@ impl MlsWire {
             .is_err()
         {
             self.bump(MLS_WIRE_STORE_UNAVAILABLE);
+        }
+        // A wait, or a store that could not answer, is asked again on the
+        // call's clock: nothing in the store may change to ask it again.
+        let waits = matches!(
+            self.standing_of(g.group_ref(), &head),
+            StandingAnswer::Waits(_)
+        );
+        if let Some(c) = Self::call_rt(rt, &room, call) {
+            if waits {
+                let at = now.saturating_add(MLS_CALL_STANDING_RETRY_MS);
+                c.standing_retry = Some(at);
+                c.wake = Some(c.wake.map_or(at, |w| w.min(at)));
+            } else {
+                c.standing_retry = None;
+            }
         }
     }
 
