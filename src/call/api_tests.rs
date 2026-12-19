@@ -290,6 +290,32 @@ async fn a_publish_without_the_key_is_refused_by_name_and_end_stops_the_driver()
     assert!(a.call.next_frame().await.is_none());
 }
 
+/// Would catch a host task left parked on a call that ended: it waits for a
+/// frame before the end, and is told the call is over (None) once the driver
+/// stops, not left waiting for ever (the end wakes waiters before its
+/// receiver goes, so a woken waiter must read the end, not park again).
+#[tokio::test(start_paused = true)]
+async fn a_host_waiting_for_a_frame_is_told_when_the_call_ends() {
+    let keys = keys_for(&[2]);
+    let (mut a, da) = side("alice", keys);
+    let handle = tokio::spawn(da.run());
+    spawn_pacer(&a.call, a.pace_rx.take().unwrap());
+    let call = a.call.clone();
+    let waiter = tokio::spawn(async move { call.next_frame().await });
+    // Let the waiter park.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    a.call.end().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("the driver stops")
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("the waiter is told the call ended")
+        .unwrap();
+    assert!(got.is_none(), "no frame from an ended call");
+}
+
 // ====================================================== drops, stats, summary
 
 /// A control way out whose answer the test sets: 0 sends, 1 busy, 2 closed.
