@@ -1095,3 +1095,81 @@ async fn node_after_a_fetch_a_sealed_contact_request_reaches_bs_announced_node_a
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
+
+/// Would catch a fetch whose future the host drops mid-way leaving its
+/// identity marked under way: every later fetch of it from that target then
+/// answered "fetched, nothing new" without asking, until restart.
+#[tokio::test]
+async fn node_a_person_fetch_dropped_mid_way_leaves_the_identity_fetchable() {
+    let w = world().await;
+    let who = identity(31);
+    serve(&w.b, &who, basic(31)).await;
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let proceed = Arc::new(tokio::sync::Notify::new());
+    *w.ma
+        .sh
+        .offer_gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((reached.clone(), proceed.clone()));
+    {
+        let fetch = w.ma.fetch_person(w.b.dest, &w.b.kid, &who);
+        tokio::pin!(fetch);
+        tokio::select! {
+            _ = &mut fetch => panic!("the gate holds the fetch"),
+            () = reached.notified() => {}
+        }
+        // The host gives up on it here: the future is dropped.
+    }
+    let asked = w.b.store.person_asked().len();
+    let r = w.ma.fetch_person(w.b.dest, &w.b.kid, &who).await.unwrap();
+    assert!(fetched(&r).0 >= 1, "{r:?}");
+    assert!(
+        w.b.store.person_asked().len() > asked,
+        "the target is asked again"
+    );
+    assert_eq!(total(&w.ma, "mesh_person_rows_reask_suppressed"), 0);
+    done(w).await;
+}
+
+/// A handler that answers after a pause, so a request stays pending at the
+/// door while another comes.
+struct Slow(Arc<dyn RequestHandler>);
+
+#[async_trait]
+impl RequestHandler for Slow {
+    async fn handle(&self, req: IncomingRequest) -> (Status, Vec<u8>) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        self.0.handle(req).await
+    }
+}
+
+/// Would catch two fetches of different people from one target overlapping:
+/// the target's door holds one pending request per asker key and refuses the
+/// second as busy, and the asker waited out the person pace (a minute in a
+/// node) before asking again. They take turns now, and neither is paced.
+#[tokio::test]
+async fn node_two_person_fetches_to_one_target_take_turns_and_neither_is_paced() {
+    let w = world().await;
+    let (one, two) = (identity(32), identity(33));
+    serve(&w.b, &one, basic(32)).await;
+    serve(&w.b, &two, basic(33)).await;
+    w.mb.on_request(PERSON_ROWS_KIND, Arc::new(Slow(w.mb.person_rows_handler())));
+    let (r1, r2) = tokio::join!(
+        w.ma.fetch_person(w.b.dest, &w.b.kid, &one),
+        w.ma.fetch_person(w.b.dest, &w.b.kid, &two),
+    );
+    assert!(fetched(&r1.unwrap()).3);
+    assert!(fetched(&r2.unwrap()).3);
+    assert_eq!(
+        total(&w.ma, prow::TOKEN_PACED),
+        0,
+        "no fetch waited out the pace"
+    );
+    assert_eq!(
+        total(&w.mb, "mesh_request_person_rows_key_pending"),
+        0,
+        "the target refused nothing as pending"
+    );
+    done(w).await;
+}

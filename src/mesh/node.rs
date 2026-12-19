@@ -741,6 +741,60 @@ enum PersonMark {
     DoneAt(u64),
 }
 
+/// Clears a fetch's `InFlight` mark when the fetch ends without completing,
+/// including when its future is dropped.
+struct PersonMarkGuard<'a> {
+    sh: &'a Shared,
+    key: Option<([u8; 16], String)>,
+}
+
+impl PersonMarkGuard<'_> {
+    /// The fetch completed: the mark becomes `DoneAt(now)`.
+    fn done(&mut self, now: u64) {
+        if let Some(key) = self.key.take() {
+            self.sh
+                .person_fetches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, PersonMark::DoneAt(now));
+        }
+    }
+}
+
+impl Drop for PersonMarkGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.sh
+                .person_fetches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key);
+        }
+    }
+}
+
+impl Shared {
+    /// The turn this node's person fetches to `target` take one at a time.
+    fn person_turn(&self, target: [u8; 16]) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            self.person_turns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(target)
+                .or_default(),
+        )
+    }
+
+    /// Drop the turns no fetch holds or waits on, so the map stays as small
+    /// as the fetches under way.
+    fn forget_idle_person_turns(&self) {
+        self.person_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, t| Arc::strong_count(t) > 1);
+    }
+}
+
 struct Inner {
     links: HashMap<LinkHandle, LinkInfo>,
     /// One order for a link's keying and for the far end's first session
@@ -820,6 +874,11 @@ struct Shared {
     offers: Arc<OfferBook>,
     /// Person fetches under way or just done, by (target, identity).
     person_fetches: Mutex<HashMap<([u8; 16], String), PersonMark>>,
+    /// One turn per target for this node's person fetches: the target's door
+    /// holds one pending request per asker key and refuses a second as busy,
+    /// which the asker cannot tell from a rate refusal and would wait a
+    /// minute on. Two fetches to one target take turns instead.
+    person_turns: Mutex<HashMap<[u8; 16], Arc<tokio::sync::Mutex<()>>>>,
     /// Test only: a fetch that has an answer with ids it lacks signals
     /// `reached` and waits for `proceed` before it looks for a session, so a
     /// witness can take the session away at exactly that point.
@@ -1333,6 +1392,7 @@ impl Mesh {
             live_sessions: [AtomicU64::new(0), AtomicU64::new(0)],
             offers: OfferBook::new(),
             person_fetches: Mutex::new(HashMap::new()),
+            person_turns: Mutex::new(HashMap::new()),
             #[cfg(test)]
             offer_gate: Mutex::new(None),
             lane_tx: watch::channel(0).0,
@@ -6578,21 +6638,23 @@ impl MeshHandle {
             }
             m.insert(key.clone(), PersonMark::InFlight);
         }
+        // A host that drops this future mid-fetch must not leave the mark
+        // under way: every later fetch of this identity from this target
+        // would read as under way until restart.
+        let mut mark = PersonMarkGuard { sh, key: Some(key) };
         // Asked for: rows naming this identity are requested from now on
         // (CC 5.2), whichever link they arrive on.
         sh.offers.ask_about(identity);
-        let r = self
-            .person_fetch_inner(target, recipient_kid, identity, resume)
-            .await;
-        let done = matches!(&r, Ok(PersonFetch::Fetched { complete: true, .. }));
-        let mut m = sh
-            .person_fetches
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if done {
-            m.insert(key, PersonMark::DoneAt(sh.clock.now_ms()));
-        } else {
-            m.remove(&key);
+        let turn = sh.person_turn(target);
+        let r = {
+            let _turn = turn.lock().await;
+            self.person_fetch_inner(target, recipient_kid, identity, resume)
+                .await
+        };
+        drop(turn);
+        sh.forget_idle_person_turns();
+        if matches!(&r, Ok(PersonFetch::Fetched { complete: true, .. })) {
+            mark.done(sh.clock.now_ms());
         }
         r
     }
