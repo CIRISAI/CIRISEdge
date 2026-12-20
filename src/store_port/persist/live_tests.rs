@@ -1404,21 +1404,45 @@ async fn exchange_between(
     a_dials_b: bool,
     b_dials_a: bool,
 ) {
+    exchange_between_with(
+        a,
+        b,
+        net_seed,
+        a_dials_b,
+        b_dials_a,
+        crate::mesh::accord::AccordBundles::default(),
+    )
+    .await;
+}
+
+/// [`exchange_between`] with both nodes sending the bundles `bundles` allows.
+async fn exchange_between_with(
+    a: &RealNode,
+    b: &RealNode,
+    net_seed: u64,
+    a_dials_b: bool,
+    b_dials_a: bool,
+    bundles: crate::mesh::accord::AccordBundles,
+) {
     let net = MemNet::new(net_seed);
-    let ma = Mesh::start(mesh_config(
+    let mut ca = mesh_config(
         a,
         layer_of(&net, a),
         if a_dials_b { vec![b.dest] } else { vec![] },
-    ))
-    .await
-    .unwrap_or_else(|e| panic!("a start refused: {}", e.token()));
-    let mb = Mesh::start(mesh_config(
+    );
+    ca.wire.accord_bundles = bundles;
+    let ma = Mesh::start(ca)
+        .await
+        .unwrap_or_else(|e| panic!("a start refused: {}", e.token()));
+    let mut cb = mesh_config(
         b,
         layer_of(&net, b),
         if b_dials_a { vec![a.dest] } else { vec![] },
-    ))
-    .await
-    .unwrap_or_else(|e| panic!("b start refused: {}", e.token()));
+    );
+    cb.wire.accord_bundles = bundles;
+    let mb = Mesh::start(cb)
+        .await
+        .unwrap_or_else(|e| panic!("b start refused: {}", e.token()));
     let at = i64::try_from(now_ms()).unwrap() + 1_000;
     let mut keyed = false;
     for _ in 0..100 {
@@ -1474,7 +1498,14 @@ async fn exchange_between(
     // statements), read through the adapter by statement id. The store is the
     // truth; the counters below say how it got there.
     for (at_node, other, who) in [(a, b, "a"), (b, a, "b")] {
-        let served = other.store.accord_set(64, 262_144).await.unwrap();
+        let mut served = other.store.accord_set(64, 262_144).await.unwrap();
+        // Only the bundles the sender's setting lets go are to be held.
+        let first = served.items.iter().find_map(|i| i.object_id);
+        served.items.retain(|i| match (i.object_id, bundles) {
+            (None, _) | (Some(_), crate::mesh::accord::AccordBundles::All) => true,
+            (Some(o), crate::mesh::accord::AccordBundles::FirstOnly) => Some(o) == first,
+            (Some(_), crate::mesh::accord::AccordBundles::None) => false,
+        });
         assert!(!served.items.is_empty(), "the other serves an accord set");
         assert!(
             served.items.iter().any(|i| i.object_id.is_some()),
@@ -1694,8 +1725,9 @@ fn node_a_node_holding_one_bundle_starts_links_and_exchanges_rows() {
 }
 
 /// A running node that holds one bundle takes the one that follows it from a
-/// peer, over the link. Its own route still reads, the link still carries rows
-/// both ways, and it starts again on the store that now holds both.
+/// peer whose host sends every bundle (`AccordBundles::All`; the default sends
+/// the root only, #1189). Its own route still reads, the link still carries
+/// rows both ways, and it starts again on the store that now holds both.
 #[test]
 fn node_a_running_node_takes_a_second_bundle_and_starts_again() {
     crate::mesh::wire::blob::tests::in_test_anchor_child_of(
@@ -1706,7 +1738,18 @@ fn node_a_running_node_takes_a_second_bundle_and_starts_again() {
             let a = real_node_with(0x75, &bundles).await;
             let b = real_node_with(0x76, &bundles[..1]).await;
             assert!(!holds_bundle(&b, &bundles[1]).await);
-            exchange_between(&a, &b, 75, true, false).await;
+            // The default sends the root only (#1189; witnessed in
+            // `driver::only_the_root_bundle_goes_in_the_accord_set_by_default`):
+            // a successor travels only where the host sets `All`.
+            exchange_between_with(
+                &a,
+                &b,
+                75,
+                true,
+                false,
+                crate::mesh::accord::AccordBundles::All,
+            )
+            .await;
             assert!(holds_bundle(&b, &bundles[1]).await, "it came over the link");
             own_route_reads(&b, "with the second bundle").await;
             // Both start again on the stores that now hold both, and link again.
