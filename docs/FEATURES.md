@@ -1,4 +1,9 @@
-# CIRIS Edge 47.5.2: the features it has, and where each stands
+# CIRIS Edge 47.5.3: the features it has, and where each stands
+
+**47.5.3** is 47.5.2 with two fixes: a link's accord set carries only the root trust bundle, so a
+successor never reaches an old node that cannot read it (`WireConfig::accord_bundles`); and person
+lookups to one peer take turns, and an abandoned lookup
+no longer stays marked as under way (#1184).
 
 **47.5.2** is 47.5.1 with three fixes: a seat re-walks its feed for an overflowed withheld set only
 on the repeating-pass clock (#1182); a call joiner whose standing read waits reads the key (#1180);

@@ -1,5 +1,17 @@
 # CIRISEdge Release Notes
 
+# v47.5.3: no successor bundle on a link; person lookups that overlap
+
+47.5.3 stops a node handing a successor trust bundle to a peer on a link's first frames. A node
+on persist 62.10 or older that got one could not start again. Only the root bundle goes now, by
+default (`WireConfig::accord_bundles`); a host ships a successor in its release. A bundle left out
+is counted as `mesh_accord_bundle_withheld`. A node still takes a successor a peer sends.
+
+It also carries #1184. Two person lookups by one node to the same peer no longer
+leave the second waiting a minute: they take turns. A lookup the host abandons no longer marks that
+person as being looked up until restart. persist v63.2.1 and the rest of the stack are unchanged.
+No wire change, no host API change, no store migration.
+
 # v47.5.2: three fixes on 47.5.1
 
 47.5.2 is 47.5.1 with three fixes. A seat whose peers' owners have just become decidable no longer

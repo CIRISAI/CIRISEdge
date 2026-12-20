@@ -2,6 +2,22 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.5.3
+
+### Fixed
+- **A link no longer hands a peer a successor trust bundle.** A node on persist 62.10 or older
+  (server 0.7.1 and earlier) that received the successor on a link's first frames could not start
+  again ("several bundles held and no reader supplied"). A link's accord set now carries only the
+  root bundle by default; the successor reaches nodes with the host's release.
+  `WireConfig::accord_bundles` (`AccordBundles::FirstOnly`, the default; `All`; `None`) sets it.
+  A bundle left out is counted as `mesh_accord_bundle_withheld`. Receiving is unchanged.
+- **Person lookups to one peer no longer wait a minute when they overlap (#1184).** A peer holds
+  one pending person-rows request per asker and answers a second "busy", which the asker read as a
+  rate refusal and waited 60 s on. A node's lookups to one peer now take turns.
+- **A person lookup the host abandons no longer leaves that person "under way" until restart
+  (#1184).** The mark is cleared when the lookup ends without completing, including when its
+  future is dropped.
+
 ## 47.5.2
 
 ### Fixed
