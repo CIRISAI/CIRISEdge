@@ -58,13 +58,13 @@ use rand::RngCore;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
-use super::accord::AccordBudgetConfig;
+use super::accord::{AccordBudgetConfig, AccordBundles};
 use super::admit::AdmitConfig;
 use super::budget::MeshCallGauges;
 use super::bulk::{BulkBook, Lane, BULK_STATEMENT_KIND, BULK_STATEMENT_V1};
 use super::dialer::{DialAction, DialEvent, Dialer, DialerConfig};
 use super::driver::{
-    accord_frames_to_send_first, run_peer, AdmittedWake, Clock, Counters, DriverConfig,
+    accord_frames_to_send_first_with, run_peer, AdmittedWake, Clock, Counters, DriverConfig,
     DriverPulse, FinalBook, PeerChannels, RowBook,
 };
 use super::frame::{
@@ -414,6 +414,10 @@ pub struct WireConfig {
     /// The limit on what strangers leave in the store
     /// ([`super::strangers`]). Its size follows the device class.
     pub stranger_rows: StrangerRowsConfig,
+    /// Which bundles go in a link's accord set. Default: the root only
+    /// ([`AccordBundles::FirstOnly`]); a successor reaches nodes with the
+    /// host's release.
+    pub accord_bundles: AccordBundles,
 }
 
 impl Default for WireConfig {
@@ -441,6 +445,7 @@ impl Default for WireConfig {
             late_reader: Some(LateReaderConfig::default()),
             kept_sessions: KeptSessionsConfig::default(),
             stranger_rows: StrangerRowsConfig::default(),
+            accord_bundles: AccordBundles::default(),
         }
     }
 }
@@ -865,6 +870,7 @@ struct Shared {
     row_book: Arc<RowBook>,
     bulk_repl: bool,
     person_pace_ms: u64,
+    accord_bundles: AccordBundles,
     own_shaped_only: bool,
     bulk: Arc<BulkBook>,
     bulk_sessions: Mutex<KeptSessions>,
@@ -1386,6 +1392,7 @@ impl Mesh {
             row_book: Arc::new(RowBook::default()),
             bulk_repl: wire.bulk_repl,
             person_pace_ms: wire.person_pace_ms,
+            accord_bundles: wire.accord_bundles,
             own_shaped_only: shaping.as_ref().is_some_and(|p| p.shaped_only),
             bulk: BulkBook::new(),
             bulk_sessions: Mutex::new(KeptSessions::new(wire.kept_sessions)),
@@ -5489,7 +5496,8 @@ async fn send_accord_first(sh: &Arc<Shared>, link: LinkHandle, out: &mpsc::Sende
     let counters = Counters::forwarding_by(Arc::new(move |token, n| {
         rec.count_by(token, Scope::Link(link), n);
     }));
-    for f in accord_frames_to_send_first(sh.store.as_ref(), &counters).await {
+    for f in accord_frames_to_send_first_with(sh.store.as_ref(), &counters, sh.accord_bundles).await
+    {
         if out.send(f).await.is_err() {
             return;
         }

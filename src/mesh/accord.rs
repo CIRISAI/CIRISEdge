@@ -47,6 +47,54 @@ pub const TOKEN_ACCORD_CITED_OTHER: &str = "mesh_accord_cited_other";
 /// Count: an object (a bundle) was too large for one frame and was not sent.
 /// A store fault: an object is never split.
 pub const TOKEN_ACCORD_OBJECT_TOO_LARGE: &str = "mesh_accord_object_too_large";
+/// Which bundles a node sends in a link's accord set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccordBundles {
+    /// Every bundle the store gives, in its order.
+    All,
+    /// Only the first bundle in the store's order (the root: the store puts
+    /// ancestors first), and no successor. A node on persist 62.10 or older
+    /// that is handed a successor stores it beside its root and at its next
+    /// start reads the accord root as undecided ("several bundles held and no
+    /// reader supplied"), so a successor travels with the host's release, not
+    /// on a link. The cited rows still go.
+    #[default]
+    FirstOnly,
+    /// No bundle at all; rows only.
+    None,
+}
+
+/// Count (by amount): bundles the store gave that this node did not send,
+/// by [`AccordBundles`].
+pub const TOKEN_ACCORD_BUNDLE_WITHHELD: &str = "mesh_accord_bundle_withheld";
+
+/// Keep the frames [`AccordBundles`] allows: rows always; objects (bundles)
+/// all, the first only, or none. Returns how many objects were left out.
+#[must_use]
+pub fn keep_bundles(frames: Vec<Frame>, mode: AccordBundles) -> (Vec<Frame>, u64) {
+    let mut seen = 0usize;
+    let mut withheld = 0u64;
+    let kept = frames
+        .into_iter()
+        .filter(|f| {
+            if !matches!(f, Frame::Object { .. }) {
+                return true;
+            }
+            seen += 1;
+            let keep = match mode {
+                AccordBundles::All => true,
+                AccordBundles::FirstOnly => seen == 1,
+                AccordBundles::None => false,
+            };
+            if !keep {
+                withheld += 1;
+            }
+            keep
+        })
+        .collect();
+    (kept, withheld)
+}
+
 /// Count: the store has no accord read; nothing was sent.
 pub const TOKEN_ACCORD_UNAVAILABLE: &str = "mesh_accord_unavailable";
 
