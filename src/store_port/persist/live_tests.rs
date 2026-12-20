@@ -1416,6 +1416,7 @@ async fn exchange_between(
 }
 
 /// [`exchange_between`] with both nodes sending the bundles `bundles` allows.
+#[allow(clippy::too_many_lines)] // one witness, read top to bottom
 async fn exchange_between_with(
     a: &RealNode,
     b: &RealNode,
