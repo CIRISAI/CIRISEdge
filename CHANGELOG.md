@@ -2,6 +2,21 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.5.4
+
+### Changed
+- **A node's eight shaped links include links to other seats.** A seat keeps the other seats in
+  force, at most four, for seat links and the rest for every other peer; neither share borrows the
+  other's free slots. Seat links sat outside the eight before, with no bound. A peer past its share
+  is answered off: its link stays up unshaped and is still served. Model: table T4 in
+  `FSD/TRANSPORT_TIERS_MODEL.md`.
+
+### Fixed
+- **Two seats agree the `seat` class.** The node never told the shaper which peers are seats, so
+  seat links ran at the `server` class. The shaper's seat list is now the host's
+  (`WireConfig::serve_seats`, `Node::set_serve_seats`) joined with the store's seats in force,
+  read again every 60 s; a change is counted as `mesh_shape_seats_changed`.
+
 ## 47.5.3
 
 ### Fixed

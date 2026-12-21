@@ -1,5 +1,24 @@
 # CIRISEdge Release Notes
 
+# v47.5.4: a seat's eight shaped links, split
+
+A node holds at most eight shaped links, and from 47.5.4 that includes a seat's links to other
+seats. A seat keeps the other seats in force, at most four, for seat links and the rest for every
+other peer, so seats never take every slot and people never crowd out the seats. With three seats
+that is two seat links and six others. A peer past its share is answered off: its link stays up
+unshaped, and its rows, chat and relay are still served (referring it to a peer with free slots is
+#1108). Past five seats not every seat pair is shaped; #1191 tracks keeping the shaped seat graph
+connected. The numbers are table T4 of `FSD/TRANSPORT_TIERS_MODEL.md`.
+
+The shaper also learns which peers are seats. Before, it was never told, so two seats ran at the
+`server` class. A host passes every serve node of the trust root it holds in
+`WireConfig::serve_seats` (or later with `Node::set_serve_seats`); the shaper joins that with the
+store's seats in force and reads again every 60 s. A seat that should shape at the seat class runs
+`ShapingPolicy::for_node(BudgetClass::Seat, true, false).with_position(ShapingPosition::Offering)`.
+
+persist v63.2.1, CIRISVerify v25.0.0, leviculum v0.34.0+ciris.7 and the Kernel are unchanged. No
+wire change, no store migration. One new host setting (empty by default) and one new call.
+
 # v47.5.3: no successor bundle on a link; person lookups that overlap
 
 47.5.3 stops a node handing a successor trust bundle to a peer on a link's first frames. A node

@@ -1,4 +1,9 @@
-# CIRIS Edge 47.5.3: the features it has, and where each stands
+# CIRIS Edge 47.5.4: the features it has, and where each stands
+
+**47.5.4** is 47.5.3 with a seat's eight shaped links split: the other seats in force (at most
+four) and everyone else, seat links no longer outside the eight; and the shaper learns which peers
+are seats from the host (`WireConfig::serve_seats`, `Node::set_serve_seats`) and the store, so two
+seats agree the `seat` class.
 
 **47.5.3** is 47.5.2 with two fixes: a link's accord set carries only the root trust bundle, so a
 successor never reaches an old node that cannot read it (`WireConfig::accord_bundles`); and person
