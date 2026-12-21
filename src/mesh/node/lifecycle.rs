@@ -497,6 +497,19 @@ impl MeshHandle {
         });
     }
 
+    /// The serve seats the host names, for the shaper (every serve node of
+    /// the trust root it holds). Joined with the store's seats in force; the
+    /// shaper takes the new list on the next link it negotiates.
+    pub fn set_serve_seats(&self, seats: Vec<crate::store_port::PeerRef>) {
+        let mut g = self
+            .sh
+            .host_seats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.0 = g.0.wrapping_add(1);
+        g.1 = seats;
+    }
+
     /// The host's load verdict. Edge picks what to shed (the table in
     /// `mesh::pressure`) and returns the tier now applied: a raise is at
     /// once, a lowering is one tier per cooldown (the ladder's hysteresis),

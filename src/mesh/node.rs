@@ -418,6 +418,11 @@ pub struct WireConfig {
     /// ([`AccordBundles::FirstOnly`]); a successor reaches nodes with the
     /// host's release.
     pub accord_bundles: AccordBundles,
+    /// The serve seats the host names (every serve node of the trust root it
+    /// holds), for the shaper: a link to one of them takes a seat slot when
+    /// this node is a seat. Joined with the store's seats in force; change it
+    /// later with [`Node::set_serve_seats`].
+    pub serve_seats: Vec<PeerRef>,
 }
 
 impl Default for WireConfig {
@@ -446,6 +451,7 @@ impl Default for WireConfig {
             kept_sessions: KeptSessionsConfig::default(),
             stranger_rows: StrangerRowsConfig::default(),
             accord_bundles: AccordBundles::default(),
+            serve_seats: Vec::new(),
         }
     }
 }
@@ -871,6 +877,10 @@ struct Shared {
     bulk_repl: bool,
     person_pace_ms: u64,
     accord_bundles: AccordBundles,
+    /// The host's serve seats and a count bumped on every change.
+    host_seats: Mutex<(u64, Vec<PeerRef>)>,
+    /// This node, as peers name it.
+    me: PeerRef,
     own_shaped_only: bool,
     bulk: Arc<BulkBook>,
     bulk_sessions: Mutex<KeptSessions>,
@@ -1393,6 +1403,8 @@ impl Mesh {
             bulk_repl: wire.bulk_repl,
             person_pace_ms: wire.person_pace_ms,
             accord_bundles: wire.accord_bundles,
+            host_seats: Mutex::new((0, wire.serve_seats.clone())),
+            me: me.clone(),
             own_shaped_only: shaping.as_ref().is_some_and(|p| p.shaped_only),
             bulk: BulkBook::new(),
             bulk_sessions: Mutex::new(KeptSessions::new(wire.kept_sessions)),
@@ -2537,6 +2549,59 @@ async fn onion_carry_out(sh: &Arc<Shared>, outs: Vec<OnionOut>) {
     }
 }
 
+/// How often the shaper reads the store's seats in force again.
+const SHAPE_SEATS_READ_MS: u64 = 60_000;
+/// Count: the shaper's seat list changed.
+const TOKEN_SHAPE_SEATS_CHANGED: &str = "mesh_shape_seats_changed";
+
+/// The serve seats as the shaper knows them: the store's seats in force
+/// joined with the host's, less this node.
+#[derive(Default)]
+struct ShapeSeats {
+    known: std::collections::HashSet<PeerRef>,
+    read_ms: Option<u64>,
+    host_gen: Option<u64>,
+}
+
+impl ShapeSeats {
+    /// Read again if the host's list changed or the last read is old. The new
+    /// list when it differs from the one the book has.
+    async fn refresh(&mut self, sh: &Shared) -> Option<Vec<PeerRef>> {
+        let now = sh.clock.now_ms();
+        let (gen, host) = {
+            let g = sh
+                .host_seats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (g.0, g.1.clone())
+        };
+        let stale = self
+            .read_ms
+            .is_none_or(|at| now.saturating_sub(at) >= SHAPE_SEATS_READ_MS);
+        if !stale && self.host_gen == Some(gen) {
+            return None;
+        }
+        self.read_ms = Some(now);
+        self.host_gen = Some(gen);
+        // A failed read keeps the host's list: the store's part comes back
+        // on the next read.
+        let stored = sh.store.serve_seats().await.unwrap_or_default();
+        let next: std::collections::HashSet<PeerRef> = stored
+            .into_iter()
+            .chain(host)
+            .filter(|p| *p != sh.me)
+            .collect();
+        if next == self.known {
+            return None;
+        }
+        self.known = next;
+        sh.rec.count(TOKEN_SHAPE_SEATS_CHANGED, Scope::Node);
+        let mut list: Vec<PeerRef> = self.known.iter().cloned().collect();
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        Some(list)
+    }
+}
+
 /// A fresh 32-byte seed from the OS.
 fn os_seed() -> [u8; 32] {
     let mut b = [0u8; 32];
@@ -2556,6 +2621,7 @@ async fn shape_loop(
     let mut routes: HashMap<LinkHandle, mpsc::Sender<ShapeToLink>> = HashMap::new();
     let mut pending: HashMap<LinkHandle, VecDeque<Frame>> = HashMap::new();
     let mut refused_rows: HashMap<(LinkHandle, [u8; 32]), u8> = HashMap::new();
+    let mut seats = ShapeSeats::default();
     let quiet = sh.life.quiet.subscribe();
     loop {
         let now = sh.clock.now_ms();
@@ -2567,6 +2633,14 @@ async fn shape_loop(
                 Some(c) => match c {
                     ShapeCmd::Keyed { link, peer, initiator, part_size, direct, back } => {
                         routes.insert(link, back);
+                        if let Some(list) = seats.refresh(&sh).await {
+                            let outs = wire.handle(ShapeInput::Seats(list), sh.clock.now_ms());
+                            apply_shape(&sh, &mut routes, outs);
+                        }
+                        let facts = PeerFacts {
+                            seat: seats.known.contains(&peer),
+                            ..PeerFacts::UNRESOLVED
+                        };
                         Some(ShapeInput::Keyed {
                             link,
                             peer: Some(peer),
@@ -2574,7 +2648,7 @@ async fn shape_loop(
                             part_size,
                             direct,
                             identity_plane: true,
-                            facts: PeerFacts::UNRESOLVED,
+                            facts,
                         })
                     }
                     ShapeCmd::Control { link, initiator, bytes } => Some(if initiator {
