@@ -12,7 +12,7 @@ edge 44.1.1, CIRISEdge#963): see [The shaped frame](#the-shaped-frame).
 | `home` | opt-in | 2,800 B/s | 0.5 | 600 s | 8.4 GB | 67.0 GB |
 | `phone-wifi` | opt-in | 1,400 B/s | 0.5 | 600 s | 4.2 GB | 33.5 GB |
 | `phone-cellular` | opt-in | 350 B/s | 0.5 | 3,600 s | 1.0 GB | **8.4 GB** |
-| `seat` | seat to seat only | 33,000 B/s | 0.5 | 600 s | 98.7 GB | outside the eight |
+| `seat` | seat to seat only | 33,000 B/s | 0.5 | 600 s | 98.7 GB | at most 4 of the eight |
 
 The rate is a budget of frame bytes. On the wire each 1,400 B frame also carries the E1 seal (25 B), the
 transport's packet header (107 B) and the proof the receiver returns (83 B): about 15 % on top of the budget,
@@ -20,7 +20,9 @@ against about 1 % at the old 16 KB frame. The columns above include it, as CC 5.
 ("which a stated cost includes"). The budget alone is 18.1 / 7.3 / 3.6 / 0.9 / 85.5 GB per link.
 
 The `seat` class runs only between two serve seats proved from the signed roster.
-Its budget sits outside the eight; beside a non-seat a seat runs at the non-seat's
+From 47.5.4 its links sit inside a seat's eight: the seat keeps the other seats in
+force (at most 4) for seat links and the rest for everyone else
+(`FSD/TRANSPORT_TIERS_MODEL.md` §5a). Beside a non-seat a seat runs at the non-seat's
 class.
 
 ## What it costs in latency (CC 5.4.3: "the choice is explained before it is made")
@@ -86,8 +88,9 @@ one enum, `ShapedSharePolicy`, and the default is one line in
   has priority by holding, not by taking: while layer neighbours wait, other
   peers stop short of the eight by up to `layer_reserve_links` (4). Nothing is
   taken from a running link, and a ninth link of any kind is refused.
-- **`seat` links sit outside the eight**, so a seat-to-seat layer link takes no
-  slot.
+- **`seat` links sit inside the eight** from 47.5.4, in the seat's own share (the
+  other seats in force, at most 4), so seats and people never take each other's
+  slots.
 - **Past the bound** a shaping peer's row link is refused with
   `link_shaping_home_elsewhere`: the responder answers the refusal on the wire
   (class byte `home-elsewhere`; a 43.x peer reads it as malformed and closes
