@@ -440,7 +440,12 @@ fn pen_of(n: &RealNode) -> Pen {
     }
 }
 
+/// [`world_inner`], boxed: its future is large.
 async fn world(seed: u8) -> World {
+    Box::pin(world_inner(seed)).await
+}
+
+async fn world_inner(seed: u8) -> World {
     let p = real_node(seed).await;
     let a = real_node_as(seed + 1, "user").await;
     let c = real_node_as(seed + 2, "user").await;
@@ -1452,7 +1457,12 @@ async fn store_door_a_node_key_signed_vouch_is_refused() {
 
 /// A second device of `a`'s person: its key record issued by the person, its
 /// occurrence voiced by both, all held at `p`. Its signer, and the occurrence.
+/// [`second_device_inner`], boxed: its future is large.
 async fn second_device(w: &World, seed: u8) -> (RealNode, LocalMlsSigner, RowId) {
+    Box::pin(second_device_inner(w, seed)).await
+}
+
+async fn second_device_inner(w: &World, seed: u8) -> (RealNode, LocalMlsSigner, RowId) {
     use ciris_persist::ask::produce::{
         key_record, occurrence, BindingScope, KeyRecord, Occurrence, OccurrenceKind,
     };
