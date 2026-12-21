@@ -734,6 +734,8 @@ struct LinkInfo {
     since_ms: u64,
     out: mpsc::Sender<Frame>,
     transcript: watch::Receiver<Option<[u8; 32]>>,
+    /// The transcript before the link's promotion, once promoted.
+    earlier_transcript: watch::Receiver<Option<[u8; 32]>>,
     /// The plane the link was opened for (0 identity, 1 media).
     plane: u8,
     /// Whether this node dialled it.
@@ -4834,6 +4836,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
         mut state,
         media,
         transcript,
+        earlier_transcript,
         ..
     } = up;
     let mut media = media;
@@ -4849,6 +4852,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
             since_ms,
             out: frames_out.clone(),
             transcript,
+            earlier_transcript,
             plane: PLANE_MEDIA,
             initiator,
             keyed_at: 0,
@@ -5136,6 +5140,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         mut state,
         media,
         transcript,
+        earlier_transcript,
         closed,
         plane: _,
     } = up;
@@ -5178,6 +5183,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                 since_ms,
                 out: others_out.clone(),
                 transcript,
+                earlier_transcript,
                 plane: 0,
                 initiator,
                 keyed_at,
@@ -6353,17 +6359,23 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
     let verdict = sh.rec.verdict_for(link, peer.as_ref(), attributed);
     let decision = {
         let mut g = sh.lock();
-        let Some(transcript) = g.links.get(&link).and_then(|i| *i.transcript.borrow()) else {
+        let Some((transcript, earlier)) = g.links.get(&link).and_then(|i| {
+            let now = (*i.transcript.borrow())?;
+            Some((now, *i.earlier_transcript.borrow()))
+        }) else {
             // No transcript: the link is not keyed. Nothing to prove over.
             drop(g);
             sh.rec
                 .count("mesh_node_request_no_transcript", sh.scope_of(link));
             return;
         };
+        // The current transcript, then the one before a promotion: a request
+        // the far end signed just before it read the promotion message.
+        let transcripts: Vec<[u8; 32]> = std::iter::once(transcript).chain(earlier).collect();
         let d = g.door.on_request(
             link,
             frame,
-            &transcript,
+            &transcripts,
             attributed,
             verdict,
             now,

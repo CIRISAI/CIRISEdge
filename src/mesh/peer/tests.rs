@@ -1447,6 +1447,44 @@ async fn peer_media_gate_is_shut_until_the_promotion_then_datagrams_cross() {
     assert_eq!(media_in(&mut ua).await, b"from-b");
 }
 
+/// Would catch a promoted link that forgets the transcript it had before
+/// (#1175: a request the far end signed just before it read the promotion
+/// message carries that one), one that keeps a transcript before it was
+/// keyed, and two ends that disagree on either.
+#[tokio::test]
+async fn peer_a_promoted_link_keeps_the_transcript_it_had_before_at_both_ends() {
+    let net = MemNet::new(23);
+    net.delay_ms(40..=40);
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let b_dest = b.dest;
+    let mut da = spawn_node(&net, &a);
+    let mut db = spawn_node(&net, &b);
+    da.layer.dial(&Destination { hash: b_dest }).await.unwrap();
+    let mut ua = next_up(&mut da).await;
+    // First contact, keyed: a transcript, and none before it yet.
+    let first = (*ua.transcript.borrow()).expect("keyed");
+    assert_eq!(*ua.earlier_transcript.borrow(), None);
+    let mut ub = next_up(&mut db).await;
+    attributed(&mut ua).await;
+    attributed(&mut ub).await;
+    for u in [&mut ua, &mut ub] {
+        for _ in 0..200 {
+            if u.earlier_transcript.borrow().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    let now_a = (*ua.transcript.borrow()).expect("keyed");
+    let now_b = (*ub.transcript.borrow()).expect("keyed");
+    assert_ne!(now_a, first, "the promotion rewrote the transcript");
+    assert_eq!(now_a, now_b, "both ends agree on the promoted one");
+    assert_eq!(*ua.earlier_transcript.borrow(), Some(first));
+    assert_eq!(*ub.earlier_transcript.borrow(), Some(first));
+}
+
 /// Would catch a mutual link whose gate is not opened at attribution, and a
 /// closed link whose port still sends.
 #[tokio::test]

@@ -497,7 +497,7 @@ impl RequestDoor {
         &mut self,
         link: LinkHandle,
         frame: &Frame,
-        transcript: &[u8; 32],
+        transcripts: &[[u8; 32]],
         attributed: bool,
         gate: GateVerdict,
         now_ms: u64,
@@ -560,7 +560,7 @@ impl RequestDoor {
             if let Some(refused) = gated() {
                 return refused;
             }
-            if let Some(d) = self.repeat(link, frame, transcript, verifier) {
+            if let Some(d) = self.repeat(link, frame, transcripts, verifier) {
                 return d;
             }
         }
@@ -573,14 +573,16 @@ impl RequestDoor {
         if let Some(refused) = gated() {
             return refused;
         }
-        let preimage = join_proof_preimage(
+        let Some(sender_key_id) = verify_on_link(
+            verifier,
             request_id,
             *kind,
             &self.own_kid,
-            &join_body(key_record, payload),
-            transcript,
-        );
-        let Ok(sender_key_id) = verifier.verify(key_record, &preimage, proof) else {
+            key_record,
+            payload,
+            proof,
+            transcripts,
+        ) else {
             return silent(TOKEN_BAD_PROOF);
         };
         let book = match lane {
@@ -647,7 +649,7 @@ impl RequestDoor {
         &mut self,
         link: LinkHandle,
         frame: &Frame,
-        transcript: &[u8; 32],
+        transcripts: &[[u8; 32]],
         verifier: &dyn ProofVerifier,
     ) -> Option<RequestDecision> {
         let Frame::Request {
@@ -693,7 +695,7 @@ impl RequestDoor {
             key_record,
             payload,
             proof,
-            transcript,
+            transcripts,
             (&record, &sender),
             verifier,
         ))
@@ -708,7 +710,7 @@ impl RequestDoor {
         key_record: &Arc<[u8]>,
         payload: &[u8],
         proof: &[u8],
-        transcript: &[u8; 32],
+        transcripts: &[[u8; 32]],
         first: (&Arc<[u8]>, &str),
         verifier: &dyn ProofVerifier,
     ) -> RequestDecision {
@@ -718,15 +720,17 @@ impl RequestDoor {
         if **record != **key_record {
             return silent(TOKEN_DUPLICATE_ID);
         }
-        let preimage = join_proof_preimage(
+        match verify_on_link(
+            verifier,
             request_id,
             kind,
             &self.own_kid,
-            &join_body(key_record, payload),
-            transcript,
-        );
-        match verifier.verify(key_record, &preimage, proof) {
-            Ok(k) if k == sender => {}
+            key_record,
+            payload,
+            proof,
+            transcripts,
+        ) {
+            Some(k) if k == sender => {}
             // A replay over another link's transcript, or a forgery: nothing.
             _ => return silent(TOKEN_DUPLICATE_ID),
         }
@@ -1132,6 +1136,31 @@ impl Default for PendingRequests {
 
 // ------------------------------------------------------------------ tests
 
+/// The sender key a request's proof verifies to over one of `transcripts`,
+/// the link's transcripts newest first: its current one, then the one it had
+/// before a first-contact link was promoted (CC: the promotion rewrites the
+/// transcript hash, and the far end switches when it reads the promotion
+/// message, so a request it signed just before arrives under the old hash).
+/// Both name this one link, so no other link's proof verifies here. `None`
+/// when none verifies.
+#[allow(clippy::too_many_arguments)]
+fn verify_on_link(
+    verifier: &dyn ProofVerifier,
+    request_id: &[u8; 16],
+    kind: u32,
+    own_kid: &[u8; 32],
+    key_record: &Arc<[u8]>,
+    payload: &[u8],
+    proof: &[u8],
+    transcripts: &[[u8; 32]],
+) -> Option<String> {
+    let body = join_body(key_record, payload);
+    transcripts.iter().take(2).find_map(|t| {
+        let preimage = join_proof_preimage(request_id, kind, own_kid, &body, t);
+        verifier.verify(key_record, &preimage, proof).ok()
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
@@ -1225,7 +1254,7 @@ mod tests {
             now_ms: u64,
             v: &dyn ProofVerifier,
         ) -> RequestDecision {
-            self.on_request(link, frame, &T, true, GateVerdict::Allow, now_ms, v)
+            self.on_request(link, frame, &[T], true, GateVerdict::Allow, now_ms, v)
         }
     }
 
@@ -1786,7 +1815,7 @@ mod tests {
         // Signed over `other`, arriving on a link whose transcript is `T`.
         assert_eq!(token(&d.go(L2, &r, 1, &v)), TOKEN_DUPLICATE_ID);
         assert_eq!(
-            d.on_request(L2, &r, &other, true, GateVerdict::Allow, 1, &v),
+            d.on_request(L2, &r, &[other], true, GateVerdict::Allow, 1, &v),
             RequestDecision::Reproven {
                 request_id: [1; 16]
             }
@@ -1935,7 +1964,7 @@ mod tests {
             d.on_request(
                 L1,
                 &req(1, 1, b"good"),
-                &other,
+                &[other],
                 true,
                 GateVerdict::Allow,
                 0,
@@ -1949,8 +1978,93 @@ mod tests {
         assert_eq!(d.pending(), 0);
         // On its own link's transcript the same request is delivered.
         assert_eq!(
-            token(&d.on_request(L1, &req(1, 1, b"good"), &T, true, GateVerdict::Allow, 1, &v)),
+            token(&d.on_request(
+                L1,
+                &req(1, 1, b"good"),
+                &[T],
+                true,
+                GateVerdict::Allow,
+                1,
+                &v
+            )),
             "delivered"
+        );
+    }
+
+    /// Catches a door that refuses a request signed over the link's transcript
+    /// from before its promotion (#1175: the owner promotes a first-contact
+    /// link as the new device's route lands, and the device's join request,
+    /// signed just before it read the promotion message, arrives under the
+    /// old hash), and one that takes a transcript no list of this link names.
+    #[test]
+    fn a_request_signed_before_its_links_promotion_is_delivered_and_proven_again() {
+        let v = Fake::new();
+        let before: [u8; 32] = [0x71; 32];
+        let promoted: [u8; 32] = [0x72; 32];
+        *v.expected.borrow_mut() = Some(join_proof_preimage(
+            &[1; 16],
+            7,
+            &OWN,
+            &join_body(&[1], &[1, 2, 3]),
+            &before,
+        ));
+        // Only the promoted transcript: refused, as before the fix.
+        let mut d = door(big());
+        assert_eq!(
+            token(&d.on_request(
+                L1,
+                &req(1, 1, b"good"),
+                &[promoted],
+                true,
+                GateVerdict::Allow,
+                0,
+                &v
+            )),
+            TOKEN_BAD_PROOF
+        );
+        // The link's transcripts, newest first: delivered.
+        let mut d = door(big());
+        assert_eq!(
+            token(&d.on_request(
+                L1,
+                &req(1, 1, b"good"),
+                &[promoted, before],
+                true,
+                GateVerdict::Allow,
+                0,
+                &v
+            )),
+            "delivered"
+        );
+        // The same request on another promoted link, signed over that
+        // link's earlier transcript: proven again there, so the answer follows.
+        assert_eq!(
+            d.on_request(
+                L2,
+                &req(1, 1, b"good"),
+                &[[0x73; 32], before],
+                true,
+                GateVerdict::Allow,
+                1,
+                &v
+            ),
+            RequestDecision::Reproven {
+                request_id: [1; 16]
+            }
+        );
+        // A transcript neither link has: nothing.
+        let mut d = door(big());
+        assert_eq!(
+            token(&d.on_request(
+                L1,
+                &req(1, 1, b"good"),
+                &[promoted, [0x74; 32]],
+                true,
+                GateVerdict::Allow,
+                0,
+                &v
+            )),
+            TOKEN_BAD_PROOF
         );
     }
 
@@ -2008,7 +2122,7 @@ mod tests {
         now: u64,
         v: &dyn ProofVerifier,
     ) -> RequestDecision {
-        d.on_request(link, f, &T, attributed, gate, now, v)
+        d.on_request(link, f, &[T], attributed, gate, now, v)
     }
 
     /// Catches a door that answers a stranger's refused request: on an
@@ -2272,7 +2386,7 @@ mod tests {
             .unwrap();
         let verdict = gt.verdict_for(L1, None, false, 0);
         assert_eq!(
-            d.on_request(L1, &req(1, 1, b"good"), &T, false, verdict, 0, &v),
+            d.on_request(L1, &req(1, 1, b"good"), &[T], false, verdict, 0, &v),
             RequestDecision::Refused {
                 token: "host_probe",
                 respond: None
@@ -2292,7 +2406,7 @@ mod tests {
             out.push(token(&d.on_request(
                 L2,
                 &req(i + 1, i + 1, b"good"),
-                &T,
+                &[T],
                 false,
                 verdict,
                 0,
@@ -2316,7 +2430,7 @@ mod tests {
         let mut d = door(big());
         let stranger = gt.verdict_for(L1, None, false, 0);
         assert_eq!(
-            d.on_request(L1, &req(1, 1, b"good"), &T, false, stranger, 0, &v),
+            d.on_request(L1, &req(1, 1, b"good"), &[T], false, stranger, 0, &v),
             RequestDecision::Refused {
                 token: "host_new_link",
                 respond: None
@@ -2326,7 +2440,7 @@ mod tests {
         let known = gt.verdict_for(L2, Some(&peer), true, 0);
         assert_eq!(known, GateVerdict::Allow);
         assert_eq!(
-            token(&d.on_request(L2, &req(2, 2, b"good"), &T, true, known, 0, &v)),
+            token(&d.on_request(L2, &req(2, 2, b"good"), &[T], true, known, 0, &v)),
             "delivered"
         );
         // An expired verdict no longer refuses.
