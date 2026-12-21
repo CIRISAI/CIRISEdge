@@ -2602,6 +2602,27 @@ impl ShapeSeats {
     }
 }
 
+impl ShapeSeats {
+    /// The facts of a link to `peer`: a seat when the list (refreshed first,
+    /// and handed to the book if it changed) names it.
+    async fn facts_of(
+        &mut self,
+        sh: &Arc<Shared>,
+        wire: &mut ShapeWire,
+        routes: &mut HashMap<LinkHandle, mpsc::Sender<ShapeToLink>>,
+        peer: &PeerRef,
+    ) -> PeerFacts {
+        if let Some(list) = self.refresh(sh).await {
+            let outs = wire.handle(ShapeInput::Seats(list), sh.clock.now_ms());
+            apply_shape(sh, routes, outs);
+        }
+        PeerFacts {
+            seat: self.known.contains(peer),
+            ..PeerFacts::UNRESOLVED
+        }
+    }
+}
+
 /// A fresh 32-byte seed from the OS.
 fn os_seed() -> [u8; 32] {
     let mut b = [0u8; 32];
@@ -2633,14 +2654,7 @@ async fn shape_loop(
                 Some(c) => match c {
                     ShapeCmd::Keyed { link, peer, initiator, part_size, direct, back } => {
                         routes.insert(link, back);
-                        if let Some(list) = seats.refresh(&sh).await {
-                            let outs = wire.handle(ShapeInput::Seats(list), sh.clock.now_ms());
-                            apply_shape(&sh, &mut routes, outs);
-                        }
-                        let facts = PeerFacts {
-                            seat: seats.known.contains(&peer),
-                            ..PeerFacts::UNRESOLVED
-                        };
+                        let facts = seats.facts_of(&sh, &mut wire, &mut routes, &peer).await;
                         Some(ShapeInput::Keyed {
                             link,
                             peer: Some(peer),

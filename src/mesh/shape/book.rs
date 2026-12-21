@@ -752,7 +752,7 @@ impl ShapingBook {
 
     /// A link to `facts`' peer takes a seat slot: this node is a seat and the
     /// peer is proven one.
-    fn seat_slot_for(&self, facts: &PeerFacts) -> bool {
+    fn seat_slot_for(&self, facts: PeerFacts) -> bool {
         facts.seat && self.policy.class == BudgetClass::Seat
     }
 
@@ -1043,7 +1043,7 @@ impl ShapingBook {
                 } else if self.policy.class == BudgetClass::Off {
                     count(out, TOKEN_UNSHAPED_LINK);
                     Some(TOKEN_UNSHAPED_LINK)
-                } else if self.at_bound_for(self.seat_slot_for(&facts)) {
+                } else if self.at_bound_for(self.seat_slot_for(facts)) {
                     count(out, TOKEN_REFUSED_AT_BOUND);
                     Some(TOKEN_REFUSED_AT_BOUND)
                 } else if refused {
@@ -1058,7 +1058,7 @@ impl ShapingBook {
                 }
             }
             let wants = self.policy.offers_by_default || self.policy.shaped_only;
-            let full = self.at_bound_for(self.seat_slot_for(&facts));
+            let full = self.at_bound_for(self.seat_slot_for(facts));
             let shape = shapeable && wants && !refused && !full;
             let offer = self.our_offer(OfferKind::Offer, part_size, shape);
             self.links.insert(
