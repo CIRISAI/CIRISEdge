@@ -1,5 +1,18 @@
 # CIRISEdge Release Notes
 
+# v47.6.1: adding a device no longer hangs
+
+A new device dials its owner's node as a stranger, so their link starts as first contact. The owner
+promotes the link as soon as the device's route arrives, and the promotion rewrites the link's
+transcript hash. The device switches only when it reads the promotion message. A join request it
+signed just before that carried a proof over the old hash, and the owner, already on the new one,
+refused it without an answer, or kept it while answering on a link the device had left. Under load
+this lost about one join in twenty.
+
+The owner now checks a request's proof over the link's current transcript and the transcript it
+had before its promotion. Both belong to that one link, so a request still cannot be replayed from
+another. persist v63.3.0 and the rest of the stack are unchanged; no wire change.
+
 # v47.6.0: persist 63.3
 
 47.6.0 moves Edge to persist v63.3.0, with CIRISVerify v25.2.0 and Kernel 0.8.3 pinned beside it.

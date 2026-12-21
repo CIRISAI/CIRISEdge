@@ -1,4 +1,7 @@
-# CIRIS Edge 47.6.0: the features it has, and where each stands
+# CIRIS Edge 47.6.1: the features it has, and where each stands
+
+**47.6.1** is 47.6.0 with the add-device join fixed when its request crosses the link's promotion
+(#1175).
 
 **47.6.0** adopts persist v63.3.0 (CIRISVerify v25.2.0, Kernel 0.8.3): a counted later trust-root
 bundle is in force once held, a node stands in a room only through its owner, and the store refuses

@@ -2,6 +2,17 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.6.1
+
+### Fixed
+- **Adding a device no longer hangs when its join request crosses the link's promotion (#1175).**
+  A first-contact link's promotion rewrites its transcript hash, and the two ends switch at
+  different moments. A join request the new device signed just before it read the promotion
+  message reached an owner already on the new hash: it was refused as a bad proof with no answer,
+  or held while a later copy was refused, so the answer stayed on a link the device had left. The
+  owner now checks a request's proof over the link's current transcript and the one it had before
+  its promotion; both name the same link.
+
 ## 47.6.0
 
 ### Changed
