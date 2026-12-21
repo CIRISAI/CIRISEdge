@@ -6353,25 +6353,31 @@ fn withdraw_replaced(sh: &Arc<Shared>, link: LinkHandle, replaced: Vec<[u8; 16]>
     }
 }
 
+/// A keyed link's transcripts, newest first: the current one, then the one
+/// before its promotion (a request the far end signed just before it read the
+/// promotion message carries that one). `None` while the link is not keyed.
+fn link_transcripts(i: &LinkInfo) -> Option<Vec<[u8; 32]>> {
+    let now = (*i.transcript.borrow())?;
+    Some(
+        std::iter::once(now)
+            .chain(*i.earlier_transcript.borrow())
+            .collect(),
+    )
+}
+
 fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, frame: &Frame) {
     let now = sh.clock.now_ms();
     let attributed = peer.is_some();
     let verdict = sh.rec.verdict_for(link, peer.as_ref(), attributed);
     let decision = {
         let mut g = sh.lock();
-        let Some((transcript, earlier)) = g.links.get(&link).and_then(|i| {
-            let now = (*i.transcript.borrow())?;
-            Some((now, *i.earlier_transcript.borrow()))
-        }) else {
+        let Some(transcripts) = g.links.get(&link).and_then(link_transcripts) else {
             // No transcript: the link is not keyed. Nothing to prove over.
             drop(g);
             sh.rec
                 .count("mesh_node_request_no_transcript", sh.scope_of(link));
             return;
         };
-        // The current transcript, then the one before a promotion: a request
-        // the far end signed just before it read the promotion message.
-        let transcripts: Vec<[u8; 32]> = std::iter::once(transcript).chain(earlier).collect();
         let d = g.door.on_request(
             link,
             frame,
