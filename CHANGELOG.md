@@ -2,6 +2,20 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.6.0
+
+### Changed
+- **persist v63.3.0, CIRISVerify v25.2.0, Kernel 0.8.3.** One store migration, V315 (node-local),
+  run on open.
+- **A counted later trust-root bundle is in force once a node holds it**, with no acceptance (CC 3.2
+  T4a). The seats Edge reads (`serve_seats`) and the routes it pins follow it; the shaper's seat
+  list now names every seat of that bundle from the store, beside the host's list.
+- **A node is seated in no room** (CC 3.1.3.2). People are members; a node stands in a room through
+  its owner's binding scoped to that room. Edge's own reads already go through `node_member`, so
+  calls, chat and files are unchanged; the live test fixtures now found rooms with people.
+- **Rows signed by a peer this node refuses are refused by the store** (CC 3.4). Edge counts the
+  refusal locally and never tells the sender why.
+
 ## 47.5.4
 
 ### Changed

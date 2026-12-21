@@ -1,4 +1,8 @@
-# CIRIS Edge 47.5.4: the features it has, and where each stands
+# CIRIS Edge 47.6.0: the features it has, and where each stands
+
+**47.6.0** adopts persist v63.3.0 (CIRISVerify v25.2.0, Kernel 0.8.3): a counted later trust-root
+bundle is in force once held, a node stands in a room only through its owner, and the store refuses
+rows signed by a refused peer. One node-local store migration (V315).
 
 **47.5.4** is 47.5.3 with a seat's eight shaped links split: the other seats in force (at most
 four) and everyone else, seat links no longer outside the eight; and the shaper learns which peers

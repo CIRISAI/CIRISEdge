@@ -1,5 +1,27 @@
 # CIRISEdge Release Notes
 
+# v47.6.0: persist 63.3
+
+47.6.0 moves Edge to persist v63.3.0, with CIRISVerify v25.2.0 and Kernel 0.8.3 pinned beside it.
+The store migrates once on open (V315, node-local: the trust-root acceptances a node held keep the
+head each named).
+
+What changes for a running node:
+- A later trust-root bundle that has its count is in force as soon as the node holds it. The seats
+  and pinned routes Edge reads follow it with no acceptance step, and the shaper's seat list names
+  all of its seats.
+- A room's members are people. A node stands in a room through its owner (an owner binding scoped
+  to the room). Edge already read a node's standing that way for calls, chat and files.
+- The store refuses a row signed by a peer this node refuses (CC 3.4). Edge counts it locally and
+  does not tell the sender why.
+
+Not in this release: a successor bundle still short of its count goes to everyone as pending in
+persist 63.3, but Edge carries bundles only in a link's accord set, root first. Carrying pending
+bundles waits for persist 63.3.1 (which hands them out) and #1188 (which tells Edge which peers can
+read them).
+
+No wire change. Hosts change nothing.
+
 # v47.5.4: a seat's eight shaped links, split
 
 A node holds at most eight shaped links, and from 47.5.4 that includes a seat's links to other
