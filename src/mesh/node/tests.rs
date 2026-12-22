@@ -829,6 +829,32 @@ async fn node_shutdown_returns_within_its_deadline_with_links_up_and_a_send_bloc
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
+/// Would catch a task that does not end when the node is told to stop, so
+/// every shutdown runs out its deadline (CIRISServer#1085: a host's 5 s stop
+/// always took 5 s). Two linked nodes, idle: every task ends by itself, well
+/// inside the deadline, and none is aborted.
+#[tokio::test]
+async fn node_an_idle_linked_node_stops_with_every_task_ended_before_its_deadline() {
+    let net = MemNet::new(8);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let ma = start(&a, vec![b.dest]).await;
+    let mb = start(&b, vec![]).await;
+    eventually("attributed", || async {
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let t0 = tokio::time::Instant::now();
+    let left = ma.shutdown_report(Duration::from_secs(3)).await;
+    let took = t0.elapsed();
+    assert!(left.is_empty(), "still running at the deadline: {left:?}");
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    let left = mb.shutdown_report(Duration::from_secs(3)).await;
+    assert!(left.is_empty(), "still running at the deadline: {left:?}");
+}
+
 /// Would catch `admitted()` that never bumps, or a host write that waits for
 /// a tick: ticks are a minute apart here.
 #[tokio::test]

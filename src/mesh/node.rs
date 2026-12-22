@@ -953,7 +953,9 @@ struct Shared {
     life: LifeState,
     shutdown_tx: watch::Sender<bool>,
     inner: Mutex<Inner>,
-    handles: Mutex<Vec<JoinHandle<()>>>,
+    /// Every task the node spawned, with where it was spawned (named when a
+    /// shutdown runs out its deadline).
+    handles: Mutex<Vec<(&'static std::panic::Location<'static>, JoinHandle<()>)>>,
 }
 
 impl Shared {
@@ -994,17 +996,19 @@ impl Shared {
     }
 
     /// Run a task the shutdown will wait for, then abort.
+    #[track_caller]
     fn spawn(&self, fut: impl Future<Output = ()> + Send + 'static) {
         if self.is_shutdown() {
             return;
         }
+        let at = std::panic::Location::caller();
         let h = tokio::spawn(fut);
         let mut g = self
             .handles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.retain(|h| !h.is_finished());
-        g.push(h);
+        g.retain(|(_, h)| !h.is_finished());
+        g.push((at, h));
     }
 
     /// The scope of a link: its peer when attributed, else the link.
@@ -5158,14 +5162,23 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     let (release_tx, release_rx) = oneshot::channel::<()>();
     {
         let real = frames_out.clone();
+        let mut stop = sh.shutdown_tx.subscribe();
         sh.spawn(async move {
-            if release_rx.await.is_err() {
-                return;
-            }
-            while let Some(f) = gate_rx.recv().await {
-                if real.send(f).await.is_err() {
+            // The gate's senders live on in the link's records, so the queue
+            // never ends by itself: a stop ends it (CIRISServer#1085).
+            let run = async move {
+                if release_rx.await.is_err() {
                     return;
                 }
+                while let Some(f) = gate_rx.recv().await {
+                    if real.send(f).await.is_err() {
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                () = run => {}
+                _ = stop.wait_for(|s| *s) => {}
             }
         });
     }
@@ -7987,48 +8000,89 @@ impl MeshHandle {
     /// Stop. Every task is told, then given until `deadline` to finish, then
     /// aborted.
     pub async fn shutdown(self, deadline: Duration) {
+        let left = self.shutdown_report(deadline).await;
+        if !left.is_empty() {
+            tracing::warn!(
+                tasks = left.len(),
+                at = %left.join(", "),
+                "mesh shutdown: tasks still running at the deadline were aborted"
+            );
+        }
+    }
+
+    /// [`Self::shutdown`], answering where each task still running at the
+    /// deadline was spawned (empty when every task ended by itself).
+    pub(crate) async fn shutdown_report(self, deadline: Duration) -> Vec<String> {
         let sh = self.sh;
         let _ = sh.shutdown_tx.send(true);
-        let aborts: Vec<AbortHandle> = sh
-            .handles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(JoinHandle::abort_handle)
-            .collect();
+        let started = tokio::time::Instant::now();
         let drain = async {
             loop {
-                let hs: Vec<JoinHandle<()>> = std::mem::take(
-                    &mut *sh
-                        .handles
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
+                let hs: Vec<(&'static std::panic::Location<'static>, JoinHandle<()>)> =
+                    std::mem::take(
+                        &mut *sh
+                            .handles
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    );
                 if hs.is_empty() {
                     break;
                 }
-                for h in hs {
-                    let _ = h.await;
+                let mut waiting = Vec::new();
+                for (at, h) in hs {
+                    if h.is_finished() {
+                        continue;
+                    }
+                    waiting.push((at, h));
                 }
+                // Put back what still runs, so a timeout can name it.
+                sh.handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(waiting);
+                let any_left = sh
+                    .handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .any(|(_, h)| !h.is_finished());
+                if !any_left {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
+        let mut left = Vec::new();
         if tokio::time::timeout(deadline, drain).await.is_err() {
-            for a in aborts {
-                a.abort();
+            let g = std::mem::take(
+                &mut *sh
+                    .handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            for (at, h) in g {
+                if !h.is_finished() {
+                    left.push(format!("{}:{}", at.file(), at.line()));
+                    h.abort();
+                }
             }
-            let rest: Vec<AbortHandle> = sh
-                .handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-                .map(JoinHandle::abort_handle)
-                .collect();
-            for a in rest {
-                a.abort();
-            }
+            left.sort();
         }
+        sh.rec.count(
+            if left.is_empty() {
+                "mesh_node_shutdown_clean"
+            } else {
+                "mesh_node_shutdown_aborted"
+            },
+            Scope::Node,
+        );
+        tracing::debug!(
+            ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "mesh shutdown: done"
+        );
         let limit = Arc::clone(&sh.strangers);
         let _ = tokio::task::spawn_blocking(move || limit.write_if_due(true)).await;
+        left
     }
 }
 
