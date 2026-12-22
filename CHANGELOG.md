@@ -2,6 +2,18 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.6.2
+
+### Changed
+- **A parked envelope tells the host it waits (#1114).** An envelope with no link answering for
+  its recipient and no forwarder up used to be kept in silence until it expired, up to two hours
+  later. The host now hears `SendOutcome::Waiting` once, when it is first parked. It is not final:
+  a final outcome follows. Counted as `mesh_mail_out_waiting`. A host's `match` on `SendOutcome`
+  needs the new arm.
+- **A refused mail claim is named (#1114).** When a peer's claim to answer for a recipient is
+  refused, the node logs it once per link and recipient at INFO, with the first six bytes of the
+  recipient id.
+
 ## 47.6.1
 
 ### Fixed

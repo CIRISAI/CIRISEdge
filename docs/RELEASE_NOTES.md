@@ -1,5 +1,17 @@
 # CIRISEdge Release Notes
 
+# v47.6.2: the host hears that an envelope waits
+
+When no link answers for an envelope's recipient and no forwarder is up, the envelope is kept and
+goes when one appears. The host used to hear nothing until it expired, up to two hours later. It now
+hears `SendOutcome::Waiting` at once (not final; the final outcome still follows), and a refused
+mail claim is logged once by link and recipient. Found through Server's add-device later-invite
+scenario, where envelopes to a joiner's not-yet-seated room key waited unseen; the host now
+addresses those to the joiner's node key (CIRISServer#1073).
+
+`SendOutcome` gains a variant: a host's exhaustive `match` needs the new arm. persist v63.3.0 and the
+rest of the stack are unchanged; no wire change.
+
 # v47.6.1: adding a device no longer hangs
 
 A new device dials its owner's node as a stranger, so their link starts as first contact. The owner

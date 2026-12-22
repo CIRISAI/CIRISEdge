@@ -1,4 +1,7 @@
-# CIRIS Edge 47.6.1: the features it has, and where each stands
+# CIRIS Edge 47.6.2: the features it has, and where each stands
+
+**47.6.2** is 47.6.1 with a parked envelope reported to the host as `Waiting` and a refused mail
+claim logged by name (#1114).
 
 **47.6.1** is 47.6.0 with the add-device join fixed when its request crosses the link's promotion
 (#1175).
