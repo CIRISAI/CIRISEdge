@@ -1947,3 +1947,36 @@ async fn persist_adapter_an_owner_reading_that_waits_is_a_wait_never_corrupt() {
         MayReceive::Yes
     );
 }
+
+/// Would catch `device_list_owed` left at the trait's default on the real
+/// store (`Unavailable`, so a contact was never handed a device list; #1178):
+/// it answers from persist's `list_owed` (the Kernel's rule from 63.3), and a
+/// peer holding no row a device signed as the person is owed nothing.
+#[tokio::test]
+async fn persist_adapter_device_list_owed_answers_from_the_store() {
+    let (a, b) = (real_node(0xe9).await, real_node(0xea).await);
+    let person = person_of(owner_seed(&a)).await;
+    for n in [&a, &b] {
+        for r in [&a.record, &b.record, &person.record] {
+            let _ = n.store.put(Arc::from(&r[..]), None).await;
+        }
+    }
+    let owed = a
+        .store
+        .device_list_owed(&PeerRef::new(&person.key), &PeerRef::new(&b.key))
+        .await
+        .expect("the real store answers device_list_owed");
+    assert!(
+        owed.is_empty(),
+        "a peer with no row of the person: {owed:?}"
+    );
+    let unknown = a
+        .store
+        .device_list_owed(
+            &PeerRef::new("urn:ietf:params:oauth:ckt:sha-256:none"),
+            &PeerRef::new(&b.key),
+        )
+        .await
+        .expect("an unknown person is an empty answer, not a wait");
+    assert!(unknown.is_empty());
+}

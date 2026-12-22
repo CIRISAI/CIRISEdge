@@ -1807,6 +1807,22 @@ impl StorePort for PersistStore {
         }))
     }
 
+    /// Persist's `list_owed` (v63.3: the Kernel's `seat::device_list_owed`,
+    /// CC 3.3.6.4): the full list of `person`'s list rows `peer` is owed, by
+    /// row id, or none. "Nothing owed" and "person unknown" are both empty.
+    async fn device_list_owed(
+        &self,
+        person: &PeerRef,
+        peer: &PeerRef,
+    ) -> Result<Vec<RowId>, PortError> {
+        let owed = self
+            .engine
+            .list_owed(&person.0.to_string(), &peer.0.to_string())
+            .await
+            .map_err(|e| PortError::Unavailable(format!("device_list_owed: {e}")))?;
+        Ok(owed.into_iter().map(|r| RowId(r.0)).collect())
+    }
+
     /// Persist's `lists_missing_here`: each person whose list rows this node
     /// lacks, with the ids to ask for. Rows that are held and wait on a key
     /// are not asked for.
