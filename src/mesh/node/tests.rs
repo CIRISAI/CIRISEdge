@@ -765,6 +765,85 @@ async fn node_a_stranger_request_is_handled_refused_without_a_handler_and_rate_l
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
+/// A link layer that loses its next send once armed: the answer a far end
+/// never gets.
+struct LoseOnce {
+    inner: Arc<MemLink>,
+    armed: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl LinkLayer for LoseOnce {
+    async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError> {
+        self.inner.dial(to).await
+    }
+    async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.inner.send(link, bytes).await
+    }
+    async fn close(&self, link: LinkHandle) {
+        self.inner.close(link).await;
+    }
+    fn part_size(&self, link: LinkHandle) -> usize {
+        self.inner.part_size(link)
+    }
+    async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
+        self.inner.announce(app_data).await
+    }
+    fn own_destination(&self) -> [u8; 16] {
+        self.inner.own_destination()
+    }
+    fn take_events(&self) -> Option<mpsc::Receiver<LinkEvent>> {
+        self.inner.take_events()
+    }
+}
+
+/// Arms the layer to lose its next send, then answers: the answer is lost.
+struct AnswerLost(Arc<AtomicBool>);
+
+#[async_trait]
+impl RequestHandler for AnswerLost {
+    async fn handle(&self, _req: IncomingRequest) -> (Status, Vec<u8>) {
+        self.0.store(true, Ordering::SeqCst);
+        (Status::Ok, b"pong".to_vec())
+    }
+}
+
+/// Would catch an asker that waits out its deadline for an answer the far end
+/// sent and it never got (#1175's second shape: the owner answered on a link
+/// that was gone at its end). The request is asked again with its id, and
+/// the door answers the repeat with the answer it kept.
+#[tokio::test]
+async fn node_a_request_whose_answer_was_lost_is_asked_again_and_answered() {
+    let net = MemNet::new(9);
+    let (b, s) = (spec(&net, "b", 0xb2), spec(&net, "s", 0x5e));
+    learn(&s, &b);
+    let armed = Arc::new(AtomicBool::new(false));
+    let lossy = Arc::new(LoseOnce {
+        inner: b.layer.clone(),
+        armed: Arc::clone(&armed),
+    });
+    let mb = Mesh::start(config(&b, lossy, vec![])).await.unwrap();
+    let ms = start(&s, vec![]).await;
+    mb.on_request(9, Arc::new(AnswerLost(Arc::clone(&armed))));
+    let t0 = tokio::time::Instant::now();
+    let got = ms
+        .request(b.dest, &b.kid, 9, b"ping".to_vec(), Duration::from_secs(20))
+        .await;
+    assert_eq!(got.unwrap(), (Status::Ok, b"pong".to_vec()));
+    let asked = ms
+        .metrics_totals()
+        .get(super::fold::TOKEN_ASKED_AGAIN)
+        .copied()
+        .unwrap_or(0);
+    assert!(asked >= 1, "asked again: {:?}", ms.metrics_totals());
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    ms.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
 /// A link layer whose sends can be made to hang for ever.
 struct Stall {
     inner: Arc<MemLink>,

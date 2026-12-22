@@ -56,7 +56,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rand::RngCore;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::task::JoinHandle;
 
 use super::accord::{AccordBudgetConfig, AccordBundles};
 use super::admit::AdmitConfig;
@@ -7108,10 +7108,23 @@ impl MeshHandle {
         let result = if sent.is_err() {
             Err(MeshError::Timeout)
         } else {
-            match tokio::time::timeout_at(deadline, rx).await {
-                Ok(Ok(o)) => Ok((o.status, o.payload)),
-                Ok(Err(_)) => Err(MeshError::Shutdown),
-                Err(_) => Err(MeshError::Timeout),
+            // An answer can be given on a link that is gone at the far end
+            // while this end still holds it up: nothing would send it again.
+            // So a request with no answer is asked again, re-signed for the
+            // live link, at a doubling gap until its deadline (#1175).
+            let mut rx = rx;
+            let mut gap = Duration::from_millis(fold::ASK_AGAIN_FIRST_MS);
+            loop {
+                let next = (tokio::time::Instant::now() + gap).min(deadline);
+                match tokio::time::timeout_at(next, &mut rx).await {
+                    Ok(Ok(o)) => break Ok((o.status, o.payload)),
+                    Ok(Err(_)) => break Err(MeshError::Shutdown),
+                    Err(_) if next >= deadline => break Err(MeshError::Timeout),
+                    Err(_) => {
+                        fold::ask_again(sh, id).await;
+                        gap = (gap * 2).min(Duration::from_millis(fold::ASK_AGAIN_MAX_MS));
+                    }
+                }
             }
         };
         {
