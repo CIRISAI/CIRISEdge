@@ -119,6 +119,49 @@ pub const TOKEN_UNKNOWN_LINK: &str = "mesh_shape_unknown_link";
 pub const TOKEN_REFERRED: &str = "mesh_shape_referred";
 /// A link was shaped.
 pub const TOKEN_SHAPED: &str = "mesh_shape_started";
+/// A link was shaped at the `seat` class (both ends seats, each proven).
+pub const TOKEN_AGREED_SEAT: &str = "mesh_shape_agreed_seat";
+/// A link was shaped at the `server` class.
+pub const TOKEN_AGREED_SERVER: &str = "mesh_shape_agreed_server";
+/// A link was shaped at the `home` class.
+pub const TOKEN_AGREED_HOME: &str = "mesh_shape_agreed_home";
+/// A link was shaped at a phone class (Wi-Fi or cellular).
+pub const TOKEN_AGREED_PHONE: &str = "mesh_shape_agreed_phone";
+
+/// The token counted when a link is shaped at `class`.
+const fn agreed_token(class: BudgetClass) -> &'static str {
+    match class {
+        BudgetClass::Seat => TOKEN_AGREED_SEAT,
+        BudgetClass::Server => TOKEN_AGREED_SERVER,
+        BudgetClass::Home => TOKEN_AGREED_HOME,
+        BudgetClass::PhoneWifi | BudgetClass::PhoneCellular | BudgetClass::Off => {
+            TOKEN_AGREED_PHONE
+        }
+    }
+}
+
+/// Count a shaped link by its agreed class and name it once at INFO: the peer
+/// (shortened), the class and the rate each way.
+fn note_shaped(out: &mut Vec<BookAction>, link: LinkHandle, peer: Option<&PeerRef>, a: &Agreement) {
+    count(out, TOKEN_SHAPED);
+    count(out, agreed_token(a.class));
+    let peer = peer.map_or_else(String::new, |p| {
+        p.0.chars()
+            .rev()
+            .take(8)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect()
+    });
+    tracing::info!(
+        link = link.0,
+        peer = %peer,
+        class = a.class.as_str(),
+        bytes_per_s = a.bytes_per_s,
+        "shaping: a link is shaped"
+    );
+}
 /// A link was resolved as unshaped.
 pub const TOKEN_RESOLVED_UNSHAPED: &str = "mesh_shape_resolved_unshaped";
 /// A peer's offer or answer could not be encoded.
@@ -1217,7 +1260,7 @@ impl ShapingBook {
                 peer_offer: offer,
             };
         }
-        count(out, TOKEN_SHAPED);
+        note_shaped(out, link, entry.peer.as_ref(), &agreement);
         out.push(BookAction::Shape { link, agreement });
     }
 
@@ -1390,7 +1433,8 @@ impl ShapingBook {
                 peer_offer: answer,
             };
         }
-        count(out, TOKEN_SHAPED);
+        let peer = self.links.get(&link).and_then(|l| l.peer.clone());
+        note_shaped(out, link, peer.as_ref(), &agreement);
         out.push(BookAction::Shape { link, agreement });
     }
 
@@ -2248,6 +2292,29 @@ mod tests {
             shape_inbound(&mut b, 10 + i, u32::try_from(100 + i).unwrap(), ORDINARY, 0);
         }
         assert!(seat_inbound(&mut b, 1, 2), "people never crowd out a seat");
+    }
+
+    /// Catches a shaped link counted with no class, or under the wrong one:
+    /// the Bridges read `mesh_shape_agreed_seat` to know two seats shape at
+    /// the seat class, not at `server`.
+    #[test]
+    fn a_shaped_link_is_counted_by_the_class_it_agreed() {
+        let mut b = book(seat_policy());
+        b.on(BookEvent::SeatsChanged { seats: vec![pr(2)] });
+        keyed(&mut b, 1, 2, false, seat_facts(), 0);
+        let a = offer(&mut b, 1, offer_bytes(BudgetClass::Seat, false), 0);
+        assert_eq!(counted(&a, TOKEN_SHAPED), 1);
+        assert_eq!(counted(&a, TOKEN_AGREED_SEAT), 1);
+        assert_eq!(counted(&a, TOKEN_AGREED_SERVER), 0);
+        // A seat beside an ordinary server peer agrees at server.
+        keyed(&mut b, 2, 3, false, ORDINARY, 0);
+        let a = offer(&mut b, 2, offer_bytes(BudgetClass::Server, false), 0);
+        assert_eq!(counted(&a, TOKEN_AGREED_SERVER), 1);
+        assert_eq!(counted(&a, TOKEN_AGREED_SEAT), 0);
+        // A seat-class offer from a peer this end holds no proof of: server.
+        keyed(&mut b, 3, 4, false, ORDINARY, 0);
+        let a = offer(&mut b, 3, offer_bytes(BudgetClass::Seat, false), 0);
+        assert_eq!(counted(&a, TOKEN_AGREED_SERVER), 1);
     }
 
     /// Catches a seat share kept on a node that is not a seat, and a dialling

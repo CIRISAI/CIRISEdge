@@ -493,6 +493,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_mail_held` | `src/mesh/mailbox.rs` |
 | `mesh_mail_hops_exhausted` | `src/mesh/mailbox.rs` |
 | `mesh_mail_membership_ignored` | `src/mesh/mailbox.rs` |
+| `mesh_mail_out_waiting` | `src/mesh/mailbox.rs` |
 | `mesh_mail_outstanding_full` | `src/mesh/mailbox.rs` |
 | `mesh_mail_rate_limited` | `src/mesh/mailbox.rs` |
 | `mesh_mail_recipient_full` | `src/mesh/mailbox.rs` |
@@ -801,6 +802,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_serve_not_found` | `src/mesh/replicate.rs` |
 | `mesh_serve_overflow` | `src/mesh/replicate.rs` |
 | `mesh_serve_too_large` | `src/mesh/replicate.rs` |
+| `mesh_shape_agreed_home` | `src/mesh/shape/book.rs` |
+| `mesh_shape_agreed_phone` | `src/mesh/shape/book.rs` |
+| `mesh_shape_agreed_seat` | `src/mesh/shape/book.rs` |
+| `mesh_shape_agreed_server` | `src/mesh/shape/book.rs` |
 | `mesh_shape_answer_mismatch` | `src/mesh/shape/book.rs` |
 | `mesh_shape_answer_unexpected` | `src/mesh/peer.rs` |
 | `mesh_shape_asked_idle` | `src/mesh/shape/book.rs` |
@@ -809,6 +814,16 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_shape_catch_up_capped` | `src/mesh/shape/shaper.rs` |
 | `mesh_shape_cell_malformed` | `src/mesh/shape/cell.rs` |
 | `mesh_shape_cell_unshaped` | `src/mesh/peer.rs` |
+| `mesh_shape_cells_received_home` | `src/mesh/wire/shaper.rs` |
+| `mesh_shape_cells_received_phone` | `src/mesh/wire/shaper.rs` |
+| `mesh_shape_cells_received_seat` | `src/mesh/wire/shaper.rs` |
+| `mesh_shape_cells_received_server` | `src/mesh/wire/shaper.rs` |
+| `mesh_shape_cells_sent_cover` | `src/mesh/wire/shaper.rs` |
+| `mesh_shape_cells_sent_home` | `src/mesh/wire/shaper.rs` |
+| `mesh_shape_cells_sent_phone` | `src/mesh/wire/shaper.rs` |
+| `mesh_shape_cells_sent_real` | `src/mesh/wire/shaper.rs` |
+| `mesh_shape_cells_sent_seat` | `src/mesh/wire/shaper.rs` |
+| `mesh_shape_cells_sent_server` | `src/mesh/wire/shaper.rs` |
 | `mesh_shape_control_malformed` | `src/mesh/shape/cell.rs` |
 | `mesh_shape_direct_lost` | `src/mesh/shape/book.rs` |
 | `mesh_shape_empty_message` | `src/mesh/shape/shaper.rs` |
@@ -833,6 +848,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_shape_resolved_unshaped` | `src/mesh/shape/book.rs` |
 | `mesh_shape_schedule_restarted` | `src/mesh/shape/shaper.rs` |
 | `mesh_shape_seat_lost` | `src/mesh/shape/book.rs` |
+| `mesh_shape_seats_changed` | `src/mesh/node.rs` |
 | `mesh_shape_second_offer` | `src/mesh/shape/book.rs` |
 | `mesh_shape_shed` | `src/mesh/shape/book.rs` |
 | `mesh_shape_started` | `src/mesh/shape/book.rs` |
