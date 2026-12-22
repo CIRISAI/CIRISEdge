@@ -164,6 +164,12 @@ impl RequestHandler for NoticeHandler {
 }
 
 /// The newest attributed identity link to each peer.
+/// The last eight characters of a reference: enough to match log lines.
+fn short(p: &PeerRef) -> String {
+    let n = p.0.chars().count();
+    p.0.chars().skip(n.saturating_sub(8)).collect()
+}
+
 fn linked(sh: &Shared) -> HashMap<PeerRef, LinkHandle> {
     let g = sh.lock();
     let mut out: HashMap<PeerRef, (u64, LinkHandle)> = HashMap::new();
@@ -292,6 +298,12 @@ async fn run_ask(sh: &Arc<Shared>, s: Start) -> End {
             after: t.r.after,
         });
         let answer = request_to(sh, s.link, &s.peer, dl::DEVICE_LIST_KIND, ask).await;
+        tracing::debug!(
+            peer = %short(&s.peer),
+            person = %short(&s.person),
+            answered = matches!(answer, Ok((Status::Ok, _))),
+            "device list: asked for a list"
+        );
         let body = match answer {
             Ok((Status::Ok, body)) => body,
             Ok((Status::Refused(name), _)) if name == NO_HANDLER => {
@@ -334,6 +346,11 @@ async fn run_ask(sh: &Arc<Shared>, s: Start) -> End {
         }
         if let Some(kept) = kept {
             sh.rec.count(TOKEN_TAKEN, Scope::Node);
+            tracing::info!(
+                peer = %short(&s.peer),
+                person = %short(&s.person),
+                "device list: a person's list was taken"
+            );
             return End::Done {
                 list: t.r.list,
                 kept,
@@ -416,6 +433,11 @@ pub(super) async fn ask_loop(
             (dirty, read_at) = (false, now + LACKING_GAP_MS);
             match sh.store.device_lists_missing().await {
                 Ok(missing) => {
+                    tracing::debug!(
+                        persons = missing.len(),
+                        rows = missing.iter().map(|m| m.rows.len()).sum::<usize>(),
+                        "device list: what this node lacks, read"
+                    );
                     book.set_missing(&missing, now);
                     if !book.lacks() {
                         unnamed.clear();
@@ -478,6 +500,12 @@ pub(super) async fn ask_loop(
                 // does not.
                 let names = tie(&sh, &mut book, &n.peer, since(zero)).await;
                 let tied = names.contains(&n.person.0);
+                tracing::debug!(
+                    peer = %short(&n.peer),
+                    person = %short(&n.person),
+                    tied,
+                    "device list: a notice came"
+                );
                 book.notice_of(&n.peer, &n.person, tied, n.list, since(zero));
             }
             Some((id, end)) = done.recv() => book.end(id, end, since(zero)),
@@ -530,6 +558,10 @@ pub(super) async fn notice_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<b
             match sh.store.own_device_list().await {
                 Ok(new) => {
                     if new != own {
+                        tracing::debug!(
+                            person = %new.as_ref().map_or_else(|| "none".into(), |o| short(&o.person)),
+                            "device list: this node's person and list read anew"
+                        );
                         own = new;
                         to_read.clear();
                         if own.is_some() {
@@ -591,6 +623,11 @@ pub(super) async fn notice_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<b
                     break;
                 };
                 fails = 0;
+                tracing::debug!(
+                    peer = %short(&peer),
+                    owed = rows.len(),
+                    "device list: what a linked peer is owed, read"
+                );
                 if !rows.is_empty() {
                     (t.due_ms, t.tries) = (Some(now), 0);
                     t.list = dl::list_hash(sh.store.as_ref(), &rows).await.ok();
@@ -610,6 +647,7 @@ pub(super) async fn notice_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<b
                 t.tries += 1;
                 running += 1;
                 sh.rec.count(TOKEN_NOTICE_SENT, Scope::Node);
+                tracing::debug!(peer = %short(peer), "device list: a notice is sent");
                 let (sh2, done_tx) = (Arc::clone(&sh), done_tx.clone());
                 let (peer, link, body) =
                     (peer.clone(), t.link, dl::encode_notice(&o.person, t.list));

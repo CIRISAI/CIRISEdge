@@ -740,6 +740,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_request` | `src/mesh/frame.rs` |
 | `mesh_request_answer_again` | `src/mesh/request.rs` |
 | `mesh_request_answer_kept` | `src/mesh/node/fold.rs` |
+| `mesh_request_asked_again` | `src/mesh/node/fold.rs` |
 | `mesh_request_bad_proof` | `src/mesh/gauge.rs` |
 | `mesh_request_device_list_key_pending` | `src/mesh/request.rs` |
 | `mesh_request_device_list_notice_key_pending` | `src/mesh/request.rs` |
@@ -1108,4 +1109,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1099 tokens.
+1100 tokens.
