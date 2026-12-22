@@ -274,6 +274,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_accord_already_held` | `src/mesh/replicate.rs` |
 | `mesh_accord_budget_bytes` | `src/mesh/replicate.rs` |
 | `mesh_accord_budget_statements` | `src/mesh/replicate.rs` |
+| `mesh_accord_bundle_withheld` | `src/mesh/accord.rs` |
 | `mesh_accord_cited_other` | `src/mesh/accord.rs` |
 | `mesh_accord_intake_backlog` | `src/mesh/node.rs` |
 | `mesh_accord_intake_orphan` | `src/mesh/replicate.rs` |
@@ -1105,4 +1106,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1080 tokens.
+1097 tokens.

@@ -421,7 +421,7 @@ pub struct WireConfig {
     /// The serve seats the host names (every serve node of the trust root it
     /// holds), for the shaper: a link to one of them takes a seat slot when
     /// this node is a seat. Joined with the store's seats in force; change it
-    /// later with [`Node::set_serve_seats`].
+    /// later with [`MeshHandle::set_serve_seats`](crate::mesh::node::MeshHandle::set_serve_seats).
     pub serve_seats: Vec<PeerRef>,
 }
 
