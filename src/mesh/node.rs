@@ -6352,7 +6352,13 @@ fn pairing_signer_refused(
 /// HOOKUP pairing: requests held for a key whose link closed under them,
 /// replaced by that key's new request (on `link`), are withdrawn: each code
 /// goes, and nothing can release them later.
-fn withdraw_replaced(sh: &Arc<Shared>, link: LinkHandle, replaced: Vec<[u8; 16]>) {
+/// `stale`: the door replaced a join the same key had pending on another
+/// link (a restarted device); counted here, after the lock is let go.
+fn withdraw_replaced(sh: &Arc<Shared>, link: LinkHandle, replaced: Vec<[u8; 16]>, stale: bool) {
+    if stale {
+        sh.rec
+            .count(TOKEN_KEY_PENDING_STALE_REPLACED, sh.scope_of(link));
+    }
     for id in replaced {
         sh.lock().held_requests.remove(&id);
         let ev = sh
@@ -6378,6 +6384,11 @@ fn link_transcripts(i: &LinkInfo) -> Option<Vec<[u8; 32]>> {
     )
 }
 
+/// A pending request was replaced by the same key's new request on another
+/// link: an asker that restarted while its old link was not yet known closed.
+const TOKEN_KEY_PENDING_STALE_REPLACED: &str = "mesh_request_key_pending_stale_replaced";
+
+#[allow(clippy::too_many_lines)] // the door's one decision, answered arm by arm
 fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, frame: &Frame) {
     let now = sh.clock.now_ms();
     let attributed = peer.is_some();
@@ -6400,10 +6411,11 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
             now,
             &*sh.verifier,
         );
-        (d, g.door.take_replaced())
+        let stale = g.door.take_stale_replaced() > 0;
+        (d, g.door.take_replaced(), stale)
     };
-    let (decision, replaced) = decision;
-    withdraw_replaced(sh, link, replaced);
+    let (decision, replaced, stale) = decision;
+    withdraw_replaced(sh, link, replaced, stale);
     match decision {
         RequestDecision::Refused { token, respond } => {
             // The first request from a key the door has not admitted yet waits

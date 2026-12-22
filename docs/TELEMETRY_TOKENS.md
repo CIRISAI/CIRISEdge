@@ -752,6 +752,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_request_device_list_rate_link` | `src/mesh/request.rs` |
 | `mesh_request_duplicate_id` | `src/mesh/request.rs` |
 | `mesh_request_key_pending` | `src/mesh/request.rs` |
+| `mesh_request_key_pending_stale_replaced` | `src/mesh/node.rs` |
 | `mesh_request_not_a_request` | `src/mesh/request.rs` |
 | `mesh_request_orphan_replaced` | `src/mesh/request.rs` |
 | `mesh_request_orphaned` | `src/mesh/request.rs` |
@@ -1109,4 +1110,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1100 tokens.
+1101 tokens.
