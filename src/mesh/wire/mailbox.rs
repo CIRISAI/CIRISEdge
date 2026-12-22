@@ -685,6 +685,14 @@ impl MailWire {
                 );
                 if before.is_none() {
                     self.host.count(TOKEN_CLAIM_REFUSED);
+                    // Named once per link and id (#1114): mail for this id
+                    // does not go to this link while the claim stays refused.
+                    tracing::info!(
+                        link = link.0,
+                        recipient = %hex_prefix(&id),
+                        "mailbox: a peer's claim to answer for a recipient was refused; \
+                         its mail does not go to this link"
+                    );
                 }
                 if was_honoured {
                     self.tell_proven(link, now_ms);
@@ -863,6 +871,16 @@ impl MailWire {
             }
         }
     }
+}
+
+/// The first six bytes of a recipient id, in hex: enough to match a log line
+/// to the sender's, no more.
+fn hex_prefix(id: &[u8; RECIPIENT_LEN]) -> String {
+    id.iter().take(6).fold(String::new(), |mut h, b| {
+        use std::fmt::Write as _;
+        let _ = write!(h, "{b:02x}");
+        h
+    })
 }
 
 #[cfg(test)]

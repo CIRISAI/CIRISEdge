@@ -91,6 +91,10 @@ pub const TOKEN_STRANGER_RECIPIENTS: &str = "mesh_mail_stranger_recipients";
 pub const TOKEN_STRANGER_HOPS: &str = "mesh_mail_stranger_hops";
 /// A `RoomBody` had no peer to go to, and is never held.
 pub const TOKEN_ROOM_BODY_NO_ROUTE: &str = "mesh_mail_room_body_no_route";
+/// An envelope this node sent was parked: no link answers for its recipient
+/// and no forwarder is up. Counted once per envelope, with the host told
+/// `SendOutcome::Waiting`.
+pub const TOKEN_OUT_WAITING: &str = "mesh_mail_out_waiting";
 
 /// An envelope was refused: every duplicate-suppression slot holds a live id.
 pub const TOKEN_SEEN_FULL: &str = "mesh_mail_seen_full";
@@ -118,6 +122,11 @@ pub enum SendOutcome {
     /// lifetime of zero or over `MAX_SEALED_TTL_S`). Sending it again unchanged
     /// gets the same answer.
     Invalid,
+    /// NOT FINAL. No link answers for the recipient yet and no forwarder is
+    /// up, so the envelope is kept and goes when one appears; told once, when
+    /// it is first parked. A final outcome follows (`Delivered`, `Held`,
+    /// `NoRoute`, `Expired`), at the latest when its lifetime ends.
+    Waiting,
 }
 
 /// The bounds and timings of a `Mailbox`.
@@ -496,6 +505,8 @@ struct Out {
     /// A link refused it for its rate: with no other link, the outcome is
     /// `RateLimited`, not `NoRoute`.
     limited: bool,
+    /// The host was told it waits (`SendOutcome::Waiting`).
+    told_waiting: bool,
 }
 
 /// The fields of an arriving `Sealed` other than its bytes.
@@ -1521,6 +1532,7 @@ impl Mailbox {
             tried: Vec::new(),
             currents: Vec::new(),
             limited: false,
+            told_waiting: false,
         });
         self.route_out(id, now, out);
     }
@@ -1593,8 +1605,18 @@ impl Mailbox {
                 self.finish_out(id, ended, out);
             } else if !o.tried.is_empty() {
                 self.finish_out(id, ended, out);
+            } else if !o.told_waiting {
+                // It waits for a link or a forwarder to appear: the host is
+                // told so once, not left to hear only at `Expired`.
+                if let Some(o) = self.outs.iter_mut().find(|o| o.id == id) {
+                    o.told_waiting = true;
+                }
+                count(out, TOKEN_OUT_WAITING);
+                out.push(MailAction::Outcome {
+                    id,
+                    outcome: SendOutcome::Waiting,
+                });
             }
-            // Otherwise it waits for a forwarder to appear.
             return;
         }
         let frame = Self::out_frame(o, now);
@@ -2294,11 +2316,19 @@ mod tests {
     }
 
     /// Catches a send with no forwarder that fails at once instead of
-    /// waiting for one.
+    /// waiting for one, and a parked envelope the host hears nothing about
+    /// until it expires (#1114): it is told `Waiting` once, not again while
+    /// it waits.
     #[test]
     fn a_send_with_no_forwarder_waits_and_goes_out_when_one_appears() {
         let mut m = Mailbox::new(MailboxConfig::default());
         let a = send_ev(&mut m, 1, 7, 60, 0);
+        assert_eq!(outcomes(&a), vec![SendOutcome::Waiting]);
+        assert_eq!(counts(&a, TOKEN_OUT_WAITING), 1);
+        assert_eq!(m.outstanding(), 1);
+        // A link that does not answer for it comes up: still waiting, not
+        // told again.
+        let a = attr(&mut m, L2, false, 1_000);
         assert!(outcomes(&a).is_empty());
         assert_eq!(m.outstanding(), 1);
         let a = attr(&mut m, L1, true, 5_000);
