@@ -1517,9 +1517,18 @@ async fn sleep_until_wake(wake_at: Option<u64>, clock: &dyn Clock) {
 /// with no accord read gives no frames (counted). Direction neutral: call it
 /// at a dialler and at a dialled node alike. See `mesh::accord`.
 pub async fn accord_frames_to_send_first(store: &dyn StorePort, counters: &Counters) -> Vec<Frame> {
+    accord_frames_to_send_first_with(store, counters, super::accord::AccordBundles::default()).await
+}
+
+/// [`accord_frames_to_send_first`] with the bundles `bundles` allows.
+pub async fn accord_frames_to_send_first_with(
+    store: &dyn StorePort,
+    counters: &Counters,
+    bundles: super::accord::AccordBundles,
+) -> Vec<Frame> {
     use super::accord::{
-        accord_first_frames, guard_accord, MAX_ACCORD_BYTES, MAX_ACCORD_STATEMENTS,
-        TOKEN_ACCORD_UNAVAILABLE,
+        accord_first_frames, guard_accord, keep_bundles, MAX_ACCORD_BYTES, MAX_ACCORD_STATEMENTS,
+        TOKEN_ACCORD_BUNDLE_WITHHELD, TOKEN_ACCORD_UNAVAILABLE,
     };
     let Ok(set) = store
         .accord_set(MAX_ACCORD_STATEMENTS, MAX_ACCORD_BYTES)
@@ -1535,6 +1544,10 @@ pub async fn accord_frames_to_send_first(store: &dyn StorePort, counters: &Count
     let (frames, counts) = accord_first_frames(&plan);
     for (token, n) in &counts {
         counters.add_by(token, *n);
+    }
+    let (frames, withheld) = keep_bundles(frames, bundles);
+    if withheld > 0 {
+        counters.add_by(TOKEN_ACCORD_BUNDLE_WITHHELD, withheld);
     }
     let rows = frames
         .iter()
@@ -3013,6 +3026,44 @@ mod tests {
         );
         stop.send(true).unwrap();
         h.await.unwrap();
+    }
+
+    /// Catches a successor bundle handed to a peer on a link's first frames:
+    /// a node on persist 62.10 or older stores it beside its root and cannot
+    /// start again. By default only the first bundle in the store's order (the
+    /// root) goes, every row still goes, and the bundle left out is counted;
+    /// `AccordBundles::All` sends both.
+    #[tokio::test]
+    async fn only_the_root_bundle_goes_in_the_accord_set_by_default() {
+        use crate::mesh::accord::{AccordBundles, TOKEN_ACCORD_BUNDLE_WITHHELD};
+        let a = node("urn:a");
+        // `set_accord_items` replaces the set: rows first, then the bundles.
+        a.mem.set_accord_items(&[(1, b"a cited record")]);
+        a.mem.add_accord_object(0, &[b"bundle v1 voice"]);
+        a.mem.add_accord_object(0, &[b"bundle v2 voice"]);
+        let objects = |fs: &[Frame]| -> Vec<Vec<u8>> {
+            fs.iter()
+                .filter_map(|f| match f {
+                    Frame::Object { statements, .. } => Some(statements[0].to_vec()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let rows = |fs: &[Frame]| fs.iter().filter(|f| matches!(f, Frame::Row { .. })).count();
+        let c = Counters::default();
+        let frames = accord_frames_to_send_first(&*a.port, &c).await;
+        assert_eq!(objects(&frames), vec![b"bundle v1 voice".to_vec()]);
+        assert_eq!(rows(&frames), 1, "rows still go");
+        assert_eq!(c.get(TOKEN_ACCORD_BUNDLE_WITHHELD), 1);
+        let c = Counters::default();
+        let all = accord_frames_to_send_first_with(&*a.port, &c, AccordBundles::All).await;
+        assert_eq!(objects(&all).len(), 2);
+        assert_eq!(c.get(TOKEN_ACCORD_BUNDLE_WITHHELD), 0);
+        let c = Counters::default();
+        let none = accord_frames_to_send_first_with(&*a.port, &c, AccordBundles::None).await;
+        assert!(objects(&none).is_empty());
+        assert_eq!(rows(&none), 1);
+        assert_eq!(c.get(TOKEN_ACCORD_BUNDLE_WITHHELD), 2);
     }
 
     /// Catches a store with no accord read breaking the link: nothing is sent

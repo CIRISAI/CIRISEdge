@@ -55,6 +55,10 @@ pub const MLS_CALL_REMOVAL_REALISED: &str = "mls_call_removal_realised";
 /// first four are through before T runs out for whoever held the removal when
 /// they did.
 pub const MLS_CALL_HOLD_BACK_MS: u64 = 500;
+/// A standing read of the call's head that came back a wait is asked again
+/// this long after, on the call's own clock (CIRISEdge#1180): a store that
+/// was busy for that read may change nothing after it.
+pub const MLS_CALL_STANDING_RETRY_MS: u64 = 1_000;
 /// Call groups no longer kept: the call ended, or the group was idle too long.
 pub const MLS_CALL_GROUP_FORGOTTEN: &str = "mls_call_group_forgotten";
 
@@ -134,6 +138,8 @@ pub(super) struct CallRt {
     checked: Option<(Option<GRowId>, Option<Vec<RowId>>)>,
     /// When a timer round next has something to do (patience).
     wake: Option<u64>,
+    /// When a standing read of the head that waited is asked again (patience).
+    standing_retry: Option<u64>,
     view: watch::Sender<CallGroupView>,
 }
 
@@ -1104,7 +1110,9 @@ impl MlsWire {
             .is_some_and(|r| !r.removals.is_empty() || r.ends.owes());
         self.standing.note_removal(&head, owed);
         let moved = Self::call_rt(rt, &room, call).is_some_and(|c| c.moved == Some(now));
-        if !(reads || moved) || !g.fork_heads().await.is_empty() {
+        let retry = Self::call_rt(rt, &room, call)
+            .is_some_and(|c| c.standing_retry.is_some_and(|at| at <= now));
+        if !(reads || moved || retry) || !g.fork_heads().await.is_empty() {
             return;
         }
         let mut state = self.room_state(rt, &room).await;
@@ -1128,6 +1136,21 @@ impl MlsWire {
             .is_err()
         {
             self.bump(MLS_WIRE_STORE_UNAVAILABLE);
+        }
+        // A wait, or a store that could not answer, is asked again on the
+        // call's clock: nothing in the store may change to ask it again.
+        let waits = matches!(
+            self.standing_of(g.group_ref(), &head),
+            StandingAnswer::Waits(_)
+        );
+        if let Some(c) = Self::call_rt(rt, &room, call) {
+            if waits {
+                let at = now.saturating_add(MLS_CALL_STANDING_RETRY_MS);
+                c.standing_retry = Some(at);
+                c.wake = Some(c.wake.map_or(at, |w| w.min(at)));
+            } else {
+                c.standing_retry = None;
+            }
         }
     }
 
@@ -1182,7 +1205,12 @@ impl MlsWire {
             .filter(|l| owed.contains(&*l.member))
             .map(|l| Arc::clone(&l.member))
             .collect();
+        // What the call's key set was and became (epochs only, never a key),
+        // logged when it changes: the media side opens a frame only with a seed
+        // of the epoch and commit it was sealed at (CIRISEdge#1180).
+        let mut seeds_moved: Option<(Vec<u64>, Vec<u64>, bool)> = None;
         c.view.send_if_modified(|v| {
+            let before: Vec<u64> = v.seeds.iter().map(|s| s.epoch).collect();
             let mut news = v.state != state
                 || v.behind != behind
                 || v.epoch != epoch
@@ -1220,8 +1248,33 @@ impl MlsWire {
                 v.seeds.truncate(CALL_SEEDS);
                 news = true;
             }
+            let after: Vec<u64> = v.seeds.iter().map(|s| s.epoch).collect();
+            if after != before {
+                seeds_moved = Some((before, after, stands));
+            }
             news
         });
+        if let Some(moved) = seeds_moved {
+            log_seeds_moved(&call, epoch, head, moved);
+        }
         Ok(())
     }
+}
+
+/// The info line for a call whose key seeds changed (epochs only, never a key).
+fn log_seeds_moved(
+    call: &CallId,
+    epoch: u64,
+    head: Option<[u8; 32]>,
+    (before, after, stands): (Vec<u64>, Vec<u64>, bool),
+) {
+    tracing::info!(
+        call = %hex::encode(&call.0[..6]),
+        epoch,
+        head = %head.map(|h| hex::encode(&h[..6])).unwrap_or_default(),
+        stands,
+        seeds_before = ?before,
+        seeds_after = ?after,
+        "mls call: the call's key seeds changed"
+    );
 }

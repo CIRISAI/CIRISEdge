@@ -1,6 +1,33 @@
-# CIRIS Edge 47.5.0: the features it has, and where each stands
+# CIRIS Edge 47.6.3: the features it has, and where each stands
 
-**47.5.0** (persist v63.2.0, CIRISKernel kernel-v0.7.14, CIRISVerify v25.0.0, leviculum
+**47.6.3** is 47.6.2 with contacts handed device lists on the real store (#1178), and counters
+for each shaped link's agreed class and its cells.
+
+**47.6.2** is 47.6.1 with a parked envelope reported to the host as `Waiting` and a refused mail
+claim logged by name (#1114).
+
+**47.6.1** is 47.6.0 with the add-device join fixed when its request crosses the link's promotion
+(#1175).
+
+**47.6.0** adopts persist v63.3.0 (CIRISVerify v25.2.0, Kernel 0.8.3): a counted later trust-root
+bundle is in force once held, a node stands in a room only through its owner, and the store refuses
+rows signed by a refused peer. One node-local store migration (V315).
+
+**47.5.4** is 47.5.3 with a seat's eight shaped links split: the other seats in force (at most
+four) and everyone else, seat links no longer outside the eight; and the shaper learns which peers
+are seats from the host (`WireConfig::serve_seats`, `Node::set_serve_seats`) and the store, so two
+seats agree the `seat` class.
+
+**47.5.3** is 47.5.2 with two fixes: a link's accord set carries only the root trust bundle, so a
+successor never reaches an old node that cannot read it (`WireConfig::accord_bundles`); and person
+lookups to one peer take turns, and an abandoned lookup
+no longer stays marked as under way (#1184).
+
+**47.5.2** is 47.5.1 with three fixes: a seat re-walks its feed for an overflowed withheld set only
+on the repeating-pass clock (#1182); a call joiner whose standing read waits reads the key (#1180);
+a host waiting for a call frame is told when the call ends.
+
+**47.5.1** (persist v63.2.1; 47.5.0 was on v63.2.0; CIRISKernel kernel-v0.7.14, CIRISVerify v25.0.0, leviculum
 v0.34.0+ciris.7). The section "What 47.5.0 changes" was checked against the 47.5.0 tree and its
 tests on 2026-12-18. The sections after it were read at 47.0.1 (`8cd839c2`) and are kept for
 what did not change; where they and the 47.5.0 section disagree, the 47.5.0 section holds.

@@ -48,8 +48,13 @@ use crate::load_ladder::{PeerObligation, ServiceTier};
 use crate::mesh::link::LinkHandle;
 use crate::store_port::PeerRef;
 
-/// Most shaped links a node holds, apart from seat links.
+/// Most shaped links a node holds, seat links included.
 pub const DEFAULT_MAX_LINKS: u32 = 8;
+/// Most of a seat's shaped links that go to other seats. A seat's share is
+/// the other seats in force, up to this; the rest of `max_links` is for
+/// every other peer, so seats never take every slot and people never crowd
+/// out the seats.
+pub const SEAT_SHARE_MAX: u32 = 4;
 /// How long the dialler waits for an answer, and the responder for an offer.
 pub const NEGOTIATION_DEADLINE_MS: u64 = 10_000;
 /// The default time an asked link may sit with no real cell before it closes.
@@ -114,6 +119,49 @@ pub const TOKEN_UNKNOWN_LINK: &str = "mesh_shape_unknown_link";
 pub const TOKEN_REFERRED: &str = "mesh_shape_referred";
 /// A link was shaped.
 pub const TOKEN_SHAPED: &str = "mesh_shape_started";
+/// A link was shaped at the `seat` class (both ends seats, each proven).
+pub const TOKEN_AGREED_SEAT: &str = "mesh_shape_agreed_seat";
+/// A link was shaped at the `server` class.
+pub const TOKEN_AGREED_SERVER: &str = "mesh_shape_agreed_server";
+/// A link was shaped at the `home` class.
+pub const TOKEN_AGREED_HOME: &str = "mesh_shape_agreed_home";
+/// A link was shaped at a phone class (Wi-Fi or cellular).
+pub const TOKEN_AGREED_PHONE: &str = "mesh_shape_agreed_phone";
+
+/// The token counted when a link is shaped at `class`.
+const fn agreed_token(class: BudgetClass) -> &'static str {
+    match class {
+        BudgetClass::Seat => TOKEN_AGREED_SEAT,
+        BudgetClass::Server => TOKEN_AGREED_SERVER,
+        BudgetClass::Home => TOKEN_AGREED_HOME,
+        BudgetClass::PhoneWifi | BudgetClass::PhoneCellular | BudgetClass::Off => {
+            TOKEN_AGREED_PHONE
+        }
+    }
+}
+
+/// Count a shaped link by its agreed class and name it once at INFO: the peer
+/// (shortened), the class and the rate each way.
+fn note_shaped(out: &mut Vec<BookAction>, link: LinkHandle, peer: Option<&PeerRef>, a: &Agreement) {
+    count(out, TOKEN_SHAPED);
+    count(out, agreed_token(a.class));
+    let peer = peer.map_or_else(String::new, |p| {
+        p.0.chars()
+            .rev()
+            .take(8)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect()
+    });
+    tracing::info!(
+        link = link.0,
+        peer = %peer,
+        class = a.class.as_str(),
+        bytes_per_s = a.bytes_per_s,
+        "shaping: a link is shaped"
+    );
+}
 /// A link was resolved as unshaped.
 pub const TOKEN_RESOLVED_UNSHAPED: &str = "mesh_shape_resolved_unshaped";
 /// A peer's offer or answer could not be encoded.
@@ -193,7 +241,8 @@ pub struct ShapingPolicy {
     pub rho_milli: u16,
     /// The budget window in seconds.
     pub window_s: u32,
-    /// Most shaped links apart from seat links.
+    /// Most shaped links in all, seat links included (a seat splits them:
+    /// see [`SEAT_SHARE_MAX`]).
     pub max_links: u32,
     /// Slots kept back for the anonymous tier. Zero until that tier runs.
     pub layer_reserve: u32,
@@ -594,11 +643,22 @@ impl LinkEntry {
         matches!(&self.phase, Phase::Shaped { agreement, .. } if agreement.class == BudgetClass::Seat)
     }
 
+    /// The link holds, or is asking for, one of a seat's seat slots: shaped
+    /// at the seat class, or a seat-class offer out to a proven seat.
+    fn takes_seat_slot(&self) -> bool {
+        match &self.phase {
+            Phase::Shaped { agreement, .. } => agreement.class == BudgetClass::Seat,
+            Phase::AwaitAnswer { offer, .. } => offer.class == BudgetClass::Seat && self.facts.seat,
+            Phase::AwaitOffer { .. } => false,
+        }
+    }
+
+    /// The link holds, or is asking for, one of the other slots.
     fn counts_toward_bound(&self) -> bool {
         match &self.phase {
-            Phase::Shaped { agreement, .. } => agreement.class != BudgetClass::Seat,
+            Phase::Shaped { .. } => !self.takes_seat_slot(),
             Phase::AwaitAnswer { offer, .. } => {
-                offer.class != BudgetClass::Off && offer.class != BudgetClass::Seat
+                offer.class != BudgetClass::Off && !self.takes_seat_slot()
             }
             Phase::AwaitOffer { .. } => false,
         }
@@ -693,6 +753,52 @@ impl ShapingBook {
             .count()
     }
 
+    /// Seat links, plus seat offers out.
+    pub fn seat_slots_in_use(&self) -> usize {
+        self.links.values().filter(|l| l.takes_seat_slot()).count()
+    }
+
+    /// The slots kept for seat links: on a seat, the other seats in force
+    /// (the roster less this node), at most [`SEAT_SHARE_MAX`] and never more
+    /// than `max_links`; zero on any other node.
+    pub fn seat_share(&self) -> u32 {
+        if self.policy.class != BudgetClass::Seat {
+            return 0;
+        }
+        let others = u32::try_from(self.seats.len()).unwrap_or(u32::MAX);
+        others.min(SEAT_SHARE_MAX).min(self.policy.max_links)
+    }
+
+    /// The slots for every other link: `max_links` less the seat share and
+    /// the layer reserve.
+    fn other_cap(&self) -> u32 {
+        self.policy
+            .max_links
+            .saturating_sub(self.seat_share())
+            .saturating_sub(self.policy.layer_reserve)
+    }
+
+    fn seat_at_bound(&self) -> bool {
+        let cap = usize::try_from(self.seat_share()).unwrap_or(usize::MAX);
+        self.seat_slots_in_use() >= cap
+    }
+
+    /// Whether a link of this kind would find its share full: a seat slot
+    /// when `seat_slot`, otherwise one of the others.
+    fn at_bound_for(&self, seat_slot: bool) -> bool {
+        if seat_slot {
+            self.seat_at_bound()
+        } else {
+            self.at_bound()
+        }
+    }
+
+    /// A link to `facts`' peer takes a seat slot: this node is a seat and the
+    /// peer is proven one.
+    fn seat_slot_for(&self, facts: PeerFacts) -> bool {
+        facts.seat && self.policy.class == BudgetClass::Seat
+    }
+
     /// The policy currently in force.
     pub fn policy(&self) -> &ShapingPolicy {
         &self.policy
@@ -740,10 +846,7 @@ impl ShapingBook {
         if !self.tier.admits_new_shaped_links() {
             return 0;
         }
-        let cap = self
-            .policy
-            .max_links
-            .saturating_sub(self.policy.layer_reserve);
+        let cap = self.other_cap();
         let used = u32::try_from(self.bound_in_use()).unwrap_or(u32::MAX);
         u8::try_from(cap.saturating_sub(used)).unwrap_or(u8::MAX)
     }
@@ -753,13 +856,9 @@ impl ShapingBook {
         self.policy.relay_offering && !self.policy.client_only
     }
 
+    /// The other slots are full.
     fn at_bound(&self) -> bool {
-        let cap = usize::try_from(
-            self.policy
-                .max_links
-                .saturating_sub(self.policy.layer_reserve),
-        )
-        .unwrap_or(usize::MAX);
+        let cap = usize::try_from(self.other_cap()).unwrap_or(usize::MAX);
         self.bound_in_use() >= cap
     }
 
@@ -987,7 +1086,7 @@ impl ShapingBook {
                 } else if self.policy.class == BudgetClass::Off {
                     count(out, TOKEN_UNSHAPED_LINK);
                     Some(TOKEN_UNSHAPED_LINK)
-                } else if self.at_bound() {
+                } else if self.at_bound_for(self.seat_slot_for(facts)) {
                     count(out, TOKEN_REFUSED_AT_BOUND);
                     Some(TOKEN_REFUSED_AT_BOUND)
                 } else if refused {
@@ -1002,7 +1101,8 @@ impl ShapingBook {
                 }
             }
             let wants = self.policy.offers_by_default || self.policy.shaped_only;
-            let shape = shapeable && wants && !refused && !self.at_bound();
+            let full = self.at_bound_for(self.seat_slot_for(facts));
+            let shape = shapeable && wants && !refused && !full;
             let offer = self.our_offer(OfferKind::Offer, part_size, shape);
             self.links.insert(
                 link,
@@ -1125,8 +1225,11 @@ impl ShapingBook {
         let seat_link_possible = entry.facts.seat
             && self.policy.class == BudgetClass::Seat
             && offer.class == BudgetClass::Seat;
-        let refuse = !seat_link_possible
-            && (self.at_bound() || (!self.tier.admits_new_shaped_links() && owed_nothing));
+        let refuse = if seat_link_possible {
+            self.seat_at_bound()
+        } else {
+            self.at_bound() || (!self.tier.admits_new_shaped_links() && owed_nothing)
+        };
         if refuse {
             self.refuse(link, &entry, part_size, out);
             return;
@@ -1157,7 +1260,7 @@ impl ShapingBook {
                 peer_offer: offer,
             };
         }
-        count(out, TOKEN_SHAPED);
+        note_shaped(out, link, entry.peer.as_ref(), &agreement);
         out.push(BookAction::Shape { link, agreement });
     }
 
@@ -1330,7 +1433,8 @@ impl ShapingBook {
                 peer_offer: answer,
             };
         }
-        count(out, TOKEN_SHAPED);
+        let peer = self.links.get(&link).and_then(|l| l.peer.clone());
+        note_shaped(out, link, peer.as_ref(), &agreement);
         out.push(BookAction::Shape { link, agreement });
     }
 
@@ -2055,12 +2159,13 @@ mod tests {
 
     // ---- test 21
 
-    /// Test 21. Catches seat by offer alone, a seat link that counts toward
-    /// the eight, and a seat that stays after it leaves the roster.
+    /// Test 21. Catches seat by offer alone, a seat link that takes one of the
+    /// other slots instead of the seat share, and a seat that stays after it
+    /// leaves the roster.
     #[test]
-    fn seat_is_agreed_only_when_both_ends_prove_it_sits_outside_the_eight_and_closes_when_lost() {
+    fn seat_is_agreed_only_when_both_ends_prove_it_takes_the_seat_share_and_closes_when_lost() {
         let mut p = policy(BudgetClass::Seat, true, false);
-        p.max_links = 1;
+        p.max_links = 3;
         let mut b = book(p);
         let seat = PeerFacts {
             seat: true,
@@ -2076,7 +2181,9 @@ mod tests {
             assert_eq!(ag.class, BudgetClass::Seat);
             assert_eq!(ag.bytes_per_s, 33_000);
         }
-        assert_eq!(b.bound_in_use(), 0, "seat links are outside the bound");
+        assert_eq!(b.seat_share(), 2, "two other seats in force");
+        assert_eq!(b.seat_slots_in_use(), 2);
+        assert_eq!(b.bound_in_use(), 0, "seat links take the seat share");
         // A plain link still gets the one slot.
         shape_inbound(&mut b, 3, 4, ORDINARY, 0);
         assert_eq!(b.bound_in_use(), 1);
@@ -2102,6 +2209,148 @@ mod tests {
         let a = b.on(BookEvent::SeatsChanged { seats: vec![pr(2)] });
         assert_eq!(closes(&a), vec![(l(2), TOKEN_SEAT_LOST)]);
         assert!(b.is_shaped(l(1)) && !b.is_shaped(l(2)));
+    }
+
+    /// A seat as a host runs one: the seat class, offering.
+    fn seat_policy() -> ShapingPolicy {
+        ShapingPolicy::for_node(BudgetClass::Seat, true, false)
+            .with_position(ShapingPosition::Offering)
+    }
+
+    fn seat_facts() -> PeerFacts {
+        PeerFacts {
+            seat: true,
+            obligation: PeerObligation::Seat,
+        }
+    }
+
+    /// Shape an inbound seat link from `peer` on `link`; true if it shaped.
+    fn seat_inbound(b: &mut ShapingBook, link: u64, peer: u32) -> bool {
+        keyed(b, link, peer, false, seat_facts(), 0);
+        let a = offer(b, link, offer_bytes(BudgetClass::Seat, false), 0);
+        !shapes(&a).is_empty()
+    }
+
+    /// Catches seat links outside the eight, a seat share that does not
+    /// follow the seats in force, and either share borrowing the other's room.
+    #[test]
+    fn a_seat_splits_its_eight_between_the_other_seats_and_everyone_else() {
+        let mut b = book(seat_policy());
+        // Three seats: this one and two others.
+        b.on(BookEvent::SeatsChanged {
+            seats: vec![pr(2), pr(3)],
+        });
+        assert_eq!(b.seat_share(), 2);
+        assert_eq!(b.free_slots(), 6);
+        assert!(seat_inbound(&mut b, 1, 2) && seat_inbound(&mut b, 2, 3));
+        for i in 0..6u64 {
+            shape_inbound(&mut b, 10 + i, u32::try_from(100 + i).unwrap(), ORDINARY, 0);
+        }
+        assert_eq!((b.seat_slots_in_use(), b.bound_in_use()), (2, 6));
+        // The seventh person is answered off with a referral: the link stays
+        // up unshaped.
+        keyed(&mut b, 20, 120, false, ORDINARY, 0);
+        let a = offer(&mut b, 20, offer_bytes(BudgetClass::Home, false), 0);
+        assert!(shapes(&a).is_empty());
+        assert_eq!(referrals(&a).len(), 1);
+        assert_eq!(unshaped(&a), vec![l(20)]);
+        assert_eq!(b.seat_slots_in_use() + b.bound_in_use(), 8, "eight in all");
+
+        // Six seats in force: the share stops at four, people keep four.
+        let mut b = book(seat_policy());
+        b.on(BookEvent::SeatsChanged {
+            seats: (2..=6).map(pr).collect(),
+        });
+        assert_eq!(b.seat_share(), SEAT_SHARE_MAX);
+        assert_eq!(b.free_slots(), 4);
+        for (link, peer) in [(1u64, 2u32), (2, 3), (3, 4), (4, 5)] {
+            assert!(seat_inbound(&mut b, link, peer));
+        }
+        assert!(
+            !seat_inbound(&mut b, 5, 6),
+            "a fifth seat link is past the share"
+        );
+        assert_eq!(b.seat_slots_in_use(), 4);
+        // The seats' full share leaves the people's four untouched.
+        for i in 0..4u64 {
+            shape_inbound(&mut b, 10 + i, u32::try_from(100 + i).unwrap(), ORDINARY, 0);
+        }
+        assert_eq!(b.bound_in_use(), 4);
+        keyed(&mut b, 20, 120, false, ORDINARY, 0);
+        let a = offer(&mut b, 20, offer_bytes(BudgetClass::Home, false), 0);
+        assert!(
+            shapes(&a).is_empty(),
+            "people do not borrow past their four"
+        );
+
+        // People fill their share first: a seat still finds its slot.
+        let mut b = book(seat_policy());
+        b.on(BookEvent::SeatsChanged {
+            seats: vec![pr(2), pr(3)],
+        });
+        for i in 0..6u64 {
+            shape_inbound(&mut b, 10 + i, u32::try_from(100 + i).unwrap(), ORDINARY, 0);
+        }
+        assert!(seat_inbound(&mut b, 1, 2), "people never crowd out a seat");
+    }
+
+    /// Catches a shaped link counted with no class, or under the wrong one:
+    /// the Bridges read `mesh_shape_agreed_seat` to know two seats shape at
+    /// the seat class, not at `server`.
+    #[test]
+    fn a_shaped_link_is_counted_by_the_class_it_agreed() {
+        let mut b = book(seat_policy());
+        b.on(BookEvent::SeatsChanged { seats: vec![pr(2)] });
+        keyed(&mut b, 1, 2, false, seat_facts(), 0);
+        let a = offer(&mut b, 1, offer_bytes(BudgetClass::Seat, false), 0);
+        assert_eq!(counted(&a, TOKEN_SHAPED), 1);
+        assert_eq!(counted(&a, TOKEN_AGREED_SEAT), 1);
+        assert_eq!(counted(&a, TOKEN_AGREED_SERVER), 0);
+        // A seat beside an ordinary server peer agrees at server.
+        keyed(&mut b, 2, 3, false, ORDINARY, 0);
+        let a = offer(&mut b, 2, offer_bytes(BudgetClass::Server, false), 0);
+        assert_eq!(counted(&a, TOKEN_AGREED_SERVER), 1);
+        assert_eq!(counted(&a, TOKEN_AGREED_SEAT), 0);
+        // A seat-class offer from a peer this end holds no proof of: server.
+        keyed(&mut b, 3, 4, false, ORDINARY, 0);
+        let a = offer(&mut b, 3, offer_bytes(BudgetClass::Seat, false), 0);
+        assert_eq!(counted(&a, TOKEN_AGREED_SERVER), 1);
+    }
+
+    /// Catches a seat share kept on a node that is not a seat, and a dialling
+    /// seat that does not offer to a seat when the people's share is full.
+    #[test]
+    fn only_a_seat_keeps_a_seat_share_and_a_seat_dials_a_seat_past_the_peoples_bound() {
+        let mut b = book(ShapingPolicy::for_node(BudgetClass::Server, true, false));
+        b.on(BookEvent::SeatsChanged {
+            seats: vec![pr(2), pr(3)],
+        });
+        assert_eq!(b.seat_share(), 0);
+        assert_eq!(b.free_slots(), 8);
+
+        let mut b = book(seat_policy());
+        b.on(BookEvent::SeatsChanged {
+            seats: vec![pr(2), pr(3)],
+        });
+        for i in 0..6u64 {
+            shape_inbound(&mut b, 10 + i, u32::try_from(100 + i).unwrap(), ORDINARY, 0);
+        }
+        let a = keyed(&mut b, 1, 2, true, seat_facts(), 0);
+        let offers: Vec<ShapeOffer> = sent(&a)
+            .iter()
+            .map(|x| ShapeOffer::decode(x, Sender::Dialler).unwrap())
+            .collect();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(
+            offers[0].class,
+            BudgetClass::Seat,
+            "the seat share has room"
+        );
+        assert_eq!(b.seat_slots_in_use(), 1, "the offer out holds a seat slot");
+        // A person dialled now finds the people's share full: offer off.
+        let a = keyed(&mut b, 2, 200, true, ORDINARY, 0);
+        let o = ShapeOffer::decode(&sent(&a)[0], Sender::Dialler).unwrap();
+        assert_eq!(o.class, BudgetClass::Off);
     }
 
     // ---- tests 22, 23, 24

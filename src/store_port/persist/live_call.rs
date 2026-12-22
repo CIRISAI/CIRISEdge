@@ -15,10 +15,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ciris_persist::federation::edition2::group::CommunityFounding;
-use ciris_persist::federation::edition2::ingest::StatementOutcome;
-use ciris_persist::federation::types::CommunityMember;
-
 use super::live_tests::{now_ms, real_node, real_node_as, RealNode};
 use crate::store_port::{peer_thumbprint, room_group_id, PeerRef, RoomMember, RowId, StorePort};
 
@@ -63,21 +59,157 @@ async fn keyed_or_dump(
     );
 }
 
-/// Hand every statement of `row` from one store to another through the port.
-async fn copy_row(from: &RealNode, to: &RealNode, row: &RowId) {
-    let ids = from.store.statements_of(row).await.unwrap();
-    assert!(!ids.is_empty(), "the row has statements");
-    for id in ids {
-        let bytes = from.store.get(&id).await.unwrap().expect("held").bytes;
-        to.store.put(bytes, None).await.unwrap();
+/// The seed of `node`'s owner: one no node of these tests uses.
+fn owner_seed(node: &RealNode) -> u8 {
+    node.seed[0] ^ 0x80
+}
+
+/// A person: its own signer and engine, and a `user` key record it signs
+/// itself (`key_record_draft`, persist's `tests/ask_moderation.rs` pattern),
+/// held on its own engine. No route: only a node carries one.
+pub(crate) async fn person_of(seed: u8) -> RealNode {
+    use ciris_persist::federation::edition2::emit::key_record_draft;
+    use ciris_persist::federation::edition2::produce::{composite_public_key, signer_identity};
+    let (live, signer) = super::live_tests::open_composite_pub(seed).await;
+    let public = composite_public_key(&signer).await.expect("a public key");
+    let draft = key_record_draft(&public, &["user"], 0, None, None).expect("a record draft");
+    let record = live
+        .store
+        .engine
+        .sign_draft(&draft)
+        .await
+        .expect("the record");
+    live.store
+        .put(Arc::from(&record[..]), None)
+        .await
+        .expect("its own record");
+    let (_, iss) = signer_identity(&signer).await.expect("identity");
+    super::live_tests::RealNode::of_person(live, signer, seed, iss, record)
+}
+
+/// `person` owns `node` in the room `text`: an owner binding scoped to the
+/// room (the owner's voice, then the node's), held on every store of
+/// `holders`, so the node stands in the room through its owner.
+pub(crate) async fn bind_in_room(
+    person: &RealNode,
+    node: &RealNode,
+    text: &str,
+    holders: &[&RealNode],
+) {
+    use ciris_persist::ask::produce::{further_voice, owner_binding, BindingScope, Pen};
+    use ciris_persist::federation::edition2::produce::signer_identity;
+    let (kid_p, iss_p) = signer_identity(&person.signer).await.expect("identity");
+    let (kid_n, iss_n) = signer_identity(&node.signer).await.expect("identity");
+    let draft = owner_binding(
+        &Pen {
+            kid: kid_p,
+            iss: iss_p,
+        },
+        &node.key,
+        &["infra:serve".to_owned()],
+        &BindingScope::Community(text),
+        now_ms(),
+    )
+    .expect("an owner binding");
+    let by_owner = person
+        .store
+        .engine
+        .sign_draft(&draft)
+        .await
+        .expect("owner voice");
+    let by_node = node
+        .store
+        .engine
+        .sign_draft(
+            &further_voice(
+                &by_owner,
+                &Pen {
+                    kid: kid_n,
+                    iss: iss_n,
+                },
+            )
+            .expect("node voice draft"),
+        )
+        .await
+        .expect("node voice");
+    for held in holders {
+        for st in [&person.record, &node.record, &by_owner, &by_node] {
+            let _ = held.store.put(Arc::from(&st[..]), None).await;
+        }
     }
 }
 
-/// The room `a` founds with both nodes as members, on both engines. Both key
-/// records must be held at `a` first (they cross in the hello).
-async fn found_room_for(a: &RealNode, b: &RealNode) -> (String, [u8; 32]) {
-    let (t, g, _) = found_room_with_head(a, b).await;
-    (t, g)
+/// A public room `people` found together, held on every store of `people`
+/// and `holders`: every founder's key record first, then `people[0]`'s
+/// founding and each other founder's further voice (persist's own pattern,
+/// `tests/ask_moderation.rs`). Returns the room's text and founding row.
+async fn found_by_people(
+    people: &[&RealNode],
+    holders: &[&RealNode],
+) -> (String, ciris_persist::federation::edition2::names::RowId) {
+    use ciris_persist::ask::produce::{
+        found_room, further_voice, Founder, Founding, GroupKind, Pen,
+    };
+    use ciris_persist::federation::edition2::produce::signer_identity;
+    let mut pens = Vec::new();
+    for p in people {
+        let (kid, iss) = signer_identity(&p.signer).await.expect("identity");
+        pens.push(Pen { kid, iss });
+    }
+    let founders: Vec<Founder> = pens
+        .iter()
+        .enumerate()
+        .map(|(i, p)| Founder {
+            key: p.iss.clone(),
+            role: (i == 0).then(|| "founder".into()),
+        })
+        .collect();
+    let holder = [pens[0].iss.as_str()];
+    let duties: [(&str, &[&str]); 1] = [("founding", &holder)];
+    let nonce: [u8; 32] = people[0].seed;
+    let founded = found_room(
+        &pens[0],
+        &Founding {
+            kind: GroupKind::Community,
+            name: "room",
+            founders: &founders,
+            duty_holders: &duties,
+            consensus_protocol: "majority",
+            founded_at_ms: now_ms().saturating_sub(60_000),
+            nonce: &nonce,
+            membership: None,
+            cites: &[],
+            voice: None,
+        },
+    )
+    .expect("a founding");
+    let first = people[0]
+        .store
+        .engine
+        .sign_draft(&founded.draft)
+        .await
+        .expect("the founder signs");
+    let mut voices = vec![first.clone()];
+    for (p, pen) in people.iter().zip(&pens).skip(1) {
+        let v = p
+            .store
+            .engine
+            .sign_draft(&further_voice(&first, pen).expect("a voice draft"))
+            .await
+            .expect("a founder voices");
+        voices.push(v);
+    }
+    for held in people.iter().chain(holders.iter()) {
+        for p in people {
+            let _ = held.store.put(Arc::from(&p.record[..]), None).await;
+        }
+        for v in &voices {
+            let _ = held.store.put(Arc::from(&v[..]), None).await;
+        }
+    }
+    let head =
+        ciris_persist::federation::edition2::names::RowId::of_statement(&first).expect("a row id");
+    (founded.group, head)
 }
 
 /// A room `nodes[0]` founds with every one of `nodes` as a member, on every
@@ -87,55 +219,20 @@ async fn found_room_for(a: &RealNode, b: &RealNode) -> (String, [u8; 32]) {
 pub(crate) async fn found_room_of(
     nodes: &[&RealNode],
 ) -> (String, ciris_persist::federation::edition2::names::RowId) {
-    let at = chrono::Utc::now();
-    let a = nodes[0];
-    let founded = a
-        .store
-        .engine
-        .state_community_founding(CommunityFounding {
-            name: "file room".into(),
-            members: nodes
-                .iter()
-                .enumerate()
-                .map(|(i, n)| CommunityMember {
-                    key_id: n.key.clone(),
-                    joined_at: at,
-                    role: (i == 0)
-                        .then(|| ciris_persist::federation::admission::MEMBER_ROLE_FOUNDER.into()),
-                })
-                .collect(),
-            founded_at: at,
-            consensus_protocol: "majority".into(),
-            policy_blob: None,
-            charter_digest: String::new(),
-        })
-        .await
-        .expect("the room is founded");
-    let StatementOutcome::Row { row_id, .. } = founded.outcome else {
-        panic!("the founding lands: {:?}", founded.outcome)
-    };
-    let row = RowId(row_id.0);
-    let hex = row.0.iter().fold(String::new(), |mut h, b| {
-        use std::fmt::Write as _;
-        let _ = write!(h, "{b:02x}");
-        h
-    });
-    for n in &nodes[1..] {
-        copy_row(a, n, &row).await;
-        n.store
-            .engine
-            .voice_held_row(&hex, None)
-            .await
-            .expect("a member voices the founding row");
-        copy_row(n, a, &row).await;
+    let mut owners = Vec::new();
+    for n in nodes {
+        owners.push(person_of(owner_seed(n)).await);
     }
-    for n in &nodes[1..] {
-        copy_row(a, n, &row).await;
+    let people: Vec<&RealNode> = owners.iter().collect();
+    let (text, head) = found_by_people(&people, nodes).await;
+    let all: Vec<&RealNode> = people.iter().chain(nodes.iter()).copied().collect();
+    for (p, n) in people.iter().zip(nodes) {
+        bind_in_room(p, n, &text, &all).await;
     }
-    (founded.group_id, row_id)
+    (text, head)
 }
 
-/// [`found_room_for`], and the founding row (a content row names it as its
+/// The room `a`'s owner founds with `b`'s owner, and the founding row (a content row names it as its
 /// head).
 pub(crate) async fn found_room_with_head(
     a: &RealNode,
@@ -145,51 +242,30 @@ pub(crate) async fn found_room_with_head(
     [u8; 32],
     ciris_persist::federation::edition2::names::RowId,
 ) {
-    let at = chrono::Utc::now();
-    let founded = a
-        .store
-        .engine
-        .state_community_founding(CommunityFounding {
-            name: "call room".into(),
-            members: vec![
-                CommunityMember {
-                    key_id: a.key.clone(),
-                    joined_at: at,
-                    role: Some(ciris_persist::federation::admission::MEMBER_ROLE_FOUNDER.into()),
-                },
-                CommunityMember {
-                    key_id: b.key.clone(),
-                    joined_at: at,
-                    role: None,
-                },
-            ],
-            founded_at: at,
-            consensus_protocol: "majority".into(),
-            policy_blob: None,
-            charter_digest: String::new(),
-        })
-        .await
-        .expect("the room is founded");
-    let StatementOutcome::Row { row_id, .. } = founded.outcome else {
-        panic!("the founding lands: {:?}", founded.outcome)
-    };
-    let row = RowId(row_id.0);
-    copy_row(a, b, &row).await;
-    // The second member voices the founding row (it lands only when every
-    // listed member has signed), and the voice goes back to the founder.
-    let hex = row.0.iter().fold(String::new(), |mut h, b| {
-        use std::fmt::Write as _;
-        let _ = write!(h, "{b:02x}");
-        h
-    });
-    b.store
-        .engine
-        .voice_held_row(&hex, None)
-        .await
-        .expect("the member voices the founding row");
-    copy_row(b, a, &row).await;
-    let gid = room_group_id(&founded.group_id).expect("a group text");
-    (founded.group_id, gid, row_id)
+    let (text, gid, head, _) = found_room_owned(a, b).await;
+    (text, gid, head)
+}
+
+/// [`found_room_with_head`], and the two owners (`a`'s, then `b`'s).
+pub(crate) async fn found_room_owned(
+    a: &RealNode,
+    b: &RealNode,
+) -> (
+    String,
+    [u8; 32],
+    ciris_persist::federation::edition2::names::RowId,
+    [RealNode; 2],
+) {
+    let (pa, pb) = (
+        person_of(owner_seed(a)).await,
+        person_of(owner_seed(b)).await,
+    );
+    let (text, head) = found_by_people(&[&pa, &pb], &[a, b]).await;
+    for (p, n) in [(&pa, a), (&pb, b)] {
+        bind_in_room(p, n, &text, &[&pa, &pb, a, b]).await;
+    }
+    let gid = room_group_id(&text).expect("a group text");
+    (text, gid, head, [pa, pb])
 }
 
 /// Would catch a room whose membership the real store cannot read on both
@@ -216,11 +292,20 @@ async fn persist_adapter_two_nodes_in_one_room_read_each_other_as_members() {
     .await
     .unwrap();
     keyed_or_dump(&ma, &mb, &a, &b, 30).await;
-    let (_text, room) = found_room_for(&a, &b).await;
+    let (_text, room, _, [pa, pb]) = found_room_owned(&a, &b).await;
     for node in [&a, &b] {
-        for key in [&a.kid, &b.kid] {
+        // The people are seated; each node stands through its owner (a node
+        // is seated in no room, CC 3.1.3.2).
+        for key in [&pa.kid, &pb.kid] {
             let r = node.store.room_member(&room, key).await.unwrap();
             assert!(matches!(r, RoomMember::Member { .. }), "{r:?}");
+        }
+        for key in [&a.kid, &b.kid] {
+            let r = node.store.node_member(&room, key).await.unwrap();
+            assert!(
+                matches!(r, crate::store_port::NodeStanding::Through { .. }),
+                "{r:?}"
+            );
         }
         assert_eq!(
             node.store.room_member(&room, &[9u8; 32]).await.unwrap(),
@@ -233,10 +318,11 @@ async fn persist_adapter_two_nodes_in_one_room_read_each_other_as_members() {
 }
 
 /// Would catch a node whose standing the real store cannot read in a room its
-/// own key is not in: node `c` is owned in-room by `a` (an owner binding
-/// authored by `a`, scoped to the room, concluded by `c`'s own voice), so
-/// `node_member` answers `Through` for `c`, `Itself` for `a`, and `NotMember`
-/// for a stranger; `room_of_key` names no room for a key with no record.
+/// own key is not in: node `c` is owned in-room by `a`'s owner (an owner
+/// binding authored by that member, scoped to the room, concluded by `c`'s own
+/// voice), so `node_member` answers `Through` for `c` and for `a` (a node is
+/// seated in no room, CC 3.1.3.2), and `NotMember` for a stranger;
+/// `room_of_key` names no room for a key with no record.
 #[tokio::test]
 async fn persist_adapter_a_node_owned_in_room_stands_through_its_owner() {
     use crate::store_port::NodeStanding;
@@ -255,12 +341,13 @@ async fn persist_adapter_a_node_owned_in_room_stands_through_its_owner() {
                 .expect("a key record is held");
         }
     }
-    let (text, room) = found_room_for(&a, &b).await;
+    let (text, room, _, [pa, _pb]) = found_room_owned(&a, &b).await;
     assert!(matches!(
         a.store.room_member(&room, &c.kid).await.unwrap(),
         RoomMember::NotMember
     ));
-    let (kid_a, iss_a) = signer_identity(&a.signer).await.expect("identity");
+    // `a`'s owner, a member, owns `c` in the room too.
+    let (kid_a, iss_a) = signer_identity(&pa.signer).await.expect("identity");
     let (kid_c, iss_c) = signer_identity(&c.signer).await.expect("identity");
     let (pen_a, pen_c) = (
         Pen {
@@ -280,7 +367,7 @@ async fn persist_adapter_a_node_owned_in_room_stands_through_its_owner() {
         now_ms(),
     )
     .expect("a binding");
-    let by_owner = a
+    let by_owner = pa
         .store
         .engine
         .sign_draft(&draft)
@@ -302,9 +389,10 @@ async fn persist_adapter_a_node_owned_in_room_stands_through_its_owner() {
         matches!(standing, NodeStanding::Through { .. }),
         "{standing:?}"
     );
+    // `a` too stands through its owner: a node is seated in no room.
     assert!(matches!(
         a.store.node_member(&room, &a.kid).await.unwrap(),
-        NodeStanding::Itself(_)
+        NodeStanding::Through { .. }
     ));
     assert_eq!(
         a.store.node_member(&room, &[9u8; 32]).await.unwrap(),
@@ -800,24 +888,26 @@ async fn persist_adapter_an_offering_pair_calls_over_a_media_link_beside_shaping
         },
     )
     .await;
-    let (text, group) = found_room_for(&a, &b).await;
-    // The store's answer is the truth: both are members, and the keys match.
+    let (text, group, _, owners) = found_room_owned(&a, &b).await;
+    // The store's answer is the truth: each node stands in the room through
+    // its owner (a node is seated in no room, CC 3.1.3.2). The roster names
+    // the node's own key, which signs its stream bindings, and its owner.
     let mut roster_members = Vec::new();
-    for n in [&a, &b] {
-        let RoomMember::Member { verifying_key, .. } =
-            a.store.room_member(&group, &n.kid).await.unwrap()
-        else {
-            panic!("a member")
-        };
+    for (n, owner) in [&a, &b].into_iter().zip(&owners) {
+        let standing = a.store.node_member(&group, &n.kid).await.unwrap();
+        assert!(
+            matches!(standing, crate::store_port::NodeStanding::Through { .. }),
+            "a member through its owner: {standing:?}"
+        );
+        let key = ciris_persist::federation::edition2::produce::composite_public_key(&n.signer)
+            .await
+            .expect("the node's public key");
         roster_members.push(RosterMember {
             peer: PeerRef::new(&n.key),
             thumbprint: n.kid,
-            key: Box::new(
-                ciris_crypto::composite::CompositePublicKey::from_bytes(&verifying_key)
-                    .expect("the store's verifying key is a composite public key"),
-            ),
+            key: Box::new(key),
             device: Arc::from(&*n.key),
-            member: Arc::from(&*n.key),
+            member: Arc::from(&*owner.key),
         });
     }
     let roster = Roster {
@@ -1856,4 +1946,37 @@ async fn persist_adapter_an_owner_reading_that_waits_is_a_wait_never_corrupt() {
         a.store.may_receive(&peer_c, &id).await.expect("an answer"),
         MayReceive::Yes
     );
+}
+
+/// Would catch `device_list_owed` left at the trait's default on the real
+/// store (`Unavailable`, so a contact was never handed a device list; #1178):
+/// it answers from persist's `list_owed` (the Kernel's rule from 63.3), and a
+/// peer holding no row a device signed as the person is owed nothing.
+#[tokio::test]
+async fn persist_adapter_device_list_owed_answers_from_the_store() {
+    let (a, b) = (real_node(0xe9).await, real_node(0xea).await);
+    let person = person_of(owner_seed(&a)).await;
+    for n in [&a, &b] {
+        for r in [&a.record, &b.record, &person.record] {
+            let _ = n.store.put(Arc::from(&r[..]), None).await;
+        }
+    }
+    let owed = a
+        .store
+        .device_list_owed(&PeerRef::new(&person.key), &PeerRef::new(&b.key))
+        .await
+        .expect("the real store answers device_list_owed");
+    assert!(
+        owed.is_empty(),
+        "a peer with no row of the person: {owed:?}"
+    );
+    let unknown = a
+        .store
+        .device_list_owed(
+            &PeerRef::new("urn:ietf:params:oauth:ckt:sha-256:none"),
+            &PeerRef::new(&b.key),
+        )
+        .await
+        .expect("an unknown person is an empty answer, not a wait");
+    assert!(unknown.is_empty());
 }

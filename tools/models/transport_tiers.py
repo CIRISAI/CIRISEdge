@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""CIRISEdge shaped tier, edge 47.0.1: a deterministic model.
+"""CIRISEdge shaped tier, edge 47.5.4: a deterministic model.
 
 Run with ``python3 -I tools/models/transport_tiers.py``. Standard library only;
 no network, no cargo, no files written, no random draws: every figure is
 closed-form, so two runs print the same bytes.
 
 The document that reads these tables is ``FSD/TRANSPORT_TIERS_MODEL.md``
-(revision for edge 47.0.1, 2026-12-01). Every constant below is copied from
+(revision for edge 47.5.4, 2026-12-20; T4, the seat split, is new). Every constant below is copied from
 the code, with the source constant named beside it. To re-pin a constant,
 change it here, run the script, and paste the output into the document.
 
@@ -44,7 +44,9 @@ DEFAULT_RHO_MILLI = 500          # src/mesh/shape/mod.rs DEFAULT_RHO_MILLI
 DEFAULT_WINDOW_S = 600           # src/mesh/shape/mod.rs DEFAULT_WINDOW_S
 CELLULAR_WINDOW_S = 3_600        # src/mesh/shape/mod.rs CELLULAR_WINDOW_S
 CONTACT_RUN_MAX = 3              # src/mesh/shape/mod.rs CONTACT_RUN_MAX
-DEFAULT_MAX_LINKS = 8            # src/mesh/shape/book.rs DEFAULT_MAX_LINKS (seat links outside)
+DEFAULT_MAX_LINKS = 8            # src/mesh/shape/book.rs DEFAULT_MAX_LINKS (seat links inside, from 47.5.4)
+SEAT_SHARE_MAX = 4               # src/mesh/shape/book.rs SEAT_SHARE_MAX: a seat's seat links, at most
+NON_SEAT_FLOOR = DEFAULT_MAX_LINKS - SEAT_SHARE_MAX   # the non-seat share never falls below this
 
 # (name, bytes/s, window s): src/mesh/shape/mod.rs RATE_* and BudgetClass::default_window_s
 CLASSES = [
@@ -161,6 +163,9 @@ def self_check() -> None:
     assert MAX_SHAPED_MESSAGE == SHAPED_FRAME_LIMIT
     assert cells_for(max_len_in(FILE_ROW_CELLS)) == FILE_ROW_CELLS
     assert cells_for(max_len_in(FILE_ROW_CELLS - 1) + 1) == FILE_ROW_CELLS
+    # book.rs: three seats give each seat two seat links and six others
+    assert seat_share(3) == 2 and seat_share(1) == 0 and seat_share(9) == SEAT_SHARE_MAX
+    assert DEFAULT_MAX_LINKS - seat_share(100) == NON_SEAT_FLOOR
 
 
 # --------------------------------------------------------------------------
@@ -182,7 +187,8 @@ def section_constants() -> None:
         ["a 16 KiB file in its row", f"{FILE_ROW_CELLS} cells = frame of {max_len_in(FILE_ROW_CELLS - 1) + 1:,}..{max_len_in(FILE_ROW_CELLS):,} B", "CC 5.4.3; range from cells_for"],
         ["16,384 B alone (no row, no frame header)", f"{cells_for(MAX_SHAPED_FILE_BYTES)} cells", "lower bound, cells_for"],
         ["rho / window / cellular window", f"{DEFAULT_RHO_MILLI / 1000} / {DEFAULT_WINDOW_S} s / {CELLULAR_WINDOW_S} s", "DEFAULT_RHO_MILLI, DEFAULT_WINDOW_S, CELLULAR_WINDOW_S"],
-        ["shaped links per node", f"{DEFAULT_MAX_LINKS}, seat links outside", "book.rs DEFAULT_MAX_LINKS"],
+        ["shaped links per node", f"{DEFAULT_MAX_LINKS} in all, seat links inside", "book.rs DEFAULT_MAX_LINKS"],
+        ["a seat's seat-link share", f"other seats in force, at most {SEAT_SHARE_MAX}", "book.rs seat_share, SEAT_SHARE_MAX"],
         ["contact cells in a row while sync waits", f"at most {CONTACT_RUN_MAX} in 4", "mod.rs CONTACT_RUN_MAX"],
     ]
     table(["quantity", "value", "source"], rows)
@@ -251,17 +257,55 @@ def section_cost() -> None:
            "cover share, real budget spent", "min cover GB (wire)", f"x{DEFAULT_MAX_LINKS} links GB (wire)"], rows)
     print("idle link: every cell is cover. Real budget spent: the window carries reach real cells and the rest "
           "is still cover, so the link's bytes never change, only the share that is cover. Wire = cell + 216 B "
-          "(26 seal + 107 packet header + 83 proof, mod.rs WIRE_OVERHEAD_PER_CELL). Seat links sit outside the "
-          f"{DEFAULT_MAX_LINKS}-link bound and are counted per link")
+          "(26 seal + 107 packet header + 83 proof, mod.rs WIRE_OVERHEAD_PER_CELL). Seat links are counted per "
+          "link here; T4 puts them inside a seat's bound")
+
+
+def seat_share(seats_in_force: int) -> int:
+    """book.rs seat_share: the other seats in force, at most SEAT_SHARE_MAX."""
+    return min(max(seats_in_force - 1, 0), SEAT_SHARE_MAX)
+
+
+def link_wire_gb(rate: int) -> float:
+    return rate * MONTH_SECONDS * (SHAPED_CELL_BYTES + WIRE_OVERHEAD_PER_CELL) // SHAPED_CELL_BYTES / GB
+
+
+def section_split() -> None:
+    h2(f"T4 a seat's {DEFAULT_MAX_LINKS} shaped links, split (edge 47.5.4): seat share = min(seats - 1, "
+       f"{SEAT_SHARE_MAX}), non-seat share = {DEFAULT_MAX_LINKS} - seat share")
+    seat_gb = link_wire_gb(33_000)
+    server_gb = link_wire_gb(7_000)
+    rows = []
+    for m in [1, 2, 3, 4, 5, 6, 8, 10, 12, 20]:
+        share = seat_share(m)
+        people = DEFAULT_MAX_LINKS - share
+        before = (m - 1) * seat_gb + DEFAULT_MAX_LINKS * server_gb
+        after = share * seat_gb + people * server_gb
+        full = "yes" if share == m - 1 else f"no: {share} of {m - 1}"
+        split = "can strand a seat" if m >= SEAT_SHARE_MAX + 2 else "complete"
+        rows.append([m, share, people, full, split, f"{before:,.0f}", f"{after:,.0f}"])
+    table(["seats in force", "seat links", "non-seat links", "every seat pair shaped",
+           "shaped seat graph (first come)", "worst GB/mo each way, 47.5.3", "worst GB/mo each way, split"], rows)
+    print(f"worst GB = seat links x {seat_gb:,.1f} (seat, wire) + non-seat links x {server_gb:,.1f} (server, "
+          "the highest class a non-seat peer can agree with a seat); 47.5.3 had seat links outside the bound, "
+          f"so a seat's shaped links were unbounded (seats - 1 + {DEFAULT_MAX_LINKS}). "
+          f"A seat pair past the share stays linked UNSHAPED, not cut. Slots go first come, so from "
+          f"{SEAT_SHARE_MAX + 2} seats the shaped seat graph can split: {SEAT_SHARE_MAX + 1} seats that met first "
+          f"fill each other's {SEAT_SHARE_MAX} slots, and a later seat finds every one full and gets no shaped "
+          "seat link at all (its rows still flow unshaped). A rule for WHICH seats pair (each seat's ring "
+          "neighbours) would keep it connected; not needed at three seats. "
+          "A non-seat peer past its share is answered off: its link stays up unshaped and every row, chat and "
+          "relay on it is still served; the referral to a peer with free slots is CIRISEdge#1108")
 
 
 def main() -> None:
     self_check()
-    print("CIRISEdge shaped tier, edge 47.0.1 (model revision 2026-12-01); closed-form, no random draws")
+    print("CIRISEdge shaped tier, edge 47.5.4 (model revision 2026-12-20); closed-form, no random draws")
     section_constants()
     section_schedule()
     section_latency()
     section_cost()
+    section_split()
 
 
 if __name__ == "__main__":

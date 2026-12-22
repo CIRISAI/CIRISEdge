@@ -982,22 +982,26 @@ async fn a_held_envelopes_ttl_runs_through_the_sleep() {
     )
     .unwrap();
     step(&clock, 1_000).await;
-    assert!(
-        log.outcomes.lock().unwrap().is_empty(),
+    // No forwarder: it waits, and the host is told so once (not final).
+    let waiting = vec![(id, SendOutcome::Waiting)];
+    assert_eq!(
+        *log.outcomes.lock().unwrap(),
+        waiting,
         "no forwarder: it waits"
     );
     assert!(m.suspend(Duration::from_secs(5)).await);
     step_by(&clock, 120_000, 10_000).await;
-    assert!(
-        log.outcomes.lock().unwrap().is_empty(),
+    assert_eq!(
+        *log.outcomes.lock().unwrap(),
+        waiting,
         "nothing runs while suspended"
     );
     m.resume().await;
     step(&clock, 100).await;
     let got = log.outcomes.lock().unwrap().clone();
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(got[0].0, id);
-    assert!(matches!(got[0].1, SendOutcome::Expired), "{:?}", got[0].1);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[1].0, id);
+    assert!(matches!(got[1].1, SendOutcome::Expired), "{:?}", got[1].1);
     m.shutdown(Duration::from_secs(2)).await;
 }
 

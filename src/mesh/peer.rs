@@ -1917,6 +1917,10 @@ pub struct LinkUp {
     /// The link's handshake transcript hash, kept current by the driver (it
     /// changes at a promotion). The signing context of a join request.
     pub transcript: watch::Receiver<Option<[u8; 32]>>,
+    /// The transcript hash the link had before its promotion, once it was
+    /// promoted; `None` before. The far end switches when it reads the
+    /// promotion message, so a request it signed just before carries this one.
+    pub earlier_transcript: watch::Receiver<Option<[u8; 32]>>,
     /// Why the layer closed the link, once it has. `None` while the link
     /// lives, and after a close this end made without the layer saying why.
     pub closed: watch::Receiver<Option<CloseReason>>,
@@ -2388,6 +2392,7 @@ pub async fn run_links_full(
                     frames_in: None,
                     state_tx: None,
                     transcript_tx: None,
+                    earlier_tx: None,
                     reason_tx: None,
                     reason: None,
                     done: false,
@@ -2577,6 +2582,7 @@ struct LinkTask {
     frames_in: Option<mpsc::Sender<Inbound>>,
     state_tx: Option<watch::Sender<LinkState>>,
     transcript_tx: Option<watch::Sender<Option<[u8; 32]>>>,
+    earlier_tx: Option<watch::Sender<Option<[u8; 32]>>>,
     reason_tx: Option<watch::Sender<Option<CloseReason>>>,
     reason: Option<CloseReason>,
     done: bool,
@@ -3120,14 +3126,28 @@ impl LinkTask {
     fn publish_state(&self) {
         if let Some(tx) = &self.transcript_tx {
             let t = self.session.transcript();
+            let mut was = None;
             tx.send_if_modified(|cur| {
                 if *cur == t {
                     false
                 } else {
+                    was = *cur;
                     *cur = t;
                     true
                 }
             });
+            // A keyed transcript replaced by another is a promotion: the one
+            // before is kept (a link is promoted at most once).
+            if let (Some(old), Some(_), Some(etx)) = (was, t, &self.earlier_tx) {
+                etx.send_if_modified(|cur| {
+                    if cur.is_none() {
+                        *cur = Some(old);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
         }
         if let Some(tx) = &self.state_tx {
             let s = self.session.state().clone();
@@ -3520,6 +3540,8 @@ impl LinkTask {
         self.reason_tx = Some(reason_tx);
         let (tr_tx, tr_rx) = watch::channel(self.session.transcript());
         self.transcript_tx = Some(tr_tx);
+        let (earlier_tx, earlier_rx) = watch::channel(None);
+        self.earlier_tx = Some(earlier_tx);
         *out_rx = Some(rx);
         // One media endpoint per link, on the link's shared seal and the
         // session's gate, if the layer carries datagrams.
@@ -3555,6 +3577,7 @@ impl LinkTask {
             link_id: self.session.link_id().map(|l| l.0),
             claimed: self.session.claimed_peer().cloned(),
             transcript: tr_rx,
+            earlier_transcript: earlier_rx,
             closed: reason_rx,
             frames_in: in_rx,
             frames_out: out_tx,

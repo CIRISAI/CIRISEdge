@@ -1,5 +1,114 @@
 # CIRISEdge Release Notes
 
+# v47.6.3: device lists reach contacts; shaped links you can measure
+
+A person's contacts are now handed that person's device list on the real store. One of the four
+store reads it needs was never connected, so every contact was owed nothing; it now reads persist's
+list, under the Kernel's rule from persist 63.3 (#1178).
+
+A host can now tell which class each shaped link agreed and measure it: a counter per agreed class
+(`mesh_shape_agreed_seat` and the rest), an INFO line per shaped link with its class and rate, and
+cell counters per class, sent and received, real and cover. Two serve seats should show
+`mesh_shape_agreed_seat`, and about 23.6 cells a second each way per seat link.
+
+persist v63.3.0 and the rest of the stack are unchanged; no wire change.
+
+# v47.6.2: the host hears that an envelope waits
+
+When no link answers for an envelope's recipient and no forwarder is up, the envelope is kept and
+goes when one appears. The host used to hear nothing until it expired, up to two hours later. It now
+hears `SendOutcome::Waiting` at once (not final; the final outcome still follows), and a refused
+mail claim is logged once by link and recipient. Found through Server's add-device later-invite
+scenario, where envelopes to a joiner's not-yet-seated room key waited unseen; the host now
+addresses those to the joiner's node key (CIRISServer#1073).
+
+`SendOutcome` gains a variant: a host's exhaustive `match` needs the new arm. persist v63.3.0 and the
+rest of the stack are unchanged; no wire change.
+
+# v47.6.1: adding a device no longer hangs
+
+A new device dials its owner's node as a stranger, so their link starts as first contact. The owner
+promotes the link as soon as the device's route arrives, and the promotion rewrites the link's
+transcript hash. The device switches only when it reads the promotion message. A join request it
+signed just before that carried a proof over the old hash, and the owner, already on the new one,
+refused it without an answer, or kept it while answering on a link the device had left. Under load
+this lost about one join in twenty.
+
+The owner now checks a request's proof over the link's current transcript and the transcript it
+had before its promotion. Both belong to that one link, so a request still cannot be replayed from
+another. persist v63.3.0 and the rest of the stack are unchanged; no wire change.
+
+# v47.6.0: persist 63.3
+
+47.6.0 moves Edge to persist v63.3.0, with CIRISVerify v25.2.0 and Kernel 0.8.3 pinned beside it.
+The store migrates once on open (V315, node-local: the trust-root acceptances a node held keep the
+head each named).
+
+What changes for a running node:
+- A later trust-root bundle that has its count is in force as soon as the node holds it. The seats
+  and pinned routes Edge reads follow it with no acceptance step, and the shaper's seat list names
+  all of its seats.
+- A room's members are people. A node stands in a room through its owner (an owner binding scoped
+  to the room). Edge already read a node's standing that way for calls, chat and files.
+- The store refuses a row signed by a peer this node refuses (CC 3.4). Edge counts it locally and
+  does not tell the sender why.
+
+Not in this release: a successor bundle still short of its count goes to everyone as pending in
+persist 63.3, but Edge carries bundles only in a link's accord set, root first. Carrying pending
+bundles waits for persist 63.3.1 (which hands them out) and #1188 (which tells Edge which peers can
+read them).
+
+No wire change. Hosts change nothing.
+
+# v47.5.4: a seat's eight shaped links, split
+
+A node holds at most eight shaped links, and from 47.5.4 that includes a seat's links to other
+seats. A seat keeps the other seats in force, at most four, for seat links and the rest for every
+other peer, so seats never take every slot and people never crowd out the seats. With three seats
+that is two seat links and six others. A peer past its share is answered off: its link stays up
+unshaped, and its rows, chat and relay are still served (referring it to a peer with free slots is
+#1108). Past five seats not every seat pair is shaped; #1191 tracks keeping the shaped seat graph
+connected. The numbers are table T4 of `FSD/TRANSPORT_TIERS_MODEL.md`.
+
+The shaper also learns which peers are seats. Before, it was never told, so two seats ran at the
+`server` class. A host passes every serve node of the trust root it holds in
+`WireConfig::serve_seats` (or later with `Node::set_serve_seats`); the shaper joins that with the
+store's seats in force and reads again every 60 s. A seat that should shape at the seat class runs
+`ShapingPolicy::for_node(BudgetClass::Seat, true, false).with_position(ShapingPosition::Offering)`.
+
+persist v63.2.1, CIRISVerify v25.0.0, leviculum v0.34.0+ciris.7 and the Kernel are unchanged. No
+wire change, no store migration. One new host setting (empty by default) and one new call.
+
+# v47.5.3: no successor bundle on a link; person lookups that overlap
+
+47.5.3 stops a node handing a successor trust bundle to a peer on a link's first frames. A node
+on persist 62.10 or older that got one could not start again. Only the root bundle goes now, by
+default (`WireConfig::accord_bundles`); a host ships a successor in its release. A bundle left out
+is counted as `mesh_accord_bundle_withheld`. A node still takes a successor a peer sends.
+
+It also carries #1184. Two person lookups by one node to the same peer no longer
+leave the second waiting a minute: they take turns. A lookup the host abandons no longer marks that
+person as being looked up until restart. persist v63.2.1 and the rest of the stack are unchanged.
+No wire change, no host API change, no store migration.
+
+# v47.5.2: three fixes on 47.5.1
+
+47.5.2 is 47.5.1 with three fixes. A seat whose peers' owners have just become decidable no longer
+re-reads its whole feed for every phone link every 30 s while fresh rows arrive (#1182). A call
+joiner whose standing read waits is asked again on the call's clock and reads the key (#1180). A
+host waiting in `next_frame` is told when the call ends. persist v63.2.1, CIRISVerify v25.0.0,
+leviculum v0.34.0+ciris.7 and the Kernel (0.7.14) are unchanged. No wire change, no host API
+change, no store migration.
+
+# v47.5.1: persist v63.2.1
+
+47.5.1 is 47.5.0 with persist moved to **v63.2.1**, which reads two first key records of one owner
+key as one founding: a person registered twice keeps a decided self roster, so owner reads and room
+mail no longer stall. It also carries the fixes made on main after the 47.5.0 tag: the persist
+adapter reads this node's device list and the lists it lacks (#1178, contacts get lists once persist
+63.3 lands), and doc corrections. CIRISVerify v25.0.0, leviculum v0.34.0+ciris.7 and the Kernel
+(0.7.14) are unchanged. No wire change, no host API change, no store migration.
+
 # v47.5.0: calls on MLS groups, persist v63.2.0
 
 47.5.0 moves calls onto MLS groups (on by default), and the stack to **persist v63.2.0**

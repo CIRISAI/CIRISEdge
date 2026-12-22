@@ -130,6 +130,36 @@ pub const TOKEN_CELL_UNSHAPED: &str = "mesh_wire_shape_cell_unshaped";
 pub const TOKEN_BAD_MESSAGE: &str = "mesh_wire_shape_bad_message";
 /// An enqueue named a link that is not shaped.
 pub const TOKEN_ENQUEUE_UNSHAPED: &str = "mesh_wire_shape_enqueue_unshaped";
+/// A cell this node sent carried real bytes.
+pub const TOKEN_CELL_SENT_REAL: &str = "mesh_shape_cells_sent_real";
+/// A cell this node sent was cover.
+pub const TOKEN_CELL_SENT_COVER: &str = "mesh_shape_cells_sent_cover";
+
+/// The tokens a cell sent and a cell received on a link of `class` are
+/// counted under: times `SHAPED_CELL_BYTES` is the class's bytes each way
+/// (cell bytes, before the seal and the transport's framing).
+const fn cell_tokens(class: crate::mesh::shape::BudgetClass) -> (&'static str, &'static str) {
+    match class {
+        crate::mesh::shape::BudgetClass::Seat => (
+            "mesh_shape_cells_sent_seat",
+            "mesh_shape_cells_received_seat",
+        ),
+        crate::mesh::shape::BudgetClass::Server => (
+            "mesh_shape_cells_sent_server",
+            "mesh_shape_cells_received_server",
+        ),
+        crate::mesh::shape::BudgetClass::Home => (
+            "mesh_shape_cells_sent_home",
+            "mesh_shape_cells_received_home",
+        ),
+        crate::mesh::shape::BudgetClass::PhoneWifi
+        | crate::mesh::shape::BudgetClass::PhoneCellular
+        | crate::mesh::shape::BudgetClass::Off => (
+            "mesh_shape_cells_sent_phone",
+            "mesh_shape_cells_received_phone",
+        ),
+    }
+}
 
 /// The store's `send_class` of a row: the cell lane it rides on a shaped link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -603,6 +633,9 @@ impl ShapeWire {
                     });
                     return out;
                 };
+                out.push(ShapeOut::Count {
+                    token: cell_tokens(s.agreement().class).1,
+                });
                 let actions = s.on(ShaperEvent::Cell {
                     plaintext: &plaintext,
                     now_ms,
@@ -810,7 +843,21 @@ impl ShapeWire {
     ) {
         for a in actions {
             match a {
-                ShaperAction::EmitCell { plaintext, .. } => {
+                ShaperAction::EmitCell {
+                    plaintext, real, ..
+                } => {
+                    if let Some(s) = self.shapers.get(&link) {
+                        out.push(ShapeOut::Count {
+                            token: cell_tokens(s.agreement().class).0,
+                        });
+                    }
+                    out.push(ShapeOut::Count {
+                        token: if real {
+                            TOKEN_CELL_SENT_REAL
+                        } else {
+                            TOKEN_CELL_SENT_COVER
+                        },
+                    });
                     out.push(ShapeOut::EmitCell { link, plaintext });
                 }
                 ShaperAction::Deliver { message } => self.on_message(link, &message, now_ms, out),

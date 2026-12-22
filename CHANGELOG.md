@@ -2,6 +2,119 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.6.3
+
+### Fixed
+- **A contact is handed a person's device list on the real store (#1178).** `device_list_owed`
+  was left unwired on the persist adapter, so it answered "unavailable" and no contact was ever
+  owed a list. It now reads persist's `list_owed` (the Kernel's rule from 63.3).
+
+### Added
+- **Which class a shaped link agreed.** `mesh_shape_agreed_seat`, `_server`, `_home`, `_phone`,
+  one per shaped link, and an INFO line per shaped link with the peer, the class and the rate.
+- **Shaped cells, counted.** `mesh_shape_cells_sent_real` / `_cover`, and
+  `mesh_shape_cells_sent_{class}` / `mesh_shape_cells_received_{class}`. A class's count over a
+  window times 1,400 B is its cell bytes each way.
+
+## 47.6.2
+
+### Changed
+- **A parked envelope tells the host it waits (#1114).** An envelope with no link answering for
+  its recipient and no forwarder up used to be kept in silence until it expired, up to two hours
+  later. The host now hears `SendOutcome::Waiting` once, when it is first parked. It is not final:
+  a final outcome follows. Counted as `mesh_mail_out_waiting`. A host's `match` on `SendOutcome`
+  needs the new arm.
+- **A refused mail claim is named (#1114).** When a peer's claim to answer for a recipient is
+  refused, the node logs it once per link and recipient at INFO, with the first six bytes of the
+  recipient id.
+
+## 47.6.1
+
+### Fixed
+- **Adding a device no longer hangs when its join request crosses the link's promotion (#1175).**
+  A first-contact link's promotion rewrites its transcript hash, and the two ends switch at
+  different moments. A join request the new device signed just before it read the promotion
+  message reached an owner already on the new hash: it was refused as a bad proof with no answer,
+  or held while a later copy was refused, so the answer stayed on a link the device had left. The
+  owner now checks a request's proof over the link's current transcript and the one it had before
+  its promotion; both name the same link.
+
+## 47.6.0
+
+### Changed
+- **persist v63.3.0, CIRISVerify v25.2.0, Kernel 0.8.3.** One store migration, V315 (node-local),
+  run on open.
+- **A counted later trust-root bundle is in force once a node holds it**, with no acceptance (CC 3.2
+  T4a). The seats Edge reads (`serve_seats`) and the routes it pins follow it; the shaper's seat
+  list now names every seat of that bundle from the store, beside the host's list.
+- **A node is seated in no room** (CC 3.1.3.2). People are members; a node stands in a room through
+  its owner's binding scoped to that room. Edge's own reads already go through `node_member`, so
+  calls, chat and files are unchanged; the live test fixtures now found rooms with people.
+- **Rows signed by a peer this node refuses are refused by the store** (CC 3.4). Edge counts the
+  refusal locally and never tells the sender why.
+
+## 47.5.4
+
+### Changed
+- **A node's eight shaped links include links to other seats.** A seat keeps the other seats in
+  force, at most four, for seat links and the rest for every other peer; neither share borrows the
+  other's free slots. Seat links sat outside the eight before, with no bound. A peer past its share
+  is answered off: its link stays up unshaped and is still served. Model: table T4 in
+  `FSD/TRANSPORT_TIERS_MODEL.md`.
+
+### Fixed
+- **Two seats agree the `seat` class.** The node never told the shaper which peers are seats, so
+  seat links ran at the `server` class. The shaper's seat list is now the host's
+  (`WireConfig::serve_seats`, `Node::set_serve_seats`) joined with the store's seats in force,
+  read again every 60 s; a change is counted as `mesh_shape_seats_changed`.
+
+## 47.5.3
+
+### Fixed
+- **A link no longer hands a peer a successor trust bundle.** A node on persist 62.10 or older
+  (server 0.7.1 and earlier) that received the successor on a link's first frames could not start
+  again ("several bundles held and no reader supplied"). A link's accord set now carries only the
+  root bundle by default; the successor reaches nodes with the host's release.
+  `WireConfig::accord_bundles` (`AccordBundles::FirstOnly`, the default; `All`; `None`) sets it.
+  A bundle left out is counted as `mesh_accord_bundle_withheld`. Receiving is unchanged.
+- **Person lookups to one peer no longer wait a minute when they overlap (#1184).** A peer holds
+  one pending person-rows request per asker and answers a second "busy", which the asker read as a
+  rate refusal and waited 60 s on. A node's lookups to one peer now take turns.
+- **A person lookup the host abandons no longer leaves that person "under way" until restart
+  (#1184).** The mark is cleared when the lookup ends without completing, including when its
+  future is dropped.
+
+## 47.5.2
+
+### Fixed
+- **A seat no longer re-reads its whole feed every 30 s per phone after a restart (#1182).** When more
+  rows answered No than a link's withheld set holds (1,024), each re-ask re-walked the whole feed.
+  Re-walks now wait the repeating-pass interval, doubling up to its top; the ids still held are
+  asked again meanwhile. A row that later turns Yes still comes back.
+- **A call joiner whose standing read waits reads the call's key (#1180).** A standing read that
+  answers Waiting is asked again 1 s later on the call's clock, instead of only on the next
+  change.
+- **A host waiting for a call frame is told when the call ends.** `next_frame` returns `None` once
+  the call's driver has ended, even if the host was already waiting.
+
+### Added
+- An INFO line when a call's key seeds change (`mls call: the call's key seeds changed`), with the
+  call, epoch, head and counts.
+
+## 47.5.1
+
+### Changed
+- **persist v63.2.1** (CIRISKernel kernel-v0.7.14, unchanged). Two first key records of one owner key
+  are read as one founding, so a person whose key was registered twice is no longer left with an
+  undecided self roster (no owner reads, room mail waiting). No store migration.
+- The persist adapter reads this node's own device list (`own_list_mark`) and the device lists it
+  lacks (`lists_missing_here`). Contacts still receive no device list on the real store until
+  persist 63.3 connects the delivery rule (#1178).
+
+### Fixed
+- Public docs no longer link to private items (`cargo doc -D warnings`).
+- docs/FEATURES.md: device lists reach contacts on the in-memory store only (#1178); #1176 named.
+
 ## 47.5.0
 
 ### Changed

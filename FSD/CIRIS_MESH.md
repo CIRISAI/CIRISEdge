@@ -978,7 +978,8 @@ CIRISConstitution#200), in one paragraph each:
 (2026-11-04, verbatim: "we shape with shaped peers if possible, otherwise refuse and offer unshaped
 (bulk transfers) if available"): a node keeps L = 8 shaped links (minus the layer reserve while the
 Anonymous Tier runs), each at the full class rate (7,000 B/s on `server`, a 2.3 s gap, 10.7 s p99),
-refuses the ninth shaping peer's row link (`link_shaping_home_elsewhere`) so it homes elsewhere, and
+(from 47.5.4 a seat's eight include its seat links: the other seats in force, at most 4, and
+the rest for everyone else; `FSD/TRANSPORT_TIERS_MODEL.md` §5a), refuses the ninth shaping peer's row link (`link_shaping_home_elsewhere`) so it homes elsewhere, and
 still offers it an unshaped bulk link. The accepted trade-off is that the refused peer's bulk link is
 a visible spill; the alternative, dividing the cap with no floor, publishes the node's link count on
 every link and reaches 29 s gaps at 100 peers and 4.8 min at 1,000 (kept in the model as the

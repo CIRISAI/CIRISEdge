@@ -6,6 +6,10 @@ file bound is ruled:** CC 5.4.3 at CIRISConstitution `v1.0-rc23-pre10` (commit `
 `constants.tsv` C078 `shaped_file_max_bytes`. This document is the vendored source CC cites for
 `shaped_file_max_bytes` and `large_row_bytes`.
 
+**Revision for edge 47.5.4, 2026-12-20:** a seat's eight shaped links now include its seat links,
+split between the other seats and everyone else (§5a, table T4); the "seat links outside the eight"
+wording below is replaced where it stood.
+
 **Status:** model, not a measurement. Every table below is the output of
 `tools/models/transport_tiers.py` (`python3 -I tools/models/transport_tiers.py`; standard library,
 closed-form, no random draws, no network, no cargo), pasted verbatim. The script copies each
@@ -39,8 +43,8 @@ it only inside its row, as 15 cells, which takes 3 s on average on a `server` li
 | "a 64 KiB Deliver is 5 frames" | a message is split across cells; the largest row (65,600 B) is **48 cells** | `Agreement::cells_for` |
 | `SHAPED_ROW_MAX_BYTES` 64 KiB in `link_shaping.rs` as the shaped row maximum | two bounds, kept apart: **`shaped_file_max_bytes` = 16 KiB** by the file's whole size, and **`large_row_bytes` = 64 KiB** by the row's encoded length; the shaped link's largest frame is **65,600 B** | `MAX_SHAPED_FILE_BYTES`; kernel plane rule; `SHAPED_FRAME_LIMIT` |
 | `src/transport/link_shaping.rs` (`feat/onion-v44`) | `src/mesh/shape/` (`mod.rs`, `shaper.rs`, `cell.rs`, `book.rs`); `link_shaping.rs` no longer exists | tree at 47.0.1 |
-| the floorless divided cap (cap ÷ N per link) as ruling 1, bounded arm as ruling 5 | every shaped link runs at its class's **full** rate; a node holds at most 8 shaped links, seat links outside the eight (the bounded arm, now the only arm) | `book.rs` `DEFAULT_MAX_LINKS`; CC C076 |
-| the `seat` class "proposed, 2 frames/s" | `seat` ships at 33,000 B/s, 23.6 cells/s, own links outside the eight, gated on seat proof | `RATE_SEAT`; `book.rs` |
+| the floorless divided cap (cap ÷ N per link) as ruling 1, bounded arm as ruling 5 | every shaped link runs at its class's **full** rate; a node holds at most 8 shaped links (the bounded arm, now the only arm); from 47.5.4 a seat's seat links are inside the eight (§5a) | `book.rs` `DEFAULT_MAX_LINKS`; CC C076 |
+| the `seat` class "proposed, 2 frames/s" | `seat` ships at 33,000 B/s, 23.6 cells/s, gated on seat proof; from 47.5.4 inside the eight, in a seat share (§5a) | `RATE_SEAT`; `book.rs` |
 | one message per frame vs coalescing (an open design choice) | coalescing is how it works: a cell packs segments of as many queued messages as fit, contact lane first | `Shaper::pack` |
 | cover counted in frames | cover counted in cells; on-the-wire cost adds 216 B per cell | `WIRE_OVERHEAD_PER_CELL` |
 
@@ -73,7 +77,7 @@ stands. They remain readable in git at `3e0de457:FSD/TRANSPORT_TIERS_MODEL.md`.
 | λ, cells per second | rate ÷ 1,400 | `shaper.rs` `Agreement::lambda` | derived |
 | real-cell budget per window | ⌈ρ·λ·W⌉, at least 1 | `shaper.rs` `Agreement::reach_cells` | derived |
 | contact run | at most 3 contact cells in a row while sync waits | `mod.rs` `CONTACT_RUN_MAX` | given |
-| shaped links per node | 8, seat links outside | `book.rs` `DEFAULT_MAX_LINKS`; CC C076 | given |
+| shaped links per node | 8 in all; a seat keeps min(other seats, 4) of them for seat links | `book.rs` `DEFAULT_MAX_LINKS`; CC C076 | given |
 | month | 30 days = 2,592,000 s | `mod.rs` `MONTH_SECONDS` | given |
 | a 16 KiB file inside its row | 15 cells | CC 5.4.3 (informative text under "Why 16 KiB") | given by CC; the frame range it implies is derived |
 
@@ -93,7 +97,8 @@ stands. They remain readable in git at `3e0de457:FSD/TRANSPORT_TIERS_MODEL.md`.
                 a 16 KiB file in its row  15 cells = frame of 19,485..20,876 B                          CC 5.4.3; range from cells_for
 16,384 B alone (no row, no frame header)                              12 cells                                  lower bound, cells_for
           rho / window / cellular window                  0.5 / 600 s / 3600 s  DEFAULT_RHO_MILLI, DEFAULT_WINDOW_S, CELLULAR_WINDOW_S
-                   shaped links per node                 8, seat links outside                               book.rs DEFAULT_MAX_LINKS
+                   shaped links per node           8 in all, seat links inside                               book.rs DEFAULT_MAX_LINKS
+                a seat's seat-link share       other seats in force, at most 4                      book.rs seat_share, SEAT_SHARE_MAX
  contact cells in a row while sync waits                        at most 3 in 4                                  mod.rs CONTACT_RUN_MAX
 ```
 
@@ -246,16 +251,61 @@ wire framing per cell, ρ, W, the 30-day month, `DEFAULT_MAX_LINKS` = 8.
           home        5.18                              7.26                        8.38                             50%                 4.19                67.0
     phone-wifi        2.59                              3.63                        4.19                             50%                 2.09                33.5
 phone-cellular        0.65                              0.91                        1.05                             50%                 0.52                 8.4
-idle link: every cell is cover. Real budget spent: the window carries reach real cells and the rest is still cover, so the link's bytes never change, only the share that is cover. Wire = cell + 216 B (26 seal + 107 packet header + 83 proof, mod.rs WIRE_OVERHEAD_PER_CELL). Seat links sit outside the 8-link bound and are counted per link
+idle link: every cell is cover. Real budget spent: the window carries reach real cells and the rest is still cover, so the link's bytes never change, only the share that is cover. Wire = cell + 216 B (26 seal + 107 packet header + 83 proof, mod.rs WIRE_OVERHEAD_PER_CELL). Seat links are counted per link here; T4 puts them inside a seat's bound
 ```
 
 **Reading (derived).** One idle `server` link costs 18.1 GB of cell bytes a month each way, 20.9 GB
 on the wire; a node at the eight-link bound on `server` sends 167.5 GB a month each way on the wire
 and receives the same. `phone-cellular` at eight links is 8.4 GB a month each way on the wire
 (8,377,344,000 B, the figure in the code's doc comment). A `seat` link is 98.7 GB a month each way
-on the wire, outside the eight. The previous revision's per-link figures (server 18.1, home 7.3,
+on the wire; from 47.5.4 a seat holds at most four of them inside its eight (§5a). The previous revision's per-link figures (server 18.1, home 7.3,
 phone-wifi 3.6, phone-cellular 0.9 GB) were cell bytes and are unchanged; its ×8 totals (145 / 58 /
 29 / 7.3 GB) did not count wire framing.
+
+---
+
+## 5a. A seat's eight, split (edge 47.5.4)
+
+Eric's ruling of 2026-12-20: a node caps at 8 shaped links, and "the 8 includes canonicals, so it
+needs to split between canonical shaping and non-canonical shaping". The split ruled: a seat's
+share is the other seats in force, at most `SEAT_SHARE_MAX` = 4; every other peer gets the rest
+(never fewer than 4); neither share borrows the other's free slots. A node that is not a seat keeps
+all 8 for its links. Past either share the peer is answered off: the link stays up unshaped and its
+rows, chat and relay are still served; sending the referral to a peer with free slots is
+CIRISEdge#1108. Inputs: T3's per-link wire figures, `server` as the highest class a non-seat peer
+can agree with a seat.
+
+```text
+-- T4 a seat's 8 shaped links, split (edge 47.5.4): seat share = min(seats - 1, 4), non-seat share = 8 - seat share
+seats in force  seat links  non-seat links  every seat pair shaped  shaped seat graph (first come)  worst GB/mo each way, 47.5.3  worst GB/mo each way, split
+--------------  ----------  --------------  ----------------------  ------------------------------  ----------------------------  ---------------------------
+             1           0               8                     yes                        complete                           168                          168
+             2           1               7                     yes                        complete                           266                          245
+             3           2               6                     yes                        complete                           365                          323
+             4           3               5                     yes                        complete                           464                          401
+             5           4               4                     yes                        complete                           562                          479
+             6           4               4              no: 4 of 5               can strand a seat                           661                          479
+             8           4               4              no: 4 of 7               can strand a seat                           859                          479
+            10           4               4              no: 4 of 9               can strand a seat                         1,056                          479
+            12           4               4             no: 4 of 11               can strand a seat                         1,254                          479
+            20           4               4             no: 4 of 19               can strand a seat                         2,043                          479
+worst GB = seat links x 98.7 (seat, wire) + non-seat links x 20.9 (server, the highest class a non-seat peer can agree with a seat); 47.5.3 had seat links outside the bound, so a seat's shaped links were unbounded (seats - 1 + 8). A seat pair past the share stays linked UNSHAPED, not cut. Slots go first come, so from 6 seats the shaped seat graph can split: 5 seats that met first fill each other's 4 slots, and a later seat finds every one full and gets no shaped seat link at all (its rows still flow unshaped). A rule for WHICH seats pair (each seat's ring neighbours) would keep it connected; not needed at three seats. A non-seat peer past its share is answered off: its link stays up unshaped and every row, chat and relay on it is still served; the referral to a peer with free slots is CIRISEdge#1108
+```
+
+**Reading (derived).** At three seats a seat holds 2 seat links and 6 others, at most 323 GB a month
+each way on the wire, against 365 GB with seat links outside the bound; from five seats the worst
+case stops at 479 GB however many seats are added, where before it grew by 98.7 GB per seat. The
+cost of the cap: from six seats not every seat pair is shaped (a pair past the share stays linked
+unshaped), and because slots go first come, the five seats that meet first can fill each other's
+four and leave a later seat with no shaped seat link at all. A pairing rule (each seat's ring
+neighbours by a hash of the roster) would keep the shaped seat graph connected; it is not needed at
+three seats and is not built.
+
+**Where the seat list comes from (47.5.4).** Before 47.5.4 the node passed every link to the book
+with no seat facts, so two seats never agreed the `seat` class in the field (they ran at `server`
+inside the eight). From 47.5.4 the shaper's seat list is the host's list (`WireConfig::serve_seats`,
+`Node::set_serve_seats`: every serve node of the trust root the node holds) joined with the store's
+seats in force, less the node itself, read again every 60 s.
 
 ---
 
@@ -323,9 +373,9 @@ python3 -I tools/models/transport_tiers.py
 No random draws; the output is byte-identical across runs. Its first line is:
 
 ```text
-CIRISEdge shaped tier, edge 47.0.1 (model revision 2026-12-01); closed-form, no random draws
+CIRISEdge shaped tier, edge 47.5.4 (model revision 2026-12-20); closed-form, no random draws
 ```
 
 To re-pin a constant, change the block at the top of the script (each constant names its source),
-run it, and paste the four tables into §1, §2, §4 and §5. The script asserts the code's own test
+run it, and paste the five tables into §1, §2, §4, §5 and §5a. The script asserts the code's own test
 values first; a re-pin that disagrees with the code stops it.

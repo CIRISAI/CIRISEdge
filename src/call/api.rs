@@ -282,6 +282,8 @@ struct Shared {
     summary: Mutex<Option<CallSummary>>,
     /// What the call came to, once the driver stopped.
     final_summary: Mutex<Option<CallSummary>>,
+    /// The driver stopped: a host waiting for a frame is told the call is over.
+    ended: std::sync::atomic::AtomicBool,
     /// Refusals with the time they happened, for the runtime's feed.
     refusals: Mutex<VecDeque<(u64, &'static str)>>,
     clock: Arc<dyn Clock>,
@@ -366,6 +368,7 @@ impl Call {
             streams: Mutex::new(Vec::new()),
             summary: Mutex::new(None),
             final_summary: Mutex::new(None),
+            ended: std::sync::atomic::AtomicBool::new(false),
             refusals: Mutex::new(VecDeque::new()),
             clock: Arc::clone(&ports.clock),
         });
@@ -579,7 +582,10 @@ impl Call {
                     return Some(f);
                 }
             }
-            if self.tx.is_closed() {
+            // Ended is read after the queue: what the driver queued before it
+            // stopped is still handed out. A waiter woken at the end, before the
+            // driver's receiver is dropped, sees it here and does not park again.
+            if self.tx.is_closed() || self.shared.ended.load(std::sync::atomic::Ordering::Acquire) {
                 return None;
             }
             notified.await;
@@ -871,8 +877,14 @@ impl CallDriver {
             .final_summary
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(self.summary_at(now));
-        // Drain what is left so a waiting host sees the end.
+        // Drain what is left so a waiting host sees the end: the flag first, so
+        // a waiter woken here (or one about to park) reads the call as over, and
+        // a permit for one that has not parked yet.
+        self.shared
+            .ended
+            .store(true, std::sync::atomic::Ordering::Release);
         self.shared.notify.notify_waiters();
+        self.shared.notify.notify_one();
     }
 
     /// Roll the window: bitrates, jitter, stream rows and the summary so far.

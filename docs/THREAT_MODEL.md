@@ -1977,7 +1977,7 @@ checked and this regeneration did not re-derive it.
 
 | Tier | Transport | FFI shape | Notes |
 |---|---|---|---|
-| **Serve seat / canonical** | Reticulum over TCP; HTTPS | Rust host (CIRISServer links the crate) | Shaping on by default; `seat`↔`seat` links outside the eight (AV-54). Relay is mandatory for a serve node (CC 1.13.3.1 operator guidance). Takes host-pulled levers (AV-57). |
+| **Serve seat / canonical** | Reticulum over TCP; HTTPS | Rust host (CIRISServer links the crate) | Shaping on by default; `seat`↔`seat` links inside the eight, in a seat share of at most 4 (AV-54; 47.5.4). Relay is mandatory for a serve node (CC 1.13.3.1 operator guidance). Takes host-pulled levers (AV-57). |
 | **Home / agent node** | Reticulum over TCP / UDP / Auto; HTTPS | PyO3 wheel | Shaping off by default, offered on request (AV-54). |
 | **Phone** | Reticulum over TCP when online | UniFFI (Android floor API 24) | Relays only while charging on an unmetered network (CC 5.4.6). Suspend / resume are host verbs (`Edge::suspend`, `Edge::resume`, `src/edge.rs:5018-5057`). |
 | **Radio** | Reticulum over the radio-class interfaces of `transport-reticulum`: RNode (LoRa), serial, KISS, AX.25 KISS (`src/mesh/rns/iface.rs`). Built; never tested against hardware. | as host | The shaped frame is the link's MDU, ~400 B at the Reticulum base MTU (CC 5.4.3). There is no separate packet-radio feature. |

@@ -1243,6 +1243,31 @@ async fn real_node_on(
     }
 }
 
+impl RealNode {
+    /// A person's key on `live`: its record, no route, no destination.
+    pub(crate) fn of_person(
+        live: Live,
+        signer: Arc<LocalSigner>,
+        seed_byte: u8,
+        key: String,
+        record: Vec<u8>,
+    ) -> Self {
+        let Live { store, dir: tmp } = live;
+        let kid = thumbprint_of(&key);
+        Self {
+            store: Arc::new(store),
+            _dir: tmp,
+            key,
+            dest: [0; 16],
+            seed: [seed_byte; 32],
+            kid,
+            record,
+            route: Vec::new(),
+            signer,
+        }
+    }
+}
+
 /// `n`'s layer on `net`, with the transport keys its own route row states
 /// (`real_node_on`: x25519 = the seed, ed25519 = the seed byte plus one), so a
 /// dial made on the route row's keys reaches it. `MemNet::node` gives default
@@ -1404,21 +1429,46 @@ async fn exchange_between(
     a_dials_b: bool,
     b_dials_a: bool,
 ) {
+    exchange_between_with(
+        a,
+        b,
+        net_seed,
+        a_dials_b,
+        b_dials_a,
+        crate::mesh::accord::AccordBundles::default(),
+    )
+    .await;
+}
+
+/// [`exchange_between`] with both nodes sending the bundles `bundles` allows.
+#[allow(clippy::too_many_lines)] // one witness, read top to bottom
+async fn exchange_between_with(
+    a: &RealNode,
+    b: &RealNode,
+    net_seed: u64,
+    a_dials_b: bool,
+    b_dials_a: bool,
+    bundles: crate::mesh::accord::AccordBundles,
+) {
     let net = MemNet::new(net_seed);
-    let ma = Mesh::start(mesh_config(
+    let mut ca = mesh_config(
         a,
         layer_of(&net, a),
         if a_dials_b { vec![b.dest] } else { vec![] },
-    ))
-    .await
-    .unwrap_or_else(|e| panic!("a start refused: {}", e.token()));
-    let mb = Mesh::start(mesh_config(
+    );
+    ca.wire.accord_bundles = bundles;
+    let ma = Mesh::start(ca)
+        .await
+        .unwrap_or_else(|e| panic!("a start refused: {}", e.token()));
+    let mut cb = mesh_config(
         b,
         layer_of(&net, b),
         if b_dials_a { vec![a.dest] } else { vec![] },
-    ))
-    .await
-    .unwrap_or_else(|e| panic!("b start refused: {}", e.token()));
+    );
+    cb.wire.accord_bundles = bundles;
+    let mb = Mesh::start(cb)
+        .await
+        .unwrap_or_else(|e| panic!("b start refused: {}", e.token()));
     let at = i64::try_from(now_ms()).unwrap() + 1_000;
     let mut keyed = false;
     for _ in 0..100 {
@@ -1474,7 +1524,14 @@ async fn exchange_between(
     // statements), read through the adapter by statement id. The store is the
     // truth; the counters below say how it got there.
     for (at_node, other, who) in [(a, b, "a"), (b, a, "b")] {
-        let served = other.store.accord_set(64, 262_144).await.unwrap();
+        let mut served = other.store.accord_set(64, 262_144).await.unwrap();
+        // Only the bundles the sender's setting lets go are to be held.
+        let first = served.items.iter().find_map(|i| i.object_id);
+        served.items.retain(|i| match (i.object_id, bundles) {
+            (None, _) | (Some(_), crate::mesh::accord::AccordBundles::All) => true,
+            (Some(o), crate::mesh::accord::AccordBundles::FirstOnly) => Some(o) == first,
+            (Some(_), crate::mesh::accord::AccordBundles::None) => false,
+        });
         assert!(!served.items.is_empty(), "the other serves an accord set");
         assert!(
             served.items.iter().any(|i| i.object_id.is_some()),
@@ -1694,8 +1751,9 @@ fn node_a_node_holding_one_bundle_starts_links_and_exchanges_rows() {
 }
 
 /// A running node that holds one bundle takes the one that follows it from a
-/// peer, over the link. Its own route still reads, the link still carries rows
-/// both ways, and it starts again on the store that now holds both.
+/// peer whose host sends every bundle (`AccordBundles::All`; the default sends
+/// the root only, #1189). Its own route still reads, the link still carries
+/// rows both ways, and it starts again on the store that now holds both.
 #[test]
 fn node_a_running_node_takes_a_second_bundle_and_starts_again() {
     crate::mesh::wire::blob::tests::in_test_anchor_child_of(
@@ -1706,7 +1764,18 @@ fn node_a_running_node_takes_a_second_bundle_and_starts_again() {
             let a = real_node_with(0x75, &bundles).await;
             let b = real_node_with(0x76, &bundles[..1]).await;
             assert!(!holds_bundle(&b, &bundles[1]).await);
-            exchange_between(&a, &b, 75, true, false).await;
+            // The default sends the root only (#1189; witnessed in
+            // `driver::only_the_root_bundle_goes_in_the_accord_set_by_default`):
+            // a successor travels only where the host sets `All`.
+            exchange_between_with(
+                &a,
+                &b,
+                75,
+                true,
+                false,
+                crate::mesh::accord::AccordBundles::All,
+            )
+            .await;
             assert!(holds_bundle(&b, &bundles[1]).await, "it came over the link");
             own_route_reads(&b, "with the second bundle").await;
             // Both start again on the stores that now hold both, and link again.
@@ -1732,19 +1801,6 @@ fn node_a_running_node_takes_a_second_bundle_and_starts_again() {
     );
 }
 
-/// The node of `store` accepts `c`, which it holds, by the engine's own verb.
-/// `seat` is a seat of `c`.
-async fn accept_bundle(
-    store: &PersistStore,
-    seat: &str,
-    c: &ciris_persist::federation::edition2::fixture_genesis::TestCeremonyV2,
-) {
-    let list: Vec<Vec<u8>> = bundle_statements(c).iter().map(|s| s.to_vec()).collect();
-    let got = store.engine.add_canonical(seat, &list).await;
-    let got = got.unwrap_or_else(|e| panic!("the node accepts the bundle: {e}"));
-    assert_eq!(got.0, c.object_id);
-}
-
 /// The seats `store` serves by, and the seats it would dial, each sorted.
 async fn seats_read(store: &PersistStore) -> [Vec<PeerRef>; 2] {
     let mut serve = store.serve_seats().await.expect("the seats read");
@@ -1768,21 +1824,17 @@ fn seats_of(
     [s.clone(), s]
 }
 
-/// Two nodes hold the same two bundles; one accepts the second. Would catch a
-/// read that goes by the newest bundle held, and one that goes by the first
-/// whatever the node accepted. The second adds a seat, whose key has two
-/// bindings at one destination: the one the bundle pins and a rival. The
-/// node that accepted it reads the pinned one, and finds the seat at the
-/// destination; to the other the two contest, and nobody is there.
-///
-/// The change shows in the same open store, at the next read. That is the
-/// store's answer alone: a running link layer takes its seat connections when
-/// it is built, and opens none to an added seat until it is built again.
+/// Two nodes hold the same two bundles. A counted later bundle is in force as
+/// soon as it is held, with no acceptance (CC 3.2 T4a; persist 63.3). Would
+/// catch a read that still goes by the first bundle, or one that waits for an
+/// acceptance. The second adds a seat, whose key has two bindings at one
+/// destination: the one the bundle pins and a rival; every node reads the
+/// pinned one, and finds the seat at the destination.
 #[test]
-fn store_port_live_the_pins_and_seats_are_those_of_the_accepted_bundle() {
+fn store_port_live_the_pins_and_seats_are_those_of_the_bundle_in_force() {
     crate::mesh::wire::blob::tests::in_test_anchor_child_of(
         module_path!(),
-        "store_port_live_the_pins_and_seats_are_those_of_the_accepted_bundle",
+        "store_port_live_the_pins_and_seats_are_those_of_the_bundle_in_force",
         || async {
             use ciris_persist::federation::edition2::fixture_genesis::reseat_xwing_v2;
             let bundles = two_bundles();
@@ -1806,35 +1858,22 @@ fn store_port_live_the_pins_and_seats_are_those_of_the_accepted_bundle() {
                     .put(Arc::from(&rival.binding.statement[..]), None)
                     .await;
                 assert_eq!(put.unwrap(), PutOutcome::Admitted, "the rival binding");
-                assert_eq!(seats_read(&n.store).await, seats_of(first), "none accepted");
-            }
-
-            accept_bundle(&a.store, &added.identity_ref, second).await;
-
-            assert_eq!(seats_read(&a.store).await, seats_of(second));
-            let got = a.store.node_route(&seat, at).await.unwrap();
-            let RouteAnswer::Usable { route, pinned } = got else {
-                panic!("the accepted bundle pins the seat's route: {got:?}");
-            };
-            assert!(pinned);
-            assert_eq!(route.row_id, RowId(added.binding.row_id));
-            let dest = route.destination_hash;
-            assert_eq!(
-                a.store.node_at(&dest, at).await.unwrap(),
-                NodeAtAnswer::One(seat.clone())
-            );
-
-            assert_eq!(seats_read(&b.store).await, seats_of(first));
-            assert_eq!(
-                b.store.node_route(&seat, at).await.unwrap(),
-                RouteAnswer::Contested(2)
-            );
-            assert_eq!(
-                b.store.node_at(&dest, at).await.unwrap(),
-                NodeAtAnswer::None
-            );
-            // A seat of both bundles is pinned for both nodes.
-            for n in [&a, &b] {
+                assert_eq!(
+                    seats_read(&n.store).await,
+                    seats_of(second),
+                    "the counted second bundle is in force once held"
+                );
+                let got = n.store.node_route(&seat, at).await.unwrap();
+                let RouteAnswer::Usable { route, pinned } = got else {
+                    panic!("the bundle in force pins the seat's route: {got:?}");
+                };
+                assert!(pinned);
+                assert_eq!(route.row_id, RowId(added.binding.row_id));
+                assert_eq!(
+                    n.store.node_at(&route.destination_hash, at).await.unwrap(),
+                    NodeAtAnswer::One(seat.clone())
+                );
+                // A seat of both bundles is pinned too.
                 let s = PeerRef::new(&first.seats[0].identity_ref);
                 let got = n.store.node_route(&s, at).await.unwrap();
                 assert!(
@@ -1846,15 +1885,15 @@ fn store_port_live_the_pins_and_seats_are_those_of_the_accepted_bundle() {
     );
 }
 
-/// A seat's own node, its binding replaced by the second bundle. Would catch a
-/// hello built on one bundle's pin while the route is read by another's, and
-/// an answer kept from before the acceptance: its route and every statement it
-/// greets a stranger with follow the bundle it has accepted.
+/// A seat's own node, its binding replaced by a counted second bundle it holds.
+/// Would catch a hello built on one bundle's pin while the route is read by
+/// another's: its route and every statement it greets a stranger with follow
+/// the bundle in force, the second, with no acceptance (CC 3.2 T4a).
 #[test]
-fn store_port_live_a_seats_own_hello_follows_the_bundle_it_accepted() {
+fn store_port_live_a_seats_own_hello_follows_the_bundle_in_force() {
     crate::mesh::wire::blob::tests::in_test_anchor_child_of(
         module_path!(),
-        "store_port_live_a_seats_own_hello_follows_the_bundle_it_accepted",
+        "store_port_live_a_seats_own_hello_follows_the_bundle_in_force",
         || async {
             use ciris_persist::federation::edition2::fixture_genesis::{
                 bundle_v2, reseat_xwing_v2,
@@ -1873,31 +1912,27 @@ fn store_port_live_a_seats_own_hello_follows_the_bundle_it_accepted() {
                 "the node is the seat"
             );
             let at = i64::try_from(now_ms()).unwrap() + 1_000;
-            for (accepted, c) in bundles.iter().enumerate() {
-                if accepted == 1 {
-                    accept_bundle(&live.store, &key, c).await;
-                }
-                let got = live
-                    .store
-                    .node_route(&PeerRef::new(&key), at)
-                    .await
-                    .unwrap();
-                let RouteAnswer::Usable { route, pinned } = got else {
-                    panic!("bundle {accepted}: {got:?}");
+            let got = live
+                .store
+                .node_route(&PeerRef::new(&key), at)
+                .await
+                .unwrap();
+            let RouteAnswer::Usable { route, pinned } = got else {
+                panic!("{got:?}");
+            };
+            let c = &bundles[1];
+            assert!(pinned);
+            assert_eq!(route.row_id, RowId(c.seats[0].binding.row_id));
+            assert_eq!(*route.transit_xwing_pubkey, c.seats[0].transit_xwing_pubkey);
+            let held =
+                |c: &ciris_persist::federation::edition2::fixture_genesis::TestCeremonyV2| {
+                    route
+                        .statements
+                        .iter()
+                        .any(|s| s.bytes[..] == c.seats[0].binding.statement[..])
                 };
-                assert!(pinned, "bundle {accepted}");
-                assert_eq!(route.row_id, RowId(c.seats[0].binding.row_id), "{accepted}");
-                assert_eq!(*route.transit_xwing_pubkey, c.seats[0].transit_xwing_pubkey);
-                let held =
-                    |c: &ciris_persist::federation::edition2::fixture_genesis::TestCeremonyV2| {
-                        route
-                            .statements
-                            .iter()
-                            .any(|s| s.bytes[..] == c.seats[0].binding.statement[..])
-                    };
-                assert!(held(c), "the hello carries the binding in force");
-                assert!(!held(&bundles[1 - accepted]), "and not the other");
-            }
+            assert!(held(c), "the hello carries the binding in force");
+            assert!(!held(&bundles[0]), "and not the first bundle's");
         },
     );
 }

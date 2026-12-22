@@ -58,13 +58,13 @@ use rand::RngCore;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
-use super::accord::AccordBudgetConfig;
+use super::accord::{AccordBudgetConfig, AccordBundles};
 use super::admit::AdmitConfig;
 use super::budget::MeshCallGauges;
 use super::bulk::{BulkBook, Lane, BULK_STATEMENT_KIND, BULK_STATEMENT_V1};
 use super::dialer::{DialAction, DialEvent, Dialer, DialerConfig};
 use super::driver::{
-    accord_frames_to_send_first, run_peer, AdmittedWake, Clock, Counters, DriverConfig,
+    accord_frames_to_send_first_with, run_peer, AdmittedWake, Clock, Counters, DriverConfig,
     DriverPulse, FinalBook, PeerChannels, RowBook,
 };
 use super::frame::{
@@ -414,6 +414,15 @@ pub struct WireConfig {
     /// The limit on what strangers leave in the store
     /// ([`super::strangers`]). Its size follows the device class.
     pub stranger_rows: StrangerRowsConfig,
+    /// Which bundles go in a link's accord set. Default: the root only
+    /// ([`AccordBundles::FirstOnly`]); a successor reaches nodes with the
+    /// host's release.
+    pub accord_bundles: AccordBundles,
+    /// The serve seats the host names (every serve node of the trust root it
+    /// holds), for the shaper: a link to one of them takes a seat slot when
+    /// this node is a seat. Joined with the store's seats in force; change it
+    /// later with [`MeshHandle::set_serve_seats`](crate::mesh::node::MeshHandle::set_serve_seats).
+    pub serve_seats: Vec<PeerRef>,
 }
 
 impl Default for WireConfig {
@@ -441,6 +450,8 @@ impl Default for WireConfig {
             late_reader: Some(LateReaderConfig::default()),
             kept_sessions: KeptSessionsConfig::default(),
             stranger_rows: StrangerRowsConfig::default(),
+            accord_bundles: AccordBundles::default(),
+            serve_seats: Vec::new(),
         }
     }
 }
@@ -723,6 +734,8 @@ struct LinkInfo {
     since_ms: u64,
     out: mpsc::Sender<Frame>,
     transcript: watch::Receiver<Option<[u8; 32]>>,
+    /// The transcript before the link's promotion, once promoted.
+    earlier_transcript: watch::Receiver<Option<[u8; 32]>>,
     /// The plane the link was opened for (0 identity, 1 media).
     plane: u8,
     /// Whether this node dialled it.
@@ -739,6 +752,60 @@ struct LinkInfo {
 enum PersonMark {
     InFlight,
     DoneAt(u64),
+}
+
+/// Clears a fetch's `InFlight` mark when the fetch ends without completing,
+/// including when its future is dropped.
+struct PersonMarkGuard<'a> {
+    sh: &'a Shared,
+    key: Option<([u8; 16], String)>,
+}
+
+impl PersonMarkGuard<'_> {
+    /// The fetch completed: the mark becomes `DoneAt(now)`.
+    fn done(&mut self, now: u64) {
+        if let Some(key) = self.key.take() {
+            self.sh
+                .person_fetches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, PersonMark::DoneAt(now));
+        }
+    }
+}
+
+impl Drop for PersonMarkGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.sh
+                .person_fetches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key);
+        }
+    }
+}
+
+impl Shared {
+    /// The turn this node's person fetches to `target` take one at a time.
+    fn person_turn(&self, target: [u8; 16]) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            self.person_turns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(target)
+                .or_default(),
+        )
+    }
+
+    /// Drop the turns no fetch holds or waits on, so the map stays as small
+    /// as the fetches under way.
+    fn forget_idle_person_turns(&self) {
+        self.person_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, t| Arc::strong_count(t) > 1);
+    }
 }
 
 struct Inner {
@@ -811,6 +878,11 @@ struct Shared {
     row_book: Arc<RowBook>,
     bulk_repl: bool,
     person_pace_ms: u64,
+    accord_bundles: AccordBundles,
+    /// The host's serve seats and a count bumped on every change.
+    host_seats: Mutex<(u64, Vec<PeerRef>)>,
+    /// This node, as peers name it.
+    me: PeerRef,
     own_shaped_only: bool,
     bulk: Arc<BulkBook>,
     bulk_sessions: Mutex<KeptSessions>,
@@ -820,6 +892,11 @@ struct Shared {
     offers: Arc<OfferBook>,
     /// Person fetches under way or just done, by (target, identity).
     person_fetches: Mutex<HashMap<([u8; 16], String), PersonMark>>,
+    /// One turn per target for this node's person fetches: the target's door
+    /// holds one pending request per asker key and refuses a second as busy,
+    /// which the asker cannot tell from a rate refusal and would wait a
+    /// minute on. Two fetches to one target take turns instead.
+    person_turns: Mutex<HashMap<[u8; 16], Arc<tokio::sync::Mutex<()>>>>,
     /// Test only: a fetch that has an answer with ids it lacks signals
     /// `reached` and waits for `proceed` before it looks for a session, so a
     /// witness can take the session away at exactly that point.
@@ -1327,12 +1404,16 @@ impl Mesh {
             row_book: Arc::new(RowBook::default()),
             bulk_repl: wire.bulk_repl,
             person_pace_ms: wire.person_pace_ms,
+            accord_bundles: wire.accord_bundles,
+            host_seats: Mutex::new((0, wire.serve_seats.clone())),
+            me: me.clone(),
             own_shaped_only: shaping.as_ref().is_some_and(|p| p.shaped_only),
             bulk: BulkBook::new(),
             bulk_sessions: Mutex::new(KeptSessions::new(wire.kept_sessions)),
             live_sessions: [AtomicU64::new(0), AtomicU64::new(0)],
             offers: OfferBook::new(),
             person_fetches: Mutex::new(HashMap::new()),
+            person_turns: Mutex::new(HashMap::new()),
             #[cfg(test)]
             offer_gate: Mutex::new(None),
             lane_tx: watch::channel(0).0,
@@ -2470,6 +2551,80 @@ async fn onion_carry_out(sh: &Arc<Shared>, outs: Vec<OnionOut>) {
     }
 }
 
+/// How often the shaper reads the store's seats in force again.
+const SHAPE_SEATS_READ_MS: u64 = 60_000;
+/// Count: the shaper's seat list changed.
+const TOKEN_SHAPE_SEATS_CHANGED: &str = "mesh_shape_seats_changed";
+
+/// The serve seats as the shaper knows them: the store's seats in force
+/// joined with the host's, less this node.
+#[derive(Default)]
+struct ShapeSeats {
+    known: std::collections::HashSet<PeerRef>,
+    read_ms: Option<u64>,
+    host_gen: Option<u64>,
+}
+
+impl ShapeSeats {
+    /// Read again if the host's list changed or the last read is old. The new
+    /// list when it differs from the one the book has.
+    async fn refresh(&mut self, sh: &Shared) -> Option<Vec<PeerRef>> {
+        let now = sh.clock.now_ms();
+        let (gen, host) = {
+            let g = sh
+                .host_seats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (g.0, g.1.clone())
+        };
+        let stale = self
+            .read_ms
+            .is_none_or(|at| now.saturating_sub(at) >= SHAPE_SEATS_READ_MS);
+        if !stale && self.host_gen == Some(gen) {
+            return None;
+        }
+        self.read_ms = Some(now);
+        self.host_gen = Some(gen);
+        // A failed read keeps the host's list: the store's part comes back
+        // on the next read.
+        let stored = sh.store.serve_seats().await.unwrap_or_default();
+        let next: std::collections::HashSet<PeerRef> = stored
+            .into_iter()
+            .chain(host)
+            .filter(|p| *p != sh.me)
+            .collect();
+        if next == self.known {
+            return None;
+        }
+        self.known = next;
+        sh.rec.count(TOKEN_SHAPE_SEATS_CHANGED, Scope::Node);
+        let mut list: Vec<PeerRef> = self.known.iter().cloned().collect();
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        Some(list)
+    }
+}
+
+impl ShapeSeats {
+    /// The facts of a link to `peer`: a seat when the list (refreshed first,
+    /// and handed to the book if it changed) names it.
+    async fn facts_of(
+        &mut self,
+        sh: &Arc<Shared>,
+        wire: &mut ShapeWire,
+        routes: &mut HashMap<LinkHandle, mpsc::Sender<ShapeToLink>>,
+        peer: &PeerRef,
+    ) -> PeerFacts {
+        if let Some(list) = self.refresh(sh).await {
+            let outs = wire.handle(ShapeInput::Seats(list), sh.clock.now_ms());
+            apply_shape(sh, routes, outs);
+        }
+        PeerFacts {
+            seat: self.known.contains(peer),
+            ..PeerFacts::UNRESOLVED
+        }
+    }
+}
+
 /// A fresh 32-byte seed from the OS.
 fn os_seed() -> [u8; 32] {
     let mut b = [0u8; 32];
@@ -2489,6 +2644,7 @@ async fn shape_loop(
     let mut routes: HashMap<LinkHandle, mpsc::Sender<ShapeToLink>> = HashMap::new();
     let mut pending: HashMap<LinkHandle, VecDeque<Frame>> = HashMap::new();
     let mut refused_rows: HashMap<(LinkHandle, [u8; 32]), u8> = HashMap::new();
+    let mut seats = ShapeSeats::default();
     let quiet = sh.life.quiet.subscribe();
     loop {
         let now = sh.clock.now_ms();
@@ -2500,6 +2656,7 @@ async fn shape_loop(
                 Some(c) => match c {
                     ShapeCmd::Keyed { link, peer, initiator, part_size, direct, back } => {
                         routes.insert(link, back);
+                        let facts = seats.facts_of(&sh, &mut wire, &mut routes, &peer).await;
                         Some(ShapeInput::Keyed {
                             link,
                             peer: Some(peer),
@@ -2507,7 +2664,7 @@ async fn shape_loop(
                             part_size,
                             direct,
                             identity_plane: true,
-                            facts: PeerFacts::UNRESOLVED,
+                            facts,
                         })
                     }
                     ShapeCmd::Control { link, initiator, bytes } => Some(if initiator {
@@ -4679,6 +4836,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
         mut state,
         media,
         transcript,
+        earlier_transcript,
         ..
     } = up;
     let mut media = media;
@@ -4694,6 +4852,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
             since_ms,
             out: frames_out.clone(),
             transcript,
+            earlier_transcript,
             plane: PLANE_MEDIA,
             initiator,
             keyed_at: 0,
@@ -4981,6 +5140,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         mut state,
         media,
         transcript,
+        earlier_transcript,
         closed,
         plane: _,
     } = up;
@@ -5023,6 +5183,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                 since_ms,
                 out: others_out.clone(),
                 transcript,
+                earlier_transcript,
                 plane: 0,
                 initiator,
                 keyed_at,
@@ -5429,7 +5590,8 @@ async fn send_accord_first(sh: &Arc<Shared>, link: LinkHandle, out: &mpsc::Sende
     let counters = Counters::forwarding_by(Arc::new(move |token, n| {
         rec.count_by(token, Scope::Link(link), n);
     }));
-    for f in accord_frames_to_send_first(sh.store.as_ref(), &counters).await {
+    for f in accord_frames_to_send_first_with(sh.store.as_ref(), &counters, sh.accord_bundles).await
+    {
         if out.send(f).await.is_err() {
             return;
         }
@@ -6191,13 +6353,25 @@ fn withdraw_replaced(sh: &Arc<Shared>, link: LinkHandle, replaced: Vec<[u8; 16]>
     }
 }
 
+/// A keyed link's transcripts, newest first: the current one, then the one
+/// before its promotion (a request the far end signed just before it read the
+/// promotion message carries that one). `None` while the link is not keyed.
+fn link_transcripts(i: &LinkInfo) -> Option<Vec<[u8; 32]>> {
+    let now = (*i.transcript.borrow())?;
+    Some(
+        std::iter::once(now)
+            .chain(*i.earlier_transcript.borrow())
+            .collect(),
+    )
+}
+
 fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, frame: &Frame) {
     let now = sh.clock.now_ms();
     let attributed = peer.is_some();
     let verdict = sh.rec.verdict_for(link, peer.as_ref(), attributed);
     let decision = {
         let mut g = sh.lock();
-        let Some(transcript) = g.links.get(&link).and_then(|i| *i.transcript.borrow()) else {
+        let Some(transcripts) = g.links.get(&link).and_then(link_transcripts) else {
             // No transcript: the link is not keyed. Nothing to prove over.
             drop(g);
             sh.rec
@@ -6207,7 +6381,7 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
         let d = g.door.on_request(
             link,
             frame,
-            &transcript,
+            &transcripts,
             attributed,
             verdict,
             now,
@@ -6578,21 +6752,23 @@ impl MeshHandle {
             }
             m.insert(key.clone(), PersonMark::InFlight);
         }
+        // A host that drops this future mid-fetch must not leave the mark
+        // under way: every later fetch of this identity from this target
+        // would read as under way until restart.
+        let mut mark = PersonMarkGuard { sh, key: Some(key) };
         // Asked for: rows naming this identity are requested from now on
         // (CC 5.2), whichever link they arrive on.
         sh.offers.ask_about(identity);
-        let r = self
-            .person_fetch_inner(target, recipient_kid, identity, resume)
-            .await;
-        let done = matches!(&r, Ok(PersonFetch::Fetched { complete: true, .. }));
-        let mut m = sh
-            .person_fetches
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if done {
-            m.insert(key, PersonMark::DoneAt(sh.clock.now_ms()));
-        } else {
-            m.remove(&key);
+        let turn = sh.person_turn(target);
+        let r = {
+            let _turn = turn.lock().await;
+            self.person_fetch_inner(target, recipient_kid, identity, resume)
+                .await
+        };
+        drop(turn);
+        sh.forget_idle_person_turns();
+        if matches!(&r, Ok(PersonFetch::Fetched { complete: true, .. })) {
+            mark.done(sh.clock.now_ms());
         }
         r
     }
