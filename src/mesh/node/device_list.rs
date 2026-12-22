@@ -51,6 +51,10 @@ use crate::store_port::{MayShow, OwnDeviceList, PeerRef, PutOutcome, RowId};
 
 /// The least time between two readings after store changes, in milliseconds.
 const READ_GAP_MS: u64 = 2_000;
+/// The least time between two re-readings, after store changes, of what the
+/// linked peers owed nothing so far are owed, in milliseconds: a contact
+/// accepted after its link came up is owed the list from then on.
+const OWED_REREAD_GAP_MS: u64 = 15_000;
 /// The least time between two readings of what is lacking, in milliseconds.
 const LACKING_GAP_MS: u64 = 30_000;
 /// Linked peers read before a pause.
@@ -548,6 +552,9 @@ pub(super) async fn notice_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<b
     // Peers whose `device_list_owed` is to be read, and no sooner than.
     let (mut to_read, mut owed_at, mut fails) = (VecDeque::<PeerRef>::new(), 0u64, 0u32);
     let mut relink = true;
+    // A re-read of the peers owed nothing so far: wanted after a store change,
+    // and no sooner than `reread_at`.
+    let (mut reread_wanted, mut reread_at) = (false, 0u64);
     loop {
         if !awake(&mut quiet, &mut shutdown).await {
             return;
@@ -557,6 +564,9 @@ pub(super) async fn notice_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<b
             (dirty, read_at) = (false, now + READ_GAP_MS);
             match sh.store.own_device_list().await {
                 Ok(new) => {
+                    // The list may be the same while what a peer is owed is
+                    // not (a contact accepted): read again, at the gap.
+                    reread_wanted |= new == own && own.is_some();
                     if new != own {
                         tracing::debug!(
                             person = %new.as_ref().map_or_else(|| "none".into(), |o| short(&o.person)),
@@ -574,6 +584,15 @@ pub(super) async fn notice_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<b
                     }
                 }
                 Err(_) => sh.rec.count(dl::TOKEN_UNAVAILABLE, Scope::Node),
+            }
+        }
+        if reread_wanted && own.is_some() && now >= reread_at {
+            (reread_wanted, reread_at) = (false, now + OWED_REREAD_GAP_MS);
+            let waiting: HashSet<PeerRef> = to_read.iter().cloned().collect();
+            for (p, t) in &peers {
+                if t.list.is_none() && !t.stopped && !t.running && !waiting.contains(p) {
+                    to_read.push_back(p.clone());
+                }
             }
         }
         if std::mem::take(&mut relink) {
@@ -675,6 +694,7 @@ pub(super) async fn notice_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<b
             dirty.then_some(read_at),
             (own.is_some() && !to_read.is_empty()).then_some(owed_at),
             next,
+            reread_wanted.then_some(reread_at),
         ];
         tokio::select! {
             r = shutdown.changed() => if r.is_err() { return },

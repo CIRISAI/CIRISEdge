@@ -214,6 +214,40 @@ impl Pair {
     }
 }
 
+/// A peer linked while it was owed nothing, and owed the list only later (a
+/// contact accepted after the link came up, the list itself unchanged), is
+/// told and gets the list after the next store change. Would catch a node
+/// that reads what a peer is owed only when its list changes or a link comes
+/// up (Server's add-device-then-contact: every owed read answered 0).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_list_reaches_a_peer_owed_it_only_after_its_link_came_up() {
+    let net = MemNet::new(17);
+    let phone = node(&net, "phone", 0xa1, &[]);
+    let contact = node(&net, "contact", 0xc1, &[]);
+    of_person(&phone, &[FIRST, SECOND], &[]);
+    put(&phone, &[FIRST, SECOND]).await;
+    let mp = start(&phone, &[]).await;
+    let mc = start(&contact, &[&phone]).await;
+    eventually("linked", || async {
+        mp.knows_peer(&contact.me) && mc.knows_peer(&phone.me)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!holds(&contact, FIRST).await, "owed nothing yet");
+    // The contact is accepted: it is owed the list from now on.
+    phone.store.owe_device_list(&p(), &contact.me);
+    mp.store_changed();
+    // Owed reads are redone at most every 15 s after store changes, and the
+    // start's own changes may have just used one: one gap, then the usual.
+    within(
+        SECONDS + Duration::from_secs(15),
+        "the list arrives",
+        || async { holds(&contact, FIRST).await && holds(&contact, SECOND).await },
+    )
+    .await;
+    stop(vec![mp, mc]).await;
+}
+
 /// A contact holding a message of P's second device, and no list, learns the
 /// list from that device, which its store cannot tie to P.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
