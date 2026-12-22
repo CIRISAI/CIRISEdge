@@ -2,6 +2,20 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.6.3
+
+### Fixed
+- **A contact is handed a person's device list on the real store (#1178).** `device_list_owed`
+  was left unwired on the persist adapter, so it answered "unavailable" and no contact was ever
+  owed a list. It now reads persist's `list_owed` (the Kernel's rule from 63.3).
+
+### Added
+- **Which class a shaped link agreed.** `mesh_shape_agreed_seat`, `_server`, `_home`, `_phone`,
+  one per shaped link, and an INFO line per shaped link with the peer, the class and the rate.
+- **Shaped cells, counted.** `mesh_shape_cells_sent_real` / `_cover`, and
+  `mesh_shape_cells_sent_{class}` / `mesh_shape_cells_received_{class}`. A class's count over a
+  window times 1,400 B is its cell bytes each way.
+
 ## 47.6.2
 
 ### Changed

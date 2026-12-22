@@ -1,5 +1,18 @@
 # CIRISEdge Release Notes
 
+# v47.6.3: device lists reach contacts; shaped links you can measure
+
+A person's contacts are now handed that person's device list on the real store. One of the four
+store reads it needs was never connected, so every contact was owed nothing; it now reads persist's
+list, under the Kernel's rule from persist 63.3 (#1178).
+
+A host can now tell which class each shaped link agreed and measure it: a counter per agreed class
+(`mesh_shape_agreed_seat` and the rest), an INFO line per shaped link with its class and rate, and
+cell counters per class, sent and received, real and cover. Two serve seats should show
+`mesh_shape_agreed_seat`, and about 23.6 cells a second each way per seat link.
+
+persist v63.3.0 and the rest of the stack are unchanged; no wire change.
+
 # v47.6.2: the host hears that an envelope waits
 
 When no link answers for an envelope's recipient and no forwarder is up, the envelope is kept and

@@ -1,4 +1,7 @@
-# CIRIS Edge 47.6.2: the features it has, and where each stands
+# CIRIS Edge 47.6.3: the features it has, and where each stands
+
+**47.6.3** is 47.6.2 with contacts handed device lists on the real store (#1178), and counters
+for each shaped link's agreed class and its cells.
 
 **47.6.2** is 47.6.1 with a parked envelope reported to the host as `Waiting` and a refused mail
 claim logged by name (#1114).
