@@ -89,6 +89,26 @@
 //!
 //! The session never looks inside statement bytes and never computes an id.
 //!
+//! # New rows go ahead of a walk (CIRISEdge#1211)
+//!
+//! The feed is read in the order rows landed, so a message written while a
+//! walk is behind (after a restart, on a new link, during a repeating pass)
+//! would be offered last, after every row both ends already hold. So while the
+//! walk is behind the session keeps a second position ([`Ahead`]), at the rows
+//! that landed lately, and the caller reads there first
+//! ([`PeerSession::ahead_due`], `Event::AheadPage`). It changes the order and
+//! nothing else:
+//!
+//! * The walk's cursors, repeats and passes never move for it. A walk passes by
+//!   what was offered ahead without asking the store twice, and then only on
+//!   its own way up: any rewind, any repeating pass, and any row that was
+//!   dropped from a full retry set give that up, and the rows are asked about
+//!   again.
+//! * It is gone with the link and never kept: on the next link the walk is
+//!   still where it was, below those rows.
+//! * A caller that never says where new rows landed
+//!   ([`PeerSession::landed_since`]) has the walk alone.
+//!
 //! # Contract with the caller
 //!
 //! * Answers for one statement id arrive in the order the questions were
@@ -330,6 +350,10 @@ pub const TOKEN_ADVERTISE_IDS_FIRST_SYNC: &str = "mesh_advertise_ids_first_sync"
 /// Count (by amount): ids advertised to this peer after the first pass, outside
 /// any pass: new rows as they arrive, and what a new link repeats.
 pub const TOKEN_ADVERTISE_IDS_LIVE: &str = "mesh_advertise_ids_live";
+/// Count (by amount): ids of rows that landed lately, advertised ahead of a
+/// walk of the feed that had not reached them. Counted under
+/// `mesh_advertise_ids_live` too.
+pub const TOKEN_ADVERTISE_IDS_AHEAD: &str = "mesh_advertise_ids_ahead";
 /// Count (by amount): ids in `Want` frames received from this peer.
 pub const TOKEN_WANT_IDS_RECEIVED: &str = "mesh_want_ids_received";
 /// Count (by amount): ids in `Want` frames sent to this peer.
@@ -535,6 +559,15 @@ pub enum Event<'a> {
     Tick {
         /// The caller's clock, in milliseconds.
         now_ms: u64,
+    },
+    /// The page [`PeerSession::ahead_due`] asked for.
+    AheadPage {
+        /// The position it was read from, as `ahead_due` gave it.
+        from: Cursor,
+        /// The items, in the store's order.
+        items: Vec<FeedItem>,
+        /// Whether more follow.
+        more: bool,
     },
     /// The store cannot read a feed of one class (`Action::ReadFeed` with a
     /// class): the session falls back to the single feed.
@@ -822,6 +855,8 @@ fn backoff(base: u64, attempts: u32, max: u64) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Purpose {
     Advertise,
+    /// An item of a page read ahead of the walk.
+    Ahead,
     Retry,
     Reask,
 }
@@ -983,6 +1018,49 @@ impl std::fmt::Debug for LanePolicy {
     }
 }
 
+/// The second position in the feed, at the rows that landed lately, while the
+/// walk is behind them.
+#[derive(Debug)]
+struct Ahead {
+    /// Rows past this and up to `at` were asked about and answered since the
+    /// walk last went back: the walk passes them by.
+    from: Cursor,
+    /// Read up to here.
+    at: Cursor,
+    /// There is (or may be) something past `at`.
+    more: bool,
+    /// The last page was full: this position is itself behind, so what lands
+    /// next is read first (`landed`), and what is between is left to the walk.
+    full: bool,
+    /// The earliest place rows that landed since the last page can be.
+    landed: Option<Cursor>,
+    /// No row of the page in progress was dropped for a full retry set.
+    whole: bool,
+    page: Option<PageState>,
+}
+
+impl Ahead {
+    fn at(c: Cursor) -> Self {
+        Self {
+            from: c,
+            at: c,
+            more: true,
+            full: false,
+            landed: None,
+            whole: true,
+            page: None,
+        }
+    }
+
+    /// Where the next page is read from.
+    fn next(&self) -> Cursor {
+        match self.landed {
+            Some(l) if self.full && l > self.at => l,
+            _ => self.at,
+        }
+    }
+}
+
 /// The replication state for one peer link.
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
@@ -1057,6 +1135,11 @@ pub struct PeerSession {
     reading: Option<u8>,
     hw_class: [Option<Cursor>; 3],
     feed_inflight: bool,
+    /// The walk has not reached the feed's end since it last went back.
+    behind: bool,
+    ahead: Option<Ahead>,
+    /// Said by the caller for the event it feeds next.
+    landed: Option<Cursor>,
     /// True from `LinkUp` until the peer's first `Have`, `Want` or `Miss`:
     /// the window in which its accord `Row` frames are accepted unasked.
     accord_open: bool,
@@ -1107,6 +1190,7 @@ pub struct PeerSession {
     change_gen: u64,
     ask_total: usize,
     out_have: Vec<(StatementId, u8)>,
+    out_ahead: Vec<(StatementId, u8)>,
     known_class: BTreeMap<StatementId, u8>,
     known_order: VecDeque<StatementId>,
     // want side
@@ -1264,6 +1348,9 @@ impl PeerSession {
             reading: None,
             hw_class: [None; 3],
             feed_inflight: false,
+            behind: true,
+            ahead: None,
+            landed: None,
             accord_open: false,
             accord_rows: 0,
             accord_bytes: 0,
@@ -1291,6 +1378,7 @@ impl PeerSession {
             change_gen: 0,
             ask_total: 0,
             out_have: Vec::new(),
+            out_ahead: Vec::new(),
             known_class: BTreeMap::new(),
             known_order: VecDeque::new(),
             checking: BTreeMap::new(),
@@ -1390,6 +1478,9 @@ impl PeerSession {
             reading: _,
             hw_class,
             feed_inflight: _,
+            behind: _,
+            ahead: _,
+            landed: _,
             accord_open: _,
             accord_rows: _,
             accord_bytes: _,
@@ -1417,6 +1508,7 @@ impl PeerSession {
             change_gen,
             ask_total: _,
             out_have: _,
+            out_ahead: _,
             known_class: _,
             known_order: _,
             checking: _,
@@ -1686,6 +1778,9 @@ impl PeerSession {
                 self.on_frame(frame, &mut a);
             }
             Event::FeedPage { items, more } => self.on_feed_page(&items, more, &mut a),
+            Event::AheadPage { from, items, more } => {
+                self.on_ahead_page(from, &items, more, &mut a);
+            }
             Event::ClassFeedUnavailable => self.on_class_feed_unavailable(&mut a),
             Event::LinkRate { bytes_per_s } => self.link_rate = bytes_per_s.filter(|r| *r > 0),
             Event::MayReceive {
@@ -1710,7 +1805,13 @@ impl PeerSession {
             }
             Event::WantAgain { ids } => self.on_want_again(&ids, &mut a),
             Event::StoreChanged => self.on_store_changed(&mut a),
-            Event::LaneChanged => self.rewind(None, &mut a),
+            Event::LaneChanged => {
+                // What was owed a repeat is owed it still.
+                let owed = self.unrefreshed;
+                self.rewind(None, &mut a);
+                self.unrefreshed = owed;
+                self.open_ahead();
+            }
             Event::ReachGrew { people, keys } => self.on_reach_grew(&people, &keys, &mut a),
             Event::Advertise { entries, signers } => self.on_advertise(&entries, &signers, &mut a),
             Event::NotRequired { statement_id } => {
@@ -1757,7 +1858,12 @@ impl PeerSession {
         // on this link, whether or not `LinkDown` was fed for the old one.
         if let Some((_, before)) = self.unrefreshed {
             self.rewind(before, a);
+            self.unrefreshed = Some((self.now, before));
         }
+        // A page says when the walk has caught up.
+        self.behind = true;
+        self.ahead = None;
+        self.open_ahead();
         self.feed_inflight = false;
         self.reading = None;
         self.page = None;
@@ -1800,14 +1906,21 @@ impl PeerSession {
             w.state = ReaskState::Idle;
         }
         self.page = None;
+        self.ahead = None;
+        self.landed = None;
         self.feed_inflight = false;
         self.out_have.clear();
+        self.out_ahead.clear();
         self.reading = None;
         for item in self.retry.values_mut() {
             item.asking = false;
         }
         if let Some((_, before)) = self.unrefreshed {
             self.rewind(before, a);
+            // Offered again is not arrived: the next link may break as this
+            // one did, so these pages stay owed until one was up long enough
+            // to repeat them.
+            self.unrefreshed = Some((self.now, before));
         }
     }
 
@@ -1991,7 +2104,191 @@ impl PeerSession {
             self.unrefreshed = None;
         }
         self.set_more_all();
+        self.behind = true;
+        // Everything below is asked about again: the walk passes nothing by.
+        if let Some(x) = &mut self.ahead {
+            x.from = x.at;
+        }
         count(a, TOKEN_ADVERTISE_REWIND);
+    }
+
+    // ------------------------------------------------ ahead of the walk
+
+    /// Said by the caller just before `Event::LinkUp`, `Event::LaneChanged` or
+    /// `Event::StoreChanged`: every row that landed since it last fed one of
+    /// them is past `at` in the feed (and, for a new link or lane, so is
+    /// whatever else is worth offering first). Only the order rests on it: a
+    /// row that is not past it is the walk's.
+    pub fn landed_since(&mut self, at: Cursor) {
+        self.landed = Some(at);
+    }
+
+    /// The page to read ahead of the walk, as `StorePort::since` takes it, or
+    /// `None`. The caller answers with `Event::AheadPage`.
+    #[must_use]
+    pub fn ahead_due(&self) -> Option<(Cursor, usize)> {
+        let x = self.ahead.as_ref()?;
+        // A store with a feed per class is walked class by class, the lowest to
+        // its end first; a page of mixed classes must not go before it.
+        if !self.link_up || self.per_class || !x.more || x.page.is_some() {
+            return None;
+        }
+        let room = self.cfg.max_pending_asks.saturating_sub(self.ask_total);
+        let limit = self.cfg.feed_page_limit.min(room);
+        (limit > 0).then(|| (x.next(), limit))
+    }
+
+    /// A new link or lane: start at the rows that landed lately, and never
+    /// below the walk.
+    fn open_ahead(&mut self) {
+        let Some(at) = self.landed.take() else {
+            return;
+        };
+        if self.ahead.as_ref().is_some_and(|x| x.page.is_some()) {
+            return;
+        }
+        self.ahead = Some(Ahead::at(self.cursor.map_or(at, |c| c.max(at))));
+    }
+
+    /// The store changed: what landed goes ahead of a walk that is behind. A
+    /// walk that has caught up reads it next anyway.
+    fn note_landed(&mut self) {
+        let Some(at) = self.landed.take() else {
+            return;
+        };
+        if !(self.behind && self.link_up) {
+            return;
+        }
+        match &mut self.ahead {
+            None => self.ahead = Some(Ahead::at(at)),
+            Some(x) => {
+                x.more = true;
+                x.landed = Some(x.landed.map_or(at, |l| l.min(at)));
+            }
+        }
+    }
+
+    fn on_ahead_page(&mut self, from: Cursor, items: &[FeedItem], more: bool, a: &mut Vec<Action>) {
+        let Some(x) = self.ahead.as_mut().filter(|x| x.page.is_none()) else {
+            return;
+        };
+        if from != x.at {
+            // It went on from where new rows landed; what it leaves between
+            // is the walk's.
+            x.from = from;
+            x.at = from;
+        }
+        x.landed = None;
+        x.whole = true;
+        x.full = more;
+        let Some(last) = items.last().map(|i| i.cursor) else {
+            x.more = false;
+            x.full = false;
+            return;
+        };
+        let high = self.high_water;
+        self.note_fresh(items.iter(), high, a);
+        let mut not_required = 0u64;
+        let owed: Vec<&FeedItem> = items
+            .iter()
+            .filter(|i| self.owns(i))
+            .filter(|i| {
+                let r = self.reaches(i);
+                not_required += u64::from(!r);
+                r
+            })
+            .collect();
+        self.count_reach(&owed, not_required, a);
+        let page = self.page_of(&owed, Some(from), last, more, false);
+        if owed.is_empty() {
+            self.complete_ahead(&page);
+            return;
+        }
+        if let Some(x) = &mut self.ahead {
+            x.page = Some(page);
+        }
+        let items: Vec<(StatementId, RowId)> =
+            owed.iter().map(|i| (i.statement_id, i.row_id)).collect();
+        self.ask_many(items, Purpose::Ahead, a);
+    }
+
+    /// A page read ahead is fully answered: queue its `Have`s and move this
+    /// position. The walk's bookkeeping is the walk's: it repeats these rows
+    /// from its own pages.
+    fn complete_ahead(&mut self, page: &PageState) {
+        let Some(x) = &mut self.ahead else {
+            return;
+        };
+        self.out_ahead.extend(page.yes.iter().copied());
+        x.at = page.last;
+        x.more = page.more || x.landed.is_some();
+        if !x.whole {
+            x.from = x.at;
+        }
+    }
+
+    /// What was offered ahead since the walk last went back, for a walk on its
+    /// way up the single feed: past the first, up to the second.
+    fn offered_ahead(&self) -> Option<(Cursor, Cursor)> {
+        if self.in_pass || self.per_class {
+            return None;
+        }
+        self.ahead
+            .as_ref()
+            .filter(|x| x.from < x.at)
+            .map(|x| (x.from, x.at))
+    }
+
+    /// A fresh row of class 0 or 1 (identity, trust, membership, grants,
+    /// consent) is what can turn a `No` into a `Yes`: past the highest cursor
+    /// a walk has completed (`high`), so a re-read of old pages is not one.
+    fn note_fresh<'i>(
+        &mut self,
+        mut items: impl Iterator<Item = &'i FeedItem>,
+        high: Option<Cursor>,
+        a: &mut Vec<Action>,
+    ) {
+        if items.any(|i| clamp_class(i.class) <= 1 && high.is_none_or(|h| i.cursor > h)) {
+            self.change_gen = self.change_gen.wrapping_add(1);
+            if !self.withheld.is_empty() || self.withheld_overflow {
+                self.owe_reask(a);
+            }
+        }
+    }
+
+    /// The state of a page whose `owed` items are about to be asked.
+    fn page_of(
+        &self,
+        owed: &[&FeedItem],
+        before: Option<Cursor>,
+        last: Cursor,
+        more: bool,
+        slice: bool,
+    ) -> PageState {
+        PageState {
+            before,
+            last,
+            unresolved: owed.len(),
+            classes: owed
+                .iter()
+                .map(|i| (i.statement_id, clamp_class(i.class)))
+                .collect(),
+            signers: if self.reach.is_some() {
+                owed.iter()
+                    .filter_map(|i| {
+                        i.facts
+                            .as_ref()
+                            .map(|f| (i.statement_id, self.covers_of(f)))
+                    })
+                    .filter(|(_, c)| !c.is_empty())
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
+            yes: Vec::new(),
+            more,
+            slice,
+        }
     }
 
     /// A pass reads class 0 whole, and for classes 1 and 2 the young range
@@ -2261,6 +2558,7 @@ impl PeerSession {
                 .is_none_or(|t| self.now.saturating_sub(t) >= self.cfg.min_retry_ms);
             self.rewind_due |= spaced;
         }
+        self.note_landed();
         self.set_more_all();
         for item in self.retry.values_mut() {
             if !item.asking {
@@ -2406,23 +2704,16 @@ impl PeerSession {
             } else {
                 self.feed_more = false;
             }
+            self.behind = self.feed_more;
             return;
         };
-        // A fresh row of class 0 or 1 (identity, trust, membership, grants,
-        // consent) is what can turn a `No` into a `Yes`: past the highest
-        // cursor this walk has completed, so a re-read of old pages is not one.
+        let offered = self.offered_ahead();
+        let passed_by =
+            |i: &FeedItem| offered.is_some_and(|(from, at)| i.cursor > from && i.cursor <= at);
         let high = self
             .reading
             .map_or(self.high_water, |c| self.hw_class[usize::from(c)]);
-        let fresh = items
-            .iter()
-            .any(|i| clamp_class(i.class) <= 1 && high.is_none_or(|h| i.cursor > h));
-        if fresh {
-            self.change_gen = self.change_gen.wrapping_add(1);
-            if !self.withheld.is_empty() || self.withheld_overflow {
-                self.owe_reask(a);
-            }
-        }
+        self.note_fresh(items.iter().filter(|i| !passed_by(i)), high, a);
         // A pass on the single feed READS the whole feed but ASKS about and
         // SENDS only what a pass owes: class 0, the young range, and one slice
         // of the old range.
@@ -2443,7 +2734,7 @@ impl PeerSession {
         } else {
             items
                 .iter()
-                .filter(|i| self.owns(i))
+                .filter(|i| !passed_by(i) && self.owns(i))
                 .filter(|i| {
                     let r = self.reaches(i);
                     not_required += u64::from(!r);
@@ -2452,34 +2743,18 @@ impl PeerSession {
                 .collect()
         };
         self.count_reach(&owed, not_required, a);
-        let page = PageState {
-            before: self
-                .reading
-                .map_or(self.cursor, |c| self.cclass[usize::from(c)]),
-            last,
-            unresolved: owed.len(),
-            classes: owed
-                .iter()
-                .map(|i| (i.statement_id, clamp_class(i.class)))
-                .collect(),
-            signers: if self.reach.is_some() {
-                owed.iter()
-                    .filter_map(|i| {
-                        i.facts
-                            .as_ref()
-                            .map(|f| (i.statement_id, self.covers_of(f)))
-                    })
-                    .filter(|(_, c)| !c.is_empty())
-                    .collect()
-            } else {
-                BTreeMap::new()
-            },
-            yes: Vec::new(),
-            more,
-            slice: self
-                .reading
-                .is_some_and(|c| self.slice_left[usize::from(c)].is_some()),
+        let before = self
+            .reading
+            .map_or(self.cursor, |c| self.cclass[usize::from(c)]);
+        let slice = self
+            .reading
+            .is_some_and(|c| self.slice_left[usize::from(c)].is_some());
+        // A page that ends among the rows offered ahead goes on after them.
+        let last = match offered {
+            Some((from, at)) if from <= last && last < at => at,
+            _ => last,
         };
+        let page = self.page_of(&owed, before, last, more, slice);
         if owed.is_empty() {
             self.complete_page(&page, a);
             return;
@@ -2552,7 +2827,8 @@ impl PeerSession {
             return;
         };
         match purpose {
-            Purpose::Advertise => self.advertise_answer(id, row_id, answer, a),
+            Purpose::Advertise => self.advertise_answer(false, id, row_id, answer, a),
+            Purpose::Ahead => self.advertise_answer(true, id, row_id, answer, a),
             Purpose::Retry => self.retry_answer(id, answer, a),
             Purpose::Reask => self.reask_answer(id, row_id, answer, a),
         }
@@ -2564,14 +2840,26 @@ impl PeerSession {
         }
     }
 
+    /// The page in progress: the walk's, or the one read ahead of it.
+    fn page_in_progress(&mut self, ahead: bool) -> &mut Option<PageState> {
+        match &mut self.ahead {
+            Some(x) if ahead => &mut x.page,
+            _ => &mut self.page,
+        }
+    }
+
     fn advertise_answer(
         &mut self,
+        ahead: bool,
         id: StatementId,
         row_id: RowId,
         answer: &MayReceive,
         a: &mut Vec<Action>,
     ) {
-        let Some(page) = self.page.as_mut() else {
+        if ahead && self.ahead.is_none() {
+            return;
+        }
+        let Some(page) = self.page_in_progress(ahead).as_mut() else {
             return;
         };
         let page_before = page.before;
@@ -2602,6 +2890,9 @@ impl PeerSession {
                         self.drop_rewind_at = self.now;
                     }
                     self.drop_rewind = Some(from);
+                    if let Some(x) = self.ahead.as_mut().filter(|_| ahead) {
+                        x.whole = false;
+                    }
                 } else {
                     self.retry.entry(id).or_insert(WaitItem {
                         row_id,
@@ -2613,17 +2904,18 @@ impl PeerSession {
                 }
             }
         }
-        let Some(page) = self.page.as_mut() else {
-            return;
-        };
-        page.unresolved = page.unresolved.saturating_sub(1);
-        if page.unresolved > 0 {
-            return;
+        let slot = self.page_in_progress(ahead);
+        if let Some(page) = slot.as_mut() {
+            page.unresolved = page.unresolved.saturating_sub(1);
         }
-        let Some(page) = self.page.take() else {
+        let Some(page) = slot.take_if(|p| p.unresolved == 0) else {
             return;
         };
-        self.complete_page(&page, a);
+        if ahead {
+            self.complete_ahead(&page);
+        } else {
+            self.complete_page(&page, a);
+        }
     }
 
     /// A page of the feed is fully answered: queue its `Have`s, move the
@@ -2654,6 +2946,7 @@ impl PeerSession {
             self.cursor = Some(page.last);
             self.feed_more = page.more;
         }
+        self.behind = self.feed_more;
         if !self.readv_started {
             self.readv_started = true;
             self.readv_from = page.before;
@@ -2937,15 +3230,42 @@ impl PeerSession {
     }
 
     fn flush_haves(&mut self, a: &mut Vec<Action>) {
-        if !self.link_up || self.out_have.is_empty() {
+        if !self.link_up {
             self.out_have.clear();
+            self.out_ahead.clear();
             return;
         }
+        let ahead = std::mem::take(&mut self.out_ahead);
+        let n = self.send_haves(ahead, a);
+        for token in [TOKEN_ADVERTISE_IDS_AHEAD, TOKEN_ADVERTISE_IDS_LIVE] {
+            if n > 0 {
+                a.push(Action::CountBy { token, n });
+            }
+        }
+        let walked = std::mem::take(&mut self.out_have);
+        let n = self.send_haves(walked, a);
+        if n == 0 {
+            return;
+        }
+        // A pass counts its ids young / slice as its pages finish.
+        let token = if self.in_pass {
+            TOKEN_READVERTISE_IDS
+        } else if self.passes_run == 0 {
+            TOKEN_ADVERTISE_IDS_FIRST_SYNC
+        } else {
+            TOKEN_ADVERTISE_IDS_LIVE
+        };
+        a.push(Action::CountBy { token, n });
+    }
+
+    /// Advertise these ids, each once, the lowest class first; how many.
+    fn send_haves(&mut self, ids: Vec<(StatementId, u8)>, a: &mut Vec<Action>) -> u64 {
+        if ids.is_empty() {
+            return 0;
+        }
         let mut seen = BTreeSet::new();
-        let mut entries: Vec<(StatementId, u8)> = std::mem::take(&mut self.out_have)
-            .into_iter()
-            .filter(|(id, _)| seen.insert(*id))
-            .collect();
+        let mut entries: Vec<(StatementId, u8)> =
+            ids.into_iter().filter(|(id, _)| seen.insert(*id)).collect();
         // Lowest class first; the order within a class is kept.
         entries.sort_by_key(|(_, class)| *class);
         for (id, class) in &entries {
@@ -2956,24 +3276,6 @@ impl PeerSession {
             a.push(Action::CountBy {
                 token: TOKEN_ADVERTISE_IDS_CLASS0,
                 n: zeros,
-            });
-        }
-        if !self.in_pass {
-            // A pass counts its ids young / slice as its pages finish.
-            let token = if self.passes_run == 0 {
-                TOKEN_ADVERTISE_IDS_FIRST_SYNC
-            } else {
-                TOKEN_ADVERTISE_IDS_LIVE
-            };
-            a.push(Action::CountBy {
-                token,
-                n: entries.len() as u64,
-            });
-        }
-        if self.in_pass {
-            a.push(Action::CountBy {
-                token: TOKEN_READVERTISE_IDS,
-                n: entries.len() as u64,
             });
         }
         for class in 0..=frame::MAX_CLASS {
@@ -2994,6 +3296,7 @@ impl PeerSession {
                 });
             }
         }
+        entries.len() as u64
     }
 
     // -------------------------------------------------------------- want
@@ -4172,6 +4475,9 @@ impl PeerSession {
             }
             self.in_pass = false;
         }
+        if !self.behind && self.ahead.as_ref().is_some_and(|x| !x.more) {
+            self.ahead = None;
+        }
         let wake = self.next_wake();
         if wake != self.last_wake {
             self.last_wake = wake;
@@ -4187,6 +4493,16 @@ fn count(a: &mut Vec<Action>, token: &'static str) {
 }
 
 // ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::too_many_lines
+)]
+#[path = "replicate_ahead_tests.rs"]
+mod ahead_tests;
 
 #[cfg(test)]
 #[allow(

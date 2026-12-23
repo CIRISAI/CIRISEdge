@@ -309,6 +309,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_admit_unattributed_ttl` | `src/mesh/admit.rs` |
 | `mesh_admit_unknown_link` | `src/mesh/admit.rs` |
 | `mesh_advertise_commons_unnamed` | `src/mesh/replicate.rs` |
+| `mesh_advertise_ids_ahead` | `src/mesh/replicate.rs` |
 | `mesh_advertise_ids_class0` | `src/mesh/replicate.rs` |
 | `mesh_advertise_ids_first_sync` | `src/mesh/replicate.rs` |
 | `mesh_advertise_ids_live` | `src/mesh/replicate.rs` |
@@ -1117,4 +1118,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1108 tokens.
+1109 tokens.

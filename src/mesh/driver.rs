@@ -467,6 +467,17 @@ pub struct DriverPulse {
     pub walk_gate: Option<Arc<WalkGate>>,
 }
 
+/// How far back a new link (or lane) looks for rows to offer before its walk:
+/// what was written while there was no link to send it on.
+const AHEAD_WINDOW_US: i64 = 10 * 60 * 1_000_000;
+/// The slack between a row's position (the store's clock, read inside its
+/// write) and the instant this session is told the store changed.
+const AHEAD_SLACK_US: i64 = 2 * 1_000_000;
+/// The least time between two pages a paced session reads ahead of its walk:
+/// rows that land one by one are read a few at a time. The first one never
+/// waits.
+const AHEAD_GAP: Duration = Duration::from_millis(50);
+
 /// Count: a paced session's page waited because another session of the node
 /// held the walk gate.
 pub const TOKEN_WALK_GATE_BUSY: &str = "mesh_driver_walk_gate_busy";
@@ -729,6 +740,7 @@ impl Outbox {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)] // independent facts of one loop
 struct Driver {
     session: PeerSession,
     ctx: Ctx,
@@ -744,6 +756,15 @@ struct Driver {
     /// A paced session's next page waits until then: as long as the last page
     /// took. Real time, not the session's clock: it is about the processor.
     paced_until: Option<tokio::time::Instant>,
+    /// The same for the pages read ahead of the walk: twice as long as the
+    /// last one took, and at least [`AHEAD_GAP`]. The walk's own wait never
+    /// holds a new row.
+    ahead_until: Option<tokio::time::Instant>,
+    /// The last page read was one ahead of the walk: the walk goes next.
+    ahead_last: bool,
+    /// The store's clock when this session last learnt of a change, in
+    /// microseconds: what lands later is past it in the feed.
+    told_us: i64,
     /// The next page found the gate taken and waits to be told it is free.
     gate_waits: bool,
     /// How this session is told.
@@ -956,9 +977,11 @@ impl Driver {
     /// Feed one event and carry out everything it sets going, in order.
     async fn handle(&mut self, ev: Event<'_>) -> Result<(), Stop> {
         self.page_in_turn = false;
+        self.say_where_it_landed(&ev);
         let mut queue: VecDeque<Action> = self.session.on(ev).into();
         while let Some(act) = queue.pop_front() {
             for follow in self.execute(act).await? {
+                self.say_where_it_landed(&follow);
                 queue.extend(self.session.on(follow));
             }
         }
@@ -1323,27 +1346,97 @@ impl Driver {
         self.pulse.as_ref().and_then(|p| p.walk_gate.clone())
     }
 
+    /// Take the node's walk gate for one page: `Some(None)` where there is no
+    /// gate, `None` when another session holds it (this one then waits to be
+    /// told it is free).
+    #[allow(clippy::option_option)]
+    fn take_turn(&mut self, gate: Option<&Arc<WalkGate>>) -> Option<Option<WalkTurn>> {
+        let Some(g) = gate else {
+            return Some(None);
+        };
+        // Seen before the try, so a gate freed right after it still wakes this
+        // session.
+        self.gate_freed
+            .get_or_insert_with(|| g.freed.subscribe())
+            .borrow_and_update();
+        let turn = g.try_take();
+        if turn.is_none() {
+            self.ctx.counters.add(TOKEN_WALK_GATE_BUSY);
+            self.gate_waits = true;
+        }
+        turn.map(Some)
+    }
+
+    /// The store's clock now, in microseconds: the instants its feed is
+    /// ordered by.
+    fn store_us(&self) -> i64 {
+        self.clock.wall_ms().saturating_mul(1_000)
+    }
+
+    /// Before a change, a link or a lane is fed to the session: where the rows
+    /// that came with it can be in the feed.
+    fn say_where_it_landed(&mut self, ev: &Event<'_>) {
+        let from = match ev {
+            Event::LinkUp { .. } | Event::LaneChanged => {
+                self.store_us().saturating_sub(AHEAD_WINDOW_US)
+            }
+            Event::StoreChanged => self.told_us.saturating_sub(AHEAD_SLACK_US),
+            _ => return,
+        };
+        self.session.landed_since(crate::store_port::Cursor {
+            admitted_us: from,
+            statement_id: [0; 32],
+        });
+    }
+
+    /// Read and decide the page of new rows that goes ahead of the walk. It
+    /// takes the walk gate like any page, and not the walk's wait.
+    async fn next_ahead(&mut self) -> Option<Stop> {
+        let gate = self.walk_gate();
+        let turn = self.take_turn(gate.as_ref())?;
+        let (from, limit) = self.session.ahead_due()?;
+        let began = tokio::time::Instant::now();
+        self.last_feed_read_ms = Some(self.clock.now_ms());
+        let page = {
+            let s = &*self.ctx.store;
+            self.ctx.retry(|| s.since(Some(from), limit)).await
+        };
+        let stop = match page {
+            Ok(page) => {
+                self.note_page(&page);
+                self.handle(Event::AheadPage {
+                    from,
+                    items: page.items,
+                    more: page.more,
+                })
+                .await
+                .err()
+            }
+            Err(e) => Some(e),
+        };
+        drop(turn);
+        if gate.is_some() {
+            let now = tokio::time::Instant::now();
+            self.ahead_until = Some(now + ((now - began) * 2).max(AHEAD_GAP));
+        }
+        stop
+    }
+
+    /// Remember the family of each row of a page, for the row book.
+    fn note_page(&self, page: &crate::store_port::Page) {
+        if let Some(book) = &self.ctx.row_book {
+            for i in &page.items {
+                book.note(i.statement_id.0, &i.family);
+            }
+        }
+    }
+
     /// Read and decide the held page. A paced session holds the node's walk
     /// gate while it does (another session's page makes it wait to be told
     /// the gate is free), then waits as long as the page took.
     async fn next_page(&mut self) -> Option<Stop> {
         let gate = self.walk_gate();
-        let turn = match &gate {
-            None => None,
-            Some(g) => {
-                // Seen before the try, so a gate freed right after it still
-                // wakes this session.
-                self.gate_freed
-                    .get_or_insert_with(|| g.freed.subscribe())
-                    .borrow_and_update();
-                let Some(turn) = g.try_take() else {
-                    self.ctx.counters.add(TOKEN_WALK_GATE_BUSY);
-                    self.gate_waits = true;
-                    return None;
-                };
-                Some(turn)
-            }
-        };
+        let turn = self.take_turn(gate.as_ref())?;
         let (class, cursor, limit) = self.held_read.take()?;
         let began = tokio::time::Instant::now();
         let stop = match self.read_feed(class, cursor, limit).await {
@@ -1383,11 +1476,7 @@ impl Driver {
                 }
             },
         };
-        if let Some(book) = &self.ctx.row_book {
-            for i in &page.items {
-                book.note(i.statement_id.0, &i.family);
-            }
-        }
+        self.note_page(&page);
         Ok(Event::FeedPage {
             items: page.items,
             more: page.more,
@@ -1417,6 +1506,8 @@ impl Driver {
         let mut shutdown_gone = false;
         let mut changed_gone = false;
         let mut dirty = false;
+        self.told_us = self.store_us();
+        let mut dirty_us = self.told_us;
         let mut stop = self.read_reach().await.err();
         if stop.is_none() {
             stop = self
@@ -1455,11 +1546,16 @@ impl Driver {
             // a walk of a slow store never keeps them waiting more than one
             // page.
             let held_class = self.held_read.as_ref().map(|(class, _, _)| *class);
-            let resume = held_class.is_some()
-                && self.outbox.len() < OUTBOX_HIGH
+            let room = self.outbox.len() < OUTBOX_HIGH && !self.gate_waits;
+            // New rows go before the walk's next page, and in turns with it.
+            let ahead_due = self.session.ahead_due().is_some();
+            let new_rows =
+                room && ahead_due && self.ahead_until.is_none() && !self.page_must_wait(None);
+            let resume = room
+                && held_class.is_some()
                 && self.paced_until.is_none()
-                && !self.gate_waits
                 && !held_class.is_some_and(|class| self.page_must_wait(class));
+            let new_rows = new_rows && !(self.ahead_last && resume);
             tokio::select! {
                 biased;
                 r = shutdown.changed(), if !shutdown_gone => {
@@ -1550,7 +1646,10 @@ impl Driver {
                 }
                 r = changed.changed(), if !changed_gone => {
                     match r {
-                        Ok(()) => dirty = true,
+                        Ok(()) => {
+                            dirty = true;
+                            dirty_us = self.store_us();
+                        }
                         Err(_) => changed_gone = true,
                     }
                 }
@@ -1577,6 +1676,15 @@ impl Driver {
                 } => {
                     self.paced_until = None;
                 }
+                // The wait after a page of new rows is over.
+                () = async {
+                    match self.ahead_until {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.ahead_until = None;
+                }
                 // Another session's page is done: try the gate again.
                 () = async {
                     match self.gate_freed.as_mut() {
@@ -1589,8 +1697,13 @@ impl Driver {
                     self.gate_waits = false;
                 }
                 // Last, and only when nothing above is ready: the next page.
-                () = std::future::ready(()), if resume => {
-                    stop = self.next_page().await;
+                () = std::future::ready(()), if new_rows || resume => {
+                    self.ahead_last = new_rows;
+                    stop = if new_rows {
+                        Box::pin(self.next_ahead()).await
+                    } else {
+                        self.next_page().await
+                    };
                 }
             }
             if stop.is_some() {
@@ -1613,6 +1726,7 @@ impl Driver {
             if dirty && stop.is_none() {
                 dirty = false;
                 stop = self.handle(Event::StoreChanged).await.err();
+                self.told_us = dirty_us;
             }
         }
         // The link is down for this session; keep its cursor and retry sets.
@@ -1760,6 +1874,9 @@ pub async fn run_peer(
         held_read: None,
         page_in_turn: false,
         paced_until: None,
+        ahead_until: None,
+        ahead_last: false,
+        told_us: 0,
         gate_waits: false,
         gate_freed: None,
         last_feed_read_ms: None,
