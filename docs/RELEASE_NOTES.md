@@ -49,7 +49,11 @@ restarted a few times was called back after 1, 2, 4, 8, 16, then 32 seconds, and
 waited that long. The wait now runs from when the link came up: dials to one peer stay as far apart as
 before, and a contact whose link outlived the wait is called back after about a second (#1211).
 
-**Persist 63.4.1 and CIRISVerify 26.1.0**, with their store migrations on open.
+**Persist 63.4.2 and CIRISVerify 26.1.0**, with their store migrations on open. After a restart a node
+goes over what it shares with a peer before it offers what is new, and persist read the room again for
+every message on the way. It reads it once now: with 500 messages in the chat the first message after
+a restart took 10 to 12 seconds on 47.6.3 and takes about 2. The time still grows with the chat
+(#1213).
 
 No wire change. A 47.6 node and a 47.7 node link both ways. Hosts: new arms on `InterfaceConfig`,
 `DirectFailure` and `BlobWait`; `..Default::default()` on a full `RnsDirectConfig` literal; always
