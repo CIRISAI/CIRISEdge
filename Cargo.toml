@@ -82,8 +82,8 @@ parking_lot = "0.12"
 rand = { version = "0.8", default-features = false, features = ["std", "std_rng"] }
 rand_chacha = { version = "0.3", default-features = false, features = ["std"] }
 # Reticulum, via Leviculum.
-leviculum-core ={ git = "https://github.com/CIRISAI/leviculum", rev = "2d225ae92cc15900e4f0b74eb43de685479eb4e2", version = "0.35", optional = true }
-leviculum-std  = { git = "https://github.com/CIRISAI/leviculum", rev = "2d225ae92cc15900e4f0b74eb43de685479eb4e2", version = "0.35", optional = true }
+leviculum-core ={ git = "https://github.com/CIRISAI/leviculum", tag = "v0.35.0+ciris.4", version = "0.35", optional = true }
+leviculum-std  = { git = "https://github.com/CIRISAI/leviculum", tag = "v0.35.0+ciris.4", version = "0.35", optional = true }
 
 [features]
 default = ["rooms-mls"]
