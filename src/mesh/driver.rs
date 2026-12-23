@@ -460,7 +460,18 @@ pub struct DriverPulse {
     /// milliseconds (the ladder's lever); `0` is no wait. The identity
     /// class's pages never wait.
     pub page_pause_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// One walk at a time across the node's sessions, on a node that is not a
+    /// serve seat: a page is read and decided only while holding it, and the
+    /// session then waits as long as the page took, so walking uses at most
+    /// about half a core. `None`: no gate, no pause (a seat).
+    pub walk_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
+
+/// Count: a paced session's page waited because another session of the node
+/// held the walk gate.
+pub const TOKEN_WALK_GATE_BUSY: &str = "mesh_driver_walk_gate_busy";
+/// How soon a page that found the walk gate held is tried again, in ms.
+const WALK_GATE_RETRY_MS: u64 = 50;
 
 /// Settings for [`run_peer`].
 #[derive(Debug, Clone)]
@@ -696,6 +707,9 @@ struct Driver {
     /// A feed page was read in this turn of the loop: a further page waits
     /// for the next turn, so frames that came meanwhile are taken first.
     page_in_turn: bool,
+    /// A paced session's next page waits until then (as long as the last
+    /// page took, or a short retry while another session holds the gate).
+    paced_until: Option<u64>,
     /// When the last feed page was read, and until when the held read waits
     /// (the ladder's wait between pages), in the clock's milliseconds.
     last_feed_read_ms: Option<u64>,
@@ -974,6 +988,7 @@ impl Driver {
                 if self.outbox.len() >= OUTBOX_HIGH
                     || self.page_must_wait(class)
                     || self.page_in_turn
+                    || self.walk_gate().is_some()
                 {
                     self.held_read = Some((class, cursor, limit));
                     return Ok(Vec::new());
@@ -1266,6 +1281,40 @@ impl Driver {
         true
     }
 
+    fn walk_gate(&self) -> Option<Arc<tokio::sync::Semaphore>> {
+        self.pulse.as_ref().and_then(|p| p.walk_gate.clone())
+    }
+
+    /// Read and decide the held page. A paced session holds the node's walk
+    /// gate while it does (another session's walk makes it retry shortly),
+    /// then waits as long as the page took.
+    async fn next_page(&mut self, clock: &dyn Clock) -> Option<Stop> {
+        let gate = self.walk_gate();
+        let permit = match &gate {
+            None => None,
+            Some(g) => {
+                let Ok(p) = Arc::clone(g).try_acquire_owned() else {
+                    self.ctx.counters.add(TOKEN_WALK_GATE_BUSY);
+                    self.paced_until = Some(clock.now_ms().saturating_add(WALK_GATE_RETRY_MS));
+                    return None;
+                };
+                Some(p)
+            }
+        };
+        let (class, cursor, limit) = self.held_read.take()?;
+        let began = clock.now_ms();
+        let stop = match self.read_feed(class, cursor, limit).await {
+            Ok(ev) => self.handle(ev).await.err(),
+            Err(e) => Some(e),
+        };
+        drop(permit);
+        if gate.is_some() {
+            let took = clock.now_ms().saturating_sub(began);
+            self.paced_until = Some(clock.now_ms().saturating_add(took));
+        }
+        stop
+    }
+
     async fn read_feed(
         &mut self,
         class: Option<u8>,
@@ -1365,6 +1414,7 @@ impl Driver {
             let held_class = self.held_read.as_ref().map(|(class, _, _)| *class);
             let resume = held_class.is_some()
                 && self.outbox.len() < OUTBOX_HIGH
+                && self.paced_until.is_none()
                 && !held_class.is_some_and(|class| self.page_must_wait(class));
             tokio::select! {
                 biased;
@@ -1474,14 +1524,13 @@ impl Driver {
                 () = sleep_until_wake(self.read_not_before, &*clock) => {
                     self.read_not_before = None;
                 }
+                // A paced session's wait after a page is over.
+                () = sleep_until_wake(self.paced_until, &*clock) => {
+                    self.paced_until = None;
+                }
                 // Last, and only when nothing above is ready: the next page.
                 () = std::future::ready(()), if resume => {
-                    if let Some((class, cursor, limit)) = self.held_read.take() {
-                        stop = match self.read_feed(class, cursor, limit).await {
-                            Ok(ev) => self.handle(ev).await.err(),
-                            Err(e) => Some(e),
-                        };
-                    }
+                    stop = self.next_page(&*clock).await;
                 }
             }
             if stop.is_some() {
@@ -1650,6 +1699,7 @@ pub async fn run_peer(
         outbox: Outbox::default(),
         held_read: None,
         page_in_turn: false,
+        paced_until: None,
         last_feed_read_ms: None,
         read_not_before: None,
         clock: Arc::clone(&clock),
@@ -1922,6 +1972,7 @@ mod tests {
         *a.pulse.lock().unwrap() = Some(DriverPulse {
             kick,
             page_pause_ms: Arc::new(std::sync::atomic::AtomicU64::new(wait_ms)),
+            walk_gate: None,
         });
         let began = std::time::Instant::now();
         let link = connect(&a, &b, 8, None, (None, None));

@@ -447,6 +447,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_driver_class_feed_unavailable` | `src/mesh/driver.rs` |
 | `mesh_driver_store_corrupt` | `src/mesh/driver.rs` |
 | `mesh_driver_store_unavailable` | `src/mesh/driver.rs` |
+| `mesh_driver_walk_gate_busy` | `src/mesh/driver.rs` |
 | `mesh_feed_class_unavailable` | `src/mesh/replicate.rs` |
 | `mesh_frame_bad_hops` | `src/mesh/frame.rs` |
 | `mesh_frame_bad_name` | `src/mesh/frame.rs` |
@@ -1114,4 +1115,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1105 tokens.
+1106 tokens.

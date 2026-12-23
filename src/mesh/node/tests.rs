@@ -979,6 +979,60 @@ async fn node_a_slow_walk_still_takes_the_peers_frames_between_pages() {
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
+/// Would catch a node that is not a serve seat walking its store for several
+/// peers at once (a phone held at more than a core by walks toward its three
+/// seats): its sessions read one page at a time across the node, and a
+/// session that finds another walking waits its turn (counted).
+#[tokio::test]
+async fn node_a_non_seat_node_walks_for_one_peer_at_a_time() {
+    let net = MemNet::new(11);
+    let (a, b, c) = (
+        spec(&net, "a", 0xa1),
+        spec(&net, "b", 0xb2),
+        spec(&net, "c", 0xc3),
+    );
+    for (x, y) in [(&a, &b), (&b, &a), (&a, &c), (&c, &a)] {
+        learn(x, y);
+    }
+    for i in 0..640u32 {
+        a.store
+            .put(Arc::from(format!("walk-{i}").as_bytes()), None)
+            .await
+            .unwrap();
+    }
+    a.store.set_feed_delay_ms(100);
+    let ma = start(&a, vec![b.dest, c.dest]).await;
+    let mb = start(&b, vec![]).await;
+    let mc = start(&c, vec![]).await;
+    eventually("both linked", || async {
+        ma.knows_peer(&b.me) && ma.knows_peer(&c.me)
+    })
+    .await;
+    // Paced, the two walks still end: every row reaches both peers.
+    eventually("both hold the last row", || async {
+        holds(&b, b"walk-639").await && holds(&c, b"walk-639").await
+    })
+    .await;
+    assert_eq!(
+        a.store.max_concurrent_feed_reads(),
+        1,
+        "two walks read pages at once"
+    );
+    let busy = ma
+        .metrics_totals()
+        .get(crate::mesh::driver::TOKEN_WALK_GATE_BUSY)
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        busy >= 1,
+        "a session waited its turn: {:?}",
+        ma.metrics_totals()
+    );
+    for m in [ma, mb, mc] {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
 /// Would catch `admitted()` that never bumps, or a host write that waits for
 /// a tick: ticks are a minute apart here.
 #[tokio::test]

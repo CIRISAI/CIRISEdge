@@ -881,6 +881,8 @@ struct Shared {
     accord_bundles: AccordBundles,
     /// The host's serve seats and a count bumped on every change.
     host_seats: Mutex<(u64, Vec<PeerRef>)>,
+    /// One walk at a time across this node's sessions; `None` on a seat.
+    walk_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// This node, as peers name it.
     me: PeerRef,
     own_shaped_only: bool,
@@ -1360,12 +1362,16 @@ impl Mesh {
             c.max_dials = wire.code_dials_max;
             Arc::new(CodeAnchors::new(c))
         };
+        // A serve seat walks for everyone and is not paced; any other node
+        // walks one session at a time (the host's list counts too).
+        let own_seat = store.serve_seats().await.is_ok_and(|s| s.contains(&me))
+            || wire.serve_seats.contains(&me);
         let strangers = {
             let mut cfg = wire.stranger_rows.clone();
             if cfg.counter_file.is_none() {
                 cfg.counter_file = layer.state_dir().map(|d| d.join("stranger_rows"));
             }
-            let seat = store.serve_seats().await.is_ok_and(|s| s.contains(&me));
+            let seat = own_seat;
             StrangerGate::new(
                 me.clone(),
                 store.clone(),
@@ -1410,6 +1416,7 @@ impl Mesh {
             person_pace_ms: wire.person_pace_ms,
             accord_bundles: wire.accord_bundles,
             host_seats: Mutex::new((0, wire.serve_seats.clone())),
+            walk_gate: (!own_seat).then(|| Arc::new(tokio::sync::Semaphore::new(1))),
             me: me.clone(),
             own_shaped_only: shaping.as_ref().is_some_and(|p| p.shaped_only),
             bulk: BulkBook::new(),
@@ -5694,6 +5701,7 @@ fn spawn_session(
         dcfg.pulse = Some(DriverPulse {
             kick: sh2.life.kick.subscribe(),
             page_pause_ms: Arc::clone(&sh2.life.page_pause_ms),
+            walk_gate: sh2.walk_gate.clone(),
         });
         if sh2.bulk_repl {
             let (book, p) = (Arc::clone(&sh2.bulk), peer.clone());
