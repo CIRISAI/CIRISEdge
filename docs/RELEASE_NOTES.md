@@ -43,6 +43,12 @@ it was, which decides nothing. The other now waits eight seconds, longer each ti
 names each branch by its head. Which branch stands is decided as before: by the commit that names
 both, never by a digest, an instant or the order of arrival (CC 5.1).
 
+**The first message after a restart.** A link that stood less than a minute counts as a failed one, and
+the wait before the next dial doubles. It ran from the moment the link died, so a contact who
+restarted a few times was called back after 1, 2, 4, 8, 16, then 32 seconds, and the first message
+waited that long. The wait now runs from when the link came up: dials to one peer stay as far apart as
+before, and a contact whose link outlived the wait is called back after about a second (#1211).
+
 **Persist 63.4.1 and CIRISVerify 26.1.0**, with their store migrations on open.
 
 No wire change. A 47.6 node and a 47.7 node link both ways. Hosts: new arms on `InterfaceConfig`,

@@ -970,6 +970,62 @@ fn a_link_that_stayed_up_sixty_seconds_is_redialled_at_the_base_delay_and_forgiv
     );
 }
 
+/// Would catch a redial delay that runs from the death of a link: a peer
+/// whose node restarts every forty seconds was redialled 1, 2, 4, 8, 16, 32
+/// seconds after each restart, and its first message waited that long. Each
+/// link here outlives the delay it is owed, so every redial comes after the
+/// base delay.
+#[test]
+fn a_peer_that_restarts_every_forty_seconds_is_redialled_after_the_base_delay() {
+    let mut c = cfg();
+    c.redial_max_ms = 300_000;
+    c.prefer = vec![d(9)];
+    let mut x = Dialer::new(d(1), c);
+    let mut now = 0u64;
+    let mut waits = Vec::new();
+    for i in 0..6u64 {
+        x.on(dial_ok(9, now));
+        x.on(attr(9, i + 1, true, now));
+        now += 40_000;
+        let at = wake(&x.on(closed(i + 1, now))).expect("preferred is redialled");
+        waits.push(at - now);
+        now = at;
+        assert_eq!(dials(&x.on(DialEvent::Tick { now_ms: now })), vec![d(9)]);
+    }
+    assert!(
+        waits.iter().all(|w| (800..=1_200).contains(w)),
+        "base delay each time: {waits:?}"
+    );
+}
+
+/// Would catch the rule above opening a storm: whatever a young link's life,
+/// the k-th redial in a row comes no sooner than the k-th delay after the link
+/// before it was attributed, and never sooner than the base delay after its
+/// death.
+#[test]
+fn redials_of_young_links_stay_the_backoff_apart_whatever_their_life() {
+    for life in [0u64, 100, 3_000, 9_000, 30_000, 59_999] {
+        let mut c = cfg();
+        c.redial_max_ms = 300_000;
+        c.prefer = vec![d(9)];
+        let mut x = Dialer::new(d(1), c);
+        let mut now = 0u64;
+        for i in 0..9u32 {
+            let up = now;
+            let link = u64::from(i) + 1;
+            x.on(dial_ok(9, up));
+            x.on(attr(9, link, true, up));
+            now += life;
+            let at = wake(&x.on(closed(link, now))).expect("preferred is redialled");
+            let owed = (1_000u64 << i).min(300_000) * 8 / 10;
+            assert!(at - up >= owed, "life {life}, redial {i}: {} ms", at - up);
+            assert!(at - now >= 800, "life {life}, redial {i}: {} ms", at - now);
+            now = at;
+            assert_eq!(dials(&x.on(DialEvent::Tick { now_ms: now })), vec![d(9)]);
+        }
+    }
+}
+
 /// H3 test 7, property `NetworkChangeRedialsOncePerGap` (and
 /// `BackoffNotBypassed` for announces): a network change announces at once
 /// inside the announce gap and clears every backoff of a peer with no link;

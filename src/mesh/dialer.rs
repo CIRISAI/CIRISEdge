@@ -54,7 +54,10 @@
 //!    jitter of plus or minus 20 percent from a seeded xorshift. Only a link
 //!    that stayed attributed for `stable_ms` forgives the failure count; one
 //!    that dies sooner counts as a failure and backs off further each time, so
-//!    a flapping peer is not redialled about once a second. A preferred
+//!    a flapping peer is not redialled about once a second. That delay runs
+//!    from when the link was attributed, not from when it died: redials stay
+//!    at least the delay apart, and a peer that restarts now and then (each
+//!    link outlives the delay) is redialled after the base one. A preferred
 //!    destination is retried forever, and one the host named itself
 //!    ([`DialEvent::KeepPeer`]: a contact, a contact code) until the host
 //!    unwants it. Any other is given up on after 8 consecutive failures until
@@ -728,7 +731,7 @@ impl Dialer {
                     if let Some(p) = self.peers.get_mut(&destination) {
                         p.raw = false;
                     }
-                    self.failed(destination, &mut out);
+                    self.failed(destination, self.now, &mut out);
                 }
             }
             DialEvent::LinkClosed { link, now_ms } => {
@@ -1058,23 +1061,31 @@ impl Dialer {
             p.raw = true;
             return;
         }
-        self.failed(dest, out);
+        self.failed(dest, self.now, out);
     }
 
-    /// One more consecutive failure for `dest`: back off, or give up.
-    fn failed(&mut self, dest: [u8; 16], out: &mut Vec<DialAction>) {
+    /// One more consecutive failure for `dest`: back off, or give up. The
+    /// delay runs from `from` (the failed dial, or when the link that died
+    /// young was attributed), and is never shorter than the base delay from
+    /// now.
+    fn failed(&mut self, dest: [u8; 16], from: u64, out: &mut Vec<DialAction>) {
         let Some(fails) = self.peers.get(&dest).map(|p| p.fails + 1) else {
             return;
         };
         let delay = self.backoff(fails - 1);
-        let now = self.now;
+        let soonest = if from < self.now {
+            self.now.saturating_add(self.backoff(0))
+        } else {
+            self.now
+        };
+        let at = from.saturating_add(delay).max(soonest);
         if let Some(p) = self.peers.get_mut(&dest) {
             p.fails = fails;
             if !p.prefer && !p.keep && fails >= GIVE_UP_AFTER {
                 p.dropped = true;
                 out.push(DialAction::Count { token: GIVEN_UP });
             } else {
-                p.next_try = now.saturating_add(delay);
+                p.next_try = at;
             }
         }
     }
@@ -1354,8 +1365,9 @@ impl Dialer {
                 p.next_try = now.saturating_add(delay);
             }
         } else {
-            // It died young: a failure, with the backoff to match.
-            self.failed(dest, out);
+            // It died young: a failure, with the backoff to match, counted
+            // from when the link came up.
+            self.failed(dest, since, out);
         }
     }
 

@@ -21,6 +21,8 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 - **leviculum 0.35.0+ciris.4.** A punch tries the same network first, then IPv6, then the public
   address, and acts on the NAT type seen from other addresses. No wire change: 0.34 and 0.35 nodes
   link both ways, and one storage folder opens in either.
+- **The redial delay runs from when a link came up, not from when it died.** A peer that restarts now
+  and then is redialled after the base delay; redials of a flapping one stay the backoff apart (#1211).
 - **persist 63.4.1, CIRISVerify 26.1.0.** `BlobWait` gains `CustodyNotForAudience`; a build's
   file list has a named holder.
 - **A walk of the store gives way (#1205).** The peer's frames go before a page of the walk, and a
