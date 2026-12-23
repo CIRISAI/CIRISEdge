@@ -35,6 +35,10 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   an observer sees is unchanged.
 - **A row still waiting on a shaped link is not queued again** when the peer asks again
   (`mesh_shape_row_still_queued`). The copies took more than half of the next window.
+- **A call no longer goes silent when somebody leaves its room.** The devices that stay each
+  committed the removal, and where a commit took longer than 2 s to arrive each went on deciding the
+  other's decision for good. The ones that do not decide now wait 8 s, longer each time the fork comes
+  back, and a commit names each other branch by its head now, not by where the branch began.
 - A device that slept no longer signs and checks with a clock that stood still (#1205).
 - A shutdown ends its tasks instead of running out its deadline.
 - A request with no answer is asked again (#1175), and a restarted device's join replaces its old one.

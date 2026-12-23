@@ -35,6 +35,14 @@ within seconds. And while a link had nothing left to spend, the other side kept 
 were already queued; each copy was queued again and took more than half of the next window. A row now
 waits once. Nothing changes in what an observer sees (FSD/TRANSPORT_TIERS_MODEL.md, T5).
 
+**Calls.** When somebody left a room during a call, the two that stayed could stop hearing each other
+for good. Both committed the removal at once, which forks the call's group, and one of them decides
+such a fork with a further commit. The other waited only two seconds for it, so on a slow network it
+decided too, and from the second round on each named where the other branch had begun and not where
+it was, which decides nothing. The other now waits eight seconds, longer each time, and a commit
+names each branch by its head. Which branch stands is decided as before: by the commit that names
+both, never by a digest, an instant or the order of arrival (CC 5.1).
+
 **Persist 63.4.1 and CIRISVerify 26.1.0**, with their store migrations on open.
 
 No wire change. A 47.6 node and a 47.7 node link both ways. Hosts: new arms on `InterfaceConfig`,

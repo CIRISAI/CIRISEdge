@@ -26,9 +26,13 @@
 //!   after the Commit before it.
 //! * **A fork ends by itself.** Two members that committed at once leave two
 //!   branches, and no media key comes from either until one stands. A further
-//!   Commit names both. Whoever made the branch head with the lowest row id makes
-//!   it at once: everybody who holds both heads reads the same one, whomever else
-//!   it can reach. The rest follow in order if it does not.
+//!   Commit names both, each by its head at that time. Whoever made the branch
+//!   head with the lowest row id makes it at once: everybody who holds both heads
+//!   reads the same one, whomever else it can reach. That says only who acts,
+//!   never which branch stands. The rest wait long enough for that Commit to
+//!   arrive ([`MLS_CALL_FORK_PATIENCE_MS`]) and follow in order if it does not;
+//!   a fork that comes back doubles the wait, so any delay of the rows is
+//!   outwaited in the end.
 //! * **Leaving is not a Commit.** A member that leaves a call keeps its leaf and
 //!   comes back by applying the Commits it missed. Only a removal from the room
 //!   or an ended vouch takes a leaf out.
@@ -55,6 +59,15 @@ pub const MLS_CALL_REMOVAL_REALISED: &str = "mls_call_removal_realised";
 /// first four are through before T runs out for whoever held the removal when
 /// they did.
 pub const MLS_CALL_HOLD_BACK_MS: u64 = 500;
+/// How long a member that does not decide a fork waits for the one that does,
+/// before its own turn, ms. It was the 2 s of a join: a Commit that took longer
+/// to arrive was answered by a second one, which forked the call again, and the
+/// two went on deciding each other's decisions while nobody heard anybody.
+pub const MLS_CALL_FORK_PATIENCE_MS: u64 = 8_000;
+/// The most times that wait doubles (to 64 s).
+const MLS_CALL_FORK_DOUBLINGS: u32 = 3;
+/// A fork that opens this soon after the last one was open is the same quarrel.
+const MLS_CALL_FORK_AGAIN_MS: u64 = 120_000;
 /// A standing read of the call's head that came back a wait is asked again
 /// this long after, on the call's own clock (CIRISEdge#1180): a store that
 /// was busy for that read may change nothing after it.
@@ -101,6 +114,28 @@ pub(super) struct Duty {
     left: bool,
 }
 
+impl CallRt {
+    /// Note the heads of the fork that is open now; none: no fork is.
+    fn see_fork(&mut self, heads: Vec<GRowId>, now: u64) {
+        if let Some(f) = &self.fork {
+            if f.heads == heads {
+                return;
+            }
+            self.fork_before = Some((now, f.round));
+        }
+        self.fork = (!heads.is_empty()).then(|| OpenFork {
+            heads,
+            since: now,
+            round: match self.fork_before {
+                Some((at, n)) if now.saturating_sub(at) < MLS_CALL_FORK_AGAIN_MS => {
+                    n.saturating_add(1)
+                }
+                _ => 0,
+            },
+        });
+    }
+}
+
 /// A device asked for at the call group.
 struct CallAdd {
     member: String,
@@ -109,6 +144,25 @@ struct CallAdd {
     /// The last pick found no package to use now: only a store change helps.
     waited: bool,
     told: bool,
+}
+
+/// A fork of a call's group as this device sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpenFork {
+    /// The head of every branch, sorted.
+    heads: Vec<GRowId>,
+    /// Since when they are these (patience).
+    since: u64,
+    /// How many forks came right before it, and branches that moved in it.
+    round: u32,
+}
+
+impl OpenFork {
+    /// How long a member in place `turn` waits for the one that decides.
+    fn patience(&self, step: u64, turn: u64) -> u64 {
+        (MLS_CALL_FORK_PATIENCE_MS << self.round.min(MLS_CALL_FORK_DOUBLINGS))
+            .saturating_add(step.saturating_mul(turn))
+    }
 }
 
 /// One call group's runtime state.
@@ -132,8 +186,11 @@ pub(super) struct CallRt {
     removed: Option<u64>,
     /// The last Commit this device made here.
     mine: Option<GRowId>,
-    /// When a fork was first seen open (patience).
-    forked: Option<u64>,
+    /// The fork this device sees open, if any.
+    fork: Option<OpenFork>,
+    /// The fork before it, for how long to wait: when it was last open
+    /// (patience), and how many came one after another.
+    fork_before: Option<(u64, u32)>,
     /// The (group head, roster heads) the leaves' seats were last checked at.
     checked: Option<(Option<GRowId>, Option<Vec<RowId>>)>,
     /// When a timer round next has something to do (patience).
@@ -764,6 +821,11 @@ impl MlsWire {
             self.tell_moved_on(rt, g).await;
         }
         let head = g.head_row().await;
+        let mut heads = g.fork_tips().await;
+        if !heads.is_empty() {
+            heads.extend(head);
+            heads.sort_unstable();
+        }
         let devices: BTreeSet<String> = g.leaves().await.into_iter().map(|l| l.device).collect();
         if let Some(c) = Self::call_rt(rt, &room, call) {
             if c.head != head {
@@ -774,11 +836,7 @@ impl MlsWire {
                 c.removed = Some(now);
             }
             c.devices = devices;
-            if g.fork_heads().await.is_empty() {
-                c.forked = None;
-            } else {
-                c.forked.get_or_insert(now);
-            }
+            c.see_fork(heads, now);
         }
         self.check_seats(rt, g, call, now).await;
         if g.sends_held().await.is_none() {
@@ -918,12 +976,6 @@ impl MlsWire {
         let turn = Self::call_turn(rt, g, &room).await;
         let step = self.cfg.coalesce_ms;
         let me = seat_device(rt, &room);
-        // The lowest head of a fork, which its maker decides.
-        let mut heads: Vec<GRowId> = g.fork_heads().await.into_iter().collect();
-        if !heads.is_empty() {
-            heads.extend(g.head_row().await);
-        }
-        let lowest = heads.into_iter().min();
         let mut realised = 0usize;
         let owed = {
             let Some(r) = rt.rooms.get_mut(&room) else {
@@ -959,12 +1011,15 @@ impl MlsWire {
                 .moved
                 .map_or(0, |m| m.saturating_add(self.cfg.call_spacing_ms));
             let join = join.map(|at| at.saturating_add(step.saturating_mul(turn)).max(floor));
-            // An open fork gives nobody a key, so it waits for nothing.
-            let decides = lowest.is_some() && lowest == c.mine;
-            let after = if decides { 0 } else { turn.saturating_add(1) };
-            let fork = c
-                .forked
-                .map(|at| at.saturating_add(step.saturating_mul(after)));
+            // An open fork gives nobody a key, so whoever made its lowest head
+            // decides it at once. The others wait for that Commit to arrive.
+            let fork = c.fork.as_ref().map(|f| {
+                if f.heads.first() == c.mine.as_ref() {
+                    f.since
+                } else {
+                    f.since.saturating_add(f.patience(step, turn))
+                }
+            });
             c.wake = [removal, join, fork].into_iter().flatten().min();
             c.wake
         };

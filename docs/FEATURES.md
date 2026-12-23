@@ -2,7 +2,8 @@
 
 **47.7.0** is 47.6.3 on leviculum 0.35.0+ciris.4, persist v63.4.1 and CIRISVerify v26.1.0: WebSocket
 interfaces, a punch in the strategy model's order, a router port per direct link on the user's yes,
-and store walks that give way to the peer (#1205).
+store walks that give way to the peer (#1205), messages that pass a long sync on a shaped link, and
+a call that goes on when somebody leaves its room.
 
 **47.6.3** is 47.6.2 with contacts handed device lists on the real store (#1178), and counters
 for each shaped link's agreed class and its cells.
