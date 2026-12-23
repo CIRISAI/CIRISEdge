@@ -1412,7 +1412,7 @@ impl RnsLink {
     /// Turn router port mapping on or off while the node runs, for the switch in
     /// the user's settings: the listeners' ports and the one each direct link
     /// asks for, together ([`RnsConfig::port_mapping`]). It holds across
-    /// [`LinkLayer::suspend`] and resume; at the next build the config decides
+    /// a suspend and resume; at the next build the config decides
     /// again, so the host stores the answer too.
     ///
     /// Off deletes every port this node opened on the router, now: it returns
@@ -1426,7 +1426,6 @@ impl RnsLink {
     /// nothing is changed and no router is asked.
     ///
     /// [`InterfaceError::NoLocalNetworkConsent`]: super::link::InterfaceError::NoLocalNetworkConsent
-    /// [`LinkLayer::suspend`]: super::link::LinkLayer::suspend
     pub async fn set_port_mapping(
         &self,
         on: bool,
