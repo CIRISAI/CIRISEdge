@@ -176,6 +176,34 @@ async fn a_hint_interface_gives_a_keyed_dial_a_path_to_a_node_it_shares_nothing_
     assert_eq!(a.connect_hint(&nowhere).await, HintPath::Unresolved);
 }
 
+/// Several dials to one address at once open one connection, and the rest are
+/// told it is held. Catches the second opening its own and closing the first
+/// under the link just opened over it: an add by code dials twice at once, and
+/// its first contact took 13 s instead of 2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dials_to_one_hint_at_once_open_one_connection() {
+    use crate::mesh::link::{HintAddr, HintPath, HintTransport};
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_b, port) = listener(config(db.path(), None, None)).await;
+    let a = Arc::new(RnsLink::new(config(da.path(), None, None)).await.unwrap());
+    let hint = HintAddr {
+        transport: HintTransport::Tcp,
+        host: "127.0.0.1".to_owned(),
+        port,
+    };
+    let mut dials = tokio::task::JoinSet::new();
+    for _ in 0..6 {
+        let (a, hint) = (Arc::clone(&a), hint.clone());
+        dials.spawn(async move { a.connect_hint(&hint).await });
+    }
+    let got = dials.join_all().await;
+    let opened = got.iter().filter(|p| **p == HintPath::Opened).count();
+    let held = got.iter().filter(|p| **p == HintPath::Held).count();
+    assert_eq!((opened, held), (1, 5), "{got:?}");
+    let c = a.counters();
+    assert_eq!((c.hint_attached, c.hint_detached), (1, 0));
+}
+
 /// Dial, exchange 1 KiB and 300 KiB messages both ways (the 300 KiB ones
 /// fragment), then close from one end and see `Closed` at both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1049,6 +1077,7 @@ async fn a_node_built_with_direct_settings_has_leviculums_re_proposal_off() {
         serve_facilitator: None,
         serve_second_port: false,
         accept: true,
+        ..RnsDirectConfig::default()
     });
     let n = RnsLink::new(c).await.expect("a node with direct settings");
     assert!(!n.direct_retry_enabled());
@@ -1073,6 +1102,30 @@ async fn port_mapping_is_off_by_default_and_reported_off() {
     // `global_ipv6` with mapping off), so only its vocabulary is pinned.
     assert!(["verified", "mapped", "global_ipv6", "unlikely"].contains(&g.reachability));
     assert_ne!(g.reachability, "mapped", "nothing is mapped while off");
+}
+
+/// A user's no needs no consent and changes nothing on a node that never asked;
+/// a yes with no consent is refused and the router is not asked. (No test turns
+/// it on for real: that would ask the router of the machine running the tests.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn port_mapping_cannot_be_turned_on_without_the_users_yes() {
+    let d = tempfile::tempdir().unwrap();
+    let n = RnsLink::new(config(d.path(), None, None)).await.unwrap();
+    let no = LocalNetworkConsent::NotGiven;
+    assert_eq!(
+        n.set_port_mapping(true, no).await.unwrap_err(),
+        LinkError::Interface(InterfaceError::NoLocalNetworkConsent {
+            feature: "port_mapping"
+        })
+    );
+    assert!(!n.port_mapping().enabled, "the listeners' ports");
+    assert!(!n.direct_links().router.enabled, "the direct links' ports");
+    n.set_port_mapping(false, no)
+        .await
+        .expect("a no always works");
+    assert!(!n.port_mapping().enabled);
+    assert_eq!(n.local_network(), LocalNetworkGauges::default());
+    n.shutdown().await;
 }
 
 /// The gauges count states and methods and drop every address.
@@ -1539,6 +1592,99 @@ fn listen_and_bootstrap_expand_to_tcp_entries_ahead_of_the_interface_list() {
             ifac: None
         }
     );
+}
+
+/// `listen_ws` and `bootstrap_ws` expand after the TCP entries, and both are
+/// empty by default: no node accepts WebSocket peers unless its host says so.
+#[test]
+fn websocket_entries_are_off_by_default_and_expand_after_tcp() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path(), None, None);
+    assert!(c.all_interfaces().is_empty());
+    c.listen = vec![lo(1)];
+    c.listen_ws = vec![lo(2)];
+    c.bootstrap_ws = vec!["wss://mesh.example.org/reticulum".to_owned()];
+    assert_eq!(
+        c.all_interfaces()
+            .iter()
+            .map(InterfaceConfig::kind)
+            .collect::<Vec<_>>(),
+        vec!["tcp_server", "websocket_server", "websocket_client"]
+    );
+}
+
+fn ws(url: &str) -> InterfaceConfig {
+    InterfaceConfig::WebSocketClient {
+        url: url.to_owned(),
+        transit: None,
+        ifac: None,
+    }
+}
+
+/// A WebSocket URL is checked before anything is built, and the error never
+/// repeats it: an address does not reach a log that way.
+#[test]
+fn a_bad_websocket_url_is_a_named_error_that_does_not_repeat_it() {
+    for good in [
+        "ws://mesh.example.org",
+        "wss://mesh.example.org:8443/reticulum",
+        "ws://192.0.2.7:8765/",
+        "wss://[2001:db8::7]:443/x?y=z",
+        "  ws://mesh.example.org  ",
+    ] {
+        assert!(ws(good).validate().is_ok(), "{good}");
+    }
+    for bad in [
+        "http://mesh.example.org",
+        "mesh.example.org:80",
+        "ws://",
+        "ws:///path",
+        "ws://user:secret@mesh.example.org",
+        "ws://mesh.example.org:0",
+        "ws://mesh.example.org:99999",
+        "ws://2001:db8::7:80",
+        "ws://[2001:db8::7",
+        "ws://[mesh.example.org]:80",
+    ] {
+        let e = ws(bad).validate().expect_err(bad).to_string();
+        assert!(
+            !e.contains("example.org") && !e.contains("2001:db8") && !e.contains("secret"),
+            "{e}"
+        );
+    }
+}
+
+/// A WebSocket client aimed at the local network needs the user's consent, as
+/// a TCP one does; a public one, loopback and a listener do not.
+#[test]
+fn a_websocket_client_to_the_lan_needs_consent() {
+    use super::LocalNetworkUse as U;
+    for lan in [
+        "ws://192.168.1.20:8765",
+        "ws://10.0.0.5",
+        "ws://[fe80::1]:80",
+        "ws://[fd00::7]:80/x",
+        "ws://printer.local/reticulum",
+        "ws://Printer.LOCAL.:8765",
+    ] {
+        assert_eq!(ws(lan).local_network_use(), Some(U::LanPeer), "{lan}");
+    }
+    for open in [
+        "wss://mesh.example.org/reticulum",
+        "ws://127.0.0.1:8765",
+        "ws://[::1]:8765",
+        "ws://203.0.113.7",
+        "ws://mesh.localhost.example.org",
+    ] {
+        assert_eq!(ws(open).local_network_use(), None, "{open}");
+    }
+    let server = InterfaceConfig::WebSocketServer {
+        listen: lo(0),
+        transit: None,
+        ifac: None,
+        max_per_source: Some(0),
+    };
+    assert_eq!(server.local_network_use(), None);
 }
 
 /// A device-backed interface whose device does not exist is a NAMED error, by
@@ -2224,8 +2370,117 @@ fn a_node_with_direct_settings_confirms_every_address() {
             accept,
             ..RnsDirectConfig::default()
         };
-        assert!(direct_settings(&d).confirm_address);
+        assert!(direct_settings(&d, false).confirm_address);
     }
+}
+
+/// A direct link asks the router for a port exactly when the user let this
+/// node use the router. Catches a direct link that opens a port with no yes,
+/// and a yes that covers the listeners only, which leaves a phone with no
+/// listener mapping nothing.
+#[test]
+fn a_direct_link_asks_the_router_only_on_the_users_yes() {
+    let d = RnsDirectConfig::default();
+    assert!(!direct_settings(&d, false).punch_port_mapping);
+    assert!(direct_settings(&d, true).punch_port_mapping);
+}
+
+/// Every facilitator the host knows is handed on, another host before the
+/// first one's second port, and the observers beside them. With none added the
+/// two old settings stand as they did.
+#[test]
+fn every_facilitator_and_observer_is_handed_to_the_transport() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+    let mut d = RnsDirectConfig {
+        facilitator: Some("seat-a:4242".to_owned()),
+        facilitator2: Some("seat-a:4243".to_owned()),
+        ..RnsDirectConfig::default()
+    };
+    let st = direct_settings(&d, false);
+    assert!(st.facilitators.is_empty() && st.observers.is_empty());
+    assert_eq!(st.facilitator.as_deref(), Some("seat-a:4242"));
+    assert_eq!(st.facilitator2.as_deref(), Some("seat-a:4243"));
+    d.facilitators = s(&["seat-b:4242"]);
+    d.observers = s(&["seat-c:4242"]);
+    let st = direct_settings(&d, false);
+    assert_eq!(
+        st.facilitators,
+        s(&["seat-a:4242", "seat-b:4242", "seat-a:4243"])
+    );
+    assert_eq!(st.observers, s(&["seat-c:4242"]));
+}
+
+/// `RetryIsEvidenceFunction`: a failed punch is worth another try when one end
+/// draws ports at random, or when the router answered too late to be used, and
+/// not when both ends are random or nothing was learned.
+#[test]
+fn a_failed_punch_is_a_miss_only_on_evidence() {
+    // Non-exhaustive elsewhere: start from the default and set the fields.
+    let punch = |sprayed: u32, sockets: u32| leviculum_core::direct_link::PunchCounts {
+        sprayed_ports: sprayed,
+        birthday_sockets: sockets,
+        ..Default::default()
+    };
+    let f = DirectFailure::PunchFailed;
+    let m = DirectFailure::PunchMissed;
+    assert_eq!(
+        missed_or_failed(f, punch(900, 0), false),
+        m,
+        "the peer draws"
+    );
+    assert_eq!(
+        missed_or_failed(f, punch(0, 256), false),
+        m,
+        "this end draws"
+    );
+    assert_eq!(
+        missed_or_failed(f, punch(900, 256), false),
+        f,
+        "both: hopeless"
+    );
+    assert_eq!(missed_or_failed(f, punch(0, 0), false), f, "nothing new");
+    assert_eq!(
+        missed_or_failed(f, punch(0, 0), true),
+        m,
+        "the router was late"
+    );
+    // No other failure is turned into one.
+    assert_eq!(
+        missed_or_failed(DirectFailure::Timeout, punch(900, 0), true),
+        DirectFailure::Timeout
+    );
+}
+
+/// A WebSocket port that is taken leaves the listener out and the node starts:
+/// a browser's way in is no reason to keep a node off the mesh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_taken_websocket_port_does_not_stop_the_node() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path(), None, None);
+    c.listen_ws = vec![taken.local_addr().unwrap(), lo(0)];
+    let n = RnsLink::new(c).await.expect("the node starts");
+    let bound = n.websocket_listen_addrs();
+    assert_eq!(
+        bound.len(),
+        1,
+        "the free one is bound, the taken one left out"
+    );
+    assert_ne!(bound[0].port(), taken.local_addr().unwrap().port());
+    n.shutdown().await;
+}
+
+/// A new node reports its direct links as nothing tried, and the router as not
+/// asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_node_reports_no_direct_link_and_no_router_use() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path(), None, None);
+    c.direct = Some(RnsDirectConfig::default());
+    let n = RnsLink::new(c).await.unwrap();
+    let g = n.direct_links();
+    assert_eq!(g, super::DirectLinkGauges::default());
+    assert!(!g.router.enabled);
 }
 
 /// A route row may spell a destination's name with the dot inside the
@@ -2334,6 +2589,7 @@ fn port_mapping_asks_for_the_facilitators_second_port_when_it_is_served() {
         serve_facilitator: port,
         serve_second_port: second,
         accept: true,
+        ..RnsDirectConfig::default()
     };
     let mut c = config(d.path(), None, None).with_port_mapping(true);
     c.direct = Some(direct(Some(4242), true));

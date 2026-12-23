@@ -56,7 +56,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rand::RngCore;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::task::JoinHandle;
 
 use super::accord::{AccordBudgetConfig, AccordBundles};
 use super::admit::AdmitConfig;
@@ -881,6 +881,8 @@ struct Shared {
     accord_bundles: AccordBundles,
     /// The host's serve seats and a count bumped on every change.
     host_seats: Mutex<(u64, Vec<PeerRef>)>,
+    /// One walk at a time across this node's sessions; `None` on a seat.
+    walk_gate: Option<Arc<super::driver::WalkGate>>,
     /// This node, as peers name it.
     me: PeerRef,
     own_shaped_only: bool,
@@ -953,7 +955,9 @@ struct Shared {
     life: LifeState,
     shutdown_tx: watch::Sender<bool>,
     inner: Mutex<Inner>,
-    handles: Mutex<Vec<JoinHandle<()>>>,
+    /// Every task the node spawned, with where it was spawned (named when a
+    /// shutdown runs out its deadline).
+    handles: Mutex<Vec<(&'static std::panic::Location<'static>, JoinHandle<()>)>>,
 }
 
 impl Shared {
@@ -994,17 +998,19 @@ impl Shared {
     }
 
     /// Run a task the shutdown will wait for, then abort.
+    #[track_caller]
     fn spawn(&self, fut: impl Future<Output = ()> + Send + 'static) {
         if self.is_shutdown() {
             return;
         }
+        let at = std::panic::Location::caller();
         let h = tokio::spawn(fut);
         let mut g = self
             .handles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.retain(|h| !h.is_finished());
-        g.push(h);
+        g.retain(|(_, h)| !h.is_finished());
+        g.push((at, h));
     }
 
     /// The scope of a link: its peer when attributed, else the link.
@@ -1356,12 +1362,16 @@ impl Mesh {
             c.max_dials = wire.code_dials_max;
             Arc::new(CodeAnchors::new(c))
         };
+        // A serve seat walks for everyone and is not paced; any other node
+        // walks one session at a time (the host's list counts too).
+        let own_seat = store.serve_seats().await.is_ok_and(|s| s.contains(&me))
+            || wire.serve_seats.contains(&me);
         let strangers = {
             let mut cfg = wire.stranger_rows.clone();
             if cfg.counter_file.is_none() {
                 cfg.counter_file = layer.state_dir().map(|d| d.join("stranger_rows"));
             }
-            let seat = store.serve_seats().await.is_ok_and(|s| s.contains(&me));
+            let seat = own_seat;
             StrangerGate::new(
                 me.clone(),
                 store.clone(),
@@ -1406,6 +1416,7 @@ impl Mesh {
             person_pace_ms: wire.person_pace_ms,
             accord_bundles: wire.accord_bundles,
             host_seats: Mutex::new((0, wire.serve_seats.clone())),
+            walk_gate: (!own_seat).then(Arc::default),
             me: me.clone(),
             own_shaped_only: shaping.as_ref().is_some_and(|p| p.shaped_only),
             bulk: BulkBook::new(),
@@ -5158,14 +5169,23 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     let (release_tx, release_rx) = oneshot::channel::<()>();
     {
         let real = frames_out.clone();
+        let mut stop = sh.shutdown_tx.subscribe();
         sh.spawn(async move {
-            if release_rx.await.is_err() {
-                return;
-            }
-            while let Some(f) = gate_rx.recv().await {
-                if real.send(f).await.is_err() {
+            // The gate's senders live on in the link's records, so the queue
+            // never ends by itself: a stop ends it (CIRISServer#1085).
+            let run = async move {
+                if release_rx.await.is_err() {
                     return;
                 }
+                while let Some(f) = gate_rx.recv().await {
+                    if real.send(f).await.is_err() {
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                () = run => {}
+                _ = stop.wait_for(|s| *s) => {}
             }
         });
     }
@@ -5681,6 +5701,7 @@ fn spawn_session(
         dcfg.pulse = Some(DriverPulse {
             kick: sh2.life.kick.subscribe(),
             page_pause_ms: Arc::clone(&sh2.life.page_pause_ms),
+            walk_gate: sh2.walk_gate.clone(),
         });
         if sh2.bulk_repl {
             let (book, p) = (Arc::clone(&sh2.bulk), peer.clone());
@@ -6252,8 +6273,18 @@ fn route_other(
             // never started or has gone).
             match repl.try_send(frame) {
                 Ok(()) => sh.rec.count(kind, Scope::Link(link)),
-                Err(mpsc::error::TrySendError::Full(_)) => {
+                Err(mpsc::error::TrySendError::Full(f)) => {
+                    // By kind too: a dropped Row is what this node asked for.
                     sh.rec.count(TOKEN_REPL_BACKLOG, Scope::Link(link));
+                    sh.rec.count(
+                        match f {
+                            Frame::Row { .. } => "mesh_node_repl_backlog_row",
+                            Frame::Want { .. } => "mesh_node_repl_backlog_want",
+                            Frame::Have { .. } => "mesh_node_repl_backlog_have",
+                            _ => "mesh_node_repl_backlog_other",
+                        },
+                        Scope::Link(link),
+                    );
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     sh.rec.count("mesh_node_repl_closed", Scope::Link(link));
@@ -6339,7 +6370,13 @@ fn pairing_signer_refused(
 /// HOOKUP pairing: requests held for a key whose link closed under them,
 /// replaced by that key's new request (on `link`), are withdrawn: each code
 /// goes, and nothing can release them later.
-fn withdraw_replaced(sh: &Arc<Shared>, link: LinkHandle, replaced: Vec<[u8; 16]>) {
+/// `stale`: the door replaced a join the same key had pending on another
+/// link (a restarted device); counted here, after the lock is let go.
+fn withdraw_replaced(sh: &Arc<Shared>, link: LinkHandle, replaced: Vec<[u8; 16]>, stale: bool) {
+    if stale {
+        sh.rec
+            .count(TOKEN_KEY_PENDING_STALE_REPLACED, sh.scope_of(link));
+    }
     for id in replaced {
         sh.lock().held_requests.remove(&id);
         let ev = sh
@@ -6365,6 +6402,11 @@ fn link_transcripts(i: &LinkInfo) -> Option<Vec<[u8; 32]>> {
     )
 }
 
+/// A pending request was replaced by the same key's new request on another
+/// link: an asker that restarted while its old link was not yet known closed.
+const TOKEN_KEY_PENDING_STALE_REPLACED: &str = "mesh_request_key_pending_stale_replaced";
+
+#[allow(clippy::too_many_lines)] // the door's one decision, answered arm by arm
 fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, frame: &Frame) {
     let now = sh.clock.now_ms();
     let attributed = peer.is_some();
@@ -6387,10 +6429,11 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
             now,
             &*sh.verifier,
         );
-        (d, g.door.take_replaced())
+        let stale = g.door.take_stale_replaced() > 0;
+        (d, g.door.take_replaced(), stale)
     };
-    let (decision, replaced) = decision;
-    withdraw_replaced(sh, link, replaced);
+    let (decision, replaced, stale) = decision;
+    withdraw_replaced(sh, link, replaced, stale);
     match decision {
         RequestDecision::Refused { token, respond } => {
             // The first request from a key the door has not admitted yet waits
@@ -7095,10 +7138,23 @@ impl MeshHandle {
         let result = if sent.is_err() {
             Err(MeshError::Timeout)
         } else {
-            match tokio::time::timeout_at(deadline, rx).await {
-                Ok(Ok(o)) => Ok((o.status, o.payload)),
-                Ok(Err(_)) => Err(MeshError::Shutdown),
-                Err(_) => Err(MeshError::Timeout),
+            // An answer can be given on a link that is gone at the far end
+            // while this end still holds it up: nothing would send it again.
+            // So a request with no answer is asked again, re-signed for the
+            // live link, at a doubling gap until its deadline (#1175).
+            let mut rx = rx;
+            let mut gap = Duration::from_millis(fold::ASK_AGAIN_FIRST_MS);
+            loop {
+                let next = (tokio::time::Instant::now() + gap).min(deadline);
+                match tokio::time::timeout_at(next, &mut rx).await {
+                    Ok(Ok(o)) => break Ok((o.status, o.payload)),
+                    Ok(Err(_)) => break Err(MeshError::Shutdown),
+                    Err(_) if next >= deadline => break Err(MeshError::Timeout),
+                    Err(_) => {
+                        fold::ask_again(sh, id).await;
+                        gap = (gap * 2).min(Duration::from_millis(fold::ASK_AGAIN_MAX_MS));
+                    }
+                }
             }
         };
         {
@@ -7987,48 +8043,89 @@ impl MeshHandle {
     /// Stop. Every task is told, then given until `deadline` to finish, then
     /// aborted.
     pub async fn shutdown(self, deadline: Duration) {
+        let left = self.shutdown_report(deadline).await;
+        if !left.is_empty() {
+            tracing::warn!(
+                tasks = left.len(),
+                at = %left.join(", "),
+                "mesh shutdown: tasks still running at the deadline were aborted"
+            );
+        }
+    }
+
+    /// [`Self::shutdown`], answering where each task still running at the
+    /// deadline was spawned (empty when every task ended by itself).
+    pub(crate) async fn shutdown_report(self, deadline: Duration) -> Vec<String> {
         let sh = self.sh;
         let _ = sh.shutdown_tx.send(true);
-        let aborts: Vec<AbortHandle> = sh
-            .handles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(JoinHandle::abort_handle)
-            .collect();
+        let started = tokio::time::Instant::now();
         let drain = async {
             loop {
-                let hs: Vec<JoinHandle<()>> = std::mem::take(
-                    &mut *sh
-                        .handles
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
+                let hs: Vec<(&'static std::panic::Location<'static>, JoinHandle<()>)> =
+                    std::mem::take(
+                        &mut *sh
+                            .handles
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    );
                 if hs.is_empty() {
                     break;
                 }
-                for h in hs {
-                    let _ = h.await;
+                let mut waiting = Vec::new();
+                for (at, h) in hs {
+                    if h.is_finished() {
+                        continue;
+                    }
+                    waiting.push((at, h));
                 }
+                // Put back what still runs, so a timeout can name it.
+                sh.handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(waiting);
+                let any_left = sh
+                    .handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .any(|(_, h)| !h.is_finished());
+                if !any_left {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
+        let mut left = Vec::new();
         if tokio::time::timeout(deadline, drain).await.is_err() {
-            for a in aborts {
-                a.abort();
+            let g = std::mem::take(
+                &mut *sh
+                    .handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            for (at, h) in g {
+                if !h.is_finished() {
+                    left.push(format!("{}:{}", at.file(), at.line()));
+                    h.abort();
+                }
             }
-            let rest: Vec<AbortHandle> = sh
-                .handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-                .map(JoinHandle::abort_handle)
-                .collect();
-            for a in rest {
-                a.abort();
-            }
+            left.sort();
         }
+        sh.rec.count(
+            if left.is_empty() {
+                "mesh_node_shutdown_clean"
+            } else {
+                "mesh_node_shutdown_aborted"
+            },
+            Scope::Node,
+        );
+        tracing::debug!(
+            ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "mesh shutdown: done"
+        );
         let limit = Arc::clone(&sh.strangers);
         let _ = tokio::task::spawn_blocking(move || limit.write_if_due(true)).await;
+        left
     }
 }
 

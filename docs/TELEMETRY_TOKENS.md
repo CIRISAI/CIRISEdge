@@ -223,6 +223,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `direct_failed_peer_fell_back` | `src/mesh/link.rs` |
 | `direct_failed_probe_failed` | `src/mesh/link.rs` |
 | `direct_failed_punch_failed` | `src/mesh/link.rs` |
+| `direct_failed_punch_missed` | `src/mesh/link.rs` |
 | `direct_failed_rejected_busy` | `src/mesh/link.rs` |
 | `direct_failed_rejected_holding` | `src/mesh/link.rs` |
 | `direct_failed_rejected_not_yet` | `src/mesh/link.rs` |
@@ -447,6 +448,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_driver_class_feed_unavailable` | `src/mesh/driver.rs` |
 | `mesh_driver_store_corrupt` | `src/mesh/driver.rs` |
 | `mesh_driver_store_unavailable` | `src/mesh/driver.rs` |
+| `mesh_driver_walk_gate_busy` | `src/mesh/driver.rs` |
 | `mesh_feed_class_unavailable` | `src/mesh/replicate.rs` |
 | `mesh_frame_bad_hops` | `src/mesh/frame.rs` |
 | `mesh_frame_bad_name` | `src/mesh/frame.rs` |
@@ -595,6 +597,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_node_path_changed` | `src/mesh/node.rs` |
 | `mesh_node_person_rows` | `src/mesh/node.rs` |
 | `mesh_node_repl_backlog` | `src/mesh/node.rs` |
+| `mesh_node_repl_backlog_have` | `src/mesh/node.rs` |
+| `mesh_node_repl_backlog_other` | `src/mesh/node.rs` |
+| `mesh_node_repl_backlog_row` | `src/mesh/node.rs` |
+| `mesh_node_repl_backlog_want` | `src/mesh/node.rs` |
 | `mesh_node_repl_closed` | `src/mesh/node.rs` |
 | `mesh_node_repl_ended` | `src/mesh/node.rs` |
 | `mesh_node_repl_fed_have` | `src/mesh/node.rs` |
@@ -617,6 +623,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_node_run_links_failed` | `src/mesh/node.rs` |
 | `mesh_node_send_failed` | `src/mesh/node.rs` |
 | `mesh_node_shutdown` | `src/mesh/node.rs` |
+| `mesh_node_shutdown_aborted` | `src/mesh/node.rs` |
+| `mesh_node_shutdown_clean` | `src/mesh/node.rs` |
 | `mesh_node_store` | `src/mesh/node.rs` |
 | `mesh_node_suspend_closes_cut` | `src/mesh/pressure.rs` |
 | `mesh_node_suspend_deadline` | `src/mesh/pressure.rs` |
@@ -738,6 +746,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_request` | `src/mesh/frame.rs` |
 | `mesh_request_answer_again` | `src/mesh/request.rs` |
 | `mesh_request_answer_kept` | `src/mesh/node/fold.rs` |
+| `mesh_request_asked_again` | `src/mesh/node/fold.rs` |
 | `mesh_request_bad_proof` | `src/mesh/gauge.rs` |
 | `mesh_request_device_list_key_pending` | `src/mesh/request.rs` |
 | `mesh_request_device_list_notice_key_pending` | `src/mesh/request.rs` |
@@ -749,6 +758,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_request_device_list_rate_link` | `src/mesh/request.rs` |
 | `mesh_request_duplicate_id` | `src/mesh/request.rs` |
 | `mesh_request_key_pending` | `src/mesh/request.rs` |
+| `mesh_request_key_pending_stale_replaced` | `src/mesh/node.rs` |
 | `mesh_request_not_a_request` | `src/mesh/request.rs` |
 | `mesh_request_orphan_replaced` | `src/mesh/request.rs` |
 | `mesh_request_orphaned` | `src/mesh/request.rs` |
@@ -847,6 +857,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_shape_refused_at_bound` | `src/mesh/shape/book.rs` |
 | `mesh_shape_refused_by_peer` | `src/mesh/shape/book.rs` |
 | `mesh_shape_resolved_unshaped` | `src/mesh/shape/book.rs` |
+| `mesh_shape_row_still_queued` | `src/mesh/shape/shaper.rs` |
 | `mesh_shape_schedule_restarted` | `src/mesh/shape/shaper.rs` |
 | `mesh_shape_seat_lost` | `src/mesh/shape/book.rs` |
 | `mesh_shape_seats_changed` | `src/mesh/node.rs` |
@@ -1106,4 +1117,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1097 tokens.
+1108 tokens.

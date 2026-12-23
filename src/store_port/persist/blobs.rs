@@ -424,7 +424,12 @@ pub fn verdict_of<I>(v: &kblob::Verdict<I>) -> BlobVerdict {
         kblob::Verdict::Wait(kblob::Pending::OwnReceipt) => {
             BlobVerdict::Wait(BlobWait::OwnReceiptPending)
         }
-        kblob::Verdict::Wait(kblob::Pending::Row(_)) => BlobVerdict::Wait(BlobWait::Row),
+        kblob::Verdict::Wait(kblob::Pending::CustodyNotForAudience) => {
+            BlobVerdict::Wait(BlobWait::CustodyNotForAudience)
+        }
+        // A wait the Kernel adds later is still a wait: asked again on the
+        // store's mark, never read as a refusal.
+        kblob::Verdict::Wait(_) => BlobVerdict::Wait(BlobWait::Row),
         kblob::Verdict::Refuse(r) => BlobVerdict::Refuse(RefusalName::new(r.as_str())),
     }
 }

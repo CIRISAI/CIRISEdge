@@ -1498,6 +1498,9 @@ struct RoomGroupInner {
     /// deliberately NOT persisted: a held commit is a transient wire artifact,
     /// and after a restart the recovery path is re-delivery.
     held_commits: Vec<HeldCommit>,
+    /// Where each sibling line stood when it was last read: the fork head (the
+    /// line's first Commit) and the line's last Commit this node can follow.
+    fork_tips: HashMap<RowId, RowId>,
     /// The runtime's reading of which Commits stand ([`Standing`]); `None`
     /// until the host sets one ([`RoomGroup::set_standing`]), and a group
     /// without one is not gated on it.
@@ -1953,8 +1956,21 @@ impl RoomGroupInner {
                 None => return Err(RoomGroupError::HeadNotPlaced),
             },
         };
-        let further = self.ledger.forks.iter().map(|f| f.row).collect();
+        // Each other branch by its head NOW. A Commit that names only where a
+        // branch began, when that branch has gone on, leaves two heads and
+        // decides nothing (CC 5.1: the later Commit names both branches).
+        let further = self.fork_heads_now();
         Ok((prev, further))
+    }
+
+    /// The head of each sibling line as last read ([`Self::read_sibling_lines`]);
+    /// the line's first Commit where it was not read.
+    fn fork_heads_now(&self) -> Vec<RowId> {
+        self.ledger
+            .forks
+            .iter()
+            .map(|f| self.fork_tips.get(&f.row).copied().unwrap_or(f.row))
+            .collect()
     }
 
     /// Tests: give the head Commit this node just authored the row sha256(bytes).
@@ -2032,6 +2048,8 @@ impl RoomGroupInner {
         change: GroupChange,
         at: DateTime<Utc>,
     ) -> Result<RoomCommit, RoomGroupError> {
+        // The Commit names each other branch by its head: read them first.
+        self.read_sibling_lines().await?;
         let GroupChange { remove, add, renew } = change;
         let failed: fn(String) -> RoomGroupError = if !add.is_empty() {
             RoomGroupError::AddFailed
@@ -2174,6 +2192,7 @@ impl RoomGroupInner {
 
     /// Rotate the own leaf: the committer's half of [`RoomGroup::rotate_at`].
     async fn commit_rotate(&mut self) -> Result<RoomCommit, RoomGroupError> {
+        self.read_sibling_lines().await?;
         let (prev, further) = self.author_prev()?;
         // Same path-secret encryption as a Remove, same restore on panic.
         let signer = &self.signer;
@@ -2428,6 +2447,7 @@ impl RoomGroup {
             store,
             retained_epochs: retained_epochs.max(1),
             held_commits: Vec::new(),
+            fork_tips: HashMap::new(),
             row_facts: VecDeque::new(),
             standing: None,
             #[cfg(test)]
@@ -2699,6 +2719,7 @@ impl JoinCandidate {
             store,
             retained_epochs: retained_epochs.max(1),
             held_commits: Vec::new(),
+            fork_tips: HashMap::new(),
             row_facts: VecDeque::new(),
             standing: None,
             #[cfg(test)]
@@ -2954,6 +2975,7 @@ async fn load_inner(
         store,
         retained_epochs: retained_epochs.max(1),
         held_commits: Vec::new(),
+        fork_tips: HashMap::new(),
         row_facts: VecDeque::new(),
         standing: None,
         #[cfg(test)]
@@ -3562,6 +3584,12 @@ impl RoomGroup {
             .collect()
     }
 
+    /// The head of each sibling line now, as the last reading of the lines
+    /// ([`Self::sibling_lines`]) followed it: what the next Commit names.
+    pub async fn fork_tips(&self) -> Vec<RowId> {
+        self.inner.lock().await.fork_heads_now()
+    }
+
     /// Ask the [`Standing`] port which branch stands, and act on the answer.
     ///
     /// - the head stands and no sibling does: the siblings are dropped and their
@@ -3850,6 +3878,7 @@ impl RoomGroupInner {
     /// and nothing is persisted.
     async fn read_sibling_lines(&mut self) -> Result<SiblingLines, RoomGroupError> {
         let mut out = SiblingLines::default();
+        self.fork_tips.clear();
         if self.ledger.forks.is_empty() {
             return Ok(out);
         }
@@ -3890,6 +3919,7 @@ impl RoomGroupInner {
                 out.trees.push(self.line_tree(row, prev));
                 tip = row;
             }
+            self.fork_tips.insert(f.row, tip);
         }
         restore_storage(self.provider.storage(), before_map);
         self.signer = before_signer;

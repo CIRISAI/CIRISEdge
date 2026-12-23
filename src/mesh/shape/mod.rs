@@ -37,6 +37,14 @@ pub const MAX_SHAPED_MESSAGE: usize = 64 * 1024 + 64;
 pub const MAX_SHAPED_FILE_BYTES: u64 = 16 * 1024;
 /// Most contact-lane cells in a row while the sync lane has something waiting.
 pub const CONTACT_RUN_MAX: u8 = 3;
+/// Cells of a window's real budget that the sync lane leaves to the contact
+/// lane, at most. A long sync used to spend the whole budget at the full cell
+/// rate, and a message that came after it waited until the window rolled: up
+/// to ten minutes, an hour on `phone-cellular` (`TRANSPORT_TIERS_MODEL.md` T5).
+pub const CONTACT_RESERVE_CELLS: u32 = 256;
+/// The reserve is at most one cell in this many of the budget, so a slow class
+/// still syncs.
+pub const CONTACT_RESERVE_SHARE: u32 = 5;
 
 /// Seconds in the 30-day month used to quote monthly cover byte budgets.
 pub const MONTH_SECONDS: u64 = 30 * 86_400;

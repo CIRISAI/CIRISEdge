@@ -2,6 +2,54 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.7.0
+
+### Added
+- **WebSocket (docs/WEBSOCKET.md).** `RnsConfig::listen_ws` and `bootstrap_ws`, and
+  `InterfaceConfig::WebSocketServer` / `WebSocketClient` with transit, member code and the
+  per-source limit. Off until the host names an address. A port that is taken leaves the listener
+  out and the node starts. `RnsLink::websocket_listen_addrs()` says what is bound.
+- **A port on the user's router per direct link**, with the consent that already covered the
+  listeners. Off by default, as before. `RnsLink::set_port_mapping(on, consent)` switches both on a
+  running node. `ConsentReason::ServerInstall` for a node its operator installed as a server.
+- **How direct links end**: `RnsLink::direct_links()`, outcomes by this node's NAT class and the
+  router's part. Counts only.
+- `RnsDirectConfig::facilitators` and `observers`: more than one node to ask what this node's
+  address looks like.
+
+### Changed
+- **leviculum 0.35.0+ciris.4.** A punch tries the same network first, then IPv6, then the public
+  address, and acts on the NAT type seen from other addresses. No wire change: 0.34 and 0.35 nodes
+  link both ways, and one storage folder opens in either.
+- **The redial delay runs from when a link came up, not from when it died.** A peer that restarts now
+  and then is redialled after the base delay; redials of a flapping one stay the backoff apart (#1211).
+- **persist 63.4.2, CIRISVerify 26.1.0.** `BlobWait` gains `CustodyNotForAudience`; a build's
+  file list has a named holder.
+- **A walk of the store gives way (#1205).** The peer's frames go before a page of the walk, and a
+  node that is no seat walks for one peer at a time.
+- **A failed punch is tried again where another try can go otherwise** (`PunchMissed`), at most
+  three times about a minute apart, instead of waiting an hour.
+
+### Fixed
+- **On a shaped link a message no longer waits behind a long sync.** The sync spent the window's
+  whole budget and everything after it waited until the window rolled: up to five minutes, half an
+  hour on `phone-cellular`. Sync now leaves up to 256 cells of each window to contacts and chat. What
+  an observer sees is unchanged.
+- **A row still waiting on a shaped link is not queued again** when the peer asks again
+  (`mesh_shape_row_still_queued`). The copies took more than half of the next window.
+- **A call no longer goes silent when somebody leaves its room.** The devices that stay each
+  committed the removal, and where a commit took longer than 2 s to arrive each went on deciding the
+  other's decision for good. The ones that do not decide now wait 8 s, longer each time the fork comes
+  back, and a commit names each other branch by its head now, not by where the branch began.
+- A device that slept no longer signs and checks with a clock that stood still (#1205).
+- A shutdown ends its tasks instead of running out its deadline.
+- A request with no answer is asked again (#1175), and a restarted device's join replaces its old one.
+- A peer owed a device list only after its link came up is told.
+- Two dials to one address of a contact code at once no longer close each other's connection.
+
+A host's exhaustive `match` on `InterfaceConfig`, `DirectFailure` or `BlobWait` needs the new arms,
+and a full `RnsDirectConfig { .. }` literal needs `..Default::default()`.
+
 ## 47.6.3
 
 ### Fixed

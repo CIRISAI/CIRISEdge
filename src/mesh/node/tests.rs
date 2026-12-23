@@ -765,6 +765,85 @@ async fn node_a_stranger_request_is_handled_refused_without_a_handler_and_rate_l
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
+/// A link layer that loses its next send once armed: the answer a far end
+/// never gets.
+struct LoseOnce {
+    inner: Arc<MemLink>,
+    armed: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl LinkLayer for LoseOnce {
+    async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError> {
+        self.inner.dial(to).await
+    }
+    async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.inner.send(link, bytes).await
+    }
+    async fn close(&self, link: LinkHandle) {
+        self.inner.close(link).await;
+    }
+    fn part_size(&self, link: LinkHandle) -> usize {
+        self.inner.part_size(link)
+    }
+    async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
+        self.inner.announce(app_data).await
+    }
+    fn own_destination(&self) -> [u8; 16] {
+        self.inner.own_destination()
+    }
+    fn take_events(&self) -> Option<mpsc::Receiver<LinkEvent>> {
+        self.inner.take_events()
+    }
+}
+
+/// Arms the layer to lose its next send, then answers: the answer is lost.
+struct AnswerLost(Arc<AtomicBool>);
+
+#[async_trait]
+impl RequestHandler for AnswerLost {
+    async fn handle(&self, _req: IncomingRequest) -> (Status, Vec<u8>) {
+        self.0.store(true, Ordering::SeqCst);
+        (Status::Ok, b"pong".to_vec())
+    }
+}
+
+/// Would catch an asker that waits out its deadline for an answer the far end
+/// sent and it never got (#1175's second shape: the owner answered on a link
+/// that was gone at its end). The request is asked again with its id, and
+/// the door answers the repeat with the answer it kept.
+#[tokio::test]
+async fn node_a_request_whose_answer_was_lost_is_asked_again_and_answered() {
+    let net = MemNet::new(9);
+    let (b, s) = (spec(&net, "b", 0xb2), spec(&net, "s", 0x5e));
+    learn(&s, &b);
+    let armed = Arc::new(AtomicBool::new(false));
+    let lossy = Arc::new(LoseOnce {
+        inner: b.layer.clone(),
+        armed: Arc::clone(&armed),
+    });
+    let mb = Mesh::start(config(&b, lossy, vec![])).await.unwrap();
+    let ms = start(&s, vec![]).await;
+    mb.on_request(9, Arc::new(AnswerLost(Arc::clone(&armed))));
+    let t0 = tokio::time::Instant::now();
+    let got = ms
+        .request(b.dest, &b.kid, 9, b"ping".to_vec(), Duration::from_secs(20))
+        .await;
+    assert_eq!(got.unwrap(), (Status::Ok, b"pong".to_vec()));
+    let asked = ms
+        .metrics_totals()
+        .get(super::fold::TOKEN_ASKED_AGAIN)
+        .copied()
+        .unwrap_or(0);
+    assert!(asked >= 1, "asked again: {:?}", ms.metrics_totals());
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    ms.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
 /// A link layer whose sends can be made to hang for ever.
 struct Stall {
     inner: Arc<MemLink>,
@@ -827,6 +906,131 @@ async fn node_shutdown_returns_within_its_deadline_with_links_up_and_a_send_bloc
     ma.shutdown(Duration::from_millis(400)).await;
     assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
     mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a task that does not end when the node is told to stop, so
+/// every shutdown runs out its deadline (CIRISServer#1085: a host's 5 s stop
+/// always took 5 s). Two linked nodes, idle: every task ends by itself, well
+/// inside the deadline, and none is aborted.
+#[tokio::test]
+async fn node_an_idle_linked_node_stops_with_every_task_ended_before_its_deadline() {
+    let net = MemNet::new(8);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let ma = start(&a, vec![b.dest]).await;
+    let mb = start(&b, vec![]).await;
+    eventually("attributed", || async {
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let t0 = tokio::time::Instant::now();
+    let left = ma.shutdown_report(Duration::from_secs(3)).await;
+    let took = t0.elapsed();
+    assert!(left.is_empty(), "still running at the deadline: {left:?}");
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    let left = mb.shutdown_report(Duration::from_secs(3)).await;
+    assert!(left.is_empty(), "still running at the deadline: {left:?}");
+}
+
+/// Would catch a session that walks a slow store to its end before it takes
+/// the peer's frames (a phone that never got the rows it asked for: its
+/// inbound queue filled behind the walk). B's store answers each feed page
+/// slowly and holds many rows, so B's walk toward A takes seconds; a row A
+/// writes meanwhile is offered, wanted and held at B long before the walk ends.
+#[tokio::test]
+async fn node_a_slow_walk_still_takes_the_peers_frames_between_pages() {
+    let net = MemNet::new(10);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    for i in 0..1_280u32 {
+        b.store
+            .put(Arc::from(format!("walk-{i}").as_bytes()), None)
+            .await
+            .unwrap();
+    }
+    b.store.set_feed_delay_ms(400);
+    let ma = start(&a, vec![b.dest]).await;
+    let mb = start(&b, vec![]).await;
+    eventually("attributed", || async {
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+    })
+    .await;
+    // B's walk of its 1,280 rows, 64 a page at 400 ms a page, takes about 8 s.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let t0 = tokio::time::Instant::now();
+    put(&a, &ma, b"while-b-walks").await;
+    let mut held = false;
+    while t0.elapsed() < Duration::from_secs(3) {
+        if holds(&b, b"while-b-walks").await {
+            held = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        held,
+        "B took A's row only after its walk: {:?}",
+        mb.metrics_totals()
+    );
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a node that is not a serve seat walking its store for several
+/// peers at once (a phone held at more than a core by walks toward its three
+/// seats): its sessions read one page at a time across the node, and a
+/// session that finds another walking waits its turn (counted).
+#[tokio::test]
+async fn node_a_non_seat_node_walks_for_one_peer_at_a_time() {
+    let net = MemNet::new(11);
+    let (a, b, c) = (
+        spec(&net, "a", 0xa1),
+        spec(&net, "b", 0xb2),
+        spec(&net, "c", 0xc3),
+    );
+    for (x, y) in [(&a, &b), (&b, &a), (&a, &c), (&c, &a)] {
+        learn(x, y);
+    }
+    for i in 0..640u32 {
+        a.store
+            .put(Arc::from(format!("walk-{i}").as_bytes()), None)
+            .await
+            .unwrap();
+    }
+    a.store.set_feed_delay_ms(100);
+    let ma = start(&a, vec![b.dest, c.dest]).await;
+    let mb = start(&b, vec![]).await;
+    let mc = start(&c, vec![]).await;
+    eventually("both linked", || async {
+        ma.knows_peer(&b.me) && ma.knows_peer(&c.me)
+    })
+    .await;
+    // Paced, the two walks still end: every row reaches both peers.
+    eventually("both hold the last row", || async {
+        holds(&b, b"walk-639").await && holds(&c, b"walk-639").await
+    })
+    .await;
+    assert_eq!(
+        a.store.max_concurrent_feed_reads(),
+        1,
+        "two walks read pages at once"
+    );
+    let busy = ma
+        .metrics_totals()
+        .get(crate::mesh::driver::TOKEN_WALK_GATE_BUSY)
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        busy >= 1,
+        "a session waited its turn: {:?}",
+        ma.metrics_totals()
+    );
+    for m in [ma, mb, mc] {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
 }
 
 /// Would catch `admitted()` that never bumps, or a host write that waits for

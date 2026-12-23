@@ -1143,8 +1143,8 @@ where
 /// CIRISEdge#1128, the store's half: a file-tree manifest row on three REAL
 /// persist adapters (persist 63). A signed the row and keeps its manifest
 /// blob; B and C hold the row and not the blob. Every read the wire's
-/// linked-peer candidate scan makes is answered so the scan carries the pull:
-/// `holders_of` lists nobody (a tree row has no `file:v1` receipts), B's
+/// pull makes is answered: `holders_of` lists A, which signed that it holds the
+/// blob when it stored it (persist 63.4; it listed nobody before), B's
 /// `blob_plan` is `Ready` at the manifest digest (it answered `bytes_in_row`
 /// for a manifest of at most 16 KiB before), and B's `may_serve_blob` puts
 /// both linked peers in the row's audience. A node holding the row and not
@@ -1186,9 +1186,10 @@ async fn tree_row_store_witness() {
     for (n, s) in [("B", &w.b.store), ("C", &w.c.store)] {
         assert!(presented_as_file(s, &w.row).await, "{n}: a file row");
         assert_eq!(s.blob_plan(&w.row).await.unwrap(), head, "{n}'s plan");
-        assert!(
-            !matches!(s.holders_of(&w.row).await, Ok(Holders::Peers(ref l)) if !l.is_empty()),
-            "{n}: the store lists no holder of a tree row"
+        assert_eq!(
+            s.holders_of(&w.row).await.unwrap(),
+            Holders::Peers(vec![pa.clone()]),
+            "{n}: the one that signed for the bytes"
         );
         assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![false], "{n}");
     }

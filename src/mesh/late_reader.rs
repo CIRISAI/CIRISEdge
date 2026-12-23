@@ -371,20 +371,47 @@ pub async fn run(
                 if !alive {
                     wakes.clear();
                 }
-                // Changes close together share one pass.
-                if let Some(at) = last {
-                    tokio::time::sleep_until(at + gap).await;
+                // Changes close together share one pass. The wait and the
+                // pass both end at a stop: a node told to stop does not sit
+                // out a gap or a store read first.
+                let gap_then_pass = async {
+                    if let Some(at) = last {
+                        tokio::time::sleep_until(at + gap).await;
+                    }
+                    for w in &mut wakes {
+                        w.borrow_and_update();
+                    }
+                    reader.pass().await;
+                };
+                if !until_stopped(&mut shutdown, gap_then_pass).await {
+                    return;
                 }
-                for w in &mut wakes {
-                    w.borrow_and_update();
-                }
-                reader.pass().await;
                 last = Some(tokio::time::Instant::now());
             }
             () = crate::mesh::pressure::tick_unless_quiet(&mut tick, &quiet) => {
-                reader.pass().await;
+                if !until_stopped(&mut shutdown, reader.pass()).await {
+                    return;
+                }
                 last = Some(tokio::time::Instant::now());
             }
+        }
+    }
+}
+
+/// Run `work` unless the node is told to stop first: `true` when it ran to
+/// its end, `false` on a stop (the work is dropped).
+async fn until_stopped(
+    shutdown: &mut watch::Receiver<bool>,
+    work: impl std::future::Future<Output = ()>,
+) -> bool {
+    if *shutdown.borrow() {
+        return false;
+    }
+    tokio::select! {
+        () = work => true,
+        r = shutdown.wait_for(|s| *s) => {
+            let _ = r;
+            false
         }
     }
 }

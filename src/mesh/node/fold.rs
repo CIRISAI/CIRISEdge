@@ -60,6 +60,25 @@ pub const TOKEN_SUPERSEDED: &str = "mesh_link_superseded";
 /// Count: a request this node sent was signed again for the live link to its
 /// destination, because the link it went out on closed before its answer.
 pub const TOKEN_REISSUED: &str = "mesh_request_reissued";
+/// A request with no answer yet was signed again for the live link to its
+/// target and sent again with its id: an answer the far end gave on a link
+/// that is gone at its end comes back on this one (the door answers a repeat
+/// of an answered request with its answer).
+pub const TOKEN_ASKED_AGAIN: &str = "mesh_request_asked_again";
+/// The first wait before a request with no answer is asked again, in
+/// milliseconds; each later wait doubles, up to [`ASK_AGAIN_MAX_MS`].
+pub const ASK_AGAIN_FIRST_MS: u64 = 3_000;
+/// The longest wait between two asks of one request, in milliseconds.
+pub const ASK_AGAIN_MAX_MS: u64 = 24_000;
+
+/// Ask the outstanding request `id` again: re-signed for the live link to its
+/// target (the one it went on, if that is still the one) and sent with its id.
+pub(super) async fn ask_again(sh: &Arc<Shared>, id: [u8; 16]) {
+    let Some(a) = sh.lock().asked.get(&id).cloned() else {
+        return;
+    };
+    reissue_one(sh, a.link, None, id, &a, true).await;
+}
 /// Count: a request's link closed before its answer and no live link to its
 /// destination was keyed: it waits for its own deadline.
 pub const TOKEN_REISSUE_NO_LINK: &str = "mesh_request_reissue_no_link";
@@ -336,7 +355,7 @@ fn spawn_reissue(
     let sh2 = Arc::clone(sh);
     sh.spawn(async move {
         for (id, a) in asked {
-            reissue_one(&sh2, origin, to, id, &a).await;
+            reissue_one(&sh2, origin, to, id, &a, false).await;
         }
     });
 }
@@ -347,6 +366,7 @@ async fn reissue_one(
     to: Option<LinkHandle>,
     id: [u8; 16],
     a: &Asked,
+    again: bool,
 ) {
     let heir = match to {
         Some(on) => {
@@ -393,6 +413,8 @@ async fn reissue_one(
         }
         match g.asked.get_mut(&id) {
             Some(e) if e.link != heir_link => e.link = heir_link,
+            // Asked again with no answer: the same link is sent to again.
+            Some(_) if again => {}
             _ => return,
         }
     }
@@ -402,7 +424,17 @@ async fn reissue_one(
         show_pairing_code(sh, heir_link);
     }
     if out.send(frame).await.is_ok() {
-        sh.rec.count(TOKEN_REISSUED, Scope::Link(heir_link));
+        sh.rec.count(
+            if again {
+                TOKEN_ASKED_AGAIN
+            } else {
+                TOKEN_REISSUED
+            },
+            Scope::Link(heir_link),
+        );
+        if again {
+            tracing::debug!(link = heir_link.0, "request: no answer yet; asked again");
+        }
     } else {
         sh.rec.count(TOKEN_REISSUE_NO_LINK, Scope::Link(origin));
     }

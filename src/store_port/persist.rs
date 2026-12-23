@@ -3749,6 +3749,8 @@ mod store_port_persist_tests {
             uncounted: vec![EngineRowId([5; 32])],
             cited_other: vec![EngineRowId([9; 32])],
             lacks: vec![EngineRowId([8; 32]), EngineRowId([7; 32])],
+            // Pending bundles are sent to nobody yet (#1188).
+            ..AccordSet::default()
         };
         let other = AtomicU64::new(0);
         let unc = AtomicU64::new(0);

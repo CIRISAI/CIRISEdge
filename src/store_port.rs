@@ -674,6 +674,10 @@ pub enum BlobWait {
     OwnReceiptPending,
     /// A file row is not held yet: ask again when it lands.
     Row,
+    /// The bytes are held, but under no row whose audience contains this
+    /// row's: ask again once they are received under such a row (Kernel
+    /// 0.9.0). A wait on the store's mark, as [`Self::Row`] is.
+    CustodyNotForAudience,
 }
 
 impl BlobWait {
@@ -683,6 +687,7 @@ impl BlobWait {
         match self {
             Self::OwnReceiptPending => "own_receipt_pending",
             Self::Row => "wait_row",
+            Self::CustodyNotForAudience => "custody_not_for_audience",
         }
     }
 }

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""CIRISEdge shaped tier, edge 47.5.4: a deterministic model.
+"""CIRISEdge shaped tier, edge 47.7.0: a deterministic model.
 
 Run with ``python3 -I tools/models/transport_tiers.py``. Standard library only;
 no network, no cargo, no files written, no random draws: every figure is
 closed-form, so two runs print the same bytes.
 
 The document that reads these tables is ``FSD/TRANSPORT_TIERS_MODEL.md``
-(revision for edge 47.5.4, 2026-12-20; T4, the seat split, is new). Every constant below is copied from
+(revision for edge 47.7.0, 2026-12-23; T5, the contact reserve, is new). Every constant below is copied from
 the code, with the source constant named beside it. To re-pin a constant,
 change it here, run the script, and paste the output into the document.
 
@@ -44,6 +44,9 @@ DEFAULT_RHO_MILLI = 500          # src/mesh/shape/mod.rs DEFAULT_RHO_MILLI
 DEFAULT_WINDOW_S = 600           # src/mesh/shape/mod.rs DEFAULT_WINDOW_S
 CELLULAR_WINDOW_S = 3_600        # src/mesh/shape/mod.rs CELLULAR_WINDOW_S
 CONTACT_RUN_MAX = 3              # src/mesh/shape/mod.rs CONTACT_RUN_MAX
+CONTACT_RESERVE_CELLS = 256      # src/mesh/shape/mod.rs CONTACT_RESERVE_CELLS
+CONTACT_RESERVE_SHARE = 5        # src/mesh/shape/mod.rs CONTACT_RESERVE_SHARE: at most one cell in this many of the budget
+SIGNED_ROW_BYTES = 4_900         # a hybrid-signed key-plane row, mean, measured 2026-12-23
 DEFAULT_MAX_LINKS = 8            # src/mesh/shape/book.rs DEFAULT_MAX_LINKS (seat links inside, from 47.5.4)
 SEAT_SHARE_MAX = 4               # src/mesh/shape/book.rs SEAT_SHARE_MAX: a seat's seat links, at most
 NON_SEAT_FLOOR = DEFAULT_MAX_LINKS - SEAT_SHARE_MAX   # the non-seat share never falls below this
@@ -298,14 +301,44 @@ def section_split() -> None:
           "relay on it is still served; the referral to a peer with free slots is CIRISEdge#1108")
 
 
+def contact_reserve(rate: int, window_s: int) -> int:
+    """shaper.rs Agreement::contact_reserve: the budget's cells sync leaves to contact."""
+    return min(CONTACT_RESERVE_CELLS, reach_cells(rate, window_s) // CONTACT_RESERVE_SHARE)
+
+
+def section_long_sync() -> None:
+    h2("T5 a long sync and a message behind it: the sync spends its allowance at the full cell rate, then waits for the window")
+    row = cells_for(SIGNED_ROW_BYTES)
+    rows = []
+    for name, rate, w in CLASSES:
+        reach, l = reach_cells(rate, w), lam(rate)
+        keep = contact_reserve(rate, w)
+        rows.append([
+            name,
+            f"{reach:,}",
+            fmt_s(reach / l),
+            fmt_s(w - reach / l),
+            f"{keep}",
+            f"{keep // row}",
+            fmt_s(row / l),
+            f"{(reach - keep) // row:,}",
+            f"{(reach - keep) / row / w * 3600:,.0f}",
+        ])
+    table(["class", "budget cells/W", "spent after", "then silent for", "kept for contact",
+           "= messages/W", "a message's wait", "sync rows/W", "sync rows/h"], rows)
+    print(f"a message and a sync row are {SIGNED_ROW_BYTES:,} B = {row} cells. Without the reserve a message that "
+          "comes once the budget is spent waits out the silent time; with it, its own cells")
+
+
 def main() -> None:
     self_check()
-    print("CIRISEdge shaped tier, edge 47.5.4 (model revision 2026-12-20); closed-form, no random draws")
+    print("CIRISEdge shaped tier, edge 47.7.0 (model revision 2026-12-23); closed-form, no random draws")
     section_constants()
     section_schedule()
     section_latency()
     section_cost()
     section_split()
+    section_long_sync()
 
 
 if __name__ == "__main__":

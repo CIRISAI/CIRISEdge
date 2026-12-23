@@ -129,10 +129,20 @@ pub struct RnsConfig {
     pub listen: Vec<SocketAddr>,
     /// TCP client interfaces to connect out on.
     pub bootstrap: Vec<SocketAddr>,
+    /// WebSocket servers to listen on, so browser and WASM nodes can reach this
+    /// one. **Empty by default**: a node accepts WebSocket peers only where its
+    /// host says. Plain `ws://`; for `wss://` see
+    /// [`InterfaceConfig::WebSocketServer`], which also takes the per-source
+    /// limit a listener behind a proxy needs.
+    pub listen_ws: Vec<SocketAddr>,
+    /// WebSocket servers to dial, as `ws://` or `wss://` URLs. Empty by
+    /// default. One aimed at the local network needs the user's consent
+    /// ([`Self::local_network`]), as a TCP one does.
+    pub bootstrap_ws: Vec<String>,
     /// Every other interface: UDP, auto-discovery, a local instance, RNode,
     /// serial, KISS, AX.25 KISS, a pipe, I2P, and TCP with its transit and
-    /// IFAC options. `listen` and `bootstrap` are conveniences that expand
-    /// to plain TCP entries ahead of these.
+    /// IFAC options. `listen`, `bootstrap`, `listen_ws` and `bootstrap_ws`
+    /// are conveniences that expand to plain entries ahead of these.
     pub interfaces: Vec<InterfaceConfig>,
     /// A link with no traffic for this long is closed. Default 900 s.
     ///
@@ -171,8 +181,11 @@ pub struct RnsConfig {
     pub layer_max_links: usize,
     /// Router port mapping (leviculum#101, NAT gap 1). **OFF by default**.
     /// When on, leviculum asks the router (PCP, then NAT-PMP, then UPnP-IGD)
-    /// to forward this node's TCP server ports and the direct-link
-    /// facilitator's UDP port, renews them, and deletes them on a clean stop.
+    /// to forward this node's TCP and WebSocket server ports and the
+    /// direct-link facilitator's UDP port, renews them, and deletes them on a
+    /// clean stop. With [`Self::direct`] set it also asks for a port for each
+    /// direct link, for as long as that link lives: a peer can then dial in
+    /// where a punch alone fails and the link would stay on the relay.
     /// It opens ports on the user's router, so the host turns it on only
     /// after the user said yes (docs/PORT_MAPPING.md). Edge always passes it
     /// to the builder, so a leviculum config file cannot turn it on behind
@@ -283,6 +296,86 @@ impl PortMappingGauges {
     }
 }
 
+/// How this node's direct-link attempts ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirectOutcomeCounts {
+    /// The link moved onto the direct path.
+    pub established: u64,
+    /// No punch got through on either side: the link stayed on the relay.
+    pub punch_failed: u64,
+    /// The peer went quiet partway.
+    pub timed_out: u64,
+    /// The peer refused.
+    pub refused: u64,
+    /// The facilitator never answered this node's probe.
+    pub probe_failed: u64,
+    /// The punch went through and the link still fell back to the relay.
+    pub fell_back: u64,
+    /// The peer's crossing proposal ran instead.
+    pub superseded: u64,
+    /// A direct path that worked was later lost.
+    pub lost: u64,
+}
+
+impl From<leviculum_core::direct_link::OutcomeCounts> for DirectOutcomeCounts {
+    fn from(c: leviculum_core::direct_link::OutcomeCounts) -> Self {
+        Self {
+            established: c.established,
+            punch_failed: c.punch_failed,
+            timed_out: c.timed_out,
+            refused: c.refused,
+            probe_failed: c.probe_failed,
+            fell_back: c.fell_back,
+            superseded: c.superseded,
+            lost: c.lost,
+        }
+    }
+}
+
+/// The router's part in this node's direct links. All zero while
+/// [`RnsConfig::port_mapping`] is off, except the peer's side.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirectRouterCounts {
+    /// This node asks its router for a port per direct link.
+    pub enabled: bool,
+    /// Direct links it asked for.
+    pub attempts: u64,
+    /// Ports granted, by any method.
+    pub mapped: u64,
+    /// No router answered.
+    pub no_gateway: u64,
+    /// The router said no.
+    pub refused: u64,
+    /// The router is itself behind another NAT, so a port there opens nothing.
+    pub cgnat: u64,
+    /// The router answered after the attempt had moved on.
+    pub late: u64,
+    /// Ports held now (a gauge).
+    pub held: u64,
+    /// Attempts whose peer could be dialled straight in.
+    pub peer_reachable: u64,
+    /// Direct paths that settled on a peer's dialled-in address.
+    pub path_on_reachable: u64,
+}
+
+/// Direct links as [`RnsLink::direct_links`] reports them: classes and counts,
+/// never an address. What a host reads to see which networks keep links on the
+/// relay.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirectLinkGauges {
+    /// This node's NAT as its newest probe saw it (leviculum's class names:
+    /// `"no-nat"`, `"endpoint-independent"`, `"endpoint-dependent"`, or
+    /// `"unknown-..."` with the reason). `None` before a probe.
+    pub nat: Option<&'static str>,
+    /// Every attempt since the node was built.
+    pub total: DirectOutcomeCounts,
+    /// The same by this node's NAT class at the attempt; `"unprobed"` for one
+    /// that ended before its probe reported.
+    pub by_nat: std::collections::BTreeMap<&'static str, DirectOutcomeCounts>,
+    /// The router's part.
+    pub router: DirectRouterCounts,
+}
+
 /// Direct-link settings handed to leviculum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RnsDirectConfig {
@@ -292,6 +385,17 @@ pub struct RnsDirectConfig {
     pub facilitator: Option<String>,
     /// A second observer (`host:port`) to classify this node's NAT.
     pub facilitator2: Option<String>,
+    /// More facilitators (`host:port`), asked in turn when the ones before them
+    /// are silent. With a second seat here a direct link no longer hangs on one
+    /// host answering, and the one after the first that answers also says what
+    /// this node's NAT looks like from another address. leviculum asks at most
+    /// four in all.
+    pub facilitators: Vec<String>,
+    /// Observers (`host:port`) asked beside the facilitator, only to classify
+    /// this node's NAT. Best at IPs of their own: two ports of one host cannot
+    /// see a NAT that maps by address. Each sees this node's address, so name
+    /// only nodes whose owner delegation carries `infra:serve` (#1113).
+    pub observers: Vec<String>,
     /// Serve a facilitator on this UDP port (a seat does).
     pub serve_facilitator: Option<u16>,
     /// Also answer probes on the next port.
@@ -306,6 +410,8 @@ impl Default for RnsDirectConfig {
         Self {
             facilitator: None,
             facilitator2: None,
+            facilitators: Vec::new(),
+            observers: Vec::new(),
             serve_facilitator: None,
             serve_second_port: false,
             accept: true,
@@ -400,7 +506,7 @@ pub struct SeatBootstrap {
 
 impl RnsConfig {
     /// Every interface the node runs, in order: the `listen` servers, the
-    /// `bootstrap` clients, then `interfaces`.
+    /// `bootstrap` clients, the same two over WebSocket, then `interfaces`.
     #[must_use]
     pub fn all_interfaces(&self) -> Vec<InterfaceConfig> {
         let mut v: Vec<InterfaceConfig> = self
@@ -417,6 +523,25 @@ impl RnsConfig {
             transit: None,
             ifac: None,
         }));
+        v.extend(
+            self.listen_ws
+                .iter()
+                .map(|a| InterfaceConfig::WebSocketServer {
+                    listen: *a,
+                    transit: None,
+                    ifac: None,
+                    max_per_source: None,
+                }),
+        );
+        v.extend(
+            self.bootstrap_ws
+                .iter()
+                .map(|u| InterfaceConfig::WebSocketClient {
+                    url: u.clone(),
+                    transit: None,
+                    ifac: None,
+                }),
+        );
         v.extend(self.interfaces.iter().cloned());
         v
     }
@@ -531,6 +656,8 @@ impl RnsConfig {
             aspects: aspects.iter().map(|a| (*a).to_owned()).collect(),
             listen: Vec::new(),
             bootstrap: Vec::new(),
+            listen_ws: Vec::new(),
+            bootstrap_ws: Vec::new(),
             interfaces: Vec::new(),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             dial_timeout_with_path: Duration::from_secs(30),
@@ -900,13 +1027,15 @@ struct HintIface {
 #[derive(Default)]
 struct HintIfaces {
     by_addr: HashMap<HintAddr, HintIface>,
+    /// Addresses being dialled now, one dial at a time each.
+    opening: HashMap<HintAddr, Arc<tokio::sync::Mutex<()>>>,
     next: u64,
 }
 
 struct Inner {
     node: ReticulumNode,
     /// What the node was built with toward the local network.
-    local: consent::Built,
+    local: Mutex<consent::Built>,
     /// Interfaces attached at run time for contact codes' hints.
     hints: Mutex<HintIfaces>,
     /// The TCP targets the node was built with: a hint to one is held already.
@@ -928,6 +1057,9 @@ struct Inner {
     limits: LayerLimits,
     idle: Duration,
     counters: AtomicCounters,
+    /// How often the router had answered too late when a direct link last
+    /// failed: more since then means the next try has its answer.
+    router_late: AtomicU64,
     /// Test seam: drop `LinkClosed` events, as a full control plane would.
     swallow_closed: AtomicBool,
     /// Test seam: wait this many milliseconds before each fragment, to make
@@ -1124,7 +1256,7 @@ impl RnsLink {
 
         let (tx, rx) = mpsc::channel(EVENT_CAPACITY);
         let (dgram_tx, dgram_rx) = mpsc::channel(RNS_DATAGRAM_QUEUE);
-        let local = consent::Built::of(&config);
+        let local = Mutex::new(consent::Built::of(&config));
         let inner = Arc::new(Inner {
             node,
             local,
@@ -1150,6 +1282,7 @@ impl RnsLink {
             limits,
             idle: config.idle_timeout,
             counters: AtomicCounters::default(),
+            router_late: AtomicU64::new(0),
             swallow_closed: AtomicBool::new(false),
             fragment_delay_ms: AtomicU64::new(0),
             swallow_established: AtomicBool::new(false),
@@ -1265,9 +1398,53 @@ impl RnsLink {
     /// [`LocalNetworkGauges`].
     #[must_use]
     pub fn local_network(&self) -> LocalNetworkGauges {
-        self.inner
-            .local
-            .gauges(self.inner.node.port_mapping_enabled())
+        let built = *lock(&self.inner.local);
+        built.gauges(self.inner.node.port_mapping_enabled())
+    }
+
+    /// Where this node's WebSocket servers listen, a port 0 read as the port
+    /// the system gave. Empty when it runs none.
+    #[must_use]
+    pub fn websocket_listen_addrs(&self) -> Vec<SocketAddr> {
+        self.inner.node.websocket_listen_addrs()
+    }
+
+    /// Turn router port mapping on or off while the node runs, for the switch in
+    /// the user's settings: the listeners' ports and the one each direct link
+    /// asks for, together ([`RnsConfig::port_mapping`]). It holds across
+    /// a suspend and resume; at the next build the config decides
+    /// again, so the host stores the answer too.
+    ///
+    /// Off deletes every port this node opened on the router, now: it returns
+    /// when the router has confirmed the listeners' ones, or after leviculum's
+    /// bound of 12 s. A direct link that came in through its port falls back to
+    /// the relay.
+    ///
+    /// # Errors
+    /// On without the user's consent, given here or recorded before
+    /// ([`InterfaceError::NoLocalNetworkConsent`], feature `"port_mapping"`):
+    /// nothing is changed and no router is asked.
+    ///
+    /// [`InterfaceError::NoLocalNetworkConsent`]: super::link::InterfaceError::NoLocalNetworkConsent
+    pub async fn set_port_mapping(
+        &self,
+        on: bool,
+        consent: LocalNetworkConsent,
+    ) -> Result<(), LinkError> {
+        if on {
+            let mut local = lock(&self.inner.local);
+            local.record(consent);
+            if !local.consent().is_given() {
+                return Err(LinkError::Interface(
+                    super::link::InterfaceError::NoLocalNetworkConsent {
+                        feature: LocalNetworkUse::PortMapping.as_str(),
+                    },
+                ));
+            }
+        }
+        let failed = |e: leviculum_std::Error| LinkError::Layer(e.to_string());
+        self.inner.node.set_punch_port_mapping(on).map_err(failed)?;
+        self.inner.node.set_port_mapping(on).await.map_err(failed)
     }
 
     /// Router port mapping's gauges (leviculum#101): states and counts
@@ -1275,6 +1452,35 @@ impl RnsLink {
     #[must_use]
     pub fn port_mapping(&self) -> PortMappingGauges {
         PortMappingGauges::from_report(&self.inner.node.reachability())
+    }
+
+    /// How this node's direct-link attempts ended, by NAT class, and what the
+    /// router did for them: counts and classes only, never an address.
+    #[must_use]
+    pub fn direct_links(&self) -> DirectLinkGauges {
+        let o = self.inner.node.direct_link_outcomes();
+        let p = self.inner.node.punch_port_mapping_stats();
+        DirectLinkGauges {
+            nat: self.inner.node.nat_report().map(|r| r.mapping.name()),
+            total: o.totals().into(),
+            by_nat: o
+                .by_nat
+                .iter()
+                .map(|(nat, c)| (nat.map_or("unprobed", |n| n.name()), (*c).into()))
+                .collect(),
+            router: DirectRouterCounts {
+                enabled: p.enabled,
+                attempts: p.attempts,
+                mapped: p.mapped_pcp + p.mapped_nat_pmp + p.mapped_upnp,
+                no_gateway: p.no_gateway,
+                refused: p.refused,
+                cgnat: p.cgnat,
+                late: p.late,
+                held: p.held,
+                peer_reachable: p.peer_reachable,
+                path_on_reachable: p.path_on_reachable,
+            },
+        }
     }
 
     /// What the reaper and the event pump counted.
@@ -1352,7 +1558,7 @@ fn node_builder(
         builder = builder.control_channel_capacity(capacity);
     }
     if let Some(d) = &config.direct {
-        builder = builder.direct_link(direct_settings(d));
+        builder = builder.direct_link(direct_settings(d, config.port_mapping));
     }
     let mut shared = iface::Shared::default();
     for i in &all {
@@ -1387,8 +1593,14 @@ fn port_mapping_settings(config: &RnsConfig) -> leviculum_std::port_mapping::Por
     pm
 }
 
-/// Leviculum's direct-link settings from ours.
-fn direct_settings(d: &RnsDirectConfig) -> leviculum_std::direct_link::DirectLinkSettings {
+/// Leviculum's direct-link settings from ours. `map_router` is
+/// [`RnsConfig::port_mapping`]: the user who let this node ask the router for a
+/// port let it ask for one per direct link too, so the peer can dial straight
+/// in where a plain punch fails.
+fn direct_settings(
+    d: &RnsDirectConfig,
+    map_router: bool,
+) -> leviculum_std::direct_link::DirectLinkSettings {
     use leviculum_core::direct_link::ProbeProtocol;
     use leviculum_core::node::DirectLinkPolicy;
     // Non-exhaustive: start from the default and set the fields.
@@ -1403,9 +1615,23 @@ fn direct_settings(d: &RnsDirectConfig) -> leviculum_std::direct_link::DirectLin
     st.facilitator_port = d.serve_facilitator;
     st.facilitator2.clone_from(&d.facilitator2);
     st.protocol2 = ProbeProtocol::Rnsp;
+    if !d.facilitators.is_empty() {
+        // The order they are asked in: another host before the first one's
+        // second port, which is silent when the first is.
+        st.facilitators = d
+            .facilitator
+            .iter()
+            .chain(&d.facilitators)
+            .chain(&d.facilitator2)
+            .cloned()
+            .collect();
+    }
+    st.observers.clone_from(&d.observers);
+    st.observers_protocol = ProbeProtocol::Rnsp;
     st.facilitator_second_port = d.serve_second_port;
     // The probe takes seconds: standing is asked again before an address goes.
     st.confirm_address = true;
+    st.punch_port_mapping = map_router;
     st
 }
 
@@ -1427,6 +1653,26 @@ fn punch_stats(p: leviculum_core::direct_link::PunchCounts) -> super::link::Punc
         knocks: p.knocks,
         sprayed_ports: p.sprayed_ports,
         birthday_sockets: p.birthday_sockets,
+    }
+}
+
+/// Whether a punch that did not get through is worth another try: `Row` on the
+/// evidence the next one will hold (leviculum's `Strategy.tla`).
+///
+/// - One end's NAT picks ports at random and the other's does not (one end
+///   sprayed, the other held sockets, never both on this end): each try is a
+///   draw. With both random the odds are one in ten thousand, so no.
+/// - The router answered after the try had gone on: the next one is told.
+fn missed_or_failed(
+    failure: DirectFailure,
+    punch: leviculum_core::direct_link::PunchCounts,
+    router_was_late: bool,
+) -> DirectFailure {
+    let one_random = (punch.sprayed_ports > 0) != (punch.birthday_sockets > 0);
+    if failure == DirectFailure::PunchFailed && (one_random || router_was_late) {
+        DirectFailure::PunchMissed
+    } else {
+        failure
     }
 }
 
@@ -1522,6 +1768,15 @@ impl Inner {
 
     async fn connect_hint(&self, hint: &HintAddr) -> HintPath {
         self.reap_hint_interfaces();
+        // One dial to an address at a time. A second one meanwhile used to
+        // open its own connection and then put it in the first one's place,
+        // which closed the first under the link just opened over it.
+        let turn = {
+            let mut h = lock(&self.hints);
+            h.opening.retain(|_, t| Arc::strong_count(t) > 1);
+            Arc::clone(h.opening.entry(hint.clone()).or_default())
+        };
+        let _turn = turn.lock().await;
         if lock(&self.hints).by_addr.contains_key(hint) {
             return HintPath::Held;
         }
@@ -1805,7 +2060,9 @@ impl Inner {
                 punch,
                 ..
             } => {
-                let failure = map_failure(failure);
+                let late = self.node.punch_port_mapping_stats().late;
+                let router_was_late = late > self.router_late.swap(late, Ordering::Relaxed);
+                let failure = missed_or_failed(map_failure(failure), punch, router_was_late);
                 self.direct_event(link_id, |link| LinkEvent::DirectFailed {
                     link,
                     failure,

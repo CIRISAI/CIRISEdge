@@ -1,5 +1,64 @@
 # CIRISEdge Release Notes
 
+# v47.7.0: the new network stack, WebSocket, and a phone that keeps up
+
+**The network stack.** Edge moves to leviculum 0.35.0+ciris.4. Two people behind home routers now
+get the best path between them, tried in a fixed order: the same network, then IPv6, then the public
+address, then the techniques a hard NAT needs. Before, all addresses were tried at once and the first
+to answer won, often the way out through the router and back. The order is the one the strategy model
+checks (leviculum `docs/direct_link/Strategy.tla`). What the probes learn is now used: the NAT type
+that servers and live direct peers see, and whether this node can be dialled from outside. A punch
+that fails is tried again soon where the evidence says another try can go otherwise, where it used to
+leave the pair on the relay for an hour. `RnsLink::direct_links()` counts how attempts end by NAT
+class, so a host can see which networks keep links on the relay.
+
+**The user's router is the user's.** A node can ask the router for a port per direct link as well as
+for its listeners, which is what turns many relayed links into direct ones. It does so only on the
+user's yes, given while the node runs or at build, and a no closes every port at once. Every other
+technique is on by default, because none of them changes anything on the router. A server with a
+public address of its own asks nobody. On an iPhone, and on Android outside UPnP, the switch finds no
+router yet (leviculum#125).
+
+**WebSocket.** A node can accept WebSocket peers and dial them (docs/WEBSOCKET.md), so a browser or
+a WASM host has a way in. Nothing listens until the host names an address. A node that itself runs as
+WASM still needs a driver of its own (#1206).
+
+**A phone that keeps up (#1205).** A phone that woke opened several sessions, each walking the whole
+store at once while the rows its owner was waiting for were dropped at a full queue; and its clock
+stood still while it slept, so a fresh request could read as too old. A walk now gives way to the
+peer's frames, one walk runs at a time on a node that is no seat, and the clock is read afresh.
+
+**Shaped links.** A shaped link carries real data in at most half of its cells per ten-minute window.
+A long sync spent all of it in five minutes, and then a contact request or a chat message waited for
+the window to roll. Sync now leaves up to 256 cells of every window to them, so a message leaves
+within seconds. And while a link had nothing left to spend, the other side kept asking for rows that
+were already queued; each copy was queued again and took more than half of the next window. A row now
+waits once. Nothing changes in what an observer sees (FSD/TRANSPORT_TIERS_MODEL.md, T5).
+
+**Calls.** When somebody left a room during a call, the two that stayed could stop hearing each other
+for good. Both committed the removal at once, which forks the call's group, and one of them decides
+such a fork with a further commit. The other waited only two seconds for it, so on a slow network it
+decided too, and from the second round on each named where the other branch had begun and not where
+it was, which decides nothing. The other now waits eight seconds, longer each time, and a commit
+names each branch by its head. Which branch stands is decided as before: by the commit that names
+both, never by a digest, an instant or the order of arrival (CC 5.1).
+
+**The first message after a restart.** A link that stood less than a minute counts as a failed one, and
+the wait before the next dial doubles. It ran from the moment the link died, so a contact who
+restarted a few times was called back after 1, 2, 4, 8, 16, then 32 seconds, and the first message
+waited that long. The wait now runs from when the link came up: dials to one peer stay as far apart as
+before, and a contact whose link outlived the wait is called back after about a second (#1211).
+
+**Persist 63.4.2 and CIRISVerify 26.1.0**, with their store migrations on open. After a restart a node
+goes over what it shares with a peer before it offers what is new, and persist read the room again for
+every message on the way. It reads it once now: with 500 messages in the chat the first message after
+a restart took 10 to 12 seconds on 47.6.3 and takes about 2. The time still grows with the chat
+(#1213).
+
+No wire change. A 47.6 node and a 47.7 node link both ways. Hosts: new arms on `InterfaceConfig`,
+`DirectFailure` and `BlobWait`; `..Default::default()` on a full `RnsDirectConfig` literal; always
+pass the user's own answer to `with_port_mapping`.
+
 # v47.6.3: device lists reach contacts; shaped links you can measure
 
 A person's contacts are now handed that person's device list on the real store. One of the four

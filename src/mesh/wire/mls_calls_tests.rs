@@ -550,6 +550,93 @@ async fn call_two_members_that_realise_one_removal_at_once_end_on_one_branch() {
     assert_ne!(vd.borrow().state, CallGroupState::In);
 }
 
+/// Run `nodes` for `ms` from `from`, a step every 100 ms, with every Commit row
+/// reaching the others `lag` after it was placed. Returns the Commits placed.
+async fn lagged(w: &World, nodes: &[&Node], from: u64, ms: u64, lag: u64) -> usize {
+    let start = call_commits(w, CALL).len();
+    let mut coming: Vec<(u64, usize, [u8; 32])> = Vec::new();
+    // A row a node places itself wakes it as one that arrives does.
+    let mut woken = vec![false; nodes.len()];
+    for at in (from..from + ms).step_by(100) {
+        for (i, n) in nodes.iter().enumerate() {
+            let due: Vec<[u8; 32]> = coming
+                .iter()
+                .filter(|(t, to, _)| *to == i && *t <= at)
+                .map(|(_, _, r)| *r)
+                .collect();
+            coming.retain(|(t, to, _)| !(*to == i && *t <= at));
+            let came = !due.is_empty() || std::mem::take(&mut woken[i]);
+            {
+                let mut hidden = n.store.hidden.lock().unwrap();
+                for r in due {
+                    hidden.remove(&r);
+                }
+            }
+            let before = call_commits(w, CALL).len();
+            if came {
+                n.tick(at).await;
+            } else {
+                n.wire.on_timer(at, NOW).await;
+            }
+            for c in call_commits(w, CALL).into_iter().skip(before) {
+                woken[i] = true;
+                for (j, other) in nodes.iter().enumerate().filter(|(j, _)| *j != i) {
+                    other.store.hidden.lock().unwrap().insert(c.row.0);
+                    coming.push((at + lag, j, c.row.0));
+                }
+            }
+        }
+    }
+    call_commits(w, CALL).len() - start
+}
+
+/// CIRISServer's `stream_leave`: somebody leaves the room during a call, both
+/// that stay commit the removal at once, and every Commit takes longer to
+/// arrive than the others wait for the one that decides. They end on one
+/// branch and hear each other again, whatever the delay.
+///
+/// Would catch: a wait shorter than the delivery, so each decides the other's
+/// decision again and again and the call is silent for good.
+#[tokio::test]
+async fn call_a_fork_ends_where_commits_arrive_later_than_the_others_wait() {
+    // Up to 9 s the wait covers the delivery and one Commit decides. Past it
+    // each side has decided before the other's word comes: then a Commit has
+    // to name where the other branch is by now, and the wait has to grow.
+    for (lag, most) in [
+        (300, 1),
+        (1_500, 3),
+        (3_000, 3),
+        (5_000, 3),
+        (9_000, 3),
+        (15_000, 7),
+        (30_000, 7),
+    ] {
+        let w = world();
+        let (a, va, others) = in_call(&w, &["bob", "carol"]).await;
+        let ((b, vb), (_c, _vc)) = (&others[0], &others[1]);
+        let left = ["alice", "bob"];
+        // Both hold the removal, and neither has the other's Commit.
+        removed(&w, &[&a, b], &left, "carol", 20_000).await;
+        let long = 60_000 + 10 * lag;
+        let commits = lagged(&w, &[&a, b], 20_000, long, lag).await;
+        assert_eq!(
+            va.borrow().epoch,
+            vb.borrow().epoch,
+            "{lag} ms: {commits} Commits and still apart"
+        );
+        let seed = seed_of(&va).unwrap_or_else(|| panic!("{lag} ms: one branch stands"));
+        assert_eq!(seed_of(vb), Some(seed), "{lag} ms: they hear each other");
+        assert_eq!(members_of(&va), vec!["alice", "bob"]);
+        assert!(
+            commits <= most,
+            "{lag} ms: {commits} Commits for one removal"
+        );
+        // And it is over: nobody commits again.
+        let after = lagged(&w, &[&a, b], 20_000 + long, 20_000, lag).await;
+        assert_eq!(after, 0, "{lag} ms: it is over");
+    }
+}
+
 /// Would catch: leaving a call costing the others a Commit, or a member that
 /// comes back (or whose app restarted) waiting for a Welcome it needs not.
 #[tokio::test]

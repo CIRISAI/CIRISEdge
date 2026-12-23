@@ -247,6 +247,11 @@ pub struct MemStore {
     /// of a slow store, computed before what happens next.
     receive_hold: std::sync::atomic::AtomicBool,
     receive_release: tokio::sync::Notify,
+    /// Each feed page waits this long before it answers: a slow store's walk.
+    feed_delay_ms: std::sync::atomic::AtomicU64,
+    /// Feed reads running now, and the most seen at once.
+    feed_reads: std::sync::atomic::AtomicU64,
+    feed_reads_max: std::sync::atomic::AtomicU64,
     rule: IdRule,
     inner: Mutex<Inner>,
     person: Mutex<PersonScript>,
@@ -621,6 +626,31 @@ impl MemStore {
         self.receive_release.notify_waiters();
     }
 
+    /// Make each feed page (`since`, `since_class`) wait `ms` before it
+    /// answers, as a slow store's walk does.
+    pub fn set_feed_delay_ms(&self, ms: u64) {
+        self.feed_delay_ms
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The most feed reads (`since`, `since_class`) seen running at once.
+    pub fn max_concurrent_feed_reads(&self) -> u64 {
+        self.feed_reads_max
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Wait out the feed delay, counting this read among those running.
+    async fn feed_read_waits(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = self.feed_reads.fetch_add(1, Relaxed) + 1;
+        self.feed_reads_max.fetch_max(now, Relaxed);
+        let delay = self.feed_delay_ms.load(Relaxed);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        self.feed_reads.fetch_sub(1, Relaxed);
+    }
+
     /// An empty store that derives ids by `rule`, its clock at 0.
     pub fn new(rule: IdRule) -> Self {
         Self {
@@ -630,6 +660,9 @@ impl MemStore {
             refuse_peer_gets: std::sync::atomic::AtomicBool::new(false),
             receive_hold: std::sync::atomic::AtomicBool::new(false),
             receive_release: tokio::sync::Notify::new(),
+            feed_delay_ms: std::sync::atomic::AtomicU64::new(0),
+            feed_reads: std::sync::atomic::AtomicU64::new(0),
+            feed_reads_max: std::sync::atomic::AtomicU64::new(0),
             rule,
             person: Mutex::new(PersonScript::default()),
             mls: std::sync::OnceLock::new(),
@@ -1466,6 +1499,7 @@ impl StorePort for MemStore {
 
     async fn since(&self, cursor: Option<Cursor>, limit: usize) -> Result<Page, PortError> {
         use std::ops::Bound::{Excluded, Unbounded};
+        self.feed_read_waits().await;
         let g = self.lock();
         let lower = cursor.map_or(Unbounded, Excluded);
         let mut it = g.feed.range((lower, Unbounded)).map(|(_, v)| v.clone());
@@ -1481,6 +1515,7 @@ impl StorePort for MemStore {
         limit: usize,
     ) -> Result<Page, PortError> {
         use std::ops::Bound::{Excluded, Unbounded};
+        self.feed_read_waits().await;
         if self
             .class_feed_off
             .load(std::sync::atomic::Ordering::SeqCst)

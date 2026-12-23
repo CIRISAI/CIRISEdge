@@ -51,6 +51,10 @@ use crate::store_port::{MayShow, OwnDeviceList, PeerRef, PutOutcome, RowId};
 
 /// The least time between two readings after store changes, in milliseconds.
 const READ_GAP_MS: u64 = 2_000;
+/// The least time between two re-readings, after store changes, of what the
+/// linked peers owed nothing so far are owed, in milliseconds: a contact
+/// accepted after its link came up is owed the list from then on.
+const OWED_REREAD_GAP_MS: u64 = 15_000;
 /// The least time between two readings of what is lacking, in milliseconds.
 const LACKING_GAP_MS: u64 = 30_000;
 /// Linked peers read before a pause.
@@ -164,6 +168,12 @@ impl RequestHandler for NoticeHandler {
 }
 
 /// The newest attributed identity link to each peer.
+/// The last eight characters of a reference: enough to match log lines.
+fn short(p: &PeerRef) -> String {
+    let n = p.0.chars().count();
+    p.0.chars().skip(n.saturating_sub(8)).collect()
+}
+
 fn linked(sh: &Shared) -> HashMap<PeerRef, LinkHandle> {
     let g = sh.lock();
     let mut out: HashMap<PeerRef, (u64, LinkHandle)> = HashMap::new();
@@ -292,6 +302,12 @@ async fn run_ask(sh: &Arc<Shared>, s: Start) -> End {
             after: t.r.after,
         });
         let answer = request_to(sh, s.link, &s.peer, dl::DEVICE_LIST_KIND, ask).await;
+        tracing::debug!(
+            peer = %short(&s.peer),
+            person = %short(&s.person),
+            answered = matches!(answer, Ok((Status::Ok, _))),
+            "device list: asked for a list"
+        );
         let body = match answer {
             Ok((Status::Ok, body)) => body,
             Ok((Status::Refused(name), _)) if name == NO_HANDLER => {
@@ -334,6 +350,11 @@ async fn run_ask(sh: &Arc<Shared>, s: Start) -> End {
         }
         if let Some(kept) = kept {
             sh.rec.count(TOKEN_TAKEN, Scope::Node);
+            tracing::info!(
+                peer = %short(&s.peer),
+                person = %short(&s.person),
+                "device list: a person's list was taken"
+            );
             return End::Done {
                 list: t.r.list,
                 kept,
@@ -416,6 +437,11 @@ pub(super) async fn ask_loop(
             (dirty, read_at) = (false, now + LACKING_GAP_MS);
             match sh.store.device_lists_missing().await {
                 Ok(missing) => {
+                    tracing::debug!(
+                        persons = missing.len(),
+                        rows = missing.iter().map(|m| m.rows.len()).sum::<usize>(),
+                        "device list: what this node lacks, read"
+                    );
                     book.set_missing(&missing, now);
                     if !book.lacks() {
                         unnamed.clear();
@@ -478,6 +504,12 @@ pub(super) async fn ask_loop(
                 // does not.
                 let names = tie(&sh, &mut book, &n.peer, since(zero)).await;
                 let tied = names.contains(&n.person.0);
+                tracing::debug!(
+                    peer = %short(&n.peer),
+                    person = %short(&n.person),
+                    tied,
+                    "device list: a notice came"
+                );
                 book.notice_of(&n.peer, &n.person, tied, n.list, since(zero));
             }
             Some((id, end)) = done.recv() => book.end(id, end, since(zero)),
@@ -520,6 +552,9 @@ pub(super) async fn notice_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<b
     // Peers whose `device_list_owed` is to be read, and no sooner than.
     let (mut to_read, mut owed_at, mut fails) = (VecDeque::<PeerRef>::new(), 0u64, 0u32);
     let mut relink = true;
+    // A re-read of the peers owed nothing so far: wanted after a store change,
+    // and no sooner than `reread_at`.
+    let (mut reread_wanted, mut reread_at) = (false, 0u64);
     loop {
         if !awake(&mut quiet, &mut shutdown).await {
             return;
@@ -529,7 +564,14 @@ pub(super) async fn notice_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<b
             (dirty, read_at) = (false, now + READ_GAP_MS);
             match sh.store.own_device_list().await {
                 Ok(new) => {
+                    // The list may be the same while what a peer is owed is
+                    // not (a contact accepted): read again, at the gap.
+                    reread_wanted |= new == own && own.is_some();
                     if new != own {
+                        tracing::debug!(
+                            person = %new.as_ref().map_or_else(|| "none".into(), |o| short(&o.person)),
+                            "device list: this node's person and list read anew"
+                        );
                         own = new;
                         to_read.clear();
                         if own.is_some() {
@@ -542,6 +584,15 @@ pub(super) async fn notice_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<b
                     }
                 }
                 Err(_) => sh.rec.count(dl::TOKEN_UNAVAILABLE, Scope::Node),
+            }
+        }
+        if reread_wanted && own.is_some() && now >= reread_at {
+            (reread_wanted, reread_at) = (false, now + OWED_REREAD_GAP_MS);
+            let waiting: HashSet<PeerRef> = to_read.iter().cloned().collect();
+            for (p, t) in &peers {
+                if t.list.is_none() && !t.stopped && !t.running && !waiting.contains(p) {
+                    to_read.push_back(p.clone());
+                }
             }
         }
         if std::mem::take(&mut relink) {
@@ -591,6 +642,11 @@ pub(super) async fn notice_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<b
                     break;
                 };
                 fails = 0;
+                tracing::debug!(
+                    peer = %short(&peer),
+                    owed = rows.len(),
+                    "device list: what a linked peer is owed, read"
+                );
                 if !rows.is_empty() {
                     (t.due_ms, t.tries) = (Some(now), 0);
                     t.list = dl::list_hash(sh.store.as_ref(), &rows).await.ok();
@@ -610,6 +666,7 @@ pub(super) async fn notice_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<b
                 t.tries += 1;
                 running += 1;
                 sh.rec.count(TOKEN_NOTICE_SENT, Scope::Node);
+                tracing::debug!(peer = %short(peer), "device list: a notice is sent");
                 let (sh2, done_tx) = (Arc::clone(&sh), done_tx.clone());
                 let (peer, link, body) =
                     (peer.clone(), t.link, dl::encode_notice(&o.person, t.list));
@@ -637,6 +694,7 @@ pub(super) async fn notice_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<b
             dirty.then_some(read_at),
             (own.is_some() && !to_read.is_empty()).then_some(owed_at),
             next,
+            reread_wanted.then_some(reread_at),
         ];
         tokio::select! {
             r = shutdown.changed() => if r.is_err() { return },

@@ -23,6 +23,10 @@ pub enum ConsentReason {
     /// The user started a discovery on the local network themselves (for
     /// example, scanning for a local service).
     UserStartedDiscovery,
+    /// The operator who installed this node as a server chose it: a server is
+    /// there to be reached, and its operator can turn it off. Never for a
+    /// node on a person's own device, which asks that person.
+    ServerInstall,
 }
 
 impl ConsentReason {
@@ -32,6 +36,7 @@ impl ConsentReason {
         match self {
             Self::PortMappingOptIn => "port_mapping_opt_in",
             Self::UserStartedDiscovery => "user_started_discovery",
+            Self::ServerInstall => "server_install",
         }
     }
 }
@@ -215,6 +220,18 @@ impl Built {
             }
         }
         b
+    }
+
+    /// The user said yes while the node runs. A no takes nothing back here: it
+    /// turns the one feature off, and the consent may be for another.
+    pub(super) fn record(&mut self, consent: LocalNetworkConsent) {
+        if consent.is_given() {
+            self.consent = consent;
+        }
+    }
+
+    pub(super) const fn consent(self) -> LocalNetworkConsent {
+        self.consent
     }
 
     pub(super) fn gauges(self, port_mapping: bool) -> LocalNetworkGauges {

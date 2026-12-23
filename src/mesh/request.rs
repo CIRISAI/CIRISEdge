@@ -346,6 +346,9 @@ pub struct RequestDoor {
     /// Orphans a new request from the same key replaced, for the host to
     /// release ([`Self::take_replaced`]).
     replaced: Vec<[u8; 16]>,
+    /// Requests replaced because the same key proved a new one on another
+    /// link while theirs were not yet known closed, since last taken.
+    stale_replaced: u64,
 }
 
 /// Charge one request to `key` in `window`. Returns false when the key is
@@ -465,6 +468,7 @@ impl RequestDoor {
             pending: HashMap::new(),
             answered: HashMap::new(),
             replaced: Vec::new(),
+            stale_replaced: 0,
         }
     }
 
@@ -606,12 +610,26 @@ impl RequestDoor {
         // orphan (every link it was proven on closed): an orphan never locks
         // its own key out, the new request replaces it. (The pending table is
         // bounded, so this scan is too.)
+        // A pending JOIN proven only on other links than this one is replaced
+        // too: a device makes one join at a time, so the same key's new join
+        // on another link is a device that restarted while its old link is
+        // not yet known closed (CIRISServer#996). Any other kind, and a
+        // second join on the same link, still wait their turn.
         let same_key: Vec<([u8; 16], bool)> = self
             .pending
             .iter()
             .filter(|(_, e)| e.lane == lane && e.sender_key_id == sender_key_id)
-            .map(|(id, e)| (*id, e.links.is_empty()))
+            .map(|(id, e)| {
+                let stale =
+                    *kind == crate::mesh::node::JOIN_REQUEST_KIND && !e.links.contains(&link);
+                (*id, e.links.is_empty() || stale)
+            })
             .collect();
+        if same_key.iter().any(|(id, replaceable)| {
+            *replaceable && self.pending.get(id).is_some_and(|e| !e.links.is_empty())
+        }) {
+            self.stale_replaced = self.stale_replaced.saturating_add(1);
+        }
         if same_key.iter().any(|(_, orphan)| !orphan) {
             return RequestDecision::Refused {
                 token: tk_key_pending,
@@ -884,6 +902,12 @@ impl RequestDoor {
     /// never be sent, and whatever the host holds for them is released.
     pub fn take_replaced(&mut self) -> Vec<[u8; 16]> {
         std::mem::take(&mut self.replaced)
+    }
+
+    /// How many of those were replaced by the same key's request on another
+    /// link (a restarted asker), since last asked.
+    pub fn take_stale_replaced(&mut self) -> u64 {
+        std::mem::take(&mut self.stale_replaced)
     }
 
     /// How many requests are pending.
@@ -2066,6 +2090,50 @@ mod tests {
             )),
             TOKEN_BAD_PROOF
         );
+    }
+
+    /// Catches a restarted device locked out of its own join (CIRISServer#996):
+    /// the same key's new join on another link replaces the pending one (its
+    /// old link is not yet known closed), and is counted; a second join on
+    /// the same link, and another kind on another link, still wait.
+    #[test]
+    fn a_join_from_the_same_key_on_another_link_replaces_the_stale_one() {
+        let v = Fake::new();
+        let join = crate::mesh::node::JOIN_REQUEST_KIND;
+        let mk = |id: u8| match req(id, 9, b"good") {
+            Frame::Request {
+                request_id,
+                key_record,
+                payload,
+                proof,
+                ..
+            } => Frame::Request {
+                request_id,
+                kind: join,
+                key_record,
+                payload,
+                proof,
+            },
+            _ => unreachable!(),
+        };
+        let mut d = door(big());
+        *v.expected.borrow_mut() = None;
+        assert_eq!(token(&d.go(L1, &mk(1), 0, &v)), "delivered");
+        // A second join on the same link waits its turn.
+        assert_eq!(token(&d.go(L1, &mk(2), 1, &v)), TOKEN_KEY_PENDING);
+        // On another link: the old one is replaced, the new one delivered.
+        assert_eq!(token(&d.go(L2, &mk(3), 2, &v)), "delivered");
+        assert_eq!(d.take_replaced(), vec![[1; 16]]);
+        assert_eq!(d.take_stale_replaced(), 1);
+        assert_eq!(d.pending(), 1);
+        // Another kind keeps the old rule: refused, the first stays.
+        let mut d = door(big());
+        assert_eq!(token(&d.go(L1, &req(1, 9, b"good"), 0, &v)), "delivered");
+        assert_eq!(
+            token(&d.go(L2, &req(2, 9, b"good"), 1, &v)),
+            TOKEN_KEY_PENDING
+        );
+        assert_eq!(d.take_stale_replaced(), 0);
     }
 
     /// Catches a door that lets one verified sender key hold two pending

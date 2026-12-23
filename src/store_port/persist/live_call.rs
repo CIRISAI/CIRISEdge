@@ -1761,11 +1761,13 @@ async fn persist_adapter_owner_rows_of_a_user_code_resolve() {
 /// - (a) C's voice only, C's key record not held: no proven voice, no
 ///   binding yet. The row answers No, and `voice_readings` names C's key.
 /// - (b) C's record lands, A's voice still missing: the room row is still No
-///   (not yet A's node), and persist's owner reading of C WAITS, never a
-///   fault: its half-voiced wait (#1327).
-/// - (c) A's voice lands: the owner reading concludes and C receives.
+///   (not yet A's node), and persist's owner reading of C names NOBODY: a
+///   binding in one voice is no binding (CC 3.2, persist 63.4), so a
+///   stranger's row naming a node keeps nothing waiting. It is still listed as
+///   waiting for A's voice. "Nobody" is no fact to keep: see (c).
+/// - (c) A's voice lands: the same reading now names A and C receives.
 #[tokio::test]
-async fn persist_adapter_an_owner_reading_that_waits_is_a_wait_never_corrupt() {
+async fn persist_adapter_a_binding_in_one_voice_names_nobody_and_is_never_a_fault() {
     use crate::store_port::MayReceive;
     use ciris_persist::ask::audience::may_receive as engine_may_receive;
     use ciris_persist::ask::produce::{
@@ -1893,29 +1895,30 @@ async fn persist_adapter_an_owner_reading_that_waits_is_a_wait_never_corrupt() {
     );
     let no = a.store.may_receive(&peer_c, &id).await.expect("an answer");
     assert!(matches!(no, MayReceive::No(_)), "{no:?}");
-    // The owner reading of C, which owns the half-voiced wait (persist
-    // #1327): it waits, never a fault (#1079). No port verb reaches it here:
-    // `node_answers_for` answers a node-typed key (A's) No before it reads
-    // any owner, so persist's own reading is asked, the binding by id.
+    // The owner reading of C: nobody, never a fault (#1079). No port verb
+    // reaches it here: `node_answers_for` answers a node-typed key (A's) No
+    // before it reads any owner, so persist's own reading is asked, the
+    // binding by id.
     let owner = ciris_persist::ask::seats::owner_reading(
         dir.as_ref(),
         &c.key,
         &[binding_row],
         ciris_persist::ask::seats::Reader::Everyone,
     )
-    .await;
+    .await
+    .expect("the owner reading answers, never a fault");
     println!(
         "owner reading of C, owner voice missing -> {:?}",
-        owner.as_ref().map(|r| &r.owner)
+        owner.owner
     );
-    assert!(
-        matches!(
-            owner,
-            Err(ciris_persist::ask::seats::AskError::Waiting { .. })
-        ),
-        "the owner reading waits on A's voice, never a fault: {:?}",
-        owner.map(|r| r.owner)
-    );
+    assert_eq!(owner.owner, None, "a binding in one voice names nobody");
+    let waiting = a
+        .store
+        .engine
+        .owner_bindings_pending_for(&std::iter::once(a.key.clone()).collect())
+        .await
+        .expect("the pending list answers");
+    assert_eq!(waiting.len(), 1, "it waits for A's voice: {waiting:?}");
     // A's own key record is answered for C, beside the room row, and the
     // page is not failed by either.
     let record_id = a.store.id_of(&a.record).await.unwrap().expect("held").0;
@@ -1931,8 +1934,8 @@ async fn persist_adapter_an_owner_reading_that_waits_is_a_wait_never_corrupt() {
     // A's voice lands: the binding concludes and C receives the room row.
     let out = a.store.put(Arc::from(&by_owner[..]), None).await;
     println!("owner voice put -> {out:?}");
-    // The owner reading no longer waits: both voices are held, and it names
-    // A, the person whose key owns C.
+    // Asked again with both voices held, the reading names A, the person
+    // whose key owns C.
     let owner = ciris_persist::ask::seats::owner_reading(
         dir.as_ref(),
         &c.key,
@@ -1940,8 +1943,12 @@ async fn persist_adapter_an_owner_reading_that_waits_is_a_wait_never_corrupt() {
         ciris_persist::ask::seats::Reader::Everyone,
     )
     .await
-    .expect("the owner reading answers, no longer a wait");
+    .expect("the owner reading answers");
     println!("owner reading of C, both voices -> {:?}", owner.owner);
+    assert!(
+        owner.owner.is_some(),
+        "the first answer was no fact to keep"
+    );
     assert_eq!(
         a.store.may_receive(&peer_c, &id).await.expect("an answer"),
         MayReceive::Yes

@@ -612,6 +612,9 @@ pub struct LinkSession {
     state: LinkState,
     initiator: bool,
     peer_dest: Option<[u8; 16]>,
+    /// What the store did with each statement of the peer's plain hello
+    /// (its tokens), kept to say why no route followed.
+    hello_applied: Vec<&'static str>,
     part_size: usize,
     up_ms: u64,
     now_ms: u64,
@@ -675,6 +678,7 @@ impl LinkSession {
             state: LinkState::Raw,
             initiator: false,
             peer_dest: None,
+            hello_applied: Vec::new(),
             part_size: 0,
             up_ms: 0,
             now_ms: 0,
@@ -1663,6 +1667,7 @@ impl LinkSession {
                 Some(r) => self.use_route(&r),
             },
             (Pending::PlainHelloApplied, StoreAnswer::Applied { tokens }) => {
+                self.hello_applied.clone_from(&tokens);
                 let mut out: Vec<SessionAction> = tokens.into_iter().map(Self::outcome).collect();
                 if self.ihs.is_some() {
                     return out;
@@ -1675,7 +1680,26 @@ impl LinkSession {
                 out
             }
             (Pending::PlainHelloResolved, StoreAnswer::Resolved(route)) => match route {
-                None => self.fail("mesh_peer_no_route_after_hello"),
+                None => {
+                    // Readable from this side alone: whom, and what the store
+                    // made of the hello that should have carried the route.
+                    let mut tally: Vec<(&str, usize)> = Vec::new();
+                    for t in &self.hello_applied {
+                        match tally.iter_mut().find(|(k, _)| k == t) {
+                            Some(e) => e.1 += 1,
+                            None => tally.push((t, 1)),
+                        }
+                    }
+                    let said: Vec<String> = tally.iter().map(|(k, n)| format!("{k}={n}")).collect();
+                    tracing::info!(
+                        destination = %self.peer_dest.map(|d| hex::encode(&d[..6])).unwrap_or_default(),
+                        hello_statements = self.hello_applied.len(),
+                        applied = %said.join(","),
+                        "link: the peer's hello gave no usable route for its destination; the link closes \
+                         (mesh_peer_no_route_after_hello)"
+                    );
+                    self.fail("mesh_peer_no_route_after_hello")
+                }
                 Some(r) => self.use_route(&r),
             },
             (Pending::Lookup(answered), StoreAnswer::Resolved(route)) => {

@@ -6,7 +6,8 @@
 //! auto-discovery interface, the local shared-instance interface, an RNode
 //! config that was never wired to the builder, and an I2P gate that always
 //! refused. The pinned leviculum builds more: RNode over a serial port, plain
-//! serial, KISS and AX.25 KISS packet radio, a pipe to a program, and I2P.
+//! serial, KISS and AX.25 KISS packet radio, a pipe to a program, I2P, and
+//! (from 0.35) a WebSocket server and client.
 //! Every one of those is built here through leviculum, with the parameters
 //! the released config had (and its defaults) where it had them.
 //!
@@ -128,6 +129,43 @@ pub enum InterfaceConfig {
         /// `Some` applies the member access code to the dialled port.
         ifac: Option<IfacConfig>,
     },
+    /// Accept WebSocket peers (`ws://`), so a node that can open no raw socket
+    /// (a browser, a WASM host) reaches the mesh. One Reticulum packet per
+    /// binary message (subprotocol `rns.raw`), or an HDLC byte stream
+    /// (`rns.hdlc`); the peer chooses.
+    ///
+    /// The listener speaks plain `ws://`. For `wss://`, which a page served
+    /// over HTTPS needs, bind it to loopback behind a proxy that terminates
+    /// TLS (docs/WEBSOCKET.md).
+    ///
+    /// An address that cannot be bound (the port is taken) is left out with a
+    /// warning and the node starts without it: a browser's way in is no reason
+    /// to keep a node off the mesh. [`super::RnsLink::websocket_listen_addrs`]
+    /// says what is bound.
+    WebSocketServer {
+        /// The address to bind.
+        listen: SocketAddr,
+        /// As on the TCP server.
+        transit: Option<bool>,
+        /// `Some` makes a member-only port.
+        ifac: Option<IfacConfig>,
+        /// Most connections from one source (an IPv4 address or an IPv6 /64);
+        /// `Some(0)` is no limit, `None` leviculum's 16. Behind a proxy every
+        /// peer comes from the proxy's address, so set `Some(0)` there and
+        /// limit clients in the proxy.
+        max_per_source: Option<usize>,
+    },
+    /// Dial a WebSocket server, and dial again when the connection ends.
+    WebSocketClient {
+        /// `ws://host[:port][/path]` or `wss://...` (port 80 or 443 and path
+        /// `/` when left out; an IPv6 host in brackets). `wss://` checks the
+        /// certificate against the built-in public roots.
+        url: String,
+        /// As on the TCP server.
+        transit: Option<bool>,
+        /// `Some` applies the member access code to the dialled port.
+        ifac: Option<IfacConfig>,
+    },
     /// UDP, point to point or broadcast.
     Udp {
         /// Where to listen.
@@ -199,6 +237,8 @@ impl InterfaceConfig {
         match self {
             Self::TcpServer { .. } => "tcp_server",
             Self::TcpClient { .. } => "tcp_client",
+            Self::WebSocketServer { .. } => "websocket_server",
+            Self::WebSocketClient { .. } => "websocket_client",
             Self::Udp { .. } => "udp",
             Self::Auto(_) => "auto",
             Self::Local { .. } => "local",
@@ -217,8 +257,11 @@ impl InterfaceConfig {
     /// - [`LocalNetworkUse::Auto`] for an [`InterfaceConfig::Auto`];
     /// - [`LocalNetworkUse::UdpBroadcast`] for a UDP interface whose
     ///   `forward` is a broadcast or multicast address;
-    /// - [`LocalNetworkUse::LanPeer`] for a TCP client or a UDP interface
-    ///   aimed at a private, link-local or unique-local address.
+    /// - [`LocalNetworkUse::LanPeer`] for a TCP client, a WebSocket client or
+    ///   a UDP interface aimed at a private, link-local or unique-local
+    ///   address, and for a WebSocket client aimed at a `.local` name. Another
+    ///   name is not looked up here: one that resolves to a LAN address is
+    ///   not seen.
     ///
     /// `None` for everything else: loopback, a public peer, a server
     /// socket, serial, radio, a pipe, I2P, a local instance.
@@ -238,6 +281,7 @@ impl InterfaceConfig {
             {
                 Some(U::LanPeer)
             }
+            Self::WebSocketClient { url, .. } if ws_host(url).is_ok_and(on_lan) => Some(U::LanPeer),
             _ => None,
         }
     }
@@ -312,6 +356,9 @@ impl InterfaceConfig {
             Self::Local { instance_name, .. } if instance_name.is_empty() => {
                 return Err(bad("the instance name is empty".to_owned()));
             }
+            Self::WebSocketClient { url, .. } => {
+                ws_host(url).map_err(|e| bad(e.to_owned()))?;
+            }
             _ => {}
         }
         Ok(())
@@ -334,6 +381,15 @@ impl InterfaceConfig {
                 transit,
                 ifac,
             } => tcp_client(b, *target, *transit, ifac.as_ref()),
+            Self::WebSocketServer {
+                listen,
+                transit,
+                ifac,
+                max_per_source,
+            } => listen_ws(b, *listen, *transit, ifac.as_ref(), *max_per_source),
+            Self::WebSocketClient { url, transit, ifac } => {
+                b.add_interface_config(ws_client(url, *transit, ifac.as_ref()))
+            }
             Self::Udp { listen, forward } => b.add_udp_interface(*listen, *forward),
             Self::Auto(a) => b.add_auto_interface_with_config(auto(a)),
             Self::Local {
@@ -424,6 +480,120 @@ fn check_line(
         return Err(bad("stop bits are not 1 or 2".to_owned()));
     }
     Ok(())
+}
+
+/// The host of a WebSocket URL, as leviculum reads one. The error names what is
+/// wrong and never the URL: it may reach a log.
+fn ws_host(url: &str) -> Result<&str, &'static str> {
+    let url = url.trim();
+    let rest = url
+        .strip_prefix("wss://")
+        .or_else(|| url.strip_prefix("ws://"))
+        .ok_or("the URL is not ws:// or wss://")?;
+    let authority = rest.split(['/', '?']).next().unwrap_or(rest);
+    if authority.contains('@') {
+        return Err("the URL carries credentials");
+    }
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (host, tail) = v6
+            .split_once(']')
+            .ok_or("the IPv6 host is missing its ']'")?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("the host in brackets is not an IPv6 address");
+        }
+        match tail.strip_prefix(':') {
+            Some(p) => (host, Some(p)),
+            None if tail.is_empty() => (host, None),
+            None => return Err("there is something between the host and the port"),
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, _)) if h.contains(':') => {
+                return Err("an IPv6 host is written in brackets");
+            }
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if host.is_empty() {
+        return Err("the URL has no host");
+    }
+    if port.is_some_and(|p| p.parse::<u16>().map_or(true, |p| p == 0)) {
+        return Err("the port is not 1 to 65535");
+    }
+    Ok(host)
+}
+
+/// Whether a host is on the local network as written: a LAN address, or a
+/// multicast-DNS name.
+fn on_lan(host: &str) -> bool {
+    host.parse::<std::net::IpAddr>().map_or_else(
+        |_| {
+            let name = host.trim_end_matches('.');
+            name.len() > 6 && name[name.len() - 6..].eq_ignore_ascii_case(".local")
+        },
+        super::consent::is_lan,
+    )
+}
+
+/// Add a WebSocket server, or leave it out with a warning when its address
+/// cannot be bound.
+fn listen_ws(
+    b: ReticulumNodeBuilder,
+    listen: SocketAddr,
+    transit: Option<bool>,
+    ifac: Option<&IfacConfig>,
+    max_per_source: Option<usize>,
+) -> ReticulumNodeBuilder {
+    match std::net::TcpListener::bind(listen) {
+        Ok(bound) => {
+            b.add_interface_config(ws_server(bound, listen, transit, ifac, max_per_source))
+        }
+        Err(e) => {
+            tracing::warn!(
+                reason = ?e.kind(),
+                port = listen.port(),
+                "a WebSocket listener could not bind: the node starts without it"
+            );
+            b
+        }
+    }
+}
+
+/// The listener is bound already, so the port is held from here on.
+fn ws_server(
+    bound: std::net::TcpListener,
+    asked: SocketAddr,
+    transit: Option<bool>,
+    ifac: Option<&IfacConfig>,
+    max_per_source: Option<usize>,
+) -> Lev {
+    Lev {
+        interface_type: "WebSocketServerInterface".to_owned(),
+        name: "WebSocket Server".to_owned(),
+        listen_ip: Some(asked.ip().to_string()),
+        listen_port: Some(bound.local_addr().map_or(asked.port(), |a| a.port())),
+        prebound_tcp_listener: Some(std::sync::Arc::new(std::sync::Mutex::new(Some(bound)))),
+        transit,
+        networkname: ifac.and_then(|i| i.networkname.clone()),
+        passphrase: ifac.map(|i| i.passphrase.clone()),
+        ifac_size: ifac.map(|i| i.ifac_size),
+        max_connections_per_source: max_per_source,
+        ..Default::default()
+    }
+}
+
+fn ws_client(url: &str, transit: Option<bool>, ifac: Option<&IfacConfig>) -> Lev {
+    Lev {
+        interface_type: "WebSocketClientInterface".to_owned(),
+        name: "WebSocket Client".to_owned(),
+        websocket_url: Some(url.trim().to_owned()),
+        transit,
+        networkname: ifac.and_then(|i| i.networkname.clone()),
+        passphrase: ifac.map(|i| i.passphrase.clone()),
+        ifac_size: ifac.map(|i| i.ifac_size),
+        ..Default::default()
+    }
 }
 
 fn auto(a: &AutoConfig) -> leviculum_std::interfaces::auto_interface::AutoInterfaceConfig {
