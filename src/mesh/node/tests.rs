@@ -934,6 +934,51 @@ async fn node_an_idle_linked_node_stops_with_every_task_ended_before_its_deadlin
     assert!(left.is_empty(), "still running at the deadline: {left:?}");
 }
 
+/// Would catch a session that walks a slow store to its end before it takes
+/// the peer's frames (a phone that never got the rows it asked for: its
+/// inbound queue filled behind the walk). B's store answers each feed page
+/// slowly and holds many rows, so B's walk toward A takes seconds; a row A
+/// writes meanwhile is offered, wanted and held at B long before the walk ends.
+#[tokio::test]
+async fn node_a_slow_walk_still_takes_the_peers_frames_between_pages() {
+    let net = MemNet::new(10);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    for i in 0..1_280u32 {
+        b.store
+            .put(Arc::from(format!("walk-{i}").as_bytes()), None)
+            .await
+            .unwrap();
+    }
+    b.store.set_feed_delay_ms(400);
+    let ma = start(&a, vec![b.dest]).await;
+    let mb = start(&b, vec![]).await;
+    eventually("attributed", || async {
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+    })
+    .await;
+    // B's walk of its 1,280 rows, 64 a page at 400 ms a page, takes about 8 s.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let t0 = tokio::time::Instant::now();
+    put(&a, &ma, b"while-b-walks").await;
+    let mut held = false;
+    while t0.elapsed() < Duration::from_secs(3) {
+        if holds(&b, b"while-b-walks").await {
+            held = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        held,
+        "B took A's row only after its walk: {:?}",
+        mb.metrics_totals()
+    );
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
 /// Would catch `admitted()` that never bumps, or a host write that waits for
 /// a tick: ticks are a minute apart here.
 #[tokio::test]

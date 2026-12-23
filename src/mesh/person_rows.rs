@@ -601,13 +601,30 @@ impl OfferBook {
             return Vec::new();
         };
         let q = std::mem::take(&mut slot.queue);
-        let out = q
+        let waited = q
+            .iter()
+            .map(|(at, _, _)| now_ms.saturating_sub(*at))
+            .max()
+            .unwrap_or(0);
+        let offered = q.len();
+        let out: Vec<(StatementId, u8)> = q
             .into_iter()
             .filter(|(at, _, _)| now_ms.saturating_sub(*at) <= OFFER_OWED_MS)
             .map(|(_, i, c)| (i, c))
             .collect();
         if slot.live == 0 {
             g.remove(peer);
+        }
+        if offered > 0 {
+            let n = peer.0.chars().count();
+            let short: String = peer.0.chars().skip(n.saturating_sub(8)).collect();
+            tracing::info!(
+                peer = %short,
+                taken = out.len(),
+                late = offered - out.len(),
+                waited_ms = waited,
+                "person rows: offered ids taken into the session"
+            );
         }
         out
     }

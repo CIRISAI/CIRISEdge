@@ -595,6 +595,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_node_path_changed` | `src/mesh/node.rs` |
 | `mesh_node_person_rows` | `src/mesh/node.rs` |
 | `mesh_node_repl_backlog` | `src/mesh/node.rs` |
+| `mesh_node_repl_backlog_have` | `src/mesh/node.rs` |
+| `mesh_node_repl_backlog_other` | `src/mesh/node.rs` |
+| `mesh_node_repl_backlog_row` | `src/mesh/node.rs` |
+| `mesh_node_repl_backlog_want` | `src/mesh/node.rs` |
 | `mesh_node_repl_closed` | `src/mesh/node.rs` |
 | `mesh_node_repl_ended` | `src/mesh/node.rs` |
 | `mesh_node_repl_fed_have` | `src/mesh/node.rs` |
@@ -1110,4 +1114,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1101 tokens.
+1105 tokens.

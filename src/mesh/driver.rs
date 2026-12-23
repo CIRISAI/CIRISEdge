@@ -83,16 +83,30 @@ pub trait Clock: Send + Sync + std::fmt::Debug {
     fn now_ms(&self) -> u64;
 
     /// The wall-clock instant, in POSIX milliseconds, that a route read
-    /// decides at. It comes from the host's own reading of the system clock,
-    /// taken once; nothing below the host reads the system clock.
+    /// decides at: the device's date NOW. A host reads it afresh each time,
+    /// never as a base plus a monotonic timer, which stops while a device
+    /// sleeps and leaves the date behind by every minute slept (a key dated
+    /// after the lag then reads as not yet live: no route). It may jump
+    /// forward after a sleep, and back when the device's clock is set;
+    /// nothing in Edge needs it monotonic.
     fn wall_ms(&self) -> i64;
 }
 
-/// Time since this clock was made, from the monotonic system clock.
+/// Time since this clock was made, from the monotonic system clock; and the
+/// wall instant, from the system's wall clock read each time.
 #[derive(Debug)]
 pub struct SystemClock {
     start: Instant,
-    wall_base_ms: i64,
+    /// The host's base less the system's wall clock when this clock was made:
+    /// zero for a host that passes the real time.
+    wall_offset_ms: i64,
+}
+
+/// The system's wall clock, in POSIX milliseconds.
+fn system_wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 impl SystemClock {
@@ -109,7 +123,7 @@ impl SystemClock {
     pub fn with_wall_base(wall_base_ms: i64) -> Self {
         Self {
             start: Instant::now(),
-            wall_base_ms,
+            wall_offset_ms: wall_base_ms.saturating_sub(system_wall_ms()),
         }
     }
 }
@@ -126,8 +140,8 @@ impl Clock for SystemClock {
     }
 
     fn wall_ms(&self) -> i64 {
-        self.wall_base_ms
-            .saturating_add(i64::try_from(self.start.elapsed().as_millis()).unwrap_or(i64::MAX))
+        // Read afresh: the monotonic timer stops while the device sleeps.
+        system_wall_ms().saturating_add(self.wall_offset_ms)
     }
 }
 
@@ -679,6 +693,9 @@ struct Driver {
     /// behind class 2 rows queued earlier.
     outbox: Outbox,
     held_read: Option<(Option<u8>, Option<crate::store_port::Cursor>, usize)>,
+    /// A feed page was read in this turn of the loop: a further page waits
+    /// for the next turn, so frames that came meanwhile are taken first.
+    page_in_turn: bool,
     /// When the last feed page was read, and until when the held read waits
     /// (the ladder's wait between pages), in the clock's milliseconds.
     last_feed_read_ms: Option<u64>,
@@ -886,6 +903,7 @@ impl Driver {
 
     /// Feed one event and carry out everything it sets going, in order.
     async fn handle(&mut self, ev: Event<'_>) -> Result<(), Stop> {
+        self.page_in_turn = false;
         let mut queue: VecDeque<Action> = self.session.on(ev).into();
         while let Some(act) = queue.pop_front() {
             for follow in self.execute(act).await? {
@@ -950,10 +968,17 @@ impl Driver {
                 cursor,
                 limit,
             } => {
-                if self.outbox.len() >= OUTBOX_HIGH || self.page_must_wait(class) {
+                // One page a turn: a walk of a slow store must not keep the
+                // peer's frames (a row this node asked for among them) and
+                // its own timers waiting until the walk ends.
+                if self.outbox.len() >= OUTBOX_HIGH
+                    || self.page_must_wait(class)
+                    || self.page_in_turn
+                {
                     self.held_read = Some((class, cursor, limit));
                     return Ok(Vec::new());
                 }
+                self.page_in_turn = true;
                 self.read_feed(class, cursor, limit).await.map(|e| vec![e])
             }
             Action::AskMayReceiveMany { items } => {
@@ -1333,6 +1358,14 @@ impl Driver {
             }
         }
         while stop.is_none() {
+            // A held feed page is read only when nothing else is ready: the
+            // peer's frames, this node's sends and its timers come first, so
+            // a walk of a slow store never keeps them waiting more than one
+            // page.
+            let held_class = self.held_read.as_ref().map(|(class, _, _)| *class);
+            let resume = held_class.is_some()
+                && self.outbox.len() < OUTBOX_HIGH
+                && !held_class.is_some_and(|class| self.page_must_wait(class));
             tokio::select! {
                 biased;
                 r = shutdown.changed(), if !shutdown_gone => {
@@ -1340,6 +1373,20 @@ impl Driver {
                         Ok(()) if *shutdown.borrow() => stop = Some(Stop::Shutdown),
                         Ok(()) => {}
                         Err(_) => shutdown_gone = true,
+                    }
+                }
+                // The peer's frames before this node's own sends: a full
+                // inbound queue drops frames, a full outbox only waits.
+                f = frames_in.recv() => {
+                    match f {
+                        Some(f) => {
+                            let now_ms = clock.now_ms();
+                            let f = self.without_final(f).and_then(|f| self.without_not_required(f));
+                            if let Some(f) = f {
+                                stop = self.handle(Event::Frame { frame: &f, now_ms }).await.err();
+                            }
+                        }
+                        None => stop = Some(Stop::Closed),
                     }
                 }
                 permit = frames_out.reserve(), if !self.outbox.is_empty() => {
@@ -1365,18 +1412,6 @@ impl Driver {
                         Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) | None => {
                             rewants = None;
                         }
-                    }
-                }
-                f = frames_in.recv() => {
-                    match f {
-                        Some(f) => {
-                            let now_ms = clock.now_ms();
-                            let f = self.without_final(f).and_then(|f| self.without_not_required(f));
-                            if let Some(f) = f {
-                                stop = self.handle(Event::Frame { frame: &f, now_ms }).await.err();
-                            }
-                        }
-                        None => stop = Some(Stop::Closed),
                     }
                 }
                 Some(ev) = next_aux_event(&mut link_rate, &mut lane_changed) => {
@@ -1439,6 +1474,15 @@ impl Driver {
                 () = sleep_until_wake(self.read_not_before, &*clock) => {
                     self.read_not_before = None;
                 }
+                // Last, and only when nothing above is ready: the next page.
+                () = std::future::ready(()), if resume => {
+                    if let Some((class, cursor, limit)) = self.held_read.take() {
+                        stop = match self.read_feed(class, cursor, limit).await {
+                            Ok(ev) => self.handle(ev).await.err(),
+                            Err(e) => Some(e),
+                        };
+                    }
+                }
             }
             if stop.is_some() {
                 break;
@@ -1460,16 +1504,6 @@ impl Driver {
             if dirty && stop.is_none() {
                 dirty = false;
                 stop = self.handle(Event::StoreChanged).await.err();
-            }
-            let held_class = self.held_read.as_ref().map(|(class, _, _)| *class);
-            let waiting = held_class.is_some_and(|class| self.page_must_wait(class));
-            if stop.is_none() && self.outbox.len() < OUTBOX_HIGH && !waiting {
-                if let Some((class, cursor, limit)) = self.held_read.take() {
-                    stop = match self.read_feed(class, cursor, limit).await {
-                        Ok(ev) => self.handle(ev).await.err(),
-                        Err(e) => Some(e),
-                    };
-                }
             }
         }
         // The link is down for this session; keep its cursor and retry sets.
@@ -1615,6 +1649,7 @@ pub async fn run_peer(
         admitted,
         outbox: Outbox::default(),
         held_read: None,
+        page_in_turn: false,
         last_feed_read_ms: None,
         read_not_before: None,
         clock: Arc::clone(&clock),

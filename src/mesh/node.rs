@@ -6265,8 +6265,18 @@ fn route_other(
             // never started or has gone).
             match repl.try_send(frame) {
                 Ok(()) => sh.rec.count(kind, Scope::Link(link)),
-                Err(mpsc::error::TrySendError::Full(_)) => {
+                Err(mpsc::error::TrySendError::Full(f)) => {
+                    // By kind too: a dropped Row is what this node asked for.
                     sh.rec.count(TOKEN_REPL_BACKLOG, Scope::Link(link));
+                    sh.rec.count(
+                        match f {
+                            Frame::Row { .. } => "mesh_node_repl_backlog_row",
+                            Frame::Want { .. } => "mesh_node_repl_backlog_want",
+                            Frame::Have { .. } => "mesh_node_repl_backlog_have",
+                            _ => "mesh_node_repl_backlog_other",
+                        },
+                        Scope::Link(link),
+                    );
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     sh.rec.count("mesh_node_repl_closed", Scope::Link(link));
