@@ -1,6 +1,6 @@
 # CIRIS Edge 47.7.0: the features it has, and where each stands
 
-**47.7.0** is 47.6.3 on leviculum 0.35.0+ciris.4, persist v63.4.0 and CIRISVerify v26.1.0: WebSocket
+**47.7.0** is 47.6.3 on leviculum 0.35.0+ciris.4, persist v63.4.1 and CIRISVerify v26.1.0: WebSocket
 interfaces, a punch in the strategy model's order, a router port per direct link on the user's yes,
 and store walks that give way to the peer (#1205).
 

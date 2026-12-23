@@ -21,7 +21,7 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 - **leviculum 0.35.0+ciris.4.** A punch tries the same network first, then IPv6, then the public
   address, and acts on the NAT type seen from other addresses. No wire change: 0.34 and 0.35 nodes
   link both ways, and one storage folder opens in either.
-- **persist 63.4.0, CIRISVerify 26.1.0.** `BlobWait` gains `CustodyNotForAudience`; a build's
+- **persist 63.4.1, CIRISVerify 26.1.0.** `BlobWait` gains `CustodyNotForAudience`; a build's
   file list has a named holder.
 - **A walk of the store gives way (#1205).** The peer's frames go before a page of the walk, and a
   node that is no seat walks for one peer at a time.
@@ -29,6 +29,12 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   three times about a minute apart, instead of waiting an hour.
 
 ### Fixed
+- **On a shaped link a message no longer waits behind a long sync.** The sync spent the window's
+  whole budget and everything after it waited until the window rolled: up to five minutes, half an
+  hour on `phone-cellular`. Sync now leaves up to 256 cells of each window to contacts and chat. What
+  an observer sees is unchanged.
+- **A row still waiting on a shaped link is not queued again** when the peer asks again
+  (`mesh_shape_row_still_queued`). The copies took more than half of the next window.
 - A device that slept no longer signs and checks with a clock that stood still (#1205).
 - A shutdown ends its tasks instead of running out its deadline.
 - A request with no answer is asked again (#1175), and a restarted device's join replaces its old one.

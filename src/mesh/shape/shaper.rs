@@ -23,6 +23,14 @@
 //! Two lanes. The contact lane goes first, but after `CONTACT_RUN_MAX` cells
 //! in a row that carried contact and no sync, a cell goes sync first while
 //! sync has anything waiting, so contact can take at most three cells in four.
+//! And the sync lane never spends the last of a window's budget: it leaves
+//! `Agreement::contact_reserve` cells, so a message that comes after a long
+//! sync leaves in the next cells and not when the window has rolled.
+//!
+//! A row waits once. A row that is still queued when it is asked for again is
+//! not queued a second time (`ShaperEvent::EnqueueRow`): while the budget is
+//! spent the peer hears nothing, asks again and again, and the copies used to
+//! take half of the next window.
 //!
 //! Back-pressure. A full lane refuses the new message by name and keeps what
 //! it holds; the caller waits for room and tries again. A message that is too
@@ -37,16 +45,17 @@
 //! `Refuse` with `mesh_shape_lane_full` as retry after `room` grows. The
 //! module's tests are the specification.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 
 use super::cell::{cell_capacity, Reassembler, Segment, ShapedCell};
 use super::{
-    BudgetClass, CellLane, CONTACT_RUN_MAX, DEFAULT_RHO_MILLI, MAX_SHAPED_MESSAGE, MIN_CELL_BYTES,
-    SHAPED_CELL_BYTES,
+    BudgetClass, CellLane, CONTACT_RESERVE_CELLS, CONTACT_RESERVE_SHARE, CONTACT_RUN_MAX,
+    DEFAULT_RHO_MILLI, MAX_SHAPED_MESSAGE, MIN_CELL_BYTES, SHAPED_CELL_BYTES,
 };
 
 /// The smallest a lane queue may be, in bytes.
@@ -71,6 +80,9 @@ pub const TOKEN_RESTARTED: &str = "mesh_shape_schedule_restarted";
 pub const TOKEN_CATCH_UP_CAPPED: &str = "mesh_shape_catch_up_capped";
 /// The shaper could not build a cell it should always be able to build.
 pub const TOKEN_INTERNAL: &str = "mesh_shape_internal";
+/// Count: a row was asked for again while its first copy still waited in the
+/// link's queue; it was not queued twice.
+pub const TOKEN_ROW_STILL_QUEUED: &str = "mesh_shape_row_still_queued";
 
 /// What two ends agreed for a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +127,11 @@ impl Agreement {
             .saturating_mul(1000);
         let cells = num.div_ceil(den.max(1)).max(1);
         u32::try_from(cells).unwrap_or(u32::MAX)
+    }
+
+    /// Cells of the budget the sync lane leaves to the contact lane.
+    pub fn contact_reserve(&self) -> u32 {
+        CONTACT_RESERVE_CELLS.min(self.reach_cells() / CONTACT_RESERVE_SHARE)
     }
 
     /// The mean gap between cells, in milliseconds, at least 1.
@@ -181,6 +198,15 @@ pub enum ShaperEvent<'a> {
         /// The message.
         message: Vec<u8>,
     },
+    /// One encoded row to send, unless the same row still waits in the lane.
+    /// Only a row: a repeated status message may say something again on
+    /// purpose, and its order matters.
+    EnqueueRow {
+        /// The lane.
+        lane: CellLane,
+        /// The message.
+        message: Vec<u8>,
+    },
     /// Time passed. Call at or after each `WakeAt`.
     Tick {
         /// The time.
@@ -205,6 +231,11 @@ impl fmt::Debug for ShaperEvent<'_> {
             }
             ShaperEvent::Enqueue { lane, message } => f
                 .debug_struct("Enqueue")
+                .field("lane", lane)
+                .field("len", &message.len())
+                .finish(),
+            ShaperEvent::EnqueueRow { lane, message } => f
+                .debug_struct("EnqueueRow")
                 .field("lane", lane)
                 .field("len", &message.len())
                 .finish(),
@@ -292,6 +323,11 @@ impl fmt::Debug for ShaperAction {
 #[derive(Default)]
 struct LaneQ {
     msgs: VecDeque<Vec<u8>>,
+    /// The hash of every row queued by `EnqueueRow`, front first, beside
+    /// `msgs`: `None` for any other message.
+    rows: VecDeque<Option<u64>>,
+    /// How many queued rows have each hash.
+    row_set: HashMap<u64, u32>,
     /// Bytes of the head message already sent.
     offset: usize,
     /// Bytes not yet sent, over all messages.
@@ -301,6 +337,41 @@ struct LaneQ {
 impl LaneQ {
     fn is_empty(&self) -> bool {
         self.msgs.is_empty()
+    }
+
+    fn push(&mut self, message: Vec<u8>, row: Option<u64>) {
+        self.bytes = self.bytes.saturating_add(message.len());
+        self.msgs.push_back(message);
+        self.rows.push_back(row);
+        if let Some(h) = row {
+            let n = self.row_set.entry(h).or_insert(0);
+            *n = n.saturating_add(1);
+        }
+    }
+
+    /// The head message has left whole.
+    fn drop_head(&mut self) {
+        self.msgs.pop_front();
+        self.offset = 0;
+        if let Some(Some(h)) = self.rows.pop_front() {
+            if let Some(n) = self.row_set.get_mut(&h) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.row_set.remove(&h);
+                }
+            }
+        }
+    }
+
+    /// Whether this very row waits here. The hash only finds the candidates;
+    /// the bytes decide, so no two rows are ever taken for one.
+    fn holds_row(&self, hash: u64, message: &[u8]) -> bool {
+        self.row_set.contains_key(&hash)
+            && self
+                .rows
+                .iter()
+                .zip(&self.msgs)
+                .any(|(h, m)| *h == Some(hash) && m.as_slice() == message)
     }
 
     /// Take the next segment that fits in `space` bytes (header included).
@@ -342,8 +413,7 @@ impl LaneQ {
         let sent = seg.payload.len();
         self.bytes = self.bytes.saturating_sub(sent);
         if seg.last {
-            self.msgs.pop_front();
-            self.offset = 0;
+            self.drop_head();
         } else {
             self.offset = self.offset.saturating_add(sent);
         }
@@ -360,6 +430,8 @@ pub struct Shaper {
     reasm: Reassembler,
     /// Schedule times of real cells in the last window, oldest first.
     real_ring: VecDeque<u64>,
+    /// The same for the cells that carried sync.
+    sync_ring: VecDeque<u64>,
     contact_run: u8,
     /// The next cell's schedule time, microseconds. `None` before `Start`.
     next_due_us: Option<u64>,
@@ -405,6 +477,7 @@ impl Shaper {
             lanes: [LaneQ::default(), LaneQ::default()],
             reasm: Reassembler::new(),
             real_ring: VecDeque::new(),
+            sync_ring: VecDeque::new(),
             contact_run: 0,
             next_due_us: None,
             stopped: false,
@@ -450,7 +523,10 @@ impl Shaper {
     pub fn on(&mut self, ev: ShaperEvent<'_>) -> Vec<ShaperAction> {
         let mut out = Vec::new();
         if self.stopped {
-            if matches!(ev, ShaperEvent::Enqueue { .. }) {
+            if matches!(
+                ev,
+                ShaperEvent::Enqueue { .. } | ShaperEvent::EnqueueRow { .. }
+            ) {
                 out.push(ShaperAction::Refuse {
                     token: TOKEN_STOPPED,
                 });
@@ -459,7 +535,12 @@ impl Shaper {
         }
         match ev {
             ShaperEvent::Start { now_ms } => self.on_start(now_ms, &mut out),
-            ShaperEvent::Enqueue { lane, message } => self.on_enqueue(lane, message, &mut out),
+            ShaperEvent::Enqueue { lane, message } => {
+                self.on_enqueue(lane, message, false, &mut out);
+            }
+            ShaperEvent::EnqueueRow { lane, message } => {
+                self.on_enqueue(lane, message, true, &mut out);
+            }
             ShaperEvent::Tick { now_ms } => self.on_tick(now_ms, &mut out),
             ShaperEvent::Cell { plaintext, now_ms } => self.on_cell(plaintext, now_ms, &mut out),
             ShaperEvent::Stop => {
@@ -467,6 +548,7 @@ impl Shaper {
                 self.lanes = [LaneQ::default(), LaneQ::default()];
                 self.reasm = Reassembler::new();
                 self.real_ring.clear();
+                self.sync_ring.clear();
             }
         }
         out
@@ -496,7 +578,13 @@ impl Shaper {
         self.wake(out);
     }
 
-    fn on_enqueue(&mut self, lane: CellLane, message: Vec<u8>, out: &mut Vec<ShaperAction>) {
+    fn on_enqueue(
+        &mut self,
+        lane: CellLane,
+        message: Vec<u8>,
+        is_row: bool,
+        out: &mut Vec<ShaperAction>,
+    ) {
         // The order is fixed: size, reach, then room.
         if message.is_empty() {
             out.push(ShaperAction::Refuse { token: TOKEN_EMPTY });
@@ -515,6 +603,20 @@ impl Shaper {
             });
             return;
         }
+        let row = is_row.then(|| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            message.hash(&mut h);
+            h.finish()
+        });
+        // Before the room: a full lane is where the copies pile up.
+        if row.is_some_and(|h| {
+            self.lanes
+                .get(lane.index())
+                .is_some_and(|q| q.holds_row(h, &message))
+        }) {
+            count(out, TOKEN_ROW_STILL_QUEUED);
+            return;
+        }
         if message.len() > self.room(lane) {
             out.push(ShaperAction::Refuse {
                 token: TOKEN_LANE_FULL,
@@ -522,8 +624,7 @@ impl Shaper {
             return;
         }
         if let Some(q) = self.lanes.get_mut(lane.index()) {
-            q.bytes = q.bytes.saturating_add(message.len());
-            q.msgs.push_back(message);
+            q.push(message, row);
         }
         // The timer is the timer: nothing is scheduled or moved here.
     }
@@ -563,20 +664,24 @@ impl Shaper {
     /// could not be built, which closes the link.
     fn emit(&mut self, due_us: u64, out: &mut Vec<ShaperAction>) -> bool {
         let window_us = self.agreement.window_ms.saturating_mul(1000);
-        while self
-            .real_ring
-            .front()
-            .is_some_and(|t| due_us.saturating_sub(*t) >= window_us)
-        {
-            self.real_ring.pop_front();
+        for ring in [&mut self.real_ring, &mut self.sync_ring] {
+            while ring
+                .front()
+                .is_some_and(|t| due_us.saturating_sub(*t) >= window_us)
+            {
+                ring.pop_front();
+            }
         }
-        let reach = usize::try_from(self.agreement.reach_cells()).unwrap_or(usize::MAX);
-        let has_work = !self.lanes[0].is_empty() || !self.lanes[1].is_empty();
+        let cells = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+        let reach = cells(self.agreement.reach_cells());
         let budget_left = self.real_ring.len() < reach;
-        let segments = if has_work && budget_left {
-            self.pack()
+        // The sync lane stops short of the contact lane's reserve.
+        let sync_reach = reach.saturating_sub(cells(self.agreement.contact_reserve()));
+        let sync_may = self.sync_ring.len() < sync_reach && !self.lanes[1].is_empty();
+        let (segments, synced) = if budget_left && (sync_may || !self.lanes[0].is_empty()) {
+            self.pack(sync_may)
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
         let real = !segments.is_empty();
         let cell = if real {
@@ -592,6 +697,9 @@ impl Shaper {
         };
         if real {
             self.real_ring.push_back(due_us);
+            if synced {
+                self.sync_ring.push_back(due_us);
+            }
             self.real_out = self.real_out.saturating_add(1);
             self.last_real_ms = self.last_real_ms.max(due_us / 1000);
         } else {
@@ -606,10 +714,11 @@ impl Shaper {
     }
 
     /// Fill one cell, contact first unless the run bound says sync is due.
-    fn pack(&mut self) -> Vec<Segment> {
-        let sync_waits = !self.lanes[1].is_empty();
+    /// `sync_may`: sync waits and its share of the budget has room. Returns
+    /// whether the cell carries sync.
+    fn pack(&mut self, sync_may: bool) -> (Vec<Segment>, bool) {
         let contact_turn =
-            !self.lanes[0].is_empty() && (self.contact_run < CONTACT_RUN_MAX || !sync_waits);
+            !self.lanes[0].is_empty() && (self.contact_run < CONTACT_RUN_MAX || !sync_may);
         let order = if contact_turn {
             [CellLane::Contact, CellLane::Sync]
         } else {
@@ -619,6 +728,9 @@ impl Shaper {
         let mut segments = Vec::new();
         let mut carried = [false, false];
         for lane in order {
+            if lane == CellLane::Sync && !sync_may {
+                continue;
+            }
             while let Some(seg) = self
                 .lanes
                 .get_mut(lane.index())
@@ -634,7 +746,7 @@ impl Shaper {
         } else if carried[0] {
             self.contact_run = self.contact_run.saturating_add(1);
         }
-        segments
+        (segments, carried[1])
     }
 
     fn on_cell(&mut self, plaintext: &[u8], now_ms: u64, out: &mut Vec<ShaperAction>) {
@@ -981,6 +1093,169 @@ mod tests {
         let cover = all.iter().filter(|e| !e.1).count();
         assert!(cover > all.len() / 2 - 20, "{cover} of {}", all.len());
         assert_eq!(s.emitted().0 + s.emitted().1, all.len() as u64);
+    }
+
+    // ---- the contact reserve and rows that wait once (TRANSPORT_TIERS_MODEL T5)
+
+    fn row(n: u32) -> Vec<u8> {
+        let mut m = msg(4_900, 1);
+        m[..4].copy_from_slice(&n.to_le_bytes());
+        m
+    }
+
+    /// Keep the sync lane full of distinct rows.
+    fn sync_hard(s: &mut Shaper, next: &mut u32) {
+        while s.room(CellLane::Sync) >= 5_000 {
+            *next += 1;
+            s.on(ShaperEvent::EnqueueRow {
+                lane: CellLane::Sync,
+                message: row(*next),
+            });
+        }
+    }
+
+    /// Catches a long sync that spends a window's whole budget, so a message
+    /// that comes after it waits until the window rolls: here nearly five
+    /// minutes.
+    #[test]
+    fn a_message_after_a_long_sync_leaves_in_its_own_cells() {
+        for class in [
+            BudgetClass::PhoneWifi,
+            BudgetClass::Home,
+            BudgetClass::Server,
+            BudgetClass::Seat,
+        ] {
+            let (mut s, w) = started(class, SEED);
+            let mut n = 0;
+            // The sync spends its share at the full rate in half a window.
+            let all = run(&mut s, w, 320_000, |s, _| sync_hard(s, &mut n));
+            let tail = all.iter().rev().take(10);
+            assert!(
+                tail.clone().all(|e| !e.1),
+                "{class:?}: sync is out of budget"
+            );
+            let sent = s.on(ShaperEvent::Enqueue {
+                lane: CellLane::Contact,
+                message: msg(4_900, 7),
+            });
+            assert!(refusals(&sent).is_empty());
+            let mut left_at = None;
+            let from = s.next_due_us.unwrap() / 1000;
+            run(&mut s, from, from + 60_000, |s, now| {
+                sync_hard(s, &mut n);
+                if left_at.is_none() && s.queued().0 == 0 {
+                    left_at = Some(now - from);
+                }
+            });
+            let ms = left_at.unwrap_or_else(|| panic!("{class:?}: the message is still waiting"));
+            assert!(ms <= 20_000, "{class:?}: {ms} ms");
+        }
+    }
+
+    /// Both lanes full: the window's budget holds, and sync stops short of the
+    /// contact lane's reserve in every window.
+    #[test]
+    fn sync_never_spends_the_contact_lanes_reserve() {
+        let mut ag = Agreement::for_class(BudgetClass::Home, SHAPED_CELL_BYTES);
+        ag.window_ms = 60_000; // lambda 2/s, rho 0.5: budget 60, reserve 12
+        assert_eq!((ag.reach_cells(), ag.contact_reserve()), (60, 12));
+        for contact_too in [false, true] {
+            let mut s = Shaper::new(ShaperConfig {
+                agreement: ag,
+                seed: SEED,
+            });
+            let w = wake_of(&s.on(ShaperEvent::Start { now_ms: 0 })).unwrap();
+            let mut n = 0;
+            let mut most = (0, 0);
+            run(&mut s, w, 900_000, |s, _| {
+                sync_hard(s, &mut n);
+                while contact_too && s.room(CellLane::Contact) >= 5_000 {
+                    s.on(ShaperEvent::Enqueue {
+                        lane: CellLane::Contact,
+                        message: msg(4_900, 7),
+                    });
+                }
+                most = (most.0.max(s.real_ring.len()), most.1.max(s.sync_ring.len()));
+            });
+            if contact_too {
+                assert_eq!(most.0, 60, "the whole budget is used, never more");
+                assert!(most.1 <= 48, "{most:?}");
+            } else {
+                assert_eq!(most, (48, 48), "sync alone stops at its share");
+            }
+        }
+    }
+
+    /// The reserve per class, as the model's T5 states it.
+    #[test]
+    fn the_contact_reserve_is_as_modelled_for_each_class() {
+        let keep = |c| Agreement::for_class(c, SHAPED_CELL_BYTES).contact_reserve();
+        assert_eq!(keep(BudgetClass::Seat), 256);
+        assert_eq!(keep(BudgetClass::Server), 256);
+        assert_eq!(keep(BudgetClass::Home), 120);
+        assert_eq!(keep(BudgetClass::PhoneWifi), 60);
+        assert_eq!(keep(BudgetClass::PhoneCellular), 90);
+        // An agreement of a few cells still syncs.
+        let mut tiny = Agreement::for_class(BudgetClass::PhoneCellular, SHAPED_CELL_BYTES);
+        tiny.window_ms = 4_000;
+        assert_eq!((tiny.reach_cells(), tiny.contact_reserve()), (1, 0));
+    }
+
+    /// Catches the copies of one row that pile up while the link says nothing:
+    /// the peer asks again, and half of the next window went to rows it had.
+    #[test]
+    fn a_row_that_still_waits_is_not_queued_twice() {
+        let (mut s, w) = started(BudgetClass::Server, SEED);
+        let still = |a: &[ShaperAction]| {
+            a.iter()
+                .filter(|x| matches!(x, ShaperAction::Count { token } if *token == TOKEN_ROW_STILL_QUEUED))
+                .count()
+        };
+        let ask = |s: &mut Shaper, m: Vec<u8>| {
+            s.on(ShaperEvent::EnqueueRow {
+                lane: CellLane::Sync,
+                message: m,
+            })
+        };
+        assert_eq!(still(&ask(&mut s, row(1))), 0);
+        assert_eq!(
+            still(&ask(&mut s, row(2))),
+            0,
+            "another row of the same size"
+        );
+        assert_eq!(s.queued().1, 9_800);
+        for _ in 0..5 {
+            assert_eq!(still(&ask(&mut s, row(1))), 1);
+            assert_eq!(still(&ask(&mut s, row(2))), 1);
+        }
+        assert_eq!(s.queued().1, 9_800, "each waits once");
+        // Half sent is still on its way.
+        let a = s.on(ShaperEvent::Tick { now_ms: w });
+        assert!(s.queued().1 < 9_800 && s.queued().1 > 4_900);
+        assert_eq!(still(&ask(&mut s, row(1))), 1);
+        // Once it has left whole, asking again queues it again.
+        let w = wake_of(&a).unwrap();
+        run(&mut s, w, w + 60_000, |_, _| {});
+        assert_eq!(s.queued().1, 0);
+        assert_eq!(still(&ask(&mut s, row(1))), 0);
+        assert_eq!(s.queued().1, 4_900);
+        // A full lane does not refuse a row it already holds.
+        let mut n = 100;
+        sync_hard(&mut s, &mut n);
+        let a = ask(&mut s, row(1));
+        assert!(refusals(&a).is_empty() && still(&a) == 1, "{a:?}");
+        // Anything that is not a row may repeat on purpose.
+        let before = s.queued().0;
+        for _ in 0..2 {
+            s.on(ShaperEvent::Enqueue {
+                lane: CellLane::Contact,
+                message: msg(40, 9),
+            });
+        }
+        assert_eq!(s.queued().0, before + 80);
+        // A stopped link refuses a row as it refuses any message.
+        s.on(ShaperEvent::Stop);
+        assert_eq!(refusals(&ask(&mut s, row(3))), vec![TOKEN_STOPPED]);
     }
 
     // ---- test 9

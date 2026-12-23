@@ -139,8 +139,10 @@ holds max(budget × 1,392 B, 64 KiB) (`lane_queue_bytes`).
 **The two lanes.** Contact (small messages that answer or unblock someone, and chat) and sync
 (everything else). A cell is packed contact first, but after `CONTACT_RUN_MAX` = 3 cells in a row
 that carried contact and no sync, the next cell goes sync first while sync has anything waiting, so
-contact takes at most three cells in four (`Shaper::pack`). One cell packs segments of as many
-queued messages as fit. `carriage_of` (`src/mesh/wire/shaper.rs`) puts `Have` on sync; `Want`,
+contact takes at most three cells in four (`Shaper::pack`). Sync leaves the last
+`Agreement::contact_reserve` cells of the window's budget to contact: 256, and at most one in five
+(T5). One cell packs segments of as many queued messages as fit. A `Row` that still waits in the
+lane is not queued again when the peer asks for it again (`mesh_shape_row_still_queued`). `carriage_of` (`src/mesh/wire/shaper.rs`) puts `Have` on sync; `Want`,
 `Miss`, `Request`, `Response`, the sealed frames and `Object` on contact; a `Row` on the lane its
 family names; and never carries `Hello`, `Call` or `Blob` frames on a shaped link.
 
@@ -229,7 +231,26 @@ paragraph to its rounding (CC prints 0.6 s and 87.6 s; 15 × 42.4 ms is 0.64 s a
 though the frame limit would admit a 64 KiB one: a 64 KiB file would take four times the 16 KiB
 figures. **What lengthens these:** other real traffic on the same link (it shares the ticks;
 contact takes at most three cells in four while sync waits), and a spent window, which sends cover
-until it rolls (600 s; an hour on `phone-cellular`). Neither is modelled here.
+until it rolls. A long sync spends its share at the full cell rate in half a window and then waits
+out the other half. Until 47.7.0 it spent contact's share too:
+
+```text
+-- T5 a long sync and a message behind it: the sync spends its allowance at the full cell rate, then waits for the window
+         class  budget cells/W  spent after  then silent for  kept for contact  = messages/W  a message's wait  sync rows/W  sync rows/h
+--------------  --------------  -----------  ---------------  ----------------  ------------  ----------------  -----------  -----------
+          seat           7,072         5.0m             5.0m               256            64             0.17s        1,704       10,224
+        server           1,500         5.0m             5.0m               256            64             0.80s          311        1,866
+          home             600         5.0m             5.0m               120            30             2.00s          120          720
+    phone-wifi             300         5.0m             5.0m                60            15             4.00s           60          360
+phone-cellular             450        30.0m            30.0m                90            22             16.0s           90           90
+a message and a sync row are 4,900 B = 4 cells. Without the reserve a message that comes once the budget is spent waits out the silent time; with it, its own cells
+```
+
+**Measured (2026-12-23, three seats on one machine, 17,100 signed rows on one of them, 47.7.0
+before the reserve).** Each link sent 7,072 real cells in five minutes, then only cover, as T1 says.
+While it was silent the receiver asked three times more for the 272 rows it was waiting for, and the
+sender queued each copy: 816 rows a link, more than half of the next window. The first window moved
+1,451 rows, the second 950. A row now waits once.
 
 ---
 
@@ -357,7 +378,7 @@ These are recorded, not resolved; each is a reading of the 47.0.1 tree.
 | Where | Assumption | Effect if wrong |
 |---|---|---|
 | §1, §4 | a 16 KiB file in its row is 15 cells (CC's figure; frame 19,485 to 20,876 B) | at 12 cells (bytes alone) the times fall by a fifth; at 16, rise by a fifteenth |
-| §4 | the link is otherwise idle and the window's budget is unspent | other traffic shares ticks; a spent window adds up to one window of wait |
+| §4 | the link is otherwise idle and the window's budget is unspent | other traffic shares ticks; a spent window adds up to half a window of wait to sync (T5), and to contact only once contact has spent its own reserve |
 | §4 | each tick carries the next cell of the row (the row is the only real message) | with contact traffic waiting, a sync-lane row gets at least one cell in four |
 | §2, §5 | the link agreed the class defaults at the 1,400 B cell | a smaller agreed cell (part size) raises λ at the same rate and adds cells per row |
 | §5 | 216 B of wire framing per cell (`WIRE_OVERHEAD_PER_CELL`) | the wire columns scale with it; the cell-byte column does not |

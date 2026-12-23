@@ -857,6 +857,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_shape_refused_at_bound` | `src/mesh/shape/book.rs` |
 | `mesh_shape_refused_by_peer` | `src/mesh/shape/book.rs` |
 | `mesh_shape_resolved_unshaped` | `src/mesh/shape/book.rs` |
+| `mesh_shape_row_still_queued` | `src/mesh/shape/shaper.rs` |
 | `mesh_shape_schedule_restarted` | `src/mesh/shape/shaper.rs` |
 | `mesh_shape_seat_lost` | `src/mesh/shape/book.rs` |
 | `mesh_shape_seats_changed` | `src/mesh/node.rs` |
@@ -1116,4 +1117,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1107 tokens.
+1108 tokens.

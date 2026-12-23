@@ -805,7 +805,16 @@ impl ShapeWire {
             }
         };
         match frame.encode() {
-            Ok(bytes) => self.enqueue_raw(link, lane, bytes, now_ms, out),
+            Ok(message) => {
+                // A row asked for again while its first copy still waits is
+                // not queued twice. Anything else may repeat on purpose.
+                let ev = if matches!(frame, Frame::Row { .. }) {
+                    ShaperEvent::EnqueueRow { lane, message }
+                } else {
+                    ShaperEvent::Enqueue { lane, message }
+                };
+                self.feed(link, ev, now_ms, out);
+            }
             Err(_) => out.push(ShapeOut::Refused {
                 link,
                 token: TOKEN_ENCODE_FAILED,
@@ -822,6 +831,16 @@ impl ShapeWire {
         now_ms: u64,
         out: &mut Vec<ShapeOut>,
     ) {
+        self.feed(link, ShaperEvent::Enqueue { lane, message }, now_ms, out);
+    }
+
+    fn feed(
+        &mut self,
+        link: LinkHandle,
+        ev: ShaperEvent<'_>,
+        now_ms: u64,
+        out: &mut Vec<ShapeOut>,
+    ) {
         let Some(s) = self.shapers.get_mut(&link) else {
             out.push(ShapeOut::Refused {
                 link,
@@ -830,7 +849,7 @@ impl ShapeWire {
             });
             return;
         };
-        let actions = s.on(ShaperEvent::Enqueue { lane, message });
+        let actions = s.on(ev);
         self.shaper_actions(link, actions, now_ms, out);
     }
 
@@ -1241,6 +1260,65 @@ mod tests {
         assert_eq!(got, Some(want), "the frame never crossed (now {now})");
         assert!(sizes.iter().all(|s| *s == usize::from(SHAPED_CELL_BYTES)));
         assert!(sizes.len() >= 2);
+    }
+
+    /// A row the peer asks for again while its first copy waits in the link's
+    /// queue is not queued twice; a want may repeat. Catches a wire that hands
+    /// rows to the shaper as any other message.
+    #[test]
+    fn a_row_asked_for_twice_is_queued_once_on_a_shaped_link() {
+        let mut a = ShapeWire::new(policy(), [1; 32], seed_fn(11));
+        let mut b = ShapeWire::new(policy(), [2; 32], seed_fn(22));
+        let offer = control(&keyed(&mut a, 1, true, 0)).remove(0);
+        keyed(&mut b, 9, false, 0);
+        let outs = b.handle(
+            ShapeInput::Offer {
+                link: LinkHandle(9),
+                bytes: offer,
+            },
+            1,
+        );
+        let answer = control(&outs).remove(0);
+        a.handle(
+            ShapeInput::Answer {
+                link: LinkHandle(1),
+                bytes: answer,
+            },
+            2,
+        );
+        assert!(a.is_shaped(LinkHandle(1)));
+        let mut ask = |frame: Frame, row: Option<RowFacts>| {
+            let outs = a.handle(
+                ShapeInput::Enqueue {
+                    link: LinkHandle(1),
+                    frame,
+                    row,
+                },
+                3,
+            );
+            assert!(
+                !outs.iter().any(|o| matches!(o, ShapeOut::Refused { .. })),
+                "{outs:?}"
+            );
+            outs.iter()
+                .filter(|o| {
+                    matches!(o, ShapeOut::Count { token }
+                    if *token == crate::mesh::shape::shaper::TOKEN_ROW_STILL_QUEUED)
+                })
+                .count()
+        };
+        let row = |n: u8| Frame::Row {
+            row_id: crate::mesh::frame::RowId([n; 32]),
+            statement_id: StatementId([n; 32]),
+            statement: std::sync::Arc::from(&[n; 900][..]),
+        };
+        assert_eq!(ask(row(1), Some(sync_row())), 0);
+        assert_eq!(ask(row(2), Some(sync_row())), 0);
+        assert_eq!(ask(row(1), Some(sync_row())), 1);
+        let want = Frame::Want {
+            ids: vec![StatementId([7; 32])],
+        };
+        assert_eq!(ask(want.clone(), None) + ask(want, None), 0);
     }
 
     /// Catches a frame that must not ride being queued, and an enqueue on a

@@ -28,7 +28,14 @@ store at once while the rows its owner was waiting for were dropped at a full qu
 stood still while it slept, so a fresh request could read as too old. A walk now gives way to the
 peer's frames, one walk runs at a time on a node that is no seat, and the clock is read afresh.
 
-**Persist 63.4.0 and CIRISVerify 26.1.0**, with their store migrations on open.
+**Shaped links.** A shaped link carries real data in at most half of its cells per ten-minute window.
+A long sync spent all of it in five minutes, and then a contact request or a chat message waited for
+the window to roll. Sync now leaves up to 256 cells of every window to them, so a message leaves
+within seconds. And while a link had nothing left to spend, the other side kept asking for rows that
+were already queued; each copy was queued again and took more than half of the next window. A row now
+waits once. Nothing changes in what an observer sees (FSD/TRANSPORT_TIERS_MODEL.md, T5).
+
+**Persist 63.4.1 and CIRISVerify 26.1.0**, with their store migrations on open.
 
 No wire change. A 47.6 node and a 47.7 node link both ways. Hosts: new arms on `InterfaceConfig`,
 `DirectFailure` and `BlobWait`; `..Default::default()` on a full `RnsDirectConfig` literal; always
