@@ -14,4 +14,5 @@ while True:
     c, _ = srv.accept()
     try: u = socket.create_connection(("127.0.0.1", port), 5)
     except OSError: c.close(); continue
+    u.settimeout(None)  # the wait was for the connection: an answer may take its time
     for x, y in ((c, u), (u, c)): threading.Thread(target=pump, args=(x, y), daemon=True).start()

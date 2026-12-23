@@ -1,5 +1,6 @@
 """app.py <kind A> <kind B> <scenario>: the whole app, each person behind their
-own NAT (`cone`: easy, `sym`: a fresh random port per destination). Runs inside
+own NAT (`cone`: easy, `sym`: a fresh random port per destination, `near`: the
+same within a few hundred ports). Runs inside
 the container `lab.sh` starts; the NATs are leviculum's scripts/natlab/nat_type.py,
 the scenario is CIRISHarness's."""
 import os, subprocess, sys
