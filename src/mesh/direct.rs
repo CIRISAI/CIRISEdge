@@ -22,7 +22,10 @@
 //!   from the initiator clears the yield.
 //! - **D4** One proposal per peer in flight. A proposal or an accept with no
 //!   outcome after `proposal_stale_ms` is dropped as gone.
-//! - **D5** Retries: base doubling to the cap, `PunchFailed` flat, `Glare`
+//! - **D5** Retries: base doubling to the cap, `PunchFailed` flat,
+//!   `PunchMissed` at the base for [`PUNCH_TRIES`] tries and then like
+//!   `PunchFailed` (the evidence says whether another try can go otherwise:
+//!   `RetryIsEvidenceFunction` in leviculum's `Strategy.tla`), `Glare`
 //!   and a "not yet" rejection at the base without doubling, a lost path at
 //!   the base with attempts reset, a closed link forgotten once per base
 //!   window. The predicate is asked again before every retry.
@@ -144,6 +147,11 @@ pub const GUARD_EXPIRED: &str = "direct_guard_expired";
 pub const PROPOSE_REFUSED: &str = "direct_propose_refused";
 /// A stall on a link that is not direct: the stall guard closes it, not this core.
 pub const STALL_NOT_DIRECT: &str = "direct_stall_not_direct";
+
+/// Tries at a punch that is a draw before the long wait: the birthday's three
+/// tranches in `Strategy.tla`, and the most one pair may escalate in leviculum's
+/// five-minute budget.
+pub const PUNCH_TRIES: u32 = 3;
 
 /// Most links tracked for one peer. The dialler keeps one; a second is a
 /// transient duplicate.
@@ -1334,7 +1342,10 @@ impl DirectLinks {
     fn delay_for(&self, failure: DirectFailure, attempts: u32) -> (u64, bool) {
         let base = self.cfg.retry_base_ms;
         match failure {
-            DirectFailure::PunchFailed => (self.cfg.punch_failed_ms, true),
+            DirectFailure::PunchMissed if attempts + 1 < PUNCH_TRIES => (base, true),
+            DirectFailure::PunchFailed | DirectFailure::PunchMissed => {
+                (self.cfg.punch_failed_ms, true)
+            }
             // Busy is "not now" (an upgrade in flight, or the peer's proposal
             // cooldown): not a refusal, never doubled.
             DirectFailure::Glare

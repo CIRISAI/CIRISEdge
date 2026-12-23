@@ -444,6 +444,58 @@ async fn node_two_nodes_over_rns_tcp_loopback_come_up_and_converge() {
     panic!("no free tcp port");
 }
 
+/// The same witness over WebSocket loopback: B accepts `ws://` where the
+/// system put it, A dials the URL, and the full stack runs over it. Would
+/// catch a WebSocket interface that comes up and carries no link, and one
+/// whose packets the seal or the replication cannot use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_two_nodes_over_rns_websocket_loopback_come_up_and_converge() {
+    let db = tempfile::tempdir().unwrap();
+    let mut cb = rns_config(db.path(), vec![]);
+    cb.listen_ws = vec![lo(0)];
+    let lb = RnsLink::new(cb).await.unwrap();
+    let at = lb.websocket_listen_addrs();
+    assert_eq!(at.len(), 1, "one WebSocket server");
+    assert_ne!(at[0].port(), 0, "the port the system gave");
+    let da = tempfile::tempdir().unwrap();
+    let mut ca = rns_config(da.path(), vec![]);
+    ca.bootstrap_ws = vec![format!("ws://{}/reticulum", at[0])];
+    let la = RnsLink::new(ca).await.unwrap();
+    assert!(la.websocket_listen_addrs().is_empty(), "A runs no server");
+    two_nodes_converge((da, la), (db, lb)).await;
+}
+
+/// A WebSocket peer and a TCP peer reach each other through one node: C
+/// accepts both and forwards. This is how a browser node meets the mesh.
+/// Would catch a WebSocket interface that is an island.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_a_websocket_node_reaches_a_tcp_node_through_a_third() {
+    for _ in 0..20 {
+        let port = free_tcp_port();
+        let dc = tempfile::tempdir().unwrap();
+        let mut cc = rns_config(dc.path(), vec![]);
+        cc.enable_transport = true;
+        cc.listen = vec![lo(port)];
+        cc.listen_ws = vec![lo(0)];
+        let Ok(hub) = RnsLink::new(cc).await else {
+            continue;
+        };
+        let ws = hub.websocket_listen_addrs()[0];
+        let db = tempfile::tempdir().unwrap();
+        let mut cb = rns_config(db.path(), vec![]);
+        cb.bootstrap = vec![lo(port)];
+        let lb = RnsLink::new(cb).await.unwrap();
+        let da = tempfile::tempdir().unwrap();
+        let mut ca = rns_config(da.path(), vec![]);
+        ca.bootstrap_ws = vec![format!("ws://{ws}")];
+        let la = RnsLink::new(ca).await.unwrap();
+        two_nodes_converge((da, la), (db, lb)).await;
+        drop(hub);
+        return;
+    }
+    panic!("no free tcp port");
+}
+
 /// The same witness over UDP loopback: each side listens on its own port and
 /// forwards to the other's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

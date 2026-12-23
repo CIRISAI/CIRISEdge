@@ -171,8 +171,13 @@ pub enum DirectFailure {
     ProbeFailed,
     /// The peer stopped answering partway through.
     Timeout,
-    /// No punch frame got through (symmetric NAT or a firewall).
+    /// No punch frame got through (symmetric NAT or a firewall), and nothing
+    /// says another try would go otherwise.
     PunchFailed,
+    /// No punch frame got through, and another try may: one end's NAT picks
+    /// its ports at random, so each try is a fresh draw, or this node's router
+    /// answered only after the try had gone on without it.
+    PunchMissed,
     /// Both ends proposed at once and the other's proposal won.
     Glare,
     /// The punched interface went down before the link moved onto it.
@@ -198,6 +203,7 @@ impl DirectFailure {
             Self::ProbeFailed => "direct_failed_probe_failed",
             Self::Timeout => "direct_failed_timeout",
             Self::PunchFailed => "direct_failed_punch_failed",
+            Self::PunchMissed => "direct_failed_punch_missed",
             Self::Glare => "direct_failed_glare",
             Self::InterfaceLost => "direct_failed_interface_lost",
             Self::HeldTooLong => "direct_failed_held_too_long",

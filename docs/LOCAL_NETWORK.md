@@ -18,7 +18,8 @@ without it.
 ## The rule
 
 **The invariant is consent.** A node touches the local network only because the user chose to:
-they opted into router port mapping (`ConsentReason::PortMappingOptIn`), or they started a
+they opted into router port mapping (`ConsentReason::PortMappingOptIn`), the operator installed
+it as a server (`ConsentReason::ServerInstall`, never on a person's own device), or they started a
 local discovery (`ConsentReason::UserStartedDiscovery`), such as scanning for a local service.
 The host records that choice in `RnsConfig::local_network: LocalNetworkConsent`, which is
 `NotGiven` by default. On iOS this is also what keeps the system's local-network prompt from
@@ -35,7 +36,7 @@ a host can never believe a feature is on when it is not.
 | `port_mapping = true` / `with_port_mapping(true)` | `port_mapping` | `port mapping needs local-network consent` |
 | `InterfaceConfig::Auto(..)` | `auto` | `an AutoInterface (LAN discovery) needs ...` |
 | `InterfaceConfig::Udp` with `forward` at a broadcast (limited, or any IPv4 `.255`) or multicast address | `udp_broadcast` | `a UDP interface that broadcasts or multicasts needs ...` |
-| `InterfaceConfig::TcpClient` (or `bootstrap`) or `InterfaceConfig::Udp` aimed at a LAN address: RFC 1918, `169.254/16`, `fe80::/10`, `fc00::/7` | `lan_peer` | `an interface to a LAN address needs ...` |
+| `InterfaceConfig::TcpClient` (or `bootstrap`), `InterfaceConfig::WebSocketClient` (or `bootstrap_ws`) or `InterfaceConfig::Udp` aimed at a LAN address: RFC 1918, `169.254/16`, `fe80::/10`, `fc00::/7`; for WebSocket also a `.local` name | `lan_peer` | `an interface to a LAN address needs ...` |
 
 Every message ends the same way, with what to do: `...: set RnsConfig::local_network from the
 user's answer (RnsConfig::with_local_network_consent; see docs/LOCAL_NETWORK.md)`. The telemetry

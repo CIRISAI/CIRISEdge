@@ -223,6 +223,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `direct_failed_peer_fell_back` | `src/mesh/link.rs` |
 | `direct_failed_probe_failed` | `src/mesh/link.rs` |
 | `direct_failed_punch_failed` | `src/mesh/link.rs` |
+| `direct_failed_punch_missed` | `src/mesh/link.rs` |
 | `direct_failed_rejected_busy` | `src/mesh/link.rs` |
 | `direct_failed_rejected_holding` | `src/mesh/link.rs` |
 | `direct_failed_rejected_not_yet` | `src/mesh/link.rs` |
@@ -1115,4 +1116,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1106 tokens.
+1107 tokens.

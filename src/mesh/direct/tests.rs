@@ -385,6 +385,19 @@ fn each_failure_kind_backs_off_by_its_rule() {
     }
 }
 
+/// D5, `RetryIsEvidenceFunction`. Catches a pair left on the relay for an hour
+/// after one unlucky draw, and one that draws for ever.
+#[test]
+fn a_missed_punch_is_tried_again_soon_and_not_for_ever() {
+    for seed in [3u64, 11, 29] {
+        let v = delays(DirectFailure::PunchMissed, 5, seed);
+        for (i, d) in v.iter().enumerate() {
+            let want = if i < 2 { 60_000 } else { 3_600_000 };
+            assert!(within(*d, want), "miss {i}: {d}, wanted about {want}");
+        }
+    }
+}
+
 /// D5, `WaitNotBackedOffAsRefusal`. Catches a "not yet" rejection that advances
 /// the doubling, so a peer that is only waiting for a room is retried less and
 /// less often.

@@ -23,15 +23,37 @@ build: `InterfaceError::NoLocalNetworkConsent { feature: "port_mapping" }`, "por
 local-network consent: ...". See docs/LOCAL_NETWORK.md.
 
 Edge always hands this value to leviculum's builder
-(`ReticulumNodeBuilder::enable_port_mapping`), so a leviculum config file
-cannot turn it on without the host. It is read when the layer is built; to
-change it, rebuild the layer.
+(`ReticulumNodeBuilder::port_mapping`), so neither leviculum's own default,
+which is on, nor a leviculum config file can turn it on without the host.
+
+**The rule: no port is opened on a user's router without that user's yes.**
+Every other NAT technique (punching, IPv6, prediction, asking observers what
+this node's NAT looks like) changes nothing on the router and is on by default.
+
+To change it on a running node, for a switch in the settings:
+
+```rust
+link.set_port_mapping(true, LocalNetworkConsent::Given {
+    reason: ConsentReason::PortMappingOptIn,
+}).await?;
+link.set_port_mapping(false, LocalNetworkConsent::NotGiven).await?;
+```
+
+It holds at once, both ways, and across suspend and resume. Off deletes every
+port this node opened. On without consent is refused and asks no router. The
+next build reads the config again, so store the answer too.
 
 ### What it does when on
 
-- It asks the default gateway to forward these ports: each TCP server port
-  in `listen` and `interfaces` (not loopback-bound ones), and the UDP port of
-  the direct-link facilitator, if this node serves one. It tries PCP
+- It asks the default gateway to forward these ports: each TCP and WebSocket
+  server port in `listen`, `listen_ws` and `interfaces` (not loopback-bound
+  ones), and the UDP port of the direct-link facilitator, if this node serves
+  one.
+- With `RnsConfig::direct` set it also asks for one port per direct link, for
+  as long as that link lives. The peer then dials straight in where a punch
+  fails and the link would stay on the relay. This is the part that matters
+  for a node with no listener. The port is asked for while the facilitator is
+  probed, so it adds no wait. It tries PCP
   (RFC 6887), then NAT-PMP (RFC 6886), then UPnP-IGD.
 - It runs in the background, and building the node never waits for a
   gateway.
@@ -44,16 +66,15 @@ change it, rebuild the layer.
 - At info level it logs the protocol, port and method, never the external
   address. The address is logged at debug only.
 
-Session (punch) sockets are not mapped. That follow-up is leviculum#112
-item 3, with a built branch, `feat/gap1-punch-portmap`. A phone usually
-has no listener, so on a phone this switch maps nothing until that lands.
-It matters for a home node that listens or serves a facilitator.
+`RnsLink::direct_links()` says what this did for direct links: how attempts
+ended by this node's NAT class, and, for the router, ports asked for, granted
+and refused, and paths that came in through one. Counts and classes only.
 
-## What the host must ask the user (first run)
+## What the host shows the user
 
 Turning this on opens ports on the user's own router to their device, for
-as long as the node runs. Ask once, on first run, before turning it on, and
-offer the same setting later to turn it off. Suggested copy:
+as long as the node runs. Offer it as a switch, off until the user turns it
+on, that says what it opens and who can then reach the device. Suggested copy:
 
 > **Let others reach this device directly?**
 > CIRIS can ask your home router to open a port to this device, so your
@@ -94,9 +115,10 @@ How to read them: with `enabled` and `held > 0`, the router maps. With
 
 ## Limits
 
-- On Android 10+ and iOS, apps may not be able to read the routing table.
-  PCP and NAT-PMP then find no gateway. UPnP needs multicast (a multicast
-  lock on Android, the multicast entitlement on iOS).
+- **Phones (leviculum#125).** On iOS the gateway cannot be found, so PCP and
+  NAT-PMP have nobody to ask, and UPnP needs Apple's multicast entitlement:
+  without it the switch does nothing there. On Android 10 and later only UPnP
+  works, while the app holds a multicast lock.
 - A router can grant a mapping and still drop inbound traffic. `mapped` is
   not `verified`.
 - Some IDS and router firmware log PCP, NAT-PMP or SSDP traffic.
