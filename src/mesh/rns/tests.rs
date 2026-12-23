@@ -2439,6 +2439,18 @@ fn a_failed_punch_is_a_miss_only_on_evidence() {
         "both: hopeless"
     );
     assert_eq!(missed_or_failed(f, punch(0, 0), false), f, "nothing new");
+    // Would catch the wait of over an hour a real pair was given: this end
+    // knocked 1,824 times on ports the other end had predicted wrongly.
+    let guessed = leviculum_core::direct_link::PunchCounts {
+        knocks: 1_824,
+        ..Default::default()
+    };
+    assert_eq!(missed_or_failed(f, guessed, false), m, "a wrong guess");
+    let sprayed = leviculum_core::direct_link::PunchCounts {
+        knocks: 900,
+        ..punch(900, 256)
+    };
+    assert_eq!(missed_or_failed(f, sprayed, false), f, "both, all spray");
     assert_eq!(
         missed_or_failed(f, punch(0, 0), true),
         m,
