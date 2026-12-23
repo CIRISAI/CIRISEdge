@@ -1,4 +1,8 @@
-# CIRIS Edge 47.6.3: the features it has, and where each stands
+# CIRIS Edge 47.7.0: the features it has, and where each stands
+
+**47.7.0** is 47.6.3 on leviculum 0.35.0+ciris.4, persist v63.4.0 and CIRISVerify v26.1.0: WebSocket
+interfaces, a punch in the strategy model's order, a router port per direct link on the user's yes,
+and store walks that give way to the peer (#1205).
 
 **47.6.3** is 47.6.2 with contacts handed device lists on the real store (#1178), and counters
 for each shaped link's agreed class and its cells.
@@ -151,6 +155,7 @@ feature `transport-reticulum`. There is no per-interface feature and no packet-r
 | Interface | State of its testing | Witness |
 |---|---|---|
 | TCP server, TCP client | Traffic tested (loopback), and the runtime over it | `node_two_nodes_over_rns_tcp_loopback_come_up_and_converge` |
+| WebSocket server, WebSocket client (off until the host names an address; docs/WEBSOCKET.md) | Traffic tested (loopback), and the runtime over it, also to a TCP node through a third | `node_two_nodes_over_rns_websocket_loopback_come_up_and_converge`, `node_a_websocket_node_reaches_a_tcp_node_through_a_third` |
 | UDP | Traffic tested (loopback), and the runtime over it | `node_two_nodes_over_rns_udp_loopback_come_up_and_converge` |
 | Auto (LAN discovery) | Discovery tested on a host with multicast; skipped by name where there is none | `two_auto_nodes_discover_each_other_over_multicast_loopback` |
 | Local (shared instance), Pipe, I2P | Build only; I2P has no traffic witnessed | `every_interface_that_needs_no_hardware_builds` |
@@ -285,6 +290,10 @@ witness exercises it; its witnesses are the wire's own tests.
 | # | Feature | State | Module | Witness |
 |---|---|---|---|---|
 | 9.1 | Direct links: the policy and its runtime hookup (standing, glare, retries, retire, facilitator; `direct_links`), when `WireConfig::direct` is set | DRIVEN when configured | `src/mesh/direct.rs`, `src/mesh/wire/direct.rs` | `node_a_relayed_link_is_proposed_accepted_and_reads_direct_with_the_new_part_size` |
+| 9.3 | What a punch tries, in the order of leviculum's `Strategy.tla`: the same network, then IPv6, then the public address, then predicted ports and birthday sockets where the NAT calls for them. Peers and observers at other addresses say what this node's NAT is. Every technique is on by default except the one that opens a port on the user's router | DRIVEN when configured | leviculum 0.35 `direct_link`, `src/mesh/rns.rs` | leviculum `a_pair_on_one_network_settles_there_and_falls_back_when_it_is_dead`, `every_facilitator_and_observer_is_handed_to_the_transport` |
+| 9.4 | A port on the user's router per direct link and per listener, only on the user's yes, switched while the node runs | DRIVEN when the user says yes | `src/mesh/rns.rs`, `src/mesh/rns/consent.rs` | `a_direct_link_asks_the_router_only_on_the_users_yes`, `port_mapping_cannot_be_turned_on_without_the_users_yes` |
+| 9.5 | A punch that failed is tried again soon where another try can go otherwise, at most three times, and otherwise waits an hour or for a network change | DRIVEN | `src/mesh/direct.rs` | `a_missed_punch_is_tried_again_soon_and_not_for_ever`, `a_failed_punch_is_a_miss_only_on_evidence` |
+| 9.6 | How direct links ended, by NAT class, and the router's part (`RnsLink::direct_links`): counts, never an address | DRIVEN | `src/mesh/rns.rs` | `a_new_node_reports_no_direct_link_and_no_router_use` |
 | 9.2 | Scripted direct paths in the in-memory network | BUILT | `src/mesh/link/mem/direct.rs` | `an_accepted_upgrade_moves_both_ends_and_retiring_moves_them_back` |
 
 Without `WireConfig::direct` the runtime refuses a direct-link proposal at once and counts it
