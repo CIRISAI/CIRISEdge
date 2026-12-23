@@ -882,7 +882,7 @@ struct Shared {
     /// The host's serve seats and a count bumped on every change.
     host_seats: Mutex<(u64, Vec<PeerRef>)>,
     /// One walk at a time across this node's sessions; `None` on a seat.
-    walk_gate: Option<Arc<tokio::sync::Semaphore>>,
+    walk_gate: Option<Arc<super::driver::WalkGate>>,
     /// This node, as peers name it.
     me: PeerRef,
     own_shaped_only: bool,
@@ -1416,7 +1416,7 @@ impl Mesh {
             person_pace_ms: wire.person_pace_ms,
             accord_bundles: wire.accord_bundles,
             host_seats: Mutex::new((0, wire.serve_seats.clone())),
-            walk_gate: (!own_seat).then(|| Arc::new(tokio::sync::Semaphore::new(1))),
+            walk_gate: (!own_seat).then(Arc::default),
             me: me.clone(),
             own_shaped_only: shaping.as_ref().is_some_and(|p| p.shaped_only),
             bulk: BulkBook::new(),

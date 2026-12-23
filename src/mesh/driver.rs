@@ -464,14 +464,48 @@ pub struct DriverPulse {
     /// serve seat: a page is read and decided only while holding it, and the
     /// session then waits as long as the page took, so walking uses at most
     /// about half a core. `None`: no gate, no pause (a seat).
-    pub walk_gate: Option<Arc<tokio::sync::Semaphore>>,
+    pub walk_gate: Option<Arc<WalkGate>>,
 }
 
 /// Count: a paced session's page waited because another session of the node
 /// held the walk gate.
 pub const TOKEN_WALK_GATE_BUSY: &str = "mesh_driver_walk_gate_busy";
-/// How soon a page that found the walk gate held is tried again, in ms.
-const WALK_GATE_RETRY_MS: u64 = 50;
+
+/// One feed page at a time across a node's sessions. A session takes it only
+/// at the moment it reads, never while it waits for anything else, so one with
+/// a busy peer keeps no other from its walk; the ones that found it taken are
+/// woken when it is free.
+#[derive(Debug)]
+pub struct WalkGate {
+    taken: std::sync::atomic::AtomicBool,
+    freed: watch::Sender<u64>,
+}
+
+impl Default for WalkGate {
+    fn default() -> Self {
+        Self {
+            taken: std::sync::atomic::AtomicBool::new(false),
+            freed: watch::Sender::new(0),
+        }
+    }
+}
+
+impl WalkGate {
+    /// Take the gate, or `None` while another session reads its page.
+    fn try_take(self: &Arc<Self>) -> Option<WalkTurn> {
+        (!self.taken.swap(true, Ordering::AcqRel)).then(|| WalkTurn(Arc::clone(self)))
+    }
+}
+
+/// The gate held for one page; dropping it wakes the sessions that wait.
+struct WalkTurn(Arc<WalkGate>);
+
+impl Drop for WalkTurn {
+    fn drop(&mut self) {
+        self.0.taken.store(false, Ordering::Release);
+        self.0.freed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+}
 
 /// Settings for [`run_peer`].
 #[derive(Debug, Clone)]
@@ -707,9 +741,13 @@ struct Driver {
     /// A feed page was read in this turn of the loop: a further page waits
     /// for the next turn, so frames that came meanwhile are taken first.
     page_in_turn: bool,
-    /// A paced session's next page waits until then (as long as the last
-    /// page took, or a short retry while another session holds the gate).
-    paced_until: Option<u64>,
+    /// A paced session's next page waits until then: as long as the last page
+    /// took. Real time, not the session's clock: it is about the processor.
+    paced_until: Option<tokio::time::Instant>,
+    /// The next page found the gate taken and waits to be told it is free.
+    gate_waits: bool,
+    /// How this session is told.
+    gate_freed: Option<watch::Receiver<u64>>,
     /// When the last feed page was read, and until when the held read waits
     /// (the ladder's wait between pages), in the clock's milliseconds.
     last_feed_read_ms: Option<u64>,
@@ -1281,36 +1319,41 @@ impl Driver {
         true
     }
 
-    fn walk_gate(&self) -> Option<Arc<tokio::sync::Semaphore>> {
+    fn walk_gate(&self) -> Option<Arc<WalkGate>> {
         self.pulse.as_ref().and_then(|p| p.walk_gate.clone())
     }
 
     /// Read and decide the held page. A paced session holds the node's walk
-    /// gate while it does (another session's walk makes it retry shortly),
-    /// then waits as long as the page took.
-    async fn next_page(&mut self, clock: &dyn Clock) -> Option<Stop> {
+    /// gate while it does (another session's page makes it wait to be told
+    /// the gate is free), then waits as long as the page took.
+    async fn next_page(&mut self) -> Option<Stop> {
         let gate = self.walk_gate();
-        let permit = match &gate {
+        let turn = match &gate {
             None => None,
             Some(g) => {
-                let Ok(p) = Arc::clone(g).try_acquire_owned() else {
+                // Seen before the try, so a gate freed right after it still
+                // wakes this session.
+                self.gate_freed
+                    .get_or_insert_with(|| g.freed.subscribe())
+                    .borrow_and_update();
+                let Some(turn) = g.try_take() else {
                     self.ctx.counters.add(TOKEN_WALK_GATE_BUSY);
-                    self.paced_until = Some(clock.now_ms().saturating_add(WALK_GATE_RETRY_MS));
+                    self.gate_waits = true;
                     return None;
                 };
-                Some(p)
+                Some(turn)
             }
         };
         let (class, cursor, limit) = self.held_read.take()?;
-        let began = clock.now_ms();
+        let began = tokio::time::Instant::now();
         let stop = match self.read_feed(class, cursor, limit).await {
             Ok(ev) => self.handle(ev).await.err(),
             Err(e) => Some(e),
         };
-        drop(permit);
+        drop(turn);
         if gate.is_some() {
-            let took = clock.now_ms().saturating_sub(began);
-            self.paced_until = Some(clock.now_ms().saturating_add(took));
+            let now = tokio::time::Instant::now();
+            self.paced_until = Some(now + (now - began));
         }
         stop
     }
@@ -1415,6 +1458,7 @@ impl Driver {
             let resume = held_class.is_some()
                 && self.outbox.len() < OUTBOX_HIGH
                 && self.paced_until.is_none()
+                && !self.gate_waits
                 && !held_class.is_some_and(|class| self.page_must_wait(class));
             tokio::select! {
                 biased;
@@ -1525,12 +1569,28 @@ impl Driver {
                     self.read_not_before = None;
                 }
                 // A paced session's wait after a page is over.
-                () = sleep_until_wake(self.paced_until, &*clock) => {
+                () = async {
+                    match self.paced_until {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
                     self.paced_until = None;
+                }
+                // Another session's page is done: try the gate again.
+                () = async {
+                    match self.gate_freed.as_mut() {
+                        // The gate cannot go away while this session holds it
+                        // through its pulse; if it did, the next try says so.
+                        Some(freed) => drop(freed.changed().await),
+                        None => std::future::pending().await,
+                    }
+                }, if self.gate_waits => {
+                    self.gate_waits = false;
                 }
                 // Last, and only when nothing above is ready: the next page.
                 () = std::future::ready(()), if resume => {
-                    stop = self.next_page(&*clock).await;
+                    stop = self.next_page().await;
                 }
             }
             if stop.is_some() {
@@ -1700,6 +1760,8 @@ pub async fn run_peer(
         held_read: None,
         page_in_turn: false,
         paced_until: None,
+        gate_waits: false,
+        gate_freed: None,
         last_feed_read_ms: None,
         read_not_before: None,
         clock: Arc::clone(&clock),

@@ -314,11 +314,28 @@ async fn world_setup(
     })
     .await;
     // Let the feed reads finish before anything is put. A node reads its feed
-    // at link-up (`mesh_advertise_ids_first_sync`) and again in the one re-ask
-    // pass that admitting the other's key statement owes
-    // (`mesh_advertise_reask_pass`); a read that came after the test had put
-    // the person's rows would advertise them and A would hold them before the
-    // fetch asked. (A real-time sleep here only guessed at this.)
+    // at link-up (`mesh_advertise_ids_first_sync`), holds back one
+    // statement (`mesh_advertise_withheld`), and asks about it again in one
+    // re-ask pass after a store change (`mesh_advertise_reask_pass`); a read
+    // that came after the test had put the person's rows would advertise them
+    // and A would hold them before the fetch asked. (A real-time sleep here
+    // only guessed at this.)
+    let read_once = |m: &MeshHandle| {
+        total(m, "mesh_advertise_ids_first_sync") >= 1 && total(m, "mesh_advertise_withheld") >= 1
+    };
+    eventually("both nodes have read their feed once", || async {
+        read_once(&ma) && read_once(&mb)
+    })
+    .await;
+    // Whether admitting the other's key statement came before that read or
+    // after it is the order of two tasks: a walk gives way to the peer's
+    // frames, so it often came before, and then no pass is owed. A change made
+    // now, after the read, owes the pass either way.
+    for m in [&ma, &mb] {
+        if total(m, "mesh_advertise_reask_trigger") == 0 {
+            m.store_changed();
+        }
+    }
     let settled = |m: &MeshHandle| {
         total(m, "mesh_advertise_ids_first_sync") >= 1 && total(m, "mesh_advertise_reask_pass") >= 1
     };
