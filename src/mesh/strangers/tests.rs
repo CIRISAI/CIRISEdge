@@ -683,3 +683,221 @@ async fn a_restart_keeps_the_count() {
     assert_eq!(bad.used(), 0);
     assert_eq!(bad.rec.totals()[TOKEN_FILE_FAILED], 1);
 }
+
+impl Rig {
+    /// Whether `row`, offered again on `link`, is not worth fetching.
+    async fn turned_away(&self, link: u64, peer: Option<&str>, row: &Arc<[u8]>) -> bool {
+        self.gate
+            .for_link(LinkHandle(link), peer.map(PeerRef::new))
+            .turned_away(&StatementId(sha(row)))
+            .await
+    }
+
+    fn total(&self, token: &str) -> u64 {
+        self.rec.totals().get(token).copied().unwrap_or(0)
+    }
+}
+
+/// Would catch a full node that has the same rows sent again on every pass of
+/// every peer, to put them back again (#1222), and one that then takes them
+/// all at once when there is room for a few.
+#[tokio::test]
+async fn a_row_put_back_is_fetched_again_only_when_there_is_room() {
+    let r = rig_with(&small());
+    r.fill().await;
+    for l in [1, 2] {
+        r.gate.link_up(LinkHandle(l), None);
+    }
+    let rows: Vec<_> = (0..40).map(|i| r.public(&format!("again-{i}"))).collect();
+    for x in &rows {
+        assert!(!r.turned_away(1, Some("stranger"), x).await, "never seen");
+        assert!(!r.keeps(1, Some("stranger"), x, Why::Offered).await);
+    }
+    for _ in 0..3 {
+        for x in &rows {
+            assert!(r.turned_away(1, Some("stranger"), x).await);
+            assert!(r.turned_away(2, Some("another"), x).await, "on any link");
+        }
+    }
+    assert_eq!(r.total(TOKEN_NOT_ASKED), 240);
+    // A day lets out 16 rows, ten of them on one link at most.
+    r.clock.advance(DAY);
+    let mut through = Vec::new();
+    for x in &rows {
+        if !r.turned_away(1, Some("stranger"), x).await {
+            through.push(Arc::clone(x));
+        }
+    }
+    assert_eq!(through.len(), 10, "as many as there is room for");
+    assert!(
+        !r.turned_away(1, Some("stranger"), &through[0]).await,
+        "on its way here"
+    );
+    assert!(
+        r.turned_away(2, Some("another"), &through[0]).await,
+        "one link brings it"
+    );
+    for x in &through {
+        assert!(r.keeps(1, Some("stranger"), x, Why::Offered).await);
+    }
+    // One that never came gives its place back.
+    let mut other = 0;
+    for x in rows.iter().filter(|x| !through.contains(x)) {
+        other += u32::from(!r.turned_away(2, Some("another"), x).await);
+    }
+    assert_eq!(other, 6, "what the node has left");
+    r.clock.advance(PLACE_MS);
+    let mut again = 0;
+    for x in rows.iter().filter(|x| !through.contains(x)) {
+        again += u32::from(!r.turned_away(2, Some("another"), x).await);
+    }
+    assert_eq!(again, 6);
+}
+
+/// Would catch notes that grow without bound, or that push out others: past
+/// the bound a row is fetched as before, and counted.
+#[tokio::test]
+async fn the_notes_are_bounded_and_a_held_row_leaves_none() {
+    let r = rig_with(&StrangerRowsConfig {
+        refill_per_day: Some(0),
+        ..small()
+    });
+    r.fill().await;
+    r.gate.link_up(LinkHandle(1), None);
+    let already = r.gate.lock().notes.len();
+    let rows: Vec<_> = (0..NOTES + 5 - already)
+        .map(|i| r.public(&format!("n-{i}")))
+        .collect();
+    for x in &rows {
+        assert!(!r.keeps(1, Some("s"), x, Why::Offered).await);
+    }
+    assert_eq!(r.gate.lock().notes.len(), NOTES);
+    assert_eq!(r.total(TOKEN_NOT_NOTED), 5);
+    assert!(!r.turned_away(1, Some("s"), &rows[rows.len() - 1]).await);
+    r.gate
+        .for_link(LinkHandle(1), None)
+        .is_held(&StatementId(sha(&rows[0])));
+    assert_eq!(r.gate.lock().notes.len(), NOTES - 1);
+    // The free place is taken first; for the next one the idle ones go.
+    r.clock.advance(NOTE_IDLE_MS);
+    for x in &rows[rows.len() - 2..] {
+        assert!(!r.keeps(1, Some("s"), x, Why::Offered).await);
+    }
+    assert_eq!(r.gate.lock().notes.len(), 2);
+}
+
+/// splitmix64: the same runs every time.
+fn roll(x: &mut u64) -> u64 {
+    *x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// The rule that matters: a row is never left unfetched that the limit would
+/// take. Rows of every kind are put back at a full node, then something
+/// changes (standing, a key's record, a trusted key's naming, a room, a day),
+/// and the note's answer is held against what the limit does with the bytes.
+/// The other way round, a row fetched and put back again, is allowed only
+/// where the bytes are needed to tell.
+#[tokio::test]
+async fn no_row_the_limit_would_take_is_left_unfetched() {
+    let (mut left, mut taken) = (0, 0);
+    for seed in 0..600u64 {
+        let mut x = seed;
+        let class = if seed % 3 == 0 {
+            Limit::SEAT
+        } else {
+            Limit::PHONE
+        };
+        let r = rig_of(&small(), class);
+        r.fill().await;
+        // The half for known keys is filled as well, on a seat.
+        r.gate.link_up(LinkHandle(1), None);
+        let peer = ciris_verify_core::edition2::identity_ref(&[3; 32]);
+        let key = ["k1", "seat", "friend"][usize::try_from(roll(&mut x) % 3).unwrap()];
+        let family = ["scores:x", "key:record", "chat"][usize::try_from(roll(&mut x) % 3).unwrap()];
+        let to_us = roll(&mut x) % 4 == 0;
+        let facts = StrangerFacts {
+            everyone: roll(&mut x) % 2 == 0,
+            key: (roll(&mut x) % 5 != 0).then(|| Arc::from(key)),
+            signed_by: (roll(&mut x) % 2 == 0).then(|| Arc::from(key)),
+            room: (roll(&mut x) % 4 == 0).then_some([1; 32]),
+            cuts: roll(&mut x) % 4 == 0,
+            rule: false,
+        };
+        let cuts = facts.cuts;
+        let names: &[&str] = if to_us { &["my-person"] } else { &["else"] };
+        let row = r.row("probe", facts, names, family);
+        if roll(&mut x) % 2 == 0 {
+            r.store.b().keys.insert(key.into(), T0 - 3 * 86_400_000);
+        }
+        // The reserve is used up too, on this link and in all.
+        for i in 0..40 {
+            r.gate.link_up(LinkHandle(500 + i), None);
+            let own = r.row(
+                &format!("own-{i}"),
+                StrangerFacts::default(),
+                &["my-person"],
+                "chat",
+            );
+            r.keeps(500 + i, Some("x"), &own, Why::Offered).await;
+        }
+        if r.keeps(1, Some(&peer), &row, Why::Offered).await {
+            continue;
+        }
+        for _ in 0..=roll(&mut x) % 2 {
+            match roll(&mut x) % 9 {
+                0 => {
+                    r.store.b().direct.insert(peer.clone());
+                    r.gate.standing_changed();
+                }
+                1 => {
+                    r.store.b().direct.insert(key.into());
+                    r.gate.standing_changed();
+                }
+                2 => {
+                    r.store.b().keys.insert(key.into(), T0);
+                }
+                3 => {
+                    let by = ["seat", "friend", "k2"][usize::try_from(roll(&mut x) % 3).unwrap()];
+                    r.store.b().naming.insert(sha(&row), vec![PeerRef::new(by)]);
+                }
+                4 => {
+                    r.store.b().members.insert([1; 32]);
+                    r.gate.standing_changed();
+                }
+                5 => r.clock.advance(DAY * (roll(&mut x) % 3)),
+                6 => {
+                    r.store.b().takes_out.insert(
+                        row.to_vec(),
+                        [None, Some(true), Some(false)][usize::try_from(roll(&mut x) % 3).unwrap()],
+                    );
+                    // What the bytes must tell is asked again in time.
+                    r.clock.advance(CUT_AGAIN_MS);
+                }
+                7 => {
+                    r.store
+                        .b()
+                        .signers
+                        .insert(sha(b"named"), vec![PeerRef::new(key)]);
+                    r.store
+                        .b()
+                        .naming
+                        .insert(sha(b"named"), vec![PeerRef::new("seat")]);
+                }
+                _ => {}
+            }
+        }
+        let away = r.turned_away(1, Some(&peer), &row).await;
+        let kept = r.keeps(1, Some(&peer), &row, Why::Offered).await;
+        assert!(!(away && kept), "seed {seed}: left out though it is taken");
+        if !away && !kept {
+            assert!(cuts, "seed {seed}: fetched only to be put back");
+        }
+        left += u32::from(away);
+        taken += u32::from(kept);
+    }
+    assert!(left > 100 && taken > 100, "{left} left, {taken} taken");
+}

@@ -1111,6 +1111,18 @@ impl Driver {
             }
             Action::Has { statement_id } => {
                 let has = self.ctx.retry(|| s.has(&statement_id)).await?;
+                if let Some(g) = &self.ctx.strangers {
+                    if has {
+                        g.is_held(&statement_id);
+                    } else if !self
+                        .asked
+                        .as_ref()
+                        .is_some_and(|b| b.was_offered(&statement_id))
+                        && g.turned_away(&statement_id).await
+                    {
+                        return Ok(vec![Event::NotWorthAsking { statement_id }]);
+                    }
+                }
                 Ok(vec![Event::Held { statement_id, has }])
             }
             Action::NoteFinal { statement_id } => {
@@ -1272,6 +1284,11 @@ impl Driver {
                 else {
                     return Ok(vec![Event::PutBack { statement_id }]);
                 };
+                if let (Some(g), PutOutcome::Admitted | PutOutcome::AlreadyHeld) =
+                    (&self.ctx.strangers, &outcome)
+                {
+                    g.is_held(&statement_id);
+                }
                 let mut admitted = matches!(outcome, PutOutcome::Admitted);
                 if admitted && file_row {
                     self.admitted.note_file();

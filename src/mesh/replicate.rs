@@ -203,6 +203,9 @@ pub const TOKEN_REWANT_SENT: &str = "mesh_disclosure_rewant";
 pub const TOKEN_REWANT_DROPPED: &str = "mesh_disclosure_rewant_dropped";
 /// Re-wants remembered for a late answer, and re-wants held for a check.
 const LATE_ONCE_MAX: usize = 64;
+/// A statement that waited this long for its turn is looked up once more
+/// before it is asked for.
+const RECHECK_AFTER_MS: u64 = 1_000;
 /// Count: a re-want that landed while the store was asked about its id; it
 /// goes out when the answer comes.
 pub const TOKEN_REWANT_AFTER_CHECK: &str = "mesh_disclosure_rewant_after_check";
@@ -358,6 +361,9 @@ pub const TOKEN_ADVERTISE_IDS_AHEAD: &str = "mesh_advertise_ids_ahead";
 pub const TOKEN_WANT_IDS_RECEIVED: &str = "mesh_want_ids_received";
 /// Count (by amount): ids in `Want` frames sent to this peer.
 pub const TOKEN_WANT_IDS_SENT: &str = "mesh_want_ids_sent";
+/// Count: a row waited for its turn to be asked for, and came from another
+/// peer meanwhile.
+pub const TOKEN_WANT_NOT_NEEDED: &str = "mesh_want_not_needed";
 /// Count: a row served to this peer.
 pub const TOKEN_ROW_SERVED: &str = "mesh_row_served";
 /// Count (by amount): body bytes of the rows served to this peer.
@@ -618,6 +624,12 @@ pub enum Event<'a> {
         statement_id: StatementId,
         /// Whether the store holds it (held rows included).
         has: bool,
+    },
+    /// The other answer to `Action::Has`: not held, and the caller would only
+    /// drop the row if it came (the limit on strangers' rows, CIRISEdge#1222).
+    NotWorthAsking {
+        /// The statement asked about.
+        statement_id: StatementId,
     },
     /// The answer to `Action::Apply`.
     Applied {
@@ -1195,10 +1207,17 @@ pub struct PeerSession {
     known_order: VecDeque<StatementId>,
     // want side
     checking: BTreeMap<StatementId, u8>,
+    /// Statements whose turn to be wanted came long after the store was asked
+    /// about them: it is asked once more, for another peer may have brought
+    /// them. They count as in flight. With their class.
+    rechecking: BTreeMap<StatementId, u8>,
+    /// Those of them still missing, wanted together once all are answered.
+    rechecked: Vec<(StatementId, u8)>,
     /// Owed statements whose retry is waiting for the store's `has`: held
     /// (kept by the store, do nothing) or not (want it again).
     owed_checking: BTreeMap<StatementId, (u8, u32)>,
-    backlog: [VecDeque<(StatementId, u32)>; 3],
+    /// Each with its attempts and when it was put here.
+    backlog: [VecDeque<(StatementId, u32, u64)>; 3],
     backlog_set: BTreeSet<StatementId>,
     owed: BTreeMap<StatementId, Owed>,
     wanted: BTreeMap<StatementId, WantState>,
@@ -1383,6 +1402,8 @@ impl PeerSession {
             known_order: VecDeque::new(),
             checking: BTreeMap::new(),
             owed_checking: BTreeMap::new(),
+            rechecking: BTreeMap::new(),
+            rechecked: Vec::new(),
             backlog: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             backlog_set: BTreeSet::new(),
             owed: BTreeMap::new(),
@@ -1513,6 +1534,8 @@ impl PeerSession {
             known_order: _,
             checking: _,
             owed_checking: _,
+            rechecking: _,
+            rechecked: _,
             backlog: _,
             backlog_set: _,
             owed: _,
@@ -1697,6 +1720,8 @@ impl PeerSession {
             + self.known_order.len()
             + self.checking.len()
             + self.owed_checking.len()
+            + self.rechecking.len()
+            + self.rechecked.len()
             + self.backlog.iter().map(VecDeque::len).sum::<usize>()
             + self.backlog_set.len()
             + self.owed.len()
@@ -1719,6 +1744,7 @@ impl PeerSession {
             + self.recent_order.capacity()
             + self.out_have.capacity()
             + self.known_order.capacity()
+            + self.rechecked.capacity()
             + self.backlog.iter().map(VecDeque::capacity).sum::<usize>()
             + self.accord_rows_buf.capacity()
             + self.accord_objs.capacity()
@@ -1793,6 +1819,9 @@ impl PeerSession {
                 found,
             } => self.on_statement(statement_id, found, &mut a),
             Event::Held { statement_id, has } => self.on_held(statement_id, has, &mut a),
+            Event::NotWorthAsking { statement_id } => {
+                self.on_not_worth_asking(statement_id, &mut a);
+            }
             Event::Applied {
                 statement_id,
                 outcome,
@@ -1881,6 +1910,8 @@ impl PeerSession {
         self.link_up = false;
         self.wanted.clear();
         self.checking.clear();
+        self.rechecking.clear();
+        self.rechecked.clear();
         for (id, (class, attempts)) in std::mem::take(&mut self.owed_checking) {
             self.owed.insert(
                 id,
@@ -2492,7 +2523,7 @@ impl PeerSession {
             .min(self.cfg.want_timeout_max_ms.max(base))
     }
 
-    fn queue_for(&mut self, class: u8) -> &mut VecDeque<(StatementId, u32)> {
+    fn queue_for(&mut self, class: u8) -> &mut VecDeque<(StatementId, u32, u64)> {
         let i = usize::from(clamp_class(class));
         &mut self.backlog[i]
     }
@@ -3304,6 +3335,8 @@ impl PeerSession {
     fn known_want(&self, id: &StatementId) -> bool {
         self.wanted.contains_key(id)
             || self.backlog_set.contains(id)
+            || self.rechecking.contains_key(id)
+            || self.rechecked.iter().any(|(r, _)| r == id)
             || self.owed.contains_key(id)
             || self.checking.contains_key(id)
             || self.owed_checking.contains_key(id)
@@ -3398,12 +3431,67 @@ impl PeerSession {
         }
     }
 
+    /// The store does not hold it, and the caller would only drop it: nothing
+    /// is asked for. The peer names it again on its next pass.
+    fn on_not_worth_asking(&mut self, id: StatementId, a: &mut Vec<Action>) {
+        self.checking.remove(&id);
+        self.owed_checking.remove(&id);
+        if self.rechecking.remove(&id).is_some() {
+            self.want_rechecked(a);
+        }
+        if self.rewant_checked.remove(&id) {
+            self.on_want_again(&[id], a);
+        }
+    }
+
+    /// Want what the store still lacks, once it has answered for all of it: in
+    /// one frame per class, not one per row.
+    fn want_rechecked(&mut self, a: &mut Vec<Action>) {
+        if !self.rechecking.is_empty() || self.rechecked.is_empty() {
+            return;
+        }
+        let mut rows = std::mem::take(&mut self.rechecked);
+        rows.sort_by_key(|(_, class)| *class);
+        let ids: Vec<(u8, frame::StatementId)> = rows
+            .iter()
+            .map(|(id, class)| (*class, to_wire(*id)))
+            .collect();
+        for (id, class) in rows {
+            self.want_first(id, class, 0);
+        }
+        self.send_wants(&ids, a);
+    }
+
+    fn want_first(&mut self, id: StatementId, class: u8, attempts: u32) {
+        self.wanted.insert(
+            id,
+            WantState {
+                class,
+                sent_at: self.now,
+                attempts,
+                retried: false,
+                applying: Vec::new(),
+                once: false,
+            },
+        );
+    }
+
     fn on_held_answer(&mut self, id: StatementId, has: bool, a: &mut Vec<Action>) {
+        if let Some(class) = self.rechecking.remove(&id) {
+            if has {
+                count(a, TOKEN_WANT_NOT_NEEDED);
+            } else {
+                self.rechecked.push((id, class));
+            }
+            self.want_rechecked(a);
+            return;
+        }
         if let Some((class, attempts)) = self.owed_checking.remove(&id) {
             if has {
                 count(a, TOKEN_ROW_WAIT_KEPT);
             } else if self.backlog_set.insert(id) {
-                self.queue_for(class).push_back((id, attempts));
+                let now = self.now;
+                self.queue_for(class).push_back((id, attempts, now));
                 count(a, TOKEN_WANT_AFTER_WAIT);
             }
             return;
@@ -3415,7 +3503,8 @@ impl PeerSession {
             return;
         }
         if self.backlog_set.insert(id) {
-            self.queue_for(class).push_back((id, 0));
+            let now = self.now;
+            self.queue_for(class).push_back((id, 0, now));
         }
     }
 
@@ -3430,28 +3519,26 @@ impl PeerSession {
         for class in 0..=frame::MAX_CLASS {
             let i = usize::from(class);
             let mut held_back = Vec::new();
-            while self.wanted.len() < self.bound(self.cfg.max_in_flight, class) {
-                let Some((id, attempts)) = self.backlog[i].pop_front() else {
+            while self.wanted.len() + self.rechecking.len() + self.rechecked.len()
+                < self.bound(self.cfg.max_in_flight, class)
+            {
+                let Some((id, attempts, since)) = self.backlog[i].pop_front() else {
                     break;
                 };
                 // A first want waits while the owed set is full; a re-want
                 // never does.
                 if attempts == 0 && due_owed >= self.bound(self.cfg.max_owed, class) {
-                    held_back.push((id, attempts));
+                    held_back.push((id, attempts, since));
                     continue;
                 }
                 self.backlog_set.remove(&id);
-                self.wanted.insert(
-                    id,
-                    WantState {
-                        class,
-                        sent_at: self.now,
-                        attempts,
-                        retried: false,
-                        applying: Vec::new(),
-                        once: false,
-                    },
-                );
+                // One that is wanted again was looked up just now.
+                if attempts == 0 && self.now.saturating_sub(since) >= RECHECK_AFTER_MS {
+                    self.rechecking.insert(id, class);
+                    a.push(Action::Has { statement_id: id });
+                    continue;
+                }
+                self.want_first(id, class, attempts);
                 ids.push((class, to_wire(id)));
             }
             for item in held_back.into_iter().rev() {
@@ -3707,8 +3794,8 @@ impl PeerSession {
         }
         for class in 0..=frame::MAX_CLASS {
             let q = &mut self.backlog[usize::from(class)];
-            if let Some(i) = q.iter().position(|(x, n)| *x == id && *n > 0) {
-                let (_, attempts) = q.remove(i)?;
+            if let Some(i) = q.iter().position(|(x, n, _)| *x == id && *n > 0) {
+                let (_, attempts, _) = q.remove(i)?;
                 self.backlog_set.remove(&id);
                 return Some((class, attempts));
             }

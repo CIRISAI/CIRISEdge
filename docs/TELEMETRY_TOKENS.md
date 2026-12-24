@@ -874,6 +874,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_stranger_hello_unstored` | `src/mesh/strangers.rs` |
 | `mesh_stranger_rows_file_failed` | `src/mesh/strangers.rs` |
 | `mesh_stranger_rows_full` | `src/mesh/strangers.rs` |
+| `mesh_stranger_rows_not_asked` | `src/mesh/strangers.rs` |
+| `mesh_stranger_rows_not_noted` | `src/mesh/strangers.rs` |
 | `mesh_stranger_rows_over` | `src/mesh/strangers.rs` |
 | `mesh_telemetry_counts_lost` | `src/mesh/gauge.rs` |
 | `mesh_telemetry_events_dropped` | `src/mesh/gauge.rs` |
@@ -883,6 +885,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_want_after_wait` | `src/mesh/replicate.rs` |
 | `mesh_want_ids_received` | `src/mesh/replicate.rs` |
 | `mesh_want_ids_sent` | `src/mesh/replicate.rs` |
+| `mesh_want_not_needed` | `src/mesh/replicate.rs` |
 | `mesh_want_timeout_owed` | `src/mesh/replicate.rs` |
 | `mesh_want_timeout_retry` | `src/mesh/replicate.rs` |
 | `mesh_wire_mail_claim_proven` | `src/mesh/wire/mailbox.rs` |
@@ -1118,4 +1121,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1109 tokens.
+1112 tokens.

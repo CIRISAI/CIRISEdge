@@ -563,3 +563,79 @@ fn whatever_happens_every_row_the_peer_may_have_is_offered() {
         }
     }
 }
+
+/// Would catch a row asked of a slow peer that another peer brought while it
+/// waited for its turn (#1222), and a frame sent for each row where one does.
+#[test]
+fn a_row_that_waited_is_looked_up_again_before_it_is_asked_for() {
+    let cfg = ReplicateConfig {
+        max_in_flight: 4,
+        ..no_passes()
+    };
+    let mut s = PeerSession::new(PeerRef::new("urn:peer"), cfg);
+    let mut held: std::collections::HashSet<StatementId> = std::collections::HashSet::new();
+    let mut lookups = 0;
+    let mut wants: Vec<Vec<StatementId>> = Vec::new();
+    let mut run =
+        |s: &mut PeerSession, held: &std::collections::HashSet<StatementId>, first: Vec<Action>| {
+            let mut q: VecDeque<Action> = first.into();
+            while let Some(act) = q.pop_front() {
+                match act {
+                    Action::Has { statement_id } => {
+                        lookups += 1;
+                        let has = held.contains(&statement_id);
+                        q.extend(s.on(Event::Held { statement_id, has }));
+                    }
+                    Action::SendClassed {
+                        frame: Frame::Want { ids },
+                        ..
+                    } => wants.push(ids.iter().map(|i| StatementId(i.0)).collect()),
+                    _ => {}
+                }
+            }
+        };
+    let a = s.on(Event::LinkUp { now_ms: 1_000 });
+    run(&mut s, &held, a);
+    let have = Frame::Have {
+        entries: (1..=12)
+            .map(|n| frame::HaveEntry {
+                id: to_wire(id(n)),
+                class: 2,
+            })
+            .collect(),
+    };
+    let a = s.on(Event::Frame {
+        frame: &have,
+        now_ms: 1_000,
+    });
+    run(&mut s, &held, a);
+    // The peer takes its time over the first four, and rows 5 to 9 come from
+    // elsewhere.
+    held.extend((5..=9).map(id));
+    for n in 1..=4 {
+        let bytes: Arc<[u8]> = Arc::from(&[u8::try_from(n).unwrap()][..]);
+        let row = Frame::Row {
+            row_id: frame::RowId(id(n).0),
+            statement_id: to_wire(id(n)),
+            statement: bytes,
+        };
+        let a = s.on(Event::Frame {
+            frame: &row,
+            now_ms: 30_000,
+        });
+        run(&mut s, &held, a);
+        let a = s.on(Event::Applied {
+            statement_id: id(n),
+            outcome: PutOutcome::Admitted,
+        });
+        run(&mut s, &held, a);
+    }
+    let asked: Vec<StatementId> = wants.iter().flatten().copied().collect();
+    let expect: Vec<StatementId> = (1..=4).chain(10..=12).map(id).collect();
+    assert_eq!(asked, expect, "what came meanwhile is not asked for");
+    assert_eq!(
+        lookups,
+        12 + 8,
+        "each once when named, and once at its turn"
+    );
+}
