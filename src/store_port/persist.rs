@@ -267,6 +267,8 @@ pub struct PersistStore {
     bootstrap_no_bundle: AtomicU64,
     blobs: blobs::BlobState,
     commit_groups: mls::CommitGroups,
+    /// Statements whose content the engine is still storing.
+    settling: settling::Settling,
 }
 
 /// Counters the adapter keeps.
@@ -337,7 +339,19 @@ impl PersistStore {
             bootstrap_no_bundle: AtomicU64::new(0),
             blobs: blobs::BlobState::default(),
             commit_groups: mls::CommitGroups::default(),
+            settling: settling::Settling::default(),
         }
+    }
+
+    /// Name a statement that carries its content until the answer is dropped:
+    /// the engine stores the two in two steps ([`settling`]). None for a
+    /// statement that carries none.
+    fn storing_content(&self, statement: &[u8]) -> Option<settling::Settle<'_>> {
+        if !self.presents_disclosures(statement) {
+            return None;
+        }
+        let id = statement_id_of(statement).map(StatementId)?;
+        Some(self.settling.begin(id, row_of(statement)?))
     }
 
     /// Set the trust anchor the host configures for a first genesis bundle.
@@ -1847,6 +1861,7 @@ impl StorePort for PersistStore {
         statement: Arc<[u8]>,
         offered_row_id: Option<RowId>,
     ) -> Result<PutOutcome, PortError> {
+        let _content = self.storing_content(&statement);
         let r = self
             .engine
             .put_edition2_statement(&statement, offered_row_id.map(|r| r.0))
@@ -1861,6 +1876,7 @@ impl StorePort for PersistStore {
         statement: Arc<[u8]>,
         offered_row_id: RowId,
     ) -> Result<PutOutcome, PortError> {
+        let _content = self.storing_content(&statement);
         let r = self
             .engine
             .apply_replicated_statement_from(&statement, &offered_row_id.0, &from.0.to_string())
@@ -1893,6 +1909,7 @@ impl StorePort for PersistStore {
         peer: &PeerRef,
         id: &StatementId,
     ) -> Result<Option<Statement>, PortError> {
+        self.settling.settled(id).await;
         let got = self
             .engine
             .statement_for_peer_by_statement(&peer.0.to_string(), &id.0)
@@ -1988,7 +2005,9 @@ impl StorePort for PersistStore {
             .disclosures_wanted_since(&me, cursor.as_ref(), limit)
             .await
             .map_err(|e| PortError::Unavailable(format!("disclosures: {e}")))?;
-        Ok((rows.into_iter().map(|r| RowId(r.0)).collect(), next))
+        // Content the engine is still storing is not missing.
+        let rows = rows.into_iter().map(|r| RowId(r.0));
+        Ok((rows.filter(|r| !self.settling.has_row(r)).collect(), next))
     }
 
     async fn has(&self, id: &StatementId) -> Result<bool, PortError> {
@@ -4022,6 +4041,7 @@ mod store_port_persist_tests {
 mod blobs;
 mod cuts;
 mod mls;
+mod settling;
 
 #[cfg(test)]
 pub(crate) mod live_blobs;
