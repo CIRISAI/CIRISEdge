@@ -179,16 +179,33 @@ pub const TOKEN_ROW_WAITING: &str = "mesh_row_waiting";
 /// Count: the store kept a received row held. Not a refusal.
 pub const TOKEN_ROW_HELD: &str = "mesh_row_held";
 /// Count: the store refused a received row. Not asked again until the store
-/// changes ([`MAX_REFUSED_REASKS`]).
+/// changes ([`REFUSED_GAP_MS`]).
 pub const TOKEN_ROW_REFUSED: &str = "mesh_row_refused";
 /// Count: a refused row asked for again after the store changed.
 pub const TOKEN_ROW_REFUSED_REASKED: &str = "mesh_row_refused_reasked";
-/// How many times in one session a refused statement is asked for again,
-/// each after a later store change. A refusal can depend on arrival order (a
-/// statement whose sibling row has not concluded yet at this store); asked
-/// again once that row lands, it is admitted. A statement the store will
-/// never take costs at most this many asks per session.
-pub const MAX_REFUSED_REASKS: u8 = 3;
+/// A refused statement is asked for again after a later store change. A
+/// refusal can depend on arrival order (a statement whose sibling row has not
+/// concluded yet at this store); asked again once that row lands, it is
+/// admitted. No number of asks says that the row will not come: a device that
+/// joins over a slow line changes its store many times before it does
+/// (#1231). So the first ask follows the change at once, the second this long
+/// after the refusal, and each later gap doubles, up to
+/// [`REFUSED_GAP_MAX_MS`]: a statement the store will never take costs a few
+/// asks an hour.
+pub const REFUSED_GAP_MS: u64 = 1_000;
+/// The longest gap between two asks for a refused statement.
+pub const REFUSED_GAP_MAX_MS: u64 = 30 * 60 * 1_000;
+
+/// How long after its last refusal a statement refused `asks + 1` times is
+/// asked for again.
+fn refused_gap(asks: u8) -> u64 {
+    match asks {
+        0 => 0,
+        n => REFUSED_GAP_MS
+            .saturating_mul(1 << u32::from(n - 1).min(20))
+            .min(REFUSED_GAP_MAX_MS),
+    }
+}
 /// Count: a retryable refusal; the row will be wanted again.
 pub const TOKEN_ROW_RETRY: &str = "mesh_row_retry";
 /// Count: a statement reached `max_retries` attempts. It keeps being tried at
@@ -932,6 +949,10 @@ struct GivenUp {
     class: u8,
     /// Final: never asked again (a deletion duty).
     last: bool,
+    /// When it was refused.
+    at_ms: u64,
+    /// The store has changed since: what the refusal waited on may be here.
+    changed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1228,8 +1249,8 @@ pub struct PeerSession {
     /// Statements refused this session: their class, and whether the refusal
     /// is final (a deletion duty) or may be asked again after a store change.
     given_up: BTreeMap<StatementId, GivenUp>,
-    /// How many times each refused statement was asked again this session.
-    /// Bounded with `given_up`.
+    /// How many times each refused statement was asked again this session: its
+    /// gap grows with it. Bounded with `given_up`; gone once it is admitted.
     reasked: BTreeMap<StatementId, u8>,
     // serve side
     batches: BTreeMap<u64, Batch>,
@@ -2468,6 +2489,7 @@ impl PeerSession {
             self.readv_due = self.now.saturating_add(self.readv_interval);
         }
         self.release_due_owed(a);
+        self.ask_refused_due(a);
         // Wants with no answer.
         // A want is late when the peer has sent no wanted row for the timeout
         // (counted from the want, or from the last wanted row if that is
@@ -3646,19 +3668,38 @@ impl PeerSession {
 
     fn remember_given_up(&mut self, id: StatementId, class: u8, last: bool) {
         if self.given_up.len() < self.cfg.max_given_up || self.given_up.contains_key(&id) {
-            self.given_up.insert(id, GivenUp { class, last });
+            let at_ms = self.now;
+            self.given_up.insert(
+                id,
+                GivenUp {
+                    class,
+                    last,
+                    at_ms,
+                    changed: false,
+                },
+            );
         }
     }
 
-    /// After a store change, ask again for the statements refused before it,
-    /// each at most [`MAX_REFUSED_REASKS`] times in the session. What the
-    /// refusal waited on (a sibling row concluding) may have just landed.
+    /// The store changed: what a refusal waited on (a sibling row concluding)
+    /// may have just landed. Each refused statement is asked for again once
+    /// its gap is over ([`REFUSED_GAP_MS`]).
     fn reask_refused(&mut self, a: &mut Vec<Action>) {
+        for g in self.given_up.values_mut() {
+            g.changed = true;
+        }
+        self.ask_refused_due(a);
+    }
+
+    /// Ask for the refused statements whose gap is over, where the store
+    /// changed since.
+    fn ask_refused_due(&mut self, a: &mut Vec<Action>) {
         let due: Vec<(StatementId, u8)> = self
             .given_up
             .iter()
             .filter(|(id, g)| {
-                !g.last && self.reasked.get(*id).copied().unwrap_or(0) < MAX_REFUSED_REASKS
+                let asks = self.reasked.get(*id).copied().unwrap_or(0);
+                !g.last && g.changed && self.now.saturating_sub(g.at_ms) >= refused_gap(asks)
             })
             .map(|(id, g)| (*id, g.class))
             .collect();
@@ -3668,7 +3709,8 @@ impl PeerSession {
                 continue;
             }
             self.given_up.remove(&id);
-            *self.reasked.entry(id).or_insert(0) += 1;
+            let asks = self.reasked.entry(id).or_insert(0);
+            *asks = asks.saturating_add(1);
             count(a, TOKEN_ROW_REFUSED_REASKED);
             self.owe(id, class, 0, self.cfg.min_retry_ms, a);
         }
@@ -4292,9 +4334,13 @@ impl PeerSession {
         let done = w.applying.is_empty();
         match outcome {
             PutOutcome::Admitted | PutOutcome::AlreadyHeld => {
+                self.reasked.remove(&id);
                 count(a, TOKEN_ROW_ADMITTED);
             }
-            PutOutcome::Held { .. } => count(a, TOKEN_ROW_HELD),
+            PutOutcome::Held { .. } => {
+                self.reasked.remove(&id);
+                count(a, TOKEN_ROW_HELD);
+            }
             PutOutcome::Waiting { .. } => {
                 count(a, TOKEN_ROW_WAITING);
                 if !done {
@@ -5160,13 +5206,23 @@ mod tests {
         assert!(net.ids(B).contains(&x_id));
     }
 
+    /// The most refusals of one statement in `ms`, by its gaps.
+    fn most_refusals_in(ms: u64) -> usize {
+        let mut at = 0;
+        let later = (0..u8::MAX).take_while(|n| {
+            at += refused_gap(*n);
+            at <= ms
+        });
+        1 + later.count()
+    }
+
     /// Catches a retryable refusal that is given up on at once, and a refused
     /// row asked for without bound. Spec: a retryable refusal is wanted again
     /// until it lands; a refusal is booked by name and asked for again only
-    /// after a store change, at most [`MAX_REFUSED_REASKS`] times in a
-    /// session (a refusal can depend on arrival order). The rows admitted
-    /// here are such changes, so the refused row is asked for exactly
-    /// 1 + [`MAX_REFUSED_REASKS`] times and is still not held.
+    /// after a store change, in growing gaps (a refusal can depend on arrival
+    /// order). The rows admitted here are such changes, so the refused row is
+    /// asked for again, never more often than its gaps allow, and is still
+    /// not held.
     #[test]
     fn a_retryable_refusal_is_retried_and_succeeds_and_a_final_one_is_not_retried() {
         let mut net = Net::new();
@@ -5185,8 +5241,9 @@ mod tests {
         assert!(net.ids(B).contains(&flaky));
         assert_eq!(net.count(B, TOKEN_ROW_RETRY), 2);
         assert!(!net.ids(B).contains(&bad));
-        let asks = 1 + usize::from(MAX_REFUSED_REASKS);
-        assert_eq!(net.count(B, TOKEN_ROW_REFUSED), asks);
+        let asks = net.count(B, TOKEN_ROW_REFUSED);
+        assert!(asks > 1, "a change is asked about");
+        assert!(asks <= most_refusals_in(net.now), "{asks} in {}", net.now);
         assert_eq!(net.count(B, TOKEN_ROW_REFUSED_REASKED), asks - 1);
         assert_eq!(net.wants_naming(B, bad), asks);
         assert_eq!(net.rows_sent(A, bad), asks);
@@ -5612,8 +5669,7 @@ mod tests {
     /// Catches a retryable refusal that is given up on after `max_retries`,
     /// and a non-retryable one that is asked for without bound or that ends
     /// other ids. Spec: a retryable refusal is never given up; a refused id is
-    /// asked for again only after store changes, at most
-    /// [`MAX_REFUSED_REASKS`] times in the session.
+    /// asked for again only after store changes, in growing gaps.
     #[test]
     fn only_a_final_refusal_ends_an_id_and_a_retryable_one_never_gives_up() {
         let mut net = Net::new();
@@ -5637,8 +5693,8 @@ mod tests {
         assert!(net.ids(B).contains(&ok));
         assert!(!net.ids(B).contains(&bad));
         assert_eq!(net.count(B, TOKEN_ROW_SLOW), 1);
-        let asks = 1 + usize::from(MAX_REFUSED_REASKS);
-        assert_eq!(net.count(B, TOKEN_ROW_REFUSED), asks);
+        let asks = net.count(B, TOKEN_ROW_REFUSED);
+        assert!(asks <= most_refusals_in(net.now), "{asks} in {}", net.now);
         assert_eq!(
             net.wants_naming(B, bad),
             asks,
@@ -8669,15 +8725,95 @@ mod tests {
         (wants, t)
     }
 
+    /// The times at which a refused statement is asked for again while the
+    /// store changes every `every` ms, up to `until`; from `lands` on the
+    /// store takes it.
+    fn asked_while_the_store_changes(every: u64, until: u64, lands: u64) -> (Vec<u64>, bool) {
+        let mut s = session_up();
+        let id = StatementId([4; 32]);
+        refused_once(&mut s, id, "author_not_concluded", 10);
+        let (mut asked, mut taken) = (Vec::new(), false);
+        let mut t = 100;
+        while t <= until && !taken {
+            let mut acts = s.on(Event::Tick { now_ms: t });
+            if t % every == 0 {
+                acts.extend(s.on(Event::StoreChanged));
+            }
+            let mut queue: VecDeque<Action> = acts.into();
+            while let Some(act) = queue.pop_front() {
+                if let Action::Has { statement_id } = act {
+                    queue.extend(s.on(Event::Held {
+                        statement_id,
+                        has: false,
+                    }));
+                    continue;
+                }
+                if !wants_in(std::slice::from_ref(&act)).contains(&id) {
+                    continue;
+                }
+                asked.push(t);
+                let sent = Frame::Row {
+                    row_id: row_to_wire(RowId([8; 32])),
+                    statement_id: to_wire(id),
+                    statement: Arc::from(&b"bytes"[..]),
+                };
+                queue.extend(s.on(Event::Frame {
+                    frame: &sent,
+                    now_ms: t,
+                }));
+                taken = t >= lands;
+                let outcome = if taken {
+                    PutOutcome::Admitted
+                } else {
+                    PutOutcome::Refused {
+                        name: RefusalName::new("author_not_concluded"),
+                        retryable: false,
+                    }
+                };
+                queue.extend(s.on(Event::Applied {
+                    statement_id: id,
+                    outcome,
+                }));
+            }
+            t += 100;
+        }
+        (asked, taken)
+    }
+
+    /// Catches #1231: a device joining over a slow line. Its store changes
+    /// every 300 ms, and the row that lets the refused one be taken lands
+    /// after 12 s. Three asks were gone in two seconds and the row was given
+    /// up for the life of the link. It is taken now, within a gap.
+    #[test]
+    fn a_row_refused_until_a_later_one_lands_is_taken_however_often_the_store_changes() {
+        let (asked, taken) = asked_while_the_store_changes(300, 60_000, 12_000);
+        assert!(taken, "given up after {asked:?}");
+        assert!(*asked.last().unwrap() < 24_000, "{asked:?}");
+    }
+
+    /// Catches the price of that without a bound: a statement the store will
+    /// never take, in a store that never rests, is asked for less and less.
+    #[test]
+    fn a_row_never_taken_is_asked_for_a_few_times_an_hour_at_most() {
+        let day = 24 * 3_600_000;
+        let (asked, _) = asked_while_the_store_changes(1_000, day, u64::MAX);
+        let first_hour = asked.iter().filter(|t| **t < 3_600_000).count();
+        assert!((10..=14).contains(&first_hour), "{first_hour}");
+        assert!(asked.len() < 14 + 2 * 24, "in a day: {}", asked.len());
+        for w in asked.windows(2).skip(1) {
+            assert!(w[1] - w[0] >= REFUSED_GAP_MS, "{asked:?}");
+        }
+    }
+
     /// Would catch a refusal that depends only on arrival order left as a
     /// half-row for the life of the link (the store refuses a statement whose
     /// sibling row has not concluded yet, and the peer is never asked again
     /// while the link stays up). A refused statement is asked for again after
-    /// a later store change, at most three times in a session, and only after
-    /// a change: with no change it is not asked again. A deletion duty
-    /// (`purge_tombstoned`) is never asked again.
+    /// a later store change, and only after a change: with no change it is
+    /// not asked again. A deletion duty (`purge_tombstoned`) is never asked
+    /// again.
     #[test]
-    fn a_refused_statement_is_asked_again_after_a_store_change_at_most_three_times() {
+    fn a_refused_statement_is_asked_again_after_a_store_change_and_only_then() {
         let mut s = session_up();
         let id = StatementId([4; 32]);
         let a = refused_once(&mut s, id, "author_not_concluded", 10);
@@ -8690,6 +8826,9 @@ mod tests {
         }
         assert!(quiet.is_empty(), "no change, no ask: {quiet:?}");
         for round in 1..=3 {
+            // Past the gap, so that the ask answers this change.
+            t += refused_gap(4);
+            s.on(Event::Tick { now_ms: t });
             let (w, t2) = wants_after_change(&mut s, t);
             assert_eq!(w, vec![id], "asked again after change {round}");
             t = t2;
@@ -8711,8 +8850,9 @@ mod tests {
             });
             assert_eq!(counted(&a, TOKEN_ROW_REFUSED), 1);
         }
-        let (w, _) = wants_after_change(&mut s, t);
-        assert!(w.is_empty(), "three asks are the bound: {w:?}");
+        t += refused_gap(6);
+        let quiet = wants_in(&s.on(Event::Tick { now_ms: t }));
+        assert!(quiet.is_empty(), "no change, no ask: {quiet:?}");
         // A deletion duty is final at once.
         let mut s = session_up();
         let gone = StatementId([5; 32]);
