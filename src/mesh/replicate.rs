@@ -109,6 +109,17 @@
 //! * A caller that never says where new rows landed
 //!   ([`PeerSession::landed_since`]) has the walk alone.
 //!
+//! # The walk keeps to what the peer can take (CIRISEdge#1224)
+//!
+//! A receiver has room for `max_backlog` offers and drops the rest; what it
+//! dropped came again only with a repeating pass, minutes later. So the walk
+//! goes at most `walk_lead` offers past what the peer has asked for, while it
+//! goes on asking. A `Have` has no answer, but a peer that catches up asks for
+//! the rows it was offered, and one that asks for nothing for a short while
+//! has dealt with all of them ([`PEER_ASKS_MS`], [`PEER_FIRST_ASK_MS`]).
+//! Rows offered ahead of the walk do not wait and find room. While the walk is
+//! behind and the peer asks, nothing is repeated: the link is alive.
+//!
 //! # Contract with the caller
 //!
 //! * Answers for one statement id arrive in the order the questions were
@@ -529,6 +540,12 @@ pub struct ReplicateConfig {
     /// The short repeats (30 s after it first goes out, and on a new link)
     /// still apply to every fresh row.
     pub readvertise_slice: usize,
+    /// How many statements the walk offers past what the peer has asked for,
+    /// while the peer goes on asking. Well below the peer's `max_backlog`:
+    /// past that the peer drops the offers, and they come again only with a
+    /// repeating pass, minutes later (#1224). What is offered ahead of the
+    /// walk does not wait for it and finds room.
+    pub walk_lead: usize,
 }
 
 /// A page advertised twice on a link is taken to have crossed when the link is
@@ -536,6 +553,14 @@ pub struct ReplicateConfig {
 /// gets no acknowledgement for what it carries, within seconds; so one that
 /// was dead when the copy went out is gone by then (CIRISEdge#1214).
 pub const REPEAT_PROVEN_MS: u64 = 30_000;
+
+/// How long a peer that was asking asks for nothing before it is taken to have
+/// dealt with every offer. On a link of a known rate the time two rows take to
+/// cross it is added.
+pub const PEER_ASKS_MS: u64 = 5_000;
+/// The same for a peer that has asked for none of the last `walk_lead` offers:
+/// the time a first ask takes to come back on a slow line.
+pub const PEER_FIRST_ASK_MS: u64 = 3_000;
 
 impl Default for ReplicateConfig {
     fn default() -> Self {
@@ -565,6 +590,7 @@ impl Default for ReplicateConfig {
             readvertise_ms: 30_000,
             readvertise_max_ms: 600_000,
             readvertise_slice: 4_096,
+            walk_lead: 2_048,
         }
     }
 }
@@ -1228,6 +1254,12 @@ pub struct PeerSession {
     /// When a wanted row last arrived on this link: a want is late only when
     /// the peer has sent no wanted row for the want timeout.
     last_row_ms: u64,
+    /// How many offers the walk is ahead of what the peer asked for, since
+    /// when that is `walk_lead`, and when the peer last asked for one of them
+    /// or was last answered. About this link alone.
+    lead: usize,
+    lead_full_ms: Option<u64>,
+    peer_asked_ms: Option<u64>,
     asks: BTreeMap<StatementId, VecDeque<(Purpose, u64)>>,
     /// Counts every change that can turn a `No` into a `Yes` (a wake from the
     /// store, a fresh class 0 or 1 feed item). Each ask records it when issued.
@@ -1459,6 +1491,9 @@ impl PeerSession {
             rewalk_last_ms: None,
             rewalk_runs: 0,
             last_row_ms: 0,
+            lead: 0,
+            lead_full_ms: None,
+            peer_asked_ms: None,
             asks: BTreeMap::new(),
             change_gen: 0,
             ask_total: 0,
@@ -1597,6 +1632,9 @@ impl PeerSession {
             rewalk_last_ms,
             rewalk_runs,
             last_row_ms,
+            lead: _,
+            lead_full_ms: _,
+            peer_asked_ms: _,
             asks: _,
             change_gen,
             ask_total: _,
@@ -1980,6 +2018,7 @@ impl PeerSession {
         // died with it (a `Have` has no acknowledgement). Advertise them again
         // on this link, whether or not `LinkDown` was fed for the old one.
         self.owe_the_next_link(a);
+        self.lead_done();
         // A page says when the walk has caught up.
         self.behind = true;
         self.ahead = None;
@@ -2529,10 +2568,14 @@ impl PeerSession {
         {
             self.rewind_due = true;
         }
+        // A walk that is not through, with a peer that asks for what it is
+        // offered, has nothing to repeat yet: the link is alive, and a pass
+        // now would begin the walk again.
+        let repeats = !(self.behind && self.peer_asks());
         // A fresh page is repeated once soon (`readvertise_ms` after it went
         // out), whatever the pass interval has grown to: its first copy may
         // have gone into a link that was closed a moment later.
-        if self.page.is_none() && !self.feed_inflight {
+        if repeats && self.page.is_none() && !self.feed_inflight {
             if let Some((at, before)) = self.unrefreshed {
                 if self.now.saturating_sub(at) >= self.cfg.readvertise_ms {
                     self.rewind(before, a);
@@ -2542,7 +2585,8 @@ impl PeerSession {
         // Re-advertise every advertised page again and again, at a doubling
         // interval capped at `readvertise_max_ms`, for as long as the session
         // lives. The feed is re-read and `may_receive` asked again each time.
-        if self.readv_started
+        if repeats
+            && self.readv_started
             && self.page.is_none()
             && !self.feed_inflight
             && self.now >= self.readv_due
@@ -2795,6 +2839,10 @@ impl PeerSession {
             }
             (None, self.cursor)
         };
+        // The accord's rows never wait.
+        if class != Some(0) && self.walk_waits() {
+            return;
+        }
         let ask_room = self.cfg.max_pending_asks.saturating_sub(self.ask_total);
         let mut limit = self.cfg.feed_page_limit.min(ask_room);
         if let Some(left) = class.and_then(|c| self.slice_left[usize::from(c)]) {
@@ -3389,6 +3437,9 @@ impl PeerSession {
         }
         let walked = std::mem::take(&mut self.out_have);
         let n = self.send_haves(walked, a);
+        self.lead = self
+            .lead
+            .saturating_add(usize::try_from(n).unwrap_or(usize::MAX));
         if n == 0 {
             return;
         }
@@ -4466,7 +4517,48 @@ impl PeerSession {
 
     // ------------------------------------------------------------- serve
 
+    /// The peer has dealt with every offer of the walk.
+    fn lead_done(&mut self) {
+        self.lead = 0;
+        self.lead_full_ms = None;
+        self.peer_asked_ms = None;
+    }
+
+    /// Whether the peer may still ask for what it was offered, or for more of
+    /// it: an answer is being made, or it asked or was answered a short while
+    /// ago, or it has only just been offered all this.
+    fn peer_asks(&self) -> bool {
+        let two_rows = self.link_rate.map_or(0, |rate| {
+            self.cfg.want_row_bytes.saturating_mul(2_000) / u64::from(rate.max(1))
+        });
+        let within = |at: Option<u64>, ms: u64| {
+            at.is_some_and(|at| self.now.saturating_sub(at) < ms.saturating_add(two_rows))
+        };
+        self.serving > 0
+            || within(self.peer_asked_ms, PEER_ASKS_MS)
+            || within(self.lead_full_ms, PEER_FIRST_ASK_MS)
+    }
+
+    /// Whether the walk waits for the peer: it is `walk_lead` offers ahead of
+    /// what the peer asked for, and the peer may still ask. A peer that does
+    /// not has dealt with every offer (what it holds it does not ask for), so
+    /// the walk goes on, as far again.
+    fn walk_waits(&mut self) -> bool {
+        if self.lead < self.cfg.walk_lead {
+            self.lead_full_ms = None;
+            return false;
+        }
+        self.lead_full_ms.get_or_insert(self.now);
+        if self.peer_asks() {
+            return true;
+        }
+        self.lead_done();
+        false
+    }
+
     fn on_want(&mut self, ids: &[frame::StatementId], a: &mut Vec<Action>) {
+        self.lead = self.lead.saturating_sub(ids.len());
+        self.peer_asked_ms = Some(self.now);
         a.push(Action::CountBy {
             token: TOKEN_WANT_IDS_RECEIVED,
             n: ids.len() as u64,
@@ -4551,6 +4643,7 @@ impl PeerSession {
             batch.remaining = batch.remaining.saturating_sub(1);
             self.serving = self.serving.saturating_sub(1);
         }
+        self.peer_asked_ms = Some(self.now);
         a.push(Action::CountBy {
             token: TOKEN_ROW_SERVED,
             n: 1,
@@ -6055,6 +6148,90 @@ mod tests {
         assert_eq!(last, Some(2), "the unknown class 9 was read as class 2");
     }
 
+    /// A catch-up: A holds `rows`, B takes `held` of them as its own already,
+    /// and `per_step` rows cross the link in 100 ms, everything else at once.
+    /// The times at which B's store grew, up to `until`, and the most offers
+    /// B had waiting.
+    fn catch_up(rows: u16, held: u16, per_step: usize, until: u64) -> (Net, Vec<u64>, usize) {
+        let cfg = || ReplicateConfig {
+            max_in_flight: 16,
+            max_backlog: 1_024,
+            walk_lead: 512,
+            ..ReplicateConfig::default()
+        };
+        let mut net = Net::with(IdRule::Sha256, cfg(), cfg());
+        for i in 0..rows {
+            let row = [&b"row"[..], &i.to_be_bytes()].concat();
+            net.put(A, &row);
+            if i < held {
+                net.put(B, &row);
+            }
+        }
+        net.link_up();
+        let (mut grew, mut most) = (Vec::new(), 0);
+        let mut has = net.ids(B).len();
+        while net.now < until {
+            let mut left = per_step;
+            let mut idx = 0;
+            while idx < net.wire.len() {
+                if matches!(net.wire[idx].1, Frame::Row { .. }) {
+                    if left == 0 {
+                        idx += 1;
+                        continue;
+                    }
+                    left -= 1;
+                }
+                net.deliver(idx);
+                most = most.max(net.n[B].s.pending_wants());
+            }
+            net.now += 100;
+            let now_ms = net.now;
+            net.feed(A, Event::Tick { now_ms });
+            net.feed(B, Event::Tick { now_ms });
+            let now_has = net.ids(B).len();
+            if now_has > has {
+                has = now_has;
+                grew.push(net.now);
+            }
+        }
+        (net, grew, most)
+    }
+
+    /// Catches #1224: a second device that joins a person with a long history.
+    /// It was offered everything at once, dropped what it had no room for, and
+    /// got that minutes later, with the fourth and the fifth repeating pass;
+    /// for five and for seven minutes nothing came.
+    #[test]
+    fn a_long_catch_up_drops_no_offer_and_never_pauses() {
+        let (net, grew, _) = catch_up(4_000, 0, 5, 120_000);
+        assert_eq!(net.count(B, TOKEN_HAVE_DROPPED), 0);
+        assert_eq!(net.ids(B).len(), 4_000);
+        let widest = grew.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        assert!(widest <= 1_000, "nothing came for {widest} ms");
+        // 4,000 rows at 50 a second.
+        assert!(*grew.last().unwrap() <= 85_000, "{:?}", grew.last());
+    }
+
+    /// Catches a new row that finds the peer full: the walk leaves room.
+    #[test]
+    fn a_peer_that_catches_up_always_has_room_for_a_new_offer() {
+        let (_, _, most) = catch_up(4_000, 0, 5, 60_000);
+        assert!(most <= 512 + 64 + 16, "{most} offers waiting of 1,024");
+    }
+
+    /// Catches a walk that waits for a peer which has nothing to ask: it holds
+    /// all but the first rows, and the walk past the others goes on.
+    #[test]
+    fn a_walk_past_rows_the_peer_holds_waits_a_known_time_and_no_more() {
+        // Eight times 512 offers, seven waits.
+        let through = 7 * PEER_FIRST_ASK_MS + 1_000;
+        let (net, _, _) = catch_up(4_000, 3_990, 5, through + 1_000);
+        assert_eq!(net.ids(B).len(), 4_000, "the last ten are offered last");
+        let (net, _, _) = catch_up(4_000, 4_000, 5, through);
+        assert!(!net.n[A].s.behind, "the walk is through");
+        assert_eq!(net.count(A, TOKEN_READVERTISE_PASS), 0);
+    }
+
     /// Catches a class 0 row held behind bounds full of class 2 work: the
     /// backlog, the in-flight set and the owed set are all full, and a class 0
     /// row is still asked about, wanted and applied.
@@ -6641,6 +6818,8 @@ mod tests {
             readvertise_ms: 2_000,
             readvertise_max_ms: 2_000,
             readvertise_slice: slice,
+            // What a pass sends, read in one tick: nobody is there to ask.
+            walk_lead: usize::MAX,
             ..fast()
         }
     }
