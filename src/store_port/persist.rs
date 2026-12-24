@@ -82,9 +82,9 @@ use super::{
     BootstrapKind, ChunkEntry, ConcludedGrant, ContactCode, ContactKind, Cursor, DialHint,
     DialHints, EarlierGrant, FeedItem, Holders, MayReceive, MayServe, MayShow, NodeAtAnswer,
     NodeRoute, NodeStanding, ObjectId, OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut,
-    PersonWork, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember,
-    RoomVoices, RouteAnswer, RouteWait, RowId, SetKept, Statement, StatementId, StorePort,
-    TransitKey, Unreached, VoiceKey, VoiceKeys, WaitKind, WriteOutcome,
+    PersonWork, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, Refuses,
+    RoomMember, RoomVoices, RouteAnswer, RouteWait, RowId, SetKept, Statement, StatementId,
+    StorePort, TransitKey, Unreached, VoiceKey, VoiceKeys, WaitKind, WriteOutcome,
 };
 
 use ciris_persist::federation::edition2::contact as engine_contact;
@@ -2375,6 +2375,25 @@ impl StorePort for PersistStore {
             }
             Err(ShowError::Audience(e)) => Err(audience_error(&e)),
             Err(ShowError::Read(e)) => Err(read_error(&e)),
+        }
+    }
+
+    async fn refuses(&self, me: &PeerRef, peer: &PeerRef) -> Result<Refuses, PortError> {
+        use ciris_persist::ask::claims::{refused_at, RefusedAt};
+        use ciris_persist::ask::seats::AskError;
+        let wait = |lacks: Vec<EngineRowId>, what: &str| {
+            Refuses::Waiting(lacks.first().map_or_else(
+                || WaitKind::Other(Arc::from(what)),
+                |r| WaitKind::MissingRow(RowId(r.0)),
+            ))
+        };
+        match refused_at(self.dir().as_ref(), &me.0, &peer.0).await {
+            Ok(RefusedAt::No) => Ok(Refuses::No),
+            Ok(RefusedAt::Refused { .. }) => Ok(Refuses::Yes),
+            Ok(RefusedAt::Waiting(lacks)) => Ok(wait(lacks, "a refusal's own reading")),
+            Err(AskError::Waiting { lacks, .. }) => Ok(wait(lacks, "whose key it is")),
+            Err(AskError::Directory(d)) => Err(port_error(&d)),
+            Err(e) => Err(PortError::Corrupt(format!("refusal read: {e}"))),
         }
     }
 

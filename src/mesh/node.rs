@@ -750,6 +750,10 @@ struct LinkInfo {
     /// Where the far end's replication session was first heard on it (its
     /// policy kept the link), in [`Inner::link_order`].
     far_kept_at: Option<u64>,
+    /// The last request looked at on it was one of a peer this node refuses:
+    /// what the request door answers by itself (`Busy`, an answer kept) is not
+    /// sent either.
+    refused: bool,
 }
 
 /// A person fetch for one (target, identity): under way, or done at a time.
@@ -3041,6 +3045,12 @@ async fn mail_loop(
             () = sleep_unless_quiet(sleep, &quiet) => MailInput::Tick,
             () = wait_true(&mut shutdown) => return,
         };
+        if let MailInput::Routed(r) = &input {
+            if mail_of_refused(&sh, r).await {
+                sh.rec.count(TOKEN_MAIL_REFUSED_PEER, Scope::Node);
+                continue;
+            }
+        }
         let now = host.now_ms();
         wire.handle(input, now);
         // Each membership ask is answered from the store: the mailbox's "room"
@@ -3079,6 +3089,35 @@ async fn mail_loop(
             );
         }
     }
+}
+
+/// Whether `r` is sealed mail this node does not take: its link's peer is
+/// refused, and it is not addressed to a key of a room both are in (CC 3.4:
+/// "a message outside a room both are in"). The row inside an envelope that
+/// somebody else carried here meets the refusal at the store.
+async fn mail_of_refused(sh: &Shared, r: &Routed) -> bool {
+    use crate::store_port::{peer_thumbprint, NodeStanding};
+    let (Some(peer), Frame::Sealed { recipient, .. }) = (&r.peer, &r.frame) else {
+        return false;
+    };
+    if !refuses(sh, peer).await {
+        return false;
+    }
+    let Ok(Some(group)) = sh.store.room_of_key(recipient).await else {
+        return true;
+    };
+    for node in [&sh.me, peer] {
+        let Some(node) = peer_thumbprint(node) else {
+            return true;
+        };
+        if !matches!(
+            sh.store.node_member(&group, &node).await,
+            Ok(NodeStanding::Itself(_) | NodeStanding::Through { .. })
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The store's word on one claimed recipient id: does the link's peer (a
@@ -4883,6 +4922,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
             initiator,
             keyed_at: 0,
             far_kept_at: None,
+            refused: false,
         },
     );
     sh.bump_links();
@@ -5242,6 +5282,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                 initiator,
                 keyed_at,
                 far_kept_at: None,
+                refused: false,
             },
         );
     }
@@ -6469,22 +6510,26 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
     };
     let (decision, replaced, stale) = decision;
     withdraw_replaced(sh, link, replaced, stale);
+    let bulk = matches!(frame, Frame::Request { kind, .. } if *kind == BULK_STATEMENT_KIND);
+    // A peer this node refuses hears nothing (`request_of_refused`).
+    let silent = !bulk && sh.lock().links.get(&link).is_some_and(|i| i.refused);
     match decision {
         RequestDecision::Refused { token, respond } => {
             // The first request from a key the door has not admitted yet waits
             // for the key (the asker repeats it). For the bulk statement that
             // is a wait, counted by name, not a refusal of the peer.
-            let bulk_wait = token == super::request::TOKEN_KEY_PENDING
-                && matches!(frame, Frame::Request { kind, .. } if *kind == BULK_STATEMENT_KIND);
-            if bulk_wait {
+            if bulk && token == super::request::TOKEN_KEY_PENDING {
                 sh.rec
                     .count("mesh_bulk_statement_key_pending", sh.scope_of(link));
             } else {
                 sh.rec.refused(token, sh.scope_of(link));
             }
-            if let Some(f) = respond {
+            if let Some(f) = respond.filter(|_| !silent) {
                 send_on(sh, link, f);
             }
+        }
+        RequestDecision::AnswerAgain { .. } if silent => {
+            sh.rec.count(TOKEN_REQUEST_REFUSED_PEER, Scope::Node);
         }
         // HOOKUP fold: the asker proved a pending or answered request again
         // here (its link to us changed).
@@ -6512,53 +6557,64 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
                 key_record,
                 payload,
             };
-            // HOOKUP pairing: a device-join request (kind 2) is ALWAYS held
-            // until the owner has matched the two screens, attributed link or
-            // not (attribution proves who the link is with, not that the
-            // human approved this device). Any other kind is never held. The code is shown here, from the join request itself. With
-            // no host listening (the receiver was never taken) nobody can
-            // confirm, so the join is refused by name: it fails closed.
             if kind == JOIN_REQUEST_KIND {
-                let listens = sh
-                    .pairing_rx
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_none();
-                if !listens {
-                    sh.rec.refused(TOKEN_PAIRING_NO_LISTENER, sh.scope_of(link));
-                    answer_refused(sh, link, request_id, TOKEN_PAIRING_NO_LISTENER);
-                    return;
-                }
-                show_pairing_code(sh, link);
-                let held = sh
-                    .pairing
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .on_request_delivered(now, link, request_id);
-                match held {
-                    Ok(None) => {
-                        sh.lock().held_requests.insert(request_id, req);
-                        return;
+                // Looked at before a code is shown for it.
+                let sh2 = Arc::clone(sh);
+                sh.spawn(async move {
+                    if !request_of_refused(&sh2, &req).await {
+                        hold_join(&sh2, req);
                     }
-                    Ok(Some(ev)) => {
-                        pairing_act(sh, vec![ev], Some(req));
-                        return;
-                    }
-                    // No code on this link (its handshake named no peer): the
-                    // join cannot be matched, so it is refused, never run.
-                    Err(PairingError::UnknownLink) => {
-                        sh.rec.refused(TOKEN_PAIRING_NO_CODE, sh.scope_of(link));
-                        answer_refused(sh, link, request_id, TOKEN_PAIRING_NO_CODE);
-                        return;
-                    }
-                    Err(e) => {
-                        sh.rec.refused(e.token(), sh.scope_of(link));
-                        answer_refused(sh, link, request_id, e.token());
-                        return;
-                    }
-                }
+                });
+                return;
             }
             run_request(sh, req);
+        }
+    }
+}
+
+/// HOOKUP pairing: a device-join request (kind 2) is ALWAYS held until the
+/// owner has matched the two screens, attributed link or not (attribution
+/// proves who the link is with, not that the human approved this device). Any
+/// other kind is never held. The code is shown here, from the join request
+/// itself. With no host listening (the receiver was never taken) nobody can
+/// confirm, so the join is refused by name: it fails closed.
+fn hold_join(sh: &Arc<Shared>, req: IncomingRequest) {
+    let (link, request_id, now) = (req.link, req.request_id, sh.clock.now_ms());
+    let listens = sh
+        .pairing_rx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_none();
+    if !listens {
+        sh.rec.refused(TOKEN_PAIRING_NO_LISTENER, sh.scope_of(link));
+        answer_refused(sh, link, request_id, TOKEN_PAIRING_NO_LISTENER);
+        return;
+    }
+    show_pairing_code(sh, link);
+    let held = sh
+        .pairing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .on_request_delivered(now, link, request_id);
+    match held {
+        Ok(None) => {
+            sh.lock().held_requests.insert(request_id, req);
+        }
+        Ok(Some(ev)) => pairing_act(sh, vec![ev], Some(req)),
+        // The link closed while the store was asked: the asker proves its
+        // request again on its next link, where it is looked at anew.
+        Err(PairingError::UnknownLink) if !sh.lock().links.contains_key(&link) => {
+            sh.lock().door.release(&request_id);
+        }
+        // No code on this link (its handshake named no peer): the join cannot
+        // be matched, so it is refused, never run.
+        Err(PairingError::UnknownLink) => {
+            sh.rec.refused(TOKEN_PAIRING_NO_CODE, sh.scope_of(link));
+            answer_refused(sh, link, request_id, TOKEN_PAIRING_NO_CODE);
+        }
+        Err(e) => {
+            sh.rec.refused(e.token(), sh.scope_of(link));
+            answer_refused(sh, link, request_id, e.token());
         }
     }
 }
@@ -6610,12 +6666,58 @@ fn send_answer(sh: &Arc<Shared>, link: LinkHandle, links: &[LinkHandle], f: &Fra
     }
 }
 
+/// Count: a request of a peer this node refuses was dropped. It gets no
+/// answer: a visible no would tell the asker of the refusal (CC 5.4.6).
+pub const TOKEN_REQUEST_REFUSED_PEER: &str = "mesh_request_refused_peer";
+/// Count: sealed mail from a peer this node refuses was dropped, for this node
+/// or to be carried, outside a room both are in (CC 3.4). No ack.
+pub const TOKEN_MAIL_REFUSED_PEER: &str = "mesh_mail_refused_peer";
+
+/// Whether this node refuses `peer`. What the store cannot say yet is not a
+/// refusal.
+async fn refuses(sh: &Shared, peer: &PeerRef) -> bool {
+    matches!(
+        sh.store.refuses(&sh.me, peer).await,
+        Ok(crate::store_port::Refuses::Yes)
+    )
+}
+
+/// Whether `req` is a request of a peer this node refuses: its signer, or the
+/// peer whose link it came on (a refused peer that signs with a fresh key is
+/// that peer still). Such a request is dropped here: the door lets go of it,
+/// and what the door says by itself on that link is not sent either, until a
+/// request on it is found to be nobody's this node refuses.
+async fn request_of_refused(sh: &Shared, req: &IncomingRequest) -> bool {
+    let signer = PeerRef::new(&req.sender_key_id);
+    let refused = refuses(sh, &signer).await
+        || match &req.peer {
+            Some(p) if *p != signer => refuses(sh, p).await,
+            _ => false,
+        };
+    let mut g = sh.lock();
+    if let Some(i) = g.links.get_mut(&req.link) {
+        i.refused = refused;
+    }
+    if refused {
+        g.door.release(&req.request_id);
+        drop(g);
+        sh.rec.count(TOKEN_REQUEST_REFUSED_PEER, Scope::Node);
+    }
+    refused
+}
+
 /// Hand a delivered request to its handler, and answer it.
 fn run_request(sh: &Arc<Shared>, req: IncomingRequest) {
     let handler = sh.lock().handlers.get(&req.kind).cloned();
     let sh2 = Arc::clone(sh);
     sh.spawn(async move {
         let (link, request_id) = (req.link, req.request_id);
+        // The bulk plane carries the rows of rooms both are in, which are
+        // taken from a refused peer too; everything else is a request of
+        // theirs, and is dropped as if it had not come.
+        if req.kind != BULK_STATEMENT_KIND && request_of_refused(&sh2, &req).await {
+            return;
+        }
         let (status, body) = match handler {
             Some(h) => h.handle(req).await,
             None => (Status::Refused(NO_HANDLER.to_owned()), Vec::new()),

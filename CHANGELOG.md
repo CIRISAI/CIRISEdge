@@ -2,6 +2,23 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased
+
+### Added
+- **A person's block is honoured beyond the rows** (#1181; CC 3.4, CC 5.4.6). A node that refuses a peer
+  gives their requests no answer: not the handler's, not the door's own `Busy`, and no pairing code is
+  shown for their join. It looks at who signed the request and at whose link it came on, so a fresh key
+  does not help. Sealed mail of theirs is dropped, for this node or to be carried, unless it is addressed
+  to a key of a room both are in. The rows of such a room are taken as before; hiding them is the app's.
+  Counters: `mesh_request_refused_peer`, `mesh_mail_refused_peer`.
+- `StorePort::refuses(me, peer)`, answered by persist's `ask::claims::refused_at`. The default answers
+  `Unavailable`, which refuses nobody.
+
+### Fixed
+- **A long catch-up drops no offer** (#1224). The walk goes at most 2,048 rows ahead of what the peer asks
+  for, and repeats wait while it is behind: past that the peer dropped offers and heard of those rows
+  minutes later.
+
 ## 47.8.0
 
 ### Changed

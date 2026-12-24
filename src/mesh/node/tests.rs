@@ -2057,6 +2057,150 @@ async fn node_a_sealed_envelope_goes_through_the_mailbox_and_is_delivered_once()
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
+/// Would catch a blocked person whose node goes on being answered (CC 5.4.6,
+/// ignore and block; CIRISEdge#1181), and a refusal they could see: a request
+/// of theirs gets nothing, as from a node that is away. Once it is lifted they
+/// are answered again.
+#[tokio::test]
+async fn node_a_request_of_a_refused_peer_gets_no_answer_until_the_refusal_is_lifted() {
+    use crate::store_port::Refuses;
+    let net = MemNet::new(9);
+    let (b, s) = (spec(&net, "b", 0xb2), spec(&net, "s", 0x5e));
+    learn(&s, &b);
+    let mb = start(&b, vec![]).await;
+    let ms = start(&s, vec![]).await;
+    let asked = Arc::new(Recorder(StdMutex::new(Vec::new())));
+    mb.on_request(9, asked.clone());
+    b.store.set_refuses(s.me.clone(), Refuses::Yes);
+    let wait = Duration::from_secs(2);
+    let got = ms.request(b.dest, &b.kid, 9, b"ping".to_vec(), wait).await;
+    assert!(got.is_err(), "no answer at all: {got:?}");
+    assert!(asked.0.lock().unwrap().is_empty(), "the handler never ran");
+    assert!(totals(&mb, super::TOKEN_REQUEST_REFUSED_PEER) >= 1);
+    b.store.set_refuses(s.me.clone(), Refuses::No);
+    let wait = Duration::from_secs(20);
+    let got = ms.request(b.dest, &b.kid, 9, b"ping".to_vec(), wait).await;
+    assert_eq!(got.unwrap().0, Status::Ok);
+    ms.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a blocked person who is answered because they sign the request
+/// with a fresh key: it came on the link of the node that is refused.
+#[tokio::test]
+async fn node_a_request_on_a_refused_peers_link_gets_no_answer_whoever_signed_it() {
+    use crate::store_port::Refuses;
+    let net = MemNet::new(11);
+    let (b, s) = (spec(&net, "b", 0xb2), spec(&net, "s", 0x5e));
+    learn(&s, &b);
+    learn(&b, &s);
+    let mb = start(&b, vec![]).await;
+    let mut cs = config(&s, s.layer.clone(), vec![b.dest]);
+    cs.signer = Arc::new(FakeSigner(b"fresh".to_vec()));
+    cs.own_key_record = Arc::from(&b"fresh"[..]);
+    let ms = Mesh::start(cs).await.unwrap();
+    eventually("attributed", || async { mb.knows_peer(&s.me) }).await;
+    let asked = Arc::new(Recorder(StdMutex::new(Vec::new())));
+    mb.on_request(9, asked.clone());
+    let ask = |secs| {
+        ms.request(
+            b.dest,
+            &b.kid,
+            9,
+            b"ping".to_vec(),
+            Duration::from_secs(secs),
+        )
+    };
+    assert_eq!(ask(20).await.unwrap().0, Status::Ok);
+    {
+        let got = asked.0.lock().unwrap();
+        assert_eq!(got[0].sender_key_id, "fresh");
+        assert_eq!(got[0].peer.as_ref(), Some(&s.me));
+    }
+    b.store.set_refuses(s.me.clone(), Refuses::Yes);
+    // Past what one key may ask in a window, too: the door's own "busy" would
+    // be an answer.
+    for i in 0..super::super::request::DEFAULT_PER_LINK_PER_WINDOW + 2 {
+        let got = ms
+            .request(
+                b.dest,
+                &b.kid,
+                9,
+                b"ping".to_vec(),
+                Duration::from_millis(400),
+            )
+            .await;
+        assert!(got.is_err(), "no answer at all, ask {i}: {got:?}");
+    }
+    assert_eq!(asked.0.lock().unwrap().len(), 1, "the handler never ran");
+    assert!(totals(&mb, super::TOKEN_REQUEST_REFUSED_PEER) >= 1);
+    ms.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch sealed mail of a blocked person that still arrives, and a
+/// refusal that reaches into a room both are in: there their messages are
+/// taken (CC 3.4), and hiding them is the client's.
+#[tokio::test]
+async fn node_sealed_mail_of_a_refused_peer_is_taken_only_for_a_room_both_are_in() {
+    use crate::store_port::{NodeStanding, Refuses, RoomMember};
+    let net = MemNet::new(5);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let log = Arc::new(MailLog::default());
+    let mut cb = config(&b, b.layer.clone(), vec![a.dest]);
+    cb.wire.mail_host = Some(log.clone());
+    cb.owned = true;
+    let mut ca = config(&a, a.layer.clone(), vec![b.dest]);
+    ca.wire.mail_host = Some(Arc::new(MailLog::default()));
+    let ma = Mesh::start(ca).await.unwrap();
+    let mb = Mesh::start(cb).await.unwrap();
+    eventually("attributed", || async {
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+    })
+    .await;
+    let (own, room_key, room) = (
+        [0x77u8; RECIPIENT_LEN],
+        [0x78u8; RECIPIENT_LEN],
+        [0x66u8; 32],
+    );
+    mb.set_identity_recipients(vec![own, room_key]).unwrap();
+    b.store.set_room_of_key(own, None);
+    b.store.set_room_of_key(room_key, Some(room));
+    for node in [&a.me, &b.me] {
+        b.store.set_node_member(
+            room,
+            crate::store_port::peer_thumbprint(node).unwrap(),
+            NodeStanding::Itself(RoomMember::Member {
+                identity: "m".into(),
+                verifying_key: vec![1, 2, 3],
+                over: [7; 32],
+            }),
+        );
+    }
+    b.store.set_refuses(a.me.clone(), Refuses::Yes);
+    let send = |n: u8, to: [u8; RECIPIENT_LEN]| {
+        let body: Arc<[u8]> = Arc::from(&b"sealed"[..]);
+        ma.send_sealed([n; 16], to, 60, SealedScope::Stranger, body)
+            .unwrap();
+    };
+    let arrived = |n: u8| log.delivered.lock().unwrap().iter().any(|d| d.0 == [n; 16]);
+    send(1, own);
+    send(2, room_key);
+    eventually("the room's message is taken", || async { arrived(2) }).await;
+    eventually("the other is dropped", || async {
+        totals(&mb, super::TOKEN_MAIL_REFUSED_PEER) >= 1
+    })
+    .await;
+    assert!(!arrived(1));
+    b.store.set_refuses(a.me.clone(), Refuses::No);
+    send(3, own);
+    eventually("taken again once lifted", || async { arrived(3) }).await;
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
 /// Catches a first call's answer lost for 30 s (CIRISEdge#1164): the caller's
 /// room key is claimed before the row that ties it to the caller's node is
 /// here, so the claim is refused. The row lands a moment later, and a

@@ -24,8 +24,8 @@ use super::{
     DialHints, EarlierGrant, FeedItem, Holders, MayReceive, MayServe, MayShow, NodeAtAnswer,
     NodeIdentities, NodeRoute, NodeStanding, ObjectId, OnionRelayFacts, OwnDeviceList,
     OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut, PersonWork, PlanStep, PortError,
-    Published, PutOutcome, ReadAnswer, RefusalName, RoomMember, RoomVoices, RouteAnswer, RowFacts,
-    RowId, SetKept, Statement, StatementId, StorePort, TransitKey, Unreached, WaitKind,
+    Published, PutOutcome, ReadAnswer, RefusalName, Refuses, RoomMember, RoomVoices, RouteAnswer,
+    RowFacts, RowId, SetKept, Statement, StatementId, StorePort, TransitKey, Unreached, WaitKind,
     WriteOutcome,
 };
 
@@ -142,6 +142,7 @@ struct Inner {
     refuse_fns: Vec<RefuseFn>,
     audience_fns: Vec<AudienceFn>,
     shows: HashMap<PeerRef, Result<MayShow, PortError>>,
+    refused: HashMap<PeerRef, Refuses>,
     bootstrap: Option<Result<BootstrapHints, PortError>>,
     members: HashMap<([u8; 32], [u8; 32]), RoomMember>,
     node_members: HashMap<([u8; 32], [u8; 32]), NodeStanding>,
@@ -708,6 +709,7 @@ impl MemStore {
                 refuse_fns: Vec::new(),
                 audience_fns: Vec::new(),
                 shows: HashMap::new(),
+                refused: HashMap::new(),
                 bootstrap: None,
                 members: HashMap::new(),
                 node_members: HashMap::new(),
@@ -1221,6 +1223,12 @@ impl MemStore {
     /// never set is answered `No`: the safe default, never `Yes`.
     pub fn set_may_show(&self, peer: PeerRef, answer: MayShow) {
         self.lock().shows.insert(peer, Ok(answer));
+    }
+
+    /// Program what the store answers to `refuses` for `peer`. A peer never
+    /// set is not refused.
+    pub fn set_refuses(&self, peer: PeerRef, answer: Refuses) {
+        self.lock().refused.insert(peer, answer);
     }
 
     /// Make `may_show_address` for `peer` fail with this error, as a store that
@@ -1910,6 +1918,11 @@ impl StorePort for MemStore {
             .bootstrap
             .clone()
             .unwrap_or_else(|| Ok(BootstrapHints::default()))
+    }
+
+    async fn refuses(&self, _me: &PeerRef, peer: &PeerRef) -> Result<Refuses, PortError> {
+        let g = self.lock();
+        Ok(g.refused.get(peer).cloned().unwrap_or(Refuses::No))
     }
 
     async fn may_show_address(&self, peer: &PeerRef) -> Result<MayShow, PortError> {

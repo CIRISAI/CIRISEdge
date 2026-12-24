@@ -506,6 +506,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_mail_recipient_two_links` | `src/mesh/mailbox.rs` |
 | `mesh_mail_recipients_truncated` | `src/mesh/mailbox.rs` |
 | `mesh_mail_refused` | `src/mesh/mailbox.rs` |
+| `mesh_mail_refused_peer` | `src/mesh/node.rs` |
 | `mesh_mail_room_body_from_stranger` | `src/mesh/mailbox.rs` |
 | `mesh_mail_room_body_no_route` | `src/mesh/mailbox.rs` |
 | `mesh_mail_seen_full` | `src/mesh/mailbox.rs` |
@@ -777,6 +778,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_request_person_rows_rate_link` | `src/mesh/request.rs` |
 | `mesh_request_rate_key` | `src/mesh/gauge.rs` |
 | `mesh_request_rate_link` | `src/mesh/gauge.rs` |
+| `mesh_request_refused_peer` | `src/mesh/node.rs` |
 | `mesh_request_reissue_failed` | `src/mesh/node/fold.rs` |
 | `mesh_request_reissue_no_link` | `src/mesh/node/fold.rs` |
 | `mesh_request_reissued` | `src/mesh/node/fold.rs` |
@@ -1124,4 +1126,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1115 tokens.
+1117 tokens.

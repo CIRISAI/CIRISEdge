@@ -1255,3 +1255,6 @@ async fn persist_adapter_checks_a_hello_and_stores_nothing() {
 
 #[path = "live_strangers.rs"]
 mod live_strangers;
+
+#[path = "live_refusals.rs"]
+mod live_refusals;

@@ -138,7 +138,7 @@ Each feature gives its module path and one test that witnesses it.
 |---|---|---|---|---|---|
 | 1 | Links and transport | 20 | 18 | 1 | 1 |
 | 2 | Link security | 9 | 9 | 0 | 0 |
-| 3 | First contact and device join | 8 | 6 | 0 | 2 |
+| 3 | First contact and device join | 9 | 7 | 0 | 2 |
 | 4 | Rows: carriage and replication | 15 | 14 | 0 | 1 |
 | 5 | Rooms and chat keys | 5 | 3 | 1 | 1 |
 | 6 | Sealed envelopes and the mailbox | 3 | 3 | 0 | 0 |
@@ -152,7 +152,7 @@ Each feature gives its module path and one test that witnesses it.
 | 14 | Telemetry | 6 | 3 | 0 | 3 |
 | 15 | Host API | 4 | 1 | 0 | 3 |
 | 16 | Tools | 3 | 0 | 0 | 3 |
-| | **All** | **108** | **83** | **4** | **21** |
+| | **All** | **109** | **84** | **4** | **21** |
 
 "DRIVEN" here includes "DRIVEN when configured" and "DRIVEN when enabled".
 
@@ -227,6 +227,7 @@ the runtime (see Known limits).
 | 3.6 | An unowned node holds no mail (`MeshConfig::owned`); nothing else in edge restricts an unowned node to the pairing plane (CIRISEdge#1051) | DRIVEN | `src/mesh/mailbox.rs`, `src/mesh/wire/mailbox.rs` | `an_unowned_node_does_not_hold_and_a_stranger_is_told_nothing` |
 | 3.7 | A stranger receives the consent-free public set by replication (CIRISEdge#1040); a stranger gets the hello set and at most eight accord objects, under a node-wide accord budget | ABSENT | | |
 | 3.8 | Bootstrap from the genesis seats' dial hints | ABSENT | | |
+| 3.9 | A peer this node refuses gets no answer to a request (by its signer and by its link, the door's `Busy` included, no pairing code), and its sealed mail is taken only for a room both are in (CIRISEdge#1181; not released yet) | DRIVEN | `src/mesh/node.rs`, `src/store_port/persist.rs` | `persist_adapter_a_blocked_persons_node_gets_no_answer_until_the_block_is_withdrawn`, `node_sealed_mail_of_a_refused_peer_is_taken_only_for_a_room_both_are_in` |
 
 ## 4. Rows: carriage and replication
 
