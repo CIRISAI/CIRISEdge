@@ -920,6 +920,8 @@ struct Shared {
     media_wake: tokio::sync::Notify,
     /// Bumped when a newer media link takes over from an older one.
     media_moved: watch::Sender<u64>,
+    /// Bumped each time a replication session with a peer starts.
+    session_came: watch::Sender<u64>,
     stash: Mutex<HashMap<LinkHandle, Stashed>>,
     blob: OnceLock<Arc<BlobWire>>,
     blobs: OnceLock<Blobs>,
@@ -1440,6 +1442,7 @@ impl Mesh {
             media_state: Mutex::new(MediaState::default()),
             media_wake: tokio::sync::Notify::new(),
             media_moved: watch::channel(0).0,
+            session_came: watch::channel(0).0,
             stash: Mutex::new(HashMap::new()),
             blob: OnceLock::new(),
             blobs: OnceLock::new(),
@@ -1649,6 +1652,7 @@ impl Mesh {
             sh.spawn(super::late_reader::run(
                 reader,
                 wakes,
+                sh.session_came.subscribe(),
                 sh.life.quiet.subscribe(),
                 sd,
             ));
@@ -5694,6 +5698,7 @@ fn spawn_session(
         },
         Scope::Peer(peer.clone()),
     );
+    sh.session_came.send_modify(|n| *n = n.wrapping_add(1));
     if !bulk {
         *sh.repl_links
             .lock()

@@ -174,7 +174,7 @@ use crate::mesh::wire::disclosure::{
     DiscPlane, Piece, Serve, MAX_FETCH_PEERS, TOKEN_FETCH_BAD, TOKEN_FETCH_MISSED,
     TOKEN_FETCH_NO_BULK_LINK, TOKEN_FETCH_REFUSED, TOKEN_FETCH_SENT, TOKEN_FETCH_SERVED,
     TOKEN_FETCH_SHED, TOKEN_FETCH_STORE_WAIT, TOKEN_FETCH_TIMEOUT, TOKEN_SET_KEPT,
-    TOKEN_SET_REFUSED,
+    TOKEN_SET_REFUSED, TOKEN_SET_WAITS,
 };
 use crate::store_port::{
     AdoptItem, AdoptOutcome, BlobId, BlobLink, BlobVerdict, BlobWait, Holders, MayServe,
@@ -2016,6 +2016,10 @@ impl BlobWireTask {
             }
             BlobIn::DiscKept { peer, row, result } => match result {
                 Ok(SetKept::Kept { .. }) => self.count(TOKEN_SET_KEPT),
+                // Not yet: this node cannot tell the sender's place in the
+                // row's audience, or has not read the row. The store keeps
+                // the set until it can.
+                Ok(SetKept::NotInAudience | SetKept::NoRow) => self.count(TOKEN_SET_WAITS),
                 Ok(_) => {
                     // Never retried from this presenter for this row.
                     self.count(TOKEN_SET_REFUSED);

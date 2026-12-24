@@ -269,6 +269,8 @@ pub struct PersistStore {
     commit_groups: mls::CommitGroups,
     /// Statements whose content the engine is still storing.
     settling: settling::Settling,
+    /// Content whose sender the engine could not judge yet.
+    unjudged: unjudged::UnjudgedSets,
 }
 
 /// Counters the adapter keeps.
@@ -340,7 +342,50 @@ impl PersistStore {
             blobs: blobs::BlobState::default(),
             commit_groups: mls::CommitGroups::default(),
             settling: settling::Settling::default(),
+            unjudged: unjudged::UnjudgedSets::default(),
         }
+    }
+
+    /// Give the engine `set` for `row` as `presenter` sent it.
+    async fn offer_set(
+        &self,
+        presenter: &PeerRef,
+        row: &RowId,
+        set: &[Vec<u8>],
+    ) -> Result<SetKept, PortError> {
+        use ciris_persist::ask::disclosures::KeepOutcome;
+        use ciris_persist::federation::erasable::DisclosureSet;
+        let set = DisclosureSet {
+            disclosures: set.to_vec(),
+        };
+        let out = self
+            .engine
+            .put_disclosures(&presenter.0.to_string(), &EngineRowId(row.0), &set)
+            .await
+            .map_err(|e| PortError::Unavailable(format!("disclosures: {e}")))?;
+        Ok(match out {
+            KeepOutcome::NoDisclosures => SetKept::Refused(Arc::from("no_disclosures")),
+            KeepOutcome::NoRow => SetKept::NoRow,
+            KeepOutcome::NotInAudience => SetKept::NotInAudience,
+            KeepOutcome::Withdrawn => SetKept::Withdrawn,
+            KeepOutcome::NotOpened(_) => SetKept::Refused(Arc::from("not_opened")),
+            KeepOutcome::NoTier(_) => SetKept::Refused(Arc::from("no_tier")),
+            KeepOutcome::Kept {
+                stored,
+                held,
+                erased,
+                ..
+            } => {
+                if stored.is_empty() && held.is_empty() && !erased.is_empty() {
+                    SetKept::Erased
+                } else {
+                    SetKept::Kept {
+                        new: stored.len(),
+                        held: held.len(),
+                    }
+                }
+            }
+        })
     }
 
     /// Name a statement that carries its content until the answer is dropped:
@@ -1882,7 +1927,24 @@ impl StorePort for PersistStore {
             .apply_replicated_statement_from(&statement, &offered_row_id.0, &from.0.to_string())
             .await
             .map(|o| replicated_outcome_from(&o));
-        self.finish(r).await
+        let out = self.finish(r).await?;
+        // The engine does not say what became of the content. Offered again
+        // it is held already, or it waits here until its sender can be judged.
+        if matches!(
+            out,
+            PutOutcome::Admitted
+                | PutOutcome::AlreadyHeld
+                | PutOutcome::Held { .. }
+                | PutOutcome::Waiting { .. }
+        ) {
+            use ciris_persist::federation::erasable;
+            if let (Some((_, set)), Some(row)) = (erasable::split(&statement), row_of(&statement)) {
+                if !set.is_empty() {
+                    let _ = self.put_disclosures(from, &row, &set.disclosures).await;
+                }
+            }
+        }
+        Ok(out)
     }
 
     async fn get(&self, id: &StatementId) -> Result<Option<Statement>, PortError> {
@@ -1957,39 +2019,31 @@ impl StorePort for PersistStore {
         row: &RowId,
         set: &[Vec<u8>],
     ) -> Result<SetKept, PortError> {
-        use ciris_persist::ask::disclosures::KeepOutcome;
-        use ciris_persist::federation::erasable::DisclosureSet;
-        let set = DisclosureSet {
-            disclosures: set.to_vec(),
-        };
-        let out = self
-            .engine
-            .put_disclosures(&presenter.0.to_string(), &EngineRowId(row.0), &set)
-            .await
-            .map_err(|e| PortError::Unavailable(format!("disclosures: {e}")))?;
-        Ok(match out {
-            KeepOutcome::NoDisclosures => SetKept::Refused(Arc::from("no_disclosures")),
-            KeepOutcome::NoRow => SetKept::NoRow,
-            KeepOutcome::NotInAudience => SetKept::NotInAudience,
-            KeepOutcome::Withdrawn => SetKept::Withdrawn,
-            KeepOutcome::NotOpened(_) => SetKept::Refused(Arc::from("not_opened")),
-            KeepOutcome::NoTier(_) => SetKept::Refused(Arc::from("no_tier")),
-            KeepOutcome::Kept {
-                stored,
-                held,
-                erased,
-                ..
-            } => {
-                if stored.is_empty() && held.is_empty() && !erased.is_empty() {
-                    SetKept::Erased
-                } else {
-                    SetKept::Kept {
-                        new: stored.len(),
-                        held: held.len(),
-                    }
-                }
+        let out = self.offer_set(presenter, row, set).await;
+        if matches!(
+            out,
+            Ok(SetKept::NotInAudience | SetKept::NoRow) | Err(PortError::Unavailable(_))
+        ) {
+            self.unjudged.keep(unjudged::Unjudged::new(
+                presenter.clone(),
+                *row,
+                set.to_vec(),
+            ));
+        }
+        out
+    }
+
+    async fn settle_disclosures(&self) -> usize {
+        let mut kept = 0;
+        for u in self.unjudged.take() {
+            match self.offer_set(&u.presenter, &u.row, &u.set).await {
+                Ok(SetKept::Kept { new, .. }) => kept += usize::from(new > 0),
+                Ok(SetKept::NotInAudience | SetKept::NoRow) | Err(_) => self.unjudged.keep(u),
+                // Erased, withdrawn, or not this row's: it is never kept.
+                Ok(_) => {}
             }
-        })
+        }
+        kept
     }
 
     async fn disclosures_wanted_since(
@@ -4042,6 +4096,7 @@ mod blobs;
 mod cuts;
 mod mls;
 mod settling;
+mod unjudged;
 
 #[cfg(test)]
 pub(crate) mod live_blobs;

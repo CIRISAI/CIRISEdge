@@ -38,6 +38,9 @@ pub const TOKEN_FETCH_BAD: &str = "mesh_disclosure_fetch_bad";
 pub const TOKEN_FETCH_STORE_WAIT: &str = "mesh_disclosure_fetch_store_wait";
 /// A set the store kept.
 pub const TOKEN_SET_KEPT: &str = "mesh_disclosure_set_kept";
+/// A set whose sender the store cannot judge yet: it waits there, and the
+/// sender may be asked again.
+pub const TOKEN_SET_WAITS: &str = "mesh_disclosure_set_waits";
 /// A set the store refused: never retried from that presenter for that row.
 pub const TOKEN_SET_REFUSED: &str = "mesh_disclosure_set_refused";
 

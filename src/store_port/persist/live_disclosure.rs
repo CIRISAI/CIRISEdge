@@ -20,7 +20,7 @@ use ciris_verify_core::cde::Value;
 
 use super::live_call::found_room_with_head;
 use super::live_tests::{real_node, RealNode};
-use crate::store_port::{PeerRef, PutOutcome, RowId, StatementId, StorePort};
+use crate::store_port::{PeerRef, PutOutcome, RowId, SetKept, StatementId, StorePort};
 
 struct Fixture {
     a: RealNode,
@@ -294,6 +294,33 @@ async fn persist_adapter_a_disclosure_set_reaches_a_reader_and_not_a_holder() {
         .await
         .unwrap()
         .is_none());
+}
+
+/// Catches the story of #1230: a device that has just joined gets a room's
+/// row with its content before the rows that tie the sender to the room. The
+/// engine dropped the content then and nobody offered it again. It waits now,
+/// and is kept as soon as the room can be read, with no peer asked.
+#[tokio::test]
+async fn content_that_came_before_the_room_could_be_read_is_kept_once_it_can() {
+    let f = Box::pin(fixture(0x76)).await;
+    let (from, new) = (PeerRef::new(&f.a.key), &f.outsider.store);
+    let sent = erasable::with_disclosures(&f.bare, &f.set.disclosures).expect("presented");
+    new.apply(&from, Arc::from(&sent[..]), f.row)
+        .await
+        .expect("the row comes first");
+    assert_eq!(new.settle_disclosures().await, 0, "nothing is known yet");
+    let all = f.a.store.since(None, 1_000).await.unwrap();
+    for item in all.items.iter().filter(|i| i.statement_id != f.id) {
+        let st = f.a.store.get(&item.statement_id).await.unwrap().unwrap();
+        let _ = new.apply(&from, st.bytes, st.row_id).await;
+    }
+    assert_eq!(new.settle_disclosures().await, 1, "the room reads: kept");
+    assert_eq!(new.settle_disclosures().await, 0, "and offered once");
+    let again = new
+        .put_disclosures(&from, &f.row, &f.set.disclosures)
+        .await
+        .unwrap();
+    assert_eq!(again, SetKept::Kept { new: 0, held: 1 });
 }
 
 /// Catches #1230: the engine stores a row and then its content, and a

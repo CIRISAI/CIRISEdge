@@ -1375,6 +1375,12 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
+    /// Offer the store again the disclosure sets it could not judge the
+    /// sender of when they came. How many it kept now that it had not.
+    async fn settle_disclosures(&self) -> usize {
+        0
+    }
+
     /// The rows this node holds without a disclosure set it may now read,
     /// scanned after `cursor` (a statement id), at most `limit` statements
     /// scanned. The returned cursor is the last statement scanned (the given
