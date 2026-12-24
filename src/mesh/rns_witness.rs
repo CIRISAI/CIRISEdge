@@ -129,9 +129,8 @@ fn rns_config(dir: &std::path::Path, ifaces: Vec<InterfaceConfig>) -> RnsConfig 
 }
 
 /// A node on `layer` with its route row in its own store. The route row's
-/// destination is the layer's real Reticulum destination. Its Reticulum key
-/// fields are placeholders, as in the in-memory witnesses: nothing but a
-/// pinned start reads them.
+/// destination and Reticulum keys are the layer's real ones: a dial checks
+/// that the keys make the destination.
 async fn side(name: &'static str, dir: tempfile::TempDir, layer: RnsLink) -> Side {
     let store = Arc::new(MemStore::new(IdRule::Sha256));
     let seed = sha(format!("seed-{name}").as_bytes());
@@ -148,9 +147,10 @@ async fn side(name: &'static str, dir: tempfile::TempDir, layer: RnsLink) -> Sid
             }
         })
         .collect();
+    let keys = layer.own_keys();
     let route = NodeRoute {
-        reticulum_x25519_pubkey: [1; 32],
-        reticulum_ed25519_pubkey: [2; 32],
+        reticulum_x25519_pubkey: keys.reticulum_x25519,
+        reticulum_ed25519_pubkey: keys.reticulum_ed25519,
         destination_hash: layer.own_destination(),
         app_name: "ciris".to_owned(),
         aspects: vec!["edge".to_owned(), "rns-witness".to_owned()],
@@ -521,4 +521,190 @@ async fn node_two_nodes_over_rns_udp_loopback_come_up_and_converge() {
     .await
     .unwrap();
     two_nodes_converge((da, la), (db, lb)).await;
+}
+
+/// Two nodes that reach each other only through a server between them, and the
+/// server, which can be restarted on its port and its folder.
+struct Through {
+    port: u16,
+    hub_dir: tempfile::TempDir,
+    hub: Option<RnsLink>,
+    a: Side,
+    b: Side,
+    ma: MeshHandle,
+    mb: MeshHandle,
+}
+
+async fn hub_on(port: u16, dir: &std::path::Path) -> Option<RnsLink> {
+    let mut c = rns_config(dir, vec![]);
+    c.enable_transport = true;
+    c.listen = vec![lo(port)];
+    RnsLink::new(c).await.ok()
+}
+
+impl Through {
+    /// Both nodes name each other as wanted and run on the shipped timers.
+    async fn up() -> Self {
+        let hub_dir = tempfile::tempdir().unwrap();
+        let (port, hub) = loop {
+            let port = free_tcp_port();
+            if let Some(h) = hub_on(port, hub_dir.path()).await {
+                break (port, h);
+            }
+        };
+        let mut sides = Vec::new();
+        for name in ["a", "b"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut c = rns_config(dir.path(), vec![]);
+            c.bootstrap = vec![lo(port)];
+            let layer = RnsLink::new(c).await.unwrap();
+            sides.push(side(name, dir, layer).await);
+        }
+        let (b, a) = (sides.pop().unwrap(), sides.pop().unwrap());
+        learn(&a, &b);
+        learn(&b, &a);
+        let shipped = |s: &Side, of: &Side| {
+            let mut c = mesh_config(s, vec![of.route.destination_hash]);
+            c.dialer = DialerConfig::default();
+            c.driver.replicate = ReplicateConfig::default();
+            c.driver.tick_ms = 250;
+            c
+        };
+        let mb = Mesh::start(shipped(&b, &a)).await.unwrap();
+        let ma = Mesh::start(shipped(&a, &b)).await.unwrap();
+        eventually("attributed at both ends", || async {
+            ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+        })
+        .await;
+        Self {
+            port,
+            hub_dir,
+            hub: Some(hub),
+            a,
+            b,
+            ma,
+            mb,
+        }
+    }
+
+    async fn restart_hub(&mut self) {
+        drop(self.hub.take());
+        for _ in 0..200 {
+            if let Some(h) = hub_on(self.port, self.hub_dir.path()).await {
+                self.hub = Some(h);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the server's port did not come free");
+    }
+}
+
+/// Would catch two people who stay apart after the server between them
+/// restarted (CIRISEdge#1214): both held a link through it that was gone, and
+/// the one with nothing to say found out last, up to 44 s later. It drops it
+/// when it is connected again, and what was written then arrives. (The end that
+/// writes may find out by itself before that.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_two_nodes_are_together_again_soon_after_the_server_between_them_restarts() {
+    let mut t = Through::up().await;
+    put(&t.a, &t.ma, b"before").await;
+    eventually("b holds the first row", || async {
+        holds(&t.b, b"before").await
+    })
+    .await;
+    for (i, row) in [&b"after one"[..], b"after two"].iter().enumerate() {
+        // A connection that stood for ten seconds is tried again quickly, one
+        // that did not after five (leviculum's `QUICK_AFTER`).
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        let quiet = if i == 0 { &t.b } else { &t.a };
+        let before = quiet.layer.counters().carrier_closed;
+        t.restart_hub().await;
+        let t0 = std::time::Instant::now();
+        // The quiet end is a different one each time.
+        let quiet = if i == 0 {
+            put(&t.a, &t.ma, row).await;
+            &t.b
+        } else {
+            put(&t.b, &t.mb, row).await;
+            &t.a
+        };
+        eventually("the row written after the restart", || async {
+            holds(quiet, row).await
+        })
+        .await;
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+        let closed = quiet.layer.counters().carrier_closed;
+        assert!(closed > before, "{}: {closed} after {before}", quiet.name);
+    }
+    t.ma.shutdown(Duration::from_secs(2)).await;
+    t.mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// How long two people are apart when the server between them restarts: a row
+/// put the moment it is back, and when the other holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement, minutes long: run it by name"]
+async fn node_measure_a_restart_of_the_server_between_two_nodes() {
+    let rounds: u32 = std::env::var("ROUNDS").map_or(8, |v| v.parse().unwrap());
+    let stand: u64 = std::env::var("STAND_S").map_or(20, |v| v.parse().unwrap());
+    let mut t = Through::up().await;
+    for i in 0..rounds {
+        tokio::time::sleep(Duration::from_secs(stand)).await;
+        let before = [t.ma.metrics_totals(), t.mb.metrics_totals()];
+        t.restart_hub().await;
+        let t0 = std::time::Instant::now();
+        let row = format!("written after restart {i}").into_bytes();
+        let from_a = i % 2 == 0;
+        if from_a {
+            put(&t.a, &t.ma, &row).await;
+        } else {
+            put(&t.b, &t.mb, &row).await;
+        }
+        let to = if from_a { &t.b } else { &t.a };
+        let mut seen: Vec<String> = Vec::new();
+        let mut last = before.clone();
+        while !holds(to, &row).await && t0.elapsed() < Duration::from_secs(90) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            for (n, m, l) in [("a", &t.ma, 0), ("b", &t.mb, 1)] {
+                let now = m.metrics_totals();
+                for (k, v) in &now {
+                    let was = last[l].get(k).copied().unwrap_or(0);
+                    let told = [
+                        "link_",
+                        "carrier",
+                        "handshake",
+                        "stale",
+                        "duplicate",
+                        "dial_f",
+                    ];
+                    let all = std::env::var_os("ALL").is_some()
+                        && !["load_", "walk_gate", "uplink"]
+                            .iter()
+                            .any(|w| k.contains(w));
+                    if *v > was && (all || told.iter().any(|w| k.contains(w))) {
+                        seen.push(format!(
+                            "{:.1}s {n} {k}+{}",
+                            t0.elapsed().as_secs_f32(),
+                            v - was
+                        ));
+                    }
+                }
+                last[l] = now;
+            }
+        }
+        let (ca, cb) = (t.a.layer.counters(), t.b.layer.counters());
+        println!(
+            "restart {i} from {}: {:.1} s, closed {}/{}, asked again {}/{}\n    {}",
+            if from_a { "a" } else { "b" },
+            t0.elapsed().as_secs_f32(),
+            ca.carrier_closed,
+            cb.carrier_closed,
+            ca.dial_reasked,
+            cb.dial_reasked,
+            seen.join("\n    ")
+        );
+    }
+    t.ma.shutdown(Duration::from_secs(2)).await;
+    t.mb.shutdown(Duration::from_secs(2)).await;
 }

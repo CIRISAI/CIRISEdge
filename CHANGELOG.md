@@ -12,6 +12,9 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   `REFUSED_GAP_MS` and `REFUSED_GAP_MAX_MS` say the gaps.
 - **leviculum 0.35.0+ciris.6**: a lost connection to a server is tried again after 0.5, 1 and 2 s, spread
   over its clients, and Edge is told when it is back (#1214).
+- **When a lost connection is back, the links that ran over it end at once** and are dialled anew
+  (#1214). Each end found out only when something it wrote got stuck. A dial that waits for its answer
+  asks again after 4, 8 and 16 s, and when the connection is back or the peer is heard.
 - When somebody leaves a call, the devices that do not decide wait 3 s for the decision, not 0.5 s,
   longer after a fork (#1212).
 
@@ -33,13 +36,15 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   longer closes that link (#1228).
 - A full node no longer fetches again the strangers' rows it has just put back (#1222).
 - A request goes out on a link that is alive when several fold into one (#1225).
+- **A row offered into a link that was dead already is offered again on the next one** (#1214), also where
+  its routine repeat fell due before the link's end was known. It waited half a minute for the next.
 
 ### Known
 - Now and then the first message after the reader's restart takes 7 to 10 s: 1 of 24 restarts, 3 of 24
   in 47.7.1 (#1233).
 
-`LateReaderConfig` gains `quick_ms` and `quick_rows`, `LinkEvent` and `LinkNote` gain `CarrierBack`: a
-full literal or an exhaustive `match` in a host needs them.
+`LateReaderConfig` gains `quick_ms` and `quick_rows`, `LinkEvent` and `LinkNote` gain `CarrierBack`,
+`CloseReason` gains `CarrierLost`: a full literal or an exhaustive `match` in a host needs them.
 
 ## 47.7.1
 

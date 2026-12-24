@@ -1060,6 +1060,32 @@ fn a_connection_that_is_back_ends_the_wait_once_per_gap() {
     assert!(dials(&x.on(DialEvent::CarrierBack { now_ms: 30_000 })).is_empty());
 }
 
+/// Would catch a second's wait after a server restarted (CIRISEdge#1214): the
+/// links that ran through it end when the connection is back, a moment after
+/// that is told, and each was redialled after the base delay, as if its peer
+/// had gone.
+#[test]
+fn a_link_that_ends_with_its_lost_connection_is_redialled_at_once() {
+    let mut c = cfg();
+    c.prefer = vec![d(3)];
+    let mut x = Dialer::new(d(1), c);
+    x.on(DialEvent::Start { now_ms: 0 });
+    x.on(attr(3, 77, true, 6));
+    x.on(DialEvent::CarrierBack { now_ms: 30_000 });
+    let a = x.on(DialEvent::LinkClosed {
+        link: LinkHandle(77),
+        now_ms: 30_050,
+    });
+    assert_eq!(dials(&a), vec![d(3)]);
+    // One that ends later is an ordinary close: it waits.
+    x.on(attr(3, 78, true, 30_100));
+    let a = x.on(DialEvent::LinkClosed {
+        link: LinkHandle(78),
+        now_ms: 40_000,
+    });
+    assert!(dials(&a).is_empty());
+}
+
 /// H3 test 7, property `NetworkChangeRedialsOncePerGap` (and
 /// `BackoffNotBypassed` for announces): a network change announces at once
 /// inside the announce gap and clears every backoff of a peer with no link;

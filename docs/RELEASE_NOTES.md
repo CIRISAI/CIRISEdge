@@ -36,9 +36,12 @@ three now (#1212). And a call's own messages no longer stand behind files on the
 (#1228).
 
 **A server that restarts.** Its users' devices are connected again after about half a second, where it took
-five (#1214, leviculum 0.35.0+ciris.6). Two people with no other way between them still wait some
-seconds more until their own link through it stands again: a message sent at that moment was read after
-4.5 to 10 s, before after 9 to 40 s.
+five (leviculum 0.35.0+ciris.6). Two people with no other way between them had a link through it that
+was gone, and neither end knew: each found out when something it wrote got stuck, and what was written
+meanwhile could wait for the next routine repeat, half a minute later. Now both ends drop such a link
+as soon as they are connected again and dial anew (#1214). Between two nodes on one machine a row
+written at that moment arrives after 1.4 to 1.8 s, where it took 2.4 to 44. If the server goes away again
+within ten seconds, the devices wait about 5 s before they try it again, and the row takes 6 to 8 s.
 
 **Measured** with a ciris-server build on each:
 

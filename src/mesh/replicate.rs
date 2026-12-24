@@ -531,6 +531,12 @@ pub struct ReplicateConfig {
     pub readvertise_slice: usize,
 }
 
+/// A page advertised twice on a link is taken to have crossed when the link is
+/// still up this long after the second copy. The link layer ends a link that
+/// gets no acknowledgement for what it carries, within seconds; so one that
+/// was dead when the copy went out is gone by then (CIRISEdge#1214).
+pub const REPEAT_PROVEN_MS: u64 = 30_000;
+
 impl Default for ReplicateConfig {
     fn default() -> Self {
         Self {
@@ -1113,6 +1119,11 @@ pub struct PeerSession {
     cursor: Option<Cursor>,
     high_water: Option<Cursor>,
     unrefreshed: Option<(u64, Option<Cursor>)>,
+    /// The oldest page advertised a second time on this link, and when, until
+    /// the link has outlived that by [`REPEAT_PROVEN_MS`]. A link can be dead
+    /// for a while before either end knows: both copies went into it then, and
+    /// the page is owed to the next one.
+    unproven: Option<(u64, Option<Cursor>)>,
     /// Where the repeating re-advertisement pass starts: the first page this
     /// session ever advertised. A peer that holds a row never answers a
     /// `Have`, so a lost `Have` cannot be told from an unwanted one.
@@ -1388,6 +1399,7 @@ impl PeerSession {
             cursor: None,
             high_water: None,
             unrefreshed: None,
+            unproven: None,
             readv_from: None,
             readv_started: false,
             readv_due: 0,
@@ -1525,6 +1537,7 @@ impl PeerSession {
             cursor,
             high_water,
             unrefreshed,
+            unproven: _,
             readv_from,
             readv_started,
             readv_due,
@@ -1917,9 +1930,9 @@ impl PeerSession {
             Event::StoreChanged => self.on_store_changed(&mut a),
             Event::LaneChanged => {
                 // What was owed a repeat is owed it still.
-                let owed = self.unrefreshed;
+                let owed = (self.unrefreshed, self.unproven);
                 self.rewind(None, &mut a);
-                self.unrefreshed = owed;
+                (self.unrefreshed, self.unproven) = owed;
                 self.open_ahead();
             }
             Event::ReachGrew { people, keys } => self.on_reach_grew(&people, &keys, &mut a),
@@ -1966,10 +1979,7 @@ impl PeerSession {
         // Pages advertised on an earlier link and not yet repeated may have
         // died with it (a `Have` has no acknowledgement). Advertise them again
         // on this link, whether or not `LinkDown` was fed for the old one.
-        if let Some((_, before)) = self.unrefreshed {
-            self.rewind(before, a);
-            self.unrefreshed = Some((self.now, before));
-        }
+        self.owe_the_next_link(a);
         // A page says when the walk has caught up.
         self.behind = true;
         self.ahead = None;
@@ -2027,11 +2037,23 @@ impl PeerSession {
         for item in self.retry.values_mut() {
             item.asking = false;
         }
-        if let Some((_, before)) = self.unrefreshed {
+        self.owe_the_next_link(a);
+    }
+
+    /// What this link may have lost is advertised again on the next: the pages
+    /// sent once, and those whose second copy it did not outlive for long.
+    /// Offered again is not arrived: the next link may break as this one did,
+    /// so they stay owed until one was up long enough to repeat them.
+    fn owe_the_next_link(&mut self, a: &mut Vec<Action>) {
+        let owed = [self.unrefreshed, self.unproven]
+            .into_iter()
+            .flatten()
+            .map(|(_, before)| before)
+            .min();
+        self.unproven = None;
+        if let Some(before) = owed {
             self.rewind(before, a);
-            // Offered again is not arrived: the next link may break as this
-            // one did, so these pages stay owed until one was up long enough
-            // to repeat them.
+            self.unproven = None;
             self.unrefreshed = Some((self.now, before));
         }
     }
@@ -2212,8 +2234,12 @@ impl PeerSession {
                 *c = before;
             }
         }
-        if self.unrefreshed.is_some_and(|(_, ub)| before <= ub) {
+        if let Some((_, ub)) = self.unrefreshed.filter(|(_, ub)| before <= *ub) {
+            // The second copy goes out now. It counts once the link has
+            // outlived it by a while.
             self.unrefreshed = None;
+            let oldest = self.unproven.map_or(ub, |(_, b)| b.min(ub));
+            self.unproven = Some((self.now, oldest));
         }
         self.set_more_all();
         self.behind = true;
@@ -2490,6 +2516,12 @@ impl PeerSession {
         // The class cursors as this tick finds them: a pass that begins now
         // makes them the next pass's young floors.
         let cursors_at_tick = self.cclass;
+        if self
+            .unproven
+            .is_some_and(|(at, _)| self.now.saturating_sub(at) >= REPEAT_PROVEN_MS)
+        {
+            self.unproven = None;
+        }
         let single_at_tick = self.cursor;
         // Items dropped from a full retry set are read again on a slow timer.
         if self.drop_rewind.is_some()
@@ -9082,6 +9114,8 @@ mod tests {
             net.deliver(0);
         }
         net.settle();
+        // The link outlives the repeat: what crossed is not owed again.
+        net.run_ticks(31);
         assert!(net.n[A].s.id_set_len() > 400, "{}", net.n[A].s.id_set_len());
         assert!(net.n[A].s.queue_capacity() > 0);
         assert!(net.n[B].s.id_set_len() > 0);
@@ -9143,6 +9177,61 @@ mod tests {
             first_sync,
             "a resumed session is not a first sync"
         );
+    }
+
+    /// Catches a message that waits half a minute after a server between two
+    /// people restarted (#1214). It was advertised into a link that was dead
+    /// already, and so was the repeat that was due just then; the next link
+    /// took it for repeated and offered nothing until its own first pass.
+    #[test]
+    fn a_row_whose_both_copies_went_into_a_dead_link_is_offered_on_the_next_at_once() {
+        let mut net = Net::new();
+        for i in 0..10u8 {
+            net.put(A, &[b'h', i]);
+        }
+        net.link_up();
+        net.settle();
+        assert_eq!(net.ids(B).len(), 10);
+        // The server between them is gone, and nobody knows. The link layer
+        // finds out ten seconds after the repeat.
+        let (id, _) = net.put(A, b"written after the restart");
+        net.wire.clear();
+        let rewinds = net.count(A, TOKEN_ADVERTISE_REWIND);
+        let mut left = 10;
+        while left > 0 {
+            net.now += 1_000;
+            let now_ms = net.now;
+            net.feed(A, Event::Tick { now_ms });
+            net.feed(B, Event::Tick { now_ms });
+            net.wire.clear();
+            if net.count(A, TOKEN_ADVERTISE_REWIND) > rewinds {
+                left -= 1;
+            }
+        }
+        net.link_down();
+        net.keep_and_resume(A);
+        net.keep_and_resume(B);
+        net.link_up();
+        net.drain();
+        assert!(net.ids(B).contains(&id), "it waits for the next pass");
+    }
+
+    /// Catches the price of that: a link that outlived the repeat is not
+    /// doubted, also where the peer is quiet, and the next one does not begin
+    /// with what crossed long ago.
+    #[test]
+    fn what_was_repeated_on_a_link_that_stayed_up_is_not_owed_to_the_next() {
+        let mut net = Net::new();
+        for i in 0..10u8 {
+            net.put(A, &[b'h', i]);
+        }
+        net.link_up();
+        net.settle();
+        net.run_ticks(60);
+        assert_eq!(net.n[A].s.unproven, None);
+        net.link_down();
+        let kept = net.keep_and_resume(A);
+        assert_eq!(kept.unrefreshed, None);
     }
 
     /// Catches a dropped set whose ids are never found again: a link that

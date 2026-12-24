@@ -136,7 +136,7 @@ Each feature gives its module path and one test that witnesses it.
 
 | # | Group | Features | DRIVEN | BUILT | ABSENT |
 |---|---|---|---|---|---|
-| 1 | Links and transport | 19 | 17 | 1 | 1 |
+| 1 | Links and transport | 20 | 18 | 1 | 1 |
 | 2 | Link security | 9 | 9 | 0 | 0 |
 | 3 | First contact and device join | 8 | 6 | 0 | 2 |
 | 4 | Rows: carriage and replication | 15 | 14 | 0 | 1 |
@@ -152,7 +152,7 @@ Each feature gives its module path and one test that witnesses it.
 | 14 | Telemetry | 6 | 3 | 0 | 3 |
 | 15 | Host API | 4 | 1 | 0 | 3 |
 | 16 | Tools | 3 | 0 | 0 | 3 |
-| | **All** | **107** | **82** | **4** | **21** |
+| | **All** | **108** | **83** | **4** | **21** |
 
 "DRIVEN" here includes "DRIVEN when configured" and "DRIVEN when enabled".
 
@@ -195,6 +195,7 @@ feature `transport-reticulum`. There is no per-interface feature and no packet-r
 | 1.17 | Suspend and resume (the carried 46 core) | BUILT | `src/transport/lifecycle.rs` | `a_guarded_send_is_refused_and_an_in_flight_one_cancelled` |
 | 1.18 | Forward admission and roster-relay ordering | ABSENT | | |
 | 1.19 | A dial that cannot key is named and held (47.0.1): a bring-up deadline names its cause at each end whoever closes first (`mesh_peer_handshake_timeout_no_route`, `_dialler_silent`); a destination whose dial ended with no anchor is not redialled on a timer, only by an announce heard after a delay of 60 s doubling to 1 h, or at once when the host asks, a route or key record for it lands, or a link to it is attributed (`mesh_node_dial_held_no_anchor`, `mesh_node_dial_held_released`); debug lines say why a dial started, with no destination, address or key | DRIVEN | `src/mesh/dialer.rs`, `src/mesh/peer.rs`, `src/mesh/node.rs` | `node_a_held_stranger_is_dialled_again_only_by_an_announce_after_its_delay`, `node_a_cause_is_counted_when_the_far_end_closes_first`, `node_first_contact_with_an_announced_node_keys_and_holds_nothing` |
+| 1.20 | After a lost connection: the links that ran over it end at both ends when it is back and are dialled at once; a dial that waits asks again after 4, 8 and 16 s, when the connection is back and when the peer is heard (CIRISEdge#1214) | DRIVEN | `src/mesh/rns.rs`, `src/mesh/dialer.rs` | `node_two_nodes_are_together_again_soon_after_the_server_between_them_restarts`, `a_link_that_ends_with_its_lost_connection_is_redialled_at_once` |
 
 ## 2. Link security
 

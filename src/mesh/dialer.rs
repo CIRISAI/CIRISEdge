@@ -158,6 +158,10 @@ pub const SEEN_EVICTED: &str = "mesh_dial_seen_evicted";
 /// An announce not remembered: every entry was busy.
 pub const SEEN_FULL: &str = "mesh_dial_seen_full";
 
+/// How long after a lost connection is back a link's end is taken to be that
+/// connection's.
+const CARRIER_CLOSES_MS: u64 = 1_000;
+
 /// Consecutive failures after which a non-preferred destination is dropped.
 /// Count: an announce came due while the load ladder holds announcing off
 /// (once per episode; it goes out when the hold lifts).
@@ -579,6 +583,9 @@ pub struct Dialer {
     next_periodic: Option<u64>,
     last_announce: Option<u64>,
     last_network: Option<u64>,
+    /// When a lost connection was last back and cleared the backoffs. The
+    /// links it ended may be told a moment later.
+    carrier_at: Option<u64>,
     change_pending: bool,
     /// Suspended: no dial, no announce, no timer.
     parked: bool,
@@ -621,6 +628,7 @@ impl Dialer {
             next_periodic: None,
             last_announce: None,
             last_network: None,
+            carrier_at: None,
             change_pending: false,
             parked: false,
             shed_announce: false,
@@ -787,6 +795,7 @@ impl Dialer {
                         .is_none_or(|l| now_ms >= l.saturating_add(gap))
                 {
                     self.last_network = Some(now_ms);
+                    self.carrier_at = Some(now_ms);
                     self.try_all_now();
                 }
             }
@@ -1379,7 +1388,16 @@ impl Dialer {
             return;
         }
         let now = self.now;
-        if clean || now.saturating_sub(since) >= self.cfg.stable_ms {
+        if self
+            .carrier_at
+            .is_some_and(|at| now.saturating_sub(at) < CARRIER_CLOSES_MS)
+        {
+            // It ended with its connection, which is back: dialled at once.
+            if let Some(p) = self.peers.get_mut(&dest) {
+                p.fails = 0;
+                p.next_try = now;
+            }
+        } else if clean || now.saturating_sub(since) >= self.cfg.stable_ms {
             // It stayed up: forgive, and redial after the base delay.
             let delay = self.backoff(0);
             if let Some(p) = self.peers.get_mut(&dest) {
