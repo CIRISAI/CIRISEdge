@@ -73,8 +73,9 @@
 //!    inside the gap coalesce into one announce at the gap's end. A
 //!    [`DialEvent::NetworkChanged`] is its own event: it announces at once
 //!    (inside the gap) and clears the backoff of every peer with no link, at
-//!    most once per `network_min_gap_ms`. Hearing an announce never clears a
-//!    pending delay.
+//!    most once per `network_min_gap_ms`. A connection that was lost and is
+//!    back ([`DialEvent::CarrierBack`]) clears the backoff under the same gap.
+//!    Hearing an announce never clears a pending delay.
 //! 6. **Bounded memory.** At most `seen_cap` non-preferred destinations are
 //!    remembered. The least recently touched, not wanted, entry with no link
 //!    and no dial goes first. A flood from one destination is one entry.
@@ -386,6 +387,15 @@ pub enum DialEvent {
     /// clears the backoff of every peer with no link. It is its own event, not
     /// an announce, and acts at most once per `network_min_gap_ms`.
     NetworkChanged {
+        /// Now.
+        now_ms: u64,
+    },
+    /// A connection of this node to another had been lost and is back (a
+    /// server that restarted). What could not be reached meanwhile may be now:
+    /// the backoff of every peer with no link is cleared, under the same gap
+    /// as [`Self::NetworkChanged`]. Nothing is announced here; the transport
+    /// announces on the connection itself.
+    CarrierBack {
         /// Now.
         now_ms: u64,
     },
@@ -766,6 +776,18 @@ impl Dialer {
                     .is_none_or(|l| now_ms >= l.saturating_add(gap))
                 {
                     self.network_changed(&mut out);
+                }
+            }
+            DialEvent::CarrierBack { now_ms } => {
+                self.now = now_ms;
+                let gap = self.cfg.network_min_gap_ms;
+                if !self.parked
+                    && self
+                        .last_network
+                        .is_none_or(|l| now_ms >= l.saturating_add(gap))
+                {
+                    self.last_network = Some(now_ms);
+                    self.try_all_now();
                 }
             }
             DialEvent::NetworkMoved { now_ms } => {
@@ -1379,6 +1401,11 @@ impl Dialer {
         if self.started {
             self.announce_gated(out);
         }
+        self.try_all_now();
+    }
+
+    /// Clear the backoff of every peer with no link and no dial.
+    fn try_all_now(&mut self) {
         let now = self.now;
         for (d, p) in &mut self.peers {
             if *d == self.own || p.linked > 0 || p.raw || p.in_flight {

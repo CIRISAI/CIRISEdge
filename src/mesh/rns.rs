@@ -1996,6 +1996,7 @@ impl Inner {
             | NodeEvent::DirectLinkFailed { .. }
             | NodeEvent::DirectLinkLost { .. }
             | NodeEvent::DirectLinkProbed { .. }) => self.handle_direct(ev).await,
+            NodeEvent::InterfaceUp(_) => self.emit(LinkEvent::CarrierBack).await,
             NodeEvent::ControlPlaneOverflow { .. } => {
                 // Control events were lost: a close may be among them. Look at
                 // every link now rather than at the next tick.

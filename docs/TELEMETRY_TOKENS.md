@@ -564,6 +564,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_node_announce_failed` | `src/mesh/node.rs` |
 | `mesh_node_answer_too_large` | `src/mesh/node.rs` |
 | `mesh_node_call_ended_suspended` | `src/mesh/pressure.rs` |
+| `mesh_node_carrier_back` | `src/mesh/node.rs` |
 | `mesh_node_consumer_exists` | `src/mesh/node.rs` |
 | `mesh_node_consumer_full` | `src/mesh/node.rs` |
 | `mesh_node_dial_abandoned` | `src/mesh/pressure.rs` |
@@ -1121,4 +1122,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1112 tokens.
+1113 tokens.

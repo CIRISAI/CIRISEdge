@@ -171,6 +171,8 @@ const REPLICATION_REFUSALS: &[&str] = &[
     super::replicate::TOKEN_SERVE_OVERFLOW,
     super::replicate::TOKEN_SERVE_TOO_LARGE,
 ];
+/// Count: a connection of this node to another had been lost and is back.
+pub const TOKEN_CARRIER_BACK: &str = "mesh_node_carrier_back";
 /// Count: a link was attributed and the dial policy ordered it closed, so no
 /// replication session was started on it.
 pub const TOKEN_REPL_SKIPPED: &str = "mesh_node_repl_skipped";
@@ -1982,6 +1984,12 @@ async fn dial_loop(
                     destination,
                     now_ms: sh.clock.now_ms(),
                 }),
+                LinkNote::CarrierBack => {
+                    sh.rec.count(TOKEN_CARRIER_BACK, Scope::Node);
+                    dialer.on(DialEvent::CarrierBack {
+                        now_ms: sh.clock.now_ms(),
+                    })
+                }
                 LinkNote::RawClosed { destination } => dialer.on(DialEvent::RawLinkClosed {
                     destination,
                     now_ms: sh.clock.now_ms(),

@@ -44,6 +44,9 @@ pub enum LinkEvent {
         /// The message.
         bytes: Vec<u8>,
     },
+    /// A connection of this node to another, not a link, had been lost and is
+    /// back: what could not be reached meanwhile may be now.
+    CarrierBack,
     /// The link is gone. No more events arrive for it.
     Closed {
         /// The link.

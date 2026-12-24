@@ -2172,6 +2172,8 @@ pub enum LinkNote {
         /// What it announced.
         app_data: Vec<u8>,
     },
+    /// A connection that had been lost is back ([`LinkEvent::CarrierBack`]).
+    CarrierBack,
     /// A link this node dialled closed, or timed out, before it was keyed.
     RawClosed {
         /// The dialled destination.
@@ -2497,6 +2499,11 @@ pub async fn run_links_full(
                         destination,
                         app_data,
                     });
+                }
+            }
+            LinkEvent::CarrierBack => {
+                if let Some(tx) = &notes {
+                    let _ = tx.try_send(LinkNote::CarrierBack);
                 }
             }
             // HOOKUP direct: the wire decides; without one, a proposal is
