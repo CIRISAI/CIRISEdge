@@ -2199,6 +2199,76 @@ async fn node_a_call_and_bulk_replication_share_the_plane_one_link() {
     }
 }
 
+/// Would catch a call that waits for the records on its link: the link's task
+/// hands on both, and it used to wait for room in the bulk session's queue,
+/// taking up nothing else meanwhile. Here B's store needs a second for each
+/// answer and more requests than the queue holds are ahead of the call's first
+/// messages: the call must reach B in seconds, not when the requests are done.
+#[tokio::test(start_paused = true)]
+async fn node_a_calls_messages_do_not_wait_for_a_slow_bulk_session() {
+    let c = cast_build(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[true, true],
+        true,
+        &[],
+        &[],
+        None,
+        true,
+    )
+    .await;
+    attributed(&c, &[(0, 1)]).await;
+    let both = [&c.meshes[0], &c.meshes[1]];
+    until_counted("the bulk session runs at both ends", 60, &both, || async {
+        both.iter()
+            .all(|m| count_node(m, "mesh_bulk_repl_started") >= 1)
+    })
+    .await;
+    c.people[1].s.store.set_get_delay_ms(1_000);
+    let bulk = c.meshes[0]
+        .sh
+        .lock()
+        .links
+        .iter()
+        .find(|(_, i)| i.plane == 1)
+        .map(|(l, _)| *l)
+        .expect("the bulk link");
+    for n in 0..120u8 {
+        super::send_on(
+            &c.meshes[0].sh,
+            bulk,
+            Frame::Want {
+                ids: vec![crate::mesh::frame::StatementId([n; 32])],
+            },
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let asked = tokio::time::Instant::now();
+    for i in 0..2usize {
+        assert_eq!(
+            c.meshes[i]
+                .call()
+                .unwrap()
+                .join(join_spec(&c.people, i, &[0, 1]))
+                .await
+                .unwrap(),
+            JoinOutcome::Started
+        );
+    }
+    reaches(&c, 0, 1).await;
+    reaches(&c, 1, 0).await;
+    let took = asked.elapsed();
+    assert!(took < Duration::from_secs(10), "the call waited {took:?}");
+    // And the requests are not lost: B goes on answering them.
+    until("B took up every request", 200, || async {
+        count_node(&c.meshes[1], "mesh_want_ids_received") >= 120
+    })
+    .await;
+    stop(c).await;
+}
+
 /// Would catch a bulk session that never starts at the end whose agreement
 /// comes after its bulk link is already up: the dialling end agrees first
 /// (its own statement was answered), dials, and the answering end's link comes

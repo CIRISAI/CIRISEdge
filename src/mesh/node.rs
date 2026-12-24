@@ -270,6 +270,9 @@ pub const BULK_REPL_LIVE: bool = true;
 /// Frames a bulk link may hold for its replication session before the link
 /// task waits.
 const BULK_INBOUND: usize = 64;
+/// Replication frames a bulk link's task holds for a bulk session that is
+/// behind, so that a call's messages on the same link do not wait for it.
+const BULK_HELD_MAX: usize = 256;
 /// A bulk replication session started on a bulk link.
 pub const TOKEN_BULK_REPL_STARTED: &str = "mesh_bulk_repl_started";
 /// Rows the bulk session served (they crossed the bulk link, not the shaped one).
@@ -4882,6 +4885,8 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
     let mut attributed = false;
     let mut state_open = true;
     let mut bulk_tx: Option<mpsc::Sender<Frame>> = None;
+    // Frames for the bulk session while its queue is full, in their order.
+    let mut bulk_held: std::collections::VecDeque<Frame> = std::collections::VecDeque::new();
     let mut bulk_peer: Option<PeerRef> = None;
     let mut agreed_rx = sh.agreed_tx.subscribe();
     let mut agreed_open = true;
@@ -5055,7 +5060,20 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                     if matches!(cur, LinkState::Closed { .. }) { break }
                 }
             }
-            inb = frames_in.recv() => match inb {
+            // The bulk session has room for the oldest frame held for it.
+            room = async {
+                match &bulk_tx {
+                    Some(tx) => tx.clone().reserve_owned().await.ok(),
+                    None => None,
+                }
+            }, if !bulk_held.is_empty() => match (room, bulk_held.pop_front()) {
+                (Some(room), Some(f)) => {
+                    room.send(f);
+                }
+                // The session is gone: nobody takes what was held for it.
+                _ => bulk_held.clear(),
+            },
+            inb = frames_in.recv(), if bulk_held.len() < BULK_HELD_MAX => match inb {
                 None => break,
                 Some(Inbound { frame: Frame::Call { bytes }, .. }) => match sh.call.get() {
                     Some(c) => c.on_call_frame(link, &bytes),
@@ -5066,10 +5084,14 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                     ..
                 }) => match &bulk_tx {
                     // Replication frames go to the bulk session, and only
-                    // once the far end has said it carries them.
-                    Some(tx) => {
-                        let _ = tx.send(f).await;
-                    }
+                    // once the far end has said it carries them. A session
+                    // that is behind holds up no call: what does not fit is
+                    // held here, and the link's other frames go on.
+                    Some(tx) if bulk_held.is_empty() => match tx.try_send(f) {
+                        Err(mpsc::error::TrySendError::Full(f)) => bulk_held.push_back(f),
+                        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                    },
+                    Some(_) => bulk_held.push_back(f),
                     None => sh.rec.refused(
                         super::peer::TOKEN_MEDIA_PLANE_FRAME,
                         Scope::Link(link),
