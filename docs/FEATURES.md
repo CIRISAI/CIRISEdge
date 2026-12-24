@@ -1,4 +1,4 @@
-# CIRIS Edge 47.7.1: the features it has, and where each stands
+# CIRIS Edge 47.8.0: the features it has, and where each stands
 
 **47.8.0** is 47.7.1 on leviculum 0.35.0+ciris.6: a message and its text arrive together or the text
 follows within seconds (#1230), a refused row is not given up (#1231), a session always sends what it

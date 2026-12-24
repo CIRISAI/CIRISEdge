@@ -34,6 +34,19 @@ three now (#1212). And a call's own messages no longer stand behind files on the
 **A server that restarts** is back for its users after about half a second, and what they wrote meanwhile
 goes out at once (#1214, leviculum 0.35.0+ciris.6).
 
+**Measured** with a ciris-server build on each:
+
+| | 47.7.1 | 47.8.0 |
+|---|---|---|
+| A new device over a line of 200 kbit/s lists the contact | 5 of 11 rounds | 10 of 10 |
+| The same over a mobile line, slowest device | 7 s | 3.6 s |
+| Messages written as a new device joins are on all four devices, text included | 15 of 16 rounds | 16 of 16, in 3 to 4 s |
+| First message after a restart in a chat of 500, median (writer's restart, reader's restart) | 1.9 s, 2.1 s | 1.6 s, 1.9 s |
+| First message after the reader's restart takes more than 6 s | 3 of 24 | 1 of 24 (#1233) |
+
+Not measured on a running server yet: a bootstrap server that restarts, a full server, and a call of
+three that one leaves half-way. Those rest on the tests of this repository.
+
 persist v63.4.2 and CIRISVerify v26.1.0 are unchanged; no wire change.
 
 # v47.7.1: a direct link on the first try behind a router without a pattern

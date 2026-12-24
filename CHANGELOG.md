@@ -29,6 +29,10 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 - A full node no longer fetches again the strangers' rows it has just put back (#1222).
 - A request goes out on a link that is alive when several fold into one (#1225).
 
+### Known
+- Now and then the first message after the reader's restart takes 7 to 10 s: 1 of 24 restarts, 3 of 24
+  in 47.7.1 (#1233).
+
 `LateReaderConfig` gains `quick_ms` and `quick_rows`, `LinkEvent` and `LinkNote` gain `CarrierBack`: a
 full literal or an exhaustive `match` in a host needs them.
 
