@@ -2,6 +2,15 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.7.1
+
+### Fixed
+- **A direct link on the first try behind a router whose ports step without a pattern**
+  (leviculum 0.35.0+ciris.5, leviculum#128): the guess has to rest on steps that agree, and the many
+  sockets open in the same try.
+- **A try lost to a wrong guess is a miss** and is tried again after about a minute, not after more
+  than an hour (#1217).
+
 ## 47.7.0
 
 ### Added

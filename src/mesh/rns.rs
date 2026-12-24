@@ -1662,6 +1662,9 @@ fn punch_stats(p: leviculum_core::direct_link::PunchCounts) -> super::link::Punc
 /// - One end's NAT picks ports at random and the other's does not (one end
 ///   sprayed, the other held sockets, never both on this end): each try is a
 ///   draw. With both random the odds are one in ten thousand, so no.
+/// - The other end's NAT looked steady and this one knocked on the ports that
+///   end predicted (knocks that were no spray): the reading may have been
+///   chance, and the next try takes a new one (CIRISEdge#1217).
 /// - The router answered after the try had gone on: the next one is told.
 fn missed_or_failed(
     failure: DirectFailure,
@@ -1669,7 +1672,8 @@ fn missed_or_failed(
     router_was_late: bool,
 ) -> DirectFailure {
     let one_random = (punch.sprayed_ports > 0) != (punch.birthday_sockets > 0);
-    if failure == DirectFailure::PunchFailed && (one_random || router_was_late) {
+    let wrong_guess = punch.knocks > punch.sprayed_ports && punch.birthday_sockets == 0;
+    if failure == DirectFailure::PunchFailed && (one_random || wrong_guess || router_was_late) {
         DirectFailure::PunchMissed
     } else {
         failure

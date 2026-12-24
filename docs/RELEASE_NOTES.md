@@ -1,5 +1,18 @@
 # CIRISEdge Release Notes
 
+# v47.7.1: a direct link on the first try behind a router without a pattern
+
+A home router that gives every destination a new port, close to the last one, could look predictable by
+chance. The node then guessed sixteen ports, all wrong, and that try was lost. Two people whose link
+came up only on the second try, a minute later, were such a pair. The node now asks for steps that agree,
+and opens its many sockets in the same try as the guess (leviculum 0.35.0+ciris.5). Only the side behind
+such a router has to be updated.
+
+A wrong guess also counted as a final failure, and that side waited more than an hour before it tried
+again. It is a miss now, tried again after about a minute, at both ends (#1217).
+
+persist v63.4.2 and CIRISVerify v26.1.0 are unchanged; no wire change.
+
 # v47.7.0: the new network stack, WebSocket, and a phone that keeps up
 
 **The network stack.** Edge moves to leviculum 0.35.0+ciris.4. Two people behind home routers now

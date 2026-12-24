@@ -1,4 +1,7 @@
-# CIRIS Edge 47.7.0: the features it has, and where each stands
+# CIRIS Edge 47.7.1: the features it has, and where each stands
+
+**47.7.1** is 47.7.0 on leviculum 0.35.0+ciris.5: a pair behind a router whose ports step without a
+pattern goes direct on the first try, and a wrong guess is tried again soon.
 
 **47.7.0** is 47.6.3 on leviculum 0.35.0+ciris.4, persist v63.4.2 and CIRISVerify v26.1.0: WebSocket
 interfaces, a punch in the strategy model's order, a router port per direct link on the user's yes,
