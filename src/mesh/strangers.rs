@@ -286,6 +286,7 @@ struct Link {
 
 /// A row that was put back: what the decision rested on, read off its bytes.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // independent facts of one row
 struct Note {
     row: RowId,
     /// What it takes on disk.

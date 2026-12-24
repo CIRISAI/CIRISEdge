@@ -806,7 +806,7 @@ async fn no_row_the_limit_would_take_is_left_unfetched() {
     let (mut left, mut taken) = (0, 0);
     for seed in 0..600u64 {
         let mut x = seed;
-        let class = if seed % 3 == 0 {
+        let class = if seed.is_multiple_of(3) {
             Limit::SEAT
         } else {
             Limit::PHONE
@@ -818,19 +818,19 @@ async fn no_row_the_limit_would_take_is_left_unfetched() {
         let peer = ciris_verify_core::edition2::identity_ref(&[3; 32]);
         let key = ["k1", "seat", "friend"][usize::try_from(roll(&mut x) % 3).unwrap()];
         let family = ["scores:x", "key:record", "chat"][usize::try_from(roll(&mut x) % 3).unwrap()];
-        let to_us = roll(&mut x) % 4 == 0;
+        let to_us = roll(&mut x).is_multiple_of(4);
         let facts = StrangerFacts {
-            everyone: roll(&mut x) % 2 == 0,
-            key: (roll(&mut x) % 5 != 0).then(|| Arc::from(key)),
-            signed_by: (roll(&mut x) % 2 == 0).then(|| Arc::from(key)),
-            room: (roll(&mut x) % 4 == 0).then_some([1; 32]),
-            cuts: roll(&mut x) % 4 == 0,
+            everyone: roll(&mut x).is_multiple_of(2),
+            key: (!roll(&mut x).is_multiple_of(5)).then(|| Arc::from(key)),
+            signed_by: (roll(&mut x).is_multiple_of(2)).then(|| Arc::from(key)),
+            room: (roll(&mut x).is_multiple_of(4)).then_some([1; 32]),
+            cuts: roll(&mut x).is_multiple_of(4),
             rule: false,
         };
         let cuts = facts.cuts;
         let names: &[&str] = if to_us { &["my-person"] } else { &["else"] };
         let row = r.row("probe", facts, names, family);
-        if roll(&mut x) % 2 == 0 {
+        if roll(&mut x).is_multiple_of(2) {
             r.store.b().keys.insert(key.into(), T0 - 3 * 86_400_000);
         }
         // The reserve is used up too, on this link and in all.

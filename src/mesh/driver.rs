@@ -1912,9 +1912,9 @@ pub async fn run_peer(
         reach_stale: false,
         asked,
     };
-    driver
-        .run(frames_in, frames_out, changed, clock, cfg.tick_ms, shutdown)
-        .await
+    // On the heap: the loop holds every arm's state, and a node runs one per
+    // peer on whatever stack its caller has.
+    Box::pin(driver.run(frames_in, frames_out, changed, clock, cfg.tick_ms, shutdown)).await
 }
 
 // ------------------------------------------------------------------ tests
