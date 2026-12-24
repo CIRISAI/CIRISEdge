@@ -798,7 +798,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_row_refused_capped` | `src/mesh/node.rs` |
 | `mesh_row_refused_reasked` | `src/mesh/replicate.rs` |
 | `mesh_row_retry` | `src/mesh/replicate.rs` |
-| `mesh_row_served` | `src/mesh/node.rs` |
+| `mesh_row_served` | `src/mesh/driver.rs` |
 | `mesh_row_served_bytes` | `src/mesh/replicate.rs` |
 | `mesh_row_slow` | `src/mesh/replicate.rs` |
 | `mesh_row_unsolicited` | `src/mesh/replicate.rs` |

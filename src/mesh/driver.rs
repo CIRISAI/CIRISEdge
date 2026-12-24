@@ -76,6 +76,12 @@ pub const TOKEN_CLASS_FEED_UNAVAILABLE: &str = "mesh_driver_class_feed_unavailab
 const MAX_STORE_BACKOFF_MS: u64 = 5_000;
 /// Feed reads are held back while the outbox holds this many frames.
 const OUTBOX_HIGH: usize = 256;
+/// The peer's frames come first for at most this long; then the timers, the
+/// store's changes and the rest have turns between frames until none is due.
+const FRAMES_FIRST_MS: u64 = 250;
+/// A page (the walk's next, or new rows) that has waited this long goes before
+/// the peer's frames and the timers, once.
+const PAGE_WAITS_MS: u64 = 2_000;
 
 /// A source of time, in milliseconds.
 pub trait Clock: Send + Sync + std::fmt::Debug {
@@ -713,6 +719,68 @@ const MAX_FAULTS_LOGGED: usize = 16;
 /// The wait a row whose audience read faulted is answered with.
 fn audience_fault_wait() -> MayReceive {
     MayReceive::Waiting(WaitKind::Other(Arc::from(AUDIENCE_FAULT)))
+}
+
+/// Which of the things a session has ready gets the next turn
+/// (`SessionLoop.tla`).
+///
+/// The peer's frames come first, because its queue is bounded and what does
+/// not fit is lost; but a peer can send for as long as it likes faster than a
+/// slow store answers, so they are first for a time and not always.
+#[derive(Debug, Default)]
+struct Turns {
+    /// When the first frame was taken since the other things last had a look.
+    frames_since: Option<u64>,
+    /// The last turn was a frame.
+    last_frame: bool,
+    /// Since when a page is due.
+    page_since: Option<u64>,
+}
+
+impl Turns {
+    /// The next turn is looked for among the other things before the frames.
+    fn others_first(&self, now_ms: u64) -> bool {
+        self.last_frame
+            && self
+                .frames_since
+                .is_some_and(|t| now_ms.saturating_sub(t) >= FRAMES_FIRST_MS)
+    }
+
+    /// A page is due (or not): whether it has waited its time.
+    fn page_owed(&mut self, due: bool, now_ms: u64) -> bool {
+        if !due {
+            self.page_since = None;
+            return false;
+        }
+        let since = *self.page_since.get_or_insert(now_ms);
+        now_ms.saturating_sub(since) >= PAGE_WAITS_MS
+    }
+
+    /// A turn that began at `now_ms` is over.
+    fn took(&mut self, others_first: bool, what: Took, now_ms: u64) {
+        match what {
+            // Nothing else was ready: the frames are first again from here.
+            Took::Frame if others_first => self.frames_since = Some(now_ms),
+            Took::Frame => {
+                self.frames_since.get_or_insert(now_ms);
+            }
+            // No frame was waiting.
+            _ if !others_first => self.frames_since = None,
+            _ => {}
+        }
+        self.last_frame = what == Took::Frame;
+        if what == Took::Page {
+            self.page_since = None;
+        }
+    }
+}
+
+/// What a turn of the session's loop did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Took {
+    Frame,
+    Page,
+    Other,
 }
 
 /// Frames waiting to be sent, one queue per serving class.
@@ -1500,6 +1568,40 @@ impl Driver {
         })
     }
 
+    /// Hand the link what it has room for now, without waiting.
+    fn send_what_fits(&mut self, frames_out: &mpsc::Sender<Frame>) -> Option<Stop> {
+        while !self.outbox.is_empty() {
+            match frames_out.try_reserve() {
+                Ok(p) => {
+                    if let Some(f) = self.outbox.pop() {
+                        p.send(f);
+                    }
+                }
+                Err(mpsc::error::TrySendError::Full(())) => break,
+                Err(mpsc::error::TrySendError::Closed(())) => return Some(Stop::Closed),
+            }
+        }
+        None
+    }
+
+    /// One frame of the peer's.
+    async fn take_frame(&mut self, f: Frame, now_ms: u64) -> Option<Stop> {
+        let f = self
+            .without_final(f)
+            .and_then(|f| self.without_not_required(f))?;
+        self.handle(Event::Frame { frame: &f, now_ms }).await.err()
+    }
+
+    /// The next page: of new rows, or of the walk.
+    async fn page_turn(&mut self, new_rows: bool) -> Option<Stop> {
+        self.ahead_last = new_rows;
+        if new_rows {
+            Box::pin(self.next_ahead()).await
+        } else {
+            self.next_page().await
+        }
+    }
+
     #[allow(clippy::too_many_lines)] // one event loop with its arms
     async fn run(
         mut self,
@@ -1557,11 +1659,19 @@ impl Driver {
                 }
             }
         }
+        let mut turns = Turns::default();
         while stop.is_none() {
-            // A held feed page is read only when nothing else is ready: the
-            // peer's frames, this node's sends and its timers come first, so
-            // a walk of a slow store never keeps them waiting more than one
-            // page.
+            // What is decided leaves before the next thing is taken up: an
+            // answer that waits for a quiet moment never leaves while the
+            // peer's requests come faster than the store answers them.
+            stop = self.send_what_fits(&frames_out);
+            if stop.is_some() {
+                break;
+            }
+            // A held feed page is read when nothing else is ready, or when it
+            // has waited its time: a walk of a slow store keeps the peer's
+            // frames, this node's sends and its timers waiting for one page at
+            // most, and they do not keep it waiting for good.
             let held_class = self.held_read.as_ref().map(|(class, _, _)| *class);
             let room = self.outbox.len() < OUTBOX_HIGH && !self.gate_waits;
             // New rows go before the walk's next page, and in turns with it.
@@ -1573,156 +1683,172 @@ impl Driver {
                 && self.paced_until.is_none()
                 && !held_class.is_some_and(|class| self.page_must_wait(class));
             let new_rows = new_rows && !(self.ahead_last && resume);
-            tokio::select! {
-                biased;
-                r = shutdown.changed(), if !shutdown_gone => {
-                    match r {
-                        Ok(()) if *shutdown.borrow() => stop = Some(Stop::Shutdown),
-                        Ok(()) => {}
-                        Err(_) => shutdown_gone = true,
+            let page = new_rows || resume;
+            let began = clock.now_ms();
+            let others_first = turns.others_first(began);
+            let page_owed = turns.page_owed(page, began);
+            let mut took = Took::Other;
+            let early = if others_first || shutdown.has_changed().unwrap_or(false) {
+                None
+            } else {
+                // The peer's frames before this node's own sends and timers: a
+                // full inbound queue drops frames, a full outbox only waits.
+                frames_in.try_recv().ok()
+            };
+            if let Some(f) = early {
+                took = Took::Frame;
+                stop = self.take_frame(f, began).await;
+            } else {
+                tokio::select! {
+                    biased;
+                    r = shutdown.changed(), if !shutdown_gone => {
+                        match r {
+                            Ok(()) if *shutdown.borrow() => stop = Some(Stop::Shutdown),
+                            Ok(()) => {}
+                            Err(_) => shutdown_gone = true,
+                        }
                     }
-                }
-                // The peer's frames before this node's own sends: a full
-                // inbound queue drops frames, a full outbox only waits.
-                f = frames_in.recv() => {
-                    match f {
-                        Some(f) => {
-                            let now_ms = clock.now_ms();
-                            let f = self.without_final(f).and_then(|f| self.without_not_required(f));
-                            if let Some(f) = f {
-                                stop = self.handle(Event::Frame { frame: &f, now_ms }).await.err();
+                    // A page that has waited its time.
+                    () = std::future::ready(()), if page_owed => {
+                        took = Took::Page;
+                        stop = self.page_turn(new_rows).await;
+                    }
+                    permit = frames_out.reserve(), if !self.outbox.is_empty() => {
+                        match (permit, self.outbox.pop()) {
+                            (Ok(p), Some(f)) => p.send(f),
+                            (Err(_), _) => stop = Some(Stop::Closed),
+                            (Ok(_), None) => {}
+                        }
+                    }
+                    r = async {
+                        match rewants.as_mut() {
+                            Some(rx) => Some(rx.recv().await),
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match r {
+                            Some(Ok(ids)) => {
+                                stop = self.handle(Event::WantAgain { ids }).await.err();
+                            }
+                            // A lagging session misses some re-wants; the late
+                            // reader asks again within its bound.
+                            Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                            Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) | None => {
+                                rewants = None;
                             }
                         }
-                        None => stop = Some(Stop::Closed),
                     }
-                }
-                permit = frames_out.reserve(), if !self.outbox.is_empty() => {
-                    match (permit, self.outbox.pop()) {
-                        (Ok(p), Some(f)) => p.send(f),
-                        (Err(_), _) => stop = Some(Stop::Closed),
-                        (Ok(_), None) => {}
+                    Some(ev) = next_aux_event(&mut link_rate, &mut lane_changed) => {
+                        stop = self.handle(ev).await.err();
                     }
-                }
-                r = async {
-                    match rewants.as_mut() {
-                        Some(rx) => Some(rx.recv().await),
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match r {
-                        Some(Ok(ids)) => {
-                            stop = self.handle(Event::WantAgain { ids }).await.err();
+                    r = async {
+                        match kick.as_mut() {
+                            Some(k) => k.changed().await.ok(),
+                            None => std::future::pending().await,
                         }
-                        // A lagging session misses some re-wants; the late
-                        // reader asks again within its bound.
-                        Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
-                        Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) | None => {
-                            rewants = None;
+                    } => {
+                        match r {
+                            Some(()) => {
+                                self.ctx.counters.add(TOKEN_KICKED);
+                                stop = self.handle(Event::StoreChanged).await.err();
+                            }
+                            None => kick = None,
                         }
                     }
-                }
-                Some(ev) = next_aux_event(&mut link_rate, &mut lane_changed) => {
-                    stop = self.handle(ev).await.err();
-                }
-                r = async {
-                    match kick.as_mut() {
-                        Some(k) => k.changed().await.ok(),
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match r {
-                        Some(()) => {
-                            self.ctx.counters.add(TOKEN_KICKED);
-                            stop = self.handle(Event::StoreChanged).await.err();
+                    r = async {
+                        match offers.as_mut() {
+                            Some(o) => o.wake.changed().await.ok(),
+                            None => std::future::pending().await,
                         }
-                        None => kick = None,
-                    }
-                }
-                r = async {
-                    match offers.as_mut() {
-                        Some(o) => o.wake.changed().await.ok(),
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match r {
-                        Some(()) => {
-                            let now_ms = clock.now_ms();
-                            let entries = offers
-                                .as_ref()
-                                .map(|o| o.book.take(&self.ctx.peer, now_ms))
-                                .unwrap_or_default();
-                            if !entries.is_empty() {
-                                if let Some(i) = self.intake.as_mut() {
-                                    i.requested(entries.iter().map(|(id, _)| *id));
+                    } => {
+                        match r {
+                            Some(()) => {
+                                let now_ms = clock.now_ms();
+                                let entries = offers
+                                    .as_ref()
+                                    .map(|o| o.book.take(&self.ctx.peer, now_ms))
+                                    .unwrap_or_default();
+                                if !entries.is_empty() {
+                                    if let Some(i) = self.intake.as_mut() {
+                                        i.requested(entries.iter().map(|(id, _)| *id));
+                                    }
+                                    stop = self.handle(Event::Offer { entries }).await.err();
                                 }
-                                stop = self.handle(Event::Offer { entries }).await.err();
                             }
+                            None => offers = None,
                         }
-                        None => offers = None,
                     }
-                }
-                r = changed.changed(), if !changed_gone => {
-                    match r {
-                        Ok(()) => {
-                            dirty = true;
-                            dirty_us = self.store_us();
+                    r = changed.changed(), if !changed_gone => {
+                        match r {
+                            Ok(()) => {
+                                dirty = true;
+                                dirty_us = self.store_us();
+                            }
+                            Err(_) => changed_gone = true,
                         }
-                        Err(_) => changed_gone = true,
                     }
-                }
-                _ = ticker.tick() => {
-                    let now_ms = clock.now_ms();
-                    stop = self.handle(Event::Tick { now_ms }).await.err();
-                }
-                () = sleep_until_wake(self.wake_at, &*clock) => {
-                    self.wake_at = None;
-                    let now_ms = clock.now_ms();
-                    stop = self.handle(Event::Tick { now_ms }).await.err();
-                }
-                // The ladder's wait between pages is over: the held read goes
-                // below.
-                () = sleep_until_wake(self.read_not_before, &*clock) => {
-                    self.read_not_before = None;
-                }
-                // A paced session's wait after a page is over.
-                () = async {
-                    match self.paced_until {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
+                    _ = ticker.tick() => {
+                        let now_ms = clock.now_ms();
+                        stop = self.handle(Event::Tick { now_ms }).await.err();
                     }
-                } => {
-                    self.paced_until = None;
-                }
-                // The wait after a page of new rows is over.
-                () = async {
-                    match self.ahead_until {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
+                    () = sleep_until_wake(self.wake_at, &*clock) => {
+                        self.wake_at = None;
+                        let now_ms = clock.now_ms();
+                        stop = self.handle(Event::Tick { now_ms }).await.err();
                     }
-                } => {
-                    self.ahead_until = None;
-                }
-                // Another session's page is done: try the gate again.
-                () = async {
-                    match self.gate_freed.as_mut() {
-                        // The gate cannot go away while this session holds it
-                        // through its pulse; if it did, the next try says so.
-                        Some(freed) => drop(freed.changed().await),
-                        None => std::future::pending().await,
+                    // The ladder's wait between pages is over: the held read goes
+                    // below.
+                    () = sleep_until_wake(self.read_not_before, &*clock) => {
+                        self.read_not_before = None;
                     }
-                }, if self.gate_waits => {
-                    self.gate_waits = false;
-                }
-                // Last, and only when nothing above is ready: the next page.
-                () = std::future::ready(()), if new_rows || resume => {
-                    self.ahead_last = new_rows;
-                    stop = if new_rows {
-                        Box::pin(self.next_ahead()).await
-                    } else {
-                        self.next_page().await
-                    };
+                    // A paced session's wait after a page is over.
+                    () = async {
+                        match self.paced_until {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        self.paced_until = None;
+                    }
+                    // The wait after a page of new rows is over.
+                    () = async {
+                        match self.ahead_until {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        self.ahead_until = None;
+                    }
+                    // Another session's page is done: try the gate again.
+                    () = async {
+                        match self.gate_freed.as_mut() {
+                            // The gate cannot go away while this session holds it
+                            // through its pulse; if it did, the next try says so.
+                            Some(freed) => drop(freed.changed().await),
+                            None => std::future::pending().await,
+                        }
+                    }, if self.gate_waits => {
+                        self.gate_waits = false;
+                    }
+                    // The next frame, when none was waiting above or the other
+                    // things had their look.
+                    f = frames_in.recv() => {
+                        match f {
+                            Some(f) => {
+                                took = Took::Frame;
+                                stop = self.take_frame(f, clock.now_ms()).await;
+                            }
+                            None => stop = Some(Stop::Closed),
+                        }
+                    }
+                    // Last, and only when nothing above is ready: the next page.
+                    () = std::future::ready(()), if page => {
+                        took = Took::Page;
+                        stop = self.page_turn(new_rows).await;
+                    }
                 }
             }
+            turns.took(others_first, took, began);
             if stop.is_some() {
                 break;
             }
@@ -2268,6 +2394,95 @@ mod tests {
         assert_eq!(got, Ok(true), "the voice was answered");
         stop.send(true).unwrap();
         task.await.unwrap();
+    }
+
+    /// A peer whose requests come faster than the store answers them, for as
+    /// long as the test runs: 50 ms an answer, a request each 40 ms. What the
+    /// session sends meanwhile goes to the returned receiver.
+    async fn asked_faster_than_it_answers(
+        a: &Node,
+        id: StatementId,
+    ) -> (mpsc::Receiver<Frame>, watch::Sender<bool>) {
+        a.mem.set_get_delay_ms(50);
+        let (to_a, a_in) = mpsc::channel(64);
+        let (a_out, from_a) = mpsc::channel(64);
+        let (stop, stop_rx) = watch::channel(false);
+        let cfg = DriverConfig {
+            link_rate: None,
+            counters: Arc::clone(&a.counters),
+            ..dcfg()
+        };
+        tokio::spawn(run_peer(
+            PeerChannels {
+                peer: PeerRef::new("urn:b"),
+                frames_in: a_in,
+                frames_out: a_out,
+            },
+            Arc::clone(&a.port),
+            a.wake.subscribe(),
+            Arc::clone(&a.wake),
+            Arc::new(SystemClock::new()),
+            cfg,
+            None,
+            stop_rx,
+        ));
+        tokio::spawn(async move {
+            let want = Frame::Want {
+                ids: vec![crate::mesh::frame::StatementId(id.0)],
+            };
+            while to_a.send(want.clone()).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        });
+        (from_a, stop)
+    }
+
+    /// Whether a frame `is` looks for leaves within five seconds.
+    async fn leaves(from_a: &mut mpsc::Receiver<Frame>, is: impl Fn(&Frame) -> bool) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(f) = from_a.recv().await {
+                if is(&f) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Catches a session that answers and never sends: with the peer's next
+    /// request always there when one is answered, a loop that takes the
+    /// peer's frames first kept every answer. The peer asked again, and the
+    /// row was served 82 times in a minute and never arrived.
+    #[tokio::test]
+    async fn an_answer_leaves_while_requests_keep_coming() {
+        let a = node("urn:a");
+        let (id, _) = a.put(b"asked for again and again");
+        let (mut from_a, stop) = asked_faster_than_it_answers(&a, id).await;
+        let row =
+            |f: &Frame| matches!(f, Frame::Row { statement_id, .. } if statement_id.0 == id.0);
+        assert!(
+            leaves(&mut from_a, row).await,
+            "served {} times, never sent",
+            a.counters.get("mesh_row_served")
+        );
+        stop.send(true).unwrap();
+    }
+
+    /// Catches the same for what the session does by itself: its timers, the
+    /// store's changes and its own walk had no turn while the peer's requests
+    /// kept coming, so a row written meanwhile was not offered.
+    #[tokio::test]
+    async fn a_new_row_is_offered_while_requests_keep_coming() {
+        let a = node("urn:a");
+        let (id, _) = a.put(b"asked for again and again");
+        let (mut from_a, stop) = asked_faster_than_it_answers(&a, id).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (new, _) = a.put(b"written meanwhile");
+        let offered = |f: &Frame| matches!(f, Frame::Have { entries } if entries.iter().any(|e| e.id.0 == new.0));
+        assert!(leaves(&mut from_a, offered).await, "never offered");
+        stop.send(true).unwrap();
     }
 
     /// Catches a refusal that tells why: a `None` from the store (unknown id,

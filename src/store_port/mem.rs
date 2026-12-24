@@ -249,6 +249,8 @@ pub struct MemStore {
     receive_release: tokio::sync::Notify,
     /// Each feed page waits this long before it answers: a slow store's walk.
     feed_delay_ms: std::sync::atomic::AtomicU64,
+    /// Each answer to a peer's want waits this long: a slow store's reads.
+    get_delay_ms: std::sync::atomic::AtomicU64,
     /// Feed reads running now, and the most seen at once.
     feed_reads: std::sync::atomic::AtomicU64,
     feed_reads_max: std::sync::atomic::AtomicU64,
@@ -633,6 +635,13 @@ impl MemStore {
             .store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Make each answer to a peer's want (`get_for_peer`) wait `ms`, as a
+    /// slow store's reads do.
+    pub fn set_get_delay_ms(&self, ms: u64) {
+        self.get_delay_ms
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The most feed reads (`since`, `since_class`) seen running at once.
     pub fn max_concurrent_feed_reads(&self) -> u64 {
         self.feed_reads_max
@@ -661,6 +670,7 @@ impl MemStore {
             receive_hold: std::sync::atomic::AtomicBool::new(false),
             receive_release: tokio::sync::Notify::new(),
             feed_delay_ms: std::sync::atomic::AtomicU64::new(0),
+            get_delay_ms: std::sync::atomic::AtomicU64::new(0),
             feed_reads: std::sync::atomic::AtomicU64::new(0),
             feed_reads_max: std::sync::atomic::AtomicU64::new(0),
             rule,
@@ -1460,6 +1470,10 @@ impl StorePort for MemStore {
         id: &StatementId,
     ) -> Result<Option<Statement>, PortError> {
         self.lock().counters.gets_for_peer += 1;
+        let delay = self.get_delay_ms.load(std::sync::atomic::Ordering::Relaxed);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
         // The presenter's own gate: a peer outside the row's audience is
         // handed nothing, the same answer as an unknown id.
         {
