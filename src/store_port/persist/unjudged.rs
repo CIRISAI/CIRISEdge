@@ -20,7 +20,7 @@ const MAX_PER_SENDER: usize = 64;
 /// The most bytes kept.
 const MAX_BYTES: usize = 4 << 20;
 /// A set waits this long at most: past it the sender is not coming in.
-const MAX_AGE: Duration = Duration::from_secs(30 * 60);
+const MAX_AGE: Duration = Duration::from_mins(30);
 
 /// A set, who sent it, and for which row.
 #[derive(Debug, Clone)]
