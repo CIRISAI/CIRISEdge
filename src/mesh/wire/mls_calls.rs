@@ -17,10 +17,11 @@
 //! * **A removal does not wait.** It is committed the moment it is held, or
 //!   [`MlsWireConfig::call_spacing_ms`] (T) after the last Commit that realised
 //!   one, whichever is later, and that Commit takes every removal held by then.
-//!   A further removal never moves the time. The producers use the epoch before
-//!   for at most T from holding the removal (CC 5.1), so the members that hold
-//!   back for the roster head's proposer do so by [`MLS_CALL_HOLD_BACK_MS`] each,
-//!   not by a window.
+//!   A further removal never moves the time. The first member in turn has a
+//!   live link in the call, so its Commit is on its way: the others hold back
+//!   for longer than one takes to arrive ([`hold_back`]), or every leave would
+//!   fork the call. Nobody listens for longer by it: a producer uses the epoch
+//!   before for at most T from holding the removal, whoever commits (CC 5.1).
 //! * **One Commit.** Everything owed at once (joins, removals, ended leaves)
 //!   goes into one Commit. One made for a join alone comes no sooner than T
 //!   after the Commit before it.
@@ -55,10 +56,25 @@ pub const MLS_CALL_ADD_REFUSED: &str = "mls_call_add_refused";
 pub const MLS_CALL_FORK_DECIDED: &str = "mls_call_fork_decided";
 /// Owed removals whose leaf is gone from a call group.
 pub const MLS_CALL_REMOVAL_REALISED: &str = "mls_call_removal_realised";
-/// How long each member after the first holds back with a removal's Commit. The
-/// first four are through before T runs out for whoever held the removal when
-/// they did.
-pub const MLS_CALL_HOLD_BACK_MS: u64 = 500;
+/// How long the second member in turn holds back with a removal's Commit. It has
+/// to outlast the way of the first one's: Have, Want and Row, the store's door
+/// and a round at each end, 0.6 to 1 s between nodes on one machine and up to
+/// 4 s on a busy one. At half a second every leave forked the call (#1212).
+pub const MLS_CALL_HOLD_BACK_MS: u64 = 3_000;
+/// How much longer each further member holds back.
+pub const MLS_CALL_HOLD_BACK_STEP_MS: u64 = 1_000;
+/// The most times the hold-back doubles after forks in the call (to 12 s).
+const MLS_CALL_HOLD_BACK_DOUBLINGS: u32 = 2;
+
+/// How long the member with `behind` others before it holds back, after `forks`
+/// forks in this call: here Commits take longer to arrive than was waited.
+pub(super) fn hold_back(behind: u64, forks: u32) -> u64 {
+    if behind == 0 {
+        return 0;
+    }
+    (MLS_CALL_HOLD_BACK_MS << forks.min(MLS_CALL_HOLD_BACK_DOUBLINGS))
+        .saturating_add(MLS_CALL_HOLD_BACK_STEP_MS.saturating_mul(behind - 1))
+}
 /// How long a member that does not decide a fork waits for the one that does,
 /// before its own turn, ms. It was the 2 s of a join: a Commit that took longer
 /// to arrive was answered by a second one, which forked the call again, and the
@@ -122,6 +138,8 @@ impl CallRt {
                 return;
             }
             self.fork_before = Some((now, f.round));
+        } else if !heads.is_empty() {
+            self.forks = self.forks.saturating_add(1);
         }
         self.fork = (!heads.is_empty()).then(|| OpenFork {
             heads,
@@ -159,9 +177,12 @@ struct OpenFork {
 
 impl OpenFork {
     /// How long a member in place `turn` waits for the one that decides.
-    fn patience(&self, step: u64, turn: u64) -> u64 {
+    /// `apart`: how long the second Commit may have held back. The one that
+    /// decides sees the fork that much later than this one.
+    fn patience(&self, step: u64, turn: u64, apart: u64) -> u64 {
         (MLS_CALL_FORK_PATIENCE_MS << self.round.min(MLS_CALL_FORK_DOUBLINGS))
             .saturating_add(step.saturating_mul(turn))
+            .saturating_add(apart)
     }
 }
 
@@ -191,6 +212,8 @@ pub(super) struct CallRt {
     /// The fork before it, for how long to wait: when it was last open
     /// (patience), and how many came one after another.
     fork_before: Option<(u64, u32)>,
+    /// How many forks this device saw open in the call.
+    forks: u32,
     /// The (group head, roster heads) the leaves' seats were last checked at.
     checked: Option<(Option<GRowId>, Option<Vec<RowId>>)>,
     /// When a timer round next has something to do (patience).
@@ -1000,10 +1023,7 @@ impl MlsWire {
             let spaced = c
                 .removed
                 .map_or(0, |at| at.saturating_add(self.cfg.call_spacing_ms));
-            let removal = held.map(|at| {
-                at.max(spaced)
-                    .saturating_add(MLS_CALL_HOLD_BACK_MS.saturating_mul(behind))
-            });
+            let removal = held.map(|at| at.max(spaced).saturating_add(hold_back(behind, c.forks)));
             c.adds.retain(|d, _| !leaves.iter().any(|l| l.device == *d));
             let join = c.adds.values().filter(|a| !a.waited).map(|a| a.since).min();
             // A join waits for the spacing: the epoch in use is good meanwhile.
@@ -1017,7 +1037,8 @@ impl MlsWire {
                 if f.heads.first() == c.mine.as_ref() {
                     f.since
                 } else {
-                    f.since.saturating_add(f.patience(step, turn))
+                    let apart = hold_back(1, c.forks.saturating_sub(1));
+                    f.since.saturating_add(f.patience(step, turn, apart))
                 }
             });
             c.wake = [removal, join, fork].into_iter().flatten().min();

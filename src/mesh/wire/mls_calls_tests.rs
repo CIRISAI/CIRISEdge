@@ -452,10 +452,10 @@ async fn call_a_removal_right_after_a_join_is_committed_at_once() {
     assert_eq!(members_of(&va), vec!["alice", "bob"]);
 }
 
-/// Would catch: a removal nobody commits before T runs out because the proposer
-/// of the roster head is silent; or every member committing it at once.
+/// Would catch: a removal nobody commits because the proposer of the roster
+/// head is silent; or every member committing it at once.
 #[tokio::test]
-async fn call_the_others_hold_back_for_the_proposer_and_not_past_t() {
+async fn call_the_others_hold_back_for_the_proposer_and_follow_in_order() {
     let w = world();
     let (a, _va, others) = in_call(&w, &["bob", "carol", "dave"]).await;
     let ((b, vb), (c, _)) = (&others[0], &others[1]);
@@ -471,11 +471,10 @@ async fn call_the_others_hold_back_for_the_proposer_and_not_past_t() {
     let before = call_commits(&w, CALL).len();
     b.tick(20_000).await;
     b.wire
-        .on_timer(20_000 + 2 * MLS_CALL_HOLD_BACK_MS - 1, NOW)
+        .on_timer(20_000 + calls::hold_back(2, 0) - 1, NOW)
         .await;
     assert_eq!(call_commits(&w, CALL).len(), before);
-    let at = 20_000 + 2 * MLS_CALL_HOLD_BACK_MS;
-    assert!(at < 20_000 + MLS_CALL_SPACING_MS);
+    let at = 20_000 + calls::hold_back(2, 0);
     b.wire.on_timer(at, NOW).await;
     assert_eq!(call_commits(&w, CALL).len(), before + 1);
     assert_eq!(members_of(vb), vec!["alice", "bob", "carol"]);
@@ -519,13 +518,13 @@ async fn call_two_members_that_realise_one_removal_at_once_end_on_one_branch() {
     removed(&w, &[b], &left, "dave", 20_000).await;
     b.tick(20_000).await;
     let before = call_commits(&w, CALL).len();
-    b.wire.on_timer(20_000 + MLS_CALL_HOLD_BACK_MS, NOW).await;
+    b.wire.on_timer(20_000 + calls::hold_back(1, 0), NOW).await;
     assert_eq!(call_commits(&w, CALL).len(), before + 1);
     // It reaches alice later, and bob's Commit later still.
     let his = call_commits(&w, CALL)[before].row;
     a.store.hidden.lock().unwrap().insert(his.0);
-    removed(&w, &[&a, c], &left, "dave", 20_600).await;
-    a.tick(20_600).await;
+    removed(&w, &[&a, c], &left, "dave", 23_100).await;
+    a.tick(23_100).await;
     assert_eq!(
         call_commits(&w, CALL).len(),
         before + 2,
@@ -534,7 +533,7 @@ async fn call_two_members_that_realise_one_removal_at_once_end_on_one_branch() {
     );
     a.store.hidden.lock().unwrap().clear();
     // Whatever order they read it in, two rounds of everybody settle it.
-    for at in [20_700, 20_800, 20_900] {
+    for at in [23_200, 23_300, 23_400] {
         for n in [c, &a, b, d] {
             n.tick(at).await;
         }
@@ -635,6 +634,56 @@ async fn call_a_fork_ends_where_commits_arrive_later_than_the_others_wait() {
         let after = lagged(&w, &[&a, b], 20_000 + long, 20_000, lag).await;
         assert_eq!(after, 0, "{lag} ms: it is over");
     }
+}
+
+/// Would catch what every leave did (#1212): the second member committed after
+/// half a second, the first one's Commit takes longer than that on any network,
+/// and the two that stayed heard nothing until the fork was decided. One Commit
+/// for one leave, and no fork, for every delay up to the wait.
+#[tokio::test]
+async fn call_a_leave_costs_one_commit_and_no_fork() {
+    for lag in [100, 300, 700, 1_500, 2_800] {
+        let w = world();
+        let (a, va, others) = in_call(&w, &["bob", "carol"]).await;
+        let ((b, vb), _) = (&others[0], &others[1]);
+        removed(&w, &[&a, b], &["alice", "bob"], "carol", 20_000).await;
+        let commits = lagged(&w, &[&a, b], 20_000, 30_000, lag).await;
+        assert_eq!(commits, 1, "{lag} ms");
+        let seed = seed_of(&va).expect("a key");
+        assert_eq!(seed_of(vb), Some(seed), "{lag} ms: they hear each other");
+        for n in [&a, b] {
+            let counts = n.wire.counts.lock().unwrap().clone();
+            assert_eq!(
+                counts.get(MLS_CALL_FORK_DECIDED).copied().unwrap_or(0),
+                0,
+                "{lag} ms"
+            );
+        }
+    }
+}
+
+/// Where Commits take longer than the wait, the first leave still forks, and
+/// the wait has grown for the next one.
+///
+/// Would catch: a call on a slow network that forks at every leave.
+#[tokio::test]
+async fn call_after_a_fork_the_next_leave_is_waited_for_longer() {
+    let lag = 4_500;
+    let w = world();
+    let (a, va, others) = in_call(&w, &["bob", "carol", "dave"]).await;
+    let (b, vb) = &others[0];
+    removed(&w, &[&a, b], &["alice", "bob", "dave"], "carol", 20_000).await;
+    let first = lagged(&w, &[&a, b], 20_000, 60_000, lag).await;
+    assert!(first > 1, "{first}: slower than the wait");
+    removed(&w, &[&a, b], &["alice", "bob"], "dave", 100_000).await;
+    let second = lagged(&w, &[&a, b], 100_000, 60_000, lag).await;
+    assert_eq!(second, 1, "one Commit this time");
+    assert_eq!(seed_of(&va), seed_of(vb));
+    assert_eq!(members_of(&va), vec!["alice", "bob"]);
+    assert_eq!(
+        [(0, 0), (1, 0), (2, 0), (1, 1), (1, 2), (1, 9)].map(|(n, f)| calls::hold_back(n, f)),
+        [0, 3_000, 4_000, 6_000, 12_000, 12_000]
+    );
 }
 
 /// Would catch: leaving a call costing the others a Commit, or a member that
