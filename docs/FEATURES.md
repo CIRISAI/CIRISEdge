@@ -1,5 +1,9 @@
 # CIRIS Edge 47.7.1: the features it has, and where each stands
 
+**47.8.0** is 47.7.1 on leviculum 0.35.0+ciris.6: a message and its text arrive together or the text
+follows within seconds (#1230), a refused row is not given up (#1231), a session always sends what it
+has ready (#1227), and new rows go ahead of a long walk (#1213).
+
 **47.7.1** is 47.7.0 on leviculum 0.35.0+ciris.5: a pair behind a router whose ports step without a
 pattern goes direct on the first try, and a wrong guess is tried again soon.
 
@@ -134,7 +138,7 @@ Each feature gives its module path and one test that witnesses it.
 | 1 | Links and transport | 19 | 17 | 1 | 1 |
 | 2 | Link security | 9 | 9 | 0 | 0 |
 | 3 | First contact and device join | 8 | 6 | 0 | 2 |
-| 4 | Rows: carriage and replication | 13 | 12 | 0 | 1 |
+| 4 | Rows: carriage and replication | 15 | 14 | 0 | 1 |
 | 5 | Rooms and chat keys | 5 | 3 | 1 | 1 |
 | 6 | Sealed envelopes and the mailbox | 3 | 3 | 0 | 0 |
 | 7 | Calls | 9 | 8 | 0 | 1 |
@@ -147,7 +151,7 @@ Each feature gives its module path and one test that witnesses it.
 | 14 | Telemetry | 6 | 3 | 0 | 3 |
 | 15 | Host API | 4 | 1 | 0 | 3 |
 | 16 | Tools | 3 | 0 | 0 | 3 |
-| | **All** | **104** | **79** | **4** | **21** |
+| | **All** | **106** | **81** | **4** | **21** |
 
 "DRIVEN" here includes "DRIVEN when configured" and "DRIVEN when enabled".
 
@@ -239,6 +243,8 @@ the runtime (see Known limits).
 | 4.11 | Three nodes converge; a dropped link is redialled; crossed dials leave one live replication session per end | DRIVEN | `src/mesh/node.rs` | `node_three_nodes_rows_audiences_and_held_rows_converge_without_refusals`, `node_crossed_dials_leave_one_live_session_per_end_and_rows_cross` |
 | 4.12 | Replication back-pressure | DRIVEN | `src/mesh/replicate.rs` | `with_in_flight_capped_at_two_and_fifty_rows_all_arrive_and_never_more_than_two_fly` |
 | 4.13 | Replication by request, required first, no superseded rows unasked (CIRISEdge#1041) | ABSENT | | |
+| 4.14 | A row and its content stay together: a row is not served while its content is being stored, content whose sender cannot be judged yet waits and is offered to the store again, and missing content is asked for after 3 s and 15 s and on each new session (CIRISEdge#1230) | DRIVEN | `src/store_port/persist.rs`, `src/mesh/late_reader.rs` | `a_row_is_not_passed_on_before_its_content_is_stored`, `content_that_came_before_the_room_could_be_read_is_kept_once_it_can`, `a_new_link_asks_at_once_for_what_was_tried_in_vain` |
+| 4.15 | A refused row is asked for again after a store change, in gaps that double up to half an hour (CIRISEdge#1231) | DRIVEN | `src/mesh/replicate.rs` | `a_row_refused_until_a_later_one_lands_is_taken_however_often_the_store_changes`, `a_row_never_taken_is_asked_for_a_few_times_an_hour_at_most` |
 
 ## 5. Rooms and chat keys
 

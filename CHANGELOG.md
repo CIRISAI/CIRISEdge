@@ -2,6 +2,36 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.8.0
+
+### Changed
+- **New rows go ahead of a walk that is behind** (#1213). A message written while a peer still catches
+  up on a long history no longer waits for the history.
+- **A refused row is asked for again without a limit by number** (#1231): at once after a store
+  change, then in gaps that double from one second to half an hour. `MAX_REFUSED_REASKS` is gone;
+  `REFUSED_GAP_MS` and `REFUSED_GAP_MAX_MS` say the gaps.
+- **leviculum 0.35.0+ciris.6**: a lost connection to a server is tried again after 0.5, 1 and 2 s, spread
+  over its clients, and Edge is told when it is back (#1214).
+- When somebody leaves a call, the devices that do not decide wait 3 s for the decision, not 0.5 s,
+  longer after a fork (#1212).
+
+### Fixed
+- **A session that answered and never sent** (#1227, in 47.7.0 and 47.7.1). A peer whose requests came
+  faster than the store answered them got nothing at all.
+- **Messages without their text** (#1230). A row is not passed on before its content is stored; content
+  whose sender cannot be judged yet waits and is kept later; content that is missing is asked for
+  again after 3 s and 15 s and on every new link, not only after two minutes.
+- **A second device that never listed a contact** after joining over a slow line (#1231).
+- **Rows held back from a peer are looked for on its next link at once**, not after up to ten minutes
+  (#1229).
+- A call's messages no longer wait behind files on the same direct link, and a slow file session no
+  longer closes that link (#1228).
+- A full node no longer fetches again the strangers' rows it has just put back (#1222).
+- A request goes out on a link that is alive when several fold into one (#1225).
+
+`LateReaderConfig` gains `quick_ms` and `quick_rows`, `LinkEvent` and `LinkNote` gain `CarrierBack`: a
+full literal or an exhaustive `match` in a host needs them.
+
 ## 47.7.1
 
 ### Fixed

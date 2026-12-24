@@ -1,5 +1,41 @@
 # CIRISEdge Release Notes
 
+# v47.8.0: messages arrive whole, and a new device gets everything
+
+**A message and its text.** A chat message travels as a row with its text beside it. The two could part in
+three ways, and then a message showed two to three minutes late, or as one that cannot be read.
+A device that had just stored the row passed it on before the text was stored too. A device that had
+just joined a room got the text before it could tell that the sender belongs to the room, and dropped
+it. And the one quick repeat could go into a link that was being replaced. Now a row is passed on only
+with its text, a text whose sender cannot be judged yet waits on the device and is kept as soon as the
+room can be read, and what is still missing is asked for again within seconds and on every new link
+(#1230).
+
+**A second device on a slow line.** While a device joins, rows arrive before the ones they depend on and
+are refused at first. Edge asked again three times, and on a slow line that was over before the
+deciding row came: the new device had the chats and never the contact. There is no such limit now;
+the gaps between two asks grow instead (#1231). And rows a peer may have only from now on are offered
+to it at once after a change of link, where it could take ten minutes (#1229).
+
+**A session that went silent.** A cure in 47.7.0 let a peer's requests go before a session's own answers.
+When they came faster than the store could answer, no answer ever left: the peer asked again, and
+that kept it so. What is ready goes out first now, and neither side can hold up the other for good.
+The order is checked in a small model as well (#1227).
+
+**New messages first.** After a long absence a device catches up on its history. What is written meanwhile
+goes ahead of that (#1213). A server that is full no longer fetches again what it has just put
+back (#1222).
+
+**Calls.** When somebody left a call of three or more, the devices that stayed nearly always decided
+it twice, because they waited half a second for a decision that takes up to four to arrive. They wait
+three now (#1212). And a call's own messages no longer stand behind files on the same direct link
+(#1228).
+
+**A server that restarts** is back for its users after about half a second, and what they wrote meanwhile
+goes out at once (#1214, leviculum 0.35.0+ciris.6).
+
+persist v63.4.2 and CIRISVerify v26.1.0 are unchanged; no wire change.
+
 # v47.7.1: a direct link on the first try behind a router without a pattern
 
 A home router that gives every destination a new port, close to the last one, could look predictable by
