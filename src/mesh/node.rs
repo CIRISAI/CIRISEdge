@@ -6655,35 +6655,33 @@ fn pairing_act(sh: &Arc<Shared>, events: Vec<PairingEvent>, mut fresh: Option<In
 
 /// The keyed identity link to `target` a request goes out on: an attributed
 /// one first, then the lowest handle.
-#[allow(clippy::type_complexity)]
 fn keyed_link_in(
     sh: &Shared,
     target: &[u8; 16],
-) -> Option<(
-    LinkHandle,
-    mpsc::Sender<Frame>,
-    watch::Receiver<Option<[u8; 32]>>,
-)> {
+) -> Option<(LinkHandle, mpsc::Sender<Frame>, [u8; 32])> {
     let g = sh.lock();
-    let mut best: Option<(LinkHandle, bool)> = None;
+    let mut best: Option<(LinkHandle, bool, [u8; 32])> = None;
     for (h, i) in &g.links {
         if i.destination.as_ref() != Some(target) || i.plane != 0 {
             continue;
         }
+        // A link that closes loses its transcript before it leaves the table:
+        // nothing can be proven over it, and another may be up already.
+        let Some(transcript) = *i.transcript.borrow() else {
+            continue;
+        };
         let attributed = matches!(i.state, LinkState::Attributed { .. });
         let better = match &best {
             None => true,
-            Some((bh, ba)) => (attributed, std::cmp::Reverse(h.0)) > (*ba, std::cmp::Reverse(bh.0)),
+            Some((bh, ba, _)) => {
+                (attributed, std::cmp::Reverse(h.0)) > (*ba, std::cmp::Reverse(bh.0))
+            }
         };
         if better {
-            best = Some((*h, attributed));
+            best = Some((*h, attributed, transcript));
         }
     }
-    best.and_then(|(h, _)| {
-        g.links
-            .get(&h)
-            .map(|i| (h, i.out.clone(), i.transcript.clone()))
-    })
+    best.and_then(|(h, _, t)| g.links.get(&h).map(|i| (h, i.out.clone(), t)))
 }
 
 /// The 32-byte key thumbprint inside an identity reference
@@ -6705,11 +6703,7 @@ impl MeshHandle {
     fn keyed_link_to(
         &self,
         target: &[u8; 16],
-    ) -> Option<(
-        LinkHandle,
-        mpsc::Sender<Frame>,
-        watch::Receiver<Option<[u8; 32]>>,
-    )> {
+    ) -> Option<(LinkHandle, mpsc::Sender<Frame>, [u8; 32])> {
         keyed_link_in(&self.sh, target)
     }
 
@@ -7043,9 +7037,9 @@ impl MeshHandle {
         let named = via.and_then(|l| {
             let l = self.current_link(l)?;
             let g = sh.lock();
-            g.links
-                .get(&l)
-                .map(|i| (l, i.out.clone(), i.transcript.clone()))
+            let i = g.links.get(&l)?;
+            let transcript = (*i.transcript.borrow())?;
+            Some((l, i.out.clone(), transcript))
         });
         if via.is_some() && named.is_none() {
             return Err(MeshError::NoLink);
@@ -7058,22 +7052,23 @@ impl MeshHandle {
                 }
                 (h, out, tr)
             } else {
-                let handle = tokio::time::timeout_at(deadline, dial_keyed(sh, target))
+                let dialled = tokio::time::timeout_at(deadline, dial_keyed(sh, target))
                     .await
-                    .map_err(|_| MeshError::NoLink)?
-                    .map_err(MeshError::Dial)?;
-                *opened = Some(handle);
+                    .map_err(|_| MeshError::NoLink)?;
+                *opened = dialled.as_ref().ok().copied();
+                // Any keyed link to the target will do, not only the one just
+                // dialled: where both ends dial at once one of the two links
+                // is folded into the other, and waiting for that one would
+                // last until the deadline.
                 loop {
-                    let found = sh
-                        .lock()
-                        .links
-                        .get(&handle)
-                        .map(|i| (i.out.clone(), i.transcript.clone()));
-                    if let Some((o, t)) = found {
+                    if let Some((h, o, t)) = self.keyed_link_to(&target) {
                         if kind == JOIN_REQUEST_KIND {
-                            show_pairing_code(sh, handle);
+                            show_pairing_code(sh, h);
                         }
-                        break (handle, o, t);
+                        break (h, o, t);
+                    }
+                    if let Err(e) = dialled {
+                        return Err(MeshError::Dial(e));
                     }
                     if sh.is_shutdown() {
                         return Err(MeshError::Shutdown);
@@ -7088,9 +7083,6 @@ impl MeshHandle {
         rand::rngs::OsRng.fill_bytes(&mut id);
         let now = sh.clock.now_ms();
         let (tx, rx) = oneshot::channel();
-        let Some(transcript) = *transcript.borrow() else {
-            return Err(MeshError::NoLink);
-        };
         // Signed under no lock: a hardware signer may take its time, and the
         // node does not wait on it.
         let frame = super::request::PendingRequests::signed_again(
