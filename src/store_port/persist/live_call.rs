@@ -564,7 +564,7 @@ async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
         .expect("the receipt is put");
     mesh_changed(ma);
     // The row reaches B by replication (a file row is the bulk lane's).
-    let arrived = tokio::time::timeout(Duration::from_secs(60), async {
+    let arrived = tokio::time::timeout(Duration::from_mins(1), async {
         while !matches!(b.store.blob_plan(&row).await, Ok(PlanStep::Ready(_))) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -574,7 +574,9 @@ async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
     // next time it says what each node did.
     assert!(
         arrived.is_ok(),
-        "never true: b holds the file row\nplan {:?}\nA {:#?}\nA refusals {:?}\nB {:#?}\nB refusals {:?}",
+        "never true: b holds the file row\nA sending {}\nB sending {}\nplan {:?}\nA {:#?}\nA refusals {:?}\nB {:#?}\nB refusals {:?}",
+        ma.sending(),
+        mb.sending(),
         b.store.blob_plan(&row).await,
         ma.metrics_totals(),
         ma.refusal_totals(),

@@ -7223,6 +7223,36 @@ impl MeshHandle {
         self.sh.rec.clear_gate(scope);
     }
 
+    /// Tests: what each link's sender still holds, and its rate.
+    #[cfg(test)]
+    pub(crate) fn sending(&self) -> String {
+        use super::budget::Class;
+        let links: Vec<(LinkHandle, u8, String)> = self
+            .sh
+            .lock()
+            .links
+            .iter()
+            .map(|(h, i)| (*h, i.plane, format!("{:?}", i.state)))
+            .collect();
+        let p = self
+            .sh
+            .pacers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let each: Vec<String> = links
+            .iter()
+            .map(|(h, plane, state)| {
+                format!(
+                    "{h:?} plane {plane} {state}: rate {:?} bulk {} blob {}",
+                    p.rate_bps(*h),
+                    p.queued(*h, Class::Bulk),
+                    p.queued(*h, Class::Blob)
+                )
+            })
+            .collect();
+        format!("{each:?} {:?}", p.stats())
+    }
+
     /// Tests: how many times the node's change wake has fired.
     #[cfg(test)]
     pub(crate) fn change_count(&self) -> u64 {
