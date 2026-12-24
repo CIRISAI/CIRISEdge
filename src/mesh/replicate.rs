@@ -94,7 +94,7 @@
 //! The feed is read in the order rows landed, so a message written while a
 //! walk is behind (after a restart, on a new link, during a repeating pass)
 //! would be offered last, after every row both ends already hold. So while the
-//! walk is behind the session keeps a second position ([`Ahead`]), at the rows
+//! walk is behind the session keeps a second position (`Ahead`), at the rows
 //! that landed lately, and the caller reads there first
 //! ([`PeerSession::ahead_due`], `Event::AheadPage`). It changes the order and
 //! nothing else:
@@ -1214,10 +1214,6 @@ pub struct PeerSession {
     /// Re-walks in a row; each doubles the gap before the next, from
     /// `readvertise_ms` up to `readvertise_max_ms`.
     rewalk_runs: u32,
-    /// The withheld ids went with an earlier link: one re-walk finds them,
-    /// at once and outside the re-walks' gaps, for they never overflowed
-    /// (#1229).
-    withheld_lost: bool,
     /// When a wanted row last arrived on this link: a want is late only when
     /// the peer has sent no wanted row for the want timeout.
     last_row_ms: u64,
@@ -1262,9 +1258,10 @@ pub struct PeerSession {
 
 /// What a node keeps of an ended [`PeerSession`] so the peer's next link
 /// resumes where it left off: the cursors and pass positions, a fixed size,
-/// and no id set by construction ([`PeerSession::into_kept`] says where each
-/// dropped set is found again). Losing one is losing only the position: the
-/// peer's next session starts from the feed's start, as a new peer's does.
+/// and of the id sets only the withheld ids, bounded per entry and per node
+/// ([`PeerSession::into_kept`] says where each dropped set is found again).
+/// Losing one is losing only the position: the peer's next session starts
+/// from the feed's start, as a new peer's does.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)] // the session's own flags, as kept
 pub struct KeptSession {
@@ -1301,7 +1298,8 @@ pub struct KeptSession {
     cclass: [Option<Cursor>; 3],
     class_more: [bool; 3],
     hw_class: [Option<Cursor>; 3],
-    withheld_seq: u64,
+    /// The ids the store answered `No` for, with their row and class.
+    withheld: Box<[(StatementId, RowId, u8)]>,
     withheld_overflow: bool,
     reask_wanted: bool,
     link_rate: Option<u32>,
@@ -1310,7 +1308,6 @@ pub struct KeptSession {
     reask_found: bool,
     rewalk_last_ms: Option<u64>,
     rewalk_runs: u32,
-    withheld_lost: bool,
     last_row_ms: u64,
     change_gen: u64,
     next_batch: u64,
@@ -1323,13 +1320,44 @@ impl KeptSession {
         &self.peer
     }
 
-    /// Bytes this entry holds: its fixed size and the peer's name.
+    /// Bytes this entry holds: its fixed size, the peer's name and the
+    /// withheld ids.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.peer.0.len()
+        std::mem::size_of::<Self>()
+            + self.peer.0.len()
+            + self.withheld.len() * std::mem::size_of::<(StatementId, RowId, u8)>()
     }
 
-    /// Whether the dropped `No` ids are to be found by re-walking the feed.
+    /// This entry with `n` withheld ids of its own.
+    #[cfg(test)]
+    pub(crate) fn withholding(mut self, n: u32) -> Self {
+        self.withheld = (0..n)
+            .map(|i| {
+                let mut id = [0; 32];
+                id[..4].copy_from_slice(&i.to_be_bytes());
+                (StatementId(id), RowId(id), 2)
+            })
+            .collect();
+        self
+    }
+
+    /// How many withheld ids this entry holds.
+    #[must_use]
+    pub fn withheld_len(&self) -> usize {
+        self.withheld.len()
+    }
+
+    /// Give up the withheld ids (no room for them): a re-walk of the feed
+    /// finds them again, after a change and when one is due.
+    pub fn drop_withheld(&mut self) {
+        if !self.withheld.is_empty() {
+            self.withheld = Box::default();
+            self.withheld_overflow = true;
+        }
+    }
+
+    /// Whether dropped `No` ids are to be found by re-walking the feed.
     #[must_use]
     pub fn rewalk_owed(&self) -> bool {
         self.withheld_overflow
@@ -1418,7 +1446,6 @@ impl PeerSession {
             reask_found: false,
             rewalk_last_ms: None,
             rewalk_runs: 0,
-            withheld_lost: false,
             last_row_ms: 0,
             asks: BTreeMap::new(),
             change_gen: 0,
@@ -1445,18 +1472,23 @@ impl PeerSession {
         }
     }
 
-    /// What a resume needs of this session, and nothing else: the cursors and
-    /// pass positions. Every id set is dropped here, so a node that keeps one
-    /// of these per peer that ever connected holds a fixed-size entry per
-    /// peer, not the megabytes a whole session holds.
+    /// What a resume needs of this session, and nothing else: the cursors,
+    /// the pass positions and the withheld ids. Every other id set is dropped
+    /// here, so a node that keeps one of these per peer that ever connected
+    /// holds a small entry per peer, not the megabytes a whole session holds.
+    ///
+    /// The withheld ids (at most `max_withheld`) are kept because looking for
+    /// them again means advertising the whole feed again: on a slow line the
+    /// list alone filled a new link for ten seconds, and what people did
+    /// meanwhile waited behind it (#1229). Kept, they cost questions to this
+    /// node's own store and nothing on the wire.
     ///
     /// What a dropped set held is found again, each by a path the session
     /// already has:
     ///
-    /// * Ids the store answered `No` for (`withheld`) mark the kept session
-    ///   overflowed and its ids as lost, so the next session re-walks the feed
-    ///   from its first advertised page as soon as it is up (at most a fresh
-    ///   session's first walk, once a link).
+    /// * Withheld ids given up for want of room ([`KeptSession::drop_withheld`])
+    ///   mark the kept session overflowed, as a full set does: a re-walk of
+    ///   the feed finds them.
     /// * `Waiting` items (`retry`) mark the feed to be read again from that
     ///   same page, on the slow timer or a store change, as a full retry set
     ///   does.
@@ -1541,7 +1573,7 @@ impl PeerSession {
             retry,
             withheld,
             withheld_order: _,
-            withheld_seq,
+            withheld_seq: _,
             withheld_overflow,
             reask_wanted,
             link_rate,
@@ -1551,7 +1583,6 @@ impl PeerSession {
             reask_found,
             rewalk_last_ms,
             rewalk_runs,
-            withheld_lost,
             last_row_ms,
             asks: _,
             change_gen,
@@ -1617,9 +1648,11 @@ impl PeerSession {
             cclass: *cclass,
             class_more: *class_more,
             hw_class: *hw_class,
-            withheld_seq: *withheld_seq,
-            // Dropped `No` ids: the next session re-walks the feed once.
-            withheld_overflow: *withheld_overflow || !withheld.is_empty(),
+            withheld: withheld
+                .iter()
+                .map(|(id, w)| (*id, w.row_id, w.class))
+                .collect(),
+            withheld_overflow: *withheld_overflow,
             reask_wanted: *reask_wanted,
             link_rate: *link_rate,
             reask_last_ms: *reask_last_ms,
@@ -1627,7 +1660,6 @@ impl PeerSession {
             reask_found: *reask_found,
             rewalk_last_ms: *rewalk_last_ms,
             rewalk_runs: *rewalk_runs,
-            withheld_lost: *withheld_lost || !withheld.is_empty(),
             last_row_ms: *last_row_ms,
             change_gen: *change_gen,
             next_batch: *next_batch,
@@ -1670,7 +1702,7 @@ impl PeerSession {
             cclass,
             class_more,
             hw_class,
-            withheld_seq,
+            withheld,
             withheld_overflow,
             reask_wanted,
             link_rate,
@@ -1679,7 +1711,6 @@ impl PeerSession {
             reask_found,
             rewalk_last_ms,
             rewalk_runs,
-            withheld_lost,
             last_row_ms,
             change_gen,
             next_batch,
@@ -1718,27 +1749,43 @@ impl PeerSession {
         s.cclass = cclass;
         s.class_more = class_more;
         s.hw_class = hw_class;
-        s.withheld_seq = withheld_seq;
+        // An audience may have changed while no session listened, so the
+        // withheld ids are asked about as soon as the link is up, not at the
+        // next change.
+        s.reask_wanted = reask_wanted || !withheld.is_empty();
+        s.withhold_again(withheld);
         s.withheld_overflow = withheld_overflow;
-        s.reask_wanted = reask_wanted;
         s.link_rate = link_rate;
         s.reask_last_ms = reask_last_ms;
         s.reask_fruitless = reask_fruitless;
         s.reask_found = reask_found;
         s.rewalk_last_ms = rewalk_last_ms;
         s.rewalk_runs = rewalk_runs;
-        // An audience may have changed while no session listened, so the look
-        // for the lost ids waits for no further change.
-        s.withheld_lost = withheld_lost;
-        s.reask_wanted |= withheld_lost;
         s.last_row_ms = last_row_ms;
         s.change_gen = change_gen;
         s.next_batch = next_batch;
         s
     }
 
-    /// How many ids this session's id sets hold, all together. Zero on a
-    /// session just resumed.
+    /// Take over the ids an earlier link's session held as withheld.
+    fn withhold_again(&mut self, kept: Box<[(StatementId, RowId, u8)]>) {
+        for (id, row_id, class) in kept.into_vec() {
+            self.withheld_seq += 1;
+            self.withheld_order.insert(self.withheld_seq, id);
+            self.withheld.insert(
+                id,
+                Withheld {
+                    row_id,
+                    class,
+                    seq: self.withheld_seq,
+                    state: ReaskState::Idle,
+                },
+            );
+        }
+    }
+
+    /// How many ids this session's id sets hold, all together. A session just
+    /// resumed holds the withheld ids only.
     #[must_use]
     pub fn id_set_len(&self) -> usize {
         self.recent_rows.len()
@@ -3097,23 +3144,11 @@ impl PeerSession {
         // An overflowed set is re-walked only when a re-walk is due; until
         // then the ids it still holds are asked again as usual, and the
         // overflow waits for its re-walk (#1182).
-        // Ids lost with their link never overflowed: their re-walk is due now.
-        let lost = self.withheld_overflow && self.withheld_lost;
-        let rewalk = self.withheld_overflow && (lost || self.rewalk_due());
+        let rewalk = self.withheld_overflow && self.rewalk_due();
         if rewalk && (self.page.is_some() || self.feed_inflight) {
             return;
         }
         self.reask_wanted = false;
-        if lost {
-            // One a link, outside both clocks: the next change is asked about
-            // as if this look had not been.
-            self.withheld_overflow = false;
-            self.withheld_lost = false;
-            count(a, TOKEN_ADVERTISE_REASK_REWALK);
-            let from = self.readv_from;
-            self.rewind(from, a);
-            return;
-        }
         self.reask_last_ms = Some(self.now);
         count(a, TOKEN_ADVERTISE_REASK_PASS);
         if rewalk {
@@ -7998,6 +8033,31 @@ mod tests {
         }
     }
 
+    /// Catches a new link that is filled with ids the peer has long had: with
+    /// a few rows withheld, every link began with the whole feed's ids again.
+    /// On a slow line that took ten seconds, and a message written meanwhile
+    /// waited behind it. The rows withheld are asked about at this node's own
+    /// store; the peer hears of none.
+    #[test]
+    fn a_new_link_costs_the_peer_nothing_for_the_rows_withheld_from_it() {
+        let (st, mut s, mut now) = withheld_over_six_links();
+        // The last rows are offered a second time (a `Have` has no answer).
+        for sec in 1..=120 {
+            st.tick(&mut s, now + sec * 1_000);
+        }
+        now += 120_000;
+        for link in 0..4 {
+            s = next_link(s);
+            let mut acts = st.up(&mut s, now);
+            for sec in 1..=5 {
+                acts.extend(st.tick(&mut s, now + sec * 1_000));
+            }
+            now += 5_000;
+            assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_REWALK), 0, "link {link}");
+            assert_eq!(have_ids(&acts), BTreeSet::new(), "link {link}");
+        }
+    }
+
     fn overflow_case(count: u32, cap: usize) {
         let mut st = Script {
             items: (1..=count).map(|n| item32(n, 2)).collect(),
@@ -8975,7 +9035,8 @@ mod tests {
             let s = std::mem::replace(&mut self.n[who].s, PeerSession::new(peer, cfg.clone()));
             let kept = s.into_kept();
             self.n[who].s = PeerSession::resume(kept.clone(), cfg);
-            assert_eq!(self.n[who].s.id_set_len(), 0);
+            // The withheld ids and their order, and nothing else.
+            assert_eq!(self.n[who].s.id_set_len(), 2 * kept.withheld_len());
             assert_eq!(self.n[who].s.queue_capacity(), 0);
             kept
         }
@@ -8991,9 +9052,8 @@ mod tests {
 
     /// Catches a kept session that holds id sets or their buffers: one that
     /// ended mid-exchange with every set filled (withheld, waiting, wanted,
-    /// classes, recent rows) is kept as cursors only, and marks what the
-    /// dropped sets owe (a re-walk for the `No` ids, a re-read for the
-    /// `Waiting` ones).
+    /// classes, recent rows) is kept as cursors and the withheld ids, and
+    /// marks what the dropped sets owe (a re-read for the `Waiting` ones).
     #[test]
     fn a_session_that_ends_is_kept_compact_with_its_id_sets_empty_and_freed() {
         let mut net = Net::new();
@@ -9033,7 +9093,9 @@ mod tests {
         net.link_down();
         let kept = net.keep_and_resume(A);
         net.keep_and_resume(B);
-        assert!(kept.rewalk_owed(), "the dropped No ids owe a re-walk");
+        assert_eq!(kept.withheld_len(), net.n[A].s.withheld.len());
+        assert!(kept.withheld_len() > 0);
+        assert!(!kept.rewalk_owed(), "the No ids are kept: nothing to find");
         assert_eq!(
             kept.reread_from(),
             Some(net.n[A].s.readv_from),
@@ -9133,8 +9195,8 @@ mod tests {
         net.link_up();
         net.drain();
         // No tick: the store change alone must reach both, through the marks
-        // the kept session carries (a re-walk for the `No`, a re-read for the
-        // `Waiting`), not through the slow repeating pass.
+        // the kept session carries (the `No` ids themselves, a re-read for
+        // the `Waiting`), not through the slow repeating pass.
         let mark = net.log.len();
         net.n[A].store.set_audience(srow, Audience::Everyone);
         net.put(A, dep);
@@ -9147,7 +9209,7 @@ mod tests {
                 "{id} advertised on the change"
             );
         }
-        assert!(net.count(A, TOKEN_ADVERTISE_REASK_REWALK) >= 1);
+        assert_eq!(net.count(A, TOKEN_ADVERTISE_REASK_REWALK), 0);
         net.settle();
         assert_eq!(net.ids(A), net.ids(B));
         assert!(net.ids(B).contains(&sid));
