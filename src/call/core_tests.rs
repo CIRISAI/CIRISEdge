@@ -91,7 +91,7 @@ enum Msg {
         bytes: Vec<u8>,
     },
     Control {
-        from: MemberIx,
+        from: usize,
         bytes: Vec<u8>,
     },
 }
@@ -186,6 +186,13 @@ impl Net {
         self.nodes[node].core.me_ix()
     }
 
+    /// The index `node`'s roster gives `peer`. While a roster change is known
+    /// to one of them only, it is not the index `peer` has at itself.
+    fn ix_at(&self, node: usize, peer: usize) -> Option<MemberIx> {
+        let name = PeerRef::new(&self.nodes[peer].name);
+        self.nodes[node].core.member_ix(&name)
+    }
+
     fn key_byte(a: usize, b: usize) -> u8 {
         (a * 16 + b + 1) as u8
     }
@@ -207,13 +214,13 @@ impl Net {
         }
         self.linked.insert((a.min(b), a.max(b)));
         for (x, y) in [(a, b), (b, a)] {
+            let m = self.ix_at(y, x).expect("on the roster");
             let rx = LinkRx::new(
-                self.ix_of(x),
+                m,
                 HopKey::from_bytes([Self::key_byte(x, y); 32]),
                 [Self::key_byte(x, y); 16],
             );
             // `y` receives from `x`.
-            let m = self.ix_of(x);
             self.input(
                 y,
                 CoreIn::LinkUp {
@@ -231,7 +238,9 @@ impl Net {
         self.linked.remove(&(a.min(b), a.max(b)));
         for (x, y) in [(a, b), (b, a)] {
             self.nodes[x].tx.remove(&y);
-            let m = self.ix_of(y);
+            let Some(m) = self.ix_at(x, y) else {
+                continue;
+            };
             self.input(
                 x,
                 CoreIn::LinkDown {
@@ -281,7 +290,7 @@ impl Net {
                         }
                     };
                     if let Some((s, d)) = sent {
-                        let to_ix = self.ix_of(to);
+                        let to_ix = self.ix_at(node, to).expect("on the roster");
                         self.datagrams.push((node, to, s, d.clone()));
                         let fate = (self.filter)(node, to, &d);
                         let bytes = u64::try_from(unit.wire_bytes).unwrap_or(0);
@@ -317,14 +326,14 @@ impl Net {
                     }
                 }
                 CoreOut::Control { to, bytes } => {
-                    let Some(dst) = self.node_of_ix(to) else {
+                    let Some(dst) = self.node_of_ix(node, to) else {
                         continue;
                     };
                     if !self.linked.contains(&(node.min(dst), node.max(dst))) {
                         continue;
                     }
                     self.controls.push((node, dst, bytes.clone()));
-                    let from = self.ix_of(node);
+                    let from = node;
                     self.queue.push_back(Packet {
                         at: self.now,
                         to: dst,
@@ -375,8 +384,9 @@ impl Net {
         );
     }
 
-    fn node_of_ix(&self, ix: MemberIx) -> Option<usize> {
-        (0..self.nodes.len()).find(|i| self.nodes[*i].core.me_ix() == ix)
+    /// The node `ix` names on `node`'s roster.
+    fn node_of_ix(&self, node: usize, ix: MemberIx) -> Option<usize> {
+        (0..self.nodes.len()).find(|i| self.ix_at(node, *i) == Some(ix))
     }
 
     fn dest_of(&self, _node: usize, link: LinkId) -> Option<usize> {
@@ -409,6 +419,10 @@ impl Net {
                     );
                 }
                 Msg::Control { from, bytes } => {
+                    // The link says who sent it.
+                    let Some(from) = self.ix_at(p.to, from) else {
+                        continue;
+                    };
                     self.input(
                         p.to,
                         CoreIn::Control {
@@ -450,7 +464,9 @@ impl Net {
                     );
                     let peers: Vec<usize> = self.nodes[i].tx.keys().copied().collect();
                     for p in peers {
-                        let m = self.ix_of(p);
+                        let Some(m) = self.ix_at(i, p) else {
+                            continue;
+                        };
                         self.input(
                             i,
                             CoreIn::Leg {
@@ -1171,6 +1187,84 @@ fn a_roster_change_that_moves_indexes_rebuilds_and_the_call_carries_on() {
         n.heard(2, "bob"),
         vec!["before".to_owned(), "after".to_owned()]
     );
+}
+
+/// `speaker` says one word every 100 ms for `ms`, and `listener` hears how many
+/// of them in each second.
+fn heard_each_second(
+    n: &mut Net,
+    speaker: usize,
+    stream: StreamId,
+    listener: usize,
+    ms: u64,
+) -> Vec<usize> {
+    let name = n.nodes[speaker].name.clone();
+    let mut heard = Vec::new();
+    for _ in 0..(ms / 1_000) {
+        let before = n.heard(listener, &name).len();
+        for _ in 0..10 {
+            n.say(speaker, stream, "word");
+            n.run(100);
+        }
+        heard.push(n.heard(listener, &name).len() - before);
+    }
+    heard
+}
+
+/// Would catch the silence of a call one of three left: everybody's index moves
+/// down, and the two that stay learn of it 3 s apart. The first asked the second
+/// for its stream again; the second then forgot whom it sends to, sent for the
+/// ten seconds a new link gets unasked, and stopped. The first took it for a
+/// member with nothing to say, for the rest of the call.
+#[test]
+fn a_member_that_leaves_does_not_silence_the_two_that_stay() {
+    let mut n = full_mesh(&[("amy", 3), ("bob", 5), ("cat", 7)]);
+    let (sb, sc) = (n.publish_audio(1), n.publish_audio(2));
+    assert!(heard_each_second(&mut n, 1, sb, 2, 5_000)[2..]
+        .iter()
+        .all(|h| *h >= 9));
+    let rest = roster_of(&[("bob", 5), ("cat", 7)], 2);
+    n.disconnect(0, 1);
+    n.disconnect(0, 2);
+    n.input(2, CoreIn::Roster(rest.clone()));
+    let between = heard_each_second(&mut n, 1, sb, 2, 3_000);
+    n.input(1, CoreIn::Roster(rest));
+    let after = heard_each_second(&mut n, 1, sb, 2, 40_000);
+    let back = heard_each_second(&mut n, 2, sc, 1, 20_000);
+    assert!(
+        after.iter().all(|h| *h >= 9),
+        "cat hears bob: {between:?}, then {after:?}\n{}",
+        n.dump()
+    );
+    assert!(back.iter().all(|h| *h >= 9), "bob hears cat: {back:?}");
+}
+
+/// The same where somebody joins the room: the index of those after them moves
+/// up.
+#[test]
+fn a_member_that_joins_does_not_silence_the_two_that_talk() {
+    let mut n = Net::new(&[("amy", 3), ("bob", 5), ("cat", 7)], &[], 1);
+    let two = roster_of(&[("bob", 5), ("cat", 7)], 2);
+    n.input(1, CoreIn::Roster(two.clone()));
+    n.input(2, CoreIn::Roster(two));
+    n.connect(1, 2);
+    n.run(100);
+    let (sb, sc) = (n.publish_audio(1), n.publish_audio(2));
+    assert!(heard_each_second(&mut n, 1, sb, 2, 5_000)[2..]
+        .iter()
+        .all(|h| *h >= 9));
+    let three = roster_of(&[("amy", 3), ("bob", 5), ("cat", 7)], 3);
+    n.input(2, CoreIn::Roster(three.clone()));
+    let between = heard_each_second(&mut n, 1, sb, 2, 3_000);
+    n.input(1, CoreIn::Roster(three));
+    let after = heard_each_second(&mut n, 1, sb, 2, 40_000);
+    let back = heard_each_second(&mut n, 2, sc, 1, 20_000);
+    assert!(
+        after.iter().all(|h| *h >= 9),
+        "cat hears bob: {between:?}, then {after:?}\n{}",
+        n.dump()
+    );
+    assert!(back.iter().all(|h| *h >= 9), "bob hears cat: {back:?}");
 }
 
 // ====================================================== legs, streams, stats

@@ -36,7 +36,7 @@
 //! by key id. The wire carries ancestors as 16-byte id hashes, which the
 //! roster view maps back.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::Duration;
 
 use super::msg::{
@@ -46,7 +46,7 @@ use super::msg::{
 use super::rxmove::{self, LatencyFloor, Reading};
 use super::selector::OFFER_IS_LIFE_MS;
 use super::{
-    layer_cap_admits, Admission, AdmitDecision, ChunkPos, ControlFrame, ControlMsg,
+    layer_cap_admits, renumber_keys, Admission, AdmitDecision, ChunkPos, ControlFrame, ControlMsg,
     ControllerConfig, DecisionKind, DecisionLog, EgressMeter, EgressWindow, Layer, LayerPolicy,
     MemberIx, ParentSelector, PathChunk, RefuseReason, Role, SelectorAction, ShedReason,
     SplitMix64, StreamId, SubscribeRequest, CODEC_OPAQUE,
@@ -567,6 +567,17 @@ pub(super) struct AlmState {
     late_noted: BTreeSet<StreamId>,
     /// RM4 — offer periods so far (rotates the order offers go out in).
     offer_round: u64,
+}
+
+/// `m`, keyed by a stream and a member, under the members' new indexes.
+fn renumber_pairs<V>(
+    m: &mut BTreeMap<(StreamId, MemberIx), V>,
+    to: &impl Fn(&MemberIx) -> Option<MemberIx>,
+) {
+    *m = std::mem::take(m)
+        .into_iter()
+        .filter_map(|((s, p), v)| Some(((s, to(&p)?), v)))
+        .collect();
 }
 
 /// What the tree tells the host's call layer besides frames.
@@ -1293,6 +1304,134 @@ impl AlmState {
 
     fn label(&mut self, l: &'static str) {
         self.labels.push(l);
+    }
+
+    /// The room's roster changed and with it the members' indexes: each entry
+    /// follows its member (`map`, old index to new), and a member with no new
+    /// index is gone, as when its links are. Nothing else moves: whom this node
+    /// sends to, whom it hears a stream from and what it measured stay as they
+    /// were. A tree made anew here forgot its children and told nobody, and
+    /// each of them went silent for the rest of the call (#1235).
+    ///
+    /// The new roster's hashes and members follow ([`TreeIn::Members`]).
+    // Every field is named, so that a new one has to be placed here.
+    #[allow(clippy::too_many_lines)]
+    fn renumber(&mut self, map: &HashMap<MemberIx, MemberIx>) {
+        let gone: Vec<MemberIx> = self
+            .members
+            .iter()
+            .chain(&self.peers)
+            .copied()
+            .filter(|m| !map.contains_key(m))
+            .collect();
+        for m in gone {
+            self.on_peer_down(m);
+        }
+        let to = |m: &MemberIx| map.get(m).copied();
+        let Self {
+            me,
+            own,
+            shares,
+            relays,
+            sels,
+            publisher_of,
+            bound_publisher,
+            peers,
+            provisional,
+            draining_parent,
+            last_primary,
+            leg_queue_ms,
+            own_relay_offers,
+            leg_busy,
+            members,
+            attending,
+            parent_moves,
+            relayed,
+            layer_caps,
+            pending_out,
+            offered_at,
+            readings,
+            cfg: _,
+            now: _,
+            hashes: _,
+            rng: _,
+            log: _,
+            own_stream: _,
+            own_set: _,
+            relay_capable: _,
+            layer_requests: _,
+            told_publisher: _,
+            egress: _,
+            stale_seen: _,
+            own_stamp: _,
+            last_stamp_ms: _,
+            relayed_stamps: _,
+            forwarded_high: _,
+            witness_seq: _,
+            witness_sent_at: _,
+            tier: _,
+            own_rate: _,
+            rates: _,
+            forwarded_seen: _,
+            min_offset: _,
+            age_floor: _,
+            last_offer_ms: _,
+            counts: _,
+            labels: _,
+            failing_over: _,
+            gaps: _,
+            booked: _,
+            epochs: _,
+            wanted_layers: _,
+            events: _,
+            relay_status: _,
+            relay_status_pending: _,
+            uplink_stall: _,
+            uplink_stall_seen_ms: _,
+            relay_hold: _,
+            budget_in_force: _,
+            drain: _,
+            drain_off_for_test: _,
+            estimate_age_ms: _,
+            own_published_ms: _,
+            late_moved: _,
+            late_noted: _,
+            offer_round: _,
+        } = self;
+        if let Some(m) = to(me) {
+            *me = m;
+        }
+        own.renumber(&to);
+        for (a, _) in shares.values_mut() {
+            a.renumber(&to);
+        }
+        for a in relays.values_mut() {
+            a.renumber(&to);
+        }
+        for s in sels.values_mut() {
+            s.renumber(&to);
+        }
+        for m in [publisher_of, bound_publisher, draining_parent] {
+            m.retain(|_, p| to(p).map(|n| *p = n).is_some());
+        }
+        for p in last_primary.values_mut() {
+            *p = p.as_ref().and_then(to);
+        }
+        *peers = peers.iter().filter_map(to).collect();
+        *leg_busy = leg_busy.iter().filter_map(to).collect();
+        *members = members.iter().filter_map(to).collect();
+        *attending = attending.take().map(|a| a.iter().filter_map(to).collect());
+        renumber_keys(leg_queue_ms, &to);
+        renumber_keys(own_relay_offers, &to);
+        renumber_keys(relayed, &to);
+        renumber_keys(offered_at, &to);
+        renumber_pairs(provisional, &to);
+        renumber_pairs(layer_caps, &to);
+        renumber_pairs(readings, &to);
+        pending_out.retain_mut(|o| to(&o.to).map(|n| o.to = n).is_some());
+        for (_, p) in parent_moves {
+            *p = p.as_ref().and_then(to);
+        }
     }
 
     /// The room's roster (both sides: selectors and admissions).
@@ -3306,6 +3445,16 @@ impl RoomTree {
         }
     }
 
+    /// The members' indexes moved (`map`, old to new); one that is not in it
+    /// left. The tree carries on as it is. [`TreeIn::Members`] and
+    /// [`TreeIn::Attendees`] with the new roster come next.
+    pub fn renumber(&mut self, map: &HashMap<MemberIx, MemberIx>) {
+        self.st.renumber(map);
+        let to = |m: &MemberIx| map.get(m).copied();
+        self.roster = self.roster.iter().filter_map(to).collect();
+        renumber_keys(&mut self.rtt, &to);
+    }
+
     /// When the tree next wants a [`TreeIn::Tick`] (call ms).
     #[must_use]
     pub fn poll_timeout(&self) -> Option<u64> {
@@ -4005,6 +4154,134 @@ mod tests {
         talker.on_control(B, f, 10.0);
         talker.now = talker.now_ms() + PROVISIONAL_MS + 1;
         assert!(talker.own_exclude(&[B], true).is_empty(), "still sent to");
+    }
+
+    /// Two in a call: A talks (or not), B listens, frames cross at once.
+    struct Pair {
+        a: AlmState,
+        b: AlmState,
+        seq: u64,
+        /// What B subscribed, when.
+        asked: Vec<u64>,
+        /// A answers no SUBSCRIBE with yes from here on.
+        full: bool,
+    }
+
+    impl Pair {
+        fn new() -> Self {
+            let mut a = test_node(A, s(1), &[A, B], false, 1);
+            let mut b = test_node(B, s(2), &[A, B], false, 2);
+            a.on_peer_up(B);
+            b.on_peer_up(A);
+            b.note_bound_publisher(s(1), A);
+            Self {
+                a,
+                b,
+                seq: 0,
+                asked: Vec::new(),
+                full: false,
+            }
+        }
+
+        /// Whether A's next chunk goes to B.
+        fn sent_to_b(&self) -> bool {
+            self.a.own_exclude(&[B], true).is_empty()
+        }
+
+        /// `ms` of the call; the chunks B got.
+        fn run(&mut self, ms: u64, talks: bool) -> usize {
+            let mut got = 0;
+            for _ in 0..ms / 20 {
+                self.a.now += 20;
+                self.b.now += 20;
+                if talks {
+                    self.seq += 1;
+                    self.a.on_own_published(300, true);
+                    if self.sent_to_b() {
+                        got += 1;
+                        let at = WALL0 + self.a.now;
+                        self.b.on_chunk(s(1), A, 1, self.seq, 300, at, true, 0);
+                    }
+                }
+                if self.a.now.is_multiple_of(TICK_MS) {
+                    let from_a = self.a.tick(&[B]);
+                    let mut to_a = deliver(&mut self.b, A, &from_a);
+                    to_a.extend(self.b.tick(&[A]));
+                    for f in to_a {
+                        let WireFrame::Control(cf) = decode(&f.frame, B).expect("decodes") else {
+                            continue;
+                        };
+                        let asks = cf.stream == s(1) && matches!(cf.msg, ControlMsg::Subscribe(_));
+                        if asks {
+                            self.asked.push(self.b.now);
+                        }
+                        let answers = if asks && self.full {
+                            vec![Outgoing {
+                                to: B,
+                                frame: encode(
+                                    s(1),
+                                    &ControlMsg::Decision(AdmitDecision::Refuse {
+                                        reason: RefuseReason::Capacity,
+                                        retry_after_ms: 500,
+                                    }),
+                                ),
+                            }]
+                        } else {
+                            self.a.on_control(B, cf, 20.0)
+                        };
+                        deliver(&mut self.b, A, &answers);
+                    }
+                }
+            }
+            got
+        }
+
+        /// A no longer knows that it sends to B, and has told nobody.
+        fn forget(&mut self) {
+            self.a.own.release(&B);
+            self.a.provisional.clear();
+            assert!(!self.sent_to_b());
+        }
+    }
+
+    /// Would catch a call that stays silent for good because the one source
+    /// forgot this listener: with nothing arriving on any path, a listener
+    /// cannot tell that from a member with nothing to say, so it asks again.
+    #[test]
+    fn a_listener_its_only_source_forgot_is_heard_again_in_seconds() {
+        let mut p = Pair::new();
+        assert!(p.run(5_000, true) > 200);
+        p.forget();
+        assert!(p.run(4_000, true) > 0, "asked at {:?}", p.asked);
+        assert_eq!(p.run(20_000, true), 1_000, "every chunk again");
+    }
+
+    /// Would catch the price of that without a bound: a member that is muted
+    /// for an hour is asked less and less, and is heard at its first word.
+    #[test]
+    fn a_member_with_nothing_to_say_is_asked_twice_a_minute_at_most() {
+        let mut p = Pair::new();
+        assert!(p.run(5_000, true) > 200);
+        p.asked.clear();
+        assert_eq!(p.run(3_600_000, false), 0);
+        assert!(p.asked.len() <= 6 + 120, "{}", p.asked.len());
+        assert_eq!(p.run(1_000, true), 50, "its first word is heard");
+    }
+
+    /// Would catch a listener that takes no for an answer to an ask of its own
+    /// and goes on believing that it is served.
+    #[test]
+    fn a_listener_told_no_when_it_asks_again_looks_for_another_way() {
+        let mut p = Pair::new();
+        assert!(p.run(5_000, true) > 200);
+        p.forget();
+        p.full = true;
+        p.run(4_000, true);
+        assert_eq!(p.b.parents()[0].primary, None, "it is not served");
+        p.full = false;
+        p.run(30_000, true);
+        assert_eq!(p.b.parents()[0].primary, Some(A), "asked at {:?}", p.asked);
+        assert_eq!(p.run(5_000, true), 250);
     }
 
     /// A refusal names its token; a subscribe to a stream this node does not

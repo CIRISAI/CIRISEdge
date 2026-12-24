@@ -884,7 +884,6 @@ pub struct CallCore {
     tree: RoomTree,
     /// Since when own media is withheld (the tree's verdict), if it is.
     withheld_since: Option<u64>,
-    tree_seed: u64,
     links: BTreeMap<MemberIx, LinkId>,
     link_member: HashMap<LinkId, MemberIx>,
     down_since: BTreeMap<MemberIx, u64>,
@@ -957,7 +956,6 @@ impl CallCore {
                 0,
                 seed,
             ),
-            tree_seed: seed,
             links: BTreeMap::new(),
             link_member: HashMap::new(),
             down_since: BTreeMap::new(),
@@ -1220,9 +1218,9 @@ impl CallCore {
         self.bump("call_member_dropped", out);
     }
 
-    /// A continuing member's index moved: every table keyed by index is rebuilt.
-    /// Links follow their members; bindings are replayed against the new roster;
-    /// the tree starts again from what the core knows.
+    /// A continuing member's index moved: every table keyed by index follows
+    /// its members, the tree's too; bindings are replayed against the new
+    /// roster.
     fn resync(&mut self, now_ms: u64, old_members: &[PeerRef], out: &mut Vec<CoreOut>) {
         self.bump("call_roster_resync", out);
         let map: HashMap<MemberIx, MemberIx> = old_members
@@ -1261,6 +1259,12 @@ impl CallCore {
                 }
             }
         }
+        let to = |m: &MemberIx| map.get(m).copied();
+        self.down_since = std::mem::take(&mut self.down_since)
+            .into_iter()
+            .filter_map(|(m, at)| Some((to(&m)?, at)))
+            .collect();
+        self.lost_reported = self.lost_reported.iter().filter_map(to).collect();
         self.recv.remap_members(&map);
         self.refresh_peer_names();
         // Bindings are replayed against the roster: the keys are on it.
@@ -1273,24 +1277,12 @@ impl CallCore {
                 let _ = self.bindings.on_member(&publisher, &answer);
             }
         }
-        self.tree_seed = self.tree_seed.wrapping_add(1);
-        self.tree = RoomTree::new(
-            TreeConfig {
-                relay: self.relay,
-                enforce_layers: false,
-            },
-            self.me_ix,
-            self.tree_seed,
-        );
+        // The tree carries on: whom this node sends to and whom it hears stay
+        // as they were (#1235). Made anew, it forgot the subscriptions the
+        // others held here, and they heard nothing from then on.
+        self.tree.renumber(&map);
         self.push_roster_to_tree(now_ms, out);
         let mut t = Vec::new();
-        for s in self.own.keys().copied().collect::<Vec<_>>() {
-            self.tree
-                .handle(now_ms, TreeIn::OwnStream { stream: s }, &mut t);
-        }
-        for m in self.links.keys().copied().collect::<Vec<_>>() {
-            self.tree.handle(now_ms, TreeIn::PeerUp(m), &mut t);
-        }
         for (stream, publisher) in self.bindings.stream_publishers() {
             self.bound_streams.insert(stream, publisher);
             self.tree

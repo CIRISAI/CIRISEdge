@@ -49,7 +49,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::decision_log::{DecisionKind, DecisionLog};
 use super::path_meter::{ChunkPos, PathMeter};
 use super::peer_state::{PeerHealth, PeerState};
-use super::{AdmitDecision, ControllerConfig, JitterSource, Offer, PeerRef, Role, Tier};
+use super::{
+    renumber_keys, AdmitDecision, ControllerConfig, JitterSource, Offer, PeerRef, Role, Tier,
+};
 
 /// What the caller must do on the wire (stage 2: a C3 frame each).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,6 +260,10 @@ pub struct ParentSelector<P: PeerRef> {
     standby_hold: BTreeMap<P, u64>,
     /// RM3 — a late move completed since the controller last asked.
     late_moved: bool,
+    /// Row RS — how often the primary was asked again since the stream was
+    /// last heard on any path, and when last ([`RESAY_FIRST_MS`]).
+    resaid: u32,
+    resaid_at_ms: u64,
 }
 
 impl<P: PeerRef> ParentSelector<P> {
@@ -293,7 +299,60 @@ impl<P: PeerRef> ParentSelector<P> {
             last_full_ms: None,
             standby_hold: BTreeMap::new(),
             late_moved: false,
+            resaid: 0,
+            resaid_at_ms: 0,
         }
+    }
+
+    /// Every member's name changed: each entry follows its member (`to`), and
+    /// one whose member has no new name goes with it. The parents stay this
+    /// node's parents.
+    // Every field is named, so that a new one has to be placed here.
+    pub(super) fn renumber(&mut self, to: &impl Fn(&P) -> Option<P>) {
+        let Self {
+            me,
+            cands,
+            primary,
+            standby,
+            last_primary,
+            members,
+            tiers,
+            standby_hold,
+            cfg: _,
+            forward_capable: _,
+            has_children: _,
+            join_at: _,
+            last_switch_ms: _,
+            last_failover_ms: _,
+            failed_over: _,
+            recent_switches: _,
+            last_standby_rotation_ms: _,
+            parent_changes: _,
+            next_r3_probe_ms: _,
+            next_publisher_ask_ms: _,
+            publisher_asks_left: _,
+            primary_shed_at: _,
+            parentless_since_ms: _,
+            last_activity_ms: _,
+            activity_since_ms: _,
+            last_full_ms: _,
+            late_moved: _,
+            resaid: _,
+            resaid_at_ms: _,
+        } = self;
+        if let Some(m) = to(me) {
+            *me = m;
+        }
+        renumber_keys(cands, to);
+        for c in cands.values_mut() {
+            c.offer = c.offer.take().and_then(|o| o.renumber(to));
+        }
+        *primary = primary.as_ref().and_then(to);
+        *standby = standby.as_ref().and_then(to);
+        *last_primary = last_primary.as_ref().and_then(to);
+        *members = members.iter().filter_map(to).collect();
+        renumber_keys(tiers, to);
+        renumber_keys(standby_hold, to);
     }
 
     /// Put candidate `p` in `tier` (default [`Tier::Member`]). A canonical
@@ -583,6 +642,7 @@ impl<P: PeerRef> ParentSelector<P> {
             self.activity_since_ms = now_ms;
         }
         self.last_activity_ms = Some(now_ms);
+        self.resaid = 0;
         if chunk.full {
             self.last_full_ms = Some(now_ms);
         }
@@ -751,6 +811,15 @@ impl<P: PeerRef> ParentSelector<P> {
                     0,
                     "late answer to an abandoned request: not applied",
                 );
+                return out;
+            }
+            // Row RS: a primary asked again says no. It holds nothing for this
+            // node, as after a shed.
+            if matches!(decision, AdmitDecision::Refuse { .. })
+                && link == Link::Primary
+                && self.resaid > 0
+            {
+                self.on_shed(now_ms, from, rng, log);
                 return out;
             }
             // Row E2, the child's side: the publisher promoted this node's
@@ -1648,6 +1717,41 @@ impl<P: PeerRef> ParentSelector<P> {
             }
         }
 
+        // 3b. Row RS — nothing arrives on any path. That is a member with
+        // nothing to say, or a primary that no longer knows this node: from
+        // here the two look the same, and silence alone is no failure (the
+        // idle rule above). So the primary is asked again: it answers a child
+        // it holds with the same ADMIT, and takes back one it lost.
+        if let Some(p) = self.primary.clone() {
+            let c = &self.cands[&p];
+            let heard = self.last_activity_ms.unwrap_or(0).max(c.subscribed_at);
+            let since = if self.resaid == 0 {
+                heard
+            } else {
+                self.resaid_at_ms
+            };
+            if c.link == Link::Primary
+                && c.excused_at_ms != Some(now_ms)
+                && self.promoting().is_none()
+                && now_ms.saturating_sub(since) >= resay_gap(self.resaid)
+            {
+                self.resaid = self.resaid.saturating_add(1);
+                self.resaid_at_ms = now_ms;
+                log.record(
+                    now_ms,
+                    &me,
+                    DecisionKind::Subscribe,
+                    Some(&p),
+                    1,
+                    "asked again: nothing arrives",
+                );
+                out.push(SelectorAction::Subscribe {
+                    parent: p,
+                    role: Role::Primary,
+                });
+            }
+        }
+
         // 4. Acquire a primary: the warm standby first.
         if self.primary.is_some() {
             self.parentless_since_ms = None;
@@ -1926,6 +2030,18 @@ impl<P: PeerRef> ParentSelector<P> {
         }
         out
     }
+}
+
+/// Row RS — how long nothing arrives before the primary is asked again. Each
+/// further gap doubles, up to [`RESAY_MAX_MS`]: a muted member costs each
+/// listener two small frames a minute.
+pub const RESAY_FIRST_MS: u64 = 2_000;
+/// The longest gap between two asks of a silent primary.
+pub const RESAY_MAX_MS: u64 = 32_000;
+
+/// The gap before ask `asked + 1` of a primary nothing arrives from.
+fn resay_gap(asked: u32) -> u64 {
+    (RESAY_FIRST_MS << asked.min(8)).min(RESAY_MAX_MS)
 }
 
 /// 45.3 — how recent a parent's offer for a stream must be to count as its
