@@ -329,7 +329,7 @@ async fn a_row_is_not_passed_on_before_its_content_is_stored() {
         let sent = erasable::with_disclosures(&bare, &blind.disclosures.disclosures).unwrap();
         let (id, row) = f.a.store.id_of(&bare).await.unwrap().expect("ids");
         let asker = member.clone();
-        let asked = tokio::spawn(async move {
+        let first_copy = tokio::spawn(async move {
             loop {
                 if let Some(got) = b.store.get_for_peer(&asker, &id).await.unwrap() {
                     return set_of(&got.bytes);
@@ -339,7 +339,7 @@ async fn a_row_is_not_passed_on_before_its_content_is_stored() {
         });
         let out = b.store.apply(&member, Arc::from(&sent[..]), row).await;
         assert!(matches!(out, Ok(PutOutcome::Admitted)), "{out:?}");
-        if asked.await.unwrap() != blind.disclosures {
+        if first_copy.await.unwrap() != blind.disclosures {
             without.push(n);
         }
     }
