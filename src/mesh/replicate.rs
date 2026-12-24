@@ -1193,6 +1193,10 @@ pub struct PeerSession {
     /// Re-walks in a row; each doubles the gap before the next, from
     /// `readvertise_ms` up to `readvertise_max_ms`.
     rewalk_runs: u32,
+    /// The withheld ids went with an earlier link: one re-walk finds them,
+    /// at once and outside the re-walks' gaps, for they never overflowed
+    /// (#1229).
+    withheld_lost: bool,
     /// When a wanted row last arrived on this link: a want is late only when
     /// the peer has sent no wanted row for the want timeout.
     last_row_ms: u64,
@@ -1285,6 +1289,7 @@ pub struct KeptSession {
     reask_found: bool,
     rewalk_last_ms: Option<u64>,
     rewalk_runs: u32,
+    withheld_lost: bool,
     last_row_ms: u64,
     change_gen: u64,
     next_batch: u64,
@@ -1392,6 +1397,7 @@ impl PeerSession {
             reask_found: false,
             rewalk_last_ms: None,
             rewalk_runs: 0,
+            withheld_lost: false,
             last_row_ms: 0,
             asks: BTreeMap::new(),
             change_gen: 0,
@@ -1427,9 +1433,9 @@ impl PeerSession {
     /// already has:
     ///
     /// * Ids the store answered `No` for (`withheld`) mark the kept session
-    ///   overflowed, so its next re-ask pass re-walks the feed from its first
-    ///   advertised page instead (the documented price of an overflow, at
-    ///   most a fresh session's first walk).
+    ///   overflowed and its ids as lost, so the next session re-walks the feed
+    ///   from its first advertised page as soon as it is up (at most a fresh
+    ///   session's first walk, once a link).
     /// * `Waiting` items (`retry`) mark the feed to be read again from that
     ///   same page, on the slow timer or a store change, as a full retry set
     ///   does.
@@ -1524,6 +1530,7 @@ impl PeerSession {
             reask_found,
             rewalk_last_ms,
             rewalk_runs,
+            withheld_lost,
             last_row_ms,
             asks: _,
             change_gen,
@@ -1590,7 +1597,7 @@ impl PeerSession {
             class_more: *class_more,
             hw_class: *hw_class,
             withheld_seq: *withheld_seq,
-            // Dropped `No` ids: the next re-ask re-walks the feed.
+            // Dropped `No` ids: the next session re-walks the feed once.
             withheld_overflow: *withheld_overflow || !withheld.is_empty(),
             reask_wanted: *reask_wanted,
             link_rate: *link_rate,
@@ -1599,6 +1606,7 @@ impl PeerSession {
             reask_found: *reask_found,
             rewalk_last_ms: *rewalk_last_ms,
             rewalk_runs: *rewalk_runs,
+            withheld_lost: *withheld_lost || !withheld.is_empty(),
             last_row_ms: *last_row_ms,
             change_gen: *change_gen,
             next_batch: *next_batch,
@@ -1650,6 +1658,7 @@ impl PeerSession {
             reask_found,
             rewalk_last_ms,
             rewalk_runs,
+            withheld_lost,
             last_row_ms,
             change_gen,
             next_batch,
@@ -1697,6 +1706,10 @@ impl PeerSession {
         s.reask_found = reask_found;
         s.rewalk_last_ms = rewalk_last_ms;
         s.rewalk_runs = rewalk_runs;
+        // An audience may have changed while no session listened, so the look
+        // for the lost ids waits for no further change.
+        s.withheld_lost = withheld_lost;
+        s.reask_wanted |= withheld_lost;
         s.last_row_ms = last_row_ms;
         s.change_gen = change_gen;
         s.next_batch = next_batch;
@@ -3062,11 +3075,23 @@ impl PeerSession {
         // An overflowed set is re-walked only when a re-walk is due; until
         // then the ids it still holds are asked again as usual, and the
         // overflow waits for its re-walk (#1182).
-        let rewalk = self.withheld_overflow && self.rewalk_due();
+        // Ids lost with their link never overflowed: their re-walk is due now.
+        let lost = self.withheld_overflow && self.withheld_lost;
+        let rewalk = self.withheld_overflow && (lost || self.rewalk_due());
         if rewalk && (self.page.is_some() || self.feed_inflight) {
             return;
         }
         self.reask_wanted = false;
+        if lost {
+            // One a link, outside both clocks: the next change is asked about
+            // as if this look had not been.
+            self.withheld_overflow = false;
+            self.withheld_lost = false;
+            count(a, TOKEN_ADVERTISE_REASK_REWALK);
+            let from = self.readv_from;
+            self.rewind(from, a);
+            return;
+        }
         self.reask_last_ms = Some(self.now);
         count(a, TOKEN_ADVERTISE_REASK_PASS);
         if rewalk {
@@ -7851,6 +7876,70 @@ mod tests {
         assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 1, "{acts:?}");
         let acts = st.tick(&mut s, 9_000);
         assert_eq!(tally(&acts, TOKEN_ADVERTISE_REASK_PASS), 0);
+    }
+
+    /// The session after `s` on the next link to the same peer.
+    fn next_link(s: PeerSession) -> PeerSession {
+        PeerSession::resume(s.into_kept(), ReplicateConfig::default())
+    }
+
+    /// Three rows the peer may not have, on a link replaced six times, 20 s
+    /// apart, with a change of the store on each.
+    fn withheld_over_six_links() -> (Script, PeerSession, u64) {
+        let items: Vec<FeedItem> = (1..=3).map(|n| item32(n, 2)).collect();
+        let mut st = Script {
+            no: items.iter().map(|i| i.statement_id).collect(),
+            items,
+        };
+        let mut s = PeerSession::new(peer_a(), ReplicateConfig::default());
+        let mut now = 0;
+        for link in 0..6u32 {
+            st.up(&mut s, now);
+            st.items.push(item32(100 + link, 1));
+            st.changed(&mut s);
+            for sec in 1..=20 {
+                st.tick(&mut s, now + sec * 1_000);
+            }
+            now += 20_000;
+            if link < 5 {
+                s = next_link(s);
+            }
+        }
+        (st, s, now)
+    }
+
+    /// Catches #1229: the ids of rows withheld from a peer go with its link,
+    /// and the re-read that finds them again waited like one for an
+    /// overflowed set, up to ten minutes after a few links. A peer that comes
+    /// into a room then is offered the room's rows within seconds.
+    #[test]
+    fn rows_withheld_are_offered_soon_after_the_link_was_replaced_a_few_times() {
+        let (mut st, mut s, now) = withheld_over_six_links();
+        st.no.clear();
+        let mut have = have_ids(&st.changed(&mut s));
+        for sec in 1..=3 {
+            have.extend(have_ids(&st.tick(&mut s, now + sec * 1_000)));
+        }
+        for n in 1..=3 {
+            assert!(have.contains(&item32(n, 2).statement_id), "row {n} waits");
+        }
+    }
+
+    /// Catches a change that no session saw: the peer comes into the room
+    /// after one link ended and before the next is up, and nothing changes
+    /// afterwards.
+    #[test]
+    fn rows_withheld_are_offered_when_the_change_came_between_two_links() {
+        let (mut st, s, now) = withheld_over_six_links();
+        let mut s = next_link(s);
+        st.no.clear();
+        let mut have = have_ids(&st.up(&mut s, now));
+        for sec in 1..=3 {
+            have.extend(have_ids(&st.tick(&mut s, now + sec * 1_000)));
+        }
+        for n in 1..=3 {
+            assert!(have.contains(&item32(n, 2).statement_id), "row {n} waits");
+        }
     }
 
     fn overflow_case(count: u32, cap: usize) {
