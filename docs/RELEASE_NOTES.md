@@ -26,13 +26,19 @@ The order is checked in a small model as well (#1227).
 goes ahead of that (#1213). A server that is full no longer fetches again what it has just put
 back (#1222).
 
-**Calls.** When somebody left a call of three or more, the devices that stayed nearly always decided
-it twice, because they waited half a second for a decision that takes up to four to arrive. They wait
+**Calls.** When somebody left the room during a call, one of the two who stayed could stop hearing the
+other ten seconds later, for the rest of the call, and nothing said why. A member's number in a call is
+its place in the room; when it moved, each device made its picture of the call anew and forgot whom it
+was sending to. It keeps that now, and a listener that gets nothing asks again within two seconds. The
+same held for somebody joining (#1235). The devices that stayed also nearly always decided a leave
+twice, because they waited half a second for a decision that takes up to four to arrive. They wait
 three now (#1212). And a call's own messages no longer stand behind files on the same direct link
 (#1228).
 
-**A server that restarts** is back for its users after about half a second, and what they wrote meanwhile
-goes out at once (#1214, leviculum 0.35.0+ciris.6).
+**A server that restarts.** Its users' devices are connected again after about half a second, where it took
+five (#1214, leviculum 0.35.0+ciris.6). Two people with no other way between them still wait some
+seconds more until their own link through it stands again: a message sent at that moment was read after
+4.5 to 10 s, before after 9 to 40 s.
 
 **Measured** with a ciris-server build on each:
 
@@ -43,9 +49,9 @@ goes out at once (#1214, leviculum 0.35.0+ciris.6).
 | Messages written as a new device joins are on all four devices, text included | 15 of 16 rounds | 16 of 16, in 3 to 4 s |
 | First message after a restart in a chat of 500, median (writer's restart, reader's restart) | 1.9 s, 2.1 s | 1.6 s, 1.9 s |
 | First message after the reader's restart takes more than 6 s | 3 of 24 | 1 of 24 (#1233) |
+| The server between two people restarts, a message sent at that moment is read after | 9 to 40 s | 4.5 to 10 s |
 
-Not measured on a running server yet: a bootstrap server that restarts, a full server, and a call of
-three that one leaves half-way. Those rest on the tests of this repository.
+Not measured on a running server yet: a full server. That rests on the tests of this repository.
 
 persist v63.4.2 and CIRISVerify v26.1.0 are unchanged; no wire change.
 

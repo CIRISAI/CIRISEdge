@@ -22,8 +22,13 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   whose sender cannot be judged yet waits and is kept later; content that is missing is asked for
   again after 3 s and 15 s and on every new link, not only after two minutes.
 - **A second device that never listed a contact** after joining over a slow line (#1231).
-- **Rows held back from a peer are looked for on its next link at once**, not after up to ten minutes
-  (#1229).
+- **A call that fell silent one way ten seconds after somebody left or joined the room** (#1235, in
+  every version with calls up to 47.7.1). The call's tree follows the room's members now and forgets
+  nobody, and a listener that gets nothing from its only source asks it again after 2 s, then in
+  doubling gaps up to 32 s.
+- **Rows held back from a peer are asked about on its next link at once**, not after up to ten minutes
+  (#1229). They are remembered across links, so a new link no longer begins with the ids of everything
+  the peer already has.
 - A call's messages no longer wait behind files on the same direct link, and a slow file session no
   longer closes that link (#1228).
 - A full node no longer fetches again the strangers' rows it has just put back (#1222).

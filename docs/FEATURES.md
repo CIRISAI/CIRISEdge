@@ -1,8 +1,9 @@
 # CIRIS Edge 47.8.0: the features it has, and where each stands
 
 **47.8.0** is 47.7.1 on leviculum 0.35.0+ciris.6: a message and its text arrive together or the text
-follows within seconds (#1230), a refused row is not given up (#1231), a session always sends what it
-has ready (#1227), and new rows go ahead of a long walk (#1213).
+follows within seconds (#1230), a refused row is not given up (#1231), a call goes on when the room
+changes (#1235), a session always sends what it has ready (#1227), and new rows go ahead of a long
+walk (#1213).
 
 **47.7.1** is 47.7.0 on leviculum 0.35.0+ciris.5: a pair behind a router whose ports step without a
 pattern goes direct on the first try, and a wrong guess is tried again soon.
@@ -141,7 +142,7 @@ Each feature gives its module path and one test that witnesses it.
 | 4 | Rows: carriage and replication | 15 | 14 | 0 | 1 |
 | 5 | Rooms and chat keys | 5 | 3 | 1 | 1 |
 | 6 | Sealed envelopes and the mailbox | 3 | 3 | 0 | 0 |
-| 7 | Calls | 9 | 8 | 0 | 1 |
+| 7 | Calls | 10 | 9 | 0 | 1 |
 | 8 | Traffic shaping and privacy | 8 | 6 | 0 | 2 |
 | 9 | NAT traversal and direct links | 2 | 1 | 1 | 0 |
 | 10 | Files and large content | 4 | 3 | 0 | 1 |
@@ -151,7 +152,7 @@ Each feature gives its module path and one test that witnesses it.
 | 14 | Telemetry | 6 | 3 | 0 | 3 |
 | 15 | Host API | 4 | 1 | 0 | 3 |
 | 16 | Tools | 3 | 0 | 0 | 3 |
-| | **All** | **106** | **81** | **4** | **21** |
+| | **All** | **107** | **82** | **4** | **21** |
 
 "DRIVEN" here includes "DRIVEN when configured" and "DRIVEN when enabled".
 
@@ -281,6 +282,7 @@ witness exercises it; its witnesses are the wire's own tests.
 | 7.7 | The egress budget and the per-link pacer (`pacer_stats`) | DRIVEN | `src/mesh/budget.rs`, `src/mesh/pace.rs`, `src/mesh/wire/pacer.rs` | `node_a_claimed_link_is_paced_under_its_claim_and_an_unclaimed_one_is_not_held_before_measurement` |
 | 7.8 | Delivery acknowledgements and the accountable profile | ABSENT | | |
 | 7.9 | A call on its own unshaped media link beside a shaped identity link; refused at open for a stranger; never falls back onto shaped frames | DRIVEN when configured | `src/mesh/planes.rs`, `src/mesh/node.rs`, `src/mesh/wire/call.rs` | `node_a_call_rides_its_own_media_link_beside_a_shaped_identity_link`, `node_a_failed_bulk_dial_never_falls_back_onto_shaped_frames` |
+| 7.10 | A call goes on when the room changes: the tree follows the members to their new numbers, and a listener its only source sends nothing asks it again after 2 s, then in doubling gaps up to 32 s (CIRISEdge#1235) | DRIVEN when configured | `src/call/core.rs`, `src/call/tree/room.rs`, `src/call/tree/selector.rs` | `a_member_that_leaves_does_not_silence_the_two_that_stay`, `a_member_that_joins_does_not_silence_the_two_that_talk`, `a_listener_its_only_source_forgot_is_heard_again_in_seconds` |
 
 ## 8. Traffic shaping and privacy
 
