@@ -37,6 +37,10 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   longer closes that link (#1228).
 - A full node no longer fetches again the strangers' rows it has just put back (#1222).
 - A request goes out on a link that is alive when several fold into one (#1225).
+- **Of two links to one peer over a direct path, the one that is kept lives** (#1214, leviculum
+  0.35.0+ciris.6). The path ended with the link that had been punched, and the other hung on nothing at both
+  ends: after a start that followed a kill, a first message took five seconds and more in one of eight. The
+  other link keeps the path, and lost standing ends it there as well.
 - **A path that was found and lost is asked for again at once** (#1214). One request per peer in twenty
   seconds is the limit for a peer that does not answer; it held also for one that had, and two people
   whose direct link closed soon after a start did not reach each other until the twenty seconds were over.

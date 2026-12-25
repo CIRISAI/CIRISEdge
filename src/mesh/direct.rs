@@ -1170,13 +1170,34 @@ impl DirectLinks {
             return;
         };
         p.links.retain(|x| *x != link);
+        // Another link to the peer may run over the path this one was punched
+        // onto: it has the path from now on, and the peer sees this node's
+        // address as before. So its standing is asked on, and lost standing
+        // ends the path.
+        let heir = p
+            .links
+            .iter()
+            .copied()
+            .filter(|x| {
+                self.links
+                    .get(x)
+                    .is_some_and(|l| l.path == PathKind::Direct)
+            })
+            .min_by_key(|x| x.0);
+        if let (Phase::Direct { link: pl }, Some(heir)) = (p.phase, heir) {
+            if pl == link {
+                self.set_phase(&peer, Phase::Direct { link: heir });
+                self.arm_recheck();
+                return;
+            }
+        }
         match p.phase {
             Phase::Direct { link: pl }
             | Phase::Proposing { link: pl, .. }
             | Phase::Accepting { link: pl, .. }
                 if pl == link =>
             {
-                // D12: the punched interface went with the link. A new link
+                // D12: the punched interface went with its last link. A new link
                 // carries no cooldown, so the peer is forgotten at once, once
                 // per base window; a second close inside it backs off by base.
                 let base = self.cfg.retry_base_ms;

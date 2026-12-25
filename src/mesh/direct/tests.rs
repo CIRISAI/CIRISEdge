@@ -567,6 +567,55 @@ fn a_retry_whose_peer_has_lost_standing_is_dropped_not_proposed() {
 
 /// D9, D8. Catches a lost standing that leaves the link direct, leaves
 /// escalation on, or leaves a retry scheduled that proposes it straight back.
+/// The punched link is closed and a second link to the peer keeps the path
+/// (CIRISEdge#1214). Catches a core that forgets the path with the first link:
+/// a person blocked then would go on seeing this node's address in use, and the
+/// next try would begin while the two are direct.
+#[test]
+fn a_second_link_on_the_path_keeps_it_and_loses_it_with_its_standing() {
+    let mut d = DirectLinks::new(cfg());
+    proposing(&mut d, 1, 1, 0);
+    d.on(DirectEvent::Up {
+        link: h(1),
+        proposed: true,
+        now_ms: 5_000,
+    });
+    d.on(attr(2, 1, false, PathKind::Direct, 5_100));
+    let a = d.on(DirectEvent::LinkClosed {
+        link: h(1),
+        now_ms: 5_200,
+    });
+    assert!(proposes(&a).is_empty());
+    assert_eq!(
+        d.state(&peer(1)),
+        Some(PeerDirect::Direct),
+        "the path goes on"
+    );
+    let a = d.on(tick(5_200 + cfg().standing_recheck_ms));
+    assert_eq!(asks(&a), vec![peer(1)], "asked on");
+    let a = d.on(answer(1, Standing::No, 10_300));
+    assert!(acts(&a).contains(&DirectAction::Retire {
+        link: h(2),
+        token: RETIRED_NO_STANDING
+    }));
+    // And when the last link on it is closed, the peer is free as before.
+    let mut d = DirectLinks::new(cfg());
+    proposing(&mut d, 1, 1, 0);
+    d.on(DirectEvent::Up {
+        link: h(1),
+        proposed: true,
+        now_ms: 5_000,
+    });
+    d.on(attr(2, 1, false, PathKind::Direct, 5_100));
+    for link in [1, 2] {
+        d.on(DirectEvent::LinkClosed {
+            link: h(link),
+            now_ms: 5_200 + link,
+        });
+    }
+    assert_ne!(d.state(&peer(1)), Some(PeerDirect::Direct));
+}
+
 /// Models: `DirectBound`, `DirectSettled`, `NoReproposeWithheld`.
 #[test]
 fn a_standing_change_to_no_retires_the_direct_link_sets_escalation_false_and_cancels_its_retry() {
