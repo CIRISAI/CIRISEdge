@@ -132,6 +132,9 @@ struct Net {
     queue: VecDeque<Packet>,
     filter: Filter,
     linked: BTreeSet<(usize, usize)>,
+    /// Nodes of 47.8.0: what the others say they take they drop unread, and they
+    /// say nothing of the kind.
+    older: BTreeSet<usize>,
     /// Every control message sent, `(from, to, bytes)`, in order.
     controls: Vec<(usize, usize, Vec<u8>)>,
     /// Every datagram sent, `(from, to, link_seq, bytes)`.
@@ -177,6 +180,7 @@ impl Net {
             queue: VecDeque::new(),
             filter: Box::new(|_, _, _| Fate::Deliver),
             linked: BTreeSet::new(),
+            older: BTreeSet::new(),
             controls: Vec::new(),
             datagrams: Vec::new(),
         }
@@ -269,8 +273,6 @@ impl Net {
     fn apply(&mut self, node: usize, outs: Vec<CoreOut>) {
         for o in outs {
             match o {
-                // This world's hop is of the older form: it asks for nothing.
-                CoreOut::UseParts { .. } | CoreOut::Ask { .. } | CoreOut::Again { .. } => {}
                 CoreOut::Pace(unit) => {
                     let Some(to) = self.dest_of(node, unit.link) else {
                         continue;
@@ -334,6 +336,10 @@ impl Net {
                     if !self.linked.contains(&(node.min(dst), node.max(dst))) {
                         continue;
                     }
+                    let old = self.older.contains(&node) || self.older.contains(&dst);
+                    if old && crate::call::wire::Carries::decode(&bytes).is_some() {
+                        continue;
+                    }
                     self.controls.push((node, dst, bytes.clone()));
                     let from = node;
                     self.queue.push_back(Packet {
@@ -360,7 +366,11 @@ impl Net {
                         self.answer(node, &publisher);
                     }
                 }
-                CoreOut::NeedLink(_) => {}
+                // This world's hop is of the older form: it asks for nothing.
+                CoreOut::NeedLink(_)
+                | CoreOut::UseParts { .. }
+                | CoreOut::Ask { .. }
+                | CoreOut::Again { .. } => {}
                 CoreOut::Count(t) => *self.nodes[node].counts.entry(t).or_insert(0) += 1,
             }
         }
@@ -568,6 +578,40 @@ fn full_mesh(names: &[(&str, u8)]) -> Net {
 }
 
 // ================================================================ the tests
+
+/// The host hears the largest picture the call takes, also when that changes
+/// because an older node came or went, and also where that node is somebody
+/// else's neighbour. Would catch: a call that stays small after the last older
+/// node has left it, or a large piece that a relay can't pass on.
+#[test]
+fn the_largest_picture_follows_who_is_in_the_call() {
+    const LARGE: usize = 8 << 20;
+    const SMALL: usize = 970_752;
+    let limits = |n: &Net, node: usize| -> Vec<usize> {
+        let limit = |e: &CallEvent| match e {
+            CallEvent::FrameLimit { most_bytes } => Some(*most_bytes),
+            _ => None,
+        };
+        n.nodes[node].events.iter().filter_map(limit).collect()
+    };
+    // Carol is the older one, and alice has no link to her, but bob has.
+    let mut n = Net::new(&[("alice", 1), ("bob", 2), ("carol", 3)], &[], 1);
+    n.older.insert(2);
+    n.connect(0, 1);
+    n.run(100);
+    assert_eq!(limits(&n, 0).last(), Some(&LARGE));
+    assert_eq!(limits(&n, 1).last(), Some(&LARGE));
+    n.connect(1, 2);
+    n.run(100);
+    assert_eq!(limits(&n, 1).last(), Some(&SMALL));
+    assert_eq!(limits(&n, 0).last(), Some(&SMALL), "bob would pass it on");
+    n.disconnect(1, 2);
+    n.run(100);
+    for node in [0, 1] {
+        assert_eq!(limits(&n, node), limits(&n, 0));
+        assert_eq!(limits(&n, node)[..], [SMALL, LARGE, SMALL, LARGE]);
+    }
+}
 
 /// Two members hear each other: each publishes, each is heard in order, each
 /// binding was asked about once and answered by the store.

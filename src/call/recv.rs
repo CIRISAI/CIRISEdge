@@ -491,7 +491,7 @@ pub struct LinkRxStats {
 pub struct LinkRx {
     /// The link's attributed peer.
     pub peer: MemberIx,
-    stats: LinkRxStats,
+    stats: Box<LinkRxStats>,
     /// `(stream, arrival_ms, source_ms)` of the last chunk of each stream, for
     /// the jitter.
     baselines: Vec<(StreamId, u64, u64)>,
@@ -504,7 +504,7 @@ pub struct LinkRx {
     /// not open a datagram (chunks in flight across the promotion).
     previous: Option<HopKey>,
     /// Divided media, and what of it did not come.
-    heard: Heard,
+    heard: Box<Heard>,
     /// The far end sends divided media, so it can be asked for what was lost.
     divided: bool,
     rtt_ms: u64,
@@ -517,7 +517,7 @@ impl LinkRx {
     pub fn new(peer: MemberIx, hop: HopKey, link_id: [u8; LINK_ID_LEN]) -> Self {
         Self {
             peer,
-            stats: LinkRxStats::default(),
+            stats: Box::default(),
             baselines: Vec::new(),
             hop,
             link_id,
@@ -525,7 +525,7 @@ impl LinkRx {
             gap: HopGap::default(),
             highest: None,
             previous: None,
-            heard: Heard::default(),
+            heard: Box::default(),
             divided: false,
             rtt_ms: RTT_PRIOR_MS,
             lost_unsaid: 0,

@@ -1255,6 +1255,7 @@ impl CallCore {
             }
             self.push_roster_to_tree(now_ms, out);
         }
+        self.note_carries(out);
     }
 
     fn drop_member(&mut self, now_ms: u64, ix: MemberIx, out: &mut Vec<CoreOut>) {
@@ -1476,6 +1477,7 @@ impl CallCore {
         let mut t = Vec::new();
         self.tree.handle(now_ms, TreeIn::PeerDown(m), &mut t);
         self.exec_tree(now_ms, t, &mut Carry::default(), out);
+        self.note_carries(out);
         self.emit_reach(out);
     }
 
