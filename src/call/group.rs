@@ -231,6 +231,7 @@ pub mod doubles {
         without_package: Arc<Mutex<HashSet<String>>>,
         without_seat: Arc<Mutex<HashSet<String>>>,
         reached: Arc<Mutex<HashMap<String, CallReach>>>,
+        shut: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl GroupHub {
@@ -251,6 +252,7 @@ pub mod doubles {
                 without_package: Arc::default(),
                 without_seat: Arc::default(),
                 reached: Arc::default(),
+                shut: Arc::default(),
             }
         }
 
@@ -268,6 +270,11 @@ pub mod doubles {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(device.to_owned());
+        }
+
+        /// Whether no member lets anybody in now.
+        pub fn shut(&self, shut: bool) {
+            self.shut.store(shut, std::sync::atomic::Ordering::SeqCst);
         }
 
         /// Whom `device` last said it reaches.
@@ -420,6 +427,9 @@ pub mod doubles {
         }
 
         async fn let_in(&self, _room: &RoomRef, call: CallId, _member: &str, device: &str) {
+            if self.hub.shut.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             if let Some(s) = self.hub.lock().get_mut(&call) {
                 let has = |d: &str| s.leaves.iter().any(|l| *l.device == *d);
                 if has(&self.device) && !has(device) {

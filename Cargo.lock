@@ -3001,7 +3001,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 [[package]]
 name = "leviculum-announce-policy"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.6#6c466bac2820f0ed323ead18924c96ec2c552056"
+source = "git+https://github.com/CIRISAI/leviculum?rev=2d63e8faa4cc18210e5deaa65030be02ee11e058#2d63e8faa4cc18210e5deaa65030be02ee11e058"
 dependencies = [
  "leviculum-telemetry-policy",
 ]
@@ -3009,7 +3009,7 @@ dependencies = [
 [[package]]
 name = "leviculum-ble-tx"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.6#6c466bac2820f0ed323ead18924c96ec2c552056"
+source = "git+https://github.com/CIRISAI/leviculum?rev=2d63e8faa4cc18210e5deaa65030be02ee11e058#2d63e8faa4cc18210e5deaa65030be02ee11e058"
 dependencies = [
  "embassy-sync",
  "leviculum-core",
@@ -3018,15 +3018,15 @@ dependencies = [
 [[package]]
 name = "leviculum-channel-access"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.6#6c466bac2820f0ed323ead18924c96ec2c552056"
+source = "git+https://github.com/CIRISAI/leviculum?rev=2d63e8faa4cc18210e5deaa65030be02ee11e058#2d63e8faa4cc18210e5deaa65030be02ee11e058"
 dependencies = [
  "leviculum-core",
 ]
 
 [[package]]
 name = "leviculum-core"
-version = "0.35.0+ciris.6"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.6#6c466bac2820f0ed323ead18924c96ec2c552056"
+version = "0.35.0+ciris.7"
+source = "git+https://github.com/CIRISAI/leviculum?rev=2d63e8faa4cc18210e5deaa65030be02ee11e058#2d63e8faa4cc18210e5deaa65030be02ee11e058"
 dependencies = [
  "aes 0.8.4",
  "cbc",
@@ -3043,8 +3043,8 @@ dependencies = [
 
 [[package]]
 name = "leviculum-lxmf"
-version = "0.35.0+ciris.6"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.6#6c466bac2820f0ed323ead18924c96ec2c552056"
+version = "0.35.0+ciris.7"
+source = "git+https://github.com/CIRISAI/leviculum?rev=2d63e8faa4cc18210e5deaa65030be02ee11e058#2d63e8faa4cc18210e5deaa65030be02ee11e058"
 dependencies = [
  "leviculum-core",
  "rand_core 0.6.4",
@@ -3056,20 +3056,20 @@ dependencies = [
 [[package]]
 name = "leviculum-queue-budget"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.6#6c466bac2820f0ed323ead18924c96ec2c552056"
+source = "git+https://github.com/CIRISAI/leviculum?rev=2d63e8faa4cc18210e5deaa65030be02ee11e058#2d63e8faa4cc18210e5deaa65030be02ee11e058"
 
 [[package]]
 name = "leviculum-serial-mux"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.6#6c466bac2820f0ed323ead18924c96ec2c552056"
+source = "git+https://github.com/CIRISAI/leviculum?rev=2d63e8faa4cc18210e5deaa65030be02ee11e058#2d63e8faa4cc18210e5deaa65030be02ee11e058"
 dependencies = [
  "leviculum-core",
 ]
 
 [[package]]
 name = "leviculum-std"
-version = "0.35.0+ciris.6"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.6#6c466bac2820f0ed323ead18924c96ec2c552056"
+version = "0.35.0+ciris.7"
+source = "git+https://github.com/CIRISAI/leviculum?rev=2d63e8faa4cc18210e5deaa65030be02ee11e058#2d63e8faa4cc18210e5deaa65030be02ee11e058"
 dependencies = [
  "bluer",
  "clap",
@@ -3113,7 +3113,7 @@ dependencies = [
 [[package]]
 name = "leviculum-telemetry-policy"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.6#6c466bac2820f0ed323ead18924c96ec2c552056"
+source = "git+https://github.com/CIRISAI/leviculum?rev=2d63e8faa4cc18210e5deaa65030be02ee11e058#2d63e8faa4cc18210e5deaa65030be02ee11e058"
 
 [[package]]
 name = "libbz2-rs-sys"

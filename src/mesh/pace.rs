@@ -30,13 +30,23 @@
 //! |---|---|---|---|
 //! | `Control` | never: charged, sent at once | none | ignored |
 //! | `Audio` | waits on the bucket | 64 units | source + 400 ms ([`AUDIO_STALE_MS`]) |
-//! | `Video` | waits on the bucket | 1024 units | source + 800 ms ([`VIDEO_STALE_MS`]) |
+//! | `Video` | waits on the bucket | 8192 units | source + 800 ms ([`VIDEO_STALE_MS`]) |
 //! | `Bulk` | waits, in order, within the floor | 64 units | optional |
 //!
 //! A unit past its deadline is dropped at the dequeue and never sent
 //! (`pace_stale`). A full queue drops its oldest unit (`pace_overflow`).
 //! Control has no queue at all: it is never held, so there is nothing to
 //! bound (the design's "Control 256" bound has no use).
+//!
+//! # Video with no budget in force
+//!
+//! A frame is cut into pieces of 245 bytes, so a large keyframe is a thousand
+//! units and more, for each link it goes out on. With no budget they left in one
+//! burst and overran queues of 256 on the way, at this end and at the other: of
+//! keyframes of 200 KB one in fifteen arrived, between two people on an idle
+//! machine (CIRISServer#1123). Video is spread instead: at most
+//! [`VIDEO_BURST_UNITS`] at once, then [`VIDEO_SPREAD_PER_MS`]. Audio goes first
+//! as ever, and no longer waits in the link layer behind a frame.
 //!
 //! # The reading
 //!
@@ -62,8 +72,15 @@ use super::path_events::PathEventKind;
 
 /// Audio queue bound, in units.
 pub const AUDIO_QUEUE: usize = 64;
-/// Video queue bound, in units.
-pub const VIDEO_QUEUE: usize = 1_024;
+/// Video queue bound, in units: a frame of 500 KB to three others. What is late
+/// goes by its deadline long before a slow rate fills it.
+pub const VIDEO_QUEUE: usize = 8_192;
+/// How many units of video go at once with no budget in force: well under the 256
+/// that each queue on the way holds.
+pub const VIDEO_BURST_UNITS: u32 = 96;
+/// How many units of video go in each millisecond after that: 200 KB to one
+/// other in about 0.1 s, to three in 0.3 s, both inside a unit's deadline.
+pub const VIDEO_SPREAD_PER_MS: u32 = 8;
 /// Bulk queue bound, in units (whole items, not their 4 kbit charges).
 pub const BULK_QUEUE: usize = 64;
 /// Blob (file piece) queue bound, in units. A serve core keeps at most
@@ -224,10 +241,53 @@ const fn idx(c: Class) -> usize {
     }
 }
 
+/// How many units of video may go now where no budget says so.
+#[derive(Debug, Clone, Copy)]
+struct Spread {
+    left: u32,
+    /// Refilled up to here (ms).
+    at: u64,
+}
+
+impl Default for Spread {
+    fn default() -> Self {
+        Self {
+            left: VIDEO_BURST_UNITS,
+            at: 0,
+        }
+    }
+}
+
+impl Spread {
+    fn refill(&mut self, now_ms: u64) {
+        let ms = u32::try_from(now_ms.saturating_sub(self.at)).unwrap_or(u32::MAX);
+        self.left = ms
+            .saturating_mul(VIDEO_SPREAD_PER_MS)
+            .saturating_add(self.left)
+            .min(VIDEO_BURST_UNITS);
+        self.at = self.at.max(now_ms);
+    }
+
+    /// Whether one unit may go now; it is counted.
+    fn take(&mut self, now_ms: u64) -> bool {
+        self.refill(now_ms);
+        let ok = self.left > 0;
+        self.left = self.left.saturating_sub(1);
+        ok
+    }
+
+    /// How long until one may (ms).
+    fn wait_ms(&mut self, now_ms: u64) -> u64 {
+        self.refill(now_ms);
+        u64::from(self.left == 0)
+    }
+}
+
 /// The pacer's pure core.
 #[derive(Debug, Default)]
 pub struct Pacer {
     budget: BudgetCore,
+    spread: Spread,
     audio: VecDeque<Queued>,
     video: VecDeque<Queued>,
     bulk: VecDeque<Queued>,
@@ -380,6 +440,10 @@ impl Pacer {
             return Some(out);
         }
         let bits = self.queue(c)?.front()?.bits();
+        let spread = c == Class::Video && self.budget.rate_bps().is_none();
+        if spread && !self.spread.take(now_ms) {
+            return None;
+        }
         if self.budget.take(now_ms, c, bits) {
             let item = self.queue(c)?.pop_front()?;
             self.stats.sent[idx(c)] += 1;
@@ -456,7 +520,11 @@ impl Pacer {
         for (c, h) in heads {
             if let Some(h) = h {
                 let bits = h.bits();
-                consider(self.budget.wait_ms(now_ms, c, bits));
+                consider(if c == Class::Video && self.budget.rate_bps().is_none() {
+                    Some(self.spread.wait_ms(now_ms))
+                } else {
+                    self.budget.wait_ms(now_ms, c, bits)
+                });
                 consider(h.deadline_ms.map(|d| d.saturating_sub(now_ms)));
             }
         }
@@ -1324,6 +1392,68 @@ mod tests {
     /// `PacerBucket.tla` `spec`, `FragMax`: a bulk transfer far over the
     /// bucket's room is still served, in units of at most 4 kbit, and the
     /// floor's debt never exceeds one unit.
+    /// Keyframes of 100 to 300 KB, to one other and to three, with no budget in
+    /// force (CIRISServer#1123). Would catch: a frame that leaves in one burst and
+    /// overruns the queues of 256 on its way; one that is spread so thin that its
+    /// end is late; audio that waits for it.
+    #[test]
+    fn a_large_keyframe_is_spread_and_audio_goes_before_it() {
+        for (kb, others) in [(100, 1), (200, 1), (300, 1), (200, 3), (300, 3)] {
+            let mut p = Pacer::new();
+            let units = kb * 1_000 / 245 * others;
+            for _ in 0..units {
+                let out = p.offer(1_000, unit(Class::Video, 245, Some(1_000 + VIDEO_STALE_MS)));
+                assert!(out.is_none(), "{kb} KB to {others}: none is dropped");
+            }
+            let (mut sent, mut last) = (0, 0);
+            let mut in_16_ms = VecDeque::new();
+            for now in 1_000..1_000 + VIDEO_STALE_MS {
+                if now % 20 == 0 {
+                    let _ = p.offer(now, unit(Class::Audio, 100, Some(now + AUDIO_STALE_MS)));
+                }
+                let (s, dropped) = drain_all(&mut p, now);
+                assert!(dropped.is_empty(), "{kb} KB to {others} at {now}");
+                if now % 20 == 0 {
+                    assert_eq!(s[0].class, Class::Audio, "at once, and first");
+                }
+                let video = s.iter().filter(|q| q.class == Class::Video).count();
+                if video > 0 {
+                    last = now;
+                }
+                sent += video;
+                in_16_ms.push_back(video);
+                if in_16_ms.len() > 16 {
+                    in_16_ms.pop_front();
+                }
+                let near: usize = in_16_ms.iter().sum();
+                assert!(near < 256, "{near} units within 16 ms");
+            }
+            assert_eq!(sent, units, "{kb} KB to {others}: all of it went");
+            assert!(last <= 1_000 + 480, "{kb} KB to {others}: {last}");
+        }
+    }
+
+    /// Would catch: video held back where a budget is in force, twice; or a
+    /// spread that never fills again.
+    #[test]
+    fn the_spread_is_for_video_without_a_budget_only() {
+        let mut p = Pacer::new();
+        for now in [0, 5_000] {
+            for _ in 0..=VIDEO_BURST_UNITS {
+                let _ = p.offer(now, unit(Class::Video, 245, None));
+            }
+            let (s, _) = drain_all(&mut p, now);
+            assert_eq!(s.len(), VIDEO_BURST_UNITS as usize);
+            assert_eq!(p.poll(now), Some(PaceOut::Wake(now + 1)));
+            assert_eq!(drain_all(&mut p, now + 1).0.len(), 1);
+        }
+        let mut p = engaged(0, 50_000_000.0);
+        for _ in 0..200 {
+            let _ = p.offer(0, unit(Class::Video, 245, None));
+        }
+        assert!(drain_all(&mut p, 0).0.len() > VIDEO_BURST_UNITS as usize);
+    }
+
     #[test]
     fn bulk_goes_in_units_of_at_most_four_kbit() {
         let mut p = engaged(0, 64_000.0);

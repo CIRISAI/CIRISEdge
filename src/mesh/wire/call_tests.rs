@@ -1155,6 +1155,47 @@ async fn a_link_attributed_after_the_start_joins_the_call_and_a_stranger_does_no
     );
 }
 
+/// A joiner whose call has a member it reaches waits on: its Commit is on the
+/// way. Nobody is waited for without end, and a member that is gone is waited
+/// for no longer than one that never was.
+///
+/// Would catch: a joiner that gives up twenty seconds after it asked, a second
+/// before it is let in (CIRISServer#1121).
+#[tokio::test(start_paused = true)]
+async fn a_joiner_waits_on_while_a_member_is_reached() {
+    let ended = |ev: &[WireEvent]| {
+        ev.iter()
+            .any(|e| matches!(e, WireEvent::Ended(s) if s.cause == token::NOT_LET_IN))
+    };
+    for (gone_at, let_in_at) in [(None, Some(45)), (None, None), (Some(15), None)] {
+        let mut w = World::with_hub(&["alice", "bob"], GroupHub::new());
+        w.hub.shut(true);
+        w.nodes[0].wire.join(w.spec(0)).await.unwrap();
+        w.nodes[1].wire.join(w.spec(1)).await.unwrap();
+        w.connect(0, 1).await;
+        let mut over = None;
+        for s in 1..=70u64 {
+            if gone_at == Some(s) {
+                let (a, b) = (w.ends[&(0, 1)].link, w.ends[&(1, 0)].link);
+                w.nodes[0].wire.on_link_closed(a);
+                w.nodes[1].wire.on_link_closed(b);
+            }
+            if let_in_at == Some(s) {
+                w.hub.shut(false);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if over.is_none() && ended(&events(&w.nodes[1].wire).await) {
+                over = Some(s);
+            }
+        }
+        match (gone_at, let_in_at) {
+            (_, Some(_)) => assert_eq!(over, None, "let in late, and in the call"),
+            (Some(_), _) => assert!(matches!(over, Some(33..=36)), "{over:?}"),
+            _ => assert!(matches!(over, Some(59..=61)), "{over:?}"),
+        }
+    }
+}
+
 /// The call tells its group whom it reaches, how far each of them is, and which
 /// attendee has had no link yet: whose turn it is to commit is read from that
 /// (CIRISEdge#1245).

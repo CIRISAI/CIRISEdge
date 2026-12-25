@@ -548,6 +548,22 @@ impl HintPath {
     }
 }
 
+/// Packets of this node that the link layer took and did not send, or refused,
+/// since it started. A queue on the way to an interface was full, or a media
+/// packet grew too old in one (CIRISServer#1122: 80% of a large keyframe went
+/// this way and no counter said so).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EgressLost {
+    /// Refused, of the class audio.
+    pub refused_audio: u64,
+    /// Refused, of the class video.
+    pub refused_video: u64,
+    /// Refused, of any other class. It is sent again.
+    pub refused_other: u64,
+    /// Audio and video dropped for their age.
+    pub aged_media: u64,
+}
+
 /// A link layer: dial, send, close, announce, and one event stream.
 #[async_trait::async_trait]
 pub trait LinkLayer: Send + Sync + 'static {
@@ -630,6 +646,11 @@ pub trait LinkLayer: Send + Sync + 'static {
     /// (unpaced, nothing queues) or when the layer has no scheduler.
     fn egress_age_ms(&self) -> Option<u64> {
         None
+    }
+
+    /// What the layer lost of this node's own packets so far, in all.
+    fn egress_lost(&self) -> EgressLost {
+        EgressLost::default()
     }
 
     /// The link's round-trip time in milliseconds: the smoothed RTT of the

@@ -20,6 +20,27 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   `Unavailable`, which refuses nobody.
 
 ### Fixed
+- **A large video frame arrives** (#1247, CIRISServer#1123). A keyframe of 200 KB is some 800 packets. Where no
+  limit of the line is known they left at once and overran queues of 256 on the way, so one such frame in
+  fifteen arrived, between two people on an idle machine, and the picture stood still. Video goes out spread
+  now: 96 packets at once, then eight a millisecond, 200 KB in a tenth of a second. A call's sound goes
+  before it. The queue a call's packets arrive in holds an eighth of a second at that rate.
+- **What the network layer loses of a call is counted** (#1248, CIRISServer#1122): packets that a full queue
+  refused, and media that grew too old in one. It was counted there and read by nobody. Counters:
+  `mesh_egress_refused_audio`, `mesh_egress_refused_video`, `mesh_egress_refused_other`,
+  `mesh_egress_aged_media`. `LinkLayer::egress_lost`.
+- **Somebody who is being let into a call no longer gives up** (#1249, CIRISServer#1121). A join ended after
+  twenty seconds whether anybody was there or not, once a second before it was let in. While a member of the
+  call is reached it waits on, a minute at most. `LET_IN_AT_MOST`.
+- **The first message after a restart at home no longer waits five seconds** (#1243, leviculum
+  0.35.0+ciris.7). A device with a line of its own to another, by a contact code's address, announced itself on
+  that one alone. The other passed it on, and the server both use then sent whoever asked for the first device by way
+  of the second. When the second restarted and asked for the way itself, it got no answer. The same
+  announce now goes out on the device's other lines too, and the server keeps the direct way.
+- **A slow line keeps its speed on a direct path** (leviculum#133). After two devices had found a direct path
+  the size of a packet on it was measured for 0.6 s, which is less than an answer takes on a line of 200
+  kbit/s. The link then went on with the smallest packets, at a fraction of the line's speed, and a new
+  device showed its chat after 109 s. The measurement waits as long as the path's own answers take now.
 - **People who join a call close together all hear each other** (#1245, CIRISServer#1120). The member second
   in turn let the waiting ones in as well after two seconds, for it had not seen the first one's Commit, which
   can take six to arrive. Two Commits split the call's keys, and somebody heard nobody. A member's hello

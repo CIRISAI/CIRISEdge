@@ -77,7 +77,9 @@ use super::kept::{
 };
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::late_reader::{LateHost, LateReader, LateReaderConfig};
-use super::link::{CloseReason, Destination, LinkError, LinkHandle, LinkLayer, PathKind, PeerKeys};
+use super::link::{
+    CloseReason, Destination, EgressLost, LinkError, LinkHandle, LinkLayer, PathKind, PeerKeys,
+};
 use super::mailbox::{Membership, SendOutcome};
 use super::media::MediaPort;
 use super::metrics::Recorder;
@@ -173,6 +175,16 @@ const REPLICATION_REFUSALS: &[&str] = &[
 ];
 /// Count: a connection of this node to another had been lost and is back.
 pub const TOKEN_CARRIER_BACK: &str = "mesh_node_carrier_back";
+/// Count: own audio packets a full queue in the link layer refused: they are
+/// lost.
+pub const TOKEN_EGRESS_REFUSED_AUDIO: &str = "mesh_egress_refused_audio";
+/// Count: own video packets a full queue in the link layer refused: they are
+/// lost, and the frame with them.
+pub const TOKEN_EGRESS_REFUSED_VIDEO: &str = "mesh_egress_refused_video";
+/// Count: own packets of any other class refused there; they are sent again.
+pub const TOKEN_EGRESS_REFUSED_OTHER: &str = "mesh_egress_refused_other";
+/// Count: own audio and video packets that grew too old in a queue there.
+pub const TOKEN_EGRESS_AGED_MEDIA: &str = "mesh_egress_aged_media";
 /// Count: a link was attributed and the dial policy ordered it closed, so no
 /// replication session was started on it.
 pub const TOKEN_REPL_SKIPPED: &str = "mesh_node_repl_skipped";
@@ -1911,6 +1923,7 @@ async fn dial_loop(
     mut ann_rx: mpsc::Receiver<LinkNote>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let mut egress_lost = EgressLost::default();
     let mut ticker = tokio::time::interval(Duration::from_millis(DIAL_TICK_MS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let quiet = sh.life.quiet.subscribe();
@@ -2011,6 +2024,7 @@ async fn dial_loop(
             },
             () = tick_unless_quiet(&mut ticker, &quiet) => {
                 sh.rec.sweep();
+                count_egress_lost(&sh, &mut egress_lost);
                 ladder_tick(&sh);
                 // One small file, at most once in ten seconds.
                 if sh.strangers.write_due() {
@@ -3191,6 +3205,38 @@ async fn wait_true(rx: &mut watch::Receiver<bool>) {
             return;
         }
     }
+}
+
+/// Count what the link layer lost of this node's packets since `seen`
+/// ([`LinkLayer::egress_lost`]); it was counted there and read by nobody
+/// (CIRISServer#1122).
+fn count_egress_lost(sh: &Shared, seen: &mut EgressLost) {
+    let now = sh.layer.egress_lost();
+    for (token, all, before) in [
+        (
+            TOKEN_EGRESS_REFUSED_AUDIO,
+            now.refused_audio,
+            seen.refused_audio,
+        ),
+        (
+            TOKEN_EGRESS_REFUSED_VIDEO,
+            now.refused_video,
+            seen.refused_video,
+        ),
+        (
+            TOKEN_EGRESS_REFUSED_OTHER,
+            now.refused_other,
+            seen.refused_other,
+        ),
+        (TOKEN_EGRESS_AGED_MEDIA, now.aged_media, seen.aged_media),
+    ] {
+        // A layer that was built anew counts from nothing again.
+        let n = all.checked_sub(before).unwrap_or(all);
+        if n > 0 {
+            sh.rec.count_by(token, Scope::Node, n);
+        }
+    }
+    *seen = now;
 }
 
 /// The pacer task's egress port: the layer's age reading. The levers are NOT

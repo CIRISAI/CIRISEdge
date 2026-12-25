@@ -45,7 +45,7 @@ use super::driver::{Counters, DriverConfig, SystemClock};
 use super::frame::Frame;
 use super::handshake::{SoftStatic, StaticDecap};
 use super::keys::{NodeLinkKeys, OwnRoute, StaticKeySource};
-use super::link::LinkLayer;
+use super::link::{LinkHandle, LinkLayer};
 use super::node::{LinkOut, Mesh, MeshConfig, MeshHandle, RequestSigner, WireConfig};
 use super::peer::SessionConfig;
 use super::replicate::ReplicateConfig;
@@ -725,6 +725,34 @@ async fn node_a_direct_link_stays_when_its_path_is_new_and_when_the_server_resta
         assert!(m.direct_links() > 0, "{} lost its direct link", s.name);
         assert_eq!(s.layer.counters().carrier_closed, 0, "{}", s.name);
     }
+    t.ma.shutdown(Duration::from_secs(2)).await;
+    t.mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch what the network layer loses of a call going uncounted
+/// (CIRISServer#1122): more packets at once than the queue to an interface
+/// holds. The node says how many, by their class.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_what_the_network_layer_refuses_is_counted() {
+    let t = Through::up().await;
+    let layer = &t.a.layer;
+    let link = (0..64)
+        .map(LinkHandle)
+        .find(|l| layer.datagram_mtu(*l).is_some())
+        .expect("a link");
+    // A slow rate, so that the queue to the interface fills on any machine.
+    layer.set_egress(Some(64_000), 4_000, 800);
+    for _ in 0..20_000 {
+        let _ = layer.try_send_datagram(link, &[7; 300]);
+        tokio::task::yield_now().await;
+    }
+    eventually("the node counts what was refused", || async {
+        let of = t.ma.metrics_totals();
+        let counted = of.get("mesh_egress_refused_video").copied().unwrap_or(0);
+        let lost = layer.egress_lost();
+        lost.refused_video > 0 && counted == lost.refused_video
+    })
+    .await;
     t.ma.shutdown(Duration::from_secs(2)).await;
     t.mb.shutdown(Duration::from_secs(2)).await;
 }

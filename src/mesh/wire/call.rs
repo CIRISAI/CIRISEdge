@@ -155,9 +155,15 @@ pub const UPLINK_STALL_LEGS: usize = 2;
 pub const LEG_GAUGE_TICKS: u64 = 4;
 
 /// How long a join waits to be let into the call group before it ends with
-/// [`token::NOT_LET_IN`]. Nobody in the call is reachable, or nobody can add
+/// [`token::NOT_LET_IN`], from its start or from when a member was last reached,
+/// whichever is later. Nobody in the call is reachable, or nobody can add
 /// this device; the host may open a new call.
 pub const LET_IN_WITHIN: Duration = Duration::from_secs(20);
+/// The longest a join waits while a member is reached. It was asked, and asked
+/// again; in a large room, or where the first in turn is gone, its Commit can
+/// take longer than [`LET_IN_WITHIN`], and the joiner gave up a second before
+/// it came (CIRISServer#1121).
+pub const LET_IN_AT_MOST: Duration = Duration::from_mins(1);
 /// How often a node that holds no leaf asks again to be let in, and how soon a
 /// hello a busy link did not take is tried again.
 pub const ASK_AGAIN_EVERY: Duration = Duration::from_secs(2);
@@ -802,6 +808,9 @@ struct Gate {
     announce: bool,
     /// When the host's join was accepted.
     joined: Instant,
+    /// When a member of the call was last reached, while this device waits to be
+    /// let in.
+    member_at: Option<Instant>,
     first: Arc<Mutex<FirstSound>>,
     /// What was last said of who is reached.
     reach: Option<CallReach>,
@@ -1183,6 +1192,7 @@ impl CallWire {
             holding: false,
             announce: false,
             joined,
+            member_at: None,
             first: Arc::default(),
             reach: None,
             met: HashSet::new(),
@@ -1606,7 +1616,12 @@ impl CallWire {
         let v = a.gate.view.borrow().clone();
         match v.state {
             CallGroupState::Waiting => {
-                let until = a.gate.joined + LET_IN_WITHIN;
+                let member = |h: Hello| h.member && h.group == a.gate.group;
+                if links.values().any(|r| r.heard.is_some_and(member)) {
+                    a.gate.member_at = Some(now);
+                }
+                let from = a.gate.member_at.unwrap_or(a.gate.joined);
+                let until = (from + LET_IN_WITHIN).min(a.gate.joined + LET_IN_AT_MOST);
                 if now >= until {
                     turn.end = Some(token::NOT_LET_IN);
                     return Some(turn);

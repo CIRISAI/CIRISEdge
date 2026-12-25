@@ -65,9 +65,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::link::{
-    CloseReason, Datagram, DatagramError, Destination, DirectAnswer, DirectFailure, HintAddr,
-    HintPath, HintTransport, LinkError, LinkEvent, LinkHandle, LinkLayer, LinkProfile, PathKind,
-    PeerKeys, MAX_MESSAGE, NETWORK_BACK_BOUND,
+    CloseReason, Datagram, DatagramError, Destination, DirectAnswer, DirectFailure, EgressLost,
+    HintAddr, HintPath, HintTransport, LinkError, LinkEvent, LinkHandle, LinkLayer, LinkProfile,
+    PathKind, PeerKeys, MAX_MESSAGE, NETWORK_BACK_BOUND,
 };
 use super::stall::{ChannelLanding, LinkStallGuard, StallVerdict, PEER_ALIVE_FOR_STALL};
 use crate::transport::frame_fragment::{fragment, Reassembler, FRAGMENT_MAGIC, NAK_MAGIC};
@@ -1159,6 +1159,7 @@ struct AtomicCounters {
     hint_detached: AtomicU64,
     carrier_closed: AtomicU64,
     dial_reasked: AtomicU64,
+    announce_repeated: AtomicU64,
 }
 
 /// What the reaper and the event pump counted.
@@ -1189,6 +1190,9 @@ pub struct LayerCounters {
     pub carrier_closed: u64,
     /// Link requests made again because the one before got no answer.
     pub dial_reasked: u64,
+    /// Times the own announce was put on the other lines, once the line to a
+    /// contact code's address was up.
+    pub announce_repeated: u64,
 }
 
 /// How long a record whose link the node has dropped is kept before the layer
@@ -1565,6 +1569,7 @@ impl RnsLink {
             hint_attached: c.hint_attached.load(Ordering::Relaxed),
             hint_detached: c.hint_detached.load(Ordering::Relaxed),
             carrier_closed: c.carrier_closed.load(Ordering::Relaxed),
+            announce_repeated: c.announce_repeated.load(Ordering::Relaxed),
             dial_reasked: c.dial_reasked.load(Ordering::Relaxed),
         }
     }
@@ -1937,7 +1942,27 @@ impl Inner {
         };
         lock(&self.hints).by_addr.insert(hint.clone(), iface);
         self.counters.hint_attached.fetch_add(1, Ordering::Relaxed);
+        self.repeat_announce().await;
         HintPath::Opened
+    }
+
+    /// The line to a contact code's address is up. leviculum announces this
+    /// node on that one alone; the peer there passes it on, and a server both
+    /// are connected to would route to this node through the peer, until that
+    /// one restarts. The same announce goes out on the other lines too, so the
+    /// server keeps the direct route (CIRISEdge#1243). For a line that is back
+    /// leviculum does this by itself, and what is heard on a direct path is
+    /// passed on by nobody.
+    async fn repeat_announce(&self) {
+        match self.node.repeat_own_announces().await {
+            Ok(0) => {}
+            Ok(_) => {
+                self.counters
+                    .announce_repeated
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => tracing::debug!(error = %e, "the announce was not repeated"),
+        }
     }
 
     /// Ask for a path to `dest` (at most once per [`PATH_SEEK_MIN_INTERVAL`])
@@ -2788,6 +2813,22 @@ impl LinkLayer for RnsLink {
             .map_or(0.0, |m| f64::from(u32::try_from(m).unwrap_or(u32::MAX)));
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped
         Some((learned - floor).round().clamp(0.0, f64::from(u32::MAX)) as u32)
+    }
+
+    fn egress_lost(&self) -> EgressLost {
+        use leviculum_std::EgressClass as C;
+        let stats = self.inner.node.egress_stats();
+        let refused = |c: C| stats.class(c).refused_packets;
+        let other = [C::Control, C::Proof, C::LinkSetup, C::Announce, C::Bulk];
+        EgressLost {
+            refused_audio: refused(C::Audio),
+            refused_video: refused(C::Video),
+            refused_other: other.into_iter().map(refused).sum(),
+            aged_media: [C::Audio, C::Video]
+                .into_iter()
+                .map(|c| stats.class(c).dropped_packets)
+                .sum(),
+        }
     }
 
     fn egress_age_ms(&self) -> Option<u64> {
