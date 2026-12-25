@@ -113,7 +113,7 @@ use crate::call::core::{
     CallEvent, CallStart, CallSummary, CoreError, FirstSound, LegMs, LegPath, LegStats, Roster,
     StreamStats,
 };
-use crate::call::group::{CallGroupError, CallGroupState, CallGroupView, CallGroups};
+use crate::call::group::{CallGroupError, CallGroupState, CallGroupView, CallGroups, CallReach};
 use crate::call::inner::HopKey as CallHopKey;
 use crate::call::keys::GroupKeys;
 use crate::call::port::{
@@ -803,8 +803,10 @@ struct Gate {
     /// When the host's join was accepted.
     joined: Instant,
     first: Arc<Mutex<FirstSound>>,
-    /// The devices last named as reached.
-    reach: Option<HashSet<String>>,
+    /// What was last said of who is reached.
+    reach: Option<CallReach>,
+    /// The devices that had a link in this call.
+    met: HashSet<Arc<str>>,
     /// Members in another call: no link is asked for.
     other_call: HashSet<PeerRef>,
     /// Attendees whose KeyPackage was asked about.
@@ -838,7 +840,7 @@ struct Turn {
     let_in: Vec<(Arc<str>, Arc<str>)>,
     /// Attendees that are no leaf, with member and device: can they be let in?
     look: Vec<(PeerRef, Arc<str>, Arc<str>)>,
-    reach: Option<HashSet<String>>,
+    reach: Option<CallReach>,
     release: Vec<PeerRef>,
     want: Vec<PeerRef>,
     events: Vec<WireEvent>,
@@ -1183,6 +1185,7 @@ impl CallWire {
             joined,
             first: Arc::default(),
             reach: None,
+            met: HashSet::new(),
             other_call: HashSet::new(),
             looked: HashSet::new(),
             told_went_on: false,
@@ -1631,7 +1634,7 @@ impl CallWire {
         };
         let mut order: Vec<LinkHandle> = links.keys().copied().collect();
         order.sort_unstable_by_key(|l| l.0);
-        let mut reach = HashSet::new();
+        let mut reach = CallReach::default();
         // A peer with two links is in this call where either says so: the other
         // may be one nothing arrives on any more.
         let here: HashSet<PeerRef> = links
@@ -1682,7 +1685,10 @@ impl CallWire {
                         turn.let_in.push((member, Arc::clone(&device)));
                     }
                     if v.admits(&device) && h.member {
-                        reach.insert(device.to_string());
+                        // Of two links to one device the later word counts.
+                        let at = reach.linked.entry(device.to_string()).or_default();
+                        *at = h.epoch.max(*at);
+                        a.gate.met.insert(Arc::clone(&device));
                         if rec.up_ix.is_none() {
                             self.raise(link, rec, ix, &a.call, current);
                         }
@@ -1696,6 +1702,16 @@ impl CallWire {
             };
             if let (Some(cause), Some(_)) = (cause, rec.up_ix) {
                 self.lower(link, rec, ix, &a.call, current, cause);
+            }
+        }
+        for m in &a.roster.members {
+            if m.peer != self.shared.cfg.me
+                && a.attendees.contains(&m.peer)
+                && !a.gate.met.contains(&m.device)
+                && !a.gate.other_call.contains(&m.peer)
+                && v.leaves.iter().any(|l| l.device == m.device)
+            {
+                reach.coming.insert(m.device.to_string());
             }
         }
         if v.state == CallGroupState::In && a.gate.reach.as_ref() != Some(&reach) {

@@ -4,7 +4,7 @@
 //! [`CallGroupView`], which changes as Commits are applied, and asks for two
 //! things through [`CallGroups`]: to be let in, and to let another device in.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -97,6 +97,17 @@ impl CallGroupView {
     }
 }
 
+/// Whom this device reaches in a call: it says whose turn it is to commit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallReach {
+    /// The devices with a live link in the call, each with the newest epoch it
+    /// said it holds the key of (0: of none).
+    pub linked: BTreeMap<String, u64>,
+    /// The devices of attendees that never had a link here in this call: one may
+    /// be on its way.
+    pub coming: BTreeSet<String>,
+}
+
 /// Why the node's MLS runtime did not take a call's request.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CallGroupError {
@@ -134,7 +145,7 @@ pub trait CallGroups: Send + Sync + 'static {
     /// nothing more.
     async fn let_in(&self, room: &RoomRef, call: CallId, member: &str, device: &str);
     /// The devices this one reaches in the call now.
-    async fn reach(&self, room: &RoomRef, call: CallId, devices: HashSet<String>);
+    async fn reach(&self, room: &RoomRef, call: CallId, reach: CallReach);
     /// Whether `member`'s `device` left a KeyPackage for the room that reached this node, so
     /// that it can be let in; `None` where that cannot be read yet.
     async fn can_be_let_in(&self, room: &RoomRef, member: &str, device: &str) -> Option<bool>;
@@ -147,7 +158,7 @@ pub trait CallGroups: Send + Sync + 'static {
 /// only; the real group's witnesses are the MLS runtime's.
 #[cfg(any(test, feature = "mesh-harness"))]
 pub mod doubles {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     #[allow(clippy::wildcard_imports)] // the doubles implement this whole file
@@ -219,6 +230,7 @@ pub mod doubles {
         founded_with: Arc<Vec<String>>,
         without_package: Arc<Mutex<HashSet<String>>>,
         without_seat: Arc<Mutex<HashSet<String>>>,
+        reached: Arc<Mutex<HashMap<String, CallReach>>>,
     }
 
     impl GroupHub {
@@ -238,6 +250,7 @@ pub mod doubles {
                 founded_with: Arc::new(devices.iter().map(|d| (*d).to_owned()).collect()),
                 without_package: Arc::default(),
                 without_seat: Arc::default(),
+                reached: Arc::default(),
             }
         }
 
@@ -255,6 +268,16 @@ pub mod doubles {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(device.to_owned());
+        }
+
+        /// Whom `device` last said it reaches.
+        #[must_use]
+        pub fn reached(&self, device: &str) -> Option<CallReach> {
+            self.reached
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(device)
+                .cloned()
         }
 
         fn lock(&self) -> MutexGuard<'_, HashMap<CallId, Sim>> {
@@ -407,7 +430,13 @@ pub mod doubles {
             }
         }
 
-        async fn reach(&self, _room: &RoomRef, _call: CallId, _devices: HashSet<String>) {}
+        async fn reach(&self, _room: &RoomRef, _call: CallId, reach: CallReach) {
+            self.hub
+                .reached
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(self.device.clone(), reach);
+        }
 
         async fn can_be_let_in(
             &self,

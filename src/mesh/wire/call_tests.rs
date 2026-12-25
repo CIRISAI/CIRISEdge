@@ -31,6 +31,7 @@ use crate::call::api::TokioClock;
 use crate::call::auth::CodecToken;
 use crate::call::core::RosterMember;
 use crate::call::group::doubles::GroupHub;
+use crate::call::group::CallReach;
 use crate::call::keys::CallKeys;
 use crate::call::port::{HopLink, HopSent};
 use crate::call::send::{OwnStream, Sender};
@@ -1152,6 +1153,41 @@ async fn a_link_attributed_after_the_start_joins_the_call_and_a_stranger_does_no
         w.nodes[0].wire.end_call().unwrap_err(),
         CallWireError::NoCall
     );
+}
+
+/// The call tells its group whom it reaches, how far each of them is, and which
+/// attendee has had no link yet: whose turn it is to commit is read from that
+/// (CIRISEdge#1245).
+///
+/// Would catch: a member that never learns that another is a Commit ahead and
+/// makes its own; somebody whose link was lost waited for as one on the way.
+#[tokio::test(start_paused = true)]
+async fn the_group_is_told_who_is_ahead_and_who_is_still_coming() {
+    let says = |linked: &[(&str, u64)], coming: &[&str]| {
+        Some(CallReach {
+            linked: linked.iter().map(|(d, e)| ((*d).to_owned(), *e)).collect(),
+            coming: coming.iter().map(|d| (*d).to_owned()).collect(),
+        })
+    };
+    let mut w = World::new(&["alice", "bob", "carol"]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    assert_eq!(w.hub.reached("bob"), says(&[("alice", 1)], &["carol"]));
+    // Alice made a Commit, and bob has not its row: her hello says so.
+    w.hub.advance(CALL, Some("bob"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(w.hub.reached("bob"), says(&[("alice", 2)], &["carol"]));
+    w.connect(1, 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        w.hub.reached("bob"),
+        says(&[("alice", 2), ("carol", 2)], &[])
+    );
+    // Carol's link is lost: she is gone, not on her way.
+    let link = w.ends[&(1, 2)].link;
+    w.nodes[1].wire.on_link_closed(link);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(w.hub.reached("bob"), says(&[("alice", 2)], &[]));
 }
 
 // ---------------------------------------------- a member holding two links

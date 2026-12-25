@@ -726,16 +726,19 @@ impl MlsWire {
             }
             return Ok(());
         }
-        let turn = Self::my_turn(rt, g, &room, &plan).await;
-        let coalesce = self.cfg.coalesce_ms;
+        // A call has an order and a wait of its own.
+        let (wait, heard) = match g.group_ref().call() {
+            Some(call) => Self::call_wait(rt, g, &room, call).await,
+            None => {
+                let turn = Self::my_turn(rt, g, &room, &plan).await;
+                (self.cfg.coalesce_ms.saturating_mul(turn), 0)
+            }
+        };
         let Some(r) = rt.rooms.get_mut(&room) else {
             return Ok(());
         };
-        let due = *r
-            .ends
-            .window
-            .get_or_insert(now.saturating_add(coalesce.saturating_mul(turn)));
-        if now < due {
+        let due = *r.ends.window.get_or_insert(now.saturating_add(wait));
+        if now < due.max(heard) {
             return Ok(());
         }
         self.commit_planned(rt, g, Want::default(), plan, now_world)
@@ -746,9 +749,6 @@ impl MlsWire {
     /// This device's place among the leaves that may commit the ends: the
     /// roster head's proposer's first, then by device.
     async fn my_turn(rt: &Rt, g: &RoomGroup, room: &str, plan: &Plan) -> u64 {
-        if g.group_ref().call().is_some() {
-            return Self::call_turn(rt, g, room).await;
-        }
         let proposer = rt
             .rooms
             .get(room)

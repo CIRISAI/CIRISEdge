@@ -20,6 +20,13 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   `Unavailable`, which refuses nobody.
 
 ### Fixed
+- **People who join a call close together all hear each other** (#1245, CIRISServer#1120). The member second
+  in turn let the waiting ones in as well after two seconds, for it had not seen the first one's Commit, which
+  can take six to arrive. Two Commits split the call's keys, and somebody heard nobody. A member's hello
+  says at once how far it is: who hears that another is ahead waits for that Commit, twelve seconds at most.
+  The same rule holds for a removal, where the three seconds of 47.8.0 were too few when a Commit takes longer.
+  Who moves up because somebody is gone waits anew, and an attendee before it without a link yet is waited for.
+  Nobody waits longer while the first in turn is there. `CallGroups::reach` takes a `CallReach` now.
 - **A call goes on when its line becomes slower** (#1244). A chunk is dropped when it comes more than 400 ms
   (video 800) later than the least delay seen. That least delay never went up, so from the moment a line was
   400 ms slower everything was dropped until the call had a new key: Wi-Fi to a slow mobile line, or a

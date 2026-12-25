@@ -3698,10 +3698,10 @@ impl crate::call::group::CallGroups for NodeCallGroups {
         &self,
         room: &crate::call::types::RoomRef,
         call: crate::call::types::CallId,
-        devices: std::collections::HashSet<String>,
+        reach: crate::call::group::CallReach,
     ) {
         if let Some(m) = self.0.mls.as_ref() {
-            m.call_reach(room, &call, devices, self.0.clock.now_ms())
+            m.call_reach(room, &call, reach, self.0.clock.now_ms())
                 .await;
             self.0.mls_wake.notify_one();
         }
