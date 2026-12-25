@@ -3,14 +3,17 @@
 //!
 //! Each entry is a [`KeptSession`]: cursors and pass positions, a fixed size
 //! (1,296 bytes and the peer's name; about 1.4 KB with the map's own
-//! overhead), never an id set. The map is bounded two ways, both by freshness
-//! of access:
+//! overhead), and the ids of the rows withheld from the peer, 65 bytes each.
+//! No other id set. The map is bounded three ways, all by freshness of access:
 //!
 //! * **Count.** At most [`KeptSessionsConfig::max`] entries per lane; past it
 //!   the least recently kept goes first (`mesh_node_repl_kept_evicted`).
 //! * **Idle.** An entry kept longer than [`KeptSessionsConfig::idle_ms`] ago
 //!   is dropped (`mesh_node_repl_kept_expired`), at the next keep or the
 //!   node's sweep.
+//! * **Withheld ids.** At most [`KEPT_WITHHELD_MAX`] per lane; past it the
+//!   least recently kept entry that has some loses them and keeps the rest
+//!   ([`KeptSession::drop_withheld`]).
 //!
 //! Losing an entry loses only the position: the peer's next session is a new
 //! one and starts from the feed's start, which is what a peer that never
@@ -34,6 +37,9 @@ pub const TOKEN_KEPT_EXPIRED: &str = "mesh_node_repl_kept_expired";
 /// Most sessions kept per lane by default. At about 1.4 KB an entry that is
 /// about 22 MB a lane at the cap.
 pub const KEPT_SESSIONS_MAX: usize = 16_384;
+
+/// Most withheld ids kept per lane, over all its entries: about 4 MB.
+pub const KEPT_WITHHELD_MAX: usize = 65_536;
 
 /// How long a session is kept after its link ended, by default: six hours.
 pub const KEPT_IDLE_MS: u64 = 6 * 60 * 60 * 1_000;
@@ -85,6 +91,10 @@ pub struct KeptSessions {
     order: BTreeMap<u64, PeerRef>,
     seq: u64,
     bytes: usize,
+    /// The entries that hold withheld ids, in keep order, and how many ids
+    /// they hold together.
+    with_ids: BTreeMap<u64, PeerRef>,
+    ids: usize,
     evicted: u64,
     expired: u64,
 }
@@ -99,16 +109,25 @@ impl KeptSessions {
             order: BTreeMap::new(),
             seq: 0,
             bytes: 0,
+            with_ids: BTreeMap::new(),
+            ids: 0,
             evicted: 0,
             expired: 0,
         }
+    }
+
+    /// `e` is out of the map: what it held is no longer counted.
+    fn gone(&mut self, e: &Entry) {
+        self.bytes = self.bytes.saturating_sub(e.kept.bytes());
+        self.ids = self.ids.saturating_sub(e.kept.withheld_len());
+        self.with_ids.remove(&e.seq);
     }
 
     /// Take `peer`'s kept session out, to resume it.
     pub fn take(&mut self, peer: &PeerRef) -> Option<KeptSession> {
         let e = self.map.remove(peer)?;
         self.order.remove(&e.seq);
-        self.bytes = self.bytes.saturating_sub(e.kept.bytes());
+        self.gone(&e);
         Some(e.kept)
     }
 
@@ -126,6 +145,10 @@ impl KeptSessions {
         }
         self.seq = self.seq.wrapping_add(1);
         self.bytes = self.bytes.saturating_add(kept.bytes());
+        if kept.withheld_len() > 0 {
+            self.ids = self.ids.saturating_add(kept.withheld_len());
+            self.with_ids.insert(self.seq, peer.clone());
+        }
         self.order.insert(self.seq, peer.clone());
         self.map.insert(
             peer,
@@ -139,7 +162,8 @@ impl KeptSessions {
     }
 
     /// Drop every entry kept longer than the idle bound, then the least
-    /// recently kept past the count bound.
+    /// recently kept past the count bound, then the least recently kept
+    /// entries' withheld ids past [`KEPT_WITHHELD_MAX`].
     pub fn sweep(&mut self, now_ms: u64) -> Swept {
         let mut out = Swept::default();
         while let Some((_, peer)) = self.order.first_key_value() {
@@ -161,9 +185,20 @@ impl KeptSessions {
                 break;
             };
             if let Some(e) = self.map.remove(&peer) {
-                self.bytes = self.bytes.saturating_sub(e.kept.bytes());
+                self.gone(&e);
             }
             out.evicted += 1;
+        }
+        while self.ids > KEPT_WITHHELD_MAX {
+            let Some((_, peer)) = self.with_ids.pop_first() else {
+                break;
+            };
+            if let Some(e) = self.map.get_mut(&peer) {
+                self.ids = self.ids.saturating_sub(e.kept.withheld_len());
+                self.bytes = self.bytes.saturating_sub(e.kept.bytes());
+                e.kept.drop_withheld();
+                self.bytes = self.bytes.saturating_add(e.kept.bytes());
+            }
         }
         self.evicted = self.evicted.saturating_add(out.evicted);
         self.expired = self.expired.saturating_add(out.expired);
@@ -188,8 +223,8 @@ impl KeptSessions {
         self.map.is_empty()
     }
 
-    /// The bytes the kept entries hold (their fixed size and the peers'
-    /// names; the map's own table is not counted).
+    /// The bytes the kept entries hold (their fixed size, the peers' names
+    /// and the withheld ids; the map's own table is not counted).
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.bytes
@@ -332,6 +367,30 @@ mod tests {
         });
         assert_eq!(m.keep(kept(&name(0)), 0).evicted, 1);
         assert!(m.is_empty());
+    }
+
+    /// Catches a server whose memory goes to the withheld ids of thousands of
+    /// peers: past the lane's bound the least recently kept entries give them
+    /// up, keep their position, and owe the re-walk that finds them.
+    #[test]
+    fn withheld_ids_are_bounded_over_all_entries_and_the_oldest_give_way() {
+        let each = 1_024;
+        let fit = KEPT_WITHHELD_MAX / each as usize;
+        let mut m = KeptSessions::new(KeptSessionsConfig::default());
+        for i in 0..fit + 10 {
+            m.keep(kept(&name(i)).withholding(each), i as u64);
+        }
+        assert_eq!(m.len(), fit + 10, "every position is kept");
+        assert_eq!(m.evicted(), 0);
+        let bare = kept(&name(0)).bytes();
+        assert!(m.bytes() <= m.len() * (bare + 8) + KEPT_WITHHELD_MAX * 65);
+        for i in 0..fit + 10 {
+            let k = m.take(&PeerRef::new(&name(i))).expect("kept");
+            let old = i < 10;
+            assert_eq!(k.withheld_len(), if old { 0 } else { each as usize });
+            assert_eq!(k.rewalk_owed(), old, "entry {i}");
+        }
+        assert_eq!((m.bytes(), m.ids, m.with_ids.len()), (0, 0, 0));
     }
 
     /// Catches kept memory that grows with every peer ever seen: N peers

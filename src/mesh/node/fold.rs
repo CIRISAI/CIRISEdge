@@ -373,14 +373,11 @@ async fn reissue_one(
             let g = sh.lock();
             g.links
                 .get(&on)
-                .map(|i| (on, i.out.clone(), i.transcript.clone()))
+                .and_then(|i| Some((on, i.out.clone(), (*i.transcript.borrow())?)))
         }
         None => super::keyed_link_in(sh, &a.target),
     };
-    let Some((heir_link, out, transcript)) = heir.and_then(|(on, tx, tr)| {
-        let keyed = *tr.borrow();
-        keyed.map(|t| (on, tx, t))
-    }) else {
+    let Some((heir_link, out, transcript)) = heir else {
         sh.rec.count(TOKEN_REISSUE_NO_LINK, Scope::Link(origin));
         return;
     };

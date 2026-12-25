@@ -564,10 +564,25 @@ async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
         .expect("the receipt is put");
     mesh_changed(ma);
     // The row reaches B by replication (a file row is the bulk lane's).
-    until("b holds the file row", 60, || async {
-        matches!(b.store.blob_plan(&row).await, Ok(PlanStep::Ready(_)))
+    let arrived = tokio::time::timeout(Duration::from_mins(1), async {
+        while !matches!(b.store.blob_plan(&row).await, Ok(PlanStep::Ready(_))) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     })
     .await;
+    // It failed twice in a full suite and never alone (CIRISEdge#1171): the
+    // next time it says what each node did.
+    assert!(
+        arrived.is_ok(),
+        "never true: b holds the file row\nA sending {}\nB sending {}\nplan {:?}\nA {:#?}\nA refusals {:?}\nB {:#?}\nB refusals {:?}",
+        ma.sending(),
+        mb.sending(),
+        b.store.blob_plan(&row).await,
+        ma.metrics_totals(),
+        ma.refusal_totals(),
+        mb.metrics_totals(),
+        mb.refusal_totals()
+    );
     // The receipt row follows its file row's audience and rides the shaped
     // identity link as a row (custody:ack is not a bulk family): B holds it by
     // replication alone, with no explicit apply.

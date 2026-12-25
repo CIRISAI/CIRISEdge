@@ -937,9 +937,59 @@ impl DialTimeouts {
     }
 }
 
-/// One path request per destination per this long, whatever is dialling: a
-/// path request is a broadcast, so a retry loop at a dead peer must not make
-/// one per dial.
+/// How long a dial waits for the answer to its link request before it asks
+/// again; each further wait is twice as long. A request is lost without a word
+/// where a server on the way does not know the peer (yet): it restarted, and
+/// the peer has not come back to it. A dial that asked once waited out its
+/// whole time then, half a minute (CIRISEdge#1214).
+pub const REASK_FIRST: Duration = Duration::from_secs(4);
+/// The shortest time between two requests of one dial, when a sign that the
+/// next one gets through asks for it.
+pub const REASK_MIN: Duration = Duration::from_secs(1);
+
+/// A sign that a dial's next link request may get through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialSign {
+    /// A lost connection is back.
+    Carrier,
+    /// This destination was heard.
+    Heard([u8; 16]),
+}
+
+/// Wait until a link request to `dest` is to be made again: after `wait`, or
+/// on a sign for it, not sooner than [`REASK_MIN`].
+async fn until_reask(
+    signs: &mut tokio::sync::broadcast::Receiver<DialSign>,
+    dest: [u8; 16],
+    wait: Duration,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    let start = Instant::now();
+    let end = start + wait;
+    loop {
+        let sign = tokio::select! {
+            () = tokio::time::sleep_until(end) => return,
+            s = signs.recv() => s,
+        };
+        match sign {
+            Ok(DialSign::Heard(d)) if d != dest => {}
+            Ok(_) | Err(RecvError::Lagged(_)) => {
+                tokio::time::sleep_until(end.min(start + REASK_MIN)).await;
+                return;
+            }
+            Err(RecvError::Closed) => {
+                tokio::time::sleep_until(end).await;
+                return;
+            }
+        }
+    }
+}
+
+/// One path request per destination per this long that nothing answers,
+/// whatever is dialling: a path request is a broadcast, so a retry loop at a
+/// dead peer must not make one per dial. One that was answered is done with:
+/// when the path is lost again (it goes with the direct link it led over), the
+/// next dial asks afresh ([`PathSeeks::answered`]).
 pub const PATH_SEEK_MIN_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Path requests remembered at once. A full memo drops the older half: the
@@ -986,6 +1036,14 @@ impl PathSeeks {
                 }
             }
         }
+    }
+
+    /// A path to `dest` is held. Its ask was answered, and does not stand in
+    /// the way of the next one: a node that had asked as it started, and lost
+    /// the path with a direct link a second later, was not let ask again for
+    /// twenty seconds, and nothing crossed between the two (CIRISEdge#1214).
+    pub fn answered(&mut self, dest: &[u8; 16]) {
+        self.asked.remove(dest);
     }
 
     /// Forget every ask: the next seek of each destination asks afresh.
@@ -1053,6 +1111,8 @@ struct Inner {
     dgram_shed: AtomicU64,
     dgram_unknown: AtomicU64,
     dial_timeouts: DialTimeouts,
+    /// What a waiting dial listens to.
+    dial_signs: tokio::sync::broadcast::Sender<DialSign>,
     seeks: Mutex<PathSeeks>,
     limits: LayerLimits,
     idle: Duration,
@@ -1097,6 +1157,8 @@ struct AtomicCounters {
     direct_probed: AtomicU64,
     hint_attached: AtomicU64,
     hint_detached: AtomicU64,
+    carrier_closed: AtomicU64,
+    dial_reasked: AtomicU64,
 }
 
 /// What the reaper and the event pump counted.
@@ -1123,6 +1185,10 @@ pub struct LayerCounters {
     pub hint_attached: u64,
     /// Hint interfaces detached (idle, or gone from the node).
     pub hint_detached: u64,
+    /// Links closed because the connection they ran over was lost and is back.
+    pub carrier_closed: u64,
+    /// Link requests made again because the one before got no answer.
+    pub dial_reasked: u64,
 }
 
 /// How long a record whose link the node has dropped is kept before the layer
@@ -1244,7 +1310,6 @@ impl RnsLink {
         named.set_accepts_links(true);
         let named_hash = *named.hash();
         node.register_destination(named);
-        let own = named_hash.into_bytes();
 
         let mut events = node
             .take_event_receiver()
@@ -1263,7 +1328,7 @@ impl RnsLink {
             hints: Mutex::new(HintIfaces::default()),
             static_tcp: config.bootstrap.clone(),
             state_dir: identity_dir(&config),
-            own,
+            own: named_hash.into_bytes(),
             named: named_hash,
             identity: identity.clone(),
             app_name: config.app_name.clone(),
@@ -1278,6 +1343,7 @@ impl RnsLink {
                 no_path: config.dial_timeout_no_path,
                 seek: config.path_seek_budget,
             },
+            dial_signs: tokio::sync::broadcast::channel(64).0,
             seeks: Mutex::new(PathSeeks::default()),
             limits,
             idle: config.idle_timeout,
@@ -1498,6 +1564,8 @@ impl RnsLink {
             direct_probed: c.direct_probed.load(Ordering::Relaxed),
             hint_attached: c.hint_attached.load(Ordering::Relaxed),
             hint_detached: c.hint_detached.load(Ordering::Relaxed),
+            carrier_closed: c.carrier_closed.load(Ordering::Relaxed),
+            dial_reasked: c.dial_reasked.load(Ordering::Relaxed),
         }
     }
 
@@ -1886,7 +1954,11 @@ impl Inner {
         while !self.node.has_path(hash) && Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        self.node.has_path(hash)
+        let held = self.node.has_path(hash);
+        if held {
+            lock(&self.seeks).answered(hash.as_bytes());
+        }
+        held
     }
 
     async fn dial(
@@ -1901,26 +1973,16 @@ impl Inner {
             .plan(identity_known, self.node.has_path(&hash))
         {
             DialPlan::Unreachable => return Err(LinkError::Unreachable),
-            DialPlan::Dial(t) => t,
+            DialPlan::Dial(t) => {
+                lock(&self.seeks).answered(&dest);
+                t
+            }
             DialPlan::SeekFirst => {
                 let found = self.seek_path(&hash).await;
                 self.dial_timeouts.after_seek(found)
             }
         };
-        let (node_link, established) = self
-            .node
-            .connect_awaited(&hash, key)
-            .await
-            .map_err(|e| layer("connect", e))?;
-        let connect_id = *node_link.link_id();
-        match tokio::time::timeout(timeout, established).await {
-            Err(_) => {
-                let _ = self.node.close_link(&connect_id).await;
-                return Err(LinkError::DialTimeout);
-            }
-            Ok(Err(e)) => return Err(layer("dial", e)),
-            Ok(Ok(())) => {}
-        }
+        let connect_id = self.ask_until_up(dest, key, timeout).await?;
         // An establishment retry can leave the link under a fresh wire id. The
         // record is made here, with what the dial knows, before any event.
         let wire_id = self.node.wire_link_id(&connect_id).unwrap_or(connect_id);
@@ -1946,9 +2008,84 @@ impl Inner {
         Ok(LinkHandle(h))
     }
 
+    /// Ask for the link until it is up or `timeout` is over: again after
+    /// [`REASK_FIRST`], twice as long after that, and on a sign that a request
+    /// gets through now. The link that came up; an earlier request's is closed.
+    async fn ask_until_up(
+        &self,
+        dest: [u8; 16],
+        key: &[u8; 32],
+        timeout: Duration,
+    ) -> Result<LinkId, LinkError> {
+        let hash = DestinationHash::new(dest);
+        let end = Instant::now() + timeout;
+        let mut wait = REASK_FIRST;
+        loop {
+            // Listening before the request goes out: no sign is missed.
+            let mut signs = self.dial_signs.subscribe();
+            let (node_link, established) = self
+                .node
+                .connect_awaited(&hash, key)
+                .await
+                .map_err(|e| layer("connect", e))?;
+            let id = *node_link.link_id();
+            let left = end.saturating_duration_since(Instant::now());
+            tokio::select! {
+                up = established => return match up {
+                    Ok(()) => Ok(id),
+                    Err(e) => Err(layer("dial", e)),
+                },
+                () = until_reask(&mut signs, dest, wait.min(left)) => {}
+            }
+            let _ = self.node.close_link(&id).await;
+            if Instant::now() >= end {
+                return Err(LinkError::DialTimeout);
+            }
+            self.counters.dial_reasked.fetch_add(1, Ordering::Relaxed);
+            wait = wait.saturating_mul(2);
+        }
+    }
+
+    /// A lost connection is back. Whoever carried this node's links at its far
+    /// end knows them no longer: it restarted, or took this for a new client.
+    /// Nothing said so, and each link was found dead only when something
+    /// written had waited for its answer in vain. They end here, and the
+    /// dialler hears of the connection after that, so it dials them at once.
+    async fn carrier_back(&self, interface: usize) {
+        let dead: Vec<(LinkId, LinkId)> = self
+            .node
+            .link_list()
+            .into_iter()
+            .filter(|l| l.interface_index == Some(interface))
+            .map(|l| (l.link_id, l.wire_link_id))
+            .collect();
+        for (id, wire) in dead {
+            let gone = {
+                let mut t = lock(&self.table);
+                t.remove(&id).or_else(|| t.remove(&wire))
+            };
+            let Some(h) = gone else {
+                continue;
+            };
+            self.stall.forget(id.as_bytes());
+            self.counters.carrier_closed.fetch_add(1, Ordering::Relaxed);
+            self.emit(LinkEvent::Closed {
+                link: LinkHandle(h),
+                reason: CloseReason::CarrierLost,
+            })
+            .await;
+            let _ = self.node.close_link(&id).await;
+        }
+        let _ = self.dial_signs.send(DialSign::Carrier);
+        self.emit(LinkEvent::CarrierBack).await;
+    }
+
     async fn handle(&self, ev: NodeEvent) {
         match ev {
             NodeEvent::AnnounceReceived { announce, .. } => {
+                let _ = self
+                    .dial_signs
+                    .send(DialSign::Heard(announce.destination_hash().into_bytes()));
                 self.emit(LinkEvent::Announce {
                     destination: announce.destination_hash().into_bytes(),
                     app_data: announce.app_data().to_vec(),
@@ -1996,6 +2133,10 @@ impl Inner {
             | NodeEvent::DirectLinkFailed { .. }
             | NodeEvent::DirectLinkLost { .. }
             | NodeEvent::DirectLinkProbed { .. }) => self.handle_direct(ev).await,
+            // Told of a connection that was lost, and of nothing new: a punched
+            // link moves onto an interface that has just come up, and must not
+            // end with it.
+            NodeEvent::InterfaceReconnected(i) => self.carrier_back(i).await,
             NodeEvent::ControlPlaneOverflow { .. } => {
                 // Control events were lost: a close may be among them. Look at
                 // every link now rather than at the next tick.

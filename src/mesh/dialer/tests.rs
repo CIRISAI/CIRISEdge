@@ -1026,6 +1026,66 @@ fn redials_of_young_links_stay_the_backoff_apart_whatever_their_life() {
     }
 }
 
+/// Would catch the seconds a message waited after a bootstrap server was back
+/// (#1214): dials to it had failed meanwhile, and the next one was put off for
+/// as long as after any other failure. The connection's return is acted on at
+/// once, without an announce of its own, and once per ten seconds: a server
+/// that comes and goes does not make a dial storm.
+#[test]
+fn a_connection_that_is_back_ends_the_wait_once_per_gap() {
+    let mut c = cfg();
+    c.prefer = vec![d(9)];
+    let mut x = Dialer::new(d(1), c);
+    x.on(DialEvent::Start { now_ms: 0 });
+    for t in 1..=5 {
+        x.on(fail(9, t));
+    }
+    x.on(attr(3, 77, true, 6));
+    assert!(
+        dials(&x.on(DialEvent::Tick { now_ms: 7 })).is_empty(),
+        "it waits"
+    );
+    let a = x.on(DialEvent::CarrierBack { now_ms: 8 });
+    assert_eq!(dials(&a), vec![d(9)], "and the one with a link is let be");
+    assert_eq!(announces(&a), 0);
+    x.on(fail(9, 9));
+    for t in 10..200 {
+        assert!(dials(&x.on(DialEvent::CarrierBack { now_ms: t })).is_empty());
+    }
+    let a = x.on(DialEvent::CarrierBack { now_ms: 10_008 });
+    assert_eq!(dials(&a), vec![d(9)]);
+    // Suspended, nothing is dialled.
+    x.on(fail(9, 10_009));
+    x.on(DialEvent::Suspend { now_ms: 10_010 });
+    assert!(dials(&x.on(DialEvent::CarrierBack { now_ms: 30_000 })).is_empty());
+}
+
+/// Would catch a second's wait after a server restarted (CIRISEdge#1214): the
+/// links that ran through it end when the connection is back, a moment after
+/// that is told, and each was redialled after the base delay, as if its peer
+/// had gone.
+#[test]
+fn a_link_that_ends_with_its_lost_connection_is_redialled_at_once() {
+    let mut c = cfg();
+    c.prefer = vec![d(3)];
+    let mut x = Dialer::new(d(1), c);
+    x.on(DialEvent::Start { now_ms: 0 });
+    x.on(attr(3, 77, true, 6));
+    x.on(DialEvent::CarrierBack { now_ms: 30_000 });
+    let a = x.on(DialEvent::LinkClosed {
+        link: LinkHandle(77),
+        now_ms: 30_050,
+    });
+    assert_eq!(dials(&a), vec![d(3)]);
+    // One that ends later is an ordinary close: it waits.
+    x.on(attr(3, 78, true, 30_100));
+    let a = x.on(DialEvent::LinkClosed {
+        link: LinkHandle(78),
+        now_ms: 40_000,
+    });
+    assert!(dials(&a).is_empty());
+}
+
 /// H3 test 7, property `NetworkChangeRedialsOncePerGap` (and
 /// `BackoffNotBypassed` for announces): a network change announces at once
 /// inside the announce gap and clears every backoff of a peer with no link;

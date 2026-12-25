@@ -73,8 +73,9 @@
 //!    inside the gap coalesce into one announce at the gap's end. A
 //!    [`DialEvent::NetworkChanged`] is its own event: it announces at once
 //!    (inside the gap) and clears the backoff of every peer with no link, at
-//!    most once per `network_min_gap_ms`. Hearing an announce never clears a
-//!    pending delay.
+//!    most once per `network_min_gap_ms`. A connection that was lost and is
+//!    back ([`DialEvent::CarrierBack`]) clears the backoff under the same gap.
+//!    Hearing an announce never clears a pending delay.
 //! 6. **Bounded memory.** At most `seen_cap` non-preferred destinations are
 //!    remembered. The least recently touched, not wanted, entry with no link
 //!    and no dial goes first. A flood from one destination is one entry.
@@ -156,6 +157,10 @@ pub const GIVEN_UP: &str = "mesh_dial_given_up";
 pub const SEEN_EVICTED: &str = "mesh_dial_seen_evicted";
 /// An announce not remembered: every entry was busy.
 pub const SEEN_FULL: &str = "mesh_dial_seen_full";
+
+/// How long after a lost connection is back a link's end is taken to be that
+/// connection's.
+const CARRIER_CLOSES_MS: u64 = 1_000;
 
 /// Consecutive failures after which a non-preferred destination is dropped.
 /// Count: an announce came due while the load ladder holds announcing off
@@ -389,6 +394,15 @@ pub enum DialEvent {
         /// Now.
         now_ms: u64,
     },
+    /// A connection of this node to another had been lost and is back (a
+    /// server that restarted). What could not be reached meanwhile may be now:
+    /// the backoff of every peer with no link is cleared, under the same gap
+    /// as [`Self::NetworkChanged`]. Nothing is announced here; the transport
+    /// announces on the connection itself.
+    CarrierBack {
+        /// Now.
+        now_ms: u64,
+    },
     /// The links of the old network were closed, and the connections are made
     /// anew. As [`Self::NetworkChanged`], with no gap of its own: the node asks
     /// at most once per such gap, and a wake just before must not swallow it.
@@ -569,6 +583,9 @@ pub struct Dialer {
     next_periodic: Option<u64>,
     last_announce: Option<u64>,
     last_network: Option<u64>,
+    /// When a lost connection was last back and cleared the backoffs. The
+    /// links it ended may be told a moment later.
+    carrier_at: Option<u64>,
     change_pending: bool,
     /// Suspended: no dial, no announce, no timer.
     parked: bool,
@@ -611,6 +628,7 @@ impl Dialer {
             next_periodic: None,
             last_announce: None,
             last_network: None,
+            carrier_at: None,
             change_pending: false,
             parked: false,
             shed_announce: false,
@@ -766,6 +784,19 @@ impl Dialer {
                     .is_none_or(|l| now_ms >= l.saturating_add(gap))
                 {
                     self.network_changed(&mut out);
+                }
+            }
+            DialEvent::CarrierBack { now_ms } => {
+                self.now = now_ms;
+                let gap = self.cfg.network_min_gap_ms;
+                if !self.parked
+                    && self
+                        .last_network
+                        .is_none_or(|l| now_ms >= l.saturating_add(gap))
+                {
+                    self.last_network = Some(now_ms);
+                    self.carrier_at = Some(now_ms);
+                    self.try_all_now();
                 }
             }
             DialEvent::NetworkMoved { now_ms } => {
@@ -1357,7 +1388,16 @@ impl Dialer {
             return;
         }
         let now = self.now;
-        if clean || now.saturating_sub(since) >= self.cfg.stable_ms {
+        if self
+            .carrier_at
+            .is_some_and(|at| now.saturating_sub(at) < CARRIER_CLOSES_MS)
+        {
+            // It ended with its connection, which is back: dialled at once.
+            if let Some(p) = self.peers.get_mut(&dest) {
+                p.fails = 0;
+                p.next_try = now;
+            }
+        } else if clean || now.saturating_sub(since) >= self.cfg.stable_ms {
             // It stayed up: forgive, and redial after the base delay.
             let delay = self.backoff(0);
             if let Some(p) = self.peers.get_mut(&dest) {
@@ -1379,6 +1419,11 @@ impl Dialer {
         if self.started {
             self.announce_gated(out);
         }
+        self.try_all_now();
+    }
+
+    /// Clear the backoff of every peer with no link and no dial.
+    fn try_all_now(&mut self) {
         let now = self.now;
         for (d, p) in &mut self.peers {
             if *d == self.own || p.linked > 0 || p.raw || p.in_flight {

@@ -1,6 +1,6 @@
 [package]
 name = "ciris-edge"
-version = "47.7.1"
+version = "47.8.0"
 edition = "2021"
 rust-version = "1.92"
 authors = ["Eric Moore <mooreericnyc@gmail.com>"]
@@ -82,8 +82,8 @@ parking_lot = "0.12"
 rand = { version = "0.8", default-features = false, features = ["std", "std_rng"] }
 rand_chacha = { version = "0.3", default-features = false, features = ["std"] }
 # Reticulum, via Leviculum.
-leviculum-core ={ git = "https://github.com/CIRISAI/leviculum", tag = "v0.35.0+ciris.5", version = "0.35", optional = true }
-leviculum-std  = { git = "https://github.com/CIRISAI/leviculum", tag = "v0.35.0+ciris.5", version = "0.35", optional = true }
+leviculum-core ={ git = "https://github.com/CIRISAI/leviculum", tag = "v0.35.0+ciris.6", version = "0.35", optional = true }
+leviculum-std  = { git = "https://github.com/CIRISAI/leviculum", tag = "v0.35.0+ciris.6", version = "0.35", optional = true }
 
 [features]
 default = ["rooms-mls"]

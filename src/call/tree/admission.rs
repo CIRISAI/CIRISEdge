@@ -86,8 +86,8 @@ use sha2::{Digest, Sha256};
 use super::decision_log::{DecisionKind, DecisionLog};
 use super::path_meter::EgressWindow;
 use super::{
-    AdmitDecision, ControllerConfig, JitterSource, Offer, PeerRef, RefuseReason, Role,
-    SubscribeRequest,
+    renumber_keys, AdmitDecision, ControllerConfig, JitterSource, Offer, PeerRef, RefuseReason,
+    Role, SubscribeRequest,
 };
 
 /// One ledger entry.
@@ -298,6 +298,65 @@ impl<P: PeerRef> Admission<P> {
     /// legs on epoch roll); it stops new admissions.
     pub fn set_members(&mut self, members: impl IntoIterator<Item = P>) {
         self.members = members.into_iter().collect();
+    }
+
+    /// Every member's name changed: each entry follows its member (`to`), and
+    /// one whose member has no new name goes with it. Nothing else moves: the
+    /// children stay this forwarder's children.
+    // Every field is named, so that a new one has to be placed here.
+    pub(super) fn renumber(&mut self, to: &impl Fn(&P) -> Option<P>) {
+        let Self {
+            me,
+            preempted,
+            ledger,
+            ancestry,
+            members,
+            draining,
+            spared,
+            shed_at,
+            cfg: _,
+            is_root: _,
+            advertised_bps: _,
+            ceiling_bps: _,
+            ceiling_stale_ms: _,
+            last_congested_ms: _,
+            floor_bps: _,
+            probe_bps: _,
+            clean_streak: _,
+            demand: _,
+            over_claim_flagged: _,
+            order: _,
+            depth: _,
+            upstream_healthy: _,
+            upstream_latency_ms: _,
+            kind: _,
+            class: _,
+            admit_closed: _,
+            external_committed: _,
+            external_relay_committed: _,
+            probe_hold_until_ms: _,
+            slow_start: _,
+            probe_backoff: _,
+            probe_fails: _,
+            probe_event: _,
+            probe_ttf_ms: _,
+            shed_on_verdict_only: _,
+            demand_at_ms: _,
+            shed_rank: _,
+            drained_since_ms: _,
+            last_drain_step_ms: _,
+            reopen_steps: _,
+        } = self;
+        if let Some(m) = to(me) {
+            *me = m;
+        }
+        *preempted = preempted.iter().filter_map(to).collect();
+        renumber_keys(ledger, to);
+        *ancestry = ancestry.iter().filter_map(to).collect();
+        *members = members.iter().filter_map(to).collect();
+        renumber_keys(draining, to);
+        *spared = spared.as_ref().and_then(to);
+        renumber_keys(shed_at, to);
     }
 
     /// Whether `p` is in the roster.

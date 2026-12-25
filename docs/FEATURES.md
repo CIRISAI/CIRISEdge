@@ -1,4 +1,9 @@
-# CIRIS Edge 47.7.1: the features it has, and where each stands
+# CIRIS Edge 47.8.0: the features it has, and where each stands
+
+**47.8.0** is 47.7.1 on leviculum 0.35.0+ciris.6: a message and its text arrive together or the text
+follows within seconds (#1230), a refused row is not given up (#1231), a call goes on when the room
+changes (#1235), a session always sends what it has ready (#1227), and new rows go ahead of a long
+walk (#1213).
 
 **47.7.1** is 47.7.0 on leviculum 0.35.0+ciris.5: a pair behind a router whose ports step without a
 pattern goes direct on the first try, and a wrong guess is tried again soon.
@@ -131,13 +136,13 @@ Each feature gives its module path and one test that witnesses it.
 
 | # | Group | Features | DRIVEN | BUILT | ABSENT |
 |---|---|---|---|---|---|
-| 1 | Links and transport | 19 | 17 | 1 | 1 |
+| 1 | Links and transport | 20 | 18 | 1 | 1 |
 | 2 | Link security | 9 | 9 | 0 | 0 |
 | 3 | First contact and device join | 8 | 6 | 0 | 2 |
-| 4 | Rows: carriage and replication | 13 | 12 | 0 | 1 |
+| 4 | Rows: carriage and replication | 15 | 14 | 0 | 1 |
 | 5 | Rooms and chat keys | 5 | 3 | 1 | 1 |
 | 6 | Sealed envelopes and the mailbox | 3 | 3 | 0 | 0 |
-| 7 | Calls | 9 | 8 | 0 | 1 |
+| 7 | Calls | 10 | 9 | 0 | 1 |
 | 8 | Traffic shaping and privacy | 8 | 6 | 0 | 2 |
 | 9 | NAT traversal and direct links | 2 | 1 | 1 | 0 |
 | 10 | Files and large content | 4 | 3 | 0 | 1 |
@@ -147,7 +152,7 @@ Each feature gives its module path and one test that witnesses it.
 | 14 | Telemetry | 6 | 3 | 0 | 3 |
 | 15 | Host API | 4 | 1 | 0 | 3 |
 | 16 | Tools | 3 | 0 | 0 | 3 |
-| | **All** | **104** | **79** | **4** | **21** |
+| | **All** | **108** | **83** | **4** | **21** |
 
 "DRIVEN" here includes "DRIVEN when configured" and "DRIVEN when enabled".
 
@@ -190,6 +195,7 @@ feature `transport-reticulum`. There is no per-interface feature and no packet-r
 | 1.17 | Suspend and resume (the carried 46 core) | BUILT | `src/transport/lifecycle.rs` | `a_guarded_send_is_refused_and_an_in_flight_one_cancelled` |
 | 1.18 | Forward admission and roster-relay ordering | ABSENT | | |
 | 1.19 | A dial that cannot key is named and held (47.0.1): a bring-up deadline names its cause at each end whoever closes first (`mesh_peer_handshake_timeout_no_route`, `_dialler_silent`); a destination whose dial ended with no anchor is not redialled on a timer, only by an announce heard after a delay of 60 s doubling to 1 h, or at once when the host asks, a route or key record for it lands, or a link to it is attributed (`mesh_node_dial_held_no_anchor`, `mesh_node_dial_held_released`); debug lines say why a dial started, with no destination, address or key | DRIVEN | `src/mesh/dialer.rs`, `src/mesh/peer.rs`, `src/mesh/node.rs` | `node_a_held_stranger_is_dialled_again_only_by_an_announce_after_its_delay`, `node_a_cause_is_counted_when_the_far_end_closes_first`, `node_first_contact_with_an_announced_node_keys_and_holds_nothing` |
+| 1.20 | After a lost connection: the links that ran over it end at both ends when it is back and are dialled at once; a dial that waits asks again after 4, 8 and 16 s, when the connection is back and when the peer is heard (CIRISEdge#1214) | DRIVEN | `src/mesh/rns.rs`, `src/mesh/dialer.rs` | `node_two_nodes_are_together_again_soon_after_the_server_between_them_restarts`, `a_link_that_ends_with_its_lost_connection_is_redialled_at_once`, `node_a_direct_link_stays_when_its_path_is_new_and_when_the_server_restarts` |
 
 ## 2. Link security
 
@@ -239,6 +245,8 @@ the runtime (see Known limits).
 | 4.11 | Three nodes converge; a dropped link is redialled; crossed dials leave one live replication session per end | DRIVEN | `src/mesh/node.rs` | `node_three_nodes_rows_audiences_and_held_rows_converge_without_refusals`, `node_crossed_dials_leave_one_live_session_per_end_and_rows_cross` |
 | 4.12 | Replication back-pressure | DRIVEN | `src/mesh/replicate.rs` | `with_in_flight_capped_at_two_and_fifty_rows_all_arrive_and_never_more_than_two_fly` |
 | 4.13 | Replication by request, required first, no superseded rows unasked (CIRISEdge#1041) | ABSENT | | |
+| 4.14 | A row and its content stay together: a row is not served while its content is being stored, content whose sender cannot be judged yet waits and is offered to the store again, and missing content is asked for after 3 s and 15 s and on each new session (CIRISEdge#1230) | DRIVEN | `src/store_port/persist.rs`, `src/mesh/late_reader.rs` | `a_row_is_not_passed_on_before_its_content_is_stored`, `content_that_came_before_the_room_could_be_read_is_kept_once_it_can`, `a_new_link_asks_at_once_for_what_was_tried_in_vain` |
+| 4.15 | A refused row is asked for again after a store change, in gaps that double up to half an hour (CIRISEdge#1231) | DRIVEN | `src/mesh/replicate.rs` | `a_row_refused_until_a_later_one_lands_is_taken_however_often_the_store_changes`, `a_row_never_taken_is_asked_for_a_few_times_an_hour_at_most` |
 
 ## 5. Rooms and chat keys
 
@@ -275,6 +283,7 @@ witness exercises it; its witnesses are the wire's own tests.
 | 7.7 | The egress budget and the per-link pacer (`pacer_stats`) | DRIVEN | `src/mesh/budget.rs`, `src/mesh/pace.rs`, `src/mesh/wire/pacer.rs` | `node_a_claimed_link_is_paced_under_its_claim_and_an_unclaimed_one_is_not_held_before_measurement` |
 | 7.8 | Delivery acknowledgements and the accountable profile | ABSENT | | |
 | 7.9 | A call on its own unshaped media link beside a shaped identity link; refused at open for a stranger; never falls back onto shaped frames | DRIVEN when configured | `src/mesh/planes.rs`, `src/mesh/node.rs`, `src/mesh/wire/call.rs` | `node_a_call_rides_its_own_media_link_beside_a_shaped_identity_link`, `node_a_failed_bulk_dial_never_falls_back_onto_shaped_frames` |
+| 7.10 | A call goes on when the room changes: the tree follows the members to their new numbers, and a listener its only source sends nothing asks it again after 2 s, then in doubling gaps up to 32 s (CIRISEdge#1235) | DRIVEN when configured | `src/call/core.rs`, `src/call/tree/room.rs`, `src/call/tree/selector.rs` | `a_member_that_leaves_does_not_silence_the_two_that_stay`, `a_member_that_joins_does_not_silence_the_two_that_talk`, `a_listener_its_only_source_forgot_is_heard_again_in_seconds` |
 
 ## 8. Traffic shaping and privacy
 

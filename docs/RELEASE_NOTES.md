@@ -1,5 +1,78 @@
 # CIRISEdge Release Notes
 
+# v47.8.0: messages arrive whole, and a new device gets everything
+
+**A message and its text.** A chat message travels as a row with its text beside it. The two could part in
+three ways, and then a message showed two to three minutes late, or as one that cannot be read.
+A device that had just stored the row passed it on before the text was stored too. A device that had
+just joined a room got the text before it could tell that the sender belongs to the room, and dropped
+it. And the one quick repeat could go into a link that was being replaced. Now a row is passed on only
+with its text, a text whose sender cannot be judged yet waits on the device and is kept as soon as the
+room can be read, and what is still missing is asked for again within seconds and on every new link
+(#1230).
+
+**A second device on a slow line.** While a device joins, rows arrive before the ones they depend on and
+are refused at first. Edge asked again three times, and on a slow line that was over before the
+deciding row came: the new device had the chats and never the contact. There is no such limit now;
+the gaps between two asks grow instead (#1231). And rows a peer may have only from now on are offered
+to it at once after a change of link, where it could take ten minutes (#1229).
+
+**A session that went silent.** A cure in 47.7.0 let a peer's requests go before a session's own answers.
+When they came faster than the store could answer, no answer ever left: the peer asked again, and
+that kept it so. What is ready goes out first now, and neither side can hold up the other for good.
+The order is checked in a small model as well (#1227).
+
+**New messages first.** After a long absence a device catches up on its history. What is written meanwhile
+goes ahead of that (#1213). A server that is full no longer fetches again what it has just put
+back (#1222).
+
+**Calls.** When somebody left the room during a call, one of the two who stayed could stop hearing the
+other ten seconds later, for the rest of the call, and nothing said why. A member's number in a call is
+its place in the room; when it moved, each device made its picture of the call anew and forgot whom it
+was sending to. It keeps that now, and a listener that gets nothing asks again within two seconds. The
+same held for somebody joining (#1235). The devices that stayed also nearly always decided a leave
+twice, because they waited half a second for a decision that takes up to four to arrive. They wait
+three now (#1212). And a call's own messages no longer stand behind files on the same direct link
+(#1228).
+
+**A server that restarts.** Its users' devices are connected again after about half a second, where it took
+five (leviculum 0.35.0+ciris.6). Two people with no other way between them had a link through it that
+was gone, and neither end knew: each found out when something it wrote got stuck, and what was written
+meanwhile could wait for the next routine repeat, half a minute later. Now both ends drop such a link
+as soon as they are connected again and dial anew (#1214). A message sent at that moment was read
+within 3.2 s in 16 of 16 restarts; before, it took 4.6 to 43 s. If the server goes away again within ten
+seconds, the devices wait about 5 s before they try it again, and the message takes 6 to 8 s.
+
+**A direct link that one end closes.** The other end was not told: the notice was lost with the path, and
+that end went on sending into the closed link for ten seconds and more. After a restart, where both ends
+dial at once and one of the two links is closed, a first message now and then took 12 s and more. The notice
+now goes out before the path does, and once more through the server (#1030, leviculum 0.35.0+ciris.6).
+With such a link the known way to the other was gone too, and a node was not let ask for it again for
+twenty seconds after it had last asked, though that had been answered. Now it asks at once. And of two
+links to one peer over a direct path, the one that is kept keeps the path as well (#1214).
+
+**Measured** with a ciris-server build on each:
+
+| | 47.7.1 | 47.8.0 |
+|---|---|---|
+| A new device over a line of 200 kbit/s lists the contact | 5 of 11 rounds | 10 of 10 |
+| The same over a mobile line, slowest device | 7 s | 3.6 s |
+| Messages written as a new device joins are on all four devices, text included | 15 of 16 rounds | 16 of 16, in 3 to 4 s |
+| The server between two people restarts, no direct link: a message sent at that moment is read after | 4.6 to 43 s, 16 restarts | 2.1 to 2.5 s, 8 restarts |
+| One of two in a home network restarts: the first message to them is read after | 20 of 60 over 5 s, nine of them 33 to 42 | 7 of 30 over 5 s, longest 5.6 (#1243) |
+| The app is killed and starts again: starts whose first message takes more than 5 s | 0 of 80 | 0 of 128 |
+| A call on slow and ordinary lines rings | 12 of 12 (slow) | 48 of 48, after 3 to 4 s |
+| While a direct link stands, media the server carries in a call | not measured | none |
+
+Not measured on a running server yet: a full server. That rests on the tests of this repository.
+
+**Known.** Where one of two has a line of its own to the other, as in a home network, the first message
+after a restart can take five to six seconds (#1243). A direct link can be given up on a slow line because a
+packet comes late (leviculum#131). When the line becomes much slower during a call, the sound can stop until
+it is fast again (#1244). All three are in 47.7.1 as well.
+
+persist v63.4.2 and CIRISVerify v26.1.0 are unchanged; no wire change.
+
 # v47.7.1: a direct link on the first try behind a router without a pattern
 
 A home router that gives every destination a new port, close to the last one, could look predictable by

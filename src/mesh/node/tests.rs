@@ -3419,11 +3419,12 @@ async fn a_member_fetches_a_set_over_16_kib_on_the_bulk_link_and_the_store_keeps
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
-/// Would catch a refused presenter asked again: the presenter is outside the
-/// row's audience at the requester, the store refuses the set, and the same
-/// peer is not asked for that row again.
+/// Would catch the one holder of a chat struck off for good (#1230): the
+/// store cannot see yet that the holder is in the row's audience, so it keeps
+/// nothing. That is a wait, not a refusal. The holder is asked again, and
+/// what it sends is kept once its place in the room is known.
 #[tokio::test]
-async fn a_fetched_set_from_a_presenter_outside_the_audience_is_refused_and_not_retried() {
+async fn a_fetched_set_whose_sender_cannot_be_judged_yet_is_asked_for_again() {
     let (a, b, ma, mb) = disclosure_pair().await;
     let row = row_with_set(&a, &b, big_set()).await;
     b.store.set_audience(
@@ -3431,19 +3432,27 @@ async fn a_fetched_set_from_a_presenter_outside_the_audience_is_refused_and_not_
         Audience::Keys(BTreeSet::from([PeerRef::new("urn:somebody-else")])),
     );
     assert_eq!(mb.fetch_disclosures(row).await, 1);
-    eventually("the set is refused", || async {
-        totals(&mb, "mesh_disclosure_set_refused") == 1
+    eventually("the set waits", || async {
+        totals(&mb, "mesh_disclosure_set_waits") == 1
     })
     .await;
-    assert_eq!(b.store.disclosures_of(&row), None);
-    assert_eq!(mb.fetch_disclosures(row).await, 0, "not asked again");
-    assert_eq!(totals(&mb, "mesh_disclosure_fetch_sent"), 1);
+    assert_eq!(b.store.disclosures_of(&row), None, "nothing is kept yet");
+    assert_eq!(totals(&mb, "mesh_disclosure_set_refused"), 0);
+    b.store
+        .set_audience(row, Audience::Keys(BTreeSet::from([a.me.clone()])));
+    assert_eq!(mb.fetch_disclosures(row).await, 1, "asked again");
+    eventually("the set is kept", || async {
+        totals(&mb, "mesh_disclosure_set_kept") == 1
+    })
+    .await;
+    assert_eq!(b.store.disclosures_of(&row), Some(big_set()));
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
-/// Would catch a set kept under a tombstone: the store says erased, nothing is
-/// kept and the refusal is counted.
+/// Would catch a set kept under a tombstone, and its sender asked again: the
+/// store says erased, nothing is kept, the refusal is counted, and the same
+/// peer is not asked for that row again.
 #[tokio::test]
 async fn a_fetched_set_under_a_tombstone_is_not_kept() {
     let (a, b, ma, mb) = disclosure_pair().await;
@@ -3456,6 +3465,8 @@ async fn a_fetched_set_under_a_tombstone_is_not_kept() {
     .await;
     assert_eq!(b.store.disclosures_of(&row), None);
     assert_eq!(totals(&mb, "mesh_disclosure_set_kept"), 0);
+    assert_eq!(mb.fetch_disclosures(row).await, 0, "not asked again");
+    assert_eq!(totals(&mb, "mesh_disclosure_fetch_sent"), 1);
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }

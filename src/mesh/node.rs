@@ -171,6 +171,8 @@ const REPLICATION_REFUSALS: &[&str] = &[
     super::replicate::TOKEN_SERVE_OVERFLOW,
     super::replicate::TOKEN_SERVE_TOO_LARGE,
 ];
+/// Count: a connection of this node to another had been lost and is back.
+pub const TOKEN_CARRIER_BACK: &str = "mesh_node_carrier_back";
 /// Count: a link was attributed and the dial policy ordered it closed, so no
 /// replication session was started on it.
 pub const TOKEN_REPL_SKIPPED: &str = "mesh_node_repl_skipped";
@@ -268,6 +270,9 @@ pub const BULK_REPL_LIVE: bool = true;
 /// Frames a bulk link may hold for its replication session before the link
 /// task waits.
 const BULK_INBOUND: usize = 64;
+/// Replication frames a bulk link's task holds for a bulk session that is
+/// behind, so that a call's messages on the same link do not wait for it.
+const BULK_HELD_MAX: usize = 256;
 /// A bulk replication session started on a bulk link.
 pub const TOKEN_BULK_REPL_STARTED: &str = "mesh_bulk_repl_started";
 /// Rows the bulk session served (they crossed the bulk link, not the shaped one).
@@ -915,6 +920,8 @@ struct Shared {
     media_wake: tokio::sync::Notify,
     /// Bumped when a newer media link takes over from an older one.
     media_moved: watch::Sender<u64>,
+    /// Bumped each time a replication session with a peer starts.
+    session_came: watch::Sender<u64>,
     stash: Mutex<HashMap<LinkHandle, Stashed>>,
     blob: OnceLock<Arc<BlobWire>>,
     blobs: OnceLock<Blobs>,
@@ -1435,6 +1442,7 @@ impl Mesh {
             media_state: Mutex::new(MediaState::default()),
             media_wake: tokio::sync::Notify::new(),
             media_moved: watch::channel(0).0,
+            session_came: watch::channel(0).0,
             stash: Mutex::new(HashMap::new()),
             blob: OnceLock::new(),
             blobs: OnceLock::new(),
@@ -1644,6 +1652,7 @@ impl Mesh {
             sh.spawn(super::late_reader::run(
                 reader,
                 wakes,
+                sh.session_came.subscribe(),
                 sh.life.quiet.subscribe(),
                 sd,
             ));
@@ -1982,6 +1991,12 @@ async fn dial_loop(
                     destination,
                     now_ms: sh.clock.now_ms(),
                 }),
+                LinkNote::CarrierBack => {
+                    sh.rec.count(TOKEN_CARRIER_BACK, Scope::Node);
+                    dialer.on(DialEvent::CarrierBack {
+                        now_ms: sh.clock.now_ms(),
+                    })
+                }
                 LinkNote::RawClosed { destination } => dialer.on(DialEvent::RawLinkClosed {
                     destination,
                     now_ms: sh.clock.now_ms(),
@@ -4874,6 +4889,8 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
     let mut attributed = false;
     let mut state_open = true;
     let mut bulk_tx: Option<mpsc::Sender<Frame>> = None;
+    // Frames for the bulk session while its queue is full, in their order.
+    let mut bulk_held: std::collections::VecDeque<Frame> = std::collections::VecDeque::new();
     let mut bulk_peer: Option<PeerRef> = None;
     let mut agreed_rx = sh.agreed_tx.subscribe();
     let mut agreed_open = true;
@@ -5047,7 +5064,20 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                     if matches!(cur, LinkState::Closed { .. }) { break }
                 }
             }
-            inb = frames_in.recv() => match inb {
+            // The bulk session has room for the oldest frame held for it.
+            room = async {
+                match &bulk_tx {
+                    Some(tx) => tx.clone().reserve_owned().await.ok(),
+                    None => None,
+                }
+            }, if !bulk_held.is_empty() => match (room, bulk_held.pop_front()) {
+                (Some(room), Some(f)) => {
+                    room.send(f);
+                }
+                // The session is gone: nobody takes what was held for it.
+                _ => bulk_held.clear(),
+            },
+            inb = frames_in.recv(), if bulk_held.len() < BULK_HELD_MAX => match inb {
                 None => break,
                 Some(Inbound { frame: Frame::Call { bytes }, .. }) => match sh.call.get() {
                     Some(c) => c.on_call_frame(link, &bytes),
@@ -5058,10 +5088,14 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                     ..
                 }) => match &bulk_tx {
                     // Replication frames go to the bulk session, and only
-                    // once the far end has said it carries them.
-                    Some(tx) => {
-                        let _ = tx.send(f).await;
-                    }
+                    // once the far end has said it carries them. A session
+                    // that is behind holds up no call: what does not fit is
+                    // held here, and the link's other frames go on.
+                    Some(tx) if bulk_held.is_empty() => match tx.try_send(f) {
+                        Err(mpsc::error::TrySendError::Full(f)) => bulk_held.push_back(f),
+                        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                    },
+                    Some(_) => bulk_held.push_back(f),
                     None => sh.rec.refused(
                         super::peer::TOKEN_MEDIA_PLANE_FRAME,
                         Scope::Link(link),
@@ -5664,6 +5698,7 @@ fn spawn_session(
         },
         Scope::Peer(peer.clone()),
     );
+    sh.session_came.send_modify(|n| *n = n.wrapping_add(1));
     if !bulk {
         *sh.repl_links
             .lock()
@@ -6655,35 +6690,33 @@ fn pairing_act(sh: &Arc<Shared>, events: Vec<PairingEvent>, mut fresh: Option<In
 
 /// The keyed identity link to `target` a request goes out on: an attributed
 /// one first, then the lowest handle.
-#[allow(clippy::type_complexity)]
 fn keyed_link_in(
     sh: &Shared,
     target: &[u8; 16],
-) -> Option<(
-    LinkHandle,
-    mpsc::Sender<Frame>,
-    watch::Receiver<Option<[u8; 32]>>,
-)> {
+) -> Option<(LinkHandle, mpsc::Sender<Frame>, [u8; 32])> {
     let g = sh.lock();
-    let mut best: Option<(LinkHandle, bool)> = None;
+    let mut best: Option<(LinkHandle, bool, [u8; 32])> = None;
     for (h, i) in &g.links {
         if i.destination.as_ref() != Some(target) || i.plane != 0 {
             continue;
         }
+        // A link that closes loses its transcript before it leaves the table:
+        // nothing can be proven over it, and another may be up already.
+        let Some(transcript) = *i.transcript.borrow() else {
+            continue;
+        };
         let attributed = matches!(i.state, LinkState::Attributed { .. });
         let better = match &best {
             None => true,
-            Some((bh, ba)) => (attributed, std::cmp::Reverse(h.0)) > (*ba, std::cmp::Reverse(bh.0)),
+            Some((bh, ba, _)) => {
+                (attributed, std::cmp::Reverse(h.0)) > (*ba, std::cmp::Reverse(bh.0))
+            }
         };
         if better {
-            best = Some((*h, attributed));
+            best = Some((*h, attributed, transcript));
         }
     }
-    best.and_then(|(h, _)| {
-        g.links
-            .get(&h)
-            .map(|i| (h, i.out.clone(), i.transcript.clone()))
-    })
+    best.and_then(|(h, _, t)| g.links.get(&h).map(|i| (h, i.out.clone(), t)))
 }
 
 /// The 32-byte key thumbprint inside an identity reference
@@ -6705,11 +6738,7 @@ impl MeshHandle {
     fn keyed_link_to(
         &self,
         target: &[u8; 16],
-    ) -> Option<(
-        LinkHandle,
-        mpsc::Sender<Frame>,
-        watch::Receiver<Option<[u8; 32]>>,
-    )> {
+    ) -> Option<(LinkHandle, mpsc::Sender<Frame>, [u8; 32])> {
         keyed_link_in(&self.sh, target)
     }
 
@@ -7043,9 +7072,9 @@ impl MeshHandle {
         let named = via.and_then(|l| {
             let l = self.current_link(l)?;
             let g = sh.lock();
-            g.links
-                .get(&l)
-                .map(|i| (l, i.out.clone(), i.transcript.clone()))
+            let i = g.links.get(&l)?;
+            let transcript = (*i.transcript.borrow())?;
+            Some((l, i.out.clone(), transcript))
         });
         if via.is_some() && named.is_none() {
             return Err(MeshError::NoLink);
@@ -7058,22 +7087,23 @@ impl MeshHandle {
                 }
                 (h, out, tr)
             } else {
-                let handle = tokio::time::timeout_at(deadline, dial_keyed(sh, target))
+                let dialled = tokio::time::timeout_at(deadline, dial_keyed(sh, target))
                     .await
-                    .map_err(|_| MeshError::NoLink)?
-                    .map_err(MeshError::Dial)?;
-                *opened = Some(handle);
+                    .map_err(|_| MeshError::NoLink)?;
+                *opened = dialled.as_ref().ok().copied();
+                // Any keyed link to the target will do, not only the one just
+                // dialled: where both ends dial at once one of the two links
+                // is folded into the other, and waiting for that one would
+                // last until the deadline.
                 loop {
-                    let found = sh
-                        .lock()
-                        .links
-                        .get(&handle)
-                        .map(|i| (i.out.clone(), i.transcript.clone()));
-                    if let Some((o, t)) = found {
+                    if let Some((h, o, t)) = self.keyed_link_to(&target) {
                         if kind == JOIN_REQUEST_KIND {
-                            show_pairing_code(sh, handle);
+                            show_pairing_code(sh, h);
                         }
-                        break (handle, o, t);
+                        break (h, o, t);
+                    }
+                    if let Err(e) = dialled {
+                        return Err(MeshError::Dial(e));
                     }
                     if sh.is_shutdown() {
                         return Err(MeshError::Shutdown);
@@ -7088,9 +7118,6 @@ impl MeshHandle {
         rand::rngs::OsRng.fill_bytes(&mut id);
         let now = sh.clock.now_ms();
         let (tx, rx) = oneshot::channel();
-        let Some(transcript) = *transcript.borrow() else {
-            return Err(MeshError::NoLink);
-        };
         // Signed under no lock: a hardware signer may take its time, and the
         // node does not wait on it.
         let frame = super::request::PendingRequests::signed_again(
@@ -7221,6 +7248,36 @@ impl MeshHandle {
     /// Remove the host's verdict for `scope`.
     pub fn clear_gate(&self, scope: &Scope) {
         self.sh.rec.clear_gate(scope);
+    }
+
+    /// Tests: what each link's sender still holds, and its rate.
+    #[cfg(test)]
+    pub(crate) fn sending(&self) -> String {
+        use super::budget::Class;
+        let links: Vec<(LinkHandle, u8, String)> = self
+            .sh
+            .lock()
+            .links
+            .iter()
+            .map(|(h, i)| (*h, i.plane, format!("{:?}", i.state)))
+            .collect();
+        let p = self
+            .sh
+            .pacers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let each: Vec<String> = links
+            .iter()
+            .map(|(h, plane, state)| {
+                format!(
+                    "{h:?} plane {plane} {state}: rate {:?} bulk {} blob {}",
+                    p.rate_bps(*h),
+                    p.queued(*h, Class::Bulk),
+                    p.queued(*h, Class::Blob)
+                )
+            })
+            .collect();
+        format!("{each:?} {:?}", p.stats())
     }
 
     /// Tests: how many times the node's change wake has fired.

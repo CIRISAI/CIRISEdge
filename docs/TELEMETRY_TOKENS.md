@@ -309,6 +309,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_admit_unattributed_ttl` | `src/mesh/admit.rs` |
 | `mesh_admit_unknown_link` | `src/mesh/admit.rs` |
 | `mesh_advertise_commons_unnamed` | `src/mesh/replicate.rs` |
+| `mesh_advertise_ids_ahead` | `src/mesh/replicate.rs` |
 | `mesh_advertise_ids_class0` | `src/mesh/replicate.rs` |
 | `mesh_advertise_ids_first_sync` | `src/mesh/replicate.rs` |
 | `mesh_advertise_ids_live` | `src/mesh/replicate.rs` |
@@ -429,6 +430,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_disclosure_fetch_store_wait` | `src/mesh/wire/disclosure.rs` |
 | `mesh_disclosure_fetch_timeout` | `src/mesh/wire/disclosure.rs` |
 | `mesh_disclosure_late_fetch` | `src/mesh/late_reader.rs` |
+| `mesh_disclosure_late_settled` | `src/mesh/late_reader.rs` |
 | `mesh_disclosure_late_unavailable` | `src/mesh/late_reader.rs` |
 | `mesh_disclosure_presented` | `src/mesh/driver.rs` |
 | `mesh_disclosure_rewant` | `src/mesh/replicate.rs` |
@@ -442,6 +444,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_disclosure_rewant_slow` | `src/mesh/late_reader.rs` |
 | `mesh_disclosure_set_kept` | `src/mesh/wire/disclosure.rs` |
 | `mesh_disclosure_set_refused` | `src/mesh/wire/disclosure.rs` |
+| `mesh_disclosure_set_waits` | `src/mesh/wire/disclosure.rs` |
 | `mesh_driver_accord_check_failed` | `src/mesh/driver.rs` |
 | `mesh_driver_apply_object_unavailable` | `src/mesh/driver.rs` |
 | `mesh_driver_audience_fault` | `src/mesh/driver.rs` |
@@ -563,6 +566,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_node_announce_failed` | `src/mesh/node.rs` |
 | `mesh_node_answer_too_large` | `src/mesh/node.rs` |
 | `mesh_node_call_ended_suspended` | `src/mesh/pressure.rs` |
+| `mesh_node_carrier_back` | `src/mesh/node.rs` |
 | `mesh_node_consumer_exists` | `src/mesh/node.rs` |
 | `mesh_node_consumer_full` | `src/mesh/node.rs` |
 | `mesh_node_dial_abandoned` | `src/mesh/pressure.rs` |
@@ -796,7 +800,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_row_refused_capped` | `src/mesh/node.rs` |
 | `mesh_row_refused_reasked` | `src/mesh/replicate.rs` |
 | `mesh_row_retry` | `src/mesh/replicate.rs` |
-| `mesh_row_served` | `src/mesh/node.rs` |
+| `mesh_row_served` | `src/mesh/driver.rs` |
 | `mesh_row_served_bytes` | `src/mesh/replicate.rs` |
 | `mesh_row_slow` | `src/mesh/replicate.rs` |
 | `mesh_row_unsolicited` | `src/mesh/replicate.rs` |
@@ -873,6 +877,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_stranger_hello_unstored` | `src/mesh/strangers.rs` |
 | `mesh_stranger_rows_file_failed` | `src/mesh/strangers.rs` |
 | `mesh_stranger_rows_full` | `src/mesh/strangers.rs` |
+| `mesh_stranger_rows_not_asked` | `src/mesh/strangers.rs` |
+| `mesh_stranger_rows_not_noted` | `src/mesh/strangers.rs` |
 | `mesh_stranger_rows_over` | `src/mesh/strangers.rs` |
 | `mesh_telemetry_counts_lost` | `src/mesh/gauge.rs` |
 | `mesh_telemetry_events_dropped` | `src/mesh/gauge.rs` |
@@ -882,6 +888,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_want_after_wait` | `src/mesh/replicate.rs` |
 | `mesh_want_ids_received` | `src/mesh/replicate.rs` |
 | `mesh_want_ids_sent` | `src/mesh/replicate.rs` |
+| `mesh_want_not_needed` | `src/mesh/replicate.rs` |
 | `mesh_want_timeout_owed` | `src/mesh/replicate.rs` |
 | `mesh_want_timeout_retry` | `src/mesh/replicate.rs` |
 | `mesh_wire_mail_claim_proven` | `src/mesh/wire/mailbox.rs` |
@@ -1117,4 +1124,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1108 tokens.
+1115 tokens.

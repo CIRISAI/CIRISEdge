@@ -5,7 +5,7 @@
 //! A child of `node::tests`; uses its helpers.
 
 use super::*;
-use crate::mesh::strangers::{StrangerRowsConfig, TOKEN_FROM_MEMORY, TOKEN_FULL};
+use crate::mesh::strangers::{StrangerRowsConfig, TOKEN_FROM_MEMORY, TOKEN_FULL, TOKEN_NOT_ASKED};
 use crate::store_port::mem::facts_bytes;
 use crate::store_port::{RouteAnswer, RowFacts};
 
@@ -405,4 +405,53 @@ async fn node_a_newcomer_among_endless_strangers_gets_through_after_retries() {
     }
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch what two serve seats did for hours (#1222): a node at its limit
+/// asked two peers for the same rows on every pass, was sent them, and put
+/// them back, three rows of four that crossed. Each row crosses once here, and
+/// the passes go on without another.
+#[tokio::test]
+async fn node_a_full_node_is_sent_each_row_once_however_often_it_is_offered() {
+    let net = MemNet::new(1222);
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, c) = (
+        spec(&net, "a", 0xa1),
+        spec(&net, "b", 0xb2),
+        spec(&net, "c", 0xc3),
+    );
+    for x in [&a, &c] {
+        learn(x, &b);
+        learn(&b, x);
+        for i in 0..40 {
+            put_before(x, format!("row:{i}").as_bytes()).await;
+        }
+    }
+    let mb = Mesh::start(full_from(&b, vec![], dir.path(), 0, 0, RESERVE))
+        .await
+        .unwrap();
+    let ma = Mesh::start(config(&a, a.layer.clone(), vec![b.dest]))
+        .await
+        .unwrap();
+    eventually("the first peer's rows were all put back", || async {
+        count(&mb, TOKEN_FULL) >= 40
+    })
+    .await;
+    let mc = Mesh::start(config(&c, c.layer.clone(), vec![b.dest]))
+        .await
+        .unwrap();
+    // Passes run every 0.2 s and further apart from then on.
+    eventually("both peers offered them again and again", || async {
+        count(&mb, TOKEN_NOT_ASKED) >= 160
+    })
+    .await;
+    let crossed = count(&mb, "mesh_row_received");
+    assert!(
+        (40..=60).contains(&crossed),
+        "each row once, and what the two peers say of themselves: {crossed}"
+    );
+    assert!(!holds(&b, b"row:0").await);
+    for m in [ma, mb, mc] {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
 }

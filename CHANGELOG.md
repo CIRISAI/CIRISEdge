@@ -2,6 +2,60 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.8.0
+
+### Changed
+- **New rows go ahead of a walk that is behind** (#1213). A message written while a peer still catches
+  up on a long history no longer waits for the history.
+- **A refused row is asked for again without a limit by number** (#1231): at once after a store
+  change, then in gaps that double from one second to half an hour. `MAX_REFUSED_REASKS` is gone;
+  `REFUSED_GAP_MS` and `REFUSED_GAP_MAX_MS` say the gaps.
+- **leviculum 0.35.0+ciris.6**: a lost connection to a server is tried again after 0.5, 1 and 2 s, spread
+  over its clients, and Edge is told when it is back (#1214).
+- **When a lost connection is back, the links that ran over it end at once** and are dialled anew
+  (#1214). Each end found out only when something it wrote got stuck. A link on a path of its own beside
+  the server is left alone. A dial that waits for its answer asks again after 4, 8 and 16 s, and when the
+  connection is back or the peer is heard.
+- When somebody leaves a call, the devices that do not decide wait 3 s for the decision, not 0.5 s,
+  longer after a fork (#1212).
+
+### Fixed
+- **A session that answered and never sent** (#1227, in 47.7.0 and 47.7.1). A peer whose requests came
+  faster than the store answered them got nothing at all.
+- **Messages without their text** (#1230). A row is not passed on before its content is stored; content
+  whose sender cannot be judged yet waits and is kept later; content that is missing is asked for
+  again after 3 s and 15 s and on every new link, not only after two minutes.
+- **A second device that never listed a contact** after joining over a slow line (#1231).
+- **A call that fell silent one way ten seconds after somebody left or joined the room** (#1235, in
+  every version with calls up to 47.7.1). The call's tree follows the room's members now and forgets
+  nobody, and a listener that gets nothing from its only source asks it again after 2 s, then in
+  doubling gaps up to 32 s.
+- **Rows held back from a peer are asked about on its next link at once**, not after up to ten minutes
+  (#1229). They are remembered across links, so a new link no longer begins with the ids of everything
+  the peer already has.
+- A call's messages no longer wait behind files on the same direct link, and a slow file session no
+  longer closes that link (#1228).
+- A full node no longer fetches again the strangers' rows it has just put back (#1222).
+- A request goes out on a link that is alive when several fold into one (#1225).
+- **Of two links to one peer over a direct path, the one that is kept lives** (#1214, leviculum
+  0.35.0+ciris.6). The path ended with the link that had been punched, and the other hung on nothing at both
+  ends: after a start that followed a kill, a first message took five seconds and more in one of eight. The
+  other link keeps the path, and lost standing ends it there as well.
+- **A path that was found and lost is asked for again at once** (#1214). One request per peer in twenty
+  seconds is the limit for a peer that does not answer; it held also for one that had, and two people
+  whose direct link closed soon after a start did not reach each other until the twenty seconds were over.
+- **A link closed on its direct path is closed at the other end too** (#1030, leviculum 0.35.0+ciris.6). The
+  notice never left; the other end kept the closed link for ten seconds and more, and held a good one back.
+- **A row offered into a link that was dead already is offered again on the next one** (#1214), also where
+  its routine repeat fell due before the link's end was known. It waited half a minute for the next.
+
+### Known
+- Now and then the first message after the reader's restart takes 7 to 10 s: 1 of 24 restarts, 3 of 24
+  in 47.7.1 (#1233).
+
+`LateReaderConfig` gains `quick_ms` and `quick_rows`, `LinkEvent` and `LinkNote` gain `CarrierBack`,
+`CloseReason` gains `CarrierLost`: a full literal or an exhaustive `match` in a host needs them.
+
 ## 47.7.1
 
 ### Fixed

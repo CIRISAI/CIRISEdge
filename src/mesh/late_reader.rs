@@ -13,9 +13,13 @@
 //! * a later attempt also fetches the set on an unshaped link, which is the
 //!   only way a set over 16 KiB moves ([`crate::mesh::wire::disclosure`]).
 //!
-//! A row is asked for until it arrives, at a bounded rate: the second try
-//! comes [`LateReaderConfig::gap_ms`] after the first, and each gap after
-//! that doubles up to [`LateReaderConfig::max_gap_ms`]. A row that never
+//! A row is asked for until it arrives, at a bounded rate. Most content that
+//! is missing is missing for a moment, because a peer passed the row on
+//! before its content was stored there: the second and the third try come
+//! after [`LateReaderConfig::quick_ms`], for at most
+//! [`LateReaderConfig::quick_rows`] rows at a time. After that a try comes
+//! [`LateReaderConfig::gap_ms`] after the last, and each gap after that
+//! doubles up to [`LateReaderConfig::max_gap_ms`]. A row that never
 //! arrives costs at most one try per `max_gap_ms` from then on (one re-want
 //! to the sessions, one fetch of at most three peers, one store read of its
 //! statements). A try that reached no session is given back, gap and all.
@@ -23,6 +27,12 @@
 //! or this node may no longer read it. The tries are remembered in a bounded
 //! LRU of [`LateReaderConfig::rows`] rows. The cursor and the book are in
 //! memory: a restart rescans from the start.
+//!
+//! Two things need no try at all. Content that came before its sender could be
+//! judged waits in the store's adapter, and is offered to the store again
+//! before each pass ([`StorePort::settle_disclosures`]). And a new link asks
+//! for the rows tried last at once: their tries may have gone into the link
+//! it replaces, or to peers that have nothing.
 //!
 //! A try is spent when it reached any session, holder of the row or not:
 //! the re-want is one message to every session, and asking only the peers
@@ -48,6 +58,8 @@ pub const TOKEN_REWANT_RETRY: &str = "mesh_disclosure_rewant_retry";
 pub const TOKEN_REWANT_SLOW: &str = "mesh_disclosure_rewant_slow";
 /// A page of the store's list that the store could not answer yet.
 pub const TOKEN_LATE_UNAVAILABLE: &str = "mesh_disclosure_late_unavailable";
+/// Content that waited until its sender could be judged, and is kept now.
+pub const TOKEN_LATE_SETTLED: &str = "mesh_disclosure_late_settled";
 /// A fetch the late reader asked for.
 pub const TOKEN_LATE_FETCH: &str = "mesh_disclosure_late_fetch";
 
@@ -60,7 +72,12 @@ pub struct LateReaderConfig {
     pub pages_per_pass: u32,
     /// The slow tick, in milliseconds.
     pub tick_ms: u64,
-    /// The time between a row's first try and its second, in milliseconds.
+    /// The waits before a row's second and third try, in milliseconds.
+    pub quick_ms: [u64; 2],
+    /// Rows that may be in their quick tries at once; a row past it is asked
+    /// on the slow gaps from its first try.
+    pub quick_rows: usize,
+    /// The time between a row's last quick try and the next, in milliseconds.
     /// Each later gap doubles, up to `max_gap_ms`.
     pub gap_ms: u64,
     /// The longest time between two tries at one row, in milliseconds: a row
@@ -79,6 +96,8 @@ impl Default for LateReaderConfig {
             page: 256,
             pages_per_pass: 8,
             tick_ms: 60_000,
+            quick_ms: [3_000, 15_000],
+            quick_rows: 64,
             gap_ms: 2 * 60 * 1_000,
             max_gap_ms: 15 * 60 * 1_000,
             pass_gap_ms: 5_000,
@@ -106,6 +125,27 @@ struct Entry {
     last_ms: u64,
     /// When the try before it was made: a refund puts it back.
     prev_ms: u64,
+    /// The row has quick tries first.
+    quick: bool,
+}
+
+/// How many tries follow a quick wait.
+const QUICK_TRIES: u32 = 2;
+
+impl Entry {
+    /// The next try comes after a quick wait.
+    fn quick_next(&self) -> bool {
+        self.quick && (1..=QUICK_TRIES).contains(&self.tries)
+    }
+
+    /// The tries made at the slow gaps, the last quick one among them.
+    fn slow_tries(&self) -> u32 {
+        if self.quick {
+            self.tries.saturating_sub(QUICK_TRIES)
+        } else {
+            self.tries
+        }
+    }
 }
 
 /// The bounded memory of attempts per row.
@@ -152,6 +192,77 @@ impl LateBook {
             .min(ceiling)
     }
 
+    /// The least time after an entry's last try before its next.
+    fn gap_of(&self, e: &Entry) -> u64 {
+        if e.quick_next() {
+            self.cfg.quick_ms[usize::from(e.tries > 1)]
+        } else {
+            self.gap_after(e.slow_tries())
+        }
+    }
+
+    /// Whether this try is the one from which a row's gap is the longest.
+    fn slowest_now(&self, row: RowId) -> bool {
+        self.rows.get(&row).is_some_and(|e| {
+            let slow = e.slow_tries();
+            !e.quick_next() && self.at_ceiling(slow) && !self.at_ceiling(slow.saturating_sub(1))
+        })
+    }
+
+    /// The rows whose quick try is due.
+    fn quick_due(&self, now_ms: u64) -> Vec<RowId> {
+        self.rows
+            .iter()
+            .filter(|(_, e)| e.quick_next() && now_ms >= e.last_ms.saturating_add(self.gap_of(e)))
+            .map(|(r, _)| *r)
+            .collect()
+    }
+
+    /// How long until the next quick try is due; none where no row has one.
+    fn quick_wait(&self, now_ms: u64) -> Option<u64> {
+        self.rows
+            .values()
+            .filter(|e| e.quick_next())
+            .map(|e| {
+                e.last_ms
+                    .saturating_add(self.gap_of(e))
+                    .saturating_sub(now_ms)
+            })
+            .min()
+    }
+
+    /// The rows tried last, at most `quick_rows`, back at their first try: a
+    /// peer that may have them is here now.
+    fn restart(&mut self) -> Vec<RowId> {
+        let mut tried: Vec<(u64, RowId)> = self
+            .rows
+            .iter()
+            .filter(|(_, e)| e.tries > 0)
+            .map(|(r, e)| (e.last_ms, *r))
+            .collect();
+        tried.sort_unstable_by(|a, b| b.cmp(a));
+        tried.truncate(self.cfg.quick_rows);
+        for (_, row) in &tried {
+            if let Some(e) = self.rows.get_mut(row) {
+                (e.tries, e.quick) = (0, true);
+            }
+        }
+        tried.into_iter().map(|(_, r)| r).collect()
+    }
+
+    /// Forget `row`: its content is here, or it is not for this node.
+    fn forget(&mut self, row: RowId) {
+        self.rows.remove(&row);
+        self.order.retain(|r| *r != row);
+    }
+
+    /// `row` takes no quick try more.
+    fn calm(&mut self, row: RowId) {
+        if let Some(e) = self.rows.get_mut(&row) {
+            e.quick = false;
+        }
+    }
+
     /// Whether the gap after `tries` tries is the longest one.
     #[must_use]
     pub fn at_ceiling(&self, tries: u32) -> bool {
@@ -166,13 +277,13 @@ impl LateBook {
 
     /// Decide an attempt at `row` at `now_ms`, and count it if made.
     pub fn attempt(&mut self, row: RowId, now_ms: u64) -> Attempt {
-        let fresh = Entry {
+        let mut e = self.rows.get(&row).copied().unwrap_or_else(|| Entry {
             tries: 0,
             last_ms: 0,
             prev_ms: 0,
-        };
-        let mut e = self.rows.get(&row).copied().unwrap_or(fresh);
-        if e.tries > 0 && now_ms.saturating_sub(e.last_ms) < self.gap_after(e.tries) {
+            quick: self.rows.values().filter(|e| e.quick_next()).count() < self.cfg.quick_rows,
+        });
+        if e.tries > 0 && now_ms.saturating_sub(e.last_ms) < self.gap_of(&e) {
             self.put(row, e);
             return Attempt::TooSoon;
         }
@@ -260,6 +371,7 @@ impl LateReader {
     /// statement-id order, so a statement admitted since can sit anywhere
     /// before the cursor.
     pub async fn pass(&mut self) {
+        self.settle().await;
         if self.at_end {
             self.cursor = None;
             self.at_end = false;
@@ -283,6 +395,61 @@ impl LateReader {
                 return;
             }
         }
+    }
+
+    /// Offer the store again the content whose sender it could not judge.
+    pub async fn settle(&mut self) {
+        for _ in 0..self.store.settle_disclosures().await {
+            self.host.count(TOKEN_LATE_SETTLED);
+        }
+    }
+
+    /// The quick tries that are due.
+    pub async fn quick_pass(&mut self) {
+        let due = self.book.quick_due(self.host.now_ms());
+        self.ask_listed(due).await;
+    }
+
+    /// A link to a peer is up: the rows tried last are asked for again now.
+    pub async fn peer_came(&mut self) {
+        self.settle().await;
+        let tried = self.book.restart();
+        self.ask_listed(tried).await;
+    }
+
+    /// Ask for each of `rows` the store still lists. The list is in
+    /// statement-id order and a pass may end before it reaches a row, so the
+    /// store is asked about the row itself.
+    async fn ask_listed(&mut self, rows: Vec<RowId>) {
+        for row in rows {
+            let listed = match self.store.statements_of(&row).await {
+                Ok(ids) => match ids.first() {
+                    Some(id) => self
+                        .store
+                        .disclosures_wanted_since(Some(just_before(id)), 1)
+                        .await
+                        .map(|(rows, _)| rows.contains(&row)),
+                    None => Ok(false),
+                },
+                Err(e) => Err(e),
+            };
+            match listed {
+                Ok(true) => self.act(row).await,
+                Ok(false) => self.book.forget(row),
+                Err(_) => {
+                    self.host.count(TOKEN_LATE_UNAVAILABLE);
+                    self.book.calm(row);
+                }
+            }
+        }
+    }
+
+    /// How long until [`Self::quick_pass`] has something to do.
+    #[must_use]
+    pub fn quick_wait(&self) -> Option<Duration> {
+        self.book
+            .quick_wait(self.host.now_ms())
+            .map(Duration::from_millis)
     }
 
     async fn act(&mut self, row: RowId) {
@@ -315,8 +482,7 @@ impl LateReader {
             self.book.refund(row);
         } else {
             // Where the gap stops doubling, once per row.
-            let tries = self.book.tries(row);
-            if self.book.at_ceiling(tries) && !self.book.at_ceiling(tries.saturating_sub(1)) {
+            if self.book.slowest_now(row) {
                 self.host.count(TOKEN_REWANT_SLOW);
             }
         }
@@ -335,11 +501,28 @@ impl LateReader {
     }
 }
 
+/// The id just before `id` in the store's order: what follows it is `id`.
+fn just_before(id: &StatementId) -> [u8; 32] {
+    let mut b = id.0;
+    for x in b.iter_mut().rev() {
+        let (less, borrowed) = x.overflowing_sub(1);
+        *x = less;
+        if !borrowed {
+            return b;
+        }
+    }
+    [0; 32]
+}
+
+/// How long after a link came up its session is asked: it must be listening.
+const LINK_SETTLES: Duration = Duration::from_secs(1);
+
 /// Run the late reader: a pass on each wake and on the slow tick (parked
 /// while the node is quiet), until shutdown.
 pub async fn run(
     mut reader: LateReader,
     mut wakes: Vec<watch::Receiver<u64>>,
+    mut links: watch::Receiver<u64>,
     quiet: watch::Receiver<bool>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -349,6 +532,7 @@ pub async fn run(
     tick.tick().await;
     let gap = Duration::from_millis(cfg_gap_ms);
     let mut last: Option<tokio::time::Instant> = None;
+    let mut links_gone = false;
     loop {
         let wake = async {
             let mut futs: Vec<_> = wakes
@@ -361,9 +545,36 @@ pub async fn run(
                 futures::future::select_all(futs.drain(..)).await.0
             }
         };
+        let quick_wait = reader.quick_wait();
+        let quick = async {
+            match quick_wait {
+                Some(w) => tokio::time::sleep(w).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             r = shutdown.changed() => {
                 if r.is_err() || *shutdown.borrow() {
+                    return;
+                }
+            }
+            r = links.changed(), if !links_gone => {
+                if r.is_err() {
+                    links_gone = true;
+                    continue;
+                }
+                // Links that come up together are asked together.
+                let ask = async {
+                    tokio::time::sleep(LINK_SETTLES).await;
+                    links.borrow_and_update();
+                    reader.peer_came().await;
+                };
+                if !until_stopped(&mut shutdown, ask).await {
+                    return;
+                }
+            }
+            () = quick => {
+                if !until_stopped(&mut shutdown, reader.quick_pass()).await {
                     return;
                 }
             }
@@ -375,6 +586,7 @@ pub async fn run(
                 // pass both end at a stop: a node told to stop does not sit
                 // out a gap or a store read first.
                 let gap_then_pass = async {
+                    reader.settle().await;
                     if let Some(at) = last {
                         tokio::time::sleep_until(at + gap).await;
                     }
@@ -431,6 +643,7 @@ mod tests {
             rows: 3,
             page: 2,
             pages_per_pass: 2,
+            quick_rows: 0,
             ..LateReaderConfig::default()
         }
     }
@@ -495,6 +708,90 @@ mod tests {
         assert_eq!(b.len(), 3);
         assert_eq!(b.attempt(row(2), 3), Attempt::Rewant, "2 was forgotten");
         assert_eq!(b.attempt(row(1), 4), Attempt::TooSoon, "1 was kept");
+    }
+
+    /// Catches #1230's two minutes: a row whose first try came too early is
+    /// tried again within seconds, twice, and only then on the slow gaps; and
+    /// not every row of a long list is, so a store full of missing content
+    /// asks no more than before.
+    #[test]
+    fn the_first_tries_come_quickly_for_a_bounded_number_of_rows() {
+        let mut b = LateBook::new(LateReaderConfig {
+            quick_ms: [30, 60],
+            quick_rows: 2,
+            ..cfg()
+        });
+        for (n, quick) in [(1, true), (2, true), (3, false)] {
+            assert_eq!(b.attempt(row(n), 0), Attempt::Rewant);
+            let again = b.attempt(row(n), 30);
+            assert_eq!(again == Attempt::Fetch, quick, "row {n}: {again:?}");
+        }
+        assert_eq!(b.attempt(row(1), 89), Attempt::TooSoon);
+        assert_eq!(b.attempt(row(1), 90), Attempt::Fetch, "the third try");
+        assert_eq!(b.attempt(row(1), 189), Attempt::TooSoon);
+        assert_eq!(b.attempt(row(1), 190), Attempt::Fetch, "then the slow gap");
+        assert_eq!(b.attempt(row(1), 389), Attempt::TooSoon, "which doubles");
+        assert_eq!(b.quick_wait(40), Some(50), "row 2's third try, at 90");
+        assert_eq!(b.quick_due(90), vec![row(2)]);
+        b.calm(row(2));
+        assert_eq!(b.quick_wait(90), None);
+    }
+
+    #[test]
+    fn the_id_just_before_another_is_one_less() {
+        let mut id = [7; 32];
+        id[31] = 0;
+        let mut want = [7; 32];
+        (want[30], want[31]) = (6, 255);
+        assert_eq!(just_before(&StatementId(id)), want);
+        assert_eq!(just_before(&StatementId([0; 32])), [0; 32]);
+    }
+
+    /// Catches a quick try that waits for a pass to reach the row, and one
+    /// made at a row that is no longer missing.
+    #[tokio::test]
+    async fn a_quick_try_asks_about_the_row_itself() {
+        let (mut r, host, store, rows) = setup(&[b"one", b"two"]).await;
+        r.book = LateBook::new(LateReaderConfig {
+            quick_ms: [30, 60],
+            quick_rows: 2,
+            ..cfg()
+        });
+        r.pass().await;
+        assert_eq!(r.quick_wait(), Some(Duration::from_millis(30)));
+        store.hold_disclosures(rows[0], vec![vec![1]]);
+        host.now.store(30, Ordering::Relaxed);
+        r.quick_pass().await;
+        assert_eq!(*host.fetches.lock().unwrap(), vec![rows[1]]);
+        assert_eq!(r.quick_wait(), Some(Duration::from_millis(60)));
+    }
+
+    /// Catches the story of #1230: the first device was silent, the one try
+    /// went into the link that was being replaced, and the next was two
+    /// minutes away though the new link stood. A new link asks at once, and
+    /// the quick tries follow again.
+    #[tokio::test]
+    async fn a_new_link_asks_at_once_for_what_was_tried_in_vain() {
+        let (mut r, host, store, rows) = setup(&[b"one", b"two"]).await;
+        r.book = LateBook::new(LateReaderConfig {
+            quick_ms: [30, 60],
+            quick_rows: 2,
+            ..cfg()
+        });
+        r.pass().await;
+        for at in [30, 90] {
+            host.now.store(at, Ordering::Relaxed);
+            r.quick_pass().await;
+        }
+        let before = ask_times(&host).len();
+        assert_eq!(before, 6, "two rows, three tries each");
+        assert_eq!(r.quick_wait(), None, "only the slow gaps are left");
+        store.hold_disclosures(rows[1], vec![vec![1]]);
+        host.now.store(95, Ordering::Relaxed);
+        r.peer_came().await;
+        assert_eq!(ask_times(&host)[before..], [95], "only what is missing");
+        assert_eq!(r.quick_wait(), Some(Duration::from_millis(30)));
+        assert_eq!(r.remembered(), 1, "the row that came is forgotten");
     }
 
     struct Host {

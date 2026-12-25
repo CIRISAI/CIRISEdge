@@ -920,6 +920,10 @@ fn a_path_is_asked_for_once_per_twenty_seconds_and_the_memo_is_bounded() {
     );
     let again = m.claim(d, t0 + Duration::from_secs(20), budget);
     assert!(again.ask, "twenty seconds on, it is asked again");
+    // The limit is for an ask that nothing answers.
+    m.answered(&d);
+    let lost = m.claim(d, t0 + Duration::from_secs(21), budget);
+    assert!(lost.ask, "a path that was found and is lost is asked for");
     // Bounded: a flood of destinations never grows the memo past its cap.
     let mut m = PathSeeks::default();
     for i in 0..(PATH_SEEK_TRACKED * 3) {
@@ -1458,6 +1462,50 @@ async fn path_of_reads_forwarded_through_a_transport_node_and_neighbour_to_it() 
         matches!(kind, PathKind::Forwarded { hops } if hops >= 2),
         "{kind:?}"
     );
+    let _ = saw(&mut ea, is_closed);
+}
+
+/// Would catch twenty seconds in which two people cannot reach each other
+/// (CIRISEdge#1214, found by CIRISServer): A asked for the path to B as it
+/// started and got it; the path went with their direct link; and A was not let
+/// ask again, so its dials through the server led nowhere. Here the path is
+/// taken away by hand, before each of three dials.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_path_that_was_found_and_lost_is_found_again_by_the_next_dial() {
+    let (dt, da, db) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let mut ct = config(dt.path(), None, None);
+    ct.enable_transport = true;
+    let (t, port) = listener(ct).await;
+    let a = RnsLink::new(config(da.path(), None, Some(port)))
+        .await
+        .unwrap();
+    let b = RnsLink::new(config(db.path(), None, Some(port)))
+        .await
+        .unwrap();
+    let mut ea = a.take_events().unwrap();
+    let _eb = b.take_events().unwrap();
+    let _et = t.take_events().unwrap();
+    let to_b = Destination {
+        hash: b.own_destination(),
+    };
+    let deadline = Instant::now() + Duration::from_mins(1);
+    while !(a.knows(to_b.hash) && t.knows(to_b.hash)) {
+        assert!(Instant::now() < deadline, "the announce never crossed");
+        b.announce(b"b".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    for round in 0..3 {
+        a.inner.node.remove_path(&DestinationHash::new(to_b.hash));
+        let link = a
+            .dial(&to_b)
+            .await
+            .unwrap_or_else(|e| panic!("dial {round}: {e}"));
+        a.close(link).await;
+    }
     let _ = saw(&mut ea, is_closed);
 }
 

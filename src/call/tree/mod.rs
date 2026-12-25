@@ -411,6 +411,30 @@ pub struct Offer<P> {
     pub forwarding: bool,
 }
 
+impl<P> Offer<P> {
+    /// The offer under new names; `None` where its sender or an ancestor has
+    /// none (it left): with its ancestry unreadable the loop check is blind.
+    fn renumber(self, to: &impl Fn(&P) -> Option<P>) -> Option<Self> {
+        let ancestry: Option<Vec<P>> = self.ancestry.iter().map(to).collect();
+        Some(Self {
+            from: to(&self.from)?,
+            ancestry: ancestry?,
+            ..self
+        })
+    }
+}
+
+/// `m` under new names, without those that have none.
+fn renumber_keys<P: Ord, V>(
+    m: &mut std::collections::BTreeMap<P, V>,
+    to: &impl Fn(&P) -> Option<P>,
+) {
+    *m = std::mem::take(m)
+        .into_iter()
+        .filter_map(|(p, v)| Some((to(&p)?, v)))
+        .collect();
+}
+
 /// A subscribe request (also an upgrade standby → primary, or a downgrade).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscribeRequest<P> {

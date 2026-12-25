@@ -58,7 +58,15 @@
 //!    is gone with the link, and the peer sends it again on the next.
 //! 10. **A restart grants nothing.** The buckets are written to a small file
 //!     beside the transport identity.
-//! 11. **Who has standing is read once and kept for a short time.** A row that
+//! 11. **A row put back is not fetched again only to be put back again**
+//!     (CIRISEdge#1222). What the decision rested on is kept with the row's id.
+//!     When the row is offered again, on any link, the same questions are
+//!     asked of the notes, and it is wanted only where the answer changed:
+//!     there is room (each such row holds its place until it comes or two
+//!     minutes have passed), the link or the key has standing now, or a
+//!     trusted key's row names it. Notes that do not fit are not taken, and
+//!     such a row is fetched as before. Kept in memory alone.
+//! 12. **Who has standing is read once and kept for a short time.** A row that
 //!     can change it ends what was kept at once (`StrangerGate::kept_row`),
 //!     and so does the host's own write ([`StrangerGate::standing_changed`]).
 
@@ -74,7 +82,7 @@ use super::shape::BudgetClass;
 use super::wire::anchor::CodeAnchors;
 use crate::store_port::{
     CheckedHello, MayShow, NodeStanding, PeerRef, PutOutcome, RoomMember, RowFacts, RowId,
-    StorePort, StrangerFacts,
+    StatementId, StorePort, StrangerFacts,
 };
 
 /// Count: a stranger's row was put back because the limit is reached. The
@@ -84,6 +92,12 @@ pub const TOKEN_FULL: &str = "mesh_stranger_rows_full";
 pub const TOKEN_FROM_MEMORY: &str = "mesh_stranger_hello_unstored";
 /// Count: the file that keeps the limit's count could not be read or written.
 pub const TOKEN_FILE_FAILED: &str = "mesh_stranger_rows_file_failed";
+
+/// Count: a row put back before was offered again and not asked for: it would
+/// be put back again.
+pub const TOKEN_NOT_ASKED: &str = "mesh_stranger_rows_not_asked";
+/// Count: a row was put back and there was no place left to remember it.
+pub const TOKEN_NOT_NOTED: &str = "mesh_stranger_rows_not_noted";
 
 /// Count: a row was taken although the limit is reached, because it takes
 /// something out of what this node keeps or a trusted key's row names it.
@@ -109,6 +123,17 @@ const NAMERS_MAX: usize = 16;
 /// The statements of one row a trusted key names that are taken while full and
 /// not all provable, at most.
 const UNPROVEN_MAX: usize = 4;
+/// Most rows put back that are remembered: on a seat, which is offered every
+/// row there is, and elsewhere. A note takes about 300 bytes.
+const NOTES_SEAT: usize = 32_768;
+const NOTES: usize = 4_096;
+/// How long a row that was let through keeps its place in the room.
+const PLACE_MS: u64 = 120_000;
+/// A row that may take something out can only be judged from its bytes: it is
+/// fetched again after this long.
+const CUT_AGAIN_MS: u64 = 10 * 60 * 1_000;
+/// A note not asked about for this long may give its place to another.
+const NOTE_IDLE_MS: u64 = 6 * HOUR_MS;
 const MIB: u64 = 1024 * 1024;
 
 /// What a statement takes in the store's file, in tenths of its own bytes: its
@@ -259,6 +284,35 @@ struct Link {
     rooms: HashMap<[u8; 32], (u64, bool)>,
 }
 
+/// A row that was put back: what the decision rested on, read off its bytes.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // independent facts of one row
+struct Note {
+    row: RowId,
+    /// What it takes on disk.
+    cost: u64,
+    key: Option<Arc<str>>,
+    signed_by: Option<Arc<str>>,
+    room: Option<[u8; 32]>,
+    cuts: bool,
+    /// Addressed to this node's person.
+    to_us: bool,
+    key_plane: bool,
+    key_record: bool,
+    /// When its bytes were last looked at.
+    judged_ms: u64,
+    /// When it was last offered.
+    seen_ms: u64,
+}
+
+/// A row let through again, and the room it holds until it comes.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    link: LinkHandle,
+    cost: u64,
+    at_ms: u64,
+}
+
 /// Who the node trusts by itself, and who it is.
 #[derive(Debug, Default, Clone)]
 struct Known {
@@ -286,6 +340,12 @@ struct Inner {
     changes: u64,
     /// When this node first held a key's record. It never changes.
     since: HashMap<Arc<str>, i64>,
+    /// The rows put back, by statement.
+    notes: HashMap<StatementId, Note>,
+    /// When the notes were last looked through for idle ones.
+    notes_swept_ms: Option<u64>,
+    /// The rows let through again and not yet here.
+    places: HashMap<StatementId, Place>,
     /// When the log last said that the bucket is full.
     said_ms: Option<u64>,
     dirty: bool,
@@ -308,6 +368,16 @@ impl Inner {
             l.standing = None;
             l.rooms.clear();
         }
+    }
+
+    /// Room held for rows that were let through and have not come: on `link`,
+    /// and in all.
+    fn held_places(&mut self, link: LinkHandle, now_ms: u64) -> (u64, u64) {
+        self.places
+            .retain(|_, p| now_ms.saturating_sub(p.at_ms) < PLACE_MS);
+        self.places.values().fold((0, 0), |(l, all), p| {
+            (l + if p.link == link { p.cost } else { 0 }, all + p.cost)
+        })
     }
 
     fn written_lately(&self, now_ms: u64) -> bool {
@@ -413,6 +483,15 @@ impl Drop for Permit {
     }
 }
 
+/// What [`StrangerGate::room_for`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Room {
+    Yes,
+    No,
+    /// Not even the peer's hello set has any.
+    HelloWaits,
+}
+
 /// The limit as one link's work asks it.
 #[derive(Debug, Clone)]
 pub struct LinkGate {
@@ -428,6 +507,26 @@ impl LinkGate {
         self.gate
             .admit(self.link, self.peer.as_ref(), bytes, why)
             .await
+    }
+
+    /// Whether the row `id`, offered on this link, was put back before and
+    /// would be put back again: then it is not worth fetching (counted).
+    pub async fn turned_away(&self, id: &StatementId) -> bool {
+        let yes = self
+            .gate
+            .turned_away(self.link, self.peer.as_ref(), id)
+            .await;
+        if yes {
+            self.gate.rec.count(TOKEN_NOT_ASKED, Scope::Link(self.link));
+        }
+        yes
+    }
+
+    /// The row `id` is held here: nothing about it is remembered.
+    pub fn is_held(&self, id: &StatementId) {
+        let mut g = self.gate.lock();
+        g.notes.remove(id);
+        g.places.remove(id);
     }
 
     /// Keep the link's hello set beside it: it had no room in the store.
@@ -523,6 +622,9 @@ impl StrangerGate {
                 known: Known::default(),
                 changes: 0,
                 since: HashMap::new(),
+                notes: HashMap::new(),
+                notes_swept_ms: None,
+                places: HashMap::new(),
                 said_ms: None,
                 dirty: false,
                 written_ms: None,
@@ -600,7 +702,9 @@ impl StrangerGate {
 
     /// The link is gone.
     pub fn link_down(&self, link: LinkHandle) {
-        self.lock().links.remove(&link);
+        let mut g = self.lock();
+        g.links.remove(&link);
+        g.places.retain(|_, p| p.link != link);
     }
 
     /// The limit as `link` asks it; `peer` only where the link proved it.
@@ -695,6 +799,11 @@ impl StrangerGate {
                 return Some(self.free(link, bytes));
             }
         }
+        // It came: from here on it takes its own room, or none.
+        let id = self.store.id_of(bytes).await.ok().flatten();
+        if let Some((id, _)) = &id {
+            self.lock().places.remove(id);
+        }
         let names = self.store.row_facts(bytes);
         let to_us = why == Why::OwnerRows
             || (!facts.everyone
@@ -712,6 +821,7 @@ impl StrangerGate {
         // answered: they go in first, or this row waits with them.
         if let Some(p) = peer {
             if !self.store_hello(link, p, false).await {
+                self.note(id, bytes, &facts, names.as_ref(), to_us);
                 self.put_back(link);
                 return None;
             }
@@ -731,8 +841,184 @@ impl StrangerGate {
                 return Some(p);
             }
         }
+        self.note(id, bytes, &facts, names.as_ref(), to_us);
         self.put_back(link);
         None
+    }
+
+    /// Remember a row that is put back (rule 11).
+    fn note(
+        &self,
+        id: Option<(StatementId, RowId)>,
+        bytes: &Arc<[u8]>,
+        facts: &StrangerFacts,
+        names: Option<&RowFacts>,
+        to_us: bool,
+    ) {
+        let Some((id, row)) = id else {
+            return;
+        };
+        let now = self.clock.now_ms();
+        let max = if self.seat { NOTES_SEAT } else { NOTES };
+        let mut g = self.lock();
+        if g.notes.len() >= max && !g.notes.contains_key(&id) {
+            // Looked through at most once an hour, for a node at its bound.
+            if g.notes_swept_ms
+                .is_none_or(|at| now.saturating_sub(at) >= HOUR_MS)
+            {
+                g.notes_swept_ms = Some(now);
+                g.notes
+                    .retain(|_, n| now.saturating_sub(n.seen_ms) < NOTE_IDLE_MS);
+            }
+            if g.notes.len() >= max {
+                drop(g);
+                self.rec.count(TOKEN_NOT_NOTED, Scope::Node);
+                return;
+            }
+        }
+        g.notes.insert(
+            id,
+            Note {
+                row,
+                cost: disk_cost(bytes.len()),
+                key: facts.key.clone(),
+                signed_by: facts.signed_by.clone(),
+                room: facts.room,
+                cuts: facts.cuts,
+                to_us,
+                key_plane: names.is_some_and(RowFacts::key_plane),
+                key_record: names.is_some_and(RowFacts::key_record),
+                judged_ms: now,
+                seen_ms: now,
+            },
+        );
+    }
+
+    /// [`Self::admit`]'s questions in its order, asked of the note: true only
+    /// where the row would be put back again. In doubt it is fetched.
+    async fn turned_away(
+        self: &Arc<Self>,
+        link: LinkHandle,
+        peer: Option<&PeerRef>,
+        id: &StatementId,
+    ) -> bool {
+        let now = self.clock.now_ms();
+        let n = {
+            let mut g = self.lock();
+            let g = &mut *g;
+            let Some(n) = g.notes.get_mut(id) else {
+                return false;
+            };
+            n.seen_ms = now;
+            // Already let through: on this link it is on its way, and another
+            // need not send it too.
+            if let Some(p) = g.places.get(id) {
+                if now.saturating_sub(p.at_ms) < PLACE_MS {
+                    return p.link != link;
+                }
+            }
+            if g.links.get(&link).is_none_or(|l| l.invited)
+                || peer.is_some_and(|p| g.chosen.contains(p))
+            {
+                return false;
+            }
+            n.clone()
+        };
+        if let Some(p) = peer {
+            if self.peer_stands(link, p).await {
+                return false;
+            }
+            if let Some(room) = n.room {
+                if self.in_room(link, p, room).await {
+                    return false;
+                }
+            }
+        }
+        let known = self.known().await;
+        if let Some(k) = &n.signed_by {
+            if known.trusted.contains(k) && self.holds_key(k).await {
+                return false;
+            }
+        }
+        let known_key = match &n.key {
+            Some(k) if self.seat => self.known_before_today(k).await,
+            _ => false,
+        };
+        match self.room_for(link, id, &n, known_key, now) {
+            Room::Yes => return false,
+            Room::HelloWaits => return true,
+            Room::No => {}
+        }
+        let Some(key) = &n.key else {
+            return true;
+        };
+        let key_held = self.holds_key(key).await;
+        if key_held {
+            if n.cuts && now.saturating_sub(n.judged_ms) >= CUT_AGAIN_MS {
+                return false;
+            }
+            if self.may_go_direct(&PeerRef(Arc::clone(key))).await {
+                return false;
+            }
+        }
+        if self.named_by_trusted(&n.row, &known).await {
+            let by = self.store.signers_of(&n.row).await.unwrap_or_default();
+            return !(by.iter().all(|k| k.0 != *key) && (key_held || by.len() < UNPROVEN_MAX));
+        }
+        !(!key_held && n.key_record && self.signed_a_named_row(key, &known).await)
+    }
+
+    /// Whether the noted row has room now, beside the rows let through before
+    /// it. Where it has, it holds its place.
+    fn room_for(
+        &self,
+        link: LinkHandle,
+        id: &StatementId,
+        n: &Note,
+        known_key: bool,
+        now: u64,
+    ) -> Room {
+        let wall = self.clock.wall_ms();
+        let mut g = self.lock();
+        let g = &mut *g;
+        g.empty_to(wall);
+        let (on_link, in_all) = g.held_places(link, now);
+        let Some(l) = g.links.get_mut(&link) else {
+            return Room::Yes;
+        };
+        l.main.empty_to(wall);
+        l.reserve.empty_to(wall);
+        let fits = |node: &Bucket, share: &Bucket, cost: u64| {
+            node.has_room(in_all + cost) && share.has_room(on_link + cost)
+        };
+        let main = |cost| {
+            fits(&g.main, &l.main, cost)
+                || (known_key
+                    && g.known_keys
+                        .as_ref()
+                        .is_some_and(|k| fits(k, &l.main, cost)))
+        };
+        let reserve = |cost| fits(&g.reserve, &l.reserve, cost);
+        // The peer's hello set goes in before its rows, and they wait with it.
+        if let Some((_, first)) = l.hello.first() {
+            let cost = disk_cost(first.len());
+            if !main(cost) && !reserve(cost) {
+                return Room::HelloWaits;
+            }
+        }
+        let with_it = n.to_us || (n.key_plane && l.reaches_us);
+        if main(n.cost) || (with_it && reserve(n.cost)) {
+            g.places.insert(
+                *id,
+                Place {
+                    link,
+                    cost: n.cost,
+                    at_ms: now,
+                },
+            );
+            return Room::Yes;
+        }
+        Room::No
     }
 
     /// Count a row put back. A seat's operator is told in the log as well, at
@@ -1070,6 +1356,11 @@ impl StrangerGate {
             own,
         };
         let mut g = self.lock();
+        if new.own != g.known.own {
+            // Whether a row is addressed to this node's person was read against
+            // the names before.
+            g.notes.clear();
+        }
         g.known = new.clone();
         if g.changes != before {
             g.known.read_ms = None;

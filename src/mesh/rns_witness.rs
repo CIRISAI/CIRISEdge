@@ -46,13 +46,13 @@ use super::frame::Frame;
 use super::handshake::{SoftStatic, StaticDecap};
 use super::keys::{NodeLinkKeys, OwnRoute, StaticKeySource};
 use super::link::LinkLayer;
-use super::node::{Mesh, MeshConfig, MeshHandle, RequestSigner, WireConfig};
+use super::node::{LinkOut, Mesh, MeshConfig, MeshHandle, RequestSigner, WireConfig};
 use super::peer::SessionConfig;
 use super::replicate::ReplicateConfig;
 use super::request::{ProofVerifier, RequestDoorConfig};
-use super::rns::{InterfaceConfig, RnsConfig, RnsIdentity, RnsLink};
+use super::rns::{InterfaceConfig, RnsConfig, RnsDirectConfig, RnsIdentity, RnsLink};
 use crate::store_port::mem::{IdRule, MemStore};
-use crate::store_port::{NodeRoute, PeerRef, RowId, Statement, StorePort};
+use crate::store_port::{MayShow, NodeRoute, PeerRef, RowId, Statement, StorePort};
 
 /// How often a node announces, so a first announce lost to a connecting
 /// interface is repeated.
@@ -129,9 +129,8 @@ fn rns_config(dir: &std::path::Path, ifaces: Vec<InterfaceConfig>) -> RnsConfig 
 }
 
 /// A node on `layer` with its route row in its own store. The route row's
-/// destination is the layer's real Reticulum destination. Its Reticulum key
-/// fields are placeholders, as in the in-memory witnesses: nothing but a
-/// pinned start reads them.
+/// destination and Reticulum keys are the layer's real ones: a dial checks
+/// that the keys make the destination.
 async fn side(name: &'static str, dir: tempfile::TempDir, layer: RnsLink) -> Side {
     let store = Arc::new(MemStore::new(IdRule::Sha256));
     let seed = sha(format!("seed-{name}").as_bytes());
@@ -148,9 +147,10 @@ async fn side(name: &'static str, dir: tempfile::TempDir, layer: RnsLink) -> Sid
             }
         })
         .collect();
+    let keys = layer.own_keys();
     let route = NodeRoute {
-        reticulum_x25519_pubkey: [1; 32],
-        reticulum_ed25519_pubkey: [2; 32],
+        reticulum_x25519_pubkey: keys.reticulum_x25519,
+        reticulum_ed25519_pubkey: keys.reticulum_ed25519,
         destination_hash: layer.own_destination(),
         app_name: "ciris".to_owned(),
         aspects: vec!["edge".to_owned(), "rns-witness".to_owned()],
@@ -521,4 +521,314 @@ async fn node_two_nodes_over_rns_udp_loopback_come_up_and_converge() {
     .await
     .unwrap();
     two_nodes_converge((da, la), (db, lb)).await;
+}
+
+/// Two nodes that reach each other only through a server between them, and the
+/// server, which can be restarted on its port and its folder.
+struct Through {
+    port: u16,
+    /// The port the server answers address probes on: then the two may go
+    /// direct.
+    probes: Option<u16>,
+    hub_dir: tempfile::TempDir,
+    hub: Option<RnsLink>,
+    a: Side,
+    b: Side,
+    ma: MeshHandle,
+    mb: MeshHandle,
+}
+
+async fn hub_on(port: u16, dir: &std::path::Path, probes: Option<u16>) -> Option<RnsLink> {
+    let mut c = rns_config(dir, vec![]);
+    c.enable_transport = true;
+    c.listen = vec![lo(port)];
+    c.direct = probes.map(|p| RnsDirectConfig {
+        serve_facilitator: Some(p),
+        ..RnsDirectConfig::default()
+    });
+    RnsLink::new(c).await.ok()
+}
+
+impl Through {
+    /// Both nodes name each other as wanted and run on the shipped timers.
+    async fn up() -> Self {
+        Self::up_with(None).await
+    }
+
+    /// [`Self::up`]; with `probes` the two have standing to know each other's
+    /// address, and punch a path of their own beside the server.
+    async fn up_with(probes: Option<u16>) -> Self {
+        let hub_dir = tempfile::tempdir().unwrap();
+        let (port, hub) = loop {
+            let port = free_tcp_port();
+            if let Some(h) = hub_on(port, hub_dir.path(), probes).await {
+                break (port, h);
+            }
+        };
+        let mut sides = Vec::new();
+        for name in ["a", "b"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut c = rns_config(dir.path(), vec![]);
+            c.bootstrap = vec![lo(port)];
+            c.direct = probes.map(|p| RnsDirectConfig {
+                facilitator: Some(lo(p).to_string()),
+                ..RnsDirectConfig::default()
+            });
+            let layer = RnsLink::new(c).await.unwrap();
+            sides.push(side(name, dir, layer).await);
+        }
+        let (b, a) = (sides.pop().unwrap(), sides.pop().unwrap());
+        learn(&a, &b);
+        learn(&b, &a);
+        if probes.is_some() {
+            a.store.set_may_show(b.me.clone(), MayShow::Yes);
+            b.store.set_may_show(a.me.clone(), MayShow::Yes);
+        }
+        // Where they go direct, one of them dials: of two links that crossed
+        // one is closed, and a proposal under way on it costs a minute
+        // (CIRISEdge#1240).
+        let dials = |s: &Side| probes.is_none() || s.name == "a";
+        let shipped = |s: &Side, of: &Side| {
+            let mut c = mesh_config(s, vec![of.route.destination_hash]);
+            c.prefer.retain(|_| dials(s));
+            c.dialer = DialerConfig::default();
+            c.driver.replicate = ReplicateConfig::default();
+            c.driver.tick_ms = 250;
+            c
+        };
+        let mb = Mesh::start(shipped(&b, &a)).await.unwrap();
+        let ma = Mesh::start(shipped(&a, &b)).await.unwrap();
+        eventually("attributed at both ends", || async {
+            ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+        })
+        .await;
+        Self {
+            port,
+            probes,
+            hub_dir,
+            hub: Some(hub),
+            a,
+            b,
+            ma,
+            mb,
+        }
+    }
+
+    /// [`Self::up_with`], once the two are on a path of their own. A proposal
+    /// that comes before the peer has attributed the link is refused, and the
+    /// next one is a minute off (CIRISEdge#1240): then another pair is set up.
+    async fn up_direct() -> Self {
+        for _ in 0..3 {
+            let t = Self::up_with(Some(free_udp_port())).await;
+            for _ in 0..(WAIT_MS / 50) {
+                if t.ma.direct_links() > 0 && t.mb.direct_links() > 0 {
+                    return t;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            for (m, peer) in [(&t.ma, &t.b.me), (&t.mb, &t.a.me)] {
+                let of = m.metrics_totals();
+                let of: Vec<_> = of.iter().filter(|(k, _)| k.contains("direct")).collect();
+                println!("{:?} {of:?}", m.direct_status(peer).await);
+            }
+            t.ma.shutdown(Duration::from_secs(2)).await;
+            t.mb.shutdown(Duration::from_secs(2)).await;
+        }
+        panic!("three pairs, and none went direct");
+    }
+
+    async fn restart_hub(&mut self) {
+        drop(self.hub.take());
+        for _ in 0..200 {
+            if let Some(h) = hub_on(self.port, self.hub_dir.path(), self.probes).await {
+                self.hub = Some(h);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the server's port did not come free");
+    }
+}
+
+/// Would catch two people who stay apart after the server between them
+/// restarted (CIRISEdge#1214): both held a link through it that was gone, and
+/// the one with nothing to say found out last, up to 44 s later. It drops it
+/// when it is connected again, and what was written then arrives. (The end that
+/// writes may find out by itself before that.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_two_nodes_are_together_again_soon_after_the_server_between_them_restarts() {
+    let mut t = Through::up().await;
+    put(&t.a, &t.ma, b"before").await;
+    eventually("b holds the first row", || async {
+        holds(&t.b, b"before").await
+    })
+    .await;
+    for (i, row) in [&b"after one"[..], b"after two"].iter().enumerate() {
+        // A connection that stood for ten seconds is tried again quickly, one
+        // that did not after five (leviculum's `QUICK_AFTER`).
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        let quiet = if i == 0 { &t.b } else { &t.a };
+        let before = quiet.layer.counters().carrier_closed;
+        t.restart_hub().await;
+        let t0 = std::time::Instant::now();
+        // The quiet end is a different one each time.
+        let quiet = if i == 0 {
+            put(&t.a, &t.ma, row).await;
+            &t.b
+        } else {
+            put(&t.b, &t.mb, row).await;
+            &t.a
+        };
+        eventually("the row written after the restart", || async {
+            holds(quiet, row).await
+        })
+        .await;
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+        let closed = quiet.layer.counters().carrier_closed;
+        assert!(closed > before, "{}: {closed} after {before}", quiet.name);
+    }
+    t.ma.shutdown(Duration::from_secs(2)).await;
+    t.mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a node that ends its own direct link (CIRISEdge#1214, found by
+/// CIRISAgent: calls that never rang). What ends the links of a connection that
+/// is back must not touch a link that has just moved onto a path of its own:
+/// that interface is new, and its announces are repeated after one and after
+/// four seconds, each time as an interface that came up. And when the server
+/// restarts, the two who go direct are not parted by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_a_direct_link_stays_when_its_path_is_new_and_when_the_server_restarts() {
+    let mut t = Through::up_direct().await;
+    // Past both repeats, and long enough for a quick way back to the server.
+    for _ in 0..110 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            t.ma.direct_links() > 0 && t.mb.direct_links() > 0,
+            "a direct link was lost: {:?} {:?}",
+            t.a.layer.counters().carrier_closed,
+            t.b.layer.counters().carrier_closed
+        );
+    }
+    t.restart_hub().await;
+    let back = |m: &MeshHandle| m.metrics_totals().get("mesh_node_carrier_back").copied();
+    eventually("both are back at the server", || async {
+        back(&t.ma) >= Some(1) && back(&t.mb) >= Some(1)
+    })
+    .await;
+    put(&t.a, &t.ma, b"after the restart").await;
+    eventually("the row crosses", || async {
+        holds(&t.b, b"after the restart").await
+    })
+    .await;
+    for (s, m) in [(&t.a, &t.ma), (&t.b, &t.mb)] {
+        assert!(m.direct_links() > 0, "{} lost its direct link", s.name);
+        assert_eq!(s.layer.counters().carrier_closed, 0, "{}", s.name);
+    }
+    t.ma.shutdown(Duration::from_secs(2)).await;
+    t.mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a peer that goes on with a link this node closed on its direct
+/// path (CIRISEdge#1030): the notice was lost with the path, and the peer sent
+/// into the closed link for ten seconds and more. It hears of it, and what is
+/// written then crosses on a new link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_a_direct_link_closed_at_one_end_is_closed_at_the_other() {
+    const BY_PEER: &str = "link_closed_peer";
+    let t = Through::up_direct().await;
+    let told = || t.mb.metrics_totals().get(BY_PEER).copied().unwrap_or(0);
+    let before = told();
+    let mut events = t.ma.links().unwrap();
+    let mut links = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        match ev {
+            LinkOut::Up(up) => links.push(up.link),
+            LinkOut::Down { link: gone, .. } => links.retain(|l| *l != gone),
+        }
+    }
+    assert!(!links.is_empty(), "a link to b");
+    for link in links {
+        t.a.layer.close(link).await;
+    }
+    let t0 = std::time::Instant::now();
+    while told() == before {
+        assert!(t0.elapsed() < Duration::from_secs(3), "b was not told");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    put(&t.b, &t.mb, b"after the close").await;
+    eventually("the row crosses", || async {
+        holds(&t.a, b"after the close").await
+    })
+    .await;
+    t.ma.shutdown(Duration::from_secs(2)).await;
+    t.mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// How long two people are apart when the server between them restarts: a row
+/// put the moment it is back, and when the other holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement, minutes long: run it by name"]
+async fn node_measure_a_restart_of_the_server_between_two_nodes() {
+    let rounds: u32 = std::env::var("ROUNDS").map_or(8, |v| v.parse().unwrap());
+    let stand: u64 = std::env::var("STAND_S").map_or(20, |v| v.parse().unwrap());
+    let mut t = Through::up().await;
+    for i in 0..rounds {
+        tokio::time::sleep(Duration::from_secs(stand)).await;
+        let before = [t.ma.metrics_totals(), t.mb.metrics_totals()];
+        t.restart_hub().await;
+        let t0 = std::time::Instant::now();
+        let row = format!("written after restart {i}").into_bytes();
+        let from_a = i % 2 == 0;
+        if from_a {
+            put(&t.a, &t.ma, &row).await;
+        } else {
+            put(&t.b, &t.mb, &row).await;
+        }
+        let to = if from_a { &t.b } else { &t.a };
+        let mut seen: Vec<String> = Vec::new();
+        let mut last = before.clone();
+        while !holds(to, &row).await && t0.elapsed() < Duration::from_secs(90) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            for (n, m, l) in [("a", &t.ma, 0), ("b", &t.mb, 1)] {
+                let now = m.metrics_totals();
+                for (k, v) in &now {
+                    let was = last[l].get(k).copied().unwrap_or(0);
+                    let told = [
+                        "link_",
+                        "carrier",
+                        "handshake",
+                        "stale",
+                        "duplicate",
+                        "dial_f",
+                    ];
+                    let all = std::env::var_os("ALL").is_some()
+                        && !["load_", "walk_gate", "uplink"]
+                            .iter()
+                            .any(|w| k.contains(w));
+                    if *v > was && (all || told.iter().any(|w| k.contains(w))) {
+                        seen.push(format!(
+                            "{:.1}s {n} {k}+{}",
+                            t0.elapsed().as_secs_f32(),
+                            v - was
+                        ));
+                    }
+                }
+                last[l] = now;
+            }
+        }
+        let (ca, cb) = (t.a.layer.counters(), t.b.layer.counters());
+        println!(
+            "restart {i} from {}: {:.1} s, closed {}/{}, asked again {}/{}\n    {}",
+            if from_a { "a" } else { "b" },
+            t0.elapsed().as_secs_f32(),
+            ca.carrier_closed,
+            cb.carrier_closed,
+            ca.dial_reasked,
+            cb.dial_reasked,
+            seen.join("\n    ")
+        );
+    }
+    t.ma.shutdown(Duration::from_secs(2)).await;
+    t.mb.shutdown(Duration::from_secs(2)).await;
 }

@@ -44,6 +44,9 @@ pub enum LinkEvent {
         /// The message.
         bytes: Vec<u8>,
     },
+    /// A connection of this node to another, not a link, had been lost and is
+    /// back: what could not be reached meanwhile may be now.
+    CarrierBack,
     /// The link is gone. No more events arrive for it.
     Closed {
         /// The link.
@@ -327,6 +330,9 @@ pub enum CloseReason {
     StallGuard,
     /// The node no longer held the link and the layer let the record go.
     Vanished,
+    /// The connection it ran over was lost and is back: the far end of that
+    /// connection does not know the link any longer.
+    CarrierLost,
     /// The layer cannot say: a timeout, a failed proof, a removed interface,
     /// or a close forced from outside.
     Unknown,
@@ -342,6 +348,7 @@ impl CloseReason {
             Self::IdleReap => "link_closed_idle",
             Self::StallGuard => "link_closed_stall",
             Self::Vanished => "link_closed_vanished",
+            Self::CarrierLost => "link_closed_carrier",
             Self::Unknown => "link_closed_unknown",
         }
     }
