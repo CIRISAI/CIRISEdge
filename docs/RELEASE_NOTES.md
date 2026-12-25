@@ -48,7 +48,8 @@ that end went on sending into the closed link for ten seconds and more. After a 
 dial at once and one of the two links is closed, a first message now and then took 12 s and more. The notice
 now goes out before the path does, and once more through the server (#1030, leviculum 0.35.0+ciris.6).
 With such a link the known way to the other was gone too, and a node was not let ask for it again for
-twenty seconds after it had last asked, though that had been answered. Now it asks at once.
+twenty seconds after it had last asked, though that had been answered. Now it asks at once. And of two
+links to one peer over a direct path, the one that is kept keeps the path as well (#1214).
 
 **Measured** with a ciris-server build on each:
 
@@ -57,12 +58,18 @@ twenty seconds after it had last asked, though that had been answered. Now it as
 | A new device over a line of 200 kbit/s lists the contact | 5 of 11 rounds | 10 of 10 |
 | The same over a mobile line, slowest device | 7 s | 3.6 s |
 | Messages written as a new device joins are on all four devices, text included | 15 of 16 rounds | 16 of 16, in 3 to 4 s |
-| First message after a restart in a chat of 500, median (writer's restart, reader's restart) | 1.9 s, 2.1 s | 1.6 s, 1.9 s |
-| First message after the reader's restart takes more than 6 s | 3 of 24 | 1 of 24 (#1233) |
-| The server between two people restarts, a message sent at that moment is read after (16 restarts) | 4.6 to 43 s, median 6 | 1.5 to 3.2 s, median 2 |
-| A call on slow, long and ordinary lines rings | 12 of 12 (slow) | 30 of 30 |
+| The server between two people restarts, no direct link: a message sent at that moment is read after | 4.6 to 43 s, 16 restarts | 2.1 to 2.5 s, 8 restarts |
+| One of two in a home network restarts: the first message to them is read after | 20 of 60 over 5 s, nine of them 33 to 42 | 7 of 30 over 5 s, longest 5.6 (#1243) |
+| The app is killed and starts again: starts whose first message takes more than 5 s | 0 of 80 | 0 of 128 |
+| A call on slow and ordinary lines rings | 12 of 12 (slow) | 48 of 48, after 3 to 4 s |
+| While a direct link stands, media the server carries in a call | not measured | none |
 
 Not measured on a running server yet: a full server. That rests on the tests of this repository.
+
+**Known.** Where one of two has a line of its own to the other, as in a home network, the first message
+after a restart can take five to six seconds (#1243). A direct link can be given up on a slow line because a
+packet comes late (leviculum#131). When the line becomes much slower during a call, the sound can stop until
+it is fast again (#1244). All three are in 47.7.1 as well.
 
 persist v63.4.2 and CIRISVerify v26.1.0 are unchanged; no wire change.
 
