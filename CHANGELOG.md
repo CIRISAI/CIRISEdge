@@ -46,6 +46,8 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   - Video with no known limit of the line goes out at 16 KB a millisecond after the first 64 KB, and a unit
     counts for 2 KB at least. A call's sound goes before it. The queue a call's packets arrive in holds an
     eighth of a second at that rate.
+  - Over a direct path the socket is asked to hold 4 MB (leviculum#135): Windows gives 64 KB by itself, four
+    milliseconds of a large picture.
 - **A receiver no longer leaves its only source when a camera is switched off.** The pause was read as the
   source's silence if the last chunk before it had come out of turn, as one that was repeated does.
 - **A rate limit that is gone is told**: `CallEvent::TargetBitrate { bps: u64::MAX }`. A call that had to go down
