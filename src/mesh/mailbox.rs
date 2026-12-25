@@ -146,10 +146,16 @@ pub struct MailboxConfig {
     /// Longest hold, in milliseconds. An envelope's own ttl may shorten it,
     /// never lengthen it. Default two hours, the longest an envelope lives.
     pub max_hold_ms: u64,
-    /// Most envelopes accepted from one link per window. Default 20.
-    pub per_link_per_window: u32,
+    /// Most envelopes accepted at once from one attributed link. Default 60: the
+    /// invitations, answers and keys of a new group, with their rows, come in one
+    /// go, and one link may carry the mail of everybody behind a relay.
+    pub per_link_at_once: u32,
+    /// After that, how long until one more is (ms). Default 1000. So whoever is
+    /// refused for the rate has room again after this long, not when some window
+    /// ends.
+    pub per_link_every_ms: u64,
     /// Most `RoomBody` envelopes accepted from one attributed link per window,
-    /// counted apart from `per_link_per_window`. A room body is never held, and
+    /// counted apart from the others. A room body is never held, and
     /// a call's words (rings, asks, answers) travel in it: they must not wait
     /// behind a link's other mail. Default 240.
     pub room_body_per_link_per_window: u32,
@@ -199,7 +205,8 @@ impl Default for MailboxConfig {
             max_held_per_recipient_bytes: 256 * 1024,
             max_recipients_tracked: 8_192,
             max_hold_ms: 7_200_000,
-            per_link_per_window: 20,
+            per_link_at_once: 60,
+            per_link_every_ms: 1_000,
             room_body_per_link_per_window: 240,
             window_ms: 60_000,
             seen_ids: 32_768,
@@ -467,6 +474,8 @@ struct LinkState {
     member_of: HashMap<[u8; RECIPIENT_LEN], Membership>,
     window_start: u64,
     window_count: u32,
+    /// When all that `per_link_at_once` allows is free again.
+    free_at: u64,
     /// Room bodies charged in this window (`room_body_per_link_per_window`).
     room_window_count: u32,
 }
@@ -940,6 +949,7 @@ impl Mailbox {
                 member_of: HashMap::new(),
                 window_start: now,
                 window_count: 0,
+                free_at: 0,
                 room_window_count: 0,
             },
         );
@@ -966,6 +976,7 @@ impl Mailbox {
                 member_of: HashMap::new(),
                 window_start: now,
                 window_count: 0,
+                free_at: 0,
                 room_window_count: 0,
             },
         );
@@ -1156,10 +1167,18 @@ impl Mailbox {
                 return Some(TOKEN_STRANGER_RATE);
             }
             self.node_window_count = self.node_window_count.saturating_add(1);
-        } else if ls.window_count >= self.cfg.per_link_per_window {
+            ls.window_count = ls.window_count.saturating_add(1);
+            return None;
+        }
+        // Each one takes `every` of the time ahead, and gives it back as it goes
+        // by. A refused one takes none.
+        let every = self.cfg.per_link_every_ms;
+        let free_at = ls.free_at.max(now);
+        let most = every.saturating_mul(u64::from(self.cfg.per_link_at_once.saturating_sub(1)));
+        if free_at - now > most {
             return Some(TOKEN_RATE_LIMITED);
         }
-        ls.window_count = ls.window_count.saturating_add(1);
+        ls.free_at = free_at.saturating_add(every);
         None
     }
 
@@ -1834,10 +1853,10 @@ mod tests {
     /// Catches a rate check that runs after the store, so a flood still
     /// fills the mailbox.
     #[test]
-    fn the_per_link_rate_is_charged_first_and_resets_each_window() {
+    fn the_per_link_rate_is_charged_first_and_comes_back_one_at_a_time() {
         let mut m = Mailbox::new(MailboxConfig {
             hold: true,
-            per_link_per_window: 3,
+            per_link_at_once: 3,
             ..MailboxConfig::default()
         });
         attr(&mut m, L1, false, 0);
@@ -1852,9 +1871,43 @@ mod tests {
         // A duplicate of a known id is charged too.
         let a = feed(&mut m, L1, &sealed(0, 7, 60, 0, 5), 30);
         assert_eq!(counts(&a, TOKEN_RATE_LIMITED), 1);
-        // A new window.
-        let a = feed(&mut m, L1, &sealed(4, 7, 60, 0, 5), 60_010);
-        assert_eq!(acks(&a), vec![(L1, SealedStatus::Held)]);
+        // One second after the first of them there is room for one more, and what
+        // was refused took none of it.
+        for (id, at, status) in [
+            (4, 1_009, SealedStatus::RateLimited),
+            (5, 1_010, SealedStatus::Held),
+            (6, 1_011, SealedStatus::RateLimited),
+            (7, 2_010, SealedStatus::Held),
+        ] {
+            let a = feed(&mut m, L1, &sealed(id, 7, 60, 0, 5), at);
+            assert_eq!(acks(&a), vec![(L1, status)], "{id} at {at}");
+        }
+    }
+
+    /// Catches a budget a new group doesn't fit in: six in a row took up to 75 s
+    /// (CIRISServer#1121).
+    #[test]
+    fn the_letters_of_a_new_group_fit_and_the_next_group_soon_does() {
+        let mut m = Mailbox::new(MailboxConfig::default());
+        m.on(MailEvent::LocalRecipients {
+            recipients: vec![rid(7)],
+        });
+        attr(&mut m, L1, false, 0);
+        // Thirty letters every ten seconds, each time in one go.
+        let mut id = 0;
+        for (group, most_ms) in [(0, 0), (1, 0), (2, 10_000)] {
+            let mut now = group * 10_000;
+            for _ in 0..30 {
+                while acks(&feed(&mut m, L1, &sealed(id, 7, 60, 0, 5), now))
+                    != [(L1, SealedStatus::Delivered)]
+                {
+                    now += 1_000;
+                }
+                id += 1;
+            }
+            let waited = now - group * 10_000;
+            assert!(waited <= most_ms, "group {group}: {waited} ms");
+        }
     }
 
     /// Catches a link that can dodge the rate by being a different link
@@ -1863,7 +1916,7 @@ mod tests {
     fn the_rate_is_kept_per_link() {
         let mut m = Mailbox::new(MailboxConfig {
             hold: true,
-            per_link_per_window: 1,
+            per_link_at_once: 1,
             ..MailboxConfig::default()
         });
         attr(&mut m, L1, false, 0);
@@ -1957,7 +2010,7 @@ mod tests {
         let mut m = Mailbox::new(MailboxConfig {
             hold: true,
             max_held_per_recipient: 2,
-            per_link_per_window: u32::MAX,
+            per_link_at_once: u32::MAX,
             ..MailboxConfig::default()
         });
         attr(&mut m, L1, false, 0);
@@ -1993,7 +2046,7 @@ mod tests {
     fn one_recipients_flood_does_not_displace_another_recipients_mail() {
         let mut m = Mailbox::new(MailboxConfig {
             hold: true,
-            per_link_per_window: u32::MAX,
+            per_link_at_once: u32::MAX,
             ..MailboxConfig::default()
         });
         attr(&mut m, L1, false, 0);
@@ -2047,7 +2100,7 @@ mod tests {
     fn ten_thousand_envelopes_for_invented_recipients_stay_within_the_bounds() {
         let cfg = MailboxConfig {
             hold: true,
-            per_link_per_window: u32::MAX,
+            per_link_at_once: u32::MAX,
             max_held_total_bytes: 4_000,
             max_recipients_tracked: 300,
             ..MailboxConfig::default()
@@ -2820,7 +2873,7 @@ mod tests {
     #[test]
     fn room_bodies_have_their_own_budget_on_an_attributed_link() {
         let mut m = Mailbox::new(MailboxConfig {
-            per_link_per_window: 2,
+            per_link_at_once: 2,
             room_body_per_link_per_window: 3,
             ..MailboxConfig::default()
         });
@@ -2845,7 +2898,7 @@ mod tests {
         let a = feed(&mut m, L1, &room(13, 7, 0), 4);
         assert_eq!(acks(&a), vec![(L1, SealedStatus::RateLimited)]);
         assert_eq!(counts(&a, TOKEN_RATE_LIMITED), 1);
-        // Both budgets open again with the window.
+        // The room bodies' budget opens again with the window.
         let a = feed(&mut m, L1, &room(14, 7, 0), 60_004);
         assert_eq!(acks(&a), vec![(L1, SealedStatus::Delivered)]);
     }
@@ -2949,7 +3002,7 @@ mod tests {
         let mut m = Mailbox::new(MailboxConfig {
             hold: true,
             seen_ids: 3,
-            per_link_per_window: u32::MAX,
+            per_link_at_once: u32::MAX,
             ..MailboxConfig::default()
         });
         m.on(MailEvent::LocalRecipients {
@@ -2993,7 +3046,7 @@ mod tests {
             seen_ids: 100,
             stranger_per_window: u32::MAX,
             stranger_per_link_per_window: u32::MAX,
-            per_link_per_window: u32::MAX,
+            per_link_at_once: u32::MAX,
             ..MailboxConfig::default()
         });
         attr(&mut m, L1, false, 0);
