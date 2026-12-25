@@ -60,7 +60,7 @@ impl Node {
             .iter()
             .filter_map(|o| match o {
                 RecvOut::Deliver(f) => Some(f),
-                RecvOut::Forward { .. } | RecvOut::Verified { .. } => None,
+                _ => None,
             })
             .collect()
     }
@@ -757,32 +757,32 @@ fn rf(seq: u64, epoch: u64, stream: u8) -> ReceivedFrame {
 fn the_reorder_window_releases_in_order_skips_at_its_deadline_and_counts() {
     let mut w = ReorderWindow::new();
     let seqs = |v: Vec<Released>| v.into_iter().map(|(f, _)| f.chunk_seq).collect::<Vec<_>>();
-    assert_eq!(seqs(w.push(rf(0, 1, 1), false, 0).0), vec![0]);
+    assert_eq!(seqs(w.push(rf(0, 1, 1), false, 0, 0).0), vec![0]);
     assert_eq!(
-        seqs(w.push(rf(2, 1, 1), false, 10).0),
+        seqs(w.push(rf(2, 1, 1), false, 0, 10).0),
         Vec::<u64>::new(),
         "1 is missing: wait"
     );
     assert_eq!(w.next_deadline(), Some(10 + 100), "twice the 50 ms prior");
     assert_eq!(
-        seqs(w.push(rf(1, 1, 1), false, 20).0),
+        seqs(w.push(rf(1, 1, 1), false, 0, 20).0),
         vec![1, 2],
         "it came inside the window"
     );
     // A gap that never fills is skipped at its deadline.
-    assert!(w.push(rf(5, 1, 1), false, 30).0.is_empty());
+    assert!(w.push(rf(5, 1, 1), false, 0, 30).0.is_empty());
     assert_eq!(seqs(w.tick(129)), Vec::<u64>::new());
     assert_eq!(seqs(w.tick(130)), vec![5]);
     assert_eq!(w.counts().skipped, 2, "3 and 4");
     // A duplicate and a straggler.
-    assert!(w.push(rf(5, 1, 1), false, 140).0.is_empty());
+    assert!(w.push(rf(5, 1, 1), false, 0, 140).0.is_empty());
     assert_eq!(w.counts().duplicates, 1);
-    assert!(w.push(rf(3, 1, 1), false, 150).0.is_empty());
+    assert!(w.push(rf(3, 1, 1), false, 0, 150).0.is_empty());
     assert_eq!(w.counts().late, 1);
     // The window follows the gap: copies 200 ms apart widen it, within bounds.
     let before = w.window_for(StreamId([1; 32]));
-    w.push(rf(6, 1, 1), false, 1000);
-    w.push(rf(6, 1, 1), false, 1200);
+    w.push(rf(6, 1, 1), false, 0, 1000);
+    w.push(rf(6, 1, 1), false, 0, 1200);
     assert!(w.window_for(StreamId([1; 32])) > before);
     assert!(w.window_for(StreamId([1; 32])) <= REORDER_WINDOW_MAX_MS);
     assert!(w.window_for(StreamId([77; 32])) >= REORDER_WINDOW_MIN_MS);
@@ -794,7 +794,7 @@ fn the_reorder_window_is_bounded_and_names_its_drops() {
     // Chunk 0 never comes; the rest pile up behind it until the buffer is full.
     let mut dropped = 0;
     for i in 1..=(MAX_BUFFER_PER_STREAM as u64 + 10) {
-        if w.push(rf(i, 1, 1), false, 0).1 == Some("call_reorder_overflow") {
+        if w.push(rf(i, 1, 1), false, 0, 0).1 == Some("call_reorder_overflow") {
             dropped += 1;
         }
     }
@@ -802,10 +802,10 @@ fn the_reorder_window_is_bounded_and_names_its_drops() {
     // Streams are bounded too.
     let mut w = ReorderWindow::new();
     for s in 0..MAX_STREAM_WINDOWS as u8 {
-        assert!(w.push(rf(0, 1, s), false, 0).1.is_none());
+        assert!(w.push(rf(0, 1, s), false, 0, 0).1.is_none());
     }
     assert_eq!(
-        w.push(rf(0, 1, 200), false, 0).1,
+        w.push(rf(0, 1, 200), false, 0, 0).1,
         Some("call_reorder_streams_full")
     );
     assert_eq!(w.streams(), MAX_STREAM_WINDOWS);
@@ -819,10 +819,10 @@ fn the_reorder_window_is_bounded_and_names_its_drops() {
 fn a_new_epoch_starts_at_chunk_zero() {
     let mut w = ReorderWindow::new();
     for i in 0..3 {
-        assert_eq!(w.push(rf(i, 1, 1), false, 0).0.len(), 1);
+        assert_eq!(w.push(rf(i, 1, 1), false, 0, 0).0.len(), 1);
     }
     // Epoch 2's chunk 0 sorts after epoch 1's: the window moves on at once.
-    let (out, _) = w.push(rf(0, 2, 1), false, 5);
+    let (out, _) = w.push(rf(0, 2, 1), false, 0, 5);
     assert!(
         out.is_empty(),
         "it waits one window for the old epoch's tail"
@@ -846,7 +846,12 @@ fn an_unknown_link_and_a_wrong_hop_key_are_named_drops() {
     assert_eq!(n.stage.count("call_link_unknown"), 1);
     n.feed(1000, LinkId(1), 1, &[0u8; 10]);
     assert_eq!(n.stage.count("call_chunk_too_short"), 1);
-    n.feed(1000, LinkId(1), 2, &vec![0u8; 500]);
+    n.feed(
+        1000,
+        LinkId(1),
+        2,
+        &vec![0u8; crate::call::wire::MAX_CHUNK_LEN + 1],
+    );
     assert_eq!(n.stage.count("call_chunk_too_long"), 1);
     // A chunk with no route here.
     let mut m = Node::new(keys_for(&[3]));
@@ -919,7 +924,7 @@ fn a_relay_forwards_by_each_childs_layer_cap_and_never_back_the_way_it_came() {
         .iter()
         .filter_map(|o| match o {
             RecvOut::Forward { to, .. } => Some(to.clone()),
-            RecvOut::Deliver(_) | RecvOut::Verified { .. } => None,
+            _ => None,
         })
         .collect();
     assert_eq!(tos, vec![vec![LinkId(7), LinkId(8)], vec![LinkId(7)]]);

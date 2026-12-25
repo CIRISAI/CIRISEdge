@@ -549,9 +549,9 @@ impl HintPath {
 }
 
 /// Packets of this node that the link layer took and did not send, or refused,
-/// since it started. A queue on the way to an interface was full, or a media
-/// packet grew too old in one (CIRISServer#1122: 80% of a large keyframe went
-/// this way and no counter said so).
+/// or that came and were not handed on, since it started. A queue was full, or a
+/// media packet grew too old in one (CIRISServer#1122: 80% of a large keyframe
+/// went this way and no counter said so).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EgressLost {
     /// Refused, of the class audio.
@@ -562,6 +562,12 @@ pub struct EgressLost {
     pub refused_other: u64,
     /// Audio and video dropped for their age.
     pub aged_media: u64,
+    /// Datagrams that came and found this layer's queue full.
+    pub shed_in: u64,
+    /// Datagrams that came on a link nobody holds.
+    pub unknown_in: u64,
+    /// Data that came and found the transport's own queue full.
+    pub events_in: u64,
 }
 
 /// A link layer: dial, send, close, announce, and one event stream.

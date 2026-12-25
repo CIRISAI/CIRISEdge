@@ -158,6 +158,35 @@ opt-level = 3
 [profile.dev.package.sha3]
 opt-level = 3
 
+# Every packet of a call is sealed for its link (AES-GCM in Rust), and a 4K picture is a thousand of them. At opt-level
+# 0 that seal alone took more than the time between two pictures. The same reason as the dalek crates above.
+[profile.dev.package.ciris-crypto]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.ctr]
+opt-level = 3
+
+[profile.dev.package.cipher]
+opt-level = 3
+
+[profile.dev.package.inout]
+opt-level = 3
+
+[profile.dev.package.ghash]
+opt-level = 3
+
+[profile.dev.package.polyval]
+opt-level = 3
+
+[profile.dev.package.universal-hash]
+opt-level = 3
+
 # Benches (docs/BENCHMARKS.md). `harness = false`: criterion (or iai-callgrind) owns main.
 # calibration is the runner-noise anchor and runs first in any A/B.
 [[bench]]

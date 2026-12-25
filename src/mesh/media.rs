@@ -90,7 +90,7 @@ pub const IN_SHED: &str = "mesh_media_queue_full";
 pub const CONGESTED: &str = "mesh_media_congested";
 
 /// Capacity of the inbound media queue of one link: an eighth of a second at the
-/// rate a large frame is spread at ([`super::pace::VIDEO_SPREAD_PER_MS`]), so a
+/// rate a large frame is spread at ([`super::pace::VIDEO_SPREAD_BYTES`]), so a
 /// call that is not run for a moment loses none of it.
 pub const MEDIA_IN_CAPACITY: usize = 1_024;
 

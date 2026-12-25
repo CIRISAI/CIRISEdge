@@ -2828,6 +2828,9 @@ impl LinkLayer for RnsLink {
                 .into_iter()
                 .map(|c| stats.class(c).dropped_packets)
                 .sum(),
+            shed_in: self.inner.dgram_shed.load(Ordering::Relaxed),
+            unknown_in: self.inner.dgram_unknown.load(Ordering::Relaxed),
+            events_in: self.inner.node.plane_stats().data_dropped_total,
         }
     }
 

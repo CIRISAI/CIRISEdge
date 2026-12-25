@@ -545,8 +545,8 @@ pub struct CallLinkInput {
 struct MediaAdapter(MediaPort);
 
 impl MediaOut for MediaAdapter {
-    fn try_send(&self, d: &[u8]) -> Result<(), CallMediaError> {
-        self.0.try_send(d).map(|_| ()).map_err(|e| match e {
+    fn try_send(&self, d: &[u8]) -> Result<u32, CallMediaError> {
+        self.0.try_send(d).map_err(|e| match e {
             MediaSendError::NotReady => CallMediaError::NotReady,
             MediaSendError::Congested => CallMediaError::Congested,
             MediaSendError::TooLarge { max } => CallMediaError::TooLarge { max },

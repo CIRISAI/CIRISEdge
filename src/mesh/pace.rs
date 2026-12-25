@@ -40,13 +40,14 @@
 //!
 //! # Video with no budget in force
 //!
-//! A frame is cut into pieces of 245 bytes, so a large keyframe is a thousand
-//! units and more, for each link it goes out on. With no budget they left in one
-//! burst and overran queues of 256 on the way, at this end and at the other: of
-//! keyframes of 200 KB one in fifteen arrived, between two people on an idle
-//! machine (CIRISServer#1123). Video is spread instead: at most
-//! [`VIDEO_BURST_UNITS`] at once, then [`VIDEO_SPREAD_PER_MS`]. Audio goes first
-//! as ever, and no longer waits in the link layer behind a frame.
+//! A large keyframe is a thousand datagrams and more, for each link it goes out
+//! on. With no budget they left in one burst and overran queues of 256 on the
+//! way, at this end and at the other: of keyframes of 200 KB one in fifteen
+//! arrived, between two people on an idle machine (CIRISServer#1123). Video is
+//! spread instead: at most [`VIDEO_BURST_BYTES`] at once, then
+//! [`VIDEO_SPREAD_BYTES`] a millisecond. A unit counts for at least an eighth of
+//! that, for each is a signature to check at the other end. Audio goes first as
+//! ever, and no longer waits in the link layer behind a frame.
 //!
 //! # The reading
 //!
@@ -75,12 +76,16 @@ pub const AUDIO_QUEUE: usize = 64;
 /// Video queue bound, in units: a frame of 500 KB to three others. What is late
 /// goes by its deadline long before a slow rate fills it.
 pub const VIDEO_QUEUE: usize = 8_192;
-/// How many units of video go at once with no budget in force: well under the 256
-/// that each queue on the way holds.
-pub const VIDEO_BURST_UNITS: u32 = 96;
-/// How many units of video go in each millisecond after that: 200 KB to one
-/// other in about 0.1 s, to three in 0.3 s, both inside a unit's deadline.
-pub const VIDEO_SPREAD_PER_MS: u32 = 8;
+/// How many bytes of video go at once with no budget in force: half of what a
+/// socket holds for a reader that is not there at the moment.
+pub const VIDEO_BURST_BYTES: i64 = 64 << 10;
+/// How many go in each millisecond after that, 130 Mbit/s: a keyframe of 1 MB in
+/// 60 ms.
+pub const VIDEO_SPREAD_BYTES: i64 = 16 << 10;
+/// What a unit of video counts for at least. In chunks of the base size a
+/// keyframe of 200 KB takes 0.1 s to one other and 0.3 s to three, both inside a
+/// unit's deadline.
+const VIDEO_UNIT_LEAST: i64 = VIDEO_SPREAD_BYTES / 8;
 /// Bulk queue bound, in units (whole items, not their 4 kbit charges).
 pub const BULK_QUEUE: usize = 64;
 /// Blob (file piece) queue bound, in units. A serve core keeps at most
@@ -241,10 +246,11 @@ const fn idx(c: Class) -> usize {
     }
 }
 
-/// How many units of video may go now where no budget says so.
+/// How many bytes of video may go now where no budget says so. The unit that uses
+/// up what is left goes, and is paid for after.
 #[derive(Debug, Clone, Copy)]
 struct Spread {
-    left: u32,
+    left: i64,
     /// Refilled up to here (ms).
     at: u64,
 }
@@ -252,7 +258,7 @@ struct Spread {
 impl Default for Spread {
     fn default() -> Self {
         Self {
-            left: VIDEO_BURST_UNITS,
+            left: VIDEO_BURST_BYTES,
             at: 0,
         }
     }
@@ -260,26 +266,30 @@ impl Default for Spread {
 
 impl Spread {
     fn refill(&mut self, now_ms: u64) {
-        let ms = u32::try_from(now_ms.saturating_sub(self.at)).unwrap_or(u32::MAX);
+        let ms = i64::try_from(now_ms.saturating_sub(self.at)).unwrap_or(i64::MAX);
         self.left = ms
-            .saturating_mul(VIDEO_SPREAD_PER_MS)
+            .saturating_mul(VIDEO_SPREAD_BYTES)
             .saturating_add(self.left)
-            .min(VIDEO_BURST_UNITS);
+            .min(VIDEO_BURST_BYTES);
         self.at = self.at.max(now_ms);
     }
 
-    /// Whether one unit may go now; it is counted.
-    fn take(&mut self, now_ms: u64) -> bool {
+    /// Whether a unit of `bytes` may go now; if so it is counted.
+    fn take(&mut self, now_ms: u64, bytes: usize) -> bool {
         self.refill(now_ms);
         let ok = self.left > 0;
-        self.left = self.left.saturating_sub(1);
+        if ok {
+            let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
+            self.left = self.left.saturating_sub(bytes.max(VIDEO_UNIT_LEAST));
+        }
         ok
     }
 
     /// How long until one may (ms).
     fn wait_ms(&mut self, now_ms: u64) -> u64 {
         self.refill(now_ms);
-        u64::from(self.left == 0)
+        let owed = u64::try_from(-self.left).map_or(0, |o| o + 1);
+        owed.div_ceil(VIDEO_SPREAD_BYTES.unsigned_abs())
     }
 }
 
@@ -439,9 +449,10 @@ impl Pacer {
         if let Some(out) = self.pop_stale(now_ms, c) {
             return Some(out);
         }
-        let bits = self.queue(c)?.front()?.bits();
+        let head = self.queue(c)?.front()?;
+        let (bits, bytes) = (head.bits(), head.wire_bytes);
         let spread = c == Class::Video && self.budget.rate_bps().is_none();
-        if spread && !self.spread.take(now_ms) {
+        if spread && !self.spread.take(now_ms, bytes) {
             return None;
         }
         if self.budget.take(now_ms, c, bits) {
@@ -1438,20 +1449,24 @@ mod tests {
     #[test]
     fn the_spread_is_for_video_without_a_budget_only() {
         let mut p = Pacer::new();
-        for now in [0, 5_000] {
-            for _ in 0..=VIDEO_BURST_UNITS {
-                let _ = p.offer(now, unit(Class::Video, 245, None));
+        // Small units go by their number, large ones by their bytes.
+        for (now, bytes, at_once, each_ms) in
+            [(0, 245, 32, 8), (5_000, 245, 32, 8), (9_000, 8_348, 8, 2)]
+        {
+            for _ in 0..at_once + 2 * each_ms {
+                let _ = p.offer(now, unit(Class::Video, bytes, None));
             }
-            let (s, _) = drain_all(&mut p, now);
-            assert_eq!(s.len(), VIDEO_BURST_UNITS as usize);
+            assert_eq!(drain_all(&mut p, now).0.len(), at_once);
             assert_eq!(p.poll(now), Some(PaceOut::Wake(now + 1)));
-            assert_eq!(drain_all(&mut p, now + 1).0.len(), 1);
+            for ms in 1..=2 {
+                assert_eq!(drain_all(&mut p, now + ms).0.len(), each_ms);
+            }
         }
         let mut p = engaged(0, 50_000_000.0);
         for _ in 0..200 {
             let _ = p.offer(0, unit(Class::Video, 245, None));
         }
-        assert!(drain_all(&mut p, 0).0.len() > VIDEO_BURST_UNITS as usize);
+        assert!(drain_all(&mut p, 0).0.len() > 32);
     }
 
     #[test]

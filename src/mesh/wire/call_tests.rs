@@ -119,6 +119,8 @@ struct World {
     roster: Roster,
     members: Arc<TestMembers>,
     hub: GroupHub,
+    /// The nodes are of 47.8.0 for what they say they take: nothing.
+    older: Arc<AtomicBool>,
 }
 
 impl World {
@@ -202,6 +204,7 @@ impl World {
             roster,
             members,
             hub,
+            older: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -215,10 +218,37 @@ impl World {
         self.connect_as(a, b, PathKind::Unknown, None).await;
     }
 
+    /// [`Self::connect`] over real layers and a link that stands between them.
+    async fn connect_over(
+        &mut self,
+        a: usize,
+        b: usize,
+        layers: [Arc<crate::mesh::rns::RnsLink>; 2],
+        links: [LinkHandle; 2],
+    ) {
+        self.connect(a, b).await;
+        let (la, lb) = (self.ends[&(a, b)].link, self.ends[&(b, a)].link);
+        self.nodes[a].wire.on_link_closed(la);
+        self.nodes[b].wire.on_link_closed(lb);
+        for l in &layers {
+            let mut d = l.take_datagrams().unwrap();
+            let sinks =
+                Arc::clone(&self.nodes[if Arc::ptr_eq(l, &layers[0]) { a } else { b }].sinks);
+            tokio::spawn(async move {
+                while let Some(d) = d.recv().await {
+                    let sink = lock(&sinks).get(&d.link).cloned();
+                    if let Some(s) = sink {
+                        s.on_datagram(&d);
+                    }
+                }
+            });
+        }
+        let dyns: [Arc<dyn LinkLayer>; 2] = [layers[0].clone(), layers[1].clone()];
+        self.bind(a, b, links, dyns, PathKind::Neighbour, None);
+    }
+
     /// [`Self::connect`], the link on `path` and its media dial `dial_ms` old.
     async fn connect_as(&mut self, a: usize, b: usize, path: PathKind, dial_ms: Option<u64>) {
-        let id = u8::try_from(a * 8 + b + 3).unwrap();
-        let hs = HsLinkId([id; 16]);
         let la = self.nodes[a]
             .mem
             .dial(&Destination {
@@ -234,6 +264,23 @@ impl World {
             NetEvent::Up { .. } => {}
             other => panic!("expected Up at the initiator, got {other:?}"),
         }
+        let layers: [Arc<dyn LinkLayer>; 2] =
+            [self.nodes[a].mem.clone(), self.nodes[b].mem.clone()];
+        self.bind(a, b, [la, lb], layers, path, dial_ms);
+    }
+
+    /// Key the link `[la, lb]` over `layers` and hand it to both calls.
+    fn bind(
+        &mut self,
+        a: usize,
+        b: usize,
+        [la, lb]: [LinkHandle; 2],
+        [layer_a, layer_b]: [Arc<dyn LinkLayer>; 2],
+        path: PathKind,
+        dial_ms: Option<u64>,
+    ) {
+        let id = u8::try_from(a * 8 + b + 3).unwrap();
+        let hs = HsLinkId([id; 16]);
         // The keys: a first-contact handshake.
         let resp: Arc<dyn StaticDecap> = Arc::new(SoftStatic::from_seed(&[1; 32]));
         let init = Arc::new(SoftStatic::from_seed(&[2; 32]));
@@ -265,8 +312,6 @@ impl World {
         rh.confirm(&confirm).unwrap();
         let seal_a = SharedSeal::new(LinkSeal::new(&ik0.unwrap(), Role::Initiator, hs));
         let seal_b = SharedSeal::new(LinkSeal::new(&rk0, Role::Responder, hs));
-        let layer_a: Arc<dyn LinkLayer> = self.nodes[a].mem.clone();
-        let layer_b: Arc<dyn LinkLayer> = self.nodes[b].mem.clone();
         let (port_a, sink_a, media_a) = media_endpoint(la, layer_a, seal_a.clone());
         let (port_b, sink_b, media_b) = media_endpoint(lb, layer_b, seal_b.clone());
         port_a.gate().set(GateState::Open);
@@ -279,10 +324,17 @@ impl World {
         let (tx_b, mut rx_b) = mpsc::channel::<Frame>(CONTROL_BACKLOG);
         let (wire_a, wire_b) = (self.nodes[a].wire.clone(), self.nodes[b].wire.clone());
         let into_b = wire_b.clone();
+        // A node of 47.8.0 drops this message unread, and says none.
+        let unsaid = |old: &AtomicBool, bytes: &[u8]| {
+            old.load(Ordering::Relaxed) && crate::call::wire::Carries::decode(bytes).is_some()
+        };
+        let (old_a, old_b) = (Arc::clone(&self.older), Arc::clone(&self.older));
         tokio::spawn(async move {
             while let Some(f) = rx_a.recv().await {
                 if let Frame::Call { bytes } = f {
-                    into_b.on_call_frame(lb, &bytes);
+                    if !unsaid(&old_a, &bytes) {
+                        into_b.on_call_frame(lb, &bytes);
+                    }
                 }
             }
         });
@@ -290,7 +342,9 @@ impl World {
         tokio::spawn(async move {
             while let Some(f) = rx_b.recv().await {
                 if let Frame::Call { bytes } = f {
-                    into_a.on_call_frame(la, &bytes);
+                    if !unsaid(&old_b, &bytes) {
+                        into_a.on_call_frame(la, &bytes);
+                    }
                 }
             }
         });
@@ -2113,5 +2167,277 @@ async fn the_hop_counter_is_the_links_and_outlives_a_call() {
         before = hop;
         w.nodes[0].wire.end_call().unwrap();
         w.nodes[0].wire.join(w.spec(0)).await.unwrap();
+    }
+}
+
+/// Two real link layers over TCP on this machine, and a link between them.
+async fn real_link() -> (
+    [Arc<crate::mesh::rns::RnsLink>; 2],
+    [LinkHandle; 2],
+    Vec<tempfile::TempDir>,
+) {
+    use crate::mesh::rns::{RnsConfig, RnsIdentity, RnsLink};
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut dirs = Vec::new();
+    let mut layers = Vec::new();
+    for listens in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity");
+        let mut c = RnsConfig::new(RnsIdentity::File { path }, "ciris", &["edge", "measure"]);
+        if listens {
+            c.listen = vec![port];
+        } else {
+            c.bootstrap = vec![port];
+        }
+        layers.push(Arc::new(RnsLink::new(c).await.unwrap()));
+        dirs.push(dir);
+    }
+    let (b, a) = (layers.remove(0), layers.remove(0));
+    let to = Destination {
+        hash: b.own_destination(),
+    };
+    let la = loop {
+        b.announce(b"measure".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if let Ok(l) = a.dial_with_identity(&to, &b.own_keys()).await {
+            break l;
+        }
+    };
+    let mut events = b.take_events().unwrap();
+    let lb = loop {
+        if let Some(crate::mesh::link::LinkEvent::Up { link, .. }) = events.recv().await {
+            break link;
+        }
+    };
+    let mut ea = a.take_events().unwrap();
+    for mut e in [events, std::mem::replace(&mut ea, mpsc::channel(1).1)] {
+        tokio::spawn(async move { while e.recv().await.is_some() {} });
+    }
+    ([a, b], [la, lb], dirs)
+}
+
+/// What one end had of the other's sound and picture.
+#[derive(Debug, Default)]
+struct Came {
+    large: usize,
+    small: usize,
+    sounds: usize,
+    /// The latest of each, from capture to here (ms).
+    large_ms: u64,
+    small_ms: u64,
+    sound_ms: u64,
+}
+
+/// Both ends send `seconds` of 30 pictures a second, the first of each second
+/// `large` bytes and the others `small`, and a sound with each.
+async fn both_ways(w: &World, large: usize, small: usize, seconds: u32) -> [Came; 2] {
+    let mut tracks = Vec::new();
+    for n in 0..2 {
+        let sound = w.publish(n).await;
+        let codecs = CodecMap::new([CodecToken::H264]).unwrap();
+        let video = w.nodes[n]
+            .wire
+            .publish_track(codecs, Framing::Fragments, StreamKind::Media)
+            .await
+            .unwrap();
+        tracks.push((sound, video));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut hears = Vec::new();
+    for n in 0..2 {
+        let (wire, clock) = (w.nodes[n].wire.clone(), w.nodes[n].clock.clone());
+        let sound = tracks[1 - n].0;
+        hears.push(tokio::spawn(async move {
+            let mut c = Came::default();
+            while let Ok(Some(f)) =
+                tokio::time::timeout(Duration::from_secs(2), wire.next_call_frame()).await
+            {
+                let ms = clock.now_ms().saturating_sub(f.source_ms);
+                let (n, latest) = if f.stream == sound {
+                    (&mut c.sounds, &mut c.sound_ms)
+                } else {
+                    assert!(f.bytes.iter().all(|b| *b == 7), "whole and unchanged");
+                    if f.bytes.len() == large {
+                        (&mut c.large, &mut c.large_ms)
+                    } else {
+                        assert_eq!(f.bytes.len(), small);
+                        (&mut c.small, &mut c.small_ms)
+                    }
+                };
+                *n += 1;
+                *latest = ms.max(*latest);
+            }
+            c
+        }));
+    }
+    let t0 = std::time::Instant::now();
+    for i in 0..30 * seconds {
+        for (n, (sound, video)) in tracks.iter().enumerate() {
+            let frame = |codec, bytes| MediaFrame {
+                codec,
+                layer: Layer::BASE,
+                bytes: vec![7; bytes],
+                capture_ms: w.nodes[n].clock.now_ms(),
+            };
+            let bytes = if i % 30 == 0 { large } else { small };
+            let wire = &w.nodes[n].wire;
+            let _ = wire.push_media(*video, frame(CodecClass::TemporalLayered, bytes));
+            let _ = wire.push_media(*sound, frame(CodecClass::Opaque, 100));
+        }
+        let next = Duration::from_millis(u64::from(i + 1) * 33);
+        tokio::time::sleep(next.saturating_sub(t0.elapsed())).await;
+    }
+    let mut came = Vec::new();
+    for h in hears {
+        came.push(h.await.unwrap());
+    }
+    came.try_into().unwrap()
+}
+
+/// Two in a call whose line takes datagrams of `mtu`, is `delay_ms` long and
+/// loses `loss_ppm`.
+async fn two_on(mtu: usize, delay_ms: std::ops::RangeInclusive<u64>, loss_ppm: u32) -> World {
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.connect(0, 1).await;
+    let (a, b) = (w.nodes[0].hash, w.nodes[1].hash);
+    for (from, to) in [(a, b), (b, a)] {
+        let model = crate::mesh::link::mem::DatagramModel {
+            mtu,
+            delay_ms: delay_ms.clone(),
+            loss_ppm,
+            ..Default::default()
+        };
+        w.net.set_datagram_model(from, to, model);
+    }
+    w
+}
+
+/// A direct path of the usual size that loses one datagram in fifty, as Wi-Fi
+/// does. Would catch: a lost piece that is not asked for, or whose repeat comes
+/// too late, for then hardly one large picture is whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_pictures_come_whole_over_a_line_that_loses() {
+    let w = two_on(1_323, 1..=4, 20_000).await;
+    w.join_all().await;
+    let came = both_ways(&w, 300_000, 20_000, 2).await;
+    for (n, c) in came.iter().enumerate() {
+        let counts = w.nodes[n].wire.call_counters();
+        assert_eq!(
+            (c.large, c.small, c.sounds),
+            (2, 58, 60),
+            "{c:?} {counts:?}"
+        );
+        assert!(counts["call_datagram_repaired"] > 0, "{counts:?}");
+    }
+}
+
+/// A picture that can't be had any more: whoever sent it hears of it and is asked
+/// for a keyframe. Would catch: a receiver that says nothing, for then the picture
+/// stays broken until the encoder happens to make one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_picture_that_never_came_is_said_to_its_publisher() {
+    let w = two_on(1_323, 0..=0, 0).await;
+    w.join_all().await;
+    let codecs = CodecMap::new([CodecToken::H264]).unwrap();
+    let alice = &w.nodes[0];
+    let video = alice
+        .wire
+        .publish_track(codecs, Framing::Fragments, StreamKind::Media)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut asked = [0, 0];
+    for i in 0..60 {
+        // The line is dead for longer than anybody keeps what was sent: for a
+        // quarter of a second all of it came again.
+        let model = crate::mesh::link::mem::DatagramModel {
+            mtu: 1_323,
+            loss_ppm: if (10..40).contains(&i) { 1_000_000 } else { 0 },
+            ..Default::default()
+        };
+        w.net.set_datagram_model(alice.hash, w.nodes[1].hash, model);
+        let frame = MediaFrame {
+            codec: CodecClass::TemporalLayered,
+            layer: Layer::BASE,
+            bytes: vec![7; 20_000],
+            capture_ms: alice.clock.now_ms(),
+        };
+        alice.wire.push_media(video, frame).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let heard = events_of(&alice.wire).await;
+        let wanted = call_events(&heard)
+            .into_iter()
+            .filter(|e| matches!(e, CallEvent::KeyframeWanted { stream } if *stream == video));
+        asked[usize::from(i >= 10)] += wanted.count();
+    }
+    assert_eq!(asked[0], 0, "nothing was missing");
+    assert!(asked[1] >= 1, "{:?}", w.nodes[1].wire.call_counters());
+}
+
+/// With a node of 47.8.0 in the call everything is as it was. Would catch: a
+/// large piece, or a divided one, sent to somebody who can't read it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_an_older_node_the_pieces_stay_small() {
+    let w = two_on(1_323, 0..=0, 0).await;
+    w.older.store(true, Ordering::Relaxed);
+    w.join_all().await;
+    let came = both_ways(&w, 60_000, 5_000, 1).await;
+    for (n, c) in came.iter().enumerate() {
+        let counts = w.nodes[n].wire.call_counters();
+        assert_eq!(
+            (c.large, c.small, c.sounds),
+            (1, 29, 30),
+            "{c:?} {counts:?}"
+        );
+        let sent = w.net.datagram_stats(w.nodes[n].hash).sent;
+        assert!(sent > 800, "pieces of 245 bytes: {sent}");
+    }
+}
+
+/// A 4K call as it is over real links and over a line that loses. A measurement,
+/// run by name; `KB=2000 SMALL_KB=160` for another picture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn measure_a_4k_call() {
+    if let Ok(filter) = std::env::var("LOG") {
+        let log = tracing_subscriber::fmt().with_env_filter(filter);
+        let _ = log.with_ansi(false).try_init();
+    }
+    let from_env = |name: &str, or: usize| {
+        let v = std::env::var(name).ok();
+        1_000 * v.and_then(|v| v.parse::<usize>().ok()).unwrap_or(or)
+    };
+    let (large, small) = (from_env("KB", 2_000), from_env("SMALL_KB", 160));
+    let only = std::env::var("LINE").unwrap_or_default();
+    for line in ["TCP", "1 ms", "1 to 4 ms, 5 of 1,000 lost"] {
+        if !line.starts_with(&only) {
+            continue;
+        }
+        let mut dirs = Vec::new();
+        let w = match line {
+            "TCP" => {
+                let mut w = World::new(&["alice", "bob"]).await;
+                let (layers, links, d) = real_link().await;
+                dirs = d;
+                w.connect_over(0, 1, layers, links).await;
+                w
+            }
+            "1 ms" => two_on(1_323, 1..=1, 0).await,
+            _ => two_on(1_323, 1..=4, 5_000).await,
+        };
+        w.join_all().await;
+        let came = both_ways(&w, large, small, 5).await;
+        for (n, c) in came.iter().enumerate() {
+            println!("MEASURE {line}: {large}/{small} at {n}: {c:?}");
+            println!("MEASURE    counts {:?}", w.nodes[n].wire.call_counters());
+            println!(
+                "MEASURE    line {:?}",
+                w.net.datagram_stats(w.nodes[n].hash)
+            );
+        }
+        drop(dirs);
     }
 }

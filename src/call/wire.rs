@@ -38,17 +38,21 @@ pub const TRAILER_LEN: usize = 72;
 pub const TAG_LEN: usize = 16;
 /// Bytes a chunk adds to its media: header, two tags and the trailer.
 pub const CHUNK_OVERHEAD: usize = HEADER_LEN + TAG_LEN + TAG_LEN + TRAILER_LEN;
-/// The plaintext of the link seal's datagram lane at the base MTU. Every chunk
-/// is cut to this, never to the current link's size, so a relay can forward it
-/// onto any link unchanged.
+/// The plaintext of the link seal's datagram lane at the base MTU. A chunk of a
+/// call with a node up to 47.8.0 in it is cut to this, never to the current
+/// link's size, so a relay can forward it onto any link unchanged.
 pub const BASE_CHUNK_PLAINTEXT: usize = 401;
 /// The media bytes one chunk carries at the base budget.
 pub const BASE_FRAME_BUDGET: usize = BASE_CHUNK_PLAINTEXT - CHUNK_OVERHEAD;
 /// The shortest chunk: a header and two tags (an empty media frame, no trailer
 /// room is checked here; the trailer is checked after the outer open).
 pub const MIN_CHUNK_LEN: usize = HEADER_LEN + 2 * TAG_LEN;
-/// The longest chunk, which is the base plaintext.
-pub const MAX_CHUNK_LEN: usize = BASE_CHUNK_PLAINTEXT;
+/// The media bytes one chunk carries where all in the call take it: 33 times the
+/// base, for one signature. Each hop divides it for its link
+/// ([`super::parts`]).
+pub const LARGE_FRAME_BUDGET: usize = 8 * 1024;
+/// The longest chunk.
+pub const MAX_CHUNK_LEN: usize = LARGE_FRAME_BUDGET + CHUNK_OVERHEAD;
 /// The shortest outer plaintext: an inner tag and the trailer.
 pub const MIN_OPENED_LEN: usize = TAG_LEN + TRAILER_LEN;
 
@@ -75,6 +79,8 @@ const KIND_SHED: u8 = 0x06;
 const KIND_OFFER: u8 = 0x07;
 const KIND_STAMP: u8 = 0x08;
 const KIND_HELLO: u8 = 0x09;
+const KIND_CARRIES: u8 = 0x0A;
+const KIND_PICTURE_MISSING: u8 = 0x0B;
 /// [`Hello`]'s flag: the sender holds a leaf of the group it names.
 const HELLO_MEMBER: u8 = 0x01;
 
@@ -84,7 +90,7 @@ pub enum WireError {
     /// The chunk is shorter than a header and two tags.
     #[error("call chunk is too short")]
     ChunkTooShort,
-    /// The chunk is longer than the base plaintext.
+    /// The chunk is longer than any.
     #[error("call chunk is too long")]
     ChunkTooLong,
     /// A header field is off its rule: an unknown codec byte, or a layer the
@@ -670,6 +676,87 @@ impl Hello {
             member: flags & HELLO_MEMBER != 0,
             making: epoch & HELLO_MAKING != 0,
         })
+    }
+}
+
+/// Kind 0x0A: what the sender takes. It is said on each link as it comes up.
+///
+/// From then on the other end may send it media divided by [`super::parts`], ask
+/// for what was lost, and send chunks as large as both numbers allow. A node up to
+/// 47.8.0 drops the message unread and says none, so a call with one in it goes on
+/// as before. Like [`Hello`] it is between two ends and is no [`CallFrame`]. More
+/// after the two is for later, and ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Carries {
+    /// The most media bytes of one chunk that the sender takes.
+    pub most: u32,
+    /// The least that those take whom the sender has other links to: it may have
+    /// to forward a chunk to them. It is said again when it changes.
+    pub others: u32,
+}
+
+impl Carries {
+    /// The message: `ver || kind || most_be4 || others_be4`.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(10);
+        prefix(&mut out, KIND_CARRIES);
+        out.extend_from_slice(&self.most.to_be_bytes());
+        out.extend_from_slice(&self.others.to_be_bytes());
+        out
+    }
+
+    /// The message in `bytes`; `None` where it is of another kind.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Result<Self, WireError>> {
+        match bytes {
+            [CALL_VERSION, KIND_CARRIES, body @ ..] => {
+                let mut cur = Reader { rest: body };
+                let two = cur.u32().and_then(|most| Ok((most, cur.u32()?)));
+                Some(two.map(|(most, others)| Self { most, others }))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Kind 0x0B: a picture of `stream` did not come, and the ones after it can't be
+/// shown without it. It goes to the publisher, or to whoever has a link to it,
+/// and only to an end that said [`Carries`]; any other drops it unread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureMissing {
+    /// The stream.
+    pub stream: StreamId,
+}
+
+impl PictureMissing {
+    /// The message: `ver || kind || stream`.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(34);
+        prefix(&mut out, KIND_PICTURE_MISSING);
+        out.extend_from_slice(&self.stream.0);
+        out
+    }
+
+    /// The message in `bytes`; `None` where it is of another kind.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Result<Self, WireError>> {
+        match bytes {
+            [CALL_VERSION, KIND_PICTURE_MISSING, body @ ..] => {
+                let mut cur = Reader { rest: body };
+                Some(cur.array32().and_then(|s| {
+                    if cur.rest.is_empty() {
+                        Ok(Self {
+                            stream: StreamId(s),
+                        })
+                    } else {
+                        Err(WireError::TrailingBytes)
+                    }
+                }))
+            }
+            _ => None,
+        }
     }
 }
 

@@ -63,10 +63,10 @@ struct Pipe {
 }
 
 impl MediaOut for Pipe {
-    fn try_send(&self, d: &[u8]) -> Result<(), crate::call::port::MediaSendError> {
+    fn try_send(&self, d: &[u8]) -> Result<u32, crate::call::port::MediaSendError> {
         let s = self.seq.fetch_add(1, Ordering::SeqCst);
         self.to.on_datagram(self.link, s, d);
-        Ok(())
+        Ok(s)
     }
     fn mtu(&self) -> Option<usize> {
         Some(401)

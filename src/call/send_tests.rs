@@ -159,6 +159,22 @@ fn keyframe_wanted_fires_at_most_once_a_second() {
         "the first frame after it fires"
     );
     assert!(!s.keyframe_wanted(st, true, true, 5000), "nothing owed now");
+    // They go on: the space between two doubles, up to four seconds.
+    let mut fired = Vec::new();
+    for now in (5_010..20_000).step_by(10) {
+        s.keyframe_wanted(st, true, false, now);
+        if s.keyframe_wanted(st, true, true, now) {
+            fired.push(now);
+        }
+    }
+    let gaps: Vec<u64> = fired.windows(2).map(|w| w[1] - w[0]).collect();
+    assert_eq!(gaps, [4_000, 4_000, 4_000]);
+    // After a quiet time it is a second again.
+    assert!(!s.keyframe_wanted(st, true, false, 60_000));
+    assert!(s.keyframe_wanted(st, true, true, 60_010));
+    assert!(!s.keyframe_wanted(st, true, false, 60_020));
+    assert!(!s.keyframe_wanted(st, true, true, 61_000));
+    assert!(s.keyframe_wanted(st, true, true, 61_010));
     assert!(
         !s.keyframe_wanted(st, false, false, 6000),
         "audio never asks"

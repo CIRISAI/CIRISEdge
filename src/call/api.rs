@@ -319,6 +319,14 @@ pub fn is_refusal(token: &str) -> bool {
 }
 
 impl Shared {
+    /// Count `n` of what is no refusal.
+    fn add(&self, token: &'static str, n: usize) {
+        if n > 0 {
+            let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+            *counts.entry(token).or_insert(0) += u64::try_from(n).unwrap_or(u64::MAX);
+        }
+    }
+
     fn bump(&self, token: &'static str) {
         *self
             .counts
@@ -846,23 +854,46 @@ impl CallStats {
     }
 }
 
+/// While a large frame is being sealed, this many other inputs go between two
+/// slices of it.
+const INPUTS_PER_SLICE: u32 = 16;
+
 impl CallDriver {
     /// Run the call until [`Call::end`] or until every handle is dropped.
     pub async fn run(mut self) {
+        // Commands since the last slice of a large frame was sealed.
+        let mut since = 0;
+        let mut ticked = 0;
         loop {
             let now = self.ports.clock.now_ms();
-            let wait = self
-                .core
-                .poll_timeout()
-                .map_or(Duration::from_millis(250), |d| {
-                    Duration::from_millis(d.saturating_sub(now))
-                });
+            let due = self.core.poll_timeout();
+            // What is due does not wait for the queue to be empty.
+            if due.is_some_and(|d| d <= now) && now != ticked {
+                ticked = now;
+                self.step(CoreIn::Tick);
+            }
+            let sealing = self.core.is_sealing();
+            if sealing && since >= INPUTS_PER_SLICE {
+                since = 0;
+                self.step(CoreIn::Seal);
+            }
+            let wait = due.map_or(Duration::from_millis(250), |d| {
+                Duration::from_millis(d.saturating_sub(now).max(1))
+            });
             tokio::select! {
+                biased;
                 cmd = self.rx.recv() => match cmd {
                     None | Some(Cmd::End) => break,
-                    Some(c) => self.on_cmd(c),
+                    Some(c) => {
+                        since += 1;
+                        self.on_cmd(c);
+                    }
                 },
-                () = tokio::time::sleep(wait) => self.step(CoreIn::Tick),
+                () = tokio::task::yield_now(), if sealing => {
+                    since = 0;
+                    self.step(CoreIn::Seal);
+                }
+                () = tokio::time::sleep(wait) => {}
             }
             if self.ports.clock.now_ms().saturating_sub(self.last_roll_ms) >= STATS_ROLL_MS {
                 self.publish_stats();
@@ -1152,7 +1183,10 @@ impl CallDriver {
     fn exec(&mut self, now: u64, outs: Vec<CoreOut>) {
         for o in outs {
             match o {
-                CoreOut::Pace(unit) => {
+                CoreOut::Pace(mut unit) => {
+                    if let Some((hop, out)) = self.out_links.get(&unit.link) {
+                        unit.wire_bytes = hop.wire_bytes(&unit, || out.mtu());
+                    }
                     if let Offered::Dropped(why) = self.ports.pace.offer(now, unit) {
                         self.shared.bump(why);
                     }
@@ -1194,6 +1228,24 @@ impl CallDriver {
                     );
                 }
                 CoreOut::NeedLink(_) => self.shared.bump("call_need_link"),
+                CoreOut::UseParts { link } => {
+                    if let Some((hop, _)) = self.out_links.get_mut(&link) {
+                        hop.use_parts();
+                    }
+                }
+                CoreOut::Ask { link, bytes } => {
+                    let to = self.out_links.get(&link);
+                    if to.is_some_and(|(_, out)| out.try_send(&bytes).is_ok()) {
+                        self.shared.bump("call_datagrams_asked_for");
+                    }
+                }
+                CoreOut::Again { link, seqs } => {
+                    if let Some((hop, out)) = self.out_links.get_mut(&link) {
+                        let (sent, held) = hop.send_again(now, &seqs, &**out);
+                        self.shared.add("call_datagram_sent_again", sent);
+                        self.shared.add("call_datagram_not_sent_again", held);
+                    }
+                }
                 CoreOut::Count(t) => self.shared.bump(t),
             }
         }

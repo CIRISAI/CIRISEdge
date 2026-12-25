@@ -2717,3 +2717,55 @@ fn port_mapping_asks_for_the_facilitators_second_port_when_it_is_served() {
     off.direct = Some(direct(Some(4242), true));
     assert!(!port_mapping_settings(&off).enabled);
 }
+
+/// How many pieces of a large frame survive the link layer, by how fast they are
+/// let go. A measurement, run by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn measure_a_large_frame_through_the_layer() {
+    for (n, per_ms) in [
+        (850u32, 8u32),
+        (1_224, 8),
+        (2_040, 8),
+        (1_224, 4),
+        (2_040, 4),
+        (2_040, 2),
+    ] {
+        let mut p = pair().await;
+        let (link, _) = linked(&mut p).await;
+        let mut rx = p.b.take_datagrams().unwrap();
+        let slow = std::env::var("SLOW_US")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok());
+        let got = tokio::spawn(async move {
+            let (mut got, mut last) = (0u32, Instant::now());
+            while let Ok(Some(_)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                got += 1;
+                last = Instant::now();
+                if let Some(us) = slow {
+                    while last.elapsed() < Duration::from_micros(us) {}
+                }
+            }
+            (got, last)
+        });
+        let t0 = Instant::now();
+        let (mut refused, mut sent) = (0u32, 0u32);
+        while sent < n {
+            let due = (u32::try_from(t0.elapsed().as_millis()).unwrap() + 1) * per_ms;
+            while sent < n.min(due) {
+                refused += u32::from(p.a.try_send_datagram(link, &[7; 427]).is_err());
+                sent += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let out = t0.elapsed();
+        let (got, last) = got.await.unwrap();
+        println!(
+            "{n} at {per_ms}/ms: refused {refused}, got {got}, sent in {out:?}, through in {:?}; b {:?} events lost {}; a {:?}",
+            last - t0,
+            p.b.datagram_counters(),
+            p.b.inner.node.plane_stats().data_dropped_total,
+            p.a.egress_lost(),
+        );
+    }
+}

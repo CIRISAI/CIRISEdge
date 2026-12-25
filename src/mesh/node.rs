@@ -185,6 +185,13 @@ pub const TOKEN_EGRESS_REFUSED_VIDEO: &str = "mesh_egress_refused_video";
 pub const TOKEN_EGRESS_REFUSED_OTHER: &str = "mesh_egress_refused_other";
 /// Count: own audio and video packets that grew too old in a queue there.
 pub const TOKEN_EGRESS_AGED_MEDIA: &str = "mesh_egress_aged_media";
+/// Media datagrams that came and were dropped, for this node's queue was full.
+pub const TOKEN_INGRESS_SHED: &str = "mesh_ingress_datagram_shed";
+/// Media datagrams that came on a link this node does not hold.
+pub const TOKEN_INGRESS_UNKNOWN: &str = "mesh_ingress_datagram_unknown_link";
+/// Data that came and was dropped, for the transport's queue to this node was
+/// full.
+pub const TOKEN_INGRESS_EVENTS: &str = "mesh_ingress_transport_queue_full";
 /// Count: a link was attributed and the dial policy ordered it closed, so no
 /// replication session was started on it.
 pub const TOKEN_REPL_SKIPPED: &str = "mesh_node_repl_skipped";
@@ -3229,6 +3236,9 @@ fn count_egress_lost(sh: &Shared, seen: &mut EgressLost) {
             seen.refused_other,
         ),
         (TOKEN_EGRESS_AGED_MEDIA, now.aged_media, seen.aged_media),
+        (TOKEN_INGRESS_SHED, now.shed_in, seen.shed_in),
+        (TOKEN_INGRESS_UNKNOWN, now.unknown_in, seen.unknown_in),
+        (TOKEN_INGRESS_EVENTS, now.events_in, seen.events_in),
     ] {
         // A layer that was built anew counts from nothing again.
         let n = all.checked_sub(before).unwrap_or(all);

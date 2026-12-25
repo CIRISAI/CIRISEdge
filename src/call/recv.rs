@@ -35,8 +35,9 @@ use std::sync::Arc;
 
 use super::auth::{Bindings, Framing};
 use super::fragment::{FrameRefusal, Reassemblers};
-use super::inner::{open_hop, HopGap, HopKey, LINK_ID_LEN};
+use super::inner::{open_hop, open_hop_at, HopGap, HopKey, LINK_ID_LEN};
 use super::keys::{open_chunk, CallKeys};
+use super::parts::{self, Datagram, Heard};
 use super::port::LinkId;
 use super::send::{class_of, deadline_after};
 use super::types::{Class, CodecClass, LayerPolicy, MemberIx, ReceivedFrame, StreamId};
@@ -53,8 +54,11 @@ pub const MAX_CHILDREN: usize = 15;
 pub const MAX_PEERS: usize = 256;
 /// Frames waiting for the host. When the host is behind the oldest is dropped.
 pub const FRAMES_OUT: usize = 512;
-/// Chunks one stream's reorder window holds.
-pub const MAX_BUFFER_PER_STREAM: usize = 256;
+/// Chunks one stream's reorder window holds: what comes at 8 a millisecond while
+/// one that was lost is asked for and comes again.
+pub const MAX_BUFFER_PER_STREAM: usize = 2_048;
+/// Media bytes the windows of all streams hold.
+pub const MAX_BUFFER_BYTES: usize = 32 << 20;
 /// Streams the reorder window holds.
 pub const MAX_STREAM_WINDOWS: usize = 64;
 /// Age floors held, one per `(stream, epoch)`.
@@ -67,12 +71,17 @@ pub const FLOOR_WINDOW_MS: u64 = 10_000;
 pub const FLOOR_LATE_MS: u64 = 1_000;
 /// Count: a stream's floor went up, for its line has become slower.
 pub const TOKEN_FLOOR_RAISED: &str = "call_age_floor_raised";
+/// Count: a datagram that was lost came again after it was asked for.
+pub const TOKEN_REPAIRED: &str = "call_datagram_repaired";
 /// The reorder window's floor, in milliseconds.
 pub const REORDER_WINDOW_MIN_MS: u64 = 40;
 /// The reorder window's ceiling, in milliseconds.
 pub const REORDER_WINDOW_MAX_MS: u64 = 400;
 /// The relay-versus-direct gap the window assumes before it has measured one.
 pub const REORDER_GAP_PRIOR_MS: u64 = 50;
+
+/// The round trip of a link before one is measured.
+const RTT_PRIOR_MS: u64 = 30;
 
 const DATAGRAM_SERIAL_HALF: u32 = 0x8000_0000;
 
@@ -99,6 +108,9 @@ struct StreamWindow {
     buf: BTreeMap<(u64, u64), (u64, ReceivedFrame, bool)>,
     released_at: VecDeque<((u64, u64), u64)>,
     gap_ewma_ms: u64,
+    /// How long a chunk that was lost may take to come again, where its link can
+    /// be asked for it.
+    repair_ms: u64,
 }
 
 impl StreamWindow {
@@ -109,11 +121,14 @@ impl StreamWindow {
             buf: BTreeMap::new(),
             released_at: VecDeque::new(),
             gap_ewma_ms: REORDER_GAP_PRIOR_MS,
+            repair_ms: 0,
         }
     }
 
     fn window(&self) -> u64 {
-        (self.gap_ewma_ms * 2).clamp(REORDER_WINDOW_MIN_MS, REORDER_WINDOW_MAX_MS)
+        (self.gap_ewma_ms * 2)
+            .max(self.repair_ms)
+            .clamp(REORDER_WINDOW_MIN_MS, REORDER_WINDOW_MAX_MS)
     }
 
     /// Fast attack, slow decay, as a jitter buffer: a slower second leg widens
@@ -142,6 +157,8 @@ pub type Released = (ReceivedFrame, bool);
 #[derive(Default)]
 pub struct ReorderWindow {
     streams: HashMap<StreamId, StreamWindow>,
+    /// Media bytes held, over all streams.
+    bytes: usize,
     counts: ReorderCounts,
     /// The same counters, per stream, kept after the stream's window is
     /// forgotten so a short stream is still read (the caller prunes).
@@ -203,6 +220,7 @@ impl ReorderWindow {
         &mut self,
         frame: ReceivedFrame,
         framed: bool,
+        repair_ms: u64,
         now_ms: u64,
     ) -> (Vec<Released>, Option<&'static str>) {
         let key = (frame.epoch, frame.chunk_seq);
@@ -214,6 +232,7 @@ impl ReorderWindow {
         // A stream starts at chunk 0 of the epoch it is first heard in: chunk
         // numbers are epoch-local, so a first copy at `k > 0` waits a window for
         // `0..k` (still on a slower leg), then skips past them.
+        w.repair_ms = repair_ms;
         let next = *w.next.get_or_insert((key.0, 0));
         if key < next {
             match w.released_at.iter().find(|(k, _)| *k == key) {
@@ -238,9 +257,13 @@ impl ReorderWindow {
             });
             return (Vec::new(), None);
         }
-        if w.buf.len() >= MAX_BUFFER_PER_STREAM {
+        let full = w.buf.len() >= MAX_BUFFER_PER_STREAM
+            || self.bytes + frame.bytes.len() > MAX_BUFFER_BYTES;
+        // The one the window waits for is let in: it empties it.
+        if full && key != next {
             return (Vec::new(), Some("call_reorder_overflow"));
         }
+        self.bytes += frame.bytes.len();
         w.buf.insert(key, (now_ms, frame, framed));
         (self.drain(stream, now_ms), None)
     }
@@ -275,6 +298,7 @@ impl ReorderWindow {
                 continue;
             }
             if let Some((seen, frame, framed)) = w.buf.remove(&head) {
+                self.bytes = self.bytes.saturating_sub(frame.bytes.len());
                 w.started = true;
                 w.released_at.push_back((head, seen));
                 if w.released_at.len() > 512 {
@@ -313,7 +337,10 @@ impl ReorderWindow {
 
     /// Forget `stream`.
     pub fn forget(&mut self, stream: StreamId) {
-        self.streams.remove(&stream);
+        if let Some(w) = self.streams.remove(&stream) {
+            let held: usize = w.buf.values().map(|(_, f, _)| f.bytes.len()).sum();
+            self.bytes = self.bytes.saturating_sub(held);
+        }
     }
 }
 
@@ -412,6 +439,26 @@ pub enum RecvOut {
         /// Datagrams the link lost just before it.
         hop_lost: u64,
     },
+    /// A picture of this stream is missing that others are made from: only a
+    /// keyframe helps.
+    PictureMissing {
+        /// The stream.
+        stream: StreamId,
+    },
+    /// Datagrams that did not come on `link`: ask its far end with `bytes`.
+    Ask {
+        /// The link.
+        link: LinkId,
+        /// The datagram to send.
+        bytes: Vec<u8>,
+    },
+    /// The far end of `link` asks for these datagrams of this node's again.
+    Asked {
+        /// The link.
+        link: LinkId,
+        /// Their numbers.
+        seqs: Vec<u32>,
+    },
 }
 
 /// Streams whose arrival baseline one link keeps for its jitter.
@@ -456,6 +503,13 @@ pub struct LinkRx {
     /// The key of the phase before a promotion, tried when the current one does
     /// not open a datagram (chunks in flight across the promotion).
     previous: Option<HopKey>,
+    /// Divided media, and what of it did not come.
+    heard: Heard,
+    /// The far end sends divided media, so it can be asked for what was lost.
+    divided: bool,
+    rtt_ms: u64,
+    /// Lost for good and not yet said with a chunk.
+    lost_unsaid: u64,
 }
 
 impl LinkRx {
@@ -471,6 +525,19 @@ impl LinkRx {
             gap: HopGap::default(),
             highest: None,
             previous: None,
+            heard: Heard::default(),
+            divided: false,
+            rtt_ms: RTT_PRIOR_MS,
+            lost_unsaid: 0,
+        }
+    }
+
+    /// How long a lost chunk may take to come again.
+    fn repair_ms(&self) -> u64 {
+        if self.divided {
+            self.heard.repair_ms(self.rtt_ms)
+        } else {
+            0
         }
     }
 
@@ -639,6 +706,8 @@ pub struct RxStreamStat {
     pub ended_at_ms: Option<u64>,
     /// The signed end left chunks that never all arrived.
     pub truncated: bool,
+    /// The number the next picture of the base layer has.
+    next_base: Option<u32>,
 }
 
 impl RxStreamStat {
@@ -782,6 +851,7 @@ impl ReceiveStage {
             frame_source_ms: None,
             ended_at_ms: None,
             truncated: false,
+            next_base: None,
         });
         st.chunks += 1;
         st.bytes += u64::try_from(payload).unwrap_or(u64::MAX);
@@ -888,13 +958,40 @@ impl ReceiveStage {
         self.reassemblers.open()
     }
 
-    /// The earliest time the reorder window needs a tick.
-    pub fn next_deadline(&self) -> Option<u64> {
-        self.reorder.next_deadline()
+    /// The round trip of `link` is `ms`.
+    pub fn set_rtt(&mut self, link: LinkId, ms: u64) {
+        if let Some(rx) = self.links.get_mut(&link) {
+            rx.rtt_ms = ms;
+        }
     }
 
-    /// Release what the reorder window's deadlines now allow.
+    /// The earliest time the reorder window, or a datagram that is missing, needs
+    /// a tick.
+    pub fn next_deadline(&self) -> Option<u64> {
+        let missing = self.links.values().filter_map(|rx| {
+            let any = rx.heard.any_missing();
+            any.then(|| rx.heard.next_due(rx.rtt_ms)).flatten()
+        });
+        missing.chain(self.reorder.next_deadline()).min()
+    }
+
+    /// Ask for what is missing, where it is time to.
+    fn ask(&mut self, now_ms: u64, out: &mut Vec<RecvOut>) {
+        for (link, rx) in &mut self.links {
+            if rx.heard.any_missing() {
+                let asks = rx.heard.due(now_ms, rx.rtt_ms);
+                out.extend(
+                    asks.into_iter()
+                        .map(|bytes| RecvOut::Ask { link: *link, bytes }),
+                );
+            }
+        }
+    }
+
+    /// Release what the reorder window's deadlines now allow, and ask for what is
+    /// missing.
     pub fn tick(&mut self, now_ms: u64, out: &mut Vec<RecvOut>) {
+        self.ask(now_ms, out);
         let released = self.reorder.tick(now_ms);
         self.finish(released, out);
     }
@@ -902,7 +999,10 @@ impl ReceiveStage {
     fn finish(&mut self, released: Vec<Released>, out: &mut Vec<RecvOut>) {
         for (frame, framed) in released {
             let stream = frame.stream;
+            // What lies on the base is made from the pictures of the base.
+            let base = framed && frame.layer == super::types::Layer::BASE;
             let done = self.reassemblers.push(frame, framed);
+            let mut missing = base && done.refused.contains(&FrameRefusal::Incomplete);
             for r in done.refused {
                 if r == FrameRefusal::Incomplete {
                     if let Some(st) = self.rx_streams.get_mut(&stream) {
@@ -910,6 +1010,18 @@ impl ReceiveStage {
                     }
                 }
                 self.bump(r.token());
+            }
+            if let (true, Some(f)) = (base, &done.frame) {
+                // One of which nothing came at all is a gap in the numbers; and
+                // whoever comes in late begins without a keyframe.
+                if let Some(st) = self.rx_streams.get_mut(&stream) {
+                    let next = st.next_base.unwrap_or(0);
+                    missing |= f.frame_seq.is_some_and(|n| n != next);
+                    st.next_base = f.frame_seq.map(|n| n.wrapping_add(1));
+                }
+            }
+            if missing {
+                out.push(RecvOut::PictureMissing { stream });
             }
             if let Some(f) = done.frame {
                 self.bump("call_frames_delivered");
@@ -967,12 +1079,23 @@ impl ReceiveStage {
             self.bump("call_link_unknown");
             return;
         };
-        let Some(lost) = Self::order(rx, link_seq) else {
-            self.bump("av_hop_behind");
-            return;
-        };
         let peer = rx.peer;
-        let report = rx.gap.report(lost);
+        let whole;
+        let (bytes, lost, unit) = if parts::is_ours(bytes) {
+            let Some((unit, w)) = self.on_part(now_ms, link, link_seq, bytes, out) else {
+                return;
+            };
+            whole = w;
+            let rx = self.links.get_mut(&link);
+            let lost = rx.map_or(0, |rx| std::mem::take(&mut rx.lost_unsaid));
+            (whole.as_slice(), lost, Some(unit))
+        } else {
+            let Some(lost) = Self::order(rx, link_seq) else {
+                self.bump("av_hop_behind");
+                return;
+            };
+            (bytes, lost, None)
+        };
         // Stage 2: the header.
         let chunk = match parse_chunk(bytes) {
             Ok(c) => c,
@@ -984,16 +1107,27 @@ impl ReceiveStage {
         let Some(rx) = self.links.get_mut(&link) else {
             return;
         };
-        let first = open_hop(&rx.hop, &rx.link_id, rx.next_seq, report, chunk.sealed);
+        let report = if unit.is_none() {
+            rx.gap.report(lost)
+        } else {
+            0
+        };
+        let (id, next) = (&rx.link_id, rx.next_seq);
+        let open = |key: &HopKey| match unit {
+            // Divided media says its counter.
+            Some(at) => open_hop_at(key, id, at, chunk.sealed).map(|o| (at, o)),
+            None => open_hop(key, id, next, report, chunk.sealed),
+        };
+        let first = open(&rx.hop);
         let second = match (&first, &rx.previous) {
-            (None, Some(p)) => open_hop(p, &rx.link_id, rx.next_seq, report, chunk.sealed),
+            (None, Some(p)) => open(p),
             _ => None,
         };
         let Some((at, opened)) = first.or(second) else {
             self.bump("av_hop_open_failed");
             return;
         };
-        rx.next_seq = at + 1;
+        rx.next_seq = rx.next_seq.max(at.saturating_add(1));
         rx.gap.resolved();
         rx.stats.opened += 1;
         // The chunk as the sender handed it to its hop: header, inner, trailer.
@@ -1118,7 +1252,8 @@ impl ReceiveStage {
             now_ms,
             frame.bytes.len(),
         );
-        let (released, dropped) = self.reorder.push(frame, framed, now_ms);
+        let repair = self.links.get(&link).map_or(0, LinkRx::repair_ms);
+        let (released, dropped) = self.reorder.push(frame, framed, repair, now_ms);
         if let Some(why) = dropped {
             self.bump(why);
         }
@@ -1126,6 +1261,53 @@ impl ReceiveStage {
             rx.stats.reorder_window_ms = self.reorder.window_for(h.stream);
         }
         self.finish(released, out);
+    }
+
+    /// Take a datagram of divided media. The whole and its hop counter, once all
+    /// its parts are there.
+    fn on_part(
+        &mut self,
+        now_ms: u64,
+        link: LinkId,
+        link_seq: u32,
+        bytes: &[u8],
+        out: &mut Vec<RecvOut>,
+    ) -> Option<(u64, Vec<u8>)> {
+        let rx = self.links.get_mut(&link)?;
+        rx.divided = true;
+        // The older form's numbers stay in step, for a datagram of it that is late.
+        rx.highest = Some(match rx.highest {
+            Some(h) if link_seq.wrapping_sub(h) >= DATAGRAM_SERIAL_HALF => h,
+            _ => link_seq,
+        });
+        rx.heard.number(now_ms, link_seq);
+        let done = match parts::parse(bytes) {
+            Some(Datagram::Ask(seqs)) => {
+                out.push(RecvOut::Asked { link, seqs });
+                None
+            }
+            Some(Datagram::Part {
+                again,
+                unit,
+                index,
+                count,
+                bytes,
+            }) => rx
+                .heard
+                .part(now_ms, again, unit, index, count, bytes)
+                .map(|w| (unit, w)),
+            None => {
+                self.bump("av_part_malformed");
+                return None;
+            }
+        };
+        let (lost, repaired) = (rx.heard.take_lost(), rx.heard.take_repaired());
+        rx.lost_unsaid += lost;
+        rx.stats.lost += lost;
+        for _ in 0..repaired {
+            self.bump(TOKEN_REPAIRED);
+        }
+        done
     }
 
     /// The age of a chunk whose delay is `raw`, over its stream's floor.

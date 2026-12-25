@@ -25,6 +25,7 @@ pub mod fragment;
 pub mod group;
 pub mod inner;
 pub mod keys;
+pub mod parts;
 pub mod port;
 pub mod recv;
 pub mod send;

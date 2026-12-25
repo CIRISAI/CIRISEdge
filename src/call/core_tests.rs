@@ -269,6 +269,8 @@ impl Net {
     fn apply(&mut self, node: usize, outs: Vec<CoreOut>) {
         for o in outs {
             match o {
+                // This world's hop is of the older form: it asks for nothing.
+                CoreOut::UseParts { .. } | CoreOut::Ask { .. } | CoreOut::Again { .. } => {}
                 CoreOut::Pace(unit) => {
                     let Some(to) = self.dest_of(node, unit.link) else {
                         continue;

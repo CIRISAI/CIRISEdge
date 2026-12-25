@@ -122,6 +122,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_chunk_unsolicited` | `src/call/recv.rs` |
 | `call_control_busy` | `src/call/api.rs` |
 | `call_control_closed` | `src/call/api.rs` |
+| `call_datagram_not_sent_again` | `src/call/api.rs` |
+| `call_datagram_repaired` | `src/call/recv.rs` |
+| `call_datagram_sent_again` | `src/call/api.rs` |
+| `call_datagrams_asked_for` | `src/call/api.rs` |
 | `call_end_backgrounded` | `src/mesh/wire/call.rs` |
 | `call_end_host` | `src/call/api.rs` |
 | `call_end_left` | `src/mesh/wire/call.rs` |
@@ -179,6 +183,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_own_media_held_for_removal` | `src/call/core.rs` |
 | `call_own_media_withheld` | `src/call/core.rs` |
 | `call_peer_has_no_key_package` | `src/mesh/wire/call.rs` |
+| `call_picture_missing_heard` | `src/call/core.rs` |
+| `call_picture_missing_said` | `src/call/core.rs` |
 | `call_publisher_unnamed` | `src/call/recv.rs` |
 | `call_refuse` | `src/call/wire.rs` |
 | `call_refused` | `src/mesh/wire/call.rs` |
@@ -194,6 +200,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_roster_stale` | `src/call/core.rs` |
 | `call_roster_too_large` | `src/call/core.rs` |
 | `call_seal_failed` | `src/call/api.rs` |
+| `call_sealing_behind` | `src/call/send.rs` |
 | `call_shed` | `src/call/wire.rs` |
 | `call_spacing_ms` | `src/mesh/wire/mls.rs` |
 | `call_stamp` | `src/call/wire.rs` |
@@ -482,6 +489,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_hello` | `src/mesh/frame.rs` |
 | `mesh_hidden_register_failed` | `src/mesh/wire/hidden.rs` |
 | `mesh_hidden_table_full` | `src/mesh/hidden/table.rs` |
+| `mesh_ingress_datagram_shed` | `src/mesh/node.rs` |
+| `mesh_ingress_datagram_unknown_link` | `src/mesh/node.rs` |
+| `mesh_ingress_transport_queue_full` | `src/mesh/node.rs` |
 | `mesh_link_superseded` | `src/mesh/node/fold.rs` |
 | `mesh_load_announce_held` | `src/mesh/dialer.rs` |
 | `mesh_load_blob_pull_paused` | `src/mesh/pressure.rs` |
@@ -1135,4 +1145,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1126 tokens.
+1136 tokens.

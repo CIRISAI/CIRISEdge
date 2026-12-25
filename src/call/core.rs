@@ -47,20 +47,29 @@ use super::auth::{
     EndStatement, Framing, MemberAnswer, Profile, SignedEnd, StreamKeyBinding, StreamKind,
     BINDING_REANNOUNCE_MS, FINAL_SEQ_NONE,
 };
+use super::fragment::max_frame_len;
 use super::inner::HopKey;
 use super::keys::CallKeys;
 use super::port::{wire_bytes, Lane, LinkId, PaceUnit};
 use super::recv::{Ctx, LinkRx, ReceiveStage, RecvOut, Route};
-use super::send::{class_of, MediaFrame, OwnStream, SealedUnit, Sender};
+use super::send::{class_of, MediaFrame, OwnStream, SealedUnit, Sender, SliceEnd};
 use super::tree::{RoomTree, RosterEntry, RosterView, TreeConfig, TreeIn, TreeOut};
 use super::types::{
     CallId, CodecClass, Layer, LayerPolicy, MemberIx, ReceivedFrame, RoomRef, StreamId,
 };
-use super::wire::{decode, encode, CallFrame};
+use super::wire::{
+    decode, encode, CallFrame, Carries, PictureMissing, BASE_FRAME_BUDGET, LARGE_FRAME_BUDGET,
+};
 use crate::store_port::PeerRef;
 
 /// Members one call attends at once.
 pub const MAX_ATTENDEES: usize = 16;
+/// How long a chunk of video may take on a line with a limit, in milliseconds.
+pub const CHUNK_MS: f64 = 10.0;
+/// The least time between two words that a picture of one stream did not come.
+const PICTURE_MISSING_EVERY_MS: u64 = 500;
+/// The media bytes sealed in one go, some half a millisecond of work.
+const SLICE_BYTES: usize = 64 << 10;
 /// Members of the room's roster.
 pub const MAX_ROSTER: usize = 256;
 /// How long a peer's link may be gone before the attendee is reported lost.
@@ -372,6 +381,11 @@ struct LegRec {
     opened_ms: Option<u64>,
     rtt_ms: Option<f64>,
     queue_ms: Option<f64>,
+    /// What the far end takes, and the least of its other links ([`Carries`]),
+    /// once it said so.
+    carries: Option<(usize, usize)>,
+    /// What this node last said to it of its own other links.
+    said: Option<usize>,
     tx_total: u64,
     tx: Meter,
     rx: Meter,
@@ -509,14 +523,16 @@ pub enum CallEvent {
         /// Chunks up to the signed end never all arrived.
         truncated: bool,
     },
-    /// A video frame went missing: the encoder should send a keyframe.
+    /// A video frame went missing, here or at somebody who receives it: the
+    /// encoder should send a keyframe.
     KeyframeWanted {
         /// The own stream.
         stream: StreamId,
     },
-    /// The node budget leaves media this rate: the encoder's target.
+    /// The node budget leaves media this rate: the encoder's target. There is
+    /// none until the line first backs up, and until then the encoder is free.
     TargetBitrate {
-        /// Bits per second.
+        /// Bits per second; `u64::MAX` once there is no limit any more.
         bps: u64,
     },
     /// The relay tree says this node's uplink is backed up (drain, stall or
@@ -589,6 +605,13 @@ pub enum CallEvent {
         stream: StreamId,
         /// Who publishes it.
         publisher: PeerRef,
+    },
+    /// The largest frame the call takes now. With a node up to 47.8.0 in the call it
+    /// is under 1 MB and its pieces are small: a 4K picture will not come through
+    /// whole. Else it is [`super::fragment::MAX_FRAME_BYTES`].
+    FrameLimit {
+        /// In bytes.
+        most_bytes: usize,
     },
     /// A leg went down.
     LegDown {
@@ -678,6 +701,8 @@ pub enum HostCmd {
 pub enum CoreIn<'a> {
     /// Time passed: a tick.
     Tick,
+    /// Seal the next slice of a large frame ([`CallCore::is_sealing`]).
+    Seal,
     /// The host.
     Host(HostCmd),
     /// A datagram arrived on `link`.
@@ -825,6 +850,25 @@ pub enum CoreOut {
     },
     /// A link to this member is wanted and there is none.
     NeedLink(PeerRef),
+    /// The far end of `link` takes divided media: send it no other from now on.
+    UseParts {
+        /// The link.
+        link: LinkId,
+    },
+    /// Ask the far end of `link` for datagrams that did not come.
+    Ask {
+        /// The link.
+        link: LinkId,
+        /// The datagram to send.
+        bytes: Vec<u8>,
+    },
+    /// Send these datagrams of `link` again.
+    Again {
+        /// The link.
+        link: LinkId,
+        /// Their numbers.
+        seqs: Vec<u32>,
+    },
     /// A counter to bump.
     Count(&'static str),
 }
@@ -884,6 +928,14 @@ pub struct CallCore {
     tree: RoomTree,
     /// Since when own media is withheld (the tree's verdict), if it is.
     withheld_since: Option<u64>,
+    /// Streams of which a chunk of the frame being sealed went to somebody.
+    sent_some: HashSet<StreamId>,
+    /// When it was last said of a stream that a picture of it did not come.
+    said_missing: HashMap<StreamId, u64>,
+    /// The share of the uplink for media, where a limit is known.
+    media_bps: Option<f64>,
+    /// The largest frame, as last told to the host.
+    frame_most: Option<usize>,
     links: BTreeMap<MemberIx, LinkId>,
     link_member: HashMap<LinkId, MemberIx>,
     down_since: BTreeMap<MemberIx, u64>,
@@ -948,6 +1000,10 @@ impl CallCore {
             recv: ReceiveStage::new(),
             sender: Sender::new(),
             withheld_since: None,
+            sent_some: HashSet::new(),
+            said_missing: HashMap::new(),
+            media_bps: None,
+            frame_most: None,
             tree: RoomTree::new(
                 TreeConfig {
                     relay: start.relay,
@@ -1356,6 +1412,8 @@ impl CallCore {
                 opened_ms,
                 rtt_ms: None,
                 queue_ms: None,
+                carries: None,
+                said: None,
                 tx_total: 0,
                 tx: Meter::starting(0, now_ms),
                 rx: Meter::starting(0, now_ms),
@@ -1379,6 +1437,7 @@ impl CallCore {
         let mut t = Vec::new();
         self.tree.handle(now_ms, TreeIn::PeerUp(m), &mut t);
         self.exec_tree(now_ms, t, &mut Carry::default(), out);
+        self.note_carries(out);
         // Everything this node can vouch for goes to the new peer: its own
         // bindings, and the ones it holds.
         let own: Vec<Vec<u8>> = self.own.values().map(|o| o.wire.clone()).collect();
@@ -1788,6 +1847,11 @@ impl CallCore {
     ) {
         match input {
             CoreIn::Tick => self.on_tick(now_ms, out),
+            CoreIn::Seal => {
+                if let Some(stream) = self.sender.next_waiting() {
+                    self.seal_slice(now_ms, stream, out);
+                }
+            }
             CoreIn::Host(cmd) => self.on_host(now_ms, cmd, keys, out),
             CoreIn::Media {
                 link,
@@ -1836,6 +1900,8 @@ impl CallCore {
             CoreIn::Rtt { m, ms } => {
                 if let Some(leg) = self.legs.get_mut(&m) {
                     leg.rtt_ms = Some(ms);
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped
+                    self.recv.set_rtt(leg.link, ms.clamp(0.0, 60_000.0) as u64);
                 }
                 self.feed_tree(now_ms, TreeIn::Rtt { m, ms }, out);
             }
@@ -1857,6 +1923,7 @@ impl CallCore {
                     },
                     out,
                 );
+                self.media_bps = media_bps;
                 self.target_bitrate(media_bps, out);
             }
             CoreIn::Leg { m, queue_ms, busy } => {
@@ -1889,6 +1956,11 @@ impl CallCore {
     #[allow(clippy::cast_precision_loss)]
     fn target_bitrate(&mut self, media_bps: Option<f64>, out: &mut Vec<CoreOut>) {
         let Some(m) = media_bps else {
+            // The limit is gone, and nothing else would say so: a call that had
+            // to go down once would stay there.
+            if self.last_target_bps.take().is_some() {
+                out.push(CoreOut::Event(CallEvent::TargetBitrate { bps: u64::MAX }));
+            }
             return;
         };
         if !(m.is_finite() && m >= 0.0) {
@@ -1916,8 +1988,11 @@ impl CallCore {
         let mut r = Vec::new();
         self.recv.tick(now_ms, &mut r);
         for o in r {
-            if let RecvOut::Deliver(f) = o {
-                out.push(CoreOut::Frame(f));
+            match o {
+                RecvOut::Deliver(f) => out.push(CoreOut::Frame(f)),
+                RecvOut::Ask { link, bytes } => out.push(CoreOut::Ask { link, bytes }),
+                RecvOut::PictureMissing { stream } => self.picture_missing(now_ms, stream, out),
+                _ => {}
             }
         }
         for _ in self.bindings.expire(now_ms) {
@@ -2020,6 +2095,9 @@ impl CallCore {
                     out.push(CoreOut::Frame(f));
                 }
                 RecvOut::Forward { .. } => {}
+                RecvOut::Ask { link, bytes } => out.push(CoreOut::Ask { link, bytes }),
+                RecvOut::Asked { link, seqs } => out.push(CoreOut::Again { link, seqs }),
+                RecvOut::PictureMissing { stream } => self.picture_missing(now_ms, stream, out),
                 RecvOut::Verified {
                     from,
                     stream,
@@ -2068,7 +2146,118 @@ impl CallCore {
 
     // ---------------------------------------------------------------- control
 
+    /// What this node says to each of its links ([`Carries`]), where it changed,
+    /// and to the host, where the largest frame did.
+    fn note_carries(&mut self, out: &mut Vec<CoreOut>) {
+        let takes = |leg: &LegRec| leg.carries.map_or(BASE_FRAME_BUDGET, |c| c.0);
+        let all: Vec<(MemberIx, usize)> = self.legs.iter().map(|(m, l)| (*m, takes(l))).collect();
+        for (m, leg) in &mut self.legs {
+            let others = all.iter().filter(|(o, _)| o != m).map(|(_, t)| *t);
+            let others = others.min().unwrap_or(LARGE_FRAME_BUDGET);
+            if leg.said != Some(others) {
+                leg.said = Some(others);
+                let size = |n| u32::try_from(n).unwrap_or(u32::MAX);
+                let bytes = Carries {
+                    most: size(LARGE_FRAME_BUDGET),
+                    others: size(others),
+                }
+                .encode();
+                out.push(CoreOut::Control { to: *m, bytes });
+            }
+        }
+        let most_bytes = max_frame_len(self.chunk_most());
+        if !self.legs.is_empty() && self.frame_most != Some(most_bytes) {
+            self.frame_most = Some(most_bytes);
+            out.push(CoreOut::Event(CallEvent::FrameLimit { most_bytes }));
+        }
+    }
+
+    /// The most media bytes of a chunk that all in the call take.
+    fn chunk_most(&self) -> usize {
+        self.legs
+            .values()
+            .map(|l| {
+                l.carries
+                    .map_or(BASE_FRAME_BUDGET, |(own, others)| own.min(others))
+            })
+            .min()
+            .unwrap_or(BASE_FRAME_BUDGET)
+            .clamp(BASE_FRAME_BUDGET, LARGE_FRAME_BUDGET)
+    }
+
+    /// The media bytes of the next chunks. On a line with a limit a chunk takes no
+    /// longer than [`CHUNK_MS`], for sound waits behind the one that is going.
+    fn chunk_budget(&self) -> usize {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped
+        let by_rate = self.media_bps.map_or(LARGE_FRAME_BUDGET, |bps| {
+            (bps * CHUNK_MS / 8_000.0).clamp(0.0, 1e9) as usize
+        });
+        self.chunk_most().min(by_rate).max(BASE_FRAME_BUDGET)
+    }
+
+    /// Say to the publisher of `stream` that a picture of it did not come, or to
+    /// the member it comes from where there is no link to the publisher; at most
+    /// once in [`PICTURE_MISSING_EVERY_MS`].
+    fn picture_missing(&mut self, now_ms: u64, stream: StreamId, out: &mut Vec<CoreOut>) {
+        let lately = self.said_missing.get(&stream);
+        if lately.is_some_and(|at| now_ms.saturating_sub(*at) < PICTURE_MISSING_EVERY_MS) {
+            return;
+        }
+        let publisher = self.bound_streams.get(&stream).copied();
+        let parent = || {
+            let p = self.tree.parents().into_iter().find(|p| p.stream == stream);
+            p.and_then(|p| p.primary)
+        };
+        let knows = |m: &MemberIx| self.legs.get(m).is_some_and(|l| l.carries.is_some());
+        let Some(to) = publisher.filter(knows).or_else(|| parent().filter(knows)) else {
+            return;
+        };
+        self.said_missing
+            .retain(|_, at| now_ms.saturating_sub(*at) < PICTURE_MISSING_EVERY_MS);
+        self.said_missing.insert(stream, now_ms);
+        self.bump("call_picture_missing_said", out);
+        let bytes = PictureMissing { stream }.encode();
+        out.push(CoreOut::Control { to, bytes });
+    }
+
+    fn on_carries(&mut self, from: MemberIx, c: Carries, out: &mut Vec<CoreOut>) {
+        let Some(leg) = self.legs.get_mut(&from) else {
+            self.bump("call_no_link", out);
+            return;
+        };
+        let size = |n| usize::try_from(n).unwrap_or(usize::MAX);
+        if leg.carries.is_none() {
+            // It may have come up only now, and not have heard what was said
+            // before.
+            leg.said = None;
+        }
+        leg.carries = Some((size(c.most), size(c.others)));
+        out.push(CoreOut::UseParts { link: leg.link });
+        self.note_carries(out);
+    }
+
     fn on_control(&mut self, now_ms: u64, from: MemberIx, bytes: &[u8], out: &mut Vec<CoreOut>) {
+        if let Some(p) = PictureMissing::decode(bytes) {
+            match p {
+                // The encoder is told with the next picture that goes out, and no
+                // more often than for one lost here.
+                Ok(p) if self.own.contains_key(&p.stream) => {
+                    self.bump("call_picture_missing_heard", out);
+                    self.owe_keyframe(now_ms, p.stream, true, false, out);
+                }
+                // Somebody without a link to the publisher asks its source.
+                Ok(p) => self.picture_missing(now_ms, p.stream, out),
+                Err(e) => self.bump(e.token(), out),
+            }
+            return;
+        }
+        if let Some(c) = Carries::decode(bytes) {
+            match c {
+                Ok(c) => self.on_carries(from, c, out),
+                Err(e) => self.bump(e.token(), out),
+            }
+            return;
+        }
         let frame = match decode(bytes) {
             Ok(f) => f,
             Err(e) => {
@@ -2251,7 +2440,7 @@ impl CallCore {
                 kind,
             } => self.publish(now_ms, codecs, framing, kind, keys, out),
             HostCmd::Unpublish { stream } => self.end_stream(now_ms, stream, SignedEnd::Ended, out),
-            HostCmd::Media { stream, frame } => self.push_media(now_ms, stream, &frame, out),
+            HostCmd::Media { stream, frame } => self.push_media(now_ms, stream, frame, out),
             HostCmd::Subscribe { stream, cap } => {
                 self.subscribed.insert(stream);
                 self.refresh_routes();
@@ -2261,10 +2450,16 @@ impl CallCore {
                 self.subscribed.remove(&stream);
                 self.refresh_routes();
             }
-            HostCmd::UseEpoch(epoch) => self.use_epoch(epoch, keys, out),
+            HostCmd::UseEpoch(epoch) => self.use_epoch(now_ms, epoch, keys, out),
             HostCmd::HoldMedia(on) => {
                 if on {
                     self.held_since.get_or_insert(now_ms);
+                    // Half a frame may be sealed: no more of it at this key.
+                    for stream in self.own.keys().copied().collect::<Vec<_>>() {
+                        if self.sender.drop_waiting(stream) {
+                            self.owe_keyframe(now_ms, stream, true, false, out);
+                        }
+                    }
                 } else if let Some(at) = self.held_since.take() {
                     self.held_ms += now_ms.saturating_sub(at);
                 }
@@ -2401,7 +2596,7 @@ impl CallCore {
         self.feed_tree(now_ms, TreeIn::OwnEnd { stream }, out);
     }
 
-    fn use_epoch(&mut self, epoch: u64, keys: &dyn CallKeys, out: &mut Vec<CoreOut>) {
+    fn use_epoch(&mut self, now_ms: u64, epoch: u64, keys: &dyn CallKeys, out: &mut Vec<CoreOut>) {
         if self.own_epoch.is_some_and(|now| epoch <= now) {
             return;
         }
@@ -2415,6 +2610,10 @@ impl CallCore {
             let Ok(signer) = ChunkSigner::generate(&mut self.rng, stream, epoch) else {
                 continue;
             };
+            // A frame is of one epoch: what waits goes out under the old key.
+            while self.sender.has_waiting(stream) {
+                self.seal_slice(now_ms, stream, out);
+            }
             let Some(meta) = self.own.get_mut(&stream) else {
                 continue;
             };
@@ -2435,6 +2634,28 @@ impl CallCore {
         }
     }
 
+    /// A frame of `stream` was sent, or was not: whether the encoder owes a
+    /// keyframe for it.
+    fn owe_keyframe(
+        &mut self,
+        now_ms: u64,
+        stream: StreamId,
+        video: bool,
+        sent: bool,
+        out: &mut Vec<CoreOut>,
+    ) {
+        if self.sender.keyframe_wanted(stream, video, sent, now_ms) {
+            self.sender.note_keyframe(stream);
+            out.push(CoreOut::Event(CallEvent::KeyframeWanted { stream }));
+        }
+    }
+
+    /// Whether a frame waits to be sealed: the driver gives [`CoreIn::Seal`]
+    /// between other inputs until none does.
+    pub fn is_sealing(&self) -> bool {
+        self.sender.is_waiting()
+    }
+
     /// Own media flows again: close the withheld episode, once.
     fn note_resumed(&mut self, now_ms: u64, out: &mut Vec<CoreOut>) {
         if let Some(since) = self.withheld_since.take() {
@@ -2448,17 +2669,14 @@ impl CallCore {
         &mut self,
         now_ms: u64,
         stream: StreamId,
-        frame: &MediaFrame,
+        frame: MediaFrame,
         out: &mut Vec<CoreOut>,
     ) {
         let video = class_of(frame.codec) == super::types::Class::Video;
         if self.held_since.is_some() {
             // Every epoch this node could seal at has a removed member in it.
             self.bump("call_own_media_held_for_removal", out);
-            if self.sender.keyframe_wanted(stream, video, false, now_ms) {
-                self.sender.note_keyframe(stream);
-                out.push(CoreOut::Event(CallEvent::KeyframeWanted { stream }));
-            }
+            self.owe_keyframe(now_ms, stream, video, false, out);
             return;
         }
         if self.tree.withholds_own_publishing() {
@@ -2470,30 +2688,38 @@ impl CallCore {
                 out.push(CoreOut::Event(CallEvent::MediaWithheld { stream }));
             }
             self.bump("call_own_media_withheld", out);
-            if self.sender.keyframe_wanted(stream, video, false, now_ms) {
-                self.sender.note_keyframe(stream);
-                out.push(CoreOut::Event(CallEvent::KeyframeWanted { stream }));
-            }
+            self.owe_keyframe(now_ms, stream, video, false, out);
             return;
         }
         self.note_resumed(now_ms, out);
-        let units = match self.sender.push(now_ms, stream, frame, false) {
-            Ok(u) => u,
+        match self
+            .sender
+            .begin(now_ms, stream, frame, false, self.chunk_budget())
+        {
+            Ok(true) => self.seal_slice(now_ms, stream, out),
+            // Dropped late at the source: a video frame owes a keyframe.
+            Ok(false) => self.owe_keyframe(now_ms, stream, video, false, out),
             Err(e) => {
+                self.bump(e.token(), out);
+                self.owe_keyframe(now_ms, stream, video, false, out);
+            }
+        }
+    }
+
+    /// Seal the next chunks of the first frame that waits of `stream`, and send
+    /// them.
+    fn seal_slice(&mut self, now_ms: u64, stream: StreamId, out: &mut Vec<CoreOut>) {
+        let slice = match self.sender.seal_some(now_ms, stream, SLICE_BYTES) {
+            Ok(Some(slice)) => slice,
+            Ok(None) => return,
+            Err(e) => {
+                self.sent_some.remove(&stream);
                 self.bump(e.token(), out);
                 return;
             }
         };
-        if units.is_empty() {
-            // Dropped late at the source: a video frame owes a keyframe.
-            if self.sender.keyframe_wanted(stream, video, false, now_ms) {
-                self.sender.note_keyframe(stream);
-                out.push(CoreOut::Event(CallEvent::KeyframeWanted { stream }));
-            }
-            return;
-        }
-        let mut sent_any = false;
-        for u in units {
+        let mut sent = self.sent_some.remove(&stream);
+        for u in slice.units {
             let mut t = Vec::new();
             self.tree.handle(
                 now_ms,
@@ -2505,7 +2731,7 @@ impl CallCore {
                 },
                 &mut t,
             );
-            sent_any |= t
+            sent |= t
                 .iter()
                 .any(|o| matches!(o, TreeOut::OwnTargets { to, .. } if !to.is_empty()));
             let mut carry = Carry {
@@ -2514,9 +2740,13 @@ impl CallCore {
             };
             self.exec_tree(now_ms, t, &mut carry, out);
         }
-        if self.sender.keyframe_wanted(stream, video, sent_any, now_ms) {
-            self.sender.note_keyframe(stream);
-            out.push(CoreOut::Event(CallEvent::KeyframeWanted { stream }));
+        match slice.end {
+            SliceEnd::More if sent => {
+                self.sent_some.insert(stream);
+            }
+            SliceEnd::More => {}
+            SliceEnd::Whole => self.owe_keyframe(now_ms, stream, slice.video, sent, out),
+            SliceEnd::Late => self.owe_keyframe(now_ms, stream, slice.video, false, out),
         }
     }
 }
