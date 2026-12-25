@@ -39,9 +39,16 @@ three now (#1212). And a call's own messages no longer stand behind files on the
 five (leviculum 0.35.0+ciris.6). Two people with no other way between them had a link through it that
 was gone, and neither end knew: each found out when something it wrote got stuck, and what was written
 meanwhile could wait for the next routine repeat, half a minute later. Now both ends drop such a link
-as soon as they are connected again and dial anew (#1214). Between two nodes on one machine a row
-written at that moment arrives after 1.4 to 1.8 s, where it took 2.4 to 44. If the server goes away again
-within ten seconds, the devices wait about 5 s before they try it again, and the row takes 6 to 8 s.
+as soon as they are connected again and dial anew (#1214). A message sent at that moment was read
+within 3.2 s in 16 of 16 restarts; before, it took 4.6 to 43 s. If the server goes away again within ten
+seconds, the devices wait about 5 s before they try it again, and the message takes 6 to 8 s.
+
+**A direct link that one end closes.** The other end was not told: the notice was lost with the path, and
+that end went on sending into the closed link for ten seconds and more. After a restart, where both ends
+dial at once and one of the two links is closed, a first message now and then took 12 s and more. The notice
+now goes out before the path does, and once more through the server (#1030, leviculum 0.35.0+ciris.6).
+With such a link the known way to the other was gone too, and a node was not let ask for it again for
+twenty seconds after it had last asked, though that had been answered. Now it asks at once.
 
 **Measured** with a ciris-server build on each:
 
@@ -52,7 +59,8 @@ within ten seconds, the devices wait about 5 s before they try it again, and the
 | Messages written as a new device joins are on all four devices, text included | 15 of 16 rounds | 16 of 16, in 3 to 4 s |
 | First message after a restart in a chat of 500, median (writer's restart, reader's restart) | 1.9 s, 2.1 s | 1.6 s, 1.9 s |
 | First message after the reader's restart takes more than 6 s | 3 of 24 | 1 of 24 (#1233) |
-| The server between two people restarts, a message sent at that moment is read after | 9 to 40 s | 4.5 to 10 s |
+| The server between two people restarts, a message sent at that moment is read after (16 restarts) | 4.6 to 43 s, median 6 | 1.5 to 3.2 s, median 2 |
+| A call on slow, long and ordinary lines rings | 12 of 12 (slow) | 30 of 30 |
 
 Not measured on a running server yet: a full server. That rests on the tests of this repository.
 

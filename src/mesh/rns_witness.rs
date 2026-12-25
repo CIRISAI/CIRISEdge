@@ -46,7 +46,7 @@ use super::frame::Frame;
 use super::handshake::{SoftStatic, StaticDecap};
 use super::keys::{NodeLinkKeys, OwnRoute, StaticKeySource};
 use super::link::LinkLayer;
-use super::node::{Mesh, MeshConfig, MeshHandle, RequestSigner, WireConfig};
+use super::node::{LinkOut, Mesh, MeshConfig, MeshHandle, RequestSigner, WireConfig};
 use super::peer::SessionConfig;
 use super::replicate::ReplicateConfig;
 use super::request::{ProofVerifier, RequestDoorConfig};
@@ -584,8 +584,13 @@ impl Through {
             a.store.set_may_show(b.me.clone(), MayShow::Yes);
             b.store.set_may_show(a.me.clone(), MayShow::Yes);
         }
+        // Where they go direct, one of them dials: of two links that crossed
+        // one is closed, and a proposal under way on it costs a minute
+        // (CIRISEdge#1240).
+        let dials = |s: &Side| probes.is_none() || s.name == "a";
         let shipped = |s: &Side, of: &Side| {
             let mut c = mesh_config(s, vec![of.route.destination_hash]);
+            c.prefer.retain(|_| dials(s));
             c.dialer = DialerConfig::default();
             c.driver.replicate = ReplicateConfig::default();
             c.driver.tick_ms = 250;
@@ -720,6 +725,42 @@ async fn node_a_direct_link_stays_when_its_path_is_new_and_when_the_server_resta
         assert!(m.direct_links() > 0, "{} lost its direct link", s.name);
         assert_eq!(s.layer.counters().carrier_closed, 0, "{}", s.name);
     }
+    t.ma.shutdown(Duration::from_secs(2)).await;
+    t.mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a peer that goes on with a link this node closed on its direct
+/// path (CIRISEdge#1030): the notice was lost with the path, and the peer sent
+/// into the closed link for ten seconds and more. It hears of it, and what is
+/// written then crosses on a new link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_a_direct_link_closed_at_one_end_is_closed_at_the_other() {
+    const BY_PEER: &str = "link_closed_peer";
+    let t = Through::up_direct().await;
+    let told = || t.mb.metrics_totals().get(BY_PEER).copied().unwrap_or(0);
+    let before = told();
+    let mut events = t.ma.links().unwrap();
+    let mut links = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        match ev {
+            LinkOut::Up(up) => links.push(up.link),
+            LinkOut::Down { link: gone, .. } => links.retain(|l| *l != gone),
+        }
+    }
+    assert!(!links.is_empty(), "a link to b");
+    for link in links {
+        t.a.layer.close(link).await;
+    }
+    let t0 = std::time::Instant::now();
+    while told() == before {
+        assert!(t0.elapsed() < Duration::from_secs(3), "b was not told");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    put(&t.b, &t.mb, b"after the close").await;
+    eventually("the row crosses", || async {
+        holds(&t.a, b"after the close").await
+    })
+    .await;
     t.ma.shutdown(Duration::from_secs(2)).await;
     t.mb.shutdown(Duration::from_secs(2)).await;
 }

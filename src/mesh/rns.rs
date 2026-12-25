@@ -985,9 +985,11 @@ async fn until_reask(
     }
 }
 
-/// One path request per destination per this long, whatever is dialling: a
-/// path request is a broadcast, so a retry loop at a dead peer must not make
-/// one per dial.
+/// One path request per destination per this long that nothing answers,
+/// whatever is dialling: a path request is a broadcast, so a retry loop at a
+/// dead peer must not make one per dial. One that was answered is done with:
+/// when the path is lost again (it goes with the direct link it led over), the
+/// next dial asks afresh ([`PathSeeks::answered`]).
 pub const PATH_SEEK_MIN_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Path requests remembered at once. A full memo drops the older half: the
@@ -1034,6 +1036,14 @@ impl PathSeeks {
                 }
             }
         }
+    }
+
+    /// A path to `dest` is held. Its ask was answered, and does not stand in
+    /// the way of the next one: a node that had asked as it started, and lost
+    /// the path with a direct link a second later, was not let ask again for
+    /// twenty seconds, and nothing crossed between the two (CIRISEdge#1214).
+    pub fn answered(&mut self, dest: &[u8; 16]) {
+        self.asked.remove(dest);
     }
 
     /// Forget every ask: the next seek of each destination asks afresh.
@@ -1944,7 +1954,11 @@ impl Inner {
         while !self.node.has_path(hash) && Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        self.node.has_path(hash)
+        let held = self.node.has_path(hash);
+        if held {
+            lock(&self.seeks).answered(hash.as_bytes());
+        }
+        held
     }
 
     async fn dial(
@@ -1959,7 +1973,10 @@ impl Inner {
             .plan(identity_known, self.node.has_path(&hash))
         {
             DialPlan::Unreachable => return Err(LinkError::Unreachable),
-            DialPlan::Dial(t) => t,
+            DialPlan::Dial(t) => {
+                lock(&self.seeks).answered(&dest);
+                t
+            }
             DialPlan::SeekFirst => {
                 let found = self.seek_path(&hash).await;
                 self.dial_timeouts.after_seek(found)
