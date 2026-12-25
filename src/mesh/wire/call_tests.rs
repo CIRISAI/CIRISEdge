@@ -2170,32 +2170,52 @@ async fn the_hop_counter_is_the_links_and_outlives_a_call() {
     }
 }
 
-/// Two real link layers over TCP on this machine, and a link between them.
-async fn real_link() -> (
+/// Two real link layers on this machine and a link between them: over TCP, or,
+/// with `direct`, over a UDP path of their own that they punched beside a server
+/// both are connected to, as two devices in a home do.
+async fn real_link(
+    direct: bool,
+) -> (
     [Arc<crate::mesh::rns::RnsLink>; 2],
     [LinkHandle; 2],
-    Vec<tempfile::TempDir>,
+    Box<dyn std::any::Any + Send>,
 ) {
-    use crate::mesh::rns::{RnsConfig, RnsIdentity, RnsLink};
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+    use crate::mesh::link::DirectAnswer;
+    use crate::mesh::rns::{RnsConfig, RnsDirectConfig, RnsIdentity, RnsLink};
+    let free = |udp: bool| {
+        if udp {
+            std::net::UdpSocket::bind(("127.0.0.1", 0)).and_then(|s| s.local_addr())
+        } else {
+            std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|s| s.local_addr())
+        }
         .unwrap()
-        .local_addr()
-        .unwrap();
+    };
+    let (port, probes) = (free(false), free(true));
     let mut dirs = Vec::new();
-    let mut layers = Vec::new();
-    for listens in [true, false] {
+    let mut up = Vec::new();
+    // Who listens comes first: the server, or the one of the two.
+    for listens in [true, false, false]
+        .into_iter()
+        .take(if direct { 3 } else { 2 })
+    {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("identity");
         let mut c = RnsConfig::new(RnsIdentity::File { path }, "ciris", &["edge", "measure"]);
         if listens {
             c.listen = vec![port];
+            c.enable_transport = direct;
         } else {
             c.bootstrap = vec![port];
         }
-        layers.push(Arc::new(RnsLink::new(c).await.unwrap()));
+        c.direct = direct.then(|| RnsDirectConfig {
+            serve_facilitator: listens.then(|| probes.port()),
+            facilitator: (!listens).then(|| probes.to_string()),
+            ..RnsDirectConfig::default()
+        });
+        up.push(Arc::new(RnsLink::new(c).await.unwrap()));
         dirs.push(dir);
     }
-    let (b, a) = (layers.remove(0), layers.remove(0));
+    let (a, b) = (up.pop().unwrap(), up.pop().unwrap());
     let to = Destination {
         hash: b.own_destination(),
     };
@@ -2206,17 +2226,44 @@ async fn real_link() -> (
             break l;
         }
     };
-    let mut events = b.take_events().unwrap();
-    let lb = loop {
-        if let Some(crate::mesh::link::LinkEvent::Up { link, .. }) = events.recv().await {
-            break link;
-        }
-    };
-    let mut ea = a.take_events().unwrap();
-    for mut e in [events, std::mem::replace(&mut ea, mpsc::channel(1).1)] {
-        tokio::spawn(async move { while e.recv().await.is_some() {} });
+    // Both ends say when their link is up, and when it is on its own path.
+    let mut told = Vec::new();
+    for layer in [&a, &b] {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (layer, mut events) = (Arc::clone(layer), layer.take_events().unwrap());
+        tokio::spawn(async move {
+            while let Some(e) = events.recv().await {
+                match e {
+                    NetEvent::Up { link, .. } => drop(tx.send((link, false))),
+                    NetEvent::DirectUp { link, .. } => drop(tx.send((link, true))),
+                    NetEvent::DirectAddressDue { link } => {
+                        layer.show_address(link).await.unwrap();
+                    }
+                    NetEvent::DirectRequested { link, .. } => {
+                        layer
+                            .answer_direct(link, DirectAnswer::Accept)
+                            .await
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+        told.push(rx);
     }
-    ([a, b], [la, lb], dirs)
+    let mut lb = la;
+    for (rx, link) in told.iter_mut().zip([&mut la.clone(), &mut lb]) {
+        *link = rx.recv().await.unwrap().0;
+    }
+    if direct {
+        a.propose_direct(la).await.unwrap();
+        for rx in &mut told {
+            let up = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await;
+            assert!(matches!(up, Ok(Some((_, true)))), "no path of their own");
+        }
+        assert_eq!(a.datagram_mtu(la), Some(1_323), "its packets are 1,400");
+    }
+    ([a, b], [la, lb], Box::new((up, dirs)))
 }
 
 /// What one end had of the other's sound and picture.
@@ -2412,16 +2459,16 @@ async fn measure_a_4k_call() {
     };
     let (large, small) = (from_env("KB", 2_000), from_env("SMALL_KB", 160));
     let only = std::env::var("LINE").unwrap_or_default();
-    for line in ["TCP", "1 ms", "1 to 4 ms, 5 of 1,000 lost"] {
+    for line in ["TCP", "UDP", "1 ms", "1 to 4 ms, 5 of 1,000 lost"] {
         if !line.starts_with(&only) {
             continue;
         }
-        let mut dirs = Vec::new();
+        let mut keep = None;
         let w = match line {
-            "TCP" => {
+            "TCP" | "UDP" => {
                 let mut w = World::new(&["alice", "bob"]).await;
-                let (layers, links, d) = real_link().await;
-                dirs = d;
+                let (layers, links, k) = real_link(line == "UDP").await;
+                keep = Some(k);
                 w.connect_over(0, 1, layers, links).await;
                 w
             }
@@ -2438,6 +2485,6 @@ async fn measure_a_4k_call() {
                 w.net.datagram_stats(w.nodes[n].hash)
             );
         }
-        drop(dirs);
+        drop(keep);
     }
 }
