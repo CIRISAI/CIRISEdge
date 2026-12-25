@@ -33,6 +33,8 @@ use crate::store_port::{RefusalName, StatementId, VoiceKey, VoiceKeys, WaitKind}
 mod calls_tests;
 #[path = "mls_ends_tests.rs"]
 mod ends_tests;
+#[path = "mls_leave_tests.rs"]
+mod leave_tests;
 
 const NODE: [u8; 32] = [9; 32];
 

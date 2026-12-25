@@ -11,6 +11,11 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   does not help. Sealed mail of theirs is dropped, for this node or to be carried, unless it is addressed
   to a key of a room both are in. The rows of such a room are taken as before; hiding them is the app's.
   Counters: `mesh_request_refused_peer`, `mesh_mail_refused_peer`.
+- **`MeshHandle::mls_leave_seat(room)`** (#1202): a device that leaves a room withdraws its vouch there,
+  so the others commit its leaf out, and drops its seat, the room's groups (chat and calls), its leaf key
+  and its KeyPackages' secrets, also at rest. Safe to repeat, also with no seat installed. A roster head
+  that says this member is out does the same by itself, once the store reads it so. Counters:
+  `mls_seat_left`, `mls_leave_not_told`.
 - `StorePort::refuses(me, peer)`, answered by persist's `ask::claims::refused_at`. The default answers
   `Unavailable`, which refuses nobody.
 

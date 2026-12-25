@@ -93,14 +93,14 @@ pub const MLS_CALL_GROUP_FORGOTTEN: &str = "mls_call_group_forgotten";
 
 /// The call groups this node keeps, by room and call id (hex), valued with the
 /// world instant it last entered or founded the call.
-const NS_CALL: &str = "mls/__wire__/call";
+pub(super) const NS_CALL: &str = "mls/__wire__/call";
 /// The most idle call groups kept per room.
 const MLS_CALLS_IDLE_MAX: usize = 16;
 /// How long an idle call group is kept, ms: a day.
 const MLS_CALL_IDLE_MS: u64 = 24 * 60 * 60 * 1000;
 /// The instant this device was last in a call of a room (world clock), by room. It
 /// outlives the call groups kept.
-const NS_LAST_CALL: &str = "mls/__wire__/last_call";
+pub(super) const NS_LAST_CALL: &str = "mls/__wire__/last_call";
 /// How long after a call a room keeps the full KeyPackage pool, ms: a week.
 const MLS_POOL_FULL_FOR_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// The ordinary packages kept in a room with no call that lately.

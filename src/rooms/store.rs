@@ -102,6 +102,24 @@ impl MemoryRoomStateStore {
             .cloned()
     }
 
+    /// The records whose namespace or key holds one of `names`, but for the
+    /// marks of KeyPackages used up (`mls/__wire__/kp_used`: row ids and times).
+    #[must_use]
+    pub fn named(&self, names: &[String]) -> Vec<String> {
+        let holds = |b: &[u8]| {
+            names
+                .iter()
+                .any(|n| b.windows(n.len()).any(|w| w == n.as_bytes()))
+        };
+        self.rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .filter(|(ns, k)| !ns.ends_with("/kp_used") && (holds(ns.as_bytes()) || holds(k)))
+            .map(|(ns, k)| format!("{ns} {}", String::from_utf8_lossy(k)))
+            .collect()
+    }
+
     /// Replace the bytes at `(namespace, key)`.
     pub fn set_raw(&self, namespace: &str, key: &[u8], value: &[u8]) {
         self.rows

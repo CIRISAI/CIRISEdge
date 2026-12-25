@@ -982,6 +982,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_key_package_welcome_key_length` | `src/store_port/mls.rs` |
 | `mls_leaf_refused` | `src/rooms/mls/leaf.rs` |
 | `mls_leaf_state_unreadable` | `src/mesh/wire/mls.rs` |
+| `mls_leave_not_told` | `src/mesh/wire/mls_leave.rs` |
 | `mls_node_keys` | `src/rooms/mls/tree_keys.rs` |
 | `mls_node_kid` | `src/store_port/persist/mls.rs` |
 | `mls_outbox_replayed` | `src/mesh/wire/mls.rs` |
@@ -993,6 +994,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_row_put` | `src/store_port/mls.rs` |
 | `mls_row_speaks_for_no_party` | `src/store_port/mls.rs` |
 | `mls_rows_an_agent_key_names_no_voice_and_speaks_for_itself` | `src/rooms/mls/cc_formal.rs` |
+| `mls_seat_left` | `src/mesh/wire/mls_leave.rs` |
 | `mls_sends_released` | `src/mesh/wire/mls.rs` |
 | `mls_signer_is_node_key` | `src/store_port/mls.rs` |
 | `mls_signer_not_as_identity` | `src/store_port/mls.rs` |
@@ -1127,4 +1129,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1118 tokens.
+1120 tokens.

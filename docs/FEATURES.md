@@ -140,7 +140,7 @@ Each feature gives its module path and one test that witnesses it.
 | 2 | Link security | 9 | 9 | 0 | 0 |
 | 3 | First contact and device join | 9 | 7 | 0 | 2 |
 | 4 | Rows: carriage and replication | 16 | 15 | 0 | 1 |
-| 5 | Rooms and chat keys | 5 | 3 | 1 | 1 |
+| 5 | Rooms and chat keys | 6 | 4 | 1 | 1 |
 | 6 | Sealed envelopes and the mailbox | 3 | 3 | 0 | 0 |
 | 7 | Calls | 10 | 9 | 0 | 1 |
 | 8 | Traffic shaping and privacy | 8 | 6 | 0 | 2 |
@@ -152,7 +152,7 @@ Each feature gives its module path and one test that witnesses it.
 | 14 | Telemetry | 6 | 3 | 0 | 3 |
 | 15 | Host API | 4 | 1 | 0 | 3 |
 | 16 | Tools | 3 | 0 | 0 | 3 |
-| | **All** | **110** | **85** | **4** | **21** |
+| | **All** | **111** | **86** | **4** | **21** |
 
 "DRIVEN" here includes "DRIVEN when configured" and "DRIVEN when enabled".
 
@@ -263,6 +263,7 @@ witness exercises it; its witnesses are the wire's own tests.
 | 5.3 | The seal's write refusals (`recipient_excluded`, no wrap target) | DRIVEN when configured | `src/rooms/keys.rs`, `src/mesh/wire/rooms.rs` | `a_recipient_that_cannot_be_wrapped_to_is_named_and_the_others_still_get_their_grant` |
 | 5.4 | The MLS groups of a room and of each call (cargo feature `rooms-mls`, on by default; `WireConfig::mls`) | DRIVEN when configured | `src/rooms/mls/`, `src/mesh/wire/mls.rs` | `call_a_two_node_group_forms_over_rows_with_no_chat_group` |
 | 5.5 | Room and chat row producers (persist's, by ruling) | ABSENT | | |
+| 5.6 | A device leaves a room: its vouch withdrawn, its seat, groups and secrets dropped at rest (`MeshHandle::mls_leave_seat`, CIRISEdge#1202; not released yet) | DRIVEN when configured | `src/mesh/wire/mls_leave.rs` | `leave_a_device_that_leaves_keeps_nothing_and_the_others_commit_it_out`, `leave_a_removed_member_leaves_by_itself_once_the_store_reads_it_so` |
 
 ## 6. Sealed envelopes and the mailbox
 

@@ -7658,6 +7658,24 @@ impl MeshHandle {
         Ok(())
     }
 
+    /// This device leaves `room` for good, as when its person resigned: its
+    /// vouch there is withdrawn, so the others commit its leaf out, and its
+    /// seat, the room's groups (chat and calls) and every secret of them are
+    /// dropped, also at rest. Leave a running call first, and do not install
+    /// the seat again. Safe to repeat, also with no seat installed. A roster
+    /// head that says this member is out does the same by itself, once the
+    /// store reads it so. See [`MlsWire::leave_seat`].
+    ///
+    /// # Errors
+    /// [`MlsWireError::Off`]; the sealed state: call it again.
+    #[cfg(feature = "rooms-mls")]
+    pub async fn mls_leave_seat(&self, room: &str) -> Result<(), MlsWireError> {
+        let m = self.sh.mls.as_ref().ok_or(MlsWireError::Off)?;
+        let left = m.leave_seat(room, self.world_ms()).await;
+        self.sh.mls_wake.notify_one();
+        left
+    }
+
     /// The world's time as the MLS runtime reads it: the host's clock, POSIX
     /// ms (a vouch's term).
     #[cfg(feature = "rooms-mls")]

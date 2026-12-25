@@ -112,10 +112,13 @@ pub use heads::{
 #[path = "mls_calls.rs"]
 mod calls;
 use calls::CallRt;
+#[path = "mls_leave.rs"]
+mod leave;
 pub use calls::{
     MLS_CALL_ADD_REFUSED, MLS_CALL_FORK_DECIDED, MLS_CALL_GROUP_FORGOTTEN, MLS_CALL_GROUP_STARTED,
     MLS_CALL_HOLD_BACK_MS, MLS_CALL_REMOVAL_REALISED,
 };
+pub use leave::{MLS_LEAVE_NOT_TOLD, MLS_SEAT_LEFT};
 
 /// The coalescing window for removals, in ms (CC 5.1, T = 2 s): the same
 /// constant as the rooms wire's.
@@ -709,6 +712,9 @@ struct RoomRt {
     lost: Option<LostRec>,
     /// This device's ask to be added again, begun and not answered.
     ask: Option<AskRec>,
+    /// A roster head said this device's own member is out: whether it has left
+    /// is asked of the store on the next full round.
+    leave_due: bool,
     /// The Commits of the Welcomes this device read while asking and could not
     /// join from.
     ask_welcome_failed: BTreeSet<RowId>,
@@ -1227,13 +1233,15 @@ impl MlsWire {
         }
         let mut any = false;
         for m in note.removed {
-            if m != me {
-                for c in r.calls.values_mut() {
-                    c.note_removed(&m, now_patience);
-                }
-                r.joins.remove(&m);
-                any |= r.removals.insert(m);
+            if m == me {
+                r.leave_due = true;
+                continue;
             }
+            for c in r.calls.values_mut() {
+                c.note_removed(&m, now_patience);
+            }
+            r.joins.remove(&m);
+            any |= r.removals.insert(m);
         }
         if any && r.removal.is_none() {
             r.removal = Some(Window {
@@ -1292,7 +1300,7 @@ impl MlsWire {
         // Where not every room has its turn at once (the pools), the one with the
         // latest call goes first, then as the host installed its seats.
         rooms.sort();
-        let rooms: Vec<String> = rooms.into_iter().map(|(_, _, k)| k).collect();
+        let mut rooms: Vec<String> = rooms.into_iter().map(|(_, _, k)| k).collect();
         // A door that reads the store answers what it has not read yet with a
         // wait and reads it after the pass (`LeafDoorPort::prime`); the pass
         // runs again when that read anything, at most MLS_DOOR_PASSES times,
@@ -1308,6 +1316,8 @@ impl MlsWire {
                         c.read_again();
                     }
                 }
+                self.leave_where_out(&mut rt, &rooms, now_world).await;
+                rooms.retain(|r| rt.rooms.contains_key(r));
                 let targets = Self::welcome_targets(&rt, &rooms);
                 self.ingest_welcomes(&mut rt, &targets, now_world).await;
             }

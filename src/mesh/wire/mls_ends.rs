@@ -48,10 +48,10 @@ pub const MLS_ASK_PUT_NOT_KEPT: &str = "mls_ask_put_not_kept";
 pub(super) const NS_ASK: &str = "mls/__wire__/ask";
 /// A device that asked and is not back in the tree, by room and device: its
 /// withdrawn vouch row and its member.
-const NS_ASKED: &str = "mls/__wire__/asked";
+pub(super) const NS_ASKED: &str = "mls/__wire__/asked";
 /// The rooms whose group's kept state did not read, until this device is back
 /// in the group: a [`LostRec`] each.
-const NS_LOST: &str = "mls/__wire__/lost";
+pub(super) const NS_LOST: &str = "mls/__wire__/lost";
 
 /// A KeyPackage that passed both checks at use, for an Add.
 pub(super) struct Added {
