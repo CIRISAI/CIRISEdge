@@ -145,7 +145,7 @@ async fn serving() -> (RealNode, RealNode, RealNode, Vec<u8>, Vec<u8>) {
 #[tokio::test]
 async fn persist_adapter_a_user_code_fetch_brings_the_owner_rows_and_the_owned_nodes_key_record_and_route(
 ) {
-    let (s, u, c, by_owner, by_node) = serving().await;
+    let (s, u, c, by_owner, by_node) = Box::pin(serving()).await;
     let page = s
         .store
         .person_rows(&u.key, &stranger(), 192, None)
@@ -194,7 +194,7 @@ async fn persist_adapter_a_user_code_fetch_brings_the_owner_rows_and_the_owned_n
 #[tokio::test]
 async fn persist_adapter_a_node_answers_for_its_owner_and_for_no_one_else() {
     use crate::store_port::AnswersFor;
-    let (s, u, c, _, _) = serving().await;
+    let (s, u, c, _, _) = Box::pin(serving()).await;
     let st = &s.store;
     assert_eq!(
         st.node_answers_for(&c.kid, &c.kid).await.unwrap(),
@@ -471,7 +471,7 @@ async fn persist_adapter_an_unannounced_contacts_node_goes_direct_after_acceptan
 /// the node key brings the node's key record (and its route).
 #[tokio::test]
 async fn persist_adapter_a_node_code_fetch_brings_the_node_key_record() {
-    let (s, _u, c, _, _) = serving().await;
+    let (s, _u, c, _, _) = Box::pin(serving()).await;
     let page = s
         .store
         .person_rows(&c.key, &stranger(), 192, None)
@@ -487,7 +487,7 @@ async fn persist_adapter_a_node_code_fetch_brings_the_node_key_record() {
 /// at `self` are listed to the person's own key and not to a stranger.
 #[tokio::test]
 async fn persist_adapter_a_stranger_is_sent_only_ids_the_want_path_would_let_it_have() {
-    let (s, u, _c, _, _) = serving().await;
+    let (s, u, _c, _, _) = Box::pin(serving()).await;
     // A binding U states at `self` of a DIFFERENT node (a row of its own: a
     // second statement over the same owner/node pair is the same row, not a
     // second one, so the owner binding of `c` cannot carry this): for U alone.
@@ -582,7 +582,7 @@ async fn persist_adapter_a_stranger_is_sent_only_ids_the_want_path_would_let_it_
 /// `PersonWork` from persist for both.
 #[tokio::test]
 async fn node_a_self_only_person_and_a_nonexistent_identity_cannot_be_told_apart() {
-    let (s, u, c, _, _) = serving().await;
+    let (s, u, c, _, _) = Box::pin(serving()).await;
     // P holds one row, at `self`: a binding P states of a node, for P alone.
     let p = real_node_as(0xd3, "user").await;
     let (kid_p, iss_p) = signer_identity(&p.signer).await.expect("identity");
@@ -830,7 +830,7 @@ async fn rows_of_u_carry_none_of(
 #[tokio::test]
 async fn persist_adapter_a_statement_naming_a_person_but_signed_by_another_key_is_not_theirs() {
     use crate::store_port::AnswersFor;
-    let (s, u, _c, _, _) = serving().await;
+    let (s, u, _c, _, _) = Box::pin(serving()).await;
     let x = real_node_as(0xd6, "user").await;
     let n = real_node(0xd7).await;
     for (what, rec) in [("X's key record", &x.record), ("N's key record", &n.record)] {
