@@ -20,6 +20,12 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   `Unavailable`, which refuses nobody.
 
 ### Fixed
+- **A call goes on when its line becomes slower** (#1244). A chunk is dropped when it comes more than 400 ms
+  (video 800) later than the least delay seen. That least delay never went up, so from the moment a line was
+  400 ms slower everything was dropped until the call had a new key: Wi-Fi to a slow mobile line, or a
+  direct path to a far relay. It is the least of the last ten to twenty seconds now, and when everything has
+  been late for a second it goes up at once. A single late chunk is dropped as before; and one chunk with a
+  stamp ahead no longer makes all others late. Counter: `call_age_floor_raised`.
 - **A new link does not begin with the trust-root set again** (#1210). Each end sent it first on every
   link, and on a slow line what a person had just written waited up to six seconds behind nine rows the
   peer had. A peer known by its key is now sent only what did not cross to it before, on a link that

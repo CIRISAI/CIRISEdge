@@ -110,6 +110,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_wire_send_failed` | `src/mesh/wire/blob.rs` |
 | `blob_wire_store_unavailable` | `src/mesh/wire/blob.rs` |
 | `call_admit` | `src/call/wire.rs` |
+| `call_age_floor_raised` | `src/call/recv.rs` |
 | `call_already_in_a_call` | `src/mesh/wire/call.rs` |
 | `call_attendees_full` | `src/call/core.rs` |
 | `call_binding` | `src/call/wire.rs` |
@@ -1129,4 +1130,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1120 tokens.
+1121 tokens.

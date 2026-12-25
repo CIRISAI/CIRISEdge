@@ -59,6 +59,14 @@ pub const MAX_BUFFER_PER_STREAM: usize = 256;
 pub const MAX_STREAM_WINDOWS: usize = 64;
 /// Age floors held, one per `(stream, epoch)`.
 pub const MAX_FLOORS: usize = 128;
+/// An age floor is the least delay of the last one to two of these. A clock
+/// that runs off, or a line that has become slower, is in it soon.
+pub const FLOOR_WINDOW_MS: u64 = 10_000;
+/// When every chunk of a stream has come late for this long, its line has
+/// become slower, and the floor goes up to where they are.
+pub const FLOOR_LATE_MS: u64 = 1_000;
+/// Count: a stream's floor went up, for its line has become slower.
+pub const TOKEN_FLOOR_RAISED: &str = "call_age_floor_raised";
 /// The reorder window's floor, in milliseconds.
 pub const REORDER_WINDOW_MIN_MS: u64 = 40;
 /// The reorder window's ceiling, in milliseconds.
@@ -534,12 +542,68 @@ pub struct Route {
     pub children: Vec<Child>,
 }
 
+/// The least delay a stream had of late: arrival less capture, so a clock that
+/// is off between two hosts is in it, and not in a chunk's age.
+#[derive(Debug, Clone, Copy)]
+struct AgeFloor {
+    /// The least of this window and of the one before.
+    now: i64,
+    before: i64,
+    since_ms: u64,
+    /// The last chunk's delay.
+    last: i64,
+    /// Since when every chunk has been late, and the least delay among them.
+    late: Option<(u64, i64)>,
+}
+
+impl AgeFloor {
+    const fn new(raw: i64, now_ms: u64) -> Self {
+        Self {
+            now: raw,
+            before: raw,
+            since_ms: now_ms,
+            last: raw,
+            late: None,
+        }
+    }
+
+    /// Note a chunk's delay. Its age over the floor, and whether the floor went
+    /// up for it: a line that is slower from one moment on made every chunk
+    /// late, and the call was silent for as long as it stayed so
+    /// (CIRISEdge#1244). One late chunk among others moves nothing; nor does one
+    /// whose stamp is ahead, for a delay counts once the next chunk has one no
+    /// greater (R27, `AgeFloor.tla`).
+    fn note(&mut self, raw: i64, now_ms: u64, budget: i64) -> (i64, bool) {
+        let seen = raw.max(std::mem::replace(&mut self.last, raw));
+        let windows = now_ms.saturating_sub(self.since_ms) / FLOOR_WINDOW_MS;
+        if windows > 0 {
+            self.before = if windows == 1 { self.now } else { seen };
+            self.now = seen;
+            self.since_ms = now_ms;
+        }
+        self.now = self.now.min(seen);
+        let age = raw.saturating_sub(self.now.min(self.before));
+        if age <= budget {
+            self.late = None;
+            return (age, false);
+        }
+        let (since, least) = self.late.unwrap_or((now_ms, raw));
+        let least = least.min(raw);
+        if now_ms.saturating_sub(since) < FLOOR_LATE_MS {
+            self.late = Some((since, least));
+            return (age, false);
+        }
+        *self = Self::new(least, now_ms);
+        (raw.saturating_sub(least), true)
+    }
+}
+
 /// The receiving side of one call.
 pub struct ReceiveStage {
     links: HashMap<LinkId, LinkRx>,
     routes: HashMap<StreamId, Route>,
     peers: HashMap<MemberIx, PeerRef>,
-    floors: HashMap<(StreamId, u64), i64>,
+    floors: HashMap<(StreamId, u64), AgeFloor>,
     floor_order: VecDeque<(StreamId, u64)>,
     reorder: ReorderWindow,
     reassemblers: Reassemblers,
@@ -979,14 +1043,13 @@ impl ReceiveStage {
                 hop_lost: lost,
             });
         }
-        // Age: the least delay seen for this stream and epoch is the floor, so a
-        // clock offset between hosts is in the floor and not in the delay.
+        // Age: the least delay this stream and epoch had of late is the floor, so
+        // a clock offset between hosts is in the floor and not in the delay.
         let raw = i64::try_from(now_ms)
             .unwrap_or(i64::MAX)
             .saturating_sub(i64::try_from(verdict.source_ms).unwrap_or(i64::MAX));
-        let floor = self.note_floor(h.stream, h.epoch, raw);
-        let latency = raw.saturating_sub(floor);
-        if latency > i64::try_from(budget).unwrap_or(i64::MAX) {
+        let most = i64::try_from(budget).unwrap_or(i64::MAX);
+        if self.age_of(h.stream, h.epoch, raw, now_ms, most) > most {
             self.bump("call_chunk_stale");
             return;
         }
@@ -1065,22 +1128,24 @@ impl ReceiveStage {
         self.finish(released, out);
     }
 
-    fn note_floor(&mut self, stream: StreamId, epoch: u64, raw: i64) -> i64 {
+    /// The age of a chunk whose delay is `raw`, over its stream's floor.
+    fn age_of(&mut self, stream: StreamId, epoch: u64, raw: i64, now_ms: u64, budget: i64) -> i64 {
         let key = (stream, epoch);
         if let Some(f) = self.floors.get_mut(&key) {
-            if raw < *f {
-                *f = raw;
+            let (age, raised) = f.note(raw, now_ms, budget);
+            if raised {
+                self.bump(TOKEN_FLOOR_RAISED);
             }
-            return *f;
+            return age;
         }
         if self.floors.len() >= MAX_FLOORS {
             if let Some(old) = self.floor_order.pop_front() {
                 self.floors.remove(&old);
             }
         }
-        self.floors.insert(key, raw);
+        self.floors.insert(key, AgeFloor::new(raw, now_ms));
         self.floor_order.push_back(key);
-        raw
+        0
     }
 
     /// Whether the refusal tokens of fragmentation are among the counters.

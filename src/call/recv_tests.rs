@@ -306,6 +306,97 @@ fn stale_media_is_dropped_by_age_and_the_stream_recovers() {
     assert_eq!(got[1].bytes, b"audio-2");
 }
 
+/// Sound flows, and from one moment on the line is 500 ms slower, as when a
+/// phone goes from Wi-Fi to a slow mobile line (CIRISEdge#1244). Catches a call
+/// that stays silent then until it gets a new key: the two hear each other
+/// again after little more than a second.
+#[test]
+fn a_line_that_becomes_slower_is_heard_again_after_a_second() {
+    let (mut s, p, mut n, mut path) = call(Framing::None);
+    let mut at_ear = |i: u64, delay: u64| {
+        let at = 1_000 + i * 20;
+        let u = s.push(at, p.stream, &audio(i, at), false).unwrap();
+        let w = ship(&mut path, at, &u);
+        n.feed_all(at + delay, LinkId(1), &w);
+        n.stage.tick(at + delay, &mut n.out);
+        (n.frames().len(), n.stage.count("call_chunk_stale"))
+    };
+    // Five seconds at 30 ms; five at 530 ms.
+    let (before, stale) = (0..250).map(|i| at_ear(i, 30)).last().unwrap();
+    assert_eq!((before, stale), (250, 0));
+    let (after, stale) = (250..500).map(|i| at_ear(i, 530)).last().unwrap();
+    assert!(stale <= 52, "{stale} chunks dropped: a second and a little");
+    assert!(after >= 250 + 195, "{after} frames heard");
+    assert_eq!(n.stage.count(TOKEN_FLOOR_RAISED), 1);
+}
+
+/// Catches a floor that follows anything: a chunk that is late among others in
+/// time is dropped still, however long that goes on; and what has piled up
+/// behind a break of the line and comes all at once is not played late.
+#[test]
+fn single_late_chunks_and_a_burst_after_a_break_do_not_move_the_floor() {
+    let mut f = AgeFloor::new(30, 0);
+    for i in 1..3_000u64 {
+        let late = i % 7 == 0;
+        let (age, raised) = f.note(if late { 900 } else { 30 }, i * 20, 400);
+        assert_eq!((age > 400, raised), (late, false), "chunk {i}");
+    }
+    // Three seconds of sound arrive within 100 ms, the oldest first.
+    let mut f = AgeFloor::new(30, 0);
+    let played = (0..150i64)
+        .filter(|i| f.note(3_030 - i * 20, 10_000 + i.unsigned_abs() / 2, 400).0 <= 400)
+        .count();
+    // Those that are 430, 410 … 50 ms late, against a floor of 30.
+    assert_eq!(played, 20, "only what is within 400 ms");
+}
+
+/// Catches one chunk whose stamp is two seconds ahead, in the middle of a call
+/// or as its first: every chunk in time after it read as two seconds late, and
+/// the stream was silent until its key changed (R27 AGE of the call model).
+#[test]
+fn one_chunk_with_a_stamp_ahead_does_not_silence_the_stream() {
+    let mut f = AgeFloor::new(30, 0);
+    for i in 1..200u64 {
+        let raw = if i == 50 { -1_970 } else { 30 };
+        assert!(f.note(raw, i * 20, 400).0 <= 400, "chunk {i}");
+    }
+    let mut f = AgeFloor::new(-1_970, 0);
+    let dropped = (1..200u64)
+        .filter(|i| f.note(30, i * 20, 400).0 > 400)
+        .count();
+    assert!(dropped <= 52, "{dropped}: a second and a little");
+}
+
+/// Catches a line that is slower by just under the bound: the floor stayed
+/// where it was, and every chunk with a little jitter on top was dropped for the
+/// rest of the call.
+#[test]
+fn a_line_slower_by_less_than_the_bound_gets_its_room_back() {
+    let mut f = AgeFloor::new(30, 0);
+    let mut late = |from: u64, to: u64| {
+        (from..to)
+            .filter(|i| {
+                let jitter = i64::try_from(i % 5).unwrap() * 30;
+                f.note(380 + jitter, i * 20, 400).0 > 400
+            })
+            .count()
+    };
+    assert!(late(1, 1_000) > 0, "over the bound at first");
+    assert_eq!(late(1_000, 5_000), 0, "twenty seconds on, it has room");
+}
+
+/// Catches a floor that a clock running off carries out of reach: 60 ms an
+/// hour, over ten hours, is no lateness.
+#[test]
+fn a_clock_that_runs_off_never_makes_a_stream_late() {
+    let mut f = AgeFloor::new(30, 0);
+    for s in 1..36_000u64 {
+        let raw = 30 + i64::try_from(s / 60).unwrap();
+        let (age, raised) = f.note(raw, s * 1_000, 400);
+        assert!(age <= 1 && !raised, "after {s} s: {age}");
+    }
+}
+
 /// A host that reads nothing never stalls the call or its relaying
 /// (`Receive.LoopNeverBlocks`): the queue drops its oldest and counts it, and
 /// every chunk is still forwarded.

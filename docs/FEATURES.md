@@ -142,7 +142,7 @@ Each feature gives its module path and one test that witnesses it.
 | 4 | Rows: carriage and replication | 16 | 15 | 0 | 1 |
 | 5 | Rooms and chat keys | 6 | 4 | 1 | 1 |
 | 6 | Sealed envelopes and the mailbox | 3 | 3 | 0 | 0 |
-| 7 | Calls | 10 | 9 | 0 | 1 |
+| 7 | Calls | 11 | 10 | 0 | 1 |
 | 8 | Traffic shaping and privacy | 8 | 6 | 0 | 2 |
 | 9 | NAT traversal and direct links | 2 | 1 | 1 | 0 |
 | 10 | Files and large content | 4 | 3 | 0 | 1 |
@@ -152,7 +152,7 @@ Each feature gives its module path and one test that witnesses it.
 | 14 | Telemetry | 6 | 3 | 0 | 3 |
 | 15 | Host API | 4 | 1 | 0 | 3 |
 | 16 | Tools | 3 | 0 | 0 | 3 |
-| | **All** | **111** | **86** | **4** | **21** |
+| | **All** | **112** | **87** | **4** | **21** |
 
 "DRIVEN" here includes "DRIVEN when configured" and "DRIVEN when enabled".
 
@@ -287,6 +287,7 @@ witness exercises it; its witnesses are the wire's own tests.
 | 7.8 | Delivery acknowledgements and the accountable profile | ABSENT | | |
 | 7.9 | A call on its own unshaped media link beside a shaped identity link; refused at open for a stranger; never falls back onto shaped frames | DRIVEN when configured | `src/mesh/planes.rs`, `src/mesh/node.rs`, `src/mesh/wire/call.rs` | `node_a_call_rides_its_own_media_link_beside_a_shaped_identity_link`, `node_a_failed_bulk_dial_never_falls_back_onto_shaped_frames` |
 | 7.10 | A call goes on when the room changes: the tree follows the members to their new numbers, and a listener its only source sends nothing asks it again after 2 s, then in doubling gaps up to 32 s (CIRISEdge#1235) | DRIVEN when configured | `src/call/core.rs`, `src/call/tree/room.rs`, `src/call/tree/selector.rs` | `a_member_that_leaves_does_not_silence_the_two_that_stay`, `a_member_that_joins_does_not_silence_the_two_that_talk`, `a_listener_its_only_source_forgot_is_heard_again_in_seconds` |
+| 7.11 | A line that becomes slower in a call is heard again after about a second (CIRISEdge#1244; not released yet) | DRIVEN | `src/call/recv.rs` | `a_line_that_becomes_slower_is_heard_again_after_a_second`, `single_late_chunks_and_a_burst_after_a_break_do_not_move_the_floor` |
 
 ## 8. Traffic shaping and privacy
 
