@@ -922,6 +922,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_ask_waits_seat` | `src/mesh/wire/mls_ends.rs` |
 | `mls_call_add_refused` | `src/mesh/wire/mls_calls.rs` |
 | `mls_call_fork_decided` | `src/mesh/wire/mls_calls.rs` |
+| `mls_call_gave_way` | `src/mesh/wire/mls_calls.rs` |
 | `mls_call_group_forgotten` | `src/mesh/wire/mls_calls.rs` |
 | `mls_call_group_id` | `src/rooms/mls/ids.rs` |
 | `mls_call_group_started` | `src/mesh/wire/mls_calls.rs` |
@@ -1134,4 +1135,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1125 tokens.
+1126 tokens.

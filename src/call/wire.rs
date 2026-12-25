@@ -621,16 +621,27 @@ pub struct Hello {
     pub epoch: u64,
     /// The sender holds a leaf of the group.
     pub member: bool,
+    /// The sender is making the Commit that follows `epoch`, or has made it and
+    /// does not hold its key yet: whoever would make one too waits (#1245).
+    pub making: bool,
 }
 
+/// The bit of a hello's epoch that says [`Hello::making`]. It is no flag, for
+/// a node up to 47.8.0 refuses a hello with a flag it does not know, and the
+/// call with it; such a node reads a far epoch here and compares it only with
+/// its own.
+const HELLO_MAKING: u64 = 1 << 63;
+
 impl Hello {
-    /// The message: `ver || kind || group || epoch_be8 || flags`.
+    /// The message: `ver || kind || group || epoch_be8 || flags`, the epoch's
+    /// highest bit set while the sender is making a Commit.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(43);
         prefix(&mut out, KIND_HELLO);
         out.extend_from_slice(&self.group);
-        out.extend_from_slice(&self.epoch.to_be_bytes());
+        let making = if self.making { HELLO_MAKING } else { 0 };
+        out.extend_from_slice(&(self.epoch & !HELLO_MAKING | making).to_be_bytes());
         out.push(if self.member { HELLO_MEMBER } else { 0 });
         out
     }
@@ -655,8 +666,9 @@ impl Hello {
         }
         Ok(Self {
             group,
-            epoch,
+            epoch: epoch & !HELLO_MAKING,
             member: flags & HELLO_MEMBER != 0,
+            making: epoch & HELLO_MAKING != 0,
         })
     }
 }
@@ -825,17 +837,21 @@ mod tests {
     /// short or with bytes left over; one taken for a message of the call core.
     #[test]
     fn a_hello_is_43_bytes_and_read_whole_or_not_at_all() {
-        for member in [false, true] {
+        for (member, making) in [(false, false), (true, false), (true, true)] {
             let h = Hello {
                 group: [7; 32],
                 epoch: 0x0102_0304_0506_0708,
                 member,
+                making,
             };
             let b = h.encode();
             assert_eq!(b.len(), 43);
             assert_eq!(b[..2], [CALL_VERSION, 0x09]);
             assert_eq!(b[2..34], [7; 32]);
-            assert_eq!(b[34..42], [1, 2, 3, 4, 5, 6, 7, 8]);
+            // The epoch's highest bit says that a Commit is being made; the
+            // flags stay what every version reads.
+            let first = if making { 0x81 } else { 1 };
+            assert_eq!(b[34..42], [first, 2, 3, 4, 5, 6, 7, 8]);
             assert_eq!(b[42], u8::from(member));
             assert_eq!(Hello::decode(&b), Some(Ok(h)));
             for n in 2..b.len() {

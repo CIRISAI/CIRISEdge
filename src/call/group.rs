@@ -76,6 +76,10 @@ pub struct CallGroupView {
     pub seeds: Vec<CallSeed>,
     /// Members removed from the room whose leaf is still in the group.
     pub removing: BTreeSet<Arc<str>>,
+    /// This device is making the group's next Commit, or has made it and holds no
+    /// key of it yet. The call says so to every member it reaches, and they make
+    /// none meanwhile (#1245).
+    pub making: bool,
 }
 
 impl CallGroupView {
@@ -97,12 +101,22 @@ impl CallGroupView {
     }
 }
 
+/// What a device last said of how far it is in the call's group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CallSaid {
+    /// The newest epoch it holds the key of (0: of none).
+    pub epoch: u64,
+    /// It is making the Commit after that one.
+    pub making: bool,
+}
+
 /// Whom this device reaches in a call: it says whose turn it is to commit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CallReach {
-    /// The devices with a live link in the call, each with the newest epoch it
-    /// said it holds the key of (0: of none).
-    pub linked: BTreeMap<String, u64>,
+    /// Which word this is: a later one counts, whichever arrives last.
+    pub at: u64,
+    /// The devices with a live link in the call, each with what it said.
+    pub linked: BTreeMap<String, CallSaid>,
     /// The devices of attendees that never had a link here in this call: one may
     /// be on its way.
     pub coming: BTreeSet<String>,
@@ -218,6 +232,7 @@ pub mod doubles {
                         Vec::new()
                     },
                     removing: self.removing.clone(),
+                    making: false,
                 });
             }
         }
@@ -272,6 +287,13 @@ pub mod doubles {
                 .insert(device.to_owned());
         }
 
+        /// `device` says whether it is making the group's next Commit.
+        pub fn making(&self, call: CallId, device: &str, making: bool) {
+            if let Some(tx) = self.lock().get(&call).and_then(|s| s.views.get(device)) {
+                tx.send_modify(|v| v.making = making);
+            }
+        }
+
         /// Whether no member lets anybody in now.
         pub fn shut(&self, shut: bool) {
             self.shut.store(shut, std::sync::atomic::Ordering::SeqCst);
@@ -280,11 +302,10 @@ pub mod doubles {
         /// Whom `device` last said it reaches.
         #[must_use]
         pub fn reached(&self, device: &str) -> Option<CallReach> {
-            self.reached
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(device)
-                .cloned()
+            let all = self.reached.lock().unwrap_or_else(PoisonError::into_inner);
+            // Which word it is is for the group, not for who looks here.
+            let last = all.get(device).cloned();
+            last.map(|r| CallReach { at: 0, ..r })
         }
 
         fn lock(&self) -> MutexGuard<'_, HashMap<CallId, Sim>> {

@@ -72,6 +72,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use tokio::sync::Mutex;
 
+use crate::call::group::CallReach;
 use crate::call::types::CallId;
 use crate::rooms::mls::group::{
     key_material_from_bytes, key_material_to_bytes, key_package_from_bytes, key_package_to_bytes,
@@ -115,8 +116,8 @@ use calls::CallRt;
 #[path = "mls_leave.rs"]
 mod leave;
 pub use calls::{
-    MLS_CALL_ADD_REFUSED, MLS_CALL_FORK_DECIDED, MLS_CALL_GROUP_FORGOTTEN, MLS_CALL_GROUP_STARTED,
-    MLS_CALL_HOLD_BACK_MS, MLS_CALL_REMOVAL_REALISED,
+    MLS_CALL_ADD_REFUSED, MLS_CALL_FORK_DECIDED, MLS_CALL_GAVE_WAY, MLS_CALL_GROUP_FORGOTTEN,
+    MLS_CALL_GROUP_STARTED, MLS_CALL_HOLD_BACK_MS, MLS_CALL_REMOVAL_REALISED,
 };
 pub use leave::{MLS_LEAVE_NOT_TOLD, MLS_SEAT_LEFT};
 
@@ -964,6 +965,10 @@ pub struct MlsWire {
     count: Arc<dyn Fn(&'static str) + Send + Sync>,
     counts: Arc<StdMutex<BTreeMap<&'static str, u64>>>,
     rt: Mutex<Rt>,
+    /// Whom the calls reach now, by room and call. It is kept beside the runtime,
+    /// which a round holds for as long as it takes: a member that has begun a
+    /// Commit looks here once more before it makes it (#1245).
+    reaches: StdMutex<HashMap<(String, CallId), CallReach>>,
     full_rounds: AtomicU64,
     timer_rounds: AtomicU64,
 }
@@ -1036,6 +1041,7 @@ impl MlsWire {
             count: both,
             counts,
             rt: Mutex::new(rt),
+            reaches: StdMutex::default(),
             full_rounds: AtomicU64::new(0),
             timer_rounds: AtomicU64::new(0),
         })

@@ -17,13 +17,15 @@
 //!   [`MLS_CALL_HOLD_BACK_MS`] after the one before.
 //! * **Whoever hears of a Commit waits for it.** A Commit's row takes seconds to
 //!   arrive; the hello on a call's live link says at once which epoch its sender
-//!   holds the key of. A member that hears of a later one than its own makes no
-//!   Commit for [`MLS_CALL_HEARD_MS`]: it would fork the call (#1245). Who moves
-//!   up a place because somebody before it is gone waits anew from there, and an
-//!   attendee before it without a link yet is waited for
-//!   [`MLS_CALL_COMING_MS`]. The rule was checked in a small model
-//!   (`rules_479_joinfork`): 3 s, or 2 s for a join, forked wherever a Commit
-//!   took longer than that.
+//!   holds the key of, and that it is making the next one. A member that hears of
+//!   a later one than its own, or of one being made, begins none for
+//!   [`MLS_CALL_HEARD_MS`]: it would fork the call (#1245). Making one takes
+//!   seconds too, so who has begun looks once more before it makes it, and gives
+//!   way to one that is made and to a member before it in the tree that has begun
+//!   ([`gives_way`]). Who moves up a place because somebody before it is gone
+//!   waits anew from there, and an attendee before it without a link yet is waited
+//!   for [`MLS_CALL_COMING_MS`]. The rule was checked in two small models
+//!   (`rules_479_joinfork`): a wait alone forked wherever a Commit took longer.
 //! * **A removal does not wait.** It is committed the moment it is held, or
 //!   [`MlsWireConfig::call_spacing_ms`] (T) after the last Commit that realised
 //!   one, whichever is later, and that Commit takes every removal held by then.
@@ -52,7 +54,7 @@ use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use super::*;
-use crate::call::group::{CallGroupState, CallGroupView, CallReach, CallSeed, GroupLeaf};
+use crate::call::group::{CallGroupState, CallGroupView, CallSeed, GroupLeaf};
 use crate::rooms::mls::LeafWho;
 
 /// Call groups this device founded.
@@ -64,6 +66,8 @@ pub const MLS_CALL_ADD_REFUSED: &str = "mls_call_add_refused";
 pub const MLS_CALL_FORK_DECIDED: &str = "mls_call_fork_decided";
 /// Owed removals whose leaf is gone from a call group.
 pub const MLS_CALL_REMOVAL_REALISED: &str = "mls_call_removal_realised";
+/// Commits this device had begun in a call and left to another member.
+pub const MLS_CALL_GAVE_WAY: &str = "mls_call_gave_way";
 /// How long a member holds back with its Commit for each one before it in turn.
 /// It has to outlast the first one's hello, not its Commit: that took 5.8 s
 /// between nodes on one machine (CIRISServer#1120).
@@ -84,6 +88,37 @@ pub(super) fn hold_back(behind: u64, forks: u32) -> u64 {
     }
     (MLS_CALL_HOLD_BACK_MS << forks.min(MLS_CALL_HOLD_BACK_DOUBLINGS))
         .saturating_add(MLS_CALL_HOLD_BACK_MS.saturating_mul(behind - 1))
+}
+
+/// The devices of the members being removed.
+fn going<'a>(leaves: &'a [LeafWho], removals: &BTreeSet<String>) -> HashSet<&'a str> {
+    leaves
+        .iter()
+        .filter(|l| removals.contains(&l.member))
+        .map(|l| l.device.as_str())
+        .collect()
+}
+
+/// Whether this device, `me`, leaves the Commit after `epoch` that it has begun to
+/// another: one is made that it does not hold, or a member before it in the tree
+/// has begun one as well. `going`: devices of members that are being removed.
+fn gives_way(
+    leaves: &[LeafWho],
+    going: &HashSet<&str>,
+    reach: &CallReach,
+    me: Option<&str>,
+    epoch: u64,
+) -> bool {
+    let place = |d: &str| leaves.iter().position(|l| l.device == d);
+    let mine = me.and_then(place);
+    reach
+        .linked
+        .iter()
+        .filter(|(d, _)| !going.contains(d.as_str()))
+        .any(|(d, said)| {
+            let before = place(d).zip(mine).is_some_and(|(other, me)| other < me);
+            said.epoch > epoch || (said.making && said.epoch == epoch && before)
+        })
 }
 
 /// Where this device stands in an order of committing.
@@ -296,19 +331,35 @@ impl CallRt {
         self.up
     }
 
-    /// Note whether somebody holds a later epoch than `epoch`, this device's:
-    /// that Commit is on its way. A member being removed is not listened to.
+    /// Note whether somebody holds a later epoch than `epoch`, this device's, or is
+    /// making the next one: that Commit is on its way. A member being removed is
+    /// not listened to.
     fn note_heard(&mut self, epoch: u64, going: &HashSet<&str>, now: u64) {
         let ahead = self.reach.as_ref().is_some_and(|w| {
-            w.linked
-                .iter()
-                .any(|(d, e)| *e > epoch && !going.contains(d.as_str()))
+            w.linked.iter().any(|(d, said)| {
+                (said.epoch > epoch || (said.making && said.epoch == epoch))
+                    && !going.contains(d.as_str())
+            })
         });
         self.heard = match self.heard {
             _ if !ahead => None,
             Some((at, since)) if at == epoch => Some((at, since)),
             _ => Some((epoch, now)),
         };
+    }
+
+    /// Whether this device has waited long enough for the Commit it heard of.
+    fn waited_out(&self, epoch: u64, now: u64) -> bool {
+        self.heard.is_some_and(|(at, _)| at == epoch) && now >= self.heard_until()
+    }
+
+    /// Say whether this device is making a Commit of the call.
+    fn say_making(&self, making: bool) {
+        self.view.send_if_modified(|v| {
+            let news = v.making != making;
+            v.making = making;
+            news
+        });
     }
 
     /// Until when this device waits for a Commit it heard of; 0: for none.
@@ -469,6 +520,8 @@ impl MlsWire {
             call,
         };
         let group = self.groups.open_existing(&gref).await?;
+        // What was said in it before is of another stay.
+        self.reaches().remove(&(room.to_owned(), call));
         let r = rt
             .rooms
             .get_mut(room)
@@ -503,6 +556,7 @@ impl MlsWire {
     /// made, so it can come back ([`Self::enter_call`]).
     pub async fn leave_call(&self, room: &str, call: &CallId) {
         let mut rt = self.rt.lock().await;
+        self.reaches().remove(&(room.to_owned(), *call));
         if let Some(r) = rt.rooms.get_mut(room) {
             r.undrive();
             if let Some(c) = r.calls.get_mut(call) {
@@ -510,7 +564,10 @@ impl MlsWire {
                 c.adds.clear();
                 c.reach = None;
                 // A key this device does not use is not kept.
-                c.view.send_modify(|v| v.seeds.clear());
+                c.view.send_modify(|v| {
+                    v.seeds.clear();
+                    v.making = false;
+                });
             }
         }
     }
@@ -518,6 +575,7 @@ impl MlsWire {
     /// The call ended for good: its group and its keys are dropped.
     pub async fn forget_call(&self, room: &str, call: &CallId) {
         let mut rt = self.rt.lock().await;
+        self.reaches().remove(&(room.to_owned(), *call));
         self.drop_call(&mut rt, room, *call).await;
     }
 
@@ -585,11 +643,67 @@ impl MlsWire {
     /// The devices this one can reach in the call now: the order of committing
     /// passes over the rest.
     pub async fn call_reach(&self, room: &str, call: &CallId, reach: CallReach, now: u64) {
+        // At once, for a round that is under way and holds the runtime.
+        {
+            let mut all = self.reaches();
+            let last = all.entry((room.to_owned(), *call)).or_default();
+            if last.at > reach.at {
+                return;
+            }
+            last.clone_from(&reach);
+        }
         let mut rt = self.rt.lock().await;
         if let Some(c) = rt.rooms.get_mut(room).and_then(|r| r.calls.get_mut(call)) {
-            c.reach = Some(reach);
+            if c.reach.as_ref().is_none_or(|last| last.at <= reach.at) {
+                c.reach = Some(reach);
+            }
             c.wake = Some(now);
         }
+    }
+
+    fn reaches(&self) -> std::sync::MutexGuard<'_, HashMap<(String, CallId), CallReach>> {
+        self.reaches.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn call_says_making(rt: &mut Rt, room: &str, call: &CallId) {
+        if let Some(c) = Self::call_rt(rt, room, call) {
+            c.say_making(true);
+        }
+    }
+
+    /// Whether the Commit this device has begun is another's to make, by what the
+    /// members say now ([`gives_way`]). One that was waited for long enough holds
+    /// up nobody.
+    pub(super) fn call_gives_way(
+        &self,
+        rt: &Rt,
+        room: &str,
+        call: &CallId,
+        leaves: &[LeafWho],
+        epoch: u64,
+        now: u64,
+    ) -> bool {
+        let Some((r, c)) = rt
+            .rooms
+            .get(room)
+            .and_then(|r| r.calls.get(call).map(|c| (r, c)))
+        else {
+            return false;
+        };
+        if c.waited_out(epoch, now) {
+            return false;
+        }
+        let going = going(leaves, &r.removals);
+        let me = seat_device(rt, room);
+        let way = self
+            .reaches()
+            .get(&(room.to_owned(), *call))
+            .is_some_and(|reach| gives_way(leaves, &going, reach, me.as_deref(), epoch));
+        if way {
+            self.bump(MLS_CALL_GAVE_WAY);
+            tracing::debug!(epoch, "call: a Commit that was begun is left to another");
+        }
+        way
     }
 
     /// Whether this node holds a KeyPackage of `member`'s `device` for `room`: without one
@@ -900,8 +1014,13 @@ impl MlsWire {
         };
         let done = self.drive_call(rt, &g, &call, now, now_world, reads).await;
         // What the media side reads is told whatever the round came to.
-        self.tell_view(rt, &g).await?;
-        done
+        let told = self.tell_view(rt, &g).await;
+        if told.is_err() {
+            if let Some(c) = Self::call_rt(rt, room, &call) {
+                c.say_making(false);
+            }
+        }
+        told.and(done)
     }
 
     async fn drive_call(
@@ -1087,12 +1206,7 @@ impl MlsWire {
             // The proposer of the roster head has a removal first.
             let removing = place(r.roster.as_ref().map(|(_, p)| p.as_str()));
             let up = c.moved_up(joining, removing, now);
-            let going: HashSet<&str> = leaves
-                .iter()
-                .filter(|l| r.removals.contains(&l.member))
-                .map(|l| l.device.as_str())
-                .collect();
-            c.note_heard(epoch, &going, now);
+            c.note_heard(epoch, &going(&leaves, &r.removals), now);
             // T after the last Commit that realised a removal, however many are
             // held by then.
             let spaced = c
@@ -1140,11 +1254,17 @@ impl MlsWire {
             Self::sleep_call(rt, &room, call);
             return Ok(());
         }
+        // Making it takes seconds on a busy node: the others hear of it now, not
+        // when it is made.
+        Self::call_says_making(rt, &room, call);
+        let began = std::time::Instant::now();
         let adds = self.pick_call_adds(rt, g, call).await;
+        let picked_ms = began.elapsed().as_millis();
         let mut added: Vec<String> = adds.iter().map(|a| a.k.device.clone()).collect();
         let Some(plan) = self.plan_commit(rt, g, adds, true, now, now_world).await? else {
             return Ok(());
         };
+        let planned_ms = began.elapsed().as_millis();
         // No head seats these beside the rest: only a roster change helps.
         added.retain(|d| !plan.left_out.contains(d));
         if let Some(c) = Self::call_rt(rt, &room, call) {
@@ -1168,9 +1288,24 @@ impl MlsWire {
             None
         };
         let removing = members.len();
+        if self.call_gives_way(rt, &room, call, &leaves, epoch, now) {
+            return Ok(());
+        }
         let made = self
             .commit_planned(rt, g, Want { members, renew }, plan, now_world)
             .await?;
+        tracing::debug!(
+            call = %hex::encode(&call.0[..6]),
+            epoch,
+            made,
+            adds = added.len(),
+            removals = removing,
+            forked,
+            picked_ms,
+            planned_ms,
+            made_ms = began.elapsed().as_millis(),
+            "call: a Commit, and how long it took"
+        );
         if !made {
             if removing == 0 && added.is_empty() && !forked {
                 Self::sleep_call(rt, &room, call);
@@ -1370,14 +1505,20 @@ impl MlsWire {
         // logged when it changes: the media side opens a frame only with a seed
         // of the epoch and commit it was sealed at (CIRISEdge#1180).
         let mut seeds_moved: Option<(Vec<u64>, Vec<u64>, bool)> = None;
+        let unread = c.mine.is_some() && c.mine == head;
         c.view.send_if_modified(|v| {
             let before: Vec<u64> = v.seeds.iter().map(|s| s.epoch).collect();
+            // Until the key of the Commit this device made stands, it says that it
+            // is making it: the epoch it names is the one before.
+            let making = state == CallGroupState::In && seed.is_none() && unread;
             let mut news = v.state != state
+                || v.making != making
                 || v.behind != behind
                 || v.epoch != epoch
                 || *v.leaves != *leaves
                 || v.removing != removing;
             v.state = state;
+            v.making = making;
             v.behind = behind;
             v.epoch = epoch;
             v.leaves = leaves.into();

@@ -44,7 +44,9 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 - **People who join a call close together all hear each other** (#1245, CIRISServer#1120). The member second
   in turn let the waiting ones in as well after two seconds, for it had not seen the first one's Commit, which
   can take six to arrive. Two Commits split the call's keys, and somebody heard nobody. A member's hello
-  says at once how far it is: who hears that another is ahead waits for that Commit, twelve seconds at most.
+  says at once how far it is, and that it is making the next one: who hears that begins none, twelve seconds
+  at most, and who has begun listens while it works and gives way to a member before it. Counter:
+  `mls_call_gave_way`. The bit is the epoch's highest, so a node on an older release goes on reading a hello.
   The same rule holds for a removal, where the three seconds of 47.8.0 were too few when a Commit takes longer.
   Who moves up because somebody is gone waits anew, and an attendee before it without a link yet is waited for.
   Nobody waits longer while the first in turn is there. `CallGroups::reach` takes a `CallReach` now.

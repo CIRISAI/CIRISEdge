@@ -740,6 +740,13 @@ impl MlsWire {
         if now < due.max(heard) {
             return Ok(());
         }
+        if let Some(call) = g.group_ref().call().copied() {
+            let (leaves, epoch) = (g.leaves().await, g.epoch().await);
+            if self.call_gives_way(rt, &room, &call, &leaves, epoch, now) {
+                return Ok(());
+            }
+            Self::call_says_making(rt, &room, &call);
+        }
         self.commit_planned(rt, g, Want::default(), plan, now_world)
             .await?;
         Ok(())

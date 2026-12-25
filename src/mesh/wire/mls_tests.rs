@@ -143,9 +143,19 @@ pub(crate) struct Store {
     /// Vouch rows this node puts from now on are hidden from its own view
     /// (its door reads them as absent).
     hide_own_vouches: std::sync::atomic::AtomicBool,
+    /// When set, the next read of a member's KeyPackages says that it began and
+    /// waits: a round that takes its time.
+    slow: Mutex<Option<Arc<Slow>>>,
     /// When set, the rows this node's own store holds: its readings see only
     /// those (rows reach it by replication), not the whole ledger.
     holds: Option<Holds>,
+}
+
+/// One read that waits to be let go.
+#[derive(Default)]
+struct Slow {
+    began: tokio::sync::Notify,
+    go: tokio::sync::Notify,
 }
 
 /// Whether a node's own store holds a row.
@@ -905,6 +915,11 @@ impl StorePort for Store {
         member: &str,
         trees: MlsTrees<'_>,
     ) -> Result<MlsRead<Vec<KeyPackageRow>>, PortError> {
+        let slow = self.slow.lock().unwrap().take();
+        if let Some(slow) = slow {
+            slow.began.notify_one();
+            slow.go.notified().await;
+        }
         self.ledger.lock().unwrap().reads += 1;
         let mut out = Vec::new();
         let mut spent_last_resort = Vec::new();
@@ -1276,6 +1291,7 @@ impl World {
             door: Arc::clone(&self.door),
             hidden: Mutex::default(),
             hide_own_vouches: std::sync::atomic::AtomicBool::new(false),
+            slow: Mutex::default(),
             holds: None,
         })
     }
@@ -1289,6 +1305,7 @@ impl World {
             door: Arc::clone(&self.door),
             hidden: Mutex::default(),
             hide_own_vouches: std::sync::atomic::AtomicBool::new(false),
+            slow: Mutex::default(),
             holds: Some(holds),
         })
     }

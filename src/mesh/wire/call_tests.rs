@@ -31,7 +31,7 @@ use crate::call::api::TokioClock;
 use crate::call::auth::CodecToken;
 use crate::call::core::RosterMember;
 use crate::call::group::doubles::GroupHub;
-use crate::call::group::CallReach;
+use crate::call::group::{CallReach, CallSaid};
 use crate::call::keys::CallKeys;
 use crate::call::port::{HopLink, HopSent};
 use crate::call::send::{OwnStream, Sender};
@@ -1205,8 +1205,16 @@ async fn a_joiner_waits_on_while_a_member_is_reached() {
 #[tokio::test(start_paused = true)]
 async fn the_group_is_told_who_is_ahead_and_who_is_still_coming() {
     let says = |linked: &[(&str, u64)], coming: &[&str]| {
+        let said = |epoch| CallSaid {
+            epoch,
+            making: false,
+        };
         Some(CallReach {
-            linked: linked.iter().map(|(d, e)| ((*d).to_owned(), *e)).collect(),
+            at: 0,
+            linked: linked
+                .iter()
+                .map(|(d, e)| ((*d).to_owned(), said(*e)))
+                .collect(),
             coming: coming.iter().map(|d| (*d).to_owned()).collect(),
         })
     };
@@ -1224,6 +1232,13 @@ async fn the_group_is_told_who_is_ahead_and_who_is_still_coming() {
         w.hub.reached("bob"),
         says(&[("alice", 2), ("carol", 2)], &[])
     );
+    // She begins the next one, and says so before it is made.
+    w.hub.making(CALL, "alice", true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut now = says(&[("alice", 2), ("carol", 2)], &[]).unwrap();
+    now.linked.get_mut("alice").unwrap().making = true;
+    assert_eq!(w.hub.reached("bob"), Some(now));
+    w.hub.making(CALL, "alice", false);
     // Carol's link is lost: she is gone, not on her way.
     let link = w.ends[&(1, 2)].link;
     w.nodes[1].wire.on_link_closed(link);

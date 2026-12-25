@@ -113,7 +113,9 @@ use crate::call::core::{
     CallEvent, CallStart, CallSummary, CoreError, FirstSound, LegMs, LegPath, LegStats, Roster,
     StreamStats,
 };
-use crate::call::group::{CallGroupError, CallGroupState, CallGroupView, CallGroups, CallReach};
+use crate::call::group::{
+    CallGroupError, CallGroupState, CallGroupView, CallGroups, CallReach, CallSaid,
+};
 use crate::call::inner::HopKey as CallHopKey;
 use crate::call::keys::GroupKeys;
 use crate::call::port::{
@@ -1646,6 +1648,7 @@ impl CallWire {
             group: a.gate.group,
             epoch: keyed.unwrap_or(0),
             member: v.state == CallGroupState::In,
+            making: v.making,
         };
         let mut order: Vec<LinkHandle> = links.keys().copied().collect();
         order.sort_unstable_by_key(|l| l.0);
@@ -1701,8 +1704,12 @@ impl CallWire {
                     }
                     if v.admits(&device) && h.member {
                         // Of two links to one device the later word counts.
-                        let at = reach.linked.entry(device.to_string()).or_default();
-                        *at = h.epoch.max(*at);
+                        let said = CallSaid {
+                            epoch: h.epoch,
+                            making: h.making,
+                        };
+                        let last = reach.linked.entry(device.to_string()).or_default();
+                        *last = said.max(*last);
                         a.gate.met.insert(Arc::clone(&device));
                         if rec.up_ix.is_none() {
                             self.raise(link, rec, ix, &a.call, current);
@@ -1729,7 +1736,9 @@ impl CallWire {
                 reach.coming.insert(m.device.to_string());
             }
         }
+        reach.at = a.gate.reach.as_ref().map_or(0, |r| r.at);
         if v.state == CallGroupState::In && a.gate.reach.as_ref() != Some(&reach) {
+            reach.at += 1;
             a.gate.reach = Some(reach.clone());
             turn.reach = Some(reach);
         }
