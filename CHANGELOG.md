@@ -22,19 +22,45 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   and its KeyPackages' secrets, also at rest. Safe to repeat, also with no seat installed. A roster head
   that says this member is out does the same by itself, once the store reads it so. Counters:
   `mls_seat_left`, `mls_leave_not_told`.
+- `CallEvent::FrameLimit { most_bytes }`: the largest picture the call takes, as soon as it is known and when
+  it changes. 8 MiB with everybody on this release, less with an older node in the call.
 - `StorePort::refuses(me, peer)`, answered by persist's `ask::claims::refused_at`. The default answers
   `Unavailable`, which refuses nobody.
 
 ### Fixed
-- **A large video frame arrives** (#1247, CIRISServer#1123). A keyframe of 200 KB is some 800 packets. Where no
-  limit of the line is known they left at once and overran queues of 256 on the way, so one such frame in
-  fifteen arrived, between two people on an idle machine, and the picture stood still. Video goes out spread
-  now: 96 packets at once, then eight a millisecond, 200 KB in a tenth of a second. A call's sound goes
-  before it. The queue a call's packets arrive in holds an eighth of a second at that rate.
+- **A 4K picture comes through, both ways at once** (#1251, #1247, #976, CIRISServer#1123). Two in a call,
+  30 pictures a second of 160 KB and a keyframe of 2 MB each second, over real TCP links on one machine: every
+  picture and every sound arrives, the latest sound 10 ms after it was made. Before, one keyframe of 200 KB in
+  fifteen did.
+  - A chunk carries 8 KB where all in the call take that, not 245 bytes: a thirtieth of the signatures and
+    seals. Each hop divides it for its own link (`call::parts`). Each end says what it takes (`Carries`, kind
+    0x0A), which a node up to 47.8.0 drops unread; with one of those in the call its pieces are as before.
+  - A frame is sealed in slices between other work (`Sender::begin`, `seal_some`), so sound and what comes in
+    never wait for it. A frame may be 8 MiB (`MAX_FRAME_BYTES`); with an older node in the call 970,752 bytes.
+  - A datagram that did not come is asked for again after 5 ms, up to eight times; whoever sent it keeps the
+    last second and repeats a fifth of it at most. Counters: `call_datagrams_asked_for`,
+    `call_datagram_sent_again`, `call_datagram_not_sent_again`, `call_datagram_repaired`.
+  - A picture that can't be had is said to its publisher (`PictureMissing`, kind 0x0B), whose host hears
+    `KeyframeWanted`; nobody told it until now. While that goes on, the space between two requests doubles
+    from one second to four.
+  - Video with no known limit of the line goes out at 16 KB a millisecond after the first 64 KB, and a unit
+    counts for 2 KB at least. A call's sound goes before it. The queue a call's packets arrive in holds an
+    eighth of a second at that rate.
+- **A receiver no longer leaves its only source when a camera is switched off.** The pause was read as the
+  source's silence if the last chunk before it had come out of turn, as one that was repeated does.
+- **A rate limit that is gone is told**: `CallEvent::TargetBitrate { bps: u64::MAX }`. A call that had to go down
+  once stayed there.
+- **The invitations, answers and keys of a new group fit in a link's mail budget** (CIRISServer#1121). It was 20
+  letters a minute, and whoever was refused waited for the minute to end; it is 60 at once now and one more
+  each second (`MailboxConfig::per_link_at_once`, `per_link_every_ms`, in place of `per_link_per_window`).
+  Strangers and room bodies are counted as before.
+- **A joiner signs no Commit before its own join row stands.** Where the store had no answer for that row yet,
+  the round went on, and could let somebody else in.
 - **What the network layer loses of a call is counted** (#1248, CIRISServer#1122): packets that a full queue
   refused, and media that grew too old in one. It was counted there and read by nobody. Counters:
   `mesh_egress_refused_audio`, `mesh_egress_refused_video`, `mesh_egress_refused_other`,
-  `mesh_egress_aged_media`. `LinkLayer::egress_lost`.
+  `mesh_egress_aged_media`. `LinkLayer::egress_lost`. And on the way in: `mesh_ingress_datagram_shed`,
+  `mesh_ingress_datagram_unknown_link`, `mesh_ingress_transport_queue_full`.
 - **Somebody who is being let into a call no longer gives up** (#1249, CIRISServer#1121). A join ended after
   twenty seconds whether anybody was there or not, once a second before it was let in. While a member of the
   call is reached it waits on, a minute at most. `LET_IN_AT_MOST`.

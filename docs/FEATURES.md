@@ -55,7 +55,8 @@ device, back-to-back calls with room setup in the same minute) passed on the 47.
   comes only from a standing branch: during a fork no key is given, and once a branch is decided
   every member on it reads the key (CC 5.1). A ring reaches every device of the person called.
   Joining a running call from a second device works.
-- **Mail budget.** A link takes 20 envelopes a minute of ordinary mail and, apart from that, 240
+- **Mail budget.** A link takes 20 envelopes a minute of ordinary mail (from 47.9.0 on 60 at once and one
+  more each second, CIRISServer#1121) and, apart from that, 240
   room bodies (a call's rings, asks and answers). A rate refusal is reported as `RateLimited`.
 - **Leaf ends (CC 5.1).** A withdrawn vouch is read as withdrawn; a lapsed device renews by its
   own Update alone; a Commit removes every leaf whose vouch has ended.
@@ -288,6 +289,7 @@ witness exercises it; its witnesses are the wire's own tests.
 | 7.9 | A call on its own unshaped media link beside a shaped identity link; refused at open for a stranger; never falls back onto shaped frames | DRIVEN when configured | `src/mesh/planes.rs`, `src/mesh/node.rs`, `src/mesh/wire/call.rs` | `node_a_call_rides_its_own_media_link_beside_a_shaped_identity_link`, `node_a_failed_bulk_dial_never_falls_back_onto_shaped_frames` |
 | 7.10 | A call goes on when the room changes: the tree follows the members to their new numbers, and a listener its only source sends nothing asks it again after 2 s, then in doubling gaps up to 32 s (CIRISEdge#1235) | DRIVEN when configured | `src/call/core.rs`, `src/call/tree/room.rs`, `src/call/tree/selector.rs` | `a_member_that_leaves_does_not_silence_the_two_that_stay`, `a_member_that_joins_does_not_silence_the_two_that_talk`, `a_listener_its_only_source_forgot_is_heard_again_in_seconds` |
 | 7.11 | A line that becomes slower in a call is heard again after about a second (CIRISEdge#1244; not released yet) | DRIVEN | `src/call/recv.rs` | `a_line_that_becomes_slower_is_heard_again_after_a_second`, `single_late_chunks_and_a_burst_after_a_break_do_not_move_the_floor` |
+| 7.12 | Pictures up to 8 MiB, 4K at 30 a second both ways (CIRISEdge#1251; not released yet): chunks of 8 KB that each hop divides for its link, sealing in slices, a lost datagram asked for again, a lost picture said to its publisher; every node says what it takes, and with one up to 47.8.0 in the call the pieces stay at 245 bytes and pictures under 1 MB | DRIVEN when configured | `src/call/parts.rs`, `src/call/send.rs`, `src/call/recv.rs`, `src/call/core.rs` | `large_pictures_come_whole_over_a_line_that_loses`, `with_an_older_node_the_pieces_stay_small`, `a_picture_that_never_came_is_said_to_its_publisher`; measured with `measure_a_4k_call` |
 
 ## 8. Traffic shaping and privacy
 
@@ -443,7 +445,7 @@ Agreed by the steward on 2026-11-29. These do not return in edge.
 | The directory cache and its anti-entropy driver | Resolving keys and group addresses locally, never by a query | The store's replicated key records: a node holds the keys its audiences give it and reports an honest miss (ruled) |
 | The fountain (erasure-coded) swarm; holder downweight | Durability of large content across holders | Plain multi-holder chunk pull, rarest first; erasure coding is not in the text |
 | The older call leaves (spine, heal, join, delivered) | Earlier relay and repair for calls | The relay tree controller |
-| The call capability negotiation | Telling an older peer from a newer one | Nothing needed: no older peer exists |
+| The call capability negotiation | Telling an older peer from a newer one | From 47.9.0 on each end of a link says what it takes (`Carries`, 7.12); a peer that says nothing is an older one |
 | The contextual-integrity record | Recording what was delivered and why | A rule on who a row reaches, enforced by the store's audience answer |
 | JSON wire forms for key boundary and cohort scope | Naming a row's scope on the envelope | The same members on the row, and the store's audience answer |
 | The role-matrix gauntlet, the field-conformance harness, the counting directory | Test instruments for the old mesh | Each module's tests, the formal models, the cross-artifact conformance suite |

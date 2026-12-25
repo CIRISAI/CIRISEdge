@@ -1,6 +1,6 @@
 # CIRISEdge Release Notes
 
-# v47.9.0: calls with several people, and large pictures
+# v47.9.0: calls with several people, and 4K
 
 **Joining at once.** When three or four devices joined a call within a few seconds, two members often let
 them in at the same moment. The call's keys split in two, and somebody heard nobody to the end of the
@@ -11,13 +11,23 @@ gives way (#1245, CIRISServer#1120). The same holds when somebody leaves.
 
 **Rooms of five and more** are read in a fraction of the time, with persist v63.6.0 (CIRISServer#1121).
 
-**Large pictures.** A sharp picture, or a shared screen full of text, is cut into many hundred packets.
-They left in one burst and overran the queues on the way; of pictures of 200 KB one in fifteen arrived,
-and the image stood still. They go out spread over a tenth of a second now, and the sound goes before
-them (#1247, CIRISServer#1123). What is lost on the way out is counted (#1248).
+**Large pictures, up to 4K.** A sharp picture, or a shared screen full of text, is a million bytes and more.
+Edge cut it into pieces of 245 bytes, each signed and sealed; they left in one burst, overran the queues
+on the way, and the sound waited behind them. Of pictures of 200 KB one in fifteen arrived, and the image
+stood still. A piece is 8 KB now and each link divides it for itself; a picture is sealed bit by bit, with
+the sound going on in between; and what gets lost on the way is asked for again within milliseconds.
+Between two devices on one machine a 4K call runs both ways at once, 30 pictures a second with one of
+2 MB each second, and nothing is missing: the sound is 10 ms late at most (#1251, #1247, CIRISServer#1123).
+All in the call need this release for it; with an older one among them pictures stay under 1 MB.
+
+**A picture that is lost for good** no longer stays broken. Whoever misses it says so, and the camera at the
+other end makes a fresh one. And a call whose line was full for a moment comes back to its full sharpness.
 
 **A joiner that is being let in** no longer gives up after twenty seconds. While somebody in the call is
 reached it waits on, a minute at most (#1249, CIRISServer#1121).
+
+**A new group is there at once.** Its invitations and keys were more letters than a link took in a minute, and
+the rest waited for the next: six groups in a row took up to 75 seconds (CIRISServer#1121).
 
 **A line that becomes slower.** The sound of a call no longer stops for good when the line's delay grows,
 as from Wi-Fi to a mobile line (#1244).
