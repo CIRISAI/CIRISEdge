@@ -2495,6 +2495,37 @@ mod tests {
         );
     }
 
+    /// The last chunk before a pause came out of turn, as one does that was lost
+    /// and sent again. Would catch: the pause read as this parent's silence, which
+    /// left the only source there is, 1.5 s after a camera was switched off.
+    #[test]
+    fn a_pause_after_a_chunk_out_of_turn_is_nobodys_silence() {
+        let mut cfg = ControllerConfig::interactive();
+        cfg.idle_aware_silence = true;
+        let mut s = ParentSelector::new(1u32, cfg.clone(), false);
+        s.set_members([1u32, 2]);
+        let mut rng = SplitMix64(5);
+        let mut log = DecisionLog::default();
+        for t in (0..60_000).step_by(250) {
+            if t % 1_000 == 0 {
+                s.on_offer(t, offer(2, 4, &cfg), 20.0, &mut log);
+            }
+            for a in s.tick(t, &mut rng, &mut log) {
+                if let SelectorAction::Subscribe { parent, role } = a {
+                    let d = AdmitDecision::Admit { role };
+                    let _ = s.on_decision(t, &parent, &d, &mut rng, &mut log);
+                }
+            }
+            if t == 30_000 {
+                s.on_chunk(t, &2, at(2, true, 100, 5.0));
+                s.on_chunk(t + 10, &2, at(1, true, 100, 5.0));
+            }
+            if t > 30_000 {
+                assert_eq!(s.primary(), Some(&2), "at {t}");
+            }
+        }
+    }
+
     /// **`OfferAsLife.tla` `NeverFailsOver` (honest) and `OffersStopBound`**,
     /// and the black hole's failover. 45.3 — a parent that keeps OFFERING a
     /// stream whose upstream it reports

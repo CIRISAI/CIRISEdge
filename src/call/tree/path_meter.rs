@@ -184,6 +184,9 @@ impl PathMeter {
         if hop_lost >= BURST_RUN {
             self.acc.burst = true;
         }
+        // One behind the others is a delivery too: a stream whose last chunk came
+        // out of turn is idle, and its source is not silent.
+        self.last_arrival_ms = Some(now_ms);
         if self.highest.is_some_and(|h| pos <= h) {
             return false;
         }
@@ -198,7 +201,6 @@ impl PathMeter {
         }
         self.last_latency = Some(latency_ms);
         self.min_latency = Some(self.min_latency.map_or(latency_ms, |m| m.min(latency_ms)));
-        self.last_arrival_ms = Some(now_ms);
         true
     }
 
