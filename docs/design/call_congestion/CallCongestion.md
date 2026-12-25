@@ -406,6 +406,8 @@ How each rule of the shape is modelled:
   - The worst case found: media handed at a reading ≤ 3 ticks arrives 6 ticks (1.5 s) old. That is the FIFO's depth over its drain rate.
   - Only the egress budget (R28) keeps that depth short.
 
+**R27 AGE, the 47 receive stage.** `rules_479_agefloor/AgeFloorFollow.tla` (CIRISEdge#1244) ends the limit stated below for a line that becomes slower and stays so, for the stage that drops: after R late chunks in a row the floor goes up to them, and it is the least of the last windows, not of the epoch. A delay counts as the greater of a pair, so one stamp ahead moves nothing. `run_agefloor.py` checks the rule and two counterexamples: the least ever seen (recv.rs of 47.8.0: HeardAgain fails after 5 steps) and the same rule without the pair (AheadHarmless fails after 3). The relay tree's floor does not follow, for there lateness is the sign to change the path.
+
 **R27 AGE.** The rule is confirm-by-second-chunk, as ruled. The as-built floor (current, 6392b0a) is kept as the counterexample variant. Relays never forward a chunk judged stale (NeverForwardStale), and the host is never handed one (HandedFresh, the hand-out re-judgement), under every variant.
 - **The clock-step hole, in the counterexample.** One chunk from a publisher clock 2 s ahead lowers the (stream, epoch) floor by 2 s at once (`rxmove.rs:51-58`). Every on-time chunk after it reads 2 s late and is dropped, on receipt and at hand-out.
   - The drift re-anchor cannot repair it: it needs a sample within 50 ms of the floor, and none comes.
