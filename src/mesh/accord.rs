@@ -14,7 +14,8 @@
 //!    not know a dialler from a dialled node), ask the store
 //!    `accord_set(MAX_ACCORD_STATEMENTS, MAX_ACCORD_BYTES)`, run it through
 //!    [`guard_accord`], count `plan.counts`, and send [`accord_first_frames`]
-//!    in order, before any `Have`.
+//!    in order, before any `Have`. A peer this end knows by its key is not
+//!    handed again what crossed to it on an earlier link ([`AccordShown`]).
 //! 2. Then feed `Event::LinkUp` to the link's replication session. It accepts
 //!    the peer's accord `Row` frames until the peer's first `Have`, `Want` or
 //!    `Miss`, and applies them through the store's door.
@@ -23,11 +24,14 @@
 //! `driver::accord_frames_to_send_first` does the asking, guarding and
 //! counting of step 1 for a link run by `run_peer`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
+
 use super::frame::{Frame, ObjectId as WireObject, RowId as WireRow, StatementId as WireStmt};
-use crate::store_port::{AccordItem, AccordSet};
+use super::link::LinkHandle;
+use crate::store_port::{AccordItem, AccordSet, PeerRef};
 
 /// Most accord statements on a link's first frames.
 pub const MAX_ACCORD_STATEMENTS: usize = super::frame::MAX_OBJECT_STATEMENTS;
@@ -353,12 +357,223 @@ pub fn accord_first_frames(plan: &AccordPlan) -> (Vec<Frame>, Vec<(&'static str,
     (frames, counts)
 }
 
+/// A set is taken to have crossed when its link is still up this long after
+/// it was queued: on the slowest shaped link the set takes half of it, and a
+/// dead link ends within seconds.
+pub const ACCORD_CROSSED_MS: u64 = 60_000;
+/// How long a peer is not handed again what crossed to it. After that it is:
+/// a peer that lost its store has it back within hours, whoever stays up.
+pub const ACCORD_SHOWN_MS: u64 = 6 * 60 * 60 * 1_000;
+/// Most peers remembered. Past it the one handed the set longest ago goes, and
+/// is handed it once more.
+pub const ACCORD_SHOWN_MAX: usize = 16_384;
+/// Count (by amount): frames of the accord set not sent, for they had crossed
+/// to this peer on an earlier link (CIRISEdge#1210).
+pub const TOKEN_ACCORD_SHOWN: &str = "mesh_accord_already_shown";
+
+/// What an accord frame carries, by content: an object that gains a statement
+/// is another object.
+fn frame_id(f: &Frame) -> [u8; 32] {
+    match f {
+        Frame::Row { statement_id, .. } => statement_id.0,
+        Frame::Object {
+            object_id,
+            statements,
+        } => {
+            let mut h = Sha256::new();
+            h.update(object_id.0);
+            for s in statements {
+                h.update(Sha256::digest(s));
+            }
+            h.finalize().into()
+        }
+        _ => [0; 32],
+    }
+}
+
+#[derive(Debug)]
+struct Shown {
+    /// Shared by every peer that was handed the same set.
+    ids: Arc<BTreeSet<[u8; 32]>>,
+    /// Where the newest of them went out, and when.
+    link: LinkHandle,
+    at_ms: u64,
+    /// When the peer was last handed the whole set.
+    whole_ms: u64,
+}
+
+/// Which peer was handed which accord frames, so a new link to it does not
+/// begin with what it has. On a slow line the set took seconds, and what a
+/// person had just written waited behind it (CIRISEdge#1210). In memory only:
+/// after a start every peer is handed the set once.
+#[derive(Debug, Default)]
+pub struct AccordShown {
+    peers: HashMap<PeerRef, Shown>,
+    last: Arc<BTreeSet<[u8; 32]>>,
+}
+
+impl AccordShown {
+    /// The frames to send `peer` first on the new `link`: `frames` less those
+    /// that crossed to it before, and how many those are.
+    pub fn to_send(
+        &mut self,
+        peer: &PeerRef,
+        link: LinkHandle,
+        frames: Vec<Frame>,
+        now_ms: u64,
+    ) -> (Vec<Frame>, u64) {
+        let ids: BTreeSet<[u8; 32]> = frames.iter().map(frame_id).collect();
+        if *self.last != ids {
+            self.last = Arc::new(ids);
+        }
+        let known = self.peers.get(peer).filter(|s| {
+            now_ms.saturating_sub(s.at_ms) >= ACCORD_CROSSED_MS
+                && now_ms.saturating_sub(s.whole_ms) < ACCORD_SHOWN_MS
+        });
+        let whole_ms = known.map_or(now_ms, |s| s.whole_ms);
+        let before = frames.len();
+        let out: Vec<Frame> = match known {
+            Some(s) => frames
+                .into_iter()
+                .filter(|f| !s.ids.contains(&frame_id(f)))
+                .collect(),
+            None => frames,
+        };
+        let shown = before - out.len();
+        if !out.is_empty() {
+            self.make_room(peer);
+            self.peers.insert(
+                peer.clone(),
+                Shown {
+                    ids: Arc::clone(&self.last),
+                    link,
+                    at_ms: now_ms,
+                    whole_ms,
+                },
+            );
+        }
+        (out, u64::try_from(shown).unwrap_or(u64::MAX))
+    }
+
+    /// `link` to `peer` closed. What went out on it too short a time ago is
+    /// not taken to have crossed.
+    pub fn link_closed(&mut self, peer: &PeerRef, link: LinkHandle, now_ms: u64) {
+        let lost = |s: &Shown| s.link == link && now_ms.saturating_sub(s.at_ms) < ACCORD_CROSSED_MS;
+        if self.peers.get(peer).is_some_and(lost) {
+            self.peers.remove(peer);
+        }
+    }
+
+    fn make_room(&mut self, peer: &PeerRef) {
+        if self.peers.len() < ACCORD_SHOWN_MAX || self.peers.contains_key(peer) {
+            return;
+        }
+        let oldest = self
+            .peers
+            .iter()
+            .min_by_key(|(_, s)| s.at_ms)
+            .map(|(p, _)| p.clone());
+        if let Some(p) = oldest {
+            self.peers.remove(&p);
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::store_port::mem::{IdRule, MemStore};
     use crate::store_port::{RowId, StatementId, StorePort};
+
+    fn row_frame(n: u8) -> Frame {
+        Frame::Row {
+            row_id: WireRow([n; 32]),
+            statement_id: WireStmt([n; 32]),
+            statement: Arc::from(vec![n; 3]),
+        }
+    }
+
+    fn object_frame(parts: &[u8]) -> Frame {
+        Frame::Object {
+            object_id: WireObject([9; 32]),
+            statements: parts.iter().map(|p| Arc::from(vec![*p; 3])).collect(),
+        }
+    }
+
+    /// Catches a new link that begins with what the peer has had for minutes
+    /// (#1210), and a memory that keeps something from it: a new row, a bundle
+    /// that gained a statement, another peer's set, the set of a peer that may
+    /// have lost its store.
+    #[test]
+    fn a_peer_is_handed_on_a_new_link_only_what_did_not_cross_before() {
+        let (one, two) = (PeerRef(Arc::from("a")), PeerRef(Arc::from("b")));
+        let mut shown = AccordShown::default();
+        let first = vec![object_frame(&[1]), row_frame(2), row_frame(3)];
+        let link = LinkHandle;
+        assert_eq!(
+            shown.to_send(&one, link(1), first.clone(), 0),
+            (first.clone(), 0)
+        );
+        shown.link_closed(&one, link(1), ACCORD_CROSSED_MS);
+        let t = ACCORD_CROSSED_MS + 1;
+        assert_eq!(shown.to_send(&one, link(2), first.clone(), t), (vec![], 3));
+        assert_eq!(
+            shown.to_send(&two, link(3), first.clone(), t),
+            (first.clone(), 0)
+        );
+        // The set grew: only what is new, on this link and after it.
+        let grown = vec![
+            object_frame(&[1, 4]),
+            row_frame(2),
+            row_frame(3),
+            row_frame(5),
+        ];
+        let new = vec![object_frame(&[1, 4]), row_frame(5)];
+        assert_eq!(shown.to_send(&one, link(4), grown.clone(), t + 1), (new, 2));
+        let t = t + 1 + ACCORD_CROSSED_MS;
+        assert_eq!(shown.to_send(&one, link(5), grown.clone(), t), (vec![], 4));
+        // Six hours after the whole set, not after the last addition.
+        let t = ACCORD_SHOWN_MS;
+        assert_eq!(shown.to_send(&one, link(6), grown.clone(), t), (grown, 0));
+    }
+
+    /// Catches a set that went into a dead link and is taken as had, and a
+    /// close of another link that makes it forgotten.
+    #[test]
+    fn a_set_whose_link_ended_soon_after_is_handed_over_again() {
+        let one = PeerRef(Arc::from("a"));
+        let mut shown = AccordShown::default();
+        let set = vec![row_frame(1), row_frame(2)];
+        let link = LinkHandle;
+        let whole = (set.clone(), 0);
+        assert_eq!(shown.to_send(&one, link(1), set.clone(), 0), whole);
+        // A second link while the first may still be a dead one.
+        assert_eq!(shown.to_send(&one, link(2), set.clone(), 5_000), whole);
+        shown.link_closed(&one, link(1), 6_000);
+        shown.link_closed(&one, link(2), 5_000 + ACCORD_CROSSED_MS - 1);
+        let t = 10 * ACCORD_CROSSED_MS;
+        assert_eq!(shown.to_send(&one, link(3), set.clone(), t), whole);
+        shown.link_closed(&one, link(2), t + 1);
+        shown.link_closed(&one, link(3), t + ACCORD_CROSSED_MS);
+        let later = t + ACCORD_CROSSED_MS;
+        assert_eq!(shown.to_send(&one, link(4), set, later), (vec![], 2));
+    }
+
+    /// Catches a memory that grows with every peer a server ever saw.
+    #[test]
+    fn the_peers_remembered_are_bounded_and_the_longest_ago_goes_first() {
+        let mut s = AccordShown::default();
+        let set = vec![row_frame(1)];
+        let peer = |i: usize| PeerRef(Arc::from(format!("p{i}")));
+        for i in 0..=ACCORD_SHOWN_MAX {
+            s.to_send(&peer(i), LinkHandle(1), set.clone(), i as u64);
+        }
+        assert_eq!(s.peers.len(), ACCORD_SHOWN_MAX);
+        let t = ACCORD_CROSSED_MS + ACCORD_SHOWN_MAX as u64;
+        assert_eq!(s.to_send(&peer(1), LinkHandle(2), set.clone(), t).1, 1);
+        assert_eq!(s.to_send(&peer(0), LinkHandle(2), set, t).1, 0);
+    }
 
     fn item(n: u8, rank: u8, len: usize) -> AccordItem {
         AccordItem {

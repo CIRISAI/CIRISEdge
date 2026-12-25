@@ -273,6 +273,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `direct_wire_request_refused_direct` | `src/mesh/wire/direct.rs` |
 | `direct_wire_retire_failed` | `src/mesh/wire/direct.rs` |
 | `mesh_accord_already_held` | `src/mesh/replicate.rs` |
+| `mesh_accord_already_shown` | `src/mesh/accord.rs` |
 | `mesh_accord_budget_bytes` | `src/mesh/replicate.rs` |
 | `mesh_accord_budget_statements` | `src/mesh/replicate.rs` |
 | `mesh_accord_bundle_withheld` | `src/mesh/accord.rs` |
@@ -1126,4 +1127,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1117 tokens.
+1118 tokens.

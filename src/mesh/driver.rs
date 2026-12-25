@@ -1926,6 +1926,18 @@ pub async fn accord_frames_to_send_first_with(
     counters: &Counters,
     bundles: super::accord::AccordBundles,
 ) -> Vec<Frame> {
+    let frames = accord_frames_of(store, counters, bundles).await;
+    count_accord_sent(&frames, counters);
+    frames
+}
+
+/// The accord frames a link's peer may be handed first, in order; none is
+/// counted as sent yet ([`count_accord_sent`]).
+pub(crate) async fn accord_frames_of(
+    store: &dyn StorePort,
+    counters: &Counters,
+    bundles: super::accord::AccordBundles,
+) -> Vec<Frame> {
     use super::accord::{
         accord_first_frames, guard_accord, keep_bundles, MAX_ACCORD_BYTES, MAX_ACCORD_STATEMENTS,
         TOKEN_ACCORD_BUNDLE_WITHHELD, TOKEN_ACCORD_UNAVAILABLE,
@@ -1949,6 +1961,11 @@ pub async fn accord_frames_to_send_first_with(
     if withheld > 0 {
         counters.add_by(TOKEN_ACCORD_BUNDLE_WITHHELD, withheld);
     }
+    frames
+}
+
+/// Count the accord frames that go out.
+pub(crate) fn count_accord_sent(frames: &[Frame], counters: &Counters) {
     let rows = frames
         .iter()
         .filter(|f| matches!(f, Frame::Row { .. }))
@@ -1963,7 +1980,6 @@ pub async fn accord_frames_to_send_first_with(
     if objects > 0 {
         counters.add_by(TOKEN_ACCORD_OBJECT_SENT, objects);
     }
-    frames
 }
 
 /// Run one peer's replication session until `frames_in` closes, `shutdown`

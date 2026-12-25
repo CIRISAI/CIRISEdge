@@ -139,7 +139,7 @@ Each feature gives its module path and one test that witnesses it.
 | 1 | Links and transport | 20 | 18 | 1 | 1 |
 | 2 | Link security | 9 | 9 | 0 | 0 |
 | 3 | First contact and device join | 9 | 7 | 0 | 2 |
-| 4 | Rows: carriage and replication | 15 | 14 | 0 | 1 |
+| 4 | Rows: carriage and replication | 16 | 15 | 0 | 1 |
 | 5 | Rooms and chat keys | 5 | 3 | 1 | 1 |
 | 6 | Sealed envelopes and the mailbox | 3 | 3 | 0 | 0 |
 | 7 | Calls | 10 | 9 | 0 | 1 |
@@ -152,7 +152,7 @@ Each feature gives its module path and one test that witnesses it.
 | 14 | Telemetry | 6 | 3 | 0 | 3 |
 | 15 | Host API | 4 | 1 | 0 | 3 |
 | 16 | Tools | 3 | 0 | 0 | 3 |
-| | **All** | **109** | **84** | **4** | **21** |
+| | **All** | **110** | **85** | **4** | **21** |
 
 "DRIVEN" here includes "DRIVEN when configured" and "DRIVEN when enabled".
 
@@ -248,6 +248,7 @@ the runtime (see Known limits).
 | 4.13 | Replication by request, required first, no superseded rows unasked (CIRISEdge#1041) | ABSENT | | |
 | 4.14 | A row and its content stay together: a row is not served while its content is being stored, content whose sender cannot be judged yet waits and is offered to the store again, and missing content is asked for after 3 s and 15 s and on each new session (CIRISEdge#1230) | DRIVEN | `src/store_port/persist.rs`, `src/mesh/late_reader.rs` | `a_row_is_not_passed_on_before_its_content_is_stored`, `content_that_came_before_the_room_could_be_read_is_kept_once_it_can`, `a_new_link_asks_at_once_for_what_was_tried_in_vain` |
 | 4.15 | A refused row is asked for again after a store change, in gaps that double up to half an hour (CIRISEdge#1231) | DRIVEN | `src/mesh/replicate.rs` | `a_row_refused_until_a_later_one_lands_is_taken_however_often_the_store_changes`, `a_row_never_taken_is_asked_for_a_few_times_an_hour_at_most` |
+| 4.16 | A new link to a known peer begins with only those trust-root rows that did not cross to it before (CIRISEdge#1210; not released yet) | DRIVEN | `src/mesh/accord.rs`, `src/mesh/node.rs` | `node_a_new_link_to_a_known_peer_begins_with_only_the_accord_rows_it_lacks` |
 
 ## 5. Rooms and chat keys
 

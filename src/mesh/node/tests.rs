@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex as StdMutex;
 
 use sha2::{Digest, Sha256};
@@ -1497,6 +1497,81 @@ async fn node_the_accord_set_goes_both_ways_first_even_to_an_unattributed_end() 
     assert!(at_a.windows(2).all(|w| w[0] < w[1]), "{at_a:?}");
     let at_b = order(&b, &[b"accord:a-bundle", b"accord:a-halt"]);
     assert!(at_b.windows(2).all(|w| w[0] < w[1]), "{at_b:?}");
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// The system's clock, and what a test adds to it.
+#[derive(Debug)]
+struct Leap(crate::mesh::driver::SystemClock, AtomicU64);
+
+impl crate::mesh::driver::Clock for Leap {
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms() + self.1.load(Ordering::SeqCst)
+    }
+
+    fn wall_ms(&self) -> i64 {
+        self.0.wall_ms()
+    }
+}
+
+/// Would catch a link that begins with the accord set again though the peer
+/// was handed it minutes ago (CIRISEdge#1210: what a person had just written
+/// waited behind nine rows), and one that keeps a new accord row back.
+#[tokio::test]
+async fn node_a_new_link_to_a_known_peer_begins_with_only_the_accord_rows_it_lacks() {
+    use crate::mesh::accord::{ACCORD_CROSSED_MS, TOKEN_ACCORD_SHOWN};
+    const SENT: &str = "mesh_accord_row_sent";
+    let net = MemNet::new(53);
+    let (a, b) = (spec(&net, "a", 0xa1), spec(&net, "b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let first: [(u8, &[u8]); 2] = [(0, b"accord:one"), (1, b"accord:two")];
+    a.store.set_accord_items(&first);
+    let clock = Arc::new(Leap(
+        crate::mesh::driver::SystemClock::default(),
+        AtomicU64::new(0),
+    ));
+    let mut ca = config(&a, a.layer.clone(), vec![b.dest]);
+    ca.clock = clock.clone();
+    let mut cb = config(&b, b.layer.clone(), vec![]);
+    cb.clock = clock.clone();
+    let ma = Mesh::start(ca).await.unwrap();
+    let mb = Mesh::start(cb).await.unwrap();
+    eventually("b holds the set", || async {
+        holds(&b, b"accord:one").await && holds(&b, b"accord:two").await
+    })
+    .await;
+    eventually("attributed", || async {
+        ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+    })
+    .await;
+    // Both ends may have dialled, and the set went out once per link.
+    let sent = totals(&ma, SENT);
+    let relink = || {
+        clock.1.fetch_add(ACCORD_CROSSED_MS, Ordering::SeqCst);
+        net.close_newest(a.dest, b.dest);
+    };
+    relink();
+    eventually("a new link, and nothing handed over again", || async {
+        totals(&ma, TOKEN_ACCORD_SHOWN) >= 2
+    })
+    .await;
+    assert_eq!(totals(&ma, SENT), sent);
+    a.store
+        .put(Arc::from(&b"row:after"[..]), None)
+        .await
+        .unwrap();
+    eventually("what is written next arrives", || async {
+        holds(&b, b"row:after").await
+    })
+    .await;
+    // A row more in the set: it goes, alone.
+    a.store
+        .set_accord_items(&[first[0], first[1], (1, b"accord:three")]);
+    relink();
+    eventually("the new row", || async { holds(&b, b"accord:three").await }).await;
+    assert_eq!(totals(&ma, SENT), sent + 1);
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }

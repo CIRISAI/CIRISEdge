@@ -15,6 +15,11 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   `Unavailable`, which refuses nobody.
 
 ### Fixed
+- **A new link does not begin with the trust-root set again** (#1210). Each end sent it first on every
+  link, and on a slow line what a person had just written waited up to six seconds behind nine rows the
+  peer had. A peer known by its key is now sent only what did not cross to it before, on a link that
+  stayed up for a minute; after six hours, and after a restart, the whole set once more. A stranger gets
+  it as before. Counter: `mesh_accord_already_shown`.
 - **A long catch-up drops no offer** (#1224). The walk goes at most 2,048 rows ahead of what the peer asks
   for, and repeats wait while it is behind: past that the peer dropped offers and heard of those rows
   minutes later.

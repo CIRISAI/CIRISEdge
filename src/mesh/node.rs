@@ -64,7 +64,7 @@ use super::budget::MeshCallGauges;
 use super::bulk::{BulkBook, Lane, BULK_STATEMENT_KIND, BULK_STATEMENT_V1};
 use super::dialer::{DialAction, DialEvent, Dialer, DialerConfig};
 use super::driver::{
-    accord_frames_to_send_first_with, run_peer, AdmittedWake, Clock, Counters, DriverConfig,
+    accord_frames_of, count_accord_sent, run_peer, AdmittedWake, Clock, Counters, DriverConfig,
     DriverPulse, FinalBook, PeerChannels, RowBook,
 };
 use super::frame::{
@@ -888,6 +888,8 @@ struct Shared {
     bulk_repl: bool,
     person_pace_ms: u64,
     accord_bundles: AccordBundles,
+    /// Which peer was handed which accord frames (CIRISEdge#1210).
+    accord_shown: Mutex<super::accord::AccordShown>,
     /// The host's serve seats and a count bumped on every change.
     host_seats: Mutex<(u64, Vec<PeerRef>)>,
     /// One walk at a time across this node's sessions; `None` on a seat.
@@ -1426,6 +1428,7 @@ impl Mesh {
             bulk_repl: wire.bulk_repl,
             person_pace_ms: wire.person_pace_ms,
             accord_bundles: wire.accord_bundles,
+            accord_shown: Mutex::new(super::accord::AccordShown::default()),
             host_seats: Mutex::new((0, wire.serve_seats.clone())),
             walk_gate: (!own_seat).then(Arc::default),
             me: me.clone(),
@@ -5304,7 +5307,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                 .any(|(h, i)| *h != link && i.destination == Some(d))
         });
     if !accord_deferred {
-        send_accord_first(&sh, link, &frames_out).await;
+        send_accord_first(&sh, link, keyed_peer.as_ref(), &frames_out).await;
         if let Some(r) = release_tx.take() {
             let _ = r.send(());
         }
@@ -5420,7 +5423,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                             }
                             if keep && alive {
                                 if accord_deferred {
-                                    send_accord_first(&sh2, link, &out2).await;
+                                    send_accord_first(&sh2, link, Some(&peer2), &out2).await;
                                 }
                                 let opened = release
                                     .lock()
@@ -5571,6 +5574,12 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             link,
         });
     }
+    if let Some(peer) = &attributed {
+        sh.accord_shown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .link_closed(peer, link, sh.clock.now_ms());
+    }
     // HOOKUP blob and call: the link is gone.
     if let (Some(b), Some(p)) = (sh.blob.get(), &attributed) {
         b.link_down(link, p.clone());
@@ -5679,14 +5688,34 @@ fn far_end_kept(sh: &Shared, link: LinkHandle, destination: [u8; 16]) -> Vec<Lin
 }
 
 /// Ask the store for the accord set, guard it, count what the plan says
-/// under the link's scope, and queue its frames in the store's order.
-async fn send_accord_first(sh: &Arc<Shared>, link: LinkHandle, out: &mpsc::Sender<Frame>) {
+/// under the link's scope, and queue its frames in the store's order, less
+/// what crossed to `peer` on an earlier link. A link whose peer is not known
+/// by its key is handed the whole set.
+async fn send_accord_first(
+    sh: &Arc<Shared>,
+    link: LinkHandle,
+    peer: Option<&PeerRef>,
+    out: &mpsc::Sender<Frame>,
+) {
     let rec = Arc::clone(&sh.rec);
     let counters = Counters::forwarding_by(Arc::new(move |token, n| {
         rec.count_by(token, Scope::Link(link), n);
     }));
-    for f in accord_frames_to_send_first_with(sh.store.as_ref(), &counters, sh.accord_bundles).await
-    {
+    let mut frames = accord_frames_of(sh.store.as_ref(), &counters, sh.accord_bundles).await;
+    if let Some(peer) = peer {
+        let now = sh.clock.now_ms();
+        let shown;
+        (frames, shown) = sh
+            .accord_shown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .to_send(peer, link, frames, now);
+        if shown > 0 {
+            counters.add_by(super::accord::TOKEN_ACCORD_SHOWN, shown);
+        }
+    }
+    count_accord_sent(&frames, &counters);
+    for f in frames {
         if out.send(f).await.is_err() {
             return;
         }
