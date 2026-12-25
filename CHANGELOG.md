@@ -13,8 +13,9 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 - **leviculum 0.35.0+ciris.6**: a lost connection to a server is tried again after 0.5, 1 and 2 s, spread
   over its clients, and Edge is told when it is back (#1214).
 - **When a lost connection is back, the links that ran over it end at once** and are dialled anew
-  (#1214). Each end found out only when something it wrote got stuck. A dial that waits for its answer
-  asks again after 4, 8 and 16 s, and when the connection is back or the peer is heard.
+  (#1214). Each end found out only when something it wrote got stuck. A link on a path of its own beside
+  the server is left alone. A dial that waits for its answer asks again after 4, 8 and 16 s, and when the
+  connection is back or the peer is heard.
 - When somebody leaves a call, the devices that do not decide wait 3 s for the decision, not 0.5 s,
   longer after a fork (#1212).
 

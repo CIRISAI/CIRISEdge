@@ -2116,7 +2116,10 @@ impl Inner {
             | NodeEvent::DirectLinkFailed { .. }
             | NodeEvent::DirectLinkLost { .. }
             | NodeEvent::DirectLinkProbed { .. }) => self.handle_direct(ev).await,
-            NodeEvent::InterfaceUp(i) => self.carrier_back(i).await,
+            // Told of a connection that was lost, and of nothing new: a punched
+            // link moves onto an interface that has just come up, and must not
+            // end with it.
+            NodeEvent::InterfaceReconnected(i) => self.carrier_back(i).await,
             NodeEvent::ControlPlaneOverflow { .. } => {
                 // Control events were lost: a close may be among them. Look at
                 // every link now rather than at the next tick.

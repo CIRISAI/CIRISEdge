@@ -50,9 +50,9 @@ use super::node::{Mesh, MeshConfig, MeshHandle, RequestSigner, WireConfig};
 use super::peer::SessionConfig;
 use super::replicate::ReplicateConfig;
 use super::request::{ProofVerifier, RequestDoorConfig};
-use super::rns::{InterfaceConfig, RnsConfig, RnsIdentity, RnsLink};
+use super::rns::{InterfaceConfig, RnsConfig, RnsDirectConfig, RnsIdentity, RnsLink};
 use crate::store_port::mem::{IdRule, MemStore};
-use crate::store_port::{NodeRoute, PeerRef, RowId, Statement, StorePort};
+use crate::store_port::{MayShow, NodeRoute, PeerRef, RowId, Statement, StorePort};
 
 /// How often a node announces, so a first announce lost to a connecting
 /// interface is repeated.
@@ -527,6 +527,9 @@ async fn node_two_nodes_over_rns_udp_loopback_come_up_and_converge() {
 /// server, which can be restarted on its port and its folder.
 struct Through {
     port: u16,
+    /// The port the server answers address probes on: then the two may go
+    /// direct.
+    probes: Option<u16>,
     hub_dir: tempfile::TempDir,
     hub: Option<RnsLink>,
     a: Side,
@@ -535,20 +538,30 @@ struct Through {
     mb: MeshHandle,
 }
 
-async fn hub_on(port: u16, dir: &std::path::Path) -> Option<RnsLink> {
+async fn hub_on(port: u16, dir: &std::path::Path, probes: Option<u16>) -> Option<RnsLink> {
     let mut c = rns_config(dir, vec![]);
     c.enable_transport = true;
     c.listen = vec![lo(port)];
+    c.direct = probes.map(|p| RnsDirectConfig {
+        serve_facilitator: Some(p),
+        ..RnsDirectConfig::default()
+    });
     RnsLink::new(c).await.ok()
 }
 
 impl Through {
     /// Both nodes name each other as wanted and run on the shipped timers.
     async fn up() -> Self {
+        Self::up_with(None).await
+    }
+
+    /// [`Self::up`]; with `probes` the two have standing to know each other's
+    /// address, and punch a path of their own beside the server.
+    async fn up_with(probes: Option<u16>) -> Self {
         let hub_dir = tempfile::tempdir().unwrap();
         let (port, hub) = loop {
             let port = free_tcp_port();
-            if let Some(h) = hub_on(port, hub_dir.path()).await {
+            if let Some(h) = hub_on(port, hub_dir.path(), probes).await {
                 break (port, h);
             }
         };
@@ -557,12 +570,20 @@ impl Through {
             let dir = tempfile::tempdir().unwrap();
             let mut c = rns_config(dir.path(), vec![]);
             c.bootstrap = vec![lo(port)];
+            c.direct = probes.map(|p| RnsDirectConfig {
+                facilitator: Some(lo(p).to_string()),
+                ..RnsDirectConfig::default()
+            });
             let layer = RnsLink::new(c).await.unwrap();
             sides.push(side(name, dir, layer).await);
         }
         let (b, a) = (sides.pop().unwrap(), sides.pop().unwrap());
         learn(&a, &b);
         learn(&b, &a);
+        if probes.is_some() {
+            a.store.set_may_show(b.me.clone(), MayShow::Yes);
+            b.store.set_may_show(a.me.clone(), MayShow::Yes);
+        }
         let shipped = |s: &Side, of: &Side| {
             let mut c = mesh_config(s, vec![of.route.destination_hash]);
             c.dialer = DialerConfig::default();
@@ -578,6 +599,7 @@ impl Through {
         .await;
         Self {
             port,
+            probes,
             hub_dir,
             hub: Some(hub),
             a,
@@ -587,10 +609,33 @@ impl Through {
         }
     }
 
+    /// [`Self::up_with`], once the two are on a path of their own. A proposal
+    /// that comes before the peer has attributed the link is refused, and the
+    /// next one is a minute off (CIRISEdge#1240): then another pair is set up.
+    async fn up_direct() -> Self {
+        for _ in 0..3 {
+            let t = Self::up_with(Some(free_udp_port())).await;
+            for _ in 0..(WAIT_MS / 50) {
+                if t.ma.direct_links() > 0 && t.mb.direct_links() > 0 {
+                    return t;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            for (m, peer) in [(&t.ma, &t.b.me), (&t.mb, &t.a.me)] {
+                let of = m.metrics_totals();
+                let of: Vec<_> = of.iter().filter(|(k, _)| k.contains("direct")).collect();
+                println!("{:?} {of:?}", m.direct_status(peer).await);
+            }
+            t.ma.shutdown(Duration::from_secs(2)).await;
+            t.mb.shutdown(Duration::from_secs(2)).await;
+        }
+        panic!("three pairs, and none went direct");
+    }
+
     async fn restart_hub(&mut self) {
         drop(self.hub.take());
         for _ in 0..200 {
-            if let Some(h) = hub_on(self.port, self.hub_dir.path()).await {
+            if let Some(h) = hub_on(self.port, self.hub_dir.path(), self.probes).await {
                 self.hub = Some(h);
                 return;
             }
@@ -636,6 +681,44 @@ async fn node_two_nodes_are_together_again_soon_after_the_server_between_them_re
         assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
         let closed = quiet.layer.counters().carrier_closed;
         assert!(closed > before, "{}: {closed} after {before}", quiet.name);
+    }
+    t.ma.shutdown(Duration::from_secs(2)).await;
+    t.mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a node that ends its own direct link (CIRISEdge#1214, found by
+/// CIRISAgent: calls that never rang). What ends the links of a connection that
+/// is back must not touch a link that has just moved onto a path of its own:
+/// that interface is new, and its announces are repeated after one and after
+/// four seconds, each time as an interface that came up. And when the server
+/// restarts, the two who go direct are not parted by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_a_direct_link_stays_when_its_path_is_new_and_when_the_server_restarts() {
+    let mut t = Through::up_direct().await;
+    // Past both repeats, and long enough for a quick way back to the server.
+    for _ in 0..110 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            t.ma.direct_links() > 0 && t.mb.direct_links() > 0,
+            "a direct link was lost: {:?} {:?}",
+            t.a.layer.counters().carrier_closed,
+            t.b.layer.counters().carrier_closed
+        );
+    }
+    t.restart_hub().await;
+    let back = |m: &MeshHandle| m.metrics_totals().get("mesh_node_carrier_back").copied();
+    eventually("both are back at the server", || async {
+        back(&t.ma) >= Some(1) && back(&t.mb) >= Some(1)
+    })
+    .await;
+    put(&t.a, &t.ma, b"after the restart").await;
+    eventually("the row crosses", || async {
+        holds(&t.b, b"after the restart").await
+    })
+    .await;
+    for (s, m) in [(&t.a, &t.ma), (&t.b, &t.mb)] {
+        assert!(m.direct_links() > 0, "{} lost its direct link", s.name);
+        assert_eq!(s.layer.counters().carrier_closed, 0, "{}", s.name);
     }
     t.ma.shutdown(Duration::from_secs(2)).await;
     t.mb.shutdown(Duration::from_secs(2)).await;
