@@ -727,12 +727,11 @@ impl MlsWire {
             return Ok(());
         }
         // A call has an order and a wait of its own.
-        let (wait, heard) = match g.group_ref().call() {
-            Some(call) => Self::call_wait(rt, g, &room, call).await,
-            None => {
-                let turn = Self::my_turn(rt, g, &room, &plan).await;
-                (self.cfg.coalesce_ms.saturating_mul(turn), 0)
-            }
+        let (wait, heard) = if let Some(call) = g.group_ref().call() {
+            Self::call_wait(rt, g, &room, call).await
+        } else {
+            let turn = Self::my_turn(rt, g, &room, &plan).await;
+            (self.cfg.coalesce_ms.saturating_mul(turn), 0)
         };
         let Some(r) = rt.rooms.get_mut(&room) else {
             return Ok(());

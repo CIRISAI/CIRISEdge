@@ -757,7 +757,7 @@ async fn fills_up(
                     said[i] = now;
                 }
                 for (j, o) in nodes.iter().enumerate() {
-                    if !hello[j].0 && at >= from[j] && (at - from[j]) % 2_000 == 0 {
+                    if !hello[j].0 && at >= from[j] && (at - from[j]).is_multiple_of(2_000) {
                         n.wire
                             .call_add(&room(), &CALL, member_of(&o.name), &o.name, at)
                             .await
