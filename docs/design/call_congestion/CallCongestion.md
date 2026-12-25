@@ -2226,3 +2226,23 @@ under every rule, and at once while the first member is there. `turn4` still for
 takes 4 s, or 3 s with the first member gone right after it said it was ahead.
 
 Run: `python3 -I run_joinfork.py <tla2tools.jar> [rule ...]`.
+
+### Making the Commit takes time (`JoinWork.tla`)
+
+`turn4` was measured by CIRISServer on five machines: 3 of 20 calls still forked, where 8 of 12 had. The
+first member needed six seconds from its turn to its Commit, and said that it was ahead only then; the
+second had begun its own by that time and did not listen again. `JoinWork.tla` has a member BEGIN and be
+DONE up to six seconds later.
+
+| Rule | 3 s of work | 6 s | 6 s, asked up to 3 s apart | the first is gone after it began |
+|---|---|---|---|---|
+| `turn4` | forks | forks | forks | forks |
+| `look`: looks once more before it is done | forks | one Commit | forks | forks |
+| `claim` | one Commit | one Commit | one Commit | one Commit |
+
+`claim`: a member says in its hello that it has begun. Who has not begun waits for it, whatever their
+places. Who has begun looks once more just before it is done, and gives way to a Commit that is made and to
+a member before it that has begun. It still forks where the first hears of the joiner five seconds after
+the second and both make their Commit in no time.
+
+Run: `python3 -I run_joinwork.py <tla2tools.jar> [rule ...]`.
