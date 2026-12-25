@@ -1435,8 +1435,9 @@ impl MlsWire {
         };
         // A device whose start forked sends nothing on the group but its
         // join row (placed above) until its line is extended by another
-        // committer (CC pre16 5.1); its pool is kept.
-        if g.sends_held().await.is_none() {
+        // committer (CC pre16 5.1); its pool is kept. One that owes its join
+        // row still sends that first.
+        if g.sends_held().await.is_none() && !self.owes_join_row(&g).await {
             if reads && self.replay(rt, &g, now_world).await {
                 return Ok(());
             }
@@ -3010,6 +3011,16 @@ impl MlsWire {
             epoch: g.epoch().await,
         });
         WelcomeRead::Joined
+    }
+
+    /// Whether the join row of the group is still to be placed, or can't be read
+    /// now. It is the first row a joiner sends in the group: a Commit before it
+    /// would have a parent whose own line says nothing of that device.
+    pub(super) async fn owes_join_row(&self, g: &RoomGroup) -> bool {
+        let Ok(mark) = mark_key(g.group_ref()) else {
+            return false;
+        };
+        !matches!(self.kv.get(NS_JOIN_OWED, &mark).await, Ok(None))
     }
 
     /// Place the join row this node owes in `room`, if it owes one (CC

@@ -301,6 +301,45 @@ async fn call_the_next_in_order_commits_where_the_first_does_not() {
     drop(a);
 }
 
+/// Would catch: a joiner that signs a Commit while its own join row is still
+/// owed. That row is the first a joiner sends: who reads the Commit without it
+/// finds nothing that says how the device came in.
+#[tokio::test]
+async fn call_a_joiner_lets_nobody_in_before_its_own_join_row_stands() {
+    let w = world();
+    w.seat_devices(&["alice", "bob", "dave"]);
+    let a = device(&w, "alice").await;
+    let _va = a.wire.start_call_group(&room(), CALL, NOW).await.unwrap();
+    let b = device(&w, "bob").await;
+    let vb = b.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+    let d = device(&w, "dave").await;
+    let vd = d.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+    a.wire
+        .call_add(&room(), &CALL, member_of("bob"), "bob", 0)
+        .await
+        .unwrap();
+    a.tick(0).await;
+    // The store has no answer for bob's join row, and alice runs no round.
+    w.ledger.lock().unwrap().wait_packages = usize::MAX;
+    b.tick(0).await;
+    assert_eq!(vb.borrow().state, CallGroupState::In);
+    assert!(b.wire.counted(MLS_JOIN_ROW_NOT_PLACED) > 0);
+    b.wire
+        .call_add(&room(), &CALL, member_of("dave"), "dave", 10_000)
+        .await
+        .unwrap();
+    for at in [14_000, 20_000, 40_000] {
+        b.tick(at).await;
+        assert_eq!(call_commits(&w, CALL).len(), 1, "at {at}");
+    }
+    w.ledger.lock().unwrap().wait_packages = 0;
+    b.tick(41_000).await;
+    assert_eq!(b.wire.counted(MLS_JOIN_ROW_PLACED), 1);
+    assert_eq!(call_commits(&w, CALL).len(), 2, "and then at once");
+    d.tick(41_000).await;
+    assert_eq!(vd.borrow().state, CallGroupState::In);
+}
+
 /// Would catch: a Commit for every join of a call that fills up at once.
 #[tokio::test]
 async fn call_a_joins_commit_waits_for_the_spacing() {

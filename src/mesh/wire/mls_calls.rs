@@ -1074,7 +1074,7 @@ impl MlsWire {
             c.see_fork(heads, now);
         }
         self.check_seats(rt, g, call, now).await;
-        if g.sends_held().await.is_none() {
+        if g.sends_held().await.is_none() && !self.owes_join_row(g).await {
             if reads {
                 self.replay(rt, g, now_world).await;
             }
