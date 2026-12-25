@@ -1,5 +1,41 @@
 # CIRISEdge Release Notes
 
+# v47.9.0: calls with several people, and large pictures
+
+**Joining at once.** When three or four devices joined a call within a few seconds, two members often let
+them in at the same moment. The call's keys split in two, and somebody heard nobody to the end of the
+call; two people with a second device could meet it as well. The member second in turn waited two
+seconds for the first one's decision, which can take six seconds to make and more to arrive. A device
+says now that it begins, on the call's own links; the others wait for it, and one that has begun as well
+gives way (#1245, CIRISServer#1120). The same holds when somebody leaves.
+
+**Rooms of five and more** are read in a fraction of the time, with persist v63.6.0 (CIRISServer#1121).
+
+**Large pictures.** A sharp picture, or a shared screen full of text, is cut into many hundred packets.
+They left in one burst and overran the queues on the way; of pictures of 200 KB one in fifteen arrived,
+and the image stood still. They go out spread over a tenth of a second now, and the sound goes before
+them (#1247, CIRISServer#1123). What is lost on the way out is counted (#1248).
+
+**A joiner that is being let in** no longer gives up after twenty seconds. While somebody in the call is
+reached it waits on, a minute at most (#1249, CIRISServer#1121).
+
+**A line that becomes slower.** The sound of a call no longer stops for good when the line's delay grows,
+as from Wi-Fi to a mobile line (#1244).
+
+**Direct paths on slow lines.** Two devices that found a direct path measured how large a packet it
+carries for 0.6 s, which is less than an answer takes on a line of 200 kbit/s. The link then went on with
+the smallest packets, at a fraction of the line's speed (leviculum#133). It waits for the answer now.
+
+**After a restart at home.** Where one device had the other's address, by a contact code, a first message
+could wait five seconds after the other restarted: the server then knew the way to the first one only
+through the second (#1243).
+
+**Blocking.** Somebody who is blocked gets no answer from this node, and their mail is taken only into a
+room both are in (#1181). A device that leaves a room lets go of its keys there (#1202).
+
+**Known.** If a call's keys do split, a device on the losing side stays without sound until a new call is
+started; entering the same call again does not help (#1246). The cure needs a new rule and comes later.
+
 # v47.8.0: messages arrive whole, and a new device gets everything
 
 **A message and its text.** A chat message travels as a row with its text beside it. The two could part in
