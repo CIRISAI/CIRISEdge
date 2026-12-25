@@ -2205,3 +2205,24 @@ Each item below is outside the model, or held fixed in it. Every property's "hol
   - The second recorded run's per-node numbers. Only the brief's ranges were available (see [Trace conformance](#trace-conformance)).
   - The [summary] citations.
   - The ALM paper.
+
+## Who lets a joiner in (`rules_479_joinfork/`, #1245)
+
+People who join a call close together forked its keys: the member second in turn made its own Commit
+after 2 s, while the first one's took 6 s to arrive. `JoinFork.tla` has three members, one joiner, late
+Commits, pairs without a link yet and a first member that is gone, from the start or right after its Commit.
+
+| Rule | A Commit takes up to 6 s | 11 s | The first is gone | Some pairs unlinked |
+|---|---|---|---|---|
+| `step2`: 2 s a place (up to 47.8.0) | forks | forks | forks | forks |
+| `back3`: 3 s, then 1 s a place (47.8.0, removals) | forks | forks | forks | forks |
+| `back8`: 8 s, then 1 s a place | one Commit | forks | forks | forks |
+| `turn4` | one Commit | one Commit | one Commit | one Commit |
+
+`turn4`: 4 s for every place before this one; whoever hears in a linked member's hello that it holds the
+key of a later epoch waits for its Commit, 12 s at most; whoever moves up a place waits anew from there; an
+attendee before this one without a link yet is waited for 12 s. The joiner is let in with 6 s to spare
+under every rule, and at once while the first member is there. `turn4` still forks where the hello itself
+takes 4 s, or 3 s with the first member gone right after it said it was ahead.
+
+Run: `python3 -I run_joinfork.py <tla2tools.jar> [rule ...]`.
