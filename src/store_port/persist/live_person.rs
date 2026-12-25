@@ -1026,7 +1026,7 @@ async fn persist_adapter_a_second_devices_post_reads_once_its_occurrence_is_held
         role: Some("founder".into()),
     }];
     let holders: [&str; 1] = [c.pen.iss.as_str()];
-    let duties: [(&str, &[&str]); 1] = [("founding", &holders)];
+    let duties: [(&str, &[&str]); 2] = [("founding", &holders), ("moderate", &holders)];
     let founded = found_room(
         &c.pen,
         &Founding {

@@ -165,7 +165,8 @@ async fn found_by_people(
         })
         .collect();
     let holder = [pens[0].iss.as_str()];
-    let duties: [(&str, &[&str]); 1] = [("founding", &holder)];
+    // A record that names holders names one of `moderate` (Kernel 0.12).
+    let duties: [(&str, &[&str]); 2] = [("founding", &holder), ("moderate", &holder)];
     let nonce: [u8; 32] = people[0].seed;
     let founded = found_room(
         &pens[0],

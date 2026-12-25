@@ -894,6 +894,10 @@ pub(crate) fn disclosure_fault(
         // `Person`: the person the node's key speaks for is not readable yet.
         // It is this row's wait; nothing is cut until it can be read.
         D::Directory(_) | D::AtRest(_) | D::Person(_) => DisclosureFault::Row,
+        // The row is held and its text is being kept: the store waited for it
+        // already. Without it the row goes nowhere, and "not held" would be
+        // untrue: ask again.
+        D::Arriving => DisclosureFault::Transient(PortError::Unavailable(e.to_string())),
         D::Rows(r) => rows_fault(r),
         D::Store(b) => blob_fault(b),
         D::Audience(a) => match a {
@@ -4092,6 +4096,7 @@ mod store_port_persist_tests {
                 EngineError::Backend("x".to_owned()),
             ))))),
             D::Store(B::Backend("x".to_owned())),
+            D::Arriving,
         ];
         for e in waits {
             let shown = e.to_string();

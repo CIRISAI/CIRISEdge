@@ -319,7 +319,7 @@ async fn scene(seeds: [u8; 8]) -> Scene {
         role: Some("founder".into()),
     }];
     let holders: [&str; 1] = [va.as_str()];
-    let duties: [(&str, &[&str]); 1] = [("founding", &holders)];
+    let duties: [(&str, &[&str]); 2] = [("founding", &holders), ("moderate", &holders)];
     let founded = found_room(
         &ra.pen,
         &Founding {

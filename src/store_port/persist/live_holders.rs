@@ -214,7 +214,7 @@ impl Room {
 
         // Alice founds the room, invites Bob, and counts him in.
         let holders = [va];
-        let duties: [(&str, &[&str]); 1] = [("founding", &holders)];
+        let duties: [(&str, &[&str]); 2] = [("founding", &holders), ("moderate", &holders)];
         let founding = found_room(
             &ra.pen,
             &Founding {

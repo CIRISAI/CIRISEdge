@@ -4,6 +4,12 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 
 ## Unreleased
 
+### Changed
+- **persist v63.6.0, CIRISVerify v27.0.0, Kernel 0.12.1.** A room of five and more is read in a fraction of the
+  time (CIRISServer#1121). A row whose text is still being kept is asked for again and never told as "not
+  held". A room whose founding names holders of duties names one of `moderate`, or it seats nobody; every
+  released CIRISServer did.
+
 ### Added
 - **A person's block is honoured beyond the rows** (#1181; CC 3.4, CC 5.4.6). A node that refuses a peer
   gives their requests no answer: not the handler's, not the door's own `Busy`, and no pairing code is
