@@ -1,4 +1,10 @@
-# CIRIS Edge 47.8.0: the features it has, and where each stands
+# CIRIS Edge 47.9.0: the features it has, and where each stands
+
+**47.9.0** is 47.8.0 on persist v63.6.0, CIRISVerify v27.0.0 and leviculum 0.35.0+ciris.7: a 4K picture
+comes through a call, both ways (#1251), several people who join at once are let in on one key (#1245),
+somebody who is being let in waits a minute (#1249), a new group's invitations fit in a link's mail budget
+(CIRISServer#1121), a blocked person gets no answer (#1181), and a device that leaves a room lets go of its
+keys (#1202).
 
 **47.8.0** is 47.7.1 on leviculum 0.35.0+ciris.6: a message and its text arrive together or the text
 follows within seconds (#1230), a refused row is not given up (#1231), a call goes on when the room
@@ -228,7 +234,7 @@ the runtime (see Known limits).
 | 3.6 | An unowned node holds no mail (`MeshConfig::owned`); nothing else in edge restricts an unowned node to the pairing plane (CIRISEdge#1051) | DRIVEN | `src/mesh/mailbox.rs`, `src/mesh/wire/mailbox.rs` | `an_unowned_node_does_not_hold_and_a_stranger_is_told_nothing` |
 | 3.7 | A stranger receives the consent-free public set by replication (CIRISEdge#1040); a stranger gets the hello set and at most eight accord objects, under a node-wide accord budget | ABSENT | | |
 | 3.8 | Bootstrap from the genesis seats' dial hints | ABSENT | | |
-| 3.9 | A peer this node refuses gets no answer to a request (by its signer and by its link, the door's `Busy` included, no pairing code), and its sealed mail is taken only for a room both are in (CIRISEdge#1181; not released yet) | DRIVEN | `src/mesh/node.rs`, `src/store_port/persist.rs` | `persist_adapter_a_blocked_persons_node_gets_no_answer_until_the_block_is_withdrawn`, `node_sealed_mail_of_a_refused_peer_is_taken_only_for_a_room_both_are_in` |
+| 3.9 | A peer this node refuses gets no answer to a request (by its signer and by its link, the door's `Busy` included, no pairing code), and its sealed mail is taken only for a room both are in (CIRISEdge#1181) | DRIVEN | `src/mesh/node.rs`, `src/store_port/persist.rs` | `persist_adapter_a_blocked_persons_node_gets_no_answer_until_the_block_is_withdrawn`, `node_sealed_mail_of_a_refused_peer_is_taken_only_for_a_room_both_are_in` |
 
 ## 4. Rows: carriage and replication
 
@@ -249,7 +255,7 @@ the runtime (see Known limits).
 | 4.13 | Replication by request, required first, no superseded rows unasked (CIRISEdge#1041) | ABSENT | | |
 | 4.14 | A row and its content stay together: a row is not served while its content is being stored, content whose sender cannot be judged yet waits and is offered to the store again, and missing content is asked for after 3 s and 15 s and on each new session (CIRISEdge#1230) | DRIVEN | `src/store_port/persist.rs`, `src/mesh/late_reader.rs` | `a_row_is_not_passed_on_before_its_content_is_stored`, `content_that_came_before_the_room_could_be_read_is_kept_once_it_can`, `a_new_link_asks_at_once_for_what_was_tried_in_vain` |
 | 4.15 | A refused row is asked for again after a store change, in gaps that double up to half an hour (CIRISEdge#1231) | DRIVEN | `src/mesh/replicate.rs` | `a_row_refused_until_a_later_one_lands_is_taken_however_often_the_store_changes`, `a_row_never_taken_is_asked_for_a_few_times_an_hour_at_most` |
-| 4.16 | A new link to a known peer begins with only those trust-root rows that did not cross to it before (CIRISEdge#1210; not released yet) | DRIVEN | `src/mesh/accord.rs`, `src/mesh/node.rs` | `node_a_new_link_to_a_known_peer_begins_with_only_the_accord_rows_it_lacks` |
+| 4.16 | A new link to a known peer begins with only those trust-root rows that did not cross to it before (CIRISEdge#1210) | DRIVEN | `src/mesh/accord.rs`, `src/mesh/node.rs` | `node_a_new_link_to_a_known_peer_begins_with_only_the_accord_rows_it_lacks` |
 
 ## 5. Rooms and chat keys
 
@@ -264,7 +270,7 @@ witness exercises it; its witnesses are the wire's own tests.
 | 5.3 | The seal's write refusals (`recipient_excluded`, no wrap target) | DRIVEN when configured | `src/rooms/keys.rs`, `src/mesh/wire/rooms.rs` | `a_recipient_that_cannot_be_wrapped_to_is_named_and_the_others_still_get_their_grant` |
 | 5.4 | The MLS groups of a room and of each call (cargo feature `rooms-mls`, on by default; `WireConfig::mls`) | DRIVEN when configured | `src/rooms/mls/`, `src/mesh/wire/mls.rs` | `call_a_two_node_group_forms_over_rows_with_no_chat_group` |
 | 5.5 | Room and chat row producers (persist's, by ruling) | ABSENT | | |
-| 5.6 | A device leaves a room: its vouch withdrawn, its seat, groups and secrets dropped at rest (`MeshHandle::mls_leave_seat`, CIRISEdge#1202; not released yet) | DRIVEN when configured | `src/mesh/wire/mls_leave.rs` | `leave_a_device_that_leaves_keeps_nothing_and_the_others_commit_it_out`, `leave_a_removed_member_leaves_by_itself_once_the_store_reads_it_so` |
+| 5.6 | A device leaves a room: its vouch withdrawn, its seat, groups and secrets dropped at rest (`MeshHandle::mls_leave_seat`, CIRISEdge#1202) | DRIVEN when configured | `src/mesh/wire/mls_leave.rs` | `leave_a_device_that_leaves_keeps_nothing_and_the_others_commit_it_out`, `leave_a_removed_member_leaves_by_itself_once_the_store_reads_it_so` |
 
 ## 6. Sealed envelopes and the mailbox
 
@@ -288,8 +294,8 @@ witness exercises it; its witnesses are the wire's own tests.
 | 7.8 | Delivery acknowledgements and the accountable profile | ABSENT | | |
 | 7.9 | A call on its own unshaped media link beside a shaped identity link; refused at open for a stranger; never falls back onto shaped frames | DRIVEN when configured | `src/mesh/planes.rs`, `src/mesh/node.rs`, `src/mesh/wire/call.rs` | `node_a_call_rides_its_own_media_link_beside_a_shaped_identity_link`, `node_a_failed_bulk_dial_never_falls_back_onto_shaped_frames` |
 | 7.10 | A call goes on when the room changes: the tree follows the members to their new numbers, and a listener its only source sends nothing asks it again after 2 s, then in doubling gaps up to 32 s (CIRISEdge#1235) | DRIVEN when configured | `src/call/core.rs`, `src/call/tree/room.rs`, `src/call/tree/selector.rs` | `a_member_that_leaves_does_not_silence_the_two_that_stay`, `a_member_that_joins_does_not_silence_the_two_that_talk`, `a_listener_its_only_source_forgot_is_heard_again_in_seconds` |
-| 7.11 | A line that becomes slower in a call is heard again after about a second (CIRISEdge#1244; not released yet) | DRIVEN | `src/call/recv.rs` | `a_line_that_becomes_slower_is_heard_again_after_a_second`, `single_late_chunks_and_a_burst_after_a_break_do_not_move_the_floor` |
-| 7.12 | Pictures up to 8 MiB, 4K at 30 a second both ways (CIRISEdge#1251; not released yet): chunks of 8 KB that each hop divides for its link, sealing in slices, a lost datagram asked for again, a lost picture said to its publisher; every node says what it takes, and with one up to 47.8.0 in the call the pieces stay at 245 bytes and pictures under 1 MB | DRIVEN when configured | `src/call/parts.rs`, `src/call/send.rs`, `src/call/recv.rs`, `src/call/core.rs` | `large_pictures_come_whole_over_a_line_that_loses`, `with_an_older_node_the_pieces_stay_small`, `a_picture_that_never_came_is_said_to_its_publisher`; measured with `measure_a_4k_call` |
+| 7.11 | A line that becomes slower in a call is heard again after about a second (CIRISEdge#1244) | DRIVEN | `src/call/recv.rs` | `a_line_that_becomes_slower_is_heard_again_after_a_second`, `single_late_chunks_and_a_burst_after_a_break_do_not_move_the_floor` |
+| 7.12 | Pictures up to 8 MiB, 4K at 30 a second both ways (CIRISEdge#1251): chunks of 8 KB that each hop divides for its link, sealing in slices, a lost datagram asked for again, a lost picture said to its publisher; every node says what it takes, and with one up to 47.8.0 in the call the pieces stay at 245 bytes and pictures under 1 MB | DRIVEN when configured | `src/call/parts.rs`, `src/call/send.rs`, `src/call/recv.rs`, `src/call/core.rs` | `large_pictures_come_whole_over_a_line_that_loses`, `with_an_older_node_the_pieces_stay_small`, `a_picture_that_never_came_is_said_to_its_publisher`; measured with `measure_a_4k_call` |
 
 ## 8. Traffic shaping and privacy
 

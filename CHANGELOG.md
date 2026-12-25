@@ -2,7 +2,7 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
-## Unreleased
+## 47.9.0
 
 ### Changed
 - **persist v63.6.0, CIRISVerify v27.0.0, Kernel 0.12.1.** A room of five and more is read in a fraction of the
