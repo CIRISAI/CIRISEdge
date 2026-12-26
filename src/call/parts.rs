@@ -60,6 +60,8 @@ const MAX_OPEN: usize = 128;
 const OPEN_MS: u64 = 500;
 /// Counters behind the newest that are still told apart from repeats.
 const DONE_SPAN: u64 = 4_096;
+/// How many before the first that came are asked for.
+const BEFORE_THE_FIRST: u32 = 64;
 /// Datagrams missing at once on one link: past it the oldest are given up.
 const MAX_MISSING: usize = 2_048;
 /// How long a datagram may be behind the ones after it before it is asked for.
@@ -493,6 +495,9 @@ struct Missing {
     since_ms: u64,
     asked_ms: Option<u64>,
     asks: u8,
+    /// Whether it was this call's is not known: it is asked for, and counts as no
+    /// loss.
+    maybe: bool,
 }
 
 /// The receiving end of one link: wholes being put together, and the datagrams
@@ -534,14 +539,25 @@ impl Heard {
         self.got = self.got.wrapping_add(1);
         let cost = u32::try_from(len + WIRE_FIXED_OVERHEAD).unwrap_or(u32::MAX);
         self.bytes = self.bytes.wrapping_add(cost);
+        let missing = |maybe| Missing {
+            since_ms: now_ms,
+            asked_ms: None,
+            asks: 0,
+            maybe,
+        };
         let Some(newest) = self.newest else {
-            // An earlier call may have used the link: nothing before is ours.
-            self.newest = Some(u64::from(seq) + (1 << 32));
+            // The first to come is seldom the first that went out: a picture starts
+            // with fifty at once, and one of those before may be lost. Or an earlier
+            // call used the link, and nobody has them.
+            let at = u64::from(seq) + (1 << 32);
+            let from = at - u64::from(seq.min(BEFORE_THE_FIRST));
+            self.missing.extend((from..at).map(|k| (k, missing(true))));
+            self.newest = Some(at);
             return;
         };
         let at = Self::unwrap(newest, seq);
         if at <= newest {
-            if self.missing.remove(&at).is_some() {
+            if self.missing.remove(&at).is_some_and(|m| !m.maybe) {
                 self.gaps = self.gaps.saturating_sub(1);
             }
             return;
@@ -550,19 +566,10 @@ impl Heard {
         self.gaps = self.gaps.saturating_add(gap);
         let from = (newest + 1).max(at.saturating_sub(MAX_MISSING as u64));
         self.lost += from - (newest + 1);
-        for k in from..at {
-            self.missing.insert(
-                k,
-                Missing {
-                    since_ms: now_ms,
-                    asked_ms: None,
-                    asks: 0,
-                },
-            );
-        }
+        self.missing.extend((from..at).map(|k| (k, missing(false))));
         while self.missing.len() > MAX_MISSING {
-            self.missing.pop_first();
-            self.lost += 1;
+            let gone = self.missing.pop_first();
+            self.lost += u64::from(gone.is_some_and(|(_, m)| !m.maybe));
         }
         self.newest = Some(at);
     }
@@ -672,10 +679,12 @@ impl Heard {
     /// The asks due now, and what is given up.
     pub fn due(&mut self, now_ms: u64, rtt_ms: u64) -> Vec<Vec<u8>> {
         let again = self.again_after(rtt_ms);
-        let before = self.missing.len();
-        self.missing
-            .retain(|_, m| now_ms.saturating_sub(m.since_ms) < MISSING_MS);
-        self.lost += (before - self.missing.len()) as u64;
+        let lost = &mut self.lost;
+        self.missing.retain(|_, m| {
+            let keep = now_ms.saturating_sub(m.since_ms) < MISSING_MS;
+            *lost += u64::from(!keep && !m.maybe);
+            keep
+        });
         let mut seqs = Vec::new();
         for (seq, m) in &mut self.missing {
             let due = match m.asked_ms {

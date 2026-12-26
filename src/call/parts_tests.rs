@@ -5,6 +5,14 @@ fn whole(n: usize) -> Vec<u8> {
     (0..n).map(|i| u8::try_from(i % 251).unwrap()).collect()
 }
 
+/// An end that has heard everything before `seq`.
+fn heard_until(seq: u32) -> Heard {
+    Heard {
+        newest: Some(u64::from(seq) + (1 << 32) - 1),
+        ..Heard::default()
+    }
+}
+
 /// Hand `d` to `h` as the link's datagram `seq`.
 fn hear(h: &mut Heard, now: u64, seq: u32, d: &[u8]) -> Option<Vec<u8>> {
     h.number(now, seq, 1_000);
@@ -45,11 +53,11 @@ fn a_whole_goes_through_links_of_every_size_in_any_order() {
 
 #[test]
 fn what_is_lost_is_asked_for_and_comes_again() {
-    let (mut s, mut h) = (Sent::default(), Heard::default());
     let w = whole(8_000);
     let ds = divide(3, &w, 1_297).unwrap();
     // The link's numbers wrap in the middle of it.
     let first = u32::MAX - 2;
+    let (mut s, mut h) = (Sent::default(), heard_until(first));
     for (k, d) in (0..).zip(&ds) {
         let seq = first.wrapping_add(k);
         s.note(0, seq, 800, d.clone());
@@ -82,12 +90,30 @@ fn what_is_lost_is_asked_for_and_comes_again() {
 
 #[test]
 fn a_datagram_that_is_only_late_is_not_asked_for() {
-    let mut h = Heard::default();
+    let mut h = heard_until(5);
     for seq in [5, 7, 6, 8] {
         h.number(0, seq, 1_000);
     }
     assert!(!h.any_missing());
     assert!(h.due(1_000, 10).is_empty());
+}
+
+/// Would catch: the first picture of a call broken, for of the first burst another
+/// datagram came first than was sent first, and one before it was lost.
+#[test]
+fn what_is_lost_before_the_first_that_comes_is_asked_for_too() {
+    let mut h = Heard::default();
+    for seq in [3, 0, 2] {
+        h.number(0, seq, 1_000);
+    }
+    let asks = h.due(ASK_AFTER_MS, 10);
+    assert_eq!(parse(&asks[0]), Some(Datagram::Ask(vec![1])));
+    // Of a call before this one, for all that is known: no loss of this one.
+    h.due(MISSING_MS, 10);
+    assert_eq!((h.take_lost(), h.gaps), (0, 0));
+    let mut h = Heard::default();
+    h.number(0, 5_000, 1_000);
+    assert_eq!(h.missing.len(), 64);
 }
 
 #[test]
@@ -259,7 +285,7 @@ fn a_line_that_falls_silent_is_not_a_full_one() {
     assert_eq!(s.queue_ms(1_700), Some(LOSS_TIGHT_MS));
     // What only a report came on says nothing back.
     let mut quiet = Heard::default();
-    quiet.number(0, 1, 100);
+    quiet.number(0, 0, 100);
     assert_eq!((quiet.report(9_000), quiet.next_due(10)), (None, None));
     assert_eq!(s.queue_ms(3_500), None);
 }

@@ -40,6 +40,8 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   - A datagram that did not come is asked for again after 5 ms, up to eight times; whoever sent it keeps the
     last second and repeats a fifth of it at most. Counters: `call_datagrams_asked_for`,
     `call_datagram_sent_again`, `call_datagram_not_sent_again`, `call_datagram_repaired`.
+    That includes what was lost before the first one that came: a call's first picture leaves with fifty at
+    once, and of those another arrives first than was sent first.
   - A picture that can't be had is said to its publisher (`PictureMissing`, kind 0x0B), whose host hears
     `KeyframeWanted`; nobody told it until now. While that goes on, the space between two requests doubles
     from one second to four.

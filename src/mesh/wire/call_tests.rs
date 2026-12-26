@@ -102,11 +102,13 @@ impl crate::mesh::driver::Clock for NodeClock {
     }
 }
 
-/// The pacer reads the queue on the line, as the node's does.
-struct LineEgress(CallWire);
+/// The pacer reads the queue on the line, as the node's does; or nothing, in a test
+/// whose encoder does not do as it is told.
+struct LineEgress(CallWire, Arc<AtomicBool>);
 impl EgressPort for LineEgress {
     fn egress_age_ms(&self) -> Option<u64> {
-        self.0.line_queue_ms()
+        let deaf = self.1.load(Ordering::Relaxed);
+        self.0.line_queue_ms().filter(|_| !deaf)
     }
     fn delivered_bps(&self) -> Option<f64> {
         self.0.line_through_bps()
@@ -142,6 +144,8 @@ struct World {
     hub: GroupHub,
     /// The nodes are of 47.8.0 for what they say they take: nothing.
     older: Arc<AtomicBool>,
+    /// The pacers don't hear how the line is ([`LineEgress`]).
+    deaf: Arc<AtomicBool>,
 }
 
 impl World {
@@ -179,6 +183,7 @@ impl World {
                 member: Arc::from(*n),
             });
         }
+        let deaf = Arc::new(AtomicBool::new(false));
         let mut nodes = Vec::new();
         for (i, name) in names.iter().enumerate() {
             let hash = [u8::try_from(i + 1).unwrap(); 16];
@@ -205,7 +210,7 @@ impl World {
                 seed: Some(u64::try_from(i).unwrap() + 1),
                 groups: Some(hub.node(name)),
             });
-            let egress = Arc::new(LineEgress(wire.clone()));
+            let egress = Arc::new(LineEgress(wire.clone(), Arc::clone(&deaf)));
             let (pacer, handle) = PacerTask::new(egress, wire.pace_sink());
             let pacer = pacer.with_clock(Arc::new(NodeClock(clock.clone())));
             let budget = pacer.budget_watch();
@@ -230,6 +235,7 @@ impl World {
             members,
             hub,
             older: Arc::new(AtomicBool::new(false)),
+            deaf,
         }
     }
 
@@ -2395,6 +2401,7 @@ async fn two_on(mtu: usize, delay_ms: std::ops::RangeInclusive<u64>, loss_ppm: u
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn large_pictures_come_whole_over_a_line_that_loses() {
     let w = two_on(1_323, 1..=4, 20_000).await;
+    w.deaf.store(true, Ordering::Relaxed);
     w.join_all().await;
     let came = both_ways(&w, 300_000, 20_000, 2).await;
     for (n, c) in came.iter().enumerate() {
@@ -2563,6 +2570,7 @@ async fn a_call_fits_itself_to_a_narrow_line() {
 async fn with_an_older_node_the_pieces_stay_small() {
     let w = two_on(1_323, 0..=0, 0).await;
     w.older.store(true, Ordering::Relaxed);
+    w.deaf.store(true, Ordering::Relaxed);
     w.join_all().await;
     let came = both_ways(&w, 60_000, 5_000, 1).await;
     for (n, c) in came.iter().enumerate() {
