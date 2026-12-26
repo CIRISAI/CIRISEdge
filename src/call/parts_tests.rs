@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 use super::*;
+use crate::mesh::budget::{LINE_FULL_MS, LINE_ROOM_MS};
 
 fn whole(n: usize) -> Vec<u8> {
     (0..n).map(|i| u8::try_from(i % 251).unwrap()).collect()
@@ -199,18 +200,25 @@ fn malformed_datagrams_are_refused() {
     assert_eq!(parse(&ask), None);
 }
 
-/// A line of 1 datagram a millisecond that is handed `each` a millisecond, `least`
-/// long, whose far end has a clock of its own. What the sender reads off its
-/// reports, and how long the queue is in truth, at the end of `ms`.
-fn read_a_line(each: u32, least: u64, ms: u64, lose: u32) -> (Option<u64>, u64) {
+/// A line of 1 datagram a millisecond, `least` long, that is handed what `each` says
+/// for that millisecond, and whose far end has a clock of its own. It loses one in
+/// `lose`. What the sender reads off its reports each ms, and how long the queue is
+/// in truth.
+fn read_a_line(
+    each: impl Fn(u64) -> u32,
+    least: u64,
+    ms: u64,
+    lose: u32,
+) -> Vec<(Option<LineReading>, u64)> {
     let (mut s, mut h) = (Sent::default(), Heard::default());
     let d = divide(0, &whole(1_000), 1_297).unwrap().remove(0);
     let theirs = |now: u64| now + 4_294_967_000;
     let mut line: VecDeque<(u64, u32)> = VecDeque::new();
     let mut back: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
     let (mut free, mut seq) = (0, 0u32);
+    let mut read = Vec::new();
     for now in 0..ms {
-        for _ in 0..each {
+        for _ in 0..each(now) {
             s.note(now, seq, u64::MAX, d.clone());
             free = now.max(free) + 1;
             if lose == 0 || seq % lose != 0 {
@@ -231,40 +239,59 @@ fn read_a_line(each: u32, least: u64, ms: u64, lose: u32) -> (Option<u64>, u64) 
             };
             s.reported(now, &r);
         }
+        read.push((s.line(now), free.saturating_sub(now)));
     }
-    (s.queue_ms(ms), free.saturating_sub(ms))
+    read
 }
 
 #[test]
 fn the_sender_reads_the_queue_on_its_line_off_the_reports() {
+    let last = |v: Vec<(Option<LineReading>, u64)>| {
+        let (read, is) = v.last().copied().unwrap();
+        (read.unwrap(), is)
+    };
     // A line that has room, however long it is, has no queue.
     for least in [2, 150] {
-        assert_eq!(
-            read_a_line(1, least, 3_000, 0).0,
-            Some(0),
-            "{least} ms long"
-        );
+        let (read, _) = last(read_a_line(|_| 1, least, 3_000, 0));
+        assert_eq!((read.queue_ms, read.lost), (0, 0), "{least} ms long");
     }
-    // One that is handed twice what it carries: the reading follows the queue, as
-    // late as a report is.
-    let (read, is) = read_a_line(2, 5, 1_000, 0);
-    let read = read.unwrap() / QUEUE_COUNTS;
-    assert!(
-        is >= 900 && read + 600 >= is && read <= is,
-        "{read} of {is}"
-    );
-    assert!(read > 100, "past the bound that the budget cuts at");
-    // Loss alone says it too, where the queue is short.
-    assert_eq!(read_a_line(1, 5, 3_000, 5).0, Some(LOSS_FULL_MS));
-    assert_eq!(read_a_line(1, 5, 3_000, 20).0, Some(LOSS_TIGHT_MS));
-    assert_eq!(read_a_line(1, 5, 3_000, 50).0, Some(0));
+    // One that is handed twice what it carries: the reading follows, as late as what
+    // has come stood in the queue and half a second more, for it has to stay. What
+    // gets through is what the line carries.
+    let (read, is) = last(read_a_line(|_| 2, 5, 2_000, 0));
+    assert!(is >= 1_900, "{is}");
+    assert!((400..=is).contains(&read.queue_ms), "{read:?} of {is}");
+    let through = read.through_bps.unwrap();
+    assert!((through - 8_896_000.0).abs() < 400_000.0, "{through}");
+    // Loss is told too, in a thousand.
+    for (lose, about) in [(5, 200), (20, 50), (50, 20)] {
+        let (read, _) = last(read_a_line(|_| 1, 5, 3_000, lose));
+        assert!(read.lost.abs_diff(about) <= 6, "{read:?}, one in {lose}");
+    }
 }
 
+/// Would catch: a large picture every two seconds that is taken for a full line, on
+/// one that is not half used (CIRISServer#1130).
 #[test]
-fn a_line_that_falls_silent_is_not_a_full_one() {
+fn a_large_picture_fills_the_line_for_a_moment_and_that_is_no_queue() {
+    let each = |now: u64| match now % 2_000 {
+        0..15 => 16,
+        _ => u32::from(now.is_multiple_of(3)),
+    };
+    let read = read_a_line(each, 5, 10_000, 0);
+    let longest = read.iter().map(|(_, is)| *is).max().unwrap();
+    assert!(longest >= 200, "{longest} ms at the worst");
+    let read = read.iter().filter_map(|(r, _)| r.map(|r| r.queue_ms)).max();
+    assert!(read <= Some(LINE_ROOM_MS), "{read:?}");
+}
+
+/// Would catch: a line on which nothing comes through any more, there or back, that is
+/// taken for a free one: 30 s without a sound (CIRISServer#1130).
+#[test]
+fn a_line_that_falls_silent_is_a_full_one() {
     let (mut s, mut h) = (Sent::default(), Heard::default());
     let d = divide(0, &whole(1_000), 1_297).unwrap().remove(0);
-    assert_eq!((s.queue_ms(0), s.delivered_bps(0)), (None, None));
+    assert_eq!(s.line(0), None);
     for now in 0..1_000u32 {
         let at = u64::from(now);
         s.note(at, now, u64::MAX, d.clone());
@@ -273,19 +300,16 @@ fn a_line_that_falls_silent_is_not_a_full_one() {
             s.reported(at, &r);
         }
     }
-    assert_eq!(s.queue_ms(1_000), Some(0));
-    // 1,015 bytes a millisecond and what carries them.
-    let through = s.delivered_bps(1_000).unwrap();
-    assert!((through - 8_896_000.0).abs() < 200_000.0, "{through}");
-    // Nobody knows: the budget holds. Then the path is gone, and that is no reason
-    // to send less on the next.
-    for now in 1_000..3_500u32 {
+    assert_eq!(s.line(1_000).unwrap().queue_ms, 0);
+    for now in 1_000..9_000u32 {
         s.note(u64::from(now), now, u64::MAX, d.clone());
+        let read = s.line(u64::from(now)).unwrap().queue_ms;
+        assert!(now < 1_700 || read > LINE_FULL_MS, "{read} at {now}");
     }
-    assert_eq!(s.queue_ms(1_700), Some(LOSS_TIGHT_MS));
+    // Nothing is sent on it any more: another took its place.
+    assert_eq!(s.line(10_100), None);
     // What only a report came on says nothing back.
     let mut quiet = Heard::default();
     quiet.number(0, 0, 100);
     assert_eq!((quiet.report(9_000), quiet.next_due(10)), (None, None));
-    assert_eq!(s.queue_ms(3_500), None);
 }

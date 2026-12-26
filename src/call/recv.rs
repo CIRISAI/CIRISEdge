@@ -59,8 +59,8 @@ pub const FRAMES_OUT: usize = 512;
 pub const MAX_BUFFER_PER_STREAM: usize = 2_048;
 /// Media bytes the windows of all streams hold.
 pub const MAX_BUFFER_BYTES: usize = 32 << 20;
-/// Streams the reorder window holds.
-pub const MAX_STREAM_WINDOWS: usize = 64;
+/// Windows held: one for each kind of each stream.
+pub const MAX_STREAM_WINDOWS: usize = 128;
 /// Age floors held, one per `(stream, epoch)`.
 pub const MAX_FLOORS: usize = 128;
 /// An age floor is the least delay of the last one to two of these. A clock
@@ -77,6 +77,9 @@ pub const TOKEN_REPAIRED: &str = "call_datagram_repaired";
 pub const REORDER_WINDOW_MIN_MS: u64 = 40;
 /// The reorder window's ceiling, in milliseconds.
 pub const REORDER_WINDOW_MAX_MS: u64 = 400;
+/// How long a sound waits for one before it that was lost, in milliseconds: three of
+/// them.
+pub const SOUND_WAITS_MS: u64 = 60;
 /// The relay-versus-direct gap the window assumes before it has measured one.
 pub const REORDER_GAP_PRIOR_MS: u64 = 50;
 
@@ -92,7 +95,8 @@ const DATAGRAM_SERIAL_HALF: u32 = 0x8000_0000;
 pub struct ReorderCounts {
     /// Chunks released in order.
     pub released: u64,
-    /// Chunks skipped: still missing at their deadline.
+    /// Chunks skipped: still missing at their deadline. Counted where all of a stream
+    /// is put in one order, which is with an older node.
     pub skipped: u64,
     /// Second copies dropped.
     pub duplicates: u64,
@@ -108,32 +112,79 @@ struct StreamWindow {
     buf: BTreeMap<(u64, u64), (u64, ReceivedFrame, bool)>,
     released_at: VecDeque<((u64, u64), u64)>,
     gap_ewma_ms: u64,
-    /// How long a chunk that was lost may take to come again, where its link can
-    /// be asked for it.
-    repair_ms: u64,
+    /// A chunk came twice: on two legs, and the slower one may still bring what is
+    /// missing.
+    two_legs: bool,
+    /// The link the stream was last heard on, and what can still come on it.
+    link: LinkId,
+    due: Due,
+    /// Never wait longer than this for what is lost.
+    most_ms: u64,
+}
+
+/// Whose order a window keeps.
+///
+/// Sound and picture of one stream share its numbers, and at the sender the sound goes
+/// ahead of the picture. In one order each sound would wait for the pictures it has
+/// overtaken, and for those that were thrown away as too old: 320 ms, on every line
+/// that was full for a moment (CIRISServer#1130). Within its own kind nothing
+/// overtakes anything, so each kind is put in order by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    /// All of the stream: its link says nothing of what can still come, and a number
+    /// that is missing here may be the other kind's.
+    All,
+    /// The sound.
+    Sound,
+    /// The rest.
+    Picture,
+}
+
+/// What may still come of a stream's missing chunks on the link it is heard on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Due {
+    /// The link says nothing of it: an older node's.
+    #[default]
+    Unsaid,
+    /// Every datagram of the link has come. What is missing of the chunk's own kind
+    /// was numbered and never sent, and waiting does not bring it.
+    Nothing,
+    /// Datagrams are missing, and may take this long to come again (ms).
+    Within(u64),
 }
 
 impl StreamWindow {
-    fn new() -> Self {
+    fn new(kind: Kind) -> Self {
         Self {
+            most_ms: match kind {
+                Kind::Sound => SOUND_WAITS_MS,
+                Kind::All | Kind::Picture => REORDER_WINDOW_MAX_MS,
+            },
             next: None,
             started: false,
             buf: BTreeMap::new(),
             released_at: VecDeque::new(),
             gap_ewma_ms: REORDER_GAP_PRIOR_MS,
-            repair_ms: 0,
+            two_legs: false,
+            link: LinkId(0),
+            due: Due::default(),
         }
     }
 
     fn window(&self) -> u64 {
-        (self.gap_ewma_ms * 2)
-            .max(self.repair_ms)
-            .clamp(REORDER_WINDOW_MIN_MS, REORDER_WINDOW_MAX_MS)
+        let legs = (self.gap_ewma_ms * 2).clamp(REORDER_WINDOW_MIN_MS, REORDER_WINDOW_MAX_MS);
+        match (self.due, self.two_legs) {
+            (Due::Unsaid, _) | (Due::Nothing, true) => legs,
+            (Due::Nothing, false) => 0,
+            (Due::Within(ms), true) => ms.min(self.most_ms).max(legs),
+            (Due::Within(ms), false) => ms.min(self.most_ms).max(REORDER_WINDOW_MIN_MS),
+        }
     }
 
     /// Fast attack, slow decay, as a jitter buffer: a slower second leg widens
     /// the window before its next copies come due.
     fn observe_gap(&mut self, gap: u64) {
+        self.two_legs = true;
         self.gap_ewma_ms = if gap > self.gap_ewma_ms {
             (self.gap_ewma_ms + gap * 3) / 4
         } else {
@@ -156,7 +207,7 @@ pub type Released = (ReceivedFrame, bool);
 /// window, and by [`MAX_BUFFER_PER_STREAM`] and [`MAX_STREAM_WINDOWS`].
 #[derive(Default)]
 pub struct ReorderWindow {
-    streams: HashMap<StreamId, StreamWindow>,
+    streams: HashMap<(StreamId, Kind), StreamWindow>,
     /// Media bytes held, over all streams.
     bytes: usize,
     counts: ReorderCounts,
@@ -204,9 +255,11 @@ impl ReorderWindow {
 
     /// `stream`'s current window, in milliseconds.
     pub fn window_for(&self, stream: StreamId) -> u64 {
-        self.streams
-            .get(&stream)
-            .map_or(REORDER_GAP_PRIOR_MS * 2, StreamWindow::window)
+        let kinds = [Kind::All, Kind::Sound, Kind::Picture];
+        let of = kinds.iter().filter_map(|k| self.streams.get(&(stream, *k)));
+        of.map(StreamWindow::window)
+            .max()
+            .unwrap_or(REORDER_GAP_PRIOR_MS * 2)
     }
 
     /// Streams held.
@@ -220,19 +273,28 @@ impl ReorderWindow {
         &mut self,
         frame: ReceivedFrame,
         framed: bool,
-        repair_ms: u64,
+        (link, due): (LinkId, Due),
         now_ms: u64,
     ) -> (Vec<Released>, Option<&'static str>) {
         let key = (frame.epoch, frame.chunk_seq);
         let stream = frame.stream;
-        if !self.streams.contains_key(&stream) && self.streams.len() >= MAX_STREAM_WINDOWS {
+        let kind = match (due, frame.codec) {
+            (Due::Unsaid, _) => Kind::All,
+            (_, CodecClass::Opaque) => Kind::Sound,
+            _ => Kind::Picture,
+        };
+        let of = (stream, kind);
+        if !self.streams.contains_key(&of) && self.streams.len() >= MAX_STREAM_WINDOWS {
             return (Vec::new(), Some("call_reorder_streams_full"));
         }
-        let w = self.streams.entry(stream).or_insert_with(StreamWindow::new);
+        let w = self
+            .streams
+            .entry(of)
+            .or_insert_with(|| StreamWindow::new(kind));
         // A stream starts at chunk 0 of the epoch it is first heard in: chunk
         // numbers are epoch-local, so a first copy at `k > 0` waits a window for
         // `0..k` (still on a slower leg), then skips past them.
-        w.repair_ms = repair_ms;
+        (w.link, w.due) = (link, due);
         let next = *w.next.get_or_insert((key.0, 0));
         if key < next {
             match w.released_at.iter().find(|(k, _)| *k == key) {
@@ -265,14 +327,15 @@ impl ReorderWindow {
         }
         self.bytes += frame.bytes.len();
         w.buf.insert(key, (now_ms, frame, framed));
-        (self.drain(stream, now_ms), None)
+        (self.drain(of, now_ms), None)
     }
 
     /// Release what is in order for `stream`, and skip a missing chunk whose
     /// deadline passed.
-    fn drain(&mut self, stream: StreamId, now_ms: u64) -> Vec<Released> {
+    fn drain(&mut self, of: (StreamId, Kind), now_ms: u64) -> Vec<Released> {
         let mut out = Vec::new();
-        let Some(w) = self.streams.get_mut(&stream) else {
+        let (stream, kind) = of;
+        let Some(w) = self.streams.get_mut(&of) else {
             return out;
         };
         while let Some(next) = w.next {
@@ -289,7 +352,8 @@ impl ReorderWindow {
                 } else {
                     1
                 };
-                if w.started {
+                // Of one kind alone the numbers between are the other's too.
+                if w.started && kind == Kind::All {
                     tally(&mut self.counts, &mut self.per_stream, stream, |c| {
                         c.skipped += skipped;
                     });
@@ -314,9 +378,16 @@ impl ReorderWindow {
         out
     }
 
+    /// Ask again what can still come of each stream, on the link it is heard on.
+    pub fn ask_due(&mut self, due: impl Fn(LinkId) -> Due) {
+        for w in self.streams.values_mut() {
+            w.due = due(w.link);
+        }
+    }
+
     /// Release everything whose deadline passed by `now_ms`, every stream.
     pub fn tick(&mut self, now_ms: u64) -> Vec<Released> {
-        let streams: Vec<StreamId> = self.streams.keys().copied().collect();
+        let streams: Vec<(StreamId, Kind)> = self.streams.keys().copied().collect();
         let mut out = Vec::new();
         for s in streams {
             out.extend(self.drain(s, now_ms));
@@ -337,9 +408,11 @@ impl ReorderWindow {
 
     /// Forget `stream`.
     pub fn forget(&mut self, stream: StreamId) {
-        if let Some(w) = self.streams.remove(&stream) {
-            let held: usize = w.buf.values().map(|(_, f, _)| f.bytes.len()).sum();
-            self.bytes = self.bytes.saturating_sub(held);
+        for kind in [Kind::All, Kind::Sound, Kind::Picture] {
+            if let Some(w) = self.streams.remove(&(stream, kind)) {
+                let held: usize = w.buf.values().map(|(_, f, _)| f.bytes.len()).sum();
+                self.bytes = self.bytes.saturating_sub(held);
+            }
         }
     }
 }
@@ -546,12 +619,14 @@ impl LinkRx {
         }
     }
 
-    /// How long a lost chunk may take to come again.
-    fn repair_ms(&self) -> u64 {
-        if self.divided {
-            self.heard.repair_ms(self.rtt_ms)
+    /// What can still come on this link.
+    fn due(&self) -> Due {
+        if !self.divided {
+            Due::Unsaid
+        } else if self.heard.any_missing() {
+            Due::Within(self.heard.repair_ms(self.rtt_ms))
         } else {
-            0
+            Due::Nothing
         }
     }
 
@@ -1007,6 +1082,9 @@ impl ReceiveStage {
     /// missing.
     pub fn tick(&mut self, now_ms: u64, out: &mut Vec<RecvOut>) {
         self.ask(now_ms, out);
+        let links = &self.links;
+        self.reorder
+            .ask_due(|l| links.get(&l).map(LinkRx::due).unwrap_or_default());
         let released = self.reorder.tick(now_ms);
         self.finish(released, out);
     }
@@ -1267,8 +1345,8 @@ impl ReceiveStage {
             now_ms,
             frame.bytes.len(),
         );
-        let repair = self.links.get(&link).map_or(0, LinkRx::repair_ms);
-        let (released, dropped) = self.reorder.push(frame, framed, repair, now_ms);
+        let due = self.links.get(&link).map(LinkRx::due).unwrap_or_default();
+        let (released, dropped) = self.reorder.push(frame, framed, (link, due), now_ms);
         if let Some(why) = dropped {
             self.bump(why);
         }

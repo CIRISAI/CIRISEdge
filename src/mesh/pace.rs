@@ -66,7 +66,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 pub use super::budget::Class;
-use super::budget::{BudgetCore, BULK_UNIT_BITS, FLOOR_MIN_BPS};
+use super::budget::{BudgetCore, LineReading, BULK_UNIT_BITS, FLOOR_MIN_BPS};
 use super::driver::Clock;
 use super::link::LinkHandle;
 use super::path_events::PathEventKind;
@@ -158,6 +158,10 @@ pub struct Queued {
     pub wire_bytes: usize,
     /// Absolute time (ms, the pacer's clock) past which it is not sent.
     pub deadline_ms: Option<u64>,
+    /// The same where the offerer has another clock than the pacer's: how long it is
+    /// good for from now on (ms). The pacer turns it into a deadline as it takes the
+    /// unit in.
+    pub good_for_ms: Option<u64>,
     /// The lane it rides.
     pub lane: Lane,
     /// A completion ticket ([`PieceGate`]): released when the unit is sent or
@@ -182,9 +186,18 @@ impl Queued {
             bytes,
             wire_bytes,
             deadline_ms,
+            good_for_ms: None,
             lane,
             ticket: None,
         }
+    }
+
+    /// The same unit, taken in at `now_ms` on the pacer's clock.
+    fn taken_in(mut self, now_ms: u64) -> Self {
+        if let Some(ms) = self.good_for_ms.take() {
+            self.deadline_ms = Some(now_ms.saturating_add(ms));
+        }
+        self
     }
 
     /// The same unit carrying a completion ticket.
@@ -557,9 +570,9 @@ impl Pacer {
         self.budget.observe(now_ms, egress_age_ms);
     }
 
-    /// What gets through to the far ends now ([`BudgetCore::set_delivered`]).
-    pub fn set_delivered(&mut self, bps: Option<f64>) {
-        self.budget.set_delivered(bps);
+    /// Fold what the far ends say of the line ([`BudgetCore::observe_line`]).
+    pub fn observe_line(&mut self, now_ms: u64, line: &LineReading) {
+        self.budget.observe_line(now_ms, line);
     }
 
     /// The rate in force (bits/s), `None` when no budget is.
@@ -651,8 +664,8 @@ pub trait EgressPort: Send + Sync + 'static {
         None
     }
 
-    /// What gets through to the far ends now (bits/s), where they count it.
-    fn delivered_bps(&self) -> Option<f64> {
+    /// What the far ends say of the line, where they do.
+    fn line(&self) -> Option<LineReading> {
         None
     }
 
@@ -1113,8 +1126,11 @@ impl PacerTask {
     fn observe_tick(&mut self, now: u64, engaged_at: &mut Option<u64>) {
         let before = self.pacer.rate_bps().map(round_bps);
         let backlog_ms = self.port.egress_age_ms();
-        self.pacer.set_delivered(self.port.delivered_bps());
-        self.pacer.observe(now, backlog_ms);
+        let line = self.port.line();
+        match &line {
+            Some(line) => self.pacer.observe_line(now, line),
+            None => self.pacer.observe(now, backlog_ms),
+        }
         let rate = self.pacer.rate_bps().map(round_bps);
         let (_, floor) = self.levers();
         let stats = self.pacer.stats();
@@ -1140,6 +1156,8 @@ impl PacerTask {
             stale: stats.stale,
             overflow: stats.overflow,
         });
+        // Whichever of the two ruled is told with the change.
+        let backlog_ms = line.map_or(backlog_ms, |l| Some(l.queue_ms));
         let Some(sink) = &self.on_budget else { return };
         match (before, rate) {
             (None, Some(r)) => {
@@ -1215,7 +1233,7 @@ impl PacerTask {
                     let mut next = Some(item);
                     // Take what is already waiting, so a burst is one pass.
                     while let Some(item) = next.take() {
-                        if let Some(out) = self.pacer.offer(now, item) {
+                        if let Some(out) = self.pacer.offer(now, item.taken_in(now)) {
                             let _ = self.deliver(out).await;
                         }
                         now = ms(t0);

@@ -757,32 +757,44 @@ fn rf(seq: u64, epoch: u64, stream: u8) -> ReceivedFrame {
 fn the_reorder_window_releases_in_order_skips_at_its_deadline_and_counts() {
     let mut w = ReorderWindow::new();
     let seqs = |v: Vec<Released>| v.into_iter().map(|(f, _)| f.chunk_seq).collect::<Vec<_>>();
-    assert_eq!(seqs(w.push(rf(0, 1, 1), false, 0, 0).0), vec![0]);
     assert_eq!(
-        seqs(w.push(rf(2, 1, 1), false, 0, 10).0),
+        seqs(w.push(rf(0, 1, 1), false, (LinkId(1), Due::Unsaid), 0).0),
+        vec![0]
+    );
+    assert_eq!(
+        seqs(w.push(rf(2, 1, 1), false, (LinkId(1), Due::Unsaid), 10).0),
         Vec::<u64>::new(),
         "1 is missing: wait"
     );
     assert_eq!(w.next_deadline(), Some(10 + 100), "twice the 50 ms prior");
     assert_eq!(
-        seqs(w.push(rf(1, 1, 1), false, 0, 20).0),
+        seqs(w.push(rf(1, 1, 1), false, (LinkId(1), Due::Unsaid), 20).0),
         vec![1, 2],
         "it came inside the window"
     );
     // A gap that never fills is skipped at its deadline.
-    assert!(w.push(rf(5, 1, 1), false, 0, 30).0.is_empty());
+    assert!(w
+        .push(rf(5, 1, 1), false, (LinkId(1), Due::Unsaid), 30)
+        .0
+        .is_empty());
     assert_eq!(seqs(w.tick(129)), Vec::<u64>::new());
     assert_eq!(seqs(w.tick(130)), vec![5]);
     assert_eq!(w.counts().skipped, 2, "3 and 4");
     // A duplicate and a straggler.
-    assert!(w.push(rf(5, 1, 1), false, 0, 140).0.is_empty());
+    assert!(w
+        .push(rf(5, 1, 1), false, (LinkId(1), Due::Unsaid), 140)
+        .0
+        .is_empty());
     assert_eq!(w.counts().duplicates, 1);
-    assert!(w.push(rf(3, 1, 1), false, 0, 150).0.is_empty());
+    assert!(w
+        .push(rf(3, 1, 1), false, (LinkId(1), Due::Unsaid), 150)
+        .0
+        .is_empty());
     assert_eq!(w.counts().late, 1);
     // The window follows the gap: copies 200 ms apart widen it, within bounds.
     let before = w.window_for(StreamId([1; 32]));
-    w.push(rf(6, 1, 1), false, 0, 1000);
-    w.push(rf(6, 1, 1), false, 0, 1200);
+    w.push(rf(6, 1, 1), false, (LinkId(1), Due::Unsaid), 1000);
+    w.push(rf(6, 1, 1), false, (LinkId(1), Due::Unsaid), 1200);
     assert!(w.window_for(StreamId([1; 32])) > before);
     assert!(w.window_for(StreamId([1; 32])) <= REORDER_WINDOW_MAX_MS);
     assert!(w.window_for(StreamId([77; 32])) >= REORDER_WINDOW_MIN_MS);
@@ -794,7 +806,9 @@ fn the_reorder_window_is_bounded_and_names_its_drops() {
     // Chunk 0 never comes; the rest pile up behind it until the buffer is full.
     let mut dropped = 0;
     for i in 1..=(MAX_BUFFER_PER_STREAM as u64 + 10) {
-        if w.push(rf(i, 1, 1), false, 0, 0).1 == Some("call_reorder_overflow") {
+        if w.push(rf(i, 1, 1), false, (LinkId(1), Due::Unsaid), 0).1
+            == Some("call_reorder_overflow")
+        {
             dropped += 1;
         }
     }
@@ -802,10 +816,13 @@ fn the_reorder_window_is_bounded_and_names_its_drops() {
     // Streams are bounded too.
     let mut w = ReorderWindow::new();
     for s in 0..MAX_STREAM_WINDOWS as u8 {
-        assert!(w.push(rf(0, 1, s), false, 0, 0).1.is_none());
+        assert!(w
+            .push(rf(0, 1, s), false, (LinkId(1), Due::Unsaid), 0)
+            .1
+            .is_none());
     }
     assert_eq!(
-        w.push(rf(0, 1, 200), false, 0, 0).1,
+        w.push(rf(0, 1, 200), false, (LinkId(1), Due::Unsaid), 0).1,
         Some("call_reorder_streams_full")
     );
     assert_eq!(w.streams(), MAX_STREAM_WINDOWS);
@@ -819,10 +836,15 @@ fn the_reorder_window_is_bounded_and_names_its_drops() {
 fn a_new_epoch_starts_at_chunk_zero() {
     let mut w = ReorderWindow::new();
     for i in 0..3 {
-        assert_eq!(w.push(rf(i, 1, 1), false, 0, 0).0.len(), 1);
+        assert_eq!(
+            w.push(rf(i, 1, 1), false, (LinkId(1), Due::Unsaid), 0)
+                .0
+                .len(),
+            1
+        );
     }
     // Epoch 2's chunk 0 sorts after epoch 1's: the window moves on at once.
-    let (out, _) = w.push(rf(0, 2, 1), false, 0, 5);
+    let (out, _) = w.push(rf(0, 2, 1), false, (LinkId(1), Due::Unsaid), 5);
     assert!(
         out.is_empty(),
         "it waits one window for the old epoch's tail"
@@ -928,4 +950,53 @@ fn a_relay_forwards_by_each_childs_layer_cap_and_never_back_the_way_it_came() {
         })
         .collect();
     assert_eq!(tos, vec![vec![LinkId(7), LinkId(8)], vec![LinkId(7)]]);
+}
+
+/// Sound and picture of one stream share its numbers; the sender lets the sound go
+/// ahead, and throws away pictures that have grown too old after they were numbered.
+/// Would catch: a sound that waits for either, 320 ms, on a line where nothing is
+/// missing (CIRISServer#1130); a picture that is given up because a sound came first;
+/// and a chunk that does not wait where something of it can still come.
+#[test]
+fn each_kind_is_put_in_order_by_itself_and_waits_only_for_what_can_come() {
+    let on = |due| (LinkId(1), due);
+    let picture = |seq| ReceivedFrame {
+        codec: CodecClass::TemporalLayered,
+        ..rf(seq, 1, 1)
+    };
+    let sound = |seq| ReceivedFrame {
+        codec: CodecClass::Opaque,
+        ..rf(seq, 1, 1)
+    };
+    let mut w = ReorderWindow::new();
+    let seqs = |r: (Vec<Released>, Option<&'static str>)| -> Vec<u64> {
+        r.0.iter().map(|(f, _)| f.chunk_seq).collect()
+    };
+    let nothing = on(Due::Nothing);
+    // The sound 4 overtakes the picture 0 to 3; 1 and 2 are never sent.
+    assert_eq!(seqs(w.push(sound(4), false, nothing, 0)), [4]);
+    assert_eq!(seqs(w.push(picture(0), true, nothing, 5)), [0]);
+    assert_eq!(seqs(w.push(picture(3), true, nothing, 5)), [3]);
+    // 5 was lost and is on its way again.
+    let within = on(Due::Within(120));
+    assert!(seqs(w.push(picture(6), true, within, 40)).is_empty());
+    assert_eq!(seqs(w.push(picture(5), true, nothing, 60)), [5, 6]);
+    // 7 is given up at last: the link has nothing more to bring.
+    assert!(seqs(w.push(picture(8), true, within, 80)).is_empty());
+    assert!(w.tick(100).is_empty());
+    w.ask_due(|_| Due::Nothing);
+    assert_eq!(w.next_deadline(), Some(80));
+    assert_eq!(w.tick(101).len(), 1);
+    // A sound waits for a lost datagram, which may be one, and not for long.
+    assert!(seqs(w.push(sound(10), false, within, 200)).is_empty());
+    assert_eq!(w.next_deadline(), Some(200 + SOUND_WAITS_MS));
+    assert_eq!(seqs(w.push(sound(9), false, nothing, 210)), [9, 10]);
+    // Heard twice, on two legs: the slower one may bring it.
+    w.push(picture(8), true, nothing, 230);
+    assert!(seqs(w.push(picture(12), true, nothing, 240)).is_empty());
+    // An older node's link says nothing of it: all in one order.
+    let mut w = ReorderWindow::new();
+    let unsaid = on(Due::Unsaid);
+    assert!(seqs(w.push(sound(1), false, unsaid, 0)).is_empty());
+    assert_eq!(seqs(w.push(picture(0), true, unsaid, 5)), [0, 1]);
 }

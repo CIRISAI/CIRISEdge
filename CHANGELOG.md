@@ -53,13 +53,23 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 - **A call fits itself to its line** (CIRISServer#1130). The rate control read the age of what the link layer
   holds, and that says nothing while no rate is set; a rate was set only once it said something. So on real
   lines it never came into force, no `TargetBitrate` was ever sent, and on an uplink of 10 Mbit/s a picture of 21
-  left 9% of the sound, three seconds late. The receiver says now when it got what, four to twenty times a
-  second; the sender reads the queue off the delay, wherever it stands: in the kernel, in a router, on the
-  other side of a server. Loss of over a tenth counts as a full line. From 100 ms of queue on the target goes
-  out, taken from what gets through, and the sound goes past the picture. In a test at twice what the line
-  carries the target comes after half a second, and from then on every sound and every picture arrives. With an
-  older node at the other end, what a full queue here refuses says it instead. `call::parts::Report`,
-  `EgressPort::delivered_bps`, `BudgetCore::set_delivered`.
+  left 9% of the sound, three seconds late.
+  - The receiver says now when it got what, four to twenty times a second, and the sender reads the queue off the
+    delay, wherever it stands: in the kernel, in a router, on the other side of a server
+    (`call::parts::Report`, `EgressPort::line`, `BudgetCore::observe_line`). A queue that stays for 0.3 s is a
+    full line; a large picture that fills one for a moment is none. Loss of over a tenth counts too, and a line
+    on which nothing comes through at all.
+  - The rate goes under what gets through until nothing stands on the line, and then back to near that. From
+    there it feels its way with small pushes: a queue means a step back, none means the line has become better,
+    and after three of those it goes up by half at a time. It never climbs past twice what is sent. The encoder
+    is told 92% of it.
+  - The sound never waits for the budget.
+  - What has grown too old in a jam drops out of the pacer at once. The pacer paid for each such piece out of
+    what the jam had left it, and only behind it were they thrown away: up to half a minute without a picture on
+    a free line.
+  - The receiver puts sound and picture in order each by itself, and waits only for what can still come. They
+    share their numbers, and each sound waited 320 ms for picture pieces that were never sent.
+  - With an older node at the other end, what a full queue here refuses says it instead of a report.
 - **A letter that is told to be held is kept until its recipient has it** (CIRISServer#1130). A mail node that
   passed an envelope on told the sender it was held and kept no copy: what the recipient then refused, for its
   rate, was gone. And held mail went out again only on a new link, so a device that came back to 32 letters and

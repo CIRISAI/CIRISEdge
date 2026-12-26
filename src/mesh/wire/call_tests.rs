@@ -106,12 +106,9 @@ impl crate::mesh::driver::Clock for NodeClock {
 /// whose encoder does not do as it is told.
 struct LineEgress(CallWire, Arc<AtomicBool>);
 impl EgressPort for LineEgress {
-    fn egress_age_ms(&self) -> Option<u64> {
+    fn line(&self) -> Option<crate::mesh::budget::LineReading> {
         let deaf = self.1.load(Ordering::Relaxed);
-        self.0.line_queue_ms().filter(|_| !deaf)
-    }
-    fn delivered_bps(&self) -> Option<f64> {
-        self.0.line_through_bps()
+        self.0.line().filter(|_| !deaf)
     }
 }
 
@@ -434,6 +431,18 @@ impl World {
             attendees: self.nodes.iter().map(|n| PeerRef::new(n.name)).collect(),
             relay: true,
             layers: LayerPolicy::UNCAPPED,
+        }
+    }
+
+    /// Each call reads its node's budget, and tells its host the target.
+    fn hear_the_line(&self) {
+        for n in &self.nodes {
+            let gauges = crate::mesh::budget::MeshCallGauges::new(
+                n.budget.clone(),
+                n.mem.clone(),
+                Arc::new(NodeClock(n.clock.clone())),
+            );
+            n.wire.set_gauges(Arc::new(gauges));
         }
     }
 
@@ -2485,14 +2494,7 @@ async fn a_call_fits_itself_to_a_narrow_line() {
         };
         w.net.set_datagram_model(from, to, model);
     }
-    for n in &w.nodes {
-        n.wire
-            .set_gauges(Arc::new(crate::mesh::budget::MeshCallGauges::new(
-                n.budget.clone(),
-                n.mem.clone(),
-                Arc::new(NodeClock(n.clock.clone())),
-            )));
-    }
+    w.hear_the_line();
     w.join_all().await;
     let alice = &w.nodes[0];
     let sound = w.publish(0).await;
@@ -2570,6 +2572,113 @@ async fn a_call_fits_itself_to_a_narrow_line() {
     println!(
         "sound p95 {p95} ms, {} of 206 pictures; {all}",
         pictures.len()
+    );
+}
+
+/// A line of 10 Mbit/s that carries next to nothing for two seconds, and an encoder
+/// that then sends a small picture. Would catch: a pacer that pays for all that has
+/// grown too old in the jam, out of what the jam has left it: 25 s without a picture on
+/// a free line, and the sound 320 ms late for as long (CIRISServer#1130).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_jam_the_picture_is_back_as_soon_as_the_line_is() {
+    let w = two_on(1_323, 5..=5, 0).await;
+    let line = |bps: u64| {
+        let (a, b) = (w.nodes[0].hash, w.nodes[1].hash);
+        for (from, to) in [(a, b), (b, a)] {
+            let model = crate::mesh::link::mem::DatagramModel {
+                mtu: 1_323,
+                delay_ms: 5..=5,
+                rate_bps: Some(bps),
+                max_age_ms: 1_000,
+                ..Default::default()
+            };
+            w.net.set_datagram_model(from, to, model);
+        }
+    };
+    line(10_000_000);
+    w.hear_the_line();
+    w.join_all().await;
+    let alice = &w.nodes[0];
+    // Both on one stream, as a host may do it: they share their numbers.
+    let codecs = CodecMap::new([CodecToken::H264, CodecToken::Opus]).unwrap();
+    let stream = alice
+        .wire
+        .publish_track(codecs, Framing::Fragments, StreamKind::Media)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (wire, clock) = (w.nodes[1].wire.clone(), w.nodes[1].clock.clone());
+    let hears = tokio::spawn(async move {
+        let mut came = Vec::new();
+        while let Ok(Some(f)) =
+            tokio::time::timeout(Duration::from_secs(5), wire.next_call_frame()).await
+        {
+            let late = clock.now_ms().saturating_sub(f.source_ms);
+            came.push((f.codec == CodecClass::Opaque, f.source_ms, late));
+        }
+        came
+    });
+    let start = alice.clock.now_ms();
+    let mut told = Vec::new();
+    for i in 0..270u64 {
+        let at = alice.clock.now_ms() - start;
+        for e in call_events(&events_of(&alice.wire).await) {
+            if let CallEvent::TargetBitrate { bps } = e {
+                told.push((at, *bps));
+            }
+        }
+        if i == 60 {
+            line(100_000);
+        } else if i == 120 {
+            line(10_000_000);
+        }
+        // The encoder is told and goes down to 400 kbit/s for the rest.
+        let bytes = if at < 2_800 { 30_000 } else { 1_700 };
+        for (codec, bytes) in [
+            (CodecClass::TemporalLayered, bytes),
+            (CodecClass::Opaque, 100),
+        ] {
+            let frame = MediaFrame {
+                codec,
+                layer: Layer::BASE,
+                bytes: vec![7; bytes],
+                capture_ms: alice.clock.now_ms(),
+            };
+            alice.wire.push_media(stream, frame).unwrap();
+        }
+        let wait = (start + (i + 1) * 33).saturating_sub(alice.clock.now_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    let came = hears.await.unwrap();
+    let of = |sound: bool| -> Vec<u64> {
+        let from = start + 6_000;
+        let is = |c: &&(bool, u64, u64)| c.0 == sound && (from..from + 2_800).contains(&c.1);
+        came.iter().filter(is).map(|c| c.2).collect()
+    };
+    let each: Vec<usize> = (0..18)
+        .map(|k| {
+            let from = start + k * 500;
+            let is = |c: &&(bool, u64, u64)| !c.0 && (from..from + 500).contains(&c.1);
+            came.iter().filter(is).count()
+        })
+        .collect();
+    let all = format!(
+        "told {told:?}; pictures each half second {each:?}; {:?}; {:?}",
+        (alice.wire.call_counters(), alice.wire.counts()),
+        w.nodes[1].wire.call_counters()
+    );
+    // Two seconds after the line is back.
+    let (sounds, pictures) = (of(true), of(false));
+    assert!(
+        sounds.len() >= 83 && pictures.len() >= 80,
+        "{} {}; {all}",
+        sounds.len(),
+        pictures.len()
+    );
+    let late = sounds.iter().filter(|ms| **ms > 60).count();
+    assert!(
+        late <= 4,
+        "{late} sounds over 60 ms late: {sounds:?}; {all}"
     );
 }
 

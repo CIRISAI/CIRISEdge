@@ -269,14 +269,9 @@ impl HopLink {
         self.sent.reported(now_ms, r);
     }
 
-    /// What the queues on the way read as ([`Sent::queue_ms`]).
-    pub fn queue_ms(&self, now_ms: u64) -> Option<u64> {
-        self.sent.queue_ms(now_ms)
-    }
-
-    /// What gets through to the far end now (bits/s), as far as it reports.
-    pub fn delivered_bps(&self, now_ms: u64) -> Option<f64> {
-        self.sent.delivered_bps(now_ms)
+    /// What the far end's reports say of the line ([`Sent::line`]).
+    pub fn line(&self, now_ms: u64) -> Option<crate::mesh::budget::LineReading> {
+        self.sent.line(now_ms)
     }
 
     /// Send again what the far end asks for. How many went, and how many were

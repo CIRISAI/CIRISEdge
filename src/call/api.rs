@@ -46,6 +46,7 @@ use super::port::{
 use super::recv::{FrameQueue, LinkRx};
 use super::send::MediaFrame;
 use super::types::{CallId, LayerPolicy, MemberIx, ReceivedFrame, StreamId};
+use crate::mesh::budget::LineReading;
 use crate::store_port::PeerRef;
 
 /// Commands the handle may have waiting for the driver.
@@ -270,11 +271,8 @@ enum Cmd {
 }
 
 struct Shared {
-    /// How long media stands in queues on its way out, the longest of the links
-    /// (ms); `u64::MAX` where nothing says so.
-    line_queue: std::sync::atomic::AtomicU64,
-    /// What gets through to all of them (bits/s); 0 where nobody says so.
-    line_through: std::sync::atomic::AtomicU64,
+    /// What the others say of the line, over all links.
+    line: Mutex<Option<LineReading>>,
     frames: Mutex<FrameQueue>,
     notify: Notify,
     counts: Mutex<BTreeMap<&'static str, u64>>,
@@ -325,12 +323,8 @@ pub fn is_refusal(token: &str) -> bool {
 }
 
 impl Shared {
-    fn set_line(&self, queue_ms: Option<u64>, through_bps: f64) {
-        use std::sync::atomic::Ordering::Relaxed;
-        self.line_queue.store(queue_ms.unwrap_or(u64::MAX), Relaxed);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a rate
-        self.line_through
-            .store(through_bps.max(0.0) as u64, Relaxed);
+    fn set_line(&self, line: Option<LineReading>) {
+        *self.line.lock().unwrap_or_else(PoisonError::into_inner) = line;
     }
 
     /// Count `n` of what is no refusal.
@@ -382,8 +376,7 @@ impl Call {
         let (tx, rx) = mpsc::channel(COMMAND_QUEUE);
         let (etx, erx) = mpsc::channel(EVENT_QUEUE);
         let shared = Arc::new(Shared {
-            line_queue: std::sync::atomic::AtomicU64::new(u64::MAX),
-            line_through: std::sync::atomic::AtomicU64::new(0),
+            line: Mutex::new(None),
             frames: Mutex::new(FrameQueue::new()),
             notify: Notify::new(),
             counts: Mutex::new(BTreeMap::new()),
@@ -715,27 +708,16 @@ impl Call {
             .is_some()
     }
 
-    /// What the queues read as that this node's media stands in on its way to the
-    /// others, in the kernel and in every router ([`super::parts::Sent::queue_ms`]):
-    /// the longest of the links, in milliseconds, and [`LINE_READS_AT_MOST_MS`] where
-    /// it is longer. `None` where no other end reports, or nothing was sent of late.
-    pub fn line_queue_ms(&self) -> Option<u64> {
-        let ms = self
+    /// What the others say of the line this node's media goes out on: the longest of
+    /// the links' queues, in the kernel and in every router on the way, the most that
+    /// one of them loses, and what gets through on all. `None` where nobody says it,
+    /// or nothing was sent of late.
+    pub fn line(&self) -> Option<LineReading> {
+        *self
             .shared
-            .line_queue
-            .load(std::sync::atomic::Ordering::Relaxed);
-        (ms != u64::MAX).then_some(ms.min(LINE_READS_AT_MOST_MS))
-    }
-
-    /// What gets through to the others now (bits/s), over all links, where they
-    /// report it.
-    #[allow(clippy::cast_precision_loss)] // a rate, far under 2^52
-    pub fn line_through_bps(&self) -> Option<f64> {
-        let bps = self
-            .shared
-            .line_through
-            .load(std::sync::atomic::Ordering::Relaxed);
-        (bps > 0).then_some(bps as f64)
+            .line
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Every token the driver, the core or its pipelines counted.
@@ -904,10 +886,6 @@ impl CallStats {
 const LINE_EVERY_MS: u64 = 50;
 /// The most units kept for members between two links, and links remembered.
 const MAX_BETWEEN: usize = 64;
-/// The most the queue on the lines reads as (ms). The pacer's cut empties it. From
-/// 400 on a call holds back all it sends, its sound too, and this reading is as late
-/// as the queue is long: it would be silent long after the line is free.
-pub const LINE_READS_AT_MOST_MS: u64 = 350;
 /// While a large frame is being sealed, this many other inputs go between two
 /// slices of it.
 const INPUTS_PER_SLICE: u32 = 16;
@@ -929,10 +907,16 @@ impl CallDriver {
             }
             if now.saturating_sub(read) >= LINE_EVERY_MS {
                 read = now;
-                let hops = || self.out_links.values().map(|(hop, _)| hop);
-                let queue = hops().filter_map(|hop| hop.queue_ms(now)).max();
-                let through: Vec<f64> = hops().filter_map(|h| h.delivered_bps(now)).collect();
-                self.shared.set_line(queue, through.iter().sum());
+                let lines = self.out_links.values().filter_map(|(hop, _)| hop.line(now));
+                self.shared.set_line(lines.reduce(|a, b| LineReading {
+                    queue_ms: a.queue_ms.max(b.queue_ms),
+                    now_ms: a.now_ms.max(b.now_ms),
+                    lost: a.lost.max(b.lost),
+                    through_bps: match (a.through_bps, b.through_bps) {
+                        (Some(a), Some(b)) => Some(a + b),
+                        (a, b) => a.or(b),
+                    },
+                }));
             }
             let sealing = self.core.is_sealing();
             if sealing && since >= INPUTS_PER_SLICE {
@@ -962,7 +946,7 @@ impl CallDriver {
             }
         }
         // The call is over: its legs go down, its counters are final.
-        self.shared.set_line(None, 0.0);
+        self.shared.set_line(None);
         self.step(CoreIn::Ended);
         self.publish_stats();
         let now = self.ports.clock.now_ms();

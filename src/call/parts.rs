@@ -28,7 +28,7 @@
 //! and the sound stands there behind the picture (CIRISServer#1130). So the
 //! receiver reports when it got what, a few times a second, and the sender, who
 //! knows when it sent it, reads the queue off the delay: how much longer it takes
-//! than at best ([`Sent::queue_ms`]). The two clocks need not agree.
+//! than at best ([`Sent::line`]). The two clocks need not agree.
 //!
 //! **Only between two that both know it.** Each end says so in its [`Carries`]
 //! message, which an older one drops unread, and nothing here is sent to an end
@@ -40,6 +40,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::port::WIRE_FIXED_OVERHEAD;
+use crate::mesh::budget::LineReading;
 
 /// The first bytes of every datagram in this form.
 pub const MAGIC: [u8; 4] = [0xC1, 0x51, 0x8B, 0x7E];
@@ -79,6 +80,9 @@ const RUNS_PER_ASK: usize = 64;
 const REPORT_BUSY_MS: u64 = 50;
 /// of which this many datagrams are the sign,
 const REPORT_BUSY: u32 = 32;
+/// after this long where a small one is,
+const REPORT_SOME_MS: u64 = 100;
+const REPORT_SOME: u32 = 8;
 /// and else after this long: a call of sound alone has little room for it.
 const REPORT_MS: u64 = 250;
 
@@ -95,29 +99,19 @@ const AGAIN_BURST: usize = 256 << 10;
 const TIMES_MS: u64 = 8_000;
 /// The least delay is that of the last one to two of these: a line that has become
 /// longer is not a full one for long.
-const LEAST_WINDOW_MS: u64 = 15_000;
-/// One late report among others is no queue: the least of these counts.
-const STEADY_MS: u64 = 100;
-/// What gets through is counted over this long.
-const RATE_MS: u64 = 500;
-/// A line from which no report comes for this long is not full but gone: another
-/// takes its place.
-const GONE_MS: u64 = 2_000;
-/// Without one for this long nobody knows, and the budget holds what it has.
-const SILENT_MS: u64 = 600;
-/// The budget cuts at 200 ms, for a reading of this node's own queue that says
-/// little of the line. This one is the line's, and the sound stands in it: it counts
-/// so many times, and the budget cuts at 100.
-const QUEUE_COUNTS: u64 = 2;
+const LEAST_WINDOW_MS: u64 = 30_000;
+/// The queue is what stands for this long: a picture that is larger than others
+/// fills the line for a moment, and so does a packet that TCP sends again.
+const STANDS_MS: u64 = 300;
 /// Loss is counted over this long, and from this many datagrams on.
 const LOSS_MS: u64 = 1_000;
 const LOSS_OF: u32 = 50;
-/// A line that loses more than one in ten is full, however short its queue is, and
-/// reads as this queue: over what the budget cuts at.
-const LOSS_FULL_MS: u64 = 250;
-/// One that loses more than one in twenty-five has no room for more, and reads as
-/// this: the budget holds.
-const LOSS_TIGHT_MS: u64 = 150;
+/// What gets through is counted over this long, and at least over so long.
+const RATE_MS: u64 = 500;
+const RATE_LEAST_MS: u64 = 100;
+/// Without a report for this long nothing comes through, there or back: the line is
+/// as full as can be, or gone, and more helps neither.
+const SILENT_MS: u64 = 600;
 
 /// One datagram of this form, parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -341,7 +335,7 @@ impl Line {
             && self
                 .late
                 .front()
-                .is_some_and(|(at, _)| now_ms.saturating_sub(*at) > STEADY_MS)
+                .is_some_and(|(at, _)| now_ms.saturating_sub(*at) > STANDS_MS)
         {
             self.late.pop_front();
         }
@@ -355,35 +349,42 @@ impl Line {
         }
     }
 
-    fn queue_ms(&self, now_ms: u64) -> Option<u64> {
+    fn reading(&self, now_ms: u64) -> Option<LineReading> {
         let (_, sent) = self.times.back()?;
         let silent = now_ms.saturating_sub(self.reports.back()?.0);
-        if now_ms.saturating_sub(*sent) > LOSS_MS || silent > GONE_MS {
+        if now_ms.saturating_sub(*sent) > LOSS_MS {
             return None;
         }
         if silent > SILENT_MS {
-            return Some(LOSS_TIGHT_MS);
+            return Some(LineReading {
+                queue_ms: silent,
+                now_ms: silent,
+                ..LineReading::default()
+            });
         }
         let (now, before) = self.least?;
+        let over = |d: i64| u64::try_from(d - now.min(before)).unwrap_or(0);
         let late = self.late.iter().map(|(_, d)| *d).min()?;
-        let queue = u64::try_from(late - now.min(before)).unwrap_or(0);
-        let loss = match (self.reports.front(), self.reports.back()) {
+        let lost = match (self.reports.front(), self.reports.back()) {
             (Some((_, a)), Some((_, b))) => {
-                let (got, lost) = (b.got.wrapping_sub(a.got), b.lost.saturating_sub(a.lost));
-                match got.saturating_add(lost) {
+                let (got, gone) = (b.got.wrapping_sub(a.got), b.lost.saturating_sub(a.lost));
+                match got.saturating_add(gone) {
                     all if all < LOSS_OF => 0,
-                    all if lost > all / 10 => LOSS_FULL_MS,
-                    all if lost > all / 25 => LOSS_TIGHT_MS,
-                    _ => 0,
+                    all => gone.saturating_mul(1_000) / all,
                 }
             }
             _ => 0,
         };
-        Some((QUEUE_COUNTS * queue).max(loss))
+        Some(LineReading {
+            queue_ms: over(late),
+            now_ms: self.late.back().map_or(0, |(_, d)| over(*d)),
+            lost,
+            through_bps: self.through_bps(now_ms),
+        })
     }
 
     /// What gets through (bits/s), from the reports of late.
-    fn delivered_bps(&self, now_ms: u64) -> Option<f64> {
+    fn through_bps(&self, now_ms: u64) -> Option<f64> {
         let (at, last) = self.reports.back()?;
         if now_ms.saturating_sub(*at) > RATE_MS {
             return None;
@@ -393,7 +394,7 @@ impl Line {
         let first = first
             .into_iter()
             .find(|r| u64::from(since(r)) <= RATE_MS)
-            .filter(|r| u64::from(since(r)) >= STEADY_MS)?;
+            .filter(|r| u64::from(since(r)) >= RATE_LEAST_MS)?;
         let bytes = last.bytes.wrapping_sub(first.bytes);
         Some(f64::from(bytes) * 8_000.0 / f64::from(since(first)))
     }
@@ -437,18 +438,11 @@ impl Sent {
         self.line.reported(now_ms, r);
     }
 
-    /// What the reports say of the queues on the way, as the budget reads it: twice
-    /// as long as what is sent stands in them, or what the loss amounts to. `None`
-    /// where nothing was sent of late or nobody reports.
+    /// What the reports say of the line. `None` where nothing was sent of late or
+    /// nobody reports.
     #[must_use]
-    pub fn queue_ms(&self, now_ms: u64) -> Option<u64> {
-        self.line.queue_ms(now_ms)
-    }
-
-    /// What gets through to the far end now (bits/s), as far as it reports.
-    #[must_use]
-    pub fn delivered_bps(&self, now_ms: u64) -> Option<f64> {
-        self.line.delivered_bps(now_ms)
+    pub fn line(&self, now_ms: u64) -> Option<LineReading> {
+        self.line.reading(now_ms)
     }
 
     /// What to send again for an ask of `seqs`, and how many more were still held
@@ -724,6 +718,7 @@ impl Heard {
         let after = match self.unreported {
             0 => return None,
             n if n >= REPORT_BUSY => REPORT_BUSY_MS,
+            n if n >= REPORT_SOME => REPORT_SOME_MS,
             _ => REPORT_MS,
         };
         Some(self.reported_ms + after)

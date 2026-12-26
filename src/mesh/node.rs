@@ -3258,7 +3258,7 @@ fn count_egress_lost(sh: &Shared, seen: &mut EgressLost) {
 ///
 /// The layer's own age says nothing while no rate is set, and a rate was set only
 /// once it said something: a call on a line too narrow for it was never told
-/// (CIRISServer#1130). So the call's far ends say it ([`CallWire::line_queue_ms`]);
+/// (CIRISServer#1130). So the call's far ends say it ([`CallWire::line`]);
 /// and where they are too old to, media that a full queue refused does.
 struct LayerEgress {
     sh: Arc<Shared>,
@@ -3274,19 +3274,14 @@ impl EgressPort for LayerEgress {
         let lost = self.sh.layer.egress_lost();
         let refused = lost.refused_audio + lost.refused_video;
         let more = refused > self.refused.swap(refused, Ordering::Relaxed);
-        let line = self.sh.call.get().and_then(|c| c.line_queue_ms());
-        [
-            self.sh.layer.egress_age_ms(),
-            line,
-            more.then_some(REFUSED_READS_MS),
-        ]
-        .into_iter()
-        .flatten()
-        .max()
+        self.sh
+            .layer
+            .egress_age_ms()
+            .max(more.then_some(REFUSED_READS_MS))
     }
 
-    fn delivered_bps(&self) -> Option<f64> {
-        self.sh.call.get()?.line_through_bps()
+    fn line(&self) -> Option<super::budget::LineReading> {
+        self.sh.call.get()?.line()
     }
 }
 

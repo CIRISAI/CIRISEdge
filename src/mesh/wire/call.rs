@@ -602,13 +602,16 @@ const fn call_class(c: PaceClass) -> CallClass {
 /// `PaceIntake` over the node's `PacerHandle`. The unit waits in the pacer
 /// unsealed; its hop seal is made when the pacer lets it go. The deadline is the
 /// call's own (source time plus the class budget, read off the chunk's trailer at
-/// release), because the pacer keeps its own clock.
+/// release), because the pacer keeps its own clock. The pacer is told how long the
+/// unit is good for: without that it paid for every unit that had grown too old, out
+/// of a budget that was small because of the same jam, and the picture stood still for
+/// half a minute on a free line (CIRISServer#1130).
 struct PaceAdapter {
     pacer: Arc<Mutex<Option<PacerHandle>>>,
 }
 
 impl PaceIntake for PaceAdapter {
-    fn offer(&self, _now_ms: u64, unit: PaceUnit) -> Offered {
+    fn offer(&self, now_ms: u64, unit: PaceUnit) -> Offered {
         let Some(handle) = lock(&self.pacer).clone() else {
             return Offered::Dropped(token::NO_PACER);
         };
@@ -621,6 +624,11 @@ impl PaceIntake for PaceAdapter {
         );
         // The datagram is the unit and the 16-byte outer tag the hop seal adds.
         q.wire_bytes = crate::mesh::pace::wire_cost(unit.bytes.len() + 16, 0);
+        // A relayed unit's source has a clock of its own, which may be behind: its
+        // class's time from now, then, and the call decides at release.
+        let most = deadline_after(unit.class);
+        let left = unit.deadline_ms.map(|at| at.saturating_sub(now_ms));
+        q.good_for_ms = left.map(|ms| if ms == 0 { most } else { ms.min(most) });
         match handle.offer(q) {
             Ok(()) => Offered::Queued,
             Err(_) => Offered::Dropped(crate::mesh::pace::PACE_OVERFLOW),
@@ -1085,17 +1093,11 @@ impl CallWire {
         own + self.call().map_or(0, |c| c.count(token))
     }
 
-    /// How long the running call's media stands in queues on its way out
-    /// ([`Call::line_queue_ms`]).
+    /// What the others say of the line the running call goes out on
+    /// ([`Call::line`]).
     #[must_use]
-    pub fn line_queue_ms(&self) -> Option<u64> {
-        self.call()?.line_queue_ms()
-    }
-
-    /// What gets through of it to the others ([`Call::line_through_bps`]).
-    #[must_use]
-    pub fn line_through_bps(&self) -> Option<f64> {
-        self.call()?.line_through_bps()
+    pub fn line(&self) -> Option<crate::mesh::budget::LineReading> {
+        self.call()?.line()
     }
 
     /// Every counter of the running call (driver, core, pipelines).
