@@ -1232,10 +1232,9 @@ impl Mailbox {
         // 1. The rate, charged before anything else.
         if let Some(token) = self.charge(link, stranger, scope, now) {
             count(out, token);
-            if token == TOKEN_RATE_LIMITED {
-                ack(out, link, id, SealedStatus::RateLimited);
-            } else {
-                refuse(out, link, id, stranger);
+            match token {
+                TOKEN_RATE_LIMITED => ack(out, link, id, SealedStatus::RateLimited),
+                _ => refuse(out, link, id, stranger),
             }
             return;
         }
@@ -1288,24 +1287,9 @@ impl Mailbox {
             return;
         }
         if let Some(to) = self.link_for(&recipient, Some(link), &[]) {
-            // Whoever is told "held" sends it no more. So it is held, until the
-            // recipient has it: it may refuse it, for its rate or because it does
-            // not know this node yet, and the link may be dead already. Only a
-            // room body is not.
-            if self.cfg.hold && scope != SealedScope::RoomBody {
-                match self.hold(id, recipient, ttl_s, hops, bytes, now) {
-                    Ok(()) => self.sent_held(&recipient, id, to, now),
-                    // More is on its way to this recipient than it takes in: the
-                    // sender keeps this one for now.
-                    Err(TOKEN_RECIPIENT_FULL) => {
-                        count(out, TOKEN_RECIPIENT_FULL);
-                        ack(out, link, id, SealedStatus::RateLimited);
-                        return;
-                    }
-                    // Full of others' mail. That is no reason to stop what can
-                    // go: it goes without a copy.
-                    Err(token) => count(out, token),
-                }
+            if !self.keep_a_copy(head, bytes, to, now, out) {
+                ack(out, link, id, SealedStatus::RateLimited);
+                return;
             }
             self.remember(id, false, now);
             count(out, TOKEN_FORWARDED);
@@ -1346,6 +1330,36 @@ impl Mailbox {
         }
         count(out, TOKEN_REFUSED);
         refuse(out, link, id, stranger);
+    }
+
+    /// Hold an envelope that is about to go out on `to`. Whoever is told "held" sends
+    /// it no more. So it is held, until the recipient has it: it may refuse it, for
+    /// its rate or because it does not know this node yet, and the link may be dead
+    /// already. Only a room body is not.
+    ///
+    /// `false` where more is on its way to this recipient than it takes in: the
+    /// sender keeps this one for now.
+    fn keep_a_copy(
+        &mut self,
+        head: Head,
+        bytes: &Arc<[u8]>,
+        to: LinkHandle,
+        now: u64,
+        out: &mut Vec<MailAction>,
+    ) -> bool {
+        if !self.cfg.hold || head.scope == SealedScope::RoomBody {
+            return true;
+        }
+        match self.hold(head.id, head.recipient, head.ttl_s, head.hops, bytes, now) {
+            Ok(()) => self.sent_held(&head.recipient, head.id, to, now),
+            Err(token) => {
+                count(out, token);
+                // Full of others' mail is no reason to stop what can go: it goes
+                // without a copy.
+                return token != TOKEN_RECIPIENT_FULL;
+            }
+        }
+        true
     }
 
     /// Put an envelope in the mailbox, or say which bound stops it. Never

@@ -452,6 +452,20 @@ pub enum RecvOut {
         /// The datagram to send.
         bytes: Vec<u8>,
     },
+    /// Say to the far end of `link` what came, with `bytes`.
+    Report {
+        /// The link.
+        link: LinkId,
+        /// The datagram to send.
+        bytes: Vec<u8>,
+    },
+    /// The far end of `link` says what came of what this node sent.
+    Reported {
+        /// The link.
+        link: LinkId,
+        /// What it says.
+        report: parts::Report,
+    },
     /// The far end of `link` asks for these datagrams of this node's again.
     Asked {
         /// The link.
@@ -968,16 +982,17 @@ impl ReceiveStage {
     /// The earliest time the reorder window, or a datagram that is missing, needs
     /// a tick.
     pub fn next_deadline(&self) -> Option<u64> {
-        let missing = self.links.values().filter_map(|rx| {
-            let any = rx.heard.any_missing();
-            any.then(|| rx.heard.next_due(rx.rtt_ms)).flatten()
-        });
-        missing.chain(self.reorder.next_deadline()).min()
+        let links = self.links.values();
+        let due = links.filter_map(|rx| rx.heard.next_due(rx.rtt_ms));
+        due.chain(self.reorder.next_deadline()).min()
     }
 
     /// Ask for what is missing, where it is time to.
     fn ask(&mut self, now_ms: u64, out: &mut Vec<RecvOut>) {
         for (link, rx) in &mut self.links {
+            if let Some(bytes) = rx.heard.report(now_ms) {
+                out.push(RecvOut::Report { link: *link, bytes });
+            }
             if rx.heard.any_missing() {
                 let asks = rx.heard.due(now_ms, rx.rtt_ms);
                 out.extend(
@@ -1280,8 +1295,12 @@ impl ReceiveStage {
             Some(h) if link_seq.wrapping_sub(h) >= DATAGRAM_SERIAL_HALF => h,
             _ => link_seq,
         });
-        rx.heard.number(now_ms, link_seq);
+        rx.heard.number(now_ms, link_seq, bytes.len());
         let done = match parts::parse(bytes) {
+            Some(Datagram::Report(report)) => {
+                out.push(RecvOut::Reported { link, report });
+                None
+            }
             Some(Datagram::Ask(seqs)) => {
                 out.push(RecvOut::Asked { link, seqs });
                 None

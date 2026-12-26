@@ -557,6 +557,11 @@ impl Pacer {
         self.budget.observe(now_ms, egress_age_ms);
     }
 
+    /// What gets through to the far ends now ([`BudgetCore::set_delivered`]).
+    pub fn set_delivered(&mut self, bps: Option<f64>) {
+        self.budget.set_delivered(bps);
+    }
+
     /// The rate in force (bits/s), `None` when no budget is.
     #[must_use]
     pub fn rate_bps(&self) -> Option<f64> {
@@ -643,6 +648,11 @@ pub trait EgressPort: Send + Sync + 'static {
     /// `None`: nothing queued, or no rate set (unpaced, the layer queues
     /// nothing and the queue is the kernel's).
     fn egress_age_ms(&self) -> Option<u64> {
+        None
+    }
+
+    /// What gets through to the far ends now (bits/s), where they count it.
+    fn delivered_bps(&self) -> Option<f64> {
         None
     }
 
@@ -1103,6 +1113,7 @@ impl PacerTask {
     fn observe_tick(&mut self, now: u64, engaged_at: &mut Option<u64>) {
         let before = self.pacer.rate_bps().map(round_bps);
         let backlog_ms = self.port.egress_age_ms();
+        self.pacer.set_delivered(self.port.delivered_bps());
         self.pacer.observe(now, backlog_ms);
         let rate = self.pacer.rate_bps().map(round_bps);
         let (_, floor) = self.levers();

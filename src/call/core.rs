@@ -862,6 +862,20 @@ pub enum CoreOut {
         /// The datagram to send.
         bytes: Vec<u8>,
     },
+    /// Say to the far end of `link` what came.
+    Report {
+        /// The link.
+        link: LinkId,
+        /// The datagram to send.
+        bytes: Vec<u8>,
+    },
+    /// The far end of `link` said what came of what was sent on it.
+    Reported {
+        /// The link.
+        link: LinkId,
+        /// What it said.
+        report: super::parts::Report,
+    },
     /// Send these datagrams of `link` again.
     Again {
         /// The link.
@@ -1993,6 +2007,7 @@ impl CallCore {
             match o {
                 RecvOut::Deliver(f) => out.push(CoreOut::Frame(f)),
                 RecvOut::Ask { link, bytes } => out.push(CoreOut::Ask { link, bytes }),
+                RecvOut::Report { link, bytes } => out.push(CoreOut::Report { link, bytes }),
                 RecvOut::PictureMissing { stream } => self.picture_missing(now_ms, stream, out),
                 _ => {}
             }
@@ -2099,6 +2114,10 @@ impl CallCore {
                 RecvOut::Forward { .. } => {}
                 RecvOut::Ask { link, bytes } => out.push(CoreOut::Ask { link, bytes }),
                 RecvOut::Asked { link, seqs } => out.push(CoreOut::Again { link, seqs }),
+                RecvOut::Report { link, bytes } => out.push(CoreOut::Report { link, bytes }),
+                RecvOut::Reported { link, report } => {
+                    out.push(CoreOut::Reported { link, report });
+                }
                 RecvOut::PictureMissing { stream } => self.picture_missing(now_ms, stream, out),
                 RecvOut::Verified {
                     from,

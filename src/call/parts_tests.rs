@@ -7,7 +7,7 @@ fn whole(n: usize) -> Vec<u8> {
 
 /// Hand `d` to `h` as the link's datagram `seq`.
 fn hear(h: &mut Heard, now: u64, seq: u32, d: &[u8]) -> Option<Vec<u8>> {
-    h.number(now, seq);
+    h.number(now, seq, 1_000);
     match parse(d).unwrap() {
         Datagram::Part {
             again,
@@ -16,7 +16,7 @@ fn hear(h: &mut Heard, now: u64, seq: u32, d: &[u8]) -> Option<Vec<u8>> {
             count,
             bytes,
         } => h.part(now, again, unit, index, count, bytes),
-        Datagram::Ask(_) => None,
+        Datagram::Ask(_) | Datagram::Report(_) => None,
     }
 }
 
@@ -84,7 +84,7 @@ fn what_is_lost_is_asked_for_and_comes_again() {
 fn a_datagram_that_is_only_late_is_not_asked_for() {
     let mut h = Heard::default();
     for seq in [5, 7, 6, 8] {
-        h.number(0, seq);
+        h.number(0, seq, 1_000);
     }
     assert!(!h.any_missing());
     assert!(h.due(1_000, 10).is_empty());
@@ -93,8 +93,8 @@ fn a_datagram_that_is_only_late_is_not_asked_for() {
 #[test]
 fn asking_ends_and_what_never_came_is_counted() {
     let mut h = Heard::default();
-    h.number(0, 1);
-    h.number(0, 4);
+    h.number(0, 1, 1_000);
+    h.number(0, 4, 1_000);
     let mut asked = 0;
     for now in 0..=MISSING_MS {
         asked += h.due(now, 10).len();
@@ -117,14 +117,14 @@ fn asking_ends_and_what_never_came_is_counted() {
             }
         }
     }
-    h.number(500, 5);
-    h.number(500, 19);
+    h.number(500, 5, 1_000);
+    h.number(500, 19, 1_000);
     h.due(500 + MISSING_MS, 10);
     assert_eq!(h.take_lost(), 1, "13 datagrams at 7 each");
     let mut h = Heard::default();
-    h.number(0, 4);
+    h.number(0, 4, 1_000);
     // A jump past all bounds stays within them.
-    h.number(1_000, 1_000_000);
+    h.number(1_000, 1_000_000, 1_000);
     assert_eq!(h.missing.len(), MAX_MISSING);
     assert_eq!(h.take_lost(), 1_000_000 - 5 - MAX_MISSING as u64);
 }
@@ -171,4 +171,95 @@ fn malformed_datagrams_are_refused() {
     assert_eq!(parse(&ask), Some(Datagram::Ask(vec![1, 2, 9])));
     ask.push(0);
     assert_eq!(parse(&ask), None);
+}
+
+/// A line of 1 datagram a millisecond that is handed `each` a millisecond, `least`
+/// long, whose far end has a clock of its own. What the sender reads off its
+/// reports, and how long the queue is in truth, at the end of `ms`.
+fn read_a_line(each: u32, least: u64, ms: u64, lose: u32) -> (Option<u64>, u64) {
+    let (mut s, mut h) = (Sent::default(), Heard::default());
+    let d = divide(0, &whole(1_000), 1_297).unwrap().remove(0);
+    let theirs = |now: u64| now + 4_294_967_000;
+    let mut line: VecDeque<(u64, u32)> = VecDeque::new();
+    let mut back: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
+    let (mut free, mut seq) = (0, 0u32);
+    for now in 0..ms {
+        for _ in 0..each {
+            s.note(now, seq, u64::MAX, d.clone());
+            free = now.max(free) + 1;
+            if lose == 0 || seq % lose != 0 {
+                line.push_back((free + least, seq));
+            }
+            seq += 1;
+        }
+        while line.front().is_some_and(|(at, _)| *at <= now) {
+            let (_, seq) = line.pop_front().unwrap();
+            hear(&mut h, theirs(now), seq, &d);
+        }
+        if let Some(r) = h.report(theirs(now)) {
+            back.push_back((now + least, r));
+        }
+        while back.front().is_some_and(|(at, _)| *at <= now) {
+            let Some(Datagram::Report(r)) = parse(&back.pop_front().unwrap().1) else {
+                panic!("a report")
+            };
+            s.reported(now, &r);
+        }
+    }
+    (s.queue_ms(ms), free.saturating_sub(ms))
+}
+
+#[test]
+fn the_sender_reads_the_queue_on_its_line_off_the_reports() {
+    // A line that has room, however long it is, has no queue.
+    for least in [2, 150] {
+        assert_eq!(
+            read_a_line(1, least, 3_000, 0).0,
+            Some(0),
+            "{least} ms long"
+        );
+    }
+    // One that is handed twice what it carries: the reading follows the queue, as
+    // late as a report is.
+    let (read, is) = read_a_line(2, 5, 1_000, 0);
+    let read = read.unwrap() / QUEUE_COUNTS;
+    assert!(
+        is >= 900 && read + 600 >= is && read <= is,
+        "{read} of {is}"
+    );
+    assert!(read > 100, "past the bound that the budget cuts at");
+    // Loss alone says it too, where the queue is short.
+    assert_eq!(read_a_line(1, 5, 3_000, 5).0, Some(LOSS_FULL_MS));
+    assert_eq!(read_a_line(1, 5, 3_000, 20).0, Some(LOSS_TIGHT_MS));
+    assert_eq!(read_a_line(1, 5, 3_000, 50).0, Some(0));
+}
+
+#[test]
+fn a_line_that_falls_silent_is_not_a_full_one() {
+    let (mut s, mut h) = (Sent::default(), Heard::default());
+    let d = divide(0, &whole(1_000), 1_297).unwrap().remove(0);
+    assert_eq!((s.queue_ms(0), s.delivered_bps(0)), (None, None));
+    for now in 0..1_000u32 {
+        let at = u64::from(now);
+        s.note(at, now, u64::MAX, d.clone());
+        hear(&mut h, at, now, &d);
+        if let Some(Datagram::Report(r)) = h.report(at).as_deref().and_then(parse) {
+            s.reported(at, &r);
+        }
+    }
+    assert_eq!(s.queue_ms(1_000), Some(0));
+    // 1,015 bytes a millisecond and what carries them.
+    let through = s.delivered_bps(1_000).unwrap();
+    assert!((through - 8_896_000.0).abs() < 200_000.0, "{through}");
+    // Nobody knows: the budget holds. Then the path is gone, and that is no reason
+    // to send less on the next.
+    for now in 1_000..3_500u32 {
+        s.note(u64::from(now), now, u64::MAX, d.clone());
+    }
+    assert_eq!(s.queue_ms(1_700), Some(LOSS_TIGHT_MS));
+    // What only a report came on says nothing back.
+    let mut quiet = Heard::default();
+    quiet.number(0, 1, 100);
+    assert_eq!((quiet.report(9_000), quiet.next_due(10)), (None, None));
+    assert_eq!(s.queue_ms(3_500), None);
 }

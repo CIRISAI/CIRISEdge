@@ -370,6 +370,8 @@ impl Net {
                 CoreOut::NeedLink(_)
                 | CoreOut::UseParts { .. }
                 | CoreOut::Ask { .. }
+                | CoreOut::Report { .. }
+                | CoreOut::Reported { .. }
                 | CoreOut::Again { .. } => {}
                 CoreOut::Count(t) => *self.nodes[node].counts.entry(t).or_insert(0) += 1,
             }

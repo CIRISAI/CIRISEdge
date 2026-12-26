@@ -90,8 +90,28 @@ impl RoomMembers for TestMembers {
     }
 }
 
-struct NoEgress;
-impl EgressPort for NoEgress {}
+/// The call's clock, for the pacer: a reading is aged on one clock.
+#[derive(Debug)]
+struct NodeClock(Arc<TokioClock>);
+impl crate::mesh::driver::Clock for NodeClock {
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms()
+    }
+    fn wall_ms(&self) -> i64 {
+        i64::try_from(self.0.now_ms()).unwrap()
+    }
+}
+
+/// The pacer reads the queue on the line, as the node's does.
+struct LineEgress(CallWire);
+impl EgressPort for LineEgress {
+    fn egress_age_ms(&self) -> Option<u64> {
+        self.0.line_queue_ms()
+    }
+    fn delivered_bps(&self) -> Option<f64> {
+        self.0.line_through_bps()
+    }
+}
 
 struct Node {
     name: &'static str,
@@ -101,6 +121,7 @@ struct Node {
     sinks: Arc<Mutex<HashMap<LinkHandle, MediaSink>>>,
     wire: CallWire,
     clock: Arc<TokioClock>,
+    budget: tokio::sync::watch::Receiver<crate::mesh::pace::BudgetReading>,
 }
 
 /// One end of a link.
@@ -184,7 +205,10 @@ impl World {
                 seed: Some(u64::try_from(i).unwrap() + 1),
                 groups: Some(hub.node(name)),
             });
-            let (pacer, handle) = PacerTask::new(Arc::new(NoEgress), wire.pace_sink());
+            let egress = Arc::new(LineEgress(wire.clone()));
+            let (pacer, handle) = PacerTask::new(egress, wire.pace_sink());
+            let pacer = pacer.with_clock(Arc::new(NodeClock(clock.clone())));
+            let budget = pacer.budget_watch();
             tokio::spawn(pacer.run());
             wire.set_pacer(handle);
             nodes.push(Node {
@@ -195,6 +219,7 @@ impl World {
                 sinks,
                 wire,
                 clock,
+                budget,
             });
         }
         Self {
@@ -219,6 +244,7 @@ impl World {
     }
 
     /// [`Self::connect`] over real layers and a link that stands between them.
+    #[cfg(feature = "transport-reticulum")]
     async fn connect_over(
         &mut self,
         a: usize,
@@ -2173,6 +2199,7 @@ async fn the_hop_counter_is_the_links_and_outlives_a_call() {
 /// Two real link layers on this machine and a link between them: over TCP, or,
 /// with `direct`, over a UDP path of their own that they punched beside a server
 /// both are connected to, as two devices in a home do.
+#[cfg(feature = "transport-reticulum")]
 async fn real_link(
     direct: bool,
 ) -> (
@@ -2424,6 +2451,112 @@ async fn a_picture_that_never_came_is_said_to_its_publisher() {
     assert!(asked[1] >= 1, "{:?}", w.nodes[1].wire.call_counters());
 }
 
+/// An uplink of 10 Mbit/s, a picture that would like 21, and an encoder that does
+/// as it is told (CIRISServer#1130). Would catch: an encoder that is never told, for
+/// the queue stands where this node can't see it, and the sound behind the picture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_fits_itself_to_a_narrow_line() {
+    let w = two_on(1_323, 5..=5, 0).await;
+    let (a, b) = (w.nodes[0].hash, w.nodes[1].hash);
+    for (from, to) in [(a, b), (b, a)] {
+        let model = crate::mesh::link::mem::DatagramModel {
+            mtu: 1_323,
+            delay_ms: 5..=5,
+            rate_bps: Some(10_000_000),
+            // What a kernel and a router hold: seconds of it.
+            max_age_ms: 5_000,
+            ..Default::default()
+        };
+        w.net.set_datagram_model(from, to, model);
+    }
+    for n in &w.nodes {
+        n.wire
+            .set_gauges(Arc::new(crate::mesh::budget::MeshCallGauges::new(
+                n.budget.clone(),
+                n.mem.clone(),
+                Arc::new(NodeClock(n.clock.clone())),
+            )));
+    }
+    w.join_all().await;
+    let alice = &w.nodes[0];
+    let sound = w.publish(0).await;
+    let codecs = CodecMap::new([CodecToken::H264]).unwrap();
+    let video = alice
+        .wire
+        .publish_track(codecs, Framing::Fragments, StreamKind::Media)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (wire, clock) = (w.nodes[1].wire.clone(), w.nodes[1].clock.clone());
+    let hears = tokio::spawn(async move {
+        let mut came = Vec::new();
+        while let Ok(Some(f)) =
+            tokio::time::timeout(Duration::from_secs(2), wire.next_call_frame()).await
+        {
+            let late = clock.now_ms().saturating_sub(f.source_ms);
+            came.push((f.stream == sound, f.source_ms, late));
+        }
+        came
+    });
+    let mut bps = 21_000_000;
+    let mut told = Vec::new();
+    let start = alice.clock.now_ms();
+    for i in 0..300u64 {
+        for e in call_events(&events_of(&alice.wire).await) {
+            if let CallEvent::TargetBitrate { bps: t } = e {
+                bps = (*t).min(21_000_000);
+                told.push((alice.clock.now_ms() - start, *t));
+            }
+        }
+        let frame = |codec, bytes: u64| MediaFrame {
+            codec,
+            layer: Layer::BASE,
+            bytes: vec![7; usize::try_from(bytes).unwrap()],
+            capture_ms: alice.clock.now_ms(),
+        };
+        let _ = alice
+            .wire
+            .push_media(video, frame(CodecClass::TemporalLayered, bps / 8 / 30));
+        let _ = alice.wire.push_media(sound, frame(CodecClass::Opaque, 100));
+        let next = start + (i + 1) * 33;
+        let wait = next.saturating_sub(alice.clock.now_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    let came = hears.await.unwrap();
+    let of = |sound: bool, from: u64, to: u64| -> Vec<u64> {
+        let (from, to) = (start + from, start + to);
+        let is = |c: &&(bool, u64, u64)| c.0 == sound && (from..to).contains(&c.1);
+        let mut late: Vec<u64> = came.iter().filter(is).map(|c| c.2).collect();
+        late.sort_unstable();
+        late
+    };
+    let gaps: Vec<u64> = (0..100)
+        .map(|k| of(true, k * 100, k * 100 + 100).len() as u64)
+        .collect();
+    let all = format!(
+        "told {told:?}; sounds in each 100 ms {gaps:?}; {:?}; {:?}",
+        alice.wire.call_counters(),
+        w.nodes[1].wire.call_counters()
+    );
+    // Twice what the line carries, from one moment to the next: in the first second
+    // some sounds are lost. After that not one is, and it is on time.
+    assert!(told.first().is_some_and(|(at, _)| *at < 1_500), "{all}");
+    let (sounds, pictures) = (of(true, 1_800, 9_800), of(false, 3_000, 9_800));
+    assert!(sounds.len() >= 241, "{} of 242 sounds; {all}", sounds.len());
+    let p95 = sounds[sounds.len() * 95 / 100];
+    assert!(p95 <= 250, "the sound is {p95} ms late; {all}");
+    // An encoder that follows the target is a little over the line at each climb.
+    assert!(
+        pictures.len() >= 165,
+        "{} of 206 pictures; {all}",
+        pictures.len()
+    );
+    println!(
+        "sound p95 {p95} ms, {} of 206 pictures; {all}",
+        pictures.len()
+    );
+}
+
 /// With a node of 47.8.0 in the call everything is as it was. Would catch: a
 /// large piece, or a divided one, sent to somebody who can't read it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2446,6 +2579,7 @@ async fn with_an_older_node_the_pieces_stay_small() {
 
 /// A 4K call as it is over real links and over a line that loses. A measurement,
 /// run by name; `KB=2000 SMALL_KB=160` for another picture.
+#[cfg(feature = "transport-reticulum")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a measurement"]
 async fn measure_a_4k_call() {

@@ -102,6 +102,7 @@ pub trait Clock: Send + Sync + 'static {
 
 /// The clock of a tokio runtime: a wall-time base plus the runtime's own
 /// elapsed time, so a paused runtime has a paused clock.
+#[derive(Debug)]
 pub struct TokioClock {
     base_ms: u64,
     start: tokio::time::Instant,
@@ -269,6 +270,11 @@ enum Cmd {
 }
 
 struct Shared {
+    /// How long media stands in queues on its way out, the longest of the links
+    /// (ms); `u64::MAX` where nothing says so.
+    line_queue: std::sync::atomic::AtomicU64,
+    /// What gets through to all of them (bits/s); 0 where nobody says so.
+    line_through: std::sync::atomic::AtomicU64,
     frames: Mutex<FrameQueue>,
     notify: Notify,
     counts: Mutex<BTreeMap<&'static str, u64>>,
@@ -319,6 +325,14 @@ pub fn is_refusal(token: &str) -> bool {
 }
 
 impl Shared {
+    fn set_line(&self, queue_ms: Option<u64>, through_bps: f64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.line_queue.store(queue_ms.unwrap_or(u64::MAX), Relaxed);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a rate
+        self.line_through
+            .store(through_bps.max(0.0) as u64, Relaxed);
+    }
+
     /// Count `n` of what is no refusal.
     fn add(&self, token: &'static str, n: usize) {
         if n > 0 {
@@ -368,6 +382,8 @@ impl Call {
         let (tx, rx) = mpsc::channel(COMMAND_QUEUE);
         let (etx, erx) = mpsc::channel(EVENT_QUEUE);
         let shared = Arc::new(Shared {
+            line_queue: std::sync::atomic::AtomicU64::new(u64::MAX),
+            line_through: std::sync::atomic::AtomicU64::new(0),
             frames: Mutex::new(FrameQueue::new()),
             notify: Notify::new(),
             counts: Mutex::new(BTreeMap::new()),
@@ -395,6 +411,8 @@ impl Call {
             events: etx,
             shared,
             out_links: HashMap::new(),
+            left: VecDeque::new(),
+            between: VecDeque::new(),
             links: HashMap::new(),
             link_member: HashMap::new(),
             pending_publish: VecDeque::new(),
@@ -697,6 +715,29 @@ impl Call {
             .is_some()
     }
 
+    /// What the queues read as that this node's media stands in on its way to the
+    /// others, in the kernel and in every router ([`super::parts::Sent::queue_ms`]):
+    /// the longest of the links, in milliseconds, and [`LINE_READS_AT_MOST_MS`] where
+    /// it is longer. `None` where no other end reports, or nothing was sent of late.
+    pub fn line_queue_ms(&self) -> Option<u64> {
+        let ms = self
+            .shared
+            .line_queue
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (ms != u64::MAX).then_some(ms.min(LINE_READS_AT_MOST_MS))
+    }
+
+    /// What gets through to the others now (bits/s), over all links, where they
+    /// report it.
+    #[allow(clippy::cast_precision_loss)] // a rate, far under 2^52
+    pub fn line_through_bps(&self) -> Option<f64> {
+        let bps = self
+            .shared
+            .line_through
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (bps > 0).then_some(bps as f64)
+    }
+
     /// Every token the driver, the core or its pipelines counted.
     pub fn counts(&self) -> BTreeMap<&'static str, u64> {
         let mut all = self
@@ -751,6 +792,10 @@ pub struct CallDriver {
     events: mpsc::Sender<TimedEvent>,
     shared: Arc<Shared>,
     out_links: HashMap<LinkId, (HopLink, SharedMediaOut)>,
+    /// Links that are gone, and whose they were: units still come for them.
+    left: VecDeque<(LinkId, MemberIx)>,
+    /// Units for members between two links.
+    between: VecDeque<(MemberIx, PaceUnit)>,
     links: HashMap<MemberIx, LinkId>,
     link_member: HashMap<LinkId, MemberIx>,
     pending_publish: VecDeque<oneshot::Sender<Result<StreamId, CallError>>>,
@@ -854,6 +899,15 @@ impl CallStats {
     }
 }
 
+/// How often the queue on the lines is read, in milliseconds: the pacer asks for it
+/// every hundred.
+const LINE_EVERY_MS: u64 = 50;
+/// The most units kept for members between two links, and links remembered.
+const MAX_BETWEEN: usize = 64;
+/// The most the queue on the lines reads as (ms). The pacer's cut empties it. From
+/// 400 on a call holds back all it sends, its sound too, and this reading is as late
+/// as the queue is long: it would be silent long after the line is free.
+pub const LINE_READS_AT_MOST_MS: u64 = 350;
 /// While a large frame is being sealed, this many other inputs go between two
 /// slices of it.
 const INPUTS_PER_SLICE: u32 = 16;
@@ -864,6 +918,7 @@ impl CallDriver {
         // Commands since the last slice of a large frame was sealed.
         let mut since = 0;
         let mut ticked = 0;
+        let mut read = 0;
         loop {
             let now = self.ports.clock.now_ms();
             let due = self.core.poll_timeout();
@@ -871,6 +926,13 @@ impl CallDriver {
             if due.is_some_and(|d| d <= now) && now != ticked {
                 ticked = now;
                 self.step(CoreIn::Tick);
+            }
+            if now.saturating_sub(read) >= LINE_EVERY_MS {
+                read = now;
+                let hops = || self.out_links.values().map(|(hop, _)| hop);
+                let queue = hops().filter_map(|hop| hop.queue_ms(now)).max();
+                let through: Vec<f64> = hops().filter_map(|h| h.delivered_bps(now)).collect();
+                self.shared.set_line(queue, through.iter().sum());
             }
             let sealing = self.core.is_sealing();
             if sealing && since >= INPUTS_PER_SLICE {
@@ -900,6 +962,7 @@ impl CallDriver {
             }
         }
         // The call is over: its legs go down, its counters are final.
+        self.shared.set_line(None, 0.0);
         self.step(CoreIn::Ended);
         self.publish_stats();
         let now = self.ports.clock.now_ms();
@@ -1057,6 +1120,15 @@ impl CallDriver {
                 );
                 self.links.insert(m, link);
                 self.link_member.insert(link, m);
+                // What the link before this one took no more goes out on this.
+                let (mine, others) = std::mem::take(&mut self.between)
+                    .into_iter()
+                    .partition::<VecDeque<_>, _>(|(of, _)| *of == m);
+                self.between = others;
+                for (_, mut unit) in mine {
+                    unit.link = link;
+                    let _ = self.tx.try_send(Cmd::Released(unit));
+                }
                 self.step(CoreIn::LinkUp {
                     m,
                     link,
@@ -1087,7 +1159,12 @@ impl CallDriver {
                     self.links.remove(&m);
                 }
                 self.out_links.remove(&link);
-                self.link_member.remove(&link);
+                if let Some(m) = self.link_member.remove(&link) {
+                    if self.left.len() >= MAX_BETWEEN {
+                        self.left.pop_front();
+                    }
+                    self.left.push_back((link, m));
+                }
                 self.step(CoreIn::LinkDown { m, link, cause });
             }
             Cmd::Datagram { link, seq, bytes } => self.step(CoreIn::Media {
@@ -1111,6 +1188,8 @@ impl CallDriver {
                 self.step(CoreIn::Roster(r));
                 self.links.clear();
                 self.link_member.clear();
+                self.left.clear();
+                self.between.clear();
                 for (peer, link) in by_peer {
                     if let Some(n) = self.core.member_ix(&peer) {
                         self.links.insert(n, link);
@@ -1120,7 +1199,7 @@ impl CallDriver {
             }
             Cmd::Attendees(a) => self.step(CoreIn::Attendees(a)),
             Cmd::GroupMoved => self.step(CoreIn::GroupMoved),
-            Cmd::Released(unit) => self.on_released(&unit),
+            Cmd::Released(unit) => self.on_released(unit),
             Cmd::Reach(reply) => {
                 let _ = reply.send(self.core.linked());
             }
@@ -1145,12 +1224,35 @@ impl CallDriver {
     }
 
     /// The hop seal and the send, at the moment the pacer lets a unit go.
-    fn on_released(&mut self, unit: &PaceUnit) {
+    fn on_released(&mut self, mut unit: PaceUnit) {
         let now = self.ports.clock.now_ms();
-        let Some(m) = self.link_member.get(&unit.link).copied() else {
+        let known = self.link_member.get(&unit.link).copied();
+        let left = || self.left.iter().find(|(l, _)| *l == unit.link);
+        let Some(m) = known.or_else(|| left().map(|(_, m)| *m)) else {
             self.shared.bump("call_link_unknown");
             return;
         };
+        // The call has moved to another link of the member meanwhile, or that link
+        // has just closed and the other is not up yet.
+        if known.is_none()
+            || self
+                .out_links
+                .get(&unit.link)
+                .is_none_or(|(_, o)| o.mtu().is_none())
+        {
+            match self.links.get(&m) {
+                Some(link) if *link != unit.link => unit.link = *link,
+                _ => {
+                    if self.between.len() >= MAX_BETWEEN {
+                        self.between.pop_front();
+                        self.shared.bump("call_link_closed");
+                    }
+                    self.between.push_back((m, unit));
+                    return;
+                }
+            }
+        }
+        let unit = &unit;
         let bytes = u64::try_from(unit.wire_bytes).unwrap_or(u64::MAX);
         let plain = u64::try_from(unit.bytes.len()).unwrap_or(u64::MAX);
         let Some((hop, out)) = self.out_links.get_mut(&unit.link) else {
@@ -1237,6 +1339,17 @@ impl CallDriver {
                     let to = self.out_links.get(&link);
                     if to.is_some_and(|(_, out)| out.try_send(&bytes).is_ok()) {
                         self.shared.bump("call_datagrams_asked_for");
+                    }
+                }
+                CoreOut::Report { link, bytes } => {
+                    // One that is refused says nothing the next one doesn't.
+                    if let Some((_, out)) = self.out_links.get(&link) {
+                        let _ = out.try_send(&bytes);
+                    }
+                }
+                CoreOut::Reported { link, report } => {
+                    if let Some((hop, _)) = self.out_links.get_mut(&link) {
+                        hop.reported(now, &report);
                     }
                 }
                 CoreOut::Again { link, seqs } => {

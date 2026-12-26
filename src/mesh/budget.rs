@@ -107,6 +107,21 @@ pub const PROBE_FACTOR: f64 = 1.1;
 /// alone parked the rate at the cap and left the queue where it was (640 ms
 /// draining at 5 % a second in the model, about 13 s).
 pub const DRAIN_MS: f64 = 1_000.0;
+/// A cut leaves sound and control what they took over the last second, times this:
+/// with less, cutting would silence the call it is made for.
+pub const TALK_ROOM: f64 = 1.25;
+/// What the far ends said gets through while the queue stood is good for this long
+/// (ms),
+pub const CAPACITY_GOOD_MS: u64 = 10_000;
+/// and the rate goes back to this share of it as soon as the queue is gone. The
+/// climb by a tenth took a quarter of a minute from the floor.
+pub const BACK_TO_CAPACITY: f64 = 0.85;
+/// From this share of a line's capacity on the rate probes by a hundredth each time
+/// and not by a tenth, for as long as the capacity is good: at the full step it ran
+/// into it every second and a half, and the sound stood in the queue each time.
+pub const NEAR_CAPACITY: f64 = 0.9;
+/// See [`NEAR_CAPACITY`].
+pub const NEAR_PROBE_FACTOR: f64 = 1.01;
 /// `PacerBucket.tla` (`spec`, `FragMax`): bulk is charged in units of at most
 /// this many bits (4 kbit, 500 B), so one transfer never needs more of the
 /// bucket than a unit, and the floor's debt is at most one unit.
@@ -143,8 +158,17 @@ pub struct BudgetCore {
     win_start_ms: u64,
     win_bits: f64,
     win_control: f64,
+    /// Of `win_bits`, those of sound and control.
+    win_talk: f64,
     used_bps: f64,
     control_bps: f64,
+    talk_bps: f64,
+    /// What gets through now, as the far ends of the links count it (bits/s).
+    delivered: Option<f64>,
+    /// The latest of it while a queue stood, and when: the line's capacity.
+    capacity: Option<(u64, f64)>,
+    /// The rate has gone back to it since.
+    back: bool,
     /// The rate when the current window opened, and when the last closed
     /// window opened (what its use is compared against: `R` climbs within a
     /// window, and the window's use lags it).
@@ -182,11 +206,13 @@ impl BudgetCore {
             let span = now_ms.saturating_sub(self.win_start_ms) as f64 / 1_000.0;
             self.used_bps = self.win_bits / span;
             self.control_bps = self.win_control / span;
+            self.talk_bps = self.win_talk / span;
             self.used_against = self.win_rate;
             self.win_rate = self.rate;
             self.win_start_ms = now_ms;
             self.win_bits = 0.0;
             self.win_control = 0.0;
+            self.win_talk = 0.0;
         }
         if let Some(r) = self.rate {
             let dt = now_ms.saturating_sub(self.at_ms) as f64 / 1_000.0;
@@ -219,6 +245,11 @@ impl BudgetCore {
     /// A lift also clears the bulk floor's debt (`PacerBucket.tla`,
     /// `FreshBudgetClean`): the debt was frozen across the lift and stalled
     /// bulk when a budget next came into force.
+    ///
+    /// 47.9 — where the far ends count what gets through ([`Self::delivered`]) a
+    /// cut is made from that, not from the reading's slope, which is as late as the
+    /// queue is long: cut after cut fell to the floor. And with the queue gone the
+    /// rate goes back to near what got through ([`BACK_TO_CAPACITY`]).
     pub fn observe(&mut self, now_ms: u64, backlog_ms: Option<u64>) {
         self.refill(now_ms);
         let b = backlog_ms.unwrap_or(0);
@@ -258,14 +289,11 @@ impl BudgetCore {
                 now_ms.saturating_sub(t) >= b.clamp(MD_EVERY_MS, MD_SPACING_MAX_MS)
             });
             if due {
-                let from = self.rate.unwrap_or_else(|| use_now.max(MIN_BPS));
-                let cut = self
-                    .delivered_estimate(use_now)
-                    .map_or(from * MD_FACTOR, |d| {
-                        d * CUT_TO_DELIVERED - b as f64 * d / DRAIN_MS
-                    })
-                    .min(from)
-                    .max(MIN_BPS);
+                if let Some(d) = self.delivered {
+                    self.capacity = Some((now_ms, d));
+                    self.back = false;
+                }
+                let cut = self.cut_to(b, use_now);
                 // A cut that would not lower the rate is no cut: nothing
                 // changes and its time is not stamped.
                 if self.rate.is_none_or(|r| cut < r) {
@@ -281,6 +309,7 @@ impl BudgetCore {
             }
         } else if b < AI_BELOW_MS {
             let since = *self.clear_since.get_or_insert(now_ms);
+            let capacity = self.back_to_capacity(now_ms);
             if let Some(r) = self.rate {
                 let clear_for = now_ms.saturating_sub(since);
                 let unused = self
@@ -300,17 +329,60 @@ impl BudgetCore {
                         .last_probe_ms
                         .is_none_or(|t| now_ms.saturating_sub(t) >= PROBE_AFTER_MS)
                     {
-                        self.rate = Some(r * PROBE_FACTOR);
+                        let near = capacity.is_some_and(|(_, c)| r >= c * NEAR_CAPACITY);
+                        let by = if near {
+                            NEAR_PROBE_FACTOR
+                        } else {
+                            PROBE_FACTOR
+                        };
+                        self.rate = Some(r * by);
                         self.last_probe_ms = Some(now_ms);
                     }
                 } else {
-                    self.rate = Some(r + (r / AI_DIVISOR).max(AI_FLOOR_BPS));
+                    let near = capacity.is_some_and(|(_, c)| r >= c * NEAR_CAPACITY);
+                    if !near {
+                        self.rate = Some(r + (r / AI_DIVISOR).max(AI_FLOOR_BPS));
+                    }
                 }
             }
         } else {
             self.clear_since = None;
         }
         self.apply_ceiling();
+    }
+
+    /// The rate a cut goes to, at a reading of `b` ms and a use of `use_now`.
+    fn cut_to(&self, b: u64, use_now: f64) -> f64 {
+        let from = self.rate.unwrap_or_else(|| use_now.max(MIN_BPS));
+        let talk = self.delivered.map_or(0.0, |_| self.talk_bps * TALK_ROOM);
+        self.delivered
+            .or_else(|| self.delivered_estimate(use_now))
+            .map_or(from * MD_FACTOR, |d| {
+                d * CUT_TO_DELIVERED - b as f64 * d / DRAIN_MS
+            })
+            .min(from)
+            .max(MIN_BPS.max(talk))
+    }
+
+    /// With the queue gone: go back to near what got through while it stood, once.
+    /// The line's capacity, while it is good.
+    fn back_to_capacity(&mut self, now_ms: u64) -> Option<(u64, f64)> {
+        self.capacity = self
+            .capacity
+            .filter(|(at, _)| now_ms.saturating_sub(*at) <= CAPACITY_GOOD_MS);
+        if let (Some(r), Some((_, c)), false) = (self.rate, self.capacity, self.back) {
+            self.back = true;
+            if r < c * BACK_TO_CAPACITY {
+                self.rate = Some(c * BACK_TO_CAPACITY);
+                self.last_probe_ms = Some(now_ms);
+            }
+        }
+        self.capacity
+    }
+
+    /// What gets through to the far ends now (bits/s), where they count it.
+    pub fn set_delivered(&mut self, bps: Option<f64>) {
+        self.delivered = bps.filter(|b| b.is_finite() && *b > 0.0);
     }
 
     /// Hold `R` at or under the carrier's claimed rate, and in force whenever
@@ -399,6 +471,9 @@ impl BudgetCore {
             self.total_bits += bits;
             if class == Class::Control {
                 self.win_control += bits;
+            }
+            if matches!(class, Class::Control | Class::Audio) {
+                self.win_talk += bits;
             }
         }
         ok

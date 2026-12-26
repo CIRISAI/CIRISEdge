@@ -46,8 +46,27 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   - Video with no known limit of the line goes out at 16 KB a millisecond after the first 64 KB, and a unit
     counts for 2 KB at least. A call's sound goes before it. The queue a call's packets arrive in holds an
     eighth of a second at that rate.
-  - Over a direct path the socket is asked to hold 4 MB (leviculum#135): Windows gives 64 KB by itself, four
+  - Over a direct path the socket is asked to hold 4 MB of what comes (leviculum#135): Windows gives 64 KB by itself, four
     milliseconds of a large picture.
+- **A call fits itself to its line** (CIRISServer#1130). The rate control read the age of what the link layer
+  holds, and that says nothing while no rate is set; a rate was set only once it said something. So on real
+  lines it never came into force, no `TargetBitrate` was ever sent, and on an uplink of 10 Mbit/s a picture of 21
+  left 9% of the sound, three seconds late. The receiver says now when it got what, four to twenty times a
+  second; the sender reads the queue off the delay, wherever it stands: in the kernel, in a router, on the
+  other side of a server. Loss of over a tenth counts as a full line. From 100 ms of queue on the target goes
+  out, taken from what gets through, and the sound goes past the picture. In a test at twice what the line
+  carries the target comes after half a second, and from then on every sound and every picture arrives. With an
+  older node at the other end, what a full queue here refuses says it instead. `call::parts::Report`,
+  `EgressPort::delivered_bps`, `BudgetCore::set_delivered`.
+- **A letter that is told to be held is kept until its recipient has it** (CIRISServer#1130). A mail node that
+  passed an envelope on told the sender it was held and kept no copy: what the recipient then refused, for its
+  rate, was gone. And held mail went out again only on a new link, so a device that came back to 32 letters and
+  took 20 got the rest the next time it connected. Each is kept until it is acknowledged now, and goes out
+  again after 5 s and then in doubling gaps up to 80. A recipient's box holds 128 and 1 MiB (it was 32 and
+  256 KiB); where it is full of what is under way the sender is told `RateLimited` and keeps his own. Counter:
+  `mesh_mail_recipient_busy`.
+- **A packet for a link that has just closed goes out on the next one**: a call that moved to its direct path at
+  that moment lost it.
 - **A receiver no longer leaves its only source when a camera is switched off.** The pause was read as the
   source's silence if the last chunk before it had come out of turn, as one that was repeated does.
 - **A rate limit that is gone is told**: `CallEvent::TargetBitrate { bps: u64::MAX }`. A call that had to go down

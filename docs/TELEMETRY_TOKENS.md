@@ -518,6 +518,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_mail_out_waiting` | `src/mesh/mailbox.rs` |
 | `mesh_mail_outstanding_full` | `src/mesh/mailbox.rs` |
 | `mesh_mail_rate_limited` | `src/mesh/mailbox.rs` |
+| `mesh_mail_recipient_busy` | `src/mesh/mailbox.rs` |
 | `mesh_mail_recipient_full` | `src/mesh/mailbox.rs` |
 | `mesh_mail_recipient_two_links` | `src/mesh/mailbox.rs` |
 | `mesh_mail_recipients_truncated` | `src/mesh/mailbox.rs` |
@@ -1145,4 +1146,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1136 tokens.
+1137 tokens.

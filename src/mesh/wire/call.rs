@@ -1085,6 +1085,19 @@ impl CallWire {
         own + self.call().map_or(0, |c| c.count(token))
     }
 
+    /// How long the running call's media stands in queues on its way out
+    /// ([`Call::line_queue_ms`]).
+    #[must_use]
+    pub fn line_queue_ms(&self) -> Option<u64> {
+        self.call()?.line_queue_ms()
+    }
+
+    /// What gets through of it to the others ([`Call::line_through_bps`]).
+    #[must_use]
+    pub fn line_through_bps(&self) -> Option<f64> {
+        self.call()?.line_through_bps()
+    }
+
     /// Every counter of the running call (driver, core, pipelines).
     #[must_use]
     pub fn call_counters(&self) -> BTreeMap<&'static str, u64> {

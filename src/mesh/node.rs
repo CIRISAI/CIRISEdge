@@ -1569,7 +1569,10 @@ impl Mesh {
                 sh: Arc::clone(&sh),
             });
             let (ptask, phandle) = PacerTask::with_gate(
-                Arc::new(LayerEgress(layer.clone())),
+                Arc::new(LayerEgress {
+                    sh: Arc::clone(&sh),
+                    refused: AtomicU64::new(0),
+                }),
                 sink,
                 Some(gate.clone()),
                 Some(done_tx),
@@ -3249,14 +3252,41 @@ fn count_egress_lost(sh: &Shared, seen: &mut EgressLost) {
     *seen = now;
 }
 
-/// The pacer task's egress port: the layer's age reading. The levers are NOT
-/// pushed from here: the per-link pacers push the node's one set
+/// The pacer task's egress port: how far behind the way out is. The levers are
+/// NOT pushed from here: the per-link pacers push the node's one set
 /// (`pace_loop`), so two pacers never fight over `set_egress`.
-struct LayerEgress(Arc<dyn LinkLayer>);
+///
+/// The layer's own age says nothing while no rate is set, and a rate was set only
+/// once it said something: a call on a line too narrow for it was never told
+/// (CIRISServer#1130). So the call's far ends say it ([`CallWire::line_queue_ms`]);
+/// and where they are too old to, media that a full queue refused does.
+struct LayerEgress {
+    sh: Arc<Shared>,
+    /// Media refused so far.
+    refused: AtomicU64,
+}
+
+/// What refused media reads as (ms): over the budget's bound.
+const REFUSED_READS_MS: u64 = super::budget::MD_ABOVE_MS + 50;
 
 impl EgressPort for LayerEgress {
     fn egress_age_ms(&self) -> Option<u64> {
-        self.0.egress_age_ms()
+        let lost = self.sh.layer.egress_lost();
+        let refused = lost.refused_audio + lost.refused_video;
+        let more = refused > self.refused.swap(refused, Ordering::Relaxed);
+        let line = self.sh.call.get().and_then(|c| c.line_queue_ms());
+        [
+            self.sh.layer.egress_age_ms(),
+            line,
+            more.then_some(REFUSED_READS_MS),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    }
+
+    fn delivered_bps(&self) -> Option<f64> {
+        self.sh.call.get()?.line_through_bps()
     }
 }
 

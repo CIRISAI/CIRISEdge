@@ -264,6 +264,21 @@ impl HopLink {
         whole + whole.div_ceil(per) * (WIRE_FIXED_OVERHEAD + PART_OVERHEAD)
     }
 
+    /// The far end says what came of what was sent here.
+    pub fn reported(&mut self, now_ms: u64, r: &super::parts::Report) {
+        self.sent.reported(now_ms, r);
+    }
+
+    /// What the queues on the way read as ([`Sent::queue_ms`]).
+    pub fn queue_ms(&self, now_ms: u64) -> Option<u64> {
+        self.sent.queue_ms(now_ms)
+    }
+
+    /// What gets through to the far end now (bits/s), as far as it reports.
+    pub fn delivered_bps(&self, now_ms: u64) -> Option<f64> {
+        self.sent.delivered_bps(now_ms)
+    }
+
     /// Send again what the far end asks for. How many went, and how many were
     /// held back, for a line that loses so much is full.
     pub fn send_again(&mut self, now_ms: u64, seqs: &[u32], out: &dyn MediaOut) -> (usize, usize) {

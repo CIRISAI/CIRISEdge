@@ -20,14 +20,24 @@ Between two devices on one machine a 4K call runs both ways at once, 30 pictures
 2 MB each second, and nothing is missing: the sound is 10 ms late at most (#1251, #1247, CIRISServer#1123).
 All in the call need this release for it; with an older one among them pictures stay under 1 MB.
 
+**On a narrow line** a call used to fall apart: what a picture had too much stood in queues that Edge could
+not see, in the computer's network buffer and in the router, with the sound behind it. The other end says
+now what arrives when, and from a tenth of a second of queue on the camera is told to send less. The sound
+goes first. When the line is free again the call goes back to its full sharpness (CIRISServer#1130).
+
 **A picture that is lost for good** no longer stays broken. Whoever misses it says so, and the camera at the
-other end makes a fresh one. And a call whose line was full for a moment comes back to its full sharpness.
+other end makes a fresh one.
 
 **A joiner that is being let in** no longer gives up after twenty seconds. While somebody in the call is
 reached it waits on, a minute at most (#1249, CIRISServer#1121).
 
 **A new group is there at once.** Its invitations and keys were more letters than a link took in a minute, and
 the rest waited for the next: six groups in a row took up to 75 seconds (CIRISServer#1121).
+
+**No letter is lost on the way.** A server that passed a letter on and was told "not now" by the recipient had
+kept no copy, and a device that came back to many waiting letters got some of them only the next time it
+connected. The server keeps each one until it has arrived, and tries again within seconds
+(CIRISServer#1130). This matters most while some devices still have the older version.
 
 **A line that becomes slower.** The sound of a call no longer stops for good when the line's delay grows,
 as from Wi-Fi to a mobile line (#1244).
