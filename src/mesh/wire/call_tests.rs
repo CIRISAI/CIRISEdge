@@ -525,26 +525,30 @@ async fn two_members_hear_each_other_over_real_links() {
     );
 }
 
-/// A lost datagram is never resent and the hop resyncs past it: the next chunk
-/// opens, and the window gives up on the lost one by its deadline.
+/// A lost datagram comes again, the first of a call too. With a node of 47.8.0 it
+/// never does, and the hop resyncs past it: the next chunk opens, and the window
+/// gives up on the lost one by its deadline.
 #[tokio::test(start_paused = true)]
-async fn a_lost_datagram_is_never_resent_and_the_hop_resyncs_past_it() {
-    let mut w = World::new(&["alice", "bob"]).await;
-    w.connect(0, 1).await;
-    w.join_all().await;
-    let sa = w.publish(0).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let (a, b) = (w.nodes[0].hash, w.nodes[1].hash);
-    w.net.lose_next_datagrams(a, b, 1);
-    w.talk(0, sa, "m", 6).await;
-    tokio::time::sleep(Duration::from_millis(900)).await;
-    let heard = texts(&drain(&w.nodes[1].wire).await);
-    assert_eq!(
-        heard,
-        series("m", 1..6),
-        "the first chunk was lost, the rest opened"
-    );
-    assert_eq!(w.nodes[1].wire.count("av_hop_open_failed"), 0);
+async fn a_lost_datagram_comes_again_and_from_an_older_node_never_does() {
+    for older in [false, true] {
+        let mut w = World::new(&["alice", "bob"]).await;
+        w.older.store(older, Ordering::Relaxed);
+        w.connect(0, 1).await;
+        w.join_all().await;
+        let sa = w.publish(0).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (a, b) = (w.nodes[0].hash, w.nodes[1].hash);
+        w.net.lose_next_datagrams(a, b, 1);
+        w.talk(0, sa, "m", 6).await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let heard = texts(&drain(&w.nodes[1].wire).await);
+        assert_eq!(
+            heard,
+            series("m", usize::from(older)..6),
+            "older {older}: the first chunk was lost, the rest opened"
+        );
+        assert_eq!(w.nodes[1].wire.count("av_hop_open_failed"), 0);
+    }
 }
 
 /// A member cannot forge another member's stream through a relay: carol holds
@@ -2175,30 +2179,35 @@ async fn a_rejoiner_who_only_listens_hears_within_one_reannounce() {
     all_hear(&w, 1, sb, "after").await;
 }
 
-/// The hop counter goes on from call to call on one link, one for each datagram
-/// the link carried, and the far end keeps hearing.
+/// The hop counter goes on from call to call on one link, and the far end keeps
+/// hearing. With a node of 47.8.0 it is one for each datagram the link carried, for
+/// that one works it out from their numbers.
 #[tokio::test(start_paused = true)]
 async fn the_hop_counter_is_the_links_and_outlives_a_call() {
-    let mut w = World::new(&["alice", "bob"]).await;
-    w.connect(0, 1).await;
-    w.join_all().await;
-    let sent = |w: &World| {
-        let g = lock(&w.nodes[0].wire.shared.state);
-        let rec = g.links.values().next().unwrap();
-        let hop = HopLink::on_counter(CallHopKey::from_bytes([0; 32]), [0; 16], rec.hop.clone());
-        (hop.next_seq(), rec.media.counters().sent)
-    };
-    let mut before = 0;
-    for round in 0..3 {
-        let sa = w.publish(0).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        all_hear(&w, 0, sa, &format!("round-{round}")).await;
-        let (hop, link) = sent(&w);
-        assert!(hop >= before + 6, "round {round}: {hop} after {before}");
-        assert_eq!(hop, link, "one counter for each datagram the link carried");
-        before = hop;
-        w.nodes[0].wire.end_call().unwrap();
-        w.nodes[0].wire.join(w.spec(0)).await.unwrap();
+    for older in [false, true] {
+        let mut w = World::new(&["alice", "bob"]).await;
+        w.older.store(older, Ordering::Relaxed);
+        w.connect(0, 1).await;
+        w.join_all().await;
+        let sent = |w: &World| {
+            let g = lock(&w.nodes[0].wire.shared.state);
+            let rec = g.links.values().next().unwrap();
+            let key = CallHopKey::from_bytes([0; 32]);
+            let hop = HopLink::on_counter(key, [0; 16], rec.hop.clone());
+            (hop.next_seq(), rec.media.counters().sent)
+        };
+        let mut before = 0;
+        for round in 0..3 {
+            let sa = w.publish(0).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            all_hear(&w, 0, sa, &format!("round-{round}")).await;
+            let (hop, link) = sent(&w);
+            assert!(hop >= before + 6, "round {round}: {hop} after {before}");
+            assert!(hop == link || !older, "{hop} counters for {link} datagrams");
+            before = hop;
+            w.nodes[0].wire.end_call().unwrap();
+            w.nodes[0].wire.join(w.spec(0)).await.unwrap();
+        }
     }
 }
 
