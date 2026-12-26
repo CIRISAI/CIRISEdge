@@ -22,8 +22,11 @@ All in the call need this release for it; with an older one among them pictures 
 
 **On a narrow line** a call used to fall apart: what a picture had too much stood in queues that Edge could
 not see, in the computer's network buffer and in the router, with the sound behind it. The other end says
-now what arrives when, and from a tenth of a second of queue on the camera is told to send less. The sound
-goes first. When the line is free again the call goes back to its full sharpness (CIRISServer#1130).
+now what arrives when; when a queue stays on the line the camera is told to send less, and its number leaves
+out what the device passes on for others in the call. The sound goes first and never waits for the picture.
+After a jam the picture is back as soon as the line is: what has grown too old is dropped, not sent. Then the
+call feels its way back to its full sharpness (CIRISServer#1130). A picture that is far too large for the line
+when a call begins can still cost about a second of sound.
 
 **A picture that is lost for good** no longer stays broken. Whoever misses it says so, and the camera at the
 other end makes a fresh one.
