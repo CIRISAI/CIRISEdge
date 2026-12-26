@@ -246,7 +246,7 @@ impl BudgetCore {
     /// `FreshBudgetClean`): the debt was frozen across the lift and stalled
     /// bulk when a budget next came into force.
     ///
-    /// 47.9 — where the far ends count what gets through ([`Self::delivered`]) a
+    /// 47.9 — where the far ends count what gets through ([`Self::set_delivered`]) a
     /// cut is made from that, not from the reading's slope, which is as late as the
     /// queue is long: cut after cut fell to the floor. And with the queue gone the
     /// rate goes back to near what got through ([`BACK_TO_CAPACITY`]).
