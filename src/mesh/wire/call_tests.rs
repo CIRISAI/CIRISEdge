@@ -3058,6 +3058,129 @@ async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
     }
 }
 
+/// Four with a voice and a picture each, all linked to each other, each with one uplink
+/// for all it sends, on which the pictures do not all fit. Would catch: a listener who is thrown out of a stream, or
+/// refused it, for want of room for its picture, and with it loses the sound of that
+/// speaker to the end of the call (CIRISEdge#1256).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn where_not_every_picture_fits_nobody_loses_a_voice() {
+    let from_env = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().unwrap());
+    let seconds = from_env("SECONDS", 24);
+    // Three copies of a picture of 2.4 Mbit/s and of a voice are some 9.
+    let (up, wants) = (from_env("UP", 5_000_000), from_env("WANTS", 2_400_000));
+    let names = ["alice", "bob", "carol", "dave"];
+    let mut w = World::new(&names).await;
+    for a in 0..4 {
+        for b in a + 1..4 {
+            w.connect(a, b).await;
+        }
+    }
+    for a in &w.nodes {
+        for b in &w.nodes {
+            let model = crate::mesh::link::mem::DatagramModel {
+                mtu: 1_323,
+                delay_ms: 10..=10,
+                rate_bps: Some(up),
+                uplink: true,
+                overhead: 97,
+                max_age_ms: 8_000,
+                ..Default::default()
+            };
+            if a.hash != b.hash {
+                w.net.set_datagram_model(a.hash, b.hash, model);
+            }
+        }
+    }
+    w.hear_the_line();
+    w.join_all().await;
+    let mut streams = Vec::new();
+    for n in &w.nodes {
+        let codecs = CodecMap::new([CodecToken::H264, CodecToken::Opus]).unwrap();
+        let made = n
+            .wire
+            .publish_track(codecs, Framing::Fragments, StreamKind::Media)
+            .await;
+        streams.push(made.unwrap());
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let start = w.nodes[0].clock.now_ms();
+    let hears: Vec<_> = w
+        .nodes
+        .iter()
+        .map(|n| {
+            let (wire, streams) = (n.wire.clone(), streams.clone());
+            tokio::spawn(async move {
+                // Of each speaker, in each four seconds: sounds and pictures.
+                let mut came = vec![vec![(0u32, 0u32); usize::try_from(seconds / 4).unwrap()]; 4];
+                while let Ok(Some(f)) =
+                    tokio::time::timeout(Duration::from_secs(3), wire.next_call_frame()).await
+                {
+                    let of = streams.iter().position(|v| *v == f.stream).unwrap();
+                    let at = f.source_ms.saturating_sub(start) / 4_000;
+                    if let Some(n) = came[of].get_mut(usize::try_from(at).unwrap()) {
+                        if f.codec == CodecClass::Opaque {
+                            n.0 += 1;
+                        } else {
+                            n.1 += 1;
+                        }
+                    }
+                }
+                came
+            })
+        })
+        .collect();
+    // Each picture would like 2.4 Mbit/s, and is made as large as its node is told.
+    let mut bps = [wants; 4];
+    for i in 0..seconds * 30 {
+        for (n, node) in w.nodes.iter().enumerate() {
+            for e in call_events(&events_of(&node.wire).await) {
+                if let CallEvent::TargetBitrate { bps: t } = e {
+                    bps[n] = (*t).min(wants);
+                }
+            }
+            for (codec, bytes) in [
+                (CodecClass::TemporalLayered, bps[n] / 8 / 30),
+                (CodecClass::Opaque, 80),
+            ] {
+                let frame = MediaFrame {
+                    codec,
+                    layer: Layer::BASE,
+                    bytes: vec![7; usize::try_from(bytes).unwrap()],
+                    capture_ms: node.clock.now_ms(),
+                };
+                let _ = node.wire.push_media(streams[n], frame);
+            }
+        }
+        let wait = (start + (i + 1) * 100 / 3).saturating_sub(w.nodes[0].clock.now_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    let mut came = Vec::new();
+    for h in hears {
+        came.push(h.await.unwrap());
+    }
+    let counts: Vec<_> = w.nodes.iter().map(|n| n.wire.call_counters()).collect();
+    let mut all = String::new();
+    for (l, came) in came.iter().enumerate() {
+        for (s, came) in came.iter().enumerate().filter(|(s, _)| *s != l) {
+            let line = format!("{} of {}: {came:?}\n", names[l], names[s]);
+            all.push_str(&line);
+        }
+    }
+    all.push_str(&format!("{counts:?}"));
+    println!("{all}");
+    for (l, came) in came.iter().enumerate() {
+        for (s, came) in came.iter().enumerate().filter(|(s, _)| *s != l) {
+            // Of 120 sounds in each four seconds.
+            assert!(
+                came[1..].iter().all(|(sounds, _)| *sounds >= 100),
+                "{} of {}; {all}",
+                names[l],
+                names[s]
+            );
+        }
+    }
+}
+
 /// A line at home that somebody else takes most of for a while. Would catch: a call
 /// that has seconds of its picture on the way when that happens, and one that stays
 /// small afterwards (CIRISServer#1130).

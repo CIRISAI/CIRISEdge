@@ -57,6 +57,9 @@ pub struct DatagramModel {
     pub drops: bool,
     /// What each datagram costs on top of its bytes, with a rate.
     pub overhead: usize,
+    /// The rate is the sender's uplink: all it sends to anybody goes one after the
+    /// other through that.
+    pub uplink: bool,
 }
 
 impl Default for DatagramModel {
@@ -72,6 +75,7 @@ impl Default for DatagramModel {
             max_age_ms: 800,
             drops: false,
             overhead: 0,
+            uplink: false,
         }
     }
 }
@@ -215,6 +219,8 @@ pub(super) struct DgState {
     next_seq: HashMap<Key, u32>,
     windows: HashMap<Key, Window>,
     send_index: u64,
+    /// When each node's uplink is free again ([`DatagramModel::uplink`]).
+    uplinks: HashMap<Dest, Instant>,
 }
 
 /// FNV-1a over the seed and both ends: a stable per-direction seed.
@@ -236,6 +242,7 @@ impl DgState {
             next_seq: HashMap::new(),
             windows: HashMap::new(),
             send_index: 0,
+            uplinks: HashMap::new(),
         }
     }
 
@@ -294,9 +301,11 @@ pub(super) fn send(
     let mut base = now;
     let mut dropped = false;
     {
+        let of_all = dg.uplinks.get(&from_key.0).copied();
         let d = dg.dir(from_key.0, to_key.0);
         if let Some(rate) = d.model.rate_bps.filter(|r| *r > 0) {
-            let free = d.tx_free.map_or(now, |f| f.max(now));
+            let until = if d.model.uplink { of_all } else { d.tx_free };
+            let free = until.map_or(now, |f| f.max(now));
             let wait = free.saturating_duration_since(now);
             dropped = wait > Duration::from_millis(d.model.max_age_ms);
             if dropped && !d.model.drops {
@@ -310,8 +319,12 @@ pub(super) fn send(
                     .saturating_mul(8);
                 let micros = bits.saturating_mul(1_000_000) / rate;
                 let done = free + Duration::from_micros(micros);
-                d.tx_free = Some(done);
                 base = done;
+                if d.model.uplink {
+                    dg.uplinks.insert(from_key.0, done);
+                } else {
+                    d.tx_free = Some(done);
+                }
             }
         }
     }
