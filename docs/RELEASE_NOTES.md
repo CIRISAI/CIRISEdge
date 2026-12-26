@@ -8,7 +8,7 @@ call; two people with a second device could meet it as well. The member second i
 seconds for the first one's decision, which can take six seconds to make and more to arrive. A device
 says now that it begins, on the call's own links; the others wait for it, and one that has begun as well
 gives way (#1245, CIRISServer#1120). The same holds when somebody leaves. Every device in the call needs this
-release for it: with an older one among them some may still hear nobody when several join at the same moment.
+release for it: with two older ones among four, some heard nobody in each of three tries.
 
 **Rooms of five and more** are read in a fraction of the time, with persist v63.6.0 (CIRISServer#1121).
 
@@ -26,7 +26,7 @@ not see, in the computer's network buffer and in the router, with the sound behi
 much of a picture out as the line takes, the other end says what arrives when, and the camera is told how much
 to send. The sound goes first and never waits. In our tests a call that begins with four times what the line
 carries loses no sound, and when somebody else takes most of the line for a while the picture is whole again
-within a second or two. When the line is free the call goes back to its full sharpness (CIRISServer#1130).
+within three seconds. When the line is free the call goes back to its full sharpness (CIRISServer#1130).
 
 **Where not even the voices fit**, single sounds are left out and the rest comes in time. Four people who
 only talk need about 1.2 Mbit/s up each (#1259), three about 0.8.

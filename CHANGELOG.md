@@ -68,7 +68,9 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
     is back so is the rate it had.
   - The target is what the app may produce, sound and pictures together: what this node passes on for others is
     taken off, and the rest divided by the copies it sends of its own picture. It was the whole line's.
-    It is told when it rises by a tenth or falls by three hundredths.
+    What seals, signatures and framing cost beside it is taken off too, an eighth of a picture: an encoder that
+    did as it was told was over the line for good. It is told when it rises by a tenth or falls by three
+    hundredths.
   - What has grown too old drops out of the pacer at once, and with it what nearly has: the pacer paid for each
     such piece out of what the jam had left it, up to half a minute without a picture on a free line, and a
     queue as long as pictures are good for sent a part of each and none whole.
@@ -81,7 +83,8 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
     of a sound that nobody waits for by then. How much may be sent again at once goes by what was sent in the
     last second.
   - Where not even the sound fits, one here and one there is left out and the rest is in time: a quarter of a
-    second of sound may be on the way, and no more. Counter: `call_sound_over`.
+    second of sound may be on the way, and no more. Counter: `call_sound_over`. The tree is not told of it: it
+    would throw out whole listeners, who then hear nothing of a speaker to the end of the call.
   - With an older node at the other end, what a full queue here refuses says it instead of a report.
 - **A member that passes on for others may have a clock that is off.** It took the speaker's time for its own: with
   its clock 0.4 s ahead it threw away all sound it should have passed on, and all pictures from 0.8 s.

@@ -58,7 +58,8 @@ use super::types::{
     CallId, CodecClass, Layer, LayerPolicy, MemberIx, ReceivedFrame, RoomRef, StreamId,
 };
 use super::wire::{
-    decode, encode, CallFrame, Carries, PictureMissing, BASE_FRAME_BUDGET, LARGE_FRAME_BUDGET,
+    decode, encode, CallFrame, Carries, PictureMissing, BASE_FRAME_BUDGET, CHUNK_OVERHEAD,
+    LARGE_FRAME_BUDGET, TAG_LEN,
 };
 use crate::store_port::PeerRef;
 
@@ -69,6 +70,9 @@ pub const CHUNK_MS: f64 = 10.0;
 /// What is passed on for others is counted over at least this long (ms), and an own
 /// picture was sent of late if it was within it.
 const PASSED_OVER_MS: u64 = 1_000;
+/// Where less than this of what went out was media it was sound alone, and no measure for
+/// a picture that starts. In the small pieces an older node needs it is half.
+const MEDIA_SHARE_LEAST: f64 = 0.4;
 /// The least time between two words that a picture of one stream did not come.
 const PICTURE_MISSING_EVERY_MS: u64 = 500;
 /// The media bytes sealed in one go, some half a millisecond of work.
@@ -963,6 +967,10 @@ pub struct CallCore {
     passed_bits: u64,
     passed_since: u64,
     passed_bps: f64,
+    /// Bytes of media that were sent since then and what they cost on the wire, and the
+    /// one over the other before.
+    sent_of: (u64, u64),
+    media_share: f64,
     /// The largest frame, as last told to the host.
     frame_most: Option<usize>,
     links: BTreeMap<MemberIx, LinkId>,
@@ -1037,6 +1045,8 @@ impl CallCore {
             passed_bits: 0,
             passed_since: 0,
             passed_bps: 0.0,
+            sent_of: (0, 0),
+            media_share: 1.0,
             frame_most: None,
             tree: RoomTree::new(
                 TreeConfig {
@@ -1975,6 +1985,9 @@ impl CallCore {
                 self.feed_tree(now_ms, TreeIn::Leg { m, queue_ms, busy }, out);
             }
             CoreIn::EgressSent { to, bytes, plain } => {
+                let around = (CHUNK_OVERHEAD - TAG_LEN) as u64;
+                self.sent_of.0 += plain.saturating_sub(around);
+                self.sent_of.1 += bytes;
                 if let Some(leg) = self.legs.get_mut(&to) {
                     leg.tx_total = leg.tx_total.saturating_add(plain);
                 }
@@ -1996,8 +2009,10 @@ impl CallCore {
     }
 
     /// What the app may produce, where the line leaves media `media_bps`: less what
-    /// this node passes on for others, and one part of the rest for each copy it sends
-    /// of its own.
+    /// this node passes on for others, one part of the rest for each copy it sends of
+    /// its own, and of that what is left beside all that carries it: seals, signatures
+    /// and each datagram's framing are an eighth of a picture, and an encoder that is
+    /// told the whole is that much over the line for good.
     #[allow(clippy::cast_precision_loss)] // bits of a second or two
     fn own_share(&mut self, now_ms: u64, media_bps: f64) -> f64 {
         let ms = now_ms.saturating_sub(self.passed_since);
@@ -2005,6 +2020,11 @@ impl CallCore {
             self.passed_bps = self.passed_bits as f64 * 1_000.0 / ms as f64;
             self.passed_bits = 0;
             self.passed_since = now_ms;
+            let (media, wire) = std::mem::take(&mut self.sent_of);
+            let share = media as f64 / wire.max(1) as f64;
+            if share >= MEDIA_SHARE_LEAST {
+                self.media_share = share.min(1.0);
+            }
         }
         let copies = if self
             .copies_ms
@@ -2014,7 +2034,7 @@ impl CallCore {
         } else {
             1
         };
-        (media_bps - self.passed_bps).max(0.0) / copies as f64
+        (media_bps - self.passed_bps).max(0.0) / copies as f64 * self.media_share
     }
 
     #[allow(clippy::cast_precision_loss)]

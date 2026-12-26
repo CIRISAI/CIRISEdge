@@ -46,7 +46,7 @@ use super::port::{
 use super::recv::{FrameQueue, LinkRx};
 use super::send::MediaFrame;
 use super::types::{CallId, Class, LayerPolicy, MemberIx, ReceivedFrame, StreamId};
-use crate::mesh::budget::LineReading;
+use crate::mesh::budget::{LineReading, LINE_FULL_MS};
 use crate::mesh::pace::{Spread, VIDEO_FRESH_MS};
 use crate::store_port::PeerRef;
 
@@ -921,6 +921,8 @@ const LOOK_AGAIN_MS: u64 = 20;
 /// Pieces wait for room in earnest once some have waited for this long without a
 /// break, in milliseconds: a large picture waits a moment on any line.
 const WAITS_MS: u64 = 300;
+/// So short a time without one is no break: all that waited may just have been let go.
+const WAITS_BREAK_MS: u64 = 100;
 
 const _: () = assert!(2 * VIDEO_FRESH_MS == super::send::VIDEO_DEADLINE_MS);
 
@@ -929,8 +931,12 @@ const _: () = assert!(2 * VIDEO_FRESH_MS == super::send::VIDEO_DEADLINE_MS);
 #[derive(Default)]
 struct Held {
     units: VecDeque<(u64, PaceUnit)>,
-    /// Since when there is always one.
+    /// Since when there is always one, but for [`WAITS_BREAK_MS`].
     since_ms: u64,
+    /// When there last was one.
+    last_ms: u64,
+    /// When one was last given up for want of room, and how long it had waited.
+    gave_up: Option<(u64, u64)>,
     /// Those that are good until then or less are dropped, as the pacer does it
     /// ([`VIDEO_FRESH_MS`]).
     from_ms: u64,
@@ -941,9 +947,10 @@ struct Held {
 
 impl Held {
     fn push(&mut self, now_ms: u64, unit: PaceUnit) {
-        if self.units.is_empty() {
+        if self.units.is_empty() && now_ms.saturating_sub(self.last_ms) > WAITS_BREAK_MS {
             self.since_ms = now_ms;
         }
+        self.last_ms = now_ms;
         self.units.push_back((now_ms, unit));
     }
 
@@ -954,7 +961,16 @@ impl Held {
             self.since_ms = now_ms;
             return line;
         }
-        if let Some((at, _)) = self.units.front() {
+        // What was given up says it by itself: the bound keeps the queue on the line
+        // short, and with what waited thrown away nothing else would. The encoder was
+        // told nothing and sent four times what the line takes.
+        let gave_up = self
+            .gave_up
+            .filter(|(at, _)| now_ms.saturating_sub(*at) < WAITS_MS);
+        if let Some((_, waited)) = gave_up {
+            line.now_ms += waited;
+            line.queue_ms += waited;
+        } else if let Some((at, _)) = self.units.front() {
             let waits = now_ms.saturating_sub(*at);
             line.now_ms += waits;
             if now_ms.saturating_sub(self.since_ms) >= WAITS_MS {
@@ -1329,9 +1345,10 @@ impl CallDriver {
         if unit.class == Class::Audio {
             let hop = self.out_links.get(&unit.link).map(|(hop, _)| hop);
             if hop.is_some_and(|hop| !hop.room_for_sound(now)) {
+                // The tree is not told: it takes a drop for an uplink that has promised
+                // too much, and throws out whole listeners, who then hear nothing of
+                // this speaker to the end of the call. All a little thinner is better.
                 self.shared.bump("call_sound_over");
-                let bytes = u64::try_from(unit.wire_bytes).unwrap_or(u64::MAX);
-                self.step(CoreIn::EgressDropped { bytes });
                 return;
             }
         }
@@ -1381,10 +1398,15 @@ impl CallDriver {
                 if !goes {
                     break;
                 }
-                let Some((_, unit)) = held.units.pop_front() else {
+                let Some((at, unit)) = held.units.pop_front() else {
                     break;
                 };
+                held.last_ms = now;
                 if old {
+                    let waited = now.saturating_sub(at);
+                    if waited > LINE_FULL_MS {
+                        held.gave_up = Some((now, waited));
+                    }
                     self.shared.bump("call_unit_stale");
                     let bytes = u64::try_from(unit.wire_bytes).unwrap_or(u64::MAX);
                     self.step(CoreIn::EgressDropped { bytes });

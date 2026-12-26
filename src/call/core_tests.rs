@@ -1265,7 +1265,9 @@ fn the_target_is_for_one_encoder_less_what_is_passed_on() {
     };
     let stream = video;
     n.host(0, HostCmd::Media { stream, frame });
-    assert_eq!(told(&mut n, 0), 450_000, "{}", n.dump());
+    // One part of two, and of that what is media: 500 bytes of some 750 on the wire.
+    let bps = told(&mut n, 0);
+    assert!((280_000..=320_000).contains(&bps), "{bps}; {}", n.dump());
     // Bob stands between alice and carol and passes on what alice says.
     let mut n = Net::new(&[("alice", 1), ("bob", 2), ("carol", 3)], &[], 1);
     n.connect(0, 1);
