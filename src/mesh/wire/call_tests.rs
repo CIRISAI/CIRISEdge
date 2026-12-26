@@ -2556,11 +2556,10 @@ async fn a_call_fits_itself_to_a_narrow_line() {
         alice.wire.call_counters(),
         w.nodes[1].wire.call_counters()
     );
-    // Twice what the line carries, from one moment to the next: in the first second
-    // some sounds are lost. After that not one is, and it is on time.
+    // Twice what the line carries, from one moment to the next, and not a sound is lost.
     assert!(told.first().is_some_and(|(at, _)| *at < 1_500), "{all}");
-    let (sounds, pictures) = (of(true, 1_800, 9_800), of(false, 3_000, 9_800));
-    assert!(sounds.len() >= 241, "{} of 242 sounds; {all}", sounds.len());
+    let (sounds, pictures) = (of(true, 0, 9_800), of(false, 3_000, 9_800));
+    assert!(sounds.len() >= 295, "{} of 297 sounds; {all}", sounds.len());
     let p95 = sounds[sounds.len() * 95 / 100];
     assert!(p95 <= 250, "the sound is {p95} ms late; {all}");
     // An encoder that follows the target is a little over the line at each climb.
@@ -2681,6 +2680,168 @@ async fn after_a_jam_the_picture_is_back_as_soon_as_the_line_is() {
         late <= 4,
         "{late} sounds over 60 ms late: {sounds:?}; {all}"
     );
+}
+
+/// What one end heard, second by second.
+struct Second {
+    sounds: usize,
+    /// How late the latest was, in milliseconds.
+    latest: u64,
+    pictures: usize,
+}
+
+/// Both ends send sound and a picture that would like `wants` bits/s, and do as they
+/// are told, for `secs` seconds. The line both ways carries what `rates` says from a second
+/// on, and holds seconds of what is too much, as the kernel's buffers do for TCP: what
+/// either end says of the other's picture stands behind its own.
+async fn fill_both_ways(
+    wants: u64,
+    secs: usize,
+    rates: &[(usize, u64)],
+) -> (Vec<Vec<Second>>, String) {
+    let w = two_on(1_323, 10..=10, 0).await;
+    let line = |bps: u64| {
+        let (a, b) = (w.nodes[0].hash, w.nodes[1].hash);
+        for (from, to) in [(a, b), (b, a)] {
+            let model = crate::mesh::link::mem::DatagramModel {
+                mtu: 1_323,
+                delay_ms: 10..=10,
+                rate_bps: Some(bps),
+                max_age_ms: 6_700,
+                ..Default::default()
+            };
+            w.net.set_datagram_model(from, to, model);
+        }
+    };
+    line(rates[0].1);
+    w.hear_the_line();
+    w.join_all().await;
+    let codecs = || CodecMap::new([CodecToken::H264, CodecToken::Opus]).unwrap();
+    let mut streams = Vec::new();
+    for n in &w.nodes {
+        let made = n
+            .wire
+            .publish_track(codecs(), Framing::Fragments, StreamKind::Media)
+            .await;
+        streams.push(made.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let hears = w.nodes.iter().map(|n| {
+        let (wire, clock) = (n.wire.clone(), n.clock.clone());
+        tokio::spawn(async move {
+            let mut came = Vec::new();
+            while let Ok(Some(f)) =
+                tokio::time::timeout(Duration::from_secs(5), wire.next_call_frame()).await
+            {
+                let late = clock.now_ms().saturating_sub(f.source_ms);
+                came.push((f.codec == CodecClass::Opaque, f.source_ms, late));
+            }
+            came
+        })
+    });
+    let hears: Vec<_> = hears.collect();
+    let start = w.nodes[0].clock.now_ms();
+    let mut told = [Vec::new(), Vec::new()];
+    let mut bps = [wants; 2];
+    for i in 0..30 * secs {
+        if let Some((_, bps)) = rates.iter().find(|(s, _)| s * 30 == i && i > 0) {
+            line(*bps);
+        }
+        for (n, node) in w.nodes.iter().enumerate() {
+            let at = node.clock.now_ms();
+            for e in call_events(&events_of(&node.wire).await) {
+                if let CallEvent::TargetBitrate { bps: t } = e {
+                    bps[n] = (*t).min(wants);
+                    told[n].push((at - start, *t));
+                }
+            }
+            for (codec, bytes) in [
+                (CodecClass::TemporalLayered, bps[n] / 8 / 30),
+                (CodecClass::Opaque, 100),
+            ] {
+                let frame = MediaFrame {
+                    codec,
+                    layer: Layer::BASE,
+                    bytes: vec![7; usize::try_from(bytes).unwrap()],
+                    capture_ms: at,
+                };
+                let _ = node.wire.push_media(streams[n], frame);
+            }
+        }
+        let next = start + (i as u64 + 1) * 100 / 3;
+        let wait = next.saturating_sub(w.nodes[0].clock.now_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    let mut heard = Vec::new();
+    let mut all = String::new();
+    for (n, h) in hears.into_iter().enumerate() {
+        let came = h.await.unwrap();
+        let seconds = (0..secs as u64).map(|k| {
+            let from = start + k * 1_000;
+            let of = |sound| {
+                let is = move |c: &&(bool, u64, u64)| {
+                    c.0 == sound && (from..from + 1_000).contains(&c.1)
+                };
+                came.iter().filter(is).map(|c| c.2)
+            };
+            Second {
+                sounds: of(true).count(),
+                latest: of(true).max().unwrap_or(0),
+                pictures: of(false).count(),
+            }
+        });
+        let seconds: Vec<Second> = seconds.collect();
+        let each: Vec<_> = seconds
+            .iter()
+            .map(|s| (s.sounds, s.latest, s.pictures))
+            .collect();
+        let _ = std::fmt::Write::write_fmt(
+            &mut all,
+            format_args!(
+                "each second (sounds, the latest, pictures) {each:?}; told {:?}; {:?}; {:?}\n",
+                told[1 - n],
+                w.nodes[1 - n].wire.call_counters(),
+                w.nodes[n].wire.call_counters()
+            ),
+        );
+        heard.push(seconds);
+    }
+    println!("{all}");
+    (heard, all)
+}
+
+/// Would catch: a target that rises while nothing comes through, for what is heard of
+/// the line is seconds old; no sound for 30 s on a line of 5 Mbit/s (CIRISServer#1130).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_that_fill_one_line_both_ways_are_heard_all_the_same() {
+    let (heard, all) = fill_both_ways(21_000_000, 10, &[(0, 5_000_000)]).await;
+    for heard in heard {
+        let sounds: usize = heard.iter().map(|s| s.sounds).sum();
+        assert!(sounds >= 295, "{sounds} of 300 sounds; {all}");
+        // The first picture is four times what the line takes.
+        assert!(heard.iter().all(|s| s.latest <= 400), "{all}");
+        let pictures: usize = heard.iter().skip(2).map(|s| s.pictures).sum();
+        assert!(pictures >= 220, "{pictures} of 240 pictures; {all}");
+    }
+}
+
+/// A line at home that somebody else takes most of for a while. Would catch: a call
+/// that has seconds of its picture on the way when that happens, and one that stays
+/// small afterwards (CIRISServer#1130).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_line_that_is_narrow_for_a_while_costs_no_sound() {
+    let rates = [(0, 100_000_000), (4, 3_000_000), (10, 100_000_000)];
+    let (heard, all) = fill_both_ways(12_000_000, 18, &rates).await;
+    for heard in heard {
+        let sounds: usize = heard.iter().map(|s| s.sounds).sum();
+        assert!(sounds >= 530, "{sounds} of 540 sounds; {all}");
+        assert!(heard.iter().all(|s| s.latest <= 500), "{all}");
+        // On the narrow line after a second to get used to it, and on the free one.
+        let of = |k: std::ops::Range<usize>| heard[k].iter().map(|s| s.pictures).sum::<usize>();
+        let (narrow, free) = (of(6..10), of(0..4) + of(11..18));
+        assert!(narrow >= 105, "{narrow} of 120 pictures; {all}");
+        assert!(free >= 325, "{free} of 330 pictures; {all}");
+    }
 }
 
 /// With a node of 47.8.0 in the call everything is as it was. Would catch: a

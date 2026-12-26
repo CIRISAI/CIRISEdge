@@ -180,6 +180,8 @@ pub struct LineReading {
     pub lost: u32,
     /// What gets through (bits/s).
     pub through_bps: Option<f64>,
+    /// Nothing is heard of what went out a while ago: `queue_ms` is for how long.
+    pub silent: bool,
 }
 
 /// The budget's pure state.
@@ -225,6 +227,11 @@ pub struct BudgetCore {
     by_line: bool,
     /// What got through while a queue stood, and when: the line's capacity.
     capacity: Option<(u64, f64)>,
+    /// The most that got through of late while none stood, and when: the line carries
+    /// at least that. Gone once it is measured with a queue.
+    carried: Option<(u64, f64)>,
+    /// Nothing is heard of the line ([`LineReading::silent`]).
+    silent: bool,
     /// Since when the rate is down to empty the line.
     draining: Option<u64>,
     /// The probe under way: since when, and the rate before it.
@@ -437,22 +444,48 @@ impl BudgetCore {
         let use_now = self.use_now(now_ms);
         self.by_line = true;
         let queue = line.queue_ms;
+        if line.silent {
+            // One cut, and no more until something is heard: hardly anything of the
+            // picture goes out as it is, and with less still nobody would find out
+            // when the line is back. No climb either.
+            if !std::mem::replace(&mut self.silent, true) {
+                self.cut_for(now_ms, queue, use_now);
+            }
+            self.draining = Some(now_ms);
+            self.apply_ceiling();
+            return;
+        }
+        self.silent = false;
         if line.now_ms <= LINE_EMPTY_MS {
             self.empty_ms = now_ms;
         }
         let stands = queue >= LINE_ROOM_MS || line.lost >= LINE_LOSES_ROOM;
         if let (true, Some(d)) = (stands, line.through_bps.filter(|d| *d > 0.0)) {
-            // Half a second is a short time to count over: of two seconds the most.
-            // And at most a third less than it was: a rate that is down lets less
-            // through on any line, and would pull its own measure after it.
+            // Half a second is a short time to count over: of a second the most. Where
+            // only loss speaks, at most a third less than it was: a rate that is down
+            // lets less through on a line without a queue, and would pull its own
+            // measure after it.
             let was = |ms: u64| {
                 let c = self
                     .capacity
                     .filter(|(at, _)| now_ms.saturating_sub(*at) < ms);
                 c.map_or(0.0, |(_, c)| c)
             };
-            if d >= was(2_000) {
-                self.capacity = Some((now_ms, d.max(was(LINE_EMPTY_EVERY_MS) * 2.0 / 3.0)));
+            if d >= was(1_000) {
+                let least = if queue >= LINE_ROOM_MS {
+                    0.0
+                } else {
+                    was(LINE_EMPTY_EVERY_MS) * 2.0 / 3.0
+                };
+                self.capacity = Some((now_ms, d.max(least)));
+            }
+            self.carried = None;
+        } else if let Some(d) = line.through_bps {
+            let known = self
+                .carried
+                .filter(|(at, _)| now_ms.saturating_sub(*at) < LINE_EMPTY_EVERY_MS);
+            if known.is_none_or(|(_, c)| d >= c) {
+                self.carried = Some((now_ms, d));
             }
         }
         let full = queue > LINE_FULL_MS || line.lost > LINE_LOSES_FULL;
@@ -466,13 +499,15 @@ impl BudgetCore {
         if full && due {
             self.cut_for(now_ms, queue.max(line.now_ms), use_now);
         } else if let Some(since) = self.draining {
-            let long = now_ms.saturating_sub(since) >= LINE_DRAIN_MS;
+            // Not while it is full, or nothing comes through at all.
+            let long = !full && now_ms.saturating_sub(since) >= LINE_DRAIN_MS;
             if line.now_ms <= LINE_EMPTY_MS || long {
                 self.draining = None;
                 self.next_probe_ms = now_ms + LINE_PROBE_MS;
-                if let (Some(r), Some((_, c))) = (self.rate, self.capacity) {
-                    self.rate = Some(r.max(c * BACK_TO_CAPACITY));
-                }
+                // After a time in which nothing came at all: what it carried before.
+                let known = |c: Option<(u64, f64)>| c.map_or(0.0, |(_, c)| c);
+                let c = known(self.capacity).max(known(self.carried));
+                self.rate = self.rate.map(|r| r.max(c * BACK_TO_CAPACITY));
             }
         } else if self.rate.is_some() && now_ms.saturating_sub(self.empty_ms) >= LINE_EMPTY_EVERY_MS
         {
@@ -1524,6 +1559,7 @@ mod tests {
                     LineReading {
                         queue_ms: silent,
                         now_ms: silent,
+                        silent: true,
                         ..LineReading::default()
                     }
                 } else {
@@ -1531,7 +1567,8 @@ mod tests {
                         queue_ms: stood.iter().copied().min().unwrap(),
                         now_ms: is,
                         lost: 0,
-                        through_bps: Some(if is > 0 { carries } else { rate }),
+                        through_bps: Some(if is > 0 { carries } else { rate.min(carries) }),
+                        silent: false,
                     }
                 };
                 b.observe_line(t, &line);

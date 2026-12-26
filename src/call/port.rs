@@ -269,6 +269,18 @@ impl HopLink {
         self.sent.reported(now_ms, r);
     }
 
+    /// Whether a piece of a picture may go out now ([`Sent::room`]). Always to an end
+    /// that reports nothing.
+    pub fn room(&mut self, now_ms: u64) -> bool {
+        let parts = self.next.hold().parts;
+        !parts || self.sent.room(now_ms)
+    }
+
+    /// How long the queue on the line was by the last report (ms).
+    pub fn queue_ms(&self) -> u64 {
+        self.sent.queue_ms()
+    }
+
     /// What the far end's reports say of the line ([`Sent::line`]).
     pub fn line(&self, now_ms: u64) -> Option<crate::mesh::budget::LineReading> {
         self.sent.line(now_ms)

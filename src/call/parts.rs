@@ -30,6 +30,13 @@
 //! knows when it sent it, reads the queue off the delay: how much longer it takes
 //! than at best ([`Sent::line`]). The two clocks need not agree.
 //!
+//! **How much is on the way** is bounded ([`Sent::room`]): so much as the far end
+//! has confirmed within a round trip and a tenth of a second, and at the start a
+//! little, twice as much with each round trip that finds no queue. The report stands
+//! behind the far end's own pictures, and TCP takes megabytes before it says a word;
+//! a sender that only waits to be told hears of a full line when seconds of pictures
+//! are on it, and can take none of them back. Sound is counted and never held.
+//!
 //! **Only between two that both know it.** Each end says so in its [`Carries`]
 //! message, which an older one drops unread, and nothing here is sent to an end
 //! that has not said it. The older form starts with a stream id, a hash, so the two
@@ -40,7 +47,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::port::WIRE_FIXED_OVERHEAD;
-use crate::mesh::budget::LineReading;
+use crate::mesh::budget::{LineReading, LINE_LOSES_FULL, LINE_ROOM_MS};
 
 /// The first bytes of every datagram in this form.
 pub const MAGIC: [u8; 4] = [0xC1, 0x51, 0x8B, 0x7E];
@@ -77,12 +84,14 @@ const MISSING_MS: u64 = 400;
 /// The most runs one ask names.
 const RUNS_PER_ASK: usize = 64;
 /// A report follows the one before after this long, where a picture is coming,
-const REPORT_BUSY_MS: u64 = 50;
-/// of which this many datagrams are the sign,
+const REPORT_BUSY_MS: u64 = 10;
+/// of which this many datagrams are the sign, or bytes,
 const REPORT_BUSY: u32 = 32;
+const REPORT_BUSY_BYTES: usize = 24 << 10;
 /// after this long where a small one is,
-const REPORT_SOME_MS: u64 = 100;
+const REPORT_SOME_MS: u64 = 50;
 const REPORT_SOME: u32 = 8;
+const REPORT_SOME_BYTES: usize = 6 << 10;
 /// and else after this long: a call of sound alone has little room for it.
 const REPORT_MS: u64 = 250;
 
@@ -109,9 +118,25 @@ const LOSS_OF: u32 = 50;
 /// What gets through is counted over this long, and at least over so long.
 const RATE_MS: u64 = 500;
 const RATE_LEAST_MS: u64 = 100;
-/// Without a report for this long nothing comes through, there or back: the line is
-/// as full as can be, or gone, and more helps neither.
+/// Without a report of what went out this long ago, on top of what one takes at best,
+/// nothing comes through, there or back: the line is as full as can be, or gone, and
+/// more helps neither.
 const SILENT_MS: u64 = 600;
+/// How much may be on the way at first (bytes),
+const WAY_FIRST: usize = 128 << 10;
+/// at least,
+const WAY_LEAST: usize = 16 << 10;
+/// and at most.
+const WAY_MOST: usize = 8 << 20;
+/// What is on the way is cut to where the queue is this long (ms),
+const WAY_QUEUE_MS: u64 = 100;
+/// and may grow while it is shorter than this.
+const WAY_ROOM_MS: u64 = 40;
+/// So often a piece goes out however much is on the way (ms): with nothing sent there
+/// is no report, and without one never room.
+const WAY_ANYWAY_MS: u64 = 200;
+/// Datagrams remembered as on the way.
+const WAY_COUNT: usize = 1 << 14;
 
 /// One datagram of this form, parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,9 +297,26 @@ struct Kept {
     bytes: Vec<u8>,
 }
 
+/// A datagram on the way.
+struct Flying {
+    seq: u32,
+    at_ms: u64,
+    cost: usize,
+}
+
 /// What the reports say of the line.
 #[derive(Default)]
 struct Line {
+    /// What went out and is not confirmed, the oldest first, and how many bytes.
+    flying: VecDeque<Flying>,
+    flying_bytes: usize,
+    /// How much may be on the way; [`WAY_FIRST`] until something is known.
+    most: Option<usize>,
+    /// Whether a piece was held for want of room since the last report.
+    held: bool,
+    /// The least time from a datagram to its report, of this window and the one
+    /// before.
+    answer: Option<(u64, u64)>,
     /// The first datagram of each millisecond, and when it went out.
     times: VecDeque<(u32, u64)>,
     /// The least delay of this window and of the one before, clocks and all.
@@ -284,10 +326,24 @@ struct Line {
     late: VecDeque<(u64, i64)>,
     /// The reports of late, each with when it came.
     reports: VecDeque<(u64, Report)>,
+    /// Since which report there is a queue without a break, by the far end's clock.
+    stands: Option<u32>,
 }
 
 impl Line {
-    fn note(&mut self, now_ms: u64, seq: u32) {
+    fn note(&mut self, now_ms: u64, seq: u32, cost: usize) {
+        // After a pause the last of before says nothing: its report may be lost.
+        let last = self.times.back().map_or(0, |(_, at)| *at);
+        if now_ms.saturating_sub(last) > LOSS_MS || self.flying.len() >= WAY_COUNT {
+            self.flying.clear();
+            self.flying_bytes = 0;
+        }
+        self.flying_bytes += cost;
+        self.flying.push_back(Flying {
+            seq,
+            at_ms: now_ms,
+            cost,
+        });
         if self.times.back().is_none_or(|(_, at)| *at != now_ms) {
             self.times.push_back((seq, now_ms));
         }
@@ -311,7 +367,76 @@ impl Line {
             .partition_point(|(s, _)| s.wrapping_sub(first) <= at)
     }
 
+    /// Whether a piece of a picture may go out now.
+    fn room(&mut self, now_ms: u64) -> bool {
+        let last = self.times.back().map_or(0, |(_, at)| *at);
+        let room = self.flying_bytes < self.most.unwrap_or(WAY_FIRST)
+            || now_ms.saturating_sub(last) >= WAY_ANYWAY_MS;
+        self.held |= !room;
+        room
+    }
+
+    /// What a report takes at best (ms).
+    fn answer_ms(&self) -> u64 {
+        self.answer.map_or(0, |(now, before)| now.min(before))
+    }
+
+    /// The far end has everything up to `seq`, or never will. How many bytes that was.
+    fn confirmed(&mut self, now_ms: u64, seq: u32, new_window: bool) -> usize {
+        let mut came = 0;
+        let mut sent = None;
+        while let Some(f) = self.flying.front() {
+            if seq.wrapping_sub(f.seq) >= 1 << 31 {
+                break;
+            }
+            came += f.cost;
+            sent = Some(f.at_ms);
+            self.flying.pop_front();
+        }
+        self.flying_bytes -= came;
+        if let Some(at) = sent {
+            let took = now_ms.saturating_sub(at);
+            let (now, before) = self.answer.unwrap_or((took, took));
+            self.answer = Some(if new_window {
+                (took, now)
+            } else {
+                (now.min(took), before)
+            });
+        }
+        came
+    }
+
+    /// Fit how much may be on the way to what the last report says of the queue.
+    fn fit(&mut self, now_ms: u64, came: usize) {
+        let Some(read) = self.read(now_ms) else {
+            return;
+        };
+        let most = self.most.unwrap_or(WAY_FIRST);
+        if read.now_ms > WAY_QUEUE_MS || read.lost > LINE_LOSES_FULL {
+            if let Some(bps) = read.through_bps {
+                let ms = self.answer_ms() + WAY_QUEUE_MS;
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    clippy::cast_precision_loss
+                )] // a rate of bits, and a second at most
+                let fits = (bps / 8_000.0 * ms as f64) as usize;
+                self.most = Some(most.min(fits.max(WAY_LEAST)));
+            }
+        } else if self.held && read.now_ms < WAY_ROOM_MS {
+            self.most = Some((most + came).min(WAY_MOST));
+        }
+        self.held = false;
+    }
+
     fn reported(&mut self, now_ms: u64, r: &Report) {
+        let new_window = now_ms.saturating_sub(self.since_ms) > LEAST_WINDOW_MS;
+        let came = self.confirmed(now_ms, r.seq, new_window);
+        self.delayed(now_ms, r);
+        self.fit(now_ms, came);
+    }
+
+    fn delayed(&mut self, now_ms: u64, r: &Report) {
         let Some((_, sent)) = self
             .after(r.seq)
             .checked_sub(1)
@@ -330,6 +455,12 @@ impl Line {
             (now.min(delay), before)
         });
         self.late.push_back((now_ms, delay));
+        let least = self.least.map_or(delay, |(now, before)| now.min(before));
+        self.stands = if delay - least >= LINE_ROOM_MS.cast_signed() {
+            self.stands.or(Some(r.at_ms))
+        } else {
+            None
+        };
         self.reports.push_back((now_ms, *r));
         while self.late.len() > 1
             && self
@@ -351,17 +482,29 @@ impl Line {
 
     fn reading(&self, now_ms: u64) -> Option<LineReading> {
         let (_, sent) = self.times.back()?;
-        let silent = now_ms.saturating_sub(self.reports.back()?.0);
         if now_ms.saturating_sub(*sent) > LOSS_MS {
             return None;
         }
+        // Reports that come one after the other may still all be old: they stand
+        // behind what the far end sends. What counts is what they speak of.
+        let oldest = self.flying.front().map_or(now_ms, |f| f.at_ms);
+        let silent = now_ms
+            .saturating_sub(oldest)
+            .saturating_sub(self.answer_ms());
         if silent > SILENT_MS {
             return Some(LineReading {
                 queue_ms: silent,
                 now_ms: silent,
-                ..LineReading::default()
+                lost: 0,
+                through_bps: self.through_bps(now_ms),
+                silent: true,
             });
         }
+        self.read(now_ms)
+    }
+
+    /// What the last reports say.
+    fn read(&self, now_ms: u64) -> Option<LineReading> {
         let (now, before) = self.least?;
         let over = |d: i64| u64::try_from(d - now.min(before)).unwrap_or(0);
         let late = self.late.iter().map(|(_, d)| *d).min()?;
@@ -380,6 +523,7 @@ impl Line {
             now_ms: self.late.back().map_or(0, |(_, d)| over(*d)),
             lost,
             through_bps: self.through_bps(now_ms),
+            silent: false,
         })
     }
 
@@ -390,10 +534,14 @@ impl Line {
             return None;
         }
         let since = |r: &Report| last.at_ms.wrapping_sub(r.at_ms);
+        // What came before the queue came over a line that had room, and is no measure
+        // of one that has become narrow.
+        let stood = self.stands.map(|at| u64::from(last.at_ms.wrapping_sub(at)));
+        let most = stood.filter(|ms| *ms >= RATE_LEAST_MS).unwrap_or(RATE_MS);
         let first = self.reports.iter().map(|(_, r)| r);
         let first = first
             .into_iter()
-            .find(|r| u64::from(since(r)) <= RATE_MS)
+            .find(|r| u64::from(since(r)) <= most.min(RATE_MS))
             .filter(|r| u64::from(since(r)) >= RATE_LEAST_MS)?;
         let bytes = last.bytes.wrapping_sub(first.bytes);
         Some(f64::from(bytes) * 8_000.0 / f64::from(since(first)))
@@ -414,7 +562,8 @@ impl Sent {
     /// `bytes` went out as the link's datagram `seq`. Worth nothing after
     /// `deadline_ms`.
     pub fn note(&mut self, now_ms: u64, seq: u32, deadline_ms: u64, bytes: Vec<u8>) {
-        self.line.note(now_ms, seq);
+        self.line
+            .note(now_ms, seq, bytes.len() + WIRE_FIXED_OVERHEAD);
         let room = self.room.unwrap_or(AGAIN_BURST * AGAIN_SHARE);
         self.room = Some((room + bytes.len()).min(AGAIN_BURST * AGAIN_SHARE));
         self.bytes += bytes.len();
@@ -431,6 +580,21 @@ impl Sent {
             self.bytes -= old.bytes.len();
             self.kept.pop_front();
         }
+    }
+
+    /// How long the queue on the line was by the last report (ms).
+    #[must_use]
+    pub fn queue_ms(&self) -> u64 {
+        let least = self.line.least.map(|(now, before)| now.min(before));
+        let last = self.line.late.back().map(|(_, d)| *d);
+        least
+            .zip(last)
+            .map_or(0, |(least, d)| u64::try_from(d - least).unwrap_or(0))
+    }
+
+    /// Whether a piece of a picture may go out now, or too much is on the way.
+    pub fn room(&mut self, now_ms: u64) -> bool {
+        self.line.room(now_ms)
     }
 
     /// The far end reports what came.
@@ -523,6 +687,7 @@ pub struct Heard {
     /// one, or two ends would tell each other of their reports for ever.
     reported_ms: u64,
     unreported: u32,
+    unreported_bytes: usize,
 }
 
 impl Heard {
@@ -603,6 +768,7 @@ impl Heard {
             self.newest_part = Some((self.current, now_ms));
         }
         self.unreported = self.unreported.saturating_add(1);
+        self.unreported_bytes += bytes.len();
         self.parts_seen += 1;
         if self.done.contains(&unit) || unit.saturating_add(DONE_SPAN) < self.newest_unit {
             return None;
@@ -704,6 +870,7 @@ impl Heard {
         let (seq, at) = self.newest_part?;
         self.reported_ms = now_ms;
         self.unreported = 0;
+        self.unreported_bytes = 0;
         let mut d = MAGIC.to_vec();
         d.push(KIND_REPORT);
         #[allow(clippy::cast_possible_truncation)] // read by differences only
@@ -715,10 +882,10 @@ impl Heard {
 
     fn report_at(&self) -> Option<u64> {
         self.newest_part?;
-        let after = match self.unreported {
-            0 => return None,
-            n if n >= REPORT_BUSY => REPORT_BUSY_MS,
-            n if n >= REPORT_SOME => REPORT_SOME_MS,
+        let after = match (self.unreported, self.unreported_bytes) {
+            (0, _) => return None,
+            (n, b) if n >= REPORT_BUSY || b >= REPORT_BUSY_BYTES => REPORT_BUSY_MS,
+            (n, b) if n >= REPORT_SOME || b >= REPORT_SOME_BYTES => REPORT_SOME_MS,
             _ => REPORT_MS,
         };
         Some(self.reported_ms + after)

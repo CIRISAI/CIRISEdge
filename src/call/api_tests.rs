@@ -520,3 +520,33 @@ async fn summary_leg_time_is_split_by_path_kind() {
     assert_eq!(s.cause, "call_end_host");
     assert_eq!(s.call_id, CallId([5; 32]));
 }
+
+/// Would catch: one member nobody hears of for a while, as in a tunnel, for whom the
+/// picture is made small for all.
+#[test]
+fn a_silent_link_speaks_for_itself_alone() {
+    let heard = LineReading {
+        queue_ms: 3,
+        now_ms: 5,
+        lost: 0,
+        through_bps: Some(4e6),
+        silent: false,
+    };
+    let silent = LineReading {
+        queue_ms: 4_000,
+        now_ms: 4_000,
+        silent: true,
+        ..LineReading::default()
+    };
+    assert_eq!(whole_line(heard, silent), heard);
+    assert_eq!(whole_line(silent, heard), heard);
+    assert!(whole_line(silent, silent).silent);
+    let both = whole_line(
+        heard,
+        LineReading {
+            queue_ms: 70,
+            ..heard
+        },
+    );
+    assert_eq!((both.queue_ms, both.through_bps), (70, Some(8e6)));
+}

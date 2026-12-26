@@ -238,6 +238,11 @@ pub const PACE_OVERFLOW: &str = "pace_overflow";
 /// The telemetry name of a refused blob offer (the queue is at its bound).
 pub const PACE_BLOB_FULL: &str = "pace_blob_full";
 
+/// Once a piece of a picture has grown too old, all that have less than this left go
+/// with it (ms): half of what a picture is good for. A queue that is as long as they are
+/// good for sends of each picture what still goes in time, and none is ever whole.
+pub const VIDEO_FRESH_MS: u64 = 400;
+
 /// What the pacer has done, per class (`[control, audio, video, bulk, blob]`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PaceStats {
@@ -313,6 +318,9 @@ pub struct Pacer {
     spread: Spread,
     audio: VecDeque<Queued>,
     video: VecDeque<Queued>,
+    /// Pieces of pictures that are good until then or less are dropped
+    /// ([`VIDEO_FRESH_MS`]).
+    video_from_ms: u64,
     bulk: VecDeque<Queued>,
     blob: VecDeque<Queued>,
     /// Bits of the bulk head / blob head already charged (units paid so far).
@@ -439,11 +447,17 @@ impl Pacer {
     }
 
     fn pop_stale(&mut self, now_ms: u64, c: Class) -> Option<PaceOut> {
+        let from = if c == Class::Video {
+            self.video_from_ms.max(now_ms)
+        } else {
+            now_ms
+        };
         let q = self.queue(c)?;
-        if q.front()
-            .is_some_and(|h| h.deadline_ms.is_some_and(|d| d <= now_ms))
-        {
+        if let Some(d) = q.front().and_then(|h| h.deadline_ms).filter(|d| *d <= from) {
             let item = q.pop_front()?;
+            if c == Class::Video && d <= now_ms {
+                self.video_from_ms = now_ms + VIDEO_FRESH_MS;
+            }
             match c {
                 Class::Bulk => self.bulk_paid = 0.0,
                 Class::Blob => self.blob_paid = 0.0,
@@ -1342,6 +1356,30 @@ mod tests {
 
     /// A unit past its deadline is dropped at the dequeue and never sent,
     /// and it is not charged.
+    /// Pictures of ten pieces, a quarter more of them than the budget pays for. Would
+    /// catch: a queue as long as a picture is good for, out of which a part of each one
+    /// is sent and none is whole.
+    #[test]
+    fn of_too_many_pictures_most_are_whole_and_not_each_a_part() {
+        let mut p = engaged(0, 1_000_000.0);
+        let mut sent = vec![0; 600];
+        for t in 0..20_000u64 {
+            if t.is_multiple_of(33) && t / 33 < 600 {
+                for _ in 0..10 {
+                    let mut u = unit(Class::Video, 450, Some(t + 800));
+                    u.ticket = Some(t / 33);
+                    let _ = p.offer(t, u);
+                }
+            }
+            for u in drain_all(&mut p, t).0 {
+                sent[usize::try_from(u.ticket.unwrap()).unwrap()] += 1;
+            }
+        }
+        let whole = sent.iter().filter(|n| **n == 10).count();
+        let part = sent.iter().filter(|n| (1..10).contains(*n)).count();
+        assert!(whole >= 400 && part <= 60, "{whole} whole, {part} in part");
+    }
+
     #[test]
     fn a_unit_past_its_deadline_is_dropped_at_dequeue_and_never_sent() {
         let mut p = engaged(0, 64_000.0);

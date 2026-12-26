@@ -313,3 +313,67 @@ fn a_line_that_falls_silent_is_a_full_one() {
     quiet.number(0, 0, 100);
     assert_eq!((quiet.report(9_000), quiet.next_due(10)), (None, None));
 }
+
+/// Would catch: a picture of which seconds are on the way before a word of it is heard,
+/// with the sound behind it (CIRISServer#1130); and one that is held back on a free
+/// line, or for ever.
+#[test]
+fn only_so_much_is_on_the_way_as_the_line_takes() {
+    let d = divide(0, &whole(1_000), 1_297).unwrap().remove(0);
+    let cost = d.len() + WIRE_FIXED_OVERHEAD;
+    // Sends all there is room for each ms, over a line of `per_ms` bytes a ms. The most
+    // that stood on it, in ms, over each half second.
+    let run = |per_ms: usize| -> Vec<usize> {
+        let (mut s, mut h) = (Sent::default(), Heard::default());
+        let mut line: VecDeque<u32> = VecDeque::new();
+        let mut back: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
+        let (mut seq, mut may) = (0u32, 0);
+        let mut stood = vec![0; 8];
+        for now in 0..4_000u64 {
+            while s.room(now) && line.len() * cost < 32 << 20 {
+                s.note(now, seq, u64::MAX, d.clone());
+                line.push_back(seq);
+                seq += 1;
+            }
+            let half = &mut stood[now as usize / 500];
+            *half = (*half).max(line.len() * cost / per_ms);
+            may += per_ms;
+            while may >= cost && !line.is_empty() {
+                hear(&mut h, now, line.pop_front().unwrap(), &d);
+                may -= cost;
+            }
+            may = may.min(per_ms + cost);
+            if let Some(r) = h.report(now) {
+                back.push_back((now + 10, r));
+            }
+            while back.front().is_some_and(|(at, _)| *at <= now) {
+                let Some(Datagram::Report(r)) = parse(&back.pop_front().unwrap().1) else {
+                    panic!("a report")
+                };
+                s.reported(now, &r);
+            }
+        }
+        stood
+    };
+    // 5 Mbit/s: a fifth of a second at the start, and less from then on. Never empty.
+    let stood = run(625);
+    assert!(stood[0] <= 260, "{stood:?}");
+    assert!(
+        stood[1..].iter().all(|ms| (20..=160).contains(ms)),
+        "{stood:?}"
+    );
+    // 1 Gbit/s: two million bytes are on the way within half a second.
+    let stood = run(125_000);
+    assert!(stood[1] * 125_000 >= 2_000_000, "{stood:?}");
+    // Nobody answers any more: a piece now and then, to hear when it is better.
+    let mut s = Sent::default();
+    let mut went = 0;
+    for now in 0..3_000 {
+        while s.room(now) {
+            s.note(now, went, u64::MAX, d.clone());
+            went += 1;
+        }
+    }
+    let first = u32::try_from(WAY_FIRST / cost + 1).unwrap();
+    assert!((first + 10..=first + 16).contains(&went), "{went}");
+}
