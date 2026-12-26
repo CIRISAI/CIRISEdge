@@ -2366,12 +2366,12 @@ impl StorePort for PersistStore {
             .collect()
     }
 
-    /// Persist's `ask::reads::may_show_address` (v62.5.2): Yes for a node of
-    /// `me`'s own person, for a peer `me`'s person added or accepted (a live
-    /// owner binding addressed to it), and for a peer in the audience of one
-    /// of `me`'s standing route rows placed at a room, at `self` or addressed.
-    /// A route row placed for everyone does not count: the route rows'
-    /// audience (`may_show_route`) is Yes to anyone for an announced node.
+    /// Persist's `ask::reads::may_show_address`: No for a peer `me` refuses,
+    /// read before all else (v63.4.0); Yes for a node of `me`'s own person, for
+    /// a peer `me`'s person added or accepted (a live owner binding addressed to
+    /// it), and for a peer one of `me`'s standing route rows is addressed to. A
+    /// route row placed for everyone or in a room does not count: the route
+    /// rows' audience (`may_show_route`) is Yes to anyone for an announced node.
     async fn may_go_direct(&self, me: &PeerRef, peer: &PeerRef) -> Result<MayShow, PortError> {
         let dir = self.dir();
         let ctx = AudienceContext::load(dir.as_ref())

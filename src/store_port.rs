@@ -1789,10 +1789,11 @@ pub trait StorePort: Send + Sync + 'static {
 
     /// Whether a link between node `me` and `peer` may go direct, which shows
     /// `peer` the network address `me` is reached at (CC 5.4.6). Yes for a
-    /// node of `me`'s own person, for a peer `me`'s person added or accepted
-    /// as a contact, and for a co-member of a room. One-sided: `me` answers
-    /// for whom `me`'s person addressed, whatever the other side did; a punch
-    /// needs both ends, so nothing opens until the responder's person has
+    /// node of `me`'s own person and for a peer `me`'s person added or accepted
+    /// as a contact. A room both are in is no reason, and a peer `me` refuses
+    /// (CC 3.4) gets a No whatever was addressed to it before. One-sided: `me`
+    /// answers for whom `me`'s person addressed, whatever the other side did; a
+    /// punch needs both ends, so nothing opens until the responder's person has
     /// accepted. The direct-link core's one predicate (`mesh::direct`, rule
     /// D1).
     ///
