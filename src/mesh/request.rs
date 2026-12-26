@@ -884,6 +884,13 @@ impl RequestDoor {
         out
     }
 
+    /// The host dropped this request without an answer: it is no longer
+    /// pending, so it holds no slot and its sender's next one is not told
+    /// `Busy`. Proven again, it is delivered again.
+    pub fn release(&mut self, request_id: &[u8; 16]) {
+        self.pending.remove(request_id);
+    }
+
     /// Drop pending requests (and remembered answers) older than
     /// `pending_ttl_ms`. Returns how many pending requests were dropped.
     /// Nothing is sent: the sender has its own timeout.

@@ -30,13 +30,24 @@
 //! |---|---|---|---|
 //! | `Control` | never: charged, sent at once | none | ignored |
 //! | `Audio` | waits on the bucket | 64 units | source + 400 ms ([`AUDIO_STALE_MS`]) |
-//! | `Video` | waits on the bucket | 1024 units | source + 800 ms ([`VIDEO_STALE_MS`]) |
+//! | `Video` | waits on the bucket | 8192 units | source + 800 ms ([`VIDEO_STALE_MS`]) |
 //! | `Bulk` | waits, in order, within the floor | 64 units | optional |
 //!
 //! A unit past its deadline is dropped at the dequeue and never sent
 //! (`pace_stale`). A full queue drops its oldest unit (`pace_overflow`).
 //! Control has no queue at all: it is never held, so there is nothing to
 //! bound (the design's "Control 256" bound has no use).
+//!
+//! # Video with no budget in force
+//!
+//! A large keyframe is a thousand datagrams and more, for each link it goes out
+//! on. With no budget they left in one burst and overran queues of 256 on the
+//! way, at this end and at the other: of keyframes of 200 KB one in fifteen
+//! arrived, between two people on an idle machine (CIRISServer#1123). Video is
+//! spread instead: at most [`VIDEO_BURST_BYTES`] at once, then
+//! [`VIDEO_SPREAD_BYTES`] a millisecond. A unit counts for at least an eighth of
+//! that, for each is a signature to check at the other end. Audio goes first as
+//! ever, and no longer waits in the link layer behind a frame.
 //!
 //! # The reading
 //!
@@ -55,15 +66,26 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 pub use super::budget::Class;
-use super::budget::{BudgetCore, BULK_UNIT_BITS, FLOOR_MIN_BPS};
+use super::budget::{BudgetCore, LineReading, BULK_UNIT_BITS, FLOOR_MIN_BPS};
 use super::driver::Clock;
 use super::link::LinkHandle;
 use super::path_events::PathEventKind;
 
 /// Audio queue bound, in units.
 pub const AUDIO_QUEUE: usize = 64;
-/// Video queue bound, in units.
-pub const VIDEO_QUEUE: usize = 1_024;
+/// Video queue bound, in units: a frame of 500 KB to three others. What is late
+/// goes by its deadline long before a slow rate fills it.
+pub const VIDEO_QUEUE: usize = 8_192;
+/// How many bytes of video go at once with no budget in force: half of what a
+/// socket holds for a reader that is not there at the moment.
+pub const VIDEO_BURST_BYTES: i64 = 64 << 10;
+/// How many go in each millisecond after that, 130 Mbit/s: a keyframe of 1 MB in
+/// 60 ms.
+pub const VIDEO_SPREAD_BYTES: i64 = 16 << 10;
+/// What a unit of video counts for at least. In chunks of the base size a
+/// keyframe of 200 KB takes 0.1 s to one other and 0.3 s to three, both inside a
+/// unit's deadline.
+const VIDEO_UNIT_LEAST: i64 = VIDEO_SPREAD_BYTES / 8;
 /// Bulk queue bound, in units (whole items, not their 4 kbit charges).
 pub const BULK_QUEUE: usize = 64;
 /// Blob (file piece) queue bound, in units. A serve core keeps at most
@@ -136,6 +158,10 @@ pub struct Queued {
     pub wire_bytes: usize,
     /// Absolute time (ms, the pacer's clock) past which it is not sent.
     pub deadline_ms: Option<u64>,
+    /// The same where the offerer has another clock than the pacer's: how long it is
+    /// good for from now on (ms). The pacer turns it into a deadline as it takes the
+    /// unit in, and back into what is left as it gives it out.
+    pub good_for_ms: Option<u64>,
     /// The lane it rides.
     pub lane: Lane,
     /// A completion ticket ([`PieceGate`]): released when the unit is sent or
@@ -160,9 +186,24 @@ impl Queued {
             bytes,
             wire_bytes,
             deadline_ms,
+            good_for_ms: None,
             lane,
             ticket: None,
         }
+    }
+
+    /// The same unit, taken in at `now_ms` on the pacer's clock.
+    fn taken_in(mut self, now_ms: u64) -> Self {
+        if let Some(ms) = self.good_for_ms.take() {
+            self.deadline_ms = Some(now_ms.saturating_add(ms));
+        }
+        self
+    }
+
+    /// The same unit, given out at `now_ms` on the pacer's clock.
+    fn given_out(mut self, now_ms: u64) -> Self {
+        self.good_for_ms = self.deadline_ms.map(|d| d.saturating_sub(now_ms));
+        self
     }
 
     /// The same unit carrying a completion ticket.
@@ -203,6 +244,11 @@ pub const PACE_OVERFLOW: &str = "pace_overflow";
 /// The telemetry name of a refused blob offer (the queue is at its bound).
 pub const PACE_BLOB_FULL: &str = "pace_blob_full";
 
+/// Once a piece of a picture has grown too old, all that have less than this left go
+/// with it (ms): half of what a picture is good for. A queue that is as long as they are
+/// good for sends of each picture what still goes in time, and none is ever whole.
+pub const VIDEO_FRESH_MS: u64 = 400;
+
 /// What the pacer has done, per class (`[control, audio, video, bulk, blob]`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PaceStats {
@@ -224,12 +270,63 @@ const fn idx(c: Class) -> usize {
     }
 }
 
+/// How many bytes of video may go now where no budget says so. The unit that uses
+/// up what is left goes, and is paid for after.
+#[derive(Debug, Clone, Copy)]
+pub struct Spread {
+    left: i64,
+    /// Refilled up to here (ms).
+    at: u64,
+}
+
+impl Default for Spread {
+    fn default() -> Self {
+        Self {
+            left: VIDEO_BURST_BYTES,
+            at: 0,
+        }
+    }
+}
+
+impl Spread {
+    fn refill(&mut self, now_ms: u64) {
+        let ms = i64::try_from(now_ms.saturating_sub(self.at)).unwrap_or(i64::MAX);
+        self.left = ms
+            .saturating_mul(VIDEO_SPREAD_BYTES)
+            .saturating_add(self.left)
+            .min(VIDEO_BURST_BYTES);
+        self.at = self.at.max(now_ms);
+    }
+
+    /// Whether a unit of `bytes` may go now; if so it is counted.
+    pub fn take(&mut self, now_ms: u64, bytes: usize) -> bool {
+        self.refill(now_ms);
+        let ok = self.left > 0;
+        if ok {
+            let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
+            self.left = self.left.saturating_sub(bytes.max(VIDEO_UNIT_LEAST));
+        }
+        ok
+    }
+
+    /// How long until one may (ms).
+    pub fn wait_ms(&mut self, now_ms: u64) -> u64 {
+        self.refill(now_ms);
+        let owed = u64::try_from(-self.left).map_or(0, |o| o + 1);
+        owed.div_ceil(VIDEO_SPREAD_BYTES.unsigned_abs())
+    }
+}
+
 /// The pacer's pure core.
 #[derive(Debug, Default)]
 pub struct Pacer {
     budget: BudgetCore,
+    spread: Spread,
     audio: VecDeque<Queued>,
     video: VecDeque<Queued>,
+    /// Pieces of pictures that are good until then or less are dropped
+    /// ([`VIDEO_FRESH_MS`]).
+    video_from_ms: u64,
     bulk: VecDeque<Queued>,
     blob: VecDeque<Queued>,
     /// Bits of the bulk head / blob head already charged (units paid so far).
@@ -356,11 +453,17 @@ impl Pacer {
     }
 
     fn pop_stale(&mut self, now_ms: u64, c: Class) -> Option<PaceOut> {
+        let from = if c == Class::Video {
+            self.video_from_ms.max(now_ms)
+        } else {
+            now_ms
+        };
         let q = self.queue(c)?;
-        if q.front()
-            .is_some_and(|h| h.deadline_ms.is_some_and(|d| d <= now_ms))
-        {
+        if let Some(d) = q.front().and_then(|h| h.deadline_ms).filter(|d| *d <= from) {
             let item = q.pop_front()?;
+            if c == Class::Video && d <= now_ms {
+                self.video_from_ms = now_ms + VIDEO_FRESH_MS;
+            }
             match c {
                 Class::Bulk => self.bulk_paid = 0.0,
                 Class::Blob => self.blob_paid = 0.0,
@@ -379,7 +482,12 @@ impl Pacer {
         if let Some(out) = self.pop_stale(now_ms, c) {
             return Some(out);
         }
-        let bits = self.queue(c)?.front()?.bits();
+        let head = self.queue(c)?.front()?;
+        let (bits, bytes) = (head.bits(), head.wire_bytes);
+        let spread = c == Class::Video && self.budget.rate_bps().is_none();
+        if spread && !self.spread.take(now_ms, bytes) {
+            return None;
+        }
         if self.budget.take(now_ms, c, bits) {
             let item = self.queue(c)?.pop_front()?;
             self.stats.sent[idx(c)] += 1;
@@ -456,7 +564,11 @@ impl Pacer {
         for (c, h) in heads {
             if let Some(h) = h {
                 let bits = h.bits();
-                consider(self.budget.wait_ms(now_ms, c, bits));
+                consider(if c == Class::Video && self.budget.rate_bps().is_none() {
+                    Some(self.spread.wait_ms(now_ms))
+                } else {
+                    self.budget.wait_ms(now_ms, c, bits)
+                });
                 consider(h.deadline_ms.map(|d| d.saturating_sub(now_ms)));
             }
         }
@@ -476,6 +588,11 @@ impl Pacer {
     /// Fold the link layer's reading ([`EgressPort::egress_age_ms`]).
     pub fn observe(&mut self, now_ms: u64, egress_age_ms: Option<u64>) {
         self.budget.observe(now_ms, egress_age_ms);
+    }
+
+    /// Fold what the far ends say of the line ([`BudgetCore::observe_line`]).
+    pub fn observe_line(&mut self, now_ms: u64, line: &LineReading) {
+        self.budget.observe_line(now_ms, line);
     }
 
     /// The rate in force (bits/s), `None` when no budget is.
@@ -564,6 +681,11 @@ pub trait EgressPort: Send + Sync + 'static {
     /// `None`: nothing queued, or no rate set (unpaced, the layer queues
     /// nothing and the queue is the kernel's).
     fn egress_age_ms(&self) -> Option<u64> {
+        None
+    }
+
+    /// What the far ends say of the line, where they do.
+    fn line(&self) -> Option<LineReading> {
         None
     }
 
@@ -1024,7 +1146,11 @@ impl PacerTask {
     fn observe_tick(&mut self, now: u64, engaged_at: &mut Option<u64>) {
         let before = self.pacer.rate_bps().map(round_bps);
         let backlog_ms = self.port.egress_age_ms();
-        self.pacer.observe(now, backlog_ms);
+        let line = self.port.line();
+        match &line {
+            Some(line) => self.pacer.observe_line(now, line),
+            None => self.pacer.observe(now, backlog_ms),
+        }
         let rate = self.pacer.rate_bps().map(round_bps);
         let (_, floor) = self.levers();
         let stats = self.pacer.stats();
@@ -1050,6 +1176,8 @@ impl PacerTask {
             stale: stats.stale,
             overflow: stats.overflow,
         });
+        // Whichever of the two ruled is told with the change.
+        let backlog_ms = line.map_or(backlog_ms, |l| Some(l.queue_ms));
         let Some(sink) = &self.on_budget else { return };
         match (before, rate) {
             (None, Some(r)) => {
@@ -1075,11 +1203,11 @@ impl PacerTask {
         }
     }
 
-    async fn deliver(&mut self, out: PaceOut) -> Option<u64> {
+    async fn deliver(&mut self, now: u64, out: PaceOut) -> Option<u64> {
         match out {
             PaceOut::Send(q) => {
                 let t = q.ticket;
-                self.sink.send(q).await;
+                self.sink.send(q.given_out(now)).await;
                 self.finish(t, None);
             }
             PaceOut::Drop { item, why } => {
@@ -1096,7 +1224,7 @@ impl PacerTask {
     /// to be woken at, if units remain.
     async fn drain(&mut self, now: u64) -> Option<u64> {
         while let Some(out) = self.pacer.poll(now) {
-            if let Some(at) = self.deliver(out).await {
+            if let Some(at) = self.deliver(now, out).await {
                 return Some(at);
             }
         }
@@ -1125,8 +1253,8 @@ impl PacerTask {
                     let mut next = Some(item);
                     // Take what is already waiting, so a burst is one pass.
                     while let Some(item) = next.take() {
-                        if let Some(out) = self.pacer.offer(now, item) {
-                            let _ = self.deliver(out).await;
+                        if let Some(out) = self.pacer.offer(now, item.taken_in(now)) {
+                            let _ = self.deliver(now, out).await;
                         }
                         now = ms(t0);
                         next = self.rx.try_recv().ok();
@@ -1234,6 +1362,30 @@ mod tests {
 
     /// A unit past its deadline is dropped at the dequeue and never sent,
     /// and it is not charged.
+    /// Pictures of ten pieces, a quarter more of them than the budget pays for. Would
+    /// catch: a queue as long as a picture is good for, out of which a part of each one
+    /// is sent and none is whole.
+    #[test]
+    fn of_too_many_pictures_most_are_whole_and_not_each_a_part() {
+        let mut p = engaged(0, 1_000_000.0);
+        let mut sent = vec![0; 600];
+        for t in 0..20_000u64 {
+            if t.is_multiple_of(33) && t / 33 < 600 {
+                for _ in 0..10 {
+                    let mut u = unit(Class::Video, 450, Some(t + 800));
+                    u.ticket = Some(t / 33);
+                    let _ = p.offer(t, u);
+                }
+            }
+            for u in drain_all(&mut p, t).0 {
+                sent[usize::try_from(u.ticket.unwrap()).unwrap()] += 1;
+            }
+        }
+        let whole = sent.iter().filter(|n| **n == 10).count();
+        let part = sent.iter().filter(|n| (1..10).contains(*n)).count();
+        assert!(whole >= 400 && part <= 60, "{whole} whole, {part} in part");
+    }
+
     #[test]
     fn a_unit_past_its_deadline_is_dropped_at_dequeue_and_never_sent() {
         let mut p = engaged(0, 64_000.0);
@@ -1324,6 +1476,72 @@ mod tests {
     /// `PacerBucket.tla` `spec`, `FragMax`: a bulk transfer far over the
     /// bucket's room is still served, in units of at most 4 kbit, and the
     /// floor's debt never exceeds one unit.
+    /// Keyframes of 100 to 300 KB, to one other and to three, with no budget in
+    /// force (CIRISServer#1123). Would catch: a frame that leaves in one burst and
+    /// overruns the queues of 256 on its way; one that is spread so thin that its
+    /// end is late; audio that waits for it.
+    #[test]
+    fn a_large_keyframe_is_spread_and_audio_goes_before_it() {
+        for (kb, others) in [(100, 1), (200, 1), (300, 1), (200, 3), (300, 3)] {
+            let mut p = Pacer::new();
+            let units = kb * 1_000 / 245 * others;
+            for _ in 0..units {
+                let out = p.offer(1_000, unit(Class::Video, 245, Some(1_000 + VIDEO_STALE_MS)));
+                assert!(out.is_none(), "{kb} KB to {others}: none is dropped");
+            }
+            let (mut sent, mut last) = (0, 0);
+            let mut in_16_ms = VecDeque::new();
+            for now in 1_000..1_000 + VIDEO_STALE_MS {
+                if now % 20 == 0 {
+                    let _ = p.offer(now, unit(Class::Audio, 100, Some(now + AUDIO_STALE_MS)));
+                }
+                let (s, dropped) = drain_all(&mut p, now);
+                assert!(dropped.is_empty(), "{kb} KB to {others} at {now}");
+                if now % 20 == 0 {
+                    assert_eq!(s[0].class, Class::Audio, "at once, and first");
+                }
+                let video = s.iter().filter(|q| q.class == Class::Video).count();
+                if video > 0 {
+                    last = now;
+                }
+                sent += video;
+                in_16_ms.push_back(video);
+                if in_16_ms.len() > 16 {
+                    in_16_ms.pop_front();
+                }
+                let near: usize = in_16_ms.iter().sum();
+                assert!(near < 256, "{near} units within 16 ms");
+            }
+            assert_eq!(sent, units, "{kb} KB to {others}: all of it went");
+            assert!(last <= 1_000 + 480, "{kb} KB to {others}: {last}");
+        }
+    }
+
+    /// Would catch: video held back where a budget is in force, twice; or a
+    /// spread that never fills again.
+    #[test]
+    fn the_spread_is_for_video_without_a_budget_only() {
+        let mut p = Pacer::new();
+        // Small units go by their number, large ones by their bytes.
+        for (now, bytes, at_once, each_ms) in
+            [(0, 245, 32, 8), (5_000, 245, 32, 8), (9_000, 8_348, 8, 2)]
+        {
+            for _ in 0..at_once + 2 * each_ms {
+                let _ = p.offer(now, unit(Class::Video, bytes, None));
+            }
+            assert_eq!(drain_all(&mut p, now).0.len(), at_once);
+            assert_eq!(p.poll(now), Some(PaceOut::Wake(now + 1)));
+            for ms in 1..=2 {
+                assert_eq!(drain_all(&mut p, now + ms).0.len(), each_ms);
+            }
+        }
+        let mut p = engaged(0, 50_000_000.0);
+        for _ in 0..200 {
+            let _ = p.offer(0, unit(Class::Video, 245, None));
+        }
+        assert!(drain_all(&mut p, 0).0.len() > 32);
+    }
+
     #[test]
     fn bulk_goes_in_units_of_at_most_four_kbit() {
         let mut p = engaged(0, 64_000.0);

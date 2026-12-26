@@ -4,7 +4,7 @@
 //! [`CallGroupView`], which changes as Commits are applied, and asks for two
 //! things through [`CallGroups`]: to be let in, and to let another device in.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -76,6 +76,10 @@ pub struct CallGroupView {
     pub seeds: Vec<CallSeed>,
     /// Members removed from the room whose leaf is still in the group.
     pub removing: BTreeSet<Arc<str>>,
+    /// This device is making the group's next Commit, or has made it and holds no
+    /// key of it yet. The call says so to every member it reaches, and they make
+    /// none meanwhile (#1245).
+    pub making: bool,
 }
 
 impl CallGroupView {
@@ -95,6 +99,27 @@ impl CallGroupView {
     pub fn keyed_epoch(&self) -> Option<u64> {
         self.seeds.first().map(|s| s.epoch)
     }
+}
+
+/// What a device last said of how far it is in the call's group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CallSaid {
+    /// The newest epoch it holds the key of (0: of none).
+    pub epoch: u64,
+    /// It is making the Commit after that one.
+    pub making: bool,
+}
+
+/// Whom this device reaches in a call: it says whose turn it is to commit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallReach {
+    /// Which word this is: a later one counts, whichever arrives last.
+    pub at: u64,
+    /// The devices with a live link in the call, each with what it said.
+    pub linked: BTreeMap<String, CallSaid>,
+    /// The devices of attendees that never had a link here in this call: one may
+    /// be on its way.
+    pub coming: BTreeSet<String>,
 }
 
 /// Why the node's MLS runtime did not take a call's request.
@@ -134,7 +159,7 @@ pub trait CallGroups: Send + Sync + 'static {
     /// nothing more.
     async fn let_in(&self, room: &RoomRef, call: CallId, member: &str, device: &str);
     /// The devices this one reaches in the call now.
-    async fn reach(&self, room: &RoomRef, call: CallId, devices: HashSet<String>);
+    async fn reach(&self, room: &RoomRef, call: CallId, reach: CallReach);
     /// Whether `member`'s `device` left a KeyPackage for the room that reached this node, so
     /// that it can be let in; `None` where that cannot be read yet.
     async fn can_be_let_in(&self, room: &RoomRef, member: &str, device: &str) -> Option<bool>;
@@ -147,7 +172,7 @@ pub trait CallGroups: Send + Sync + 'static {
 /// only; the real group's witnesses are the MLS runtime's.
 #[cfg(any(test, feature = "mesh-harness"))]
 pub mod doubles {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     #[allow(clippy::wildcard_imports)] // the doubles implement this whole file
@@ -207,6 +232,7 @@ pub mod doubles {
                         Vec::new()
                     },
                     removing: self.removing.clone(),
+                    making: false,
                 });
             }
         }
@@ -219,6 +245,8 @@ pub mod doubles {
         founded_with: Arc<Vec<String>>,
         without_package: Arc<Mutex<HashSet<String>>>,
         without_seat: Arc<Mutex<HashSet<String>>>,
+        reached: Arc<Mutex<HashMap<String, CallReach>>>,
+        shut: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl GroupHub {
@@ -238,6 +266,8 @@ pub mod doubles {
                 founded_with: Arc::new(devices.iter().map(|d| (*d).to_owned()).collect()),
                 without_package: Arc::default(),
                 without_seat: Arc::default(),
+                reached: Arc::default(),
+                shut: Arc::default(),
             }
         }
 
@@ -255,6 +285,27 @@ pub mod doubles {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(device.to_owned());
+        }
+
+        /// `device` says whether it is making the group's next Commit.
+        pub fn making(&self, call: CallId, device: &str, making: bool) {
+            if let Some(tx) = self.lock().get(&call).and_then(|s| s.views.get(device)) {
+                tx.send_modify(|v| v.making = making);
+            }
+        }
+
+        /// Whether no member lets anybody in now.
+        pub fn shut(&self, shut: bool) {
+            self.shut.store(shut, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Whom `device` last said it reaches.
+        #[must_use]
+        pub fn reached(&self, device: &str) -> Option<CallReach> {
+            let all = self.reached.lock().unwrap_or_else(PoisonError::into_inner);
+            // Which word it is is for the group, not for who looks here.
+            let last = all.get(device).cloned();
+            last.map(|r| CallReach { at: 0, ..r })
         }
 
         fn lock(&self) -> MutexGuard<'_, HashMap<CallId, Sim>> {
@@ -397,6 +448,9 @@ pub mod doubles {
         }
 
         async fn let_in(&self, _room: &RoomRef, call: CallId, _member: &str, device: &str) {
+            if self.hub.shut.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             if let Some(s) = self.hub.lock().get_mut(&call) {
                 let has = |d: &str| s.leaves.iter().any(|l| *l.device == *d);
                 if has(&self.device) && !has(device) {
@@ -407,7 +461,13 @@ pub mod doubles {
             }
         }
 
-        async fn reach(&self, _room: &RoomRef, _call: CallId, _devices: HashSet<String>) {}
+        async fn reach(&self, _room: &RoomRef, _call: CallId, reach: CallReach) {
+            self.hub
+                .reached
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(self.device.clone(), reach);
+        }
 
         async fn can_be_let_in(
             &self,

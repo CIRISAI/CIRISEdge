@@ -48,10 +48,10 @@ pub const MLS_ASK_PUT_NOT_KEPT: &str = "mls_ask_put_not_kept";
 pub(super) const NS_ASK: &str = "mls/__wire__/ask";
 /// A device that asked and is not back in the tree, by room and device: its
 /// withdrawn vouch row and its member.
-const NS_ASKED: &str = "mls/__wire__/asked";
+pub(super) const NS_ASKED: &str = "mls/__wire__/asked";
 /// The rooms whose group's kept state did not read, until this device is back
 /// in the group: a [`LostRec`] each.
-const NS_LOST: &str = "mls/__wire__/lost";
+pub(super) const NS_LOST: &str = "mls/__wire__/lost";
 
 /// A KeyPackage that passed both checks at use, for an Add.
 pub(super) struct Added {
@@ -726,17 +726,26 @@ impl MlsWire {
             }
             return Ok(());
         }
-        let turn = Self::my_turn(rt, g, &room, &plan).await;
-        let coalesce = self.cfg.coalesce_ms;
+        // A call has an order and a wait of its own.
+        let (wait, heard) = if let Some(call) = g.group_ref().call() {
+            Self::call_wait(rt, g, &room, call).await
+        } else {
+            let turn = Self::my_turn(rt, g, &room, &plan).await;
+            (self.cfg.coalesce_ms.saturating_mul(turn), 0)
+        };
         let Some(r) = rt.rooms.get_mut(&room) else {
             return Ok(());
         };
-        let due = *r
-            .ends
-            .window
-            .get_or_insert(now.saturating_add(coalesce.saturating_mul(turn)));
-        if now < due {
+        let due = *r.ends.window.get_or_insert(now.saturating_add(wait));
+        if now < due.max(heard) {
             return Ok(());
+        }
+        if let Some(call) = g.group_ref().call().copied() {
+            let (leaves, epoch) = (g.leaves().await, g.epoch().await);
+            if self.call_gives_way(rt, &room, &call, &leaves, epoch, now) {
+                return Ok(());
+            }
+            Self::call_says_making(rt, &room, &call);
         }
         self.commit_planned(rt, g, Want::default(), plan, now_world)
             .await?;
@@ -746,9 +755,6 @@ impl MlsWire {
     /// This device's place among the leaves that may commit the ends: the
     /// roster head's proposer's first, then by device.
     async fn my_turn(rt: &Rt, g: &RoomGroup, room: &str, plan: &Plan) -> u64 {
-        if g.group_ref().call().is_some() {
-            return Self::call_turn(rt, g, room).await;
-        }
         let proposer = rt
             .rooms
             .get(room)

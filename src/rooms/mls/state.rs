@@ -324,6 +324,26 @@ impl RoomState {
         Ok(())
     }
 
+    /// [`Self::forget_room`], and what was set aside before: nothing of the
+    /// room's groups stays, for a device that has left it.
+    ///
+    /// # Errors
+    /// A store fault: what is not deleted yet is found again by the next call.
+    pub async fn forget_every_place(&self, room_id: &str) -> Result<(), RoomStateError> {
+        for n in 0..self.place(room_id).await? {
+            for kind in [KIND_GROUP_STATE, KIND_PENDING_JOIN, KIND_MEMBER_JOINS] {
+                let ns = match n {
+                    0 => namespace_for(room_id, kind),
+                    n => format!("mls/{room_id}/{kind}/{n}"),
+                };
+                for (key, _) in self.store.list(&ns, b"").await? {
+                    self.store.delete(&ns, &key).await?;
+                }
+            }
+        }
+        self.forget_room(room_id).await
+    }
+
     /// The pending-join material for `room_id`, if a KeyPackage was published
     /// and no Welcome consumed yet.
     ///

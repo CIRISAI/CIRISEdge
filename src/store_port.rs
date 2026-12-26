@@ -272,6 +272,19 @@ pub enum MayShow {
     Waiting(WaitKind),
 }
 
+/// The store's answer to "does this node refuse this key" (CC 3.4, a node's
+/// refusal of a peer; CC 5.4.6, ignore and block).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Refuses {
+    /// No refusal in force names the key, the person it is a device of, or
+    /// the owner of the node it is.
+    No,
+    /// One does. It is this node's own act and nobody is told of it.
+    Yes,
+    /// The store cannot say yet. Not refused until it can.
+    Waiting(WaitKind),
+}
+
 /// The store's answer to "may this key's own route carry it as a transit
 /// identity" (CC 3.3.6.2, CC 3.4.7.3 Clauses A, C, D): only a node key is
 /// reached by a route of its own; an agent is reached through its node.
@@ -1799,6 +1812,19 @@ pub trait StorePort: Send + Sync + 'static {
     async fn may_go_direct(&self, me: &PeerRef, peer: &PeerRef) -> Result<MayShow, PortError> {
         let _ = me;
         self.may_show_address(peer).await
+    }
+
+    /// Whether node `me` refuses `peer`: a key of a peer its person blocked, a
+    /// device of theirs or a node they own (CC 3.4). The store applies the
+    /// refusal to rows by itself, with the exceptions it has for a room both
+    /// are in. Edge asks for what is answered or taken without a row: a
+    /// request, and sealed mail outside such a room.
+    ///
+    /// A store that cannot answer returns [`PortError::Unavailable`], which a
+    /// caller reads as `Waiting`. The default answers `Unavailable`.
+    async fn refuses(&self, me: &PeerRef, peer: &PeerRef) -> Result<Refuses, PortError> {
+        let _ = (me, peer);
+        Err(PortError::Unavailable("refuses not provided".to_owned()))
     }
 
     /// Whether `peer` shares a room with this node or is a consented contact:

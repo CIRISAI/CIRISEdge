@@ -72,6 +72,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use tokio::sync::Mutex;
 
+use crate::call::group::CallReach;
 use crate::call::types::CallId;
 use crate::rooms::mls::group::{
     key_material_from_bytes, key_material_to_bytes, key_package_from_bytes, key_package_to_bytes,
@@ -112,10 +113,13 @@ pub use heads::{
 #[path = "mls_calls.rs"]
 mod calls;
 use calls::CallRt;
+#[path = "mls_leave.rs"]
+mod leave;
 pub use calls::{
-    MLS_CALL_ADD_REFUSED, MLS_CALL_FORK_DECIDED, MLS_CALL_GROUP_FORGOTTEN, MLS_CALL_GROUP_STARTED,
-    MLS_CALL_HOLD_BACK_MS, MLS_CALL_REMOVAL_REALISED,
+    MLS_CALL_ADD_REFUSED, MLS_CALL_FORK_DECIDED, MLS_CALL_GAVE_WAY, MLS_CALL_GROUP_FORGOTTEN,
+    MLS_CALL_GROUP_STARTED, MLS_CALL_HOLD_BACK_MS, MLS_CALL_REMOVAL_REALISED,
 };
+pub use leave::{MLS_LEAVE_NOT_TOLD, MLS_SEAT_LEFT};
 
 /// The coalescing window for removals, in ms (CC 5.1, T = 2 s): the same
 /// constant as the rooms wire's.
@@ -709,6 +713,9 @@ struct RoomRt {
     lost: Option<LostRec>,
     /// This device's ask to be added again, begun and not answered.
     ask: Option<AskRec>,
+    /// A roster head said this device's own member is out: whether it has left
+    /// is asked of the store on the next full round.
+    leave_due: bool,
     /// The Commits of the Welcomes this device read while asking and could not
     /// join from.
     ask_welcome_failed: BTreeSet<RowId>,
@@ -958,6 +965,10 @@ pub struct MlsWire {
     count: Arc<dyn Fn(&'static str) + Send + Sync>,
     counts: Arc<StdMutex<BTreeMap<&'static str, u64>>>,
     rt: Mutex<Rt>,
+    /// Whom the calls reach now, by room and call. It is kept beside the runtime,
+    /// which a round holds for as long as it takes: a member that has begun a
+    /// Commit looks here once more before it makes it (#1245).
+    reaches: StdMutex<HashMap<(String, CallId), CallReach>>,
     full_rounds: AtomicU64,
     timer_rounds: AtomicU64,
 }
@@ -1030,6 +1041,7 @@ impl MlsWire {
             count: both,
             counts,
             rt: Mutex::new(rt),
+            reaches: StdMutex::default(),
             full_rounds: AtomicU64::new(0),
             timer_rounds: AtomicU64::new(0),
         })
@@ -1227,13 +1239,15 @@ impl MlsWire {
         }
         let mut any = false;
         for m in note.removed {
-            if m != me {
-                for c in r.calls.values_mut() {
-                    c.note_removed(&m, now_patience);
-                }
-                r.joins.remove(&m);
-                any |= r.removals.insert(m);
+            if m == me {
+                r.leave_due = true;
+                continue;
             }
+            for c in r.calls.values_mut() {
+                c.note_removed(&m, now_patience);
+            }
+            r.joins.remove(&m);
+            any |= r.removals.insert(m);
         }
         if any && r.removal.is_none() {
             r.removal = Some(Window {
@@ -1292,7 +1306,7 @@ impl MlsWire {
         // Where not every room has its turn at once (the pools), the one with the
         // latest call goes first, then as the host installed its seats.
         rooms.sort();
-        let rooms: Vec<String> = rooms.into_iter().map(|(_, _, k)| k).collect();
+        let mut rooms: Vec<String> = rooms.into_iter().map(|(_, _, k)| k).collect();
         // A door that reads the store answers what it has not read yet with a
         // wait and reads it after the pass (`LeafDoorPort::prime`); the pass
         // runs again when that read anything, at most MLS_DOOR_PASSES times,
@@ -1308,6 +1322,8 @@ impl MlsWire {
                         c.read_again();
                     }
                 }
+                self.leave_where_out(&mut rt, &rooms, now_world).await;
+                rooms.retain(|r| rt.rooms.contains_key(r));
                 let targets = Self::welcome_targets(&rt, &rooms);
                 self.ingest_welcomes(&mut rt, &targets, now_world).await;
             }
@@ -1419,8 +1435,9 @@ impl MlsWire {
         };
         // A device whose start forked sends nothing on the group but its
         // join row (placed above) until its line is extended by another
-        // committer (CC pre16 5.1); its pool is kept.
-        if g.sends_held().await.is_none() {
+        // committer (CC pre16 5.1); its pool is kept. One that owes its join
+        // row still sends that first.
+        if g.sends_held().await.is_none() && !self.owes_join_row(&g).await {
             if reads && self.replay(rt, &g, now_world).await {
                 return Ok(());
             }
@@ -2994,6 +3011,16 @@ impl MlsWire {
             epoch: g.epoch().await,
         });
         WelcomeRead::Joined
+    }
+
+    /// Whether the join row of the group is still to be placed, or can't be read
+    /// now. It is the first row a joiner sends in the group: a Commit before it
+    /// would have a parent whose own line says nothing of that device.
+    pub(super) async fn owes_join_row(&self, g: &RoomGroup) -> bool {
+        let Ok(mark) = mark_key(g.group_ref()) else {
+            return false;
+        };
+        !matches!(self.kv.get(NS_JOIN_OWED, &mark).await, Ok(None))
     }
 
     /// Place the join row this node owes in `room`, if it owes one (CC

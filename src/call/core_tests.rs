@@ -132,6 +132,9 @@ struct Net {
     queue: VecDeque<Packet>,
     filter: Filter,
     linked: BTreeSet<(usize, usize)>,
+    /// Nodes of 47.8.0: what the others say they take they drop unread, and they
+    /// say nothing of the kind.
+    older: BTreeSet<usize>,
     /// Every control message sent, `(from, to, bytes)`, in order.
     controls: Vec<(usize, usize, Vec<u8>)>,
     /// Every datagram sent, `(from, to, link_seq, bytes)`.
@@ -177,6 +180,7 @@ impl Net {
             queue: VecDeque::new(),
             filter: Box::new(|_, _, _| Fate::Deliver),
             linked: BTreeSet::new(),
+            older: BTreeSet::new(),
             controls: Vec::new(),
             datagrams: Vec::new(),
         }
@@ -332,6 +336,10 @@ impl Net {
                     if !self.linked.contains(&(node.min(dst), node.max(dst))) {
                         continue;
                     }
+                    let old = self.older.contains(&node) || self.older.contains(&dst);
+                    if old && crate::call::wire::Carries::decode(&bytes).is_some() {
+                        continue;
+                    }
                     self.controls.push((node, dst, bytes.clone()));
                     let from = node;
                     self.queue.push_back(Packet {
@@ -358,7 +366,13 @@ impl Net {
                         self.answer(node, &publisher);
                     }
                 }
-                CoreOut::NeedLink(_) => {}
+                // This world's hop is of the older form: it asks for nothing.
+                CoreOut::NeedLink(_)
+                | CoreOut::UseParts { .. }
+                | CoreOut::Ask { .. }
+                | CoreOut::Report { .. }
+                | CoreOut::Reported { .. }
+                | CoreOut::Again { .. } => {}
                 CoreOut::Count(t) => *self.nodes[node].counts.entry(t).or_insert(0) += 1,
             }
         }
@@ -566,6 +580,40 @@ fn full_mesh(names: &[(&str, u8)]) -> Net {
 }
 
 // ================================================================ the tests
+
+/// The host hears the largest picture the call takes, also when that changes
+/// because an older node came or went, and also where that node is somebody
+/// else's neighbour. Would catch: a call that stays small after the last older
+/// node has left it, or a large piece that a relay can't pass on.
+#[test]
+fn the_largest_picture_follows_who_is_in_the_call() {
+    const LARGE: usize = 8 << 20;
+    const SMALL: usize = 970_752;
+    let limits = |n: &Net, node: usize| -> Vec<usize> {
+        let limit = |e: &CallEvent| match e {
+            CallEvent::FrameLimit { most_bytes } => Some(*most_bytes),
+            _ => None,
+        };
+        n.nodes[node].events.iter().filter_map(limit).collect()
+    };
+    // Carol is the older one, and alice has no link to her, but bob has.
+    let mut n = Net::new(&[("alice", 1), ("bob", 2), ("carol", 3)], &[], 1);
+    n.older.insert(2);
+    n.connect(0, 1);
+    n.run(100);
+    assert_eq!(limits(&n, 0).last(), Some(&LARGE));
+    assert_eq!(limits(&n, 1).last(), Some(&LARGE));
+    n.connect(1, 2);
+    n.run(100);
+    assert_eq!(limits(&n, 1).last(), Some(&SMALL));
+    assert_eq!(limits(&n, 0).last(), Some(&SMALL), "bob would pass it on");
+    n.disconnect(1, 2);
+    n.run(100);
+    for node in [0, 1] {
+        assert_eq!(limits(&n, node), limits(&n, 0));
+        assert_eq!(limits(&n, node)[..], [SMALL, LARGE, SMALL, LARGE]);
+    }
+}
 
 /// Two members hear each other: each publishes, each is heard in order, each
 /// binding was asked about once and answered by the store.
@@ -1140,6 +1188,22 @@ fn the_call_tells_the_host_who_is_linked_the_target_the_lost_and_the_stranded() 
         vec![250_000, 80_000],
         "a 2% move is not a new target"
     );
+    // Up by a tenth and more, down by a little: an encoder over the line fills it.
+    let mut told = |media: f64| {
+        let estimate = CoreIn::Estimate {
+            rate_bps: Some(100_000.0),
+            media_bps: Some(media),
+            stall: false,
+            backlog_ms: None,
+            estimate_age_ms: 0,
+        };
+        n.input(0, estimate);
+        n.nodes[0].core.last_target_bps()
+    };
+    assert_eq!(told(87_000.0), Some(80_000));
+    assert_eq!(told(89_000.0), Some(89_000));
+    assert_eq!(told(87_000.0), Some(89_000));
+    assert_eq!(told(85_000.0), Some(85_000));
     n.disconnect(0, 1);
     n.run(4000);
     assert!(!n.nodes[0]
@@ -1154,6 +1218,72 @@ fn the_call_tells_the_host_who_is_linked_the_target_the_lost_and_the_stranded() 
         .iter()
         .any(|e| matches!(e, CallEvent::Stranded)));
     assert!(n.nodes[0].core.linked().is_empty());
+}
+
+/// A line is shared by all that goes out on it. Would catch: a target for one encoder
+/// that is the whole line's, sent twice, or beside what is passed on for others.
+#[test]
+fn the_target_is_for_one_encoder_less_what_is_passed_on() {
+    let told = |n: &mut Net, node: usize| {
+        let (rate_bps, media_bps) = (Some(1_000_000.0), Some(900_000.0));
+        let estimate = CoreIn::Estimate {
+            rate_bps,
+            media_bps,
+            stall: false,
+            backlog_ms: None,
+            estimate_age_ms: 0,
+        };
+        n.input(node, estimate);
+        n.nodes[node].core.last_target_bps().unwrap()
+    };
+    // To two others, both linked.
+    let mut n = full_mesh(&[("alice", 1), ("bob", 2), ("carol", 3)]);
+    assert_eq!(told(&mut n, 0), 900_000, "no picture yet");
+    n.host(
+        0,
+        HostCmd::Publish {
+            codecs: video_codecs(),
+            framing: Framing::Fragments,
+            kind: StreamKind::Media,
+        },
+    );
+    let video = n.nodes[0]
+        .events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            CallEvent::TrackPublished { stream } => Some(*stream),
+            _ => None,
+        })
+        .unwrap();
+    n.run(2_500);
+    let frame = MediaFrame {
+        codec: CodecClass::TemporalLayered,
+        layer: Layer::BASE,
+        bytes: vec![7; 500],
+        capture_ms: n.now,
+    };
+    let stream = video;
+    n.host(0, HostCmd::Media { stream, frame });
+    // One part of two, and of that what is media: 500 bytes of some 750 on the wire.
+    let bps = told(&mut n, 0);
+    assert!((280_000..=320_000).contains(&bps), "{bps}; {}", n.dump());
+    // Bob stands between alice and carol and passes on what alice says.
+    let mut n = Net::new(&[("alice", 1), ("bob", 2), ("carol", 3)], &[], 1);
+    n.connect(0, 1);
+    n.connect(1, 2);
+    n.run(100);
+    let sound = n.publish_audio(0);
+    n.run(3_000);
+    told(&mut n, 1);
+    for i in 0..50 {
+        n.say(0, sound, &format!("a-{i}"));
+        n.run(40);
+    }
+    assert!(n.heard(2, "alice").len() >= 45, "{}", n.dump());
+    // Fifty times some 280 bytes in two seconds.
+    let bps = told(&mut n, 1);
+    assert!((830_000..=870_000).contains(&bps), "{bps}");
 }
 
 /// A roster change that moves a continuing member's index rebuilds the tables

@@ -89,9 +89,10 @@ pub const IN_SHED: &str = "mesh_media_queue_full";
 /// Refusal token: the layer had no room and nothing was sent.
 pub const CONGESTED: &str = "mesh_media_congested";
 
-/// Capacity of the inbound media queue of one link: 200 ms at 1,276 pkt/s;
-/// older than that is past playout.
-pub const MEDIA_IN_CAPACITY: usize = 256;
+/// Capacity of the inbound media queue of one link: an eighth of a second at the
+/// rate a large frame is spread at ([`super::pace::VIDEO_SPREAD_BYTES`]), so a
+/// call that is not run for a moment loses none of it.
+pub const MEDIA_IN_CAPACITY: usize = 1_024;
 
 /// The plaintext one datagram carries on a base-MTU link (datagram limit 427
 /// less the 26-byte seal). A call cuts every chunk to fit this whatever the

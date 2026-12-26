@@ -139,10 +139,12 @@ async fn node_a_running_call_moves_to_the_direct_path_and_loses_no_frame() {
         let got = talk_both(&c, streams, 20, "move", || {}).await;
         assert!(c.meshes.iter().all(|m| m.direct_links() == 1));
         for (i, v) in got.iter().enumerate() {
-            assert_eq!(
-                *v,
-                (0..1_000).collect::<Vec<u32>>(),
-                "dialler {dialler}: every frame reached {i}, once and in order"
+            let odd: Vec<_> = v.windows(2).filter(|w| w[1] != w[0] + 1).collect();
+            let counts = c.meshes.iter().map(|m| m.call().unwrap().call_counters());
+            assert!(
+                v.len() == 1_000 && odd.is_empty(),
+                "dialler {dialler}: every frame reached {i}, once and in order: {odd:?} {:?}",
+                counts.collect::<Vec<_>>()
             );
         }
         assert_eq!(both(&c, "mesh_media_move_started"), 1, "one end dialled");

@@ -42,8 +42,8 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 use super::link::{
-    Datagram, DatagramError, Destination, DirectAnswer, LinkError, LinkEvent, LinkHandle,
-    LinkLayer, LinkProfile, PathKind, PeerKeys,
+    Datagram, DatagramError, Destination, DirectAnswer, EgressLost, LinkError, LinkEvent,
+    LinkHandle, LinkLayer, LinkProfile, PathKind, PeerKeys,
 };
 use crate::load_ladder::ServiceTier;
 use crate::transport::lifecycle::Lifecycle;
@@ -241,6 +241,10 @@ impl LinkLayer for GuardedLayer {
 
     fn egress_age_ms(&self) -> Option<u64> {
         self.inner.egress_age_ms()
+    }
+
+    fn egress_lost(&self) -> EgressLost {
+        self.inner.egress_lost()
     }
 
     fn set_egress(&self, rate_bps: Option<u64>, floor_bps: u64, media_age_bound_ms: u64) {

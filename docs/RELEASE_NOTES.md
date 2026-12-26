@@ -1,5 +1,83 @@
 # CIRISEdge Release Notes
 
+# v47.9.0: calls with several people, and 4K
+
+**Joining at once.** When three or four devices joined a call within a few seconds, two members often let
+them in at the same moment. The call's keys split in two, and somebody heard nobody to the end of the
+call; two people with a second device could meet it as well. The member second in turn waited two
+seconds for the first one's decision, which can take six seconds to make and more to arrive. A device
+says now that it begins, on the call's own links; the others wait for it, and one that has begun as well
+gives way (#1245, CIRISServer#1120). The same holds when somebody leaves. Every device in the call needs this
+release for it: with two older ones among four, some heard nobody in each of three tries.
+
+**Rooms of five and more** are read in a fraction of the time, with persist v63.6.0 (CIRISServer#1121).
+
+**Large pictures, up to 4K.** A sharp picture, or a shared screen full of text, is a million bytes and more.
+Edge cut it into pieces of 245 bytes, each signed and sealed; they left in one burst, overran the queues
+on the way, and the sound waited behind them. Of pictures of 200 KB one in fifteen arrived, and the image
+stood still. A piece is 8 KB now and each link divides it for itself; a picture is sealed bit by bit, with
+the sound going on in between; and what gets lost on the way is asked for again within milliseconds.
+Between two devices on one machine a 4K call runs both ways at once, 30 pictures a second with one of
+2 MB each second, and nothing is missing: the sound is 10 ms late at most (#1251, #1247, CIRISServer#1123).
+All in the call need this release for it; with an older one among them pictures stay under 1 MB.
+
+**On a narrow line** a call used to fall apart: what a picture had too much stood in queues that Edge could
+not see, in the computer's network buffer and in the router, with the sound behind it. Edge now lets only so
+much of a picture out as the line takes, the other end says what arrives when, and the camera is told how much
+to send. The sound goes first and never waits. In our tests a call that begins with four times what the line
+carries loses no sound, and when somebody else takes most of the line for a while the picture is whole again
+within a few seconds. When the line is free the call goes back to its full sharpness (CIRISServer#1130).
+Between whole nodes, 60 seconds each, both ways at once:
+
+| line | sound | pictures |
+|---|---|---|
+| home network, 21 and 40 Mbit/s of picture | 100% | 100% |
+| 100 Mbit/s that loses 0.5%, 21 and 40 Mbit/s of picture | 100% | 100% |
+| 25 Mbit/s that loses 1% | 100% | 100% |
+| 10 and 5 Mbit/s, a call that begins with 21 | 100% | 100% |
+| 100 Mbit/s of which only 5 are left for 25 seconds | 99.9% | 97.5%, whole again after 5 seconds |
+
+**Where not even the voices fit**, single sounds are left out and the rest comes in time. Four people who
+only talk need about 1.2 Mbit/s up each (#1259), three about 0.8. With 1 Mbit/s four hear 98% of each other,
+95 in 100 sounds within 0.22 s, and with half of that two thirds.
+
+**In calls of three and more** one device passes on for the others. If its clock was half a second ahead of the
+speaker's, it passed on nothing. It no longer matters whose clock says what.
+
+**A picture that is lost for good** no longer stays broken. Whoever misses it says so, and the camera at the
+other end makes a fresh one.
+
+**A joiner that is being let in** no longer gives up after twenty seconds. While somebody in the call is
+reached it waits on, a minute at most (#1249, CIRISServer#1121).
+
+**A new group is there at once.** Its invitations and keys were more letters than a link took in a minute, and
+the rest waited for the next: six groups in a row took up to 75 seconds (CIRISServer#1121).
+
+**No letter is lost on the way.** A server that passed a letter on and was told "not now" by the recipient had
+kept no copy, and a device that came back to many waiting letters got some of them only the next time it
+connected. The server keeps each one until it has arrived, and tries again within seconds
+(CIRISServer#1130). This matters most while some devices still have the older version.
+
+**A line that becomes slower.** The sound of a call no longer stops for good when the line's delay grows,
+as from Wi-Fi to a mobile line (#1244).
+
+**Direct paths on slow lines.** Two devices that found a direct path measured how large a packet it
+carries for 0.6 s, which is less than an answer takes on a line of 200 kbit/s. The link then went on with
+the smallest packets, at a fraction of the line's speed (leviculum#133). It waits for the answer now.
+
+**After a restart at home.** Where one device had the other's address, by a contact code, a first message
+could wait five seconds after the other restarted: the server then knew the way to the first one only
+through the second (#1243).
+
+**Blocking.** Somebody who is blocked gets no answer from this node, and their mail is taken only into a
+room both are in (#1181). A device that leaves a room lets go of its keys there (#1202).
+
+**Known.** In a call of three and more with pictures on narrow lines somebody can lose another's picture and
+sound to the end of the call (#1256); a host should offer pictures between two until that is mended.
+
+If a call's keys do split, a device on the losing side stays without sound until a new call is
+started; entering the same call again does not help (#1246). The cure needs a new rule and comes later.
+
 # v47.8.0: messages arrive whole, and a new device gets everything
 
 **A message and its text.** A chat message travels as a row with its text beside it. The two could part in

@@ -2,6 +2,152 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.9.0
+
+### Changed
+- **persist v63.6.0, CIRISVerify v27.0.0, Kernel 0.12.1.** A room of five and more is read in a fraction of the
+  time (CIRISServer#1121). A row whose text is still being kept is asked for again and never told as "not
+  held". A room whose founding names holders of duties names one of `moderate`, or it seats nobody; every
+  released CIRISServer did.
+
+### Added
+- **A person's block is honoured beyond the rows** (#1181; CC 3.4, CC 5.4.6). A node that refuses a peer
+  gives their requests no answer: not the handler's, not the door's own `Busy`, and no pairing code is
+  shown for their join. It looks at who signed the request and at whose link it came on, so a fresh key
+  does not help. Sealed mail of theirs is dropped, for this node or to be carried, unless it is addressed
+  to a key of a room both are in. The rows of such a room are taken as before; hiding them is the app's.
+  Counters: `mesh_request_refused_peer`, `mesh_mail_refused_peer`.
+- **`MeshHandle::mls_leave_seat(room)`** (#1202): a device that leaves a room withdraws its vouch there,
+  so the others commit its leaf out, and drops its seat, the room's groups (chat and calls), its leaf key
+  and its KeyPackages' secrets, also at rest. Safe to repeat, also with no seat installed. A roster head
+  that says this member is out does the same by itself, once the store reads it so. Counters:
+  `mls_seat_left`, `mls_leave_not_told`.
+- `CallEvent::FrameLimit { most_bytes }`: the largest picture the call takes, as soon as it is known and when
+  it changes. 8 MiB with everybody on this release, less with an older node in the call.
+- `StorePort::refuses(me, peer)`, answered by persist's `ask::claims::refused_at`. The default answers
+  `Unavailable`, which refuses nobody.
+
+### Fixed
+- **A 4K picture comes through, both ways at once** (#1251, #1247, #976, CIRISServer#1123). Two in a call,
+  30 pictures a second of 160 KB and a keyframe of 2 MB each second, over real TCP links on one machine: every
+  picture and every sound arrives, the latest sound 10 ms after it was made. Before, one keyframe of 200 KB in
+  fifteen did.
+  - A chunk carries 8 KB where all in the call take that, not 245 bytes: a thirtieth of the signatures and
+    seals. Each hop divides it for its own link (`call::parts`). Each end says what it takes (`Carries`, kind
+    0x0A), which a node up to 47.8.0 drops unread; with one of those in the call its pieces are as before.
+  - A frame is sealed in slices between other work (`Sender::begin`, `seal_some`), so sound and what comes in
+    never wait for it. A frame may be 8 MiB (`MAX_FRAME_BYTES`); with an older node in the call 970,752 bytes.
+  - A datagram that did not come is asked for again after 5 ms, up to eight times; whoever sent it keeps the
+    last second and repeats a fifth of it at most. Counters: `call_datagrams_asked_for`,
+    `call_datagram_sent_again`, `call_datagram_not_sent_again`, `call_datagram_repaired`.
+    That includes what was lost before the first one that came: a call's first picture leaves with fifty at
+    once, and of those another arrives first than was sent first.
+  - A picture that can't be had is said to its publisher (`PictureMissing`, kind 0x0B), whose host hears
+    `KeyframeWanted`; nobody told it until now. While that goes on, the space between two requests doubles
+    from one second to four.
+  - Video with no known limit of the line goes out at 16 KB a millisecond after the first 64 KB, and a unit
+    counts for 2 KB at least. A call's sound goes before it. The queue a call's packets arrive in holds an
+    eighth of a second at that rate.
+  - Over a direct path the socket is asked to hold 4 MB of what comes (leviculum#135): Windows gives 64 KB by itself, four
+    milliseconds of a large picture.
+- **A call fits itself to its line** (CIRISServer#1130). The rate control read the age of what the link layer
+  holds, and that says nothing while no rate is set; a rate was set only once it said something. So on real
+  lines it never came into force, no `TargetBitrate` was ever sent, and on an uplink of 10 Mbit/s a picture of 21
+  left 9% of the sound, three seconds late.
+  - The receiver says now when it got what, four to a hundred times a second by how much comes, and the sender
+    reads the queue off the delay, wherever it stands: in the kernel, in a router, on the other side of a server
+    (`call::parts::Report`, `EgressPort::line`, `BudgetCore::observe_line`).
+  - Only so much is on the way unconfirmed as the line takes (`Sent::room`): 64 KB at first, twice as much with
+    each round trip that finds no queue, and where there is one what gets through in a round trip and a tenth of
+    a second. Pictures wait for room, where they can still be dropped; sound never does. Without it both ends
+    filled the kernel's buffers with seconds of pictures, what either said of the line stood behind them, and
+    there was no sound for 30 s.
+  - A queue that stays for 0.3 s is a full line; a large picture that fills one for a moment is none. The rate
+    goes under what gets through until nothing stands on the line, back to near that, and from there it feels
+    its way with small pushes. Loss of over a tenth counts too. A line that falls silent is one cut, and when it
+    is back so is the rate it had.
+  - The target is what the app may produce, sound and pictures together: what this node passes on for others is
+    taken off, and the rest divided by the copies it sends of its own picture. It was the whole line's.
+    What seals, signatures and framing cost beside it is taken off too, an eighth of a picture: an encoder that
+    did as it was told was over the line for good. It is told when it rises by a tenth or falls by three
+    hundredths.
+  - What has grown too old drops out of the pacer at once, and with it what nearly has: the pacer paid for each
+    such piece out of what the jam had left it, up to half a minute without a picture on a free line, and a
+    queue as long as pictures are good for sent a part of each and none whole.
+  - At under 0.3 Mbit/s a picture still goes out: a piece may cost more than the pacer's bucket holds.
+  - The receiver puts sound and picture in order each by itself, and waits only for what can still come. They
+    share their numbers, and each sound waited 320 ms for picture pieces that were never sent.
+  - What is asked for again does not fill the line. A datagram that a full line dropped was asked for eight times
+    before an answer could be there, and each ask got a copy: a second without room left one sound in five for
+    many more. One ask goes out for five datagrams that come, a copy on its way is not sent once more, and none
+    of a sound that nobody waits for by then. How much may be sent again at once goes by what was sent in the
+    last second.
+  - Where not even the sound fits, one here and one there is left out and the rest is in time: a quarter of a
+    second of sound may be on the way, and no more. Counter: `call_sound_over`. The tree is not told of it: it
+    would throw out whole listeners, who then hear nothing of a speaker to the end of the call.
+  - With an older node at the other end, what a full queue here refuses says it instead of a report.
+- **A member that passes on for others may have a clock that is off.** It took the speaker's time for its own: with
+  its clock 0.4 s ahead it threw away all sound it should have passed on, and all pictures from 0.8 s.
+- **A letter that is told to be held is kept until its recipient has it** (CIRISServer#1130). A mail node that
+  passed an envelope on told the sender it was held and kept no copy: what the recipient then refused, for its
+  rate, was gone. And held mail went out again only on a new link, so a device that came back to 32 letters and
+  took 20 got the rest the next time it connected. Each is kept until it is acknowledged now, and goes out
+  again after 5 s and then in doubling gaps up to 80. A recipient's box holds 128 and 1 MiB (it was 32 and
+  256 KiB); where it is full of what is under way the sender is told `RateLimited` and keeps his own. Counter:
+  `mesh_mail_recipient_busy`.
+- **A packet for a link that has just closed goes out on the next one**: a call that moved to its direct path at
+  that moment lost it.
+- **A receiver no longer leaves its only source when a camera is switched off.** The pause was read as the
+  source's silence if the last chunk before it had come out of turn, as one that was repeated does.
+- **A rate limit that is gone is told**: `CallEvent::TargetBitrate { bps: u64::MAX }`. A call that had to go down
+  once stayed there.
+- **The invitations, answers and keys of a new group fit in a link's mail budget** (CIRISServer#1121). It was 20
+  letters a minute, and whoever was refused waited for the minute to end; it is 60 at once now and one more
+  each second (`MailboxConfig::per_link_at_once`, `per_link_every_ms`, in place of `per_link_per_window`).
+  Strangers and room bodies are counted as before.
+- **A joiner signs no Commit before its own join row stands.** Where the store had no answer for that row yet,
+  the round went on, and could let somebody else in.
+- **What the network layer loses of a call is counted** (#1248, CIRISServer#1122): packets that a full queue
+  refused, and media that grew too old in one. It was counted there and read by nobody. Counters:
+  `mesh_egress_refused_audio`, `mesh_egress_refused_video`, `mesh_egress_refused_other`,
+  `mesh_egress_aged_media`. `LinkLayer::egress_lost`. And on the way in: `mesh_ingress_datagram_shed`,
+  `mesh_ingress_datagram_unknown_link`, `mesh_ingress_transport_queue_full`.
+- **Somebody who is being let into a call no longer gives up** (#1249, CIRISServer#1121). A join ended after
+  twenty seconds whether anybody was there or not, once a second before it was let in. While a member of the
+  call is reached it waits on, a minute at most. `LET_IN_AT_MOST`.
+- **The first message after a restart at home no longer waits five seconds** (#1243, leviculum
+  0.35.0+ciris.7). A device with a line of its own to another, by a contact code's address, announced itself on
+  that one alone. The other passed it on, and the server both use then sent whoever asked for the first device by way
+  of the second. When the second restarted and asked for the way itself, it got no answer. The same
+  announce now goes out on the device's other lines too, and the server keeps the direct way.
+- **A slow line keeps its speed on a direct path** (leviculum#133). After two devices had found a direct path
+  the size of a packet on it was measured for 0.6 s, which is less than an answer takes on a line of 200
+  kbit/s. The link then went on with the smallest packets, at a fraction of the line's speed, and a new
+  device showed its chat after 109 s. The measurement waits as long as the path's own answers take now.
+- **People who join a call close together all hear each other** (#1245, CIRISServer#1120). The member second
+  in turn let the waiting ones in as well after two seconds, for it had not seen the first one's Commit, which
+  can take six to arrive. Two Commits split the call's keys, and somebody heard nobody. A member's hello
+  says at once how far it is, and that it is making the next one: who hears that begins none, twelve seconds
+  at most, and who has begun listens while it works and gives way to a member before it. Counter:
+  `mls_call_gave_way`. The bit is the epoch's highest, so a node on an older release goes on reading a hello.
+  The same rule holds for a removal, where the three seconds of 47.8.0 were too few when a Commit takes longer.
+  Who moves up because somebody is gone waits anew, and an attendee before it without a link yet is waited for.
+  Nobody waits longer while the first in turn is there. `CallGroups::reach` takes a `CallReach` now.
+- **A call goes on when its line becomes slower** (#1244). A chunk is dropped when it comes more than 400 ms
+  (video 800) later than the least delay seen. That least delay never went up, so from the moment a line was
+  400 ms slower everything was dropped until the call had a new key: Wi-Fi to a slow mobile line, or a
+  direct path to a far relay. It is the least of the last ten to twenty seconds now, and when everything has
+  been late for a second it goes up at once. A single late chunk is dropped as before; and one chunk with a
+  stamp ahead no longer makes all others late. Counter: `call_age_floor_raised`.
+- **A new link does not begin with the trust-root set again** (#1210). Each end sent it first on every
+  link, and on a slow line what a person had just written waited up to six seconds behind nine rows the
+  peer had. A peer known by its key is now sent only what did not cross to it before, on a link that
+  stayed up for a minute; after six hours, and after a restart, the whole set once more. A stranger gets
+  it as before. Counter: `mesh_accord_already_shown`.
+- **A long catch-up drops no offer** (#1224). The walk goes at most 2,048 rows ahead of what the peer asks
+  for, and repeats wait while it is behind: past that the peer dropped offers and heard of those rows
+  minutes later.
+
 ## 47.8.0
 
 ### Changed

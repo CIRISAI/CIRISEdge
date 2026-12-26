@@ -62,7 +62,11 @@ async fn town(seed: u8) -> Town {
         role: None,
     }];
     let holders: [&str; 1] = [c.pen.iss.as_str()];
-    let duties: [(&str, &[&str]); 2] = [("founding", &holders), ("takedown", &holders)];
+    let duties: [(&str, &[&str]); 3] = [
+        ("founding", &holders),
+        ("moderate", &holders),
+        ("takedown", &holders),
+    ];
     let founded = found_room(
         &c.pen,
         &Founding {

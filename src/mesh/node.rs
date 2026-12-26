@@ -64,7 +64,7 @@ use super::budget::MeshCallGauges;
 use super::bulk::{BulkBook, Lane, BULK_STATEMENT_KIND, BULK_STATEMENT_V1};
 use super::dialer::{DialAction, DialEvent, Dialer, DialerConfig};
 use super::driver::{
-    accord_frames_to_send_first_with, run_peer, AdmittedWake, Clock, Counters, DriverConfig,
+    accord_frames_of, count_accord_sent, run_peer, AdmittedWake, Clock, Counters, DriverConfig,
     DriverPulse, FinalBook, PeerChannels, RowBook,
 };
 use super::frame::{
@@ -77,7 +77,9 @@ use super::kept::{
 };
 use super::keys::{check_pinned, KeyError, NodeLinkKeys, OwnRoute, PinnedView};
 use super::late_reader::{LateHost, LateReader, LateReaderConfig};
-use super::link::{CloseReason, Destination, LinkError, LinkHandle, LinkLayer, PathKind, PeerKeys};
+use super::link::{
+    CloseReason, Destination, EgressLost, LinkError, LinkHandle, LinkLayer, PathKind, PeerKeys,
+};
 use super::mailbox::{Membership, SendOutcome};
 use super::media::MediaPort;
 use super::metrics::Recorder;
@@ -173,6 +175,23 @@ const REPLICATION_REFUSALS: &[&str] = &[
 ];
 /// Count: a connection of this node to another had been lost and is back.
 pub const TOKEN_CARRIER_BACK: &str = "mesh_node_carrier_back";
+/// Count: own audio packets a full queue in the link layer refused: they are
+/// lost.
+pub const TOKEN_EGRESS_REFUSED_AUDIO: &str = "mesh_egress_refused_audio";
+/// Count: own video packets a full queue in the link layer refused: they are
+/// lost, and the frame with them.
+pub const TOKEN_EGRESS_REFUSED_VIDEO: &str = "mesh_egress_refused_video";
+/// Count: own packets of any other class refused there; they are sent again.
+pub const TOKEN_EGRESS_REFUSED_OTHER: &str = "mesh_egress_refused_other";
+/// Count: own audio and video packets that grew too old in a queue there.
+pub const TOKEN_EGRESS_AGED_MEDIA: &str = "mesh_egress_aged_media";
+/// Media datagrams that came and were dropped, for this node's queue was full.
+pub const TOKEN_INGRESS_SHED: &str = "mesh_ingress_datagram_shed";
+/// Media datagrams that came on a link this node does not hold.
+pub const TOKEN_INGRESS_UNKNOWN: &str = "mesh_ingress_datagram_unknown_link";
+/// Data that came and was dropped, for the transport's queue to this node was
+/// full.
+pub const TOKEN_INGRESS_EVENTS: &str = "mesh_ingress_transport_queue_full";
 /// Count: a link was attributed and the dial policy ordered it closed, so no
 /// replication session was started on it.
 pub const TOKEN_REPL_SKIPPED: &str = "mesh_node_repl_skipped";
@@ -750,6 +769,10 @@ struct LinkInfo {
     /// Where the far end's replication session was first heard on it (its
     /// policy kept the link), in [`Inner::link_order`].
     far_kept_at: Option<u64>,
+    /// The last request looked at on it was one of a peer this node refuses:
+    /// what the request door answers by itself (`Busy`, an answer kept) is not
+    /// sent either.
+    refused: bool,
 }
 
 /// A person fetch for one (target, identity): under way, or done at a time.
@@ -884,6 +907,8 @@ struct Shared {
     bulk_repl: bool,
     person_pace_ms: u64,
     accord_bundles: AccordBundles,
+    /// Which peer was handed which accord frames (CIRISEdge#1210).
+    accord_shown: Mutex<super::accord::AccordShown>,
     /// The host's serve seats and a count bumped on every change.
     host_seats: Mutex<(u64, Vec<PeerRef>)>,
     /// One walk at a time across this node's sessions; `None` on a seat.
@@ -1422,6 +1447,7 @@ impl Mesh {
             bulk_repl: wire.bulk_repl,
             person_pace_ms: wire.person_pace_ms,
             accord_bundles: wire.accord_bundles,
+            accord_shown: Mutex::new(super::accord::AccordShown::default()),
             host_seats: Mutex::new((0, wire.serve_seats.clone())),
             walk_gate: (!own_seat).then(Arc::default),
             me: me.clone(),
@@ -1543,7 +1569,10 @@ impl Mesh {
                 sh: Arc::clone(&sh),
             });
             let (ptask, phandle) = PacerTask::with_gate(
-                Arc::new(LayerEgress(layer.clone())),
+                Arc::new(LayerEgress {
+                    sh: Arc::clone(&sh),
+                    refused: AtomicU64::new(0),
+                }),
                 sink,
                 Some(gate.clone()),
                 Some(done_tx),
@@ -1904,6 +1933,7 @@ async fn dial_loop(
     mut ann_rx: mpsc::Receiver<LinkNote>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let mut egress_lost = EgressLost::default();
     let mut ticker = tokio::time::interval(Duration::from_millis(DIAL_TICK_MS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let quiet = sh.life.quiet.subscribe();
@@ -2004,6 +2034,7 @@ async fn dial_loop(
             },
             () = tick_unless_quiet(&mut ticker, &quiet) => {
                 sh.rec.sweep();
+                count_egress_lost(&sh, &mut egress_lost);
                 ladder_tick(&sh);
                 // One small file, at most once in ten seconds.
                 if sh.strangers.write_due() {
@@ -3041,6 +3072,12 @@ async fn mail_loop(
             () = sleep_unless_quiet(sleep, &quiet) => MailInput::Tick,
             () = wait_true(&mut shutdown) => return,
         };
+        if let MailInput::Routed(r) = &input {
+            if mail_of_refused(&sh, r).await {
+                sh.rec.count(TOKEN_MAIL_REFUSED_PEER, Scope::Node);
+                continue;
+            }
+        }
         let now = host.now_ms();
         wire.handle(input, now);
         // Each membership ask is answered from the store: the mailbox's "room"
@@ -3079,6 +3116,35 @@ async fn mail_loop(
             );
         }
     }
+}
+
+/// Whether `r` is sealed mail this node does not take: its link's peer is
+/// refused, and it is not addressed to a key of a room both are in (CC 3.4:
+/// "a message outside a room both are in"). The row inside an envelope that
+/// somebody else carried here meets the refusal at the store.
+async fn mail_of_refused(sh: &Shared, r: &Routed) -> bool {
+    use crate::store_port::{peer_thumbprint, NodeStanding};
+    let (Some(peer), Frame::Sealed { recipient, .. }) = (&r.peer, &r.frame) else {
+        return false;
+    };
+    if !refuses(sh, peer).await {
+        return false;
+    }
+    let Ok(Some(group)) = sh.store.room_of_key(recipient).await else {
+        return true;
+    };
+    for node in [&sh.me, peer] {
+        let Some(node) = peer_thumbprint(node) else {
+            return true;
+        };
+        if !matches!(
+            sh.store.node_member(&group, &node).await,
+            Ok(NodeStanding::Itself(_) | NodeStanding::Through { .. })
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The store's word on one claimed recipient id: does the link's peer (a
@@ -3151,14 +3217,71 @@ async fn wait_true(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-/// The pacer task's egress port: the layer's age reading. The levers are NOT
-/// pushed from here: the per-link pacers push the node's one set
+/// Count what the link layer lost of this node's packets since `seen`
+/// ([`LinkLayer::egress_lost`]); it was counted there and read by nobody
+/// (CIRISServer#1122).
+fn count_egress_lost(sh: &Shared, seen: &mut EgressLost) {
+    let now = sh.layer.egress_lost();
+    for (token, all, before) in [
+        (
+            TOKEN_EGRESS_REFUSED_AUDIO,
+            now.refused_audio,
+            seen.refused_audio,
+        ),
+        (
+            TOKEN_EGRESS_REFUSED_VIDEO,
+            now.refused_video,
+            seen.refused_video,
+        ),
+        (
+            TOKEN_EGRESS_REFUSED_OTHER,
+            now.refused_other,
+            seen.refused_other,
+        ),
+        (TOKEN_EGRESS_AGED_MEDIA, now.aged_media, seen.aged_media),
+        (TOKEN_INGRESS_SHED, now.shed_in, seen.shed_in),
+        (TOKEN_INGRESS_UNKNOWN, now.unknown_in, seen.unknown_in),
+        (TOKEN_INGRESS_EVENTS, now.events_in, seen.events_in),
+    ] {
+        // A layer that was built anew counts from nothing again.
+        let n = all.checked_sub(before).unwrap_or(all);
+        if n > 0 {
+            sh.rec.count_by(token, Scope::Node, n);
+        }
+    }
+    *seen = now;
+}
+
+/// The pacer task's egress port: how far behind the way out is. The levers are
+/// NOT pushed from here: the per-link pacers push the node's one set
 /// (`pace_loop`), so two pacers never fight over `set_egress`.
-struct LayerEgress(Arc<dyn LinkLayer>);
+///
+/// The layer's own age says nothing while no rate is set, and a rate was set only
+/// once it said something: a call on a line too narrow for it was never told
+/// (CIRISServer#1130). So the call's far ends say it ([`CallWire::line`]);
+/// and where they are too old to, media that a full queue refused does.
+struct LayerEgress {
+    sh: Arc<Shared>,
+    /// Media refused so far.
+    refused: AtomicU64,
+}
+
+/// What refused media reads as (ms): over the budget's bound.
+const REFUSED_READS_MS: u64 = super::budget::MD_ABOVE_MS + 50;
 
 impl EgressPort for LayerEgress {
     fn egress_age_ms(&self) -> Option<u64> {
-        self.0.egress_age_ms()
+        let lost = self.sh.layer.egress_lost();
+        let refused = lost.refused_audio + lost.refused_video;
+        let more = refused > self.refused.swap(refused, Ordering::Relaxed);
+        self.sh
+            .layer
+            .egress_age_ms()
+            .max(more.then_some(REFUSED_READS_MS))
+    }
+
+    fn line(&self) -> Option<super::budget::LineReading> {
+        self.sh.call.get()?.line()
     }
 }
 
@@ -3656,10 +3779,10 @@ impl crate::call::group::CallGroups for NodeCallGroups {
         &self,
         room: &crate::call::types::RoomRef,
         call: crate::call::types::CallId,
-        devices: std::collections::HashSet<String>,
+        reach: crate::call::group::CallReach,
     ) {
         if let Some(m) = self.0.mls.as_ref() {
-            m.call_reach(room, &call, devices, self.0.clock.now_ms())
+            m.call_reach(room, &call, reach, self.0.clock.now_ms())
                 .await;
             self.0.mls_wake.notify_one();
         }
@@ -4883,6 +5006,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
             initiator,
             keyed_at: 0,
             far_kept_at: None,
+            refused: false,
         },
     );
     sh.bump_links();
@@ -5242,6 +5366,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                 initiator,
                 keyed_at,
                 far_kept_at: None,
+                refused: false,
             },
         );
     }
@@ -5263,7 +5388,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                 .any(|(h, i)| *h != link && i.destination == Some(d))
         });
     if !accord_deferred {
-        send_accord_first(&sh, link, &frames_out).await;
+        send_accord_first(&sh, link, keyed_peer.as_ref(), &frames_out).await;
         if let Some(r) = release_tx.take() {
             let _ = r.send(());
         }
@@ -5379,7 +5504,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                             }
                             if keep && alive {
                                 if accord_deferred {
-                                    send_accord_first(&sh2, link, &out2).await;
+                                    send_accord_first(&sh2, link, Some(&peer2), &out2).await;
                                 }
                                 let opened = release
                                     .lock()
@@ -5530,6 +5655,12 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             link,
         });
     }
+    if let Some(peer) = &attributed {
+        sh.accord_shown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .link_closed(peer, link, sh.clock.now_ms());
+    }
     // HOOKUP blob and call: the link is gone.
     if let (Some(b), Some(p)) = (sh.blob.get(), &attributed) {
         b.link_down(link, p.clone());
@@ -5638,14 +5769,34 @@ fn far_end_kept(sh: &Shared, link: LinkHandle, destination: [u8; 16]) -> Vec<Lin
 }
 
 /// Ask the store for the accord set, guard it, count what the plan says
-/// under the link's scope, and queue its frames in the store's order.
-async fn send_accord_first(sh: &Arc<Shared>, link: LinkHandle, out: &mpsc::Sender<Frame>) {
+/// under the link's scope, and queue its frames in the store's order, less
+/// what crossed to `peer` on an earlier link. A link whose peer is not known
+/// by its key is handed the whole set.
+async fn send_accord_first(
+    sh: &Arc<Shared>,
+    link: LinkHandle,
+    peer: Option<&PeerRef>,
+    out: &mpsc::Sender<Frame>,
+) {
     let rec = Arc::clone(&sh.rec);
     let counters = Counters::forwarding_by(Arc::new(move |token, n| {
         rec.count_by(token, Scope::Link(link), n);
     }));
-    for f in accord_frames_to_send_first_with(sh.store.as_ref(), &counters, sh.accord_bundles).await
-    {
+    let mut frames = accord_frames_of(sh.store.as_ref(), &counters, sh.accord_bundles).await;
+    if let Some(peer) = peer {
+        let now = sh.clock.now_ms();
+        let shown;
+        (frames, shown) = sh
+            .accord_shown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .to_send(peer, link, frames, now);
+        if shown > 0 {
+            counters.add_by(super::accord::TOKEN_ACCORD_SHOWN, shown);
+        }
+    }
+    count_accord_sent(&frames, &counters);
+    for f in frames {
         if out.send(f).await.is_err() {
             return;
         }
@@ -6469,22 +6620,26 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
     };
     let (decision, replaced, stale) = decision;
     withdraw_replaced(sh, link, replaced, stale);
+    let bulk = matches!(frame, Frame::Request { kind, .. } if *kind == BULK_STATEMENT_KIND);
+    // A peer this node refuses hears nothing (`request_of_refused`).
+    let silent = !bulk && sh.lock().links.get(&link).is_some_and(|i| i.refused);
     match decision {
         RequestDecision::Refused { token, respond } => {
             // The first request from a key the door has not admitted yet waits
             // for the key (the asker repeats it). For the bulk statement that
             // is a wait, counted by name, not a refusal of the peer.
-            let bulk_wait = token == super::request::TOKEN_KEY_PENDING
-                && matches!(frame, Frame::Request { kind, .. } if *kind == BULK_STATEMENT_KIND);
-            if bulk_wait {
+            if bulk && token == super::request::TOKEN_KEY_PENDING {
                 sh.rec
                     .count("mesh_bulk_statement_key_pending", sh.scope_of(link));
             } else {
                 sh.rec.refused(token, sh.scope_of(link));
             }
-            if let Some(f) = respond {
+            if let Some(f) = respond.filter(|_| !silent) {
                 send_on(sh, link, f);
             }
+        }
+        RequestDecision::AnswerAgain { .. } if silent => {
+            sh.rec.count(TOKEN_REQUEST_REFUSED_PEER, Scope::Node);
         }
         // HOOKUP fold: the asker proved a pending or answered request again
         // here (its link to us changed).
@@ -6512,53 +6667,64 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
                 key_record,
                 payload,
             };
-            // HOOKUP pairing: a device-join request (kind 2) is ALWAYS held
-            // until the owner has matched the two screens, attributed link or
-            // not (attribution proves who the link is with, not that the
-            // human approved this device). Any other kind is never held. The code is shown here, from the join request itself. With
-            // no host listening (the receiver was never taken) nobody can
-            // confirm, so the join is refused by name: it fails closed.
             if kind == JOIN_REQUEST_KIND {
-                let listens = sh
-                    .pairing_rx
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_none();
-                if !listens {
-                    sh.rec.refused(TOKEN_PAIRING_NO_LISTENER, sh.scope_of(link));
-                    answer_refused(sh, link, request_id, TOKEN_PAIRING_NO_LISTENER);
-                    return;
-                }
-                show_pairing_code(sh, link);
-                let held = sh
-                    .pairing
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .on_request_delivered(now, link, request_id);
-                match held {
-                    Ok(None) => {
-                        sh.lock().held_requests.insert(request_id, req);
-                        return;
+                // Looked at before a code is shown for it.
+                let sh2 = Arc::clone(sh);
+                sh.spawn(async move {
+                    if !request_of_refused(&sh2, &req).await {
+                        hold_join(&sh2, req);
                     }
-                    Ok(Some(ev)) => {
-                        pairing_act(sh, vec![ev], Some(req));
-                        return;
-                    }
-                    // No code on this link (its handshake named no peer): the
-                    // join cannot be matched, so it is refused, never run.
-                    Err(PairingError::UnknownLink) => {
-                        sh.rec.refused(TOKEN_PAIRING_NO_CODE, sh.scope_of(link));
-                        answer_refused(sh, link, request_id, TOKEN_PAIRING_NO_CODE);
-                        return;
-                    }
-                    Err(e) => {
-                        sh.rec.refused(e.token(), sh.scope_of(link));
-                        answer_refused(sh, link, request_id, e.token());
-                        return;
-                    }
-                }
+                });
+                return;
             }
             run_request(sh, req);
+        }
+    }
+}
+
+/// HOOKUP pairing: a device-join request (kind 2) is ALWAYS held until the
+/// owner has matched the two screens, attributed link or not (attribution
+/// proves who the link is with, not that the human approved this device). Any
+/// other kind is never held. The code is shown here, from the join request
+/// itself. With no host listening (the receiver was never taken) nobody can
+/// confirm, so the join is refused by name: it fails closed.
+fn hold_join(sh: &Arc<Shared>, req: IncomingRequest) {
+    let (link, request_id, now) = (req.link, req.request_id, sh.clock.now_ms());
+    let listens = sh
+        .pairing_rx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_none();
+    if !listens {
+        sh.rec.refused(TOKEN_PAIRING_NO_LISTENER, sh.scope_of(link));
+        answer_refused(sh, link, request_id, TOKEN_PAIRING_NO_LISTENER);
+        return;
+    }
+    show_pairing_code(sh, link);
+    let held = sh
+        .pairing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .on_request_delivered(now, link, request_id);
+    match held {
+        Ok(None) => {
+            sh.lock().held_requests.insert(request_id, req);
+        }
+        Ok(Some(ev)) => pairing_act(sh, vec![ev], Some(req)),
+        // The link closed while the store was asked: the asker proves its
+        // request again on its next link, where it is looked at anew.
+        Err(PairingError::UnknownLink) if !sh.lock().links.contains_key(&link) => {
+            sh.lock().door.release(&request_id);
+        }
+        // No code on this link (its handshake named no peer): the join cannot
+        // be matched, so it is refused, never run.
+        Err(PairingError::UnknownLink) => {
+            sh.rec.refused(TOKEN_PAIRING_NO_CODE, sh.scope_of(link));
+            answer_refused(sh, link, request_id, TOKEN_PAIRING_NO_CODE);
+        }
+        Err(e) => {
+            sh.rec.refused(e.token(), sh.scope_of(link));
+            answer_refused(sh, link, request_id, e.token());
         }
     }
 }
@@ -6610,12 +6776,58 @@ fn send_answer(sh: &Arc<Shared>, link: LinkHandle, links: &[LinkHandle], f: &Fra
     }
 }
 
+/// Count: a request of a peer this node refuses was dropped. It gets no
+/// answer: a visible no would tell the asker of the refusal (CC 5.4.6).
+pub const TOKEN_REQUEST_REFUSED_PEER: &str = "mesh_request_refused_peer";
+/// Count: sealed mail from a peer this node refuses was dropped, for this node
+/// or to be carried, outside a room both are in (CC 3.4). No ack.
+pub const TOKEN_MAIL_REFUSED_PEER: &str = "mesh_mail_refused_peer";
+
+/// Whether this node refuses `peer`. What the store cannot say yet is not a
+/// refusal.
+async fn refuses(sh: &Shared, peer: &PeerRef) -> bool {
+    matches!(
+        sh.store.refuses(&sh.me, peer).await,
+        Ok(crate::store_port::Refuses::Yes)
+    )
+}
+
+/// Whether `req` is a request of a peer this node refuses: its signer, or the
+/// peer whose link it came on (a refused peer that signs with a fresh key is
+/// that peer still). Such a request is dropped here: the door lets go of it,
+/// and what the door says by itself on that link is not sent either, until a
+/// request on it is found to be nobody's this node refuses.
+async fn request_of_refused(sh: &Shared, req: &IncomingRequest) -> bool {
+    let signer = PeerRef::new(&req.sender_key_id);
+    let refused = refuses(sh, &signer).await
+        || match &req.peer {
+            Some(p) if *p != signer => refuses(sh, p).await,
+            _ => false,
+        };
+    let mut g = sh.lock();
+    if let Some(i) = g.links.get_mut(&req.link) {
+        i.refused = refused;
+    }
+    if refused {
+        g.door.release(&req.request_id);
+        drop(g);
+        sh.rec.count(TOKEN_REQUEST_REFUSED_PEER, Scope::Node);
+    }
+    refused
+}
+
 /// Hand a delivered request to its handler, and answer it.
 fn run_request(sh: &Arc<Shared>, req: IncomingRequest) {
     let handler = sh.lock().handlers.get(&req.kind).cloned();
     let sh2 = Arc::clone(sh);
     sh.spawn(async move {
         let (link, request_id) = (req.link, req.request_id);
+        // The bulk plane carries the rows of rooms both are in, which are
+        // taken from a refused peer too; everything else is a request of
+        // theirs, and is dropped as if it had not come.
+        if req.kind != BULK_STATEMENT_KIND && request_of_refused(&sh2, &req).await {
+            return;
+        }
         let (status, body) = match handler {
             Some(h) => h.handle(req).await,
             None => (Status::Refused(NO_HANDLER.to_owned()), Vec::new()),
@@ -7525,6 +7737,24 @@ impl MeshHandle {
         m.note_roster(room, note, self.sh.clock.now_ms()).await?;
         self.sh.mls_wake.notify_one();
         Ok(())
+    }
+
+    /// This device leaves `room` for good, as when its person resigned: its
+    /// vouch there is withdrawn, so the others commit its leaf out, and its
+    /// seat, the room's groups (chat and calls) and every secret of them are
+    /// dropped, also at rest. Leave a running call first, and do not install
+    /// the seat again. Safe to repeat, also with no seat installed. A roster
+    /// head that says this member is out does the same by itself, once the
+    /// store reads it so. See [`MlsWire::leave_seat`].
+    ///
+    /// # Errors
+    /// [`MlsWireError::Off`]; the sealed state: call it again.
+    #[cfg(feature = "rooms-mls")]
+    pub async fn mls_leave_seat(&self, room: &str) -> Result<(), MlsWireError> {
+        let m = self.sh.mls.as_ref().ok_or(MlsWireError::Off)?;
+        let left = m.leave_seat(room, self.world_ms()).await;
+        self.sh.mls_wake.notify_one();
+        left
     }
 
     /// The world's time as the MLS runtime reads it: the host's clock, POSIX

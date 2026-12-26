@@ -110,6 +110,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_wire_send_failed` | `src/mesh/wire/blob.rs` |
 | `blob_wire_store_unavailable` | `src/mesh/wire/blob.rs` |
 | `call_admit` | `src/call/wire.rs` |
+| `call_age_floor_raised` | `src/call/recv.rs` |
 | `call_already_in_a_call` | `src/mesh/wire/call.rs` |
 | `call_attendees_full` | `src/call/core.rs` |
 | `call_binding` | `src/call/wire.rs` |
@@ -121,6 +122,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_chunk_unsolicited` | `src/call/recv.rs` |
 | `call_control_busy` | `src/call/api.rs` |
 | `call_control_closed` | `src/call/api.rs` |
+| `call_datagram_not_sent_again` | `src/call/api.rs` |
+| `call_datagram_repaired` | `src/call/recv.rs` |
+| `call_datagram_sent_again` | `src/call/api.rs` |
+| `call_datagrams_asked_for` | `src/call/api.rs` |
 | `call_end_backgrounded` | `src/mesh/wire/call.rs` |
 | `call_end_host` | `src/call/api.rs` |
 | `call_end_left` | `src/mesh/wire/call.rs` |
@@ -178,6 +183,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_own_media_held_for_removal` | `src/call/core.rs` |
 | `call_own_media_withheld` | `src/call/core.rs` |
 | `call_peer_has_no_key_package` | `src/mesh/wire/call.rs` |
+| `call_picture_missing_heard` | `src/call/core.rs` |
+| `call_picture_missing_said` | `src/call/core.rs` |
 | `call_publisher_unnamed` | `src/call/recv.rs` |
 | `call_refuse` | `src/call/wire.rs` |
 | `call_refused` | `src/mesh/wire/call.rs` |
@@ -193,7 +200,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_roster_stale` | `src/call/core.rs` |
 | `call_roster_too_large` | `src/call/core.rs` |
 | `call_seal_failed` | `src/call/api.rs` |
+| `call_sealing_behind` | `src/call/send.rs` |
 | `call_shed` | `src/call/wire.rs` |
+| `call_sound_over` | `src/call/api.rs` |
 | `call_spacing_ms` | `src/mesh/wire/mls.rs` |
 | `call_stamp` | `src/call/wire.rs` |
 | `call_start_dropped_suspended` | `src/mesh/wire/call.rs` |
@@ -273,6 +282,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `direct_wire_request_refused_direct` | `src/mesh/wire/direct.rs` |
 | `direct_wire_retire_failed` | `src/mesh/wire/direct.rs` |
 | `mesh_accord_already_held` | `src/mesh/replicate.rs` |
+| `mesh_accord_already_shown` | `src/mesh/accord.rs` |
 | `mesh_accord_budget_bytes` | `src/mesh/replicate.rs` |
 | `mesh_accord_budget_statements` | `src/mesh/replicate.rs` |
 | `mesh_accord_bundle_withheld` | `src/mesh/accord.rs` |
@@ -452,6 +462,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_driver_store_corrupt` | `src/mesh/driver.rs` |
 | `mesh_driver_store_unavailable` | `src/mesh/driver.rs` |
 | `mesh_driver_walk_gate_busy` | `src/mesh/driver.rs` |
+| `mesh_egress_aged_media` | `src/mesh/node.rs` |
+| `mesh_egress_refused_audio` | `src/mesh/node.rs` |
+| `mesh_egress_refused_other` | `src/mesh/node.rs` |
+| `mesh_egress_refused_video` | `src/mesh/node.rs` |
 | `mesh_feed_class_unavailable` | `src/mesh/replicate.rs` |
 | `mesh_frame_bad_hops` | `src/mesh/frame.rs` |
 | `mesh_frame_bad_name` | `src/mesh/frame.rs` |
@@ -476,6 +490,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_hello` | `src/mesh/frame.rs` |
 | `mesh_hidden_register_failed` | `src/mesh/wire/hidden.rs` |
 | `mesh_hidden_table_full` | `src/mesh/hidden/table.rs` |
+| `mesh_ingress_datagram_shed` | `src/mesh/node.rs` |
+| `mesh_ingress_datagram_unknown_link` | `src/mesh/node.rs` |
+| `mesh_ingress_transport_queue_full` | `src/mesh/node.rs` |
 | `mesh_link_superseded` | `src/mesh/node/fold.rs` |
 | `mesh_load_announce_held` | `src/mesh/dialer.rs` |
 | `mesh_load_blob_pull_paused` | `src/mesh/pressure.rs` |
@@ -502,10 +519,12 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_mail_out_waiting` | `src/mesh/mailbox.rs` |
 | `mesh_mail_outstanding_full` | `src/mesh/mailbox.rs` |
 | `mesh_mail_rate_limited` | `src/mesh/mailbox.rs` |
+| `mesh_mail_recipient_busy` | `src/mesh/mailbox.rs` |
 | `mesh_mail_recipient_full` | `src/mesh/mailbox.rs` |
 | `mesh_mail_recipient_two_links` | `src/mesh/mailbox.rs` |
 | `mesh_mail_recipients_truncated` | `src/mesh/mailbox.rs` |
 | `mesh_mail_refused` | `src/mesh/mailbox.rs` |
+| `mesh_mail_refused_peer` | `src/mesh/node.rs` |
 | `mesh_mail_room_body_from_stranger` | `src/mesh/mailbox.rs` |
 | `mesh_mail_room_body_no_route` | `src/mesh/mailbox.rs` |
 | `mesh_mail_seen_full` | `src/mesh/mailbox.rs` |
@@ -777,6 +796,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_request_person_rows_rate_link` | `src/mesh/request.rs` |
 | `mesh_request_rate_key` | `src/mesh/gauge.rs` |
 | `mesh_request_rate_link` | `src/mesh/gauge.rs` |
+| `mesh_request_refused_peer` | `src/mesh/node.rs` |
 | `mesh_request_reissue_failed` | `src/mesh/node/fold.rs` |
 | `mesh_request_reissue_no_link` | `src/mesh/node/fold.rs` |
 | `mesh_request_reissued` | `src/mesh/node/fold.rs` |
@@ -914,6 +934,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_ask_waits_seat` | `src/mesh/wire/mls_ends.rs` |
 | `mls_call_add_refused` | `src/mesh/wire/mls_calls.rs` |
 | `mls_call_fork_decided` | `src/mesh/wire/mls_calls.rs` |
+| `mls_call_gave_way` | `src/mesh/wire/mls_calls.rs` |
 | `mls_call_group_forgotten` | `src/mesh/wire/mls_calls.rs` |
 | `mls_call_group_id` | `src/rooms/mls/ids.rs` |
 | `mls_call_group_started` | `src/mesh/wire/mls_calls.rs` |
@@ -979,6 +1000,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_key_package_welcome_key_length` | `src/store_port/mls.rs` |
 | `mls_leaf_refused` | `src/rooms/mls/leaf.rs` |
 | `mls_leaf_state_unreadable` | `src/mesh/wire/mls.rs` |
+| `mls_leave_not_told` | `src/mesh/wire/mls_leave.rs` |
 | `mls_node_keys` | `src/rooms/mls/tree_keys.rs` |
 | `mls_node_kid` | `src/store_port/persist/mls.rs` |
 | `mls_outbox_replayed` | `src/mesh/wire/mls.rs` |
@@ -990,6 +1012,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_row_put` | `src/store_port/mls.rs` |
 | `mls_row_speaks_for_no_party` | `src/store_port/mls.rs` |
 | `mls_rows_an_agent_key_names_no_voice_and_speaks_for_itself` | `src/rooms/mls/cc_formal.rs` |
+| `mls_seat_left` | `src/mesh/wire/mls_leave.rs` |
 | `mls_sends_released` | `src/mesh/wire/mls.rs` |
 | `mls_signer_is_node_key` | `src/store_port/mls.rs` |
 | `mls_signer_not_as_identity` | `src/store_port/mls.rs` |
@@ -1124,4 +1147,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1115 tokens.
+1138 tokens.

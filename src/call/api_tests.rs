@@ -63,10 +63,10 @@ struct Pipe {
 }
 
 impl MediaOut for Pipe {
-    fn try_send(&self, d: &[u8]) -> Result<(), crate::call::port::MediaSendError> {
+    fn try_send(&self, d: &[u8]) -> Result<u32, crate::call::port::MediaSendError> {
         let s = self.seq.fetch_add(1, Ordering::SeqCst);
         self.to.on_datagram(self.link, s, d);
-        Ok(())
+        Ok(s)
     }
     fn mtu(&self) -> Option<usize> {
         Some(401)
@@ -519,4 +519,69 @@ async fn summary_leg_time_is_split_by_path_kind() {
     assert_eq!((s.legs_up, s.legs_down, s.members_seen), (1, 1, 1));
     assert_eq!(s.cause, "call_end_host");
     assert_eq!(s.call_id, CallId([5; 32]));
+}
+
+/// Would catch: one member nobody hears of for a while, as in a tunnel, for whom the
+/// picture is made small for all.
+#[test]
+fn a_silent_link_speaks_for_itself_alone() {
+    let heard = LineReading {
+        queue_ms: 3,
+        now_ms: 5,
+        lost: 0,
+        through_bps: Some(4e6),
+        silent: false,
+    };
+    let silent = LineReading {
+        queue_ms: 4_000,
+        now_ms: 4_000,
+        silent: true,
+        ..LineReading::default()
+    };
+    assert_eq!(whole_line(heard, silent), heard);
+    assert_eq!(whole_line(silent, heard), heard);
+    assert!(whole_line(silent, silent).silent);
+    let both = whole_line(
+        heard,
+        LineReading {
+            queue_ms: 70,
+            ..heard
+        },
+    );
+    assert_eq!((both.queue_ms, both.through_bps), (70, Some(8e6)));
+}
+
+/// Would catch: pictures given up for want of room, one after the other, on a line whose
+/// own queue is short because of the bound, and nobody told to send less
+/// (CIRISServer#1130).
+#[test]
+fn what_was_given_up_for_want_of_room_says_the_line_is_full() {
+    let line = LineReading {
+        queue_ms: 90,
+        now_ms: 90,
+        ..LineReading::default()
+    };
+    let unit = || PaceUnit {
+        class: Class::Video,
+        link: LinkId(1),
+        bytes: Arc::from(vec![0; 10]),
+        wire_bytes: 10,
+        deadline_ms: None,
+        lane: crate::call::port::Lane::Datagram,
+    };
+    let mut held = Held::default();
+    held.push(1_000, unit());
+    assert_eq!(held.with(1_100, line).queue_ms, 90, "for a moment");
+    assert_eq!(held.with(1_400, line).queue_ms, 490, "in earnest");
+    // Given up, and the next one comes a little later: no break.
+    held.units.clear();
+    held.last_ms = 1_400;
+    held.gave_up = Some((1_400, 400));
+    assert!(held.with(1_450, line).queue_ms > LINE_FULL_MS);
+    held.push(1_480, unit());
+    assert_eq!(held.with(1_750, line).queue_ms, 90 + 270);
+    // After a real break it starts anew.
+    held.units.clear();
+    held.push(3_000, unit());
+    assert_eq!(held.with(3_100, line).queue_ms, 90);
 }

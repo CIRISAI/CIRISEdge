@@ -113,7 +113,9 @@ use crate::call::core::{
     CallEvent, CallStart, CallSummary, CoreError, FirstSound, LegMs, LegPath, LegStats, Roster,
     StreamStats,
 };
-use crate::call::group::{CallGroupError, CallGroupState, CallGroupView, CallGroups};
+use crate::call::group::{
+    CallGroupError, CallGroupState, CallGroupView, CallGroups, CallReach, CallSaid,
+};
 use crate::call::inner::HopKey as CallHopKey;
 use crate::call::keys::GroupKeys;
 use crate::call::port::{
@@ -121,10 +123,10 @@ use crate::call::port::{
     Offered, PaceIntake, PaceUnit,
 };
 use crate::call::recv::LinkRx;
-use crate::call::send::{deadline_after, MediaFrame};
+use crate::call::send::MediaFrame;
 use crate::call::types::{CallId, Class as CallClass, LayerPolicy, ReceivedFrame};
 use crate::call::types::{MemberIx, RoomRef, StreamId};
-use crate::call::wire::{trailer_source_ms, Hello, TRAILER_LEN};
+use crate::call::wire::Hello;
 use crate::mesh::budget::Class as PaceClass;
 use crate::mesh::frame::Frame;
 use crate::mesh::gauge::{RefusalFeed, Scope, TelemetryEvent};
@@ -155,9 +157,15 @@ pub const UPLINK_STALL_LEGS: usize = 2;
 pub const LEG_GAUGE_TICKS: u64 = 4;
 
 /// How long a join waits to be let into the call group before it ends with
-/// [`token::NOT_LET_IN`]. Nobody in the call is reachable, or nobody can add
+/// [`token::NOT_LET_IN`], from its start or from when a member was last reached,
+/// whichever is later. Nobody in the call is reachable, or nobody can add
 /// this device; the host may open a new call.
 pub const LET_IN_WITHIN: Duration = Duration::from_secs(20);
+/// The longest a join waits while a member is reached. It was asked, and asked
+/// again; in a large room, or where the first in turn is gone, its Commit can
+/// take longer than [`LET_IN_WITHIN`], and the joiner gave up a second before
+/// it came (CIRISServer#1121).
+pub const LET_IN_AT_MOST: Duration = Duration::from_mins(1);
 /// How often a node that holds no leaf asks again to be let in, and how soon a
 /// hello a busy link did not take is tried again.
 pub const ASK_AGAIN_EVERY: Duration = Duration::from_secs(2);
@@ -537,8 +545,8 @@ pub struct CallLinkInput {
 struct MediaAdapter(MediaPort);
 
 impl MediaOut for MediaAdapter {
-    fn try_send(&self, d: &[u8]) -> Result<(), CallMediaError> {
-        self.0.try_send(d).map(|_| ()).map_err(|e| match e {
+    fn try_send(&self, d: &[u8]) -> Result<u32, CallMediaError> {
+        self.0.try_send(d).map_err(|e| match e {
             MediaSendError::NotReady => CallMediaError::NotReady,
             MediaSendError::Congested => CallMediaError::Congested,
             MediaSendError::TooLarge { max } => CallMediaError::TooLarge { max },
@@ -592,15 +600,17 @@ const fn call_class(c: PaceClass) -> CallClass {
 }
 
 /// `PaceIntake` over the node's `PacerHandle`. The unit waits in the pacer
-/// unsealed; its hop seal is made when the pacer lets it go. The deadline is the
-/// call's own (source time plus the class budget, read off the chunk's trailer at
-/// release), because the pacer keeps its own clock.
+/// unsealed; its hop seal is made when the pacer lets it go. The pacer keeps its own
+/// clock, so it is told how long the unit is good for, and says what is left of that:
+/// without that it paid for every unit that had grown too old, out
+/// of a budget that was small because of the same jam, and the picture stood still for
+/// half a minute on a free line (CIRISServer#1130).
 struct PaceAdapter {
     pacer: Arc<Mutex<Option<PacerHandle>>>,
 }
 
 impl PaceIntake for PaceAdapter {
-    fn offer(&self, _now_ms: u64, unit: PaceUnit) -> Offered {
+    fn offer(&self, now_ms: u64, unit: PaceUnit) -> Offered {
         let Some(handle) = lock(&self.pacer).clone() else {
             return Offered::Dropped(token::NO_PACER);
         };
@@ -613,6 +623,7 @@ impl PaceIntake for PaceAdapter {
         );
         // The datagram is the unit and the 16-byte outer tag the hop seal adds.
         q.wire_bytes = crate::mesh::pace::wire_cost(unit.bytes.len() + 16, 0);
+        q.good_for_ms = unit.deadline_ms.map(|at| at.saturating_sub(now_ms));
         match handle.offer(q) {
             Ok(()) => Offered::Queued,
             Err(_) => Offered::Dropped(crate::mesh::pace::PACE_OVERFLOW),
@@ -637,14 +648,8 @@ impl PaceSink for CallPaceSink {
             return;
         };
         let class = call_class(item.class);
-        // Source time is the first eight bytes of the trailer, the last 72.
-        let deadline_ms = item
-            .bytes
-            .len()
-            .checked_sub(TRAILER_LEN)
-            .and_then(|at| item.bytes.get(at..))
-            .and_then(|t| <&[u8; TRAILER_LEN]>::try_from(t).ok())
-            .map(|t| trailer_source_ms(t).saturating_add(deadline_after(class)));
+        let now = self.shared.cfg.clock.now_ms();
+        let deadline_ms = item.good_for_ms.map(|ms| now.saturating_add(ms));
         call.released(PaceUnit {
             class,
             link: CallLinkId(item.link.0),
@@ -802,9 +807,14 @@ struct Gate {
     announce: bool,
     /// When the host's join was accepted.
     joined: Instant,
+    /// When a member of the call was last reached, while this device waits to be
+    /// let in.
+    member_at: Option<Instant>,
     first: Arc<Mutex<FirstSound>>,
-    /// The devices last named as reached.
-    reach: Option<HashSet<String>>,
+    /// What was last said of who is reached.
+    reach: Option<CallReach>,
+    /// The devices that had a link in this call.
+    met: HashSet<Arc<str>>,
     /// Members in another call: no link is asked for.
     other_call: HashSet<PeerRef>,
     /// Attendees whose KeyPackage was asked about.
@@ -838,7 +848,7 @@ struct Turn {
     let_in: Vec<(Arc<str>, Arc<str>)>,
     /// Attendees that are no leaf, with member and device: can they be let in?
     look: Vec<(PeerRef, Arc<str>, Arc<str>)>,
-    reach: Option<HashSet<String>>,
+    reach: Option<CallReach>,
     release: Vec<PeerRef>,
     want: Vec<PeerRef>,
     events: Vec<WireEvent>,
@@ -1072,6 +1082,13 @@ impl CallWire {
         own + self.call().map_or(0, |c| c.count(token))
     }
 
+    /// What the others say of the line the running call goes out on
+    /// ([`Call::line`]).
+    #[must_use]
+    pub fn line(&self) -> Option<crate::mesh::budget::LineReading> {
+        self.call()?.line()
+    }
+
     /// Every counter of the running call (driver, core, pipelines).
     #[must_use]
     pub fn call_counters(&self) -> BTreeMap<&'static str, u64> {
@@ -1181,8 +1198,10 @@ impl CallWire {
             holding: false,
             announce: false,
             joined,
+            member_at: None,
             first: Arc::default(),
             reach: None,
+            met: HashSet::new(),
             other_call: HashSet::new(),
             looked: HashSet::new(),
             told_went_on: false,
@@ -1603,7 +1622,12 @@ impl CallWire {
         let v = a.gate.view.borrow().clone();
         match v.state {
             CallGroupState::Waiting => {
-                let until = a.gate.joined + LET_IN_WITHIN;
+                let member = |h: Hello| h.member && h.group == a.gate.group;
+                if links.values().any(|r| r.heard.is_some_and(member)) {
+                    a.gate.member_at = Some(now);
+                }
+                let from = a.gate.member_at.unwrap_or(a.gate.joined);
+                let until = (from + LET_IN_WITHIN).min(a.gate.joined + LET_IN_AT_MOST);
                 if now >= until {
                     turn.end = Some(token::NOT_LET_IN);
                     return Some(turn);
@@ -1628,10 +1652,11 @@ impl CallWire {
             group: a.gate.group,
             epoch: keyed.unwrap_or(0),
             member: v.state == CallGroupState::In,
+            making: v.making,
         };
         let mut order: Vec<LinkHandle> = links.keys().copied().collect();
         order.sort_unstable_by_key(|l| l.0);
-        let mut reach = HashSet::new();
+        let mut reach = CallReach::default();
         // A peer with two links is in this call where either says so: the other
         // may be one nothing arrives on any more.
         let here: HashSet<PeerRef> = links
@@ -1682,7 +1707,14 @@ impl CallWire {
                         turn.let_in.push((member, Arc::clone(&device)));
                     }
                     if v.admits(&device) && h.member {
-                        reach.insert(device.to_string());
+                        // Of two links to one device the later word counts.
+                        let said = CallSaid {
+                            epoch: h.epoch,
+                            making: h.making,
+                        };
+                        let last = reach.linked.entry(device.to_string()).or_default();
+                        *last = said.max(*last);
+                        a.gate.met.insert(Arc::clone(&device));
                         if rec.up_ix.is_none() {
                             self.raise(link, rec, ix, &a.call, current);
                         }
@@ -1698,7 +1730,19 @@ impl CallWire {
                 self.lower(link, rec, ix, &a.call, current, cause);
             }
         }
+        for m in &a.roster.members {
+            if m.peer != self.shared.cfg.me
+                && a.attendees.contains(&m.peer)
+                && !a.gate.met.contains(&m.device)
+                && !a.gate.other_call.contains(&m.peer)
+                && v.leaves.iter().any(|l| l.device == m.device)
+            {
+                reach.coming.insert(m.device.to_string());
+            }
+        }
+        reach.at = a.gate.reach.as_ref().map_or(0, |r| r.at);
         if v.state == CallGroupState::In && a.gate.reach.as_ref() != Some(&reach) {
+            reach.at += 1;
             a.gate.reach = Some(reach.clone());
             turn.reach = Some(reach);
         }

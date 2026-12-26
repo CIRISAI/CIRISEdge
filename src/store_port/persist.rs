@@ -82,9 +82,9 @@ use super::{
     BootstrapKind, ChunkEntry, ConcludedGrant, ContactCode, ContactKind, Cursor, DialHint,
     DialHints, EarlierGrant, FeedItem, Holders, MayReceive, MayServe, MayShow, NodeAtAnswer,
     NodeRoute, NodeStanding, ObjectId, OwnerOutcome, Page, PeerRef, PersonPage, PersonRowOut,
-    PersonWork, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, RoomMember,
-    RoomVoices, RouteAnswer, RouteWait, RowId, SetKept, Statement, StatementId, StorePort,
-    TransitKey, Unreached, VoiceKey, VoiceKeys, WaitKind, WriteOutcome,
+    PersonWork, PlanStep, PortError, Published, PutOutcome, ReadAnswer, RefusalName, Refuses,
+    RoomMember, RoomVoices, RouteAnswer, RouteWait, RowId, SetKept, Statement, StatementId,
+    StorePort, TransitKey, Unreached, VoiceKey, VoiceKeys, WaitKind, WriteOutcome,
 };
 
 use ciris_persist::federation::edition2::contact as engine_contact;
@@ -894,6 +894,10 @@ pub(crate) fn disclosure_fault(
         // `Person`: the person the node's key speaks for is not readable yet.
         // It is this row's wait; nothing is cut until it can be read.
         D::Directory(_) | D::AtRest(_) | D::Person(_) => DisclosureFault::Row,
+        // The row is held and its text is being kept: the store waited for it
+        // already. Without it the row goes nowhere, and "not held" would be
+        // untrue: ask again.
+        D::Arriving => DisclosureFault::Transient(PortError::Unavailable(e.to_string())),
         D::Rows(r) => rows_fault(r),
         D::Store(b) => blob_fault(b),
         D::Audience(a) => match a {
@@ -2375,6 +2379,25 @@ impl StorePort for PersistStore {
             }
             Err(ShowError::Audience(e)) => Err(audience_error(&e)),
             Err(ShowError::Read(e)) => Err(read_error(&e)),
+        }
+    }
+
+    async fn refuses(&self, me: &PeerRef, peer: &PeerRef) -> Result<Refuses, PortError> {
+        use ciris_persist::ask::claims::{refused_at, RefusedAt};
+        use ciris_persist::ask::seats::AskError;
+        let wait = |lacks: Vec<EngineRowId>, what: &str| {
+            Refuses::Waiting(lacks.first().map_or_else(
+                || WaitKind::Other(Arc::from(what)),
+                |r| WaitKind::MissingRow(RowId(r.0)),
+            ))
+        };
+        match refused_at(self.dir().as_ref(), &me.0, &peer.0).await {
+            Ok(RefusedAt::No) => Ok(Refuses::No),
+            Ok(RefusedAt::Refused { .. }) => Ok(Refuses::Yes),
+            Ok(RefusedAt::Waiting(lacks)) => Ok(wait(lacks, "a refusal's own reading")),
+            Err(AskError::Waiting { lacks, .. }) => Ok(wait(lacks, "whose key it is")),
+            Err(AskError::Directory(d)) => Err(port_error(&d)),
+            Err(e) => Err(PortError::Corrupt(format!("refusal read: {e}"))),
         }
     }
 
@@ -4073,6 +4096,7 @@ mod store_port_persist_tests {
                 EngineError::Backend("x".to_owned()),
             ))))),
             D::Store(B::Backend("x".to_owned())),
+            D::Arriving,
         ];
         for e in waits {
             let shown = e.to_string();

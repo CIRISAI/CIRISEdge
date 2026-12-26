@@ -3,7 +3,7 @@
 //! ends. Every duty runs through the node's own rounds.
 
 use super::*;
-use crate::call::group::{CallGroupState, CallGroupView};
+use crate::call::group::{CallGroupState, CallGroupView, CallReach, CallSaid};
 
 const CALL: CallId = CallId([0xC1; 32]);
 const OTHER: CallId = CallId([0xC2; 32]);
@@ -26,6 +26,30 @@ async fn device(w: &World, name: &str) -> Node {
 }
 
 type View = tokio::sync::watch::Receiver<CallGroupView>;
+
+/// The devices reached, each with the epoch it says it holds the key of.
+fn reached(linked: &[(&str, u64)]) -> CallReach {
+    CallReach {
+        linked: linked
+            .iter()
+            .map(|(d, epoch)| {
+                let said = CallSaid {
+                    epoch: *epoch,
+                    making: false,
+                };
+                ((*d).to_owned(), said)
+            })
+            .collect(),
+        ..CallReach::default()
+    }
+}
+
+/// [`reached`], and `device` says that it is making the next Commit.
+fn making(linked: &[(&str, u64)], device: &str) -> CallReach {
+    let mut r = reached(linked);
+    r.linked.get_mut(device).unwrap().making = true;
+    r
+}
 
 /// Alice founds the call; each of `others` enters it and is let in by her, all
 /// in one Commit.
@@ -242,17 +266,17 @@ async fn call_the_next_in_order_commits_where_the_first_does_not() {
             .unwrap();
     }
     // Alice runs no round. Bob is second, carol third.
-    b.tick(11_999).await;
-    c.tick(11_999).await;
+    b.tick(13_999).await;
+    c.tick(13_999).await;
     assert_eq!(call_commits(&w, CALL).len(), 1, "alice still has her turn");
-    b.tick(12_000).await;
-    c.tick(12_000).await;
+    b.tick(14_000).await;
+    c.tick(14_000).await;
     assert_eq!(
         call_commits(&w, CALL).len(),
         2,
         "bob took it, carol did not"
     );
-    d.tick(12_000).await;
+    d.tick(14_000).await;
     assert_eq!(vd.borrow().state, CallGroupState::In);
     assert_eq!(vc.borrow().epoch, 2);
     // Where the call says alice cannot be reached, bob does not wait for her.
@@ -263,7 +287,7 @@ async fn call_the_next_in_order_commits_where_the_first_does_not() {
         .call_reach(
             &room(),
             &CALL,
-            ["carol".to_owned(), "dave".to_owned()].into(),
+            reached(&[("carol", 2), ("dave", 2)]),
             20_000,
         )
         .await;
@@ -275,6 +299,45 @@ async fn call_the_next_in_order_commits_where_the_first_does_not() {
     e.tick(20_000).await;
     assert_eq!(ve.borrow().state, CallGroupState::In);
     drop(a);
+}
+
+/// Would catch: a joiner that signs a Commit while its own join row is still
+/// owed. That row is the first a joiner sends: who reads the Commit without it
+/// finds nothing that says how the device came in.
+#[tokio::test]
+async fn call_a_joiner_lets_nobody_in_before_its_own_join_row_stands() {
+    let w = world();
+    w.seat_devices(&["alice", "bob", "dave"]);
+    let a = device(&w, "alice").await;
+    let _va = a.wire.start_call_group(&room(), CALL, NOW).await.unwrap();
+    let b = device(&w, "bob").await;
+    let vb = b.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+    let d = device(&w, "dave").await;
+    let vd = d.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+    a.wire
+        .call_add(&room(), &CALL, member_of("bob"), "bob", 0)
+        .await
+        .unwrap();
+    a.tick(0).await;
+    // The store has no answer for bob's join row, and alice runs no round.
+    w.ledger.lock().unwrap().wait_packages = usize::MAX;
+    b.tick(0).await;
+    assert_eq!(vb.borrow().state, CallGroupState::In);
+    assert!(b.wire.counted(MLS_JOIN_ROW_NOT_PLACED) > 0);
+    b.wire
+        .call_add(&room(), &CALL, member_of("dave"), "dave", 10_000)
+        .await
+        .unwrap();
+    for at in [14_000, 20_000, 40_000] {
+        b.tick(at).await;
+        assert_eq!(call_commits(&w, CALL).len(), 1, "at {at}");
+    }
+    w.ledger.lock().unwrap().wait_packages = 0;
+    b.tick(41_000).await;
+    assert_eq!(b.wire.counted(MLS_JOIN_ROW_PLACED), 1);
+    assert_eq!(call_commits(&w, CALL).len(), 2, "and then at once");
+    d.tick(41_000).await;
+    assert_eq!(vd.borrow().state, CallGroupState::In);
 }
 
 /// Would catch: a Commit for every join of a call that fills up at once.
@@ -323,7 +386,7 @@ async fn call_a_fork_gives_no_seed_and_is_decided_at_once_by_one() {
     let hers = call_commits(&w, CALL)[1].row;
     b.store.hidden.lock().unwrap().insert(hers.0);
     b.wire
-        .call_reach(&room(), &CALL, ["carol".to_owned()].into(), 10_000)
+        .call_reach(&room(), &CALL, reached(&[("carol", 1)]), 10_000)
         .await;
     b.wire
         .call_add(&room(), &CALL, member_of("erin"), "erin", 10_000)
@@ -642,7 +705,7 @@ async fn call_a_fork_ends_where_commits_arrive_later_than_the_others_wait() {
 /// for one leave, and no fork, for every delay up to the wait.
 #[tokio::test]
 async fn call_a_leave_costs_one_commit_and_no_fork() {
-    for lag in [100, 300, 700, 1_500, 2_800] {
+    for lag in [100, 300, 700, 1_500, 2_800, 3_800] {
         let w = world();
         let (a, va, others) = in_call(&w, &["bob", "carol"]).await;
         let ((b, vb), _) = (&others[0], &others[1]);
@@ -682,8 +745,318 @@ async fn call_after_a_fork_the_next_leave_is_waited_for_longer() {
     assert_eq!(members_of(&va), vec!["alice", "bob"]);
     assert_eq!(
         [(0, 0), (1, 0), (2, 0), (1, 1), (1, 2), (1, 9)].map(|(n, f)| calls::hold_back(n, f)),
-        [0, 3_000, 4_000, 6_000, 12_000, 12_000]
+        [0, 4_000, 8_000, 8_000, 16_000, 16_000]
     );
+}
+
+/// Run a call that fills up: `nodes[0]` founded it, each of the others asks every
+/// member to be let in from its `from` on, every 2 s, as its hello does. The
+/// Commits and Welcomes of the first second reach the others after half a
+/// second, every later one `lag` after it was placed: a store that fills up
+/// answers later. A member's hello, with the epoch it holds the key of, comes a
+/// step of 100 ms after. Returns the Commits placed.
+async fn fills_up(
+    w: &World,
+    nodes: &[&Node],
+    views: &[&View],
+    from: &[u64],
+    ms: u64,
+    lag: u64,
+) -> usize {
+    let mut coming: Vec<(u64, usize, [u8; 32])> = Vec::new();
+    let mut known: HashSet<[u8; 32]> = HashSet::new();
+    let mut woken = vec![false; nodes.len()];
+    let mut said: Vec<Option<CallReach>> = vec![None; nodes.len()];
+    // Every Commit and Welcome placed, by its row.
+    let rows = |w: &World| -> Vec<[u8; 32]> {
+        let l = w.ledger.lock().unwrap();
+        l.held
+            .iter()
+            .filter(|(_, f)| matches!(f, Facts::Commit(..) | Facts::Welcome(..)))
+            .map(|(r, _)| *r)
+            .collect()
+    };
+    known.extend(rows(w));
+    let start = call_commits(w, CALL).len();
+    let is_in = |v: &View| v.borrow().state == CallGroupState::In;
+    for at in (0..ms).step_by(100) {
+        // What the live links said by now.
+        let hello: Vec<(bool, u64)> = views
+            .iter()
+            .map(|v| (is_in(v), v.borrow().keyed_epoch().unwrap_or(0)))
+            .collect();
+        for (i, n) in nodes.iter().enumerate() {
+            let due: Vec<[u8; 32]> = coming
+                .iter()
+                .filter(|(t, to, _)| *to == i && *t <= at)
+                .map(|(_, _, r)| *r)
+                .collect();
+            coming.retain(|(t, to, _)| !(*to == i && *t <= at));
+            let came = !due.is_empty() || std::mem::take(&mut woken[i]);
+            for r in due {
+                n.store.hidden.lock().unwrap().remove(&r);
+            }
+            if hello[i].0 {
+                let leaves = members_of(views[i]);
+                let linked: Vec<(&str, u64)> = nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, o)| *j != i && hello[*j].0 && leaves.contains(&o.name))
+                    .map(|(j, o)| (o.name.as_str(), hello[j].1))
+                    .collect();
+                let now = Some(reached(&linked));
+                if said[i] != now {
+                    n.wire
+                        .call_reach(&room(), &CALL, now.clone().unwrap(), at)
+                        .await;
+                    said[i] = now;
+                }
+                for (j, o) in nodes.iter().enumerate() {
+                    if !hello[j].0 && at >= from[j] && (at - from[j]).is_multiple_of(2_000) {
+                        n.wire
+                            .call_add(&room(), &CALL, member_of(&o.name), &o.name, at)
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+            if came {
+                n.tick(at).await;
+            } else {
+                n.wire.on_timer(at, NOW).await;
+            }
+            for row in rows(w) {
+                if known.insert(row) {
+                    woken[i] = true;
+                    for (j, other) in nodes.iter().enumerate().filter(|(j, _)| *j != i) {
+                        other.store.hidden.lock().unwrap().insert(row);
+                        let way = if at < 1_000 { 500 } else { lag };
+                        coming.push((at + way, j, row));
+                    }
+                }
+            }
+        }
+    }
+    call_commits(w, CALL).len() - start
+}
+
+/// CIRISServer#1120: four people join an audio call within a few seconds, and in
+/// four of five rounds somebody heard nobody to the end. The member second in
+/// turn let the last ones in as well, for the first one's Commit took 5.8 s to
+/// arrive.
+///
+/// Would catch: a second Commit for the same joiners, whatever the way of the
+/// first takes.
+#[tokio::test]
+async fn call_people_who_join_at_once_are_let_in_on_one_line() {
+    for lag in [300, 1_500, 3_000, 6_000, 9_000, 11_000] {
+        let w = world();
+        w.seat_devices(&["alice", "bob", "carol", "dave"]);
+        let a = device(&w, "alice").await;
+        let va = a.wire.start_call_group(&room(), CALL, NOW).await.unwrap();
+        let b = device(&w, "bob").await;
+        let vb = b.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+        let c = device(&w, "carol").await;
+        let vc = c.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+        let d = device(&w, "dave").await;
+        let vd = d.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+        let nodes = [&a, &b, &c, &d];
+        let views = [&va, &vb, &vc, &vd];
+        let commits = fills_up(&w, &nodes, &views, &[0, 0, 600, 1_200], 40_000, lag).await;
+        for n in nodes {
+            let counts = n.wire.counts.lock().unwrap().clone();
+            assert_eq!(
+                counts.get(MLS_CALL_FORK_DECIDED).copied().unwrap_or(0),
+                0,
+                "{lag} ms: no fork; {commits} Commits"
+            );
+        }
+        let seed = seed_of(&va).unwrap_or_else(|| panic!("{lag} ms: a key"));
+        for (n, v) in nodes.iter().zip(views) {
+            assert_eq!(members_of(v).len(), 4, "{lag} ms: {}", n.name);
+            assert_eq!(seed_of(v), Some(seed), "{lag} ms: {} hears them", n.name);
+        }
+    }
+}
+
+/// A member that hears that another is ahead waits for that Commit, for a join
+/// and for a removal; it goes on by itself where none comes, and does not listen
+/// to somebody who is being removed.
+///
+/// Would catch: a fork at every Commit slower than the wait; a call that lets
+/// nobody in because one member said a number.
+#[tokio::test]
+async fn call_whoever_hears_of_a_commit_waits_for_it() {
+    let w = world();
+    let (_a, _va, others) = in_call(&w, &["bob", "carol"]).await;
+    let ((b, vb), _) = (&others[0], &others[1]);
+    let _d = device(&w, "dave").await;
+    w.seat_devices(&["alice", "bob", "carol", "dave"]);
+    let room = room();
+    let ask = |at| b.wire.call_add(&room, &CALL, member_of("dave"), "dave", at);
+    let hears = |r, at| b.wire.call_reach(&room, &CALL, r, at);
+    // Alice is ahead, and her Commit does not come.
+    hears(reached(&[("alice", 1), ("carol", 1)]), 9_000).await;
+    ask(10_000).await.unwrap();
+    hears(reached(&[("alice", 2), ("carol", 1)]), 10_500).await;
+    b.tick(10_500).await;
+    let until = 10_500 + calls::MLS_CALL_HEARD_MS;
+    b.wire.on_timer(until - 1, NOW).await;
+    assert_eq!(vb.borrow().epoch, 1, "her Commit is on its way");
+    b.wire.on_timer(until, NOW).await;
+    assert_eq!(vb.borrow().epoch, 2, "nobody waits for ever");
+    // Alice says that she begins the next one: it is waited for as well, and
+    // no longer once she says that she gave it up.
+    let _e = device(&w, "erin").await;
+    w.seat_devices(&["alice", "bob", "carol", "dave", "erin"]);
+    hears(making(&[("alice", 2), ("carol", 1)], "alice"), 30_000).await;
+    b.wire
+        .call_add(&room, &CALL, member_of("erin"), "erin", 30_000)
+        .await
+        .unwrap();
+    b.tick(30_000).await;
+    b.wire.on_timer(36_000, NOW).await;
+    assert_eq!(vb.borrow().epoch, 2, "she is making it");
+    hears(reached(&[("alice", 2), ("carol", 1)]), 36_100).await;
+    b.wire.on_timer(36_100, NOW).await;
+    assert_eq!(vb.borrow().epoch, 3, "his turn came long ago");
+    w.seat_devices(&["alice", "bob", "carol", "dave"]);
+    // Carol says a number and is being removed: she holds up nothing.
+    hears(reached(&[("carol", 99)]), 40_000).await;
+    b.tick(40_000).await;
+    removed(&w, &[b], &["alice", "bob", "dave"], "carol", 41_000).await;
+    b.tick(41_000).await;
+    assert_eq!(members_of(vb), vec!["alice", "bob", "dave"]);
+}
+
+/// Making a Commit takes seconds on a busy node (CIRISServer#1120: the first of
+/// two took six, and the second had begun before there was a word of it). A
+/// member says that it begins; it hears the others while it works, and leaves
+/// the Commit to one before it that has begun too. The one before does not.
+///
+/// Would catch: a word that waits for the round it is meant for; two members
+/// that each finish what they began; two that both give way.
+#[tokio::test]
+async fn call_whoever_has_begun_a_commit_listens_until_it_is_made() {
+    for first in [false, true] {
+        let w = world();
+        let (a, va, others) = in_call(&w, &["bob"]).await;
+        let (b, vb) = &others[0];
+        let _d = device(&w, "dave").await;
+        w.seat_devices(&["alice", "bob", "dave"]);
+        // Alice is before bob in the tree. `first`: she is the one who works.
+        let (n, v, other) = if first {
+            (&a, &va, "bob")
+        } else {
+            (b, vb, "alice")
+        };
+        n.wire
+            .call_reach(&room(), &CALL, reached(&[(other, 1)]), 9_000)
+            .await;
+        n.wire
+            .call_add(&room(), &CALL, member_of("dave"), "dave", 10_000)
+            .await
+            .unwrap();
+        let before = call_commits(&w, CALL).len();
+        let slow = Arc::new(Slow::default());
+        *n.store.slow.lock().unwrap() = Some(Arc::clone(&slow));
+        let word = async {
+            slow.began.notified().await;
+            assert!(v.borrow().making, "it says that it began");
+            let here = room();
+            let told = n.wire.call_reach(
+                &here,
+                &CALL,
+                CallReach {
+                    at: 1,
+                    ..making(&[(other, 1)], other)
+                },
+                16_000,
+            );
+            tokio::pin!(told);
+            // The word is left at once; the rest of it waits for the round.
+            tokio::select! {
+                biased;
+                () = &mut told => panic!("the round holds the runtime"),
+                () = std::future::ready(()) => {}
+            }
+            slow.go.notify_one();
+            told.await;
+        };
+        let at = if first { 10_000 } else { 14_000 };
+        tokio::join!(n.tick(at), word);
+        let made = call_commits(&w, CALL).len() - before;
+        assert_eq!(made, usize::from(first), "first: {first}");
+        assert_eq!(n.wire.counted(MLS_CALL_GAVE_WAY), u64::from(!first));
+        assert!(!v.borrow().making, "and says so when it is over");
+        if first {
+            continue;
+        }
+        // Hers does not come: bob goes on after the longest wait, from the round
+        // that heard of it.
+        let until = 16_100 + calls::MLS_CALL_HEARD_MS;
+        for t in [16_100, 20_000, until - 1] {
+            n.wire.on_timer(t, NOW).await;
+            assert_eq!(call_commits(&w, CALL).len(), before, "{t}");
+        }
+        n.wire.on_timer(until, NOW).await;
+        assert_eq!(call_commits(&w, CALL).len(), before + 1);
+    }
+}
+
+/// Who moves up a place because somebody before it is gone waits anew from
+/// there, and an attendee before it without a link yet is waited for.
+///
+/// Would catch: the second and the third committing in one moment when the
+/// first one's link is given up, each having waited long enough.
+#[tokio::test]
+async fn call_whoever_moves_up_waits_anew_and_waits_for_who_is_coming() {
+    let w = world();
+    let (_a, _va, others) = in_call(&w, &["bob", "carol"]).await;
+    let ((b, vb), (c, vc)) = (&others[0], &others[1]);
+    let _d = device(&w, "dave").await;
+    w.seat_devices(&["alice", "bob", "carol", "dave"]);
+    let step = calls::hold_back(1, 0);
+    c.wire
+        .call_reach(&room(), &CALL, reached(&[("alice", 1), ("bob", 1)]), 9_000)
+        .await;
+    c.wire
+        .call_add(&room(), &CALL, member_of("dave"), "dave", 10_000)
+        .await
+        .unwrap();
+    c.tick(10_000).await;
+    // Alice's link is given up when carol had waited for nearly both.
+    let gone = 10_000 + 2 * step - 100;
+    c.wire
+        .call_reach(&room(), &CALL, reached(&[("bob", 1)]), gone)
+        .await;
+    for at in [gone, gone + 100, gone + step - 1] {
+        c.wire.on_timer(at, NOW).await;
+        assert_eq!(vc.borrow().epoch, 1, "it is bob's turn at {at}");
+    }
+    c.wire.on_timer(gone + step, NOW).await;
+    assert_eq!(vc.borrow().epoch, 2);
+    // Bob has no link to alice yet, and she is in the call.
+    let coming = CallReach {
+        coming: ["alice".to_owned()].into(),
+        ..reached(&[("carol", 1)])
+    };
+    let theirs = call_commits(&w, CALL)[1].row;
+    b.store.hidden.lock().unwrap().insert(theirs.0);
+    b.wire.call_reach(&room(), &CALL, coming, 50_000).await;
+    b.wire
+        .call_add(&room(), &CALL, member_of("dave"), "dave", 50_000)
+        .await
+        .unwrap();
+    b.tick(50_000).await;
+    b.wire
+        .on_timer(50_000 + calls::MLS_CALL_COMING_MS - 1, NOW)
+        .await;
+    assert_eq!(vb.borrow().epoch, 1, "she may be letting them in");
+    b.wire
+        .on_timer(50_000 + calls::MLS_CALL_COMING_MS, NOW)
+        .await;
+    assert_eq!(vb.borrow().epoch, 2);
 }
 
 /// Would catch: leaving a call costing the others a Commit, or a member that

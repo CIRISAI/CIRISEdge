@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use thiserror::Error;
 
 use super::inner::{seal_hop, HopKey, SealError, LINK_ID_LEN};
+use super::parts::{divide, Sent, PART_OVERHEAD};
 use super::types::Class;
 use super::wire::{BASE_CHUNK_PLAINTEXT, HEADER_LEN};
 
@@ -76,9 +77,12 @@ impl MediaSendError {
 pub trait MediaOut {
     /// Hand one datagram to the link. Never waits.
     ///
+    /// Returns the number the link gave it: they rise by one, and what the other
+    /// end finds missing it asks for by them.
+    ///
     /// **Contract:** `Err(NotReady)` and `Err(Congested)` mean nothing left the
     /// node. Any other error means the datagram may have.
-    fn try_send(&self, datagram: &[u8]) -> Result<(), MediaSendError>;
+    fn try_send(&self, datagram: &[u8]) -> Result<u32, MediaSendError>;
     /// The most plaintext one datagram may carry on this link now; `None`
     /// once the layer no longer holds the link (it closed).
     fn mtu(&self) -> Option<usize>;
@@ -191,16 +195,26 @@ pub fn require_base_mtu(out: &dyn MediaOut) -> Result<(), LinkError> {
 /// counter behind the one it expects. Clones share the counter, and
 /// [`HopLink::send`] holds it for the whole send, so two calls on one link (one
 /// sending its last word) stay in step with the link.
+///
+/// With it goes whether the link's media is divided ([`super::parts`]). That is
+/// never taken back: in the older form the far end works the counter out from the
+/// numbers of the datagrams, and the two are no longer in step.
 #[derive(Clone, Debug, Default)]
-pub struct HopCounter(Arc<Mutex<u64>>);
+pub struct HopCounter(Arc<Mutex<HopState>>);
+
+#[derive(Debug, Default)]
+struct HopState {
+    next: u64,
+    parts: bool,
+}
 
 impl HopCounter {
     /// A counter whose next value is `next`.
     pub fn at(next: u64) -> Self {
-        Self(Arc::new(Mutex::new(next)))
+        Self(Arc::new(Mutex::new(HopState { next, parts: false })))
     }
 
-    fn hold(&self) -> MutexGuard<'_, u64> {
+    fn hold(&self) -> MutexGuard<'_, HopState> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -211,6 +225,7 @@ pub struct HopLink {
     key: HopKey,
     link_id: [u8; LINK_ID_LEN],
     next: HopCounter,
+    sent: Sent,
 }
 
 impl HopLink {
@@ -222,12 +237,72 @@ impl HopLink {
 
     /// A hop sender that goes on from the link's own counter.
     pub fn on_counter(key: HopKey, link_id: [u8; LINK_ID_LEN], next: HopCounter) -> Self {
-        Self { key, link_id, next }
+        Self {
+            key,
+            link_id,
+            next,
+            sent: Sent::default(),
+        }
+    }
+
+    /// The far end takes divided media ([`super::parts`]): send no other from now
+    /// on.
+    pub fn use_parts(&mut self) {
+        self.next.hold().parts = true;
+    }
+
+    /// What `unit` costs on the wire on a link of `mtu`: every datagram of it.
+    pub fn wire_bytes(&self, unit: &PaceUnit, mtu: impl Fn() -> Option<usize>) -> usize {
+        if !self.next.hold().parts {
+            return unit.wire_bytes;
+        }
+        let per = mtu().unwrap_or(0).saturating_sub(PART_OVERHEAD);
+        if per == 0 {
+            return unit.wire_bytes;
+        }
+        let whole = unit.bytes.len() + 16;
+        whole + whole.div_ceil(per) * (WIRE_FIXED_OVERHEAD + PART_OVERHEAD)
+    }
+
+    /// The far end says what came of what was sent here.
+    pub fn reported(&mut self, now_ms: u64, r: &super::parts::Report) {
+        self.sent.reported(now_ms, r);
+    }
+
+    /// Whether a piece of a picture may go out now ([`Sent::room`]). Always to an end
+    /// that reports nothing.
+    pub fn room(&mut self, now_ms: u64) -> bool {
+        let parts = self.next.hold().parts;
+        !parts || self.sent.room(now_ms)
+    }
+
+    /// Whether a sound may go out now ([`Sent::room_for_sound`]).
+    pub fn room_for_sound(&self, now_ms: u64) -> bool {
+        let parts = self.next.hold().parts;
+        !parts || self.sent.room_for_sound(now_ms)
+    }
+
+    /// How long the queue on the line was by the last report (ms).
+    pub fn queue_ms(&self) -> u64 {
+        self.sent.queue_ms()
+    }
+
+    /// What the far end's reports say of the line ([`Sent::line`]).
+    pub fn line(&self, now_ms: u64) -> Option<crate::mesh::budget::LineReading> {
+        self.sent.line(now_ms)
+    }
+
+    /// Send again what the far end asks for. How many went, and how many were
+    /// held back, for a line that loses so much is full.
+    pub fn send_again(&mut self, now_ms: u64, seqs: &[u32], out: &dyn MediaOut) -> (usize, usize) {
+        let (again, over) = self.sent.again(now_ms, seqs);
+        let sent = again.iter().filter(|d| out.try_send(d).is_ok()).count();
+        (sent, over + again.len() - sent)
     }
 
     /// The counter the next datagram is sealed at.
     pub fn next_seq(&self) -> u64 {
-        *self.next.hold()
+        self.next.hold().next
     }
 
     /// The link's key phase changed: a new key, and the counter goes on.
@@ -255,18 +330,40 @@ impl HopLink {
             .split_at_checked(HEADER_LEN)
             .ok_or(LinkError::BadUnit)?;
         let mut next = self.next.hold();
-        let sealed = seal_hop(&self.key, &self.link_id, *next, rest).map_err(LinkError::Seal)?;
+        let unit_no = next.next;
+        let sealed = seal_hop(&self.key, &self.link_id, unit_no, rest).map_err(LinkError::Seal)?;
         let mut datagram = Vec::with_capacity(header.len() + sealed.len());
         datagram.extend_from_slice(header);
         datagram.extend_from_slice(&sealed);
+        if next.parts {
+            let mtu = out.mtu().ok_or(LinkError::Closed)?;
+            let parts = divide(unit_no, &datagram, mtu).ok_or(LinkError::BadUnit)?;
+            for (i, part) in parts.into_iter().enumerate() {
+                match out.try_send(&part) {
+                    Ok(seq) => {
+                        next.next = unit_no + 1;
+                        let until = unit.deadline_ms.unwrap_or(u64::MAX);
+                        self.sent
+                            .note(now_ms, seq, unit.class == Class::Audio, until, part);
+                    }
+                    Err(e) => {
+                        if i > 0 || !e.nothing_left() {
+                            next.next = unit_no + 1;
+                        }
+                        return Ok(HopSent::Refused(e));
+                    }
+                }
+            }
+            return Ok(HopSent::Sent);
+        }
         match out.try_send(&datagram) {
-            Ok(()) => {
-                *next += 1;
+            Ok(_) => {
+                next.next += 1;
                 Ok(HopSent::Sent)
             }
             Err(e) if e.nothing_left() => Ok(HopSent::Refused(e)),
             Err(e) => {
-                *next += 1;
+                next.next += 1;
                 Ok(HopSent::Refused(e))
             }
         }
@@ -308,12 +405,13 @@ pub(crate) mod doubles {
     }
 
     impl MediaOut for Wire {
-        fn try_send(&self, d: &[u8]) -> Result<(), MediaSendError> {
+        fn try_send(&self, d: &[u8]) -> Result<u32, MediaSendError> {
             if let Some(e) = *self.refuse.borrow() {
                 return Err(e);
             }
-            self.sent.borrow_mut().push(d.to_vec());
-            Ok(())
+            let mut sent = self.sent.borrow_mut();
+            sent.push(d.to_vec());
+            Ok(u32::try_from(sent.len() - 1).unwrap())
         }
         fn mtu(&self) -> Option<usize> {
             self.mtu

@@ -1050,6 +1050,11 @@ mod tests {
         // Honoured: an envelope for the id goes to the link.
         w.handle(routed(1, None, sealed(1, 9)), 13);
         assert_eq!(sent_to_2(&mut rxs), 1);
+        let has = Frame::SealedAck {
+            id: [1; 16],
+            status: crate::mesh::frame::SealedStatus::Delivered,
+        };
+        w.handle(routed(2, Some("peer-claimant"), has), 14);
         // The store has not changed: never asked again, however long.
         let t = 12 + CLAIM_UNVERIFIED_RECHECK_MS;
         assert!(w.claim_asks(t).is_empty(), "no read of an unchanged store");
@@ -1068,7 +1073,8 @@ mod tests {
         assert!(host.counts.lock().unwrap().contains(&TOKEN_CLAIM_REFUSED));
         w.handle(routed(1, None, sealed(3, 9)), t + 3);
         assert_eq!(sent_to_2(&mut rxs), 0, "a claim now refused gets nothing");
-        assert_eq!(w.core().held_for(&[9; 32]).len(), 1);
+        // That one, and the one before, which nobody said they had.
+        assert_eq!(w.core().held_for(&[9; 32]).len(), 2);
     }
 
     /// Catches a node claimed after its start that never holds mail until it

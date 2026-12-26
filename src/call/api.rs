@@ -45,7 +45,9 @@ use super::port::{
 };
 use super::recv::{FrameQueue, LinkRx};
 use super::send::MediaFrame;
-use super::types::{CallId, LayerPolicy, MemberIx, ReceivedFrame, StreamId};
+use super::types::{CallId, Class, LayerPolicy, MemberIx, ReceivedFrame, StreamId};
+use crate::mesh::budget::{LineReading, LINE_FULL_MS};
+use crate::mesh::pace::{Spread, VIDEO_FRESH_MS};
 use crate::store_port::PeerRef;
 
 /// Commands the handle may have waiting for the driver.
@@ -102,6 +104,7 @@ pub trait Clock: Send + Sync + 'static {
 
 /// The clock of a tokio runtime: a wall-time base plus the runtime's own
 /// elapsed time, so a paused runtime has a paused clock.
+#[derive(Debug)]
 pub struct TokioClock {
     base_ms: u64,
     start: tokio::time::Instant,
@@ -269,6 +272,8 @@ enum Cmd {
 }
 
 struct Shared {
+    /// What the others say of the line, over all links.
+    line: Mutex<Option<LineReading>>,
     frames: Mutex<FrameQueue>,
     notify: Notify,
     counts: Mutex<BTreeMap<&'static str, u64>>,
@@ -319,6 +324,18 @@ pub fn is_refusal(token: &str) -> bool {
 }
 
 impl Shared {
+    fn set_line(&self, line: Option<LineReading>) {
+        *self.line.lock().unwrap_or_else(PoisonError::into_inner) = line;
+    }
+
+    /// Count `n` of what is no refusal.
+    fn add(&self, token: &'static str, n: usize) {
+        if n > 0 {
+            let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+            *counts.entry(token).or_insert(0) += u64::try_from(n).unwrap_or(u64::MAX);
+        }
+    }
+
     fn bump(&self, token: &'static str) {
         *self
             .counts
@@ -360,6 +377,7 @@ impl Call {
         let (tx, rx) = mpsc::channel(COMMAND_QUEUE);
         let (etx, erx) = mpsc::channel(EVENT_QUEUE);
         let shared = Arc::new(Shared {
+            line: Mutex::new(None),
             frames: Mutex::new(FrameQueue::new()),
             notify: Notify::new(),
             counts: Mutex::new(BTreeMap::new()),
@@ -387,6 +405,9 @@ impl Call {
             events: etx,
             shared,
             out_links: HashMap::new(),
+            held: HashMap::new(),
+            left: VecDeque::new(),
+            between: VecDeque::new(),
             links: HashMap::new(),
             link_member: HashMap::new(),
             pending_publish: VecDeque::new(),
@@ -689,6 +710,18 @@ impl Call {
             .is_some()
     }
 
+    /// What the others say of the line this node's media goes out on: the longest of
+    /// the links' queues, in the kernel and in every router on the way, the most that
+    /// one of them loses, and what gets through on all. `None` where nobody says it,
+    /// or nothing was sent of late.
+    pub fn line(&self) -> Option<LineReading> {
+        *self
+            .shared
+            .line
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Every token the driver, the core or its pipelines counted.
     pub fn counts(&self) -> BTreeMap<&'static str, u64> {
         let mut all = self
@@ -743,6 +776,12 @@ pub struct CallDriver {
     events: mpsc::Sender<TimedEvent>,
     shared: Arc<Shared>,
     out_links: HashMap<LinkId, (HopLink, SharedMediaOut)>,
+    /// Pieces of pictures that wait for room on their link.
+    held: HashMap<LinkId, Held>,
+    /// Links that are gone, and whose they were: units still come for them.
+    left: VecDeque<(LinkId, MemberIx)>,
+    /// Units for members between two links.
+    between: VecDeque<(MemberIx, PaceUnit)>,
     links: HashMap<MemberIx, LinkId>,
     link_member: HashMap<LinkId, MemberIx>,
     pending_publish: VecDeque<oneshot::Sender<Result<StreamId, CallError>>>,
@@ -846,29 +885,166 @@ impl CallStats {
     }
 }
 
+/// How often the queue on the lines is read, in milliseconds: the pacer asks for it
+/// every hundred.
+const LINE_EVERY_MS: u64 = 50;
+/// The most units kept for members between two links, and links remembered.
+const MAX_BETWEEN: usize = 64;
+/// While a large frame is being sealed, this many other inputs go between two
+/// slices of it.
+const INPUTS_PER_SLICE: u32 = 16;
+
+/// What two links together say of the line they share. One on which nothing is heard
+/// speaks for its own far end, as long as the other is heard: somebody in a tunnel
+/// doesn't make the picture small for all.
+fn whole_line(a: LineReading, b: LineReading) -> LineReading {
+    match (a.silent, b.silent) {
+        (true, false) => return b,
+        (false, true) => return a,
+        _ => {}
+    }
+    LineReading {
+        queue_ms: a.queue_ms.max(b.queue_ms),
+        now_ms: a.now_ms.max(b.now_ms),
+        lost: a.lost.max(b.lost),
+        through_bps: match (a.through_bps, b.through_bps) {
+            (Some(a), Some(b)) => Some(a + b),
+            (a, b) => a.or(b),
+        },
+        silent: a.silent,
+    }
+}
+
+/// How soon it is looked again whether there is room, in milliseconds. A report looks
+/// at once.
+const LOOK_AGAIN_MS: u64 = 20;
+/// Pieces wait for room in earnest once some have waited for this long without a
+/// break, in milliseconds: a large picture waits a moment on any line.
+const WAITS_MS: u64 = 300;
+/// So short a time without one is no break: all that waited may just have been let go.
+const WAITS_BREAK_MS: u64 = 100;
+
+const _: () = assert!(2 * VIDEO_FRESH_MS == super::send::VIDEO_DEADLINE_MS);
+
+/// Pieces of pictures that wait until less is on the way of their link, the oldest
+/// first. Sound does not wait.
+#[derive(Default)]
+struct Held {
+    units: VecDeque<(u64, PaceUnit)>,
+    /// Since when there is always one, but for [`WAITS_BREAK_MS`].
+    since_ms: u64,
+    /// When there last was one.
+    last_ms: u64,
+    /// When one was last given up for want of room, and how long it had waited.
+    gave_up: Option<(u64, u64)>,
+    /// Those that are good until then or less are dropped, as the pacer does it
+    /// ([`VIDEO_FRESH_MS`]).
+    from_ms: u64,
+    /// What has waited goes out spread, as the pacer let it go: all at once it is a
+    /// burst that overtakes itself, and what comes 64 places late is lost.
+    spread: Spread,
+}
+
+impl Held {
+    fn push(&mut self, now_ms: u64, unit: PaceUnit) {
+        if self.units.is_empty() && now_ms.saturating_sub(self.last_ms) > WAITS_BREAK_MS {
+            self.since_ms = now_ms;
+        }
+        self.last_ms = now_ms;
+        self.units.push_back((now_ms, unit));
+    }
+
+    /// `line` with what waits here: it is the end of the same queue.
+    fn with(&mut self, now_ms: u64, mut line: LineReading) -> LineReading {
+        if line.silent {
+            // What piles up meanwhile says nothing of the line afterwards.
+            self.since_ms = now_ms;
+            return line;
+        }
+        // What was given up says it by itself: the bound keeps the queue on the line
+        // short, and with what waited thrown away nothing else would. The encoder was
+        // told nothing and sent four times what the line takes.
+        let gave_up = self
+            .gave_up
+            .filter(|(at, _)| now_ms.saturating_sub(*at) < WAITS_MS);
+        if let Some((_, waited)) = gave_up {
+            line.now_ms += waited;
+            line.queue_ms += waited;
+        } else if let Some((at, _)) = self.units.front() {
+            let waits = now_ms.saturating_sub(*at);
+            line.now_ms += waits;
+            if now_ms.saturating_sub(self.since_ms) >= WAITS_MS {
+                line.queue_ms += waits;
+            }
+        }
+        line
+    }
+}
+
 impl CallDriver {
     /// Run the call until [`Call::end`] or until every handle is dropped.
     pub async fn run(mut self) {
+        // Commands since the last slice of a large frame was sealed.
+        let mut since = 0;
+        let mut ticked = 0;
+        let mut read = 0;
         loop {
             let now = self.ports.clock.now_ms();
-            let wait = self
-                .core
-                .poll_timeout()
-                .map_or(Duration::from_millis(250), |d| {
-                    Duration::from_millis(d.saturating_sub(now))
+            let due = self.core.poll_timeout();
+            // What is due does not wait for the queue to be empty.
+            if due.is_some_and(|d| d <= now) && now != ticked {
+                ticked = now;
+                self.step(CoreIn::Tick);
+            }
+            if now.saturating_sub(read) >= LINE_EVERY_MS {
+                read = now;
+                let held = &mut self.held;
+                let lines = self.out_links.iter().filter_map(|(link, (hop, _))| {
+                    let line = hop.line(now)?;
+                    Some(match held.get_mut(link) {
+                        Some(held) => held.with(now, line),
+                        None => line,
+                    })
                 });
+                self.shared.set_line(lines.reduce(whole_line));
+            }
+            self.let_go(now);
+            let sealing = self.core.is_sealing();
+            if sealing && since >= INPUTS_PER_SLICE {
+                since = 0;
+                self.step(CoreIn::Seal);
+            }
+            let held = self.held.values_mut().filter(|h| !h.units.is_empty());
+            // For room a report wakes this; the spread is a matter of milliseconds.
+            let look = held
+                .map(|h| match h.spread.wait_ms(now) {
+                    0 => LOOK_AGAIN_MS,
+                    ms => ms.min(LOOK_AGAIN_MS),
+                })
+                .min();
+            let wait = due.map_or(250, |d| d.saturating_sub(now).max(1));
+            let wait = Duration::from_millis(look.map_or(wait, |l| wait.min(l)));
             tokio::select! {
+                biased;
                 cmd = self.rx.recv() => match cmd {
                     None | Some(Cmd::End) => break,
-                    Some(c) => self.on_cmd(c),
+                    Some(c) => {
+                        since += 1;
+                        self.on_cmd(c);
+                    }
                 },
-                () = tokio::time::sleep(wait) => self.step(CoreIn::Tick),
+                () = tokio::task::yield_now(), if sealing => {
+                    since = 0;
+                    self.step(CoreIn::Seal);
+                }
+                () = tokio::time::sleep(wait) => {}
             }
             if self.ports.clock.now_ms().saturating_sub(self.last_roll_ms) >= STATS_ROLL_MS {
                 self.publish_stats();
             }
         }
         // The call is over: its legs go down, its counters are final.
+        self.shared.set_line(None);
         self.step(CoreIn::Ended);
         self.publish_stats();
         let now = self.ports.clock.now_ms();
@@ -1026,6 +1202,15 @@ impl CallDriver {
                 );
                 self.links.insert(m, link);
                 self.link_member.insert(link, m);
+                // What the link before this one took no more goes out on this.
+                let (mine, others) = std::mem::take(&mut self.between)
+                    .into_iter()
+                    .partition::<VecDeque<_>, _>(|(of, _)| *of == m);
+                self.between = others;
+                for (_, mut unit) in mine {
+                    unit.link = link;
+                    let _ = self.tx.try_send(Cmd::Released(unit));
+                }
                 self.step(CoreIn::LinkUp {
                     m,
                     link,
@@ -1056,7 +1241,12 @@ impl CallDriver {
                     self.links.remove(&m);
                 }
                 self.out_links.remove(&link);
-                self.link_member.remove(&link);
+                if let Some(m) = self.link_member.remove(&link) {
+                    if self.left.len() >= MAX_BETWEEN {
+                        self.left.pop_front();
+                    }
+                    self.left.push_back((link, m));
+                }
                 self.step(CoreIn::LinkDown { m, link, cause });
             }
             Cmd::Datagram { link, seq, bytes } => self.step(CoreIn::Media {
@@ -1080,6 +1270,9 @@ impl CallDriver {
                 self.step(CoreIn::Roster(r));
                 self.links.clear();
                 self.link_member.clear();
+                self.left.clear();
+                self.between.clear();
+                self.held.clear();
                 for (peer, link) in by_peer {
                     if let Some(n) = self.core.member_ix(&peer) {
                         self.links.insert(n, link);
@@ -1089,7 +1282,7 @@ impl CallDriver {
             }
             Cmd::Attendees(a) => self.step(CoreIn::Attendees(a)),
             Cmd::GroupMoved => self.step(CoreIn::GroupMoved),
-            Cmd::Released(unit) => self.on_released(&unit),
+            Cmd::Released(unit) => self.on_released(unit),
             Cmd::Reach(reply) => {
                 let _ = reply.send(self.core.linked());
             }
@@ -1113,10 +1306,123 @@ impl CallDriver {
         }
     }
 
-    /// The hop seal and the send, at the moment the pacer lets a unit go.
-    fn on_released(&mut self, unit: &PaceUnit) {
+    /// The member at the other end of `link`, or who was there.
+    fn member_on(&self, link: LinkId) -> Option<MemberIx> {
+        let left = || self.left.iter().find(|(l, _)| *l == link).map(|(_, m)| *m);
+        self.link_member.get(&link).copied().or_else(left)
+    }
+
+    /// The pacer lets a unit go.
+    fn on_released(&mut self, mut unit: PaceUnit) {
         let now = self.ports.clock.now_ms();
-        let Some(m) = self.link_member.get(&unit.link).copied() else {
+        let known = self.link_member.get(&unit.link).copied();
+        let Some(m) = self.member_on(unit.link) else {
+            self.shared.bump("call_link_unknown");
+            return;
+        };
+        // The call has moved to another link of the member meanwhile, or that link
+        // has just closed and the other is not up yet.
+        if known.is_none()
+            || self
+                .out_links
+                .get(&unit.link)
+                .is_none_or(|(_, o)| o.mtu().is_none())
+        {
+            match self.links.get(&m) {
+                Some(link) if *link != unit.link => unit.link = *link,
+                _ => {
+                    if self.between.len() >= MAX_BETWEEN {
+                        self.between.pop_front();
+                        self.shared.bump("call_link_closed");
+                    }
+                    self.between.push_back((m, unit));
+                    return;
+                }
+            }
+        }
+        // Where not even the sound fits, one that goes over is left out. In a queue it
+        // would be late, and make all that come after it late too.
+        if unit.class == Class::Audio {
+            let hop = self.out_links.get(&unit.link).map(|(hop, _)| hop);
+            if hop.is_some_and(|hop| !hop.room_for_sound(now)) {
+                // The tree is not told: it takes a drop for an uplink that has promised
+                // too much, and throws out whole listeners, who then hear nothing of
+                // this speaker to the end of the call. All a little thinner is better.
+                self.shared.bump("call_sound_over");
+                return;
+            }
+        }
+        // Only so much of a picture is on the way as the line takes: what is with the
+        // kernel can't be taken back, and the sound stands behind it.
+        if unit.class == Class::Video {
+            let held = self.held.entry(unit.link).or_default();
+            let room = self
+                .out_links
+                .get_mut(&unit.link)
+                .is_none_or(|(hop, _)| hop.room(now));
+            // One spread for what goes at once and for what has waited: two make a
+            // burst together.
+            if !held.units.is_empty() || !room || !held.spread.take(now, unit.wire_bytes) {
+                held.push(now, unit);
+                return;
+            }
+        }
+        self.hand_over(now, &unit);
+    }
+
+    /// Hand over what has waited, as far as there is room, and drop what has grown too
+    /// old meanwhile.
+    fn let_go(&mut self, now: u64) {
+        let links: Vec<LinkId> = self.held.keys().copied().collect();
+        for link in links {
+            while let Some(held) = self.held.get_mut(&link) {
+                let Some((_, unit)) = held.units.front() else {
+                    if !self.out_links.contains_key(&link) {
+                        self.held.remove(&link);
+                    }
+                    break;
+                };
+                let open = self.out_links.get_mut(&link);
+                let open = open.filter(|(_, out)| out.mtu().is_some());
+                let gone = open.is_none();
+                // One that would be too old when it is there is so now.
+                let there = now + open.as_ref().map_or(0, |(hop, _)| hop.queue_ms());
+                let old = unit
+                    .deadline_ms
+                    .is_some_and(|d| d <= there.max(held.from_ms));
+                if unit.deadline_ms.is_some_and(|d| d <= there) {
+                    held.from_ms = there + VIDEO_FRESH_MS;
+                }
+                let room = open.is_none_or(|(hop, _)| hop.room(now));
+                let goes = old || gone || (room && held.spread.take(now, unit.wire_bytes));
+                if !goes {
+                    break;
+                }
+                let Some((at, unit)) = held.units.pop_front() else {
+                    break;
+                };
+                held.last_ms = now;
+                if old {
+                    let waited = now.saturating_sub(at);
+                    if waited > LINE_FULL_MS {
+                        held.gave_up = Some((now, waited));
+                    }
+                    self.shared.bump("call_unit_stale");
+                    let bytes = u64::try_from(unit.wire_bytes).unwrap_or(u64::MAX);
+                    self.step(CoreIn::EgressDropped { bytes });
+                } else if gone {
+                    // The member's other link takes it, or the next one.
+                    self.on_released(unit);
+                } else {
+                    self.hand_over(now, &unit);
+                }
+            }
+        }
+    }
+
+    /// Seal `unit` for its link and send it.
+    fn hand_over(&mut self, now: u64, unit: &PaceUnit) {
+        let Some(m) = self.member_on(unit.link) else {
             self.shared.bump("call_link_unknown");
             return;
         };
@@ -1152,7 +1458,10 @@ impl CallDriver {
     fn exec(&mut self, now: u64, outs: Vec<CoreOut>) {
         for o in outs {
             match o {
-                CoreOut::Pace(unit) => {
+                CoreOut::Pace(mut unit) => {
+                    if let Some((hop, out)) = self.out_links.get(&unit.link) {
+                        unit.wire_bytes = hop.wire_bytes(&unit, || out.mtu());
+                    }
                     if let Offered::Dropped(why) = self.ports.pace.offer(now, unit) {
                         self.shared.bump(why);
                     }
@@ -1194,6 +1503,35 @@ impl CallDriver {
                     );
                 }
                 CoreOut::NeedLink(_) => self.shared.bump("call_need_link"),
+                CoreOut::UseParts { link } => {
+                    if let Some((hop, _)) = self.out_links.get_mut(&link) {
+                        hop.use_parts();
+                    }
+                }
+                CoreOut::Ask { link, bytes } => {
+                    let to = self.out_links.get(&link);
+                    if to.is_some_and(|(_, out)| out.try_send(&bytes).is_ok()) {
+                        self.shared.bump("call_datagrams_asked_for");
+                    }
+                }
+                CoreOut::Report { link, bytes } => {
+                    // One that is refused says nothing the next one doesn't.
+                    if let Some((_, out)) = self.out_links.get(&link) {
+                        let _ = out.try_send(&bytes);
+                    }
+                }
+                CoreOut::Reported { link, report } => {
+                    if let Some((hop, _)) = self.out_links.get_mut(&link) {
+                        hop.reported(now, &report);
+                    }
+                }
+                CoreOut::Again { link, seqs } => {
+                    if let Some((hop, out)) = self.out_links.get_mut(&link) {
+                        let (sent, held) = hop.send_again(now, &seqs, &**out);
+                        self.shared.add("call_datagram_sent_again", sent);
+                        self.shared.add("call_datagram_not_sent_again", held);
+                    }
+                }
                 CoreOut::Count(t) => self.shared.bump(t),
             }
         }

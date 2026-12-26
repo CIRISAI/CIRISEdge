@@ -1025,7 +1025,7 @@ async fn private_pair(seed: u8) -> PrivatePair {
         role: Some("founder".into()),
     }];
     let holders: [&str; 1] = [ra.pen.iss.as_str()];
-    let duties: [(&str, &[&str]); 1] = [("founding", &holders)];
+    let duties: [(&str, &[&str]); 2] = [("founding", &holders), ("moderate", &holders)];
     let f = found_room(
         &ra.pen,
         &Founding {

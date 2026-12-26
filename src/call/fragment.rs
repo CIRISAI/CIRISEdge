@@ -24,8 +24,13 @@ use super::types::{Layer, ReceivedFrame, StreamId};
 pub const FRAGMENT_MARKER_LEN: usize = 8;
 /// The most fragments one frame takes.
 pub const MAX_FRAME_FRAGMENTS: usize = 4096;
-/// The largest reassembled frame, in bytes.
-pub const MAX_FRAME_BYTES: usize = 1 << 20;
+/// The largest reassembled frame, in bytes: a keyframe of a 4K picture is 1 to
+/// 3 MB. In chunks of the base size a frame ends at [`MAX_FRAME_FRAGMENTS`] of
+/// them, under 1 MB.
+pub const MAX_FRAME_BYTES: usize = 8 << 20;
+/// What a call holds of frames that are not whole yet, over all its streams.
+/// Past it the frame open longest is dropped.
+pub const MAX_OPEN_BYTES: usize = 4 * MAX_FRAME_BYTES;
 /// The most (stream, layer) slots one stream holds at once. Past it the slot
 /// with the oldest open frame is closed and that frame dropped.
 pub const MAX_LAYER_SLOTS_PER_STREAM: usize = 16;
@@ -55,17 +60,27 @@ pub fn split(frame: &[u8], budget: usize, frame_seq: u32) -> Option<Vec<Vec<u8>>
     if count > MAX_FRAME_FRAGMENTS {
         return None;
     }
-    let count16 = u16::try_from(count).ok()?;
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let lo = i * per;
-        let hi = (lo + per).min(frame.len());
-        let mut p = Vec::with_capacity(FRAGMENT_MARKER_LEN + hi - lo);
-        p.extend_from_slice(&marker(u16::try_from(i).ok()?, count16, frame_seq));
-        p.extend_from_slice(frame.get(lo..hi)?);
-        out.push(p);
-    }
-    Some(out)
+    let count = u16::try_from(count).ok()?;
+    (0..count)
+        .map(|i| piece(frame, budget, frame_seq, i, count))
+        .collect()
+}
+
+/// Fragment `index` of the `count` that [`split`] makes of `frame`.
+pub fn piece(
+    frame: &[u8],
+    budget: usize,
+    frame_seq: u32,
+    index: u16,
+    count: u16,
+) -> Option<Vec<u8>> {
+    let per = budget.checked_sub(FRAGMENT_MARKER_LEN).filter(|p| *p > 0)?;
+    let lo = usize::from(index) * per;
+    let hi = (lo + per).min(frame.len());
+    let mut p = Vec::with_capacity(FRAGMENT_MARKER_LEN + hi.saturating_sub(lo));
+    p.extend_from_slice(&marker(index, count, frame_seq));
+    p.extend_from_slice(frame.get(lo..hi)?);
+    Some(p)
 }
 
 /// The largest frame a framed stream takes at `budget`:
@@ -331,6 +346,9 @@ impl Reassemblers {
             early.extend(self.make_room(chunk.stream));
         }
         let mut out = self.slots.entry(key).or_default().push(chunk);
+        while self.open_bytes() > MAX_OPEN_BYTES {
+            early.extend(self.drop_oldest());
+        }
         early.append(&mut out.refused);
         out.refused = early;
         out
@@ -362,6 +380,26 @@ impl Reassemblers {
             self.slots.remove(idle);
             return Vec::new();
         }
+        self.drop_oldest_of(pool)
+    }
+
+    /// The bytes of every open frame.
+    fn open_bytes(&self) -> usize {
+        self.slots
+            .values()
+            .filter_map(|r| r.partial.as_ref())
+            .map(|p| p.bytes.len())
+            .sum()
+    }
+
+    /// Close the slot with the oldest open frame.
+    fn drop_oldest(&mut self) -> Vec<FrameRefusal> {
+        let open = self.slots.iter().filter(|(_, r)| r.partial.is_some());
+        let open = open.map(|(k, _)| *k).collect();
+        self.drop_oldest_of(open)
+    }
+
+    fn drop_oldest_of(&mut self, pool: Vec<(StreamId, Layer)>) -> Vec<FrameRefusal> {
         let oldest = pool.into_iter().min_by_key(|k| {
             self.slots
                 .get(k)
