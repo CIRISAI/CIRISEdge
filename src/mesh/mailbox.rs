@@ -31,6 +31,11 @@
 //! `Held` to the sender at once, and the peer's own `Delivered` goes to the
 //! forwarder only. So a sender learns `Held` at best from a forwarder; only a
 //! direct link to the recipient gives `Delivered`.
+//!
+//! `Held` is a promise, for whoever hears it sends the envelope no more. A
+//! forwarder that holds mail keeps a copy of each one it passes on until that
+//! `Delivered` comes, and sends it again where it doesn't: a recipient refuses
+//! what is over its rate, and a link may be dead before anybody knows.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -44,6 +49,9 @@ use crate::mesh::link::LinkHandle;
 
 /// An envelope was refused: this link sent too many in one window.
 pub const TOKEN_RATE_LIMITED: &str = "mesh_mail_rate_limited";
+/// Count: a recipient had no room for an envelope this node holds for it now; it
+/// goes out again.
+pub const TOKEN_HELD_BACK: &str = "mesh_mail_recipient_busy";
 /// An envelope was refused: its recipient's mailbox is at its count or byte bound.
 pub const TOKEN_RECIPIENT_FULL: &str = "mesh_mail_recipient_full";
 /// An envelope was refused: the mailbox is at its total byte or tracked-recipient bound.
@@ -137,9 +145,10 @@ pub struct MailboxConfig {
     pub hold: bool,
     /// Most envelope bytes held in all. Default 16 MiB.
     pub max_held_total_bytes: usize,
-    /// Most envelopes held for one recipient. Default 32.
+    /// Most envelopes held for one recipient, those on their way to it
+    /// included. Default 128: a link hands in 60 at once.
     pub max_held_per_recipient: usize,
-    /// Most envelope bytes held for one recipient. Default 256 KiB.
+    /// Most envelope bytes held for one recipient. Default 1 MiB.
     pub max_held_per_recipient_bytes: usize,
     /// Most recipients with a mailbox at once. Default 8192.
     pub max_recipients_tracked: usize,
@@ -201,8 +210,8 @@ impl Default for MailboxConfig {
         Self {
             hold: false,
             max_held_total_bytes: 16 * 1024 * 1024,
-            max_held_per_recipient: 32,
-            max_held_per_recipient_bytes: 256 * 1024,
+            max_held_per_recipient: 128,
+            max_held_per_recipient_bytes: 1024 * 1024,
             max_recipients_tracked: 8_192,
             max_hold_ms: 7_200_000,
             per_link_at_once: 60,
@@ -487,6 +496,19 @@ struct Held {
     hops: u8,
     expires_ms: u64,
     last_sent: Option<(LinkHandle, u64)>,
+    /// How often it was sent on that link and not taken.
+    tries: u32,
+}
+
+impl Held {
+    /// When it goes out on the same link again: after `gap`, and twice as long
+    /// after each time, up to sixteen times as long. A node up to 47.8.0 takes
+    /// twenty a minute.
+    fn again_at(&self, gap: u64) -> u64 {
+        self.last_sent.map_or(0, |(_, at)| {
+            at.saturating_add(gap.saturating_mul(1 << self.tries.min(4)))
+        })
+    }
 }
 
 #[derive(Default)]
@@ -544,6 +566,8 @@ pub struct Mailbox {
     held_index: HashMap<[u8; 16], [u8; RECIPIENT_LEN]>,
     held_bytes: usize,
     next_expiry: Option<u64>,
+    /// When the first of the held envelopes that were sent goes out again.
+    next_again: Option<u64>,
     node_window_start: u64,
     node_window_count: u32,
     outs: Vec<Out>,
@@ -605,6 +629,7 @@ impl Mailbox {
             held_index: HashMap::new(),
             held_bytes: 0,
             next_expiry: None,
+            next_again: None,
             node_window_start: 0,
             node_window_count: 0,
             outs: Vec::new(),
@@ -690,7 +715,10 @@ impl Mailbox {
     // ------------------------------------------------------------ wake
 
     fn wake(&mut self, out: &mut Vec<MailAction>) {
-        let mut next = self.next_expiry;
+        let mut next = [self.next_expiry, self.next_again]
+            .into_iter()
+            .flatten()
+            .min();
         for o in &self.outs {
             let mut t = o.expires_ms;
             for c in &o.currents {
@@ -741,6 +769,9 @@ impl Mailbox {
     }
 
     fn on_tick(&mut self, now: u64, out: &mut Vec<MailAction>) {
+        if self.next_again.is_some_and(|t| t <= now) {
+            self.send_held_again(now, out);
+        }
         let due = self.cfg.resend_after_ms;
         let ids: Vec<[u8; 16]> = self.outs.iter().map(|o| o.id).collect();
         for id in ids {
@@ -1257,6 +1288,25 @@ impl Mailbox {
             return;
         }
         if let Some(to) = self.link_for(&recipient, Some(link), &[]) {
+            // Whoever is told "held" sends it no more. So it is held, until the
+            // recipient has it: it may refuse it, for its rate or because it does
+            // not know this node yet, and the link may be dead already. Only a
+            // room body is not.
+            if self.cfg.hold && scope != SealedScope::RoomBody {
+                match self.hold(id, recipient, ttl_s, hops, bytes, now) {
+                    Ok(()) => self.sent_held(&recipient, id, to, now),
+                    // More is on its way to this recipient than it takes in: the
+                    // sender keeps this one for now.
+                    Err(TOKEN_RECIPIENT_FULL) => {
+                        count(out, TOKEN_RECIPIENT_FULL);
+                        ack(out, link, id, SealedStatus::RateLimited);
+                        return;
+                    }
+                    // Full of others' mail. That is no reason to stop what can
+                    // go: it goes without a copy.
+                    Err(token) => count(out, token),
+                }
+            }
             self.remember(id, false, now);
             count(out, TOKEN_FORWARDED);
             out.push(MailAction::Send {
@@ -1337,6 +1387,7 @@ impl Mailbox {
             hops,
             expires_ms,
             last_sent: None,
+            tries: 0,
         });
         self.held_index.insert(id, recipient);
         self.held_bytes = self.held_bytes.saturating_add(len);
@@ -1400,29 +1451,53 @@ impl Mailbox {
             .copied()
             .collect();
         wanted.sort_unstable();
-        let gap = self.cfg.resend_after_ms;
         for r in wanted {
-            if self.link_for(&r, None, &[]) != Some(link) {
+            if self.link_for(&r, None, &[]) == Some(link) {
+                self.send_held(&r, link, now, out);
+            }
+        }
+    }
+
+    /// Send again what was held, went out and was not taken: a recipient that
+    /// had no room for all of it says nothing more once it has.
+    fn send_held_again(&mut self, now: u64, out: &mut Vec<MailAction>) {
+        self.next_again = None;
+        let mut all: Vec<[u8; RECIPIENT_LEN]> = self.boxes.keys().copied().collect();
+        all.sort_unstable();
+        for r in all {
+            // With no link it waits for one: `drain`.
+            if let Some(link) = self.link_for(&r, None, &[]) {
+                self.send_held(&r, link, now, out);
+            }
+        }
+    }
+
+    /// Send what is held for `r` and due on `link`.
+    fn send_held(
+        &mut self,
+        r: &[u8; RECIPIENT_LEN],
+        link: LinkHandle,
+        now: u64,
+        out: &mut Vec<MailAction>,
+    ) {
+        let gap = self.cfg.resend_after_ms;
+        let Some(b) = self.boxes.get_mut(r) else {
+            return;
+        };
+        let mut next = self.next_again;
+        for h in &mut b.items {
+            if h.expires_ms <= now || h.hops >= MAX_SEALED_HOPS {
                 continue;
             }
-            let Some(b) = self.boxes.get_mut(&r) else {
-                continue;
-            };
-            for h in &mut b.items {
-                if h.expires_ms <= now || h.hops >= MAX_SEALED_HOPS {
-                    continue;
-                }
-                if let Some((l, t)) = h.last_sent {
-                    if l == link && now.saturating_sub(t) < gap {
-                        continue;
-                    }
-                }
+            let on = h.last_sent.is_some_and(|(l, _)| l == link);
+            if !on || h.again_at(gap) <= now {
+                h.tries = if on { h.tries.saturating_add(1) } else { 0 };
                 h.last_sent = Some((link, now));
                 out.push(MailAction::Send {
                     link,
                     frame: Frame::Sealed {
                         id: h.id,
-                        recipient: r,
+                        recipient: *r,
                         ttl_s: remaining_s(h.expires_ms, now),
                         hops: h.hops.saturating_add(1),
                         scope: SealedScope::Stranger,
@@ -1430,6 +1505,20 @@ impl Mailbox {
                     },
                 });
             }
+            let at = h.again_at(gap);
+            next = Some(next.map_or(at, |n| n.min(at)));
+        }
+        self.next_again = next;
+    }
+
+    /// The held envelope `id` just went out on `link`.
+    fn sent_held(&mut self, r: &[u8; RECIPIENT_LEN], id: [u8; 16], link: LinkHandle, now: u64) {
+        let gap = self.cfg.resend_after_ms;
+        let b = self.boxes.get_mut(r);
+        if let Some(h) = b.and_then(|b| b.items.iter_mut().rev().find(|h| h.id == id)) {
+            h.last_sent = Some((link, now));
+            let at = h.again_at(gap);
+            self.next_again = Some(self.next_again.map_or(at, |n| n.min(at)));
         }
     }
 
@@ -1470,9 +1559,14 @@ impl Mailbox {
                 .links
                 .get(&link)
                 .is_some_and(|l| l.recipients.contains(&recipient));
-            if status == SealedStatus::Delivered && answers {
-                self.remove_held(&recipient, id);
-                count(out, TOKEN_DRAINED);
+            // Any other answer leaves it here, and it goes out again.
+            match status {
+                SealedStatus::Delivered if answers => {
+                    self.remove_held(&recipient, id);
+                    count(out, TOKEN_DRAINED);
+                }
+                SealedStatus::RateLimited => count(out, TOKEN_HELD_BACK),
+                _ => {}
             }
             return;
         }
@@ -1910,6 +2004,136 @@ mod tests {
         }
     }
 
+    /// A new mail node between a new sender and a node of 47.8.0, which takes
+    /// twenty letters a minute (CIRISServer#1121): what that one refuses for its
+    /// rate was told to be held and was kept by nobody. Catches a letter that is
+    /// lost so, one that goes out again only on a new link, and a copy that stays
+    /// after the recipient has it.
+    #[test]
+    fn a_letter_the_recipient_has_no_room_for_goes_out_again_until_it_has_it() {
+        let mut m = holder();
+        let mut old = Mailbox::new(MailboxConfig {
+            per_link_at_once: 20,
+            per_link_every_ms: 3_000,
+            ..MailboxConfig::default()
+        });
+        old.on(MailEvent::LocalRecipients {
+            recipients: vec![rid(7)],
+        });
+        attr(&mut old, L1, false, 0);
+        attr(&mut m, L1, false, 0);
+        attr(&mut m, L2, false, 0);
+        recips(&mut m, L2, &[7], 0);
+        let mut got = Vec::new();
+        // What the mail node sends the recipient, and the answers back.
+        let mut carry = |m: &mut Mailbox, mut acts: Vec<MailAction>, now: u64| {
+            while let Some(a) = acts.pop() {
+                let MailAction::Send { link: L2, frame } = &a else {
+                    continue;
+                };
+                for r in feed(&mut old, L1, frame, now) {
+                    match r {
+                        MailAction::Deliver { id, .. } => got.push(id),
+                        MailAction::Send { frame, .. } => acts.extend(feed(m, L2, &frame, now)),
+                        _ => {}
+                    }
+                }
+            }
+            got.len()
+        };
+        for i in 0..60 {
+            let a = feed(&mut m, L1, &sealed(i, 7, 600, 0, 5), 1_000);
+            assert_eq!(acks(&a), [(L1, SealedStatus::Held)], "letter {i}");
+            carry(&mut m, a, 1_000);
+        }
+        assert_eq!(m.held_for(&rid(7)).len(), 40, "the rest is kept");
+        let mut last = 0;
+        for now in (2_000..300_000).step_by(1_000) {
+            let a = tick(&mut m, now);
+            if carry(&mut m, a, now) == 60 {
+                last = now;
+                break;
+            }
+        }
+        assert!(
+            (1..=180_000).contains(&last),
+            "all are there after {last} ms"
+        );
+        assert_eq!((m.held_bytes(), m.held_for(&rid(7)).len()), (0, 0));
+        // And nothing goes out twice for ever.
+        assert!(tick(&mut m, 900_000)
+            .iter()
+            .all(|a| !matches!(a, MailAction::Send { .. })));
+    }
+
+    /// Catches a letter that is gone with the link it was handed to: that node
+    /// had stopped a moment before.
+    #[test]
+    fn a_letter_handed_to_a_link_that_dies_goes_out_on_the_next() {
+        let mut m = holder();
+        attr(&mut m, L1, false, 0);
+        attr(&mut m, L2, false, 0);
+        recips(&mut m, L2, &[7], 0);
+        let a = feed(&mut m, L1, &sealed(1, 7, 60, 0, 5), 10);
+        assert_eq!(acks(&a), [(L1, SealedStatus::Held)]);
+        m.on(MailEvent::LinkClosed {
+            link: L2,
+            now_ms: 20,
+        });
+        attr(&mut m, L3, false, 30);
+        let a = recips(&mut m, L3, &[7], 40);
+        let sent = |a: &[MailAction]| {
+            let to = |a: &MailAction| {
+                matches!(
+                    a,
+                    MailAction::Send {
+                        link: L3,
+                        frame: Frame::Sealed { .. }
+                    }
+                )
+            };
+            a.iter().filter(|a| to(a)).count()
+        };
+        assert_eq!(sent(&a), 1);
+        feed(&mut m, L3, &ack_frame(1, SealedStatus::Delivered), 50);
+        assert_eq!(m.held_bytes(), 0);
+    }
+
+    /// Catches a mail node that is full of what others wait for and so stops
+    /// what could go, and one that lets a recipient's own mail pile up unseen.
+    #[test]
+    fn a_full_mail_node_passes_on_and_a_full_recipient_is_said_so() {
+        let full = |total: usize, each: usize| {
+            let mut m = Mailbox::new(MailboxConfig {
+                hold: true,
+                max_held_total_bytes: total,
+                max_held_per_recipient: each,
+                ..MailboxConfig::default()
+            });
+            attr(&mut m, L1, false, 0);
+            attr(&mut m, L2, false, 0);
+            recips(&mut m, L2, &[7], 0);
+            m
+        };
+        let mut m = full(5, 128);
+        feed(&mut m, L1, &sealed(1, 8, 60, 0, 5), 1);
+        let a = feed(&mut m, L1, &sealed(2, 7, 60, 0, 5), 2);
+        assert_eq!(acks(&a), [(L1, SealedStatus::Held)]);
+        assert_eq!(
+            (counts(&a, TOKEN_FORWARDED), counts(&a, TOKEN_FULL)),
+            (1, 1)
+        );
+        let mut m = full(1_000, 1);
+        feed(&mut m, L1, &sealed(1, 7, 60, 0, 5), 1);
+        let a = feed(&mut m, L1, &sealed(2, 7, 60, 0, 5), 2);
+        assert_eq!(acks(&a), [(L1, SealedStatus::RateLimited)]);
+        // The sender's next try is no repeat of one that was taken.
+        feed(&mut m, L2, &ack_frame(1, SealedStatus::Delivered), 3);
+        let a = feed(&mut m, L1, &sealed(2, 7, 60, 0, 5), 4);
+        assert_eq!(acks(&a), [(L1, SealedStatus::Held)]);
+        assert_eq!(counts(&a, TOKEN_FORWARDED), 1);
+    }
+
     /// Catches a link that can dodge the rate by being a different link
     /// than the one that filled its window.
     #[test]
@@ -1973,6 +2197,8 @@ mod tests {
             }
         ));
         assert_eq!(acks(&a), vec![(L1, SealedStatus::Held)]);
+        assert_eq!(m.held_bytes(), 5, "held, until the recipient has it");
+        feed(&mut m, L2, &ack_frame(1, SealedStatus::Delivered), 2);
         assert_eq!(m.held_bytes(), 0);
         // The same envelope from the answering link is not sent back to it.
         let a = feed(&mut m, L2, &sealed(2, 7, 60, 0, 5), 3);
@@ -2054,7 +2280,7 @@ mod tests {
         for i in 0..200 {
             feed(&mut m, L1, &sealed(i, 7, 60, 0, 5), 1);
         }
-        assert_eq!(m.held_for(&rid(7)).len(), 32);
+        assert_eq!(m.held_for(&rid(7)).len(), 128);
         assert_eq!(m.held_for(&rid(9)), vec![eid(1000)]);
     }
 
@@ -2275,7 +2501,7 @@ mod tests {
         });
         let a = feed(&mut m, L1, &sealed(3, 8, 60, 0, 5), 5);
         assert!(sealed_sends(&a).is_empty());
-        assert_eq!(m.held_for(&rid(8)), vec![eid(3)]);
+        assert_eq!(m.held_for(&rid(8)), vec![eid(2), eid(3)]);
     }
 
     /// Catches a core that picks the older link when two claim a recipient,
