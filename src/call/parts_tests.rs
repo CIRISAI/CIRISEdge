@@ -270,6 +270,21 @@ fn the_sender_reads_the_queue_on_its_line_off_the_reports() {
     }
 }
 
+/// Would catch: a measure of what a full line carries with the time before in it, when
+/// it had room: a line that falls to a twentieth was taken for a wide one for seconds
+/// (CIRISServer#1130).
+#[test]
+fn what_gets_through_is_measured_from_when_the_line_is_full() {
+    // A third of what it carries for two seconds, and then three times of it.
+    let each = |now: u64| match now {
+        0..2_000 => u32::from(now.is_multiple_of(3)),
+        _ => 3,
+    };
+    let read = read_a_line(each, 5, 2_300, 0);
+    let through = read.last().unwrap().0.unwrap().through_bps.unwrap();
+    assert!((through - 8_896_000.0).abs() < 900_000.0, "{through}");
+}
+
 /// Would catch: a large picture every two seconds that is taken for a full line, on
 /// one that is not half used (CIRISServer#1130).
 #[test]
@@ -335,7 +350,7 @@ fn only_so_much_is_on_the_way_as_the_line_takes() {
                 line.push_back(seq);
                 seq += 1;
             }
-            let half = &mut stood[now as usize / 500];
+            let half = &mut stood[usize::try_from(now).unwrap() / 500];
             *half = (*half).max(line.len() * cost / per_ms);
             may += per_ms;
             while may >= cost && !line.is_empty() {
@@ -355,9 +370,9 @@ fn only_so_much_is_on_the_way_as_the_line_takes() {
         }
         stood
     };
-    // 5 Mbit/s: a fifth of a second at the start, and less from then on. Never empty.
+    // 5 Mbit/s: 0.3 s at the start, and half of it from then on. Never empty.
     let stood = run(625);
-    assert!(stood[0] <= 260, "{stood:?}");
+    assert!(stood[0] <= 300, "{stood:?}");
     assert!(
         stood[1..].iter().all(|ms| (20..=160).contains(ms)),
         "{stood:?}"

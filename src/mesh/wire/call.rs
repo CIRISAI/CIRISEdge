@@ -123,10 +123,10 @@ use crate::call::port::{
     Offered, PaceIntake, PaceUnit,
 };
 use crate::call::recv::LinkRx;
-use crate::call::send::{deadline_after, MediaFrame};
+use crate::call::send::MediaFrame;
 use crate::call::types::{CallId, Class as CallClass, LayerPolicy, ReceivedFrame};
 use crate::call::types::{MemberIx, RoomRef, StreamId};
-use crate::call::wire::{trailer_source_ms, Hello, TRAILER_LEN};
+use crate::call::wire::Hello;
 use crate::mesh::budget::Class as PaceClass;
 use crate::mesh::frame::Frame;
 use crate::mesh::gauge::{RefusalFeed, Scope, TelemetryEvent};
@@ -600,10 +600,9 @@ const fn call_class(c: PaceClass) -> CallClass {
 }
 
 /// `PaceIntake` over the node's `PacerHandle`. The unit waits in the pacer
-/// unsealed; its hop seal is made when the pacer lets it go. The deadline is the
-/// call's own (source time plus the class budget, read off the chunk's trailer at
-/// release), because the pacer keeps its own clock. The pacer is told how long the
-/// unit is good for: without that it paid for every unit that had grown too old, out
+/// unsealed; its hop seal is made when the pacer lets it go. The pacer keeps its own
+/// clock, so it is told how long the unit is good for, and says what is left of that:
+/// without that it paid for every unit that had grown too old, out
 /// of a budget that was small because of the same jam, and the picture stood still for
 /// half a minute on a free line (CIRISServer#1130).
 struct PaceAdapter {
@@ -624,11 +623,7 @@ impl PaceIntake for PaceAdapter {
         );
         // The datagram is the unit and the 16-byte outer tag the hop seal adds.
         q.wire_bytes = crate::mesh::pace::wire_cost(unit.bytes.len() + 16, 0);
-        // A relayed unit's source has a clock of its own, which may be behind: its
-        // class's time from now, then, and the call decides at release.
-        let most = deadline_after(unit.class);
-        let left = unit.deadline_ms.map(|at| at.saturating_sub(now_ms));
-        q.good_for_ms = left.map(|ms| if ms == 0 { most } else { ms.min(most) });
+        q.good_for_ms = unit.deadline_ms.map(|at| at.saturating_sub(now_ms));
         match handle.offer(q) {
             Ok(()) => Offered::Queued,
             Err(_) => Offered::Dropped(crate::mesh::pace::PACE_OVERFLOW),
@@ -653,14 +648,8 @@ impl PaceSink for CallPaceSink {
             return;
         };
         let class = call_class(item.class);
-        // Source time is the first eight bytes of the trailer, the last 72.
-        let deadline_ms = item
-            .bytes
-            .len()
-            .checked_sub(TRAILER_LEN)
-            .and_then(|at| item.bytes.get(at..))
-            .and_then(|t| <&[u8; TRAILER_LEN]>::try_from(t).ok())
-            .map(|t| trailer_source_ms(t).saturating_add(deadline_after(class)));
+        let now = self.shared.cfg.clock.now_ms();
+        let deadline_ms = item.good_for_ms.map(|ms| now.saturating_add(ms));
         call.released(PaceUnit {
             class,
             link: CallLinkId(item.link.0),

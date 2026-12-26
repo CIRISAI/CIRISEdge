@@ -47,7 +47,7 @@ use super::recv::{FrameQueue, LinkRx};
 use super::send::MediaFrame;
 use super::types::{CallId, Class, LayerPolicy, MemberIx, ReceivedFrame, StreamId};
 use crate::mesh::budget::LineReading;
-use crate::mesh::pace::VIDEO_FRESH_MS;
+use crate::mesh::pace::{Spread, VIDEO_FRESH_MS};
 use crate::store_port::PeerRef;
 
 /// Commands the handle may have waiting for the driver.
@@ -934,6 +934,9 @@ struct Held {
     /// Those that are good until then or less are dropped, as the pacer does it
     /// ([`VIDEO_FRESH_MS`]).
     from_ms: u64,
+    /// What has waited goes out spread, as the pacer let it go: all at once it is a
+    /// burst that overtakes itself, and what comes 64 places late is lost.
+    spread: Spread,
 }
 
 impl Held {
@@ -995,9 +998,16 @@ impl CallDriver {
                 since = 0;
                 self.step(CoreIn::Seal);
             }
-            let look = self.held.values().any(|h| !h.units.is_empty());
+            let held = self.held.values_mut().filter(|h| !h.units.is_empty());
+            // For room a report wakes this; the spread is a matter of milliseconds.
+            let look = held
+                .map(|h| match h.spread.wait_ms(now) {
+                    0 => LOOK_AGAIN_MS,
+                    ms => ms.min(LOOK_AGAIN_MS),
+                })
+                .min();
             let wait = due.map_or(250, |d| d.saturating_sub(now).max(1));
-            let wait = Duration::from_millis(if look { wait.min(LOOK_AGAIN_MS) } else { wait });
+            let wait = Duration::from_millis(look.map_or(wait, |l| wait.min(l)));
             tokio::select! {
                 biased;
                 cmd = self.rx.recv() => match cmd {
@@ -1322,7 +1332,9 @@ impl CallDriver {
                 .out_links
                 .get_mut(&unit.link)
                 .is_none_or(|(hop, _)| hop.room(now));
-            if !held.units.is_empty() || !room {
+            // One spread for what goes at once and for what has waited: two make a
+            // burst together.
+            if !held.units.is_empty() || !room || !held.spread.take(now, unit.wire_bytes) {
                 held.push(now, unit);
                 return;
             }
@@ -1335,12 +1347,11 @@ impl CallDriver {
     fn let_go(&mut self, now: u64) {
         let links: Vec<LinkId> = self.held.keys().copied().collect();
         for link in links {
-            loop {
-                let Some(held) = self.held.get_mut(&link) else {
-                    break;
-                };
+            while let Some(held) = self.held.get_mut(&link) {
                 let Some((_, unit)) = held.units.front() else {
-                    self.held.remove(&link);
+                    if !self.out_links.contains_key(&link) {
+                        self.held.remove(&link);
+                    }
                     break;
                 };
                 let open = self.out_links.get_mut(&link);
@@ -1355,7 +1366,8 @@ impl CallDriver {
                     held.from_ms = there + VIDEO_FRESH_MS;
                 }
                 let room = open.is_none_or(|(hop, _)| hop.room(now));
-                if !old && !room {
+                let goes = old || gone || (room && held.spread.take(now, unit.wire_bytes));
+                if !goes {
                     break;
                 }
                 let Some((_, unit)) = held.units.pop_front() else {

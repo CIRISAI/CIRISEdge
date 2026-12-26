@@ -1252,6 +1252,15 @@ impl ReceiveStage {
             rx.stats.codec = Some(h.codec.byte());
             rx.stats.stream = Some(h.stream);
         }
+        // Age: the least delay this stream and epoch had of late is the floor, so
+        // a clock offset between hosts is in the floor and not in the delay.
+        let raw = i64::try_from(now_ms)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(i64::try_from(verdict.source_ms).unwrap_or(i64::MAX));
+        let most = i64::try_from(budget).unwrap_or(i64::MAX);
+        let age = self.age_of(h.stream, h.epoch, raw, now_ms, most);
+        // Until when it is worth passing on, on this node's clock.
+        let until = now_ms.saturating_add(u64::try_from(most - age).unwrap_or(0).min(budget));
         if self.emit_verified {
             let mut unit = Vec::with_capacity(HEADER_LEN + opened.len());
             unit.extend_from_slice(chunk.header_bytes);
@@ -1266,17 +1275,11 @@ impl ReceiveStage {
                 source_ms: verdict.source_ms,
                 bytes: Arc::from(unit),
                 class,
-                deadline_ms: verdict.source_ms.saturating_add(budget),
+                deadline_ms: until,
                 hop_lost: lost,
             });
         }
-        // Age: the least delay this stream and epoch had of late is the floor, so
-        // a clock offset between hosts is in the floor and not in the delay.
-        let raw = i64::try_from(now_ms)
-            .unwrap_or(i64::MAX)
-            .saturating_sub(i64::try_from(verdict.source_ms).unwrap_or(i64::MAX));
-        let most = i64::try_from(budget).unwrap_or(i64::MAX);
-        if self.age_of(h.stream, h.epoch, raw, now_ms, most) > most {
+        if age > most {
             self.bump("call_chunk_stale");
             return;
         }
@@ -1302,7 +1305,7 @@ impl ReceiveStage {
                 to,
                 bytes: Arc::from(unit),
                 class,
-                deadline_ms: verdict.source_ms.saturating_add(budget),
+                deadline_ms: until,
             });
         }
         if !deliver {

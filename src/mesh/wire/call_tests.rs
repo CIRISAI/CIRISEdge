@@ -154,6 +154,11 @@ impl World {
 
     /// [`Self::new`] over the call groups of `hub`.
     fn with_hub(names: &[&'static str], hub: GroupHub) -> Self {
+        Self::with_clocks(names, hub, &[])
+    }
+
+    /// [`Self::with_hub`] where each node's clock is ahead by so many ms.
+    fn with_clocks(names: &[&'static str], hub: GroupHub, ahead: &[u64]) -> Self {
         let net = MemNet::new(1);
         let members = Arc::new(TestMembers {
             verdicts: Mutex::new(HashMap::new()),
@@ -198,7 +203,8 @@ impl World {
                     }
                 }
             });
-            let clock = Arc::new(TokioClock::new(BASE_MS));
+            let ahead = ahead.get(i).copied().unwrap_or(0);
+            let clock = Arc::new(TokioClock::new(BASE_MS + ahead));
             let wire = CallWire::new(CallWireConfig {
                 me: PeerRef::new(name),
                 members: members.clone(),
@@ -724,6 +730,30 @@ async fn a_removal_without_a_commit_silences_own_media_after_two_seconds() {
         panic!("the call ended");
     };
     assert!((600..1_500).contains(&s.paused_ms), "{}", s.paused_ms);
+}
+
+/// Alice is heard by carol by way of bob, whose clock is three seconds ahead of hers
+/// or behind. Would catch: a relay that takes the speaker's time for its own, and
+/// throws away all it should pass on, or sends what is long too old.
+#[tokio::test(start_paused = true)]
+async fn a_relay_whose_clock_is_off_passes_on_all_the_same() {
+    for ahead in [[0, 3_000, 0], [3_000, 0, 3_000]] {
+        let names = ["alice", "bob", "carol"];
+        let mut w = World::with_clocks(&names, GroupHub::founded_with(&names), &ahead);
+        w.connect(0, 1).await;
+        w.connect(1, 2).await;
+        w.join_all().await;
+        let sa = w.publish(0).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        for node in &w.nodes {
+            drain(&node.wire).await;
+        }
+        w.talk(0, sa, "through", 20).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let heard = drain(&w.nodes[2].wire).await;
+        let bob = w.nodes[1].wire.call_counters();
+        assert_eq!(texts(&heard), series("through", 0..20), "{ahead:?} {bob:?}");
+    }
 }
 
 /// A fork of the call's group: nothing is sealed at the undecided epoch. Where
@@ -2726,7 +2756,7 @@ async fn fill_both_ways(
         streams.push(made.unwrap());
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let hears = w.nodes.iter().map(|n| {
+    let listeners = w.nodes.iter().map(|n| {
         let (wire, clock) = (n.wire.clone(), n.clock.clone());
         tokio::spawn(async move {
             let mut came = Vec::new();
@@ -2739,7 +2769,7 @@ async fn fill_both_ways(
             came
         })
     });
-    let hears: Vec<_> = hears.collect();
+    let listeners: Vec<_> = listeners.collect();
     let start = w.nodes[0].clock.now_ms();
     let mut told = [Vec::new(), Vec::new()];
     let mut bps = [wants; 2];
@@ -2774,7 +2804,7 @@ async fn fill_both_ways(
     }
     let mut heard = Vec::new();
     let mut all = String::new();
-    for (n, h) in hears.into_iter().enumerate() {
+    for (n, h) in listeners.into_iter().enumerate() {
         let came = h.await.unwrap();
         let seconds = (0..secs as u64).map(|k| {
             let from = start + k * 1_000;

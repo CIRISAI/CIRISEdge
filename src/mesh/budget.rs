@@ -523,8 +523,12 @@ impl BudgetCore {
 
     /// Cut to empty a line on which the queue is `queue` ms long.
     fn cut_for(&mut self, now_ms: u64, queue: u64, use_now: f64) {
-        let from = self.rate.unwrap_or_else(|| use_now.max(MIN_BPS));
-        let through = self.capacity.map_or(from * MD_FACTOR, |(_, c)| c);
+        // What goes out when a line falls silent is next to nothing, and no measure.
+        let known = self.capacity.or(self.carried).map(|(_, c)| c);
+        let from = self
+            .rate
+            .unwrap_or_else(|| use_now.max(known.unwrap_or(0.0)).max(MIN_BPS));
+        let through = known.unwrap_or(from * MD_FACTOR);
         let share = (0.9 - queue as f64 / DRAIN_MS).max(0.3);
         let least = MIN_BPS.max(self.talk_bps * TALK_ROOM);
         let to = (through * share).min(from).max(least);
@@ -630,7 +634,7 @@ impl BudgetCore {
             // needs. Held here it was late by itself, 320 ms on every line.
             (Some(_), Class::Audio) if self.by_line => true,
             (Some(r), Class::Audio) => self.tokens >= 0.0 || self.tokens + r * 0.02 >= bits,
-            (Some(r), Class::Video) => self.tokens - bits >= r * VIDEO_RESERVE_MS / 1_000.0,
+            (Some(r), Class::Video) => self.tokens >= self.picture_needs(r, bits),
             (Some(r), Class::Bulk | Class::Blob) => {
                 if self.tokens - bits >= r * BULK_RESERVE_MS / 1_000.0 {
                     true
@@ -642,10 +646,14 @@ impl BudgetCore {
         };
         if ok {
             if let Some(r) = self.rate {
-                self.tokens -= bits;
-                if self.by_line {
-                    self.tokens = self.tokens.max(-r * DEPTH_MS / 1_000.0);
-                }
+                // The sound owes a bucket at most, or it would hold up the picture for
+                // as long as it has gone over the rate. What a picture owes, it owes.
+                let least = if self.by_line && class == Class::Audio {
+                    self.tokens.min(-r * DEPTH_MS / 1_000.0)
+                } else {
+                    f64::MIN
+                };
+                self.tokens = (self.tokens - bits).max(least);
                 if via_floor {
                     self.floor_tokens -= bits;
                 }
@@ -661,6 +669,19 @@ impl BudgetCore {
             }
         }
         ok
+    }
+
+    /// What there has to be in the bucket for a piece of a picture of `bits`, at the
+    /// rate `r`. Where the line rules, a full bucket will do for one that is larger
+    /// than that, and the next one waits until it is paid for: a piece of 8 KB was
+    /// larger than what 0.3 Mbit/s holds, and no picture went out any more.
+    fn picture_needs(&self, r: f64, bits: f64) -> f64 {
+        let need = bits + r * VIDEO_RESERVE_MS / 1_000.0;
+        if self.by_line {
+            need.min(r * DEPTH_MS / 1_000.0)
+        } else {
+            need
+        }
     }
 
     /// The main bucket's level (bits), after the last refill.
@@ -734,7 +755,7 @@ impl BudgetCore {
         match class {
             Class::Control => Some(0),
             Class::Audio => main((bits - r * 0.02).min(0.0)),
-            Class::Video => main(bits + r * VIDEO_RESERVE_MS / 1_000.0),
+            Class::Video => main(self.picture_needs(r, bits)),
             Class::Bulk | Class::Blob => {
                 let via_main = main(bits + r * BULK_RESERVE_MS / 1_000.0);
                 let f = Self::floor_of(r);
@@ -1630,6 +1651,40 @@ mod tests {
         }
         let later = run[300..].iter().map(|(r, _)| r.unwrap()).sum::<f64>();
         assert!(later / (run.len() - 300) as f64 >= 3.8e6);
+    }
+
+    /// A quarter of a Mbit/s, sound beside it. Would catch: a piece that costs more than
+    /// the bucket holds, so that no picture goes out on a slow line for good; and pieces
+    /// that are not paid for.
+    #[test]
+    fn a_piece_larger_than_the_bucket_goes_and_is_paid_for() {
+        let mut b = BudgetCore::default();
+        let line = |queue_ms| LineReading {
+            queue_ms,
+            now_ms: queue_ms,
+            lost: 0,
+            through_bps: Some(3.0e5),
+            silent: false,
+        };
+        b.observe_line(0, &line(500));
+        let (mut pieces, mut spent, mut had) = (0, 0.0, 0.0);
+        for t in 1..20_000u64 {
+            if t.is_multiple_of(100) {
+                b.observe_line(t, &line(50));
+            }
+            if t.is_multiple_of(20) {
+                assert!(b.take(t, Class::Audio, 1_300.0), "the sound never waits");
+                spent += 1_300.0;
+            }
+            if b.wait_ms(t, Class::Video, 66_000.0) == Some(0) {
+                assert!(b.take(t, Class::Video, 66_000.0));
+                pieces += 1;
+                spent += 66_000.0;
+            }
+            had += b.rate_bps().unwrap() / 1_000.0;
+        }
+        assert!(pieces >= 20, "{pieces} pieces");
+        assert!(spent <= had * 1.05 + 66_000.0, "{spent} of {had}");
     }
 
     /// Would catch: a target that runs away from what is sent: 15,000,000 Mbit/s for a

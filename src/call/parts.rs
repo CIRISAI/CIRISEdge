@@ -123,15 +123,20 @@ const RATE_LEAST_MS: u64 = 100;
 /// more helps neither.
 const SILENT_MS: u64 = 600;
 /// How much may be on the way at first (bytes),
-const WAY_FIRST: usize = 128 << 10;
+const WAY_FIRST: usize = 64 << 10;
 /// at least,
 const WAY_LEAST: usize = 16 << 10;
 /// and at most.
 const WAY_MOST: usize = 8 << 20;
-/// What is on the way is cut to where the queue is this long (ms),
+/// Where there is a queue, what is on the way is cut to where it is this long (ms),
 const WAY_QUEUE_MS: u64 = 100;
-/// and may grow while it is shorter than this.
+/// and grows no further for so long (ms).
+const WAY_KNOWN_MS: u64 = 2_000;
+/// It may grow while the queue is shorter than this,
 const WAY_ROOM_MS: u64 = 40;
+/// the least of so long (ms): Wi-Fi and a busy machine hold a datagram back for
+/// longer than that now and then, and the next ones come at once. A queue does not.
+const WAY_SEEN_MS: u64 = 80;
 /// So often a piece goes out however much is on the way (ms): with nothing sent there
 /// is no report, and without one never room.
 const WAY_ANYWAY_MS: u64 = 200;
@@ -322,12 +327,16 @@ struct Line {
     /// The least delay of this window and of the one before, clocks and all.
     least: Option<(i64, i64)>,
     since_ms: u64,
-    /// The delays of late.
-    late: VecDeque<(u64, i64)>,
+    /// The delays of late, each with when that was by the far end's clock: reports come
+    /// in bunches where they have stood in a queue themselves, and all of a bunch at
+    /// once would say of a line that fills up that it was empty a moment ago.
+    late: VecDeque<(u32, i64)>,
     /// The reports of late, each with when it came.
     reports: VecDeque<(u64, Report)>,
     /// Since which report there is a queue without a break, by the far end's clock.
     stands: Option<u32>,
+    /// What got through when there last was one for a while, and when that was.
+    full: Option<(u64, f64)>,
 }
 
 impl Line {
@@ -406,25 +415,49 @@ impl Line {
         came
     }
 
+    /// The least queue over the last `ms` that is known of.
+    fn least_over(&self, ms: u64) -> u64 {
+        let least = self.least.map_or(0, |(now, before)| now.min(before));
+        let newest = self.late.back().map_or(0, |(at, _)| *at);
+        let of = |at: u32| u64::from(newest.wrapping_sub(at)) <= ms;
+        let lately = self.late.iter().filter(|(at, _)| of(*at));
+        let queue = lately.map(|(_, d)| *d - least).min().unwrap_or(0);
+        u64::try_from(queue).unwrap_or(0)
+    }
+
     /// Fit how much may be on the way to what the last report says of the queue.
     fn fit(&mut self, now_ms: u64, came: usize) {
         let Some(read) = self.read(now_ms) else {
             return;
         };
+        let stood = self
+            .stands
+            .zip(self.late.back())
+            .is_some_and(|(from, (at, _))| u64::from(at.wrapping_sub(from)) >= RATE_LEAST_MS);
+        let full = stood || read.lost > LINE_LOSES_FULL;
+        if let (true, Some(bps)) = (full, read.through_bps) {
+            self.full = Some((now_ms, bps));
+        }
+        // What the line was seen to carry holds for a while: each time a good deal goes
+        // out at once the line is empty at first, and that is no room for more.
+        let known = self
+            .full
+            .filter(|(at, _)| now_ms.saturating_sub(*at) < WAY_KNOWN_MS);
+        let fits = known.map_or(WAY_MOST, |(_, bps)| {
+            let ms = self.answer_ms() + WAY_QUEUE_MS;
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss
+            )] // a rate of bits, and a second at most
+            let fits = (bps / 8_000.0 * ms as f64) as usize;
+            fits.clamp(WAY_LEAST, WAY_MOST)
+        });
         let most = self.most.unwrap_or(WAY_FIRST);
-        if read.now_ms > WAY_QUEUE_MS || read.lost > LINE_LOSES_FULL {
-            if let Some(bps) = read.through_bps {
-                let ms = self.answer_ms() + WAY_QUEUE_MS;
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    clippy::cast_precision_loss
-                )] // a rate of bits, and a second at most
-                let fits = (bps / 8_000.0 * ms as f64) as usize;
-                self.most = Some(most.min(fits.max(WAY_LEAST)));
-            }
-        } else if self.held && read.now_ms < WAY_ROOM_MS {
-            self.most = Some((most + came).min(WAY_MOST));
+        if full {
+            self.most = Some(most.min(fits));
+        } else if self.held && self.least_over(WAY_SEEN_MS) < WAY_ROOM_MS {
+            self.most = Some(most.max((most + came).min(fits)));
         }
         self.held = false;
     }
@@ -454,7 +487,7 @@ impl Line {
         } else {
             (now.min(delay), before)
         });
-        self.late.push_back((now_ms, delay));
+        self.late.push_back((r.at_ms, delay));
         let least = self.least.map_or(delay, |(now, before)| now.min(before));
         self.stands = if delay - least >= LINE_ROOM_MS.cast_signed() {
             self.stands.or(Some(r.at_ms))
@@ -466,7 +499,7 @@ impl Line {
             && self
                 .late
                 .front()
-                .is_some_and(|(at, _)| now_ms.saturating_sub(*at) > STANDS_MS)
+                .is_some_and(|(at, _)| u64::from(r.at_ms.wrapping_sub(*at)) > STANDS_MS)
         {
             self.late.pop_front();
         }
@@ -586,9 +619,9 @@ impl Sent {
     #[must_use]
     pub fn queue_ms(&self) -> u64 {
         let least = self.line.least.map(|(now, before)| now.min(before));
-        let last = self.line.late.back().map(|(_, d)| *d);
+        let newest = self.line.late.back().map(|(_, d)| *d);
         least
-            .zip(last)
+            .zip(newest)
             .map_or(0, |(least, d)| u64::try_from(d - least).unwrap_or(0))
     }
 

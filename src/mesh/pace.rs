@@ -160,7 +160,7 @@ pub struct Queued {
     pub deadline_ms: Option<u64>,
     /// The same where the offerer has another clock than the pacer's: how long it is
     /// good for from now on (ms). The pacer turns it into a deadline as it takes the
-    /// unit in.
+    /// unit in, and back into what is left as it gives it out.
     pub good_for_ms: Option<u64>,
     /// The lane it rides.
     pub lane: Lane,
@@ -197,6 +197,12 @@ impl Queued {
         if let Some(ms) = self.good_for_ms.take() {
             self.deadline_ms = Some(now_ms.saturating_add(ms));
         }
+        self
+    }
+
+    /// The same unit, given out at `now_ms` on the pacer's clock.
+    fn given_out(mut self, now_ms: u64) -> Self {
+        self.good_for_ms = self.deadline_ms.map(|d| d.saturating_sub(now_ms));
         self
     }
 
@@ -267,7 +273,7 @@ const fn idx(c: Class) -> usize {
 /// How many bytes of video may go now where no budget says so. The unit that uses
 /// up what is left goes, and is paid for after.
 #[derive(Debug, Clone, Copy)]
-struct Spread {
+pub struct Spread {
     left: i64,
     /// Refilled up to here (ms).
     at: u64,
@@ -293,7 +299,7 @@ impl Spread {
     }
 
     /// Whether a unit of `bytes` may go now; if so it is counted.
-    fn take(&mut self, now_ms: u64, bytes: usize) -> bool {
+    pub fn take(&mut self, now_ms: u64, bytes: usize) -> bool {
         self.refill(now_ms);
         let ok = self.left > 0;
         if ok {
@@ -304,7 +310,7 @@ impl Spread {
     }
 
     /// How long until one may (ms).
-    fn wait_ms(&mut self, now_ms: u64) -> u64 {
+    pub fn wait_ms(&mut self, now_ms: u64) -> u64 {
         self.refill(now_ms);
         let owed = u64::try_from(-self.left).map_or(0, |o| o + 1);
         owed.div_ceil(VIDEO_SPREAD_BYTES.unsigned_abs())
@@ -1197,11 +1203,11 @@ impl PacerTask {
         }
     }
 
-    async fn deliver(&mut self, out: PaceOut) -> Option<u64> {
+    async fn deliver(&mut self, now: u64, out: PaceOut) -> Option<u64> {
         match out {
             PaceOut::Send(q) => {
                 let t = q.ticket;
-                self.sink.send(q).await;
+                self.sink.send(q.given_out(now)).await;
                 self.finish(t, None);
             }
             PaceOut::Drop { item, why } => {
@@ -1218,7 +1224,7 @@ impl PacerTask {
     /// to be woken at, if units remain.
     async fn drain(&mut self, now: u64) -> Option<u64> {
         while let Some(out) = self.pacer.poll(now) {
-            if let Some(at) = self.deliver(out).await {
+            if let Some(at) = self.deliver(now, out).await {
                 return Some(at);
             }
         }
@@ -1248,7 +1254,7 @@ impl PacerTask {
                     // Take what is already waiting, so a burst is one pass.
                     while let Some(item) = next.take() {
                         if let Some(out) = self.pacer.offer(now, item.taken_in(now)) {
-                            let _ = self.deliver(out).await;
+                            let _ = self.deliver(now, out).await;
                         }
                         now = ms(t0);
                         next = self.rx.try_recv().ok();

@@ -54,24 +54,29 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   holds, and that says nothing while no rate is set; a rate was set only once it said something. So on real
   lines it never came into force, no `TargetBitrate` was ever sent, and on an uplink of 10 Mbit/s a picture of 21
   left 9% of the sound, three seconds late.
-  - The receiver says now when it got what, four to twenty times a second, and the sender reads the queue off the
-    delay, wherever it stands: in the kernel, in a router, on the other side of a server
-    (`call::parts::Report`, `EgressPort::line`, `BudgetCore::observe_line`). A queue that stays for 0.3 s is a
-    full line; a large picture that fills one for a moment is none. Loss of over a tenth counts too, and a line
-    on which nothing comes through at all.
-  - The rate goes under what gets through until nothing stands on the line, and then back to near that. From
-    there it feels its way with small pushes: a queue means a step back, none means the line has become better,
-    and after three of those it goes up by half at a time. It never climbs past twice what is sent. The encoder
-    is told 92% of it.
+  - The receiver says now when it got what, four to a hundred times a second by how much comes, and the sender
+    reads the queue off the delay, wherever it stands: in the kernel, in a router, on the other side of a server
+    (`call::parts::Report`, `EgressPort::line`, `BudgetCore::observe_line`).
+  - Only so much is on the way unconfirmed as the line takes (`Sent::room`): 64 KB at first, twice as much with
+    each round trip that finds no queue, and where there is one what gets through in a round trip and a tenth of
+    a second. Pictures wait for room, where they can still be dropped; sound never does. Without it both ends
+    filled the kernel's buffers with seconds of pictures, what either said of the line stood behind them, and
+    there was no sound for 30 s.
+  - A queue that stays for 0.3 s is a full line; a large picture that fills one for a moment is none. The rate
+    goes under what gets through until nothing stands on the line, back to near that, and from there it feels
+    its way with small pushes. Loss of over a tenth counts too. A line that falls silent is one cut, and when it
+    is back so is the rate it had.
   - The target is what the app may produce, sound and pictures together: what this node passes on for others is
     taken off, and the rest divided by the copies it sends of its own picture. It was the whole line's.
-  - The sound never waits for the budget.
-  - What has grown too old in a jam drops out of the pacer at once. The pacer paid for each such piece out of
-    what the jam had left it, and only behind it were they thrown away: up to half a minute without a picture on
-    a free line.
+  - What has grown too old drops out of the pacer at once, and with it what nearly has: the pacer paid for each
+    such piece out of what the jam had left it, up to half a minute without a picture on a free line, and a
+    queue as long as pictures are good for sent a part of each and none whole.
+  - At under 0.3 Mbit/s a picture still goes out: a piece may cost more than the pacer's bucket holds.
   - The receiver puts sound and picture in order each by itself, and waits only for what can still come. They
     share their numbers, and each sound waited 320 ms for picture pieces that were never sent.
   - With an older node at the other end, what a full queue here refuses says it instead of a report.
+- **A member that passes on for others may have a clock that is off.** It took the speaker's time for its own: with
+  its clock 0.4 s ahead it threw away all sound it should have passed on, and all pictures from 0.8 s.
 - **A letter that is told to be held is kept until its recipient has it** (CIRISServer#1130). A mail node that
   passed an envelope on told the sender it was held and kept no copy: what the recipient then refused, for its
   rate, was gone. And held mail went out again only on a new link, so a device that came back to 32 letters and
