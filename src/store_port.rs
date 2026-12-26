@@ -2734,6 +2734,19 @@ pub trait StorePort: Send + Sync + 'static {
         ))
     }
 
+    /// The ids of every Welcome held for `joiner`, and the rows of those not in `read`:
+    /// a Welcome read once is not loaded again.
+    async fn mls_welcomes_unread(
+        &self,
+        joiner: &str,
+        read: &std::collections::HashSet<RowId>,
+    ) -> Result<(Vec<RowId>, Vec<mls::WelcomeRow>), PortError> {
+        let mut rows = self.mls_welcomes_for(joiner, None).await?.items;
+        let ids = rows.iter().map(|w| w.row).collect();
+        rows.retain(|w| !read.contains(&w.row));
+        Ok((ids, rows))
+    }
+
     /// The Commit rows of one group of `room`, from `cursor` (J11).
     ///
     /// Waits on: persist `Engine::mls_commits_after` (62.1); until then the
