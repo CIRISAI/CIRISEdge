@@ -2855,6 +2855,113 @@ async fn two_that_fill_one_line_both_ways_are_heard_all_the_same() {
     }
 }
 
+/// A voice for twelve seconds over an uplink that carries `rates`, each from a step of
+/// 20 ms on, and does with what is too much as `queue` says; the way back is wide. How
+/// many sounds of each second came, and how late the latest was.
+async fn a_voice_over(
+    rates: &[(u64, u64)],
+    queue: crate::mesh::link::mem::DatagramModel,
+) -> (Vec<(usize, u64)>, String) {
+    let w = two_on(1_323, 10..=10, 0).await;
+    let line = |bps: u64| {
+        let (a, b) = (w.nodes[0].hash, w.nodes[1].hash);
+        for (from, to, bps) in [(a, b, bps), (b, a, 10_000_000)] {
+            let model = crate::mesh::link::mem::DatagramModel {
+                mtu: 1_323,
+                delay_ms: 10..=10,
+                rate_bps: Some(bps),
+                overhead: 97,
+                ..queue.clone()
+            };
+            w.net.set_datagram_model(from, to, model);
+        }
+    };
+    line(rates[0].1);
+    w.hear_the_line();
+    w.join_all().await;
+    let voices = [w.publish(0).await, w.publish(1).await];
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (wire, clock) = (w.nodes[1].wire.clone(), w.nodes[1].clock.clone());
+    let hears = tokio::spawn(async move {
+        let mut came = Vec::new();
+        while let Ok(Some(f)) =
+            tokio::time::timeout(Duration::from_secs(3), wire.next_call_frame()).await
+        {
+            came.push((f.source_ms, clock.now_ms().saturating_sub(f.source_ms)));
+        }
+        came
+    });
+    let start = w.nodes[0].clock.now_ms();
+    // Fifty sounds a second of 32 kbit/s.
+    for i in 0..600u64 {
+        if let Some((_, bps)) = rates.iter().find(|(at, _)| *at == i && i > 0) {
+            line(*bps);
+        }
+        for (node, voice) in w.nodes.iter().zip(voices) {
+            let frame = MediaFrame {
+                codec: CodecClass::Opaque,
+                layer: Layer::BASE,
+                bytes: vec![7; 80],
+                capture_ms: node.clock.now_ms(),
+            };
+            node.wire.push_media(voice, frame).unwrap();
+        }
+        let wait = (start + (i + 1) * 20).saturating_sub(w.nodes[0].clock.now_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    let came = hears.await.unwrap();
+    let each: Vec<(usize, u64)> = (0..12)
+        .map(|k| {
+            let from = start + k * 1_000;
+            let of = || {
+                let is = |c: &&(u64, u64)| (from..from + 1_000).contains(&c.0);
+                came.iter().filter(is).map(|c| c.1)
+            };
+            (of().count(), of().max().unwrap_or(0))
+        })
+        .collect();
+    let counts = w.nodes.iter().map(|n| n.wire.call_counters());
+    let all = format!("{each:?}; {:?}", counts.collect::<Vec<_>>());
+    println!("{all}");
+    (each, all)
+}
+
+/// A voice over an uplink of 200 kbit/s, half as much again as it needs, and for one
+/// second there is hardly any room; the way back is wide. Would catch: what the full line
+/// dropped sent again and again, so that it stays full long after (CIRISServer#1130).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voice_is_not_drowned_by_what_is_sent_again() {
+    let queue = crate::mesh::link::mem::DatagramModel {
+        // A router's queue of a few packets.
+        max_age_ms: 200,
+        drops: true,
+        ..Default::default()
+    };
+    let rates = [(0, 200_000), (150, 60_000), (200, 200_000)];
+    let (each, all) = a_voice_over(&rates, queue).await;
+    // What stood on the line at the end of that second is gone two seconds later.
+    let later = &each[6..];
+    let sounds: usize = later.iter().map(|(n, _)| n).sum();
+    assert!(sounds >= 298, "{sounds} of 300 sounds; {all}");
+    assert!(later.iter().all(|(_, late)| *late <= 100), "{all}");
+}
+
+/// Two thirds of what a voice needs, and a queue that holds seconds, as the kernel's
+/// does for TCP. Would catch: sound that piles up there and comes seconds late, all of
+/// it, where every third left out leaves the rest in time (CIRISServer#1130).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn where_not_even_the_sound_fits_what_comes_is_in_time() {
+    let queue = crate::mesh::link::mem::DatagramModel {
+        max_age_ms: 8_000,
+        ..Default::default()
+    };
+    let (each, all) = a_voice_over(&[(0, 95_000)], queue).await;
+    let sounds: usize = each[2..].iter().map(|(n, _)| n).sum();
+    assert!(sounds >= 290, "{sounds} of some 330 that fit; {all}");
+    assert!(each[2..].iter().all(|(n, _)| *n >= 20), "{all}");
+    assert!(each[2..].iter().all(|(_, late)| *late <= 400), "{all}");
+}
+
 /// A line at home that somebody else takes most of for a while. Would catch: a call
 /// that has seconds of its picture on the way when that happens, and one that stays
 /// small afterwards (CIRISServer#1130).

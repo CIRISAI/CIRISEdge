@@ -7,7 +7,8 @@ them in at the same moment. The call's keys split in two, and somebody heard nob
 call; two people with a second device could meet it as well. The member second in turn waited two
 seconds for the first one's decision, which can take six seconds to make and more to arrive. A device
 says now that it begins, on the call's own links; the others wait for it, and one that has begun as well
-gives way (#1245, CIRISServer#1120). The same holds when somebody leaves.
+gives way (#1245, CIRISServer#1120). The same holds when somebody leaves. Every device in the call needs this
+release for it: with an older one among them some may still hear nobody when several join at the same moment.
 
 **Rooms of five and more** are read in a fraction of the time, with persist v63.6.0 (CIRISServer#1121).
 
@@ -26,6 +27,9 @@ much of a picture out as the line takes, the other end says what arrives when, a
 to send. The sound goes first and never waits. In our tests a call that begins with four times what the line
 carries loses no sound, and when somebody else takes most of the line for a while the picture is whole again
 within a second or two. When the line is free the call goes back to its full sharpness (CIRISServer#1130).
+
+**Where not even the voices fit**, single sounds are left out and the rest comes in time. Four people who
+only talk need about 1.2 Mbit/s up each (#1259), three about 0.8.
 
 **In calls of three and more** one device passes on for the others. If its clock was half a second ahead of the
 speaker's, it passed on nothing. It no longer matters whose clock says what.
@@ -58,7 +62,10 @@ through the second (#1243).
 **Blocking.** Somebody who is blocked gets no answer from this node, and their mail is taken only into a
 room both are in (#1181). A device that leaves a room lets go of its keys there (#1202).
 
-**Known.** If a call's keys do split, a device on the losing side stays without sound until a new call is
+**Known.** In a call of three and more with pictures on narrow lines somebody can lose another's picture and
+sound to the end of the call (#1256); a host should offer pictures between two until that is mended.
+
+If a call's keys do split, a device on the losing side stays without sound until a new call is
 started; entering the same call again does not help (#1246). The cure needs a new rule and comes later.
 
 # v47.8.0: messages arrive whole, and a new device gets everything

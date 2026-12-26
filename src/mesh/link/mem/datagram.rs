@@ -53,6 +53,10 @@ pub struct DatagramModel {
     /// With a rate, a datagram that would wait longer than this is refused
     /// (`Congested`, not numbered).
     pub max_age_ms: u64,
+    /// The queue is a router's: what would wait longer is taken, and lost.
+    pub drops: bool,
+    /// What each datagram costs on top of its bytes, with a rate.
+    pub overhead: usize,
 }
 
 impl Default for DatagramModel {
@@ -66,6 +70,8 @@ impl Default for DatagramModel {
             dup_ppm: 0,
             rate_bps: None,
             max_age_ms: 800,
+            drops: false,
+            overhead: 0,
         }
     }
 }
@@ -286,23 +292,27 @@ pub(super) fn send(
     // The rate cap: a queue-free time. A datagram that would wait too long
     // is refused before it is numbered.
     let mut base = now;
+    let mut dropped = false;
     {
         let d = dg.dir(from_key.0, to_key.0);
         if let Some(rate) = d.model.rate_bps.filter(|r| *r > 0) {
             let free = d.tx_free.map_or(now, |f| f.max(now));
             let wait = free.saturating_duration_since(now);
-            if wait > Duration::from_millis(d.model.max_age_ms) {
+            dropped = wait > Duration::from_millis(d.model.max_age_ms);
+            if dropped && !d.model.drops {
                 drop(dg);
                 lock(&tx_node.stats).congested += 1;
                 return Err(DatagramError::Congested);
             }
-            let bits = u64::try_from(bytes.len())
-                .unwrap_or(u64::MAX)
-                .saturating_mul(8);
-            let micros = bits.saturating_mul(1_000_000) / rate;
-            let done = free + Duration::from_micros(micros);
-            d.tx_free = Some(done);
-            base = done;
+            if !dropped {
+                let bits = u64::try_from(bytes.len() + d.model.overhead)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(8);
+                let micros = bits.saturating_mul(1_000_000) / rate;
+                let done = free + Duration::from_micros(micros);
+                d.tx_free = Some(done);
+                base = done;
+            }
         }
     }
     dg.send_index += 1;
@@ -336,7 +346,7 @@ pub(super) fn send(
         true
     } else {
         chance
-    };
+    } || dropped;
     drop(dg);
     let mut copies = Vec::new();
     if !lost {

@@ -276,6 +276,12 @@ impl HopLink {
         !parts || self.sent.room(now_ms)
     }
 
+    /// Whether a sound may go out now ([`Sent::room_for_sound`]).
+    pub fn room_for_sound(&self, now_ms: u64) -> bool {
+        let parts = self.next.hold().parts;
+        !parts || self.sent.room_for_sound(now_ms)
+    }
+
     /// How long the queue on the line was by the last report (ms).
     pub fn queue_ms(&self) -> u64 {
         self.sent.queue_ms()
@@ -337,7 +343,8 @@ impl HopLink {
                     Ok(seq) => {
                         next.next = unit_no + 1;
                         let until = unit.deadline_ms.unwrap_or(u64::MAX);
-                        self.sent.note(now_ms, seq, until, part);
+                        self.sent
+                            .note(now_ms, seq, unit.class == Class::Audio, until, part);
                     }
                     Err(e) => {
                         if i > 0 || !e.nothing_left() {

@@ -61,7 +61,7 @@ fn what_is_lost_is_asked_for_and_comes_again() {
     let (mut s, mut h) = (Sent::default(), heard_until(first));
     for (k, d) in (0..).zip(&ds) {
         let seq = first.wrapping_add(k);
-        s.note(0, seq, 800, d.clone());
+        s.note(0, seq, false, 800, d.clone());
         if k != 1 && k != 4 {
             assert!(hear(&mut h, 0, seq, d).is_none());
         }
@@ -160,12 +160,12 @@ fn asking_ends_and_what_never_came_is_counted() {
 fn what_is_too_late_or_too_much_is_not_sent_again() {
     let mut s = Sent::default();
     let d = divide(0, &whole(1_200), 1_297).unwrap().remove(0);
-    s.note(0, 1, 400, d.clone());
+    s.note(0, 1, false, 400, d.clone());
     assert_eq!(s.again(400, &[1, 2]).0.len(), 0);
     // Asked for everything, over and over: a fifth of it at most, and the burst.
     let (mut again, mut over) = (0, 0);
     for seq in 2..4_000u32 {
-        s.note(1, seq, 400, d.clone());
+        s.note(1, seq, false, 400, d.clone());
         let (a, o) = s.again(1, &[seq, seq]);
         again += a.len();
         over += o;
@@ -175,7 +175,7 @@ fn what_is_too_late_or_too_much_is_not_sent_again() {
     assert!(over > 5_000);
     // And only the last second is kept, within its bytes.
     assert!(s.bytes <= KEEP_BYTES);
-    s.note(1_001, 4_000, 9_000, d);
+    s.note(1_001, 4_000, false, 9_000, d);
     assert_eq!(s.kept.len(), 1);
 }
 
@@ -219,7 +219,7 @@ fn read_a_line(
     let mut read = Vec::new();
     for now in 0..ms {
         for _ in 0..each(now) {
-            s.note(now, seq, u64::MAX, d.clone());
+            s.note(now, seq, false, u64::MAX, d.clone());
             free = now.max(free) + 1;
             if lose == 0 || seq % lose != 0 {
                 line.push_back((free + least, seq));
@@ -309,7 +309,7 @@ fn a_line_that_falls_silent_is_a_full_one() {
     assert_eq!(s.line(0), None);
     for now in 0..1_000u32 {
         let at = u64::from(now);
-        s.note(at, now, u64::MAX, d.clone());
+        s.note(at, now, false, u64::MAX, d.clone());
         hear(&mut h, at, now, &d);
         if let Some(Datagram::Report(r)) = h.report(at).as_deref().and_then(parse) {
             s.reported(at, &r);
@@ -317,7 +317,7 @@ fn a_line_that_falls_silent_is_a_full_one() {
     }
     assert_eq!(s.line(1_000).unwrap().queue_ms, 0);
     for now in 1_000..9_000u32 {
-        s.note(u64::from(now), now, u64::MAX, d.clone());
+        s.note(u64::from(now), now, false, u64::MAX, d.clone());
         let read = s.line(u64::from(now)).unwrap().queue_ms;
         assert!(now < 1_700 || read > LINE_FULL_MS, "{read} at {now}");
     }
@@ -346,7 +346,7 @@ fn only_so_much_is_on_the_way_as_the_line_takes() {
         let mut stood = vec![0; 8];
         for now in 0..4_000u64 {
             while s.room(now) && line.len() * cost < 32 << 20 {
-                s.note(now, seq, u64::MAX, d.clone());
+                s.note(now, seq, false, u64::MAX, d.clone());
                 line.push_back(seq);
                 seq += 1;
             }
@@ -385,10 +385,78 @@ fn only_so_much_is_on_the_way_as_the_line_takes() {
     let mut went = 0;
     for now in 0..3_000 {
         while s.room(now) {
-            s.note(now, went, u64::MAX, d.clone());
+            s.note(now, went, false, u64::MAX, d.clone());
             went += 1;
         }
     }
     let first = u32::try_from(WAY_FIRST / cost + 1).unwrap();
     assert!((first + 10..=first + 16).contains(&went), "{went}");
+}
+
+/// Would catch: a copy for each time the far end asks, eight for every datagram that a
+/// full line dropped, so that it stays full; and a sound sent again that nobody waits
+/// for any more (CIRISServer#1130).
+#[test]
+fn what_is_on_its_way_again_is_not_sent_once_more() {
+    let d = divide(0, &whole(1_000), 1_297).unwrap().remove(0);
+    // The line takes 40 ms there and back, and then 100 more.
+    let run = |queue: u64, sound: bool| {
+        let mut s = Sent::default();
+        for now in 0..400u64 {
+            let seq = u32::try_from(now).unwrap();
+            s.note(now, seq, sound, u64::MAX, d.clone());
+            if let Some(came) = now.checked_sub(40) {
+                let late = if now > 200 { queue } else { 0 };
+                let r = Report {
+                    seq: u32::try_from(came).unwrap(),
+                    at_ms: u32::try_from(came + 20 + late).unwrap(),
+                    got: u32::try_from(came).unwrap(),
+                    lost: 0,
+                    bytes: 0,
+                };
+                s.reported(now, &r);
+            }
+        }
+        let copies = (0..200)
+            .step_by(20)
+            .map(|ms| s.again(400 + ms, &[390]).0.len());
+        copies.sum::<usize>()
+    };
+    assert_eq!(run(0, false), 5, "one a round trip");
+    assert_eq!(run(100, false), 2, "one a round trip and what stands");
+    assert_eq!(run(0, true), 5);
+    assert_eq!(
+        run(100, true),
+        0,
+        "the far end has given the sound up by then"
+    );
+}
+
+/// A voice of which every third datagram is lost for good. Would catch: an ask for each
+/// of them every few milliseconds, which together cost more than the voice
+/// (CIRISServer#1130).
+#[test]
+fn a_voice_on_a_line_that_loses_asks_for_little() {
+    let d = divide(0, &whole(250), 1_297).unwrap().remove(0);
+    let mut h = Heard::default();
+    let (mut came, mut asked) = (0, 0);
+    for now in 0..10_000u64 {
+        if now.is_multiple_of(20) && now / 20 % 3 != 0 {
+            hear(&mut h, now, u32::try_from(now / 20).unwrap(), &d);
+            came += 1;
+        }
+        asked += h.due(now, 40).len();
+    }
+    assert!(asked * 5 <= came + 5 * 16, "{asked} asks for {came}");
+    // And a picture's loss in a row is asked for at once, in one of them.
+    let mut h = Heard::default();
+    for seq in (0..1_000).chain(1_300..1_310) {
+        hear(&mut h, 0, seq, &d);
+    }
+    let asks = h.due(5, 10);
+    assert_eq!(asks.len(), 1);
+    assert_eq!(
+        parse(&asks[0]),
+        Some(Datagram::Ask((1_000..1_300).collect()))
+    );
 }

@@ -1324,6 +1324,17 @@ impl CallDriver {
                 }
             }
         }
+        // Where not even the sound fits, one that goes over is left out. In a queue it
+        // would be late, and make all that come after it late too.
+        if unit.class == Class::Audio {
+            let hop = self.out_links.get(&unit.link).map(|(hop, _)| hop);
+            if hop.is_some_and(|hop| !hop.room_for_sound(now)) {
+                self.shared.bump("call_sound_over");
+                let bytes = u64::try_from(unit.wire_bytes).unwrap_or(u64::MAX);
+                self.step(CoreIn::EgressDropped { bytes });
+                return;
+            }
+        }
         // Only so much of a picture is on the way as the line takes: what is with the
         // kernel can't be taken back, and the sound stands behind it.
         if unit.class == Class::Video {

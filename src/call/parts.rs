@@ -35,7 +35,10 @@
 //! little, twice as much with each round trip that finds no queue. The report stands
 //! behind the far end's own pictures, and TCP takes megabytes before it says a word;
 //! a sender that only waits to be told hears of a full line when seconds of pictures
-//! are on it, and can take none of them back. Sound is counted and never held.
+//! are on it, and can take none of them back. Sound does not wait for pictures. It has a
+//! bound of its own, for where a line does not even carry the sound: what goes over is
+//! left out, one here and one there, and does not pile up for seconds
+//! ([`Sent::room_for_sound`]).
 //!
 //! **Only between two that both know it.** Each end says so in its [`Carries`]
 //! message, which an older one drops unread, and nothing here is sent to an end
@@ -47,6 +50,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::port::WIRE_FIXED_OVERHEAD;
+use super::recv::SOUND_WAITS_MS;
 use crate::mesh::budget::{LineReading, LINE_LOSES_FULL, LINE_ROOM_MS};
 
 /// The first bytes of every datagram in this form.
@@ -78,6 +82,12 @@ pub const ASK_AFTER_MS: u64 = 5;
 const ASK_AGAIN_MIN_MS: u64 = 20;
 /// How often one datagram is asked for.
 const ASK_AT_MOST: u8 = 8;
+/// For so many datagrams that come one ask may go out, whatever it names: with all that
+/// carries it, it costs a third of a sound, and on a line that is full because of it
+/// asking is what keeps it so.
+const ASK_SHARE: u32 = 5;
+/// So many asks may go out at once.
+const ASKS_AT_ONCE: u32 = 16;
 /// After this long a missing datagram is given up: the frame it belongs to has
 /// been too.
 const MISSING_MS: u64 = 400;
@@ -102,7 +112,10 @@ const KEEP_BYTES: usize = 6 << 20;
 /// Of what is sent, this part may be sent again: a line that loses more is full,
 /// and more would make it worse.
 const AGAIN_SHARE: usize = 5;
-/// What may be sent again at once.
+/// What may be sent again at once: half of what went out in the last second, at least
+/// and at most so much. A call of sound alone sends 17 KB a second, and what is little
+/// beside a picture is seconds of a line that carries no more than that.
+const AGAIN_LEAST: usize = 8 << 10;
 const AGAIN_BURST: usize = 256 << 10;
 /// How long the time of a datagram is kept to read its report by.
 const TIMES_MS: u64 = 8_000;
@@ -137,6 +150,13 @@ const WAY_ROOM_MS: u64 = 40;
 /// the least of so long (ms): Wi-Fi and a busy machine hold a datagram back for
 /// longer than that now and then, and the next ones come at once. A queue does not.
 const WAY_SEEN_MS: u64 = 80;
+/// Of sound so much may be on the way, whatever a full line carries,
+const WAY_SOUND_LEAST: usize = 4 << 10;
+/// so much while none is known to be full,
+const WAY_SOUND_MOST: usize = 64 << 10;
+/// and what one that is carries in this time, on top of a round trip (ms): half of what
+/// a sound is good for.
+const WAY_SOUND_MS: u64 = 200;
 /// So often a piece goes out however much is on the way (ms): with nothing sent there
 /// is no report, and without one never room.
 const WAY_ANYWAY_MS: u64 = 200;
@@ -297,6 +317,10 @@ fn asks(seqs: &[u32]) -> Vec<Vec<u8>> {
 
 struct Kept {
     seq: u32,
+    /// Sound is waited for [`SOUND_WAITS_MS`] and no longer.
+    sound: bool,
+    /// When it was last sent again.
+    again_ms: Option<u64>,
     at_ms: u64,
     deadline_ms: u64,
     bytes: Vec<u8>,
@@ -305,6 +329,7 @@ struct Kept {
 /// A datagram on the way.
 struct Flying {
     seq: u32,
+    sound: bool,
     at_ms: u64,
     cost: usize,
 }
@@ -315,6 +340,8 @@ struct Line {
     /// What went out and is not confirmed, the oldest first, and how many bytes.
     flying: VecDeque<Flying>,
     flying_bytes: usize,
+    /// And how many of them are sound.
+    flying_sound: usize,
     /// How much may be on the way; [`WAY_FIRST`] until something is known.
     most: Option<usize>,
     /// Whether a piece was held for want of room since the last report.
@@ -340,16 +367,19 @@ struct Line {
 }
 
 impl Line {
-    fn note(&mut self, now_ms: u64, seq: u32, cost: usize) {
+    fn note(&mut self, now_ms: u64, seq: u32, sound: bool, cost: usize) {
         // After a pause the last of before says nothing: its report may be lost.
         let last = self.times.back().map_or(0, |(_, at)| *at);
         if now_ms.saturating_sub(last) > LOSS_MS || self.flying.len() >= WAY_COUNT {
             self.flying.clear();
             self.flying_bytes = 0;
+            self.flying_sound = 0;
         }
         self.flying_bytes += cost;
+        self.flying_sound += if sound { cost } else { 0 };
         self.flying.push_back(Flying {
             seq,
+            sound,
             at_ms: now_ms,
             cost,
         });
@@ -385,6 +415,33 @@ impl Line {
         room
     }
 
+    /// Whether a sound may go out now, or so much is on the way that the line does not
+    /// even carry the sound.
+    fn room_for_sound(&self, now_ms: u64) -> bool {
+        let most = self.fits(now_ms, WAY_SOUND_MS).unwrap_or(WAY_SOUND_MOST);
+        let last = self.times.back().map_or(0, |(_, at)| *at);
+        self.flying_sound < most.clamp(WAY_SOUND_LEAST, WAY_SOUND_MOST)
+            || now_ms.saturating_sub(last) >= WAY_ANYWAY_MS
+    }
+
+    /// How much is on a line that was full of late when its queue is `queue_ms` long.
+    /// `None` where none was seen to be.
+    fn fits(&self, now_ms: u64, queue_ms: u64) -> Option<usize> {
+        let known = self
+            .full
+            .filter(|(at, _)| now_ms.saturating_sub(*at) < WAY_KNOWN_MS);
+        known.map(|(_, bps)| {
+            let ms = self.answer_ms() + queue_ms;
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss
+            )] // a rate of bits, and a second at most
+            let fits = (bps / 8_000.0 * ms as f64) as usize;
+            fits
+        })
+    }
+
     /// What a report takes at best (ms).
     fn answer_ms(&self) -> u64 {
         self.answer.map_or(0, |(now, before)| now.min(before))
@@ -399,6 +456,7 @@ impl Line {
                 break;
             }
             came += f.cost;
+            self.flying_sound -= if f.sound { f.cost } else { 0 };
             sent = Some(f.at_ms);
             self.flying.pop_front();
         }
@@ -440,19 +498,8 @@ impl Line {
         }
         // What the line was seen to carry holds for a while: each time a good deal goes
         // out at once the line is empty at first, and that is no room for more.
-        let known = self
-            .full
-            .filter(|(at, _)| now_ms.saturating_sub(*at) < WAY_KNOWN_MS);
-        let fits = known.map_or(WAY_MOST, |(_, bps)| {
-            let ms = self.answer_ms() + WAY_QUEUE_MS;
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                clippy::cast_precision_loss
-            )] // a rate of bits, and a second at most
-            let fits = (bps / 8_000.0 * ms as f64) as usize;
-            fits.clamp(WAY_LEAST, WAY_MOST)
-        });
+        let fits = self.fits(now_ms, WAY_QUEUE_MS).unwrap_or(WAY_MOST);
+        let fits = fits.clamp(WAY_LEAST, WAY_MOST);
         let most = self.most.unwrap_or(WAY_FIRST);
         if full {
             self.most = Some(most.min(fits));
@@ -594,14 +641,16 @@ pub struct Sent {
 impl Sent {
     /// `bytes` went out as the link's datagram `seq`. Worth nothing after
     /// `deadline_ms`.
-    pub fn note(&mut self, now_ms: u64, seq: u32, deadline_ms: u64, bytes: Vec<u8>) {
+    pub fn note(&mut self, now_ms: u64, seq: u32, sound: bool, deadline_ms: u64, bytes: Vec<u8>) {
         self.line
-            .note(now_ms, seq, bytes.len() + WIRE_FIXED_OVERHEAD);
-        let room = self.room.unwrap_or(AGAIN_BURST * AGAIN_SHARE);
-        self.room = Some((room + bytes.len()).min(AGAIN_BURST * AGAIN_SHARE));
+            .note(now_ms, seq, sound, bytes.len() + WIRE_FIXED_OVERHEAD);
         self.bytes += bytes.len();
+        let most = (self.bytes / 2).clamp(AGAIN_LEAST, AGAIN_BURST) * AGAIN_SHARE;
+        self.room = Some((self.room.unwrap_or(most) + bytes.len()).min(most));
         self.kept.push_back(Kept {
             seq,
+            sound,
+            again_ms: None,
             at_ms: now_ms,
             deadline_ms,
             bytes,
@@ -630,6 +679,12 @@ impl Sent {
         self.line.room(now_ms)
     }
 
+    /// Whether a sound may go out now, or the line does not even carry the sound.
+    #[must_use]
+    pub fn room_for_sound(&self, now_ms: u64) -> bool {
+        self.line.room_for_sound(now_ms)
+    }
+
     /// The far end reports what came.
     pub fn reported(&mut self, now_ms: u64, r: &Report) {
         self.line.reported(now_ms, r);
@@ -647,6 +702,9 @@ impl Sent {
     pub fn again(&mut self, now_ms: u64, seqs: &[u32]) -> (Vec<Vec<u8>>, usize) {
         let mut out = Vec::new();
         let mut over = 0;
+        // How long it takes until one sent now is there and the far end has said so:
+        // with the queue that stands, not one that a busy machine makes for a moment.
+        let takes = self.line.answer_ms() + self.line.least_over(WAY_SEEN_MS);
         let Some(first) = self.kept.front().map(|k| k.seq) else {
             return (out, over);
         };
@@ -659,15 +717,26 @@ impl Sent {
             else {
                 continue;
             };
-            let Some(k) = self.kept.get(i).filter(|k| now_ms < k.deadline_ms) else {
+            let Some(k) = self.kept.get_mut(i).filter(|k| now_ms < k.deadline_ms) else {
                 continue;
             };
+            // The far end asks until it is there, and the last one may be on its way in
+            // a queue: a copy for each ask is what keeps that queue full.
+            let sent = k.again_ms.map(|at| now_ms.saturating_sub(at));
+            if sent.is_some_and(|ms| ms < takes.max(ASK_AGAIN_MIN_MS)) {
+                continue;
+            }
+            if k.sound && takes > SOUND_WAITS_MS {
+                over += 1;
+                continue;
+            }
             let room = self.room.unwrap_or(0);
             if room < k.bytes.len() * AGAIN_SHARE {
                 over += 1;
                 continue;
             }
             self.room = Some(room - k.bytes.len() * AGAIN_SHARE);
+            k.again_ms = Some(now_ms);
             out.push(again(seq, &k.bytes));
         }
         (out, over)
@@ -718,6 +787,8 @@ pub struct Heard {
     bytes: u32,
     /// When it was last reported, and how many parts came since: a report is not
     /// one, or two ends would tell each other of their reports for ever.
+    /// How many asks may still go out, times [`ASK_SHARE`].
+    may_ask: Option<u32>,
     reported_ms: u64,
     unreported: u32,
     unreported_bytes: usize,
@@ -801,6 +872,8 @@ impl Heard {
             self.newest_part = Some((self.current, now_ms));
         }
         self.unreported = self.unreported.saturating_add(1);
+        let most = ASKS_AT_ONCE * ASK_SHARE;
+        self.may_ask = Some((self.may_ask.unwrap_or(most) + 1).min(most));
         self.unreported_bytes += bytes.len();
         self.parts_seen += 1;
         if self.done.contains(&unit) || unit.saturating_add(DONE_SPAN) < self.newest_unit {
@@ -892,7 +965,13 @@ impl Heard {
                 seqs.push(*seq as u32);
             }
         }
-        asks(&seqs)
+        // What does not go out counts as asked all the same: it comes up again.
+        let mut out = asks(&seqs);
+        let may = self.may_ask.unwrap_or(ASKS_AT_ONCE * ASK_SHARE);
+        out.truncate(usize::try_from(may / ASK_SHARE).unwrap_or(0));
+        let cost = u32::try_from(out.len()).unwrap_or(u32::MAX) * ASK_SHARE;
+        self.may_ask = Some(may - cost);
+        out
     }
 
     /// The report due now, if one is.

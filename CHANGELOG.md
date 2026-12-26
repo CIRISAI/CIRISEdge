@@ -75,6 +75,13 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   - At under 0.3 Mbit/s a picture still goes out: a piece may cost more than the pacer's bucket holds.
   - The receiver puts sound and picture in order each by itself, and waits only for what can still come. They
     share their numbers, and each sound waited 320 ms for picture pieces that were never sent.
+  - What is asked for again does not fill the line. A datagram that a full line dropped was asked for eight times
+    before an answer could be there, and each ask got a copy: a second without room left one sound in five for
+    many more. One ask goes out for five datagrams that come, a copy on its way is not sent once more, and none
+    of a sound that nobody waits for by then. How much may be sent again at once goes by what was sent in the
+    last second.
+  - Where not even the sound fits, one here and one there is left out and the rest is in time: a quarter of a
+    second of sound may be on the way, and no more. Counter: `call_sound_over`.
   - With an older node at the other end, what a full queue here refuses says it instead of a report.
 - **A member that passes on for others may have a clock that is off.** It took the speaker's time for its own: with
   its clock 0.4 s ahead it threw away all sound it should have passed on, and all pictures from 0.8 s.
