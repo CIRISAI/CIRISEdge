@@ -42,7 +42,7 @@
 //! storage failure (`Backend`, `PoolExhausted`) or an unsupported op is a
 //! `PortError::Unavailable`, not a refusal.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -267,6 +267,10 @@ pub struct PersistStore {
     bootstrap_no_bundle: AtomicU64,
     blobs: blobs::BlobState,
     commit_groups: mls::CommitGroups,
+    packages: mls::Packages,
+    /// The questions put to the engine that read every MLS row it holds, by name.
+    #[cfg(test)]
+    mls_asked: std::sync::Mutex<std::collections::BTreeMap<&'static str, u64>>,
     /// Statements whose content the engine is still storing.
     settling: settling::Settling,
     /// Content whose sender the engine could not judge yet.
@@ -341,6 +345,9 @@ impl PersistStore {
             bootstrap_no_bundle: AtomicU64::new(0),
             blobs: blobs::BlobState::default(),
             commit_groups: mls::CommitGroups::default(),
+            packages: mls::Packages::default(),
+            #[cfg(test)]
+            mls_asked: std::sync::Mutex::default(),
             settling: settling::Settling::default(),
             unjudged: unjudged::UnjudgedSets::default(),
         }
@@ -3397,6 +3404,14 @@ impl StorePort for PersistStore {
     ) -> Result<crate::store_port::mls::MlsPage<crate::store_port::mls::WelcomeRow>, PortError>
     {
         self.mls_welcomes_for_impl(joiner, cursor).await
+    }
+
+    async fn mls_welcomes_unread(
+        &self,
+        joiner: &str,
+        read: &HashSet<RowId>,
+    ) -> Result<(Vec<RowId>, Vec<super::mls::WelcomeRow>), PortError> {
+        self.mls_welcomes_unread_impl(joiner, read).await
     }
 
     async fn mls_commits_after(

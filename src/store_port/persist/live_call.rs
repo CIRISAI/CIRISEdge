@@ -1504,7 +1504,7 @@ async fn late_crossing(seed_a: u8, seed_b: u8, net_seed: u64, late_wins: bool) {
 /// ends, and rows then cross as cells only.
 #[tokio::test]
 async fn persist_adapter_a_late_crossing_dial_that_wins_folds_replication_onto_the_survivor() {
-    late_crossing(0xf1, 0xf2, 95, true).await;
+    Box::pin(late_crossing(0xf1, 0xf2, 95, true)).await;
 }
 
 /// The late dial of a crossing loses the duplicate rule: its link is closed in
@@ -1512,7 +1512,7 @@ async fn persist_adapter_a_late_crossing_dial_that_wins_folds_replication_onto_t
 /// a cell); the first session runs on, and rows cross as cells only.
 #[tokio::test]
 async fn persist_adapter_a_late_crossing_dial_that_loses_is_closed_before_the_pair_settles() {
-    late_crossing(0xf3, 0xf4, 96, false).await;
+    Box::pin(late_crossing(0xf3, 0xf4, 96, false)).await;
 }
 
 /// A code naming `kid` and B's transport keys, as the text a person scans.

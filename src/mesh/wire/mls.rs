@@ -2691,13 +2691,14 @@ impl MlsWire {
         // row read again later is answered by its persisted mark).
         let mut listed: HashSet<RowId> = HashSet::new();
         for (me, targets) in by_member {
-            let Ok(page) = self.store.mls_welcomes_for(&me, None).await else {
+            let read = self.store.mls_welcomes_unread(&me, &rt.welcomes_seen).await;
+            let Ok((all, unread)) = read else {
                 self.bump(MLS_WIRE_STORE_UNAVAILABLE);
                 continue;
             };
-            listed.extend(page.items.iter().map(|w| w.row));
+            listed.extend(all);
             let mut fresh = Vec::new();
-            for w in page.items {
+            for w in unread {
                 if rt.welcomes_seen.contains(&w.row) || w.joiner != me {
                     continue;
                 }

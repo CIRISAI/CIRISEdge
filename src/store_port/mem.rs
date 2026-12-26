@@ -2508,6 +2508,14 @@ impl StorePort for MemStore {
         self.mls_backend()?.mls_welcomes_for(joiner, cursor).await
     }
 
+    async fn mls_welcomes_unread(
+        &self,
+        joiner: &str,
+        read: &std::collections::HashSet<RowId>,
+    ) -> Result<(Vec<RowId>, Vec<super::mls::WelcomeRow>), PortError> {
+        self.mls_backend()?.mls_welcomes_unread(joiner, read).await
+    }
+
     async fn mls_commits_after(
         &self,
         room: &str,

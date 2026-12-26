@@ -6,7 +6,7 @@
 //! cannot come from edge. A reading that waits on a row not held is
 //! [`MlsRead::Waits`], never a "no".
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ciris_persist::ask::mls::{
     MlsError, MlsGroup, MlsState as EngineState, PresentedVouch, Trees, VouchEndHow,
@@ -346,7 +346,10 @@ impl PersistStore {
             MlsGroupSel::Chat => MlsGroup::Chat { gen: GEN },
             MlsGroupSel::Of(id) => MlsGroup::Of(id),
         };
-        let r = self.engine.mls_commit_head(&room, &me, sel, t).await;
+        let r = self
+            .gathers("mls_commit_head")
+            .mls_commit_head(&room, &me, sel, t)
+            .await;
         match r {
             Ok(H::Empty) => Ok(CommitHeadAnswer::Empty),
             Ok(H::One(r)) => Ok(CommitHeadAnswer::One(RowId(r.0))),
@@ -371,7 +374,7 @@ impl PersistStore {
         let owned = stated(trees);
         let me = me_of(trees);
         read(
-            self.engine
+            self.gathers("mls_branch_standing")
                 .mls_branch_standing(
                     &room,
                     &me,
@@ -392,7 +395,7 @@ impl PersistStore {
         let owned = stated(trees);
         let me = me_of(trees);
         read(
-            self.engine
+            self.gathers("mls_commit_delta")
                 .mls_commit_delta(
                     &room,
                     &me,
@@ -416,7 +419,7 @@ impl PersistStore {
         let room = Self::mls_room(room)?;
         let owned = stated(trees);
         read(
-            self.engine
+            self.gathers("mls_key_package_spent_by")
                 .mls_key_package_spent_by(
                     &room,
                     &EngineRowId(package.0),
@@ -434,7 +437,7 @@ impl PersistStore {
     ) -> Result<MlsRead<bool>, PortError> {
         let owned = stated(trees);
         read(
-            self.engine
+            self.gathers("mls_key_package_servable")
                 .mls_key_package_servable(&EngineRowId(package.0), trees_of(trees, owned.as_ref()))
                 .await,
         )
@@ -494,6 +497,44 @@ impl CommitGroups {
     }
 }
 
+/// How many of a device's cited packages, the newest first, the engine is asked of
+/// where the device has no other.
+const CITED_ASKED: usize = 8;
+
+/// What is remembered of a KeyPackage row. A row never changes, and a package a Commit
+/// held here cites stays cited.
+#[derive(Clone)]
+enum Package {
+    /// Its room; not known to be cited.
+    In(String),
+    /// An ordinary package a Commit cites.
+    Cited {
+        room: String,
+        device: String,
+        at: i64,
+    },
+}
+
+/// A KeyPackage row as read: its room, when it was stated, whether it is a last resort.
+struct PackageRead {
+    room: String,
+    row: KeyPackageRow,
+    at: i64,
+    last_resort: bool,
+}
+
+/// The KeyPackage rows that need not be loaded again to say who has an unspent one.
+#[derive(Default)]
+pub(super) struct Packages(std::sync::Mutex<HashMap<[u8; 32], Package>>);
+
+impl Packages {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], Package>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// The room a Commit row is placed at and the MLS group it is of; `None` where it
 /// names none.
 fn commit_group(p: &PRow) -> Option<GroupAt> {
@@ -526,25 +567,24 @@ fn is_assertion(row: &PRow) -> bool {
 }
 
 impl PersistStore {
+    /// The engine, for a question it answers by reading every MLS row it holds.
+    /// Tests count these: what a call costs must not grow with the calls before it.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn gathers(&self, what: &'static str) -> &ciris_persist::Engine {
+        #[cfg(test)]
+        {
+            *self.mls_asked.lock().unwrap().entry(what).or_default() += 1;
+        }
+        let _ = what;
+        &self.engine
+    }
+
     async fn load_prow(&self, id: &EngineRowId) -> Result<Option<PRow>, PortError> {
         match prow::load_row(&*self.dir(), id).await {
             Ok(Loaded::Row(p)) => Ok(Some(*p)),
             Ok(_) => Ok(None),
             Err(e) => Err(unavailable(e)),
         }
-    }
-
-    async fn rows_of_family_about(&self, prefix: &str, sub: &str) -> Result<Vec<PRow>, PortError> {
-        let ids = prow::rows_about_in_family(&*self.dir(), &family_id(prefix), sub)
-            .await
-            .map_err(unavailable)?;
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(p) = self.load_prow(&id).await? {
-                out.push(p);
-            }
-        }
-        Ok(out)
     }
 
     /// Whether a Commit row held here cites the KeyPackage `id`.
@@ -565,6 +605,10 @@ impl PersistStore {
         Ok(false)
     }
 
+    /// A device's packages, judged with as few questions to the engine as the rule
+    /// allows: a last resort is never spent and neither is a package no Commit cites
+    /// (Kernel `key_package_spent_by`). The engine is asked only of cited ones, and
+    /// only for a device that has nothing else: each question reads every MLS row held.
     pub(super) async fn mls_unspent_key_packages_impl(
         &self,
         room: &str,
@@ -572,41 +616,85 @@ impl PersistStore {
         trees: MlsTrees<'_>,
     ) -> Result<MlsRead<Vec<KeyPackageRow>>, PortError> {
         let room_id = Self::mls_room(room)?;
-        let owned = stated(trees);
+        let ids = prow::rows_about_in_family(&*self.dir(), &family_id(P_KEY_PACKAGE), member)
+            .await
+            .map_err(unavailable)?;
         let mut out = Vec::new();
-        let mut spent_last_resort = Vec::new();
-        for p in self.rows_of_family_about(P_KEY_PACKAGE, member).await? {
-            if !is_assertion(&p) || room_text_of(&p).as_deref() != Some(room) {
-                continue;
-            }
-            let Some(message) = bytes_of(&p, "message") else {
-                continue;
-            };
-            let spent = match self
-                .engine
-                .mls_key_package_spent(&room_id, &p.id, trees_of(trees, owned.as_ref()))
-                .await
-            {
-                Ok(spent) => spent,
-                Err(e) => {
-                    return match lacked(&e) {
-                        Some(row) => Ok(MlsRead::Waits(row)),
-                        None => Err(unavailable(e)),
+        let mut cited: BTreeMap<String, Vec<(i64, EngineRowId)>> = BTreeMap::new();
+        for id in ids {
+            let known = self.packages.lock().get(&id.0).cloned();
+            match known {
+                Some(Package::Cited {
+                    room: r,
+                    device,
+                    at,
+                }) => {
+                    if r == room {
+                        cited.entry(device).or_default().push((at, id));
                     }
+                    continue;
                 }
+                Some(Package::In(r)) if r != room => continue,
+                _ => {}
+            }
+            // Not kept: a row whose proof is not here yet may be one later.
+            let Some(PackageRead {
+                room: of,
+                mut row,
+                at,
+                last_resort,
+            }) = self.package_row(&id).await?
+            else {
+                continue;
             };
-            let row = KeyPackageRow {
-                row: RowId(p.id.0),
-                member: p.sub.clone(),
-                device: p.signer.clone(),
-                kem_xwing_pubkey: bytes_of(&p, "kem_xwing_pubkey"),
-                message,
-                cited: !spent && self.cited_by_a_commit(&p.id).await?,
+            let ours = of == room;
+            if ours {
+                row.cited = self.cited_by_a_commit(&id).await?;
+            }
+            let known = if row.cited && !last_resort {
+                let device = row.device.clone();
+                cited.entry(device.clone()).or_default().push((at, id));
+                Package::Cited {
+                    room: of,
+                    device,
+                    at,
+                }
+            } else {
+                if ours {
+                    out.push(row);
+                }
+                Package::In(of)
             };
-            if !spent {
-                out.push(row);
-            } else if crate::store_port::mls::message_is_last_resort(&row.message) {
-                spent_last_resort.push(row);
+            self.packages.lock().insert(id.0, known);
+        }
+        let have: BTreeSet<String> = out.iter().map(|k| k.device.clone()).collect();
+        let owned = stated(trees);
+        let mut spent_last_resort = Vec::new();
+        for (_, mut of) in cited.into_iter().filter(|(d, _)| !have.contains(d)) {
+            of.sort_unstable_by(|a, b| b.cmp(a));
+            for (_, id) in of.into_iter().take(CITED_ASKED) {
+                let spent = match self
+                    .gathers("mls_key_package_spent")
+                    .mls_key_package_spent(&room_id, &id, trees_of(trees, owned.as_ref()))
+                    .await
+                {
+                    Ok(spent) => spent,
+                    Err(e) => {
+                        return match lacked(&e) {
+                            Some(row) => Ok(MlsRead::Waits(row)),
+                            None => Err(unavailable(e)),
+                        }
+                    }
+                };
+                let Some(PackageRead { mut row, .. }) = self.package_row(&id).await? else {
+                    continue;
+                };
+                row.cited = !spent;
+                if !spent {
+                    out.push(row);
+                } else if crate::store_port::mls::message_is_last_resort(&row.message) {
+                    spent_last_resort.push(row);
+                }
             }
         }
         Ok(MlsRead::Answer(
@@ -614,21 +702,61 @@ impl PersistStore {
         ))
     }
 
+    /// The KeyPackage row `id`; `None` where it is none, or is not proven here.
+    async fn package_row(&self, id: &EngineRowId) -> Result<Option<PackageRead>, PortError> {
+        let Some(mut p) = self.load_prow(id).await?.filter(is_assertion) else {
+            return Ok(None);
+        };
+        mls_derive(&mut p);
+        let (Some(room), Some(message)) = (room_text_of(&p), bytes_of(&p, "message")) else {
+            return Ok(None);
+        };
+        let row = KeyPackageRow {
+            row: RowId(p.id.0),
+            member: p.sub.clone(),
+            device: p.signer.clone(),
+            kem_xwing_pubkey: bytes_of(&p, "kem_xwing_pubkey"),
+            message,
+            cited: false,
+        };
+        Ok(Some(PackageRead {
+            room,
+            row,
+            at: p.asserted_at_ms,
+            last_resort: p.mls.last_resort,
+        }))
+    }
+
     pub(super) async fn mls_welcomes_for_impl(
         &self,
         joiner: &str,
         _cursor: Option<&MlsCursor>,
     ) -> Result<MlsPage<WelcomeRow>, PortError> {
-        let mut items = Vec::new();
-        for p in self.rows_of_family_about(P_WELCOME, joiner).await? {
-            if !is_assertion(&p) {
+        let (_, items) = self
+            .mls_welcomes_unread_impl(joiner, &HashSet::new())
+            .await?;
+        Ok(MlsPage { items, next: None })
+    }
+
+    /// The ids of all Welcomes held for `joiner`, and the rows of those not in `read`.
+    pub(super) async fn mls_welcomes_unread_impl(
+        &self,
+        joiner: &str,
+        read: &HashSet<RowId>,
+    ) -> Result<(Vec<RowId>, Vec<WelcomeRow>), PortError> {
+        let ids = prow::rows_about_in_family(&*self.dir(), &family_id(P_WELCOME), joiner)
+            .await
+            .map_err(unavailable)?;
+        let mut unread = Vec::new();
+        for id in ids.iter().filter(|id| !read.contains(&RowId(id.0))) {
+            let Some(p) = self.load_prow(id).await?.filter(is_assertion) else {
                 continue;
-            }
+            };
             let cites = named(&p, "also:cites");
             let (Some(message), [commit]) = (bytes_of(&p, "message"), cites.as_slice()) else {
                 continue;
             };
-            items.push(WelcomeRow {
+            unread.push(WelcomeRow {
                 row: RowId(p.id.0),
                 device: p.signer.clone(),
                 joiner: p.sub.clone(),
@@ -636,7 +764,7 @@ impl PersistStore {
                 message,
             });
         }
-        Ok(MlsPage { items, next: None })
+        Ok((ids.iter().map(|id| RowId(id.0)).collect(), unread))
     }
 
     pub(super) async fn mls_commits_after_impl(
@@ -722,7 +850,7 @@ impl PersistStore {
         let me = me_of(trees);
         let t = trees_of(trees, owned.as_ref());
         read(
-            self.engine
+            self.gathers("mls_welcome_starts")
                 .mls_welcome_starts(&room, &me, t)
                 .await
                 .map(|starts| starts.contains(&EngineRowId(welcome.commit.0))),
@@ -740,7 +868,7 @@ impl PersistStore {
         let owned = stated(trees);
         let t = trees_of(trees, owned.as_ref());
         read(
-            self.engine
+            self.gathers("mls_welcome_counts")
                 .mls_welcome_counts(&EngineRowId(welcome.row.0), t)
                 .await,
         )
@@ -920,7 +1048,7 @@ impl PersistStore {
         let vouch = EngineRowId(row.row_id);
         let ends = match at {
             MlsDoorAt::Commit(c) => {
-                self.engine
+                self.gathers("mls_vouch_ends")
                     .mls_vouch_ends(&gid, &EngineRowId(c.0), &presented)
                     .await
             }
@@ -943,7 +1071,7 @@ impl PersistStore {
                 }
                 parents.sort();
                 parents.dedup();
-                self.engine
+                self.gathers("mls_vouch_ends_draft")
                     .mls_vouch_ends_draft(
                         &gid,
                         &parents,
@@ -1048,7 +1176,7 @@ impl PersistStore {
         let mut out = Vec::new();
         loop {
             match self
-                .engine
+                .gathers("mls_vouch_ends_draft")
                 .mls_vouch_ends_draft(&gid, &parents, at_ms, &ask)
                 .await
             {
@@ -1124,7 +1252,7 @@ impl PersistStore {
             MlsGroupSel::Of(id) => MlsGroup::Of(id),
         };
         read(
-            self.engine
+            self.gathers("mls_uncited_withdrawals")
                 .mls_uncited_withdrawals(&gid, adds, sel, trees_of(trees, owned.as_ref()))
                 .await
                 .map(|ws| {
@@ -1259,7 +1387,7 @@ impl PersistStore {
             MlsGroupSel::Of(id) => MlsGroup::Of(id),
         };
         read(
-            self.engine
+            self.gathers("mls_uncited_key_endings")
                 .mls_uncited_key_endings(&gid, adds, sel, trees_of(trees, owned.as_ref()))
                 .await
                 .map(|ends| {
