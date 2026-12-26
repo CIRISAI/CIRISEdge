@@ -1204,6 +1204,70 @@ fn the_call_tells_the_host_who_is_linked_the_target_the_lost_and_the_stranded() 
     assert!(n.nodes[0].core.linked().is_empty());
 }
 
+/// A line is shared by all that goes out on it. Would catch: a target for one encoder
+/// that is the whole line's, sent twice, or beside what is passed on for others.
+#[test]
+fn the_target_is_for_one_encoder_less_what_is_passed_on() {
+    let told = |n: &mut Net, node: usize| {
+        let (rate_bps, media_bps) = (Some(1_000_000.0), Some(900_000.0));
+        let estimate = CoreIn::Estimate {
+            rate_bps,
+            media_bps,
+            stall: false,
+            backlog_ms: None,
+            estimate_age_ms: 0,
+        };
+        n.input(node, estimate);
+        n.nodes[node].core.last_target_bps().unwrap()
+    };
+    // To two others, both linked.
+    let mut n = full_mesh(&[("alice", 1), ("bob", 2), ("carol", 3)]);
+    assert_eq!(told(&mut n, 0), 900_000, "no picture yet");
+    n.host(
+        0,
+        HostCmd::Publish {
+            codecs: video_codecs(),
+            framing: Framing::Fragments,
+            kind: StreamKind::Media,
+        },
+    );
+    let video = n.nodes[0]
+        .events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            CallEvent::TrackPublished { stream } => Some(*stream),
+            _ => None,
+        })
+        .unwrap();
+    n.run(2_500);
+    let frame = MediaFrame {
+        codec: CodecClass::TemporalLayered,
+        layer: Layer::BASE,
+        bytes: vec![7; 500],
+        capture_ms: n.now,
+    };
+    let stream = video;
+    n.host(0, HostCmd::Media { stream, frame });
+    assert_eq!(told(&mut n, 0), 450_000, "{}", n.dump());
+    // Bob stands between alice and carol and passes on what alice says.
+    let mut n = Net::new(&[("alice", 1), ("bob", 2), ("carol", 3)], &[], 1);
+    n.connect(0, 1);
+    n.connect(1, 2);
+    n.run(100);
+    let sound = n.publish_audio(0);
+    n.run(3_000);
+    told(&mut n, 1);
+    for i in 0..50 {
+        n.say(0, sound, &format!("a-{i}"));
+        n.run(40);
+    }
+    assert!(n.heard(2, "alice").len() >= 45, "{}", n.dump());
+    // Fifty times some 280 bytes in two seconds.
+    let bps = told(&mut n, 1);
+    assert!((830_000..=870_000).contains(&bps), "{bps}");
+}
+
 /// A roster change that moves a continuing member's index rebuilds the tables
 /// keyed by index; the call carries on.
 #[test]

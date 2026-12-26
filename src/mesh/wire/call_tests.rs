@@ -2620,7 +2620,7 @@ async fn after_a_jam_the_picture_is_back_as_soon_as_the_line_is() {
     });
     let start = alice.clock.now_ms();
     let mut told = Vec::new();
-    for i in 0..270u64 {
+    for i in 0..300u64 {
         let at = alice.clock.now_ms() - start;
         for e in call_events(&events_of(&alice.wire).await) {
             if let CallEvent::TargetBitrate { bps } = e {
@@ -2651,7 +2651,7 @@ async fn after_a_jam_the_picture_is_back_as_soon_as_the_line_is() {
     }
     let came = hears.await.unwrap();
     let of = |sound: bool| -> Vec<u64> {
-        let from = start + 6_000;
+        let from = start + 7_000;
         let is = |c: &&(bool, u64, u64)| c.0 == sound && (from..from + 2_800).contains(&c.1);
         came.iter().filter(is).map(|c| c.2).collect()
     };
@@ -2667,7 +2667,8 @@ async fn after_a_jam_the_picture_is_back_as_soon_as_the_line_is() {
         (alice.wire.call_counters(), alice.wire.counts()),
         w.nodes[1].wire.call_counters()
     );
-    // Two seconds after the line is back.
+    // The line is there again after 4 s, and free after 5: what the jam took in has to
+    // go out first. Two seconds after that.
     let (sounds, pictures) = (of(true), of(false));
     assert!(
         sounds.len() >= 83 && pictures.len() >= 80,

@@ -66,6 +66,9 @@ use crate::store_port::PeerRef;
 pub const MAX_ATTENDEES: usize = 16;
 /// How long a chunk of video may take on a line with a limit, in milliseconds.
 pub const CHUNK_MS: f64 = 10.0;
+/// What is passed on for others is counted over at least this long (ms), and an own
+/// picture was sent of late if it was within it.
+const PASSED_OVER_MS: u64 = 1_000;
 /// The least time between two words that a picture of one stream did not come.
 const PICTURE_MISSING_EVERY_MS: u64 = 500;
 /// The media bytes sealed in one go, some half a millisecond of work.
@@ -529,7 +532,9 @@ pub enum CallEvent {
         /// The own stream.
         stream: StreamId,
     },
-    /// The node budget leaves media this rate: the encoder's target. There is
+    /// The node budget leaves media this rate: the target of all this node's app
+    /// encodes, sound and pictures together. What the node passes on for others is
+    /// taken off, and the rest is divided by the copies it sends of its own. There is
     /// none until the line first backs up, and until then the encoder is free.
     TargetBitrate {
         /// Bits per second; `u64::MAX` once there is no limit any more.
@@ -948,6 +953,13 @@ pub struct CallCore {
     said_missing: HashMap<StreamId, u64>,
     /// The share of the uplink for media, where a limit is known.
     media_bps: Option<f64>,
+    /// To how many the last piece of an own picture went, and when.
+    copies: usize,
+    copies_ms: Option<u64>,
+    /// What is passed on for others: bits since `passed_since`, and the rate before.
+    passed_bits: u64,
+    passed_since: u64,
+    passed_bps: f64,
     /// The largest frame, as last told to the host.
     frame_most: Option<usize>,
     links: BTreeMap<MemberIx, LinkId>,
@@ -1017,6 +1029,11 @@ impl CallCore {
             sent_some: HashSet::new(),
             said_missing: HashMap::new(),
             media_bps: None,
+            copies: 0,
+            copies_ms: None,
+            passed_bits: 0,
+            passed_since: 0,
+            passed_bps: 0.0,
             frame_most: None,
             tree: RoomTree::new(
                 TreeConfig {
@@ -1776,6 +1793,8 @@ impl CallCore {
                     };
                     let (bytes, class, deadline_ms) =
                         (Arc::clone(&v.bytes), v.class, v.deadline_ms);
+                    let bits = 8 * wire_bytes(bytes.len()) * to.len();
+                    self.passed_bits += u64::try_from(bits).unwrap_or(u64::MAX);
                     for m in to {
                         self.pace_to(m, &bytes, class, deadline_ms, out);
                     }
@@ -1787,6 +1806,10 @@ impl CallCore {
                     let _ = s;
                     let (bytes, class, deadline_ms) =
                         (Arc::clone(&u.bytes), u.class, u.deadline_ms);
+                    if class == super::types::Class::Video {
+                        self.copies = to.len();
+                        self.copies_ms = Some(now_ms);
+                    }
                     for m in to {
                         self.pace_to(m, &bytes, class, deadline_ms, out);
                     }
@@ -1940,7 +1963,7 @@ impl CallCore {
                     out,
                 );
                 self.media_bps = media_bps;
-                self.target_bitrate(media_bps, out);
+                self.target_bitrate(now_ms, media_bps, out);
             }
             CoreIn::Leg { m, queue_ms, busy } => {
                 if let Some(leg) = self.legs.get_mut(&m) {
@@ -1969,8 +1992,30 @@ impl CallCore {
         self.exec_tree(now_ms, t, &mut Carry::default(), out);
     }
 
+    /// What the app may produce, where the line leaves media `media_bps`: less what
+    /// this node passes on for others, and one part of the rest for each copy it sends
+    /// of its own.
+    #[allow(clippy::cast_precision_loss)] // bits of a second or two
+    fn own_share(&mut self, now_ms: u64, media_bps: f64) -> f64 {
+        let ms = now_ms.saturating_sub(self.passed_since);
+        if ms >= PASSED_OVER_MS {
+            self.passed_bps = self.passed_bits as f64 * 1_000.0 / ms as f64;
+            self.passed_bits = 0;
+            self.passed_since = now_ms;
+        }
+        let copies = if self
+            .copies_ms
+            .is_some_and(|at| now_ms.saturating_sub(at) < PASSED_OVER_MS)
+        {
+            self.copies.max(1)
+        } else {
+            1
+        };
+        (media_bps - self.passed_bps).max(0.0) / copies as f64
+    }
+
     #[allow(clippy::cast_precision_loss)]
-    fn target_bitrate(&mut self, media_bps: Option<f64>, out: &mut Vec<CoreOut>) {
+    fn target_bitrate(&mut self, now_ms: u64, media_bps: Option<f64>, out: &mut Vec<CoreOut>) {
         let Some(m) = media_bps else {
             // The limit is gone, and nothing else would say so: a call that had
             // to go down once would stay there.
@@ -1982,6 +2027,7 @@ impl CallCore {
         if !(m.is_finite() && m >= 0.0) {
             return;
         }
+        let m = self.own_share(now_ms, m);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let bps = m as u64;
         let moved = self.last_target_bps.is_none_or(|l| {

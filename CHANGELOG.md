@@ -63,6 +63,8 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
     there it feels its way with small pushes: a queue means a step back, none means the line has become better,
     and after three of those it goes up by half at a time. It never climbs past twice what is sent. The encoder
     is told 92% of it.
+  - The target is what the app may produce, sound and pictures together: what this node passes on for others is
+    taken off, and the rest divided by the copies it sends of its own picture. It was the whole line's.
   - The sound never waits for the budget.
   - What has grown too old in a jam drops out of the pacer at once. The pacer paid for each such piece out of
     what the jam had left it, and only behind it were they thrown away: up to half a minute without a picture on
