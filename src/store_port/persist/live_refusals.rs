@@ -123,3 +123,48 @@ async fn persist_adapter_a_blocked_persons_node_gets_no_answer_until_the_block_i
     ma.shutdown(Duration::from_secs(2)).await;
     mn.shutdown(Duration::from_secs(2)).await;
 }
+
+/// Two who have added each other, and then one blocks the other. Would catch a block
+/// that leaves the direct path open: with it goes this node's address, to a person its
+/// owner wants nothing more to do with (CIRISEdge#1181). Persist reads the refusal ahead
+/// of every ground. They are contacts here, for between strangers the answer is No
+/// without any block.
+#[tokio::test]
+async fn persist_adapter_a_blocked_contact_is_shown_no_address_until_the_block_is_withdrawn() {
+    let p = real_node_as(0x61, "user").await;
+    let n = real_node(0x62).await;
+    let u = real_node_as(0x63, "user").await;
+    let a = real_node(0x64).await;
+    for x in [&p, &u, &a] {
+        keep(&n.store, &x.record).await;
+    }
+    bind_at(&n.store, &p, &n, &BindingScope::Federation).await;
+    bind_at(&n.store, &u, &a, &BindingScope::Federation).await;
+    address_to(&n.store, &u, &a, &p.key).await;
+    address_to(&n.store, &p, &n, &u.key).await;
+    let (me, them) = (PeerRef::new(&n.key), PeerRef::new(&a.key));
+    let direct = || async { n.store.may_go_direct(&me, &them).await.expect("an answer") };
+    assert_eq!(direct().await, MayShow::Yes, "contacts");
+
+    let (kid, iss) = signer_identity(&n.signer).await.expect("identity");
+    let pen = Pen { kid, iss };
+    let at = now_ms();
+    let block = refuse_peer(
+        &pen,
+        &RefusedPeer {
+            node: &n.key,
+            peer: &u.key,
+            head: None,
+            asserted_at_ms: at,
+        },
+    );
+    let block = n.store.engine.sign_draft(&block.unwrap()).await.unwrap();
+    keep(&n.store, &block).await;
+    assert_eq!(n.store.refuses(&me, &them).await.unwrap(), Refuses::Yes);
+    assert_eq!(direct().await, MayShow::No, "blocked");
+
+    let lift = claim_withdraw(&pen, &block, None, at + 1).unwrap();
+    let lift = n.store.engine.sign_draft(&lift).await.unwrap();
+    keep(&n.store, &lift).await;
+    assert_eq!(direct().await, MayShow::Yes, "the block is withdrawn");
+}

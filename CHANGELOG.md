@@ -2,7 +2,7 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
-## 47.10.0 - unreleased
+## 47.11.0 - unreleased
 
 ### Changed
 - **persist v63.8.0, with all of v63.7.0, and Kernel 0.12.3.** Pinned by commit until persist is tagged. A device

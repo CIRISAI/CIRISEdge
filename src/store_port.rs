@@ -1789,10 +1789,11 @@ pub trait StorePort: Send + Sync + 'static {
 
     /// Whether a link between node `me` and `peer` may go direct, which shows
     /// `peer` the network address `me` is reached at (CC 5.4.6). Yes for a
-    /// node of `me`'s own person, for a peer `me`'s person added or accepted
-    /// as a contact, and for a co-member of a room. One-sided: `me` answers
-    /// for whom `me`'s person addressed, whatever the other side did; a punch
-    /// needs both ends, so nothing opens until the responder's person has
+    /// node of `me`'s own person and for a peer `me`'s person added or accepted
+    /// as a contact. A room both are in is no reason, and a peer `me` refuses
+    /// (CC 3.4) gets a No whatever was addressed to it before. One-sided: `me`
+    /// answers for whom `me`'s person addressed, whatever the other side did; a
+    /// punch needs both ends, so nothing opens until the responder's person has
     /// accepted. The direct-link core's one predicate (`mesh::direct`, rule
     /// D1).
     ///
@@ -2732,6 +2733,19 @@ pub trait StorePort: Send + Sync + 'static {
         Err(PortError::Unavailable(
             "mls_welcomes_for not provided".to_owned(),
         ))
+    }
+
+    /// The ids of every Welcome held for `joiner`, and the rows of those not in `read`:
+    /// a Welcome read once is not loaded again.
+    async fn mls_welcomes_unread(
+        &self,
+        joiner: &str,
+        read: &std::collections::HashSet<RowId>,
+    ) -> Result<(Vec<RowId>, Vec<mls::WelcomeRow>), PortError> {
+        let mut rows = self.mls_welcomes_for(joiner, None).await?.items;
+        let ids = rows.iter().map(|w| w.row).collect();
+        rows.retain(|w| !read.contains(&w.row));
+        Ok((ids, rows))
     }
 
     /// The Commit rows of one group of `room`, from `cursor` (J11).

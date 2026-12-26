@@ -42,7 +42,7 @@
 //! storage failure (`Backend`, `PoolExhausted`) or an unsupported op is a
 //! `PortError::Unavailable`, not a refusal.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -267,6 +267,10 @@ pub struct PersistStore {
     bootstrap_no_bundle: AtomicU64,
     blobs: blobs::BlobState,
     commit_groups: mls::CommitGroups,
+    packages: mls::Packages,
+    /// The questions put to the engine that read every MLS row it holds, by name.
+    #[cfg(test)]
+    mls_asked: std::sync::Mutex<std::collections::BTreeMap<&'static str, u64>>,
     /// Statements whose content the engine is still storing.
     settling: settling::Settling,
     /// Content whose sender the engine could not judge yet.
@@ -341,6 +345,9 @@ impl PersistStore {
             bootstrap_no_bundle: AtomicU64::new(0),
             blobs: blobs::BlobState::default(),
             commit_groups: mls::CommitGroups::default(),
+            packages: mls::Packages::default(),
+            #[cfg(test)]
+            mls_asked: std::sync::Mutex::default(),
             settling: settling::Settling::default(),
             unjudged: unjudged::UnjudgedSets::default(),
         }
@@ -2359,12 +2366,12 @@ impl StorePort for PersistStore {
             .collect()
     }
 
-    /// Persist's `ask::reads::may_show_address` (v62.5.2): Yes for a node of
-    /// `me`'s own person, for a peer `me`'s person added or accepted (a live
-    /// owner binding addressed to it), and for a peer in the audience of one
-    /// of `me`'s standing route rows placed at a room, at `self` or addressed.
-    /// A route row placed for everyone does not count: the route rows'
-    /// audience (`may_show_route`) is Yes to anyone for an announced node.
+    /// Persist's `ask::reads::may_show_address`: No for a peer `me` refuses,
+    /// read before all else (v63.4.0); Yes for a node of `me`'s own person, for
+    /// a peer `me`'s person added or accepted (a live owner binding addressed to
+    /// it), and for a peer one of `me`'s standing route rows is addressed to. A
+    /// route row placed for everyone or in a room does not count: the route
+    /// rows' audience (`may_show_route`) is Yes to anyone for an announced node.
     async fn may_go_direct(&self, me: &PeerRef, peer: &PeerRef) -> Result<MayShow, PortError> {
         let dir = self.dir();
         let ctx = AudienceContext::load(dir.as_ref())
@@ -3420,6 +3427,14 @@ impl StorePort for PersistStore {
     ) -> Result<crate::store_port::mls::MlsPage<crate::store_port::mls::WelcomeRow>, PortError>
     {
         self.mls_welcomes_for_impl(joiner, cursor).await
+    }
+
+    async fn mls_welcomes_unread(
+        &self,
+        joiner: &str,
+        read: &HashSet<RowId>,
+    ) -> Result<(Vec<RowId>, Vec<super::mls::WelcomeRow>), PortError> {
+        self.mls_welcomes_unread_impl(joiner, read).await
     }
 
     async fn mls_commits_after(

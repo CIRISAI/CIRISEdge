@@ -43,6 +43,7 @@
 
 mod consent;
 mod iface;
+mod streams;
 
 pub use consent::{ConsentReason, LocalNetworkConsent, LocalNetworkGauges, LocalNetworkUse};
 pub use iface::{AutoConfig, IfacConfig, InterfaceConfig, RNodeConfig, SerialLine};
@@ -67,7 +68,8 @@ use tokio::time::Instant;
 use super::link::{
     CloseReason, Datagram, DatagramError, Destination, DirectAnswer, DirectFailure, EgressLost,
     HintAddr, HintPath, HintTransport, LinkError, LinkEvent, LinkHandle, LinkLayer, LinkProfile,
-    PathKind, PeerKeys, MAX_MESSAGE, NETWORK_BACK_BOUND,
+    PathKind, PeerKeys, StreamError, StreamIn, StreamOptions, StreamOut, MAX_MESSAGE,
+    NETWORK_BACK_BOUND,
 };
 use super::stall::{ChannelLanding, LinkStallGuard, StallVerdict, PEER_ALIVE_FOR_STALL};
 use crate::transport::frame_fragment::{fragment, Reassembler, FRAGMENT_MAGIC, NAK_MAGIC};
@@ -1268,6 +1270,7 @@ pub struct RnsLink {
     inner: Arc<Inner>,
     events: Mutex<Option<mpsc::Receiver<LinkEvent>>>,
     datagrams: Mutex<Option<mpsc::Receiver<Datagram>>>,
+    streams: Mutex<Option<mpsc::Receiver<Box<dyn StreamIn>>>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -1284,6 +1287,26 @@ impl std::fmt::Debug for RnsLink {
         f.debug_struct("RnsLink")
             .field("destination", &hex::encode(self.inner.own))
             .finish_non_exhaustive()
+    }
+}
+
+/// The reaper's rounds, for as long as the node runs.
+async fn reap(inner: Arc<Inner>, idle: Duration) {
+    let mut tick = tokio::time::interval(reaper_interval(idle));
+    let mut paused = inner.paused.subscribe();
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            r = async { paused.wait_for(|p| *p).await.is_ok() } => {
+                // Suspended: no timer runs until resume.
+                if !r || paused.wait_for(|p| !*p).await.is_err() {
+                    return;
+                }
+                tick.reset();
+                continue;
+            }
+        }
+        inner.reap_pass(Instant::now(), idle, VANISH_GRACE).await;
     }
 }
 
@@ -1369,33 +1392,15 @@ impl RnsLink {
                 loop_inner.handle(ev).await;
             }
         });
-        let reap_inner = Arc::clone(&inner);
-        let idle = config.idle_timeout;
-        let reap_task = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(reaper_interval(idle));
-            let mut paused = reap_inner.paused.subscribe();
-            loop {
-                tokio::select! {
-                    _ = tick.tick() => {}
-                    r = async { paused.wait_for(|p| *p).await.is_ok() } => {
-                        // Suspended: no timer runs until resume.
-                        if !r || paused.wait_for(|p| !*p).await.is_err() {
-                            return;
-                        }
-                        tick.reset();
-                        continue;
-                    }
-                }
-                reap_inner
-                    .reap_pass(Instant::now(), idle, VANISH_GRACE)
-                    .await;
-            }
-        });
+        let reap_task = tokio::spawn(reap(Arc::clone(&inner), config.idle_timeout));
+        let (stream_tx, stream_rx) = mpsc::channel(streams::QUEUE);
+        let stream_task = tokio::spawn(streams::take(Arc::clone(&inner), stream_tx));
         Ok(Self {
             inner,
             events: Mutex::new(Some(rx)),
             datagrams: Mutex::new(Some(dgram_rx)),
-            tasks: vec![event_task, reap_task],
+            streams: Mutex::new(Some(stream_rx)),
+            tasks: vec![event_task, reap_task, stream_task],
         })
     }
 
@@ -2781,6 +2786,20 @@ impl LinkLayer for RnsLink {
                 }
                 _ => DatagramError::Closed,
             })
+    }
+
+    async fn open_stream(
+        &self,
+        link: LinkHandle,
+        meta: &[u8],
+        options: StreamOptions,
+    ) -> Result<Box<dyn StreamOut>, StreamError> {
+        let id = self.id_of(link).ok_or(StreamError::Closed)?;
+        streams::open(&self.inner.node, &id, meta, options).await
+    }
+
+    fn take_streams(&self) -> Option<mpsc::Receiver<Box<dyn StreamIn>>> {
+        lock(&self.streams).take()
     }
 
     fn take_datagrams(&self) -> Option<mpsc::Receiver<Datagram>> {

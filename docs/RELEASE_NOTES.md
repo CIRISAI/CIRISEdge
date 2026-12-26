@@ -1,6 +1,6 @@
 # CIRISEdge Release Notes
 
-# v47.10.0: one agent on several devices (unreleased)
+# v47.11.0: one agent on several devices (unreleased)
 
 **One agent on two devices.** An assistant that its owner runs on two devices of theirs can be one and the same
 on both: what it learns on one it knows on the other, and what it is told to forget is gone from both. Its notes
@@ -15,7 +15,8 @@ call; two people with a second device could meet it as well. The member second i
 seconds for the first one's decision, which can take six seconds to make and more to arrive. A device
 says now that it begins, on the call's own links; the others wait for it, and one that has begun as well
 gives way (#1245, CIRISServer#1120). The same holds when somebody leaves. Every device in the call needs this
-release for it: with two older ones among four, some heard nobody in each of three tries.
+release for it: with one older one among four, three of 29 calls split and hardly anybody heard the others, with two
+of them all three did.
 
 **Rooms of five and more** are read in a fraction of the time, with persist v63.6.0 (CIRISServer#1121).
 

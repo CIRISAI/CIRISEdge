@@ -1,6 +1,6 @@
-# CIRIS Edge 47.10.0: the features it has, and where each stands
+# CIRIS Edge 47.11.0: the features it has, and where each stands
 
-**47.10.0** is 47.9.0 on persist v63.8.0 and Kernel 0.12.3: an agent that runs on two devices of its owner's is
+**47.11.0** is 47.10.0 on persist v63.8.0 and Kernel 0.12.3: an agent that runs on two devices of its owner's is
 one agent on both (CIRISAgent#840).
 
 **47.9.0** is 47.8.0 on persist v63.6.0, CIRISVerify v27.0.0 and leviculum 0.35.0+ciris.7: a 4K picture
