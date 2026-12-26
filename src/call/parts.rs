@@ -424,13 +424,16 @@ impl Line {
             || now_ms.saturating_sub(last) >= WAY_ANYWAY_MS
     }
 
+    /// What the line carries (bits/s), where it was seen to be full of late.
+    fn known_full(&self, now_ms: u64) -> Option<f64> {
+        let (at, bps) = self.full?;
+        (now_ms.saturating_sub(at) < WAY_KNOWN_MS).then_some(bps)
+    }
+
     /// How much is on a line that was full of late when its queue is `queue_ms` long.
     /// `None` where none was seen to be.
     fn fits(&self, now_ms: u64, queue_ms: u64) -> Option<usize> {
-        let known = self
-            .full
-            .filter(|(at, _)| now_ms.saturating_sub(*at) < WAY_KNOWN_MS);
-        known.map(|(_, bps)| {
+        self.known_full(now_ms).map(|bps| {
             let ms = self.answer_ms() + queue_ms;
             #[allow(
                 clippy::cast_possible_truncation,
@@ -702,9 +705,12 @@ impl Sent {
     pub fn again(&mut self, now_ms: u64, seqs: &[u32]) -> (Vec<Vec<u8>>, usize) {
         let mut out = Vec::new();
         let mut over = 0;
-        // How long it takes until one sent now is there and the far end has said so:
-        // with the queue that stands, not one that a busy machine makes for a moment.
-        let takes = self.line.answer_ms() + self.line.least_over(WAY_SEEN_MS);
+        // On a full line: how long it takes until one sent now is there and the far end
+        // has said so. On one that only loses every ask is answered.
+        let takes = self.line.known_full(now_ms).map(|_| {
+            // With the queue that stands, not one a busy machine makes for a moment.
+            self.line.answer_ms() + self.line.least_over(WAY_SEEN_MS)
+        });
         let Some(first) = self.kept.front().map(|k| k.seq) else {
             return (out, over);
         };
@@ -723,10 +729,10 @@ impl Sent {
             // The far end asks until it is there, and the last one may be on its way in
             // a queue: a copy for each ask is what keeps that queue full.
             let sent = k.again_ms.map(|at| now_ms.saturating_sub(at));
-            if sent.is_some_and(|ms| ms < takes.max(ASK_AGAIN_MIN_MS)) {
+            if sent.zip(takes).is_some_and(|(ms, takes)| ms < takes) {
                 continue;
             }
-            if k.sound && takes > SOUND_WAITS_MS {
+            if k.sound && takes.is_some_and(|ms| ms > SOUND_WAITS_MS) {
                 over += 1;
                 continue;
             }

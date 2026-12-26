@@ -1,5 +1,12 @@
 # CIRISEdge Release Notes
 
+# v47.10.0: one agent on several devices (unreleased)
+
+**One agent on two devices.** An assistant that its owner runs on two devices of theirs can be one and the same
+on both: what it learns on one it knows on the other, and what it is told to forget is gone from both. Its notes
+travel between the owner's devices as the owner's own things do, sealed, and nobody else is sent them. The rest of
+it is in persist v63.8.0 and CIRISServer (CIRISAgent#840).
+
 # v47.9.0: calls with several people, and 4K
 
 **Joining at once.** When three or four devices joined a call within a few seconds, two members often let
@@ -8,9 +15,9 @@ call; two people with a second device could meet it as well. The member second i
 seconds for the first one's decision, which can take six seconds to make and more to arrive. A device
 says now that it begins, on the call's own links; the others wait for it, and one that has begun as well
 gives way (#1245, CIRISServer#1120). The same holds when somebody leaves. Every device in the call needs this
-release for it: with an older one among them some may still hear nobody when several join at the same moment.
+release for it: with two older ones among four, some heard nobody in each of three tries.
 
-**Rooms of five and more** are read in a fraction of the time, with persist v63.7.0 (CIRISServer#1121).
+**Rooms of five and more** are read in a fraction of the time, with persist v63.6.0 (CIRISServer#1121).
 
 **Large pictures, up to 4K.** A sharp picture, or a shared screen full of text, is a million bytes and more.
 Edge cut it into pieces of 245 bytes, each signed and sealed; they left in one burst, overran the queues
@@ -26,10 +33,20 @@ not see, in the computer's network buffer and in the router, with the sound behi
 much of a picture out as the line takes, the other end says what arrives when, and the camera is told how much
 to send. The sound goes first and never waits. In our tests a call that begins with four times what the line
 carries loses no sound, and when somebody else takes most of the line for a while the picture is whole again
-within a second or two. When the line is free the call goes back to its full sharpness (CIRISServer#1130).
+within a few seconds. When the line is free the call goes back to its full sharpness (CIRISServer#1130).
+Between whole nodes, 60 seconds each, both ways at once:
+
+| line | sound | pictures |
+|---|---|---|
+| home network, 21 and 40 Mbit/s of picture | 100% | 100% |
+| 100 Mbit/s that loses 0.5%, 21 and 40 Mbit/s of picture | 100% | 100% |
+| 25 Mbit/s that loses 1% | 100% | 100% |
+| 10 and 5 Mbit/s, a call that begins with 21 | 100% | 100% |
+| 100 Mbit/s of which only 5 are left for 25 seconds | 99.9% | 97.5%, whole again after 5 seconds |
 
 **Where not even the voices fit**, single sounds are left out and the rest comes in time. Four people who
-only talk need about 1.2 Mbit/s up each (#1259), three about 0.8.
+only talk need about 1.2 Mbit/s up each (#1259), three about 0.8. With 1 Mbit/s four hear 98% of each other,
+95 in 100 sounds within 0.22 s, and with half of that two thirds.
 
 **In calls of three and more** one device passes on for the others. If its clock was half a second ahead of the
 speaker's, it passed on nothing. It no longer matters whose clock says what.
@@ -58,11 +75,6 @@ the smallest packets, at a fraction of the line's speed (leviculum#133). It wait
 **After a restart at home.** Where one device had the other's address, by a contact code, a first message
 could wait five seconds after the other restarted: the server then knew the way to the first one only
 through the second (#1243).
-
-**One agent on two devices.** An assistant that its owner runs on two devices of theirs can be one and the same
-on both: what it learns on one it knows on the other, and what it is told to forget is gone from both. Its notes
-travel between the owner's devices as the owner's own things do, sealed, and nobody else is sent them. The rest of
-it is in persist v63.7.0 and CIRISServer (CIRISAgent#840).
 
 **Blocking.** Somebody who is blocked gets no answer from this node, and their mail is taken only into a
 room both are in (#1181). A device that leaves a room lets go of its keys there (#1202).

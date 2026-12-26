@@ -2962,21 +2962,117 @@ async fn where_not_even_the_sound_fits_what_comes_is_in_time() {
     assert!(each[2..].iter().all(|(_, late)| *late <= 400), "{all}");
 }
 
+/// Four who talk, all linked to each other, over lines on which not every sound fits.
+/// Would catch: a listener who is thrown out for want of room and hears nothing more of
+/// one speaker to the end of the call, where all could be a little thinner
+/// (CIRISServer#1130).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
+    const STEPS: u64 = 900;
+    let names = ["alice", "bob", "carol", "dave"];
+    let mut w = World::new(&names).await;
+    for a in 0..4 {
+        for b in a + 1..4 {
+            w.connect(a, b).await;
+        }
+    }
+    for a in &w.nodes {
+        for b in &w.nodes {
+            let model = crate::mesh::link::mem::DatagramModel {
+                mtu: 1_323,
+                delay_ms: 10..=10,
+                rate_bps: Some(170_000),
+                overhead: 97,
+                max_age_ms: 8_000,
+                ..Default::default()
+            };
+            if a.hash != b.hash {
+                w.net.set_datagram_model(a.hash, b.hash, model);
+            }
+        }
+    }
+    w.hear_the_line();
+    w.join_all().await;
+    let mut voices = Vec::new();
+    for n in 0..4 {
+        voices.push(w.publish(n).await);
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let start = w.nodes[0].clock.now_ms();
+    let hears: Vec<_> = w
+        .nodes
+        .iter()
+        .map(|n| {
+            let (wire, voices) = (n.wire.clone(), voices.clone());
+            tokio::spawn(async move {
+                // Of each speaker, in each three seconds.
+                let mut came = vec![[0u32; 6]; 4];
+                while let Ok(Some(f)) =
+                    tokio::time::timeout(Duration::from_secs(3), wire.next_call_frame()).await
+                {
+                    let of = voices.iter().position(|v| *v == f.stream).unwrap();
+                    let at = f.source_ms.saturating_sub(start) / 3_000;
+                    if let Some(n) = came[of].get_mut(usize::try_from(at).unwrap()) {
+                        *n += 1;
+                    }
+                }
+                came
+            })
+        })
+        .collect();
+    for i in 0..STEPS {
+        for (node, voice) in w.nodes.iter().zip(&voices) {
+            let frame = MediaFrame {
+                codec: CodecClass::Opaque,
+                layer: Layer::BASE,
+                bytes: vec![7; 80],
+                capture_ms: node.clock.now_ms(),
+            };
+            node.wire.push_media(*voice, frame).unwrap();
+        }
+        let wait = (start + (i + 1) * 20).saturating_sub(w.nodes[0].clock.now_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    let mut came = Vec::new();
+    for h in hears {
+        came.push(h.await.unwrap());
+    }
+    let counts: Vec<_> = w.nodes.iter().map(|n| n.wire.call_counters()).collect();
+    let all = format!("{came:?}; {counts:?}");
+    println!("{all}");
+    assert!(
+        counts.iter().any(|c| c.contains_key("call_sound_over")),
+        "all fits: {all}"
+    );
+    for (listener, came) in came.iter().enumerate() {
+        for (speaker, came) in came.iter().enumerate().filter(|(s, _)| *s != listener) {
+            // Of 150 in each three seconds, and of 750 in all of them.
+            let all_of = came[1..].iter().sum::<u32>();
+            assert!(
+                came[1..].iter().all(|n| *n >= 30) && all_of >= 250,
+                "{} of {}; {all}",
+                names[listener],
+                names[speaker]
+            );
+        }
+    }
+}
+
 /// A line at home that somebody else takes most of for a while. Would catch: a call
 /// that has seconds of its picture on the way when that happens, and one that stays
 /// small afterwards (CIRISServer#1130).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_line_that_is_narrow_for_a_while_costs_no_sound() {
-    let rates = [(0, 100_000_000), (4, 3_000_000), (10, 100_000_000)];
-    let (heard, all) = fill_both_ways(12_000_000, 18, &rates).await;
+    let rates = [(0, 100_000_000), (4, 2_000_000), (10, 100_000_000)];
+    let (heard, all) = fill_both_ways(8_000_000, 18, &rates).await;
     for heard in heard {
         let sounds: usize = heard.iter().map(|s| s.sounds).sum();
         assert!(sounds >= 530, "{sounds} of 540 sounds; {all}");
         assert!(heard.iter().all(|s| s.latest <= 500), "{all}");
-        // On the narrow line after a second to get used to it, and on the free one.
+        // On the narrow line after three seconds to get used to it, and on the free one.
         let of = |k: std::ops::Range<usize>| heard[k].iter().map(|s| s.pictures).sum::<usize>();
-        let (narrow, free) = (of(6..10), of(0..4) + of(11..18));
-        assert!(narrow >= 105, "{narrow} of 120 pictures; {all}");
+        let (narrow, free) = (of(7..10), of(0..4) + of(11..18));
+        assert!(narrow >= 87, "{narrow} of 90 pictures; {all}");
         assert!(free >= 325, "{free} of 330 pictures; {all}");
     }
 }

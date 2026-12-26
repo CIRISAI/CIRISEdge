@@ -2,19 +2,24 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.10.0 - unreleased
+
+### Changed
+- **persist v63.8.0, with all of v63.7.0, and Kernel 0.12.3.** Pinned by commit until persist is tagged. A device
+  whose branch of a room's keys lost is started again once another person of the room followed the other one.
+- **An agent that runs on two devices of its owner's is one agent on both** (CIRISAgent#840). What it keeps are
+  its own rows at `self`, sealed to its keys, and they go where its owner's own rows go: to the owner's nodes and
+  to nobody else. Edge needed no change for it. A node learns of the agent's second key with the row by which the
+  owner adds it, and that the key was taken out again the same way. Tested on three real nodes, one of them a
+  stranger's that is linked to both (`node_an_agent_keeps_the_same_in_both_places_it_runs_in`).
+
 ## 47.9.0
 
 ### Changed
-- **persist v63.7.0, CIRISVerify v27.0.0, Kernel 0.12.1.** A room of five and more is read in a fraction of the
+- **persist v63.6.0, CIRISVerify v27.0.0, Kernel 0.12.1.** A room of five and more is read in a fraction of the
   time (CIRISServer#1121). A row whose text is still being kept is asked for again and never told as "not
   held". A room whose founding names holders of duties names one of `moderate`, or it seats nobody; every
   released CIRISServer did.
-- **An agent that runs on two devices of its owner's is one agent on both** (CIRISAgent#840, with persist
-  v63.7.0). What it keeps are its own rows at `self`, sealed to its keys, and they go where its owner's own rows
-  go: to the owner's nodes and to nobody else. Edge needed no change for it. A node learns of the agent's second
-  key with the row by which the owner adds it, and that the key was taken out again the same way. Tested on three
-  real nodes, one of them a stranger's that is linked to both
-  (`node_an_agent_keeps_the_same_in_both_places_it_runs_in`).
 
 ### Added
 - **A person's block is honoured beyond the rows** (#1181; CC 3.4, CC 5.4.6). A node that refuses a peer
@@ -74,7 +79,9 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
     is back so is the rate it had.
   - The target is what the app may produce, sound and pictures together: what this node passes on for others is
     taken off, and the rest divided by the copies it sends of its own picture. It was the whole line's.
-    It is told when it rises by a tenth or falls by three hundredths.
+    What seals, signatures and framing cost beside it is taken off too, an eighth of a picture: an encoder that
+    did as it was told was over the line for good. It is told when it rises by a tenth or falls by three
+    hundredths.
   - What has grown too old drops out of the pacer at once, and with it what nearly has: the pacer paid for each
     such piece out of what the jam had left it, up to half a minute without a picture on a free line, and a
     queue as long as pictures are good for sent a part of each and none whole.
@@ -87,7 +94,8 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
     of a sound that nobody waits for by then. How much may be sent again at once goes by what was sent in the
     last second.
   - Where not even the sound fits, one here and one there is left out and the rest is in time: a quarter of a
-    second of sound may be on the way, and no more. Counter: `call_sound_over`.
+    second of sound may be on the way, and no more. Counter: `call_sound_over`. The tree is not told of it: it
+    would throw out whole listeners, who then hear nothing of a speaker to the end of the call.
   - With an older node at the other end, what a full queue here refuses says it instead of a report.
 - **A member that passes on for others may have a clock that is off.** It took the speaker's time for its own: with
   its clock 0.4 s ahead it threw away all sound it should have passed on, and all pictures from 0.8 s.

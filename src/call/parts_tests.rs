@@ -394,37 +394,38 @@ fn only_so_much_is_on_the_way_as_the_line_takes() {
 }
 
 /// Would catch: a copy for each time the far end asks, eight for every datagram that a
-/// full line dropped, so that it stays full; and a sound sent again that nobody waits
-/// for any more (CIRISServer#1130).
+/// full line dropped, so that it stays full; a sound sent again that nobody waits for
+/// any more (CIRISServer#1130); and an ask that gets no answer on a line that only loses.
 #[test]
 fn what_is_on_its_way_again_is_not_sent_once_more() {
     let d = divide(0, &whole(1_000), 1_297).unwrap().remove(0);
-    // The line takes 40 ms there and back, and then 100 more.
+    let cost = u32::try_from(d.len() + WIRE_FIXED_OVERHEAD).unwrap();
+    // The line takes 40 ms there and back, and `queue` more after a while. How many
+    // copies ten asks for one datagram get, 20 ms apart.
     let run = |queue: u64, sound: bool| {
         let mut s = Sent::default();
-        for now in 0..400u64 {
+        for now in 0..600u64 {
             let seq = u32::try_from(now).unwrap();
             s.note(now, seq, sound, u64::MAX, d.clone());
-            if let Some(came) = now.checked_sub(40) {
-                let late = if now > 200 { queue } else { 0 };
+            let late = if now > 200 { queue } else { 0 };
+            if let Some(came) = now.checked_sub(40 + late) {
+                let came = u32::try_from(came).unwrap();
                 let r = Report {
-                    seq: u32::try_from(came).unwrap(),
-                    at_ms: u32::try_from(came + 20 + late).unwrap(),
-                    got: u32::try_from(came).unwrap(),
+                    seq: came,
+                    at_ms: came + 20 + u32::try_from(late).unwrap(),
+                    got: came,
                     lost: 0,
-                    bytes: 0,
+                    bytes: came * cost,
                 };
                 s.reported(now, &r);
             }
         }
-        let copies = (0..200)
-            .step_by(20)
-            .map(|ms| s.again(400 + ms, &[390]).0.len());
-        copies.sum::<usize>()
+        let asks = (0..200).step_by(20);
+        asks.map(|ms| s.again(600 + ms, &[590]).0.len())
+            .sum::<usize>()
     };
-    assert_eq!(run(0, false), 5, "one a round trip");
+    assert_eq!((run(0, false), run(0, true)), (10, 10), "each is answered");
     assert_eq!(run(100, false), 2, "one a round trip and what stands");
-    assert_eq!(run(0, true), 5);
     assert_eq!(
         run(100, true),
         0,
