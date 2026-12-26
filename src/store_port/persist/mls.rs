@@ -830,11 +830,11 @@ impl PersistStore {
     }
 
     /// Whether `welcome` gives this reader a start: persist's
-    /// `Engine::mls_welcome_starts` (Kernel 0.6.22 `welcome_starts`, CC 5.1),
-    /// asked for the reader's device keys over the stated trees, answers the
-    /// Commits that are its starts; the Welcome starts where its Commit is
-    /// one. No `me` stated is no reader: the read waits. An unstated tree
-    /// answers no start (the Kernel: no tree, the Commit does not stand).
+    /// `Engine::mls_is_welcome_start` (the Kernel's `welcome_starts`, CC 5.1),
+    /// asked for the reader's device keys over the stated trees: the Welcome
+    /// starts where its Commit is one of the reader's starts. No `me` stated is
+    /// no reader: the read waits. An unstated tree answers no start (the Kernel:
+    /// no tree, the Commit does not stand).
     pub(super) async fn mls_welcome_starts_impl(
         &self,
         room: &str,
@@ -850,10 +850,9 @@ impl PersistStore {
         let me = me_of(trees);
         let t = trees_of(trees, owned.as_ref());
         read(
-            self.gathers("mls_welcome_starts")
-                .mls_welcome_starts(&room, &me, t)
-                .await
-                .map(|starts| starts.contains(&EngineRowId(welcome.commit.0))),
+            self.gathers("mls_is_welcome_start")
+                .mls_is_welcome_start(&room, &me, &EngineRowId(welcome.commit.0), t)
+                .await,
         )
     }
 
