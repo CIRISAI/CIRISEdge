@@ -3516,6 +3516,9 @@ const MEDIA_IDLE: Duration = Duration::from_secs(15);
 const MEDIA_IDLE_OPENED_TO: Duration = Duration::from_secs(90);
 /// How long a call that rings holds its links at most, should nobody say that it is over.
 const EXPECTED_FOR: Duration = Duration::from_secs(90);
+/// How long the same call may ring in all, however often it is said again: a phone that
+/// is rung at for hours can't rest.
+const EXPECTED_IN_ALL: Duration = Duration::from_mins(3);
 /// To how many nodes one call that rings opens links ahead, and how many calls may ring.
 const EXPECTED_NODES: usize = 8;
 const EXPECTED_CALLS: usize = 4;
@@ -3685,13 +3688,15 @@ struct MediaState {
 struct Expected {
     room: crate::call::types::RoomRef,
     peers: Vec<PeerRef>,
+    since: tokio::time::Instant,
     until: tokio::time::Instant,
 }
 
 impl MediaState {
     /// The peers a media link is held to: those in a call, and those one rings at.
-    fn needed(&self) -> std::collections::HashSet<PeerRef> {
-        let rung = self.expected.values().flat_map(|e| &e.peers);
+    fn needed(&self, now: tokio::time::Instant) -> std::collections::HashSet<PeerRef> {
+        let rung = self.expected.values().filter(|e| e.until > now);
+        let rung = rung.flat_map(|e| &e.peers);
         self.wanted.iter().chain(rung).cloned().collect()
     }
 
@@ -3925,8 +3930,10 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 .media_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.expected.retain(|_, e| e.until > now);
-            let mut needed = st.needed();
+            // One that ran out is remembered for a while, so that it can't be begun anew.
+            st.expected
+                .retain(|_, e| now.duration_since(e.since) < EXPECTED_IN_ALL * 2);
+            let mut needed = st.needed(now);
             needed.retain(|p| !st.dests.contains_key(p));
             needed.into_iter().collect()
         };
@@ -3953,7 +3960,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 .media_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let needed = st.needed();
+            let needed = st.needed(now);
             let wanted_dests: std::collections::HashSet<[u8; 16]> = needed
                 .iter()
                 .filter_map(|p| st.dests.get(p).copied())
@@ -8290,7 +8297,8 @@ impl MeshHandle {
     /// A link goes where the identity link to the node goes. It shows an address and may
     /// go direct only as any other link may. A node this one's person refuses is left
     /// out. One whose person refuses this node's shows no difference. At most eight nodes,
-    /// and for 90 seconds, unless it is said again; harmless when repeated.
+    /// and for 90 seconds, unless it is said again, up to three minutes in all; harmless
+    /// when repeated.
     pub async fn expect_call(
         &self,
         room: &crate::call::types::RoomRef,
@@ -8311,13 +8319,21 @@ impl MeshHandle {
                 .media_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if st.expected.len() >= EXPECTED_CALLS && !st.expected.contains_key(&call) {
+            let now = sh.life.awake.instant();
+            let ring = st.expected.values().filter(|e| e.until > now).count();
+            let since = st.expected.get(&call).map(|e| e.since);
+            if since.is_none() && ring >= EXPECTED_CALLS {
                 sh.rec.count("mesh_call_expected_over", Scope::Node);
                 return;
             }
-            let until = sh.life.awake.instant() + EXPECTED_FOR;
-            let room = room.clone();
-            st.expected.insert(call, Expected { room, peers, until });
+            let since = since.unwrap_or(now);
+            let ring = Expected {
+                room: room.clone(),
+                peers,
+                since,
+                until: (now + EXPECTED_FOR).min(since + EXPECTED_IN_ALL),
+            };
+            st.expected.insert(call, ring);
         }
         sh.rec.count("mesh_call_expected", Scope::Node);
         sh.media_wake.notify_one();

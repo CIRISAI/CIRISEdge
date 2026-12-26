@@ -2795,7 +2795,8 @@ async fn node_a_call_that_rings_has_its_media_link_before_the_answer() {
     stop(c).await;
 }
 
-/// A ring whose end nobody says lets go by itself.
+/// A ring whose end nobody says lets go by itself, and so does one that is said again
+/// and again.
 #[tokio::test(start_paused = true)]
 async fn node_a_ring_nobody_ends_does_not_hold_its_link_for_good() {
     let c = rings_at_bob(false).await;
@@ -2806,6 +2807,16 @@ async fn node_a_ring_nobody_ends_does_not_hold_its_link_for_good() {
         !media_up(&c, 0, 1) && !media_up(&c, 1, 0)
     })
     .await;
+    // A call whose host never stops ringing.
+    let call = CallId([0x55; 32]);
+    let mut held = 0;
+    for s in 0..400 {
+        c.meshes[0].expect_call(&room, call, &nodes).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        held += u64::from(media_up(&c, 0, 1));
+        assert!(s < 200 || !media_up(&c, 0, 1), "let go after {s} s");
+    }
+    assert!((170..=200).contains(&held), "held for {held} s");
     stop(c).await;
 }
 
