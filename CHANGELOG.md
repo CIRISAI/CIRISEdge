@@ -68,6 +68,7 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
     is back so is the rate it had.
   - The target is what the app may produce, sound and pictures together: what this node passes on for others is
     taken off, and the rest divided by the copies it sends of its own picture. It was the whole line's.
+    It is told when it rises by a tenth or falls by three hundredths.
   - What has grown too old drops out of the pacer at once, and with it what nearly has: the pacer paid for each
     such piece out of what the jam had left it, up to half a minute without a picture on a free line, and a
     queue as long as pictures are good for sent a part of each and none whole.

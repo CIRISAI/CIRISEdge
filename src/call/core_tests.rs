@@ -1188,6 +1188,22 @@ fn the_call_tells_the_host_who_is_linked_the_target_the_lost_and_the_stranded() 
         vec![250_000, 80_000],
         "a 2% move is not a new target"
     );
+    // Up by a tenth and more, down by a little: an encoder over the line fills it.
+    let mut told = |media: f64| {
+        let estimate = CoreIn::Estimate {
+            rate_bps: Some(100_000.0),
+            media_bps: Some(media),
+            stall: false,
+            backlog_ms: None,
+            estimate_age_ms: 0,
+        };
+        n.input(0, estimate);
+        n.nodes[0].core.last_target_bps()
+    };
+    assert_eq!(told(87_000.0), Some(80_000));
+    assert_eq!(told(89_000.0), Some(89_000));
+    assert_eq!(told(87_000.0), Some(89_000));
+    assert_eq!(told(85_000.0), Some(85_000));
     n.disconnect(0, 1);
     n.run(4000);
     assert!(!n.nodes[0]

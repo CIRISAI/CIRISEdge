@@ -80,8 +80,11 @@ pub const ATTENDEE_LOST_AFTER_MS: u64 = 5_000;
 /// How long with no link to anyone, while others attend, before the call is
 /// reported stranded.
 pub const STRANDED_AFTER_MS: u64 = 5_000;
-/// The least change in the budget's media rate that is reported as a new target.
+/// The least rise in the budget's media rate that is reported as a new target.
 pub const TARGET_BITRATE_STEP: f64 = 0.10;
+/// The least fall that is: an encoder that is a little over the line for seconds fills
+/// it, and half a second of pictures is lost for it in the end.
+pub const TARGET_BITRATE_FALL: f64 = 0.03;
 /// How long after a signed end the truncation verdict is taken: the reorder
 /// window's ceiling.
 pub const END_VERDICT_AFTER_MS: u64 = super::recv::REORDER_WINDOW_MAX_MS;
@@ -2032,7 +2035,7 @@ impl CallCore {
         let bps = m as u64;
         let moved = self.last_target_bps.is_none_or(|l| {
             let (a, b) = (bps as f64, l as f64);
-            (a - b).abs() > b * TARGET_BITRATE_STEP
+            a > b * (1.0 + TARGET_BITRATE_STEP) || a < b * (1.0 - TARGET_BITRATE_FALL)
         });
         if moved {
             self.last_target_bps = Some(bps);
