@@ -3166,7 +3166,7 @@ async fn where_not_every_picture_fits_nobody_loses_a_voice() {
             all.push_str(&line);
         }
     }
-    all.push_str(&format!("{counts:?}"));
+    let all = format!("{all}{counts:?}");
     println!("{all}");
     for (l, came) in came.iter().enumerate() {
         for (s, came) in came.iter().enumerate().filter(|(s, _)| *s != l) {

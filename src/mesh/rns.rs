@@ -1290,6 +1290,26 @@ impl std::fmt::Debug for RnsLink {
     }
 }
 
+/// The reaper's rounds, for as long as the node runs.
+async fn reap(inner: Arc<Inner>, idle: Duration) {
+    let mut tick = tokio::time::interval(reaper_interval(idle));
+    let mut paused = inner.paused.subscribe();
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            r = async { paused.wait_for(|p| *p).await.is_ok() } => {
+                // Suspended: no timer runs until resume.
+                if !r || paused.wait_for(|p| !*p).await.is_err() {
+                    return;
+                }
+                tick.reset();
+                continue;
+            }
+        }
+        inner.reap_pass(Instant::now(), idle, VANISH_GRACE).await;
+    }
+}
+
 impl RnsLink {
     /// Build the node, register the destination, start it and its tasks.
     ///
@@ -1372,28 +1392,7 @@ impl RnsLink {
                 loop_inner.handle(ev).await;
             }
         });
-        let reap_inner = Arc::clone(&inner);
-        let idle = config.idle_timeout;
-        let reap_task = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(reaper_interval(idle));
-            let mut paused = reap_inner.paused.subscribe();
-            loop {
-                tokio::select! {
-                    _ = tick.tick() => {}
-                    r = async { paused.wait_for(|p| *p).await.is_ok() } => {
-                        // Suspended: no timer runs until resume.
-                        if !r || paused.wait_for(|p| !*p).await.is_err() {
-                            return;
-                        }
-                        tick.reset();
-                        continue;
-                    }
-                }
-                reap_inner
-                    .reap_pass(Instant::now(), idle, VANISH_GRACE)
-                    .await;
-            }
-        });
+        let reap_task = tokio::spawn(reap(Arc::clone(&inner), config.idle_timeout));
         let (stream_tx, stream_rx) = mpsc::channel(streams::QUEUE);
         let stream_task = tokio::spawn(streams::take(Arc::clone(&inner), stream_tx));
         Ok(Self {
