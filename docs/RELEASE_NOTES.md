@@ -26,10 +26,20 @@ not see, in the computer's network buffer and in the router, with the sound behi
 much of a picture out as the line takes, the other end says what arrives when, and the camera is told how much
 to send. The sound goes first and never waits. In our tests a call that begins with four times what the line
 carries loses no sound, and when somebody else takes most of the line for a while the picture is whole again
-within three seconds. When the line is free the call goes back to its full sharpness (CIRISServer#1130).
+within a few seconds. When the line is free the call goes back to its full sharpness (CIRISServer#1130).
+Between whole nodes, 60 seconds each, both ways at once:
+
+| line | sound | pictures |
+|---|---|---|
+| home network, 21 and 40 Mbit/s of picture | 100% | 100% |
+| 100 Mbit/s that loses 0.5%, 21 and 40 Mbit/s of picture | 100% | 100% |
+| 25 Mbit/s that loses 1% | 100% | 100% |
+| 10 and 5 Mbit/s, a call that begins with 21 | 100% | 100% |
+| 100 Mbit/s of which only 5 are left for 25 seconds | 99.9% | 97.5%, whole again after 5 seconds |
 
 **Where not even the voices fit**, single sounds are left out and the rest comes in time. Four people who
-only talk need about 1.2 Mbit/s up each (#1259), three about 0.8.
+only talk need about 1.2 Mbit/s up each (#1259), three about 0.8. With 1 Mbit/s four hear 98% of each other,
+95 in 100 sounds within 0.22 s, and with half of that two thirds.
 
 **In calls of three and more** one device passes on for the others. If its clock was half a second ahead of the
 speaker's, it passed on nothing. It no longer matters whose clock says what.
