@@ -2710,3 +2710,135 @@ async fn node_a_start_waiting_for_the_store_is_dropped_by_suspend_and_not_starte
 
 #[path = "wire_witness_call_move.rs"]
 mod moves;
+
+/// Whether `from` holds a media link to `to`.
+fn media_up(c: &Cast, from: usize, to: usize) -> bool {
+    let table = c.meshes[from].sh.media.lock().unwrap();
+    table.link_to(&c.people[to].s.dest).is_some()
+}
+
+/// Alice runs a call that rings at bob: he is of the room and not in the call. The stores
+/// say of an address what the real one does. With `refuses` bob's person refuses hers.
+async fn rings_at_bob(refuses: bool) -> Cast {
+    let c = cast(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[true, true],
+    )
+    .await;
+    standing_unavailable(&c);
+    if refuses {
+        let store = &c.people[1].s.store;
+        store.set_refuses(c.people[0].s.me.clone(), crate::store_port::Refuses::Yes);
+    }
+    attributed(&c, &[(0, 1)]).await;
+    let mut spec = join_spec(&c.people, 0, &[0, 1]);
+    spec.attendees = vec![c.people[0].s.me.clone()];
+    c.meshes[0].call().unwrap().join(spec).await.unwrap();
+    c
+}
+
+fn rung(c: &Cast) -> (crate::call::types::RoomRef, Vec<PeerRef>) {
+    (Arc::from(ROOM), vec![c.people[1].s.me.clone()])
+}
+
+/// A call that rings has its media link before anybody answers, and keeps it through a
+/// long ring; it is let go when it is over.
+///
+/// Would catch: a callee that waits for a link on answering; a link either end closes
+/// while it rings; one left open after a ring nobody answered; a caller told that the
+/// callee can be reached.
+#[tokio::test(start_paused = true)]
+async fn node_a_call_that_rings_has_its_media_link_before_the_answer() {
+    let c = rings_at_bob(false).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(count_node(&c.meshes[0], "mesh_media_dial_started"), 0);
+    let (room, nodes) = rung(&c);
+    c.meshes[0].expect_call(&room, CALL, &nodes).await;
+    until("the link is up", 5, || async { media_up(&c, 0, 1) }).await;
+    // Said again and late, for a ring of 45 s.
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        c.meshes[0].expect_call(&room, CALL, &nodes).await;
+        assert!(media_up(&c, 0, 1), "held while it rings");
+    }
+    assert_eq!(count_node(&c.meshes[0], "mesh_media_dial_started"), 1);
+    let reach = c.meshes[0].call().unwrap().call_reach().await.unwrap();
+    assert!(
+        !reach.contains(&c.people[1].s.me),
+        "nobody learns that bob can be reached: {reach:?}"
+    );
+    // He answers: no further link is dialled.
+    let who = vec![c.people[0].s.me.clone(), c.people[1].s.me.clone()];
+    let spec = join_spec(&c.people, 1, &[0, 1]);
+    c.meshes[1].call().unwrap().join(spec).await.unwrap();
+    c.meshes[0].call().unwrap().set_call_attendees(who).unwrap();
+    c.meshes[0].forget_expected(&CALL);
+    reaches(&c, 0, 1).await;
+    assert_eq!(count_node(&c.meshes[0], "mesh_media_dial_started"), 1);
+    assert_eq!(count_node(&c.meshes[1], "mesh_media_dial_started"), 0);
+    stop(c).await;
+
+    // Nobody answers.
+    let c = rings_at_bob(false).await;
+    let (room, nodes) = rung(&c);
+    c.meshes[0].expect_call(&room, CALL, &nodes).await;
+    until("the link is up", 5, || async { media_up(&c, 0, 1) }).await;
+    c.meshes[0].forget_expected(&CALL);
+    c.meshes[0].forget_expected(&CALL);
+    until("the link is let go", 20, || async {
+        !media_up(&c, 0, 1) && !media_up(&c, 1, 0)
+    })
+    .await;
+    stop(c).await;
+}
+
+/// A ring whose end nobody says lets go by itself.
+#[tokio::test(start_paused = true)]
+async fn node_a_ring_nobody_ends_does_not_hold_its_link_for_good() {
+    let c = rings_at_bob(false).await;
+    let (room, nodes) = rung(&c);
+    c.meshes[0].expect_call(&room, CALL, &nodes).await;
+    until("the link is up", 5, || async { media_up(&c, 0, 1) }).await;
+    until("the link is let go", 120, || async {
+        !media_up(&c, 0, 1) && !media_up(&c, 1, 0)
+    })
+    .await;
+    stop(c).await;
+}
+
+/// A ring tells the caller nothing of a refusal: the link comes up as with anybody. The
+/// node of the one who refuses opens none to the one they refuse.
+///
+/// Would catch: a link closed at once by those alone who refuse the caller.
+#[tokio::test(start_paused = true)]
+async fn node_a_ring_does_not_tell_of_a_refusal() {
+    let mut told = Vec::new();
+    for refuses in [false, true] {
+        let c = rings_at_bob(refuses).await;
+        let (room, nodes) = rung(&c);
+        let from = Instant::now();
+        c.meshes[0].expect_call(&room, CALL, &nodes).await;
+        until("the link is up", 5, || async { media_up(&c, 0, 1) }).await;
+        let after = from.elapsed();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        told.push((after, media_up(&c, 0, 1), c.meshes[0].metrics_totals()));
+        // The other way round.
+        let back = vec![c.people[0].s.me.clone()];
+        c.meshes[1].expect_call(&room, CALL, &back).await;
+        let left_out = count_node(&c.meshes[1], "mesh_call_expected_refused");
+        assert_eq!(left_out, u64::from(refuses));
+        stop(c).await;
+    }
+    let media = |t: &(
+        Duration,
+        bool,
+        std::collections::BTreeMap<&'static str, u64>,
+    )| {
+        let of: Vec<_> = t.2.iter().filter(|(k, _)| k.contains("media")).collect();
+        format!("{:?} {} {of:?}", t.0, t.1)
+    };
+    assert_eq!(media(&told[0]), media(&told[1]));
+}

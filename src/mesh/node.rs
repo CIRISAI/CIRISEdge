@@ -3511,6 +3511,14 @@ pub fn close_event(reason: Option<CloseReason>, link: LinkHandle, now_ms: u64) -
 
 /// How long a media link with no call using it is kept.
 const MEDIA_IDLE: Duration = Duration::from_secs(15);
+/// How long the end that did not dial keeps one opened before it is in a call. The end
+/// that dialled closes it after [`MEDIA_IDLE`]; this one cannot know that it rings.
+const MEDIA_IDLE_OPENED_TO: Duration = Duration::from_secs(90);
+/// How long a call that rings holds its links at most, should nobody say that it is over.
+const EXPECTED_FOR: Duration = Duration::from_secs(90);
+/// To how many nodes one call that rings opens links ahead, and how many calls may ring.
+const EXPECTED_NODES: usize = 8;
+const EXPECTED_CALLS: usize = 4;
 /// How often the media keeper looks.
 const MEDIA_KEEP_EVERY: Duration = Duration::from_millis(500);
 /// Counted for each media dial that outlived its window and was dropped for a
@@ -3643,6 +3651,8 @@ struct Stashed {
 struct MediaState {
     /// Peers a call needs a media link to now.
     wanted: std::collections::HashSet<PeerRef>,
+    /// Calls that ring, and whom they are for ([`MeshHandle::expect_call`]).
+    expected: HashMap<crate::call::types::CallId, Expected>,
     /// The room each wanted peer is wanted for.
     rooms: HashMap<PeerRef, crate::call::types::RoomRef>,
     /// Where each wanted peer is dialled.
@@ -3671,7 +3681,20 @@ struct MediaState {
     moves: HashMap<[u8; 16], MoveTry>,
 }
 
+/// Whom a call that rings is for.
+struct Expected {
+    room: crate::call::types::RoomRef,
+    peers: Vec<PeerRef>,
+    until: tokio::time::Instant,
+}
+
 impl MediaState {
+    /// The peers a media link is held to: those in a call, and those one rings at.
+    fn needed(&self) -> std::collections::HashSet<PeerRef> {
+        let rung = self.expected.values().flat_map(|e| &e.peers);
+        self.wanted.iter().chain(rung).cloned().collect()
+    }
+
     /// Whether `dest` is reached over a punched path now.
     fn is_direct(&self, dest: &[u8; 16]) -> bool {
         self.direct.values().any(|d| d == dest)
@@ -3898,15 +3921,14 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
         let now = sh.life.awake.instant();
         // Resolve the peers a call wants to destinations.
         let unresolved: Vec<PeerRef> = {
-            let st = sh
+            let mut st = sh
                 .media_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.wanted
-                .iter()
-                .filter(|p| !st.dests.contains_key(*p))
-                .cloned()
-                .collect()
+            st.expected.retain(|_, e| e.until > now);
+            let mut needed = st.needed();
+            needed.retain(|p| !st.dests.contains_key(p));
+            needed.into_iter().collect()
         };
         for p in unresolved {
             match sh.store.node_route(&p, sh.clock.wall_ms()).await {
@@ -3931,8 +3953,8 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 .media_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let wanted_dests: std::collections::HashSet<[u8; 16]> = st
-                .wanted
+            let needed = st.needed();
+            let wanted_dests: std::collections::HashSet<[u8; 16]> = needed
                 .iter()
                 .filter_map(|p| st.dests.get(p).copied())
                 .collect();
@@ -3994,16 +4016,13 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 if st.fails.get(d).is_some_and(|(_, at)| *at > now) {
                     continue;
                 }
-                let Some(peer) = st
-                    .wanted
-                    .iter()
-                    .find(|p| st.dests.get(*p) == Some(d))
-                    .cloned()
+                let Some(peer) = needed.iter().find(|p| st.dests.get(*p) == Some(d)).cloned()
                 else {
                     continue;
                 };
                 st.dialling.insert(*d, now);
-                let room = st.rooms.get(&peer).cloned();
+                let rung = st.expected.values().find(|e| e.peers.contains(&peer));
+                let room = st.rooms.get(&peer).or(rung.map(|e| &e.room)).cloned();
                 to_dial.push((*d, peer, room));
             }
             // Peers that carry replication on the bulk link keep one while an
@@ -4048,7 +4067,17 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                     continue;
                 }
                 let last = *st.last_used.entry(d).or_insert(now);
-                if now.duration_since(last) >= MEDIA_IDLE {
+                let opened_to = sh
+                    .provisional
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains_key(&l);
+                let idle = if opened_to {
+                    MEDIA_IDLE_OPENED_TO
+                } else {
+                    MEDIA_IDLE
+                };
+                if now.duration_since(last) >= idle {
                     to_close.push(l);
                 }
             }
@@ -4820,6 +4849,8 @@ async fn media_open_refusal(
         Ok(MayShow::Waiting(_)) | Err(_) => match sh.call.get().map(|c| c.roster_state(peer)) {
             Some(RosterState::NotOnRoster) => Some(MEDIA_REFUSED_NOT_ON_ROSTER),
             Some(RosterState::OnRoster) => None,
+            // Somebody this node's person refuses is answered as everybody: closing the
+            // link would tell them of it (CC 5.4.6), and nothing goes over it.
             Some(RosterState::NoCall) => media_provisional(sh, link, peer),
             None => Some(MEDIA_WAIT_STANDING),
         },
@@ -8249,6 +8280,58 @@ impl MeshHandle {
     #[must_use]
     pub fn call(&self) -> Option<&CallWire> {
         self.sh.call.get().map(AsRef::as_ref)
+    }
+
+    /// The call `call` in `room` rings at `nodes`: their media links are opened now, so
+    /// that nobody waits for one when they answer. Nothing of the call goes over them
+    /// before that, and the app is told nothing: that a device can be reached before
+    /// anybody answered is nothing the caller should learn.
+    ///
+    /// A link goes where the identity link to the node goes. It shows an address and may
+    /// go direct only as any other link may. A node this one's person refuses is left
+    /// out. One whose person refuses this node's shows no difference. At most eight nodes,
+    /// and for 90 seconds, unless it is said again; harmless when repeated.
+    pub async fn expect_call(
+        &self,
+        room: &crate::call::types::RoomRef,
+        call: crate::call::types::CallId,
+        nodes: &[PeerRef],
+    ) {
+        let sh = &self.sh;
+        let mut peers = Vec::new();
+        for p in nodes.iter().filter(|p| **p != sh.me).take(EXPECTED_NODES) {
+            if refuses(sh, p).await {
+                sh.rec.count("mesh_call_expected_refused", Scope::Node);
+            } else {
+                peers.push(p.clone());
+            }
+        }
+        {
+            let mut st = sh
+                .media_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.expected.len() >= EXPECTED_CALLS && !st.expected.contains_key(&call) {
+                sh.rec.count("mesh_call_expected_over", Scope::Node);
+                return;
+            }
+            let until = sh.life.awake.instant() + EXPECTED_FOR;
+            let room = room.clone();
+            st.expected.insert(call, Expected { room, peers, until });
+        }
+        sh.rec.count("mesh_call_expected", Scope::Node);
+        sh.media_wake.notify_one();
+    }
+
+    /// It no longer rings ([`Self::expect_call`]): answered, declined, given up. A link
+    /// no call uses is closed as any other. Harmless when repeated or late.
+    pub fn forget_expected(&self, call: &crate::call::types::CallId) {
+        let mut st = self
+            .sh
+            .media_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.expected.remove(call);
     }
 
     /// The stream of path and egress events: NAT probes, direct upgrades up,
