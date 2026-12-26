@@ -5,10 +5,16 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 ## 47.9.0
 
 ### Changed
-- **persist v63.6.0, CIRISVerify v27.0.0, Kernel 0.12.1.** A room of five and more is read in a fraction of the
+- **persist v63.7.0, CIRISVerify v27.0.0, Kernel 0.12.1.** A room of five and more is read in a fraction of the
   time (CIRISServer#1121). A row whose text is still being kept is asked for again and never told as "not
   held". A room whose founding names holders of duties names one of `moderate`, or it seats nobody; every
   released CIRISServer did.
+- **An agent that runs on two devices of its owner's is one agent on both** (CIRISAgent#840, with persist
+  v63.7.0). What it keeps are its own rows at `self`, sealed to its keys, and they go where its owner's own rows
+  go: to the owner's nodes and to nobody else. Edge needed no change for it. A node learns of the agent's second
+  key with the row by which the owner adds it, and that the key was taken out again the same way. Tested on three
+  real nodes, one of them a stranger's that is linked to both
+  (`node_an_agent_keeps_the_same_in_both_places_it_runs_in`).
 
 ### Added
 - **A person's block is honoured beyond the rows** (#1181; CC 3.4, CC 5.4.6). A node that refuses a peer

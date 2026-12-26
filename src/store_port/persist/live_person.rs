@@ -288,32 +288,39 @@ async fn bind_at(
     node: &RealNode,
     scope: &BindingScope<'_>,
 ) -> Vec<u8> {
-    let (kid_o, iss_o) = signer_identity(&owner.signer).await.expect("identity");
-    let (kid_n, iss_n) = signer_identity(&node.signer).await.expect("identity");
+    bind_key_at(store, owner, &node.key, &node.store.engine, scope).await
+}
+
+/// `owner` binds `key` at `scope`, which `signs_as_key` signs as.
+async fn bind_key_at(
+    store: &crate::store_port::persist::PersistStore,
+    owner: &RealNode,
+    key: &str,
+    signs_as_key: &ciris_persist::Engine,
+    scope: &BindingScope<'_>,
+) -> Vec<u8> {
     let draft = owner_binding(
-        &Pen {
-            kid: kid_o,
-            iss: iss_o,
-        },
-        &node.key,
+        &pen_of(&owner.key),
+        key,
         &["infra:serve".to_owned()],
         scope,
         now_ms(),
     )
     .expect("a binding");
     let by_owner = owner.store.engine.sign_draft(&draft).await.expect("owner");
-    let voice = further_voice(
-        &by_owner,
-        &Pen {
-            kid: kid_n,
-            iss: iss_n,
-        },
-    )
-    .expect("node voice draft");
-    let by_node = node.store.engine.sign_draft(&voice).await.expect("node");
+    let voice = further_voice(&by_owner, &pen_of(key)).expect("the key's voice, drafted");
+    let by_key = signs_as_key.sign_draft(&voice).await.expect("the key");
     keep(store, &by_owner).await;
-    keep(store, &by_node).await;
+    keep(store, &by_key).await;
     by_owner
+}
+
+/// The pen of a key that signs as itself.
+fn pen_of(key: &str) -> Pen {
+    Pen {
+        kid: ciris_verify_core::edition2::identity_ref_thumbprint(key).expect("an identity"),
+        iss: key.to_owned(),
+    }
 }
 
 /// `owner` addresses a binding of its node `node` to `contact` (at `self`,
@@ -1252,6 +1259,9 @@ async fn persist_adapter_checks_a_hello_and_stores_nothing() {
     let got = s.store.check_hello(&set(&c.route), at).await.unwrap();
     assert!(got.is_none(), "held: the store's own answer counts");
 }
+
+#[path = "live_agent.rs"]
+mod live_agent;
 
 #[path = "live_strangers.rs"]
 mod live_strangers;

@@ -82,6 +82,7 @@ jobs:
           --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
           --skip persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+          --skip node_an_agent_keeps_the_same_in_both_places_it_runs_in
       - name: cargo test --lib (real-node link tests, alone)
         run: >-
           cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
@@ -90,6 +91,7 @@ jobs:
           node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
           persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+          node_an_agent_keeps_the_same_in_both_places_it_runs_in
       # A build without the MLS room and call groups stays a supported one.
       - name: cargo test --lib (no rooms-mls)
         run: >-
@@ -98,6 +100,7 @@ jobs:
           --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
           --skip persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+          --skip node_an_agent_keeps_the_same_in_both_places_it_runs_in
       - name: cargo test --lib (no rooms-mls, real-node link tests, alone)
         run: >-
           cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
@@ -106,6 +109,7 @@ jobs:
           node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
           persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+          node_an_agent_keeps_the_same_in_both_places_it_runs_in
 
   license-audit:
     name: cargo deny (license + advisories)

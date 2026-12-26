@@ -10,7 +10,7 @@ says now that it begins, on the call's own links; the others wait for it, and on
 gives way (#1245, CIRISServer#1120). The same holds when somebody leaves. Every device in the call needs this
 release for it: with an older one among them some may still hear nobody when several join at the same moment.
 
-**Rooms of five and more** are read in a fraction of the time, with persist v63.6.0 (CIRISServer#1121).
+**Rooms of five and more** are read in a fraction of the time, with persist v63.7.0 (CIRISServer#1121).
 
 **Large pictures, up to 4K.** A sharp picture, or a shared screen full of text, is a million bytes and more.
 Edge cut it into pieces of 245 bytes, each signed and sealed; they left in one burst, overran the queues
@@ -58,6 +58,11 @@ the smallest packets, at a fraction of the line's speed (leviculum#133). It wait
 **After a restart at home.** Where one device had the other's address, by a contact code, a first message
 could wait five seconds after the other restarted: the server then knew the way to the first one only
 through the second (#1243).
+
+**One agent on two devices.** An assistant that its owner runs on two devices of theirs can be one and the same
+on both: what it learns on one it knows on the other, and what it is told to forget is gone from both. Its notes
+travel between the owner's devices as the owner's own things do, sealed, and nobody else is sent them. The rest of
+it is in persist v63.7.0 and CIRISServer (CIRISAgent#840).
 
 **Blocking.** Somebody who is blocked gets no answer from this node, and their mail is taken only into a
 room both are in (#1181). A device that leaves a room lets go of its keys there (#1202).

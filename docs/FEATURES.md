@@ -1,6 +1,6 @@
 # CIRIS Edge 47.9.0: the features it has, and where each stands
 
-**47.9.0** is 47.8.0 on persist v63.6.0, CIRISVerify v27.0.0 and leviculum 0.35.0+ciris.7: a 4K picture
+**47.9.0** is 47.8.0 on persist v63.7.0, CIRISVerify v27.0.0 and leviculum 0.35.0+ciris.7: a 4K picture
 comes through a call, both ways (#1251), several people who join at once are let in on one key (#1245),
 somebody who is being let in waits a minute (#1249), a new group's invitations fit in a link's mail budget
 (CIRISServer#1121), a blocked person gets no answer (#1181), and a device that leaves a room lets go of its
