@@ -13,13 +13,18 @@ version of it missed.
 their pictures on. When its line was full, only its own camera was told to send less. The others went on as
 before, and most of what they sent was lost in the middle.
 Whoever passes pictures on now tells each of the others how large theirs may be, with the same share for all
-(#1265). In our tests, with one in the middle and 60 seconds each, of the pictures it passes on could be shown:
+(#1265). With four people on real nodes, all connected through one of them, in five calls or more of three minutes
+for each line: how many of all the pictures there could be were shown to the others.
 
-| line of the one in the middle, wanted per picture | before | now |
+| four people, each one's line | shown | cameras off |
 |---|---|---|
-| 5 Mbit/s, 500 kbit/s | 0 to 14% | 99% |
-| 10 Mbit/s, 2.4 Mbit/s | | 99% |
-| 2 Mbit/s, 315 kbit/s | | 29 to 48%, every voice whole |
+| 10 Mbit/s | 100% | never |
+| 5 Mbit/s | 98 to 100% | 0 to 1% of the time |
+| through a relay, 5 and 10 Mbit/s | 100% | never |
+| 3 Mbit/s | 0 to 6%, the voice goes on alone | 84 to 92% |
+
+Three people: 100% at 5 and at 10 Mbit/s. In 73 calls no voice was lost.
+They are small where the line is: some 100 to 250 kbit/s each at 5 Mbit/s, for the voices take a good part of it.
 
 **A camera that does not flicker.** What an encoder is told to send changed up to twice a second, down to
 nothing and up again. It hears of less at once now, and of more step by step, after there was room for a while. It
