@@ -2337,9 +2337,11 @@ async fn call_events_of(c: &Cast, i: usize) -> Vec<WireEvent> {
 /// The F1 roll gate, end to end on a real node: the pacer reads the link
 /// layer's egress backlog, publishes its budget, the node's gauges hand it to
 /// the running call, and the call's core tells the host the encoder's target
-/// and counts the tree's drain and stall verdicts. A node whose backlog is not
-/// forced hears none of it. Everything on the path is production code: the
-/// `PacerTask`, `MeshCallGauges`, `CallWire`'s gauge task and the call core.
+/// (less than a picture takes: the least one with a picture, and after three
+/// seconds the voice alone) and counts the tree's drain and stall verdicts. A
+/// node whose backlog is not forced hears none of it. Everything on the path is
+/// production code: the `PacerTask`, `MeshCallGauges`, `CallWire`'s gauge task
+/// and the call core.
 #[tokio::test(start_paused = true)]
 async fn node_a_running_call_hears_the_pacer_budget_and_emits_target_bitrate() {
     let c = cast(
@@ -2393,36 +2395,38 @@ async fn node_a_running_call_hears_the_pacer_budget_and_emits_target_bitrate() {
     );
     // The uplink backs up: the link layer's oldest queued unit is 600 ms old.
     c.people[0].s.layer.force_egress_age(Some(600));
-    // Bounded wait (virtual time): the encoder's target arrives within 20 s
+    // Bounded wait (virtual time): the encoder's targets arrive within 20 s
     // or the gate fails by name, never hangs.
     let mut events = Vec::new();
-    let mut target = None;
+    let mut targets = Vec::new();
     for _ in 0..80 {
         tokio::time::sleep(Duration::from_millis(250)).await;
         events.extend(call_events_of(&c, 0).await);
-        target = events.iter().rev().find_map(|e| match e {
+        let of = |e: &WireEvent| match e {
             WireEvent::Call {
                 event: crate::call::core::CallEvent::TargetBitrate { bps },
                 ..
             } => Some(*bps),
             _ => None,
-        });
-        if target.is_some() {
+        };
+        targets = events.iter().filter_map(of).collect();
+        if targets.len() > 1 {
             break;
         }
     }
     let reading = *c.meshes[0].egress().unwrap().borrow();
     assert_eq!(reading.backlog_ms, Some(600));
     assert!(reading.stall && reading.rate_bps.is_some(), "{reading:?}");
-    let bps = target.unwrap_or_else(|| {
-        panic!(
-            "no TargetBitrate within 20 s of virtual time through the real pacer and adapter: {reading:?}, {:?}",
-            c.meshes[0].call().unwrap().call_counters()
-        )
-    });
+    let least = crate::call::fair::LEAST_TARGET_BPS;
     assert!(
-        bps > 0 && Some(bps) <= reading.media_bps.map(|m| m.max(64_000)),
-        "the budget's media share: {bps} of {reading:?}"
+        reading.media_bps.is_some_and(|m| m < least),
+        "no room for a picture: {reading:?}"
+    );
+    assert_eq!(
+        targets,
+        vec![least, crate::call::fair::VOICE_ALONE_BPS],
+        "through the real pacer and adapter: {reading:?}, {:?}",
+        c.meshes[0].call().unwrap().call_counters()
     );
     let counts = c.meshes[0].call().unwrap().call_counters();
     assert!(

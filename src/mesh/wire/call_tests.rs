@@ -3369,19 +3369,31 @@ async fn who_passes_on_for_all_says_how_large_a_picture_may_be() {
         .collect();
     let (mut bps, mut key) = ([wants; 4], [true; 4]);
     let mut made = [0u64; 4];
+    let mut told: [Vec<(u64, u64)>; 4] = Default::default();
     for i in 0..seconds * 50 {
         let picture_due = i == 0 || i * per_s / 50 != (i - 1) * per_s / 50;
         let nth = i * per_s / 50;
         for (n, node) in w.nodes.iter().enumerate() {
             for e in call_events(&events_of(&node.wire).await) {
                 match e {
-                    CallEvent::TargetBitrate { bps: t } => bps[n] = (*t).min(wants),
+                    // The sound is in it, 32 kbit/s here.
+                    CallEvent::TargetBitrate { bps: t } => {
+                        // Below 100 the app switches the camera off.
+                        let camera = *t >= 100_000;
+                        key[n] |= camera && bps[n] == 0;
+                        bps[n] = if camera {
+                            t.saturating_sub(32_000).min(wants)
+                        } else {
+                            0
+                        };
+                        told[n].push((i / 50, *t / 1_000));
+                    }
                     CallEvent::KeyframeWanted { .. } => key[n] = true,
                     _ => {}
                 }
             }
             let mut media = vec![(CodecClass::Opaque, vec![7; 80])];
-            if picture_due {
+            if picture_due && bps[n] > 0 {
                 // A picture that stands alone is six times as large, and comes every ten
                 // seconds and when it is asked for.
                 let alone = std::mem::take(&mut key[n]) || nth % (per_s * 10) == 0;
@@ -3430,7 +3442,7 @@ async fn who_passes_on_for_all_says_how_large_a_picture_may_be() {
         }
     }
     let sizes = made.map(|b| b / seconds / 1_000);
-    println!("{table}kbit/s made: {sizes:?}\n{counts:?}");
+    println!("{table}kbit/s made: {sizes:?}\ntold, second and kbit/s: {told:?}\n{counts:?}");
     assert!(
         least.0 >= 98 && least.1 >= 90,
         "{table}{sizes:?} {counts:?}"

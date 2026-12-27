@@ -20,9 +20,20 @@ pub const HEARD_FOR_MS: u64 = 5_000;
 /// Nobody is told to make a picture smaller than this (bit/s). What does not fit then is
 /// for the tree to leave out.
 pub const LEAST_BPS: u64 = 50_000;
-/// Said at once where it moved this far down or up.
+/// Said where it moved this far down or up. The fall is small: an encoder that is a
+/// little over the line for seconds fills it, and half a second of pictures is lost for
+/// it in the end.
 const FALL: f64 = 0.03;
 const RISE: f64 = 0.10;
+/// A higher target is told after it held this long (ms), and at most twice the last at a
+/// time. A camera that is switched on at every short rise is off again at the next fall.
+pub const RISES_AFTER_MS: u64 = 5_000;
+/// The least target with a picture in it, sound and picture together (bit/s).
+pub const LEAST_TARGET_BPS: u64 = 100_000;
+/// What is told where not even that fits: the voice alone.
+pub const VOICE_ALONE_BPS: u64 = 50_000;
+/// It is told once there was no more room for this long (ms).
+pub const ALONE_AFTER_MS: u64 = 3_000;
 /// A stream that sends this much less than it may is as large as it wants to be.
 const CONTENT: f64 = 0.8;
 
@@ -45,6 +56,9 @@ pub struct Shares {
     streams: BTreeMap<StreamId, Passed>,
     sound_bits: u64,
     sound_bps: f64,
+    /// The own sound as the app made it, once.
+    own_sound_bits: u64,
+    own_sound_bps: f64,
 }
 
 /// To tell the source of a stream: no larger than this; `u64::MAX` lifts it.
@@ -65,6 +79,16 @@ impl Shares {
     /// Sound went out, own or passed on: `bits` for all its copies.
     pub fn sound(&mut self, bits: u64) {
         self.sound_bits += bits;
+    }
+
+    /// The app made `bits` of sound.
+    pub fn own_sound(&mut self, bits: u64) {
+        self.own_sound_bits += bits;
+    }
+
+    /// The own sound (bit/s), as the app makes it.
+    pub fn own_sound_bps(&self) -> f64 {
+        self.own_sound_bps
     }
 
     /// One it is passed on to has no room for more than `bps`.
@@ -95,6 +119,7 @@ impl Shares {
         let per_s = |bits: u64| bits as f64 * 1_000.0 / ms as f64;
         self.since_ms = now_ms;
         self.sound_bps = per_s(std::mem::take(&mut self.sound_bits));
+        self.own_sound_bps = per_s(std::mem::take(&mut self.own_sound_bits));
         for s in self.streams.values_mut() {
             s.bps = per_s(std::mem::take(&mut s.bits));
             s.heard
@@ -214,6 +239,73 @@ impl Told {
     }
 }
 
+/// What the encoder is told: a lower target at once, a higher one after it held, and
+/// where no picture fits for a while that there is room for the voice alone.
+#[derive(Debug, Default)]
+pub struct Steady {
+    told: Option<u64>,
+    /// Since when there is no room for a picture.
+    short: Option<u64>,
+    /// Since when it could be higher, and the least it was since.
+    rising: Option<(u64, u64)>,
+}
+
+impl Steady {
+    /// What was told last; `None`: no limit.
+    pub fn told(&self) -> Option<u64> {
+        self.told
+    }
+
+    /// There is room for `room` bit/s of sound and picture now (`None`: no limit). What to
+    /// tell, if anything: `u64::MAX` lifts it.
+    #[allow(clippy::cast_precision_loss)] // rates far below 2^52
+    pub fn next(&mut self, now_ms: u64, room: Option<u64>) -> Option<u64> {
+        let target = match room {
+            Some(bps) if bps < LEAST_TARGET_BPS => {
+                let since = *self.short.get_or_insert(now_ms);
+                // A camera that is off stays off at a short rise.
+                let off = self.told == Some(VOICE_ALONE_BPS);
+                if off || now_ms.saturating_sub(since) >= ALONE_AFTER_MS {
+                    VOICE_ALONE_BPS
+                } else {
+                    LEAST_TARGET_BPS
+                }
+            }
+            _ => {
+                self.short = None;
+                room.unwrap_or(u64::MAX)
+            }
+        };
+        let Some(last) = self.told else {
+            self.told = Some(target).filter(|t| *t != u64::MAX);
+            return self.told;
+        };
+        let (t, l) = (target as f64, last as f64);
+        if t < l * (1.0 - FALL) {
+            (self.told, self.rising) = (Some(target), None);
+            return Some(target);
+        }
+        if t <= l * (1.0 + RISE) {
+            self.rising = None;
+            return None;
+        }
+        let (since, lowest) = self.rising.get_or_insert((now_ms, target));
+        *lowest = (*lowest).min(target);
+        if now_ms.saturating_sub(*since) < RISES_AFTER_MS {
+            return None;
+        }
+        let lowest = *lowest;
+        self.rising = None;
+        if lowest == u64::MAX {
+            self.told = None;
+            return Some(u64::MAX);
+        }
+        let next = lowest.min(last.saturating_mul(2));
+        self.told = Some(next);
+        Some(next)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +372,74 @@ mod tests {
         assert_eq!(s.to_say(now, Some(fair), 0.8), vec![say(A, 1_120_000)]);
         assert_eq!(s.to_say(now, None, 0.8), vec![say(A, u64::MAX)]);
         assert_eq!(s.to_say(now, None, 0.8), vec![]);
+    }
+
+    /// A lower target is told at once. A higher one is told after it held for five
+    /// seconds, the least it was in them, and at most twice the last.
+    ///
+    /// Would catch: a camera that comes and goes with every short rise.
+    #[test]
+    fn a_target_falls_at_once_and_rises_when_it_held() {
+        let mut s = Steady::default();
+        assert_eq!(s.next(0, None), None, "never limited: nothing to say");
+        assert_eq!(s.next(100, Some(300_000)), Some(300_000));
+        assert_eq!(s.next(200, Some(295_000)), None);
+        assert_eq!(s.next(300, Some(100_000)), Some(100_000));
+        // Up and down again within the time: nothing is told.
+        for at in (400..20_000).step_by(100) {
+            let up = at / 1_000 % 3 != 0;
+            let told = s.next(at, Some(if up { 400_000 } else { 100_000 }));
+            assert_eq!(told, None, "at {at}");
+        }
+        assert_eq!(s.next(20_000, Some(100_000)), None);
+        // It holds: in two steps.
+        let mut told = Vec::new();
+        for at in (30_000..42_000).step_by(100) {
+            let bps = if at == 31_000 { 180_000 } else { 400_000 };
+            told.extend(s.next(at, Some(bps)).map(|b| (at, b)));
+        }
+        assert_eq!(told, vec![(35_000, 180_000), (40_100, 360_000)]);
+        assert_eq!(s.next(42_000, Some(360_000)), None);
+        // No limit any more: the same wait, then all of it.
+        let mut told = Vec::new();
+        for at in (50_000..60_000).step_by(100) {
+            told.extend(s.next(at, None).map(|b| (at, b)));
+        }
+        assert_eq!(told, vec![(55_000, u64::MAX)]);
+        assert_eq!(s.told(), None);
+        assert_eq!(s.next(70_000, Some(50_000)), Some(LEAST_TARGET_BPS));
+    }
+
+    /// Where no picture fits the camera is told so after three seconds, and to come back
+    /// once one fitted for five.
+    ///
+    /// Would catch: a picture sent into a line that can't carry it, for as long as the
+    /// call lasts; a camera switched off by a short dip.
+    #[test]
+    fn where_no_picture_fits_the_voice_alone_is_told() {
+        let mut s = Steady::default();
+        assert_eq!(s.next(0, Some(200_000)), Some(200_000));
+        let mut told = Vec::new();
+        for at in (1_000..40_000).step_by(100) {
+            let room = match at {
+                // Better for a moment, and then for good.
+                21_000..22_000 | 24_000.. => 300_000,
+                // A dip of two seconds, then one that stays.
+                1_000..3_000 | 10_000..24_000 => 40_000,
+                _ => 200_000,
+            };
+            told.extend(s.next(at, Some(room)).map(|b| (at, b)));
+        }
+        let want = [
+            (1_000, LEAST_TARGET_BPS),
+            (8_000, 200_000),
+            (10_000, LEAST_TARGET_BPS),
+            (13_000, VOICE_ALONE_BPS),
+            (29_000, LEAST_TARGET_BPS),
+            (34_100, 200_000),
+            (39_200, 300_000),
+        ];
+        assert_eq!(told, want);
     }
 
     /// What somebody further down has no room for is passed up, the smallest of all.

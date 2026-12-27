@@ -47,7 +47,7 @@ use super::auth::{
     EndStatement, Framing, MemberAnswer, Profile, SignedEnd, StreamKeyBinding, StreamKind,
     BINDING_REANNOUNCE_MS, FINAL_SEQ_NONE,
 };
-use super::fair::{Say, Shares, Told};
+use super::fair::{Say, Shares, Steady, Told, LEAST_TARGET_BPS};
 use super::fragment::max_frame_len;
 use super::inner::HopKey;
 use super::keys::CallKeys;
@@ -88,11 +88,6 @@ pub const ATTENDEE_LOST_AFTER_MS: u64 = 5_000;
 /// How long with no link to anyone, while others attend, before the call is
 /// reported stranded.
 pub const STRANDED_AFTER_MS: u64 = 5_000;
-/// The least rise in the budget's media rate that is reported as a new target.
-pub const TARGET_BITRATE_STEP: f64 = 0.10;
-/// The least fall that is: an encoder that is a little over the line for seconds fills
-/// it, and half a second of pictures is lost for it in the end.
-pub const TARGET_BITRATE_FALL: f64 = 0.03;
 /// How long after a signed end the truncation verdict is taken: the reorder
 /// window's ceiling.
 pub const END_VERDICT_AFTER_MS: u64 = super::recv::REORDER_WINDOW_MAX_MS;
@@ -543,10 +538,13 @@ pub enum CallEvent {
         /// The own stream.
         stream: StreamId,
     },
-    /// The node budget leaves media this rate: the target of all this node's app
-    /// encodes, sound and pictures together. What the node passes on for others is
-    /// taken off, and the rest is divided by the copies it sends of its own. There is
-    /// none until the line first backs up, and until then the encoder is free.
+    /// The target of all this node's app encodes, sound and pictures together: a fair
+    /// share for each copy on its own line and on the lines of those who pass it on, the
+    /// narrowest of them. A lower one is told at once, a higher one after it held for five
+    /// seconds, and at most twice the last. The least with a picture in it is 100 kbit/s;
+    /// where this node's line has not even had that for three seconds it is 50, which
+    /// means the voice alone. There is none until a line first backs up, and until then
+    /// the encoder is free.
     TargetBitrate {
         /// Bits per second; `u64::MAX` once there is no limit any more.
         bps: u64,
@@ -995,7 +993,7 @@ pub struct CallCore {
     next_announce_ms: u64,
     stranded_since: Option<u64>,
     stranded_reported: bool,
-    last_target_bps: Option<u64>,
+    target: Steady,
     counts: BTreeMap<&'static str, u64>,
     legs: BTreeMap<MemberIx, LegRec>,
     stream_meta: BTreeMap<StreamId, StreamMeta>,
@@ -1075,7 +1073,7 @@ impl CallCore {
             next_announce_ms: BINDING_REANNOUNCE_MS,
             stranded_since: None,
             stranded_reported: false,
-            last_target_bps: None,
+            target: Steady::default(),
             counts: BTreeMap::new(),
             legs: BTreeMap::new(),
             stream_meta: BTreeMap::new(),
@@ -1731,7 +1729,7 @@ impl CallCore {
 
     /// The last encoder target the budget gave.
     pub fn last_target_bps(&self) -> Option<u64> {
-        self.last_target_bps
+        self.target.told()
     }
 
     /// The epoch this node's own streams are sealed at now.
@@ -1838,6 +1836,8 @@ impl CallCore {
                     } else {
                         let bits = 8 * wire_bytes(bytes.len()) as u64;
                         self.shares.sound(bits * to.len() as u64);
+                        let made = bytes.len().saturating_sub(CHUNK_OVERHEAD);
+                        self.shares.own_sound(8 * made as u64);
                     }
                     for m in to {
                         self.pace_to(m, &bytes, class, deadline_ms, out);
@@ -2054,8 +2054,14 @@ impl CallCore {
             .copies_ms
             .is_some_and(|at| now_ms.saturating_sub(at) < PASSED_OVER_MS);
         let copies = if own { self.copies } else { 0 };
+        // A camera that is off would come back to all who hear this node.
+        let back = || {
+            let of = self.tree.own_children();
+            of.iter().filter(|(_, r)| *r == Role::Primary).count()
+        };
+        let mine = if own { copies } else { back() };
         let of = |own| self.shares.fair_bps(m, own);
-        Some((of(copies.max(1)), of(copies)))
+        Some((of(mine.max(1)), of(copies)))
     }
 
     /// Tell the encoder, and those whose pictures are passed on here, what fits. Of its
@@ -2083,21 +2089,16 @@ impl CallCore {
             }
         }
         let own = fair.map(|(f, _)| (f * self.media_share) as u64);
-        let least = own.into_iter().chain(self.told.least(now_ms)).min();
-        let Some(bps) = least else {
-            // The limit is gone, and nothing else would say so: a call that had
-            // to go down once would stay there.
-            if self.last_target_bps.take().is_some() {
-                out.push(CoreOut::Event(CallEvent::TargetBitrate { bps: u64::MAX }));
-            }
-            return;
-        };
-        let moved = self.last_target_bps.is_none_or(|l| {
-            let (a, b) = (bps as f64, l as f64);
-            a > b * (1.0 + TARGET_BITRATE_STEP) || a < b * (1.0 - TARGET_BITRATE_FALL)
-        });
-        if moved {
-            self.last_target_bps = Some(bps);
+        let picture = own.into_iter().chain(self.told.least(now_ms)).min();
+        // Sound and picture together, as the event has it. That no picture fits at all is
+        // for the own line alone to say: who passes it on says 50 kbit/s at the least, and
+        // so with the sound no less than the least target. One member can't switch
+        // another's camera off for everybody.
+        let sound = self.shares.own_sound_bps() as u64;
+        let room = picture.map(|p| p.saturating_add(sound));
+        let short = own.is_some_and(|p| p.saturating_add(sound) < LEAST_TARGET_BPS);
+        let room = room.map(|r| if short { r } else { r.max(LEAST_TARGET_BPS) });
+        if let Some(bps) = self.target.next(now_ms, room) {
             out.push(CoreOut::Event(CallEvent::TargetBitrate { bps }));
         }
     }

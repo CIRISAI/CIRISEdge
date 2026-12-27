@@ -17,6 +17,11 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   shown. Every copy has the same share now, and the publisher goes by the narrowest line on the way. An older
   node drops the message unread. Counters: `call_picture_room_said`, `call_picture_room_heard`,
   `call_picture_room_not_taken`.
+- **The encoder's target no longer jumps** (#1265). It moved up to twice a second, down to 0 and up again, and a
+  camera that goes by it came and went. A lower `CallEvent::TargetBitrate` is told at once, a higher one after it
+  held for five seconds, and at most twice the last. The least with a picture is 100 kbit/s, sound included. Where
+  this node's own line had no room for that for three seconds it is 50, which means the voice alone; one who
+  passes the pictures on can't bring anybody's target below 100.
 - What does not go out because this node's own picture is too much is told to the encoder, not to the tree, which
   threw listeners out for it. Counter: `call_drop_own_gives`.
 
