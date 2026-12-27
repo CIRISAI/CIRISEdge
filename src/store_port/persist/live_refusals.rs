@@ -53,6 +53,28 @@ async fn asked(from: &MeshHandle, n: &RealNode, wait: Duration) -> Result<Status
 /// blocks a person; the request comes from the node that person owns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn persist_adapter_a_blocked_persons_node_gets_no_answer_until_the_block_is_withdrawn() {
+    // This is about the block. How many requests a key may make is another matter, and one
+    // that is asked again on a second link counts again.
+    Box::pin(a_block_and_its_end(1_000, false, |after| {
+        assert_eq!(after, Ok(Status::Ok), "the block is withdrawn");
+    }))
+    .await;
+}
+
+/// Would catch a person whose block was taken back and who still hears nothing: what they
+/// asked for meanwhile used up what their key may ask, and the door turned them away
+/// without a word, as if they were blocked (#1269).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persist_adapter_after_a_block_the_door_says_that_it_was_too_much() {
+    Box::pin(a_block_and_its_end(8, true, |after| {
+        assert!(after.is_ok() && after != Ok(Status::Ok), "{after:?}");
+    }))
+    .await;
+}
+
+/// The node takes `per_window` requests of one key in a window, and with `all` as many are
+/// made while the block holds. `then` sees what a request gets once it is withdrawn.
+async fn a_block_and_its_end(per_window: u32, all: bool, then: impl Fn(Result<Status, String>)) {
     let n = real_node(0x51).await;
     let (u, a, other) = (
         real_node_as(0x53, "user").await,
@@ -75,6 +97,8 @@ async fn persist_adapter_a_blocked_persons_node_gets_no_answer_until_the_block_i
     let net = MemNet::new(41);
     let mut cn = mesh_config(&n, layer_of(&net, &n), vec![]);
     cn.verifier = Arc::new(TakenAs(a.record.clone(), a.key.clone()));
+    cn.request_door.per_key_per_window = per_window;
+    cn.request_door.per_link_per_window = 1_000;
     let mut ca = mesh_config(&a, layer_of(&net, &a), vec![n.dest]);
     ca.signer = Arc::new(Unsigned);
     let mn = Mesh::start(cn)
@@ -111,15 +135,35 @@ async fn persist_adapter_a_blocked_persons_node_gets_no_answer_until_the_block_i
     assert_eq!(direct.expect("an answer"), MayShow::No);
     let during = asked(&ma, &n, Duration::from_secs(2)).await;
     assert!(during.is_err(), "blocked, and answered: {during:?}");
-    let dropped = mn.metrics_totals();
-    assert!(dropped.get("mesh_request_refused_peer").copied() >= Some(1));
+    let dropped = || {
+        let of = mn.metrics_totals();
+        of.contains_key("mesh_request_refused_peer")
+    };
+    // On a busy machine the first may not have come when the asker gives up.
+    for _ in 0..10 {
+        if dropped() {
+            break;
+        }
+        let more = asked(&ma, &n, Duration::from_secs(2)).await;
+        assert!(more.is_err(), "blocked, and answered: {more:?}");
+    }
+    assert!(dropped());
+    let turned_away = || mn.metrics_totals().contains_key("mesh_request_rate_key");
+    for _ in 0..if all { 50 } else { 0 } {
+        if turned_away() {
+            break;
+        }
+        let more = asked(&ma, &n, Duration::from_millis(300)).await;
+        assert!(more.is_err(), "blocked, and answered: {more:?}");
+    }
+    assert_eq!(turned_away(), all);
 
     let lift = claim_withdraw(&pen, &block, None, at + 1).unwrap();
     let lift = n.store.engine.sign_draft(&lift).await.unwrap();
     keep(&n.store, &lift).await;
     assert_eq!(refused(&a.key).await, Refuses::No);
     let after = asked(&ma, &n, Duration::from_secs(20)).await;
-    assert_eq!(after, Ok(Status::Ok), "the block is withdrawn");
+    then(after);
     ma.shutdown(Duration::from_secs(2)).await;
     mn.shutdown(Duration::from_secs(2)).await;
 }

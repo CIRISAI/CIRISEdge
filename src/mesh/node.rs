@@ -799,10 +799,11 @@ struct LinkInfo {
     /// Where the far end's replication session was first heard on it (its
     /// policy kept the link), in [`Inner::link_order`].
     far_kept_at: Option<u64>,
-    /// The last request looked at on it was one of a peer this node refuses:
+    /// The last request looked at on it was one of this peer, which this node refuses, as
+    /// it was when last looked at (ms):
     /// what the request door answers by itself (`Busy`, an answer kept) is not
     /// sent either.
-    refused: bool,
+    refused: Option<(PeerRef, u64)>,
 }
 
 /// A person fetch for one (target, identity): under way, or done at a time.
@@ -5077,7 +5078,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
             initiator,
             keyed_at: 0,
             far_kept_at: None,
-            refused: false,
+            refused: None,
         },
     );
     sh.bump_links();
@@ -5437,7 +5438,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                 initiator,
                 keyed_at,
                 far_kept_at: None,
-                refused: false,
+                refused: None,
             },
         );
     }
@@ -6699,7 +6700,12 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
     withdraw_replaced(sh, link, replaced, stale);
     let bulk = matches!(frame, Frame::Request { kind, .. } if *kind == BULK_STATEMENT_KIND);
     // A peer this node refuses hears nothing (`request_of_refused`).
-    let silent = !bulk && sh.lock().links.get(&link).is_some_and(|i| i.refused);
+    let silent = !bulk
+        && sh
+            .lock()
+            .links
+            .get(&link)
+            .is_some_and(|i| i.refused.is_some());
     match decision {
         RequestDecision::Refused { token, respond } => {
             // The first request from a key the door has not admitted yet waits
@@ -6711,8 +6717,10 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
             } else {
                 sh.rec.refused(token, sh.scope_of(link));
             }
-            if let Some(f) = respond.filter(|_| !silent) {
-                send_on(sh, link, f);
+            match respond {
+                Some(f) if silent => tell_unless_refused(sh, link, f),
+                Some(f) => send_on(sh, link, f),
+                None => {}
             }
         }
         RequestDecision::AnswerAgain { .. } if silent => {
@@ -6876,21 +6884,60 @@ async fn refuses(sh: &Shared, peer: &PeerRef) -> bool {
 /// request on it is found to be nobody's this node refuses.
 async fn request_of_refused(sh: &Shared, req: &IncomingRequest) -> bool {
     let signer = PeerRef::new(&req.sender_key_id);
-    let refused = refuses(sh, &signer).await
-        || match &req.peer {
-            Some(p) if *p != signer => refuses(sh, p).await,
-            _ => false,
-        };
+    let refused = if refuses(sh, &signer).await {
+        Some(signer)
+    } else {
+        match &req.peer {
+            Some(p) if *p != signer && refuses(sh, p).await => Some(p.clone()),
+            _ => None,
+        }
+    };
+    let (is, now) = (refused.is_some(), sh.clock.now_ms());
     let mut g = sh.lock();
     if let Some(i) = g.links.get_mut(&req.link) {
-        i.refused = refused;
+        i.refused = refused.map(|who| (who, now));
     }
-    if refused {
+    if is {
         g.door.release(&req.request_id);
         drop(g);
         sh.rec.count(TOKEN_REQUEST_REFUSED_PEER, Scope::Node);
     }
-    refused
+    is
+}
+
+/// So often at most (ms) it is looked again whether a peer is still refused: each time
+/// reads the store, and it is they who say how often they ask.
+const REFUSED_LOOK_AGAIN_MS: u64 = 5_000;
+
+/// The door turned a request away on a link that a refused peer asked on when it was last
+/// looked at. It is looked at again: the owner may have taken the block back since, and a
+/// request that never gets to a handler would not find out. Only then the far end is told
+/// (#1269).
+fn tell_unless_refused(sh: &Arc<Shared>, link: LinkHandle, f: Frame) {
+    let now = sh.clock.now_ms();
+    let who = {
+        let mut g = sh.lock();
+        let noted = g.links.get_mut(&link).and_then(|i| i.refused.as_mut());
+        let due = noted.filter(|(_, at)| now.saturating_sub(*at) >= REFUSED_LOOK_AGAIN_MS);
+        let Some((who, at)) = due else { return };
+        *at = now;
+        who.clone()
+    };
+    let sh2 = Arc::clone(sh);
+    sh.spawn(async move {
+        if refuses(&sh2, &who).await {
+            return;
+        }
+        // Unless another was refused meanwhile.
+        let cleared = {
+            let mut g = sh2.lock();
+            let i = g.links.get_mut(&link);
+            i.and_then(|i| i.refused.take_if(|(w, _)| *w == who))
+        };
+        if cleared.is_some() {
+            send_on(&sh2, link, f);
+        }
+    });
 }
 
 /// Hand a delivered request to its handler, and answer it.
