@@ -41,8 +41,8 @@ struct Call {
     nodes: (RealNode, RealNode, RealNode),
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn device(
+/// A device's runtime over the store, seated in the room.
+async fn runtime(
     store: &Arc<dyn StorePort>,
     group: &str,
     key: &RoomKey,
@@ -50,8 +50,7 @@ async fn device(
     seated_at: RowId,
     secret: XWingSecretKey,
     roster_head: RowId,
-    opens: bool,
-) -> Device {
+) -> (MlsWire, Arc<XWingSecretKey>) {
     let secret = Arc::new(secret);
     let cfg = MlsWireConfig::with_store_door(Arc::clone(store), Arc::new(now_ms), Arc::new(|_| {}));
     let wire = MlsWire::open(
@@ -91,6 +90,21 @@ async fn device(
     .await
     .expect("the roster head is told");
     wire.on_tick(0, now_ms()).await;
+    (wire, secret)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn device(
+    store: &Arc<dyn StorePort>,
+    group: &str,
+    key: &RoomKey,
+    voice: &str,
+    seated_at: RowId,
+    secret: XWingSecretKey,
+    roster_head: RowId,
+    opens: bool,
+) -> Device {
+    let (wire, secret) = runtime(store, group, key, voice, seated_at, secret, roster_head).await;
     let view = if opens {
         wire.start_call_group(group, CALL, now_ms()).await
     } else {
@@ -559,4 +573,65 @@ async fn voice_key_a_member_admitted_while_another_leaves_hears_the_call() {
         newcomer.wire.on_tick(now, now_ms()).await;
     }
     one_key(&[&alice, &newcomer], &[&va, &vd]);
+}
+
+/// One call after another in one chat, each to its end: no call asks the store which
+/// KeyPackages the calls before it used up, and the rest of what it asks does not grow.
+/// Each such question reads all the MLS rows held.
+///
+/// Would catch: a call that gets slower with every call its chat has had.
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_key_a_call_asks_no_more_for_the_calls_before_it() {
+    let seeds = [0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58];
+    let Seated { s, .. } = Box::pin(seated(seeds, false)).await;
+    let store: Arc<dyn StorePort> = s.na.store.clone();
+    let head = RowId(s.roster_head.0);
+    let (va, vb, group) = (s.va, s.vb, s.group);
+    let (alice, _) = runtime(&store, &group, &s.ra, &va, RowId(s.head_a.0), s.xa, head).await;
+    let at = RowId(s.head_bob.0);
+    let (bob, _) = runtime(&store, &group, &s.rbob, &vb, at, s.xbob, head).await;
+    let calls = std::env::var("CALLS").map_or(8, |n| n.parse().expect("a number"));
+    let mut asked = Vec::new();
+    let mut now = 1;
+    for n in 0..calls {
+        let call = CallId([n; 32]);
+        s.na.store.mls_asked.lock().unwrap().clear();
+        let began = std::time::Instant::now();
+        let a = alice.start_call_group(&group, call, now_ms()).await;
+        let b = bob.enter_call(&group, call, now_ms()).await;
+        let (a, b) = (a.expect("opened"), b.expect("waiting for a Welcome"));
+        let added = alice.call_add(&group, &call, &vb, &vb, now).await;
+        added.expect("asked for");
+        let in_it = |v: &View| {
+            let v = v.borrow();
+            v.state == CallGroupState::In && v.leaves.len() == 2
+        };
+        let until = now + 60_000;
+        while !(in_it(&a) && in_it(&b)) {
+            assert!(
+                now < until,
+                "call {n}: {:?} {:?}",
+                alice.counts(),
+                bob.counts()
+            );
+            now += 250;
+            alice.on_tick(now, now_ms()).await;
+            bob.on_tick(now, now_ms()).await;
+        }
+        let took = began.elapsed().as_millis();
+        alice.leave_call(&group, &call).await;
+        bob.leave_call(&group, &call).await;
+        now += 5_000;
+        alice.on_tick(now, now_ms()).await;
+        bob.on_tick(now, now_ms()).await;
+        let by = s.na.store.mls_asked.lock().unwrap().clone();
+        let all: u64 = by.values().sum();
+        println!("call {n}: {took} ms, {all} questions: {by:?}");
+        assert_eq!(by.get("mls_key_package_spent"), None, "call {n}: {by:?}");
+        asked.push(all);
+    }
+    // A call may take one round more than another: the shortest of each half.
+    let (early, late) = asked.split_at(asked.len() / 2);
+    let (early, late) = (early.iter().min(), late.iter().min());
+    assert!(late <= early, "a later call asks more: {asked:?}");
 }

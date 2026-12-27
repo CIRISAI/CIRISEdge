@@ -918,6 +918,54 @@ async fn persist_adapter_the_interim_reads_list_by_group_and_by_spend() {
     );
 }
 
+/// Which packages of a device are unspent is a question to the engine only where a
+/// Commit cites each of them: one no Commit cites is unspent, whatever the calls
+/// before it used up.
+///
+/// Would catch: a question per package of every call a room has had; a cited package
+/// offered beside a free one, or one a standing Commit spent offered at all.
+#[tokio::test]
+async fn persist_adapter_a_free_package_is_found_without_asking_what_is_spent() {
+    let w = world(0x7c).await;
+    let (store, member) = (&w.p.store, w.c.key.clone());
+    let both = vec![w.a.key.clone(), w.c.key.clone()];
+    let (mut used, mut trees) = (Vec::new(), Vec::new());
+    for n in 1..=3u8 {
+        let kp = w.key_package(&w.sc, &[n]).await;
+        let call = GroupRef::Call {
+            room: w.text.clone(),
+            call: CallId([n; 32]),
+        };
+        let m = mls_commits(&call, 1).await;
+        let c = w.commit(&w.sa, &call, &m[0], None, vec![], vec![kp]).await;
+        used.push(kp);
+        trees.push((c, both.clone()));
+    }
+    let unspent = |trees: &[(RowId, Vec<String>)]| {
+        let (st, member, text) = (state(trees, &w.vouches), member.clone(), w.text.clone());
+        async move {
+            store.mls_asked.lock().unwrap().clear();
+            let read = store
+                .mls_unspent_key_packages(&text, &member, MlsTrees::Stated(&st))
+                .await;
+            let MlsRead::Answer(v) = read.unwrap() else {
+                panic!("an answer")
+            };
+            let asked: u64 = store.mls_asked.lock().unwrap().values().sum();
+            let rows: Vec<_> = v.iter().map(|k| (k.row, k.cited)).collect();
+            (rows, asked)
+        }
+    };
+    // Every one is cited: the engine says which of those Commits stand.
+    assert_eq!(unspent(&trees).await, (vec![], 3));
+    // The last call is not this node's: its Commit is not known to stand.
+    assert_eq!(unspent(&trees[..2]).await, (vec![(used[2], true)], 3));
+    let free = w.key_package(&w.sc, b"free").await;
+    for known in [&trees[..], &trees[..2]] {
+        assert_eq!(unspent(known).await, (vec![(free, false)], 0));
+    }
+}
+
 /// Calls that are over cost a read of a running call's group nothing: once their
 /// rows were seen, only the group's own Commit is loaded, after one finished call
 /// and after five.
