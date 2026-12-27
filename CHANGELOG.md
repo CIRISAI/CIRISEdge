@@ -18,7 +18,11 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   and cannot add the owner of such a node by code.
 - **Two who add each other at the same moment** (#1275): where both nodes dialled at once and one link was folded
   into the other, the question for the person's rows was lost, one time in eight on the bench, and the person
-  could not be added until the next try. It is asked on the link that stays.
+  could not be added until the next try. It is asked on the link that stays. And two dials to one node, as an app
+  makes them when it adds somebody, each began their own exchange. They refused each other's parts, began anew
+  until the budget of a minute was spent, and gave up for good: whoever added was told that it is done, and the
+  other never saw it. There is one exchange with each node at a time now, a part that is refused for the moment is
+  asked for again and not all of it, and it is tried on, ever more seldom, for as long as the link is up.
 
 ### Added
 - `MeshHandle::set_announced`: a node can be announced, or no more, while it runs.

@@ -917,6 +917,7 @@ struct Shared {
     me: PeerRef,
     own_shaped_only: bool,
     announced: Arc<super::peer::Announced>,
+    owner_exchanges: std::sync::Mutex<OwnerExchanges>,
     bulk: Arc<BulkBook>,
     bulk_sessions: Mutex<KeptSessions>,
     /// Replication sessions running now: identity lane, bulk lane.
@@ -1418,6 +1419,7 @@ impl Mesh {
             )
         };
         let sh = Arc::new(Shared {
+            owner_exchanges: std::sync::Mutex::default(),
             strangers,
             layer: layer.clone(),
             store: store.clone(),
@@ -4403,12 +4405,159 @@ async fn keep_occurrences(sh: &Shared, occurrences: Vec<Arc<[u8]>>, strangers: O
     }
 }
 
-/// How many times a code dial asks for the owner rows, and the gap.
+/// After so many tries, this far apart, the owner rows count as not got. It is tried on
+/// after that, in gaps that double up to the longest, for as long as the link is up: whoever
+/// added the person was told that it is done.
 const OWNER_ROWS_TRIES: u32 = 5;
 const OWNER_ROWS_GAP_MS: u64 = 2_000;
+const OWNER_ROWS_GAP_MAX_MS: u64 = 10 * 60 * 1_000;
+/// A part that was refused because another request is pending is asked for again this soon,
+const OWNER_ROWS_BUSY_MS: u64 = 400;
+/// one that was over the budget of a minute this soon, seldom enough not to fill it itself,
+const OWNER_ROWS_RATE_MS: u64 = 15_000;
+/// and for so long.
+const OWNER_ROWS_WAITS_MS: u64 = 75_000;
+/// Who has taken this node's own rows is not sent them again for so long.
+const OWNER_ROWS_TOLD: Duration = Duration::from_mins(1);
+
+fn owner_rows_gap(tries: u32) -> u64 {
+    OWNER_ROWS_GAP_MS
+        .saturating_mul(1 << tries.saturating_sub(OWNER_ROWS_TRIES - 1).min(16))
+        .min(OWNER_ROWS_GAP_MAX_MS)
+}
+
+/// The exchanges of owner rows under way, one with each node at a time: two dials to one
+/// node each began their own, the second one's parts were refused while one of the first was
+/// pending, and it began anew until the budget was spent (#1275).
+#[derive(Default)]
+struct OwnerExchanges {
+    busy: std::collections::HashSet<PeerRef>,
+    told: HashMap<PeerRef, tokio::time::Instant>,
+}
+
+/// This task's turn with one node.
+struct OwnerTurn {
+    sh: Arc<Shared>,
+    peer: PeerRef,
+}
+
+impl OwnerTurn {
+    /// Waits for it. `None` once `link` is gone.
+    async fn wait(sh: &Arc<Shared>, link: LinkHandle) -> Option<Self> {
+        loop {
+            let (peer, _) = link_peer(sh, link)?;
+            if sh.owner_exchanges().busy.insert(peer.clone()) {
+                let sh = Arc::clone(sh);
+                return Some(Self { sh, peer });
+            }
+            tokio::time::sleep(Duration::from_millis(OWNER_ROWS_BUSY_MS)).await;
+        }
+    }
+
+    fn has_told(&self) -> bool {
+        let g = self.sh.owner_exchanges();
+        g.told
+            .get(&self.peer)
+            .is_some_and(|at| at.elapsed() < OWNER_ROWS_TOLD)
+    }
+
+    fn told(&self) {
+        let mut g = self.sh.owner_exchanges();
+        g.told.retain(|_, at| at.elapsed() < OWNER_ROWS_TOLD);
+        g.told
+            .insert(self.peer.clone(), tokio::time::Instant::now());
+    }
+}
+
+impl Drop for OwnerTurn {
+    fn drop(&mut self) {
+        self.sh.owner_exchanges().busy.remove(&self.peer);
+    }
+}
+
+impl Shared {
+    fn owner_exchanges(&self) -> std::sync::MutexGuard<'_, OwnerExchanges> {
+        self.owner_exchanges
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Ask `kid` at `dest` for or about one part. A refusal that only says "not now" is waited
+/// out here: begun anew, each try cost the ten requests of a whole exchange.
+async fn ask_owner_rows(
+    me: &MeshHandle,
+    dest: [u8; 16],
+    kid: &[u8; 32],
+    ask: &super::owner_rows::Ask,
+) -> Result<(Status, Vec<u8>), MeshError> {
+    use super::owner_rows as or;
+    use super::request as rq;
+    let payload = or::encode_ask(ask);
+    let timeout = Duration::from_millis(DEFAULT_ASK_TIMEOUT_MS);
+    let mut waited = 0;
+    loop {
+        let answer = me.request(dest, kid, or::OWNER_ROWS_KIND, payload.clone(), timeout);
+        let answer = answer.await;
+        let wait = match &answer {
+            Ok((Status::Refused(t), _)) => match t.as_str() {
+                rq::TOKEN_OWNER_ROWS_KEY_PENDING | rq::TOKEN_OWNER_ROWS_PENDING_FULL => {
+                    OWNER_ROWS_BUSY_MS
+                }
+                rq::TOKEN_OWNER_ROWS_RATE_KEY | rq::TOKEN_OWNER_ROWS_RATE_LINK => {
+                    OWNER_ROWS_RATE_MS
+                }
+                _ => return answer,
+            },
+            _ => return answer,
+        };
+        if waited >= OWNER_ROWS_WAITS_MS {
+            return answer;
+        }
+        waited += wait;
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+}
+
+/// The owner rows of the node `kid` at `dest`, part by part, for who shows that they know
+/// `person`.
+async fn fetch_owner_rows(
+    sh: &Shared,
+    me: &MeshHandle,
+    dest: [u8; 16],
+    kid: &[u8; 32],
+    person: Option<&PeerRef>,
+) -> Option<Vec<u8>> {
+    use super::owner_rows as or;
+    let mut knows = person.and_then(thumbprint_of).map(|person| {
+        let mut nonce = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        or::Knows::of(nonce, &sh.own_kid, kid, &person)
+    });
+    let mut first = ask_owner_rows(me, dest, kid, &or::Ask::Get(0, knows)).await;
+    let older = matches!(&first, Ok((Status::Refused(t), _)) if t == or::REFUSED_BAD_PART);
+    if knows.is_some() && older {
+        // A release before 47.10.1 knows the plain ask alone.
+        knows = None;
+        first = ask_owner_rows(me, dest, kid, &or::Ask::Get(0, None)).await;
+    }
+    let Ok((Status::Ok, first)) = first else {
+        return None;
+    };
+    let (n, mut all) = or::decode_part(&first)?;
+    for i in 1..n {
+        let Ok((Status::Ok, part)) = ask_owner_rows(me, dest, kid, &or::Ask::Get(i, knows)).await
+        else {
+            return None;
+        };
+        let (_, bytes) = or::decode_part(&part).filter(|(m, _)| *m == n)?;
+        all.extend(bytes);
+    }
+    Some(all)
+}
 
 /// The asks that hand over `rows`, part by part. `None` where they are too large for that.
-fn puts_of(rows: &crate::store_port::OwnerRows) -> Option<Vec<Vec<u8>>> {
+fn puts_of(rows: &crate::store_port::OwnerRows) -> Option<Vec<super::owner_rows::Ask>> {
     use super::owner_rows as or;
     let parts = or::parts(&or::encode(
         &rows.key_record,
@@ -4416,14 +4565,14 @@ fn puts_of(rows: &crate::store_port::OwnerRows) -> Option<Vec<Vec<u8>>> {
         &rows.occurrences,
     ))?;
     let n = parts.len();
-    let put = |(i, bytes)| or::encode_ask(&or::Ask::Put { i, n, bytes });
+    let put = |(i, bytes)| or::Ask::Put { i, n, bytes };
     Some(parts.into_iter().enumerate().map(put).collect())
 }
 
 /// A `user`-code dial's owner step (#1104): ask the dialled node for its
 /// owner rows and put them to the code's owner check. A refusal by the check
 /// closes the link (the node is not the code's person's); an answer that
-/// never comes is counted and leaves the link as it is.
+/// does not come is counted and leaves the link as it is, and is asked for again.
 async fn code_owner_rows(sh: Arc<Shared>, link: LinkHandle) {
     use super::owner_rows as or;
     use super::wire::anchor::Verdict as V;
@@ -4433,8 +4582,10 @@ async fn code_owner_rows(sh: Arc<Shared>, link: LinkHandle) {
     };
     // Kept: where another link takes this one's place, the dial moves on to that one.
     let person = sh.anchors.person_of(link);
-    let mut put_done = false;
-    for _ in 0..OWNER_ROWS_TRIES {
+    for tries in 1.. {
+        let Some(turn) = OwnerTurn::wait(&sh, link).await else {
+            return;
+        };
         let Some((peer, dest)) = link_peer(&sh, link) else {
             return;
         };
@@ -4442,70 +4593,33 @@ async fn code_owner_rows(sh: Arc<Shared>, link: LinkHandle) {
             return;
         };
         sh.rec.count(or::TOKEN_ASKED, Scope::Node);
-        let ask = |payload: Vec<u8>| {
-            me.request(
-                dest,
-                &kid,
-                or::OWNER_ROWS_KIND,
-                payload,
-                Duration::from_millis(DEFAULT_ASK_TIMEOUT_MS),
-            )
-        };
         // This node's own owner rows go first, part by part: the dialled
         // person learns who reached it. Once all parts were taken they are
         // not sent again on a later try.
-        let mine = if put_done {
+        let mine = if turn.has_told() {
             None
         } else {
             sh.store.own_owner_rows().await.ok().flatten()
         };
         if let Some(puts) = mine.and_then(|r| puts_of(&r)) {
-            put_done = true;
+            let mut taken = true;
             for put in puts {
-                if !matches!(ask(put).await, Ok((Status::Ok, _))) {
-                    put_done = false;
+                let answer = ask_owner_rows(&me, dest, &kid, &put).await;
+                taken = matches!(answer, Ok((Status::Ok, _)));
+                if !taken {
                     break;
                 }
             }
-        }
-        // Then the dialled node's, part by part.
-        let mut body: Option<Vec<u8>> = None;
-        let mut knows = person.as_ref().and_then(thumbprint_of).map(|person| {
-            let mut nonce = [0u8; 16];
-            rand::rngs::OsRng.fill_bytes(&mut nonce);
-            or::Knows::of(nonce, &sh.own_kid, &kid, &person)
-        });
-        let mut first = ask(or::encode_ask(&or::Ask::Get(0, knows))).await;
-        let older = |a: &Result<(Status, Vec<u8>), MeshError>| matches!(a, Ok((Status::Refused(t), _)) if t == or::REFUSED_BAD_PART);
-        if knows.is_some() && older(&first) {
-            // A release before 47.10.1 knows the plain ask alone.
-            knows = None;
-            first = ask(or::encode_ask(&or::Ask::Get(0, None))).await;
-        }
-        if let Ok((Status::Ok, first)) = first {
-            if let Some((n, mut acc)) = or::decode_part(&first) {
-                let mut ok = true;
-                for i in 1..n {
-                    let part = match ask(or::encode_ask(&or::Ask::Get(i, knows))).await {
-                        Ok((Status::Ok, p)) => or::decode_part(&p),
-                        _ => None,
-                    };
-                    if let Some((m, b)) = part.filter(|(m, _)| *m == n) {
-                        let _ = m;
-                        acc.extend(b);
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    body = Some(acc);
-                }
+            if taken {
+                turn.told();
             }
         }
+        // Then the dialled node's.
+        let body = fetch_owner_rows(&sh, &me, dest, &kid, person.as_ref()).await;
         if let Some(body) = body {
             let Some((record, binding, occurrences)) = or::decode(&body) else {
-                break;
+                sh.rec.count(or::TOKEN_NOT_GOT, Scope::Node);
+                return;
             };
             let verdict = sh
                 .anchors
@@ -4529,9 +4643,12 @@ async fn code_owner_rows(sh: Arc<Shared>, link: LinkHandle) {
             }
             return;
         }
-        tokio::time::sleep(Duration::from_millis(OWNER_ROWS_GAP_MS)).await;
+        drop(turn);
+        if tries == OWNER_ROWS_TRIES {
+            sh.rec.count(or::TOKEN_NOT_GOT, Scope::Node);
+        }
+        tokio::time::sleep(Duration::from_millis(owner_rows_gap(tries))).await;
     }
-    sh.rec.count(or::TOKEN_NOT_GOT, Scope::Node);
 }
 
 /// Answers the bulk statement: this node carries replication on the bulk link.

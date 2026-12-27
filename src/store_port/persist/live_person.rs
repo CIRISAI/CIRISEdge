@@ -774,20 +774,9 @@ async fn persist_adapter_a_stranger_who_dials_learns_no_private_owner() {
     assert!(!linked, "no more strangers");
 }
 
-/// Somebody has P's contact code, and P's node is announced, its binding private. Would
-/// catch a node that keeps the rows from who holds the code: without them the request to
-/// the person can't be sealed, and nobody could add them. And a code dial that forgets to
-/// ask where both nodes dialled at once and the other link stays, as in one run of eight.
-#[tokio::test]
-async fn persist_adapter_the_code_of_a_person_brings_their_rows_from_an_announced_node() {
+/// The contact code of `p`, whose node is `a`.
+fn user_code_of(p: &RealNode, a: &RealNode) -> crate::store_port::ContactCode {
     use ciris_verify_core::edition2::fedcode::{EmbeddedNode, Endpoint, FedCodeE2};
-    let net = crate::mesh::link::mem::MemNet::new(0x5e2f);
-    let p = real_node_as(0x98, "user").await;
-    let (a, b) = (real_node(0x99).await, real_node(0x9b).await);
-    keep(&a.store, &p.record).await;
-    bind_at(&a.store, &p, &a, &BindingScope::SelfScope).await;
-    let ma = on_the_net(&net, &a, true, vec![]).await;
-    let mb = on_the_net(&net, &b, false, vec![]).await;
     let mut transport_identity = [0u8; 64];
     transport_identity[..32].copy_from_slice(&a.seed);
     transport_identity[32..].copy_from_slice(&[a.seed[0].wrapping_add(1); 32]);
@@ -800,7 +789,89 @@ async fn persist_adapter_the_code_of_a_person_brings_their_rows_from_an_announce
         endpoint,
     };
     let code = FedCodeE2::user(p.kid, vec![node]).encode().unwrap();
-    let code = crate::store_port::ContactCode::new(code.as_bytes());
+    crate::store_port::ContactCode::new(code.as_bytes())
+}
+
+/// Four private people add each other in the same moment, and the app dials each code twice.
+/// Would catch: two exchanges with one node that refuse each other's parts, begin anew each
+/// time until the budget of a minute is spent, and then give up for good; whoever added was
+/// told that it is done, and the other never sees it (#1275).
+#[tokio::test]
+async fn persist_adapter_four_private_people_who_add_each_other_at_once_all_find_each_other() {
+    let net = crate::mesh::link::mem::MemNet::new(0x5e3f);
+    let mut all = Vec::new();
+    for n in 0..4u8 {
+        let p = real_node_as(0xa0 + 4 * n, "user").await;
+        let a = real_node(0xa2 + 4 * n).await;
+        keep(&a.store, &p.record).await;
+        bind_at(&a.store, &p, &a, &BindingScope::SelfScope).await;
+        let mesh = on_the_net(&net, &a, true, vec![]).await;
+        all.push((p, a, mesh));
+    }
+    for _ in 0..2 {
+        for (i, (_, _, mesh)) in all.iter().enumerate() {
+            for (_, (p, a, _)) in all.iter().enumerate().filter(|(j, _)| *j != i) {
+                mesh.dial_contact_code(&user_code_of(p, a))
+                    .await
+                    .expect("dialled");
+            }
+        }
+    }
+    let knows = async |at: &RealNode, node: &RealNode| {
+        let dir = at.store.engine.federation_directory();
+        let heads = ciris_persist::ask::seats::owner_heads(dir.as_ref(), &node.key).await;
+        heads.is_ok_and(|h| h.head.is_some())
+    };
+    let began = std::time::Instant::now();
+    let found = async || {
+        let mut n = 0;
+        for (_, at, _) in &all {
+            for (_, node, _) in all.iter().filter(|(_, a, _)| a.key != at.key) {
+                n += usize::from(knows(at, node).await);
+            }
+        }
+        n
+    };
+    let every = within(60, async || found().await == 12).await;
+    let counts: Vec<_> = all
+        .iter()
+        .map(|(_, _, m)| {
+            let mut c = m.metrics_totals();
+            c.retain(|k, _| k.contains("owner_rows"));
+            c
+        })
+        .collect();
+    println!(
+        "{} of 12 after {:?}: {counts:?}",
+        found().await,
+        began.elapsed()
+    );
+    assert!(every, "{} of 12: {counts:?}", found().await);
+    // Each node had refused 8 to 24 parts by then, where the dials got in each other's way.
+    for c in &counts {
+        for refused in [
+            crate::mesh::request::TOKEN_OWNER_ROWS_KEY_PENDING,
+            crate::mesh::request::TOKEN_OWNER_ROWS_RATE_KEY,
+        ] {
+            assert!(!c.contains_key(refused), "{counts:?}");
+        }
+    }
+}
+
+/// Somebody has P's contact code, and P's node is announced, its binding private. Would
+/// catch a node that keeps the rows from who holds the code: without them the request to
+/// the person can't be sealed, and nobody could add them. And a code dial that forgets to
+/// ask where both nodes dialled at once and the other link stays, as in one run of eight.
+#[tokio::test]
+async fn persist_adapter_the_code_of_a_person_brings_their_rows_from_an_announced_node() {
+    let net = crate::mesh::link::mem::MemNet::new(0x5e2f);
+    let p = real_node_as(0x98, "user").await;
+    let (a, b) = (real_node(0x99).await, real_node(0x9b).await);
+    keep(&a.store, &p.record).await;
+    bind_at(&a.store, &p, &a, &BindingScope::SelfScope).await;
+    let ma = on_the_net(&net, &a, true, vec![]).await;
+    let mb = on_the_net(&net, &b, false, vec![]).await;
+    let code = user_code_of(&p, &a);
     mb.dial_contact_code(&code).await.expect("dialled");
     let dir = b.store.engine.federation_directory();
     let bound = async || {
