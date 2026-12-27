@@ -1185,15 +1185,49 @@ pub(super) async fn real_node_with_an_agent(
         .register_self_federation_key("agent", None, None)
         .await
         .expect("the agent's key record");
+    (node_beside(live, node_byte).await, agent)
+}
+
+/// [`real_node`] on a further device of `person`, as an app has it: the store is opened by
+/// the device's key, of `device_byte`, and the mesh runs on a node beside it. With it the
+/// device's engine and its key record, which names the person and is not held yet.
+pub(super) async fn real_node_with_a_device(
+    device_byte: u8,
+    node_byte: u8,
+    person: &str,
+) -> (RealNode, Arc<Engine>, Vec<u8>) {
+    use ciris_persist::ask::produce::{key_record, KeyRecord};
+    use ciris_persist::federation::edition2::produce::composite_public_key;
+    let (live, signer) = open_composite(device_byte).await;
+    let device = Arc::clone(&live.store.engine);
+    let key = composite_public_key(&signer).await.expect("the key");
+    let record = key_record(&KeyRecord {
+        key: &key,
+        identity_types: &["user"],
+        asserted_at_ms: now_ms(),
+        valid_until_ms: None,
+        evidence: None,
+        room: None,
+        issuer: Some(person),
+    });
+    let record = device.sign_draft(&record.expect("a key record")).await;
+    let node = node_beside(live, node_byte).await;
+    (node, device, record.expect("the device signs"))
+}
+
+/// A node of its own key over the store of `live`.
+async fn node_beside(live: Live, node_byte: u8) -> RealNode {
     let signer = composite_signer(&live.dir, node_byte);
-    let node = agent
+    let node = live
+        .store
+        .engine
         .try_split_node_engine(signer.clone())
-        .expect("the node's engine over the agent's store");
+        .expect("the node's engine over the same store");
     let live = Live {
         store: PersistStore::new(Arc::new(node)),
         dir: live.dir,
     };
-    (real_node_on(live, signer, node_byte, "node").await, agent)
+    real_node_on(live, signer, node_byte, "node").await
 }
 
 /// [`real_node`] on an engine already opened (the key record and the route row

@@ -399,8 +399,8 @@ async fn node_a_ring_shows_no_address_to_one_who_only_shares_a_room() {
             tokio::time::sleep(Duration::from_secs(1)).await;
             assert_eq!(path(&c), was, "{case}: after {s} s");
             assert_eq!(direct(&c) > 0, contacts, "{case}: after {s} s");
-            for node in 0..2usize {
-                let may = shows[node] == MayShow::Yes;
+            for (node, shows) in shows.iter().enumerate() {
+                let may = *shows == MayShow::Yes;
                 assert!(may || !showed(&c, node), "{case}: {node} after {s} s");
             }
         }

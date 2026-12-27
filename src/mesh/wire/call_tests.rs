@@ -3475,14 +3475,16 @@ async fn where_not_every_voice_fits_none_is_lost_for_the_others() {
         let per = u32::try_from(STEP_S * 50).unwrap();
         for s in &others {
             let pct: Vec<u32> = came[*s].iter().map(|n| n * 100 / per).collect();
-            table.push_str(&format!("{} of {}: {pct:?}\n", names[l], names[*s]));
+            let line = format!("{} of {}: {pct:?}\n", names[l], names[*s]);
+            table.push_str(&line);
             let later = &pct[2..];
             let mean = later.iter().sum::<u32>() / u32::try_from(later.len()).unwrap();
             worst = worst.min(mean);
             (all, of) = (all + mean, of + 1);
         }
         for step in 2..steps {
-            let mut three: Vec<u32> = others.iter().map(|s| came[*s][step] * 100 / per).collect();
+            let in_it = |s: &usize| came[*s].get(step).map_or(0, |n| n * 100 / per);
+            let mut three: Vec<u32> = others.iter().map(in_it).collect();
             three.sort_unstable();
             alone += u32::from(three[0] < 80 && three[1] >= 90);
         }
