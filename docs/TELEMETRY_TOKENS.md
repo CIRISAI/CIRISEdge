@@ -126,6 +126,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_datagram_repaired` | `src/call/recv.rs` |
 | `call_datagram_sent_again` | `src/call/api.rs` |
 | `call_datagrams_asked_for` | `src/call/api.rs` |
+| `call_drop_own_gives` | `src/call/core.rs` |
 | `call_end_backgrounded` | `src/mesh/wire/call.rs` |
 | `call_end_host` | `src/call/api.rs` |
 | `call_end_left` | `src/mesh/wire/call.rs` |
@@ -1150,4 +1151,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1141 tokens.
+1142 tokens.

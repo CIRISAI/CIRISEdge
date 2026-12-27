@@ -70,6 +70,9 @@ pub const CHUNK_MS: f64 = 10.0;
 /// What is passed on for others is counted over at least this long (ms), and an own
 /// picture was sent of late if it was within it.
 const PASSED_OVER_MS: u64 = 1_000;
+/// As long as what is passed on for others is less than this of what the line leaves
+/// media, the rest is this node's own picture, and that gives way.
+const OWN_GIVES: f64 = 0.7;
 /// Where less than this of what went out was media it was sound alone, and no measure for
 /// a picture that starts. In the small pieces an older node needs it is half.
 const MEDIA_SHARE_LEAST: f64 = 0.4;
@@ -1994,7 +1997,19 @@ impl CallCore {
                 self.feed_tree(now_ms, TreeIn::EgressSent { to, bytes }, out);
             }
             CoreIn::EgressDropped { bytes } => {
-                self.feed_tree(now_ms, TreeIn::EgressDropped { bytes }, out);
+                // The tree takes a drop for an uplink that has promised too much, and
+                // throws listeners out, who lose the speaker's sound with the picture
+                // (CIRISEdge#1256). Where this node's own picture is what is too much,
+                // its encoder is told and makes it smaller. Only what is passed on for
+                // others can't be made smaller here.
+                let own_gives = self
+                    .media_bps
+                    .is_some_and(|m| self.passed_bps < m * OWN_GIVES);
+                if own_gives {
+                    self.bump("call_drop_own_gives", out);
+                } else {
+                    self.feed_tree(now_ms, TreeIn::EgressDropped { bytes }, out);
+                }
             }
             CoreIn::EgressDelivered { bytes } => {
                 self.feed_tree(now_ms, TreeIn::EgressDelivered { bytes }, out);

@@ -3059,9 +3059,11 @@ async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
 }
 
 /// Four with a voice and a picture each, all linked to each other, each with one uplink
-/// for all it sends, on which the pictures do not all fit. Would catch: a listener who is thrown out of a stream, or
-/// refused it, for want of room for its picture, and with it loses the sound of that
-/// speaker to the end of the call (CIRISEdge#1256).
+/// for all it sends, on which the pictures do not all fit.
+///
+/// Would catch: a listener who is thrown out of a stream, or refused it, for want of room
+/// for its picture, and with it loses the sound of that speaker to the end of the call
+/// (CIRISEdge#1256). `UP`, `WANTS` (bit/s) and `SECONDS` set other lines.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn where_not_every_picture_fits_nobody_loses_a_voice() {
     let from_env = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().unwrap());

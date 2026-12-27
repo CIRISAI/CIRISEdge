@@ -2,6 +2,30 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.10.0
+
+### Fixed
+- **Nobody loses a voice because a picture does not fit** (#1256). In a call of three and more, a node without
+  room for a speaker's picture refused or threw out a listener with the sound as well, often to the end of the
+  call. Such a listener now asks for the sound alone before anything else and has the picture back once there is
+  room. The sound beside a picture is not held against the limit and is fed through a stall. Counter:
+  `alm_sound_alone`.
+- **A standby is sent the sound alone** (#1259), as the design has it, and not the base layer of the picture as
+  well: every picture went twice. Of a stream without sound it is sent the base layer as before.
+- What does not go out because this node's own picture is too much is told to the encoder, not to the tree, which
+  threw listeners out for it. Counter: `call_drop_own_gives`.
+
+### Added
+- **`MeshHandle::expect_call(room, call, nodes)` and `forget_expected(call)`** (#1263): the media link is opened
+  while it rings. After a pause of 15 s, or a long ring, answering took 1.5 s longer, because it was opened only
+  then. Eight nodes, 90 s, three minutes in all. Counters: `mesh_call_expected`, `mesh_call_expected_over`,
+  `mesh_call_expected_refused`.
+- `LinkLayer::open_stream`, `take_streams`: streams over a link, on leviculum's bulk streams (#1255). Nothing
+  uses them yet.
+
+### Changed
+- **leviculum 0.35.0+ciris.8.**
+
 ## 47.9.1
 
 ### Fixed
