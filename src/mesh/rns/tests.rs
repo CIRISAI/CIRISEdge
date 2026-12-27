@@ -2769,3 +2769,97 @@ async fn measure_a_large_frame_through_the_layer() {
         );
     }
 }
+
+/// The pictures of the call, so that of those that wait the oldest goes first.
+const PICTURES: u64 = 1;
+
+/// One picture of one layer to one child, in time or not at all.
+async fn send_picture(
+    layer: &dyn LinkLayer,
+    to: LinkHandle,
+    meta: &[u8],
+    rank: u8,
+    units: Vec<Vec<u8>>,
+    within: Duration,
+) -> Result<(), StreamError> {
+    let options = StreamOptions {
+        rank,
+        group: Some(PICTURES),
+        within: Some(within),
+    };
+    let mut stream = layer.open_stream(to, meta, options).await?;
+    for unit in units {
+        stream.write(unit).await?;
+    }
+    stream.finish().await
+}
+
+/// Streams: a picture of a call goes over leviculum as a stream of its own.
+/// Three cross side by side and whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_picture_crosses_as_a_stream_of_its_own() {
+    let mut p = pair().await;
+    let (la, lb) = linked(&mut p).await;
+    let mut streams = p.b.take_streams().expect("the streams");
+    assert!(p.b.take_streams().is_none(), "taken once");
+
+    let unit = |n: u8| vec![n; 8_192];
+    let within = Duration::from_secs(20);
+    let send = |n: u8| {
+        let a = &p.a;
+        async move { send_picture(a, la, &[n], 1, vec![unit(n); 40], within).await }
+    };
+    let read = async {
+        for _ in 0..3 {
+            let mut s = streams.recv().await.expect("a stream");
+            assert_eq!(s.link(), lb);
+            let n = s.meta()[0];
+            let mut bytes = Vec::new();
+            while let Some(b) = s.next().await.expect("the next bytes") {
+                bytes.extend_from_slice(&b);
+            }
+            assert_eq!(bytes, vec![n; 40 * 8_192]);
+        }
+    };
+    let (one, two, three, ()) = tokio::join!(send(1), send(2), send(3), read);
+    assert_eq!([one, two, three], [Ok(()); 3]);
+}
+
+/// A picture that is late is given up although its end was handed over, and
+/// the far end is told. The link carries the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_picture_is_given_up_and_the_far_end_is_told() {
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    let mut streams = p.b.take_streams().expect("the streams");
+
+    // Nobody reads it, and it is more than the far end holds for a reader.
+    let within = Duration::from_secs(1);
+    let sent = send_picture(&p.a, la, &[4], 1, vec![vec![4; 64 << 20]], within).await;
+    assert_eq!(sent, Err(StreamError::Late));
+    let mut s = streams.recv().await.expect("the late one");
+    let end = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match s.next().await {
+                Ok(Some(_)) => {}
+                other => return other,
+            }
+        }
+    });
+    let end = end.await.expect("the far end is told");
+    assert_eq!(end, Err(StreamError::Late));
+
+    let within = Duration::from_secs(10);
+    let next = send_picture(&p.a, la, &[5], 1, vec![vec![5; 8_192]], within);
+    let read = async { streams.recv().await.expect("the next").next().await };
+    let (sent, read) = tokio::join!(next, read);
+    assert_eq!(sent, Ok(()));
+    assert_eq!(read.map(|b| b.map(|b| b[0])), Ok(Some(5)));
+
+    p.a.close(la).await;
+    let refused =
+        p.a.open_stream(la, &[6], StreamOptions::default())
+            .await
+            .err();
+    assert_eq!(refused, Some(StreamError::Closed));
+}

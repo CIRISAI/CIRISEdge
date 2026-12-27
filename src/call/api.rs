@@ -912,6 +912,7 @@ fn whole_line(a: LineReading, b: LineReading) -> LineReading {
             (a, b) => a.or(b),
         },
         silent: a.silent,
+        limited: a.limited || b.limited,
     }
 }
 
@@ -998,6 +999,7 @@ impl CallDriver {
             }
             if now.saturating_sub(read) >= LINE_EVERY_MS {
                 read = now;
+                let limited = self.core.is_limited(now);
                 let held = &mut self.held;
                 let lines = self.out_links.iter().filter_map(|(link, (hop, _))| {
                     let line = hop.line(now)?;
@@ -1006,7 +1008,10 @@ impl CallDriver {
                         None => line,
                     })
                 });
-                self.shared.set_line(lines.reduce(whole_line));
+                let line = lines.reduce(whole_line);
+                self.core.on_line(line.as_ref());
+                self.shared
+                    .set_line(line.map(|l| LineReading { limited, ..l }));
             }
             self.let_go(now);
             let sealing = self.core.is_sealing();

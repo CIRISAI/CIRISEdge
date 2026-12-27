@@ -1168,8 +1168,8 @@ fn the_call_tells_the_host_who_is_linked_the_target_the_lost_and_the_stranded() 
     n.input(
         0,
         CoreIn::Estimate {
-            rate_bps: Some(100_000.0),
-            media_bps: Some(80_000.0),
+            rate_bps: Some(200_000.0),
+            media_bps: Some(180_000.0),
             stall: false,
             backlog_ms: None,
             estimate_age_ms: 0,
@@ -1185,10 +1185,10 @@ fn the_call_tells_the_host_who_is_linked_the_target_the_lost_and_the_stranded() 
         .collect();
     assert_eq!(
         targets,
-        vec![250_000, 80_000],
+        vec![250_000, 180_000],
         "a 2% move is not a new target"
     );
-    // Up by a tenth and more, down by a little: an encoder over the line fills it.
+    // Down by a little at once, as an encoder over the line fills it; up not yet.
     let mut told = |media: f64| {
         let estimate = CoreIn::Estimate {
             rate_bps: Some(100_000.0),
@@ -1200,10 +1200,11 @@ fn the_call_tells_the_host_who_is_linked_the_target_the_lost_and_the_stranded() 
         n.input(0, estimate);
         n.nodes[0].core.last_target_bps()
     };
-    assert_eq!(told(87_000.0), Some(80_000));
-    assert_eq!(told(89_000.0), Some(89_000));
-    assert_eq!(told(87_000.0), Some(89_000));
-    assert_eq!(told(85_000.0), Some(85_000));
+    assert_eq!(told(187_000.0), Some(180_000));
+    assert_eq!(told(220_000.0), Some(180_000), "not before it held");
+    assert_eq!(told(179_000.0), Some(180_000));
+    assert_eq!(told(174_000.0), Some(174_000));
+    assert_eq!(told(0.0), Some(100_000), "never nothing");
     n.disconnect(0, 1);
     n.run(4000);
     assert!(!n.nodes[0]

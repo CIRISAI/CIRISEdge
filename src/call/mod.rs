@@ -21,6 +21,7 @@
 pub mod api;
 pub mod auth;
 pub mod core;
+pub mod fair;
 pub mod fragment;
 pub mod group;
 pub mod inner;

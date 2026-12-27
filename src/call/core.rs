@@ -47,6 +47,7 @@ use super::auth::{
     EndStatement, Framing, MemberAnswer, Profile, SignedEnd, StreamKeyBinding, StreamKind,
     BINDING_REANNOUNCE_MS, FINAL_SEQ_NONE,
 };
+use super::fair::{Others, Say, Shares, Steady, Told, LEAST_TARGET_BPS};
 use super::fragment::max_frame_len;
 use super::inner::HopKey;
 use super::keys::CallKeys;
@@ -55,12 +56,13 @@ use super::recv::{Ctx, LinkRx, ReceiveStage, RecvOut, Route};
 use super::send::{class_of, MediaFrame, OwnStream, SealedUnit, Sender, SliceEnd};
 use super::tree::{RoomTree, RosterEntry, RosterView, TreeConfig, TreeIn, TreeOut};
 use super::types::{
-    CallId, CodecClass, Layer, LayerPolicy, MemberIx, ReceivedFrame, RoomRef, StreamId,
+    CallId, CodecClass, Layer, LayerPolicy, MemberIx, ReceivedFrame, Role, RoomRef, StreamId,
 };
 use super::wire::{
-    decode, encode, CallFrame, Carries, PictureMissing, BASE_FRAME_BUDGET, CHUNK_OVERHEAD,
-    LARGE_FRAME_BUDGET, TAG_LEN,
+    decode, encode, CallFrame, Carries, PictureMissing, PictureRoom, BASE_FRAME_BUDGET,
+    CHUNK_OVERHEAD, LARGE_FRAME_BUDGET, TAG_LEN,
 };
+use crate::mesh::budget::LineReading;
 use crate::store_port::PeerRef;
 
 /// Members one call attends at once.
@@ -70,6 +72,9 @@ pub const CHUNK_MS: f64 = 10.0;
 /// What is passed on for others is counted over at least this long (ms), and an own
 /// picture was sent of late if it was within it.
 const PASSED_OVER_MS: u64 = 1_000;
+/// As long as what is passed on for others is less than this of what the line leaves
+/// media, the rest is this node's own picture, and that gives way.
+const OWN_GIVES: f64 = 0.7;
 /// Where less than this of what went out was media it was sound alone, and no measure for
 /// a picture that starts. In the small pieces an older node needs it is half.
 const MEDIA_SHARE_LEAST: f64 = 0.4;
@@ -84,11 +89,6 @@ pub const ATTENDEE_LOST_AFTER_MS: u64 = 5_000;
 /// How long with no link to anyone, while others attend, before the call is
 /// reported stranded.
 pub const STRANDED_AFTER_MS: u64 = 5_000;
-/// The least rise in the budget's media rate that is reported as a new target.
-pub const TARGET_BITRATE_STEP: f64 = 0.10;
-/// The least fall that is: an encoder that is a little over the line for seconds fills
-/// it, and half a second of pictures is lost for it in the end.
-pub const TARGET_BITRATE_FALL: f64 = 0.03;
 /// How long after a signed end the truncation verdict is taken: the reorder
 /// window's ceiling.
 pub const END_VERDICT_AFTER_MS: u64 = super::recv::REORDER_WINDOW_MAX_MS;
@@ -539,10 +539,14 @@ pub enum CallEvent {
         /// The own stream.
         stream: StreamId,
     },
-    /// The node budget leaves media this rate: the target of all this node's app
-    /// encodes, sound and pictures together. What the node passes on for others is
-    /// taken off, and the rest is divided by the copies it sends of its own. There is
-    /// none until the line first backs up, and until then the encoder is free.
+    /// The target of all this node's app encodes, sound and pictures together: a fair
+    /// share for each copy on its own line and on the lines of those who pass it on, the
+    /// narrowest of them. A lower one is told at once, a higher one step by step, after
+    /// there was room for it for five seconds. The least with a picture in it is 100
+    /// kbit/s; where this node's line has not even had that for twelve seconds it is 50,
+    /// which means the voice alone. Once there is room again it is 100 and then 150, and
+    /// waits there for the camera. There is none until a line first backs up, and until
+    /// then the encoder is free.
     TargetBitrate {
         /// Bits per second; `u64::MAX` once there is no limit any more.
         bps: u64,
@@ -963,10 +967,12 @@ pub struct CallCore {
     /// To how many the last piece of an own picture went, and when.
     copies: usize,
     copies_ms: Option<u64>,
-    /// What is passed on for others: bits since `passed_since`, and the rate before.
-    passed_bits: u64,
-    passed_since: u64,
-    passed_bps: f64,
+    /// What goes out for others and what each may be told ([`super::fair`]).
+    shares: Shares,
+    /// What those who pass own streams on have room for.
+    told: Told,
+    /// When `sent_of` was last closed.
+    shared_since: u64,
     /// Bytes of media that were sent since then and what they cost on the wire, and the
     /// one over the other before.
     sent_of: (u64, u64),
@@ -989,7 +995,11 @@ pub struct CallCore {
     next_announce_ms: u64,
     stranded_since: Option<u64>,
     stranded_reported: bool,
-    last_target_bps: Option<u64>,
+    target: Steady,
+    /// What the far ends say of the own line.
+    line: Option<LineReading>,
+    /// What the others are held to.
+    others: Others,
     counts: BTreeMap<&'static str, u64>,
     legs: BTreeMap<MemberIx, LegRec>,
     stream_meta: BTreeMap<StreamId, StreamMeta>,
@@ -1042,9 +1052,9 @@ impl CallCore {
             media_bps: None,
             copies: 0,
             copies_ms: None,
-            passed_bits: 0,
-            passed_since: 0,
-            passed_bps: 0.0,
+            shares: Shares::default(),
+            told: Told::default(),
+            shared_since: 0,
             sent_of: (0, 0),
             media_share: 1.0,
             frame_most: None,
@@ -1069,7 +1079,9 @@ impl CallCore {
             next_announce_ms: BINDING_REANNOUNCE_MS,
             stranded_since: None,
             stranded_reported: false,
-            last_target_bps: None,
+            target: Steady::default(),
+            line: None,
+            others: Others::default(),
             counts: BTreeMap::new(),
             legs: BTreeMap::new(),
             stream_meta: BTreeMap::new(),
@@ -1382,6 +1394,10 @@ impl CallCore {
         // as they were (#1235). Made anew, it forgot the subscriptions the
         // others held here, and they heard nothing from then on.
         self.tree.renumber(&map);
+        let to = |m: MemberIx| map.get(&m).copied();
+        self.shares.renumber(&to);
+        self.told.renumber(&to);
+        self.others.renumber(&to);
         self.push_roster_to_tree(now_ms, out);
         let mut t = Vec::new();
         for (stream, publisher) in self.bindings.stream_publishers() {
@@ -1722,7 +1738,7 @@ impl CallCore {
 
     /// The last encoder target the budget gave.
     pub fn last_target_bps(&self) -> Option<u64> {
-        self.last_target_bps
+        self.target.told()
     }
 
     /// The epoch this node's own streams are sealed at now.
@@ -1806,8 +1822,12 @@ impl CallCore {
                     };
                     let (bytes, class, deadline_ms) =
                         (Arc::clone(&v.bytes), v.class, v.deadline_ms);
-                    let bits = 8 * wire_bytes(bytes.len()) * to.len();
-                    self.passed_bits += u64::try_from(bits).unwrap_or(u64::MAX);
+                    let bits = 8 * wire_bytes(bytes.len()) as u64;
+                    if class == super::types::Class::Video {
+                        self.shares.picture(stream, bits, to.len());
+                    } else {
+                        self.shares.sound(bits * to.len() as u64);
+                    }
                     for m in to {
                         self.pace_to(m, &bytes, class, deadline_ms, out);
                     }
@@ -1819,9 +1839,15 @@ impl CallCore {
                     let _ = s;
                     let (bytes, class, deadline_ms) =
                         (Arc::clone(&u.bytes), u.class, u.deadline_ms);
+                    let made = 8 * bytes.len().saturating_sub(CHUNK_OVERHEAD) as u64;
                     if class == super::types::Class::Video {
                         self.copies = to.len();
                         self.copies_ms = Some(now_ms);
+                        self.shares.own_picture(made);
+                    } else {
+                        let bits = 8 * wire_bytes(bytes.len()) as u64;
+                        self.shares.sound(bits * to.len() as u64);
+                        self.shares.own_sound(made);
                     }
                     for m in to {
                         self.pace_to(m, &bytes, class, deadline_ms, out);
@@ -1976,7 +2002,7 @@ impl CallCore {
                     out,
                 );
                 self.media_bps = media_bps;
-                self.target_bitrate(now_ms, media_bps, out);
+                self.target_bitrate(now_ms, out);
             }
             CoreIn::Leg { m, queue_ms, busy } => {
                 if let Some(leg) = self.legs.get_mut(&m) {
@@ -1994,7 +2020,19 @@ impl CallCore {
                 self.feed_tree(now_ms, TreeIn::EgressSent { to, bytes }, out);
             }
             CoreIn::EgressDropped { bytes } => {
-                self.feed_tree(now_ms, TreeIn::EgressDropped { bytes }, out);
+                // The tree takes a drop for an uplink that has promised too much, and
+                // throws listeners out, who lose the speaker's sound with the picture
+                // (CIRISEdge#1256). Where this node's own picture is what is too much,
+                // its encoder is told and makes it smaller. Only what is passed on for
+                // others can't be made smaller here.
+                let own_gives = self
+                    .media_bps
+                    .is_some_and(|m| self.shares.passed_bps() < m * OWN_GIVES);
+                if own_gives {
+                    self.bump("call_drop_own_gives", out);
+                } else {
+                    self.feed_tree(now_ms, TreeIn::EgressDropped { bytes }, out);
+                }
             }
             CoreIn::EgressDelivered { bytes } => {
                 self.feed_tree(now_ms, TreeIn::EgressDelivered { bytes }, out);
@@ -2008,58 +2046,132 @@ impl CallCore {
         self.exec_tree(now_ms, t, &mut Carry::default(), out);
     }
 
-    /// What the app may produce, where the line leaves media `media_bps`: less what
-    /// this node passes on for others, one part of the rest for each copy it sends of
-    /// its own, and of that what is left beside all that carries it: seals, signatures
-    /// and each datagram's framing are an eighth of a picture, and an encoder that is
-    /// told the whole is that much over the line for good.
-    #[allow(clippy::cast_precision_loss)] // bits of a second or two
-    fn own_share(&mut self, now_ms: u64, media_bps: f64) -> f64 {
-        let ms = now_ms.saturating_sub(self.passed_since);
-        if ms >= PASSED_OVER_MS {
-            self.passed_bps = self.passed_bits as f64 * 1_000.0 / ms as f64;
-            self.passed_bits = 0;
-            self.passed_since = now_ms;
+    /// The rate each copy of a picture may have where the line leaves media `media_bps`:
+    /// an own one, which is told so before the first goes out, and one passed on.
+    #[allow(clippy::cast_precision_loss)] // bytes of a second or two
+    fn fair_share(&mut self, now_ms: u64) -> Option<(f64, f64)> {
+        self.shares.roll(now_ms);
+        let m = self.media_bps.filter(|m| m.is_finite() && *m >= 0.0)?;
+        if now_ms.saturating_sub(self.shared_since) >= PASSED_OVER_MS {
+            self.shared_since = now_ms;
             let (media, wire) = std::mem::take(&mut self.sent_of);
             let share = media as f64 / wire.max(1) as f64;
             if share >= MEDIA_SHARE_LEAST {
                 self.media_share = share.min(1.0);
             }
         }
-        let copies = if self
+        let own = self
             .copies_ms
-            .is_some_and(|at| now_ms.saturating_sub(at) < PASSED_OVER_MS)
-        {
-            self.copies.max(1)
-        } else {
-            1
+            .is_some_and(|at| now_ms.saturating_sub(at) < PASSED_OVER_MS);
+        let copies = if own { self.copies } else { 0 };
+        // A camera that is off would come back to all who hear this node.
+        let back = || {
+            let of = self.tree.own_children();
+            of.iter().filter(|(_, r)| *r == Role::Primary).count()
         };
-        (media_bps - self.passed_bps).max(0.0) / copies as f64 * self.media_share
+        let mine = if own { copies } else { back() };
+        let of = |own| self.shares.fair_bps(m, own);
+        Some((of(mine.max(1)), of(copies)))
     }
 
-    #[allow(clippy::cast_precision_loss)]
-    fn target_bitrate(&mut self, now_ms: u64, media_bps: Option<f64>, out: &mut Vec<CoreOut>) {
-        let Some(m) = media_bps else {
-            // The limit is gone, and nothing else would say so: a call that had
-            // to go down once would stay there.
-            if self.last_target_bps.take().is_some() {
-                out.push(CoreOut::Event(CallEvent::TargetBitrate { bps: u64::MAX }));
+    /// Tell the encoder, and those whose pictures are passed on here, what fits. Of its
+    /// share a picture is what is left beside all that carries it: seals, signatures and
+    /// each datagram's framing are an eighth, and an encoder that is told the whole is that
+    /// much over the line for good.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn target_bitrate(&mut self, now_ms: u64, out: &mut Vec<CoreOut>) {
+        let fair = self.fair_share(now_ms);
+        let passed = fair.map(|(_, f)| f);
+        for Say { stream, bps } in self.shares.to_say(now_ms, passed, self.media_share) {
+            let parents = self.tree.parents();
+            let from = parents.iter().find(|p| p.stream == stream);
+            let Some(to) = from.and_then(|p| p.primary) else {
+                continue;
+            };
+            if self.legs.get(&to).is_some_and(|l| l.carries.is_some()) {
+                self.bump("call_picture_room_said", out);
+                let bytes = PictureRoom { stream, bps }.encode();
+                out.push(CoreOut::Control { to, bytes });
             }
+        }
+        let own = fair.map(|(f, _)| (f * self.media_share) as u64);
+        let picture = own.into_iter().chain(self.told.least(now_ms)).min();
+        // Sound and picture together, as the event has it. That no picture fits at all is
+        // for the own line alone to say: who passes it on says 50 kbit/s at the least, and
+        // so with the sound no less than the least target. One member can't switch
+        // another's camera off for everybody.
+        let sound = self.shares.own_sound_bps() as u64;
+        let room = picture.map(|p| p.saturating_add(sound));
+        let short = own.is_some_and(|p| p.saturating_add(sound) < LEAST_TARGET_BPS);
+        let room = room.map(|r| if short { r } else { r.max(LEAST_TARGET_BPS) });
+        // Nobody grows on a line without room.
+        let may_rise = self.line.is_none_or(|l| l.has_room());
+        let told = self.target.told().filter(|_| !may_rise);
+        if let Some(mean) = told.and_then(|t| self.others.gives_way(now_ms, t)) {
+            self.bump("call_picture_gave_way", out);
+            let bps = mean.max(LEAST_TARGET_BPS);
+            if let Some(bps) = self.target.give_way(now_ms, bps) {
+                out.push(CoreOut::Event(CallEvent::TargetBitrate { bps }));
+            }
+        }
+        let picture = self.shares.own_picture_bps() as u64;
+        let (made, on) = (sound.saturating_add(picture), picture > 0);
+        if let Some(bps) = self.target.next(now_ms, room, made, on, may_rise) {
+            out.push(CoreOut::Event(CallEvent::TargetBitrate { bps }));
+        }
+        self.say_what_holds(now_ms, out);
+    }
+
+    /// Tell all this node has a link to what its picture is held to, where one of the links
+    /// runs through a third one's node ([`Others`]): the message that asks a publisher for
+    /// less, about a stream of one's own.
+    fn say_what_holds(&mut self, now_ms: u64, out: &mut Vec<CoreOut>) {
+        let told = self.target.told().filter(|_| self.target.holds(now_ms));
+        let (Some(bps), Some(&stream)) = (told, self.own.keys().next()) else {
             return;
         };
-        if !(m.is_finite() && m >= 0.0) {
+        let through = |l: &LegRec| matches!(l.path, LegPath::Forwarded { .. });
+        if !self.legs.values().any(through) || !self.others.says(now_ms) {
             return;
         }
-        let m = self.own_share(now_ms, m);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let bps = m as u64;
-        let moved = self.last_target_bps.is_none_or(|l| {
-            let (a, b) = (bps as f64, l as f64);
-            a > b * (1.0 + TARGET_BITRATE_STEP) || a < b * (1.0 - TARGET_BITRATE_FALL)
-        });
-        if moved {
-            self.last_target_bps = Some(bps);
-            out.push(CoreOut::Event(CallEvent::TargetBitrate { bps }));
+        let bytes = PictureRoom { stream, bps }.encode();
+        let to: Vec<MemberIx> = self
+            .legs
+            .iter()
+            .filter(|(_, l)| l.carries.is_some())
+            .map(|(m, _)| *m)
+            .collect();
+        for to in to {
+            self.bump("call_picture_held_said", out);
+            let bytes = bytes.clone();
+            out.push(CoreOut::Control { to, bytes });
+        }
+    }
+
+    /// One who takes `p.stream` from here has no room for a larger picture.
+    fn on_picture_room(
+        &mut self,
+        now_ms: u64,
+        from: MemberIx,
+        p: PictureRoom,
+        out: &mut Vec<CoreOut>,
+    ) {
+        let child = |of: Vec<(MemberIx, Role)>| of.iter().any(|(m, _)| *m == from);
+        if self.own.contains_key(&p.stream) && child(self.tree.own_children()) {
+            self.bump("call_picture_room_heard", out);
+            self.told.heard(now_ms, p.stream, from, p.bps);
+            self.target_bitrate(now_ms, out);
+        } else if child(self.tree.relay_children(p.stream)) {
+            self.shares.heard(now_ms, p.stream, from, p.bps);
+        } else if self.bound_streams.get(&p.stream) == Some(&from) {
+            self.bump("call_picture_held_heard", out);
+            self.others.heard(now_ms, from, p.bps);
+        } else {
+            self.bump("call_picture_room_not_taken", out);
         }
     }
 
@@ -2337,6 +2449,13 @@ impl CallCore {
                 }
                 // Somebody without a link to the publisher asks its source.
                 Ok(p) => self.picture_missing(now_ms, p.stream, out),
+                Err(e) => self.bump(e.token(), out),
+            }
+            return;
+        }
+        if let Some(p) = PictureRoom::decode(bytes) {
+            match p {
+                Ok(p) => self.on_picture_room(now_ms, from, p, out),
                 Err(e) => self.bump(e.token(), out),
             }
             return;
@@ -2738,6 +2857,16 @@ impl CallCore {
             self.sender.note_keyframe(stream);
             out.push(CoreOut::Event(CallEvent::KeyframeWanted { stream }));
         }
+    }
+
+    /// What the far ends say of the own line; `None`: nothing.
+    pub fn on_line(&mut self, line: Option<&LineReading>) {
+        self.line = line.copied();
+    }
+
+    /// The camera is as small as it is because it was told to be.
+    pub fn is_limited(&self, now_ms: u64) -> bool {
+        self.target.holds(now_ms)
     }
 
     /// Whether a frame waits to be sealed: the driver gives [`CoreIn::Seal`]

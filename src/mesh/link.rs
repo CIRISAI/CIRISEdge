@@ -570,6 +570,74 @@ pub struct EgressLost {
     pub events_in: u64,
 }
 
+/// Why a stream ended early, or was not opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum StreamError {
+    /// The link is closed or never existed.
+    #[error("link_stream_closed")]
+    Closed,
+    /// The layer or the far end carries no streams: use datagrams.
+    #[error("link_stream_unsupported")]
+    Unsupported,
+    /// The far end gave the stream up, with its code.
+    #[error("link_stream_given_up")]
+    GivenUp(u32),
+    /// It had not arrived in the time it was given ([`StreamOptions::within`]).
+    #[error("link_stream_late")]
+    Late,
+    /// The layer's own reason.
+    #[error("link_stream_failed")]
+    Failed,
+}
+
+/// How a stream goes among others.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamOptions {
+    /// 0 goes first, 3 last: on its link, and beside what the node's other
+    /// links carry.
+    pub rank: u8,
+    /// Of the streams in one group the one opened first goes first. Without
+    /// one, those of a rank share the path.
+    pub group: Option<u64>,
+    /// Given up if the far node does not have all of it by then.
+    pub within: Option<std::time::Duration>,
+}
+
+/// Something large on its way out: one picture of a call, one file.
+/// Reliable, in order, and waiting for no other stream.
+#[async_trait::async_trait]
+pub trait StreamOut: Send {
+    /// Append `bytes`. Waits while the path holds as much as it can use.
+    ///
+    /// # Errors
+    /// [`StreamError`]: the stream is over.
+    async fn write(&mut self, bytes: Vec<u8>) -> Result<(), StreamError>;
+    /// Nothing more comes. Returns once the far node has all of it.
+    ///
+    /// # Errors
+    /// [`StreamError`]: not all of it arrived.
+    async fn finish(&mut self) -> Result<(), StreamError>;
+    /// Another rank, for what of it has not left yet.
+    fn set_rank(&self, rank: u8);
+    /// Give it up, finished or not: what has not been sent is not sent, and
+    /// the far end is told `code`. Dropping it unfinished does the same.
+    fn give_up(self: Box<Self>, code: u32);
+}
+
+/// A stream the far end opened.
+#[async_trait::async_trait]
+pub trait StreamIn: Send {
+    /// The link it came on.
+    fn link(&self) -> LinkHandle;
+    /// What the far end said it is.
+    fn meta(&self) -> &[u8];
+    /// The next bytes, `None` at the end.
+    ///
+    /// # Errors
+    /// [`StreamError::GivenUp`] when the far end gave it up.
+    async fn next(&mut self) -> Result<Option<Vec<u8>>, StreamError>;
+}
+
 /// A link layer: dial, send, close, announce, and one event stream.
 #[async_trait::async_trait]
 pub trait LinkLayer: Send + Sync + 'static {
@@ -644,6 +712,25 @@ pub trait LinkLayer: Send + Sync + 'static {
     /// waits behind reliable messages or backpressures them. Taken once;
     /// `None` after that, and `None` at once for a layer with no datagrams.
     fn take_datagrams(&self) -> Option<mpsc::Receiver<Datagram>> {
+        None
+    }
+
+    /// Open a stream to the far end of `link` and tell it `meta`.
+    ///
+    /// # Errors
+    /// [`StreamError`].
+    async fn open_stream(
+        &self,
+        _link: LinkHandle,
+        _meta: &[u8],
+        _options: StreamOptions,
+    ) -> Result<Box<dyn StreamOut>, StreamError> {
+        Err(StreamError::Unsupported)
+    }
+
+    /// The streams far ends open. Taken once; `None` after that, and at once
+    /// for a layer with no streams.
+    fn take_streams(&self) -> Option<mpsc::Receiver<Box<dyn StreamIn>>> {
         None
     }
 

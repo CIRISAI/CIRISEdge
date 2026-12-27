@@ -581,6 +581,7 @@ impl Line {
                 lost: 0,
                 through_bps: self.through_bps(now_ms),
                 silent: true,
+                limited: false,
             });
         }
         self.read(now_ms)
@@ -607,6 +608,7 @@ impl Line {
             lost,
             through_bps: self.through_bps(now_ms),
             silent: false,
+            limited: false,
         })
     }
 

@@ -531,6 +531,7 @@ fn a_silent_link_speaks_for_itself_alone() {
         lost: 0,
         through_bps: Some(4e6),
         silent: false,
+        limited: false,
     };
     let silent = LineReading {
         queue_ms: 4_000,

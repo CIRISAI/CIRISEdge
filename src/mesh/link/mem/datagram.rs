@@ -15,7 +15,7 @@
 //! `TooLarge` over the path's limit.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 
@@ -57,6 +57,15 @@ pub struct DatagramModel {
     pub drops: bool,
     /// What each datagram costs on top of its bytes, with a rate.
     pub overhead: usize,
+    /// The rate is the sender's uplink: all it sends to anybody goes one after the
+    /// other through that.
+    pub uplink: bool,
+    /// The queue of an uplink holds so many datagrams, as a router's does: one more is
+    /// taken, and lost.
+    pub holds: Option<usize>,
+    /// A link that runs through a third node: all of it goes over that one's uplink too,
+    /// which knows nothing of it.
+    pub through: Option<Dest>,
 }
 
 impl Default for DatagramModel {
@@ -72,6 +81,9 @@ impl Default for DatagramModel {
             max_age_ms: 800,
             drops: false,
             overhead: 0,
+            uplink: false,
+            holds: None,
+            through: None,
         }
     }
 }
@@ -215,6 +227,32 @@ pub(super) struct DgState {
     next_seq: HashMap<Key, u32>,
     windows: HashMap<Key, Window>,
     send_index: u64,
+    /// Each node's uplink ([`DatagramModel::uplink`]).
+    uplinks: HashMap<Dest, Uplink>,
+}
+
+/// One node's uplink: when it is free again, and when each datagram on it is through.
+#[derive(Default)]
+struct Uplink {
+    free: Option<Instant>,
+    on_it: VecDeque<Instant>,
+}
+
+impl Uplink {
+    /// A datagram that takes `takes` comes at `at`: when it is through. `None`: the queue
+    /// is full.
+    fn queue(&mut self, at: Instant, takes: Duration, holds: Option<usize>) -> Option<Instant> {
+        while self.on_it.front().is_some_and(|t| *t <= at) {
+            self.on_it.pop_front();
+        }
+        if holds.is_some_and(|n| self.on_it.len() >= n) {
+            return None;
+        }
+        let done = self.free.map_or(at, |f| f.max(at)) + takes;
+        self.free = Some(done);
+        self.on_it.push_back(done);
+        Some(done)
+    }
 }
 
 /// FNV-1a over the seed and both ends: a stable per-direction seed.
@@ -236,7 +274,27 @@ impl DgState {
             next_seq: HashMap::new(),
             windows: HashMap::new(),
             send_index: 0,
+            uplinks: HashMap::new(),
         }
+    }
+
+    /// A datagram of `from`'s that takes `takes`, over its uplink and then over that of
+    /// the node it runs `through`: when it is through. `None`: a queue is full.
+    fn over_uplinks(
+        &mut self,
+        from: Dest,
+        through: Option<Dest>,
+        now: Instant,
+        takes: Duration,
+        holds: Option<usize>,
+    ) -> Option<Instant> {
+        let own = self.uplinks.entry(from).or_default();
+        let at = own.queue(now, takes, holds)?;
+        let Some(over) = through else {
+            return Some(at);
+        };
+        let other = self.uplinks.entry(over).or_default();
+        other.queue(at, takes, holds)
     }
 
     fn dir(&mut self, from: Dest, to: Dest) -> &mut Dir {
@@ -294,9 +352,11 @@ pub(super) fn send(
     let mut base = now;
     let mut dropped = false;
     {
+        let of_all = dg.uplinks.get(&from_key.0).and_then(|u| u.free);
         let d = dg.dir(from_key.0, to_key.0);
         if let Some(rate) = d.model.rate_bps.filter(|r| *r > 0) {
-            let free = d.tx_free.map_or(now, |f| f.max(now));
+            let until = if d.model.uplink { of_all } else { d.tx_free };
+            let free = until.map_or(now, |f| f.max(now));
             let wait = free.saturating_duration_since(now);
             dropped = wait > Duration::from_millis(d.model.max_age_ms);
             if dropped && !d.model.drops {
@@ -309,9 +369,16 @@ pub(super) fn send(
                     .unwrap_or(u64::MAX)
                     .saturating_mul(8);
                 let micros = bits.saturating_mul(1_000_000) / rate;
-                let done = free + Duration::from_micros(micros);
-                d.tx_free = Some(done);
-                base = done;
+                let takes = Duration::from_micros(micros);
+                let (uplink, holds, through) = (d.model.uplink, d.model.holds, d.model.through);
+                if uplink {
+                    let done = dg.over_uplinks(from_key.0, through, now, takes, holds);
+                    dropped = done.is_none();
+                    base = done.unwrap_or(now);
+                } else {
+                    base = free + takes;
+                    d.tx_free = Some(base);
+                }
             }
         }
     }

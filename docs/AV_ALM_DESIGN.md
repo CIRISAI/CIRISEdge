@@ -219,6 +219,30 @@ research transcript.
 
 ---
 
+### 5.2 The sound stays (CIRISEdge#1256)
+
+A commitment is a whole stream, so a forwarder that has no room refuses or sheds a listener with the
+picture and the sound together. For a live call that is the wrong thing to lose. The rule:
+
+- **The listener asks.** Refused a stream, or shed, a listener that has nothing else of the speaker asks for
+  a standby at once, of the publisher first, whatever wait follows the refusal of the picture. A standby is
+  the sound alone. No new message is needed, and an older forwarder knows it.
+- **Before the next picture.** With several to ask, the sound comes before the next one's picture. Asked for
+  only in the waits, it can be put off for ever by refusals in turn.
+- **It is not what gives way.** Where the sound weighs at most a quarter of the stream, up to a quarter of a
+  stream of it is not held against the limit, is not shed, is admitted and is fed through a latched stall
+  (rows S1 and S2 stand for streams that are all sound, where a standby is a second copy of the whole).
+- **The way back.** The standby is promoted as before, and as soon as its forwarder offers room for a whole
+  stream. One that offers room and refuses is asked ever more seldom.
+- **What a standby is held to.** It is sent the sound, or of a stream without any the base layer. Its silence
+  is measured against that: a speaker who is muted does not make every standby look dead.
+- **Own pictures give way first.** A drop on an uplink that carries mostly this node's own picture is told to
+  the encoder and not to the tree: throwing a listener out frees a line that the next larger picture fills.
+
+Model: `SoundAlone.tla` (one speaker, three listeners, a line that changes and may stall). The rule before,
+the sound asked for in the waits, and a stall that feeds no standby each leave a listener without the voice;
+the rule above does not, and keeps no picture back for which there is room.
+
 ## 6. Give grace, stay safe (the decentralized self-scoring constraint)
 
 **Every capacity commitment is a liability**: in a 100%-decentralized mesh, peers
