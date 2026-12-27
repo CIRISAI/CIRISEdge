@@ -88,6 +88,11 @@ pub(super) struct DirectState {
     pairs: HashMap<(Dest, Dest), PairState>,
     /// Endpoints with a request waiting for the host's answer.
     asked: HashSet<Key>,
+    /// The ends that dialled their link.
+    diallers: HashSet<Key>,
+    /// Endpoints whose own proposal gave way to one that was on its way to them: their
+    /// answer to that one's first word is not heard, for they said it as one that proposes.
+    gave_way: HashSet<Key>,
     guard: HashSet<Key>,
     escalation: HashMap<Key, bool>,
     /// Sends to fail with `PathChanged`, per sending node.
@@ -151,6 +156,7 @@ impl DirectState {
 
     /// A link was dialled: over the punched path if the pair has one.
     pub(super) fn dialled(&mut self, a: Key, b: Key) {
+        self.diallers.insert(a);
         if let Some(p) = self
             .pairs
             .get_mut(&pair(a.0, b.0))
@@ -163,6 +169,9 @@ impl DirectState {
     /// A link closed. The punched path is the moved link's: it goes with it.
     pub(super) fn closed(&mut self, k: Key) {
         self.dark.remove(&k);
+        self.diallers.remove(&k);
+        self.asked.remove(&k);
+        self.gave_way.remove(&k);
         for p in self.pairs.values_mut() {
             p.born.remove(&k);
             if p.moved.is_some_and(|(x, y)| x == k || y == k) {
@@ -293,14 +302,37 @@ pub(super) fn propose(shared: &Shared, me: Key) -> Result<(), LinkError> {
             Ok(())
         }
         Some(DirectScript::Ask) => {
-            lock(&shared.direct).asked.insert(peer);
-            send_item(shared, peer, DirectItem::Requested);
+            // Two proposals that cross on one link, as leviculum has it: that of the end
+            // that dialled the link stands, and the other gives way, and is asked.
+            let (asks, gives_way) = {
+                let mut d = lock(&shared.direct);
+                let crossed = d.asked.contains(&me);
+                let asks = !crossed || d.diallers.contains(&me);
+                let other = if asks { peer } else { me };
+                if crossed {
+                    d.asked.remove(&me);
+                    if !asks {
+                        d.gave_way.insert(me);
+                    }
+                }
+                d.asked.insert(other);
+                (asks, crossed.then_some(other))
+            };
+            if let Some(end) = gives_way {
+                let failure = DirectFailure::Glare;
+                let proposed = true;
+                send_item(shared, end, DirectItem::Failed { failure, proposed });
+            }
+            send_item(shared, if asks { peer } else { me }, DirectItem::Requested);
             Ok(())
         }
     }
 }
 
 pub(super) fn answer(shared: &Shared, me: Key, answer: DirectAnswer) -> Result<(), LinkError> {
+    if lock(&shared.direct).gave_way.remove(&me) {
+        return Ok(());
+    }
     if !lock(&shared.direct).asked.remove(&me) {
         return Err(LinkError::Layer("no request is waiting".to_owned()));
     }

@@ -9,6 +9,7 @@
 use super::*;
 use crate::call::core::LegPath;
 use crate::mesh::link::mem::DirectScript;
+use crate::mesh::link::{LinkHandle, LinkLayer, PathKind};
 use crate::mesh::wire::direct::DirectWireConfig;
 use crate::store_port::{MayShow, WaitKind};
 
@@ -304,6 +305,106 @@ async fn node_a_running_call_is_back_seconds_after_one_device_changes_network() 
             direct,
             "{what}: direct again where it was"
         );
+        stop(c).await;
+    }
+}
+
+/// Who may see whose address, as the two stores say: alice's of bob, and bob's of alice.
+/// Alice's call rings at bob over a relayed path; the direct-link wire is on at both, and
+/// the path would be there. Each node says at every link whether an address may be shown.
+async fn rings_over_a_relay(shows: [MayShow; 2]) -> Cast {
+    let c = cast_tuned(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[true, true],
+        false,
+        &[],
+        &[],
+        None,
+        false,
+        |net, people, cfg| {
+            let (a, b) = (&people[0].s, &people[1].s);
+            net.set_relayed(a.dest, b.dest, 2);
+            net.script_direct(a.dest, b.dest, DirectScript::Ask, None);
+            for ((p, q), answer) in [(a, b), (b, a)].into_iter().zip(&shows) {
+                p.store.set_may_direct(q.me.clone(), answer.clone());
+            }
+            cfg.wire.direct = Some(DirectWireConfig::default());
+        },
+    )
+    .await;
+    standing_unavailable(&c);
+    attributed(&c, &[(0, 1)]).await;
+    let mut spec = join_spec(&c.people, 0, &[0, 1]);
+    spec.attendees = vec![c.people[0].s.me.clone()];
+    c.meshes[0].call().unwrap().join(spec).await.unwrap();
+    c
+}
+
+fn media_link(c: &Cast, from: usize) -> LinkHandle {
+    let table = c.meshes[from].sh.media.lock().unwrap();
+    let to = c.people[1 - from].s.dest;
+    table.link_to(&to).expect("a media link")
+}
+
+/// Whether `node` said of any link that its address may be shown on it.
+fn showed(c: &Cast, node: usize) -> bool {
+    let dest = c.people[node].s.dest;
+    (0..64).any(|l| c.net.escalation(dest, LinkHandle(l)) == Some(true))
+}
+
+/// Two who only share a room, one of whom rings: nothing goes direct before the answer, and
+/// neither shows the other its address, however long it rings, and also where the caller's
+/// node is changed and asks for it on the very link of the ring. So it is where only one of
+/// the two would show itself. Two contacts are direct, and the ring uses that: the path is
+/// there in every case.
+///
+/// Would catch: a ring that is the occasion for a direct path, and so for an address, in
+/// front of somebody who has not answered.
+#[tokio::test(start_paused = true)]
+async fn node_a_ring_shows_no_address_to_one_who_only_shares_a_room() {
+    let (yes, no) = (MayShow::Yes, MayShow::No);
+    for (shows, contacts) in [
+        ([no.clone(), no.clone()], false),
+        ([yes.clone(), no.clone()], false),
+        ([no.clone(), yes.clone()], false),
+        ([yes.clone(), yes.clone()], true),
+    ] {
+        let case = format!("{shows:?}");
+        let c = rings_over_a_relay(shows.clone()).await;
+        let direct = |c: &Cast| c.meshes.iter().map(MeshHandle::direct_links).sum::<usize>();
+        // Where both ask at once on two links both are busy, and ask again after a minute.
+        tokio::time::sleep(Duration::from_mins(3)).await;
+        assert_eq!(direct(&c) > 0, contacts, "{case}: before it rings");
+        let (room, nodes) = rung(&c);
+        c.meshes[0].expect_call(&room, CALL, &nodes).await;
+        until("the link is up", 5, || async { media_up(&c, 0, 1) }).await;
+        let (link, to) = (media_link(&c, 0), c.people[1].s.dest);
+        let path = |c: &Cast| c.people[0].s.layer.path_of(link, to);
+        let was = if contacts {
+            PathKind::Direct
+        } else {
+            PathKind::Forwarded { hops: 2 }
+        };
+        for s in 0..40 {
+            if s == 20 {
+                // A changed node: it asks on the link of the ring itself.
+                let _ = c.people[0].s.layer.propose_direct(link).await;
+            }
+            if s % 15 == 0 {
+                c.meshes[0].expect_call(&room, CALL, &nodes).await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(path(&c), was, "{case}: after {s} s");
+            assert_eq!(direct(&c) > 0, contacts, "{case}: after {s} s");
+            for node in 0..2usize {
+                let may = shows[node] == MayShow::Yes;
+                assert!(may || !showed(&c, node), "{case}: {node} after {s} s");
+            }
+        }
+        assert_eq!(showed(&c, 0) && showed(&c, 1), contacts, "{case}");
         stop(c).await;
     }
 }

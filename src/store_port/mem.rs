@@ -142,6 +142,7 @@ struct Inner {
     refuse_fns: Vec<RefuseFn>,
     audience_fns: Vec<AudienceFn>,
     shows: HashMap<PeerRef, Result<MayShow, PortError>>,
+    directs: HashMap<PeerRef, MayShow>,
     refused: HashMap<PeerRef, Refuses>,
     bootstrap: Option<Result<BootstrapHints, PortError>>,
     members: HashMap<([u8; 32], [u8; 32]), RoomMember>,
@@ -709,6 +710,7 @@ impl MemStore {
                 refuse_fns: Vec::new(),
                 audience_fns: Vec::new(),
                 shows: HashMap::new(),
+                directs: HashMap::new(),
                 refused: HashMap::new(),
                 bootstrap: None,
                 members: HashMap::new(),
@@ -1223,6 +1225,13 @@ impl MemStore {
     /// never set is answered `No`: the safe default, never `Yes`.
     pub fn set_may_show(&self, peer: PeerRef, answer: MayShow) {
         self.lock().shows.insert(peer, Ok(answer));
+    }
+
+    /// Program what the store answers to `may_go_direct` for `peer`, apart from
+    /// `may_show_address`, as the real store has it. A peer never set is answered as
+    /// `may_show_address` answers.
+    pub fn set_may_direct(&self, peer: PeerRef, answer: MayShow) {
+        self.lock().directs.insert(peer, answer);
     }
 
     /// Program what the store answers to `refuses` for `peer`. A peer never
@@ -1923,6 +1932,15 @@ impl StorePort for MemStore {
     async fn refuses(&self, _me: &PeerRef, peer: &PeerRef) -> Result<Refuses, PortError> {
         let g = self.lock();
         Ok(g.refused.get(peer).cloned().unwrap_or(Refuses::No))
+    }
+
+    async fn may_go_direct(&self, me: &PeerRef, peer: &PeerRef) -> Result<MayShow, PortError> {
+        let _ = me;
+        let set = self.lock().directs.get(peer).cloned();
+        match set {
+            Some(answer) => Ok(answer),
+            None => self.may_show_address(peer).await,
+        }
     }
 
     async fn may_show_address(&self, peer: &PeerRef) -> Result<MayShow, PortError> {
