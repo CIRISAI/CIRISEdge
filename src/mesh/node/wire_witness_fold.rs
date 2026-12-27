@@ -691,6 +691,29 @@ impl RequestSigner for GatedSigner {
     }
 }
 
+impl GatedSigner {
+    fn open(&self) {
+        let mut c = self
+            .closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *c = false;
+        drop(c);
+        self.opened.notify_all();
+    }
+}
+
+/// Opens the signer when the test ends, however it does. A check that failed with the
+/// signer closed left a thread blocked in it, and the runtime waited for that thread for
+/// good: the run hung for hours and never said what had failed (CIRISEdge#1173).
+struct OpensAtTheEnd(Arc<GatedSigner>);
+
+impl Drop for OpensAtTheEnd {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
 /// F5 of the fold review: teardown never waits on another link, and the node
 /// is never locked while a request is signed again. Would catch the closed
 /// link's cleanup awaiting the re-issue, and the re-issue signing under the
@@ -733,6 +756,8 @@ async fn node_a_blocked_signer_holds_neither_the_node_nor_the_closed_links_teard
     });
     let shown = next_show(&mut eo).await;
     assert_eq!(shown.link, o_l1);
+    // From here on: dropped before all that could wait for the signer.
+    let _open = OpensAtTheEnd(gated.clone());
     *gated.closed.lock().unwrap() = true;
     let closes_before = md
         .metrics_totals()
@@ -765,8 +790,7 @@ async fn node_a_blocked_signer_holds_neither_the_node_nor_the_closed_links_teard
     let free = rx.recv_timeout(Duration::from_secs(5)).is_ok();
     if !free {
         // Open the signer first, so nothing is left blocked.
-        *gated.closed.lock().unwrap() = false;
-        gated.opened.notify_all();
+        gated.open();
         panic!("the node's lock is held while a request is signed");
     }
     let mut torn_down = false;
@@ -783,9 +807,7 @@ async fn node_a_blocked_signer_holds_neither_the_node_nor_the_closed_links_teard
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Open the signer whatever happened, so nothing is left blocked.
-    *gated.closed.lock().unwrap() = false;
-    gated.opened.notify_all();
+    gated.open();
     assert!(torn_down, "link one's teardown waited on the re-issue");
     mo.confirm_pairing(shown.link).await.expect("confirmed");
     let res = device.await.unwrap();
