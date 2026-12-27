@@ -867,14 +867,14 @@ async fn node_a_blocked_signer_holds_neither_the_node_nor_the_closed_links_teard
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    if !torn_down {
-        println!("DIAG links before {d_l1:?}, now {:?}, owner's {:?} (one was {o_l1:?}), closes before {closes_before}", links_to(&md, o.dest), links_to(&mo, d.dest));
-        println!("DIAG device {:?}", md.metrics_totals());
-        println!("DIAG owner {:?}", mo.metrics_totals());
-    }
     gated.open();
     assert!(!stood.load(Ordering::SeqCst), "the node stood still");
-    assert!(torn_down, "link one's teardown waited on the re-issue");
+    assert!(
+        torn_down,
+        "link one's teardown waited on the re-issue; the device: {:?}, the owner: {:?}",
+        md.metrics_totals(),
+        mo.metrics_totals()
+    );
     mo.confirm_pairing(shown.link).await.expect("confirmed");
     let res = device.await.unwrap();
     assert_eq!(res.unwrap(), (Status::Ok, b"pong".to_vec()));
