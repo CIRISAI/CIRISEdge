@@ -703,6 +703,64 @@ impl GatedSigner {
     }
 }
 
+/// Opens the signer after a while, from outside the runtime, and says so: a node that
+/// stands still with its signer never comes to a check of its own.
+fn opens_after(gated: &Arc<GatedSigner>, secs: u64) -> Arc<AtomicBool> {
+    let (gated, stood) = (Arc::clone(gated), Arc::new(AtomicBool::new(false)));
+    let said = Arc::clone(&stood);
+    std::thread::spawn(move || {
+        let from = std::time::Instant::now();
+        while !gated.entered.load(Ordering::SeqCst) && from.elapsed().as_secs() < 60 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_secs(secs));
+        if *gated.closed.lock().unwrap() {
+            said.store(true, Ordering::SeqCst);
+            gated.open();
+        }
+    });
+    stood
+}
+
+/// A signer that waits (for its user, say) stops nothing else in the node (#1173): with one
+/// thread to run everything, the clock goes on and the links stay up while the signature of a
+/// first request is waited for. Would catch a signer called on a thread of the runtime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn node_a_signer_that_waits_stops_nothing_else() {
+    let gated = Arc::new(GatedSigner {
+        inner: FakeSigner(b"key-record:device".to_vec()),
+        closed: StdMutex::new(false),
+        opened: std::sync::Condvar::new(),
+        entered: AtomicBool::new(false),
+    });
+    let f = fold_pair_signed(98, OWNER_HIGH, Some(gated.clone())).await;
+    let (md, links) = (Arc::new(f.md), f.d_l1);
+    let _open = OpensAtTheEnd(gated.clone());
+    *gated.closed.lock().unwrap() = true;
+    let stood = opens_after(&gated, 10);
+    let (md2, dest, kid) = (Arc::clone(&md), f.o.dest, f.o.kid);
+    let asked = tokio::spawn(async move {
+        let wait = Duration::from_secs(20);
+        md2.request(dest, &kid, 77, b"any".to_vec(), wait).await
+    });
+    let waits = || gated.entered.load(Ordering::SeqCst);
+    eventually("the request is at the signer", || async { waits() }).await;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!stood.load(Ordering::SeqCst), "the node stood still");
+    assert!(
+        links_to(&md, f.o.dest).contains(&links),
+        "and lost its link"
+    );
+    let late = md.request(dest, &kid, 77, vec![], Duration::from_secs(1));
+    let late = late.await.unwrap_err();
+    assert!(matches!(late, MeshError::Timeout), "{late:?}");
+    gated.open();
+    let got = asked.await.unwrap().expect("asked and answered");
+    assert_eq!(got.0, Status::Refused("no_handler".to_owned()));
+}
+
 /// Opens the signer when the test ends, however it does. A check that failed with the
 /// signer closed left a thread blocked in it, and the runtime waited for that thread for
 /// good: the run hung for hours and never said what had failed (CIRISEdge#1173).
@@ -721,8 +779,9 @@ impl Drop for OpensAtTheEnd {
 /// then blocks (a hardware signer waiting on its user), and a fold closes
 /// link one. While the re-issue's signature is blocked, the node still
 /// answers (`peers()` takes its lock) and link one's teardown runs to the end
-/// (its close reason is counted, the last thing teardown does).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// (its close reason is counted, the last thing teardown does). One thread runs the node, so
+/// a signer called on it stands in everything's way every time, not once in 2,000 runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn node_a_blocked_signer_holds_neither_the_node_nor_the_closed_links_teardown() {
     let gated = Arc::new(GatedSigner {
         inner: FakeSigner(b"key-record:device".to_vec()),
@@ -759,6 +818,7 @@ async fn node_a_blocked_signer_holds_neither_the_node_nor_the_closed_links_teard
     // From here on: dropped before all that could wait for the signer.
     let _open = OpensAtTheEnd(gated.clone());
     *gated.closed.lock().unwrap() = true;
+    let stood = opens_after(&gated, 15);
     let closes_before = md
         .metrics_totals()
         .iter()
@@ -807,7 +867,13 @@ async fn node_a_blocked_signer_holds_neither_the_node_nor_the_closed_links_teard
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    if !torn_down {
+        println!("DIAG links before {d_l1:?}, now {:?}, owner's {:?} (one was {o_l1:?}), closes before {closes_before}", links_to(&md, o.dest), links_to(&mo, d.dest));
+        println!("DIAG device {:?}", md.metrics_totals());
+        println!("DIAG owner {:?}", mo.metrics_totals());
+    }
     gated.open();
+    assert!(!stood.load(Ordering::SeqCst), "the node stood still");
     assert!(torn_down, "link one's teardown waited on the re-issue");
     mo.confirm_pairing(shown.link).await.expect("confirmed");
     let res = device.await.unwrap();
