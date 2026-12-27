@@ -18,10 +18,21 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   node drops the message unread. Counters: `call_picture_room_said`, `call_picture_room_heard`,
   `call_picture_room_not_taken`.
 - **The encoder's target no longer jumps** (#1265). It moved up to twice a second, down to 0 and up again, and a
-  camera that goes by it came and went. A lower `CallEvent::TargetBitrate` is told at once, a higher one after it
-  held for five seconds, and at most twice the last. The least with a picture is 100 kbit/s, sound included. Where
-  this node's own line had no room for that for three seconds it is 50, which means the voice alone; one who
-  passes the pictures on can't bring anybody's target below 100.
+  camera that goes by it came and went. A lower `CallEvent::TargetBitrate` is told at once, a higher one after
+  there was room for it for five seconds, by half as much again and then twice as much. It goes back to what stood
+  two seconds after a short fall, looks for the middle below what the line did not bear, and tries for more every
+  half minute. No limit (`u64::MAX`) comes the same way, and only where the camera makes less than it may. The
+  least with a picture is 100 kbit/s, sound included. Where this node's own line had no room for that for three
+  seconds it is 50, which means the voice alone; one who passes the pictures on can't bring anybody's target below
+  100.
+- **A camera stayed off, or tiny, on a line that was free.** After a moment's queue the rate went back to what had
+  got through the last time a queue stood, however long ago: often less than the voices alone take. And a budget
+  that a camera was held to was lifted because it was little used, after which the camera jumped to its size and
+  filled the line, every twelve seconds (#1265).
+- **On a line that several share, who has more gives way** (#1265): links that run through a third node share its
+  line, and nobody has all of it in view. A node with such a link says to the others what it is held to, and where
+  there is no room who has more than the mean goes down to it. An older node drops the message. Counters:
+  `call_picture_held_said`, `call_picture_held_heard`, `call_picture_gave_way`.
 - What does not go out because this node's own picture is too much is told to the encoder, not to the tree, which
   threw listeners out for it. Counter: `call_drop_own_gives`.
 
@@ -34,6 +45,7 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   uses them yet.
 
 ### Changed
+- **persist v63.6.2.** A row about somebody who has left a room, such as a report, reaches the members. No migration.
 - **leviculum v0.35.0+ciris.8.** A direct path is kept when one end restarts (leviculum#136); bulk streams.
 
 ## 47.9.1

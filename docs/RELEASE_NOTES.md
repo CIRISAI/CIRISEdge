@@ -11,20 +11,28 @@ version of it missed.
 
 **Pictures as large as the narrowest line takes.** Often one device has a link to each of the others and passes
 their pictures on. When its line was full, only its own camera was told to send less. The others went on as
-before, and most of what they sent was lost in the middle: with 3 Mbit/s hardly any picture could be shown.
+before, and most of what they sent was lost in the middle.
 Whoever passes pictures on now tells each of the others how large theirs may be, with the same share for all
 (#1265). In our tests, with one in the middle and 60 seconds each, of the pictures it passes on could be shown:
 
 | line of the one in the middle, wanted per picture | before | now |
 |---|---|---|
-| 3 Mbit/s, 315 kbit/s | 0 to 2% | 95% and more |
 | 5 Mbit/s, 500 kbit/s | 0 to 14% | 99% |
 | 10 Mbit/s, 2.4 Mbit/s | | 99% |
 | 2 Mbit/s, 315 kbit/s | | 29 to 48%, every voice whole |
 
 **A camera that does not flicker.** What an encoder is told to send changed up to twice a second, down to
-nothing and up again. It hears of less at once now, and of more only after that has held for five seconds. Where a
-line has no room for any picture for three seconds, it is told so, and the voice goes on alone (#1265).
+nothing and up again. It hears of less at once now, and of more step by step, after there was room for a while. It
+remembers what the line carried and what it did not. Where a line has no room for any picture for three seconds,
+it is told so, and the voice goes on alone (#1265).
+
+**A camera stayed off on a line that was free.** After a large picture had filled a line for a moment, the rate
+could go back to a measure from the first second of the call, less than the voices alone need. The app was told
+that no picture fits, sometimes for the rest of the call. This was so in earlier releases as well.
+
+**Several on one line.** Where the devices reach each other through one of them, all they send goes over its
+line. Each found its size there by itself, and who was large stayed large. Whoever is held to a limit says so to
+the others now, and who has more gives way.
 
 **Every picture went out twice.** Each listener has a second source in reserve, and that one sent the picture
 as well as the sound. It sends the sound alone now (#1259).
@@ -36,12 +44,15 @@ whether the other can be reached, or refuses calls.
 **After a restart** of one of the two, a direct connection no longer goes dead for the other, once both have this
 release (leviculum 0.35.0+ciris.8, leviculum#136).
 
-**With older versions in the call.** Up to 47.9.1 a device does not say how large a picture may be, and sends
-every picture twice. All in a call of three or four should have this release.
+**All in the call need it.** For pictures in a call of three or four every device needs this release, and an app
+that supports it. With a device on 47.8.0 among them, voices are whole and pictures between the others get lost
+(#1267); a host should offer the voice alone then.
 
-**Known.** On a line that is full, pictures are about a third smaller than they could be: a target that rises
-slowly is the price for one that is steady. It still takes a little longer to let somebody in the more calls a
-chat has had.
+**A report about somebody who has left** a room reaches its members (persist v63.6.2).
+
+**Known.** On a line that is full, pictures are smaller than they could be, and not all of the same size: a target
+that rises slowly is the price for one that is steady. At 3 Mbit/s with one in the middle there is room for hardly
+any picture; every voice is whole. It still takes a little longer to let somebody in the more calls a chat has had.
 
 # v47.9.1: a call starts quickly, however many there were before
 
