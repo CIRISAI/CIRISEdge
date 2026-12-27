@@ -4,6 +4,14 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 
 ## 47.11.0 - unreleased
 
+### Fixed
+- **Where a line does not carry every voice, no speaker is lost for the others** (#1271). What did not fit was
+  taken from whoever spoke last in the common beat of 20 ms: a listener had one voice at half for half a minute,
+  and the others whole. It is taken from the one who lost the least now, and first from the copies that a source
+  in reserve sends. Four voices over one line of 2 Mbit/s, six calls of a minute each: the weakest of twelve
+  directions has 97 % or more in every call, against 80 to 98 % before; at 1.5 Mbit/s 93 % of all sound arrives,
+  against 88 %. New counter: `call_sound_spare`.
+
 ### Changed
 - **persist v63.8.0, with all of v63.7.0, and Kernel 0.12.3.** Pinned by commit until persist is tagged. A device
   whose branch of a room's keys lost is started again once another person of the room followed the other one.

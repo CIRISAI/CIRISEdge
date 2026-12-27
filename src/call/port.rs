@@ -18,7 +18,8 @@ use thiserror::Error;
 
 use super::inner::{seal_hop, HopKey, SealError, LINK_ID_LEN};
 use super::parts::{divide, Sent, PART_OVERHEAD};
-use super::types::Class;
+use super::thin::{Goes, Thin};
+use super::types::{Class, StreamId};
 use super::wire::{BASE_CHUNK_PLAINTEXT, HEADER_LEN};
 
 /// A link, as the call names it. The caller hands these out.
@@ -226,6 +227,7 @@ pub struct HopLink {
     link_id: [u8; LINK_ID_LEN],
     next: HopCounter,
     sent: Sent,
+    thin: Thin,
 }
 
 impl HopLink {
@@ -242,6 +244,7 @@ impl HopLink {
             link_id,
             next,
             sent: Sent::default(),
+            thin: Thin::default(),
         }
     }
 
@@ -276,10 +279,17 @@ impl HopLink {
         !parts || self.sent.room(now_ms)
     }
 
-    /// Whether a sound may go out now ([`Sent::room_for_sound`]).
-    pub fn room_for_sound(&self, now_ms: u64) -> bool {
-        let parts = self.next.hold().parts;
-        !parts || self.sent.room_for_sound(now_ms)
+    /// Whether a sound of `of` goes out now, a second copy if `spare`: there is room
+    /// ([`Sent::room_for_sound`]), or it is another speaker's turn to go without ([`Thin`]).
+    /// Always to an end that reports nothing.
+    ///
+    /// [`Thin`]: super::thin::Thin
+    pub fn sound(&mut self, now_ms: u64, of: StreamId, spare: bool) -> Goes {
+        if !self.next.hold().parts {
+            return Goes::Out;
+        }
+        let room = self.sent.room_for_sound(now_ms);
+        self.thin.next(now_ms, of, spare, room)
     }
 
     /// How long the queue on the line was by the last report (ms).
