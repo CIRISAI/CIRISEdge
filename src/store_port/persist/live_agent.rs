@@ -15,6 +15,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD;
 use ciris_persist::ask::agent_keys::{add, content_keys_of_agent, end, NewAgentKey};
 use ciris_persist::ask::agent_records::Standing;
+use ciris_persist::ask::content_grants::CONTENT_GRANT_DIMENSION;
 use ciris_persist::ask::occurrence_plan::OwedScope;
 use ciris_persist::ask::rows::decode_statement;
 use ciris_persist::federation::BlobStorage as _;
@@ -129,6 +130,24 @@ impl Place {
         (v.standing, content)
     }
 
+    /// How many wraps the node here holds that give `key` something the agent keeps.
+    async fn given_to(&self, key: &str) -> usize {
+        let mut out = 0;
+        for item in whole_feed(&self.node.store, 1000).await {
+            let held = self.node.store.get(&item.statement_id).await;
+            let held = held.expect("a read").expect("in the feed, so held");
+            let Ok(row) = decode_statement(&held.bytes) else {
+                continue;
+            };
+            let is = |field: &str, what: &str| {
+                row.payload.get_text(field).and_then(Value::as_text) == Some(what)
+            };
+            out +=
+                usize::from(is("dimension", CONTENT_GRANT_DIMENSION) && is("recipient_key", key));
+        }
+        out
+    }
+
     /// Write a record over the versions read here.
     async fn writes(&self, name: &str, content: &[u8]) {
         let read = self.agent.agent_record_read(name).await.expect("a read");
@@ -183,7 +202,8 @@ async fn starts(net: &MemNet, n: &Node, owned: bool, first: &[&Node]) -> MeshHan
 }
 
 /// Would catch an agent whose second place never comes to what the first keeps,
-/// or that keeps something the other never hears of: P's binding of the agent
+/// or that keeps something the other never hears of, or that is still given what the agent
+/// keeps after its key there has ended: P's binding of the agent
 /// and the row that adds the second key cross between P's own nodes, the added
 /// key's record is taken because that row names it, and then what either place
 /// writes or forgets is so in the other. And it would catch any of it going to
@@ -273,6 +293,23 @@ async fn node_an_agent_keeps_the_same_in_both_places_it_runs_in() {
         async || the_first(&two).await,
     )
     .await;
+
+    // What the first place keeps from here on is wrapped for that key no more. The row goes
+    // to the second node all the same, which is P's.
+    let (diary_was, carried) = (two.given_to(&two.key).await, at_self(&two.node).await.len());
+    assert!(diary_was > 0, "the key was given what was kept before");
+    one.writes("notes/after", b"not for the second place").await;
+    until("the second node carries what was kept after", async || {
+        one.syncs().await;
+        at_self(&two.node).await.len() > carried
+    })
+    .await;
+    one.syncs().await;
+    assert_eq!(one.given_to(&two.key).await, diary_was);
+    assert_eq!(two.given_to(&two.key).await, diary_was);
+    let read = two.agent.agent_record_read("notes/after").await;
+    let read = read.map_or(0, |v| v.heads.len());
+    assert_eq!(read, 0, "a key that has ended opens what came after");
 
     // The stranger's node was linked to both, and has nothing of it.
     let met = [&one.node, &two.node].map(|n| PeerRef::new(&n.key));
