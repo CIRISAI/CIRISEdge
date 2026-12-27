@@ -592,12 +592,18 @@ impl BudgetCore {
         self.rate = Some((r * by).min(most));
     }
 
-    /// The probe under way made a queue: the line carries no more than before it.
+    /// The probe under way made a queue: the line carries no more than before it. What got
+    /// through while a queue stood is a measure where that is now, and no other time: one
+    /// from the first second of a call, when hardly anything was sent, held the rate under
+    /// what the voices alone take, on a line that was free.
     fn step_back(&mut self, now_ms: u64) {
         let Some((_, before)) = self.probe.take() else {
             return;
         };
-        let through = self.capacity.map_or(before, |(_, c)| c);
+        let now = self
+            .capacity
+            .filter(|(at, _)| now_ms.saturating_sub(*at) < MD_SPACING_MAX_MS);
+        let through = now.map_or(before, |(_, c)| c);
         self.rate = self.rate.map(|r| r.min(before.min(through) * 0.95));
         self.found = 0;
         self.next_probe_ms = now_ms + LINE_PROBE_EVERY_MS;
@@ -1527,6 +1533,37 @@ mod tests {
         assert_eq!(g.queue_age_ms(LinkHandle(2)), None);
         assert_eq!(g.rtt_ms(LinkHandle(3)), None);
         assert_eq!(g.queue_age_ms(LinkHandle(3)), None);
+    }
+
+    /// Would catch: a budget that goes back to what got through in a queue long ago when a
+    /// single picture makes one for a moment, and a camera that is told there is no room
+    /// for it on a free line.
+    #[test]
+    fn a_moments_queue_does_not_bring_back_an_old_measure() {
+        let mut b = BudgetCore::default();
+        for t in (0..30_000u64).step_by(100) {
+            // Hardly anything gets through at first; then a megabit is sent and comes.
+            let start = t < 1_000;
+            let (bits, through) = if start { (3e4, 3e5) } else { (1e5, 1e6) };
+            // Every two seconds a large picture, for less than a tenth of one.
+            let now_ms = match t {
+                0..1_000 => 200,
+                _ if t % 2_000 == 0 => 60,
+                _ => 5,
+            };
+            let line = LineReading {
+                queue_ms: if start { 200 } else { 0 },
+                now_ms,
+                through_bps: Some(through),
+                ..LineReading::default()
+            };
+            assert!(b.take(t, Class::Audio, bits));
+            b.observe_line(t, &line);
+            if t > 8_000 && b.draining.is_none() {
+                let r = b.rate.unwrap_or(f64::MAX);
+                assert!(r > 1e6, "at {t}: {r}");
+            }
+        }
     }
 
     /// A line of `carries` bits/s whose queue holds seconds, fed by an encoder that
