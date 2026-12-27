@@ -22,9 +22,10 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   there was room for it for five seconds, by half as much again and then twice as much. It goes back to what stood
   two seconds after a short fall, looks for the middle below what the line did not bear, and tries for more every
   half minute. No limit (`u64::MAX`) comes the same way, and only where the camera makes less than it may. The
-  least with a picture is 100 kbit/s, sound included. Where this node's own line had no room for that for three
+  least with a picture is 100 kbit/s, sound included. Where this node's own line had no room for that for twelve
   seconds it is 50, which means the voice alone; one who passes the pictures on can't bring anybody's target below
-  100.
+  100. Once there is room again it is 100, and 150 five seconds later while the camera is still off: an app may
+  want some air before it switches the camera on.
 - **A camera stayed off, or tiny, on a line that was free.** After a moment's queue the rate went back to what had
   got through the last time a queue stood, however long ago: often less than the voices alone take. And a budget
   that a camera was held to was lifted because it was little used, after which the camera jumped to its size and

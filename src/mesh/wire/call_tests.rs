@@ -1607,7 +1607,8 @@ async fn a_running_call_hears_the_budget_and_emits_target_bitrate() {
     g.set_age(Some(600));
     w.nodes[0].wire.set_gauges(g.clone());
     w.join_all().await;
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    // Longer than a small picture is still tried for.
+    tokio::time::sleep(Duration::from_secs(14)).await;
     let alice = events_of(&w.nodes[0].wire).await;
     let bps = target_of(&alice).expect("alice's encoder is told a target");
     assert!(
@@ -3316,13 +3317,69 @@ async fn on_a_line_that_others_share_a_limit_stays_and_nobody_takes_it_all() {
     all_over_the_first(true, 300_000).await;
 }
 
-/// `UP`, `WANTS` (bit/s) and `SECONDS` set other lines; with `APP=climbs` a camera grows by
-/// half every 3.5 s, else it jumps to what it may.
+/// A camera as an app has it that goes by its target, sound and picture together, 32
+/// kbit/s of it sound. Counted in steps of 20 ms.
+struct Camera {
+    /// An older app: it is off below 100 kbit/s, and jumps to what it may.
+    jumps: bool,
+    wants: u64,
+    may: u64,
+    on: bool,
+    bps: u64,
+    key: bool,
+    grew: u64,
+    low: Option<u64>,
+    air: Option<u64>,
+}
+
+impl Camera {
+    fn new(jumps: bool, wants: u64) -> Self {
+        Self {
+            jumps,
+            wants,
+            may: u64::MAX,
+            on: true,
+            bps: wants,
+            key: true,
+            grew: 0,
+            low: None,
+            air: None,
+        }
+    }
+
+    fn step(&mut self, i: u64) {
+        let may = self.may.saturating_sub(32_000).min(self.wants);
+        let (was, low, air) = (self.on, self.may < 100_000, self.may >= 130_000);
+        self.low = low.then(|| self.low.unwrap_or(i));
+        self.air = air.then(|| self.air.unwrap_or(i));
+        let since = |at: Option<u64>, ms: u64| at.is_some_and(|at| (i - at) * 20 >= ms);
+        self.on = if self.jumps {
+            !low
+        } else if was {
+            !since(self.low, 1_500)
+        } else {
+            // Back only with some air.
+            since(self.air, 10_000)
+        };
+        self.key |= self.on && !was;
+        if self.on && !was {
+            (self.bps, self.grew) = (68_000, i);
+        }
+        if self.jumps {
+            self.bps = may;
+        } else if self.bps < may && (i - self.grew) * 20 >= 3_500 {
+            (self.bps, self.grew) = (self.bps * 3 / 2, i);
+        }
+        self.bps = if self.on { self.bps.min(may) } else { 0 };
+    }
+}
+
+/// `UP`, `WANTS` (bit/s) and `SECONDS` set other lines, `APP=jumps` an older app.
 async fn all_over_the_first(through: bool, wants: u64) {
     let from_env = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().unwrap());
     let seconds = from_env("SECONDS", 40);
     let (up, wants) = (from_env("UP", 5_000_000), from_env("WANTS", wants));
-    let climbs = std::env::var("APP").is_ok_and(|v| v == "climbs");
+    let jumps = std::env::var("APP").is_ok_and(|v| v == "jumps");
     // As a phone sends: a sound every 20 ms, and 15 pictures a second.
     let per_s = from_env("PICTURES", 15);
     let names = ["alice", "bob", "carol", "dave"];
@@ -3397,8 +3454,7 @@ async fn all_over_the_first(through: bool, wants: u64) {
             })
         })
         .collect();
-    let (mut bps, mut key) = ([wants; 4], [true; 4]);
-    let (mut may, mut grew) = ([wants; 4], [0u64; 4]);
+    let mut cameras = [(); 4].map(|()| Camera::new(jumps, wants));
     let mut made = [0u64; 4];
     let mut told: [Vec<(u64, u64)>; 4] = Default::default();
     let mut off = [0u64; 4];
@@ -3408,36 +3464,23 @@ async fn all_over_the_first(through: bool, wants: u64) {
         for (n, node) in w.nodes.iter().enumerate() {
             for e in call_events(&events_of(&node.wire).await) {
                 match e {
-                    // The sound is in it, 32 kbit/s here.
                     CallEvent::TargetBitrate { bps: t } => {
-                        // Below 100 the app switches the camera off.
-                        let camera = *t >= 100_000;
-                        key[n] |= camera && bps[n] == 0;
-                        may[n] = if camera {
-                            t.saturating_sub(32_000).min(wants)
-                        } else {
-                            0
-                        };
-                        if !climbs || may[n] < bps[n] || bps[n] == 0 {
-                            bps[n] = may[n].min(if climbs && bps[n] == 0 { 68_000 } else { wants });
-                            grew[n] = i;
-                        }
+                        cameras[n].may = *t;
                         told[n].push((i / 50, *t / 1_000));
                     }
-                    CallEvent::KeyframeWanted { .. } => key[n] = true,
+                    CallEvent::KeyframeWanted { .. } => cameras[n].key = true,
                     _ => {}
                 }
             }
-            if climbs && bps[n] < may[n] && i - grew[n] >= 175 {
-                (bps[n], grew[n]) = ((bps[n] * 3 / 2).min(may[n]), i);
-            }
-            off[n] += u64::from(bps[n] == 0);
+            let camera = &mut cameras[n];
+            camera.step(i);
+            off[n] += u64::from(!camera.on);
             let mut media = vec![(CodecClass::Opaque, vec![7; 80])];
-            if picture_due && bps[n] > 0 {
+            if picture_due && camera.bps > 0 {
                 // A picture that stands alone is six times as large, and comes every ten
                 // seconds and when it is asked for.
-                let alone = std::mem::take(&mut key[n]) || nth % (per_s * 10) == 0;
-                let size = (bps[n] / 8 / per_s).max(8) * if alone { 6 } else { 1 };
+                let alone = std::mem::take(&mut camera.key) || nth % (per_s * 10) == 0;
+                let size = (camera.bps / 8 / per_s).max(8) * if alone { 6 } else { 1 };
                 made[n] += size * 8;
                 let mut picture = vec![u8::from(alone)];
                 picture.extend_from_slice(&u32::try_from(nth).unwrap().to_be_bytes());

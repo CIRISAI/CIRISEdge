@@ -54,8 +54,18 @@ const CONTENT_AFTER_MS: u64 = 10_000;
 pub const LEAST_TARGET_BPS: u64 = 100_000;
 /// What is told where not even that fits: the voice alone.
 pub const VOICE_ALONE_BPS: u64 = 50_000;
-/// It is told once there was no more room for this long (ms).
-pub const ALONE_AFTER_MS: u64 = 3_000;
+/// So far the target climbs for a camera that is off (bit/s): it sends nothing, and would
+/// never show that it could do with more. An app that had to switch it off has it come
+/// back only with some air above the least target, or it would be off again at once.
+pub const RETURNS_BPS: u64 = 150_000;
+/// The voice alone is told once there was no more room for this long (ms). A small picture
+/// that comes with gaps for some seconds is better than none for a quarter of a minute, and
+/// after a rise that was too much the line often has no room for that long.
+pub const ALONE_AFTER_MS: u64 = 12_000;
+/// Where that was told less than [`ALONE_AGAIN_MS`] ago the line is known, and it is told
+/// again after this long (ms).
+const ALONE_AFTER_AGAIN_MS: u64 = 3_000;
+const ALONE_AGAIN_MS: u64 = 60_000;
 /// A stream that sends this much less than it may is as large as it wants to be.
 const CONTENT: f64 = 0.8;
 
@@ -342,6 +352,8 @@ pub struct Steady {
     since_ms: u64,
     /// Since when there is no room for a picture.
     short: Option<u64>,
+    /// When the voice alone was told last.
+    alone: Option<u64>,
     /// Since when it could be higher, and the least it was since.
     rising: Option<(u64, u64)>,
     /// What it rose from, until it stands.
@@ -352,6 +364,8 @@ pub struct Steady {
     back: Option<(u64, u64)>,
     /// What the line did not bear, and when.
     bad: Option<(u64, u64)>,
+    /// Since when there is no limit.
+    free: Option<u64>,
     /// When the camera last made what it may.
     filled_ms: u64,
 }
@@ -410,14 +424,16 @@ impl Steady {
     }
 
     /// There is room for `room` bit/s of sound and picture now (`None`: no limit), and the
-    /// app makes `made`. What to tell, if anything: `u64::MAX` lifts it. Where it
-    /// `may_rise` no longer for a moment, a rise that is due waits for that.
+    /// app makes `made`, of which nothing is picture where the camera is not `on`. What to
+    /// tell, if anything: `u64::MAX` lifts it. Where it `may_rise` no longer for a moment, a
+    /// rise that is due waits for that.
     #[allow(clippy::cast_precision_loss)] // rates far below 2^52
     pub fn next(
         &mut self,
         now_ms: u64,
         room: Option<u64>,
         made: u64,
+        on: bool,
         may_rise: bool,
     ) -> Option<u64> {
         let target = match room {
@@ -425,7 +441,14 @@ impl Steady {
                 let since = *self.short.get_or_insert(now_ms);
                 // A camera that is off stays off at a short rise.
                 let off = self.told == Some(VOICE_ALONE_BPS);
-                if off || now_ms.saturating_sub(since) >= ALONE_AFTER_MS {
+                let known = |at| now_ms.saturating_sub(at) < ALONE_AGAIN_MS;
+                let after = if self.alone.is_some_and(known) {
+                    ALONE_AFTER_AGAIN_MS
+                } else {
+                    ALONE_AFTER_MS
+                };
+                if off || now_ms.saturating_sub(since) >= after {
+                    self.alone = Some(now_ms);
                     VOICE_ALONE_BPS
                 } else {
                     LEAST_TARGET_BPS
@@ -439,14 +462,16 @@ impl Steady {
         let Some(last) = self.told else {
             return (target != u64::MAX).then(|| self.tell(now_ms, target));
         };
+        self.free = room.is_none().then(|| self.free.unwrap_or(now_ms));
+        // One that is off makes nothing, and that says nothing of what it wants.
+        let returns = !on && last < RETURNS_BPS;
         let stands = now_ms.saturating_sub(self.since_ms) >= STANDS_MS;
         if stands && self.rose.take().is_some() {
             (self.stood, self.back) = (true, None);
             // It bears what it did not a while ago.
             self.bad = self.bad.filter(|(_, at)| *at != 0);
         }
-        // One that is off makes nothing because it was told so.
-        if last == VOICE_ALONE_BPS || made as f64 >= last as f64 * FILLS {
+        if returns || made as f64 >= last as f64 * FILLS {
             self.filled_ms = now_ms;
         }
         let (t, l) = (target as f64, last as f64);
@@ -467,15 +492,21 @@ impl Steady {
         let (since, lowest) = self.rising.get_or_insert((now_ms, target));
         *lowest = (*lowest).min(target);
         let (since, lowest) = (*since, *lowest);
-        if (made as f64) < l * FILLS && last != VOICE_ALONE_BPS {
-            // It does not take what it may already.
-            if lowest != u64::MAX || self.holds(now_ms) {
+        if (made as f64) < l * FILLS && !returns {
+            // It does not take what it may already. One that is off is not told that there
+            // is no limit: nobody knows what it will want.
+            let free = |at| now_ms.saturating_sub(at) >= RISES_AFTER_MS;
+            if !on || self.holds(now_ms) || !self.free.is_some_and(free) {
                 return None;
             }
             *self = Self::default();
             return Some(self.tell(now_ms, u64::MAX));
         }
-        let (aim, after) = self.aim(now_ms, last)?;
+        let (aim, after) = if returns && last >= LEAST_TARGET_BPS {
+            (RETURNS_BPS, RISES_AFTER_MS)
+        } else {
+            self.aim(now_ms, last)?
+        };
         if !may_rise || now_ms.saturating_sub(since) < after {
             return None;
         }
@@ -567,25 +598,31 @@ mod tests {
     fn a_target_falls_at_once_and_rises_when_it_held() {
         let mut s = Steady::default();
         assert_eq!(
-            s.next(0, None, ALL, true),
+            s.next(0, None, ALL, true, true),
             None,
             "never limited: nothing to say"
         );
-        assert_eq!(s.next(100, Some(300_000), ALL, true), Some(300_000));
-        assert_eq!(s.next(200, Some(295_000), ALL, true), None);
-        assert_eq!(s.next(300, Some(100_000), ALL, true), Some(100_000));
+        assert_eq!(s.next(100, Some(300_000), ALL, true, true), Some(300_000));
+        assert_eq!(s.next(200, Some(295_000), ALL, true, true), None);
+        assert_eq!(s.next(300, Some(100_000), ALL, true, true), Some(100_000));
         // Up and down again within the time: nothing is told.
         for at in (400..20_000).step_by(100) {
             let up = at / 1_000 % 3 != 0;
-            let told = s.next(at, Some(if up { 400_000 } else { 100_000 }), ALL, true);
+            let told = s.next(
+                at,
+                Some(if up { 400_000 } else { 100_000 }),
+                ALL,
+                true,
+                true,
+            );
             assert_eq!(told, None, "at {at}");
         }
-        assert_eq!(s.next(20_000, Some(100_000), ALL, true), None);
+        assert_eq!(s.next(20_000, Some(100_000), ALL, true, true), None);
         // It holds: in three steps.
         let mut told = Vec::new();
         for at in (30_000..50_000).step_by(100) {
             let bps = if at == 31_000 { 120_000 } else { 400_000 };
-            told.extend(s.next(at, Some(bps), ALL, true).map(|b| (at, b)));
+            told.extend(s.next(at, Some(bps), ALL, true, true).map(|b| (at, b)));
         }
         let steps = [(35_000, 120_000), (40_100, 240_000), (45_200, 400_000)];
         assert_eq!(told, steps);
@@ -599,11 +636,11 @@ mod tests {
     #[test]
     fn a_limit_goes_step_by_step() {
         let (mut s, mut told) = (Steady::default(), Vec::new());
-        assert_eq!(s.next(0, Some(100_000), ALL, true), Some(100_000));
+        assert_eq!(s.next(0, Some(100_000), ALL, true, true), Some(100_000));
         for at in (1_000..40_000).step_by(100) {
             // It would like 400 kbit/s.
             let made = s.told().unwrap_or(u64::MAX).min(400_000);
-            told.extend(s.next(at, None, made, true).map(|b| (at, b)));
+            told.extend(s.next(at, None, made, true, true).map(|b| (at, b)));
         }
         let steps = [
             (6_000, 150_000),
@@ -614,7 +651,7 @@ mod tests {
         assert_eq!(told, steps);
         assert_eq!(s.told(), None);
         assert_eq!(
-            s.next(70_000, Some(50_000), ALL, true),
+            s.next(70_000, Some(50_000), ALL, true, true),
             Some(LEAST_TARGET_BPS),
             "and it is told again at once"
         );
@@ -629,11 +666,11 @@ mod tests {
     fn it_finds_what_a_line_bears() {
         let (mut s, mut told) = (Steady::default(), Vec::new());
         let (mut is, mut since) = (100_000, 0);
-        assert_eq!(s.next(0, Some(is), ALL, true), Some(is));
+        assert_eq!(s.next(0, Some(is), ALL, true, true), Some(is));
         for at in (100..90_000u64).step_by(100) {
             let too_much = is > 240_000 && at - since >= 1_000;
             let room = if too_much { 180_000 } else { 500_000 };
-            if let Some(b) = s.next(at, Some(room), ALL, true) {
+            if let Some(b) = s.next(at, Some(room), ALL, true, true) {
                 told.push((at / 1_000, b / 1_000));
                 (is, since) = (b, at);
             }
@@ -660,7 +697,7 @@ mod tests {
     #[test]
     fn after_a_short_fall_it_goes_back_to_what_stood() {
         let (mut s, mut told) = (Steady::default(), Vec::new());
-        assert_eq!(s.next(0, Some(400_000), ALL, true), Some(400_000));
+        assert_eq!(s.next(0, Some(400_000), ALL, true, true), Some(400_000));
         for at in (100..20_000u64).step_by(100) {
             let room = if (10_000..11_000).contains(&at) {
                 150_000
@@ -669,44 +706,82 @@ mod tests {
             };
             // Nothing beyond what it was: that is for the other tests.
             let made = if at < 10_000 { 0 } else { ALL };
-            told.extend(s.next(at, Some(room), made, true).map(|b| (at, b)));
+            let on = true;
+            told.extend(s.next(at, Some(room), made, on, true).map(|b| (at, b)));
         }
         assert_eq!(told[..2], [(10_000, 150_000), (13_000, 400_000)]);
     }
 
-    /// Where no picture fits the camera is told so after three seconds, and to come back
-    /// once one fitted for a while.
+    /// Where no picture fits the camera is told so after twelve seconds, to come back once
+    /// one fitted for a while, and the next time after three.
     ///
     /// Would catch: a picture sent into a line that can't carry it, for as long as the
-    /// call lasts; a camera switched off by a short dip.
+    /// call lasts; a camera switched off because the line had no room for some seconds.
     #[test]
     fn where_no_picture_fits_the_voice_alone_is_told() {
         let mut s = Steady::default();
-        assert_eq!(s.next(0, Some(200_000), ALL, true), Some(200_000));
+        assert_eq!(s.next(0, Some(200_000), ALL, true, true), Some(200_000));
         let mut told = Vec::new();
-        for at in (1_000..60_000).step_by(100) {
+        for at in (1_000..70_000).step_by(100) {
             let room = match at {
-                // Better for a moment, and then for good.
-                21_000..22_000 | 24_000.. => 300_000,
-                // A dip of two seconds, then one that stays.
-                1_000..3_000 | 10_000..24_000 => 40_000,
-                _ => 200_000,
+                // A dip of two seconds, one that stays but for a moment, and one more.
+                27_000..28_000 => 300_000,
+                1_000..3_000 | 10_000..30_000 | 60_000.. => 40_000,
+                0..10_000 => 200_000,
+                _ => 300_000,
             };
             // One that is off makes the sound alone.
-            let made = s.told().filter(|b| *b != VOICE_ALONE_BPS).unwrap_or(32_000);
-            told.extend(s.next(at, Some(room), made, true).map(|b| (at, b)));
+            let on = s.told() != Some(VOICE_ALONE_BPS);
+            let made = s.told().filter(|_| on).unwrap_or(32_000);
+            told.extend(s.next(at, Some(room), made, on, true).map(|b| (at, b)));
         }
         let want = [
             (1_000, LEAST_TARGET_BPS),
             (8_000, 150_000),
             (10_000, LEAST_TARGET_BPS),
-            (13_000, VOICE_ALONE_BPS),
-            (29_000, LEAST_TARGET_BPS),
-            (34_100, 125_000),
-            (40_000, 156_250),
-            (45_100, 300_000),
+            (22_000, VOICE_ALONE_BPS),
+            (35_000, LEAST_TARGET_BPS),
+            (40_100, 125_000),
+            (45_200, 156_250),
+            (50_300, 300_000),
+            (60_000, LEAST_TARGET_BPS),
+            (63_000, VOICE_ALONE_BPS),
         ];
         assert_eq!(told, want);
+    }
+
+    /// An app that switches its camera off when it is told the voice alone, and on again
+    /// only when there was room for 130 kbit/s for ten seconds.
+    ///
+    /// Would catch: a target that stays at the least because a camera that is off does not
+    /// take even that, and so a camera that never comes back (17 times of 17 in the
+    /// server's calls on 5 Mbit/s).
+    #[test]
+    fn a_camera_that_is_off_is_told_when_it_may_come_back() {
+        let (mut s, mut told) = (Steady::default(), Vec::new());
+        assert_eq!(s.next(0, Some(100_000), ALL, true, true), Some(100_000));
+        for at in (100..90_000u64).step_by(100) {
+            let room = match at {
+                0..20_000 => Some(40_000),
+                20_000..40_000 => Some(400_000),
+                _ => None,
+            };
+            // On again after a minute.
+            let on = !(12_000..60_000).contains(&at);
+            let made = if on { s.told().unwrap() } else { 32_000 };
+            told.extend(s.next(at, room, made, on, true).map(|b| (at, b)));
+        }
+        let off = [
+            (12_100, VOICE_ALONE_BPS),
+            (25_000, LEAST_TARGET_BPS),
+            (30_100, RETURNS_BPS),
+        ];
+        assert_eq!(told[..3], off);
+        // It stays there while it is off, and goes on from there.
+        assert!(
+            told[3].0 >= 60_000 && told[3].1 <= 2 * RETURNS_BPS,
+            "{told:?}"
+        );
     }
 
     /// Four on one line without room, of whom one is large: it comes down to the mean, and

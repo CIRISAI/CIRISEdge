@@ -541,11 +541,12 @@ pub enum CallEvent {
     },
     /// The target of all this node's app encodes, sound and pictures together: a fair
     /// share for each copy on its own line and on the lines of those who pass it on, the
-    /// narrowest of them. A lower one is told at once, a higher one after it held for five
-    /// seconds, and at most twice the last. The least with a picture in it is 100 kbit/s;
-    /// where this node's line has not even had that for three seconds it is 50, which
-    /// means the voice alone. There is none until a line first backs up, and until then
-    /// the encoder is free.
+    /// narrowest of them. A lower one is told at once, a higher one step by step, after
+    /// there was room for it for five seconds. The least with a picture in it is 100
+    /// kbit/s; where this node's line has not even had that for twelve seconds it is 50,
+    /// which means the voice alone. Once there is room again it is 100 and then 150, and
+    /// waits there for the camera. There is none until a line first backs up, and until
+    /// then the encoder is free.
     TargetBitrate {
         /// Bits per second; `u64::MAX` once there is no limit any more.
         bps: u64,
@@ -2117,8 +2118,9 @@ impl CallCore {
                 out.push(CoreOut::Event(CallEvent::TargetBitrate { bps }));
             }
         }
-        let made = sound.saturating_add(self.shares.own_picture_bps() as u64);
-        if let Some(bps) = self.target.next(now_ms, room, made, may_rise) {
+        let picture = self.shares.own_picture_bps() as u64;
+        let (made, on) = (sound.saturating_add(picture), picture > 0);
+        if let Some(bps) = self.target.next(now_ms, room, made, on, may_rise) {
             out.push(CoreOut::Event(CallEvent::TargetBitrate { bps }));
         }
         self.say_what_holds(now_ms, out);

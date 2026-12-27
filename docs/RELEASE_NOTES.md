@@ -23,8 +23,8 @@ Whoever passes pictures on now tells each of the others how large theirs may be,
 
 **A camera that does not flicker.** What an encoder is told to send changed up to twice a second, down to
 nothing and up again. It hears of less at once now, and of more step by step, after there was room for a while. It
-remembers what the line carried and what it did not. Where a line has no room for any picture for three seconds,
-it is told so, and the voice goes on alone (#1265).
+remembers what the line carried and what it did not. Where a line has no room for any picture for twelve seconds,
+it is told so, and the voice goes on alone until there is room again (#1265).
 
 **A camera stayed off on a line that was free.** After a large picture had filled a line for a moment, the rate
 could go back to a measure from the first second of the call, less than the voices alone need. The app was told
