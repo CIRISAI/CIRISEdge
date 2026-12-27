@@ -7,6 +7,31 @@ on both: what it learns on one it knows on the other, and what it is told to for
 travel between the owner's devices as the owner's own things do, sealed, and nobody else is sent them. The rest of
 it is in persist v63.8.0 and CIRISServer (CIRISAgent#840).
 
+# v47.9.1: a call starts quickly, however many there were before
+
+**Every call in a chat took longer to begin than the one before.** Each call left keys and records behind, and to
+let somebody in Edge looked through those of all earlier calls, one by one. After fifty calls in one chat it took
+8 to 9 seconds from answering until both were in, and past 20 seconds nobody got in at all. In 47.9.0 it was
+about twice as slow as in 47.8.0. Edge now looks only at what can still be used, and persist v63.6.1 reads only
+the records of the call in question (#1262, CIRISServer#1143).
+
+Between two whole nodes, one call after another in one chat, seconds from answering until both are in:
+
+| calls | 47.9.1 |
+|---|---|
+| 1 to 10 | 0.7 |
+| 41 to 50 | 0.9 |
+| 91 to 100 | 1.5 |
+| 191 to 200 | 2.9 |
+
+A chat that had become slow is quick again with the first call after the update: 13.5 seconds before, 1.5 after.
+**Both people need this release.** Where only one has it, the other's device still looks through everything, and
+in a chat with many calls they may not get through to each other.
+
+**Known.** It still grows a little with the number of calls. The first call after a pause, or after a ring of more
+than 15 seconds, takes about 1.5 seconds longer, because the link for sound and picture is opened only then
+(#1263).
+
 # v47.9.0: calls with several people, and 4K
 
 **Joining at once.** When three or four devices joined a call within a few seconds, two members often let

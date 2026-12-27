@@ -322,6 +322,7 @@ async fn admit_dave(s: &Scene, seed: u8) -> Dave {
                     group: &s.group,
                     member: &member,
                     head: &s.founding.0,
+                    further_heads: &[],
                     effective_at_ms: s.base + 410,
                     asserted_at_ms: s.base + 410,
                     voice: RoomVoice::Private(&s.head_a.0),

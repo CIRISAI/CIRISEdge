@@ -13,6 +13,20 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   owner adds it, and that the key was taken out again the same way. Tested on three real nodes, one of them a
   stranger's that is linked to both (`node_an_agent_keeps_the_same_in_both_places_it_runs_in`).
 
+## 47.9.1
+
+### Fixed
+- **A call no longer starts more slowly with every call its chat has had** (#1262, CIRISServer#1143). To let
+  somebody in, the Persist adapter asked the engine about every KeyPackage the member ever put in the room, and
+  each such question read all the MLS rows held. A last-resort package is never spent and an ordinary one only
+  by a Commit that cites it, so both are read from the rows now; the engine is asked only of cited packages, the
+  newest eight, and only for a device that has nothing else. A Welcome read before is not loaded again
+  (`StorePort::mls_welcomes_unread`, with a default for other stores).
+
+### Changed
+- **persist v63.6.1.** A question about a call reads that call's rows and not those of every call there ever was.
+  Whether a Welcome is a start is asked of its one Commit (`Engine::mls_is_welcome_start`). No migration.
+
 ## 47.9.0
 
 ### Changed

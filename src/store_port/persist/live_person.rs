@@ -1094,6 +1094,7 @@ async fn persist_adapter_a_second_devices_post_reads_once_its_occurrence_is_held
                     group: &group,
                     member: &p.pen.iss,
                     head: &row(&founding).0,
+                    further_heads: &[],
                     effective_at_ms: base + 400,
                     asserted_at_ms: base + 400,
                     voice: RoomVoice::Public,
