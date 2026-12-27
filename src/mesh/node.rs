@@ -3689,6 +3689,8 @@ struct Expected {
     room: crate::call::types::RoomRef,
     peers: Vec<PeerRef>,
     since: tokio::time::Instant,
+    /// When it was last said.
+    told: tokio::time::Instant,
     until: tokio::time::Instant,
 }
 
@@ -3930,9 +3932,10 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 .media_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // One that ran out is remembered for a while, so that it can't be begun anew.
+            // One that ran out is remembered while it is still said, so that it can't be
+            // begun anew.
             st.expected
-                .retain(|_, e| now.duration_since(e.since) < EXPECTED_IN_ALL * 2);
+                .retain(|_, e| now.duration_since(e.told) < EXPECTED_IN_ALL);
             let mut needed = st.needed(now);
             needed.retain(|p| !st.dests.contains_key(p));
             needed.into_iter().collect()
@@ -8331,6 +8334,7 @@ impl MeshHandle {
                 room: room.clone(),
                 peers,
                 since,
+                told: now,
                 until: (now + EXPECTED_FOR).min(since + EXPECTED_IN_ALL),
             };
             st.expected.insert(call, ring);
