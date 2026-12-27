@@ -3297,19 +3297,47 @@ impl Viewer {
 /// pictures that can be shown, not large ones of which some get through.
 ///
 /// Would catch: a publisher who never hears that the one who passes its picture on has no
-/// room for it. `UP`, `WANTS` (bit/s) and `SECONDS` set other lines.
+/// room for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn who_passes_on_for_all_says_how_large_a_picture_may_be() {
+    all_over_the_first(false, 500_000).await;
+}
+
+/// The same four, and the others have links to each other as well, which run through the
+/// first one's node: its line carries the nine copies all the same, and it knows only of
+/// its own three. The queue on a line is a router's, short, and drops what is too much.
+///
+/// Would catch: a limit that goes because nobody needs it, on a camera that is as small as
+/// it is because of that limit. It jumps back to its size, fills the line, is told again,
+/// and so on, every twelve seconds. And one who has no limit on a line that others share,
+/// takes what always stands on it for the line's own length, and leaves them no room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_a_line_that_others_share_a_limit_stays_and_nobody_takes_it_all() {
+    all_over_the_first(true, 300_000).await;
+}
+
+/// `UP`, `WANTS` (bit/s) and `SECONDS` set other lines; with `APP=climbs` a camera grows by
+/// half every 3.5 s, else it jumps to what it may.
+async fn all_over_the_first(through: bool, wants: u64) {
     let from_env = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().unwrap());
     let seconds = from_env("SECONDS", 40);
-    let (up, wants) = (from_env("UP", 5_000_000), from_env("WANTS", 500_000));
+    let (up, wants) = (from_env("UP", 5_000_000), from_env("WANTS", wants));
+    let climbs = std::env::var("APP").is_ok_and(|v| v == "climbs");
     // As a phone sends: a sound every 20 ms, and 15 pictures a second.
     let per_s = from_env("PICTURES", 15);
     let names = ["alice", "bob", "carol", "dave"];
     let mut w = World::new(&names).await;
-    for b in 1..4 {
-        w.connect(0, b).await;
+    for a in 0..4 {
+        for b in (a + 1..4).filter(|_| a == 0 || through) {
+            let path = if a == 0 {
+                PathKind::Neighbour
+            } else {
+                PathKind::Forwarded { hops: 2 }
+            };
+            w.connect_as(a, b, path, None).await;
+        }
     }
+    let first = w.nodes[0].hash;
     for a in &w.nodes {
         for b in &w.nodes {
             let model = crate::mesh::link::mem::DatagramModel {
@@ -3319,6 +3347,8 @@ async fn who_passes_on_for_all_says_how_large_a_picture_may_be() {
                 uplink: true,
                 overhead: 97,
                 max_age_ms: 8_000,
+                holds: through.then_some(80),
+                through: (through && a.hash != first && b.hash != first).then_some(first),
                 ..Default::default()
             };
             if a.hash != b.hash {
@@ -3368,8 +3398,10 @@ async fn who_passes_on_for_all_says_how_large_a_picture_may_be() {
         })
         .collect();
     let (mut bps, mut key) = ([wants; 4], [true; 4]);
+    let (mut may, mut grew) = ([wants; 4], [0u64; 4]);
     let mut made = [0u64; 4];
     let mut told: [Vec<(u64, u64)>; 4] = Default::default();
+    let mut off = [0u64; 4];
     for i in 0..seconds * 50 {
         let picture_due = i == 0 || i * per_s / 50 != (i - 1) * per_s / 50;
         let nth = i * per_s / 50;
@@ -3381,17 +3413,25 @@ async fn who_passes_on_for_all_says_how_large_a_picture_may_be() {
                         // Below 100 the app switches the camera off.
                         let camera = *t >= 100_000;
                         key[n] |= camera && bps[n] == 0;
-                        bps[n] = if camera {
+                        may[n] = if camera {
                             t.saturating_sub(32_000).min(wants)
                         } else {
                             0
                         };
+                        if !climbs || may[n] < bps[n] || bps[n] == 0 {
+                            bps[n] = may[n].min(if climbs && bps[n] == 0 { 68_000 } else { wants });
+                            grew[n] = i;
+                        }
                         told[n].push((i / 50, *t / 1_000));
                     }
                     CallEvent::KeyframeWanted { .. } => key[n] = true,
                     _ => {}
                 }
             }
+            if climbs && bps[n] < may[n] && i - grew[n] >= 175 {
+                (bps[n], grew[n]) = ((bps[n] * 3 / 2).min(may[n]), i);
+            }
+            off[n] += u64::from(bps[n] == 0);
             let mut media = vec![(CodecClass::Opaque, vec![7; 80])];
             if picture_due && bps[n] > 0 {
                 // A picture that stands alone is six times as large, and comes every ten
@@ -3442,9 +3482,20 @@ async fn who_passes_on_for_all_says_how_large_a_picture_may_be() {
         }
     }
     let sizes = made.map(|b| b / seconds / 1_000);
-    println!("{table}kbit/s made: {sizes:?}\ntold, second and kbit/s: {told:?}\n{counts:?}");
-    assert!(
-        least.0 >= 98 && least.1 >= 90,
-        "{table}{sizes:?} {counts:?}"
-    );
+    let off = off.map(|n| n * 2 / seconds);
+    println!("{table}camera off, of a hundred: {off:?}\nkbit/s made: {sizes:?}\ntold, second and kbit/s: {told:?}\n{counts:?}");
+    if through {
+        // Its camera may be off for a moment, and nobody's limit goes on a full line.
+        assert!(
+            least.0 >= 97 && least.1 >= 60 && off.iter().all(|n| *n <= 25),
+            "{table}{off:?} {sizes:?} {counts:?}"
+        );
+        let lifted = |t: &&(u64, u64)| t.1 >= u64::MAX / 1_000;
+        assert_eq!(told.iter().flatten().filter(lifted).count(), 0, "{told:?}");
+    } else {
+        assert!(
+            least.0 >= 98 && least.1 >= 90,
+            "{table}{sizes:?} {counts:?}"
+        );
+    }
 }

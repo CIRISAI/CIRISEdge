@@ -25,9 +25,29 @@ pub const LEAST_BPS: u64 = 50_000;
 /// it in the end.
 const FALL: f64 = 0.03;
 const RISE: f64 = 0.10;
-/// A higher target is told after it held this long (ms), and at most twice the last at a
-/// time. A camera that is switched on at every short rise is off again at the next fall.
+/// A higher target is told after there was room this long (ms): a camera that is switched
+/// on at every short rise is off again at the next fall.
 pub const RISES_AFTER_MS: u64 = 5_000;
+/// What it was before a fall, when that stood: back to it this soon (ms), if the fall was
+/// no longer ago than [`BACK_FOR_MS`]. Somebody else's try on the same line is over then.
+const BACK_AFTER_MS: u64 = 2_000;
+const BACK_FOR_MS: u64 = 20_000;
+/// A target that stands this long (ms) is one the line bears.
+const STANDS_MS: u64 = 4_000;
+/// One that the line did not bear is not tried again for this long (ms); until then the
+/// middle between it and what stands is.
+const BAD_FOR_MS: u64 = 30_000;
+/// The first rise is by this much, for it may be too much; one after a rise that stood is
+/// by [`RISES_ON`], and one beyond what the line did not bear a while ago by
+/// [`RISES_PAST`]. "No limit" is a rise like any other: how much the line bears that
+/// carried a small picture, nobody knows.
+const RISES_BY: f64 = 1.5;
+const RISES_ON: f64 = 2.0;
+const RISES_PAST: f64 = 1.25;
+/// A camera that makes less than this share of what it may is as large as it wants to be,
+const FILLS: f64 = 0.7;
+/// if it does for this long (ms). Then its limit goes.
+const CONTENT_AFTER_MS: u64 = 10_000;
 /// The least target with a picture in it, sound and picture together (bit/s).
 pub const LEAST_TARGET_BPS: u64 = 100_000;
 /// What is told where not even that fits: the voice alone.
@@ -59,6 +79,9 @@ pub struct Shares {
     /// The own sound as the app made it, once.
     own_sound_bits: u64,
     own_sound_bps: f64,
+    /// The own picture likewise.
+    own_picture_bits: u64,
+    own_picture_bps: f64,
 }
 
 /// To tell the source of a stream: no larger than this; `u64::MAX` lifts it.
@@ -84,6 +107,16 @@ impl Shares {
     /// The app made `bits` of sound.
     pub fn own_sound(&mut self, bits: u64) {
         self.own_sound_bits += bits;
+    }
+
+    /// The app made `bits` of picture.
+    pub fn own_picture(&mut self, bits: u64) {
+        self.own_picture_bits += bits;
+    }
+
+    /// The own picture (bit/s), as the app makes it.
+    pub fn own_picture_bps(&self) -> f64 {
+        self.own_picture_bps
     }
 
     /// The own sound (bit/s), as the app makes it.
@@ -120,6 +153,7 @@ impl Shares {
         self.since_ms = now_ms;
         self.sound_bps = per_s(std::mem::take(&mut self.sound_bits));
         self.own_sound_bps = per_s(std::mem::take(&mut self.own_sound_bits));
+        self.own_picture_bps = per_s(std::mem::take(&mut self.own_picture_bits));
         for s in self.streams.values_mut() {
             s.bps = per_s(std::mem::take(&mut s.bits));
             s.heard
@@ -239,15 +273,28 @@ impl Told {
     }
 }
 
-/// What the encoder is told: a lower target at once, a higher one after it held, and
-/// where no picture fits for a while that there is room for the voice alone.
+/// What the encoder is told: a lower target at once, a higher one after there was room for
+/// it, step by step, and where no picture fits for a while that there is room for the
+/// voice alone. It finds what the line bears by what stood and what did not.
 #[derive(Debug, Default)]
 pub struct Steady {
     told: Option<u64>,
+    /// Since when.
+    since_ms: u64,
     /// Since when there is no room for a picture.
     short: Option<u64>,
     /// Since when it could be higher, and the least it was since.
     rising: Option<(u64, u64)>,
+    /// What it rose from, until it stands.
+    rose: Option<u64>,
+    /// The last rise stood.
+    stood: bool,
+    /// What stood before a fall, and when that was.
+    back: Option<(u64, u64)>,
+    /// What the line did not bear, and when.
+    bad: Option<(u64, u64)>,
+    /// When the camera last made what it may.
+    filled_ms: u64,
 }
 
 impl Steady {
@@ -256,10 +303,56 @@ impl Steady {
         self.told
     }
 
-    /// There is room for `room` bit/s of sound and picture now (`None`: no limit). What to
-    /// tell, if anything: `u64::MAX` lifts it.
+    /// The camera is as small as it is because it was told to be.
+    pub fn holds(&self, now_ms: u64) -> bool {
+        self.told.is_some() && now_ms.saturating_sub(self.filled_ms) < CONTENT_AFTER_MS
+    }
+
+    fn tell(&mut self, now_ms: u64, bps: u64) -> u64 {
+        self.told = Some(bps).filter(|b| *b != u64::MAX);
+        (self.rising, self.since_ms, self.filled_ms) = (None, now_ms, now_ms);
+        bps
+    }
+
+    /// Where to from `last` with room for more, and after how long; `None`: not yet.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )] // rates far below 2^52
+    fn aim(&self, now_ms: u64, last: u64) -> Option<(u64, u64)> {
+        let times = |by: f64| (last as f64 * by) as u64;
+        let ago = |at: u64| now_ms.saturating_sub(at);
+        if last < LEAST_TARGET_BPS {
+            return Some((LEAST_TARGET_BPS, RISES_AFTER_MS));
+        }
+        if let Some((b, _)) = self.back.filter(|(_, at)| ago(*at) < BACK_FOR_MS) {
+            if b > times(1.0 + RISE) {
+                return Some((b, BACK_AFTER_MS));
+            }
+        }
+        match self.bad {
+            Some((b, at)) if b > last && ago(at) < BAD_FOR_MS => {
+                let middle = last + (b - last) / 2;
+                (middle > times(1.0 + RISE)).then_some((middle, RISES_AFTER_MS))
+            }
+            Some(_) => Some((times(RISES_PAST), RISES_AFTER_MS)),
+            None if self.stood => Some((times(RISES_ON), RISES_AFTER_MS)),
+            None => Some((times(RISES_BY), RISES_AFTER_MS)),
+        }
+    }
+
+    /// There is room for `room` bit/s of sound and picture now (`None`: no limit), and the
+    /// app makes `made`. What to tell, if anything: `u64::MAX` lifts it. Where it
+    /// `may_rise` no longer for a moment, a rise that is due waits for that.
     #[allow(clippy::cast_precision_loss)] // rates far below 2^52
-    pub fn next(&mut self, now_ms: u64, room: Option<u64>) -> Option<u64> {
+    pub fn next(
+        &mut self,
+        now_ms: u64,
+        room: Option<u64>,
+        made: u64,
+        may_rise: bool,
+    ) -> Option<u64> {
         let target = match room {
             Some(bps) if bps < LEAST_TARGET_BPS => {
                 let since = *self.short.get_or_insert(now_ms);
@@ -277,13 +370,28 @@ impl Steady {
             }
         };
         let Some(last) = self.told else {
-            self.told = Some(target).filter(|t| *t != u64::MAX);
-            return self.told;
+            return (target != u64::MAX).then(|| self.tell(now_ms, target));
         };
+        let stands = now_ms.saturating_sub(self.since_ms) >= STANDS_MS;
+        if stands && self.rose.take().is_some() {
+            (self.stood, self.back) = (true, None);
+            // It bears what it did not a while ago.
+            self.bad = self.bad.filter(|(_, at)| *at != 0);
+        }
+        // One that is off makes nothing because it was told so.
+        if last == VOICE_ALONE_BPS || made as f64 >= last as f64 * FILLS {
+            self.filled_ms = now_ms;
+        }
         let (t, l) = (target as f64, last as f64);
         if t < l * (1.0 - FALL) {
-            (self.told, self.rising) = (Some(target), None);
-            return Some(target);
+            if let Some(from) = self.rose.take() {
+                self.bad = Some((last, now_ms));
+                self.back = Some((from, now_ms));
+            } else if stands {
+                self.back = Some((last, now_ms));
+            }
+            self.stood = false;
+            return Some(self.tell(now_ms, target));
         }
         if t <= l * (1.0 + RISE) {
             self.rising = None;
@@ -291,18 +399,24 @@ impl Steady {
         }
         let (since, lowest) = self.rising.get_or_insert((now_ms, target));
         *lowest = (*lowest).min(target);
-        if now_ms.saturating_sub(*since) < RISES_AFTER_MS {
+        let (since, lowest) = (*since, *lowest);
+        if (made as f64) < l * FILLS && last != VOICE_ALONE_BPS {
+            // It does not take what it may already.
+            if lowest != u64::MAX || self.holds(now_ms) {
+                return None;
+            }
+            *self = Self::default();
+            return Some(self.tell(now_ms, u64::MAX));
+        }
+        let (aim, after) = self.aim(now_ms, last)?;
+        if !may_rise || now_ms.saturating_sub(since) < after {
             return None;
         }
-        let lowest = *lowest;
-        self.rising = None;
-        if lowest == u64::MAX {
-            self.told = None;
-            return Some(u64::MAX);
+        self.rose = Some(last);
+        if self.bad.is_some_and(|(b, _)| lowest.min(aim) >= b) {
+            self.bad = Some((lowest.min(aim), 0));
         }
-        let next = lowest.min(last.saturating_mul(2));
-        self.told = Some(next);
-        Some(next)
+        Some(self.tell(now_ms, lowest.min(aim)))
     }
 }
 
@@ -374,53 +488,136 @@ mod tests {
         assert_eq!(s.to_say(now, None, 0.8), vec![]);
     }
 
+    /// A camera that makes all it may.
+    const ALL: u64 = u64::MAX;
+
     /// A lower target is told at once. A higher one is told after it held for five
-    /// seconds, the least it was in them, and at most twice the last.
+    /// seconds, the least it was in them: half as much again, and twice as much once that
+    /// stood.
     ///
     /// Would catch: a camera that comes and goes with every short rise.
     #[test]
     fn a_target_falls_at_once_and_rises_when_it_held() {
         let mut s = Steady::default();
-        assert_eq!(s.next(0, None), None, "never limited: nothing to say");
-        assert_eq!(s.next(100, Some(300_000)), Some(300_000));
-        assert_eq!(s.next(200, Some(295_000)), None);
-        assert_eq!(s.next(300, Some(100_000)), Some(100_000));
+        assert_eq!(
+            s.next(0, None, ALL, true),
+            None,
+            "never limited: nothing to say"
+        );
+        assert_eq!(s.next(100, Some(300_000), ALL, true), Some(300_000));
+        assert_eq!(s.next(200, Some(295_000), ALL, true), None);
+        assert_eq!(s.next(300, Some(100_000), ALL, true), Some(100_000));
         // Up and down again within the time: nothing is told.
         for at in (400..20_000).step_by(100) {
             let up = at / 1_000 % 3 != 0;
-            let told = s.next(at, Some(if up { 400_000 } else { 100_000 }));
+            let told = s.next(at, Some(if up { 400_000 } else { 100_000 }), ALL, true);
             assert_eq!(told, None, "at {at}");
         }
-        assert_eq!(s.next(20_000, Some(100_000)), None);
-        // It holds: in two steps.
+        assert_eq!(s.next(20_000, Some(100_000), ALL, true), None);
+        // It holds: in three steps.
         let mut told = Vec::new();
-        for at in (30_000..42_000).step_by(100) {
-            let bps = if at == 31_000 { 180_000 } else { 400_000 };
-            told.extend(s.next(at, Some(bps)).map(|b| (at, b)));
+        for at in (30_000..50_000).step_by(100) {
+            let bps = if at == 31_000 { 120_000 } else { 400_000 };
+            told.extend(s.next(at, Some(bps), ALL, true).map(|b| (at, b)));
         }
-        assert_eq!(told, vec![(35_000, 180_000), (40_100, 360_000)]);
-        assert_eq!(s.next(42_000, Some(360_000)), None);
-        // No limit any more: the same wait, then all of it.
-        let mut told = Vec::new();
-        for at in (50_000..60_000).step_by(100) {
-            told.extend(s.next(at, None).map(|b| (at, b)));
+        let steps = [(35_000, 120_000), (40_100, 240_000), (45_200, 400_000)];
+        assert_eq!(told, steps);
+    }
+
+    /// "No limit" is a rise like any other, up to where the camera makes less than it may:
+    /// then its limit goes.
+    ///
+    /// Would catch: a camera that jumps from a tenth of its size to all of it because the
+    /// line had room for the tenth, fills it, and is told again, for ever.
+    #[test]
+    fn a_limit_goes_step_by_step() {
+        let (mut s, mut told) = (Steady::default(), Vec::new());
+        assert_eq!(s.next(0, Some(100_000), ALL, true), Some(100_000));
+        for at in (1_000..40_000).step_by(100) {
+            // It would like 400 kbit/s.
+            let made = s.told().unwrap_or(u64::MAX).min(400_000);
+            told.extend(s.next(at, None, made, true).map(|b| (at, b)));
         }
-        assert_eq!(told, vec![(55_000, u64::MAX)]);
+        let steps = [
+            (6_000, 150_000),
+            (11_100, 300_000),
+            (16_200, 600_000),
+            (26_200, u64::MAX),
+        ];
+        assert_eq!(told, steps);
         assert_eq!(s.told(), None);
-        assert_eq!(s.next(70_000, Some(50_000)), Some(LEAST_TARGET_BPS));
+        assert_eq!(
+            s.next(70_000, Some(50_000), ALL, true),
+            Some(LEAST_TARGET_BPS),
+            "and it is told again at once"
+        );
+    }
+
+    /// A line that bears 240 kbit/s, and says a second after a rise that it was too much:
+    /// the target finds that by halves, stays there, and tries for more every half minute.
+    ///
+    /// Would catch: the same rise tried every five seconds, each time at the cost of a
+    /// second of pictures; and a camera that starts from the bottom after each.
+    #[test]
+    fn it_finds_what_a_line_bears() {
+        let (mut s, mut told) = (Steady::default(), Vec::new());
+        let (mut is, mut since) = (100_000, 0);
+        assert_eq!(s.next(0, Some(is), ALL, true), Some(is));
+        for at in (100..90_000u64).step_by(100) {
+            let too_much = is > 240_000 && at - since >= 1_000;
+            let room = if too_much { 180_000 } else { 500_000 };
+            if let Some(b) = s.next(at, Some(room), ALL, true) {
+                told.push((at / 1_000, b / 1_000));
+                (is, since) = (b, at);
+            }
+        }
+        let want = [
+            (5, 150),
+            (10, 300),
+            (11, 180),
+            (16, 240),
+            (21, 270),
+            (22, 180),
+            (24, 240),
+            (52, 300),
+            (53, 180),
+            (55, 240),
+            (60, 270),
+            (61, 180),
+            (63, 240),
+        ];
+        assert_eq!(told, want);
+    }
+
+    /// Somebody else's try on the same line costs this one a moment, not its size.
+    #[test]
+    fn after_a_short_fall_it_goes_back_to_what_stood() {
+        let (mut s, mut told) = (Steady::default(), Vec::new());
+        assert_eq!(s.next(0, Some(400_000), ALL, true), Some(400_000));
+        for at in (100..20_000u64).step_by(100) {
+            let room = if (10_000..11_000).contains(&at) {
+                150_000
+            } else {
+                800_000
+            };
+            // Nothing beyond what it was: that is for the other tests.
+            let made = if at < 10_000 { 0 } else { ALL };
+            told.extend(s.next(at, Some(room), made, true).map(|b| (at, b)));
+        }
+        assert_eq!(told[..2], [(10_000, 150_000), (13_000, 400_000)]);
     }
 
     /// Where no picture fits the camera is told so after three seconds, and to come back
-    /// once one fitted for five.
+    /// once one fitted for a while.
     ///
     /// Would catch: a picture sent into a line that can't carry it, for as long as the
     /// call lasts; a camera switched off by a short dip.
     #[test]
     fn where_no_picture_fits_the_voice_alone_is_told() {
         let mut s = Steady::default();
-        assert_eq!(s.next(0, Some(200_000)), Some(200_000));
+        assert_eq!(s.next(0, Some(200_000), ALL, true), Some(200_000));
         let mut told = Vec::new();
-        for at in (1_000..40_000).step_by(100) {
+        for at in (1_000..60_000).step_by(100) {
             let room = match at {
                 // Better for a moment, and then for good.
                 21_000..22_000 | 24_000.. => 300_000,
@@ -428,16 +625,19 @@ mod tests {
                 1_000..3_000 | 10_000..24_000 => 40_000,
                 _ => 200_000,
             };
-            told.extend(s.next(at, Some(room)).map(|b| (at, b)));
+            // One that is off makes the sound alone.
+            let made = s.told().filter(|b| *b != VOICE_ALONE_BPS).unwrap_or(32_000);
+            told.extend(s.next(at, Some(room), made, true).map(|b| (at, b)));
         }
         let want = [
             (1_000, LEAST_TARGET_BPS),
-            (8_000, 200_000),
+            (8_000, 150_000),
             (10_000, LEAST_TARGET_BPS),
             (13_000, VOICE_ALONE_BPS),
             (29_000, LEAST_TARGET_BPS),
-            (34_100, 200_000),
-            (39_200, 300_000),
+            (34_100, 125_000),
+            (40_000, 156_250),
+            (45_100, 300_000),
         ];
         assert_eq!(told, want);
     }

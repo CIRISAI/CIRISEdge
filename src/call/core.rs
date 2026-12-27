@@ -62,6 +62,7 @@ use super::wire::{
     decode, encode, CallFrame, Carries, PictureMissing, PictureRoom, BASE_FRAME_BUDGET,
     CHUNK_OVERHEAD, LARGE_FRAME_BUDGET, TAG_LEN,
 };
+use crate::mesh::budget::LineReading;
 use crate::store_port::PeerRef;
 
 /// Members one call attends at once.
@@ -994,6 +995,8 @@ pub struct CallCore {
     stranded_since: Option<u64>,
     stranded_reported: bool,
     target: Steady,
+    /// What the far ends say of the own line.
+    line: Option<LineReading>,
     counts: BTreeMap<&'static str, u64>,
     legs: BTreeMap<MemberIx, LegRec>,
     stream_meta: BTreeMap<StreamId, StreamMeta>,
@@ -1074,6 +1077,7 @@ impl CallCore {
             stranded_since: None,
             stranded_reported: false,
             target: Steady::default(),
+            line: None,
             counts: BTreeMap::new(),
             legs: BTreeMap::new(),
             stream_meta: BTreeMap::new(),
@@ -1830,14 +1834,15 @@ impl CallCore {
                     let _ = s;
                     let (bytes, class, deadline_ms) =
                         (Arc::clone(&u.bytes), u.class, u.deadline_ms);
+                    let made = 8 * bytes.len().saturating_sub(CHUNK_OVERHEAD) as u64;
                     if class == super::types::Class::Video {
                         self.copies = to.len();
                         self.copies_ms = Some(now_ms);
+                        self.shares.own_picture(made);
                     } else {
                         let bits = 8 * wire_bytes(bytes.len()) as u64;
                         self.shares.sound(bits * to.len() as u64);
-                        let made = bytes.len().saturating_sub(CHUNK_OVERHEAD);
-                        self.shares.own_sound(8 * made as u64);
+                        self.shares.own_sound(made);
                     }
                     for m in to {
                         self.pace_to(m, &bytes, class, deadline_ms, out);
@@ -2098,7 +2103,10 @@ impl CallCore {
         let room = picture.map(|p| p.saturating_add(sound));
         let short = own.is_some_and(|p| p.saturating_add(sound) < LEAST_TARGET_BPS);
         let room = room.map(|r| if short { r } else { r.max(LEAST_TARGET_BPS) });
-        if let Some(bps) = self.target.next(now_ms, room) {
+        // Nobody grows on a line without room.
+        let may_rise = self.line.is_none_or(|l| l.has_room());
+        let made = sound.saturating_add(self.shares.own_picture_bps() as u64);
+        if let Some(bps) = self.target.next(now_ms, room, made, may_rise) {
             out.push(CoreOut::Event(CallEvent::TargetBitrate { bps }));
         }
     }
@@ -2805,6 +2813,16 @@ impl CallCore {
             self.sender.note_keyframe(stream);
             out.push(CoreOut::Event(CallEvent::KeyframeWanted { stream }));
         }
+    }
+
+    /// What the far ends say of the own line; `None`: nothing.
+    pub fn on_line(&mut self, line: Option<&LineReading>) {
+        self.line = line.copied();
+    }
+
+    /// The camera is as small as it is because it was told to be.
+    pub fn is_limited(&self, now_ms: u64) -> bool {
+        self.target.holds(now_ms)
     }
 
     /// Whether a frame waits to be sealed: the driver gives [`CoreIn::Seal`]

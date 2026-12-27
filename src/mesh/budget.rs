@@ -182,6 +182,16 @@ pub struct LineReading {
     pub through_bps: Option<f64>,
     /// Nothing is heard of what went out a while ago: `queue_ms` is for how long.
     pub silent: bool,
+    /// The camera is as small as it is because it was told to be.
+    pub limited: bool,
+}
+
+impl LineReading {
+    /// Nothing stands on it and hardly anything is lost: it may bear more.
+    #[must_use]
+    pub fn has_room(&self) -> bool {
+        self.queue_ms < LINE_ROOM_MS && self.lost < LINE_LOSES_ROOM && !self.silent
+    }
 }
 
 /// The budget's pure state.
@@ -234,6 +244,8 @@ pub struct BudgetCore {
     silent: bool,
     /// Since when the rate is down to empty the line.
     draining: Option<u64>,
+    /// The rate before a line was emptied that was not full.
+    before: Option<f64>,
     /// The probe under way: since when, and the rate before it.
     probe: Option<(u64, f64)>,
     /// How many in a row found room, and when the next may be.
@@ -507,14 +519,17 @@ impl BudgetCore {
                 // After a time in which nothing came at all: what it carried before.
                 let known = |c: Option<(u64, f64)>| c.map_or(0.0, |(_, c)| c);
                 let c = known(self.capacity).max(known(self.carried));
-                self.rate = self.rate.map(|r| r.max(c * BACK_TO_CAPACITY));
+                let least = self.before.take().unwrap_or(c * BACK_TO_CAPACITY);
+                self.rate = self.rate.map(|r| r.max(least));
             }
         } else if self.rate.is_some() && now_ms.saturating_sub(self.empty_ms) >= LINE_EMPTY_EVERY_MS
         {
             self.empty_ms = now_ms;
+            let before = self.rate;
             self.cut_for(now_ms, queue, use_now);
-        } else if queue < LINE_ROOM_MS && line.lost < LINE_LOSES_ROOM {
-            self.climb(now_ms, line.now_ms);
+            self.before = before;
+        } else if line.has_room() {
+            self.climb(now_ms, line.now_ms, line.limited);
         } else {
             self.clear_since = None;
         }
@@ -535,6 +550,7 @@ impl BudgetCore {
         self.clear_since = None;
         self.probe = None;
         self.found = 0;
+        self.before = None;
         self.draining = Some(now_ms);
         self.last_md_ms = Some(now_ms);
         if self.rate.is_none() {
@@ -546,15 +562,19 @@ impl BudgetCore {
         }
     }
 
-    /// The line has room: probe, or lift a budget nobody needs.
-    fn climb(&mut self, now_ms: u64, stands_ms: u64) {
+    /// The line has room: probe, or lift a budget nobody needs. One that a camera is held
+    /// to (`limited`) is needed: it is not used because of that. Lifted, the camera jumps
+    /// back to its size and fills the line, and this node takes what others leave on it
+    /// for the line's own length.
+    fn climb(&mut self, now_ms: u64, stands_ms: u64, limited: bool) {
         let since = *self.clear_since.get_or_insert(now_ms);
         let Some(r) = self.rate else { return };
         let unused = self
             .used_against
             .is_some_and(|was| self.used_bps < was * LIFT_USE_RATIO);
         let clear_for = now_ms.saturating_sub(since);
-        if clear_for >= LIFT_AFTER_MS && unused && self.last_sent_bps < r * LIFT_USE_RATIO {
+        let unused = unused && self.last_sent_bps < r * LIFT_USE_RATIO;
+        if clear_for >= LIFT_AFTER_MS && unused && !limited {
             self.rate = None;
             self.probe = None;
             self.tokens = 0.0;
@@ -795,11 +815,13 @@ impl BudgetCore {
     }
 
     /// What the rate leaves media after control (bits/s), `None` when no
-    /// budget is in force.
+    /// budget is in force. That a line is emptied for a moment that was not full is not
+    /// told: no camera is that quick, and it would stay small for seconds.
     #[must_use]
     pub fn media_bps(&self) -> Option<f64> {
         let told = if self.by_line { LINE_TOLD } else { 1.0 };
-        self.rate.map(|r| (r - self.control_bps).max(0.0) * told)
+        let rate = self.rate.map(|r| r.max(self.before.unwrap_or(0.0)));
+        rate.map(|r| (r - self.control_bps).max(0.0) * told)
     }
 }
 
@@ -1555,15 +1577,40 @@ mod tests {
                 queue_ms: if start { 200 } else { 0 },
                 now_ms,
                 through_bps: Some(through),
+                limited: true,
                 ..LineReading::default()
             };
             assert!(b.take(t, Class::Audio, bits));
             b.observe_line(t, &line);
-            if t > 8_000 && b.draining.is_none() {
-                let r = b.rate.unwrap_or(f64::MAX);
+            if t > 8_000 {
+                let r = b.rate.unwrap().max(b.before.unwrap_or(0.0));
                 assert!(r > 1e6, "at {t}: {r}");
             }
         }
+    }
+
+    /// Would catch: a budget that is lifted because a camera makes little, which does so
+    /// because it is held to it (#1259, the four calls on 5 Mbit/s).
+    #[test]
+    fn a_budget_a_camera_is_held_to_is_not_lifted() {
+        let mut b = BudgetCore::default();
+        let mut lifted = None;
+        for t in (0..40_000u64).step_by(100) {
+            let full = t < 1_000;
+            let line = LineReading {
+                queue_ms: if full { 200 } else { 0 },
+                now_ms: if full { 200 } else { 0 },
+                through_bps: Some(if full { 1.0e6 } else { 1.0e5 }),
+                limited: t < 20_000,
+                ..LineReading::default()
+            };
+            assert!(b.take(t, Class::Audio, 10_000.0));
+            b.observe_line(t, &line);
+            if t > 1_000 && b.rate_bps().is_none() {
+                lifted = lifted.or(Some(t));
+            }
+        }
+        assert_eq!(lifted, Some(20_000));
     }
 
     /// A line of `carries` bits/s whose queue holds seconds, fed by an encoder that
@@ -1627,6 +1674,7 @@ mod tests {
                         lost: 0,
                         through_bps: Some(if is > 0 { carries } else { rate.min(carries) }),
                         silent: false,
+                        limited: false,
                     }
                 };
                 b.observe_line(t, &line);
@@ -1702,6 +1750,7 @@ mod tests {
             lost: 0,
             through_bps: Some(3.0e5),
             silent: false,
+            limited: false,
         };
         b.observe_line(0, &line(500));
         let (mut pieces, mut spent, mut had) = (0, 0.0, 0.0);
