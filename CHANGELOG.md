@@ -12,6 +12,11 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   `alm_sound_alone`.
 - **A standby is sent the sound alone** (#1259), as the design has it, and not the base layer of the picture as
   well: every picture went twice. Of a stream without sound it is sent the base layer as before.
+- **Who passes pictures on says how large they may be** (#1265). An encoder heard of its own line only; where one
+  in the middle passed on for all, the others' pictures stayed too large for its line, and most could not be
+  shown. Every copy has the same share now, and the publisher goes by the narrowest line on the way. An older
+  node drops the message unread. Counters: `call_picture_room_said`, `call_picture_room_heard`,
+  `call_picture_room_not_taken`.
 - What does not go out because this node's own picture is too much is told to the encoder, not to the tree, which
   threw listeners out for it. Counter: `call_drop_own_gives`.
 

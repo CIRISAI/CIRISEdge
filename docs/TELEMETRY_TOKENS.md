@@ -186,6 +186,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_peer_has_no_key_package` | `src/mesh/wire/call.rs` |
 | `call_picture_missing_heard` | `src/call/core.rs` |
 | `call_picture_missing_said` | `src/call/core.rs` |
+| `call_picture_room_heard` | `src/call/core.rs` |
+| `call_picture_room_not_taken` | `src/call/core.rs` |
+| `call_picture_room_said` | `src/call/core.rs` |
 | `call_publisher_unnamed` | `src/call/recv.rs` |
 | `call_refuse` | `src/call/wire.rs` |
 | `call_refused` | `src/mesh/wire/call.rs` |
@@ -1151,4 +1154,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1142 tokens.
+1145 tokens.

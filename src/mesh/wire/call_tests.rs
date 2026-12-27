@@ -3268,3 +3268,171 @@ async fn measure_a_4k_call() {
         drop(keep);
     }
 }
+
+/// What a viewer makes of the pictures that come: one can be shown if it stands alone, or
+/// if the one before it was.
+#[derive(Default, Clone)]
+struct Viewer {
+    last: Option<u32>,
+    came: u32,
+    shown: u32,
+    keys: u32,
+}
+
+impl Viewer {
+    fn see(&mut self, bytes: &[u8]) {
+        let n = u32::from_be_bytes(bytes[1..5].try_into().unwrap());
+        let key = bytes[0] == 1;
+        self.came += 1;
+        self.keys += u32::from(key);
+        if key || (n > 0 && self.last == Some(n - 1)) {
+            self.last = Some(n);
+            self.shown += 1;
+        }
+    }
+}
+
+/// Four, of whom one alone has a link to each of the others and passes everything on: its
+/// line carries nine copies. What the others see must be what that line carries: smaller
+/// pictures that can be shown, not large ones of which some get through.
+///
+/// Would catch: a publisher who never hears that the one who passes its picture on has no
+/// room for it. `UP`, `WANTS` (bit/s) and `SECONDS` set other lines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_passes_on_for_all_says_how_large_a_picture_may_be() {
+    let from_env = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().unwrap());
+    let seconds = from_env("SECONDS", 40);
+    let (up, wants) = (from_env("UP", 5_000_000), from_env("WANTS", 500_000));
+    // As a phone sends: a sound every 20 ms, and 15 pictures a second.
+    let per_s = from_env("PICTURES", 15);
+    let names = ["alice", "bob", "carol", "dave"];
+    let mut w = World::new(&names).await;
+    for b in 1..4 {
+        w.connect(0, b).await;
+    }
+    for a in &w.nodes {
+        for b in &w.nodes {
+            let model = crate::mesh::link::mem::DatagramModel {
+                mtu: 1_323,
+                delay_ms: 10..=10,
+                rate_bps: Some(up),
+                uplink: true,
+                overhead: 97,
+                max_age_ms: 8_000,
+                ..Default::default()
+            };
+            if a.hash != b.hash {
+                w.net.set_datagram_model(a.hash, b.hash, model);
+            }
+        }
+    }
+    w.hear_the_line();
+    w.join_all().await;
+    let mut streams = Vec::new();
+    for n in &w.nodes {
+        let codecs = CodecMap::new([CodecToken::H264, CodecToken::Opus]).unwrap();
+        let made = n
+            .wire
+            .publish_track(codecs, Framing::Fragments, StreamKind::Media)
+            .await;
+        streams.push(made.unwrap());
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let start = w.nodes[0].clock.now_ms();
+    let hears: Vec<_> = w
+        .nodes
+        .iter()
+        .map(|n| {
+            let (wire, streams) = (n.wire.clone(), streams.clone());
+            tokio::spawn(async move {
+                let (mut views, mut sounds) = (vec![Viewer::default(); 4], [0u32; 4]);
+                while let Ok(Some(f)) =
+                    tokio::time::timeout(Duration::from_secs(3), wire.next_call_frame()).await
+                {
+                    let of = streams.iter().position(|v| *v == f.stream).unwrap();
+                    // The first ten seconds are for finding out what fits.
+                    if f.source_ms < start + 10_000 {
+                        if f.codec != CodecClass::Opaque {
+                            views[of].see(&f.bytes);
+                            views[of].came = 0;
+                            views[of].shown = 0;
+                        }
+                    } else if f.codec == CodecClass::Opaque {
+                        sounds[of] += 1;
+                    } else {
+                        views[of].see(&f.bytes);
+                    }
+                }
+                (views, sounds)
+            })
+        })
+        .collect();
+    let (mut bps, mut key) = ([wants; 4], [true; 4]);
+    let mut made = [0u64; 4];
+    for i in 0..seconds * 50 {
+        let picture_due = i == 0 || i * per_s / 50 != (i - 1) * per_s / 50;
+        let nth = i * per_s / 50;
+        for (n, node) in w.nodes.iter().enumerate() {
+            for e in call_events(&events_of(&node.wire).await) {
+                match e {
+                    CallEvent::TargetBitrate { bps: t } => bps[n] = (*t).min(wants),
+                    CallEvent::KeyframeWanted { .. } => key[n] = true,
+                    _ => {}
+                }
+            }
+            let mut media = vec![(CodecClass::Opaque, vec![7; 80])];
+            if picture_due {
+                // A picture that stands alone is six times as large, and comes every ten
+                // seconds and when it is asked for.
+                let alone = std::mem::take(&mut key[n]) || nth % (per_s * 10) == 0;
+                let size = (bps[n] / 8 / per_s).max(8) * if alone { 6 } else { 1 };
+                made[n] += size * 8;
+                let mut picture = vec![u8::from(alone)];
+                picture.extend_from_slice(&u32::try_from(nth).unwrap().to_be_bytes());
+                picture.resize(usize::try_from(size).unwrap(), 7);
+                media.push((CodecClass::TemporalLayered, picture));
+            }
+            for (codec, bytes) in media {
+                let frame = MediaFrame {
+                    codec,
+                    layer: Layer::BASE,
+                    bytes,
+                    capture_ms: node.clock.now_ms(),
+                };
+                let _ = node.wire.push_media(streams[n], frame);
+            }
+        }
+        let wait = (start + (i + 1) * 20).saturating_sub(w.nodes[0].clock.now_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    let mut seen = Vec::new();
+    for h in hears {
+        seen.push(h.await.unwrap());
+    }
+    let counts: Vec<_> = w.nodes.iter().map(|n| n.wire.call_counters()).collect();
+    let whole = |per_s: u64| u32::try_from((seconds - 10) * per_s).unwrap();
+    let mut table = String::new();
+    let mut least = (100, 100);
+    for (l, (views, sounds)) in seen.iter().enumerate() {
+        for s in (0..4).filter(|s| *s != l) {
+            let (v, of) = (&views[s], |n: u32| n * 100 / whole(per_s));
+            let sound = sounds[s] * 100 / whole(50);
+            let line = format!(
+                "{} of {}: sound {sound}, came {}, shown {}, alone {}\n",
+                names[l],
+                names[s],
+                of(v.came),
+                of(v.shown),
+                v.keys
+            );
+            table.push_str(&line);
+            least = (least.0.min(sound), least.1.min(of(v.shown)));
+        }
+    }
+    let sizes = made.map(|b| b / seconds / 1_000);
+    println!("{table}kbit/s made: {sizes:?}\n{counts:?}");
+    assert!(
+        least.0 >= 98 && least.1 >= 90,
+        "{table}{sizes:?} {counts:?}"
+    );
+}

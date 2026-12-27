@@ -81,6 +81,7 @@ const KIND_STAMP: u8 = 0x08;
 const KIND_HELLO: u8 = 0x09;
 const KIND_CARRIES: u8 = 0x0A;
 const KIND_PICTURE_MISSING: u8 = 0x0B;
+const KIND_PICTURE_ROOM: u8 = 0x0C;
 /// [`Hello`]'s flag: the sender holds a leaf of the group it names.
 const HELLO_MEMBER: u8 = 0x01;
 
@@ -753,6 +754,48 @@ impl PictureMissing {
                     } else {
                         Err(WireError::TrailingBytes)
                     }
+                }))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Kind 0x0C: whoever passes `stream` on has room for a picture of no more than `bps`
+/// ([`super::fair`]). It goes to where the stream comes from, up to its publisher, and
+/// only to an end that said [`Carries`]; any other drops it unread. More after the two is
+/// for later, and ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureRoom {
+    /// The stream.
+    pub stream: StreamId,
+    /// The largest picture rate, bit/s; `u64::MAX`: no limit any more.
+    pub bps: u64,
+}
+
+impl PictureRoom {
+    /// The message: `ver || kind || stream || bps_be8`.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(42);
+        prefix(&mut out, KIND_PICTURE_ROOM);
+        out.extend_from_slice(&self.stream.0);
+        out.extend_from_slice(&self.bps.to_be_bytes());
+        out
+    }
+
+    /// The message in `bytes`; `None` where it is of another kind.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Result<Self, WireError>> {
+        match bytes {
+            [CALL_VERSION, KIND_PICTURE_ROOM, body @ ..] => {
+                let mut cur = Reader { rest: body };
+                Some(cur.array32().and_then(|s| {
+                    let bps = cur.u64()?;
+                    Ok(Self {
+                        stream: StreamId(s),
+                        bps,
+                    })
                 }))
             }
             _ => None,
