@@ -1,5 +1,49 @@
 # CIRISEdge Release Notes
 
+# v47.10.0: video calls with four people
+
+**Nobody loses a voice because a picture does not fit.** In a call of three and more, each device takes the
+others' streams from whoever has room for them. One without room for a picture refused the whole stream, sound
+included, and often nobody took that listener on again: they heard one of the others no more, to the end of the
+call. Whoever has no room for a picture now gets the voice at once and before anything else, and the picture
+comes back when there is room (#1256). The rule was checked in a formal model, which found a case the first
+version of it missed.
+
+**Pictures as large as the narrowest line takes.** Often one device has a link to each of the others and passes
+their pictures on. When its line was full, only its own camera was told to send less. The others went on as
+before, and most of what they sent was lost in the middle: with 3 Mbit/s hardly any picture could be shown.
+Whoever passes pictures on now tells each of the others how large theirs may be, with the same share for all
+(#1265). In our tests, with one in the middle and 60 seconds each, of the pictures it passes on could be shown:
+
+| line of the one in the middle, wanted per picture | before | now |
+|---|---|---|
+| 3 Mbit/s, 315 kbit/s | 0 to 2% | 95% and more |
+| 5 Mbit/s, 500 kbit/s | 0 to 14% | 99% |
+| 10 Mbit/s, 2.4 Mbit/s | | 99% |
+| 2 Mbit/s, 315 kbit/s | | 29 to 48%, every voice whole |
+
+**A camera that does not flicker.** What an encoder is told to send changed up to twice a second, down to
+nothing and up again. It hears of less at once now, and of more only after that has held for five seconds. Where a
+line has no room for any picture for three seconds, it is told so, and the voice goes on alone (#1265).
+
+**Every picture went out twice.** Each listener has a second source in reserve, and that one sent the picture
+as well as the sound. It sends the sound alone now (#1259).
+
+**Answering takes a second and a half less** after a pause, or after a ring of more than 15 seconds, once the app
+uses it: the link for sound and picture can be opened while it still rings (#1263). Neither side learns from it
+whether the other can be reached, or refuses calls.
+
+**leviculum 0.35.0+ciris.8** fixes faults with which others on the network could hold a device up; its changelog
+has them. It is a reason of its own to update. A direct connection also no longer goes dead when one of the two
+restarts, once both have this version (leviculum#136).
+
+**With older versions in the call.** Up to 47.9.1 a device does not say how large a picture may be, and sends
+every picture twice. All in a call of three or four should have this release.
+
+**Known.** On a line that is full, pictures are about a third smaller than they could be: a target that rises
+slowly is the price for one that is steady. It still takes a little longer to let somebody in the more calls a
+chat has had.
+
 # v47.9.1: a call starts quickly, however many there were before
 
 **Every call in a chat took longer to begin than the one before.** Each call left keys and records behind, and to

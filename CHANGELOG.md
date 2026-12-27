@@ -34,7 +34,8 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   uses them yet.
 
 ### Changed
-- **leviculum 0.35.0+ciris.8.**
+- **leviculum v0.35.0+ciris.8.** It fixes faults with which others on the network, strangers or a peer could hold a
+  node up, and keeps a direct path when one end restarts (leviculum#136). See its changelog.
 
 ## 47.9.1
 

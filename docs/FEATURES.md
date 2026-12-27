@@ -1,4 +1,8 @@
-# CIRIS Edge 47.9.1: the features it has, and where each stands
+# CIRIS Edge 47.10.0: the features it has, and where each stands
+
+**47.10.0** is 47.9.1 on leviculum 0.35.0+ciris.8: in calls of three and more nobody loses a voice because a
+picture does not fit (#1256), every camera sends as much as the narrowest line on the way takes (#1265), a standby
+is sent the sound alone (#1259), and a call that rings can open its link ahead (#1263).
 
 **47.9.1** is 47.9.0 on persist v63.6.1: a call starts quickly, however many its chat has had (#1262).
 

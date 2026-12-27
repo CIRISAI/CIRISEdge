@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "ciris-edge"
-version = "47.9.1"
+version = "47.10.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
