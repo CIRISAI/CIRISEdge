@@ -1,0 +1,310 @@
+//! How large a picture may be where one line carries several: a fair share for each
+//! copy, this node's own and those it passes on for others.
+//!
+//! A publisher sees its own line. Where another passes its picture on to more than it can
+//! carry, only that one knows. It says so ([`super::wire::PictureRoom`]), and the picture
+//! is made as large as the narrowest line on its way takes, where before what was too much
+//! was lost there: of pictures that build on each other, a quarter lost is most of them.
+
+use std::collections::BTreeMap;
+
+use super::types::{MemberIx, StreamId};
+
+/// What goes out is counted over at least this long (ms).
+pub const COUNTED_OVER_MS: u64 = 1_000;
+/// It is said again this often (ms) while it holds.
+pub const SAID_EVERY_MS: u64 = 2_000;
+/// What was heard holds this long (ms): one message may be lost, or the one who said it
+/// gone.
+pub const HEARD_FOR_MS: u64 = 5_000;
+/// Nobody is told to make a picture smaller than this (bit/s). What does not fit then is
+/// for the tree to leave out.
+pub const LEAST_BPS: u64 = 50_000;
+/// Said at once where it moved this far down or up.
+const FALL: f64 = 0.03;
+const RISE: f64 = 0.10;
+/// A stream that sends this much less than it may is as large as it wants to be.
+const CONTENT: f64 = 0.8;
+
+/// One stream that is passed on.
+#[derive(Debug, Default)]
+struct Passed {
+    bits: u64,
+    bps: f64,
+    copies: usize,
+    /// What its publisher was told last, and when.
+    said: Option<(u64, u64)>,
+    /// What those it is passed on to said.
+    heard: BTreeMap<MemberIx, (u64, u64)>,
+}
+
+/// What this node sends for a call, and what it may tell whom.
+#[derive(Debug, Default)]
+pub struct Shares {
+    since_ms: u64,
+    streams: BTreeMap<StreamId, Passed>,
+    sound_bits: u64,
+    sound_bps: f64,
+}
+
+/// To tell the source of a stream: no larger than this; `u64::MAX` lifts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Say {
+    pub stream: StreamId,
+    pub bps: u64,
+}
+
+impl Shares {
+    /// A piece of a picture of somebody's was passed on to `copies`.
+    pub fn picture(&mut self, stream: StreamId, bits: u64, copies: usize) {
+        let s = self.streams.entry(stream).or_default();
+        s.bits += bits;
+        s.copies = copies;
+    }
+
+    /// Sound went out, own or passed on: `bits` for all its copies.
+    pub fn sound(&mut self, bits: u64) {
+        self.sound_bits += bits;
+    }
+
+    /// One it is passed on to has no room for more than `bps`.
+    pub fn heard(&mut self, now_ms: u64, stream: StreamId, from: MemberIx, bps: u64) {
+        if let Some(s) = self.streams.get_mut(&stream) {
+            s.heard.insert(from, (bps, now_ms));
+        }
+    }
+
+    /// Everybody has a new number, or none.
+    pub fn renumber(&mut self, to: &impl Fn(MemberIx) -> Option<MemberIx>) {
+        for s in self.streams.values_mut() {
+            let old = std::mem::take(&mut s.heard);
+            s.heard = old
+                .into_iter()
+                .filter_map(|(m, v)| to(m).map(|m| (m, v)))
+                .collect();
+        }
+    }
+
+    /// Close the count, once it ran long enough.
+    #[allow(clippy::cast_precision_loss)] // bits of a second or two
+    pub fn roll(&mut self, now_ms: u64) {
+        let ms = now_ms.saturating_sub(self.since_ms);
+        if ms < COUNTED_OVER_MS {
+            return;
+        }
+        let per_s = |bits: u64| bits as f64 * 1_000.0 / ms as f64;
+        self.since_ms = now_ms;
+        self.sound_bps = per_s(std::mem::take(&mut self.sound_bits));
+        for s in self.streams.values_mut() {
+            s.bps = per_s(std::mem::take(&mut s.bits));
+            s.heard
+                .retain(|_, (_, at)| now_ms.saturating_sub(*at) < HEARD_FOR_MS);
+        }
+        // One that stopped is forgotten, unless its publisher still goes by what it heard.
+        self.streams
+            .retain(|_, s| s.bps > 0.0 || s.said.is_some_and(|(b, _)| b != u64::MAX));
+    }
+
+    /// What is passed on for others, pictures only (bit/s, all copies).
+    #[allow(clippy::cast_precision_loss)]
+    pub fn passed_bps(&self) -> f64 {
+        self.streams.values().map(|s| s.bps * s.copies as f64).sum()
+    }
+
+    /// The largest rate each copy may have on a line that leaves media `media_bps`, with
+    /// `own` copies of an own picture on it. Who wants less leaves the rest to the others.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn fair_bps(&self, media_bps: f64, own: usize) -> f64 {
+        let mut left = (media_bps - self.sound_bps).max(0.0);
+        let mut copies = own as f64;
+        // What a stream wants: all it can get where it goes by what it was told.
+        let mut wants: Vec<(f64, f64)> = Vec::new();
+        for s in self.streams.values().filter(|s| s.bps > 0.0) {
+            copies += s.copies as f64;
+            let held = s
+                .said
+                .is_some_and(|(b, _)| b != u64::MAX && s.bps >= b as f64 * CONTENT);
+            wants.push((if held { f64::INFINITY } else { s.bps }, s.copies as f64));
+        }
+        wants.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (want, n) in wants {
+            if copies <= 0.0 || want >= left / copies {
+                break;
+            }
+            left -= want * n;
+            copies -= n;
+        }
+        if copies > 0.0 {
+            left / copies
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    /// What is to be said now, where each copy may have `fair` bit/s on the wire, of which
+    /// `media_share` is picture; `None`: this line has no limit.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn to_say(&mut self, now_ms: u64, fair: Option<f64>, media_share: f64) -> Vec<Say> {
+        let mut out = Vec::new();
+        for (stream, s) in &mut self.streams {
+            let fresh = |at: u64| now_ms.saturating_sub(at) < HEARD_FOR_MS;
+            let below = s.heard.values().filter(|(_, at)| fresh(*at));
+            let below = below.map(|(b, _)| *b).min().unwrap_or(u64::MAX);
+            let told = s.said.map(|(b, _)| b).filter(|b| *b != u64::MAX);
+            // Its own line binds a stream that wants more than its share, or that is as
+            // small as it is because it was told to be.
+            let binds =
+                fair.filter(|f| s.bps > *f || told.is_some_and(|b| s.bps >= b as f64 * CONTENT));
+            let here = binds.map_or(u64::MAX, |f| ((f * media_share) as u64).max(LEAST_BPS));
+            let bps = here.min(below);
+            let due = match s.said {
+                None | Some((u64::MAX, _)) => bps != u64::MAX,
+                Some(_) if bps == u64::MAX => true,
+                Some((last, at)) => {
+                    let (now, last) = (bps as f64, last as f64);
+                    now < last * (1.0 - FALL)
+                        || now > last * (1.0 + RISE)
+                        || now_ms.saturating_sub(at) >= SAID_EVERY_MS
+                }
+            };
+            if due {
+                s.said = Some((bps, now_ms));
+                out.push(Say {
+                    stream: *stream,
+                    bps,
+                });
+            }
+        }
+        out
+    }
+}
+
+/// What a publisher was told by those who pass its streams on.
+#[derive(Debug, Default)]
+pub struct Told(BTreeMap<(StreamId, MemberIx), (u64, u64)>);
+
+impl Told {
+    /// `from` has no room for more than `bps` of `stream`.
+    pub fn heard(&mut self, now_ms: u64, stream: StreamId, from: MemberIx, bps: u64) {
+        if bps == u64::MAX {
+            self.0.remove(&(stream, from));
+        } else {
+            self.0.insert((stream, from), (bps.max(LEAST_BPS), now_ms));
+        }
+    }
+
+    /// The narrowest of them now.
+    pub fn least(&mut self, now_ms: u64) -> Option<u64> {
+        self.0
+            .retain(|_, (_, at)| now_ms.saturating_sub(*at) < HEARD_FOR_MS);
+        self.0.values().map(|(b, _)| *b).min()
+    }
+
+    /// Everybody has a new number, or none.
+    pub fn renumber(&mut self, to: &impl Fn(MemberIx) -> Option<MemberIx>) {
+        let old = std::mem::take(&mut self.0);
+        self.0 = old
+            .into_iter()
+            .filter_map(|((s, m), v)| to(m).map(|m| ((s, m), v)))
+            .collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: StreamId = StreamId([1; 32]);
+    const B: StreamId = StreamId([2; 32]);
+
+    /// A second in which each of `streams` sent `bps` to `copies`.
+    fn second(s: &mut Shares, now: &mut u64, streams: &[(StreamId, u64, usize)], sound: u64) {
+        for (id, bps, copies) in streams {
+            s.picture(*id, *bps, *copies);
+        }
+        s.sound(sound);
+        *now += 1_000;
+        s.roll(*now);
+    }
+
+    /// Three streams to two each and an own one to three, on a line for five megabits with
+    /// 1.4 of sound: each of the nine copies may have 400 kbit/s.
+    #[test]
+    fn each_copy_has_a_fair_share() {
+        let (mut s, mut now) = (Shares::default(), 0);
+        let c = StreamId([3; 32]);
+        let large = [(A, 600_000, 2), (B, 600_000, 2), (c, 600_000, 2)];
+        second(&mut s, &mut now, &large, 1_400_000);
+        let fair = s.fair_bps(5_000_000.0, 3);
+        assert!((fair - 400_000.0).abs() < 1.0, "{fair}");
+        // One that wants less leaves it to the others.
+        let one_small = [(A, 100_000, 2), (B, 600_000, 2), (c, 600_000, 2)];
+        second(&mut s, &mut now, &one_small, 1_400_000);
+        let fair = s.fair_bps(5_000_000.0, 3);
+        assert!((fair - 3_400_000.0 / 7.0).abs() < 1.0, "{fair}");
+        // Where all have what they want and there is no own one, nothing binds.
+        let small = [(A, 100_000, 2), (B, 100_000, 2)];
+        second(&mut s, &mut now, &small, 0);
+        second(&mut s, &mut now, &small, 0);
+        assert!(s.fair_bps(5_000_000.0, 0).is_infinite());
+    }
+
+    /// A publisher is told when its picture is too large, again while that holds, and
+    /// when it no longer does. One that fits hears nothing.
+    ///
+    /// Would catch: a limit that is lifted because the picture became as small as it was
+    /// told to be, after which it grows and is told again, for ever.
+    #[test]
+    fn a_publisher_is_told_while_it_holds_and_when_it_no_longer_does() {
+        let (mut s, mut now) = (Shares::default(), 0);
+        second(&mut s, &mut now, &[(A, 900_000, 2), (B, 100_000, 2)], 0);
+        let fair = s.fair_bps(1_200_000.0, 0);
+        assert!((fair - 500_000.0).abs() < 1.0);
+        let say = |stream, bps| Say { stream, bps };
+        assert_eq!(s.to_say(now, Some(fair), 0.8), vec![say(A, 400_000)]);
+        assert_eq!(s.to_say(now, Some(fair), 0.8), vec![], "said a moment ago");
+        // It obeys, and is held to it.
+        for _ in 0..10 {
+            second(&mut s, &mut now, &[(A, 480_000, 2), (B, 100_000, 2)], 0);
+            let fair = s.fair_bps(1_200_000.0, 0);
+            assert!((fair - 500_000.0).abs() < 1.0, "{fair}");
+            let said = s.to_say(now, Some(fair), 0.8);
+            assert!(said.iter().all(|x| *x == say(A, 400_000)), "{said:?}");
+        }
+        // More room, at once; and none needed any more.
+        let fair = s.fair_bps(3_000_000.0, 0);
+        assert_eq!(s.to_say(now, Some(fair), 0.8), vec![say(A, 1_120_000)]);
+        assert_eq!(s.to_say(now, None, 0.8), vec![say(A, u64::MAX)]);
+        assert_eq!(s.to_say(now, None, 0.8), vec![]);
+    }
+
+    /// What somebody further down has no room for is passed up, the smallest of all.
+    #[test]
+    fn the_narrowest_line_on_the_way_counts() {
+        let (mut s, mut now) = (Shares::default(), 0);
+        second(&mut s, &mut now, &[(A, 900_000, 2)], 0);
+        s.heard(now, A, 7, 300_000);
+        s.heard(now, A, 8, 200_000);
+        let say = |bps| Say { stream: A, bps };
+        assert_eq!(s.to_say(now, None, 0.8), vec![say(200_000)]);
+        s.heard(now, A, 8, 200_000);
+        s.renumber(&|m| (m != 8).then_some(m));
+        assert_eq!(s.to_say(now, None, 0.8), vec![say(300_000)]);
+        let mut told = Told::default();
+        told.heard(0, A, 1, 300_000);
+        told.heard(0, B, 2, 10);
+        assert_eq!(told.least(1), Some(LEAST_BPS));
+        told.heard(4_000, A, 1, 300_000);
+        assert_eq!(
+            told.least(HEARD_FOR_MS),
+            Some(300_000),
+            "the other is stale"
+        );
+        told.heard(5_000, A, 1, u64::MAX);
+        assert_eq!(told.least(5_000), None);
+    }
+}

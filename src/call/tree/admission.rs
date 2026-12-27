@@ -952,6 +952,33 @@ impl<P: PeerRef> Admission<P> {
         self.ledger.values().map(|c| c.bps).sum()
     }
 
+    /// Whether the sound of this stream weighs little beside its picture. A listener that
+    /// takes the sound alone may have nothing else of the speaker (CIRISEdge#1256), so it
+    /// is not what gives way when the picture is too much. Live calls only, as the rules
+    /// of `direct_first`.
+    #[must_use]
+    pub fn sound_is_light(&self) -> bool {
+        self.cfg.direct_first && self.cfg.standby_bps.saturating_mul(4) <= self.cfg.stream_bps
+    }
+
+    /// The sound given to standbys that is not counted against the limit: up to a quarter
+    /// of a stream, where it is light.
+    fn sound_aside_bps(&self) -> u64 {
+        if !self.sound_is_light() {
+            return 0;
+        }
+        let sound = self.ledger.values().filter(|c| c.role == Role::Standby);
+        sound
+            .map(|c| c.bps)
+            .sum::<u64>()
+            .min(self.cfg.stream_bps / 4)
+    }
+
+    /// What is held against the limit.
+    fn counted_bps(&self) -> u64 {
+        self.committed_bps() - self.sound_aside_bps()
+    }
+
     /// The ledger.
     #[must_use]
     pub fn ledger(&self) -> &BTreeMap<P, Commitment> {
@@ -1159,6 +1186,11 @@ impl<P: PeerRef> Admission<P> {
             limit = limit.min(leaf_cap).max(trial.min(limit));
         }
         let committed = self.committed_bps() - existing;
+        let aside = self.sound_aside_bps() + need;
+        if req.role == Role::Standby && self.sound_is_light() && aside <= self.cfg.stream_bps / 4 {
+            self.commit(now_ms, req, log);
+            return AdmitDecision::Admit { role: req.role };
+        }
         if (committed + need) as f64 <= limit + 1.0 {
             self.commit(now_ms, req, log);
             return AdmitDecision::Admit { role: req.role };
@@ -1437,7 +1469,7 @@ impl<P: PeerRef> Admission<P> {
         }
         let mut shed = Vec::new();
         let limit = self.hard_limit_bps();
-        while self.committed_bps() as f64 > limit + 1.0 {
+        while self.counted_bps() as f64 > limit + 1.0 {
             // Stall row S3: standbys go first (most recent first); a
             // publisher never sheds its LAST primary (it is the one path
             // nothing replaces), so it is never left with only standbys.
@@ -1448,10 +1480,18 @@ impl<P: PeerRef> Admission<P> {
                 .values()
                 .filter(|c| c.role == Role::Primary)
                 .count();
+            // Sound that is not counted frees nothing.
+            let sound: u64 = self
+                .ledger
+                .values()
+                .filter(|c| c.role == Role::Standby)
+                .map(|c| c.bps)
+                .sum();
+            let counted = sound > self.sound_aside_bps();
             let standby = self
                 .ledger
                 .iter()
-                .filter(|(_, c)| c.role == Role::Standby)
+                .filter(|(_, c)| c.role == Role::Standby && counted)
                 .max_by_key(|(_, c)| c.order)
                 .map(|(p, _)| p.clone());
             let victim = standby.or_else(|| {

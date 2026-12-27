@@ -511,6 +511,8 @@ pub(super) struct AlmState {
     /// The layer cap each child's SUBSCRIBE asked this node, as its
     /// parent, for: `(stream, child)`. Absent: everything.
     layer_caps: BTreeMap<(StreamId, MemberIx), LayerPolicy>,
+    /// The streams that have carried sound.
+    has_sound: BTreeSet<StreamId>,
     /// The cap this node asks its parents for, per stream: carried on
     /// every SUBSCRIBE it sends.
     wanted_layers: BTreeMap<StreamId, LayerPolicy>,
@@ -774,6 +776,7 @@ impl AlmState {
             booked: BTreeMap::new(),
             epochs: BTreeMap::new(),
             layer_caps: BTreeMap::new(),
+            has_sound: BTreeSet::new(),
             wanted_layers: BTreeMap::new(),
             events: Vec::new(),
             relay_status: None,
@@ -1348,6 +1351,7 @@ impl AlmState {
             parent_moves,
             relayed,
             layer_caps,
+            has_sound: _,
             pending_out,
             offered_at,
             readings,
@@ -1747,6 +1751,21 @@ impl AlmState {
         }
     }
 
+    /// Whether a standby is sent such a chunk of `stream`: the sound alone, as
+    /// `FSD/CIRIS_MESH.md` has it; of a stream with no sound its base layer, so that a
+    /// standby shows that it is there.
+    fn standby_takes(&self, stream: StreamId, codec_id: u8, layer: Layer) -> bool {
+        codec_id == CODEC_OPAQUE || (layer == Layer::BASE && !self.has_sound.contains(&stream))
+    }
+
+    /// [`Self::standby_takes`], for a chunk that passes here.
+    pub(super) fn note_kind(&mut self, stream: StreamId, codec_id: u8, layer: Layer) -> bool {
+        if codec_id == CODEC_OPAQUE {
+            self.has_sound.insert(stream);
+        }
+        self.standby_takes(stream, codec_id, layer)
+    }
+
     /// The members this node's own (primary) chunk must NOT go to, among
     /// `legs`: members that hold no commitment (and are past the
     /// provisional window), and standby children for a chunk above the base
@@ -1772,19 +1791,22 @@ impl AlmState {
                 let Some(adm) = adm else {
                     return true;
                 };
+                let bridged = || {
+                    self.provisional
+                        .get(&(stream, **p))
+                        .is_some_and(|t| now.saturating_sub(*t) < PROVISIONAL_MS)
+                };
                 match adm.role_of(p) {
                     Some(Role::Primary) => false,
+                    Some(Role::Standby) if bridged() => false,
                     // Stall row S1: latched verdict → a standby gets nothing
                     // (an opaque/audio standby is a full second copy).
-                    Some(Role::Standby) => self.uplink_stall || !base_or_audio,
-                    None => {
-                        let fresh = self
-                            .provisional
-                            .get(&(stream, **p))
-                            .is_some_and(|t| now.saturating_sub(*t) < PROVISIONAL_MS);
-                        let draining = adm.is_draining(p);
-                        !(fresh || draining)
+                    // Beside a picture the sound weighs nothing, and it may be all this
+                    // listener has of the speaker.
+                    Some(Role::Standby) => {
+                        !base_or_audio || (self.uplink_stall && !adm.sound_is_light())
                     }
+                    None => !(bridged() || adm.is_draining(p)),
                 }
             })
             .copied()
@@ -1806,7 +1828,7 @@ impl AlmState {
             .copied()
             .filter(|p| self.members.contains(p))
             .collect();
-        let base_or_audio = codec_id == CODEC_OPAQUE || layer == Layer::BASE;
+        let base_or_audio = self.standby_takes(stream, codec_id, layer);
         let mut out = self.own_exclude_on(stream, &legs, base_or_audio);
         out.extend(self.layer_exclude(stream, &legs, codec_id, layer));
         legs.into_iter().filter(|l| !out.contains(l)).collect()
@@ -1877,6 +1899,7 @@ impl AlmState {
         if self.shares.remove(&stream).is_some() {
             self.provisional.retain(|(s, _), _| *s != stream);
             self.layer_caps.retain(|(s, _), _| *s != stream);
+            self.has_sound.remove(&stream);
         }
     }
 
@@ -1901,7 +1924,7 @@ impl AlmState {
         codec_id: u8,
         layer: Layer,
     ) -> Option<Vec<MemberIx>> {
-        let base_or_audio = codec_id == CODEC_OPAQUE || layer == Layer::BASE;
+        let base_or_audio = self.standby_takes(stream, codec_id, layer);
         let publisher = self.publisher_of.get(&stream).copied();
         // 45.4 — a held uplink forwards nothing of anyone else's.
         if self.relay_hold {
@@ -1921,7 +1944,8 @@ impl AlmState {
                 *p != from
                     && Some(*p) != publisher
                     && self.peers.contains(p)
-                    && (*role == Role::Primary || (base_or_audio && !self.uplink_stall))
+                    && (*role == Role::Primary
+                        || (base_or_audio && (!self.uplink_stall || adm.sound_is_light())))
             })
             .map(|(p, _)| p)
             .collect();
@@ -2241,10 +2265,9 @@ impl AlmState {
                 let (decision, preempted) = if self.is_own(stream)
                     && self.uplink_stall
                     && req.role == Role::Standby
-                    && self
-                        .own_admission(stream)
-                        .is_some_and(|a| a.role_of(&req.subscriber).is_none())
-                {
+                    && self.own_admission(stream).is_some_and(|a| {
+                        a.role_of(&req.subscriber).is_none() && !a.sound_is_light()
+                    }) {
                     // Stall row S2: a latched verdict admits no new standby
                     // (a shed child is never left as one).
                     self.provisional.remove(&(stream, peer));
@@ -2256,7 +2279,11 @@ impl AlmState {
                         Vec::new(),
                     )
                 } else if self.is_own(stream) {
-                    self.provisional.remove(&(stream, peer));
+                    // One refused the picture that asks for the sound meanwhile keeps the
+                    // bridge it was given (G8).
+                    if req.role == Role::Primary {
+                        self.provisional.remove(&(stream, peer));
+                    }
                     let ext = self.external_except(stream);
                     let relay = self.relay_except(stream);
                     let (mut rng, mut log) = (self.rng.clone(), std::mem::take(&mut self.log));
@@ -2666,7 +2693,11 @@ impl AlmState {
             if let Some(failed) = sel.take_failover() {
                 self.failing_over.insert(s, failed);
             }
+            let sound_alone = sel.take_sound_alone();
             self.log = log;
+            for _ in 0..sound_alone {
+                self.label(super::labels::ALM_SOUND_ALONE);
+            }
             out.extend(self.action_frames(s, acts));
             let moved = self.receiver_move(s, now);
             out.extend(moved);
@@ -3530,7 +3561,7 @@ impl RoomTree {
                 layer,
             } => {
                 if self.st.is_own(stream) {
-                    let base = codec_id == CODEC_OPAQUE || layer == Layer::BASE;
+                    let base = self.st.note_kind(stream, codec_id, layer);
                     self.st.on_own_published_on(stream, bytes, base);
                     let to = self.st.own_targets(stream, codec_id, layer);
                     out.push(TreeOut::OwnTargets { stream, to });
@@ -3547,7 +3578,7 @@ impl RoomTree {
                 layer,
                 hop_lost,
             } => {
-                let base = codec_id == CODEC_OPAQUE || layer == Layer::BASE;
+                let base = self.st.note_kind(stream, codec_id, layer);
                 let age = self
                     .st
                     .on_chunk(stream, from, epoch, seq, bytes, source_ms, base, hop_lost);

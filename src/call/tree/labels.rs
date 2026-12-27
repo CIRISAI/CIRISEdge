@@ -72,6 +72,8 @@ pub const ALM_RELAY_OFF_SHED: &str = "relay_shed:relay_off";
 
 /// ALM C2 — a subscriber shed by this node.
 pub const ALM_SHED: &str = "alm_shed";
+/// Count: nobody had room for a speaker's picture, and the sound alone was asked for.
+pub const ALM_SOUND_ALONE: &str = "alm_sound_alone";
 
 /// Make-before-break primary change (ALM C4).
 pub const ALM_SWITCH: &str = "alm_switch";

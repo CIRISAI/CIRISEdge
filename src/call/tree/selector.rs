@@ -130,6 +130,12 @@ struct Cand<P> {
     /// (the request timed out and the selector told the forwarder its
     /// current wish: an UNSUBSCRIBE, or the standby restated).
     abandoned_at_ms: Option<u64>,
+    /// Not asked for the sound alone before this: it refused that, or ended it.
+    no_sound_until: u64,
+    /// When it last refused this node, or threw it out.
+    refused_at_ms: u64,
+    /// How often in a row it refused the picture while it offered room for it.
+    over_promised: u32,
     /// 45.3 — the last tick this candidate's silence was excused by its
     /// offer (offer-as-life): a path owes chunks only from then on, as it
     /// owes them only from a stream's resume.
@@ -177,6 +183,9 @@ pub const REQUEST_TIMEOUT_MS: u64 = 3_000;
 /// arrive: the forwarder retries an answer its link refuses for up to 30 s
 /// (edge's `C3_RESEND_BUDGET`).
 pub const LATE_ANSWER_MS: u64 = 30_000;
+/// How long after a refusal a listener that has the sound alone asks for the picture
+/// again where room is offered; twice that after each offer that was not kept.
+pub const ROOM_AGAIN_MS: u64 = 500;
 /// Row S3 — a parentless node asks the publisher itself at most this often
 /// (about a stall verdict's latch: a refusal under it is not a reason to
 /// wait longer).
@@ -242,6 +251,13 @@ pub struct ParentSelector<P: PeerRef> {
     /// Row S3 — publisher asks left for this loss ([`PUBLISHER_ASKS`]); a
     /// primary resets it.
     publisher_asks_left: u32,
+    /// How often the sound alone was asked for since the last
+    /// [`Self::take_sound_alone`].
+    sound_alone: u64,
+    /// Since when it is refused the stream, or thrown out, with nothing of it left: the
+    /// sound is asked for before all else, or a listener that several refuse in turn
+    /// could ask for the picture for ever and hear nothing (`SoundAlone.tla`).
+    turned_down: Option<u64>,
     /// Row S3 — when the last primary SHED this node (a decision its
     /// forwarder made, under its own load), rather than being lost: no ask
     /// back. Cleared by the next primary.
@@ -252,6 +268,10 @@ pub struct ParentSelector<P: PeerRef> {
     /// When the stream last went from idle to active: silence on a path is
     /// never counted from before it (see `idle_aware_silence`).
     activity_since_ms: u64,
+    /// The same of what a standby receives too: a speaker who is muted and still shows
+    /// a picture sends a standby nothing, which is not the standby's silence.
+    last_base_ms: Option<u64>,
+    base_since_ms: u64,
     /// When a [`PathChunk::full`] chunk last arrived on any path.
     last_full_ms: Option<u64>,
     /// RM3 — a publisher left by a late move is not asked for a standby
@@ -292,10 +312,14 @@ impl<P: PeerRef> ParentSelector<P> {
             next_r3_probe_ms: 0,
             next_publisher_ask_ms: 0,
             publisher_asks_left: PUBLISHER_ASKS,
+            sound_alone: 0,
+            turned_down: None,
             primary_shed_at: None,
             parentless_since_ms: None,
             last_activity_ms: None,
             activity_since_ms: 0,
+            last_base_ms: None,
+            base_since_ms: 0,
             last_full_ms: None,
             standby_hold: BTreeMap::new(),
             late_moved: false,
@@ -331,10 +355,14 @@ impl<P: PeerRef> ParentSelector<P> {
             next_r3_probe_ms: _,
             next_publisher_ask_ms: _,
             publisher_asks_left: _,
+            sound_alone: _,
+            turned_down: _,
             primary_shed_at: _,
             parentless_since_ms: _,
             last_activity_ms: _,
             activity_since_ms: _,
+            last_base_ms: _,
+            base_since_ms: _,
             last_full_ms: _,
             late_moved: _,
             resaid: _,
@@ -532,6 +560,9 @@ impl<P: PeerRef> ParentSelector<P> {
             tier,
             offer_at_ms: now_ms,
             abandoned_at_ms: None,
+            no_sound_until: 0,
+            refused_at_ms: 0,
+            over_promised: 0,
             excused_at_ms: None,
             stamp: None,
             stale_at: None,
@@ -642,6 +673,15 @@ impl<P: PeerRef> ParentSelector<P> {
             self.activity_since_ms = now_ms;
         }
         self.last_activity_ms = Some(now_ms);
+        if chunk.base_or_audio {
+            if self
+                .last_base_ms
+                .is_none_or(|a| now_ms.saturating_sub(a) > self.cfg.suspect_silence_ms)
+            {
+                self.base_since_ms = now_ms;
+            }
+            self.last_base_ms = Some(now_ms);
+        }
         self.resaid = 0;
         if chunk.full {
             self.last_full_ms = Some(now_ms);
@@ -691,6 +731,11 @@ impl<P: PeerRef> ParentSelector<P> {
         }
     }
 
+    /// How often the sound alone was asked for since the last call.
+    pub fn take_sound_alone(&mut self) -> u64 {
+        std::mem::take(&mut self.sound_alone)
+    }
+
     /// The latest failover, once: when the old primary was last heard, and
     /// why it failed.
     pub fn take_failover(&mut self) -> Option<(u64, crate::call::tree::labels::FailoverCause)> {
@@ -737,6 +782,10 @@ impl<P: PeerRef> ParentSelector<P> {
         };
         c.failures += 1;
         c.backoff_until = now_ms + self.cfg.backoff_ms(base, c.failures, rng);
+        c.refused_at_ms = now_ms;
+        if c.link == Link::Standby {
+            c.no_sound_until = now_ms + self.cfg.backoff_base_ms;
+        }
         c.link = Link::None;
         log.record(
             now_ms,
@@ -749,6 +798,7 @@ impl<P: PeerRef> ParentSelector<P> {
         if self.primary.as_ref() == Some(from) {
             self.primary = None;
             self.primary_shed_at = Some(now_ms);
+            self.turned_down = Some(now_ms);
         }
         if self.standby.as_ref() == Some(from) {
             self.standby = None;
@@ -883,10 +933,27 @@ impl<P: PeerRef> ParentSelector<P> {
         match decision {
             AdmitDecision::Refuse { retry_after_ms, .. } => {
                 let base = self.cfg.backoff_base_ms;
+                let room = self.offers_room(&self.cands[from]);
                 let c = self.cands.get_mut(from).expect("present");
-                c.failures += 1;
-                let b = self.cfg.backoff_ms(base, c.failures, rng);
-                c.backoff_until = now_ms + b.max(*retry_after_ms);
+                if role == Role::Primary {
+                    c.over_promised = if room { c.over_promised + 1 } else { 0 };
+                    if self.primary.is_none() && self.standby.is_none() {
+                        self.turned_down.get_or_insert(now_ms);
+                    }
+                }
+                if role == Role::Standby && self.primary.is_none() && self.cfg.direct_first {
+                    // No room even for the sound: that says nothing of the picture's turn.
+                    c.no_sound_until = now_ms + (base * 4).max(*retry_after_ms);
+                } else {
+                    c.failures += 1;
+                    let b = self.cfg.backoff_ms(base, c.failures, rng);
+                    c.backoff_until = now_ms + b.max(*retry_after_ms);
+                    c.refused_at_ms = now_ms;
+                    c.no_sound_until = match role {
+                        Role::Standby => c.backoff_until,
+                        Role::Primary => c.no_sound_until,
+                    };
+                }
                 c.link = if was_standby {
                     Link::Standby
                 } else {
@@ -941,12 +1008,16 @@ impl<P: PeerRef> ParentSelector<P> {
                         c.subscribed_at = now_ms;
                         c.meter.restart();
                         self.standby = Some(from.clone());
+                        self.turned_down = None;
                     }
                     Role::Primary => {
+                        self.turned_down = None;
                         // The path was unmetered while the ask was out, and a
                         // standby's sequence skipped layers: the first full
                         // chunk continues from nothing.
-                        self.cands.get_mut(from).expect("present").meter.restart();
+                        let c = self.cands.get_mut(from).expect("present");
+                        c.meter.restart();
+                        c.over_promised = 0;
                         if let Some(old) = self.primary.clone().filter(|o| late && o != from) {
                             // RM3: a late move switches on the admit, and only
                             // then leaves the old primary, fully: no demotion
@@ -1373,6 +1444,57 @@ impl<P: PeerRef> ParentSelector<P> {
             .map(|(p, _)| p)
     }
 
+    /// Whether the last offer of `c` has room for the whole stream.
+    fn offers_room(&self, c: &Cand<P>) -> bool {
+        c.offer
+            .as_ref()
+            .is_some_and(|o| self.headroom_for(o, Role::Primary) >= self.cfg.stream_bps)
+    }
+
+    /// Whether `c` has said since it refused this node that it has room for the whole
+    /// stream. The wait after a refusal is for one that says nothing new; one that
+    /// offers room and refuses all the same is asked ever more seldom.
+    fn offers_room_again(&self, now_ms: u64, c: &Cand<P>) -> bool {
+        let wait = ROOM_AGAIN_MS << c.over_promised.min(5);
+        self.cfg.direct_first
+            && self.cfg.admission_enabled
+            && c.offer_at_ms > c.refused_at_ms
+            && now_ms.saturating_sub(c.refused_at_ms) >= wait
+            && self.offers_room(c)
+    }
+
+    /// Whom to ask for the sound alone, where nobody has room for the picture: the
+    /// publisher first. A refusal of the picture is none of the sound, so the wait that
+    /// follows one does not hold here, and neither does the room an offer states: the
+    /// sound is not held against it ([`super::Admission::sound_is_light`]).
+    fn pick_sound(&self, now_ms: u64) -> Option<P> {
+        if !self.cfg.direct_first || !self.cfg.admission_enabled {
+            return None;
+        }
+        self.cands
+            .iter()
+            .filter(|(p, c)| {
+                c.tier == Tier::Member
+                    && c.link == Link::None
+                    && c.eligible
+                    && self.members.contains(p)
+                    && now_ms >= c.no_sound_until
+                    && now_ms.saturating_sub(c.offer_at_ms) <= self.cfg.down_silence_ms
+                    && !matches!(c.health.state(), PeerState::Suspected | PeerState::Down)
+                    && c.offer.as_ref().is_some_and(|o| {
+                        o.forwarding
+                            && !o.ancestry.contains(&self.me)
+                            && o.depth.saturating_add(1) <= self.cfg.max_depth
+                    })
+            })
+            .map(|(p, c)| {
+                let direct = c.offer.as_ref().is_some_and(|o| o.depth == 0);
+                (p, direct, self.standby_score(c))
+            })
+            .max_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)))
+            .map(|(p, ..)| p.clone())
+    }
+
     /// The voluntary-switch dwell: `min_dwell · 2^k`, k = voluntary switches
     /// in the last [`FLAP_WINDOW_MS`] (capped at 8×), so a noisy pair cannot
     /// flap at the base dwell.
@@ -1467,8 +1589,8 @@ impl<P: PeerRef> ParentSelector<P> {
         let standby = self.standby.clone();
         let (idle_aware, activity, resumed_at) = (
             self.cfg.idle_aware_silence,
-            self.last_activity_ms,
-            self.activity_since_ms,
+            (self.last_activity_ms, self.last_base_ms),
+            (self.activity_since_ms, self.base_since_ms),
         );
         let down_silence_ms = self.cfg.down_silence_ms;
         for (p, c) in &mut self.cands {
@@ -1523,6 +1645,12 @@ impl<P: PeerRef> ParentSelector<P> {
                 c.excused_at_ms = Some(now_ms);
             }
             let excused_at = c.excused_at_ms;
+            // A path is held to what it is sent.
+            let (activity, resumed_at) = if c.link == Link::Standby {
+                (activity.1, resumed_at.1)
+            } else {
+                (activity.0, resumed_at.0)
+            };
             let silent = c.link.subscribed().then(|| {
                 let last = c
                     .meter
@@ -1767,14 +1895,39 @@ impl<P: PeerRef> ParentSelector<P> {
                 }
             )
         });
-        if self.primary.is_none() && !pending_primary {
+        let asked_sound = |s: &Self| {
+            let of = |c: &Cand<P>| {
+                matches!(
+                    c.link,
+                    Link::Requested {
+                        role: Role::Standby,
+                        ..
+                    }
+                )
+            };
+            s.cands.values().any(of)
+        };
+        let nothing = self.primary.is_none() && self.standby.is_none();
+        // Of a stream that is all sound, the sound alone is no less than the whole.
+        if nothing
+            && self.turned_down.is_some()
+            && self.last_full_ms.is_some()
+            && !asked_sound(self)
+        {
+            if let Some(s) = self.pick_sound(now_ms) {
+                self.sound_alone += 1;
+                out.push(self.request(now_ms, &s, Role::Standby, "the sound first", log));
+            }
+        }
+        let sound_first = self.turned_down.is_some() && self.cfg.direct_first && asked_sound(self);
+        if self.primary.is_none() && !pending_primary && !sound_first {
             let standby_ok = self.standby.clone().filter(|s| {
                 let c = &self.cands[s];
                 c.tier != Tier::Canonical
                     && c.link == Link::Standby
                     && c.eligible
                     && self.members.contains(s)
-                    && now_ms >= c.backoff_until
+                    && (now_ms >= c.backoff_until || self.offers_room_again(now_ms, c))
                     // The loop guard: never a standby that now hears the
                     // stream through this node.
                     && c.offer
@@ -1851,6 +2004,19 @@ impl<P: PeerRef> ParentSelector<P> {
                 if let Some(p) = self.best_member_ignoring_room(now_ms, true) {
                     out.push(self.request(now_ms, &p, Role::Primary, "R3 probe", log));
                 }
+            }
+        }
+
+        // 4b. Nobody has room for the picture: the sound alone meanwhile, as a standby's.
+        // The way back is the standby's promotion above.
+        let asked = self
+            .cands
+            .values()
+            .any(|c| matches!(c.link, Link::Requested { .. }));
+        if self.primary.is_none() && self.standby.is_none() && !asked {
+            if let Some(s) = self.pick_sound(now_ms) {
+                self.sound_alone += 1;
+                out.push(self.request(now_ms, &s, Role::Standby, "the sound alone", log));
             }
         }
 
@@ -1951,6 +2117,8 @@ impl<P: PeerRef> ParentSelector<P> {
                 }
             } else if calm
                 && self.cfg.admission_enabled
+                // Not while it is all this node has.
+                && (self.primary.is_some() || !self.cfg.direct_first)
                 && c.no_room_offers >= STANDBY_NO_ROOM_OFFERS
                 && self
                     .last_standby_rotation_ms
@@ -2061,7 +2229,7 @@ pub const STALE_ONLY_EXCUSE_MS: u64 = 5_000;
 
 #[cfg(test)]
 mod tests {
-    use super::super::{AdmitDecision, SplitMix64};
+    use super::super::{AdmitDecision, RefuseReason, SplitMix64};
     use super::*;
 
     /// A chunk at `seq` that every role receives.
@@ -2788,6 +2956,171 @@ mod tests {
             let _ = s.tick(now, &mut rng, &mut log);
         }
         assert_eq!(s.state_of(&st), Some(PeerState::Available));
+    }
+
+    /// Nobody has room for the picture: the publisher is asked for the sound alone at
+    /// once, for all that it just refused the picture, and it is kept while the picture
+    /// is asked for again. When there is room again the picture comes back.
+    ///
+    /// Would catch: a listener that loses a speaker's voice because a picture did not fit
+    /// (CIRISEdge#1256).
+    #[test]
+    fn where_nobody_has_room_for_the_picture_the_sound_is_asked_for() {
+        let cfg = ControllerConfig {
+            direct_first: true,
+            ..ControllerConfig::interactive()
+        };
+        let mut rng = SplitMix64(7);
+        let mut log = DecisionLog::new(256);
+        let mut s = ParentSelector::new(1, cfg.clone(), false);
+        s.set_members([1, 2]);
+        let tick = |s: &mut ParentSelector<u32>, now, rng: &mut SplitMix64, log: &mut _| {
+            s.on_offer(now, offer(2, 4, &cfg), 20.0, log);
+            s.tick(now, rng, log)
+        };
+        let asks = |acts: &[SelectorAction<u32>], want: Role| {
+            acts.iter().any(
+                |a| matches!(a, SelectorAction::Subscribe { parent: 2, role } if *role == want),
+            )
+        };
+        let admit = |role| AdmitDecision::Admit { role };
+        let mut now = 0;
+        while !asks(&tick(&mut s, now, &mut rng, &mut log), Role::Primary) {
+            now += 100;
+        }
+        s.on_decision(now, &2, &admit(Role::Primary), &mut rng, &mut log);
+        assert_eq!(s.primary(), Some(&2));
+        s.on_chunk(now, &2, at(0, true, 1_000, 20.0));
+        // Thrown out: the sound at the next tick.
+        s.on_shed(now, &2, &mut rng, &mut log);
+        now += 100;
+        let acts = tick(&mut s, now, &mut rng, &mut log);
+        assert!(asks(&acts, Role::Standby), "{acts:?}");
+        assert_eq!(s.take_sound_alone(), 1);
+        s.on_decision(now, &2, &admit(Role::Standby), &mut rng, &mut log);
+        assert_eq!((s.primary(), s.standby()), (None, Some(&2)));
+        // It asks for the picture again and is refused: the sound stays.
+        let mut refused = 0;
+        for _ in 0..600 {
+            now += 100;
+            s.on_chunk(now, &2, at(now, false, 100, 20.0));
+            if asks(&tick(&mut s, now, &mut rng, &mut log), Role::Primary) {
+                let no = AdmitDecision::Refuse {
+                    reason: RefuseReason::Capacity,
+                    retry_after_ms: 1_000,
+                };
+                s.on_decision(now, &2, &no, &mut rng, &mut log);
+                refused += 1;
+            }
+            assert_eq!(s.standby(), Some(&2), "the sound stays, at {now}");
+        }
+        assert!((2..=20).contains(&refused), "asked {refused} times in 60 s");
+        // Now there is room.
+        while !asks(&tick(&mut s, now, &mut rng, &mut log), Role::Primary) {
+            now += 100;
+        }
+        s.on_decision(now, &2, &admit(Role::Primary), &mut rng, &mut log);
+        assert_eq!(s.primary(), Some(&2));
+    }
+
+    /// Two offer room and refuse all the same, in turn: after the first refusal the sound
+    /// comes before the next one's picture.
+    ///
+    /// Would catch: a listener that asks one after the other for the picture and hears
+    /// nothing meanwhile (`SoundAlone.tla`, rule "late").
+    #[test]
+    fn after_a_refusal_the_sound_comes_before_the_next_ones_picture() {
+        let cfg = ControllerConfig {
+            direct_first: true,
+            ..ControllerConfig::interactive()
+        };
+        let mut rng = SplitMix64(11);
+        let mut log = DecisionLog::new(256);
+        let mut s = ParentSelector::new(1, cfg.clone(), false);
+        s.set_members([1, 2, 3]);
+        let mut now = 0;
+        let mut tick = |s: &mut ParentSelector<u32>, now: u64| {
+            for p in [2, 3] {
+                s.on_offer(now, offer(p, 4, &cfg), 20.0, &mut log);
+            }
+            s.tick(now, &mut rng, &mut log)
+        };
+        let first = loop {
+            now += 100;
+            let asked = tick(&mut s, now).into_iter().find_map(|a| match a {
+                SelectorAction::Subscribe {
+                    parent,
+                    role: Role::Primary,
+                } => Some(parent),
+                _ => None,
+            });
+            if let Some(p) = asked {
+                break p;
+            }
+        };
+        let no = AdmitDecision::Refuse {
+            reason: RefuseReason::Capacity,
+            retry_after_ms: 0,
+        };
+        let (mut rng, mut log) = (SplitMix64(12), DecisionLog::new(256));
+        // The publisher's first chunks go to everybody.
+        s.on_chunk(now, &first, at(0, true, 1_000, 20.0));
+        s.on_decision(now, &first, &no, &mut rng, &mut log);
+        for p in [2, 3] {
+            s.on_offer(now, offer(p, 4, &cfg), 20.0, &mut log);
+        }
+        let acts = s.tick(now + 100, &mut rng, &mut log);
+        let roles: Vec<_> = acts
+            .iter()
+            .filter_map(|a| match a {
+                SelectorAction::Subscribe { role, .. } => Some(*role),
+                SelectorAction::Unsubscribe { .. } => None,
+            })
+            .collect();
+        assert_eq!(roles, vec![Role::Standby], "{acts:?}");
+    }
+
+    /// A speaker who is muted and still shows a picture sends a standby nothing: the
+    /// standby is held to what it is sent, and is there when the primary fails.
+    #[test]
+    fn a_standby_is_not_silent_while_the_speaker_is_muted() {
+        let cfg = ControllerConfig {
+            idle_aware_silence: true,
+            ..ControllerConfig::interactive()
+        };
+        let mut rng = SplitMix64(3);
+        let mut log = DecisionLog::new(256);
+        let mut s = ParentSelector::new(1, cfg.clone(), false);
+        s.set_members([1, 2, 3]);
+        let mut now = 0;
+        let mut seq = 0;
+        for step in 0..600u64 {
+            now += 100;
+            for p in [2, 3] {
+                s.on_offer(now, offer(p, 4, &cfg), 20.0, &mut log);
+            }
+            for a in s.tick(now, &mut rng, &mut log) {
+                if let SelectorAction::Subscribe { parent, role } = a {
+                    let yes = AdmitDecision::Admit { role };
+                    s.on_decision(now, &parent, &yes, &mut rng, &mut log);
+                }
+            }
+            seq += 1;
+            // Sound for ten seconds, then pictures only.
+            let sound = step < 100;
+            let (primary, standby) = (s.primary().copied(), s.standby().copied());
+            for p in [primary, standby.filter(|_| sound)].into_iter().flatten() {
+                let chunk = PathChunk {
+                    base_or_audio: sound,
+                    ..at(seq, !sound, 100, 20.0)
+                };
+                s.on_chunk(now, &p, chunk);
+            }
+            if step > 100 {
+                let of = standby.expect("the standby is kept");
+                assert_eq!(s.state_of(&of), Some(PeerState::Available), "at {now}");
+            }
+        }
     }
 
     /// §6.5 / V1: with no member, the canonical carries audio only (never a

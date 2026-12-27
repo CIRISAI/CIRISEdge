@@ -126,6 +126,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_datagram_repaired` | `src/call/recv.rs` |
 | `call_datagram_sent_again` | `src/call/api.rs` |
 | `call_datagrams_asked_for` | `src/call/api.rs` |
+| `call_drop_own_gives` | `src/call/core.rs` |
 | `call_end_backgrounded` | `src/mesh/wire/call.rs` |
 | `call_end_host` | `src/call/api.rs` |
 | `call_end_left` | `src/mesh/wire/call.rs` |
@@ -185,6 +186,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_peer_has_no_key_package` | `src/mesh/wire/call.rs` |
 | `call_picture_missing_heard` | `src/call/core.rs` |
 | `call_picture_missing_said` | `src/call/core.rs` |
+| `call_picture_room_heard` | `src/call/core.rs` |
+| `call_picture_room_not_taken` | `src/call/core.rs` |
+| `call_picture_room_said` | `src/call/core.rs` |
 | `call_publisher_unnamed` | `src/call/recv.rs` |
 | `call_refuse` | `src/call/wire.rs` |
 | `call_refused` | `src/mesh/wire/call.rs` |
@@ -384,6 +388,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_bulk_statement_key_pending` | `src/mesh/node.rs` |
 | `mesh_bulk_statement_unknown_version` | `src/mesh/node.rs` |
 | `mesh_call` | `src/mesh/frame.rs` |
+| `mesh_call_expected` | `src/mesh/node.rs` |
+| `mesh_call_expected_over` | `src/mesh/node.rs` |
+| `mesh_call_expected_refused` | `src/mesh/node.rs` |
 | `mesh_chunk_held` | `src/mesh/wire/blob.rs` |
 | `mesh_chunk_manifest_held` | `src/mesh/wire/blob.rs` |
 | `mesh_chunk_refused_not_the_chunk` | `src/mesh/wire/blob.rs` |
@@ -932,7 +939,6 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_ask_put_not_kept` | `src/mesh/wire/mls_ends.rs` |
 | `mls_ask_waits_answer` | `src/mesh/wire/mls_ends.rs` |
 | `mls_ask_waits_seat` | `src/mesh/wire/mls_ends.rs` |
-| `mls_branch_standing` | `src/store_port/persist/mls.rs` |
 | `mls_call_add_refused` | `src/mesh/wire/mls_calls.rs` |
 | `mls_call_fork_decided` | `src/mesh/wire/mls_calls.rs` |
 | `mls_call_gave_way` | `src/mesh/wire/mls_calls.rs` |
@@ -949,10 +955,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_commit_apply_failed` | `src/mesh/wire/mls.rs` |
 | `mls_commit_carries_ended_leaf` | `src/mesh/wire/mls.rs` |
 | `mls_commit_deferred_to_proposer` | `src/mesh/wire/mls.rs` |
-| `mls_commit_delta` | `src/store_port/persist/mls.rs` |
 | `mls_commit_fork_table_full` | `src/rooms/mls/group.rs` |
 | `mls_commit_group_mismatch` | `src/store_port/mls.rs` |
-| `mls_commit_head` | `src/store_port/persist/mls.rs` |
 | `mls_commit_held` | `src/rooms/mls/group.rs` |
 | `mls_commit_no_tree_here` | `src/rooms/mls/group.rs` |
 | `mls_commit_own_leaf_ended` | `src/mesh/wire/mls_ends.rs` |
@@ -981,7 +985,6 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_group_not_of_room` | `src/rooms/mls/group.rs` |
 | `mls_group_state_unreadable` | `src/mesh/wire/mls.rs` |
 | `mls_group_stranded` | `src/rooms/mls/group.rs` |
-| `mls_is_welcome_start` | `src/store_port/persist/mls.rs` |
 | `mls_join_row_mark_dropped` | `src/mesh/wire/mls.rs` |
 | `mls_join_row_not_placed` | `src/mesh/wire/mls.rs` |
 | `mls_join_row_placed` | `src/mesh/wire/mls.rs` |
@@ -998,10 +1001,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_key_package_not_served_unstated` | `src/store_port/mls.rs` |
 | `mls_key_package_put_not_kept` | `src/mesh/wire/mls.rs` |
 | `mls_key_package_replenished` | `src/mesh/wire/mls.rs` |
-| `mls_key_package_servable` | `src/store_port/persist/mls.rs` |
 | `mls_key_package_signature_invalid` | `src/mesh/wire/mls.rs` |
-| `mls_key_package_spent` | `src/store_port/persist/live_voice_mls.rs` |
-| `mls_key_package_spent_by` | `src/store_port/persist/mls.rs` |
 | `mls_key_package_vouch_absent` | `src/mesh/wire/mls.rs` |
 | `mls_key_package_vouch_waiting` | `src/mesh/wire/mls.rs` |
 | `mls_key_package_welcome_key_length` | `src/store_port/mls.rs` |
@@ -1026,16 +1026,11 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_stale_leaf_readded` | `src/rooms/mls/group.rs` |
 | `mls_store_waits` | `src/store_port/mls.rs` |
 | `mls_stranded_group_replaced` | `src/mesh/wire/mls.rs` |
-| `mls_uncited_key_endings` | `src/store_port/persist/mls.rs` |
-| `mls_uncited_withdrawals` | `src/store_port/persist/mls.rs` |
-| `mls_vouch_ends` | `src/store_port/persist/mls.rs` |
-| `mls_vouch_ends_draft` | `src/store_port/persist/mls.rs` |
 | `mls_vouch_out_of_bounds` | `src/store_port/mls.rs` |
 | `mls_vouch_put_not_kept` | `src/mesh/wire/mls.rs` |
 | `mls_vouch_renewal_failed` | `src/mesh/wire/mls.rs` |
 | `mls_vouch_renewal_waits_head` | `src/mesh/wire/mls.rs` |
 | `mls_vouch_renewed` | `src/mesh/wire/mls.rs` |
-| `mls_welcome_counts` | `src/store_port/persist/mls.rs` |
 | `mls_welcome_does_not_count` | `src/mesh/wire/mls.rs` |
 | `mls_welcome_no_start` | `src/mesh/wire/mls.rs` |
 | `mls_welcome_not_applied` | `src/mesh/wire/mls.rs` |
@@ -1159,4 +1154,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1150 tokens.
+1145 tokens.

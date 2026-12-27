@@ -347,7 +347,7 @@ impl PersistStore {
             MlsGroupSel::Of(id) => MlsGroup::Of(id),
         };
         let r = self
-            .gathers("mls_commit_head")
+            .gathers("commit_head")
             .mls_commit_head(&room, &me, sel, t)
             .await;
         match r {
@@ -374,7 +374,7 @@ impl PersistStore {
         let owned = stated(trees);
         let me = me_of(trees);
         read(
-            self.gathers("mls_branch_standing")
+            self.gathers("branch_standing")
                 .mls_branch_standing(
                     &room,
                     &me,
@@ -395,7 +395,7 @@ impl PersistStore {
         let owned = stated(trees);
         let me = me_of(trees);
         read(
-            self.gathers("mls_commit_delta")
+            self.gathers("commit_delta")
                 .mls_commit_delta(
                     &room,
                     &me,
@@ -419,7 +419,7 @@ impl PersistStore {
         let room = Self::mls_room(room)?;
         let owned = stated(trees);
         read(
-            self.gathers("mls_key_package_spent_by")
+            self.gathers("key_package_spent_by")
                 .mls_key_package_spent_by(
                     &room,
                     &EngineRowId(package.0),
@@ -437,7 +437,7 @@ impl PersistStore {
     ) -> Result<MlsRead<bool>, PortError> {
         let owned = stated(trees);
         read(
-            self.gathers("mls_key_package_servable")
+            self.gathers("key_package_servable")
                 .mls_key_package_servable(&EngineRowId(package.0), trees_of(trees, owned.as_ref()))
                 .await,
         )
@@ -674,7 +674,7 @@ impl PersistStore {
             of.sort_unstable_by(|a, b| b.cmp(a));
             for (_, id) in of.into_iter().take(CITED_ASKED) {
                 let spent = match self
-                    .gathers("mls_key_package_spent")
+                    .gathers("key_package_spent")
                     .mls_key_package_spent(&room_id, &id, trees_of(trees, owned.as_ref()))
                     .await
                 {
@@ -850,7 +850,7 @@ impl PersistStore {
         let me = me_of(trees);
         let t = trees_of(trees, owned.as_ref());
         read(
-            self.gathers("mls_is_welcome_start")
+            self.gathers("is_welcome_start")
                 .mls_is_welcome_start(&room, &me, &EngineRowId(welcome.commit.0), t)
                 .await,
         )
@@ -867,7 +867,7 @@ impl PersistStore {
         let owned = stated(trees);
         let t = trees_of(trees, owned.as_ref());
         read(
-            self.gathers("mls_welcome_counts")
+            self.gathers("welcome_counts")
                 .mls_welcome_counts(&EngineRowId(welcome.row.0), t)
                 .await,
         )
@@ -1047,7 +1047,7 @@ impl PersistStore {
         let vouch = EngineRowId(row.row_id);
         let ends = match at {
             MlsDoorAt::Commit(c) => {
-                self.gathers("mls_vouch_ends")
+                self.gathers("vouch_ends")
                     .mls_vouch_ends(&gid, &EngineRowId(c.0), &presented)
                     .await
             }
@@ -1070,7 +1070,7 @@ impl PersistStore {
                 }
                 parents.sort();
                 parents.dedup();
-                self.gathers("mls_vouch_ends_draft")
+                self.gathers("vouch_ends_draft")
                     .mls_vouch_ends_draft(
                         &gid,
                         &parents,
@@ -1175,7 +1175,7 @@ impl PersistStore {
         let mut out = Vec::new();
         loop {
             match self
-                .gathers("mls_vouch_ends_draft")
+                .gathers("vouch_ends_draft")
                 .mls_vouch_ends_draft(&gid, &parents, at_ms, &ask)
                 .await
             {
@@ -1251,7 +1251,7 @@ impl PersistStore {
             MlsGroupSel::Of(id) => MlsGroup::Of(id),
         };
         read(
-            self.gathers("mls_uncited_withdrawals")
+            self.gathers("uncited_withdrawals")
                 .mls_uncited_withdrawals(&gid, adds, sel, trees_of(trees, owned.as_ref()))
                 .await
                 .map(|ws| {
@@ -1386,7 +1386,7 @@ impl PersistStore {
             MlsGroupSel::Of(id) => MlsGroup::Of(id),
         };
         read(
-            self.gathers("mls_uncited_key_endings")
+            self.gathers("uncited_key_endings")
                 .mls_uncited_key_endings(&gid, adds, sel, trees_of(trees, owned.as_ref()))
                 .await
                 .map(|ends| {
