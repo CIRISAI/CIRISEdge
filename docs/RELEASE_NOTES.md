@@ -1,5 +1,12 @@
 # CIRISEdge Release Notes
 
+# v47.11.0: one agent on several devices (unreleased)
+
+**One agent on two devices.** An assistant that its owner runs on two devices of theirs can be one and the same
+on both: what it learns on one it knows on the other, and what it is told to forget is gone from both. Its notes
+travel between the owner's devices as the owner's own things do, sealed, and nobody else is sent them. The rest of
+it is in persist v63.8.0 and CIRISServer (CIRISAgent#840).
+
 # v47.10.0: video calls with four people
 
 **Nobody loses a voice because a picture does not fit.** In a call of three and more, each device takes the

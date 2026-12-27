@@ -1080,6 +1080,7 @@ async fn private_pair(seed: u8) -> PrivatePair {
             group: &group,
             member: &rb.pen.iss,
             head: &founding.0,
+            further_heads: &[],
             effective_at_ms: t + 400,
             asserted_at_ms: t + 400,
             voice: RoomVoice::Private(&head_a.0),

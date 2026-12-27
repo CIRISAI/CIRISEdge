@@ -39,7 +39,7 @@ async fn open(seed_byte: u8) -> Live {
     }
 }
 
-async fn whole_feed(store: &PersistStore, limit: usize) -> Vec<FeedItem> {
+pub(super) async fn whole_feed(store: &PersistStore, limit: usize) -> Vec<FeedItem> {
     let mut out = Vec::new();
     let mut cur = None;
     loop {
@@ -503,13 +503,13 @@ pub(crate) async fn open_composite_pub(seed_byte: u8) -> (Live, Arc<LocalSigner>
     open_composite(seed_byte).await
 }
 
-async fn open_composite(seed_byte: u8) -> (Live, Arc<LocalSigner>) {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let seed = dir.path().join("seed.bin");
-    let pqc = dir.path().join("pqc.bin");
+/// The composite signer of `seed_byte`, its seed files in `dir`.
+fn composite_signer(dir: &tempfile::TempDir, seed_byte: u8) -> Arc<LocalSigner> {
+    let seed = dir.path().join(format!("seed-{seed_byte}.bin"));
+    let pqc = dir.path().join(format!("pqc-{seed_byte}.bin"));
     std::fs::write(&seed, [seed_byte; 32]).unwrap();
     std::fs::write(&pqc, [seed_byte.wrapping_add(100); 32]).unwrap();
-    let signer = Arc::new(
+    Arc::new(
         LocalSigner::from_config(&LocalSignerConfig {
             key_id: format!("live-composite-{seed_byte}"),
             key_path: seed,
@@ -517,7 +517,12 @@ async fn open_composite(seed_byte: u8) -> (Live, Arc<LocalSigner>) {
             pqc_key_path: Some(pqc),
         })
         .expect("composite signer"),
-    );
+    )
+}
+
+async fn open_composite(seed_byte: u8) -> (Live, Arc<LocalSigner>) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let signer = composite_signer(&dir, seed_byte);
     let dsn = format!("sqlite:///{}", dir.path().join("store.db").display());
     let engine = Engine::with_signer(signer.clone(), &dsn)
         .await
@@ -1164,6 +1169,31 @@ pub(crate) async fn real_node(seed_byte: u8) -> RealNode {
 pub(super) async fn real_node_as(seed_byte: u8, identity_type: &str) -> RealNode {
     let (live, signer) = open_composite(seed_byte).await;
     real_node_on(live, signer, seed_byte, identity_type).await
+}
+
+/// [`real_node`] with an agent on it, as a host that runs one has it: the
+/// store is opened by the agent's key, of `agent_byte`, and the mesh runs on the
+/// node's own engine over that store. The engine given back signs as the agent,
+/// whose key record it holds.
+pub(super) async fn real_node_with_an_agent(
+    agent_byte: u8,
+    node_byte: u8,
+) -> (RealNode, Arc<Engine>) {
+    let (live, _) = open_composite(agent_byte).await;
+    let agent = Arc::clone(&live.store.engine);
+    agent
+        .register_self_federation_key("agent", None, None)
+        .await
+        .expect("the agent's key record");
+    let signer = composite_signer(&live.dir, node_byte);
+    let node = agent
+        .try_split_node_engine(signer.clone())
+        .expect("the node's engine over the agent's store");
+    let live = Live {
+        store: PersistStore::new(Arc::new(node)),
+        dir: live.dir,
+    };
+    (real_node_on(live, signer, node_byte, "node").await, agent)
 }
 
 /// [`real_node`] on an engine already opened (the key record and the route row

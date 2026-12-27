@@ -2,6 +2,20 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.11.0 - unreleased
+
+### Changed
+- **persist v63.8.0, with all of v63.7.0, and Kernel 0.12.3.** Pinned by commit until persist is tagged. A device
+  whose branch of a room's keys lost is started again once another person of the room followed the other one.
+- **leviculum v0.36.0+ciris.1**, caught up with upstream. The pictures of a call on bulk streams come nearly as
+  soon as the path can bring them, a relay that searches many paths is as fast as an idle one, and a transfer ends
+  only on its receiver's word.
+- **An agent that runs on two devices of its owner's is one agent on both** (CIRISAgent#840). What it keeps are
+  its own rows at `self`, sealed to its keys, and they go where its owner's own rows go: to the owner's nodes and
+  to nobody else. Edge needed no change for it. A node learns of the agent's second key with the row by which the
+  owner adds it, and that the key was taken out again the same way. Tested on three real nodes, one of them a
+  stranger's that is linked to both (`node_an_agent_keeps_the_same_in_both_places_it_runs_in`).
+
 ## 47.10.0
 
 ### Fixed

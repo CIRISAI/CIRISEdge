@@ -1,4 +1,7 @@
-# CIRIS Edge 47.10.0: the features it has, and where each stands
+# CIRIS Edge 47.11.0: the features it has, and where each stands
+
+**47.11.0** is 47.10.0 on persist v63.8.0, Kernel 0.12.3 and leviculum 0.36.0+ciris.1: an agent that runs on two
+devices of its owner's is one agent on both (CIRISAgent#840).
 
 **47.10.0** is 47.9.1 on leviculum 0.35.0+ciris.8 and persist v63.6.2: in calls of three and more nobody loses a voice because a
 picture does not fit (#1256), every camera sends as much as the narrowest line on the way takes (#1265), a standby

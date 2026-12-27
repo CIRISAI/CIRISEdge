@@ -382,6 +382,7 @@ async fn scene(seeds: [u8; 8]) -> Scene {
                     group: &group,
                     member: &vb,
                     head: &founding_row.0,
+                    further_heads: &[],
                     effective_at_ms: base + 400,
                     asserted_at_ms: base + 400,
                     voice: RoomVoice::Private(&head_a.0),
@@ -798,6 +799,7 @@ async fn host_grant(
             kind: GroupKind::Community,
             id: group,
             head: &roster_head.0,
+            further_heads: &[],
             voice: &voice_head.0,
         },
         ROOM_WRAP_ALGORITHM,
@@ -979,6 +981,7 @@ async fn grant_row(
         kind: GroupKind::Community,
         id: &s.group,
         head: &s.roster_head.0,
+        further_heads: &[],
         voice: &voice_head.0,
     };
     let when = now_ms() - 1_000;
