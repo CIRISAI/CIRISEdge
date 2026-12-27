@@ -45,6 +45,7 @@ use super::port::{
 };
 use super::recv::{FrameQueue, LinkRx};
 use super::send::MediaFrame;
+use super::thin::Goes;
 use super::types::{CallId, Class, LayerPolicy, MemberIx, ReceivedFrame, StreamId};
 use crate::mesh::budget::{LineReading, LINE_FULL_MS};
 use crate::mesh::pace::{Spread, VIDEO_FRESH_MS};
@@ -1348,13 +1349,18 @@ impl CallDriver {
         // Where not even the sound fits, one that goes over is left out. In a queue it
         // would be late, and make all that come after it late too.
         if unit.class == Class::Audio {
-            let hop = self.out_links.get(&unit.link).map(|(hop, _)| hop);
-            if hop.is_some_and(|hop| !hop.room_for_sound(now)) {
-                // The tree is not told: it takes a drop for an uplink that has promised
-                // too much, and throws out whole listeners, who then hear nothing of
-                // this speaker to the end of the call. All a little thinner is better.
-                self.shared.bump("call_sound_over");
-                return;
+            // A chunk's header starts with its stream.
+            let of = unit.bytes.first_chunk().copied().map(StreamId);
+            let spare = of.is_some_and(|s| self.core.in_reserve(s, m));
+            let hop = self.out_links.get_mut(&unit.link).map(|(hop, _)| hop);
+            let goes = hop.zip(of).map(|(hop, of)| hop.sound(now, of, spare));
+            // The tree is not told: it takes a drop for an uplink that has promised
+            // too much, and throws out whole listeners, who then hear nothing of
+            // this speaker to the end of the call. All a little thinner is better.
+            match goes {
+                Some(Goes::Over) => return self.shared.bump("call_sound_over"),
+                Some(Goes::Spare) => return self.shared.bump("call_sound_spare"),
+                Some(Goes::Out) | None => {}
             }
         }
         // Only so much of a picture is on the way as the line takes: what is with the

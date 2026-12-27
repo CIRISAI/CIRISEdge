@@ -3374,16 +3374,10 @@ impl Camera {
     }
 }
 
-/// `UP`, `WANTS` (bit/s) and `SECONDS` set other lines, `APP=jumps` an older app.
-async fn all_over_the_first(through: bool, wants: u64) {
-    let from_env = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().unwrap());
-    let seconds = from_env("SECONDS", 40);
-    let (up, wants) = (from_env("UP", 5_000_000), from_env("WANTS", wants));
-    let jumps = std::env::var("APP").is_ok_and(|v| v == "jumps");
-    // As a phone sends: a sound every 20 ms, and 15 pictures a second.
-    let per_s = from_env("PICTURES", 15);
-    let names = ["alice", "bob", "carol", "dave"];
-    let mut w = World::new(&names).await;
+/// Four in a call where the first has a line of `up` bit/s. Where it goes `through`, the
+/// others' links to each other run over that line as well.
+async fn four_over_the_first(names: &[&'static str; 4], through: bool, up: u64) -> World {
+    let mut w = World::new(names).await;
     for a in 0..4 {
         for b in (a + 1..4).filter(|_| a == 0 || through) {
             let path = if a == 0 {
@@ -3414,6 +3408,106 @@ async fn all_over_the_first(through: bool, wants: u64) {
         }
     }
     w.hear_the_line();
+    w
+}
+
+/// Four who talk, without a picture, all over the line of one of them, which does not carry
+/// every sound: it takes some from each voice a listener hears, and first the copies that are
+/// sent in reserve. `UP` sets another line, `SECONDS` another length.
+///
+/// Would catch: a listener who has one speaker at half and the others whole, for half a
+/// minute, because in the common beat of 20 ms the same one always comes when the line is
+/// full (#1271).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn where_not_every_voice_fits_none_is_lost_for_the_others() {
+    const STEP_S: u64 = 5;
+    let from_env = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().unwrap());
+    let (up, seconds) = (from_env("UP", 2_000_000), from_env("SECONDS", 40));
+    let names = ["alice", "bob", "carol", "dave"];
+    let w = four_over_the_first(&names, true, up).await;
+    w.join_all().await;
+    let mut voices = Vec::new();
+    for n in 0..4 {
+        voices.push(w.publish(n).await);
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let start = w.nodes[0].clock.now_ms();
+    let steps = usize::try_from(seconds / STEP_S).unwrap();
+    let hears: Vec<_> = w
+        .nodes
+        .iter()
+        .map(|n| {
+            let (wire, voices) = (n.wire.clone(), voices.clone());
+            tokio::spawn(async move {
+                let mut came = vec![vec![0u32; steps]; 4];
+                while let Ok(Some(f)) =
+                    tokio::time::timeout(Duration::from_secs(3), wire.next_call_frame()).await
+                {
+                    let of = voices.iter().position(|v| *v == f.stream).unwrap();
+                    let at = f.source_ms.saturating_sub(start) / 1_000 / STEP_S;
+                    if let Some(n) = came[of].get_mut(usize::try_from(at).unwrap()) {
+                        *n += 1;
+                    }
+                }
+                came
+            })
+        })
+        .collect();
+    for i in 0..seconds * 50 {
+        for (node, voice) in w.nodes.iter().zip(&voices) {
+            let frame = MediaFrame {
+                codec: CodecClass::Opaque,
+                layer: Layer::BASE,
+                bytes: vec![7; 80],
+                capture_ms: node.clock.now_ms(),
+            };
+            node.wire.push_media(*voice, frame).unwrap();
+        }
+        let wait = (start + (i + 1) * 20).saturating_sub(w.nodes[0].clock.now_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    let mut table = String::new();
+    // The first ten seconds are for finding out what fits.
+    let (mut all, mut of, mut alone, mut worst) = (0, 0, 0, 100);
+    for (l, h) in hears.into_iter().enumerate() {
+        let came = h.await.unwrap();
+        let others: Vec<usize> = (0..4).filter(|s| *s != l).collect();
+        let per = u32::try_from(STEP_S * 50).unwrap();
+        for s in &others {
+            let pct: Vec<u32> = came[*s].iter().map(|n| n * 100 / per).collect();
+            table.push_str(&format!("{} of {}: {pct:?}\n", names[l], names[*s]));
+            let later = &pct[2..];
+            let mean = later.iter().sum::<u32>() / u32::try_from(later.len()).unwrap();
+            worst = worst.min(mean);
+            (all, of) = (all + mean, of + 1);
+        }
+        for step in 2..steps {
+            let mut three: Vec<u32> = others.iter().map(|s| came[*s][step] * 100 / per).collect();
+            three.sort_unstable();
+            alone += u32::from(three[0] < 80 && three[1] >= 90);
+        }
+    }
+    let counts: Vec<_> = w.nodes.iter().map(|n| n.wire.call_counters()).collect();
+    println!(
+        "{table}VOICES mean {} worst {worst} one alone {alone}\n{counts:?}",
+        all / of
+    );
+    assert!(
+        alone == 0 && worst >= 80,
+        "{table}{alone} {worst} {counts:?}"
+    );
+}
+
+/// `UP`, `WANTS` (bit/s) and `SECONDS` set other lines, `APP=jumps` an older app.
+async fn all_over_the_first(through: bool, wants: u64) {
+    let from_env = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().unwrap());
+    let seconds = from_env("SECONDS", 40);
+    let (up, wants) = (from_env("UP", 5_000_000), from_env("WANTS", wants));
+    let jumps = std::env::var("APP").is_ok_and(|v| v == "jumps");
+    // As a phone sends: a sound every 20 ms, and 15 pictures a second.
+    let per_s = from_env("PICTURES", 15);
+    let names = ["alice", "bob", "carol", "dave"];
+    let w = four_over_the_first(&names, through, up).await;
     w.join_all().await;
     let mut streams = Vec::new();
     for n in &w.nodes {

@@ -2152,6 +2152,17 @@ impl CallCore {
         }
     }
 
+    /// Whether `to` takes `stream` from here in reserve only, and has it from another.
+    #[must_use]
+    pub fn in_reserve(&self, stream: StreamId, to: MemberIx) -> bool {
+        let of = if self.own.contains_key(&stream) {
+            self.tree.own_children_of(stream)
+        } else {
+            self.tree.relay_children(stream)
+        };
+        of.contains(&(to, Role::Standby))
+    }
+
     /// One who takes `p.stream` from here has no room for a larger picture.
     fn on_picture_room(
         &mut self,

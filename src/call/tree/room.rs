@@ -3734,6 +3734,12 @@ impl RoomTree {
         self.st.own_children()
     }
 
+    /// Who holds a commitment on this node's own `stream`, by role.
+    #[must_use]
+    pub fn own_children_of(&self, stream: StreamId) -> Vec<(MemberIx, Role)> {
+        self.st.own_children_of(stream)
+    }
+
     /// Who this node forwards `stream` to, by role.
     #[must_use]
     pub fn relay_children(&self, stream: StreamId) -> Vec<(MemberIx, Role)> {
