@@ -8,8 +8,15 @@ phone and a computer the picture was small for more than half of the time, on a 
 Edge tells the two apart now: after a stop of less than half a second nothing changes, and after a longer one the
 limit is gone again within three seconds (#1273). A line that is really full is handled as before.
 
-Only an app that goes by what Edge tells it about the picture's size sees a difference. Nothing else has changed
-since 47.10.0, and devices with either talk to each other as before.
+Only an app that goes by what Edge tells it about the picture's size sees a difference.
+
+**Whose node it is, stays with those who know.** A node that anyone can reach told anyone who asked whose it is,
+also where its owner had set that to private. That was so since 47.2.3 (#1275). Now it tells only those who have the
+owner's contact code, the owner's own devices, and people the owner has added or accepted. With an app from before
+this release nobody can be added by code whose node is both announced and private.
+
+**Two who add each other at the same moment** find each other the first time. One time in eight the question got
+lost between the two connections.
 
 **A correction to the table of 47.10.0 below:** in the calls "through a relay" the devices found a direct path
 after some seconds. So that line says nothing of a call that stays on a relay.

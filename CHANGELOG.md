@@ -11,6 +11,17 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   much as it had just sent, and "no limit" came back 15 to 39 seconds later. Now the last report from before
   counts as well, what waits while nothing is heard of the far end is no queue, and after a silence with nothing
   behind it the budget is what it was before. A line that is full is handled as in 47.10.0.
+- **An announced node no longer tells everybody whose it is** (#1275, since 47.2.3). Where its owner binding is not
+  public it answers `OWNER_ROWS` only to who shows that they know the person, to the person's own nodes, and to
+  whom the person added or accepted. Everybody else hears what a node without an owner says. A dial by contact
+  code shows it by itself: the question carries a digest that names nobody. An app before this release does not,
+  and cannot add the owner of such a node by code.
+- **Two who add each other at the same moment** (#1275): where both nodes dialled at once and one link was folded
+  into the other, the question for the person's rows was lost, one time in eight on the bench, and the person
+  could not be added until the next try. It is asked on the link that stays.
+
+### Added
+- `MeshHandle::set_announced`: a node can be announced, or no more, while it runs.
 
 ## 47.10.0
 

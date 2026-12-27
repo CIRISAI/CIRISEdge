@@ -916,6 +916,7 @@ struct Shared {
     /// This node, as peers name it.
     me: PeerRef,
     own_shaped_only: bool,
+    announced: Arc<super::peer::Announced>,
     bulk: Arc<BulkBook>,
     bulk_sessions: Mutex<KeptSessions>,
     /// Replication sessions running now: identity lane, bulk lane.
@@ -1195,6 +1196,7 @@ impl Mesh {
             ),
             None => None,
         };
+        let announced = super::peer::Announced::new(announced);
         let own_destination = layer.own_destination();
         let route = match store.node_route(&me, clock.wall_ms()).await? {
             RouteAnswer::Usable { route, .. } => Some(route),
@@ -1256,7 +1258,7 @@ impl Mesh {
             destination: own_destination,
             static_key,
             hello,
-            plain_hello: announced,
+            announced: Arc::clone(&announced),
         });
         let events = layer.take_events().ok_or(MeshError::EventsTaken)?;
         // Everything the node asks of the layer goes through the suspend gate.
@@ -1488,6 +1490,7 @@ impl Mesh {
             pacers: Arc::new(Mutex::new(LinkPacers::new(wire.pacer))),
             pace_routes: Arc::new(Mutex::new(HashMap::new())),
             pace_wake: Arc::new(tokio::sync::Notify::new()),
+            announced,
             own_kid,
             pairing: Mutex::new(PairingBook::new(wire.pairing)),
             pairing_tx,
@@ -4201,8 +4204,9 @@ fn link_peer(sh: &Shared, link: LinkHandle) -> Option<(PeerRef, [u8; 16])> {
     }
 }
 
-/// Answers OWNER_ROWS (`mesh::owner_rows`): this node's owner rows, to a
-/// node that dialled it on that link, and to no other.
+/// Answers OWNER_ROWS (`mesh::owner_rows`): this node's owner rows, to one that shows that
+/// it knows the person, on any link (where both ends dialled at once the one that stays may
+/// be this node's own); else to a node that dialled it on that link, if it may know.
 struct OwnerRowsHandler {
     sh: std::sync::Weak<Shared>,
     /// The dialler's own owner rows, part by part, per link, until whole.
@@ -4222,14 +4226,6 @@ impl RequestHandler for OwnerRowsHandler {
                 Vec::new(),
             );
         };
-        let dialled_here = sh.lock().links.get(&req.link).is_some_and(|i| !i.initiator);
-        if !dialled_here {
-            sh.rec.count(or::TOKEN_NOT_DIALLED, Scope::Node);
-            return (
-                Status::Refused(or::REFUSED_NOT_DIALLED.to_owned()),
-                Vec::new(),
-            );
-        }
         let bad = || {
             sh.rec.count(or::TOKEN_BAD_PART, Scope::Node);
             (Status::Refused(or::REFUSED_BAD_PART.to_owned()), Vec::new())
@@ -4269,7 +4265,18 @@ impl RequestHandler for OwnerRowsHandler {
                 }
                 (Status::Ok, Vec::new())
             }
-            Some(or::Ask::Get(i)) => match sh.store.own_owner_rows().await {
+            Some(or::Ask::Get(_, None)) if !dialled_here(&sh, &req) => {
+                sh.rec.count(or::TOKEN_NOT_DIALLED, Scope::Node);
+                (
+                    Status::Refused(or::REFUSED_NOT_DIALLED.to_owned()),
+                    Vec::new(),
+                )
+            }
+            Some(or::Ask::Get(i, knows)) => match sh.store.own_owner_rows().await {
+                Ok(Some(rows)) if !may_learn_owner(&sh, &req, &rows, knows).await => {
+                    sh.rec.count(or::TOKEN_WITHHELD, Scope::Node);
+                    (Status::Refused(or::REFUSED_NONE.to_owned()), Vec::new())
+                }
                 Ok(Some(rows)) => {
                     let enc = or::encode(&rows.key_record, &rows.binding, &rows.occurrences);
                     match or::parts(&enc) {
@@ -4296,6 +4303,49 @@ impl RequestHandler for OwnerRowsHandler {
             },
         }
     }
+}
+
+/// Whether the asker dialled this node on the link it asks on.
+fn dialled_here(sh: &Shared, req: &IncomingRequest) -> bool {
+    let g = sh.lock();
+    g.links.get(&req.link).is_some_and(|i| !i.initiator)
+}
+
+/// Whether the asker may hear whose node this is (`mesh::owner_rows`).
+async fn may_learn_owner(
+    sh: &Shared,
+    req: &IncomingRequest,
+    rows: &crate::store_port::OwnerRows,
+    knows: Option<super::owner_rows::Knows>,
+) -> bool {
+    use crate::store_port::{MayReceive, MayShow};
+    let asker = PeerRef::new(&req.sender_key_id);
+    if let Some(k) = knows {
+        let ids = (thumbprint_of(&asker), thumbprint_of(&rows.owner));
+        let (Some(asker), Some(person)) = ids else {
+            return false;
+        };
+        return super::owner_rows::Knows::of(k.nonce, &asker, &sh.own_kid, &person) == k;
+    }
+    // Nobody gets a sealed link to one that never announced itself without its code, or
+    // as the person's own node.
+    if !sh.announced.ever() {
+        return true;
+    }
+    if req.peer.as_ref() != Some(&asker) {
+        return false;
+    }
+    if let Some(voice) = rows.binding.first() {
+        if let Ok(Some((id, _))) = sh.store.id_of(voice).await {
+            if matches!(sh.store.may_receive(&asker, &id).await, Ok(MayReceive::Yes)) {
+                return true;
+            }
+        }
+    }
+    matches!(
+        sh.store.may_go_direct(&sh.me, &asker).await,
+        Ok(MayShow::Yes)
+    )
 }
 
 /// The dialler's own owner rows, whole: its key record (from the request)
@@ -4357,6 +4407,19 @@ async fn keep_occurrences(sh: &Shared, occurrences: Vec<Arc<[u8]>>, strangers: O
 const OWNER_ROWS_TRIES: u32 = 5;
 const OWNER_ROWS_GAP_MS: u64 = 2_000;
 
+/// The asks that hand over `rows`, part by part. `None` where they are too large for that.
+fn puts_of(rows: &crate::store_port::OwnerRows) -> Option<Vec<Vec<u8>>> {
+    use super::owner_rows as or;
+    let parts = or::parts(&or::encode(
+        &rows.key_record,
+        &rows.binding,
+        &rows.occurrences,
+    ))?;
+    let n = parts.len();
+    let put = |(i, bytes)| or::encode_ask(&or::Ask::Put { i, n, bytes });
+    Some(parts.into_iter().enumerate().map(put).collect())
+}
+
 /// A `user`-code dial's owner step (#1104): ask the dialled node for its
 /// owner rows and put them to the code's owner check. A refusal by the check
 /// closes the link (the node is not the code's person's); an answer that
@@ -4368,6 +4431,8 @@ async fn code_owner_rows(sh: Arc<Shared>, link: LinkHandle) {
         sh: Arc::clone(&sh),
         destination: sh.layer.own_destination(),
     };
+    // Kept: where another link takes this one's place, the dial moves on to that one.
+    let person = sh.anchors.person_of(link);
     let mut put_done = false;
     for _ in 0..OWNER_ROWS_TRIES {
         let Some((peer, dest)) = link_peer(&sh, link) else {
@@ -4394,29 +4459,34 @@ async fn code_owner_rows(sh: Arc<Shared>, link: LinkHandle) {
         } else {
             sh.store.own_owner_rows().await.ok().flatten()
         };
-        if let Some(r) = mine {
-            let enc = or::encode(&r.key_record, &r.binding, &r.occurrences);
-            if let Some(ps) = or::parts(&enc) {
-                let n = ps.len();
-                put_done = true;
-                for (i, bytes) in ps.into_iter().enumerate() {
-                    if !matches!(
-                        ask(or::encode_ask(&or::Ask::Put { i, n, bytes })).await,
-                        Ok((Status::Ok, _))
-                    ) {
-                        put_done = false;
-                        break;
-                    }
+        if let Some(puts) = mine.and_then(|r| puts_of(&r)) {
+            put_done = true;
+            for put in puts {
+                if !matches!(ask(put).await, Ok((Status::Ok, _))) {
+                    put_done = false;
+                    break;
                 }
             }
         }
         // Then the dialled node's, part by part.
         let mut body: Option<Vec<u8>> = None;
-        if let Ok((Status::Ok, first)) = ask(or::encode_ask(&or::Ask::Get(0))).await {
+        let mut knows = person.as_ref().and_then(thumbprint_of).map(|person| {
+            let mut nonce = [0u8; 16];
+            rand::rngs::OsRng.fill_bytes(&mut nonce);
+            or::Knows::of(nonce, &sh.own_kid, &kid, &person)
+        });
+        let mut first = ask(or::encode_ask(&or::Ask::Get(0, knows))).await;
+        let older = |a: &Result<(Status, Vec<u8>), MeshError>| matches!(a, Ok((Status::Refused(t), _)) if t == or::REFUSED_BAD_PART);
+        if knows.is_some() && older(&first) {
+            // A release before 47.10.1 knows the plain ask alone.
+            knows = None;
+            first = ask(or::encode_ask(&or::Ask::Get(0, None))).await;
+        }
+        if let Ok((Status::Ok, first)) = first {
             if let Some((n, mut acc)) = or::decode_part(&first) {
                 let mut ok = true;
                 for i in 1..n {
-                    let part = match ask(or::encode_ask(&or::Ask::Get(i))).await {
+                    let part = match ask(or::encode_ask(&or::Ask::Get(i, knows))).await {
                         Ok((Status::Ok, p)) => or::decode_part(&p),
                         _ => None,
                     };
@@ -4441,6 +4511,10 @@ async fn code_owner_rows(sh: Arc<Shared>, link: LinkHandle) {
                 .anchors
                 .on_owner_rows(sh.store.as_ref(), link, record, binding, sh.clock.now_ms())
                 .await;
+            if matches!(verdict, V::NotCodeDial) {
+                // Meanwhile it is asked on the link that took this one's place.
+                return;
+            }
             if let V::Close { token } = verdict {
                 sh.rec.count(or::TOKEN_REFUSED, Scope::Node);
                 sh.rec.count(token, Scope::Node);
@@ -8230,6 +8304,15 @@ impl MeshHandle {
             }
             _ => Ok(false),
         }
+    }
+
+    /// Whether this node is announced from now on. `MeshConfig::announced` is read at the
+    /// start; a node whose owner decides later calls this. With `false` a new link gets no
+    /// hello, so nobody opens one who does not hold the node's route already. A route
+    /// somebody has stays with them: they can still open a link, and are not told whose
+    /// node it is (`mesh::owner_rows`).
+    pub fn set_announced(&self, announced: bool) {
+        self.sh.announced.set(announced);
     }
 
     /// Tell the mailbox whether this node is owned NOW. `MeshConfig::owned`

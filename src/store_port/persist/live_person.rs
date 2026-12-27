@@ -661,6 +661,159 @@ async fn persist_adapter_an_unannounced_node_serves_its_own_owner_rows() {
     assert_eq!(rows.binding.len(), 2, "the owner's voice and the node's");
 }
 
+/// The witness proof, taken as the identity that the key record names.
+struct ByRecord;
+
+impl crate::mesh::request::ProofVerifier for ByRecord {
+    fn verify(&self, record: &[u8], preimage: &[u8], proof: &[u8]) -> Result<String, &'static str> {
+        super::live_call::WitnessVerifier.verify(record, preimage, proof)?;
+        let kid = ciris_persist::federation::edition2::ingest::statement_kid(record);
+        let kid = kid.ok_or("no record")?;
+        Ok(ciris_verify_core::edition2::identity_ref(&kid))
+    }
+}
+
+/// `n` on `net`, announced or not, whose requests are signed.
+async fn on_the_net(
+    net: &crate::mesh::link::mem::MemNet,
+    n: &RealNode,
+    announced: bool,
+    first: Vec<[u8; 16]>,
+) -> crate::mesh::node::MeshHandle {
+    use super::live_tests::{layer_of, mesh_config};
+    let mut cfg = mesh_config(n, layer_of(net, n), first);
+    cfg.signer = Arc::new(super::live_call::WitnessSigner(n.record.clone()));
+    cfg.verifier = Arc::new(ByRecord);
+    cfg.announced = announced;
+    let started = crate::mesh::node::Mesh::start(cfg).await;
+    started.unwrap_or_else(|e| panic!("a start refused: {}", e.token()))
+}
+
+async fn within(secs: u64, so: impl AsyncFn() -> bool) -> bool {
+    for _ in 0..secs * 20 {
+        if so().await {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// What a stranger learns of the person behind an announced node whose owner binding sits
+/// at `self`: B holds nothing of the person, knows the node's address, dials it and asks.
+/// Would catch a door that names the owner to whoever dials, one that tells them that
+/// there is something to know, one that stays shut for who knows the person already or was
+/// accepted by them, and a node that anybody can still open a link to after its owner
+/// said that it is announced no more.
+#[tokio::test]
+async fn persist_adapter_a_stranger_who_dials_learns_no_private_owner() {
+    use crate::mesh::owner_rows::{encode_ask, Ask, Knows, OWNER_ROWS_KIND, REFUSED_NONE};
+    use crate::mesh::person_rows::PERSON_ROWS_KIND;
+    use std::time::Duration;
+    let net = crate::mesh::link::mem::MemNet::new(0x5e1f);
+    let (p, u) = (
+        real_node_as(0x90, "user").await,
+        real_node_as(0x97, "user").await,
+    );
+    let (a, b, late) = (
+        real_node(0x91).await,
+        real_node(0x93).await,
+        real_node(0x95).await,
+    );
+    keep(&a.store, &p.record).await;
+    bind_at(&a.store, &p, &a, &BindingScope::SelfScope).await;
+    let ma = on_the_net(&net, &a, true, vec![]).await;
+    ma.on_request(PERSON_ROWS_KIND, ma.person_rows_handler());
+    let mb = on_the_net(&net, &b, true, vec![a.dest]).await;
+    let ka = PeerRef::new(&a.key);
+    assert!(within(30, async || mb.knows_peer(&ka)).await, "anybody can");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let dir = b.store.engine.federation_directory();
+    let family = ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY;
+    let person = dir.edition2_statements_about(family, &p.key).await.unwrap();
+    let heads = ciris_persist::ask::seats::owner_heads(dir.as_ref(), &a.key).await;
+    let bound = heads.unwrap().head.is_some();
+    assert!(person.is_empty() && !bound, "nothing by itself");
+
+    let ask = async |kind: u32, payload: Vec<u8>| {
+        let wait = Duration::from_secs(10);
+        mb.request(a.dest, &a.kid, kind, payload, wait)
+            .await
+            .expect("an answer")
+    };
+    let (_, rows) = ask(PERSON_ROWS_KIND, encode_request(&p.key, None)).await;
+    let rows = decode_answer(&rows).expect("an answer");
+    assert!(rows.entries.is_empty(), "nor by the person's identity");
+    let whose = async |knows| {
+        ask(OWNER_ROWS_KIND, encode_ask(&Ask::Get(0, knows)))
+            .await
+            .0
+    };
+    let nobody = Status::Refused(REFUSED_NONE.to_owned());
+    let of = |who: &RealNode| Some(Knows::of([7; 16], &b.kid, &a.kid, &who.kid));
+    assert_eq!(whose(None).await, nobody, "as of a node without an owner");
+    assert_eq!(whose(of(&u)).await, nobody, "nor for a guess");
+    assert_eq!(
+        whose(of(&p)).await,
+        Status::Ok,
+        "who has the code knows them"
+    );
+
+    // P accepts U, whose node B is.
+    keep(&a.store, &u.record).await;
+    keep(&a.store, &b.record).await;
+    bind_at(&a.store, &u, &b, &BindingScope::Federation).await;
+    assert_eq!(whose(None).await, nobody, "one who only asked");
+    address_to(&a.store, &p, &a, &u.key).await;
+    assert_eq!(whose(None).await, Status::Ok, "a contact");
+
+    ma.set_announced(false);
+    // It is not announced either, or A would dial it by itself.
+    let ml = on_the_net(&net, &late, false, vec![a.dest]).await;
+    let linked = within(5, async || ml.knows_peer(&ka)).await;
+    assert!(!linked, "no more strangers");
+}
+
+/// Somebody has P's contact code, and P's node is announced, its binding private. Would
+/// catch a node that keeps the rows from who holds the code: without them the request to
+/// the person can't be sealed, and nobody could add them. And a code dial that forgets to
+/// ask where both nodes dialled at once and the other link stays, as in one run of eight.
+#[tokio::test]
+async fn persist_adapter_the_code_of_a_person_brings_their_rows_from_an_announced_node() {
+    use ciris_verify_core::edition2::fedcode::{EmbeddedNode, Endpoint, FedCodeE2};
+    let net = crate::mesh::link::mem::MemNet::new(0x5e2f);
+    let p = real_node_as(0x98, "user").await;
+    let (a, b) = (real_node(0x99).await, real_node(0x9b).await);
+    keep(&a.store, &p.record).await;
+    bind_at(&a.store, &p, &a, &BindingScope::SelfScope).await;
+    let ma = on_the_net(&net, &a, true, vec![]).await;
+    let mb = on_the_net(&net, &b, false, vec![]).await;
+    let mut transport_identity = [0u8; 64];
+    transport_identity[..32].copy_from_slice(&a.seed);
+    transport_identity[32..].copy_from_slice(&[a.seed[0].wrapping_add(1); 32]);
+    let endpoint = Endpoint {
+        transport_identity,
+        hints: vec![],
+    };
+    let node = EmbeddedNode {
+        kid: a.kid,
+        endpoint,
+    };
+    let code = FedCodeE2::user(p.kid, vec![node]).encode().unwrap();
+    let code = crate::store_port::ContactCode::new(code.as_bytes());
+    mb.dial_contact_code(&code).await.expect("dialled");
+    let dir = b.store.engine.federation_directory();
+    let bound = async || {
+        let heads = ciris_persist::ask::seats::owner_heads(dir.as_ref(), &a.key).await;
+        heads.unwrap().head.is_some()
+    };
+    let came = within(30, bound).await;
+    assert!(came, "{:?} {:?}", mb.metrics_totals(), ma.metrics_totals());
+    let withheld = ma.metrics_totals();
+    let withheld = withheld.get("mesh_owner_rows_withheld");
+    assert_eq!(withheld, None, "asked without the proof");
+}
+
 /// Would catch a one-sided add the dialled node cannot place (#1104): the
 /// owner rows a dialling, unannounced node sends of itself are kept on the
 /// dialled node for THAT node only, so its person answers for it there; the

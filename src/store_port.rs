@@ -1212,6 +1212,8 @@ pub struct DeviceListMissing {
 /// The rows that tie a node to its person ([`StorePort::own_owner_rows`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnerRows {
+    /// The person.
+    pub owner: PeerRef,
     /// The person's self-signed key record.
     pub key_record: Arc<[u8]>,
     /// The owner binding of the node: every voice held (owner's, node's).
