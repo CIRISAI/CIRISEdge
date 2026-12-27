@@ -515,6 +515,10 @@ impl MemLink {
         drop(st);
         lock(&shared.direct).dialled(a, b);
         if let (Some(me), Some(them)) = (me, them) {
+            // Both at once, for a send takes this lock too: an end that hears of the link
+            // first would write on it before the other end knows it, and what comes before
+            // the link itself is thrown away (#1173).
+            let _st = lock(&shared.state);
             let _ = me.send(Item::Up {
                 initiator: true,
                 peer: to.hash,

@@ -324,13 +324,43 @@ const CALL_RETRY: Duration = Duration::from_secs(2);
 /// crossing (the handshake deadline).
 const CROSSING_WINDOW: Duration = Duration::from_secs(15);
 
-/// Signs a request's proof preimage with the node key.
+/// Signs a request's proof preimage with the node key. It may take its time (a hardware
+/// signer that waits for its user): the node calls it on a thread made for waiting
+/// ([`signed_apart`]), never on one that runs the node's tasks.
 pub trait RequestSigner: Send + Sync {
     /// Sign `preimage`.
     ///
     /// # Errors
     /// A stable lowercase token naming why the signer refused.
     fn sign(&self, preimage: &[u8]) -> Result<Vec<u8>, &'static str>;
+}
+
+/// The request `id` signed over `transcript`, on a thread of its own and under no lock. A
+/// signer that waits on a thread of the runtime takes with it what that thread was to do
+/// next, and no other thread may be left to run the clock: the whole node stood still until
+/// the signature was made (#1173).
+async fn signed_apart(
+    sh: &Shared,
+    id: [u8; 16],
+    kind: u32,
+    recipient_kid: [u8; 32],
+    payload: Vec<u8>,
+    transcript: [u8; 32],
+) -> Result<Frame, super::request::StartError> {
+    let (signer, record) = (Arc::clone(&sh.signer), Arc::clone(&sh.own_key_record));
+    let made = tokio::task::spawn_blocking(move || {
+        super::request::PendingRequests::signed_again(
+            id,
+            kind,
+            &recipient_kid,
+            record,
+            payload,
+            &transcript,
+            |pre| signer.sign(pre),
+        )
+    });
+    made.await
+        .unwrap_or(Err(super::request::StartError::Sign("signer_failed")))
 }
 
 /// A request the door admitted, as the host's handler sees it.
@@ -5351,7 +5381,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         media,
         transcript,
         earlier_transcript,
-        closed,
+        mut closed,
         plane: _,
     } = up;
     // Handed to the link stream once, when the link is attributed; kept for
@@ -5739,7 +5769,13 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         // Its punched path went with it, and with that a call's media link.
         sh.media_wake.notify_one();
     }
-    let reason = *closed.borrow();
+    // The session may have found the link gone before the layer said why: it says so, or
+    // ends, soon ([`super::peer::REASON_WAIT`]).
+    let said = tokio::time::timeout(
+        super::peer::REASON_WAIT * 2,
+        closed.wait_for(Option::is_some),
+    );
+    let reason = said.await.ok().and_then(|r| r.ok().and_then(|r| *r));
     if let Some(r) = reason {
         sh.rec.count(r.token(), sh.scope_of(link));
     }
@@ -7371,18 +7407,12 @@ impl MeshHandle {
         rand::rngs::OsRng.fill_bytes(&mut id);
         let now = sh.clock.now_ms();
         let (tx, rx) = oneshot::channel();
-        // Signed under no lock: a hardware signer may take its time, and the
-        // node does not wait on it.
-        let frame = super::request::PendingRequests::signed_again(
-            id,
-            kind,
-            recipient_kid,
-            Arc::clone(&sh.own_key_record),
-            payload.clone(),
-            &transcript,
-            |pre| sh.signer.sign(pre),
-        )
-        .map_err(MeshError::Request)?;
+        // A hardware signer may take its time, and the node does not wait on it.
+        let made = signed_apart(sh, id, kind, *recipient_kid, payload.clone(), transcript);
+        let frame = tokio::time::timeout_at(deadline, made)
+            .await
+            .map_err(|_| MeshError::Timeout)?
+            .map_err(MeshError::Request)?;
         let peer_now = sh.lock().links.get(&sent_on).and_then(|i| match &i.state {
             LinkState::Attributed { peer } => Some(peer.clone()),
             _ => None,
@@ -7431,7 +7461,7 @@ impl MeshHandle {
                     Ok(Err(_)) => break Err(MeshError::Shutdown),
                     Err(_) if next >= deadline => break Err(MeshError::Timeout),
                     Err(_) => {
-                        fold::ask_again(sh, id).await;
+                        let _ = tokio::time::timeout_at(deadline, fold::ask_again(sh, id)).await;
                         gap = (gap * 2).min(Duration::from_millis(fold::ASK_AGAIN_MAX_MS));
                     }
                 }

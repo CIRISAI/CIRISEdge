@@ -2016,25 +2016,25 @@ impl Inner {
         // An establishment retry can leave the link under a fresh wire id. The
         // record is made here, with what the dial knows, before any event.
         let wire_id = self.node.wire_link_id(&connect_id).unwrap_or(connect_id);
-        let (h, first) = {
-            let mut t = lock(&self.table);
-            let h = t.register_dialled(connect_id, wire_id, dest);
-            let first = t.by_handle.get_mut(&h).is_some_and(|r| {
-                let first = !r.up_sent;
-                r.up_sent = true;
-                first
-            });
-            (h, first)
-        };
-        if first {
-            // The dial knows the link is up even if its event was lost.
-            self.emit(LinkEvent::Up {
+        // The dial knows the link is up even if its event was lost. It says so while it
+        // marks it as said: the far end's first message, read by the event task in between,
+        // would have come before the link it is on, and been thrown away.
+        let place = self.tx.reserve().await;
+        let mut t = lock(&self.table);
+        let h = t.register_dialled(connect_id, wire_id, dest);
+        let first = t.by_handle.get_mut(&h).is_some_and(|r| {
+            let first = !r.up_sent;
+            r.up_sent = true;
+            first
+        });
+        if let (true, Ok(place)) = (first, place) {
+            place.send(LinkEvent::Up {
                 link: LinkHandle(h),
                 initiator: true,
                 peer_destination: Some(dest),
-            })
-            .await;
+            });
         }
+        drop(t);
         Ok(LinkHandle(h))
     }
 

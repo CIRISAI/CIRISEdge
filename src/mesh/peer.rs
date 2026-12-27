@@ -213,6 +213,8 @@ const TASK_BACKLOG: usize = 1024;
 /// closed (`mesh_shape_link_backlog`); the task never waits.
 pub const SHAPE_BACK_CAPACITY: usize = 1_024;
 const TICK_MS: u64 = 100;
+/// How long a session that found its link gone by itself waits to hear why from the layer.
+pub(crate) const REASON_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// How many times a message is sent again after the layer says the path
 /// changed under it.
 pub const MAX_RESENDS: u32 = 5;
@@ -2576,10 +2578,15 @@ async fn close_all_then_join(
                     return;
                 }
             }
-            ev = events.recv(), if events_open => {
-                if ev.is_none() {
-                    events_open = false;
+            ev = events.recv(), if events_open => match ev {
+                // Each session is told why, as it is while the node runs.
+                Some(LinkEvent::Closed { link, reason }) => {
+                    if let Some(tx) = tasks.get(&link) {
+                        let _ = tx.try_send(Input::Closed(reason));
+                    }
                 }
+                Some(_) => {}
+                None => events_open = false,
             }
         }
     }
@@ -2877,6 +2884,29 @@ impl LinkTask {
             g.step(|_| AdmitEvent::Closed { link });
         }
         self.note_dial_over();
+        self.learn_reason(&mut rx).await;
+    }
+
+    /// A session that found its link gone by itself (a send that failed, its own refusal)
+    /// has not yet read why the layer closed it. Whoever listens is told that nothing comes
+    /// any more, and the reason follows as soon as the layer gives it. Without it an orderly
+    /// close was counted nowhere, and was a lost link to the dial policy (#1173).
+    async fn learn_reason(&mut self, rx: &mut mpsc::Receiver<Input>) {
+        self.frames_in = None;
+        if self.reason.is_some() {
+            return;
+        }
+        let told = async {
+            while let Some(input) = rx.recv().await {
+                if let Input::Closed(reason) = input {
+                    return Some(reason);
+                }
+            }
+            None
+        };
+        if let Ok(Some(reason)) = tokio::time::timeout(REASON_WAIT, told).await {
+            self.set_reason(reason);
+        }
     }
 
     /// Only an identity-plane dial that ends before keying tells the dial

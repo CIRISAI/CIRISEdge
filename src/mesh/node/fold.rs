@@ -386,15 +386,8 @@ async fn reissue_one(
         // Answered or timed out meanwhile: nothing to send.
         return;
     }
-    let signed = crate::mesh::request::PendingRequests::signed_again(
-        id,
-        a.kind,
-        &a.recipient_kid,
-        Arc::clone(&sh.own_key_record),
-        a.payload.clone(),
-        &transcript,
-        |pre| sh.signer.sign(pre),
-    );
+    let (kid, payload) = (a.recipient_kid, a.payload.clone());
+    let signed = super::signed_apart(sh, id, a.kind, kid, payload, transcript).await;
     // The signer refused, or a frame limit: named, the waiter keeps its
     // deadline.
     let Ok(frame) = signed else {
