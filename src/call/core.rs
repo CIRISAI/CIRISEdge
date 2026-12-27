@@ -47,7 +47,7 @@ use super::auth::{
     EndStatement, Framing, MemberAnswer, Profile, SignedEnd, StreamKeyBinding, StreamKind,
     BINDING_REANNOUNCE_MS, FINAL_SEQ_NONE,
 };
-use super::fair::{Say, Shares, Steady, Told, LEAST_TARGET_BPS};
+use super::fair::{Others, Say, Shares, Steady, Told, LEAST_TARGET_BPS};
 use super::fragment::max_frame_len;
 use super::inner::HopKey;
 use super::keys::CallKeys;
@@ -997,6 +997,8 @@ pub struct CallCore {
     target: Steady,
     /// What the far ends say of the own line.
     line: Option<LineReading>,
+    /// What the others are held to.
+    others: Others,
     counts: BTreeMap<&'static str, u64>,
     legs: BTreeMap<MemberIx, LegRec>,
     stream_meta: BTreeMap<StreamId, StreamMeta>,
@@ -1078,6 +1080,7 @@ impl CallCore {
             stranded_reported: false,
             target: Steady::default(),
             line: None,
+            others: Others::default(),
             counts: BTreeMap::new(),
             legs: BTreeMap::new(),
             stream_meta: BTreeMap::new(),
@@ -1393,6 +1396,7 @@ impl CallCore {
         let to = |m: MemberIx| map.get(&m).copied();
         self.shares.renumber(&to);
         self.told.renumber(&to);
+        self.others.renumber(&to);
         self.push_roster_to_tree(now_ms, out);
         let mut t = Vec::new();
         for (stream, publisher) in self.bindings.stream_publishers() {
@@ -2105,9 +2109,44 @@ impl CallCore {
         let room = room.map(|r| if short { r } else { r.max(LEAST_TARGET_BPS) });
         // Nobody grows on a line without room.
         let may_rise = self.line.is_none_or(|l| l.has_room());
+        let told = self.target.told().filter(|_| !may_rise);
+        if let Some(mean) = told.and_then(|t| self.others.gives_way(now_ms, t)) {
+            self.bump("call_picture_gave_way", out);
+            let bps = mean.max(LEAST_TARGET_BPS);
+            if let Some(bps) = self.target.give_way(now_ms, bps) {
+                out.push(CoreOut::Event(CallEvent::TargetBitrate { bps }));
+            }
+        }
         let made = sound.saturating_add(self.shares.own_picture_bps() as u64);
         if let Some(bps) = self.target.next(now_ms, room, made, may_rise) {
             out.push(CoreOut::Event(CallEvent::TargetBitrate { bps }));
+        }
+        self.say_what_holds(now_ms, out);
+    }
+
+    /// Tell all this node has a link to what its picture is held to, where one of the links
+    /// runs through a third one's node ([`Others`]): the message that asks a publisher for
+    /// less, about a stream of one's own.
+    fn say_what_holds(&mut self, now_ms: u64, out: &mut Vec<CoreOut>) {
+        let told = self.target.told().filter(|_| self.target.holds(now_ms));
+        let (Some(bps), Some(&stream)) = (told, self.own.keys().next()) else {
+            return;
+        };
+        let through = |l: &LegRec| matches!(l.path, LegPath::Forwarded { .. });
+        if !self.legs.values().any(through) || !self.others.says(now_ms) {
+            return;
+        }
+        let bytes = PictureRoom { stream, bps }.encode();
+        let to: Vec<MemberIx> = self
+            .legs
+            .iter()
+            .filter(|(_, l)| l.carries.is_some())
+            .map(|(m, _)| *m)
+            .collect();
+        for to in to {
+            self.bump("call_picture_held_said", out);
+            let bytes = bytes.clone();
+            out.push(CoreOut::Control { to, bytes });
         }
     }
 
@@ -2126,6 +2165,9 @@ impl CallCore {
             self.target_bitrate(now_ms, out);
         } else if child(self.tree.relay_children(p.stream)) {
             self.shares.heard(now_ms, p.stream, from, p.bps);
+        } else if self.bound_streams.get(&p.stream) == Some(&from) {
+            self.bump("call_picture_held_heard", out);
+            self.others.heard(now_ms, from, p.bps);
         } else {
             self.bump("call_picture_room_not_taken", out);
         }

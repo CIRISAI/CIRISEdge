@@ -44,6 +44,8 @@ const BAD_FOR_MS: u64 = 30_000;
 const RISES_BY: f64 = 1.5;
 const RISES_ON: f64 = 2.0;
 const RISES_PAST: f64 = 1.25;
+/// Who gave way does not again before the others said what became of them (ms).
+const GIVES_EVERY_MS: u64 = 3_000;
 /// A camera that makes less than this share of what it may is as large as it wants to be,
 const FILLS: f64 = 0.7;
 /// if it does for this long (ms). Then its limit goes.
@@ -273,6 +275,63 @@ impl Told {
     }
 }
 
+/// What the others that are held to a limit were told. Links that run through a third
+/// one's node share its line, and it has only its own in view. Each finds its size there by
+/// itself, and grows and shrinks in proportion, so that who is large stays large and the
+/// others are left with nothing. So whoever has such a link says what it is held to, and
+/// where there is no room who has more than the mean goes down to it.
+#[derive(Debug, Default)]
+pub struct Others {
+    held: BTreeMap<MemberIx, (u64, u64)>,
+    gave: Option<u64>,
+    said: Option<u64>,
+}
+
+impl Others {
+    /// `from` is held to `bps`.
+    pub fn heard(&mut self, now_ms: u64, from: MemberIx, bps: u64) {
+        self.held.insert(from, (bps, now_ms));
+    }
+
+    /// Everybody has a new number, or none.
+    pub fn renumber(&mut self, to: &impl Fn(MemberIx) -> Option<MemberIx>) {
+        let old = std::mem::take(&mut self.held);
+        self.held = old
+            .into_iter()
+            .filter_map(|(m, v)| to(m).map(|m| (m, v)))
+            .collect();
+    }
+
+    /// Whether it is time to tell the others again what this node is held to.
+    pub fn says(&mut self, now_ms: u64) -> bool {
+        let due = self
+            .said
+            .is_none_or(|at| now_ms.saturating_sub(at) >= SAID_EVERY_MS);
+        if due {
+            self.said = Some(now_ms);
+        }
+        due
+    }
+
+    /// The own line has no room. Where this node, held to `told`, has more than its part of
+    /// it: the mean of all that are held.
+    pub fn gives_way(&mut self, now_ms: u64, told: u64) -> Option<u64> {
+        self.held
+            .retain(|_, (_, at)| now_ms.saturating_sub(*at) < HEARD_FOR_MS);
+        let waits = |at| now_ms.saturating_sub(at) < GIVES_EVERY_MS;
+        if self.gave.is_some_and(waits) {
+            return None;
+        }
+        let all = self.held.values().map(|(b, _)| *b).sum::<u64>() + told;
+        let mean = all / (self.held.len() as u64 + 1);
+        if told <= mean + mean / 5 {
+            return None;
+        }
+        self.gave = Some(now_ms);
+        Some(mean)
+    }
+}
+
 /// What the encoder is told: a lower target at once, a higher one after there was room for
 /// it, step by step, and where no picture fits for a while that there is room for the
 /// voice alone. It finds what the line bears by what stood and what did not.
@@ -312,6 +371,14 @@ impl Steady {
         self.told = Some(bps).filter(|b| *b != u64::MAX);
         (self.rising, self.since_ms, self.filled_ms) = (None, now_ms, now_ms);
         bps
+    }
+
+    /// Down to `bps`, for others have less on the same line. What to tell.
+    pub fn give_way(&mut self, now_ms: u64, bps: u64) -> Option<u64> {
+        let last = self.told.filter(|l| *l > bps)?;
+        (self.rose, self.stood, self.back) = (None, false, None);
+        self.bad = Some((last, now_ms));
+        Some(self.tell(now_ms, bps))
     }
 
     /// Where to from `last` with room for more, and after how long; `None`: not yet.
@@ -640,6 +707,35 @@ mod tests {
             (45_100, 300_000),
         ];
         assert_eq!(told, want);
+    }
+
+    /// Four on one line without room, of whom one is large: it comes down to the mean, and
+    /// again, until all are about alike. One who hears of nobody that is held gives nothing.
+    ///
+    /// Would catch: one that keeps half of a line while three can't show a picture.
+    #[test]
+    fn who_has_more_gives_way() {
+        let (mut o, mut mine) = (Others::default(), 500_000);
+        for m in 1..4 {
+            o.heard(0, m, 100_000);
+        }
+        assert_eq!(o.gives_way(5_000, mine), None, "nobody was heard of late");
+        let mut told = Vec::new();
+        for at in (8_000..20_000).step_by(100) {
+            for m in 1..4 {
+                o.heard(at, m, 100_000);
+            }
+            if let Some(b) = o.gives_way(at, mine) {
+                told.push((at, b));
+                mine = b;
+            }
+        }
+        assert_eq!(told, [(8_000, 200_000), (11_000, 125_000)]);
+        assert_eq!(
+            o.gives_way(30_000, 100_000),
+            None,
+            "the smallest never does"
+        );
     }
 
     /// What somebody further down has no room for is passed up, the smallest of all.
