@@ -2,6 +2,16 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.10.1
+
+### Fixed
+- **A line that stands still for a moment no longer makes the picture small for half a minute** (#1273). Wi-Fi
+  stops for a few tenths of a second now and then, and what was held up comes one after the other then. The
+  reports of those, each of them late, were read as a queue that stays: the encoder was told to send less, by as
+  much as it had just sent, and "no limit" came back 15 to 39 seconds later. Now the last report from before
+  counts as well, what waits while nothing is heard of the far end is no queue, and after a silence with nothing
+  behind it the budget is what it was before. A line that is full is handled as in 47.10.0.
+
 ## 47.10.0
 
 ### Fixed

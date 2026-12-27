@@ -934,6 +934,9 @@ struct Held {
     units: VecDeque<(u64, PaceUnit)>,
     /// Since when there is always one, but for [`WAITS_BREAK_MS`].
     since_ms: u64,
+    /// Since when the far end is heard of again, for as long as there is always one: what
+    /// piles up while a line stands still says nothing of what it carries.
+    heard: Option<u64>,
     /// When there last was one.
     last_ms: u64,
     /// When one was last given up for want of room, and how long it had waited.
@@ -950,9 +953,23 @@ impl Held {
     fn push(&mut self, now_ms: u64, unit: PaceUnit) {
         if self.units.is_empty() && now_ms.saturating_sub(self.last_ms) > WAITS_BREAK_MS {
             self.since_ms = now_ms;
+            self.heard = None;
         }
         self.last_ms = now_ms;
         self.units.push_back((now_ms, unit));
+    }
+
+    /// The far end last reported at `at`.
+    fn hears(&mut self, now_ms: u64, at: Option<u64>) {
+        if at.is_some_and(|at| at > self.since_ms) {
+            self.heard.get_or_insert(now_ms);
+        }
+    }
+
+    /// What waits here waits for room, and not because the line stands still.
+    fn for_room(&self, now_ms: u64) -> bool {
+        self.heard
+            .is_some_and(|at| now_ms.saturating_sub(at) >= WAITS_BREAK_MS)
     }
 
     /// `line` with what waits here: it is the end of the same queue.
@@ -960,6 +977,7 @@ impl Held {
         if line.silent {
             // What piles up meanwhile says nothing of the line afterwards.
             self.since_ms = now_ms;
+            self.heard = None;
             return line;
         }
         // What was given up says it by itself: the bound keeps the queue on the line
@@ -971,7 +989,7 @@ impl Held {
         if let Some((_, waited)) = gave_up {
             line.now_ms += waited;
             line.queue_ms += waited;
-        } else if let Some((at, _)) = self.units.front() {
+        } else if let Some((at, _)) = self.units.front().filter(|_| self.for_room(now_ms)) {
             let waits = now_ms.saturating_sub(*at);
             line.now_ms += waits;
             if now_ms.saturating_sub(self.since_ms) >= WAITS_MS {
@@ -1004,12 +1022,15 @@ impl CallDriver {
                 let lines = self.out_links.iter().filter_map(|(link, (hop, _))| {
                     let line = hop.line(now)?;
                     Some(match held.get_mut(link) {
-                        Some(held) => held.with(now, line),
+                        Some(held) => {
+                            held.hears(now, hop.heard_ms());
+                            held.with(now, line)
+                        }
                         None => line,
                     })
                 });
                 let line = lines.reduce(whole_line);
-                self.core.on_line(line.as_ref());
+                self.core.on_line(now, line.as_ref());
                 self.shared
                     .set_line(line.map(|l| LineReading { limited, ..l }));
             }
@@ -1409,7 +1430,7 @@ impl CallDriver {
                 held.last_ms = now;
                 if old {
                     let waited = now.saturating_sub(at);
-                    if waited > LINE_FULL_MS {
+                    if waited > LINE_FULL_MS && held.for_room(now) {
                         held.gave_up = Some((now, waited));
                     }
                     self.shared.bump("call_unit_stale");

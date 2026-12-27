@@ -2860,8 +2860,11 @@ impl CallCore {
     }
 
     /// What the far ends say of the own line; `None`: nothing.
-    pub fn on_line(&mut self, line: Option<&LineReading>) {
+    pub fn on_line(&mut self, now_ms: u64, line: Option<&LineReading>) {
         self.line = line.copied();
+        if let Some(line) = line {
+            self.target.line(now_ms, line);
+        }
     }
 
     /// The camera is as small as it is because it was told to be.

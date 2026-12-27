@@ -1,4 +1,6 @@
-# CIRIS Edge 47.10.0: the features it has, and where each stands
+# CIRIS Edge 47.10.1: the features it has, and where each stands
+
+**47.10.1** is 47.10.0, and a line that stands still for a moment keeps no picture small (#1273).
 
 **47.10.0** is 47.9.1 on leviculum 0.35.0+ciris.8 and persist v63.6.2: in calls of three and more nobody loses a voice because a
 picture does not fit (#1256), every camera sends as much as the narrowest line on the way takes (#1265), a standby

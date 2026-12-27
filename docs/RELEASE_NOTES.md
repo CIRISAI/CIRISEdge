@@ -1,5 +1,19 @@
 # CIRISEdge Release Notes
 
+# v47.10.1: a picture that does not shrink when the Wi-Fi hesitates
+
+**Wi-Fi stops for a few tenths of a second now and then.** Edge took that for a line that is full and told the
+camera to send less, for 15 to 39 seconds, and often the next stop came before that was over. In a call between a
+phone and a computer the picture was small for more than half of the time, on a line with room for a large one.
+Edge tells the two apart now: after a stop of less than half a second nothing changes, and after a longer one the
+limit is gone again within three seconds (#1273). A line that is really full is handled as before.
+
+Only an app that goes by what Edge tells it about the picture's size sees a difference. Nothing else has changed
+since 47.10.0, and devices with either talk to each other as before.
+
+**A correction to the table of 47.10.0 below:** in the calls "through a relay" the devices found a direct path
+after some seconds. So that line says nothing of a call that stays on a relay.
+
 # v47.10.0: video calls with four people
 
 **Nobody loses a voice because a picture does not fit.** In a call of three and more, each device takes the

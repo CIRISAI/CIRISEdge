@@ -120,6 +120,10 @@ pub const LINE_LOSES_FULL: u32 = 100;
 pub const LINE_LOSES_ROOM: u32 = 40;
 /// The longest that a cut waits for the queue to be gone (ms).
 pub const LINE_DRAIN_MS: u64 = 1_500;
+/// A line that was silent and stood still is empty this soon after something is heard again
+/// (ms): sound alone is reported on every 150 or so. A queue that came of a silence of 600
+/// takes longer to go, however little is sent.
+const STILL_ENDS_MS: u64 = 500;
 /// So often at least (ms) a line under a budget is emptied: else what always stands
 /// on it would pass for its own length, and the queue would grow by that much each
 /// time.
@@ -194,6 +198,13 @@ impl LineReading {
     }
 }
 
+/// What the budget was before the line fell silent.
+#[derive(Debug, Clone, Copy)]
+struct Before {
+    rate: Option<f64>,
+    capacity: Option<(u64, f64)>,
+}
+
 /// The budget's pure state.
 #[derive(Debug, Clone, Default)]
 pub struct BudgetCore {
@@ -242,6 +253,10 @@ pub struct BudgetCore {
     carried: Option<(u64, f64)>,
     /// Nothing is heard of the line ([`LineReading::silent`]).
     silent: bool,
+    /// The rate and the capacity before that, until it is clear what it was.
+    stood_still: Option<Before>,
+    /// When something was heard again.
+    again_ms: Option<u64>,
     /// Since when the rate is down to empty the line.
     draining: Option<u64>,
     /// The rate before a line was emptied that was not full.
@@ -461,8 +476,12 @@ impl BudgetCore {
             // picture goes out as it is, and with less still nobody would find out
             // when the line is back. No climb either.
             if !std::mem::replace(&mut self.silent, true) {
+                // It falls silent again before it was clear what the last one was.
+                let (rate, capacity) = (self.rate, self.capacity);
+                self.stood_still = self.stood_still.or(Some(Before { rate, capacity }));
                 self.cut_for(now_ms, queue, use_now);
             }
+            self.again_ms = None;
             self.draining = Some(now_ms);
             self.apply_ceiling();
             return;
@@ -470,6 +489,10 @@ impl BudgetCore {
         self.silent = false;
         if line.now_ms <= LINE_EMPTY_MS {
             self.empty_ms = now_ms;
+        }
+        if self.back_from_still(now_ms, line) {
+            self.apply_ceiling();
+            return;
         }
         let stands = queue >= LINE_ROOM_MS || line.lost >= LINE_LOSES_ROOM;
         if let (true, Some(d)) = (stands, line.through_bps.filter(|d| *d > 0.0)) {
@@ -534,6 +557,34 @@ impl BudgetCore {
             self.clear_since = None;
         }
         self.apply_ceiling();
+    }
+
+    /// The line was silent, and all that was sent meanwhile is there at once: it stood
+    /// still, and was not full. Of a full one the queue goes no faster than time does. So
+    /// the rate is what it was, and nothing is learned of what the line carries. An app that
+    /// sent little was held to that little for half a minute (#1273).
+    fn back_from_still(&mut self, now_ms: u64, line: &LineReading) -> bool {
+        let Some(Before { rate, capacity }) = self.stood_still else {
+            return false;
+        };
+        let since = *self.again_ms.get_or_insert(now_ms);
+        let empty = line.now_ms <= LINE_EMPTY_MS && line.queue_ms < LINE_ROOM_MS;
+        let over = now_ms.saturating_sub(since) > STILL_ENDS_MS;
+        if !empty && !over {
+            return false;
+        }
+        (self.stood_still, self.again_ms) = (None, None);
+        if !empty {
+            return false;
+        }
+        (self.draining, self.before, self.capacity) = (None, None, capacity);
+        self.next_probe_ms = now_ms + LINE_PROBE_MS;
+        if let (Some(r), Some(was)) = (self.rate, rate) {
+            self.rate = Some(r.max(was));
+        } else {
+            (self.rate, self.tokens, self.floor_tokens) = (None, 0.0, 0.0);
+        }
+        true
     }
 
     /// Cut to empty a line on which the queue is `queue` ms long.
@@ -1585,6 +1636,39 @@ mod tests {
             if t > 8_000 {
                 let r = b.rate.unwrap().max(b.before.unwrap_or(0.0));
                 assert!(r > 1e6, "at {t}: {r}");
+            }
+        }
+    }
+
+    /// An app that sends 200 kbit/s, on a line that is silent for a second. Where all is
+    /// there at once then, the line stood still, and there is no limit as before; where a
+    /// queue is behind the silence, it is full. Would catch: a budget made of what little
+    /// the app sent (#1273); and one that is lifted on a line that has become narrow.
+    #[test]
+    fn after_a_silence_the_rate_is_what_it_was_unless_a_queue_is_behind_it() {
+        for narrow in [false, true] {
+            let mut b = BudgetCore::default();
+            for t in (0..9_000u64).step_by(100) {
+                assert!(b.take(t, Class::Audio, 20_000.0));
+                let silent = (5_600..6_000).contains(&t);
+                let queue_ms = match t {
+                    5_600..6_000 => t - 5_000,
+                    6_000.. if narrow => 700,
+                    _ => 0,
+                };
+                let line = LineReading {
+                    queue_ms,
+                    now_ms: queue_ms,
+                    through_bps: Some(2.0e5),
+                    silent,
+                    ..LineReading::default()
+                };
+                b.observe_line(t, &line);
+                match t {
+                    0..5_600 => assert_eq!(b.rate_bps(), None, "at {t}"),
+                    5_600..6_000 => assert!(b.rate_bps().is_some(), "at {t}"),
+                    _ => assert_eq!(b.rate_bps().is_some(), narrow, "at {t}"),
+                }
             }
         }
     }

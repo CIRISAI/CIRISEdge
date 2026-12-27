@@ -210,6 +210,18 @@ fn read_a_line(
     ms: u64,
     lose: u32,
 ) -> Vec<(Option<LineReading>, u64)> {
+    read_one_that_stands_still(each, least, ms, lose, 0..0)
+}
+
+/// [`read_a_line`], which does nothing in `still`, either way. What was held up goes on after
+/// it one after the other, as over the air.
+fn read_one_that_stands_still(
+    each: impl Fn(u64) -> u32,
+    least: u64,
+    ms: u64,
+    lose: u32,
+    still: std::ops::Range<u64>,
+) -> Vec<(Option<LineReading>, u64)> {
     let (mut s, mut h) = (Sent::default(), Heard::default());
     let d = divide(0, &whole(1_000), 1_297).unwrap().remove(0);
     let theirs = |now: u64| now + 4_294_967_000;
@@ -220,7 +232,12 @@ fn read_a_line(
     for now in 0..ms {
         for _ in 0..each(now) {
             s.note(now, seq, false, u64::MAX, d.clone());
-            free = now.max(free) + 1;
+            let from = now.max(free);
+            free = if still.contains(&from) {
+                still.end
+            } else {
+                from
+            } + 1;
             if lose == 0 || seq % lose != 0 {
                 line.push_back((free + least, seq));
             }
@@ -233,7 +250,7 @@ fn read_a_line(
         if let Some(r) = h.report(theirs(now)) {
             back.push_back((now + least, r));
         }
-        while back.front().is_some_and(|(at, _)| *at <= now) {
+        while !still.contains(&now) && back.front().is_some_and(|(at, _)| *at <= now) {
             let Some(Datagram::Report(r)) = parse(&back.pop_front().unwrap().1) else {
                 panic!("a report")
             };
@@ -283,6 +300,27 @@ fn what_gets_through_is_measured_from_when_the_line_is_full() {
     let read = read_a_line(each, 5, 2_300, 0);
     let through = read.last().unwrap().0.unwrap().through_bps.unwrap();
     assert!((through - 8_896_000.0).abs() < 900_000.0, "{through}");
+}
+
+/// Wi-Fi stands still for a moment, and what was held up comes one after the other then, as
+/// fast as the air is. Would catch: the reports of those, each of them late, read as a queue
+/// that stays; an app is held to what it sent then for half a minute (#1273).
+#[test]
+fn a_line_that_stands_still_for_a_moment_has_no_queue() {
+    // Sound alone, a small picture beside it, and one that takes a third of the line.
+    for every in [20, 10, 3] {
+        for still in [230, 430] {
+            let each = |now: u64| u32::from(now.is_multiple_of(every));
+            let read = read_one_that_stands_still(each, 5, 6_000, 0, 3_000..3_000 + still);
+            for (at, (read, _)) in read.iter().enumerate() {
+                let Some(r) = read else { continue };
+                assert!(
+                    r.queue_ms <= LINE_ROOM_MS && !r.silent,
+                    "one in {every} ms, still for {still}: {r:?} at {at}"
+                );
+            }
+        }
+    }
 }
 
 /// Would catch: a large picture every two seconds that is taken for a full line, on
