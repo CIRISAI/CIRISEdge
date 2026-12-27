@@ -292,6 +292,11 @@ impl HopLink {
         self.thin.next(now_ms, of, spare, room)
     }
 
+    /// When the far end last reported ([`Sent::heard_ms`]).
+    pub fn heard_ms(&self) -> Option<u64> {
+        self.sent.heard_ms()
+    }
+
     /// How long the queue on the line was by the last report (ms).
     pub fn queue_ms(&self) -> u64 {
         self.sent.queue_ms()

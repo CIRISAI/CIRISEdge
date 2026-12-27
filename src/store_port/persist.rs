@@ -2713,6 +2713,7 @@ impl StorePort for PersistStore {
             }
         }
         Ok(Some(crate::store_port::OwnerRows {
+            owner: PeerRef::new(&nob_owner),
             key_record: Arc::from(record.as_slice()),
             binding,
             occurrences,

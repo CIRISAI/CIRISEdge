@@ -3374,6 +3374,157 @@ impl Camera {
     }
 }
 
+/// Two on a direct line of ten Mbit/s that stands still for a moment now and then, as Wi-Fi
+/// does, with a small picture and with a large one. `STILL` and `EVERY` (ms), `WANTS` and
+/// `SECONDS` set another.
+///
+/// Would catch: a limit made of what the app sent, for a line that has room for many times
+/// as much, and that takes half a minute to go (#1273).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_line_that_stands_still_for_a_moment_keeps_no_picture_small() {
+    let set = |name: &str| std::env::var(name).ok().map(|v| v.parse::<u64>().unwrap());
+    let (up, seconds) = (
+        set("UP").unwrap_or(10_000_000),
+        set("SECONDS").unwrap_or(28),
+    );
+    let run = async |still, wants| {
+        let w = two_on_one_that_stands_still(up, still).await;
+        (still, wants, low_for(&w, wants, seconds).await)
+    };
+    let runs = if let (Some(still), Some(wants)) = (set("STILL"), set("WANTS")) {
+        vec![run(still, wants).await]
+    } else {
+        let all = tokio::join!(
+            run(230, 2_400_000),
+            run(430, 140_000),
+            run(430, 2_400_000),
+            run(900, 140_000)
+        );
+        vec![all.0, all.1, all.2, all.3]
+    };
+    for (still, wants, (low, falls, counts)) in runs {
+        println!("STILL {still} ms, {up} bit/s, wants {wants}: low for {low:?} ms in {falls:?} falls; {counts:?}");
+        // Where it is still for longer than a line is ever silent it is told less, and soon
+        // that there is no limit again.
+        for (low, falls) in low.into_iter().zip(falls) {
+            let most = if still > 600 { falls * 3_500 } else { 0 };
+            assert!(
+                low <= most,
+                "{still} {wants}: {low} ms in {falls} falls; {counts:?}"
+            );
+        }
+    }
+}
+
+/// The same on a line that is full: it stays one, pause or not. Would catch: a limit that
+/// goes with the pause, and pictures that fill the line anew each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_line_that_stands_still_is_full_all_the_same() {
+    let run = async |still| {
+        let w = two_on_one_that_stands_still(3_200_000, still).await;
+        low_for(&w, 2_400_000, 28).await
+    };
+    let (short, long) = tokio::join!(run(430), run(900));
+    for (still, (low, falls, counts)) in [(430, short), (900, long)] {
+        println!("FULL, still {still} ms: low for {low:?} ms in {falls:?} falls; {counts:?}");
+        assert!(
+            low.iter().all(|ms| *ms >= 22_000),
+            "{still}: {low:?} {counts:?}"
+        );
+    }
+}
+
+/// Two in a call on a direct line of `up` bit/s each way, 2 ms long, that stands still for
+/// the last `still` ms of every twelve seconds (`EVERY`).
+async fn two_on_one_that_stands_still(up: u64, still: u64) -> World {
+    let every = std::env::var("EVERY").map_or(12_000, |v| v.parse().unwrap());
+    let w = two_on(1_323, 2..=2, 0).await;
+    let (a, b) = (w.nodes[0].hash, w.nodes[1].hash);
+    for (from, to) in [(a, b), (b, a)] {
+        let model = crate::mesh::link::mem::DatagramModel {
+            mtu: 1_323,
+            delay_ms: 2..=2,
+            rate_bps: Some(up),
+            uplink: true,
+            overhead: 97,
+            max_age_ms: 8_000,
+            still: Some((every, still)),
+            ..Default::default()
+        };
+        w.net.set_datagram_model(from, to, model);
+    }
+    w.hear_the_line();
+    w.join_all().await;
+    w
+}
+
+/// Both send sound and a picture that would be of `wants` bit/s, for `seconds`: how long each
+/// was told of a limit (ms), and how often anew.
+async fn low_for(
+    w: &World,
+    wants: u64,
+    seconds: u64,
+) -> ([u64; 2], [u64; 2], Vec<BTreeMap<&'static str, u64>>) {
+    let mut streams = Vec::new();
+    for n in &w.nodes {
+        let codecs = CodecMap::new([CodecToken::H264, CodecToken::Opus]).unwrap();
+        let made = n
+            .wire
+            .publish_track(codecs, Framing::Fragments, StreamKind::Media)
+            .await;
+        streams.push(made.unwrap());
+    }
+    let mut cameras = [(); 2].map(|()| Camera::new(false, wants));
+    let (mut low, mut falls, mut since) = ([0; 2], [0; 2], [None; 2]);
+    let start = w.nodes[0].clock.now_ms();
+    for i in 0..seconds * 50 {
+        let now = w.nodes[0].clock.now_ms();
+        for (n, node) in w.nodes.iter().enumerate() {
+            for e in call_events(&events_of(&node.wire).await) {
+                match e {
+                    CallEvent::TargetBitrate { bps } => {
+                        cameras[n].may = *bps;
+                        if *bps < u64::MAX && since[n].is_none() {
+                            (since[n], falls[n]) = (Some(now), falls[n] + 1);
+                        } else if *bps == u64::MAX {
+                            low[n] += since[n].take().map_or(0, |at| now - at);
+                        }
+                    }
+                    CallEvent::KeyframeWanted { .. } => cameras[n].key = true,
+                    _ => {}
+                }
+            }
+            let camera = &mut cameras[n];
+            camera.step(i);
+            let mut media = vec![(CodecClass::Opaque, vec![7; 80])];
+            // Fifteen pictures a second; one that stands alone is six times as large.
+            if camera.bps > 0 && i * 15 / 50 != (i + 1) * 15 / 50 {
+                let alone = std::mem::take(&mut camera.key) || i % 500 == 0;
+                let size = (camera.bps / 8 / 15).max(8) * if alone { 6 } else { 1 };
+                let picture = vec![7; usize::try_from(size).unwrap()];
+                media.push((CodecClass::TemporalLayered, picture));
+            }
+            for (codec, bytes) in media {
+                let frame = MediaFrame {
+                    codec,
+                    layer: Layer::BASE,
+                    bytes,
+                    capture_ms: node.clock.now_ms(),
+                };
+                let _ = node.wire.push_media(streams[n], frame);
+            }
+        }
+        let wait = (start + (i + 1) * 20).saturating_sub(w.nodes[0].clock.now_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    let now = w.nodes[0].clock.now_ms();
+    for n in 0..2 {
+        low[n] += since[n].map_or(0, |at| now - at);
+    }
+    let counts = w.nodes.iter().map(|n| n.wire.call_counters()).collect();
+    (low, falls, counts)
+}
+
 /// Four in a call where the first has a line of `up` bit/s. Where it goes `through`, the
 /// others' links to each other run over that line as well.
 async fn four_over_the_first(names: &[&'static str; 4], through: bool, up: u64) -> World {

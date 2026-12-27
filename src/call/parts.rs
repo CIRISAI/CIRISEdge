@@ -545,11 +545,12 @@ impl Line {
             None
         };
         self.reports.push_back((now_ms, *r));
-        while self.late.len() > 1
-            && self
-                .late
-                .front()
-                .is_some_and(|(at, _)| u64::from(r.at_ms.wrapping_sub(*at)) > STANDS_MS)
+        // The last one from before stays: it says how the line was when the time began. After
+        // a pause the first report stands alone in it, and one delay is none that stays.
+        while self
+            .late
+            .get(1)
+            .is_some_and(|(at, _)| u64::from(r.at_ms.wrapping_sub(*at)) > STANDS_MS)
         {
             self.late.pop_front();
         }
@@ -693,6 +694,12 @@ impl Sent {
     /// The far end reports what came.
     pub fn reported(&mut self, now_ms: u64, r: &Report) {
         self.line.reported(now_ms, r);
+    }
+
+    /// When the far end was last heard of.
+    #[must_use]
+    pub fn heard_ms(&self) -> Option<u64> {
+        self.line.reports.back().map(|(at, _)| *at)
     }
 
     /// What the reports say of the line. `None` where nothing was sent of late or

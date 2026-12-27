@@ -7,6 +7,29 @@ on both: what it learns on one it knows on the other, and what it is told to for
 travel between the owner's devices as the owner's own things do, sealed, and nobody else is sent them. The rest of
 it is in persist v63.8.0 and CIRISServer (CIRISAgent#840).
 
+# v47.10.1: a picture that does not shrink when the Wi-Fi hesitates
+
+**Wi-Fi stops for a few tenths of a second now and then.** Edge took that for a line that is full and told the
+camera to send less, for 15 to 39 seconds, and often the next stop came before that was over. In a call between a
+phone and a computer the picture was small for more than half of the time, on a line with room for a large one.
+Edge tells the two apart now: after a stop of less than half a second nothing changes, and after a longer one the
+limit is gone again within three seconds (#1273). A line that is really full is handled as before.
+
+Only an app that goes by what Edge tells it about the picture's size sees a difference.
+
+**Whose node it is, stays with those who know.** A node that anyone can reach told anyone who asked whose it is,
+also where its owner had set that to private. That was so since 47.2.3 (#1275). Now it tells only those who have the
+owner's contact code, the owner's own devices, and people the owner has added or accepted. With an app from before
+this release nobody can be added by code whose node is both announced and private.
+
+**Adding somebody arrives.** It could happen that whoever added was told that it is done, and the other never saw
+the request: two connections asked for the same thing at once, got in each other's way and gave up. Or both added
+each other at the same moment, and the question got lost between the two connections. There is one such exchange
+with each device at a time now, and it is tried on for as long as the two are connected.
+
+**A correction to the table of 47.10.0 below:** in the calls "through a relay" the devices found a direct path
+after some seconds. So that line says nothing of a call that stays on a relay.
+
 # v47.10.0: video calls with four people
 
 **Nobody loses a voice because a picture does not fit.** In a call of three and more, each device takes the
