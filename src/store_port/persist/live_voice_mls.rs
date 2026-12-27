@@ -627,7 +627,7 @@ async fn voice_key_a_call_asks_no_more_for_the_calls_before_it() {
         let by = s.na.store.mls_asked.lock().unwrap().clone();
         let all: u64 = by.values().sum();
         println!("call {n}: {took} ms, {all} questions: {by:?}");
-        assert_eq!(by.get("mls_key_package_spent"), None, "call {n}: {by:?}");
+        assert_eq!(by.get("key_package_spent"), None, "call {n}: {by:?}");
         asked.push(all);
     }
     // A call may take one round more than another: the shortest of each half.
