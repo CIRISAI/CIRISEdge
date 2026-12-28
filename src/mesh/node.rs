@@ -4243,7 +4243,9 @@ fn link_peer(sh: &Shared, link: LinkHandle) -> Option<(PeerRef, [u8; 16])> {
 struct OwnerRowsHandler {
     sh: std::sync::Weak<Shared>,
     /// The dialler's own owner rows, part by part, per link, until whole.
-    incoming: Mutex<HashMap<LinkHandle, Vec<Option<Vec<u8>>>>>,
+    /// By who sends them and not by link: where the link changes meanwhile, the parts of one
+    /// come over two of them (#1277).
+    incoming: Mutex<HashMap<String, Vec<Option<Vec<u8>>>>>,
 }
 
 /// The most links whose dialler rows are being put together at once.
@@ -4275,16 +4277,18 @@ impl RequestHandler for OwnerRowsHandler {
                         .incoming
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if !m.contains_key(&req.link) && m.len() >= OWNER_ROWS_ASSEMBLING {
+                    if !m.contains_key(&req.sender_key_id) && m.len() >= OWNER_ROWS_ASSEMBLING {
                         m.clear();
                     }
-                    let slot = m.entry(req.link).or_insert_with(|| vec![None; n]);
+                    let slot = m
+                        .entry(req.sender_key_id.clone())
+                        .or_insert_with(|| vec![None; n]);
                     if slot.len() != n {
                         *slot = vec![None; n];
                     }
                     slot[i] = Some(bytes);
                     if slot.iter().all(Option::is_some) {
-                        m.remove(&req.link)
+                        m.remove(&req.sender_key_id)
                             .map(|v| v.into_iter().flatten().flatten().collect::<Vec<u8>>())
                     } else {
                         None
@@ -4448,8 +4452,6 @@ const OWNER_ROWS_BUSY_MS: u64 = 400;
 const OWNER_ROWS_RATE_MS: u64 = 15_000;
 /// and for so long.
 const OWNER_ROWS_WAITS_MS: u64 = 75_000;
-/// Who has taken this node's own rows is not sent them again for so long.
-const OWNER_ROWS_TOLD: Duration = Duration::from_mins(1);
 
 fn owner_rows_gap(tries: u32) -> u64 {
     OWNER_ROWS_GAP_MS
@@ -4463,7 +4465,6 @@ fn owner_rows_gap(tries: u32) -> u64 {
 #[derive(Default)]
 struct OwnerExchanges {
     busy: std::collections::HashSet<PeerRef>,
-    told: HashMap<PeerRef, tokio::time::Instant>,
 }
 
 /// This task's turn with one node.
@@ -4483,20 +4484,6 @@ impl OwnerTurn {
             }
             tokio::time::sleep(Duration::from_millis(OWNER_ROWS_BUSY_MS)).await;
         }
-    }
-
-    fn has_told(&self) -> bool {
-        let g = self.sh.owner_exchanges();
-        g.told
-            .get(&self.peer)
-            .is_some_and(|at| at.elapsed() < OWNER_ROWS_TOLD)
-    }
-
-    fn told(&self) {
-        let mut g = self.sh.owner_exchanges();
-        g.told.retain(|_, at| at.elapsed() < OWNER_ROWS_TOLD);
-        g.told
-            .insert(self.peer.clone(), tokio::time::Instant::now());
     }
 }
 
@@ -4613,6 +4600,10 @@ async fn code_owner_rows(sh: Arc<Shared>, link: LinkHandle) {
     };
     // Kept: where another link takes this one's place, the dial moves on to that one.
     let person = sh.anchors.person_of(link);
+    // Of this exchange alone. One on another link hands them over again: a node of 47.10.0 or
+    // before puts the parts together by link, and says yes to each also where the first ones
+    // came on the link that is gone.
+    let mut told = false;
     for tries in 1.. {
         let Some(turn) = OwnerTurn::wait(&sh, link).await else {
             return;
@@ -4627,23 +4618,24 @@ async fn code_owner_rows(sh: Arc<Shared>, link: LinkHandle) {
         // This node's own owner rows go first, part by part: the dialled
         // person learns who reached it. Once all parts were taken they are
         // not sent again on a later try.
-        let mine = if turn.has_told() {
+        let mine = if told {
             None
         } else {
             sh.store.own_owner_rows().await.ok().flatten()
         };
         if let Some(puts) = mine.and_then(|r| puts_of(&r)) {
-            let mut taken = true;
+            told = true;
             for put in puts {
                 let answer = ask_owner_rows(&me, dest, &kid, &put).await;
-                taken = matches!(answer, Ok((Status::Ok, _)));
-                if !taken {
+                told = matches!(answer, Ok((Status::Ok, _)));
+                if !told {
                     break;
                 }
             }
-            if taken {
-                turn.told();
-            }
+        }
+        if link_peer(&sh, link).is_none() {
+            // The exchange on the link that took this one's place does all of it.
+            return;
         }
         // Then the dialled node's.
         let body = fetch_owner_rows(&sh, &me, dest, &kid, person.as_ref()).await;

@@ -2237,16 +2237,17 @@ async fn node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_me
 /// A node that has founded a public room (a `group:roster` row), with the
 /// room's id and the founding row's id.
 pub(crate) async fn founded_room(seed_byte: u8) -> (Live, Arc<LocalSigner>, String, EngineRow) {
+    Box::pin(founded_room_inner(seed_byte)).await
+}
+
+async fn founded_room_inner(seed_byte: u8) -> (Live, Arc<LocalSigner>, String, EngineRow) {
     use ciris_persist::federation::edition2::group::CommunityFounding;
     use ciris_persist::federation::edition2::ingest::StatementOutcome;
     use ciris_persist::federation::types::{identity_type, CommunityMember};
-    let (live, signer) = open_composite(seed_byte).await;
-    let node = live
-        .store
-        .engine
-        .register_self_federation_key(identity_type::PRIMITIVE, None, None)
-        .await
-        .expect("key record");
+    let (live, signer) = Box::pin(open_composite(seed_byte)).await;
+    let engine = &live.store.engine;
+    let node = engine.register_self_federation_key(identity_type::PRIMITIVE, None, None);
+    let node = Box::pin(node).await.expect("key record");
     // Never backdated: the founding's instant must be covered by the node's
     // key record, which `register_self_federation_key` writes at now. A
     // founding dated before its signer's key record waits on a covering

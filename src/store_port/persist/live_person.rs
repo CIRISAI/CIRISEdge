@@ -892,6 +892,96 @@ async fn persist_adapter_the_code_of_a_person_brings_their_rows_from_an_announce
     assert_eq!(withheld, None, "asked without the proof");
 }
 
+/// P has a contact already, and somebody else adds P by code. Would catch: own rows that are
+/// of no use to who asks as soon as the person has a contact, so that nobody can add a private
+/// person who has added somebody.
+#[tokio::test]
+async fn persist_adapter_a_person_with_a_contact_can_be_added_by_another() {
+    let net = crate::mesh::link::mem::MemNet::new(0x5e60);
+    let (p, u, other) = (
+        real_node_as(0xd0, "user").await,
+        real_node_as(0xd1, "user").await,
+        real_node_as(0xd2, "user").await,
+    );
+    let (a, b) = (real_node(0xd4).await, real_node(0xd5).await);
+    for (of, at) in [(&p, &a), (&u, &b)] {
+        keep(&at.store, &of.record).await;
+        bind_at(&at.store, of, at, &BindingScope::SelfScope).await;
+        // Each of them has somebody else for a contact.
+        keep(&at.store, &other.record).await;
+        address_to(&at.store, of, at, &other.key).await;
+        let own = at.store.own_owner_rows().await.unwrap().expect("its rows");
+        for row in own.binding.iter().chain(&own.occurrences) {
+            let row = ciris_persist::ask::rows::decode_statement(row).unwrap();
+            assert!(row.payload.get_text("for_key_id").is_none());
+        }
+    }
+    let ma = on_the_net(&net, &a, true, vec![]).await;
+    let mb = on_the_net(&net, &b, true, vec![]).await;
+    mb.dial_contact_code(&user_code_of(&p, &a))
+        .await
+        .expect("dialled");
+    let knows = async |at: &RealNode, node: &RealNode| {
+        let dir = at.store.engine.federation_directory();
+        let heads = ciris_persist::ask::seats::owner_heads(dir.as_ref(), &node.key).await;
+        heads.is_ok_and(|h| h.head.is_some())
+    };
+    let both = within(30, async || knows(&b, &a).await && knows(&a, &b).await).await;
+    assert!(both, "{:?} {:?}", ma.metrics_totals(), mb.metrics_totals());
+}
+
+/// The host asks for a link to a node while a contact code of its person is being dialled, at
+/// one moment or another, and again and again. Would catch: a second link that is kept in
+/// place of the first, with which the exchange of owner rows ends: whoever added was told that
+/// it is done, and the other never sees it (#1277).
+#[tokio::test]
+async fn persist_adapter_a_link_asked_for_during_a_code_dial_does_not_end_it() {
+    let one = async |n: u8, after_ms: u64| {
+        let net = crate::mesh::link::mem::MemNet::new(0x5e40 + u64::from(n));
+        let p = real_node_as(0xb0 + 4 * n, "user").await;
+        let u = real_node_as(0xb1 + 4 * n, "user").await;
+        let (a, b) = (real_node(0xb2 + 4 * n).await, real_node(0xb3 + 4 * n).await);
+        for (of, at) in [(&p, &a), (&u, &b)] {
+            keep(&at.store, &of.record).await;
+            bind_at(&at.store, of, at, &BindingScope::SelfScope).await;
+        }
+        let ma = on_the_net(&net, &a, true, vec![]).await;
+        let mb = on_the_net(&net, &b, true, vec![]).await;
+        mb.dial_contact_code(&user_code_of(&p, &a))
+            .await
+            .expect("dialled");
+        tokio::time::sleep(std::time::Duration::from_millis(after_ms)).await;
+        let ka = PeerRef::new(&a.key);
+        let knows = async |at: &RealNode, node: &RealNode| {
+            let dir = at.store.engine.federation_directory();
+            let heads = ciris_persist::ask::seats::owner_heads(dir.as_ref(), &node.key).await;
+            heads.is_ok_and(|h| h.head.is_some())
+        };
+        let both = within(20, async || {
+            let _ = mb.want_peer(&ka).await;
+            knows(&b, &a).await && knows(&a, &b).await
+        });
+        let both = both.await;
+        let counts = [&ma, &mb].map(|m| {
+            let mut totals = m.metrics_totals();
+            totals.retain(|k, _| k.contains("owner_rows") || k.contains("supersed"));
+            totals
+        });
+        println!("WANTED after {after_ms} ms: {both}; {counts:?}");
+        both
+    };
+    let mut missed = Vec::new();
+    for (n, after_ms) in [0, 30, 80, 150, 300, 600, 1_200, 2_500]
+        .into_iter()
+        .enumerate()
+    {
+        if !Box::pin(one(u8::try_from(n).unwrap(), after_ms)).await {
+            missed.push(after_ms);
+        }
+    }
+    assert!(missed.is_empty(), "after {missed:?} ms");
+}
+
 /// Would catch a one-sided add the dialled node cannot place (#1104): the
 /// owner rows a dialling, unannounced node sends of itself are kept on the
 /// dialled node for THAT node only, so its person answers for it there; the

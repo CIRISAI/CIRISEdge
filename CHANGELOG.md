@@ -15,9 +15,12 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 ### Changed
 - **persist v63.8.0, with all of v63.7.0, and Kernel 0.12.3.** Pinned by commit until persist is tagged. A device
   whose branch of a room's keys lost is started again once another person of the room followed the other one.
-- **leviculum v0.36.0+ciris.1**, caught up with upstream. The pictures of a call on bulk streams come nearly as
-  soon as the path can bring them, a relay that searches many paths is as fast as an idle one, and a transfer ends
-  only on its receiver's word.
+- **leviculum v0.36.0+ciris.2**, caught up with upstream. Phones, Apple silicon and ARM servers encrypt and hash
+  with their processor's own instructions. A relay that searches many paths is as fast as an idle one, a transfer
+  ends only on its receiver's word and does not come twice, and pictures on bulk streams come nearly as soon as the
+  path can bring them.
+- **CIRISVerify 27.4.0**: what an agent's further key signs is the agent's. Pinned by the commit persist has it at,
+  until persist pins the tag. It no longer brings `zbus` 3 along (RUSTSEC-2026-0724).
 - **An agent that runs on two devices of its owner's is one agent on both** (CIRISAgent#840). What it keeps are
   its own rows at `self`, sealed to its keys, and they go where its owner's own rows go: to the owner's nodes and
   to nobody else. Edge needed no change for it. A node learns of the agent's second key with the row by which the
@@ -45,6 +48,12 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   until the budget of a minute was spent, and gave up for good: whoever added was told that it is done, and the
   other never saw it. There is one exchange with each node at a time now, a part that is refused for the moment is
   asked for again and not all of it, and it is tried on, ever more seldom, for as long as the link is up.
+- **A person who has a contact can be added by others.** A node hands over the newest rows of its person's that are
+  for everybody or for the person's own nodes. Before it was the newest of all, and of no use to who asked as soon
+  as the person had added somebody: only the first contact of a private person came about by code.
+- **A second link that comes up while somebody is being added no longer ends it** (#1277). The parts of a node's own
+  rows went over two links then, and were put together by link: never whole, and each was answered with yes. They
+  are put together by who sends them.
 
 ### Added
 - `MeshHandle::set_announced`: a node can be announced, or no more, while it runs.
