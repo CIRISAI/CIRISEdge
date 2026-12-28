@@ -88,6 +88,20 @@ use crate::store_port::{
 /// Count: a stranger's row was put back because the limit is reached. The
 /// peer offers it again.
 pub const TOKEN_FULL: &str = "mesh_stranger_rows_full";
+/// Count, with each [`TOKEN_FULL`]: the node's whole bucket is full.
+pub const TOKEN_FULL_NODE: &str = "mesh_stranger_rows_full_node";
+/// The same: a seat's half for keys it has not held since before today is full,
+/// and the half for the keys it knows is not (rule 7).
+pub const TOKEN_FULL_NEW_KEYS: &str = "mesh_stranger_rows_full_new_keys";
+/// The same: the link has used up its own share, and the node has room.
+pub const TOKEN_FULL_LINK: &str = "mesh_stranger_rows_full_link";
+/// The same: there is room for the row, and none for the hello of its peer,
+/// which goes in first.
+pub const TOKEN_FULL_HELLO: &str = "mesh_stranger_rows_full_hello";
+/// Count: a stranger's row came to its turn after its link had closed, and was
+/// not kept: a closed link has no share. There may be room; the peer offers the
+/// row again on its next link.
+pub const TOKEN_LINK_GONE: &str = "mesh_stranger_rows_link_gone";
 /// Count: a link was brought up with a hello that was checked and not stored.
 pub const TOKEN_FROM_MEMORY: &str = "mesh_stranger_hello_unstored";
 /// Count: the file that keeps the limit's count could not be read or written.
@@ -522,6 +536,11 @@ impl LinkGate {
         yes
     }
 
+    /// Whether the link has closed: it takes nothing any more.
+    pub fn closed(&self) -> bool {
+        !self.gate.lock().links.contains_key(&self.link)
+    }
+
     /// The row `id` is held here: nothing about it is remembered.
     pub fn is_held(&self, id: &StatementId) {
         let mut g = self.gate.lock();
@@ -821,8 +840,11 @@ impl StrangerGate {
         // answered: they go in first, or this row waits with them.
         if let Some(p) = peer {
             if !self.store_hello(link, p, false).await {
+                if self.link_gone(link) {
+                    return None;
+                }
                 self.note(id, bytes, &facts, names.as_ref(), to_us);
-                self.put_back(link);
+                self.put_back(link, bytes.len());
                 return None;
             }
         }
@@ -841,8 +863,11 @@ impl StrangerGate {
                 return Some(p);
             }
         }
+        if self.link_gone(link) {
+            return None;
+        }
         self.note(id, bytes, &facts, names.as_ref(), to_us);
-        self.put_back(link);
+        self.put_back(link, bytes.len());
         None
     }
 
@@ -1021,10 +1046,34 @@ impl StrangerGate {
         Room::No
     }
 
+    /// Whether `link` has closed, which says nothing about the limit (counted).
+    fn link_gone(&self, link: LinkHandle) -> bool {
+        let gone = !self.lock().links.contains_key(&link);
+        if gone {
+            self.rec.count(TOKEN_LINK_GONE, Scope::Link(link));
+        }
+        gone
+    }
+
+    /// Which part of the limit has no room for a row that costs `a`.
+    fn which_is_full(&self, link: LinkHandle, a: u64) -> &'static str {
+        let g = self.lock();
+        let known_full = g.known_keys.as_ref().is_none_or(|k| !k.has_room(a));
+        let share_full = g.links.get(&link).is_some_and(|l| !l.main.has_room(a));
+        match (g.main.has_room(a), known_full, share_full) {
+            (false, true, _) => TOKEN_FULL_NODE,
+            (false, false, _) => TOKEN_FULL_NEW_KEYS,
+            (true, _, true) => TOKEN_FULL_LINK,
+            (true, _, false) => TOKEN_FULL_HELLO,
+        }
+    }
+
     /// Count a row put back. A seat's operator is told in the log as well, at
     /// most once an hour: the host can set a larger limit.
-    fn put_back(&self, link: LinkHandle) {
+    fn put_back(&self, link: LinkHandle, len: usize) {
         self.rec.count(TOKEN_FULL, Scope::Link(link));
+        self.rec
+            .count(self.which_is_full(link, disk_cost(len)), Scope::Link(link));
         if !self.seat {
             return;
         }

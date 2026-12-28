@@ -55,6 +55,12 @@ and older do not open it after that.
   has landed, the device's leaf goes and the others have a new key; Edge needed no change for it, and tests it on
   real stores now. That row has to name what is held good of the device (persist's `trusted_through_of`): where it
   names nothing, a call and a chat of the room have no key any more, until persist has a kernel from 0.16.0 on.
+- **A seat no longer says that its limit for strangers' rows is reached when a link has only closed** (#1283). Where
+  two nodes dial each other at once, one link closes, and what was queued on it is not taken; it comes again on the
+  other. That was counted as a full limit and logged as one. It has a name of its own now
+  (`mesh_stranger_rows_link_gone`), and with each row that is put back a counter says which part is full (#1280):
+  the node's room, a seat's half for new keys, the link's share, or the room for the peer's hello
+  (`mesh_stranger_rows_full_node`, `_new_keys`, `_link`, `_hello`).
 - **An app whose camera is off hears again that there is no limit**, where there was none before, after 30 s with
   room. It was told 150 kbit/s for the rest of the call.
 

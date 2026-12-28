@@ -298,6 +298,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_accord_intake_backlog` | `src/mesh/node.rs` |
 | `mesh_accord_intake_orphan` | `src/mesh/replicate.rs` |
 | `mesh_accord_lacks` | `src/mesh/accord.rs` |
+| `mesh_accord_link_gone` | `src/mesh/node.rs` |
 | `mesh_accord_object_applied` | `src/mesh/replicate.rs` |
 | `mesh_accord_object_dropped` | `src/mesh/replicate.rs` |
 | `mesh_accord_object_orphan_answer` | `src/mesh/replicate.rs` |
@@ -922,6 +923,11 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_stranger_hello_unstored` | `src/mesh/strangers.rs` |
 | `mesh_stranger_rows_file_failed` | `src/mesh/strangers.rs` |
 | `mesh_stranger_rows_full` | `src/mesh/strangers.rs` |
+| `mesh_stranger_rows_full_hello` | `src/mesh/strangers.rs` |
+| `mesh_stranger_rows_full_link` | `src/mesh/strangers.rs` |
+| `mesh_stranger_rows_full_new_keys` | `src/mesh/strangers.rs` |
+| `mesh_stranger_rows_full_node` | `src/mesh/strangers.rs` |
+| `mesh_stranger_rows_link_gone` | `src/mesh/strangers.rs` |
 | `mesh_stranger_rows_not_asked` | `src/mesh/strangers.rs` |
 | `mesh_stranger_rows_not_noted` | `src/mesh/strangers.rs` |
 | `mesh_stranger_rows_over` | `src/mesh/strangers.rs` |
@@ -1172,4 +1178,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1163 tokens.
+1169 tokens.

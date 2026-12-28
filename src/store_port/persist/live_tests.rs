@@ -1504,6 +1504,22 @@ async fn exchange_between(
     .await;
 }
 
+/// The accord set `n` serves, with only the bundles its setting lets go.
+async fn served_to_all(
+    n: &RealNode,
+    bundles: crate::mesh::accord::AccordBundles,
+) -> crate::store_port::AccordSet {
+    use crate::mesh::accord::AccordBundles;
+    let mut served = n.store.accord_set(64, 262_144).await.unwrap();
+    let first = served.items.iter().find_map(|i| i.object_id);
+    served.items.retain(|i| match (i.object_id, bundles) {
+        (None, _) | (Some(_), AccordBundles::All) => true,
+        (Some(o), AccordBundles::FirstOnly) => Some(o) == first,
+        (Some(_), AccordBundles::None) => false,
+    });
+    served
+}
+
 /// [`exchange_between`] with both nodes sending the bundles `bundles` allows.
 #[allow(clippy::too_many_lines)] // one witness, read top to bottom
 async fn exchange_between_with(
@@ -1556,17 +1572,16 @@ async fn exchange_between_with(
         )
         .await;
     }
-    // Each bundle the other end serves is an object of its own, applied on its
-    // own: one applied is not all applied.
-    for (m, other) in [(&ma, b), (&mb, a)] {
-        let served = other.store.accord_set(64, 262_144).await.unwrap();
-        let objects: BTreeSet<_> = served.items.iter().filter_map(|i| i.object_id).collect();
-        let applied = || {
-            let t = m.metrics_totals();
-            t.get("mesh_accord_object_applied").copied().unwrap_or(0)
-        };
+    // Until each store holds what the other end serves. How many objects were
+    // applied does not say it: where both dialled, the same one comes twice.
+    for (at_node, other) in [(a, b), (b, a)] {
+        let served = served_to_all(other, bundles).await;
         for _ in 0..400 {
-            if applied() >= objects.len() as u64 {
+            let mut all = true;
+            for i in &served.items {
+                all &= at_node.store.has(&i.statement_id).await.unwrap();
+            }
+            if all {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1588,14 +1603,7 @@ async fn exchange_between_with(
     // statements), read through the adapter by statement id. The store is the
     // truth; the counters below say how it got there.
     for (at_node, other, who) in [(a, b, "a"), (b, a, "b")] {
-        let mut served = other.store.accord_set(64, 262_144).await.unwrap();
-        // Only the bundles the sender's setting lets go are to be held.
-        let first = served.items.iter().find_map(|i| i.object_id);
-        served.items.retain(|i| match (i.object_id, bundles) {
-            (None, _) | (Some(_), crate::mesh::accord::AccordBundles::All) => true,
-            (Some(o), crate::mesh::accord::AccordBundles::FirstOnly) => Some(o) == first,
-            (Some(_), crate::mesh::accord::AccordBundles::None) => false,
-        });
+        let served = served_to_all(other, bundles).await;
         assert!(!served.items.is_empty(), "the other serves an accord set");
         assert!(
             served.items.iter().any(|i| i.object_id.is_some()),

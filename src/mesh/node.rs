@@ -307,6 +307,9 @@ const ONION_FETCH_EVERY: Duration = Duration::from_secs(30);
 /// Accord items one link may have waiting for its worker (the window's own
 /// bound is smaller).
 const ACCORD_INTAKE_QUEUE: usize = 256;
+/// Count: an accord row came to its turn after its link had closed, and was not kept. The peer
+/// hands the set over again on its next link.
+const TOKEN_ACCORD_LINK_GONE: &str = "mesh_accord_link_gone";
 /// How often an accord item the store's door is waiting on is tried again.
 const ACCORD_RETRY: Duration = Duration::from_millis(500);
 /// How long after an accord row is taken the node's planes are told: the rest
@@ -6646,20 +6649,20 @@ async fn accord_intake_unattributed(
                 from,
                 rows: vec![(row, bytes)],
             };
-            let (ans, extra) = super::peer::answer_query(
-                sh.store.as_ref(),
-                q,
-                sh.clock.wall_ms(),
-                Some(&sh.strangers.for_link(link, None)),
-            )
-            .await;
+            let gate = sh.strangers.for_link(link, None);
+            let at_ms = sh.clock.wall_ms();
+            let (ans, extra) =
+                super::peer::answer_query(sh.store.as_ref(), q, at_ms, Some(&gate)).await;
             for t in extra {
                 sh.rec.count(t, scope.clone());
             }
             if let super::peer::StoreAnswer::Applied { tokens } = ans {
                 waiting = tokens.contains(&"mesh_peer_apply_waiting");
                 *wrote |= tokens.contains(&"mesh_peer_apply_admitted");
-                if !waiting {
+                // The link closed first: its peer hands the set over again on the next.
+                if tokens.contains(&super::peer::TOKEN_APPLY_PUT_BACK) && gate.closed() {
+                    sh.rec.count(TOKEN_ACCORD_LINK_GONE, scope.clone());
+                } else if !waiting {
                     sh.rec.count(accord_row_outcome(&tokens), scope.clone());
                 }
                 for t in tokens {

@@ -364,7 +364,10 @@ async fn ends_a_room_key_in_a_call(seeds: [u8; 8], keeps: bool) {
     // The second of two is the phone's own here; of three keys it could be any other.
     let second = rk.sign(&further_voice(&by_first, &rk.pen).unwrap()).await;
     put_kept(&c.nodes.0, "more than half", &second).await;
-    assert_eq!(voice_keys(&c.nodes.0, &gid, &c.va).await, [c.va.clone()]);
+    assert_eq!(
+        voice_keys(&c.nodes.0, &gid, &c.va).await,
+        std::slice::from_ref(&c.va)
+    );
     for at in [61_000, 62_000, 70_000, 80_000, 100_000] {
         tick(at).await;
     }
