@@ -422,6 +422,7 @@ async fn node_two_nodes_over_rns_tcp_loopback_come_up_and_converge() {
                 listen: lo(port),
                 transit: None,
                 ifac: None,
+                max_per_source: None,
             }],
         ))
         .await
@@ -756,6 +757,89 @@ async fn node_what_the_network_layer_refuses_is_counted() {
     .await;
     t.ma.shutdown(Duration::from_secs(2)).await;
     t.mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch link requests that the layer's rule leaves unanswered and
+/// that no operator ever sees: a flood from one address would then show
+/// nowhere. B answers one request on a loopback connection in a window. A's
+/// node comes up on it; one more request on the same connection gets no
+/// answer, and B's node counts it under its token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_a_link_request_over_its_window_is_counted() {
+    use super::link::Destination;
+    use super::rns::RequestLimits;
+    for _ in 0..20 {
+        let port = free_tcp_port();
+        let db = tempfile::tempdir().unwrap();
+        let mut cb = rns_config(db.path(), vec![]);
+        cb.listen = vec![lo(port)];
+        cb.link_requests = Some(RequestLimits {
+            // Longer than the test: a new window would answer again.
+            window_ms: 3_600_000,
+            per_source: 1,
+            per_interface: 1,
+            sources_tracked: 16,
+        });
+        let Ok(lb) = RnsLink::new(cb).await else {
+            continue;
+        };
+        let da = tempfile::tempdir().unwrap();
+        let mut ca = rns_config(da.path(), vec![]);
+        ca.bootstrap = vec![lo(port)];
+        ca.dial_timeout_with_path = Duration::from_secs(3);
+        let la = RnsLink::new(ca).await.unwrap();
+
+        let a = side("a", da, la).await;
+        let b = side("b", db, lb).await;
+        learn(&a, &b);
+        learn(&b, &a);
+        // One link between the two and no second: a bulk link would be a
+        // request of its own.
+        let quiet = |s: &Side, prefer| {
+            let mut c = mesh_config(s, prefer);
+            c.wire.bulk_repl = false;
+            c
+        };
+        let mb = Mesh::start(quiet(&b, vec![])).await.unwrap();
+        let ma = Mesh::start(quiet(&a, vec![b.route.destination_hash]))
+            .await
+            .unwrap();
+        eventually("each knows the other", || async {
+            ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
+        })
+        .await;
+        assert_eq!(b.layer.request_counters().answered, 1);
+
+        let more = a
+            .layer
+            .dial(&Destination {
+                hash: b.route.destination_hash,
+            })
+            .await;
+        assert!(
+            more.is_err(),
+            "the second request is not answered: {more:?}"
+        );
+        eventually("b's node counts the request it did not answer", || async {
+            let counted = mb
+                .metrics_totals()
+                .get("mesh_link_request_over_interface")
+                .copied()
+                .unwrap_or(0);
+            let layer = b.layer.request_counters().over_interface;
+            layer >= 1 && counted == layer
+        })
+        .await;
+        assert!(mb.knows_peer(&a.me), "the link that was answered lives");
+        assert_eq!(
+            ma.metrics_totals().get("mesh_link_request_over_interface"),
+            None
+        );
+        ma.shutdown(Duration::from_secs(2)).await;
+        mb.shutdown(Duration::from_secs(2)).await;
+        return;
+    }
+    panic!("no free tcp port");
 }
 
 /// Would catch a peer that goes on with a link this node closed on its direct

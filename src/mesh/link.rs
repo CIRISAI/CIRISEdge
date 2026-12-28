@@ -584,6 +584,12 @@ pub struct EgressLost {
     pub unknown_in: u64,
     /// Data that came and found the transport's own queue full.
     pub events_in: u64,
+    /// Link requests that came and were not answered: their source had had
+    /// its answers for the window.
+    pub requests_over_source: u64,
+    /// Link requests without an address that came and were not answered:
+    /// their interface had had its answers for the window.
+    pub requests_over_interface: u64,
 }
 
 /// Why a stream ended early, or was not opened.

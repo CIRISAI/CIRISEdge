@@ -119,6 +119,13 @@ pub enum InterfaceConfig {
         transit: Option<bool>,
         /// `Some` makes a member-only port.
         ifac: Option<IfacConfig>,
+        /// Most connections from one source (an IPv4 address or an IPv6 /64)
+        /// at once; `Some(0)` is no limit, `None` is
+        /// [`TCP_SERVER_MAX_PER_SOURCE`]. Behind one address there may be an
+        /// office: leviculum's own 16 would fill at its sixteenth device.
+        /// How fast one source may ask for links is limited apart from this
+        /// ([`super::RequestLimits`]).
+        max_per_source: Option<usize>,
     },
     /// Dial a remote TCP server.
     TcpClient {
@@ -375,7 +382,13 @@ impl InterfaceConfig {
                 listen,
                 transit,
                 ifac,
-            } => tcp_server(b, *listen, *transit, ifac.as_ref()),
+                max_per_source,
+            } => b.add_interface_config(tcp_server(
+                *listen,
+                *transit,
+                ifac.as_ref(),
+                *max_per_source,
+            )),
             Self::TcpClient {
                 target,
                 transit,
@@ -641,29 +654,36 @@ fn rnode(r: &RNodeConfig) -> Lev {
     }
 }
 
+/// Most connections one source may hold on a TCP server whose config names
+/// no number. leviculum's own is 16, which an office behind one address
+/// reaches with its sixteenth device. A connection costs a socket and its
+/// buffers; the key work comes with a link request, and those have a limit of
+/// their own ([`super::RequestLimits`]). The server's total stays leviculum's
+/// 4,096, so one source can hold a sixteenth of it.
+pub const TCP_SERVER_MAX_PER_SOURCE: usize = 256;
+
+/// The settings leviculum builds a TCP server from: what its own
+/// `add_tcp_server` and its variants set, and the limit for one source,
+/// which those cannot say.
 fn tcp_server(
-    b: ReticulumNodeBuilder,
     addr: SocketAddr,
     transit: Option<bool>,
     ifac: Option<&IfacConfig>,
-) -> ReticulumNodeBuilder {
-    match (ifac, transit == Some(false)) {
-        (Some(i), true) => b.add_interface_config(Lev {
-            interface_type: "TCPServerInterface".to_owned(),
-            name: "TCP Server".to_owned(),
-            listen_ip: Some(addr.ip().to_string()),
-            listen_port: Some(addr.port()),
-            transit: Some(false),
-            networkname: i.networkname.clone(),
-            passphrase: Some(i.passphrase.clone()),
-            ifac_size: Some(i.ifac_size),
-            ..Default::default()
-        }),
-        (Some(i), false) => {
-            b.add_tcp_server_ifac(addr, i.networkname.as_deref(), &i.passphrase, i.ifac_size)
-        }
-        (None, true) => b.add_tcp_server_no_transit(addr),
-        (None, false) => b.add_tcp_server(addr),
+    max_per_source: Option<usize>,
+) -> Lev {
+    Lev {
+        interface_type: "TCPServerInterface".to_owned(),
+        name: "TCP Server".to_owned(),
+        listen_ip: Some(addr.ip().to_string()),
+        listen_port: Some(addr.port()),
+        // Only ever said to turn it off, as before: `None` and `Some(true)`
+        // are leviculum's relay-by-default.
+        transit: (transit == Some(false)).then_some(false),
+        networkname: ifac.and_then(|i| i.networkname.clone()),
+        passphrase: ifac.map(|i| i.passphrase.clone()),
+        ifac_size: ifac.map(|i| i.ifac_size),
+        max_connections_per_source: Some(max_per_source.unwrap_or(TCP_SERVER_MAX_PER_SOURCE)),
+        ..Default::default()
     }
 }
 

@@ -514,6 +514,124 @@ async fn the_egress_hooks_set_a_rate_and_read_the_queue_age() {
     assert_eq!(n.inner.node.egress_rate(), Some(2_000_000), "and changed");
 }
 
+/// Would catch a rule for link requests that is set too late, that counts
+/// nothing, or that answers a source past its budget: the key work a stranger
+/// can ask of this node would then be without a limit by where it comes from.
+/// `b` answers two requests on one loopback connection in a window (loopback
+/// counts by connection; the sources' own counting is tested on the rule).
+/// Two dials come up; the third gets no answer and runs into its own
+/// time-out, however often the dialler asks again, and `b` counts what it did
+/// not answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_over_its_window_gets_no_answer_to_its_link_request() {
+    let mut p = pair_with(|ca, cb| {
+        cb.link_requests = Some(RequestLimits {
+            // Longer than the test: a new window would answer again.
+            window_ms: 3_600_000,
+            per_source: 2,
+            per_interface: 2,
+            sources_tracked: 16,
+        });
+        ca.dial_timeout_with_path = Duration::from_secs(3);
+    })
+    .await;
+    let to = Destination {
+        hash: p.b.own_destination(),
+    };
+    for _ in 0..2 {
+        p.a.dial(&to).await.expect("dial");
+        wait_for(&mut p.eb, "Up at b", |e| {
+            matches!(e, LinkEvent::Up { .. }).then_some(())
+        })
+        .await;
+    }
+    assert_eq!(p.b.request_counters().answered, 2);
+    assert_eq!(p.b.request_counters().over_interface, 0);
+
+    let third = p.a.dial(&to).await;
+    assert!(
+        third.is_err(),
+        "the third request is not answered: {third:?}"
+    );
+    assert!(no_up_within(&mut p.eb, Duration::from_millis(500)).await);
+    let c = p.b.request_counters();
+    assert_eq!(c.answered, 2, "{c:?}");
+    assert!(c.over_interface >= 1, "{c:?}");
+    assert_eq!((c.over_source, c.table_emptied), (0, 0), "{c:?}");
+    // The dialler's own rule let its two links in and was asked nothing.
+    assert_eq!(p.a.request_counters(), RequestCounters::default());
+}
+
+/// Whether the far end closed `stream` within `wait`. Bytes that arrive are
+/// read and dropped: a server that talks is one that kept the connection.
+async fn closed_within(stream: &mut tokio::net::TcpStream, wait: Duration) -> bool {
+    use tokio::io::AsyncReadExt as _;
+    let until = Instant::now() + wait;
+    let mut buf = [0u8; 512];
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, stream.read(&mut buf)).await {
+            Err(_) => return false,
+            Ok(Ok(0) | Err(_)) => return true,
+            Ok(Ok(_)) => {}
+        }
+    }
+}
+
+/// A node with one TCP server that holds `max_per_source` connections for a
+/// source, and the port it listens on.
+async fn tcp_server_with(dir: &Path, max_per_source: Option<usize>) -> (RnsLink, u16) {
+    for _ in 0..20 {
+        let port = free_port();
+        let mut c = config(dir, None, None);
+        c.interfaces = vec![InterfaceConfig::TcpServer {
+            listen: lo(port),
+            transit: None,
+            ifac: None,
+            max_per_source,
+        }];
+        if let Ok(n) = RnsLink::new(c).await {
+            return (n, port);
+        }
+    }
+    panic!("no free port to listen on");
+}
+
+/// Would catch a TCP server left at leviculum's sixteen connections for one
+/// address, where an office behind one address is full at its sixteenth
+/// device, and a limit in the config that never reaches the server. With no
+/// number named the server keeps twenty connections from one address. Told
+/// two, it closes the third and keeps the two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tcp_server_keeps_more_than_sixteen_connections_from_one_address() {
+    let d = tempfile::tempdir().unwrap();
+    let (_node, port) = tcp_server_with(d.path(), None).await;
+    let mut held = Vec::new();
+    for _ in 0..20 {
+        held.push(tokio::net::TcpStream::connect(lo(port)).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for (i, s) in held.iter_mut().enumerate() {
+        assert!(
+            !closed_within(s, Duration::from_millis(50)).await,
+            "connection {} of 20 was closed",
+            i + 1
+        );
+    }
+
+    let d = tempfile::tempdir().unwrap();
+    let (_node, port) = tcp_server_with(d.path(), Some(2)).await;
+    let mut first = tokio::net::TcpStream::connect(lo(port)).await.unwrap();
+    let mut second = tokio::net::TcpStream::connect(lo(port)).await.unwrap();
+    let mut third = tokio::net::TcpStream::connect(lo(port)).await.unwrap();
+    assert!(
+        closed_within(&mut third, Duration::from_secs(5)).await,
+        "the third from one address is closed"
+    );
+    assert!(!closed_within(&mut first, Duration::from_millis(50)).await);
+    assert!(!closed_within(&mut second, Duration::from_millis(50)).await);
+}
+
 /// Would catch a sound mark that stops at this layer: leviculum sends what
 /// is marked as sound ahead of what is not, so behind a rate that holds a
 /// queue the sounds handed over last arrive before most of what was handed
@@ -1737,7 +1855,8 @@ fn listen_and_bootstrap_expand_to_tcp_entries_ahead_of_the_interface_list() {
         InterfaceConfig::TcpServer {
             listen: lo(1),
             transit: None,
-            ifac: None
+            ifac: None,
+            max_per_source: None,
         }
     );
 }
@@ -1975,16 +2094,19 @@ async fn every_interface_that_needs_no_hardware_builds() {
             listen: lo(free_port()),
             transit: Some(false),
             ifac: None,
+            max_per_source: None,
         },
         InterfaceConfig::TcpServer {
             listen: lo(free_port()),
             transit: None,
             ifac: Some(ifac.clone()),
+            max_per_source: None,
         },
         InterfaceConfig::TcpServer {
             listen: lo(free_port()),
             transit: Some(false),
             ifac: Some(ifac.clone()),
+            max_per_source: None,
         },
         InterfaceConfig::TcpClient {
             target: lo(free_port()),
@@ -2123,6 +2245,7 @@ async fn a_shared_ifac_lets_two_nodes_talk_and_another_passphrase_does_not() {
             listen: lo(port),
             transit: None,
             ifac: ifac("right"),
+            max_per_source: None,
         }];
         if let Ok(n) = RnsLink::new(cb).await {
             b = Some(n);

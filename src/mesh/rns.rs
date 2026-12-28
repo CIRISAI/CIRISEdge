@@ -43,10 +43,14 @@
 
 mod consent;
 mod iface;
+mod strangers;
 mod streams;
 
 pub use consent::{ConsentReason, LocalNetworkConsent, LocalNetworkGauges, LocalNetworkUse};
-pub use iface::{AutoConfig, IfacConfig, InterfaceConfig, RNodeConfig, SerialLine};
+pub use iface::{
+    AutoConfig, IfacConfig, InterfaceConfig, RNodeConfig, SerialLine, TCP_SERVER_MAX_PER_SOURCE,
+};
+pub use strangers::{RequestCounters, RequestGate, RequestLimits, Verdict as RequestVerdict};
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -213,6 +217,11 @@ pub struct RnsConfig {
     /// same-router LAN address). See [`LocalNetworkConsent`] and
     /// docs/LOCAL_NETWORK.md.
     pub local_network: LocalNetworkConsent,
+    /// How many link requests are answered, by where they come from, before
+    /// any key is made for them (the module `strangers`). `None` answers
+    /// every one, as a node before 47.11 does. The default is
+    /// [`RequestLimits::default`].
+    pub link_requests: Option<RequestLimits>,
 }
 
 /// Router port mapping, as [`RnsLink::port_mapping`] reports it: a
@@ -518,6 +527,7 @@ impl RnsConfig {
                 listen: *a,
                 transit: None,
                 ifac: None,
+                max_per_source: None,
             })
             .collect();
         v.extend(self.bootstrap.iter().map(|a| InterfaceConfig::TcpClient {
@@ -673,6 +683,7 @@ impl RnsConfig {
             layer_max_links: DEFAULT_LAYER_MAX_LINKS,
             port_mapping: false,
             local_network: LocalNetworkConsent::NotGiven,
+            link_requests: Some(RequestLimits::default()),
         }
     }
 }
@@ -1119,6 +1130,8 @@ struct Inner {
     limits: LayerLimits,
     idle: Duration,
     counters: AtomicCounters,
+    /// What the rule for link requests counted.
+    requests: Arc<strangers::RequestStats>,
     /// How often the router had answered too late when a direct link last
     /// failed: more since then means the next try has its answer.
     router_late: AtomicU64,
@@ -1341,6 +1354,12 @@ impl RnsLink {
         let mut events = node
             .take_event_receiver()
             .ok_or_else(|| LinkError::Layer("event receiver unavailable".to_owned()))?;
+        // Whose link request is answered: set before the node starts, so no
+        // request goes unasked.
+        let requests = Arc::new(strangers::RequestStats::default());
+        if let Some(limits) = config.link_requests {
+            node.set_link_admission(Some(strangers::hook(limits, Arc::clone(&requests))));
+        }
         node.start().await.map_err(|e| layer("node start", e))?;
         // Edge's policy core owns every proposal and every retry: leviculum's
         // own background re-proposal is always off (rule D6).
@@ -1375,6 +1394,7 @@ impl RnsLink {
             limits,
             idle: config.idle_timeout,
             counters: AtomicCounters::default(),
+            requests,
             router_late: AtomicU64::new(0),
             swallow_closed: AtomicBool::new(false),
             fragment_delay_ms: AtomicU64::new(0),
@@ -1577,6 +1597,13 @@ impl RnsLink {
             announce_repeated: c.announce_repeated.load(Ordering::Relaxed),
             dial_reasked: c.dial_reasked.load(Ordering::Relaxed),
         }
+    }
+
+    /// What the rule for link requests answered and what it did not
+    /// ([`RnsConfig::link_requests`]). All zero where no rule is set.
+    #[must_use]
+    pub fn request_counters(&self) -> RequestCounters {
+        self.inner.requests.read()
     }
 
     /// What the datagram path has dropped so far.
@@ -2852,6 +2879,7 @@ impl LinkLayer for RnsLink {
         let stats = self.inner.node.egress_stats();
         let refused = |c: C| stats.class(c).refused_packets;
         let other = [C::Control, C::Proof, C::LinkSetup, C::Announce, C::Bulk];
+        let requests = self.inner.requests.read();
         EgressLost {
             refused_audio: refused(C::Audio),
             refused_video: refused(C::Video),
@@ -2863,6 +2891,8 @@ impl LinkLayer for RnsLink {
             shed_in: self.inner.dgram_shed.load(Ordering::Relaxed),
             unknown_in: self.inner.dgram_unknown.load(Ordering::Relaxed),
             events_in: self.inner.node.plane_stats().data_dropped_total,
+            requests_over_source: requests.over_source,
+            requests_over_interface: requests.over_interface,
         }
     }
 

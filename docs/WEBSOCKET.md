@@ -34,6 +34,10 @@ config.interfaces.push(InterfaceConfig::WebSocketServer {
 });
 ```
 
+- A source also has a number of link requests answered in ten seconds (`RnsConfig::link_requests`,
+  64 by default). A proxy on the same machine needs no change: a loopback address is counted by
+  connection. Behind a proxy on another machine every peer has the proxy's address, so set
+  `per_source` to `0` there and limit the clients in the proxy.
 - With router port mapping on (docs/PORT_MAPPING.md: only on the user's yes), a listener that is not
   on loopback is mapped like the TCP one.
 

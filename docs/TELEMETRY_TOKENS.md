@@ -529,6 +529,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_ingress_datagram_shed` | `src/mesh/node.rs` |
 | `mesh_ingress_datagram_unknown_link` | `src/mesh/node.rs` |
 | `mesh_ingress_transport_queue_full` | `src/mesh/node.rs` |
+| `mesh_link_request_over_interface` | `src/mesh/node.rs` |
+| `mesh_link_request_over_source` | `src/mesh/node.rs` |
 | `mesh_link_superseded` | `src/mesh/node/fold.rs` |
 | `mesh_load_announce_held` | `src/mesh/dialer.rs` |
 | `mesh_load_blob_pull_paused` | `src/mesh/pressure.rs` |
@@ -1234,4 +1236,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1225 tokens.
+1227 tokens.

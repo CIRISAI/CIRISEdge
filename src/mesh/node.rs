@@ -192,6 +192,13 @@ pub const TOKEN_INGRESS_UNKNOWN: &str = "mesh_ingress_datagram_unknown_link";
 /// Data that came and was dropped, for the transport's queue to this node was
 /// full.
 pub const TOKEN_INGRESS_EVENTS: &str = "mesh_ingress_transport_queue_full";
+/// Link requests that came and were not answered, for their source (an IPv4
+/// address or an IPv6 /64) had had its answers for the window. No key was
+/// made for them.
+pub const TOKEN_REQUEST_OVER_SOURCE: &str = "mesh_link_request_over_source";
+/// Link requests without an address that came and were not answered, for
+/// their interface had had its answers for the window.
+pub const TOKEN_REQUEST_OVER_INTERFACE: &str = "mesh_link_request_over_interface";
 /// Count: a link was attributed and the dial policy ordered it closed, so no
 /// replication session was started on it.
 pub const TOKEN_REPL_SKIPPED: &str = "mesh_node_repl_skipped";
@@ -3290,6 +3297,16 @@ fn count_egress_lost(sh: &Shared, seen: &mut EgressLost) {
         (TOKEN_INGRESS_SHED, now.shed_in, seen.shed_in),
         (TOKEN_INGRESS_UNKNOWN, now.unknown_in, seen.unknown_in),
         (TOKEN_INGRESS_EVENTS, now.events_in, seen.events_in),
+        (
+            TOKEN_REQUEST_OVER_SOURCE,
+            now.requests_over_source,
+            seen.requests_over_source,
+        ),
+        (
+            TOKEN_REQUEST_OVER_INTERFACE,
+            now.requests_over_interface,
+            seen.requests_over_interface,
+        ),
     ] {
         // A layer that was built anew counts from nothing again.
         let n = all.checked_sub(before).unwrap_or(all);
