@@ -1082,6 +1082,36 @@ async fn a_join_nobody_answers_ends_by_name_and_a_new_call_opens() {
     );
 }
 
+/// One opens the call and the other, who attends, is not let in for a while. Would catch: the
+/// first told after five seconds that nobody is reached, who then gives the call up for a new
+/// one just before the other is in.
+#[tokio::test(start_paused = true)]
+async fn who_opens_a_call_waits_for_the_other_to_be_let_in() {
+    let w = World::with_hub(&["alice", "bob"], GroupHub::new());
+    let spec = JoinSpec {
+        opened: true,
+        ..w.spec(0)
+    };
+    w.nodes[0].wire.join(spec).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    let stranded = |ev: &[WireEvent]| {
+        ev.iter().any(|e| {
+            matches!(
+                e,
+                WireEvent::Call {
+                    event: CallEvent::Stranded,
+                    ..
+                }
+            )
+        })
+    };
+    let ev = events(&w.nodes[0].wire).await;
+    assert!(!stranded(&ev), "{ev:?}");
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    let ev = events(&w.nodes[0].wire).await;
+    assert!(stranded(&ev), "not for ever: {ev:?}");
+}
+
 async fn events(w: &CallWire) -> Vec<WireEvent> {
     let mut v = Vec::new();
     while let Some(e) = w.try_call_event().await {
@@ -1284,19 +1314,25 @@ async fn a_link_attributed_after_the_start_joins_the_call_and_a_stranger_does_no
     );
 }
 
-/// A joiner whose call has a member it reaches waits on: its Commit is on the
-/// way. Nobody is waited for without end, and a member that is gone is waited
-/// for no longer than one that never was.
+/// A joiner waits a minute to be let in, whether it reaches a member, reached one, or
+/// has no link of the call yet: its Commit comes over the mesh. Nobody is waited for
+/// without end.
 ///
 /// Would catch: a joiner that gives up twenty seconds after it asked, a second
-/// before it is let in (CIRISServer#1121).
+/// before it is let in (CIRISServer#1121), and one that does so because the call's own
+/// link is only being dialled.
 #[tokio::test(start_paused = true)]
-async fn a_joiner_waits_on_while_a_member_is_reached() {
+async fn a_joiner_waits_a_minute_to_be_let_in() {
     let ended = |ev: &[WireEvent]| {
         ev.iter()
             .any(|e| matches!(e, WireEvent::Ended(s) if s.cause == token::NOT_LET_IN))
     };
-    for (gone_at, let_in_at) in [(None, Some(45)), (None, None), (Some(15), None)] {
+    for (gone_at, let_in_at) in [
+        (None, Some(45)),
+        (None, None),
+        (Some(15), None),
+        (Some(1), Some(45)),
+    ] {
         let mut w = World::with_hub(&["alice", "bob"], GroupHub::new());
         w.hub.shut(true);
         w.nodes[0].wire.join(w.spec(0)).await.unwrap();
@@ -1317,10 +1353,9 @@ async fn a_joiner_waits_on_while_a_member_is_reached() {
                 over = Some(s);
             }
         }
-        match (gone_at, let_in_at) {
-            (_, Some(_)) => assert_eq!(over, None, "let in late, and in the call"),
-            (Some(_), _) => assert!(matches!(over, Some(33..=36)), "{over:?}"),
-            _ => assert!(matches!(over, Some(59..=61)), "{over:?}"),
+        match let_in_at {
+            Some(_) => assert_eq!(over, None, "let in late, and in the call"),
+            None => assert!(matches!(over, Some(59..=61)), "{over:?}"),
         }
     }
 }

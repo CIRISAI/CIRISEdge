@@ -111,7 +111,7 @@ use crate::call::api::{
 use crate::call::auth::{BindingSigner, CodecMap, Framing, MemberAnswer, StreamKind};
 use crate::call::core::{
     CallEvent, CallStart, CallSummary, CoreError, FirstSound, LegMs, LegPath, LegStats, Roster,
-    StreamStats,
+    RosterMember, StreamStats,
 };
 use crate::call::group::{
     CallGroupError, CallGroupState, CallGroupView, CallGroups, CallReach, CallSaid,
@@ -157,15 +157,15 @@ pub const UPLINK_STALL_LEGS: usize = 2;
 pub const LEG_GAUGE_TICKS: u64 = 4;
 
 /// How long a join waits to be let into the call group before it ends with
-/// [`token::NOT_LET_IN`], from its start or from when a member was last reached,
-/// whichever is later. Nobody in the call is reachable, or nobody can add
-/// this device; the host may open a new call.
-pub const LET_IN_WITHIN: Duration = Duration::from_secs(20);
-/// The longest a join waits while a member is reached. It was asked, and asked
-/// again; in a large room, or where the first in turn is gone, its Commit can
-/// take longer than [`LET_IN_WITHIN`], and the joiner gave up a second before
-/// it came (CIRISServer#1121).
-pub const LET_IN_AT_MOST: Duration = Duration::from_mins(1);
+/// [`token::NOT_LET_IN`]. Nobody in the call is reachable, or nobody can add this
+/// device; the host may open a new call, and one that knows sooner that nobody is
+/// there ends the join itself.
+///
+/// The same whether a member is reached or not: the Commit and the Welcome come over
+/// the mesh, also while the call's own link is dialled, and a busy device takes half a
+/// minute to make them. It was 20 s without a link, and the joiner gave up a second
+/// before they came (CIRISServer#1121).
+pub const LET_IN_WITHIN: Duration = Duration::from_mins(1);
 /// How often a node that holds no leaf asks again to be let in, and how soon a
 /// hello a busy link did not take is tried again.
 pub const ASK_AGAIN_EVERY: Duration = Duration::from_secs(2);
@@ -811,9 +811,6 @@ struct Gate {
     announce: bool,
     /// When the host's join was accepted.
     joined: Instant,
-    /// When a member of the call was last reached, while this device waits to be
-    /// let in.
-    member_at: Option<Instant>,
     first: Arc<Mutex<FirstSound>>,
     /// What was last said of who is reached.
     reach: Option<CallReach>,
@@ -823,6 +820,8 @@ struct Gate {
     other_call: HashSet<PeerRef>,
     /// Attendees whose KeyPackage was asked about.
     looked: HashSet<PeerRef>,
+    /// The call was told that of the others who attend nobody is in the group yet.
+    coming: bool,
     /// The host was told that the group went on without this device.
     told_went_on: bool,
 }
@@ -1202,12 +1201,12 @@ impl CallWire {
             holding: false,
             announce: false,
             joined,
-            member_at: None,
             first: Arc::default(),
             reach: None,
             met: HashSet::new(),
             other_call: HashSet::new(),
             looked: HashSet::new(),
+            coming: false,
             told_went_on: false,
         };
         self.start(spec, gate)?;
@@ -1626,12 +1625,7 @@ impl CallWire {
         let v = a.gate.view.borrow().clone();
         match v.state {
             CallGroupState::Waiting => {
-                let member = |h: Hello| h.member && h.group == a.gate.group;
-                if links.values().any(|r| r.heard.is_some_and(member)) {
-                    a.gate.member_at = Some(now);
-                }
-                let from = a.gate.member_at.unwrap_or(a.gate.joined);
-                let until = (from + LET_IN_WITHIN).min(a.gate.joined + LET_IN_AT_MOST);
+                let until = a.gate.joined + LET_IN_WITHIN;
                 if now >= until {
                     turn.end = Some(token::NOT_LET_IN);
                     return Some(turn);
@@ -1749,6 +1743,15 @@ impl CallWire {
             reach.at += 1;
             a.gate.reach = Some(reach.clone());
             turn.reach = Some(reach);
+        }
+        let me = &self.shared.cfg.me;
+        let is_in = |m: &RosterMember| v.leaves.iter().any(|l| l.device == m.device);
+        let mut others = a.roster.members.iter().filter(|m| m.peer != *me);
+        let coming = v.state == CallGroupState::In
+            && a.attendees.iter().any(|p| p != me)
+            && !others.any(|m| a.attendees.contains(&m.peer) && is_in(m));
+        if std::mem::replace(&mut a.gate.coming, coming) != coming {
+            let _ = a.call.coming(coming);
         }
         if v.state == CallGroupState::In {
             for m in &a.roster.members {

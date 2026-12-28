@@ -1093,6 +1093,40 @@ async fn call_a_member_comes_back_on_its_own_leaf() {
     drop(c);
 }
 
+/// The one who opened the call leaves it and comes back while the one who answered is still
+/// on the way in, before the Commit that lets him in was made and after it. Would catch: a
+/// Welcome that is worth nothing then, a second group, and an opener who waits to be let in.
+#[tokio::test]
+async fn call_who_opened_it_comes_back_while_the_other_is_on_the_way_in() {
+    for committed in [false, true] {
+        let w = world();
+        w.seat_devices(&["alice", "bob"]);
+        let a = device(&w, "alice").await;
+        a.wire.start_call_group(&room(), CALL, NOW).await.unwrap();
+        let b = device(&w, "bob").await;
+        let vb = b.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+        let (at, bob) = (room(), member_of("bob"));
+        let add = || a.wire.call_add(&at, &CALL, bob, "bob", 0);
+        add().await.unwrap();
+        if committed {
+            a.tick(0).await;
+        }
+        a.wire.leave_call(&room(), &CALL).await;
+        a.tick(1_000).await;
+        assert_eq!(call_commits(&w, CALL).len(), usize::from(committed));
+        let va = a.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+        assert_eq!(va.borrow().state, CallGroupState::In, "{committed}");
+        // Her call names him again.
+        add().await.unwrap();
+        a.tick(2_000).await;
+        b.tick(20_000).await;
+        assert_eq!(vb.borrow().state, CallGroupState::In, "{committed}");
+        assert_eq!(call_commits(&w, CALL).len(), 1, "{committed}");
+        assert_eq!((va.borrow().epoch, vb.borrow().epoch), (1, 1));
+        assert!(seed_of(&va).is_some() && seed_of(&va) == seed_of(&vb));
+    }
+}
+
 /// Would catch: a call let in by anyone who asks: a device with no seat in the
 /// room, or of a member whose removal is owed.
 #[tokio::test]

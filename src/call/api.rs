@@ -250,6 +250,7 @@ enum Cmd {
     Roster(Roster),
     Attendees(Vec<PeerRef>),
     GroupMoved,
+    Coming(bool),
     Released(PaceUnit),
     Reach(oneshot::Sender<Vec<PeerRef>>),
     Estimate {
@@ -471,6 +472,11 @@ impl Call {
     /// The call group changed.
     pub fn group_moved(&self) -> Result<(), CallError> {
         self.send(Cmd::GroupMoved)
+    }
+
+    /// Of the others who attend nobody is in the call group yet (`true`), or somebody is.
+    pub fn coming(&self, coming: bool) -> Result<(), CallError> {
+        self.send(Cmd::Coming(coming))
     }
 
     /// The room's roster changed.
@@ -1312,6 +1318,7 @@ impl CallDriver {
             }
             Cmd::Attendees(a) => self.step(CoreIn::Attendees(a)),
             Cmd::GroupMoved => self.step(CoreIn::GroupMoved),
+            Cmd::Coming(coming) => self.step(CoreIn::Coming(coming)),
             Cmd::Released(unit) => self.on_released(unit),
             Cmd::Reach(reply) => {
                 let _ = reply.send(self.core.linked());

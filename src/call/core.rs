@@ -89,6 +89,9 @@ pub const ATTENDEE_LOST_AFTER_MS: u64 = 5_000;
 /// How long with no link to anyone, while others attend, before the call is
 /// reported stranded.
 pub const STRANDED_AFTER_MS: u64 = 5_000;
+/// The same while nobody who attends has been let into the call's group: a link to them
+/// is of no use before. As long as one who waits to be let in may wait.
+pub const STRANDED_AFTER_COMING_MS: u64 = 60_000;
 /// How long after a signed end the truncation verdict is taken: the reorder
 /// window's ceiling.
 pub const END_VERDICT_AFTER_MS: u64 = super::recv::REORDER_WINDOW_MAX_MS;
@@ -771,6 +774,9 @@ pub enum CoreIn<'a> {
     },
     /// The call group changed: who may publish is asked again.
     GroupMoved,
+    /// This device is in the call's group and of the others who attend nobody is yet
+    /// (`true`), or somebody is.
+    Coming(bool),
     /// The key phase of `link` changed: the new key for what it opens, and the
     /// old one kept for datagrams in flight.
     Rekey {
@@ -995,6 +1001,7 @@ pub struct CallCore {
     next_announce_ms: u64,
     stranded_since: Option<u64>,
     stranded_reported: bool,
+    coming: bool,
     target: Steady,
     /// What the far ends say of the own line.
     line: Option<LineReading>,
@@ -1079,6 +1086,7 @@ impl CallCore {
             next_announce_ms: BINDING_REANNOUNCE_MS,
             stranded_since: None,
             stranded_reported: false,
+            coming: false,
             target: Steady::default(),
             line: None,
             others: Others::default(),
@@ -1952,6 +1960,12 @@ impl CallCore {
                     out.push(CoreOut::AskMember { publisher });
                 }
             }
+            CoreIn::Coming(coming) => {
+                // Whoever is let in has the usual time from then on.
+                if std::mem::replace(&mut self.coming, coming) && !coming {
+                    self.stranded_since = None;
+                }
+            }
             CoreIn::Rekey {
                 link,
                 key,
@@ -2261,7 +2275,12 @@ impl CallCore {
             .count();
         if others > 0 && self.links.is_empty() {
             let since = *self.stranded_since.get_or_insert(now_ms);
-            if !self.stranded_reported && now_ms.saturating_sub(since) >= STRANDED_AFTER_MS {
+            let after = if self.coming {
+                STRANDED_AFTER_COMING_MS
+            } else {
+                STRANDED_AFTER_MS
+            };
+            if !self.stranded_reported && now_ms.saturating_sub(since) >= after {
                 self.stranded_reported = true;
                 self.stranded_open = Some(since);
                 out.push(CoreOut::Event(CallEvent::Stranded));
