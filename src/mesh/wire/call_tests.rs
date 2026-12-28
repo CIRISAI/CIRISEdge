@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ciris_crypto::composite::CompositeSigningKey;
 use rand::rngs::StdRng;
-use rand::SeedableRng;
+use rand::{Rng, SeedableRng};
 
 use super::*;
 use crate::call::api::TokioClock;
@@ -2963,13 +2963,12 @@ async fn where_not_even_the_sound_fits_what_comes_is_in_time() {
     assert!(each[2..].iter().all(|(_, late)| *late <= 400), "{all}");
 }
 
-/// Four who talk, all linked to each other, over lines on which not every sound fits.
-/// Would catch: a listener who is thrown out for want of room and hears nothing more of
-/// one speaker to the end of the call, where all could be a little thinner
-/// (CIRISServer#1130).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
-    const STEPS: u64 = 900;
+/// Four who talk, all linked to each other, over lines on which not every sound fits. Each
+/// line has a width and a delay of its own, and each speaker their own beat, by `seed`.
+/// Answers, for each listener and speaker, how many sounds came of each three seconds.
+async fn four_over_narrow_lines(seed: u64) -> (Vec<Vec<[u32; 6]>>, String) {
+    const STEPS: u64 = 3_600;
+    let mut draw = StdRng::seed_from_u64(seed);
     let names = ["alice", "bob", "carol", "dave"];
     let mut w = World::new(&names).await;
     for a in 0..4 {
@@ -2978,18 +2977,17 @@ async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
         }
     }
     for a in &w.nodes {
-        for b in &w.nodes {
+        for b in w.nodes.iter().filter(|b| b.hash != a.hash) {
+            let delay = draw.gen_range(5..=60);
             let model = crate::mesh::link::mem::DatagramModel {
                 mtu: 1_323,
-                delay_ms: 10..=10,
-                rate_bps: Some(170_000),
+                delay_ms: delay..=delay + draw.gen_range(0..=10),
+                rate_bps: Some(draw.gen_range(150_000..=200_000)),
                 overhead: 97,
                 max_age_ms: 8_000,
                 ..Default::default()
             };
-            if a.hash != b.hash {
-                w.net.set_datagram_model(a.hash, b.hash, model);
-            }
+            w.net.set_datagram_model(a.hash, b.hash, model);
         }
     }
     w.hear_the_line();
@@ -2998,6 +2996,7 @@ async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
     for n in 0..4 {
         voices.push(w.publish(n).await);
     }
+    let beats: Vec<u64> = (0..4).map(|_| draw.gen_range(0..4)).collect();
     tokio::time::sleep(Duration::from_secs(1)).await;
     let start = w.nodes[0].clock.now_ms();
     let hears: Vec<_> = w
@@ -3006,7 +3005,6 @@ async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
         .map(|n| {
             let (wire, voices) = (n.wire.clone(), voices.clone());
             tokio::spawn(async move {
-                // Of each speaker, in each three seconds.
                 let mut came = vec![[0u32; 6]; 4];
                 while let Ok(Some(f)) =
                     tokio::time::timeout(Duration::from_secs(3), wire.next_call_frame()).await
@@ -3021,8 +3019,12 @@ async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
             })
         })
         .collect();
+    // A beat of 5 ms, of which every fourth is a speaker's own.
     for i in 0..STEPS {
-        for (node, voice) in w.nodes.iter().zip(&voices) {
+        for ((node, voice), beat) in w.nodes.iter().zip(&voices).zip(&beats) {
+            if i % 4 != *beat {
+                continue;
+            }
             let frame = MediaFrame {
                 codec: CodecClass::Opaque,
                 layer: Layer::BASE,
@@ -3031,7 +3033,7 @@ async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
             };
             node.wire.push_media(*voice, frame).unwrap();
         }
-        let wait = (start + (i + 1) * 20).saturating_sub(w.nodes[0].clock.now_ms());
+        let wait = (start + (i + 1) * 5).saturating_sub(w.nodes[0].clock.now_ms());
         tokio::time::sleep(Duration::from_millis(wait)).await;
     }
     let mut came = Vec::new();
@@ -3039,24 +3041,33 @@ async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
         came.push(h.await.unwrap());
     }
     let counts: Vec<_> = w.nodes.iter().map(|n| n.wire.call_counters()).collect();
-    let all = format!("{came:?}; {counts:?}");
-    println!("{all}");
-    assert!(
-        counts.iter().any(|c| c.contains_key("call_sound_over")),
-        "all fits: {all}"
-    );
-    for (listener, came) in came.iter().enumerate() {
-        for (speaker, came) in came.iter().enumerate().filter(|(s, _)| *s != listener) {
-            // Of 150 in each three seconds, and of 750 in all of them.
-            let all_of = came[1..].iter().sum::<u32>();
-            assert!(
-                came[1..].iter().all(|n| *n >= 30) && all_of >= 250,
-                "{} of {}; {all}",
-                names[listener],
-                names[speaker]
-            );
+    (came.clone(), format!("{came:?}; {counts:?}"))
+}
+
+/// Would catch: a listener who is thrown out for want of room and hears nothing more of
+/// one speaker to the end of the call, where all could be a little thinner
+/// (CIRISServer#1130); a voice that takes the loss of two full lines whole; and signs of life
+/// that make what comes after them late (#1271). `SEEDS` sets others, as `100..200`.
+#[tokio::test(start_paused = true)]
+async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
+    let seeds = std::env::var("SEEDS").unwrap_or_else(|_| "0..8".to_owned());
+    let (from, to) = seeds.split_once("..").unwrap();
+    let mut lost = Vec::new();
+    for seed in from.parse::<u64>().unwrap()..to.parse().unwrap() {
+        let (came, all) = Box::pin(four_over_narrow_lines(seed)).await;
+        println!("{seed}: {all}");
+        assert!(all.contains("call_sound_over"), "all fits: {seed}: {all}");
+        for (listener, came) in came.iter().enumerate() {
+            for (speaker, came) in came.iter().enumerate().filter(|(s, _)| *s != listener) {
+                // Of 150 in each three seconds, and of 750 in all of them.
+                let all_of = came[1..].iter().sum::<u32>();
+                if came[1..].iter().any(|n| *n < 30) || all_of < 250 {
+                    lost.push((seed, listener, speaker, *came));
+                }
+            }
         }
     }
+    assert!(lost.is_empty(), "seed, listener, speaker: {lost:?}");
 }
 
 /// Four with a voice and a picture each, all linked to each other, each with one uplink
@@ -3569,7 +3580,7 @@ async fn four_over_the_first(names: &[&'static str; 4], through: bool, up: u64) 
 /// Would catch: a listener who has one speaker at half and the others whole, for half a
 /// minute, because in the common beat of 20 ms the same one always comes when the line is
 /// full (#1271).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn where_not_every_voice_fits_none_is_lost_for_the_others() {
     const STEP_S: u64 = 5;
     let from_env = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().unwrap());

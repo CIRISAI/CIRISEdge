@@ -14,17 +14,27 @@
 //! **What is sent in reserve goes first.** A listener has a second source for each speaker,
 //! which sends the sound as well. Where a sound was left out of late that one sends a sign of
 //! life now and then, and all of it again once there was room for a while.
+//!
+//! **A sign of life is half a second old** ([`Signs`]). The source in reserve is often the
+//! quicker one: the other's sounds stand in the queues of two full lines. A sound that comes
+//! ahead of those makes them late: the listener counts a sound's age from the quickest one it
+//! had, and puts out in order. One got the signs of life so, five a second, and nothing of
+//! what came behind them. (From 47.11.0 on a listener's measure goes by the most of what
+//! comes, `recv::AgeFloor`, and that alone would do; the others still need this.)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
+use super::port::{LinkId, PaceUnit};
 use super::types::StreamId;
 
 /// One who sent nothing for so long (ms) has nothing to give up.
 const SPEAKS_MS: u64 = 200;
 /// A sound was left out this lately (ms): in reserve goes a sign of life alone,
-const SHORT_MS: u64 = 10_000;
-/// so often (ms).
+const SHORT_MS: u64 = 30_000;
+/// so often (ms),
 const ALIVE_MS: u64 = 200;
+/// each as long after the others as what comes over full lines at the most (ms).
+const SIGN_LATE_MS: u64 = 500;
 
 /// What becomes of a sound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +45,54 @@ pub enum Goes {
     Over,
     /// It is a second copy, where first ones do not all fit.
     Spare,
+    /// The same, and it is kept for a sign of life ([`Signs`]).
+    Sign,
+}
+
+/// Signs of life of the voices sent in reserve, until they go.
+#[derive(Default)]
+pub struct Signs {
+    waiting: BTreeMap<(LinkId, StreamId), VecDeque<(u64, PaceUnit)>>,
+}
+
+impl Signs {
+    /// What becomes of a second copy of `of` that `goes` so. Answers what is to go now.
+    pub fn next(
+        &mut self,
+        now_ms: u64,
+        of: StreamId,
+        unit: &PaceUnit,
+        goes: Goes,
+    ) -> Vec<PaceUnit> {
+        let at = (unit.link, of);
+        if goes == Goes::Out {
+            // All of it goes again.
+            self.waiting.remove(&at);
+            return Vec::new();
+        }
+        if goes == Goes::Sign {
+            // Of a voice that ended, or a link that closed, nothing is kept for long.
+            self.waiting.retain(|_, q| {
+                let last = q.back().map_or(0, |(at, _)| *at);
+                now_ms.saturating_sub(last) < 2 * SIGN_LATE_MS
+            });
+            let q = self.waiting.entry(at).or_default();
+            q.push_back((now_ms, unit.clone()));
+        }
+        let mut due = Vec::new();
+        while let Some(q) = self.waiting.get_mut(&at) {
+            if q.front()
+                .is_none_or(|(at, _)| now_ms.saturating_sub(*at) < SIGN_LATE_MS)
+            {
+                break;
+            }
+            due.extend(q.pop_front().map(|(_, unit)| PaceUnit {
+                deadline_ms: Some(now_ms + ALIVE_MS),
+                ..unit
+            }));
+        }
+        due
+    }
 }
 
 /// What went lately is counted in so many stretches
@@ -136,11 +194,16 @@ impl Thin {
         let short = |at| now_ms.saturating_sub(at) < SHORT_MS;
         self.spare
             .retain(|_, at| now_ms.saturating_sub(*at) < ALIVE_MS);
-        if !room || (self.short.is_some_and(short) && self.spare.contains_key(&of)) {
+        let short = self.short.is_some_and(short);
+        if !room || (short && self.spare.contains_key(&of)) {
             return Goes::Spare;
         }
         self.spare.insert(of, now_ms);
-        Goes::Out
+        if short {
+            Goes::Sign
+        } else {
+            Goes::Out
+        }
     }
 }
 
@@ -249,19 +312,49 @@ mod tests {
     #[test]
     fn a_second_copy_gives_way_and_comes_back() {
         let mut t = Thin::default();
-        let mut sent = |from: u64, to: u64, room: bool| {
+        let mut sent = |from: u64, to: u64, room: bool, as_: Goes| {
             let beats = (from..to).step_by(20);
             beats
-                .filter(|at| t.next(*at, voice(1), true, room) == Goes::Out)
+                .filter(|at| t.next(*at, voice(1), true, room) == as_)
                 .count()
         };
-        assert_eq!(sent(0, 2_000, true), 100, "there is room: all of it");
-        assert_eq!(sent(2_000, 2_020, false), 0);
+        assert_eq!(sent(0, 2_000, true, Goes::Out), 100, "room: all of it");
+        assert_eq!(sent(2_000, 2_020, false, Goes::Spare), 1);
+        let signs = sent(2_020, 32_000, true, Goes::Sign);
+        assert_eq!(signs, 150, "a sign of life, five a second");
         assert_eq!(
-            sent(2_020, 12_000, true),
-            50,
-            "a sign of life, five a second"
+            sent(32_000, 34_000, true, Goes::Out),
+            100,
+            "all of it again"
         );
-        assert_eq!(sent(12_000, 14_000, true), 100, "and all of it again");
+    }
+
+    /// Would catch: a sign of life that is the newest sound. It came ahead of all that stood
+    /// in the queues of the other source, and made it late: 16 of 150 sounds were heard.
+    #[test]
+    fn a_sign_of_life_is_no_newer_than_what_comes_over_full_lines() {
+        let (mut t, mut signs) = (Thin::default(), Signs::default());
+        let unit = |at: u64| PaceUnit {
+            class: super::super::types::Class::Audio,
+            link: LinkId(7),
+            bytes: std::sync::Arc::from(at.to_be_bytes().as_slice()),
+            wire_bytes: 100,
+            deadline_ms: Some(at + 400),
+            lane: super::super::port::Lane::Datagram,
+        };
+        let mut went = Vec::new();
+        for at in (0..4_000u64).step_by(20) {
+            let goes = t.next(at, voice(1), true, at != 0);
+            assert_ne!(goes, Goes::Out, "at {at}: it was short lately");
+            for u in signs.next(at, voice(1), &unit(at), goes) {
+                let made = u64::from_be_bytes(u.bytes[..].try_into().unwrap());
+                assert!(u.deadline_ms.is_some_and(|d| d > at), "it still goes");
+                went.push((at, at - made));
+            }
+        }
+        assert!(went.iter().all(|(_, age)| *age >= SIGN_LATE_MS), "{went:?}");
+        let gaps = went.windows(2).map(|w| w[1].0 - w[0].0);
+        assert!(gaps.clone().all(|ms| ms <= 2 * ALIVE_MS), "{went:?}");
+        assert!(went.len() >= 16, "{went:?}");
     }
 }

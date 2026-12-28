@@ -66,9 +66,11 @@ pub const MAX_FLOORS: usize = 128;
 /// An age floor is the least delay of the last one to two of these. A clock
 /// that runs off, or a line that has become slower, is in it soon.
 pub const FLOOR_WINDOW_MS: u64 = 10_000;
-/// When every chunk of a stream has come late for this long, its line has
-/// become slower, and the floor goes up to where they are.
+/// Where more than half of what came of a stream in this time was late, its line
+/// has become slower, and the floor goes up to where they are.
 pub const FLOOR_LATE_MS: u64 = 1_000;
+/// How long all chunks are quicker than the floor before it goes down to them.
+pub const FLOOR_QUICK_MS: u64 = 200;
 /// Count: a stream's floor went up, for its line has become slower.
 pub const TOKEN_FLOOR_RAISED: &str = "call_age_floor_raised";
 /// Count: a datagram that was lost came again after it was asked for.
@@ -708,8 +710,21 @@ struct AgeFloor {
     since_ms: u64,
     /// The last chunk's delay.
     last: i64,
-    /// Since when every chunk has been late, and the least delay among them.
-    late: Option<(u64, i64)>,
+    /// Since a late chunk came: how the chunks were after it.
+    late: Option<Late>,
+    /// Since when every chunk has been quicker than the floor, and the most delay among
+    /// them.
+    quick: Option<(u64, i64)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Late {
+    since_ms: u64,
+    /// The least delay of a late one.
+    least: i64,
+    /// How many were late, of how many.
+    count: u32,
+    of: u32,
 }
 
 impl AgeFloor {
@@ -720,37 +735,70 @@ impl AgeFloor {
             since_ms: now_ms,
             last: raw,
             late: None,
+            quick: None,
         }
     }
 
     /// Note a chunk's delay. Its age over the floor, and whether the floor went
-    /// up for it: a line that is slower from one moment on made every chunk
+    /// up for it: a line that is slower from one moment on made most chunks
     /// late, and the call was silent for as long as it stayed so
-    /// (CIRISEdge#1244). One late chunk among others moves nothing; nor does one
-    /// whose stamp is ahead, for a delay counts once the next chunk has one no
-    /// greater (R27, `AgeFloor.tla`).
+    /// (CIRISEdge#1244). It goes up where more than half of a second's chunks
+    /// were late, and not only where all were: over two full lines now and then
+    /// one came in time, the floor stayed, and 6 of 150 were heard (#1271).
+    ///
+    /// It goes down where all were quicker for a while. One chunk among others
+    /// moves nothing, late or quick, nor does one whose stamp is ahead (R27,
+    /// `AgeFloor.tla`).
     fn note(&mut self, raw: i64, now_ms: u64, budget: i64) -> (i64, bool) {
         let seen = raw.max(std::mem::replace(&mut self.last, raw));
         let windows = now_ms.saturating_sub(self.since_ms) / FLOOR_WINDOW_MS;
         if windows > 0 {
-            self.before = if windows == 1 { self.now } else { seen };
-            self.now = seen;
+            // A new window starts no lower than the floor is: what is quicker has to show
+            // that it stays so, here as anywhere.
+            let first = seen.max(self.now.min(self.before));
+            self.before = if windows == 1 { self.now } else { first };
+            self.now = first;
             self.since_ms = now_ms;
         }
-        self.now = self.now.min(seen);
-        let age = raw.saturating_sub(self.now.min(self.before));
-        if age <= budget {
-            self.late = None;
+        if raw < self.now.min(self.before) {
+            let (since, most) = self.quick.unwrap_or((now_ms, raw));
+            let most = most.max(raw);
+            self.quick = Some((since, most));
+            if now_ms.saturating_sub(since) >= FLOOR_QUICK_MS {
+                self.now = most;
+                self.quick = None;
+            }
+        } else {
+            self.now = self.now.min(seen);
+            self.quick = None;
+        }
+        let age = raw.saturating_sub(self.now.min(self.before)).max(0);
+        if age > budget && self.late.is_none() {
+            self.late = Some(Late {
+                since_ms: now_ms,
+                least: raw,
+                count: 0,
+                of: 0,
+            });
+        }
+        let Some(l) = &mut self.late else {
+            return (age, false);
+        };
+        l.of += 1;
+        if age > budget {
+            l.count += 1;
+            l.least = l.least.min(raw);
+        }
+        if now_ms.saturating_sub(l.since_ms) < FLOOR_LATE_MS {
             return (age, false);
         }
-        let (since, least) = self.late.unwrap_or((now_ms, raw));
-        let least = least.min(raw);
-        if now_ms.saturating_sub(since) < FLOOR_LATE_MS {
-            self.late = Some((since, least));
+        let (least, most_late) = (l.least, l.count * 2 > l.of);
+        self.late = None;
+        if !most_late {
             return (age, false);
         }
         *self = Self::new(least, now_ms);
-        (raw.saturating_sub(least), true)
+        (raw.saturating_sub(least).max(0), true)
     }
 }
 

@@ -45,7 +45,7 @@ use super::port::{
 };
 use super::recv::{FrameQueue, LinkRx};
 use super::send::MediaFrame;
-use super::thin::Goes;
+use super::thin::{Goes, Signs};
 use super::types::{CallId, Class, LayerPolicy, MemberIx, ReceivedFrame, StreamId};
 use crate::mesh::budget::{LineReading, LINE_FULL_MS};
 use crate::mesh::pace::{Spread, VIDEO_FRESH_MS};
@@ -407,6 +407,7 @@ impl Call {
             shared,
             out_links: HashMap::new(),
             held: HashMap::new(),
+            signs: Signs::default(),
             left: VecDeque::new(),
             between: VecDeque::new(),
             links: HashMap::new(),
@@ -779,6 +780,8 @@ pub struct CallDriver {
     out_links: HashMap<LinkId, (HopLink, SharedMediaOut)>,
     /// Pieces of pictures that wait for room on their link.
     held: HashMap<LinkId, Held>,
+    /// Signs of life of the voices sent in reserve.
+    signs: Signs,
     /// Links that are gone, and whose they were: units still come for them.
     left: VecDeque<(LinkId, MemberIx)>,
     /// Units for members between two links.
@@ -1375,12 +1378,17 @@ impl CallDriver {
             let spare = of.is_some_and(|s| self.core.in_reserve(s, m));
             let hop = self.out_links.get_mut(&unit.link).map(|(hop, _)| hop);
             let goes = hop.zip(of).map(|(hop, of)| hop.sound(now, of, spare));
+            if let (true, Some(of), Some(goes)) = (spare, of, goes) {
+                for sign in self.signs.next(now, of, &unit, goes) {
+                    self.hand_over(now, &sign);
+                }
+            }
             // The tree is not told: it takes a drop for an uplink that has promised
             // too much, and throws out whole listeners, who then hear nothing of
             // this speaker to the end of the call. All a little thinner is better.
             match goes {
                 Some(Goes::Over) => return self.shared.bump("call_sound_over"),
-                Some(Goes::Spare) => return self.shared.bump("call_sound_spare"),
+                Some(Goes::Spare | Goes::Sign) => return self.shared.bump("call_sound_spare"),
                 Some(Goes::Out) | None => {}
             }
         }

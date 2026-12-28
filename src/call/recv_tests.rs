@@ -350,6 +350,34 @@ fn single_late_chunks_and_a_burst_after_a_break_do_not_move_the_floor() {
     assert_eq!(played, 20, "only what is within 400 ms");
 }
 
+/// Two full lines: most sounds come 600 ms after the quickest there were, and one in ten in
+/// time. Catches a floor that stays where it is for the one, and a listener who hears only
+/// that one for as long as it lasts (#1271); and one that falls back at each quick one.
+#[test]
+fn a_line_on_which_most_are_late_is_heard_though_some_are_not() {
+    let mut f = AgeFloor::new(30, 0);
+    let mut raised = 0;
+    let dropped = (1..1_000u64)
+        .filter(|i| {
+            let raw = if i % 10 == 0 {
+                300
+            } else {
+                600 + i64::try_from(i % 7).unwrap() * 10
+            };
+            let (age, up) = f.note(raw, i * 20, 400);
+            raised += u32::from(up);
+            age > 400
+        })
+        .count();
+    assert!(dropped <= 52, "{dropped} dropped: a second and a little");
+    assert_eq!(raised, 1);
+    // The line is quick again: from then on what is late by that measure is dropped.
+    for i in 1_000..1_100u64 {
+        assert!(f.note(30, i * 20, 400).0 <= 400);
+    }
+    assert!(f.note(600, 22_000, 400).0 > 400, "the floor is down again");
+}
+
 /// Catches one chunk whose stamp is two seconds ahead, in the middle of a call
 /// or as its first: every chunk in time after it read as two seconds late, and
 /// the stream was silent until its key changed (R27 AGE of the call model).
