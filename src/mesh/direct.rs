@@ -33,7 +33,9 @@
 //!   waits for the retry. The predicate is asked again before every retry.
 //! - **D6** leviculum's background re-proposal is off; this core owns every
 //!   proposal (a host fact; nothing to do here).
-//! - **D7** A request on an unattributed link is rejected at once. A `Yes` is
+//! - **D7** A request on an unattributed link is answered "not yet" at once: on
+//!   a slow device it comes before this end knows whose link it is, and once it
+//!   does it proposes itself (#1240). A `Yes` is
 //!   accepted; anything else is held up to `standing_wait_ms`, asked again
 //!   every `standing_poll_ms` and on every standing change. At the deadline it
 //!   is answered [`Verdict::NotYet`], for a `No` as for a `Waiting`: nobody
@@ -64,7 +66,7 @@
 //! Every call returns exactly one [`DirectAction::WakeAt`] for the earliest
 //! pending timer, and none when nothing is pending.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use super::link::LinkHandle;
 use crate::store_port::{MayShow, PeerRef, PortError};
@@ -647,6 +649,8 @@ pub struct DirectLinks {
     peers: BTreeMap<PeerRef, Peer>,
     links: HashMap<LinkHandle, Link>,
     held: HashMap<LinkHandle, Held>,
+    /// Links not attributed here yet whose far end has proposed, oldest first.
+    early: VecDeque<LinkHandle>,
     rng: u64,
     seq: u64,
     now: u64,
@@ -673,6 +677,7 @@ impl DirectLinks {
             peers: BTreeMap::new(),
             links: HashMap::new(),
             held: HashMap::new(),
+            early: VecDeque::new(),
             rng,
             seq: 0,
             now: 0,
@@ -943,6 +948,9 @@ impl DirectLinks {
             });
             return;
         }
+        let before = self.early.len();
+        self.early.retain(|l| *l != link);
+        let early = self.early.len() < before;
         self.links.insert(
             link,
             Link {
@@ -956,12 +964,17 @@ impl DirectLinks {
                 },
                 guard_until: None,
                 escalation: false,
-                asked: false,
+                asked: early,
                 proposed_at: None,
             },
         );
+        let now = self.now;
         if let Some(p) = self.peers.get_mut(peer) {
             p.links.push(link);
+            if early {
+                p.requested_at = Some(now);
+                p.said_not_yet = true;
+            }
         }
         // Why a link is or is not proposed on is counted, never silent.
         out.push(DirectAction::Count {
@@ -983,7 +996,7 @@ impl DirectLinks {
             }
             return;
         }
-        if is_forwarded(path) {
+        if self.movable(link) {
             match self.phase_of(peer) {
                 Some(Phase::Idle) => self.begin(peer, false, out),
                 // The peer is back on a new link: its network may have
@@ -1174,6 +1187,7 @@ impl DirectLinks {
 
     fn closed(&mut self, link: LinkHandle, out: &mut Vec<DirectAction>) {
         self.held.remove(&link);
+        self.early.retain(|l| *l != link);
         let Some(l) = self.links.remove(&link) else {
             return;
         };
@@ -1246,9 +1260,15 @@ impl DirectLinks {
             out.push(DirectAction::Count {
                 token: REQUEST_UNATTRIBUTED,
             });
+            if !self.early.contains(&link) {
+                if self.early.len() >= self.cfg.max_held_requests {
+                    self.early.pop_front();
+                }
+                self.early.push_back(link);
+            }
             out.push(DirectAction::Answer {
                 link,
-                verdict: Verdict::Reject,
+                verdict: Verdict::NotYet,
                 why: Some(REQUEST_UNATTRIBUTED),
             });
             return;

@@ -716,6 +716,38 @@ fn who_said_not_yet_proposes_as_soon_as_its_person_accepts() {
     }
 }
 
+/// A proposal comes before the link is attributed here, as on a slow device (#1240).
+///
+/// Would catch: a "no" for it, which held the link at both ends for a minute; and a node that
+/// does not remember it and yields to the peer that waits.
+#[test]
+fn a_proposal_before_the_link_is_attributed_is_made_good_once_it_is() {
+    for path in [FWD, PathKind::Unknown] {
+        let mut d = DirectLinks::new(cfg());
+        let a = d.on(DirectEvent::Requested {
+            link: h(1),
+            now_ms: 100,
+        });
+        assert_eq!(answers(&a), vec![(h(1), Verdict::NotYet)]);
+        let a = d.on(attr(1, 1, false, path, 400));
+        assert_eq!(asks(&a), vec![peer(1)], "{path:?}: at once");
+        let a = d.on(answer(1, Standing::Yes, 405));
+        assert_eq!(proposes(&a), vec![h(1)], "{path:?}");
+    }
+    // One that closed meanwhile leaves nothing behind.
+    let mut d = DirectLinks::new(cfg());
+    d.on(DirectEvent::Requested {
+        link: h(1),
+        now_ms: 100,
+    });
+    d.on(DirectEvent::LinkClosed {
+        link: h(1),
+        now_ms: 200,
+    });
+    let a = d.on(attr(1, 1, false, FWD, 400));
+    assert!(asks(&a).is_empty(), "it yields as on any other link");
+}
+
 /// The other end of the same: whoever was told "not yet" proposes again at once where its own
 /// answer turns, for its transport has no cooldown either. A "no" of an older version leaves
 /// one.
@@ -837,13 +869,13 @@ fn escalation_is_handed_only_when_it_changes() {
 /// D7. Catches a core that holds a request on a link no one has attributed (it
 /// has no peer to ask about), or that accepts it.
 #[test]
-fn a_request_on_an_unattributed_link_is_rejected_at_once() {
+fn a_request_on_an_unattributed_link_is_answered_not_yet_at_once() {
     let mut d = DirectLinks::new(cfg());
     let a = d.on(DirectEvent::Requested {
         link: h(99),
         now_ms: 5,
     });
-    assert_eq!(answers(&a), vec![(h(99), Verdict::Reject)]);
+    assert_eq!(answers(&a), vec![(h(99), Verdict::NotYet)]);
     assert_eq!(count(&a, REQUEST_UNATTRIBUTED), 1);
     assert!(asks(&a).is_empty());
     assert_eq!(d.held_count(), 0);

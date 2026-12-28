@@ -2625,6 +2625,8 @@ async fn row_facts_pair(a_only: bool, row_facts: bool) -> (Spec, Spec, MeshHandl
     ca.wire.row_facts = row_facts;
     let mut cb = config(&b, lb, vec![]);
     cb.shaping = shaping_on();
+    // No bulk link comes up beside the shaped one.
+    (ca.wire.bulk_repl, cb.wire.bulk_repl) = (false, false);
     let ma = Mesh::start(ca).await.unwrap();
     let mb = Mesh::start(cb).await.unwrap();
     eventually("both ends shaped", || async {
@@ -2686,13 +2688,18 @@ async fn node_with_no_bulk_link_a_small_file_rides_shaped_and_a_row_over_64_kib_
         holds(&b, &small).await
     })
     .await;
-    eventually("the large one is refused by name", || async {
-        ma.refusal_totals()
-            .get("mesh_plane_refused_no_bulk_link")
-            .copied()
-            .unwrap_or(0)
-            >= 1
-    })
+    eventually_dumping(
+        "the large one is refused by name",
+        &[&ma, &mb],
+        &[&a, &b],
+        || async {
+            ma.refusal_totals()
+                .get("mesh_plane_refused_no_bulk_link")
+                .copied()
+                .unwrap_or(0)
+                >= 1
+        },
+    )
     .await;
     assert!(
         !holds(&b, &large).await,

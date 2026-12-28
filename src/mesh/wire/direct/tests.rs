@@ -277,13 +277,13 @@ async fn a_request_from_a_peer_with_standing_is_accepted_with_escalation_and_gua
     );
 }
 
-/// An unattributed link is refused at once, and nothing is shown.
+/// On an unattributed link the answer is "not yet" at once, and nothing is shown.
 #[tokio::test(start_paused = true)]
-async fn a_request_on_an_unattributed_link_is_refused_at_once() {
+async fn a_request_on_an_unattributed_link_is_answered_not_yet_at_once() {
     let r = rig(DirectConfig::default(), FWD);
     r.wire.link_event(requested(5));
     pass(10).await;
-    assert_eq!(r.calls(), vec!["answer 5 reject"]);
+    assert_eq!(r.calls(), vec!["answer 5 not_yet"]);
     assert_eq!(r.count("direct_request_unattributed"), 1);
 }
 
