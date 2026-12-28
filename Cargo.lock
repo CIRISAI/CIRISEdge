@@ -834,7 +834,7 @@ dependencies = [
 [[package]]
 name = "ciris-persist"
 version = "63.6.2"
-source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v63.6.2#ff89e5313cf8b53ee596c84814454e47bf5c9756"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=5a806bfac0ac6c68e3c77b80939d465eea97936d#5a806bfac0ac6c68e3c77b80939d465eea97936d"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5503,7 +5503,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand 2.5.0",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.2",
@@ -6299,7 +6299,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

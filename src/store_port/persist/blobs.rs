@@ -22,18 +22,18 @@ use ciris_persist::ask::blobs::{
     self as eb, BlobPlaneError, FileAddress, FileRow, MayServe as EngineMayServe, ParkRefusal,
     PutOutcome as EnginePut,
 };
-use ciris_persist::ask::chunks::Holders as EngineHolders;
+use ciris_persist::ask::chunks::{ChunkError, Holders as EngineHolders};
 use ciris_persist::ask::produce::{Pen, RoomVoice};
-use ciris_persist::engine::BackendDispatch;
+use ciris_persist::engine::piece_doors::{Begun, NotKept, Received, Wrote};
 use ciris_persist::federation::custody_ack::CustodyState;
 use ciris_persist::federation::edition2::emit::Draft;
 use ciris_persist::federation::edition2::produce::signer_pen;
-use ciris_persist::federation::{BlobError, BlobStorage};
+use ciris_persist::federation::BlobError;
 use ciris_persist::present::k5::{blob as kblob, copy as kcopy, planes as kplanes};
 
 use super::{
-    audience_error, port_error, unavailable, AdoptItem, AdoptOutcome, Arc, EngineRowId, PeerRef,
-    PersistStore, PortError, ReadAnswer, RefusalName, RowId, WaitKind, AUDIENCE_WAITING,
+    audience_error, port_error, AdoptItem, AdoptOutcome, Arc, EngineRowId, PeerRef, PersistStore,
+    PortError, ReadAnswer, RefusalName, RowId, WaitKind, AUDIENCE_WAITING,
 };
 use crate::store_port::{
     BlobId, BlobLink, BlobVerdict, BlobWait, BlobWriter, ChunkEntry, Holders, MayServe, OwnReceipt,
@@ -67,6 +67,9 @@ pub const BLOB_PARK_FULL: &str = "blob_park_full";
 pub const BLOB_NOT_THE_ADDRESS: &str = "blob_not_the_address";
 /// The store's own refusal: bytes over its inline cap.
 pub const BLOB_INLINE_EXCEEDED: &str = "blob_inline_size_exceeded";
+/// The file names this blob with another length than the one that came, or
+/// the blob is held here with another length: refused, nothing kept.
+pub const BLOB_OTHER_LENGTH: &str = "blob_other_length";
 /// The store served no: the row does not cite the blob, the row is
 /// withdrawn or recanted, or the peer is outside its audience.
 pub const BLOB_NOT_SERVED: &str = "blob_not_served";
@@ -312,6 +315,20 @@ pub fn adopt_outcome(o: &EnginePut) -> Result<AdoptOutcome, PortError> {
     })
 }
 
+/// Map a fault of the receive door: the store's own size refusal is named
+/// (at `begin_blob` before a byte, or from `put_file_bytes` after them), any
+/// other fault is `Unavailable`.
+pub fn receive_fault(e: &ChunkError) -> Result<AdoptOutcome, PortError> {
+    match e {
+        ChunkError::Store(BlobError::InlineSizeExceeded { .. }) => Ok(AdoptOutcome::Refused {
+            name: RefusalName::new(BLOB_INLINE_EXCEEDED),
+            retryable: false,
+        }),
+        ChunkError::Plane(p) => adopt_fault(p),
+        other => Err(chunks::chunk_error(other)),
+    }
+}
+
 /// Map a fault of `put_file_bytes`: the store's own size refusal is named,
 /// any other fault is `Unavailable`.
 pub fn adopt_fault(e: &BlobPlaneError) -> Result<AdoptOutcome, PortError> {
@@ -476,25 +493,10 @@ pub fn port_draft(d: &Draft) -> ReceiptDraft {
 
 // ---- the verbs -------------------------------------------------------------
 
-/// Run `$body` with the concrete backend as `$b`. The blob plane's calls are
-/// generic over the backend, so the facade's enum is matched once here.
-macro_rules! with_backend {
-    ($self:ident, $b:ident => $body:expr) => {
-        match $self.engine.backend() {
-            BackendDispatch::Sqlite(arc) => {
-                let $b = arc.as_ref();
-                $body
-            }
-            #[allow(unreachable_patterns)]
-            _ => unavailable("blob backend"),
-        }
-    };
-}
-
 impl PersistStore {
     /// The store's inline cap, as its backend states it.
     pub(super) fn inline_cap(&self) -> Result<usize, PortError> {
-        with_backend!(self, b => Ok(b.inline_bytes_cap()))
+        Ok(self.engine.inline_bytes_cap())
     }
 
     async fn file_row(&self, row: &RowId) -> Result<Option<FileRow>, PortError> {
@@ -516,12 +518,15 @@ impl PersistStore {
     }
 
     async fn blob_bytes(&self, sha: &[u8; 32]) -> Result<Option<Vec<u8>>, PortError> {
-        with_backend!(self, b => eb::get(b, sha).await.map_err(|e| plane_error(&e)))
+        self.engine.blob(sha).await.map_err(|e| plane_error(&e))
     }
 
     /// Which of `shas` the store holds bytes for, in order.
     async fn stored_has(&self, shas: &[[u8; 32]]) -> Result<Vec<bool>, PortError> {
-        with_backend!(self, b => eb::has(b, shas).await.map_err(|e| plane_error(&e)))
+        self.engine
+            .has_blobs(shas)
+            .await
+            .map_err(|e| plane_error(&e))
     }
 
     pub(super) async fn blob_plan_impl(&self, row: &RowId) -> Result<PlanStep, PortError> {
@@ -655,21 +660,86 @@ impl PersistStore {
         if items.len() > crate::store_port::MAX_ADOPT_ITEMS {
             return Err(PortError::Unavailable(BLOB_OVER_PORT_BOUND.to_owned()));
         }
-        if let Some((_, sid)) = self.chunked_row(row).await? {
-            return self.chunk_adopt(row, &sid, items).await;
-        }
         let mut out = Vec::with_capacity(items.len());
         for it in items {
-            let r = self
-                .engine
-                .put_file_bytes(&EngineRowId(row.0), &it.bytes)
-                .await;
-            out.push(match r {
-                Ok(o) => adopt_outcome(&o)?,
-                Err(e) => adopt_fault(&e)?,
-            });
+            out.push(self.receive_whole(row, it).await?);
         }
         Ok(out)
+    }
+
+    /// Keep one blob received for `row`, through the store's receive door
+    /// (persist `Engine::begin_blob`, CIRISPersist#1389). The store finds the
+    /// blob's place itself (the row's one blob, or a chunk at every position
+    /// the held manifest names its digest at) and hashes the bytes as they
+    /// pass, so nothing is read here to find a chunk's position. A manifest
+    /// does not go through that door: its id is its stream's address, and it
+    /// goes with its head to `put_file_manifest`.
+    async fn receive_whole(&self, row: &RowId, it: &AdoptItem) -> Result<AdoptOutcome, PortError> {
+        let er = EngineRowId(row.0);
+        let declared = it.bytes.len() as u64;
+        let begun = match self.engine.begin_blob(&er, &it.id.0, declared).await {
+            Ok(b) => b,
+            Err(e) => return receive_fault(&e),
+        };
+        let mut receiver = match begun {
+            Begun::Receiver(r) => r,
+            Begun::Here(v) => return self.received_outcome(row, &v).await,
+            Begun::Refused(NotKept::StreamAddress) => return self.manifest_adopt(row, it).await,
+            Begun::Refused(no) => return self.not_kept_outcome(row, no).await,
+        };
+        match receiver.write(&it.bytes).await {
+            Ok(Wrote::Taken { .. }) => {}
+            // The declared length is the bytes' own, so more cannot come.
+            Ok(Wrote::TooMany) => return Ok(AdoptOutcome::Mismatch),
+            Err(e) => {
+                // Nothing of the bytes is left; the fault is the store's.
+                let _ = receiver.abort().await;
+                return receive_fault(&e);
+            }
+        }
+        match receiver.finish().await {
+            Ok(v) => self.received_outcome(row, &v).await,
+            Err(e) => receive_fault(&e),
+        }
+    }
+
+    /// The receive door's verdict as the port's adopt outcome.
+    async fn received_outcome(&self, row: &RowId, v: &Received) -> Result<AdoptOutcome, PortError> {
+        match v {
+            Received::File(o) => adopt_outcome(o),
+            Received::Chunk(at) => Ok(chunks::chunks_outcome(at)),
+            Received::NotKept(no) => self.not_kept_outcome(row, *no).await,
+        }
+    }
+
+    /// Why the receive door keeps nothing, as the port's adopt outcome. A row
+    /// or a manifest not held yet is a wait, by this adapter's own time (the
+    /// door names none).
+    async fn not_kept_outcome(&self, row: &RowId, no: NotKept) -> Result<AdoptOutcome, PortError> {
+        let refused = |name: &str| AdoptOutcome::Refused {
+            name: RefusalName::new(name),
+            retryable: false,
+        };
+        Ok(match no {
+            NotKept::NoFileRow | NotKept::NoManifest => AdoptOutcome::Defer {
+                retry_after_ms: ROW_WAIT_RETRY_MS,
+            },
+            NotKept::Withdrawn => refused(crate::store_port::BLOB_CHUNK_WITHDRAWN),
+            // The file does not name the id: by the name each kind of file
+            // had for it before (read only here, on a refusal).
+            NotKept::NotNamed => {
+                if self.chunked_row(row).await?.is_some() {
+                    refused(crate::store_port::BLOB_CHUNK_NOT_THE_CHUNK)
+                } else {
+                    refused(BLOB_NOT_THE_ADDRESS)
+                }
+            }
+            NotKept::OtherLength => refused(BLOB_OTHER_LENGTH),
+            // The bytes are not the blob: the sender is struck.
+            NotKept::NotTheBlob => AdoptOutcome::Mismatch,
+            // A manifest is taken before the door is written to.
+            NotKept::StreamAddress => refused(crate::store_port::BLOB_MANIFEST_REFUSED),
+        })
     }
 
     pub(super) async fn read_plain_impl(
@@ -886,9 +956,10 @@ impl PersistStore {
         // their scope it waits, and nothing is ever cut (persist 63.1).
         let keys = self.reported_keys();
         ciris_persist::ask::own_copy::with_device_keys(keys, async {
-            with_backend!(self, b => eb::cut_if_withdrawn(b, &EngineRowId(row.0), &me)
+            self.engine
+                .cut_withdrawn_file_blob(&EngineRowId(row.0), &me)
                 .await
-                .map_err(|e| plane_error(&e)))
+                .map_err(|e| plane_error(&e))
         })
         .await
     }

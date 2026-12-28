@@ -179,6 +179,27 @@ fn chunk_outcome(o: &ChunkOutcome) -> AdoptOutcome {
     }
 }
 
+/// What the receive door did with a chunk at each position its manifest
+/// names it at, as one adopt outcome: kept when it is kept at every one,
+/// else the first position's answer that keeps nothing.
+pub(super) fn chunks_outcome(at: &[(u64, ChunkOutcome)]) -> AdoptOutcome {
+    let held =
+        |o: &ChunkOutcome| matches!(o, ChunkOutcome::Stored(_) | ChunkOutcome::AlreadyHeld(_));
+    if let Some((_, o)) = at.iter().find(|(_, o)| !held(o)) {
+        return chunk_outcome(o);
+    }
+    if at.iter().any(|(_, o)| matches!(o, ChunkOutcome::Stored(_))) {
+        AdoptOutcome::Admitted
+    } else if at.is_empty() {
+        // The door never answers no position; were it to, nothing is kept.
+        AdoptOutcome::Defer {
+            retry_after_ms: super::ROW_WAIT_RETRY_MS,
+        }
+    } else {
+        AdoptOutcome::AlreadyHeld
+    }
+}
+
 /// Whether `holdings` hold the blob at `kind`: the manifest, or the chunk at
 /// its position with the digest `sha`.
 fn held_at(holdings: Option<&Holdings>, kind: Kind, sha: &[u8; 32]) -> bool {
@@ -446,89 +467,26 @@ impl PersistStore {
         Ok(None)
     }
 
-    /// Keep blobs received for the chunked file `row`: the manifest with its
-    /// head first, then each chunk at every position the held manifest
-    /// names its digest at.
-    pub(super) async fn chunk_adopt(
+    /// Keep the manifest of the chunked file `row`, received as one blob with
+    /// its head ([`bundle`]): persist `Engine::put_file_manifest`, which
+    /// verifies both before it keeps either.
+    pub(super) async fn manifest_adopt(
         &self,
         row: &RowId,
-        sid: &str,
-        items: &[AdoptItem],
-    ) -> Result<Vec<AdoptOutcome>, PortError> {
-        let er = EngineRowId(row.0);
-        let addr = stream_address(sid);
-        // The held manifest's positions by digest, read once per call.
-        let mut positions: Option<Option<BTreeMap<[u8; 32], Vec<u64>>>> = None;
-        let mut out = Vec::with_capacity(items.len());
-        for it in items {
-            if Some(it.id.0) == addr {
-                out.push(match unbundle(&it.bytes) {
-                    None => AdoptOutcome::Refused {
-                        name: RefusalName::new(BLOB_BUNDLE_MALFORMED),
-                        retryable: false,
-                    },
-                    Some((manifest, head)) => {
-                        let o = self
-                            .engine
-                            .put_file_manifest(&er, manifest, &head)
-                            .await
-                            .map_err(|e| chunk_error(&e))?;
-                        // A manifest kept now names chunks: read them again.
-                        positions = None;
-                        manifest_outcome(&o)
-                    }
-                });
-                continue;
-            }
-            if positions.is_none() {
-                positions = Some(
-                    self.engine
-                        .file_chunks(&er, 0, CHUNKS_READ_MAX)
-                        .await
-                        .map_err(|e| chunk_error(&e))?
-                        .map(|list| {
-                            let mut m: BTreeMap<[u8; 32], Vec<u64>> = BTreeMap::new();
-                            for c in list {
-                                m.entry(c.sha256).or_default().push(c.seq);
-                            }
-                            m
-                        }),
-                );
-            }
-            let seqs = match positions.as_ref().and_then(Option::as_ref) {
-                // No manifest held yet: a wait.
-                None => {
-                    out.push(AdoptOutcome::Defer {
-                        retry_after_ms: super::ROW_WAIT_RETRY_MS,
-                    });
-                    continue;
-                }
-                Some(m) => m.get(&it.id.0).cloned().unwrap_or_default(),
-            };
-            if seqs.is_empty() {
-                // The held manifest does not name it: not this file's chunk.
-                out.push(AdoptOutcome::Refused {
-                    name: RefusalName::new(BLOB_CHUNK_NOT_THE_CHUNK),
-                    retryable: false,
-                });
-                continue;
-            }
-            // A digest the manifest names at several positions (a repeated
-            // chunk) is kept at each; the first answer stands for the item.
-            let mut first = None;
-            for seq in seqs {
-                let o = self
-                    .engine
-                    .put_file_chunk(&er, seq, &it.bytes)
-                    .await
-                    .map_err(|e| chunk_error(&e))?;
-                first.get_or_insert(chunk_outcome(&o));
-            }
-            out.push(first.unwrap_or(AdoptOutcome::Defer {
-                retry_after_ms: super::ROW_WAIT_RETRY_MS,
-            }));
-        }
-        Ok(out)
+        it: &AdoptItem,
+    ) -> Result<AdoptOutcome, PortError> {
+        let Some((manifest, head)) = unbundle(&it.bytes) else {
+            return Ok(AdoptOutcome::Refused {
+                name: RefusalName::new(BLOB_BUNDLE_MALFORMED),
+                retryable: false,
+            });
+        };
+        let o = self
+            .engine
+            .put_file_manifest(&EngineRowId(row.0), manifest, &head)
+            .await
+            .map_err(|e| chunk_error(&e))?;
+        Ok(manifest_outcome(&o))
     }
 
     /// The Kernel's gate over a blob of a chunked file at its place

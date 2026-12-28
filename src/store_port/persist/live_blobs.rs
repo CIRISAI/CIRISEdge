@@ -620,19 +620,13 @@ async fn store_port_live_blobs_a_withdrawn_file_is_kept_by_its_signer_and_cut_fo
         use base64::Engine as _;
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(o.kid)
     };
-    let cut = match s.engine.backend() {
-        ciris_persist::engine::BackendDispatch::Sqlite(b) => {
-            // Under the reported keys, as the port's own cut runs.
-            ciris_persist::ask::own_copy::with_device_keys(
-                Some(std::collections::BTreeSet::new()),
-                ciris_persist::ask::blobs::cut_if_withdrawn(b.as_ref(), &row_engine(&row), &other),
-            )
-            .await
-            .expect("the cut")
-        }
-        #[allow(unreachable_patterns)]
-        _ => panic!("sqlite backend"),
-    };
+    // Under the reported keys, as the port's own cut runs.
+    let cut = ciris_persist::ask::own_copy::with_device_keys(
+        Some(std::collections::BTreeSet::new()),
+        s.engine.cut_withdrawn_file_blob(&row_engine(&row), &other),
+    )
+    .await
+    .expect("the cut");
     assert!(
         cut,
         "a node that did not sign the file cuts its withdrawn bytes"
