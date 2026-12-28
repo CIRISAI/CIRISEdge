@@ -216,7 +216,10 @@ pub(super) fn link_closed(
     if let Some(h) = peer.and_then(|p| heir_by_peer(sh, link, p)) {
         sh.lock().superseded.record(link, h);
         sh.rec.count(TOKEN_SUPERSEDED, Scope::Link(link));
-        sh.anchors.on_superseded(link, h);
+        if sh.anchors.on_superseded(link, h) {
+            // The person's rows were still to be asked for.
+            sh.spawn(super::code_owner_rows(Arc::clone(sh), h));
+        }
     }
     for (id, left) in door_left {
         match left {

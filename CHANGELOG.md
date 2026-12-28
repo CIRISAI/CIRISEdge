@@ -2,6 +2,37 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.10.1
+
+### Fixed
+- **A line that stands still for a moment no longer makes the picture small for half a minute** (#1273). Wi-Fi
+  stops for a few tenths of a second now and then, and what was held up comes one after the other then. The
+  reports of those, each of them late, were read as a queue that stays: the encoder was told to send less, by as
+  much as it had just sent, and "no limit" came back 15 to 39 seconds later. Now the last report from before
+  counts as well, what waits while nothing is heard of the far end is no queue, and after a silence with nothing
+  behind it the budget is what it was before. A line that is full is handled as in 47.10.0.
+- **An announced node no longer tells everybody whose it is** (#1275, since 47.2.3). Where its owner binding is not
+  public it answers `OWNER_ROWS` only to who shows that they know the person, to the person's own nodes, and to
+  whom the person added or accepted. Everybody else hears what a node without an owner says. A dial by contact
+  code shows it by itself: the question carries a digest that names nobody. An app before this release does not,
+  and cannot add the owner of such a node by code.
+- **Two who add each other at the same moment** (#1275): where both nodes dialled at once and one link was folded
+  into the other, the question for the person's rows was lost, one time in eight on the bench, and the person
+  could not be added until the next try. It is asked on the link that stays. And two dials to one node, as an app
+  makes them when it adds somebody, each began their own exchange. They refused each other's parts, began anew
+  until the budget of a minute was spent, and gave up for good: whoever added was told that it is done, and the
+  other never saw it. There is one exchange with each node at a time now, a part that is refused for the moment is
+  asked for again and not all of it, and it is tried on, ever more seldom, for as long as the link is up.
+- **A person who has a contact can be added by others.** A node hands over the newest rows of its person's that are
+  for everybody or for the person's own nodes. Before it was the newest of all, and of no use to who asked as soon
+  as the person had added somebody: only the first contact of a private person came about by code.
+- **A second link that comes up while somebody is being added no longer ends it** (#1277). The parts of a node's own
+  rows went over two links then, and were put together by link: never whole, and each was answered with yes. They
+  are put together by who sends them.
+
+### Added
+- `MeshHandle::set_announced`: a node can be announced, or no more, while it runs.
+
 ## 47.10.0
 
 ### Fixed
