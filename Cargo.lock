@@ -559,7 +559,7 @@ dependencies = [
 [[package]]
 name = "ciris-crypto"
 version = "27.4.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?rev=068d060c5721750357b113c4c3dcd35d0f76cf4d#068d060c5721750357b113c4c3dcd35d0f76cf4d"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.4.0#1abdcbd7c60a72f169d4a8c034bca133289f4090"
 dependencies = [
  "aes-gcm 0.10.3",
  "chacha20poly1305 0.10.1",
@@ -634,7 +634,7 @@ source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.12.3#ae00a7c6
 [[package]]
 name = "ciris-keyring"
 version = "27.4.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?rev=068d060c5721750357b113c4c3dcd35d0f76cf4d#068d060c5721750357b113c4c3dcd35d0f76cf4d"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.4.0#1abdcbd7c60a72f169d4a8c034bca133289f4090"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
@@ -670,7 +670,7 @@ dependencies = [
 [[package]]
 name = "ciris-persist"
 version = "63.8.0"
-source = "git+https://github.com/CIRISAI/CIRISPersist?rev=eda81c26debfc1ec9f8e5693458d99e67194bd2f#eda81c26debfc1ec9f8e5693458d99e67194bd2f"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=0929c08924cb12bb009a3b25126709a9157cba6d#0929c08924cb12bb009a3b25126709a9157cba6d"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -706,7 +706,7 @@ dependencies = [
 [[package]]
 name = "ciris-verify-core"
 version = "27.4.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?rev=068d060c5721750357b113c4c3dcd35d0f76cf4d#068d060c5721750357b113c4c3dcd35d0f76cf4d"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.4.0#1abdcbd7c60a72f169d4a8c034bca133289f4090"
 dependencies = [
  "android_system_properties",
  "base64 0.21.7",
@@ -1340,7 +1340,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1488,7 +1488,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2477,7 +2477,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3215,7 +3215,7 @@ dependencies = [
  "mio",
  "nix 0.31.3",
  "serialport",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3312,7 +3312,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4021,7 +4021,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4444,7 +4444,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5016,10 +5016,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5794,7 +5794,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

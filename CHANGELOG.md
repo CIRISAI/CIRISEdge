@@ -9,14 +9,21 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   taken from whoever spoke last in the common beat of 20 ms: a listener had one voice at half for half a minute,
   and the others whole. It is taken from the one of whom the most went lately, and first from the copies that a
   source in reserve sends; a voice that arrives with gaps, over another full line, loses no more. Four voices over
-  one line of 2 Mbit/s, calls of a minute each: the weakest of twelve directions has 98 % in every call, against
-  80 to 98 % before; at 1.5 Mbit/s 92 % of all sound arrives, against 88 %. New counter: `call_sound_spare`.
+  one line, at thirty widths from 1.3 to 2.5 Mbit/s: the weakest of twelve directions has 93 % of its sounds on
+  average, against 84 %. New counter: `call_sound_spare`.
+- **A voice that comes over two full lines is heard** (#1271). What came more than 400 ms after the quickest sound
+  of late was thrown away as too old, and that measure moved only where every sound was late. With one in time now
+  and then it stayed, and only that one was heard: 6 of 150 in three seconds. It goes by the most of what comes
+  now. Four people over six narrow lines in 300 layouts: 47.10.1 loses somebody a speaker in 59 of them, and this in none.
 - **A call finds out in seconds that its direct path is gone** (#1276). Where a phone changes its network in the
   middle of a call, the others dialled again over the dead path, and gave it up after fifteen seconds of silence.
   A call's link on a direct path that hears nothing for 1.5 s, or closes, has the peer asked something on the link
   between the two nodes now: what is not confirmed there ends the path, and the call goes on over the relay. In the
   test net 1.5 to 2.5 s without sound, against 11 to 14 s. Counters: `mesh_media_path_asked`,
   `mesh_media_dial_path_gone`. The device that changes its network says so itself: `network_changed()`.
+- **A proposal for a direct path that comes too early costs no minute** (#1240). On a slow device it can arrive before
+  the link is attributed there. It was refused for good; it is answered "not yet" now, and that device proposes
+  itself as soon as it knows whose link it is.
 - **Two who add each other have a direct path right after the second one did** (#1274). The first one's proposal
   was refused, and the refusal held the link for a minute at both ends. A request that is not answered yes is
   answered "not yet", for a no as for a wait, and whoever gave that answer proposes at once when its own turns. The
