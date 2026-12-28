@@ -9,6 +9,25 @@ or an identity for a time, vouching for a trusted neighbour, the receiver's say,
 its uplink rate). Edge left room for those and built none of them. Entry 4 says where Edge waits
 for one of them.
 
+## Held against `0.36.0+ciris.4`
+
+Edge is still pinned to `ciris.3`. The fork's `main` was built against `ciris.4` once, with no line
+changed, as leviculum's page for Edge says: it compiles, and 1,017 of its link, stream, call and
+transport tests pass (the one that fails is a sound test that fails as often on `ciris.3` when the
+machine is busy).
+
+- **Entry 3 is mended there** (a node whose rate is taken away passes on for others again). Edge
+  keeps its 10 Gbit/s in place of "no rate" until the pin moves, and drops it then.
+- **Limits for each neighbour and the block of an address or an identity have arrived.** Edge has
+  built none of its own. With the pin, Edge will count `NodeEvent::PeerBlocked`; whom Edge itself
+  has blocked is a question for its host first.
+- **Entry 7 stands, measured again:** the file on the same link under 8 Mbit/s, half of the
+  pictures within 46 ms and the longest 62 ms (46 and 60 on `ciris.3`). The other seven cases are
+  within 3 ms of the table below, but for the longest of "alone, no rate" (16 ms, 8 before) and of
+  "shaped: file on the same link, no rate" (10 ms, 23 before): one picture each in 1,500.
+- Entries 1, 2, 4, 5 and 6 are as they were. Leviculum's page names entry 4 as missing ("this one
+  is a contact").
+
 ## 1. A host key, or a host seal, for bulk packets
 
 **Missing.** A stream's packets are sealed with Reticulum's link key alone (`BulkCipher` from the
