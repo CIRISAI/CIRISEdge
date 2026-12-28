@@ -69,6 +69,9 @@ pub const FLOOR_WINDOW_MS: u64 = 10_000;
 /// Where more than half of what came of a stream in this time was late, its line
 /// has become slower, and the floor goes up to where they are.
 pub const FLOOR_LATE_MS: u64 = 1_000;
+/// Where more than one in so many chunks of [`FLOOR_LATE_MS`] is late, it is the line and
+/// not the chunk.
+pub const FLOOR_LATE_SHARE: u32 = 5;
 /// How long all chunks are quicker than the floor before it goes down to them.
 pub const FLOOR_QUICK_MS: u64 = 200;
 /// Count: a stream's floor went up, for its line has become slower.
@@ -742,9 +745,11 @@ impl AgeFloor {
     /// Note a chunk's delay. Its age over the floor, and whether the floor went
     /// up for it: a line that is slower from one moment on made most chunks
     /// late, and the call was silent for as long as it stayed so
-    /// (CIRISEdge#1244). It goes up where more than half of a second's chunks
-    /// were late, and not only where all were: over two full lines now and then
-    /// one came in time, the floor stayed, and 6 of 150 were heard (#1271).
+    /// (CIRISEdge#1244). It goes up where more than one in [`FLOOR_LATE_SHARE`] of
+    /// a second's chunks was late, and not only where all were: over two full lines
+    /// now and then one came in time, the floor stayed, and 6 of 150 were heard
+    /// (#1271). Where it took more than half, up to half of a voice was thrown away
+    /// for as long as the line stayed so.
     ///
     /// It goes down where all were quicker for a while. One chunk among others
     /// moves nothing, late or quick, nor does one whose stamp is ahead (R27,
@@ -792,9 +797,9 @@ impl AgeFloor {
         if now_ms.saturating_sub(l.since_ms) < FLOOR_LATE_MS {
             return (age, false);
         }
-        let (least, most_late) = (l.least, l.count * 2 > l.of);
+        let (least, many_late) = (l.least, l.count * FLOOR_LATE_SHARE > l.of);
         self.late = None;
-        if !most_late {
+        if !many_late {
             return (age, false);
         }
         *self = Self::new(least, now_ms);
