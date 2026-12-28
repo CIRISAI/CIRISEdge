@@ -66,8 +66,8 @@
 //!    returned `PaceOut` as in step 6. Seal and send only what a `PaceOut::Send`
 //!    carries, in the order it arrives.
 //! 5. The 100 ms observe tick (`OBSERVE_EVERY_MS`), and once at start:
-//!    `if let Some(l) = pacers.on_tick(now_ms, layer.egress_age_ms()) {
-//!    layer.set_egress(l.rate_bps, l.floor_bps, l.media_age_bound_ms) }`.
+//!    `pacers.on_tick(now_ms, layer.egress_age_ms())`. The links' pacers set
+//!    no rate at the layer: the node has one setter for that.
 //! 6. After every offer, every tick and every timer wake: `let p =
 //!    pacers.poll(now_ms)`; for each `PaceOut::Send(q)` seal and send `q.bytes`
 //!    on `q.link` by `q.lane` and release `q.ticket`; for each `PaceOut::Drop
@@ -82,18 +82,17 @@
 //! **Tokens added:** `mesh_pacer_link_unknown`, `mesh_pacer_links_full`.
 //! **Left to the runtime:** the node-wide `egress_age_ms` reading is fed to
 //! EVERY link's pacer (the layer has one reading, not one per link), so two
-//! links on one uplink both cut when it backs up; the levers it pushes are the
-//! sum over links (see [`LinkPacers::on_tick`]).
+//! links on one uplink both cut when it backs up (see
+//! [`LinkPacers::on_tick`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::mesh::budget::{BudgetCore, Class};
+use crate::mesh::budget::Class;
 use crate::mesh::frame::{EncodeError, Frame};
 use crate::mesh::link::{LinkHandle, LinkProfile};
 use crate::mesh::pace::{
-    Lane, PaceOut, Pacer, Queued, DATAGRAM_SEQ, EGRESS_MIN_RATE_BPS, EGRESS_PACE_OVER_BUDGET,
-    LINK_TOKEN, PACKET_HEADER, SEAL_OVERHEAD, VIDEO_STALE_MS,
+    Lane, PaceOut, Pacer, Queued, DATAGRAM_SEQ, LINK_TOKEN, PACKET_HEADER, SEAL_OVERHEAD,
 };
 
 /// Most links paced at once.
@@ -210,18 +209,6 @@ pub fn claim_of(profile: &LinkProfile, cfg: &PacerConfig) -> Option<f64> {
     (c.is_finite() && c > 0.0).then_some(c)
 }
 
-/// The levers for the layer's egress scheduler, as `LinkLayer::set_egress`
-/// takes them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Levers {
-    /// The pacing rate; `None` is unpaced.
-    pub rate_bps: Option<u64>,
-    /// The bulk floor.
-    pub floor_bps: u64,
-    /// The age past which a queued media datagram is dropped (ms).
-    pub media_age_bound_ms: u64,
-}
-
 /// What [`LinkPacers::poll`] decided.
 #[derive(Debug, Default, PartialEq)]
 pub struct Polled {
@@ -254,7 +241,6 @@ struct LinkPacer {
 pub struct LinkPacers {
     cfg: PacerConfig,
     links: HashMap<LinkHandle, LinkPacer>,
-    pushed: Option<Levers>,
     stats: PacerStats,
 }
 
@@ -265,7 +251,6 @@ impl LinkPacers {
         Self {
             cfg,
             links: HashMap::new(),
-            pushed: None,
             stats: PacerStats::default(),
         }
     }
@@ -381,47 +366,12 @@ impl LinkPacers {
     }
 
     /// The 100 ms tick: feed the layer's egress reading to every link's
-    /// pacer and return the levers to push when they changed since the last
-    /// push (the first call always returns them).
-    ///
-    /// The levers are the sum over links: each link's pacing rate is its
-    /// budget times [`EGRESS_PACE_OVER_BUDGET`] (a claimed carrier: no more
-    /// than its claim), its floor is the budget's floor. If any link has no
-    /// rate in force the node is unpaced (`rate_bps: None`): one unbounded
-    /// link makes the node-wide scheduler unbounded.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // bits/s
-    pub fn on_tick(&mut self, now_ms: u64, egress_age_ms: Option<u64>) -> Option<Levers> {
+    /// pacer. A link's budget paces what this node hands that link's Channel
+    /// and datagrams; it sets nothing at the layer.
+    pub fn on_tick(&mut self, now_ms: u64, egress_age_ms: Option<u64>) {
         for lp in self.links.values_mut() {
             lp.pacer.observe(now_ms, egress_age_ms);
         }
-        let mut rate = 0.0_f64;
-        let mut floor = 0.0_f64;
-        let mut unpaced = self.links.is_empty();
-        for lp in self.links.values() {
-            match lp.pacer.rate_bps() {
-                None => unpaced = true,
-                Some(r) => {
-                    let paced = r * EGRESS_PACE_OVER_BUDGET;
-                    let paced = lp.pacer.budget().ceiling().map_or(paced, |c| paced.min(c));
-                    rate += paced;
-                    floor += BudgetCore::floor_of(r);
-                }
-            }
-        }
-        let levers = Levers {
-            rate_bps: if unpaced {
-                None
-            } else {
-                Some((rate.round() as u64).max(EGRESS_MIN_RATE_BPS))
-            },
-            floor_bps: floor.round() as u64,
-            media_age_bound_ms: VIDEO_STALE_MS,
-        };
-        if self.pushed == Some(levers) {
-            return None;
-        }
-        self.pushed = Some(levers);
-        Some(levers)
     }
 
     /// The rate in force on a link (bits/s).
@@ -506,8 +456,7 @@ mod tests {
         p.on_link_up(0, L1, prof(None)).unwrap();
         assert_eq!(p.rate_bps(L1), None, "measured, not claimed");
         // A reading over the bound brings the link's own budget into force.
-        let t = p.on_tick(250, Some(1_000));
-        assert!(t.is_some());
+        p.on_tick(250, Some(1_000));
         let r = p.rate_bps(L1).expect("its own measurement");
         assert!(r > 0.0, "never zero");
     }
@@ -746,31 +695,5 @@ mod tests {
         p.on_tick(250, Some(1_000));
         assert!(p.rate_bps(L1).is_some());
         assert!(p.rate_bps(L2).is_some());
-    }
-
-    /// The levers: unpaced with no links or any link without a rate; the sum
-    /// of per-link rates otherwise, a claimed link no more than its claim;
-    /// returned once per change.
-    #[test]
-    fn the_levers_are_the_sum_and_are_pushed_once_per_change() {
-        let mut p = LinkPacers::new(exact());
-        let first = p.on_tick(0, None).expect("the first call returns them");
-        assert_eq!(first.rate_bps, None, "no links: unpaced");
-        assert_eq!(first.media_age_bound_ms, VIDEO_STALE_MS);
-        assert_eq!(p.on_tick(100, None), None, "nothing changed");
-        p.on_link_up(100, L1, prof(Some(100_000))).unwrap();
-        // One claimed link: min(R x 2, claim) = the claim.
-        let l = p.on_tick(200, None).expect("changed");
-        assert_eq!(l.rate_bps, Some(100_000));
-        assert_eq!(l.floor_bps, 10_000_u64, "floor of 100 kbit/s");
-        assert_eq!(p.on_tick(300, None), None);
-        // A second link with no rate in force: the node is unpaced.
-        p.on_link_up(300, L2, prof(None)).unwrap();
-        let l = p.on_tick(400, None).expect("changed");
-        assert_eq!(l.rate_bps, None);
-        // Both claimed: the sum.
-        p.on_path_changed(500, L2, prof(Some(50_000)));
-        let l = p.on_tick(500, None).expect("changed");
-        assert_eq!(l.rate_bps, Some(150_000));
     }
 }

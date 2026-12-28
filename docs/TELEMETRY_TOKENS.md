@@ -924,6 +924,16 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_stream_carrier_failed` | `src/mesh/streams.rs` |
 | `mesh_stream_cut_short` | `src/mesh/streams.rs` |
 | `mesh_stream_failed` | `src/mesh/streams.rs` |
+| `mesh_stream_frame_alone` | `src/mesh/streams/frames.rs` |
+| `mesh_stream_frame_cut` | `src/mesh/node/streams.rs` |
+| `mesh_stream_frame_in` | `src/mesh/streams/frames.rs` |
+| `mesh_stream_frame_kind` | `src/mesh/node/streams.rs` |
+| `mesh_stream_frame_length` | `src/mesh/streams/frames.rs` |
+| `mesh_stream_frame_lost` | `src/mesh/streams/frames.rs` |
+| `mesh_stream_frame_out` | `src/mesh/streams/frames.rs` |
+| `mesh_stream_frames_full` | `src/mesh/streams/frames.rs` |
+| `mesh_stream_frames_idle_end` | `src/mesh/streams/frames.rs` |
+| `mesh_stream_frames_opened` | `src/mesh/streams/frames.rs` |
 | `mesh_stream_given_up` | `src/mesh/streams.rs` |
 | `mesh_stream_in_no_reader` | `src/mesh/streams.rs` |
 | `mesh_stream_in_not_ready` | `src/mesh/streams.rs` |
@@ -931,6 +941,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_stream_late` | `src/mesh/streams.rs` |
 | `mesh_stream_link_closed` | `src/mesh/streams.rs` |
 | `mesh_stream_not_ready` | `src/mesh/streams.rs` |
+| `mesh_stream_not_said` | `src/mesh/streams.rs` |
 | `mesh_stream_pieces_past_end` | `src/mesh/node/streams.rs` |
 | `mesh_stream_refused_by_peer` | `src/mesh/streams.rs` |
 | `mesh_stream_seal_refused` | `src/mesh/streams.rs` |
@@ -944,6 +955,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_telemetry_events_dropped` | `src/mesh/gauge.rs` |
 | `mesh_telemetry_scope_folded` | `src/mesh/gauge.rs` |
 | `mesh_unheard_of` | `src/mesh/wire/pacer.rs` |
+| `mesh_uplink_rate_set` | `src/mesh/node.rs` |
 | `mesh_want` | `src/mesh/frame.rs` |
 | `mesh_want_after_wait` | `src/mesh/replicate.rs` |
 | `mesh_want_ids_received` | `src/mesh/replicate.rs` |
@@ -1202,4 +1214,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1193 tokens.
+1205 tokens.

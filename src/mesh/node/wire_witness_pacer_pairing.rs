@@ -295,25 +295,17 @@ fn link_rates(m: &MeshHandle) -> Vec<f64> {
     links.iter().filter_map(|l| g.rate_bps(*l)).collect()
 }
 
-/// What the node-wide push must be for those per-link rates: each link at
-/// `min(R x 2, claim)`, summed; the floor of each summed; the media bound.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn expected_push(rates: &[f64]) -> (Option<u64>, u64, u64) {
-    let rate: f64 = rates.iter().map(|r| (r * 2.0).min(90_000.0)).sum();
-    let floor: f64 = rates.iter().map(|r| (r * 0.10).max(8_000.0)).sum();
-    (Some(rate.round() as u64), floor.round() as u64, 800)
-}
-
-/// Would catch a claimed carrier that is not held to its claim, or a link
-/// with no claim that is held before it has been measured. A link whose layer
-/// reports 100 kbit/s is paced at no more than 0.9 of it, however the
-/// reading falls, with its floor and media bound pushed; a link whose layer
-/// reports no rate is left unpaced (never zero, never held), its rows cross
-/// at once with no pacer drop, and its own budget comes into force only when
-/// a reading over the bound is measured.
+/// Would catch a claimed carrier that is not held to its claim, a link with
+/// no claim that is held before it has been measured, and a link's pacer that
+/// sets a rate at the layer. A link whose layer reports 100 kbit/s is paced at
+/// no more than 0.9 of it, however the reading falls; a link whose layer
+/// reports no rate is left unpaced (never zero, never held), its rows cross at
+/// once with no pacer drop, and its own budget comes into force only when a
+/// reading over the bound is measured. None of that reaches the layer: the
+/// node's rate has one setter, and these nodes were told no uplink and run no
+/// pacer task.
 #[tokio::test]
-async fn node_a_claimed_link_is_paced_under_its_claim_and_an_unclaimed_one_is_not_held_before_measurement(
-) {
+async fn node_a_claimed_link_is_paced_under_its_claim_and_no_links_pacer_sets_the_layers_rate() {
     let net = MemNet::new(71);
     let (a, b) = (paired(&net, "a", 0xa1), paired(&net, "b", 0xb2));
     know(&a, &b);
@@ -329,34 +321,17 @@ async fn node_a_claimed_link_is_paced_under_its_claim_and_an_unclaimed_one_is_no
     })
     .await;
 
-    // The claimed end. Each link's own pacer holds its rate at or under 0.9 of
-    // that link's 100 kbit/s claim; the one node-wide `set_egress` is the SUM
-    // over links (both nodes may dial for a moment, so there can be two), with
-    // the floors summed and the media bound alone. Both are asserted, each
-    // against its own bound.
-    eventually(
-        "each of a's links is paced under its claim and the node-wide push is their sum",
-        || async {
-            let rates = link_rates(&ma);
-            !rates.is_empty()
-                && rates.iter().all(|r| *r >= 1.0 && *r <= 90_000.0 + 1e-6)
-                && pa.last() == Some(expected_push(&rates))
-        },
-    )
+    // The claimed end: each link's own pacer holds its rate at or under 0.9
+    // of that link's 100 kbit/s claim.
+    eventually("each of a's links is paced under its claim", || async {
+        let rates = link_rates(&ma);
+        !rates.is_empty() && rates.iter().all(|r| *r >= 1.0 && *r <= 90_000.0 + 1e-6)
+    })
     .await;
-    let (rate, floor, bound) = pa.last().unwrap();
-    assert!(rate.is_some_and(|r| r >= 1), "never zero");
-    assert_eq!(floor % 9_000, 0, "the floors are summed, 9,000 a link");
-    assert_eq!(bound, 800, "the media age bound");
 
     // The unclaimed end: unpaced, never zero, nothing held. Rows cross both
     // ways at once and no pacer drop is counted.
-    eventually("b has pushed its levers", || async { pb.last().is_some() }).await;
-    assert!(
-        pb.all().iter().all(|(r, _, _)| r.is_none()),
-        "no claim and no measurement: unpaced, not zero: {:?}",
-        pb.all()
-    );
+    assert!(link_rates(&mb).is_empty(), "no claim and no measurement");
     put(&a, &ma, b"row-from-a").await;
     put(&b, &mb, b"row-from-b").await;
     eventually("rows cross both ways", || async {
@@ -372,9 +347,9 @@ async fn node_a_claimed_link_is_paced_under_its_claim_and_an_unclaimed_one_is_no
     // (never zero); the claimed link stays under its claim whatever it reads.
     pb.age.store(1_000, Ordering::SeqCst);
     pa.age.store(1_000, Ordering::SeqCst);
-    eventually("b's own measurement paces it", || async {
-        pb.last()
-            .is_some_and(|(rate, _, _)| rate.is_some_and(|r| r >= 64_000))
+    eventually("b's own measurement paces its link", || async {
+        let rates = link_rates(&mb);
+        !rates.is_empty() && rates.iter().all(|r| *r >= 64_000.0)
     })
     .await;
     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -383,16 +358,118 @@ async fn node_a_claimed_link_is_paced_under_its_claim_and_an_unclaimed_one_is_no
         rates.iter().all(|r| *r <= 90_000.0 + 1e-6),
         "no link of a rises above its claim, whatever it reads: {rates:?}"
     );
+    // And through all of it nothing was set at either layer.
+    assert!(pa.all().is_empty(), "{:?}", pa.all());
+    assert!(pb.all().is_empty(), "{:?}", pb.all());
+    assert_eq!(total_of(&ma, crate::mesh::node::TOKEN_UPLINK_RATE_SET), 0);
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+fn total_of(m: &MeshHandle, token: &str) -> u64 {
+    m.metrics_totals().get(token).copied().unwrap_or(0)
+}
+
+/// Would catch a server whose rate is not set, is set to the whole of what
+/// its line takes, or is taken away or changed by a pacer. A node that was
+/// told its uplink gives the layer that less five in a hundred from the
+/// start, before any link and with no pacer task; with a pacer task, whose
+/// budget is first out of force, then in force on a reading over the bound,
+/// then lifted, every call still carries that one rate.
+#[tokio::test]
+async fn node_told_its_uplink_gives_the_layer_that_less_five_in_a_hundred_and_nothing_else() {
+    let net = MemNet::new(72);
+    // No pacer task: the rate is there all the same.
+    let s = paired(&net, "s", 0x51);
+    let ps = Arc::new(Profiled::new(s.layer.clone(), None));
+    let mut cs = config(&s, ps.clone(), vec![]);
+    cs.wire.uplink_bps = Some(2_000_000);
+    let ms = Mesh::start(cs).await.unwrap();
+    assert_eq!(ps.all(), vec![(Some(1_900_000), 8_000, 800)]);
+    ms.shutdown(Duration::from_secs(2)).await;
+
+    // With one (the blob plane is on).
+    let a = paired(&net, "a", 0xa1);
+    let pa = Arc::new(Profiled::new(a.layer.clone(), None));
+    let mut ca = config(&a, pa.clone(), vec![]);
+    ca.wire.uplink_bps = Some(20_000_000);
+    ca.wire.blob = Some(crate::mesh::wire::blob::BlobWireConfig::default());
+    let ma = Mesh::start(ca).await.unwrap();
+    assert_eq!(pa.all().first(), Some(&(Some(19_000_000), 8_000, 800)));
+    // The pacer's budget comes into force on a reading over the bound, and
+    // says so to the layer with its floor.
+    pa.age.store(1_000, Ordering::SeqCst);
+    eventually("the pacer's budget is in force", || async {
+        total_of(&ma, "mesh_budget_engaged") >= 1
+    })
+    .await;
+    eventually("the pacer said so to the layer", || async {
+        pa.all().len() >= 2
+    })
+    .await;
+    // And lifts again.
+    pa.age.store(u64::MAX, Ordering::SeqCst);
+    eventually("the budget lifted", || async {
+        total_of(&ma, "mesh_budget_lifted") >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         pa.all()
             .iter()
-            .filter_map(|(r, _, _)| *r)
-            .all(|r| r <= 90_000 * 2),
-        "the node-wide push never exceeds the claim times the links it can have: {:?}",
+            .all(|(r, _, b)| *r == Some(19_000_000) && *b == 800),
+        "one rate, whatever the pacer has: {:?}",
         pa.all()
     );
     ma.shutdown(Duration::from_secs(2)).await;
-    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Would catch a rate that is taken away again, which on leviculum
+/// 0.36.0+ciris.3 can drop what the node passes on for others. A node that
+/// was told no uplink has no rate until its pacer's budget is in force; it
+/// then has the pacer's; and when the budget lifts it keeps a rate, one that
+/// holds nothing back, and is never without one again.
+#[tokio::test]
+async fn node_whose_pacers_budget_lifts_keeps_a_rate_at_the_layer() {
+    let net = MemNet::new(73);
+    let a = paired(&net, "a", 0xa1);
+    let pa = Arc::new(Profiled::new(a.layer.clone(), None));
+    let mut ca = config(&a, pa.clone(), vec![]);
+    ca.wire.blob = Some(crate::mesh::wire::blob::BlobWireConfig::default());
+    let ma = Mesh::start(ca).await.unwrap();
+    // Out of force: the pacer says so, and the layer is given no rate.
+    eventually("the pacer spoke", || async { !pa.all().is_empty() }).await;
+    assert!(
+        pa.all().iter().all(|(r, _, _)| r.is_none()),
+        "{:?}",
+        pa.all()
+    );
+    assert_eq!(total_of(&ma, crate::mesh::node::TOKEN_UPLINK_RATE_SET), 0);
+
+    pa.age.store(1_000, Ordering::SeqCst);
+    eventually("the layer has the pacer's rate", || async {
+        pa.last()
+            .is_some_and(|(r, _, _)| r.is_some_and(|r| r >= 64_000))
+    })
+    .await;
+    let set_at = pa.all().iter().position(|(r, _, _)| r.is_some()).unwrap();
+
+    pa.age.store(u64::MAX, Ordering::SeqCst);
+    eventually("the budget lifted", || async {
+        total_of(&ma, "mesh_budget_lifted") >= 1
+    })
+    .await;
+    eventually("the layer keeps a rate that holds nothing back", || async {
+        pa.last().map(|(r, _, _)| r) == Some(Some(10_000_000_000))
+    })
+    .await;
+    assert!(
+        pa.all()[set_at..].iter().all(|(r, _, _)| r.is_some()),
+        "never without a rate again: {:?}",
+        pa.all()
+    );
+    assert!(total_of(&ma, crate::mesh::node::TOKEN_UPLINK_RATE_SET) >= 2);
+    ma.shutdown(Duration::from_secs(2)).await;
 }
 
 /// Would catch a first-contact join whose code names a key that never signed

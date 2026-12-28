@@ -49,7 +49,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -422,6 +422,12 @@ pub struct WireConfig {
     pub bulk_repl: bool,
     /// Whether this node reads sealed streams (see [`streams`]).
     pub streams: streams::Streams,
+    /// What this node's uplink takes, in bits a second, where the host knows
+    /// it: a server is told its line. The link layer is then given that, less
+    /// five in a hundred, as the rate for everything the node sends, from the
+    /// start and for good. `None`: the rate is the pacer's, once its budget
+    /// is in force (see [`Shared::set_uplink`]).
+    pub uplink_bps: Option<u64>,
     /// How long a person fetch waits before it asks again after a page was
     /// refused or answered `Busy`, in milliseconds. Default: the door's
     /// window ([`prow::PERSON_ROWS_PACE_MS`]).
@@ -472,6 +478,7 @@ impl Default for WireConfig {
             row_facts: ROW_FACTS_LIVE,
             bulk_repl: BULK_REPL_LIVE,
             streams: streams::Streams::Read,
+            uplink_bps: None,
             person_pace_ms: prow::PERSON_ROWS_PACE_MS,
             mail_host: None,
             late_reader: Some(LateReaderConfig::default()),
@@ -910,6 +917,10 @@ struct Shared {
     bulk_repl: bool,
     /// This node reads sealed streams ([`WireConfig::streams`]).
     read_streams: bool,
+    /// What the host was told the uplink takes ([`WireConfig::uplink_bps`]).
+    uplink_told: Option<u64>,
+    /// The link layer was given a rate. It is never taken away again.
+    uplink_set: AtomicBool,
     person_pace_ms: u64,
     accord_bundles: AccordBundles,
     /// Which peer was handed which accord frames (CIRISEdge#1210).
@@ -1457,6 +1468,8 @@ impl Mesh {
             row_book: Arc::new(RowBook::default()),
             bulk_repl: wire.bulk_repl,
             read_streams: wire.streams == streams::Streams::Read && streams_in.is_some(),
+            uplink_told: wire.uplink_bps.filter(|u| *u > 0),
+            uplink_set: AtomicBool::new(false),
             person_pace_ms: wire.person_pace_ms,
             accord_bundles: wire.accord_bundles,
             accord_shown: Mutex::new(super::accord::AccordShown::default()),
@@ -1570,6 +1583,16 @@ impl Mesh {
                     rec.count("mesh_node_run_links_failed", Scope::Node);
                 }
             });
+        }
+        // A node that was told its uplink has its rate from the start, with
+        // or without a pacer task.
+        if sh.uplink_told.is_some() {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // bits/s
+            sh.set_uplink(
+                None,
+                super::budget::FLOOR_MIN_BPS as u64,
+                super::pace::VIDEO_STALE_MS,
+            );
         }
         // HOOKUP blob and call: the one pacer task they offer to, its sink, and
         // the two wires. (The per-link frame pacing above is separate: it
@@ -2415,9 +2438,10 @@ fn tell_owed(tx: &mpsc::Sender<MlsOut>, owed: &mut VecDeque<MlsOut>) -> usize {
     dropped
 }
 
-/// The pacer's one task: release what the pacers hold when it is due, push
-/// the egress levers every observe tick, and sleep until the next wake or an
-/// offer. Released units go to their link's task, which seals them in order.
+/// The pacer's one task: release what the pacers hold when it is due, feed
+/// them the layer's reading every observe tick, and sleep until the next wake
+/// or an offer. Released units go to their link's task, which seals them in
+/// order.
 async fn pace_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     use super::pace::{PaceOut, OBSERVE_EVERY_MS};
     let mut observe = tokio::time::interval(Duration::from_millis(OBSERVE_EVERY_MS));
@@ -2475,14 +2499,13 @@ async fn pace_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
             () = sleep_unless_quiet(Duration::from_millis(wait), &quiet) => {}
             () = sh.pace_wake.notified() => {}
             () = tick_unless_quiet(&mut observe, &quiet) => {
-                let levers = sh
-                    .pacers
+                // The links' pacers read the layer's queue. They set nothing
+                // at the layer: the node's rate has one setter
+                // ([`Shared::set_uplink`]).
+                sh.pacers
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .on_tick(sh.clock.now_ms(), sh.layer.egress_age_ms());
-                if let Some(l) = levers {
-                    sh.layer.set_egress(l.rate_bps, l.floor_bps, l.media_age_bound_ms);
-                }
             }
             r = shutdown.changed() => {
                 if r.is_err() || *shutdown.borrow() {
@@ -3276,9 +3299,9 @@ fn count_egress_lost(sh: &Shared, seen: &mut EgressLost) {
     *seen = now;
 }
 
-/// The pacer task's egress port: how far behind the way out is. The levers are
-/// NOT pushed from here: the per-link pacers push the node's one set
-/// (`pace_loop`), so two pacers never fight over `set_egress`.
+/// The pacer task's egress port: how far behind the way out is, and the one
+/// way a rate reaches the link layer ([`Shared::set_uplink`]). The links'
+/// pacers (`pace_loop`) set nothing there.
 ///
 /// The layer's own age says nothing while no rate is set, and a rate was set only
 /// once it said something: a call on a line too narrow for it was never told
@@ -3306,6 +3329,63 @@ impl EgressPort for LayerEgress {
 
     fn line(&self) -> Option<super::budget::LineReading> {
         self.sh.call.get()?.line()
+    }
+
+    fn set_egress(&self, rate_bps: Option<u64>, floor_bps: u64, media_age_bound_ms: u64) {
+        self.sh.set_uplink(rate_bps, floor_bps, media_age_bound_ms);
+    }
+}
+
+/// What the link layer is given where the node knows no rate any more and
+/// had one before: above what any uplink takes, so nothing waits in the node,
+/// as with no rate at all.
+const RATE_NOT_BINDING_BPS: u64 = 10_000_000_000;
+/// Counted each time the link layer is given another rate.
+pub const TOKEN_UPLINK_RATE_SET: &str = "mesh_uplink_rate_set";
+
+impl Shared {
+    /// Give the link layer its rate for everything this node sends, with the
+    /// bulk floor and the age bound of media. The node's one call of
+    /// [`LinkLayer::set_egress`].
+    ///
+    /// The link layer orders what waits in the node by rank (control, sound,
+    /// pictures, then streams by theirs), and something waits there only
+    /// under a rate. The rate is:
+    ///
+    /// - what the host was told the uplink takes
+    ///   ([`WireConfig::uplink_bps`]), less five in a hundred: the layer
+    ///   counts its own frames and not what the network adds to them;
+    /// - else `pacer_bps`, what the pacer's budget asks of the layer while
+    ///   it is in force. That is above the budget itself on purpose: a rate
+    ///   at or under what the pacer hands over would make the node's own
+    ///   queue read as a full line, and the budget would cut for ever. The
+    ///   budget is not a measure of the uplink; the link layer is to find
+    ///   that itself, and this is where its number will go;
+    /// - else, once a rate was given, [`RATE_NOT_BINDING_BPS`]. A rate is
+    ///   never taken away again: a node on leviculum 0.36.0+ciris.3 whose
+    ///   rate is cleared can drop what it passes on for others.
+    ///
+    /// Streams are not charged to the pacer and are not held by it: each
+    /// link's session paces itself, under this rate.
+    fn set_uplink(&self, pacer_bps: Option<u64>, floor_bps: u64, media_age_bound_ms: u64) {
+        let rate = match self.uplink_told {
+            Some(told) => Some((told.saturating_mul(95) / 100).max(1)),
+            None => pacer_bps,
+        };
+        let rate = match rate {
+            Some(r) => {
+                self.uplink_set.store(true, Ordering::Relaxed);
+                Some(r)
+            }
+            None => self
+                .uplink_set
+                .load(Ordering::Relaxed)
+                .then_some(RATE_NOT_BINDING_BPS),
+        };
+        if rate.is_some() {
+            self.rec.count(TOKEN_UPLINK_RATE_SET, Scope::Node);
+        }
+        self.layer.set_egress(rate, floor_bps, media_age_bound_ms);
     }
 }
 
