@@ -168,11 +168,26 @@ impl LateBook {
     }
 
     /// Give back the try an attempt made when it reached no one: its count
-    /// and its place in time, so the next pass may try again.
+    /// and its place in time, so the next pass may try again. A quick try keeps
+    /// its time and is due again one wait later: nothing but that wait stands
+    /// between two of them, and without it they never end while no one is there.
     pub fn refund(&mut self, row: RowId) {
         if let Some(e) = self.rows.get_mut(&row) {
             e.tries = e.tries.saturating_sub(1);
-            e.last_ms = if e.tries == 0 { 0 } else { e.prev_ms };
+            if e.tries == 0 {
+                e.last_ms = 0;
+            } else if !e.quick_next() {
+                e.last_ms = e.prev_ms;
+            }
+        }
+    }
+
+    /// No one is there to ask: these wait as if they had been tried now.
+    fn rest(&mut self, rows: &[RowId], now_ms: u64) {
+        for row in rows {
+            if let Some(e) = self.rows.get_mut(row) {
+                e.last_ms = now_ms;
+            }
         }
     }
 
@@ -404,44 +419,50 @@ impl LateReader {
         }
     }
 
-    /// The quick tries that are due.
+    /// The quick tries that are due. Where the first finds no one to ask, the
+    /// others are not looked up in the store either.
     pub async fn quick_pass(&mut self) {
         let due = self.book.quick_due(self.host.now_ms());
-        self.ask_listed(due).await;
+        for (i, row) in due.iter().enumerate() {
+            if self.ask_listed(*row).await == Some(0) {
+                self.book.rest(&due[i + 1..], self.host.now_ms());
+                return;
+            }
+        }
     }
 
     /// A link to a peer is up: the rows tried last are asked for again now.
     pub async fn peer_came(&mut self) {
         self.settle().await;
-        let tried = self.book.restart();
-        self.ask_listed(tried).await;
+        for row in self.book.restart() {
+            self.ask_listed(row).await;
+        }
     }
 
-    /// Ask for each of `rows` the store still lists. The list is in
-    /// statement-id order and a pass may end before it reaches a row, so the
-    /// store is asked about the row itself.
-    async fn ask_listed(&mut self, rows: Vec<RowId>) {
-        for row in rows {
-            let listed = match self.store.statements_of(&row).await {
-                Ok(ids) => match ids.first() {
-                    Some(id) => self
-                        .store
-                        .disclosures_wanted_since(Some(just_before(id)), 1)
-                        .await
-                        .map(|(rows, _)| rows.contains(&row)),
-                    None => Ok(false),
-                },
-                Err(e) => Err(e),
-            };
-            match listed {
-                Ok(true) => self.act(row).await,
-                Ok(false) => self.book.forget(row),
-                Err(_) => {
-                    self.host.count(TOKEN_LATE_UNAVAILABLE);
-                    self.book.calm(row);
-                }
+    /// Ask for `row` if the store still lists it; how many were asked. The list
+    /// is in statement-id order and a pass may end before it reaches a row, so
+    /// the store is asked about the row itself.
+    async fn ask_listed(&mut self, row: RowId) -> Option<u32> {
+        let listed = match self.store.statements_of(&row).await {
+            Ok(ids) => match ids.first() {
+                Some(id) => self
+                    .store
+                    .disclosures_wanted_since(Some(just_before(id)), 1)
+                    .await
+                    .map(|(rows, _)| rows.contains(&row)),
+                None => Ok(false),
+            },
+            Err(e) => Err(e),
+        };
+        match listed {
+            Ok(true) => return self.act(row).await,
+            Ok(false) => self.book.forget(row),
+            Err(_) => {
+                self.host.count(TOKEN_LATE_UNAVAILABLE);
+                self.book.calm(row);
             }
         }
+        None
     }
 
     /// How long until [`Self::quick_pass`] has something to do.
@@ -452,11 +473,12 @@ impl LateReader {
             .map(Duration::from_millis)
     }
 
-    async fn act(&mut self, row: RowId) {
+    /// Try `row` if it is due; how many were asked.
+    async fn act(&mut self, row: RowId) -> Option<u32> {
         let now = self.host.now_ms();
         let kind = self.book.attempt(row, now);
         match kind {
-            Attempt::TooSoon => return,
+            Attempt::TooSoon => return None,
             Attempt::Rewant | Attempt::Fetch => {}
         }
         self.host.count(TOKEN_REWANT_ROW);
@@ -486,6 +508,7 @@ impl LateReader {
                 self.host.count(TOKEN_REWANT_SLOW);
             }
         }
+        Some(reached)
     }
 
     /// Rows remembered.
@@ -517,8 +540,8 @@ fn just_before(id: &StatementId) -> [u8; 32] {
 /// How long after a link came up its session is asked: it must be listening.
 const LINK_SETTLES: Duration = Duration::from_secs(1);
 
-/// Run the late reader: a pass on each wake and on the slow tick (parked
-/// while the node is quiet), until shutdown.
+/// Run the late reader: a pass on each wake, and on the slow tick and the quick
+/// tries (both parked while the node is quiet), until shutdown.
 pub async fn run(
     mut reader: LateReader,
     mut wakes: Vec<watch::Receiver<u64>>,
@@ -546,11 +569,14 @@ pub async fn run(
             }
         };
         let quick_wait = reader.quick_wait();
+        let mut awake = quiet.clone();
         let quick = async {
             match quick_wait {
                 Some(w) => tokio::time::sleep(w).await,
                 None => std::future::pending().await,
             }
+            // A quiet node has nobody to ask. Without its sender it is not quiet.
+            let _ = awake.wait_for(|quiet| !*quiet).await;
         };
         tokio::select! {
             r = shutdown.changed() => {
@@ -633,7 +659,7 @@ async fn until_stopped(
 mod tests {
     use super::*;
     use crate::store_port::mem::{IdRule, MemStore};
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     fn cfg() -> LateReaderConfig {
@@ -794,8 +820,67 @@ mod tests {
         assert_eq!(r.remembered(), 1, "the row that came is forgotten");
     }
 
+    /// Catches a node with no link that asks nobody, over and over without a pause: a quick
+    /// try that reached no one was given back with its time and was due again at once. And
+    /// one that then asks nobody when somebody is there again.
+    #[tokio::test]
+    async fn with_nobody_there_the_quick_tries_have_their_waits() {
+        let (mut r, host, _store, _rows) = setup(&[b"one", b"two", b"three"]).await;
+        r.book = LateBook::new(LateReaderConfig {
+            quick_ms: [3_000, 15_000],
+            quick_rows: 3,
+            ..cfg()
+        });
+        r.pass().await;
+        host.listening.store(0, Ordering::Relaxed);
+        let (mut now, mut passes) = (0, 0);
+        while now < 480_000 && passes < 1_000 {
+            let wait = r.quick_wait().expect("they are not given up");
+            now += u64::try_from(wait.as_millis()).unwrap();
+            host.now.store(now, Ordering::Relaxed);
+            r.quick_pass().await;
+            passes += 1;
+        }
+        assert!(passes <= 160, "one each three seconds: {passes}");
+        let asked = ask_times(&host).len();
+        assert!(
+            asked <= 3 + 160,
+            "one row each time stands for all: {asked}"
+        );
+        host.listening.store(1, Ordering::Relaxed);
+        host.now.store(now + 3_000, Ordering::Relaxed);
+        r.quick_pass().await;
+        assert_eq!(ask_times(&host).len() - asked, 3, "all three at once");
+    }
+
+    /// Catches quick tries that go on while the node is quiet, as with the app in the
+    /// background; when it is not any more, they come.
+    #[tokio::test(start_paused = true)]
+    async fn while_the_node_is_quiet_no_quick_try_is_made() {
+        let (mut r, host, _store, _rows) = setup(&[b"one"]).await;
+        r.cfg.tick_ms = 60_000;
+        r.book = LateBook::new(LateReaderConfig {
+            quick_ms: [30, 60],
+            quick_rows: 1,
+            ..cfg()
+        });
+        r.pass().await;
+        host.now.store(1_000, Ordering::Relaxed);
+        let (set_quiet, quiet) = watch::channel(true);
+        let ((_links, links), (_stop, stop)) = (watch::channel(0), watch::channel(false));
+        let task = tokio::spawn(run(r, Vec::new(), links, quiet, stop));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(ask_times(&host).len(), 1, "only the one before");
+        set_quiet.send(false).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(ask_times(&host).len() > 1);
+        task.abort();
+    }
+
     struct Host {
         now: AtomicU64,
+        /// Sessions that listen.
+        listening: AtomicUsize,
         rewants: Mutex<Vec<Vec<StatementId>>>,
         fetches: Mutex<Vec<RowId>>,
         /// When a try was made (the token `TOKEN_REWANT_ROW`).
@@ -808,7 +893,7 @@ mod tests {
     impl LateHost for Host {
         fn rewant(&self, ids: Vec<StatementId>) -> usize {
             self.rewants.lock().unwrap().push(ids);
-            1
+            self.listening.load(Ordering::Relaxed)
         }
         async fn fetch(&self, row: RowId) -> u32 {
             self.fetches.lock().unwrap().push(row);
@@ -836,6 +921,7 @@ mod tests {
         }
         let host = Arc::new(Host {
             now: AtomicU64::new(0),
+            listening: AtomicUsize::new(1),
             rewants: Mutex::new(Vec::new()),
             fetches: Mutex::new(Vec::new()),
             asks: Mutex::new(Vec::new()),
@@ -1016,6 +1102,7 @@ mod tests {
         impl StorePort for NoList {}
         let host = Arc::new(Host {
             now: AtomicU64::new(0),
+            listening: AtomicUsize::new(1),
             rewants: Mutex::new(Vec::new()),
             fetches: Mutex::new(Vec::new()),
             asks: Mutex::new(Vec::new()),
