@@ -23,6 +23,12 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   until the budget of a minute was spent, and gave up for good: whoever added was told that it is done, and the
   other never saw it. There is one exchange with each node at a time now, a part that is refused for the moment is
   asked for again and not all of it, and it is tried on, ever more seldom, for as long as the link is up.
+- **A person who has a contact can be added by others.** A node hands over the newest rows of its person's that are
+  for everybody or for the person's own nodes. Before it was the newest of all, and of no use to who asked as soon
+  as the person had added somebody: only the first contact of a private person came about by code.
+- **A second link that comes up while somebody is being added no longer ends it** (#1277). The parts of a node's own
+  rows went over two links then, and were put together by link: never whole, and each was answered with yes. They
+  are put together by who sends them.
 
 ### Added
 - `MeshHandle::set_announced`: a node can be announced, or no more, while it runs.

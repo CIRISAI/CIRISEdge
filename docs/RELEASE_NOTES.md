@@ -18,7 +18,8 @@ this release nobody can be added by code whose node is both announced and privat
 **Adding somebody arrives.** It could happen that whoever added was told that it is done, and the other never saw
 the request: two connections asked for the same thing at once, got in each other's way and gave up. Or both added
 each other at the same moment, and the question got lost between the two connections. There is one such exchange
-with each device at a time now, and it is tried on for as long as the two are connected.
+with each device at a time now, and it is tried on for as long as the two are connected. And a private person
+who had a contact already could not be added by anybody else by code; now they can.
 
 **A correction to the table of 47.10.0 below:** in the calls "through a relay" the devices found a direct path
 after some seconds. So that line says nothing of a call that stays on a relay.
