@@ -19,12 +19,18 @@ on:
         type: choice
         options: [all, ubuntu-latest, windows-latest, macos-latest]
         default: all
+      show_output:
+        description: Print what passing tests logged too (after the results)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: fork-platforms-${{ github.sha }}-${{ inputs.ref }}-${{ inputs.os }}
+  # A manual run has a group of its own: one commit can be run several times
+  # side by side.
+  group: fork-platforms-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.sha }}
   cancel-in-progress: true
 
 env:
@@ -73,6 +79,7 @@ jobs:
       - name: cargo test --lib
         run: >-
           cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
+          ${{ inputs.show_output && '--show-output' || '' }}
           --skip node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
           --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
@@ -90,6 +97,7 @@ jobs:
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: >-
           cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
+          ${{ inputs.show_output && '--show-output' || '' }}
           --skip node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
           --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
