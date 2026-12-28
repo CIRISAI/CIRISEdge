@@ -36,8 +36,8 @@ use super::{
     PortError, ReadAnswer, RefusalName, RowId, WaitKind, AUDIENCE_WAITING,
 };
 use crate::store_port::{
-    BlobId, BlobLink, BlobVerdict, BlobWait, BlobWriter, ChunkEntry, Holders, MayServe, OwnReceipt,
-    PlanHead, PlanStep, Published, ReceiptDraft, ReceiptState, WriteOutcome,
+    BlobId, BlobLink, BlobPart, BlobVerdict, BlobWait, BlobWriter, ChunkEntry, Holders, MayServe,
+    OwnReceipt, PlanHead, PlanStep, Published, ReceiptDraft, ReceiptState, WriteOutcome,
     BLOB_WORD_BYTES_IN_ROW,
 };
 
@@ -495,8 +495,8 @@ pub fn port_draft(d: &Draft) -> ReceiptDraft {
 
 impl PersistStore {
     /// The store's inline cap, as its backend states it.
-    pub(super) fn inline_cap(&self) -> Result<usize, PortError> {
-        Ok(self.engine.inline_bytes_cap())
+    pub(super) fn inline_cap(&self) -> usize {
+        self.engine.inline_bytes_cap()
     }
 
     async fn file_row(&self, row: &RowId) -> Result<Option<FileRow>, PortError> {
@@ -652,6 +652,33 @@ impl PersistStore {
         Ok(self.manifest_bytes(id).await?.map(Arc::from))
     }
 
+    /// A part of a stored blob by its digest (persist `Engine::blob_range`,
+    /// CIRISPersist#1389: an inline file's blob, or a chunk), else that part
+    /// of a chunked file's manifest with its head, which this adapter makes
+    /// from two reads and is small.
+    pub(super) async fn blob_part_impl(
+        &self,
+        id: &BlobId,
+        from: u64,
+        len: u32,
+    ) -> Result<Option<BlobPart>, PortError> {
+        let part = self
+            .engine
+            .blob_range(&id.0, from, u64::from(len))
+            .await
+            .map_err(|e| plane_error(&e))?;
+        if let Some(p) = part {
+            return Ok(Some(BlobPart {
+                bytes: Arc::from(p.bytes),
+                blob_len: p.blob_len,
+            }));
+        }
+        Ok(self
+            .manifest_bytes(id)
+            .await?
+            .map(|bundle| crate::store_port::part_of(&bundle, from, len)))
+    }
+
     pub(super) async fn adopt_blobs_impl(
         &self,
         row: &RowId,
@@ -779,15 +806,10 @@ impl PersistStore {
         }
     }
 
-    pub(super) fn begin_blob_impl(
-        &self,
-        declared_len: u64,
-    ) -> Result<Result<BlobWriter, RefusalName>, PortError> {
-        let cap = self.inline_cap()?;
-        Ok(self
-            .blobs
-            .begin(declared_len, cap)
-            .map_err(RefusalName::new))
+    pub(super) fn begin_blob_impl(&self, declared_len: u64) -> Result<BlobWriter, RefusalName> {
+        self.blobs
+            .begin(declared_len, self.inline_cap())
+            .map_err(RefusalName::new)
     }
 
     pub(super) fn write_part_impl(&self, w: BlobWriter, seq: u32, part: &[u8]) -> WriteOutcome {

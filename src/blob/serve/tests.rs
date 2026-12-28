@@ -50,18 +50,29 @@ type Pieces = Vec<(u32, Arc<[u8]>)>;
 
 struct Rig {
     book: ServeBook,
+    /// `(from, len)` of each read the book asked for and was not answered.
+    asked: HashMap<u32, (u32, u32)>,
 }
 
 impl Rig {
     fn new(cfg: ServeConfig) -> Self {
         Self {
             book: ServeBook::new(cfg),
+            asked: HashMap::new(),
         }
     }
 
     fn feed(&mut self, input: ServeIn<'_>) -> Vec<ServeOut> {
         let mut out = Vec::new();
         self.book.handle(input, &mut out);
+        for o in &out {
+            if let ServeOut::Read {
+                read, from, len, ..
+            } = o
+            {
+                self.asked.insert(*read, (*from, *len));
+            }
+        }
         out
     }
 
@@ -85,8 +96,12 @@ impl Rig {
         self.feed(ServeIn::Answer { ask, may })
     }
 
+    /// Answer `read` from the whole blob `bytes` (`None`: not held): the
+    /// part the book asked for, as a store gives it.
     fn read(&mut self, read: u32, bytes: Option<Arc<[u8]>>) -> Vec<ServeOut> {
-        self.feed(ServeIn::Read { read, bytes })
+        let (from, len) = self.asked.remove(&read).unwrap_or((0, u32::MAX));
+        let part = bytes.map(|b| crate::store_port::part_of(&b, u64::from(from), len));
+        self.feed(ServeIn::Read { read, part })
     }
 
     fn sent(&mut self, ticket: u64) -> Vec<ServeOut> {
@@ -106,7 +121,7 @@ fn asks(o: &[ServeOut]) -> Vec<(u32, PeerRef, RowId, BlobId)> {
 fn reads(o: &[ServeOut]) -> Vec<(u32, BlobId)> {
     o.iter()
         .filter_map(|x| match x {
-            ServeOut::Read { read, id } => Some((*read, *id)),
+            ServeOut::Read { read, id, .. } => Some((*read, *id)),
             _ => None,
         })
         .collect()
@@ -708,4 +723,232 @@ fn a_link_that_closes_under_a_serve_counts_each_serve_dropped() {
         up: None,
     });
     assert_eq!(count(&o, SERVE_LINK_CLOSED), 0, "a second close drops none");
+}
+
+/// The reads of `o` as `(read, from, len)`.
+fn parts(o: &[ServeOut]) -> Vec<(u32, u32, u32)> {
+    o.iter()
+        .filter_map(|x| match x {
+            ServeOut::Read {
+                read, from, len, ..
+            } => Some((*read, *from, *len)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A book that reads 1000 bytes of a blob at a time, with link 1 up at
+/// 256-byte pieces.
+fn by_parts() -> Rig {
+    let mut r = Rig::new(ServeConfig {
+        read_part: 1000,
+        ..ServeConfig::default()
+    });
+    r.up(1, 256);
+    r
+}
+
+/// Drive one serve of `data` to its end, answering each read from `data`.
+/// Returns the reads asked as `(from, len)`, the pieces, and the most bytes
+/// the book held.
+fn drain(r: &mut Rig, first: Vec<ServeOut>, data: &Arc<[u8]>) -> (Vec<(u32, u32)>, Pieces, u64) {
+    let mut asked = Vec::new();
+    let mut pieces: Pieces = Vec::new();
+    let mut most = r.book.held_bytes();
+    let mut todo = vec![first];
+    let mut guard = 0;
+    while let Some(o) = todo.pop() {
+        guard += 1;
+        assert!(guard < 100_000, "the serve did not end");
+        most = most.max(r.book.held_bytes());
+        for (read, from, len) in parts(&o) {
+            asked.push((from, len));
+            todo.push(r.read(read, Some(Arc::clone(data))));
+        }
+        for (_, ticket, _, off, total, b) in offers(&o) {
+            assert_eq!(usize::try_from(total).unwrap(), data.len());
+            pieces.push((off, b));
+            todo.push(r.sent(ticket));
+        }
+    }
+    (asked, pieces, most)
+}
+
+/// S3. Catches a serve that holds a whole blob: a blob of several parts is
+/// read one part at a time, the next when the last piece of the one held is
+/// offered, and arrives whole with no gap and no repeat.
+#[test]
+fn a_blob_is_read_one_part_at_a_time_and_arrives_whole() {
+    let mut r = by_parts();
+    let data = bytes_of(3_300, 5);
+    let o = r.want(1, 1, 1, &[entry(1, 1, 0)]);
+    let o = r.answer(asks(&o)[0].0, MayServe::Yes { stored_len: 3_300 });
+    assert_eq!(parts(&o).len(), 1, "one read at a time");
+    assert_eq!(
+        r.book.held_bytes(),
+        1_000,
+        "the part asked for, not the blob"
+    );
+    let (asked, mut pieces, most) = drain(&mut r, o, &data);
+    assert_eq!(
+        asked,
+        vec![(0, 1_000), (1_000, 1_000), (2_000, 1_000), (3_000, 300)]
+    );
+    assert_eq!(most, 1_000, "never more than one part held");
+    assert_eq!(r.book.held_bytes(), 0);
+    assert_eq!(r.book.serving(link(1)), 0);
+    pieces.sort_by_key(|p| p.0);
+    let mut whole = Vec::new();
+    for (off, b) in pieces {
+        assert_eq!(
+            usize::try_from(off).unwrap(),
+            whole.len(),
+            "no gap, no repeat"
+        );
+        assert!(b.len() <= 256);
+        whole.extend_from_slice(&b);
+    }
+    assert_eq!(whole.as_slice(), &*data);
+}
+
+/// A want that starts in the middle of a blob reads from there on, never the
+/// bytes before it.
+#[test]
+fn a_want_with_an_offset_reads_no_part_before_it() {
+    let mut r = by_parts();
+    let data = bytes_of(3_300, 6);
+    let o = r.want(1, 1, 1, &[entry(1, 1, 2_500)]);
+    let o = r.answer(asks(&o)[0].0, MayServe::Yes { stored_len: 3_300 });
+    assert_eq!(r.book.held_bytes(), 800);
+    let (asked, mut pieces, _) = drain(&mut r, o, &data);
+    assert_eq!(asked, vec![(2_500, 800)]);
+    pieces.sort_by_key(|p| p.0);
+    assert_eq!(pieces[0].0, 2_500);
+    let got: Vec<u8> = pieces.iter().flat_map(|p| p.1.to_vec()).collect();
+    assert_eq!(got.as_slice(), &data[2_500..]);
+}
+
+/// S2, S3. Catches a serve that goes on after its blob was cut: a later part
+/// the store no longer has ends the serve with the one miss, and nothing
+/// stays held.
+#[test]
+fn a_blob_cut_between_two_parts_ends_the_serve_with_the_one_miss() {
+    let mut r = by_parts();
+    let data = bytes_of(3_300, 7);
+    let plain = {
+        // The miss of a blob that was never held, for comparison.
+        let mut p = by_parts();
+        let o = p.want(1, 1, 1, &[entry(1, 1, 0)]);
+        let o = p.answer(asks(&o)[0].0, MayServe::Yes { stored_len: 3_300 });
+        misses(&p.read(parts(&o)[0].0, None))
+    };
+    let o = r.want(1, 1, 1, &[entry(1, 1, 0)]);
+    let o = r.answer(asks(&o)[0].0, MayServe::Yes { stored_len: 3_300 });
+    let o = r.read(parts(&o)[0].0, Some(Arc::clone(&data)));
+    let first = offers(&o);
+    assert_eq!(first.len(), 4, "the first part's four pieces");
+    assert_eq!(parts(&o), vec![(1, 1_000, 1_000)], "the next part is asked");
+    let o = r.read(1, None);
+    assert_eq!(count(&o, SERVE_ABSENT), 1);
+    assert_eq!(misses(&o), plain, "the same miss as a blob never held");
+    assert!(offers(&o).is_empty());
+    assert_eq!(r.book.held_bytes(), 0);
+    assert_eq!(r.book.serving(link(1)), 0);
+    // The pieces already with the pacer go out and are accounted.
+    for p in &first {
+        assert!(offers(&r.sent(p.1)).is_empty());
+    }
+    assert_eq!(r.book.pieces_in_pacer(), 0);
+}
+
+/// Catches a serve that splices two blobs: a later part of a blob whose
+/// length is no longer the one the store said, or a part of another length
+/// than asked, ends the serve.
+#[test]
+fn a_part_of_another_length_than_the_store_said_ends_the_serve() {
+    for wrong in ["blob", "part"] {
+        let mut r = by_parts();
+        let data = bytes_of(3_300, 8);
+        let o = r.want(1, 1, 1, &[entry(1, 1, 0)]);
+        let o = r.answer(asks(&o)[0].0, MayServe::Yes { stored_len: 3_300 });
+        let o = r.read(parts(&o)[0].0, Some(Arc::clone(&data)));
+        let (read, from, len) = parts(&o)[0];
+        let mut part = crate::store_port::part_of(&data, u64::from(from), len);
+        if wrong == "blob" {
+            part.blob_len = 3_301;
+        } else {
+            part.bytes = Arc::from(&part.bytes[..999]);
+        }
+        let o = r.feed(ServeIn::Read {
+            read,
+            part: Some(part),
+        });
+        assert_eq!(count(&o, SERVE_LENGTH_CHANGED), 1, "{wrong}");
+        assert_eq!(misses(&o).len(), 1, "{wrong}");
+        assert!(offers(&o).is_empty(), "{wrong}");
+        assert_eq!(r.book.held_bytes(), 0, "{wrong}");
+    }
+}
+
+/// S3. The node's limit counts what is held, a part for each serve: two blobs
+/// that together are over the limit are both served, and a third serve whose
+/// part does not fit is missed at once.
+#[test]
+fn the_node_serving_bytes_count_the_parts_held_not_the_blobs() {
+    let mut r = Rig::new(ServeConfig {
+        read_part: 1_000,
+        node_serving_bytes: 2_000,
+        ..ServeConfig::default()
+    });
+    r.up(1, 256);
+    let data = bytes_of(3_300, 9);
+    let o = r.want(1, 1, 1, &[entry(1, 1, 0), entry(2, 2, 0), entry(3, 3, 0)]);
+    let a = asks(&o);
+    let one = r.answer(a[0].0, MayServe::Yes { stored_len: 3_300 });
+    let two = r.answer(a[1].0, MayServe::Yes { stored_len: 3_300 });
+    assert_eq!(parts(&one).len() + parts(&two).len(), 2, "both are read");
+    assert_eq!(r.book.held_bytes(), 2_000);
+    let three = r.answer(a[2].0, MayServe::Yes { stored_len: 3_300 });
+    assert_eq!(count(&three, SERVE_OVERFLOW), 1);
+    assert_eq!(misses(&three).len(), 1);
+    assert!(parts(&three).is_empty());
+    // Both run to their ends inside the limit.
+    let mut most = 0;
+    let mut got: HashMap<u32, usize> = HashMap::new();
+    let mut todo = vec![one, two];
+    while let Some(o) = todo.pop() {
+        most = most.max(r.book.held_bytes());
+        for (read, ..) in parts(&o) {
+            todo.push(r.read(read, Some(Arc::clone(&data))));
+        }
+        for (_, ticket, tag, _, _, b) in offers(&o) {
+            *got.entry(tag).or_default() += b.len();
+            todo.push(r.sent(ticket));
+        }
+    }
+    assert_eq!(most, 2_000);
+    assert_eq!(got, HashMap::from([(1, 3_300), (2, 3_300)]));
+    assert_eq!(r.book.held_bytes(), 0);
+}
+
+/// S5. A cancel while a later part is being read releases the part's bytes,
+/// and the read's answer is dropped when it comes.
+#[test]
+fn a_cancel_while_a_later_part_is_read_releases_it_and_drops_the_answer() {
+    let mut r = by_parts();
+    let data = bytes_of(3_300, 10);
+    let o = r.want(1, 1, 1, &[entry(1, 1, 0)]);
+    let o = r.answer(asks(&o)[0].0, MayServe::Yes { stored_len: 3_300 });
+    let o = r.read(parts(&o)[0].0, Some(Arc::clone(&data)));
+    let next = parts(&o)[0].0;
+    assert_eq!(r.book.held_bytes(), 1_000);
+    r.feed(ServeIn::Cancel {
+        link: link(1),
+        tags: &[1],
+    });
+    assert_eq!(r.book.held_bytes(), 0);
+    let o = r.read(next, Some(Arc::clone(&data)));
+    assert_eq!(count(&o, SERVE_STALE), 1);
+    assert!(offers(&o).is_empty());
+    assert_eq!(r.book.held_bytes(), 0);
 }

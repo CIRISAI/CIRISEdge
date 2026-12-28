@@ -179,7 +179,7 @@ use crate::mesh::wire::disclosure::{
     TOKEN_SET_REFUSED, TOKEN_SET_WAITS,
 };
 use crate::store_port::{
-    AdoptItem, AdoptOutcome, BlobId, BlobLink, BlobVerdict, BlobWait, Holders, MayServe,
+    AdoptItem, AdoptOutcome, BlobId, BlobLink, BlobPart, BlobVerdict, BlobWait, Holders, MayServe,
     OwnReceipt, PeerRef, PlanStep, PortError, Published, ReadAnswer, ReceiptState, RefusalName,
     RowId, SetKept, StorePort, WaitKind, WriteOutcome, BLOB_WORD_BYTES_IN_ROW, MAX_HAS_BLOBS,
     MAY_SERVE_NOT_HELD,
@@ -1228,7 +1228,7 @@ enum BlobIn {
     },
     ServeRead {
         read: u32,
-        bytes: Option<Arc<[u8]>>,
+        part: Option<BlobPart>,
     },
     Plan {
         row: RowId,
@@ -1762,6 +1762,8 @@ enum Job {
     Read {
         read: u32,
         id: BlobId,
+        from: u32,
+        len: u32,
     },
     Plan(RowId),
     Chunks {
@@ -2085,8 +2087,8 @@ impl BlobWireTask {
                 let s = self.serve_in(ServeIn::Answer { ask, may });
                 self.run_serve(s);
             }
-            BlobIn::ServeRead { read, bytes } => {
-                let s = self.serve_in(ServeIn::Read { read, bytes });
+            BlobIn::ServeRead { read, part } => {
+                let s = self.serve_in(ServeIn::Read { read, part });
                 self.run_serve(s);
             }
             BlobIn::Plan { row, step } => {
@@ -2785,7 +2787,17 @@ impl BlobWireTask {
                         shaped,
                     });
                 }
-                ServeOut::Read { read, id } => self.job(Job::Read { read, id }),
+                ServeOut::Read {
+                    read,
+                    id,
+                    from,
+                    len,
+                } => self.job(Job::Read {
+                    read,
+                    id,
+                    from,
+                    len,
+                }),
                 ServeOut::Offer {
                     link,
                     ticket,
@@ -3914,10 +3926,15 @@ async fn run_job(
             peer,
             row,
         },
-        Job::Read { read, id } => {
+        Job::Read {
+            read,
+            id,
+            from,
+            len,
+        } => {
             for n in 0..ASK_TRIES {
-                match store.get_blob(&id).await {
-                    Ok(bytes) => return BlobIn::ServeRead { read, bytes },
+                match store.blob_part(&id, u64::from(from), len).await {
+                    Ok(part) => return BlobIn::ServeRead { read, part },
                     Err(e) if is_wait(&e) => {
                         count(STORE_WAIT);
                         tokio::time::sleep(Duration::from_millis(100 * u64::from(n + 1))).await;
@@ -3925,7 +3942,7 @@ async fn run_job(
                     Err(_) => break,
                 }
             }
-            BlobIn::ServeRead { read, bytes: None }
+            BlobIn::ServeRead { read, part: None }
         }
         Job::Plan(row) => {
             let step = match store.blob_plan(&row).await {

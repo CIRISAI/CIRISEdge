@@ -145,6 +145,49 @@ async fn store_port_live_files_a_restarted_adapter_serves_a_chunked_file_it_hold
     );
 }
 
+/// Would catch a serve that sends other bytes than the whole read gives, or
+/// that needs a whole blob in memory: a chunk and a manifest are read in
+/// parts that join to the blob as stored, each with the blob's whole length;
+/// a part over the end stops at the end, one at the end is no bytes, and a
+/// blob not held is no part.
+#[tokio::test]
+async fn store_port_live_files_a_blob_is_read_in_parts_that_join_to_the_blob_as_stored() {
+    let r = room_fixture(0xfc).await;
+    let bytes = file_bytes(2 * 512 * 1024 + 1_000, 3);
+    let (_row, sid, plan) = r.put_chunked(&bytes, None, b"parts").await;
+    let s = &r.live.store;
+    let chunk = BlobId(plan.leaves()[1]);
+    let addr = stream_blob(&sid);
+    for (id, part) in [(chunk, 200_000u32), (addr, 50)] {
+        let whole = s.get_blob(&id).await.unwrap().expect("held");
+        let len = whole.len() as u64;
+        let mut joined = Vec::new();
+        let mut reads = 0;
+        loop {
+            let p = s
+                .blob_part(&id, joined.len() as u64, part)
+                .await
+                .unwrap()
+                .expect("held");
+            assert_eq!(p.blob_len, len, "every part tells the whole length");
+            assert!(p.bytes.len() <= part as usize);
+            if p.bytes.is_empty() {
+                break;
+            }
+            joined.extend_from_slice(&p.bytes);
+            reads += 1;
+        }
+        assert_eq!(joined.as_slice(), &*whole, "the parts are the blob");
+        assert_eq!(reads, len.div_ceil(u64::from(part)), "no part cut short");
+        let last = s.blob_part(&id, len - 1, 10).await.unwrap().expect("held");
+        assert_eq!(&*last.bytes, &whole[whole.len() - 1..], "stops at the end");
+        let past = s.blob_part(&id, len + 5, 10).await.unwrap().expect("held");
+        assert!(past.bytes.is_empty());
+        assert_eq!(past.blob_len, len);
+    }
+    assert_eq!(s.blob_part(&BlobId([0x66; 32]), 0, 10).await.unwrap(), None);
+}
+
 /// Would catch a sealed file's plan reported at its stored size (the wrong
 /// progress and the wrong size for a link's check): a private room's chunked
 /// file plans its plaintext size, under its stored size, and each chunk states

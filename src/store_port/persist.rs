@@ -2448,6 +2448,15 @@ impl StorePort for PersistStore {
         self.get_blob_impl(id).await
     }
 
+    async fn blob_part(
+        &self,
+        id: &BlobId,
+        from: u64,
+        len: u32,
+    ) -> Result<Option<crate::store_port::BlobPart>, PortError> {
+        self.blob_part_impl(id, from, len).await
+    }
+
     async fn adopt_blobs(
         &self,
         row: &RowId,
@@ -2480,7 +2489,7 @@ impl StorePort for PersistStore {
         _ctx: &[u8],
         declared_len: u64,
     ) -> Result<Result<BlobWriter, RefusalName>, PortError> {
-        self.begin_blob_impl(declared_len)
+        Ok(self.begin_blob_impl(declared_len))
     }
 
     async fn write_part(

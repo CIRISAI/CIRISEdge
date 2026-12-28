@@ -481,7 +481,7 @@ async fn store_port_live_blobs_a_row_admitted_elsewhere_keeps_the_parked_bytes_a
 async fn store_port_live_blobs_a_full_park_is_a_wait() {
     let r = room(0xb8).await;
     let s = &r.live.store;
-    let cap = s.inline_cap().unwrap();
+    let cap = s.inline_cap();
     let fits = ciris_persist::ask::blobs::PARK_MAX_BYTES / cap;
     let mut answers = Vec::new();
     for i in 0..=fits {
@@ -505,7 +505,7 @@ async fn store_port_live_blobs_a_full_park_is_a_wait() {
 async fn store_port_live_blobs_the_bounds_refuse_by_fixed_tokens() {
     let r = room(0xb5).await;
     let s = &r.live.store;
-    let cap = s.inline_cap().expect("the backend states its cap") as u64;
+    let cap = s.inline_cap() as u64;
     assert_eq!(cap, 1024 * 1024, "the store's default inline cap");
     let over = s.begin_blob(&[], cap + 1).await.unwrap();
     assert_eq!(over, Err(RefusalName::new(BLOB_OVER_CAP)));

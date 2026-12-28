@@ -633,6 +633,27 @@ pub enum ReadAnswer {
     No(RefusalName),
 }
 
+/// A part of a blob's stored bytes ([`StorePort::blob_part`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobPart {
+    /// The bytes, as stored.
+    pub bytes: Arc<[u8]>,
+    /// The stored length of the whole blob.
+    pub blob_len: u64,
+}
+
+/// The part of `whole` from byte `from`, at most `len` bytes, as a
+/// [`BlobPart`].
+#[must_use]
+pub fn part_of(whole: &[u8], from: u64, len: u32) -> BlobPart {
+    let start = usize::try_from(from).unwrap_or(usize::MAX).min(whole.len());
+    let end = start.saturating_add(len as usize).min(whole.len());
+    BlobPart {
+        bytes: Arc::from(whole.get(start..end).unwrap_or_default()),
+        blob_len: whole.len() as u64,
+    }
+}
+
 /// A blob being written, by the store's handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BlobWriter(pub u64);
@@ -1918,6 +1939,28 @@ pub trait StorePort: Send + Sync + 'static {
     async fn get_blob(&self, id: &BlobId) -> Result<Option<Arc<[u8]>>, PortError> {
         let _ = (id,);
         Err(PortError::Unavailable("get_blob not provided".to_owned()))
+    }
+
+    /// At most `len` bytes of blob `id` as stored, from byte `from` on, with
+    /// the stored length of the whole blob: what a serve reads, one part at a
+    /// time, so that it never holds a whole blob. A part that runs over the
+    /// end stops at the end, and one that begins at the end or beyond is no
+    /// bytes. `None`: not held (in the middle of a blob: cut since the read
+    /// before). No authority is checked here: the caller asked
+    /// [`StorePort::may_serve_blob`] first.
+    ///
+    /// The default reads the whole blob ([`StorePort::get_blob`]) and gives
+    /// the part of it.
+    async fn blob_part(
+        &self,
+        id: &BlobId,
+        from: u64,
+        len: u32,
+    ) -> Result<Option<BlobPart>, PortError> {
+        Ok(self
+            .get_blob(id)
+            .await?
+            .map(|whole| part_of(&whole, from, len)))
     }
 
     /// Keep blobs received for `row`, answers in order. At most

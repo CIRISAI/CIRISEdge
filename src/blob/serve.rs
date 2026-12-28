@@ -17,8 +17,12 @@
 //!   the end, a full queue. A miss carries no reason and no varied hint, so
 //!   the wire never says whether the node holds bytes the asker may not have.
 //! - **S3. Bounded, never awaited on the receive path.** A want that finds no
-//!   slot is missed at once. Pieces are cut lazily from the held bytes as the
-//!   pacer's tickets come back.
+//!   slot is missed at once. A blob is read from the store one part at a time
+//!   ([`ServeConfig::read_part`]), the next when the last piece of the one
+//!   held is offered, so a serve never holds a whole blob. Pieces are cut
+//!   lazily from the part held as the pacer's tickets come back. A part the
+//!   store no longer has (the blob was cut since the part before), or a blob
+//!   whose length changed, ends the serve with the one miss.
 //! - **S4. One transfer per tag.** A repeat want of a live `(link, tag)`
 //!   replaces it (the asker's resume at an offset after a gap or silence); it
 //!   never starts a second transfer. A repeat that finds the tag's ask still
@@ -37,7 +41,7 @@ use super::wire::{BlobFrame, BlobWantEntry, MAX_BLOB_LEN};
 use super::LinkFacts;
 use crate::mesh::frame::RowId;
 use crate::mesh::link::LinkHandle;
-use crate::store_port::{BlobId, MayServe, PeerRef};
+use crate::store_port::{BlobId, BlobPart, MayServe, PeerRef};
 
 /// A want missed because a table was full.
 pub const SERVE_OVERFLOW: &str = "blob_serve_overflow";
@@ -79,6 +83,9 @@ pub struct ServeConfig {
     pub per_link_serving: usize,
     /// Chunk bytes held for serving, node-wide.
     pub node_serving_bytes: u64,
+    /// The most bytes of one blob read from the store at once, and so the
+    /// most one serve holds.
+    pub read_part: u32,
     /// `may_serve_blob` asks out, node-wide.
     pub asks_in_flight: usize,
     /// Wants waiting for an ask slot, node-wide.
@@ -98,6 +105,7 @@ impl Default for ServeConfig {
         Self {
             per_link_serving: 4,
             node_serving_bytes: 32 * 1024 * 1024,
+            read_part: 256 * 1024,
             asks_in_flight: 16,
             queued_wants: 256,
             pieces_queued_per_link: 8,
@@ -136,12 +144,13 @@ pub enum ServeIn<'a> {
         /// The answer.
         may: MayServe,
     },
-    /// The answer to [`ServeOut::Read`]: the bytes, or `None` when not held.
+    /// The answer to [`ServeOut::Read`]: the part asked for with the blob's
+    /// whole length, or `None` when the blob is not held.
     Read {
         /// The read.
         read: u32,
-        /// The bytes as stored.
-        bytes: Option<Arc<[u8]>>,
+        /// The part, as stored.
+        part: Option<BlobPart>,
     },
     /// The pacer sent (or dropped) a piece offered with this ticket.
     Sent {
@@ -173,12 +182,17 @@ pub enum ServeOut {
         /// The blob.
         id: BlobId,
     },
-    /// Read the blob's bytes from the store and feed them back.
+    /// Read a part of the blob's bytes from the store
+    /// (`blob_part(id, from, len)`) and feed it back.
     Read {
         /// The read.
         read: u32,
         /// The blob.
         id: BlobId,
+        /// The first byte to read.
+        from: u32,
+        /// How many bytes, to the blob's end at most.
+        len: u32,
     },
     /// Offer a `CBPC` to the pacer as `Class::Blob`; report `Sent` when it goes.
     Offer {
@@ -206,8 +220,11 @@ enum Stage {
     Deciding,
     Asking(u32),
     Reading(u32),
+    /// The part held, the offset in the blob of its first byte, and the
+    /// offset of the next byte to send.
     Active {
-        bytes: Arc<[u8]>,
+        part: Arc<[u8]>,
+        at: u32,
         next: u32,
     },
 }
@@ -216,7 +233,11 @@ struct Serve {
     peer: PeerRef,
     row: RowId,
     id: BlobId,
+    /// Where the next read starts: the want's offset, then the end of each
+    /// part sent.
     offset: u32,
+    /// The blob's stored length, once the store answered.
+    total: u32,
     reserved: u64,
     stage: Stage,
 }
@@ -265,8 +286,9 @@ impl ServeBook {
         }
     }
 
-    /// Chunk bytes held for serving (reserved from the store's answer until
-    /// the last piece is offered, the want is cancelled, or the link goes).
+    /// Chunk bytes held for serving: for each serve the part it holds or has
+    /// asked the store for (reserved from the store's answer until the last
+    /// piece is offered, the want is cancelled, or the link goes).
     #[must_use]
     pub fn held_bytes(&self) -> u64 {
         self.reserved
@@ -311,7 +333,7 @@ impl ServeBook {
                 }
             }
             ServeIn::Answer { ask, may } => self.answer(ask, &may, out),
-            ServeIn::Read { read, bytes } => self.read(read, bytes, out),
+            ServeIn::Read { read, part } => self.read(read, part, out),
             ServeIn::Sent { ticket } => match self.tickets.remove(&ticket) {
                 Some(link) => {
                     self.node_pieces = self.node_pieces.saturating_sub(1);
@@ -401,6 +423,7 @@ impl ServeBook {
                         row,
                         id: w.blob_id,
                         offset: w.offset,
+                        total: 0,
                         reserved: 0,
                         stage: Stage::Queued,
                     },
@@ -520,39 +543,75 @@ impl ServeBook {
                     self.miss_one(link, tag, SERVE_BAD_RANGE, out);
                     return;
                 }
-                if self.reserved + u64::from(stored_len) > self.cfg.node_serving_bytes {
+                let len = self.part_len(offset, stored_len);
+                if self.reserved + u64::from(len) > self.cfg.node_serving_bytes {
                     self.miss_one(link, tag, SERVE_OVERFLOW, out);
                     return;
                 }
-                let read = self.next_read;
-                self.next_read = self.next_read.wrapping_add(1);
-                self.reserved += u64::from(stored_len);
-                self.reads.insert(read, Some((link, tag)));
                 if let Some(s) = self
                     .links
                     .get_mut(&link)
                     .and_then(|l| l.serves.get_mut(&tag))
                 {
-                    s.reserved = u64::from(stored_len);
-                    s.stage = Stage::Reading(read);
-                    out.push(ServeOut::Read { read, id: s.id });
+                    s.total = stored_len;
                 }
+                self.issue_read(link, tag, out);
             }
         }
     }
 
-    fn read(&mut self, read: u32, bytes: Option<Arc<[u8]>>, out: &mut Vec<ServeOut>) {
+    /// The length of the part that starts at `from` in a blob of `total`
+    /// bytes: to its end, and at most [`ServeConfig::read_part`] (at least
+    /// one byte, so a serve always moves).
+    fn part_len(&self, from: u32, total: u32) -> u32 {
+        total.saturating_sub(from).min(self.cfg.read_part.max(1))
+    }
+
+    /// Ask the store for the part of the serve's blob at its offset, and
+    /// hold that part's bytes against the node's limit in place of what the
+    /// serve held before.
+    fn issue_read(&mut self, link: LinkHandle, tag: u32, out: &mut Vec<ServeOut>) {
+        let Some((from, total)) = self
+            .links
+            .get(&link)
+            .and_then(|l| l.serves.get(&tag))
+            .map(|s| (s.offset, s.total))
+        else {
+            return;
+        };
+        let len = self.part_len(from, total);
+        let read = self.next_read;
+        self.next_read = self.next_read.wrapping_add(1);
+        self.reads.insert(read, Some((link, tag)));
+        if let Some(s) = self
+            .links
+            .get_mut(&link)
+            .and_then(|l| l.serves.get_mut(&tag))
+        {
+            self.reserved = self.reserved.saturating_sub(s.reserved) + u64::from(len);
+            s.reserved = u64::from(len);
+            s.stage = Stage::Reading(read);
+            out.push(ServeOut::Read {
+                read,
+                id: s.id,
+                from,
+                len,
+            });
+        }
+    }
+
+    fn read(&mut self, read: u32, part: Option<BlobPart>, out: &mut Vec<ServeOut>) {
         let Some(Some((link, tag))) = self.reads.remove(&read) else {
             out.push(ServeOut::Count(SERVE_STALE));
             return;
         };
-        let reserved = self
+        let asked = self
             .links
             .get(&link)
             .and_then(|l| l.serves.get(&tag))
             .filter(|s| matches!(s.stage, Stage::Reading(r) if r == read))
-            .map(|s| s.reserved);
-        let Some(reserved) = reserved else {
+            .map(|s| (s.reserved, s.total));
+        let Some((reserved, total)) = asked else {
             out.push(ServeOut::Count(SERVE_STALE));
             return;
         };
@@ -563,11 +622,14 @@ impl ServeBook {
         {
             s.stage = Stage::Deciding;
         }
-        let Some(bytes) = bytes else {
+        // Not held: at the first part, or cut since the part before.
+        let Some(part) = part else {
             self.miss_one(link, tag, SERVE_ABSENT, out);
             return;
         };
-        if bytes.len() as u64 != reserved {
+        // The blob is not the length the store said, or the part is not the
+        // one asked for.
+        if part.blob_len != u64::from(total) || part.bytes.len() as u64 != reserved {
             self.miss_one(link, tag, SERVE_LENGTH_CHANGED, out);
             return;
         }
@@ -576,8 +638,12 @@ impl ServeBook {
             .get_mut(&link)
             .and_then(|l| l.serves.get_mut(&tag))
         {
-            let next = s.offset;
-            s.stage = Stage::Active { bytes, next };
+            let at = s.offset;
+            s.stage = Stage::Active {
+                part: part.bytes,
+                at,
+                next: at,
+            };
         }
     }
 
@@ -676,13 +742,13 @@ impl ServeBook {
             return false;
         };
         let reserved = s.reserved;
-        let Stage::Active { bytes, next } = &mut s.stage else {
+        let total = s.total;
+        let Stage::Active { part, at, next } = &mut s.stage else {
             return false;
         };
-        let total = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-        let from = usize::try_from(*next).unwrap_or(usize::MAX);
-        let take = piece_max.min(bytes.len().saturating_sub(from));
-        let Some(slice) = bytes.get(from..from + take) else {
+        let from = usize::try_from(next.saturating_sub(*at)).unwrap_or(usize::MAX);
+        let take = piece_max.min(part.len().saturating_sub(from));
+        let Some(slice) = part.get(from..from + take) else {
             return false;
         };
         let frame = BlobFrame::Piece {
@@ -693,6 +759,11 @@ impl ServeBook {
         };
         *next += u32::try_from(take).unwrap_or(0);
         let done = *next >= total;
+        // The part held is sent and the blob goes on: read the next part.
+        let part_sent = !done && from + take >= part.len();
+        if part_sent {
+            s.offset = *next;
+        }
         l.in_pacer += 1;
         self.node_pieces += 1;
         let ticket = self.next_ticket;
@@ -709,6 +780,8 @@ impl ServeBook {
                 l.serves.remove(&tag);
             }
             self.reserved = self.reserved.saturating_sub(reserved);
+        } else if part_sent {
+            self.issue_read(link, tag, out);
         }
         true
     }

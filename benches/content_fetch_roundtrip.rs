@@ -98,10 +98,12 @@ fn fetch(
                     },
                     &mut out,
                 ),
-                ServeOut::Read { read, .. } => book.handle(
+                ServeOut::Read {
+                    read, from, len, ..
+                } => book.handle(
                     ServeIn::Read {
                         read,
-                        bytes: Some(blob.clone()),
+                        part: Some(ciris_edge::store_port::part_of(blob, u64::from(from), len)),
                     },
                     &mut out,
                 ),
