@@ -3,9 +3,9 @@
 //! Pure: `now_ms` passed in, no I/O, every table bounded, randomness from a
 //! seeded xorshift. A thin driver runs the outputs against the store, the hub
 //! and the pacer and feeds the answers back. The receive path (a piece, a
-//! miss) never waits for the store: a piece's bytes are handed on as an
-//! action ([`PullOut::Store`]) and the store's answer comes back later
-//! ([`PullIn::Stored`]).
+//! miss) never waits for the store: the bytes that came are handed on as an
+//! action ([`PullOut::Store`]), a run at a time, and the store's answer
+//! comes back later ([`PullIn::Stored`]).
 //!
 //! # The rule (design B.8)
 //!
@@ -30,7 +30,8 @@
 //!
 //! The store checks each blob against its id, once: the bytes go to it in
 //! order as they arrive ([`PullOut::Begin`], [`PullOut::Store`],
-//! [`PullOut::Finish`]) and this core hashes nothing and holds no blob. Each
+//! [`PullOut::Finish`]), in runs of [`PullConfig::store_run`], and this core
+//! hashes nothing and holds no blob. Each
 //! want writes into a receiver of its own, so the bytes of two holders are
 //! never joined and the store's `Mismatch` names its sender: that holder is
 //! struck and demoted (`dishonest_strike_limit`). A second want for the same
@@ -199,6 +200,12 @@ pub struct PullConfig {
     pub ewma_alpha: f64,
     /// Chunks per adopt batch.
     pub adopt_batch: usize,
+    /// The least bytes handed to the store at once while a blob arrives. A
+    /// piece on a link without streams is a few hundred bytes, and each
+    /// hand-on is a message to the receiver's task and a call of the store.
+    /// A shorter run goes with a blob's first and last bytes, and when the
+    /// last hand-on was [`STORE_RUN_WAIT_MS`] ago.
+    pub store_run: u32,
     /// Holders per pull.
     pub max_holders: usize,
     /// Chunk entries per plan page.
@@ -232,6 +239,7 @@ impl Default for PullConfig {
             silence_windows: 3,
             ewma_alpha: 0.3,
             adopt_batch: 16,
+            store_run: 16 * 1024,
             max_holders: 64,
             plan_page: 1024,
             park_backoff_min_ms: 5_000,
@@ -241,6 +249,12 @@ impl Default for PullConfig {
         }
     }
 }
+
+/// The longest bytes that came in order wait for a run to fill
+/// ([`PullConfig::store_run`]) before they are handed to the store, in
+/// milliseconds: a slow sender's bytes still reach the receiver often enough
+/// that it is not taken for idle.
+pub const STORE_RUN_WAIT_MS: u64 = 1_000;
 
 /// Who asked for the pull.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -750,9 +764,12 @@ struct TagState {
     id: BlobId,
     /// The bytes that came in order, from the blob's start.
     got: u32,
-    /// Of them, those not handed to the store: none between two pieces, but
-    /// all of a manifest's, which is gathered whole.
+    /// Of them, those not handed to the store: less than a run
+    /// ([`PullConfig::store_run`]) between two pieces, but all of a
+    /// manifest's, which is gathered whole.
     buf: Vec<u8>,
+    /// When bytes were last handed to the store.
+    handed_ms: u64,
     /// The store's receiver this want writes into, from its first bytes on.
     recv: Option<u32>,
     total: Option<u32>,
@@ -851,8 +868,9 @@ impl PullBook {
     }
 
     /// The bytes of blobs on their way that the book holds: pieces past a
-    /// hole, and a manifest being gathered or waiting for the store. None of
-    /// a blob the store receives stays here between two pieces.
+    /// hole, a manifest being gathered or waiting for the store, and of a
+    /// blob the store receives less than a run
+    /// ([`PullConfig::store_run`]).
     #[must_use]
     pub fn buffered_bytes(&self) -> usize {
         let tags: usize = self
@@ -1986,8 +2004,9 @@ impl PullBook {
         t.last_ms = now;
         t.rewants = 0;
         Self::take_piece(t, offset, total, bytes, out);
-        // The bytes in order go to the store now, into this want's own
-        // receiver. A manifest is gathered: the store takes it whole.
+        // The bytes in order go to the store, into this want's own receiver:
+        // begun with the first of them, then a run at a time. A manifest is
+        // gathered: the store takes it whole.
         let gathered = self.pulls.get(&row).is_some_and(|p| p.manifest);
         if !gathered && !t.buf.is_empty() {
             let want = Recv {
@@ -1997,10 +2016,17 @@ impl PullBook {
                 tag: Some(tag),
             };
             let recv = Self::receiver_of(&mut self.recvs, &mut self.next_recv, t, want, total, out);
-            out.push(PullOut::Store {
-                recv,
-                bytes: Arc::from(std::mem::take(&mut t.buf)),
-            });
+            let run = usize::try_from(self.cfg.store_run).unwrap_or(usize::MAX);
+            if t.buf.len() >= run
+                || t.got >= total
+                || now.saturating_sub(t.handed_ms) >= STORE_RUN_WAIT_MS
+            {
+                t.handed_ms = now;
+                out.push(PullOut::Store {
+                    recv,
+                    bytes: Arc::from(std::mem::take(&mut t.buf)),
+                });
+            }
         }
         let finished = t.got >= total;
         // A hole is asked for only once the stream has ended: a re-want of a
@@ -2802,6 +2828,7 @@ impl PullBook {
                 id,
                 got: 0,
                 buf: Vec::new(),
+                handed_ms: 0,
                 recv: None,
                 total: None,
                 sent_ms: now,

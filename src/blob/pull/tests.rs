@@ -110,6 +110,8 @@ struct World {
     /// Receivers begun, written to (in bytes), finished and given up.
     begun: usize,
     written: u64,
+    /// How often bytes were handed to the store.
+    hand_ons: u64,
     finished: usize,
     aborted: Vec<u32>,
     /// The most bytes the book held of blobs on their way.
@@ -120,6 +122,9 @@ struct World {
     store_asks: Vec<&'static str>,
     stuck: Vec<PullStuck>,
     piece_len: usize,
+    /// The time from one piece to the next, in milliseconds, beside the one
+    /// each step takes.
+    piece_gap_ms: u64,
     auto_links: bool,
     /// Piece offsets the network sheds once (any tag).
     shed_offsets: BTreeSet<u32>,
@@ -179,6 +184,7 @@ impl World {
             receiving: BTreeMap::new(),
             begun: 0,
             written: 0,
+            hand_ons: 0,
             finished: 0,
             aborted: Vec::new(),
             most_buffered: 0,
@@ -188,6 +194,7 @@ impl World {
             store_asks: Vec::new(),
             stuck: Vec::new(),
             piece_len: 300,
+            piece_gap_ms: 0,
             auto_links: true,
             shed_offsets: BTreeSet::new(),
             shed_every: None,
@@ -393,6 +400,7 @@ impl World {
                     r.2.extend_from_slice(&bytes);
                     assert!(r.2.len() <= r.3 as usize, "never more than the total");
                     self.written += bytes.len() as u64;
+                    self.hand_ons += 1;
                 }
             }
             PullOut::Finish { recv } => {
@@ -459,7 +467,7 @@ impl World {
                         }
                         continue;
                     }
-                    self.now += 1;
+                    self.now += 1 + self.piece_gap_ms;
                     self.feed(PullIn::Piece {
                         from,
                         tag,
@@ -1917,12 +1925,17 @@ fn cancels_to(w: &World, to: &PeerRef) -> Vec<u32> {
         .collect()
 }
 
-/// Catches a puller that holds a blob while it arrives: every byte goes to
-/// the store with the piece that brought it, in order, and the store is told
-/// when the last is in. Nothing of a blob stays in the book between pieces.
+/// Catches a puller that holds a blob while it arrives: with a run of one
+/// byte, every byte goes to the store with the piece that brought it, in
+/// order, and the store is told when the last is in. Nothing of a blob stays
+/// in the book between pieces.
 #[test]
 fn the_bytes_of_a_blob_go_to_the_store_as_they_arrive_and_none_stay_in_the_book() {
-    let mut w = World::new(5, 2_000, &honest3());
+    let cfg = PullConfig {
+        store_run: 1,
+        ..PullConfig::default()
+    };
+    let mut w = World::with(cfg, 5, 2_000, &honest3());
     w.start();
     w.run();
     assert!(w.complete());
@@ -1932,6 +1945,56 @@ fn the_bytes_of_a_blob_go_to_the_store_as_they_arrive_and_none_stay_in_the_book(
     assert!(w.aborted.is_empty());
     assert_eq!(w.book.receivers(), 0);
     w.assert_adopted_exactly_once();
+}
+
+/// Small pieces are handed to the store a run at a time: a piece on a link
+/// without streams is a few hundred bytes, and each hand-on is a call of the
+/// store. Catches a hand-on for every piece, a blob held whole until its end,
+/// and bytes left in the book when the blob is in: the first and the last
+/// bytes go at once, and between them less than a run and a piece waits.
+#[test]
+fn small_pieces_are_handed_to_the_store_a_run_at_a_time() {
+    let cfg = PullConfig {
+        store_run: 1_000,
+        ..PullConfig::default()
+    };
+    let (chunks, len) = (2u64, 6_000u64);
+    let mut w = World::with(cfg, 2, 6_000, &[(1, Behavior::Honest, 0)]);
+    w.piece_len = 300;
+    w.start();
+    w.run();
+    assert!(w.complete());
+    assert_eq!(w.written, chunks * len, "every byte written once");
+    let pieces = chunks * len / 300;
+    // The first piece of each blob, then runs of four pieces (1,200 bytes).
+    assert!(
+        w.hand_ons <= chunks * (2 + len / 1_000),
+        "{} hand-ons for {pieces} pieces",
+        w.hand_ons
+    );
+    assert!(w.hand_ons >= chunks * 2, "not held whole: {}", w.hand_ons);
+    assert!(
+        w.most_buffered < 1_000 + 300,
+        "less than a run and a piece waits: {}",
+        w.most_buffered
+    );
+    assert_eq!(w.book.buffered_bytes(), 0);
+    w.assert_adopted_exactly_once();
+}
+
+/// A slow sender's bytes do not wait for a run to fill: what came is handed
+/// on when the last hand-on was [`STORE_RUN_WAIT_MS`] ago, so the store's
+/// receiver hears of them and is not given up as idle.
+#[test]
+fn a_slow_senders_bytes_do_not_wait_for_a_run_to_fill() {
+    let mut w = World::new(1, 3_000, &[(1, Behavior::Honest, 0)]);
+    w.piece_len = 300;
+    w.piece_gap_ms = STORE_RUN_WAIT_MS;
+    w.start();
+    w.run();
+    assert!(w.complete());
+    assert_eq!(w.written, 3_000);
+    assert_eq!(w.hand_ons, 3_000 / 300, "each piece went on by itself");
 }
 
 /// A piece past a hole is the one thing kept here: it waits for the hole,
