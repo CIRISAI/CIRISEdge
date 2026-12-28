@@ -75,6 +75,13 @@ async fn persist_adapter_a_blocked_persons_node_gets_no_answer_until_the_block_i
     let net = MemNet::new(41);
     let mut cn = mesh_config(&n, layer_of(&net, &n), vec![]);
     cn.verifier = Arc::new(TakenAs(a.record.clone(), a.key.clone()));
+    // The door's own limit is not what is tested here. Its default lets a key
+    // make three requests a minute, which the three below use up: one of them
+    // proven again when the two ends' links fold into one would leave none
+    // for the last, and the door's `Busy` (or its silence) would be read as
+    // the block.
+    cn.request_door.per_key_per_window = 12;
+    cn.request_door.per_link_per_window = 24;
     let mut ca = mesh_config(&a, layer_of(&net, &a), vec![n.dest]);
     ca.signer = Arc::new(Unsigned);
     let mn = Mesh::start(cn)
@@ -119,7 +126,16 @@ async fn persist_adapter_a_blocked_persons_node_gets_no_answer_until_the_block_i
     keep(&n.store, &lift).await;
     assert_eq!(refused(&a.key).await, Refuses::No);
     let after = asked(&ma, &n, Duration::from_secs(20)).await;
-    assert_eq!(after, Ok(Status::Ok), "the block is withdrawn");
+    // What each end counted, said when the answer is not the one expected:
+    // the door's own limits answer `Busy` too.
+    let counted = |m: &MeshHandle| format!("{:?}", m.metrics_totals());
+    assert_eq!(
+        after,
+        Ok(Status::Ok),
+        "the block is withdrawn; n counted {}; a counted {}",
+        counted(&mn),
+        counted(&ma)
+    );
     ma.shutdown(Duration::from_secs(2)).await;
     mn.shutdown(Duration::from_secs(2)).await;
 }
