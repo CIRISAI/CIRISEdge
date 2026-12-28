@@ -1,0 +1,103 @@
+name: fork platforms
+
+# Fork only: ci.yml's Linux `test` job, on Windows and macOS. The feature sets
+# and the list of tests that run alone are ci.yml's; keep them the same.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-platforms-${{ github.sha }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  test:
+    name: lib tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The sources and their test fixtures are read as they are committed.
+      - name: keep LF line endings (Windows)
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      # No SQLite is installed. On Windows ciris-verify-core turns on rusqlite's
+      # `bundled`, so it is compiled from source; on macOS the build links the
+      # libsqlite3 that ships with the system SDK.
+      - uses: dtolnay/rust-toolchain@1.97.0
+        id: toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+          cache-on-failure: true
+      # Every step runs even when an earlier one failed, so that one run shows
+      # all the failures. The job still fails.
+      - name: cargo test --lib
+        run: >-
+          cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
+          --skip node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
+          --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
+          --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
+          --skip persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+      - name: cargo test --lib (real-node link tests, alone)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: >-
+          cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
+          --test-threads 1
+          node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
+          node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
+          node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
+          persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+      - name: cargo test --lib (no rooms-mls)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: >-
+          cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
+          --skip node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
+          --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
+          --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
+          --skip persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+      - name: cargo test --lib (no rooms-mls, real-node link tests, alone)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: >-
+          cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
+          --test-threads 1
+          node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
+          node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
+          node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
+          persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+
+  # ci.yml builds the device and the Apple-silicon simulator. This is the one
+  # iOS target it leaves out: the simulator on an Intel Mac.
+  ios-x86_64-sim:
+    name: ios cross-build (Intel simulator)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          targets: x86_64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-x86_64-sim
+          cache-on-failure: true
+      - name: cargo build
+        run: cargo build --lib --target x86_64-apple-ios --features transport-reticulum
+      - name: cargo build without rooms-mls
+        run: cargo build --lib --target x86_64-apple-ios --no-default-features --features transport-reticulum
