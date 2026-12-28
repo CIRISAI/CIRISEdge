@@ -1480,12 +1480,18 @@ async fn exchange_between_with(
     }
     // The counters are read once the exchange has happened, not after a fixed
     // sleep: a session starts after the crossing settle and asks the store
-    // about its feed before it reads its first frame.
+    // about its feed before it reads its first frame. Every token asserted
+    // below is waited for here: an end can have applied the other's object
+    // before its own session has counted its window, and the maps are read
+    // once.
     for m in [&ma, &mb] {
         accord_counted(
             m,
             &[
+                "mesh_accord_window_opened",
+                "mesh_accord_row_sent",
                 "mesh_accord_row_received",
+                "mesh_accord_object_sent",
                 "mesh_accord_object_received",
                 "mesh_accord_object_applied",
             ],
