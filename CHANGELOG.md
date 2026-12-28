@@ -2,19 +2,14 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
-## 47.11.0 - unreleased
+## 47.11.0
 
 **Back up the store before the first start:** persist v63.8.0 changes it at the first open (V318, V319), and 47.10.1
 and older do not open it after that.
 
 ### Security
-- **A node gives only what came to it with a row, and to whom that row may go** (persist v63.8.0). Whoever holds a
-  signed row reads the digests of its words and files off it, and a node took them at their word in any other row
-  that states them. Somebody with a changed app, who shared a room or a contact with a node, could have it give them
-  other people's words and files, or delete them there. The words of a private room came sealed. Every version since
-  47.0.1 is affected: update every node. In Edge a question about a file's bytes names the row it is about
-  (`StorePort::has_blobs`, `may_offer_blob` and `may_receive_blob` take it), and only that row answers.
-- **A room's key is not used again once it went to somebody who has no place in the room** (persist v63.8.0).
+- persist v63.8.0 has fixes for who is given a row's words and files, and for when a room's key is used again. Its
+  changelog has them, under Security.
 
 ### Fixed
 - **Where a line does not carry every voice, no speaker is lost for the others** (#1271). What did not fit was
@@ -84,6 +79,8 @@ and older do not open it after that.
   processor's own instructions. A relay that searches many paths is as fast as an idle one, a transfer ends only on
   its receiver's word and does not come twice, and pictures on bulk streams come nearly as soon as the path can bring
   them.
+- **A question about a file's bytes names the row it is about**: `StorePort::has_blobs`, `may_offer_blob` and
+  `may_receive_blob` take it, and only that row answers. The same bytes can belong to files of two rows.
 - **CIRISVerify 27.4.0**: what an agent's further key signs is the agent's. It no longer brings `zbus` 3 along
   (RUSTSEC-2026-0724).
 - **An agent that runs on two devices of its owner's is one agent on both** (CIRISAgent#840). What it keeps are

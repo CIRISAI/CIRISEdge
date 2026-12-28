@@ -1,11 +1,6 @@
 # CIRISEdge Release Notes
 
-# v47.11.0: one agent on several devices (unreleased)
-
-**Update every node.** Since 47.0.1 somebody with a changed app, who shared a room or a contact with a node, could
-have that node give them other people's words and files, or delete them there. The words of a private room are sealed
-for its members, and nobody else could open those. persist v63.8.0 closes it, and its changelog says how. A node no
-longer does this once it is updated, and a room is safe once all its members' nodes are. There is nothing to set.
+# v47.11.0: one agent on several devices
 
 **Back up the store before the first start.** The store is changed when this version opens it for the first time
 (persist v63.8.0, migrations V318 and V319), and 47.10.1 and older do not open it after that. On a node that holds
@@ -15,7 +10,8 @@ persist's changelog says when, and how the holders can keep that from happening.
 **One agent on two devices.** An assistant that its owner runs on two devices of theirs can be one and the same
 on both: what it learns on one it knows on the other, and what it is told to forget is gone from both. Its notes
 travel between the owner's devices as the owner's own things do, sealed, and nobody else is sent them. The rest of
-it is in persist v63.8.0 and CIRISServer (CIRISAgent#840).
+it is in persist v63.8.0 and CIRISServer (CIRISAgent#840). persist v63.8.0 also brings security fixes; its changelog
+has them.
 
 **Calls that hold on.** Four things that showed on real devices:
 
