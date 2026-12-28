@@ -40,6 +40,16 @@
 //! forged, and the link survives them. A bad tag has one token whatever the
 //! cause, so a peer learns nothing from which byte was wrong.
 //!
+//! # Streams
+//!
+//! A stream does not pass this seal: it would be refused once 128 frames had
+//! passed it. It has the stream seal ([`LinkSeal::open_stream`],
+//! [`LinkSeal::accept_stream`]; module `stream`), keyed from the same
+//! direction keys. Its phase 0 is retired apart from the lanes'
+//! ([`LinkSeal::retire_previous_streams`]): a lane is ordered, so a phase-1
+//! frame says every phase-0 frame of that lane has arrived, and streams are
+//! not.
+//!
 //! # Order of use at a promotion
 //!
 //! Call [`LinkSeal::rekey`] when the new keys exist. The responder seals the
@@ -47,8 +57,17 @@
 //! initiator calls `rekey` when the promotion message arrives, then seals its
 //! confirmation under the new phase.
 
+use ciris_crypto::transit::link_stream::{LinkStreamAcceptor, LinkStreamSender};
 use ciris_crypto::transit::{seal_frame, FrameError, FrameOpener, OpenOutcome, SEAL_OVERHEAD};
 use zeroize::Zeroizing;
+
+mod stream;
+
+use stream::StreamSeal;
+pub use stream::{
+    AcceptedStream, StreamOpener, StreamSealError, StreamSealer, StreamUnit, STREAM_META_MAX,
+    STREAM_META_OVERHEAD, STREAM_RECORD_OVERHEAD, STREAM_SEALED_META_MAX, STREAM_UNIT_MAX,
+};
 
 pub use ciris_crypto::transit::Lane;
 
@@ -234,6 +253,8 @@ pub struct LinkSeal {
     /// The next counter per lane, `None` once spent.
     next: [Option<u64>; LANES],
     opener: FrameOpener,
+    /// The seal of the link's streams, both directions.
+    streams: StreamSeal,
     max_frame: usize,
 }
 
@@ -260,6 +281,10 @@ impl LinkSeal {
             role,
             next: [Some(0); LANES],
             opener: FrameOpener::from_session_keys(role, keys, &link_id.0),
+            streams: StreamSeal::new(
+                LinkStreamSender::from_session_keys(role, keys, &link_id.0),
+                LinkStreamAcceptor::from_session_keys(role, keys, &link_id.0),
+            ),
             max_frame: DEFAULT_MAX_FRAME,
         }
     }
@@ -284,6 +309,10 @@ impl LinkSeal {
             role: Role::Initiator,
             next: [Some(0); LANES],
             opener: FrameOpener::new(Role::Initiator, &i2r, &r2i, &link_id.0),
+            streams: StreamSeal::new(
+                LinkStreamSender::new(Role::Initiator, &i2r, &r2i, &link_id.0),
+                LinkStreamAcceptor::new(Role::Initiator, &i2r, &r2i, &link_id.0),
+            ),
             max_frame: DEFAULT_MAX_FRAME,
         }
     }
@@ -388,6 +417,11 @@ impl LinkSeal {
             return Err(SealError::BadPhase);
         }
         self.opener.promote_session_keys(new_keys)?;
+        // The frame opener has just refused a second promotion, so this one is
+        // the streams' first too.
+        self.streams
+            .promote(new_keys)
+            .map_err(|_| SealError::AlreadyPromoted)?;
         self.send1 = Some(Zeroizing::new(*new_keys.seal_key(self.role)));
         self.open1 = Some(Zeroizing::new(*new_keys.open_key(self.role)));
         Ok(())
@@ -395,10 +429,54 @@ impl LinkSeal {
 
     /// Drop phase 0's open key on every lane. Call it when the handshake
     /// budget after a promotion has run out. Before a promotion it does
-    /// nothing.
+    /// nothing. It leaves the streams' phase 0: see
+    /// [`Self::retire_previous_streams`].
     pub fn retire_previous(&mut self) {
         self.opener.retire_phase0();
         self.open0_held = false;
+    }
+
+    /// Open the next stream this end sends on the link: its sealer, and its
+    /// own meta `meta` sealed, to hand to the carrier as the stream's meta.
+    /// The stream is numbered here and sealed under the newest phase. A
+    /// stream opened again is a new stream.
+    ///
+    /// # Errors
+    /// [`StreamSealError::OwnMetaTooLong`], which spends no number, and
+    /// [`StreamSealError::NumbersExhausted`].
+    pub fn open_stream(&mut self, meta: &[u8]) -> Result<(StreamSealer, Vec<u8>), StreamSealError> {
+        self.streams.open(meta)
+    }
+
+    /// Read the sealed meta of a stream the far end opened.
+    ///
+    /// # Errors
+    /// See [`StreamSealError`] and [`StreamSealError::closes_link`]. A stream
+    /// of a retired phase ([`StreamSealError::StalePhase`]) and one that came
+    /// twice or too late ([`StreamSealError::Replayed`]) are dropped and the
+    /// link lives on.
+    pub fn accept_stream(&mut self, sealed_meta: &[u8]) -> Result<AcceptedStream, StreamSealError> {
+        self.streams.accept(sealed_meta)
+    }
+
+    /// Stop reading phase-0 streams. Call it one handshake budget after the
+    /// promotion and not before: streams overtake one another, so a phase-1
+    /// stream says nothing about the phase-0 streams still on their way.
+    /// Before a promotion it does nothing.
+    pub fn retire_previous_streams(&mut self) {
+        self.streams.retire_previous();
+    }
+
+    /// Streams dropped as a stale phase.
+    #[must_use]
+    pub fn stream_stale_phase_count(&self) -> u64 {
+        self.streams.stale_phase_count()
+    }
+
+    /// Streams dropped because their number was had or too far behind.
+    #[must_use]
+    pub fn stream_replay_count(&self) -> u64 {
+        self.streams.replay_count()
     }
 
     /// The per-hop media keys of this link, derived inside the seal so the

@@ -48,6 +48,7 @@ pub mod seal;
 pub mod shape;
 pub mod stall;
 pub mod strangers;
+pub mod streams;
 pub mod wire;
 
 pub use gauge::{GateVerdict, Scope, TelemetryEvent};

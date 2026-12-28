@@ -158,7 +158,8 @@ fn own_spec(
     Spec {
         name,
         me,
-        kid: sha(format!("kid-{name}").as_bytes()),
+        // As in production: the thumbprint the identity reference names.
+        kid: sha(format!("id:{name}").as_bytes()),
         dest,
         seed,
         store,

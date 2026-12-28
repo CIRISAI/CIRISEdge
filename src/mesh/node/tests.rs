@@ -157,7 +157,9 @@ pub(super) fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
     Spec {
         name,
         me,
-        kid: sha(format!("kid-{name}").as_bytes()),
+        // As in production: the key id is the thumbprint the identity
+        // reference names. A node addresses what it asks by itself with it.
+        kid: sha(format!("id:{name}").as_bytes()),
         dest,
         seed,
         store,
@@ -2059,6 +2061,8 @@ mod wire_witness_restart;
 mod wire_witness_shutdown;
 #[path = "wire_witness_strangers.rs"]
 mod wire_witness_strangers;
+#[path = "wire_witness_streams.rs"]
+mod wire_witness_streams;
 
 /// One envelope handed to the host: its id, its recipient and its bytes.
 type Delivered = ([u8; 16], [u8; RECIPIENT_LEN], Vec<u8>);
@@ -2402,6 +2406,17 @@ impl LinkLayer for OneHop {
     }
     fn link_profile(&self, link: LinkHandle) -> crate::mesh::link::LinkProfile {
         self.inner.link_profile(link)
+    }
+    async fn open_stream(
+        &self,
+        link: LinkHandle,
+        meta: &[u8],
+        options: crate::mesh::link::StreamOptions,
+    ) -> Result<Box<dyn crate::mesh::link::StreamOut>, crate::mesh::link::StreamError> {
+        self.inner.open_stream(link, meta, options).await
+    }
+    fn take_streams(&self) -> Option<mpsc::Receiver<Box<dyn crate::mesh::link::StreamIn>>> {
+        self.inner.take_streams()
     }
 }
 

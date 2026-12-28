@@ -138,7 +138,9 @@ use super::handshake::{
     Attribution, InitiatorHandshake, InitiatorStep, LinkId, Mode, PromotionStep,
     ResponderHandshake, ResponderStep, Role, SessionKeys, StaticDecap, STATIC_PUBLIC_LEN,
 };
-use super::link::{CloseReason, Datagram, LinkError, LinkEvent, LinkHandle, LinkLayer, PathKind};
+use super::link::{
+    CloseReason, Datagram, LinkError, LinkEvent, LinkHandle, LinkLayer, PathKind, StreamIn,
+};
 use super::media::{
     media_endpoint_with_gate, GateState, MediaGate, MediaIn, MediaOutcome, MediaPort, MediaSink,
     SharedSeal, MEDIA_IN_CAPACITY,
@@ -149,6 +151,9 @@ use super::seal::{Lane, LinkSeal, SealError};
 use super::shape::cell::{OfferKind, ShapeOffer, OFFER_MAGIC};
 use super::shape::MAX_SHAPED_MESSAGE;
 use super::strangers::{LinkGate, StrangerGate, Why};
+use super::streams::{
+    stream_endpoint, LinkStreams, StreamOutcome, StreamSink, STREAMS_IN_CAPACITY,
+};
 use super::wire::pacer::LinkPacers;
 use crate::store_port::{
     NodeAtAnswer, PeerRef, PortError, PutOutcome, RouteAnswer, RowId, StorePort,
@@ -1871,6 +1876,7 @@ pub struct LinkMedia {
 }
 
 type Sinks = Arc<Mutex<std::collections::HashMap<LinkHandle, MediaSink>>>;
+type StreamSinks = Arc<Mutex<std::collections::HashMap<LinkHandle, StreamSink>>>;
 
 /// The node-wide admission core, shared by every link task. Each call is one
 /// short hold of the lock; a `Close` it orders is carried out here.
@@ -1956,6 +1962,10 @@ pub struct LinkUp {
     pub state: watch::Receiver<LinkState>,
     /// The link's media endpoint, when the link layer carries datagrams.
     pub media: Option<LinkMedia>,
+    /// The link's sealed streams. A layer that carries none refuses each
+    /// open by name. The streams' gate is the media gate: shut until the
+    /// link is attributed, and across a promotion.
+    pub streams: Option<LinkStreams>,
     /// The plane the link was opened for: [`PLANE_IDENTITY`] or [`PLANE_MEDIA`].
     pub plane: u8,
 }
@@ -2149,6 +2159,7 @@ pub async fn run_links_with(
         shutdown: None,
         events: None,
         datagrams: None,
+        streams: None,
         admit: None,
         direct: None,
         anchors: None,
@@ -2207,6 +2218,10 @@ pub struct RunOptions {
     /// The layer's datagram stream, if the caller already took it. When
     /// `None` the loop takes it from the layer itself.
     pub datagrams: Option<mpsc::Receiver<Datagram>>,
+    /// The streams the layer's peers open, if the caller already took them
+    /// (the node does, to learn whether its layer carries streams at all).
+    /// When `None` the loop takes them from the layer itself.
+    pub streams: Option<mpsc::Receiver<Box<dyn StreamIn>>>,
     /// Limits of the node-wide admission core. `None` runs without one.
     pub admit: Option<AdmitConfig>,
     /// The direct-link wire, which takes the layer's four direct events.
@@ -2327,6 +2342,7 @@ pub async fn run_links_full(
         shutdown,
         events,
         datagrams,
+        streams,
         admit,
         direct,
         anchors,
@@ -2343,6 +2359,8 @@ pub async fn run_links_full(
     admit_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut datagrams = datagrams.or_else(|| layer.take_datagrams());
     let sinks: Sinks = Sinks::default();
+    let mut streams = streams.or_else(|| layer.take_streams());
+    let stream_sinks: StreamSinks = StreamSinks::default();
     let mut events = match events {
         Some(e) => e,
         None => layer.take_events().ok_or(RunError::EventsTaken)?,
@@ -2359,6 +2377,16 @@ pub async fn run_links_full(
                     route_datagram(&sinks, &stats, &d);
                 } else {
                     datagrams = None;
+                }
+                continue;
+            }
+            s = recv_stream(&mut streams) => {
+                // A stream does not wait here: it is queued for its link's
+                // reader or refused. A forged one closes its link.
+                if let Some(s) = s {
+                    route_stream(&stream_sinks, &stats, &layer, s).await;
+                } else {
+                    streams = None;
                 }
                 continue;
             }
@@ -2426,6 +2454,7 @@ pub async fn run_links_full(
                     notes: notes.clone(),
                     dialled: if initiator { peer_destination } else { None },
                     sinks: sinks.clone(),
+                    stream_sinks: stream_sinks.clone(),
                     gate: gate.clone(),
                     adm_keyed: false,
                     adm_attributed: false,
@@ -2622,6 +2651,7 @@ struct LinkTask {
     dialled: Option<[u8; 16]>,
     strangers: Option<Arc<StrangerGate>>,
     sinks: Sinks,
+    stream_sinks: StreamSinks,
     gate: Option<Arc<AdmissionGate>>,
     adm_keyed: bool,
     adm_attributed: bool,
@@ -2768,6 +2798,18 @@ impl std::fmt::Debug for ShapeSink {
 }
 
 impl LinkTask {
+    /// The link's media and stream sinks go: nothing more is handed to it.
+    fn drop_sinks(&self) {
+        self.sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.link);
+        self.stream_sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.link);
+    }
+
     async fn run(
         mut self,
         initiator: bool,
@@ -2848,10 +2890,7 @@ impl LinkTask {
         // The media gate shuts and the sink goes before the link is reported
         // closed.
         self.session.media_gate().set(GateState::Closed);
-        self.sinks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.link);
+        self.drop_sinks();
         self.stats.link_closed(self.link);
         // HOOKUP pacer: the link closed; what it still held is released.
         if let Some(p) = &self.pacing {
@@ -3600,6 +3639,21 @@ impl LinkTask {
             }
             _ => None,
         };
+        // One stream endpoint per link, on the same seal and the same gate.
+        let streams = self.session.shared_seal().map(|seal| {
+            let (port, sink, inbound) = stream_endpoint(
+                self.link,
+                self.layer.clone(),
+                seal,
+                STREAMS_IN_CAPACITY,
+                self.session.media_gate(),
+            );
+            self.stream_sinks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(self.link, sink);
+            LinkStreams { port, inbound }
+        });
         let handed = LinkUp {
             link: self.link,
             peer,
@@ -3614,6 +3668,7 @@ impl LinkTask {
             frames_out: out_tx,
             state: state_rx,
             media,
+            streams,
             plane: self.session.plane(),
         };
         if self.up.send(handed).await.is_err() {
@@ -3640,6 +3695,49 @@ fn route_datagram(sinks: &Sinks, stats: &PeerStats, d: &Datagram) {
                 stats.refuse_scoped(token, Scope::Link(d.link));
             }
         }
+    }
+}
+
+/// Hand a stream the far end opened to its link, or refuse it. A stream on a
+/// link that is not keyed here is refused unread; one whose sealed meta is
+/// forged closes its link.
+async fn route_stream(
+    sinks: &StreamSinks,
+    stats: &PeerStats,
+    layer: &Arc<dyn LinkLayer>,
+    stream: Box<dyn StreamIn>,
+) {
+    let link = stream.link();
+    let sink = sinks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&link)
+        .cloned();
+    let Some(sink) = sink else {
+        stats.refuse_scoped("mesh_peer_stream_unknown_link", Scope::Link(link));
+        stream.refuse(super::streams::REFUSED_NOT_READY);
+        return;
+    };
+    match sink.on_stream(stream) {
+        StreamOutcome::Delivered => {}
+        // A full queue is overload, not a refusal.
+        StreamOutcome::Dropped(token) if token == super::streams::IN_SHED => {
+            stats.bump_scoped(token, Scope::Link(link));
+        }
+        StreamOutcome::Dropped(token) => stats.refuse_scoped(token, Scope::Link(link)),
+        StreamOutcome::Close(token) => {
+            stats.refuse_scoped(token, Scope::Link(link));
+            layer.close(link).await;
+        }
+    }
+}
+
+async fn recv_stream(
+    rx: &mut Option<mpsc::Receiver<Box<dyn StreamIn>>>,
+) -> Option<Box<dyn StreamIn>> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
     }
 }
 

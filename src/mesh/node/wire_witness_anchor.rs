@@ -137,7 +137,8 @@ fn node(net: &MemNet, name: &'static str, dest_byte: u8, keys: PeerKeys) -> N {
     N {
         name,
         me,
-        kid: sha(format!("kid-{name}").as_bytes()),
+        // As in production: the thumbprint the identity reference names.
+        kid: sha(format!("id:{name}").as_bytes()),
         dest,
         seed,
         store,

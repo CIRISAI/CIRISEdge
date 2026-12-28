@@ -107,8 +107,14 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_wire_owed_scan_early` | `src/mesh/wire/blob.rs` |
 | `blob_wire_owed_scan_ran` | `src/mesh/wire/blob.rs` |
 | `blob_wire_pacer_refused` | `src/mesh/wire/blob.rs` |
+| `blob_wire_piece_framed` | `src/mesh/wire/blob.rs` |
 | `blob_wire_send_failed` | `src/mesh/wire/blob.rs` |
 | `blob_wire_store_unavailable` | `src/mesh/wire/blob.rs` |
+| `blob_wire_stream_idle_end` | `src/mesh/wire/blob.rs` |
+| `blob_wire_stream_opened` | `src/mesh/wire/blob.rs` |
+| `blob_wire_stream_piece_in` | `src/mesh/wire/blob.rs` |
+| `blob_wire_stream_piece_out` | `src/mesh/wire/blob.rs` |
+| `blob_wire_stream_queue_full` | `src/mesh/wire/blob.rs` |
 | `call_admit` | `src/call/wire.rs` |
 | `call_age_floor_raised` | `src/call/recv.rs` |
 | `call_already_in_a_call` | `src/mesh/wire/call.rs` |
@@ -746,6 +752,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_peer_second_hello` | `src/mesh/peer.rs` |
 | `mesh_peer_send_seal_failed` | `src/mesh/peer.rs` |
 | `mesh_peer_store_unavailable` | `src/mesh/node.rs` |
+| `mesh_peer_stream_unknown_link` | `src/mesh/peer.rs` |
 | `mesh_peer_unattributed_frame` | `src/mesh/peer.rs` |
 | `mesh_peer_uncelled_on_shaped` | `src/mesh/peer.rs` |
 | `mesh_peer_unexpected_before_keyed` | `src/mesh/peer.rs` |
@@ -811,6 +818,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_request_reissue_no_link` | `src/mesh/node/fold.rs` |
 | `mesh_request_reissued` | `src/mesh/node/fold.rs` |
 | `mesh_request_reproven` | `src/mesh/request.rs` |
+| `mesh_request_streams_key_pending` | `src/mesh/request.rs` |
+| `mesh_request_streams_pending_full` | `src/mesh/request.rs` |
+| `mesh_request_streams_rate_key` | `src/mesh/request.rs` |
+| `mesh_request_streams_rate_link` | `src/mesh/request.rs` |
 | `mesh_response` | `src/mesh/frame.rs` |
 | `mesh_rooms_events_dropped` | `src/mesh/node.rs` |
 | `mesh_rooms_tick_failed` | `src/mesh/node.rs` |
@@ -910,6 +921,25 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_stranger_rows_not_asked` | `src/mesh/strangers.rs` |
 | `mesh_stranger_rows_not_noted` | `src/mesh/strangers.rs` |
 | `mesh_stranger_rows_over` | `src/mesh/strangers.rs` |
+| `mesh_stream_carrier_failed` | `src/mesh/streams.rs` |
+| `mesh_stream_cut_short` | `src/mesh/streams.rs` |
+| `mesh_stream_failed` | `src/mesh/streams.rs` |
+| `mesh_stream_given_up` | `src/mesh/streams.rs` |
+| `mesh_stream_in_no_reader` | `src/mesh/streams.rs` |
+| `mesh_stream_in_not_ready` | `src/mesh/streams.rs` |
+| `mesh_stream_in_shed` | `src/mesh/streams.rs` |
+| `mesh_stream_late` | `src/mesh/streams.rs` |
+| `mesh_stream_link_closed` | `src/mesh/streams.rs` |
+| `mesh_stream_not_ready` | `src/mesh/streams.rs` |
+| `mesh_stream_pieces_past_end` | `src/mesh/node/streams.rs` |
+| `mesh_stream_refused_by_peer` | `src/mesh/streams.rs` |
+| `mesh_stream_seal_refused` | `src/mesh/streams.rs` |
+| `mesh_stream_unknown_kind` | `src/mesh/node/streams.rs` |
+| `mesh_stream_unsupported` | `src/mesh/streams.rs` |
+| `mesh_streams_peer_reads` | `src/mesh/node/streams.rs` |
+| `mesh_streams_peer_reads_none` | `src/mesh/node/streams.rs` |
+| `mesh_streams_probe_failed` | `src/mesh/node/streams.rs` |
+| `mesh_streams_statement_key_pending` | `src/mesh/node/streams.rs` |
 | `mesh_telemetry_counts_lost` | `src/mesh/gauge.rs` |
 | `mesh_telemetry_events_dropped` | `src/mesh/gauge.rs` |
 | `mesh_telemetry_scope_folded` | `src/mesh/gauge.rs` |
@@ -1152,9 +1182,24 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_plaintext_too_large` | `src/mesh/seal.rs` |
 | `seal_replayed` | `src/mesh/seal.rs` |
 | `seal_stale_phase` | `src/mesh/seal.rs` |
+| `seal_stream_after_last` | `src/mesh/seal/stream.rs` |
+| `seal_stream_cut_short` | `src/mesh/seal/stream.rs` |
+| `seal_stream_meta_too_long` | `src/mesh/seal/stream.rs` |
+| `seal_stream_meta_truncated` | `src/mesh/seal/stream.rs` |
+| `seal_stream_numbers_exhausted` | `src/mesh/seal/stream.rs` |
+| `seal_stream_open_failed` | `src/mesh/seal/stream.rs` |
+| `seal_stream_own_meta_too_long` | `src/mesh/seal/stream.rs` |
+| `seal_stream_phase_before_promotion` | `src/mesh/seal/stream.rs` |
+| `seal_stream_record_length` | `src/mesh/seal/stream.rs` |
+| `seal_stream_records_exhausted` | `src/mesh/seal/stream.rs` |
+| `seal_stream_replayed` | `src/mesh/seal/stream.rs` |
+| `seal_stream_stale_phase` | `src/mesh/seal/stream.rs` |
+| `seal_stream_unit_too_long` | `src/mesh/seal/stream.rs` |
+| `seal_stream_unknown_phase` | `src/mesh/seal/stream.rs` |
+| `seal_stream_version_unsupported` | `src/mesh/seal/stream.rs` |
 | `seal_truncated` | `src/mesh/seal.rs` |
 | `seal_unknown_phase` | `src/mesh/seal.rs` |
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1148 tokens.
+1193 tokens.

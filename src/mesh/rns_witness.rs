@@ -186,7 +186,8 @@ fn mesh_config(s: &Side, prefer: Vec<[u8; 16]>) -> MeshConfig {
         store: s.store.clone(),
         layer,
         me: s.me.clone(),
-        own_kid: sha(format!("kid-{}", s.name).as_bytes()),
+        // As in production: the thumbprint the identity reference names.
+        own_kid: sha(format!("id:{}", s.name).as_bytes()),
         link_keys: NodeLinkKeys {
             transit: StaticKeySource::Seed(Zeroizing::new(s.seed)),
             onion_hop: None,

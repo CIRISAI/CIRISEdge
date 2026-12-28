@@ -77,6 +77,14 @@ pub const TOKEN_DEVICE_NOTICE_KEY_PENDING: &str = "mesh_request_device_list_noti
 pub const TOKEN_PERSON_ROWS_KEY_PENDING: &str = "mesh_request_person_rows_key_pending";
 /// Refusal token: the proof did not verify. No response.
 pub const TOKEN_BAD_PROOF: &str = "mesh_request_bad_proof";
+/// A key made more streams statements in a window than its lane allows.
+pub const TOKEN_STREAMS_RATE_KEY: &str = "mesh_request_streams_rate_key";
+/// A link carried more streams statements in a window than its lane allows.
+pub const TOKEN_STREAMS_RATE_LINK: &str = "mesh_request_streams_rate_link";
+/// Too many streams statements are pending at once.
+pub const TOKEN_STREAMS_PENDING_FULL: &str = "mesh_request_streams_pending_full";
+/// A key's streams statement came while its last is being answered.
+pub const TOKEN_STREAMS_KEY_PENDING: &str = "mesh_request_streams_key_pending";
 /// Count: a pending request was proven again by its own sender on another
 /// link (the asker's link to this node was folded or closed). Its answer goes
 /// to every live link it was proven on. Not a refusal.
@@ -138,6 +146,15 @@ pub const DEVICE_NOTICE_PER_LINK_PER_WINDOW: u32 = 6;
 pub const DEVICE_NOTICE_MAX_PENDING: usize = 16;
 /// Default rate window, in milliseconds.
 pub const DEFAULT_WINDOW_MS: u64 = 60_000;
+/// Streams statements one key may make per window: one for each link it
+/// opens, and links are opened again when one gives way to another.
+pub const STREAMS_PER_KEY_PER_WINDOW: u32 = 16;
+/// Streams statements one link may carry per window: the first and what is
+/// asked again.
+pub const STREAMS_PER_LINK_PER_WINDOW: u32 = 8;
+/// Most streams statements pending at once, node-wide. Each is answered at
+/// once.
+pub const STREAMS_MAX_PENDING: usize = 64;
 /// Default node-wide ceiling on pending requests.
 pub const DEFAULT_MAX_PENDING: usize = 32;
 /// Default time a pending request waits for the host, in milliseconds.
@@ -226,6 +243,14 @@ impl Default for RequestDoorConfig {
                         per_key_per_window: DEVICE_NOTICE_PER_KEY_PER_WINDOW,
                         per_link_per_window: DEVICE_NOTICE_PER_LINK_PER_WINDOW,
                         max_pending: DEVICE_NOTICE_MAX_PENDING,
+                    },
+                ),
+                (
+                    super::streams::STREAMS_STATEMENT_KIND,
+                    LaneBudget {
+                        per_key_per_window: STREAMS_PER_KEY_PER_WINDOW,
+                        per_link_per_window: STREAMS_PER_LINK_PER_WINDOW,
+                        max_pending: STREAMS_MAX_PENDING,
                     },
                 ),
             ],
@@ -434,6 +459,12 @@ fn lane_tokens(lane: Option<u32>) -> (&'static str, &'static str, &'static str, 
             TOKEN_DEVICE_NOTICE_RATE_LINK,
             TOKEN_DEVICE_NOTICE_PENDING_FULL,
             TOKEN_DEVICE_NOTICE_KEY_PENDING,
+        ),
+        Some(super::streams::STREAMS_STATEMENT_KIND) => (
+            TOKEN_STREAMS_RATE_KEY,
+            TOKEN_STREAMS_RATE_LINK,
+            TOKEN_STREAMS_PENDING_FULL,
+            TOKEN_STREAMS_KEY_PENDING,
         ),
         Some(_) => (
             TOKEN_PERSON_ROWS_RATE_KEY,
@@ -2909,16 +2940,17 @@ mod tests {
             token(&d.go(L1, &reqk(2, 2, PERSON_ROWS_KIND, b"good"), 0, &v)),
             TOKEN_RATE_LINK
         );
-        // And the defaults hold four lanes: PERSON_ROWS_KIND, then
-        // OWNER_ROWS_KIND, then the device list's ask and its notice, each
-        // with its own budget and its own refusal names.
+        // And the defaults hold five lanes: PERSON_ROWS_KIND, then
+        // OWNER_ROWS_KIND, then the device list's ask and its notice, then
+        // the streams statement, each with its own budget and its own
+        // refusal names.
         let c = RequestDoorConfig::default();
-        assert_eq!(c.lanes.len(), 4);
+        assert_eq!(c.lanes.len(), 5);
         let names: std::collections::HashSet<&str> = std::iter::once(None)
             .chain(c.lanes.iter().map(|(k, _)| Some(*k)))
             .flat_map(|l| <[&str; 4]>::from(lane_tokens(l)))
             .collect();
-        assert_eq!(names.len(), 5 * 4);
+        assert_eq!(names.len(), 6 * 4);
         assert_eq!(
             c.lanes[2],
             (

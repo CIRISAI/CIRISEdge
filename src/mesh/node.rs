@@ -111,6 +111,7 @@ use super::shape::book::{PeerFacts, ShapingPolicy};
 use super::strangers::{
     Limit, LinkGate, StrangerGate, StrangerRowsConfig, StrangerRowsReading, Why,
 };
+use super::streams::LinkStreams;
 use super::wire::accord_budget::AccordBudgetHook;
 use super::wire::anchor::{
     AnchorConfig, CodeAnchors, CodeDialNotice, DialError, Dialled, DEFAULT_MAX_DIALS,
@@ -420,6 +421,8 @@ pub struct WireConfig {
     /// Run replication on the bulk link to offering peers that carry it (see
     /// [`BULK_REPL_LIVE`]).
     pub bulk_repl: bool,
+    /// Whether this node reads sealed streams (see [`streams`]).
+    pub streams: streams::Streams,
     /// How long a person fetch waits before it asks again after a page was
     /// refused or answered `Busy`, in milliseconds. Default: the door's
     /// window ([`prow::PERSON_ROWS_PACE_MS`]).
@@ -469,6 +472,7 @@ impl Default for WireConfig {
             media_provisional_max: MEDIA_PROVISIONAL_MAX,
             row_facts: ROW_FACTS_LIVE,
             bulk_repl: BULK_REPL_LIVE,
+            streams: streams::Streams::Read,
             person_pace_ms: prow::PERSON_ROWS_PACE_MS,
             mail_host: None,
             late_reader: Some(LateReaderConfig::default()),
@@ -905,6 +909,8 @@ struct Shared {
     row_facts: bool,
     row_book: Arc<RowBook>,
     bulk_repl: bool,
+    /// This node reads sealed streams ([`WireConfig::streams`]).
+    read_streams: bool,
     person_pace_ms: u64,
     accord_bundles: AccordBundles,
     /// Which peer was handed which accord frames (CIRISEdge#1210).
@@ -917,6 +923,8 @@ struct Shared {
     me: PeerRef,
     own_shaped_only: bool,
     bulk: Arc<BulkBook>,
+    /// Which peer reads streams, and the port of each attributed link.
+    streams: streams::StreamHub,
     bulk_sessions: Mutex<KeptSessions>,
     /// Replication sessions running now: identity lane, bulk lane.
     live_sessions: [AtomicU64; 2],
@@ -1098,6 +1106,7 @@ pub mod device_list;
 mod fold;
 mod lifecycle;
 mod route_keys_memo;
+pub mod streams;
 use super::pressure::{sleep_unless_quiet, tick_unless_quiet};
 use lifecycle::{ladder_tick, LifeState};
 pub use route_keys_memo::{
@@ -1259,6 +1268,9 @@ impl Mesh {
             plain_hello: announced,
         });
         let events = layer.take_events().ok_or(MeshError::EventsTaken)?;
+        // A layer that carries no streams hands none: the node then says
+        // nothing of streams and opens none, as a node before 47.11.
+        let streams_in = layer.take_streams();
         // Everything the node asks of the layer goes through the suspend gate.
         let gate = Arc::new(Lifecycle::default());
         let layer: Arc<dyn LinkLayer> = Arc::new(GuardedLayer {
@@ -1445,6 +1457,7 @@ impl Mesh {
             row_facts: wire.row_facts,
             row_book: Arc::new(RowBook::default()),
             bulk_repl: wire.bulk_repl,
+            read_streams: wire.streams == streams::Streams::Read && streams_in.is_some(),
             person_pace_ms: wire.person_pace_ms,
             accord_bundles: wire.accord_bundles,
             accord_shown: Mutex::new(super::accord::AccordShown::default()),
@@ -1453,6 +1466,7 @@ impl Mesh {
             me: me.clone(),
             own_shaped_only: shaping.as_ref().is_some_and(|p| p.shaped_only),
             bulk: BulkBook::new(),
+            streams: streams::StreamHub::default(),
             bulk_sessions: Mutex::new(KeptSessions::new(wire.kept_sessions)),
             live_sessions: [AtomicU64::new(0), AtomicU64::new(0)],
             offers: OfferBook::new(),
@@ -1531,6 +1545,7 @@ impl Mesh {
                 shutdown: Some(shutdown_rx.clone()),
                 events: Some(events),
                 datagrams: None,
+                streams: streams_in,
                 admit: Some(admit),
                 direct: direct.clone().map(super::peer::DirectSink),
                 anchors: Some(super::peer::AnchorSink(Arc::clone(&sh.anchors))),
@@ -1719,6 +1734,16 @@ impl Mesh {
                 Arc::clone(&sh),
                 shutdown_rx.clone(),
             ));
+        }
+        // The streams statement: this node reads sealed streams, and says so
+        // when asked.
+        if sh.read_streams {
+            sh.lock().handlers.insert(
+                streams::STREAMS_STATEMENT_KIND,
+                Arc::new(streams::StatementHandler {
+                    sh: Arc::downgrade(&sh),
+                }),
+            );
         }
         if sh.bulk_repl {
             // The bulk statement: a node that carries replication on the bulk
@@ -3360,6 +3385,10 @@ impl BlobHub for RuntimeHub {
 
     fn out(&self, link: LinkHandle) -> Option<mpsc::Sender<Frame>> {
         self.sh.lock().links.get(&link).map(|i| i.out.clone())
+    }
+
+    fn stream_port(&self, link: LinkHandle) -> Option<crate::mesh::streams::StreamPort> {
+        self.sh.stream_port(link)
     }
 
     fn shaped_file_max(&self) -> Option<u64> {
@@ -5025,11 +5054,13 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
         frames_out,
         mut state,
         media,
+        streams: link_streams,
         transcript,
         earlier_transcript,
         ..
     } = up;
     let mut media = media;
+    let mut link_streams = link_streams;
     let mut shutdown = sh.shutdown_tx.subscribe();
     let current = state.borrow().clone();
     let since_ms = sh.clock.now_ms();
@@ -5066,6 +5097,11 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
     loop {
         if let (LinkState::Attributed { peer }, false) = (&cur, attributed) {
             attributed = true;
+            // HOOKUP streams: the link's port and its reader. The peer says
+            // whether it reads streams on the identity link.
+            if let Some(st) = link_streams.take() {
+                streams::link_attributed(&sh, link, peer, st, false);
+            }
             // A node that carries no media plane refuses a bulk link at open,
             // by name; a responder also refuses one from a key that shares no
             // room or contact with it (the store's standing read; a store that
@@ -5296,6 +5332,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&link);
+    sh.streams.link_down(link);
     sh.lock().links.remove(&link);
     sh.bump_links();
     let other = {
@@ -5349,6 +5386,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         frames_out,
         mut state,
         media,
+        streams: link_streams,
         transcript,
         earlier_transcript,
         closed,
@@ -5357,6 +5395,9 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     // Handed to the link stream once, when the link is attributed; kept for
     // the life of the link until then.
     let mut media = media;
+    // The link's sealed streams: handed to the node's stream hub once, when
+    // the link is attributed.
+    let mut link_streams = link_streams;
     let mut shutdown = sh.shutdown_tx.subscribe();
     let since_ms = sh.clock.now_ms();
     let current = state.borrow().clone();
@@ -5446,7 +5487,8 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                     s: LinkState,
                     attributed: &mut Option<PeerRef>,
                     repl_rx: &mut Option<mpsc::Receiver<Frame>>,
-                    media: &mut Option<LinkMedia>| {
+                    media: &mut Option<LinkMedia>,
+                    link_streams: &mut Option<LinkStreams>| {
         {
             let mut g = sh.lock();
             if let Some(i) = g.links.get_mut(&link) {
@@ -5562,6 +5604,12 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                     }
                 }
             }
+            // HOOKUP streams: the link's port, its reader, and the statement.
+            // Before the blob wire hears of the link, so a piece it serves
+            // finds the port.
+            if let Some(st) = link_streams.take() {
+                streams::link_attributed(sh, link, peer, st, true);
+            }
             // HOOKUP blob: the link and its facts.
             if let Some(b) = sh.blob.get() {
                 b.link_up(link, peer.clone(), link_facts(sh, link, destination));
@@ -5625,7 +5673,14 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             }
         }
     };
-    on_state(&sh, current, &mut attributed, &mut repl_rx, &mut media);
+    on_state(
+        &sh,
+        current,
+        &mut attributed,
+        &mut repl_rx,
+        &mut media,
+        &mut link_streams,
+    );
     loop {
         tokio::select! {
             r = shutdown.changed() => {
@@ -5636,7 +5691,14 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                     state_open = false;
                 } else {
                     let s = state.borrow_and_update().clone();
-                    on_state(&sh, s, &mut attributed, &mut repl_rx, &mut media);
+                    on_state(
+                        &sh,
+                        s,
+                        &mut attributed,
+                        &mut repl_rx,
+                        &mut media,
+                        &mut link_streams,
+                    );
                 }
             }
             inb = frames_in.recv() => match inb {
@@ -5672,6 +5734,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&link);
+    sh.streams.link_down(link);
     let door_left = {
         let mut g = sh.lock();
         g.links.remove(&link);
@@ -6672,6 +6735,11 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
             if bulk && token == super::request::TOKEN_KEY_PENDING {
                 sh.rec
                     .count("mesh_bulk_statement_key_pending", sh.scope_of(link));
+            } else if token == super::request::TOKEN_STREAMS_KEY_PENDING {
+                // The same for the streams statement, which a node makes on
+                // each of its links at once.
+                sh.rec
+                    .count(streams::TOKEN_STATEMENT_KEY_PENDING, sh.scope_of(link));
             } else {
                 sh.rec.refused(token, sh.scope_of(link));
             }

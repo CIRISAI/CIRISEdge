@@ -169,7 +169,9 @@ use crate::blob::{LinkFacts, RoomRef};
 use crate::mesh::driver::Clock;
 use crate::mesh::frame::Frame;
 use crate::mesh::link::LinkHandle;
+use crate::mesh::link::StreamOptions;
 use crate::mesh::pace::{Class, Lane, PaceDone, PacerHandle, PieceGate, Queued};
+use crate::mesh::streams::{SealedOut, StreamPort, GIVEN_UP_REPLACED};
 use crate::mesh::wire::disclosure::{
     DiscPlane, Piece, Serve, MAX_FETCH_PEERS, TOKEN_FETCH_BAD, TOKEN_FETCH_MISSED,
     TOKEN_FETCH_NO_BULK_LINK, TOKEN_FETCH_REFUSED, TOKEN_FETCH_SENT, TOKEN_FETCH_SERVED,
@@ -215,6 +217,19 @@ pub const LINK_UNKNOWN: &str = "blob_wire_link_unknown";
 pub const SEND_FAILED: &str = "blob_wire_send_failed";
 /// A piece waited for a gate ticket.
 pub const GATE_WAIT: &str = "blob_wire_gate_wait";
+/// A stream was opened for a part's pieces.
+pub const STREAM_OPENED: &str = "blob_wire_stream_opened";
+/// A part's stream writer ended for want of pieces, its stream unfinished.
+pub const STREAM_IDLE_END: &str = "blob_wire_stream_idle_end";
+/// A part's stream writer had no room for a piece; the piece was dropped.
+pub const STREAM_QUEUE_FULL: &str = "blob_wire_stream_queue_full";
+/// A piece arrived on a stream.
+pub const STREAM_PIECE_IN: &str = "blob_wire_stream_piece_in";
+/// A piece was handed to the stream of its part.
+pub const STREAM_PIECE_OUT: &str = "blob_wire_stream_piece_out";
+/// A piece was sent as a frame: its link is shaped, or its peer has not
+/// said it reads streams.
+pub const PIECE_FRAMED: &str = "blob_wire_piece_framed";
 /// A piece refused at the pacer's door.
 pub const PACER_REFUSED: &str = "blob_wire_pacer_refused";
 /// A store question read as a wait because the store was unavailable.
@@ -455,6 +470,145 @@ pub trait BlobHub: Send + Sync + 'static {
     /// come up): `false`.
     fn bulk_never(&self, _peer: &PeerRef) -> bool {
         false
+    }
+    /// The port that opens sealed streams on `link`, when a file's pieces
+    /// may go as a stream there: the link is attributed, it is not shaped,
+    /// and its peer has said it reads streams. An older node accepts every
+    /// stream and reads none, without an error, so this is `None` for a
+    /// peer that has not said so, and the pieces go as frames. The default:
+    /// `None`.
+    fn stream_port(&self, _link: LinkHandle) -> Option<StreamPort> {
+        None
+    }
+}
+
+/// The first bytes of the meta of a stream that carries pieces of one file
+/// part: `CBST | 0x01 | tag u32 | offset u32 | total u32`, big-endian. The
+/// stream's units are the part's bytes from `offset` on, in order.
+pub const PIECE_STREAM_MAGIC: [u8; 5] = *b"CBST\x01";
+/// The length of a piece stream's meta.
+pub const PIECE_STREAM_META_LEN: usize = 17;
+/// The rank of a file among what a node sends: last.
+pub const PIECE_STREAM_RANK: u8 = 3;
+
+/// The meta of a piece stream.
+#[must_use]
+pub fn piece_stream_meta(tag: u32, offset: u32, total: u32) -> [u8; PIECE_STREAM_META_LEN] {
+    let mut m = [0u8; PIECE_STREAM_META_LEN];
+    m[..5].copy_from_slice(&PIECE_STREAM_MAGIC);
+    m[5..9].copy_from_slice(&tag.to_be_bytes());
+    m[9..13].copy_from_slice(&offset.to_be_bytes());
+    m[13..].copy_from_slice(&total.to_be_bytes());
+    m
+}
+
+/// `(tag, offset, total)` of a piece stream's meta; `None` for any other
+/// bytes, and for a part that is empty, over the largest a blob may be, or
+/// that would start at or past its end.
+#[must_use]
+pub fn parse_piece_stream_meta(meta: &[u8]) -> Option<(u32, u32, u32)> {
+    let m: &[u8; PIECE_STREAM_META_LEN] = meta.try_into().ok()?;
+    if m[..5] != PIECE_STREAM_MAGIC {
+        return None;
+    }
+    let word = |at: usize| u32::from_be_bytes([m[at], m[at + 1], m[at + 2], m[at + 3]]);
+    let (tag, offset, total) = (word(5), word(9), word(13));
+    let whole = u64::from(total) <= u64::from(crate::blob::wire::MAX_BLOB_LEN);
+    (whole && offset < total).then_some((tag, offset, total))
+}
+
+/// One piece on its way to the stream of its part.
+struct StreamPiece {
+    ticket: u64,
+    offset: u32,
+    total: u32,
+    bytes: Arc<[u8]>,
+}
+
+/// Pieces one part's stream writer holds at most. The serve core keeps fewer
+/// than this in flight on a link.
+const STREAM_PIECES_QUEUED: usize = 16;
+/// A stream writer with no piece for this long gives its stream up: the
+/// serve it was for ended without its last piece.
+const STREAM_IDLE: Duration = Duration::from_secs(30);
+
+/// Write the pieces of one part to `port` as they come: one stream for each
+/// unbroken run of them. Each piece's ticket goes back when the piece is
+/// written or lost, as a frame's does.
+async fn serve_stream(
+    port: StreamPort,
+    tag: u32,
+    mut pieces: mpsc::Receiver<StreamPiece>,
+    done: mpsc::Sender<BlobIn>,
+    count: CountFn,
+) {
+    // The stream that is open, and the offset its next unit has.
+    let mut open: Option<(SealedOut, u32)> = None;
+    loop {
+        let piece = match tokio::time::timeout(STREAM_IDLE, pieces.recv()).await {
+            Ok(Some(p)) => p,
+            Ok(None) => break,
+            Err(_) => {
+                count(STREAM_IDLE_END);
+                break;
+            }
+        };
+        let len = u32::try_from(piece.bytes.len()).unwrap_or(u32::MAX);
+        let end = piece.offset.saturating_add(len);
+        let last = end >= piece.total;
+        if open.as_ref().is_some_and(|(_, next)| *next != piece.offset) {
+            // The puller asked again from another place: a new stream.
+            if let Some((out, _)) = open.take() {
+                out.give_up(GIVEN_UP_REPLACED);
+            }
+        }
+        if open.is_none() {
+            let meta = piece_stream_meta(tag, piece.offset, piece.total);
+            let options = StreamOptions {
+                rank: PIECE_STREAM_RANK,
+                ..StreamOptions::default()
+            };
+            match port.open(&meta, options).await {
+                Ok(out) => {
+                    count(STREAM_OPENED);
+                    open = Some((out, piece.offset));
+                }
+                Err(e) => count(e.token()),
+            }
+        }
+        if let Some((out, next)) = open.as_mut() {
+            match out.write(&piece.bytes, last).await {
+                Ok(()) => *next = end,
+                Err(e) => {
+                    // The stream is over. The puller asks again on silence.
+                    count(e.token());
+                    open = None;
+                }
+            }
+        } else {
+            count(PIECE_DROPPED);
+        }
+        if done
+            .send(BlobIn::PieceSent {
+                ticket: piece.ticket,
+            })
+            .await
+            .is_err()
+        {
+            break;
+        }
+        if last {
+            if let Some((out, _)) = open.take() {
+                // Whether the far node has all of it is the carrier's word;
+                // the puller's own check of the part decides.
+                if let Err(e) = out.finish().await {
+                    count(e.token());
+                }
+            }
+        }
+    }
+    if let Some((out, _)) = open {
+        out.give_up(GIVEN_UP_REPLACED);
     }
 }
 
@@ -1255,6 +1409,7 @@ impl BlobWire {
             carried: HashMap::new(),
             piece_tickets: HashMap::new(),
             waiting_pieces: VecDeque::new(),
+            serve_streams: HashMap::new(),
             hosts: HashMap::new(),
             scanning: false,
             owed_max: cfg.owed_max.resolve(cfg.device_class),
@@ -1349,6 +1504,31 @@ impl BlobWire {
             return;
         };
         self.put(BlobIn::Frame { link, peer, frame });
+    }
+
+    /// A piece that arrived on a sealed stream of `link`, attributed to
+    /// `peer`. It waits for room in the inbox: a slow store slows the stream,
+    /// not the link, and nothing is shed. `false`: the wire is gone.
+    pub async fn on_stream_piece(
+        &self,
+        link: LinkHandle,
+        peer: PeerRef,
+        tag: u32,
+        offset: u32,
+        total: u32,
+        bytes: Vec<u8>,
+    ) -> bool {
+        (self.count)(STREAM_PIECE_IN);
+        let frame = BlobFrame::Piece {
+            tag,
+            offset,
+            total,
+            bytes: Arc::from(bytes),
+        };
+        self.tx
+            .send(BlobIn::Frame { link, peer, frame })
+            .await
+            .is_ok()
     }
 
     /// Ask for `row`'s disclosure set from up to three peers an UNSHAPED link
@@ -1467,6 +1647,8 @@ pub struct BlobWireTask {
     piece_tickets: HashMap<u64, u64>,
     /// Pieces waiting for a gate ticket.
     waiting_pieces: VecDeque<(LinkHandle, u64, BlobFrame)>,
+    /// The stream writer of each part served to a peer that reads streams.
+    serve_streams: HashMap<(LinkHandle, u32), mpsc::Sender<StreamPiece>>,
     hosts: HashMap<RowId, Host>,
     scanning: bool,
     /// The owed scan's bound and interval.
@@ -2058,6 +2240,8 @@ impl BlobWireTask {
 
     fn link_down(&mut self, link: LinkHandle, peer: PeerRef) {
         self.links.remove(&link);
+        // The writers of this link's streams end with their queues.
+        self.serve_streams.retain(|(l, _), _| *l != link);
         for _ in self.disc.link_down(link) {
             self.count(TOKEN_FETCH_TIMEOUT);
         }
@@ -2606,7 +2790,7 @@ impl BlobWireTask {
                     link,
                     ticket,
                     frame,
-                } => self.offer_piece(link, ticket, frame),
+                } => self.offer(link, ticket, frame),
                 ServeOut::Send { link, frame } => self.send_link(link, frame),
                 ServeOut::Count(t) => self.count(t),
             }
@@ -2621,6 +2805,69 @@ impl BlobWireTask {
         if !sent {
             self.count(SEND_FAILED);
         }
+    }
+
+    /// A piece for a peer that reads streams goes on the stream of its part,
+    /// off the Channel and past the pacer: the link layer orders streams by
+    /// rank. Every other piece goes as a frame.
+    fn offer(&mut self, link: LinkHandle, ticket: u64, frame: BlobFrame) {
+        let BlobFrame::Piece {
+            tag,
+            offset,
+            total,
+            bytes,
+        } = &frame
+        else {
+            return self.offer_piece(link, ticket, frame);
+        };
+        let Some(port) = self.hub.stream_port(link) else {
+            return self.offer_piece(link, ticket, frame);
+        };
+        let key = (link, *tag);
+        let last = u64::from(*offset) + bytes.len() as u64 >= u64::from(*total);
+        let mut piece = StreamPiece {
+            ticket,
+            offset: *offset,
+            total: *total,
+            bytes: Arc::clone(bytes),
+        };
+        if let Some(tx) = self.serve_streams.get(&key) {
+            match tx.try_send(piece) {
+                Ok(()) => {
+                    self.count(STREAM_PIECE_OUT);
+                    if last {
+                        self.serve_streams.remove(&key);
+                    }
+                    return;
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // Its order would be lost on another stream: dropped, and
+                    // the puller asks again.
+                    self.count(STREAM_QUEUE_FULL);
+                    self.local.push_back(BlobIn::PieceSent { ticket });
+                    return;
+                }
+                // The writer ended (no piece for a while): a new one.
+                Err(mpsc::error::TrySendError::Closed(p)) => piece = p,
+            }
+        }
+        if self.serve_streams.len() >= 64 {
+            self.serve_streams.retain(|_, tx| !tx.is_closed());
+        }
+        let (tx, rx) = mpsc::channel(STREAM_PIECES_QUEUED);
+        // The queue is new and holds one.
+        let _ = tx.try_send(piece);
+        self.count(STREAM_PIECE_OUT);
+        if !last {
+            self.serve_streams.insert(key, tx);
+        }
+        tokio::spawn(serve_stream(
+            port,
+            *tag,
+            rx,
+            self.tx.clone(),
+            Arc::clone(&self.count),
+        ));
     }
 
     fn offer_piece(&mut self, link: LinkHandle, ticket: u64, frame: BlobFrame) {
@@ -2643,6 +2890,8 @@ impl BlobWireTask {
             self.piece_tickets.remove(&gate_ticket);
             self.count(PACER_REFUSED);
             self.local.push_back(BlobIn::PieceSent { ticket });
+        } else {
+            self.count(PIECE_FRAMED);
         }
     }
 

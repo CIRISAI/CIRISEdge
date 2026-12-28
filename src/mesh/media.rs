@@ -70,7 +70,10 @@ use tokio::sync::{mpsc, watch};
 
 use super::handshake::SessionKeys;
 use super::link::{Datagram, DatagramError, LinkHandle, LinkLayer};
-use super::seal::{HopKeys, Lane, LinkSeal, SealError, SealWithError};
+use super::seal::{
+    AcceptedStream, HopKeys, Lane, LinkSeal, SealError, SealWithError, StreamSealError,
+    StreamSealer,
+};
 
 /// Refusal token: a datagram before the link is attributed.
 pub const BEFORE_ATTRIBUTED: &str = "mesh_media_before_attributed";
@@ -108,7 +111,15 @@ pub const BASE_PLAINTEXT: usize = 401;
 pub struct SharedSeal {
     seal: Arc<Mutex<LinkSeal>>,
     phase: Arc<watch::Sender<u8>>,
+    /// When this end was re-keyed, for the streams' phase 0.
+    promoted_at: Arc<std::sync::OnceLock<tokio::time::Instant>>,
 }
+
+/// How long after a promotion a phase-0 stream is still read: one handshake
+/// budget (CC 5.3.3.10). Streams overtake one another, so nothing that
+/// arrives says the phase-0 streams have all come.
+pub const STREAM_PHASE0_KEPT: std::time::Duration =
+    std::time::Duration::from_millis(super::peer::DEFAULT_PROMOTION_TIMEOUT_MS);
 
 impl std::fmt::Debug for SharedSeal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -124,6 +135,7 @@ impl SharedSeal {
         Self {
             seal: Arc::new(Mutex::new(seal)),
             phase: Arc::new(phase),
+            promoted_at: Arc::default(),
         }
     }
 
@@ -134,6 +146,9 @@ impl SharedSeal {
         let out = f(&mut guard);
         let phase = guard.phase();
         drop(guard);
+        if phase != 0 {
+            self.promoted_at.get_or_init(tokio::time::Instant::now);
+        }
         self.phase.send_if_modified(|p| {
             let changed = *p != phase;
             *p = phase;
@@ -149,6 +164,32 @@ impl SharedSeal {
     /// As [`LinkSeal::rekey`].
     pub fn rekey(&self, new_keys: &SessionKeys, phase: u8) -> Result<(), SealError> {
         self.with(|s| s.rekey(new_keys, phase))
+    }
+
+    /// Open the next stream this end sends (see [`LinkSeal::open_stream`]).
+    ///
+    /// # Errors
+    /// As [`LinkSeal::open_stream`].
+    pub fn open_stream(&self, meta: &[u8]) -> Result<(StreamSealer, Vec<u8>), StreamSealError> {
+        self.guard().open_stream(meta)
+    }
+
+    /// Read the sealed meta of a stream the far end opened (see
+    /// [`LinkSeal::accept_stream`]). Phase-0 streams are read for
+    /// [`STREAM_PHASE0_KEPT`] after the promotion and dropped as stale after.
+    ///
+    /// # Errors
+    /// As [`LinkSeal::accept_stream`].
+    pub fn accept_stream(&self, sealed_meta: &[u8]) -> Result<AcceptedStream, StreamSealError> {
+        let retire = self
+            .promoted_at
+            .get()
+            .is_some_and(|at| at.elapsed() >= STREAM_PHASE0_KEPT);
+        let mut seal = self.guard();
+        if retire {
+            seal.retire_previous_streams();
+        }
+        seal.accept_stream(sealed_meta)
     }
 
     /// The per-hop media keys of the link now (see [`LinkSeal::hop_keys`]).

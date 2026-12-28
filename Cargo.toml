@@ -213,3 +213,10 @@ harness = false
 name = "transport_reticulum_loopback"
 harness = false
 required-features = ["transport-reticulum"]
+
+# WORK BRANCH ONLY, never on main. The link-stream seal (`ciris_crypto::transit::link_stream`, CC 5.3.3.10 E1) is a
+# draft that CIRISVerify has not tagged. Until it has, the crypto crate is built from a snapshot on this fork: CIRISVerify
+# v27.0.0 plus the two draft commits (their patches are on the branch `drafts/link-stream-seal`). Remove this section
+# with the CIRISVerify pin that carries the seal.
+[patch."https://github.com/CIRISAI/CIRISVerify"]
+ciris-crypto = { git = "https://github.com/emooreatx/CIRISEdge", rev = "9288944823ec83b8065933f1da884fd0bb842a51" }
