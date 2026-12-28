@@ -302,7 +302,7 @@ fn a_request_on_a_link_whose_path_is_unknown_is_answered_by_the_store_not_refuse
     let a = d.on(answer(1, Standing::No, 20));
     assert!(answers(&a).is_empty(), "held to its deadline");
     let a = d.on(tick(10 + 4_000));
-    assert_eq!(answers(&a), vec![(h(1), Verdict::Reject)]);
+    assert_eq!(answers(&a), vec![(h(1), Verdict::NotYet)]);
     assert_eq!(count(&a, REQUEST_REFUSED_NO_STANDING), 1);
     // A neighbour's link has nothing to move.
     let mut d = DirectLinks::new(cfg());
@@ -347,9 +347,9 @@ fn a_peer_with_a_proposal_in_flight_is_not_proposed_to_again_and_a_stale_proposa
     assert!(!d.guard_on(h(1)));
 }
 
-/// D5. Catches a punch failure that doubles, a glare or a "not yet" that
-/// doubles, and a refusal that stops doubling short of the cap. Property
-/// `WaitNotBackedOffAsRefusal`: a wait is never booked as a refusal.
+/// D5. Catches a punch failure that doubles, a glare that doubles, and a
+/// refusal that stops doubling short of the cap. A "not yet" is one: strangers
+/// who share a room get no other answer (#1274).
 #[test]
 fn each_failure_kind_backs_off_by_its_rule() {
     for seed in [3u64, 11, 29] {
@@ -359,14 +359,10 @@ fn each_failure_kind_backs_off_by_its_rule() {
         for d in delays(DirectFailure::Glare, 4, seed) {
             assert!(within(d, 60_000), "glare is the base, got {d}");
         }
-        // `WaitNotBackedOffAsRefusal`: the proposer retries a "not yet" at the
-        // base, however many times it comes.
-        for d in delays(DirectFailure::Rejected(REJECT_NOT_YET), 5, seed) {
-            assert!(within(d, 60_000), "not yet is the base, got {d}");
-        }
         // Every other failure doubles to the cap.
         for f in [
             DirectFailure::Rejected(0x01),
+            DirectFailure::Rejected(REJECT_NOT_YET),
             DirectFailure::Timeout,
             DirectFailure::ProbeFailed,
             DirectFailure::InterfaceLost,
@@ -398,19 +394,18 @@ fn a_missed_punch_is_tried_again_soon_and_not_for_ever() {
     }
 }
 
-/// D5, `WaitNotBackedOffAsRefusal`. Catches a "not yet" rejection that advances
-/// the doubling, so a peer that is only waiting for a room is retried less and
-/// less often.
+/// D5. Catches a glare that advances the doubling: two who propose at once are
+/// no refusal.
 #[test]
-fn a_not_yet_between_refusals_does_not_advance_the_doubling() {
+fn a_glare_between_refusals_does_not_advance_the_doubling() {
     let mut d = DirectLinks::new(cfg());
     proposing(&mut d, 1, 1, 0);
     let mut now = 1_000;
     let mut seen = Vec::new();
     for f in [
         DirectFailure::Timeout,
-        DirectFailure::Rejected(REJECT_NOT_YET),
-        DirectFailure::Rejected(REJECT_NOT_YET),
+        DirectFailure::Glare,
+        DirectFailure::Glare,
         DirectFailure::Timeout,
     ] {
         let delay = fail_at(&mut d, 1, 1, f, now);
@@ -420,8 +415,8 @@ fn a_not_yet_between_refusals_does_not_advance_the_doubling() {
         d.on(answer(1, Standing::Yes, now));
     }
     assert!(within(seen[0], 60_000));
-    assert!(within(seen[1], 60_000), "not yet is the base");
-    assert!(within(seen[2], 60_000), "not yet is the base");
+    assert!(within(seen[1], 60_000), "a glare is the base");
+    assert!(within(seen[2], 60_000), "a glare is the base");
     assert!(
         within(seen[3], 120_000),
         "only one refusal came before, so the second doubles once: {}",
@@ -683,34 +678,92 @@ fn a_standing_change_to_no_retires_the_direct_link_sets_escalation_false_and_can
     );
 }
 
-/// Catches a responder that proposes into the proposer's transport cooldown
-/// right after its person accepts the contact. The proposer's transport
-/// refuses every proposal on the link for 60 s after its own, as busy; the
-/// responder proposed after its 30 s glare wait, was refused, and backed off
-/// again, so the link went direct a minute or two after acceptance. It now
-/// waits out the cooldown (counted), then asks and proposes at once.
+/// Two add each other within a few seconds (#1274): the first proposes, this node's person
+/// has not accepted yet, and the answer is "not yet". It lifts the cooldown of the peer's
+/// transport.
+///
+/// Would catch: a node that waits out a cooldown nobody has any more, or yields to a peer
+/// that waits: the first call of the two went over the relay.
 #[test]
-fn a_responder_that_refused_the_peer_waits_out_the_peers_cooldown_then_proposes() {
+fn who_said_not_yet_proposes_as_soon_as_its_person_accepts() {
+    for (first, initiator) in [
+        (Standing::No, false),
+        (Standing::Waiting, false),
+        (Standing::No, true),
+    ] {
+        let mut d = DirectLinks::new(cfg());
+        d.on(attr(1, 1, initiator, FWD, 0));
+        if initiator {
+            d.on(answer(1, first, 10));
+        }
+        d.on(DirectEvent::Requested {
+            link: h(1),
+            now_ms: 1_000,
+        });
+        d.on(answer(1, first, 1_010));
+        let a = d.on(tick(5_000));
+        assert_eq!(answers(&a), vec![(h(1), Verdict::NotYet)]);
+        assert_eq!(count(&a, WAIT_PEER_COOLDOWN), 0);
+        let a = d.on(answer(1, first, 5_010));
+        assert!(proposes(&a).is_empty(), "never without a yes");
+        let a = d.on(DirectEvent::StandingChanged {
+            peer: Some(peer(1)),
+            now_ms: 7_000,
+        });
+        assert_eq!(asks(&a), vec![peer(1)]);
+        let a = d.on(answer(1, Standing::Yes, 7_005));
+        assert_eq!(proposes(&a), vec![h(1)], "{first:?} {initiator}");
+    }
+}
+
+/// The other end of the same: whoever was told "not yet" proposes again at once where its own
+/// answer turns, for its transport has no cooldown either. A "no" of an older version leaves
+/// one.
+#[test]
+fn who_was_told_not_yet_is_not_held_by_its_own_cooldown() {
+    for (reason, soon) in [(REJECT_NOT_YET, true), (0x10, false)] {
+        let mut d = DirectLinks::new(cfg());
+        proposing(&mut d, 1, 1, 0);
+        fail_at(&mut d, 1, 1, DirectFailure::Rejected(reason), 1_000);
+        d.on(answer(1, Standing::No, 2_000));
+        d.on(answer(1, Standing::Yes, 3_000));
+        let state = d.state(&peer(1));
+        match (soon, state) {
+            (true, Some(PeerDirect::Asking)) => {}
+            (false, Some(PeerDirect::BackingOff { .. })) => assert!(until(&d, 1) >= 60_000),
+            _ => panic!("{reason}: {state:?}"),
+        }
+    }
+}
+
+/// The peer proposed, this node took it, and the try failed: the cooldown of the peer's
+/// transport stands, and it refuses every proposal on the link for 60 s after its own.
+///
+/// Would catch: a node that proposes into it when its network changes, is refused as busy, and
+/// backs off again.
+#[test]
+fn after_a_try_of_the_peers_that_failed_its_cooldown_is_waited_out() {
     let mut d = DirectLinks::new(cfg());
     d.on(attr(1, 1, false, FWD, 0));
-    // The peer (the link's initiator) proposes at 1 s; this node's person has
-    // not accepted, so the store says No and the request is refused at 5 s.
     d.on(DirectEvent::Requested {
         link: h(1),
         now_ms: 1_000,
     });
-    d.on(answer(1, Standing::No, 1_010));
-    let a = d.on(tick(5_000));
-    assert_eq!(answers(&a), vec![(h(1), Verdict::Reject)]);
+    let a = d.on(answer(1, Standing::Yes, 1_010));
+    assert_eq!(answers(&a), vec![(h(1), Verdict::Accept)]);
+    d.on(DirectEvent::Failed {
+        link: h(1),
+        failure: DirectFailure::PunchMissed,
+        proposed: false,
+        now_ms: 3_000,
+    });
+    d.on(DirectEvent::NetworkChanged { now_ms: 4_000 });
+    let soon = until(&d, 1);
+    assert!(soon <= 7_000, "{soon}");
+    let a = d.on(tick(soon));
     assert_eq!(count(&a, WAIT_PEER_COOLDOWN), 1, "the wait is counted");
     let not_before = 1_000 + 60_000 + COOLDOWN_MARGIN_MS;
     assert_eq!(wake(&a), Some(not_before));
-    // The person accepts at 7 s: nothing is proposed into the cooldown.
-    let a = d.on(DirectEvent::StandingChanged {
-        peer: Some(peer(1)),
-        now_ms: 7_000,
-    });
-    assert!(proposes(&a).is_empty() && asks(&a).is_empty());
     let a = d.on(tick(not_before - 1));
     assert!(asks(&a).is_empty(), "still inside the peer's cooldown");
     // At its end the store is asked and the link is proposed on at once.
@@ -733,9 +786,7 @@ fn a_responder_past_the_peers_cooldown_proposes_without_the_glare_wait() {
     });
     d.on(answer(1, Standing::No, 1_010));
     d.on(tick(5_000));
-    let at = 1_000 + 60_000 + COOLDOWN_MARGIN_MS;
-    d.on(tick(at));
-    let a = d.on(answer(1, Standing::No, at + 5));
+    let a = d.on(answer(1, Standing::No, 5_005));
     assert!(proposes(&a).is_empty(), "still no standing");
     // Accepted later: asked at once, proposed at once.
     let a = d.on(DirectEvent::StandingChanged {
@@ -840,10 +891,11 @@ fn a_request_from_a_peer_whose_standing_is_waiting_is_held_and_accepted_when_yes
 }
 
 /// D7, `WaitNotBackedOffAsRefusal`. Catches a held request whose store never
-/// said, answered with a plain rejection: the proposer would read a refusal and
-/// double its backoff toward 30 minutes. A wait gets the distinct "not yet".
+/// said, answered with a plain rejection: the cooldown on the link would hold the proposal
+/// this node makes once it can say yes. And an answer that tells a stranger whether they are
+/// blocked or not known: a no is answered alike, and only counted by its own name.
 #[test]
-fn a_held_request_not_answered_by_4s_is_answered_not_yet_and_a_no_is_a_plain_reject() {
+fn a_held_request_not_answered_by_4s_is_answered_not_yet_and_so_is_a_no() {
     // The store never said.
     let mut d = DirectLinks::new(cfg());
     d.on(attr(1, 1, false, FWD, 0));
@@ -866,8 +918,10 @@ fn a_held_request_not_answered_by_4s_is_answered_not_yet_and_a_no_is_a_plain_rej
         now_ms: 1_000,
     });
     d.on(answer(1, Standing::No, 1_100));
+    let a = d.on(tick(4_999));
+    assert!(answers(&a).is_empty(), "after the same time as well");
     let a = d.on(tick(5_000));
-    assert_eq!(answers(&a), vec![(h(1), Verdict::Reject)]);
+    assert_eq!(answers(&a), vec![(h(1), Verdict::NotYet)]);
     assert_eq!(count(&a, REQUEST_REFUSED_NO_STANDING), 1);
     // A store that never answered at all reads as waiting.
     let mut d = DirectLinks::new(cfg());
@@ -1364,8 +1418,7 @@ fn no_timer_ever_proposes_without_a_fresh_standing_answer() {
 /// refusing node is the link's responder and holds no path to the proposer,
 /// so it never proposed, and the pair waited out the proposer's doubled
 /// backoff. The peer's request is its word that the link is forwarded: once
-/// the store turns to Yes this node asks, waits out the peer's cooldown and
-/// proposes. A link nobody asked about stays unproposed, and a No still
+/// the store turns to Yes this node asks and proposes. A link nobody asked about stays unproposed, and a No still
 /// proposes nothing.
 #[test]
 fn a_responder_that_refused_on_an_unknown_path_proposes_when_its_answer_turns_to_yes() {
@@ -1384,13 +1437,11 @@ fn a_responder_that_refused_on_an_unknown_path_proposes_when_its_answer_turns_to
     });
     d.on(answer(1, Standing::No, 1_010));
     let a = d.on(tick(5_000));
-    assert_eq!(answers(&a), vec![(h(1), Verdict::Reject)]);
+    assert_eq!(answers(&a), vec![(h(1), Verdict::NotYet)]);
     assert_eq!(d.why(&peer(1)), Some(NotDirect::NoStanding));
-    // Still No after the cooldown: nothing is proposed.
-    let at = 1_000 + 60_000 + COOLDOWN_MARGIN_MS;
-    let a = d.on(tick(at));
+    // Asked once more, and still No: nothing is proposed.
     assert_eq!(asks(&a), vec![peer(1)]);
-    let a = d.on(answer(1, Standing::No, at + 5));
+    let a = d.on(answer(1, Standing::No, 5_005));
     assert!(proposes(&a).is_empty());
     // The person accepts: asked and proposed at once.
     let a = d.on(DirectEvent::StandingChanged {

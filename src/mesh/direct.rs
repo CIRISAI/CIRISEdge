@@ -26,18 +26,22 @@
 //!   `PunchMissed` at the base for [`PUNCH_TRIES`] tries and then like
 //!   `PunchFailed` (the evidence says whether another try can go otherwise:
 //!   `RetryIsEvidenceFunction` in leviculum's `Strategy.tla`), `Glare`
-//!   and a "not yet" rejection at the base without doubling, a lost path at
-//!   the base with attempts reset, a closed link forgotten once per base
-//!   window. The predicate is asked again before every retry.
+//!   at the base without doubling, a lost path at the base with attempts
+//!   reset, a closed link forgotten once per base window. A "not yet" doubles:
+//!   it says as much of a stranger as of a contact whose rows are on the way,
+//!   and who gave it proposes itself once its answer turns (D7), so nobody
+//!   waits for the retry. The predicate is asked again before every retry.
 //! - **D6** leviculum's background re-proposal is off; this core owns every
 //!   proposal (a host fact; nothing to do here).
 //! - **D7** A request on an unattributed link is rejected at once. A `Yes` is
 //!   accepted; anything else is held up to `standing_wait_ms`, asked again
-//!   every `standing_poll_ms` and on every standing change. At the deadline a
-//!   request whose last answer was `Waiting` is answered
-//!   [`Verdict::NotYet`], which the proposer reads like a glare (the base
-//!   delay, no doubling): a wait is never booked as a refusal
-//!   (`WaitNotBackedOffAsRefusal`). A last answer `No` is [`Verdict::Reject`].
+//!   every `standing_poll_ms` and on every standing change. At the deadline it
+//!   is answered [`Verdict::NotYet`], for a `No` as for a `Waiting`: nobody
+//!   learns from the answer whether they are blocked or not known yet, and a
+//!   `No` that turns a second later was none (#1274). A "not yet" lifts the
+//!   transport's cooldown at both ends. This node remembers that it gave one,
+//!   and proposes at once when its answer is Yes: a wait is not left to the
+//!   proposer's retry (`WaitNotBackedOffAsRefusal`).
 //! - **D8** Escalation equals the predicate answer, handed before `Propose`
 //!   and before `Answer(Accept)`, and again only when it changes.
 //! - **D9** Standing lost means retire, and the peer's retry is cancelled.
@@ -68,9 +72,8 @@ use crate::store_port::{MayShow, PeerRef, PortError};
 use super::link::REJECT_BUSY;
 pub use super::link::{DirectFailure, PathKind};
 
-/// The reject reason a node sends for a request it held while the store
-/// answered `Waiting`: "not yet", not "no". The proposer reads
-/// `Rejected(REJECT_NOT_YET)` like a glare.
+/// The reject reason a node sends for a request it held and could not say yes
+/// to: "not yet". It lifts the transport's cooldown on the link at both ends.
 pub const REJECT_NOT_YET: u8 = 0x13;
 
 /// A link was attributed on a forwarded path: the only kind proposed on (D2).
@@ -276,8 +279,8 @@ pub enum Verdict {
     Accept,
     /// Refuse.
     Reject,
-    /// Refuse with [`REJECT_NOT_YET`]: the store has not said yet, so the
-    /// proposer retries at the base delay and does not back off.
+    /// Refuse with [`REJECT_NOT_YET`]: the store has not said yes. This node
+    /// proposes once it does.
     NotYet,
 }
 
@@ -602,6 +605,9 @@ struct Peer {
     /// When the peer last proposed to this node (its request arrived). The
     /// peer's transport refuses this node's proposals for its cooldown after.
     requested_at: Option<u64>,
+    /// The peer's last request was answered "not yet": its transport takes a
+    /// proposal from here at once, and it waits.
+    said_not_yet: bool,
     /// The store's last answer about the peer, for [`DirectLinks::why`] and to
     /// see it turn. Nothing is proposed or accepted on it (D1, D5): a turn to
     /// Yes only ends a wait, and the store is asked again first.
@@ -864,6 +870,7 @@ impl DirectLinks {
                 last_failure: None,
                 released_at: None,
                 requested_at: None,
+                said_not_yet: false,
                 last_answer: None,
                 waiting_since: None,
                 links: Vec::new(),
@@ -1112,14 +1119,19 @@ impl DirectLinks {
         // once, with no glare wait: the peer is backing off, not proposing.
         // Proposing into the cooldown cost a refusal and a 60 s retry, so a
         // link went direct a minute or two after the contact was accepted.
+        // After a "not yet" there is no cooldown.
         let cooled = self
             .peers
             .get(peer)
-            .and_then(|p| p.requested_at)
-            .filter(|t| self.now.saturating_sub(*t) < self.cfg.retry_cap_ms)
-            .map(|t| {
-                t.saturating_add(self.cfg.peer_cooldown_ms)
-                    .saturating_add(COOLDOWN_MARGIN_MS)
+            .and_then(|p| p.requested_at.map(|t| (t, p.said_not_yet)))
+            .filter(|(t, _)| self.now.saturating_sub(*t) < self.cfg.retry_cap_ms)
+            .map(|(t, lifted)| {
+                let cooldown = if lifted {
+                    0
+                } else {
+                    self.cfg.peer_cooldown_ms + COOLDOWN_MARGIN_MS
+                };
+                t.saturating_add(cooldown)
             });
         if let Some(not_before) = cooled {
             if not_before > self.now {
@@ -1246,6 +1258,7 @@ impl DirectLinks {
         let now = self.now;
         if let Some(p) = self.peers.get_mut(&peer) {
             p.requested_at = Some(now);
+            p.said_not_yet = false;
         }
         if !self.cfg.accepting {
             out.push(DirectAction::Count {
@@ -1370,7 +1383,7 @@ impl DirectLinks {
             // Busy is "not now" (an upgrade in flight, or the peer's proposal
             // cooldown): not a refusal, never doubled.
             DirectFailure::Glare
-            | DirectFailure::Rejected(REJECT_NOT_YET | REJECT_BUSY)
+            | DirectFailure::Rejected(REJECT_BUSY)
             | DirectFailure::Ended(_) => (base, false),
             _ => {
                 let factor = 1u64.checked_shl(attempts.min(16)).unwrap_or(u64::MAX);
@@ -1387,6 +1400,10 @@ impl DirectLinks {
             return;
         };
         let peer = l.peer.clone();
+        if failure == DirectFailure::Rejected(REJECT_NOT_YET) {
+            // This end's transport has lifted its cooldown as well.
+            l.proposed_at = None;
+        }
         if l.guard_until.take().is_some() {
             out.push(DirectAction::Guard { link, on: false });
         }
@@ -1836,15 +1853,18 @@ impl DirectLinks {
             if h.deadline <= now {
                 let (peer, last) = (h.peer.clone(), h.last);
                 self.held.remove(&link);
-                let (verdict, token) = if last == Standing::Waiting {
-                    (Verdict::NotYet, REQUEST_NOT_YET)
+                let token = if last == Standing::Waiting {
+                    REQUEST_NOT_YET
                 } else {
-                    (Verdict::Reject, REQUEST_REFUSED_NO_STANDING)
+                    REQUEST_REFUSED_NO_STANDING
                 };
+                if let Some(p) = self.peers.get_mut(&peer) {
+                    p.said_not_yet = true;
+                }
                 out.push(DirectAction::Count { token });
                 out.push(DirectAction::Answer {
                     link,
-                    verdict,
+                    verdict: Verdict::NotYet,
                     why: Some(token),
                 });
                 if matches!(self.phase_of(&peer), Some(Phase::Accepting { link: pl, .. }) if pl == link)
