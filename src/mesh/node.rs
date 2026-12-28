@@ -111,7 +111,6 @@ use super::shape::book::{PeerFacts, ShapingPolicy};
 use super::strangers::{
     Limit, LinkGate, StrangerGate, StrangerRowsConfig, StrangerRowsReading, Why,
 };
-use super::streams::LinkStreams;
 use super::wire::accord_budget::AccordBudgetHook;
 use super::wire::anchor::{
     AnchorConfig, CodeAnchors, CodeDialNotice, DialError, Dialled, DEFAULT_MAX_DIALS,
@@ -5060,7 +5059,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
         ..
     } = up;
     let mut media = media;
-    let mut link_streams = link_streams;
+    let mut link_streams = streams::LinkSide::new(link_streams);
     let mut shutdown = sh.shutdown_tx.subscribe();
     let current = state.borrow().clone();
     let since_ms = sh.clock.now_ms();
@@ -5099,9 +5098,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
             attributed = true;
             // HOOKUP streams: the link's port and its reader. The peer says
             // whether it reads streams on the identity link.
-            if let Some(st) = link_streams.take() {
-                streams::link_attributed(&sh, link, peer, st, false);
-            }
+            link_streams.attributed(&sh, link, peer, false);
             // A node that carries no media plane refuses a bulk link at open,
             // by name; a responder also refuses one from a key that shares no
             // room or contact with it (the store's standing read; a store that
@@ -5278,7 +5275,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                 // The session is gone: nobody takes what was held for it.
                 _ => bulk_held.clear(),
             },
-            inb = frames_in.recv(), if bulk_held.len() < BULK_HELD_MAX => match inb {
+            inb = streams::next_inbound(&mut frames_in, &mut link_streams), if bulk_held.len() < BULK_HELD_MAX => match inb {
                 None => break,
                 Some(Inbound { frame: Frame::Call { bytes }, .. }) => match sh.call.get() {
                     Some(c) => c.on_call_frame(link, &bytes),
@@ -5397,7 +5394,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
     let mut media = media;
     // The link's sealed streams: handed to the node's stream hub once, when
     // the link is attributed.
-    let mut link_streams = link_streams;
+    let mut link_streams = streams::LinkSide::new(link_streams);
     let mut shutdown = sh.shutdown_tx.subscribe();
     let since_ms = sh.clock.now_ms();
     let current = state.borrow().clone();
@@ -5488,7 +5485,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                     attributed: &mut Option<PeerRef>,
                     repl_rx: &mut Option<mpsc::Receiver<Frame>>,
                     media: &mut Option<LinkMedia>,
-                    link_streams: &mut Option<LinkStreams>| {
+                    link_streams: &mut streams::LinkSide| {
         {
             let mut g = sh.lock();
             if let Some(i) = g.links.get_mut(&link) {
@@ -5607,9 +5604,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
             // HOOKUP streams: the link's port, its reader, and the statement.
             // Before the blob wire hears of the link, so a piece it serves
             // finds the port.
-            if let Some(st) = link_streams.take() {
-                streams::link_attributed(sh, link, peer, st, true);
-            }
+            link_streams.attributed(sh, link, peer, true);
             // HOOKUP blob: the link and its facts.
             if let Some(b) = sh.blob.get() {
                 b.link_up(link, peer.clone(), link_facts(sh, link, destination));
@@ -5701,7 +5696,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                     );
                 }
             }
-            inb = frames_in.recv() => match inb {
+            inb = streams::next_inbound(&mut frames_in, &mut link_streams) => match inb {
                 None => break,
                 Some(inb) => {
                     // The far end's session, heard here for the first time:

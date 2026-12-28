@@ -1,13 +1,17 @@
 //! Node-level witnesses for sealed streams, through `Mesh::start` and
 //! `MeshHandle` on `MemNet` and `MemStore`: the statement "I read streams",
-//! and a file's pieces on streams.
+//! a file's pieces on streams, and a link's bulk frames on one.
 //!
 //! Declared inside `node/tests.rs`; it uses that module's helpers.
 
 use super::*;
 use crate::mesh::link::StreamOptions;
 use crate::mesh::node::streams::{
-    Streams, TOKEN_PEER_READS, TOKEN_PEER_READS_NONE, TOKEN_UNKNOWN_KIND,
+    Streams, TOKEN_FRAME_KIND, TOKEN_PEER_READS, TOKEN_PEER_READS_NONE, TOKEN_UNKNOWN_KIND,
+};
+use crate::mesh::streams::frames::{
+    FRAME_STREAM_META, TOKEN_FRAMES_OPENED, TOKEN_FRAME_ALONE, TOKEN_FRAME_IN, TOKEN_FRAME_LENGTH,
+    TOKEN_FRAME_OUT,
 };
 use crate::mesh::streams::{StreamSendError, REFUSED_NO_READER};
 use crate::mesh::wire::blob::{
@@ -215,6 +219,158 @@ async fn node_no_port_is_given_before_the_peer_says_it_reads_streams_or_after_th
     assert!(ma.sh.stream_port(link).is_none(), "b said nothing");
     assert!(ma.sh.stream_port(LinkHandle(u64::MAX)).is_none());
     drop((a, b));
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// A row of `n` bytes that no other test writes.
+fn long_row(tag: u8, n: usize) -> Vec<u8> {
+    let mut b = format!("row-{tag:02x}:").into_bytes();
+    b.extend((0..n).map(|i| u8::try_from((i * 31 + usize::from(tag)) % 251).unwrap()));
+    b
+}
+
+/// Rows are bulk: between two nodes that read streams they leave the Channel
+/// for the link's stream of frames, short and long alike and in both
+/// directions, a long one on a stream of its own, and each arrives as the
+/// store's door takes it. Would catch a frame that stays on the Channel, one
+/// that is lost or changed between the stream and the link's task, and a
+/// row over one unit that is not put together again.
+#[tokio::test]
+async fn node_rows_cross_on_the_links_stream_of_frames_between_two_nodes_that_read_streams() {
+    let net = MemNet::new(45);
+    let (a, b, ma, mb) = pair(&net, true).await;
+    eventually("each knows the other reads streams", || async {
+        ma.sh.streams.peer_reads(&b.me) && mb.sh.streams.peer_reads(&a.me)
+    })
+    .await;
+    let rows_before = total(&mb, TOKEN_LINK_ROW_IN);
+    // A short row, one of three units, and one of eight. (B keeps a limit
+    // on the rows of a node it did not dial, so the longest goes the other
+    // way.)
+    let rows = [long_row(1, 40), long_row(2, 40_000), long_row(3, 120_000)];
+    for r in &rows {
+        put(&a, &ma, r).await;
+    }
+    for r in &rows {
+        eventually_dumping("b holds the row", &[&ma, &mb], &[&a, &b], || async {
+            holds(&b, r).await
+        })
+        .await;
+    }
+    assert!(total(&ma, TOKEN_FRAMES_OPENED) >= 1, "a stream of frames");
+    assert!(total(&ma, TOKEN_FRAME_OUT) >= 3);
+    assert_eq!(
+        total(&ma, TOKEN_FRAME_ALONE),
+        1,
+        "the row of eight units went on a stream of its own"
+    );
+    assert_eq!(
+        total(&mb, TOKEN_FRAME_IN),
+        total(&ma, TOKEN_FRAME_OUT),
+        "every frame written was read"
+    );
+    assert!(
+        total(&mb, TOKEN_LINK_ROW_IN) - rows_before >= 3,
+        "they reached the link's task as rows"
+    );
+    // The other way, on the link the other end dialled: a row of a megabyte,
+    // the longest there is but for a few bytes.
+    let back = long_row(4, 1_000_000);
+    put(&b, &mb, &back).await;
+    eventually_dumping("a holds the row", &[&ma, &mb], &[&a, &b], || async {
+        holds(&a, &back).await
+    })
+    .await;
+    assert!(total(&mb, TOKEN_FRAME_OUT) >= 1);
+    assert_eq!(total(&mb, TOKEN_FRAME_ALONE), 1);
+    assert_eq!(total(&ma, TOKEN_FRAME_IN), total(&mb, TOKEN_FRAME_OUT));
+    for m in [&ma, &mb] {
+        assert_eq!(refusals(m), 0, "{:?}", m.refusal_totals());
+    }
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// To a peer that has not said it reads streams a row goes on the Channel as
+/// before, and no stream is opened. Would catch rows written into a stream
+/// that a node before 47.11 accepts and never reads.
+#[tokio::test]
+async fn node_rows_to_a_peer_that_reads_no_streams_stay_on_the_channel() {
+    let net = MemNet::new(46);
+    let (a, b, ma, mb) = pair(&net, false).await;
+    eventually("a hears that b knows no streams statement", || async {
+        total(&ma, TOKEN_PEER_READS_NONE) >= 1
+    })
+    .await;
+    let rows = [long_row(5, 40), long_row(6, 40_000)];
+    for r in &rows {
+        put(&a, &ma, r).await;
+        eventually("b holds the row", || async { holds(&b, r).await }).await;
+    }
+    let back = long_row(7, 40_000);
+    put(&b, &mb, &back).await;
+    eventually("a holds the row", || async { holds(&a, &back).await }).await;
+    for (m, s) in [(&ma, &a), (&mb, &b)] {
+        assert_eq!(net.streams_opened(s.dest), 0, "no stream was opened");
+        assert_eq!(total(m, TOKEN_FRAMES_OPENED), 0);
+        assert_eq!(total(m, TOKEN_FRAME_OUT), 0);
+        assert_eq!(total(m, TOKEN_FRAME_IN), 0);
+        assert_eq!(refusals(m), 0, "{:?}", m.refusal_totals());
+    }
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// A stream of frames carries bulk frames and nothing else. A control frame
+/// in one, a frame that does not decode and a length out of bounds each end
+/// that stream by name; the link stays up and its next stream of frames is
+/// read. Would catch a peer that moves control frames past the Channel's
+/// order, and a bad stream that takes the link down.
+#[tokio::test]
+async fn node_a_stream_of_frames_with_anything_but_a_bulk_frame_is_refused_and_the_link_lives() {
+    let net = MemNet::new(47);
+    let (a, b, ma, mb) = pair(&net, true).await;
+    eventually("a knows b reads streams", || async {
+        ma.sh.streams.peer_reads(&b.me)
+    })
+    .await;
+    let link = link_of(&ma, &b.me);
+    let port = ma.sh.stream_port(link).expect("a may open a stream to b");
+    let framed = |bytes: &[u8]| {
+        let mut v = u32::try_from(bytes.len()).unwrap().to_be_bytes().to_vec();
+        v.extend_from_slice(bytes);
+        v
+    };
+    let want = Frame::Want {
+        ids: vec![crate::mesh::frame::StatementId([9; 32])],
+    }
+    .encode()
+    .unwrap();
+    let cases: [(Vec<u8>, &str); 3] = [
+        (framed(&want), TOKEN_FRAME_KIND),
+        (framed(b"not a frame"), "mesh_frame_unknown_magic"),
+        (0u32.to_be_bytes().to_vec(), TOKEN_FRAME_LENGTH),
+    ];
+    for (bytes, token) in cases {
+        let mut out = port
+            .open(&FRAME_STREAM_META, StreamOptions::default())
+            .await
+            .unwrap();
+        out.write(&bytes, false).await.unwrap();
+        eventually("b refuses the stream by name", || async {
+            mb.refusal_totals().get(token) == Some(&1)
+        })
+        .await;
+        drop(out);
+    }
+    // The link is up, and a row still crosses on a stream of frames.
+    assert!(ma.knows_peer(&b.me) && mb.knows_peer(&a.me));
+    let before = total(&mb, TOKEN_FRAME_IN);
+    let row = long_row(8, 20_000);
+    put(&a, &ma, &row).await;
+    eventually("b holds the row", || async { holds(&b, &row).await }).await;
+    assert!(total(&mb, TOKEN_FRAME_IN) > before);
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }

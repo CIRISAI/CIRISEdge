@@ -15,8 +15,9 @@
 //!   refused unread and the link lives on.
 //! - **S2. Only to an end that reads them.** An older node accepts every
 //!   stream and reads none, without an error. So the layer above opens one
-//!   only to a peer that has said it reads streams. This module does not
-//!   know that; [`StreamPort::open`] does not check it.
+//!   only to a peer that has said it reads streams. How a peer says it is
+//!   the layer above's; it tells the port ([`StreamPort::set_peer_reads`]),
+//!   and [`StreamPort::open`] opens nothing before.
 //! - **S3. What a stream is, is in its own meta.** The meta given to
 //!   [`StreamPort::open`] is sealed. A reader learns what a stream is from
 //!   [`SealedIn::meta`] alone, never from which carrier stream it came on.
@@ -27,7 +28,8 @@
 //!   gives each unit as it opens and `None` once the last has. Units before
 //!   that are authentic and in order, and the stream may still be cut short:
 //!   whoever uses a part needs its own proof that the whole arrived (a file
-//!   has its digest; a message or a picture uses nothing until `None`).
+//!   has its digest; a frame in a stream of frames is whole by its own
+//!   length and checked by itself; a picture uses nothing until `None`).
 //! - **S6. The carrier's word is not sealed.** That a stream was refused or
 //!   given up, and its code, come from the carrier. A stream opened again
 //!   after such a word may arrive twice: what it carries must be safe to
@@ -37,7 +39,7 @@
 //!   last record.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,6 +48,8 @@ use tokio::sync::mpsc;
 use super::link::{LinkHandle, LinkLayer, StreamError, StreamIn, StreamOptions, StreamOut};
 use super::media::{GateState, MediaGate, SharedSeal};
 use super::seal::{StreamOpener, StreamSealError, StreamSealer, StreamUnit, STREAM_UNIT_MAX};
+
+pub mod frames;
 
 /// Streams of one link that wait for their reader, at most.
 pub const STREAMS_IN_CAPACITY: usize = 64;
@@ -80,6 +84,9 @@ pub enum StreamSendError {
     /// flight. Nothing left the node.
     #[error("stream: link not ready")]
     NotReady,
+    /// The peer has not said it reads streams (S2). Nothing left the node.
+    #[error("stream: the peer has not said it reads streams")]
+    NotSaid,
     /// The seal refused.
     #[error("stream: seal refused: {0}")]
     Seal(StreamSealError),
@@ -95,6 +102,7 @@ impl StreamSendError {
     pub const fn token(&self) -> &'static str {
         match self {
             Self::NotReady => "mesh_stream_not_ready",
+            Self::NotSaid => "mesh_stream_not_said",
             Self::Seal(_) => "mesh_stream_seal_refused",
             Self::Carrier(StreamError::Closed) => "mesh_stream_link_closed",
             Self::Carrier(StreamError::Unsupported) => "mesh_stream_unsupported",
@@ -162,6 +170,8 @@ pub struct StreamPort {
     seal: SharedSeal,
     gate: MediaGate,
     stats: Arc<Stats>,
+    /// The peer has said it reads streams (S2). Shared by the port's clones.
+    peer_reads: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for StreamPort {
@@ -185,13 +195,30 @@ impl StreamPort {
         self.gate.state() == GateState::Open
     }
 
+    /// The link's peer has said it reads streams (S2). Not taken back while
+    /// the link is up.
+    pub fn set_peer_reads(&self) {
+        self.peer_reads.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the link's peer has said it reads streams (S2).
+    #[must_use]
+    pub fn peer_reads(&self) -> bool {
+        self.peer_reads.load(Ordering::Relaxed)
+    }
+
+    /// Whether [`Self::open`] would open a stream now (S1 and S2).
+    #[must_use]
+    pub fn may_open(&self) -> bool {
+        self.peer_reads() && self.is_ready()
+    }
+
     /// Open a stream whose own meta is `meta` (sealed here, S3). `options`
     /// order it among what this node sends and stay here (S4).
     ///
-    /// The caller has checked S2.
-    ///
     /// # Errors
-    /// [`StreamSendError::NotReady`] with nothing sent; the seal's refusal of
+    /// [`StreamSendError::NotSaid`] and [`StreamSendError::NotReady`] with
+    /// nothing sent; the seal's refusal of
     /// a meta over [`STREAM_META_MAX`](super::seal::STREAM_META_MAX); the
     /// link layer's.
     pub async fn open(
@@ -199,6 +226,9 @@ impl StreamPort {
         meta: &[u8],
         options: StreamOptions,
     ) -> Result<SealedOut, StreamSendError> {
+        if !self.peer_reads() {
+            return Err(StreamSendError::NotSaid);
+        }
         if !self.is_ready() {
             self.stats.not_ready.fetch_add(1, Ordering::Relaxed);
             return Err(StreamSendError::NotReady);
@@ -565,6 +595,7 @@ pub fn stream_endpoint(
             seal: seal.clone(),
             gate: gate.clone(),
             stats: Arc::clone(&stats),
+            peer_reads: Arc::new(AtomicBool::new(false)),
         },
         StreamSink {
             layer,

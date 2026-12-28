@@ -151,8 +151,9 @@ use super::seal::{Lane, LinkSeal, SealError};
 use super::shape::cell::{OfferKind, ShapeOffer, OFFER_MAGIC};
 use super::shape::MAX_SHAPED_MESSAGE;
 use super::strangers::{LinkGate, StrangerGate, Why};
+use super::streams::frames::{write_frames, FRAMES_QUEUED, TOKEN_FRAMES_FULL};
 use super::streams::{
-    stream_endpoint, LinkStreams, StreamOutcome, StreamSink, STREAMS_IN_CAPACITY,
+    stream_endpoint, LinkStreams, StreamOutcome, StreamPort, StreamSink, STREAMS_IN_CAPACITY,
 };
 use super::wire::pacer::LinkPacers;
 use crate::store_port::{
@@ -2455,6 +2456,8 @@ pub async fn run_links_full(
                     dialled: if initiator { peer_destination } else { None },
                     sinks: sinks.clone(),
                     stream_sinks: stream_sinks.clone(),
+                    stream_port: None,
+                    frame_lane: None,
                     gate: gate.clone(),
                     adm_keyed: false,
                     adm_attributed: false,
@@ -2652,6 +2655,10 @@ struct LinkTask {
     strangers: Option<Arc<StrangerGate>>,
     sinks: Sinks,
     stream_sinks: StreamSinks,
+    /// The link's stream port, once the link is keyed.
+    stream_port: Option<StreamPort>,
+    /// The queue of the link's stream of frames, while its writer runs.
+    frame_lane: Option<mpsc::Sender<Vec<u8>>>,
     gate: Option<Arc<AdmissionGate>>,
     adm_keyed: bool,
     adm_attributed: bool,
@@ -3014,6 +3021,24 @@ impl LinkTask {
             }
             return;
         }
+        // A bulk frame leaves the Channel and the pacer for the link's stream
+        // of frames, when the peer reads streams.
+        if matches!(
+            f,
+            Frame::Row { .. } | Frame::Sealed { .. } | Frame::Object { .. }
+        ) {
+            if let Some(lane) = self.frame_lane() {
+                match self.session.prepare_frame(f) {
+                    Ok(plain) => {
+                        if lane.try_send(plain).is_err() {
+                            self.refuse(TOKEN_FRAMES_FULL);
+                        }
+                    }
+                    Err(e) => self.send_failed(&e).await,
+                }
+                return;
+            }
+        }
         // HOOKUP pacer: a frame from the layer above is offered to the pacer
         // as plaintext and sealed only when it is released. The first Have,
         // Want or Miss is a control frame the pacer never holds, so it would
@@ -3057,6 +3082,27 @@ impl LinkTask {
                 }
             }
         }
+    }
+
+    /// The queue of this link's stream of frames, if a stream may be opened
+    /// on the link now. Its writer is started on first use, and again after
+    /// it ended.
+    fn frame_lane(&mut self) -> Option<mpsc::Sender<Vec<u8>>> {
+        let port = self.stream_port.as_ref().filter(|p| p.may_open())?;
+        if self.frame_lane.as_ref().is_none_or(mpsc::Sender::is_closed) {
+            let (tx, rx) = mpsc::channel(FRAMES_QUEUED);
+            let (stats, scope) = (
+                Arc::clone(&self.stats),
+                scope_of(self.link, self.session.peer()),
+            );
+            tokio::spawn(write_frames(
+                port.clone(),
+                rx,
+                Arc::new(move |token| stats.bump_scoped(token, scope.clone())),
+            ));
+            self.frame_lane = Some(tx);
+        }
+        self.frame_lane.clone()
     }
 
     async fn send_failed(&mut self, e: &PeerError) {
@@ -3652,6 +3698,7 @@ impl LinkTask {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(self.link, sink);
+            self.stream_port = Some(port.clone());
             LinkStreams { port, inbound }
         });
         let handed = LinkUp {

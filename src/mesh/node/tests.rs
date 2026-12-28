@@ -1134,6 +1134,8 @@ async fn node_a_refusal_on_an_attributed_link_is_counted_under_its_peer_and_stre
     know(&b, &a);
     let mut ca = config(&a, a.layer.clone(), vec![b.dest]);
     ca.signer = Arc::new(BadSigner);
+    // One request and no other: the node asks nothing by itself.
+    ca.wire.streams = crate::mesh::node::streams::Streams::Off;
     let ma = Mesh::start(ca).await.unwrap();
     let mb = start(&b, vec![]).await;
     let mut ev = mb.events().unwrap();
@@ -1167,6 +1169,8 @@ async fn node_a_refusal_on_an_unattributed_link_carries_the_link_and_no_peer() {
     let mb = start(&b, vec![]).await;
     let mut cs = config(&s, s.layer.clone(), vec![]);
     cs.signer = Arc::new(BadSigner);
+    // One request and no other: the node asks nothing by itself.
+    cs.wire.streams = crate::mesh::node::streams::Streams::Off;
     let ms = Mesh::start(cs).await.unwrap();
     let mut ev = mb.events().unwrap();
     let r = ms

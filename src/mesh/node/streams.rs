@@ -24,7 +24,8 @@
 //! counted by name and is no refusal of the peer.
 //!
 //! Both ends ask. What a peer said holds for every link to it that this node
-//! holds attributed, and for as long as a link it was said on is up.
+//! holds attributed then, each until it closes, and for a link that comes up
+//! while one it was said on still is.
 //!
 //! `Carries` cannot say it: only the two ends of a call leg exchange it. For
 //! a call it gains the same statement in the bytes after its two numbers.
@@ -41,6 +42,10 @@
 //! stream's own meta, opened by the seal, and from nothing else:
 //!
 //! - `CBST`: pieces of one file part, for the blob wire;
+//! - `CFRS`: the link's bulk frames, one after another
+//!   ([`frames`](crate::mesh::streams::frames)). Each goes to the link's task
+//!   as a frame of the Channel does, and under the same rules: on a link of
+//!   the media plane only what that plane carries;
 //! - anything else is refused unread and counted. The link stays up.
 
 use std::collections::{HashMap, HashSet};
@@ -54,9 +59,13 @@ use super::{
     link_peer, sleep_unless_quiet, thumbprint_of, IncomingRequest, MeshHandle, RequestHandler,
     Shared, NO_HANDLER,
 };
-use crate::mesh::frame::Status;
+use crate::mesh::frame::{Frame, Status};
 use crate::mesh::gauge::Scope;
 use crate::mesh::link::LinkHandle;
+use crate::mesh::peer::Inbound;
+use crate::mesh::streams::frames::{
+    FrameReader, FRAME_STREAM_META, TOKEN_FRAME_IN, TOKEN_FRAME_LENGTH,
+};
 use crate::mesh::streams::{LinkStreams, SealedIn, StreamPort, REFUSED_BUSY, REFUSED_NO_READER};
 use crate::mesh::wire::blob::parse_piece_stream_meta;
 use crate::store_port::PeerRef;
@@ -106,6 +115,13 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Streams of one link read at once. More wait in the link's queue, which
 /// refuses when it is full.
 const READERS_PER_LINK: usize = 16;
+/// Frames from a link's streams that wait for the link's task. A reader
+/// waits for room, so the stream is not read faster than its frames are used.
+const FRAMES_IN_QUEUED: usize = 16;
+/// Refusal: a stream of frames carried a frame that is not a bulk frame.
+pub const TOKEN_FRAME_KIND: &str = "mesh_stream_frame_kind";
+/// Counted when a stream of frames ended inside a frame.
+pub const TOKEN_FRAME_CUT: &str = "mesh_stream_frame_cut";
 
 #[derive(Default)]
 struct Book {
@@ -129,10 +145,16 @@ impl StreamHub {
     }
 
     /// `peer` said, on `link`, that it reads streams. True the first time.
+    /// Every port to that peer is told.
     fn note_reads(&self, peer: &PeerRef, link: LinkHandle) -> bool {
         let mut g = self.book();
         let first = !g.said.contains_key(peer);
         g.said.entry(peer.clone()).or_default().insert(link);
+        for (p, port) in g.ports.values() {
+            if p == peer {
+                port.set_peer_reads();
+            }
+        }
         first
     }
 
@@ -147,14 +169,18 @@ impl StreamHub {
     /// not shaped.
     fn port_of(&self, link: LinkHandle) -> Option<StreamPort> {
         let g = self.book();
-        let (peer, port) = g.ports.get(&link)?;
+        let (_, port) = g.ports.get(&link)?;
         // Across a promotion no stream is opened: what would have gone on
         // one goes as frames for that moment.
-        (port.is_ready() && g.said.contains_key(peer)).then(|| port.clone())
+        port.may_open().then(|| port.clone())
     }
 
     fn link_up(&self, link: LinkHandle, peer: PeerRef, port: StreamPort) {
-        self.book().ports.insert(link, (peer, port));
+        let mut g = self.book();
+        if g.said.contains_key(&peer) {
+            port.set_peer_reads();
+        }
+        g.ports.insert(link, (peer, port));
     }
 
     /// `link` closed: its port goes, and what was said on it no longer holds.
@@ -184,24 +210,82 @@ impl Shared {
     }
 }
 
-/// A link is attributed: its port is kept, what arrives on it is read, and
-/// on the identity link the peer is asked whether it reads streams.
-pub(super) fn link_attributed(
-    sh: &Arc<Shared>,
-    link: LinkHandle,
-    peer: &PeerRef,
-    streams: LinkStreams,
-    identity: bool,
-) {
-    if !sh.read_streams {
-        // Dropped with its reader: each stream that arrives is refused.
-        return;
+/// A link's streams at its task: what the link driver handed up, until the
+/// link is attributed; after that, the frames its streams give.
+pub(super) struct LinkSide {
+    waiting: Option<LinkStreams>,
+    frames: Option<(PeerRef, mpsc::Receiver<Frame>)>,
+}
+
+impl LinkSide {
+    pub(super) fn new(streams: Option<LinkStreams>) -> Self {
+        Self {
+            waiting: streams,
+            frames: None,
+        }
     }
-    let LinkStreams { port, inbound } = streams;
-    sh.streams.link_up(link, peer.clone(), port);
-    sh.spawn(read_streams(Arc::clone(sh), link, peer.clone(), inbound));
-    if identity {
-        sh.spawn(probe(Arc::clone(sh), link));
+
+    /// The link is attributed: its port is kept, what arrives on it is read,
+    /// and on the identity link the peer is asked whether it reads streams.
+    pub(super) fn attributed(
+        &mut self,
+        sh: &Arc<Shared>,
+        link: LinkHandle,
+        peer: &PeerRef,
+        identity: bool,
+    ) {
+        let Some(LinkStreams { port, inbound }) = self.waiting.take() else {
+            return;
+        };
+        if !sh.read_streams {
+            // Dropped with its reader: each stream that arrives is refused.
+            return;
+        }
+        sh.streams.link_up(link, peer.clone(), port);
+        let (tx, rx) = mpsc::channel(FRAMES_IN_QUEUED);
+        self.frames = Some((peer.clone(), rx));
+        sh.spawn(read_streams(
+            Arc::clone(sh),
+            link,
+            peer.clone(),
+            inbound,
+            tx,
+        ));
+        if identity {
+            sh.spawn(probe(Arc::clone(sh), link));
+        }
+    }
+
+    /// The next frame a stream of this link gave, as the link's attributed
+    /// peer's. Waits for ever on a link that has none.
+    async fn next_frame(&mut self) -> Inbound {
+        loop {
+            match self.frames.as_mut() {
+                Some((peer, rx)) => match rx.recv().await {
+                    Some(frame) => {
+                        return Inbound {
+                            peer: Some(peer.clone()),
+                            frame,
+                        }
+                    }
+                    None => self.frames = None,
+                },
+                None => std::future::pending::<()>().await,
+            }
+        }
+    }
+}
+
+/// The next frame of a link: from its Channel, or from its streams. `None`
+/// when the Channel's side ended, which ends the link's task.
+pub(super) async fn next_inbound(
+    channel: &mut mpsc::Receiver<Inbound>,
+    streams: &mut LinkSide,
+) -> Option<Inbound> {
+    tokio::select! {
+        biased;
+        inb = channel.recv() => inb,
+        inb = streams.next_frame() => Some(inb),
     }
 }
 
@@ -294,15 +378,16 @@ async fn read_streams(
     link: LinkHandle,
     peer: PeerRef,
     mut inbound: mpsc::Receiver<SealedIn>,
+    frames: mpsc::Sender<Frame>,
 ) {
     let readers = Arc::new(Semaphore::new(READERS_PER_LINK));
     while let Some(stream) = inbound.recv().await {
         let Ok(permit) = Arc::clone(&readers).acquire_owned().await else {
             return;
         };
-        let (sh2, peer2) = (Arc::clone(&sh), peer.clone());
+        let (sh2, peer2, frames2) = (Arc::clone(&sh), peer.clone(), frames.clone());
         sh.spawn(async move {
-            read_stream(&sh2, link, peer2, stream).await;
+            read_stream(&sh2, link, peer2, stream, frames2).await;
             drop(permit);
         });
     }
@@ -310,13 +395,75 @@ async fn read_streams(
 }
 
 /// Read one stream. What it is, is in its own meta.
-async fn read_stream(sh: &Arc<Shared>, link: LinkHandle, peer: PeerRef, stream: SealedIn) {
+async fn read_stream(
+    sh: &Arc<Shared>,
+    link: LinkHandle,
+    peer: PeerRef,
+    stream: SealedIn,
+    frames: mpsc::Sender<Frame>,
+) {
     if let Some((tag, offset, total)) = parse_piece_stream_meta(stream.meta()) {
         read_pieces(sh, link, peer, stream, tag, offset, total).await;
+    } else if stream.meta() == FRAME_STREAM_META {
+        read_frames(sh, link, stream, frames).await;
     } else {
         sh.rec.refused(TOKEN_UNKNOWN_KIND, Scope::Link(link));
         stream.refuse(REFUSED_NO_READER);
     }
+}
+
+/// The bulk frames of a link, one after another. Each goes to the link's
+/// task when it is whole: a frame is checked by itself, so a stream that is
+/// cut short loses nothing that arrived. A stream that carries anything else
+/// is refused from there on, and the link stays up.
+async fn read_frames(
+    sh: &Arc<Shared>,
+    link: LinkHandle,
+    mut stream: SealedIn,
+    to: mpsc::Sender<Frame>,
+) {
+    let mut reader = FrameReader::default();
+    let refusal = loop {
+        let unit = match stream.next().await {
+            Ok(Some(unit)) => unit,
+            Ok(None) => {
+                if reader.pending() > 0 {
+                    sh.rec.count(TOKEN_FRAME_CUT, Scope::Link(link));
+                }
+                return;
+            }
+            Err(e) => {
+                sh.rec.count(e.token(), Scope::Link(link));
+                return;
+            }
+        };
+        let Ok(whole) = reader.push(&unit.bytes) else {
+            break TOKEN_FRAME_LENGTH;
+        };
+        let mut bad = None;
+        for bytes in whole {
+            match Frame::decode(&bytes) {
+                Ok(f @ (Frame::Row { .. } | Frame::Sealed { .. } | Frame::Object { .. })) => {
+                    sh.rec.count(TOKEN_FRAME_IN, Scope::Link(link));
+                    if to.send(f).await.is_err() {
+                        // The link's task is gone.
+                        stream.refuse(REFUSED_NO_READER);
+                        return;
+                    }
+                }
+                Ok(_) => bad = Some(TOKEN_FRAME_KIND),
+                Err(e) => bad = Some(e.token()),
+            }
+            if bad.is_some() {
+                break;
+            }
+        }
+        if let Some(token) = bad {
+            break token;
+        }
+    };
+    sh.rec.refused(refusal, Scope::Link(link));
+    stream.refuse(REFUSED_NO_READER);
 }
 
 /// The pieces of one file part, from `offset` on. Each goes to the blob

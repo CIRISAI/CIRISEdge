@@ -107,6 +107,9 @@ async fn rig_with(queue: usize) -> Rig {
         stream_endpoint(la, layer_a, seal_a.clone(), queue, gate_a.clone());
     let (port_b, sink_b, rx_b) =
         stream_endpoint(lb, layer_b, seal_b.clone(), queue, gate_b.clone());
+    // Both ends have said they read streams (S2); one test takes it back.
+    port_a.set_peer_reads();
+    port_b.set_peer_reads();
     Rig {
         a,
         ea,
@@ -246,6 +249,30 @@ async fn both_directions_and_write_last() {
     let s = r.rx_b.recv().await.unwrap();
     assert!(s.meta().is_empty());
     assert_eq!(s.read_whole(0).await.unwrap(), Vec::<u8>::new());
+}
+
+/// S2: a port opens nothing before the peer has said it reads streams, and
+/// nothing leaves the node. Would catch a stream written to a node that
+/// accepts every stream and reads none.
+#[tokio::test]
+async fn no_stream_is_opened_to_a_peer_that_has_not_said_it_reads_them() {
+    let mut r = rig().await;
+    // A port of the same link that was told nothing.
+    let layer: Arc<dyn LinkLayer> = r.a.clone();
+    let (port, _sink, _rx) = stream_endpoint(r.la, layer, r.seal_a.clone(), 4, r.gate_a.clone());
+    assert!(port.is_ready() && !port.peer_reads() && !port.may_open());
+    assert_eq!(
+        port.open(b"m", options()).await.unwrap_err(),
+        StreamSendError::NotSaid
+    );
+    assert!(r.sb.try_recv().is_err(), "nothing left the node");
+    // Told, it opens; and every clone of the port knows.
+    let other = port.clone();
+    port.set_peer_reads();
+    assert!(other.may_open());
+    let mut w = other.open(b"m", options()).await.unwrap();
+    w.write_last(b"x").await.unwrap();
+    assert!(matches!(r.arrive_at_b().await, StreamOutcome::Delivered));
 }
 
 #[tokio::test]
