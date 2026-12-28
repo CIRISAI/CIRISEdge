@@ -519,6 +519,74 @@ async fn a_file_with_a_repeated_chunk(
     (a, b, row, stream_blob(&sid), plan, head.0)
 }
 
+/// Would catch a withdrawn chunked file whose bytes stay at a room member's
+/// node: B holds the manifest and every chunk, has told the device keys it
+/// holds (none of the author's), and is given the author's withdrawal. The
+/// author keeps their own bytes.
+#[tokio::test]
+async fn store_port_live_files_a_withdrawn_chunked_file_is_cut_at_a_members_node() {
+    let (a, b, row, addr, plan, head) = a_file_with_a_repeated_chunk((0xea, 0xeb), b"cut").await;
+    let ka = PeerRef::new(&a.key);
+    let leaves = plan.leaves();
+    let ids = [addr, BlobId(leaves[0]), BlobId(leaves[1])];
+    let bundle = a.store.get_blob(&addr).await.unwrap().expect("the bundle");
+    let item = |id: BlobId, bytes: &[u8]| AdoptItem {
+        id,
+        bytes: Arc::from(bytes),
+        from: ka.clone(),
+    };
+    for it in [
+        item(addr, &bundle),
+        item(ids[1], &plan.chunks[0]),
+        item(ids[2], &plan.chunks[1]),
+    ] {
+        assert_eq!(
+            b.store.adopt_blobs(&row, &[it]).await.unwrap(),
+            vec![AdoptOutcome::Admitted]
+        );
+    }
+    assert_eq!(b.store.has_blobs(&ids).await.unwrap(), vec![true; 3]);
+    b.store
+        .engine
+        .set_local_device_keys(std::collections::BTreeSet::new())
+        .await
+        .expect("keys told");
+
+    let mut file_statement = None;
+    for it in &a.store.since(None, 500).await.unwrap().items {
+        if it.row_id == row {
+            file_statement = a.store.get(&it.statement_id).await.unwrap();
+        }
+    }
+    let file_statement = file_statement.expect("the file row's statement");
+    let pen = pen_of(&a).await;
+    let draft = content_withdraw(
+        &pen,
+        &Retraction {
+            target_statement: &file_statement.bytes,
+            head: &head,
+            voice: RoomVoice::Public,
+            asserted_at_ms: now_ms(),
+        },
+    )
+    .expect("a withdraw");
+    let signed = a.store.engine.sign_draft(&draft).await.expect("signed");
+    a.store.put(Arc::from(&signed[..]), None).await.unwrap();
+    copy_rows(&a.store, &b.store, &ka).await;
+
+    // Cut when the withdrawal is admitted, or by the port's own cut after it.
+    let _ = b.store.cut_blob_if_withdrawn(&row).await.unwrap();
+    assert_eq!(
+        b.store.has_blobs(&ids).await.unwrap(),
+        vec![false; 3],
+        "nothing of the file stays"
+    );
+
+    // The author's own copy stays, and their own cut takes nothing.
+    assert!(!a.store.cut_blob_if_withdrawn(&row).await.unwrap());
+    assert_eq!(a.store.has_blobs(&ids).await.unwrap(), vec![true; 3]);
+}
+
 /// The receive doors a puller writes an arriving blob through, on the real
 /// store. Would catch a chunk that is not kept when its bytes come in parts,
 /// one kept before its last byte, a receiver given up that leaves bytes

@@ -1902,11 +1902,13 @@ async fn receive_gate(
     }
 }
 
-/// Write one arriving blob to the store: the receive gate, the store's
-/// begin, each run of bytes as it comes, and at the end the gate again and
-/// the store's finish. The answer is the store's, or the gate's where it does
-/// not pass; `None` when the wire gave the blob up (its queue closed).
-/// Nothing is held here but the bytes not yet written.
+/// Write one arriving blob to the store: the store's begin, each run of
+/// bytes as it comes, and at the end the receive gate and the store's finish.
+/// The gate is asked once here, when every byte is in: it was asked before
+/// the want went out, and each ask is a reading of the store. The answer is
+/// the store's, or the gate's where it does not pass; `None` when the wire
+/// gave the blob up (its queue closed). Nothing is held here but the bytes
+/// not yet written.
 async fn receive_blob(
     store: &dyn StorePort,
     count: &CountFn,
@@ -1926,9 +1928,6 @@ async fn receive_blob(
         }
         Some(o)
     };
-    if let Some(no) = receive_gate(store, count, blob).await {
-        return Some(no);
-    }
     let begun = store
         .receive_begin(&blob.row, &blob.id, blob.total, &blob.from)
         .await;
@@ -1968,8 +1967,8 @@ async fn receive_blob(
                 }
             },
             Received::All => {
-                // Asked again now that the bytes are here: what the gate
-                // does not pass is not kept.
+                // Asked now that the bytes are here: what the gate does not
+                // pass is not kept.
                 if let Some(no) = receive_gate(store, count, blob).await {
                     store.receive_abort(receiving).await;
                     return Some(no);

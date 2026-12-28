@@ -2966,6 +2966,60 @@ async fn an_arriving_blob_is_written_as_it_comes_and_kept_at_its_end() {
     assert_eq!(&*got, &*bytes, "bytes unchanged");
 }
 
+/// The receive gate is a reading of the store, and it was asked before the
+/// want went out. Catches a receiver that asks it more than once for a blob,
+/// and one that keeps a blob the gate no longer passes when its bytes are in.
+#[tokio::test(start_paused = true)]
+async fn an_arriving_blob_asks_its_gate_once_and_is_not_kept_past_a_no() {
+    let bytes = data(1, 5_000).remove(0);
+    let gated = |blob: &mut Arriving| {
+        blob.gate = Some(ReceiveGate {
+            chunked: false,
+            link: BlobLink {
+                shaped: false,
+                whole_size: 5_000,
+            },
+        });
+    };
+    let run = |store: Arc<MemStore>, blob: Arriving| {
+        let bytes = Arc::clone(&bytes);
+        async move {
+            let (count, _) = counting();
+            let (q, pieces) = mpsc::unbounded_channel();
+            for part in bytes.chunks(1_300) {
+                q.send(Received::Bytes(Arc::from(part))).unwrap();
+            }
+            q.send(Received::All).unwrap();
+            receive_blob(&*store, &count, &blob, pieces, Duration::from_mins(1)).await
+        }
+    };
+
+    let (store, mut blob) = arriving(&bytes);
+    gated(&mut blob);
+    let id = blob.id;
+    assert_eq!(
+        run(Arc::clone(&store), blob).await,
+        Some(AdoptOutcome::Admitted)
+    );
+    assert_eq!(store.receive_asks(), 1, "asked once for the blob");
+
+    // The gate passed the want and says no when the bytes are in.
+    let (store, mut blob) = arriving(&bytes);
+    gated(&mut blob);
+    let no = RefusalName::new("unsolicited_blob");
+    store.set_receive_script(id, Some(vec![BlobVerdict::Refuse(no.clone())]));
+    let o = run(Arc::clone(&store), blob).await;
+    assert_eq!(
+        o,
+        Some(AdoptOutcome::Refused {
+            name: no,
+            retryable: false
+        })
+    );
+    assert_eq!(store.receive_asks(), 1);
+    assert!(store.held_blobs().is_empty(), "nothing is kept");
+}
+
 /// What ends a receiver without a blob kept: the wire gives it up (its queue
 /// closes), no byte comes for the idle time, more bytes come than the blob's
 /// stated length, or the bytes are not the blob's. Catches a receiver left

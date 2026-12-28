@@ -84,7 +84,10 @@ pub struct ServeConfig {
     /// Chunk bytes held for serving, node-wide.
     pub node_serving_bytes: u64,
     /// The most bytes of one blob read from the store at once, and so the
-    /// most one serve holds.
+    /// most one serve holds. The default is the length of one chunk of a
+    /// chunked file, so a chunk is one read: a store may load the whole blob
+    /// for each part it is asked for. Where a part costs only its own
+    /// length, a smaller one holds less.
     pub read_part: u32,
     /// `may_serve_blob` asks out, node-wide.
     pub asks_in_flight: usize,
@@ -105,7 +108,7 @@ impl Default for ServeConfig {
         Self {
             per_link_serving: 4,
             node_serving_bytes: 32 * 1024 * 1024,
-            read_part: 256 * 1024,
+            read_part: 512 * 1024,
             asks_in_flight: 16,
             queued_wants: 256,
             pieces_queued_per_link: 8,
