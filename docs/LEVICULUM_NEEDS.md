@@ -100,7 +100,12 @@ half of the pictures took 46 ms and the longest 60 ms, where a picture alone tak
 the next picture comes after 40 ms. The pictures are opened with priority 0 and group 1, the file's
 streams with priority 3. Edge keeps both out of its own pacer, so the wait is below Edge. If the
 priorities held packet by packet, a file would cost a picture about a millisecond. Edge has not
-traced where the picture waits.
+traced where the picture waits. A guess, from leviculum's own notes: it takes at least 16 KiB
+ahead from each stream's writer, a file has a stream for each chunk, and 16 KiB is 17 ms at this
+rate. If what is taken ahead on a link is not overtaken on that link, that would be the wait.
+
+Not read in the measurement: `lost_bytes` over `sent_bytes` in `bulk_stats`. Edge's link layer
+does not pass `bulk_stats` up yet, and loopback loses nothing.
 
 **Until then.** Nothing is built around it. No picture was lost or given up in the measurement.
 
