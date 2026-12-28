@@ -818,10 +818,12 @@ struct Gate {
     met: HashSet<Arc<str>>,
     /// Members in another call: no link is asked for.
     other_call: HashSet<PeerRef>,
-    /// Attendees whose KeyPackage was asked about.
+    /// Attendees whose KeyPackage was asked about, and who were let in at once where
+    /// this device is the only one that can.
     looked: HashSet<PeerRef>,
-    /// The call was told that of the others who attend nobody is in the group yet.
-    coming: bool,
+    /// What the call was last told: whether of the others who attend nobody has had a
+    /// link in it yet.
+    coming: Option<bool>,
     /// The host was told that the group went on without this device.
     told_went_on: bool,
 }
@@ -1206,7 +1208,7 @@ impl CallWire {
             met: HashSet::new(),
             other_call: HashSet::new(),
             looked: HashSet::new(),
-            coming: false,
+            coming: Some(false),
             told_went_on: false,
         };
         self.start(spec, gate)?;
@@ -1745,20 +1747,29 @@ impl CallWire {
             turn.reach = Some(reach);
         }
         let me = &self.shared.cfg.me;
-        let is_in = |m: &RosterMember| v.leaves.iter().any(|l| l.device == m.device);
+        // Let in is not there yet: a busy device reads its Welcome half a minute later.
+        let is_here = |m: &RosterMember| a.gate.met.contains(&m.device);
         let mut others = a.roster.members.iter().filter(|m| m.peer != *me);
         let coming = v.state == CallGroupState::In
             && a.attendees.iter().any(|p| p != me)
-            && !others.any(|m| a.attendees.contains(&m.peer) && is_in(m));
-        if std::mem::replace(&mut a.gate.coming, coming) != coming {
+            && !others.any(|m| a.attendees.contains(&m.peer) && is_here(m));
+        if a.gate.coming.replace(coming) != Some(coming) {
             let _ = a.call.coming(coming);
         }
         if v.state == CallGroupState::In {
+            // Alone in the group, no other can commit at the same time: whoever attends
+            // is let in at once, over the mesh, while the link to them is dialled.
+            // Otherwise they ask over that link, and it goes by turns.
+            let alone = v.leaves.len() == 1;
             for m in &a.roster.members {
                 if a.attendees.contains(&m.peer)
                     && !v.leaves.iter().any(|l| l.device == m.device)
                     && a.gate.looked.insert(m.peer.clone())
                 {
+                    if alone {
+                        turn.let_in
+                            .push((Arc::clone(&m.member), Arc::clone(&m.device)));
+                    }
                     turn.look
                         .push((m.peer.clone(), Arc::clone(&m.member), Arc::clone(&m.device)));
                 }

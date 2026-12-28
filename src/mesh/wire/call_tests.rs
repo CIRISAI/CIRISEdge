@@ -943,17 +943,18 @@ async fn members_of_two_calls_get_no_leg_and_no_redial() {
         );
         assert!(w.nodes[i].wire.call_reach().await.unwrap().is_empty());
     }
-    // Bob moves to alice's call: he is let in and the one link is a leg.
+    // Bob moves to alice's call: she let him in when she opened it, for he attends, and the
+    // one link is a leg.
     w.nodes[1].wire.end_call().unwrap();
     let spec = JoinSpec {
         call_id: CallId([1; 32]),
         opened: false,
         ..w.spec(1)
     };
-    assert!(matches!(
+    assert_eq!(
         w.nodes[1].wire.join(spec).await.unwrap(),
-        JoinOutcome::Waiting { .. }
-    ));
+        JoinOutcome::Started
+    );
     tokio::time::sleep(Duration::from_secs(5)).await;
     for i in 0..2 {
         assert_eq!(leg_ups(&events(&w.nodes[i].wire).await).len(), 1);
@@ -989,7 +990,12 @@ async fn members_of_one_call_get_one_checked_leg() {
 #[tokio::test(start_paused = true)]
 async fn a_joiner_asks_is_let_in_and_hears() {
     let mut w = World::with_hub(&["alice", "bob"], GroupHub::new());
-    w.nodes[0].wire.join(w.spec(0)).await.unwrap();
+    // Her host has not heard of him: he asks.
+    let alone = JoinSpec {
+        attendees: vec![PeerRef::new("alice")],
+        ..w.spec(0)
+    };
+    w.nodes[0].wire.join(alone).await.unwrap();
     let sa = w.publish(0).await;
     assert_eq!(
         w.nodes[1].wire.join(w.spec(1)).await.unwrap(),
@@ -1013,6 +1019,8 @@ async fn a_joiner_asks_is_let_in_and_hears() {
     w.connect(0, 1).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     let sb = w.publish(1).await;
+    let both = w.spec(0).attendees;
+    w.nodes[0].wire.set_call_attendees(both).unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     w.talk(0, sa, "a", 3).await;
     w.talk(1, sb, "b", 3).await;
@@ -1327,12 +1335,7 @@ async fn a_joiner_waits_a_minute_to_be_let_in() {
         ev.iter()
             .any(|e| matches!(e, WireEvent::Ended(s) if s.cause == token::NOT_LET_IN))
     };
-    for (gone_at, let_in_at) in [
-        (None, Some(45)),
-        (None, None),
-        (Some(15), None),
-        (Some(1), Some(45)),
-    ] {
+    for (gone_at, let_in_at) in [(None, Some(45)), (None, None), (Some(15), None)] {
         let mut w = World::with_hub(&["alice", "bob"], GroupHub::new());
         w.hub.shut(true);
         w.nodes[0].wire.join(w.spec(0)).await.unwrap();
@@ -1358,6 +1361,42 @@ async fn a_joiner_waits_a_minute_to_be_let_in() {
             None => assert!(matches!(over, Some(59..=61)), "{over:?}"),
         }
     }
+}
+
+/// One opened the call and the other attends, and no link of the call is up yet: he is let
+/// in all the same, and they hear each other's keys the moment there is one. A third is not:
+/// two could let her in at the same time, so she asks one of them over a link.
+///
+/// Would catch: an opener who lets nobody in before they asked over the call's own link,
+/// which on slow devices takes as long as all the rest.
+#[tokio::test(start_paused = true)]
+async fn who_opened_a_call_lets_the_first_in_before_there_is_a_link() {
+    let started = |ev: &[WireEvent]| ev.iter().any(|e| matches!(e, WireEvent::Started { .. }));
+    let mut w = World::with_hub(&["alice", "bob", "carol"], GroupHub::new());
+    let named = |w: &World, n: usize, who: &[&str]| JoinSpec {
+        opened: n == 0,
+        attendees: who.iter().map(|p| PeerRef::new(p)).collect(),
+        ..w.spec(n)
+    };
+    let two = ["alice", "bob"];
+    w.nodes[1].wire.join(named(&w, 1, &two)).await.unwrap();
+    w.nodes[0].wire.join(named(&w, 0, &two)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(started(&events(&w.nodes[1].wire).await), "bob is in");
+    let all = ["alice", "bob", "carol"];
+    w.nodes[2].wire.join(named(&w, 2, &all)).await.unwrap();
+    for n in 0..2 {
+        let peers = all.iter().map(|p| PeerRef::new(p)).collect();
+        w.nodes[n].wire.set_call_attendees(peers).unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(!started(&events(&w.nodes[2].wire).await), "carol asks");
+    w.connect(0, 1).await;
+    w.connect(1, 2).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(started(&events(&w.nodes[2].wire).await), "and is in");
+    let reach = w.nodes[0].wire.call_reach().await.unwrap();
+    assert_eq!(reach, vec![PeerRef::new("bob")]);
 }
 
 /// The call tells its group whom it reaches, how far each of them is, and which

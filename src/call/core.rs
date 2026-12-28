@@ -89,8 +89,8 @@ pub const ATTENDEE_LOST_AFTER_MS: u64 = 5_000;
 /// How long with no link to anyone, while others attend, before the call is
 /// reported stranded.
 pub const STRANDED_AFTER_MS: u64 = 5_000;
-/// The same while nobody who attends has been let into the call's group: a link to them
-/// is of no use before. As long as one who waits to be let in may wait.
+/// The same while nobody who attends has been heard in the call: they are let in, and on
+/// their way. As long as one who waits to be let in may wait.
 pub const STRANDED_AFTER_COMING_MS: u64 = 60_000;
 /// How long after a signed end the truncation verdict is taken: the reorder
 /// window's ceiling.
@@ -774,8 +774,8 @@ pub enum CoreIn<'a> {
     },
     /// The call group changed: who may publish is asked again.
     GroupMoved,
-    /// This device is in the call's group and of the others who attend nobody is yet
-    /// (`true`), or somebody is.
+    /// This device is in the call's group and of the others who attend nobody has had a link
+    /// in the call yet (`true`), or somebody has.
     Coming(bool),
     /// The key phase of `link` changed: the new key for what it opens, and the
     /// old one kept for datagrams in flight.
@@ -1001,7 +1001,8 @@ pub struct CallCore {
     next_announce_ms: u64,
     stranded_since: Option<u64>,
     stranded_reported: bool,
-    coming: bool,
+    /// How long without a link before that is reported (ms).
+    stranded_after_ms: u64,
     target: Steady,
     /// What the far ends say of the own line.
     line: Option<LineReading>,
@@ -1086,7 +1087,7 @@ impl CallCore {
             next_announce_ms: BINDING_REANNOUNCE_MS,
             stranded_since: None,
             stranded_reported: false,
-            coming: false,
+            stranded_after_ms: STRANDED_AFTER_MS,
             target: Steady::default(),
             line: None,
             others: Others::default(),
@@ -1961,8 +1962,13 @@ impl CallCore {
                 }
             }
             CoreIn::Coming(coming) => {
-                // Whoever is let in has the usual time from then on.
-                if std::mem::replace(&mut self.coming, coming) && !coming {
+                let after = if coming {
+                    STRANDED_AFTER_COMING_MS
+                } else {
+                    STRANDED_AFTER_MS
+                };
+                // From the first who was there on it is the usual time.
+                if after < std::mem::replace(&mut self.stranded_after_ms, after) {
                     self.stranded_since = None;
                 }
             }
@@ -2275,12 +2281,7 @@ impl CallCore {
             .count();
         if others > 0 && self.links.is_empty() {
             let since = *self.stranded_since.get_or_insert(now_ms);
-            let after = if self.coming {
-                STRANDED_AFTER_COMING_MS
-            } else {
-                STRANDED_AFTER_MS
-            };
-            if !self.stranded_reported && now_ms.saturating_sub(since) >= after {
+            if !self.stranded_reported && now_ms.saturating_sub(since) >= self.stranded_after_ms {
                 self.stranded_reported = true;
                 self.stranded_open = Some(since);
                 out.push(CoreOut::Event(CallEvent::Stranded));

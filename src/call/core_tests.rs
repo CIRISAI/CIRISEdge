@@ -1920,7 +1920,7 @@ fn a_signed_leave_is_never_reported_as_a_lost_attendee_or_a_stranding() {
 
 /// Alice opened the call and Bob's device is on its way into the group. Catches a call that
 /// tells her after five seconds that she reaches nobody, so that she starts another one while
-/// he is let into this one; and one that never says so, or not when he is in and no link comes.
+/// he is let into this one; and one that never says so, or not when he was there and is gone.
 #[test]
 fn while_the_other_is_let_in_nobody_is_stranded() {
     let told = |let_in_after: Option<u64>, look_for: u64| {

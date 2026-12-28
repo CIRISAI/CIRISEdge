@@ -474,7 +474,8 @@ impl Call {
         self.send(Cmd::GroupMoved)
     }
 
-    /// Of the others who attend nobody is in the call group yet (`true`), or somebody is.
+    /// Of the others who attend nobody has had a link in the call yet (`true`), or somebody
+    /// has.
     pub fn coming(&self, coming: bool) -> Result<(), CallError> {
         self.send(Cmd::Coming(coming))
     }
