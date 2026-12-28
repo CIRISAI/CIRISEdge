@@ -758,6 +758,29 @@ async fn node_a_blocked_signer_holds_neither_the_node_nor_the_closed_links_teard
     assert_eq!(shown.link, o_l1);
     // From here on: dropped before all that could wait for the signer.
     let _open = OpensAtTheEnd(gated.clone());
+    // The signature is made on a worker of the runtime, and a worker blocked
+    // in it can hold up the runtime's timers: then no wait below ever ended,
+    // nothing opened the signer again, and the run hung without a word (about
+    // one run in 300, CIRISEdge#1173 once more). A thread that needs no
+    // runtime opens it after a minute, longer than all the waits below, and
+    // the test says so.
+    let (stood_still, over) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    {
+        let (gated, stood_still, over) = (gated.clone(), stood_still.clone(), over.clone());
+        std::thread::spawn(move || {
+            for _ in 0..600 {
+                std::thread::sleep(Duration::from_millis(100));
+                if over.load(Ordering::SeqCst) {
+                    return;
+                }
+            }
+            stood_still.store(true, Ordering::SeqCst);
+            gated.open();
+        });
+    }
     *gated.closed.lock().unwrap() = true;
     let closes_before = md
         .metrics_totals()
@@ -790,6 +813,7 @@ async fn node_a_blocked_signer_holds_neither_the_node_nor_the_closed_links_teard
     let free = rx.recv_timeout(Duration::from_secs(5)).is_ok();
     if !free {
         // Open the signer first, so nothing is left blocked.
+        over.store(true, Ordering::SeqCst);
         gated.open();
         panic!("the node's lock is held while a request is signed");
     }
@@ -807,7 +831,12 @@ async fn node_a_blocked_signer_holds_neither_the_node_nor_the_closed_links_teard
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    over.store(true, Ordering::SeqCst);
     gated.open();
+    assert!(
+        !stood_still.load(Ordering::SeqCst),
+        "the runtime stood still for a minute while the signer was blocked"
+    );
     assert!(torn_down, "link one's teardown waited on the re-issue");
     mo.confirm_pairing(shown.link).await.expect("confirmed");
     let res = device.await.unwrap();
