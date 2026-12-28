@@ -25,6 +25,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_not_held` | `src/store_port.rs` |
 | `blob_not_served` | `src/store_port/persist/blobs.rs` |
 | `blob_not_the_address` | `src/store_port/persist/blobs.rs` |
+| `blob_other_length` | `src/store_port/persist/blobs.rs` |
 | `blob_over_inline_cap` | `src/store_port/persist/blobs.rs` |
 | `blob_over_port_bound` | `src/store_port/persist/blobs.rs` |
 | `blob_park_full` | `src/store_port/persist/blobs.rs` |
@@ -1236,4 +1237,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1227 tokens.
+1228 tokens.

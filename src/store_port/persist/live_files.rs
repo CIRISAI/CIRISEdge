@@ -12,18 +12,21 @@
 use std::sync::Arc;
 
 use ciris_persist::ask::chunks::StreamKey;
-use ciris_persist::ask::produce::Pen;
+use ciris_persist::ask::produce::{content_withdraw, Pen, Retraction, RoomVoice};
 use ciris_persist::federation::edition2::produce::signer_identity;
 use sha2::{Digest, Sha256};
 
-use super::blobs::{BLOB_ROW_NOT_A_FILE, HOLDERS_NO_MANIFEST};
+use super::blobs::{
+    BLOB_OTHER_LENGTH, BLOB_ROW_NOT_A_FILE, HOLDERS_NO_MANIFEST, ROW_WAIT_RETRY_MS,
+};
 use super::live_blobs::{copy_rows, put_chunked_file, room_fixture, sign_here};
 use super::live_call::found_room_with_head;
-use super::live_tests::{founded_room, real_node, RealNode};
+use super::live_tests::{founded_room, now_ms, real_node, RealNode};
 use super::PersistStore;
 use crate::store_port::{
     AdoptItem, AdoptOutcome, BlobId, BlobLink, BlobVerdict, BlobWait, Holders, MayServe, PeerRef,
-    PlanStep, PortError, RefusalName, RowId, StorePort, WaitKind,
+    PlanStep, PortError, RefusalName, RowId, StorePort, WaitKind, BLOB_CHUNK_NOT_THE_CHUNK,
+    BLOB_CHUNK_WITHDRAWN,
 };
 
 /// `n` bytes no two chunks of which are alike.
@@ -433,4 +436,211 @@ async fn store_port_live_files_a_file_this_node_dropped_is_not_owed_again() {
     assert!(!after.contains(&inline[0].0), "a dropped inline file");
     assert!(!after.contains(&crow), "a dropped chunked file");
     assert!(after.contains(&inline[1].0), "a file B never dropped");
+}
+
+/// A chunked public file of three chunks whose first and third are the same
+/// bytes (one digest at two positions), kept by its author A; B holds its
+/// rows and none of its bytes. Returns the two nodes, the row, the stream's
+/// address and the plan.
+async fn a_file_with_a_repeated_chunk(
+    seeds: (u8, u8),
+    tag: &[u8],
+) -> (
+    RealNode,
+    RealNode,
+    RowId,
+    BlobId,
+    ciris_persist::ask::chunks::PlannedFile,
+    [u8; 32],
+) {
+    let (a, b) = (real_node(seeds.0).await, real_node(seeds.1).await);
+    for (from, to) in [(&a, &b), (&b, &a)] {
+        to.store
+            .put(Arc::from(&from.record[..]), None)
+            .await
+            .unwrap();
+    }
+    let (text, _gid, head) = found_room_with_head(&a, &b).await;
+    let pen = pen_of(&a).await;
+    let one = file_bytes(512 * 1024, 7);
+    let mut bytes = one.clone();
+    bytes.extend(file_bytes(512 * 1024, 8));
+    bytes.extend(&one);
+    let (row, sid, plan) =
+        put_chunked_file(&a.store, &pen, (&text, &head.0), &bytes, None, tag).await;
+    let leaves = plan.leaves();
+    assert_eq!(leaves.len(), 3);
+    assert_eq!(leaves[0], leaves[2], "one digest at two positions");
+    assert_ne!(leaves[0], leaves[1]);
+    copy_rows(&a.store, &b.store, &PeerRef::new(&a.key)).await;
+    (a, b, row, stream_blob(&sid), plan, head.0)
+}
+
+/// Would catch an answer of the store's receive door (persist
+/// `Engine::begin_blob`, CIRISPersist#1389) mapped to the wrong outcome: a
+/// chunk before its manifest waits and is not kept; a digest the manifest
+/// does not name, and a named digest of another length, are refused by name
+/// before a byte is kept; bytes that are not the named blob strike the
+/// sender; and a chunk the manifest names at two positions is kept at both
+/// by one adopt, with no read of the chunk list on this side.
+#[tokio::test]
+async fn store_port_live_files_the_receive_door_says_by_name_what_it_does_not_keep() {
+    let (a, b, row, addr, plan, _head) = a_file_with_a_repeated_chunk((0xf8, 0xf9), b"door").await;
+    let ka = PeerRef::new(&a.key);
+    let leaves = plan.leaves();
+    let (c0, c1) = (BlobId(leaves[0]), BlobId(leaves[1]));
+    let item = |id: BlobId, bytes: &[u8]| AdoptItem {
+        id,
+        bytes: Arc::from(bytes),
+        from: ka.clone(),
+    };
+    let adopt = |it: AdoptItem| {
+        let b = Arc::clone(&b.store);
+        async move { b.adopt_blobs(&row, &[it]).await.unwrap().remove(0) }
+    };
+    let refused = |name: &str| AdoptOutcome::Refused {
+        name: RefusalName::new(name),
+        retryable: false,
+    };
+
+    // No manifest held: a wait, by this adapter's own time, and nothing kept.
+    assert_eq!(
+        adopt(item(c1, &plan.chunks[1])).await,
+        AdoptOutcome::Defer {
+            retry_after_ms: ROW_WAIT_RETRY_MS
+        }
+    );
+    assert_eq!(b.store.has_blobs(&[c1]).await.unwrap(), vec![false]);
+
+    // The manifest does not go through the receive door.
+    let bundle = a.store.get_blob(&addr).await.unwrap().expect("the bundle");
+    assert_eq!(adopt(item(addr, &bundle)).await, AdoptOutcome::Admitted);
+
+    let stray = file_bytes(1_000, 9);
+    assert_eq!(
+        adopt(item(BlobId(Sha256::digest(&stray).into()), &stray)).await,
+        refused(BLOB_CHUNK_NOT_THE_CHUNK),
+        "a digest the manifest does not name"
+    );
+    assert_eq!(
+        adopt(item(c1, &plan.chunks[1][..1_000])).await,
+        refused(BLOB_OTHER_LENGTH),
+        "a named digest, declared with another length"
+    );
+    let mut wrong = plan.chunks[1].clone();
+    wrong[0] ^= 1;
+    assert_eq!(
+        adopt(item(c1, &wrong)).await,
+        AdoptOutcome::Mismatch,
+        "a named digest and its length, other bytes"
+    );
+    assert_eq!(
+        b.store.has_blobs(&[c0, c1]).await.unwrap(),
+        vec![false, false],
+        "none of the three left bytes behind"
+    );
+
+    // One adopt keeps the repeated chunk at both of its positions.
+    assert_eq!(
+        adopt(item(c0, &plan.chunks[0])).await,
+        AdoptOutcome::Admitted
+    );
+    let held = b
+        .store
+        .engine
+        .file_holdings(&super::EngineRowId(row.0))
+        .await
+        .unwrap()
+        .expect("holdings");
+    let at: Vec<(u64, bool)> = held.chunks.iter().map(|(s, _, h)| (*s, *h)).collect();
+    assert_eq!(at, vec![(0, true), (1, false), (2, true)]);
+    assert_eq!(
+        b.store.has_blobs(&[c0, c1]).await.unwrap(),
+        vec![true, false]
+    );
+    assert_eq!(
+        adopt(item(c0, &plan.chunks[0])).await,
+        AdoptOutcome::AlreadyHeld,
+        "here already: answered before a byte is written"
+    );
+    assert_eq!(
+        adopt(item(c1, &plan.chunks[1])).await,
+        AdoptOutcome::Admitted
+    );
+    assert!(
+        !b.store
+            .owed_blobs(None, 64, None)
+            .await
+            .unwrap()
+            .contains(&row),
+        "held whole: not owed"
+    );
+}
+
+/// Would catch a chunk of a withdrawn chunked file waiting without end, as
+/// it did while this adapter looked for the chunk in a manifest that is not
+/// held (a withdrawn file's manifest is refused, and a cut takes a held one
+/// away): the receive door asks about the withdrawal before the manifest and
+/// refuses the chunk by name, final.
+#[tokio::test]
+async fn store_port_live_files_a_chunk_of_a_withdrawn_chunked_file_is_refused_by_name() {
+    let (a, b, row, addr, plan, head) = a_file_with_a_repeated_chunk((0xfa, 0xfb), b"gone").await;
+    let ka = PeerRef::new(&a.key);
+    let bundle = a.store.get_blob(&addr).await.unwrap().expect("the bundle");
+    let item = |id: BlobId, bytes: &[u8]| AdoptItem {
+        id,
+        bytes: Arc::from(bytes),
+        from: ka.clone(),
+    };
+
+    // The author withdraws the file row; B is given the withdrawal before it
+    // pulled anything of the file.
+    let mut file_statement = None;
+    let page = a.store.since(None, 500).await.unwrap();
+    for it in &page.items {
+        if it.row_id == row {
+            file_statement = a.store.get(&it.statement_id).await.unwrap();
+        }
+    }
+    let file_statement = file_statement.expect("the file row's statement");
+    let pen = pen_of(&a).await;
+    let draft = content_withdraw(
+        &pen,
+        &Retraction {
+            target_statement: &file_statement.bytes,
+            head: &head,
+            voice: RoomVoice::Public,
+            asserted_at_ms: now_ms(),
+        },
+    )
+    .expect("a withdraw");
+    let signed = a.store.engine.sign_draft(&draft).await.expect("signed");
+    a.store.put(Arc::from(&signed[..]), None).await.unwrap();
+    copy_rows(&a.store, &b.store, &ka).await;
+
+    let gone = vec![AdoptOutcome::Refused {
+        name: RefusalName::new(BLOB_CHUNK_WITHDRAWN),
+        retryable: false,
+    }];
+    assert_eq!(
+        b.store
+            .adopt_blobs(&row, &[item(addr, &bundle)])
+            .await
+            .unwrap(),
+        gone,
+        "the manifest of a withdrawn file is not kept"
+    );
+    let c1 = BlobId(plan.leaves()[1]);
+    assert_eq!(
+        b.store
+            .adopt_blobs(&row, &[item(c1, &plan.chunks[1])])
+            .await
+            .unwrap(),
+        gone,
+        "refused by name with no manifest held, not deferred"
+    );
+    assert_eq!(
+        b.store.has_blobs(&[addr, c1]).await.unwrap(),
+        vec![false; 2]
+    );
 }
