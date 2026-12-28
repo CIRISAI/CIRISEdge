@@ -797,6 +797,356 @@ async fn persist_adapter_a_2_mib_file_moves_in_chunks_between_two_offering_nodes
     }
 }
 
+/// The baseline for the store seam Edge and Persist change together, on
+/// today's Persist: a recorded video of 4 MiB (eight chunks of 512 KiB) is
+/// kept by one node and pulled by the other while a call between the two
+/// shows pictures on the same link. Would catch a file's chunks that do not
+/// go on streams between two nodes on real stores, a chunk the receiving
+/// store keeps that is not the one the file's head names, a file that does
+/// not read back whole, and a call whose pictures stop or are lost while the
+/// file moves. Every chunk B holds is read back from its store and hashed
+/// against the leaf of the plan; the store kept the manifest only because
+/// its head verified.
+#[tokio::test]
+async fn persist_adapter_a_recorded_video_moves_on_streams_beside_a_call_on_the_same_link() {
+    use crate::call::api::{Clock as _, TokioClock};
+    use crate::call::auth::{CodecMap, CodecToken, Framing, StreamKind};
+    use crate::call::core::{Roster, RosterMember};
+    use crate::call::group::doubles::GroupHub;
+    use crate::call::send::MediaFrame;
+    use crate::call::types::{CallId, CodecClass, Layer, LayerPolicy};
+    use crate::mesh::link::mem::MemNet;
+    use crate::mesh::link::LinkLayer;
+    use crate::mesh::node::tests::wire_witness_call::{publish, talk_until, Cast};
+    use crate::mesh::node::tests::{shaping_on, OneHop};
+    use crate::mesh::node::Mesh;
+    use crate::mesh::wire::blob::{
+        BlobWireConfig, PullEnd, PIECE_FRAMED, STREAM_OPENED, STREAM_PIECE_IN, STREAM_PIECE_OUT,
+    };
+    use crate::mesh::wire::call::pictures::{TOKEN_IN_LOST, TOKEN_IN_WHOLE};
+    use crate::mesh::wire::call::{CallWireConfig, JoinOutcome, JoinSpec, StoreRoomMembers};
+    use crate::store_port::{BlobId, OwnReceipt, PlanStep, ReceiptState};
+    use ciris_persist::ask::chunks::{plan_file, DEFAULT_CHUNK_BYTES};
+    use ciris_persist::ask::produce::{
+        file_row, ContentFacts, FileAddress as ProduceAddress, FileBody, GroupKind, Pen, RoomVoice,
+    };
+    use ciris_persist::federation::edition2::produce::signer_identity;
+    use sha2::{Digest, Sha256};
+
+    let net = MemNet::new(96);
+    let (a, b) = (real_node(0xec).await, real_node(0xed).await);
+    let clock = Arc::new(TokioClock::new(
+        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap(),
+    ));
+    let hub = GroupHub::founded_with(&[&a.key, &b.key]);
+    let mut meshes = Vec::new();
+    for (i, n) in [&a, &b].into_iter().enumerate() {
+        let layer: Arc<dyn LinkLayer> = Arc::new(OneHop {
+            inner: super::live_tests::layer_of(&net, n),
+        });
+        let mut cfg =
+            super::live_tests::mesh_config(n, layer, if i == 0 { vec![b.dest] } else { vec![] });
+        cfg.shaping = shaping_on();
+        cfg.wire.blob = Some(BlobWireConfig::default());
+        cfg.signer = Arc::new(WitnessSigner(n.record.clone()));
+        cfg.verifier = Arc::new(WitnessVerifier);
+        cfg.wire.call = Some(CallWireConfig {
+            me: PeerRef::new(&n.key),
+            members: Arc::new(StoreRoomMembers(n.store.clone())),
+            signer: Arc::new(LocalBinding(n.signer.clone())),
+            clock: clock.clone(),
+            seed: Some(u64::try_from(i).unwrap() + 1),
+            groups: Some(hub.node(&n.key)),
+        });
+        meshes.push(Mesh::start(cfg).await.unwrap());
+    }
+    let total = |m: &crate::mesh::node::MeshHandle, t: &str| {
+        m.metrics_totals().get(t).copied().unwrap_or(0)
+    };
+    until(
+        "the two know each other, the link is shaped and bulk rows have their link",
+        60,
+        || async {
+            meshes[0].knows_peer(&PeerRef::new(&b.key))
+                && meshes[1].knows_peer(&PeerRef::new(&a.key))
+                && meshes
+                    .iter()
+                    .all(|m| m.shaped_links() == 1 && total(m, "mesh_bulk_repl_started") >= 1)
+        },
+    )
+    .await;
+
+    // The call: both stand in the room through their owners.
+    let (text, group, head, owners) = found_room_owned(&a, &b).await;
+    let mut roster_members = Vec::new();
+    for (n, owner) in [&a, &b].into_iter().zip(&owners) {
+        let standing = a.store.node_member(&group, &n.kid).await.unwrap();
+        assert!(
+            matches!(standing, crate::store_port::NodeStanding::Through { .. }),
+            "a member through its owner: {standing:?}"
+        );
+        let key = ciris_persist::federation::edition2::produce::composite_public_key(&n.signer)
+            .await
+            .expect("the node's public key");
+        roster_members.push(RosterMember {
+            peer: PeerRef::new(&n.key),
+            thumbprint: n.kid,
+            key: Box::new(key),
+            device: Arc::from(&*n.key),
+            member: Arc::from(&*owner.key),
+        });
+    }
+    let roster = Roster {
+        version: 1,
+        members: roster_members,
+    };
+    let room_ref: crate::call::types::RoomRef = Arc::from(text.as_str());
+    for (i, mesh) in meshes.iter().enumerate() {
+        let spec = JoinSpec {
+            room: room_ref.clone(),
+            call_id: CallId([9; 32]),
+            opened: i == 0,
+            signer: None,
+            attendees: roster.members.iter().map(|m| m.peer.clone()).collect(),
+            roster: roster.clone(),
+            relay: true,
+            layers: LayerPolicy::UNCAPPED,
+        };
+        assert_eq!(
+            mesh.call().unwrap().join(spec).await.unwrap(),
+            JoinOutcome::Started
+        );
+    }
+    until("each end holds one media link", 60, || async {
+        meshes.iter().all(|m| m.media_links() == 1)
+    })
+    .await;
+    let cast = Cast::of_meshes(clock.clone(), meshes, net);
+    let (ma, mb) = (&cast.meshes[0], &cast.meshes[1]);
+    let (alice, bob) = (ma.call().unwrap(), mb.call().unwrap());
+    let sound = publish(&cast, 0).await;
+    let said = talk_until(&cast, 0, sound, 1, 3, 60, |f| f.stream == sound).await;
+    assert!(said.len() >= 3, "b hears a over the media link");
+    let video = alice
+        .publish_track(
+            CodecMap::new([CodecToken::H264, CodecToken::Opus]).unwrap(),
+            Framing::Fragments,
+            StreamKind::Media,
+        )
+        .await
+        .unwrap();
+    // One picture of 20 kB, and what bob was handed in the 40 ms after it.
+    let mut shown = 0u32;
+    let show = |n: &mut u32| {
+        *n += 1;
+        let bytes = (0..20_000u32).map(|i| ((i + *n) % 251) as u8).collect();
+        let _ = alice.push_media(
+            video,
+            MediaFrame {
+                codec: CodecClass::TemporalLayered,
+                layer: Layer::BASE,
+                bytes,
+                capture_ms: clock.now_ms(),
+            },
+        );
+    };
+    let drain = || async {
+        while let Ok(Some(_)) =
+            tokio::time::timeout(Duration::from_millis(40), bob.next_call_frame()).await
+        {}
+    };
+    until("pictures cross as streams before the file", 60, || {
+        show(&mut shown);
+        async {
+            drain().await;
+            bob.count(TOKEN_IN_WHOLE) >= 5
+        }
+    })
+    .await;
+
+    // The recording: a file of the room, kept by A as its producer keeps it.
+    let bytes: Vec<u8> = (0..4 * 1024 * 1024u32)
+        .map(|i| u8::try_from((i * 29 + i / 911) % 251).unwrap())
+        .collect();
+    let stream_id = format!("file-{}", hex::encode(Sha256::digest(b"a kept recording")));
+    let plan = plan_file(&stream_id, &bytes, DEFAULT_CHUNK_BYTES, None).expect("a plan");
+    assert_eq!(plan.chunks.len(), 8);
+    let (kid, iss) = signer_identity(&a.signer).await.expect("identity");
+    let pen = Pen { kid, iss };
+    let facts = ContentFacts {
+        kind: GroupKind::Community,
+        group: &text,
+        head: &head.0,
+        prev: None,
+        further_prev: &[],
+        answers: None,
+        voice: RoomVoice::Public,
+        asserted_at_ms: now_ms(),
+    };
+    let body = FileBody::Public {
+        format: "video/mp4",
+        name: "call.mp4",
+        codec: None,
+    };
+    let draft = file_row(
+        &pen,
+        ProduceAddress::Stream(&stream_id),
+        plan.size,
+        None,
+        &body,
+        &facts,
+    )
+    .expect("a file row");
+    let statement = a
+        .store
+        .engine
+        .sign_blind_draft(&draft)
+        .await
+        .expect("signed");
+    let (_, row) = a
+        .store
+        .id_of(&statement)
+        .await
+        .unwrap()
+        .expect("a row statement");
+    assert_eq!(
+        a.store.put(Arc::from(&statement[..]), None).await.unwrap(),
+        crate::store_port::PutOutcome::Admitted
+    );
+    a.store
+        .keep_planned(&row, &stream_id, &plan)
+        .await
+        .expect("A keeps its own file");
+    for sha in plan.leaves() {
+        let OwnReceipt::Draft(receipt) = a
+            .store
+            .own_blob_receipt(&row, &BlobId(sha), ReceiptState::Here)
+            .await
+            .expect("a receipt draft")
+        else {
+            panic!("a public room's receipt is the node key's");
+        };
+        let st = a.store.sign_blob_receipt(&receipt).await.expect("signed");
+        a.store.put(st, None).await.expect("the receipt is put");
+    }
+    mesh_changed(ma);
+    until("b holds the file row", 60, || {
+        show(&mut shown);
+        async {
+            drain().await;
+            matches!(
+                b.store.blob_plan(&row).await,
+                Ok(PlanStep::Fetch(_) | PlanStep::Ready(_))
+            )
+        }
+    })
+    .await;
+
+    // B pulls the recording while the pictures go on.
+    let (whole_before, shown_before, from) = (bob.count(TOKEN_IN_WHOLE), shown, clock.now_ms());
+    let mut attempts = 0u32;
+    let end = loop {
+        attempts += 1;
+        let pull = mb
+            .blobs()
+            .expect("the blob plane is on")
+            .pull(row, None)
+            .await
+            .expect("B's pull starts");
+        let done = pull.done();
+        tokio::pin!(done);
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(3);
+        let end = loop {
+            show(&mut shown);
+            tokio::select! {
+                end = &mut done => break end,
+                () = drain() => {}
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the pull did not end (attempt {attempts})\nA {:#?}\nB {:#?}\nB refusals {:#?}",
+                ma.metrics_totals(),
+                mb.metrics_totals(),
+                mb.refusal_totals()
+            );
+        };
+        match &end {
+            PullEnd::Refused(n) if &*n.0 == "sender_no_receipt" && attempts < 60 => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            _ => break end,
+        }
+    };
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    drain().await;
+
+    // The file: whole at B, chunk by chunk what its head names.
+    let got = b
+        .store
+        .engine
+        .read_file(
+            &ciris_persist::federation::edition2::names::RowId(row.0),
+            &[],
+        )
+        .await
+        .expect("a read")
+        .expect("the whole file is held");
+    assert!(got == bytes, "B holds the recording A made");
+    for (i, sha) in plan.leaves().into_iter().enumerate() {
+        let chunk = b
+            .store
+            .get_blob(&BlobId(sha))
+            .await
+            .expect("a read")
+            .unwrap_or_else(|| panic!("B holds chunk {i}"));
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&chunk)),
+            sha,
+            "chunk {i} is the one the head names"
+        );
+    }
+    assert_eq!(total(mb, "mesh_chunk_manifest_held"), 1);
+    assert_eq!(total(mb, "mesh_chunk_held"), 8);
+
+    // It went on streams of the media link, and nothing of it on the Channel
+    // or toward the shaped link.
+    assert!(total(ma, STREAM_OPENED) >= 8, "a stream for each chunk");
+    assert!(total(ma, STREAM_PIECE_OUT) > 0);
+    assert_eq!(total(mb, STREAM_PIECE_IN), total(ma, STREAM_PIECE_OUT));
+    assert_eq!(total(ma, PIECE_FRAMED), 0, "no piece went on the Channel");
+    for m in &cast.meshes {
+        assert_eq!(
+            m.media_links(),
+            1,
+            "one media link, the call's and the file's"
+        );
+        assert_eq!(m.shaped_links(), 1, "the identity link stayed shaped");
+        assert_eq!(
+            m.refusal_totals().get("mesh_wire_shape_never_shaped"),
+            None,
+            "no blob frame was offered to the shaped link"
+        );
+    }
+
+    // The call beside it: pictures went on arriving whole, and none was lost.
+    let (whole, during) = (
+        bob.count(TOKEN_IN_WHOLE) - whole_before,
+        shown - shown_before,
+    );
+    assert!(during >= 1, "pictures were shown while the file moved");
+    assert!(
+        whole + 2 >= u64::from(during),
+        "{whole} of the {during} pictures shown while the file moved arrived whole"
+    );
+    assert_eq!(bob.count(TOKEN_IN_LOST), 0);
+    let now = clock.now_ms();
+    let span = bob.picture_times().over(now, now - from);
+    assert!(span.lost == 0 && span.longest_ms < 2_000, "{span:?}");
+    for m in cast.meshes {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
 /// A request signer for this witness: a keyed digest over the node's own key
 /// record (the proof scheme is the host's; the node only carries it).
 pub(super) struct WitnessSigner(pub(super) Vec<u8>);

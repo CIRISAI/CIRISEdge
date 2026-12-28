@@ -1286,7 +1286,7 @@ impl Mesh {
         });
         let events = layer.take_events().ok_or(MeshError::EventsTaken)?;
         // A layer that carries no streams hands none: the node then says
-        // nothing of streams and opens none, as a node before 47.11.
+        // nothing of streams and opens none, as a node of 47.10.0.
         let streams_in = layer.take_streams();
         // Everything the node asks of the layer goes through the suspend gate.
         let gate = Arc::new(Lifecycle::default());

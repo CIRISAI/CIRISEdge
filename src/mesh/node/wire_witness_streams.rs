@@ -24,7 +24,7 @@ fn total(m: &MeshHandle, token: &str) -> u64 {
 }
 
 /// Two nodes with the blob plane on, attributed to each other. `b_streams`
-/// false makes B a node before 47.11: it knows no streams statement.
+/// false makes B a node of 47.10.0 or older: it knows no streams statement.
 async fn pair(net: &MemNet, b_streams: bool) -> (Spec, Spec, MeshHandle, MeshHandle) {
     let a = spec(net, "st-a", 0xD1);
     let b = spec(net, "st-b", 0xD2);
@@ -130,7 +130,7 @@ async fn node_a_file_crosses_on_streams_between_two_nodes_that_read_them() {
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
-/// A node before 47.11 accepts every stream and reads none, and the link
+/// A node of 47.10.0 or older accepts every stream and reads none, and the link
 /// layer reports no error. So no stream is opened to a peer that has not
 /// said it reads them: the file crosses as frames, as before. Would catch a
 /// file that is written into streams nobody reads.
@@ -294,7 +294,7 @@ async fn node_rows_cross_on_the_links_stream_of_frames_between_two_nodes_that_re
 
 /// To a peer that has not said it reads streams a row goes on the Channel as
 /// before, and no stream is opened. Would catch rows written into a stream
-/// that a node before 47.11 accepts and never reads.
+/// that a node of 47.10.0 or older accepts and never reads.
 #[tokio::test]
 async fn node_rows_to_a_peer_that_reads_no_streams_stay_on_the_channel() {
     let net = MemNet::new(46);

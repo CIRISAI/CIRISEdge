@@ -3,7 +3,7 @@
 //!
 //! # The statement
 //!
-//! A node before 47.11 accepts every stream and reads none, and the link
+//! A node of 47.10.0 or older accepts every stream and reads none, and the link
 //! layer reports no error. So a stream is opened only to a peer that has said
 //! it reads them. It says so with a request of kind
 //! [`STREAMS_STATEMENT_KIND`] on the identity link, payload
@@ -78,7 +78,7 @@ pub enum Streams {
     /// streams this is [`Streams::Off`].
     #[default]
     Read,
-    /// It answers the streams statement as a node before 47.11 does, opens
+    /// It answers the streams statement as a node of 47.10.0 does, opens
     /// no stream and refuses each one that arrives.
     Off,
 }

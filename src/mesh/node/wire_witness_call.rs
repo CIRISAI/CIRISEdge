@@ -2716,6 +2716,10 @@ async fn node_a_start_waiting_for_the_store_is_dropped_by_suspend_and_not_starte
 #[path = "wire_witness_call_move.rs"]
 mod moves;
 
+#[cfg(feature = "transport-reticulum")]
+#[path = "wire_witness_call_measure.rs"]
+mod measure;
+
 #[path = "wire_witness_call_pictures.rs"]
 mod pictures;
 

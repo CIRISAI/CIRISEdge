@@ -219,7 +219,7 @@ pub struct RnsConfig {
     pub local_network: LocalNetworkConsent,
     /// How many link requests are answered, by where they come from, before
     /// any key is made for them (the module `strangers`). `None` answers
-    /// every one, as a node before 47.11 does. The default is
+    /// every one, as a node of 47.10.0 does. The default is
     /// [`RequestLimits::default`].
     pub link_requests: Option<RequestLimits>,
 }
