@@ -3,7 +3,9 @@
 //! Pure: `now_ms` passed in, no I/O, every table bounded, randomness from a
 //! seeded xorshift. A thin driver runs the outputs against the store, the hub
 //! and the pacer and feeds the answers back. The receive path (a piece, a
-//! miss) is a memory append and never asks the store.
+//! miss) never waits for the store: a piece's bytes are handed on as an
+//! action ([`PullOut::Store`]) and the store's answer comes back later
+//! ([`PullIn::Stored`]).
 //!
 //! # The rule (design B.8)
 //!
@@ -26,9 +28,16 @@
 //!
 //! # Verification
 //!
-//! Each chunk is checked against the plan's hash (SHA-256 of the received
-//! bytes) before it is handed to the store; the store checks again on write.
-//! A hash mismatch strikes the holder and demotes it at once.
+//! The store checks each blob against its id, once: the bytes go to it in
+//! order as they arrive ([`PullOut::Begin`], [`PullOut::Store`],
+//! [`PullOut::Finish`]) and this core hashes nothing and holds no blob. Each
+//! want writes into a receiver of its own, so the bytes of two holders are
+//! never joined and the store's `Mismatch` names its sender: that holder is
+//! struck and demoted (`dishonest_strike_limit`). A second want for the same
+//! blob goes on until the store has kept it, so a holder that sends other
+//! bytes first costs nobody else's want. Only a chunked file's manifest is
+//! gathered here and handed over whole ([`PullOut::Adopt`]): the store takes
+//! it with its head.
 //!
 //! # Silence is not a strike
 //!
@@ -62,8 +71,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
-
 use super::wire::{BlobFrame, BlobWantEntry, MAX_BLOB_ENTRIES, MAX_BLOB_LEN};
 use super::{LinkFacts, RoomRef};
 use crate::mesh::frame::RowId as WireRowId;
@@ -82,11 +89,10 @@ pub const PULL_STALE: &str = "blob_pull_stale";
 pub const PULL_DUPLICATE_PIECE: &str = "blob_pull_duplicate_piece";
 /// A piece past the bytes held: a piece was shed. The tag is re-wanted.
 pub const PULL_GAP: &str = "blob_pull_gap";
-/// A chunk whose bytes did not hash to the plan's id: the holder is demoted.
-pub const PULL_HASH_MISMATCH: &str = "blob_pull_hash_mismatch";
 /// A piece whose total is not the plan's length: the holder is demoted.
 pub const PULL_BAD_TOTAL: &str = "blob_pull_bad_total";
-/// The store's adopt said the bytes do not hash: the sender is demoted.
+/// The store said the bytes are not the blob: the sender is struck, and
+/// demoted at `dishonest_strike_limit`.
 pub const PULL_STORE_MISMATCH: &str = "blob_pull_store_mismatch";
 /// A holder demoted after `miss_limit` distinct blobs missed.
 pub const PULL_MISS_DEMOTED: &str = "blob_pull_miss_demoted";
@@ -123,6 +129,9 @@ pub const PULL_RECEIPT_RETIRED: &str = "blob_pull_receipt_retired";
 pub const PULL_END_CHUNK_OVER_WIRE: &str = "chunk_over_wire_limit";
 /// An adopt outcome for a batch the book does not hold.
 pub const PULL_STALE_BATCH: &str = "blob_pull_stale_batch";
+/// The store's answer for a blob written to it that the book no longer waits
+/// for (kept from another holder meanwhile, or its pull is gone).
+pub const PULL_STALE_VERDICT: &str = "blob_pull_stale_verdict";
 /// An adopt outcome that deferred or asked for a later retry.
 pub const PULL_ADOPT_RETRY: &str = "blob_pull_adopt_retry";
 /// An active pull got nothing for 30 s, told once per that time. What it waits
@@ -321,6 +330,15 @@ pub enum PullIn<'a> {
         /// One outcome per item, in order.
         outcomes: Vec<AdoptOutcome>,
     },
+    /// The store's answer for a blob written to it ([`PullOut::Begin`]): one
+    /// for each receiver, at its begin (the store decided before every byte
+    /// was in) or after its [`PullOut::Finish`].
+    Stored {
+        /// The receiver.
+        recv: u32,
+        /// The answer.
+        outcome: AdoptOutcome,
+    },
     /// The reader wants these chunk positions first.
     Prioritize {
         /// The row.
@@ -484,7 +502,7 @@ pub enum PullOut {
         /// The frame (`CBWT` or `CBCN`).
         frame: BlobFrame,
     },
-    /// Hand verified chunks to the store.
+    /// Hand a chunked file's manifest, gathered whole, to the store.
     Adopt {
         /// The batch, echoed in [`PullIn::Adopted`].
         batch: u32,
@@ -492,6 +510,40 @@ pub enum PullOut {
         row: RowId,
         /// The items, at most 16.
         items: Vec<AdoptItem>,
+    },
+    /// Begin to receive a blob at the store (the receive gate, then
+    /// `receive_begin`). Every [`PullOut::Store`] with this `recv` follows,
+    /// in order. The store's answer, whenever it decides, is one
+    /// [`PullIn::Stored`].
+    Begin {
+        /// The receiver, echoed in [`PullIn::Stored`].
+        recv: u32,
+        /// The row.
+        row: RowId,
+        /// The blob.
+        id: BlobId,
+        /// Its whole stored length, as the sender states it.
+        total: u32,
+        /// Who sends it.
+        from: PeerRef,
+    },
+    /// The next bytes of that blob, in order (`receive_write`).
+    Store {
+        /// The receiver.
+        recv: u32,
+        /// The bytes.
+        bytes: Arc<[u8]>,
+    },
+    /// Every byte was handed on: check and keep (`receive_finish`).
+    Finish {
+        /// The receiver.
+        recv: u32,
+    },
+    /// Give that blob up (`receive_abort`): its want is gone. No answer is
+    /// expected.
+    Abort {
+        /// The receiver.
+        recv: u32,
     },
     /// Tell the host.
     Event {
@@ -579,6 +631,10 @@ pub enum PullState {
 enum Stage {
     Unchecked,
     Open,
+    /// Every byte of a want went to the store, whose answer is out
+    /// (`Chunk::storing` of them). Other wants for the blob go on.
+    Storing,
+    /// A manifest, gathered whole, for the next adopt.
     Verified,
     Adopting(u32),
     Retry,
@@ -592,8 +648,11 @@ struct Chunk {
     plain_len: Option<u32>,
     stage: Stage,
     wants: Vec<(PeerRef, u32)>,
+    /// A manifest's bytes, gathered whole, and who sent them.
     bytes: Option<Arc<[u8]>>,
     from: Option<PeerRef>,
+    /// Receivers finished whose answer is out.
+    storing: u32,
     retry_until: u64,
     attempts: u32,
 }
@@ -689,8 +748,13 @@ struct TagState {
     row: RowId,
     seq: u32,
     id: BlobId,
+    /// The bytes that came in order, from the blob's start.
     got: u32,
+    /// Of them, those not handed to the store: none between two pieces, but
+    /// all of a manifest's, which is gathered whole.
     buf: Vec<u8>,
+    /// The store's receiver this want writes into, from its first bytes on.
+    recv: Option<u32>,
     total: Option<u32>,
     sent_ms: u64,
     last_ms: u64,
@@ -723,6 +787,15 @@ struct Eligible {
     gated: bool,
 }
 
+/// A blob being written to the store for one want.
+struct Recv {
+    row: RowId,
+    seq: u32,
+    from: PeerRef,
+    /// The live want that writes it; `None` once every byte was handed on.
+    tag: Option<u32>,
+}
+
 /// The pull core. See the module docs.
 pub struct PullBook {
     cfg: PullConfig,
@@ -734,14 +807,17 @@ pub struct PullBook {
     tags: HashMap<(PeerRef, u32), TagState>,
     batches: HashMap<u32, (RowId, Vec<u32>)>,
     next_batch: u32,
+    /// The receivers open at the store, one for each want that brought a
+    /// byte, and those finished whose answer is out.
+    recvs: HashMap<u32, Recv>,
+    next_recv: u32,
+    /// Receivers whose want went before its last byte: given up at the end
+    /// of the call.
+    dropped: Vec<u32>,
 }
 
 fn wire_row(row: &RowId) -> WireRowId {
     WireRowId(row.0)
-}
-
-fn sha(bytes: &[u8]) -> BlobId {
-    BlobId(Sha256::digest(bytes).into())
 }
 
 impl PullBook {
@@ -762,7 +838,35 @@ impl PullBook {
             tags: HashMap::new(),
             batches: HashMap::new(),
             next_batch: 0,
+            recvs: HashMap::new(),
+            next_recv: 0,
+            dropped: Vec::new(),
         }
+    }
+
+    /// Receivers open at the store or waiting for its answer.
+    #[must_use]
+    pub fn receivers(&self) -> usize {
+        self.recvs.len()
+    }
+
+    /// The bytes of blobs on their way that the book holds: pieces past a
+    /// hole, and a manifest being gathered or waiting for the store. None of
+    /// a blob the store receives stays here between two pieces.
+    #[must_use]
+    pub fn buffered_bytes(&self) -> usize {
+        let tags: usize = self
+            .tags
+            .values()
+            .map(|t| t.buf.len() + t.ahead_bytes as usize)
+            .sum();
+        let gathered: usize = self
+            .pulls
+            .values()
+            .flat_map(|p| p.chunks.values())
+            .map(|c| c.bytes.as_ref().map_or(0, |b| b.len()))
+            .sum();
+        tags + gathered
     }
 
     /// Where `row`'s pull is, if it is pulling.
@@ -947,7 +1051,9 @@ impl PullBook {
                 self.tags.get(&(q.clone(), *tag)).is_some_and(|t| !t.held)
             };
             *match c.stage {
-                Stage::Verified | Stage::Adopting(_) | Stage::Retry => &mut s.unstored,
+                Stage::Storing | Stage::Verified | Stage::Adopting(_) | Stage::Retry => {
+                    &mut s.unstored
+                }
                 Stage::Open if c.wants.iter().any(sent) => &mut s.asked,
                 Stage::Open if !c.wants.is_empty() => &mut s.held,
                 Stage::Open | Stage::Unchecked => &mut s.unasked,
@@ -1012,6 +1118,7 @@ impl PullBook {
             } => self.piece(&from, tag, offset, total, bytes, out),
             PullIn::Miss { from, tags, .. } => self.miss(&from, tags, out),
             PullIn::Adopted { batch, outcomes } => self.adopted(batch, outcomes, out),
+            PullIn::Stored { recv, outcome } => self.stored(recv, outcome, out),
             PullIn::Prioritize { row, seqs } => {
                 if let Some(p) = self.pulls.get_mut(&row) {
                     p.prio.push(seqs);
@@ -1044,6 +1151,11 @@ impl PullBook {
             } => self.shed(&from, tag, reached_end, out),
         }
         self.settle(out);
+        // After every byte handed on in this call: a want that went takes its
+        // receiver with it.
+        for recv in self.dropped.drain(..) {
+            out.push(PullOut::Abort { recv });
+        }
         if let Some(at) = self.poll_timeout() {
             out.push(PullOut::WakeAt(at));
         }
@@ -1346,6 +1458,9 @@ impl PullBook {
             Self::flush_cancels(cancels, out);
         }
         self.batches.retain(|_, (r, _)| r != row);
+        // Answers still out for it are of no interest (the live receivers
+        // went with their wants).
+        self.recvs.retain(|_, r| r.row != *row);
         self.queue.retain(|r| r != row);
         self.pulls.remove(row);
     }
@@ -1365,9 +1480,15 @@ impl PullBook {
     }
 
     /// The one place a live tag is released: tag table, link count, holder
-    /// count, and the chunk's want list.
+    /// count, the chunk's want list, and the receiver it wrote into, which is
+    /// given up.
     fn release_tag(&mut self, peer: &PeerRef, tag: u32) -> Option<TagState> {
         let t = self.tags.remove(&(peer.clone(), tag))?;
+        if let Some(recv) = t.recv {
+            if self.recvs.remove(&recv).is_some() {
+                self.dropped.push(recv);
+            }
+        }
         if let Some(l) = self.links.get_mut(peer) {
             l.live = l.live.saturating_sub(1);
         }
@@ -1438,6 +1559,7 @@ impl PullBook {
                         wants: Vec::new(),
                         bytes: None,
                         from: None,
+                        storing: 0,
                         retry_until: 0,
                         attempts: 0,
                     });
@@ -1542,6 +1664,7 @@ impl PullBook {
                     wants: Vec::new(),
                     bytes: None,
                     from: None,
+                    storing: 0,
                     retry_until: 0,
                     attempts: 0,
                 },
@@ -1862,29 +1985,22 @@ impl PullBook {
         t.first_piece = true;
         t.last_ms = now;
         t.rewants = 0;
-        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-        let end = offset.saturating_add(len);
-        if end >= total {
-            t.ended = true;
-        }
-        if offset <= t.got && end > t.got {
-            // In order (or overlapping what is held): take the new bytes,
-            // then every kept piece the hole no longer separates.
-            let skip = usize::try_from(t.got - offset).unwrap_or(0);
-            t.buf.extend_from_slice(&bytes[skip..]);
-            Self::join_ahead(t);
-            t.got = u32::try_from(t.buf.len()).unwrap_or(u32::MAX);
-        } else if offset > t.got && end <= total {
-            // Past a hole: kept, once per offset, until the hole fills.
-            if let std::collections::btree_map::Entry::Vacant(v) = t.ahead.entry(offset) {
-                v.insert(bytes.to_vec());
-                t.ahead_bytes = t.ahead_bytes.saturating_add(len);
-            } else {
-                out.push(PullOut::Count(PULL_RESENT_DROPPED));
-            }
-        } else {
-            out.push(PullOut::Count(PULL_DUPLICATE_PIECE));
-            out.push(PullOut::Count(PULL_RESENT_DROPPED));
+        Self::take_piece(t, offset, total, bytes, out);
+        // The bytes in order go to the store now, into this want's own
+        // receiver. A manifest is gathered: the store takes it whole.
+        let gathered = self.pulls.get(&row).is_some_and(|p| p.manifest);
+        if !gathered && !t.buf.is_empty() {
+            let want = Recv {
+                row,
+                seq,
+                from: from.clone(),
+                tag: Some(tag),
+            };
+            let recv = Self::receiver_of(&mut self.recvs, &mut self.next_recv, t, want, total, out);
+            out.push(PullOut::Store {
+                recv,
+                bytes: Arc::from(std::mem::take(&mut t.buf)),
+            });
         }
         let finished = t.got >= total;
         // A hole is asked for only once the stream has ended: a re-want of a
@@ -1928,12 +2044,69 @@ impl PullBook {
         }
     }
 
-    /// Append every kept piece that now starts at or before the bytes held,
-    /// trimming what overlaps.
+    /// The receiver the want `t` writes into: the one it has, or a new one,
+    /// begun at the store with the blob's stated length.
+    fn receiver_of(
+        recvs: &mut HashMap<u32, Recv>,
+        next: &mut u32,
+        t: &mut TagState,
+        want: Recv,
+        total: u32,
+        out: &mut Vec<PullOut>,
+    ) -> u32 {
+        if let Some(r) = t.recv {
+            return r;
+        }
+        let mut r = *next;
+        while recvs.contains_key(&r) {
+            r = r.wrapping_add(1);
+        }
+        *next = r.wrapping_add(1);
+        out.push(PullOut::Begin {
+            recv: r,
+            row: want.row,
+            id: t.id,
+            total,
+            from: want.from.clone(),
+        });
+        recvs.insert(r, want);
+        t.recv = Some(r);
+        r
+    }
+
+    /// Take one piece of a want: in order it joins the bytes that came, with
+    /// every kept piece the hole no longer separates; past a hole it is
+    /// kept, once per offset, until the hole fills; anything else is a
+    /// repeat.
+    fn take_piece(t: &mut TagState, offset: u32, total: u32, bytes: &[u8], out: &mut Vec<PullOut>) {
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        let end = offset.saturating_add(len);
+        if end >= total {
+            t.ended = true;
+        }
+        if offset <= t.got && end > t.got {
+            let skip = usize::try_from(t.got - offset).unwrap_or(0);
+            t.buf.extend_from_slice(&bytes[skip..]);
+            t.got = end;
+            Self::join_ahead(t);
+        } else if offset > t.got && end <= total {
+            if let std::collections::btree_map::Entry::Vacant(v) = t.ahead.entry(offset) {
+                v.insert(bytes.to_vec());
+                t.ahead_bytes = t.ahead_bytes.saturating_add(len);
+            } else {
+                out.push(PullOut::Count(PULL_RESENT_DROPPED));
+            }
+        } else {
+            out.push(PullOut::Count(PULL_DUPLICATE_PIECE));
+            out.push(PullOut::Count(PULL_RESENT_DROPPED));
+        }
+    }
+
+    /// Append every kept piece that now starts at or before the bytes that
+    /// came in order, trimming what overlaps.
     fn join_ahead(t: &mut TagState) {
         while let Some((&k, _)) = t.ahead.first_key_value() {
-            let got = u32::try_from(t.buf.len()).unwrap_or(u32::MAX);
-            if k > got {
+            if k > t.got {
                 break;
             }
             let Some(b) = t.ahead.remove(&k) else {
@@ -1942,9 +2115,12 @@ impl PullBook {
             t.ahead_bytes = t
                 .ahead_bytes
                 .saturating_sub(u32::try_from(b.len()).unwrap_or(u32::MAX));
-            let skip = usize::try_from(got - k).unwrap_or(usize::MAX);
+            let skip = usize::try_from(t.got - k).unwrap_or(usize::MAX);
             if skip < b.len() {
                 t.buf.extend_from_slice(&b[skip..]);
+                t.got = t
+                    .got
+                    .saturating_add(u32::try_from(b.len() - skip).unwrap_or(u32::MAX));
             }
         }
     }
@@ -2048,6 +2224,29 @@ impl PullBook {
         tag: u32,
         out: &mut Vec<PullOut>,
     ) {
+        let gathered = self.pulls.get(row).is_some_and(|p| p.manifest);
+        if !gathered {
+            // Every byte went to the store: it checks them and keeps them,
+            // and its answer comes back. This want is done. Any other want
+            // for the blob goes on until the store has kept it.
+            let recv = self
+                .tags
+                .get_mut(&(from.clone(), tag))
+                .and_then(|t| t.recv.take());
+            self.release_tag(from, tag);
+            let Some(recv) = recv else {
+                return;
+            };
+            if let Some(r) = self.recvs.get_mut(&recv) {
+                r.tag = None;
+            }
+            if let Some(c) = self.pulls.get_mut(row).and_then(|p| p.chunks.get_mut(&seq)) {
+                c.stage = Stage::Storing;
+                c.storing += 1;
+            }
+            out.push(PullOut::Finish { recv });
+            return;
+        }
         let Some(t) = self.release_tag(from, tag) else {
             return;
         };
@@ -2055,25 +2254,7 @@ impl PullBook {
         // file's stream), not by a digest of its bytes: the store checks it
         // (canonical, bound to its head, the head signed) before it keeps it,
         // and a manifest that fails is a `Mismatch`/`Refused` at adopt.
-        let fetching_manifest = self.pulls.get(row).is_some_and(|p| p.manifest);
-        let ok = fetching_manifest || sha(&t.buf) == t.id;
-        if !ok {
-            out.push(PullOut::Count(PULL_HASH_MISMATCH));
-            let limit = self.cfg.dishonest_strike_limit;
-            let strike = self
-                .pulls
-                .get_mut(row)
-                .and_then(|p| p.holders.get_mut(from))
-                .map(|h| {
-                    h.strikes += 1;
-                    h.strikes >= limit
-                });
-            if strike == Some(true) {
-                self.demote_hard(row, from, out);
-            }
-            return;
-        }
-        // Verified: every other want for this chunk is cancelled.
+        // Gathered whole: every other want for it is cancelled.
         let others: Vec<(PeerRef, u32)> = self
             .pulls
             .get(row)
@@ -2092,6 +2273,150 @@ impl PullBook {
             c.bytes = Some(Arc::from(t.buf));
             c.from = Some(from.clone());
         }
+    }
+
+    /// The store's answer for a blob written to it.
+    fn stored(&mut self, recv: u32, outcome: AdoptOutcome, out: &mut Vec<PullOut>) {
+        let Some(r) = self.recvs.remove(&recv) else {
+            out.push(PullOut::Count(PULL_STALE_VERDICT));
+            return;
+        };
+        let (row, seq, from) = (r.row, r.seq, r.from);
+        if let Some(tag) = r.tag {
+            // Decided before every byte was in: this want is over, and its
+            // holder is told to stop.
+            if let Some(t) = self.tags.get_mut(&(from.clone(), tag)) {
+                t.recv = None;
+            }
+            if self.release_tag(&from, tag).is_some_and(|t| !t.held) {
+                let mut m = BTreeMap::new();
+                m.insert(from.clone(), vec![tag]);
+                Self::flush_cancels(m, out);
+            }
+        } else if let Some(c) = self
+            .pulls
+            .get_mut(&row)
+            .and_then(|p| p.chunks.get_mut(&seq))
+        {
+            c.storing = c.storing.saturating_sub(1);
+        }
+        self.came(&row);
+        let now = self.now;
+        let max_wait = self.cfg.park_backoff_max_ms;
+        let Some(c) = self
+            .pulls
+            .get_mut(&row)
+            .and_then(|p| p.chunks.get_mut(&seq))
+        else {
+            return;
+        };
+        // What the blob waits for when no want and no answer is out for it.
+        let mut wait_until: Option<u64> = None;
+        let mut strike = false;
+        let mut end: Option<RefusalName> = None;
+        match outcome {
+            AdoptOutcome::Admitted | AdoptOutcome::AlreadyHeld => {
+                self.chunk_kept(&row, seq, None, out);
+                return;
+            }
+            AdoptOutcome::Held { waiting_on } => {
+                // Kept; the completion waits on the store's mark.
+                self.chunk_kept(&row, seq, Some(waiting_on), out);
+                return;
+            }
+            AdoptOutcome::Defer { retry_after_ms } => {
+                out.push(PullOut::Count(PULL_ADOPT_RETRY));
+                wait_until = Some(now + u64::from(retry_after_ms));
+            }
+            AdoptOutcome::Mismatch => {
+                out.push(PullOut::Count(PULL_STORE_MISMATCH));
+                strike = true;
+            }
+            AdoptOutcome::Refused { name, retryable } => {
+                if retryable && matches!(&*name.0, "sender_no_receipt" | "sender_receipt_pending") {
+                    // The sender's receipt is not held: these bytes are not
+                    // ours to keep. The blob is wanted again through the
+                    // receive gate, which holds it.
+                    out.push(PullOut::Count(PULL_ADOPT_RETRY));
+                } else if retryable {
+                    out.push(PullOut::Count(PULL_ADOPT_RETRY));
+                    c.attempts = c.attempts.saturating_add(1);
+                    wait_until = Some(now + (1_000u64 << c.attempts.min(10)).min(max_wait));
+                } else {
+                    end = Some(name);
+                }
+            }
+        }
+        if c.storing == 0 {
+            // No answer is out for it: it is asked for again, at once or
+            // after the wait, unless a want for it is still live.
+            match wait_until {
+                Some(until) if c.wants.is_empty() => {
+                    c.stage = Stage::Retry;
+                    c.retry_until = until;
+                }
+                _ => c.stage = Stage::Open,
+            }
+        }
+        if strike {
+            let limit = self.cfg.dishonest_strike_limit;
+            let over = self
+                .pulls
+                .get_mut(&row)
+                .and_then(|p| p.holders.get_mut(&from))
+                .is_some_and(|h| {
+                    h.strikes += 1;
+                    h.strikes >= limit
+                });
+            if over {
+                self.demote_hard(&row, &from, out);
+            }
+        }
+        if let Some(name) = end {
+            // The node's own store refused the bytes for good.
+            Self::event(row, PullEvent::Ended(name), out);
+            self.remove_pull(&row, true, out);
+            return;
+        }
+        if let Some(p) = self.pulls.get(&row) {
+            Self::progress(&row, p, out);
+        }
+    }
+
+    /// The store keeps the blob at `seq`: every want still out for it is
+    /// cancelled, and answers still out for it are of no interest.
+    fn chunk_kept(
+        &mut self,
+        row: &RowId,
+        seq: u32,
+        waiting_on: Option<WaitKind>,
+        out: &mut Vec<PullOut>,
+    ) {
+        let others: Vec<(PeerRef, u32)> = self
+            .pulls
+            .get(row)
+            .and_then(|p| p.chunks.get(&seq))
+            .map(|c| c.wants.clone())
+            .unwrap_or_default();
+        let mut cancels: BTreeMap<PeerRef, Vec<u32>> = BTreeMap::new();
+        for (peer, tg) in others {
+            if self.release_tag(&peer, tg).is_some_and(|t| !t.held) {
+                cancels.entry(peer).or_default().push(tg);
+            }
+        }
+        Self::flush_cancels(cancels, out);
+        self.recvs.retain(|_, r| !(r.row == *row && r.seq == seq));
+        let Some(p) = self.pulls.get_mut(row) else {
+            return;
+        };
+        if let Some(c) = p.chunks.remove(&seq) {
+            p.held_chunks += 1;
+            p.held_bytes += Self::plain_held(&c);
+        }
+        if waiting_on.is_some() {
+            p.completion_wait = waiting_on;
+        }
+        Self::progress(row, p, out);
     }
 
     fn miss(&mut self, from: &PeerRef, tags: &[u32], out: &mut Vec<PullOut>) {
@@ -2391,7 +2716,7 @@ impl PullBook {
             let flying = match c.stage {
                 Stage::Unchecked => false,
                 Stage::Open => !c.wants.is_empty(),
-                Stage::Verified | Stage::Adopting(_) | Stage::Retry => true,
+                Stage::Storing | Stage::Verified | Stage::Adopting(_) | Stage::Retry => true,
             };
             if flying {
                 n += 1;
@@ -2477,6 +2802,7 @@ impl PullBook {
                 id,
                 got: 0,
                 buf: Vec::new(),
+                recv: None,
                 total: None,
                 sent_ms: now,
                 last_ms: now,
@@ -2600,7 +2926,7 @@ impl PullBook {
                 .values()
                 .filter(|p| matches!(p.state, PState::Active))
                 .count(),
-            self.batches.len(),
+            self.batches.len() + self.recvs.len(),
         )
     }
 
@@ -2939,6 +3265,24 @@ impl PullBook {
         }
     }
 
+    /// What the store did not take yet and whose wait is over: a manifest
+    /// held here goes back to the queue for the store, any other blob is
+    /// asked for again.
+    fn retries_due(&mut self) {
+        let now = self.now;
+        for p in self.pulls.values_mut() {
+            for c in p.chunks.values_mut() {
+                if c.stage == Stage::Retry && c.retry_until <= now {
+                    c.stage = if c.bytes.is_some() {
+                        Stage::Verified
+                    } else {
+                        Stage::Open
+                    };
+                }
+            }
+        }
+    }
+
     fn timers(&mut self, out: &mut Vec<PullOut>) {
         let now = self.now;
         // Parked pulls whose backoff ran out ask again, doubling up to the max.
@@ -2965,14 +3309,7 @@ impl PullBook {
             }
         }
         self.reask_holders(out);
-        // Chunks whose adopt retry is due go back to the queue for the store.
-        for p in self.pulls.values_mut() {
-            for c in p.chunks.values_mut() {
-                if c.stage == Stage::Retry && c.retry_until <= now {
-                    c.stage = Stage::Verified;
-                }
-            }
-        }
+        self.retries_due();
         // Silence: re-want a quiet tag from the bytes held, at first after one
         // window and then ever more rarely; retire a holder that has answered
         // nothing for the whole silence limit.

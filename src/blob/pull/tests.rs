@@ -6,7 +6,14 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use sha2::{Digest, Sha256};
+
 use super::*;
+
+/// The id of `bytes`, as the simulated store checks it.
+fn sha(bytes: &[u8]) -> BlobId {
+    BlobId(Sha256::digest(bytes).into())
+}
 
 fn peer(n: u8) -> PeerRef {
     PeerRef::new(&format!("urn:test:holder:{n}"))
@@ -92,8 +99,21 @@ struct World {
     cancelled: BTreeSet<(PeerRef, u32)>,
     asks: Vec<(PeerRef, BlobId, u32)>,
     adopted: Vec<BlobId>,
+    /// Every blob the store was given whole or had finished, with its bytes
+    /// and its sender.
     adopt_items: Vec<AdoptItem>,
     adopt_script: VecDeque<AdoptOutcome>,
+    /// The store's answers at a blob's begin, before a byte.
+    begin_script: VecDeque<AdoptOutcome>,
+    /// The blobs being written to the store: `(id, sender, bytes, total)`.
+    receiving: BTreeMap<u32, (BlobId, PeerRef, Vec<u8>, u32)>,
+    /// Receivers begun, written to (in bytes), finished and given up.
+    begun: usize,
+    written: u64,
+    finished: usize,
+    aborted: Vec<u32>,
+    /// The most bytes the book held of blobs on their way.
+    most_buffered: usize,
     events: Vec<PullEvent>,
     counts: BTreeMap<&'static str, usize>,
     sends: Vec<(PeerRef, BlobFrame)>,
@@ -155,6 +175,13 @@ impl World {
             adopted: Vec::new(),
             adopt_items: Vec::new(),
             adopt_script: VecDeque::new(),
+            begin_script: VecDeque::new(),
+            receiving: BTreeMap::new(),
+            begun: 0,
+            written: 0,
+            finished: 0,
+            aborted: Vec::new(),
+            most_buffered: 0,
             events: Vec::new(),
             counts: BTreeMap::new(),
             sends: Vec::new(),
@@ -178,6 +205,7 @@ impl World {
     fn feed(&mut self, input: PullIn<'_>) {
         let mut outs = Vec::new();
         self.book.handle(self.now, input, &mut outs);
+        self.most_buffered = self.most_buffered.max(self.book.buffered_bytes());
         self.outq.extend(outs);
     }
 
@@ -324,11 +352,79 @@ impl World {
                 }
                 self.feed(PullIn::Adopted { batch, outcomes });
             }
+            o @ (PullOut::Begin { .. }
+            | PullOut::Store { .. }
+            | PullOut::Finish { .. }
+            | PullOut::Abort { .. }) => self.store_receives(o),
             PullOut::Event { ev, .. } => self.events.push(ev),
             PullOut::Count(t) => *self.counts.entry(t).or_default() += 1,
             PullOut::Busy(_) => *self.counts.entry("busy").or_default() += 1,
             PullOut::WakeAt(_) => {}
             PullOut::Stuck(s) => self.stuck.push(s),
+        }
+    }
+
+    /// The simulated store's receive doors: a blob is begun, written in
+    /// order, and at its finish checked against its id and kept or not.
+    fn store_receives(&mut self, o: PullOut) {
+        match o {
+            PullOut::Begin {
+                recv,
+                id,
+                total,
+                from,
+                ..
+            } => {
+                self.begun += 1;
+                assert!(
+                    !self.receiving.contains_key(&recv),
+                    "a receiver is begun once"
+                );
+                if let Some(outcome) = self.begin_script.pop_front() {
+                    self.feed(PullIn::Stored { recv, outcome });
+                } else {
+                    self.receiving.insert(recv, (id, from, Vec::new(), total));
+                }
+            }
+            PullOut::Store { recv, bytes } => {
+                // Bytes for a receiver the store decided at its begin, or one
+                // given up, go nowhere.
+                if let Some(r) = self.receiving.get_mut(&recv) {
+                    r.2.extend_from_slice(&bytes);
+                    assert!(r.2.len() <= r.3 as usize, "never more than the total");
+                    self.written += bytes.len() as u64;
+                }
+            }
+            PullOut::Finish { recv } => {
+                self.finished += 1;
+                if let Some((id, from, bytes, total)) = self.receiving.remove(&recv) {
+                    assert_eq!(bytes.len(), total as usize, "finished whole");
+                    let item = AdoptItem {
+                        id,
+                        bytes: Arc::from(bytes),
+                        from,
+                    };
+                    let outcome = self.adopt_script.pop_front().unwrap_or_else(|| {
+                        if self.adopted.contains(&id) {
+                            AdoptOutcome::AlreadyHeld
+                        } else if sha(&item.bytes) == id {
+                            AdoptOutcome::Admitted
+                        } else {
+                            AdoptOutcome::Mismatch
+                        }
+                    });
+                    if matches!(outcome, AdoptOutcome::Admitted) {
+                        self.adopted.push(id);
+                    }
+                    self.adopt_items.push(item);
+                    self.feed(PullIn::Stored { recv, outcome });
+                }
+            }
+            PullOut::Abort { recv } => {
+                self.receiving.remove(&recv);
+                self.aborted.push(recv);
+            }
+            _ => {}
         }
     }
 
@@ -435,9 +531,7 @@ impl World {
             assert!(seen.insert(*id), "a chunk was adopted twice");
         }
         assert_eq!(seen.len(), self.data.len(), "every chunk adopted");
-        for it in &self.adopt_items {
-            assert_eq!(sha(&it.bytes), it.id, "only verified bytes reach the store");
-        }
+        assert!(self.receiving.is_empty(), "no blob is left half written");
     }
 }
 
@@ -508,10 +602,15 @@ fn a_holder_whose_chunk_does_not_hash_is_demoted_and_the_chunk_lands_from_anothe
     w.run();
     assert!(w.complete());
     assert_eq!(w.book.pull_count(), 0);
-    assert!(w.count(PULL_HASH_MISMATCH) >= 1);
+    assert!(w.count(PULL_STORE_MISMATCH) >= 1);
     w.assert_adopted_exactly_once();
-    // The corrupted bytes never reached the store.
-    assert!(w.adopt_items.iter().all(|i| i.from == peer(2)));
+    // The store was given the corrupted bytes and kept none of them: what
+    // it kept came from the other holder.
+    assert!(w.adopt_items.iter().any(|i| i.from == peer(1)));
+    for i in &w.adopt_items {
+        assert_eq!(sha(&i.bytes) == i.id, i.from == peer(2));
+    }
+    assert_eq!(w.book.receivers(), 0, "no receiver is left open");
 }
 
 /// B.8. THE rule, inverted from the old behaviour: a holder that misses every
@@ -1540,7 +1639,8 @@ fn a_held_want_neither_hides_a_holders_silence_nor_counts_as_it() {
 
 /// One chunk has arrived and the want for the other is held at the receive
 /// gate, or its holder went quiet. Catches an arrived chunk that is not stored
-/// until the other comes: no device could ask this one for it.
+/// until the other comes: no device could ask this one for it. It is stored
+/// when its last byte is in, whatever the other want does.
 #[test]
 fn an_arrived_chunk_is_stored_while_another_want_is_held_or_quiet() {
     for held in [true, false] {
@@ -1553,7 +1653,7 @@ fn an_arrived_chunk_is_stored_while_another_want_is_held_or_quiet() {
         w.release(&peer(1));
         w.run();
         w.behavior.insert(peer(1), Behavior::Silent);
-        assert!(w.adopted.is_empty(), "the other may still fill the batch");
+        assert_eq!(w.adopted, vec![came], "stored when its last byte came");
         if held {
             let r = w.row;
             w.feed(PullIn::Held {
@@ -1802,4 +1902,227 @@ impl World {
         }
         self.run();
     }
+}
+
+/// The cancels sent to `to`, as tags.
+fn cancels_to(w: &World, to: &PeerRef) -> Vec<u32> {
+    w.sends
+        .iter()
+        .filter(|(p, _)| p == to)
+        .filter_map(|(_, f)| match f {
+            BlobFrame::Cancel { tags } => Some(tags.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// Catches a puller that holds a blob while it arrives: every byte goes to
+/// the store with the piece that brought it, in order, and the store is told
+/// when the last is in. Nothing of a blob stays in the book between pieces.
+#[test]
+fn the_bytes_of_a_blob_go_to_the_store_as_they_arrive_and_none_stay_in_the_book() {
+    let mut w = World::new(5, 2_000, &honest3());
+    w.start();
+    w.run();
+    assert!(w.complete());
+    assert_eq!(w.most_buffered, 0, "no byte waited in the book");
+    assert_eq!(w.written, 5 * 2_000, "every byte written once");
+    assert_eq!(w.begun, w.finished, "every receiver begun was finished");
+    assert!(w.aborted.is_empty());
+    assert_eq!(w.book.receivers(), 0);
+    w.assert_adopted_exactly_once();
+}
+
+/// A piece past a hole is the one thing kept here: it waits for the hole,
+/// and goes to the store with it, in order.
+#[test]
+fn only_the_pieces_past_a_hole_wait_in_the_book() {
+    let mut w = World::new(1, 2_000, &[(1, Behavior::Honest, 0)]);
+    w.shed_offsets.insert(300);
+    w.shed_notes = true;
+    w.start();
+    w.run();
+    assert!(w.complete());
+    assert!(w.most_buffered > 0, "what came past the hole was kept");
+    assert!(w.most_buffered <= 2_000 - 600, "and only that");
+    assert_eq!(w.written, 2_000, "every byte written once, in order");
+    assert_eq!(w.book.buffered_bytes(), 0);
+    w.assert_adopted_exactly_once();
+}
+
+/// The store decides at a blob's begin where it can. Catches a puller that
+/// goes on fetching a blob the store already holds: its want is cancelled at
+/// the first piece, no byte is written, and the blob counts as held.
+#[test]
+fn a_blob_the_store_holds_at_its_begin_is_cancelled_and_counts_as_held() {
+    let mut w = World::new(1, 3_000, &[(1, Behavior::Honest, 0)]);
+    w.begin_script.push_back(AdoptOutcome::AlreadyHeld);
+    w.start();
+    w.run();
+    assert!(w.complete());
+    assert_eq!(w.written, 0);
+    assert_eq!(w.finished, 0);
+    assert_eq!(
+        cancels_to(&w, &peer(1)).len(),
+        1,
+        "the sender is told to stop"
+    );
+    assert_eq!(w.book.live_tags(), 0);
+    assert_eq!(w.book.receivers(), 0);
+}
+
+/// A wait at a blob's begin (its row or its manifest is not here yet) is not
+/// a refusal: the want is cancelled, nothing is written, and the blob is
+/// asked for again when the wait is over.
+#[test]
+fn a_wait_at_a_blobs_begin_cancels_the_want_and_the_blob_is_asked_for_again() {
+    let mut w = World::new(1, 1_000, &[(1, Behavior::Honest, 0)]);
+    w.begin_script.push_back(AdoptOutcome::Defer {
+        retry_after_ms: 3_000,
+    });
+    w.start();
+    w.run();
+    assert!(!w.complete());
+    assert!(w.ended().is_empty(), "a wait ends nothing");
+    assert_eq!(w.written, 0);
+    assert_eq!(w.book.live_tags(), 0, "its want is gone");
+    assert_eq!(w.book.receivers(), 0);
+    assert_eq!(w.asks.len(), 1);
+    w.advance(2_999);
+    assert_eq!(w.asks.len(), 1, "not before the wait is over");
+    w.advance(1);
+    assert!(w.complete());
+    assert_eq!(w.asks.len(), 2, "asked again, from its start");
+    assert_eq!(w.asks[1].2, 0);
+}
+
+/// Catches a receiver left open at the store: a want that goes before its
+/// last byte (its pull is cancelled) gives its receiver up, and the store's
+/// answer for a receiver the book no longer knows changes nothing.
+#[test]
+fn a_want_that_goes_before_its_last_byte_gives_its_receiver_up() {
+    let mut w = World::new(2, 3_000, &[(1, Behavior::Honest, 0)]);
+    w.start();
+    // The store's answers, then three pieces of the first want.
+    while let Some(o) = w.outq.pop_front() {
+        w.dispatch(o);
+    }
+    for _ in 0..3 {
+        let Some(Net::Piece {
+            from,
+            tag,
+            offset,
+            total,
+            bytes,
+        }) = w.net.pop_front()
+        else {
+            panic!("a piece is on its way");
+        };
+        w.feed(PullIn::Piece {
+            from,
+            tag,
+            offset,
+            total,
+            bytes: &bytes,
+        });
+        while let Some(o) = w.outq.pop_front() {
+            w.dispatch(o);
+        }
+    }
+    assert_eq!(w.receiving.len(), 1, "one blob is being written");
+    assert_eq!(w.book.receivers(), 1);
+    let open: Vec<u32> = w.receiving.keys().copied().collect();
+    let r = w.row;
+    w.feed(PullIn::Cancel { row: r });
+    w.net.clear();
+    w.run();
+    assert_eq!(w.aborted, open, "its receiver was given up");
+    assert!(w.receiving.is_empty());
+    assert_eq!(w.book.receivers(), 0);
+    assert_eq!(w.finished, 0);
+    // An answer that comes late is counted and changes nothing.
+    w.feed(PullIn::Stored {
+        recv: open[0],
+        outcome: AdoptOutcome::Admitted,
+    });
+    w.run();
+    assert_eq!(w.count(PULL_STALE_VERDICT), 1);
+    assert_eq!(w.book.pull_count(), 0);
+}
+
+/// Each want writes into a receiver of its own, and a second want for a blob
+/// goes on until the store has kept it. Catches a sender of other bytes that
+/// costs the honest holder its want: the store refuses the first holder's
+/// bytes, that holder is demoted, and the blob lands from the second holder's
+/// want as it was, never asked for again.
+#[test]
+fn a_sender_of_other_bytes_does_not_cost_the_other_holder_its_want() {
+    let mut w = World::new(
+        1,
+        900,
+        &[(1, Behavior::Corrupt, 0), (2, Behavior::Honest, 1)],
+    );
+    w.start();
+    w.run();
+    assert!(w.complete());
+    assert_eq!(w.count(PULL_ENDGAME_DUP), 1, "both were asked at once");
+    assert_eq!(w.begun, 2, "a receiver for each want");
+    assert_eq!(w.count(PULL_STORE_MISMATCH), 1);
+    let to_two: Vec<u32> = w
+        .asks
+        .iter()
+        .filter(|(p, _, _)| *p == peer(2))
+        .map(|(_, _, off)| *off)
+        .collect();
+    assert_eq!(to_two, vec![0], "the honest holder was asked once");
+    assert!(cancels_to(&w, &peer(2)).is_empty(), "and never cancelled");
+    assert_eq!(w.adopt_items.len(), 2);
+    assert_eq!(w.adopt_items[0].from, peer(1));
+    assert_ne!(sha(&w.adopt_items[0].bytes), w.adopt_items[0].id);
+    assert_eq!(w.adopt_items[1].from, peer(2));
+    assert_eq!(w.book.receivers(), 0);
+    w.assert_adopted_exactly_once();
+}
+
+/// The first of two wants to be kept wins: the other want is cancelled, its
+/// receiver given up, and the blob is kept once.
+#[test]
+fn the_first_want_the_store_keeps_wins_and_the_others_receiver_is_given_up() {
+    let mut w = World::new(
+        1,
+        900,
+        &[(1, Behavior::Honest, 0), (2, Behavior::Honest, 1)],
+    );
+    w.piece_len = 300;
+    w.start();
+    // Deliver the two holders' pieces in turn, so both receivers are open
+    // when the first is finished.
+    while let Some(o) = w.outq.pop_front() {
+        w.dispatch(o);
+    }
+    let mut one: VecDeque<Net> = VecDeque::new();
+    let mut two: VecDeque<Net> = VecDeque::new();
+    for n in std::mem::take(&mut w.net) {
+        match &n {
+            Net::Piece { from, .. } if *from == peer(1) => one.push_back(n),
+            _ => two.push_back(n),
+        }
+    }
+    assert_eq!((one.len(), two.len()), (3, 3), "both were asked");
+    while !one.is_empty() || !two.is_empty() {
+        for q in [&mut two, &mut one] {
+            if let Some(n) = q.pop_front() {
+                w.net.push_back(n);
+            }
+        }
+    }
+    w.run();
+    assert!(w.complete());
+    assert_eq!(w.begun, 2);
+    assert_eq!(w.finished, 1, "one was finished");
+    assert_eq!(w.aborted.len(), 1, "the other given up");
+    assert_eq!(w.adopted.len(), 1, "kept once");
+    assert_eq!(w.book.receivers(), 0);
+    assert_eq!(w.book.live_tags(), 0);
 }

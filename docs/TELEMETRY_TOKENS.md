@@ -42,7 +42,6 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_pull_duplicate_piece` | `src/blob/pull.rs` |
 | `blob_pull_endgame_dup` | `src/blob/pull.rs` |
 | `blob_pull_gap` | `src/blob/pull.rs` |
-| `blob_pull_hash_mismatch` | `src/blob/pull.rs` |
 | `blob_pull_held_want_moved` | `src/blob/pull.rs` |
 | `blob_pull_holders_full` | `src/blob/pull.rs` |
 | `blob_pull_holders_reasked` | `src/blob/pull.rs` |
@@ -59,6 +58,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_pull_slot_given_up` | `src/blob/pull.rs` |
 | `blob_pull_stale` | `src/blob/pull.rs` |
 | `blob_pull_stale_batch` | `src/blob/pull.rs` |
+| `blob_pull_stale_verdict` | `src/blob/pull.rs` |
 | `blob_pull_store_mismatch` | `src/blob/pull.rs` |
 | `blob_pull_stuck` | `src/blob/pull.rs` |
 | `blob_pull_stuck_asked` | `src/blob/pull.rs` |
@@ -109,6 +109,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_wire_owed_scan_ran` | `src/mesh/wire/blob.rs` |
 | `blob_wire_pacer_refused` | `src/mesh/wire/blob.rs` |
 | `blob_wire_piece_framed` | `src/mesh/wire/blob.rs` |
+| `blob_wire_receiver_idle` | `src/mesh/wire/blob.rs` |
+| `blob_wire_receivers_full` | `src/mesh/wire/blob.rs` |
 | `blob_wire_send_failed` | `src/mesh/wire/blob.rs` |
 | `blob_wire_store_unavailable` | `src/mesh/wire/blob.rs` |
 | `blob_wire_stream_idle_end` | `src/mesh/wire/blob.rs` |
@@ -1237,4 +1239,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1228 tokens.
+1230 tokens.

@@ -24,7 +24,7 @@ use ciris_persist::ask::blobs::{
 };
 use ciris_persist::ask::chunks::{ChunkError, Holders as EngineHolders};
 use ciris_persist::ask::produce::{Pen, RoomVoice};
-use ciris_persist::engine::piece_doors::{Begun, NotKept, Received, Wrote};
+use ciris_persist::engine::piece_doors::{Begun, BlobReceiver, NotKept, Received, Wrote};
 use ciris_persist::federation::custody_ack::CustodyState;
 use ciris_persist::federation::edition2::emit::Draft;
 use ciris_persist::federation::edition2::produce::signer_pen;
@@ -36,9 +36,9 @@ use super::{
     PortError, ReadAnswer, RefusalName, RowId, WaitKind, AUDIENCE_WAITING,
 };
 use crate::store_port::{
-    BlobId, BlobLink, BlobPart, BlobVerdict, BlobWait, BlobWriter, ChunkEntry, Holders, MayServe,
-    OwnReceipt, PlanHead, PlanStep, Published, ReceiptDraft, ReceiptState, WriteOutcome,
-    BLOB_WORD_BYTES_IN_ROW,
+    BlobId, BlobLink, BlobPart, BlobReceiving, BlobVerdict, BlobWait, BlobWriter, ChunkEntry,
+    Holders, MayServe, OwnReceipt, PlanHead, PlanStep, Published, ReceiptDraft, ReceiptState,
+    ReceiveBegun, WriteOutcome, BLOB_WORD_BYTES_IN_ROW,
 };
 
 /// The most blobs being written at once. A begin over it is refused.
@@ -313,6 +313,41 @@ pub fn adopt_outcome(o: &EnginePut) -> Result<AdoptOutcome, PortError> {
             return Err(PortError::Unavailable(BLOB_CHUNKED.to_owned()));
         }
     })
+}
+
+/// A blob being received: the store's receiver and the row it is for.
+struct Receiving {
+    row: RowId,
+    inner: BlobReceiver,
+}
+
+/// The answer to a receiver that is not this adapter's.
+fn not_this_stores() -> PortError {
+    PortError::Corrupt("a blob receiver of another store".to_owned())
+}
+
+/// The next bytes of a blob being received. `false`: more than declared.
+pub(super) async fn receive_write(
+    receiving: &mut BlobReceiving,
+    bytes: &[u8],
+) -> Result<bool, PortError> {
+    let r = receiving
+        .0
+        .downcast_mut::<Receiving>()
+        .ok_or_else(not_this_stores)?;
+    match r.inner.write(bytes).await {
+        Ok(Wrote::Taken { .. }) => Ok(true),
+        Ok(Wrote::TooMany) => Ok(false),
+        Err(ChunkError::Plane(p)) => Err(plane_error(&p)),
+        Err(other) => Err(chunks::chunk_error(&other)),
+    }
+}
+
+/// Give a blob being received up.
+pub(super) async fn receive_abort(receiving: BlobReceiving) {
+    if let Ok(r) = receiving.0.downcast::<Receiving>() {
+        let _ = r.inner.abort().await;
+    }
 }
 
 /// Map a fault of the receive door: the store's own size refusal is named
@@ -692,6 +727,49 @@ impl PersistStore {
             out.push(self.receive_whole(row, it).await?);
         }
         Ok(out)
+    }
+
+    /// Begin to receive one blob for `row` (persist `Engine::begin_blob`,
+    /// CIRISPersist#1389): what the store will not keep it says here, before
+    /// a byte. A chunked file's manifest is not received this way: it comes
+    /// whole with its head, through `adopt_blobs`.
+    pub(super) async fn receive_begin_impl(
+        &self,
+        row: &RowId,
+        id: &BlobId,
+        declared: u32,
+    ) -> Result<ReceiveBegun, PortError> {
+        let er = EngineRowId(row.0);
+        let begun = match self
+            .engine
+            .begin_blob(&er, &id.0, u64::from(declared))
+            .await
+        {
+            Ok(b) => b,
+            Err(e) => return receive_fault(&e).map(ReceiveBegun::Decided),
+        };
+        Ok(match begun {
+            Begun::Receiver(inner) => {
+                ReceiveBegun::Open(BlobReceiving(Box::new(Receiving { row: *row, inner })))
+            }
+            Begun::Here(v) => ReceiveBegun::Decided(self.received_outcome(row, &v).await?),
+            Begun::Refused(no) => ReceiveBegun::Decided(self.not_kept_outcome(row, no).await?),
+        })
+    }
+
+    /// Every byte is written: the store checks and keeps, or says why not.
+    pub(super) async fn receive_finish_impl(
+        &self,
+        receiving: BlobReceiving,
+    ) -> Result<AdoptOutcome, PortError> {
+        let r = receiving
+            .0
+            .downcast::<Receiving>()
+            .map_err(|_| not_this_stores())?;
+        match r.inner.finish().await {
+            Ok(v) => self.received_outcome(&r.row, &v).await,
+            Err(e) => receive_fault(&e),
+        }
     }
 
     /// Keep one blob received for `row`, through the store's receive door

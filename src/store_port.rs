@@ -617,6 +617,42 @@ pub enum AdoptOutcome {
     },
 }
 
+/// A blob being received from a peer, its bytes written in order as they
+/// arrive ([`StorePort::receive_begin`]). What is inside is the store's own.
+/// Dropping it gives the blob up: nothing of it is kept.
+pub struct BlobReceiving(pub Box<dyn std::any::Any + Send>);
+
+impl fmt::Debug for BlobReceiving {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BlobReceiving")
+    }
+}
+
+/// The answer to [`StorePort::receive_begin`].
+#[derive(Debug)]
+pub enum ReceiveBegun {
+    /// Write the bytes in order, then finish.
+    Open(BlobReceiving),
+    /// Decided without the bytes: held already, not now, or refused. No byte
+    /// is to be sent to the store for this blob now.
+    Decided(AdoptOutcome),
+}
+
+/// What the default receive doors gather: the blob whole, for
+/// [`StorePort::adopt_blobs`].
+struct Gathering {
+    row: RowId,
+    id: BlobId,
+    from: PeerRef,
+    declared: u32,
+    bytes: Vec<u8>,
+}
+
+/// The answer of a store given a receiver that is not its own.
+fn not_this_stores() -> PortError {
+    PortError::Corrupt("a blob receiver of another store".to_owned())
+}
+
 /// The store's answer to a range read of a row's plaintext.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadAnswer {
@@ -1977,6 +2013,79 @@ pub trait StorePort: Send + Sync + 'static {
         Err(PortError::Unavailable(
             "adopt_blobs not provided".to_owned(),
         ))
+    }
+
+    /// Begin to receive blob `id` of `row` from `from`, `declared` bytes
+    /// long: the bytes follow in order through [`StorePort::receive_write`]
+    /// and [`StorePort::receive_finish`] keeps them, so a blob is not held
+    /// whole by the caller while it arrives. The store checks the hash
+    /// itself, and what it cannot keep it says here, before a byte, where it
+    /// can. The caller asked [`StorePort::may_receive_blob`] first. Two
+    /// receivers for one blob are allowed (two senders): each is checked by
+    /// itself, and the caller bounds how many it opens and for how long.
+    ///
+    /// The default gathers the bytes and hands them whole to
+    /// [`StorePort::adopt_blobs`].
+    async fn receive_begin(
+        &self,
+        row: &RowId,
+        id: &BlobId,
+        declared: u32,
+        from: &PeerRef,
+    ) -> Result<ReceiveBegun, PortError> {
+        Ok(ReceiveBegun::Open(BlobReceiving(Box::new(Gathering {
+            row: *row,
+            id: *id,
+            from: from.clone(),
+            declared,
+            bytes: Vec::new(),
+        }))))
+    }
+
+    /// The next bytes of a blob being received, in order. `false`: more than
+    /// was declared, and nothing more is taken (drop the receiver: these are
+    /// not the blob's bytes).
+    async fn receive_write(
+        &self,
+        receiving: &mut BlobReceiving,
+        bytes: &[u8],
+    ) -> Result<bool, PortError> {
+        let g = receiving
+            .0
+            .downcast_mut::<Gathering>()
+            .ok_or_else(not_this_stores)?;
+        if g.bytes.len() + bytes.len() > g.declared as usize {
+            return Ok(false);
+        }
+        g.bytes.extend_from_slice(bytes);
+        Ok(true)
+    }
+
+    /// Every byte is written: check and keep, with the answer
+    /// [`StorePort::adopt_blobs`] gives for one blob. Fewer bytes than
+    /// declared are not the blob.
+    async fn receive_finish(&self, receiving: BlobReceiving) -> Result<AdoptOutcome, PortError> {
+        let g = receiving
+            .0
+            .downcast::<Gathering>()
+            .map_err(|_| not_this_stores())?;
+        if g.bytes.len() != g.declared as usize {
+            return Ok(AdoptOutcome::Mismatch);
+        }
+        let item = AdoptItem {
+            id: g.id,
+            bytes: Arc::from(g.bytes),
+            from: g.from,
+        };
+        let mut answers = self.adopt_blobs(&g.row, &[item]).await?;
+        answers
+            .pop()
+            .ok_or_else(|| PortError::Unavailable("adopt_blobs gave no answer".to_owned()))
+    }
+
+    /// Give a blob being received up. Nothing of it is kept.
+    async fn receive_abort(&self, receiving: BlobReceiving) {
+        drop(receiving);
     }
 
     /// Rows whose bytes this node should hold and does not, after `after` in

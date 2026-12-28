@@ -2457,6 +2457,35 @@ impl StorePort for PersistStore {
         self.blob_part_impl(id, from, len).await
     }
 
+    async fn receive_begin(
+        &self,
+        row: &RowId,
+        id: &BlobId,
+        declared: u32,
+        _from: &PeerRef,
+    ) -> Result<crate::store_port::ReceiveBegun, PortError> {
+        self.receive_begin_impl(row, id, declared).await
+    }
+
+    async fn receive_write(
+        &self,
+        receiving: &mut crate::store_port::BlobReceiving,
+        bytes: &[u8],
+    ) -> Result<bool, PortError> {
+        blobs::receive_write(receiving, bytes).await
+    }
+
+    async fn receive_finish(
+        &self,
+        receiving: crate::store_port::BlobReceiving,
+    ) -> Result<AdoptOutcome, PortError> {
+        self.receive_finish_impl(receiving).await
+    }
+
+    async fn receive_abort(&self, receiving: crate::store_port::BlobReceiving) {
+        blobs::receive_abort(receiving).await;
+    }
+
     async fn adopt_blobs(
         &self,
         row: &RowId,

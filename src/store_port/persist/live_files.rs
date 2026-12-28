@@ -519,6 +519,107 @@ async fn a_file_with_a_repeated_chunk(
     (a, b, row, stream_blob(&sid), plan, head.0)
 }
 
+/// The receive doors a puller writes an arriving blob through, on the real
+/// store. Would catch a chunk that is not kept when its bytes come in parts,
+/// one kept before its last byte, a receiver given up that leaves bytes
+/// behind, and an answer the store gives before a byte that is not passed on:
+/// a wait with no manifest, a refusal for a manifest's address, "held" for a
+/// chunk already kept. Two receivers for one chunk are both taken; the second
+/// to finish finds it held.
+#[tokio::test]
+async fn store_port_live_files_a_chunk_is_received_as_its_bytes_arrive() {
+    use crate::store_port::ReceiveBegun;
+    let (a, b, row, addr, plan, _head) = a_file_with_a_repeated_chunk((0xe8, 0xe9), b"parts").await;
+    let ka = PeerRef::new(&a.key);
+    let s = &b.store;
+    let c1 = BlobId(plan.leaves()[1]);
+    let bytes = &plan.chunks[1];
+    let len = u32::try_from(bytes.len()).unwrap();
+    let open = |begun: ReceiveBegun| match begun {
+        ReceiveBegun::Open(r) => r,
+        ReceiveBegun::Decided(o) => panic!("decided before a byte: {o:?}"),
+    };
+    let decided = |begun: ReceiveBegun| match begun {
+        ReceiveBegun::Decided(o) => o,
+        ReceiveBegun::Open(_) => panic!("a receiver was opened"),
+    };
+
+    // No manifest held: a wait, said before a byte.
+    assert_eq!(
+        decided(s.receive_begin(&row, &c1, len, &ka).await.unwrap()),
+        AdoptOutcome::Defer {
+            retry_after_ms: ROW_WAIT_RETRY_MS
+        }
+    );
+    // A manifest is not received this way: it comes whole, with its head.
+    let bundle = a.store.get_blob(&addr).await.unwrap().expect("the bundle");
+    let o = decided(
+        s.receive_begin(&row, &addr, u32::try_from(bundle.len()).unwrap(), &ka)
+            .await
+            .unwrap(),
+    );
+    assert!(matches!(o, AdoptOutcome::Refused { .. }), "{o:?}");
+    let whole = AdoptItem {
+        id: addr,
+        bytes: Arc::clone(&bundle),
+        from: ka.clone(),
+    };
+    assert_eq!(
+        s.adopt_blobs(&row, &[whole]).await.unwrap(),
+        vec![AdoptOutcome::Admitted]
+    );
+
+    // A receiver given up leaves nothing behind.
+    let mut gone = open(s.receive_begin(&row, &c1, len, &ka).await.unwrap());
+    assert!(s.receive_write(&mut gone, &bytes[..100_000]).await.unwrap());
+    s.receive_abort(gone).await;
+    assert_eq!(s.has_blobs(&[c1]).await.unwrap(), vec![false]);
+
+    // More bytes than declared are not taken.
+    let mut over = open(s.receive_begin(&row, &c1, len, &ka).await.unwrap());
+    assert!(s.receive_write(&mut over, bytes).await.unwrap());
+    assert!(!s.receive_write(&mut over, &[0]).await.unwrap(), "too many");
+    s.receive_abort(over).await;
+
+    // Two receivers for the one chunk, written in parts, in turn.
+    let mut one = open(s.receive_begin(&row, &c1, len, &ka).await.unwrap());
+    let mut two = open(s.receive_begin(&row, &c1, len, &ka).await.unwrap());
+    for part in bytes.chunks(150_000) {
+        assert!(s.receive_write(&mut one, part).await.unwrap());
+        assert!(s.receive_write(&mut two, part).await.unwrap());
+        assert_eq!(
+            s.has_blobs(&[c1]).await.unwrap(),
+            vec![false],
+            "nothing is kept before the last byte is checked"
+        );
+    }
+    assert_eq!(s.receive_finish(one).await.unwrap(), AdoptOutcome::Admitted);
+    assert_eq!(s.has_blobs(&[c1]).await.unwrap(), vec![true]);
+    assert_eq!(&*s.get_blob(&c1).await.unwrap().expect("held"), &bytes[..]);
+    assert_eq!(
+        s.receive_finish(two).await.unwrap(),
+        AdoptOutcome::AlreadyHeld
+    );
+    // Held: said at the begin, before a byte.
+    assert_eq!(
+        decided(s.receive_begin(&row, &c1, len, &ka).await.unwrap()),
+        AdoptOutcome::AlreadyHeld
+    );
+
+    // Other bytes of the right length are not the chunk.
+    let c0 = BlobId(plan.leaves()[0]);
+    let mut wrong = plan.chunks[0].clone();
+    wrong[9] ^= 1;
+    let mut bad = open(
+        s.receive_begin(&row, &c0, u32::try_from(wrong.len()).unwrap(), &ka)
+            .await
+            .unwrap(),
+    );
+    assert!(s.receive_write(&mut bad, &wrong).await.unwrap());
+    assert_eq!(s.receive_finish(bad).await.unwrap(), AdoptOutcome::Mismatch);
+    assert_eq!(s.has_blobs(&[c0]).await.unwrap(), vec![false]);
+}
+
 /// Would catch an answer of the store's receive door (persist
 /// `Engine::begin_blob`, CIRISPersist#1389) mapped to the wrong outcome: a
 /// chunk before its manifest waits and is not kept; a digest the manifest
