@@ -67,11 +67,14 @@ and older do not open it after that.
 ### Changed
 - **persist v63.8.0, with all of v63.7.0, and Kernel 0.12.3.** Pinned by commit until persist is tagged. A device
   whose branch of a room's keys lost is started again once another person of the room followed the other one.
-- **leviculum v0.36.0+ciris.3**, caught up with upstream. A call goes on while strangers flood a relay or the node
-  that is called, and whoever has no business with a node does not fill its table of links. Phones, Apple silicon
-  and ARM servers encrypt and hash with their processor's own instructions. A relay that searches many paths is as
-  fast as an idle one, a transfer ends only on its receiver's word and does not come twice, and pictures on bulk
-  streams come nearly as soon as the path can bring them.
+- **leviculum v0.36.0+ciris.4**, caught up with upstream. A call goes on while strangers flood a relay or the node
+  that is called, over UDP too, and whoever has no business with a node does not fill its table of links. What one
+  neighbour may send has a limit, and an address that floods a server is blocked for 10 minutes at first and an hour
+  at the most (`LayerCounters::address_blocked`; which one is told nowhere). Not behind a proxy where a host allows
+  any number of connections from one address. Phones, Apple silicon and ARM servers encrypt and hash with their
+  processor's own instructions. A relay that searches many paths is as fast as an idle one, a transfer ends only on
+  its receiver's word and does not come twice, and pictures on bulk streams come nearly as soon as the path can bring
+  them.
 - **CIRISVerify 27.4.0**: what an agent's further key signs is the agent's. It no longer brings `zbus` 3 along
   (RUSTSEC-2026-0724).
 - **An agent that runs on two devices of its owner's is one agent on both** (CIRISAgent#840). What it keeps are

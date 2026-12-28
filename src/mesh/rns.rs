@@ -1162,6 +1162,7 @@ struct AtomicCounters {
     carrier_closed: AtomicU64,
     dial_reasked: AtomicU64,
     announce_repeated: AtomicU64,
+    address_blocked: AtomicU64,
 }
 
 /// What the reaper and the event pump counted.
@@ -1172,6 +1173,9 @@ pub struct LayerCounters {
     pub vanished: u64,
     /// Control-plane overflow markers seen (`link_control_overflow`).
     pub control_overflow: u64,
+    /// Times the node closed its servers for a while to an address that flooded
+    /// it or sent what is no packet. Whose it was is told nowhere.
+    pub address_blocked: u64,
     /// Links closed for being idle (`link_idle_reaped`).
     pub idle_reaped: u64,
     /// Links closed because their Channel landed nothing (`link_stalled`).
@@ -1565,6 +1569,7 @@ impl RnsLink {
         LayerCounters {
             vanished: c.vanished.load(Ordering::Relaxed),
             control_overflow: c.control_overflow.load(Ordering::Relaxed),
+            address_blocked: c.address_blocked.load(Ordering::Relaxed),
             idle_reaped: c.idle_reaped.load(Ordering::Relaxed),
             stalled: c.stalled.load(Ordering::Relaxed),
             stall_held: c.stall_held.load(Ordering::Relaxed),
@@ -2175,6 +2180,18 @@ impl Inner {
                     .fetch_add(1, Ordering::Relaxed);
                 self.reap_pass(Instant::now(), self.idle, VANISH_GRACE)
                     .await;
+            }
+            NodeEvent::PeerBlocked {
+                reason, seconds, ..
+            } => {
+                self.counters
+                    .address_blocked
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    reason,
+                    seconds,
+                    "an address that sent this node far more than it may is blocked for a while"
+                );
             }
             NodeEvent::LinkClosed {
                 link_id, reason, ..
