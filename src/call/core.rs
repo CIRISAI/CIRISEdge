@@ -51,6 +51,7 @@ use super::fair::{Others, Say, Shares, Steady, Told, LEAST_TARGET_BPS};
 use super::fragment::max_frame_len;
 use super::inner::HopKey;
 use super::keys::CallKeys;
+use super::picture::{rank, PictureMark};
 use super::port::{wire_bytes, Lane, LinkId, PaceUnit};
 use super::recv::{Ctx, LinkRx, ReceiveStage, RecvOut, Route};
 use super::send::{class_of, MediaFrame, OwnStream, SealedUnit, Sender, SliceEnd};
@@ -59,7 +60,7 @@ use super::types::{
     CallId, CodecClass, Layer, LayerPolicy, MemberIx, ReceivedFrame, Role, RoomRef, StreamId,
 };
 use super::wire::{
-    decode, encode, CallFrame, Carries, PictureMissing, PictureRoom, BASE_FRAME_BUDGET,
+    decode, encode, CallFrame, Carries, LooksAt, PictureMissing, PictureRoom, BASE_FRAME_BUDGET,
     CHUNK_OVERHEAD, LARGE_FRAME_BUDGET, TAG_LEN,
 };
 use crate::mesh::budget::LineReading;
@@ -94,6 +95,9 @@ pub const STRANDED_AFTER_MS: u64 = 5_000;
 pub const END_VERDICT_AFTER_MS: u64 = super::recv::REORDER_WINDOW_MAX_MS;
 /// Ended streams awaiting their verdict.
 pub const MAX_ENDING: usize = 32;
+/// Streams this node remembers that somebody looks at: its own viewer, and each
+/// child's.
+pub const MAX_LOOKS: usize = 1_024;
 /// Rows of per-leg stats one snapshot holds.
 pub const CALL_LEG_ROWS_MAX: usize = 64;
 /// Rows of per-stream stats one snapshot holds.
@@ -396,6 +400,8 @@ struct LegRec {
     carries: Option<(usize, usize)>,
     /// What this node last said to it of its own other links.
     said: Option<usize>,
+    /// The far end said it reads a picture that comes as a stream.
+    pictures: bool,
     tx_total: u64,
     tx: Meter,
     rx: Meter,
@@ -467,6 +473,10 @@ pub struct CallStart {
     pub relay: bool,
     /// The default receive policy.
     pub layers: LayerPolicy,
+    /// This node reads a picture that comes as a stream of a link
+    /// ([`super::picture`]), and says so to each leg. `false` where the link
+    /// layer has no streams, or the host turned them off.
+    pub pictures: bool,
 }
 
 /// Why a call could not start or a roster could not be taken.
@@ -691,6 +701,15 @@ pub enum HostCmd {
         /// The most of it to take.
         cap: Option<LayerPolicy>,
     },
+    /// The viewer looks at this stream, or no longer does: the end it comes from
+    /// sends its base layer before the base layers of the others
+    /// ([`super::picture::rank`]). Nobody but that end is told.
+    LookAt {
+        /// The stream.
+        stream: StreamId,
+        /// Whether the viewer looks at it.
+        on: bool,
+    },
     /// Stop handing a stream to the host. It is still relayed if asked.
     Unsubscribe {
         /// The stream.
@@ -729,6 +748,24 @@ pub enum CoreIn<'a> {
         link_seq: u32,
         /// The datagram.
         bytes: &'a [u8],
+    },
+    /// A chunk of a picture arrived as a stream of `link`
+    /// ([`super::picture`]).
+    Unit {
+        /// The link.
+        link: LinkId,
+        /// The chunk: `header || inner ciphertext || trailer`.
+        bytes: &'a [u8],
+        /// The stream marked it as the picture's last.
+        last: bool,
+    },
+    /// A picture that came as a stream of a link was given up before it was
+    /// whole.
+    PictureLost {
+        /// The stream it is of.
+        stream: StreamId,
+        /// It is of the base layer, which the pictures after it are made from.
+        base: bool,
     },
     /// A control message arrived from member `from`.
     Control {
@@ -871,6 +908,11 @@ pub enum CoreOut {
         /// The link.
         link: LinkId,
     },
+    /// The far end of `link` reads a picture that comes as a stream.
+    UsePictures {
+        /// The link.
+        link: LinkId,
+    },
     /// Ask the far end of `link` for datagrams that did not come.
     Ask {
         /// The link.
@@ -928,12 +970,16 @@ struct Verified {
     stream: StreamId,
     epoch: u64,
     seq: u64,
+    layer: Layer,
     bytes: Arc<[u8]>,
     class: super::types::Class,
     deadline_ms: u64,
+    /// It came as a chunk of a picture's stream: whether it is the last.
+    picture: Option<bool>,
 }
 
 /// One call's state.
+#[allow(clippy::struct_excessive_bools)] // settings that do not depend on each other
 pub struct CallCore {
     room: RoomRef,
     call_id: CallId,
@@ -962,6 +1008,14 @@ pub struct CallCore {
     sent_some: HashSet<StreamId>,
     /// When it was last said of a stream that a picture of it did not come.
     said_missing: HashMap<StreamId, u64>,
+    /// This node reads pictures that come as streams ([`CallStart::pictures`]).
+    read_pictures: bool,
+    /// The streams this node's viewer looks at.
+    looking: HashSet<StreamId>,
+    /// What this node last said of that to the end of a link.
+    said_looks: HashMap<(LinkId, StreamId), bool>,
+    /// The streams the far end of a link said its viewer looks at.
+    looked: HashSet<(LinkId, StreamId)>,
     /// The share of the uplink for media, where a limit is known.
     media_bps: Option<f64>,
     /// To how many the last piece of an own picture went, and when.
@@ -1049,6 +1103,10 @@ impl CallCore {
             withheld_since: None,
             sent_some: HashSet::new(),
             said_missing: HashMap::new(),
+            read_pictures: start.pictures,
+            looking: HashSet::new(),
+            said_looks: HashMap::new(),
+            looked: HashSet::new(),
             media_bps: None,
             copies: 0,
             copies_ms: None,
@@ -1321,6 +1379,7 @@ impl CallCore {
             self.recv.remove_link(link);
         }
         if let Some(leg) = self.legs.remove(&ix) {
+            self.forget_looks(leg.link);
             self.leg_down(now_ms, ix, &leg, "roster_dropped", out);
         }
         let mut t = Vec::new();
@@ -1460,6 +1519,7 @@ impl CallCore {
         }
         // A leg this link replaces goes down first.
         if let Some(old) = self.legs.remove(&m) {
+            self.forget_looks(old.link);
             self.leg_down(now_ms, m, &old, "replaced", out);
         }
         self.links.insert(m, link);
@@ -1475,6 +1535,7 @@ impl CallCore {
                 queue_ms: None,
                 carries: None,
                 said: None,
+                pictures: false,
                 tx_total: 0,
                 tx: Meter::starting(0, now_ms),
                 rx: Meter::starting(0, now_ms),
@@ -1531,6 +1592,7 @@ impl CallCore {
             self.recv.remove_link(link);
         }
         if let Some(leg) = self.legs.remove(&m) {
+            self.forget_looks(leg.link);
             self.leg_down(now_ms, m, &leg, cause, out);
         }
         self.down_since.entry(m).or_insert(now_ms);
@@ -1822,6 +1884,9 @@ impl CallCore {
                     };
                     let (bytes, class, deadline_ms) =
                         (Arc::clone(&v.bytes), v.class, v.deadline_ms);
+                    // It goes on as it came: a chunk of a stream as one, a
+                    // datagram as a datagram.
+                    let of = v.picture.map(|last| (stream, v.layer, last));
                     let bits = 8 * wire_bytes(bytes.len()) as u64;
                     if class == super::types::Class::Video {
                         self.shares.picture(stream, bits, to.len());
@@ -1829,7 +1894,7 @@ impl CallCore {
                         self.shares.sound(bits * to.len() as u64);
                     }
                     for m in to {
-                        self.pace_to(m, &bytes, class, deadline_ms, out);
+                        self.pace_to(m, &bytes, class, deadline_ms, of, out);
                     }
                 }
                 TreeOut::OwnTargets { stream, to } => {
@@ -1839,6 +1904,7 @@ impl CallCore {
                     let _ = s;
                     let (bytes, class, deadline_ms) =
                         (Arc::clone(&u.bytes), u.class, u.deadline_ms);
+                    let of = Some((stream, u.layer, u.last));
                     let made = 8 * bytes.len().saturating_sub(CHUNK_OVERHEAD) as u64;
                     if class == super::types::Class::Video {
                         self.copies = to.len();
@@ -1850,7 +1916,7 @@ impl CallCore {
                         self.shares.own_sound(made);
                     }
                     for m in to {
-                        self.pace_to(m, &bytes, class, deadline_ms, out);
+                        self.pace_to(m, &bytes, class, deadline_ms, of, out);
                     }
                 }
                 TreeOut::Subscribed { .. } => refresh = true,
@@ -1862,15 +1928,19 @@ impl CallCore {
         let _ = now_ms;
         if refresh {
             self.refresh_routes();
+            self.note_looks(out);
         }
     }
 
+    /// `of`: the stream and layer of the picture the chunk is of and whether
+    /// it is its last, where it may go as a stream ([`super::picture`]).
     fn pace_to(
         &mut self,
         m: MemberIx,
         bytes: &Arc<[u8]>,
         class: super::types::Class,
         deadline_ms: u64,
+        of: Option<(StreamId, Layer, bool)>,
         out: &mut Vec<CoreOut>,
     ) {
         let Some(link) = self.links.get(&m).copied() else {
@@ -1880,6 +1950,15 @@ impl CallCore {
             }
             return;
         };
+        // Only a picture, and only to an end that said it reads them so.
+        let streams = class == super::types::Class::Video
+            && self.legs.get(&m).is_some_and(|leg| leg.pictures);
+        let picture = of
+            .filter(|_| streams)
+            .map(|(stream, layer, last)| PictureMark {
+                last,
+                rank: rank(layer, self.looked.contains(&(link, stream))),
+            });
         out.push(CoreOut::Pace(PaceUnit {
             class,
             link,
@@ -1887,7 +1966,66 @@ impl CallCore {
             wire_bytes: wire_bytes(bytes.len()),
             deadline_ms: Some(deadline_ms),
             lane: Lane::Datagram,
+            picture,
         }));
+    }
+
+    /// A link is gone: so is what was said on it of who looks at what.
+    fn forget_looks(&mut self, link: LinkId) {
+        self.said_looks.retain(|(l, _), _| *l != link);
+        self.looked.retain(|(l, _)| *l != link);
+    }
+
+    /// Say to whom each stream comes from whether this node's viewer looks at
+    /// it, where that changed and that end reads pictures as streams: it is the
+    /// one that ranks them. Nobody else is told.
+    fn note_looks(&mut self, out: &mut Vec<CoreOut>) {
+        let mut want: Vec<(MemberIx, LinkId, StreamId, bool)> = Vec::new();
+        // The end the stream comes from now, and no other: the parent the
+        // tree chose, or its publisher where that is linked and no parent
+        // is. A standby is told when it takes over.
+        for p in self.tree.parents() {
+            let direct = || self.bound_streams.get(&p.stream).copied();
+            let Some(m) = p.primary.or_else(direct) else {
+                continue;
+            };
+            let Some(leg) = self.legs.get(&m).filter(|leg| leg.pictures) else {
+                continue;
+            };
+            want.push((m, leg.link, p.stream, self.looking.contains(&p.stream)));
+        }
+        for (to, link, stream, on) in want {
+            let said = self
+                .said_looks
+                .get(&(link, stream))
+                .copied()
+                .unwrap_or(false);
+            if said == on {
+                continue;
+            }
+            if on && self.said_looks.len() >= MAX_LOOKS {
+                self.bump("call_looks_full", out);
+                continue;
+            }
+            self.said_looks.insert((link, stream), on);
+            let bytes = LooksAt { stream, on }.encode();
+            out.push(CoreOut::Control { to, bytes });
+        }
+    }
+
+    /// The far end of `from`'s link says whether its viewer looks at a stream.
+    fn on_looks_at(&mut self, from: MemberIx, l: LooksAt, out: &mut Vec<CoreOut>) {
+        let Some(link) = self.links.get(&from).copied() else {
+            self.bump("call_no_link", out);
+            return;
+        };
+        if !l.on {
+            self.looked.remove(&(link, l.stream));
+        } else if self.looked.len() < MAX_LOOKS {
+            self.looked.insert((link, l.stream));
+        } else {
+            self.bump("call_looks_full", out);
+        }
     }
 
     /// The streams' routes follow the tree's parents and the subscriptions.
@@ -1936,6 +2074,17 @@ impl CallCore {
                 link_seq,
                 bytes,
             } => self.on_media(now_ms, link, link_seq, bytes, keys, out),
+            CoreIn::Unit { link, bytes, last } => {
+                self.on_unit(now_ms, link, bytes, last, keys, out);
+            }
+            // The pictures after one of the base are made from it: only a
+            // keyframe helps, and the reorder window would say so later.
+            CoreIn::PictureLost { stream, base } => {
+                self.bump("call_picture_lost", out);
+                if base {
+                    self.picture_missing(now_ms, stream, out);
+                }
+            }
             CoreIn::Control { from, bytes } => self.on_control(now_ms, from, bytes, out),
             CoreIn::LinkUp {
                 m,
@@ -2281,6 +2430,37 @@ impl CallCore {
             self.recv
                 .on_datagram(now_ms, link, link_seq, bytes, &mut ctx, &mut routs);
         }
+        self.after_recv(now_ms, routs, out);
+    }
+
+    /// A chunk of a picture that came as a stream of `link`.
+    fn on_unit(
+        &mut self,
+        now_ms: u64,
+        link: LinkId,
+        bytes: &[u8],
+        last: bool,
+        keys: &dyn CallKeys,
+        out: &mut Vec<CoreOut>,
+    ) {
+        if !self.read_pictures {
+            self.bump("call_picture_not_read", out);
+            return;
+        }
+        let mut routs = Vec::new();
+        {
+            let mut ctx = Ctx {
+                bindings: &mut self.bindings,
+                keys,
+            };
+            self.recv
+                .on_unit(now_ms, link, bytes, last, &mut ctx, &mut routs);
+        }
+        self.after_recv(now_ms, routs, out);
+    }
+
+    /// What the receive stage made of a datagram, or of a chunk of a stream.
+    fn after_recv(&mut self, now_ms: u64, routs: Vec<RecvOut>, out: &mut Vec<CoreOut>) {
         for o in routs {
             match o {
                 RecvOut::Deliver(f) => {
@@ -2312,15 +2492,18 @@ impl CallCore {
                     class,
                     deadline_ms,
                     hop_lost,
+                    picture,
                 } => {
                     let mut carry = Carry {
                         verified: Some(Verified {
                             stream,
                             epoch,
                             seq,
+                            layer,
                             bytes: Arc::clone(&bytes),
                             class,
                             deadline_ms,
+                            picture,
                         }),
                         own: None,
                     };
@@ -2362,6 +2545,7 @@ impl CallCore {
                 let bytes = Carries {
                     most: size(LARGE_FRAME_BUDGET),
                     others: size(others),
+                    pictures: self.read_pictures,
                 }
                 .encode();
                 out.push(CoreOut::Control { to: *m, bytes });
@@ -2435,7 +2619,14 @@ impl CallCore {
         }
         leg.carries = Some((size(c.most), size(c.others)));
         out.push(CoreOut::UseParts { link: leg.link });
+        // Said once, it holds for the link: an end that reads streams does not
+        // stop, and one that takes the word back would get half a picture.
+        if c.pictures && !leg.pictures {
+            leg.pictures = true;
+            out.push(CoreOut::UsePictures { link: leg.link });
+        }
         self.note_carries(out);
+        self.note_looks(out);
     }
 
     fn on_control(&mut self, now_ms: u64, from: MemberIx, bytes: &[u8], out: &mut Vec<CoreOut>) {
@@ -2456,6 +2647,13 @@ impl CallCore {
         if let Some(p) = PictureRoom::decode(bytes) {
             match p {
                 Ok(p) => self.on_picture_room(now_ms, from, p, out),
+                Err(e) => self.bump(e.token(), out),
+            }
+            return;
+        }
+        if let Some(l) = LooksAt::decode(bytes) {
+            match l {
+                Ok(l) => self.on_looks_at(from, l, out),
                 Err(e) => self.bump(e.token(), out),
             }
             return;
@@ -2654,6 +2852,16 @@ impl CallCore {
                 self.subscribed.insert(stream);
                 self.refresh_routes();
                 self.feed_tree(now_ms, TreeIn::Layers { stream, cap }, out);
+            }
+            HostCmd::LookAt { stream, on } => {
+                if !on {
+                    self.looking.remove(&stream);
+                } else if self.looking.len() < MAX_LOOKS {
+                    self.looking.insert(stream);
+                } else {
+                    self.bump("call_looks_full", out);
+                }
+                self.note_looks(out);
             }
             HostCmd::Unsubscribe { stream } => {
                 self.subscribed.remove(&stream);

@@ -58,8 +58,11 @@ impl Side {
 struct Ends {
     writer: Side,
     reader: Side,
-    rank: AtomicU8,
+    rank: Arc<AtomicU8>,
 }
+
+/// Ranks kept for [`MemNet::stream_ranks`](super::MemNet::stream_ranks).
+const RANKS_KEPT: usize = 256;
 
 struct Out {
     shared: Arc<Shared>,
@@ -179,6 +182,8 @@ pub(super) async fn open(
     if meta.len() > MAX_STREAM_META {
         return Err(StreamError::Failed);
     }
+    let ends = Arc::new(Ends::default());
+    ends.rank.store(options.rank, Ordering::Release);
     let incoming = {
         let mut st = lock(&shared.state);
         if st.paused.contains(&mine.0) {
@@ -193,11 +198,14 @@ pub(super) async fn open(
         };
         let incoming = node.streams.clone();
         *st.streams_opened.entry(mine.0).or_default() += 1;
+        let ranks = st.stream_ranks.entry(mine.0).or_default();
+        if ranks.len() >= RANKS_KEPT {
+            ranks.pop_front();
+        }
+        ranks.push_back(Arc::clone(&ends.rank));
         (incoming, peer)
     };
     let (incoming, peer) = incoming;
-    let ends = Arc::new(Ends::default());
-    ends.rank.store(options.rank, Ordering::Release);
     let (tx, rx) = mpsc::channel(UNREAD);
     let (read_tx, read_rx) = oneshot::channel();
     let stream_in: Box<dyn StreamIn> = Box::new(In {

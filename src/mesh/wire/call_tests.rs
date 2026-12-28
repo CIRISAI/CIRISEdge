@@ -410,6 +410,7 @@ impl World {
             media_in: media_a,
             seal: seal_a,
             shaped: false,
+            streams: None,
             path,
             dial_ms,
         });
@@ -422,6 +423,7 @@ impl World {
             media_in: media_b,
             seal: seal_b,
             shaped: false,
+            streams: None,
             path,
             dial_ms,
         });
@@ -627,6 +629,7 @@ async fn a_member_cannot_forge_another_members_stream_through_a_relay() {
         wire_bytes: units[0].wire_bytes(),
         deadline_ms: Some(units[0].deadline_ms),
         lane: CallLane::Datagram,
+        picture: None,
     };
     let sent = hop
         .send(now, &unit, &MediaAdapter(end.port.clone()))
@@ -1244,6 +1247,7 @@ async fn a_call_rides_unshaped_links_only() {
         media_in,
         seal: end.seal,
         shaped: true,
+        streams: None,
         path: PathKind::Unknown,
         dial_ms: None,
     });

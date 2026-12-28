@@ -511,6 +511,7 @@ fn a_relay_with_no_stream_key_forwards_chunks_a_subscriber_then_opens() {
             bytes: Arc::clone(bytes),
             deadline_ms: Some(*deadline_ms),
             lane: crate::call::port::Lane::Datagram,
+            picture: None,
         };
         assert_eq!(down.send_pace(1000, &pace), HopSent::Sent);
     }

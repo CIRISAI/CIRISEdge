@@ -1669,6 +1669,7 @@ impl Mesh {
                     cw.refuse_calls("call_refused_shaped_only");
                 }
                 cw.set_pacer(phandle);
+                cw.set_pictures(sh.read_streams);
                 if let Some(budget) = sh.egress.get() {
                     cw.set_gauges(Arc::new(MeshCallGauges::new(
                         budget.clone(),
@@ -5281,6 +5282,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
                                     media_in: m.inbound,
                                     seal: m.seal,
                                     shaped: false,
+                                    streams: sh.call_stream_port(link),
                                     path,
                                     dial_ms,
                                 });
@@ -5702,6 +5704,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                         media_in: m.inbound,
                         seal: m.seal,
                         shaped: false,
+                        streams: sh.call_stream_port(link),
                         path: destination.map_or(PathKind::Unknown, |d| sh.layer.path_of(link, d)),
                         dial_ms: None,
                     };
@@ -8429,7 +8432,8 @@ impl MeshHandle {
     }
 
     /// The call wire: `join`, `end_call`, `publish_track`, `push_media`,
-    /// `subscribe_track` and the rest. `None` without a `call` config.
+    /// `subscribe_track`, `look_at_track` and the rest. `None` without a
+    /// `call` config.
     #[must_use]
     pub fn call(&self) -> Option<&CallWire> {
         self.sh.call.get().map(AsRef::as_ref)

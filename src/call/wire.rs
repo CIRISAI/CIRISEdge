@@ -82,6 +82,9 @@ const KIND_HELLO: u8 = 0x09;
 const KIND_CARRIES: u8 = 0x0A;
 const KIND_PICTURE_MISSING: u8 = 0x0B;
 const KIND_PICTURE_ROOM: u8 = 0x0C;
+const KIND_LOOKS_AT: u8 = 0x0D;
+/// [`Carries`]' flag: the sender reads a picture that comes as a stream.
+const CARRIES_PICTURE_STREAMS: u8 = 0x01;
 /// [`Hello`]'s flag: the sender holds a leaf of the group it names.
 const HELLO_MEMBER: u8 = 0x01;
 
@@ -685,8 +688,11 @@ impl Hello {
 /// From then on the other end may send it media divided by [`super::parts`], ask
 /// for what was lost, and send chunks as large as both numbers allow. A node up to
 /// 47.8.0 drops the message unread and says none, so a call with one in it goes on
-/// as before. Like [`Hello`] it is between two ends and is no [`CallFrame`]. More
-/// after the two is for later, and ignored.
+/// as before. Like [`Hello`] it is between two ends and is no [`CallFrame`].
+///
+/// After the two numbers comes a byte of flags, which a node up to 47.10.0 does
+/// not send and ignores: without it nothing is flagged. More after it is for
+/// later, and ignored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Carries {
     /// The most media bytes of one chunk that the sender takes.
@@ -694,16 +700,25 @@ pub struct Carries {
     /// The least that those take whom the sender has other links to: it may have
     /// to forward a chunk to them. It is said again when it changes.
     pub others: u32,
+    /// The sender reads a picture that comes as a stream of this link
+    /// ([`super::picture`]). An end that has not said so is sent none: a node up
+    /// to 47.10.0 takes every stream and reads none, without a word.
+    pub pictures: bool,
 }
 
 impl Carries {
-    /// The message: `ver || kind || most_be4 || others_be4`.
+    /// The message: `ver || kind || most_be4 || others_be4 || flags`.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(10);
+        let mut out = Vec::with_capacity(11);
         prefix(&mut out, KIND_CARRIES);
         out.extend_from_slice(&self.most.to_be_bytes());
         out.extend_from_slice(&self.others.to_be_bytes());
+        out.push(if self.pictures {
+            CARRIES_PICTURE_STREAMS
+        } else {
+            0
+        });
         out
     }
 
@@ -714,7 +729,62 @@ impl Carries {
             [CALL_VERSION, KIND_CARRIES, body @ ..] => {
                 let mut cur = Reader { rest: body };
                 let two = cur.u32().and_then(|most| Ok((most, cur.u32()?)));
-                Some(two.map(|(most, others)| Self { most, others }))
+                // A flag this build does not know is for later.
+                let flags = cur.u8().unwrap_or(0);
+                Some(two.map(|(most, others)| Self {
+                    most,
+                    others,
+                    pictures: flags & CARRIES_PICTURE_STREAMS != 0,
+                }))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Kind 0x0D: the sender looks at `stream`, or no longer does. It goes to whom
+/// the stream comes from, and only to an end that said in [`Carries`] that it
+/// reads pictures as streams; any other is sent none. That end sends the base
+/// layer of a stream its viewer looks at before the base layers of the others.
+/// Like [`Hello`] it is between two ends: it is not passed on, and it rides the
+/// link's sealed channel, so nobody between the two learns it. More after the
+/// two is for later, and ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LooksAt {
+    /// The stream.
+    pub stream: StreamId,
+    /// Whether the sender looks at it.
+    pub on: bool,
+}
+
+impl LooksAt {
+    /// The message: `ver || kind || stream || on`.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(35);
+        prefix(&mut out, KIND_LOOKS_AT);
+        out.extend_from_slice(&self.stream.0);
+        out.push(u8::from(self.on));
+        out
+    }
+
+    /// The message in `bytes`; `None` where it is of another kind.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Result<Self, WireError>> {
+        match bytes {
+            [CALL_VERSION, KIND_LOOKS_AT, body @ ..] => {
+                let mut cur = Reader { rest: body };
+                Some(cur.array32().and_then(|s| {
+                    let on = match cur.u8()? {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(WireError::FieldInvalid { field: "on" }),
+                    };
+                    Ok(Self {
+                        stream: StreamId(s),
+                        on,
+                    })
+                }))
             }
             _ => None,
         }

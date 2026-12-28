@@ -155,6 +155,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_input_shed_control` | `src/call/api.rs` |
 | `call_input_shed_datagram` | `src/call/api.rs` |
 | `call_input_shed_released` | `src/call/api.rs` |
+| `call_input_shed_unit` | `src/call/api.rs` |
 | `call_key_not_held` | `src/call/api.rs` |
 | `call_leg_other_call` | `src/mesh/wire/call.rs` |
 | `call_leg_stats_overflow` | `src/call/api.rs` |
@@ -166,6 +167,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_link_unknown` | `src/call/api.rs` |
 | `call_link_unknown_member` | `src/call/api.rs` |
 | `call_links_full` | `src/call/api.rs` |
+| `call_looks_full` | `src/call/core.rs` |
 | `call_media_closed` | `src/call/port.rs` |
 | `call_media_congested` | `src/call/port.rs` |
 | `call_media_not_ready` | `src/call/port.rs` |
@@ -190,11 +192,28 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_own_media_held_for_removal` | `src/call/core.rs` |
 | `call_own_media_withheld` | `src/call/core.rs` |
 | `call_peer_has_no_key_package` | `src/mesh/wire/call.rs` |
+| `call_picture_chunk_after_end` | `src/mesh/wire/call_pictures.rs` |
+| `call_picture_chunk_not_taken` | `src/call/api.rs` |
+| `call_picture_chunk_out` | `src/call/api.rs` |
 | `call_picture_gave_way` | `src/call/core.rs` |
 | `call_picture_held_heard` | `src/call/core.rs` |
 | `call_picture_held_said` | `src/call/core.rs` |
+| `call_picture_in_full` | `src/mesh/wire/call_pictures.rs` |
+| `call_picture_in_lost` | `src/mesh/wire/call_pictures.rs` |
+| `call_picture_in_no_call` | `src/mesh/wire/call_pictures.rs` |
+| `call_picture_in_other` | `src/mesh/wire/call_pictures.rs` |
+| `call_picture_in_whole` | `src/mesh/wire/call_pictures.rs` |
+| `call_picture_lost` | `src/call/core.rs` |
 | `call_picture_missing_heard` | `src/call/core.rs` |
 | `call_picture_missing_said` | `src/call/core.rs` |
+| `call_picture_not_read` | `src/call/core.rs` |
+| `call_picture_out_full` | `src/mesh/wire/call_pictures.rs` |
+| `call_picture_out_given_up` | `src/mesh/wire/call_pictures.rs` |
+| `call_picture_out_late` | `src/mesh/wire/call_pictures.rs` |
+| `call_picture_out_opened` | `src/mesh/wire/call_pictures.rs` |
+| `call_picture_out_slow` | `src/mesh/wire/call_pictures.rs` |
+| `call_picture_out_source` | `src/mesh/wire/call_pictures.rs` |
+| `call_picture_out_whole` | `src/mesh/wire/call_pictures.rs` |
 | `call_picture_room_heard` | `src/call/core.rs` |
 | `call_picture_room_not_taken` | `src/call/core.rs` |
 | `call_picture_room_said` | `src/call/core.rs` |
@@ -228,7 +247,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_stream_unknown` | `src/call/send.rs` |
 | `call_streams_full` | `src/call/core.rs` |
 | `call_subscribe` | `src/call/wire.rs` |
-| `call_unit_malformed` | `src/call/port.rs` |
+| `call_unit_malformed` | `src/call/api.rs` |
 | `call_unit_stale` | `src/call/api.rs` |
 | `call_unsubscribe` | `src/call/wire.rs` |
 | `call_waiting_to_be_let_in` | `src/mesh/wire/call.rs` |
@@ -1214,4 +1233,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1205 tokens.
+1224 tokens.

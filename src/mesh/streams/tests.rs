@@ -24,6 +24,7 @@ const B: [u8; 16] = [2; 16];
 
 /// Both ends of one link: `a` is the initiator, `b` the responder.
 struct Rig {
+    net: MemNet,
     a: Arc<MemLink>,
     ea: mpsc::Receiver<LinkEvent>,
     eb: mpsc::Receiver<LinkEvent>,
@@ -111,6 +112,7 @@ async fn rig_with(queue: usize) -> Rig {
     port_a.set_peer_reads();
     port_b.set_peer_reads();
     Rig {
+        net,
         a,
         ea,
         eb,
@@ -160,6 +162,54 @@ impl Rig {
             .open_stream(self.la, carrier_meta, StreamOptions::default())
             .await
             .unwrap()
+    }
+}
+
+/// For the tests of what rides sealed streams: an attributed link whose `a`
+/// end opens them, and each as it arrives, opened, at `b`. Neither end has
+/// said yet that it reads any ([`StreamPort::apart`]).
+pub(crate) struct Pair {
+    /// The network, for what the carrier was asked.
+    pub net: MemNet,
+    /// Opens streams at `a`; nothing said on it yet.
+    pub port: StreamPort,
+    /// The streams as they arrive at `b`.
+    pub inbound: mpsc::Receiver<SealedIn>,
+    _a: Arc<MemLink>,
+    _events: (mpsc::Receiver<LinkEvent>, mpsc::Receiver<LinkEvent>),
+    _pump: tokio::task::JoinHandle<()>,
+}
+
+impl Pair {
+    /// The destination of the end that opens.
+    pub const A: [u8; 16] = A;
+}
+
+pub(crate) async fn pair() -> Pair {
+    let r = rig().await;
+    let Rig {
+        net,
+        a,
+        ea,
+        eb,
+        mut sb,
+        port_a,
+        sink_b,
+        rx_b,
+        ..
+    } = r;
+    let pump = tokio::spawn(async move {
+        while let Some(s) = sb.recv().await {
+            let _ = sink_b.on_stream(s);
+        }
+    });
+    Pair {
+        net,
+        port: port_a.apart(),
+        inbound: rx_b,
+        _a: a,
+        _events: (ea, eb),
+        _pump: pump,
     }
 }
 

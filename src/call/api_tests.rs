@@ -123,6 +123,7 @@ fn side(name: &str, keys: FixedKeys) -> (Side, CallDriver) {
         attendees: vec![PeerRef::new("alice"), PeerRef::new("bob")],
         relay: true,
         layers: LayerPolicy::UNCAPPED,
+        pictures: false,
     };
     let ports = Ports {
         pace: Arc::new(Pace(ptx)),
@@ -186,6 +187,7 @@ async fn pair() -> (Side, Side) {
                     link: if key == 1 { LinkId(0) } else { LinkId(1) },
                     seq: AtomicU32::new(0),
                 }),
+                pictures: None,
                 path: LegPath::Direct,
                 opened_ms: None,
             })
@@ -359,6 +361,7 @@ fn start_of(name: &str) -> CallStart {
         attendees: vec![PeerRef::new("alice"), PeerRef::new("bob")],
         relay: true,
         layers: LayerPolicy::UNCAPPED,
+        pictures: false,
     }
 }
 
@@ -382,6 +385,7 @@ async fn control_send_to_a_full_link_queue_counts_busy_not_closed() {
             link: LinkId(0),
             seq: AtomicU32::new(0),
         }),
+        pictures: None,
         path: LegPath::Direct,
         opened_ms: None,
     })
@@ -444,6 +448,7 @@ async fn a_full_driver_queue_names_which_input_was_shed() {
         wire_bytes: 24,
         deadline_ms: None,
         lane: crate::call::port::Lane::Datagram,
+        picture: None,
     });
     assert_eq!(call.count("call_input_shed_datagram"), 2);
     assert_eq!(call.count("call_input_shed_control"), 1);
@@ -569,6 +574,7 @@ fn what_was_given_up_for_want_of_room_says_the_line_is_full() {
         wire_bytes: 10,
         deadline_ms: None,
         lane: crate::call::port::Lane::Datagram,
+        picture: None,
     };
     let mut held = Held::default();
     held.push(1_000, unit());

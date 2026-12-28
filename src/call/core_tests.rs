@@ -22,6 +22,7 @@ use crate::call::auth::{
 };
 use crate::call::inner::HopKey;
 use crate::call::keys::{CallKeys, FixedKeys};
+use crate::call::picture::{PictureKey, PictureMark};
 use crate::call::port::{HopLink, Lane, LinkId, PaceUnit};
 use crate::call::recv::LinkRx;
 use crate::call::send::{MediaFrame, OwnStream, Sender};
@@ -94,6 +95,12 @@ enum Msg {
         from: usize,
         bytes: Vec<u8>,
     },
+    /// A chunk of a picture that goes as a stream of the link.
+    Unit {
+        link: LinkId,
+        bytes: Vec<u8>,
+        last: bool,
+    },
 }
 
 struct Packet {
@@ -139,12 +146,23 @@ struct Net {
     controls: Vec<(usize, usize, Vec<u8>)>,
     /// Every datagram sent, `(from, to, link_seq, bytes)`.
     datagrams: Vec<(usize, usize, u32, Vec<u8>)>,
+    /// `(node, to)`: the far end of the node's link said it reads pictures as
+    /// streams.
+    picture_links: BTreeSet<(usize, usize)>,
+    /// Every chunk that went as a stream, `(from, to, its picture, its mark)`.
+    units: Vec<(usize, usize, PictureKey, PictureMark)>,
 }
 
 impl Net {
     /// `names` with the thumbprint byte each member has; the first listed holds
     /// room key epoch `epoch` of every member in `holds`.
     fn new(names: &[(&str, u8)], relay: &[bool], epoch: u64) -> Self {
+        Self::new_reading(names, relay, epoch, &[])
+    }
+
+    /// As [`Self::new`]; `reads[i]`: node `i` reads pictures as streams. A
+    /// node not listed does not, as one of 47.10.0.
+    fn new_reading(names: &[(&str, u8)], relay: &[bool], epoch: u64, reads: &[bool]) -> Self {
         let roster = roster_of(names, 1);
         let mut nodes = Vec::new();
         for (i, (name, _)) in names.iter().enumerate() {
@@ -159,6 +177,7 @@ impl Net {
                 attendees: names.iter().map(|(n, _)| PeerRef::new(n)).collect(),
                 relay: relay.get(i).copied().unwrap_or(true),
                 layers: LayerPolicy::UNCAPPED,
+                pictures: reads.get(i).copied().unwrap_or(false),
             };
             nodes.push(Node {
                 name: (*name).to_owned(),
@@ -183,6 +202,8 @@ impl Net {
             older: BTreeSet::new(),
             controls: Vec::new(),
             datagrams: Vec::new(),
+            picture_links: BTreeSet::new(),
+            units: Vec::new(),
         }
     }
 
@@ -277,6 +298,35 @@ impl Net {
                     let Some(to) = self.dest_of(node, unit.link) else {
                         continue;
                     };
+                    // A stream of the link: every chunk arrives, in order.
+                    if let Some(mark) = unit
+                        .picture
+                        .filter(|_| self.picture_links.contains(&(node, to)))
+                    {
+                        let key = PictureKey::of_unit(&unit.bytes).expect("a chunk");
+                        self.units.push((node, to, key, mark));
+                        self.queue.push_back(Packet {
+                            at: self.now,
+                            to,
+                            msg: Msg::Unit {
+                                link: LinkId(node as u64),
+                                bytes: unit.bytes.to_vec(),
+                                last: mark.last,
+                            },
+                        });
+                        let to_ix = self.ix_at(node, to).expect("on the roster");
+                        let bytes = u64::try_from(unit.wire_bytes).unwrap_or(0);
+                        self.input(
+                            node,
+                            CoreIn::EgressSent {
+                                to: to_ix,
+                                bytes,
+                                plain: unit.bytes.len() as u64,
+                            },
+                        );
+                        self.input(node, CoreIn::EgressDelivered { bytes });
+                        continue;
+                    }
                     let sent = {
                         let n = &mut self.nodes[node];
                         let Some((hop, seq)) = n.tx.get_mut(&to) else {
@@ -366,6 +416,11 @@ impl Net {
                         self.answer(node, &publisher);
                     }
                 }
+                CoreOut::UsePictures { link } => {
+                    if let Some(to) = self.dest_of(node, link) {
+                        self.picture_links.insert((node, to));
+                    }
+                }
                 // This world's hop is of the older form: it asks for nothing.
                 CoreOut::NeedLink(_)
                 | CoreOut::UseParts { .. }
@@ -429,6 +484,16 @@ impl Net {
                             link,
                             link_seq: seq,
                             bytes: &bytes,
+                        },
+                    );
+                }
+                Msg::Unit { link, bytes, last } => {
+                    self.input(
+                        p.to,
+                        CoreIn::Unit {
+                            link,
+                            bytes: &bytes,
+                            last,
                         },
                     );
                 }
@@ -663,6 +728,7 @@ fn the_roster_is_indexed_bytewise_by_thumbprint_and_every_member_agrees() {
                 attendees: vec![],
                 relay: true,
                 layers: LayerPolicy::UNCAPPED,
+                pictures: false,
             },
             1,
         )
@@ -693,6 +759,7 @@ fn the_roster_is_indexed_bytewise_by_thumbprint_and_every_member_agrees() {
                 attendees: vec![],
                 relay: true,
                 layers: LayerPolicy::UNCAPPED,
+                pictures: false,
             },
             1
         ),
@@ -1070,6 +1137,7 @@ fn a_forged_chunk_claiming_another_members_stream_is_dropped_at_the_first_hop() 
         wire_bytes: units[0].wire_bytes(),
         deadline_ms: Some(units[0].deadline_ms),
         lane: Lane::Datagram,
+        picture: None,
     };
     n.apply(2, vec![CoreOut::Pace(unit)]);
     n.run(200);
@@ -1933,4 +2001,425 @@ fn an_unpublish_without_a_leave_is_still_a_lost_attendee_when_the_link_goes() {
         .iter()
         .any(|e| matches!(e, CallEvent::AttendeeLost { peer } if peer.0.as_ref() == "alice")));
     assert!(bob.iter().any(|e| matches!(e, CallEvent::Stranded)));
+}
+
+// ------------------------------------------------------ pictures as streams
+
+fn publish_video(n: &mut Net, node: usize) -> StreamId {
+    n.host(
+        node,
+        HostCmd::Publish {
+            codecs: video_codecs(),
+            framing: Framing::Fragments,
+            kind: StreamKind::Media,
+        },
+    );
+    n.nodes[node]
+        .events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            CallEvent::TrackPublished { stream } => Some(*stream),
+            _ => None,
+        })
+        .expect("published")
+}
+
+/// One picture of `len` bytes at `layer`, told apart by `i`.
+fn picture(n: &mut Net, node: usize, stream: StreamId, layer: Layer, i: u32, len: u32) -> Vec<u8> {
+    let bytes: Vec<u8> = (0..len).map(|b| ((b + i) % 251) as u8).collect();
+    let frame = MediaFrame {
+        codec: CodecClass::TemporalLayered,
+        layer,
+        bytes: bytes.clone(),
+        capture_ms: n.now,
+    };
+    n.host(node, HostCmd::Media { stream, frame });
+    bytes
+}
+
+/// Whether a datagram is a chunk of a picture, by its header.
+fn is_picture(datagram: &[u8]) -> bool {
+    crate::call::wire::parse_chunk(datagram).is_ok_and(|c| c.header.codec != CodecClass::Opaque)
+}
+
+const UPPER: Layer = Layer {
+    spatial: 0,
+    temporal: 1,
+    quality: 0,
+};
+
+/// Would catch a picture sent as a stream to an end that never said it reads
+/// them (a node of 47.10.0 takes the stream and reads nothing, without a
+/// word), a picture still cut into datagrams for an end that did say it, and
+/// sound moved off its datagrams. Alice sends pictures of several chunks to
+/// bob, who reads streams, and to carol, who does not. Bob gets each picture as
+/// one run of chunks that share its key, the last of them marked; carol gets
+/// datagrams; both show every picture whole; and the sound to both is
+/// datagrams.
+#[test]
+fn a_picture_goes_as_a_stream_only_to_an_end_that_said_it_reads_them() {
+    let names = [("alice", 1), ("bob", 2), ("carol", 3)];
+    let mut n = Net::new_reading(&names, &[true; 3], 1, &[true, true, false]);
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        n.connect(a, b);
+    }
+    n.run(300);
+    let video = publish_video(&mut n, 0);
+    let sound = n.publish_audio(0);
+    n.run(300);
+    let mut sent = Vec::new();
+    for i in 0..20 {
+        sent.push(picture(&mut n, 0, video, Layer::BASE, i, 20_000));
+        n.say(0, sound, "a sound");
+        n.run(50);
+    }
+    n.run(1_000);
+    // To bob: every picture as chunks of one key, in order, the last marked.
+    let to_bob: Vec<&(usize, usize, PictureKey, PictureMark)> =
+        n.units.iter().filter(|u| (u.0, u.1) == (0, 1)).collect();
+    let mut keys: Vec<PictureKey> = to_bob.iter().map(|u| u.2).collect();
+    keys.dedup();
+    assert_eq!(keys.len(), 20, "one run of chunks for each picture");
+    for key in &keys {
+        let run: Vec<&PictureMark> = to_bob
+            .iter()
+            .filter(|u| u.2 == *key)
+            .map(|u| &u.3)
+            .collect();
+        assert!(run.len() >= 3, "20 kB is several chunks: {}", run.len());
+        let lasts: Vec<bool> = run.iter().map(|m| m.last).collect();
+        assert_eq!(lasts.iter().filter(|l| **l).count(), 1);
+        assert_eq!(lasts.last(), Some(&true), "the last chunk says it is");
+        assert_eq!(key.stream, video);
+    }
+    assert!(
+        !n.datagrams
+            .iter()
+            .any(|d| (d.0, d.1) == (0, 1) && is_picture(&d.3)),
+        "no picture to bob is cut into datagrams"
+    );
+    // To carol: no stream at all.
+    assert!(!n.units.iter().any(|u| u.1 == 2), "carol said nothing");
+    assert!(n
+        .datagrams
+        .iter()
+        .any(|d| (d.0, d.1) == (0, 2) && is_picture(&d.3)));
+    // Sound stays in datagrams, to both.
+    for to in [1, 2] {
+        let sounds = n
+            .datagrams
+            .iter()
+            .filter(|d| (d.0, d.1) == (0, to) && !is_picture(&d.3));
+        assert!(sounds.count() >= 20, "sound to {to}");
+    }
+    // And both show every picture, whole.
+    for node in [1, 2] {
+        let got: Vec<&Vec<u8>> = n.nodes[node]
+            .frames
+            .iter()
+            .filter(|f| f.stream == video)
+            .map(|f| &f.bytes)
+            .collect();
+        assert_eq!(got.len(), 20, "node {node}\n{}", n.dump());
+        assert!(got.iter().zip(&sent).all(|(g, s)| *g == s), "node {node}");
+    }
+    assert_eq!(n.count(1, "call_picture_not_read"), 0);
+}
+
+/// Would catch a look that is told to anybody but the end the stream comes
+/// from, a rank that does not follow it, and an upper layer ranked before
+/// somebody's base layer. Alice and bob both send carol pictures. Carol looks
+/// at alice: alice alone is told, and her base layer goes to carol at rank 0,
+/// bob's at rank 1, upper layers at rank 2. When carol looks at bob instead,
+/// each of the two is told its own half and the ranks change places. To bob,
+/// who looks at nobody, alice's base layer has rank 1 throughout.
+#[test]
+fn the_viewers_look_is_told_to_the_source_alone_and_ranks_its_base_layer_first() {
+    use crate::call::wire::LooksAt;
+    let names = [("alice", 1), ("bob", 2), ("carol", 3)];
+    let mut n = Net::new_reading(&names, &[true; 3], 1, &[true; 3]);
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        n.connect(a, b);
+    }
+    n.run(300);
+    let (va, vb) = (publish_video(&mut n, 0), publish_video(&mut n, 1));
+    n.run(300);
+    let round = |n: &mut Net, i: u32| {
+        for (node, v) in [(0, va), (1, vb)] {
+            picture(n, node, v, Layer::BASE, i, 600);
+            picture(n, node, v, UPPER, i, 600);
+        }
+        n.run(50);
+    };
+    let looks = |n: &Net| -> Vec<(usize, usize, StreamId, bool)> {
+        n.controls
+            .iter()
+            .filter_map(|(from, to, bytes)| {
+                let l = LooksAt::decode(bytes)?.ok()?;
+                Some((*from, *to, l.stream, l.on))
+            })
+            .collect()
+    };
+    let ranks = |n: &Net, from: usize, to: usize, layer: Layer, since: usize| -> Vec<u8> {
+        let mut r: Vec<u8> = n.units[since..]
+            .iter()
+            .filter(|u| (u.0, u.1) == (from, to) && u.2.layer == layer)
+            .map(|u| u.3.rank)
+            .collect();
+        r.dedup();
+        r
+    };
+    for i in 0..5 {
+        round(&mut n, i);
+    }
+    assert!(looks(&n).is_empty(), "nobody looks yet");
+    assert_eq!(ranks(&n, 0, 2, Layer::BASE, 0), vec![1]);
+    assert_eq!(ranks(&n, 1, 2, Layer::BASE, 0), vec![1]);
+
+    n.host(
+        2,
+        HostCmd::LookAt {
+            stream: va,
+            on: true,
+        },
+    );
+    n.run(100);
+    assert_eq!(looks(&n), vec![(2, 0, va, true)], "alice alone is told");
+    let since = n.units.len();
+    for i in 5..10 {
+        round(&mut n, i);
+    }
+    assert_eq!(ranks(&n, 0, 2, Layer::BASE, since), vec![0]);
+    assert_eq!(ranks(&n, 1, 2, Layer::BASE, since), vec![1]);
+    assert_eq!(ranks(&n, 0, 2, UPPER, since), vec![2]);
+    assert_eq!(ranks(&n, 1, 2, UPPER, since), vec![2]);
+    assert_eq!(
+        ranks(&n, 0, 1, Layer::BASE, since),
+        vec![1],
+        "bob looks at nobody"
+    );
+
+    n.host(
+        2,
+        HostCmd::LookAt {
+            stream: va,
+            on: false,
+        },
+    );
+    n.host(
+        2,
+        HostCmd::LookAt {
+            stream: vb,
+            on: true,
+        },
+    );
+    n.run(100);
+    assert_eq!(
+        looks(&n),
+        vec![(2, 0, va, true), (2, 0, va, false), (2, 1, vb, true)],
+        "each is told of its own stream, and of no other"
+    );
+    let since = n.units.len();
+    for i in 10..15 {
+        round(&mut n, i);
+    }
+    assert_eq!(ranks(&n, 0, 2, Layer::BASE, since), vec![1]);
+    assert_eq!(ranks(&n, 1, 2, Layer::BASE, since), vec![0]);
+    // Saying the same again says nothing.
+    n.host(
+        2,
+        HostCmd::LookAt {
+            stream: vb,
+            on: true,
+        },
+    );
+    n.run(100);
+    assert_eq!(looks(&n).len(), 3);
+}
+
+/// A capped publisher whose pictures reach carol through bob; `reads` says
+/// who reads pictures as streams. The net, the stream, and what was sent.
+fn relayed_pictures(reads: [bool; 3]) -> (Net, StreamId, Vec<Vec<u8>>) {
+    let names = [("alice", 1), ("bob", 2), ("carol", 3)];
+    let mut n = Net::new_reading(&names, &[true, true, false], 1, &reads);
+    n.nodes[1].keys = FixedKeys::new();
+    n.nodes[1].relay_only_streams = true;
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        n.connect(a, b);
+    }
+    n.run(200);
+    let stream = publish_video(&mut n, 0);
+    let mut sent = Vec::new();
+    for i in 0..400 {
+        sent.push(picture(&mut n, 0, stream, Layer::BASE, i, 300));
+        n.run(50);
+    }
+    n.nodes[0].capped = true;
+    for i in 400..1000 {
+        sent.push(picture(&mut n, 0, stream, Layer::BASE, i, 300));
+        n.run(50);
+    }
+    n.run(1_000);
+    let parent = |node: usize| {
+        let p = n.nodes[node].core.tree().parents();
+        p.into_iter()
+            .find(|p| p.stream == stream)
+            .and_then(|p| p.primary)
+    };
+    assert_eq!(
+        (parent(1), parent(2)),
+        (Some(0), Some(1)),
+        "bob passes it on"
+    );
+    (n, stream, sent)
+}
+
+/// The pictures carol showed in the last stretch are ones alice sent, whole.
+fn carol_shows_them(n: &Net, stream: StreamId, sent: &[Vec<u8>]) {
+    let got: Vec<&ReceivedFrame> = n.nodes[2]
+        .frames
+        .iter()
+        .filter(|f| f.stream == stream)
+        .collect();
+    assert!(got.len() > 300, "carol showed {}\n{}", got.len(), n.dump());
+    assert!(got.iter().all(|f| sent.contains(&f.bytes)));
+    let tail: Vec<_> = got.iter().rev().take(20).collect();
+    assert!(
+        tail.iter().all(|f| f.source_ms + 3_000 > n.now),
+        "and they are current"
+    );
+}
+
+/// Would catch a relay that waits for a picture to be whole, that drops the
+/// mark of the last chunk, or that needs the stream's key to pass it on. Bob
+/// holds no key and passes alice's pictures on to carol: each chunk that came
+/// to him as a chunk of a stream goes on as one, under the picture's own key,
+/// with the last one marked, and carol shows the pictures whole.
+#[test]
+fn a_relay_passes_the_chunks_of_a_stream_on_as_a_stream() {
+    let (n, stream, sent) = relayed_pictures([true; 3]);
+    let on: Vec<&(usize, usize, PictureKey, PictureMark)> =
+        n.units.iter().filter(|u| (u.0, u.1) == (1, 2)).collect();
+    assert!(
+        on.len() > 300,
+        "bob passed {} chunks on as stream chunks",
+        on.len()
+    );
+    // Each chunk bob passed on is one alice sent him, mark and all.
+    let from_alice: BTreeSet<(StreamId, u64, bool)> = n
+        .units
+        .iter()
+        .filter(|u| (u.0, u.1) == (0, 1))
+        .map(|u| (u.2.stream, u.2.source_ms, u.3.last))
+        .collect();
+    assert!(on
+        .iter()
+        .all(|u| from_alice.contains(&(u.2.stream, u.2.source_ms, u.3.last))));
+    assert!(
+        on.iter().filter(|u| u.3.last).count() > 300,
+        "the ends are passed on"
+    );
+    assert!(
+        !n.datagrams
+            .iter()
+            .any(|d| (d.0, d.1) == (1, 2) && is_picture(&d.3)),
+        "and none of them as datagrams"
+    );
+    carol_shows_them(&n, stream, &sent);
+    assert!(n.nodes[1].frames.is_empty(), "bob opened nothing");
+    assert!(!n.nodes[1].keys.holds(1));
+}
+
+/// Would catch a tree that cannot hold both forms: a chunk that reached the
+/// relay as a datagram, whose picture's end the relay cannot know, sent on as
+/// a stream that never ends; or a stream opened to a child that reads none.
+/// Where bob reads no streams, alice sends him datagrams and he passes
+/// datagrams on to carol, who reads streams. Where carol reads none, bob gets
+/// streams and passes datagrams on. Carol shows the pictures either way.
+#[test]
+fn a_tree_holds_streams_and_datagrams_together() {
+    let (n, stream, sent) = relayed_pictures([true, false, true]);
+    assert!(
+        n.units.iter().all(|u| u.1 != 1 && u.0 != 1),
+        "nothing to or from bob is a stream"
+    );
+    assert!(n
+        .datagrams
+        .iter()
+        .any(|d| (d.0, d.1) == (1, 2) && is_picture(&d.3)));
+    carol_shows_them(&n, stream, &sent);
+
+    let (n, stream, sent) = relayed_pictures([true, true, false]);
+    assert!(
+        n.units.iter().any(|u| (u.0, u.1) == (0, 1)),
+        "bob gets streams"
+    );
+    assert!(n.units.iter().all(|u| u.1 != 2), "carol gets none");
+    assert!(n
+        .datagrams
+        .iter()
+        .any(|d| (d.0, d.1) == (1, 2) && is_picture(&d.3)));
+    carol_shows_them(&n, stream, &sent);
+}
+
+/// Would catch a node that takes a chunk from a stream although it said it
+/// reads none, and a missing picture that is not asked for until the reorder
+/// window says so. A chunk of a stream to a node that never said it reads
+/// them is dropped by name. A picture of the base layer whose stream was given
+/// up is told to its publisher at once; one of an upper layer is not, for
+/// nothing is made from it.
+#[test]
+fn a_lost_picture_of_the_base_layer_is_told_at_once() {
+    use crate::call::wire::PictureMissing;
+    let names = [("alice", 1), ("bob", 2)];
+    let mut n = Net::new_reading(&names, &[true; 2], 1, &[true, true]);
+    n.connect(0, 1);
+    n.run(300);
+    let video = publish_video(&mut n, 0);
+    n.run(300);
+    picture(&mut n, 0, video, Layer::BASE, 0, 600);
+    n.run(100);
+    let said = |n: &Net| {
+        let m = n.controls.iter().filter(|(from, to, bytes)| {
+            (*from, *to) == (1, 0) && PictureMissing::decode(bytes).is_some()
+        });
+        m.count()
+    };
+    assert_eq!(said(&n), 0);
+    n.input(
+        1,
+        CoreIn::PictureLost {
+            stream: video,
+            base: false,
+        },
+    );
+    n.run(50);
+    assert_eq!(said(&n), 0, "nothing is made from an upper layer");
+    n.input(
+        1,
+        CoreIn::PictureLost {
+            stream: video,
+            base: true,
+        },
+    );
+    n.run(50);
+    assert_eq!(said(&n), 1, "the base layer is asked for at once");
+    assert_eq!(n.count(1, "call_picture_lost"), 2);
+
+    // A node that said nothing takes no chunk from a stream.
+    let mut n = Net::new_reading(&names, &[true; 2], 1, &[true, false]);
+    n.connect(0, 1);
+    n.run(300);
+    let unit = vec![0u8; 200];
+    n.input(
+        1,
+        CoreIn::Unit {
+            link: LinkId(0),
+            bytes: &unit,
+            last: true,
+        },
+    );
+    assert_eq!(n.count(1, "call_picture_not_read"), 1);
+    assert!(n.nodes[1].frames.is_empty());
 }

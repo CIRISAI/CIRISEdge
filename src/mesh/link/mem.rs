@@ -90,6 +90,9 @@ struct State {
     dials_done: HashMap<Dest, u64>,
     /// Per node, the streams it has opened.
     streams_opened: HashMap<Dest, u64>,
+    /// The rank each of a node's newest streams has now, in the order they
+    /// were opened ([`MemNet::stream_ranks`]).
+    stream_ranks: HashMap<Dest, std::collections::VecDeque<Arc<std::sync::atomic::AtomicU8>>>,
 }
 
 struct Shared {
@@ -353,6 +356,23 @@ impl MemNet {
                 .collect()
         };
         lock(&self.shared.direct).darken(&ends);
+    }
+
+    /// The rank that each of the newest streams `destination` opened has now,
+    /// in the order they were opened. Rank changes nothing in this network;
+    /// a test reads here what the layer above asked for, and that a change of
+    /// rank reached a stream that was open.
+    #[must_use]
+    pub fn stream_ranks(&self, destination: [u8; 16]) -> Vec<u8> {
+        lock(&self.shared.state)
+            .stream_ranks
+            .get(&destination)
+            .map(|r| {
+                r.iter()
+                    .map(|a| a.load(std::sync::atomic::Ordering::Acquire))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The streams `destination` has opened, whatever became of them.

@@ -2716,6 +2716,9 @@ async fn node_a_start_waiting_for_the_store_is_dropped_by_suspend_and_not_starte
 #[path = "wire_witness_call_move.rs"]
 mod moves;
 
+#[path = "wire_witness_call_pictures.rs"]
+mod pictures;
+
 /// Whether `from` holds a media link to `to`.
 fn media_up(c: &Cast, from: usize, to: usize) -> bool {
     let table = c.meshes[from].sh.media.lock().unwrap();

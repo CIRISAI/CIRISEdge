@@ -29,7 +29,9 @@
 //!   that are authentic and in order, and the stream may still be cut short:
 //!   whoever uses a part needs its own proof that the whole arrived (a file
 //!   has its digest; a frame in a stream of frames is whole by its own
-//!   length and checked by itself; a picture uses nothing until `None`).
+//!   length and checked by itself; a chunk of a call's picture is signed by
+//!   its publisher and checked by itself, and its picture is whole by the
+//!   chunks' own count).
 //! - **S6. The carrier's word is not sealed.** That a stream was refused or
 //!   given up, and its code, come from the carrier. A stream opened again
 //!   after such a word may arrive twice: what it carries must be safe to
@@ -211,6 +213,17 @@ impl StreamPort {
     #[must_use]
     pub fn may_open(&self) -> bool {
         self.peer_reads() && self.is_ready()
+    }
+
+    /// This port for another kind of stream, which the peer says apart that
+    /// it reads (S2): the same link, gate and seal, and nothing said yet. A
+    /// peer that reads one kind has not said it reads another.
+    #[must_use]
+    pub fn apart(&self) -> Self {
+        Self {
+            peer_reads: Arc::new(AtomicBool::new(false)),
+            ..self.clone()
+        }
     }
 
     /// Open a stream whose own meta is `meta` (sealed here, S3). `options`
@@ -610,4 +623,4 @@ pub fn stream_endpoint(
 
 #[cfg(test)]
 #[path = "streams/tests.rs"]
-mod tests;
+pub(crate) mod tests;

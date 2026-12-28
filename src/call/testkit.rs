@@ -159,6 +159,7 @@ impl Path {
             wire_bytes: unit.wire_bytes(),
             deadline_ms: Some(unit.deadline_ms),
             lane: super::port::Lane::Datagram,
+            picture: None,
         };
         self.send_pace(now_ms, &pace)
     }

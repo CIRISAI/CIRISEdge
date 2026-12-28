@@ -262,6 +262,9 @@ pub struct SealedUnit {
     pub deadline_ms: u64,
     /// `header || inner ciphertext || trailer`, shared by every child link.
     pub bytes: Arc<[u8]>,
+    /// It is the last chunk of its frame: of one picture of one layer, or of a
+    /// sound.
+    pub last: bool,
 }
 
 impl SealedUnit {
@@ -713,6 +716,7 @@ impl Sender {
                 class,
                 deadline_ms: s.deadline_ms,
                 bytes: Arc::from(whole),
+                last: s.next == s.count,
             });
         }
         Ok(units)
@@ -745,6 +749,7 @@ impl Sender {
                 wire_bytes: unit.wire_bytes(),
                 deadline_ms: Some(unit.deadline_ms),
                 lane: Lane::Datagram,
+                picture: None,
             };
             match intake.offer(now_ms, pace) {
                 Offered::Queued => out.queued += 1,

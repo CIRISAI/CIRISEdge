@@ -19,7 +19,8 @@
 //!
 //! **Construction** in `Mesh::start`, after the pacer exists:
 //! 1. `let wire = CallWire::new(CallWireConfig { me, members, signer, clock })`.
-//! 2. `wire.set_pacer(pacer_handle.clone())` with the node's one `PacerHandle`.
+//! 2. `wire.set_pacer(pacer_handle.clone())` with the node's one `PacerHandle`,
+//!    and `wire.set_pictures(true)` where the node reads sealed streams.
 //! 3. In the node's `PaceSink` router: items of lane `Datagram` whose link is a call
 //!    link go to `wire.pace_sink()`; everything else goes where it went before.
 //!    Keep `Arc<CallWire>` in `Shared`.
@@ -27,7 +28,9 @@
 //! **Events the runtime must call** (all synchronous, none awaits):
 //! - `link_task`, when a link becomes `LinkState::Attributed` and is NOT shaped:
 //!   `wire.on_link_attributed(CallLinkInput { link, peer, link_id, frames_out,
-//!   media, media_in, seal, shaped })`. The fields come from `LinkUp` once the
+//!   media, media_in, seal, shaped, streams })`. `streams` is the link's
+//!   sealed-stream port with nothing said on it (`StreamPort::apart`), or
+//!   `None` where the link carries no streams. The fields come from `LinkUp` once the
 //!   runtime owner's branch adds `media: MediaPort`, `media_in:
 //!   mpsc::Receiver<MediaIn>` and the link's `SharedSeal`; `link_id` is
 //!   `LinkUp::link_id`. `media`'s gate must already be open (opened after
@@ -40,12 +43,15 @@
 //!   `wire.on_call_frame(link, &bytes)`.
 //! - a timer, every 2 s and on `MeshHandle::store_changed`:
 //!   `wire.retry_pending().await` (a call whose start waited for the store).
+//! - the link's stream reader, for a stream whose meta names a picture
+//!   ([`PictureKey::is_ours`]): `wire.on_picture_stream(link, stream)`.
 //!
 //! **`MeshHandle` methods** (each is the `CallWire` method of the same name):
 //! `join_call(JoinSpec) -> Result<JoinOutcome, CallWireError>` (async),
 //! `end_call()`, `leave_call(backgrounded)`, `publish_track(codecs, framing,
 //! kind) -> StreamId` (async), `unpublish_track(stream)`, `push_media(stream,
 //! MediaFrame)`, `subscribe_track(stream, cap)`, `unsubscribe_track(stream)`,
+//! `look_at_track(stream, on)`, `picture_times()`,
 //! `call_roster_changed(Roster)`,
 //! `set_call_attendees(Vec<PeerRef>)`, `set_call_relay(bool)`,
 //! `call_reach() -> Vec<PeerRef>` (async), `next_call_frame() ->
@@ -64,6 +70,30 @@
 //! **Not done here, the runtime owner's**: the per-link media endpoint
 //! (`media_endpoint(link, layer, seal)`), the select over `take_datagrams()` into
 //! `MediaSink::on_datagram`, opening the gate, and the pacer's `PaceSink` router.
+//!
+//! # Pictures as streams
+//!
+//! Sound goes as datagrams. A picture goes as one stream of the link for each
+//! picture, layer and child ([`pictures`], [`crate::call::picture`]), to an
+//! end that said in its `Carries` that it reads them so, and as datagrams to
+//! any other end; a tree holds both. The stream is sealed as every stream of
+//! the link is (`CIRIS-E1-LINK-STREAM-V1`), so its meta, which names the
+//! picture, and its chunks are read by the two ends of the link and by nobody
+//! between them.
+//!
+//! The rank a stream is opened at is said to this node's own link layer and is
+//! written nowhere: the base layer of the stream the far end's viewer looks at
+//! first, other base layers next, upper layers after them, files last. The far
+//! end says whom its viewer looks at on the link's sealed channel
+//! (`LooksAt`), to the end the stream comes from and to nobody else; the host
+//! says it with `look_at_track`. A node that passes a stream on ranks it by
+//! what its own child said, so a look travels one link and no further.
+//!
+//! A picture that is not whole by its deadline, or that a slow child leaves
+//! waiting behind [`crate::call::picture::PICTURES_WAITING`] newer ones of its
+//! layer, is given up; the reader is told by the stream's end, and a base
+//! layer lost so is asked for at once. [`CallWire::picture_times`] keeps how
+//! long each picture took from its capture until it was whole here.
 //!
 //! # The call group
 //!
@@ -106,7 +136,7 @@ use tokio::time::Instant;
 
 use crate::call::api::{
     Call, CallControlOut, CallDriver, CallError, Clock as CallClock, ControlSendError, LinkEvent,
-    MemberAsker, MemberReply, Ports, SharedMediaOut,
+    MemberAsker, MemberReply, Ports, SharedMediaOut, SharedPictureOut,
 };
 use crate::call::auth::{BindingSigner, CodecMap, Framing, MemberAnswer, StreamKind};
 use crate::call::core::{
@@ -118,6 +148,7 @@ use crate::call::group::{
 };
 use crate::call::inner::HopKey as CallHopKey;
 use crate::call::keys::GroupKeys;
+use crate::call::picture::{PictureKey, PICTURES_READING, REFUSED_FULL, REFUSED_NO_CALL};
 use crate::call::port::{
     HopCounter, Lane as CallLane, LinkId as CallLinkId, MediaOut, MediaSendError as CallMediaError,
     Offered, PaceIntake, PaceUnit,
@@ -133,6 +164,7 @@ use crate::mesh::gauge::{RefusalFeed, Scope, TelemetryEvent};
 use crate::mesh::link::{LinkHandle, PathKind};
 use crate::mesh::media::{MediaIn, MediaPort, MediaSendError, SharedSeal};
 use crate::mesh::pace::{Lane as PaceLane, PaceSink, PacerHandle, Queued};
+use crate::mesh::streams::{SealedIn, StreamPort, REFUSED_NO_READER};
 use crate::store_port::{PeerRef, PortError};
 
 /// Events the host may have waiting.
@@ -179,6 +211,9 @@ pub const OLD_EPOCH_FOR: Duration = Duration::from_secs(2);
 const EARLY_FRAMES: usize = 32;
 
 /// Refusal and drop tokens of this file. None carries a name or an address.
+#[path = "call_pictures.rs"]
+pub mod pictures;
+
 pub mod token {
     /// A second call while one is running.
     pub const ALREADY_IN_A_CALL: &str = "call_already_in_a_call";
@@ -531,6 +566,10 @@ pub struct CallLinkInput {
     pub seal: SharedSeal,
     /// The link is shaped. Calls ride unshaped links only.
     pub shaped: bool,
+    /// Opens sealed streams on the link, for the call's pictures; `None`
+    /// where the link has none or the node reads none. Nothing is said on it
+    /// yet: the far end of the leg says so in the call's own word.
+    pub streams: Option<StreamPort>,
     /// The path the link travels now.
     pub path: PathKind,
     /// Milliseconds from the media dial to this link coming up, if the runtime
@@ -657,6 +696,7 @@ impl PaceSink for CallPaceSink {
             wire_bytes: item.wire_bytes,
             deadline_ms,
             lane: CallLane::Datagram,
+            picture: None,
         });
     }
 
@@ -762,6 +802,10 @@ struct LinkRec {
     hop: HopCounter,
     up_ix: Option<MemberIx>,
     bound: Bound,
+    /// The link's way out for pictures as streams, where it has streams.
+    pictures: Option<Arc<pictures::PictureWriter>>,
+    /// Held by each picture of the link that is being read.
+    reading: Arc<tokio::sync::Semaphore>,
     tasks: Vec<JoinHandle<()>>,
     path: PathKind,
     dial_ms: Option<u64>,
@@ -936,6 +980,11 @@ struct Shared {
     /// Moves each time [`CallWire::roster_state`] can answer otherwise: a
     /// call starts or ends, its roster changes, or its attendees do.
     roster_moved: tokio::sync::watch::Sender<u64>,
+    /// This node reads a call's pictures as streams, and sends them so to an
+    /// end that says the same ([`CallWire::set_pictures`]).
+    pictures: std::sync::atomic::AtomicBool,
+    /// How long the pictures that came as streams took.
+    picture_times: Arc<pictures::PictureTimes>,
 }
 
 impl Shared {
@@ -995,6 +1044,8 @@ impl CallWire {
                 quiet: Mutex::new(crate::mesh::pressure::never_quiet()),
                 refusals: RefusalFeed::new(),
                 roster_moved: tokio::sync::watch::channel(0).0,
+                pictures: std::sync::atomic::AtomicBool::new(false),
+                picture_times: Arc::default(),
             }),
         }
     }
@@ -1060,6 +1111,71 @@ impl CallWire {
     #[must_use]
     pub fn roster_watch(&self) -> tokio::sync::watch::Receiver<u64> {
         self.shared.roster_moved.subscribe()
+    }
+
+    /// Whether this node reads a call's pictures as streams of a link
+    /// ([`crate::call::picture`]). Off until the runtime says so: it does
+    /// where the node reads streams at all. A call takes it as it starts.
+    pub fn set_pictures(&self, on: bool) {
+        self.shared
+            .pictures
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// How long the pictures that came as streams took, for a reader that
+    /// wants the longest of a span.
+    #[must_use]
+    pub fn picture_times(&self) -> Arc<pictures::PictureTimes> {
+        Arc::clone(&self.shared.picture_times)
+    }
+
+    /// A stream arrived on `link` whose meta says it is a picture's. It is
+    /// read in a task of its own, into the call the link is bound to. Where
+    /// no call is, the link reads as many as it may, or the meta names no
+    /// picture, the stream is refused by name and the link lives on.
+    pub fn on_picture_stream(&self, link: LinkHandle, stream: SealedIn) {
+        use std::sync::atomic::Ordering;
+        if !self.shared.pictures.load(Ordering::Relaxed) {
+            self.shared.refuse(pictures::TOKEN_IN_NO_CALL);
+            stream.refuse(REFUSED_NO_READER);
+            return;
+        }
+        let Some(key) = PictureKey::from_meta(stream.meta()) else {
+            self.shared.refuse(pictures::TOKEN_IN_OTHER);
+            stream.refuse(crate::call::picture::REFUSED_OTHER);
+            return;
+        };
+        let held = {
+            let g = lock(&self.shared.state);
+            g.links.get(&link).and_then(|rec| {
+                let call = lock(&rec.bound).clone()?;
+                Some((call, Arc::clone(&rec.reading).try_acquire_owned()))
+            })
+        };
+        let Some((call, permit)) = held else {
+            self.shared.refuse(pictures::TOKEN_IN_NO_CALL);
+            stream.refuse(REFUSED_NO_CALL);
+            return;
+        };
+        let Ok(permit) = permit else {
+            self.shared.refuse(pictures::TOKEN_IN_FULL);
+            stream.refuse(REFUSED_FULL);
+            return;
+        };
+        let shared = Arc::downgrade(&self.shared);
+        let ctx = pictures::ReadCtx {
+            call,
+            link: CallLinkId(link.0),
+            clock: Arc::clone(&self.shared.cfg.clock),
+            times: Arc::clone(&self.shared.picture_times),
+            count: Arc::new(move |token| {
+                if let Some(s) = shared.upgrade() {
+                    s.bump(token);
+                }
+            }),
+            permit,
+        };
+        tokio::spawn(pictures::read_picture(stream, key, ctx));
     }
 
     /// The node's one pacer, once it exists.
@@ -1294,6 +1410,10 @@ impl CallWire {
             attendees: spec.attendees.clone(),
             relay: spec.relay,
             layers: spec.layers,
+            pictures: self
+                .shared
+                .pictures
+                .load(std::sync::atomic::Ordering::Relaxed),
         };
         let (attendees_now, room_now) = (spec.attendees.clone(), spec.room.clone());
         let asker_roster = Arc::new(Mutex::new(spec.roster.clone()));
@@ -1541,9 +1661,34 @@ impl CallWire {
             media_in,
             seal,
             shaped: _,
+            streams,
             path,
             dial_ms,
         } = input;
+        let bound = Bound::default();
+        // The leg's writer of pictures, where the link has streams and this
+        // node uses them. It opens nothing until the far end says it reads
+        // them.
+        let reads = self
+            .shared
+            .pictures
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let pictures = streams.filter(|_| reads).map(|port| {
+            let (to, shared) = (Arc::clone(&bound), Arc::downgrade(&self.shared));
+            pictures::PictureWriter::start(
+                port,
+                Arc::new(move |end, bytes| {
+                    if let Some(call) = lock(&to).clone() {
+                        call.picture_ended(end, bytes);
+                    }
+                }),
+                Arc::new(move |token| {
+                    if let Some(s) = shared.upgrade() {
+                        s.bump(token);
+                    }
+                }),
+            )
+        });
         lock(&self.shared.state).links.insert(
             link,
             LinkRec {
@@ -1555,7 +1700,9 @@ impl CallWire {
                 seal,
                 hop: HopCounter::default(),
                 up_ix: None,
-                bound: Bound::default(),
+                bound,
+                pictures,
+                reading: Arc::new(tokio::sync::Semaphore::new(PICTURES_READING)),
                 tasks: Vec::new(),
                 path,
                 dial_ms,
@@ -1973,6 +2120,7 @@ impl CallWire {
                 .map(|k| CallHopKey::from_bytes(*k.as_bytes())),
         );
         let out: SharedMediaOut = Arc::new(MediaAdapter(rec.media.clone()));
+        let pictures = rec.pictures.clone().map(|p| p as SharedPictureOut);
         let up = LinkEvent::Up {
             m: ix,
             link: id,
@@ -1981,6 +2129,7 @@ impl CallWire {
             link_id: rec.link_id,
             tx_counter: rec.hop.clone(),
             out,
+            pictures,
             path: leg_path(rec.path),
             opened_ms: rec.dial_ms,
         };
@@ -2190,6 +2339,19 @@ impl CallWire {
     ) -> Result<(), CallWireError> {
         self.need_call()?
             .subscribe(stream, cap)
+            .map_err(CallWireError::Call)
+    }
+
+    /// The viewer looks at `stream`, or no longer does. Where the stream's
+    /// pictures come as streams of a link, the end they come from sends its
+    /// base layer before the base layers of the others. That end is told on
+    /// the link's sealed channel, and nobody else is.
+    ///
+    /// # Errors
+    /// [`CallWireError`].
+    pub fn look_at_track(&self, stream: StreamId, on: bool) -> Result<(), CallWireError> {
+        self.need_call()?
+            .look_at(stream, on)
             .map_err(CallWireError::Call)
     }
 

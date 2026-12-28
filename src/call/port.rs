@@ -104,6 +104,10 @@ pub struct PaceUnit {
     pub deadline_ms: Option<u64>,
     /// The lane.
     pub lane: Lane,
+    /// What it says of its picture, where it may go as a stream
+    /// ([`super::picture`]). `None`: it goes as a datagram, whatever the link
+    /// takes.
+    pub picture: Option<super::picture::PictureMark>,
 }
 
 /// What the pacer did with an offered unit.
@@ -462,6 +466,7 @@ mod tests {
             bytes: Arc::from(b),
             deadline_ms: deadline,
             lane: Lane::Datagram,
+            picture: None,
         }
     }
 

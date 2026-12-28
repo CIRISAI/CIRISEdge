@@ -41,7 +41,7 @@ use super::parts::{self, Datagram, Heard};
 use super::port::LinkId;
 use super::send::{class_of, deadline_after};
 use super::types::{Class, CodecClass, LayerPolicy, MemberIx, ReceivedFrame, StreamId};
-use super::wire::{parse_chunk, HEADER_LEN};
+use super::wire::{parse_chunk, ChunkHeader, WireError, HEADER_LEN};
 use crate::store_port::PeerRef;
 
 /// Links a call receives on.
@@ -511,6 +511,9 @@ pub enum RecvOut {
         deadline_ms: u64,
         /// Datagrams the link lost just before it.
         hop_lost: u64,
+        /// It came as a chunk of a picture's stream ([`super::picture`]): whether
+        /// it is the picture's last. `None`: it came as a datagram.
+        picture: Option<bool>,
     },
     /// A picture of this stream is missing that others are made from: only a
     /// keyframe helps.
@@ -1225,7 +1228,84 @@ impl ReceiveStage {
         rx.stats.opened += 1;
         // The chunk as the sender handed it to its hop: header, inner, trailer.
         rx.stats.bytes += u64::try_from(HEADER_LEN + opened.len()).unwrap_or(u64::MAX);
-        let h = chunk.header;
+        let (h, header_bytes) = (chunk.header, *chunk.header_bytes);
+        self.opened(
+            now_ms,
+            link,
+            peer,
+            &h,
+            &header_bytes,
+            &opened,
+            lost,
+            None,
+            ctx,
+            out,
+        );
+    }
+
+    /// Take one chunk of a picture that came as a stream of `link`
+    /// ([`super::picture`]): `header || inner ciphertext || trailer`, as the
+    /// hop seal of a datagram would have given it. The stream's seal stood in
+    /// for that one, and a stream has neither gaps nor an order to keep, so
+    /// this starts at the header. `last`: the stream marked it as its last.
+    pub fn on_unit(
+        &mut self,
+        now_ms: u64,
+        link: LinkId,
+        unit: &[u8],
+        last: bool,
+        ctx: &mut Ctx<'_>,
+        out: &mut Vec<RecvOut>,
+    ) {
+        let Some(rx) = self.links.get_mut(&link) else {
+            self.bump("call_link_unknown");
+            return;
+        };
+        let peer = rx.peer;
+        let chunk = match parse_chunk(unit) {
+            Ok(c) => c,
+            Err(e) => {
+                self.bump(e.token());
+                return;
+            }
+        };
+        if chunk.sealed.len() < super::wire::MIN_OPENED_LEN {
+            self.bump(WireError::ChunkTooShort.token());
+            return;
+        }
+        rx.stats.opened += 1;
+        rx.stats.bytes += u64::try_from(unit.len()).unwrap_or(u64::MAX);
+        let (h, header_bytes) = (chunk.header, *chunk.header_bytes);
+        self.opened(
+            now_ms,
+            link,
+            peer,
+            &h,
+            &header_bytes,
+            chunk.sealed,
+            0,
+            Some(last),
+            ctx,
+            out,
+        );
+    }
+
+    /// A chunk whose way here was opened: by the hop seal of its datagram, or
+    /// by the seal of its picture's stream.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // the stages, in order, in one place
+    fn opened(
+        &mut self,
+        now_ms: u64,
+        link: LinkId,
+        peer: MemberIx,
+        h: &ChunkHeader,
+        header_bytes: &[u8; HEADER_LEN],
+        opened: &[u8],
+        lost: u64,
+        picture: Option<bool>,
+        ctx: &mut Ctx<'_>,
+        out: &mut Vec<RecvOut>,
+    ) {
         // Stage 3: the bound key, and who may send this chunk.
         let Some(bound) = ctx.bindings.bound(h.stream, h.epoch) else {
             self.bump("av_chunk_unbound");
@@ -1238,7 +1318,7 @@ impl ReceiveStage {
             return;
         }
         // Stage 4: the trailer.
-        let verdict = match ctx.bindings.check(&h, &opened) {
+        let verdict = match ctx.bindings.check(h, opened) {
             Ok(v) => v,
             Err(e) => {
                 self.bump(e.token());
@@ -1263,8 +1343,8 @@ impl ReceiveStage {
         let until = now_ms.saturating_add(u64::try_from(most - age).unwrap_or(0).min(budget));
         if self.emit_verified {
             let mut unit = Vec::with_capacity(HEADER_LEN + opened.len());
-            unit.extend_from_slice(chunk.header_bytes);
-            unit.extend_from_slice(&opened);
+            unit.extend_from_slice(header_bytes);
+            unit.extend_from_slice(opened);
             out.push(RecvOut::Verified {
                 from: peer,
                 stream: h.stream,
@@ -1277,6 +1357,7 @@ impl ReceiveStage {
                 class,
                 deadline_ms: until,
                 hop_lost: lost,
+                picture,
             });
         }
         if age > most {
@@ -1298,8 +1379,8 @@ impl ReceiveStage {
         let deliver = route.deliver;
         if !to.is_empty() {
             let mut unit = Vec::with_capacity(HEADER_LEN + opened.len());
-            unit.extend_from_slice(chunk.header_bytes);
-            unit.extend_from_slice(&opened);
+            unit.extend_from_slice(header_bytes);
+            unit.extend_from_slice(opened);
             self.bump("call_chunk_forwarded");
             out.push(RecvOut::Forward {
                 to,
@@ -1316,7 +1397,7 @@ impl ReceiveStage {
             self.bump("call_publisher_unnamed");
             return;
         };
-        let Some((ct, _)) = super::wire::split_opened(&opened) else {
+        let Some((ct, _)) = super::wire::split_opened(opened) else {
             return;
         };
         let opened_inner = match open_chunk(ctx.keys, h.stream, h.epoch, h.seq, ct) {

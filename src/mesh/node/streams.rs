@@ -175,6 +175,14 @@ impl StreamHub {
         port.may_open().then(|| port.clone())
     }
 
+    /// The port of `link` for a kind of stream the peer says apart that it
+    /// reads (a call's pictures, said in the call's own word): nothing is
+    /// said on it yet.
+    fn port_apart(&self, link: LinkHandle) -> Option<StreamPort> {
+        let g = self.book();
+        g.ports.get(&link).map(|(_, port)| port.apart())
+    }
+
     fn link_up(&self, link: LinkHandle, peer: PeerRef, port: StreamPort) {
         let mut g = self.book();
         if g.said.contains_key(&peer) {
@@ -207,6 +215,21 @@ impl Shared {
             return None;
         }
         self.streams.port_of(link)
+    }
+
+    /// The port a call opens its pictures' streams on, for an attributed
+    /// link that is not shaped. The far end of the leg says in its own word
+    /// whether it reads them; until then the port opens nothing.
+    pub(super) fn call_stream_port(&self, link: LinkHandle) -> Option<StreamPort> {
+        let shaped = self
+            .shaped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&link);
+        if shaped {
+            return None;
+        }
+        self.streams.port_apart(link)
     }
 }
 
@@ -404,6 +427,15 @@ async fn read_stream(
 ) {
     if let Some((tag, offset, total)) = parse_piece_stream_meta(stream.meta()) {
         read_pieces(sh, link, peer, stream, tag, offset, total).await;
+    } else if crate::call::picture::PictureKey::is_ours(stream.meta()) {
+        // A picture of a call: the call wire reads it, in a task of its own,
+        // or refuses it by name.
+        if let Some(call) = sh.call.get() {
+            call.on_picture_stream(link, stream);
+        } else {
+            sh.rec.refused(TOKEN_UNKNOWN_KIND, Scope::Link(link));
+            stream.refuse(REFUSED_NO_READER);
+        }
     } else if stream.meta() == FRAME_STREAM_META {
         read_frames(sh, link, stream, frames).await;
     } else {

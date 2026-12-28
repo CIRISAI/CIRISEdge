@@ -40,6 +40,7 @@ use super::core::{
 };
 use super::inner::{HopKey, LINK_ID_LEN};
 use super::keys::CallKeys;
+use super::picture::{PictureEnd, PictureKey, PictureOut, PictureUnit};
 use super::port::{
     require_base_mtu, HopCounter, HopLink, HopSent, LinkId, MediaOut, Offered, PaceIntake, PaceUnit,
 };
@@ -142,6 +143,8 @@ impl Clock for SystemClock {
 
 /// A shareable media link.
 pub type SharedMediaOut = Arc<dyn MediaOut + Send + Sync>;
+/// A link's way out for pictures that go as streams.
+pub type SharedPictureOut = Arc<dyn PictureOut>;
 
 /// What the driver is built on.
 pub struct Ports {
@@ -177,6 +180,9 @@ pub enum LinkEvent {
         tx_counter: HopCounter,
         /// The link's way out for media.
         out: SharedMediaOut,
+        /// The link's way out for pictures as streams, where the link layer
+        /// has streams and this node uses them.
+        pictures: Option<SharedPictureOut>,
         /// The path the link travels.
         path: LegPath,
         /// How long the media link took to open from its dial, if the runtime
@@ -241,6 +247,19 @@ enum Cmd {
     Control {
         from: MemberIx,
         bytes: Vec<u8>,
+    },
+    Unit {
+        link: LinkId,
+        bytes: Vec<u8>,
+        last: bool,
+    },
+    PictureLost {
+        stream: StreamId,
+        base: bool,
+    },
+    PictureEnded {
+        end: PictureEnd,
+        bytes: u64,
     },
     Member {
         publisher: PeerRef,
@@ -405,6 +424,7 @@ impl Call {
             events: etx,
             shared,
             out_links: HashMap::new(),
+            picture_links: HashMap::new(),
             held: HashMap::new(),
             left: VecDeque::new(),
             between: VecDeque::new(),
@@ -449,6 +469,13 @@ impl Call {
     /// Take another member's stream, at most `cap`.
     pub fn subscribe(&self, stream: StreamId, cap: Option<LayerPolicy>) -> Result<(), CallError> {
         self.send(Cmd::Host(HostCmd::Subscribe { stream, cap }))
+    }
+
+    /// The viewer looks at `stream`, or no longer does. The end the stream
+    /// comes from then sends its base layer before the base layers of the
+    /// others, where it sends pictures as streams; nobody else is told.
+    pub fn look_at(&self, stream: StreamId, on: bool) -> Result<(), CallError> {
+        self.send(Cmd::Host(HostCmd::LookAt { stream, on }))
     }
 
     /// Stop handing a stream to the host.
@@ -544,6 +571,31 @@ impl Call {
             .is_err()
         {
             self.shared.bump("call_input_shed_control");
+        }
+    }
+
+    /// A chunk of a picture arrived as a stream of `link`
+    /// ([`super::picture`]). Never waits: a full queue drops it, and the picture
+    /// it is of stays incomplete.
+    pub fn on_unit(&self, link: LinkId, bytes: Vec<u8>, last: bool) {
+        if self.tx.try_send(Cmd::Unit { link, bytes, last }).is_err() {
+            self.shared.bump("call_input_shed_unit");
+        }
+    }
+
+    /// A picture that came as a stream was given up before it was whole.
+    /// `base`: it is of the base layer.
+    pub fn on_picture_lost(&self, stream: StreamId, base: bool) {
+        if self.tx.try_send(Cmd::PictureLost { stream, base }).is_err() {
+            self.shared.bump("call_input_shed_unit");
+        }
+    }
+
+    /// What became of a picture that went out as a stream, and the bytes of
+    /// it that were handed over.
+    pub fn picture_ended(&self, end: PictureEnd, bytes: u64) {
+        if self.tx.try_send(Cmd::PictureEnded { end, bytes }).is_err() {
+            self.shared.bump("call_input_shed_released");
         }
     }
 
@@ -776,6 +828,8 @@ pub struct CallDriver {
     events: mpsc::Sender<TimedEvent>,
     shared: Arc<Shared>,
     out_links: HashMap<LinkId, (HopLink, SharedMediaOut)>,
+    /// The links that have a way out for pictures as streams.
+    picture_links: HashMap<LinkId, SharedPictureOut>,
     /// Pieces of pictures that wait for room on their link.
     held: HashMap<LinkId, Held>,
     /// Links that are gone, and whose they were: units still come for them.
@@ -1193,6 +1247,7 @@ impl CallDriver {
                 link_id,
                 tx_counter,
                 out,
+                pictures,
                 path,
                 opened_ms,
             }) => {
@@ -1201,6 +1256,10 @@ impl CallDriver {
                     self.shared.bump(e.token());
                     return;
                 }
+                match pictures {
+                    Some(p) => self.picture_links.insert(link, p),
+                    None => self.picture_links.remove(&link),
+                };
                 self.out_links.insert(
                     link,
                     (HopLink::on_counter(tx_key, link_id, tx_counter), out),
@@ -1246,6 +1305,7 @@ impl CallDriver {
                     self.links.remove(&m);
                 }
                 self.out_links.remove(&link);
+                self.picture_links.remove(&link);
                 if let Some(m) = self.link_member.remove(&link) {
                     if self.left.len() >= MAX_BETWEEN {
                         self.left.pop_front();
@@ -1263,6 +1323,20 @@ impl CallDriver {
                 from,
                 bytes: &bytes,
             }),
+            Cmd::Unit { link, bytes, last } => self.step(CoreIn::Unit {
+                link,
+                bytes: &bytes,
+                last,
+            }),
+            Cmd::PictureLost { stream, base } => {
+                self.step(CoreIn::PictureLost { stream, base });
+            }
+            // The link layer's word, where a datagram has none: a picture the
+            // far end has whole was delivered, one given up was not.
+            Cmd::PictureEnded { end, bytes } => match end {
+                PictureEnd::Whole => self.step(CoreIn::EgressDelivered { bytes }),
+                PictureEnd::GivenUp => self.step(CoreIn::EgressDropped { bytes }),
+            },
             Cmd::Member { publisher, answer } => self.step(CoreIn::Member { publisher, answer }),
             Cmd::Roster(r) => {
                 // The driver's tables are keyed by member index; when the
@@ -1460,9 +1534,65 @@ impl CallDriver {
         }
     }
 
+    /// Whether `unit` is a chunk of a picture that goes out as a stream: the
+    /// core marked it, and its link has streams and is ready for one now. Any
+    /// other goes to the pacer and out as datagrams, as before.
+    fn goes_as_stream(&self, unit: &PaceUnit) -> bool {
+        unit.picture.is_some()
+            && self
+                .picture_links
+                .get(&unit.link)
+                .is_some_and(|p| p.ready())
+    }
+
+    /// Hand a chunk of a picture to its link's streams. It passes by the
+    /// pacer and the budget: the link layer paces a stream by what its path
+    /// takes, and orders it by its rank.
+    fn offer_picture(&mut self, now: u64, unit: &PaceUnit) {
+        let (Some(mark), Some(key), Some(deadline_ms)) = (
+            unit.picture,
+            PictureKey::of_unit(&unit.bytes),
+            unit.deadline_ms,
+        ) else {
+            self.shared.bump("call_unit_malformed");
+            return;
+        };
+        let bytes = u64::try_from(unit.wire_bytes).unwrap_or(u64::MAX);
+        let plain = u64::try_from(unit.bytes.len()).unwrap_or(u64::MAX);
+        let taken = self.picture_links.get(&unit.link).is_some_and(|p| {
+            p.offer(
+                now,
+                PictureUnit {
+                    key,
+                    bytes: Arc::clone(&unit.bytes),
+                    mark,
+                    deadline_ms,
+                    wire_bytes: unit.wire_bytes,
+                },
+            )
+        });
+        let Some(m) = self.member_on(unit.link) else {
+            return;
+        };
+        if taken {
+            self.shared.bump("call_picture_chunk_out");
+            self.step(CoreIn::EgressSent {
+                to: m,
+                bytes,
+                plain,
+            });
+        } else {
+            self.shared.bump("call_picture_chunk_not_taken");
+            self.step(CoreIn::EgressDropped { bytes });
+        }
+    }
+
     fn exec(&mut self, now: u64, outs: Vec<CoreOut>) {
         for o in outs {
             match o {
+                CoreOut::Pace(unit) if self.goes_as_stream(&unit) => {
+                    self.offer_picture(now, &unit);
+                }
                 CoreOut::Pace(mut unit) => {
                     if let Some((hop, out)) = self.out_links.get(&unit.link) {
                         unit.wire_bytes = hop.wire_bytes(&unit, || out.mtu());
@@ -1511,6 +1641,11 @@ impl CallDriver {
                 CoreOut::UseParts { link } => {
                     if let Some((hop, _)) = self.out_links.get_mut(&link) {
                         hop.use_parts();
+                    }
+                }
+                CoreOut::UsePictures { link } => {
+                    if let Some(p) = self.picture_links.get(&link) {
+                        p.peer_reads();
                     }
                 }
                 CoreOut::Ask { link, bytes } => {
