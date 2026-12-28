@@ -120,6 +120,7 @@
 //! dialler's destination from it, since `Up` at the responder may carry none.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ciris_crypto::transit::FRAMING_MAGIC;
@@ -376,12 +377,49 @@ pub struct NodeIdentity {
     /// record(s), roster rows, then every statement of its route row. The
     /// caller reads them from the store; the session never builds a row.
     pub hello: Vec<(RowId, Arc<[u8]>)>,
-    /// True for an announced node: its dialled end sends the hello set as a
-    /// plain `Hello` to anyone who opens a link. False for an unannounced
-    /// node: it sends none, so only a dialler that already holds its route
-    /// can key, and it sends the hello set sealed once the peer is
-    /// attributed, so the peer can refresh.
-    pub plain_hello: bool,
+    /// An announced node's dialled end sends the hello set as a plain `Hello` to
+    /// anyone who opens a link. An unannounced node sends none, so only a dialler
+    /// that already holds its route can key, and it sends the hello set sealed once
+    /// the peer is attributed, so the peer can refresh.
+    pub announced: Arc<Announced>,
+}
+
+/// Whether a node is announced. It can change while the node runs: its owner may say so
+/// after the start ([`super::node::MeshHandle::set_announced`]).
+#[derive(Debug)]
+pub struct Announced {
+    now: AtomicBool,
+    ever: AtomicBool,
+}
+
+impl Announced {
+    /// As the node starts.
+    #[must_use]
+    pub fn new(announced: bool) -> Arc<Self> {
+        Arc::new(Self {
+            now: AtomicBool::new(announced),
+            ever: AtomicBool::new(announced),
+        })
+    }
+
+    /// Whether it is now.
+    #[must_use]
+    pub fn is(&self) -> bool {
+        self.now.load(Ordering::Relaxed)
+    }
+
+    /// Whether it was at any time since the start: who got its route then can still
+    /// open a link.
+    #[must_use]
+    pub fn ever(&self) -> bool {
+        self.ever.load(Ordering::Relaxed)
+    }
+
+    /// From now on.
+    pub fn set(&self, announced: bool) {
+        self.now.store(announced, Ordering::Relaxed);
+        self.ever.fetch_or(announced, Ordering::Relaxed);
+    }
 }
 
 impl std::fmt::Debug for NodeIdentity {
@@ -1083,7 +1121,7 @@ impl LinkSession {
         let mut out = Vec::new();
         if !initiator {
             self.state = LinkState::Handshaking;
-            if self.node.plain_hello {
+            if self.node.announced.is() {
                 // The first frame the dialler sees: the hello set.
                 match self.hello_bytes() {
                     Ok(b) => out.push(SessionAction::SendRaw(b)),
@@ -1447,7 +1485,7 @@ impl LinkSession {
     /// An unannounced node sends its hello set sealed, once, as soon as the
     /// link is keyed.
     fn unannounced_hello(&mut self, out: &mut Vec<SessionAction>) {
-        if !self.node.plain_hello && !self.hello_sent_sealed {
+        if !self.node.announced.is() && !self.hello_sent_sealed {
             self.hello_sent_sealed = true;
             if let Err(e) = self.sealed_hello(out) {
                 *out = e;

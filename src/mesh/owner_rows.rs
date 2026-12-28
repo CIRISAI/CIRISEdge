@@ -18,6 +18,11 @@
 //! "reachable ... by whoever holds a code". A node never asks a link it
 //! dialled itself, so a seat a node connects to is never served.
 //!
+//! An ANNOUNCED node is reached by anyone who heard of it, code or not. Where its
+//! binding is not public it serves only who shows that it knows the person
+//! ([`Knows`]), the person's own nodes, and whom the person added or accepted. Any
+//! other hears what a node without an owner says.
+//!
 //! **Asked:** by the dialling end of a `user`-code dial once the link is
 //! attributed, and admitted through the code dial's owner check
 //! (`StorePort::admit_contact_owner`, which refuses a record or binding that
@@ -72,6 +77,39 @@ pub const REFUSED_PUT_BACK: &str = "owner_rows_put_back";
 pub const REFUSED_NONE: &str = "owner_rows_none";
 /// See [`TOKEN_UNAVAILABLE`].
 pub const REFUSED_UNAVAILABLE: &str = "owner_rows_unavailable";
+
+/// Count: a node that anyone can reach did not say whose it is, to one who did not show
+/// that it knows. The answer is that of a node without an owner.
+pub const TOKEN_WITHHELD: &str = "mesh_owner_rows_withheld";
+
+/// Shows that the asker knows the person whose node it asks, without naming them to a node
+/// that is another's. Who has a contact code of a person knows them; who merely has a
+/// node's address does not, and is not told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Knows {
+    /// Drawn anew for each ask.
+    pub nonce: [u8; 16],
+    /// SHA-256 over the nonce, the asker, the asked node and the person.
+    pub proof: [u8; 32],
+}
+
+impl Knows {
+    /// `asker` asks `node` for the rows of `person`: the 32 bytes of each one's identity.
+    #[must_use]
+    pub fn of(nonce: [u8; 16], asker: &[u8; 32], node: &[u8; 32], person: &[u8; 32]) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"ciris/owner-rows/knows/v1");
+        h.update(nonce);
+        for part in [asker, node, person] {
+            h.update(part);
+        }
+        Self {
+            nonce,
+            proof: h.finalize().into(),
+        }
+    }
+}
 
 /// Encode a node's owner rows (a request's payload or an answer):
 /// `[key_record, [binding voice, ...], [occurrence voice, ...]]`.
@@ -132,8 +170,9 @@ pub const TOKEN_BAD_PART: &str = "mesh_owner_rows_bad_part";
 /// What one OWNER_ROWS request asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ask {
-    /// Part `i` of the dialled node's owner rows.
-    Get(usize),
+    /// Part `i` of the dialled node's owner rows. A node of a release before 47.10.1 knows
+    /// the ask without [`Knows`] alone, and refuses the other as malformed.
+    Get(usize, Option<Knows>),
     /// Part `i` of `n` of the dialler's own owner rows.
     Put {
         /// This part's index.
@@ -158,7 +197,13 @@ pub fn parts(encoded: &[u8]) -> Option<Vec<Vec<u8>>> {
 pub fn encode_ask(ask: &Ask) -> Vec<u8> {
     let u = |x: usize| Value::Uint(x as u64);
     cde::encode(&match ask {
-        Ask::Get(i) => Value::Array(vec![u(0), u(*i)]),
+        Ask::Get(i, None) => Value::Array(vec![u(0), u(*i)]),
+        Ask::Get(i, Some(k)) => Value::Array(vec![
+            u(0),
+            u(*i),
+            Value::Bytes(k.nonce.to_vec()),
+            Value::Bytes(k.proof.to_vec()),
+        ]),
         Ask::Put { i, n, bytes } => {
             Value::Array(vec![u(1), u(*i), u(*n), Value::Bytes(bytes.clone())])
         }
@@ -170,7 +215,7 @@ pub fn encode_ask(ask: &Ask) -> Vec<u8> {
 #[must_use]
 pub fn decode_ask(payload: &[u8]) -> Option<Ask> {
     if payload.is_empty() {
-        return Some(Ask::Get(0));
+        return Some(Ask::Get(0, None));
     }
     let Value::Array(items) = cde::decode(payload).ok()? else {
         return None;
@@ -186,7 +231,14 @@ pub fn decode_ask(payload: &[u8]) -> Option<Ask> {
         _ => None,
     };
     match items.as_slice() {
-        [Value::Uint(0), at] => Some(Ask::Get(index(at)?)),
+        [Value::Uint(0), at] => Some(Ask::Get(index(at)?, None)),
+        [Value::Uint(0), at, Value::Bytes(nonce), Value::Bytes(proof)] => {
+            let knows = Knows {
+                nonce: nonce.as_slice().try_into().ok()?,
+                proof: proof.as_slice().try_into().ok()?,
+            };
+            Some(Ask::Get(index(at)?, Some(knows)))
+        }
         [Value::Uint(1), at, total, Value::Bytes(part)] => {
             let (at, total) = (index(at)?, count(total)?);
             (at < total && part.len() <= PART_BYTES).then(|| Ask::Put {
@@ -279,9 +331,11 @@ mod tests {
             joined.extend(b);
         }
         assert_eq!(joined, enc);
-        assert_eq!(decode_ask(&[]), Some(Ask::Get(0)));
+        assert_eq!(decode_ask(&[]), Some(Ask::Get(0, None)));
+        let ask = Ask::Get(3, Some(Knows::of([1; 16], &[2; 32], &[3; 32], &[4; 32])));
+        assert_eq!(decode_ask(&encode_ask(&ask)), Some(ask));
         assert_eq!(
-            decode_ask(&encode_ask(&Ask::Get(MAX_PARTS))),
+            decode_ask(&encode_ask(&Ask::Get(MAX_PARTS, None))),
             None,
             "index out of bounds"
         );

@@ -289,6 +289,8 @@ pub struct CodeDialNotice {
 struct CodeDial {
     anchor: DialAnchor,
     kind: Option<ContactKind>,
+    /// The person the code names.
+    person: Option<PeerRef>,
     status: CodeDialStatus,
     wake_ms: Option<u64>,
     closed: Option<(&'static str, u64)>,
@@ -299,6 +301,8 @@ struct CodeDial {
     /// runtime says so again: the same peer is the same answer, another peer
     /// closes.
     keyed: Option<PeerRef>,
+    /// The rows of the person came, and the check of them took them.
+    owner_known: bool,
 }
 
 #[derive(Default)]
@@ -313,7 +317,7 @@ struct State {
     hint_counts: BTreeMap<&'static str, u64>,
     /// Code-dial links closed lately, so a fold reported after the close is
     /// still told to the host. Bounded by [`MAX_NOTICES`].
-    gone: VecDeque<LinkHandle>,
+    gone: VecDeque<(LinkHandle, CodeDial)>,
 }
 
 /// The code dials of one node.
@@ -472,27 +476,36 @@ impl CodeAnchors {
     /// The link is gone: forget it.
     pub fn on_closed(&self, link: LinkHandle) {
         let mut st = lock(&self.state);
-        if st.dials.remove(&link).is_some() {
+        if let Some(d) = st.dials.remove(&link) {
             if st.gone.len() >= MAX_NOTICES {
                 st.gone.pop_front();
             }
-            st.gone.push_back(link);
+            st.gone.push_back((link, d));
         }
     }
 
     /// The link of a code dial (open, or closed lately) was folded into `by`,
     /// a live link to the same peer: tell the host, once. A link that was not
-    /// a code dial is not told.
-    pub fn on_superseded(&self, link: LinkHandle, by: LinkHandle) {
+    /// a code dial is not told. True where the owner check of a `user` code was
+    /// still to be made: it is to be made on `by`, which stands for the dial now.
+    pub fn on_superseded(&self, link: LinkHandle, by: LinkHandle) -> bool {
         let mut st = lock(&self.state);
-        let open = st.dials.remove(&link).is_some();
-        let was = st.gone.iter().position(|l| *l == link);
-        if let Some(i) = was {
-            st.gone.remove(i);
+        let open = st.dials.remove(&link);
+        let was = st.gone.iter().position(|(l, _)| *l == link);
+        let was = was.and_then(|i| st.gone.remove(i)).map(|(_, d)| d);
+        let Some(d) = open.or(was) else {
+            return false;
+        };
+        st.notify(Some(link), CodeDialStatus::Superseded { by });
+        let goes_on = d.kind == Some(ContactKind::User)
+            && d.closed.is_none()
+            && d.keyed.is_some()
+            && !d.owner_known
+            && !st.dials.contains_key(&by);
+        if goes_on {
+            st.dials.insert(by, d);
         }
-        if open || was.is_some() {
-            st.notify(Some(link), CodeDialStatus::Superseded { by });
-        }
+        goes_on
     }
 
     /// Dial a contact code.
@@ -590,11 +603,13 @@ impl CodeAnchors {
                     self.cfg.owner_wait_ms,
                 ),
                 kind: hints.kind,
+                person: hints.identity,
                 status: CodeDialStatus::Dialling,
                 wake_ms: None,
                 closed: None,
                 hello_seen: false,
                 keyed: None,
+                owner_known: false,
             },
         );
         st.notify(Some(link), CodeDialStatus::Dialling);
@@ -703,6 +718,11 @@ impl CodeAnchors {
             .is_some_and(|d| d.closed.is_none() && d.kind == Some(ContactKind::User))
     }
 
+    /// The person whose code `link` was dialled by.
+    pub fn person_of(&self, link: LinkHandle) -> Option<PeerRef> {
+        lock(&self.state).dials.get(&link)?.person.clone()
+    }
+
     /// The owner rows of a keyed, attributed code dial arrived.
     pub async fn on_owner_rows(
         &self,
@@ -725,7 +745,14 @@ impl CodeAnchors {
             }
             d.anchor.begin_post_seal(now_ms, owner_key_record, binding)
         };
-        self.drive(store, link, first, now_ms).await
+        let v = self.drive(store, link, first, now_ms).await;
+        if let (false, Some(d)) = (
+            matches!(v, Verdict::Close { .. }),
+            lock(&self.state).dials.get_mut(&link),
+        ) {
+            d.owner_known = true;
+        }
+        v
     }
 
     /// More rows arrived or the store moved: ask again for every held dial.

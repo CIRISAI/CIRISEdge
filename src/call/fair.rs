@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 
 use super::types::{MemberIx, StreamId};
+use crate::mesh::budget::{LineReading, LINE_FULL_MS};
 
 /// What goes out is counted over at least this long (ms).
 pub const COUNTED_OVER_MS: u64 = 1_000;
@@ -32,6 +33,9 @@ pub const RISES_AFTER_MS: u64 = 5_000;
 /// no longer ago than [`BACK_FOR_MS`]. Somebody else's try on the same line is over then.
 const BACK_AFTER_MS: u64 = 2_000;
 const BACK_FOR_MS: u64 = 20_000;
+/// A fall this soon after the line was silent is for that (ms): it is silent for a moment
+/// alone where it stands still for little longer than it may.
+const STILL_LATELY_MS: u64 = 1_000;
 /// A target that stands this long (ms) is one the line bears.
 const STANDS_MS: u64 = 4_000;
 /// One that the line did not bear is not tried again for this long (ms); until then the
@@ -366,6 +370,10 @@ pub struct Steady {
     bad: Option<(u64, u64)>,
     /// Since when there is no limit.
     free: Option<u64>,
+    /// When the own line was last silent.
+    silent_ms: Option<u64>,
+    /// It fell from no limit at all, on a line that stood still.
+    still: bool,
     /// When the camera last made what it may.
     filled_ms: u64,
 }
@@ -385,6 +393,17 @@ impl Steady {
         self.told = Some(bps).filter(|b| *b != u64::MAX);
         (self.rising, self.since_ms, self.filled_ms) = (None, now_ms, now_ms);
         bps
+    }
+
+    /// What is heard of the own line. Where it is silent and there was no limit, what falls
+    /// falls for that alone, and goes back at once when the line is as it was (#1273). One
+    /// with a queue did not only stand still.
+    pub fn line(&mut self, now_ms: u64, line: &LineReading) {
+        if line.silent {
+            self.silent_ms = Some(now_ms);
+        } else if line.queue_ms > LINE_FULL_MS {
+            (self.silent_ms, self.still) = (None, false);
+        }
     }
 
     /// Down to `bps`, for others have less on the same line. What to tell.
@@ -460,9 +479,16 @@ impl Steady {
             }
         };
         let Some(last) = self.told else {
+            self.still = self
+                .silent_ms
+                .is_some_and(|at| at + STILL_LATELY_MS > now_ms);
             return (target != u64::MAX).then(|| self.tell(now_ms, target));
         };
         self.free = room.is_none().then(|| self.free.unwrap_or(now_ms));
+        if self.still && may_rise && self.free.is_some_and(|at| at + BACK_AFTER_MS <= now_ms) {
+            *self = Self::default();
+            return Some(self.tell(now_ms, u64::MAX));
+        }
         // One that is off makes nothing, and that says nothing of what it wants.
         let returns = !on && last < RETURNS_BPS;
         let stands = now_ms.saturating_sub(self.since_ms) >= STANDS_MS;
@@ -710,6 +736,35 @@ mod tests {
             told.extend(s.next(at, Some(room), made, on, true).map(|b| (at, b)));
         }
         assert_eq!(told[..2], [(10_000, 150_000), (13_000, 400_000)]);
+    }
+
+    /// The line stands still for a second. Would catch: a target that climbs back in steps
+    /// of five seconds from what an app that sends little was held to (#1273); and one that
+    /// goes back at once on a line that turned out to be full.
+    #[test]
+    fn a_line_that_stood_still_takes_the_limit_with_it() {
+        for full in [false, true] {
+            let (mut s, mut told) = (Steady::default(), Vec::new());
+            for at in (0..12_000).step_by(100) {
+                let still = (5_000..5_500).contains(&at);
+                let line = LineReading {
+                    silent: at == 5_000,
+                    queue_ms: if full && at == 5_500 { 400 } else { 0 },
+                    ..LineReading::default()
+                };
+                s.line(at, &line);
+                let room = still.then_some(60_000);
+                let made = s.told().unwrap_or(200_000).min(200_000);
+                told.extend(s.next(at, room, made, true, !still).map(|b| (at, b)));
+            }
+            let first = (5_000, LEAST_TARGET_BPS);
+            let then = if full {
+                (10_500, 150_000)
+            } else {
+                (7_500, u64::MAX)
+            };
+            assert_eq!(told, [first, then], "full: {full}");
+        }
     }
 
     /// Where no picture fits the camera is told so after twelve seconds, to come back once

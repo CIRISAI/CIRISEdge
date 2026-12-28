@@ -578,6 +578,7 @@ fn what_was_given_up_for_want_of_room_says_the_line_is_full() {
     };
     let mut held = Held::default();
     held.push(1_000, unit());
+    held.hears(1_050, Some(1_050));
     assert_eq!(held.with(1_100, line).queue_ms, 90, "for a moment");
     assert_eq!(held.with(1_400, line).queue_ms, 490, "in earnest");
     // Given up, and the next one comes a little later: no break.
@@ -591,4 +592,11 @@ fn what_was_given_up_for_want_of_room_says_the_line_is_full() {
     held.units.clear();
     held.push(3_000, unit());
     assert_eq!(held.with(3_100, line).queue_ms, 90);
+    // The line stands still: nothing is heard since it began to wait (#1273).
+    held.hears(3_400, Some(2_990));
+    assert_eq!(held.with(3_430, line).queue_ms, 90);
+    // And goes on. What waited is let go now, and is no queue.
+    held.hears(3_440, Some(3_440));
+    assert_eq!(held.with(3_450, line).queue_ms, 90);
+    assert_eq!(held.with(3_540, line).queue_ms, 90 + 540, "it waits on");
 }
