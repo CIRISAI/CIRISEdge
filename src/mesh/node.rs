@@ -626,6 +626,10 @@ pub enum MeshError {
     /// No keyed link to the target came up in time.
     #[error("mesh node: no keyed link to the target")]
     NoLink,
+    /// The peer on the link to the target is not the recipient named: the far end would
+    /// refuse the proof, however often it is asked, and say nothing (#1279).
+    #[error("mesh node: the node there is not the recipient named")]
+    OtherRecipient,
     /// The request could not be built.
     #[error("mesh node: request refused: {0}")]
     Request(StartError),
@@ -674,6 +678,7 @@ impl MeshError {
             Self::EventsTaken => "mesh_node_events_taken",
             Self::Dial(e) => e.token(),
             Self::NoLink => "mesh_node_no_link",
+            Self::OtherRecipient => TOKEN_OTHER_RECIPIENT,
             Self::Request(_) => "mesh_node_request_refused",
             Self::SendFailed => "mesh_node_send_failed",
             Self::Timeout => "mesh_node_timeout",
@@ -6951,6 +6956,42 @@ fn link_transcripts(i: &LinkInfo) -> Option<Vec<[u8; 32]>> {
 /// link: an asker that restarted while its old link was not yet known closed.
 const TOKEN_KEY_PENDING_STALE_REPLACED: &str = "mesh_request_key_pending_stale_replaced";
 
+/// Count: a request was not sent, for the peer on the link is not the recipient named.
+pub const TOKEN_OTHER_RECIPIENT: &str = "mesh_request_other_recipient";
+
+/// Whether `link` is attributed to another than `named`: counted, and logged with the kind.
+fn other_recipient(sh: &Shared, link: LinkHandle, named: &[u8; 32], kind: u32) -> bool {
+    let peer = sh.lock().links.get(&link).and_then(|i| match &i.state {
+        LinkState::Attributed { peer } => Some(peer.clone()),
+        _ => None,
+    });
+    let Some(there) = peer.as_ref().and_then(thumbprint_of).filter(|t| t != named) else {
+        return false;
+    };
+    sh.rec.count(TOKEN_OTHER_RECIPIENT, sh.scope_of(link));
+    tracing::info!(
+        kind = format_args!("{kind:#x}"),
+        named = %hex::encode(&named[..4]),
+        there = %hex::encode(&there[..4]),
+        "mesh node: a request was not sent: the node there is not the recipient named"
+    );
+    true
+}
+
+/// The count of a refused proof by the kind of the request, for the refusal does not say it.
+const fn bad_proof_of(kind: u32) -> &'static str {
+    match kind {
+        JOIN_REQUEST_KIND => "mesh_request_bad_proof_join",
+        BULK_STATEMENT_KIND => "mesh_request_bad_proof_bulk",
+        super::owner_rows::OWNER_ROWS_KIND => "mesh_request_bad_proof_owner_rows",
+        super::person_rows::PERSON_ROWS_KIND => "mesh_request_bad_proof_person_rows",
+        super::device_list::DEVICE_LIST_KIND | super::device_list::DEVICE_LIST_NOTICE_KIND => {
+            "mesh_request_bad_proof_device_list"
+        }
+        _ => "mesh_request_bad_proof_other",
+    }
+}
+
 #[allow(clippy::too_many_lines)] // the door's one decision, answered arm by arm
 fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, frame: &Frame) {
     let now = sh.clock.now_ms();
@@ -6997,6 +7038,13 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
                     .count("mesh_bulk_statement_key_pending", sh.scope_of(link));
             } else {
                 sh.rec.refused(token, sh.scope_of(link));
+                if token == super::request::TOKEN_BAD_PROOF {
+                    let kind = match frame {
+                        Frame::Request { kind, .. } => *kind,
+                        _ => 0,
+                    };
+                    sh.rec.count(bad_proof_of(kind), sh.scope_of(link));
+                }
             }
             match respond {
                 Some(f) if silent => tell_unless_refused(sh, link, f),
@@ -7731,6 +7779,9 @@ impl MeshHandle {
                         .map_err(|_| MeshError::Shutdown)?;
                 }
             };
+        if other_recipient(sh, sent_on, recipient_kid, kind) {
+            return Err(MeshError::OtherRecipient);
+        }
         let mut id = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut id);
         let now = sh.clock.now_ms();

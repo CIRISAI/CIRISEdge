@@ -7,6 +7,20 @@ on both: what it learns on one it knows on the other, and what it is told to for
 travel between the owner's devices as the owner's own things do, sealed, and nobody else is sent them. The rest of
 it is in persist v63.8.0 and CIRISServer (CIRISAgent#840).
 
+**Calls that hold on.** Four things that showed on real devices:
+
+- Somebody leaves the Wi-Fi in the middle of a call. The others went on over a path that was gone, for up to 24
+  seconds. They notice within seconds now (#1276).
+- Two people add each other and call at once. Their first call went over the relay, though a direct path would have
+  been there; now it is there right after the second one accepted (#1274).
+- Somebody comes into a call, and a phone that was busy heard nothing for some seconds. The others wait for it up to
+  five seconds before they change to the new key, and it gets to that key sooner (#1278).
+- A line has no room for every voice. All get a little thinner, and nobody is lost, also where a voice comes over
+  two such lines (#1271).
+
+**Strangers do not end a call.** Whoever sends a relay more than it can deal with, or the node that is called, no
+longer holds up the calls that go through it. That comes with leviculum v0.36.0+ciris.3; take it on relays first.
+
 # v47.10.1: a picture that does not shrink when the Wi-Fi hesitates
 
 **Wi-Fi stops for a few tenths of a second now and then.** Edge took that for a line that is full and told the

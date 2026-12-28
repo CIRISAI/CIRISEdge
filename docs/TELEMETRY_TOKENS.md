@@ -551,6 +551,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_media_closed` | `src/mesh/media.rs` |
 | `mesh_media_congested` | `src/mesh/media.rs` |
 | `mesh_media_dial_failed` | `src/mesh/node.rs` |
+| `mesh_media_dial_path_gone` | `src/mesh/node.rs` |
 | `mesh_media_dial_started` | `src/mesh/node.rs` |
 | `mesh_media_dial_window_expired` | `src/mesh/node.rs` |
 | `mesh_media_duplicate_link` | `src/mesh/node.rs` |
@@ -572,6 +573,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_media_open_held` | `src/mesh/node.rs` |
 | `mesh_media_open_held_roster` | `src/mesh/node.rs` |
 | `mesh_media_open_provisional` | `src/mesh/node.rs` |
+| `mesh_media_path_asked` | `src/mesh/node.rs` |
 | `mesh_media_peer_unsupported` | `src/mesh/node.rs` |
 | `mesh_media_queue_full` | `src/mesh/media.rs` |
 | `mesh_media_refused_no_identity_link` | `src/mesh/node.rs` |
@@ -783,6 +785,12 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_request_answer_kept` | `src/mesh/node/fold.rs` |
 | `mesh_request_asked_again` | `src/mesh/node/fold.rs` |
 | `mesh_request_bad_proof` | `src/mesh/gauge.rs` |
+| `mesh_request_bad_proof_bulk` | `src/mesh/node.rs` |
+| `mesh_request_bad_proof_device_list` | `src/mesh/node.rs` |
+| `mesh_request_bad_proof_join` | `src/mesh/node.rs` |
+| `mesh_request_bad_proof_other` | `src/mesh/node.rs` |
+| `mesh_request_bad_proof_owner_rows` | `src/mesh/node.rs` |
+| `mesh_request_bad_proof_person_rows` | `src/mesh/node.rs` |
 | `mesh_request_device_list_key_pending` | `src/mesh/request.rs` |
 | `mesh_request_device_list_notice_key_pending` | `src/mesh/request.rs` |
 | `mesh_request_device_list_notice_pending_full` | `src/mesh/request.rs` |
@@ -797,6 +805,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_request_not_a_request` | `src/mesh/request.rs` |
 | `mesh_request_orphan_replaced` | `src/mesh/request.rs` |
 | `mesh_request_orphaned` | `src/mesh/request.rs` |
+| `mesh_request_other_recipient` | `src/mesh/node.rs` |
 | `mesh_request_owner_rows_key_pending` | `src/mesh/request.rs` |
 | `mesh_request_owner_rows_pending_full` | `src/mesh/request.rs` |
 | `mesh_request_owner_rows_rate_key` | `src/mesh/request.rs` |
@@ -1159,4 +1168,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1150 tokens.
+1159 tokens.

@@ -1,8 +1,9 @@
 # CIRIS Edge 47.11.0: the features it has, and where each stands
 
-**47.11.0** is 47.10.1 on persist v63.8.0, CIRISVerify v27.4.0, Kernel 0.12.3 and leviculum 0.36.0+ciris.2: an
+**47.11.0** is 47.10.1 on persist v63.8.0, CIRISVerify v27.4.0, Kernel 0.12.3 and leviculum 0.36.0+ciris.3: an
 agent that runs on two devices of its owner's is one agent on both, and the owner reads on their own device what it
-keeps (CIRISAgent#840); a line that does not carry every voice takes some from each (#1271).
+keeps (CIRISAgent#840); a line that does not carry every voice takes some from each (#1271); a call finds out in
+seconds that its direct path is gone (#1276), and two who add each other have one right away (#1274).
 
 **47.10.1** is 47.10.0, and a line that stands still for a moment keeps no picture small (#1273), and an announced
 node tells whose it is only to who knows the person (#1275).

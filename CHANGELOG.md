@@ -7,15 +7,38 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 ### Fixed
 - **Where a line does not carry every voice, no speaker is lost for the others** (#1271). What did not fit was
   taken from whoever spoke last in the common beat of 20 ms: a listener had one voice at half for half a minute,
-  and the others whole. It is taken from the one who lost the least now, and first from the copies that a source
-  in reserve sends. Four voices over one line of 2 Mbit/s, six calls of a minute each: the weakest of twelve
-  directions has 97 % or more in every call, against 80 to 98 % before; at 1.5 Mbit/s 93 % of all sound arrives,
-  against 88 %. New counter: `call_sound_spare`.
+  and the others whole. It is taken from the one of whom the most went lately, and first from the copies that a
+  source in reserve sends; a voice that arrives with gaps, over another full line, loses no more. Four voices over
+  one line of 2 Mbit/s, calls of a minute each: the weakest of twelve directions has 98 % in every call, against
+  80 to 98 % before; at 1.5 Mbit/s 92 % of all sound arrives, against 88 %. New counter: `call_sound_spare`.
+- **A call finds out in seconds that its direct path is gone** (#1276). Where a phone changes its network in the
+  middle of a call, the others dialled again over the dead path, and gave it up after fifteen seconds of silence.
+  A call's link on a direct path that hears nothing for 1.5 s, or closes, has the peer asked something on the link
+  between the two nodes now: what is not confirmed there ends the path, and the call goes on over the relay. In the
+  test net 1.5 to 2.5 s without sound, against 11 to 14 s. Counters: `mesh_media_path_asked`,
+  `mesh_media_dial_path_gone`. The device that changes its network says so itself: `network_changed()`.
+- **Two who add each other have a direct path right after the second one did** (#1274). The first one's proposal
+  was refused, and the refusal held the link for a minute at both ends. A request that is not answered yes is
+  answered "not yet", for a no as for a wait, and whoever gave that answer proposes at once when its own turns. The
+  answer tells nobody whether they are blocked, and strangers who share a room ask no oftener than before.
+- **Whoever is slow to take a call's new key still hears the others** (#1278). Own sound stays at the key before
+  until everybody has the new one, for two seconds at the most. Where somebody was added it is five now; where
+  somebody was removed it stays at two.
+- **The next key of a call waits for no other room** (#1278): each room of a node is read to its end before the next
+  one, the one with the latest call first. For each Commit of a call the log says how long it was listed, how long
+  the round took and how long after the one before it began ("mls: a call's Commit is applied").
+- **A request for another recipient ends at once** (#1279). Where the node on the link is not the one the caller
+  names, the far end refuses the proof and says nothing, and the request was asked again until its deadline.
+  `MeshError::OtherRecipient`, `mesh_request_other_recipient`. A proof that is refused is counted by the kind of its
+  request too, such as `mesh_request_bad_proof_person_rows`.
+- **An app whose camera is off hears again that there is no limit**, where there was none before, after 30 s with
+  room. It was told 150 kbit/s for the rest of the call.
 
 ### Changed
 - **persist v63.8.0, with all of v63.7.0, and Kernel 0.12.3.** Pinned by commit until persist is tagged. A device
   whose branch of a room's keys lost is started again once another person of the room followed the other one.
-- **leviculum v0.36.0+ciris.2**, caught up with upstream. Phones, Apple silicon and ARM servers encrypt and hash
+- **leviculum v0.36.0+ciris.3**, caught up with upstream. A call goes on while strangers flood a relay or the node
+  that is called, and whoever has no business with a node does not fill its table of links. Phones, Apple silicon and ARM servers encrypt and hash
   with their processor's own instructions. A relay that searches many paths is as fast as an idle one, a transfer
   ends only on its receiver's word and does not come twice, and pictures on bulk streams come nearly as soon as the
   path can bring them.
