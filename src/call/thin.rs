@@ -5,9 +5,11 @@
 //! same speaker's always met the full line. A listener had one voice at 55 % for half a
 //! minute and the others whole.
 //!
-//! **The speaker who lost the least goes without next.** If the sound that finds no room is
-//! of one who lost more, it goes, and the next one of whoever lost the least stays behind for
-//! it. As many are left out as before, and at most one for each speaker goes over.
+//! **The speaker of whom the most went lately goes without next.** If the sound that finds no
+//! room is of one of whom less went, it goes, and the next one of whoever had the most stays
+//! behind for it. As many are left out as before, and at most one for each speaker goes over.
+//! What went is counted and not what was left out here: a voice that comes over another full
+//! line arrives with gaps, and takes no second loss as large as that of a whole one.
 //!
 //! **What is sent in reserve goes first.** A listener has a second source for each speaker,
 //! which sends the sound as well. Where a sound was left out of late that one sends a sign of
@@ -35,12 +37,44 @@ pub enum Goes {
     Spare,
 }
 
+/// What went lately is counted in so many stretches
+const STRETCHES: usize = 10;
+/// of this length (ms).
+const STRETCH_MS: u64 = 200;
+
+#[derive(Clone, Default)]
 struct Voice {
-    /// How many more than the one who lost the least.
-    lost: u32,
+    /// How many sounds went in each of the last stretches, and which the newest is.
+    went: [u32; STRETCHES],
+    newest: u64,
     /// Its next one stays behind, for another's that went.
     owes: bool,
     at_ms: u64,
+}
+
+impl Voice {
+    fn roll(&mut self, now_ms: u64) {
+        let now = now_ms / STRETCH_MS;
+        for past in (self.newest + 1..=now).rev().take(STRETCHES) {
+            self.count_of(past, |n| *n = 0);
+        }
+        self.newest = self.newest.max(now);
+    }
+
+    fn count_of(&mut self, stretch: u64, f: impl FnOnce(&mut u32)) {
+        let at = usize::try_from(stretch % STRETCHES as u64).unwrap_or(0);
+        if let Some(n) = self.went.get_mut(at) {
+            f(n);
+        }
+    }
+
+    fn goes(&mut self) {
+        self.count_of(self.newest, |n| *n += 1);
+    }
+
+    fn lately(&self) -> u32 {
+        self.went.iter().sum()
+    }
 }
 
 /// The voices on one link.
@@ -64,41 +98,38 @@ impl Thin {
         }
         self.voices
             .retain(|s, v| *s == of || now_ms.saturating_sub(v.at_ms) < SPEAKS_MS);
-        // Who begins has nothing to make up for.
-        let most = self.voices.values().map(|v| v.lost).max().unwrap_or(0);
-        let me = self.voices.entry(of).or_insert(Voice {
-            lost: most,
+        // Who begins has nothing to make up for, and nothing to be made up to it.
+        let least = self.voices.values().min_by_key(|v| v.lately()).cloned();
+        self.voices.entry(of).or_insert_with(|| Voice {
             owes: false,
-            at_ms: now_ms,
+            ..least.unwrap_or_default()
         });
+        for v in self.voices.values_mut() {
+            v.roll(now_ms);
+        }
+        let Some(me) = self.voices.get_mut(&of) else {
+            return Goes::Out;
+        };
         me.at_ms = now_ms;
         if std::mem::take(&mut me.owes) {
             return Goes::Over;
         }
-        if room {
-            return Goes::Out;
-        }
-        let mine = me.lost;
-        let least = self
-            .voices
-            .values_mut()
-            .filter(|v| !v.owes && v.lost < mine)
-            .min_by_key(|v| v.lost);
-        let goes = if let Some(v) = least {
-            v.lost += 1;
-            v.owes = true;
-            Goes::Out
-        } else {
-            if let Some(me) = self.voices.get_mut(&of) {
-                me.lost += 1;
+        let mine = me.lately();
+        if !room {
+            let most = self
+                .voices
+                .values_mut()
+                .filter(|v| !v.owes && v.lately() > mine)
+                .max_by_key(|v| v.lately());
+            match most {
+                Some(v) => v.owes = true,
+                None => return Goes::Over,
             }
-            Goes::Over
-        };
-        let least = self.voices.values().map(|v| v.lost).min().unwrap_or(0);
-        for v in self.voices.values_mut() {
-            v.lost -= least;
         }
-        goes
+        if let Some(me) = self.voices.get_mut(&of) {
+            me.goes();
+        }
+        Goes::Out
     }
 
     fn spare(&mut self, now_ms: u64, of: StreamId, room: bool) -> Goes {
@@ -163,6 +194,32 @@ mod tests {
             assert!(all.abs_diff(could) <= 40, "{fits}: {all} of {could} went");
         }
         assert_eq!(three(100).1, 3_000, "with room all of it goes");
+    }
+
+    /// A voice that came over another full line has every second sound only. This line takes
+    /// seven of ten of what three whole ones are.
+    ///
+    /// Would catch: one that takes as many from it as from the whole ones. At the third
+    /// listener a voice came at a quarter so, and the others at eight of ten.
+    #[test]
+    fn a_voice_that_arrives_with_gaps_loses_no_more() {
+        let (mut t, mut credit) = (Thin::default(), 0i64);
+        let mut went = [0u32; 3];
+        for beat in 0..1_000u64 {
+            credit = (credit + 210).min(400);
+            for n in 0..3u8 {
+                if n == 1 && beat % 2 == 1 {
+                    continue;
+                }
+                if t.next(beat * 20, voice(n), false, credit >= 100) == Goes::Out {
+                    credit -= 100;
+                    went[usize::from(n)] += 1;
+                }
+            }
+        }
+        assert!(went[1] >= 480, "all of its 500: {went:?}");
+        assert!(went[0].abs_diff(went[2]) <= 10, "{went:?}");
+        assert!(went.iter().sum::<u32>() >= 2_050, "{went:?}");
     }
 
     /// One who has stopped speaking gives nothing up for the others, and one who begins is
