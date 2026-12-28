@@ -1403,6 +1403,55 @@ async fn call_pools_of_many_rooms_fill_in_turn_and_in_full_after_a_call() {
     assert_eq!(per_room(), [2, 2, 2, 2, 5]);
 }
 
+/// Somebody comes into a call, and a device of it has not read their leaf yet. What it reads
+/// before it does, and has the call's next key with it, does not grow with the rooms it is in.
+///
+/// Would catch: a round that goes through every room once before the call's turn comes again
+/// (#1278).
+#[tokio::test]
+async fn call_the_key_waits_for_no_other_room() {
+    let mut seen = Vec::new();
+    for more in [0, 6] {
+        let w = world();
+        let (a, va, others) = in_call(&w, &["bob"]).await;
+        let (b, vb) = &others[0];
+        for n in 0..more {
+            let r = room_ref(&format!("more-{n}"));
+            let seat = b.seat_of(MlsVoice::Public);
+            b.wire.install_seat(&r, seat, NOW).await.unwrap();
+            let heads = roster("alice", &[], &[]);
+            b.wire.note_roster(&r, heads, 0).await.unwrap();
+        }
+        for at in 1..10 {
+            b.tick(at * 1_000).await;
+        }
+        w.seat_devices(&["alice", "bob", "carol"]);
+        let c = device(&w, "carol").await;
+        c.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+        a.wire
+            .call_add(&room(), &CALL, "carol", "carol", 20_000)
+            .await
+            .unwrap();
+        a.tick(20_000).await;
+        let next = va.borrow().epoch;
+        assert_eq!(vb.borrow().epoch + 1, next, "bob has not read it yet");
+        let (ledger, begun) = (Arc::clone(&w.ledger), w.reads());
+        let first = Arc::new(Mutex::new(None));
+        let at = Arc::clone(&first);
+        w.door.read_late(move || {
+            let reads = ledger.lock().unwrap().reads - begun;
+            at.lock().unwrap().get_or_insert(reads);
+        });
+        b.tick(20_000).await;
+        assert_eq!(vb.borrow().epoch, next);
+        assert!(call_key(vb, next).is_some(), "with its key, in one round");
+        let reads = first.lock().unwrap().expect("the leaf was read late");
+        seen.push(reads);
+    }
+    println!("store reads until the leaf is read, in one room and in seven: {seen:?}");
+    assert_eq!(seen[0], seen[1]);
+}
+
 /// The store reads a round makes for a running call do not grow with the calls the
 /// room has had: after 1, 5 and 20 finished ones each device makes the same.
 ///

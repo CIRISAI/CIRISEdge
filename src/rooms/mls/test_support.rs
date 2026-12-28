@@ -125,6 +125,14 @@ pub struct TestDoor {
     withdrawn: Mutex<HashSet<Vec<u8>>>,
     waiting: Mutex<HashSet<Vec<u8>>>,
     specs: Mutex<HashMap<Vec<u8>, Spec>>,
+    late: Mutex<Option<Late>>,
+}
+
+/// What a door has read that reads only between two passes, as the store's does.
+struct Late {
+    known: HashSet<Vec<u8>>,
+    missed: HashSet<Vec<u8>>,
+    on_read: Box<dyn Fn() + Send + Sync>,
 }
 
 impl TestDoor {
@@ -136,6 +144,7 @@ impl TestDoor {
             withdrawn: Mutex::default(),
             waiting: Mutex::default(),
             specs: Mutex::default(),
+            late: Mutex::default(),
         })
     }
     /// A door whose room is the group reference `room_text` itself (a room
@@ -177,6 +186,15 @@ impl TestDoor {
     /// The key `presentation` waited on arrived: the door reads it again.
     pub fn unwait(&self, presentation: &LeafPresentation) {
         self.waiting.lock().unwrap().remove(presentation.as_bytes());
+    }
+    /// From here on a presentation is read between two passes and not when it is asked for;
+    /// `on_read` is run whenever some are.
+    pub fn read_late(&self, on_read: impl Fn() + Send + Sync + 'static) {
+        *self.late.lock().unwrap() = Some(Late {
+            known: HashSet::new(),
+            missed: HashSet::new(),
+            on_read: Box::new(on_read),
+        });
     }
     /// How many times `token` was counted.
     pub fn counted(&self, token: &str) -> usize {
@@ -225,6 +243,7 @@ pub fn spec(device: &str, room: &str, leaf_key: [u8; 32]) -> Spec {
 /// The door of the group-level tests holds no rows: a withdrawal it was told
 /// of is in every Commit's past, and every Commit is read at its clock. The
 /// wire's double (`NodeDoor`) reads both from the rows a node holds.
+#[async_trait::async_trait]
 impl LeafDoorPort for TestDoor {
     fn verified(
         &self,
@@ -233,6 +252,12 @@ impl LeafDoorPort for TestDoor {
     ) -> Result<(VerifiedRow, VouchEnd, VouchSigner), DoorRead> {
         if self.waiting.lock().unwrap().contains(presentation) {
             return Err(DoorRead::Waiting);
+        }
+        if let Some(l) = self.late.lock().unwrap().as_mut() {
+            if !l.known.contains(presentation) {
+                l.missed.insert(presentation.to_vec());
+                return Err(DoorRead::Waiting);
+            }
         }
         let end = VouchEnd {
             ended: self.withdrawn.lock().unwrap().contains(presentation),
@@ -254,6 +279,15 @@ impl LeafDoorPort for TestDoor {
     }
     fn counted(&self, token: &str) -> usize {
         TestDoor::counted(self, token)
+    }
+    async fn prime(&self) -> bool {
+        let mut late = self.late.lock().unwrap();
+        let Some(l) = late.as_mut().filter(|l| !l.missed.is_empty()) else {
+            return false;
+        };
+        l.known.extend(l.missed.drain());
+        (l.on_read)();
+        true
     }
 }
 
