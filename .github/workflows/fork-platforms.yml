@@ -1,17 +1,30 @@
 name: fork platforms
 
-# Fork only: ci.yml's Linux `test` job, on Windows and macOS. The feature sets
-# and the list of tests that run alone are ci.yml's; keep them the same.
+# Fork only: ci.yml's Linux `test` job, on Windows and macOS, and on Linux with
+# every step run even after a failure. The feature sets and the list of tests
+# that run alone are ci.yml's; keep them the same.
+#
+# A manual run can test another commit, and on one system only.
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit to test (empty = the ref the run is started on)
+        type: string
+        default: ""
+      os:
+        description: Run the lib tests on this system only, and no iOS build
+        type: choice
+        options: [all, ubuntu-latest, windows-latest, macos-latest]
+        default: all
 
 permissions:
   contents: read
 
 concurrency:
-  group: fork-platforms-${{ github.sha }}
+  group: fork-platforms-${{ github.sha }}-${{ inputs.ref }}-${{ inputs.os }}
   cancel-in-progress: true
 
 env:
@@ -25,7 +38,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: >-
+          ${{ fromJSON((inputs.os || 'all') == 'all'
+          && '["ubuntu-latest","windows-latest","macos-latest"]'
+          || format('["{0}"]', inputs.os)) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     defaults:
@@ -37,9 +53,15 @@ jobs:
         if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
-      # No SQLite is installed. On Windows ciris-verify-core turns on rusqlite's
-      # `bundled`, so it is compiled from source; on macOS the build links the
-      # libsqlite3 that ships with the system SDK.
+        with:
+          ref: ${{ inputs.ref }}
+      - name: install libsqlite3-dev (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        timeout-minutes: 5
+      # The other two install no SQLite. On Windows ciris-verify-core turns on
+      # rusqlite's `bundled`, so it is compiled from source; on macOS the build
+      # links the libsqlite3 that ships with the system SDK.
       - uses: dtolnay/rust-toolchain@1.97.0
         id: toolchain
       - uses: Swatinem/rust-cache@v2
@@ -86,10 +108,13 @@ jobs:
   # iOS target it leaves out: the simulator on an Intel Mac.
   ios-x86_64-sim:
     name: ios cross-build (Intel simulator)
+    if: ${{ (inputs.os || 'all') == 'all' }}
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - uses: dtolnay/rust-toolchain@1.97.0
         with:
           targets: x86_64-apple-ios
