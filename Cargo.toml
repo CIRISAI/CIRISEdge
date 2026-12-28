@@ -1,0 +1,215 @@
+[package]
+name = "ciris-edge"
+version = "47.10.0"
+edition = "2021"
+rust-version = "1.92"
+authors = ["Eric Moore <mooreericnyc@gmail.com>"]
+license = "AGPL-3.0-or-later"
+description = "Reticulum-native federation transport for the CIRIS stack"
+repository = "https://github.com/CIRISAI/CIRISEdge"
+readme = "README.md"
+publish = false
+
+[dependencies]
+# Substrate: the store engine and its host surface.
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v63.6.2", features = ["sqlite", "encrypted-kv", "host"] }
+# CIRISVerify family, one tag across all three.
+ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.0.0", version = "27", features = ["software", "pqc-ml-dsa"] }
+ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.0.0", version = "27", features = ["ed25519", "pqc-ml-dsa", "hybrid-kex", "key-grant", "aes-gcm", "xchacha", "hpke", "scope-privacy", "hmac", "kdf", "transit", "stream-dek"] }
+ciris-verify-core = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.0.0", version = "27" }
+# Runtime.
+tokio       = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
+async-trait = "0.1"
+futures     = "0.3"
+# Serialisation and time.
+serde       = { version = "1", features = ["derive"] }
+serde_json  = "1"
+chrono      = { version = "0.4", features = ["serde"] }
+sha2        = "0.10"
+# The per-hop media seal key (CIRIS-E1-HOP-SEAL-V1) is one HKDF-SHA256 expand;
+# 0.12 is the version ciris-crypto already pins.
+hkdf        = { version = "0.12", default-features = false }
+# Bytes as base64 in the MLS lift's serde forms (src/rooms/mls/group.rs) and in the runtime's key-id decode.
+base64      = "0.22"
+hex         = "0.4"
+# Unicode emoji property tables for the chat reaction rule.
+unicode-properties = { version = "0.1.4", default-features = false, features = ["emoji"] }
+# Errors and logs.
+thiserror   = "1"
+tracing     = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+zeroize     = "1"
+# CIRISEdge#66 — MLS (RFC 9420) over openmls 0.8.1, with the
+# X-Wing PQ-hybrid ciphersuite 0x004D
+# (`MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519`). 0.8.1 is the
+# release that ships the X-Wing variant compiled-in unconditionally;
+# the `openmls_libcrux_crypto` provider is the ONLY provider that
+# actually implements `HpkeKemType::XWingKemDraft6` (the
+# `openmls_rust_crypto` provider panics on it). The 0x004D code point is
+# provisional, not IANA-assigned.
+openmls                  = { version = "0.8.1", default-features = false, optional = true }
+# CIRISEdge#822 — libcrux-kem <= 0.0.9 panics decoding a short X-Wing public
+# key (RUSTSEC-2026-0331) or encapsulation seed (RUSTSEC-2026-0330), and a
+# peer's KeyPackage init_key reaches that decode when we seal its Welcome.
+# The fix (libcrux-kem 0.0.10) ships only in hpke-rs 0.8, which no
+# openmls_libcrux_crypto release uses (0.4.0 is on hpke-rs 0.7 and needs
+# openmls 0.9). The CIRISAI fork is the 0.3.1 source with ONLY the hpke-rs
+# 0.8 / libcrux 0.0.9-0.0.10 bump and the API fixes it forces; X-Wing stays
+# KemAlgorithm::XWingDraft06, and it turns on hpke-rs's
+# `draft-connolly-cfrg-hpke-mlkem` so X-Wing DeriveKeyPair stays the 0.6
+# unlabeled SHAKE256(ikm) — without it a 0.3.1 peer's ratchet tree fails with
+# PublicKeyMismatch (tests/libcrux_cross_version_822.rs is the cross-build
+# witness). The wire and at-rest state are unchanged. Return to crates.io when
+# an upstream release on openmls 0.8 or our openmls bump carries hpke-rs 0.8
+# WITH the 0.6 X-Wing derive; an upstream on the labeled derive is a
+# fleet-wide MLS break, so run the witness against it first.
+# It is the DEPENDENCY itself, not a [patch.crates-io]: a patch is honoured
+# only at the workspace root, so CIRISServer (edge as a git dep) would
+# silently resolve crates.io 0.3.1 and keep libcrux-kem 0.0.7.
+openmls_libcrux_crypto   = { git = "https://github.com/CIRISAI/openmls", tag = "openmls_libcrux_crypto-v0.3.1+ciris.1", version = "0.3.1", optional = true }
+openmls_basic_credential = { version = "0.5.0", features = ["clonable"], optional = true }
+# X-Wing KEM and SHA3/SHAKE for the onion tier (src/onion, built in every
+# configuration: the hop key and the tier's refusals are day one) and for the
+# MLS lift (src/rooms/mls). libcrux, not ciris-crypto's X-Wing, because the
+# packet's known answers need a derandomised encapsulation that ciris-crypto
+# keeps crate-private. Exact pins: they move with the openmls fork, never alone.
+libcrux-kem = "=0.0.10"
+libcrux-sha3 = "=0.0.11"
+openmls_traits           = { version = "0.5.0", optional = true }
+tls_codec                = { version = "0.4.2", features = ["derive"], optional = true }
+# Locks and randomness; rand_chacha drives the Poisson emission schedule.
+parking_lot = "0.12"
+rand = { version = "0.8", default-features = false, features = ["std", "std_rng"] }
+rand_chacha = { version = "0.3", default-features = false, features = ["std"] }
+# Reticulum, via Leviculum.
+leviculum-core ={ git = "https://github.com/CIRISAI/leviculum", tag = "v0.35.0+ciris.8", version = "0.35", optional = true }
+leviculum-std  = { git = "https://github.com/CIRISAI/leviculum", tag = "v0.35.0+ciris.8", version = "0.35", optional = true }
+
+[features]
+default = ["rooms-mls"]
+# The MLS room and call groups (src/rooms/mls, src/mesh/wire/mls.rs). On by
+# default: a call has no other source for its keys. The leaf credential is a
+# fresh per-device key under a presented vouch (CC 5.1; a node key is refused by
+# name, `mls_signer_is_node_key`). CI builds and tests with it and without it.
+rooms-mls = ["dep:openmls", "dep:openmls_libcrux_crypto", "dep:openmls_basic_credential", "dep:openmls_traits", "dep:tls_codec"]
+# Forwards the test trust-root relaxation to the one persist and verify-core; never in a release build.
+test-anchor = ["ciris-persist/test-anchor", "ciris-verify-core/test-anchor"]
+# The mesh harness log subscriber.
+mesh-harness = ["dep:tracing-subscriber"]
+# Links the Reticulum module and the Leviculum deps.
+transport-reticulum = ["dep:leviculum-std", "dep:leviculum-core", "_reticulum-module"]
+# Internal: every cfg site that needs the Reticulum module gates on this.
+_reticulum-module = []
+
+[lib]
+crate-type = ["rlib"]
+
+[dev-dependencies]
+# `test-util`: paused-clock lib tests.
+tokio    = { version = "1", features = ["full", "test-util"] }
+proptest = "1"
+tempfile           = "3"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+hex                = "0.4"
+sha2               = "0.10"
+async-trait        = "0.1"
+# Lockstep with the runtime pin above, plus the features the tests drive.
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v63.6.2", features = ["sqlite", "encrypted-kv", "test-anchor", "host"] }
+# Bench harness (benches/, docs/BENCHMARKS.md); the same pins as the v44 line so the two compare.
+criterion          = { version = "0.5", features = ["html_reports", "async_tokio"] }
+# Deterministic instruction-count lane (benches/icount.rs). Compiles without valgrind; running it
+# needs valgrind and a version-matched iai-callgrind-runner.
+iai-callgrind      = "0.16"
+
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+all     = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+must_use_candidate      = "allow"
+missing_errors_doc      = "allow"
+missing_panics_doc      = "allow"
+module_name_repetitions = "allow"
+unused_async = "allow"
+doc_markdown = "allow"
+
+# A debug build verifies one Ed25519 signature per media chunk; at opt-level 0 a strict verify costs about 4.8 ms,
+# so these crates run optimised in dev. Release profiles are not touched.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+# CIRISEdge#1125: ML-DSA-65 signs and verifies every receipt and hybrid row a
+# real-store witness moves (a chunked file's `here` per chunk); at opt-level 0
+# that cost, not the mesh, set the pace of those witnesses on a loaded host.
+# The same reason as the dalek crates above.
+[profile.dev.package.ml-dsa]
+opt-level = 3
+
+[profile.dev.package.keccak]
+opt-level = 3
+
+[profile.dev.package.sha3]
+opt-level = 3
+
+# Every packet of a call is sealed for its link (AES-GCM in Rust), and a 4K picture is a thousand of them. At opt-level
+# 0 that seal alone took more than the time between two pictures. The same reason as the dalek crates above.
+[profile.dev.package.ciris-crypto]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.ctr]
+opt-level = 3
+
+[profile.dev.package.cipher]
+opt-level = 3
+
+[profile.dev.package.inout]
+opt-level = 3
+
+[profile.dev.package.ghash]
+opt-level = 3
+
+[profile.dev.package.polyval]
+opt-level = 3
+
+[profile.dev.package.universal-hash]
+opt-level = 3
+
+# Benches (docs/BENCHMARKS.md). `harness = false`: criterion (or iai-callgrind) owns main.
+# calibration is the runner-noise anchor and runs first in any A/B.
+[[bench]]
+name = "calibration"
+harness = false
+
+[[bench]]
+name = "icount"
+harness = false
+
+[[bench]]
+name = "envelope_verify"
+harness = false
+
+[[bench]]
+name = "dispatch_inbound"
+harness = false
+
+[[bench]]
+name = "content_fetch_roundtrip"
+harness = false
+
+[[bench]]
+name = "transport_reticulum_loopback"
+harness = false
+required-features = ["transport-reticulum"]

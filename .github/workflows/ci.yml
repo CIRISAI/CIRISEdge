@@ -1,0 +1,184 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  # A new push to a PR cancels that PR's stale run; branch pushes dedupe on
+  # the commit.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  lint:
+    name: clippy + fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install libsqlite3-dev (sqlite build dep)
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          components: clippy, rustfmt
+      - uses: ./.github/actions/ciriscache
+        with:
+          plat: linux-x86_64
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+      # rooms-mls is a default feature: --no-default-features is a build without it.
+      - name: cargo clippy
+        run: cargo clippy --all-targets --features "transport-reticulum mesh-harness test-anchor" -- -D warnings
+      - name: cargo clippy (default features)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: cargo clippy (no features)
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - name: cargo clippy (transport-reticulum, no rooms-mls)
+        run: cargo clippy --all-targets --no-default-features --features transport-reticulum -- -D warnings
+      - name: cargo clippy (three features, no rooms-mls)
+        run: cargo clippy --all-targets --no-default-features --features "transport-reticulum mesh-harness test-anchor" -- -D warnings
+      - name: cargo doc (warnings are errors)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --features "transport-reticulum mesh-harness test-anchor"
+      - name: cargo doc (no rooms-mls, warnings are errors)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --no-default-features --features "transport-reticulum mesh-harness test-anchor"
+      - name: the token list matches the source
+        run: python3 -I tools/token_list.py check
+
+  test:
+    name: lib tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install libsqlite3-dev (sqlite build dep)
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: ./.github/actions/ciriscache
+        with:
+          plat: linux-x86_64
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+      # The real-node link tests run on their own (CIRISEdge#1171): they bring
+      # up two real stores and a link with a 15 s handshake, and with the rest
+      # of the suite running beside them a debug build starves that handshake.
+      # Their deadlines are not moved; they get the machine.
+      - name: cargo test --lib
+        run: >-
+          cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
+          --skip node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
+          --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
+          --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
+          --skip persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+      - name: cargo test --lib (real-node link tests, alone)
+        run: >-
+          cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
+          --test-threads 1
+          node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
+          node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
+          node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
+          persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+      # A build without the MLS room and call groups stays a supported one.
+      - name: cargo test --lib (no rooms-mls)
+        run: >-
+          cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
+          --skip node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
+          --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
+          --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
+          --skip persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+      - name: cargo test --lib (no rooms-mls, real-node link tests, alone)
+        run: >-
+          cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
+          --test-threads 1
+          node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
+          node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
+          node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
+          persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+
+  license-audit:
+    name: cargo deny (license + advisories)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: taiki-e/install-action@cargo-deny
+      # `bans` is left out until the persist pin returns to a tag: a `rev` git
+      # dependency has no version, which the wildcard rule rejects.
+      - run: cargo deny --log-level warn --all-features check advisories licenses sources
+
+  # Cross-build lanes, TEST ONLY: the server builds and publishes the mobile
+  # assets; edge builds mobile targets only to prove the library compiles for
+  # them. No artifact is uploaded, there is no release step, and no tag
+  # triggers anything. They run on push to main only (not on every pull
+  # request), to keep the macOS minutes down.
+  android:
+    name: android cross-build (test only)
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+        continue-on-error: true
+      - name: setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26b
+          add-to-path: true
+      - name: install cargo-ndk
+        run: cargo install cargo-ndk
+      # --platform 24: leviculum-std pulls `if-addrs`, whose getifaddrs exist
+      # in bionic only from API 24.
+      # Phones hold leaves (people join, not infrastructure): openmls and
+      # libcrux, in the default features, must build for them.
+      - name: cargo ndk build (arm64-v8a, x86_64)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: >-
+          cargo ndk -t arm64-v8a -t x86_64 --platform 24 build --lib
+          --features transport-reticulum
+      - name: cargo ndk build without rooms-mls (arm64-v8a, x86_64)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: >-
+          cargo ndk -t arm64-v8a -t x86_64 --platform 24 build --lib
+          --no-default-features --features transport-reticulum
+
+  ios:
+    name: ios cross-build (test only)
+    if: github.event_name == 'push'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+        continue-on-error: true
+      - name: cargo build (device)
+        run: cargo build --lib --target aarch64-apple-ios --features transport-reticulum
+      - name: cargo build (simulator)
+        run: cargo build --lib --target aarch64-apple-ios-sim --features transport-reticulum
+      - name: cargo build without rooms-mls (device)
+        run: cargo build --lib --target aarch64-apple-ios --no-default-features --features transport-reticulum
+      - name: cargo build without rooms-mls (simulator)
+        run: cargo build --lib --target aarch64-apple-ios-sim --no-default-features --features transport-reticulum

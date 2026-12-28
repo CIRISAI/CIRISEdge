@@ -1,0 +1,34 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+# Cargo.lock IS COMMITTED: a dependency change is a reviewable commit, not a
+# silent re-resolve on every CI run. Consumers are unaffected: cargo ignores a
+# dependency's lockfile.
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local environment
+.env
+.env.local
+*.local
+
+# Build / coverage outputs
+coverage/
+*.profraw
+*.profdata
+.claude/
+
+# per-agent cargo target dirs (a shared CARGO_TARGET_DIR across worktrees is unsafe)
+target-*/
+
+# Interpreter caches from the tools/ scripts: never tracked.
+__pycache__/
+*.pyc

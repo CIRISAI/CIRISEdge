@@ -1,0 +1,3544 @@
+//! Room witnesses for the call on the runtime's own components: the in-memory
+//! network with its datagram model, the real media endpoint and link seal, the
+//! real pacer, and the call core. Two and three members.
+//!
+//! What stands in for the runtime: control frames (`Frame::Call`) go from one
+//! wire to the other through an in-process bridge of the link's frame channel
+//! (reliable, ordered), the gate of each media port is opened by the test, the
+//! membership answer is a table the test edits, and the call groups are a table
+//! the nodes share ([`GroupHub`]). Media is not bridged: every
+//! chunk crosses `MemNet`'s datagram path, sealed by the link seal, with its own
+//! hop seal inside.
+//!
+//! Each test is named for the property it witnesses.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::many_single_char_names
+)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ciris_crypto::composite::CompositeSigningKey;
+use rand::rngs::StdRng;
+use rand::SeedableRng;
+
+use super::*;
+use crate::call::api::TokioClock;
+use crate::call::auth::CodecToken;
+use crate::call::core::RosterMember;
+use crate::call::group::doubles::GroupHub;
+use crate::call::group::{CallReach, CallSaid};
+use crate::call::keys::CallKeys;
+use crate::call::port::{HopLink, HopSent};
+use crate::call::send::{OwnStream, Sender};
+use crate::call::types::{CodecClass, Layer};
+use crate::mesh::handshake::{
+    InitiatorHandshake, InitiatorStep, LinkId as HsLinkId, ResponderHandshake, ResponderStep, Role,
+    SoftStatic, StaticDecap,
+};
+use crate::mesh::link::mem::{MemLink, MemNet};
+use crate::mesh::link::{Destination, LinkEvent as NetEvent, LinkLayer};
+use crate::mesh::media::{media_endpoint, GateState, MediaSink};
+use crate::mesh::pace::{EgressPort, Pacer, PacerTask};
+use crate::mesh::seal::LinkSeal;
+
+const ROOM: &str = "room-wire";
+const BASE_MS: u64 = 1_000_000_000;
+
+fn seed_of(name: &str) -> u8 {
+    name.bytes()
+        .fold(7u8, |a, b| a.wrapping_mul(31).wrapping_add(b))
+        | 1
+}
+
+fn composite(name: &str) -> CompositeSigningKey {
+    let s = seed_of(name);
+    CompositeSigningKey::from_seeds(&[s ^ 0x55; 32], &[s; 32])
+}
+
+fn room() -> RoomRef {
+    Arc::from(ROOM)
+}
+
+/// The call id [`World::spec`] names.
+const CALL: CallId = CallId([7; 32]);
+
+/// The store's membership answers, edited by the test.
+struct TestMembers {
+    verdicts: Mutex<HashMap<PeerRef, MemberVerdict>>,
+    unavailable: AtomicBool,
+}
+
+#[async_trait]
+impl RoomMembers for TestMembers {
+    async fn room_member(
+        &self,
+        _room: &RoomRef,
+        peer: &PeerRef,
+    ) -> Result<MemberVerdict, PortError> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(PortError::Unavailable("test store".into()));
+        }
+        Ok(lock(&self.verdicts)
+            .get(peer)
+            .cloned()
+            .unwrap_or(MemberVerdict::NotMember))
+    }
+}
+
+/// The call's clock, for the pacer: a reading is aged on one clock.
+#[derive(Debug)]
+struct NodeClock(Arc<TokioClock>);
+impl crate::mesh::driver::Clock for NodeClock {
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms()
+    }
+    fn wall_ms(&self) -> i64 {
+        i64::try_from(self.0.now_ms()).unwrap()
+    }
+}
+
+/// The pacer reads the queue on the line, as the node's does; or nothing, in a test
+/// whose encoder does not do as it is told.
+struct LineEgress(CallWire, Arc<AtomicBool>);
+impl EgressPort for LineEgress {
+    fn line(&self) -> Option<crate::mesh::budget::LineReading> {
+        let deaf = self.1.load(Ordering::Relaxed);
+        self.0.line().filter(|_| !deaf)
+    }
+}
+
+struct Node {
+    name: &'static str,
+    hash: [u8; 16],
+    mem: Arc<MemLink>,
+    events: mpsc::Receiver<NetEvent>,
+    sinks: Arc<Mutex<HashMap<LinkHandle, MediaSink>>>,
+    wire: CallWire,
+    clock: Arc<TokioClock>,
+    budget: tokio::sync::watch::Receiver<crate::mesh::pace::BudgetReading>,
+}
+
+/// One end of a link.
+#[derive(Clone)]
+struct End {
+    port: MediaPort,
+    seal: SharedSeal,
+    link: LinkHandle,
+    link_id: [u8; 16],
+}
+
+struct World {
+    net: MemNet,
+    nodes: Vec<Node>,
+    ends: HashMap<(usize, usize), End>,
+    roster: Roster,
+    members: Arc<TestMembers>,
+    hub: GroupHub,
+    /// The nodes are of 47.8.0 for what they say they take: nothing.
+    older: Arc<AtomicBool>,
+    /// The pacers don't hear how the line is ([`LineEgress`]).
+    deaf: Arc<AtomicBool>,
+}
+
+impl World {
+    /// Members `names`, each with a wire and a pacer, in call groups that hold
+    /// them all from the start.
+    async fn new(names: &[&'static str]) -> Self {
+        Self::with_hub(names, GroupHub::founded_with(names))
+    }
+
+    /// [`Self::new`] over the call groups of `hub`.
+    fn with_hub(names: &[&'static str], hub: GroupHub) -> Self {
+        Self::with_clocks(names, hub, &[])
+    }
+
+    /// [`Self::with_hub`] where each node's clock is ahead by so many ms.
+    fn with_clocks(names: &[&'static str], hub: GroupHub, ahead: &[u64]) -> Self {
+        let net = MemNet::new(1);
+        let members = Arc::new(TestMembers {
+            verdicts: Mutex::new(HashMap::new()),
+            unavailable: AtomicBool::new(false),
+        });
+        let mut roster = Roster {
+            version: 1,
+            members: Vec::new(),
+        };
+        for (i, n) in names.iter().enumerate() {
+            let key = composite(n).public_key().clone();
+            lock(&members.verdicts).insert(
+                PeerRef::new(n),
+                MemberVerdict::Member {
+                    key: key.as_bytes().to_vec(),
+                    roster_version: 1,
+                },
+            );
+            roster.members.push(RosterMember {
+                peer: PeerRef::new(n),
+                thumbprint: [u8::try_from(i + 1).unwrap(); 32],
+                key: Box::new(key),
+                device: Arc::from(*n),
+                member: Arc::from(*n),
+            });
+        }
+        let deaf = Arc::new(AtomicBool::new(false));
+        let mut nodes = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let hash = [u8::try_from(i + 1).unwrap(); 16];
+            let mem = net.node(hash);
+            let events = mem.take_events().unwrap();
+            let mut datagrams = mem.take_datagrams().unwrap();
+            let sinks: Arc<Mutex<HashMap<LinkHandle, MediaSink>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let demux = Arc::clone(&sinks);
+            tokio::spawn(async move {
+                while let Some(d) = datagrams.recv().await {
+                    let sink = lock(&demux).get(&d.link).cloned();
+                    if let Some(s) = sink {
+                        s.on_datagram(&d);
+                    }
+                }
+            });
+            let ahead = ahead.get(i).copied().unwrap_or(0);
+            let clock = Arc::new(TokioClock::new(BASE_MS + ahead));
+            let wire = CallWire::new(CallWireConfig {
+                me: PeerRef::new(name),
+                members: members.clone(),
+                signer: Arc::new(composite(name)),
+                clock: clock.clone(),
+                seed: Some(u64::try_from(i).unwrap() + 1),
+                groups: Some(hub.node(name)),
+            });
+            let egress = Arc::new(LineEgress(wire.clone(), Arc::clone(&deaf)));
+            let (pacer, handle) = PacerTask::new(egress, wire.pace_sink());
+            let pacer = pacer.with_clock(Arc::new(NodeClock(clock.clone())));
+            let budget = pacer.budget_watch();
+            tokio::spawn(pacer.run());
+            wire.set_pacer(handle);
+            nodes.push(Node {
+                name,
+                hash,
+                mem,
+                events,
+                sinks,
+                wire,
+                clock,
+                budget,
+            });
+        }
+        Self {
+            net,
+            nodes,
+            ends: HashMap::new(),
+            roster,
+            members,
+            hub,
+            older: Arc::new(AtomicBool::new(false)),
+            deaf,
+        }
+    }
+
+    fn holds(&self, node: usize, epoch: u64) -> bool {
+        self.hub.seed(CALL, self.nodes[node].name, epoch).is_some()
+    }
+
+    /// A link between `a` and `b`: the real handshake keys, the real media
+    /// endpoints with their gates open, and the control bridge.
+    async fn connect(&mut self, a: usize, b: usize) {
+        self.connect_as(a, b, PathKind::Unknown, None).await;
+    }
+
+    /// [`Self::connect`] over real layers and a link that stands between them.
+    #[cfg(feature = "transport-reticulum")]
+    async fn connect_over(
+        &mut self,
+        a: usize,
+        b: usize,
+        layers: [Arc<crate::mesh::rns::RnsLink>; 2],
+        links: [LinkHandle; 2],
+    ) {
+        self.connect(a, b).await;
+        let (la, lb) = (self.ends[&(a, b)].link, self.ends[&(b, a)].link);
+        self.nodes[a].wire.on_link_closed(la);
+        self.nodes[b].wire.on_link_closed(lb);
+        for l in &layers {
+            let mut d = l.take_datagrams().unwrap();
+            let sinks =
+                Arc::clone(&self.nodes[if Arc::ptr_eq(l, &layers[0]) { a } else { b }].sinks);
+            tokio::spawn(async move {
+                while let Some(d) = d.recv().await {
+                    let sink = lock(&sinks).get(&d.link).cloned();
+                    if let Some(s) = sink {
+                        s.on_datagram(&d);
+                    }
+                }
+            });
+        }
+        let dyns: [Arc<dyn LinkLayer>; 2] = [layers[0].clone(), layers[1].clone()];
+        self.bind(a, b, links, dyns, PathKind::Neighbour, None);
+    }
+
+    /// [`Self::connect`], the link on `path` and its media dial `dial_ms` old.
+    async fn connect_as(&mut self, a: usize, b: usize, path: PathKind, dial_ms: Option<u64>) {
+        let la = self.nodes[a]
+            .mem
+            .dial(&Destination {
+                hash: self.nodes[b].hash,
+            })
+            .await
+            .unwrap();
+        let lb = match self.nodes[b].events.recv().await.unwrap() {
+            NetEvent::Up { link, .. } => link,
+            other => panic!("expected Up at the responder, got {other:?}"),
+        };
+        match self.nodes[a].events.recv().await.unwrap() {
+            NetEvent::Up { .. } => {}
+            other => panic!("expected Up at the initiator, got {other:?}"),
+        }
+        let layers: [Arc<dyn LinkLayer>; 2] =
+            [self.nodes[a].mem.clone(), self.nodes[b].mem.clone()];
+        self.bind(a, b, [la, lb], layers, path, dial_ms);
+    }
+
+    /// Key the link `[la, lb]` over `layers` and hand it to both calls.
+    fn bind(
+        &mut self,
+        a: usize,
+        b: usize,
+        [la, lb]: [LinkHandle; 2],
+        [layer_a, layer_b]: [Arc<dyn LinkLayer>; 2],
+        path: PathKind,
+        dial_ms: Option<u64>,
+    ) {
+        let id = u8::try_from(a * 8 + b + 3).unwrap();
+        let hs = HsLinkId([id; 16]);
+        // The keys: a first-contact handshake.
+        let resp: Arc<dyn StaticDecap> = Arc::new(SoftStatic::from_seed(&[1; 32]));
+        let init = Arc::new(SoftStatic::from_seed(&[2; 32]));
+        let mut rng = StdRng::seed_from_u64(11 + u64::from(id));
+        let (mut ih, parts) =
+            InitiatorHandshake::start(hs, "i", "r", &resp.public(), Some(init), 402, &mut rng)
+                .unwrap();
+        let ResponderStep::Answer {
+            parts_to_send,
+            keys: rk0,
+            state: mut rh,
+            ..
+        } = ResponderHandshake::accept(hs, "r", &resp, |_, _| None, &parts, 402, &mut rng).unwrap()
+        else {
+            panic!("the responder answers");
+        };
+        let (mut ik0, mut confirm) = (None, vec![]);
+        for p in &parts_to_send {
+            if let InitiatorStep::Keyed {
+                keys,
+                confirm_frame_plaintext,
+                ..
+            } = ih.on_parts(p).unwrap()
+            {
+                ik0 = Some(keys);
+                confirm = confirm_frame_plaintext;
+            }
+        }
+        rh.confirm(&confirm).unwrap();
+        let seal_a = SharedSeal::new(LinkSeal::new(&ik0.unwrap(), Role::Initiator, hs));
+        let seal_b = SharedSeal::new(LinkSeal::new(&rk0, Role::Responder, hs));
+        let (port_a, sink_a, media_a) = media_endpoint(la, layer_a, seal_a.clone());
+        let (port_b, sink_b, media_b) = media_endpoint(lb, layer_b, seal_b.clone());
+        port_a.gate().set(GateState::Open);
+        port_b.gate().set(GateState::Open);
+        lock(&self.nodes[a].sinks).insert(la, sink_a);
+        lock(&self.nodes[b].sinks).insert(lb, sink_b);
+        // The control bridge: what one wire sends on its frame channel arrives
+        // as `Frame::Call` at the other.
+        let (tx_a, mut rx_a) = mpsc::channel::<Frame>(CONTROL_BACKLOG);
+        let (tx_b, mut rx_b) = mpsc::channel::<Frame>(CONTROL_BACKLOG);
+        let (wire_a, wire_b) = (self.nodes[a].wire.clone(), self.nodes[b].wire.clone());
+        let into_b = wire_b.clone();
+        // A node of 47.8.0 drops this message unread, and says none.
+        let unsaid = |old: &AtomicBool, bytes: &[u8]| {
+            old.load(Ordering::Relaxed) && crate::call::wire::Carries::decode(bytes).is_some()
+        };
+        let (old_a, old_b) = (Arc::clone(&self.older), Arc::clone(&self.older));
+        tokio::spawn(async move {
+            while let Some(f) = rx_a.recv().await {
+                if let Frame::Call { bytes } = f {
+                    if !unsaid(&old_a, &bytes) {
+                        into_b.on_call_frame(lb, &bytes);
+                    }
+                }
+            }
+        });
+        let into_a = wire_a.clone();
+        tokio::spawn(async move {
+            while let Some(f) = rx_b.recv().await {
+                if let Frame::Call { bytes } = f {
+                    if !unsaid(&old_b, &bytes) {
+                        into_a.on_call_frame(la, &bytes);
+                    }
+                }
+            }
+        });
+        self.ends.insert(
+            (a, b),
+            End {
+                port: port_a.clone(),
+                seal: seal_a.clone(),
+                link: la,
+                link_id: hs.0,
+            },
+        );
+        self.ends.insert(
+            (b, a),
+            End {
+                port: port_b.clone(),
+                seal: seal_b.clone(),
+                link: lb,
+                link_id: hs.0,
+            },
+        );
+        wire_a.on_link_attributed(CallLinkInput {
+            link: la,
+            peer: PeerRef::new(self.nodes[b].name),
+            link_id: hs.0,
+            frames_out: tx_a,
+            media: port_a,
+            media_in: media_a,
+            seal: seal_a,
+            shaped: false,
+            path,
+            dial_ms,
+        });
+        wire_b.on_link_attributed(CallLinkInput {
+            link: lb,
+            peer: PeerRef::new(self.nodes[a].name),
+            link_id: hs.0,
+            frames_out: tx_b,
+            media: port_b,
+            media_in: media_b,
+            seal: seal_b,
+            shaped: false,
+            path,
+            dial_ms,
+        });
+    }
+
+    fn spec(&self, node: usize) -> JoinSpec {
+        JoinSpec {
+            room: room(),
+            call_id: CALL,
+            opened: node == 0,
+            signer: None,
+            roster: self.roster.clone(),
+            attendees: self.nodes.iter().map(|n| PeerRef::new(n.name)).collect(),
+            relay: true,
+            layers: LayerPolicy::UNCAPPED,
+        }
+    }
+
+    /// Each call reads its node's budget, and tells its host the target.
+    fn hear_the_line(&self) {
+        for n in &self.nodes {
+            let gauges = crate::mesh::budget::MeshCallGauges::new(
+                n.budget.clone(),
+                n.mem.clone(),
+                Arc::new(NodeClock(n.clock.clone())),
+            );
+            n.wire.set_gauges(Arc::new(gauges));
+        }
+    }
+
+    async fn join_all(&self) {
+        for i in 0..self.nodes.len() {
+            let out = self.nodes[i].wire.join(self.spec(i)).await.unwrap();
+            assert_eq!(out, JoinOutcome::Started);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    async fn publish(&self, node: usize) -> StreamId {
+        self.nodes[node]
+            .wire
+            .publish_track(
+                CodecMap::new([CodecToken::Opus]).unwrap(),
+                Framing::None,
+                StreamKind::Media,
+            )
+            .await
+            .unwrap()
+    }
+
+    fn say(&self, node: usize, stream: StreamId, text: &str) {
+        self.nodes[node]
+            .wire
+            .push_media(
+                stream,
+                MediaFrame {
+                    codec: CodecClass::Opaque,
+                    layer: Layer::BASE,
+                    bytes: text.as_bytes().to_vec(),
+                    capture_ms: self.nodes[node].clock.now_ms(),
+                },
+            )
+            .unwrap();
+    }
+
+    /// Say `n` things 40 ms apart, `prefix-0`, `prefix-1`, ...
+    async fn talk(&self, node: usize, stream: StreamId, prefix: &str, n: usize) {
+        for i in 0..n {
+            self.say(node, stream, &format!("{prefix}-{i}"));
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+}
+
+async fn drain(w: &CallWire) -> Vec<ReceivedFrame> {
+    let mut v = Vec::new();
+    while let Ok(Some(f)) =
+        tokio::time::timeout(Duration::from_millis(60), w.next_call_frame()).await
+    {
+        v.push(f);
+    }
+    v
+}
+
+fn texts(v: &[ReceivedFrame]) -> Vec<String> {
+    v.iter()
+        .map(|f| String::from_utf8_lossy(&f.bytes).into_owned())
+        .collect()
+}
+
+fn series(prefix: &str, range: std::ops::Range<usize>) -> Vec<String> {
+    range.map(|i| format!("{prefix}-{i}")).collect()
+}
+
+// =================================================================== the tests
+
+/// Two members hear each other over real links: the chunks are sealed for the
+/// hop, ride the link seal's datagram lane across `MemNet`, and arrive in order.
+#[tokio::test(start_paused = true)]
+async fn two_members_hear_each_other_over_real_links() {
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let (sa, sb) = (w.publish(0).await, w.publish(1).await);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.talk(0, sa, "a", 8).await;
+    w.talk(1, sb, "b", 8).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(texts(&drain(&w.nodes[1].wire).await), series("a", 0..8));
+    assert_eq!(texts(&drain(&w.nodes[0].wire).await), series("b", 0..8));
+    assert_eq!(w.nodes[1].wire.count("av_chunk_trailer_invalid"), 0);
+    assert_eq!(w.nodes[1].wire.count("call_key_not_held"), 0);
+    assert_eq!(
+        w.nodes[0].wire.call_reach().await.unwrap(),
+        vec![PeerRef::new("bob")]
+    );
+}
+
+/// A lost datagram comes again, the first of a call too. With a node of 47.8.0 it
+/// never does, and the hop resyncs past it: the next chunk opens, and the window
+/// gives up on the lost one by its deadline.
+#[tokio::test(start_paused = true)]
+async fn a_lost_datagram_comes_again_and_from_an_older_node_never_does() {
+    for older in [false, true] {
+        let mut w = World::new(&["alice", "bob"]).await;
+        w.older.store(older, Ordering::Relaxed);
+        w.connect(0, 1).await;
+        w.join_all().await;
+        let sa = w.publish(0).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (a, b) = (w.nodes[0].hash, w.nodes[1].hash);
+        w.net.lose_next_datagrams(a, b, 1);
+        w.talk(0, sa, "m", 6).await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let heard = texts(&drain(&w.nodes[1].wire).await);
+        assert_eq!(
+            heard,
+            series("m", usize::from(older)..6),
+            "older {older}: the first chunk was lost, the rest opened"
+        );
+        assert_eq!(w.nodes[1].wire.count("av_hop_open_failed"), 0);
+    }
+}
+
+/// A member cannot forge another member's stream through a relay: carol holds
+/// the room's keys and alice's stream id, signs with a chunk key of her own, and
+/// seals the hop correctly on her link to bob. Bob drops it at the first hop,
+/// by name, and nothing is delivered.
+#[tokio::test(start_paused = true)]
+async fn a_member_cannot_forge_another_members_stream_through_a_relay() {
+    let mut w = World::new(&["alice", "bob", "carol"]).await;
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        w.connect(a, b).await;
+    }
+    w.join_all().await;
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.say(0, sa, "real");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        texts(&drain(&w.nodes[1].wire).await),
+        vec!["real".to_owned()]
+    );
+    // Carol builds a chunk of alice's stream under its own key, signed by herself.
+    let seed = w.hub.seed(CALL, "carol", 1).unwrap().seed;
+    let dek = crate::call::keys::FixedKeys::new()
+        .with_key(1, **seed)
+        .stream_dek(1, &sa)
+        .unwrap();
+    let mut forger = Sender::new();
+    forger
+        .add_stream(OwnStream::new(
+            sa,
+            1,
+            crate::call::auth::ChunkSigner::from_seed(sa, 1, &[0x66; 32]).unwrap(),
+            dek,
+            Framing::None,
+        ))
+        .unwrap();
+    let now = w.nodes[2].clock.now_ms();
+    let units = forger
+        .push(
+            now,
+            sa,
+            &MediaFrame {
+                codec: CodecClass::Opaque,
+                layer: Layer::BASE,
+                bytes: b"forged".to_vec(),
+                capture_ms: now,
+            },
+            false,
+        )
+        .unwrap();
+    // Sealed for the hop with carol's real hop key on her link to bob, and sent
+    // through her real media port.
+    let end = w.ends[&(2, 1)].clone();
+    let hop_key = CallHopKey::from_bytes(*end.seal.hop_keys().seal.as_bytes());
+    let mut hop = HopLink::new(hop_key, end.link_id, 0);
+    let unit = PaceUnit {
+        class: CallClass::Audio,
+        link: CallLinkId(end.link.0),
+        bytes: Arc::clone(&units[0].bytes),
+        wire_bytes: units[0].wire_bytes(),
+        deadline_ms: Some(units[0].deadline_ms),
+        lane: CallLane::Datagram,
+    };
+    let sent = hop
+        .send(now, &unit, &MediaAdapter(end.port.clone()))
+        .unwrap();
+    assert_eq!(sent, HopSent::Sent);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        w.nodes[1].wire.count("call_chunk_unsolicited"),
+        1,
+        "dropped at the first hop"
+    );
+    assert!(
+        drain(&w.nodes[1].wire).await.is_empty(),
+        "nothing was delivered"
+    );
+    assert_eq!(w.nodes[1].wire.count("call_chunk_forwarded"), 0);
+    // Alice is still heard.
+    w.say(0, sa, "still real");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        texts(&drain(&w.nodes[1].wire).await),
+        vec!["still real".to_owned()]
+    );
+}
+
+/// A member removed mid-call. The call group's next epoch is made without it:
+/// it holds no key of it, its leg goes down, its own call ends, and it still
+/// holds what it heard. `Receive.NoDeliveryPastRevocation`.
+#[tokio::test(start_paused = true)]
+async fn a_removed_member_hears_nothing_after_the_removal() {
+    let mut w = World::new(&["alice", "bob", "carol"]).await;
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        w.connect(a, b).await;
+    }
+    w.join_all().await;
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.talk(0, sa, "before", 4).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for i in [1, 2] {
+        assert_eq!(
+            texts(&drain(&w.nodes[i].wire).await),
+            series("before", 0..4)
+        );
+    }
+    let _ = events(&w.nodes[0].wire).await;
+    w.hub.remove(CALL, "carol");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        leg_downs(&events(&w.nodes[0].wire).await),
+        vec![("carol".to_owned(), "left_group")]
+    );
+    assert!(matches!(
+        events(&w.nodes[2].wire).await.last(),
+        Some(WireEvent::Ended(s)) if s.cause == token::GROUP_LEFT
+    ));
+    w.talk(0, sa, "after", 4).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let heard = drain(&w.nodes[1].wire).await;
+    assert_eq!(texts(&heard), series("after", 0..4));
+    assert!(heard.iter().all(|f| f.epoch == 2), "at the new epoch");
+    assert!(w.holds(2, 1) && !w.holds(2, 2), "carol's keys stop there");
+}
+
+/// While a removal is held and no Commit realises it: the removed member's leg
+/// goes down at once, the others are still spoken to at the old epoch for two
+/// seconds, then nothing is sealed, and the Commit ends the silence.
+#[tokio::test(start_paused = true)]
+async fn a_removal_without_a_commit_silences_own_media_after_two_seconds() {
+    let mut w = World::new(&["alice", "bob", "carol"]).await;
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        w.connect(a, b).await;
+    }
+    w.join_all().await;
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _ = events(&w.nodes[0].wire).await;
+    w.hub.hold_removal(CALL, "carol");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        leg_downs(&events(&w.nodes[0].wire).await),
+        vec![("carol".to_owned(), "member_removed")]
+    );
+    w.talk(0, sa, "grace", 3).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    w.talk(0, sa, "held", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(texts(&drain(&w.nodes[1].wire).await), series("grace", 0..3));
+    assert_eq!(w.nodes[0].wire.count("call_own_media_held_for_removal"), 3);
+    w.hub.remove(CALL, "carol");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    w.talk(0, sa, "on", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let heard = drain(&w.nodes[1].wire).await;
+    assert_eq!(texts(&heard), series("on", 0..3));
+    assert!(heard.iter().all(|f| f.epoch == 2));
+    assert!(drain(&w.nodes[2].wire).await.is_empty());
+    w.nodes[0].wire.end_call().unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let Some(WireEvent::Ended(s)) = events(&w.nodes[0].wire).await.pop() else {
+        panic!("the call ended");
+    };
+    assert!((600..1_500).contains(&s.paused_ms), "{}", s.paused_ms);
+}
+
+/// Alice is heard by carol by way of bob, whose clock is three seconds ahead of hers
+/// or behind. Would catch: a relay that takes the speaker's time for its own, and
+/// throws away all it should pass on, or sends what is long too old.
+#[tokio::test(start_paused = true)]
+async fn a_relay_whose_clock_is_off_passes_on_all_the_same() {
+    for ahead in [[0, 3_000, 0], [3_000, 0, 3_000]] {
+        let names = ["alice", "bob", "carol"];
+        let mut w = World::with_clocks(&names, GroupHub::founded_with(&names), &ahead);
+        w.connect(0, 1).await;
+        w.connect(1, 2).await;
+        w.join_all().await;
+        let sa = w.publish(0).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        for node in &w.nodes {
+            drain(&node.wire).await;
+        }
+        w.talk(0, sa, "through", 20).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let heard = drain(&w.nodes[2].wire).await;
+        let bob = w.nodes[1].wire.call_counters();
+        assert_eq!(texts(&heard), series("through", 0..20), "{ahead:?} {bob:?}");
+    }
+}
+
+/// A fork of the call's group: nothing is sealed at the undecided epoch. Where
+/// nobody is being removed the call goes on at the epoch before it; with a removal
+/// held it falls silent after two seconds, until a branch stands.
+///
+/// Would catch: an epoch used because the group moved to it, with no key of a
+/// branch that stands; a fork that buys a removed member more than two seconds.
+#[tokio::test(start_paused = true)]
+async fn a_forked_group_gives_the_call_no_key_until_a_branch_stands() {
+    let mut w = World::new(&["alice", "bob", "carol"]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.hub.fork(CALL);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    w.talk(0, sa, "before", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let heard = drain(&w.nodes[1].wire).await;
+    assert_eq!(texts(&heard), series("before", 0..3));
+    assert!(heard.iter().all(|f| f.epoch == 1));
+    w.hub.hold_removal(CALL, "carol");
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    w.talk(0, sa, "held", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(drain(&w.nodes[1].wire).await.is_empty());
+    assert_eq!(w.nodes[0].wire.count("call_own_media_held_for_removal"), 3);
+    w.hub.remove(CALL, "carol");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    w.talk(0, sa, "on", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let heard = drain(&w.nodes[1].wire).await;
+    assert_eq!(texts(&heard), series("on", 0..3));
+    assert!(heard.iter().all(|f| f.epoch == 2));
+}
+
+/// A device let in on the branch that was decided against is told so by a name of
+/// its own, once, and its call is not ended: rows any member can write must not end
+/// it.
+///
+/// Would catch: a participant who hears nobody and is never told why; a name for
+/// every look at the group; a call ended on such a row.
+#[tokio::test(start_paused = true)]
+async fn a_device_on_the_losing_branch_is_told_that_the_call_went_on() {
+    let mut w = World::new(&["alice", "bob", "carol"]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.hub.went_on_without(CALL, "bob");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    for (i, want) in [(0, 0), (1, 1)] {
+        let seen = events(&w.nodes[i].wire).await;
+        let told = |f: fn(&WireEvent) -> bool| seen.iter().filter(|e| f(e)).count();
+        assert_eq!(
+            told(|e| matches!(e, WireEvent::GroupWentOn { .. })),
+            want,
+            "{seen:?}"
+        );
+        assert_eq!(told(|e| matches!(e, WireEvent::Ended(_))), 0, "{seen:?}");
+    }
+    assert_eq!(w.nodes[1].wire.count(token::GROUP_WENT_ON), 1);
+}
+
+/// Two removals, the second held before the first one's Commit. Each has its own
+/// two seconds: the Commit that realises the first does not end the second's, nor
+/// is the second cut short by the first.
+#[tokio::test(start_paused = true)]
+async fn each_removal_has_its_own_two_seconds() {
+    let mut w = World::new(&["alice", "bob", "carol", "dave"]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.hub.hold_removal(CALL, "carol");
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    w.hub.hold_removal(CALL, "dave");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    w.hub.remove(CALL, "carol");
+    // Two seconds after carol's removal, half a second before dave's are over.
+    tokio::time::sleep(Duration::from_millis(1_400)).await;
+    w.talk(0, sa, "still", 3).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    w.talk(0, sa, "held", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let heard = drain(&w.nodes[1].wire).await;
+    assert_eq!(texts(&heard), series("still", 0..3));
+    assert!(heard.iter().all(|f| f.epoch == 2), "carol's epoch is over");
+    assert_eq!(w.nodes[0].wire.count("call_own_media_held_for_removal"), 3);
+    w.hub.remove(CALL, "dave");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    w.talk(0, sa, "on", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let heard = drain(&w.nodes[1].wire).await;
+    assert_eq!(texts(&heard), series("on", 0..3));
+    assert!(heard.iter().all(|f| f.epoch == 3));
+}
+
+/// An attendee who left no KeyPackage is told by a name of its own, once, and the
+/// call goes on without it.
+///
+/// Would catch: an older app that reads as merely not reachable; a name for
+/// every look at the group.
+#[tokio::test(start_paused = true)]
+async fn an_attendee_without_a_key_package_is_told_as_one_that_must_update() {
+    let hub = GroupHub::new();
+    hub.without_package("carol");
+    let mut w = World::with_hub(&["alice", "bob", "carol"], hub);
+    w.connect(0, 1).await;
+    let spec = JoinSpec {
+        opened: true,
+        ..w.spec(0)
+    };
+    w.nodes[0].wire.join(spec).await.unwrap();
+    let spec = JoinSpec {
+        opened: false,
+        ..w.spec(1)
+    };
+    w.nodes[1].wire.join(spec).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    for n in &w.nodes[..2] {
+        let told: Vec<String> = events(&n.wire)
+            .await
+            .iter()
+            .filter_map(|e| match e {
+                WireEvent::Call {
+                    event: CallEvent::PeerMustUpdate { peer },
+                    ..
+                } => Some(peer.0.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, vec!["carol".to_owned()], "{}", n.name);
+        assert_eq!(n.wire.count(token::NO_KEY_PACKAGE), 1);
+    }
+    assert_eq!(
+        w.nodes[0].wire.call_reach().await.unwrap(),
+        vec![PeerRef::new("bob")]
+    );
+}
+
+/// Counts what the call asks of the runtime's media links.
+#[derive(Default)]
+struct Asked(Mutex<Vec<(&'static str, String)>>);
+impl MediaLinks for Asked {
+    fn want(&self, peer: &PeerRef, _room: &RoomRef) {
+        lock(&self.0).push(("want", peer.0.to_string()));
+    }
+    fn release(&self, peer: &PeerRef) {
+        lock(&self.0).push(("release", peer.0.to_string()));
+    }
+}
+
+/// Two members each in a call of its own, each naming the other as an attendee:
+/// no leg comes up, each host is told once, and no link is asked for again.
+#[tokio::test(start_paused = true)]
+async fn members_of_two_calls_get_no_leg_and_no_redial() {
+    let mut w = World::with_hub(&["alice", "bob"], GroupHub::new());
+    let asked: Vec<Arc<Asked>> = (0..2).map(|_| Arc::default()).collect();
+    for (i, links) in asked.iter().enumerate() {
+        w.nodes[i].wire.set_media_links(links.clone());
+        let spec = JoinSpec {
+            call_id: CallId([u8::try_from(i).unwrap() + 1; 32]),
+            opened: true,
+            ..w.spec(i)
+        };
+        assert_eq!(
+            w.nodes[i].wire.join(spec).await.unwrap(),
+            JoinOutcome::Started
+        );
+    }
+    w.connect(0, 1).await;
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    for (i, links) in asked.iter().enumerate() {
+        let other = w.nodes[1 - i].name;
+        let ev = events(&w.nodes[i].wire).await;
+        assert!(leg_ups(&ev).is_empty(), "{ev:?}");
+        let told = ev
+            .iter()
+            .filter(|e| matches!(e, WireEvent::Call { event: CallEvent::PeerInOtherCall { peer }, .. } if *peer == PeerRef::new(other)))
+            .count();
+        assert_eq!(told, 1);
+        assert_eq!(w.nodes[i].wire.count(token::LEG_OTHER_CALL), 1);
+        assert_eq!(
+            *lock(&links.0),
+            vec![("want", other.to_owned()), ("release", other.to_owned())]
+        );
+        assert!(w.nodes[i].wire.call_reach().await.unwrap().is_empty());
+    }
+    // Bob moves to alice's call: he is let in and the one link is a leg.
+    w.nodes[1].wire.end_call().unwrap();
+    let spec = JoinSpec {
+        call_id: CallId([1; 32]),
+        opened: false,
+        ..w.spec(1)
+    };
+    assert!(matches!(
+        w.nodes[1].wire.join(spec).await.unwrap(),
+        JoinOutcome::Waiting { .. }
+    ));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for i in 0..2 {
+        assert_eq!(leg_ups(&events(&w.nodes[i].wire).await).len(), 1);
+    }
+}
+
+/// Two members of one call: one leg, checked, named by the call.
+#[tokio::test(start_paused = true)]
+async fn members_of_one_call_get_one_checked_leg() {
+    let mut w = World::with_hub(&["alice", "bob"], GroupHub::new());
+    w.nodes[0].wire.join(w.spec(0)).await.unwrap();
+    w.nodes[1].wire.join(w.spec(1)).await.unwrap();
+    w.connect(0, 1).await;
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    for i in 0..2 {
+        let ev = events(&w.nodes[i].wire).await;
+        assert!(matches!(
+            leg_ups(&ev)[..],
+            [CallEvent::LegUp {
+                call_id: CALL,
+                call_checked: true,
+                ..
+            }]
+        ));
+        assert!(leg_downs(&ev).is_empty());
+        assert_eq!(w.nodes[i].wire.count(token::LEG_OTHER_CALL), 0);
+    }
+}
+
+/// A member that did not open the call asks over the link, is let in, and both
+/// hear each other. What the host is told: waiting, started, the first sound
+/// with its steps in order.
+#[tokio::test(start_paused = true)]
+async fn a_joiner_asks_is_let_in_and_hears() {
+    let mut w = World::with_hub(&["alice", "bob"], GroupHub::new());
+    w.nodes[0].wire.join(w.spec(0)).await.unwrap();
+    let sa = w.publish(0).await;
+    assert_eq!(
+        w.nodes[1].wire.join(w.spec(1)).await.unwrap(),
+        JoinOutcome::Waiting {
+            cause: token::WAITING_LET_IN
+        }
+    );
+    assert!(matches!(
+        w.nodes[1]
+            .wire
+            .publish_track(
+                CodecMap::new([CodecToken::Opus]).unwrap(),
+                Framing::None,
+                StreamKind::Media
+            )
+            .await,
+        Err(CallWireError::Call(CallError::PublishRefused(
+            "call_key_not_held"
+        )))
+    ));
+    w.connect(0, 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let sb = w.publish(1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.talk(0, sa, "a", 3).await;
+    w.talk(1, sb, "b", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(texts(&drain(&w.nodes[1].wire).await), series("a", 0..3));
+    assert_eq!(texts(&drain(&w.nodes[0].wire).await), series("b", 0..3));
+    let ev = events(&w.nodes[1].wire).await;
+    assert!(matches!(ev[0], WireEvent::Waiting { .. }));
+    assert_eq!(
+        ev.iter()
+            .filter(|e| matches!(e, WireEvent::Started { .. }))
+            .count(),
+        1
+    );
+    let steps: Vec<FirstSound> = ev
+        .iter()
+        .filter_map(|e| match e {
+            WireEvent::FirstSound { steps, .. } => Some(*steps),
+            _ => None,
+        })
+        .collect();
+    let [FirstSound {
+        knocked_ms: Some(k),
+        member_ms: Some(m),
+        heard_ms: Some(h),
+    }] = steps[..]
+    else {
+        panic!("{steps:?}");
+    };
+    assert!(k <= m && m < h, "{k} {m} {h}");
+}
+
+/// Nobody is there to let a member in: the join ends by name and the host opens
+/// a call of its own.
+#[tokio::test(start_paused = true)]
+async fn a_join_nobody_answers_ends_by_name_and_a_new_call_opens() {
+    let w = World::with_hub(&["alice", "bob"], GroupHub::new());
+    w.nodes[1].wire.join(w.spec(1)).await.unwrap();
+    tokio::time::sleep(LET_IN_WITHIN.checked_sub(Duration::from_secs(1)).unwrap()).await;
+    let ev = events(&w.nodes[1].wire).await;
+    assert!(
+        matches!(
+            ev[..],
+            [
+                WireEvent::Waiting { .. },
+                WireEvent::Call {
+                    event: CallEvent::Stranded,
+                    ..
+                }
+            ]
+        ),
+        "still waiting, and told that nobody is reached: {ev:?}"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(matches!(
+        events(&w.nodes[1].wire).await.last(),
+        Some(WireEvent::Ended(s)) if s.cause == token::NOT_LET_IN
+    ));
+    let spec = JoinSpec {
+        call_id: CallId([9; 32]),
+        opened: true,
+        ..w.spec(1)
+    };
+    assert_eq!(
+        w.nodes[1].wire.join(spec).await.unwrap(),
+        JoinOutcome::Started
+    );
+}
+
+async fn events(w: &CallWire) -> Vec<WireEvent> {
+    let mut v = Vec::new();
+    while let Some(e) = w.try_call_event().await {
+        v.push(e);
+    }
+    v
+}
+
+fn leg_ups(v: &[WireEvent]) -> Vec<CallEvent> {
+    v.iter()
+        .filter_map(|e| match e {
+            WireEvent::Call {
+                event: e @ CallEvent::LegUp { .. },
+                ..
+            } => Some(e.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn leg_downs(v: &[WireEvent]) -> Vec<(String, &'static str)> {
+    v.iter()
+        .filter_map(|e| match e {
+            WireEvent::Call {
+                event: CallEvent::LegDown { peer, cause, .. },
+                ..
+            } => Some((peer.0.to_string(), *cause)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A host that reads nothing stalls nothing: the publisher never waits, the
+/// receiver keeps its newest 512 frames and counts what it dropped.
+/// `Receive.LoopNeverBlocks`.
+#[tokio::test(start_paused = true)]
+async fn a_member_whose_host_never_reads_frames_keeps_its_place() {
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for i in 0..700 {
+        w.say(0, sa, &format!("f-{i}"));
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (waiting, dropped) = w.nodes[1].wire.call_frames_waiting();
+    assert_eq!(waiting, 512);
+    assert!(dropped > 0);
+    // And bob can still be heard by alice meanwhile.
+    let sb = w.publish(1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.say(1, sb, "still here");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(texts(&drain(&w.nodes[0].wire).await).contains(&"still here".to_owned()));
+}
+
+/// A member unreachable directly is heard through another member that asked for
+/// no frames of the stream: bob opens nothing of alice's and still carries her
+/// media to carol. (That a relay needs no key is the core's own witness.)
+/// `EnvelopeCost.NoUnverifiedForward`.
+#[tokio::test(start_paused = true)]
+async fn a_member_unreachable_directly_is_heard_through_a_relay() {
+    // Alice and carol have no link.
+    let mut w = World::new(&["alice", "bob", "carol"]).await;
+    w.connect(0, 1).await;
+    w.connect(1, 2).await;
+    w.join_all().await;
+    let sa = w.publish(0).await;
+    // Bob asks for no frames of it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.nodes[1].wire.unsubscribe_track(sa).unwrap();
+    // Carol learns of the stream through bob, then picks him as her parent.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    w.talk(0, sa, "relayed", 10).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let heard = texts(&drain(&w.nodes[2].wire).await);
+    assert_eq!(
+        heard,
+        series("relayed", 0..10),
+        "carol opened what bob carried"
+    );
+    assert!(
+        drain(&w.nodes[1].wire).await.is_empty(),
+        "bob delivered nothing"
+    );
+}
+
+/// A call start waits for a store that cannot say yet, by name, and is never
+/// refused; it starts when the store answers. A store that says no refuses by
+/// name, and a second call is refused while one runs.
+#[tokio::test(start_paused = true)]
+async fn a_call_start_waits_for_the_store_and_is_never_refused_for_waiting() {
+    let w = World::new(&["alice", "bob"]).await;
+    w.members.unavailable.store(true, Ordering::SeqCst);
+    let out = w.nodes[0].wire.join(w.spec(0)).await.unwrap();
+    assert_eq!(
+        out,
+        JoinOutcome::Waiting {
+            cause: "call_store_unavailable"
+        }
+    );
+    assert!(w.nodes[0].wire.start_pending());
+    assert!(matches!(
+        w.nodes[0].wire.try_call_event().await,
+        Some(WireEvent::Waiting { .. })
+    ));
+    assert!(w.nodes[0].wire.call_reach().await.is_err(), "no call yet");
+    // Still waiting, still not refused.
+    w.nodes[0].wire.retry_pending().await;
+    assert!(w.nodes[0].wire.start_pending());
+    // A second start while one waits is refused by name.
+    assert_eq!(
+        w.nodes[0].wire.join(w.spec(0)).await.unwrap_err(),
+        CallWireError::AlreadyInACall
+    );
+    // The store answers.
+    w.members.unavailable.store(false, Ordering::SeqCst);
+    w.nodes[0].wire.retry_pending().await;
+    assert!(!w.nodes[0].wire.start_pending());
+    assert!(matches!(
+        w.nodes[0].wire.try_call_event().await,
+        Some(WireEvent::Started { .. })
+    ));
+    assert!(w.nodes[0].wire.call_reach().await.unwrap().is_empty());
+    // Not a member: refused by name.
+    lock(&w.members.verdicts).insert(PeerRef::new("bob"), MemberVerdict::NotMember);
+    let e = w.nodes[1].wire.join(w.spec(1)).await.unwrap_err();
+    assert_eq!(e, CallWireError::NotAMember);
+    assert_eq!(e.token(), "call_not_a_member");
+    // A store that is waiting (a row still held) waits, it does not refuse.
+    lock(&w.members.verdicts).insert(PeerRef::new("bob"), MemberVerdict::Waiting);
+    assert_eq!(
+        w.nodes[1].wire.join(w.spec(1)).await.unwrap(),
+        JoinOutcome::Waiting {
+            cause: "call_store_waiting"
+        }
+    );
+}
+
+/// Calls ride unshaped links only: a shaped link is ignored and counted, and
+/// carries nothing.
+#[tokio::test(start_paused = true)]
+async fn a_call_rides_unshaped_links_only() {
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.connect(0, 1).await;
+    // Take the link back out of the wire, then offer it again as shaped.
+    let end = w.ends[&(0, 1)].clone();
+    w.nodes[0].wire.on_link_closed(end.link);
+    let (tx, _rx) = mpsc::channel::<Frame>(4);
+    let layer: Arc<dyn LinkLayer> = w.nodes[0].mem.clone();
+    let (port, _sink, media_in) = media_endpoint(end.link, layer, end.seal.clone());
+    w.nodes[0].wire.on_link_attributed(CallLinkInput {
+        link: end.link,
+        peer: PeerRef::new("bob"),
+        link_id: end.link_id,
+        frames_out: tx,
+        media: port,
+        media_in,
+        seal: end.seal,
+        shaped: true,
+        path: PathKind::Unknown,
+        dial_ms: None,
+    });
+    assert_eq!(w.nodes[0].wire.count(token::LINK_SHAPED), 1);
+    w.join_all().await;
+    assert!(w.nodes[0].wire.call_reach().await.unwrap().is_empty());
+}
+
+/// A link attributed after the call started comes into it, and a link whose
+/// peer is not on the roster does not.
+#[tokio::test(start_paused = true)]
+async fn a_link_attributed_after_the_start_joins_the_call_and_a_stranger_does_not() {
+    let mut w = World::new(&["alice", "bob", "dave"]).await;
+    // Dave is a node on the network but not on the call's roster.
+    let mut small = w.spec(0);
+    small.roster.members.truncate(2);
+    assert_eq!(
+        w.nodes[0].wire.join(small).await.unwrap(),
+        JoinOutcome::Started
+    );
+    w.nodes[1].wire.join(w.spec(1)).await.unwrap();
+    w.connect(0, 1).await;
+    w.connect(0, 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        w.nodes[0].wire.call_reach().await.unwrap(),
+        vec![PeerRef::new("bob")]
+    );
+    assert_eq!(w.nodes[0].wire.count(token::LINK_NOT_ON_ROSTER), 1);
+    // A control frame on a link the wire never knew is counted, not heard.
+    w.nodes[0].wire.on_call_frame(LinkHandle(9_999), &[1, 2, 3]);
+    assert_eq!(w.nodes[0].wire.count(token::FRAME_UNKNOWN_LINK), 1);
+    // Ending the call ends it once.
+    w.nodes[0].wire.end_call().unwrap();
+    assert_eq!(
+        w.nodes[0].wire.end_call().unwrap_err(),
+        CallWireError::NoCall
+    );
+}
+
+/// A joiner whose call has a member it reaches waits on: its Commit is on the
+/// way. Nobody is waited for without end, and a member that is gone is waited
+/// for no longer than one that never was.
+///
+/// Would catch: a joiner that gives up twenty seconds after it asked, a second
+/// before it is let in (CIRISServer#1121).
+#[tokio::test(start_paused = true)]
+async fn a_joiner_waits_on_while_a_member_is_reached() {
+    let ended = |ev: &[WireEvent]| {
+        ev.iter()
+            .any(|e| matches!(e, WireEvent::Ended(s) if s.cause == token::NOT_LET_IN))
+    };
+    for (gone_at, let_in_at) in [(None, Some(45)), (None, None), (Some(15), None)] {
+        let mut w = World::with_hub(&["alice", "bob"], GroupHub::new());
+        w.hub.shut(true);
+        w.nodes[0].wire.join(w.spec(0)).await.unwrap();
+        w.nodes[1].wire.join(w.spec(1)).await.unwrap();
+        w.connect(0, 1).await;
+        let mut over = None;
+        for s in 1..=70u64 {
+            if gone_at == Some(s) {
+                let (a, b) = (w.ends[&(0, 1)].link, w.ends[&(1, 0)].link);
+                w.nodes[0].wire.on_link_closed(a);
+                w.nodes[1].wire.on_link_closed(b);
+            }
+            if let_in_at == Some(s) {
+                w.hub.shut(false);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if over.is_none() && ended(&events(&w.nodes[1].wire).await) {
+                over = Some(s);
+            }
+        }
+        match (gone_at, let_in_at) {
+            (_, Some(_)) => assert_eq!(over, None, "let in late, and in the call"),
+            (Some(_), _) => assert!(matches!(over, Some(33..=36)), "{over:?}"),
+            _ => assert!(matches!(over, Some(59..=61)), "{over:?}"),
+        }
+    }
+}
+
+/// The call tells its group whom it reaches, how far each of them is, and which
+/// attendee has had no link yet: whose turn it is to commit is read from that
+/// (CIRISEdge#1245).
+///
+/// Would catch: a member that never learns that another is a Commit ahead and
+/// makes its own; somebody whose link was lost waited for as one on the way.
+#[tokio::test(start_paused = true)]
+async fn the_group_is_told_who_is_ahead_and_who_is_still_coming() {
+    let says = |linked: &[(&str, u64)], coming: &[&str]| {
+        let said = |epoch| CallSaid {
+            epoch,
+            making: false,
+        };
+        Some(CallReach {
+            at: 0,
+            linked: linked
+                .iter()
+                .map(|(d, e)| ((*d).to_owned(), said(*e)))
+                .collect(),
+            coming: coming.iter().map(|d| (*d).to_owned()).collect(),
+        })
+    };
+    let mut w = World::new(&["alice", "bob", "carol"]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    assert_eq!(w.hub.reached("bob"), says(&[("alice", 1)], &["carol"]));
+    // Alice made a Commit, and bob has not its row: her hello says so.
+    w.hub.advance(CALL, Some("bob"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(w.hub.reached("bob"), says(&[("alice", 2)], &["carol"]));
+    w.connect(1, 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        w.hub.reached("bob"),
+        says(&[("alice", 2), ("carol", 2)], &[])
+    );
+    // She begins the next one, and says so before it is made.
+    w.hub.making(CALL, "alice", true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut now = says(&[("alice", 2), ("carol", 2)], &[]).unwrap();
+    now.linked.get_mut("alice").unwrap().making = true;
+    assert_eq!(w.hub.reached("bob"), Some(now));
+    w.hub.making(CALL, "alice", false);
+    // Carol's link is lost: she is gone, not on her way.
+    let link = w.ends[&(1, 2)].link;
+    w.nodes[1].wire.on_link_closed(link);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(w.hub.reached("bob"), says(&[("alice", 2)], &[]));
+}
+
+// ---------------------------------------------- a member holding two links
+
+/// Would catch a member dropped from the call when its OLDER link closes while a
+/// newer one carries the call: the member stays, and still hears.
+#[tokio::test(start_paused = true)]
+async fn closing_the_older_of_two_links_to_a_member_keeps_the_member_in_the_call() {
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.connect(0, 1).await;
+    let first = (w.ends[&(0, 1)].link, w.ends[&(1, 0)].link);
+    w.join_all().await;
+    w.connect(0, 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.nodes[0].wire.on_link_closed(first.0);
+    w.nodes[1].wire.on_link_closed(first.1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        w.nodes[0].wire.call_reach().await.unwrap(),
+        vec![PeerRef::new("bob")],
+        "bob is still linked"
+    );
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.talk(0, sa, "a", 6).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(texts(&drain(&w.nodes[1].wire).await), series("a", 0..6));
+}
+
+/// A call that moves to a second link: the leg is replaced, the member stays one
+/// member of the group, and a later epoch does not wait for the older link.
+///
+/// Would catch: a second link refused, or let in as a second device; a leg told
+/// up before the first one is told down.
+#[tokio::test(start_paused = true)]
+async fn a_second_link_to_a_member_replaces_the_leg_and_adds_nobody() {
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _ = events(&w.nodes[0].wire).await;
+    w.connect(0, 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let ev = events(&w.nodes[0].wire).await;
+    assert_eq!(leg_downs(&ev), vec![("bob".to_owned(), "replaced")]);
+    assert_eq!(leg_words(&ev, "bob"), vec![false, true], "down, then up");
+    assert_eq!(w.hub.epoch(CALL), 1, "nobody was added");
+    w.hub.advance(CALL, None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.talk(0, sa, "a", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let heard = drain(&w.nodes[1].wire).await;
+    assert_eq!(texts(&heard), series("a", 0..3));
+    assert!(heard.iter().all(|f| f.epoch == 2), "moved at once");
+    assert_eq!(
+        w.nodes[0].wire.call_reach().await.unwrap(),
+        vec![PeerRef::new("bob")]
+    );
+}
+
+/// Would catch a member dropped for good when the link the call is using
+/// closes first while an older link to it is still held: the older link is
+/// announced in its place and the member keeps hearing.
+#[tokio::test(start_paused = true)]
+async fn closing_the_link_in_use_hands_the_member_to_its_other_link() {
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    w.connect(0, 1).await;
+    let second = (w.ends[&(0, 1)].link, w.ends[&(1, 0)].link);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.nodes[0].wire.on_link_closed(second.0);
+    w.nodes[1].wire.on_link_closed(second.1);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        w.nodes[0].wire.call_reach().await.unwrap(),
+        vec![PeerRef::new("bob")],
+        "bob is still linked, over the older link"
+    );
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.talk(0, sa, "a", 6).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(texts(&drain(&w.nodes[1].wire).await), series("a", 0..6));
+}
+
+/// Would catch a call that mis-attributes a member after the roster shifts its
+/// index: the member with the lowest index leaves, the other two shift down,
+/// and what one of them publishes is still heard by the other, attributed to it.
+#[tokio::test(start_paused = true)]
+async fn a_member_whose_index_shifted_is_still_attributed_to_it() {
+    let mut w = World::new(&["alice", "bob", "carol"]).await;
+    w.connect(0, 1).await;
+    w.connect(0, 2).await;
+    w.connect(1, 2).await;
+    w.join_all().await;
+    // The member at index 0 (the lowest thumbprint) leaves the roster.
+    let low = w
+        .roster
+        .members
+        .iter()
+        .min_by_key(|m| m.thumbprint)
+        .unwrap()
+        .peer
+        .clone();
+    let rest: Vec<usize> = (0..3)
+        .filter(|i| PeerRef::new(w.nodes[*i].name) != low)
+        .collect();
+    let v2 = Roster {
+        version: 2,
+        members: w
+            .roster
+            .members
+            .iter()
+            .filter(|m| m.peer != low)
+            .cloned()
+            .collect(),
+    };
+    for &i in &rest {
+        w.nodes[i].wire.call_roster_changed(v2.clone()).unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (x, y) = (rest[0], rest[1]);
+    let sy = w.publish(y).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    w.talk(y, sy, "y", 6).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let got = drain(&w.nodes[x].wire).await;
+    assert!(
+        got.len() >= 6,
+        "{} frames; reach {:?}; counts {:?}",
+        got.len(),
+        w.nodes[x].wire.call_reach().await,
+        (
+            w.nodes[x].wire.call_counters(),
+            w.nodes[y].wire.call_counters()
+        )
+    );
+    assert!(got
+        .iter()
+        .all(|f| f.publisher == PeerRef::new(w.nodes[y].name)));
+}
+
+// ====================================================== stats, budget, summary
+
+/// Everything the wire has for the host now, in order.
+async fn events_of(w: &CallWire) -> Vec<WireEvent> {
+    let mut v = Vec::new();
+    while let Some(e) = w.try_call_event().await {
+        v.push(e);
+    }
+    v
+}
+
+fn call_events(v: &[WireEvent]) -> Vec<&CallEvent> {
+    v.iter()
+        .filter_map(|e| match e {
+            WireEvent::Call { event, .. } => Some(event),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The node's gauges, with the budget read from the real pacer core: the age
+/// the test sets is what the link layer's egress age would read, and the rate
+/// and the media share are what `Pacer::observe` makes of it.
+struct PacerGauges {
+    pacer: Mutex<Pacer>,
+    t0: tokio::time::Instant,
+    age: Mutex<Option<u64>>,
+    rtt: Mutex<Option<f64>>,
+    queue: Mutex<Option<f64>>,
+}
+
+impl PacerGauges {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pacer: Mutex::new(Pacer::new()),
+            t0: tokio::time::Instant::now(),
+            age: Mutex::new(None),
+            rtt: Mutex::new(None),
+            queue: Mutex::new(None),
+        })
+    }
+
+    fn set_age(&self, age: Option<u64>) {
+        *lock(&self.age) = age;
+    }
+}
+
+impl CallGauges for PacerGauges {
+    fn budget(&self) -> Option<CallBudget> {
+        let now = u64::try_from(self.t0.elapsed().as_millis()).unwrap();
+        let age = *lock(&self.age);
+        let mut p = lock(&self.pacer);
+        p.observe(now, age);
+        Some(CallBudget {
+            rate_bps: p.rate_bps(),
+            media_bps: p.media_bps(),
+            stall: false,
+            backlog_ms: age,
+            age_ms: 0,
+        })
+    }
+
+    fn rtt_ms(&self, _link: LinkHandle) -> Option<f64> {
+        *lock(&self.rtt)
+    }
+
+    fn queue_age_ms(&self, _link: LinkHandle) -> Option<f64> {
+        *lock(&self.queue)
+    }
+}
+
+fn target_of(v: &[WireEvent]) -> Option<u64> {
+    call_events(v).iter().rev().find_map(|e| match e {
+        CallEvent::TargetBitrate { bps } => Some(*bps),
+        _ => None,
+    })
+}
+
+/// F1. Nothing in production fed the call its budget: the encoder's target
+/// never fired and the relay tree's shed and drain never saw a backlog. A
+/// running call reads the node's budget through its gauges, and the host hears
+/// the encoder's target; a call with no gauges hears none.
+#[tokio::test(start_paused = true)]
+async fn a_running_call_hears_the_budget_and_emits_target_bitrate() {
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.connect(0, 1).await;
+    let g = PacerGauges::new();
+    g.set_age(Some(600));
+    w.nodes[0].wire.set_gauges(g.clone());
+    w.join_all().await;
+    // Longer than a small picture is still tried for.
+    tokio::time::sleep(Duration::from_secs(14)).await;
+    let alice = events_of(&w.nodes[0].wire).await;
+    let bps = target_of(&alice).expect("alice's encoder is told a target");
+    assert!(
+        bps > 0 && bps <= 64_000,
+        "the budget's media share under its first cut: {bps}"
+    );
+    let c = w.nodes[0].wire.call_counters();
+    assert!(
+        c.get("alm_drain_entered").copied().unwrap_or(0) >= 1,
+        "the tree saw the backlog: {c:?}"
+    );
+    assert!(
+        c.get("alm_uplink_stall").copied().unwrap_or(0) >= 1,
+        "and held a stall verdict: {c:?}"
+    );
+    // The control: bob has no gauges and hears no target.
+    let bob = events_of(&w.nodes[1].wire).await;
+    assert_eq!(target_of(&bob), None);
+    assert_eq!(
+        w.nodes[1].wire.call_counters().get("alm_drain_entered"),
+        None
+    );
+}
+
+/// A backlogged uplink sheds, and drains once the backlog clears: the drain
+/// is entered again by a second backlog, which it can only be after it left.
+#[tokio::test(start_paused = true)]
+async fn a_backlogged_uplink_sheds_and_then_drains() {
+    let mut w = World::new(&["alice", "bob", "carol"]).await;
+    w.connect(0, 1).await;
+    w.connect(0, 2).await;
+    w.connect(1, 2).await;
+    let g = PacerGauges::new();
+    w.nodes[0].wire.set_gauges(g.clone());
+    w.join_all().await;
+    let sa = w.nodes[0]
+        .wire
+        .publish_track(
+            CodecMap::new([CodecToken::H264, CodecToken::Opus]).unwrap(),
+            Framing::None,
+            StreamKind::Media,
+        )
+        .await
+        .unwrap();
+    let video = |i: u8| MediaFrame {
+        codec: CodecClass::TemporalLayered,
+        layer: Layer::BASE,
+        bytes: vec![i; 200],
+        capture_ms: 0,
+    };
+    let send = |w: &World, n: usize, from: u8| {
+        for i in 0..n {
+            let mut f = video(from.wrapping_add(u8::try_from(i % 200).unwrap()));
+            f.capture_ms = w.nodes[0].clock.now_ms();
+            let _ = w.nodes[0].wire.push_media(sa, f);
+        }
+    };
+    // Healthy: nothing is shed or held.
+    for _ in 0..40 {
+        send(&w, 1, 0);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let c0 = w.nodes[0].wire.call_counters();
+    assert_eq!(c0.get("alm_drain_entered"), None, "{c0:?}");
+    assert_eq!(c0.get("alm_uplink_stall"), None, "{c0:?}");
+    // The uplink backs up: every leg's oldest unproved message is old.
+    g.set_age(Some(600));
+    *lock(&g.queue) = Some(450.0);
+    for _ in 0..120 {
+        send(&w, 1, 50);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let c1 = w.nodes[0].wire.call_counters();
+    assert_eq!(c1.get("alm_drain_entered").copied(), Some(1), "{c1:?}");
+    assert!(
+        c1.get("alm_uplink_stall").copied().unwrap_or(0) >= 1,
+        "{c1:?}"
+    );
+    assert!(
+        c1.get("alm_shed").copied().unwrap_or(0) >= 1,
+        "shed: {c1:?}"
+    );
+    // It clears: past the drain's clear time and the stall's latch.
+    g.set_age(None);
+    *lock(&g.queue) = Some(0.0);
+    for _ in 0..160 {
+        send(&w, 1, 100);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let c2 = w.nodes[0].wire.call_counters();
+    assert_eq!(
+        c2.get("alm_drain_entered").copied(),
+        Some(1),
+        "no second drain while clear: {c2:?}"
+    );
+    // A second backlog enters the drain again, which it could not from inside it.
+    g.set_age(Some(600));
+    *lock(&g.queue) = Some(450.0);
+    for _ in 0..60 {
+        send(&w, 1, 150);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let c3 = w.nodes[0].wire.call_counters();
+    assert_eq!(
+        c3.get("alm_drain_entered").copied(),
+        Some(2),
+        "the first drain ended: {c3:?}"
+    );
+}
+
+/// The call hears each leg's round trip from the link layer, once a second.
+#[tokio::test(start_paused = true)]
+async fn call_core_hears_rtt_from_the_link_layer() {
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.connect(0, 1).await;
+    let g = PacerGauges::new();
+    *lock(&g.rtt) = Some(42.0);
+    w.nodes[0].wire.set_gauges(g.clone());
+    w.join_all().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let rows = w.nodes[0].wire.call_leg_stats();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].member, PeerRef::new("bob"));
+    assert_eq!(rows[0].rtt_ms, Some(42.0));
+    *lock(&g.rtt) = Some(55.5);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(w.nodes[0].wire.call_leg_stats()[0].rtt_ms, Some(55.5));
+    assert_eq!(
+        w.nodes[1].wire.call_leg_stats()[0].rtt_ms,
+        None,
+        "a call with no gauges reads none"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn call_wire_leg_stats_is_empty_with_no_call() {
+    let w = World::new(&["alice", "bob"]).await;
+    assert!(w.nodes[0].wire.call_leg_stats().is_empty());
+    assert!(w.nodes[0].wire.call_stream_stats().is_empty());
+}
+
+/// Every event the host hears carries the time it happened on the node clock.
+#[tokio::test(start_paused = true)]
+async fn every_wire_event_carries_the_call_clock_time() {
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.members.unavailable.store(true, Ordering::SeqCst);
+    w.connect(0, 1).await;
+    let t0 = w.nodes[0].clock.now_ms();
+    assert_eq!(
+        w.nodes[0].wire.join(w.spec(0)).await.unwrap(),
+        JoinOutcome::Waiting {
+            cause: "call_store_unavailable"
+        }
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    w.members.unavailable.store(false, Ordering::SeqCst);
+    w.nodes[0].wire.retry_pending().await;
+    w.nodes[1].wire.join(w.spec(1)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let sa = w.publish(0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.talk(0, sa, "t", 4).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let now = w.nodes[0].clock.now_ms();
+    for node in 0..2 {
+        let evs = events_of(&w.nodes[node].wire).await;
+        assert!(!evs.is_empty());
+        let mut last = 0;
+        for e in &evs {
+            let at = e.at_ms();
+            assert!(at >= t0 && at <= now, "{e:?} at {at}, window {t0}..{now}");
+            assert!(at >= last, "in order: {e:?}");
+            last = at;
+        }
+        if node == 0 {
+            assert!(matches!(
+                evs[0],
+                WireEvent::Waiting { at_ms, .. } if at_ms == t0
+            ));
+            assert!(evs
+                .iter()
+                .any(|e| matches!(e, WireEvent::Started { at_ms } if *at_ms >= t0 + 3_000)));
+            assert!(!call_events(&evs).is_empty());
+        }
+    }
+}
+
+/// The runtime's path and dial time reach the leg, and a path change reaches
+/// the call.
+#[tokio::test(start_paused = true)]
+async fn the_wire_hands_the_leg_its_path_and_dial_time_and_a_path_change_reaches_the_call() {
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.connect_as(0, 1, PathKind::Forwarded { hops: 2 }, Some(250))
+        .await;
+    w.join_all().await;
+    let evs = events_of(&w.nodes[0].wire).await;
+    let up: Vec<&CallEvent> = call_events(&evs)
+        .into_iter()
+        .filter(|e| matches!(e, CallEvent::LegUp { .. }))
+        .collect();
+    assert_eq!(up.len(), 1);
+    assert!(matches!(
+        up[0],
+        CallEvent::LegUp {
+            path: LegPath::Forwarded { hops: 2 },
+            opened_ms: Some(250),
+            ..
+        }
+    ));
+    let link = w.ends[&(0, 1)].link;
+    w.nodes[0].wire.on_path_changed(link, PathKind::Direct);
+    // A link the call does not hold is ignored.
+    w.nodes[0]
+        .wire
+        .on_path_changed(LinkHandle(9_999), PathKind::Direct);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let evs = events_of(&w.nodes[0].wire).await;
+    let moves: Vec<(LegPath, LegPath)> = call_events(&evs)
+        .into_iter()
+        .filter_map(|e| match e {
+            CallEvent::LegPathChanged { from, to, .. } => Some((*from, *to)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(moves, [(LegPath::Forwarded { hops: 2 }, LegPath::Direct)]);
+    assert_eq!(w.nodes[0].wire.call_leg_stats()[0].path, LegPath::Direct);
+    assert_eq!(w.nodes[0].wire.call_leg_stats()[0].opened_ms, Some(250));
+}
+
+/// The host's `Ended` carries what the call came to, with the counts after the
+/// drain, and it comes after the call's own last events.
+#[tokio::test(start_paused = true)]
+async fn ended_event_carries_a_summary_with_the_final_counts_after_the_drain() {
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let (sa, sb) = (w.publish(0).await, w.publish(1).await);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.talk(0, sa, "a", 8).await;
+    w.talk(1, sb, "b", 8).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let started = w.nodes[0].clock.now_ms();
+    w.nodes[0].wire.end_call().unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let evs = events_of(&w.nodes[0].wire).await;
+    let Some(WireEvent::Ended(s)) = evs.last() else {
+        panic!("Ended comes last: {evs:?}");
+    };
+    assert_eq!(s.cause, "call_end_host");
+    assert_eq!(s.call_id, CallId([7; 32]));
+    assert_eq!(s.room, room());
+    assert!(s.started_at_ms < started && s.ended_at_ms >= started);
+    assert_eq!((s.members_seen, s.legs_up, s.legs_down), (1, 1, 1));
+    assert!(
+        call_events(&evs).iter().any(|e| matches!(
+            e,
+            CallEvent::LegDown {
+                cause: "call_ended",
+                ..
+            }
+        )),
+        "the drain's own events come before Ended: {evs:?}"
+    );
+    assert_eq!(s.own.len(), 1);
+    assert_eq!((s.own[0].chunks, s.own[0].frames), (8, 8));
+    assert_eq!(s.received.len(), 1);
+    assert_eq!((s.received[0].chunks, s.received[0].frames), (8, 8));
+    assert_eq!(s.counts.get("call_frames_delivered"), Some(&8));
+    assert_eq!(s.key_rolls, 0);
+    assert_eq!(s.path_changes, 0);
+    assert_eq!(s.last_epoch, 1);
+    assert!(
+        s.leg_ms_by_path.unknown >= 2_000,
+        "the leg's time: {:?}",
+        s.leg_ms_by_path
+    );
+    assert_eq!(
+        (s.leg_ms_by_path.direct, s.leg_ms_by_path.forwarded),
+        (0, 0)
+    );
+    assert!(w.nodes[0].wire.call_leg_stats().is_empty(), "no call now");
+}
+
+/// A call that was left says so: backgrounded, then ended.
+#[tokio::test(start_paused = true)]
+async fn the_summary_names_why_the_call_ended() {
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    w.nodes[0].wire.leave_call(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.nodes[0].wire.end_call().unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let evs = events_of(&w.nodes[0].wire).await;
+    let Some(WireEvent::Ended(s)) = evs.last() else {
+        panic!("{evs:?}");
+    };
+    assert_eq!(s.cause, "call_end_backgrounded");
+}
+
+/// A start that waited and then found this node is not a member ends with a
+/// summary that names it, and no legs.
+#[tokio::test(start_paused = true)]
+async fn a_start_that_waited_and_was_refused_ends_with_a_summary_that_says_so() {
+    let w = World::new(&["alice", "bob"]).await;
+    w.members.unavailable.store(true, Ordering::SeqCst);
+    w.nodes[1].wire.join(w.spec(1)).await.unwrap();
+    lock(&w.members.verdicts).insert(PeerRef::new("bob"), MemberVerdict::NotMember);
+    w.members.unavailable.store(false, Ordering::SeqCst);
+    w.nodes[1].wire.retry_pending().await;
+    let evs = events_of(&w.nodes[1].wire).await;
+    let Some(WireEvent::Ended(s)) = evs.last() else {
+        panic!("{evs:?}");
+    };
+    assert_eq!(s.cause, token::NOT_A_MEMBER);
+    assert_eq!((s.legs_up, s.legs_down), (0, 0));
+}
+
+/// The call's refusals reach a timestamped feed and its waits do not.
+#[tokio::test(start_paused = true)]
+async fn call_refusals_reach_a_timestamped_feed_and_waits_do_not() {
+    let w = World::new(&["alice", "bob"]).await;
+    let mut feed = w.nodes[0].wire.refusals().expect("the reading end, once");
+    assert!(w.nodes[0].wire.refusals().is_none());
+    w.members.unavailable.store(true, Ordering::SeqCst);
+    let t0 = w.nodes[0].clock.now_ms();
+    w.nodes[0].wire.join(w.spec(0)).await.unwrap();
+    assert_eq!(w.nodes[0].wire.count(token::START_WAITING), 1);
+    assert!(feed.try_recv().is_err(), "a wait is not a refusal");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        w.nodes[0].wire.join(w.spec(0)).await.unwrap_err(),
+        CallWireError::AlreadyInACall
+    );
+    w.nodes[0].wire.on_call_frame(LinkHandle(777), b"x");
+    let a = feed.try_recv().expect("the refusal");
+    let b = feed.try_recv().expect("the second refusal");
+    assert_eq!(
+        (a.token, b.token),
+        (token::ALREADY_IN_A_CALL, token::FRAME_UNKNOWN_LINK)
+    );
+    assert!(a.at_ms >= t0 + 2_000 && b.at_ms >= a.at_ms, "{a:?} {b:?}");
+    assert!(feed.try_recv().is_err());
+    assert_eq!(w.nodes[0].wire.count(token::ALREADY_IN_A_CALL), 1);
+}
+
+/// Gauges that count how often the call reads the budget.
+struct CountingGauges {
+    reads: std::sync::atomic::AtomicU64,
+}
+
+impl CallGauges for CountingGauges {
+    fn budget(&self) -> Option<CallBudget> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        None
+    }
+
+    fn rtt_ms(&self, _link: LinkHandle) -> Option<f64> {
+        None
+    }
+
+    fn queue_age_ms(&self, _link: LinkHandle) -> Option<f64> {
+        None
+    }
+}
+
+/// A suspended node owns no timers: while the node is quiet the running call's
+/// gauge feed reads nothing, in an hour of virtual time; when the node wakes it
+/// reads again at its own period. (The node ends a running call when it
+/// suspends; this is the wire's own guard that its feed has no timer on a quiet
+/// node whatever else runs.)
+#[tokio::test(start_paused = true)]
+async fn the_gauge_feed_has_no_timer_while_the_node_is_suspended() {
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.connect(0, 1).await;
+    let g = Arc::new(CountingGauges {
+        reads: std::sync::atomic::AtomicU64::new(0),
+    });
+    let reads = || g.reads.load(std::sync::atomic::Ordering::SeqCst);
+    let quiet = tokio::sync::watch::Sender::new(false);
+    w.nodes[0].wire.set_quiet(quiet.subscribe());
+    w.nodes[0].wire.set_gauges(g.clone());
+    w.join_all().await;
+    tokio::time::sleep(GAUGE_EVERY * 4).await;
+    assert!(reads() >= 3, "awake, the feed reads each period");
+    quiet.send_replace(true);
+    tokio::time::sleep(GAUGE_EVERY).await;
+    let parked = reads();
+    tokio::time::sleep(Duration::from_hours(1)).await;
+    assert_eq!(
+        reads(),
+        parked,
+        "the feed read while the node was suspended"
+    );
+    quiet.send_replace(false);
+    tokio::time::sleep(GAUGE_EVERY * 4 + Duration::from_millis(10)).await;
+    assert_eq!(reads(), parked + 4, "one read each period once awake");
+}
+
+// ------------------------------------------------- a rejoin over a held link
+
+/// What a node's host heard of its leg to `peer`, in order: up is `true`.
+fn leg_words(v: &[WireEvent], of: &str) -> Vec<bool> {
+    call_events(v)
+        .into_iter()
+        .filter_map(|e| match e {
+            CallEvent::LegUp { peer, .. } if *peer == PeerRef::new(of) => Some(true),
+            CallEvent::LegDown { peer, .. } if *peer == PeerRef::new(of) => Some(false),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every member but the speaker hears `n` things said on `stream`, in order.
+async fn all_hear(w: &World, who: usize, stream: StreamId, prefix: &str) {
+    for n in &w.nodes {
+        drain(&n.wire).await;
+    }
+    w.talk(who, stream, prefix, 6).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    for (i, n) in w.nodes.iter().enumerate() {
+        if i != who {
+            assert_eq!(
+                texts(&drain(&n.wire).await),
+                series(prefix, 0..6),
+                "{} hears {}: {:?}",
+                n.name,
+                w.nodes[who].name,
+                n.wire.call_counters()
+            );
+        }
+    }
+}
+
+/// `leavers` end the call, each in turn, and join the same call again while
+/// every link stays up. `straight`: the join comes before the end of the
+/// old call has been processed. Each leaver hears its legs go down once and come
+/// up once, in that order, and every member hears every other, both before and
+/// after.
+async fn rejoin_over_held_links(names: &[&'static str], leavers: &[usize], straight: bool) {
+    let mut links = Vec::new();
+    for a in 0..names.len() {
+        for b in a + 1..names.len() {
+            links.push((a, b));
+        }
+    }
+    rejoin_over(names, &links, leavers, straight).await;
+}
+
+/// [`rejoin_over_held_links`] with only `links` standing.
+async fn rejoin_over(
+    names: &[&'static str],
+    links: &[(usize, usize)],
+    leavers: &[usize],
+    straight: bool,
+) {
+    let mut w = World::new(names).await;
+    for &(a, b) in links {
+        w.connect(a, b).await;
+    }
+    w.join_all().await;
+    let mut streams = Vec::new();
+    for i in 0..names.len() {
+        streams.push(w.publish(i).await);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Enough on every link that a counter that started over is far behind.
+    for (i, s) in streams.iter().enumerate() {
+        w.talk(i, *s, "warm", 40).await;
+        all_hear(&w, i, *s, &format!("before-{i}")).await;
+    }
+    for n in &w.nodes {
+        events_of(&n.wire).await;
+    }
+    for &l in leavers {
+        let wire = w.nodes[l].wire.clone();
+        wire.end_call().unwrap();
+        if !straight {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!(wire.join(w.spec(l)).await.unwrap(), JoinOutcome::Started);
+        if !straight {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for &l in leavers {
+        let evs = events_of(&w.nodes[l].wire).await;
+        for (i, n) in w.nodes.iter().enumerate() {
+            if links.contains(&(i, l)) || links.contains(&(l, i)) {
+                assert_eq!(
+                    leg_words(&evs, n.name),
+                    vec![false, true],
+                    "{}'s leg to {}: {evs:?}",
+                    w.nodes[l].name,
+                    n.name
+                );
+            }
+        }
+        let ended = evs.iter().position(|e| matches!(e, WireEvent::Ended(_)));
+        let up = evs.iter().position(|e| {
+            matches!(
+                e,
+                WireEvent::Call {
+                    event: CallEvent::LegUp { .. },
+                    ..
+                }
+            )
+        });
+        assert!(
+            ended.is_some() && ended < up,
+            "the old call ends before the new call speaks: {evs:?}"
+        );
+        streams[l] = w.publish(l).await;
+    }
+    // Behind a relay a member first picks its parent, at a first join as here.
+    let meshed = links.len() == names.len() * (names.len() - 1) / 2;
+    tokio::time::sleep(Duration::from_millis(if meshed { 300 } else { 8_000 })).await;
+    for (i, s) in streams.iter().enumerate() {
+        all_hear(&w, i, *s, &format!("after-{i}")).await;
+    }
+    for n in &w.nodes {
+        assert_eq!(n.wire.call_counters().get("av_hop_open_failed"), None);
+    }
+}
+
+/// Would catch a link that stays bound to the call that was left: the member
+/// who joins again gets no leg and no media (CIRISEdge#1148).
+#[tokio::test(start_paused = true)]
+async fn a_rejoin_over_a_held_link_hears_and_is_heard() {
+    rejoin_over_held_links(&["alice", "bob"], &[0], false).await;
+}
+
+/// The same from the link's other end.
+#[tokio::test(start_paused = true)]
+async fn a_rejoin_by_the_links_other_end_hears_and_is_heard() {
+    rejoin_over_held_links(&["alice", "bob"], &[1], false).await;
+}
+
+/// Would catch a join that comes before the old call's end is processed and
+/// finds the links still the old call's.
+#[tokio::test(start_paused = true)]
+async fn a_rejoin_before_the_old_call_is_gone_hears_and_is_heard() {
+    rejoin_over_held_links(&["alice", "bob"], &[0], true).await;
+    rejoin_over_held_links(&["alice", "bob"], &[1], true).await;
+}
+
+/// Both members move, in either order.
+#[tokio::test(start_paused = true)]
+async fn both_members_rejoin_in_either_order_and_hear_each_other() {
+    for straight in [false, true] {
+        rejoin_over_held_links(&["alice", "bob"], &[0, 1], straight).await;
+        rejoin_over_held_links(&["alice", "bob"], &[1, 0], straight).await;
+    }
+}
+
+/// Three members, one of them rejoins: every leg of it comes up again.
+#[tokio::test(start_paused = true)]
+async fn one_of_three_members_rejoins_and_all_hear_all() {
+    for straight in [false, true] {
+        rejoin_over_held_links(&["alice", "bob", "carol"], &[1], straight).await;
+    }
+}
+
+/// Three members, all of them rejoin, one after the other.
+#[tokio::test(start_paused = true)]
+async fn three_members_rejoin_in_turn_and_all_hear_all() {
+    for straight in [false, true] {
+        rejoin_over_held_links(&["alice", "bob", "carol"], &[2, 0, 1], straight).await;
+    }
+}
+
+/// Would catch a member who comes back behind a relay and is never told again
+/// of the far member's stream: the relay holds that binding, and its publisher
+/// has no leg to the one who came back.
+#[tokio::test(start_paused = true)]
+async fn a_member_behind_a_relay_rejoins_and_hears_the_far_member() {
+    for straight in [false, true] {
+        for who in [0, 2] {
+            rejoin_over(
+                &["alice", "bob", "carol"],
+                &[(0, 1), (1, 2)],
+                &[who],
+                straight,
+            )
+            .await;
+        }
+    }
+}
+
+/// A member who comes back and only listens gives the others nothing to answer:
+/// it hears them once they say their bindings again, which each does every
+/// [`BINDING_REANNOUNCE_MS`](crate::call::auth::BINDING_REANNOUNCE_MS).
+#[tokio::test(start_paused = true)]
+async fn a_rejoiner_who_only_listens_hears_within_one_reannounce() {
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let sb = w.publish(1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    all_hear(&w, 1, sb, "before").await;
+    w.nodes[0].wire.end_call().unwrap();
+    w.nodes[0].wire.join(w.spec(0)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(
+        crate::call::auth::BINDING_REANNOUNCE_MS + 300,
+    ))
+    .await;
+    all_hear(&w, 1, sb, "after").await;
+}
+
+/// The hop counter goes on from call to call on one link, and the far end keeps
+/// hearing. With a node of 47.8.0 it is one for each datagram the link carried, for
+/// that one works it out from their numbers.
+#[tokio::test(start_paused = true)]
+async fn the_hop_counter_is_the_links_and_outlives_a_call() {
+    for older in [false, true] {
+        let mut w = World::new(&["alice", "bob"]).await;
+        w.older.store(older, Ordering::Relaxed);
+        w.connect(0, 1).await;
+        w.join_all().await;
+        let sent = |w: &World| {
+            let g = lock(&w.nodes[0].wire.shared.state);
+            let rec = g.links.values().next().unwrap();
+            let key = CallHopKey::from_bytes([0; 32]);
+            let hop = HopLink::on_counter(key, [0; 16], rec.hop.clone());
+            (hop.next_seq(), rec.media.counters().sent)
+        };
+        let mut before = 0;
+        for round in 0..3 {
+            let sa = w.publish(0).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            all_hear(&w, 0, sa, &format!("round-{round}")).await;
+            let (hop, link) = sent(&w);
+            assert!(hop >= before + 6, "round {round}: {hop} after {before}");
+            assert!(hop == link || !older, "{hop} counters for {link} datagrams");
+            before = hop;
+            w.nodes[0].wire.end_call().unwrap();
+            w.nodes[0].wire.join(w.spec(0)).await.unwrap();
+        }
+    }
+}
+
+/// Two real link layers on this machine and a link between them: over TCP, or,
+/// with `direct`, over a UDP path of their own that they punched beside a server
+/// both are connected to, as two devices in a home do.
+#[cfg(feature = "transport-reticulum")]
+async fn real_link(
+    direct: bool,
+) -> (
+    [Arc<crate::mesh::rns::RnsLink>; 2],
+    [LinkHandle; 2],
+    Box<dyn std::any::Any + Send>,
+) {
+    use crate::mesh::link::DirectAnswer;
+    use crate::mesh::rns::{RnsConfig, RnsDirectConfig, RnsIdentity, RnsLink};
+    let free = |udp: bool| {
+        if udp {
+            std::net::UdpSocket::bind(("127.0.0.1", 0)).and_then(|s| s.local_addr())
+        } else {
+            std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|s| s.local_addr())
+        }
+        .unwrap()
+    };
+    let (port, probes) = (free(false), free(true));
+    let mut dirs = Vec::new();
+    let mut up = Vec::new();
+    // Who listens comes first: the server, or the one of the two.
+    for listens in [true, false, false]
+        .into_iter()
+        .take(if direct { 3 } else { 2 })
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity");
+        let mut c = RnsConfig::new(RnsIdentity::File { path }, "ciris", &["edge", "measure"]);
+        if listens {
+            c.listen = vec![port];
+            c.enable_transport = direct;
+        } else {
+            c.bootstrap = vec![port];
+        }
+        c.direct = direct.then(|| RnsDirectConfig {
+            serve_facilitator: listens.then(|| probes.port()),
+            facilitator: (!listens).then(|| probes.to_string()),
+            ..RnsDirectConfig::default()
+        });
+        up.push(Arc::new(RnsLink::new(c).await.unwrap()));
+        dirs.push(dir);
+    }
+    let (a, b) = (up.pop().unwrap(), up.pop().unwrap());
+    let to = Destination {
+        hash: b.own_destination(),
+    };
+    let la = loop {
+        b.announce(b"measure".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if let Ok(l) = a.dial_with_identity(&to, &b.own_keys()).await {
+            break l;
+        }
+    };
+    // Both ends say when their link is up, and when it is on its own path.
+    let mut told = Vec::new();
+    for layer in [&a, &b] {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (layer, mut events) = (Arc::clone(layer), layer.take_events().unwrap());
+        tokio::spawn(async move {
+            while let Some(e) = events.recv().await {
+                match e {
+                    NetEvent::Up { link, .. } => drop(tx.send((link, false))),
+                    NetEvent::DirectUp { link, .. } => drop(tx.send((link, true))),
+                    NetEvent::DirectAddressDue { link } => {
+                        layer.show_address(link).await.unwrap();
+                    }
+                    NetEvent::DirectRequested { link, .. } => {
+                        layer
+                            .answer_direct(link, DirectAnswer::Accept)
+                            .await
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+        told.push(rx);
+    }
+    let mut lb = la;
+    for (rx, link) in told.iter_mut().zip([&mut la.clone(), &mut lb]) {
+        *link = rx.recv().await.unwrap().0;
+    }
+    if direct {
+        a.propose_direct(la).await.unwrap();
+        for rx in &mut told {
+            let up = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await;
+            assert!(matches!(up, Ok(Some((_, true)))), "no path of their own");
+        }
+        assert_eq!(a.datagram_mtu(la), Some(1_323), "its packets are 1,400");
+    }
+    ([a, b], [la, lb], Box::new((up, dirs)))
+}
+
+/// What one end had of the other's sound and picture.
+#[derive(Debug, Default)]
+struct Came {
+    large: usize,
+    small: usize,
+    sounds: usize,
+    /// The latest of each, from capture to here (ms).
+    large_ms: u64,
+    small_ms: u64,
+    sound_ms: u64,
+}
+
+/// Both ends send `seconds` of 30 pictures a second, the first of each second
+/// `large` bytes and the others `small`, and a sound with each.
+async fn both_ways(w: &World, large: usize, small: usize, seconds: u32) -> [Came; 2] {
+    let mut tracks = Vec::new();
+    for n in 0..2 {
+        let sound = w.publish(n).await;
+        let codecs = CodecMap::new([CodecToken::H264]).unwrap();
+        let video = w.nodes[n]
+            .wire
+            .publish_track(codecs, Framing::Fragments, StreamKind::Media)
+            .await
+            .unwrap();
+        tracks.push((sound, video));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut hears = Vec::new();
+    for n in 0..2 {
+        let (wire, clock) = (w.nodes[n].wire.clone(), w.nodes[n].clock.clone());
+        let sound = tracks[1 - n].0;
+        hears.push(tokio::spawn(async move {
+            let mut c = Came::default();
+            while let Ok(Some(f)) =
+                tokio::time::timeout(Duration::from_secs(2), wire.next_call_frame()).await
+            {
+                let ms = clock.now_ms().saturating_sub(f.source_ms);
+                let (n, latest) = if f.stream == sound {
+                    (&mut c.sounds, &mut c.sound_ms)
+                } else {
+                    assert!(f.bytes.iter().all(|b| *b == 7), "whole and unchanged");
+                    if f.bytes.len() == large {
+                        (&mut c.large, &mut c.large_ms)
+                    } else {
+                        assert_eq!(f.bytes.len(), small);
+                        (&mut c.small, &mut c.small_ms)
+                    }
+                };
+                *n += 1;
+                *latest = ms.max(*latest);
+            }
+            c
+        }));
+    }
+    let t0 = std::time::Instant::now();
+    for i in 0..30 * seconds {
+        for (n, (sound, video)) in tracks.iter().enumerate() {
+            let frame = |codec, bytes| MediaFrame {
+                codec,
+                layer: Layer::BASE,
+                bytes: vec![7; bytes],
+                capture_ms: w.nodes[n].clock.now_ms(),
+            };
+            let bytes = if i % 30 == 0 { large } else { small };
+            let wire = &w.nodes[n].wire;
+            let _ = wire.push_media(*video, frame(CodecClass::TemporalLayered, bytes));
+            let _ = wire.push_media(*sound, frame(CodecClass::Opaque, 100));
+        }
+        let next = Duration::from_millis(u64::from(i + 1) * 33);
+        tokio::time::sleep(next.saturating_sub(t0.elapsed())).await;
+    }
+    let mut came = Vec::new();
+    for h in hears {
+        came.push(h.await.unwrap());
+    }
+    came.try_into().unwrap()
+}
+
+/// Two in a call whose line takes datagrams of `mtu`, is `delay_ms` long and
+/// loses `loss_ppm`.
+async fn two_on(mtu: usize, delay_ms: std::ops::RangeInclusive<u64>, loss_ppm: u32) -> World {
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.connect(0, 1).await;
+    let (a, b) = (w.nodes[0].hash, w.nodes[1].hash);
+    for (from, to) in [(a, b), (b, a)] {
+        let model = crate::mesh::link::mem::DatagramModel {
+            mtu,
+            delay_ms: delay_ms.clone(),
+            loss_ppm,
+            ..Default::default()
+        };
+        w.net.set_datagram_model(from, to, model);
+    }
+    w
+}
+
+/// A direct path of the usual size that loses one datagram in fifty, as Wi-Fi
+/// does. Would catch: a lost piece that is not asked for, or whose repeat comes
+/// too late, for then hardly one large picture is whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_pictures_come_whole_over_a_line_that_loses() {
+    let w = two_on(1_323, 1..=4, 20_000).await;
+    w.deaf.store(true, Ordering::Relaxed);
+    w.join_all().await;
+    let came = both_ways(&w, 300_000, 20_000, 2).await;
+    for (n, c) in came.iter().enumerate() {
+        let counts = w.nodes[n].wire.call_counters();
+        assert_eq!(
+            (c.large, c.small, c.sounds),
+            (2, 58, 60),
+            "{c:?} {counts:?}"
+        );
+        assert!(counts["call_datagram_repaired"] > 0, "{counts:?}");
+    }
+}
+
+/// A picture that can't be had any more: whoever sent it hears of it and is asked
+/// for a keyframe. Would catch: a receiver that says nothing, for then the picture
+/// stays broken until the encoder happens to make one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_picture_that_never_came_is_said_to_its_publisher() {
+    let w = two_on(1_323, 0..=0, 0).await;
+    w.join_all().await;
+    let codecs = CodecMap::new([CodecToken::H264]).unwrap();
+    let alice = &w.nodes[0];
+    let video = alice
+        .wire
+        .publish_track(codecs, Framing::Fragments, StreamKind::Media)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut asked = [0, 0];
+    for i in 0..60 {
+        // The line is dead for longer than anybody keeps what was sent: for a
+        // quarter of a second all of it came again.
+        let model = crate::mesh::link::mem::DatagramModel {
+            mtu: 1_323,
+            loss_ppm: if (10..40).contains(&i) { 1_000_000 } else { 0 },
+            ..Default::default()
+        };
+        w.net.set_datagram_model(alice.hash, w.nodes[1].hash, model);
+        let frame = MediaFrame {
+            codec: CodecClass::TemporalLayered,
+            layer: Layer::BASE,
+            bytes: vec![7; 20_000],
+            capture_ms: alice.clock.now_ms(),
+        };
+        alice.wire.push_media(video, frame).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let heard = events_of(&alice.wire).await;
+        let wanted = call_events(&heard)
+            .into_iter()
+            .filter(|e| matches!(e, CallEvent::KeyframeWanted { stream } if *stream == video));
+        asked[usize::from(i >= 10)] += wanted.count();
+    }
+    assert_eq!(asked[0], 0, "nothing was missing");
+    assert!(asked[1] >= 1, "{:?}", w.nodes[1].wire.call_counters());
+}
+
+/// An uplink of 10 Mbit/s, a picture that would like 21, and an encoder that does
+/// as it is told (CIRISServer#1130). Would catch: an encoder that is never told, for
+/// the queue stands where this node can't see it, and the sound behind the picture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_fits_itself_to_a_narrow_line() {
+    let w = two_on(1_323, 5..=5, 0).await;
+    let (a, b) = (w.nodes[0].hash, w.nodes[1].hash);
+    for (from, to) in [(a, b), (b, a)] {
+        let model = crate::mesh::link::mem::DatagramModel {
+            mtu: 1_323,
+            delay_ms: 5..=5,
+            rate_bps: Some(10_000_000),
+            // What a kernel and a router hold: seconds of it.
+            max_age_ms: 5_000,
+            ..Default::default()
+        };
+        w.net.set_datagram_model(from, to, model);
+    }
+    w.hear_the_line();
+    w.join_all().await;
+    let alice = &w.nodes[0];
+    let sound = w.publish(0).await;
+    let codecs = CodecMap::new([CodecToken::H264]).unwrap();
+    let video = alice
+        .wire
+        .publish_track(codecs, Framing::Fragments, StreamKind::Media)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (wire, clock) = (w.nodes[1].wire.clone(), w.nodes[1].clock.clone());
+    let hears = tokio::spawn(async move {
+        let mut came = Vec::new();
+        while let Ok(Some(f)) =
+            tokio::time::timeout(Duration::from_secs(2), wire.next_call_frame()).await
+        {
+            let late = clock.now_ms().saturating_sub(f.source_ms);
+            came.push((f.stream == sound, f.source_ms, late));
+        }
+        came
+    });
+    let mut bps = 21_000_000;
+    let mut told = Vec::new();
+    let start = alice.clock.now_ms();
+    for i in 0..300u64 {
+        for e in call_events(&events_of(&alice.wire).await) {
+            if let CallEvent::TargetBitrate { bps: t } = e {
+                bps = (*t).min(21_000_000);
+                told.push((alice.clock.now_ms() - start, *t));
+            }
+        }
+        let frame = |codec, bytes: u64| MediaFrame {
+            codec,
+            layer: Layer::BASE,
+            bytes: vec![7; usize::try_from(bytes).unwrap()],
+            capture_ms: alice.clock.now_ms(),
+        };
+        let _ = alice
+            .wire
+            .push_media(video, frame(CodecClass::TemporalLayered, bps / 8 / 30));
+        let _ = alice.wire.push_media(sound, frame(CodecClass::Opaque, 100));
+        let next = start + (i + 1) * 33;
+        let wait = next.saturating_sub(alice.clock.now_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    let came = hears.await.unwrap();
+    let of = |sound: bool, from: u64, to: u64| -> Vec<u64> {
+        let (from, to) = (start + from, start + to);
+        let is = |c: &&(bool, u64, u64)| c.0 == sound && (from..to).contains(&c.1);
+        let mut late: Vec<u64> = came.iter().filter(is).map(|c| c.2).collect();
+        late.sort_unstable();
+        late
+    };
+    let gaps: Vec<u64> = (0..100)
+        .map(|k| of(true, k * 100, k * 100 + 100).len() as u64)
+        .collect();
+    let all = format!(
+        "told {told:?}; sounds in each 100 ms {gaps:?}; {:?}; {:?}",
+        alice.wire.call_counters(),
+        w.nodes[1].wire.call_counters()
+    );
+    // Twice what the line carries, from one moment to the next, and not a sound is lost.
+    assert!(told.first().is_some_and(|(at, _)| *at < 1_500), "{all}");
+    let (sounds, pictures) = (of(true, 0, 9_800), of(false, 3_000, 9_800));
+    assert!(sounds.len() >= 295, "{} of 297 sounds; {all}", sounds.len());
+    let p95 = sounds[sounds.len() * 95 / 100];
+    assert!(p95 <= 250, "the sound is {p95} ms late; {all}");
+    // An encoder that follows the target is a little over the line at each climb.
+    assert!(
+        pictures.len() >= 165,
+        "{} of 206 pictures; {all}",
+        pictures.len()
+    );
+    println!(
+        "sound p95 {p95} ms, {} of 206 pictures; {all}",
+        pictures.len()
+    );
+}
+
+/// A line of 10 Mbit/s that carries next to nothing for two seconds, and an encoder
+/// that then sends a small picture. Would catch: a pacer that pays for all that has
+/// grown too old in the jam, out of what the jam has left it: 25 s without a picture on
+/// a free line, and the sound 320 ms late for as long (CIRISServer#1130).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_jam_the_picture_is_back_as_soon_as_the_line_is() {
+    let w = two_on(1_323, 5..=5, 0).await;
+    let line = |bps: u64| {
+        let (a, b) = (w.nodes[0].hash, w.nodes[1].hash);
+        for (from, to) in [(a, b), (b, a)] {
+            let model = crate::mesh::link::mem::DatagramModel {
+                mtu: 1_323,
+                delay_ms: 5..=5,
+                rate_bps: Some(bps),
+                max_age_ms: 1_000,
+                ..Default::default()
+            };
+            w.net.set_datagram_model(from, to, model);
+        }
+    };
+    line(10_000_000);
+    w.hear_the_line();
+    w.join_all().await;
+    let alice = &w.nodes[0];
+    // Both on one stream, as a host may do it: they share their numbers.
+    let codecs = CodecMap::new([CodecToken::H264, CodecToken::Opus]).unwrap();
+    let stream = alice
+        .wire
+        .publish_track(codecs, Framing::Fragments, StreamKind::Media)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (wire, clock) = (w.nodes[1].wire.clone(), w.nodes[1].clock.clone());
+    let hears = tokio::spawn(async move {
+        let mut came = Vec::new();
+        while let Ok(Some(f)) =
+            tokio::time::timeout(Duration::from_secs(5), wire.next_call_frame()).await
+        {
+            let late = clock.now_ms().saturating_sub(f.source_ms);
+            came.push((f.codec == CodecClass::Opaque, f.source_ms, late));
+        }
+        came
+    });
+    let start = alice.clock.now_ms();
+    let mut told = Vec::new();
+    for i in 0..300u64 {
+        let at = alice.clock.now_ms() - start;
+        for e in call_events(&events_of(&alice.wire).await) {
+            if let CallEvent::TargetBitrate { bps } = e {
+                told.push((at, *bps));
+            }
+        }
+        if i == 60 {
+            line(100_000);
+        } else if i == 120 {
+            line(10_000_000);
+        }
+        // The encoder is told and goes down to 400 kbit/s for the rest.
+        let bytes = if at < 2_800 { 30_000 } else { 1_700 };
+        for (codec, bytes) in [
+            (CodecClass::TemporalLayered, bytes),
+            (CodecClass::Opaque, 100),
+        ] {
+            let frame = MediaFrame {
+                codec,
+                layer: Layer::BASE,
+                bytes: vec![7; bytes],
+                capture_ms: alice.clock.now_ms(),
+            };
+            alice.wire.push_media(stream, frame).unwrap();
+        }
+        let wait = (start + (i + 1) * 33).saturating_sub(alice.clock.now_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    let came = hears.await.unwrap();
+    let of = |sound: bool| -> Vec<u64> {
+        let from = start + 7_000;
+        let is = |c: &&(bool, u64, u64)| c.0 == sound && (from..from + 2_800).contains(&c.1);
+        came.iter().filter(is).map(|c| c.2).collect()
+    };
+    let each: Vec<usize> = (0..18)
+        .map(|k| {
+            let from = start + k * 500;
+            let is = |c: &&(bool, u64, u64)| !c.0 && (from..from + 500).contains(&c.1);
+            came.iter().filter(is).count()
+        })
+        .collect();
+    let all = format!(
+        "told {told:?}; pictures each half second {each:?}; {:?}; {:?}",
+        (alice.wire.call_counters(), alice.wire.counts()),
+        w.nodes[1].wire.call_counters()
+    );
+    // The line is there again after 4 s, and free after 5: what the jam took in has to
+    // go out first. Two seconds after that.
+    let (sounds, pictures) = (of(true), of(false));
+    assert!(
+        sounds.len() >= 83 && pictures.len() >= 80,
+        "{} {}; {all}",
+        sounds.len(),
+        pictures.len()
+    );
+    let late = sounds.iter().filter(|ms| **ms > 60).count();
+    assert!(
+        late <= 4,
+        "{late} sounds over 60 ms late: {sounds:?}; {all}"
+    );
+}
+
+/// What one end heard, second by second.
+struct Second {
+    sounds: usize,
+    /// How late the latest was, in milliseconds.
+    latest: u64,
+    pictures: usize,
+}
+
+/// Both ends send sound and a picture that would like `wants` bits/s, and do as they
+/// are told, for `secs` seconds. The line both ways carries what `rates` says from a second
+/// on, and holds seconds of what is too much, as the kernel's buffers do for TCP: what
+/// either end says of the other's picture stands behind its own.
+async fn fill_both_ways(
+    wants: u64,
+    secs: usize,
+    rates: &[(usize, u64)],
+) -> (Vec<Vec<Second>>, String) {
+    let w = two_on(1_323, 10..=10, 0).await;
+    let line = |bps: u64| {
+        let (a, b) = (w.nodes[0].hash, w.nodes[1].hash);
+        for (from, to) in [(a, b), (b, a)] {
+            let model = crate::mesh::link::mem::DatagramModel {
+                mtu: 1_323,
+                delay_ms: 10..=10,
+                rate_bps: Some(bps),
+                max_age_ms: 6_700,
+                ..Default::default()
+            };
+            w.net.set_datagram_model(from, to, model);
+        }
+    };
+    line(rates[0].1);
+    w.hear_the_line();
+    w.join_all().await;
+    let codecs = || CodecMap::new([CodecToken::H264, CodecToken::Opus]).unwrap();
+    let mut streams = Vec::new();
+    for n in &w.nodes {
+        let made = n
+            .wire
+            .publish_track(codecs(), Framing::Fragments, StreamKind::Media)
+            .await;
+        streams.push(made.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let listeners = w.nodes.iter().map(|n| {
+        let (wire, clock) = (n.wire.clone(), n.clock.clone());
+        tokio::spawn(async move {
+            let mut came = Vec::new();
+            while let Ok(Some(f)) =
+                tokio::time::timeout(Duration::from_secs(5), wire.next_call_frame()).await
+            {
+                let late = clock.now_ms().saturating_sub(f.source_ms);
+                came.push((f.codec == CodecClass::Opaque, f.source_ms, late));
+            }
+            came
+        })
+    });
+    let listeners: Vec<_> = listeners.collect();
+    let start = w.nodes[0].clock.now_ms();
+    let mut told = [Vec::new(), Vec::new()];
+    let mut bps = [wants; 2];
+    for i in 0..30 * secs {
+        if let Some((_, bps)) = rates.iter().find(|(s, _)| s * 30 == i && i > 0) {
+            line(*bps);
+        }
+        for (n, node) in w.nodes.iter().enumerate() {
+            let at = node.clock.now_ms();
+            for e in call_events(&events_of(&node.wire).await) {
+                if let CallEvent::TargetBitrate { bps: t } = e {
+                    bps[n] = (*t).min(wants);
+                    told[n].push((at - start, *t));
+                }
+            }
+            for (codec, bytes) in [
+                (CodecClass::TemporalLayered, bps[n] / 8 / 30),
+                (CodecClass::Opaque, 100),
+            ] {
+                let frame = MediaFrame {
+                    codec,
+                    layer: Layer::BASE,
+                    bytes: vec![7; usize::try_from(bytes).unwrap()],
+                    capture_ms: at,
+                };
+                let _ = node.wire.push_media(streams[n], frame);
+            }
+        }
+        let next = start + (i as u64 + 1) * 100 / 3;
+        let wait = next.saturating_sub(w.nodes[0].clock.now_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    let mut heard = Vec::new();
+    let mut all = String::new();
+    for (n, h) in listeners.into_iter().enumerate() {
+        let came = h.await.unwrap();
+        let seconds = (0..secs as u64).map(|k| {
+            let from = start + k * 1_000;
+            let of = |sound| {
+                let is = move |c: &&(bool, u64, u64)| {
+                    c.0 == sound && (from..from + 1_000).contains(&c.1)
+                };
+                came.iter().filter(is).map(|c| c.2)
+            };
+            Second {
+                sounds: of(true).count(),
+                latest: of(true).max().unwrap_or(0),
+                pictures: of(false).count(),
+            }
+        });
+        let seconds: Vec<Second> = seconds.collect();
+        let each: Vec<_> = seconds
+            .iter()
+            .map(|s| (s.sounds, s.latest, s.pictures))
+            .collect();
+        let _ = std::fmt::Write::write_fmt(
+            &mut all,
+            format_args!(
+                "each second (sounds, the latest, pictures) {each:?}; told {:?}; {:?}; {:?}\n",
+                told[1 - n],
+                w.nodes[1 - n].wire.call_counters(),
+                w.nodes[n].wire.call_counters()
+            ),
+        );
+        heard.push(seconds);
+    }
+    println!("{all}");
+    (heard, all)
+}
+
+/// Would catch: a target that rises while nothing comes through, for what is heard of
+/// the line is seconds old; no sound for 30 s on a line of 5 Mbit/s (CIRISServer#1130).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_that_fill_one_line_both_ways_are_heard_all_the_same() {
+    let (heard, all) = fill_both_ways(21_000_000, 10, &[(0, 5_000_000)]).await;
+    for heard in heard {
+        let sounds: usize = heard.iter().map(|s| s.sounds).sum();
+        assert!(sounds >= 295, "{sounds} of 300 sounds; {all}");
+        // The first picture is four times what the line takes.
+        assert!(heard.iter().all(|s| s.latest <= 400), "{all}");
+        let pictures: usize = heard.iter().skip(2).map(|s| s.pictures).sum();
+        assert!(pictures >= 220, "{pictures} of 240 pictures; {all}");
+    }
+}
+
+/// A voice for twelve seconds over an uplink that carries `rates`, each from a step of
+/// 20 ms on, and does with what is too much as `queue` says; the way back is wide. How
+/// many sounds of each second came, and how late the latest was.
+async fn a_voice_over(
+    rates: &[(u64, u64)],
+    queue: crate::mesh::link::mem::DatagramModel,
+) -> (Vec<(usize, u64)>, String) {
+    let w = two_on(1_323, 10..=10, 0).await;
+    let line = |bps: u64| {
+        let (a, b) = (w.nodes[0].hash, w.nodes[1].hash);
+        for (from, to, bps) in [(a, b, bps), (b, a, 10_000_000)] {
+            let model = crate::mesh::link::mem::DatagramModel {
+                mtu: 1_323,
+                delay_ms: 10..=10,
+                rate_bps: Some(bps),
+                overhead: 97,
+                ..queue.clone()
+            };
+            w.net.set_datagram_model(from, to, model);
+        }
+    };
+    line(rates[0].1);
+    w.hear_the_line();
+    w.join_all().await;
+    let voices = [w.publish(0).await, w.publish(1).await];
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (wire, clock) = (w.nodes[1].wire.clone(), w.nodes[1].clock.clone());
+    let hears = tokio::spawn(async move {
+        let mut came = Vec::new();
+        while let Ok(Some(f)) =
+            tokio::time::timeout(Duration::from_secs(3), wire.next_call_frame()).await
+        {
+            came.push((f.source_ms, clock.now_ms().saturating_sub(f.source_ms)));
+        }
+        came
+    });
+    let start = w.nodes[0].clock.now_ms();
+    // Fifty sounds a second of 32 kbit/s.
+    for i in 0..600u64 {
+        if let Some((_, bps)) = rates.iter().find(|(at, _)| *at == i && i > 0) {
+            line(*bps);
+        }
+        for (node, voice) in w.nodes.iter().zip(voices) {
+            let frame = MediaFrame {
+                codec: CodecClass::Opaque,
+                layer: Layer::BASE,
+                bytes: vec![7; 80],
+                capture_ms: node.clock.now_ms(),
+            };
+            node.wire.push_media(voice, frame).unwrap();
+        }
+        let wait = (start + (i + 1) * 20).saturating_sub(w.nodes[0].clock.now_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    let came = hears.await.unwrap();
+    let each: Vec<(usize, u64)> = (0..12)
+        .map(|k| {
+            let from = start + k * 1_000;
+            let of = || {
+                let is = |c: &&(u64, u64)| (from..from + 1_000).contains(&c.0);
+                came.iter().filter(is).map(|c| c.1)
+            };
+            (of().count(), of().max().unwrap_or(0))
+        })
+        .collect();
+    let counts = w.nodes.iter().map(|n| n.wire.call_counters());
+    let all = format!("{each:?}; {:?}", counts.collect::<Vec<_>>());
+    println!("{all}");
+    (each, all)
+}
+
+/// A voice over an uplink of 200 kbit/s, half as much again as it needs, and for one
+/// second there is hardly any room; the way back is wide. Would catch: what the full line
+/// dropped sent again and again, so that it stays full long after (CIRISServer#1130).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voice_is_not_drowned_by_what_is_sent_again() {
+    let queue = crate::mesh::link::mem::DatagramModel {
+        // A router's queue of a few packets.
+        max_age_ms: 200,
+        drops: true,
+        ..Default::default()
+    };
+    let rates = [(0, 200_000), (150, 60_000), (200, 200_000)];
+    let (each, all) = a_voice_over(&rates, queue).await;
+    // What stood on the line at the end of that second is gone two seconds later.
+    let later = &each[6..];
+    let sounds: usize = later.iter().map(|(n, _)| n).sum();
+    assert!(sounds >= 298, "{sounds} of 300 sounds; {all}");
+    assert!(later.iter().all(|(_, late)| *late <= 100), "{all}");
+}
+
+/// Two thirds of what a voice needs, and a queue that holds seconds, as the kernel's
+/// does for TCP. Would catch: sound that piles up there and comes seconds late, all of
+/// it, where every third left out leaves the rest in time (CIRISServer#1130).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn where_not_even_the_sound_fits_what_comes_is_in_time() {
+    let queue = crate::mesh::link::mem::DatagramModel {
+        max_age_ms: 8_000,
+        ..Default::default()
+    };
+    let (each, all) = a_voice_over(&[(0, 95_000)], queue).await;
+    let sounds: usize = each[2..].iter().map(|(n, _)| n).sum();
+    assert!(sounds >= 290, "{sounds} of some 330 that fit; {all}");
+    assert!(each[2..].iter().all(|(n, _)| *n >= 20), "{all}");
+    assert!(each[2..].iter().all(|(_, late)| *late <= 400), "{all}");
+}
+
+/// Four who talk, all linked to each other, over lines on which not every sound fits.
+/// Would catch: a listener who is thrown out for want of room and hears nothing more of
+/// one speaker to the end of the call, where all could be a little thinner
+/// (CIRISServer#1130).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
+    const STEPS: u64 = 900;
+    let names = ["alice", "bob", "carol", "dave"];
+    let mut w = World::new(&names).await;
+    for a in 0..4 {
+        for b in a + 1..4 {
+            w.connect(a, b).await;
+        }
+    }
+    for a in &w.nodes {
+        for b in &w.nodes {
+            let model = crate::mesh::link::mem::DatagramModel {
+                mtu: 1_323,
+                delay_ms: 10..=10,
+                rate_bps: Some(170_000),
+                overhead: 97,
+                max_age_ms: 8_000,
+                ..Default::default()
+            };
+            if a.hash != b.hash {
+                w.net.set_datagram_model(a.hash, b.hash, model);
+            }
+        }
+    }
+    w.hear_the_line();
+    w.join_all().await;
+    let mut voices = Vec::new();
+    for n in 0..4 {
+        voices.push(w.publish(n).await);
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let start = w.nodes[0].clock.now_ms();
+    let hears: Vec<_> = w
+        .nodes
+        .iter()
+        .map(|n| {
+            let (wire, voices) = (n.wire.clone(), voices.clone());
+            tokio::spawn(async move {
+                // Of each speaker, in each three seconds.
+                let mut came = vec![[0u32; 6]; 4];
+                while let Ok(Some(f)) =
+                    tokio::time::timeout(Duration::from_secs(3), wire.next_call_frame()).await
+                {
+                    let of = voices.iter().position(|v| *v == f.stream).unwrap();
+                    let at = f.source_ms.saturating_sub(start) / 3_000;
+                    if let Some(n) = came[of].get_mut(usize::try_from(at).unwrap()) {
+                        *n += 1;
+                    }
+                }
+                came
+            })
+        })
+        .collect();
+    for i in 0..STEPS {
+        for (node, voice) in w.nodes.iter().zip(&voices) {
+            let frame = MediaFrame {
+                codec: CodecClass::Opaque,
+                layer: Layer::BASE,
+                bytes: vec![7; 80],
+                capture_ms: node.clock.now_ms(),
+            };
+            node.wire.push_media(*voice, frame).unwrap();
+        }
+        let wait = (start + (i + 1) * 20).saturating_sub(w.nodes[0].clock.now_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    let mut came = Vec::new();
+    for h in hears {
+        came.push(h.await.unwrap());
+    }
+    let counts: Vec<_> = w.nodes.iter().map(|n| n.wire.call_counters()).collect();
+    let all = format!("{came:?}; {counts:?}");
+    println!("{all}");
+    assert!(
+        counts.iter().any(|c| c.contains_key("call_sound_over")),
+        "all fits: {all}"
+    );
+    for (listener, came) in came.iter().enumerate() {
+        for (speaker, came) in came.iter().enumerate().filter(|(s, _)| *s != listener) {
+            // Of 150 in each three seconds, and of 750 in all of them.
+            let all_of = came[1..].iter().sum::<u32>();
+            assert!(
+                came[1..].iter().all(|n| *n >= 30) && all_of >= 250,
+                "{} of {}; {all}",
+                names[listener],
+                names[speaker]
+            );
+        }
+    }
+}
+
+/// Four with a voice and a picture each, all linked to each other, each with one uplink
+/// for all it sends, on which the pictures do not all fit.
+///
+/// Would catch: a listener who is thrown out of a stream, or refused it, for want of room
+/// for its picture, and with it loses the sound of that speaker to the end of the call
+/// (CIRISEdge#1256). `UP`, `WANTS` (bit/s) and `SECONDS` set other lines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn where_not_every_picture_fits_nobody_loses_a_voice() {
+    let from_env = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().unwrap());
+    let seconds = from_env("SECONDS", 24);
+    // Three copies of a picture of 2.4 Mbit/s and of a voice are some 9.
+    let (up, wants) = (from_env("UP", 5_000_000), from_env("WANTS", 2_400_000));
+    let names = ["alice", "bob", "carol", "dave"];
+    let mut w = World::new(&names).await;
+    for a in 0..4 {
+        for b in a + 1..4 {
+            w.connect(a, b).await;
+        }
+    }
+    for a in &w.nodes {
+        for b in &w.nodes {
+            let model = crate::mesh::link::mem::DatagramModel {
+                mtu: 1_323,
+                delay_ms: 10..=10,
+                rate_bps: Some(up),
+                uplink: true,
+                overhead: 97,
+                max_age_ms: 8_000,
+                ..Default::default()
+            };
+            if a.hash != b.hash {
+                w.net.set_datagram_model(a.hash, b.hash, model);
+            }
+        }
+    }
+    w.hear_the_line();
+    w.join_all().await;
+    let mut streams = Vec::new();
+    for n in &w.nodes {
+        let codecs = CodecMap::new([CodecToken::H264, CodecToken::Opus]).unwrap();
+        let made = n
+            .wire
+            .publish_track(codecs, Framing::Fragments, StreamKind::Media)
+            .await;
+        streams.push(made.unwrap());
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let start = w.nodes[0].clock.now_ms();
+    let hears: Vec<_> = w
+        .nodes
+        .iter()
+        .map(|n| {
+            let (wire, streams) = (n.wire.clone(), streams.clone());
+            tokio::spawn(async move {
+                // Of each speaker, in each four seconds: sounds and pictures.
+                let mut came = vec![vec![(0u32, 0u32); usize::try_from(seconds / 4).unwrap()]; 4];
+                while let Ok(Some(f)) =
+                    tokio::time::timeout(Duration::from_secs(3), wire.next_call_frame()).await
+                {
+                    let of = streams.iter().position(|v| *v == f.stream).unwrap();
+                    let at = f.source_ms.saturating_sub(start) / 4_000;
+                    if let Some(n) = came[of].get_mut(usize::try_from(at).unwrap()) {
+                        if f.codec == CodecClass::Opaque {
+                            n.0 += 1;
+                        } else {
+                            n.1 += 1;
+                        }
+                    }
+                }
+                came
+            })
+        })
+        .collect();
+    // Each picture would like 2.4 Mbit/s, and is made as large as its node is told.
+    let mut bps = [wants; 4];
+    for i in 0..seconds * 30 {
+        for (n, node) in w.nodes.iter().enumerate() {
+            for e in call_events(&events_of(&node.wire).await) {
+                if let CallEvent::TargetBitrate { bps: t } = e {
+                    bps[n] = (*t).min(wants);
+                }
+            }
+            for (codec, bytes) in [
+                (CodecClass::TemporalLayered, bps[n] / 8 / 30),
+                (CodecClass::Opaque, 80),
+            ] {
+                let frame = MediaFrame {
+                    codec,
+                    layer: Layer::BASE,
+                    bytes: vec![7; usize::try_from(bytes).unwrap()],
+                    capture_ms: node.clock.now_ms(),
+                };
+                let _ = node.wire.push_media(streams[n], frame);
+            }
+        }
+        let wait = (start + (i + 1) * 100 / 3).saturating_sub(w.nodes[0].clock.now_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    let mut came = Vec::new();
+    for h in hears {
+        came.push(h.await.unwrap());
+    }
+    let counts: Vec<_> = w.nodes.iter().map(|n| n.wire.call_counters()).collect();
+    let mut all = String::new();
+    for (l, came) in came.iter().enumerate() {
+        for (s, came) in came.iter().enumerate().filter(|(s, _)| *s != l) {
+            let line = format!("{} of {}: {came:?}\n", names[l], names[s]);
+            all.push_str(&line);
+        }
+    }
+    let all = format!("{all}{counts:?}");
+    println!("{all}");
+    for (l, came) in came.iter().enumerate() {
+        for (s, came) in came.iter().enumerate().filter(|(s, _)| *s != l) {
+            // Of 120 sounds in each four seconds.
+            assert!(
+                came[1..].iter().all(|(sounds, _)| *sounds >= 100),
+                "{} of {}; {all}",
+                names[l],
+                names[s]
+            );
+        }
+    }
+}
+
+/// A line at home that somebody else takes most of for a while. Would catch: a call
+/// that has seconds of its picture on the way when that happens, and one that stays
+/// small afterwards (CIRISServer#1130).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_line_that_is_narrow_for_a_while_costs_no_sound() {
+    let rates = [(0, 100_000_000), (4, 2_000_000), (10, 100_000_000)];
+    let (heard, all) = fill_both_ways(8_000_000, 18, &rates).await;
+    for heard in heard {
+        let sounds: usize = heard.iter().map(|s| s.sounds).sum();
+        assert!(sounds >= 530, "{sounds} of 540 sounds; {all}");
+        assert!(heard.iter().all(|s| s.latest <= 500), "{all}");
+        // On the narrow line after three seconds to get used to it, and on the free one.
+        let of = |k: std::ops::Range<usize>| heard[k].iter().map(|s| s.pictures).sum::<usize>();
+        let (narrow, free) = (of(7..10), of(0..4) + of(11..18));
+        assert!(narrow >= 87, "{narrow} of 90 pictures; {all}");
+        assert!(free >= 325, "{free} of 330 pictures; {all}");
+    }
+}
+
+/// With a node of 47.8.0 in the call everything is as it was. Would catch: a
+/// large piece, or a divided one, sent to somebody who can't read it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_an_older_node_the_pieces_stay_small() {
+    let w = two_on(1_323, 0..=0, 0).await;
+    w.older.store(true, Ordering::Relaxed);
+    w.deaf.store(true, Ordering::Relaxed);
+    w.join_all().await;
+    let came = both_ways(&w, 60_000, 5_000, 1).await;
+    for (n, c) in came.iter().enumerate() {
+        let counts = w.nodes[n].wire.call_counters();
+        assert_eq!(
+            (c.large, c.small, c.sounds),
+            (1, 29, 30),
+            "{c:?} {counts:?}"
+        );
+        let sent = w.net.datagram_stats(w.nodes[n].hash).sent;
+        assert!(sent > 800, "pieces of 245 bytes: {sent}");
+    }
+}
+
+/// A 4K call as it is over real links and over a line that loses. A measurement,
+/// run by name; `KB=2000 SMALL_KB=160` for another picture.
+#[cfg(feature = "transport-reticulum")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn measure_a_4k_call() {
+    if let Ok(filter) = std::env::var("LOG") {
+        let log = tracing_subscriber::fmt().with_env_filter(filter);
+        let _ = log.with_ansi(false).try_init();
+    }
+    let from_env = |name: &str, or: usize| {
+        let v = std::env::var(name).ok();
+        1_000 * v.and_then(|v| v.parse::<usize>().ok()).unwrap_or(or)
+    };
+    let (large, small) = (from_env("KB", 2_000), from_env("SMALL_KB", 160));
+    let only = std::env::var("LINE").unwrap_or_default();
+    for line in ["TCP", "UDP", "1 ms", "1 to 4 ms, 5 of 1,000 lost"] {
+        if !line.starts_with(&only) {
+            continue;
+        }
+        let mut keep = None;
+        let w = match line {
+            "TCP" | "UDP" => {
+                let mut w = World::new(&["alice", "bob"]).await;
+                let (layers, links, k) = real_link(line == "UDP").await;
+                keep = Some(k);
+                w.connect_over(0, 1, layers, links).await;
+                w
+            }
+            "1 ms" => two_on(1_323, 1..=1, 0).await,
+            _ => two_on(1_323, 1..=4, 5_000).await,
+        };
+        w.join_all().await;
+        let came = both_ways(&w, large, small, 5).await;
+        for (n, c) in came.iter().enumerate() {
+            println!("MEASURE {line}: {large}/{small} at {n}: {c:?}");
+            println!("MEASURE    counts {:?}", w.nodes[n].wire.call_counters());
+            println!(
+                "MEASURE    line {:?}",
+                w.net.datagram_stats(w.nodes[n].hash)
+            );
+        }
+        drop(keep);
+    }
+}
+
+/// What a viewer makes of the pictures that come: one can be shown if it stands alone, or
+/// if the one before it was.
+#[derive(Default, Clone)]
+struct Viewer {
+    last: Option<u32>,
+    came: u32,
+    shown: u32,
+    keys: u32,
+}
+
+impl Viewer {
+    fn see(&mut self, bytes: &[u8]) {
+        let n = u32::from_be_bytes(bytes[1..5].try_into().unwrap());
+        let key = bytes[0] == 1;
+        self.came += 1;
+        self.keys += u32::from(key);
+        if key || (n > 0 && self.last == Some(n - 1)) {
+            self.last = Some(n);
+            self.shown += 1;
+        }
+    }
+}
+
+/// Four, of whom one alone has a link to each of the others and passes everything on: its
+/// line carries nine copies. What the others see must be what that line carries: smaller
+/// pictures that can be shown, not large ones of which some get through.
+///
+/// Would catch: a publisher who never hears that the one who passes its picture on has no
+/// room for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_passes_on_for_all_says_how_large_a_picture_may_be() {
+    all_over_the_first(false, 500_000).await;
+}
+
+/// The same four, and the others have links to each other as well, which run through the
+/// first one's node: its line carries the nine copies all the same, and it knows only of
+/// its own three. The queue on a line is a router's, short, and drops what is too much.
+///
+/// Would catch: a limit that goes because nobody needs it, on a camera that is as small as
+/// it is because of that limit. It jumps back to its size, fills the line, is told again,
+/// and so on, every twelve seconds. And one who has no limit on a line that others share,
+/// takes what always stands on it for the line's own length, and leaves them no room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_a_line_that_others_share_a_limit_stays_and_nobody_takes_it_all() {
+    all_over_the_first(true, 300_000).await;
+}
+
+/// A camera as an app has it that goes by its target, sound and picture together, 32
+/// kbit/s of it sound. Counted in steps of 20 ms.
+struct Camera {
+    /// An older app: it is off below 100 kbit/s, and jumps to what it may.
+    jumps: bool,
+    wants: u64,
+    may: u64,
+    on: bool,
+    bps: u64,
+    key: bool,
+    grew: u64,
+    low: Option<u64>,
+    air: Option<u64>,
+}
+
+impl Camera {
+    fn new(jumps: bool, wants: u64) -> Self {
+        Self {
+            jumps,
+            wants,
+            may: u64::MAX,
+            on: true,
+            bps: wants,
+            key: true,
+            grew: 0,
+            low: None,
+            air: None,
+        }
+    }
+
+    fn step(&mut self, i: u64) {
+        let may = self.may.saturating_sub(32_000).min(self.wants);
+        let (was, low, air) = (self.on, self.may < 100_000, self.may >= 130_000);
+        self.low = low.then(|| self.low.unwrap_or(i));
+        self.air = air.then(|| self.air.unwrap_or(i));
+        let since = |at: Option<u64>, ms: u64| at.is_some_and(|at| (i - at) * 20 >= ms);
+        self.on = if self.jumps {
+            !low
+        } else if was {
+            !since(self.low, 1_500)
+        } else {
+            // Back only with some air.
+            since(self.air, 10_000)
+        };
+        self.key |= self.on && !was;
+        if self.on && !was {
+            (self.bps, self.grew) = (68_000, i);
+        }
+        if self.jumps {
+            self.bps = may;
+        } else if self.bps < may && (i - self.grew) * 20 >= 3_500 {
+            (self.bps, self.grew) = (self.bps * 3 / 2, i);
+        }
+        self.bps = if self.on { self.bps.min(may) } else { 0 };
+    }
+}
+
+/// `UP`, `WANTS` (bit/s) and `SECONDS` set other lines, `APP=jumps` an older app.
+async fn all_over_the_first(through: bool, wants: u64) {
+    let from_env = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().unwrap());
+    let seconds = from_env("SECONDS", 40);
+    let (up, wants) = (from_env("UP", 5_000_000), from_env("WANTS", wants));
+    let jumps = std::env::var("APP").is_ok_and(|v| v == "jumps");
+    // As a phone sends: a sound every 20 ms, and 15 pictures a second.
+    let per_s = from_env("PICTURES", 15);
+    let names = ["alice", "bob", "carol", "dave"];
+    let mut w = World::new(&names).await;
+    for a in 0..4 {
+        for b in (a + 1..4).filter(|_| a == 0 || through) {
+            let path = if a == 0 {
+                PathKind::Neighbour
+            } else {
+                PathKind::Forwarded { hops: 2 }
+            };
+            w.connect_as(a, b, path, None).await;
+        }
+    }
+    let first = w.nodes[0].hash;
+    for a in &w.nodes {
+        for b in &w.nodes {
+            let model = crate::mesh::link::mem::DatagramModel {
+                mtu: 1_323,
+                delay_ms: 10..=10,
+                rate_bps: Some(up),
+                uplink: true,
+                overhead: 97,
+                max_age_ms: 8_000,
+                holds: through.then_some(80),
+                through: (through && a.hash != first && b.hash != first).then_some(first),
+                ..Default::default()
+            };
+            if a.hash != b.hash {
+                w.net.set_datagram_model(a.hash, b.hash, model);
+            }
+        }
+    }
+    w.hear_the_line();
+    w.join_all().await;
+    let mut streams = Vec::new();
+    for n in &w.nodes {
+        let codecs = CodecMap::new([CodecToken::H264, CodecToken::Opus]).unwrap();
+        let made = n
+            .wire
+            .publish_track(codecs, Framing::Fragments, StreamKind::Media)
+            .await;
+        streams.push(made.unwrap());
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let start = w.nodes[0].clock.now_ms();
+    let hears: Vec<_> = w
+        .nodes
+        .iter()
+        .map(|n| {
+            let (wire, streams) = (n.wire.clone(), streams.clone());
+            tokio::spawn(async move {
+                let (mut views, mut sounds) = (vec![Viewer::default(); 4], [0u32; 4]);
+                while let Ok(Some(f)) =
+                    tokio::time::timeout(Duration::from_secs(3), wire.next_call_frame()).await
+                {
+                    let of = streams.iter().position(|v| *v == f.stream).unwrap();
+                    // The first ten seconds are for finding out what fits.
+                    if f.source_ms < start + 10_000 {
+                        if f.codec != CodecClass::Opaque {
+                            views[of].see(&f.bytes);
+                            views[of].came = 0;
+                            views[of].shown = 0;
+                        }
+                    } else if f.codec == CodecClass::Opaque {
+                        sounds[of] += 1;
+                    } else {
+                        views[of].see(&f.bytes);
+                    }
+                }
+                (views, sounds)
+            })
+        })
+        .collect();
+    let mut cameras = [(); 4].map(|()| Camera::new(jumps, wants));
+    let mut made = [0u64; 4];
+    let mut told: [Vec<(u64, u64)>; 4] = Default::default();
+    let mut off = [0u64; 4];
+    for i in 0..seconds * 50 {
+        let picture_due = i == 0 || i * per_s / 50 != (i - 1) * per_s / 50;
+        let nth = i * per_s / 50;
+        for (n, node) in w.nodes.iter().enumerate() {
+            for e in call_events(&events_of(&node.wire).await) {
+                match e {
+                    CallEvent::TargetBitrate { bps: t } => {
+                        cameras[n].may = *t;
+                        told[n].push((i / 50, *t / 1_000));
+                    }
+                    CallEvent::KeyframeWanted { .. } => cameras[n].key = true,
+                    _ => {}
+                }
+            }
+            let camera = &mut cameras[n];
+            camera.step(i);
+            off[n] += u64::from(!camera.on);
+            let mut media = vec![(CodecClass::Opaque, vec![7; 80])];
+            if picture_due && camera.bps > 0 {
+                // A picture that stands alone is six times as large, and comes every ten
+                // seconds and when it is asked for.
+                let alone = std::mem::take(&mut camera.key) || nth % (per_s * 10) == 0;
+                let size = (camera.bps / 8 / per_s).max(8) * if alone { 6 } else { 1 };
+                made[n] += size * 8;
+                let mut picture = vec![u8::from(alone)];
+                picture.extend_from_slice(&u32::try_from(nth).unwrap().to_be_bytes());
+                picture.resize(usize::try_from(size).unwrap(), 7);
+                media.push((CodecClass::TemporalLayered, picture));
+            }
+            for (codec, bytes) in media {
+                let frame = MediaFrame {
+                    codec,
+                    layer: Layer::BASE,
+                    bytes,
+                    capture_ms: node.clock.now_ms(),
+                };
+                let _ = node.wire.push_media(streams[n], frame);
+            }
+        }
+        let wait = (start + (i + 1) * 20).saturating_sub(w.nodes[0].clock.now_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    let mut seen = Vec::new();
+    for h in hears {
+        seen.push(h.await.unwrap());
+    }
+    let counts: Vec<_> = w.nodes.iter().map(|n| n.wire.call_counters()).collect();
+    let whole = |per_s: u64| u32::try_from((seconds - 10) * per_s).unwrap();
+    let mut table = String::new();
+    let mut least = (100, 100);
+    for (l, (views, sounds)) in seen.iter().enumerate() {
+        for s in (0..4).filter(|s| *s != l) {
+            let (v, of) = (&views[s], |n: u32| n * 100 / whole(per_s));
+            let sound = sounds[s] * 100 / whole(50);
+            let line = format!(
+                "{} of {}: sound {sound}, came {}, shown {}, alone {}\n",
+                names[l],
+                names[s],
+                of(v.came),
+                of(v.shown),
+                v.keys
+            );
+            table.push_str(&line);
+            least = (least.0.min(sound), least.1.min(of(v.shown)));
+        }
+    }
+    let sizes = made.map(|b| b / seconds / 1_000);
+    let off = off.map(|n| n * 2 / seconds);
+    println!("{table}camera off, of a hundred: {off:?}\nkbit/s made: {sizes:?}\ntold, second and kbit/s: {told:?}\n{counts:?}");
+    if through {
+        // Its camera may be off for a moment, and nobody's limit goes on a full line.
+        assert!(
+            least.0 >= 97 && least.1 >= 60 && off.iter().all(|n| *n <= 25),
+            "{table}{off:?} {sizes:?} {counts:?}"
+        );
+        let lifted = |t: &&(u64, u64)| t.1 >= u64::MAX / 1_000;
+        assert_eq!(told.iter().flatten().filter(lifted).count(), 0, "{told:?}");
+    } else {
+        assert!(
+            least.0 >= 98 && least.1 >= 90,
+            "{table}{sizes:?} {counts:?}"
+        );
+    }
+}

@@ -1,0 +1,55 @@
+{
+  "_meta": {
+    "source": "CIRISVerify v23.15.0, src/ciris-verify-core/tests/vectors/edition2/room/leaf_vouch_suites_v1.json",
+    "source_sha256": "5496b0a36637a26c517d65df1f0abec17454e4f7b7e691269c84642076abaa90",
+    "note": "the two group-id sections, copied whole and unchanged"
+  },
+  "mls_group_id": [
+    {
+      "gen": 0,
+      "id_hex": "f3cadf9c09d20a41ffdf60a8dfb4851fd3ba5792f118f1a618b3a1837ae1b606",
+      "room": "group-uTJwILIPgHYVXg_ndVLV4PFJ44w7vmzTWLVH2rBjDno"
+    },
+    {
+      "gen": 1,
+      "id_hex": "148e330db3ce98cf16b7dd09864a64bfcb25306c728abc3937ac838c1dc293ba",
+      "room": "group-uTJwILIPgHYVXg_ndVLV4PFJ44w7vmzTWLVH2rBjDno"
+    },
+    {
+      "gen": 0,
+      "id_hex": "d5bdbfb1a78cadec8a2132e3d69ba43475f5f28c36aa2645623ee92affa8e945",
+      "room": "group-X2NhhQIeMW7SLl2rduAOxi0mCIQyN8wy6GuCoIwxmNs"
+    },
+    {
+      "gen": 4294967296,
+      "id_hex": "96a23374f4aadc46d4be67394e98ad1f13d6f888e47c657c0ffff46c6dd73852",
+      "room": "group-uTJwILIPgHYVXg_ndVLV4PFJ44w7vmzTWLVH2rBjDno"
+    }
+  ],
+  "mls_call_group_id": [
+    {
+      "call_hex": "000102030405060708090a0b0c0d0e0f",
+      "gen": 0,
+      "id_hex": "9279907d65689a8822cc203f199acc2670c50c7a78c7af5e5142b78cb15cc815",
+      "room": "group-uTJwILIPgHYVXg_ndVLV4PFJ44w7vmzTWLVH2rBjDno"
+    },
+    {
+      "call_hex": "000102030405060708090a0b0c0d0e0f",
+      "gen": 1,
+      "id_hex": "1e168db03b2f4e94cf516d2d08564aa1315c204c9de314aaa44180b279c54ecd",
+      "room": "group-uTJwILIPgHYVXg_ndVLV4PFJ44w7vmzTWLVH2rBjDno"
+    },
+    {
+      "call_hex": "",
+      "gen": 0,
+      "id_hex": "0f3ade85710d28085b4323e378e3ef47abb2bbecb666865e335955b8603196a4",
+      "room": "group-uTJwILIPgHYVXg_ndVLV4PFJ44w7vmzTWLVH2rBjDno"
+    },
+    {
+      "call_hex": "000102030405060708090a0b0c0d0e0f",
+      "gen": 0,
+      "id_hex": "8466a095e069582ed6aaa1c06884bdedef4989846894befdacc58bc9ef1883a9",
+      "room": "group-X2NhhQIeMW7SLl2rduAOxi0mCIQyN8wy6GuCoIwxmNs"
+    }
+  ]
+}

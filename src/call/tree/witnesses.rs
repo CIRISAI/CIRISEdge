@@ -1,0 +1,1030 @@
+//! The tree's half of the room witnesses, on the sans-I/O face.
+//!
+//! A [`Room`] is N [`RoomTree`]s joined by an in-memory router: every `Send`
+//! the trees return is delivered to its member as a `Frame` event, every
+//! chunk a publisher seals is delivered along the targets the trees name,
+//! and time is the `now_ms` the harness passes. There are no links, no
+//! seals and no media bytes: what remains for the room witnesses (K10) is
+//! the half that needs them, named in each doc comment.
+//!
+//! The model-property tests are here too: each names its property in its
+//! doc comment (`Tree.tla`, `ShedLiveness.tla`).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use super::msg::{CallFrame, CallFrameOwned, Offer as WireOffer, Subscribe, OFFER_FORWARDING};
+use super::*;
+use crate::load_ladder::ServiceTier;
+
+const WALL0: u64 = 1_000_000_000;
+const CHUNK_BYTES: u64 = 300;
+
+fn sid(b: u8) -> StreamId {
+    StreamId([b; 32])
+}
+
+fn ix(i: usize) -> MemberIx {
+    u32::try_from(i).expect("small room")
+}
+
+/// Work the router has not done yet.
+enum Work {
+    /// An action of member `.0`; `.2` is the source time of the chunk it
+    /// came out of (0: none).
+    Out(usize, TreeOut, u64),
+    Chunk {
+        to: usize,
+        from: usize,
+        stream: StreamId,
+        seq: u64,
+        codec: u8,
+        layer: Layer,
+        src: u64,
+    },
+}
+
+/// N trees and the router between them.
+pub(super) struct Room {
+    pub nodes: Vec<RoomTree>,
+    pub now: u64,
+    links: BTreeSet<(usize, usize)>,
+    /// Members that receive nothing and tick never (killed).
+    pub dead: BTreeSet<usize>,
+    /// ADMIT frames the router fails (`(from, to)`: how many), as a link
+    /// refusing them for good would.
+    pub fail_admit: BTreeMap<(usize, usize), usize>,
+    /// Members under a cap: their budget reads a stall every tick.
+    pub capped: BTreeSet<usize>,
+    /// Members whose uplink delays every chunk they seal by this much (ms):
+    /// the lateness a capped queue adds.
+    pub late: BTreeMap<usize, u64>,
+    /// Members whose cap lifted: their budget stays in force, no stall.
+    pub budget_only: BTreeSet<usize>,
+    /// Every frame sent, in order: `(at ms, from, to, frame)`.
+    pub sent: Vec<(u64, usize, usize, CallFrameOwned)>,
+    /// The non-frame, non-chunk actions each node returned.
+    pub other: Vec<(usize, TreeOut)>,
+    seq: BTreeMap<StreamId, u64>,
+}
+
+impl Room {
+    /// `n` members, `relays` of them offering relay, every pair linked.
+    pub fn new(n: usize, relays: &[usize]) -> Self {
+        let mut r = Self::unlinked(n, relays);
+        for a in 0..n {
+            for b in (a + 1)..n {
+                r.link(a, b);
+            }
+        }
+        r
+    }
+
+    /// `n` members with no link up.
+    pub fn unlinked(n: usize, relays: &[usize]) -> Self {
+        let view = RosterView {
+            members: (0..n)
+                .map(|i| RosterEntry {
+                    ix: ix(i),
+                    id_hash: [u8::try_from(i).expect("small room"); 16],
+                })
+                .collect(),
+        };
+        let mut nodes: Vec<RoomTree> = (0..n)
+            .map(|i| {
+                RoomTree::new(
+                    TreeConfig {
+                        relay: relays.contains(&i),
+                        enforce_layers: false,
+                    },
+                    ix(i),
+                    100 + i as u64,
+                )
+            })
+            .collect();
+        let mut out = Vec::new();
+        for t in &mut nodes {
+            t.handle(0, TreeIn::Members(&view), &mut out);
+        }
+        Self {
+            nodes,
+            now: 0,
+            links: BTreeSet::new(),
+            dead: BTreeSet::new(),
+            fail_admit: BTreeMap::new(),
+            capped: BTreeSet::new(),
+            late: BTreeMap::new(),
+            budget_only: BTreeSet::new(),
+            sent: Vec::new(),
+            other: Vec::new(),
+            seq: BTreeMap::new(),
+        }
+    }
+
+    /// A link between `a` and `b`, up.
+    pub fn link(&mut self, a: usize, b: usize) {
+        self.links.insert((a.min(b), a.max(b)));
+        self.event(a, TreeIn::PeerUp(ix(b)));
+        self.event(b, TreeIn::PeerUp(ix(a)));
+    }
+
+    /// The link between `a` and `b` closes: both trees are told.
+    pub fn unlink(&mut self, a: usize, b: usize) {
+        self.links.remove(&(a.min(b), a.max(b)));
+        self.event(a, TreeIn::PeerDown(ix(b)));
+        self.event(b, TreeIn::PeerDown(ix(a)));
+    }
+
+    /// Member `i` publishes the stream `s(i + 1)`; every member learns its
+    /// binding. Returns the stream.
+    pub fn publish(&mut self, i: usize) -> StreamId {
+        let s = sid(u8::try_from(i + 1).expect("small room"));
+        self.event(i, TreeIn::OwnStream { stream: s });
+        for j in 0..self.nodes.len() {
+            if j != i {
+                self.event(
+                    j,
+                    TreeIn::Bound {
+                        stream: s,
+                        publisher: ix(i),
+                    },
+                );
+            }
+        }
+        s
+    }
+
+    /// Feed `ev` to member `i` and route what comes out.
+    pub fn event(&mut self, i: usize, ev: TreeIn<'_>) {
+        let mut outs = Vec::new();
+        self.nodes[i].handle(self.now, ev, &mut outs);
+        let mut q: VecDeque<Work> = outs.into_iter().map(|o| Work::Out(i, o, 0)).collect();
+        self.drain(&mut q);
+    }
+
+    fn up(&self, a: usize, b: usize) -> bool {
+        !self.dead.contains(&a)
+            && !self.dead.contains(&b)
+            && self.links.contains(&(a.min(b), a.max(b)))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn drain(&mut self, q: &mut VecDeque<Work>) {
+        while let Some(w) = q.pop_front() {
+            match w {
+                Work::Out(at, TreeOut::Send { to, frame }, _) => {
+                    let to = to as usize;
+                    self.sent.push((self.now, at, to, frame.clone()));
+                    let stream = frame_stream(&frame);
+                    if let Some(n) = self
+                        .fail_admit
+                        .get_mut(&(at, to))
+                        .filter(|n| **n > 0 && matches!(frame, CallFrameOwned::Admit(..)))
+                    {
+                        *n -= 1;
+                        let mut outs = Vec::new();
+                        self.nodes[at].handle(
+                            self.now,
+                            TreeIn::SendFailed {
+                                to: ix(to),
+                                stream: stream.unwrap_or(sid(0)),
+                                frame,
+                            },
+                            &mut outs,
+                        );
+                        q.extend(outs.into_iter().map(|o| Work::Out(at, o, 0)));
+                    } else if self.up(at, to) {
+                        let mut outs = Vec::new();
+                        self.nodes[to].handle(
+                            self.now,
+                            TreeIn::Frame {
+                                from: ix(at),
+                                frame: frame.as_frame(),
+                            },
+                            &mut outs,
+                        );
+                        q.extend(outs.into_iter().map(|o| Work::Out(to, o, 0)));
+                    }
+                }
+                Work::Out(at, TreeOut::OwnTargets { stream, to }, _) => {
+                    let seq = self.seq.get(&stream).copied().unwrap_or(0);
+                    for t in to {
+                        q.push_back(Work::Chunk {
+                            to: t as usize,
+                            from: at,
+                            stream,
+                            seq,
+                            codec: 0x04,
+                            layer: Layer::BASE,
+                            src: WALL0 + self.now - self.late.get(&at).copied().unwrap_or(0),
+                        });
+                    }
+                }
+                Work::Out(
+                    at,
+                    TreeOut::Forward {
+                        stream,
+                        seq,
+                        to,
+                        witness: false,
+                        ..
+                    },
+                    src,
+                ) => {
+                    for t in to {
+                        q.push_back(Work::Chunk {
+                            to: t as usize,
+                            from: at,
+                            stream,
+                            seq,
+                            codec: 0x04,
+                            layer: Layer::BASE,
+                            src,
+                        });
+                    }
+                }
+                Work::Out(at, other, _) => self.other.push((at, other)),
+                Work::Chunk {
+                    to,
+                    from,
+                    stream,
+                    seq,
+                    codec,
+                    layer,
+                    src,
+                } => {
+                    if !self.up(from, to) {
+                        continue;
+                    }
+                    // The sender's egress meter sees what it sent, and the
+                    // link confirms it (a clean path).
+                    let mut sink = Vec::new();
+                    self.nodes[from].handle(
+                        self.now,
+                        TreeIn::EgressSent {
+                            to: ix(to),
+                            bytes: CHUNK_BYTES,
+                        },
+                        &mut sink,
+                    );
+                    self.nodes[from].handle(
+                        self.now,
+                        TreeIn::EgressDelivered { bytes: CHUNK_BYTES },
+                        &mut sink,
+                    );
+                    let mut outs = Vec::new();
+                    self.nodes[to].handle(
+                        self.now,
+                        TreeIn::Delivered {
+                            stream,
+                            from: ix(from),
+                            epoch: 1,
+                            seq,
+                            bytes: CHUNK_BYTES,
+                            source_ms: src,
+                            codec_id: codec,
+                            layer,
+                            hop_lost: 0,
+                        },
+                        &mut outs,
+                    );
+                    q.extend(outs.into_iter().map(|o| Work::Out(to, o, src)));
+                }
+            }
+        }
+    }
+
+    /// Member `i` seals one chunk of `stream` and the trees carry it on.
+    pub fn chunk(&mut self, i: usize, stream: StreamId) {
+        let seq = self.seq.entry(stream).or_insert(0);
+        *seq += 1;
+        self.event(
+            i,
+            TreeIn::OwnChunk {
+                stream,
+                bytes: CHUNK_BYTES,
+                codec_id: 0x04,
+                layer: Layer::BASE,
+            },
+        );
+    }
+
+    /// One watch tick on every live member, at `now`.
+    pub fn tick(&mut self) {
+        for i in 0..self.nodes.len() {
+            if self.dead.contains(&i) {
+                continue;
+            }
+            // The budget's reading, every tick: a stall under a cap, a rate in
+            // force with no stall once the cap lifts (until the budget
+            // lifts), else nothing in force.
+            let capped = self.capped.contains(&i);
+            let budget = capped || self.budget_only.contains(&i);
+            self.event(
+                i,
+                TreeIn::Estimate {
+                    rate_bps: budget.then_some(300_000.0),
+                    media_bps: budget.then_some(250_000.0),
+                    stall: capped,
+                    backlog_ms: capped.then_some(900),
+                    estimate_age_ms: 0,
+                },
+            );
+            // The queue gauge of each leg: deep behind a cap, empty else.
+            for p in 0..self.nodes.len() {
+                if p != i && self.up(i, p) {
+                    self.event(
+                        i,
+                        TreeIn::Leg {
+                            m: ix(p),
+                            queue_ms: if capped { 400.0 } else { 0.0 },
+                            busy: false,
+                        },
+                    );
+                }
+            }
+            self.event(i, TreeIn::Tick);
+        }
+    }
+
+    /// Run `ms` of time: every 50 ms each publisher in `pubs` seals a
+    /// chunk, every 250 ms the trees tick.
+    pub fn run(&mut self, ms: u64, pubs: &[(usize, StreamId)]) {
+        let end = self.now + ms;
+        while self.now < end {
+            for _ in 0..4 {
+                self.now += 50;
+                for &(p, s) in pubs {
+                    if !self.dead.contains(&p) {
+                        self.chunk(p, s);
+                    }
+                }
+            }
+            self.now += 50;
+            self.tick();
+        }
+    }
+
+    /// The primary parent of `stream` at member `i`.
+    pub fn primary(&self, i: usize, stream: StreamId) -> Option<MemberIx> {
+        self.nodes[i]
+            .parents()
+            .into_iter()
+            .find(|p| p.stream == stream)
+            .and_then(|p| p.primary)
+    }
+
+    /// The frames `from` sent `to`, `(at ms, frame)`.
+    pub fn frames(&self, from: usize, to: usize) -> Vec<(u64, &CallFrameOwned)> {
+        self.sent
+            .iter()
+            .filter(|(_, f, t, _)| *f == from && *t == to)
+            .map(|(at, _, _, fr)| (*at, fr))
+            .collect()
+    }
+}
+
+fn frame_stream(f: &CallFrameOwned) -> Option<StreamId> {
+    Some(match f {
+        CallFrameOwned::Subscribe(s) => s.stream,
+        CallFrameOwned::Unsubscribe(s) | CallFrameOwned::Admit(s, _) => *s,
+        CallFrameOwned::Refuse(r) => r.stream,
+        CallFrameOwned::Shed(s) => s.stream,
+        CallFrameOwned::Offer(o) => o.stream,
+        _ => return None,
+    })
+}
+
+/// A frame carrying `o`, as member `from` sends it.
+fn offer(stream: StreamId, depth: u8) -> CallFrameOwned {
+    CallFrameOwned::Offer(WireOffer {
+        stream,
+        depth,
+        flags: OFFER_FORWARDING,
+        headroom_bps: 100_000_000,
+        fwd_headroom_bps: 100_000_000,
+        upstream_latency_ms: 0,
+        estimate_age_ms: 0,
+        ancestors: Vec::new(),
+    })
+}
+
+fn is_offer_of(f: &CallFrameOwned, stream: StreamId) -> bool {
+    matches!(f, CallFrameOwned::Offer(o) if o.stream == stream)
+}
+
+// ─── the named witnesses, tree half ──────────────────────────────────
+
+/// **C3 admit / refuse**, the tree half: A's own stream admits B (C2 over
+/// the control frames); C, a relay at service tier 1 (the host said
+/// `Warning`), refuses B's subscription for A's stream by name,
+/// `load_refuse:admit_closed`. Remaining for the room witnesses: the same
+/// over real links and the ladder's own pressure input.
+#[test]
+fn c3_admits_and_a_closed_relay_refuses_by_name() {
+    let mut r = Room::new(3, &[2]);
+    // The host said `Warning` before the call: a closed relay offers no
+    // room (v45), so no selector picks it and B is made to ask.
+    r.event(2, TreeIn::Tier(ServiceTier::AudioAndFiles));
+    let sa = r.publish(0);
+    r.run(15_000, &[(0, sa)]);
+    assert!(
+        r.nodes[0]
+            .own_children()
+            .iter()
+            .any(|(p, role)| *p == 1 && *role == Role::Primary),
+        "A admits B: {:?}",
+        r.nodes[0].own_children()
+    );
+    assert_eq!(r.primary(1, sa), Some(0), "B records A as its parent");
+    assert!(r.primary(2, sa).is_some(), "C hears A and could forward it");
+    let before = r.sent.len();
+    r.event(
+        2,
+        TreeIn::Frame {
+            from: 1,
+            frame: CallFrame::Subscribe(Subscribe {
+                stream: sa,
+                role: Role::Primary,
+                flags: 0,
+                max_spatial: 255,
+                max_temporal: 255,
+                max_quality: 255,
+            }),
+        },
+    );
+    let refusal = r.sent[before..].iter().find_map(|(_, f, t, fr)| match fr {
+        CallFrameOwned::Refuse(x) if *f == 2 && *t == 1 => Some(*x),
+        _ => None,
+    });
+    let refusal = refusal.expect("C answers B");
+    assert_eq!(refusal.reason, RefuseReason::AdmitClosed);
+    assert_eq!(refusal.reason.token(), "load_refuse:admit_closed");
+}
+
+/// **A capped publisher sheds to one child, and the rest are relayed**: A's
+/// whole uplink is capped; it keeps ONE direct child, and every other member
+/// still hears it, through a relay. Remaining for the room witnesses: the
+/// media itself (every member's delivered share) over a capped link.
+#[test]
+fn a_capped_publisher_sheds_to_one_child_and_the_rest_are_relayed() {
+    let mut r = Room::new(4, &[1, 2, 3]);
+    let sa = r.publish(0);
+    r.run(20_000, &[(0, sa)]);
+    r.capped.insert(0);
+    r.run(30_000, &[(0, sa)]);
+    let kids: Vec<_> = r.nodes[0]
+        .own_children()
+        .into_iter()
+        .filter(|(_, role)| *role == Role::Primary)
+        .collect();
+    assert_eq!(kids.len(), 1, "one direct child is kept: {kids:?}");
+    for m in 1..4 {
+        let p = r
+            .primary(m, sa)
+            .unwrap_or_else(|| panic!("member {m} hears A"));
+        if p != ix(m) && p != 0 {
+            // Relayed: its parent is a member that itself has A as an
+            // ancestor (a direct child, or a child of one).
+            assert!(
+                r.primary(p as usize, sa).is_some(),
+                "member {m}'s relay {p} has a parent"
+            );
+        }
+    }
+    let direct = (1..4).filter(|m| r.primary(*m, sa) == Some(0)).count();
+    assert!(direct <= 1, "at most the kept child is direct: {direct}");
+}
+
+/// **A closed primary link fails over on a live call**: B hears A directly;
+/// its link to A closes; B's selector fails over to the relay C that
+/// forwards A, and the gap is booked with its cause. Remaining for the room
+/// witnesses: a real link close under real media.
+#[test]
+fn a_closed_primary_link_fails_over_on_a_live_call() {
+    let mut r = Room::new(3, &[2]);
+    let sa = r.publish(0);
+    r.run(20_000, &[(0, sa)]);
+    assert_eq!(r.primary(1, sa), Some(0), "B starts on A direct");
+    assert!(r.primary(2, sa).is_some(), "C forwards A");
+    r.unlink(0, 1);
+    r.run(15_000, &[(0, sa)]);
+    assert_eq!(r.primary(1, sa), Some(2), "B failed over to C");
+    assert!(
+        r.other
+            .iter()
+            .any(|(at, o)| *at == 1 && matches!(o, TreeOut::FailoverGap { .. })),
+        "the failover's gap is booked"
+    );
+}
+
+/// **A relay that turns off hands its children to another relay**: leaves
+/// reach A only through the two relays; the relay they chose turns off
+/// (`set_relay(false)`), sheds make-before-break, and they end on the other.
+/// Remaining for the room witnesses: media continuity across the hand-off.
+#[test]
+fn a_relay_that_turns_off_hands_its_children_to_another_relay() {
+    // 0 = A, 1 and 2 = relays, 3 and 4 = leaves with no path to A.
+    let mut r = Room::unlinked(5, &[1, 2]);
+    for (a, b) in [(0, 1), (0, 2), (1, 2), (1, 3), (1, 4), (2, 3), (2, 4)] {
+        r.link(a, b);
+    }
+    let sa = r.publish(0);
+    r.run(30_000, &[(0, sa)]);
+    let off = r.primary(3, sa).expect("leaf 3 hears A") as usize;
+    assert!(off == 1 || off == 2, "a leaf's parent is a relay: {off}");
+    let other = 3 - off;
+    r.event(off, TreeIn::Relay(false));
+    r.run(30_000, &[(0, sa)]);
+    for leaf in [3, 4] {
+        assert_eq!(
+            r.primary(leaf, sa),
+            Some(ix(other)),
+            "leaf {leaf} moved to the relay that stayed"
+        );
+    }
+    assert!(
+        r.nodes[off].relay_children(sa).is_empty(),
+        "nothing is left on the relay that turned off"
+    );
+}
+
+/// **A serve seat in the room never relays**: the seat is a member the host
+/// runs with relay off. It never offers a stream it does not publish, nobody
+/// takes it as a parent, and a SUBSCRIBE to it for a stream it does not
+/// forward is refused by name. Remaining for the room witnesses: the real
+/// seat's forwarding of links, which is the link layer's.
+#[test]
+fn a_serve_seat_in_the_room_never_relays() {
+    // 0 = A (publisher), 1 = B, 2 = R (relay), 3 = the seat.
+    let mut r = Room::new(4, &[2]);
+    let sa = r.publish(0);
+    r.run(20_000, &[(0, sa)]);
+    assert!(
+        r.sent
+            .iter()
+            .all(|(_, from, _, f)| !(*from == 3 && is_offer_of(f, sa))),
+        "the seat never offers A's stream"
+    );
+    for m in 0..3 {
+        assert_ne!(
+            r.primary(m, sa),
+            Some(3),
+            "member {m} did not pick the seat"
+        );
+    }
+    let before = r.sent.len();
+    r.event(
+        3,
+        TreeIn::Frame {
+            from: 1,
+            frame: CallFrame::Subscribe(Subscribe {
+                stream: sa,
+                role: Role::Primary,
+                flags: 0,
+                max_spatial: 255,
+                max_temporal: 255,
+                max_quality: 255,
+            }),
+        },
+    );
+    let reply = r.sent[before..]
+        .iter()
+        .find_map(|(_, f, t, fr)| match fr {
+            CallFrameOwned::Refuse(x) if *f == 3 && *t == 1 => Some(*x),
+            _ => None,
+        })
+        .expect("the seat answers");
+    assert_eq!(reply.reason, RefuseReason::UpstreamUnhealthy);
+}
+
+/// **A member claiming depth zero is not the publisher**: P publishes; C
+/// cannot reach it and hears it through the relay R. F, a member with a link
+/// to C and no way to P, sends C OFFERs claiming depth 0 on P's stream. Only
+/// P may hold depth 0 and the binding names P: C stays on R and never asks F.
+#[test]
+fn a_member_claiming_depth_zero_is_not_the_publisher() {
+    // 0 = R (relay), 1 = P, 2 = C, 3 = F.
+    let mut r = Room::unlinked(4, &[0]);
+    for (a, b) in [(0, 1), (0, 2), (2, 3)] {
+        r.link(a, b);
+    }
+    let sp = r.publish(1);
+    for _ in 0..120 {
+        r.event(
+            2,
+            TreeIn::Frame {
+                from: 3,
+                frame: offer(sp, 0).as_frame(),
+            },
+        );
+        r.run(250, &[(1, sp)]);
+    }
+    assert_eq!(r.primary(2, sp), Some(0), "C stays on R");
+    assert!(
+        r.frames(2, 3)
+            .iter()
+            .all(|(_, f)| !matches!(f, CallFrameOwned::Subscribe(_))),
+        "C never asks F"
+    );
+    assert!(
+        r.nodes[2].counts().offers_refused > 0,
+        "the lie was counted"
+    );
+}
+
+/// **A refused admit is resent, not withdrawn**, the tree half: an ADMIT
+/// the link refuses for good releases the commitment it named, so no slot is
+/// held for a child that never heard it; the child asks again and is
+/// admitted. (The resend ladder itself is retired: the Channel carries the
+/// ADMIT whole and reliably, which the room witnesses cover.)
+#[test]
+fn a_refused_admit_is_resent_not_withdrawn() {
+    let mut r = Room::new(2, &[]);
+    let sa = r.publish(0);
+    r.fail_admit.insert((0, 1), 1);
+    // The first ADMIT A sends B fails for good.
+    r.run(4_000, &[(0, sa)]);
+    let failed_admits = r
+        .sent
+        .iter()
+        .filter(|(_, f, t, fr)| *f == 0 && *t == 1 && matches!(fr, CallFrameOwned::Admit(..)))
+        .count();
+    assert!(failed_admits >= 1, "A sent an ADMIT");
+    r.run(30_000, &[(0, sa)]);
+    assert_eq!(r.primary(1, sa), Some(0), "B is admitted in the end");
+    assert!(
+        r.nodes[0]
+            .own_children()
+            .iter()
+            .any(|(p, role)| *p == 1 && *role == Role::Primary),
+        "A holds B"
+    );
+}
+
+// ─── Tree.tla: the relay hold ────────────────────────────────────────
+
+/// A room where R relays A's stream to B and C (they have no link to A), at
+/// rest.
+fn relaying_room() -> Room {
+    // 0 = A, 1 = R (relay), 2 = B, 3 = C.
+    let mut r = Room::unlinked(4, &[1]);
+    for (a, b) in [(0, 1), (1, 2), (1, 3)] {
+        r.link(a, b);
+    }
+    let sa = r.publish(0);
+    r.run(20_000, &[(0, sa)]);
+    assert_eq!(
+        r.nodes[1].relay_children(sa).len(),
+        2,
+        "R relays to B and C"
+    );
+    r
+}
+
+/// **Tree.tla `NoRelayUnderHeldCap`**: a member found constrained holds no
+/// relay child for the rest of the cap. R reads a stall verdict, sheds both
+/// children at once, and while its budget stays in force (the verdict itself
+/// lapsing, as the queue drains) it relays nothing and admits nothing.
+#[test]
+fn no_relay_under_held_cap() {
+    let mut r = relaying_room();
+    let sa = sid(1);
+    r.capped.insert(1);
+    r.run(3_000, &[(0, sa)]);
+    assert!(r.nodes[1].relay_children(sa).is_empty(), "shed at once");
+    assert!(r.nodes[1].relay_held());
+    // The verdict lapses; the budget is still in force: the hold stays.
+    r.capped.remove(&1);
+    r.budget_only.insert(1);
+    for _ in 0..80 {
+        r.run(250, &[(0, sa)]);
+        assert!(
+            r.nodes[1].relay_children(sa).is_empty(),
+            "no relay child while the cap is held (t={})",
+            r.now
+        );
+        assert!(r.nodes[1].relay_held(), "held at t={}", r.now);
+    }
+    assert!(
+        r.nodes[1].counts().refused.values().sum::<u64>() > 0
+            || r.nodes[1].relay_children(sa).is_empty(),
+        "nothing was admitted"
+    );
+}
+
+/// **Tree.tla `NoThrash`**: one shed episode per cap. R's two children are
+/// shed once, together, however long the stall is read for: the shed count is
+/// the number of children, not a count per tick.
+#[test]
+fn no_thrash() {
+    let mut r = relaying_room();
+    let sa = sid(1);
+    let before = r.nodes[1].counts().shed;
+    r.capped.insert(1);
+    r.run(30_000, &[(0, sa)]);
+    let shed = r.nodes[1].counts().shed - before;
+    assert_eq!(shed, 2, "each child shed once, in one episode: {shed}");
+}
+
+/// **Tree.tla `ReleaseBounded`**: relay duty comes back after the cap and
+/// the budget's lift. Once R reads no stall and no budget, the hold ends and
+/// R admits the next ask, within the latch, an admission gap and a few
+/// ticks. (The model leaves when a shed child asks again to its environment;
+/// the code makes it wait out its own hold-down on the shedder, so the
+/// children's return is checked against a looser bound below.)
+#[test]
+fn release_bounded() {
+    let mut r = relaying_room();
+    let sa = sid(1);
+    r.capped.insert(1);
+    r.run(6_000, &[(0, sa)]);
+    assert!(r.nodes[1].relay_children(sa).is_empty());
+    r.capped.remove(&1);
+    // The budget reads the lift: no rate in force, no stall.
+    r.event(
+        1,
+        TreeIn::Estimate {
+            rate_bps: None,
+            media_bps: None,
+            stall: false,
+            backlog_ms: None,
+            estimate_age_ms: 0,
+        },
+    );
+    let lift = r.now;
+    let bound = super::room::UPLINK_STALL_LATCH_MS + 2 * super::room::OFFER_EVERY_MS + 4 * TICK_MS;
+    r.run(bound, &[(0, sa)]);
+    assert!(
+        !r.nodes[1].relay_held(),
+        "the hold ended within {bound} ms of the lift ({} ms on)",
+        r.now - lift
+    );
+    // An ask now is admitted.
+    let before = r.sent.len();
+    r.event(
+        1,
+        TreeIn::Frame {
+            from: 2,
+            frame: CallFrame::Subscribe(Subscribe {
+                stream: sa,
+                role: Role::Primary,
+                flags: 0,
+                max_spatial: 255,
+                max_temporal: 255,
+                max_quality: 255,
+            }),
+        },
+    );
+    let reply: Vec<_> = r.sent[before..]
+        .iter()
+        .filter(|(_, f, t, _)| *f == 1 && *t == 2)
+        .map(|(_, _, _, fr)| fr.clone())
+        .collect();
+    // The hold's own refusal is gone. (The model has no capacity: the code
+    // keeps what the cap taught it, a ceiling that stands up to 60 s
+    // (`CEILING_STALE_MS`) before it relearns, so the ask may still be
+    // refused for room, never as a closed relay.)
+    assert!(
+        !reply.is_empty()
+            && reply.iter().all(|fr| !matches!(
+                fr,
+                CallFrameOwned::Refuse(x) if x.reason == RefuseReason::AdmitClosed
+            )),
+        "R answers the ask without the hold: {reply:?}"
+    );
+    // The shed children come back on their own: the ceiling's life, their
+    // hold-down on the shedder, and a join.
+    r.run(100_000, &[(0, sa)]);
+    assert_eq!(
+        r.nodes[1].relay_children(sa).len(),
+        2,
+        "relay duty is back: {:?}",
+        r.nodes[1].relay_children(sa)
+    );
+}
+
+// ─── ShedLiveness.tla ────────────────────────────────────────────────
+
+/// A room where S publishes its own stream to C and D and relays nothing, so
+/// when S's uplink stalls and it keeps one child, the other is a non-child
+/// that S offers to at the stalled cadence. 0 = S, 1 = C, 2 = D.
+fn shedding_room() -> (Room, StreamId) {
+    let mut r = Room::new(3, &[]);
+    let ss = r.publish(0);
+    r.run(15_000, &[(0, ss)]);
+    (r, ss)
+}
+
+/// **ShedLiveness.tla `NoFalseDeathAfterShed`**: after S's relay hold sheds a
+/// child, S's offers reach that child at the non-child cadence (2 s, up to
+/// 3.5 s), so the child never reads S as gone while S lives: the gap between
+/// S's offers to it stays under the 5 s `down_silence`, and its candidate
+/// state for S is never `Down`.
+#[test]
+fn no_false_death_after_shed() {
+    let (mut r, ss) = shedding_room();
+    r.capped.insert(0);
+    let start = r.now;
+    for _ in 0..120 {
+        r.run(250, &[]);
+        for m in 1..3 {
+            let down = r.nodes[m]
+                .candidates(ss)
+                .into_iter()
+                .any(|(p, st)| p == 0 && st == PeerState::Down);
+            assert!(!down, "member {m} read S as Down at t={}", r.now);
+            assert!(
+                r.nodes[m].offer_fresh(ss, 0),
+                "member {m} read S as gone at t={}",
+                r.now
+            );
+        }
+    }
+    for m in 1..3 {
+        let ats: Vec<u64> = r
+            .frames(0, m)
+            .into_iter()
+            .filter(|(at, f)| *at >= start && is_offer_of(f, ss))
+            .map(|(at, _)| at)
+            .collect();
+        let worst = ats.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+        assert!(
+            worst < 5_000,
+            "S's offers to {m} are at most {worst} ms apart (down_silence 5000)"
+        );
+    }
+}
+
+/// **ShedLiveness.tla `DeadDetectedWithin`**: S's death is known within the
+/// bound, and never earlier than the model's lower edge. S stops (no offers,
+/// no media); its child C does not read it as gone within 4 s of its last
+/// offer and does by 5 s plus a tick or two.
+#[test]
+fn dead_detected_within() {
+    let (mut r, ss) = shedding_room();
+    r.capped.insert(0);
+    r.run(15_000, &[]);
+    // The member S no longer carries: it holds no commitment at S and
+    // hears S by its offers alone.
+    let x = (1..3)
+        .find(|m| r.primary(*m, ss) != Some(0))
+        .expect("S shed a child");
+    let last = r
+        .sent
+        .iter()
+        .filter(|(_, f, t, fr)| *f == 0 && *t == x && is_offer_of(fr, ss))
+        .map(|(at, ..)| *at)
+        .max()
+        .expect("S offered it");
+    r.dead.insert(0);
+    let gone = |r: &Room| !r.nodes[x].offer_fresh(ss, 0);
+    while r.now < last + 3_900 {
+        r.run(250, &[]);
+        assert!(
+            !gone(&r),
+            "not gone within 4 s of its last offer (t={})",
+            r.now - last
+        );
+    }
+    while r.now < last + 6_500 {
+        r.run(250, &[]);
+    }
+    assert!(gone(&r), "gone within the bound (t={})", r.now - last);
+}
+
+// ─── RelayAdvert.tla ─────────────────────────────────────────────────
+
+/// `from`'s latest OFFER of `stream` to member `to`, as it was sent.
+fn last_offer(r: &Room, from: usize, to: usize, stream: StreamId) -> Option<WireOffer> {
+    r.sent.iter().rev().find_map(|(_, f, t, fr)| match fr {
+        CallFrameOwned::Offer(o) if *f == from && *t == to && o.stream == stream => Some(o.clone()),
+        _ => None,
+    })
+}
+
+/// **RelayAdvert.tla `AdvOverParent`**: a relay's advertised upstream
+/// latency is at least its parent's plus half the round trip to it. R's link
+/// to A reads 100 ms; A's own offer says 0; R tells B 50 ms or more.
+#[test]
+fn adv_over_parent() {
+    let mut r = relaying_room();
+    let sa = sid(1);
+    r.event(1, TreeIn::Rtt { m: 0, ms: 100.0 });
+    r.run(6_000, &[(0, sa)]);
+    let o = last_offer(&r, 1, 2, sa).expect("R offers B A's stream");
+    assert!(
+        o.upstream_latency_ms >= 50,
+        "parent 0 + half of 100 ms: {}",
+        o.upstream_latency_ms
+    );
+}
+
+/// Three late chunks (1 s over their floor) reach R, which drops them as
+/// stale; then a second of quiet, so one offer period passes.
+fn drops_room() -> (Room, StreamId) {
+    let mut r = relaying_room();
+    let sa = sid(1);
+    r.late.insert(0, 1_000);
+    for _ in 0..3 {
+        r.now += 50;
+        r.chunk(0, sa);
+    }
+    r.late.remove(&0);
+    r.run(1_250, &[]);
+    (r, sa)
+}
+
+/// **RelayAdvert.tla `AdvOverDrops`**: a relay advertises at least the age of
+/// every chunk it dropped as stale in the last offer-as-life window (2.5 s),
+/// the most late of them, not the last.
+#[test]
+fn adv_over_drops() {
+    let (r, sa) = drops_room();
+    let o = last_offer(&r, 1, 2, sa).expect("R offers B A's stream");
+    assert!(
+        o.upstream_latency_ms >= 1_000,
+        "the drop's 1 s lateness is advertised: {}",
+        o.upstream_latency_ms
+    );
+}
+
+/// **RelayAdvert.tla `AdvStillLate`**: while any drop in the window is past
+/// the stale budget (800 ms) the advertisement is past it too, so a child
+/// still reads its parent as late; and once the window passes it falls back.
+#[test]
+fn adv_still_late() {
+    let (mut r, sa) = drops_room();
+    let o = last_offer(&r, 1, 2, sa).expect("R offers B A's stream");
+    assert!(o.upstream_latency_ms > 800, "{}", o.upstream_latency_ms);
+    r.run(6_000, &[(0, sa)]);
+    let o = last_offer(&r, 1, 2, sa).expect("R offers B A's stream");
+    assert!(
+        o.upstream_latency_ms <= 800,
+        "the window passed: {}",
+        o.upstream_latency_ms
+    );
+}
+
+// ─── ReceiverMoves: a capped publisher's children ────────────────────
+
+/// **A capped publisher's children move themselves, and come back once the
+/// cap lifts** (RM2 to RM7), the tree half. P's uplink is capped and its
+/// media runs late; of its three direct children (all relays) every one but
+/// the lowest-ranked (RM4) ends on another member, within the bound; exactly
+/// one stays direct while the cap holds; after the lift every child is direct
+/// again within 85 s, with at most two primary changes each (out and back).
+/// Remaining for the room witnesses: real queues behind a real cap.
+#[test]
+fn a_capped_publishers_children_move_themselves_and_come_back() {
+    let mut r = Room::new(4, &[1, 2, 3]);
+    let sp = r.publish(0);
+    r.run(30_000, &[(0, sp)]);
+    for m in 1..4 {
+        assert!(r.primary(m, sp).is_some(), "member {m} hears P");
+    }
+    let kept = super::rxmove::lowest(sp, [1u32, 2, 3]).expect("three") as usize;
+    let mark = r.other.len();
+    r.capped.insert(0);
+    r.late.insert(0, 600);
+    r.run(25_000, &[(0, sp)]);
+    let direct: Vec<usize> = (1..4).filter(|m| r.primary(*m, sp) == Some(0)).collect();
+    assert_eq!(
+        direct,
+        vec![kept],
+        "only the lowest-ranked child stays direct"
+    );
+    for m in (1..4).filter(|m| *m != kept) {
+        assert!(r.primary(m, sp).is_some(), "member {m} has a parent");
+    }
+    // The lift.
+    r.capped.remove(&0);
+    r.late.remove(&0);
+    r.event(
+        0,
+        TreeIn::Estimate {
+            rate_bps: None,
+            media_bps: None,
+            stall: false,
+            backlog_ms: None,
+            estimate_age_ms: 0,
+        },
+    );
+    r.run(85_000, &[(0, sp)]);
+    for m in 1..4 {
+        assert_eq!(r.primary(m, sp), Some(0), "member {m} is direct again");
+        let changes = r.other[mark..]
+            .iter()
+            .filter(|(at, o)| {
+                *at == m
+                    && matches!(
+                        o,
+                        TreeOut::Subscribed {
+                            parent: Some(_),
+                            ..
+                        }
+                    )
+            })
+            .count();
+        assert!(changes <= 2, "member {m} changed primary {changes} times");
+    }
+}
