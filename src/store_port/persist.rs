@@ -317,6 +317,13 @@ pub struct PersistCounters {
     pub store_port_bootstrap_no_bundle: u64,
 }
 
+/// Whom a row of a person's is for, where it names nobody.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlacedFor {
+    Everyone,
+    OwnNodes,
+}
+
 impl PersistStore {
     /// A new adapter over this one's engine: what a restarted node has (the
     /// store's rows, none of the adapter's memory). Test only.
@@ -1192,6 +1199,35 @@ impl PersistStore {
             ciris_persist::LocalDeviceKeys::Told(k) => Some(k),
             ciris_persist::LocalDeviceKeys::NeverTold => None,
         }
+    }
+
+    /// Whom a held row about this node or a device is for. `None`: for one contact it
+    /// names, for a room, or it is not held.
+    async fn placed_for(&self, row: &EngineRowId) -> Result<Option<PlacedFor>, PortError> {
+        use ciris_verify_core::cde::Value;
+        let voices = self
+            .dir()
+            .edition2_voices(row)
+            .await
+            .map_err(|e| port_error(&e))?;
+        let read = voices
+            .first()
+            .and_then(|v| ciris_persist::ask::rows::decode_statement(v).ok());
+        let Some(read) = read else {
+            return Ok(None);
+        };
+        if read.payload.get_text("for_key_id").is_some() {
+            return Ok(None);
+        }
+        let scope = read
+            .payload
+            .get_text("cohort_scope")
+            .and_then(Value::as_text);
+        Ok(match scope {
+            Some("federation") => Some(PlacedFor::Everyone),
+            Some("self") => Some(PlacedFor::OwnNodes),
+            _ => None,
+        })
     }
 
     /// The key that signed `binding` as its author's voice: the presented
@@ -2645,11 +2681,24 @@ impl StorePort for PersistStore {
         // This device's own reading (CC 2.7.9): its later rows close older heads for it.
         let own = self.reported_keys();
         // The node's own owner binding, read over the store's rows about the
-        // node: the newest live one.
+        // node: the newest live one that is for everybody, else the newest for the
+        // person's own nodes. One that is addressed to a contact is for that contact
+        // alone, and nobody else can use it.
         let heads = owner_heads(dir.as_ref(), &node)
             .await
             .map_err(|e| PortError::Unavailable(format!("own_owner_rows: {e}")))?;
-        let Some(row) = heads.head else {
+        let mut row = None;
+        for head in heads.head.into_iter().chain(heads.further_heads) {
+            match self.placed_for(&head).await? {
+                Some(PlacedFor::Everyone) => {
+                    row = Some(head);
+                    break;
+                }
+                Some(PlacedFor::OwnNodes) => row = row.or(Some(head)),
+                None => {}
+            }
+        }
+        let Some(row) = row else {
             return Ok(None);
         };
         let Some(owner) = owner_reading(
@@ -2687,19 +2736,32 @@ impl StorePort for PersistStore {
         // The person's live device occurrence on this node: the one a contact
         // seals to. This node's own key first; else every live device of the
         // person that carries the room-binding key.
+        // Every row of a device, the oldest first: the newest one may be addressed to a
+        // contact, as its binding.
         let devices = devices_of(
             dir.as_ref(),
             &nob_owner,
-            false,
+            true,
             ciris_persist::ask::seats::Reader::of_keys(own.as_ref()),
         )
         .await
         .map_err(|e| PortError::Unavailable(format!("own_owner_rows: devices: {e}")))?;
-        let sealable: Vec<_> = devices
-            .iter()
-            .filter(|d| d.live && d.room_binding_xwing_pubkey.is_some())
-            .filter_map(|d| d.occurrence_row.as_ref().map(|r| (d.key == node, r)))
-            .collect();
+        let mut newest = std::collections::BTreeMap::new();
+        for d in &devices {
+            let Some(row) = d.occurrence_row.as_ref() else {
+                continue;
+            };
+            if d.live
+                && d.room_binding_xwing_pubkey.is_some()
+                && self.placed_for(row).await?.is_some()
+                && ciris_persist::ask::seats::occurrence_concluded(dir.as_ref(), row)
+                    .await
+                    .unwrap_or(false)
+            {
+                newest.insert(d.key.clone(), row);
+            }
+        }
+        let sealable: Vec<_> = newest.iter().map(|(k, r)| (*k == node, *r)).collect();
         let mine: Vec<_> = sealable.iter().filter(|(own, _)| *own).collect();
         let pick: Vec<_> = if mine.is_empty() {
             sealable.iter().collect()
@@ -2713,6 +2775,7 @@ impl StorePort for PersistStore {
             }
         }
         Ok(Some(crate::store_port::OwnerRows {
+            owner: PeerRef::new(&nob_owner),
             key_record: Arc::from(record.as_slice()),
             binding,
             occurrences,

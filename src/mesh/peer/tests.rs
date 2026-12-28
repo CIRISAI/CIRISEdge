@@ -75,7 +75,7 @@ fn tn_with_hello(name: &str, dest_byte: u8, hello: &[String]) -> Tn {
         destination: dest,
         static_key: stat,
         hello,
-        plain_hello: true,
+        announced: Announced::new(true),
     });
     Tn {
         name: name.to_owned(),
@@ -1040,7 +1040,7 @@ async fn peer_dialler_cannot_send_rows_until_promoted_and_times_out_if_never() {
 /// The same node, unannounced: it sends no plain Hello.
 fn unannounced(mut t: Tn) -> Tn {
     let mut id = (*t.ident).clone();
-    id.plain_hello = false;
+    id.announced = Announced::new(false);
     t.ident = Arc::new(id);
     t
 }

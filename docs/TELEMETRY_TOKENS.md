@@ -684,6 +684,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_owner_rows_taken` | `src/mesh/owner_rows.rs` |
 | `mesh_owner_rows_taken_refused` | `src/mesh/owner_rows.rs` |
 | `mesh_owner_rows_unavailable` | `src/mesh/owner_rows.rs` |
+| `mesh_owner_rows_withheld` | `src/mesh/owner_rows.rs` |
 | `mesh_pace_channel_unrouted` | `src/mesh/node.rs` |
 | `mesh_pace_datagram_unrouted` | `src/mesh/node.rs` |
 | `mesh_pacer_datagram_unrouted` | `src/mesh/peer.rs` |
@@ -1157,4 +1158,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1148 tokens.
+1149 tokens.

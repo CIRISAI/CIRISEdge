@@ -66,6 +66,33 @@ pub struct DatagramModel {
     /// A link that runs through a third node: all of it goes over that one's uplink too,
     /// which knows nothing of it.
     pub through: Option<Dest>,
+    /// The line stands still for the last `.1` ms of every `.0`. What was held up goes on
+    /// after it, over an uplink one after the other as fast as that is, and else all at once.
+    pub still: Option<(u64, u64)>,
+}
+
+impl DatagramModel {
+    /// When what would come `at` comes. Over an uplink it has waited there already.
+    fn comes(&self, born: Instant, at: Instant) -> Instant {
+        if self.uplink {
+            at
+        } else {
+            self.goes(born, at)
+        }
+    }
+
+    /// When the line that would do something `at` does it, counting from `born`.
+    fn goes(&self, born: Instant, at: Instant) -> Instant {
+        let Some((every, still)) = self.still else {
+            return at;
+        };
+        let ran = u64::try_from((at - born).as_millis()).unwrap_or(0);
+        if ran % every < every.saturating_sub(still) {
+            return at;
+        }
+        // All at the same instant, and so in the order they were sent in.
+        born + Duration::from_millis((ran / every + 1) * every)
+    }
 }
 
 impl Default for DatagramModel {
@@ -84,6 +111,7 @@ impl Default for DatagramModel {
             uplink: false,
             holds: None,
             through: None,
+            still: None,
         }
     }
 }
@@ -229,6 +257,8 @@ pub(super) struct DgState {
     send_index: u64,
     /// Each node's uplink ([`DatagramModel::uplink`]).
     uplinks: HashMap<Dest, Uplink>,
+    /// What [`DatagramModel::still`] counts from.
+    born: Instant,
 }
 
 /// One node's uplink: when it is free again, and when each datagram on it is through.
@@ -241,14 +271,20 @@ struct Uplink {
 impl Uplink {
     /// A datagram that takes `takes` comes at `at`: when it is through. `None`: the queue
     /// is full.
-    fn queue(&mut self, at: Instant, takes: Duration, holds: Option<usize>) -> Option<Instant> {
+    fn queue(
+        &mut self,
+        at: Instant,
+        takes: Duration,
+        holds: Option<usize>,
+        goes: impl Fn(Instant) -> Instant,
+    ) -> Option<Instant> {
         while self.on_it.front().is_some_and(|t| *t <= at) {
             self.on_it.pop_front();
         }
         if holds.is_some_and(|n| self.on_it.len() >= n) {
             return None;
         }
-        let done = self.free.map_or(at, |f| f.max(at)) + takes;
+        let done = goes(self.free.map_or(at, |f| f.max(at))) + takes;
         self.free = Some(done);
         self.on_it.push_back(done);
         Some(done)
@@ -275,6 +311,7 @@ impl DgState {
             windows: HashMap::new(),
             send_index: 0,
             uplinks: HashMap::new(),
+            born: Instant::now(),
         }
     }
 
@@ -283,18 +320,19 @@ impl DgState {
     fn over_uplinks(
         &mut self,
         from: Dest,
-        through: Option<Dest>,
+        m: &DatagramModel,
         now: Instant,
         takes: Duration,
-        holds: Option<usize>,
     ) -> Option<Instant> {
+        let born = self.born;
+        let goes = |at| m.goes(born, at);
         let own = self.uplinks.entry(from).or_default();
-        let at = own.queue(now, takes, holds)?;
-        let Some(over) = through else {
+        let at = own.queue(now, takes, m.holds, goes)?;
+        let Some(over) = m.through else {
             return Some(at);
         };
         let other = self.uplinks.entry(over).or_default();
-        other.queue(at, takes, holds)
+        other.queue(at, takes, m.holds, goes)
     }
 
     fn dir(&mut self, from: Dest, to: Dest) -> &mut Dir {
@@ -370,9 +408,9 @@ pub(super) fn send(
                     .saturating_mul(8);
                 let micros = bits.saturating_mul(1_000_000) / rate;
                 let takes = Duration::from_micros(micros);
-                let (uplink, holds, through) = (d.model.uplink, d.model.holds, d.model.through);
-                if uplink {
-                    let done = dg.over_uplinks(from_key.0, through, now, takes, holds);
+                if d.model.uplink {
+                    let m = d.model.clone();
+                    let done = dg.over_uplinks(from_key.0, &m, now, takes);
                     dropped = done.is_none();
                     base = done.unwrap_or(now);
                 } else {
@@ -414,6 +452,7 @@ pub(super) fn send(
     } else {
         chance
     } || dropped;
+    let born = dg.born;
     drop(dg);
     let mut copies = Vec::new();
     if !lost {
@@ -426,7 +465,7 @@ pub(super) fn send(
         let mut h = lock(&rx_node.heap);
         for (i, ms) in copies.into_iter().enumerate() {
             h.push(Reverse(Pending {
-                at: base + Duration::from_millis(ms),
+                at: m.comes(born, base + Duration::from_millis(ms)),
                 idx: idx * 2 + u64::try_from(i).unwrap_or(0),
                 to: to_key,
                 seq,
