@@ -757,9 +757,12 @@ async fn node_two_members_a_call_carries_the_publishers_chunks_under_the_publish
     assert!(got.len() >= 3, "B opens epoch 2");
     assert!(got.iter().all(|f| f.publisher == a.s.me));
 
-    // The one after, whose Commit does not reach B: B waits, by name, and is
-    // handed nothing at epoch 3. (A seals at it two seconds on.)
+    // The one after, whose Commit does not reach B: A stays at the one before for five
+    // seconds, and B hears all of it. Then B waits, by name, and is handed nothing at
+    // epoch 3.
     c.hub.advance(CALL, Some(&b.s.me.0));
+    let got = talk_until(&c, 0, sa, 1, 95, 4, |f| f.epoch == 2).await;
+    assert!(got.len() >= 95, "{} of 100 while B is slow", got.len());
     let before = count(&c.meshes[1], "call_key_not_held");
     // A negative: 6 s of virtual time (150 frames) in which nothing may
     // arrive, far past the 250 ms a granted epoch took above.

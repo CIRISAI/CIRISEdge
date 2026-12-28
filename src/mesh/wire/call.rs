@@ -174,6 +174,10 @@ const HELLO_RETRY: Duration = Duration::from_millis(250);
 /// said it opens the new one. After a removal it counts from when the removal
 /// was first held, and then nothing more is sealed at the old epoch.
 pub const OLD_EPOCH_FOR: Duration = Duration::from_secs(2);
+/// The same where nobody is removed: whoever opens the old one is still in the call. One who
+/// comes in hears the others that much later where somebody is slow, and nobody loses them in
+/// the middle of a conversation (#1278).
+pub const ADDED_EPOCH_FOR: Duration = Duration::from_secs(5);
 /// Control messages kept per link between the peer's hello and the leg coming up
 /// here: the peer may have brought its end up first.
 const EARLY_FRAMES: usize = 32;
@@ -1771,7 +1775,7 @@ impl CallWire {
 
     /// The epoch own streams are sealed at: the first this node holds, at once;
     /// a later one when every connected peer opens it or after
-    /// [`OLD_EPOCH_FOR`]. With a removal held, that time counts from the removal,
+    /// [`ADDED_EPOCH_FOR`]. With a removal held it is [`OLD_EPOCH_FOR`] from the removal,
     /// and when it is over nothing is sealed at an epoch the removed member
     /// opens.
     fn choose_epoch(
@@ -1817,7 +1821,10 @@ impl CallWire {
                         now
                     }
                 };
-                let until = gate.first_held().map_or(since, |r| r.min(since)) + OLD_EPOCH_FOR;
+                let until = match gate.first_held() {
+                    Some(removal) => removal.min(since) + OLD_EPOCH_FOR,
+                    None => since + ADDED_EPOCH_FOR,
+                };
                 if now >= until || all_open(e) {
                     gate.own = Some(e);
                     gate.next = None;

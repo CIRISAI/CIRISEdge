@@ -36,6 +36,9 @@ const BACK_FOR_MS: u64 = 20_000;
 /// A fall this soon after the line was silent is for that (ms): it is silent for a moment
 /// alone where it stands still for little longer than it may.
 const STILL_LATELY_MS: u64 = 1_000;
+/// A camera that is off is told again that there is no limit, where there was none before,
+/// once there was none for this long (ms).
+const OFF_FREE_MS: u64 = 30_000;
 /// A target that stands this long (ms) is one the line bears.
 const STANDS_MS: u64 = 4_000;
 /// One that the line did not bear is not tried again for this long (ms); until then the
@@ -374,6 +377,8 @@ pub struct Steady {
     silent_ms: Option<u64>,
     /// It fell from no limit at all, on a line that stood still.
     still: bool,
+    /// It fell from no limit at all, whatever for.
+    unbound: bool,
     /// When the camera last made what it may.
     filled_ms: u64,
 }
@@ -482,10 +487,18 @@ impl Steady {
             self.still = self
                 .silent_ms
                 .is_some_and(|at| at + STILL_LATELY_MS > now_ms);
+            self.unbound = true;
             return (target != u64::MAX).then(|| self.tell(now_ms, target));
         };
         self.free = room.is_none().then(|| self.free.unwrap_or(now_ms));
         if self.still && may_rise && self.free.is_some_and(|at| at + BACK_AFTER_MS <= now_ms) {
+            *self = Self::default();
+            return Some(self.tell(now_ms, u64::MAX));
+        }
+        // An app that waits for more than the little it is told while its camera is off would
+        // wait for good.
+        let gone = |ms| self.free.is_some_and(|at| at + ms <= now_ms);
+        if !on && self.unbound && may_rise && last >= RETURNS_BPS && gone(OFF_FREE_MS) {
             *self = Self::default();
             return Some(self.tell(now_ms, u64::MAX));
         }
@@ -837,6 +850,26 @@ mod tests {
             told[3].0 >= 60_000 && told[3].1 <= 2 * RETURNS_BPS,
             "{told:?}"
         );
+    }
+
+    /// Another member had no room for a moment, and the app switched its camera off for it.
+    /// Would catch: an app that waits for more than the 150 kbit/s it is told then, for the
+    /// rest of the call: the target stood there for seven minutes on a free line.
+    #[test]
+    fn a_camera_that_is_off_hears_again_that_there_is_no_limit() {
+        let (mut s, mut told) = (Steady::default(), Vec::new());
+        for at in (0..60_000).step_by(100) {
+            let room = (5_000..7_000).contains(&at).then_some(100_000);
+            let on = at < 5_100;
+            let made = if on { 400_000 } else { 32_000 };
+            told.extend(s.next(at, room, made, on, true).map(|b| (at, b)));
+        }
+        let want = [
+            (5_000, LEAST_TARGET_BPS),
+            (12_000, RETURNS_BPS),
+            (37_000, u64::MAX),
+        ];
+        assert_eq!(told, want);
     }
 
     /// Four on one line without room, of whom one is large: it comes down to the mean, and
