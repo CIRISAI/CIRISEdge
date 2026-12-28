@@ -869,7 +869,7 @@ mod tests {
         let (set_quiet, quiet) = watch::channel(true);
         let ((_links, links), (_stop, stop)) = (watch::channel(0), watch::channel(false));
         let task = tokio::spawn(run(r, Vec::new(), links, quiet, stop));
-        tokio::time::sleep(Duration::from_secs(600)).await;
+        tokio::time::sleep(Duration::from_mins(10)).await;
         assert_eq!(ask_times(&host).len(), 1, "only the one before");
         set_quiet.send(false).unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;

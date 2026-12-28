@@ -27,10 +27,18 @@ and older do not open it after that.
   on though it was told that there is room for the voice alone, one voice can be at half for a while, as before. And
   over 5 Mbit/s with large pictures more of these are shown than in 47.10.1, and the slowest sounds take some 100 ms
   longer.
-- **Two slow devices get into a call together** (CIRISServer#1121). Who joins waits a minute to be let in, whether a
-  link of the call is up or not. Without one it was 20 s, and on a busy device the others' Commit came after that.
+- **Two slow devices get into a call together** (CIRISServer#1121). Whoever opened a call lets the first who attends
+  in at once, over the mesh. Before, that one had to ask over the call's own link first, which takes long to come up
+  on a busy device. With others already in the call it is as it was. And who joins waits a minute to be let in,
+  whether a link of the call is up or not. Without one it was 20 s, and the others' Commit came after that.
   `LET_IN_WITHIN` is a minute, and `LET_IN_AT_MOST` is gone. A host that knows that nobody is there ends the join
   itself.
+- **What lets a device into a call does not stand behind the messages it missed.** Rows are judged one after the
+  other as they come, a device asked for up to 256 of a peer's in advance, and a room's or call's Commits, Welcomes
+  and key packages came in the last class, with the chat. A slow device that came back to many messages judged those
+  for minutes before it saw the Commit of a call that rang meanwhile. These rows are offered in the class of
+  membership now, which is asked for first. And of the last class no more are asked for in advance than take about a
+  second to judge, as the last ones went, two at least. A quick device asks for as many as before.
 - **Whoever opened a call is not told that nobody is reached while the other is let in.** `CallEvent::Stranded` came
   five seconds after the other attended, on slow devices long before they could be in, and a new call in its place
   made it worse. While none of the others is in the call's group it comes after a minute, and from then on after five

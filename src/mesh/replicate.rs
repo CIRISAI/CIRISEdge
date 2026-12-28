@@ -391,6 +391,25 @@ pub const TOKEN_ADVERTISE_IDS_AHEAD: &str = "mesh_advertise_ids_ahead";
 /// about them.
 pub const TOKEN_ADVERTISE_PEER_HOLDS: &str = "mesh_advertise_peer_holds";
 
+/// So much of this node's time the rows of class 2 may take that it has asked a peer
+/// for and not judged yet (ms). They are judged in the order they come: what is asked
+/// for after them waits as long, also what lets somebody into a call.
+const ROWS_AHEAD_MS: u64 = 1_000;
+/// And so many rows at least, so that the link does not stand idle.
+const ROWS_AHEAD_LEAST: usize = 2;
+
+/// The class a row is offered in. What a group's keys rest on (its key packages,
+/// Commits and Welcomes) goes with membership: a call stands or falls with it. The store
+/// has it in the last class, with the chat.
+fn offer_class(item: &FeedItem) -> u8 {
+    let class = clamp_class(item.class);
+    if item.family.starts_with("mls:") {
+        class.min(1)
+    } else {
+        class
+    }
+}
+
 /// Ids remembered per link as held by the peer, by their first 8 bytes. A phone's
 /// whole feed; past it the rest is offered as before.
 const PEER_HOLDS_MAX: usize = 16_384;
@@ -398,8 +417,7 @@ const PEER_HOLDS_MAX: usize = 16_384;
 /// What stands for `id` among what the peer holds. The peer names these itself, so
 /// one that names what it does not hold is only not offered that.
 fn short_id(id: &StatementId) -> u64 {
-    let [a, b, c, d, e, f, g, h, ..] = id.0;
-    u64::from_be_bytes([a, b, c, d, e, f, g, h])
+    id.0.first_chunk().map_or(0, |b| u64::from_be_bytes(*b))
 }
 /// Count (by amount): ids in `Want` frames received from this peer.
 pub const TOKEN_WANT_IDS_RECEIVED: &str = "mesh_want_ids_received";
@@ -1159,6 +1177,9 @@ pub struct PeerSession {
     now: u64,
     /// What the peer offered on this link ([`short_id`]): it holds that.
     peer_holds: HashSet<u64>,
+    /// What one row took to judge of late, in sixteenths of a millisecond (0: none
+    /// yet).
+    row_took: u64,
     // advertise side
     cursor: Option<Cursor>,
     high_water: Option<Cursor>,
@@ -1435,6 +1456,7 @@ impl KeptSession {
 
 impl PeerSession {
     /// A session with `peer`, link down, cursor at the start of the feed.
+    #[allow(clippy::too_many_lines)] // a line for each field
     pub fn new(peer: PeerRef, cfg: ReplicateConfig) -> Self {
         let mut cfg = cfg;
         cfg.max_have_batch = cfg.max_have_batch.clamp(1, MAX_IDS_PER_FRAME);
@@ -1447,6 +1469,7 @@ impl PeerSession {
             link_up: false,
             now: 0,
             peer_holds: HashSet::new(),
+            row_took: 0,
             cursor: None,
             high_water: None,
             unrefreshed: None,
@@ -1589,6 +1612,7 @@ impl PeerSession {
             link_up: _,
             now,
             peer_holds: _,
+            row_took: _,
             cursor,
             high_water,
             unrefreshed,
@@ -2486,7 +2510,7 @@ impl PeerSession {
             unresolved: owed.len(),
             classes: owed
                 .iter()
-                .map(|i| (i.statement_id, clamp_class(i.class)))
+                .map(|i| (i.statement_id, offer_class(i)))
                 .collect(),
             signers: if self.reach.is_some() {
                 owed.iter()
@@ -2722,6 +2746,26 @@ impl PeerSession {
     fn queue_for(&mut self, class: u8) -> &mut VecDeque<(StatementId, u32, u64)> {
         let i = usize::from(clamp_class(class));
         &mut self.backlog[i]
+    }
+
+    /// The store took `ms` for a row of this peer's.
+    pub fn row_took(&mut self, ms: u64) {
+        let ms = ms.saturating_mul(16);
+        self.row_took = if self.row_took == 0 {
+            ms
+        } else {
+            (self.row_took.saturating_mul(3).saturating_add(ms)) / 4
+        };
+    }
+
+    /// How many rows of `class` may be asked for and not judged yet.
+    fn rows_ahead(&self, class: u8) -> usize {
+        let most = self.bound(self.cfg.max_in_flight, class);
+        if class < 2 {
+            return most;
+        }
+        let fit = ROWS_AHEAD_MS * 16 / self.row_took.max(1);
+        most.min(usize::try_from(fit).unwrap_or(most).max(ROWS_AHEAD_LEAST))
     }
 
     /// The bound for a bounded set: class 0 gets its own small reserve.
@@ -3734,7 +3778,7 @@ impl PeerSession {
             let i = usize::from(class);
             let mut held_back = Vec::new();
             while self.wanted.len() + self.rechecking.len() + self.rechecked.len()
-                < self.bound(self.cfg.max_in_flight, class)
+                < self.rows_ahead(class)
             {
                 let Some((id, attempts, since)) = self.backlog[i].pop_front() else {
                     break;
@@ -6195,6 +6239,65 @@ mod tests {
         assert_eq!(order, vec![0, 1, 2, 2], "{wants:?}");
         let last = wants.last().map(|(c, _)| *c);
         assert_eq!(last, Some(2), "the unknown class 9 was read as class 2");
+    }
+
+    /// A device that takes half a second to judge a row comes back to a room with many
+    /// messages, and somebody calls. Catches a call whose Commit and Welcome stand behind
+    /// two minutes of messages that were asked for before them: they are offered in a class
+    /// of their own, and few messages are asked for ahead of time.
+    #[test]
+    fn what_lets_a_device_into_a_call_does_not_stand_behind_the_messages() {
+        let row = |n: u8, family: &str| FeedItem {
+            family: Arc::from(family),
+            ..item(n, 2)
+        };
+        let (_, acts) = advertise(fast(), &[row(1, "chat:."), row(2, "mls:welcome")]);
+        let offered: Vec<(u8, u8)> = classed(&acts)
+            .into_iter()
+            .filter_map(|(_, f)| match f {
+                Frame::Have { entries } => Some(entries.into_iter().map(|e| (e.id.0[0], e.class))),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(offered, vec![(2, 1), (1, 2)]);
+
+        // How many of 200 messages are asked for at once, and whether what comes after
+        // them is asked for all the same.
+        let asked = |took: Option<u64>| {
+            let mut s = PeerSession::new(peer_a(), ReplicateConfig::default());
+            s.on(Event::LinkUp { now_ms: 0 });
+            if let Some(ms) = took {
+                s.row_took(ms);
+            }
+            let mut offer = |ids: std::ops::Range<u8>, class: u8| {
+                let id = |n: u8| frame::StatementId([n; 32]);
+                let entries = ids.clone().map(|n| frame::HaveEntry { id: id(n), class });
+                let have = Frame::Have {
+                    entries: entries.collect(),
+                };
+                let (frame, now_ms) = (&have, 0);
+                let mut acts = s.on(Event::Frame { frame, now_ms });
+                for n in ids {
+                    acts.extend(s.on(Event::Held {
+                        statement_id: StatementId([n; 32]),
+                        has: false,
+                    }));
+                }
+                acts.extend(s.on(Event::StoreChanged));
+                let wants = classed(&acts).into_iter().map(|(_, f)| match f {
+                    Frame::Want { ids } => ids.len(),
+                    _ => 0,
+                });
+                wants.sum::<usize>()
+            };
+            (offer(1..201, 2), offer(201..203, 1))
+        };
+        assert_eq!(asked(None), (200, 2), "nothing known yet");
+        assert_eq!(asked(Some(2)), (200, 2), "a quick device");
+        assert_eq!(asked(Some(50)), (20, 2));
+        assert_eq!(asked(Some(500)), (2, 2));
+        assert_eq!(asked(Some(20_000)), (2, 2), "never none");
     }
 
     /// A catch-up: A holds `rows`, B takes `held` of them as its own already,

@@ -1048,7 +1048,14 @@ impl Driver {
         self.say_where_it_landed(&ev);
         let mut queue: VecDeque<Action> = self.session.on(ev).into();
         while let Some(act) = queue.pop_front() {
-            for follow in self.execute(act).await? {
+            let row = matches!(act, Action::Apply { wanted: true, .. });
+            let since = self.clock.now_ms();
+            let follows = self.execute(act).await?;
+            if row {
+                self.session
+                    .row_took(self.clock.now_ms().saturating_sub(since));
+            }
+            for follow in follows {
                 self.say_where_it_landed(&follow);
                 queue.extend(self.session.on(follow));
             }

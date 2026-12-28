@@ -27,7 +27,9 @@ has them.
 
 **Calls between slow or busy phones.** Whoever answered was given up on too early, at both ends: the one who answered
 stopped after 20 seconds, and the one who called was told after five that nobody is there. Now the one who answers has
-a minute to get in, and the one who called hears nothing of the kind meanwhile.
+a minute to get in, and the one who called hears nothing of the kind meanwhile. And the first who answers is let in
+right away, not only when the call's own connection stands. And a device that has just come back and has many messages
+to catch up on takes what the call needs first.
 
 **Less work without a connection.** With the app in the background or without a network a node could keep a whole
 processor core busy with asking nobody. That is gone. And what two devices both have they no longer offer each other
