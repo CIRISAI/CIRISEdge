@@ -87,6 +87,10 @@ impl StreamIn for In {
         let chunk = self.stream.chunk().await.map_err(why)?;
         Ok(chunk.map(|c| c.to_vec()))
     }
+
+    fn refuse(self: Box<Self>, code: u32) {
+        self.stream.stop(code);
+    }
 }
 
 /// Take every stream that comes in, and name its link as the mesh does.

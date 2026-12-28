@@ -15,15 +15,18 @@ use tokio::sync::mpsc;
 
 mod datagram;
 mod direct;
+mod stream;
 
 pub use datagram::{DatagramModel, DatagramStats, BASE_DATAGRAM_MTU};
 use datagram::{DgNode, DgState};
 use direct::{DirectItem, DirectState};
 pub use direct::{DirectScript, SCRIPTED_REJECT};
+pub use stream::MAX_STREAM_META;
 
 use super::{
     CloseReason, Datagram, DatagramError, Destination, DirectAnswer, LinkError, LinkEvent,
-    LinkHandle, LinkLayer, PathKind, PeerKeys, MAX_MESSAGE,
+    LinkHandle, LinkLayer, PathKind, PeerKeys, StreamError, StreamIn, StreamOptions, StreamOut,
+    MAX_MESSAGE,
 };
 
 /// How long a node's connections take to come back after
@@ -52,6 +55,8 @@ struct Endpoint {
 struct NodeRec {
     events: mpsc::Sender<LinkEvent>,
     dg: Arc<DgNode>,
+    /// Streams far ends open to this node.
+    streams: mpsc::Sender<Box<dyn StreamIn>>,
     keys: PeerKeys,
 }
 
@@ -83,6 +88,8 @@ struct State {
     next: u64,
     /// Per node, the dials it has run to the end (made or refused).
     dials_done: HashMap<Dest, u64>,
+    /// Per node, the streams it has opened.
+    streams_opened: HashMap<Dest, u64>,
 }
 
 struct Shared {
@@ -139,11 +146,13 @@ impl MemNet {
         let (tx, rx) = mpsc::channel(4096);
         let cap = lock(&self.shared.dg).queue_cap;
         let (dg, dg_rx) = DgNode::new(cap);
+        let (streams, streams_rx) = mpsc::channel(stream::QUEUE);
         lock(&self.shared.state).nodes.insert(
             destination,
             NodeRec {
                 events: tx,
                 dg: Arc::clone(&dg),
+                streams,
                 keys,
             },
         );
@@ -153,6 +162,7 @@ impl MemNet {
             dest: destination,
             events: Mutex::new(Some(rx)),
             datagrams: Mutex::new(Some(dg_rx)),
+            streams: Mutex::new(Some(streams_rx)),
             forced_egress_age: AtomicU64::new(NO_FORCED_AGE),
             link_gauges: Mutex::new(HashMap::new()),
         })
@@ -345,6 +355,16 @@ impl MemNet {
         lock(&self.shared.direct).darken(&ends);
     }
 
+    /// The streams `destination` has opened, whatever became of them.
+    #[must_use]
+    pub fn streams_opened(&self, destination: [u8; 16]) -> u64 {
+        lock(&self.shared.state)
+            .streams_opened
+            .get(&destination)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// The dials `destination`'s node has run to their end, made or refused:
     /// a dial the node started that is not counted here is a link still to
     /// come.
@@ -473,6 +493,7 @@ pub struct MemLink {
     dest: Dest,
     events: Mutex<Option<mpsc::Receiver<LinkEvent>>>,
     datagrams: Mutex<Option<mpsc::Receiver<Datagram>>>,
+    streams: Mutex<Option<mpsc::Receiver<Box<dyn StreamIn>>>>,
     /// The egress age a test forces ([`NO_FORCED_AGE`]: none).
     forced_egress_age: AtomicU64,
     /// Round trip and queue delay a test sets for a link.
@@ -762,6 +783,19 @@ impl LinkLayer for MemLink {
         lock(&self.datagrams).take()
     }
 
+    async fn open_stream(
+        &self,
+        link: LinkHandle,
+        meta: &[u8],
+        options: StreamOptions,
+    ) -> Result<Box<dyn StreamOut>, StreamError> {
+        stream::open(&self.shared, (self.dest, link.0), meta, options).await
+    }
+
+    fn take_streams(&self) -> Option<mpsc::Receiver<Box<dyn StreamIn>>> {
+        lock(&self.streams).take()
+    }
+
     async fn suspend_transport(&self) {
         // A stopped transport has no socket: every link of this node closes
         // (the ones still in bring-up included), at both ends.
@@ -826,6 +860,9 @@ mod dgram_tests;
 
 #[cfg(test)]
 mod direct_tests;
+
+#[cfg(test)]
+mod stream_tests;
 
 #[cfg(test)]
 mod tests {

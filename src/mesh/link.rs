@@ -636,6 +636,10 @@ pub trait StreamIn: Send {
     /// # Errors
     /// [`StreamError::GivenUp`] when the far end gave it up.
     async fn next(&mut self) -> Result<Option<Vec<u8>>, StreamError>;
+    /// Read no more of it, and tell the far end `code`: it sends no more of
+    /// this stream. Dropping it unread to its end does the same with the
+    /// layer's own code.
+    fn refuse(self: Box<Self>, code: u32);
 }
 
 /// A link layer: dial, send, close, announce, and one event stream.

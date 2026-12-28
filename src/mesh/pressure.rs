@@ -43,7 +43,8 @@ use tokio::sync::{mpsc, watch};
 
 use super::link::{
     Datagram, DatagramError, Destination, DirectAnswer, EgressLost, LinkError, LinkEvent,
-    LinkHandle, LinkLayer, LinkProfile, PathKind, PeerKeys,
+    LinkHandle, LinkLayer, LinkProfile, PathKind, PeerKeys, StreamError, StreamIn, StreamOptions,
+    StreamOut,
 };
 use crate::load_ladder::ServiceTier;
 use crate::transport::lifecycle::Lifecycle;
@@ -239,6 +240,25 @@ impl LinkLayer for GuardedLayer {
         self.inner.take_datagrams()
     }
 
+    async fn open_stream(
+        &self,
+        link: LinkHandle,
+        meta: &[u8],
+        options: StreamOptions,
+    ) -> Result<Box<dyn StreamOut>, StreamError> {
+        // A suspended node opens nothing. A stream already open ends with
+        // its link, which the suspend closes.
+        self.life
+            .guard(self.inner.open_stream(link, meta, options), || {
+                StreamError::Closed
+            })
+            .await
+    }
+
+    fn take_streams(&self) -> Option<mpsc::Receiver<Box<dyn StreamIn>>> {
+        self.inner.take_streams()
+    }
+
     fn egress_age_ms(&self) -> Option<u64> {
         self.inner.egress_age_ms()
     }
@@ -424,6 +444,52 @@ mod tests {
                 blob_pulls_held: true
             }
         );
+    }
+
+    /// Catches a wrapper that drops a layer's streams: every node's layer is
+    /// behind this gate, so a method it does not pass on does not exist for
+    /// the node. Suspended, it opens none.
+    #[tokio::test]
+    async fn the_gate_passes_streams_on_and_opens_none_while_suspended() {
+        use crate::mesh::link::mem::MemNet;
+        use crate::mesh::link::StreamOptions;
+
+        let net = MemNet::new(1);
+        let (a, b) = (net.node([1; 16]), net.node([2; 16]));
+        let life = Arc::new(Lifecycle::default());
+        let guarded = GuardedLayer {
+            inner: a,
+            life: Arc::clone(&life),
+        };
+        let far = GuardedLayer {
+            inner: b,
+            life: Arc::new(Lifecycle::default()),
+        };
+        let mut incoming = far.take_streams().expect("the layer's streams");
+        assert!(far.take_streams().is_none(), "taken once");
+        let link = guarded
+            .dial(&Destination { hash: [2; 16] })
+            .await
+            .expect("dial");
+
+        let mut out = guarded
+            .open_stream(link, b"meta", StreamOptions::default())
+            .await
+            .expect("a stream through the gate");
+        out.write(vec![5; 3]).await.expect("write");
+        let mut got = incoming.recv().await.expect("the stream at the far end");
+        assert_eq!(got.meta(), b"meta");
+        assert_eq!(got.next().await, Ok(Some(vec![5; 3])));
+
+        life.close_gate();
+        assert_eq!(
+            guarded
+                .open_stream(link, b"meta", StreamOptions::default())
+                .await
+                .err(),
+            Some(StreamError::Closed)
+        );
+        assert_eq!(net.streams_opened([1; 16]), 1);
     }
 
     /// Catches a lever that makes the same walk cost more: no tier makes a
