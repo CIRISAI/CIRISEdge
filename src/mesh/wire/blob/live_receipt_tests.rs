@@ -32,8 +32,11 @@ fn frame_log(f: &Arc<TwoDevices>, run: String, t0: Instant, lose_first: bool) ->
     let f = Arc::clone(f);
     // (asker, holder, tag) of each want seen, and the part it is for.
     let wants: Mutex<HashMap<(PeerRef, PeerRef, u32), String>> = Mutex::new(HashMap::new());
-    // The want of each asker whose answer is lost.
-    let lost: Mutex<HashMap<PeerRef, (PeerRef, u32)>> = Mutex::new(HashMap::new());
+    // The first want of each asker, whose answer is lost: of whom, its tag, and
+    // whether something of it was lost. Asked for again under the same tag, the
+    // next answer arrives.
+    let lost: Mutex<HashMap<PeerRef, (PeerRef, u32, bool)>> = Mutex::new(HashMap::new());
+    let again: Mutex<std::collections::HashSet<PeerRef>> = Mutex::default();
     Arc::new(move |from, to, frame| {
         let name = |p: &PeerRef| {
             let at = f.peers().iter().position(|q| q == p);
@@ -42,17 +45,23 @@ fn frame_log(f: &Arc<TwoDevices>, run: String, t0: Instant, lose_first: bool) ->
         let mut wants = wants.lock().unwrap();
         let mut lost = lost.lock().unwrap();
         let mut arrives = true;
+        let mut again = again.lock().unwrap();
         if let (true, BlobFrame::Want { wants: w, .. }) = (lose_first, frame) {
-            lost.entry(from.clone())
-                .or_insert_with(|| (to.clone(), w[0].tag));
+            let (holder, t, some) = lost
+                .entry(from.clone())
+                .or_insert_with(|| (to.clone(), w[0].tag, false));
+            if *some && *holder == *to && w.iter().any(|e| e.tag == *t) {
+                again.insert(from.clone());
+            }
         }
-        if let Some((holder, t)) = lost.get(to) {
+        if let (Some((holder, t, some)), false) = (lost.get_mut(to), again.contains(to)) {
             arrives = holder != from
                 || match frame {
                     BlobFrame::Piece { tag, .. } => tag != t,
                     BlobFrame::Miss { tags, .. } => !tags.contains(t),
                     _ => true,
                 };
+            *some |= !arrives;
         }
         let line = match frame {
             BlobFrame::Want { wants: w, .. } => {
@@ -128,7 +137,6 @@ async fn unopened(
     poster: Poster,
     order: Order,
     seed: u64,
-    set_up: &tokio::sync::Barrier,
 ) -> Vec<(&'static str, Option<u64>, String)> {
     let f = Arc::new(Box::pin(TwoDevices::new(0x70, len, kept, poster)).await);
     let peers = f.peers();
@@ -161,8 +169,6 @@ async fn unopened(
     }
     // Past the scan the links started: the file row's own scan is at once.
     pass(2_500).await;
-    // The runs share a thread: the clock starts when all of them are set up.
-    set_up.wait().await;
     let whole = |held: &[bool]| match kept {
         Kept::OneBlob => held.iter().all(|h| *h),
         // The manifest is held when the chunks' places are known.
@@ -200,9 +206,10 @@ async fn unopened(
             if whole(&held) && took[at].is_none() {
                 took[at] = Some(now_ms(t0).saturating_sub(t1));
             }
-            // Told when it changes, looked at once a second: what is held, who
-            // is listed, whom the gate would let this node ask.
-            if turn % 5 != 0 {
+            // Told when it changes, looked at every five seconds: what is held,
+            // who is listed, whom the gate would let this node ask. It asks the
+            // store for each piece at each holder, as the pull does itself.
+            if turn % 25 != 0 {
                 continue;
             }
             let now = format!(
@@ -222,12 +229,13 @@ async fn unopened(
 }
 
 /// Four runs, their ties drawn from four seeds: the file reaches both others.
+/// One after the other: a run is three nodes on real stores, and a debug build
+/// computes for most of its time. Side by side they took it from each other
+/// (CIRISEdge#1254).
 async fn reaches_both(len: usize, kept: Kept, poster: Poster, order: Order) {
-    let set_up = tokio::sync::Barrier::new(4);
-    let runs = (1..=4).map(|seed| Box::pin(unopened(len, kept, poster, order, seed, &set_up)));
     let mut missing = Vec::new();
-    for (seed, run) in (1..).zip(futures::future::join_all(runs).await) {
-        for (who, took, counts) in run {
+    for seed in 1..=4 {
+        for (who, took, counts) in Box::pin(unopened(len, kept, poster, order, seed)).await {
             println!("{kept:?} {poster:?} {order:?} seed {seed}: {who}: {took:?} ms; {counts}");
             if took.is_none() {
                 missing.push((seed, who));
