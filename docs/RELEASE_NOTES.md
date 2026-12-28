@@ -2,6 +2,9 @@
 
 # v47.11.0: one agent on several devices (unreleased)
 
+**Back up the store before the first start.** The store is changed when this version opens it for the first time
+(persist v63.8.0, migrations V318 and V319), and 47.10.1 and older do not open it after that.
+
 **One agent on two devices.** An assistant that its owner runs on two devices of theirs can be one and the same
 on both: what it learns on one it knows on the other, and what it is told to forget is gone from both. Its notes
 travel between the owner's devices as the owner's own things do, sealed, and nobody else is sent them. The rest of

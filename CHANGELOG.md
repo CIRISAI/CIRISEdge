@@ -4,6 +4,9 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 
 ## 47.11.0 - unreleased
 
+**Back up the store before the first start:** persist v63.8.0 changes it at the first open (V318, V319), and 47.10.1
+and older do not open it after that.
+
 ### Fixed
 - **Where a line does not carry every voice, no speaker is lost for the others** (#1271). What did not fit was
   taken from whoever spoke last in the common beat of 20 ms: a listener had one voice at half for half a minute,
@@ -48,6 +51,10 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
   checks its own proof before it sends one, and warns when that does not hold (`mesh_request_own_proof_refused`).
   A request for another node than the one on the link ends at once: `MeshError::OtherRecipient`,
   `mesh_request_other_recipient`.
+- **A device taken out of a private room leaves its calls** (CIRISServer#1157). Once the row that ends its room key
+  has landed, the device's leaf goes and the others have a new key; Edge needed no change for it, and tests it on
+  real stores now. That row has to name what is held good of the device (persist's `trusted_through_of`): where it
+  names nothing, a call and a chat of the room have no key any more, until persist has a kernel from 0.16.0 on.
 - **An app whose camera is off hears again that there is no limit**, where there was none before, after 30 s with
   room. It was told 150 kbit/s for the rest of the call.
 
@@ -55,12 +62,12 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 - **persist v63.8.0, with all of v63.7.0, and Kernel 0.12.3.** Pinned by commit until persist is tagged. A device
   whose branch of a room's keys lost is started again once another person of the room followed the other one.
 - **leviculum v0.36.0+ciris.3**, caught up with upstream. A call goes on while strangers flood a relay or the node
-  that is called, and whoever has no business with a node does not fill its table of links. Phones, Apple silicon and ARM servers encrypt and hash
-  with their processor's own instructions. A relay that searches many paths is as fast as an idle one, a transfer
-  ends only on its receiver's word and does not come twice, and pictures on bulk streams come nearly as soon as the
-  path can bring them.
-- **CIRISVerify 27.4.0**: what an agent's further key signs is the agent's. Pinned by the commit persist has it at,
-  until persist pins the tag. It no longer brings `zbus` 3 along (RUSTSEC-2026-0724).
+  that is called, and whoever has no business with a node does not fill its table of links. Phones, Apple silicon
+  and ARM servers encrypt and hash with their processor's own instructions. A relay that searches many paths is as
+  fast as an idle one, a transfer ends only on its receiver's word and does not come twice, and pictures on bulk
+  streams come nearly as soon as the path can bring them.
+- **CIRISVerify 27.4.0**: what an agent's further key signs is the agent's. It no longer brings `zbus` 3 along
+  (RUSTSEC-2026-0724).
 - **An agent that runs on two devices of its owner's is one agent on both** (CIRISAgent#840). What it keeps are
   its own rows at `self`, sealed to its keys, and they go where its owner's own rows go: to the owner's nodes and
   to nobody else. Edge needed no change for it. A node learns of the agent's second key with the row by which the
