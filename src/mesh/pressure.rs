@@ -236,6 +236,18 @@ impl LinkLayer for GuardedLayer {
         self.inner.try_send_datagram(link, bytes)
     }
 
+    fn try_send_datagram_as(
+        &self,
+        link: LinkHandle,
+        bytes: &[u8],
+        kind: crate::mesh::link::DatagramKind,
+    ) -> Result<u32, DatagramError> {
+        if self.life.is_suspended() {
+            return Err(DatagramError::Closed);
+        }
+        self.inner.try_send_datagram_as(link, bytes, kind)
+    }
+
     fn take_datagrams(&self) -> Option<mpsc::Receiver<Datagram>> {
         self.inner.take_datagrams()
     }

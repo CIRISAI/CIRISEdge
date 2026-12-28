@@ -1507,12 +1507,22 @@ impl CallDriver {
         };
         let bytes = u64::try_from(unit.wire_bytes).unwrap_or(u64::MAX);
         let plain = u64::try_from(unit.bytes.len()).unwrap_or(u64::MAX);
+        // Sound goes ahead at the link while the pictures of this link go as
+        // streams: no other datagram of the call is then on it.
+        let sound_first = unit.class == Class::Audio
+            && self
+                .picture_links
+                .get(&unit.link)
+                .is_some_and(|p| p.ready());
         let Some((hop, out)) = self.out_links.get_mut(&unit.link) else {
             return;
         };
-        let sent = hop.send(now, unit, &**out);
+        let sent = hop.send_as(now, unit, &**out, sound_first);
         match sent {
             Ok(HopSent::Sent) => {
+                if sound_first {
+                    self.shared.bump("call_sound_first");
+                }
                 // The link layer's own delivery gauge is not wired yet: a unit
                 // handed to the link is read as delivered.
                 self.step(CoreIn::EgressSent {

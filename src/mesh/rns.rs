@@ -66,9 +66,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::link::{
-    CloseReason, Datagram, DatagramError, Destination, DirectAnswer, DirectFailure, EgressLost,
-    HintAddr, HintPath, HintTransport, LinkError, LinkEvent, LinkHandle, LinkLayer, LinkProfile,
-    PathKind, PeerKeys, StreamError, StreamIn, StreamOptions, StreamOut, MAX_MESSAGE,
+    CloseReason, Datagram, DatagramError, DatagramKind, Destination, DirectAnswer, DirectFailure,
+    EgressLost, HintAddr, HintPath, HintTransport, LinkError, LinkEvent, LinkHandle, LinkLayer,
+    LinkProfile, PathKind, PeerKeys, StreamError, StreamIn, StreamOptions, StreamOut, MAX_MESSAGE,
     NETWORK_BACK_BOUND,
 };
 use super::stall::{ChannelLanding, LinkStallGuard, StallVerdict, PEER_ALIVE_FOR_STALL};
@@ -2763,6 +2763,15 @@ impl LinkLayer for RnsLink {
     }
 
     fn try_send_datagram(&self, link: LinkHandle, bytes: &[u8]) -> Result<u32, DatagramError> {
+        self.try_send_datagram_as(link, bytes, DatagramKind::Plain)
+    }
+
+    fn try_send_datagram_as(
+        &self,
+        link: LinkHandle,
+        bytes: &[u8],
+        kind: DatagramKind,
+    ) -> Result<u32, DatagramError> {
         let id = {
             let mut t = lock(&self.inner.table);
             let rec = t.by_handle.get_mut(&link.0).ok_or(DatagramError::Closed)?;
@@ -2770,22 +2779,26 @@ impl LinkLayer for RnsLink {
             rec.last = Instant::now();
             rec.id
         };
-        // Untagged: leviculum's scheduler keeps datagrams in send order.
-        self.inner
-            .node
-            .link_handle(&id)
-            .try_send_unordered(bytes)
-            .map_err(|e| match e {
-                leviculum_std::Error::Send(
-                    leviculum_core::SendError::Busy | leviculum_core::SendError::PacingDelay { .. },
-                ) => DatagramError::Congested,
-                leviculum_std::Error::Send(leviculum_core::SendError::TooLarge) => {
-                    DatagramError::TooLarge {
-                        max: self.inner.node.link_datagram_mdu(&id).unwrap_or(0),
-                    }
+        let handle = self.inner.node.link_handle(&id);
+        let sent = match kind {
+            // Not marked: leviculum's scheduler keeps these in send order.
+            DatagramKind::Plain => handle.try_send_unordered(bytes),
+            // Sound goes ahead of everything but control.
+            DatagramKind::Sound => {
+                handle.try_send_unordered_as(bytes, leviculum_std::MediaKind::Audio)
+            }
+        };
+        sent.map_err(|e| match e {
+            leviculum_std::Error::Send(
+                leviculum_core::SendError::Busy | leviculum_core::SendError::PacingDelay { .. },
+            ) => DatagramError::Congested,
+            leviculum_std::Error::Send(leviculum_core::SendError::TooLarge) => {
+                DatagramError::TooLarge {
+                    max: self.inner.node.link_datagram_mdu(&id).unwrap_or(0),
                 }
-                _ => DatagramError::Closed,
-            })
+            }
+            _ => DatagramError::Closed,
+        })
     }
 
     async fn open_stream(
@@ -2868,7 +2881,10 @@ impl LinkLayer for RnsLink {
         use leviculum_std::{EgressFloor, MediaKind};
         let node = &self.inner.node;
         let rate = rate_bps.map(|r| r.max(leviculum_std::egress::MIN_RATE_BPS));
-        if node.egress_rate() != rate {
+        // A rate once set is never taken back (leviculum 0.36.0+ciris.3):
+        // asked for none, the layer keeps the one it has.
+        let keep = rate.is_none() && node.egress_rate().is_some();
+        if !keep && node.egress_rate() != rate {
             node.set_egress_rate(rate);
         }
         node.set_egress_floor(EgressFloor {

@@ -343,3 +343,48 @@ async fn node_a_picture_stream_that_is_not_what_it_says_is_refused_and_the_link_
     assert_eq!(bob.count(TOKEN_IN_NO_CALL), 1);
     stop(c).await;
 }
+
+/// Would catch sound sent ahead at the link while pictures are still
+/// datagrams on it: the far end takes datagrams by the numbers the link gave
+/// them, and a picture's datagram that many sounds have passed arrives too
+/// far behind and is refused. Between two nodes that read pictures as streams
+/// the sound is handed to the link as sound, once the two have said so.
+/// Toward a node that reads no streams nothing is, in either direction, and
+/// the sound is heard all the same.
+#[tokio::test(start_paused = true)]
+async fn node_sound_goes_ahead_at_the_link_only_where_pictures_go_as_streams() {
+    let c = call_of(2, &[]).await;
+    let alice = c.meshes[0].call().unwrap();
+    let sound = publish(&c, 0).await;
+    let got = talk_until(&c, 0, sound, 1, 40, 60, |f| f.stream == sound).await;
+    assert!(got.len() >= 40, "bob hears alice");
+    let stats = c.net.datagram_stats(c.people[0].s.dest);
+    assert!(stats.sound >= 30, "handed over as sound: {stats:?}");
+    assert_eq!(alice.count("call_sound_first"), stats.sound);
+    // Pictures beside it change nothing: they are not datagrams here.
+    let video = publish_pictures(&c, 0).await;
+    let (_, shown) = show_until(&c, 0, video, 1, 10, 60).await;
+    assert!(shown.len() >= 10);
+    let after = c.net.datagram_stats(c.people[0].s.dest);
+    let more = talk_until(&c, 0, sound, 1, 10, 60, |f| f.stream == sound).await;
+    assert!(more.len() >= 10);
+    let last = c.net.datagram_stats(c.people[0].s.dest);
+    assert_eq!(
+        last.sent - after.sent,
+        last.sound - after.sound,
+        "every datagram alice sends now is sound"
+    );
+    stop(c).await;
+
+    let c = call_of(2, &[1]).await;
+    let (sa, sb) = (publish(&c, 0).await, publish(&c, 1).await);
+    let got = talk_until(&c, 0, sa, 1, 20, 60, |f| f.stream == sa).await;
+    assert!(got.len() >= 20, "bob hears alice");
+    let got = talk_until(&c, 1, sb, 0, 20, 60, |f| f.stream == sb).await;
+    assert!(got.len() >= 20, "alice hears bob");
+    for i in 0..2 {
+        assert_eq!(c.net.datagram_stats(c.people[i].s.dest).sound, 0);
+        assert_eq!(c.meshes[i].call().unwrap().count("call_sound_first"), 0);
+    }
+    stop(c).await;
+}

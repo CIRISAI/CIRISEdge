@@ -799,6 +799,25 @@ impl LinkLayer for MemLink {
         datagram::send(&self.shared, (self.dest, link.0), peer, &tx, &rx, bytes)
     }
 
+    fn try_send_datagram_as(
+        &self,
+        link: LinkHandle,
+        bytes: &[u8],
+        kind: super::DatagramKind,
+    ) -> Result<u32, DatagramError> {
+        let seq = self.try_send_datagram(link, bytes)?;
+        if kind == super::DatagramKind::Sound {
+            let node = lock(&self.shared.state)
+                .nodes
+                .get(&self.dest)
+                .map(|n| Arc::clone(&n.dg));
+            if let Some(node) = node {
+                node.note_sound();
+            }
+        }
+        Ok(seq)
+    }
+
     fn take_datagrams(&self) -> Option<mpsc::Receiver<Datagram>> {
         lock(&self.datagrams).take()
     }

@@ -161,7 +161,7 @@ use crate::call::wire::Hello;
 use crate::mesh::budget::Class as PaceClass;
 use crate::mesh::frame::Frame;
 use crate::mesh::gauge::{RefusalFeed, Scope, TelemetryEvent};
-use crate::mesh::link::{LinkHandle, PathKind};
+use crate::mesh::link::{DatagramKind, LinkHandle, PathKind};
 use crate::mesh::media::{MediaIn, MediaPort, MediaSendError, SharedSeal};
 use crate::mesh::pace::{Lane as PaceLane, PaceSink, PacerHandle, Queued};
 use crate::mesh::streams::{SealedIn, StreamPort, REFUSED_NO_READER};
@@ -583,15 +583,25 @@ pub struct CallLinkInput {
 /// `MediaOut` over the link's media port.
 struct MediaAdapter(MediaPort);
 
-impl MediaOut for MediaAdapter {
-    fn try_send(&self, d: &[u8]) -> Result<u32, CallMediaError> {
-        self.0.try_send(d).map_err(|e| match e {
+impl MediaAdapter {
+    fn put(&self, d: &[u8], kind: DatagramKind) -> Result<u32, CallMediaError> {
+        self.0.try_send_as(d, kind).map_err(|e| match e {
             MediaSendError::NotReady => CallMediaError::NotReady,
             MediaSendError::Congested => CallMediaError::Congested,
             MediaSendError::TooLarge { max } => CallMediaError::TooLarge { max },
             // A seal refusal may have let something leave: the safe reading.
             MediaSendError::Closed | MediaSendError::Seal(_) => CallMediaError::Closed,
         })
+    }
+}
+
+impl MediaOut for MediaAdapter {
+    fn try_send(&self, d: &[u8]) -> Result<u32, CallMediaError> {
+        self.put(d, DatagramKind::Plain)
+    }
+
+    fn try_send_sound(&self, d: &[u8]) -> Result<u32, CallMediaError> {
+        self.put(d, DatagramKind::Sound)
     }
 
     fn mtu(&self) -> Option<usize> {

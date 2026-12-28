@@ -69,7 +69,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{mpsc, watch};
 
 use super::handshake::SessionKeys;
-use super::link::{Datagram, DatagramError, LinkHandle, LinkLayer};
+use super::link::{Datagram, DatagramError, DatagramKind, LinkHandle, LinkLayer};
 use super::seal::{
     AcceptedStream, HopKeys, Lane, LinkSeal, SealError, SealWithError, StreamSealError,
     StreamSealer,
@@ -397,6 +397,16 @@ impl MediaPort {
     /// [`MediaSendError`]. On every error but `Seal` nothing left the node
     /// and no counter was consumed.
     pub fn try_send(&self, plaintext: &[u8]) -> Result<u32, MediaSendError> {
+        self.try_send_as(plaintext, DatagramKind::Plain)
+    }
+
+    /// [`Self::try_send`], said to be of `kind` for the link layer's queue.
+    /// The seal is the same; the kind is this node's word to its own layer
+    /// and is written nowhere.
+    ///
+    /// # Errors
+    /// As [`Self::try_send`].
+    pub fn try_send_as(&self, plaintext: &[u8], kind: DatagramKind) -> Result<u32, MediaSendError> {
         match self.gate.state() {
             GateState::Open => {}
             GateState::Closed => {
@@ -416,7 +426,7 @@ impl MediaPort {
         }
         let sent = self.seal.with(|seal| {
             seal.seal_with(Lane::Datagram, plaintext, |frame| {
-                self.layer.try_send_datagram(self.link, frame)
+                self.layer.try_send_datagram_as(self.link, frame, kind)
             })
         });
         match sent {

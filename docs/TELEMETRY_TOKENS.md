@@ -234,6 +234,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_seal_failed` | `src/call/api.rs` |
 | `call_sealing_behind` | `src/call/send.rs` |
 | `call_shed` | `src/call/wire.rs` |
+| `call_sound_first` | `src/call/api.rs` |
 | `call_sound_over` | `src/call/api.rs` |
 | `call_spacing_ms` | `src/mesh/wire/mls.rs` |
 | `call_stamp` | `src/call/wire.rs` |
@@ -1233,4 +1234,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1224 tokens.
+1225 tokens.

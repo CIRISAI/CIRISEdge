@@ -105,6 +105,10 @@ pub struct DatagramStats {
     pub replayed: u64,
     /// Dropped because this node's datagram queue was full.
     pub shed: u64,
+    /// Of those sent, handed over as sound
+    /// ([`DatagramKind::Sound`](crate::mesh::link::DatagramKind)). This
+    /// network orders nothing by it.
+    pub sound: u64,
 }
 
 struct Pending {
@@ -141,6 +145,11 @@ pub(super) struct DgNode {
 }
 
 impl DgNode {
+    /// One more datagram this node sent was handed over as sound.
+    pub(super) fn note_sound(&self) {
+        lock(&self.stats).sound += 1;
+    }
+
     pub(super) fn new(cap: usize) -> (Arc<Self>, mpsc::Receiver<Datagram>) {
         let (tx, rx) = mpsc::channel(cap.max(1));
         (

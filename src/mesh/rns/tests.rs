@@ -497,15 +497,71 @@ async fn a_link_carrying_only_media_is_not_reaped_as_idle() {
 }
 
 /// K0: the egress hooks. Unpaced there is no reading; with a rate there is.
+/// A rate once set is not taken back: asked for none, the layer keeps it
+/// (leviculum 0.36.0+ciris.3 must not be set back to no rate).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_egress_hooks_set_a_rate_and_read_the_queue_age() {
     let d = tempfile::tempdir().unwrap();
     let n = RnsLink::new(config(d.path(), None, None)).await.unwrap();
     assert_eq!(n.egress_age_ms(), None, "unpaced");
+    n.set_egress(None, 4_000, 800);
+    assert_eq!(n.inner.node.egress_rate(), None, "none before any");
     n.set_egress(Some(1_000_000), 4_000, 800);
     assert!(n.egress_age_ms().is_some(), "paced: the queue is read");
     n.set_egress(None, 4_000, 800);
-    assert_eq!(n.egress_age_ms(), None, "unpaced again");
+    assert_eq!(n.inner.node.egress_rate(), Some(1_000_000), "kept");
+    n.set_egress(Some(2_000_000), 4_000, 800);
+    assert_eq!(n.inner.node.egress_rate(), Some(2_000_000), "and changed");
+}
+
+/// Would catch a sound mark that stops at this layer: leviculum sends what
+/// is marked as sound ahead of what is not, so behind a rate that holds a
+/// queue the sounds handed over last arrive before most of what was handed
+/// over first. Each keeps the number it was given, so the far end still
+/// knows the order they were sent in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_datagram_marked_as_sound_goes_ahead_of_those_that_are_not() {
+    use crate::mesh::link::DatagramKind;
+    let mut p = pair().await;
+    let (la, _lb) = linked(&mut p).await;
+    let mut rx = p.b.take_datagrams().expect("the datagram stream");
+    // 100 kbit/s: thirty datagrams of 400 bytes are about a second of queue.
+    p.a.set_egress(Some(100_000), 4_000, 5_000);
+    let mut seqs = Vec::new();
+    for i in 0..30u8 {
+        seqs.push(p.a.try_send_datagram(la, &[i; 400]).expect("send"));
+    }
+    for i in 0..5u8 {
+        let sent =
+            p.a.try_send_datagram_as(la, &[0xA0 + i; 60], DatagramKind::Sound);
+        seqs.push(sent.expect("send a sound"));
+    }
+    assert!(seqs.windows(2).all(|w| w[1] == w[0].wrapping_add(1)));
+    let mut got = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while got.len() < 35 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, rx.recv()).await {
+            Ok(Some(d)) => got.push(d),
+            _ => break,
+        }
+    }
+    let sounds: Vec<usize> = (0..got.len())
+        .filter(|&i| got[i].bytes.len() == 60)
+        .collect();
+    assert_eq!(sounds.len(), 5, "every sound arrived: {} of 35", got.len());
+    let last_sound = *sounds.last().unwrap();
+    let after = got.len() - 1 - last_sound;
+    assert!(
+        after >= 15,
+        "{after} of 30 unmarked datagrams arrived after the last sound, of {} in all",
+        got.len()
+    );
+    // The numbers are the sender's: the sounds are the last five given.
+    for (k, &i) in sounds.iter().enumerate() {
+        assert_eq!(got[i].seq, seqs[30 + k]);
+        assert_eq!(got[i].bytes, vec![0xA0 + u8::try_from(k).unwrap(); 60]);
+    }
 }
 
 /// The layer reports a live link's round trip from leviculum's own figures

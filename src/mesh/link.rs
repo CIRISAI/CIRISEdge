@@ -432,6 +432,22 @@ pub struct Datagram {
     pub bytes: Vec<u8>,
 }
 
+/// What a datagram carries, for the order the link layer sends in.
+///
+/// The layer's queue sends sound ahead of everything but control. The numbers
+/// a link gives its datagrams rise in the order they are handed over, and the
+/// far end refuses one that arrives far behind the newest, so a link marks
+/// its sound only while nothing else of its own goes as datagrams: a call's
+/// pictures to an end that reads them as streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DatagramKind {
+    /// In the order it was handed over, with every other datagram not marked.
+    #[default]
+    Plain,
+    /// Sound: ahead of what is not.
+    Sound,
+}
+
 /// Why a datagram was not sent. [`Self::token`] is the telemetry name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum DatagramError {
@@ -710,6 +726,21 @@ pub trait LinkLayer: Send + Sync + 'static {
     /// [`DatagramError`].
     fn try_send_datagram(&self, _link: LinkHandle, _bytes: &[u8]) -> Result<u32, DatagramError> {
         Err(DatagramError::Unsupported)
+    }
+
+    /// [`Self::try_send_datagram`], said to be of `kind` for the layer's own
+    /// queue. A layer that orders nothing sends it as any other.
+    ///
+    /// # Errors
+    /// [`DatagramError`].
+    fn try_send_datagram_as(
+        &self,
+        link: LinkHandle,
+        bytes: &[u8],
+        kind: DatagramKind,
+    ) -> Result<u32, DatagramError> {
+        let _ = kind;
+        self.try_send_datagram(link, bytes)
     }
 
     /// The datagram stream, apart from [`Self::take_events`], so media never

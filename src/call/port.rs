@@ -83,6 +83,15 @@ pub trait MediaOut {
     /// **Contract:** `Err(NotReady)` and `Err(Congested)` mean nothing left the
     /// node. Any other error means the datagram may have.
     fn try_send(&self, datagram: &[u8]) -> Result<u32, MediaSendError>;
+    /// [`Self::try_send`] for a datagram of sound on a link where nothing
+    /// else goes as datagrams: the link may send it ahead of what is not
+    /// sound. A link that orders nothing sends it as any other.
+    ///
+    /// # Errors
+    /// As [`Self::try_send`].
+    fn try_send_sound(&self, datagram: &[u8]) -> Result<u32, MediaSendError> {
+        self.try_send(datagram)
+    }
     /// The most plaintext one datagram may carry on this link now; `None`
     /// once the layer no longer holds the link (it closed).
     fn mtu(&self) -> Option<usize>;
@@ -326,6 +335,31 @@ impl HopLink {
         unit: &PaceUnit,
         out: &dyn MediaOut,
     ) -> Result<HopSent, LinkError> {
+        self.send_as(now_ms, unit, out, false)
+    }
+
+    /// [`Self::send`]; with `sound_first` the datagram is handed over as
+    /// sound ([`MediaOut::try_send_sound`]). The caller says so only for a
+    /// unit of sound on a link whose pictures do not go as datagrams: the
+    /// far end takes datagrams by the numbers the link gave them, and one
+    /// that is passed by many arrives too far behind.
+    ///
+    /// # Errors
+    /// As [`Self::send`].
+    pub fn send_as(
+        &mut self,
+        now_ms: u64,
+        unit: &PaceUnit,
+        out: &dyn MediaOut,
+        sound_first: bool,
+    ) -> Result<HopSent, LinkError> {
+        let put = |d: &[u8]| {
+            if sound_first {
+                out.try_send_sound(d)
+            } else {
+                out.try_send(d)
+            }
+        };
         if unit.deadline_ms.is_some_and(|d| now_ms >= d) {
             return Ok(HopSent::Stale);
         }
@@ -343,7 +377,7 @@ impl HopLink {
             let mtu = out.mtu().ok_or(LinkError::Closed)?;
             let parts = divide(unit_no, &datagram, mtu).ok_or(LinkError::BadUnit)?;
             for (i, part) in parts.into_iter().enumerate() {
-                match out.try_send(&part) {
+                match put(&part) {
                     Ok(seq) => {
                         next.next = unit_no + 1;
                         let until = unit.deadline_ms.unwrap_or(u64::MAX);
@@ -360,7 +394,7 @@ impl HopLink {
             }
             return Ok(HopSent::Sent);
         }
-        match out.try_send(&datagram) {
+        match put(&datagram) {
             Ok(_) => {
                 next.next += 1;
                 Ok(HopSent::Sent)
@@ -385,6 +419,8 @@ pub(crate) mod doubles {
     /// A link that records what it is given and can be told to refuse.
     pub struct Wire {
         pub sent: RefCell<Vec<Vec<u8>>>,
+        /// Of `sent`, by place: handed over as sound.
+        pub sound: RefCell<Vec<usize>>,
         pub refuse: RefCell<Option<MediaSendError>>,
         /// `None`: the link is closed.
         pub mtu: Option<usize>,
@@ -394,6 +430,7 @@ pub(crate) mod doubles {
         pub fn new(mtu: usize) -> Self {
             Self {
                 sent: RefCell::new(Vec::new()),
+                sound: RefCell::new(Vec::new()),
                 refuse: RefCell::new(None),
                 mtu: Some(mtu),
             }
@@ -416,6 +453,11 @@ pub(crate) mod doubles {
             let mut sent = self.sent.borrow_mut();
             sent.push(d.to_vec());
             Ok(u32::try_from(sent.len() - 1).unwrap())
+        }
+        fn try_send_sound(&self, d: &[u8]) -> Result<u32, MediaSendError> {
+            let seq = self.try_send(d)?;
+            self.sound.borrow_mut().push(seq as usize);
+            Ok(seq)
         }
         fn mtu(&self) -> Option<usize> {
             self.mtu
@@ -484,6 +526,34 @@ mod tests {
             open_hop_at(&key, &[9; 16], 5, &d[HEADER_LEN..]).unwrap(),
             vec![7u8; 40]
         );
+    }
+
+    /// Would catch a mark that changes what is sent, or one set without being
+    /// asked for: the far end opens a marked datagram at the same counter and
+    /// to the same bytes, and only the one the caller named is handed over as
+    /// sound.
+    #[test]
+    fn a_unit_sent_as_sound_is_the_same_datagram_handed_over_by_the_other_door() {
+        let key = HopKey::from_bytes([3; 32]);
+        let mut hop = HopLink::new(key.clone(), [9; 16], 5);
+        let w = Wire::new(401);
+        assert_eq!(hop.send(0, &unit(None), &w).unwrap(), HopSent::Sent);
+        assert_eq!(
+            hop.send_as(0, &unit(None), &w, true).unwrap(),
+            HopSent::Sent
+        );
+        assert_eq!(
+            hop.send_as(0, &unit(None), &w, false).unwrap(),
+            HopSent::Sent
+        );
+        assert_eq!(*w.sound.borrow(), vec![1], "the second, and no other");
+        assert_eq!(hop.next_seq(), 8);
+        for (i, d) in w.sent.borrow().iter().enumerate() {
+            assert_eq!(
+                open_hop_at(&key, &[9; 16], 5 + i as u64, &d[HEADER_LEN..]).unwrap(),
+                vec![7u8; 40]
+            );
+        }
     }
 
     #[test]
