@@ -4,7 +4,8 @@
 agent that runs on two devices of its owner's is one agent on both, and the owner reads on their own device what it
 keeps (CIRISAgent#840); a line that does not carry every voice takes some from each, and a voice that comes over two
 full lines is heard (#1271); a call finds out in seconds that its direct path is gone (#1276), and two who add each
-other have one right away (#1274).
+other have one right away (#1274). Two slow phones get into a call together: whoever joins has a minute to be let in,
+and the one who called is not told meanwhile that nobody is there (CIRISServer#1121).
 
 **47.10.1** is 47.10.0, and a line that stands still for a moment keeps no picture small (#1273), and an announced
 node tells whose it is only to who knows the person (#1275).

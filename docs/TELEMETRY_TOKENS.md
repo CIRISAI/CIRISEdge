@@ -333,6 +333,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_advertise_ids_first_sync` | `src/mesh/replicate.rs` |
 | `mesh_advertise_ids_live` | `src/mesh/replicate.rs` |
 | `mesh_advertise_not_required` | `src/mesh/replicate.rs` |
+| `mesh_advertise_peer_holds` | `src/mesh/replicate.rs` |
 | `mesh_advertise_proof_full` | `src/mesh/replicate.rs` |
 | `mesh_advertise_proof_ids` | `src/mesh/replicate.rs` |
 | `mesh_advertise_proof_signer` | `src/mesh/replicate.rs` |
@@ -1178,4 +1179,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1169 tokens.
+1170 tokens.

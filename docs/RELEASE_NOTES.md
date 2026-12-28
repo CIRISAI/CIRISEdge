@@ -13,7 +13,7 @@ travel between the owner's devices as the owner's own things do, sealed, and nob
 it is in persist v63.8.0 and CIRISServer (CIRISAgent#840). persist v63.8.0 also brings security fixes; its changelog
 has them.
 
-**Calls that hold on.** Four things that showed on real devices:
+**Calls that hold on.** Four things that showed on real devices and in tests:
 
 - Somebody leaves the Wi-Fi in the middle of a call. The others went on over a path that was gone, for up to 24
   seconds. They notice within seconds now (#1276).
@@ -21,8 +21,17 @@ has them.
   been there; now it is there right after the second one accepted (#1274).
 - Somebody comes into a call, and a phone that was busy heard nothing for some seconds. The others wait for it up to
   five seconds before they change to the new key, and it gets to that key sooner (#1278).
-- A line has no room for every voice. All get a little thinner, and nobody is lost, also where a voice comes over
-  two such lines (#1271).
+- A line has no room for every voice. All get a little thinner, and in most cases nobody is lost, also where a voice
+  comes over two such lines (#1271). Still open: four people of whom one passes on for the others over 3 Mbit/s or
+  less. One voice can be at half there for a while, as in 47.10.1.
+
+**Calls between slow or busy phones.** Whoever answered was given up on too early, at both ends: the one who answered
+stopped after 20 seconds, and the one who called was told after five that nobody is there. Now the one who answers has
+a minute to get in, and the one who called hears nothing of the kind meanwhile.
+
+**Less work without a connection.** With the app in the background or without a network a node could keep a whole
+processor core busy with asking nobody. That is gone. And what two devices both have they no longer offer each other
+over and over (#1060).
 
 **Less work for whoever knows many.** Each quarter of an hour every connected device made its node go through all it
 has from the front, once for each other device it was connected to. Seats with many devices felt it as bursts of load.

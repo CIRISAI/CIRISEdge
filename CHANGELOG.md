@@ -20,8 +20,28 @@ and older do not open it after that.
   average, against 84 %. New counter: `call_sound_spare`.
 - **A voice that comes over two full lines is heard** (#1271). What came more than 400 ms after the quickest sound
   of late was thrown away as too old, and that measure moved only where every sound was late. With one in time now
-  and then it stayed, and only that one was heard: 6 of 150 in three seconds. It goes by the most of what comes
-  now. Four people over six narrow lines in 300 layouts: 47.10.1 loses somebody a speaker in 59 of them, and this in none.
+  and then it stayed, and only that one was heard: 6 of 150 in three seconds. It moves now where more than one in
+  five of a second's sounds was late. Four people over six narrow lines in 300 layouts: 47.10.1 loses somebody a
+  speaker in 59 of them, and this in none.
+- **Still open on narrow lines** (#1271). Where one of four passes on for the others over 3 Mbit/s, and a camera sends
+  on though it was told that there is room for the voice alone, one voice can be at half for a while, as before. And
+  over 5 Mbit/s with large pictures more of these are shown than in 47.10.1, and the slowest sounds take some 100 ms
+  longer.
+- **Two slow devices get into a call together** (CIRISServer#1121). Who joins waits a minute to be let in, whether a
+  link of the call is up or not. Without one it was 20 s, and on a busy device the others' Commit came after that.
+  `LET_IN_WITHIN` is a minute, and `LET_IN_AT_MOST` is gone. A host that knows that nobody is there ends the join
+  itself.
+- **Whoever opened a call is not told that nobody is reached while the other is let in.** `CallEvent::Stranded` came
+  five seconds after the other attended, on slow devices long before they could be in, and a new call in its place
+  made it worse. While none of the others is in the call's group it comes after a minute, and from then on after five
+  seconds without a link as before.
+- **A node that reaches nobody does not ask without a pause.** Since 47.8.0 a quick try for a row's missing words
+  that found no link was due again at once, over and over: with an app in the background, or no network, one
+  processor core was busy with nothing. It waits its 3 and 15 seconds now, and rests while the node is quiet.
+- **What a peer holds is not offered to it over and over** (#1060). A session offers each row once, again after 30 s,
+  and then in passes. What the peer has offered itself on this link is left out of the repeats, and the store is not
+  asked about it. The first offer goes out all the same: it tells the peer that this node holds the row. Counter:
+  `mesh_advertise_peer_holds`.
 - **A call finds out in seconds that its direct path is gone** (#1276). Where a phone changes its network in the
   middle of a call, the others dialled again over the dead path, and gave it up after fifteen seconds of silence.
   A call's link on a direct path that hears nothing for 1.5 s, or closes, has the peer asked something on the link

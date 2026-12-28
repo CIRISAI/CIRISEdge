@@ -140,7 +140,7 @@
 //! EveryWaitingIsRetried) and `RowCarrier.tla` (BytesUnchanged, and the
 //! carrier never chooses between two statements).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
 use super::accord::AccordBudget;
@@ -385,6 +385,22 @@ pub const TOKEN_ADVERTISE_IDS_LIVE: &str = "mesh_advertise_ids_live";
 /// walk of the feed that had not reached them. Counted under
 /// `mesh_advertise_ids_live` too.
 pub const TOKEN_ADVERTISE_IDS_AHEAD: &str = "mesh_advertise_ids_ahead";
+
+/// Count (by amount): rows of the feed not offered once more because the peer offered
+/// them itself on this link, so it holds them (CIRISEdge#1060). The store is not asked
+/// about them.
+pub const TOKEN_ADVERTISE_PEER_HOLDS: &str = "mesh_advertise_peer_holds";
+
+/// Ids remembered per link as held by the peer, by their first 8 bytes. A phone's
+/// whole feed; past it the rest is offered as before.
+const PEER_HOLDS_MAX: usize = 16_384;
+
+/// What stands for `id` among what the peer holds. The peer names these itself, so
+/// one that names what it does not hold is only not offered that.
+fn short_id(id: &StatementId) -> u64 {
+    let [a, b, c, d, e, f, g, h, ..] = id.0;
+    u64::from_be_bytes([a, b, c, d, e, f, g, h])
+}
 /// Count (by amount): ids in `Want` frames received from this peer.
 pub const TOKEN_WANT_IDS_RECEIVED: &str = "mesh_want_ids_received";
 /// Count (by amount): ids in `Want` frames sent to this peer.
@@ -1141,6 +1157,8 @@ pub struct PeerSession {
     cfg: ReplicateConfig,
     link_up: bool,
     now: u64,
+    /// What the peer offered on this link ([`short_id`]): it holds that.
+    peer_holds: HashSet<u64>,
     // advertise side
     cursor: Option<Cursor>,
     high_water: Option<Cursor>,
@@ -1428,6 +1446,7 @@ impl PeerSession {
             cfg,
             link_up: false,
             now: 0,
+            peer_holds: HashSet::new(),
             cursor: None,
             high_water: None,
             unrefreshed: None,
@@ -1569,6 +1588,7 @@ impl PeerSession {
             cfg: _,
             link_up: _,
             now,
+            peer_holds: _,
             cursor,
             high_water,
             unrefreshed,
@@ -2000,6 +2020,7 @@ impl PeerSession {
     fn link_up(&mut self, now_ms: u64, a: &mut Vec<Action>) {
         self.now = self.now.max(now_ms);
         self.link_up = true;
+        self.peer_holds = HashSet::new();
         // The accord window is PER LINK, not per session: every new link
         // reopens it with fresh counts (64 statements, 256 KiB). What bounds
         // the number of windows is link admission's rate (`mesh::admit`), and
@@ -2133,6 +2154,23 @@ impl PeerSession {
             return true;
         };
         reach.requires(f)
+    }
+
+    /// Whether `item`, offered before (it is not past `high`), was offered by the peer
+    /// itself on this link: then it needs no repeating. What was never offered goes out
+    /// all the same: it is how the peer learns that this node holds it.
+    fn is_held_there(&self, item: &FeedItem, high: Option<Cursor>) -> bool {
+        Some(item.cursor) <= high && self.peer_holds.contains(&short_id(&item.statement_id))
+    }
+
+    /// Count the rows of one feed page the peer holds.
+    fn count_held_there(held: u64, a: &mut Vec<Action>) {
+        if held > 0 {
+            a.push(Action::CountBy {
+                token: TOKEN_ADVERTISE_PEER_HOLDS,
+                n: held,
+            });
+        }
     }
 
     /// Count what the rule did with one feed page: the key-plane rows not
@@ -2910,14 +2948,16 @@ impl PeerSession {
         // A pass on the single feed READS the whole feed but ASKS about and
         // SENDS only what a pass owes: class 0, the young range, and one slice
         // of the old range.
-        let mut not_required = 0u64;
+        let (mut not_required, mut held) = (0u64, 0u64);
         let owed: Vec<&FeedItem> = if self.in_pass && self.reading.is_none() {
             let mut owed = Vec::new();
             for i in items {
                 if !(self.owns(i) && self.single_pass_owes(i)) {
                     continue;
                 }
-                if self.reaches(i) {
+                if self.is_held_there(i, high) {
+                    held += 1;
+                } else if self.reaches(i) {
                     owed.push(i);
                 } else {
                     not_required += 1;
@@ -2929,6 +2969,11 @@ impl PeerSession {
                 .iter()
                 .filter(|i| !passed_by(i) && self.owns(i))
                 .filter(|i| {
+                    let h = self.is_held_there(i, high);
+                    held += u64::from(h);
+                    !h
+                })
+                .filter(|i| {
                     let r = self.reaches(i);
                     not_required += u64::from(!r);
                     r
@@ -2936,6 +2981,7 @@ impl PeerSession {
                 .collect()
         };
         self.count_reach(&owed, not_required, a);
+        Self::count_held_there(held, a);
         let before = self
             .reading
             .map_or(self.cursor, |c| self.cclass[usize::from(c)]);
@@ -3515,6 +3561,9 @@ impl PeerSession {
         order.sort_by_key(|e| clamp_class(e.class));
         for e in order {
             let id = from_wire(&e.id);
+            if self.peer_holds.len() < PEER_HOLDS_MAX {
+                self.peer_holds.insert(short_id(&id));
+            }
             let class = clamp_class(e.class);
             if e.class > frame::MAX_CLASS {
                 count(a, TOKEN_HAVE_CLASS_UNKNOWN);
@@ -6396,18 +6445,63 @@ mod tests {
 
     /// Catches a repeating re-advertisement whose cost is invisible: each
     /// pass is counted and so are the ids it sends, so an operator sees what
-    /// a long session spends. Model property: NoAdvertisedRowAbandoned.
+    /// a long session spends. The ids go out in each pass as long as the peer
+    /// has not offered them itself, and after that in none. Model property:
+    /// NoAdvertisedRowAbandoned.
     #[test]
     fn each_re_advertisement_pass_and_the_ids_it_sends_are_counted() {
-        let mut net = Net::new();
-        for i in 0..3u8 {
-            net.put(A, &[b'p', i, 1]);
+        for silent in [true, false] {
+            let mut net = Net::new();
+            for i in 0..3u8 {
+                let (id, _) = net.put(A, &[b'p', i, 1]);
+                if silent {
+                    net.rules.push(DropRule {
+                        from: B,
+                        want: false,
+                        id,
+                        skip: 0,
+                        remaining: usize::MAX,
+                    });
+                }
+            }
+            net.link_up();
+            net.run_ticks(60);
+            let passes = net.count(A, TOKEN_READVERTISE_PASS);
+            assert!(passes >= 3, "{passes}");
+            let sent = if silent { 3 * passes } else { 0 };
+            assert_eq!(net.count(A, TOKEN_READVERTISE_IDS), sent, "{silent}");
         }
+    }
+
+    /// Two who hold the same rows, and one more each. Catches a repeating offer of what the
+    /// peer has offered itself: on a phone that is nearly everything, for each peer and new
+    /// link, and the store is asked about each row again. And a row that is not offered
+    /// though the peer never said that it holds it (NoAdvertisedRowAbandoned).
+    #[test]
+    fn what_the_peer_offered_itself_is_not_offered_to_it_again() {
+        let mut net = Net::new();
+        let mut both = BTreeSet::new();
+        for i in 0..20u8 {
+            both.insert(net.put(A, &[b'p', i, 1]).0);
+            net.put(B, &[b'p', i, 1]);
+        }
+        let own = [net.put(A, b"alice's").0, net.put(B, b"bob's").0];
         net.link_up();
         net.run_ticks(60);
-        let passes = net.count(A, TOKEN_READVERTISE_PASS);
-        assert!(passes >= 3, "{passes}");
-        assert_eq!(net.count(A, TOKEN_READVERTISE_IDS), 3 * passes);
+        assert!(net.ids(A).contains(&own[1]) && net.ids(B).contains(&own[0]));
+        for who in [A, B] {
+            assert!(net.count(who, TOKEN_READVERTISE_PASS) >= 3);
+            let said: Vec<StatementId> = have_log(&net, who)
+                .into_iter()
+                .flatten()
+                .map(|(id, _)| id)
+                .collect();
+            for id in &both {
+                let n = said.iter().filter(|i| *i == id).count();
+                assert_eq!(n, 1, "once, so that the other knows it: {who}");
+            }
+            assert!(net.count(who, TOKEN_ADVERTISE_PEER_HOLDS) >= 20 * 3);
+        }
     }
 
     fn have_log(net: &Net, from: usize) -> Vec<Vec<(StatementId, u8)>> {
