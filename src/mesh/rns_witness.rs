@@ -738,15 +738,28 @@ async fn node_a_direct_link_stays_when_its_path_is_new_and_when_the_server_resta
 async fn node_what_the_network_layer_refuses_is_counted() {
     let t = Through::up().await;
     let layer = &t.a.layer;
-    let link = (0..64)
-        .map(LinkHandle)
-        .find(|l| layer.datagram_mtu(*l).is_some())
-        .expect("a link");
+    let up = || {
+        (0..64)
+            .map(LinkHandle)
+            .find(|l| layer.datagram_mtu(*l).is_some())
+    };
+    up().expect("a link");
     // A slow rate, so that the queue to the interface fills on any machine.
     layer.set_egress(Some(64_000), 4_000, 800);
-    for _ in 0..20_000 {
-        let _ = layer.try_send_datagram(link, &[7; 300]);
-        tokio::task::yield_now().await;
+    // Until the layer has refused some, on a link that is up at that moment.
+    // The two dial each other, and of two links that crossed one is closed:
+    // on a loaded machine that was at times the one found first, after it was
+    // found. A send on a closed link ends before the queue and counts nowhere.
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    while layer.egress_lost().refused_video == 0 && tokio::time::Instant::now() < until {
+        let Some(link) = up() else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        for _ in 0..1_000 {
+            let _ = layer.try_send_datagram(link, &[7; 300]);
+            tokio::task::yield_now().await;
+        }
     }
     eventually("the node counts what was refused", || async {
         let of = t.ma.metrics_totals();
