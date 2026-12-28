@@ -13,15 +13,19 @@
    Rule = "row"  : the counterexample, 47.9.0 to 47.10.1: up after R late in a
                    row, down with a pair.
    Rule = "most" : from a late chunk on R chunks are counted; where more than
-                   half are late the floor goes up to the least of these. Down
-                   only after Q quicker ones in a row.
+                   one in Share is late the floor goes up to the least of
+                   these. Down only after Q quicker ones in a row.
+                   Share = 2 (more than half) is the counterexample where a
+                   voice comes over two ways, one much quicker: every second
+                   chunk is late, and that half is dropped for good. recv.rs has
+                   Share = 5.
    Rule = "pair" : "most", but down with a pair as before: a quick one and one
                    whose stamp is ahead, next to each other, take it down.
    Q has to be more than can come quicker in a row on a slow line. In recv.rs it
    is 200 ms of sound, ten chunks.                                           *)
 EXTENDS Integers
 
-CONSTANTS Rule, Budget, Jitter, Lone, Step, Slow, W, R, Q, Apart, Cap
+CONSTANTS Rule, Share, Budget, Jitter, Lone, Step, Slow, W, R, Q, Apart, Cap
 
 VARIABLES now, before, cnt, last,      \* the floor: windows of W chunks
           all, late, least,            \* since a late chunk came
@@ -69,7 +73,7 @@ Chunk(kind) ==
              \* "row": one that is not late ends the count.
              ends == Rule = "row" /\ ~isLate
              full == a1 >= R
-             raise == full /\ ~ends /\ 2 * l1 > a1
+             raise == full /\ ~ends /\ (IF Rule = "most" THEN Share ELSE 2) * l1 > a1
              drop == IF raise THEN off - low > Budget ELSE isLate
          IN /\ now' = IF raise THEN low ELSE n2
             /\ before' = IF raise THEN low ELSE b1
@@ -94,7 +98,8 @@ Spec == Init /\ [][Next]_vars
 \* A chunk in time on a line that has not changed is never dropped, also where
 \* one whose stamp was ahead came before it.
 NoFalseDrop == (base = 0 /\ ev[1] = "plain") => ~ev[2]
-\* One late chunk among others is dropped still, on the line as it was.
+\* One late chunk among others is dropped still, on the line as it was (Apart + 1 not
+\* below Share: they are single ones).
 LoneDropped == (base = 0 /\ ev[1] = "lone" /\ stepped = 0) => ev[2]
 \* The line became slower, and now and then a chunk is not: after two counts of
 \* R at the most the others are heard again, for good.
