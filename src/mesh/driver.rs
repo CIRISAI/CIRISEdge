@@ -2906,9 +2906,10 @@ mod tests {
         }
         async fn has_blobs(
             &self,
+            row: &RowId,
             ids: &[crate::store_port::BlobId],
         ) -> Result<Vec<bool>, PortError> {
-            self.inner.has_blobs(ids).await
+            self.inner.has_blobs(row, ids).await
         }
         async fn may_serve_blob(
             &self,

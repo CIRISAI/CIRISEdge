@@ -1977,7 +1977,7 @@ impl StorePort for MemStore {
         self.b_holders(row)
     }
 
-    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+    async fn has_blobs(&self, _row: &RowId, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
         self.b_has(ids)
     }
 
@@ -2284,6 +2284,7 @@ impl StorePort for MemStore {
     async fn may_offer_blob(
         &self,
         peer: &PeerRef,
+        _row: &RowId,
         id: &BlobId,
         link: &crate::store_port::BlobLink,
         bytes_held: bool,
@@ -2294,6 +2295,7 @@ impl StorePort for MemStore {
     async fn may_receive_blob(
         &self,
         from: &PeerRef,
+        _row: &RowId,
         id: &BlobId,
         link: &crate::store_port::BlobLink,
     ) -> Result<crate::store_port::BlobVerdict, PortError> {

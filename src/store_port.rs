@@ -1884,12 +1884,14 @@ pub trait StorePort: Send + Sync + 'static {
         Err(PortError::Unavailable("holders_of not provided".to_owned()))
     }
 
-    /// Which of these blobs are held, in order. At most [`MAX_HAS_BLOBS`].
+    /// Which of these blobs of `row` are held for it, in order. At most
+    /// [`MAX_HAS_BLOBS`]. The row is part of the question: the same bytes can
+    /// belong to files of two rows, and be held for one of them alone.
     ///
     /// Waits on: persist's blob read set (none named yet). The default answers `Unavailable` (a wait), never a
     /// default answer.
-    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
-        let _ = (ids,);
+    async fn has_blobs(&self, row: &RowId, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        let _ = (row, ids);
         Err(PortError::Unavailable("has_blobs not provided".to_owned()))
     }
 
@@ -2259,8 +2261,9 @@ pub trait StorePort: Send + Sync + 'static {
 
     // ---- the blob receipt gates (J5) ---------------------------------------
 
-    /// **May this node offer or serve blob `id` to `peer`?** The Kernel's
-    /// `blob::may_offer`, answered unchanged: a file of at most 16 KiB is
+    /// **May this node offer or serve blob `id` of `row` to `peer`?** Asked for
+    /// the row the peer named, never for whichever row has the same bytes. The
+    /// Kernel's `blob::may_offer`, answered unchanged: a file of at most 16 KiB is
     /// `bytes_in_row`, no file row `no_file_row`, bytes not held
     /// `bytes_not_held`, and a node whose own `here` is not signed yet waits
     /// (`own_receipt_pending`). Asked before every offer and serve, every time.
@@ -2269,17 +2272,18 @@ pub trait StorePort: Send + Sync + 'static {
     async fn may_offer_blob(
         &self,
         peer: &PeerRef,
+        row: &RowId,
         id: &BlobId,
         link: &BlobLink,
         bytes_held: bool,
     ) -> Result<BlobVerdict, PortError> {
-        let _ = (peer, id, link, bytes_held);
+        let _ = (peer, row, id, link, bytes_held);
         Err(PortError::Unavailable(
             "may_offer_blob not provided".to_owned(),
         ))
     }
 
-    /// **May this node take blob `id` offered by `from`?** The Kernel's
+    /// **May this node take blob `id` of `row` offered by `from`?** The Kernel's
     /// `blob::may_receive`: asked before the pull and again when the bytes
     /// arrive. `unsolicited_blob`, `sender_no_receipt` and `bytes_in_row` are
     /// refusals; a row not held yet is a wait.
@@ -2288,10 +2292,11 @@ pub trait StorePort: Send + Sync + 'static {
     async fn may_receive_blob(
         &self,
         from: &PeerRef,
+        row: &RowId,
         id: &BlobId,
         link: &BlobLink,
     ) -> Result<BlobVerdict, PortError> {
-        let _ = (from, id, link);
+        let _ = (from, row, id, link);
         Err(PortError::Unavailable(
             "may_receive_blob not provided".to_owned(),
         ))

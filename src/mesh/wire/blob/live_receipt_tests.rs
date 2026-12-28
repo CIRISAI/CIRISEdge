@@ -196,7 +196,7 @@ async fn unopened(
         pass(200).await;
         turn += 1;
         for at in to {
-            let held = f.store(at).has_blobs(&f.blobs).await.unwrap();
+            let held = f.store(at).has_blobs(&f.row, &f.blobs).await.unwrap();
             if whole(&held) && took[at].is_none() {
                 took[at] = Some(now_ms(t0).saturating_sub(t1));
             }

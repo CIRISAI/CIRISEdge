@@ -2467,8 +2467,8 @@ impl StorePort for PersistStore {
         self.holders_of_impl(row).await
     }
 
-    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
-        self.has_blobs_impl(ids).await
+    async fn has_blobs(&self, row: &RowId, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        self.has_blobs_impl(row, ids).await
     }
 
     async fn may_serve_blob(
@@ -3242,20 +3242,23 @@ impl StorePort for PersistStore {
     async fn may_offer_blob(
         &self,
         peer: &PeerRef,
+        row: &RowId,
         id: &BlobId,
         link: &crate::store_port::BlobLink,
         bytes_held: bool,
     ) -> Result<crate::store_port::BlobVerdict, PortError> {
-        self.may_offer_blob_impl(peer, id, link, bytes_held).await
+        self.may_offer_blob_impl(peer, row, id, link, bytes_held)
+            .await
     }
 
     async fn may_receive_blob(
         &self,
         from: &PeerRef,
+        row: &RowId,
         id: &BlobId,
         link: &crate::store_port::BlobLink,
     ) -> Result<crate::store_port::BlobVerdict, PortError> {
-        self.may_receive_blob_impl(from, id, link).await
+        self.may_receive_blob_impl(from, row, id, link).await
     }
 
     async fn own_blob_receipt(

@@ -3413,7 +3413,7 @@ async fn offer_gate(
         }
         _ => return None,
     };
-    let Ok(held) = store.has_blobs(std::slice::from_ref(id)).await else {
+    let Ok(held) = store.has_blobs(row, std::slice::from_ref(id)).await else {
         count(STORE_WAIT);
         return Some(MayServe::Waiting(wait_unavailable()));
     };
@@ -3422,7 +3422,7 @@ async fn offer_gate(
         shaped,
         whole_size: whole,
     };
-    let v = ask_gate(count, || store.may_offer_blob(peer, id, &link, held)).await;
+    let v = ask_gate(count, || store.may_offer_blob(peer, row, id, &link, held)).await;
     Some(match v {
         Ok(v) => match counted(v, count) {
             BlobVerdict::Go => {
@@ -3734,7 +3734,7 @@ async fn run_job(
         Job::Has { row, ids } => {
             let mut held = Vec::with_capacity(ids.len());
             for part in ids.chunks(MAX_HAS_BLOBS) {
-                if let Ok(v) = store.has_blobs(part).await {
+                if let Ok(v) = store.has_blobs(&row, part).await {
                     held.extend(part.iter().copied().zip(v));
                 } else {
                     // Unknown is "not held": adopt answers AlreadyHeld.
@@ -3759,8 +3759,10 @@ async fn run_job(
                         shaped: g.shaped.get(i).copied().unwrap_or(false),
                         whole_size: g.whole,
                     };
-                    let v =
-                        ask_gate(count, || store.may_receive_blob(&it.from, &it.id, &link)).await;
+                    let v = ask_gate(count, || {
+                        store.may_receive_blob(&it.from, &row, &it.id, &link)
+                    })
+                    .await;
                     decided[i] = match v {
                         Ok(v) => match counted(v, count) {
                             BlobVerdict::Go => None,
@@ -3839,7 +3841,9 @@ async fn run_job(
             // itself; a refusal for any ends the pull.
             let mut answer = GateAnswer::default();
             for id in &ids {
-                let word = match ask_gate(count, || store.may_receive_blob(&to, id, &link)).await {
+                let word = match ask_gate(count, || store.may_receive_blob(&to, &row, id, &link))
+                    .await
+                {
                     Ok(BlobVerdict::Go) => {
                         answer.go.insert(*id);
                         continue;
@@ -3884,7 +3888,7 @@ async fn run_job(
             for (row, id) in items {
                 // A held withdrawal cuts the bytes; an eviction already has.
                 let _ = store.cut_blob_if_withdrawn(&row).await;
-                let held = if let Ok(v) = store.has_blobs(std::slice::from_ref(&id)).await {
+                let held = if let Ok(v) = store.has_blobs(&row, std::slice::from_ref(&id)).await {
                     v.first().copied().unwrap_or(true)
                 } else {
                     count(STORE_WAIT);
