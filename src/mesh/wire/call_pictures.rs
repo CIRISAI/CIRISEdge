@@ -92,7 +92,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// moment its stream ended here whole. Both clocks are wall clocks: between
 /// two machines the time holds their offset, on one machine it is the time.
 /// Mean values hide what people see, so each time is kept (the newest
-/// [`TIMES_KEPT`]) and a reader takes the longest of a span.
+/// 8,192) and a reader takes the longest of a span.
 #[derive(Debug, Default)]
 pub struct PictureTimes {
     inner: Mutex<TimesInner>,

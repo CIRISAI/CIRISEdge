@@ -426,7 +426,7 @@ pub struct WireConfig {
     /// it: a server is told its line. The link layer is then given that, less
     /// five in a hundred, as the rate for everything the node sends, from the
     /// start and for good. `None`: the rate is the pacer's, once its budget
-    /// is in force (see [`Shared::set_uplink`]).
+    /// is in force (see `Shared::set_uplink`).
     pub uplink_bps: Option<u64>,
     /// How long a person fetch waits before it asks again after a page was
     /// refused or answered `Busy`, in milliseconds. Default: the door's

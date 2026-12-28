@@ -2633,8 +2633,12 @@ async fn row_facts_pair(a_only: bool, row_facts: bool) -> (Spec, Spec, MeshHandl
         ..ShapingPolicy::default()
     });
     ca.wire.row_facts = row_facts;
+    // No bulk link, ever: neither end carries replication on one, as a
+    // 47.0.0 pair. Left on, the two agree on it and a large row goes there.
+    ca.wire.bulk_repl = false;
     let mut cb = config(&b, lb, vec![]);
     cb.shaping = shaping_on();
+    cb.wire.bulk_repl = false;
     let ma = Mesh::start(ca).await.unwrap();
     let mb = Mesh::start(cb).await.unwrap();
     eventually("both ends shaped", || async {
@@ -2704,10 +2708,13 @@ async fn node_with_no_bulk_link_a_small_file_rides_shaped_and_a_row_over_64_kib_
             >= 1
     })
     .await;
+    // Long enough for a second link to come up and carry it, if one could.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(
         !holds(&b, &large).await,
         "a row over 64 KiB never crosses shaped"
     );
+    assert_eq!(ma.metrics_totals().get("mesh_media_link_up"), None);
     assert_eq!(refused(&ma, "mesh_shape_file_too_large"), 0);
     assert_eq!(
         ma.refusal_totals()

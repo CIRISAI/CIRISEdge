@@ -210,10 +210,10 @@ pub const OLD_EPOCH_FOR: Duration = Duration::from_secs(2);
 /// here: the peer may have brought its end up first.
 const EARLY_FRAMES: usize = 32;
 
-/// Refusal and drop tokens of this file. None carries a name or an address.
 #[path = "call_pictures.rs"]
 pub mod pictures;
 
+/// Refusal and drop tokens of this file. None carries a name or an address.
 pub mod token {
     /// A second call while one is running.
     pub const ALREADY_IN_A_CALL: &str = "call_already_in_a_call";

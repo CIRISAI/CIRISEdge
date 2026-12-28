@@ -32,7 +32,7 @@
 //!
 //! # Which link carries a stream
 //!
-//! [`StreamHub::port`] gives a link's port only when this node holds the link
+//! `StreamHub::port_of` gives a link's port only when this node holds the link
 //! attributed, the link is not shaped (a shaped link carries cells of one
 //! size and nothing else), and the link's peer has said it reads streams.
 //!
