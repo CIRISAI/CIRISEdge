@@ -157,7 +157,8 @@ pub(super) fn spec(net: &MemNet, name: &'static str, dest_byte: u8) -> Spec {
     Spec {
         name,
         me,
-        kid: sha(format!("kid-{name}").as_bytes()),
+        // The thumbprint its reference names, as in production: a request names it.
+        kid: sha(format!("id:{name}").as_bytes()),
         dest,
         seed,
         store,
@@ -1151,6 +1152,14 @@ async fn node_a_refusal_on_an_attributed_link_is_counted_under_its_peer_and_stre
         scoped(&mb, "mesh_request_bad_proof"),
         vec![(Scope::Peer(a.me.clone()), 1)]
     );
+    assert_eq!(
+        totals(&mb, "mesh_request_bad_proof_other"),
+        1,
+        "by its kind"
+    );
+    // Whoever made it can see that it does not hold, and says so (#1279).
+    assert_eq!(totals(&ma, TOKEN_OWN_PROOF), 1);
+    assert_eq!(totals(&mb, TOKEN_OWN_PROOF), 0);
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }
@@ -2908,6 +2917,81 @@ async fn node_the_bulk_link_dropping_loses_and_duplicates_no_row() {
     );
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// A node with two peers, a bulk link to each, and 300 rows that both hold. The bulk link to
+/// one of them goes and is back at once, three times. The sessions with the other peer go on
+/// where they were. Of those with this one only the bulk session offers again what its short
+/// link may have lost.
+///
+/// Would catch: a bulk link that goes or comes, for which each session with each peer reads
+/// its whole feed again (#1060). The transport closes an unused one every quarter of an hour,
+/// so on a seat with many peers that never ended.
+#[tokio::test]
+async fn node_a_bulk_link_that_goes_and_comes_walks_no_feed() {
+    let net = MemNet::new(8);
+    let three = [("a", 0xa1), ("b", 0xb2), ("c", 0xc3)].map(|(n, seed)| spec(&net, n, seed));
+    for x in &three {
+        for y in three.iter().filter(|y| y.me != x.me) {
+            learn(x, y);
+        }
+    }
+    let [a, b, c] = &three;
+    let rows: Vec<Vec<u8>> = (0..300).map(|n| format!("row-{n}").into_bytes()).collect();
+    for r in &rows {
+        a.store.put(Arc::from(r.as_slice()), None).await.unwrap();
+    }
+    let mut on = Vec::new();
+    for (s, dials) in [(a, vec![b.dest, c.dest]), (b, vec![]), (c, vec![])] {
+        let layer: Arc<dyn LinkLayer> = Arc::new(OneHop {
+            inner: s.layer.clone(),
+        });
+        let mut cfg = config(s, layer, dials);
+        cfg.shaping = shaping_on();
+        cfg.own_kid = crate::store_port::peer_thumbprint(&s.me).unwrap();
+        cfg.wire.row_facts = true;
+        cfg.wire.bulk_repl = true;
+        // No repeats on a timer: only what the links do counts.
+        cfg.driver.replicate.readvertise_ms = 3_600_000;
+        on.push(Mesh::start(cfg).await.unwrap());
+    }
+    let ma = &on[0];
+    eventually("two bulk sessions, and both hold every row", || async {
+        let mut held = totals(ma, "mesh_bulk_repl_started") >= 2 && ma.media_links() == 2;
+        for r in &rows {
+            held = held && holds(b, r).await && holds(c, r).await;
+        }
+        held
+    })
+    .await;
+    // One that closes sooner counts as refused, and is not dialled again at once.
+    let stands = Duration::from_millis(MEDIA_EARLY_CLOSE_MS + 1_000);
+    tokio::time::sleep(stands).await;
+    let rewinds = |p: &Spec| -> u64 {
+        let of = scoped(ma, "mesh_advertise_rewind");
+        let its = of.iter().filter(|(s, _)| *s == Scope::Peer(p.me.clone()));
+        its.map(|(_, n)| n).sum()
+    };
+    let (of_b, of_c, pages) = (rewinds(b), rewinds(c), a.store.feed_reads());
+    for _ in 0..3 {
+        let started = totals(ma, "mesh_bulk_repl_started");
+        let to_b = ma.sh.media.lock().unwrap().link_to(&b.dest).unwrap();
+        ma.sh.layer.close(to_b).await;
+        eventually("the bulk link is back", || async {
+            totals(ma, "mesh_bulk_repl_started") > started && ma.media_links() == 2
+        })
+        .await;
+        tokio::time::sleep(stands).await;
+    }
+    let (of_b, of_c) = (rewinds(b) - of_b, rewinds(c) - of_c);
+    let pages = a.store.feed_reads() - pages;
+    println!("back to the start: {of_b} with b, {of_c} with c; {pages} pages read");
+    assert_eq!(of_c, 0, "nothing happened to its links");
+    assert!(of_b <= 6, "once or twice for each new link: {of_b}");
+    assert_eq!(totals(ma, TOKEN_BULK_GIVEN_BACK), 0);
+    for m in on {
+        m.shutdown(Duration::from_secs(2)).await;
+    }
 }
 
 /// Would catch a bulk link opened toward a peer that asks for shaping: a pair

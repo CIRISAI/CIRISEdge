@@ -326,7 +326,7 @@ const CROSSING_WINDOW: Duration = Duration::from_secs(15);
 
 /// Signs a request's proof preimage with the node key. It may take its time (a hardware
 /// signer that waits for its user): the node calls it on a thread made for waiting
-/// ([`signed_apart`]), never on one that runs the node's tasks.
+/// (`signed_apart`), never on one that runs the node's tasks.
 pub trait RequestSigner: Send + Sync {
     /// Sign `preimage`.
     ///
@@ -348,19 +348,50 @@ async fn signed_apart(
     transcript: [u8; 32],
 ) -> Result<Frame, super::request::StartError> {
     let (signer, record) = (Arc::clone(&sh.signer), Arc::clone(&sh.own_key_record));
+    let verifier = Arc::clone(&sh.verifier);
     let made = tokio::task::spawn_blocking(move || {
-        super::request::PendingRequests::signed_again(
+        let (own, mut doubt) = (Arc::clone(&record), None);
+        let frame = super::request::PendingRequests::signed_again(
             id,
             kind,
             &recipient_kid,
             record,
             payload,
             &transcript,
-            |pre| signer.sign(pre),
-        )
+            |pre| {
+                let proof = signer.sign(pre)?;
+                doubt = verifier.verify(&own, pre, &proof).err();
+                Ok(proof)
+            },
+        );
+        (frame, doubt)
     });
-    made.await
-        .unwrap_or(Err(super::request::StartError::Sign("signer_failed")))
+    let failed = Err(super::request::StartError::Sign("signer_failed"));
+    let (frame, doubt) = made.await.unwrap_or((failed, None));
+    if let Some(why) = doubt {
+        doubt_own_proof(sh, kind, why);
+    }
+    frame
+}
+
+/// Count: this node's own check refuses a proof this node has made.
+pub const TOKEN_OWN_PROOF: &str = "mesh_request_own_proof_refused";
+
+/// This node's own check refuses its proof, so every other will: the key record it sends
+/// along is not the one of its key, or not valid. The far end says nothing of it, and links
+/// come up all the same, for the handshake does not use that record (#1279). It is sent for
+/// all that: another version may know better.
+fn doubt_own_proof(sh: &Shared, kind: u32, why: &'static str) {
+    sh.rec.count(TOKEN_OWN_PROOF, Scope::Node);
+    let n = sh.own_proofs_refused.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!(
+            kind = format_args!("{kind:#x}"),
+            why,
+            count = n,
+            "mesh node: this node's own proof does not hold: nobody will answer what it asks"
+        );
+    }
 }
 
 /// A request the door admitted, as the host's handler sees it.
@@ -972,11 +1003,13 @@ struct Shared {
     /// witness can take the session away at exactly that point.
     #[cfg(test)]
     offer_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
-    lane_tx: watch::Sender<u64>,
     /// Bumped when a peer newly says it carries replication on the bulk link.
     agreed_tx: watch::Sender<u64>,
     provisional: Mutex<HashMap<LinkHandle, PeerRef>>,
     planes: PlaneClaims,
+    /// How many proofs of others, and of its own, this node has refused.
+    proofs_refused: AtomicU64,
+    own_proofs_refused: AtomicU64,
     media: Mutex<MediaTable>,
     media_state: Mutex<MediaState>,
     /// The path to a peer moved: the media keeper looks now, not at its tick.
@@ -1500,10 +1533,11 @@ impl Mesh {
             person_turns: Mutex::new(HashMap::new()),
             #[cfg(test)]
             offer_gate: Mutex::new(None),
-            lane_tx: watch::channel(0).0,
             agreed_tx: watch::channel(0).0,
             provisional: Mutex::new(HashMap::new()),
             planes: Arc::new(Mutex::new(HashMap::new())),
+            proofs_refused: AtomicU64::new(0),
+            own_proofs_refused: AtomicU64::new(0),
             media: Mutex::new(MediaTable::new()),
             media_state: Mutex::new(MediaState::default()),
             media_wake: tokio::sync::Notify::new(),
@@ -2068,10 +2102,13 @@ async fn dial_loop(
                         now_ms: sh.clock.now_ms(),
                     })
                 }
-                LinkNote::RawClosed { destination } => dialer.on(DialEvent::RawLinkClosed {
-                    destination,
-                    now_ms: sh.clock.now_ms(),
-                }),
+                LinkNote::RawClosed { destination } => {
+                    fold::dial_lost(&sh, destination);
+                    dialer.on(DialEvent::RawLinkClosed {
+                        destination,
+                        now_ms: sh.clock.now_ms(),
+                    })
+                }
             },
             () = tick_unless_quiet(&mut ticker, &quiet) => {
                 sh.rec.sweep();
@@ -3789,6 +3826,8 @@ struct MediaState {
     /// Peers that agreed to carry replication on a bulk link, by destination:
     /// the keeper holds a link to each (the lower destination dials).
     bulk_dests: std::collections::HashSet<[u8; 16]>,
+    /// When something was last said on the bulk link to each only to keep it.
+    bulk_said: HashMap<[u8; 16], tokio::time::Instant>,
     /// The identity links on a punched path, with their destination. That path
     /// is the link's own: it is gone when the link is.
     direct: HashMap<LinkHandle, [u8; 16]>,
@@ -4068,6 +4107,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
         let mut to_dial: Vec<([u8; 16], PeerRef, Option<crate::call::types::RoomRef>)> = Vec::new();
         let mut to_close: Vec<LinkHandle> = Vec::new();
         let mut to_bulk_dial: Vec<[u8; 16]> = Vec::new();
+        let mut to_keep: Vec<LinkHandle> = Vec::new();
         let mut to_move: Vec<[u8; 16]> = Vec::new();
         let mut learned: Vec<(LinkHandle, PathKind)> = Vec::new();
         {
@@ -4158,6 +4198,15 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 .collect();
             st.bulk_dests.retain(|d| live.contains(d));
             let bulk_dests = st.bulk_dests.clone();
+            st.bulk_said.retain(|d, _| bulk_dests.contains(d));
+            for d in &bulk_dests {
+                let Some(l) = table.link_to(d) else { continue };
+                let said = st.bulk_said.entry(*d).or_insert(now);
+                if now.duration_since(*said) >= BULK_ALIVE {
+                    *said = now;
+                    to_keep.push(l);
+                }
+            }
             let bulk_held = sh.life.bulk_held.load(Ordering::Acquire);
             for d in &bulk_dests {
                 if *d == own
@@ -4294,6 +4343,9 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                     media_dial_failed(&sh2, d);
                 }
             });
+        }
+        for l in to_keep {
+            keep_bulk_link(&sh, l);
         }
         for l in to_close {
             sh.rec.count("mesh_media_link_idle_closed", Scope::Link(l));
@@ -4906,6 +4958,7 @@ async fn probe_bulk(sh: Arc<Shared>, link: LinkHandle) {
             Ok((Status::Refused(name), _)) if name == BULK_REFUSED_SHAPED_ONLY => {
                 sh.bulk.forget(&peer);
                 sh.bulk.decline(&peer);
+                give_back_later(&sh, &peer);
                 sh.rec
                     .count(TOKEN_BULK_DECLINED_SHAPED_ONLY, Scope::Link(link));
                 return;
@@ -4913,6 +4966,7 @@ async fn probe_bulk(sh: Arc<Shared>, link: LinkHandle) {
             Ok((Status::Refused(name), _)) if name == NO_HANDLER => {
                 sh.bulk.forget(&peer);
                 sh.bulk.decline(&peer);
+                give_back_later(&sh, &peer);
                 sh.rec.count("mesh_bulk_declined", Scope::Link(link));
                 return;
             }
@@ -6225,6 +6279,11 @@ fn spawn_session(
     // The identity session takes the ids a person fetch offers its peer. It
     // is known as running from here, before its task first runs.
     let offer_wake = (!bulk).then(|| sh.offers.session_up(&peer));
+    let lane_again = (sh.bulk_repl && !bulk).then(|| {
+        let again = sh.bulk.listen(&peer);
+        give_back_later(sh, &peer);
+        again
+    });
     // Counted from now, not from when the task first runs: a suspend that
     // lands between sees it.
     let counted = sh.life.gate.task(Task::Session);
@@ -6259,7 +6318,7 @@ fn spawn_session(
                 lane,
                 of: Arc::new(move |family, size| book.lane_of(&p, family, size)),
             });
-            dcfg.lane_changed = Some(sh2.lane_tx.subscribe());
+            dcfg.lane_changed = lane_again;
         }
         let (rec, host, scope) = (
             Arc::clone(&sh2.rec),
@@ -6409,16 +6468,59 @@ fn start_bulk_replication(
 ) -> mpsc::Sender<Frame> {
     let (tx, rx) = mpsc::channel::<Frame>(BULK_INBOUND);
     sh.bulk.set_up(peer, true);
-    sh.lane_tx.send_modify(|n| *n = n.wrapping_add(1));
     spawn_session(sh, link, peer.clone(), rx, frames_out, Lane::Bulk);
     tx
 }
 
-/// The bulk link to `peer` is gone: its statements fall back to the identity
-/// session, which reads the feed again from its start.
+/// The bulk link to `peer` is gone: what comes from now on is the identity session's, and
+/// what that has passed over too if the link stays away ([`BulkBook::give_back`]).
 fn bulk_link_gone(sh: &Arc<Shared>, peer: &PeerRef) {
     if sh.bulk.set_up(peer, false) {
-        sh.lane_tx.send_modify(|n| *n = n.wrapping_add(1));
+        give_back_later(sh, peer);
+    }
+}
+
+/// How long a bulk link that is gone may take to be back.
+const BULK_BACK_WITHIN: Duration = Duration::from_secs(10);
+/// Count: a bulk link stayed away, and the peer's identity session reads its feed again.
+pub const TOKEN_BULK_GIVEN_BACK: &str = "mesh_bulk_given_back";
+
+fn give_back_later(sh: &Arc<Shared>, peer: &PeerRef) {
+    let Some(gone) = sh.bulk.owed(peer) else {
+        return;
+    };
+    let (sh2, peer) = (Arc::clone(sh), peer.clone());
+    let mut shutdown = sh.shutdown_tx.subscribe();
+    sh.spawn(async move {
+        tokio::select! {
+            () = tokio::time::sleep(BULK_BACK_WITHIN) => {}
+            () = wait_true(&mut shutdown) => return,
+        }
+        if sh2.bulk.give_back(&peer, gone) {
+            sh2.rec.count(TOKEN_BULK_GIVEN_BACK, Scope::Peer(peer));
+        }
+    });
+}
+
+/// How often something is said on a bulk link. The transport closes a link nothing was said
+/// on for a quarter of an hour, at either end, and this one is dialled again at once.
+const BULK_ALIVE: Duration = Duration::from_mins(5);
+/// Count: something was said on a bulk link only to keep it.
+pub const TOKEN_BULK_ALIVE: &str = "mesh_bulk_alive";
+
+/// Say something on the bulk link `link` that means nothing ([`ask_for_life`]).
+fn keep_bulk_link(sh: &Shared, link: LinkHandle) {
+    let out = sh.lock().links.get(&link).and_then(|i| match &i.state {
+        // To an end that runs a bulk session there: another refuses the frame.
+        LinkState::Attributed { peer } if sh.bulk.is_up(peer) => Some(i.out.clone()),
+        _ => None,
+    });
+    let nothing = Frame::Miss {
+        ids: Vec::new(),
+        retry_after_ms: 0,
+    };
+    if out.is_some_and(|o| o.try_send(nothing).is_ok()) {
+        sh.rec.count(TOKEN_BULK_ALIVE, Scope::Link(link));
     }
 }
 
@@ -6996,6 +7098,7 @@ const fn bad_proof_of(kind: u32) -> &'static str {
 fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, frame: &Frame) {
     let now = sh.clock.now_ms();
     let attributed = peer.is_some();
+    let by = peer.clone();
     let verdict = sh.rec.verdict_for(link, peer.as_ref(), attributed);
     let decision = {
         let mut g = sh.lock();
@@ -7016,9 +7119,10 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
             &*sh.verifier,
         );
         let stale = g.door.take_stale_replaced() > 0;
-        (d, g.door.take_replaced(), stale)
+        let why = g.door.take_refused_for();
+        (d, g.door.take_replaced(), stale, why)
     };
-    let (decision, replaced, stale) = decision;
+    let (decision, replaced, stale, why) = decision;
     withdraw_replaced(sh, link, replaced, stale);
     let bulk = matches!(frame, Frame::Request { kind, .. } if *kind == BULK_STATEMENT_KIND);
     // A peer this node refuses hears nothing (`request_of_refused`).
@@ -7044,6 +7148,17 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
                         _ => 0,
                     };
                     sh.rec.count(bad_proof_of(kind), sh.scope_of(link));
+                    let n = sh.proofs_refused.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::info!(
+                            link = link.0,
+                            peer = %by.as_ref().map(device_list::short).unwrap_or_default(),
+                            kind = format_args!("{kind:#x}"),
+                            why = why.unwrap_or("-"),
+                            count = n,
+                            "mesh node: the proof of a request is refused"
+                        );
+                    }
                 }
             }
             match respond {

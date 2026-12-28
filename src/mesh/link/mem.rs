@@ -214,7 +214,7 @@ impl MemNet {
 
     /// The direct path between `a` and `b` is gone, and neither end is told: what is sent on
     /// it is lost, a dial over it reaches nobody. A message on the link that was moved is
-    /// tried for [`PATH_TRIES`], as the real layer does; then the path is given up, both ends
+    /// tried for `PATH_TRIES`, as the real layer does; then the path is given up, both ends
     /// get `DirectDown`, and the message arrives over the relay.
     pub fn direct_lost_unnoticed(&self, a: [u8; 16], b: [u8; 16]) {
         lock(&self.shared.direct).lose(a, b);

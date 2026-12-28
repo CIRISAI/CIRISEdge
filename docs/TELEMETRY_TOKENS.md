@@ -379,9 +379,11 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_budget_engaged` | `src/mesh/path_events.rs` |
 | `mesh_budget_lifted` | `src/mesh/path_events.rs` |
 | `mesh_bulk_agreed` | `src/mesh/node.rs` |
+| `mesh_bulk_alive` | `src/mesh/node.rs` |
 | `mesh_bulk_declined` | `src/mesh/node.rs` |
 | `mesh_bulk_declined_shaped_only` | `src/mesh/node.rs` |
 | `mesh_bulk_dial_started` | `src/mesh/node.rs` |
+| `mesh_bulk_given_back` | `src/mesh/node.rs` |
 | `mesh_bulk_not_offering` | `src/mesh/node.rs` |
 | `mesh_bulk_probe_failed` | `src/mesh/node.rs` |
 | `mesh_bulk_refused_shaped_only` | `src/mesh/node.rs` |
@@ -403,6 +405,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_chunk_wait_manifest` | `src/mesh/wire/blob.rs` |
 | `mesh_code_dial_no_destination` | `src/mesh/wire/anchor.rs` |
 | `mesh_code_dial_route_contested` | `src/mesh/wire/anchor.rs` |
+| `mesh_code_dial_taken_over` | `src/mesh/node/fold.rs` |
 | `mesh_code_dial_too_many` | `src/mesh/wire/anchor.rs` |
 | `mesh_code_dial_waiting_hints` | `src/mesh/wire/anchor.rs` |
 | `mesh_code_dial_waiting_route` | `src/mesh/wire/anchor.rs` |
@@ -806,6 +809,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_request_orphan_replaced` | `src/mesh/request.rs` |
 | `mesh_request_orphaned` | `src/mesh/request.rs` |
 | `mesh_request_other_recipient` | `src/mesh/node.rs` |
+| `mesh_request_own_proof_refused` | `src/mesh/node.rs` |
 | `mesh_request_owner_rows_key_pending` | `src/mesh/request.rs` |
 | `mesh_request_owner_rows_pending_full` | `src/mesh/request.rs` |
 | `mesh_request_owner_rows_rate_key` | `src/mesh/request.rs` |
@@ -1168,4 +1172,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1159 tokens.
+1163 tokens.

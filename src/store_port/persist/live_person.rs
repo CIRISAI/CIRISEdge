@@ -982,6 +982,55 @@ async fn persist_adapter_a_link_asked_for_during_a_code_dial_does_not_end_it() {
     assert!(missed.is_empty(), "after {missed:?} ms");
 }
 
+/// The link of a code dial closes before its handshake is through: another to that node stands
+/// already, or comes up a moment later.
+///
+/// Would catch: a code dial that goes on only where its own link was keyed and another stood
+/// the moment it closed. So it was on a slow device that dialled in the same moment as the far
+/// end: the far end closed one of the two links, nobody asked for the person any more, and the
+/// two never found each other (#1281).
+#[tokio::test]
+async fn persist_adapter_a_code_dial_that_loses_its_link_goes_on_over_the_one_that_stays() {
+    for (n, stands) in [(0u8, true), (1, false)] {
+        let net = crate::mesh::link::mem::MemNet::new(0x5e60 + u64::from(n));
+        let p = real_node_as(0xd8 + 4 * n, "user").await;
+        let u = real_node_as(0xd9 + 4 * n, "user").await;
+        let (a, b) = (real_node(0xda + 4 * n).await, real_node(0xdb + 4 * n).await);
+        for (of, at) in [(&p, &a), (&u, &b)] {
+            keep(&at.store, &of.record).await;
+            bind_at(&at.store, of, at, &BindingScope::SelfScope).await;
+        }
+        let ma = on_the_net(&net, &a, true, vec![]).await;
+        let first = if stands { vec![a.dest] } else { vec![] };
+        let mb = on_the_net(&net, &b, true, first).await;
+        let ka = PeerRef::new(&a.key);
+        if stands {
+            assert!(within(30, async || mb.knows_peer(&ka)).await, "linked");
+        }
+        let knows = async |at: &RealNode, node: &RealNode| {
+            let dir = at.store.engine.federation_directory();
+            let heads = ciris_persist::ask::seats::owner_heads(dir.as_ref(), &node.key).await;
+            heads.is_ok_and(|h| h.head.is_some())
+        };
+        let code = user_code_of(&p, &a);
+        mb.dial_contact_code(&code).await.expect("dialled");
+        net.close_newest(b.dest, a.dest);
+        let both = within(30, async || {
+            let _ = mb.want_peer(&ka).await;
+            knows(&b, &a).await && knows(&a, &b).await
+        });
+        let both = both.await;
+        let counts = mb.metrics_totals();
+        assert!(
+            both,
+            "stands {stands}: {:?} {counts:?}",
+            ma.metrics_totals()
+        );
+        let over = counts.contains_key("mesh_code_dial_taken_over");
+        assert!(over, "stands {stands}: {counts:?}");
+    }
+}
+
 /// Would catch a one-sided add the dialled node cannot place (#1104): the
 /// owner rows a dialling, unannounced node sends of itself are kept on the
 /// dialled node for THAT node only, so its person answers for it there; the

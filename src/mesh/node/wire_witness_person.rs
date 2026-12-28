@@ -530,8 +530,9 @@ async fn node_a_500_signer_row_arrives_whole_over_three_answers() {
     assert_eq!(ids.len(), 503);
     let wants = total(&w.ma, "mesh_want_ids_sent");
     let r = w.ma.fetch_person(w.b.dest, &w.b.kid, &who).await.unwrap();
+    // The ordinary exchange runs beside it, and may have brought some before they are asked for.
     let (pages, offered, held, complete) = fetched(&r);
-    assert!(complete && held == 0 && offered == 503, "{r:?}");
+    assert!(complete && offered + held == 503, "{r:?}");
     assert!(
         pages >= 4,
         "three chunks of the big row and the others: {r:?}"

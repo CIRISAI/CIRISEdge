@@ -27,10 +27,20 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 - **The next key of a call waits for no other room** (#1278): each room of a node is read to its end before the next
   one, the one with the latest call first. For each Commit of a call the log says how long it was listed, how long
   the round took and how long after the one before it began ("mls: a call's Commit is applied").
-- **A request for another recipient ends at once** (#1279). Where the node on the link is not the one the caller
-  names, the far end refuses the proof and says nothing, and the request was asked again until its deadline.
-  `MeshError::OtherRecipient`, `mesh_request_other_recipient`. A proof that is refused is counted by the kind of its
-  request too, such as `mesh_request_bad_proof_person_rows`.
+- **A bulk link that comes or goes costs no walk** (#1060, #1093). The transport closed each bulk link nothing was
+  said on for a quarter of an hour, the node dialled it again at once, and both times every session with every peer
+  went back to the start of its feed: work that grew with the square of the peers. Only the session with that one
+  peer reads again now, and only where the link is not back within ten seconds. And something is said on a bulk link
+  every five minutes, so that it stays. Counters: `mesh_bulk_given_back`, `mesh_bulk_alive`.
+- **Two who add each other at once find each other on slow devices too** (#1281). Where both dial, the far end keeps
+  one of the two links. A contact code's dial that lost its own before the handshake was through was given up, and
+  nobody asked for the person any more: one run in sixteen on two busy cores. It goes on over the link that stands
+  now, or over the next that comes up. Counter: `mesh_code_dial_taken_over`.
+- **A request that nobody can answer says why** (#1279). The far end tells nothing of a proof it refuses. Now it logs
+  its reason and the kind of the request, and counts by kind, such as `mesh_request_bad_proof_person_rows`. A node
+  checks its own proof before it sends one, and warns when that does not hold (`mesh_request_own_proof_refused`).
+  A request for another node than the one on the link ends at once: `MeshError::OtherRecipient`,
+  `mesh_request_other_recipient`.
 - **An app whose camera is off hears again that there is no limit**, where there was none before, after 30 s with
   room. It was told 150 kbit/s for the rest of the call.
 

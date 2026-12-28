@@ -255,6 +255,7 @@ pub struct MemStore {
     get_delay_ms: std::sync::atomic::AtomicU64,
     /// Feed reads running now, and the most seen at once.
     feed_reads: std::sync::atomic::AtomicU64,
+    feed_reads_all: std::sync::atomic::AtomicU64,
     feed_reads_max: std::sync::atomic::AtomicU64,
     rule: IdRule,
     inner: Mutex<Inner>,
@@ -644,6 +645,12 @@ impl MemStore {
             .store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Every feed read so far (`since`, `since_class`): one page each.
+    pub fn feed_reads(&self) -> u64 {
+        self.feed_reads_all
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The most feed reads (`since`, `since_class`) seen running at once.
     pub fn max_concurrent_feed_reads(&self) -> u64 {
         self.feed_reads_max
@@ -653,6 +660,7 @@ impl MemStore {
     /// Wait out the feed delay, counting this read among those running.
     async fn feed_read_waits(&self) {
         use std::sync::atomic::Ordering::Relaxed;
+        self.feed_reads_all.fetch_add(1, Relaxed);
         let now = self.feed_reads.fetch_add(1, Relaxed) + 1;
         self.feed_reads_max.fetch_max(now, Relaxed);
         let delay = self.feed_delay_ms.load(Relaxed);
@@ -674,6 +682,7 @@ impl MemStore {
             feed_delay_ms: std::sync::atomic::AtomicU64::new(0),
             get_delay_ms: std::sync::atomic::AtomicU64::new(0),
             feed_reads: std::sync::atomic::AtomicU64::new(0),
+            feed_reads_all: std::sync::atomic::AtomicU64::new(0),
             feed_reads_max: std::sync::atomic::AtomicU64::new(0),
             rule,
             person: Mutex::new(PersonScript::default()),

@@ -57,6 +57,8 @@ use crate::mesh::wire::pairing::{PairingBook, PairingError, PairingEvent};
 /// Count: a closed link's peer carries on on another live link (the survivor
 /// of a fold). Handles naming the closed link now name the live one.
 pub const TOKEN_SUPERSEDED: &str = "mesh_link_superseded";
+/// Count: a code dial had lost its link before another to the peer stood, and goes on here.
+pub const TOKEN_CODE_DIAL_TAKEN_OVER: &str = "mesh_code_dial_taken_over";
 /// Count: a request this node sent was signed again for the live link to its
 /// destination, because the link it went out on closed before its answer.
 pub const TOKEN_REISSUED: &str = "mesh_request_reissued";
@@ -261,6 +263,34 @@ pub(super) fn carry_on(sh: &Arc<Shared>, link: LinkHandle, id: [u8; 16]) {
     spawn_reissue(sh, link, None, mine);
 }
 
+/// A code dial of `peer`'s that lost its own link goes on over `link`, which stands.
+fn code_dial_goes_on(sh: &Arc<Shared>, link: LinkHandle, peer: &PeerRef) {
+    if sh.anchors.take_over(link, peer) {
+        sh.rec.count(TOKEN_CODE_DIAL_TAKEN_OVER, Scope::Link(link));
+        sh.spawn(super::code_owner_rows(Arc::clone(sh), link));
+    }
+}
+
+/// A link this node dialled to `destination` closed before it was keyed. Where another
+/// stands there, a code dial goes on over it.
+pub(super) fn dial_lost(sh: &Arc<Shared>, destination: [u8; 16]) {
+    let stands = {
+        let g = sh.lock();
+        let to = g
+            .links
+            .iter()
+            .filter(|(_, i)| i.plane == 0 && i.destination == Some(destination));
+        to.filter_map(|(h, i)| match &i.state {
+            LinkState::Attributed { peer } => Some((*h, peer.clone())),
+            _ => None,
+        })
+        .min_by_key(|(h, _)| h.0)
+    };
+    if let Some((link, peer)) = stands {
+        code_dial_goes_on(sh, link, &peer);
+    }
+}
+
 /// `link` is attributed to `peer` (at `destination`, where known): every
 /// request this node sent that waits on a link now closed, to that
 /// destination or that peer, is proven again here. A plain drop (no other
@@ -272,6 +302,7 @@ pub(super) fn link_up(
     peer: &PeerRef,
     destination: Option<[u8; 16]>,
 ) {
+    code_dial_goes_on(sh, link, peer);
     let waiting: Vec<([u8; 16], Asked)> = {
         let g = sh.lock();
         g.asked

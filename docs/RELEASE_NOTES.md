@@ -18,6 +18,13 @@ it is in persist v63.8.0 and CIRISServer (CIRISAgent#840).
 - A line has no room for every voice. All get a little thinner, and nobody is lost, also where a voice comes over
   two such lines (#1271).
 
+**Less work for whoever knows many.** Each quarter of an hour every connected device made its node go through all it
+has from the front, once for each other device it was connected to. Seats with many devices felt it as bursts of load.
+That is gone (#1060).
+
+**Adding each other works on slow devices too.** Where both did it in the same moment, and one device was busy, now
+and then neither saw the other's request (#1281).
+
 **Strangers do not end a call.** Whoever sends a relay more than it can deal with, or the node that is called, no
 longer holds up the calls that go through it. That comes with leviculum v0.36.0+ciris.3; take it on relays first.
 
