@@ -1,0 +1,87 @@
+name: fork lint
+
+# Fork only, by hand: ci.yml's lint and cargo deny jobs on any commit, since
+# ci.yml itself runs only for main. The commands are ci.yml's; keep them the
+# same. Every step runs even after a failure, so one run shows everything.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit to check (empty = the ref the run is started on)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-lint-${{ inputs.ref || github.sha }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  lint:
+    name: clippy + fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - name: install libsqlite3-dev (sqlite build dep)
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@1.97.0
+        id: toolchain
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: cargo fmt --check
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo clippy --all-targets --features "transport-reticulum mesh-harness test-anchor" -- -D warnings
+      - name: cargo clippy (default features)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo clippy --all-targets -- -D warnings
+      - name: cargo clippy (no features)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - name: cargo clippy (transport-reticulum, no rooms-mls)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo clippy --all-targets --no-default-features --features transport-reticulum -- -D warnings
+      - name: cargo clippy (three features, no rooms-mls)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo clippy --all-targets --no-default-features --features "transport-reticulum mesh-harness test-anchor" -- -D warnings
+      - name: cargo doc (warnings are errors)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --features "transport-reticulum mesh-harness test-anchor"
+      - name: cargo doc (no rooms-mls, warnings are errors)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --no-default-features --features "transport-reticulum mesh-harness test-anchor"
+      - name: the token list matches the source
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: python3 -I tools/token_list.py check
+
+  license-audit:
+    name: cargo deny (license + advisories)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: taiki-e/install-action@cargo-deny
+      - run: cargo deny --log-level warn --all-features check advisories licenses sources
