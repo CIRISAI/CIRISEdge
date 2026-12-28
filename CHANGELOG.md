@@ -7,6 +7,15 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 **Back up the store before the first start:** persist v63.8.0 changes it at the first open (V318, V319), and 47.10.1
 and older do not open it after that.
 
+### Security
+- **A node gives only what came to it with a row, and to whom that row may go** (persist v63.8.0). Whoever holds a
+  signed row reads the digests of its words and files off it, and a node took them at their word in any other row
+  that states them. Somebody with a changed app, who shared a room or a contact with a node, could have it give them
+  other people's words and files, or delete them there. The words of a private room came sealed. Every version since
+  47.0.1 is affected: update every node. In Edge a question about a file's bytes names the row it is about
+  (`StorePort::has_blobs`, `may_offer_blob` and `may_receive_blob` take it), and only that row answers.
+- **A room's key is not used again once it went to somebody who has no place in the room** (persist v63.8.0).
+
 ### Fixed
 - **Where a line does not carry every voice, no speaker is lost for the others** (#1271). What did not fit was
   taken from whoever spoke last in the common beat of 20 ms: a listener had one voice at half for half a minute,
@@ -65,8 +74,8 @@ and older do not open it after that.
   room. It was told 150 kbit/s for the rest of the call.
 
 ### Changed
-- **persist v63.8.0, with all of v63.7.0, and Kernel 0.12.3.** Pinned by commit until persist is tagged. A device
-  whose branch of a room's keys lost is started again once another person of the room followed the other one.
+- **persist v63.8.0, with all of v63.7.0, and Kernel 0.12.3.** A device whose branch of a room's keys
+  lost is started again once another person of the room followed the other one.
 - **leviculum v0.36.0+ciris.4**, caught up with upstream. A call goes on while strangers flood a relay or the node
   that is called, over UDP too, and whoever has no business with a node does not fill its table of links. What one
   neighbour may send has a limit, and an address that floods a server is blocked for 10 minutes at first and an hour
