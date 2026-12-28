@@ -4,6 +4,11 @@
 //!
 //! Real stores, so real time: the limit is well under the two minutes a want
 //! held at the wrong holder took.
+//!
+//! With `CIRIS_EDGE_STORE_TIMES` set, each test also prints how long the
+//! store took for every call the wire made (see `store_time_tests.rs`), and leaves
+//! out its own once-a-second questions of the store, so that every reading
+//! counted is the wire's.
 
 use super::*;
 use crate::store_port::persist::live_two_devices::{Kept, Poster, TwoDevices, NAMES};
@@ -129,6 +134,7 @@ async fn unopened(
     order: Order,
     seed: u64,
     set_up: &tokio::sync::Barrier,
+    times: Option<&Arc<store_time_tests::Times>>,
 ) -> Vec<(&'static str, Option<u64>, String)> {
     let f = Arc::new(Box::pin(TwoDevices::new(0x70, len, kept, poster)).await);
     let peers = f.peers();
@@ -137,7 +143,14 @@ async fn unopened(
     let run = format!("{kept:?} {poster:?} {order:?} seed {seed}");
     let nodes = [0u8, 1, 2].map(|n| {
         let at = usize::from(n);
-        let s: Arc<dyn StorePort> = f.store(at).clone();
+        let real: Arc<dyn StorePort> = f.store(at).clone();
+        let s: Arc<dyn StorePort> = match times {
+            Some(times) => Arc::new(store_time_tests::Timed {
+                inner: real,
+                times: Arc::clone(times),
+            }),
+            None => real,
+        };
         let cfg = BlobWireConfig {
             owed_scan_every_ms: 2_000,
             seed: seed * 3 + u64::from(n),
@@ -202,7 +215,7 @@ async fn unopened(
             }
             // Told when it changes, looked at once a second: what is held, who
             // is listed, whom the gate would let this node ask.
-            if turn % 5 != 0 {
+            if turn % 5 != 0 || times.is_some() {
                 continue;
             }
             let now = format!(
@@ -224,7 +237,18 @@ async fn unopened(
 /// Four runs, their ties drawn from four seeds: the file reaches both others.
 async fn reaches_both(len: usize, kept: Kept, poster: Poster, order: Order) {
     let set_up = tokio::sync::Barrier::new(4);
-    let runs = (1..=4).map(|seed| Box::pin(unopened(len, kept, poster, order, seed, &set_up)));
+    let times = store_time_tests::asked().then(Arc::<store_time_tests::Times>::default);
+    let runs = (1..=4).map(|seed| {
+        Box::pin(unopened(
+            len,
+            kept,
+            poster,
+            order,
+            seed,
+            &set_up,
+            times.as_ref(),
+        ))
+    });
     let mut missing = Vec::new();
     for (seed, run) in (1..).zip(futures::future::join_all(runs).await) {
         for (who, took, counts) in run {
@@ -233,6 +257,9 @@ async fn reaches_both(len: usize, kept: Kept, poster: Poster, order: Order) {
                 missing.push((seed, who));
             }
         }
+    }
+    if let Some(times) = &times {
+        times.print(&format!("{kept:?} {poster:?} {order:?}"));
     }
     assert!(missing.is_empty(), "never whole at: {missing:?}");
 }
