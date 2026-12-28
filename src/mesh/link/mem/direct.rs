@@ -99,6 +99,8 @@ pub(super) struct DirectState {
     path_changed: HashMap<Dest, u64>,
     /// Links whose path is gone: what is sent on them is lost.
     dark: HashSet<Key>,
+    /// Pairs whose direct path is gone and nobody knows yet.
+    unnoticed: HashSet<(Dest, Dest)>,
 }
 
 /// A punched path is gone: the links that were dialled over it go dark.
@@ -163,7 +165,30 @@ impl DirectState {
             .filter(|p| p.moved.is_some())
         {
             p.born.extend([a, b]);
+            if self.unnoticed.contains(&pair(a.0, b.0)) {
+                self.dark.extend([a, b]);
+            }
         }
+    }
+
+    /// The direct path of the pair is gone, and neither end is told.
+    pub(super) fn lose(&mut self, a: Dest, b: Dest) {
+        if let Some(p) = self.pairs.get(&pair(a, b)).filter(|p| p.moved.is_some()) {
+            self.dark.extend(p.born.iter());
+            self.unnoticed.insert(pair(a, b));
+        }
+    }
+
+    /// Whether a message on `k` goes out over a path that is gone and will be missed: it is
+    /// the link that was moved there.
+    pub(super) fn will_notice(&self, k: Key, peer: Dest) -> bool {
+        let key = pair(k.0, peer);
+        self.unnoticed.contains(&key)
+            && self
+                .pairs
+                .get(&key)
+                .and_then(|p| p.moved)
+                .is_some_and(|(x, y)| x == k || y == k)
     }
 
     /// A link closed. The punched path is the moved link's: it goes with it.
@@ -362,6 +387,7 @@ pub(super) fn retire(shared: &Shared, me: Key) -> Result<(), LinkError> {
     let peer = peer_of(shared, me).ok_or(LinkError::Closed)?;
     let ends = {
         let mut d = lock(&shared.direct);
+        d.unnoticed.remove(&pair(me.0, peer.0));
         let DirectState { pairs, dark, .. } = &mut *d;
         pairs
             .get_mut(&pair(me.0, peer.0))

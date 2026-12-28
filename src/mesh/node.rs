@@ -3671,12 +3671,83 @@ fn media_path_moved(sh: &Arc<Shared>, link: LinkHandle, path: PathKind) {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if path == PathKind::Direct {
             st.direct.insert(link, dest);
-        } else {
-            st.direct.remove(&link);
+        } else if st.direct.remove(&link).is_some() && st.dialling.remove(&dest).is_some() {
+            // It went out over the path that is gone, and nobody hears it there: the next
+            // goes the way that is left, at once.
+            sh.rec.count(TOKEN_MEDIA_DIAL_PATH_GONE, Scope::Node);
         }
         st.moves.remove(&dest);
     }
     sh.media_wake.notify_one();
+}
+
+/// A call's link on a direct path has gone silent, and the peer was asked for life.
+pub const TOKEN_MEDIA_PATH_ASKED: &str = "mesh_media_path_asked";
+/// A call's dial was given up with the direct path it went out over.
+pub const TOKEN_MEDIA_DIAL_PATH_GONE: &str = "mesh_media_dial_path_gone";
+
+/// Say something on the link between the two nodes that the far end's transport confirms. A
+/// punched path that is gone shows by that in a second or two, and the link goes back to the
+/// relay; by silence alone it shows after fifteen (#1276). The frame says nothing: it is a
+/// `Miss` of no statement, which every version takes.
+fn ask_for_life(sh: &Shared, dest: [u8; 16]) {
+    let between: Vec<_> = sh
+        .lock()
+        .links
+        .values()
+        .filter(|i| {
+            i.plane == 0
+                && i.destination == Some(dest)
+                && matches!(i.state, LinkState::Attributed { .. })
+        })
+        .map(|i| i.out.clone())
+        .collect();
+    for out in between {
+        let _ = out.try_send(Frame::Miss {
+            ids: Vec::new(),
+            retry_after_ms: 0,
+        });
+    }
+    sh.rec.count(TOKEN_MEDIA_PATH_ASKED, Scope::Node);
+}
+
+/// How often a call's link is looked at for life.
+const MEDIA_HUSH_LOOK: Duration = Duration::from_millis(500);
+/// How long nothing comes in on one that travels a direct path until the peer is asked, and
+/// asked again.
+const MEDIA_HUSH: Duration = Duration::from_millis(1_500);
+
+/// Whether anything comes in on a call's link.
+struct Hush {
+    heard: u64,
+    since: tokio::time::Instant,
+    next: tokio::time::Instant,
+}
+
+impl Hush {
+    fn new() -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            heard: 0,
+            since: now,
+            next: now + MEDIA_HUSH_LOOK,
+        }
+    }
+
+    /// One look: whether it has been silent for so long that the peer is to be asked.
+    fn look(&mut self, port: Option<&MediaPort>) -> bool {
+        let now = tokio::time::Instant::now();
+        self.next = now + MEDIA_HUSH_LOOK;
+        let heard = port.map_or(0, |p| p.counters().delivered);
+        if heard != self.heard {
+            (self.heard, self.since) = (heard, now);
+        }
+        let ask = now.duration_since(self.since) >= MEDIA_HUSH;
+        if ask {
+            self.since = now;
+        }
+        ask
+    }
 }
 
 /// An identity link kept for a call to a peer that cannot open a media link.
@@ -4157,7 +4228,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(d, PLANE_MEDIA);
                 sh2.rec.count("mesh_media_dial_started", Scope::Node);
-                if dial_keyed(&sh2, d).await.is_err() {
+                if dial_keyed(&sh2, d).await.is_err() && still_dialling(&sh2, d, now) {
                     sh2.planes
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4210,7 +4281,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(d, PLANE_MEDIA);
                 sh2.rec.count("mesh_bulk_dial_started", Scope::Node);
-                if dial_keyed(&sh2, d).await.is_err() {
+                if dial_keyed(&sh2, d).await.is_err() && still_dialling(&sh2, d, now) {
                     sh2.planes
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4968,6 +5039,16 @@ fn media_standing_wait(sh: &Arc<Shared>, dest: [u8; 16]) {
     }
 }
 
+/// Whether the dial to `dest` that began at `began` is the one that counts: not one that was
+/// given up for a newer one, whose end says nothing of the peer.
+fn still_dialling(sh: &Shared, dest: [u8; 16], began: tokio::time::Instant) -> bool {
+    let st = sh
+        .media_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    st.dialling.get(&dest).is_none_or(|t| *t == began)
+}
+
 /// A media dial failed, or its link closed before it was attributed. A peer
 /// that fails twice in a row is taken not to open media links for a while
 /// ([`MediaState::bar`]: 10 s the first time, doubling to 10 min), and a call
@@ -5275,6 +5356,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
     let mut agreed_open = true;
     let mut moved_rx = sh.media_moved.subscribe();
     let mut leaving: Option<Leaving> = None;
+    let mut hush = Hush::new();
     let port = media.as_ref().map(|m| m.port.clone());
     let mut cur = current;
     loop {
@@ -5435,6 +5517,13 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
             () = Leaving::due(leaving.as_ref()) => {
                 leaving = leaving.take().and_then(|l| l.look(&sh, link, initiator, port.as_ref()));
             }
+            () = tokio::time::sleep_until(hush.next), if attributed && leaving.is_none() => {
+                if let (true, Some(d)) = (hush.look(port.as_ref()), destination) {
+                    if sh.layer.path_of(link, d) == PathKind::Direct {
+                        ask_for_life(&sh, d);
+                    }
+                }
+            }
             r = state.changed(), if state_open => {
                 if r.is_err() {
                     state_open = false;
@@ -5525,6 +5614,15 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
     }
     if let Some(c) = sh.call.get() {
         c.on_link_closed(link);
+    }
+    // The next one is dialled over the direct path again: is it still there?
+    let over = destination.filter(|d| {
+        let st = sh.media_state.lock();
+        let st = st.unwrap_or_else(std::sync::PoisonError::into_inner);
+        attributed && other.is_none() && st.is_direct(d)
+    });
+    if let Some(d) = over {
+        ask_for_life(&sh, d);
     }
     // A dial this end made counts as failed when the link ended before it
     // was attributed, or soon after (a peer that refuses a bulk link at open

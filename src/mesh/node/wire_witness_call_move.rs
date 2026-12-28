@@ -217,6 +217,49 @@ async fn node_a_call_on_the_direct_path_is_back_on_the_relay_when_that_path_is_l
     stop(c).await;
 }
 
+/// The direct path is gone and nothing says so, as where a device at the other end changed
+/// its network: whichever end dialled, the call is back on the relay within five seconds.
+///
+/// Would catch: one that waits until the silence between the two nodes is long enough to give
+/// the path up, and dials over it meanwhile (#1276: 22 and 24 seconds on real devices).
+#[tokio::test(start_paused = true)]
+async fn node_a_call_is_back_soon_when_nobody_says_that_the_direct_path_is_gone() {
+    // The call's link is still up, or is closed and dialled again over the path that is gone.
+    for (dialler, closed) in [(0usize, false), (1, false), (0, true), (1, true)] {
+        let (c, streams) = relayed_call(dialler).await;
+        standing(&c, &MayShow::Yes);
+        let got = talk_both(&c, streams, 10, "up", || {}).await;
+        assert_eq!(leg_paths(&c), [LegPath::Direct, LegPath::Direct]);
+        assert!(got.iter().all(|v| v.len() == 500));
+        // Once by each in the two seconds of quiet at the end, and never while they talk.
+        assert!(both(&c, "mesh_media_path_asked") <= 2);
+        for (i, p) in c.people.iter().enumerate() {
+            let not_yet = MayShow::Waiting(WaitKind::Other(Arc::from("not yet")));
+            let q = c.people[1 - i].s.me.clone();
+            p.s.store.set_may_show(q, not_yet);
+        }
+        let (a, b) = (c.people[0].s.dest, c.people[1].s.dest);
+        c.net.direct_lost_unnoticed(a, b);
+        if closed {
+            c.net.close_newest(a, b);
+        }
+        let got = talk_both(&c, streams, 20, "down", || {}).await;
+        for (i, v) in got.iter().enumerate() {
+            let first = v.first().copied().unwrap_or(u32::MAX);
+            println!(
+                "dialler {dialler}, closed {closed}: {i} silent for {} ms",
+                u64::from(first) * 20
+            );
+            assert!(first <= 250, "{i} hears again from frame {first}");
+            assert_eq!(*v, (first..1_000).collect::<Vec<u32>>(), "{i}");
+        }
+        assert_eq!(leg_paths(&c), [LegPath::Forwarded { hops: 2 }; 2]);
+        let gone = both(&c, "mesh_media_dial_path_gone");
+        assert_eq!(gone > 0, closed, "{gone} dials given up with their path");
+        stop(c).await;
+    }
+}
+
 /// Would catch a move that takes the call down with it when the newer link is
 /// closed at once (the peer refuses it, or the punched path drops it): the call
 /// goes on over the link it had, and the tries slow down.
