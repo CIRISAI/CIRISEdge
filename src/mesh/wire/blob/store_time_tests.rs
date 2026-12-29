@@ -257,14 +257,15 @@ impl StorePort for Timed {
     async fn may_offer_blob(
         &self,
         peer: &PeerRef,
+        row: &RowId,
         id: &BlobId,
         link: &BlobLink,
         bytes_held: bool,
     ) -> Result<BlobVerdict, PortError> {
         self.asked(
             "may_offer_blob",
-            format!("{peer:?} {id:?} {link:?} {bytes_held}"),
-            self.inner.may_offer_blob(peer, id, link, bytes_held),
+            format!("{peer:?} {row:?} {id:?} {link:?} {bytes_held}"),
+            self.inner.may_offer_blob(peer, row, id, link, bytes_held),
         )
         .await
     }
@@ -272,13 +273,14 @@ impl StorePort for Timed {
     async fn may_receive_blob(
         &self,
         from: &PeerRef,
+        row: &RowId,
         id: &BlobId,
         link: &BlobLink,
     ) -> Result<BlobVerdict, PortError> {
         self.asked(
             "may_receive_blob",
-            format!("{from:?} {id:?} {link:?}"),
-            self.inner.may_receive_blob(from, id, link),
+            format!("{from:?} {row:?} {id:?} {link:?}"),
+            self.inner.may_receive_blob(from, row, id, link),
         )
         .await
     }

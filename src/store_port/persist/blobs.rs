@@ -936,13 +936,17 @@ impl PersistStore {
     pub(super) async fn may_offer_blob_impl(
         &self,
         peer: &PeerRef,
+        row: &RowId,
         id: &BlobId,
         link: &BlobLink,
         bytes_held: bool,
     ) -> Result<BlobVerdict, PortError> {
-        if let Some(place) = self.chunk_place(id).await? {
+        // A chunked file is judged by its own stream, the one `row` names.
+        // Which other files name the same chunk is not asked: the first of
+        // them was judged here before, in place of the row asked for.
+        if let Some((_, sid)) = self.chunked_row(row).await? {
             return self
-                .chunk_gate(peer, place, id, link, Some(bytes_held))
+                .chunk_gate(peer, (row, &sid), id, link, Some(bytes_held))
                 .await;
         }
         let me = self.own_key().await?;
@@ -964,11 +968,12 @@ impl PersistStore {
     pub(super) async fn may_receive_blob_impl(
         &self,
         from: &PeerRef,
+        row: &RowId,
         id: &BlobId,
         link: &BlobLink,
     ) -> Result<BlobVerdict, PortError> {
-        if let Some(place) = self.chunk_place(id).await? {
-            return self.chunk_gate(from, place, id, link, None).await;
+        if let Some((_, sid)) = self.chunked_row(row).await? {
+            return self.chunk_gate(from, (row, &sid), id, link, None).await;
         }
         let me = self.own_key().await?;
         let from_key = from.0.to_string();

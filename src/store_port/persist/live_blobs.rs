@@ -753,14 +753,14 @@ async fn persist_adapter_a_blob_moves_only_between_receipt_holders() {
 
     // A holds the bytes and the row but has signed no receipt: it waits.
     assert_eq!(
-        a.may_offer_blob(&me, &id, &link(20_000), true)
+        a.may_offer_blob(&me, &row, &id, &link(20_000), true)
             .await
             .unwrap(),
         BlobVerdict::Wait(BlobWait::OwnReceiptPending)
     );
     // The bytes are not held: refused by name, before the receipt is read.
     assert_eq!(
-        a.may_offer_blob(&me, &id, &link(20_000), false)
+        a.may_offer_blob(&me, &row, &id, &link(20_000), false)
             .await
             .unwrap(),
         BlobVerdict::Refuse(RefusalName::new(
@@ -783,7 +783,7 @@ async fn persist_adapter_a_blob_moves_only_between_receipt_holders() {
         "{put:?}"
     );
     assert_eq!(
-        a.may_offer_blob(&me, &id, &link(20_000), true)
+        a.may_offer_blob(&me, &row, &id, &link(20_000), true)
             .await
             .unwrap(),
         BlobVerdict::Go
@@ -816,18 +816,24 @@ async fn persist_adapter_a_blob_moves_only_between_receipt_holders() {
         }
     }
     assert_eq!(
-        b.may_receive_blob(&me, &id, &link(20_000)).await.unwrap(),
+        b.may_receive_blob(&me, &row, &id, &link(20_000))
+            .await
+            .unwrap(),
         BlobVerdict::Refuse(RefusalName::new(BLOB_WORD_SENDER_NO_RECEIPT))
     );
     // The receipt reaches B: the blob may be taken.
     copy_rows(a, b, &me).await;
     assert_eq!(
-        b.may_receive_blob(&me, &id, &link(20_000)).await.unwrap(),
+        b.may_receive_blob(&me, &row, &id, &link(20_000))
+            .await
+            .unwrap(),
         BlobVerdict::Go
     );
     // The size is the file's: a link that states 16,384 is a file with no blob.
     assert_eq!(
-        b.may_receive_blob(&me, &id, &link(16_384)).await.unwrap(),
+        b.may_receive_blob(&me, &row, &id, &link(16_384))
+            .await
+            .unwrap(),
         BlobVerdict::Refuse(RefusalName::new(BLOB_WORD_BYTES_IN_ROW))
     );
     // A shaped link refuses the bytes of a large file by the plane's word.
@@ -836,7 +842,7 @@ async fn persist_adapter_a_blob_moves_only_between_receipt_holders() {
         whole_size: 20_000,
     };
     assert_eq!(
-        b.may_receive_blob(&me, &id, &shaped).await.unwrap(),
+        b.may_receive_blob(&me, &row, &id, &shaped).await.unwrap(),
         BlobVerdict::Refuse(RefusalName::new("too_large"))
     );
 
@@ -855,7 +861,7 @@ async fn persist_adapter_a_blob_moves_only_between_receipt_holders() {
         PutOutcome::Admitted | PutOutcome::AlreadyHeld
     ));
     assert_eq!(
-        b.may_offer_blob(&me, &id, &link(20_000), true)
+        b.may_offer_blob(&me, &row, &id, &link(20_000), true)
             .await
             .unwrap(),
         BlobVerdict::Go
@@ -865,11 +871,13 @@ async fn persist_adapter_a_blob_moves_only_between_receipt_holders() {
     let (c_live, _) = open_composite_pub(0xbb).await;
     let c = &c_live.store;
     assert_eq!(
-        c.may_receive_blob(&me, &id, &link(20_000)).await.unwrap(),
+        c.may_receive_blob(&me, &row, &id, &link(20_000))
+            .await
+            .unwrap(),
         BlobVerdict::Refuse(RefusalName::new(BLOB_WORD_UNSOLICITED))
     );
     assert_eq!(
-        c.may_offer_blob(&me, &id, &link(20_000), true)
+        c.may_offer_blob(&me, &row, &id, &link(20_000), true)
             .await
             .unwrap(),
         BlobVerdict::Refuse(RefusalName::new(BLOB_WORD_NO_FILE_ROW))
@@ -1270,14 +1278,14 @@ async fn persist_adapter_a_private_room_blob_moves_only_between_receipt_holders(
     // its own receipt is past the audience question: the member's node is in
     // the file's audience.)
     let first = a
-        .may_offer_blob(&nb, &id, &link(20_000), true)
+        .may_offer_blob(&nb, &row, &id, &link(20_000), true)
         .await
         .unwrap();
     println!("persist_adapter_private may_offer_blob(A->NB, no receipt) -> {first:?}");
     assert_eq!(first, BlobVerdict::Wait(BlobWait::OwnReceiptPending));
     // The bytes are not held: refused by name, before the receipt is read.
     assert_eq!(
-        a.may_offer_blob(&nb, &id, &link(20_000), false)
+        a.may_offer_blob(&nb, &row, &id, &link(20_000), false)
             .await
             .unwrap(),
         BlobVerdict::Refuse(RefusalName::new(BLOB_WORD_BYTES_NOT_HELD))
@@ -1294,7 +1302,7 @@ async fn persist_adapter_a_private_room_blob_moves_only_between_receipt_holders(
     );
     let receipt_a = host_signs_receipt(&w.na, &w.ra, &w.head_a, &row).await;
     assert_eq!(
-        a.may_offer_blob(&nb, &id, &link(20_000), true)
+        a.may_offer_blob(&nb, &row, &id, &link(20_000), true)
             .await
             .unwrap(),
         BlobVerdict::Go
@@ -1303,18 +1311,24 @@ async fn persist_adapter_a_private_room_blob_moves_only_between_receipt_holders(
     // B holds the file row and not A's receipt: refused.
     deliver(&w.na, &w.nb, &file_id).await;
     assert_eq!(
-        b.may_receive_blob(&na, &id, &link(20_000)).await.unwrap(),
+        b.may_receive_blob(&na, &row, &id, &link(20_000))
+            .await
+            .unwrap(),
         BlobVerdict::Refuse(RefusalName::new(BLOB_WORD_SENDER_NO_RECEIPT))
     );
     // The receipt reaches B: the blob may be taken.
     deliver(&w.na, &w.nb, &receipt_a).await;
     assert_eq!(
-        b.may_receive_blob(&na, &id, &link(20_000)).await.unwrap(),
+        b.may_receive_blob(&na, &row, &id, &link(20_000))
+            .await
+            .unwrap(),
         BlobVerdict::Go
     );
     // The size is the file's: a link that states 16,384 is a file with no blob.
     assert_eq!(
-        b.may_receive_blob(&na, &id, &link(16_384)).await.unwrap(),
+        b.may_receive_blob(&na, &row, &id, &link(16_384))
+            .await
+            .unwrap(),
         BlobVerdict::Refuse(RefusalName::new(BLOB_WORD_BYTES_IN_ROW))
     );
     // A shaped link refuses the bytes of a large file by the plane's word.
@@ -1323,7 +1337,7 @@ async fn persist_adapter_a_private_room_blob_moves_only_between_receipt_holders(
         whole_size: 20_000,
     };
     assert_eq!(
-        b.may_receive_blob(&na, &id, &shaped).await.unwrap(),
+        b.may_receive_blob(&na, &row, &id, &shaped).await.unwrap(),
         BlobVerdict::Refuse(RefusalName::new("too_large"))
     );
 
@@ -1337,14 +1351,14 @@ async fn persist_adapter_a_private_room_blob_moves_only_between_receipt_holders(
         OwnReceipt::ToHost(sha) if sha == id
     ));
     assert_eq!(
-        b.may_offer_blob(&na, &id, &link(20_000), true)
+        b.may_offer_blob(&na, &row, &id, &link(20_000), true)
             .await
             .unwrap(),
         BlobVerdict::Wait(BlobWait::OwnReceiptPending)
     );
     let _ = host_signs_receipt(&w.nb, &w.rb, &w.head_b, &row).await;
     assert_eq!(
-        b.may_offer_blob(&na, &id, &link(20_000), true)
+        b.may_offer_blob(&na, &row, &id, &link(20_000), true)
             .await
             .unwrap(),
         BlobVerdict::Go
@@ -1356,12 +1370,15 @@ async fn persist_adapter_a_private_room_blob_moves_only_between_receipt_holders(
         let _ = s.put(Arc::from(&w.nx.record[..]), None).await;
     }
     let out = a
-        .may_offer_blob(&nx, &id, &link(20_000), true)
+        .may_offer_blob(&nx, &row, &id, &link(20_000), true)
         .await
         .unwrap();
     println!("persist_adapter_private may_offer_blob(A->NX) -> {out:?}");
     assert_eq!(out, BlobVerdict::Refuse(RefusalName::new("not_audience")));
-    let inn = b.may_receive_blob(&nx, &id, &link(20_000)).await.unwrap();
+    let inn = b
+        .may_receive_blob(&nx, &row, &id, &link(20_000))
+        .await
+        .unwrap();
     println!("persist_adapter_private may_receive_blob(NX->B) -> {inn:?}");
     assert!(matches!(inn, BlobVerdict::Refuse(_)), "{inn:?}");
 }

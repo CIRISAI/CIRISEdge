@@ -263,7 +263,9 @@ impl TwoDevices {
         for (n, peer) in self.peers().iter().enumerate().filter(|(n, _)| *n != at) {
             let mut words = Vec::new();
             for id in &self.blobs {
-                let v = self.stores[at].may_receive_blob(peer, id, &link).await;
+                let v = self.stores[at]
+                    .may_receive_blob(peer, &self.row, id, &link)
+                    .await;
                 words.push(format!("{v:?}"));
             }
             let _ = std::fmt::Write::write_fmt(

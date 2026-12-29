@@ -96,7 +96,7 @@ async fn store_port_live_files_a_restarted_adapter_serves_a_chunked_file_it_hold
     };
     assert_eq!(
         fresh
-            .may_offer_blob(&me, &chunk_ids[0], &link, true)
+            .may_offer_blob(&me, &row, &chunk_ids[0], &link, true)
             .await
             .unwrap(),
         BlobVerdict::Wait(BlobWait::OwnReceiptPending),
@@ -114,7 +114,10 @@ async fn store_port_live_files_a_restarted_adapter_serves_a_chunked_file_it_hold
     sign_here(&fresh, &row, &all).await;
     for id in [&addr, &chunk_ids[0], &chunk_ids[3]] {
         assert_eq!(
-            fresh.may_offer_blob(&me, id, &link, true).await.unwrap(),
+            fresh
+                .may_offer_blob(&me, &row, id, &link, true)
+                .await
+                .unwrap(),
             BlobVerdict::Go
         );
     }
@@ -218,6 +221,110 @@ async fn store_port_live_files_a_sealed_chunked_file_plans_its_plaintext_size() 
     let tail = r.live.store.plan_chunks(&row, 1, 64).await.unwrap();
     assert_eq!(tail.len(), plan.chunks.len() - 1);
     assert_eq!(tail[0], list[1]);
+}
+
+/// Would catch a gate asked for another file than the one named. Two files
+/// in two rooms of one node begin with the same half megabyte, so both name
+/// that chunk, and the node signed its receipts for the first file only. The
+/// chunk is offered under the first row and waits on the node's own receipt
+/// under the second, though it is the same chunk; before, both were judged
+/// under whichever row the store listed first. Once the second file's
+/// receipts are signed it is offered under that row too.
+#[tokio::test]
+async fn store_port_live_files_a_chunk_two_files_name_is_judged_for_the_row_asked() {
+    let (a, b, c) = (
+        real_node(0xf7).await,
+        real_node(0xf8).await,
+        real_node(0xf9).await,
+    );
+    for other in [&b, &c] {
+        for (from, to) in [(&a, other), (other, &a)] {
+            to.store
+                .put(Arc::from(&from.record[..]), None)
+                .await
+                .unwrap();
+        }
+    }
+    let (one, _, head_one) = found_room_with_head(&a, &b).await;
+    let (two, _, head_two) = found_room_with_head(&a, &c).await;
+    assert_ne!(one, two);
+    let pen = pen_of(&a).await;
+    let chunk = 512 * 1024;
+    let bytes_one = file_bytes(2 * chunk + 5, 9);
+    let mut bytes_two = bytes_one[..chunk].to_vec();
+    bytes_two.extend(file_bytes(chunk + 77, 10));
+    let (row_one, sid_one, plan_one) = put_chunked_file(
+        &a.store,
+        &pen,
+        (&one, &head_one.0),
+        &bytes_one,
+        None,
+        b"one",
+    )
+    .await;
+    let (row_two, sid_two, plan_two) = put_chunked_file(
+        &a.store,
+        &pen,
+        (&two, &head_two.0),
+        &bytes_two,
+        None,
+        b"two",
+    )
+    .await;
+    let ids = |p: &ciris_persist::ask::chunks::PlannedFile, sid: &str| {
+        let mut all = vec![stream_blob(sid)];
+        all.extend(p.leaves().into_iter().map(BlobId));
+        all
+    };
+    let (all_one, all_two) = (ids(&plan_one, &sid_one), ids(&plan_two, &sid_two));
+    let shared = all_one[1];
+    assert_eq!(shared, all_two[1], "both files begin with this chunk");
+    assert_ne!(all_one[2], all_two[2]);
+
+    sign_here(&a.store, &row_one, &all_one).await;
+    let me = PeerRef::new(&a.key);
+    let offer = |row: RowId, id: BlobId, size: u64| {
+        let (store, me) = (Arc::clone(&a.store), me.clone());
+        let link = BlobLink {
+            shaped: false,
+            whole_size: size,
+        };
+        async move {
+            store
+                .may_offer_blob(&me, &row, &id, &link, true)
+                .await
+                .unwrap()
+        }
+    };
+    let pending = BlobVerdict::Wait(BlobWait::OwnReceiptPending);
+    assert_eq!(
+        offer(row_one, shared, plan_one.size).await,
+        BlobVerdict::Go,
+        "under the file it signed for"
+    );
+    assert_eq!(
+        offer(row_two, shared, plan_two.size).await,
+        pending,
+        "under the file it did not sign for"
+    );
+    // The manifests, each by its own stream's address.
+    assert_eq!(
+        offer(row_one, all_one[0], plan_one.size).await,
+        BlobVerdict::Go
+    );
+    assert_eq!(offer(row_two, all_two[0], plan_two.size).await, pending);
+    // A chunk of the other file is not offered in this row's name.
+    assert_ne!(
+        offer(row_one, all_two[2], plan_one.size).await,
+        BlobVerdict::Go
+    );
+
+    sign_here(&a.store, &row_two, &all_two).await;
+    assert_eq!(
+        offer(row_two, shared, plan_two.size).await,
+        BlobVerdict::Go,
+        "once it signed for the second file as well"
+    );
 }
 
 /// Would catch a holder list, owed list or "received by" that edge makes up:

@@ -1885,7 +1885,7 @@ async fn receive_gate(
 ) -> Option<AdoptOutcome> {
     let g = blob.gate.as_ref()?;
     match ask_gate(count, || {
-        store.may_receive_blob(&blob.from, &blob.id, &g.link)
+        store.may_receive_blob(&blob.from, &blob.row, &blob.id, &g.link)
     })
     .await
     {
@@ -3962,7 +3962,7 @@ async fn offer_gate(
         shaped,
         whole_size: whole,
     };
-    let v = ask_gate(count, || store.may_offer_blob(peer, id, &link, held)).await;
+    let v = ask_gate(count, || store.may_offer_blob(peer, row, id, &link, held)).await;
     Gated::Ends(match v {
         Ok(v) => match counted(v, count) {
             BlobVerdict::Go => {
@@ -4327,8 +4327,10 @@ async fn run_job(
                         shaped: g.shaped.get(i).copied().unwrap_or(false),
                         whole_size: g.whole,
                     };
-                    let v =
-                        ask_gate(count, || store.may_receive_blob(&it.from, &it.id, &link)).await;
+                    let v = ask_gate(count, || {
+                        store.may_receive_blob(&it.from, &row, &it.id, &link)
+                    })
+                    .await;
                     decided[i] = match v {
                         Ok(v) => match counted(v, count) {
                             BlobVerdict::Go => None,
@@ -4407,7 +4409,9 @@ async fn run_job(
             // itself; a refusal for any ends the pull.
             let mut answer = GateAnswer::default();
             for id in &ids {
-                let word = match ask_gate(count, || store.may_receive_blob(&to, id, &link)).await {
+                let word = match ask_gate(count, || store.may_receive_blob(&to, &row, id, &link))
+                    .await
+                {
                     Ok(BlobVerdict::Go) => {
                         answer.go.insert(*id);
                         continue;
