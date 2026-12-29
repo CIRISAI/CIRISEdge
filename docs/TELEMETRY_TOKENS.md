@@ -856,7 +856,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_row_header_variant` | `src/mesh/replicate.rs` |
 | `mesh_row_held` | `src/mesh/replicate.rs` |
 | `mesh_row_late_accepted` | `src/mesh/replicate.rs` |
+| `mesh_row_name_unchecked` | `src/mesh/driver.rs` |
 | `mesh_row_not_required` | `src/mesh/replicate.rs` |
+| `mesh_row_not_the_statement` | `src/mesh/driver.rs` |
 | `mesh_row_purge_tombstoned_final` | `src/mesh/driver.rs` |
 | `mesh_row_purge_tombstoned_skipped` | `src/mesh/driver.rs` |
 | `mesh_row_received` | `src/mesh/replicate.rs` |
@@ -1239,4 +1241,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1230 tokens.
+1232 tokens.

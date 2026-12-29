@@ -63,6 +63,14 @@ pub const TOKEN_GET_UNAVAILABLE: &str = "mesh_get_unavailable";
 /// Count: the store failed a held check (`id_of` or `has`) on an accord
 /// statement; it went to the door instead of being dropped or waited on.
 pub const TOKEN_ACCORD_CHECK_FAILED: &str = "mesh_driver_accord_check_failed";
+/// Count: a `Row` whose bytes are another statement than the one its frame
+/// names. Refused before the door and before any rule that goes by the id.
+pub const TOKEN_ROW_NOT_THE_STATEMENT: &str = "mesh_row_not_the_statement";
+/// Count: the store could not name a `Row`'s bytes (`id_of` failed). The row
+/// went to the door as one nobody asked for, whatever id its frame names.
+pub const TOKEN_ROW_NAME_UNCHECKED: &str = "mesh_row_name_unchecked";
+/// The refusal a `Row` gets whose bytes are not the statement its frame names.
+pub const ROW_NOT_THE_STATEMENT: &str = "row_not_the_statement";
 /// Count: accord `Row` frames handed to a link as its first frames.
 pub const TOKEN_ACCORD_ROW_SENT: &str = "mesh_accord_row_sent";
 /// Count: accord `Object` frames handed to a link as its first frames.
@@ -1288,6 +1296,39 @@ impl Driver {
                 bytes,
                 wanted,
             } => {
+                // The sender writes the statement id beside the bytes, and
+                // what this node asked for, what it requires and what it books
+                // as arrived all go by that id. The door compares the ROW id
+                // only and keeps the bytes for what they are. So the bytes
+                // are named first: a row that is not the statement its frame
+                // names is refused here, as the door refuses a wrong row id.
+                let named = match s.id_of(&bytes).await {
+                    Ok(Some((is, _))) => Some(is == statement_id),
+                    // Not a statement: the door says so, under its own name.
+                    Ok(None) => None,
+                    // Not waited out (the door call that follows waits for
+                    // the store): the row goes on as one nobody asked for.
+                    Err(_) => {
+                        self.ctx.counters.add(TOKEN_ROW_NAME_UNCHECKED);
+                        None
+                    }
+                };
+                if named == Some(false) {
+                    self.ctx.counters.add(TOKEN_ROW_NOT_THE_STATEMENT);
+                    return Ok(vec![Event::Applied {
+                        statement_id,
+                        outcome: PutOutcome::Refused {
+                            name: crate::store_port::RefusalName::new(ROW_NOT_THE_STATEMENT),
+                            retryable: false,
+                        },
+                    }]);
+                }
+                // Asked for by id: only a row whose bytes were named counts.
+                let offered = named == Some(true)
+                    && self
+                        .asked
+                        .as_ref()
+                        .is_some_and(|b| b.was_offered(&statement_id));
                 // CC 5.2: a row placed for everyone is taken from an
                 // automatic `Have` only when this node requires it or asked
                 // for it. Judged before the door: no verify, no write.
@@ -1303,12 +1344,12 @@ impl Driver {
                     // Asked for by one of this node's own fetches, by id or
                     // by an identity the row names: requested, whichever
                     // session it arrives on.
-                    let asked = self.asked.as_ref().is_some_and(|b| {
-                        b.was_offered(&statement_id)
-                            || facts
+                    let asked = offered
+                        || self.asked.as_ref().is_some_and(|b| {
+                            facts
                                 .as_ref()
                                 .is_some_and(|f| f.names.iter().any(|n| b.asked_about(n)))
-                    });
+                        });
                     if let Some(intake) = self.intake.as_mut() {
                         if asked {
                             intake.requested([statement_id]);
@@ -1337,15 +1378,7 @@ impl Driver {
                         }
                     }
                 }
-                let why = if self
-                    .asked
-                    .as_ref()
-                    .is_some_and(|b| b.was_offered(&statement_id))
-                {
-                    Why::Asked
-                } else {
-                    Why::Offered
-                };
+                let why = if offered { Why::Asked } else { Why::Offered };
                 // Put back by the limit on strangers' rows: the peer offers
                 // it again, and it is wanted again then.
                 let Some(outcome) = self.ctx.apply_counted(&peer, &bytes, row_id, why).await?
@@ -4361,6 +4394,151 @@ mod tests {
         .await;
         assert_eq!(d.ids(), want, "nothing it did not ask for was applied");
         let _ = link.stop.send(true);
+    }
+
+    /// A scripted peer `name` at `d`: what it sends, what `d` answers, and the
+    /// stop of the session.
+    fn scripted(
+        d: &Node,
+        name: &str,
+    ) -> (
+        mpsc::Sender<Frame>,
+        mpsc::Receiver<Frame>,
+        watch::Sender<bool>,
+    ) {
+        let (tx_in, rx_in) = mpsc::channel(8);
+        let (tx_out, rx_out) = mpsc::channel(64);
+        let (stop, stop_rx) = watch::channel(false);
+        tokio::spawn(run_peer(
+            PeerChannels {
+                peer: PeerRef::new(name),
+                frames_in: rx_in,
+                frames_out: tx_out,
+            },
+            Arc::clone(&d.port),
+            d.wake.subscribe(),
+            Arc::clone(&d.wake),
+            Arc::new(SystemClock::new()),
+            DriverConfig {
+                counters: Arc::clone(&d.counters),
+                offers: d.offers.lock().unwrap().clone(),
+                ..dcfg()
+            },
+            None,
+            stop_rx,
+        ));
+        (tx_in, rx_out, stop)
+    }
+
+    fn have(id: StatementId) -> Frame {
+        Frame::Have {
+            entries: vec![crate::mesh::frame::HaveEntry {
+                id: crate::mesh::frame::StatementId(id.0),
+                class: 0,
+            }],
+        }
+    }
+
+    fn row_named(named: StatementId, row: RowId, bytes: &[u8]) -> Frame {
+        Frame::Row {
+            row_id: crate::mesh::frame::RowId(row.0),
+            statement_id: crate::mesh::frame::StatementId(named.0),
+            statement: Arc::from(bytes),
+        }
+    }
+
+    /// The sender writes the statement id beside the bytes. A peer that
+    /// answers the want for X with the bytes of Y, under Y's own row id, has
+    /// the row refused before the door: Y is not kept and X is not booked as
+    /// arrived. Y sent as itself is kept as before.
+    /// Would catch a row kept for what it is while this node books, and
+    /// judges, the statement its frame names.
+    #[tokio::test]
+    async fn a_row_that_is_not_the_statement_its_frame_names_is_refused() {
+        let a = node("urn:a");
+        let (tx, mut rx, stop) = scripted(&a, "urn:b");
+        let (x, y): (&[u8], &[u8]) = (b"row x", b"row y");
+        let (xs, _) = a.mem.ids_for(x).unwrap();
+        let (ys, yr) = a.mem.ids_for(y).unwrap();
+        tx.send(have(xs)).await.unwrap();
+        want_for(&mut rx, xs).await;
+        tx.send(row_named(xs, yr, y)).await.unwrap();
+        until("the row is dealt with", || {
+            a.counters.get(TOKEN_ROW_NOT_THE_STATEMENT) == 1 || !a.ids().is_empty()
+        })
+        .await;
+        assert!(a.ids().is_empty(), "y was kept under x's name");
+        until("the want ends as a refusal", || {
+            a.counters.get(crate::mesh::replicate::TOKEN_ROW_REFUSED) == 1
+        })
+        .await;
+        assert_eq!(a.counters.get(TOKEN_ROW_NAME_UNCHECKED), 0);
+        // The same bytes under their own name.
+        tx.send(have(ys)).await.unwrap();
+        want_for(&mut rx, ys).await;
+        tx.send(row_named(ys, yr, y)).await.unwrap();
+        until("y is kept as itself", || a.ids() == [ys].into()).await;
+        assert_eq!(a.counters.get(TOKEN_ROW_NOT_THE_STATEMENT), 1);
+        let _ = stop.send(true);
+    }
+
+    /// An id one of this node's fetches was offered is requested whichever
+    /// session its row arrives on, and a requested row passes the rule of
+    /// what a device takes. That holds for the row with that id, not for
+    /// another row a peer sends under it: the device keeps neither, and
+    /// takes the row it asked for when that comes.
+    /// Would catch any key-plane row carried past the rule (and, on the
+    /// same mark, past the limit on strangers' rows) by naming an asked id.
+    #[tokio::test]
+    async fn an_asked_for_id_carries_no_other_row_past_the_rule() {
+        use crate::mesh::person_rows::OfferBook;
+        let d = node("urn:device");
+        d.mem.set_serve_seats(vec![PeerRef::new("urn:someseat")]);
+        d.mem.set_own_node(d.peer.clone(), &[]);
+        let key = |who: &str| {
+            crate::store_port::mem::facts_bytes(&facts(true, who, &[who], "key:record"), b"rec")
+        };
+        let (x, y) = (key("urn:author4"), key("urn:author7"));
+        let (xs, xr) = d.mem.ids_for(&x).unwrap();
+        let (ys, yr) = d.mem.ids_for(&y).unwrap();
+        let book = OfferBook::new();
+        let wake = book.session_up(&PeerRef::new("urn:old"));
+        book.offer(&PeerRef::new("urn:elsewhere"), &[(xs, 0)], 0);
+        *d.offers.lock().unwrap() = Some(OfferFeed {
+            book: Arc::clone(&book),
+            wake,
+        });
+        let (tx, mut rx, stop) = scripted(&d, "urn:old");
+        tx.send(have(xs)).await.unwrap();
+        want_for(&mut rx, xs).await;
+        tx.send(row_named(xs, yr, &y)).await.unwrap();
+        until("the row is dealt with", || {
+            d.counters.get(TOKEN_ROW_NOT_THE_STATEMENT) == 1 || !d.ids().is_empty()
+        })
+        .await;
+        assert!(
+            d.ids().is_empty(),
+            "the device kept a row it neither requires nor asked for"
+        );
+        // The row it did not ask for, under its own name: judged, not taken.
+        tx.send(have(ys)).await.unwrap();
+        want_for(&mut rx, ys).await;
+        tx.send(row_named(ys, yr, &y)).await.unwrap();
+        until("y is judged not required", || {
+            d.counters
+                .get(crate::mesh::replicate::TOKEN_ROW_NOT_REQUIRED)
+                == 1
+        })
+        .await;
+        assert!(d.ids().is_empty(), "the device kept {:?}", d.ids());
+        // The row it asked for is still taken when it comes.
+        d.wake.bump();
+        tx.send(have(xs)).await.unwrap();
+        want_for(&mut rx, xs).await;
+        tx.send(row_named(xs, xr, &x)).await.unwrap();
+        until("the asked row is kept", || d.ids() == [xs].into()).await;
+        assert_eq!(d.counters.get(TOKEN_ROW_NOT_THE_STATEMENT), 1);
+        let _ = stop.send(true);
     }
 
     /// A reading of the rule that the store could not answer leaves the whole
