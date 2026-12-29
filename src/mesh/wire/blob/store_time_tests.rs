@@ -11,6 +11,11 @@
 //! shortest, mean and longest time in milliseconds. A time is the caller's:
 //! it counts the wait for the store beside other calls. The same run before
 //! and after a change of the store is the comparison this is for.
+//!
+//! For the gate's questions it prints a second kind of line, one for each kind
+//! of answer: how often one store was asked a question it had answered before,
+//! and how often the answer was the same as the last one. An answer that could
+//! say "this holds until I change" would save at most the second number.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -37,11 +42,26 @@ struct Told {
     most: Duration,
 }
 
-/// The times of every call, by the call's name.
+/// The times of every call, by the call's name, and for a question of the gate
+/// how often it was asked again and answered as before.
 #[derive(Default)]
-pub(super) struct Times(Mutex<BTreeMap<&'static str, Told>>);
+pub(super) struct Times(Mutex<BTreeMap<&'static str, Told>>, Mutex<Again>);
+
+/// By a question's name and the kind of its answer: how often it was asked
+/// again, and how often answered as the last time.
+type Again = BTreeMap<(&'static str, String), (u64, u64)>;
 
 impl Times {
+    /// `said` is the answer as text; its kind is what stands before the first
+    /// brace, bracket or quote, so `Ok(Wait(`, and not what it waits for.
+    fn again(&self, name: &'static str, said: &str, same: bool) {
+        let kind = said.split(['{', '[', '"']).next().unwrap_or(said);
+        let mut all = self.1.lock().unwrap();
+        let (again, as_before) = all.entry((name, kind.to_owned())).or_default();
+        *again += 1;
+        *as_before += u64::from(same);
+    }
+
     fn add(&self, name: &'static str, took: Duration) {
         let mut all = self.0.lock().unwrap();
         let t = all.entry(name).or_default();
@@ -67,6 +87,10 @@ impl Times {
                 ms(t.total) / f64::from(calls.max(1)),
                 ms(t.most),
             );
+        }
+        println!("{run}: asked again: question, answer, asked before, answered as the last time");
+        for ((name, kind), (again, as_before)) in self.1.lock().unwrap().iter() {
+            println!("{run}: asked again: {name} {kind} {again} {as_before}");
         }
     }
 }
@@ -108,11 +132,42 @@ pub(super) const HANDED_ON: &[&str] = &[
 
 /// `inner`, with each call of the blob wire timed into `times`.
 pub(super) struct Timed {
-    pub(super) inner: Arc<dyn StorePort>,
-    pub(super) times: Arc<Times>,
+    inner: Arc<dyn StorePort>,
+    times: Arc<Times>,
+    /// The last answer to each question of the gate, as text.
+    said: Mutex<BTreeMap<(&'static str, String), String>>,
 }
 
 impl Timed {
+    pub(super) fn new(inner: Arc<dyn StorePort>, times: Arc<Times>) -> Self {
+        Self {
+            inner,
+            times,
+            said: Mutex::default(),
+        }
+    }
+
+    /// A question of the gate: timed, and its answer held against the last
+    /// one this store gave to the same question.
+    async fn asked<T: std::fmt::Debug>(
+        &self,
+        name: &'static str,
+        question: String,
+        call: impl Future<Output = T>,
+    ) -> T {
+        let answer = self.timed(name, call).await;
+        let now = format!("{answer:?}");
+        let before = self
+            .said
+            .lock()
+            .unwrap()
+            .insert((name, question), now.clone());
+        if let Some(before) = before {
+            self.times.again(name, &now, before == now);
+        }
+        answer
+    }
+
     async fn timed<T>(&self, name: &'static str, call: impl Future<Output = T>) -> T {
         let t0 = std::time::Instant::now();
         let answer = call.await;
@@ -206,8 +261,9 @@ impl StorePort for Timed {
         link: &BlobLink,
         bytes_held: bool,
     ) -> Result<BlobVerdict, PortError> {
-        self.timed(
+        self.asked(
             "may_offer_blob",
+            format!("{peer:?} {id:?} {link:?} {bytes_held}"),
             self.inner.may_offer_blob(peer, id, link, bytes_held),
         )
         .await
@@ -219,8 +275,9 @@ impl StorePort for Timed {
         id: &BlobId,
         link: &BlobLink,
     ) -> Result<BlobVerdict, PortError> {
-        self.timed(
+        self.asked(
             "may_receive_blob",
+            format!("{from:?} {id:?} {link:?}"),
             self.inner.may_receive_blob(from, id, link),
         )
         .await
@@ -232,8 +289,12 @@ impl StorePort for Timed {
         row: &RowId,
         id: &BlobId,
     ) -> Result<MayServe, PortError> {
-        self.timed("may_serve_blob", self.inner.may_serve_blob(peer, row, id))
-            .await
+        self.asked(
+            "may_serve_blob",
+            format!("{peer:?} {row:?} {id:?}"),
+            self.inner.may_serve_blob(peer, row, id),
+        )
+        .await
     }
 
     async fn owed_blobs(
@@ -242,8 +303,9 @@ impl StorePort for Timed {
         limit: usize,
         max_size: Option<u64>,
     ) -> Result<Vec<RowId>, PortError> {
-        self.timed("owed_blobs", self.inner.owed_blobs(after, limit, max_size))
-            .await
+        let question = format!("{after:?} {limit} {max_size:?}");
+        let answer = self.inner.owed_blobs(after, limit, max_size);
+        self.asked("owed_blobs", question, answer).await
     }
 
     async fn own_blob_receipt(

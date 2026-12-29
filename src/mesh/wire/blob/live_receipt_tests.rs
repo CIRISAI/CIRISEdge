@@ -145,10 +145,7 @@ async fn unopened(
         let at = usize::from(n);
         let real: Arc<dyn StorePort> = f.store(at).clone();
         let s: Arc<dyn StorePort> = match times {
-            Some(times) => Arc::new(store_time_tests::Timed {
-                inner: real,
-                times: Arc::clone(times),
-            }),
+            Some(times) => Arc::new(store_time_tests::Timed::new(real, Arc::clone(times))),
             None => real,
         };
         let cfg = BlobWireConfig {
