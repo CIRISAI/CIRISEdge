@@ -2367,6 +2367,17 @@ struct Came {
 /// Both ends send `seconds` of 30 pictures a second, the first of each second
 /// `large` bytes and the others `small`, and a sound with each.
 async fn both_ways(w: &World, large: usize, small: usize, seconds: u32) -> [Came; 2] {
+    both_ways_and(w, large, small, seconds, &|_| ()).await
+}
+
+/// [`both_ways`]; `before` is called before each picture goes, with its number.
+async fn both_ways_and(
+    w: &World,
+    large: usize,
+    small: usize,
+    seconds: u32,
+    before: &(dyn Fn(u32) + Sync),
+) -> [Came; 2] {
     let mut tracks = Vec::new();
     for n in 0..2 {
         let sound = w.publish(n).await;
@@ -2408,6 +2419,7 @@ async fn both_ways(w: &World, large: usize, small: usize, seconds: u32) -> [Came
     }
     let t0 = std::time::Instant::now();
     for i in 0..30 * seconds {
+        before(i);
         for (n, (sound, video)) in tracks.iter().enumerate() {
             let frame = |codec, bytes| MediaFrame {
                 codec,
@@ -2473,6 +2485,13 @@ async fn large_pictures_come_whole_over_a_line_that_loses() {
 /// whole wake-up behind what was sent after it. Would catch: an end that takes
 /// what is late for lost and asks for it after 5 ms. The sender then sends again
 /// what is on its way, out of the share it has for what was really lost.
+///
+/// The pictures are of two whole chunks, seven datagrams each: a last chunk of
+/// four or fewer could be a sound for all the far end knows, and is asked for
+/// at once (`what_may_be_a_sound_is_asked_for_at_once_on_a_line_that_disorders`).
+/// And none is large: unsealing 300 kB at once keeps this machine busy for
+/// longer than the 5 ms an end allows on top of what it has seen, and what is
+/// counted then is the machine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_a_coarse_timer_hands_out_late_is_not_asked_for() {
     let w = two_on(1_323, 1..=4, 0).await;
@@ -2488,19 +2507,38 @@ async fn what_a_coarse_timer_hands_out_late_is_not_asked_for() {
     }
     w.deaf.store(true, Ordering::Relaxed);
     w.join_all().await;
-    let came = both_ways(&w, 300_000, 20_000, 2).await;
+    let again = |n: usize| {
+        let counts = w.nodes[n].wire.call_counters();
+        counts.get("call_datagram_sent_again").copied().unwrap_or(0)
+    };
+    // What each end had sent again when the second second began: by then the
+    // other has seen how late this line is.
+    let first = std::sync::Mutex::new([0; 2]);
+    let chunk = crate::call::wire::LARGE_FRAME_BUDGET;
+    let came = both_ways_and(&w, 2 * chunk, 2 * chunk, 4, &|i| {
+        if i == 30 {
+            *first.lock().unwrap() = [again(0), again(1)];
+        }
+    })
+    .await;
+    let first = first.into_inner().unwrap();
     for (n, c) in came.iter().enumerate() {
         let counts = w.nodes[n].wire.call_counters();
-        assert_eq!(
-            (c.large, c.small, c.sounds),
-            (2, 58, 60),
-            "{c:?} {counts:?}"
+        assert_eq!((c.large, c.sounds), (120, 120), "{c:?} {counts:?}");
+        // Nothing was lost, so all that is sent again is sent for nothing. In
+        // the first second that is what comes late before the far end has
+        // seen how late the line is. In the three after it, by the old rule,
+        // 77 to 167 datagrams a node; now 2 to 28, once 51: the sounds that
+        // came late, which are asked for at once all the same. Not counted on
+        // Windows: there the machine's own timer is as coarse as the one
+        // modelled here, the two add up to more than an end ever waits
+        // (`ASK_AFTER_MOST_MS`), and what is counted is that and not the rule.
+        let known = again(n) - first[n];
+        eprintln!("sent again for nothing: {} and then {known}", first[n]);
+        assert!(
+            cfg!(windows) || known <= 65,
+            "sent again for nothing, the line known: {known} {counts:?}"
         );
-        // Nothing was lost, so all that is sent again is sent for nothing: by
-        // the old rule 52 to 170 datagrams a node in two seconds, now 1 to 25,
-        // while the end learns how late the line is.
-        let again = counts.get("call_datagram_sent_again").copied().unwrap_or(0);
-        assert!(again <= 40, "sent again for nothing: {again} {counts:?}");
     }
 }
 

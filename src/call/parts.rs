@@ -76,15 +76,23 @@ const DONE_SPAN: u64 = 4_096;
 const BEFORE_THE_FIRST: u32 = 64;
 /// Datagrams missing at once on one link: past it the oldest are given up.
 const MAX_MISSING: usize = 2_048;
-/// How long a datagram may be behind the ones after it before it is asked for,
-/// on a line that hands them out in order.
+/// How long a datagram may be behind the ones after it before it is asked for:
+/// on a line that hands them out in order, and on every line when it may be a
+/// sound.
 pub const ASK_AFTER_MS: u64 = 5;
-/// The longest a datagram is waited for before it is asked for, however late
-/// others came by themselves: a sound waits [`SOUND_WAITS_MS`] for the one
-/// before it, and the ask and its answer have to fit in that.
+/// The longest a part of a picture is waited for before it is asked for,
+/// however late others came by themselves: what is lost is not to wait for the
+/// latest straggler of the last seconds.
 pub const ASK_AFTER_MOST_MS: u64 = 25;
 /// How long it counts that a datagram came late by itself.
 const LATE_KEEP_MS: u64 = 4_000;
+/// A whole of more datagrams than this is no sound. Opus's largest frame is
+/// 1,275 bytes; with what a chunk adds, that is four datagrams on the
+/// smallest line a call is carried over ([`super::wire::BASE_CHUNK_PLAINTEXT`]).
+const SOUND_PARTS_MOST: u8 = 4;
+/// Of how many parts that came as they were first sent the link's numbers
+/// are kept: the parts of a few large wholes.
+const FIRSTS_KEPT: usize = 512;
 /// The least time between two asks for one datagram.
 const ASK_AGAIN_MIN_MS: u64 = 20;
 /// How often one datagram is asked for.
@@ -780,6 +788,27 @@ struct Missing {
     /// Whether it was this call's is not known: it is asked for, and counts as no
     /// loss.
     maybe: bool,
+    /// It is surely no sound ([`Heard::between`]), so it may be given the
+    /// time a late one takes ([`Heard::ask_after`]). Every other may be a
+    /// sound, which waits [`SOUND_WAITS_MS`] and no longer, and is asked for
+    /// after [`ASK_AFTER_MS`].
+    within: bool,
+}
+
+/// A part that came as it was first sent: its whole, its place there, and of
+/// how many.
+#[derive(Clone, Copy)]
+struct First {
+    unit: u64,
+    index: u8,
+    count: u8,
+}
+
+impl First {
+    /// Too many datagrams for a sound.
+    fn many(self) -> bool {
+        self.count > SOUND_PARTS_MOST
+    }
 }
 
 /// The receiving end of one link: wholes being put together, and the datagrams
@@ -805,6 +834,11 @@ pub struct Heard {
     /// them, and what is asked for there is sent twice.
     late_ms: u64,
     late_at_ms: u64,
+    /// The parts that came as they were first sent, by the link's number:
+    /// the newest [`FIRSTS_KEPT`].
+    firsts: BTreeMap<u64, First>,
+    /// The number of the datagram in hand, counted on past the wrap.
+    hand: Option<u64>,
     /// The number of the datagram in hand.
     current: u32,
     /// The newest that was no repeat, and when it came.
@@ -834,7 +868,9 @@ impl Heard {
             asked_ms: None,
             asks: 0,
             maybe,
+            within: false,
         };
+        self.hand = None;
         let Some(newest) = self.newest else {
             // The first to come is seldom the first that went out: a picture starts
             // with fifty at once, and one of those before may be lost. Or an earlier
@@ -843,9 +879,11 @@ impl Heard {
             let from = at - u64::from(seq.min(BEFORE_THE_FIRST));
             self.missing.extend((from..at).map(|k| (k, missing(true))));
             self.newest = Some(at);
+            self.hand = Some(at);
             return;
         };
         let at = Self::unwrap(newest, seq);
+        self.hand = Some(at);
         if at <= newest {
             if let Some(m) = self.missing.remove(&at) {
                 if !m.maybe {
@@ -872,6 +910,70 @@ impl Heard {
         self.newest = Some(at);
     }
 
+    /// Note a part that came as it was first sent, at the link's number
+    /// `at`, and what that says of the datagrams missing next to it.
+    fn first(&mut self, at: u64, here: First) {
+        let before = self.firsts.range(..at).next_back().map(|(k, f)| (*k, *f));
+        let after = self.firsts.range(at + 1..).next().map(|(k, f)| (*k, *f));
+        if let Some(before) = before {
+            self.between(before, (at, here));
+        }
+        if let Some(after) = after {
+            self.between((at, here), after);
+        }
+        self.firsts.insert(at, here);
+        while self.firsts.len() > FIRSTS_KEPT {
+            self.firsts.pop_first();
+        }
+    }
+
+    /// Which of the datagrams missing between two parts are surely no sound.
+    /// `a` and `b` came as they were first sent, and none such came between
+    /// them.
+    ///
+    /// A whole's parts are handed to the link one after the other, in their
+    /// order, and no other whole is sealed meanwhile. So in the link's
+    /// numbers a whole's parts lie together, and the wholes in the order
+    /// they were sealed; only what is sent again, an ask or a report can lie
+    /// among them. From that:
+    ///
+    /// - between two parts of one whole lie that whole's parts;
+    /// - between a part of one whole and a part of the next lie the rest of
+    ///   the one and the start of the other;
+    /// - right before part `j` of a whole lie its `j` parts before, whatever
+    ///   was sealed before it.
+    ///
+    /// A whole of more than [`SOUND_PARTS_MOST`] datagrams is no sound, and
+    /// nothing sent again, no ask and no report is waited for as a sound is
+    /// (what is sent again is asked for by the number it had first). This
+    /// counts nothing, so a whole that was cut short, because the line
+    /// refused its later parts, does not mislead it. Of what is missing
+    /// between wholes further apart nothing is known but the third: a sound
+    /// may be among it.
+    fn between(&mut self, (a, fa): (u64, First), (b, fb): (u64, First)) {
+        let head = fb.many().then(|| b.saturating_sub(u64::from(fb.index)));
+        let from = if fa.unit == fb.unit {
+            (fa.index < fb.index && fb.many()).then_some(a + 1)
+        } else if fa.unit.checked_add(1) == Some(fb.unit) {
+            let rest = fa.index.saturating_add(1) < fa.count;
+            if (!rest || fa.many()) && (fb.index == 0 || fb.many()) {
+                Some(a + 1)
+            } else {
+                head
+            }
+        } else if fa.unit < fb.unit {
+            head
+        } else {
+            None
+        };
+        let Some(from) = from.map(|k| k.max(a + 1)).filter(|k| *k < b) else {
+            return;
+        };
+        for (_, m) in self.missing.range_mut(from..b) {
+            m.within = true;
+        }
+    }
+
     /// `seq` near `newest`, counted on past the wrap.
     fn unwrap(newest: u64, seq: u32) -> u64 {
         #[allow(clippy::cast_possible_truncation)] // the low half is meant
@@ -893,6 +995,10 @@ impl Heard {
         count: u8,
         bytes: &[u8],
     ) -> Option<Vec<u8>> {
+        if let (Some(at), None) = (self.hand.take(), again) {
+            let here = First { unit, index, count };
+            self.first(at, here);
+        }
         if let (Some(seq), Some(newest)) = (again, self.newest) {
             if let Some(m) = self.missing.remove(&Self::unwrap(newest, seq)) {
                 self.repaired += 1;
@@ -971,9 +1077,11 @@ impl Heard {
         (self.answer_ms.unwrap_or(rtt_ms) * 3 / 2).max(ASK_AGAIN_MIN_MS)
     }
 
-    /// How long a datagram may be behind the ones after it before it is asked
-    /// for: [`ASK_AFTER_MS`] more than the latest one that came by itself of
-    /// late, and [`ASK_AFTER_MOST_MS`] at the most.
+    /// How long a part of a whole of many may be behind the ones after it
+    /// before it is asked for: [`ASK_AFTER_MS`] more than the latest datagram
+    /// that came by itself of late, and [`ASK_AFTER_MOST_MS`] at the most.
+    /// What may be a sound is asked for after [`ASK_AFTER_MS`] whatever the
+    /// line does.
     #[must_use]
     pub fn ask_after(&self) -> u64 {
         (self.late_ms + ASK_AFTER_MS).min(ASK_AFTER_MOST_MS)
@@ -990,7 +1098,7 @@ impl Heard {
         if now_ms.saturating_sub(self.late_at_ms) >= LATE_KEEP_MS {
             self.late_ms = 0;
         }
-        let (again, after) = (self.again_after(rtt_ms), self.ask_after());
+        let (again, late) = (self.again_after(rtt_ms), self.ask_after());
         let lost = &mut self.lost;
         self.missing.retain(|_, m| {
             let keep = now_ms.saturating_sub(m.since_ms) < MISSING_MS;
@@ -1000,7 +1108,7 @@ impl Heard {
         let mut seqs = Vec::new();
         for (seq, m) in &mut self.missing {
             let due = match m.asked_ms {
-                None => m.since_ms + after,
+                None => m.since_ms + if m.within { late } else { ASK_AFTER_MS },
                 Some(at) if m.asks < ASK_AT_MOST => at + again,
                 Some(_) => continue,
             };
@@ -1052,12 +1160,12 @@ impl Heard {
     /// When [`Heard::due`] or [`Heard::report`] has something to do next.
     #[must_use]
     pub fn next_due(&self, rtt_ms: u64) -> Option<u64> {
-        let (again, after) = (self.again_after(rtt_ms), self.ask_after());
+        let (again, late) = (self.again_after(rtt_ms), self.ask_after());
         let report = self.report_at();
         self.missing
             .values()
             .map(|m| match m.asked_ms {
-                None => m.since_ms + after,
+                None => m.since_ms + if m.within { late } else { ASK_AFTER_MS },
                 Some(at) if m.asks < ASK_AT_MOST => (at + again).min(m.since_ms + MISSING_MS),
                 Some(_) => m.since_ms + MISSING_MS,
             })
