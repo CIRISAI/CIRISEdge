@@ -198,8 +198,8 @@ until its stream ended whole at the viewer. The files are 4 MB each, pulled one 
 
 No stream was given up. A count is off by one where a picture or a frame was on its way when the
 minute began or ended. With a rate the file had what the call left: 1,526 pieces of 15.4 kB in
-the minute are 3.1 Mbit/s, of the 3.4 Mbit/s that pictures and sound leave. Five files were whole
-by then (six on `ciris.3`).
+the minute are 3.1 Mbit/s. Pictures and sound leave about 3.4 Mbit/s of the 7.6 that the layer is
+given (worked out, not measured). Five files were whole by then (six on `ciris.3`).
 
 - **The file on the same link under a rate** costs a picture what a file on another link costs:
   38 ms at the longest, where it was 60. That was entry 7.
