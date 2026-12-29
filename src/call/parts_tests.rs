@@ -87,6 +87,47 @@ fn what_is_lost_is_asked_for_and_comes_again() {
     assert_eq!((h.take_repaired(), h.take_lost()), (2, 0));
     // From now on it is known how long an answer takes: 7 ms.
     assert_eq!(h.repair_ms(200), ASK_AFTER_MS + 7 * ASK_AGAIN_MIN_MS);
+    assert_eq!(h.ask_after(), ASK_AFTER_MS, "they were lost, not late");
+}
+
+/// A line that hands datagrams out of order has not lost them. Would catch: an end
+/// that asks for each of them after 5 ms all the same. The sender then sends every
+/// one twice, out of the share it has for what was really lost, and a picture
+/// that did lose a part does not get it in time. (A machine whose timer wakes only
+/// every 15 ms makes such a line out of one with 3 ms of jitter.)
+#[test]
+fn a_line_that_disorders_is_given_longer_before_it_is_asked() {
+    let mut h = heard_until(5);
+    assert_eq!(h.ask_after(), ASK_AFTER_MS);
+    // 6 is behind 7 and comes by itself 12 ms after it.
+    h.number(100, 5, 1_000);
+    h.number(100, 7, 1_000);
+    h.number(112, 6, 1_000);
+    assert!(!h.any_missing());
+    assert_eq!(h.ask_after(), 12 + ASK_AFTER_MS);
+    // The next one behind is given that long, and then asked for.
+    h.number(200, 9, 1_000);
+    let at = 200 + 12 + ASK_AFTER_MS;
+    assert_eq!(h.next_due(10), Some(at));
+    assert!(
+        h.due(at - 1, 10).is_empty(),
+        "it may be as late as the last"
+    );
+    assert_eq!(h.due(at, 10).len(), 1, "now it is lost");
+    assert_eq!(h.repair_ms(10), 12 + ASK_AFTER_MS + 7 * ASK_AGAIN_MIN_MS);
+    // One that comes a tenth of a second late: never longer than a sound can wait.
+    h.number(300, 11, 1_000);
+    h.number(390, 10, 1_000);
+    assert_eq!(h.ask_after(), ASK_AFTER_MOST_MS);
+    // A less late one does not bring it down while the later one counts.
+    h.number(500, 13, 1_000);
+    h.number(503, 12, 1_000);
+    assert_eq!(h.ask_after(), ASK_AFTER_MOST_MS);
+    // The line has been in order for a while: as at the start.
+    assert!(h.due(390 + LATE_KEEP_MS - 1, 10).is_empty());
+    assert_eq!(h.ask_after(), ASK_AFTER_MOST_MS);
+    assert!(h.due(390 + LATE_KEEP_MS, 10).is_empty());
+    assert_eq!(h.ask_after(), ASK_AFTER_MS);
 }
 
 #[test]
