@@ -2555,6 +2555,10 @@ impl StorePort for PersistStore {
         Ok(Some((StatementId(s), RowId(r.0))))
     }
 
+    async fn statement_id_of(&self, bytes: &[u8]) -> Result<Option<StatementId>, PortError> {
+        Ok(statement_id_of(bytes).map(StatementId))
+    }
+
     async fn accord_set(
         &self,
         max_statements: usize,

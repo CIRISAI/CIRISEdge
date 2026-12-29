@@ -255,6 +255,42 @@ async fn a_genesis_bundle_voice_is_served_by_its_own_statement_id() {
     assert!(served > 0, "the baked genesis has a bundle");
 }
 
+/// A genesis bundle voice belongs to no row, so `id_of` has no pair of ids
+/// for it; `statement_id_of` names it all the same, with the id it is
+/// served under. That is the name the mesh checks a `Row` by before the door.
+/// Would catch every honest bundle voice arriving unnamed (or, were the
+/// check to go by `id_of`, a bundle voice no check could ever name).
+#[tokio::test]
+async fn a_genesis_bundle_voice_is_named_by_its_statement_id_and_has_no_row() {
+    let f = Box::pin(fixture(0xb1)).await;
+    let accord =
+        f.a.store
+            .accord_set(1000, 4 * 1024 * 1024)
+            .await
+            .expect("the accord set");
+    let mut voices = 0;
+    for item in accord.items.iter().filter(|i| i.object_id.is_some()) {
+        assert_eq!(
+            f.a.store.statement_id_of(&item.bytes).await.unwrap(),
+            Some(item.statement_id),
+            "a bundle voice has the id it is served under"
+        );
+        assert_eq!(
+            f.a.store.id_of(&item.bytes).await.unwrap(),
+            None,
+            "a bundle voice has no row id"
+        );
+        voices += 1;
+    }
+    assert!(voices > 0, "the baked genesis has a bundle");
+    // An ordinary row: the same statement id by either verb.
+    let (rec_id, _) = f.a.store.id_of(&f.a.record).await.unwrap().expect("ids");
+    assert_eq!(
+        f.a.store.statement_id_of(&f.a.record).await.unwrap(),
+        Some(rec_id)
+    );
+}
+
 /// THE WITNESS. A private chat row put with its set on A reaches B through
 /// the port as the mesh moves it (`get_for_peer` on A, `apply` naming A on
 /// B), and B reads the set; a node outside the room is given nothing.
