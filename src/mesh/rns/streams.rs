@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::{lock, Inner};
-use crate::mesh::link::{LinkHandle, StreamError, StreamIn, StreamOptions, StreamOut};
+use crate::mesh::link::{LinkHandle, StreamError, StreamIn, StreamOptions, StreamOut, StreamRank};
 
 /// Streams that wait to be taken. One more waits in the node.
 pub(super) const QUEUE: usize = 256;
@@ -42,8 +42,9 @@ impl StreamOut for Out {
         })
     }
 
-    fn set_rank(&self, rank: u8) {
-        self.0.set_priority(rank);
+    fn rank(&self) -> StreamRank {
+        let priority = self.0.priority_handle();
+        StreamRank::new(move |rank| priority.set(rank))
     }
 
     fn give_up(self: Box<Self>, code: u32) {

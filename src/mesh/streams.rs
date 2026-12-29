@@ -47,7 +47,9 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
-use super::link::{LinkHandle, LinkLayer, StreamError, StreamIn, StreamOptions, StreamOut};
+use super::link::{
+    LinkHandle, LinkLayer, StreamError, StreamIn, StreamOptions, StreamOut, StreamRank,
+};
 use super::media::{GateState, MediaGate, SharedSeal};
 use super::seal::{StreamOpener, StreamSealError, StreamSealer, StreamUnit, STREAM_UNIT_MAX};
 
@@ -330,9 +332,11 @@ impl SealedOut {
         self.out.finish().await.map_err(StreamSendError::Carrier)
     }
 
-    /// Another rank, for what of it has not left yet. Stays at this node.
-    pub fn set_rank(&self, rank: u8) {
-        self.out.set_rank(rank);
+    /// The handle for its rank, to keep apart from it: with it the rank
+    /// moves while a write waits. Stays at this node.
+    #[must_use]
+    pub fn rank(&self) -> StreamRank {
+        self.out.rank()
     }
 
     /// Give it up: what has not been sent is not sent. The reader sees a

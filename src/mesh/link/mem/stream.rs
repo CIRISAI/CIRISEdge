@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{lock, Key, Shared};
-use crate::mesh::link::{LinkHandle, StreamError, StreamIn, StreamOptions, StreamOut};
+use crate::mesh::link::{LinkHandle, StreamError, StreamIn, StreamOptions, StreamOut, StreamRank};
 
 /// Streams a node holds untaken, as the real layer's.
 pub(super) const QUEUE: usize = 256;
@@ -110,8 +110,9 @@ impl StreamOut for Out {
         }
     }
 
-    fn set_rank(&self, rank: u8) {
-        self.ends.rank.store(rank, Ordering::Release);
+    fn rank(&self) -> StreamRank {
+        let rank = Arc::clone(&self.ends.rank);
+        StreamRank::new(move |r| rank.store(r, Ordering::Release))
     }
 
     fn give_up(self: Box<Self>, code: u32) {

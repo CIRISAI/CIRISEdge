@@ -497,8 +497,7 @@ async fn a_link_carrying_only_media_is_not_reaped_as_idle() {
 }
 
 /// K0: the egress hooks. Unpaced there is no reading; with a rate there is.
-/// A rate once set is not taken back: asked for none, the layer keeps it
-/// (leviculum 0.36.0+ciris.3 must not be set back to no rate).
+/// Asked for none, the layer takes the rate away again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_egress_hooks_set_a_rate_and_read_the_queue_age() {
     let d = tempfile::tempdir().unwrap();
@@ -508,10 +507,11 @@ async fn the_egress_hooks_set_a_rate_and_read_the_queue_age() {
     assert_eq!(n.inner.node.egress_rate(), None, "none before any");
     n.set_egress(Some(1_000_000), 4_000, 800);
     assert!(n.egress_age_ms().is_some(), "paced: the queue is read");
-    n.set_egress(None, 4_000, 800);
-    assert_eq!(n.inner.node.egress_rate(), Some(1_000_000), "kept");
     n.set_egress(Some(2_000_000), 4_000, 800);
-    assert_eq!(n.inner.node.egress_rate(), Some(2_000_000), "and changed");
+    assert_eq!(n.inner.node.egress_rate(), Some(2_000_000), "changed");
+    n.set_egress(None, 4_000, 800);
+    assert_eq!(n.inner.node.egress_rate(), None, "and taken away");
+    assert_eq!(n.egress_age_ms(), None, "unpaced again");
 }
 
 /// Would catch a rule for link requests that is set too late, that counts

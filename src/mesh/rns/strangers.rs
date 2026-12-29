@@ -17,17 +17,23 @@
 //!   proxy here with every one of its clients behind it, and it says nothing
 //!   of where the request began. Each of its connections is an interface of
 //!   its own.
+//! - A request over a connection that **this node dialled** counts for that
+//!   connection too, whatever its address: at its other end is a node that
+//!   this one was told to go to, and if that is a relay, everybody behind it.
+//!   So what a relay passes on does not share one address's budget where the
+//!   node chose the relay itself. A connection that came to a server of this
+//!   node counts by its address, as before.
 //! - A source has [`RequestLimits::per_source`] requests answered in a
 //!   window, an interface [`RequestLimits::per_interface`]. What is over is
 //!   not answered: no key is made and nothing is sent. The peer hears
 //!   nothing, runs into its own time-out and asks again.
 //! - `hops` is not looked at. It is what the sender says, and a neighbour can
 //!   claim that its request has come a long way.
-//! - A relay's address is the source of what it passes on, and a proxy's on
-//!   another machine of what comes through it. An office behind one address
-//!   is one source too. So the budget is a rate, and not a count of who is
-//!   connected; a node that most of its peers reach through one relay sets it
-//!   higher, until leviculum can be told which neighbour is trusted.
+//! - A relay that connected to this node has its address as the source of
+//!   what it passes on, and so has a proxy on another machine of what comes
+//!   through it. An office behind one address is one source too. So the
+//!   budget is a rate, and not a count of who is connected; a node that most
+//!   of its peers reach through a relay that dials in sets it higher.
 //! - The table is bounded. When it is full inside one window it is emptied
 //!   and begins again: a flood of addresses can't keep a newcomer out, and is
 //!   then held by what comes after (the raw links and the node's handshake
@@ -35,10 +41,11 @@
 //!
 //! # What is leviculum's
 //!
-//! Limits for each neighbour, blocking an address or an identity for a time,
-//! and vouching for a trusted neighbour come with later versions of
-//! leviculum. Nothing of those is built here: this rule knows no names, keeps
-//! no list, and remembers nothing beyond one window.
+//! Limits for what each neighbour sends, blocking an address or an identity
+//! for a time, and vouching for a neighbour are leviculum's own
+//! (`set_peer_limits`, `block_address`, `block_identity`, `vouch_for_link`).
+//! Nothing of those is built here: this rule knows no names, keeps no list,
+//! and remembers nothing beyond one window.
 //!
 //! # How it runs
 //!
@@ -68,8 +75,9 @@ pub struct RequestLimits {
     /// cannot spend that window alone.
     pub per_source: u32,
     /// Requests answered in a window on one interface whose requests carry no
-    /// address, or a loopback one. The node's whole handshake window: such an
-    /// interface can be a radio with everyone in range on it.
+    /// address or a loopback one, or that this node dialled. The node's whole
+    /// handshake window: such an interface can be a radio with everyone in
+    /// range on it, or a relay with everyone behind it.
     pub per_interface: u32,
     /// Sources held at once.
     pub sources_tracked: usize,
@@ -92,12 +100,16 @@ enum Source {
     V4([u8; 4]),
     /// The /64.
     V6([u8; 8]),
-    /// No address, or loopback: the interface.
+    /// No address, loopback, or a connection this node dialled: the
+    /// interface.
     Interface(usize),
 }
 
 impl Source {
-    fn of(addr: Option<SocketAddr>, interface: usize) -> Self {
+    fn of(addr: Option<SocketAddr>, interface: usize, dialled: bool) -> Self {
+        if dialled {
+            return Self::Interface(interface);
+        }
         let ip = addr.map(|a| match a.ip() {
             IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
             v4 @ IpAddr::V4(_) => v4,
@@ -122,8 +134,8 @@ pub enum Verdict {
     Answer,
     /// Its source has had its answers for this window.
     OverSource,
-    /// It has no address or a loopback one, and its interface has had its
-    /// answers for this window.
+    /// It has no address or a loopback one, or came over a connection this
+    /// node dialled, and its interface has had its answers for this window.
     OverInterface,
 }
 
@@ -160,20 +172,22 @@ impl RequestGate {
     }
 
     /// A request came in at `now_ms` on `interface`, from `addr` if its
-    /// interface is a connection to one address. The verdict, and whether the
-    /// table was full and was emptied for it.
+    /// interface is a connection to one address; `dialled` if this node
+    /// opened that connection itself. The verdict, and whether the table was
+    /// full and was emptied for it.
     pub fn on_request(
         &mut self,
         now_ms: u64,
         addr: Option<SocketAddr>,
         interface: usize,
+        dialled: bool,
     ) -> (Verdict, bool) {
         let window = now_ms / self.limits.window_ms.max(1);
         if window != self.window {
             self.window = window;
             self.counts.clear();
         }
-        let source = Source::of(addr, interface);
+        let source = Source::of(addr, interface, dialled);
         let (limit, over) = match source {
             Source::Interface(_) => (self.limits.per_interface, Verdict::OverInterface),
             Source::V4(_) | Source::V6(_) => (self.limits.per_source, Verdict::OverSource),
@@ -204,8 +218,8 @@ pub struct RequestCounters {
     pub answered: u64,
     /// Not answered: the source was over its window.
     pub over_source: u64,
-    /// Not answered: no address or a loopback one, and the interface was
-    /// over its window.
+    /// Not answered: no address or a loopback one, or a connection this node
+    /// dialled, and the interface was over its window.
     pub over_interface: u64,
     /// Times the table was full inside a window and was emptied.
     pub table_emptied: u64,
@@ -254,7 +268,12 @@ pub(super) fn hook(
     let start = Instant::now();
     Box::new(move |request: &LinkRequest| {
         let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (verdict, emptied) = gate.on_request(now_ms, request.remote_addr, request.interface);
+        let (verdict, emptied) = gate.on_request(
+            now_ms,
+            request.remote_addr,
+            request.interface,
+            request.dialled,
+        );
         stats.note(verdict, emptied);
         match verdict.reason() {
             None => LinkDecision::Accept,
@@ -288,7 +307,7 @@ mod tests {
 
     fn answers(g: &mut RequestGate, now: u64, addr: SocketAddr, n: usize) -> usize {
         (0..n)
-            .filter(|_| g.on_request(now, Some(addr), 0).0 == Verdict::Answer)
+            .filter(|_| g.on_request(now, Some(addr), 0, false).0 == Verdict::Answer)
             .count()
     }
 
@@ -306,7 +325,7 @@ mod tests {
             "the port is not counted"
         );
         assert_eq!(
-            g.on_request(200, Some(v4(1, 3_000)), 0).0,
+            g.on_request(200, Some(v4(1, 3_000)), 0, false).0,
             Verdict::OverSource
         );
         assert_eq!(answers(&mut g, 300, v4(2, 1_000), 5), 3, "another address");
@@ -343,11 +362,11 @@ mod tests {
         let mut g = RequestGate::new(limits());
         let on = |g: &mut RequestGate, iface| {
             (0..8)
-                .filter(|_| g.on_request(0, None, iface).0 == Verdict::Answer)
+                .filter(|_| g.on_request(0, None, iface, false).0 == Verdict::Answer)
                 .count()
         };
         assert_eq!(on(&mut g, 1), 5);
-        assert_eq!(g.on_request(0, None, 1).0, Verdict::OverInterface);
+        assert_eq!(g.on_request(0, None, 1, false).0, Verdict::OverInterface);
         assert_eq!(on(&mut g, 2), 5, "another interface");
         assert_eq!(
             answers(&mut g, 0, v4(1, 1), 5),
@@ -357,6 +376,36 @@ mod tests {
         assert_eq!(Verdict::OverInterface.reason(), Some("interface_rate"));
         assert_eq!(Verdict::OverSource.reason(), Some("source_rate"));
         assert_eq!(Verdict::Answer.reason(), None);
+    }
+
+    /// Would catch a relay that this node dialled itself having one address's
+    /// budget for everybody behind it, and a relay that dialled in getting
+    /// the larger one by its own word. Over a connection this node opened, a
+    /// request counts for that connection, with the interface's budget, and
+    /// leaves the address's budget alone; over one that came to a server of
+    /// this node, the same address has the source's budget and no more.
+    #[test]
+    fn a_connection_this_node_dialled_counts_for_itself() {
+        let mut g = RequestGate::new(limits());
+        let relay = Some(v4(9, 4_242));
+        let on = |g: &mut RequestGate, iface, dialled| {
+            (0..8)
+                .filter(|_| g.on_request(0, relay, iface, dialled).0 == Verdict::Answer)
+                .count()
+        };
+        assert_eq!(on(&mut g, 1, true), 5, "the interface's budget");
+        assert_eq!(
+            g.on_request(0, relay, 1, true).0,
+            Verdict::OverInterface,
+            "and then no more on it"
+        );
+        assert_eq!(on(&mut g, 2, true), 5, "another dialled connection");
+        assert_eq!(
+            on(&mut g, 3, false),
+            3,
+            "the same address, connected to this node's server: a source"
+        );
+        assert_eq!(g.on_request(0, relay, 4, false).0, Verdict::OverSource);
     }
 
     /// Would catch every client behind a proxy on this machine sharing one
@@ -377,7 +426,7 @@ mod tests {
         let mapped = Some(SocketAddr::new(IpAddr::V6(mapped), 9));
         let on = |g: &mut RequestGate, addr, iface| {
             (0..8)
-                .filter(|_| g.on_request(0, addr, iface).0 == Verdict::Answer)
+                .filter(|_| g.on_request(0, addr, iface, false).0 == Verdict::Answer)
                 .count()
         };
         assert_eq!(
@@ -385,7 +434,7 @@ mod tests {
             5,
             "the interface's budget, not the source's"
         );
-        assert_eq!(g.on_request(0, v4, 1).0, Verdict::OverInterface);
+        assert_eq!(g.on_request(0, v4, 1, false).0, Verdict::OverInterface);
         assert_eq!(on(&mut g, other, 1), 0, "the same connection");
         assert_eq!(on(&mut g, v4, 2), 5, "another connection of the proxy");
         assert_eq!(on(&mut g, v6, 3), 5);
@@ -406,17 +455,23 @@ mod tests {
     fn a_full_table_is_emptied_and_the_newcomer_is_answered() {
         let mut g = RequestGate::new(limits());
         for a in 1..=4 {
-            assert_eq!(g.on_request(0, Some(v4(a, 1)), 0), (Verdict::Answer, false));
+            assert_eq!(
+                g.on_request(0, Some(v4(a, 1)), 0, false),
+                (Verdict::Answer, false)
+            );
         }
         assert_eq!(
-            g.on_request(0, Some(v4(4, 1)), 0),
+            g.on_request(0, Some(v4(4, 1)), 0, false),
             (Verdict::Answer, false),
             "held already"
         );
-        assert_eq!(g.on_request(0, Some(v4(5, 1)), 0), (Verdict::Answer, true));
+        assert_eq!(
+            g.on_request(0, Some(v4(5, 1)), 0, false),
+            (Verdict::Answer, true)
+        );
         assert!(g.counts.len() <= 4);
         for a in 0..200 {
-            g.on_request(0, Some(v4(a, 1)), 0);
+            g.on_request(0, Some(v4(a, 1)), 0, false);
         }
         assert!(g.counts.len() <= 4, "never more than it may hold");
 
@@ -428,7 +483,7 @@ mod tests {
         assert_eq!(answers(&mut open, 0, v4(1, 1), 1_000), 1_000);
         assert_eq!(
             (0..1_000)
-                .filter(|_| open.on_request(0, None, 3).0 == Verdict::Answer)
+                .filter(|_| open.on_request(0, None, 3, false).0 == Verdict::Answer)
                 .count(),
             1_000
         );
@@ -448,6 +503,7 @@ mod tests {
             hops: 1,
             direct: false,
             remote_addr: addr,
+            dialled: false,
         };
         let mut refused = Vec::new();
         for _ in 0..5 {

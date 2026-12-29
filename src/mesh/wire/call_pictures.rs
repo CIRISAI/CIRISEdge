@@ -396,6 +396,7 @@ async fn write(
         .open(&key.meta(), options)
         .await
         .map_err(|e| e.token())?;
+    let rank_of = out.rank();
     loop {
         // The next chunk, or a word of the call's, or the deadline. The link
         // layer gives a stream up by `within` when it cannot be in time; the
@@ -408,7 +409,7 @@ async fn write(
                     return Err(given_up_token(code));
                 }
                 Told::Rank(r) => {
-                    out.set_rank(r);
+                    rank_of.set(r);
                     continue;
                 }
             },
@@ -424,9 +425,9 @@ async fn write(
                 return Err(TOKEN_OUT_LATE);
             }
         };
-        // A write waits while the path holds what it can use. It is not cut
-        // off for another rank, which waits for it; it is for a give-up.
-        let mut moved = None;
+        // A write waits while the path holds what it can use. Another rank
+        // reaches what waits at once, beside the write; a give-up cuts it
+        // off.
         let wrote = {
             let write = out.write(&bytes, last);
             tokio::pin!(write);
@@ -436,7 +437,7 @@ async fn write(
                     r = &mut write => break Ok(r),
                     t = told(&mut ctl, &mut rank) => match t {
                         Told::GiveUp(code) => break Err(code),
-                        Told::Rank(r) => moved = Some(r),
+                        Told::Rank(r) => rank_of.set(r),
                     },
                 }
             }
@@ -447,9 +448,6 @@ async fn write(
                 out.give_up(code);
                 return Err(given_up_token(code));
             }
-        }
-        if let Some(r) = moved {
-            out.set_rank(r);
         }
         if last {
             // Whole once the far node has all of it. A picture given up
@@ -776,6 +774,33 @@ mod tests {
             assert_eq!(s.meta().len(), crate::call::picture::PICTURE_META_LEN);
         }
         assert_eq!(seen.count(TOKEN_OUT_GIVEN_UP), 0);
+    }
+
+    /// Would catch a rank that waits for the write it should overtake: a
+    /// picture whose path is full is the one that most needs to move when the
+    /// viewer looks at it. The far end reads nothing, so the writer of the
+    /// first picture stands in a write that does not return. The viewer then
+    /// looks at that stream, and the picture that waits has the new rank at
+    /// the link layer all the same, with nothing read meanwhile.
+    #[tokio::test]
+    async fn the_rank_of_a_picture_moves_while_its_write_waits() {
+        let mut p = pair().await;
+        let (w, seen) = writer(&p);
+        w.peer_reads();
+        // More chunks than a stream holds unread: the writer waits.
+        for seq in 0..16 {
+            assert!(w.offer(NOW, chunk(7, Layer::BASE, 50, seq, false, RANK_BASE)));
+        }
+        let unread = soon("the stream", p.inbound.recv()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(p.net.stream_ranks(Pair::A), vec![RANK_BASE]);
+        assert!(w.offer(NOW, chunk(7, Layer::BASE, 83, 0, false, RANK_LOOKED_AT)));
+        eventually("the one that waits moved", || {
+            p.net.stream_ranks(Pair::A) == vec![RANK_LOOKED_AT, RANK_LOOKED_AT]
+        })
+        .await;
+        assert_eq!(seen.count(TOKEN_OUT_GIVEN_UP), 0);
+        drop(unread);
     }
 
     /// Would catch a stream opened to an end that has not said it reads

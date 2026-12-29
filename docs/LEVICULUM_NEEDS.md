@@ -1,32 +1,45 @@
 # What Edge needs from leviculum
 
-Written while Edge's mesh and calls moved onto leviculum `0.36.0+ciris.3`. Each entry says what is
-missing, why Edge needs it, and what Edge does until it is there. Nothing here is built around in
-Edge: where a gap had no clean answer, Edge does less.
+Written while Edge's mesh and calls moved onto leviculum `0.36.0+ciris.3`, and held against
+`0.36.0+ciris.5`, which Edge is pinned to now. Each entry says what was missing, why Edge needs it,
+what leviculum has for it since, and what Edge does with that. Nothing here is built around in Edge:
+where a gap had no clean answer, Edge does less.
 
-Not listed: what leviculum already names as coming (limits for each neighbour, blocking an address
-or an identity for a time, vouching for a trusted neighbour, the receiver's say, a node that finds
-its uplink rate). Edge left room for those and built none of them. Entry 4 says where Edge waits
-for one of them.
+## Where it stands on `0.36.0+ciris.5`
 
-## Held against `0.36.0+ciris.4`
+leviculum has answered all seven entries. Edge uses five of the answers. Two wait for a decision
+that is not Edge's alone.
 
-Edge is still pinned to `ciris.3`. The fork's `main` was built against `ciris.4` once, with no line
-changed, as leviculum's page for Edge says: it compiles, and 1,017 of its link, stream, call and
-transport tests pass (the one that fails is a sound test that fails as often on `ciris.3` when the
-machine is busy).
+| entry | leviculum has | Edge |
+|---|---|---|
+| 1. A host key for bulk packets | `set_bulk_key`, `bulk_needs_key` | **not yet.** A key for it is a new use of the link's hybrid keys, so it belongs in CIRISVerify and CC 5.3.3.10 first. Until then as before: contents sealed by Edge, leviculum's own stream frames under the link's key, rule S6 |
+| 2. A stream's number at both ends | `id()`, `open_bulk_numbered` | **not yet**, for the same reason: binding the seal to that number changes the seal. Until then the window of numbers |
+| 3. A rate that can be taken away | `set_egress_rate(None)` holds | used. The 10 Gbit/s that stood for "no rate" is gone |
+| 4. Who dialled, in a link request | `LinkRequest::dialled` | used. A connection this node dialled counts for itself |
+| 5. The limit for one source, in the builder | `max_connections_per_source` | used, for TCP and WebSocket servers alike. TCP servers are built by leviculum's helpers again |
+| 6. The priority while a write waits | `priority_handle()` | used. A picture's rank moves while its write waits |
+| 7. A file on the pictures' link, under a rate | one short queue for all sessions of a node | nothing to do. Measured again below |
 
-- **Entry 3 is mended there** (a node whose rate is taken away passes on for others again). Edge
-  keeps its 10 Gbit/s in place of "no rate" until the pin moves, and drops it then.
-- **Limits for each neighbour and the block of an address or an identity have arrived.** Edge has
-  built none of its own. With the pin, Edge will count `NodeEvent::PeerBlocked`; whom Edge itself
-  has blocked is a question for its host first.
-- **Entry 7 stands, measured again:** the file on the same link under 8 Mbit/s, half of the
-  pictures within 46 ms and the longest 62 ms (46 and 60 on `ciris.3`). The other seven cases are
-  within 3 ms of the table below, but for the longest of "alone, no rate" (16 ms, 8 before) and of
-  "shaped: file on the same link, no rate" (10 ms, 23 before): one picture each in 1,500.
-- Entries 1, 2, 4, 5 and 6 are as they were. Leviculum's page names entry 4 as missing ("this one
-  is a contact").
+What leviculum has besides, and what Edge does with it:
+
+- **Limits for what a neighbour sends, and the block of an address that floods** are on without a
+  word from Edge. Edge counts `NodeEvent::PeerBlocked` (`LayerCounters::peer_blocked`) and reads no
+  address from it. A WebSocket or TCP server behind a proxy on another machine needs
+  `max_per_source: Some(0)`, as before; with it nothing is blocked for what comes through it.
+- **`block_address`, `block_identity`, `vouch_for_link`, `vouch_for_address`** are not called. Whom
+  a node blocks or vouches for is its host's word, and Edge has no call for the host to say it yet.
+  Edge keeps no list of its own in their place.
+- **`find_egress_rate`** is not turned on. It is off by default in leviculum, because it costs a
+  call more than it gains where somebody else uses the same line. Edge sets the rate from what its
+  host was told, or from its pacer's budget.
+- **`tcp_congestion_control`** is not set. Which one a server's TCP uses is the host's choice, and
+  Edge's config has no member for it yet.
+- **`set_forwarded_link`, `set_forward_admission`** are not used: Edge has no rule for what a node
+  passes on for others beyond `enable_transport`.
+
+What leviculum names as still missing, and Edge has not built: saying "this one is a contact" of
+somebody who asks through a relay that a flood comes through as well; the receiver's say about what
+it needs first; finding the uplink's rate on a line that others use.
 
 ## 1. A host key, or a host seal, for bulk packets
 
@@ -40,10 +53,19 @@ stream's id, offsets and lengths, `RESET` and `STOP` with their codes, and `TRAF
 how much of each priority is under way. A relay cannot read these today. Someone who records the
 link and later breaks X25519 learns how much went at which priority, and can have forged a refusal.
 
-**Until then.** Stream contents are sealed twice (20 bytes for each record, 26 for each stream, and
-a second AES-GCM pass). The frames above stay under Reticulum's key. Edge treats a refusal or a
-give-up and its code as unauthenticated: a stream that is opened again after one must be safe to
-receive twice (rule S6 in `src/mesh/streams.rs`).
+**Since `ciris.5`.** `set_bulk_key(&link, &BulkKey::new(key))` puts 32 bytes of the host's under
+every packet of a link's streams, at both ends, and `bulk_needs_key()` makes a node that opens no
+stream on a link before it has one. The seal stays Reticulum's (AES-256-CBC and HMAC-SHA256); the
+key is the link's and the host's together.
+
+**Edge now.** Not used yet. The 32 bytes would come from the link's hybrid keys, at the handshake
+and again at a promotion, one key for both directions. That is a new use of those keys, and the
+lanes are not Edge's to define: it goes to CIRISVerify and CC 5.3.3.10 first. Until then stream
+contents are sealed by Edge (20 bytes for each record, 26 for each stream), the frames above stay
+under Reticulum's key, and Edge treats a refusal or a give-up and its code as unauthenticated: a
+stream that is opened again after one must be safe to receive twice (rule S6 in
+`src/mesh/streams.rs`). With the key, S6 can go; whether the contents then still need Edge's own
+seal is a question for CC 5.3.3.10, which names the cipher.
 
 ## 2. A stream's own number at both ends
 
@@ -57,7 +79,14 @@ keeps a window of numbers and refuses one that is too far behind; the writer the
 under a new number. With leviculum's id at both ends Edge would bind the seal to it and keep no
 window.
 
-**Until then.** The window, and one refusal and reopening for a stream that waited too long.
+**Since `ciris.5`.** `BulkWriter::id()` and `BulkReader::id()` give the number, the same at both
+ends and never twice on a link, and `open_bulk_numbered()` gives it to the writer before the
+stream's meta is made.
+
+**Edge now.** Not used yet. The seal's number is Edge's own, carried in the sealed meta, and both
+are part of the construction as CIRISVerify has it in draft. Binding the key to leviculum's number
+changes that construction, so it waits for the same decision as entry 1. Until then the window, and
+one refusal and reopening for a stream that waited too long.
 
 ## 3. A rate that can be taken away again
 
@@ -67,8 +96,10 @@ others.
 **Why.** Edge sets the rate in one place (`Shared::set_uplink` in `src/mesh/node.rs`). When nothing
 limits the node any more (no told uplink, no call budget), the honest value is "no rate".
 
-**Until then.** A rate once set is never taken away: Edge sets 10 Gbit/s instead, and the adapter
-keeps the last rate if it is asked for none.
+**Since `ciris.4`.** Mended.
+
+**Edge now.** `Shared::set_uplink` gives the layer no rate when nothing limits the node, and the
+adapter passes that on. The 10 Gbit/s is gone.
 
 ## 4. In a link request: whether the interface is one this node dialled
 
@@ -80,9 +111,12 @@ seconds. Everything a relay passes on has the relay's address, so a node that mo
 reach through one relay has one source's budget for all of them. The relay is often one the node
 dialled itself, from its own configuration, and no stranger.
 
-**Until then.** Nothing is built: the rule knows no names and keeps no list. A node behind one relay
-sets `per_source` higher. This is the case leviculum's "I trust this neighbour" is for; with it this
-entry is done.
+**Since `ciris.5`.** `LinkRequest::dialled`.
+
+**Edge now.** A request over a connection that this node dialled counts for that connection, with
+the budget of an interface (`RequestLimits::per_interface`), and not for the address at its other
+end. A relay that connects to this node is a source like any other, as before. The rule still knows
+no names and keeps no list.
 
 ## 5. The limit for one source on a TCP server, in the builder
 
@@ -92,8 +126,13 @@ entry is done.
 **Why.** Edge raises the limit from 16 to 256 (an office behind one address has more than 16
 devices).
 
-**Until then.** Edge builds every TCP server from an `InterfaceConfig` and repeats what the three
-helpers set. If a helper learns a new default, Edge will not have it. Small.
+**Since `ciris.5`.** `ReticulumNodeBuilder::max_connections_per_source`, for every TCP and
+WebSocket server that names no number of its own.
+
+**Edge now.** The builder is told 256 once (`SERVER_MAX_PER_SOURCE`), and TCP servers are built by
+the three helpers again. A whole `InterfaceConfig` is left for the two things the helpers cannot
+say: a member-only port that never relays, and a number that is one server's own. A WebSocket
+server that names no number has 256 as well now; it was leviculum's 16.
 
 ## 6. Change a stream's priority while a write waits
 
@@ -102,9 +141,10 @@ same writer.
 
 **Why.** When the viewer looks at somebody else, the picture that is waiting should move at once.
 
-**Until then.** Edge cancels the waiting write (it has taken nothing then, as the documentation
-says), sets the priority and writes again. It works; a handle for the priority that can be held
-apart from the writer would make it one step. Small.
+**Since `ciris.5`.** `BulkWriter::priority_handle()`.
+
+**Edge now.** `StreamOut::rank` gives a handle (`StreamRank`) that the picture's writer keeps beside
+the stream. The rank of a picture that waits in a write moves at once.
 
 ## 7. A file on the same link as the pictures, under a rate
 
@@ -114,7 +154,7 @@ file on the same link with a rate. Its cases with and without a rate differ in s
 direction, so they do not compare with each other.
 
 **Why.** It is the usual case in Edge: two nodes whose identity link is shaped carry a call's
-pictures and a file's pieces on one link, the media link. Edge measured it (below): told 8 Mbit/s,
+pictures and a file's pieces on one link, the media link. Edge measured it on `ciris.3`: told 8 Mbit/s,
 half of the pictures took 46 ms and the longest 60 ms, where a picture alone takes 11 and 21 ms and
 the next picture comes after 40 ms. The pictures are opened with priority 0 and group 1, the file's
 streams with priority 3. Edge keeps both out of its own pacer, so the wait is below Edge. If the
@@ -123,14 +163,17 @@ traced where the picture waits. A guess, from leviculum's own notes: it takes at
 ahead from each stream's writer, a file has a stream for each chunk, and 16 KiB is 17 ms at this
 rate. If what is taken ahead on a link is not overtaken on that link, that would be the wait.
 
-Not read in the measurement: `lost_bytes` over `sent_bytes` in `bulk_stats`. Edge's link layer
-does not pass `bulk_stats` up yet, and loopback loses nothing.
+**Since `ciris.5`.** All sessions of a node share one short queue, and a file on a link holds
+nothing up that is written after it. leviculum's bench has the case.
 
-**Until then.** Nothing is built around it. No picture was lost or given up in the measurement.
+**Edge now.** Nothing to do, and nothing was built around it. Measured again on `ciris.5` (below):
+with the file on the same link, half of the pictures arrive within 27 ms and the longest takes
+38 ms, as with the file on another link.
 
 ## What Edge measured
 
-The check at the end of `streams-in-edge.md`: two whole Edge nodes in a call over leviculum on TCP
+On `0.36.0+ciris.5`; the numbers on `ciris.3` are in the last two columns. The check at the end of
+`streams-in-edge.md`: two whole Edge nodes in a call over leviculum on TCP
 loopback, one minute for each case. Pictures of 20 kB, 25 a second (4 Mbit/s), each a sealed stream
 of its own; sound every 20 ms; the viewer looks at the sender. A picture's time is from its capture
 until its stream ended whole at the viewer. The files are 4 MB each, pulled one after another.
@@ -142,21 +185,31 @@ until its stream ended whole at the viewer. The files are 4 MB each, pulled one 
 - **8 Mbit/s** is what the sender was told its uplink takes (`WireConfig::uplink_bps`); the link
   layer is given five in a hundred less. A picture of 20 kB takes 21 ms at that rate by itself.
 
-| case | pictures whole of shown | lost | longest | half within | sound heard of said | files whole |
-|---|---|---|---|---|---|---|
-| alone, no rate | 1500 of 1500 | 0 | 8 ms | 4 ms | 3001 of 3001 | |
-| file on another link, no rate | 1500 of 1500 | 0 | 11 ms | 4 ms | 2999 of 3000 | 168 (672 MB) |
-| shaped: alone, no rate | 1500 of 1500 | 0 | 14 ms | 4 ms | 3002 of 3001 | |
-| shaped: file on the same link, no rate | 1500 of 1500 | 0 | 23 ms | 5 ms | 3001 of 3001 | 166 (664 MB) |
-| alone, 8 Mbit/s | 1500 of 1500 | 0 | 18 ms | 11 ms | 3000 of 3001 | |
-| file on another link, 8 Mbit/s | 1500 of 1500 | 0 | 43 ms | 28 ms | 3001 of 3001 | 6 (24 MB) |
-| shaped: alone, 8 Mbit/s | 1500 of 1500 | 0 | 21 ms | 11 ms | 3001 of 3001 | |
-| shaped: file on the same link, 8 Mbit/s | 1500 of 1500 | 0 | 60 ms | 46 ms | 3000 of 3001 | 6 (24 MB) |
+| case | pictures whole of shown | lost | longest | half within | sound heard of said | files whole | longest on `ciris.3` | half on `ciris.3` |
+|---|---|---|---|---|---|---|---|---|
+| alone, no rate | 1500 of 1500 | 0 | 7 ms | 3 ms | 3002 of 3001 | | 8 ms | 4 ms |
+| file on another link, no rate | 1500 of 1500 | 0 | 12 ms | 4 ms | 3001 of 3001 | 204 (816 MB) | 11 ms | 4 ms |
+| shaped: alone, no rate | 1500 of 1500 | 0 | 8 ms | 3 ms | 3001 of 3001 | | 14 ms | 4 ms |
+| shaped: file on the same link, no rate | 1500 of 1500 | 0 | 14 ms | 5 ms | 3002 of 3001 | 197 (788 MB) | 23 ms | 5 ms |
+| alone, 8 Mbit/s | 1501 of 1500 | 0 | 25 ms | 23 ms | 3002 of 3001 | | 18 ms | 11 ms |
+| file on another link, 8 Mbit/s | 1501 of 1500 | 0 | 37 ms | 27 ms | 3001 of 3001 | 5 (20 MB) | 43 ms | 28 ms |
+| shaped: alone, 8 Mbit/s | 1501 of 1500 | 0 | 31 ms | 23 ms | 3001 of 3001 | | 21 ms | 11 ms |
+| shaped: file on the same link, 8 Mbit/s | 1501 of 1500 | 0 | 38 ms | 27 ms | 3002 of 3001 | 5 (20 MB) | 60 ms | 46 ms |
 
-No stream was given up. The sound is off by one where a frame was on its way when the minute
-began or ended. With a rate the file had what the call left: 24 MB in a minute is 3.2 Mbit/s.
+No stream was given up. A count is off by one where a picture or a frame was on its way when the
+minute began or ended. With a rate the file had what the call left: 20 MB in a minute is
+2.7 Mbit/s (24 MB on `ciris.3`).
 
-Without Edge, on the same machine and the same leviculum, `a_call_over_a_slow_uplink` with
+- **The file on the same link under a rate** costs a picture what a file on another link costs:
+  38 ms at the longest, where it was 60. That was entry 7.
+- **Alone under a rate, a picture takes its bare time now**, 23 ms in the middle where it was 11.
+  This is leviculum's doing and its page says so: a node that had been silent used to send 10 ms of
+  its rate at once, so half of a picture was gone before its time and stood in the next queue
+  instead. 20 kB at the 7.6 Mbit/s the layer is given take 21 ms.
+
+The comparison without Edge below is from `ciris.3` and was not run again.
+
+Without Edge, on the same machine and on leviculum `ciris.3`, `a_call_over_a_slow_uplink` with
 `MBIT=8 VIEWERS=1 LOAD=50 SECS=60` (release build; 30 pictures a second, 4 Mbit/s; the file goes to
 another peer):
 
@@ -165,12 +218,15 @@ another peer):
 | no | 17 ms | 8.4 ms | 8.4 ms | 8.9 ms | 11.2 ms | 0 | |
 | yes | 17 ms | 23.3 ms | 23.0 ms | 25.8 ms | 28.0 ms | 0 | 98 % |
 
-So for a file on another link Edge sees what leviculum alone shows: beside the file a picture
-takes about a third more than its bare time at the rate (23 of 17 ms there, 28 of 21 ms here).
-The file on the same link has nothing of leviculum's to be held against (entry 7).
+So on `ciris.3`, for a file on another link, Edge saw what leviculum alone showed: beside the file
+a picture took about a third more than its bare time at the rate (23 of 17 ms there, 28 of 21 ms
+here). leviculum's page for Edge has its own numbers for `ciris.5`, with the file on the same link
+too (20 ms in the middle and 24 ms at the longest, of 17 ms).
 
 The measurement is `node_measure_each_picture_until_it_is_whole_alone_and_beside_a_file` in
 `src/mesh/node/wire_witness_call_measure.rs` (ignored; run it by name with `--ignored --nocapture`).
+Not read in it: `lost_bytes` over `sent_bytes` in `bulk_stats`. Edge's link layer does not pass
+`bulk_stats` up yet, and loopback loses nothing.
 Edge's numbers are from a debug build on a machine of four cores with both nodes in one process,
 so they are upper bounds.
 
