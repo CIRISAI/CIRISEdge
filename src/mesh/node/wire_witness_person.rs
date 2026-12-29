@@ -343,6 +343,11 @@ async fn world_setup(
         settled(&ma) && settled(&mb)
     })
     .await;
+    // A node can owe a second pass: its own trigger came just after the check
+    // above had made one. That pass would read the feed after a test had put
+    // the person's rows, and A would hold them before the fetch asked (seen
+    // once, on Windows).
+    still(&ma, &mb).await;
     World {
         a,
         b,
@@ -350,6 +355,30 @@ async fn world_setup(
         mb,
         _net: net,
     }
+}
+
+/// Wait until neither node has counted anything for a second: whatever
+/// replication still owed is done. The nodes' clock stands, so nothing starts
+/// by itself afterwards. A test that compares counts, or that needs a row to
+/// travel one way and no other, takes its first reading after this.
+async fn still(ma: &MeshHandle, mb: &MeshHandle) {
+    let read = || (ma.metrics_totals(), mb.metrics_totals());
+    let mut last = read();
+    let mut quiet = 0;
+    for _ in 0..1200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = read();
+        if now == last {
+            quiet += 1;
+            if quiet == 20 {
+                return;
+            }
+        } else {
+            quiet = 0;
+            last = now;
+        }
+    }
+    panic!("the nodes never stood still: {last:?}");
 }
 
 async fn done(w: World) {
@@ -823,9 +852,11 @@ async fn node_a_self_only_person_and_a_nonexistent_identity_cannot_be_told_apart
     // Those rows also travel by ordinary replication, whenever it next runs.
     // It runs now and is waited for: inside one of the two fetches it would
     // be counted as a difference between them (seen on slow hosts, always in
-    // the first).
+    // the first). Holding the rows is not its end: the asker then advertises
+    // them itself, which on Windows fell into the first fetch.
     w.mb.store_changed();
     a_holds_all(&w, &ids).await;
+    still(&w.ma, &w.mb).await;
     let wants = total(&w.ma, "mesh_want_ids_sent");
     let before_a = w.ma.metrics_totals();
     let before_b = w.mb.metrics_totals();
