@@ -623,11 +623,22 @@ async fn a_tcp_server_keeps_more_than_sixteen_connections_from_one_address() {
     let (_node, port) = tcp_server_with(d.path(), Some(2)).await;
     let mut first = tokio::net::TcpStream::connect(lo(port)).await.unwrap();
     let mut second = tokio::net::TcpStream::connect(lo(port)).await.unwrap();
-    let mut third = tokio::net::TcpStream::connect(lo(port)).await.unwrap();
-    assert!(
-        closed_within(&mut third, Duration::from_secs(5)).await,
-        "the third from one address is closed"
-    );
+    // The server can close the third so early that the reset comes back from
+    // connect itself: that is the same refusal, a moment sooner. Nobody
+    // listening would be another error, and is not taken for it.
+    match tokio::net::TcpStream::connect(lo(port)).await {
+        Ok(mut third) => assert!(
+            closed_within(&mut third, Duration::from_secs(5)).await,
+            "the third from one address is closed"
+        ),
+        Err(e) => assert!(
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ),
+            "the third from one address: {e}"
+        ),
+    }
     assert!(!closed_within(&mut first, Duration::from_millis(50)).await);
     assert!(!closed_within(&mut second, Duration::from_millis(50)).await);
 }
