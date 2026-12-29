@@ -3278,7 +3278,7 @@ impl StorePort for PersistStore {
     }
 
     async fn cut_blob_if_withdrawn(&self, row: &RowId) -> Result<bool, PortError> {
-        self.cut_blob_if_withdrawn_impl(row).await
+        Box::pin(self.cut_blob_if_withdrawn_impl(row)).await
     }
 
     async fn mls_node_kid(&self) -> Result<[u8; 32], PortError> {

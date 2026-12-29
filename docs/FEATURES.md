@@ -1,6 +1,6 @@
 # CIRIS Edge 47.11.0: the features it has, and where each stands
 
-**47.11.0** is 47.10.1 on persist v63.8.0, CIRISVerify v27.4.0, Kernel 0.12.3 and leviculum 0.36.0+ciris.4: an
+**47.11.0** is 47.10.1 on persist v63.9.0, CIRISVerify v27.4.0, Kernel 0.16.2 and leviculum 0.36.0+ciris.4: an
 agent that runs on two devices of its owner's is one agent on both, and the owner reads on their own device what it
 keeps (CIRISAgent#840); a line that does not carry every voice takes some from each, and a voice that comes over two
 full lines is heard (#1271); a call finds out in seconds that its direct path is gone (#1276), and two who add each

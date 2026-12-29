@@ -3,15 +3,15 @@
 # v47.11.0: one agent on several devices
 
 **Back up the store before the first start.** The store is changed when this version opens it for the first time
-(persist v63.8.0, migrations V318 and V319), and 47.10.1 and older do not open it after that. On a node that holds
+(persist v63.9.0, migrations V318 to V320), and 47.10.1 and older do not open it after that. On a node that holds
 a constitutional halt, also one that is long over, the agents can pause once after the update, for up to 24 hours;
 persist's changelog says when, and how the holders can keep that from happening.
 
 **One agent on two devices.** An assistant that its owner runs on two devices of theirs can be one and the same
 on both: what it learns on one it knows on the other, and what it is told to forget is gone from both. Its notes
 travel between the owner's devices as the owner's own things do, sealed, and nobody else is sent them. The rest of
-it is in persist v63.8.0 and CIRISServer (CIRISAgent#840). persist v63.8.0 also brings security fixes; its changelog
-has them.
+it is in persist and CIRISServer (CIRISAgent#840). persist v63.8.0 and v63.9.0 also bring security fixes; their
+changelog has them.
 
 **Calls that hold on.** Four things that showed on real devices and in tests:
 
@@ -30,6 +30,9 @@ stopped after 20 seconds, and the one who called was told after five that nobody
 a minute to get in, and the one who called hears nothing of the kind meanwhile. And the first who answers is let in
 right away, not only when the call's own connection stands. And a device that has just come back and has many messages
 to catch up on takes what the call needs first.
+
+**Catching up costs a slow device far less.** Taking in one message needs about a fourth of the processor time it
+needed (persist v63.9.0).
 
 **Less work without a connection.** With the app in the background or without a network a node could keep a whole
 processor core busy with asking nobody. That is gone. And what two devices both have they no longer offer each other

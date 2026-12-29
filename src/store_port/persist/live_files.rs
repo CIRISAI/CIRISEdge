@@ -153,7 +153,6 @@ async fn store_port_live_files_a_restarted_adapter_serves_a_chunked_file_it_hold
 /// bytes has them; and one that takes a chunk of the second for held, because
 /// some row has it, and never fetches it.
 #[tokio::test]
-#[ignore = "CIRISPersist#1394: the second stream's manifest is not kept"]
 async fn store_port_live_files_the_same_file_in_two_rows_is_held_for_each_by_itself() {
     let r = room_fixture(0xf7).await;
     let s = &r.live.store;

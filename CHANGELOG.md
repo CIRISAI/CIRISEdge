@@ -4,12 +4,12 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 
 ## 47.11.0
 
-**Back up the store before the first start:** persist v63.8.0 changes it at the first open (V318, V319), and 47.10.1
+**Back up the store before the first start:** persist v63.9.0 changes it at the first open (V318 to V320), and 47.10.1
 and older do not open it after that.
 
 ### Security
-- persist v63.8.0 has fixes for who is given a row's words and files, and for when a room's key is used again. Its
-  changelog has them, under Security.
+- persist v63.8.0 and v63.9.0 have fixes for who is given a row's words and files, and for when a room's key is used
+  again. Their changelog has them.
 
 ### Fixed
 - **Where a line does not carry every voice, no speaker is lost for the others** (#1271). What did not fit was
@@ -103,8 +103,12 @@ and older do not open it after that.
   room. It was told 150 kbit/s for the rest of the call.
 
 ### Changed
-- **persist v63.8.0, with all of v63.7.0, and Kernel 0.12.3.** A device whose branch of a room's keys
-  lost is started again once another person of the room followed the other one.
+- **persist v63.9.0, with all of v63.7.0 and v63.8.0, and Kernel 0.16.2.** A device whose branch of a room's keys
+  lost is started again once another person of the room followed the other one. What it costs to take in a message
+  on a slow device is a good fourth of what it was: who is in a room is read again only after a row that can change
+  it. A file that a room's moderator took down is given to nobody any more, small ones that ride in their row
+  included. The same large public file can be posted twice (CIRISPersist#1394). A call goes on where somebody's room
+  key ended and the row names nothing that is held good of it.
 - **leviculum v0.36.0+ciris.4**, caught up with upstream. A call goes on while strangers flood a relay or the node
   that is called, over UDP too, and whoever has no business with a node does not fill its table of links. What one
   neighbour may send has a limit, and an address that floods a server is blocked for 10 minutes at first and an hour

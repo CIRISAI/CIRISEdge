@@ -472,7 +472,6 @@ async fn ends_rows_the_group_goes_on_after_a_device_whose_vouch_is_kept() {
 
 /// The same where nothing is kept of the device, as of a stolen one.
 #[tokio::test]
-#[ignore = "kernel 0.12.3 to 0.15.0 end the vouch for the Commits before the end as well: no head, ever (CC 5.1, CIRISKernel#172)"]
 async fn ends_rows_the_group_goes_on_after_a_device_that_nothing_is_kept_of() {
     for by_count in [false, true] {
         let (_, after, _, n) = Box::pin(heads_after_an_end(by_count, false)).await;

@@ -290,7 +290,6 @@ async fn voice_key_a_devices_leaf_leaves_the_call_once_its_room_key_has_ended() 
 /// The same where the row names nothing of the phone, as of a stolen one: the call has to have
 /// a key all the same.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "kernel 0.12.3 to 0.15.0 end the vouch for the Commits before the end as well: the call has no key, ever (CIRISKernel#172)"]
 async fn voice_key_a_call_goes_on_after_a_room_key_that_nothing_is_kept_of() {
     Box::pin(ends_a_room_key_in_a_call(
         [0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48],
