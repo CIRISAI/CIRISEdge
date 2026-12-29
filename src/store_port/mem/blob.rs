@@ -29,6 +29,9 @@ const RECEIPT_MARK: &[u8] = b"MEM-RECEIPT:";
 /// The retry hint the mem store gives under pressure.
 pub const MEM_PRESSURE_RETRY_MS: u32 = 1_000;
 
+/// The wait `holders_of` answers for a held row no holder list was set for.
+pub const HOLDERS_NOT_LISTED: &str = "blob_holders_not_listed";
+
 struct BlobRow {
     chunks: Vec<ChunkEntry>,
     audience: Audience,
@@ -204,7 +207,9 @@ impl MemStore {
         self.lock().blob.withdrawn.insert(row);
     }
 
-    /// What `holders_of(row)` answers.
+    /// What `holders_of(row)` answers. With none set, a held row's answer is
+    /// the wait `blob_holders_not_listed`; an empty list set here says that
+    /// nobody holds the file.
     pub fn set_holders(&self, row: RowId, holders: Holders) {
         self.lock().blob.holders.insert(row, holders);
     }
@@ -606,7 +611,9 @@ impl MemStore {
         }
         Ok(g.blob.holders.get(row).cloned().unwrap_or_else(|| {
             if g.blob.rows.contains_key(row) {
-                Holders::Peers(Vec::new())
+                // No list was set and this store keeps no receipts to read
+                // one from: it cannot say, which is not "nobody holds it".
+                Holders::Waiting(WaitKind::Other(Arc::from(HOLDERS_NOT_LISTED)))
             } else {
                 Holders::Waiting(WaitKind::MissingRow(*row))
             }

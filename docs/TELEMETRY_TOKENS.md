@@ -17,6 +17,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_disc_miss` | `src/blob/wire.rs` |
 | `blob_disc_piece` | `src/blob/wire.rs` |
 | `blob_holders_no_manifest` | `src/store_port/persist/blobs.rs` |
+| `blob_holders_not_listed` | `src/store_port/mem/blob.rs` |
 | `blob_inline_size_exceeded` | `src/store_port/persist/blobs.rs` |
 | `blob_manifest_bundle_malformed` | `src/store_port/persist/blobs/chunks.rs` |
 | `blob_miss` | `src/blob/wire.rs` |
@@ -100,6 +101,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_wire_candidate_undecided` | `src/mesh/wire/blob.rs` |
 | `blob_wire_event_lost` | `src/mesh/wire/blob.rs` |
 | `blob_wire_gate_wait` | `src/mesh/wire/blob.rs` |
+| `blob_wire_holders_none` | `src/mesh/wire/blob.rs` |
 | `blob_wire_inbox_spill` | `src/mesh/wire/blob.rs` |
 | `blob_wire_link_unknown` | `src/mesh/wire/blob.rs` |
 | `blob_wire_owed_hold_off` | `src/mesh/wire/blob.rs` |
@@ -1246,4 +1248,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1237 tokens.
+1239 tokens.

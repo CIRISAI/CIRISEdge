@@ -235,6 +235,20 @@ async fn unopened(
             );
         }
     }
+    // The room has a second file, which no node holds. The store lists the
+    // holders of a one-blob file by its receipts, and its list is believed:
+    // no node searched its links for either file. (The manifest of a chunked
+    // file is found by that search, so those runs are not counted.)
+    if kept == Kept::OneBlob {
+        for (n, name) in nodes.iter().zip(NAMES) {
+            let (searched, unanswered) = (n.count(CANDIDATE_SCAN), n.count(STORE_WAIT));
+            assert!(
+                searched <= unanswered,
+                "{run}: {name} searched for a holder {searched} times; \
+                 its store left {unanswered} questions unanswered"
+            );
+        }
+    }
     stop.store(true, Ordering::Relaxed);
     to.map(|at| (NAMES[at], took[at], format!("{:?}", tally(&nodes[at]))))
         .into()

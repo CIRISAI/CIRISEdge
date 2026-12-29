@@ -262,6 +262,12 @@ async fn the_plan_the_chunks_the_holders_and_the_owed_rows_are_answered() {
     };
     assert_eq!(h2.root, one[0]);
     // Holders.
+    assert_eq!(
+        s.holders_of(&row(1)).await.unwrap(),
+        Holders::Waiting(WaitKind::Other(Arc::from(HOLDERS_NOT_LISTED))),
+        "no list was set: the store cannot say"
+    );
+    s.set_holders(row(1), Holders::Peers(vec![]));
     assert_eq!(s.holders_of(&row(1)).await.unwrap(), Holders::Peers(vec![]));
     assert!(matches!(
         s.holders_of(&row(9)).await.unwrap(),
