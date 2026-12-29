@@ -69,6 +69,11 @@ pub struct DatagramModel {
     /// The line stands still for the last `.1` ms of every `.0`. What was held up goes on
     /// after it, over an uplink one after the other as fast as that is, and else all at once.
     pub still: Option<(u64, u64)>,
+    /// The receiving machine's timer wakes only every so many ms, as Windows' does
+    /// every 15: a datagram is handed out at the first wake-up after it came. One
+    /// that is due just after a wake-up then comes a whole wake-up behind one that
+    /// was sent after it and was due just before. 0: when it came.
+    pub wakes_ms: u64,
 }
 
 impl DatagramModel {
@@ -93,6 +98,16 @@ impl DatagramModel {
         // All at the same instant, and so in the order they were sent in.
         born + Duration::from_millis((ran / every + 1) * every)
     }
+
+    /// When the receiving machine hands out what came `at`: at its next wake-up.
+    fn wakes(&self, born: Instant, at: Instant) -> Instant {
+        if self.wakes_ms == 0 {
+            return at;
+        }
+        let came = u64::try_from((at - born).as_micros()).unwrap_or(0);
+        let every = self.wakes_ms * 1_000;
+        born + Duration::from_micros(came.div_ceil(every) * every)
+    }
 }
 
 impl Default for DatagramModel {
@@ -112,6 +127,7 @@ impl Default for DatagramModel {
             holds: None,
             through: None,
             still: None,
+            wakes_ms: 0,
         }
     }
 }
@@ -474,7 +490,7 @@ pub(super) fn send(
         let mut h = lock(&rx_node.heap);
         for (i, ms) in copies.into_iter().enumerate() {
             h.push(Reverse(Pending {
-                at: m.comes(born, base + Duration::from_millis(ms)),
+                at: m.wakes(born, m.comes(born, base + Duration::from_millis(ms))),
                 idx: idx * 2 + u64::try_from(i).unwrap_or(0),
                 to: to_key,
                 seq,

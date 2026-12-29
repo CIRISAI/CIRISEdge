@@ -2468,6 +2468,42 @@ async fn large_pictures_come_whole_over_a_line_that_loses() {
     }
 }
 
+/// A line with 3 ms of jitter that loses nothing, into a machine whose timer wakes
+/// every 15 ms, as Windows' does. What is due just after a wake-up is handed out a
+/// whole wake-up behind what was sent after it. Would catch: an end that takes
+/// what is late for lost and asks for it after 5 ms. The sender then sends again
+/// what is on its way, out of the share it has for what was really lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_coarse_timer_hands_out_late_is_not_asked_for() {
+    let w = two_on(1_323, 1..=4, 0).await;
+    let (a, b) = (w.nodes[0].hash, w.nodes[1].hash);
+    for (from, to) in [(a, b), (b, a)] {
+        let model = crate::mesh::link::mem::DatagramModel {
+            mtu: 1_323,
+            delay_ms: 1..=4,
+            wakes_ms: 15,
+            ..Default::default()
+        };
+        w.net.set_datagram_model(from, to, model);
+    }
+    w.deaf.store(true, Ordering::Relaxed);
+    w.join_all().await;
+    let came = both_ways(&w, 300_000, 20_000, 2).await;
+    for (n, c) in came.iter().enumerate() {
+        let counts = w.nodes[n].wire.call_counters();
+        assert_eq!(
+            (c.large, c.small, c.sounds),
+            (2, 58, 60),
+            "{c:?} {counts:?}"
+        );
+        // Nothing was lost, so all that is sent again is sent for nothing: by
+        // the old rule 52 to 170 datagrams a node in two seconds, now 1 to 25,
+        // while the end learns how late the line is.
+        let again = counts.get("call_datagram_sent_again").copied().unwrap_or(0);
+        assert!(again <= 40, "sent again for nothing: {again} {counts:?}");
+    }
+}
+
 /// A picture that can't be had any more: whoever sent it hears of it and is asked
 /// for a keyframe. Would catch: a receiver that says nothing, for then the picture
 /// stays broken until the encoder happens to make one.

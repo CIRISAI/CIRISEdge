@@ -76,8 +76,15 @@ const DONE_SPAN: u64 = 4_096;
 const BEFORE_THE_FIRST: u32 = 64;
 /// Datagrams missing at once on one link: past it the oldest are given up.
 const MAX_MISSING: usize = 2_048;
-/// How long a datagram may be behind the ones after it before it is asked for.
+/// How long a datagram may be behind the ones after it before it is asked for,
+/// on a line that hands them out in order.
 pub const ASK_AFTER_MS: u64 = 5;
+/// The longest a datagram is waited for before it is asked for, however late
+/// others came by themselves: a sound waits [`SOUND_WAITS_MS`] for the one
+/// before it, and the ask and its answer have to fit in that.
+pub const ASK_AFTER_MOST_MS: u64 = 25;
+/// How long it counts that a datagram came late by itself.
+const LATE_KEEP_MS: u64 = 4_000;
 /// The least time between two asks for one datagram.
 const ASK_AGAIN_MIN_MS: u64 = 20;
 /// How often one datagram is asked for.
@@ -793,6 +800,11 @@ pub struct Heard {
     wholes_seen: u64,
     /// How long an ask took to be answered, over the first asks.
     answer_ms: Option<u64>,
+    /// How late a datagram came by itself that was noted missing, the latest of
+    /// late, and when: a line that hands datagrams out of order has not lost
+    /// them, and what is asked for there is sent twice.
+    late_ms: u64,
+    late_at_ms: u64,
     /// The number of the datagram in hand.
     current: u32,
     /// The newest that was no repeat, and when it came.
@@ -835,8 +847,16 @@ impl Heard {
         };
         let at = Self::unwrap(newest, seq);
         if at <= newest {
-            if self.missing.remove(&at).is_some_and(|m| !m.maybe) {
-                self.gaps = self.gaps.saturating_sub(1);
+            if let Some(m) = self.missing.remove(&at) {
+                if !m.maybe {
+                    self.gaps = self.gaps.saturating_sub(1);
+                }
+                // It was behind, not lost.
+                let late = now_ms.saturating_sub(m.since_ms);
+                if late >= self.late_ms || now_ms.saturating_sub(self.late_at_ms) >= LATE_KEEP_MS {
+                    self.late_ms = late;
+                    self.late_at_ms = now_ms;
+                }
             }
             return;
         }
@@ -951,15 +971,26 @@ impl Heard {
         (self.answer_ms.unwrap_or(rtt_ms) * 3 / 2).max(ASK_AGAIN_MIN_MS)
     }
 
+    /// How long a datagram may be behind the ones after it before it is asked
+    /// for: [`ASK_AFTER_MS`] more than the latest one that came by itself of
+    /// late, and [`ASK_AFTER_MOST_MS`] at the most.
+    #[must_use]
+    pub fn ask_after(&self) -> u64 {
+        (self.late_ms + ASK_AFTER_MS).min(ASK_AFTER_MOST_MS)
+    }
+
     /// How long what was lost may take to come: all but the last ask, answered.
     #[must_use]
     pub fn repair_ms(&self, rtt_ms: u64) -> u64 {
-        ASK_AFTER_MS + u64::from(ASK_AT_MOST - 1) * self.again_after(rtt_ms)
+        self.ask_after() + u64::from(ASK_AT_MOST - 1) * self.again_after(rtt_ms)
     }
 
     /// The asks due now, and what is given up.
     pub fn due(&mut self, now_ms: u64, rtt_ms: u64) -> Vec<Vec<u8>> {
-        let again = self.again_after(rtt_ms);
+        if now_ms.saturating_sub(self.late_at_ms) >= LATE_KEEP_MS {
+            self.late_ms = 0;
+        }
+        let (again, after) = (self.again_after(rtt_ms), self.ask_after());
         let lost = &mut self.lost;
         self.missing.retain(|_, m| {
             let keep = now_ms.saturating_sub(m.since_ms) < MISSING_MS;
@@ -969,7 +1000,7 @@ impl Heard {
         let mut seqs = Vec::new();
         for (seq, m) in &mut self.missing {
             let due = match m.asked_ms {
-                None => m.since_ms + ASK_AFTER_MS,
+                None => m.since_ms + after,
                 Some(at) if m.asks < ASK_AT_MOST => at + again,
                 Some(_) => continue,
             };
@@ -1021,12 +1052,12 @@ impl Heard {
     /// When [`Heard::due`] or [`Heard::report`] has something to do next.
     #[must_use]
     pub fn next_due(&self, rtt_ms: u64) -> Option<u64> {
-        let again = self.again_after(rtt_ms);
+        let (again, after) = (self.again_after(rtt_ms), self.ask_after());
         let report = self.report_at();
         self.missing
             .values()
             .map(|m| match m.asked_ms {
-                None => m.since_ms + ASK_AFTER_MS,
+                None => m.since_ms + after,
                 Some(at) if m.asks < ASK_AT_MOST => (at + again).min(m.since_ms + MISSING_MS),
                 Some(_) => m.since_ms + MISSING_MS,
             })
