@@ -26,6 +26,15 @@ fn total(m: &MeshHandle, token: &str) -> u64 {
 /// Two nodes with the blob plane on, attributed to each other. `b_streams`
 /// false makes B a node of 47.10.0 or older: it knows no streams statement.
 async fn pair(net: &MemNet, b_streams: bool) -> (Spec, Spec, MeshHandle, MeshHandle) {
+    pair_with(net, b_streams, BlobWireConfig::default()).await
+}
+
+/// [`pair`] with B's blob wire set as given.
+async fn pair_with(
+    net: &MemNet,
+    b_streams: bool,
+    b_blob: BlobWireConfig,
+) -> (Spec, Spec, MeshHandle, MeshHandle) {
     let a = spec(net, "st-a", 0xD1);
     let b = spec(net, "st-b", 0xD2);
     learn(&a, &b);
@@ -36,7 +45,7 @@ async fn pair(net: &MemNet, b_streams: bool) -> (Spec, Spec, MeshHandle, MeshHan
     // it is in production: the streams statement is addressed by it.
     ca.own_kid = crate::store_port::peer_thumbprint(&a.me).unwrap();
     let mut cb = config(&b, b.layer.clone(), vec![]);
-    cb.wire.blob = Some(BlobWireConfig::default());
+    cb.wire.blob = Some(b_blob);
     cb.own_kid = crate::store_port::peer_thumbprint(&b.me).unwrap();
     if !b_streams {
         cb.wire.streams = Streams::Off;
@@ -126,6 +135,44 @@ async fn node_a_file_crosses_on_streams_between_two_nodes_that_read_them() {
     for m in [&ma, &mb] {
         assert_eq!(refusals(m), 0, "{:?}", m.refusal_totals());
     }
+    ma.shutdown(Duration::from_secs(2)).await;
+    mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// The chunks of a file are asked for together from a holder whose pieces
+/// come on streams, also where one chunk is more pieces than the inbox takes:
+/// a stream waits for room, so nothing is shed. B's inbox takes 16, twelve of
+/// them pieces, and a chunk here is sixteen pieces. Would catch: the window
+/// for frames counted for such a holder, which holds a node to one chunk of a
+/// file at a time (as it was up to 47.10 on every link with small pieces),
+/// and streams that fill the inbox so that frames are shed.
+#[tokio::test]
+async fn node_the_chunks_of_a_file_are_asked_for_together_from_a_holder_that_writes_streams() {
+    use crate::blob::pull::PULL_WINDOW_FULL;
+    use crate::mesh::wire::blob::IN_SHED;
+    let net = MemNet::new(43);
+    let small = BlobWireConfig {
+        inbox: 16,
+        ..BlobWireConfig::default()
+    };
+    let (a, b, ma, mb) = pair_with(&net, true, small).await;
+    eventually("each knows the other reads streams", || async {
+        ma.sh.streams.peer_reads(&b.me) && mb.sh.streams.peer_reads(&a.me)
+    })
+    .await;
+    // The first file shows how A's pieces come: until its first piece is
+    // here, the window may hold its second chunk back.
+    move_a_file((&a, &ma), (&b, &mb), 0x74).await;
+    let held_back = total(&mb, PULL_WINDOW_FULL);
+    move_a_file((&a, &ma), (&b, &mb), 0x75).await;
+    assert_eq!(
+        total(&mb, PULL_WINDOW_FULL),
+        held_back,
+        "no chunk of the second file waited for the window"
+    );
+    assert_eq!(total(&mb, IN_SHED), 0, "nothing was shed at B's inbox");
+    assert_eq!(total(&ma, PIECE_FRAMED), 0, "no piece went on the Channel");
+    assert_eq!(total(&mb, STREAM_PIECE_IN), total(&ma, STREAM_PIECE_OUT));
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
 }

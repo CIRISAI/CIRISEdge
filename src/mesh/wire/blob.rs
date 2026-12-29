@@ -1215,6 +1215,14 @@ enum BlobIn {
         peer: PeerRef,
         frame: BlobFrame,
     },
+    /// A piece that came on a stream. It holds one of the places the inbox
+    /// has for such pieces until it is taken out.
+    StreamPiece {
+        link: LinkHandle,
+        peer: PeerRef,
+        frame: BlobFrame,
+        room: tokio::sync::OwnedSemaphorePermit,
+    },
     LinkUp {
         link: LinkHandle,
         peer: PeerRef,
@@ -1336,6 +1344,11 @@ pub struct BlobWire {
     mark_queued: Arc<std::sync::atomic::AtomicBool>,
     /// A file row was admitted since the last change mark was read.
     file_came: Arc<std::sync::atomic::AtomicBool>,
+    /// The places of the inbox that pieces from streams may take: three
+    /// quarters of it. A stream waits for one, so however many streams come
+    /// at once, a quarter of the inbox stays for the frames that are shed
+    /// when it is full (wants, misses, cancels).
+    stream_room: Arc<tokio::sync::Semaphore>,
 }
 
 impl BlobWire {
@@ -1357,10 +1370,13 @@ impl BlobWire {
     ) -> (Self, Blobs, BlobWireTask) {
         let (tx, rx) = mpsc::channel(cfg.inbox.max(1));
         let shed: ShedNotes = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        // What the puller wants must fit what this inbox can queue: the
-        // window is three quarters of it (the rest is control frames).
+        // What the puller wants as frames must fit what this inbox can
+        // queue: the window is three quarters of it (the rest is control
+        // frames). Pieces from streams wait for one of as many places.
         let mut cfg = cfg;
-        cfg.pull.pieces_in_flight = cfg.pull.pieces_in_flight.min((cfg.inbox.max(4) / 4) * 3);
+        let for_pieces = (cfg.inbox.max(4) / 4) * 3;
+        cfg.pull.pieces_in_flight = cfg.pull.pieces_in_flight.min(for_pieces);
+        let stream_room = Arc::new(tokio::sync::Semaphore::new(for_pieces));
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let cancel_tx = cmd_tx.clone();
         let pulls_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1446,6 +1462,7 @@ impl BlobWire {
             shed,
             mark_queued,
             file_came,
+            stream_room,
         };
         (wire, blobs, task)
     }
@@ -1511,7 +1528,9 @@ impl BlobWire {
 
     /// A piece that arrived on a sealed stream of `link`, attributed to
     /// `peer`. It waits for room in the inbox: a slow store slows the stream,
-    /// not the link, and nothing is shed. `false`: the wire is gone.
+    /// not the link, and nothing is shed. The puller is told that it came on
+    /// a stream, and asks such a holder for more than one chunk at a time.
+    /// `false`: the wire is gone.
     pub async fn on_stream_piece(
         &self,
         link: LinkHandle,
@@ -1528,10 +1547,16 @@ impl BlobWire {
             total,
             bytes: Arc::from(bytes),
         };
-        self.tx
-            .send(BlobIn::Frame { link, peer, frame })
-            .await
-            .is_ok()
+        let Ok(room) = Arc::clone(&self.stream_room).acquire_owned().await else {
+            return false;
+        };
+        let piece = BlobIn::StreamPiece {
+            link,
+            peer,
+            frame,
+            room,
+        };
+        self.tx.send(piece).await.is_ok()
     }
 
     /// Ask for `row`'s disclosure set from up to three peers an UNSHAPED link
@@ -2029,7 +2054,17 @@ impl BlobWireTask {
     #[allow(clippy::too_many_lines)] // one match over the inputs
     fn handle(&mut self, input: BlobIn) {
         match input {
-            BlobIn::Frame { link, peer, frame } => self.frame(link, &peer, frame),
+            BlobIn::Frame { link, peer, frame } => self.frame(link, &peer, frame, false),
+            BlobIn::StreamPiece {
+                link,
+                peer,
+                frame,
+                room,
+            } => {
+                // Its place is free once it is out of the inbox.
+                drop(room);
+                self.frame(link, &peer, frame, true);
+            }
             BlobIn::LinkUp { link, peer, facts } => {
                 let rec = LinkRec {
                     link,
@@ -2300,7 +2335,8 @@ impl BlobWireTask {
         }
     }
 
-    fn frame(&mut self, link: LinkHandle, peer: &PeerRef, frame: BlobFrame) {
+    /// `stream`: it came on a stream of the link, not as a frame of its own.
+    fn frame(&mut self, link: LinkHandle, peer: &PeerRef, frame: BlobFrame, stream: bool) {
         let Some((_, rec)) = self.links.get(&link) else {
             self.count(LINK_UNKNOWN);
             return;
@@ -2335,6 +2371,7 @@ impl BlobWireTask {
                     offset,
                     total,
                     bytes: &bytes,
+                    stream,
                 });
                 self.run_pull(p);
             }

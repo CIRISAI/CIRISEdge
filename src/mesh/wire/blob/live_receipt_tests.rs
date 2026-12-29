@@ -154,7 +154,8 @@ async fn unopened(
         (to[1], from, (11, 21)),
         (to[0], to[1], (12, 22)),
     ] {
-        connect_told(&nodes[x], &nodes[y], handles, &stop, told.clone());
+        // Nodes of this build: each reads streams and says so.
+        connect_streams_told(&nodes[x], &nodes[y], handles, &stop, told.clone());
     }
     for at in to {
         host_signs(&f, &nodes, at, run.clone(), t0);

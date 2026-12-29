@@ -577,6 +577,77 @@ async fn a_flood_of_frames_sheds_at_the_inbox_and_never_blocks_the_caller() {
     pass(50).await;
 }
 
+/// Pieces from streams take three quarters of the inbox and wait for a place
+/// there; the rest stays for the frames that are shed when it is full. Would
+/// catch: streams that fill the whole inbox, so that a want, a miss or a
+/// cancel that comes meanwhile is shed, however many chunks are asked for at
+/// once.
+#[tokio::test(start_paused = true)]
+async fn pieces_from_streams_leave_room_in_the_inbox_for_frames() {
+    let cfg = BlobWireConfig {
+        inbox: 8,
+        ..BlobWireConfig::default()
+    };
+    // The wire with its task not run: nothing is taken out of the inbox.
+    let egress = MemEgress::new();
+    let gate = PieceGate::new();
+    let (done_tx, done_rx) = mpsc::channel(4);
+    let (_pacer_task, pacer) = PacerTask::with_gate(
+        egress.clone(),
+        egress,
+        Some(Arc::clone(&gate)),
+        Some(done_tx),
+    );
+    let hub = Arc::new(Hub {
+        links: Mutex::new(HashMap::new()),
+        outs: Mutex::new(HashMap::new()),
+    });
+    let counts: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&counts);
+    let count: CountFn = Arc::new(move |t| sink.lock().unwrap().push(t));
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (wire, _blobs, _task) = BlobWire::new(
+        cfg,
+        hub,
+        Arc::new(MemStore::new(IdRule::Sha256)),
+        Arc::new(TClock(Instant::now())),
+        pacer,
+        gate,
+        done_rx,
+        count,
+        shutdown_rx,
+        peer(7),
+    );
+    let shed = || {
+        counts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| **t == IN_SHED)
+            .count()
+    };
+    let piece = |i: u32| wire.on_stream_piece(LinkHandle(5), peer(9), 1, i * 4, 400, vec![0; 4]);
+    for i in 0..6 {
+        assert!(piece(i).await, "six of the eight places are for pieces");
+    }
+    let seventh = tokio::time::timeout(Duration::from_secs(1), piece(6)).await;
+    assert!(seventh.is_err(), "the seventh waits for a place");
+    for i in 0..2 {
+        wire.on_frame(
+            LinkHandle(5),
+            Some(peer(9)),
+            BlobFrame::Cancel { tags: vec![i] },
+        );
+    }
+    assert_eq!(shed(), 0, "two frames still fit");
+    wire.on_frame(
+        LinkHandle(5),
+        Some(peer(9)),
+        BlobFrame::Cancel { tags: vec![9] },
+    );
+    assert_eq!(shed(), 1, "and only then is one shed");
+}
+
 /// B-T7. A reader that yields the declared count publishes, holding one chunk
 /// at a time; one that yields fewer or more publishes nothing by name and
 /// leaves nothing stored.
@@ -764,9 +835,50 @@ type Told = Arc<dyn Fn(&PeerRef, &PeerRef, &BlobFrame) -> bool + Send + Sync>;
 fn connect_told(
     x: &Node,
     y: &Node,
+    handles: (u64, u64),
+    stop: &Arc<AtomicBool>,
+    told: Told,
+) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    connect_how(x, y, handles, stop, told, false)
+}
+
+/// [`connect_told`] between two nodes that read streams: a piece is handed
+/// over as a stream of the link hands it over, waiting for room at the
+/// receiver, and the puller is told so. Every other frame crosses as before.
+fn connect_streams_told(
+    x: &Node,
+    y: &Node,
+    handles: (u64, u64),
+    stop: &Arc<AtomicBool>,
+    told: Told,
+) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    connect_how(x, y, handles, stop, told, true)
+}
+
+/// A frame of the pump arrives: a piece on a stream when `streams`.
+async fn arrive(r: &Route, bf: BlobFrame, streams: bool) {
+    match bf {
+        BlobFrame::Piece {
+            tag,
+            offset,
+            total,
+            bytes,
+        } if streams => {
+            let (link, from) = (r.to_link, r.from_peer.clone());
+            r.to.on_stream_piece(link, from, tag, offset, total, bytes.to_vec())
+                .await;
+        }
+        bf => r.to.on_frame(r.to_link, Some(r.from_peer.clone()), bf),
+    }
+}
+
+fn connect_how(
+    x: &Node,
+    y: &Node,
     (hx, hy): (u64, u64),
     stop: &Arc<AtomicBool>,
     told: Told,
+    streams: bool,
 ) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let (px, py) = (x.peer.clone(), y.peer.clone());
     let (lx, ly) = (LinkHandle(hx), LinkHandle(hy));
@@ -825,7 +937,7 @@ fn connect_told(
                         n.fetch_add(1, Ordering::Relaxed);
                         let to = if r.from_peer == px { &py } else { &px };
                         if told(&r.from_peer, to, &bf) {
-                            r.to.on_frame(r.to_link, Some(r.from_peer.clone()), bf);
+                            arrive(r, bf, streams).await;
                         }
                     }
                 }
@@ -836,7 +948,7 @@ fn connect_told(
                             n.fetch_add(1, Ordering::Relaxed);
                             let to = if r.from_peer == px { &py } else { &px };
                             if told(&r.from_peer, to, &bf) {
-                                r.to.on_frame(r.to_link, Some(r.from_peer.clone()), bf);
+                                arrive(r, bf, streams).await;
                             }
                         }
                     }

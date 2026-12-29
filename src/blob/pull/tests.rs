@@ -114,6 +114,10 @@ struct World {
     second_lost: BTreeSet<RowId>,
     /// Those held wants, to open once the receipt comes.
     gated: Vec<(PeerRef, RowId, BlobWantEntry)>,
+    /// The network hands pieces over as a stream does, not as frames.
+    streams: bool,
+    /// The most wants that were out at once.
+    most_live: usize,
 }
 
 impl World {
@@ -168,6 +172,8 @@ impl World {
             shed_notes: false,
             second_lost: BTreeSet::new(),
             gated: Vec::new(),
+            streams: false,
+            most_live: 0,
         }
     }
 
@@ -335,6 +341,7 @@ impl World {
     /// Run until nothing is queued, one step at a time, bounded.
     fn run(&mut self) {
         for step in 0..200_000 {
+            self.most_live = self.most_live.max(self.book.live_tags());
             if let Some(o) = self.outq.pop_front() {
                 self.dispatch(o);
                 continue;
@@ -364,12 +371,14 @@ impl World {
                         continue;
                     }
                     self.now += 1;
+                    let stream = self.streams;
                     self.feed(PullIn::Piece {
                         from,
                         tag,
                         offset,
                         total,
                         bytes: &bytes,
+                        stream,
                     });
                 }
                 Some(Net::Miss { from, tags }) => {
@@ -569,6 +578,7 @@ fn only_the_stores_answer_ends_a_pull() {
                 offset,
                 total,
                 bytes: &[1, 2, 3],
+                stream: false,
             });
         }
         w.run();
@@ -800,6 +810,96 @@ fn the_window_holds_wants_to_the_pieces_the_receiver_can_queue() {
     assert!(w.complete());
 }
 
+/// A holder whose pieces come on a stream is asked for every chunk the other
+/// limits allow, not for what fits the window: a stream waits for room, so
+/// nothing of it is shed. Would catch: the window counted for such a holder,
+/// which holds a node to one chunk of a file at a time on a small-piece link.
+#[test]
+fn a_holder_whose_pieces_come_on_a_stream_is_outside_the_window() {
+    let cfg = PullConfig {
+        pieces_in_flight: 10,
+        ..PullConfig::default()
+    };
+    // As frames, never more than fit: three, and a fourth once two pieces
+    // of the first have come.
+    let mut w = World::with(cfg.clone(), 8, 900, &[(1, Behavior::Honest, 0)]);
+    w.start();
+    w.run();
+    assert!(w.complete());
+    assert_eq!(w.most_live, 4, "frames: what fits the window");
+    // On a stream: three until the first piece shows how they come, then
+    // all eight.
+    let mut w = World::with(cfg, 8, 900, &[(1, Behavior::Honest, 0)]);
+    w.streams = true;
+    w.start();
+    w.run();
+    assert!(w.complete());
+    w.assert_adopted_exactly_once();
+    assert_eq!(w.most_live, 8, "a stream: every chunk at once");
+}
+
+/// How a holder's pieces come is what its last piece shows, both ways. Would
+/// catch: a holder that once sent on a stream and now sends frames (another
+/// link of the peer, an older build behind the same key) kept outside the
+/// window, so that its frames are wanted faster than the inbox takes them.
+#[test]
+fn a_holder_that_goes_back_to_frames_is_inside_the_window_again() {
+    let cfg = PullConfig {
+        pieces_in_flight: 10,
+        // Each chunk goes to the store as it is whole.
+        adopt_batch: 1,
+        ..PullConfig::default()
+    };
+    let mut w = World::with(cfg, 12, 900, &[(1, Behavior::Silent, 0)]);
+    w.start();
+    w.run();
+    assert_eq!(w.book.live_tags(), 3, "nothing came yet: the window");
+    // One whole chunk of a live want, as a stream or as a frame.
+    let whole = |w: &mut World, stream: bool| {
+        let (tag, id) = w
+            .live
+            .iter()
+            .find(|((p, t), id)| w.book.want_live(p, *t, &w.row, id))
+            .map(|((_, t), id)| (*t, *id))
+            .expect("a live want");
+        let seq = (0..w.data.len()).find(|s| w.id(*s) == id).unwrap();
+        let data = Arc::clone(&w.data[seq]);
+        w.feed(PullIn::Piece {
+            from: peer(1),
+            tag,
+            offset: 0,
+            total: 900,
+            bytes: &data,
+            stream,
+        });
+        w.run();
+    };
+    whole(&mut w, true);
+    assert_eq!(
+        w.book.live_tags(),
+        8,
+        "a stream: as many as a pull may have"
+    );
+    whole(&mut w, true);
+    assert_eq!(
+        w.book.live_tags(),
+        8,
+        "and the next goes out as one is done"
+    );
+    let held_back = w.count(PULL_WINDOW_FULL);
+    whole(&mut w, false);
+    assert_eq!(
+        w.book.live_tags(),
+        7,
+        "a frame: 21 pieces are owed, no more is asked"
+    );
+    assert!(w.count(PULL_WINDOW_FULL) > held_back);
+    w.release(&peer(1));
+    w.run();
+    assert!(w.complete());
+    w.assert_adopted_exactly_once();
+}
+
 /// The other half: a holder that answers nothing for the whole silence limit is
 /// retired for the pull, and the pull parks (a wait), never fails.
 #[test]
@@ -845,6 +945,7 @@ fn a_piece_gap_is_re_wanted_from_the_bytes_held_and_nothing_is_fetched_twice() {
             offset: u32::try_from(off).unwrap(),
             total: 400,
             bytes: &data[off..off + len],
+            stream: false,
         });
     };
     feed(&mut w, 0, 100);
@@ -925,6 +1026,7 @@ fn in_endgame_the_second_holder_is_asked_for_the_last_chunk_the_first_to_verify_
         offset: 0,
         total: 900,
         bytes: &[0; 10],
+        stream: false,
     });
     w.run();
     assert_eq!(w.adopted.len(), before);
@@ -1081,6 +1183,7 @@ fn holders_are_ranked_by_path_then_untimed_first_then_lowest_round_trip() {
         offset: 0,
         total: 300,
         bytes: &data,
+        stream: false,
     });
     w.run();
     assert_eq!(w.asks[1].0, other, "the untimed holder is asked next");
@@ -1098,6 +1201,7 @@ fn holders_are_ranked_by_path_then_untimed_first_then_lowest_round_trip() {
         offset: 0,
         total: 300,
         bytes: &data,
+        stream: false,
     });
     w.run();
     assert_eq!(
@@ -1232,6 +1336,7 @@ fn a_file_of_many_chunks_is_planned_in_pages_and_completes() {
                         offset,
                         total,
                         bytes: &bytes,
+                        stream: false,
                     });
                 }
                 Net::Miss { .. } => {}
@@ -1291,6 +1396,7 @@ fn a_piece_never_asks_the_store() {
                 offset: u32::try_from(off).unwrap(),
                 total: 900,
                 bytes: &data[off..off + 300],
+                stream: false,
             },
             &mut outs,
         );
