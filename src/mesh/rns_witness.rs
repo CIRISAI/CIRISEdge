@@ -45,7 +45,7 @@ use super::driver::{Counters, DriverConfig, SystemClock};
 use super::frame::Frame;
 use super::handshake::{SoftStatic, StaticDecap};
 use super::keys::{NodeLinkKeys, OwnRoute, StaticKeySource};
-use super::link::{LinkHandle, LinkLayer};
+use super::link::{DatagramError, LinkHandle, LinkLayer};
 use super::node::{LinkOut, Mesh, MeshConfig, MeshHandle, RequestSigner, WireConfig};
 use super::peer::SessionConfig;
 use super::replicate::ReplicateConfig;
@@ -737,14 +737,28 @@ async fn node_a_direct_link_stays_when_its_path_is_new_and_when_the_server_resta
 async fn node_what_the_network_layer_refuses_is_counted() {
     let t = Through::up().await;
     let layer = &t.a.layer;
-    let link = (0..64)
-        .map(LinkHandle)
-        .find(|l| layer.datagram_mtu(*l).is_some())
-        .expect("a link");
-    // A slow rate, so that the queue to the interface fills on any machine.
-    layer.set_egress(Some(64_000), 4_000, 800);
-    for _ in 0..20_000 {
-        let _ = layer.try_send_datagram(link, &[7; 300]);
+    let up = || {
+        (0..64)
+            .map(LinkHandle)
+            .find(|l| layer.datagram_mtu(*l).is_some())
+    };
+    let mut link = up().expect("a link");
+    let end = std::time::Instant::now() + Duration::from_millis(WAIT_MS);
+    // A slow rate, so that the queue to the interface fills on any machine. It is set again
+    // and again, for the node may set one of its own meanwhile.
+    let mut sent = 0;
+    while sent < 20_000 {
+        if sent % 100 == 0 {
+            layer.set_egress(Some(64_000), 4_000, 800);
+        }
+        if layer.try_send_datagram(link, &[7; 300]) == Err(DatagramError::Closed) {
+            // Both had dialled, and this was the one of two links that is closed.
+            assert!(std::time::Instant::now() < end, "no link stays up");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            link = up().unwrap_or(link);
+            continue;
+        }
+        sent += 1;
         tokio::task::yield_now().await;
     }
     eventually("the node counts what was refused", || async {
