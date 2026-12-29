@@ -821,14 +821,24 @@ async fn node_a_link_request_over_its_window_is_counted() {
             ma.knows_peer(&b.me) && mb.knows_peer(&a.me)
         })
         .await;
-        assert_eq!(b.layer.request_counters().answered, 1);
+        // Who dialled is the order of two tasks: B hears A's announce on the
+        // connection and dials what it hears directly, so the link the two
+        // know each other by can be B's, and then B's rule has answered
+        // nothing yet (seen twice on one slow macOS host, where this line
+        // asserted that it had). A request of A's own takes the window's one
+        // answer then, unless the dial of A's node, still on its way, does.
+        let to_b = Destination {
+            hash: b.route.destination_hash,
+        };
+        if b.layer.request_counters().answered == 0 {
+            let _ = a.layer.dial(&to_b).await;
+        }
+        eventually("b's rule answered one request", || async {
+            b.layer.request_counters().answered == 1
+        })
+        .await;
 
-        let more = a
-            .layer
-            .dial(&Destination {
-                hash: b.route.destination_hash,
-            })
-            .await;
+        let more = a.layer.dial(&to_b).await;
         assert!(
             more.is_err(),
             "the second request is not answered: {more:?}"
