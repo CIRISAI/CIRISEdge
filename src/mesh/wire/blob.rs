@@ -334,6 +334,9 @@ pub const CANDIDATE_WAIT: &str = "blob_wire_candidate_undecided";
 /// A holder list the store could not give, replaced by the linked peers the
 /// row's own audience allows.
 pub const CANDIDATE_SCAN: &str = "blob_wire_candidate_scan";
+/// The store listed nobody as a holder of a file: nobody is asked, and the
+/// pull waits for the store's list to change.
+pub const HOLDERS_NONE: &str = "blob_wire_holders_none";
 const UNAVAILABLE_ADOPT_RETRY_MS: u32 = 5_000;
 
 /// The largest file the owed scan of a phone pulls on its own (no host
@@ -1386,7 +1389,7 @@ impl BlobWire {
             store: Arc::clone(&store),
             cmd: cmd_tx,
             publish_defer: Duration::from_millis(cfg.publish_defer_ms),
-            me,
+            me: me.clone(),
             pulls_held: Arc::clone(&pulls_held),
             owed_hold: Arc::new(owed_hold_tx),
             events: Arc::new(std::sync::Mutex::new(Some(ev_rx))),
@@ -1394,6 +1397,7 @@ impl BlobWire {
         let mark_queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let file_came = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let task = BlobWireTask {
+            me,
             shed: Arc::clone(&shed),
             mark_queued: Arc::clone(&mark_queued),
             file_came: Arc::clone(&file_came),
@@ -1625,6 +1629,8 @@ struct DiscSend {
 /// The task that owns both books. See [`BlobWire::new`].
 #[allow(clippy::struct_excessive_bools)] // independent facts, not one state
 pub struct BlobWireTask {
+    /// This node's own name: the one holder the store's list leaves out.
+    me: PeerRef,
     /// Pieces the inbox shed, noted for the puller.
     shed: ShedNotes,
     /// True while the node is suspended: no timer runs.
@@ -1799,8 +1805,11 @@ enum Job {
     },
     Holders {
         row: RowId,
-        /// The attributed linked peers, the candidates when the store lists none.
+        /// The attributed linked peers, the candidates when the store cannot
+        /// list the holders.
         linked: Vec<PeerRef>,
+        /// This node's own name.
+        me: PeerRef,
     },
     Has {
         row: RowId,
@@ -2982,7 +2991,8 @@ impl BlobWireTask {
                     let mut linked: Vec<PeerRef> = self.link_of.keys().cloned().collect();
                     linked.sort();
                     linked.truncate(MAX_CANDIDATES);
-                    self.job(Job::Holders { row, linked });
+                    let me = self.me.clone();
+                    self.job(Job::Holders { row, linked, me });
                 }
                 PullOut::AskHas { row, ids } => self.job(Job::Has { row, ids }),
                 PullOut::WantLink { peer, room } => match self.hub.link_to(&peer) {
@@ -4057,12 +4067,28 @@ async fn run_job(
                 entries,
             }
         }
-        Job::Holders { row, linked } => {
-            // The store's list rules when it gives one. When it cannot (a
-            // wait) or lists nobody, the candidates are the linked peers the
-            // row's own audience allows.
+        Job::Holders { row, linked, me } => {
+            // The store's list rules when it gives one, and a list of nobody
+            // is one: a peer with no receipt held here is refused at the
+            // receive gate, and once its receipt is held the store lists it.
+            // The one holder a list leaves out is this node's own key, so a
+            // peer linked under that key (the same key on a second device)
+            // is still a candidate. When the store cannot list (a wait: a
+            // chunked file whose manifest is not held; or it is unavailable),
+            // the candidates are the linked peers the row's own audience
+            // allows.
             let (answer, receipted) = match store.holders_of(&row).await {
                 Ok(Holders::Peers(list)) if !list.is_empty() => (Holders::Peers(list), true),
+                Ok(Holders::Peers(_)) => {
+                    let own: Vec<PeerRef> = linked.into_iter().filter(|p| *p == me).collect();
+                    if own.is_empty() {
+                        count(HOLDERS_NONE);
+                        (Holders::Peers(Vec::new()), true)
+                    } else {
+                        count(CANDIDATE_SCAN);
+                        (candidates(&store, &row, own, count).await, false)
+                    }
+                }
                 other => {
                     if other.is_err() {
                         count(STORE_WAIT);

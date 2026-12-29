@@ -90,7 +90,13 @@ fn node_over(
     wire_store: Arc<dyn StorePort>,
     store: Arc<MemStore>,
 ) -> Node {
-    node_over_quiet(n, cfg, wire_store, store, None)
+    node_over_quiet(n, cfg, wire_store, store, None, None)
+}
+
+/// [`node_over`] whose own name, to its wire and to the link layer, is `who`.
+fn node_as(n: u8, cfg: BlobWireConfig, wire_store: Arc<dyn StorePort>, who: &PeerRef) -> Node {
+    let dummy = Arc::new(MemStore::new(IdRule::Sha256));
+    node_over_quiet(n, cfg, wire_store, dummy, None, Some(who))
 }
 
 /// [`node_over`] whose task parks its timer while `quiet` is true.
@@ -100,6 +106,7 @@ fn node_over_quiet(
     wire_store: Arc<dyn StorePort>,
     store: Arc<MemStore>,
     quiet: Option<watch::Receiver<bool>>,
+    who: Option<&PeerRef>,
 ) -> Node {
     let egress = MemEgress::new();
     let gate = PieceGate::new();
@@ -119,7 +126,7 @@ fn node_over_quiet(
     let sink = Arc::clone(&counts);
     let count: CountFn = Arc::new(move |t| sink.lock().unwrap().push(t));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let me = peer(n);
+    let me = who.cloned().unwrap_or_else(|| peer(n));
     let (wire, blobs, task) = BlobWire::new(
         cfg,
         hub.clone(),
@@ -1086,6 +1093,55 @@ async fn a_pull_with_no_candidate_waits_by_the_named_token_until_a_holder_links_
     stop.store(true, Ordering::Relaxed);
 }
 
+/// The store lists the file's holders and lists nobody: that is its answer.
+/// A, linked, in the row's audience and holding the bytes, has no receipt the
+/// store reads, so it is not asked and no question of the audience is put to
+/// the store, however often the store's mark moves. When the store lists A,
+/// the pull is fetched from it. Catches a search for candidates on an empty
+/// list: every node did one every two seconds for each file nobody holds.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_lists_no_holder_is_believed() {
+    let (a, b, _c, chunks, ids, stop) = trio(&[1, 2]);
+    hold(&a, &chunks, &[1, 2]);
+    b.store.set_holders_unavailable(false);
+    b.store.set_holders(row(1), Holders::Peers(Vec::new()));
+    let (_to_b, to_a) = connect(&b, &a, (10, 20), &stop);
+    let mut pull = b.blobs.pull(row(1), None).await.expect("started");
+    let mut events = pull.events().expect("events");
+    for _ in 0..100 {
+        b.wire.store_changed();
+        pass(100).await;
+    }
+    let mut log = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        log.push(ev);
+    }
+    assert!(
+        log.iter()
+            .any(|e| matches!(e, PullEvent::Parked(crate::blob::pull::ParkCause::NoHolder))),
+        "the pull waits for a holder: {log:?}"
+    );
+    assert!(
+        b.count(HOLDERS_NONE) >= 1,
+        "the store's empty list was read"
+    );
+    assert_eq!(b.count(CANDIDATE_SCAN), 0, "nobody was searched for");
+    assert_eq!(to_a.load(Ordering::Relaxed), 0, "A was sent nothing");
+    assert!(b.store.held_blobs().is_empty());
+    // The store lists A: its receipt came.
+    b.store.set_holders(row(1), Holders::Peers(vec![peer(1)]));
+    b.wire.store_changed();
+    let end = within(60, pull.done()).await.expect("ended in time");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    let mut held = b.store.held_blobs();
+    held.sort();
+    let mut want = ids.clone();
+    want.sort();
+    assert_eq!(held, want);
+    assert_eq!(b.count(CANDIDATE_SCAN), 0, "the store's list ruled");
+    stop.store(true, Ordering::Relaxed);
+}
+
 #[test]
 fn only_the_peers_the_store_puts_in_the_audience_are_candidates() {
     let yes = MayServe::Yes { stored_len: 1 };
@@ -1110,8 +1166,9 @@ fn only_the_peers_the_store_puts_in_the_audience_are_candidates() {
 
 /// Two real engines, A holding an inline public file row and its bytes, B
 /// holding the row (replicated through the adapter's own `apply`) and not the
-/// bytes. B's `holders_of` is the real adapter's, `Unavailable`. B pulls over
-/// an attributed in-memory link; its store ends up holding the bytes.
+/// bytes. B's `holders_of` is the real adapter's: it lists nobody, for the one
+/// holder is B's own key, which a list leaves out. B pulls over an attributed
+/// in-memory link; its store ends up holding the bytes.
 ///
 /// Both engines are opened on the SAME key (one member on two devices), so the
 /// peer string each store is asked about is the member the room's audience
@@ -1174,7 +1231,8 @@ async fn a_pull_on_two_real_adapters_with_no_holder_list_lands_the_bytes() {
         "B does not hold the bytes"
     );
     // A and B are one key: the store lists no holder but this node itself,
-    // which it leaves out, so the pull finds A by the candidate scan.
+    // which it leaves out. A peer linked under the node's own key is the one
+    // candidate an empty list leaves, so the pull finds A.
     assert_eq!(
         b_live.store.holders_of(&frow).await.unwrap(),
         Holders::Peers(Vec::new()),
@@ -1183,11 +1241,10 @@ async fn a_pull_on_two_real_adapters_with_no_holder_list_lands_the_bytes() {
 
     let a_store: Arc<dyn StorePort> = Arc::new(r.live.store);
     let b_store: Arc<dyn StorePort> = Arc::new(b_live.store);
-    let dummy = || Arc::new(MemStore::new(IdRule::Sha256));
-    let a = node_over(1, BlobWireConfig::default(), a_store, dummy());
-    let b = node_over(2, BlobWireConfig::default(), b_store.clone(), dummy());
-    // The link layer attributes each end as the member both stores know.
-    let (a, b) = (rename(a, &me), rename(b, &me));
+    // Each node, and the link layer for each end, names itself as the member
+    // both stores know.
+    let a = node_as(1, BlobWireConfig::default(), a_store, &me);
+    let b = node_as(2, BlobWireConfig::default(), b_store.clone(), &me);
     let stop = Arc::new(AtomicBool::new(false));
     let (_to_a, to_b) = connect(&a, &b, (10, 20), &stop);
     let pull = b.blobs.pull(frow, None).await.expect("started");
@@ -1196,6 +1253,10 @@ async fn a_pull_on_two_real_adapters_with_no_holder_list_lands_the_bytes() {
     assert_eq!(b_store.has_blobs(&[id]).await.unwrap(), vec![true]);
     assert_eq!(&*b_store.get_blob(&id).await.unwrap().unwrap(), &bytes[..]);
     assert!(to_b.load(Ordering::Relaxed) > 0);
+    assert!(
+        b.count(CANDIDATE_SCAN) >= 1,
+        "its own key was the candidate"
+    );
     stop.store(true, Ordering::Relaxed);
 }
 
@@ -2640,6 +2701,7 @@ async fn a_suspended_node_arms_no_blob_deadline_wake() {
         store.clone(),
         store,
         Some(qrx),
+        None,
     );
     let a = peer(1);
     b.hub
