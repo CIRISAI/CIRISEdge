@@ -2259,39 +2259,48 @@ pub trait StorePort: Send + Sync + 'static {
 
     // ---- the blob receipt gates (J5) ---------------------------------------
 
-    /// **May this node offer or serve blob `id` to `peer`?** The Kernel's
-    /// `blob::may_offer`, answered unchanged: a file of at most 16 KiB is
-    /// `bytes_in_row`, no file row `no_file_row`, bytes not held
-    /// `bytes_not_held`, and a node whose own `here` is not signed yet waits
-    /// (`own_receipt_pending`). Asked before every offer and serve, every time.
+    /// **May this node offer or serve blob `id` of file row `row` to
+    /// `peer`?** The Kernel's `blob::may_offer`, answered unchanged: a file of
+    /// at most 16 KiB is `bytes_in_row`, no file row `no_file_row`, bytes not
+    /// held `bytes_not_held`, and a node whose own `here` is not signed yet
+    /// waits (`own_receipt_pending`). Asked before every offer and serve,
+    /// every time.
+    ///
+    /// `row` is the row the asker named. A chunk that two files name is
+    /// judged for the file of that row, never for the other: the two can be
+    /// in different rooms, received under different receipts, and one of them
+    /// taken down.
     ///
     /// Waits on: persist `ask::blobs::may_offer_blob`. The default answers `Unavailable` (a wait).
     async fn may_offer_blob(
         &self,
         peer: &PeerRef,
+        row: &RowId,
         id: &BlobId,
         link: &BlobLink,
         bytes_held: bool,
     ) -> Result<BlobVerdict, PortError> {
-        let _ = (peer, id, link, bytes_held);
+        let _ = (peer, row, id, link, bytes_held);
         Err(PortError::Unavailable(
             "may_offer_blob not provided".to_owned(),
         ))
     }
 
-    /// **May this node take blob `id` offered by `from`?** The Kernel's
-    /// `blob::may_receive`: asked before the pull and again when the bytes
-    /// arrive. `unsolicited_blob`, `sender_no_receipt` and `bytes_in_row` are
-    /// refusals; a row not held yet is a wait.
+    /// **May this node take blob `id` of file row `row` offered by `from`?**
+    /// The Kernel's `blob::may_receive`: asked before the pull and again when
+    /// the bytes arrive. `unsolicited_blob`, `sender_no_receipt` and
+    /// `bytes_in_row` are refusals; a row not held yet is a wait. `row` is
+    /// the row the pull is for, as in [`StorePort::may_offer_blob`].
     ///
     /// Waits on: persist `ask::blobs::may_receive_blob`. The default answers `Unavailable` (a wait).
     async fn may_receive_blob(
         &self,
         from: &PeerRef,
+        row: &RowId,
         id: &BlobId,
         link: &BlobLink,
     ) -> Result<BlobVerdict, PortError> {
-        let _ = (from, id, link);
+        let _ = (from, row, id, link);
         Err(PortError::Unavailable(
             "may_receive_blob not provided".to_owned(),
         ))

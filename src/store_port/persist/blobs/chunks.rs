@@ -264,14 +264,6 @@ impl PersistStore {
             .collect())
     }
 
-    /// The first place of blob `id` in a held chunked file, if any.
-    pub(super) async fn chunk_place(
-        &self,
-        id: &BlobId,
-    ) -> Result<Option<(RowId, Kind)>, PortError> {
-        Ok(self.blob_places(id).await?.into_iter().next())
-    }
-
     /// The plan of a chunked file: fetch the manifest first, then the chunks.
     pub(super) async fn chunk_plan(&self, row: &RowId, sid: &str) -> Result<PlanStep, PortError> {
         let Some(addr) = stream_address(sid) else {
@@ -531,33 +523,33 @@ impl PersistStore {
         Ok(out)
     }
 
-    /// The Kernel's gate over a blob of a chunked file at its place
-    /// (`row`, `kind`). `offer_held` is `Some(held)` for a serve to `peer`
-    /// (`held` its bytes), else the receive gate's sender is `peer`.
+    /// The Kernel's gate over blob `id` of the chunked file `row`, whose
+    /// stream is `sid`. The stream is what the gate is asked by, so it is the
+    /// asked row's own: the rows naming that stream are the ones judged, and
+    /// a digest its verified manifest does not name is `no_file_row` there.
+    /// The manifest can be asked by the stream's address; the gate takes its
+    /// digest. `offer_held` is `Some(held)` for a serve to `peer` (`held` its
+    /// bytes), else the receive gate's sender is `peer`.
     pub(super) async fn chunk_gate(
         &self,
         peer: &PeerRef,
-        (row, kind): (RowId, Kind),
+        (row, sid): (&RowId, &str),
         id: &BlobId,
         link: &BlobLink,
         offer_held: Option<bool>,
     ) -> Result<BlobVerdict, PortError> {
-        let Some((_, sid)) = self.chunked_row(&row).await? else {
-            return Ok(BlobVerdict::Wait(BlobWait::Row));
-        };
-        let sha = match kind {
-            Kind::Chunk(_) => id.0,
-            Kind::Manifest => {
-                match self
-                    .engine
-                    .file_plan(&EngineRowId(row.0))
-                    .await
-                    .map_err(|e| chunk_error(&e))?
-                {
-                    Some(p) => p.manifest,
-                    None => return Ok(BlobVerdict::Wait(BlobWait::Row)),
-                }
+        let sha = if stream_address(sid) == Some(id.0) {
+            match self
+                .engine
+                .file_plan(&EngineRowId(row.0))
+                .await
+                .map_err(|e| chunk_error(&e))?
+            {
+                Some(p) => p.manifest,
+                None => return Ok(BlobVerdict::Wait(BlobWait::Row)),
             }
+        } else {
+            id.0
         };
         let me = self.own_key().await?;
         let peer_key = peer.0.to_string();
@@ -565,12 +557,12 @@ impl PersistStore {
         match offer_held {
             Some(held) => chunk_gate_answer(
                 self.engine
-                    .may_offer_file_blob(&me, &peer_key, &sid, &sha, &facts, held)
+                    .may_offer_file_blob(&me, &peer_key, sid, &sha, &facts, held)
                     .await,
             ),
             None => chunk_gate_answer(
                 self.engine
-                    .may_receive_file_blob(&me, &peer_key, &sid, &sha, &facts)
+                    .may_receive_file_blob(&me, &peer_key, sid, &sha, &facts)
                     .await,
             ),
         }

@@ -593,6 +593,7 @@ async fn persist_adapter_an_inline_file_moves_between_two_offering_nodes() {
             b.store
                 .may_receive_blob(
                     &sender,
+                    &row,
                     &id,
                     &crate::store_port::BlobLink {
                         shaped: false,

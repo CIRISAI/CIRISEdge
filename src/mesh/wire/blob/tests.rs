@@ -1300,7 +1300,10 @@ async fn c_receipted_then_evicted(w: &crate::store_port::persist::live_tree::Tre
         whole_size: u64::try_from(w.blob.len()).unwrap(),
     };
     assert_eq!(
-        w.b.store.may_receive_blob(&pc, &id, &link).await.unwrap(),
+        w.b.store
+            .may_receive_blob(&pc, &w.row, &id, &link)
+            .await
+            .unwrap(),
         BlobVerdict::Go,
         "B holds C's `here` ({handed})"
     );
@@ -1929,11 +1932,14 @@ impl StorePort for PlanSays {
     async fn may_offer_blob(
         &self,
         peer: &PeerRef,
+        row: &RowId,
         id: &BlobId,
         link: &BlobLink,
         bytes_held: bool,
     ) -> Result<BlobVerdict, PortError> {
-        self.inner.may_offer_blob(peer, id, link, bytes_held).await
+        self.inner
+            .may_offer_blob(peer, row, id, link, bytes_held)
+            .await
     }
 }
 
@@ -2906,11 +2912,14 @@ impl StorePort for SlowServe {
     async fn may_offer_blob(
         &self,
         peer: &PeerRef,
+        row: &RowId,
         id: &BlobId,
         link: &BlobLink,
         bytes_held: bool,
     ) -> Result<BlobVerdict, PortError> {
-        self.inner.may_offer_blob(peer, id, link, bytes_held).await
+        self.inner
+            .may_offer_blob(peer, row, id, link, bytes_held)
+            .await
     }
     async fn cut_blob_if_withdrawn(&self, row: &RowId) -> Result<bool, PortError> {
         self.inner.cut_blob_if_withdrawn(row).await

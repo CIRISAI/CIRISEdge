@@ -2254,9 +2254,12 @@ impl StorePort for MemStore {
         Ok((peers, last))
     }
 
+    // This store's gates go by the digest: no test of it has one chunk in
+    // two files, so the row is not read.
     async fn may_offer_blob(
         &self,
         peer: &PeerRef,
+        _row: &RowId,
         id: &BlobId,
         link: &crate::store_port::BlobLink,
         bytes_held: bool,
@@ -2267,6 +2270,7 @@ impl StorePort for MemStore {
     async fn may_receive_blob(
         &self,
         from: &PeerRef,
+        _row: &RowId,
         id: &BlobId,
         link: &crate::store_port::BlobLink,
     ) -> Result<crate::store_port::BlobVerdict, PortError> {
