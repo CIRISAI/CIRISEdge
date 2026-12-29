@@ -895,11 +895,15 @@ impl PersistStore {
         // The own-copy reading takes the device keys the host reported; outside
         // their scope it waits, and nothing is ever cut (persist 63.1).
         let keys = self.reported_keys();
-        ciris_persist::ask::own_copy::with_device_keys(keys, async {
-            with_backend!(self, b => eb::cut_if_withdrawn(b, &EngineRowId(row.0), &me)
+        // Boxed: the store's cut is a large future since persist 63.9.
+        ciris_persist::ask::own_copy::with_device_keys(
+            keys,
+            Box::pin(async {
+                with_backend!(self, b => eb::cut_if_withdrawn(b, &EngineRowId(row.0), &me)
                 .await
                 .map_err(|e| plane_error(&e)))
-        })
+            }),
+        )
         .await
     }
 }

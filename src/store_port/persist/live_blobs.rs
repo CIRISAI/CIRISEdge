@@ -625,7 +625,11 @@ async fn store_port_live_blobs_a_withdrawn_file_is_kept_by_its_signer_and_cut_fo
             // Under the reported keys, as the port's own cut runs.
             ciris_persist::ask::own_copy::with_device_keys(
                 Some(std::collections::BTreeSet::new()),
-                ciris_persist::ask::blobs::cut_if_withdrawn(b.as_ref(), &row_engine(&row), &other),
+                Box::pin(ciris_persist::ask::blobs::cut_if_withdrawn(
+                    b.as_ref(),
+                    &row_engine(&row),
+                    &other,
+                )),
             )
             .await
             .expect("the cut")
