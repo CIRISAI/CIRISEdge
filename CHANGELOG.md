@@ -115,14 +115,16 @@ and older do not open it after that.
   key ended and the row names nothing that is held good of it. **For hosts:** a community that has no moderator takes
   nobody in or out until its members have chosen one, a chat of two that was founded without one included. persist's
   changelog says what a host does about it.
-- **leviculum v0.36.0+ciris.4**, caught up with upstream. A call goes on while strangers flood a relay or the node
+- **leviculum v0.36.0+ciris.5**, caught up with upstream. A call goes on while strangers flood a relay or the node
   that is called, over UDP too, and whoever has no business with a node does not fill its table of links. What one
   neighbour may send has a limit, and an address that floods a server is blocked for 10 minutes at first and an hour
   at the most (`LayerCounters::address_blocked`; which one is told nowhere). Not behind a proxy where a host allows
   any number of connections from one address. Phones, Apple silicon and ARM servers encrypt and hash with their
   processor's own instructions. A relay that searches many paths is as fast as an idle one, a transfer ends only on
   its receiver's word and does not come twice, and pictures on bulk streams come nearly as soon as the path can bring
-  them.
+  them. With `+ciris.5` streams hold up beside a file and somebody else's upload. Edge has bulk streams at the
+  door (`LinkLayer::open_stream`), and its calls and files do not go over them yet, nor does it use the other new
+  handles.
 - **A question about a file's bytes names the row it is about**: `StorePort::has_blobs`, `may_offer_blob` and
   `may_receive_blob` take it, and only that row answers. The same bytes can belong to files of two rows.
 - **CIRISVerify 27.4.0**: what an agent's further key signs is the agent's. It no longer brings `zbus` 3 along

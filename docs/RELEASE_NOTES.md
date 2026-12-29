@@ -49,7 +49,7 @@ and then neither saw the other's request (#1281).
 
 **Strangers do not end a call.** Whoever sends a relay more than it can deal with, or the node that is called, no
 longer holds up the calls that go through it, and its address is blocked for a while, for 10 minutes at first and
-an hour at the most. That comes with leviculum v0.36.0+ciris.4; take it on relays first. A relay behind a proxy that
+an hour at the most. That comes with leviculum v0.36.0+ciris.5; take it on relays first. A relay behind a proxy that
 has a public address has to allow any number of connections from one address (`max_per_source: Some(0)`), as before:
 then it blocks none.
 
