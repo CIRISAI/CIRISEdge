@@ -45,6 +45,10 @@ and older do not open it after that.
   group's keys rest on is told to every session when it is written now, judged alone, and offered at once. And a
   page has no more rows than the device decides in about half a second, eight at least: the session reads nothing of
   what comes in while it decides one. Counter: `mesh_advertise_first`.
+- **Nor behind what a peer may not have.** After a change a session asks the store again about every row it withholds
+  from its peer, up to 1,024 of them, and did nothing else until it was through: on a slow device for seconds, with
+  a call's Commit and Welcome behind it. It asks about as many as it decides in half a second now, in turns with the
+  rest, and about memberships and keys first.
 - **Whoever opened a call is not told that nobody is reached while the other is let in.** `CallEvent::Stranded` came
   five seconds after the other attended, on slow devices long before they could be in, and a new call in its place
   made it worse. While none of the others is in the call's group it comes after a minute, and from then on after five

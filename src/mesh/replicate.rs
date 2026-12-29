@@ -58,14 +58,16 @@
 //!    nothing newly allowed (a burst of changes during a catch-up) it doubles,
 //!    up to `reask_max_interval_ms`, and it is the shortest again after a pass
 //!    that found a `Yes`, on a new link, and after a quiet time.
-//!    A pass asks every withheld id again (`AskMayReceiveMany`, within
-//!    `max_pending_asks`): `Yes` is advertised, `No` stays withheld and is not
+//!    A pass asks every withheld id again (`AskMayReceiveMany` with `again`, at
+//!    most half of `max_pending_asks` out at a time; the driver asks them a few
+//!    at a time, in turns with all else it has to do, so that a slow store keeps
+//!    nothing waiting for the pass): `Yes` is advertised, `No` stays withheld and is not
 //!    asked again until the next trigger, `Waiting` joins the retry set. A
 //!    pass over an overflowed set instead rewinds to the start of the feed
 //!    and walks it whole.
 //!
 //!    Cost of a pass: no feed read and `N` store questions in
-//!    `ceil(N / max_pending_asks)` store calls, `N <= max_withheld`; plus one
+//!    at least `ceil(2 N / max_pending_asks)` store calls, `N <= max_withheld`; plus one
 //!    `Have` frame per `max_have_batch` ids that turned `Yes`, nothing for the
 //!    rest. A re-walk costs one feed read per `feed_page_limit` rows of the
 //!    whole feed and one question per row: the price of an overflow, paid at
@@ -835,6 +837,10 @@ pub enum Action {
     AskMayReceiveMany {
         /// `(statement, row)` per item, in the order the feed gave them.
         items: Vec<(StatementId, RowId)>,
+        /// Rows that were withheld, asked about again: nothing waits for the answers, so
+        /// they may be asked a few at a time and in between other things, and answered in
+        /// as many events.
+        again: bool,
     },
     /// Ask the store whether the peer may receive this statement, and feed
     /// back `Event::MayReceive`. Used where a single id is asked.
@@ -2875,7 +2881,8 @@ impl PeerSession {
                 .push_back((purpose, self.change_gen));
             self.ask_total += 1;
         }
-        a.push(Action::AskMayReceiveMany { items });
+        let again = matches!(purpose, Purpose::Reask);
+        a.push(Action::AskMayReceiveMany { items, again });
     }
 
     fn pop_ask(&mut self, id: StatementId) -> Option<(Purpose, u64)> {
@@ -3408,17 +3415,27 @@ impl PeerSession {
         min.saturating_mul(1u64 << shift).min(top)
     }
 
-    /// Ask the queued withheld ids, within the room left under
-    /// `max_pending_asks`, and end the pass when none is queued or asking.
+    /// Ask the queued withheld ids, at most half of `max_pending_asks` at a time, and end
+    /// the pass when none is queued or asking.
     fn pump_reask(&mut self, a: &mut Vec<Action>) {
         if !self.reask_active || !self.link_up {
             return;
         }
-        let room = self.cfg.max_pending_asks.saturating_sub(self.ask_total);
-        let batch: Vec<(StatementId, RowId)> = self
-            .withheld
-            .iter()
-            .filter(|(_, w)| w.state == ReaskState::Queued)
+        // No more than half the questions are ever these: a new row is asked about while
+        // they are out. What a group's keys or a membership rest on goes before the rest.
+        let asking = |w: &&Withheld| w.state == ReaskState::Asking;
+        let out = self.withheld.values().filter(asking).count();
+        let room = (self.cfg.max_pending_asks / 2)
+            .max(1)
+            .saturating_sub(out)
+            .min(self.cfg.max_pending_asks.saturating_sub(self.ask_total));
+        let queued = |first: bool| {
+            self.withheld
+                .iter()
+                .filter(move |(_, w)| w.state == ReaskState::Queued && (w.class < 2) == first)
+        };
+        let batch: Vec<(StatementId, RowId)> = queued(true)
+            .chain(queued(false))
             .take(room)
             .map(|(id, w)| (*id, w.row_id))
             .collect();
@@ -5132,7 +5149,7 @@ mod tests {
                         },
                     );
                 }
-                Action::AskMayReceiveMany { items } => {
+                Action::AskMayReceiveMany { items, .. } => {
                     let ids: Vec<StatementId> = items.iter().map(|(i, _)| *i).collect();
                     let got = block_on(store.may_receive_many(&peer, &ids)).unwrap();
                     let answers = items
@@ -6911,7 +6928,7 @@ mod tests {
                     row_id: *row_id,
                     answer: MayReceive::Yes,
                 })),
-                Action::AskMayReceiveMany { items } => queue.extend(
+                Action::AskMayReceiveMany { items, .. } => queue.extend(
                     s.on(Event::MayReceiveMany {
                         answers: items
                             .iter()
@@ -7436,7 +7453,7 @@ mod tests {
             .iter()
             .map(|a| match a {
                 Action::AskMayReceive { .. } => 1,
-                Action::AskMayReceiveMany { items } => items.len(),
+                Action::AskMayReceiveMany { items, .. } => items.len(),
                 _ => 0,
             })
             .sum::<usize>();
@@ -7450,7 +7467,7 @@ mod tests {
                 .iter()
                 .map(|a| match a {
                     Action::AskMayReceive { .. } => 1,
-                    Action::AskMayReceiveMany { items } => items.len(),
+                    Action::AskMayReceiveMany { items, .. } => items.len(),
                     _ => 0,
                 })
                 .sum::<usize>();
@@ -7898,7 +7915,7 @@ mod tests {
                     row_id: *row_id,
                     answer: MayReceive::Yes,
                 })),
-                Action::AskMayReceiveMany { items } => queue.extend(
+                Action::AskMayReceiveMany { items, .. } => queue.extend(
                     s.on(Event::MayReceiveMany {
                         answers: items
                             .iter()
@@ -8207,8 +8224,8 @@ mod tests {
                         row_id: *row_id,
                         answer: self.answer(*statement_id),
                     })),
-                    Action::AskMayReceiveMany { items } if keep => held.push(items.clone()),
-                    Action::AskMayReceiveMany { items } => queue.extend(
+                    Action::AskMayReceiveMany { items, .. } if keep => held.push(items.clone()),
+                    Action::AskMayReceiveMany { items, .. } => queue.extend(
                         s.on(Event::MayReceiveMany {
                             answers: items
                                 .iter()
@@ -8429,7 +8446,7 @@ mod tests {
                     let more = it.next().is_some();
                     queue.extend(s.on(Event::FeedPage { items: page, more }));
                 }
-                Action::AskMayReceiveMany { items } => {
+                Action::AskMayReceiveMany { items, .. } => {
                     if items.iter().any(|(i, _)| *i == sid(1)) {
                         held = Some(items.clone());
                     } else {

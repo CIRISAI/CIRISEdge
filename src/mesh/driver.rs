@@ -731,6 +731,20 @@ fn audience_fault_wait() -> MayReceive {
     MayReceive::Waiting(WaitKind::Other(Arc::from(AUDIENCE_FAULT)))
 }
 
+/// `rows` of them took so long: what one takes of late, in microseconds.
+fn took_each(us: &mut u64, rows: usize, took: Duration) {
+    let each = u64::try_from(took.as_micros())
+        .ok()
+        .and_then(|all| all.checked_div(rows as u64));
+    if let Some(each) = each {
+        *us = if *us == 0 {
+            each.max(1)
+        } else {
+            u64::midpoint(*us, each).max(1)
+        };
+    }
+}
+
 /// Which of the things a session has ready gets the next turn
 /// (`SessionLoop.tla`).
 ///
@@ -828,6 +842,10 @@ struct Driver {
     /// behind class 2 rows queued earlier.
     outbox: Outbox,
     held_read: Option<(Option<u8>, Option<crate::store_port::Cursor>, usize)>,
+    /// Withheld rows to ask about again, as many a turn as fit in [`PAGE_US`].
+    held_asks: VecDeque<(StatementId, crate::store_port::RowId)>,
+    /// The last page's turn went to these: a page goes next.
+    asks_last: bool,
     /// A feed page was read in this turn of the loop: a further page waits
     /// for the next turn, so frames that came meanwhile are taken first.
     page_in_turn: bool,
@@ -870,6 +888,8 @@ struct Driver {
     /// What one row of a page took to read and decide of late, in microseconds (0: no
     /// page yet).
     row_us: u64,
+    /// The same for one withheld row asked about again.
+    ask_us: u64,
     /// The link's reading of the required-set rule (CC 5.2); `None`: not
     /// read, or the store cannot name its seats: the whole diff both ways.
     reach: Option<Reach>,
@@ -1147,43 +1167,15 @@ impl Driver {
                 self.page_in_turn = true;
                 self.read_feed(class, cursor, limit).await.map(|e| vec![e])
             }
-            Action::AskMayReceiveMany { items } => {
-                // ONE store call for the whole page, with the row ids the feed
-                // gave: the store does not read each statement again.
-                let page = self
-                    .ctx
-                    .audience(|| s.may_receive_rows(&peer, &items))
-                    .await?;
-                let got = if let Some(got) = page {
-                    got
-                } else {
-                    // One row's fault fails the page's read: ask each alone,
-                    // so only the rows that fault wait.
-                    let mut each = Vec::with_capacity(items.len());
-                    for (id, _) in &items {
-                        each.push(
-                            self.ctx
-                                .audience(|| s.may_receive(&peer, id))
-                                .await?
-                                .unwrap_or_else(audience_fault_wait),
-                        );
-                    }
-                    each
-                };
-                // One answer per id. A store that answers short is read as
-                // "cannot say yet" for the rest: a wait, never a No.
-                let mut got = got.into_iter();
-                let answers = items
-                    .into_iter()
-                    .map(|(i, r)| {
-                        let ans = got.next().unwrap_or_else(|| {
-                            MayReceive::Waiting(WaitKind::Other(Arc::from("batch_answer_short")))
-                        });
-                        (i, r, ans)
-                    })
-                    .collect();
-                Ok(vec![Event::MayReceiveMany { answers }])
+            // Asked a few at a time, each a turn of the loop ([`Self::ask_again`]).
+            Action::AskMayReceiveMany { items, again: true } => {
+                self.held_asks.extend(items);
+                Ok(Vec::new())
             }
+            Action::AskMayReceiveMany {
+                items,
+                again: false,
+            } => Ok(vec![self.audience_of(items).await?]),
             Action::AskMayReceive {
                 statement_id,
                 row_id,
@@ -1423,6 +1415,73 @@ impl Driver {
         }
     }
 
+    /// Whether the peer may have each of `items`.
+    async fn audience_of(
+        &self,
+        items: Vec<(StatementId, crate::store_port::RowId)>,
+    ) -> Result<Event<'static>, Stop> {
+        let (s, peer) = (&*self.ctx.store, &self.ctx.peer);
+        // ONE store call for the whole page, with the row ids the feed
+        // gave: the store does not read each statement again.
+        let page = self
+            .ctx
+            .audience(|| s.may_receive_rows(peer, &items))
+            .await?;
+        let got = if let Some(got) = page {
+            got
+        } else {
+            // One row's fault fails the page's read: ask each alone,
+            // so only the rows that fault wait.
+            let mut each = Vec::with_capacity(items.len());
+            for (id, _) in &items {
+                each.push(
+                    self.ctx
+                        .audience(|| s.may_receive(peer, id))
+                        .await?
+                        .unwrap_or_else(audience_fault_wait),
+                );
+            }
+            each
+        };
+        // One answer per id. A store that answers short is read as
+        // "cannot say yet" for the rest: a wait, never a No.
+        let mut got = got.into_iter();
+        let answers = items
+            .into_iter()
+            .map(|(i, r)| {
+                let ans = got.next().unwrap_or_else(|| {
+                    MayReceive::Waiting(WaitKind::Other(Arc::from("batch_answer_short")))
+                });
+                (i, r, ans)
+            })
+            .collect();
+        Ok(Event::MayReceiveMany { answers })
+    }
+
+    /// Ask about withheld rows again, as many as the last ones say fit in [`PAGE_US`]. A
+    /// pass over hundreds of them took seconds on a slow device, with the peer's frames and
+    /// what a call waits for behind it (CIRISServer#1121).
+    async fn ask_again(&mut self) -> Option<Stop> {
+        let fit = match self.ask_us {
+            0 => PAGE_LEAST,
+            us => usize::try_from(PAGE_US / us)
+                .unwrap_or(usize::MAX)
+                .max(PAGE_LEAST),
+        };
+        let n = self.held_asks.len().min(fit);
+        let items = self.held_asks.drain(..n).collect();
+        let began = tokio::time::Instant::now();
+        let stop = match self.audience_of(items).await {
+            Ok(ev) => {
+                took_each(&mut self.ask_us, n, began.elapsed());
+                self.handle(ev).await.err()
+            }
+            Err(e) => Some(e),
+        };
+        self.asks_last = true;
+        stop
+    }
+
     /// Whether the ladder holds this feed read back for now: at a shed tier
     /// a session reads its next page no sooner than the wait after its last.
     /// The page is never made smaller (a page has a fixed cost, so a smaller
@@ -1503,21 +1562,6 @@ impl Driver {
         limit.min(fit.max(PAGE_LEAST))
     }
 
-    /// A page of `rows` took so long.
-    fn page_took(&mut self, rows: usize, took: Duration) {
-        let Some(each) = u64::try_from(took.as_micros())
-            .ok()
-            .and_then(|us| us.checked_div(rows as u64))
-        else {
-            return;
-        };
-        self.row_us = if self.row_us == 0 {
-            each
-        } else {
-            u64::midpoint(self.row_us, each)
-        };
-    }
-
     /// Read and decide the page of new rows that goes ahead of the walk. It
     /// takes the walk gate like any page, and not the walk's wait.
     async fn next_ahead(&mut self) -> Option<Stop> {
@@ -1543,7 +1587,7 @@ impl Driver {
                     })
                     .await
                     .err();
-                self.page_took(rows, began.elapsed());
+                took_each(&mut self.row_us, rows, began.elapsed());
                 stop
             }
             Err(e) => Some(e),
@@ -1581,7 +1625,7 @@ impl Driver {
                     _ => 0,
                 };
                 let stop = self.handle(ev).await.err();
-                self.page_took(rows, began.elapsed());
+                took_each(&mut self.row_us, rows, began.elapsed());
                 stop
             }
             Err(e) => Some(e),
@@ -1650,8 +1694,13 @@ impl Driver {
         self.handle(Event::Frame { frame: &f, now_ms }).await.err()
     }
 
-    /// The next page: of new rows, or of the walk.
-    async fn page_turn(&mut self, new_rows: bool) -> Option<Stop> {
+    /// The next page: of new rows, or of the walk (`resume`); in turns with them the
+    /// withheld rows to ask about again.
+    async fn page_turn(&mut self, new_rows: bool, resume: bool) -> Option<Stop> {
+        if !self.held_asks.is_empty() && !(self.asks_last && (new_rows || resume)) {
+            return Box::pin(self.ask_again()).await;
+        }
+        self.asks_last = false;
         self.ahead_last = new_rows;
         if new_rows {
             Box::pin(self.next_ahead()).await
@@ -1757,7 +1806,7 @@ impl Driver {
                 && self.paced_until.is_none()
                 && !held_class.is_some_and(|class| self.page_must_wait(class));
             let new_rows = new_rows && !(self.ahead_last && resume);
-            let page = new_rows || resume;
+            let page = new_rows || resume || !self.held_asks.is_empty();
             let began = clock.now_ms();
             let others_first = turns.others_first(began);
             let page_owed = turns.page_owed(page, began);
@@ -1785,7 +1834,7 @@ impl Driver {
                     // A page that has waited its time.
                     () = std::future::ready(()), if page_owed => {
                         took = Took::Page;
-                        stop = self.page_turn(new_rows).await;
+                        stop = self.page_turn(new_rows, resume).await;
                     }
                     permit = frames_out.reserve(), if !self.outbox.is_empty() => {
                         match (permit, self.outbox.pop()) {
@@ -1934,7 +1983,7 @@ impl Driver {
                     // Last, and only when nothing above is ready: the next page.
                     () = std::future::ready(()), if page => {
                         took = Took::Page;
-                        stop = self.page_turn(new_rows).await;
+                        stop = self.page_turn(new_rows, resume).await;
                     }
                 }
             }
@@ -2121,6 +2170,8 @@ pub async fn run_peer(
         admitted,
         outbox: Outbox::default(),
         held_read: None,
+        held_asks: VecDeque::new(),
+        asks_last: false,
         page_in_turn: false,
         paced_until: None,
         ahead_until: None,
@@ -2139,6 +2190,7 @@ pub async fn run_peer(
         rewants: cfg.rewants,
         first: cfg.first,
         row_us: 0,
+        ask_us: 0,
         reach: None,
         intake: None,
         reach_read_ms: None,
@@ -2442,7 +2494,7 @@ mod tests {
     async fn what_a_call_waits_for_goes_before_a_slow_devices_pages() {
         let (mut a, b) = (node("urn:a"), node("urn:b"));
         a.port = Arc::new(Flaky {
-            judge_ms: 40,
+            judge_ms: Arc::new(40.into()),
             inner: Arc::clone(&a.mem),
             fail_first: 0,
             seen: Mutex::new(BTreeMap::new()),
@@ -2483,6 +2535,72 @@ mod tests {
                 .get(crate::mesh::replicate::TOKEN_ADVERTISE_FIRST),
             1
         );
+        link.stop.send(true).unwrap();
+        link.a.await.unwrap();
+        link.b.await.unwrap();
+    }
+
+    /// A slow device asks again about 150 rows it withholds from a peer when a call's Commit
+    /// is written. Catches a Commit that waits for the whole pass: it took seconds, and
+    /// nothing else of the session went on meanwhile. And a pass that does not go on after
+    /// it: what the peer may have by then is never offered.
+    #[tokio::test]
+    async fn what_a_call_waits_for_goes_before_the_rest_of_a_pass_over_withheld_rows() {
+        let (mut a, b) = (node("urn:a"), node("urn:b"));
+        let judge_ms = Arc::<std::sync::atomic::AtomicU64>::default();
+        a.port = Arc::new(Flaky {
+            judge_ms: Arc::clone(&judge_ms),
+            inner: Arc::clone(&a.mem),
+            fail_first: 0,
+            seen: Mutex::new(BTreeMap::new()),
+            corrupt_on: None,
+            always_unavailable: None,
+            row_fault: None,
+            unservable: std::sync::atomic::AtomicU64::new(0),
+            audience_fault: Mutex::new(None),
+        });
+        let first = tokio::sync::broadcast::channel(8).0;
+        *a.first.lock().unwrap() = Some(first.clone());
+        let withheld: Vec<_> = (0..150u16)
+            .map(|i| a.put(&[b"for others".as_slice(), &i.to_be_bytes()].concat()))
+            .collect();
+        for (_, row) in &withheld {
+            a.mem.set_audience(*row, Audience::Keys(BTreeSet::new()));
+        }
+        let link = connect(&a, &b, 8, None, (None, None));
+        let count = |t| a.counters.get(t);
+        until("each was withheld", || {
+            count(crate::mesh::replicate::TOKEN_ADVERTISE_WITHHELD) >= 150
+        })
+        .await;
+        judge_ms.store(20, Ordering::Relaxed);
+        let passes = count(crate::mesh::replicate::TOKEN_ADVERTISE_REASK_PASS);
+        a.put(b"a change");
+        until("a pass is under way", || {
+            count(crate::mesh::replicate::TOKEN_ADVERTISE_REASK_PASS) > passes
+        })
+        .await;
+        let before = a.mem.asks();
+        let (id, row) = a.put(b"the commit");
+        let new = NewRow {
+            id,
+            row,
+            family: Arc::from("mls:commit"),
+            size: 10,
+        };
+        first.send(new).unwrap();
+        until("the commit is there", || b.ids().contains(&id)).await;
+        // Half a second of them is 25, and the one under way was as many at most.
+        let meanwhile = a.mem.asks() - before;
+        assert!(meanwhile <= 60, "{meanwhile} of 150 questions before it");
+        // Now the peer may have them all: this pass or the next offers them.
+        for (_, row) in &withheld {
+            a.mem
+                .set_audience(*row, Audience::Keys(BTreeSet::from([b.peer.clone()])));
+        }
+        judge_ms.store(0, Ordering::Relaxed);
+        a.wake.bump();
+        until("the peer has what it may have", || b.ids().len() == 152).await;
         link.stop.send(true).unwrap();
         link.a.await.unwrap();
         link.b.await.unwrap();
@@ -2904,7 +3022,7 @@ mod tests {
     struct Flaky {
         inner: Arc<MemStore>,
         /// How long one audience question takes.
-        judge_ms: u64,
+        judge_ms: Arc<std::sync::atomic::AtomicU64>,
         fail_first: u32,
         seen: Mutex<BTreeMap<&'static str, u32>>,
         corrupt_on: Option<&'static str>,
@@ -3009,8 +3127,9 @@ mod tests {
             id: &StatementId,
         ) -> Result<MayReceive, PortError> {
             self.gate("may_receive")?;
-            if self.judge_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(self.judge_ms)).await;
+            let ms = self.judge_ms.load(Ordering::Relaxed);
+            if ms > 0 {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
             }
             if *self.audience_fault.lock().unwrap() == Some(*id) {
                 return Err(PortError::Corrupt("audience read: test".into()));
@@ -3150,7 +3269,7 @@ mod tests {
 
     fn flaky(n: &mut Node, fail_first: u32, corrupt_on: Option<&'static str>) {
         n.port = Arc::new(Flaky {
-            judge_ms: 0,
+            judge_ms: Arc::default(),
             inner: Arc::clone(&n.mem),
             fail_first,
             seen: Mutex::new(BTreeMap::new()),
@@ -3166,7 +3285,7 @@ mod tests {
     /// that one row. Returns the store, to read its count.
     fn flaky_row_fault(n: &mut Node, id: StatementId) -> Arc<Flaky> {
         let f = Arc::new(Flaky {
-            judge_ms: 0,
+            judge_ms: Arc::default(),
             inner: Arc::clone(&n.mem),
             fail_first: 0,
             seen: Mutex::new(BTreeMap::new()),
@@ -3183,7 +3302,7 @@ mod tests {
     /// A store on which one kind of call always answers `Unavailable`.
     fn flaky_always(n: &mut Node, kind: &'static str) {
         n.port = Arc::new(Flaky {
-            judge_ms: 0,
+            judge_ms: Arc::default(),
             inner: Arc::clone(&n.mem),
             fail_first: 0,
             seen: Mutex::new(BTreeMap::new()),
@@ -3230,7 +3349,7 @@ mod tests {
     async fn one_rows_audience_fault_waits_that_row_and_the_session_goes_on() {
         let (mut near, far) = (node("urn:a"), node("urn:b"));
         let flaky_store = Arc::new(Flaky {
-            judge_ms: 0,
+            judge_ms: Arc::default(),
             inner: Arc::clone(&near.mem),
             fail_first: 0,
             seen: Mutex::new(BTreeMap::new()),
