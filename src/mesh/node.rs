@@ -49,7 +49,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -926,8 +926,6 @@ struct Shared {
     read_streams: bool,
     /// What the host was told the uplink takes ([`WireConfig::uplink_bps`]).
     uplink_told: Option<u64>,
-    /// The link layer was given a rate. It is never taken away again.
-    uplink_set: AtomicBool,
     person_pace_ms: u64,
     accord_bundles: AccordBundles,
     /// Which peer was handed which accord frames (CIRISEdge#1210).
@@ -1480,7 +1478,6 @@ impl Mesh {
             bulk_repl: wire.bulk_repl,
             read_streams: wire.streams == streams::Streams::Read && streams_in.is_some(),
             uplink_told: wire.uplink_bps.filter(|u| *u > 0),
-            uplink_set: AtomicBool::new(false),
             person_pace_ms: wire.person_pace_ms,
             accord_bundles: wire.accord_bundles,
             accord_shown: Mutex::new(super::accord::AccordShown::default()),
@@ -3359,10 +3356,6 @@ impl EgressPort for LayerEgress {
     }
 }
 
-/// What the link layer is given where the node knows no rate any more and
-/// had one before: above what any uplink takes, so nothing waits in the node,
-/// as with no rate at all.
-const RATE_NOT_BINDING_BPS: u64 = 10_000_000_000;
 /// Counted each time the link layer is given another rate.
 pub const TOKEN_UPLINK_RATE_SET: &str = "mesh_uplink_rate_set";
 
@@ -3384,9 +3377,8 @@ impl Shared {
     ///   queue read as a full line, and the budget would cut for ever. The
     ///   budget is not a measure of the uplink; the link layer is to find
     ///   that itself, and this is where its number will go;
-    /// - else, once a rate was given, [`RATE_NOT_BINDING_BPS`]. A rate is
-    ///   never taken away again: a node on leviculum 0.36.0+ciris.3 whose
-    ///   rate is cleared can drop what it passes on for others.
+    /// - else none: nothing limits the node, packets leave as the interfaces
+    ///   take them and nothing waits in the node.
     ///
     /// Streams are not charged to the pacer and are not held by it: each
     /// link's session paces itself, under this rate.
@@ -3394,16 +3386,6 @@ impl Shared {
         let rate = match self.uplink_told {
             Some(told) => Some((told.saturating_mul(95) / 100).max(1)),
             None => pacer_bps,
-        };
-        let rate = match rate {
-            Some(r) => {
-                self.uplink_set.store(true, Ordering::Relaxed);
-                Some(r)
-            }
-            None => self
-                .uplink_set
-                .load(Ordering::Relaxed)
-                .then_some(RATE_NOT_BINDING_BPS),
         };
         if rate.is_some() {
             self.rec.count(TOKEN_UPLINK_RATE_SET, Scope::Node);

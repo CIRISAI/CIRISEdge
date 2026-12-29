@@ -22,8 +22,11 @@ its host says. Nothing listens on a phone or a laptop unless the host fills `lis
   that terminates TLS (nginx, Caddy) in front and bind the listener to loopback.
 - `RnsLink::websocket_listen_addrs()` says what is bound, port 0 read as the port the system gave.
 - **A port that is taken leaves that listener out**, with a warning, and the node starts without it.
-- One source (an IPv4 address or an IPv6 /64) may hold 16 connections. Behind a proxy every peer has
-  the proxy's address, so lift the limit there and set one in the proxy. It is on the interface:
+- One source (an IPv4 address or an IPv6 /64) may hold 256 connections, as on a TCP server
+  (`SERVER_MAX_PER_SOURCE`; it was 16 up to 47.10). An address that floods a server is blocked by
+  leviculum for a time. Behind a proxy on another machine every peer has the proxy's address, so lift
+  the limit there and set one in the proxy; with no limit, no address is blocked for what comes through
+  this listener either. A proxy on the same machine is never blocked. It is on the interface:
 
 ```rust
 config.interfaces.push(InterfaceConfig::WebSocketServer {

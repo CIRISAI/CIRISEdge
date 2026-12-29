@@ -424,13 +424,13 @@ async fn node_told_its_uplink_gives_the_layer_that_less_five_in_a_hundred_and_no
     ma.shutdown(Duration::from_secs(2)).await;
 }
 
-/// Would catch a rate that is taken away again, which on leviculum
-/// 0.36.0+ciris.3 can drop what the node passes on for others. A node that
-/// was told no uplink has no rate until its pacer's budget is in force; it
-/// then has the pacer's; and when the budget lifts it keeps a rate, one that
-/// holds nothing back, and is never without one again.
+/// Would catch a rate that stays once nothing limits the node any more, or a
+/// stand-in for "no rate" that still makes packets wait in the node. A node
+/// that was told no uplink has no rate until its pacer's budget is in force;
+/// it then has the pacer's; and when the budget lifts the rate is taken away
+/// again.
 #[tokio::test]
-async fn node_whose_pacers_budget_lifts_keeps_a_rate_at_the_layer() {
+async fn node_whose_pacers_budget_lifts_takes_its_rate_away_again() {
     let net = MemNet::new(73);
     let a = paired(&net, "a", 0xa1);
     let pa = Arc::new(Profiled::new(a.layer.clone(), None));
@@ -452,23 +452,17 @@ async fn node_whose_pacers_budget_lifts_keeps_a_rate_at_the_layer() {
             .is_some_and(|(r, _, _)| r.is_some_and(|r| r >= 64_000))
     })
     .await;
-    let set_at = pa.all().iter().position(|(r, _, _)| r.is_some()).unwrap();
 
     pa.age.store(u64::MAX, Ordering::SeqCst);
     eventually("the budget lifted", || async {
         total_of(&ma, "mesh_budget_lifted") >= 1
     })
     .await;
-    eventually("the layer keeps a rate that holds nothing back", || async {
-        pa.last().map(|(r, _, _)| r) == Some(Some(10_000_000_000))
+    eventually("the layer has no rate again", || async {
+        pa.last().map(|(r, _, _)| r) == Some(None)
     })
     .await;
-    assert!(
-        pa.all()[set_at..].iter().all(|(r, _, _)| r.is_some()),
-        "never without a rate again: {:?}",
-        pa.all()
-    );
-    assert!(total_of(&ma, crate::mesh::node::TOKEN_UPLINK_RATE_SET) >= 2);
+    assert!(total_of(&ma, crate::mesh::node::TOKEN_UPLINK_RATE_SET) >= 1);
     ma.shutdown(Duration::from_secs(2)).await;
 }
 

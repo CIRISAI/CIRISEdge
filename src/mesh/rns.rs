@@ -48,7 +48,7 @@ mod streams;
 
 pub use consent::{ConsentReason, LocalNetworkConsent, LocalNetworkGauges, LocalNetworkUse};
 pub use iface::{
-    AutoConfig, IfacConfig, InterfaceConfig, RNodeConfig, SerialLine, TCP_SERVER_MAX_PER_SOURCE,
+    AutoConfig, IfacConfig, InterfaceConfig, RNodeConfig, SerialLine, SERVER_MAX_PER_SOURCE,
 };
 pub use strangers::{RequestCounters, RequestGate, RequestLimits, Verdict as RequestVerdict};
 
@@ -1175,6 +1175,7 @@ struct AtomicCounters {
     carrier_closed: AtomicU64,
     dial_reasked: AtomicU64,
     announce_repeated: AtomicU64,
+    peer_blocked: AtomicU64,
 }
 
 /// What the reaper and the event pump counted.
@@ -1208,6 +1209,10 @@ pub struct LayerCounters {
     /// Times the own announce was put on the other lines, once the line to a
     /// contact code's address was up.
     pub announce_repeated: u64,
+    /// Times leviculum blocked an address for what it sent to a server of
+    /// this node (a flood, or packets that are none). Whom and for how long
+    /// is leviculum's to say; no address is kept here.
+    pub peer_blocked: u64,
 }
 
 /// How long a record whose link the node has dropped is kept before the layer
@@ -1596,6 +1601,7 @@ impl RnsLink {
             carrier_closed: c.carrier_closed.load(Ordering::Relaxed),
             announce_repeated: c.announce_repeated.load(Ordering::Relaxed),
             dial_reasked: c.dial_reasked.load(Ordering::Relaxed),
+            peer_blocked: c.peer_blocked.load(Ordering::Relaxed),
         }
     }
 
@@ -1658,7 +1664,9 @@ fn node_builder(
         .port_mapping(port_mapping_settings(config))
         .link_keepalive(limits.keepalive_secs)
         .data_channel_capacity(limits.data_capacity)
-        .max_links(Some(limits.max_links));
+        .max_links(Some(limits.max_links))
+        // For every TCP and WebSocket server that names no number of its own.
+        .max_connections_per_source(SERVER_MAX_PER_SOURCE);
     if let Some(capacity) = limits.control_capacity {
         builder = builder.control_channel_capacity(capacity);
     }
@@ -2224,6 +2232,12 @@ impl Inner {
                 sequence,
                 data,
             } => self.on_datagram(link_id, sequence, data),
+            // leviculum's own doing, on by default: counted, and no address
+            // is read or logged here.
+            NodeEvent::PeerBlocked { .. } => {
+                self.counters.peer_blocked.fetch_add(1, Ordering::Relaxed);
+            }
+            // leviculum adds kinds without a new major version.
             _ => {}
         }
     }
@@ -2911,10 +2925,7 @@ impl LinkLayer for RnsLink {
         use leviculum_std::{EgressFloor, MediaKind};
         let node = &self.inner.node;
         let rate = rate_bps.map(|r| r.max(leviculum_std::egress::MIN_RATE_BPS));
-        // A rate once set is never taken back (leviculum 0.36.0+ciris.3):
-        // asked for none, the layer keeps the one it has.
-        let keep = rate.is_none() && node.egress_rate().is_some();
-        if !keep && node.egress_rate() != rate {
+        if node.egress_rate() != rate {
             node.set_egress_rate(rate);
         }
         node.set_egress_floor(EgressFloor {

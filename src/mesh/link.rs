@@ -625,6 +625,30 @@ pub struct StreamOptions {
     pub within: Option<std::time::Duration>,
 }
 
+/// Changes the rank of one stream from beside it ([`StreamOut::rank`]), also
+/// while a write to that stream waits. It keeps nothing of the stream alive:
+/// once the stream is over it does nothing.
+#[derive(Clone)]
+pub struct StreamRank(std::sync::Arc<dyn Fn(u8) + Send + Sync>);
+
+impl StreamRank {
+    /// A handle that sets the rank with `set`.
+    pub fn new(set: impl Fn(u8) + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(set))
+    }
+
+    /// Another rank, for what of the stream has not left yet.
+    pub fn set(&self, rank: u8) {
+        (self.0)(rank);
+    }
+}
+
+impl std::fmt::Debug for StreamRank {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StreamRank")
+    }
+}
+
 /// Something large on its way out: one picture of a call, one file.
 /// Reliable, in order, and waiting for no other stream.
 #[async_trait::async_trait]
@@ -639,8 +663,9 @@ pub trait StreamOut: Send {
     /// # Errors
     /// [`StreamError`]: not all of it arrived.
     async fn finish(&mut self) -> Result<(), StreamError>;
-    /// Another rank, for what of it has not left yet.
-    fn set_rank(&self, rank: u8);
+    /// The handle for its rank, to keep apart from it: a write borrows the
+    /// stream for as long as it waits, and the rank is to move meanwhile.
+    fn rank(&self) -> StreamRank;
     /// Give it up, finished or not: what has not been sent is not sent, and
     /// the far end is told `code`. Dropping it unfinished does the same.
     fn give_up(self: Box<Self>, code: u32);
