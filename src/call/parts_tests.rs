@@ -90,6 +90,19 @@ fn what_is_lost_is_asked_for_and_comes_again() {
     assert_eq!(h.ask_after(), ASK_AFTER_MS, "they were lost, not late");
 }
 
+/// Hand `h` the link's datagram `seq`: part `index` of the `count` of whole
+/// `unit`, as it was first sent.
+fn first(h: &mut Heard, now: u64, seq: u32, unit: u64, index: u8, count: u8) {
+    h.number(now, seq, 1_000);
+    h.part(now, None, unit, index, count, &[0; 8]);
+}
+
+/// Part `i` of whole 7, which has forty, one to a datagram: it has the link's
+/// number `6 + i`.
+fn part_of_forty(h: &mut Heard, now: u64, i: u8) {
+    first(h, now, 6 + u32::from(i), 7, i, 40);
+}
+
 /// A line that hands datagrams out of order has not lost them. Would catch: an end
 /// that asks for each of them after 5 ms all the same. The sender then sends every
 /// one twice, out of the share it has for what was really lost, and a picture
@@ -97,16 +110,16 @@ fn what_is_lost_is_asked_for_and_comes_again() {
 /// every 15 ms makes such a line out of one with 3 ms of jitter.)
 #[test]
 fn a_line_that_disorders_is_given_longer_before_it_is_asked() {
-    let mut h = heard_until(5);
+    let mut h = heard_until(6);
     assert_eq!(h.ask_after(), ASK_AFTER_MS);
-    // 6 is behind 7 and comes by itself 12 ms after it.
-    h.number(100, 5, 1_000);
-    h.number(100, 7, 1_000);
-    h.number(112, 6, 1_000);
+    // Part 1 is behind part 2 and comes by itself 12 ms after it.
+    part_of_forty(&mut h, 100, 0);
+    part_of_forty(&mut h, 100, 2);
+    part_of_forty(&mut h, 112, 1);
     assert!(!h.any_missing());
     assert_eq!(h.ask_after(), 12 + ASK_AFTER_MS);
-    // The next one behind is given that long, and then asked for.
-    h.number(200, 9, 1_000);
+    // The next part behind is given that long, and then asked for.
+    part_of_forty(&mut h, 200, 4);
     let at = 200 + 12 + ASK_AFTER_MS;
     assert_eq!(h.next_due(10), Some(at));
     assert!(
@@ -116,18 +129,120 @@ fn a_line_that_disorders_is_given_longer_before_it_is_asked() {
     assert_eq!(h.due(at, 10).len(), 1, "now it is lost");
     assert_eq!(h.repair_ms(10), 12 + ASK_AFTER_MS + 7 * ASK_AGAIN_MIN_MS);
     // One that comes a tenth of a second late: never longer than a sound can wait.
-    h.number(300, 11, 1_000);
-    h.number(390, 10, 1_000);
+    part_of_forty(&mut h, 300, 6);
+    part_of_forty(&mut h, 390, 5);
     assert_eq!(h.ask_after(), ASK_AFTER_MOST_MS);
     // A less late one does not bring it down while the later one counts.
-    h.number(500, 13, 1_000);
-    h.number(503, 12, 1_000);
+    part_of_forty(&mut h, 500, 8);
+    part_of_forty(&mut h, 503, 7);
     assert_eq!(h.ask_after(), ASK_AFTER_MOST_MS);
     // The line has been in order for a while: as at the start.
     assert!(h.due(390 + LATE_KEEP_MS - 1, 10).is_empty());
     assert_eq!(h.ask_after(), ASK_AFTER_MOST_MS);
     assert!(h.due(390 + LATE_KEEP_MS, 10).is_empty());
     assert_eq!(h.ask_after(), ASK_AFTER_MS);
+}
+
+/// The longer wait is for what is surely no sound. Everything else may be
+/// one, and a sound is played after 60 ms or not at all: it is asked for
+/// after 5 ms on every line. Would catch: a lost sound asked for only when a
+/// late picture part would be. Measured on Windows with that rule: the latest
+/// sound of a run 63 ms where it was 49, and more of them missing.
+#[test]
+fn what_may_be_a_sound_is_asked_for_at_once_on_a_line_that_disorders() {
+    // An end that has learned that this line is 12 ms late, and has heard the
+    // link's numbers up to 19: parts 0 to 13 of whole 7, which has forty.
+    let late = || {
+        let mut h = heard_until(6);
+        part_of_forty(&mut h, 100, 0);
+        part_of_forty(&mut h, 100, 2);
+        part_of_forty(&mut h, 112, 1);
+        for i in 3..=13 {
+            part_of_forty(&mut h, 150, i);
+        }
+        assert!(!h.any_missing());
+        assert_eq!(h.ask_after(), 12 + ASK_AFTER_MS);
+        h
+    };
+    // When each missing datagram is asked for, counted from 200.
+    let asked = |h: &mut Heard| {
+        let mut at = Vec::new();
+        for now in 200..260 {
+            for ask in h.due(now, 1_000) {
+                let Some(Datagram::Ask(seqs)) = parse(&ask) else {
+                    panic!("an ask");
+                };
+                at.extend(seqs.into_iter().map(|seq| (seq, now - 200)));
+            }
+        }
+        at
+    };
+    let (soon, later) = (ASK_AFTER_MS, 12 + ASK_AFTER_MS);
+
+    // Between two parts of one whole are its parts.
+    let mut h = late();
+    first(&mut h, 200, 21, 7, 15, 40);
+    assert_eq!(asked(&mut h), [(20, later)]);
+    // And what was sent again, an ask or a report, which no sound waits for.
+    let mut h = late();
+    first(&mut h, 200, 22, 7, 15, 40);
+    assert_eq!(asked(&mut h), [(20, later), (21, later)]);
+    // Whatever came in between and is no part does not hide it.
+    let mut h = late();
+    h.number(150, 20, 60);
+    first(&mut h, 200, 22, 7, 15, 40);
+    assert_eq!(asked(&mut h), [(21, later)]);
+    // Nor that the later part came before the earlier ones were missed.
+    let mut h = late();
+    h.number(200, 24, 60);
+    first(&mut h, 201, 23, 7, 17, 40);
+    assert_eq!(asked(&mut h), [(20, later), (21, later), (22, later)]);
+
+    // The end of a whole and the start of the next: nothing was sealed
+    // between the two.
+    let mut h = late();
+    first(&mut h, 150, 20, 8, 38, 40);
+    first(&mut h, 200, 23, 9, 1, 40);
+    assert_eq!(asked(&mut h), [(21, later), (22, later)]);
+    // A sound, and then the third part of a picture.
+    let mut h = late();
+    first(&mut h, 150, 20, 8, 0, 1);
+    first(&mut h, 200, 23, 9, 2, 40);
+    assert_eq!(asked(&mut h), [(21, later), (22, later)]);
+    // A picture's last part but one, and then a sound.
+    let mut h = late();
+    first(&mut h, 150, 20, 8, 38, 40);
+    first(&mut h, 200, 22, 9, 0, 1);
+    assert_eq!(asked(&mut h), [(21, later)]);
+
+    // Whole 7 was cut short: the line refused its parts after the
+    // fourteenth. Then two sounds, wholes 8 and 9, and whole 10, of which
+    // the third part comes. Its first two are known, the sounds are not.
+    let mut h = late();
+    first(&mut h, 200, 24, 10, 2, 40);
+    assert_eq!(
+        asked(&mut h),
+        [(20, soon), (21, soon), (22, later), (23, later)]
+    );
+    // A whole of two datagrams may be a sound: its other half is asked for
+    // at once, whichever half it is.
+    let mut h = late();
+    first(&mut h, 150, 20, 8, 0, 2);
+    first(&mut h, 200, 22, 9, 0, 1);
+    assert_eq!(asked(&mut h), [(21, soon)]);
+    let mut h = late();
+    first(&mut h, 150, 20, 8, 0, 1);
+    first(&mut h, 200, 22, 9, 1, 2);
+    assert_eq!(asked(&mut h), [(21, soon)]);
+    // A part that is sent again says nothing of its place.
+    let mut h = late();
+    h.number(200, 21, 1_000);
+    h.part(200, Some(3), 7, 14, 40, &[0; 8]);
+    assert_eq!(asked(&mut h), [(20, soon)]);
+    // Nor does a datagram that is no part.
+    let mut h = late();
+    h.number(200, 21, 60);
+    assert_eq!(asked(&mut h), [(20, soon)]);
 }
 
 #[test]
