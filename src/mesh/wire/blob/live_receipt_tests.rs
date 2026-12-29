@@ -20,6 +20,17 @@ fn now_ms(t0: Instant) -> u64 {
 /// How long a file nobody opens may take to reach every node.
 const UNOPENED_MS: u64 = 45_000;
 
+/// One room at a time in the whole process, whichever of these tests run
+/// beside each other. A run is timed against a limit, and a room is three
+/// nodes on real stores: beside other rooms it is the machine that is timed
+/// (four tests of four rooms are 48 stores on a machine of four cores, and no
+/// file of chunks was whole by the limit there). And Persist keeps what a
+/// store has read for the two newest states of all the stores of a process,
+/// so stores side by side throw out each other's: four rooms at once cost 2.4
+/// times the processor of a room for the same work. A node in the field has
+/// one store, so what three in a process take is still above what it pays.
+static ONE_ROOM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// What is forced in a run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Order {
@@ -133,7 +144,6 @@ async fn unopened(
     poster: Poster,
     order: Order,
     seed: u64,
-    set_up: &tokio::sync::Barrier,
     times: Option<&Arc<store_time_tests::Times>>,
 ) -> Vec<(&'static str, Option<u64>, String)> {
     let f = Arc::new(Box::pin(TwoDevices::new(0x70, len, kept, poster)).await);
@@ -172,8 +182,6 @@ async fn unopened(
     }
     // Past the scan the links started: the file row's own scan is at once.
     pass(2_500).await;
-    // The runs share a thread: the clock starts when all of them are set up.
-    set_up.wait().await;
     let whole = |held: &[bool]| match kept {
         Kept::OneBlob => held.iter().all(|h| *h),
         // The manifest is held when the chunks' places are known.
@@ -254,23 +262,17 @@ async fn unopened(
         .into()
 }
 
-/// Four runs, their ties drawn from four seeds: the file reaches both others.
+/// Four runs, one after the other ([`ONE_ROOM`]), their ties drawn from four
+/// seeds: the file reaches both others.
 async fn reaches_both(len: usize, kept: Kept, poster: Poster, order: Order) {
-    let set_up = tokio::sync::Barrier::new(4);
     let times = store_time_tests::asked().then(Arc::<store_time_tests::Times>::default);
-    let runs = (1..=4).map(|seed| {
-        Box::pin(unopened(
-            len,
-            kept,
-            poster,
-            order,
-            seed,
-            &set_up,
-            times.as_ref(),
-        ))
-    });
     let mut missing = Vec::new();
-    for (seed, run) in (1..).zip(futures::future::join_all(runs).await) {
+    for seed in 1..=4 {
+        let run = {
+            // Held until the room is gone: its stores and its nodes.
+            let _alone = ONE_ROOM.lock().await;
+            Box::pin(unopened(len, kept, poster, order, seed, times.as_ref())).await
+        };
         for (who, took, counts) in run {
             println!("{kept:?} {poster:?} {order:?} seed {seed}: {who}: {took:?} ms; {counts}");
             if took.is_none() {

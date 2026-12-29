@@ -3,6 +3,8 @@ name: fork platforms
 # Fork only: ci.yml's Linux `test` job, on Windows and macOS, and on Linux with
 # every step run even after a failure. The feature sets and the list of tests
 # that run alone are ci.yml's; keep them the same.
+# One thing differs: the twelve live file tests have a step of their own, since
+# they wait for one another and would hold the other tests' threads meanwhile.
 #
 # A manual run can test another commit, and on one system only.
 on:
@@ -84,6 +86,7 @@ jobs:
           --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
           --skip persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+          --skip live_receipt_tests::
       - name: cargo test --lib (real-node link tests, alone)
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: >-
@@ -93,6 +96,12 @@ jobs:
           node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
           persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+      - name: cargo test --lib (live file tests, by themselves)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: >-
+          cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
+          ${{ inputs.show_output && '--show-output' || '' }}
+          live_receipt_tests::
       - name: cargo test --lib (no rooms-mls)
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: >-
@@ -102,6 +111,7 @@ jobs:
           --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
           --skip persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+          --skip live_receipt_tests::
       - name: cargo test --lib (no rooms-mls, real-node link tests, alone)
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: >-
@@ -111,6 +121,12 @@ jobs:
           node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
           persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+      - name: cargo test --lib (no rooms-mls, live file tests, by themselves)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: >-
+          cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
+          ${{ inputs.show_output && '--show-output' || '' }}
+          live_receipt_tests::
 
   # ci.yml builds the device and the Apple-silicon simulator. This is the one
   # iOS target it leaves out: the simulator on an Intel Mac.
