@@ -2204,6 +2204,19 @@ pub trait StorePort: Send + Sync + 'static {
         Err(PortError::Unavailable("id_of not provided".to_owned()))
     }
 
+    /// The statement id the store computes for these bytes, and nothing
+    /// else. `None`: not a signed statement. Unlike [`StorePort::id_of`] it
+    /// does not ask for a row: a genesis bundle voice is a statement that
+    /// belongs to no row, and it has this id all the same. The id covers
+    /// what was signed, so the same statement with more receipts or with
+    /// its private words beside it has the same one.
+    ///
+    /// Waits on: persist `receipts::statement_id_of` (pure). The default goes
+    /// by `id_of`.
+    async fn statement_id_of(&self, bytes: &[u8]) -> Result<Option<StatementId>, PortError> {
+        Ok(self.id_of(bytes).await?.map(|(id, _)| id))
+    }
+
     /// The route in force for a node at the caller's instant `at_ms` (POSIX
     /// milliseconds, stated by the caller; the store never reads a clock).
     /// A wait is [`RouteAnswer::Waiting`], never `NoRoute`.

@@ -66,8 +66,9 @@ pub const TOKEN_ACCORD_CHECK_FAILED: &str = "mesh_driver_accord_check_failed";
 /// Count: a `Row` whose bytes are another statement than the one its frame
 /// names. Refused before the door and before any rule that goes by the id.
 pub const TOKEN_ROW_NOT_THE_STATEMENT: &str = "mesh_row_not_the_statement";
-/// Count: the store could not name a `Row`'s bytes (`id_of` failed). The row
-/// went to the door as one nobody asked for, whatever id its frame names.
+/// Count: the store could not name a `Row`'s bytes (`statement_id_of`
+/// failed). The row went to the door as one nobody asked for, whatever id its
+/// frame names.
 pub const TOKEN_ROW_NAME_UNCHECKED: &str = "mesh_row_name_unchecked";
 /// The refusal a `Row` gets whose bytes are not the statement its frame names.
 pub const ROW_NOT_THE_STATEMENT: &str = "row_not_the_statement";
@@ -1302,8 +1303,10 @@ impl Driver {
                 // only and keeps the bytes for what they are. So the bytes
                 // are named first: a row that is not the statement its frame
                 // names is refused here, as the door refuses a wrong row id.
-                let named = match s.id_of(&bytes).await {
-                    Ok(Some((is, _))) => Some(is == statement_id),
+                // By the statement id alone: a genesis bundle voice has no
+                // row id, and comes as a `Row` under its statement id.
+                let named = match s.statement_id_of(&bytes).await {
+                    Ok(Some(is)) => Some(is == statement_id),
                     // Not a statement: the door says so, under its own name.
                     Ok(None) => None,
                     // Not waited out (the door call that follows waits for
@@ -2902,6 +2905,23 @@ mod tests {
             self.gate("id_of")?;
             self.inner.id_of(bytes).await
         }
+        async fn statement_id_of(&self, bytes: &[u8]) -> Result<Option<StatementId>, PortError> {
+            self.gate("statement_id_of")?;
+            self.inner.statement_id_of(bytes).await
+        }
+        // The rule of what a device takes reads these three.
+        async fn serve_seats(&self) -> Result<Vec<PeerRef>, PortError> {
+            self.inner.serve_seats().await
+        }
+        async fn node_identities(
+            &self,
+            node: Option<&PeerRef>,
+        ) -> Result<crate::store_port::NodeIdentities, PortError> {
+            self.inner.node_identities(node).await
+        }
+        fn row_facts(&self, bytes: &[u8]) -> Option<RowFacts> {
+            self.inner.row_facts(bytes)
+        }
         async fn node_route(
             &self,
             node: &PeerRef,
@@ -4479,6 +4499,76 @@ mod tests {
         tx.send(row_named(ys, yr, y)).await.unwrap();
         until("y is kept as itself", || a.ids() == [ys].into()).await;
         assert_eq!(a.counters.get(TOKEN_ROW_NOT_THE_STATEMENT), 1);
+        let _ = stop.send(true);
+    }
+
+    /// The name is the statement id alone. A store that gives no row id for
+    /// a statement (as for a genesis bundle voice, which belongs to no row)
+    /// still names it: a mis-named row is refused, and none goes on unchecked.
+    /// Would catch the check going by the pair of ids, which lets every
+    /// statement without a row pass unnamed.
+    #[tokio::test]
+    async fn a_statement_without_a_row_id_is_named_all_the_same() {
+        let mut a = node("urn:a");
+        flaky_always(&mut a, "id_of");
+        let (tx, mut rx, stop) = scripted(&a, "urn:b");
+        let (x, y): (&[u8], &[u8]) = (b"row x", b"row y");
+        let (xs, _) = a.mem.ids_for(x).unwrap();
+        let (ys, yr) = a.mem.ids_for(y).unwrap();
+        tx.send(have(xs)).await.unwrap();
+        want_for(&mut rx, xs).await;
+        tx.send(row_named(xs, yr, y)).await.unwrap();
+        until("the row is dealt with", || {
+            a.counters.get(TOKEN_ROW_NOT_THE_STATEMENT) == 1 || !a.ids().is_empty()
+        })
+        .await;
+        assert!(a.ids().is_empty(), "y was kept under x's name");
+        tx.send(have(ys)).await.unwrap();
+        want_for(&mut rx, ys).await;
+        tx.send(row_named(ys, yr, y)).await.unwrap();
+        until("y is kept as itself", || a.ids() == [ys].into()).await;
+        assert_eq!(a.counters.get(TOKEN_ROW_NAME_UNCHECKED), 0);
+        let _ = stop.send(true);
+    }
+
+    /// Where the store cannot name the bytes at all, the id in the frame is
+    /// only what a peer wrote: the row goes to the rule and the door as one
+    /// nobody asked for, counted. Here it is the very row the device asked
+    /// for, and it is still not taken on the strength of that id.
+    /// Would catch the asked-for mark given to an id nothing checked.
+    #[tokio::test]
+    async fn an_id_the_store_cannot_check_asks_for_nothing() {
+        use crate::mesh::person_rows::OfferBook;
+        let mut d = node("urn:device");
+        d.mem.set_serve_seats(vec![PeerRef::new("urn:someseat")]);
+        d.mem.set_own_node(d.peer.clone(), &[]);
+        let x = crate::store_port::mem::facts_bytes(
+            &facts(true, "urn:author4", &["urn:author4"], "key:record"),
+            b"rec",
+        );
+        let (xs, xr) = d.mem.ids_for(&x).unwrap();
+        flaky_always(&mut d, "statement_id_of");
+        let book = OfferBook::new();
+        let wake = book.session_up(&PeerRef::new("urn:old"));
+        book.offer(&PeerRef::new("urn:elsewhere"), &[(xs, 0)], 0);
+        *d.offers.lock().unwrap() = Some(OfferFeed {
+            book: Arc::clone(&book),
+            wake,
+        });
+        let (tx, mut rx, stop) = scripted(&d, "urn:old");
+        tx.send(have(xs)).await.unwrap();
+        want_for(&mut rx, xs).await;
+        tx.send(row_named(xs, xr, &x)).await.unwrap();
+        until("the row is judged as one nobody asked for", || {
+            d.counters
+                .get(crate::mesh::replicate::TOKEN_ROW_NOT_REQUIRED)
+                == 1
+                || !d.ids().is_empty()
+        })
+        .await;
+        assert!(d.ids().is_empty(), "taken on an id nothing checked");
+        assert_eq!(d.counters.get(TOKEN_ROW_NAME_UNCHECKED), 1);
+        assert_eq!(d.counters.get(TOKEN_ROW_NOT_THE_STATEMENT), 0);
         let _ = stop.send(true);
     }
 
