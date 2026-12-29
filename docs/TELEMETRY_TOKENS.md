@@ -941,6 +941,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_stranger_hello_unstored` | `src/mesh/strangers.rs` |
 | `mesh_stranger_rows_file_failed` | `src/mesh/strangers.rs` |
 | `mesh_stranger_rows_full` | `src/mesh/strangers.rs` |
+| `mesh_stranger_rows_link_gone` | `src/mesh/strangers.rs` |
 | `mesh_stranger_rows_not_asked` | `src/mesh/strangers.rs` |
 | `mesh_stranger_rows_not_noted` | `src/mesh/strangers.rs` |
 | `mesh_stranger_rows_over` | `src/mesh/strangers.rs` |
@@ -1237,4 +1238,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1228 tokens.
+1229 tokens.

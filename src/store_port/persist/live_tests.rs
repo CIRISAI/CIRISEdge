@@ -1498,17 +1498,14 @@ async fn exchange_between_with(
         )
         .await;
     }
-    // Each bundle the other end serves is an object of its own, applied on its
-    // own: one applied is not all applied.
-    for (m, other) in [(&ma, b), (&mb, a)] {
-        let served = other.store.accord_set(64, 262_144).await.unwrap();
-        let objects: BTreeSet<_> = served.items.iter().filter_map(|i| i.object_id).collect();
-        let applied = || {
-            let t = m.metrics_totals();
-            t.get("mesh_accord_object_applied").copied().unwrap_or(0)
-        };
+    // Each bundle the other end serves is an object of its own, and is waited
+    // for in the store, not by a count of what was applied: where both ends
+    // dial, the same bundle comes on both links and is counted on each, so two
+    // applied can be one bundle twice.
+    for (at_node, other) in [(a, b), (b, a)] {
         for _ in 0..400 {
-            if applied() >= objects.len() as u64 {
+            let served = lets_go(other, bundles).await;
+            if holds_and_serves(&at_node.store, &served).await {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1530,14 +1527,7 @@ async fn exchange_between_with(
     // statements), read through the adapter by statement id. The store is the
     // truth; the counters below say how it got there.
     for (at_node, other, who) in [(a, b, "a"), (b, a, "b")] {
-        let mut served = other.store.accord_set(64, 262_144).await.unwrap();
-        // Only the bundles the sender's setting lets go are to be held.
-        let first = served.items.iter().find_map(|i| i.object_id);
-        served.items.retain(|i| match (i.object_id, bundles) {
-            (None, _) | (Some(_), crate::mesh::accord::AccordBundles::All) => true,
-            (Some(o), crate::mesh::accord::AccordBundles::FirstOnly) => Some(o) == first,
-            (Some(_), crate::mesh::accord::AccordBundles::None) => false,
-        });
+        let served = lets_go(other, bundles).await;
         assert!(!served.items.is_empty(), "the other serves an accord set");
         assert!(
             served.items.iter().any(|i| i.object_id.is_some()),
@@ -1585,8 +1575,16 @@ async fn exchange_between_with(
                 "{token} expected: {t:?}"
             );
         }
+        // A row is not kept only where its link was gone when it came to the
+        // store: both ends dialled, and the link that was one too many was
+        // closed with rows on their way. The other link brings them, and the
+        // end state above holds them.
+        let count = |token: &str| t.get(token).copied().unwrap_or(0);
+        assert!(
+            count("mesh_accord_row_not_kept") <= count(crate::mesh::strangers::TOKEN_LINK_GONE),
+            "{t:?}"
+        );
         for token in [
-            "mesh_accord_row_not_kept",
             "mesh_accord_row_over_bound",
             "mesh_accord_object_dropped",
             "mesh_accord_object_outside_window",
@@ -2022,6 +2020,46 @@ async fn node_a_lost_link_between_two_real_nodes_is_dialled_again_on_the_route_r
     }
     ma.shutdown(Duration::from_secs(2)).await;
     mb.shutdown(Duration::from_secs(2)).await;
+}
+
+/// What `other`'s store serves of its accord set to a peer under the sender's
+/// setting `bundles`: only the bundles that setting lets go are to be held.
+async fn lets_go(
+    other: &RealNode,
+    bundles: crate::mesh::accord::AccordBundles,
+) -> crate::store_port::AccordSet {
+    use crate::mesh::accord::AccordBundles;
+    let mut served = other.store.accord_set(64, 262_144).await.unwrap();
+    let first = served.items.iter().find_map(|i| i.object_id);
+    served.items.retain(|i| match (i.object_id, bundles) {
+        (None, _) | (Some(_), AccordBundles::All) => true,
+        (Some(o), AccordBundles::FirstOnly) => Some(o) == first,
+        (Some(_), AccordBundles::None) => false,
+    });
+    served
+}
+
+/// Whether `at` holds every statement of `served`, and itself serves each
+/// bundle statement among them (a bundle held and not yet counted is not
+/// served). What [`holds_what_is_served`] then asserts, as a question.
+async fn holds_and_serves(at: &PersistStore, served: &crate::store_port::AccordSet) -> bool {
+    let mine: BTreeSet<StatementId> = at
+        .accord_set(64, 262_144)
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.statement_id)
+        .collect();
+    for item in &served.items {
+        if !at.has(&item.statement_id).await.unwrap() {
+            return false;
+        }
+        if item.object_id.is_some() && !mine.contains(&item.statement_id) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Every statement of `served` is held by `at`, byte for byte, read through

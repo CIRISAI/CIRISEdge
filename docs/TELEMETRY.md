@@ -108,6 +108,7 @@ at `ae8f53ac`. Every token here is a name the code books; nothing is added for t
 | `mesh_stranger_hello_unstored` | `src/mesh/strangers.rs` | Count: a link was brought up with a hello that was checked and kept with the link, not stored. |
 | `mesh_stranger_rows_file_failed` | `src/mesh/strangers.rs` | Count: the file that keeps the limit's count over a restart could not be read or written. |
 | `mesh_stranger_rows_full` | `src/mesh/strangers.rs` | Count: a stranger's row was put back because the limit on strangers' rows is reached. Not a refusal: the peer offers it again. Rising all day on a node in normal use, the limit is set too low. |
+| `mesh_stranger_rows_link_gone` | `src/mesh/strangers.rs` | Count: a stranger's row came to the limit on strangers' rows after its link was gone, for example a duplicate link closed while its first rows were still on their way to the store. It is put back and the peer offers it again on the link that is left. It says nothing about the limit. |
 | `mesh_stranger_rows_over` | `src/mesh/strangers.rs` | Count: a stranger's row was taken although the limit on strangers' rows is reached: it takes something out of what this node holds, or a trusted key names it. It fills the limit further. |
 
 The full set of tokens the library books (link bring-up, the request door, the mailbox, calls,
