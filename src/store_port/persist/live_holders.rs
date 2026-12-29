@@ -265,6 +265,7 @@ impl Room {
         let seated = counted_widening(
             &ra.pen,
             &Change {
+                further_heads: &[],
                 kind: ROOM,
                 group: &group,
                 member: vb,

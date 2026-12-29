@@ -110,6 +110,7 @@ async fn town(seed: u8) -> Town {
     .expect("acceptance");
     let acc = p.sign(&acc).await;
     let change = Change {
+        further_heads: &[],
         kind: GroupKind::Community,
         group: &group,
         member: &p.pen.iss,
@@ -187,6 +188,7 @@ impl Town {
     async fn removes(&self, by: &Signer) -> Vec<u8> {
         let at = self.base + 3_000;
         let change = Change {
+            further_heads: &[],
             kind: GroupKind::Community,
             group: &self.group,
             member: &self.p.pen.iss,

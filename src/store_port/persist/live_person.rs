@@ -1397,6 +1397,7 @@ async fn persist_adapter_a_second_devices_post_reads_once_its_occurrence_is_held
             &counted_widening(
                 &c.pen,
                 &Change {
+                    further_heads: &[],
                     kind: GroupKind::Community,
                     group: &group,
                     member: &p.pen.iss,

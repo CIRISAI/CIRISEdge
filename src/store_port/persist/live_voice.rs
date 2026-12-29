@@ -378,6 +378,7 @@ async fn scene(seeds: [u8; 8]) -> Scene {
             &counted_widening(
                 &ra.pen,
                 &Change {
+                    further_heads: &[],
                     kind: GroupKind::Community,
                     group: &group,
                     member: &vb,
@@ -795,6 +796,7 @@ async fn host_grant(
             epoch: name.epoch,
         },
         &GrantAt::PrivateRoom {
+            further_heads: &[],
             kind: GroupKind::Community,
             id: group,
             head: &roster_head.0,
@@ -976,6 +978,7 @@ async fn grant_row(
         epoch,
     };
     let at = GrantAt::PrivateRoom {
+        further_heads: &[],
         kind: GroupKind::Community,
         id: &s.group,
         head: &s.roster_head.0,
