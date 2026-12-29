@@ -818,8 +818,14 @@ async fn node_a_self_only_person_and_a_nonexistent_identity_cannot_be_told_apart
     let w = world().await;
     let (unknown, self_only) = (identity(10), identity(11));
     // The self-only person holds rows, none of which a stranger may receive.
-    serve(&w.b, &self_only, basic(11)).await;
+    let (ids, _) = serve(&w.b, &self_only, basic(11)).await;
     w.b.store.hide_person(&self_only);
+    // Those rows also travel by ordinary replication, whenever it next runs.
+    // It runs now and is waited for: inside one of the two fetches it would
+    // be counted as a difference between them (seen on slow hosts, always in
+    // the first).
+    w.mb.store_changed();
+    a_holds_all(&w, &ids).await;
     let wants = total(&w.ma, "mesh_want_ids_sent");
     let before_a = w.ma.metrics_totals();
     let before_b = w.mb.metrics_totals();

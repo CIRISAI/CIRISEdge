@@ -1188,9 +1188,25 @@ async fn node_a_bulk_open_before_the_agreement_is_held_not_refused() {
         lo_peer.clone(),
         crate::store_port::MayShow::Waiting(crate::store_port::WaitKind::Other("room".into())),
     );
-    hsh.bulk.forget(&lo_peer);
-    let verdict = super::super::media_open_held(hsh, link, false, &lo_peer, &rx).await;
-    assert_eq!(verdict, Some("mesh_media_wait_standing"));
+    // The two nodes are still running. If the dialler states its agreement
+    // again inside a hold (a new link does), that open rightly goes through,
+    // and that hold is not the one meant here: it is held again.
+    let mut verdict = None;
+    let mut agreed_inside = Vec::new();
+    for _ in 0..5 {
+        let before = count_node(&c.meshes[hi], "mesh_bulk_agreed");
+        hsh.bulk.forget(&lo_peer);
+        verdict = super::super::media_open_held(hsh, link, false, &lo_peer, &rx).await;
+        agreed_inside.push(count_node(&c.meshes[hi], "mesh_bulk_agreed") - before);
+        if agreed_inside.last() == Some(&0) {
+            break;
+        }
+    }
+    assert_eq!(
+        verdict,
+        Some("mesh_media_wait_standing"),
+        "agreements recorded inside each hold: {agreed_inside:?}"
+    );
     stop(c).await;
 }
 
