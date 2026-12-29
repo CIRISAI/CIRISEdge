@@ -398,6 +398,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_blob_refused_other` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_refused_sender_no_receipt` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_refused_unsolicited_blob` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_serve_ungated` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_shed_table_full` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_unrouted` | `src/mesh/node.rs` |
 | `mesh_budget_cut` | `src/mesh/path_events.rs` |
@@ -1238,4 +1239,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1229 tokens.
+1230 tokens.

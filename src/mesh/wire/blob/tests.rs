@@ -1899,6 +1899,117 @@ async fn a_file_of_16384_bytes_is_never_pulled_as_a_blob() {
     assert_eq!(st.offer_asks(), 0);
 }
 
+/// A's store, whose `blob_plan` answers what the test says while every other
+/// blob verb is the in-memory store's: a store that could not read a file's
+/// plan, or holds none for it, and whose placement question still says yes.
+struct PlanSays {
+    inner: Arc<MemStore>,
+    plan: fn() -> Result<PlanStep, PortError>,
+}
+
+#[async_trait::async_trait]
+impl StorePort for PlanSays {
+    async fn blob_plan(&self, _row: &RowId) -> Result<PlanStep, PortError> {
+        (self.plan)()
+    }
+    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        self.inner.has_blobs(ids).await
+    }
+    async fn may_serve_blob(
+        &self,
+        peer: &PeerRef,
+        row: &RowId,
+        id: &BlobId,
+    ) -> Result<MayServe, PortError> {
+        self.inner.may_serve_blob(peer, row, id).await
+    }
+    async fn may_offer_blob(
+        &self,
+        peer: &PeerRef,
+        id: &BlobId,
+        link: &BlobLink,
+        bytes_held: bool,
+    ) -> Result<BlobVerdict, PortError> {
+        self.inner.may_offer_blob(peer, id, link, bytes_held).await
+    }
+}
+
+/// No byte moves that the Kernel's gate did not let go. The gate needs the
+/// file's size, which comes from its plan; a serve ask for a row with no
+/// plan went on to the store's placement question alone, and that says yes
+/// for a held blob and a peer in the audience: no receipt was asked for, and
+/// no takedown. Now a plan the store could not read is a wait, and a yes of
+/// the placement question without a go of the gate is a wait.
+#[tokio::test(start_paused = true)]
+async fn a_blob_is_not_served_on_the_placement_answer_alone() {
+    let w = World::new(BlobWireConfig::default(), BlobWireConfig::default());
+    let chunks = data(1, BIG);
+    let ids = seed(&w, row(1), &chunks);
+    let mem = w.a.store.clone();
+    assert!(
+        matches!(
+            mem.may_serve_blob(&peer(2), &row(1), &ids[0]).await,
+            Ok(MayServe::Yes { .. })
+        ),
+        "the placement question alone says yes"
+    );
+    let ask = |store: Arc<dyn StorePort>| {
+        let id = ids[0];
+        async move {
+            let seen: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+            let sink = seen.clone();
+            let count: CountFn = Arc::new(move |t| sink.lock().unwrap().push(t));
+            let (host, _rx) = mpsc::channel(4);
+            let job = Job::Ask {
+                ask: 1,
+                peer: peer(2),
+                row: row(1),
+                id,
+                shaped: false,
+            };
+            let may = match run_job(store, job, &count, &host).await {
+                BlobIn::ServeAnswer { may, .. } => may,
+                _ => panic!("not a serve answer"),
+            };
+            let seen = seen.lock().unwrap().clone();
+            (may, seen)
+        }
+    };
+
+    // With its plan the gate is asked, says go, and the blob is served.
+    let (may, _) = ask(mem.clone()).await;
+    assert!(matches!(may, MayServe::Yes { .. }), "{may:?}");
+    assert_eq!(mem.offer_asks(), 1, "the gate was asked");
+
+    let cases: [(&str, fn() -> Result<PlanStep, PortError>, &str); 3] = [
+        (
+            "the store could not read the plan",
+            || Err(PortError::Unavailable("down".to_owned())),
+            STORE_WAIT,
+        ),
+        (
+            "no manifest is held",
+            || Ok(PlanStep::Fetch(Vec::new())),
+            SERVE_UNGATED,
+        ),
+        (
+            "a row is awaited",
+            || Ok(PlanStep::Waiting(WaitKind::MissingRow(row(1)))),
+            SERVE_UNGATED,
+        ),
+    ];
+    for (name, plan, token) in cases {
+        let store = Arc::new(PlanSays {
+            inner: mem.clone(),
+            plan,
+        });
+        let (may, seen) = ask(store).await;
+        assert!(matches!(may, MayServe::Waiting(_)), "{name}: {may:?}");
+        assert_eq!(mem.offer_asks(), 1, "{name}: the gate was not asked");
+        assert_eq!(seen, vec![token], "{name}");
+    }
+}
+
 /// One byte over the bound is a blob: it is pulled on the unshaped (bulk)
 /// link, and the shaped link beside it carries no frame.
 #[tokio::test(start_paused = true)]
