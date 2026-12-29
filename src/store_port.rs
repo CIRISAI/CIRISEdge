@@ -1858,6 +1858,18 @@ pub trait StorePort: Send + Sync + 'static {
         Err(PortError::Unavailable("blob_plan not provided".to_owned()))
     }
 
+    /// The whole size the file row `row` declares (its `size`), told without
+    /// its plan. A chunked file whose manifest is not held has no plan, and
+    /// the Kernel's gate is still asked about a chunk of it, with this size.
+    /// `None` where `row` is not a held file row.
+    ///
+    /// Waits on: persist `ask::blobs::file_row_of`. The default answers
+    /// `None`: the gate is then not asked, and no byte moves.
+    async fn declared_size(&self, row: &RowId) -> Result<Option<u64>, PortError> {
+        let _ = (row,);
+        Ok(None)
+    }
+
     /// The chunk list of `row`'s plan from `from_seq`, at most `limit`
     /// entries, in seq order.
     ///

@@ -346,6 +346,22 @@ async fn store_port_live_files_the_holder_list_the_owed_list_and_received_by() {
         b.store.blob_plan(&row).await.unwrap(),
         PlanStep::Fetch(_)
     ));
+    // Without the manifest the file has no plan, and its row still declares
+    // its size. The Kernel's gate is asked about a chunk of it all the same,
+    // for the row named, and says that no file row names it.
+    assert_eq!(b.store.declared_size(&row).await.unwrap(), Some(plan.size));
+    let link = BlobLink {
+        shaped: false,
+        whole_size: plan.size,
+    };
+    let gate = b
+        .store
+        .may_offer_blob(&ka, &row, &chunk_ids[0], &link, false)
+        .await;
+    assert_eq!(
+        gate,
+        Ok(BlobVerdict::Refuse(RefusalName::new("no_file_row")))
+    );
     let bundle = a.store.get_blob(&addr).await.unwrap().expect("the bundle");
     let item = |id: BlobId, bytes: Arc<[u8]>| AdoptItem {
         id,

@@ -540,6 +540,11 @@ impl PersistStore {
         plan_of(&f)
     }
 
+    /// The file row's own `size`, with or without a plan.
+    pub(super) async fn declared_size_impl(&self, row: &RowId) -> Result<Option<u64>, PortError> {
+        Ok(self.file_row(row).await?.map(|f| f.size))
+    }
+
     pub(super) async fn plan_chunks_impl(
         &self,
         row: &RowId,

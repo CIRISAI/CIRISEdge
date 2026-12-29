@@ -2018,6 +2018,144 @@ async fn a_blob_is_not_served_on_the_placement_answer_alone() {
     }
 }
 
+/// A's store for a chunked file whose manifest is not held: its plan says to
+/// fetch `first`, its row declares `size`, and its gate answers `gate`. What
+/// the gate was asked is kept. Held bytes and the placement question are the
+/// in-memory store's, which says yes.
+struct NoPlan {
+    inner: Arc<MemStore>,
+    first: Vec<BlobId>,
+    size: Result<Option<u64>, PortError>,
+    gate: BlobVerdict,
+    asked: Mutex<Vec<(RowId, BlobId, BlobLink, bool)>>,
+}
+
+#[async_trait::async_trait]
+impl StorePort for NoPlan {
+    async fn blob_plan(&self, _row: &RowId) -> Result<PlanStep, PortError> {
+        Ok(PlanStep::Fetch(self.first.clone()))
+    }
+    async fn declared_size(&self, _row: &RowId) -> Result<Option<u64>, PortError> {
+        self.size.clone()
+    }
+    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        self.inner.has_blobs(ids).await
+    }
+    async fn may_serve_blob(
+        &self,
+        peer: &PeerRef,
+        row: &RowId,
+        id: &BlobId,
+    ) -> Result<MayServe, PortError> {
+        self.inner.may_serve_blob(peer, row, id).await
+    }
+    async fn may_offer_blob(
+        &self,
+        _peer: &PeerRef,
+        row: &RowId,
+        id: &BlobId,
+        link: &BlobLink,
+        bytes_held: bool,
+    ) -> Result<BlobVerdict, PortError> {
+        let asked = (*row, *id, *link, bytes_held);
+        self.asked.lock().unwrap().push(asked);
+        Ok(self.gate.clone())
+    }
+}
+
+/// A takedown that destroyed a chunked file took its plan. Its audience
+/// still says yes, and a chunk that another file names too is still held, so
+/// the placement question says yes. The gate was not asked without a plan,
+/// and the asker was left waiting without end. Now a chunk of such a file is
+/// asked about at the gate, for the row the peer named and with the size
+/// that row declares, and the gate's word is the answer.
+#[tokio::test(start_paused = true)]
+async fn a_chunk_of_a_file_with_no_plan_is_asked_about_at_the_gate() {
+    let w = World::new(BlobWireConfig::default(), BlobWireConfig::default());
+    let chunks = data(1, BIG);
+    let ids = seed(&w, row(1), &chunks);
+    let mem = w.a.store.clone();
+    let manifest = BlobId([0xad; 32]);
+    let no_file_row = || BlobVerdict::Refuse(RefusalName::new("no_file_row"));
+    let ask = |store: Arc<NoPlan>, id: BlobId| async move {
+        let seen: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let sink = seen.clone();
+        let count: CountFn = Arc::new(move |t| sink.lock().unwrap().push(t));
+        let (host, _rx) = mpsc::channel(4);
+        let job = Job::Ask {
+            ask: 1,
+            peer: peer(2),
+            row: row(1),
+            id,
+            shaped: false,
+        };
+        let port: Arc<dyn StorePort> = store.clone();
+        let BlobIn::ServeAnswer { may, .. } = run_job(port, job, &count, &host).await else {
+            panic!("not a serve answer")
+        };
+        let seen = seen.lock().unwrap().clone();
+        let asked = store.asked.lock().unwrap().clone();
+        (may, seen, asked)
+    };
+    let store = |size, gate| {
+        Arc::new(NoPlan {
+            inner: mem.clone(),
+            first: vec![manifest],
+            size,
+            gate,
+            asked: Mutex::default(),
+        })
+    };
+
+    // The gate says the file is gone: that ends the ask, and no wait is told.
+    let (may, seen, asked) = ask(store(Ok(Some(70_000)), no_file_row()), ids[0]).await;
+    assert!(
+        matches!(&may, MayServe::No(n) if &*n.0 == "no_file_row"),
+        "the gate's word is the answer: {may:?}"
+    );
+    let link = BlobLink {
+        shaped: false,
+        whole_size: 70_000,
+    };
+    assert_eq!(
+        asked,
+        vec![(row(1), ids[0], link, true)],
+        "asked once, for the row the peer named, with the size it declares"
+    );
+    assert!(!seen.contains(&SERVE_UNGATED), "{seen:?}");
+
+    // The gate waits on a row: that wait is told, by its own word.
+    let wait = BlobVerdict::Wait(BlobWait::Row);
+    let (may, _, asked) = ask(store(Ok(Some(70_000)), wait), ids[0]).await;
+    assert!(
+        matches!(&may, MayServe::Waiting(WaitKind::Other(w)) if &**w == BlobWait::Row.word()),
+        "{may:?}"
+    );
+    assert_eq!(asked.len(), 1);
+
+    // A go is a go: the placement question is next, and it says yes.
+    let (may, seen, asked) = ask(store(Ok(Some(70_000)), BlobVerdict::Go), ids[0]).await;
+    assert!(matches!(may, MayServe::Yes { .. }), "{may:?}");
+    assert_eq!(asked.len(), 1);
+    assert!(!seen.contains(&SERVE_UNGATED), "{seen:?}");
+
+    // What is not asked about, and so not served on the placement answer:
+    // the manifest itself, a row that declares no size, a size not read.
+    let (may, seen, asked) = ask(store(Ok(Some(70_000)), BlobVerdict::Go), manifest).await;
+    assert!(asked.is_empty(), "the manifest: {asked:?}");
+    assert!(!matches!(may, MayServe::Yes { .. }), "{may:?}");
+    assert!(!seen.contains(&CHUNK_SERVED), "{seen:?}");
+    let (may, seen, asked) = ask(store(Ok(None), BlobVerdict::Go), ids[0]).await;
+    assert!(asked.is_empty(), "no size: {asked:?}");
+    assert!(matches!(may, MayServe::Waiting(_)), "{may:?}");
+    assert_eq!(seen, vec![SERVE_UNGATED]);
+    let down = Err(PortError::Unavailable("down".to_owned()));
+    let (may, seen, asked) = ask(store(down, BlobVerdict::Go), ids[0]).await;
+    assert!(asked.is_empty(), "the size was not read: {asked:?}");
+    assert!(matches!(may, MayServe::Waiting(_)), "{may:?}");
+    assert_eq!(seen, vec![STORE_WAIT]);
+}
+
 /// One byte over the bound is a blob: it is pulled on the unshaped (bulk)
 /// link, and the shaped link beside it carries no frame.
 #[tokio::test(start_paused = true)]
