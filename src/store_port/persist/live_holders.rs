@@ -269,6 +269,7 @@ impl Room {
                 group: &group,
                 member: vb,
                 head: &row(&founding).0,
+                further_heads: &[],
                 effective_at_ms: 1_400,
                 asserted_at_ms: 1_400,
                 voice: RoomVoice::Private(&first_head.0),

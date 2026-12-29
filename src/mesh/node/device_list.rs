@@ -169,7 +169,7 @@ impl RequestHandler for NoticeHandler {
 
 /// The newest attributed identity link to each peer.
 /// The last eight characters of a reference: enough to match log lines.
-fn short(p: &PeerRef) -> String {
+pub(super) fn short(p: &PeerRef) -> String {
     let n = p.0.chars().count();
     p.0.chars().skip(n.saturating_sub(8)).collect()
 }

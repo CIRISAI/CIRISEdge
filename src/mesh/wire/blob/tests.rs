@@ -1057,7 +1057,7 @@ async fn a_pull_on_two_real_adapters_with_no_holder_list_lands_the_bytes() {
         }
     }
     assert_eq!(
-        b_live.store.has_blobs(&[id]).await.unwrap(),
+        b_live.store.has_blobs(&frow, &[id]).await.unwrap(),
         vec![false],
         "B does not hold the bytes"
     );
@@ -1081,7 +1081,7 @@ async fn a_pull_on_two_real_adapters_with_no_holder_list_lands_the_bytes() {
     let pull = b.blobs.pull(frow, None).await.expect("started");
     let end = within(60, pull.done()).await.expect("ended in time");
     assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
-    assert_eq!(b_store.has_blobs(&[id]).await.unwrap(), vec![true]);
+    assert_eq!(b_store.has_blobs(&frow, &[id]).await.unwrap(), vec![true]);
     assert_eq!(&*b_store.get_blob(&id).await.unwrap().unwrap(), &bytes[..]);
     assert!(to_b.load(Ordering::Relaxed) > 0);
     stop.store(true, Ordering::Relaxed);
@@ -1191,7 +1191,11 @@ async fn tree_row_store_witness() {
             Holders::Peers(vec![pa.clone()]),
             "{n}: the one that signed for the bytes"
         );
-        assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![false], "{n}");
+        assert_eq!(
+            s.has_blobs(&w.row, &[id]).await.unwrap(),
+            vec![false],
+            "{n}"
+        );
     }
     // The candidate scan's question, put to B's store: both linked peers are
     // in the row's audience (B holds no bytes, so the answer is the wait).
@@ -1240,7 +1244,10 @@ async fn tree_row_store_witness() {
         MayServe::Yes { .. }
     ));
     assert_eq!(evict_tree_cache(&w.b.store, 0).await, vec![w.hash]);
-    assert_eq!(w.b.store.has_blobs(&[id]).await.unwrap(), vec![false]);
+    assert_eq!(
+        w.b.store.has_blobs(&w.row, &[id]).await.unwrap(),
+        vec![false]
+    );
     assert_eq!(
         w.b.store.may_serve_blob(&pc, &w.row, &id).await.unwrap(),
         not_held,
@@ -1249,7 +1256,10 @@ async fn tree_row_store_witness() {
     assert_eq!(w.b.store.blob_plan(&w.row).await.unwrap(), head);
     // The author's own blob is kept by an evict.
     assert!(evict_tree_cache(&w.a.store, 0).await.is_empty());
-    assert_eq!(w.a.store.has_blobs(&[id]).await.unwrap(), vec![true]);
+    assert_eq!(
+        w.a.store.has_blobs(&w.row, &[id]).await.unwrap(),
+        vec![true]
+    );
 }
 
 /// CIRISEdge#1128, the wire's half: B pulls the tree row. The holders its
@@ -1300,7 +1310,10 @@ async fn c_receipted_then_evicted(w: &crate::store_port::persist::live_tree::Tre
         whole_size: u64::try_from(w.blob.len()).unwrap(),
     };
     assert_eq!(
-        w.b.store.may_receive_blob(&pc, &id, &link).await.unwrap(),
+        w.b.store
+            .may_receive_blob(&pc, &w.row, &id, &link)
+            .await
+            .unwrap(),
         BlobVerdict::Go,
         "B holds C's `here` ({handed})"
     );
@@ -1394,7 +1407,7 @@ async fn tree_row_pull_witness() {
         log.push(ev);
     }
     assert!(to_a.load(Ordering::Relaxed) > 0, "A was asked");
-    assert_eq!(b_store.has_blobs(&[id]).await.unwrap(), vec![true]);
+    assert_eq!(b_store.has_blobs(&w.row, &[id]).await.unwrap(), vec![true]);
     assert_eq!(&*b_store.get_blob(&id).await.unwrap().unwrap(), &w.blob[..]);
     assert_eq!(
         node_b.count(CANDIDATE_SCAN),
@@ -2766,8 +2779,8 @@ impl StorePort for SlowServe {
     async fn holders_of(&self, row: &RowId) -> Result<Holders, PortError> {
         self.inner.holders_of(row).await
     }
-    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
-        self.inner.has_blobs(ids).await
+    async fn has_blobs(&self, row: &RowId, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        self.inner.has_blobs(row, ids).await
     }
     async fn may_serve_blob(
         &self,
@@ -2793,11 +2806,14 @@ impl StorePort for SlowServe {
     async fn may_offer_blob(
         &self,
         peer: &PeerRef,
+        row: &RowId,
         id: &BlobId,
         link: &BlobLink,
         bytes_held: bool,
     ) -> Result<BlobVerdict, PortError> {
-        self.inner.may_offer_blob(peer, id, link, bytes_held).await
+        self.inner
+            .may_offer_blob(peer, row, id, link, bytes_held)
+            .await
     }
     async fn cut_blob_if_withdrawn(&self, row: &RowId) -> Result<bool, PortError> {
         self.inner.cut_blob_if_withdrawn(row).await

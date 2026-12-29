@@ -806,6 +806,21 @@ async fn a_control_plane_overflow_runs_a_reconciliation_pass_at_once() {
     assert_eq!(p.a.counters().control_overflow, 1);
 }
 
+/// An address that the node blocked by itself is counted. Would catch the event
+/// swallowed by the catch-all arm: nobody would learn that a relay is flooded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_address_the_node_blocks_is_counted() {
+    let p = pair().await;
+    assert_eq!(p.a.counters().address_blocked, 0);
+    let blocked = NodeEvent::PeerBlocked {
+        address: std::net::Ipv4Addr::LOCALHOST.into(),
+        reason: "flood",
+        seconds: 600,
+    };
+    p.a.inner.handle(blocked).await;
+    assert_eq!(p.a.counters().address_blocked, 1);
+}
+
 /// H12, test 19: a dial whose link-established event is lost still reports the
 /// link up, as the initiator, with the dialled destination, exactly once.
 /// Catches an `Up` that depends on an event a full control plane can drop.

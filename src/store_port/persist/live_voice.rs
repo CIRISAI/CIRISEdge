@@ -382,6 +382,7 @@ async fn scene(seeds: [u8; 8]) -> Scene {
                     group: &group,
                     member: &vb,
                     head: &founding_row.0,
+                    further_heads: &[],
                     effective_at_ms: base + 400,
                     asserted_at_ms: base + 400,
                     voice: RoomVoice::Private(&head_a.0),
@@ -798,6 +799,7 @@ async fn host_grant(
             kind: GroupKind::Community,
             id: group,
             head: &roster_head.0,
+            further_heads: &[],
             voice: &voice_head.0,
         },
         ROOM_WRAP_ALGORITHM,
@@ -979,6 +981,7 @@ async fn grant_row(
         kind: GroupKind::Community,
         id: &s.group,
         head: &s.roster_head.0,
+        further_heads: &[],
         voice: &voice_head.0,
     };
     let when = now_ms() - 1_000;
@@ -1947,7 +1950,7 @@ async fn second_device_receipt(seeds: [u8; 8], net_seed: u64, binding_late: bool
     };
     assert_eq!(
         np.store
-            .may_offer_blob(&to, &id, &link, true)
+            .may_offer_blob(&to, &file_id, &id, &link, true)
             .await
             .unwrap(),
         BlobVerdict::Go,
@@ -1983,7 +1986,7 @@ async fn second_device_receipt(seeds: [u8; 8], net_seed: u64, binding_late: bool
         put_kept(nbob, "the receipt", &receipt).await;
         let early = nbob
             .store
-            .may_receive_blob(&from, &id, &link)
+            .may_receive_blob(&from, &file_id, &id, &link)
             .await
             .unwrap();
         assert_ne!(early, BlobVerdict::Go, "the receipt does not count yet");
@@ -2012,7 +2015,9 @@ async fn second_device_receipt(seeds: [u8; 8], net_seed: u64, binding_late: bool
     .await;
     until("the receipt counts at Bob's node", 60, || async {
         matches!(
-            nbob.store.may_receive_blob(&from, &id, &link).await,
+            nbob.store
+                .may_receive_blob(&from, &file_id, &id, &link)
+                .await,
             Ok(BlobVerdict::Go)
         )
     })

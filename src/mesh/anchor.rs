@@ -226,6 +226,16 @@ impl DialAnchor {
         self.hello_usable
     }
 
+    /// The dial goes on over a link that has proven to be to `peer`, the node its code names:
+    /// there is no hello left to check, only the person.
+    pub fn stands_for(&mut self, peer: &PeerRef) {
+        if self.state != State::Closed {
+            self.state = State::Keyed(Some(peer.clone()));
+            self.hello_usable = true;
+            self.statements.clear();
+        }
+    }
+
     /// The peer the dial is anchored to, once it is.
     #[must_use]
     pub fn peer(&self) -> Option<&PeerRef> {

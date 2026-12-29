@@ -285,6 +285,7 @@ pub enum RoomsOut {
     ///         kind: GroupKind::Community, // Family for a family's room
     ///         id: &room.0,
     ///         head: &roster_head,         // a room roster head the RECIPIENT voice is seated at
+    ///         further_heads: &others,     // empty where that head seats this device's voice too; else the other heads
     ///         voice: &voice_head,         // the head of this device's voice's key roster
     ///     },
     ///     g.grant.algorithm,              // "xwing_hpke_aes256_gcm_hkdf_sha256"

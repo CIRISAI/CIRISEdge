@@ -1197,6 +1197,7 @@ impl Store {
     }
 }
 
+#[async_trait]
 impl LeafDoorPort for NodeDoor {
     fn verified(
         &self,
@@ -1231,6 +1232,9 @@ impl LeafDoorPort for NodeDoor {
     }
     fn counted(&self, token: &str) -> usize {
         LeafDoorPort::counted(self.door.as_ref(), token)
+    }
+    async fn prime(&self) -> bool {
+        self.door.prime().await
     }
 }
 

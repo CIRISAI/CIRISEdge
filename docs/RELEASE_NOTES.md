@@ -1,5 +1,58 @@
 # CIRISEdge Release Notes
 
+# v47.11.0: one agent on several devices
+
+**Back up the store before the first start.** The store is changed when this version opens it for the first time
+(persist v63.9.0, migrations V318 to V320), and 47.10.1 and older do not open it after that. On a node that holds
+a constitutional halt, also one that is long over, the agents can pause once after the update, for up to 24 hours;
+persist's changelog says when, and how the holders can keep that from happening.
+
+**One agent on two devices.** An assistant that its owner runs on two devices of theirs can be one and the same
+on both: what it learns on one it knows on the other, and what it is told to forget is gone from both. Its notes
+travel between the owner's devices as the owner's own things do, sealed, and nobody else is sent them. The rest of
+it is in persist and CIRISServer (CIRISAgent#840). persist v63.8.0 and v63.9.0 also bring security fixes; their
+changelog has them.
+
+**Calls that hold on.** Four things that showed on real devices and in tests:
+
+- Somebody leaves the Wi-Fi in the middle of a call. The others went on over a path that was gone, for up to 24
+  seconds. They notice within seconds now (#1276).
+- Two people add each other and call at once. Their first call went over the relay, though a direct path would have
+  been there; now it is there right after the second one accepted (#1274).
+- Somebody comes into a call, and a phone that was busy heard nothing for some seconds. The others wait for it up to
+  five seconds before they change to the new key, and it gets to that key sooner (#1278).
+- A line has no room for every voice. All get a little thinner, and in most cases nobody is lost, also where a voice
+  comes over two such lines (#1271). Still open: four people of whom one passes on for the others over 3 Mbit/s or
+  less. One voice can be at half there for a while, as in 47.10.1.
+
+**Calls between slow or busy phones.** Whoever answered was given up on too early, at both ends: the one who answered
+stopped after 20 seconds, and the one who called was told after five that nobody is there. Now the one who answers has
+a minute to get in, and the one who called hears nothing of the kind meanwhile. And the first who answers is let in
+right away, not only when the call's own connection stands. And a device that has just come back and has many messages
+to catch up on takes what the call needs first. In a test with two slow devices and 300 missed messages both heard each
+other 1 to 10 seconds after the answer, also with a second device that is switched off; it was 8 to 142 seconds. That is
+with persist v63.9.0 and CIRISServer 0.7.11 together. Both ends need the update.
+
+**Catching up costs a slow device far less.** Taking in one message needs about a fourth of the processor time it
+needed (persist v63.9.0).
+
+**Less work without a connection.** With the app in the background or without a network a node could keep a whole
+processor core busy with asking nobody. That is gone. And what two devices both have they no longer offer each other
+over and over (#1060).
+
+**Less work for whoever knows many.** Each quarter of an hour every connected device made its node go through all it
+has from the front, once for each other device it was connected to. Seats with many devices felt it as bursts of load.
+That is gone (#1060).
+
+**Adding each other works on slow devices too.** Where both did it in the same moment, and one device was busy, now
+and then neither saw the other's request (#1281).
+
+**Strangers do not end a call.** Whoever sends a relay more than it can deal with, or the node that is called, no
+longer holds up the calls that go through it, and its address is blocked for a while, for 10 minutes at first and
+an hour at the most. That comes with leviculum v0.36.0+ciris.5; take it on relays first. A relay behind a proxy that
+has a public address has to allow any number of connections from one address (`max_per_source: Some(0)`), as before:
+then it blocks none.
+
 # v47.10.1: a picture that does not shrink when the Wi-Fi hesitates
 
 **Wi-Fi stops for a few tenths of a second now and then.** Edge took that for a line that is full and told the
@@ -37,13 +90,18 @@ version of it missed.
 their pictures on. When its line was full, only its own camera was told to send less. The others went on as
 before, and most of what they sent was lost in the middle.
 Whoever passes pictures on now tells each of the others how large theirs may be, with the same share for all
-(#1265). In our tests, with one in the middle and 60 seconds each, of the pictures it passes on could be shown:
+(#1265). With four people on real nodes, all connected through one of them, in five calls or more of three minutes
+for each line: how many of all the pictures there could be were shown to the others.
 
-| line of the one in the middle, wanted per picture | before | now |
+| four people, each one's line | shown | cameras off |
 |---|---|---|
-| 5 Mbit/s, 500 kbit/s | 0 to 14% | 99% |
-| 10 Mbit/s, 2.4 Mbit/s | | 99% |
-| 2 Mbit/s, 315 kbit/s | | 29 to 48%, every voice whole |
+| 10 Mbit/s | 100% | never |
+| 5 Mbit/s | 98 to 100% | 0 to 1% of the time |
+| through a relay, 5 and 10 Mbit/s | 100% | never |
+| 3 Mbit/s | 0 to 6%, the voice goes on alone | 84 to 92% |
+
+Three people: 100% at 5 and at 10 Mbit/s. In 73 calls no voice was lost.
+They are small where the line is: some 100 to 250 kbit/s each at 5 Mbit/s, for the voices take a good part of it.
 
 **A camera that does not flicker.** What an encoder is told to send changed up to twice a second, down to
 nothing and up again. It hears of less at once now, and of more step by step, after there was room for a while. It

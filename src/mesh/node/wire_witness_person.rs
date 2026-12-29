@@ -188,6 +188,7 @@ fn cfg(s: &N, prefer: Vec<[u8; 16]>, clock: Option<Arc<dyn Clock>>) -> MeshConfi
             lane_changed: None,
             offers: None,
             rewants: None,
+            first: None,
             finals: None,
             strangers: None,
             pulse: None,
@@ -472,6 +473,27 @@ async fn node_a_person_fetch_wants_the_answered_ids_and_the_rows_arrive_with_the
     done(w).await;
 }
 
+/// The node there is not the recipient the caller names: the far end would refuse the proof,
+/// and say nothing.
+///
+/// Would catch: a request that is sent and asked again until its deadline of half a minute,
+/// and begun anew by its caller, for days (#1279).
+#[tokio::test]
+async fn node_a_request_for_another_recipient_ends_at_once_by_name() {
+    let w = world().await;
+    let began = tokio::time::Instant::now();
+    let r = w.ma.fetch_person(w.b.dest, &w.a.kid, &identity(1)).await;
+    assert!(matches!(r, Err(MeshError::OtherRecipient)), "{r:?}");
+    assert!(began.elapsed() < Duration::from_secs(1));
+    assert_eq!(total(&w.ma, TOKEN_OTHER_RECIPIENT), 1);
+    assert_eq!(
+        total(&w.mb, "mesh_request_bad_proof"),
+        0,
+        "nothing was sent"
+    );
+    done(w).await;
+}
+
 /// Would catch a fetch that stops after one page, or repeats one: 300 rows
 /// are two pages (192 and 108), and every id is offered once.
 #[tokio::test]
@@ -509,8 +531,9 @@ async fn node_a_500_signer_row_arrives_whole_over_three_answers() {
     assert_eq!(ids.len(), 503);
     let wants = total(&w.ma, "mesh_want_ids_sent");
     let r = w.ma.fetch_person(w.b.dest, &w.b.kid, &who).await.unwrap();
+    // The ordinary exchange runs beside it, and may have brought some before they are asked for.
     let (pages, offered, held, complete) = fetched(&r);
-    assert!(complete && held == 0 && offered == 503, "{r:?}");
+    assert!(complete && offered + held == 503, "{r:?}");
     assert!(
         pages >= 4,
         "three chunks of the big row and the others: {r:?}"

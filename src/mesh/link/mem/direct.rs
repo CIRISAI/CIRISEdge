@@ -88,12 +88,19 @@ pub(super) struct DirectState {
     pairs: HashMap<(Dest, Dest), PairState>,
     /// Endpoints with a request waiting for the host's answer.
     asked: HashSet<Key>,
+    /// The ends that dialled their link.
+    diallers: HashSet<Key>,
+    /// Endpoints whose own proposal gave way to one that was on its way to them: their
+    /// answer to that one's first word is not heard, for they said it as one that proposes.
+    gave_way: HashSet<Key>,
     guard: HashSet<Key>,
     escalation: HashMap<Key, bool>,
     /// Sends to fail with `PathChanged`, per sending node.
     path_changed: HashMap<Dest, u64>,
     /// Links whose path is gone: what is sent on them is lost.
     dark: HashSet<Key>,
+    /// Pairs whose direct path is gone and nobody knows yet.
+    unnoticed: HashSet<(Dest, Dest)>,
 }
 
 /// A punched path is gone: the links that were dialled over it go dark.
@@ -151,18 +158,45 @@ impl DirectState {
 
     /// A link was dialled: over the punched path if the pair has one.
     pub(super) fn dialled(&mut self, a: Key, b: Key) {
+        self.diallers.insert(a);
         if let Some(p) = self
             .pairs
             .get_mut(&pair(a.0, b.0))
             .filter(|p| p.moved.is_some())
         {
             p.born.extend([a, b]);
+            if self.unnoticed.contains(&pair(a.0, b.0)) {
+                self.dark.extend([a, b]);
+            }
         }
+    }
+
+    /// The direct path of the pair is gone, and neither end is told.
+    pub(super) fn lose(&mut self, a: Dest, b: Dest) {
+        if let Some(p) = self.pairs.get(&pair(a, b)).filter(|p| p.moved.is_some()) {
+            self.dark.extend(p.born.iter());
+            self.unnoticed.insert(pair(a, b));
+        }
+    }
+
+    /// Whether a message on `k` goes out over a path that is gone and will be missed: it is
+    /// the link that was moved there.
+    pub(super) fn will_notice(&self, k: Key, peer: Dest) -> bool {
+        let key = pair(k.0, peer);
+        self.unnoticed.contains(&key)
+            && self
+                .pairs
+                .get(&key)
+                .and_then(|p| p.moved)
+                .is_some_and(|(x, y)| x == k || y == k)
     }
 
     /// A link closed. The punched path is the moved link's: it goes with it.
     pub(super) fn closed(&mut self, k: Key) {
         self.dark.remove(&k);
+        self.diallers.remove(&k);
+        self.asked.remove(&k);
+        self.gave_way.remove(&k);
         for p in self.pairs.values_mut() {
             p.born.remove(&k);
             if p.moved.is_some_and(|(x, y)| x == k || y == k) {
@@ -293,14 +327,37 @@ pub(super) fn propose(shared: &Shared, me: Key) -> Result<(), LinkError> {
             Ok(())
         }
         Some(DirectScript::Ask) => {
-            lock(&shared.direct).asked.insert(peer);
-            send_item(shared, peer, DirectItem::Requested);
+            // Two proposals that cross on one link, as leviculum has it: that of the end
+            // that dialled the link stands, and the other gives way, and is asked.
+            let (asks, gives_way) = {
+                let mut d = lock(&shared.direct);
+                let crossed = d.asked.contains(&me);
+                let asks = !crossed || d.diallers.contains(&me);
+                let other = if asks { peer } else { me };
+                if crossed {
+                    d.asked.remove(&me);
+                    if !asks {
+                        d.gave_way.insert(me);
+                    }
+                }
+                d.asked.insert(other);
+                (asks, crossed.then_some(other))
+            };
+            if let Some(end) = gives_way {
+                let failure = DirectFailure::Glare;
+                let proposed = true;
+                send_item(shared, end, DirectItem::Failed { failure, proposed });
+            }
+            send_item(shared, if asks { peer } else { me }, DirectItem::Requested);
             Ok(())
         }
     }
 }
 
 pub(super) fn answer(shared: &Shared, me: Key, answer: DirectAnswer) -> Result<(), LinkError> {
+    if lock(&shared.direct).gave_way.remove(&me) {
+        return Ok(());
+    }
     if !lock(&shared.direct).asked.remove(&me) {
         return Err(LinkError::Layer("no request is waiting".to_owned()));
     }
@@ -330,6 +387,7 @@ pub(super) fn retire(shared: &Shared, me: Key) -> Result<(), LinkError> {
     let peer = peer_of(shared, me).ok_or(LinkError::Closed)?;
     let ends = {
         let mut d = lock(&shared.direct);
+        d.unnoticed.remove(&pair(me.0, peer.0));
         let DirectState { pairs, dark, .. } = &mut *d;
         pairs
             .get_mut(&pair(me.0, peer.0))

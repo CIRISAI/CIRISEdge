@@ -152,7 +152,8 @@ pub enum InterfaceConfig {
         /// Most connections from one source (an IPv4 address or an IPv6 /64);
         /// `Some(0)` is no limit, `None` leviculum's 16. Behind a proxy every
         /// peer comes from the proxy's address, so set `Some(0)` there and
-        /// limit clients in the proxy.
+        /// limit clients in the proxy. Then no address is blocked for a flood
+        /// either: it would be the proxy's.
         max_per_source: Option<usize>,
     },
     /// Dial a WebSocket server, and dial again when the connection ends.

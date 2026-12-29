@@ -447,8 +447,9 @@ pub mod doubles {
             })
         }
 
-        async fn let_in(&self, _room: &RoomRef, call: CallId, _member: &str, device: &str) {
-            if self.hub.shut.load(std::sync::atomic::Ordering::SeqCst) {
+        async fn let_in(&self, room: &RoomRef, call: CallId, member: &str, device: &str) {
+            let shut = self.hub.shut.load(std::sync::atomic::Ordering::SeqCst);
+            if shut || self.can_be_let_in(room, member, device).await == Some(false) {
                 return;
             }
             if let Some(s) = self.hub.lock().get_mut(&call) {

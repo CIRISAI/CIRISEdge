@@ -1193,8 +1193,12 @@ impl StorePort for Gate {
     async fn holders_of(&self, row: &RowId) -> Result<crate::store_port::Holders, PortError> {
         self.inner.holders_of(row).await
     }
-    async fn has_blobs(&self, ids: &[crate::store_port::BlobId]) -> Result<Vec<bool>, PortError> {
-        self.inner.has_blobs(ids).await
+    async fn has_blobs(
+        &self,
+        row: &RowId,
+        ids: &[crate::store_port::BlobId],
+    ) -> Result<Vec<bool>, PortError> {
+        self.inner.has_blobs(row, ids).await
     }
     async fn may_serve_blob(
         &self,

@@ -556,11 +556,15 @@ impl PersistStore {
         }
     }
 
-    pub(super) async fn has_blobs_impl(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+    pub(super) async fn has_blobs_impl(
+        &self,
+        row: &RowId,
+        ids: &[BlobId],
+    ) -> Result<Vec<bool>, PortError> {
         if ids.len() > crate::store_port::MAX_HAS_BLOBS {
             return Err(PortError::Unavailable(BLOB_OVER_PORT_BOUND.to_owned()));
         }
-        self.blobs_held(ids).await
+        self.blobs_held(row, ids).await
     }
 
     /// Who holds `row`'s bytes, by the receipts in force this node holds,
@@ -631,8 +635,8 @@ impl PersistStore {
         row: &RowId,
         id: &BlobId,
     ) -> Result<MayServe, PortError> {
-        if let Some((_, sid)) = self.chunked_row(row).await? {
-            return self.chunk_serve(peer, row, &sid, id).await;
+        if self.chunked_row(row).await?.is_some() {
+            return self.chunk_serve(peer, row, id).await;
         }
         self.serve_answer(peer, row, &id.0).await
     }
@@ -766,11 +770,12 @@ impl PersistStore {
     pub(super) async fn may_offer_blob_impl(
         &self,
         peer: &PeerRef,
+        row: &RowId,
         id: &BlobId,
         link: &BlobLink,
         bytes_held: bool,
     ) -> Result<BlobVerdict, PortError> {
-        if let Some(place) = self.chunk_place(id).await? {
+        if let Some(place) = self.chunk_place(row, id).await? {
             return self
                 .chunk_gate(peer, place, id, link, Some(bytes_held))
                 .await;
@@ -794,10 +799,11 @@ impl PersistStore {
     pub(super) async fn may_receive_blob_impl(
         &self,
         from: &PeerRef,
+        row: &RowId,
         id: &BlobId,
         link: &BlobLink,
     ) -> Result<BlobVerdict, PortError> {
-        if let Some(place) = self.chunk_place(id).await? {
+        if let Some(place) = self.chunk_place(row, id).await? {
             return self.chunk_gate(from, place, id, link, None).await;
         }
         let me = self.own_key().await?;
@@ -885,11 +891,14 @@ impl PersistStore {
         // The own-copy reading takes the device keys the host reported; outside
         // their scope it waits, and nothing is ever cut (persist 63.1).
         let keys = self.reported_keys();
-        ciris_persist::ask::own_copy::with_device_keys(keys, async {
-            with_backend!(self, b => eb::cut_if_withdrawn(b, &EngineRowId(row.0), &me)
-                .await
-                .map_err(|e| plane_error(&e)))
-        })
+        Box::pin(ciris_persist::ask::own_copy::with_device_keys(
+            keys,
+            async {
+                with_backend!(self, b => eb::cut_if_withdrawn(b, &EngineRowId(row.0), &me)
+                    .await
+                    .map_err(|e| plane_error(&e)))
+            },
+        ))
         .await
     }
 }

@@ -364,6 +364,19 @@ async fn join_hear_and_lose(voice: MlsVoice) {
         );
     }
 
+    // Who is let in hears alice, and may still be dialling the other: only a leg that is up
+    // can go down.
+    for i in [0, 1] {
+        let carol = &t.nodes[2].s.me;
+        let all = async {
+            while !t.wire(i).call_reach().await.unwrap().contains(carol) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let up = tokio::time::timeout(Duration::from_secs(30), all).await;
+        assert!(up.is_ok(), "{} never reaches carol", NAMES[i]);
+    }
+
     // Carol is removed from the room. Every host reports the roster it reads.
     let removed_at = tokio::time::Instant::now();
     let epoch_before = t.wire(1).next_call_frame().await.unwrap().epoch;

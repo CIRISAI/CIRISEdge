@@ -1,4 +1,11 @@
-# CIRIS Edge 47.10.1: the features it has, and where each stands
+# CIRIS Edge 47.11.0: the features it has, and where each stands
+
+**47.11.0** is 47.10.1 on persist v63.9.0, CIRISVerify v27.4.0, Kernel 0.16.2 and leviculum 0.36.0+ciris.5: an
+agent that runs on two devices of its owner's is one agent on both, and the owner reads on their own device what it
+keeps (CIRISAgent#840); a line that does not carry every voice takes some from each, and a voice that comes over two
+full lines is heard (#1271); a call finds out in seconds that its direct path is gone (#1276), and two who add each
+other have one right away (#1274). Two slow phones get into a call together: whoever joins has a minute to be let in,
+and the one who called is not told meanwhile that nobody is there (CIRISServer#1121).
 
 **47.10.1** is 47.10.0, and a line that stands still for a moment keeps no picture small (#1273), and an announced
 node tells whose it is only to who knows the person (#1275).
@@ -254,7 +261,7 @@ the runtime (see Known limits).
 | 4.3 | The persist adapter (the verbs listed under "Read this first") | DRIVEN | `src/store_port/persist.rs` | `node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh` |
 | 4.4 | Binary frames; a statement may be 1 MiB plus 16 KiB | DRIVEN | `src/mesh/frame.rs` | `the_statement_bound_is_one_mib_plus_sixteen_kib` |
 | 4.5 | The replication exchange | DRIVEN | `src/mesh/replicate.rs` | `two_stores_with_disjoint_rows_converge_to_the_union` |
-| 4.6 | The replication driver; it sleeps to the session's own wake time, so a re-ask held back by its interval is asked when the interval ends, not at the next tick (47.0.1) | DRIVEN | `src/mesh/driver.rs` | `two_peers_blocked_on_each_other_with_capacity_one_channels_do_not_deadlock`, `a_change_inside_the_reask_interval_is_asked_when_the_interval_ends` |
+| 4.6 | The replication driver; it sleeps to the session's own wake time, so a re-ask held back by its interval is asked when the interval ends, not at the next tick (47.0.1), and a pass over withheld rows goes in turns with all else (47.11.0) | DRIVEN | `src/mesh/driver.rs` | `two_peers_blocked_on_each_other_with_capacity_one_channels_do_not_deadlock`, `a_change_inside_the_reask_interval_is_asked_when_the_interval_ends`, `what_a_call_waits_for_goes_before_the_rest_of_a_pass_over_withheld_rows` |
 | 4.7 | Rows carried as opaque bytes | DRIVEN | `src/mesh/replicate.rs` | `bytes_applied_at_the_receiver_equal_bytes_put_at_the_sender_for_a_64_kib_row` |
 | 4.8 | The store decides who may have a row | DRIVEN | `src/mesh/replicate.rs` | `a_row_outside_the_audience_is_never_named_and_a_narrowed_one_is_a_miss` |
 | 4.9 | A wait is retried, never booked as a refusal (the adapter maps engine waits to `Waiting`) | DRIVEN | `src/mesh/replicate.rs`, `src/store_port/persist.rs` | `a_held_row_is_kept_not_booked_and_admitted_when_its_dependency_arrives` |
