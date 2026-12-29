@@ -21,7 +21,10 @@
 //!    this node asked for by id, and rows signed by a seat, an accord holder
 //!    or this node's own person.
 //! 4. **When it is full** a row is put back, never refused: the peer offers
-//!    it again, and it is counted [`TOKEN_FULL`].
+//!    it again, and it is counted [`TOKEN_FULL`]. A row whose link is gone
+//!    when it comes here has no share to take from and is put back too, but
+//!    nothing is full: it is counted [`TOKEN_LINK_GONE`], not noted (rule 11),
+//!    and a seat's log says nothing.
 //! 5. **What is taken although it is full**, and fills the bucket beyond its
 //!    size, so that it takes longer to empty (counted [`TOKEN_OVER`]):
 //!    * a row that takes something out of what this node keeps (CC 2.7.3: the
@@ -88,6 +91,11 @@ use crate::store_port::{
 /// Count: a stranger's row was put back because the limit is reached. The
 /// peer offers it again.
 pub const TOKEN_FULL: &str = "mesh_stranger_rows_full";
+/// Count: a stranger's row came to the limit after its link was gone (a
+/// duplicate link closed while its first rows were still on their way to the
+/// store). It is put back, and the peer offers it again on the link that is
+/// left. It says nothing about the limit.
+pub const TOKEN_LINK_GONE: &str = "mesh_stranger_rows_link_gone";
 /// Count: a link was brought up with a hello that was checked and not stored.
 pub const TOKEN_FROM_MEMORY: &str = "mesh_stranger_hello_unstored";
 /// Count: the file that keeps the limit's count could not be read or written.
@@ -840,6 +848,13 @@ impl StrangerGate {
             if let Some(p) = self.take(link, From::Reserve, bytes) {
                 return Some(p);
             }
+        }
+        // A link that is gone takes nothing (`take`), whatever the bucket
+        // reads: nothing was judged that a note could keep, and the bucket is
+        // not said to be full.
+        if !self.lock().links.contains_key(&link) {
+            self.rec.count(TOKEN_LINK_GONE, Scope::Link(link));
+            return None;
         }
         self.note(id, bytes, &facts, names.as_ref(), to_us);
         self.put_back(link);

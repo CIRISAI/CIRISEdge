@@ -279,6 +279,34 @@ async fn only_a_newly_kept_row_is_counted() {
     assert_eq!(r.used(), 1);
 }
 
+/// A row that comes to the limit after its link is gone is put back, and that
+/// is neither a full bucket nor a judgement to remember: the link that is left
+/// takes the same row. Would catch: a duplicate link, closed while its first
+/// rows are on their way to the store, read as "the limit is reached".
+#[tokio::test]
+async fn a_row_whose_link_is_gone_is_put_back_and_nothing_is_called_full() {
+    let r = rig_with(&small());
+    r.gate.link_up(LinkHandle(1), None);
+    r.gate.link_up(LinkHandle(2), None);
+    r.gate.link_down(LinkHandle(1));
+    let row = r.public("late");
+    assert!(!r.keeps(1, None, &row, Why::Offered).await, "put back");
+    let t = r.rec.totals();
+    assert_eq!(t.get(TOKEN_LINK_GONE), Some(&1), "{t:?}");
+    assert!(!t.contains_key(TOKEN_FULL), "nothing is full: {t:?}");
+    assert!(r.gate.lock().notes.is_empty(), "and nothing is noted");
+    assert_eq!(r.used(), 0);
+    assert!(r.keeps(2, None, &row, Why::Offered).await);
+    assert_eq!(r.used(), 1);
+    // A full bucket is still counted as full, on a link that is there.
+    r.fill().await;
+    let late = r.public("later");
+    assert!(!r.keeps(2, None, &late, Why::Offered).await);
+    let t = r.rec.totals();
+    assert!(t[TOKEN_FULL] >= 1, "{t:?}");
+    assert_eq!(t.get(TOKEN_LINK_GONE), Some(&1), "{t:?}");
+}
+
 /// Property: while the bucket is full, what this node chose or trusts still
 /// gets through, and a plain stranger does not.
 #[tokio::test]
