@@ -172,14 +172,24 @@ pub struct PullConfig {
     /// Bytes wanted, assembling and adopting per pull.
     pub bytes_in_flight: u64,
     /// The window: the most pieces still owed on the live wants, node-wide,
-    /// before a new want goes out. A want's pieces are its remaining bytes
+    /// before a new want goes out. It is for pieces that come as frames of
+    /// their own (a holder that writes no streams): such a piece is shed when
+    /// the wire's inbox is full. A want's pieces are its remaining bytes
     /// over its link's `piece_max`, so the window is in bytes per link. The
     /// wire sets it under its inbox (three quarters), so what is wanted fits
     /// what the receiver can queue. One want is always allowed: on a
     /// small-piece link one chunk (512 KiB at 300 bytes is about 1,750
     /// pieces) is larger than the window, and there the window alone cannot
     /// stop a shed; the pieces kept past a hole and the re-want from the
-    /// first hole at the stream's end carry it (each round keeps more).
+    /// first hole at the stream's end carry it (each round keeps more). So
+    /// such a holder is asked for one chunk at a time, by every pull of the
+    /// node together.
+    ///
+    /// A holder whose pieces come on a stream is outside the window: a stream
+    /// waits for room in the inbox and the link layer holds its sender back,
+    /// so nothing is shed and every chunk the other limits allow is asked for
+    /// at once. Which it is, the holder's last piece shows; a chunked file's
+    /// manifest comes before its chunks and shows it for them.
     pub pieces_in_flight: usize,
     /// Wants out per holder per pull.
     pub per_holder: u32,
@@ -326,6 +336,9 @@ pub enum PullIn<'a> {
         total: u32,
         /// The bytes.
         bytes: &'a [u8],
+        /// It came on a stream of the link, which waits for room here, and
+        /// not as a frame of its own, which is shed when there is none.
+        stream: bool,
     },
     /// A `CBMS` arrived. It carries no reason and ends nothing.
     Miss {
@@ -755,6 +768,10 @@ struct LinkEntry {
     facts: LinkFacts,
     live: usize,
     next_tag: u32,
+    /// The last piece of this holder came on a stream. Its pieces wait for
+    /// room at this node and are never shed, so its wants are outside the
+    /// window ([`PullConfig::pieces_in_flight`]).
+    streams: bool,
 }
 
 #[allow(clippy::struct_excessive_bools)] // independent facts of one want
@@ -1133,7 +1150,11 @@ impl PullBook {
                 offset,
                 total,
                 bytes,
-            } => self.piece(&from, tag, offset, total, bytes, out),
+                stream,
+            } => {
+                self.came_how(&from, tag, stream);
+                self.piece(&from, tag, offset, total, bytes, out);
+            }
             PullIn::Miss { from, tags, .. } => self.miss(&from, tags, out),
             PullIn::Adopted { batch, outcomes } => self.adopted(batch, outcomes, out),
             PullIn::Stored { recv, outcome } => self.stored(recv, outcome, out),
@@ -1870,6 +1891,7 @@ impl PullBook {
                         facts: f,
                         live: 0,
                         next_tag: 0,
+                        streams: false,
                     },
                 );
             }
@@ -2195,13 +2217,16 @@ impl PullBook {
         });
     }
 
-    /// The pieces still owed on every live want, node-wide: each want's
-    /// remaining bytes over its link's piece size. A want held at the receive
-    /// gate was never sent and owes none; it is counted only `with_held`.
+    /// The pieces still owed on every live want that can be shed, node-wide:
+    /// each want's remaining bytes over its link's piece size. A want held at
+    /// the receive gate was never sent and owes none; it is counted only
+    /// `with_held`. A want to a holder whose pieces come on a stream owes
+    /// none: they wait for room.
     fn owed_pieces(&self, with_held: bool) -> usize {
         self.tags
             .iter()
             .filter(|(_, t)| with_held || !t.held)
+            .filter(|((peer, _), _)| !self.streams(peer))
             .map(|((peer, _), t)| {
                 let total = t.total.unwrap_or_else(|| {
                     self.pulls
@@ -2222,14 +2247,33 @@ impl PullBook {
         })
     }
 
+    /// How this holder's pieces come is what the last piece it was asked for
+    /// shows: on a stream, or as a frame.
+    fn came_how(&mut self, from: &PeerRef, tag: u32, stream: bool) {
+        if self.tags.contains_key(&(from.clone(), tag)) {
+            if let Some(l) = self.links.get_mut(from) {
+                l.streams = stream;
+            }
+        }
+    }
+
+    /// Whether this holder's pieces come on a stream.
+    fn streams(&self, peer: &PeerRef) -> bool {
+        self.links.get(peer).is_some_and(|l| l.streams)
+    }
+
     fn pieces_of(bytes: u32, piece_max: u32) -> usize {
         usize::try_from(bytes.div_ceil(piece_max.max(1))).unwrap_or(usize::MAX)
     }
 
     /// Whether a new want of `len` bytes to `peer` fits the window. One want
-    /// is always allowed. A want that will itself be held counts the held
-    /// ones: they may all go at once when the receipts come.
+    /// is always allowed, and so is every want to a holder whose pieces come
+    /// on a stream. A want that will itself be held counts the held ones:
+    /// they may all go at once when the receipts come.
     fn window_allows(&self, row: &RowId, id: &BlobId, peer: &PeerRef, len: u32) -> bool {
+        if self.streams(peer) {
+            return true;
+        }
         let gated = self
             .pulls
             .get(row)
