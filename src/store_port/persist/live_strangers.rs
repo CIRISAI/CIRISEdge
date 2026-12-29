@@ -509,25 +509,17 @@ async fn persist_adapter_reads_what_the_limit_on_strangers_rows_asks() {
     assert_eq!(naming, vec![nb.key.clone()], "its occurrence's signer");
 }
 
-/// The bytes a SQLite database takes: the pages its last commit states, read
-/// from the write-ahead log, or the file's length where there is none.
-fn database_bytes(dir: &std::path::Path) -> u64 {
-    let word = |b: &[u8]| u64::from(u32::from_be_bytes(b.try_into().unwrap()));
-    let file = std::fs::metadata(dir.join("store.db")).map_or(0, |m| m.len());
-    let wal = std::fs::read(dir.join("store.db-wal")).unwrap_or_default();
-    if wal.len() < 32 {
-        return file;
-    }
-    let (page, salts) = (word(&wal[8..12]), &wal[16..24]);
-    let frame = 24 + usize::try_from(page).unwrap();
-    // A frame states its salts, and the database's pages where it commits.
-    wal[32..]
-        .chunks_exact(frame)
-        .take_while(|f| &f[8..16] == salts)
-        .map(|f| word(&f[4..8]))
-        .filter(|pages| *pages > 0)
-        .last()
-        .map_or(file, |pages| pages * page)
+/// The bytes the store's database takes, as the store says it: the pages of
+/// its last commit, whether they are in the file yet or not
+/// (`Engine::storage_summary`). The test asks the store and reads no file of
+/// it, so it holds for whatever keeps the rows.
+async fn database_bytes(store: &crate::store_port::persist::PersistStore) -> u64 {
+    store
+        .engine
+        .storage_summary()
+        .await
+        .expect("the store says what it takes")
+        .total_disk_bytes
 }
 
 /// Would catch a limit that counts far less than the rows take on disk, or far
@@ -536,7 +528,7 @@ fn database_bytes(dir: &std::path::Path) -> u64 {
 async fn persist_adapter_the_limit_counts_about_what_rows_take_on_disk() {
     const KEYS: u8 = 80;
     let (live, _) = open_composite_pub(0xf0).await;
-    let before = database_bytes(live.dir.path());
+    let before = database_bytes(&live.store).await;
     let (mut rows, mut counted) = (0u64, 0u64);
     let mut last: Option<Signer> = None;
     for seed in 0..KEYS {
@@ -556,7 +548,7 @@ async fn persist_adapter_the_limit_counts_about_what_rows_take_on_disk() {
         }
         last = Some(s);
     }
-    let grew = database_bytes(live.dir.path()) - before;
+    let grew = database_bytes(&live.store).await - before;
     println!("{rows} bytes of rows take {grew} on disk and are counted as {counted}");
     assert!(
         grew < counted * 2 && counted < grew * 2,
