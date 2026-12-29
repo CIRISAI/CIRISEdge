@@ -286,6 +286,9 @@ pub const CHUNK_REFUSED_NOT_THE_CHUNK: &str = "mesh_chunk_refused_not_the_chunk"
 pub const CHUNK_REFUSED_WITHDRAWN: &str = "mesh_chunk_refused_withdrawn";
 /// A chunk (or manifest) of a chunked file passed the serve gate.
 pub const CHUNK_SERVED: &str = "mesh_chunk_served";
+/// The store's placement question said yes for a blob the Kernel's gate was
+/// not asked about (its row had no plan to ask with): read as a wait.
+pub const SERVE_UNGATED: &str = "mesh_blob_serve_ungated";
 /// A sender's receipt is not held yet: the transfer is pending, no byte kept.
 pub const RECEIPT_PENDING: &str = "mesh_blob_receipt_pending";
 /// A pending transfer asked its gate again after the store's mark moved.
@@ -3913,11 +3916,23 @@ where
     Err(())
 }
 
-/// The sender's gate for serving blob `id` of `row` to `peer`: `None` goes on
-/// to the store's own placement ask; `Some` is the answer that ends it. The
-/// file's whole size comes from its plan: a plan that answers `bytes_in_row`
-/// is a file with no blob, refused without either gate; a plan that is not
-/// one blob is not gated here (the store's own ask decides).
+/// What the sender's gate came to.
+enum Gated {
+    /// The gate said go: the store's placement question is next.
+    Go,
+    /// The answer that ends the ask.
+    Ends(MayServe),
+    /// The row has no plan to ask the gate with. The store's placement
+    /// question is still asked, for the reason it names; a yes from it is
+    /// not taken ([`after_gate`]).
+    NotAsked,
+}
+
+/// The sender's gate for serving blob `id` of `row` to `peer`. The file's
+/// whole size comes from its plan: a plan that answers `bytes_in_row` is a
+/// file with no blob, refused without either gate; a plan the store could
+/// not read is a wait; a row with no plan (not a file, not held, a chunked
+/// file whose manifest is not held) has nothing to ask the gate with.
 async fn offer_gate(
     store: &Arc<dyn StorePort>,
     peer: &PeerRef,
@@ -3925,18 +3940,22 @@ async fn offer_gate(
     id: &BlobId,
     shaped: bool,
     count: &CountFn,
-) -> Option<MayServe> {
+) -> Gated {
     let (whole, chunked) = match store.blob_plan(row).await {
         Ok(PlanStep::Ready(h)) => (h.stored_len, h.chunks > 1),
         Ok(PlanStep::No(n)) if &*n.0 == BLOB_WORD_BYTES_IN_ROW => {
             count(BYTES_IN_ROW);
-            return Some(MayServe::No(n));
+            return Gated::Ends(MayServe::No(n));
         }
-        _ => return None,
+        Ok(_) => return Gated::NotAsked,
+        Err(_) => {
+            count(STORE_WAIT);
+            return Gated::Ends(MayServe::Waiting(wait_unavailable()));
+        }
     };
     let Ok(held) = store.has_blobs(std::slice::from_ref(id)).await else {
         count(STORE_WAIT);
-        return Some(MayServe::Waiting(wait_unavailable()));
+        return Gated::Ends(MayServe::Waiting(wait_unavailable()));
     };
     let held = held.first().copied().unwrap_or(false);
     let link = BlobLink {
@@ -3944,19 +3963,33 @@ async fn offer_gate(
         whole_size: whole,
     };
     let v = ask_gate(count, || store.may_offer_blob(peer, id, &link, held)).await;
-    Some(match v {
+    Gated::Ends(match v {
         Ok(v) => match counted(v, count) {
             BlobVerdict::Go => {
                 if chunked {
                     count(CHUNK_SERVED);
                 }
-                return None;
+                return Gated::Go;
             }
             BlobVerdict::Wait(w) => MayServe::Waiting(WaitKind::Other(Arc::from(w.word()))),
             BlobVerdict::Refuse(n) => MayServe::No(n),
         },
         Err(()) => MayServe::Waiting(wait_unavailable()),
     })
+}
+
+/// The store's placement answer after the gate. No byte moves that the
+/// Kernel's gate did not let go: where the gate was not asked, the placement
+/// answer names why the blob is not served and a yes from it is a wait. The
+/// asker comes back, and by then the row has a plan or it has none.
+fn after_gate(may: MayServe, gated: bool, count: &CountFn) -> MayServe {
+    match may {
+        MayServe::Yes { .. } if !gated => {
+            count(SERVE_UNGATED);
+            MayServe::Waiting(wait_unavailable())
+        }
+        may => may,
+    }
 }
 
 /// What became of an own receipt.
@@ -4130,17 +4163,26 @@ async fn run_job(
         } => {
             // The Kernel's gate first (no byte moves without a receipt at its
             // source); the store's placement ask after a `go`.
-            if let Some(may) = offer_gate(&store, &peer, &row, &id, shaped, count).await {
-                if let MayServe::Waiting(WaitKind::Other(w)) = &may {
-                    if &**w == BlobWait::OwnReceiptPending.word() {
-                        return BlobIn::OwnReceiptWanted { ask, row, id, may };
+            let gated = match offer_gate(&store, &peer, &row, &id, shaped, count).await {
+                Gated::Ends(may) => {
+                    if let MayServe::Waiting(WaitKind::Other(w)) = &may {
+                        if &**w == BlobWait::OwnReceiptPending.word() {
+                            return BlobIn::OwnReceiptWanted { ask, row, id, may };
+                        }
                     }
+                    return BlobIn::ServeAnswer { ask, may };
                 }
-                return BlobIn::ServeAnswer { ask, may };
-            }
+                Gated::Go => true,
+                Gated::NotAsked => false,
+            };
             for n in 0..ASK_TRIES {
                 match store.may_serve_blob(&peer, &row, &id).await {
-                    Ok(may) => return BlobIn::ServeAnswer { ask, may },
+                    Ok(may) => {
+                        return BlobIn::ServeAnswer {
+                            ask,
+                            may: after_gate(may, gated, count),
+                        }
+                    }
                     Err(e) if is_wait(&e) => {
                         count(STORE_WAIT);
                         tokio::time::sleep(Duration::from_millis(100 * u64::from(n + 1))).await;
