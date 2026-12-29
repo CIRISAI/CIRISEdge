@@ -201,29 +201,37 @@ async fn unopened(
     let mut took: [Option<u64>; 3] = [None; 3];
     took[from] = Some(0);
     let mut said: [String; 3] = Default::default();
-    let mut turn = 0;
     while took.contains(&None) && now_ms(t0) - t1 < UNOPENED_MS {
         pass(200).await;
-        turn += 1;
         for at in to {
             let held = f.store(at).has_blobs(&f.blobs).await.unwrap();
             if whole(&held) && took[at].is_none() {
                 took[at] = Some(now_ms(t0).saturating_sub(t1));
             }
-            // Told when it changes, looked at once a second: what is held, who
-            // is listed, whom the gate would let this node ask.
-            if turn % 5 != 0 || times.is_some() {
-                continue;
-            }
-            let now = format!(
-                "holds {held:?}; file_holders: {}; gate: {}",
-                f.answer(at).await,
-                f.gates(at).await
-            );
+            // Told when it changes: what is held. One cheap read, and nothing
+            // else while the file is awaited (see below).
+            let now = format!("holds {held:?}");
             if said[at] != now {
                 println!("{run}: {} ms: {} {now}", now_ms(t0), NAMES[at]);
                 said[at] = now;
             }
+        }
+    }
+    // Who is listed and whom the gate would let a node ask, once, for a node
+    // that never had the file. Not while it is awaited: for a chunked file
+    // that is fourteen asks of the receive gate a node, the very asks the pull
+    // itself makes, and four runs at once made them every second, which took
+    // from the pull the time this test gives it.
+    for at in to {
+        // Not in a counted run: these asks are not the pull's.
+        if took[at].is_none() && times.is_none() {
+            println!(
+                "{run}: {} ms: {} never whole; file_holders: {}; gate: {}",
+                now_ms(t0),
+                NAMES[at],
+                f.answer(at).await,
+                f.gates(at).await
+            );
         }
     }
     stop.store(true, Ordering::Relaxed);
