@@ -318,6 +318,7 @@ async fn admit_dave(s: &Scene, seed: u8) -> Dave {
             &counted_widening(
                 &s.ra.pen,
                 &Change {
+                    further_heads: &[],
                     kind: GroupKind::Community,
                     group: &s.group,
                     member: &member,

@@ -789,6 +789,10 @@ pub const BLOB_WORD_SENDER_NO_RECEIPT: &str = "sender_no_receipt";
 pub const BLOB_CHUNK_NOT_THE_CHUNK: &str = "chunk_not_the_chunk";
 /// A chunked file a held withdrawal retracts: its chunks are not kept.
 pub const BLOB_CHUNK_WITHDRAWN: &str = "chunk_withdrawn";
+/// A file that is taken down at this node, or this blob of it (CC 4.5.3;
+/// the store's `NotKept::TakenDown`): its bytes are not kept. Final for the
+/// pull: they are not asked for again until the store lists the row as owed.
+pub const BLOB_TAKEN_DOWN: &str = "blob_taken_down";
 /// A manifest the store will not keep (not canonical, not bound to its head,
 /// not the file's, or another is held for the stream).
 pub const BLOB_MANIFEST_REFUSED: &str = "manifest_refused";
@@ -1913,6 +1917,18 @@ pub trait StorePort: Send + Sync + 'static {
     async fn blob_plan(&self, row: &RowId) -> Result<PlanStep, PortError> {
         let _ = (row,);
         Err(PortError::Unavailable("blob_plan not provided".to_owned()))
+    }
+
+    /// The whole size the file row `row` declares (its `size`), told without
+    /// its plan. A chunked file whose manifest is not held has no plan, and
+    /// the Kernel's gate is still asked about a chunk of it, with this size.
+    /// `None` where `row` is not a held file row.
+    ///
+    /// Waits on: persist `ask::blobs::file_row_of`. The default answers
+    /// `None`: the gate is then not asked, and no byte moves.
+    async fn declared_size(&self, row: &RowId) -> Result<Option<u64>, PortError> {
+        let _ = (row,);
+        Ok(None)
     }
 
     /// The chunk list of `row`'s plan from `from_seq`, at most `limit`

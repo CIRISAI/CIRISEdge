@@ -623,7 +623,7 @@ async fn store_port_live_blobs_a_withdrawn_file_is_kept_by_its_signer_and_cut_fo
     // Under the reported keys, as the port's own cut runs.
     let cut = ciris_persist::ask::own_copy::with_device_keys(
         Some(std::collections::BTreeSet::new()),
-        s.engine.cut_withdrawn_file_blob(&row_engine(&row), &other),
+        Box::pin(s.engine.cut_withdrawn_file_blob(&row_engine(&row), &other)),
     )
     .await
     .expect("the cut");
@@ -1078,6 +1078,7 @@ async fn private_pair(seed: u8) -> PrivatePair {
     let wid = counted_widening(
         &ra.pen,
         &Change {
+            further_heads: &[],
             kind: GroupKind::Community,
             group: &group,
             member: &rb.pen.iss,

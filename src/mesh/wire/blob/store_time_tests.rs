@@ -106,6 +106,7 @@ pub(super) const HANDED_ON: &[&str] = &[
     "blob_part",
     "blob_plan",
     "cut_blob_if_withdrawn",
+    "declared_size",
     "fetch_disclosures",
     "finish_blob",
     "get",
@@ -212,6 +213,11 @@ impl StorePort for Timed {
 
     async fn blob_plan(&self, row: &RowId) -> Result<PlanStep, PortError> {
         self.timed("blob_plan", self.inner.blob_plan(row)).await
+    }
+
+    async fn declared_size(&self, row: &RowId) -> Result<Option<u64>, PortError> {
+        self.timed("declared_size", self.inner.declared_size(row))
+            .await
     }
 
     async fn cut_blob_if_withdrawn(&self, row: &RowId) -> Result<bool, PortError> {

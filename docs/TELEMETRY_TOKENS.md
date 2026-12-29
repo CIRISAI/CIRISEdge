@@ -87,6 +87,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_serve_replaced` | `src/blob/serve.rs` |
 | `blob_serve_sent_unknown` | `src/blob/serve.rs` |
 | `blob_serve_stale` | `src/blob/serve.rs` |
+| `blob_taken_down` | `src/store_port.rs` |
 | `blob_too_many_parts` | `src/store_port/persist/blobs.rs` |
 | `blob_undecided` | `src/store_port/persist/blobs.rs` |
 | `blob_want` | `src/blob/wire.rs` |
@@ -403,6 +404,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_blob_refused_unsolicited_blob` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_serve_ungated` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_shed_table_full` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_taken_down` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_unrouted` | `src/mesh/node.rs` |
 | `mesh_budget_cut` | `src/mesh/path_events.rs` |
 | `mesh_budget_engaged` | `src/mesh/path_events.rs` |
@@ -1244,4 +1246,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1235 tokens.
+1237 tokens.

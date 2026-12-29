@@ -2454,6 +2454,10 @@ impl StorePort for PersistStore {
         self.blob_plan_impl(row).await
     }
 
+    async fn declared_size(&self, row: &RowId) -> Result<Option<u64>, PortError> {
+        self.declared_size_impl(row).await
+    }
+
     async fn plan_chunks(
         &self,
         row: &RowId,

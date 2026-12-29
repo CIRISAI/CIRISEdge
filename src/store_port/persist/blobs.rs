@@ -580,6 +580,11 @@ impl PersistStore {
         plan_of(&f)
     }
 
+    /// The file row's own `size`, with or without a plan.
+    pub(super) async fn declared_size_impl(&self, row: &RowId) -> Result<Option<u64>, PortError> {
+        Ok(self.file_row(row).await?.map(|f| f.size))
+    }
+
     pub(super) async fn plan_chunks_impl(
         &self,
         row: &RowId,
@@ -830,6 +835,9 @@ impl PersistStore {
                 retry_after_ms: ROW_WAIT_RETRY_MS,
             },
             NotKept::Withdrawn => refused(crate::store_port::BLOB_CHUNK_WITHDRAWN),
+            // Taken down here: no error, so that the pull ends. The store
+            // leaves the row out of what is owed while the takedown stands.
+            NotKept::TakenDown => refused(crate::store_port::BLOB_TAKEN_DOWN),
             // The file does not name the id: by the name each kind of file
             // had for it before (read only here, on a refusal).
             NotKept::NotNamed => {
@@ -1060,12 +1068,16 @@ impl PersistStore {
         // The own-copy reading takes the device keys the host reported; outside
         // their scope it waits, and nothing is ever cut (persist 63.1).
         let keys = self.reported_keys();
-        ciris_persist::ask::own_copy::with_device_keys(keys, async {
-            self.engine
-                .cut_withdrawn_file_blob(&EngineRowId(row.0), &me)
-                .await
-                .map_err(|e| plane_error(&e))
-        })
+        // Boxed: the store's cut is a large future since persist 63.9.
+        ciris_persist::ask::own_copy::with_device_keys(
+            keys,
+            Box::pin(async {
+                self.engine
+                    .cut_withdrawn_file_blob(&EngineRowId(row.0), &me)
+                    .await
+                    .map_err(|e| plane_error(&e))
+            }),
+        )
         .await
     }
 }

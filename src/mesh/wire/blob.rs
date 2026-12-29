@@ -284,6 +284,9 @@ pub const CHUNK_WAIT_MANIFEST: &str = "mesh_chunk_wait_manifest";
 pub const CHUNK_REFUSED_NOT_THE_CHUNK: &str = "mesh_chunk_refused_not_the_chunk";
 /// A chunk of a file a held withdrawal retracts: refused.
 pub const CHUNK_REFUSED_WITHDRAWN: &str = "mesh_chunk_refused_withdrawn";
+/// A blob of a file that is taken down at this node: not kept, and its pull
+/// ends.
+pub const TAKEN_DOWN: &str = "mesh_blob_taken_down";
 /// A chunk (or manifest) of a chunked file passed the serve gate.
 pub const CHUNK_SERVED: &str = "mesh_chunk_served";
 /// The store's placement question said yes for a blob the Kernel's gate was
@@ -3861,6 +3864,12 @@ fn want_ids(frame: &BlobFrame) -> Vec<BlobId> {
 /// the file's plan is known (a manifest), `Some(true)` for a chunk of a file
 /// of several chunks.
 fn chunk_token(o: &AdoptOutcome, chunked: Option<bool>, count: &CountFn) {
+    // A takedown is counted for a file of any kind.
+    if matches!(o, AdoptOutcome::Refused { name, .. } if &*name.0 == crate::store_port::BLOB_TAKEN_DOWN)
+    {
+        count(TAKEN_DOWN);
+        return;
+    }
     match (chunked, o) {
         (None, AdoptOutcome::Admitted | AdoptOutcome::AlreadyHeld) => count(CHUNK_MANIFEST_HELD),
         (Some(true), AdoptOutcome::Admitted) => count(CHUNK_HELD),
@@ -3931,8 +3940,10 @@ enum Gated {
 /// The sender's gate for serving blob `id` of `row` to `peer`. The file's
 /// whole size comes from its plan: a plan that answers `bytes_in_row` is a
 /// file with no blob, refused without either gate; a plan the store could
-/// not read is a wait; a row with no plan (not a file, not held, a chunked
-/// file whose manifest is not held) has nothing to ask the gate with.
+/// not read is a wait. A chunked file whose manifest is not held has no
+/// plan: a chunk of it is asked about with the size its row declares
+/// ([`StorePort::declared_size`]). Any other row with no plan (not a file,
+/// not held, the manifest itself) has nothing to ask the gate with.
 async fn offer_gate(
     store: &Arc<dyn StorePort>,
     peer: &PeerRef,
@@ -3947,6 +3958,22 @@ async fn offer_gate(
             count(BYTES_IN_ROW);
             return Gated::Ends(MayServe::No(n));
         }
+        // A chunked file whose manifest is not held has no plan, and its
+        // row still declares its size. A chunk of it is asked about, for
+        // the row the peer named: a takedown that destroyed the file took
+        // its plan, its audience still says yes, and a chunk that another
+        // file names too is still held. The gate's own word ends that ask
+        // where the placement answer alone left it waiting. The manifest
+        // itself (what the step says to fetch first) is not asked about:
+        // the gate takes its digest, which only the plan tells.
+        Ok(PlanStep::Fetch(first)) if !first.contains(id) => match store.declared_size(row).await {
+            Ok(Some(size)) => (size, true),
+            Ok(None) => return Gated::NotAsked,
+            Err(_) => {
+                count(STORE_WAIT);
+                return Gated::Ends(MayServe::Waiting(wait_unavailable()));
+            }
+        },
         Ok(_) => return Gated::NotAsked,
         Err(_) => {
             count(STORE_WAIT);
