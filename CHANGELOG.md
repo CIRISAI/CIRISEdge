@@ -112,7 +112,9 @@ and older do not open it after that.
   on a slow device is a good fourth of what it was: who is in a room is read again only after a row that can change
   it. A file that a room's moderator took down is given to nobody any more, small ones that ride in their row
   included. The same large public file can be posted twice (CIRISPersist#1394). A call goes on where somebody's room
-  key ended and the row names nothing that is held good of it.
+  key ended and the row names nothing that is held good of it. **For hosts:** a community that has no moderator takes
+  nobody in or out until its members have chosen one, a chat of two that was founded without one included. persist's
+  changelog says what a host does about it.
 - **leviculum v0.36.0+ciris.4**, caught up with upstream. A call goes on while strangers flood a relay or the node
   that is called, over UDP too, and whoever has no business with a node does not fill its table of links. What one
   neighbour may send has a limit, and an address that floods a server is blocked for 10 minutes at first and an hour

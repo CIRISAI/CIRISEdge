@@ -29,7 +29,9 @@ changelog has them.
 stopped after 20 seconds, and the one who called was told after five that nobody is there. Now the one who answers has
 a minute to get in, and the one who called hears nothing of the kind meanwhile. And the first who answers is let in
 right away, not only when the call's own connection stands. And a device that has just come back and has many messages
-to catch up on takes what the call needs first.
+to catch up on takes what the call needs first. In a test with two slow devices and 300 missed messages both heard each
+other 1 to 10 seconds after the answer, also with a second device that is switched off; it was 8 to 142 seconds. That is
+with persist v63.9.0 and CIRISServer 0.7.11 together. Both ends need the update.
 
 **Catching up costs a slow device far less.** Taking in one message needs about a fourth of the processor time it
 needed (persist v63.9.0).
