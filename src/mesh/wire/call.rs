@@ -1474,11 +1474,14 @@ impl CallWire {
             }
         });
         let quiet = lock(&self.shared.quiet).clone();
-        let gauge_task = tokio::spawn(run_gauges(Arc::clone(&self.shared), call.clone(), quiet));
         {
             let mut g = lock(&self.shared.state);
             g.runs += 1;
             let run = g.runs;
+            // Both read the state first, and end where it holds no call: they
+            // start under its lock, so neither reads it before the call is in it.
+            let gauges = run_gauges(Arc::clone(&self.shared), call.clone(), quiet);
+            let gauge_task = tokio::spawn(gauges);
             let group_task = tokio::spawn(run_group(self.clone(), run, view));
             g.active = Some(Active {
                 call,
@@ -2621,7 +2624,9 @@ enum Ask {
 
 /// The running call's feed from the node: the budget every [`GAUGE_EVERY`],
 /// each link's round trip and queue age every [`LEG_GAUGE_TICKS`] ticks, and the
-/// refusals the call made, put on the timestamped feed. Ends with the call.
+/// refusals the call made, put on the timestamped feed. Ends with the call: it
+/// is started under the state's lock, with the call it is for not yet in the
+/// state, and must find it there at its first read.
 async fn run_gauges(shared: Arc<Shared>, call: Call, quiet: tokio::sync::watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(GAUGE_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
