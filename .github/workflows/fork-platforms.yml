@@ -76,6 +76,13 @@ jobs:
         with:
           key: test
           cache-on-failure: true
+      # In the runner's own copy only: a test that fails once in some 150 runs
+      # says both nodes' counters when it does. What it checks stays the same.
+      # A commit without that line is tested as it is.
+      - name: a rare failure says more
+        run: |
+          perl -pi -e 's/"b was not told"\)/"b was not told; a: {:?}; b: {:?}", t.ma.metrics_totals(), t.mb.metrics_totals())/' src/mesh/rns_witness.rs
+          git diff --stat; git diff -U0 src/mesh/rns_witness.rs
       # Every step runs even when an earlier one failed, so that one run shows
       # all the failures. The job still fails.
       - name: cargo test --lib
