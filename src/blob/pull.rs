@@ -2352,7 +2352,15 @@ impl PullBook {
             }
             AdoptOutcome::Defer { retry_after_ms } => {
                 out.push(PullOut::Count(PULL_ADOPT_RETRY));
-                wait_until = Some(now + u64::from(retry_after_ms));
+                // The store names the first wait. Put off again and again
+                // for the same blob, the wait doubles, up to the longest a
+                // pull waits for anything: each try has the blob's bytes
+                // sent again, and a store that cannot keep them now (its
+                // disk is full) is not helped by the same bytes every few
+                // seconds.
+                let first = u64::from(retry_after_ms);
+                wait_until = Some(now + (first << c.attempts.min(10)).min(max_wait.max(first)));
+                c.attempts = c.attempts.saturating_add(1);
             }
             AdoptOutcome::Mismatch => {
                 out.push(PullOut::Count(PULL_STORE_MISMATCH));

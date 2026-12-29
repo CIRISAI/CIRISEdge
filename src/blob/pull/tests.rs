@@ -1117,6 +1117,59 @@ fn waits_and_deferrals_never_end_a_pull_however_many_times_they_repeat() {
     w.assert_adopted_exactly_once();
 }
 
+/// A store that cannot keep a blob now (a fault of its own, its disk full)
+/// puts it off with the same short wait each time. The blob was then asked
+/// for again every five seconds for as long as the fault stood, and each ask
+/// has its bytes sent again. Now the wait doubles each time, up to the
+/// longest a pull waits; the first wait is the store's own, and the pull
+/// still finishes once the store keeps the blob.
+#[test]
+fn a_blob_the_store_keeps_putting_off_is_asked_for_less_and_less_often() {
+    let mut w = World::new(1, 500, &[(1, Behavior::Honest, 0)]);
+    for _ in 0..12 {
+        w.adopt_script.push_back(AdoptOutcome::Defer {
+            retry_after_ms: 5_000,
+        });
+    }
+    w.start();
+    w.run();
+    // Ten minutes, a second at a time.
+    let mut asked_at: Vec<u64> = Vec::new();
+    let mut seen = w.asks.len();
+    for second in 0..600u64 {
+        w.advance(1_000);
+        if w.asks.len() > seen {
+            seen = w.asks.len();
+            asked_at.push(second);
+        }
+    }
+    assert!(!w.complete(), "still put off");
+    assert!(w.ended().is_empty(), "a deferral never ends a pull");
+    assert!(
+        (4..=8).contains(&asked_at.len()),
+        "asked again {} times in ten minutes, at {asked_at:?} s: \
+         every five seconds would be about 120",
+        asked_at.len()
+    );
+    // The first wait is the store's own, and each one after is longer.
+    assert!(asked_at[0] <= 6, "{asked_at:?}");
+    let gaps: Vec<u64> = asked_at.windows(2).map(|p| p[1] - p[0]).collect();
+    assert!(gaps.windows(2).all(|g| g[1] >= g[0]), "{gaps:?}");
+    // The store keeps it at last: the pull finishes.
+    w.adopt_script.clear();
+    for _ in 0..40 {
+        if w.complete() {
+            break;
+        }
+        w.advance(70_000);
+    }
+    assert!(
+        w.complete(),
+        "the pull finished once the store kept the blob"
+    );
+    w.assert_adopted_exactly_once();
+}
+
 /// B.4 life 3. Catches a reader's range that is not moved to the front.
 #[test]
 fn a_prioritized_range_is_wanted_before_the_rest() {
