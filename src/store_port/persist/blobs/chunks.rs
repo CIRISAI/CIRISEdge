@@ -139,6 +139,20 @@ fn chunk_gate_answer<I>(
     }
 }
 
+/// A publisher's own manifest or chunk that was not kept, as the port's
+/// error: a refusal under its own name, a wait as
+/// [`crate::store_port::BLOB_PUBLISH_WAITS`]. (One name stood for all of
+/// them, so a withdrawn file read as a chunk that was not the chunk.)
+fn not_published(o: &AdoptOutcome) -> Result<(), PortError> {
+    match o {
+        AdoptOutcome::Admitted | AdoptOutcome::AlreadyHeld => Ok(()),
+        AdoptOutcome::Refused { name, .. } => Err(PortError::Unavailable(name.0.to_string())),
+        _ => Err(PortError::Unavailable(
+            crate::store_port::BLOB_PUBLISH_WAITS.to_owned(),
+        )),
+    }
+}
+
 /// What a manifest put did, as the port's adopt outcome.
 fn manifest_outcome(o: &ManifestOutcome) -> AdoptOutcome {
     let refused = |name: &str| AdoptOutcome::Refused {
@@ -699,21 +713,14 @@ impl PersistStore {
             .put_file_manifest(&er, &plan.manifest, &head)
             .await
             .map_err(|e| chunk_error(&e))?;
-        if !matches!(
-            o,
-            ManifestOutcome::Stored(_) | ManifestOutcome::AlreadyHeld(_)
-        ) {
-            return Err(PortError::Unavailable(BLOB_MANIFEST_REFUSED.to_owned()));
-        }
+        not_published(&manifest_outcome(&o))?;
         for (seq, c) in plan.chunks.iter().enumerate() {
             let o = self
                 .engine
                 .put_file_chunk(&er, seq as u64, c)
                 .await
                 .map_err(|e| chunk_error(&e))?;
-            if !matches!(o, ChunkOutcome::Stored(_) | ChunkOutcome::AlreadyHeld(_)) {
-                return Err(PortError::Unavailable(BLOB_CHUNK_NOT_THE_CHUNK.to_owned()));
-            }
+            not_published(&chunk_outcome(&o))?;
         }
         Ok(plan.manifest_sha256)
     }

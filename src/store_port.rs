@@ -796,6 +796,9 @@ pub const BLOB_TAKEN_DOWN: &str = "blob_taken_down";
 /// A manifest the store will not keep (not canonical, not bound to its head,
 /// not the file's, or another is held for the stream).
 pub const BLOB_MANIFEST_REFUSED: &str = "manifest_refused";
+/// A publisher's own manifest or chunk that the store cannot keep yet: the
+/// file row, the manifest or the signer's key rows are not held. A wait.
+pub const BLOB_PUBLISH_WAITS: &str = "publish_waits_for_rows";
 
 /// Whether a node holds a copy, as its own receipt says it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

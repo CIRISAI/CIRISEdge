@@ -46,6 +46,12 @@ struct Town {
 }
 
 async fn town(seed: u8) -> Town {
+    town_with(seed, b"a small file").await
+}
+
+/// [`town`], with P's file of `bytes`: carried in its row up to 16 KiB, one
+/// blob beyond.
+async fn town_with(seed: u8, bytes: &[u8]) -> Town {
     let (c, p, x) = (
         signer_of(seed).await,
         signer_of(seed + 1).await,
@@ -123,13 +129,12 @@ async fn town(seed: u8) -> Town {
     let wid = counted_widening(&c.pen, &change, &row(&acc).0, None, base + 400).expect("widening");
     let wid = c.sign(&wid).await;
     let head = row(&wid);
-    let bytes = b"a small file";
     let file: [u8; 32] = Sha256::digest(bytes).into();
     let post = file_row(
         &p.pen,
         FileAddress::Digest(&format!("sha256:{}", hex::encode(file))),
         bytes.len() as u64,
-        Some(bytes),
+        (bytes.len() <= 16_384).then_some(bytes),
         &FileBody::Public {
             format: "text/plain",
             name: "f.txt",
@@ -326,6 +331,84 @@ impl Full {
     fn count(&self, token: &str) -> u64 {
         self.rec.totals().get(token).copied().unwrap_or(0)
     }
+}
+
+/// Would catch a takedown that is told as a fault of the store: a fault is
+/// asked again, and the bytes of a file that is taken down here would be sent
+/// to this node for as long as the takedown stood. The store's receive door
+/// says it by name, before a byte and for the bytes whole, and that name is a
+/// refusal that ends the pull (CC 4.5.3; persist `NotKept::TakenDown`).
+#[tokio::test]
+async fn persist_adapter_a_blob_of_a_file_taken_down_here_is_refused_by_name() {
+    use crate::store_port::{
+        AdoptItem, AdoptOutcome, BlobId, MayServe, ReceiveBegun, RefusalName, BLOB_TAKEN_DOWN,
+    };
+    let bytes = vec![7u8; 20_000];
+    let t = town_with(0x30, &bytes).await;
+    let n = real_node(0x34).await;
+    for r in t.keys.iter().chain(&t.room).chain([&t.post]) {
+        put_kept(&n.store, "held", r).await;
+    }
+    let (file, id) = (RowId(row(&t.post).0), BlobId(t.file));
+    let from = PeerRef::new(&t.p.pen.iss);
+    let begin = || n.store.receive_begin(&file, &id, 20_000, &from);
+
+    // Before: the door opens for the file's one blob.
+    match begin().await.expect("the door answers") {
+        ReceiveBegun::Open(r) => n.store.receive_abort(r).await,
+        ReceiveBegun::Decided(o) => panic!("the door opens before the takedown: {o:?}"),
+    }
+
+    // The notice of the member who holds the duty, carried out at this node.
+    let notice = t.takes_down(&t.c).await;
+    put_kept(&n.store, "the notice", &notice).await;
+    let done = n.store.engine.takedown_tombstone(&row(&notice)).await;
+    done.expect("the takedown is carried out");
+
+    let down = AdoptOutcome::Refused {
+        name: RefusalName::new(BLOB_TAKEN_DOWN),
+        retryable: false,
+    };
+    // By the door's contract a blob that is not here is refused when its
+    // bytes are in (`finish`), and one that is here before a byte.
+    let streamed = match begin().await.expect("the door answers") {
+        ReceiveBegun::Decided(o) => o,
+        ReceiveBegun::Open(mut r) => {
+            let took = n.store.receive_write(&mut r, &bytes).await;
+            assert_eq!(took, Ok(true), "the bytes are the declared ones");
+            n.store.receive_finish(r).await.expect("the door answers")
+        }
+    };
+    assert_eq!(streamed, down, "received in steps");
+    let whole = AdoptItem {
+        id,
+        bytes: Arc::from(&bytes[..]),
+        from: from.clone(),
+    };
+    let out = n.store.adopt_blobs(&file, &[whole]).await.expect("adopt");
+    assert_eq!(out, vec![down], "the bytes whole");
+    let link = crate::store_port::BlobLink {
+        shaped: false,
+        whole_size: 20_000,
+    };
+    // What starts a pull is the owed list, and the file is off it: no pull
+    // begins for it, and the answer above ends one that was under way.
+    let owed = n.store.owed_blobs(None, 64, None).await.expect("owed");
+    assert!(!owed.contains(&file), "a file taken down here is not owed");
+    let serve = n.store.may_serve_blob(&from, &file, &id).await;
+    assert!(
+        matches!(serve, Ok(MayServe::No(_))),
+        "not served: {serve:?}"
+    );
+    // Seen, not pinned: the two gates wait for the row.
+    let recv = n.store.may_receive_blob(&from, &file, &id, &link).await;
+    let offer = n.store.may_offer_blob(&from, &file, &id, &link, false);
+    println!(
+        "taken down: receive gate {recv:?}, offer gate {:?}",
+        offer.await
+    );
+    let held = n.store.has_blobs(&[id]).await.expect("has");
+    assert_eq!(held, vec![false], "nothing of it is kept");
 }
 
 /// Would catch a full node that puts back what it may not decline (CC 2.7.3):

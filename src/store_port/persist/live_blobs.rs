@@ -399,6 +399,24 @@ async fn store_port_live_blobs_a_chunked_file_without_its_manifest_asks_for_it()
         .await
         .unwrap();
     assert!(matches!(may, MayServe::No(_)), "{may:?}");
+
+    // The publisher's own path says why nothing was kept. A row that is not
+    // held is a wait (it read as a refused manifest), and a file that names a
+    // digest is the manifest's refusal.
+    let each = ciris_persist::ask::chunks::DEFAULT_CHUNK_BYTES;
+    let plan = ciris_persist::ask::chunks::plan_file(&stream, &vec![5u8; 40_000], each, None)
+        .expect("a plan");
+    let not_held = s.keep_planned(&RowId([9; 32]), &stream, &plan).await;
+    assert!(
+        matches!(&not_held, Err(PortError::Unavailable(n)) if n == crate::store_port::BLOB_PUBLISH_WAITS),
+        "{not_held:?}"
+    );
+    let (_st, one_blob) = r.put_inline(&vec![6u8; 20_000]).await;
+    let not_chunked = s.keep_planned(&one_blob, &stream, &plan).await;
+    assert!(
+        matches!(&not_chunked, Err(PortError::Unavailable(n)) if n == crate::store_port::BLOB_MANIFEST_REFUSED),
+        "{not_chunked:?}"
+    );
 }
 
 /// Write a blob in three parts; it comes back the same through the row.
