@@ -207,6 +207,7 @@ fn mesh_config(s: &Side, prefer: Vec<[u8; 16]>) -> MeshConfig {
             offers: None,
             pulse: None,
             rewants: None,
+            first: None,
             finals: None,
             strangers: None,
             replicate: ReplicateConfig {

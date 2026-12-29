@@ -213,6 +213,7 @@ pub(super) fn driver_cfg(tick_ms: u64, replicate: ReplicateConfig) -> DriverConf
         offers: None,
         pulse: None,
         rewants: None,
+        first: None,
         finals: None,
         strangers: None,
         replicate,

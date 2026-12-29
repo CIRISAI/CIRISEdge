@@ -188,6 +188,7 @@ fn cfg(s: &N, prefer: Vec<[u8; 16]>, clock: Option<Arc<dyn Clock>>) -> MeshConfi
             lane_changed: None,
             offers: None,
             rewants: None,
+            first: None,
             finals: None,
             strangers: None,
             pulse: None,

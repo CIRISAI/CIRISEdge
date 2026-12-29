@@ -41,7 +41,7 @@ use super::replicate::{Action, Event, LanePolicy, PeerSession, ReplicateConfig};
 use super::required::{self, Intake, Reach};
 use super::strangers::{LinkGate, Why};
 use crate::store_port::{
-    MayReceive, PeerRef, PortError, PutOutcome, RowId, StatementId, StorePort, WaitKind,
+    MayReceive, NewRow, PeerRef, PortError, PutOutcome, RowId, StatementId, StorePort, WaitKind,
 };
 
 /// Count: the store was unavailable and the call was repeated.
@@ -484,6 +484,12 @@ const AHEAD_SLACK_US: i64 = 2 * 1_000_000;
 /// waits.
 const AHEAD_GAP: Duration = Duration::from_millis(50);
 
+/// So long a page may take: whatever comes meanwhile waits for it, the peer's frames too,
+/// and the node's other sessions for the gate.
+const PAGE_US: u64 = 500_000;
+/// The least rows of a page: reading one has a cost of its own.
+const PAGE_LEAST: usize = 8;
+
 /// Count: a paced session's page waited because another session of the node
 /// held the walk gate.
 pub const TOKEN_WALK_GATE_BUSY: &str = "mesh_driver_walk_gate_busy";
@@ -553,6 +559,9 @@ pub struct DriverConfig {
     pub pulse: Option<DriverPulse>,
     /// The late reader's re-wants, one per statement list, to every session.
     pub rewants: Option<tokio::sync::broadcast::Sender<Vec<StatementId>>>,
+    /// The rows this node writes that others wait for, to every session
+    /// (`Event::OfferFirst`).
+    pub first: Option<tokio::sync::broadcast::Sender<NewRow>>,
     /// The node's remembered final refusals (a deletion duty).
     pub finals: Option<Arc<FinalBook>>,
     /// The limit on strangers' rows, as this session's link asks it. `None`:
@@ -574,6 +583,7 @@ impl Default for DriverConfig {
             offers: None,
             pulse: None,
             rewants: None,
+            first: None,
             finals: None,
             strangers: None,
         }
@@ -855,6 +865,11 @@ struct Driver {
     pulse: Option<DriverPulse>,
     /// The late reader's re-wants, subscribed when the session runs.
     rewants: Option<tokio::sync::broadcast::Sender<Vec<StatementId>>>,
+    /// The rows this node writes that others wait for, subscribed as well.
+    first: Option<tokio::sync::broadcast::Sender<NewRow>>,
+    /// What one row of a page took to read and decide of late, in microseconds (0: no
+    /// page yet).
+    row_us: u64,
     /// The link's reading of the required-set rule (CC 5.2); `None`: not
     /// read, or the store cannot name its seats: the whole diff both ways.
     reach: Option<Reach>,
@@ -1481,12 +1496,35 @@ impl Driver {
         });
     }
 
+    /// How many of `limit` rows the next page reads: no more than the last ones say it
+    /// decides in [`PAGE_US`].
+    fn page_rows(&self, limit: usize) -> usize {
+        let fit = usize::try_from(PAGE_US / self.row_us.max(1)).unwrap_or(limit);
+        limit.min(fit.max(PAGE_LEAST))
+    }
+
+    /// A page of `rows` took so long.
+    fn page_took(&mut self, rows: usize, took: Duration) {
+        let Some(each) = u64::try_from(took.as_micros())
+            .ok()
+            .and_then(|us| us.checked_div(rows as u64))
+        else {
+            return;
+        };
+        self.row_us = if self.row_us == 0 {
+            each
+        } else {
+            u64::midpoint(self.row_us, each)
+        };
+    }
+
     /// Read and decide the page of new rows that goes ahead of the walk. It
     /// takes the walk gate like any page, and not the walk's wait.
     async fn next_ahead(&mut self) -> Option<Stop> {
         let gate = self.walk_gate();
         let turn = self.take_turn(gate.as_ref())?;
         let (from, limit) = self.session.ahead_due()?;
+        let limit = self.page_rows(limit);
         let began = tokio::time::Instant::now();
         self.last_feed_read_ms = Some(self.clock.now_ms());
         let page = {
@@ -1496,13 +1534,17 @@ impl Driver {
         let stop = match page {
             Ok(page) => {
                 self.note_page(&page);
-                self.handle(Event::AheadPage {
-                    from,
-                    items: page.items,
-                    more: page.more,
-                })
-                .await
-                .err()
+                let rows = page.items.len();
+                let stop = self
+                    .handle(Event::AheadPage {
+                        from,
+                        items: page.items,
+                        more: page.more,
+                    })
+                    .await
+                    .err();
+                self.page_took(rows, began.elapsed());
+                stop
             }
             Err(e) => Some(e),
         };
@@ -1530,9 +1572,18 @@ impl Driver {
         let gate = self.walk_gate();
         let turn = self.take_turn(gate.as_ref())?;
         let (class, cursor, limit) = self.held_read.take()?;
+        let limit = self.page_rows(limit);
         let began = tokio::time::Instant::now();
         let stop = match self.read_feed(class, cursor, limit).await {
-            Ok(ev) => self.handle(ev).await.err(),
+            Ok(ev) => {
+                let rows = match &ev {
+                    Event::FeedPage { items, .. } => items.len(),
+                    _ => 0,
+                };
+                let stop = self.handle(ev).await.err();
+                self.page_took(rows, began.elapsed());
+                stop
+            }
             Err(e) => Some(e),
         };
         drop(turn);
@@ -1622,6 +1673,10 @@ impl Driver {
         let mut link_rate = self.link_rate.take();
         let mut lane_changed = self.lane_changed.take();
         let mut kick = self.pulse.as_ref().map(|p| p.kick.clone());
+        let mut first = self
+            .first
+            .as_ref()
+            .map(tokio::sync::broadcast::Sender::subscribe);
         let mut rewants = self
             .rewants
             .as_ref()
@@ -1668,6 +1723,18 @@ impl Driver {
         }
         let mut turns = Turns::default();
         while stop.is_none() {
+            // What others wait for goes before everything else, the peer's frames too:
+            // it is a row or two, written by this node.
+            while let Some(Ok(row)) = first
+                .as_mut()
+                .filter(|_| stop.is_none())
+                .map(tokio::sync::broadcast::Receiver::try_recv)
+            {
+                stop = self.handle(Event::OfferFirst(row)).await.err();
+            }
+            if stop.is_some() {
+                break;
+            }
             // What is decided leaves before the next thing is taken up: an
             // answer that waits for a quiet moment never leaves while the
             // peer's requests come faster than the store answers them.
@@ -1725,6 +1792,22 @@ impl Driver {
                             (Ok(p), Some(f)) => p.send(f),
                             (Err(_), _) => stop = Some(Stop::Closed),
                             (Ok(_), None) => {}
+                        }
+                    }
+                    r = async {
+                        match first.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        use tokio::sync::broadcast::error::RecvError;
+                        match r {
+                            Ok(row) => {
+                                stop = self.handle(Event::OfferFirst(row)).await.err();
+                            }
+                            // What a session missed comes with its pages.
+                            Err(RecvError::Lagged(_)) => {}
+                            Err(RecvError::Closed) => first = None,
                         }
                     }
                     r = async {
@@ -2054,6 +2137,8 @@ pub async fn run_peer(
         offers: cfg.offers,
         pulse: cfg.pulse,
         rewants: cfg.rewants,
+        first: cfg.first,
+        row_us: 0,
         reach: None,
         intake: None,
         reach_read_ms: None,
@@ -2106,6 +2191,7 @@ mod tests {
             offers: None,
             pulse: None,
             rewants: None,
+            first: None,
             finals: None,
             strangers: None,
             replicate: fast(),
@@ -2124,6 +2210,7 @@ mod tests {
         finals: Option<Arc<FinalBook>>,
         offers: Mutex<Option<OfferFeed>>,
         pulse: Mutex<Option<DriverPulse>>,
+        first: Mutex<Option<tokio::sync::broadcast::Sender<NewRow>>>,
     }
 
     fn node(name: &str) -> Node {
@@ -2137,6 +2224,7 @@ mod tests {
             finals: None,
             offers: Mutex::new(None),
             pulse: Mutex::new(None),
+            first: Mutex::new(None),
         }
     }
 
@@ -2231,6 +2319,7 @@ mod tests {
         let start = |me: &Node, other: &Node, frames_in, frames_out, resume| {
             let cfg = DriverConfig {
                 link_rate: None,
+                first: me.first.lock().unwrap().clone(),
                 counters: Arc::clone(&me.counters),
                 finals: me.finals.clone(),
                 offers: me.offers.lock().unwrap().clone(),
@@ -2340,6 +2429,60 @@ mod tests {
         }
         until("the next rows cross", || b.ids().len() == rows * 2).await;
         assert_eq!(a.counters.get(TOKEN_PAGE_PAUSED), paused);
+        link.stop.send(true).unwrap();
+        link.a.await.unwrap();
+        link.b.await.unwrap();
+    }
+
+    /// A device that takes 40 ms to say who may have a row has 300 to offer, one session at a
+    /// time, when a call's Commit is written. Catches a Commit that waits for all of them:
+    /// it was the last of a page that took seconds, with twice as long a pause after it. And
+    /// a page so long that everything else of the session stands still behind it.
+    #[tokio::test]
+    async fn what_a_call_waits_for_goes_before_a_slow_devices_pages() {
+        let (mut a, b) = (node("urn:a"), node("urn:b"));
+        a.port = Arc::new(Flaky {
+            judge_ms: 40,
+            inner: Arc::clone(&a.mem),
+            fail_first: 0,
+            seen: Mutex::new(BTreeMap::new()),
+            corrupt_on: None,
+            always_unavailable: None,
+            row_fault: None,
+            unservable: std::sync::atomic::AtomicU64::new(0),
+            audience_fault: Mutex::new(None),
+        });
+        let (_kick, kick) = watch::channel(0u64);
+        *a.pulse.lock().unwrap() = Some(DriverPulse {
+            kick,
+            page_pause_ms: Arc::default(),
+            walk_gate: Some(Arc::default()),
+        });
+        let first = tokio::sync::broadcast::channel(8).0;
+        *a.first.lock().unwrap() = Some(first.clone());
+        for i in 0..300u16 {
+            a.put(&[b"message".as_slice(), &i.to_be_bytes()].concat());
+        }
+        let link = connect(&a, &b, 8, None, (None, None));
+        until("some of them crossed", || b.ids().len() > 20).await;
+        let before = b.ids().len();
+        let (id, row) = a.put(b"the commit");
+        let new = NewRow {
+            id,
+            row,
+            family: Arc::from("mls:commit"),
+            size: 10,
+        };
+        first.send(new).unwrap();
+        until("the commit is there", || b.ids().contains(&id)).await;
+        // A page is a dozen of them here: the one under way, and what crossed with it.
+        let meanwhile = b.ids().len() - before;
+        assert!(meanwhile <= 40, "{meanwhile} of 280 messages before it");
+        assert_eq!(
+            a.counters
+                .get(crate::mesh::replicate::TOKEN_ADVERTISE_FIRST),
+            1
+        );
         link.stop.send(true).unwrap();
         link.a.await.unwrap();
         link.b.await.unwrap();
@@ -2760,6 +2903,8 @@ mod tests {
     /// reports corruption on one kind.
     struct Flaky {
         inner: Arc<MemStore>,
+        /// How long one audience question takes.
+        judge_ms: u64,
         fail_first: u32,
         seen: Mutex<BTreeMap<&'static str, u32>>,
         corrupt_on: Option<&'static str>,
@@ -2864,6 +3009,9 @@ mod tests {
             id: &StatementId,
         ) -> Result<MayReceive, PortError> {
             self.gate("may_receive")?;
+            if self.judge_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.judge_ms)).await;
+            }
             if *self.audience_fault.lock().unwrap() == Some(*id) {
                 return Err(PortError::Corrupt("audience read: test".into()));
             }
@@ -3002,6 +3150,7 @@ mod tests {
 
     fn flaky(n: &mut Node, fail_first: u32, corrupt_on: Option<&'static str>) {
         n.port = Arc::new(Flaky {
+            judge_ms: 0,
             inner: Arc::clone(&n.mem),
             fail_first,
             seen: Mutex::new(BTreeMap::new()),
@@ -3017,6 +3166,7 @@ mod tests {
     /// that one row. Returns the store, to read its count.
     fn flaky_row_fault(n: &mut Node, id: StatementId) -> Arc<Flaky> {
         let f = Arc::new(Flaky {
+            judge_ms: 0,
             inner: Arc::clone(&n.mem),
             fail_first: 0,
             seen: Mutex::new(BTreeMap::new()),
@@ -3033,6 +3183,7 @@ mod tests {
     /// A store on which one kind of call always answers `Unavailable`.
     fn flaky_always(n: &mut Node, kind: &'static str) {
         n.port = Arc::new(Flaky {
+            judge_ms: 0,
             inner: Arc::clone(&n.mem),
             fail_first: 0,
             seen: Mutex::new(BTreeMap::new()),
@@ -3079,6 +3230,7 @@ mod tests {
     async fn one_rows_audience_fault_waits_that_row_and_the_session_goes_on() {
         let (mut near, far) = (node("urn:a"), node("urn:b"));
         let flaky_store = Arc::new(Flaky {
+            judge_ms: 0,
             inner: Arc::clone(&near.mem),
             fail_first: 0,
             seen: Mutex::new(BTreeMap::new()),

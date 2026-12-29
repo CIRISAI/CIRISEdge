@@ -35,7 +35,7 @@ use crate::store_port::mls::{
     MLS_ROW_DRAFTED, MLS_ROW_PUT, MLS_SIGNER_IS_NODE_KEY, MLS_SIGNER_NOT_AS_IDENTITY,
     MLS_STORE_WAITS, MLS_VOUCH_OUT_OF_BOUNDS,
 };
-use crate::store_port::{PortError, PutOutcome, RowId, StorePort};
+use crate::store_port::{NewRow, PortError, PutOutcome, RowId, StorePort};
 
 /// A signer of MLS rows: the member's key, never the node's.
 #[async_trait]
@@ -165,6 +165,8 @@ pub struct MlsRows {
     count: Arc<dyn Fn(&'static str) + Send + Sync>,
     /// Rows the store took (admitted or held): what replication has to offer.
     placed: std::sync::atomic::AtomicU64,
+    /// Whom each of them is told to at once ([`Self::tell`]).
+    told: std::sync::OnceLock<tokio::sync::broadcast::Sender<NewRow>>,
 }
 
 impl MlsRows {
@@ -174,6 +176,31 @@ impl MlsRows {
             store,
             count,
             placed: std::sync::atomic::AtomicU64::new(0),
+            told: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Each row the store takes from now on is told to `sessions` as well, which offer it
+    /// before all else: a call or a room waits for it.
+    pub fn tell(&self, sessions: tokio::sync::broadcast::Sender<NewRow>) {
+        let _ = self.told.set(sessions);
+    }
+
+    /// Tell the sessions of a row the store took.
+    async fn say(&self, statement: &Arc<[u8]>) {
+        let Some(told) = self.told.get().filter(|t| t.receiver_count() > 0) else {
+            return;
+        };
+        if let Ok(Some((id, row))) = self.store.id_of(statement).await {
+            let facts = self.store.row_facts(statement);
+            let family = facts.map_or_else(|| Arc::from("mls:"), |f| Arc::clone(&f.family));
+            let size = statement.len();
+            let _ = told.send(NewRow {
+                id,
+                row,
+                family,
+                size,
+            });
         }
     }
 
@@ -241,6 +268,7 @@ impl MlsRows {
         ) {
             self.placed
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.say(&statement).await;
         }
         if matches!(
             outcome,

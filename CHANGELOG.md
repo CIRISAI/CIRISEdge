@@ -39,6 +39,12 @@ and older do not open it after that.
   for minutes before it saw the Commit of a call that rang meanwhile. These rows are offered in the class of
   membership now, which is asked for first. And of the last class no more are asked for in advance than take about a
   second to judge, as the last ones went, two at least. A quick device asks for as many as before.
+- **Nor does it wait at the device that wrote it.** New rows are offered page by page in the order they landed, on a
+  device that is no seat by one session at a time, with a pause twice as long as the page took. On a slow one with
+  much to catch up on the Commit of a call was the last of such a page, some 25 s after it was written. What a
+  group's keys rest on is told to every session when it is written now, judged alone, and offered at once. And a
+  page has no more rows than the device decides in about half a second, eight at least: the session reads nothing of
+  what comes in while it decides one. Counter: `mesh_advertise_first`.
 - **Whoever opened a call is not told that nobody is reached while the other is let in.** `CallEvent::Stranded` came
   five seconds after the other attended, on slow devices long before they could be in, and a new call in its place
   made it worse. While none of the others is in the call's group it comes after a minute, and from then on after five

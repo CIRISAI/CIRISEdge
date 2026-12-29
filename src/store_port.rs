@@ -768,6 +768,20 @@ pub enum OwnReceipt {
     ToHost(BlobId),
 }
 
+/// A row this node wrote that others wait for: what a group's keys rest on. A session
+/// offers it before all else.
+#[derive(Clone, Debug)]
+pub struct NewRow {
+    /// Its statement.
+    pub id: StatementId,
+    /// The row.
+    pub row: RowId,
+    /// Its family, and its encoded size: which of a peer's links it goes over.
+    pub family: Arc<str>,
+    /// In bytes.
+    pub size: usize,
+}
+
 /// One entry of the store's feed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FeedItem {

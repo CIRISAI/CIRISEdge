@@ -3987,6 +3987,12 @@ impl MlsWire {
         Err(MlsWireError::Refused(name))
     }
 
+    /// The rows this node's groups write are told to `sessions` at once
+    /// ([`MlsRows::tell`]).
+    pub fn tell_rows(&self, sessions: tokio::sync::broadcast::Sender<crate::store_port::NewRow>) {
+        self.rows.tell(sessions);
+    }
+
     /// The standing of `commit` in `gref` as last read (tests and the call keys).
     #[must_use]
     pub fn standing_of(&self, gref: &GroupRef, commit: &GRowId) -> StandingAnswer {

@@ -1378,6 +1378,11 @@ impl Mesh {
         if driver.rewants.is_none() {
             driver.rewants = Some(tokio::sync::broadcast::channel(REWANT_BACKLOG).0);
         }
+        if driver.first.is_none() {
+            driver.first = Some(tokio::sync::broadcast::channel(REWANT_BACKLOG).0);
+        }
+        #[cfg(feature = "rooms-mls")]
+        let first = driver.first.clone();
         if driver.finals.is_none() {
             driver.finals = Some(FinalBook::new(driver.replicate.max_given_up));
         }
@@ -1441,16 +1446,18 @@ impl Mesh {
         let mls = match (wire.room_state.clone(), wire.mls.take()) {
             (Some(state), Some(cfg)) => {
                 let count_rec = Arc::clone(&rec);
-                Some(Arc::new(
-                    MlsWire::open(
-                        Arc::clone(&store),
-                        state,
-                        cfg,
-                        Arc::new(move |t| count_rec.count(t, Scope::Node)),
-                    )
-                    .await
-                    .map_err(|e| MeshError::RoomsOpen(e.to_string()))?,
-                ))
+                let wire = MlsWire::open(
+                    Arc::clone(&store),
+                    state,
+                    cfg,
+                    Arc::new(move |t| count_rec.count(t, Scope::Node)),
+                )
+                .await
+                .map_err(|e| MeshError::RoomsOpen(e.to_string()))?;
+                if let Some(first) = first {
+                    wire.tell_rows(first);
+                }
+                Some(Arc::new(wire))
             }
             _ => None,
         };

@@ -146,7 +146,8 @@ use std::sync::Arc;
 use super::accord::AccordBudget;
 use super::frame::{self, Frame, MAX_IDS_PER_FRAME, MAX_STATEMENT_LEN};
 use crate::store_port::{
-    Cursor, FeedItem, MayReceive, ObjectId, PeerRef, PutOutcome, RowId, Statement, StatementId,
+    Cursor, FeedItem, MayReceive, NewRow, ObjectId, PeerRef, PutOutcome, RowId, Statement,
+    StatementId,
 };
 
 /// Count: an advertised-or-not decision was `No`, so nothing was sent.
@@ -390,6 +391,9 @@ pub const TOKEN_ADVERTISE_IDS_AHEAD: &str = "mesh_advertise_ids_ahead";
 /// them itself on this link, so it holds them (CIRISEdge#1060). The store is not asked
 /// about them.
 pub const TOKEN_ADVERTISE_PEER_HOLDS: &str = "mesh_advertise_peer_holds";
+
+/// Count: a row this node wrote for a group's keys, offered to a peer ahead of all else.
+pub const TOKEN_ADVERTISE_FIRST: &str = "mesh_advertise_first";
 
 /// So much of this node's time the rows of class 2 may take that it has asked a peer
 /// for and not judged yet (ms). They are judged in the order they come: what is asked
@@ -743,6 +747,9 @@ pub enum Event<'a> {
         /// What the store did.
         outcome: PutOutcome,
     },
+    /// This node wrote a row others wait for (what a group's keys rest on): it is
+    /// offered now, and not in the order rows landed.
+    OfferFirst(NewRow),
     /// A late reader wants these held statements again: their rows now have
     /// a disclosure set this node may read, and the peer may present it.
     /// Each is asked for once, and never owed.
@@ -2008,6 +2015,7 @@ impl PeerSession {
             Event::AppliedObject { object_id, outcome } => {
                 self.on_applied_object(object_id, &outcome, &mut a);
             }
+            Event::OfferFirst(row) => self.on_offer_first(&row, &mut a),
             Event::WantAgain { ids } => self.on_want_again(&ids, &mut a),
             Event::StoreChanged => self.on_store_changed(&mut a),
             Event::LaneChanged => {
@@ -2880,6 +2888,32 @@ impl PeerSession {
             self.ask_total = self.ask_total.saturating_sub(1);
         }
         p
+    }
+
+    /// The store is asked about this one row alone, and it is offered as soon as the
+    /// answer is yes. A wait is asked again as any other. The pages come to it as well,
+    /// for a link that was not there; a peer that has it by then asks for nothing.
+    fn on_offer_first(&mut self, row: &NewRow, a: &mut Vec<Action>) {
+        let mine = self
+            .lane
+            .as_ref()
+            .is_none_or(|l| (l.of)(&row.family, row.size) == l.lane);
+        let full = self.retry.len() >= self.bound(self.cfg.max_retry_set, 0);
+        if !self.link_up || !mine || full || self.retry.contains_key(&row.id) {
+            return;
+        }
+        count(a, TOKEN_ADVERTISE_FIRST);
+        self.retry.insert(
+            row.id,
+            WaitItem {
+                row_id: row.row,
+                class: 1,
+                due_ms: self.now,
+                attempts: 0,
+                asking: false,
+            },
+        );
+        self.ask_due_retries(a);
     }
 
     fn ask_due_retries(&mut self, a: &mut Vec<Action>) {
@@ -6574,6 +6608,61 @@ mod tests {
             let sent = if silent { 3 * passes } else { 0 };
             assert_eq!(net.count(A, TOKEN_READVERTISE_IDS), sent, "{silent}");
         }
+    }
+
+    /// Catches a call's Commit that waits for the page before it: the pages are read in the
+    /// order rows landed, and on a slow device one takes seconds. The store is asked about it
+    /// alone, it is offered in the class of membership at the first yes, a wait is asked
+    /// again, and a session of another lane leaves it to that one.
+    #[test]
+    fn a_row_others_wait_for_is_offered_before_the_page_is_decided() {
+        let new = |n: u8, size| NewRow {
+            id: StatementId([n; 32]),
+            row: RowId([n; 32]),
+            family: Arc::from("mls:commit"),
+            size,
+        };
+        let asked = |acts: &[Action]| {
+            let ask = |a: &Action| match a {
+                Action::AskMayReceive { statement_id, .. } => Some(statement_id.0[0]),
+                _ => None,
+            };
+            acts.iter().filter_map(ask).collect::<Vec<_>>()
+        };
+        let answer = |n: u8, answer| Event::MayReceive {
+            statement_id: StatementId([n; 32]),
+            row_id: RowId([n; 32]),
+            answer,
+        };
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        // A page of messages is being decided.
+        s.on(Event::FeedPage {
+            items: vec![item(1, 2), item(2, 2)],
+            more: false,
+        });
+        assert_eq!(asked(&s.on(Event::OfferFirst(new(9, 100)))), vec![9]);
+        assert!(asked(&s.on(Event::OfferFirst(new(9, 100)))).is_empty());
+        let wait = MayReceive::Waiting(crate::store_port::WaitKind::Other(Arc::from("test")));
+        assert!(classed(&s.on(answer(9, wait))).is_empty());
+        let later = s.on(Event::Tick { now_ms: 60_000 });
+        assert_eq!(asked(&later), vec![9], "asked again: {later:?}");
+        let acts = s.on(answer(9, MayReceive::Yes));
+        assert_eq!(first_have_ids(&acts), vec![9], "{acts:?}");
+        assert_eq!(classed(&acts)[0].0, 1, "with membership");
+
+        // The large ones go over the other link, whose session has them.
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.lane = Some(LanePolicy {
+            lane: super::super::bulk::Lane::Identity,
+            of: Arc::new(|_, size| match size {
+                0..=1_000 => super::super::bulk::Lane::Identity,
+                _ => super::super::bulk::Lane::Bulk,
+            }),
+        });
+        s.on(Event::LinkUp { now_ms: 0 });
+        assert!(asked(&s.on(Event::OfferFirst(new(8, 5_000)))).is_empty());
+        assert_eq!(asked(&s.on(Event::OfferFirst(new(9, 100)))), vec![9]);
     }
 
     /// Two who hold the same rows, and one more each. Catches a repeating offer of what the

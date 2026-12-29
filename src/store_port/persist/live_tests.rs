@@ -1378,6 +1378,7 @@ pub(super) fn mesh_config(
             offers: None,
             pulse: None,
             rewants: None,
+            first: None,
             finals: None,
             strangers: None,
             replicate: ReplicateConfig {
