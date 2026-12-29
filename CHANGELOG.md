@@ -49,6 +49,11 @@ and older do not open it after that.
   from its peer, up to 1,024 of them, and did nothing else until it was through: on a slow device for seconds, with
   a call's Commit and Welcome behind it. It asks about as many as it decides in half a second now, in turns with the
   rest, and about memberships and keys first.
+- **Who comes over to a call while a device changes its network is reached.** A device that hears that somebody is in
+  another call asks for no link to them until they say on one that they have come over. A network change ended the
+  link they could have said it on, at one end only; the other end went on holding it for alive, and both waited until
+  somebody joined anew. After `network_changed()` a link is asked for again. Where the other end had dialled the old
+  one, it takes up to 15 s, the time in which two dials may have crossed.
 - **Whoever opened a call is not told that nobody is reached while the other is let in.** `CallEvent::Stranded` came
   five seconds after the other attended, on slow devices long before they could be in, and a new call in its place
   made it worse. While none of the others is in the call's group it comes after a minute, and from then on after five

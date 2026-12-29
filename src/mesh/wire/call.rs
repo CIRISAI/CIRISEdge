@@ -2274,6 +2274,23 @@ impl CallWire {
         r
     }
 
+    /// The links of this device's old network are closed. A member that said on one of them
+    /// that it is in another call may have come over since, and has no link to say so on: a
+    /// link to it is asked for again. On its hello it is as before.
+    pub fn network_changed(&self) {
+        let (room, wanted) = {
+            let mut g = lock(&self.shared.state);
+            let Some(a) = g.active.as_mut() else { return };
+            if a.gate.other_call.is_empty() {
+                return;
+            }
+            a.gate.other_call.clear();
+            (a.room.clone(), a.attendees.clone())
+        };
+        self.sync_media(&wanted, Some(&room));
+        self.take_turn();
+    }
+
     /// Start or stop offering to relay.
     ///
     /// # Errors

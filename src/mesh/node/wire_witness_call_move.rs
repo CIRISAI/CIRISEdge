@@ -10,6 +10,7 @@ use super::*;
 use crate::call::core::LegPath;
 use crate::mesh::link::mem::DirectScript;
 use crate::mesh::link::{LinkHandle, LinkLayer, PathKind};
+use crate::mesh::planes::MEDIA_CROSSING_MS;
 use crate::mesh::wire::direct::DirectWireConfig;
 use crate::store_port::{MayShow, WaitKind};
 
@@ -25,10 +26,9 @@ fn standing(c: &Cast, answer: &MayShow) {
     }
 }
 
-/// Two members in a call over a relayed path, each publishing. Neither store
-/// can say yet whether the other may see its address, so the nodes are not
-/// direct; `dialler` dials.
-async fn relayed_call(dialler: usize) -> (Cast, [StreamId; 2]) {
+/// Two members with a relayed path between them. Neither store can say yet whether the
+/// other may see its address, so the nodes are not direct; `dialler` dials.
+async fn relayed(dialler: usize) -> Cast {
     let prefer = if dialler == 0 {
         [Some(1), None]
     } else {
@@ -61,6 +61,12 @@ async fn relayed_call(dialler: usize) -> (Cast, [StreamId; 2]) {
     )
     .await;
     attributed(&c, &[(0, 1)]).await;
+    c
+}
+
+/// [`relayed`], in a call, each publishing.
+async fn relayed_call(dialler: usize) -> (Cast, [StreamId; 2]) {
+    let c = relayed(dialler).await;
     for i in 0..2usize {
         c.meshes[i]
             .call()
@@ -348,6 +354,58 @@ async fn node_a_running_call_is_back_seconds_after_one_device_changes_network() 
             direct,
             "{what}: direct again where it was"
         );
+        stop(c).await;
+    }
+}
+
+/// Would catch two who wait for each other for half a minute (CIRISServer#1121). One device
+/// hears that the other person is in another call, and asks for no link to them any more.
+/// Then its network changes, and meanwhile they come over to its call. The link on which
+/// they would have said so is gone with the old network, and to them it still looks alive,
+/// so that they dial nobody either.
+#[tokio::test(start_paused = true)]
+async fn node_who_comes_over_while_the_network_changes_is_reached() {
+    for moved in [0usize, 1] {
+        let comes = 1 - moved;
+        let c = relayed(moved).await;
+        // As their hosts do for whoever shares a room: each asks for a link to the other.
+        for (i, j) in [(0, 1), (1, 0)] {
+            let other = &c.people[j].s.me;
+            assert!(c.meshes[i].want_peer(other).await.unwrap());
+        }
+        let call = |i: usize| c.meshes[i].call().unwrap();
+        let join = |i: usize, call_id: CallId, opened: bool| JoinSpec {
+            call_id,
+            opened,
+            ..join_spec(&c.people, i, &[0, 1])
+        };
+        call(comes)
+            .join(join(comes, CallId([9; 32]), true))
+            .await
+            .unwrap();
+        call(moved).join(join(moved, CALL, true)).await.unwrap();
+        until("each hears of the other's call", 30, || async {
+            (0..2).all(|i| call(i).counts().get("call_leg_other_call") == Some(&1))
+        })
+        .await;
+        c.net.roam(c.people[moved].s.dest);
+        call(comes).end_call().unwrap();
+        call(comes).join(join(comes, CALL, false)).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        c.meshes[moved].network_changed().await;
+        let back = Instant::now();
+        for (i, j) in [(0, 1), (1, 0)] {
+            reaches(&c, i, j).await;
+        }
+        let took = back.elapsed();
+        println!("{moved} moved: they reach each other after {took:?}");
+        // The link that is gone is the one the lower destination had dialled. Where that
+        // one moved, its new link takes over at once. Else the two may have crossed, and
+        // the old one stays until that is ruled out.
+        let lower = c.people[moved].s.dest < c.people[comes].s.dest;
+        let crossing = Duration::from_millis(if lower { 0 } else { MEDIA_CROSSING_MS });
+        let most = crossing + Duration::from_secs(5);
+        assert!(took < most, "{moved} moved: {took:?}");
         stop(c).await;
     }
 }
