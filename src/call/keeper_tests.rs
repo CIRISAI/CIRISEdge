@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use super::mem::{pair, MarkSigner, MemKept};
 use super::{
-    Keep, Keeper, KeptHead, KEEPING_OUT_OF_STEP, KEEPING_SIGN_FAILED, KEEPING_STORE_FAILED,
+    close_unheaded, Closing, HeadSigner, Keep, Keeper, KeptHead, KeptRead, KeptStore, KeptUnit,
+    KEEPING_OUT_OF_STEP, KEEPING_SIGN_FAILED, KEEPING_STORE_FAILED,
 };
 use crate::call::inner::StreamDek;
 use crate::call::kept::{leaf, Kept, Log, KEEPING_NO_KEY};
@@ -426,4 +427,222 @@ async fn a_call_that_ends_without_a_word_leaves_each_open_stream_under_a_sealing
         vec![(1, 7, true)]
     );
     assert_eq!(held.heads[0].0.root, stored_root(&store, 7));
+}
+
+// ------------------------------------------------------------ after a stop
+
+/// A keeper that was handed `first` units, a head, and `more` units, and
+/// whose node then stopped: the task is gone before the keeper could close
+/// anything. What the store holds, and the signer.
+async fn stopped(first: u64, more: u64) -> (Arc<MemKept>, Arc<MarkSigner>) {
+    let (store, signer) = pair();
+    let (keeper, task) = Keeper::start(store.clone(), signer.clone(), 4096);
+    let mut src = Source::open(&keeper, 1);
+    for _ in 0..first {
+        assert!(src.unit(&keeper));
+    }
+    assert!(src.head(&keeper, false));
+    assert!(src.epoch(&keeper, 2));
+    for _ in 0..more {
+        assert!(src.unit(&keeper));
+    }
+    let all = usize::try_from(first + more).unwrap();
+    until("the units are in the store", || {
+        store.stream(&S).is_some_and(|s| s.units.len() == all)
+    })
+    .await;
+    task.abort();
+    let _ = task.await;
+    drop(keeper);
+    (store, signer)
+}
+
+async fn close(store: &Arc<MemKept>, signer: &Arc<MarkSigner>) -> Closing {
+    let signer: Arc<dyn HeadSigner> = signer.clone();
+    close_unheaded(&**store, &**store, &signer).await.unwrap()
+}
+
+fn left(reason: &'static str) -> Closing {
+    Closing {
+        streams: 1,
+        closed: 0,
+        left: [(reason, 1)].into(),
+    }
+}
+
+/// Would catch a stream whose last units stay under no head for good after
+/// its node stopped, and a head after a stop that claims the stream ended
+/// where the store's units do.
+#[tokio::test]
+async fn a_stream_cut_off_by_a_stop_gets_a_head_over_what_the_store_holds() {
+    let (store, signer) = stopped(300, 40).await;
+    assert_eq!(heads_held(&store), 1, "the stop left the last 40 uncovered");
+    assert_eq!(store.unheaded().await.unwrap(), vec![S]);
+
+    let sum = close(&store, &signer).await;
+    assert_eq!(
+        sum,
+        Closing {
+            streams: 1,
+            closed: 1,
+            left: [].into()
+        }
+    );
+    let stored = store.stream(&S).unwrap();
+    assert_eq!(stored.heads.len(), 2);
+    let (head, draft, signature) = &stored.heads[1];
+    assert_eq!(
+        *head,
+        KeptHead {
+            epoch: 2,
+            tree_size: 340,
+            root: stored_root(&store, 340),
+            sealed: false,
+        },
+        "over what the store holds, in the last unit's epoch, and not sealing"
+    );
+    assert_eq!(draft, &MemKept::draft(&S, head));
+    assert_eq!(signature, &MarkSigner::signature(draft));
+    let worker = std::thread::current().id();
+    let threads = signer.threads.lock().unwrap().clone();
+    assert!(threads.iter().all(|t| *t != worker), "signed on the worker");
+
+    // Nothing is left to close, and a second start signs nothing.
+    assert!(store.unheaded().await.unwrap().is_empty());
+    assert_eq!(close(&store, &signer).await, Closing::default());
+    assert_eq!(heads_held(&store), 2);
+}
+
+/// Would catch a head after a stop that is built from position 0 where the
+/// keeping began later: its root would be over other leaves than the log's.
+#[tokio::test]
+async fn a_stream_kept_from_a_later_position_is_closed_from_where_that_keeping_began() {
+    let (store, signer) = pair();
+    // The stream's log: 60 units. The first 10 were kept and end at a head;
+    // keeping began again at 50, and the node stopped after 60.
+    let mut log = Log::new();
+    let unit = |at: u64| KeptUnit {
+        epoch: 1,
+        seq: at,
+        at,
+        bytes: unit_bytes(at),
+    };
+    let key = StreamDek::new([1; 32]);
+    store.span(S, 0, &[]).await.unwrap();
+    store.epoch(S, 1, 0, b"binding 1", &key).await.unwrap();
+    let first: Vec<KeptUnit> = (0..10).map(unit).collect();
+    store.append(S, &first).await.unwrap();
+    for at in 0..50 {
+        log.push(&leaf(&unit_bytes(at)));
+        if at == 9 {
+            let head = KeptHead {
+                epoch: 1,
+                tree_size: 10,
+                root: log.root().unwrap(),
+                sealed: false,
+            };
+            store.head_put(S, &head, b"signed").await.unwrap();
+        }
+    }
+    store.span(S, 50, log.peaks()).await.unwrap();
+    let later: Vec<KeptUnit> = (50..60).map(unit).collect();
+    store.append(S, &later).await.unwrap();
+    for at in 50..60 {
+        log.push(&leaf(&unit_bytes(at)));
+    }
+
+    assert_eq!(store.unheaded().await.unwrap(), vec![S]);
+    assert_eq!(close(&store, &signer).await.closed, 1);
+    let held = store.stream(&S).unwrap();
+    assert_eq!(
+        held.heads[1].0,
+        KeptHead {
+            epoch: 1,
+            tree_size: 60,
+            root: log.root().unwrap(),
+            sealed: false,
+        },
+        "the root of the whole log of 60, from the roots kept at 50"
+    );
+}
+
+/// Would catch a head signed after a stop over a store that no longer holds
+/// what its earlier heads were over, or over units behind a missing one.
+#[tokio::test]
+async fn a_stream_whose_heads_do_not_fit_its_units_gets_no_further_head() {
+    // A unit under the earlier head changed.
+    let (store, signer) = stopped(20, 5).await;
+    store.alter(&S, |s| s.units.get_mut(&3).unwrap().2[0] ^= 1);
+    assert_eq!(close(&store, &signer).await, left(KEEPING_OUT_OF_STEP));
+    assert_eq!(heads_held(&store), 1);
+
+    // A unit past the head is missing: those behind it are in no log.
+    let (store, signer) = stopped(20, 5).await;
+    store.alter(&S, |s| {
+        s.units.remove(&20);
+    });
+    assert_eq!(store.unheaded().await.unwrap(), vec![S]);
+    assert_eq!(close(&store, &signer).await, left(KEEPING_OUT_OF_STEP));
+    assert_eq!(heads_held(&store), 1);
+
+    // A missing unit further on: the head covers the units before it.
+    let (store, signer) = stopped(20, 5).await;
+    store.alter(&S, |s| {
+        s.units.remove(&23);
+    });
+    assert_eq!(close(&store, &signer).await.closed, 1);
+    let held = store.stream(&S).unwrap();
+    assert_eq!(held.heads[1].0.tree_size, 23);
+    assert_eq!(held.heads[1].0.root, stored_root(&store, 23));
+}
+
+/// Would catch a stream given up for good because its signer was away at one
+/// start, and a store that is down taken for a store with nothing to close.
+#[tokio::test]
+async fn a_signer_that_is_away_leaves_the_stream_for_the_next_start() {
+    let (store, signer) = stopped(20, 5).await;
+    signer.refusing.store(true, Ordering::Relaxed);
+    assert_eq!(close(&store, &signer).await, left(KEEPING_SIGN_FAILED));
+    assert_eq!(heads_held(&store), 1);
+    assert_eq!(store.unheaded().await.unwrap(), vec![S], "named again");
+
+    store.failing.store(true, Ordering::Relaxed);
+    let dynamic: Arc<dyn HeadSigner> = signer.clone();
+    assert!(close_unheaded(&*store, &*store, &dynamic).await.is_err());
+    store.failing.store(false, Ordering::Relaxed);
+
+    signer.refusing.store(false, Ordering::Relaxed);
+    assert_eq!(close(&store, &signer).await.closed, 1);
+    assert_eq!(heads_held(&store), 2);
+    assert!(store.unheaded().await.unwrap().is_empty());
+}
+
+/// Would catch a second head over a stream that ended in order: one that is
+/// sealed, and one whose keeping stopped at a head.
+#[tokio::test]
+async fn a_stream_that_ended_at_a_head_is_not_named() {
+    let (store, signer) = pair();
+    let (keeper, task) = Keeper::start(store.clone(), signer.clone(), 4096);
+    let mut src = Source::open(&keeper, 1);
+    for _ in 0..7 {
+        assert!(src.unit(&keeper));
+    }
+    assert!(src.head(&keeper, false));
+    drop(keeper);
+    task.await.unwrap();
+    assert!(store.unheaded().await.unwrap().is_empty());
+    assert_eq!(close(&store, &signer).await, Closing::default());
+    let sealed = heads_held(&store);
+
+    // Units a store holds past a sealing head are not this function's to
+    // cover: a sealed stream has no later head.
+    let late = KeptUnit {
+        epoch: 1,
+        seq: 7,
+        at: 7,
+        bytes: unit_bytes(7),
+    };
+    store.append(S, &[late]).await.unwrap();
+    assert_eq!(close(&store, &signer).await, left(KEEPING_OUT_OF_STEP));
+    assert_eq!(heads_held(&store), sealed);
 }
