@@ -61,7 +61,7 @@ is sent frames and datagrams as before.
 - On Windows with an uplink rate set, most pictures come too late with leviculum `ciris.5`
   ([docs/LEVICULUM_NEEDS.md](docs/LEVICULUM_NEEDS.md), entry 8). Without a rate all come.
 - On Windows, between nodes that send pictures as datagrams, on a line that loses one in fifty, a picture or a sound never
-  comes in 6 of 100 runs of the test. On Linux this did not happen in 800 runs.
+  comes in 3 to 7 of 100 runs of the test. On Linux this did not happen in 1,600 runs.
 - On machines that are far too busy, a chunk of a file that is on its way can be asked for again. It costs bytes.
 
 ## 47.11.0

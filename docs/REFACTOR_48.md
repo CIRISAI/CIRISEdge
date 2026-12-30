@@ -144,7 +144,12 @@ From Persist's own page of 2026-12-30, 16:05 UTC. Where it and this page differ,
 - **`store-doors` on v47.11.0, on Linux:** the same, with 2,807 tests of the library suite.
 - **`main` before v47.11.0 (c422e396), on Linux, macOS and Windows:** the whole suite with and without
   rooms, the link tests and the slow file tests. On Windows two tests of the settings for serial and radio
-  devices fail, as on every commit so far. The iOS builds of that commit got no machine. The same runs on v47.11.0 are under way.
+  devices fail, as on every commit so far. The iOS builds of that commit got no machine.
+- **`main` on v47.11.0 (084a807b), on Linux and Windows:** the same runs, and `ci.yml` with its lints and the
+  Android build. On Windows the same two tests fail, and once, in one of two suites, a sound was missing in
+  the test of large pictures (the fault in the table below). macOS is under way. Neither c422e396
+  nor any commit after it has been built for iOS yet, for want of a machine.
+- **Files on v47.11.0:** where the first answer is lost a file is whole after 12 to 15 s; it was 33 to 37 s before.
 - **On Linux, each commit that changed code:** the library suite, clippy with four sets of features, the documentation
   build, formatting and the token list, all with warnings as errors.
 - **On Linux, Windows and macOS:** the fork's own workflow on each push to `main` and `store-doors`;
@@ -168,7 +173,7 @@ numbers are from one machine with both nodes in one process.
 | What | How often | Whose |
 |---|---|---|
 | On Windows, with an uplink rate set, most pictures come too late (59 to 162 of 1,500 whole). A timer there wakes every 10 to 15 ms, and leviculum `ciris.5` keeps less than that ahead. With the timer at 1 ms all come. No rate is set unless the host says one or a call's budget is in force | Every run on Windows | leviculum (entry 8 of the needs) |
-| On Windows, on a line that loses 1 datagram in 50 and carries pictures without streams, a picture or a sound now and then never comes. Where a picture is missing the sender had always refused to send a piece again: what it may repeat grows with what it has sent, and the first picture of a call has the least to draw on (`Sent::again` in `src/call/parts.rs`). The refusals are measured; that they are the cause is not proven yet. A sound that is missing is mostly another matter | 75 of 1,200 runs on Windows, by commit 33 and 42 of 600; 0 of 800 on Linux | Edge |
+| On Windows, on a line that loses 1 datagram in 50 and carries pictures without streams, a picture or a sound now and then never comes. Where a picture is missing the sender had nearly always refused to send a piece again (37 of the last 38 nodes, and all 96 before): what it may repeat grows with what it has sent, and the first picture of a call has the least to draw on (`Sent::again` in `src/call/parts.rs`). The refusals are measured; that they are the cause is not proven yet. A sound that is missing is mostly another matter | On Windows 103 of 1,800 runs before 47.11.0 and 16 of 600 on it, which is not clear of chance; 0 of 1,600 on Linux | Edge |
 | A file's chunk that was quiet for a while is asked for again although it is on its way, on machines that are far too busy. It costs bytes, not correctness | About 5 times a device, on starved test machines only | Edge; the cause is not found |
 | Where a line has no room for every sound, one speaker can be at a third for all listeners who get it through a third member. That path loses sounds before they are sent, and the call's tree does not see it | 14 to 49 of 100 runs of the narrowest test, by machine, before 47.11.0. That version shares a full line more evenly between speakers; it is to be measured again | The tree's rules, which only the owner changes |
 
