@@ -92,10 +92,12 @@ pub const TOKEN_REPROVEN: &str = "mesh_request_reproven";
 /// Count: an answered request was proven again by its own sender (the first
 /// answer went out on a link that closed under it): the same answer is sent
 /// again, on the link the repeat came on. Not a refusal. The answer is
-/// remembered for `pending_ttl_ms` from the request's arrival, and among the
-/// last `max_pending` answers of the request's own lane (its kind's lane, or
-/// the shared budget): within both bounds a re-proof is answered again and
-/// never run twice; past either, it is a new request.
+/// remembered for `pending_ttl_ms` from the request's arrival, and among as
+/// many answers of the request's own lane (its kind's lane, or the shared
+/// budget) as may be pending there, at least [`ANSWERS_KEPT`]; where they are
+/// more, the key that has the most loses its oldest. Within both bounds a
+/// re-proof is answered again and never run twice; past either, it is a new
+/// request.
 pub const TOKEN_ANSWER_AGAIN: &str = "mesh_request_answer_again";
 /// Count: a link closed under a pending request that was proven on no other
 /// live link. The request is kept until its ttl for its sender to prove it
@@ -109,6 +111,12 @@ pub const TOKEN_ORPHAN_REPLACED: &str = "mesh_request_orphan_replaced";
 
 /// Most links one pending request is remembered on.
 const MAX_LINKS_PER_REQUEST: usize = 4;
+/// Answers remembered in a lane, at least. Few requests are pending at once where each is
+/// answered at once, but an answer has to be remembered for as long as its asker may not have
+/// it: a link folded into another, or the seconds until it asks again. With as many as may be
+/// pending, four for owner rows, a request came again as a new one, was run twice, and the
+/// asker's next one was refused.
+pub const ANSWERS_KEPT: usize = 16;
 /// Refusal token: the frame was not a `Request`. No response.
 pub const TOKEN_NOT_A_REQUEST: &str = "mesh_request_not_a_request";
 
@@ -832,8 +840,7 @@ impl RequestDoor {
     /// proven on (oldest first; empty when every one closed). The answer is
     /// remembered: a repeat of the request by its own sender is answered
     /// again from it ([`RequestDecision::AnswerAgain`]), never delivered
-    /// twice, within the bounds [`TOKEN_ANSWER_AGAIN`] states (the request's
-    /// ttl, and its lane's `max_pending` newest answers). `None` when the
+    /// twice, within the bounds [`TOKEN_ANSWER_AGAIN`] states. `None` when the
     /// request expired or is unknown.
     ///
     /// # Errors
@@ -859,30 +866,7 @@ impl RequestDoor {
         };
         frame.encode()?;
         self.pending.remove(request_id);
-        // Bounded like its lane's pending table, per lane, so one lane's
-        // answers never evict another's: the lane's oldest answer goes first.
-        let cap = entry
-            .lane
-            .and_then(|k| self.lanes.get(&k))
-            .map_or(self.cfg.max_pending, |(b, _)| b.max_pending)
-            .max(1);
-        if self
-            .answered
-            .values()
-            .filter(|a| a.lane == entry.lane)
-            .count()
-            >= cap
-        {
-            let oldest = self
-                .answered
-                .iter()
-                .filter(|(_, a)| a.lane == entry.lane)
-                .min_by_key(|(id, a)| (a.at_ms, **id))
-                .map(|(id, _)| *id);
-            if let Some(id) = oldest {
-                self.answered.remove(&id);
-            }
-        }
+        self.make_room_for_answer(entry.lane);
         self.answered.insert(
             *request_id,
             AnsweredEntry {
@@ -896,6 +880,34 @@ impl RequestDoor {
             },
         );
         Ok(Some((entry.links, frame)))
+    }
+
+    /// Room for one more remembered answer in `lane`. Bounded per lane, so one lane's answers
+    /// never push out another's; and in a lane it is the key with the most answers that loses
+    /// its oldest, so one that asks much never pushes out the last answer of another.
+    fn make_room_for_answer(&mut self, lane: Option<u32>) {
+        let pending = lane
+            .and_then(|k| self.lanes.get(&k))
+            .map_or(self.cfg.max_pending, |(b, _)| b.max_pending);
+        let mut held: HashMap<&str, usize> = HashMap::new();
+        for a in self.answered.values().filter(|a| a.lane == lane) {
+            *held.entry(&a.sender_key_id).or_default() += 1;
+        }
+        if held.values().sum::<usize>() < pending.max(ANSWERS_KEPT) {
+            return;
+        }
+        let goes = self
+            .answered
+            .iter()
+            .filter(|(_, a)| a.lane == lane)
+            .min_by_key(|(id, a)| {
+                let of_key = held.get(a.sender_key_id.as_str()).copied();
+                (std::cmp::Reverse(of_key), a.at_ms, **id)
+            })
+            .map(|(id, _)| *id);
+        if let Some(id) = goes {
+            self.answered.remove(&id);
+        }
     }
 
     /// A link closed: its rate entry goes, and it leaves every pending
@@ -1864,6 +1876,42 @@ mod tests {
             d.go(L2, &req(1, 9, b"good"), 1, &v),
             RequestDecision::AnswerAgain { respond: first }
         );
+    }
+
+    /// Five peers ask for owner rows, part by part, while a sixth has not got its answer yet and
+    /// asks for it again. Would catch: a door that has forgotten that answer, runs the request
+    /// a second time and refuses the sixth's next one because of it. And one that remembers
+    /// without a bound.
+    #[test]
+    fn peers_that_ask_much_do_not_push_out_the_answer_another_still_waits_for() {
+        use crate::mesh::owner_rows::OWNER_ROWS_KIND;
+        let v = Fake::new();
+        let mut d = door(big());
+        let ask = |id: u8, key: u8| Frame::Request {
+            request_id: [id; 16],
+            kind: OWNER_ROWS_KIND,
+            key_record: Arc::from(&[key][..]),
+            payload: vec![1, 2, 3],
+            proof: b"good".to_vec(),
+        };
+        let answered = |d: &mut RequestDoor, id: u8, key: u8| {
+            let link = LinkHandle(u64::from(key));
+            assert_eq!(token(&d.go(link, &ask(id, key), 0, &v)), "delivered");
+            let answer = d.answer(&[id; 16], Status::Ok, vec![id], 0);
+            answer.unwrap().unwrap().1
+        };
+        let first = answered(&mut d, 1, 9);
+        for n in 0..20u8 {
+            answered(&mut d, 100 + n, 10 + n % 5);
+        }
+        assert_eq!(
+            d.go(L2, &ask(1, 9), 1, &v),
+            RequestDecision::AnswerAgain { respond: first }
+        );
+        for key in 30..80u8 {
+            answered(&mut d, 150 + key, key);
+        }
+        assert_eq!(d.answered.len(), ANSWERS_KEPT);
     }
 
     /// Catches a proof made for one link accepted as a re-proof on another:
