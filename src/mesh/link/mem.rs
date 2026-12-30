@@ -229,6 +229,14 @@ impl MemNet {
         }
     }
 
+    /// The direct path between `a` and `b` is gone, and neither end is told: what is sent on
+    /// it is lost, a dial over it reaches nobody. A message on the link that was moved is
+    /// tried for `PATH_TRIES`, as the real layer does; then the path is given up, both ends
+    /// get `DirectDown`, and the message arrives over the relay.
+    pub fn direct_lost_unnoticed(&self, a: [u8; 16], b: [u8; 16]) {
+        lock(&self.shared.direct).lose(a, b);
+    }
+
     /// `b` closes the link between `a` and `b` that was dialled last.
     pub fn close_newest(&self, a: [u8; 16], b: [u8; 16]) {
         let key = lock(&self.shared.state)
@@ -537,6 +545,9 @@ pub struct MemLink {
 /// A link's round trip and queue delay, by link handle.
 type LinkGauges = HashMap<u64, (Option<u32>, Option<u32>)>;
 
+/// How long a message is tried on a direct path before the path is given up.
+const PATH_TRIES: std::time::Duration = std::time::Duration::from_millis(1_500);
+
 /// [`MemLink::force_egress_age`] has been given nothing.
 const NO_FORCED_AGE: u64 = u64::MAX;
 
@@ -570,6 +581,10 @@ impl MemLink {
         drop(st);
         lock(&shared.direct).dialled(a, b);
         if let (Some(me), Some(them)) = (me, them) {
+            // Both at once, for a send takes this lock too: an end that hears of the link
+            // first would write on it before the other end knows it, and what comes before
+            // the link itself is thrown away (#1173).
+            let _st = lock(&shared.state);
             let _ = me.send(Item::Up {
                 initiator: true,
                 peer: to.hash,
@@ -676,6 +691,17 @@ impl LinkLayer for MemLink {
             .ok_or(LinkError::Closed)?;
         let inbox = st.links.get(&peer).map(|e| e.inbox.clone());
         drop(st);
+        if lock(&self.shared.direct).will_notice(mine, peer.0) {
+            let shared = Arc::clone(&self.shared);
+            tokio::spawn(async move {
+                tokio::time::sleep(PATH_TRIES).await;
+                let _ = direct::retire(&shared, mine);
+                if let Some(i) = inbox {
+                    let _ = i.send(Item::Data(bytes));
+                }
+            });
+            return Ok(());
+        }
         if let Some(Ok(())) = inbox.map(|i| i.send(Item::Data(bytes))) {
             return Ok(());
         }

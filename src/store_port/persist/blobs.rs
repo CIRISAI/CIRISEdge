@@ -561,11 +561,15 @@ impl PersistStore {
         }
     }
 
-    pub(super) async fn has_blobs_impl(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+    pub(super) async fn has_blobs_impl(
+        &self,
+        row: &RowId,
+        ids: &[BlobId],
+    ) -> Result<Vec<bool>, PortError> {
         if ids.len() > crate::store_port::MAX_HAS_BLOBS {
             return Err(PortError::Unavailable(BLOB_OVER_PORT_BOUND.to_owned()));
         }
-        self.blobs_held(ids).await
+        self.blobs_held(row, ids).await
     }
 
     /// Who holds `row`'s bytes, by the receipts in force this node holds,
@@ -636,8 +640,8 @@ impl PersistStore {
         row: &RowId,
         id: &BlobId,
     ) -> Result<MayServe, PortError> {
-        if let Some((_, sid)) = self.chunked_row(row).await? {
-            return self.chunk_serve(peer, row, &sid, id).await;
+        if self.chunked_row(row).await?.is_some() {
+            return self.chunk_serve(peer, row, id).await;
         }
         self.serve_answer(peer, row, &id.0).await
     }

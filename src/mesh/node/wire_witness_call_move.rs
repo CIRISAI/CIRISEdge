@@ -9,6 +9,8 @@
 use super::*;
 use crate::call::core::LegPath;
 use crate::mesh::link::mem::DirectScript;
+use crate::mesh::link::{LinkHandle, LinkLayer, PathKind};
+use crate::mesh::planes::MEDIA_CROSSING_MS;
 use crate::mesh::wire::direct::DirectWireConfig;
 use crate::store_port::{MayShow, WaitKind};
 
@@ -24,10 +26,9 @@ fn standing(c: &Cast, answer: &MayShow) {
     }
 }
 
-/// Two members in a call over a relayed path, each publishing. Neither store
-/// can say yet whether the other may see its address, so the nodes are not
-/// direct; `dialler` dials.
-async fn relayed_call(dialler: usize) -> (Cast, [StreamId; 2]) {
+/// Two members with a relayed path between them. Neither store can say yet whether the
+/// other may see its address, so the nodes are not direct; `dialler` dials.
+async fn relayed(dialler: usize) -> Cast {
     let prefer = if dialler == 0 {
         [Some(1), None]
     } else {
@@ -60,6 +61,12 @@ async fn relayed_call(dialler: usize) -> (Cast, [StreamId; 2]) {
     )
     .await;
     attributed(&c, &[(0, 1)]).await;
+    c
+}
+
+/// [`relayed`], in a call, each publishing.
+async fn relayed_call(dialler: usize) -> (Cast, [StreamId; 2]) {
+    let c = relayed(dialler).await;
     for i in 0..2usize {
         c.meshes[i]
             .call()
@@ -216,6 +223,49 @@ async fn node_a_call_on_the_direct_path_is_back_on_the_relay_when_that_path_is_l
     stop(c).await;
 }
 
+/// The direct path is gone and nothing says so, as where a device at the other end changed
+/// its network: whichever end dialled, the call is back on the relay within five seconds.
+///
+/// Would catch: one that waits until the silence between the two nodes is long enough to give
+/// the path up, and dials over it meanwhile (#1276: 22 and 24 seconds on real devices).
+#[tokio::test(start_paused = true)]
+async fn node_a_call_is_back_soon_when_nobody_says_that_the_direct_path_is_gone() {
+    // The call's link is still up, or is closed and dialled again over the path that is gone.
+    for (dialler, closed) in [(0usize, false), (1, false), (0, true), (1, true)] {
+        let (c, streams) = relayed_call(dialler).await;
+        standing(&c, &MayShow::Yes);
+        let got = talk_both(&c, streams, 10, "up", || {}).await;
+        assert_eq!(leg_paths(&c), [LegPath::Direct, LegPath::Direct]);
+        assert!(got.iter().all(|v| v.len() == 500));
+        // Once by each in the two seconds of quiet at the end, and never while they talk.
+        assert!(both(&c, "mesh_media_path_asked") <= 2);
+        for (i, p) in c.people.iter().enumerate() {
+            let not_yet = MayShow::Waiting(WaitKind::Other(Arc::from("not yet")));
+            let q = c.people[1 - i].s.me.clone();
+            p.s.store.set_may_show(q, not_yet);
+        }
+        let (a, b) = (c.people[0].s.dest, c.people[1].s.dest);
+        c.net.direct_lost_unnoticed(a, b);
+        if closed {
+            c.net.close_newest(a, b);
+        }
+        let got = talk_both(&c, streams, 20, "down", || {}).await;
+        for (i, v) in got.iter().enumerate() {
+            let first = v.first().copied().unwrap_or(u32::MAX);
+            println!(
+                "dialler {dialler}, closed {closed}: {i} silent for {} ms",
+                u64::from(first) * 20
+            );
+            assert!(first <= 250, "{i} hears again from frame {first}");
+            assert_eq!(*v, (first..1_000).collect::<Vec<u32>>(), "{i}");
+        }
+        assert_eq!(leg_paths(&c), [LegPath::Forwarded { hops: 2 }; 2]);
+        let gone = both(&c, "mesh_media_dial_path_gone");
+        assert_eq!(gone > 0, closed, "{gone} dials given up with their path");
+        stop(c).await;
+    }
+}
+
 /// Would catch a move that takes the call down with it when the newer link is
 /// closed at once (the peer refuses it, or the punched path drops it): the call
 /// goes on over the link it had, and the tries slow down.
@@ -304,6 +354,158 @@ async fn node_a_running_call_is_back_seconds_after_one_device_changes_network() 
             direct,
             "{what}: direct again where it was"
         );
+        stop(c).await;
+    }
+}
+
+/// Would catch two who wait for each other for half a minute (CIRISServer#1121). One device
+/// hears that the other person is in another call, and asks for no link to them any more.
+/// Then its network changes, and meanwhile they come over to its call. The link on which
+/// they would have said so is gone with the old network, and to them it still looks alive,
+/// so that they dial nobody either.
+#[tokio::test(start_paused = true)]
+async fn node_who_comes_over_while_the_network_changes_is_reached() {
+    for moved in [0usize, 1] {
+        let comes = 1 - moved;
+        let c = relayed(moved).await;
+        // As their hosts do for whoever shares a room: each asks for a link to the other.
+        for (i, j) in [(0, 1), (1, 0)] {
+            let other = &c.people[j].s.me;
+            assert!(c.meshes[i].want_peer(other).await.unwrap());
+        }
+        let call = |i: usize| c.meshes[i].call().unwrap();
+        let join = |i: usize, call_id: CallId, opened: bool| JoinSpec {
+            call_id,
+            opened,
+            ..join_spec(&c.people, i, &[0, 1])
+        };
+        call(comes)
+            .join(join(comes, CallId([9; 32]), true))
+            .await
+            .unwrap();
+        call(moved).join(join(moved, CALL, true)).await.unwrap();
+        until("each hears of the other's call", 30, || async {
+            (0..2).all(|i| call(i).counts().get("call_leg_other_call") == Some(&1))
+        })
+        .await;
+        c.net.roam(c.people[moved].s.dest);
+        call(comes).end_call().unwrap();
+        call(comes).join(join(comes, CALL, false)).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        c.meshes[moved].network_changed().await;
+        let back = Instant::now();
+        for (i, j) in [(0, 1), (1, 0)] {
+            reaches(&c, i, j).await;
+        }
+        let took = back.elapsed();
+        println!("{moved} moved: they reach each other after {took:?}");
+        // The link that is gone is the one the lower destination had dialled. Where that
+        // one moved, its new link takes over at once. Else the two may have crossed, and
+        // the old one stays until that is ruled out.
+        let lower = c.people[moved].s.dest < c.people[comes].s.dest;
+        let crossing = Duration::from_millis(if lower { 0 } else { MEDIA_CROSSING_MS });
+        let most = crossing + Duration::from_secs(5);
+        assert!(took < most, "{moved} moved: {took:?}");
+        stop(c).await;
+    }
+}
+
+/// Who may see whose address, as the two stores say: alice's of bob, and bob's of alice.
+/// Alice's call rings at bob over a relayed path; the direct-link wire is on at both, and
+/// the path would be there. Each node says at every link whether an address may be shown.
+async fn rings_over_a_relay(shows: [MayShow; 2]) -> Cast {
+    let c = cast_tuned(
+        &["alice", "bob"],
+        &[Some(1), None],
+        &[],
+        &[0, 1],
+        &[true, true],
+        false,
+        &[],
+        &[],
+        None,
+        false,
+        |net, people, cfg| {
+            let (a, b) = (&people[0].s, &people[1].s);
+            net.set_relayed(a.dest, b.dest, 2);
+            net.script_direct(a.dest, b.dest, DirectScript::Ask, None);
+            for ((p, q), answer) in [(a, b), (b, a)].into_iter().zip(&shows) {
+                p.store.set_may_direct(q.me.clone(), answer.clone());
+            }
+            cfg.wire.direct = Some(DirectWireConfig::default());
+        },
+    )
+    .await;
+    standing_unavailable(&c);
+    attributed(&c, &[(0, 1)]).await;
+    let mut spec = join_spec(&c.people, 0, &[0, 1]);
+    spec.attendees = vec![c.people[0].s.me.clone()];
+    c.meshes[0].call().unwrap().join(spec).await.unwrap();
+    c
+}
+
+fn media_link(c: &Cast, from: usize) -> LinkHandle {
+    let table = c.meshes[from].sh.media.lock().unwrap();
+    let to = c.people[1 - from].s.dest;
+    table.link_to(&to).expect("a media link")
+}
+
+/// Whether `node` said of any link that its address may be shown on it.
+fn showed(c: &Cast, node: usize) -> bool {
+    let dest = c.people[node].s.dest;
+    (0..64).any(|l| c.net.escalation(dest, LinkHandle(l)) == Some(true))
+}
+
+/// Two who only share a room, one of whom rings: nothing goes direct before the answer, and
+/// neither shows the other its address, however long it rings, and also where the caller's
+/// node is changed and asks for it on the very link of the ring. So it is where only one of
+/// the two would show itself. Two contacts are direct, and the ring uses that: the path is
+/// there in every case.
+///
+/// Would catch: a ring that is the occasion for a direct path, and so for an address, in
+/// front of somebody who has not answered.
+#[tokio::test(start_paused = true)]
+async fn node_a_ring_shows_no_address_to_one_who_only_shares_a_room() {
+    let (yes, no) = (MayShow::Yes, MayShow::No);
+    for (shows, contacts) in [
+        ([no.clone(), no.clone()], false),
+        ([yes.clone(), no.clone()], false),
+        ([no.clone(), yes.clone()], false),
+        ([yes.clone(), yes.clone()], true),
+    ] {
+        let case = format!("{shows:?}");
+        let c = rings_over_a_relay(shows.clone()).await;
+        let direct = |c: &Cast| c.meshes.iter().map(MeshHandle::direct_links).sum::<usize>();
+        // Where both ask at once on two links both are busy, and ask again after a minute.
+        tokio::time::sleep(Duration::from_mins(3)).await;
+        assert_eq!(direct(&c) > 0, contacts, "{case}: before it rings");
+        let (room, nodes) = rung(&c);
+        c.meshes[0].expect_call(&room, CALL, &nodes).await;
+        until("the link is up", 5, || async { media_up(&c, 0, 1) }).await;
+        let (link, to) = (media_link(&c, 0), c.people[1].s.dest);
+        let path = |c: &Cast| c.people[0].s.layer.path_of(link, to);
+        let was = if contacts {
+            PathKind::Direct
+        } else {
+            PathKind::Forwarded { hops: 2 }
+        };
+        for s in 0..40 {
+            if s == 20 {
+                // A changed node: it asks on the link of the ring itself.
+                let _ = c.people[0].s.layer.propose_direct(link).await;
+            }
+            if s % 15 == 0 {
+                c.meshes[0].expect_call(&room, CALL, &nodes).await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(path(&c), was, "{case}: after {s} s");
+            assert_eq!(direct(&c) > 0, contacts, "{case}: after {s} s");
+            for (node, shows) in shows.iter().enumerate() {
+                let may = *shows == MayShow::Yes;
+                assert!(may || !showed(&c, node), "{case}: {node} after {s} s");
+            }
+        }
+        assert_eq!(showed(&c, 0) && showed(&c, 1), contacts, "{case}");
         stop(c).await;
     }
 }

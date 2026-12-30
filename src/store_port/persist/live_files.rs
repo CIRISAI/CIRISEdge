@@ -11,13 +11,15 @@
 
 use std::sync::Arc;
 
-use ciris_persist::ask::chunks::StreamKey;
+use ciris_persist::ask::chunks::{ManifestOutcome, StreamKey};
 use ciris_persist::ask::produce::Pen;
 use ciris_persist::federation::edition2::produce::signer_identity;
 use sha2::{Digest, Sha256};
 
 use super::blobs::{BLOB_ROW_NOT_A_FILE, HOLDERS_NO_MANIFEST};
-use super::live_blobs::{copy_rows, put_chunked_file, room_fixture, sign_here};
+use super::live_blobs::{
+    adopt_bytes, copy_rows, put_chunked_file, put_chunked_row, room_fixture, row_engine, sign_here,
+};
 use super::live_call::found_room_with_head;
 use super::live_tests::{founded_room, real_node, RealNode};
 use super::PersistStore;
@@ -73,7 +75,7 @@ async fn store_port_live_files_a_restarted_adapter_serves_a_chunked_file_it_hold
     // A new adapter over the same engine: nothing edge kept survives.
     let fresh = PersistStore::new(Arc::clone(&r.live.store.engine));
     assert_eq!(
-        fresh.has_blobs(&chunk_ids).await.unwrap(),
+        fresh.has_blobs(&row, &chunk_ids).await.unwrap(),
         vec![true; chunk_ids.len()],
         "held, by digest alone"
     );
@@ -103,7 +105,7 @@ async fn store_port_live_files_a_restarted_adapter_serves_a_chunked_file_it_hold
     // The manifest by its stream's address, before any verb names the row:
     // the store's address read maps it (nothing is kept in memory).
     let addr = stream_blob(&sid);
-    assert_eq!(fresh.has_blobs(&[addr]).await.unwrap(), vec![true]);
+    assert_eq!(fresh.has_blobs(&row, &[addr]).await.unwrap(), vec![true]);
     let early = fresh.get_blob(&addr).await.unwrap().expect("the bundle");
     assert_eq!(&*early, &*by_digest);
     let mut all = vec![addr];
@@ -143,6 +145,63 @@ async fn store_port_live_files_a_restarted_adapter_serves_a_chunked_file_it_hold
             .unwrap(),
         MayServe::No(RefusalName::new(super::blobs::BLOB_NOT_SERVED))
     );
+}
+
+/// The same file posted twice: whole for the first row, and of the second the
+/// manifest alone. Both name the same chunks. Would catch a node that gives the
+/// first file to nobody any more, because it asked whether every row with these
+/// bytes has them; and one that takes a chunk of the second for held, because
+/// some row has it, and never fetches it.
+#[tokio::test]
+async fn store_port_live_files_the_same_file_in_two_rows_is_held_for_each_by_itself() {
+    let r = room_fixture(0xf7).await;
+    let s = &r.live.store;
+    let bytes = file_bytes(3 * 512 * 1024 + 100, 5);
+    let (first, sid, plan) = r.put_chunked(&bytes, None, b"first").await;
+    let room = (&*r.group, &r.head);
+    let (second, sid2, plan2) = put_chunked_row(s, &r.pen, room, &bytes, None, b"second").await;
+    assert_eq!(plan.leaves(), plan2.leaves(), "the same chunks");
+    let chunks: Vec<BlobId> = plan.leaves().into_iter().map(BlobId).collect();
+    let (addr, addr2) = (stream_blob(&sid), stream_blob(&sid2));
+    let has = async |row: &RowId, ids: &[BlobId]| s.has_blobs(row, ids).await.unwrap();
+    assert_eq!(has(&second, &[addr2]).await, [false], "its row alone");
+
+    let leaves = plan2.leaves();
+    let head = s
+        .engine
+        .sign_stream_sth(&sid2, &leaves, leaves.len() as u64);
+    let head = head.await.expect("a head");
+    let kept = s
+        .engine
+        .put_file_manifest(&row_engine(&second), &plan2.manifest, &head)
+        .await
+        .unwrap();
+    assert!(matches!(kept, ManifestOutcome::Stored(_)), "{kept:?}");
+    let mut all = vec![addr];
+    all.extend(&chunks);
+    sign_here(s, &first, &all).await;
+
+    assert_eq!(has(&first, &all).await, [true; 5]);
+    assert_eq!(has(&second, &[addr2]).await, [true]);
+    assert_eq!(has(&second, &chunks).await, [false; 4]);
+    let me = PeerRef::new(&r.pen.iss);
+    let link = BlobLink {
+        shaped: false,
+        whole_size: plan.size,
+    };
+    for id in &all {
+        let v = s.may_offer_blob(&me, &first, id, &link, true).await;
+        assert_eq!(v.unwrap(), BlobVerdict::Go, "the first goes on");
+    }
+    // One file's manifest is not a blob of the other.
+    let v = s.may_offer_blob(&me, &second, &addr, &link, true).await;
+    assert_ne!(v.unwrap(), BlobVerdict::Go);
+
+    for (id, c) in chunks.iter().zip(&plan2.chunks) {
+        assert_eq!(has(&second, &[*id]).await, [false]);
+        adopt_bytes(s, &second, c).await;
+        assert_eq!(has(&second, &[*id]).await, [true]);
+    }
 }
 
 /// Would catch a sealed file's plan reported at its stored size (the wrong

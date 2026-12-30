@@ -551,69 +551,49 @@ fn timed_core() -> crate::mesh::direct::DirectConfig {
     }
 }
 
-/// (2b) B's store has not said whether A may see B's address (`Waiting`). B
-/// holds A's request 300 ms, then answers NOT YET. A reads that as a wait: its
-/// retries come at the BASE delay each time (the node clock is stepped by
-/// hand, so the instants are exact): every failure is 300 ms of hold plus 400
-/// ms of base after the last. When the store says Yes the next proposal is
-/// accepted and the link goes direct. Would catch a "not yet" sent as a plain
-/// reject (see the next test for what that does), one never answered inside
-/// the hold, and a wait booked as a refusal.
+/// (2b) B's store has not said whether A may see B's address, or says No: A learns no
+/// difference. B holds A's request 300 ms and answers NOT YET, and A's retries double (the
+/// node clock is stepped by hand, so the instants are exact): 300 ms of hold, and 400, 800,
+/// 1600 ms after the last. When B's store says Yes, B proposes itself and the link goes
+/// direct, long before A's next retry at 3500 ms (#1274).
+///
+/// Would catch: a "no" that tells a stranger they are blocked, one never answered inside the
+/// hold, and a B that leaves it to A.
 #[tokio::test(start_paused = true)]
-async fn node_a_not_yet_answer_leaves_the_proposer_waiting_at_the_base_not_backed_off() {
-    let net = MemNet::new(34);
-    let clock = Arc::new(ManualClock::with_wall(0, 1_700_000_000_000));
-    let (a, b, ma, mb) = two_with_direct(
-        &net,
-        timed_core(),
-        DirectScript::Ask,
-        MayShow::Yes,
-        MayShow::Waiting(WaitKind::Other(Arc::from("room"))),
-        Some(&clock),
-    )
-    .await;
-    let at = instants_of(&clock, &ma, "direct_failed_rejected_not_yet", 4).await;
-    let gaps: Vec<u64> = at.windows(2).map(|w| w[1] - w[0]).collect();
-    assert_eq!(gaps, vec![700, 700, 700], "base each time: {at:?}");
-    assert!(total(&mb, "direct_request_not_yet") >= 4);
-    assert_eq!(ma.direct_links(), 0);
-    assert_eq!(mb.direct_links(), 0);
-    assert_eq!(refusals(&ma), 0, "a wait is not a refusal");
-    // The standing arrives: the next proposal is accepted.
-    b.store.set_may_show(a.me.clone(), MayShow::Yes);
-    mb.store_changed();
-    lockstep_until(
-        &clock,
-        "the link goes direct once B's store says yes",
-        || ma.direct_links() == 1 && mb.direct_links() == 1,
-    )
-    .await;
-    ma.shutdown(Duration::from_secs(2)).await;
-    mb.shutdown(Duration::from_secs(2)).await;
-}
-
-/// The contrast, same clock and same timers: when B's store says No (not
-/// Waiting), the held request is refused with a plain reject, and A DOUBLES
-/// its backoff: gaps of 300 + 400, 300 + 800, 300 + 1600. The difference
-/// between this test and the one above is the whole of the not-yet rule.
-#[tokio::test(start_paused = true)]
-async fn node_a_plain_reject_makes_the_proposer_double_its_backoff() {
-    let net = MemNet::new(37);
-    let clock = Arc::new(ManualClock::with_wall(0, 1_700_000_000_000));
-    let (_a, _b, ma, mb) = two_with_direct(
-        &net,
-        timed_core(),
-        DirectScript::Ask,
-        MayShow::Yes,
-        MayShow::No,
-        Some(&clock),
-    )
-    .await;
-    let at = instants_of(&clock, &ma, "direct_failed_rejected_other", 4).await;
-    let gaps: Vec<u64> = at.windows(2).map(|w| w[1] - w[0]).collect();
-    assert_eq!(gaps, vec![700, 1_100, 1_900], "doubling: {at:?}");
-    ma.shutdown(Duration::from_secs(2)).await;
-    mb.shutdown(Duration::from_secs(2)).await;
+async fn node_a_no_and_a_wait_look_the_same_and_who_gave_it_proposes_on_a_yes() {
+    let waiting = MayShow::Waiting(WaitKind::Other(Arc::from("room")));
+    for (answer, own) in [
+        (waiting, "direct_request_not_yet"),
+        (MayShow::No, "direct_request_refused_no_standing"),
+    ] {
+        let net = MemNet::new(34);
+        let clock = Arc::new(ManualClock::with_wall(0, 1_700_000_000_000));
+        let (a, b, ma, mb) = two_with_direct(
+            &net,
+            timed_core(),
+            DirectScript::Ask,
+            MayShow::Yes,
+            answer,
+            Some(&clock),
+        )
+        .await;
+        let at = instants_of(&clock, &ma, "direct_failed_rejected_not_yet", 4).await;
+        let gaps: Vec<u64> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(gaps, vec![700, 1_100, 1_900], "{own}: {at:?}");
+        assert!(total(&mb, own) >= 4, "{own}: B counts why by its own name");
+        assert_eq!((ma.direct_links(), mb.direct_links()), (0, 0));
+        b.store.set_may_show(a.me.clone(), MayShow::Yes);
+        mb.store_changed();
+        let turned = clock.now_ms();
+        lockstep_until(&clock, "direct once B's store says yes", || {
+            ma.direct_links() == 1 && mb.direct_links() == 1
+        })
+        .await;
+        let took = clock.now_ms() - turned;
+        assert!(took <= 500, "{own}: {took} ms after the yes");
+        ma.shutdown(Duration::from_secs(2)).await;
+        mb.shutdown(Duration::from_secs(2)).await;
+    }
 }
 
 /// A store that says No: a proposal is never made, nothing is shown, the

@@ -37,7 +37,7 @@
 //! a sender that only waits to be told hears of a full line when seconds of pictures
 //! are on it, and can take none of them back. Sound does not wait for pictures. It has a
 //! bound of its own, for where a line does not even carry the sound: what goes over is
-//! left out, one here and one there, and does not pile up for seconds
+//! left out, from each speaker as much ([`super::thin`]), and does not pile up for seconds
 //! ([`Sent::room_for_sound`]).
 //!
 //! **Only between two that both know it.** Each end says so in its [`Carries`]

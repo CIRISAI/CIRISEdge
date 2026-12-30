@@ -39,6 +39,9 @@ struct Call {
     va: String,
     vb: String,
     nodes: (RealNode, RealNode, RealNode),
+    /// The room keys of Alice's first device and of her phone, and the row that made the
+    /// phone's one of her voice.
+    keys: (RoomKey, RoomKey, EngineRow),
 }
 
 /// A device's runtime over the store, seated in the room.
@@ -166,6 +169,7 @@ async fn call(seeds: [u8; 8]) -> Call {
         va,
         vb,
         nodes: (na, nbob, np),
+        keys: (ra, rk, add_rk),
     }
 }
 
@@ -233,13 +237,7 @@ async fn print_sizes(c: &Call) {
 
 /// The same call on the real store to its end: both joiners are in, and the three
 /// devices read one key.
-///
-/// Waits on the Kernel: the room's head is the row that counted Bob in, and before
-/// 0.7.4 (`version_below`) a Commit stands only at a head that itself states the
-/// room's MLS group. The phone's Welcome waits on `mls::welcome_counts` and
-/// `mls::welcome_starts` of the same version.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "waits on Kernel 0.7.4: a Commit at a membership head, a Welcome to a second device"]
 async fn voice_key_a_private_rooms_call_takes_in_a_member_and_a_second_device() {
     let c = Box::pin(call([0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28])).await;
     for d in [&c.alice, &c.bob, &c.phone] {
@@ -258,6 +256,130 @@ async fn voice_key_a_private_rooms_call_takes_in_a_member_and_a_second_device() 
         keys.push(seed.map(|s| **s.seed));
     }
     assert!(keys[0].is_some() && keys.iter().all(|k| *k == keys[0]));
+}
+
+/// The members of the call by its view, and the key of its epoch.
+fn heard(d: &Device) -> (Vec<String>, Option<[u8; 32]>) {
+    let v = d.view.borrow();
+    let mut members: Vec<String> = v.leaves.iter().map(|l| l.device.to_string()).collect();
+    members.sort();
+    let seed = v.seeds.iter().find(|s| s.epoch == v.epoch);
+    (members, seed.map(|s| **s.seed))
+}
+
+/// Alice's phone is taken out of her voice in a private room while a call runs: the row that
+/// ends its room key is placed in the room (`identity:occurrence_revocation`), signed by her
+/// first device, and lands once more than half of the voice's keys have signed it.
+///
+/// Would catch: a phone that goes on hearing the calls of a room its person has taken it out
+/// of, for its leaf is vouched for by its room key and not by the key on the person's list; a
+/// host that has to tell the call; and a leaf that goes before the row has landed, by the
+/// word of one key alone (CIRISServer#1157).
+///
+/// The row names what is held good of the phone, its leaf's vouch first
+/// (`Engine::trusted_through_of`).
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_key_a_devices_leaf_leaves_the_call_once_its_room_key_has_ended() {
+    Box::pin(ends_a_room_key_in_a_call(
+        [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38],
+        true,
+    ))
+    .await;
+}
+
+/// The same where the row names nothing of the phone, as of a stolen one: the call has to have
+/// a key all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_key_a_call_goes_on_after_a_room_key_that_nothing_is_kept_of() {
+    Box::pin(ends_a_room_key_in_a_call(
+        [0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48],
+        false,
+    ))
+    .await;
+}
+
+async fn ends_a_room_key_in_a_call(seeds: [u8; 8], keeps: bool) {
+    use ciris_persist::ask::produce::{evict_device, Eviction, GrantPlacement};
+    use ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY;
+    let c = Box::pin(call(seeds)).await;
+    let (ra, rk, add_rk) = &c.keys;
+    let all = [&c.alice, &c.bob, &c.phone];
+    let tick = async |at: u64| {
+        for _ in 0..2 {
+            for d in all {
+                d.wire.on_tick(at, now_ms()).await;
+            }
+        }
+    };
+    tick(2).await;
+    let mut three = vec![c.va.clone(), rk.pen.iss.clone(), c.vb.clone()];
+    three.sort();
+    let (members, before) = heard(&c.alice);
+    assert_eq!(members, three);
+    assert!(before.is_some() && all.iter().all(|d| heard(d).1 == before));
+
+    let dir = c.nodes.0.store.dir();
+    let mut cites = vec![add_rk.0];
+    for iss in [&ra.pen.iss, &rk.pen.iss] {
+        let of = dir.edition2_statements_about(KEY_RECORD_FAMILY, iss).await;
+        cites.push(row(&of.unwrap()[0]).0);
+    }
+    let kept: Vec<[u8; 32]> = if keeps {
+        let tips = c.nodes.0.store.engine.trusted_through_of(&rk.pen.iss);
+        tips.await.unwrap().iter().map(|r| r.0).collect()
+    } else {
+        Vec::new()
+    };
+    let at = now_ms();
+    let draft = evict_device(
+        &ra.pen,
+        &Eviction {
+            placement: GrantPlacement::Group(GroupKind::Community, &c.group),
+            identity_key_id: &c.va,
+            occurrence_key_id: &rk.pen.iss,
+            author: None,
+            for_key_id: None,
+            revoked_at_ms: at,
+            effective_at_ms: at,
+            head: &add_rk.0,
+            further_heads: &[],
+            cites: &cites,
+            trusted_through: &kept,
+            asserted_at_ms: at,
+        },
+    );
+    let by_first = ra.sign(&draft.expect("the draft")).await;
+    let gid = crate::store_port::room_group_id(&c.group).expect("the room");
+    put_kept(&c.nodes.0, "one key's word", &by_first).await;
+    tick(60_000).await;
+    let keys = voice_keys(&c.nodes.0, &gid, &c.va).await;
+    assert_eq!(keys.len(), 2, "one of two: it has not landed");
+    assert_eq!(
+        heard(&c.alice),
+        (three.clone(), before),
+        "and nobody leaves"
+    );
+
+    // The second of two is the phone's own here; of three keys it could be any other.
+    let second = rk.sign(&further_voice(&by_first, &rk.pen).unwrap()).await;
+    put_kept(&c.nodes.0, "more than half", &second).await;
+    assert_eq!(
+        voice_keys(&c.nodes.0, &gid, &c.va).await,
+        std::slice::from_ref(&c.va)
+    );
+    for at in [61_000, 62_000, 70_000, 80_000, 100_000] {
+        tick(at).await;
+    }
+    let mut two = vec![c.va.clone(), c.vb.clone()];
+    two.sort();
+    let (members, after) = heard(&c.alice);
+    assert_eq!(members, two, "{:?}", c.alice.wire.counts());
+    assert!(after.is_some() && after != before, "a new key");
+    assert_eq!(heard(&c.bob), (two, after), "{:?}", c.bob.wire.counts());
+    let phone = c.phone.view.borrow();
+    assert_ne!(phone.state, CallGroupState::In);
+    let has = phone.seeds.iter().any(|s| Some(**s.seed) == after);
+    assert!(!has, "the phone has no key of what is said now");
 }
 
 /// Dave, admitted by Alice at the moment Bob was: her voice counts him in over the

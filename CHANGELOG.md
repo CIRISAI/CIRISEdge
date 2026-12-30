@@ -2,6 +2,144 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.11.0
+
+**Back up the store before the first start:** persist v63.9.0 changes it at the first open (V318 to V320), and 47.10.1
+and older do not open it after that.
+
+### Security
+- persist v63.8.0 and v63.9.0 have fixes for who is given a row's words and files, and for when a room's key is used
+  again. Their changelog has them.
+
+### Fixed
+- **Where a line does not carry every voice, no speaker is lost for the others** (#1271). What did not fit was
+  taken from whoever spoke last in the common beat of 20 ms: a listener had one voice at half for half a minute,
+  and the others whole. It is taken from the one of whom the most went lately, and first from the copies that a
+  source in reserve sends; a voice that arrives with gaps, over another full line, loses no more. Four voices over
+  one line, at thirty widths from 1.3 to 2.5 Mbit/s: the weakest of twelve directions has 93 % of its sounds on
+  average, against 84 %. New counter: `call_sound_spare`.
+- **A voice that comes over two full lines is heard** (#1271). What came more than 400 ms after the quickest sound
+  of late was thrown away as too old, and that measure moved only where every sound was late. With one in time now
+  and then it stayed, and only that one was heard: 6 of 150 in three seconds. It moves now where more than one in
+  five of a second's sounds was late. Four people over six narrow lines in 300 layouts: 47.10.1 loses somebody a
+  speaker in 59 of them, and this in none.
+- **Still open on narrow lines** (#1271). Where one of four passes on for the others over 3 Mbit/s, and a camera sends
+  on though it was told that there is room for the voice alone, one voice can be at half for a while, as before. And
+  over 5 Mbit/s with large pictures more of these are shown than in 47.10.1, and the slowest sounds take some 100 ms
+  longer.
+- **Two slow devices get into a call together** (CIRISServer#1121). Whoever opened a call lets the first who attends
+  in at once, over the mesh. Before, that one had to ask over the call's own link first, which takes long to come up
+  on a busy device. With others already in the call it is as it was. And who joins waits a minute to be let in,
+  whether a link of the call is up or not. Without one it was 20 s, and the others' Commit came after that.
+  `LET_IN_WITHIN` is a minute, and `LET_IN_AT_MOST` is gone. A host that knows that nobody is there ends the join
+  itself.
+- **What lets a device into a call does not stand behind the messages it missed.** Rows are judged one after the
+  other as they come, a device asked for up to 256 of a peer's in advance, and a room's or call's Commits, Welcomes
+  and key packages came in the last class, with the chat. A slow device that came back to many messages judged those
+  for minutes before it saw the Commit of a call that rang meanwhile. These rows are offered in the class of
+  membership now, which is asked for first. And of the last class no more are asked for in advance than take about a
+  second to judge, as the last ones went, two at least. A quick device asks for as many as before.
+- **Nor does it wait at the device that wrote it.** New rows are offered page by page in the order they landed, on a
+  device that is no seat by one session at a time, with a pause twice as long as the page took. On a slow one with
+  much to catch up on the Commit of a call was the last of such a page, some 25 s after it was written. What a
+  group's keys rest on is told to every session when it is written now, judged alone, and offered at once. And a
+  page has no more rows than the device decides in about half a second, eight at least: the session reads nothing of
+  what comes in while it decides one. Counter: `mesh_advertise_first`.
+- **Nor behind what a peer may not have.** After a change a session asks the store again about every row it withholds
+  from its peer, up to 1,024 of them, and did nothing else until it was through: on a slow device for seconds, with
+  a call's Commit and Welcome behind it. It asks about as many as it decides in half a second now, in turns with the
+  rest, and about memberships and keys first.
+- **Who comes over to a call while a device changes its network is reached.** A device that hears that somebody is in
+  another call asks for no link to them until they say on one that they have come over. A network change ended the
+  link they could have said it on, at one end only; the other end went on holding it for alive, and both waited until
+  somebody joined anew. After `network_changed()` a link is asked for again. Where the other end had dialled the old
+  one, it takes up to 15 s, the time in which two dials may have crossed.
+- **Whoever opened a call is not told that nobody is reached while the other is let in.** `CallEvent::Stranded` came
+  five seconds after the other attended, on slow devices long before they could be in, and a new call in its place
+  made it worse. While none of the others is in the call's group it comes after a minute, and from then on after five
+  seconds without a link as before.
+- **A node that reaches nobody does not ask without a pause.** Since 47.8.0 a quick try for a row's missing words
+  that found no link was due again at once, over and over: with an app in the background, or no network, one
+  processor core was busy with nothing. It waits its 3 and 15 seconds now, and rests while the node is quiet.
+- **What a peer holds is not offered to it over and over** (#1060). A session offers each row once, again after 30 s,
+  and then in passes. What the peer has offered itself on this link is left out of the repeats, and the store is not
+  asked about it. The first offer goes out all the same: it tells the peer that this node holds the row. Counter:
+  `mesh_advertise_peer_holds`.
+- **A call finds out in seconds that its direct path is gone** (#1276). Where a phone changes its network in the
+  middle of a call, the others dialled again over the dead path, and gave it up after fifteen seconds of silence.
+  A call's link on a direct path that hears nothing for 1.5 s, or closes, has the peer asked something on the link
+  between the two nodes now: what is not confirmed there ends the path, and the call goes on over the relay. In the
+  test net 1.5 to 2.5 s without sound, against 11 to 14 s. Counters: `mesh_media_path_asked`,
+  `mesh_media_dial_path_gone`. The device that changes its network says so itself: `network_changed()`.
+- **A proposal for a direct path that comes too early costs no minute** (#1240). On a slow device it can arrive before
+  the link is attributed there. It was refused for good; it is answered "not yet" now, and that device proposes
+  itself as soon as it knows whose link it is.
+- **Two who add each other have a direct path right after the second one did** (#1274). The first one's proposal
+  was refused, and the refusal held the link for a minute at both ends. A request that is not answered yes is
+  answered "not yet", for a no as for a wait, and whoever gave that answer proposes at once when its own turns. The
+  answer tells nobody whether they are blocked, and strangers who share a room ask no oftener than before.
+- **Whoever is slow to take a call's new key still hears the others** (#1278). Own sound stays at the key before
+  until everybody has the new one, for two seconds at the most. Where somebody was added it is five now; where
+  somebody was removed it stays at two.
+- **The next key of a call waits for no other room** (#1278): each room of a node is read to its end before the next
+  one, the one with the latest call first. For each Commit of a call the log says how long it was listed, how long
+  the round took and how long after the one before it began ("mls: a call's Commit is applied").
+- **A bulk link that comes or goes costs no walk** (#1060, #1093). The transport closed each bulk link nothing was
+  said on for a quarter of an hour, the node dialled it again at once, and both times every session with every peer
+  went back to the start of its feed: work that grew with the square of the peers. Only the session with that one
+  peer reads again now, and only where the link is not back within ten seconds. And something is said on a bulk link
+  every five minutes, so that it stays. Counters: `mesh_bulk_given_back`, `mesh_bulk_alive`.
+- **Two who add each other at once find each other on slow devices too** (#1281). Where both dial, the far end keeps
+  one of the two links. A contact code's dial that lost its own before the handshake was through was given up, and
+  nobody asked for the person any more: one run in sixteen on two busy cores. It goes on over the link that stands
+  now, or over the next that comes up. Counter: `mesh_code_dial_taken_over`.
+- **A request that nobody can answer says why** (#1279). The far end tells nothing of a proof it refuses. Now it logs
+  its reason and the kind of the request, and counts by kind, such as `mesh_request_bad_proof_person_rows`. A node
+  checks its own proof before it sends one, and warns when that does not hold (`mesh_request_own_proof_refused`).
+  A request for another node than the one on the link ends at once: `MeshError::OtherRecipient`,
+  `mesh_request_other_recipient`.
+- **A device taken out of a private room leaves its calls** (CIRISServer#1157). Once the row that ends its room key
+  has landed, the device's leaf goes and the others have a new key; Edge needed no change for it, and tests it on
+  real stores now. That row has to name what is held good of the device (persist's `trusted_through_of`): where it
+  names nothing, a call and a chat of the room have no key any more, until persist has a kernel from 0.16.0 on.
+- **A seat no longer says that its limit for strangers' rows is reached when a link has only closed** (#1283). Where
+  two nodes dial each other at once, one link closes, and what was queued on it is not taken; it comes again on the
+  other. That was counted as a full limit and logged as one. It has a name of its own now
+  (`mesh_stranger_rows_link_gone`), and with each row that is put back a counter says which part is full (#1280):
+  the node's room, a seat's half for new keys, the link's share, or the room for the peer's hello
+  (`mesh_stranger_rows_full_node`, `_new_keys`, `_link`, `_hello`).
+- **An app whose camera is off hears again that there is no limit**, where there was none before, after 30 s with
+  room. It was told 150 kbit/s for the rest of the call.
+
+### Changed
+- **persist v63.9.0, with all of v63.7.0 and v63.8.0, and Kernel 0.16.2.** A device whose branch of a room's keys
+  lost is started again once another person of the room followed the other one. What it costs to take in a message
+  on a slow device is a good fourth of what it was: who is in a room is read again only after a row that can change
+  it. A file that a room's moderator took down is given to nobody any more, small ones that ride in their row
+  included. The same large public file can be posted twice (CIRISPersist#1394). A call goes on where somebody's room
+  key ended and the row names nothing that is held good of it. **For hosts:** a community that has no moderator takes
+  nobody in or out until its members have chosen one, a chat of two that was founded without one included. persist's
+  changelog says what a host does about it.
+- **leviculum v0.36.0+ciris.5**, caught up with upstream. A call goes on while strangers flood a relay or the node
+  that is called, over UDP too, and whoever has no business with a node does not fill its table of links. What one
+  neighbour may send has a limit, and an address that floods a server is blocked for 10 minutes at first and an hour
+  at the most (`LayerCounters::address_blocked`; which one is told nowhere). Not behind a proxy where a host allows
+  any number of connections from one address. Phones, Apple silicon and ARM servers encrypt and hash with their
+  processor's own instructions. A relay that searches many paths is as fast as an idle one, a transfer ends only on
+  its receiver's word and does not come twice, and pictures on bulk streams come nearly as soon as the path can bring
+  them. With `+ciris.5` streams hold up beside a file and somebody else's upload. Edge has bulk streams at the
+  door (`LinkLayer::open_stream`), and its calls and files do not go over them yet, nor does it use the other new
+  handles.
+- **A question about a file's bytes names the row it is about**: `StorePort::has_blobs`, `may_offer_blob` and
+  `may_receive_blob` take it, and only that row answers. The same bytes can belong to files of two rows.
+- **CIRISVerify 27.4.0**: what an agent's further key signs is the agent's. It no longer brings `zbus` 3 along
+  (RUSTSEC-2026-0724).
+- **An agent that runs on two devices of its owner's is one agent on both** (CIRISAgent#840). What it keeps are
+  its own rows at `self`, sealed to its keys, and they go where its owner's own rows go: to the owner's nodes and
+  to nobody else. Edge needed no change for it. A node learns of the agent's second key with the row by which the
+  owner adds it, and that the key was taken out again the same way. Tested on three real nodes, one of them a
+  stranger's that is linked to both (`node_an_agent_keeps_the_same_in_both_places_it_runs_in`).
+
 ## 47.10.1
 
 ### Fixed

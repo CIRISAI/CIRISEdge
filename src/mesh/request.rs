@@ -374,6 +374,8 @@ pub struct RequestDoor {
     /// Requests replaced because the same key proved a new one on another
     /// link while theirs were not yet known closed, since last taken.
     stale_replaced: u64,
+    /// Why the last refused proof was refused, in the verifier's words.
+    refused_for: Option<&'static str>,
 }
 
 /// Charge one request to `key` in `window`. Returns false when the key is
@@ -500,6 +502,7 @@ impl RequestDoor {
             answered: HashMap::new(),
             replaced: Vec::new(),
             stale_replaced: 0,
+            refused_for: None,
         }
     }
 
@@ -608,7 +611,7 @@ impl RequestDoor {
         if let Some(refused) = gated() {
             return refused;
         }
-        let Some(sender_key_id) = verify_on_link(
+        let sender_key_id = match verify_on_link(
             verifier,
             request_id,
             *kind,
@@ -617,8 +620,12 @@ impl RequestDoor {
             payload,
             proof,
             transcripts,
-        ) else {
-            return silent(TOKEN_BAD_PROOF);
+        ) {
+            Ok(k) => k,
+            Err(why) => {
+                self.refused_for = Some(why);
+                return silent(TOKEN_BAD_PROOF);
+            }
         };
         let book = match lane {
             Some(k) => &mut self.lanes.get_mut(&k).expect("a lane").1,
@@ -779,7 +786,7 @@ impl RequestDoor {
             proof,
             transcripts,
         ) {
-            Some(k) if k == sender => {}
+            Ok(k) if k == sender => {}
             // A replay over another link's transcript, or a forgery: nothing.
             _ => return silent(TOKEN_DUPLICATE_ID),
         }
@@ -940,6 +947,11 @@ impl RequestDoor {
     /// never be sent, and whatever the host holds for them is released.
     pub fn take_replaced(&mut self) -> Vec<[u8; 16]> {
         std::mem::take(&mut self.replaced)
+    }
+
+    /// Why the last refused proof was refused, in the verifier's words, once.
+    pub fn take_refused_for(&mut self) -> Option<&'static str> {
+        self.refused_for.take()
     }
 
     /// How many of those were replaced by the same key's request on another
@@ -1203,8 +1215,8 @@ impl Default for PendingRequests {
 /// before a first-contact link was promoted (CC: the promotion rewrites the
 /// transcript hash, and the far end switches when it reads the promotion
 /// message, so a request it signed just before arrives under the old hash).
-/// Both name this one link, so no other link's proof verifies here. `None`
-/// when none verifies.
+/// Both name this one link, so no other link's proof verifies here. Where none
+/// verifies, why: the asker's key record can be at fault as well (#1279).
 #[allow(clippy::too_many_arguments)]
 fn verify_on_link(
     verifier: &dyn ProofVerifier,
@@ -1215,12 +1227,17 @@ fn verify_on_link(
     payload: &[u8],
     proof: &[u8],
     transcripts: &[[u8; 32]],
-) -> Option<String> {
+) -> Result<String, &'static str> {
     let body = join_body(key_record, payload);
-    transcripts.iter().take(2).find_map(|t| {
+    let mut why = "no_transcript";
+    for t in transcripts.iter().take(2) {
         let preimage = join_proof_preimage(request_id, kind, own_kid, &body, t);
-        verifier.verify(key_record, &preimage, proof).ok()
-    })
+        match verifier.verify(key_record, &preimage, proof) {
+            Ok(k) => return Ok(k),
+            Err(e) => why = e,
+        }
+    }
+    Err(why)
 }
 
 #[cfg(test)]

@@ -20,8 +20,8 @@ use super::*;
 pub(crate) struct Fixture {
     pub(crate) live: Live,
     pub(crate) pen: Pen,
-    group: String,
-    head: [u8; 32],
+    pub(crate) group: String,
+    pub(crate) head: [u8; 32],
 }
 
 /// A founded public room on a fresh real engine (for tests in other modules).
@@ -40,6 +40,23 @@ pub(crate) async fn file_row_in(r: &Fixture, bytes: &[u8]) -> (Vec<u8>, RowId) {
 /// private room's file (its row then names a private voice). `tag` makes the
 /// stream id. Returns the row, the stream id and the plan.
 pub(crate) async fn put_chunked_file(
+    store: &PersistStore,
+    pen: &Pen,
+    room: (&str, &[u8; 32]),
+    bytes: &[u8],
+    key: Option<&ciris_persist::ask::chunks::StreamKey>,
+    tag: &[u8],
+) -> (RowId, String, ciris_persist::ask::chunks::PlannedFile) {
+    let (row, stream_id, plan) = put_chunked_row(store, pen, room, bytes, key, tag).await;
+    store
+        .keep_planned(&row, &stream_id, &plan)
+        .await
+        .expect("the producer keeps its own file");
+    (row, stream_id, plan)
+}
+
+/// [`put_chunked_file`]'s row alone: nothing of the file is kept yet.
+pub(crate) async fn put_chunked_row(
     store: &PersistStore,
     pen: &Pen,
     (group, head): (&str, &[u8; 32]),
@@ -104,10 +121,6 @@ pub(crate) async fn put_chunked_file(
         ),
         "the file row is kept: {out:?}"
     );
-    store
-        .keep_planned(&row, &stream_id, &plan)
-        .await
-        .expect("the producer keeps its own file");
     (row, stream_id, plan)
 }
 
@@ -267,7 +280,7 @@ async fn store_port_live_blobs_a_public_inline_file_goes_in_and_out_through_the_
     assert!(s.plan_chunks(&row, 1, 8).await.unwrap().is_empty());
 
     // Not held yet.
-    assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![false]);
+    assert_eq!(s.has_blobs(&row, &[id]).await.unwrap(), vec![false]);
     assert_eq!(s.get_blob(&id).await.unwrap(), None);
 
     // Wrong bytes: the named refusal, nothing kept.
@@ -280,7 +293,7 @@ async fn store_port_live_blobs_a_public_inline_file_goes_in_and_out_through_the_
             retryable: false
         }]
     );
-    assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![false]);
+    assert_eq!(s.has_blobs(&row, &[id]).await.unwrap(), vec![false]);
 
     // Right bytes: stored, then already held.
     assert_eq!(
@@ -291,7 +304,7 @@ async fn store_port_live_blobs_a_public_inline_file_goes_in_and_out_through_the_
         s.adopt_blobs(&row, &[adopt(&bytes)]).await.unwrap(),
         vec![AdoptOutcome::AlreadyHeld]
     );
-    assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![true]);
+    assert_eq!(s.has_blobs(&row, &[id]).await.unwrap(), vec![true]);
     assert_eq!(&*s.get_blob(&id).await.unwrap().expect("held"), &bytes[..]);
 
     // A member of the room, and a stranger outside it.
@@ -428,7 +441,7 @@ async fn store_port_live_blobs_three_parts_assemble_to_the_same_bytes() {
     // through the port hands the parked bytes to the store at once, without
     // any read verb being asked for it.
     let (_st, row) = r.put_inline(&whole).await;
-    assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![true]);
+    assert_eq!(s.has_blobs(&row, &[id]).await.unwrap(), vec![true]);
     assert_eq!(&*s.get_blob(&id).await.unwrap().unwrap(), &whole[..]);
     assert_eq!(
         s.blob_plan(&row).await.unwrap(),
@@ -466,10 +479,11 @@ async fn store_port_live_blobs_a_row_admitted_elsewhere_keeps_the_parked_bytes_a
     )
     .unwrap();
     let st = s.engine.sign_blind_draft(&draft).await.unwrap();
-    assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![false]);
+    let (_, row) = s.id_of(&st).await.unwrap().expect("ids");
+    assert_eq!(s.has_blobs(&row, &[id]).await.unwrap(), vec![false]);
     s.engine.put_edition2_statement(&st, None).await.unwrap();
     assert_eq!(
-        s.has_blobs(&[id]).await.unwrap(),
+        s.has_blobs(&row, &[id]).await.unwrap(),
         vec![true],
         "held at admission, before any verb that carries the row"
     );
@@ -592,7 +606,7 @@ async fn store_port_live_blobs_a_withdrawn_file_is_kept_by_its_signer_and_cut_fo
     // signed the file, so its admitted withdraw cuts nothing here, and the
     // port's own cut says so too.
     assert_eq!(
-        s.has_blobs(&[id]).await.unwrap(),
+        s.has_blobs(&row, &[id]).await.unwrap(),
         vec![true],
         "the signer's own bytes stay when its withdraw is admitted"
     );
@@ -600,7 +614,7 @@ async fn store_port_live_blobs_a_withdrawn_file_is_kept_by_its_signer_and_cut_fo
         !s.cut_blob_if_withdrawn(&row).await.unwrap(),
         "the port cuts nothing for the file's own signer"
     );
-    assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![true]);
+    assert_eq!(s.has_blobs(&row, &[id]).await.unwrap(), vec![true]);
 
     // The same withdrawn file IS cut for any other node: the engine's cut
     // with another node's key takes the bytes. A real node whose key record
@@ -623,14 +637,10 @@ async fn store_port_live_blobs_a_withdrawn_file_is_kept_by_its_signer_and_cut_fo
     let cut = match s.engine.backend() {
         ciris_persist::engine::BackendDispatch::Sqlite(b) => {
             // Under the reported keys, as the port's own cut runs.
-            ciris_persist::ask::own_copy::with_device_keys(
+            Box::pin(ciris_persist::ask::own_copy::with_device_keys(
                 Some(std::collections::BTreeSet::new()),
-                Box::pin(ciris_persist::ask::blobs::cut_if_withdrawn(
-                    b.as_ref(),
-                    &row_engine(&row),
-                    &other,
-                )),
-            )
+                ciris_persist::ask::blobs::cut_if_withdrawn(b.as_ref(), &row_engine(&row), &other),
+            ))
             .await
             .expect("the cut")
         }
@@ -642,7 +652,7 @@ async fn store_port_live_blobs_a_withdrawn_file_is_kept_by_its_signer_and_cut_fo
         "a node that did not sign the file cuts its withdrawn bytes"
     );
     assert_eq!(
-        s.has_blobs(&[id]).await.unwrap(),
+        s.has_blobs(&row, &[id]).await.unwrap(),
         vec![false],
         "the withdrawn bytes are gone for another node"
     );
@@ -655,7 +665,7 @@ async fn store_port_live_blobs_a_withdrawn_file_is_kept_by_its_signer_and_cut_fo
     ));
 }
 
-fn row_engine(r: &RowId) -> ciris_persist::federation::edition2::names::RowId {
+pub(crate) fn row_engine(r: &RowId) -> ciris_persist::federation::edition2::names::RowId {
     ciris_persist::federation::edition2::names::RowId(r.0)
 }
 

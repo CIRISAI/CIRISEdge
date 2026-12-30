@@ -17,9 +17,9 @@
 //! is the key every slot of the state store is filed under
 //! (`mls/{group id hex}/…`).
 //!
-//! `call` is the 32 bytes of the host's [`CallId`]. That encoding is the one
-//! CC leaves open (part_2:1442, :1733) and edge proposes (Q-CC-1); the one
-//! place it is chosen is [`GroupRef::call_bytes`].
+//! `call` is the 32 bytes of the host's [`CallId`] as a byte string, as a call
+//! group's Commit states it (CC 2.6.1.11; CIRISConstitution#280). Only a public
+//! room's call body spells it as hex.
 
 use ciris_verify_core::edition2::room::{mls_call_group_id, mls_group_id};
 use openmls::group::GroupId;
@@ -59,8 +59,7 @@ impl GroupRef {
     }
 
     /// The bytes of the `call` input of a call group's id: the 32 bytes of the
-    /// call's id as a byte string. **Assumption behind Q-CC-1** (edge's open
-    /// encoding): if CC rules another member, this is the one line that moves.
+    /// call's id as a byte string (CC 2.6.1.11).
     #[must_use]
     pub fn call_bytes(call: &CallId) -> [u8; 32] {
         call.0

@@ -129,7 +129,7 @@ impl Sim {
                     cursor,
                     limit,
                 } => self.walk = Some((cursor, limit)),
-                Action::AskMayReceiveMany { items } => {
+                Action::AskMayReceiveMany { items, .. } => {
                     let answers = items
                         .iter()
                         .map(|(i, r)| {

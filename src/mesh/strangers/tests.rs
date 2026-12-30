@@ -249,14 +249,42 @@ async fn many_strangers_fill_one_bucket_and_it_empties_by_the_day() {
         n += u32::from(r.keeps(1, Some("stranger"), &row, Why::Offered).await);
     }
     assert_eq!(n, 10, "one link's share");
+    assert_eq!(r.rec.totals()[TOKEN_FULL_LINK], 40, "each says why");
     r.fill().await;
     assert_eq!(r.used(), 160);
     assert_eq!(r.store.b().held.len(), 160);
-    assert!(r.rec.totals()[TOKEN_FULL] >= 40);
-    assert!(!r.rec.totals().contains_key(TOKEN_OVER));
+    let t = r.rec.totals();
+    // The last link found no room at all.
+    assert!(t[TOKEN_FULL_NODE] >= 11, "{t:?}");
+    assert_eq!(t[TOKEN_FULL], t[TOKEN_FULL_LINK] + t[TOKEN_FULL_NODE]);
+    assert!(!t.contains_key(TOKEN_OVER));
     r.clock.advance(DAY);
     r.fill().await;
     assert_eq!(r.store.b().held.len(), 176, "one day's amount more");
+}
+
+/// A row that comes to its turn after its link has closed is not kept, and
+/// says nothing about the limit; on the peer's next link it is taken. Would
+/// catch a seat that tells its operator the limit is reached, with all its
+/// room, because two nodes dialled each other at once and one link went.
+#[tokio::test]
+async fn a_row_of_a_closed_link_is_not_a_full_bucket() {
+    let r = rig_with(&small());
+    let row = r.public("late");
+    let id = r.store.id_of(&row).await.unwrap().unwrap().0;
+    r.gate.link_up(LinkHandle(1), None);
+    r.gate.link_down(LinkHandle(1));
+    for peer in [None, Some("stranger")] {
+        assert!(!r.keeps(1, peer, &row, Why::Offered).await);
+    }
+    let t = r.rec.totals();
+    assert_eq!(t.get(TOKEN_LINK_GONE), Some(&2), "{t:?}");
+    assert_eq!(t.get(TOKEN_FULL), None, "{t:?}");
+    assert_eq!(r.used(), 0);
+    r.gate.link_up(LinkHandle(2), None);
+    let next = r.gate.for_link(LinkHandle(2), None);
+    assert!(!next.turned_away(&id).await, "it is asked for again");
+    assert!(r.keeps(2, None, &row, Why::Offered).await);
 }
 
 /// Property: a row already held, and one the store did not keep, cost nothing.
@@ -588,6 +616,12 @@ async fn a_seat_keeps_half_for_the_keys_it_knew_before_today() {
     assert_eq!(r.used(), 160, "half of the seat's bucket");
     let said = r.gate.lock().said_ms;
     assert!(said.is_some());
+    let t = r.rec.totals();
+    assert!(t[TOKEN_FULL_NEW_KEYS] >= 11, "{t:?}");
+    assert!(
+        !t.contains_key(TOKEN_FULL_NODE),
+        "there is room for the keys it knows"
+    );
     let day = i64::try_from(DAY).unwrap();
     {
         let mut b = r.store.b();

@@ -2471,8 +2471,8 @@ impl StorePort for PersistStore {
         self.holders_of_impl(row).await
     }
 
-    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
-        self.has_blobs_impl(ids).await
+    async fn has_blobs(&self, row: &RowId, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        self.has_blobs_impl(row, ids).await
     }
 
     async fn may_serve_blob(
@@ -3286,7 +3286,7 @@ impl StorePort for PersistStore {
     }
 
     async fn cut_blob_if_withdrawn(&self, row: &RowId) -> Result<bool, PortError> {
-        self.cut_blob_if_withdrawn_impl(row).await
+        Box::pin(self.cut_blob_if_withdrawn_impl(row)).await
     }
 
     async fn mls_node_kid(&self) -> Result<[u8; 32], PortError> {

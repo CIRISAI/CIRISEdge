@@ -768,6 +768,20 @@ pub enum OwnReceipt {
     ToHost(BlobId),
 }
 
+/// A row this node wrote that others wait for: what a group's keys rest on. A session
+/// offers it before all else.
+#[derive(Clone, Debug)]
+pub struct NewRow {
+    /// Its statement.
+    pub id: StatementId,
+    /// The row.
+    pub row: RowId,
+    /// Its family, and its encoded size: which of a peer's links it goes over.
+    pub family: Arc<str>,
+    /// In bytes.
+    pub size: usize,
+}
+
 /// One entry of the store's feed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FeedItem {
@@ -1896,12 +1910,14 @@ pub trait StorePort: Send + Sync + 'static {
         Err(PortError::Unavailable("holders_of not provided".to_owned()))
     }
 
-    /// Which of these blobs are held, in order. At most [`MAX_HAS_BLOBS`].
+    /// Which of these blobs of `row` are held for it, in order. At most
+    /// [`MAX_HAS_BLOBS`]. The row is part of the question: the same bytes can
+    /// belong to files of two rows, and be held for one of them alone.
     ///
     /// Waits on: persist's blob read set (none named yet). The default answers `Unavailable` (a wait), never a
     /// default answer.
-    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
-        let _ = (ids,);
+    async fn has_blobs(&self, row: &RowId, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        let _ = (row, ids);
         Err(PortError::Unavailable("has_blobs not provided".to_owned()))
     }
 

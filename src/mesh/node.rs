@@ -314,6 +314,9 @@ const ONION_FETCH_EVERY: Duration = Duration::from_secs(30);
 /// Accord items one link may have waiting for its worker (the window's own
 /// bound is smaller).
 const ACCORD_INTAKE_QUEUE: usize = 256;
+/// Count: an accord row came to its turn after its link had closed, and was not kept. The peer
+/// hands the set over again on its next link.
+const TOKEN_ACCORD_LINK_GONE: &str = "mesh_accord_link_gone";
 /// How often an accord item the store's door is waiting on is tried again.
 const ACCORD_RETRY: Duration = Duration::from_millis(500);
 /// How long after an accord row is taken the node's planes are told: the rest
@@ -331,13 +334,74 @@ const CALL_RETRY: Duration = Duration::from_secs(2);
 /// crossing (the handshake deadline).
 const CROSSING_WINDOW: Duration = Duration::from_secs(15);
 
-/// Signs a request's proof preimage with the node key.
+/// Signs a request's proof preimage with the node key. It may take its time (a hardware
+/// signer that waits for its user): the node calls it on a thread made for waiting
+/// (`signed_apart`), never on one that runs the node's tasks.
 pub trait RequestSigner: Send + Sync {
     /// Sign `preimage`.
     ///
     /// # Errors
     /// A stable lowercase token naming why the signer refused.
     fn sign(&self, preimage: &[u8]) -> Result<Vec<u8>, &'static str>;
+}
+
+/// The request `id` signed over `transcript`, on a thread of its own and under no lock. A
+/// signer that waits on a thread of the runtime takes with it what that thread was to do
+/// next, and no other thread may be left to run the clock: the whole node stood still until
+/// the signature was made (#1173).
+async fn signed_apart(
+    sh: &Shared,
+    id: [u8; 16],
+    kind: u32,
+    recipient_kid: [u8; 32],
+    payload: Vec<u8>,
+    transcript: [u8; 32],
+) -> Result<Frame, super::request::StartError> {
+    let (signer, record) = (Arc::clone(&sh.signer), Arc::clone(&sh.own_key_record));
+    let verifier = Arc::clone(&sh.verifier);
+    let made = tokio::task::spawn_blocking(move || {
+        let (own, mut doubt) = (Arc::clone(&record), None);
+        let frame = super::request::PendingRequests::signed_again(
+            id,
+            kind,
+            &recipient_kid,
+            record,
+            payload,
+            &transcript,
+            |pre| {
+                let proof = signer.sign(pre)?;
+                doubt = verifier.verify(&own, pre, &proof).err();
+                Ok(proof)
+            },
+        );
+        (frame, doubt)
+    });
+    let failed = Err(super::request::StartError::Sign("signer_failed"));
+    let (frame, doubt) = made.await.unwrap_or((failed, None));
+    if let Some(why) = doubt {
+        doubt_own_proof(sh, kind, why);
+    }
+    frame
+}
+
+/// Count: this node's own check refuses a proof this node has made.
+pub const TOKEN_OWN_PROOF: &str = "mesh_request_own_proof_refused";
+
+/// This node's own check refuses its proof, so every other will: the key record it sends
+/// along is not the one of its key, or not valid. The far end says nothing of it, and links
+/// come up all the same, for the handshake does not use that record (#1279). It is sent for
+/// all that: another version may know better.
+fn doubt_own_proof(sh: &Shared, kind: u32, why: &'static str) {
+    sh.rec.count(TOKEN_OWN_PROOF, Scope::Node);
+    let n = sh.own_proofs_refused.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!(
+            kind = format_args!("{kind:#x}"),
+            why,
+            count = n,
+            "mesh node: this node's own proof does not hold: nobody will answer what it asks"
+        );
+    }
 }
 
 /// A request the door admitted, as the host's handler sees it.
@@ -613,6 +677,10 @@ pub enum MeshError {
     /// No keyed link to the target came up in time.
     #[error("mesh node: no keyed link to the target")]
     NoLink,
+    /// The peer on the link to the target is not the recipient named: the far end would
+    /// refuse the proof, however often it is asked, and say nothing (#1279).
+    #[error("mesh node: the node there is not the recipient named")]
+    OtherRecipient,
     /// The request could not be built.
     #[error("mesh node: request refused: {0}")]
     Request(StartError),
@@ -661,6 +729,7 @@ impl MeshError {
             Self::EventsTaken => "mesh_node_events_taken",
             Self::Dial(e) => e.token(),
             Self::NoLink => "mesh_node_no_link",
+            Self::OtherRecipient => TOKEN_OTHER_RECIPIENT,
             Self::Request(_) => "mesh_node_request_refused",
             Self::SendFailed => "mesh_node_send_failed",
             Self::Timeout => "mesh_node_timeout",
@@ -786,10 +855,11 @@ struct LinkInfo {
     /// Where the far end's replication session was first heard on it (its
     /// policy kept the link), in [`Inner::link_order`].
     far_kept_at: Option<u64>,
-    /// The last request looked at on it was one of a peer this node refuses:
+    /// The last request looked at on it was one of this peer, which this node refuses, as
+    /// it was when last looked at (ms):
     /// what the request door answers by itself (`Busy`, an answer kept) is not
     /// sent either.
-    refused: bool,
+    refused: Option<(PeerRef, u64)>,
 }
 
 /// A person fetch for one (target, identity): under way, or done at a time.
@@ -959,11 +1029,13 @@ struct Shared {
     /// witness can take the session away at exactly that point.
     #[cfg(test)]
     offer_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
-    lane_tx: watch::Sender<u64>,
     /// Bumped when a peer newly says it carries replication on the bulk link.
     agreed_tx: watch::Sender<u64>,
     provisional: Mutex<HashMap<LinkHandle, PeerRef>>,
     planes: PlaneClaims,
+    /// How many proofs of others, and of its own, this node has refused.
+    proofs_refused: AtomicU64,
+    own_proofs_refused: AtomicU64,
     media: Mutex<MediaTable>,
     media_state: Mutex<MediaState>,
     /// The path to a peer moved: the media keeper looks now, not at its tick.
@@ -1333,6 +1405,11 @@ impl Mesh {
         if driver.rewants.is_none() {
             driver.rewants = Some(tokio::sync::broadcast::channel(REWANT_BACKLOG).0);
         }
+        if driver.first.is_none() {
+            driver.first = Some(tokio::sync::broadcast::channel(REWANT_BACKLOG).0);
+        }
+        #[cfg(feature = "rooms-mls")]
+        let first = driver.first.clone();
         if driver.finals.is_none() {
             driver.finals = Some(FinalBook::new(driver.replicate.max_given_up));
         }
@@ -1396,16 +1473,18 @@ impl Mesh {
         let mls = match (wire.room_state.clone(), wire.mls.take()) {
             (Some(state), Some(cfg)) => {
                 let count_rec = Arc::clone(&rec);
-                Some(Arc::new(
-                    MlsWire::open(
-                        Arc::clone(&store),
-                        state,
-                        cfg,
-                        Arc::new(move |t| count_rec.count(t, Scope::Node)),
-                    )
-                    .await
-                    .map_err(|e| MeshError::RoomsOpen(e.to_string()))?,
-                ))
+                let wire = MlsWire::open(
+                    Arc::clone(&store),
+                    state,
+                    cfg,
+                    Arc::new(move |t| count_rec.count(t, Scope::Node)),
+                )
+                .await
+                .map_err(|e| MeshError::RoomsOpen(e.to_string()))?;
+                if let Some(first) = first {
+                    wire.tell_rows(first);
+                }
+                Some(Arc::new(wire))
             }
             _ => None,
         };
@@ -1494,10 +1573,11 @@ impl Mesh {
             person_turns: Mutex::new(HashMap::new()),
             #[cfg(test)]
             offer_gate: Mutex::new(None),
-            lane_tx: watch::channel(0).0,
             agreed_tx: watch::channel(0).0,
             provisional: Mutex::new(HashMap::new()),
             planes: Arc::new(Mutex::new(HashMap::new())),
+            proofs_refused: AtomicU64::new(0),
+            own_proofs_refused: AtomicU64::new(0),
             media: Mutex::new(MediaTable::new()),
             media_state: Mutex::new(MediaState::default()),
             media_wake: tokio::sync::Notify::new(),
@@ -2084,10 +2164,13 @@ async fn dial_loop(
                         now_ms: sh.clock.now_ms(),
                     })
                 }
-                LinkNote::RawClosed { destination } => dialer.on(DialEvent::RawLinkClosed {
-                    destination,
-                    now_ms: sh.clock.now_ms(),
-                }),
+                LinkNote::RawClosed { destination } => {
+                    fold::dial_lost(&sh, destination);
+                    dialer.on(DialEvent::RawLinkClosed {
+                        destination,
+                        now_ms: sh.clock.now_ms(),
+                    })
+                }
             },
             () = tick_unless_quiet(&mut ticker, &quiet) => {
                 sh.rec.sweep();
@@ -3748,12 +3831,83 @@ fn media_path_moved(sh: &Arc<Shared>, link: LinkHandle, path: PathKind) {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if path == PathKind::Direct {
             st.direct.insert(link, dest);
-        } else {
-            st.direct.remove(&link);
+        } else if st.direct.remove(&link).is_some() && st.dialling.remove(&dest).is_some() {
+            // It went out over the path that is gone, and nobody hears it there: the next
+            // goes the way that is left, at once.
+            sh.rec.count(TOKEN_MEDIA_DIAL_PATH_GONE, Scope::Node);
         }
         st.moves.remove(&dest);
     }
     sh.media_wake.notify_one();
+}
+
+/// A call's link on a direct path has gone silent, and the peer was asked for life.
+pub const TOKEN_MEDIA_PATH_ASKED: &str = "mesh_media_path_asked";
+/// A call's dial was given up with the direct path it went out over.
+pub const TOKEN_MEDIA_DIAL_PATH_GONE: &str = "mesh_media_dial_path_gone";
+
+/// Say something on the link between the two nodes that the far end's transport confirms. A
+/// punched path that is gone shows by that in a second or two, and the link goes back to the
+/// relay; by silence alone it shows after fifteen (#1276). The frame says nothing: it is a
+/// `Miss` of no statement, which every version takes.
+fn ask_for_life(sh: &Shared, dest: [u8; 16]) {
+    let between: Vec<_> = sh
+        .lock()
+        .links
+        .values()
+        .filter(|i| {
+            i.plane == 0
+                && i.destination == Some(dest)
+                && matches!(i.state, LinkState::Attributed { .. })
+        })
+        .map(|i| i.out.clone())
+        .collect();
+    for out in between {
+        let _ = out.try_send(Frame::Miss {
+            ids: Vec::new(),
+            retry_after_ms: 0,
+        });
+    }
+    sh.rec.count(TOKEN_MEDIA_PATH_ASKED, Scope::Node);
+}
+
+/// How often a call's link is looked at for life.
+const MEDIA_HUSH_LOOK: Duration = Duration::from_millis(500);
+/// How long nothing comes in on one that travels a direct path until the peer is asked, and
+/// asked again.
+const MEDIA_HUSH: Duration = Duration::from_millis(1_500);
+
+/// Whether anything comes in on a call's link.
+struct Hush {
+    heard: u64,
+    since: tokio::time::Instant,
+    next: tokio::time::Instant,
+}
+
+impl Hush {
+    fn new() -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            heard: 0,
+            since: now,
+            next: now + MEDIA_HUSH_LOOK,
+        }
+    }
+
+    /// One look: whether it has been silent for so long that the peer is to be asked.
+    fn look(&mut self, port: Option<&MediaPort>) -> bool {
+        let now = tokio::time::Instant::now();
+        self.next = now + MEDIA_HUSH_LOOK;
+        let heard = port.map_or(0, |p| p.counters().delivered);
+        if heard != self.heard {
+            (self.heard, self.since) = (heard, now);
+        }
+        let ask = now.duration_since(self.since) >= MEDIA_HUSH;
+        if ask {
+            self.since = now;
+        }
+        ask
+    }
 }
 
 /// An identity link kept for a call to a peer that cannot open a media link.
@@ -3790,6 +3944,8 @@ struct MediaState {
     /// Peers that agreed to carry replication on a bulk link, by destination:
     /// the keeper holds a link to each (the lower destination dials).
     bulk_dests: std::collections::HashSet<[u8; 16]>,
+    /// When something was last said on the bulk link to each only to keep it.
+    bulk_said: HashMap<[u8; 16], tokio::time::Instant>,
     /// The identity links on a punched path, with their destination. That path
     /// is the link's own: it is gone when the link is.
     direct: HashMap<LinkHandle, [u8; 16]>,
@@ -4069,6 +4225,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
         let mut to_dial: Vec<([u8; 16], PeerRef, Option<crate::call::types::RoomRef>)> = Vec::new();
         let mut to_close: Vec<LinkHandle> = Vec::new();
         let mut to_bulk_dial: Vec<[u8; 16]> = Vec::new();
+        let mut to_keep: Vec<LinkHandle> = Vec::new();
         let mut to_move: Vec<[u8; 16]> = Vec::new();
         let mut learned: Vec<(LinkHandle, PathKind)> = Vec::new();
         {
@@ -4159,6 +4316,15 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 .collect();
             st.bulk_dests.retain(|d| live.contains(d));
             let bulk_dests = st.bulk_dests.clone();
+            st.bulk_said.retain(|d, _| bulk_dests.contains(d));
+            for d in &bulk_dests {
+                let Some(l) = table.link_to(d) else { continue };
+                let said = st.bulk_said.entry(*d).or_insert(now);
+                if now.duration_since(*said) >= BULK_ALIVE {
+                    *said = now;
+                    to_keep.push(l);
+                }
+            }
             let bulk_held = sh.life.bulk_held.load(Ordering::Acquire);
             for d in &bulk_dests {
                 if *d == own
@@ -4234,7 +4400,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(d, PLANE_MEDIA);
                 sh2.rec.count("mesh_media_dial_started", Scope::Node);
-                if dial_keyed(&sh2, d).await.is_err() {
+                if dial_keyed(&sh2, d).await.is_err() && still_dialling(&sh2, d, now) {
                     sh2.planes
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4287,7 +4453,7 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(d, PLANE_MEDIA);
                 sh2.rec.count("mesh_bulk_dial_started", Scope::Node);
-                if dial_keyed(&sh2, d).await.is_err() {
+                if dial_keyed(&sh2, d).await.is_err() && still_dialling(&sh2, d, now) {
                     sh2.planes
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4295,6 +4461,9 @@ async fn media_keeper(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                     media_dial_failed(&sh2, d);
                 }
             });
+        }
+        for l in to_keep {
+            keep_bulk_link(&sh, l);
         }
         for l in to_close {
             sh.rec.count("mesh_media_link_idle_closed", Scope::Link(l));
@@ -4907,6 +5076,7 @@ async fn probe_bulk(sh: Arc<Shared>, link: LinkHandle) {
             Ok((Status::Refused(name), _)) if name == BULK_REFUSED_SHAPED_ONLY => {
                 sh.bulk.forget(&peer);
                 sh.bulk.decline(&peer);
+                give_back_later(&sh, &peer);
                 sh.rec
                     .count(TOKEN_BULK_DECLINED_SHAPED_ONLY, Scope::Link(link));
                 return;
@@ -4914,6 +5084,7 @@ async fn probe_bulk(sh: Arc<Shared>, link: LinkHandle) {
             Ok((Status::Refused(name), _)) if name == NO_HANDLER => {
                 sh.bulk.forget(&peer);
                 sh.bulk.decline(&peer);
+                give_back_later(&sh, &peer);
                 sh.rec.count("mesh_bulk_declined", Scope::Link(link));
                 return;
             }
@@ -5043,6 +5214,16 @@ fn media_standing_wait(sh: &Arc<Shared>, dest: [u8; 16]) {
             .count("mesh_media_standing_wait_identity", Scope::Node);
         media_fallback_if_needed(sh, dest);
     }
+}
+
+/// Whether the dial to `dest` that began at `began` is the one that counts: not one that was
+/// given up for a newer one, whose end says nothing of the peer.
+fn still_dialling(sh: &Shared, dest: [u8; 16], began: tokio::time::Instant) -> bool {
+    let st = sh
+        .media_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    st.dialling.get(&dest).is_none_or(|t| *t == began)
 }
 
 /// A media dial failed, or its link closed before it was attributed. A peer
@@ -5340,7 +5521,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
             initiator,
             keyed_at: 0,
             far_kept_at: None,
-            refused: false,
+            refused: None,
         },
     );
     sh.bump_links();
@@ -5354,6 +5535,7 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
     let mut agreed_open = true;
     let mut moved_rx = sh.media_moved.subscribe();
     let mut leaving: Option<Leaving> = None;
+    let mut hush = Hush::new();
     let port = media.as_ref().map(|m| m.port.clone());
     let mut cur = current;
     loop {
@@ -5518,6 +5700,13 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
             () = Leaving::due(leaving.as_ref()) => {
                 leaving = leaving.take().and_then(|l| l.look(&sh, link, initiator, port.as_ref()));
             }
+            () = tokio::time::sleep_until(hush.next), if attributed && leaving.is_none() => {
+                if let (true, Some(d)) = (hush.look(port.as_ref()), destination) {
+                    if sh.layer.path_of(link, d) == PathKind::Direct {
+                        ask_for_life(&sh, d);
+                    }
+                }
+            }
             r = state.changed(), if state_open => {
                 if r.is_err() {
                     state_open = false;
@@ -5610,6 +5799,15 @@ async fn media_link_task(sh: Arc<Shared>, up: LinkUp) {
     if let Some(c) = sh.call.get() {
         c.on_link_closed(link);
     }
+    // The next one is dialled over the direct path again: is it still there?
+    let over = destination.filter(|d| {
+        let st = sh.media_state.lock();
+        let st = st.unwrap_or_else(std::sync::PoisonError::into_inner);
+        attributed && other.is_none() && st.is_direct(d)
+    });
+    if let Some(d) = over {
+        ask_for_life(&sh, d);
+    }
     // A dial this end made counts as failed when the link ended before it
     // was attributed, or soon after (a peer that refuses a bulk link at open
     // closes it once it is up) and no other media link to that peer took
@@ -5650,7 +5848,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         streams: link_streams,
         transcript,
         earlier_transcript,
-        closed,
+        mut closed,
         plane: _,
     } = up;
     // Handed to the link stream once, when the link is attributed; kept for
@@ -5709,7 +5907,7 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
                 initiator,
                 keyed_at,
                 far_kept_at: None,
-                refused: false,
+                refused: None,
             },
         );
     }
@@ -6062,7 +6260,13 @@ async fn link_task(sh: Arc<Shared>, up: LinkUp) {
         // Its punched path went with it, and with that a call's media link.
         sh.media_wake.notify_one();
     }
-    let reason = *closed.borrow();
+    // The session may have found the link gone before the layer said why: it says so, or
+    // ends, soon ([`super::peer::REASON_WAIT`]).
+    let said = tokio::time::timeout(
+        super::peer::REASON_WAIT * 2,
+        closed.wait_for(Option::is_some),
+    );
+    let reason = said.await.ok().and_then(|r| r.ok().and_then(|r| *r));
     if let Some(r) = reason {
         sh.rec.count(r.token(), sh.scope_of(link));
     }
@@ -6225,6 +6429,11 @@ fn spawn_session(
     // The identity session takes the ids a person fetch offers its peer. It
     // is known as running from here, before its task first runs.
     let offer_wake = (!bulk).then(|| sh.offers.session_up(&peer));
+    let lane_again = (sh.bulk_repl && !bulk).then(|| {
+        let again = sh.bulk.listen(&peer);
+        give_back_later(sh, &peer);
+        again
+    });
     // Counted from now, not from when the task first runs: a suspend that
     // lands between sees it.
     let counted = sh.life.gate.task(Task::Session);
@@ -6259,7 +6468,7 @@ fn spawn_session(
                 lane,
                 of: Arc::new(move |family, size| book.lane_of(&p, family, size)),
             });
-            dcfg.lane_changed = Some(sh2.lane_tx.subscribe());
+            dcfg.lane_changed = lane_again;
         }
         let (rec, host, scope) = (
             Arc::clone(&sh2.rec),
@@ -6409,16 +6618,59 @@ fn start_bulk_replication(
 ) -> mpsc::Sender<Frame> {
     let (tx, rx) = mpsc::channel::<Frame>(BULK_INBOUND);
     sh.bulk.set_up(peer, true);
-    sh.lane_tx.send_modify(|n| *n = n.wrapping_add(1));
     spawn_session(sh, link, peer.clone(), rx, frames_out, Lane::Bulk);
     tx
 }
 
-/// The bulk link to `peer` is gone: its statements fall back to the identity
-/// session, which reads the feed again from its start.
+/// The bulk link to `peer` is gone: what comes from now on is the identity session's, and
+/// what that has passed over too if the link stays away ([`BulkBook::give_back`]).
 fn bulk_link_gone(sh: &Arc<Shared>, peer: &PeerRef) {
     if sh.bulk.set_up(peer, false) {
-        sh.lane_tx.send_modify(|n| *n = n.wrapping_add(1));
+        give_back_later(sh, peer);
+    }
+}
+
+/// How long a bulk link that is gone may take to be back.
+const BULK_BACK_WITHIN: Duration = Duration::from_secs(10);
+/// Count: a bulk link stayed away, and the peer's identity session reads its feed again.
+pub const TOKEN_BULK_GIVEN_BACK: &str = "mesh_bulk_given_back";
+
+fn give_back_later(sh: &Arc<Shared>, peer: &PeerRef) {
+    let Some(gone) = sh.bulk.owed(peer) else {
+        return;
+    };
+    let (sh2, peer) = (Arc::clone(sh), peer.clone());
+    let mut shutdown = sh.shutdown_tx.subscribe();
+    sh.spawn(async move {
+        tokio::select! {
+            () = tokio::time::sleep(BULK_BACK_WITHIN) => {}
+            () = wait_true(&mut shutdown) => return,
+        }
+        if sh2.bulk.give_back(&peer, gone) {
+            sh2.rec.count(TOKEN_BULK_GIVEN_BACK, Scope::Peer(peer));
+        }
+    });
+}
+
+/// How often something is said on a bulk link. The transport closes a link nothing was said
+/// on for a quarter of an hour, at either end, and this one is dialled again at once.
+const BULK_ALIVE: Duration = Duration::from_mins(5);
+/// Count: something was said on a bulk link only to keep it.
+pub const TOKEN_BULK_ALIVE: &str = "mesh_bulk_alive";
+
+/// Say something on the bulk link `link` that means nothing ([`ask_for_life`]).
+fn keep_bulk_link(sh: &Shared, link: LinkHandle) {
+    let out = sh.lock().links.get(&link).and_then(|i| match &i.state {
+        // To an end that runs a bulk session there: another refuses the frame.
+        LinkState::Attributed { peer } if sh.bulk.is_up(peer) => Some(i.out.clone()),
+        _ => None,
+    });
+    let nothing = Frame::Miss {
+        ids: Vec::new(),
+        retry_after_ms: 0,
+    };
+    if out.is_some_and(|o| o.try_send(nothing).is_ok()) {
+        sh.rec.count(TOKEN_BULK_ALIVE, Scope::Link(link));
     }
 }
 
@@ -6544,20 +6796,20 @@ async fn accord_intake_unattributed(
                 from,
                 rows: vec![(row, bytes)],
             };
-            let (ans, extra) = super::peer::answer_query(
-                sh.store.as_ref(),
-                q,
-                sh.clock.wall_ms(),
-                Some(&sh.strangers.for_link(link, None)),
-            )
-            .await;
+            let gate = sh.strangers.for_link(link, None);
+            let at_ms = sh.clock.wall_ms();
+            let (ans, extra) =
+                super::peer::answer_query(sh.store.as_ref(), q, at_ms, Some(&gate)).await;
             for t in extra {
                 sh.rec.count(t, scope.clone());
             }
             if let super::peer::StoreAnswer::Applied { tokens } = ans {
                 waiting = tokens.contains(&"mesh_peer_apply_waiting");
                 *wrote |= tokens.contains(&"mesh_peer_apply_admitted");
-                if !waiting {
+                // The link closed first: its peer hands the set over again on the next.
+                if tokens.contains(&super::peer::TOKEN_APPLY_PUT_BACK) && gate.closed() {
+                    sh.rec.count(TOKEN_ACCORD_LINK_GONE, scope.clone());
+                } else if !waiting {
                     sh.rec.count(accord_row_outcome(&tokens), scope.clone());
                 }
                 for t in tokens {
@@ -6956,10 +7208,47 @@ fn link_transcripts(i: &LinkInfo) -> Option<Vec<[u8; 32]>> {
 /// link: an asker that restarted while its old link was not yet known closed.
 const TOKEN_KEY_PENDING_STALE_REPLACED: &str = "mesh_request_key_pending_stale_replaced";
 
+/// Count: a request was not sent, for the peer on the link is not the recipient named.
+pub const TOKEN_OTHER_RECIPIENT: &str = "mesh_request_other_recipient";
+
+/// Whether `link` is attributed to another than `named`: counted, and logged with the kind.
+fn other_recipient(sh: &Shared, link: LinkHandle, named: &[u8; 32], kind: u32) -> bool {
+    let peer = sh.lock().links.get(&link).and_then(|i| match &i.state {
+        LinkState::Attributed { peer } => Some(peer.clone()),
+        _ => None,
+    });
+    let Some(there) = peer.as_ref().and_then(thumbprint_of).filter(|t| t != named) else {
+        return false;
+    };
+    sh.rec.count(TOKEN_OTHER_RECIPIENT, sh.scope_of(link));
+    tracing::info!(
+        kind = format_args!("{kind:#x}"),
+        named = %hex::encode(&named[..4]),
+        there = %hex::encode(&there[..4]),
+        "mesh node: a request was not sent: the node there is not the recipient named"
+    );
+    true
+}
+
+/// The count of a refused proof by the kind of the request, for the refusal does not say it.
+const fn bad_proof_of(kind: u32) -> &'static str {
+    match kind {
+        JOIN_REQUEST_KIND => "mesh_request_bad_proof_join",
+        BULK_STATEMENT_KIND => "mesh_request_bad_proof_bulk",
+        super::owner_rows::OWNER_ROWS_KIND => "mesh_request_bad_proof_owner_rows",
+        super::person_rows::PERSON_ROWS_KIND => "mesh_request_bad_proof_person_rows",
+        super::device_list::DEVICE_LIST_KIND | super::device_list::DEVICE_LIST_NOTICE_KIND => {
+            "mesh_request_bad_proof_device_list"
+        }
+        _ => "mesh_request_bad_proof_other",
+    }
+}
+
 #[allow(clippy::too_many_lines)] // the door's one decision, answered arm by arm
 fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, frame: &Frame) {
     let now = sh.clock.now_ms();
     let attributed = peer.is_some();
+    let by = peer.clone();
     let verdict = sh.rec.verdict_for(link, peer.as_ref(), attributed);
     let decision = {
         let mut g = sh.lock();
@@ -6980,13 +7269,19 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
             &*sh.verifier,
         );
         let stale = g.door.take_stale_replaced() > 0;
-        (d, g.door.take_replaced(), stale)
+        let why = g.door.take_refused_for();
+        (d, g.door.take_replaced(), stale, why)
     };
-    let (decision, replaced, stale) = decision;
+    let (decision, replaced, stale, why) = decision;
     withdraw_replaced(sh, link, replaced, stale);
     let bulk = matches!(frame, Frame::Request { kind, .. } if *kind == BULK_STATEMENT_KIND);
     // A peer this node refuses hears nothing (`request_of_refused`).
-    let silent = !bulk && sh.lock().links.get(&link).is_some_and(|i| i.refused);
+    let silent = !bulk
+        && sh
+            .lock()
+            .links
+            .get(&link)
+            .is_some_and(|i| i.refused.is_some());
     match decision {
         RequestDecision::Refused { token, respond } => {
             // The first request from a key the door has not admitted yet waits
@@ -7002,9 +7297,29 @@ fn handle_request(sh: &Arc<Shared>, link: LinkHandle, peer: Option<PeerRef>, fra
                     .count(streams::TOKEN_STATEMENT_KEY_PENDING, sh.scope_of(link));
             } else {
                 sh.rec.refused(token, sh.scope_of(link));
+                if token == super::request::TOKEN_BAD_PROOF {
+                    let kind = match frame {
+                        Frame::Request { kind, .. } => *kind,
+                        _ => 0,
+                    };
+                    sh.rec.count(bad_proof_of(kind), sh.scope_of(link));
+                    let n = sh.proofs_refused.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::info!(
+                            link = link.0,
+                            peer = %by.as_ref().map(device_list::short).unwrap_or_default(),
+                            kind = format_args!("{kind:#x}"),
+                            why = why.unwrap_or("-"),
+                            count = n,
+                            "mesh node: the proof of a request is refused"
+                        );
+                    }
+                }
             }
-            if let Some(f) = respond.filter(|_| !silent) {
-                send_on(sh, link, f);
+            match respond {
+                Some(f) if silent => tell_unless_refused(sh, link, f),
+                Some(f) => send_on(sh, link, f),
+                None => {}
             }
         }
         RequestDecision::AnswerAgain { .. } if silent => {
@@ -7168,21 +7483,60 @@ async fn refuses(sh: &Shared, peer: &PeerRef) -> bool {
 /// request on it is found to be nobody's this node refuses.
 async fn request_of_refused(sh: &Shared, req: &IncomingRequest) -> bool {
     let signer = PeerRef::new(&req.sender_key_id);
-    let refused = refuses(sh, &signer).await
-        || match &req.peer {
-            Some(p) if *p != signer => refuses(sh, p).await,
-            _ => false,
-        };
+    let refused = if refuses(sh, &signer).await {
+        Some(signer)
+    } else {
+        match &req.peer {
+            Some(p) if *p != signer && refuses(sh, p).await => Some(p.clone()),
+            _ => None,
+        }
+    };
+    let (is, now) = (refused.is_some(), sh.clock.now_ms());
     let mut g = sh.lock();
     if let Some(i) = g.links.get_mut(&req.link) {
-        i.refused = refused;
+        i.refused = refused.map(|who| (who, now));
     }
-    if refused {
+    if is {
         g.door.release(&req.request_id);
         drop(g);
         sh.rec.count(TOKEN_REQUEST_REFUSED_PEER, Scope::Node);
     }
-    refused
+    is
+}
+
+/// So often at most (ms) it is looked again whether a peer is still refused: each time
+/// reads the store, and it is they who say how often they ask.
+const REFUSED_LOOK_AGAIN_MS: u64 = 5_000;
+
+/// The door turned a request away on a link that a refused peer asked on when it was last
+/// looked at. It is looked at again: the owner may have taken the block back since, and a
+/// request that never gets to a handler would not find out. Only then the far end is told
+/// (#1269).
+fn tell_unless_refused(sh: &Arc<Shared>, link: LinkHandle, f: Frame) {
+    let now = sh.clock.now_ms();
+    let who = {
+        let mut g = sh.lock();
+        let noted = g.links.get_mut(&link).and_then(|i| i.refused.as_mut());
+        let due = noted.filter(|(_, at)| now.saturating_sub(*at) >= REFUSED_LOOK_AGAIN_MS);
+        let Some((who, at)) = due else { return };
+        *at = now;
+        who.clone()
+    };
+    let sh2 = Arc::clone(sh);
+    sh.spawn(async move {
+        if refuses(&sh2, &who).await {
+            return;
+        }
+        // Unless another was refused meanwhile.
+        let cleared = {
+            let mut g = sh2.lock();
+            let i = g.links.get_mut(&link);
+            i.and_then(|i| i.refused.take_if(|(w, _)| *w == who))
+        };
+        if cleared.is_some() {
+            send_on(&sh2, link, f);
+        }
+    });
 }
 
 /// Hand a delivered request to its handler, and answer it.
@@ -7695,22 +8049,19 @@ impl MeshHandle {
                         .map_err(|_| MeshError::Shutdown)?;
                 }
             };
+        if other_recipient(sh, sent_on, recipient_kid, kind) {
+            return Err(MeshError::OtherRecipient);
+        }
         let mut id = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut id);
         let now = sh.clock.now_ms();
         let (tx, rx) = oneshot::channel();
-        // Signed under no lock: a hardware signer may take its time, and the
-        // node does not wait on it.
-        let frame = super::request::PendingRequests::signed_again(
-            id,
-            kind,
-            recipient_kid,
-            Arc::clone(&sh.own_key_record),
-            payload.clone(),
-            &transcript,
-            |pre| sh.signer.sign(pre),
-        )
-        .map_err(MeshError::Request)?;
+        // A hardware signer may take its time, and the node does not wait on it.
+        let made = signed_apart(sh, id, kind, *recipient_kid, payload.clone(), transcript);
+        let frame = tokio::time::timeout_at(deadline, made)
+            .await
+            .map_err(|_| MeshError::Timeout)?
+            .map_err(MeshError::Request)?;
         let peer_now = sh.lock().links.get(&sent_on).and_then(|i| match &i.state {
             LinkState::Attributed { peer } => Some(peer.clone()),
             _ => None,
@@ -7759,7 +8110,7 @@ impl MeshHandle {
                     Ok(Err(_)) => break Err(MeshError::Shutdown),
                     Err(_) if next >= deadline => break Err(MeshError::Timeout),
                     Err(_) => {
-                        fold::ask_again(sh, id).await;
+                        let _ = tokio::time::timeout_at(deadline, fold::ask_again(sh, id)).await;
                         gap = (gap * 2).min(Duration::from_millis(fold::ASK_AGAIN_MAX_MS));
                     }
                 }

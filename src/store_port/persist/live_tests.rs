@@ -39,7 +39,7 @@ async fn open(seed_byte: u8) -> Live {
     }
 }
 
-async fn whole_feed(store: &PersistStore, limit: usize) -> Vec<FeedItem> {
+pub(super) async fn whole_feed(store: &PersistStore, limit: usize) -> Vec<FeedItem> {
     let mut out = Vec::new();
     let mut cur = None;
     loop {
@@ -503,13 +503,13 @@ pub(crate) async fn open_composite_pub(seed_byte: u8) -> (Live, Arc<LocalSigner>
     open_composite(seed_byte).await
 }
 
-async fn open_composite(seed_byte: u8) -> (Live, Arc<LocalSigner>) {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let seed = dir.path().join("seed.bin");
-    let pqc = dir.path().join("pqc.bin");
+/// The composite signer of `seed_byte`, its seed files in `dir`.
+fn composite_signer(dir: &tempfile::TempDir, seed_byte: u8) -> Arc<LocalSigner> {
+    let seed = dir.path().join(format!("seed-{seed_byte}.bin"));
+    let pqc = dir.path().join(format!("pqc-{seed_byte}.bin"));
     std::fs::write(&seed, [seed_byte; 32]).unwrap();
     std::fs::write(&pqc, [seed_byte.wrapping_add(100); 32]).unwrap();
-    let signer = Arc::new(
+    Arc::new(
         LocalSigner::from_config(&LocalSignerConfig {
             key_id: format!("live-composite-{seed_byte}"),
             key_path: seed,
@@ -517,7 +517,12 @@ async fn open_composite(seed_byte: u8) -> (Live, Arc<LocalSigner>) {
             pqc_key_path: Some(pqc),
         })
         .expect("composite signer"),
-    );
+    )
+}
+
+async fn open_composite(seed_byte: u8) -> (Live, Arc<LocalSigner>) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let signer = composite_signer(&dir, seed_byte);
     let dsn = format!("sqlite:///{}", dir.path().join("store.db").display());
     let engine = Engine::with_signer(signer.clone(), &dsn)
         .await
@@ -1166,6 +1171,65 @@ pub(super) async fn real_node_as(seed_byte: u8, identity_type: &str) -> RealNode
     real_node_on(live, signer, seed_byte, identity_type).await
 }
 
+/// [`real_node`] with an agent on it, as a host that runs one has it: the
+/// store is opened by the agent's key, of `agent_byte`, and the mesh runs on the
+/// node's own engine over that store. The engine given back signs as the agent,
+/// whose key record it holds.
+pub(super) async fn real_node_with_an_agent(
+    agent_byte: u8,
+    node_byte: u8,
+) -> (RealNode, Arc<Engine>) {
+    let (live, _) = open_composite(agent_byte).await;
+    let agent = Arc::clone(&live.store.engine);
+    agent
+        .register_self_federation_key("agent", None, None)
+        .await
+        .expect("the agent's key record");
+    (node_beside(live, node_byte).await, agent)
+}
+
+/// [`real_node`] on a further device of `person`, as an app has it: the store is opened by
+/// the device's key, of `device_byte`, and the mesh runs on a node beside it. With it the
+/// device's engine and its key record, which names the person and is not held yet.
+pub(super) async fn real_node_with_a_device(
+    device_byte: u8,
+    node_byte: u8,
+    person: &str,
+) -> (RealNode, Arc<Engine>, Vec<u8>) {
+    use ciris_persist::ask::produce::{key_record, KeyRecord};
+    use ciris_persist::federation::edition2::produce::composite_public_key;
+    let (live, signer) = open_composite(device_byte).await;
+    let device = Arc::clone(&live.store.engine);
+    let key = composite_public_key(&signer).await.expect("the key");
+    let record = key_record(&KeyRecord {
+        key: &key,
+        identity_types: &["user"],
+        asserted_at_ms: now_ms(),
+        valid_until_ms: None,
+        evidence: None,
+        room: None,
+        issuer: Some(person),
+    });
+    let record = device.sign_draft(&record.expect("a key record")).await;
+    let node = node_beside(live, node_byte).await;
+    (node, device, record.expect("the device signs"))
+}
+
+/// A node of its own key over the store of `live`.
+async fn node_beside(live: Live, node_byte: u8) -> RealNode {
+    let signer = composite_signer(&live.dir, node_byte);
+    let node = live
+        .store
+        .engine
+        .try_split_node_engine(signer.clone())
+        .expect("the node's engine over the same store");
+    let live = Live {
+        store: PersistStore::new(Arc::new(node)),
+        dir: live.dir,
+    };
+    real_node_on(live, signer, node_byte, "node").await
+}
+
 /// [`real_node`] on an engine already opened (the key record and the route row
 /// are made by the engine's own producers).
 async fn real_node_on(
@@ -1314,6 +1378,7 @@ pub(super) fn mesh_config(
             offers: None,
             pulse: None,
             rewants: None,
+            first: None,
             finals: None,
             strangers: None,
             replicate: ReplicateConfig {
@@ -1440,6 +1505,22 @@ async fn exchange_between(
     .await;
 }
 
+/// The accord set `n` serves, with only the bundles its setting lets go.
+async fn served_to_all(
+    n: &RealNode,
+    bundles: crate::mesh::accord::AccordBundles,
+) -> crate::store_port::AccordSet {
+    use crate::mesh::accord::AccordBundles;
+    let mut served = n.store.accord_set(64, 262_144).await.unwrap();
+    let first = served.items.iter().find_map(|i| i.object_id);
+    served.items.retain(|i| match (i.object_id, bundles) {
+        (None, _) | (Some(_), AccordBundles::All) => true,
+        (Some(o), AccordBundles::FirstOnly) => Some(o) == first,
+        (Some(_), AccordBundles::None) => false,
+    });
+    served
+}
+
 /// [`exchange_between`] with both nodes sending the bundles `bundles` allows.
 #[allow(clippy::too_many_lines)] // one witness, read top to bottom
 async fn exchange_between_with(
@@ -1504,7 +1585,7 @@ async fn exchange_between_with(
     // applied can be one bundle twice.
     for (at_node, other) in [(a, b), (b, a)] {
         for _ in 0..400 {
-            let served = lets_go(other, bundles).await;
+            let served = served_to_all(other, bundles).await;
             if holds_and_serves(&at_node.store, &served).await {
                 break;
             }
@@ -1527,7 +1608,7 @@ async fn exchange_between_with(
     // statements), read through the adapter by statement id. The store is the
     // truth; the counters below say how it got there.
     for (at_node, other, who) in [(a, b, "a"), (b, a, "b")] {
-        let served = lets_go(other, bundles).await;
+        let served = served_to_all(other, bundles).await;
         assert!(!served.items.is_empty(), "the other serves an accord set");
         assert!(
             served.items.iter().any(|i| i.object_id.is_some()),
@@ -2022,23 +2103,6 @@ async fn node_a_lost_link_between_two_real_nodes_is_dialled_again_on_the_route_r
     mb.shutdown(Duration::from_secs(2)).await;
 }
 
-/// What `other`'s store serves of its accord set to a peer under the sender's
-/// setting `bundles`: only the bundles that setting lets go are to be held.
-async fn lets_go(
-    other: &RealNode,
-    bundles: crate::mesh::accord::AccordBundles,
-) -> crate::store_port::AccordSet {
-    use crate::mesh::accord::AccordBundles;
-    let mut served = other.store.accord_set(64, 262_144).await.unwrap();
-    let first = served.items.iter().find_map(|i| i.object_id);
-    served.items.retain(|i| match (i.object_id, bundles) {
-        (None, _) | (Some(_), AccordBundles::All) => true,
-        (Some(o), AccordBundles::FirstOnly) => Some(o) == first,
-        (Some(_), AccordBundles::None) => false,
-    });
-    served
-}
-
 /// Whether `at` holds every statement of `served`, and itself serves each
 /// bundle statement among them (a bundle held and not yet counted is not
 /// served). What [`holds_what_is_served`] then asserts, as a question.
@@ -2217,16 +2281,17 @@ async fn node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_me
 /// A node that has founded a public room (a `group:roster` row), with the
 /// room's id and the founding row's id.
 pub(crate) async fn founded_room(seed_byte: u8) -> (Live, Arc<LocalSigner>, String, EngineRow) {
+    Box::pin(founded_room_inner(seed_byte)).await
+}
+
+async fn founded_room_inner(seed_byte: u8) -> (Live, Arc<LocalSigner>, String, EngineRow) {
     use ciris_persist::federation::edition2::group::CommunityFounding;
     use ciris_persist::federation::edition2::ingest::StatementOutcome;
     use ciris_persist::federation::types::{identity_type, CommunityMember};
-    let (live, signer) = open_composite(seed_byte).await;
-    let node = live
-        .store
-        .engine
-        .register_self_federation_key(identity_type::PRIMITIVE, None, None)
-        .await
-        .expect("key record");
+    let (live, signer) = Box::pin(open_composite(seed_byte)).await;
+    let engine = &live.store.engine;
+    let node = engine.register_self_federation_key(identity_type::PRIMITIVE, None, None);
+    let node = Box::pin(node).await.expect("key record");
     // Never backdated: the founding's instant must be covered by the node's
     // key record, which `register_self_federation_key` writes at now. A
     // founding dated before its signer's key record waits on a covering

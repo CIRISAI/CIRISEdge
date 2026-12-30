@@ -48,6 +48,7 @@ use super::port::{
 };
 use super::recv::{FrameQueue, LinkRx};
 use super::send::MediaFrame;
+use super::thin::{Goes, Signs};
 use super::types::{CallId, Class, LayerPolicy, MemberIx, ReceivedFrame, StreamId};
 use crate::mesh::budget::{LineReading, LINE_FULL_MS};
 use crate::mesh::pace::{Spread, VIDEO_FRESH_MS};
@@ -275,6 +276,7 @@ enum Cmd {
     Roster(Roster),
     Attendees(Vec<PeerRef>),
     GroupMoved,
+    Coming(bool),
     Released(PaceUnit),
     Reach(oneshot::Sender<Vec<PeerRef>>),
     Estimate {
@@ -434,6 +436,7 @@ impl Call {
             out_links: HashMap::new(),
             picture_links: HashMap::new(),
             held: HashMap::new(),
+            signs: Signs::default(),
             left: VecDeque::new(),
             between: VecDeque::new(),
             links: HashMap::new(),
@@ -539,6 +542,12 @@ impl Call {
     /// The call group changed.
     pub fn group_moved(&self) -> Result<(), CallError> {
         self.send(Cmd::GroupMoved)
+    }
+
+    /// Of the others who attend nobody has had a link in the call yet (`true`), or somebody
+    /// has.
+    pub fn coming(&self, coming: bool) -> Result<(), CallError> {
+        self.send(Cmd::Coming(coming))
     }
 
     /// The room's roster changed.
@@ -875,6 +884,8 @@ pub struct CallDriver {
     picture_links: HashMap<LinkId, SharedPictureOut>,
     /// Pieces of pictures that wait for room on their link.
     held: HashMap<LinkId, Held>,
+    /// Signs of life of the voices sent in reserve.
+    signs: Signs,
     /// Links that are gone, and whose they were: units still come for them.
     left: VecDeque<(LinkId, MemberIx)>,
     /// Units for members between two links.
@@ -1427,6 +1438,7 @@ impl CallDriver {
             }
             Cmd::Attendees(a) => self.step(CoreIn::Attendees(a)),
             Cmd::GroupMoved => self.step(CoreIn::GroupMoved),
+            Cmd::Coming(coming) => self.step(CoreIn::Coming(coming)),
             Cmd::Released(unit) => self.on_released(unit),
             Cmd::Reach(reply) => {
                 let _ = reply.send(self.core.linked());
@@ -1488,13 +1500,23 @@ impl CallDriver {
         // Where not even the sound fits, one that goes over is left out. In a queue it
         // would be late, and make all that come after it late too.
         if unit.class == Class::Audio {
-            let hop = self.out_links.get(&unit.link).map(|(hop, _)| hop);
-            if hop.is_some_and(|hop| !hop.room_for_sound(now)) {
-                // The tree is not told: it takes a drop for an uplink that has promised
-                // too much, and throws out whole listeners, who then hear nothing of
-                // this speaker to the end of the call. All a little thinner is better.
-                self.shared.bump("call_sound_over");
-                return;
+            // A chunk's header starts with its stream.
+            let of = unit.bytes.first_chunk().copied().map(StreamId);
+            let spare = of.is_some_and(|s| self.core.in_reserve(s, m));
+            let hop = self.out_links.get_mut(&unit.link).map(|(hop, _)| hop);
+            let goes = hop.zip(of).map(|(hop, of)| hop.sound(now, of, spare));
+            if let (true, Some(of), Some(goes)) = (spare, of, goes) {
+                for sign in self.signs.next(now, of, &unit, goes) {
+                    self.hand_over(now, &sign);
+                }
+            }
+            // The tree is not told: it takes a drop for an uplink that has promised
+            // too much, and throws out whole listeners, who then hear nothing of
+            // this speaker to the end of the call. All a little thinner is better.
+            match goes {
+                Some(Goes::Over) => return self.shared.bump("call_sound_over"),
+                Some(Goes::Spare | Goes::Sign) => return self.shared.bump("call_sound_spare"),
+                Some(Goes::Out) | None => {}
             }
         }
         // Only so much of a picture is on the way as the line takes: what is with the

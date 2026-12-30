@@ -143,7 +143,7 @@ use crate::call::api::{
 use crate::call::auth::{BindingSigner, CodecMap, Framing, MemberAnswer, StreamKind};
 use crate::call::core::{
     CallEvent, CallStart, CallSummary, CoreError, FirstSound, LegMs, LegPath, LegStats, Roster,
-    StreamStats,
+    RosterMember, StreamStats,
 };
 use crate::call::group::{
     CallGroupError, CallGroupState, CallGroupView, CallGroups, CallReach, CallSaid,
@@ -193,15 +193,15 @@ pub const UPLINK_STALL_LEGS: usize = 2;
 pub const LEG_GAUGE_TICKS: u64 = 4;
 
 /// How long a join waits to be let into the call group before it ends with
-/// [`token::NOT_LET_IN`], from its start or from when a member was last reached,
-/// whichever is later. Nobody in the call is reachable, or nobody can add
-/// this device; the host may open a new call.
-pub const LET_IN_WITHIN: Duration = Duration::from_secs(20);
-/// The longest a join waits while a member is reached. It was asked, and asked
-/// again; in a large room, or where the first in turn is gone, its Commit can
-/// take longer than [`LET_IN_WITHIN`], and the joiner gave up a second before
-/// it came (CIRISServer#1121).
-pub const LET_IN_AT_MOST: Duration = Duration::from_mins(1);
+/// [`token::NOT_LET_IN`]. Nobody in the call is reachable, or nobody can add this
+/// device; the host may open a new call, and one that knows sooner that nobody is
+/// there ends the join itself.
+///
+/// The same whether a member is reached or not: the Commit and the Welcome come over
+/// the mesh, also while the call's own link is dialled, and a busy device takes half a
+/// minute to make them. It was 20 s without a link, and the joiner gave up a second
+/// before they came (CIRISServer#1121).
+pub const LET_IN_WITHIN: Duration = Duration::from_mins(1);
 /// How often a node that holds no leaf asks again to be let in, and how soon a
 /// hello a busy link did not take is tried again.
 pub const ASK_AGAIN_EVERY: Duration = Duration::from_secs(2);
@@ -210,6 +210,10 @@ const HELLO_RETRY: Duration = Duration::from_millis(250);
 /// said it opens the new one. After a removal it counts from when the removal
 /// was first held, and then nothing more is sealed at the old epoch.
 pub const OLD_EPOCH_FOR: Duration = Duration::from_secs(2);
+/// The same where nobody is removed: whoever opens the old one is still in the call. One who
+/// comes in hears the others that much later where somebody is slow, and nobody loses them in
+/// the middle of a conversation (#1278).
+pub const ADDED_EPOCH_FOR: Duration = Duration::from_secs(5);
 /// Control messages kept per link between the peer's hello and the leg coming up
 /// here: the peer may have brought its end up first.
 const EARLY_FRAMES: usize = 32;
@@ -889,9 +893,6 @@ struct Gate {
     announce: bool,
     /// When the host's join was accepted.
     joined: Instant,
-    /// When a member of the call was last reached, while this device waits to be
-    /// let in.
-    member_at: Option<Instant>,
     first: Arc<Mutex<FirstSound>>,
     /// What was last said of who is reached.
     reach: Option<CallReach>,
@@ -899,8 +900,12 @@ struct Gate {
     met: HashSet<Arc<str>>,
     /// Members in another call: no link is asked for.
     other_call: HashSet<PeerRef>,
-    /// Attendees whose KeyPackage was asked about.
+    /// Attendees whose KeyPackage was asked about, and who were let in at once where
+    /// this device is the only one that can.
     looked: HashSet<PeerRef>,
+    /// What the call was last told: whether of the others who attend nobody has had a
+    /// link in it yet.
+    coming: Option<bool>,
     /// The host was told that the group went on without this device.
     told_went_on: bool,
 }
@@ -1366,12 +1371,12 @@ impl CallWire {
             holding: false,
             announce: false,
             joined,
-            member_at: None,
             first: Arc::default(),
             reach: None,
             met: HashSet::new(),
             other_call: HashSet::new(),
             looked: HashSet::new(),
+            coming: Some(false),
             told_went_on: false,
         };
         self.start(spec, gate, keeping)?;
@@ -1848,12 +1853,7 @@ impl CallWire {
         let v = a.gate.view.borrow().clone();
         match v.state {
             CallGroupState::Waiting => {
-                let member = |h: Hello| h.member && h.group == a.gate.group;
-                if links.values().any(|r| r.heard.is_some_and(member)) {
-                    a.gate.member_at = Some(now);
-                }
-                let from = a.gate.member_at.unwrap_or(a.gate.joined);
-                let until = (from + LET_IN_WITHIN).min(a.gate.joined + LET_IN_AT_MOST);
+                let until = a.gate.joined + LET_IN_WITHIN;
                 if now >= until {
                     turn.end = Some(token::NOT_LET_IN);
                     return Some(turn);
@@ -1972,12 +1972,30 @@ impl CallWire {
             a.gate.reach = Some(reach.clone());
             turn.reach = Some(reach);
         }
+        let me = &self.shared.cfg.me;
+        // Let in is not there yet: a busy device reads its Welcome half a minute later.
+        let is_here = |m: &RosterMember| a.gate.met.contains(&m.device);
+        let mut others = a.roster.members.iter().filter(|m| m.peer != *me);
+        let coming = v.state == CallGroupState::In
+            && a.attendees.iter().any(|p| p != me)
+            && !others.any(|m| a.attendees.contains(&m.peer) && is_here(m));
+        if a.gate.coming.replace(coming) != Some(coming) {
+            let _ = a.call.coming(coming);
+        }
         if v.state == CallGroupState::In {
+            // Alone in the group, no other can commit at the same time: whoever attends
+            // is let in at once, over the mesh, while the link to them is dialled.
+            // Otherwise they ask over that link, and it goes by turns.
+            let alone = v.leaves.len() == 1;
             for m in &a.roster.members {
                 if a.attendees.contains(&m.peer)
                     && !v.leaves.iter().any(|l| l.device == m.device)
                     && a.gate.looked.insert(m.peer.clone())
                 {
+                    if alone {
+                        turn.let_in
+                            .push((Arc::clone(&m.member), Arc::clone(&m.device)));
+                    }
                     turn.look
                         .push((m.peer.clone(), Arc::clone(&m.member), Arc::clone(&m.device)));
                 }
@@ -1997,7 +2015,7 @@ impl CallWire {
 
     /// The epoch own streams are sealed at: the first this node holds, at once;
     /// a later one when every connected peer opens it or after
-    /// [`OLD_EPOCH_FOR`]. With a removal held, that time counts from the removal,
+    /// [`ADDED_EPOCH_FOR`]. With a removal held it is [`OLD_EPOCH_FOR`] from the removal,
     /// and when it is over nothing is sealed at an epoch the removed member
     /// opens.
     fn choose_epoch(
@@ -2044,7 +2062,10 @@ impl CallWire {
                         now
                     }
                 };
-                let until = gate.first_held().map_or(since, |r| r.min(since)) + OLD_EPOCH_FOR;
+                let until = match gate.first_held() {
+                    Some(removal) => removal.min(since) + OLD_EPOCH_FOR,
+                    None => since + ADDED_EPOCH_FOR,
+                };
                 if now >= until || all_open(e) {
                     gate.own = Some(e);
                     gate.next = None;
@@ -2554,6 +2575,23 @@ impl CallWire {
         self.shared.roster_moved();
         self.take_turn();
         r
+    }
+
+    /// The links of this device's old network are closed. A member that said on one of them
+    /// that it is in another call may have come over since, and has no link to say so on: a
+    /// link to it is asked for again. On its hello it is as before.
+    pub fn network_changed(&self) {
+        let (room, wanted) = {
+            let mut g = lock(&self.shared.state);
+            let Some(a) = g.active.as_mut() else { return };
+            if a.gate.other_call.is_empty() {
+                return;
+            }
+            a.gate.other_call.clear();
+            (a.room.clone(), a.attendees.clone())
+        };
+        self.sync_media(&wanted, Some(&room));
+        self.take_turn();
     }
 
     /// Start or stop offering to relay.

@@ -288,32 +288,39 @@ async fn bind_at(
     node: &RealNode,
     scope: &BindingScope<'_>,
 ) -> Vec<u8> {
-    let (kid_o, iss_o) = signer_identity(&owner.signer).await.expect("identity");
-    let (kid_n, iss_n) = signer_identity(&node.signer).await.expect("identity");
+    bind_key_at(store, owner, &node.key, &node.store.engine, scope).await
+}
+
+/// `owner` binds `key` at `scope`, which `signs_as_key` signs as.
+async fn bind_key_at(
+    store: &crate::store_port::persist::PersistStore,
+    owner: &RealNode,
+    key: &str,
+    signs_as_key: &ciris_persist::Engine,
+    scope: &BindingScope<'_>,
+) -> Vec<u8> {
     let draft = owner_binding(
-        &Pen {
-            kid: kid_o,
-            iss: iss_o,
-        },
-        &node.key,
+        &pen_of(&owner.key),
+        key,
         &["infra:serve".to_owned()],
         scope,
         now_ms(),
     )
     .expect("a binding");
     let by_owner = owner.store.engine.sign_draft(&draft).await.expect("owner");
-    let voice = further_voice(
-        &by_owner,
-        &Pen {
-            kid: kid_n,
-            iss: iss_n,
-        },
-    )
-    .expect("node voice draft");
-    let by_node = node.store.engine.sign_draft(&voice).await.expect("node");
+    let voice = further_voice(&by_owner, &pen_of(key)).expect("the key's voice, drafted");
+    let by_key = signs_as_key.sign_draft(&voice).await.expect("the key");
     keep(store, &by_owner).await;
-    keep(store, &by_node).await;
+    keep(store, &by_key).await;
     by_owner
+}
+
+/// The pen of a key that signs as itself.
+fn pen_of(key: &str) -> Pen {
+    Pen {
+        kid: ciris_verify_core::edition2::identity_ref_thumbprint(key).expect("an identity"),
+        iss: key.to_owned(),
+    }
 }
 
 /// `owner` addresses a binding of its node `node` to `contact` (at `self`,
@@ -975,6 +982,55 @@ async fn persist_adapter_a_link_asked_for_during_a_code_dial_does_not_end_it() {
     assert!(missed.is_empty(), "after {missed:?} ms");
 }
 
+/// The link of a code dial closes before its handshake is through: another to that node stands
+/// already, or comes up a moment later.
+///
+/// Would catch: a code dial that goes on only where its own link was keyed and another stood
+/// the moment it closed. So it was on a slow device that dialled in the same moment as the far
+/// end: the far end closed one of the two links, nobody asked for the person any more, and the
+/// two never found each other (#1281).
+#[tokio::test]
+async fn persist_adapter_a_code_dial_that_loses_its_link_goes_on_over_the_one_that_stays() {
+    for (n, stands) in [(0u8, true), (1, false)] {
+        let net = crate::mesh::link::mem::MemNet::new(0x5e60 + u64::from(n));
+        let p = real_node_as(0xd8 + 4 * n, "user").await;
+        let u = real_node_as(0xd9 + 4 * n, "user").await;
+        let (a, b) = (real_node(0xda + 4 * n).await, real_node(0xdb + 4 * n).await);
+        for (of, at) in [(&p, &a), (&u, &b)] {
+            keep(&at.store, &of.record).await;
+            bind_at(&at.store, of, at, &BindingScope::SelfScope).await;
+        }
+        let ma = on_the_net(&net, &a, true, vec![]).await;
+        let first = if stands { vec![a.dest] } else { vec![] };
+        let mb = on_the_net(&net, &b, true, first).await;
+        let ka = PeerRef::new(&a.key);
+        if stands {
+            assert!(within(30, async || mb.knows_peer(&ka)).await, "linked");
+        }
+        let knows = async |at: &RealNode, node: &RealNode| {
+            let dir = at.store.engine.federation_directory();
+            let heads = ciris_persist::ask::seats::owner_heads(dir.as_ref(), &node.key).await;
+            heads.is_ok_and(|h| h.head.is_some())
+        };
+        let code = user_code_of(&p, &a);
+        mb.dial_contact_code(&code).await.expect("dialled");
+        net.close_newest(b.dest, a.dest);
+        let both = within(30, async || {
+            let _ = mb.want_peer(&ka).await;
+            knows(&b, &a).await && knows(&a, &b).await
+        });
+        let both = both.await;
+        let counts = mb.metrics_totals();
+        assert!(
+            both,
+            "stands {stands}: {:?} {counts:?}",
+            ma.metrics_totals()
+        );
+        let over = counts.contains_key("mesh_code_dial_taken_over");
+        assert!(over, "stands {stands}: {counts:?}");
+    }
+}
+
 /// Would catch a one-sided add the dialled node cannot place (#1104): the
 /// owner rows a dialling, unannounced node sends of itself are kept on the
 /// dialled node for THAT node only, so its person answers for it there; the
@@ -1567,6 +1623,9 @@ async fn persist_adapter_checks_a_hello_and_stores_nothing() {
     let got = s.store.check_hello(&set(&c.route), at).await.unwrap();
     assert!(got.is_none(), "held: the store's own answer counts");
 }
+
+#[path = "live_agent.rs"]
+mod live_agent;
 
 #[path = "live_strangers.rs"]
 mod live_strangers;
