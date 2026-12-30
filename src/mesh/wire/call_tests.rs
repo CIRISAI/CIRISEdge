@@ -77,6 +77,9 @@ struct TestMembers {
     unavailable: AtomicBool,
     /// What the room says of keeping; `None`: the store cannot say.
     keeping: Mutex<Option<RoomKeeping>>,
+    /// How long the store takes to say it, one ask after the other; at once
+    /// when there is none left.
+    keeping_waits: Mutex<std::collections::VecDeque<Duration>>,
 }
 
 #[async_trait]
@@ -96,6 +99,10 @@ impl RoomMembers for TestMembers {
     }
 
     async fn stream_keeping(&self, _room: &RoomRef) -> Result<RoomKeeping, PortError> {
+        let waits = lock(&self.keeping_waits).pop_front();
+        if let Some(waits) = waits {
+            tokio::time::sleep(waits).await;
+        }
         (*lock(&self.keeping)).ok_or_else(|| PortError::Unavailable("test store".into()))
     }
 }
@@ -176,6 +183,7 @@ impl World {
             verdicts: Mutex::new(HashMap::new()),
             unavailable: AtomicBool::new(false),
             keeping: Mutex::new(Some(RoomKeeping::Allowed)),
+            keeping_waits: Mutex::default(),
         });
         let mut roster = Roster {
             version: 1,
@@ -4037,4 +4045,40 @@ async fn a_store_that_cannot_say_what_the_room_says_keeps_nothing_and_holds_up_n
             },
         ]
     );
+}
+
+/// Would catch a wire that asks the store what the room says of keeping
+/// before it does the rest of what an epoch's beginning asks of it: who can be
+/// let in is then looked at, and the group told whom this node reaches, only
+/// when the store has answered.
+#[tokio::test(start_paused = true)]
+async fn a_store_slow_to_say_what_the_room_says_holds_up_no_look_at_who_can_be_let_in() {
+    let hub = GroupHub::new();
+    hub.without_package("carol");
+    let w = World::with_hub(&["alice", "bob", "carol"], hub);
+    // At once as the call starts; a minute as its first epoch begins.
+    *lock(&w.members.keeping_waits) = [Duration::ZERO, Duration::from_mins(1)].into();
+    let spec = JoinSpec {
+        opened: true,
+        ..w.spec(0)
+    };
+    w.nodes[0].wire.join(spec).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        lock(&w.members.keeping_waits).is_empty(),
+        "the store was asked as the epoch began, and has not answered yet"
+    );
+    assert_eq!(w.nodes[0].wire.count(token::NO_KEY_PACKAGE), 1);
+    // The answer comes all the same.
+    *lock(&w.members.keeping) = Some(RoomKeeping::Forbidden);
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    assert!(events(&w.nodes[0].wire).await.iter().any(|e| matches!(
+        e,
+        WireEvent::Call {
+            event: CallEvent::RoomKeeping {
+                keeping: RoomKeeping::Forbidden
+            },
+            ..
+        }
+    )));
 }

@@ -311,6 +311,7 @@ where
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let totals: Vec<_> = meshes.iter().map(|m| m.metrics_totals()).collect();
+    let peers: Vec<_> = meshes.iter().map(|m| m.peers().len()).collect();
     let mut stores = Vec::new();
     for s in held {
         let ids = s.store.since(None, 1000).await.unwrap();
@@ -322,7 +323,7 @@ where
         );
     }
     panic!(
-        "never true: {what}\nmetrics: {totals:#?}\nheld statements (first two bytes): {stores:?}"
+        "never true: {what}\npeers: {peers:?}\nmetrics: {totals:#?}\nheld statements (first two bytes): {stores:?}"
     );
 }
 
@@ -2524,11 +2525,14 @@ async fn node_a_forced_crossing_sends_the_accord_set_on_the_surviving_link() {
     };
     let ma = with_settle(&a, vec![b.dest]).await.unwrap();
     let mb = with_settle(&b, vec![a.dest]).await.unwrap();
-    eventually("a holds b's accord set", || async {
+    // A red run says which way the dial policy went on each node, and what
+    // each store holds.
+    let (both, specs) = ([&ma, &mb], [&a, &b]);
+    eventually_dumping("a holds b's accord set", &both, &specs, || async {
         holds(&a, b"accord:b-bundle").await && holds(&a, b"accord:b-note").await
     })
     .await;
-    eventually("b holds a's accord set", || async {
+    eventually_dumping("b holds a's accord set", &both, &specs, || async {
         holds(&b, b"accord:a-bundle").await && holds(&b, b"accord:a-halt").await
     })
     .await;
