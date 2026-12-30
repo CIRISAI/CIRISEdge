@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::call::keeper::mem::{pair, MemKept};
-use crate::call::keeper::{Keep, Keeper, QUEUE_ITEMS};
+use crate::call::keeper::{close_unheaded, HeadSigner, Keep, Keeper, QUEUE_ITEMS};
 use crate::call::kept::{
     leaf, Kept, Log, RoomKeeping, HEAD_EVERY_MS, HEAD_EVERY_UNITS, KEEPING_FORBIDDEN,
     KEEPING_NO_STORE, KEEPING_ROOM_UNREAD,
@@ -674,6 +674,88 @@ async fn a_kept_call_reads_back_bit_for_bit_as_the_viewer_got_it() {
     }
     let chunks = sent_of(&n, 0, video).len();
     assert!(chunks >= 24 * 3, "pictures of several chunks: {chunks}");
+}
+
+/// Alice's node stops in the middle of the call: the store holds what the
+/// keeper had put there, and no head over the last of it. Read back, the
+/// frames are those bob had seen by then, and the reading says how many units
+/// no head covers. At the next start a head is signed over them, and the same
+/// frames read back with none uncovered.
+/// Would catch a reader that says nothing of units no head covers, and a
+/// head after a stop that does not fit the units the call had sealed.
+#[tokio::test]
+async fn a_call_cut_off_by_a_stop_reads_back_to_its_last_stored_unit() {
+    let (n, video, _) = a_kept_call();
+    let items = &n.nodes[0].kept;
+    // The stop: after the item that is video's 40th unit.
+    let cut = items
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| matches!(k, Kept::Unit { stream, .. } if *stream == video))
+        .nth(39)
+        .map(|(i, _)| i + 1)
+        .unwrap();
+    let of_video = |k: &&Kept| k.stream() == video;
+    let covered = items[..cut]
+        .iter()
+        .filter(of_video)
+        .filter_map(|k| match k {
+            Kept::Head { tree_size, .. } => Some(*tree_size),
+            _ => None,
+        })
+        .max()
+        .unwrap();
+    assert!((1..40).contains(&covered), "a head, and units past it");
+
+    let (store, signer) = pair();
+    let (keeper, task) = Keeper::start(store.clone(), signer.clone(), QUEUE_ITEMS);
+    for k in &items[..cut] {
+        let key = match k {
+            Kept::Epoch { epoch, stream, .. } => n.nodes[0].keys.stream_dek(*epoch, stream),
+            _ => None,
+        };
+        assert!(keeper.offer(k.clone(), key));
+    }
+    for _ in 0..2_000 {
+        if store.stream(&video).is_some_and(|s| s.units.len() == 40) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    task.abort();
+    let _ = task.await;
+    drop(keeper);
+
+    let (before, sum) = read(&store, alices(video)).await.unwrap();
+    assert_eq!(sum.units, 40);
+    assert_eq!(sum.past_heads, 40 - covered);
+    assert_eq!(sum.sealed, None);
+    let live: Vec<ReceivedFrame> = n.nodes[1]
+        .frames
+        .iter()
+        .filter(|f| f.stream == video)
+        .cloned()
+        .collect();
+    assert!(!before.is_empty());
+    assert!(
+        before[..] == live[..before.len()],
+        "the frames bob had seen"
+    );
+
+    let dynamic: Arc<dyn HeadSigner> = signer;
+    let closing = close_unheaded(&*store, &*store, &dynamic).await.unwrap();
+    assert!(
+        closing.closed >= 1 && closing.left.is_empty(),
+        "{closing:?}"
+    );
+    let (after, sum) = read(&store, alices(video)).await.unwrap();
+    assert!(after == before, "the same frames as before the head");
+    assert_eq!((sum.units, sum.past_heads, sum.sealed), (40, 0, None));
+    // The head after the stop is the root over the units as alice sent them.
+    let sent = sent_of(&n, 0, video);
+    let last = store.stream(&video).unwrap().heads.last().unwrap().0;
+    assert_eq!((last.tree_size, last.sealed), (40, false));
+    assert_eq!(last.root, root_of(&sent[..40]));
 }
 
 /// Would catch a reader that gives frames from a store that changed a unit,

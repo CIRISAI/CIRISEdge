@@ -310,6 +310,11 @@ pub struct ReadSummary {
     pub heads: u64,
     /// The stream is sealed: a head says it ended, and where.
     pub sealed: Option<u64>,
+    /// Units read that no head covers: those past the last head of their
+    /// keeping. Each carries its own signature; no head says they are all
+    /// there. A node that stopped in the call leaves such units until it
+    /// starts again ([`super::keeper::close_unheaded`]).
+    pub past_heads: u64,
     /// Frames dropped on the way, by name.
     pub refused: BTreeMap<&'static str, u64>,
 }
@@ -339,6 +344,8 @@ pub async fn read_kept(
         let limit = spans.get(i + 1).map(|s| s.from);
         compare(&heads, &mut checked, &log)?;
         let mut at = span.from;
+        // Units of this keeping since the last head that covers them.
+        let mut since_head = 0;
         'span: loop {
             let page = store.units(stream, at, PAGE_UNITS).await?;
             if page.is_empty() {
@@ -361,9 +368,13 @@ pub async fn read_kept(
                     sum.frames += 1;
                     each(frame);
                 }
-                compare(&heads, &mut checked, &log)?;
+                since_head += 1;
+                if compare(&heads, &mut checked, &log)? {
+                    since_head = 0;
+                }
             }
         }
+        sum.past_heads += since_head;
     }
     if let Some(i) = checked.iter().position(|c| !c) {
         let tree_size = heads.get(i).map_or(0, |h| h.tree_size);
@@ -374,8 +385,9 @@ pub async fn read_kept(
     Ok(sum)
 }
 
-/// Each head at the log's size is the log's root.
-fn compare(heads: &[KeptHead], checked: &mut [bool], log: &Log) -> Result<(), ReadError> {
+/// Each head at the log's size is the log's root. Whether there is one.
+fn compare(heads: &[KeptHead], checked: &mut [bool], log: &Log) -> Result<bool, ReadError> {
+    let mut any = false;
     for (head, done) in heads.iter().zip(checked.iter_mut()) {
         if head.tree_size != log.size() {
             continue;
@@ -386,6 +398,7 @@ fn compare(heads: &[KeptHead], checked: &mut [bool], log: &Log) -> Result<(), Re
             });
         }
         *done = true;
+        any = true;
     }
-    Ok(())
+    Ok(any)
 }

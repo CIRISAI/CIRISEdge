@@ -34,10 +34,17 @@
 //!
 //! A kept stream is read back in [`super::replay`], through [`KeptRead`].
 //!
-//! Not here yet: closing after a crash the streams whose last units no head
-//! covers.
+//! # After a stop
+//!
+//! A node that stops in a call leaves in its store the units of each kept
+//! stream since that stream's last head: up to a head interval of them, with
+//! no head over them. [`close_unheaded`] signs a head over what the store
+//! holds of each such stream. That head does not seal the stream: the node
+//! does not know what it sealed and sent after the last unit that reached
+//! the store, so it says where the kept units end and not where the stream
+//! did.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -168,6 +175,11 @@ pub trait KeptRead: Send + Sync + 'static {
 
     /// The heads of `stream`, in the order they were put.
     async fn heads(&self, stream: StreamId) -> Result<Vec<KeptHead>, KeptError>;
+
+    /// The streams of which the store holds a unit that no head covers: one
+    /// at or past the size of the stream's last head, or any unit where the
+    /// stream has no head.
+    async fn unheaded(&self) -> Result<Vec<StreamId>, KeptError>;
 }
 
 /// The publisher's member key, for heads.
@@ -540,26 +552,137 @@ impl Work {
         stream: StreamId,
         head: &KeptHead,
     ) -> Result<(), &'static str> {
-        let draft = self
-            .store
-            .head_draft(stream, head)
-            .await
-            .map_err(|_| KEEPING_STORE_FAILED)?;
-        let signer = Arc::clone(&self.signer);
-        let runtime = tokio::runtime::Handle::current();
-        // The member's key may wait for its user: not on a worker thread.
-        let signature = tokio::task::spawn_blocking(move || runtime.block_on(signer.sign(&draft)))
-            .await
-            .map_err(|_| KEEPING_SIGN_FAILED)?
-            .map_err(|_| KEEPING_SIGN_FAILED)?;
-        self.store
-            .head_put(stream, head, &signature)
-            .await
-            .map_err(|_| KEEPING_STORE_FAILED)?;
+        sign_head(&*self.store, &self.signer, stream, head).await?;
         if let Some(open) = self.open.get_mut(&stream) {
             open.head_at = head.tree_size;
         }
         Ok(())
+    }
+}
+
+/// Sign `head` of `stream` and put it in the store.
+async fn sign_head(
+    store: &dyn KeptStore,
+    signer: &Arc<dyn HeadSigner>,
+    stream: StreamId,
+    head: &KeptHead,
+) -> Result<(), &'static str> {
+    let draft = store
+        .head_draft(stream, head)
+        .await
+        .map_err(|_| KEEPING_STORE_FAILED)?;
+    let signer = Arc::clone(signer);
+    let runtime = tokio::runtime::Handle::current();
+    // The member's key may wait for its user: not on a worker thread.
+    let signature = tokio::task::spawn_blocking(move || runtime.block_on(signer.sign(&draft)))
+        .await
+        .map_err(|_| KEEPING_SIGN_FAILED)?
+        .map_err(|_| KEEPING_SIGN_FAILED)?;
+    store
+        .head_put(stream, head, &signature)
+        .await
+        .map_err(|_| KEEPING_STORE_FAILED)
+}
+
+/// What [`close_unheaded`] came to.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Closing {
+    /// Streams the store named.
+    pub streams: u64,
+    /// Streams closed: a head is signed over what the store holds of each.
+    pub closed: u64,
+    /// Streams left as they were, by reason.
+    pub left: BTreeMap<&'static str, u64>,
+}
+
+/// Close the kept streams a stop left open: sign a head over what the store
+/// holds of each stream that has units no head covers.
+///
+/// Run it when the node starts, before its first call. A stream that is
+/// being kept has units no head covers yet, and those are its keeper's.
+///
+/// The head is checked as a keeper's is: the log is built again from the
+/// stored units, and a stream whose earlier heads do not fit them gets no
+/// further head ([`KEEPING_OUT_OF_STEP`]). It does not seal: see the module
+/// text. A stream left as it was is named again by the store at the next
+/// start, so a signer that was absent is asked again then.
+///
+/// # Errors
+///
+/// The store did not say which streams there are. A failure on one stream is
+/// counted in [`Closing::left`] and the others are gone through.
+pub async fn close_unheaded(
+    read: &dyn KeptRead,
+    store: &dyn KeptStore,
+    signer: &Arc<dyn HeadSigner>,
+) -> Result<Closing, KeptError> {
+    let mut sum = Closing::default();
+    for stream in read.unheaded().await? {
+        sum.streams += 1;
+        let head = match unheaded_tail(read, stream).await {
+            Ok(head) => head,
+            Err(reason) => {
+                *sum.left.entry(reason).or_default() += 1;
+                continue;
+            }
+        };
+        match sign_head(store, signer, stream, &head).await {
+            Ok(()) => sum.closed += 1,
+            Err(reason) => *sum.left.entry(reason).or_default() += 1,
+        }
+    }
+    Ok(sum)
+}
+
+/// The head over what the store holds of `stream`'s last keeping, where
+/// units of it lie past the stream's last head.
+async fn unheaded_tail(read: &dyn KeptRead, stream: StreamId) -> Result<KeptHead, &'static str> {
+    let spans = read.spans(stream).await.map_err(|_| KEEPING_STORE_FAILED)?;
+    let heads = read.heads(stream).await.map_err(|_| KEEPING_STORE_FAILED)?;
+    // A sealed stream has no later head, and units with no keeping before
+    // them are in no log.
+    let Some(span) = spans.last().filter(|_| !heads.iter().any(|h| h.sealed)) else {
+        return Err(KEEPING_OUT_OF_STEP);
+    };
+    let mut log = Log::resume(span.from, span.peaks.clone()).ok_or(KEEPING_OUT_OF_STEP)?;
+    let fits = |log: &Log| {
+        heads
+            .iter()
+            .filter(|h| h.tree_size == log.size())
+            .all(|h| log.root() == Some(h.root))
+    };
+    let mut epoch = None;
+    'units: loop {
+        let page = read
+            .units(stream, log.size(), BATCH_UNITS)
+            .await
+            .map_err(|_| KEEPING_STORE_FAILED)?;
+        if page.is_empty() {
+            break;
+        }
+        for u in &page {
+            // The log ends at the first unit that is missing.
+            if u.at != log.size() {
+                break 'units;
+            }
+            log.push(&leaf(&u.bytes));
+            epoch = Some(u.epoch);
+            if !fits(&log) {
+                return Err(KEEPING_OUT_OF_STEP);
+            }
+        }
+    }
+    let covered = heads.iter().map(|h| h.tree_size).max().unwrap_or(0);
+    match (log.root(), epoch) {
+        (Some(root), Some(epoch)) if log.size() > covered => Ok(KeptHead {
+            epoch,
+            tree_size: log.size(),
+            root,
+            sealed: false,
+        }),
+        // Nothing of the last keeping lies past the last head: what the
+        // store named is behind a gap, and no head can cover it.
+        _ => Err(KEEPING_OUT_OF_STEP),
     }
 }
 
@@ -774,6 +897,17 @@ pub mod mem {
                 .into_iter()
                 .map(|(head, _, _)| head)
                 .collect())
+        }
+
+        async fn unheaded(&self) -> Result<Vec<StreamId>, KeptError> {
+            self.up()?;
+            let g = lock(&self.streams);
+            let open = g.iter().filter(|(_, s)| {
+                let covered = s.heads.iter().map(|(h, _, _)| h.tree_size).max();
+                let last = s.units.keys().next_back();
+                last.is_some_and(|at| covered.is_none_or(|c| *at >= c))
+            });
+            Ok(open.map(|(id, _)| *id).collect())
         }
     }
 
