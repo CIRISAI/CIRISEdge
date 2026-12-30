@@ -352,9 +352,13 @@ const OWED_EARLY_MS: u64 = 1_500;
 /// them until the interval is up.
 ///
 /// Two waits of up to [`OWED_SCAN_EVERY_MS`] are left on purpose, since each
-/// scan has the store read through its file rows: a file whose grant (the row
-/// that lets this node have it) comes after its early scan, and a file that
-/// comes once the interval's early scans are used up.
+/// scan has the store read through its file rows: a file that is not yet owed
+/// at its early scan, and a file that comes once the interval's early scans
+/// are used up. As Persist reads its own scan, one row can come after a file
+/// row and make it owed: the key record that proves the voice of who posted
+/// it. Both waits, and the [`OWED_EARLY_MS`] before every file, go when the
+/// store can say which files a change has moved; until then they are a known
+/// cost.
 const OWED_EARLY_MAX: u8 = 3;
 /// An owed scan ran before its interval was up, for a file row just admitted.
 pub const OWED_SCAN_EARLY: &str = "blob_wire_owed_scan_early";

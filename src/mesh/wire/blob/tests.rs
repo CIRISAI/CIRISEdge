@@ -58,10 +58,21 @@ struct Node {
     counts: Arc<Mutex<Vec<&'static str>>>,
     /// The pacer's completion channel: a test reports a drop through it.
     done_tx: mpsc::Sender<crate::mesh::pace::PaceDone>,
-    _shutdown: watch::Sender<bool>,
+    shutdown: watch::Sender<bool>,
+    /// The wire's task: it ends when it is told to, and its store jobs with it.
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl Node {
+    /// Stop the wire as a node that is stopped does: its task is told and
+    /// waited for, and the store jobs it runs end with it. A test on real
+    /// stores that returns without this leaves them to the end of its
+    /// runtime, which cuts off whatever still asks the store.
+    async fn stop(self) {
+        let _ = self.shutdown.send(true);
+        let _ = self.task.await;
+    }
+
     fn count(&self, t: &str) -> usize {
         self.counts
             .lock()
@@ -143,7 +154,7 @@ fn node_over_quiet(
     if let Some(q) = quiet {
         task.set_quiet(q);
     }
-    tokio::spawn(task.run());
+    let task = tokio::spawn(task.run());
     Node {
         peer: me,
         wire: Arc::new(wire),
@@ -154,7 +165,8 @@ fn node_over_quiet(
         gate,
         counts,
         done_tx,
-        _shutdown: shutdown_tx,
+        shutdown: shutdown_tx,
+        task,
     }
 }
 
