@@ -106,8 +106,14 @@ fn frame_log(f: &Arc<TwoDevices>, run: String, t0: Instant, lose_first: bool) ->
 }
 
 /// The host of device `at`: signs the receipts edge asks it for, as Server
-/// does, and they cross to the two others.
-fn host_signs(f: &Arc<TwoDevices>, nodes: &[Node; 3], at: usize, run: String, t0: Instant) {
+/// does, and they cross to the two others. The run ends it.
+fn host_signs(
+    f: &Arc<TwoDevices>,
+    nodes: &[Node; 3],
+    at: usize,
+    run: String,
+    t0: Instant,
+) -> tokio::task::JoinHandle<()> {
     let mut events = nodes[at].blobs.events().expect("the host's events");
     let wires = [0, 1, 2].map(|n| nodes[n].wire.clone());
     let (f, blobs) = (Arc::clone(f), nodes[at].blobs.clone());
@@ -129,7 +135,7 @@ fn host_signs(f: &Arc<TwoDevices>, nodes: &[Node; 3], at: usize, run: String, t0
                 wires[n].store_changed();
             }
         }
-    });
+    })
 }
 
 /// One run of a file nobody opens, its ties drawn from `seed`: the three
@@ -177,9 +183,7 @@ async fn unopened(
         // Nodes of this build: each reads streams and says so.
         connect_streams_told(&nodes[x], &nodes[y], handles, &stop, told.clone());
     }
-    for at in to {
-        host_signs(&f, &nodes, at, run.clone(), t0);
-    }
+    let hosts = to.map(|at| host_signs(&f, &nodes, at, run.clone(), t0));
     // Past the scan the links started: the file row's own scan is at once.
     pass(2_500).await;
     let whole = |held: &[bool]| match kept {
@@ -258,8 +262,22 @@ async fn unopened(
         }
     }
     stop.store(true, Ordering::Relaxed);
-    to.map(|at| (NAMES[at], took[at], format!("{:?}", tally(&nodes[at]))))
-        .into()
+    let out = to
+        .map(|at| (NAMES[at], took[at], format!("{:?}", tally(&nodes[at]))))
+        .into();
+    // The room ends in order, as a node that is stopped does: the hosts
+    // first, which are still on the last receipts, then each wire with its
+    // store jobs. Left to the end of the runtime, whatever of them still
+    // asked the store was cut off there, and the store said so with a panic
+    // in the log of a test that passed.
+    for host in hosts {
+        host.abort();
+        let _ = host.await;
+    }
+    for node in nodes {
+        node.stop().await;
+    }
+    out
 }
 
 /// Four runs, one after the other ([`ONE_ROOM`]), their ties drawn from four
