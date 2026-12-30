@@ -33,7 +33,7 @@ use crate::call::core::RosterMember;
 use crate::call::group::doubles::GroupHub;
 use crate::call::group::{CallReach, CallSaid};
 use crate::call::keeper::mem::{pair as kept_pair, MemKept};
-use crate::call::keeper::{Keeper, QUEUE_ITEMS};
+use crate::call::keeper::{Keep, Keeper, QUEUE_ITEMS};
 use crate::call::kept::{KEEPING_FORBIDDEN, KEEPING_ROOM_UNREAD};
 use crate::call::keys::CallKeys;
 use crate::call::port::{HopLink, HopSent};
@@ -138,7 +138,8 @@ struct Node {
     wire: CallWire,
     clock: Arc<TokioClock>,
     budget: tokio::sync::watch::Receiver<crate::mesh::pace::BudgetReading>,
-    /// Where this node's keeper puts its own kept streams.
+    /// Where this node's keeper puts its own kept streams; a node with no
+    /// keeper ([`World::keeping`] gives one) leaves it empty.
     kept: Arc<MemKept>,
 }
 
@@ -178,6 +179,17 @@ impl World {
 
     /// [`Self::with_hub`] where each node's clock is ahead by so many ms.
     fn with_clocks(names: &[&'static str], hub: GroupHub, ahead: &[u64]) -> Self {
+        Self::build(names, hub, ahead, false)
+    }
+
+    /// [`Self::new`] where each node has a keeper. The others have none, as
+    /// a release node has none: what they measure is a node that hashes
+    /// nothing of what it sends.
+    fn keeping(names: &[&'static str]) -> Self {
+        Self::build(names, GroupHub::founded_with(names), &[], true)
+    }
+
+    fn build(names: &[&'static str], hub: GroupHub, ahead: &[u64], keeps: bool) -> Self {
         let net = MemNet::new(1);
         let members = Arc::new(TestMembers {
             verdicts: Mutex::new(HashMap::new()),
@@ -227,7 +239,10 @@ impl World {
             let ahead = ahead.get(i).copied().unwrap_or(0);
             let clock = Arc::new(TokioClock::new(BASE_MS + ahead));
             let (kept, head_signer) = kept_pair();
-            let (keeper, _) = Keeper::start(kept.clone(), head_signer, QUEUE_ITEMS);
+            let keeper: Option<Arc<dyn Keep>> = keeps.then(|| {
+                let (keeper, _) = Keeper::start(kept.clone(), head_signer, QUEUE_ITEMS);
+                Arc::new(keeper) as Arc<dyn Keep>
+            });
             let wire = CallWire::new(CallWireConfig {
                 me: PeerRef::new(name),
                 members: members.clone(),
@@ -235,7 +250,7 @@ impl World {
                 clock: clock.clone(),
                 seed: Some(u64::try_from(i).unwrap() + 1),
                 groups: Some(hub.node(name)),
-                keeper: Some(Arc::new(keeper)),
+                keeper,
             });
             let egress = Arc::new(LineEgress(wire.clone(), Arc::clone(&deaf)));
             let (pacer, handle) = PacerTask::new(egress, wire.pace_sink());
@@ -3855,7 +3870,7 @@ impl World {
 /// change, a node that never reads what the room says.
 #[tokio::test(start_paused = true)]
 async fn a_track_kept_through_three_epoch_changes_reads_back_as_it_was_heard() {
-    let mut w = World::new(&["alice", "bob"]).await;
+    let mut w = World::keeping(&["alice", "bob"]);
     w.connect(0, 1).await;
     w.join_all().await;
     let sa = w.publish_kept(0).await;
@@ -3909,7 +3924,7 @@ async fn a_track_kept_through_three_epoch_changes_reads_back_as_it_was_heard() {
 #[tokio::test(start_paused = true)]
 async fn a_room_that_forbids_keeping_is_obeyed_at_the_start_and_from_the_next_epoch() {
     // Forbidden from the start.
-    let mut w = World::new(&["alice", "bob"]).await;
+    let mut w = World::keeping(&["alice", "bob"]);
     *lock(&w.members.keeping) = Some(RoomKeeping::Forbidden);
     w.connect(0, 1).await;
     w.join_all().await;
@@ -3933,7 +3948,7 @@ async fn a_room_that_forbids_keeping_is_obeyed_at_the_start_and_from_the_next_ep
     );
 
     // Allowed at the start; the room comes to forbid it.
-    let mut w = World::new(&["alice", "bob"]).await;
+    let mut w = World::keeping(&["alice", "bob"]);
     w.connect(0, 1).await;
     w.join_all().await;
     let sa = w.publish_kept(0).await;
@@ -3981,7 +3996,7 @@ async fn a_room_that_forbids_keeping_is_obeyed_at_the_start_and_from_the_next_ep
 /// says, and one whose call does not start for it.
 #[tokio::test(start_paused = true)]
 async fn a_store_that_cannot_say_what_the_room_says_keeps_nothing_and_holds_up_nothing() {
-    let mut w = World::new(&["alice", "bob"]).await;
+    let mut w = World::keeping(&["alice", "bob"]);
     *lock(&w.members.keeping) = None;
     w.connect(0, 1).await;
     w.join_all().await;
