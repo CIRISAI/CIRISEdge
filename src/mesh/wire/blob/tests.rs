@@ -194,6 +194,9 @@ struct Route {
     to_link: LinkHandle,
     from_peer: PeerRef,
     seen: usize,
+    /// The piece streams of `from_peer` that `to` is reading, by want
+    /// ([`arrive`]).
+    open: HashMap<u32, StreamOpen>,
 }
 
 impl World {
@@ -233,6 +236,7 @@ impl World {
                 to_link: lb,
                 from_peer: a.peer.clone(),
                 seen: 0,
+                open: HashMap::new(),
             },
             Route {
                 rx: rx_b,
@@ -243,6 +247,7 @@ impl World {
                 to_link: la,
                 from_peer: b.peer.clone(),
                 seen: 0,
+                open: HashMap::new(),
             },
         ];
         let (s, ml, mn) = (stop.clone(), max_link.clone(), max_node.clone());
@@ -876,7 +881,18 @@ fn connect_streams_told(
 }
 
 /// A frame of the pump arrives: a piece on a stream when `streams`.
-async fn arrive(r: &Route, bf: BlobFrame, streams: bool) {
+///
+/// The far end is told what a node's reader tells it (`read_pieces`): the
+/// stream of a want is open from its first piece until its last, or until a
+/// piece is refused. Without that the puller takes every quiet want for one
+/// whose answer is not on its way, and no test over this line sees what it
+/// does with one that is.
+///
+/// One thing a node's reader hears and this line does not: a holder that
+/// ends a stream half way with nothing lost on the line. Its want stays
+/// open here until the line is gone; the puller leaves such a want alone for
+/// two quiet waits and no longer.
+async fn arrive(r: &mut Route, bf: BlobFrame, streams: bool) {
     match bf {
         BlobFrame::Piece {
             tag,
@@ -885,10 +901,27 @@ async fn arrive(r: &Route, bf: BlobFrame, streams: bool) {
             bytes,
         } if streams => {
             let (link, from) = (r.to_link, r.from_peer.clone());
-            r.to.on_stream_piece(link, from, tag, offset, total, bytes.to_vec())
-                .await;
+            if !r.open.contains_key(&tag) {
+                r.open.insert(tag, r.to.stream_open(&from, tag));
+            }
+            let end = u64::from(offset) + bytes.len() as u64;
+            let took =
+                r.to.on_stream_piece(link, from, tag, offset, total, bytes.to_vec())
+                    .await;
+            if !took || end >= u64::from(total) {
+                r.open.remove(&tag);
+            }
         }
         bf => r.to.on_frame(r.to_link, Some(r.from_peer.clone()), bf),
+    }
+}
+
+/// A frame the line lost. A stream that loses a piece is cut there: its
+/// reader hears the end, and what crosses of the want afterwards is a stream
+/// of its own.
+fn lost(r: &mut Route, bf: &BlobFrame, streams: bool) {
+    if let (BlobFrame::Piece { tag, .. }, true) = (bf, streams) {
+        r.open.remove(tag);
     }
 }
 
@@ -931,6 +964,7 @@ fn connect_how(
                 to_link: ly,
                 from_peer: x.peer.clone(),
                 seen: 0,
+                open: HashMap::new(),
             },
             held_y.clone(),
         ),
@@ -944,6 +978,7 @@ fn connect_how(
                 to_link: lx,
                 from_peer: y.peer.clone(),
                 seen: 0,
+                open: HashMap::new(),
             },
             held_x.clone(),
         ),
@@ -958,6 +993,8 @@ fn connect_how(
                         let to = if r.from_peer == px { &py } else { &px };
                         if told(&r.from_peer, to, &bf) {
                             arrive(r, bf, streams).await;
+                        } else {
+                            lost(r, &bf, streams);
                         }
                     }
                 }
@@ -969,6 +1006,8 @@ fn connect_how(
                             let to = if r.from_peer == px { &py } else { &px };
                             if told(&r.from_peer, to, &bf) {
                                 arrive(r, bf, streams).await;
+                            } else {
+                                lost(r, &bf, streams);
                             }
                         }
                     }
@@ -1239,7 +1278,7 @@ async fn a_pull_on_two_real_adapters_with_no_holder_list_lands_the_bytes() {
         }
     }
     assert_eq!(
-        b_live.store.has_blobs(&[id]).await.unwrap(),
+        b_live.store.has_blobs(&frow, &[id]).await.unwrap(),
         vec![false],
         "B does not hold the bytes"
     );
@@ -1263,7 +1302,7 @@ async fn a_pull_on_two_real_adapters_with_no_holder_list_lands_the_bytes() {
     let pull = b.blobs.pull(frow, None).await.expect("started");
     let end = within(60, pull.done()).await.expect("ended in time");
     assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
-    assert_eq!(b_store.has_blobs(&[id]).await.unwrap(), vec![true]);
+    assert_eq!(b_store.has_blobs(&frow, &[id]).await.unwrap(), vec![true]);
     assert_eq!(&*b_store.get_blob(&id).await.unwrap().unwrap(), &bytes[..]);
     assert!(to_b.load(Ordering::Relaxed) > 0);
     assert!(
@@ -1377,7 +1416,11 @@ async fn tree_row_store_witness() {
             Holders::Peers(vec![pa.clone()]),
             "{n}: the one that signed for the bytes"
         );
-        assert_eq!(s.has_blobs(&[id]).await.unwrap(), vec![false], "{n}");
+        assert_eq!(
+            s.has_blobs(&w.row, &[id]).await.unwrap(),
+            vec![false],
+            "{n}"
+        );
     }
     // The candidate scan's question, put to B's store: both linked peers are
     // in the row's audience (B holds no bytes, so the answer is the wait).
@@ -1426,7 +1469,10 @@ async fn tree_row_store_witness() {
         MayServe::Yes { .. }
     ));
     assert_eq!(evict_tree_cache(&w.b.store, 0).await, vec![w.hash]);
-    assert_eq!(w.b.store.has_blobs(&[id]).await.unwrap(), vec![false]);
+    assert_eq!(
+        w.b.store.has_blobs(&w.row, &[id]).await.unwrap(),
+        vec![false]
+    );
     assert_eq!(
         w.b.store.may_serve_blob(&pc, &w.row, &id).await.unwrap(),
         not_held,
@@ -1435,7 +1481,10 @@ async fn tree_row_store_witness() {
     assert_eq!(w.b.store.blob_plan(&w.row).await.unwrap(), head);
     // The author's own blob is kept by an evict.
     assert!(evict_tree_cache(&w.a.store, 0).await.is_empty());
-    assert_eq!(w.a.store.has_blobs(&[id]).await.unwrap(), vec![true]);
+    assert_eq!(
+        w.a.store.has_blobs(&w.row, &[id]).await.unwrap(),
+        vec![true]
+    );
 }
 
 /// CIRISEdge#1128, the wire's half: B pulls the tree row. The holders its
@@ -1583,7 +1632,7 @@ async fn tree_row_pull_witness() {
         log.push(ev);
     }
     assert!(to_a.load(Ordering::Relaxed) > 0, "A was asked");
-    assert_eq!(b_store.has_blobs(&[id]).await.unwrap(), vec![true]);
+    assert_eq!(b_store.has_blobs(&w.row, &[id]).await.unwrap(), vec![true]);
     assert_eq!(&*b_store.get_blob(&id).await.unwrap().unwrap(), &w.blob[..]);
     assert_eq!(
         node_b.count(CANDIDATE_SCAN),
@@ -2104,8 +2153,8 @@ impl StorePort for PlanSays {
     async fn blob_plan(&self, _row: &RowId) -> Result<PlanStep, PortError> {
         (self.plan)()
     }
-    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
-        self.inner.has_blobs(ids).await
+    async fn has_blobs(&self, row: &RowId, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        self.inner.has_blobs(row, ids).await
     }
     async fn may_serve_blob(
         &self,
@@ -2224,8 +2273,8 @@ impl StorePort for NoPlan {
     async fn declared_size(&self, _row: &RowId) -> Result<Option<u64>, PortError> {
         self.size.clone()
     }
-    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
-        self.inner.has_blobs(ids).await
+    async fn has_blobs(&self, row: &RowId, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        self.inner.has_blobs(row, ids).await
     }
     async fn may_serve_blob(
         &self,
@@ -3238,8 +3287,8 @@ impl StorePort for SlowServe {
     async fn holders_of(&self, row: &RowId) -> Result<Holders, PortError> {
         self.inner.holders_of(row).await
     }
-    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
-        self.inner.has_blobs(ids).await
+    async fn has_blobs(&self, row: &RowId, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        self.inner.has_blobs(row, ids).await
     }
     async fn may_serve_blob(
         &self,

@@ -1093,6 +1093,40 @@ async fn call_a_member_comes_back_on_its_own_leaf() {
     drop(c);
 }
 
+/// The one who opened the call leaves it and comes back while the one who answered is still
+/// on the way in, before the Commit that lets him in was made and after it. Would catch: a
+/// Welcome that is worth nothing then, a second group, and an opener who waits to be let in.
+#[tokio::test]
+async fn call_who_opened_it_comes_back_while_the_other_is_on_the_way_in() {
+    for committed in [false, true] {
+        let w = world();
+        w.seat_devices(&["alice", "bob"]);
+        let a = device(&w, "alice").await;
+        a.wire.start_call_group(&room(), CALL, NOW).await.unwrap();
+        let b = device(&w, "bob").await;
+        let vb = b.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+        let (at, bob) = (room(), member_of("bob"));
+        let add = || a.wire.call_add(&at, &CALL, bob, "bob", 0);
+        add().await.unwrap();
+        if committed {
+            a.tick(0).await;
+        }
+        a.wire.leave_call(&room(), &CALL).await;
+        a.tick(1_000).await;
+        assert_eq!(call_commits(&w, CALL).len(), usize::from(committed));
+        let va = a.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+        assert_eq!(va.borrow().state, CallGroupState::In, "{committed}");
+        // Her call names him again.
+        add().await.unwrap();
+        a.tick(2_000).await;
+        b.tick(20_000).await;
+        assert_eq!(vb.borrow().state, CallGroupState::In, "{committed}");
+        assert_eq!(call_commits(&w, CALL).len(), 1, "{committed}");
+        assert_eq!((va.borrow().epoch, vb.borrow().epoch), (1, 1));
+        assert!(seed_of(&va).is_some() && seed_of(&va) == seed_of(&vb));
+    }
+}
+
 /// Would catch: a call let in by anyone who asks: a device with no seat in the
 /// room, or of a member whose removal is owed.
 #[tokio::test]
@@ -1401,6 +1435,55 @@ async fn call_pools_of_many_rooms_fill_in_turn_and_in_full_after_a_call() {
     a.wire.start_call_group(&rooms[4], CALL, NOW).await.unwrap();
     a.tick(4_100).await;
     assert_eq!(per_room(), [2, 2, 2, 2, 5]);
+}
+
+/// Somebody comes into a call, and a device of it has not read their leaf yet. What it reads
+/// before it does, and has the call's next key with it, does not grow with the rooms it is in.
+///
+/// Would catch: a round that goes through every room once before the call's turn comes again
+/// (#1278).
+#[tokio::test]
+async fn call_the_key_waits_for_no_other_room() {
+    let mut seen = Vec::new();
+    for more in [0, 6] {
+        let w = world();
+        let (a, va, others) = in_call(&w, &["bob"]).await;
+        let (b, vb) = &others[0];
+        for n in 0..more {
+            let r = room_ref(&format!("more-{n}"));
+            let seat = b.seat_of(MlsVoice::Public);
+            b.wire.install_seat(&r, seat, NOW).await.unwrap();
+            let heads = roster("alice", &[], &[]);
+            b.wire.note_roster(&r, heads, 0).await.unwrap();
+        }
+        for at in 1..10 {
+            b.tick(at * 1_000).await;
+        }
+        w.seat_devices(&["alice", "bob", "carol"]);
+        let c = device(&w, "carol").await;
+        c.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+        a.wire
+            .call_add(&room(), &CALL, "carol", "carol", 20_000)
+            .await
+            .unwrap();
+        a.tick(20_000).await;
+        let next = va.borrow().epoch;
+        assert_eq!(vb.borrow().epoch + 1, next, "bob has not read it yet");
+        let (ledger, begun) = (Arc::clone(&w.ledger), w.reads());
+        let first = Arc::new(Mutex::new(None));
+        let at = Arc::clone(&first);
+        w.door.read_late(move || {
+            let reads = ledger.lock().unwrap().reads - begun;
+            at.lock().unwrap().get_or_insert(reads);
+        });
+        b.tick(20_000).await;
+        assert_eq!(vb.borrow().epoch, next);
+        assert!(call_key(vb, next).is_some(), "with its key, in one round");
+        let reads = first.lock().unwrap().expect("the leaf was read late");
+        seen.push(reads);
+    }
+    println!("store reads until the leaf is read, in one room and in seven: {seen:?}");
+    assert_eq!(seen[0], seen[1]);
 }
 
 /// The store reads a round makes for a running call do not grow with the calls the

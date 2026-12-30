@@ -4119,7 +4119,7 @@ async fn offer_gate(
             return Gated::Ends(MayServe::Waiting(wait_unavailable()));
         }
     };
-    let Ok(held) = store.has_blobs(std::slice::from_ref(id)).await else {
+    let Ok(held) = store.has_blobs(row, std::slice::from_ref(id)).await else {
         count(STORE_WAIT);
         return Gated::Ends(MayServe::Waiting(wait_unavailable()));
     };
@@ -4484,7 +4484,7 @@ async fn run_job(
         Job::Has { row, ids } => {
             let mut held = Vec::with_capacity(ids.len());
             for part in ids.chunks(MAX_HAS_BLOBS) {
-                if let Ok(v) = store.has_blobs(part).await {
+                if let Ok(v) = store.has_blobs(&row, part).await {
                     held.extend(part.iter().copied().zip(v));
                 } else {
                     // Unknown is "not held": adopt answers AlreadyHeld.
@@ -4638,7 +4638,7 @@ async fn run_job(
             for (row, id) in items {
                 // A held withdrawal cuts the bytes; an eviction already has.
                 let _ = store.cut_blob_if_withdrawn(&row).await;
-                let held = if let Ok(v) = store.has_blobs(std::slice::from_ref(&id)).await {
+                let held = if let Ok(v) = store.has_blobs(&row, std::slice::from_ref(&id)).await {
                     v.first().copied().unwrap_or(true)
                 } else {
                     count(STORE_WAIT);

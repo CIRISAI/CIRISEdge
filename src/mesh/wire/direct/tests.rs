@@ -277,13 +277,13 @@ async fn a_request_from_a_peer_with_standing_is_accepted_with_escalation_and_gua
     );
 }
 
-/// An unattributed link is refused at once, and nothing is shown.
+/// On an unattributed link the answer is "not yet" at once, and nothing is shown.
 #[tokio::test(start_paused = true)]
-async fn a_request_on_an_unattributed_link_is_refused_at_once() {
+async fn a_request_on_an_unattributed_link_is_answered_not_yet_at_once() {
     let r = rig(DirectConfig::default(), FWD);
     r.wire.link_event(requested(5));
     pass(10).await;
-    assert_eq!(r.calls(), vec!["answer 5 reject"]);
+    assert_eq!(r.calls(), vec!["answer 5 not_yet"]);
     assert_eq!(r.count("direct_request_unattributed"), 1);
 }
 
@@ -730,7 +730,7 @@ async fn direct_failed_event_keeps_the_reject_reason_byte_and_the_next_retry() {
     );
     assert_eq!((knocks, sprayed_ports, birthday_sockets), (14, 6, 2));
     assert_eq!(r.count("direct_failed_rejected_holding"), 1);
-    // A plain reject is `_other`; a not-yet is `_not_yet` and costs no attempt.
+    // A plain reject is `_other`; a not-yet is `_not_yet`.
     let r = rig(DirectConfig::default(), FWD);
     r.proposing(1).await;
     r.wire.link_event(LinkEvent::DirectFailed {
@@ -764,7 +764,7 @@ async fn direct_failed_event_keeps_the_reject_reason_byte_and_the_next_retry() {
         PathEventKind::DirectFailed {
             failure: "direct_failed_rejected_not_yet",
             reject_reason: Some(0x13),
-            attempt: 0,
+            attempt: 1,
             ..
         }
     ));
@@ -1041,7 +1041,7 @@ async fn an_address_goes_out_only_on_the_stores_yes_at_that_moment() {
     let waiting = || MayShow::Waiting(WaitKind::Other(Arc::from("room")));
     for (answer, call, token) in [
         (MayShow::Yes, "show 1", None),
-        (MayShow::No, "end 1 Reject", Some(ADDRESS_HELD_NO)),
+        (MayShow::No, "end 1 NotYet", Some(ADDRESS_HELD_NO)),
         (waiting(), "end 1 NotYet", Some(ADDRESS_HELD_WAITING)),
     ] {
         for by_us in [true, false] {
@@ -1081,7 +1081,7 @@ async fn a_no_during_the_probe_ends_the_attempt_at_once() {
         r.store.set_may_show(peer(1), MayShow::No);
         r.wire.standing_changed(Some(peer(1)));
         pass(10).await;
-        assert!(r.calls().contains(&"end 1 Reject".to_owned()), "{by_us}");
+        assert!(r.calls().contains(&"end 1 NotYet".to_owned()), "{by_us}");
         assert_eq!(r.count("direct_attempt_ended_no_standing"), 1);
         if !by_us {
             continue;

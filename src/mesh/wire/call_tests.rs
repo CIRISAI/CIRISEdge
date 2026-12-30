@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ciris_crypto::composite::CompositeSigningKey;
 use rand::rngs::StdRng;
-use rand::SeedableRng;
+use rand::{Rng, SeedableRng};
 
 use super::*;
 use crate::call::api::TokioClock;
@@ -190,7 +190,13 @@ impl World {
     }
 
     fn build(names: &[&'static str], hub: GroupHub, ahead: &[u64], keeps: bool) -> Self {
-        let net = MemNet::new(1);
+        // The line's losses are drawn from this number: the same one loses
+        // the same datagrams in every run, so a red test means the code
+        // changed and not the dice. Whoever runs a test many times to see
+        // how a call fares on a line that loses sets NET_SEED to another
+        // number each time, or every run is the one pattern again.
+        let seed = std::env::var("NET_SEED").ok().and_then(|s| s.parse().ok());
+        let net = MemNet::new(seed.unwrap_or(1));
         let members = Arc::new(TestMembers {
             verdicts: Mutex::new(HashMap::new()),
             unavailable: AtomicBool::new(false),
@@ -986,17 +992,18 @@ async fn members_of_two_calls_get_no_leg_and_no_redial() {
         );
         assert!(w.nodes[i].wire.call_reach().await.unwrap().is_empty());
     }
-    // Bob moves to alice's call: he is let in and the one link is a leg.
+    // Bob moves to alice's call: she let him in when she opened it, for he attends, and the
+    // one link is a leg.
     w.nodes[1].wire.end_call().unwrap();
     let spec = JoinSpec {
         call_id: CallId([1; 32]),
         opened: false,
         ..w.spec(1)
     };
-    assert!(matches!(
+    assert_eq!(
         w.nodes[1].wire.join(spec).await.unwrap(),
-        JoinOutcome::Waiting { .. }
-    ));
+        JoinOutcome::Started
+    );
     tokio::time::sleep(Duration::from_secs(5)).await;
     for i in 0..2 {
         assert_eq!(leg_ups(&events(&w.nodes[i].wire).await).len(), 1);
@@ -1032,7 +1039,12 @@ async fn members_of_one_call_get_one_checked_leg() {
 #[tokio::test(start_paused = true)]
 async fn a_joiner_asks_is_let_in_and_hears() {
     let mut w = World::with_hub(&["alice", "bob"], GroupHub::new());
-    w.nodes[0].wire.join(w.spec(0)).await.unwrap();
+    // Her host has not heard of him: he asks.
+    let alone = JoinSpec {
+        attendees: vec![PeerRef::new("alice")],
+        ..w.spec(0)
+    };
+    w.nodes[0].wire.join(alone).await.unwrap();
     let sa = w.publish(0).await;
     assert_eq!(
         w.nodes[1].wire.join(w.spec(1)).await.unwrap(),
@@ -1056,6 +1068,8 @@ async fn a_joiner_asks_is_let_in_and_hears() {
     w.connect(0, 1).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     let sb = w.publish(1).await;
+    let both = w.spec(0).attendees;
+    w.nodes[0].wire.set_call_attendees(both).unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     w.talk(0, sa, "a", 3).await;
     w.talk(1, sb, "b", 3).await;
@@ -1127,6 +1141,36 @@ async fn a_join_nobody_answers_ends_by_name_and_a_new_call_opens() {
         w.nodes[1].wire.join(spec).await.unwrap(),
         JoinOutcome::Started
     );
+}
+
+/// One opens the call and the other, who attends, is not let in for a while. Would catch: the
+/// first told after five seconds that nobody is reached, who then gives the call up for a new
+/// one just before the other is in.
+#[tokio::test(start_paused = true)]
+async fn who_opens_a_call_waits_for_the_other_to_be_let_in() {
+    let w = World::with_hub(&["alice", "bob"], GroupHub::new());
+    let spec = JoinSpec {
+        opened: true,
+        ..w.spec(0)
+    };
+    w.nodes[0].wire.join(spec).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    let stranded = |ev: &[WireEvent]| {
+        ev.iter().any(|e| {
+            matches!(
+                e,
+                WireEvent::Call {
+                    event: CallEvent::Stranded,
+                    ..
+                }
+            )
+        })
+    };
+    let ev = events(&w.nodes[0].wire).await;
+    assert!(!stranded(&ev), "{ev:?}");
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    let ev = events(&w.nodes[0].wire).await;
+    assert!(stranded(&ev), "not for ever: {ev:?}");
 }
 
 async fn events(w: &CallWire) -> Vec<WireEvent> {
@@ -1332,14 +1376,15 @@ async fn a_link_attributed_after_the_start_joins_the_call_and_a_stranger_does_no
     );
 }
 
-/// A joiner whose call has a member it reaches waits on: its Commit is on the
-/// way. Nobody is waited for without end, and a member that is gone is waited
-/// for no longer than one that never was.
+/// A joiner waits a minute to be let in, whether it reaches a member, reached one, or
+/// has no link of the call yet: its Commit comes over the mesh. Nobody is waited for
+/// without end.
 ///
 /// Would catch: a joiner that gives up twenty seconds after it asked, a second
-/// before it is let in (CIRISServer#1121).
+/// before it is let in (CIRISServer#1121), and one that does so because the call's own
+/// link is only being dialled.
 #[tokio::test(start_paused = true)]
-async fn a_joiner_waits_on_while_a_member_is_reached() {
+async fn a_joiner_waits_a_minute_to_be_let_in() {
     let ended = |ev: &[WireEvent]| {
         ev.iter()
             .any(|e| matches!(e, WireEvent::Ended(s) if s.cause == token::NOT_LET_IN))
@@ -1365,12 +1410,47 @@ async fn a_joiner_waits_on_while_a_member_is_reached() {
                 over = Some(s);
             }
         }
-        match (gone_at, let_in_at) {
-            (_, Some(_)) => assert_eq!(over, None, "let in late, and in the call"),
-            (Some(_), _) => assert!(matches!(over, Some(33..=36)), "{over:?}"),
-            _ => assert!(matches!(over, Some(59..=61)), "{over:?}"),
+        match let_in_at {
+            Some(_) => assert_eq!(over, None, "let in late, and in the call"),
+            None => assert!(matches!(over, Some(59..=61)), "{over:?}"),
         }
     }
+}
+
+/// One opened the call and the other attends, and no link of the call is up yet: he is let
+/// in all the same, and they hear each other's keys the moment there is one. A third is not:
+/// two could let her in at the same time, so she asks one of them over a link.
+///
+/// Would catch: an opener who lets nobody in before they asked over the call's own link,
+/// which on slow devices takes as long as all the rest.
+#[tokio::test(start_paused = true)]
+async fn who_opened_a_call_lets_the_first_in_before_there_is_a_link() {
+    let started = |ev: &[WireEvent]| ev.iter().any(|e| matches!(e, WireEvent::Started { .. }));
+    let mut w = World::with_hub(&["alice", "bob", "carol"], GroupHub::new());
+    let named = |w: &World, n: usize, who: &[&str]| JoinSpec {
+        opened: n == 0,
+        attendees: who.iter().map(|p| PeerRef::new(p)).collect(),
+        ..w.spec(n)
+    };
+    let two = ["alice", "bob"];
+    w.nodes[1].wire.join(named(&w, 1, &two)).await.unwrap();
+    w.nodes[0].wire.join(named(&w, 0, &two)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(started(&events(&w.nodes[1].wire).await), "bob is in");
+    let all = ["alice", "bob", "carol"];
+    w.nodes[2].wire.join(named(&w, 2, &all)).await.unwrap();
+    for n in 0..2 {
+        let peers = all.iter().map(|p| PeerRef::new(p)).collect();
+        w.nodes[n].wire.set_call_attendees(peers).unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(!started(&events(&w.nodes[2].wire).await), "carol asks");
+    w.connect(0, 1).await;
+    w.connect(1, 2).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(started(&events(&w.nodes[2].wire).await), "and is in");
+    let reach = w.nodes[0].wire.call_reach().await.unwrap();
+    assert_eq!(reach, vec![PeerRef::new("bob")]);
 }
 
 /// The call tells its group whom it reaches, how far each of them is, and which
@@ -2515,6 +2595,8 @@ async fn large_pictures_come_whole_over_a_line_that_loses() {
     let came = both_ways(&w, 300_000, 20_000, 2).await;
     for (n, c) in came.iter().enumerate() {
         let counts = w.nodes[n].wire.call_counters();
+        // The latest of each, for whoever reads a run that passed.
+        eprintln!("node {n}: {c:?}");
         assert_eq!(
             (c.large, c.small, c.sounds),
             (2, 58, 60),
@@ -3085,13 +3167,12 @@ async fn where_not_even_the_sound_fits_what_comes_is_in_time() {
     assert!(each[2..].iter().all(|(_, late)| *late <= 400), "{all}");
 }
 
-/// Four who talk, all linked to each other, over lines on which not every sound fits.
-/// Would catch: a listener who is thrown out for want of room and hears nothing more of
-/// one speaker to the end of the call, where all could be a little thinner
-/// (CIRISServer#1130).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
-    const STEPS: u64 = 900;
+/// Four who talk, all linked to each other, over lines on which not every sound fits. Each
+/// line has a width and a delay of its own, and each speaker their own beat, by `seed`.
+/// Answers, for each listener and speaker, how many sounds came of each three seconds.
+async fn four_over_narrow_lines(seed: u64) -> (Vec<Vec<[u32; 6]>>, String) {
+    const STEPS: u64 = 3_600;
+    let mut draw = StdRng::seed_from_u64(seed);
     let names = ["alice", "bob", "carol", "dave"];
     let mut w = World::new(&names).await;
     for a in 0..4 {
@@ -3100,18 +3181,17 @@ async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
         }
     }
     for a in &w.nodes {
-        for b in &w.nodes {
+        for b in w.nodes.iter().filter(|b| b.hash != a.hash) {
+            let delay = draw.gen_range(5..=60);
             let model = crate::mesh::link::mem::DatagramModel {
                 mtu: 1_323,
-                delay_ms: 10..=10,
-                rate_bps: Some(170_000),
+                delay_ms: delay..=delay + draw.gen_range(0..=10),
+                rate_bps: Some(draw.gen_range(150_000..=200_000)),
                 overhead: 97,
                 max_age_ms: 8_000,
                 ..Default::default()
             };
-            if a.hash != b.hash {
-                w.net.set_datagram_model(a.hash, b.hash, model);
-            }
+            w.net.set_datagram_model(a.hash, b.hash, model);
         }
     }
     w.hear_the_line();
@@ -3120,6 +3200,7 @@ async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
     for n in 0..4 {
         voices.push(w.publish(n).await);
     }
+    let beats: Vec<u64> = (0..4).map(|_| draw.gen_range(0..4)).collect();
     tokio::time::sleep(Duration::from_secs(1)).await;
     let start = w.nodes[0].clock.now_ms();
     let hears: Vec<_> = w
@@ -3128,7 +3209,6 @@ async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
         .map(|n| {
             let (wire, voices) = (n.wire.clone(), voices.clone());
             tokio::spawn(async move {
-                // Of each speaker, in each three seconds.
                 let mut came = vec![[0u32; 6]; 4];
                 while let Ok(Some(f)) =
                     tokio::time::timeout(Duration::from_secs(3), wire.next_call_frame()).await
@@ -3143,8 +3223,12 @@ async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
             })
         })
         .collect();
+    // A beat of 5 ms, of which every fourth is a speaker's own.
     for i in 0..STEPS {
-        for (node, voice) in w.nodes.iter().zip(&voices) {
+        for ((node, voice), beat) in w.nodes.iter().zip(&voices).zip(&beats) {
+            if i % 4 != *beat {
+                continue;
+            }
             let frame = MediaFrame {
                 codec: CodecClass::Opaque,
                 layer: Layer::BASE,
@@ -3153,7 +3237,7 @@ async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
             };
             node.wire.push_media(*voice, frame).unwrap();
         }
-        let wait = (start + (i + 1) * 20).saturating_sub(w.nodes[0].clock.now_ms());
+        let wait = (start + (i + 1) * 5).saturating_sub(w.nodes[0].clock.now_ms());
         tokio::time::sleep(Duration::from_millis(wait)).await;
     }
     let mut came = Vec::new();
@@ -3161,24 +3245,33 @@ async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
         came.push(h.await.unwrap());
     }
     let counts: Vec<_> = w.nodes.iter().map(|n| n.wire.call_counters()).collect();
-    let all = format!("{came:?}; {counts:?}");
-    println!("{all}");
-    assert!(
-        counts.iter().any(|c| c.contains_key("call_sound_over")),
-        "all fits: {all}"
-    );
-    for (listener, came) in came.iter().enumerate() {
-        for (speaker, came) in came.iter().enumerate().filter(|(s, _)| *s != listener) {
-            // Of 150 in each three seconds, and of 750 in all of them.
-            let all_of = came[1..].iter().sum::<u32>();
-            assert!(
-                came[1..].iter().all(|n| *n >= 30) && all_of >= 250,
-                "{} of {}; {all}",
-                names[listener],
-                names[speaker]
-            );
+    (came.clone(), format!("{came:?}; {counts:?}"))
+}
+
+/// Would catch: a listener who is thrown out for want of room and hears nothing more of
+/// one speaker to the end of the call, where all could be a little thinner
+/// (CIRISServer#1130); a voice that takes the loss of two full lines whole; and signs of life
+/// that make what comes after them late (#1271). `SEEDS` sets others, as `100..200`.
+#[tokio::test(start_paused = true)]
+async fn where_not_every_sound_fits_nobody_loses_a_speaker() {
+    let seeds = std::env::var("SEEDS").unwrap_or_else(|_| "0..8".to_owned());
+    let (from, to) = seeds.split_once("..").unwrap();
+    let mut lost = Vec::new();
+    for seed in from.parse::<u64>().unwrap()..to.parse().unwrap() {
+        let (came, all) = Box::pin(four_over_narrow_lines(seed)).await;
+        println!("{seed}: {all}");
+        assert!(all.contains("call_sound_over"), "all fits: {seed}: {all}");
+        for (listener, came) in came.iter().enumerate() {
+            for (speaker, came) in came.iter().enumerate().filter(|(s, _)| *s != listener) {
+                // Of 150 in each three seconds, and of 750 in all of them.
+                let all_of = came[1..].iter().sum::<u32>();
+                if came[1..].iter().any(|n| *n < 30) || all_of < 250 {
+                    lost.push((seed, listener, speaker, *came));
+                }
+            }
         }
     }
+    assert!(lost.is_empty(), "seed, listener, speaker: {lost:?}");
 }
 
 /// Four with a voice and a picture each, all linked to each other, each with one uplink
@@ -3647,16 +3740,10 @@ async fn low_for(
     (low, falls, counts)
 }
 
-/// `UP`, `WANTS` (bit/s) and `SECONDS` set other lines, `APP=jumps` an older app.
-async fn all_over_the_first(through: bool, wants: u64) {
-    let from_env = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().unwrap());
-    let seconds = from_env("SECONDS", 40);
-    let (up, wants) = (from_env("UP", 5_000_000), from_env("WANTS", wants));
-    let jumps = std::env::var("APP").is_ok_and(|v| v == "jumps");
-    // As a phone sends: a sound every 20 ms, and 15 pictures a second.
-    let per_s = from_env("PICTURES", 15);
-    let names = ["alice", "bob", "carol", "dave"];
-    let mut w = World::new(&names).await;
+/// Four in a call where the first has a line of `up` bit/s. Where it goes `through`, the
+/// others' links to each other run over that line as well.
+async fn four_over_the_first(names: &[&'static str; 4], through: bool, up: u64) -> World {
+    let mut w = World::new(names).await;
     for a in 0..4 {
         for b in (a + 1..4).filter(|_| a == 0 || through) {
             let path = if a == 0 {
@@ -3687,6 +3774,108 @@ async fn all_over_the_first(through: bool, wants: u64) {
         }
     }
     w.hear_the_line();
+    w
+}
+
+/// Four who talk, without a picture, all over the line of one of them, which does not carry
+/// every sound: it takes some from each voice a listener hears, and first the copies that are
+/// sent in reserve. `UP` sets another line, `SECONDS` another length.
+///
+/// Would catch: a listener who has one speaker at half and the others whole, for half a
+/// minute, because in the common beat of 20 ms the same one always comes when the line is
+/// full (#1271).
+#[tokio::test(start_paused = true)]
+async fn where_not_every_voice_fits_none_is_lost_for_the_others() {
+    const STEP_S: u64 = 5;
+    let from_env = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().unwrap());
+    let (up, seconds) = (from_env("UP", 2_000_000), from_env("SECONDS", 40));
+    let names = ["alice", "bob", "carol", "dave"];
+    let w = four_over_the_first(&names, true, up).await;
+    w.join_all().await;
+    let mut voices = Vec::new();
+    for n in 0..4 {
+        voices.push(w.publish(n).await);
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let start = w.nodes[0].clock.now_ms();
+    let steps = usize::try_from(seconds / STEP_S).unwrap();
+    let hears: Vec<_> = w
+        .nodes
+        .iter()
+        .map(|n| {
+            let (wire, voices) = (n.wire.clone(), voices.clone());
+            tokio::spawn(async move {
+                let mut came = vec![vec![0u32; steps]; 4];
+                while let Ok(Some(f)) =
+                    tokio::time::timeout(Duration::from_secs(3), wire.next_call_frame()).await
+                {
+                    let of = voices.iter().position(|v| *v == f.stream).unwrap();
+                    let at = f.source_ms.saturating_sub(start) / 1_000 / STEP_S;
+                    if let Some(n) = came[of].get_mut(usize::try_from(at).unwrap()) {
+                        *n += 1;
+                    }
+                }
+                came
+            })
+        })
+        .collect();
+    for i in 0..seconds * 50 {
+        for (node, voice) in w.nodes.iter().zip(&voices) {
+            let frame = MediaFrame {
+                codec: CodecClass::Opaque,
+                layer: Layer::BASE,
+                bytes: vec![7; 80],
+                capture_ms: node.clock.now_ms(),
+            };
+            node.wire.push_media(*voice, frame).unwrap();
+        }
+        let wait = (start + (i + 1) * 20).saturating_sub(w.nodes[0].clock.now_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    let mut table = String::new();
+    // The first ten seconds are for finding out what fits.
+    let (mut all, mut of, mut alone, mut worst) = (0, 0, 0, 100);
+    for (l, h) in hears.into_iter().enumerate() {
+        let came = h.await.unwrap();
+        let others: Vec<usize> = (0..4).filter(|s| *s != l).collect();
+        let per = u32::try_from(STEP_S * 50).unwrap();
+        for s in &others {
+            let pct: Vec<u32> = came[*s].iter().map(|n| n * 100 / per).collect();
+            let line = format!("{} of {}: {pct:?}\n", names[l], names[*s]);
+            table.push_str(&line);
+            let later = &pct[2..];
+            let mean = later.iter().sum::<u32>() / u32::try_from(later.len()).unwrap();
+            worst = worst.min(mean);
+            (all, of) = (all + mean, of + 1);
+        }
+        for step in 2..steps {
+            let in_it = |s: &usize| came[*s].get(step).map_or(0, |n| n * 100 / per);
+            let mut three: Vec<u32> = others.iter().map(in_it).collect();
+            three.sort_unstable();
+            alone += u32::from(three[0] < 80 && three[1] >= 90);
+        }
+    }
+    let counts: Vec<_> = w.nodes.iter().map(|n| n.wire.call_counters()).collect();
+    println!(
+        "{table}VOICES mean {} worst {worst} one alone {alone}\n{counts:?}",
+        all / of
+    );
+    assert!(
+        alone == 0 && worst >= 80,
+        "{table}{alone} {worst} {counts:?}"
+    );
+}
+
+/// `UP`, `WANTS` (bit/s) and `SECONDS` set other lines, `APP=jumps` an older app.
+async fn all_over_the_first(through: bool, wants: u64) {
+    let from_env = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().unwrap());
+    let seconds = from_env("SECONDS", 40);
+    let (up, wants) = (from_env("UP", 5_000_000), from_env("WANTS", wants));
+    let jumps = std::env::var("APP").is_ok_and(|v| v == "jumps");
+    // As a phone sends: a sound every 20 ms, and 15 pictures a second.
+    let per_s = from_env("PICTURES", 15);
+    let names = ["alice", "bob", "carol", "dave"];
+    let w = four_over_the_first(&names, through, up).await;
     w.join_all().await;
     let mut streams = Vec::new();
     for n in &w.nodes {

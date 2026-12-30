@@ -143,6 +143,41 @@ async fn a_failed_upgrade_fails_both_ends_and_the_link_stays_relayed() {
     );
 }
 
+/// Both ends ask at once. The one that dialled the link asks on, and the other's gives way
+/// and is asked, whichever was first.
+#[tokio::test(start_paused = true)]
+async fn of_two_that_ask_at_once_the_one_that_dialled_asks() {
+    for first in [true, false] {
+        let mut w = w().await;
+        w.net.script_direct(A, B, DirectScript::Ask, None);
+        if first {
+            w.a.propose_direct(w.la).await.unwrap();
+            w.b.propose_direct(w.lb).await.unwrap();
+            assert_eq!(
+                next(&mut w.eb).await,
+                LinkEvent::DirectRequested { link: w.lb }
+            );
+            // Its host was proposing, and says so.
+            w.b.answer_direct(w.lb, DirectAnswer::Reject).await.unwrap();
+        } else {
+            w.b.propose_direct(w.lb).await.unwrap();
+            w.a.propose_direct(w.la).await.unwrap();
+        }
+        let gave = next(&mut w.eb).await;
+        let glare = DirectFailure::Glare;
+        assert!(
+            matches!(gave, LinkEvent::DirectFailed { failure, .. } if failure == glare),
+            "{gave:?}"
+        );
+        assert_eq!(
+            next(&mut w.eb).await,
+            LinkEvent::DirectRequested { link: w.lb }
+        );
+        w.b.answer_direct(w.lb, DirectAnswer::Accept).await.unwrap();
+        assert!(matches!(next(&mut w.eb).await, LinkEvent::DirectUp { .. }));
+    }
+}
+
 /// An asked upgrade raises `DirectRequested` at the peer and waits: an accept
 /// moves both ends, a reject fails the proposer with `Rejected`, and an answer
 /// with nothing waiting is refused.

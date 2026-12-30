@@ -79,11 +79,11 @@ async fn get_blob_returns_the_adopted_bytes_byte_for_byte() {
     let s = store();
     let c = chunk(7, 4096);
     let ids = s.set_blob_row(row(1), &[Arc::clone(&c)], Audience::Everyone, false);
-    assert_eq!(s.has_blobs(&ids).await.unwrap(), vec![false]);
+    assert_eq!(s.has_blobs(&row(1), &ids).await.unwrap(), vec![false]);
     let out = s.adopt_blobs(&row(1), &[item(ids[0], &c)]).await.unwrap();
     assert_eq!(out, vec![AdoptOutcome::Admitted]);
     assert_eq!(s.get_blob(&ids[0]).await.unwrap().unwrap(), c);
-    assert_eq!(s.has_blobs(&ids).await.unwrap(), vec![true]);
+    assert_eq!(s.has_blobs(&row(1), &ids).await.unwrap(), vec![true]);
     // Again: already held, still the same bytes.
     let out = s.adopt_blobs(&row(1), &[item(ids[0], &c)]).await.unwrap();
     assert_eq!(out, vec![AdoptOutcome::AlreadyHeld]);
@@ -136,7 +136,7 @@ async fn an_unavailable_store_is_an_error_never_an_answer() {
     down!(s.blob_plan(&r));
     down!(s.plan_chunks(&r, 0, 8));
     down!(s.holders_of(&r));
-    down!(s.has_blobs(&[id]));
+    down!(s.has_blobs(&r, &[id]));
     down!(s.may_serve_blob(&p, &r, &id));
     down!(s.get_blob(&id));
     down!(s.adopt_blobs(&r, &[item]));
@@ -297,7 +297,7 @@ async fn the_plan_the_chunks_the_holders_and_the_owed_rows_are_answered() {
     );
     // The port's bounds.
     let many = vec![ids[0]; MAX_HAS_BLOBS + 1];
-    assert!(s.has_blobs(&many).await.is_err());
+    assert!(s.has_blobs(&row(1), &many).await.is_err());
 }
 
 /// A range read returns exactly the bytes asked, names the chunks not held,

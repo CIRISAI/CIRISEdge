@@ -62,6 +62,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use ciris_crypto::xwing::{XWingPublicKey, XWingSecretKey};
@@ -755,6 +756,8 @@ struct GroupSeen {
     /// Counted once as waiting (its `prev`, its leaf's key) or as wanting a
     /// vouch, or as deferred: fed again on each read round.
     waits: HashSet<RowId>,
+    /// Since when a Commit is listed that is not applied yet.
+    listed_at: HashMap<RowId, Instant>,
     stranded_told: bool,
     cursor: Option<MlsCursor>,
     /// Each Commit row that passed its checks (applied, recorded as a
@@ -790,6 +793,7 @@ impl GroupSeen {
         let listed: HashSet<RowId> = rows.iter().map(|c| c.row).collect();
         self.bad.retain(|r| listed.contains(r));
         self.waits.retain(|r| listed.contains(r));
+        self.listed_at.retain(|r, _| listed.contains(r));
         self.line_trees.retain(|r, _| listed.contains(&RowId(*r)));
         if self.line_trees.is_empty() {
             self.line_vouches.clear();
@@ -848,6 +852,8 @@ struct Rt {
     welcomes_waiting: HashMap<RowId, &'static str>,
     vouch_rows: HashMap<[u8; 32], RowId>,
     events: Vec<MlsOut>,
+    /// When the round in hand began, and how long after the one before it.
+    round: Option<(Instant, Duration)>,
     /// The seats installed so far.
     seats: u64,
     /// The pools looked at in the second that began at the first (patience clock).
@@ -1307,45 +1313,26 @@ impl MlsWire {
         // latest call goes first, then as the host installed its seats.
         rooms.sort();
         let mut rooms: Vec<String> = rooms.into_iter().map(|(_, _, k)| k).collect();
-        // A door that reads the store answers what it has not read yet with a
-        // wait and reads it after the pass (`LeafDoorPort::prime`); the pass
-        // runs again when that read anything, at most MLS_DOOR_PASSES times,
-        // so a leaf the door had not read costs a pass, not a tick.
-        for pass in 0..MLS_DOOR_PASSES {
-            if reads {
-                for r in rt.rooms.values_mut() {
-                    r.held = false;
-                    for j in r.joins.values_mut() {
-                        j.waited = false;
-                    }
-                    for c in r.calls.values_mut() {
-                        c.read_again();
-                    }
-                }
-                self.leave_where_out(&mut rt, &rooms, now_world).await;
-                rooms.retain(|r| rt.rooms.contains_key(r));
-                let targets = Self::welcome_targets(&rt, &rooms);
-                self.ingest_welcomes(&mut rt, &targets, now_world).await;
-            }
-            for room in &rooms {
-                if let Err(e) = self
-                    .room_tick(&mut rt, room, now_patience, now_world, reads)
-                    .await
-                {
-                    self.bump(MLS_ROOM_ROUND_FAILED);
-                    tracing::debug!(
-                        token = MLS_ROOM_ROUND_FAILED,
-                        error = %e,
-                        "mls room tick did not finish; retried next tick"
-                    );
-                }
-                self.calls_tick(&mut rt, room, now_patience, now_world, reads)
+        let before = rt.round.map(|(began, _)| began.elapsed());
+        rt.round = Some((Instant::now(), before.unwrap_or_default()));
+        if reads {
+            self.leave_where_out(&mut rt, &rooms, now_world).await;
+            rooms.retain(|r| rt.rooms.contains_key(r));
+        }
+        for room in &rooms {
+            // A door that reads the store answers what it has not read yet with a
+            // wait and reads it after the pass (`LeafDoorPort::prime`); the pass
+            // runs again when that read anything, at most MLS_DOOR_PASSES times,
+            // so a leaf the door had not read costs a pass, not a tick. One room
+            // after the other: the key of a call waits for no other room (#1278).
+            for pass in 0..MLS_DOOR_PASSES {
+                self.room_pass(&mut rt, room, now_patience, now_world, reads)
                     .await;
+                if pass + 1 == MLS_DOOR_PASSES || !self.cfg.door.prime().await {
+                    break;
+                }
+                self.bump(MLS_DOOR_PASS_AGAIN);
             }
-            if pass + 1 == MLS_DOOR_PASSES || !self.cfg.door.prime().await {
-                break;
-            }
-            self.bump(MLS_DOOR_PASS_AGAIN);
         }
         let out = std::mem::take(&mut rt.events);
         drop(rt);
@@ -1355,6 +1342,41 @@ impl MlsWire {
             self.timer_rounds.fetch_add(1, Ordering::AcqRel);
         }
         out
+    }
+
+    /// One pass over a room and its calls.
+    async fn room_pass(
+        &self,
+        rt: &mut Rt,
+        room: &str,
+        now_patience: u64,
+        now_world: u64,
+        reads: bool,
+    ) {
+        if reads {
+            if let Some(r) = rt.rooms.get_mut(room) {
+                r.held = false;
+                for j in r.joins.values_mut() {
+                    j.waited = false;
+                }
+                for c in r.calls.values_mut() {
+                    c.read_again();
+                }
+            }
+            let targets = Self::welcome_targets(rt, &[room.to_owned()]);
+            self.ingest_welcomes(rt, &targets, now_world).await;
+        }
+        let done = self.room_tick(rt, room, now_patience, now_world, reads);
+        if let Err(e) = done.await {
+            self.bump(MLS_ROOM_ROUND_FAILED);
+            tracing::debug!(
+                token = MLS_ROOM_ROUND_FAILED,
+                error = %e,
+                "mls room tick did not finish; retried next tick"
+            );
+        }
+        self.calls_tick(rt, room, now_patience, now_world, reads)
+            .await;
     }
 
     async fn room_tick(
@@ -2207,6 +2229,7 @@ impl MlsWire {
                 {
                     continue;
                 }
+                let listed = *seen.listed_at.entry(c.row).or_insert_with(Instant::now);
                 if let Some(token) = row_disagrees(c, &gref, &group_id) {
                     seen.bad.insert(c.row);
                     self.bump(token);
@@ -2239,6 +2262,9 @@ impl MlsWire {
                     Ok(crate::rooms::mls::CommitApplyOutcome::Applied(_)) => {
                         moved = true;
                         by_another |= me.as_deref() != Some(c.device.as_str());
+                        if gref.call().is_some() {
+                            log_call_commit(c.row, listed.elapsed(), rt.round);
+                        }
                     }
                     Ok(_) => {}
                     Err(e) => self.not_applied(rt.seen.entry(slot.clone()).or_default(), c.row, &e),
@@ -3961,6 +3987,12 @@ impl MlsWire {
         Err(MlsWireError::Refused(name))
     }
 
+    /// The rows this node's groups write are told to `sessions` at once
+    /// ([`MlsRows::tell`]).
+    pub fn tell_rows(&self, sessions: tokio::sync::broadcast::Sender<crate::store_port::NewRow>) {
+        self.rows.tell(sessions);
+    }
+
     /// The standing of `commit` in `gref` as last read (tests and the call keys).
     #[must_use]
     pub fn standing_of(&self, gref: &GroupRef, commit: &GRowId) -> StandingAnswer {
@@ -4268,6 +4300,19 @@ impl Outcome {
             | Self::Nothing(token) => token,
         }
     }
+}
+
+/// How long a call waited for its next key, and on what: on the row, which came at the
+/// earliest when the round before this one began, or on this node's work (#1278).
+fn log_call_commit(row: RowId, listed: Duration, round: Option<(Instant, Duration)>) {
+    let (began, before) = round.unwrap_or_else(|| (Instant::now(), Duration::ZERO));
+    tracing::info!(
+        commit = %hex::encode(&row.0[..4]),
+        listed_ms = listed.as_millis(),
+        round_ms = began.elapsed().as_millis(),
+        round_before_ms = before.as_millis(),
+        "mls: a call's Commit is applied"
+    );
 }
 
 /// Why a Commit row's message is not of the group its row states (CC 5.1

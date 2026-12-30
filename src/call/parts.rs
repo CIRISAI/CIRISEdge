@@ -37,7 +37,7 @@
 //! a sender that only waits to be told hears of a full line when seconds of pictures
 //! are on it, and can take none of them back. Sound does not wait for pictures. It has a
 //! bound of its own, for where a line does not even carry the sound: what goes over is
-//! left out, one here and one there, and does not pile up for seconds
+//! left out, from each speaker as much ([`super::thin`]), and does not pile up for seconds
 //! ([`Sent::room_for_sound`]).
 //!
 //! **Only between two that both know it.** Each end says so in its [`Carries`]
@@ -119,6 +119,10 @@ const REPORT_SOME: u32 = 8;
 const REPORT_SOME_BYTES: usize = 6 << 10;
 /// and else after this long: a call of sound alone has little room for it.
 const REPORT_MS: u64 = 250;
+/// A report that told of a picture coming ([`REPORT_SOME_BYTES`] or more) is
+/// said again after each of these, where less than a small picture has come
+/// since: see `Heard::again`.
+const REPORT_AGAIN_MS: [u64; 2] = [10, 30];
 
 /// How long the sender keeps what it sent.
 const KEEP_MS: u64 = 1_000;
@@ -853,6 +857,16 @@ pub struct Heard {
     reported_ms: u64,
     unreported: u32,
     unreported_bytes: usize,
+    /// How many times the last report of a picture is still said again
+    /// ([`REPORT_AGAIN_MS`]), even where next to nothing has come since. A
+    /// sender whose whole window that report covers sends no more of the
+    /// picture until it hears it; if the report is lost, nothing but its
+    /// sound comes from then on, and the next report would be a quarter
+    /// second away. Each report tells all that came, so the one after says
+    /// the lost one again. Twice, because once leaves the line that loses
+    /// both: the far end's own picture is on the way back at that moment,
+    /// and a line that loses for 20 ms loses the report and the one after.
+    again: usize,
 }
 
 impl Heard {
@@ -1134,6 +1148,14 @@ impl Heard {
             return None;
         }
         let (seq, at) = self.newest_part?;
+        // By bytes alone: eight sounds are no picture, and a call of sound
+        // has no room for a second report. Any other report is one more
+        // telling of the last picture.
+        self.again = if self.unreported_bytes >= REPORT_SOME_BYTES {
+            REPORT_AGAIN_MS.len()
+        } else {
+            self.again.saturating_sub(1)
+        };
         self.reported_ms = now_ms;
         self.unreported = 0;
         self.unreported_bytes = 0;
@@ -1148,7 +1170,9 @@ impl Heard {
 
     fn report_at(&self) -> Option<u64> {
         self.newest_part?;
+        let little = self.unreported < REPORT_SOME && self.unreported_bytes < REPORT_SOME_BYTES;
         let after = match (self.unreported, self.unreported_bytes) {
+            _ if self.again > 0 && little => REPORT_AGAIN_MS[REPORT_AGAIN_MS.len() - self.again],
             (0, _) => return None,
             (n, b) if n >= REPORT_BUSY || b >= REPORT_BUSY_BYTES => REPORT_BUSY_MS,
             (n, b) if n >= REPORT_SOME || b >= REPORT_SOME_BYTES => REPORT_SOME_MS,

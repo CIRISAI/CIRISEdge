@@ -16,9 +16,18 @@
 //! carries it and `Refused(no_handler)` by one that does not, which stays on
 //! the identity link as it always did). This file is the pure part; the node
 //! drives it.
+//!
+//! **A bulk link that goes costs no walk.** While it is up the identity session passes over
+//! the rows of the bulk lane. When it goes, new rows are the identity session's at once. What
+//! it has passed over is still the bulk session's, which goes on where it was once the link
+//! is back. Only where it stays away does the identity session read its feed again from the
+//! start ([`BulkBook::give_back`]), and only the one with this peer: every session with every
+//! peer did it before, at each bulk link that came or went (#1060).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
+
+use tokio::sync::watch;
 
 use crate::store_port::plane::{row_plane, LinkShaping, RowPlane};
 use crate::store_port::PeerRef;
@@ -80,6 +89,12 @@ struct Inner {
     agreed: HashSet<PeerRef>,
     /// Peers with a bulk link up that carries replication.
     up: HashSet<PeerRef>,
+    /// Peers whose identity session has passed over rows of the bulk lane: once
+    /// no bulk session offers them it has to read them again. With how often
+    /// the bulk link has gone.
+    passed: HashMap<PeerRef, u64>,
+    /// Tells a peer's identity session to do so.
+    again: HashMap<PeerRef, watch::Sender<u64>>,
     /// Peers that declined the bulk statement on the current link (a 47.0.0
     /// peer, or a shaped-only node): no bulk link will come up on it.
     declined: HashSet<PeerRef>,
@@ -122,10 +137,55 @@ impl BulkBook {
             if g.up.len() >= BULK_BOOK_MAX && !g.up.contains(peer) {
                 return false;
             }
+            g.passed.entry(peer.clone()).or_insert(0);
             g.up.insert(peer.clone())
         } else {
-            g.up.remove(peer)
+            let was = g.up.remove(peer);
+            if let Some(gone) = g.passed.get_mut(peer).filter(|_| was) {
+                *gone += 1;
+            }
+            was
         }
+    }
+
+    /// The identity session with `peer` begins: what tells it to read its feed
+    /// again from the start.
+    #[must_use]
+    pub fn listen(&self, peer: &PeerRef) -> watch::Receiver<u64> {
+        let mut g = self.lock();
+        g.again.retain(|_, tx| tx.receiver_count() > 0);
+        if let Some(tx) = g.again.get(peer) {
+            return tx.subscribe();
+        }
+        let (tx, rx) = watch::channel(0);
+        g.again.insert(peer.clone(), tx);
+        rx
+    }
+
+    /// Where the bulk link to `peer` is gone and its rows are owed: how often it has gone, for
+    /// [`Self::give_back`].
+    #[must_use]
+    pub fn owed(&self, peer: &PeerRef) -> Option<u64> {
+        let g = self.lock();
+        let gone = g.passed.get(peer).copied();
+        gone.filter(|_| !g.up.contains(peer))
+    }
+
+    /// Where no bulk link to `peer` has been up since it had gone `gone` times
+    /// ([`Self::owed`]), its identity session is told to read again what it has
+    /// passed over. False where it was, or where no such session runs: the next
+    /// one asks.
+    pub fn give_back(&self, peer: &PeerRef, gone: u64) -> bool {
+        let mut g = self.lock();
+        if g.up.contains(peer) || g.passed.get(peer) != Some(&gone) {
+            return false;
+        }
+        let Some(tx) = g.again.get(peer).filter(|tx| tx.receiver_count() > 0) else {
+            return false;
+        };
+        tx.send_modify(|n| *n = n.wrapping_add(1));
+        g.passed.remove(peer);
+        true
     }
 
     /// Whether a bulk link to `peer` is up.
@@ -200,6 +260,50 @@ mod tests {
             );
             book.set_up(&p, false);
         }
+    }
+
+    /// Would catch: a bulk link of one peer that goes or comes, for which the sessions with
+    /// all the others read their feeds from the start (#1060); one that is back, for which its
+    /// own does; and rows nobody offers any more once it stays away, also where it went while
+    /// the peer was not there.
+    #[test]
+    fn only_the_session_with_a_peer_whose_bulk_link_stays_away_reads_again() {
+        let book = BulkBook::new();
+        let (p, other) = (PeerRef::new("urn:p"), PeerRef::new("urn:q"));
+        let (mut rx, rx_other) = (book.listen(&p), book.listen(&other));
+        assert_eq!(book.owed(&p), None, "it has passed over nothing");
+        for q in [&p, &other] {
+            book.set_up(q, true);
+        }
+        assert!(
+            !rx.has_changed().unwrap(),
+            "a link that comes costs nothing"
+        );
+        book.set_up(&p, false);
+        assert!(!rx.has_changed().unwrap(), "nor one that has just gone");
+        let first = book.owed(&p).unwrap();
+        book.set_up(&p, true);
+        assert!(!book.give_back(&p, first), "it is back");
+        book.set_up(&p, false);
+        assert!(
+            !book.give_back(&p, first),
+            "it was, and has just gone again"
+        );
+        let second = book.owed(&p).unwrap();
+        assert!(book.give_back(&p, second), "it stays away");
+        assert!(rx.has_changed().unwrap());
+        rx.mark_unchanged();
+        assert!(!book.give_back(&p, second), "once");
+        assert!(!rx_other.has_changed().unwrap());
+        // It goes with the peer: whoever comes back is told that it is owed.
+        book.set_up(&p, true);
+        drop(rx);
+        book.set_up(&p, false);
+        let gone = book.owed(&p).unwrap();
+        assert!(!book.give_back(&p, gone), "nobody to tell");
+        let rx = book.listen(&p);
+        assert_eq!(book.owed(&p), Some(gone));
+        assert!(book.give_back(&p, gone) && rx.has_changed().unwrap());
     }
 
     /// Would catch a large non-file row advertised by the identity session:

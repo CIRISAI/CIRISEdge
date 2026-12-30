@@ -45,7 +45,7 @@ use super::driver::{Counters, DriverConfig, SystemClock};
 use super::frame::Frame;
 use super::handshake::{SoftStatic, StaticDecap};
 use super::keys::{NodeLinkKeys, OwnRoute, StaticKeySource};
-use super::link::{LinkHandle, LinkLayer};
+use super::link::{DatagramError, LinkHandle, LinkLayer};
 use super::node::{LinkOut, Mesh, MeshConfig, MeshHandle, RequestSigner, WireConfig};
 use super::peer::SessionConfig;
 use super::replicate::ReplicateConfig;
@@ -208,6 +208,7 @@ fn mesh_config(s: &Side, prefer: Vec<[u8; 16]>) -> MeshConfig {
             offers: None,
             pulse: None,
             rewants: None,
+            first: None,
             finals: None,
             strangers: None,
             replicate: ReplicateConfig {
@@ -743,23 +744,24 @@ async fn node_what_the_network_layer_refuses_is_counted() {
             .map(LinkHandle)
             .find(|l| layer.datagram_mtu(*l).is_some())
     };
-    up().expect("a link");
-    // A slow rate, so that the queue to the interface fills on any machine.
-    layer.set_egress(Some(64_000), 4_000, 800);
-    // Until the layer has refused some, on a link that is up at that moment.
-    // The two dial each other, and of two links that crossed one is closed:
-    // on a loaded machine that was at times the one found first, after it was
-    // found. A send on a closed link ends before the queue and counts nowhere.
-    let until = tokio::time::Instant::now() + Duration::from_secs(20);
-    while layer.egress_lost().refused_video == 0 && tokio::time::Instant::now() < until {
-        let Some(link) = up() else {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            continue;
-        };
-        for _ in 0..1_000 {
-            let _ = layer.try_send_datagram(link, &[7; 300]);
-            tokio::task::yield_now().await;
+    let mut link = up().expect("a link");
+    let end = std::time::Instant::now() + Duration::from_millis(WAIT_MS);
+    // A slow rate, so that the queue to the interface fills on any machine. It is set again
+    // and again, for the node may set one of its own meanwhile.
+    let mut sent = 0;
+    while sent < 20_000 {
+        if sent % 100 == 0 {
+            layer.set_egress(Some(64_000), 4_000, 800);
         }
+        if layer.try_send_datagram(link, &[7; 300]) == Err(DatagramError::Closed) {
+            // Both had dialled, and this was the one of two links that is closed.
+            assert!(std::time::Instant::now() < end, "no link stays up");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            link = up().unwrap_or(link);
+            continue;
+        }
+        sent += 1;
+        tokio::task::yield_now().await;
     }
     eventually("the node counts what was refused", || async {
         let of = t.ma.metrics_totals();

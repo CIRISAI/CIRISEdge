@@ -13,6 +13,7 @@ use std::sync::Mutex as StdMutex;
 
 use super::tests::{config, know, learn, spec, Spec};
 use super::*;
+use crate::mesh::device_list::book::BookConfig;
 use crate::mesh::device_list::{
     decode_ask, empty_answer, encode_ask, encode_notice, Ask, DEVICE_LIST_KIND,
     DEVICE_LIST_NOTICE_KIND,
@@ -642,7 +643,12 @@ async fn device_list_is_asked_for_by_each_device_of_the_contact() {
 /// bytes but for the name it gave, and as many, whether it answers or not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn device_list_notices_of_a_stranger_tell_it_nothing_about_the_person() {
-    for answer in [(Status::Ok, empty_answer()), (Status::Busy, Vec::new())] {
+    // Asked once where it answers, and as often as an ask is made in all where it does not.
+    let tries = usize::try_from(BookConfig::default().untied_tries).unwrap();
+    for (answer, times) in [
+        ((Status::Ok, empty_answer()), 1),
+        ((Status::Busy, Vec::new()), tries),
+    ] {
         let mut seen = Vec::new();
         for named in [p(), person(2)] {
             let net = MemNet::new(11);
@@ -668,6 +674,9 @@ async fn device_list_notices_of_a_stranger_tell_it_nothing_about_the_person() {
                 .await
                 .unwrap();
             assert_eq!(got, (Status::Ok, Vec::new()));
+            // Counted once they are over: on a busy machine the last one came late, and two
+            // counts at a fixed time differed by it.
+            eventually("every ask", || async { asks.asks().len() >= times }).await;
             tokio::time::sleep(Duration::from_secs(9)).await;
             let asks = asks.asks();
             let want = encode_ask(&Ask {
@@ -680,7 +689,7 @@ async fn device_list_notices_of_a_stranger_tell_it_nothing_about_the_person() {
             stop(vec![ms, mc]).await;
         }
         assert_eq!(seen[0], seen[1]);
-        assert!(seen[0].0 >= 1);
+        assert_eq!(seen[0].0, times);
     }
 }
 

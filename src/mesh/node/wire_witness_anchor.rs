@@ -184,6 +184,7 @@ fn cfg(s: &N, layer: Arc<dyn LinkLayer>) -> MeshConfig {
             offers: None,
             pulse: None,
             rewants: None,
+            first: None,
             finals: None,
             strangers: None,
             replicate: ReplicateConfig {

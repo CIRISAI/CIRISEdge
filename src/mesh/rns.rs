@@ -1175,7 +1175,7 @@ struct AtomicCounters {
     carrier_closed: AtomicU64,
     dial_reasked: AtomicU64,
     announce_repeated: AtomicU64,
-    peer_blocked: AtomicU64,
+    address_blocked: AtomicU64,
 }
 
 /// What the reaper and the event pump counted.
@@ -1186,6 +1186,9 @@ pub struct LayerCounters {
     pub vanished: u64,
     /// Control-plane overflow markers seen (`link_control_overflow`).
     pub control_overflow: u64,
+    /// Times the node closed its servers for a while to an address that flooded
+    /// it or sent what is no packet. Whose it was is told nowhere.
+    pub address_blocked: u64,
     /// Links closed for being idle (`link_idle_reaped`).
     pub idle_reaped: u64,
     /// Links closed because their Channel landed nothing (`link_stalled`).
@@ -1209,10 +1212,6 @@ pub struct LayerCounters {
     /// Times the own announce was put on the other lines, once the line to a
     /// contact code's address was up.
     pub announce_repeated: u64,
-    /// Times leviculum blocked an address for what it sent to a server of
-    /// this node (a flood, or packets that are none). Whom and for how long
-    /// is leviculum's to say; no address is kept here.
-    pub peer_blocked: u64,
 }
 
 /// How long a record whose link the node has dropped is kept before the layer
@@ -1590,6 +1589,7 @@ impl RnsLink {
         LayerCounters {
             vanished: c.vanished.load(Ordering::Relaxed),
             control_overflow: c.control_overflow.load(Ordering::Relaxed),
+            address_blocked: c.address_blocked.load(Ordering::Relaxed),
             idle_reaped: c.idle_reaped.load(Ordering::Relaxed),
             stalled: c.stalled.load(Ordering::Relaxed),
             stall_held: c.stall_held.load(Ordering::Relaxed),
@@ -1601,7 +1601,6 @@ impl RnsLink {
             carrier_closed: c.carrier_closed.load(Ordering::Relaxed),
             announce_repeated: c.announce_repeated.load(Ordering::Relaxed),
             dial_reasked: c.dial_reasked.load(Ordering::Relaxed),
-            peer_blocked: c.peer_blocked.load(Ordering::Relaxed),
         }
     }
 
@@ -2055,25 +2054,25 @@ impl Inner {
         // An establishment retry can leave the link under a fresh wire id. The
         // record is made here, with what the dial knows, before any event.
         let wire_id = self.node.wire_link_id(&connect_id).unwrap_or(connect_id);
-        let (h, first) = {
-            let mut t = lock(&self.table);
-            let h = t.register_dialled(connect_id, wire_id, dest);
-            let first = t.by_handle.get_mut(&h).is_some_and(|r| {
-                let first = !r.up_sent;
-                r.up_sent = true;
-                first
-            });
-            (h, first)
-        };
-        if first {
-            // The dial knows the link is up even if its event was lost.
-            self.emit(LinkEvent::Up {
+        // The dial knows the link is up even if its event was lost. It says so while it
+        // marks it as said: the far end's first message, read by the event task in between,
+        // would have come before the link it is on, and been thrown away.
+        let place = self.tx.reserve().await;
+        let mut t = lock(&self.table);
+        let h = t.register_dialled(connect_id, wire_id, dest);
+        let first = t.by_handle.get_mut(&h).is_some_and(|r| {
+            let first = !r.up_sent;
+            r.up_sent = true;
+            first
+        });
+        if let (true, Ok(place)) = (first, place) {
+            place.send(LinkEvent::Up {
                 link: LinkHandle(h),
                 initiator: true,
                 peer_destination: Some(dest),
-            })
-            .await;
+            });
         }
+        drop(t);
         Ok(LinkHandle(h))
     }
 
@@ -2215,6 +2214,18 @@ impl Inner {
                 self.reap_pass(Instant::now(), self.idle, VANISH_GRACE)
                     .await;
             }
+            NodeEvent::PeerBlocked {
+                reason, seconds, ..
+            } => {
+                self.counters
+                    .address_blocked
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    reason,
+                    seconds,
+                    "an address that sent this node far more than it may is blocked for a while"
+                );
+            }
             NodeEvent::LinkClosed {
                 link_id, reason, ..
             } => {
@@ -2236,11 +2247,6 @@ impl Inner {
                 sequence,
                 data,
             } => self.on_datagram(link_id, sequence, data),
-            // leviculum's own doing, on by default: counted, and no address
-            // is read or logged here.
-            NodeEvent::PeerBlocked { .. } => {
-                self.counters.peer_blocked.fetch_add(1, Ordering::Relaxed);
-            }
             // leviculum adds kinds without a new major version.
             _ => {}
         }

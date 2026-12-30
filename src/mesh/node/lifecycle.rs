@@ -272,6 +272,9 @@ async fn network_run(sh: &Arc<Shared>) {
         st.no_media.clear();
         st.moves.clear();
     }
+    if let Some(call) = sh.call.get() {
+        call.network_changed();
+    }
     sh.media_wake.notify_one();
     sh.life.kick.send_modify(|n| *n = n.wrapping_add(1));
 }

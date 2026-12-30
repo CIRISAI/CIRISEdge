@@ -58,14 +58,16 @@
 //!    nothing newly allowed (a burst of changes during a catch-up) it doubles,
 //!    up to `reask_max_interval_ms`, and it is the shortest again after a pass
 //!    that found a `Yes`, on a new link, and after a quiet time.
-//!    A pass asks every withheld id again (`AskMayReceiveMany`, within
-//!    `max_pending_asks`): `Yes` is advertised, `No` stays withheld and is not
+//!    A pass asks every withheld id again (`AskMayReceiveMany` with `again`, at
+//!    most half of `max_pending_asks` out at a time; the driver asks them a few
+//!    at a time, in turns with all else it has to do, so that a slow store keeps
+//!    nothing waiting for the pass): `Yes` is advertised, `No` stays withheld and is not
 //!    asked again until the next trigger, `Waiting` joins the retry set. A
 //!    pass over an overflowed set instead rewinds to the start of the feed
 //!    and walks it whole.
 //!
 //!    Cost of a pass: no feed read and `N` store questions in
-//!    `ceil(N / max_pending_asks)` store calls, `N <= max_withheld`; plus one
+//!    at least `ceil(2 N / max_pending_asks)` store calls, `N <= max_withheld`; plus one
 //!    `Have` frame per `max_have_batch` ids that turned `Yes`, nothing for the
 //!    rest. A re-walk costs one feed read per `feed_page_limit` rows of the
 //!    whole feed and one question per row: the price of an overflow, paid at
@@ -140,13 +142,14 @@
 //! EveryWaitingIsRetried) and `RowCarrier.tla` (BytesUnchanged, and the
 //! carrier never chooses between two statements).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
 use super::accord::AccordBudget;
 use super::frame::{self, Frame, MAX_IDS_PER_FRAME, MAX_STATEMENT_LEN};
 use crate::store_port::{
-    Cursor, FeedItem, MayReceive, ObjectId, PeerRef, PutOutcome, RowId, Statement, StatementId,
+    Cursor, FeedItem, MayReceive, NewRow, ObjectId, PeerRef, PutOutcome, RowId, Statement,
+    StatementId,
 };
 
 /// Count: an advertised-or-not decision was `No`, so nothing was sent.
@@ -385,6 +388,43 @@ pub const TOKEN_ADVERTISE_IDS_LIVE: &str = "mesh_advertise_ids_live";
 /// walk of the feed that had not reached them. Counted under
 /// `mesh_advertise_ids_live` too.
 pub const TOKEN_ADVERTISE_IDS_AHEAD: &str = "mesh_advertise_ids_ahead";
+
+/// Count (by amount): rows of the feed not offered once more because the peer offered
+/// them itself on this link, so it holds them (CIRISEdge#1060). The store is not asked
+/// about them.
+pub const TOKEN_ADVERTISE_PEER_HOLDS: &str = "mesh_advertise_peer_holds";
+
+/// Count: a row this node wrote for a group's keys, offered to a peer ahead of all else.
+pub const TOKEN_ADVERTISE_FIRST: &str = "mesh_advertise_first";
+
+/// So much of this node's time the rows of class 2 may take that it has asked a peer
+/// for and not judged yet (ms). They are judged in the order they come: what is asked
+/// for after them waits as long, also what lets somebody into a call.
+const ROWS_AHEAD_MS: u64 = 1_000;
+/// And so many rows at least, so that the link does not stand idle.
+const ROWS_AHEAD_LEAST: usize = 2;
+
+/// The class a row is offered in. What a group's keys rest on (its key packages,
+/// Commits and Welcomes) goes with membership: a call stands or falls with it. The store
+/// has it in the last class, with the chat.
+fn offer_class(item: &FeedItem) -> u8 {
+    let class = clamp_class(item.class);
+    if item.family.starts_with("mls:") {
+        class.min(1)
+    } else {
+        class
+    }
+}
+
+/// Ids remembered per link as held by the peer, by their first 8 bytes. A phone's
+/// whole feed; past it the rest is offered as before.
+const PEER_HOLDS_MAX: usize = 16_384;
+
+/// What stands for `id` among what the peer holds. The peer names these itself, so
+/// one that names what it does not hold is only not offered that.
+fn short_id(id: &StatementId) -> u64 {
+    id.0.first_chunk().map_or(0, |b| u64::from_be_bytes(*b))
+}
 /// Count (by amount): ids in `Want` frames received from this peer.
 pub const TOKEN_WANT_IDS_RECEIVED: &str = "mesh_want_ids_received";
 /// Count (by amount): ids in `Want` frames sent to this peer.
@@ -709,6 +749,9 @@ pub enum Event<'a> {
         /// What the store did.
         outcome: PutOutcome,
     },
+    /// This node wrote a row others wait for (what a group's keys rest on): it is
+    /// offered now, and not in the order rows landed.
+    OfferFirst(NewRow),
     /// A late reader wants these held statements again: their rows now have
     /// a disclosure set this node may read, and the peer may present it.
     /// Each is asked for once, and never owed.
@@ -794,6 +837,10 @@ pub enum Action {
     AskMayReceiveMany {
         /// `(statement, row)` per item, in the order the feed gave them.
         items: Vec<(StatementId, RowId)>,
+        /// Rows that were withheld, asked about again: nothing waits for the answers, so
+        /// they may be asked a few at a time and in between other things, and answered in
+        /// as many events.
+        again: bool,
     },
     /// Ask the store whether the peer may receive this statement, and feed
     /// back `Event::MayReceive`. Used where a single id is asked.
@@ -1141,6 +1188,11 @@ pub struct PeerSession {
     cfg: ReplicateConfig,
     link_up: bool,
     now: u64,
+    /// What the peer offered on this link ([`short_id`]): it holds that.
+    peer_holds: HashSet<u64>,
+    /// What one row took to judge of late, in sixteenths of a millisecond (0: none
+    /// yet).
+    row_took: u64,
     // advertise side
     cursor: Option<Cursor>,
     high_water: Option<Cursor>,
@@ -1417,6 +1469,7 @@ impl KeptSession {
 
 impl PeerSession {
     /// A session with `peer`, link down, cursor at the start of the feed.
+    #[allow(clippy::too_many_lines)] // a line for each field
     pub fn new(peer: PeerRef, cfg: ReplicateConfig) -> Self {
         let mut cfg = cfg;
         cfg.max_have_batch = cfg.max_have_batch.clamp(1, MAX_IDS_PER_FRAME);
@@ -1428,6 +1481,8 @@ impl PeerSession {
             cfg,
             link_up: false,
             now: 0,
+            peer_holds: HashSet::new(),
+            row_took: 0,
             cursor: None,
             high_water: None,
             unrefreshed: None,
@@ -1569,6 +1624,8 @@ impl PeerSession {
             cfg: _,
             link_up: _,
             now,
+            peer_holds: _,
+            row_took: _,
             cursor,
             high_water,
             unrefreshed,
@@ -1964,6 +2021,7 @@ impl PeerSession {
             Event::AppliedObject { object_id, outcome } => {
                 self.on_applied_object(object_id, &outcome, &mut a);
             }
+            Event::OfferFirst(row) => self.on_offer_first(&row, &mut a),
             Event::WantAgain { ids } => self.on_want_again(&ids, &mut a),
             Event::StoreChanged => self.on_store_changed(&mut a),
             Event::LaneChanged => {
@@ -2000,6 +2058,7 @@ impl PeerSession {
     fn link_up(&mut self, now_ms: u64, a: &mut Vec<Action>) {
         self.now = self.now.max(now_ms);
         self.link_up = true;
+        self.peer_holds = HashSet::new();
         // The accord window is PER LINK, not per session: every new link
         // reopens it with fresh counts (64 statements, 256 KiB). What bounds
         // the number of windows is link admission's rate (`mesh::admit`), and
@@ -2133,6 +2192,23 @@ impl PeerSession {
             return true;
         };
         reach.requires(f)
+    }
+
+    /// Whether `item`, offered before (it is not past `high`), was offered by the peer
+    /// itself on this link: then it needs no repeating. What was never offered goes out
+    /// all the same: it is how the peer learns that this node holds it.
+    fn is_held_there(&self, item: &FeedItem, high: Option<Cursor>) -> bool {
+        Some(item.cursor) <= high && self.peer_holds.contains(&short_id(&item.statement_id))
+    }
+
+    /// Count the rows of one feed page the peer holds.
+    fn count_held_there(held: u64, a: &mut Vec<Action>) {
+        if held > 0 {
+            a.push(Action::CountBy {
+                token: TOKEN_ADVERTISE_PEER_HOLDS,
+                n: held,
+            });
+        }
     }
 
     /// Count what the rule did with one feed page: the key-plane rows not
@@ -2448,7 +2524,7 @@ impl PeerSession {
             unresolved: owed.len(),
             classes: owed
                 .iter()
-                .map(|i| (i.statement_id, clamp_class(i.class)))
+                .map(|i| (i.statement_id, offer_class(i)))
                 .collect(),
             signers: if self.reach.is_some() {
                 owed.iter()
@@ -2686,6 +2762,26 @@ impl PeerSession {
         &mut self.backlog[i]
     }
 
+    /// The store took `ms` for a row of this peer's.
+    pub fn row_took(&mut self, ms: u64) {
+        let ms = ms.saturating_mul(16);
+        self.row_took = if self.row_took == 0 {
+            ms
+        } else {
+            (self.row_took.saturating_mul(3).saturating_add(ms)) / 4
+        };
+    }
+
+    /// How many rows of `class` may be asked for and not judged yet.
+    fn rows_ahead(&self, class: u8) -> usize {
+        let most = self.bound(self.cfg.max_in_flight, class);
+        if class < 2 {
+            return most;
+        }
+        let fit = ROWS_AHEAD_MS * 16 / self.row_took.max(1);
+        most.min(usize::try_from(fit).unwrap_or(most).max(ROWS_AHEAD_LEAST))
+    }
+
     /// The bound for a bounded set: class 0 gets its own small reserve.
     fn bound(&self, base: usize, class: u8) -> usize {
         if class == 0 {
@@ -2785,7 +2881,8 @@ impl PeerSession {
                 .push_back((purpose, self.change_gen));
             self.ask_total += 1;
         }
-        a.push(Action::AskMayReceiveMany { items });
+        let again = matches!(purpose, Purpose::Reask);
+        a.push(Action::AskMayReceiveMany { items, again });
     }
 
     fn pop_ask(&mut self, id: StatementId) -> Option<(Purpose, u64)> {
@@ -2798,6 +2895,32 @@ impl PeerSession {
             self.ask_total = self.ask_total.saturating_sub(1);
         }
         p
+    }
+
+    /// The store is asked about this one row alone, and it is offered as soon as the
+    /// answer is yes. A wait is asked again as any other. The pages come to it as well,
+    /// for a link that was not there; a peer that has it by then asks for nothing.
+    fn on_offer_first(&mut self, row: &NewRow, a: &mut Vec<Action>) {
+        let mine = self
+            .lane
+            .as_ref()
+            .is_none_or(|l| (l.of)(&row.family, row.size) == l.lane);
+        let full = self.retry.len() >= self.bound(self.cfg.max_retry_set, 0);
+        if !self.link_up || !mine || full || self.retry.contains_key(&row.id) {
+            return;
+        }
+        count(a, TOKEN_ADVERTISE_FIRST);
+        self.retry.insert(
+            row.id,
+            WaitItem {
+                row_id: row.row,
+                class: 1,
+                due_ms: self.now,
+                attempts: 0,
+                asking: false,
+            },
+        );
+        self.ask_due_retries(a);
     }
 
     fn ask_due_retries(&mut self, a: &mut Vec<Action>) {
@@ -2910,14 +3033,16 @@ impl PeerSession {
         // A pass on the single feed READS the whole feed but ASKS about and
         // SENDS only what a pass owes: class 0, the young range, and one slice
         // of the old range.
-        let mut not_required = 0u64;
+        let (mut not_required, mut held) = (0u64, 0u64);
         let owed: Vec<&FeedItem> = if self.in_pass && self.reading.is_none() {
             let mut owed = Vec::new();
             for i in items {
                 if !(self.owns(i) && self.single_pass_owes(i)) {
                     continue;
                 }
-                if self.reaches(i) {
+                if self.is_held_there(i, high) {
+                    held += 1;
+                } else if self.reaches(i) {
                     owed.push(i);
                 } else {
                     not_required += 1;
@@ -2929,6 +3054,11 @@ impl PeerSession {
                 .iter()
                 .filter(|i| !passed_by(i) && self.owns(i))
                 .filter(|i| {
+                    let h = self.is_held_there(i, high);
+                    held += u64::from(h);
+                    !h
+                })
+                .filter(|i| {
                     let r = self.reaches(i);
                     not_required += u64::from(!r);
                     r
@@ -2936,6 +3066,7 @@ impl PeerSession {
                 .collect()
         };
         self.count_reach(&owed, not_required, a);
+        Self::count_held_there(held, a);
         let before = self
             .reading
             .map_or(self.cursor, |c| self.cclass[usize::from(c)]);
@@ -3284,17 +3415,27 @@ impl PeerSession {
         min.saturating_mul(1u64 << shift).min(top)
     }
 
-    /// Ask the queued withheld ids, within the room left under
-    /// `max_pending_asks`, and end the pass when none is queued or asking.
+    /// Ask the queued withheld ids, at most half of `max_pending_asks` at a time, and end
+    /// the pass when none is queued or asking.
     fn pump_reask(&mut self, a: &mut Vec<Action>) {
         if !self.reask_active || !self.link_up {
             return;
         }
-        let room = self.cfg.max_pending_asks.saturating_sub(self.ask_total);
-        let batch: Vec<(StatementId, RowId)> = self
-            .withheld
-            .iter()
-            .filter(|(_, w)| w.state == ReaskState::Queued)
+        // No more than half the questions are ever these: a new row is asked about while
+        // they are out. What a group's keys or a membership rest on goes before the rest.
+        let asking = |w: &&Withheld| w.state == ReaskState::Asking;
+        let out = self.withheld.values().filter(asking).count();
+        let room = (self.cfg.max_pending_asks / 2)
+            .max(1)
+            .saturating_sub(out)
+            .min(self.cfg.max_pending_asks.saturating_sub(self.ask_total));
+        let queued = |first: bool| {
+            self.withheld
+                .iter()
+                .filter(move |(_, w)| w.state == ReaskState::Queued && (w.class < 2) == first)
+        };
+        let batch: Vec<(StatementId, RowId)> = queued(true)
+            .chain(queued(false))
             .take(room)
             .map(|(id, w)| (*id, w.row_id))
             .collect();
@@ -3515,6 +3656,9 @@ impl PeerSession {
         order.sort_by_key(|e| clamp_class(e.class));
         for e in order {
             let id = from_wire(&e.id);
+            if self.peer_holds.len() < PEER_HOLDS_MAX {
+                self.peer_holds.insert(short_id(&id));
+            }
             let class = clamp_class(e.class);
             if e.class > frame::MAX_CLASS {
                 count(a, TOKEN_HAVE_CLASS_UNKNOWN);
@@ -3685,7 +3829,7 @@ impl PeerSession {
             let i = usize::from(class);
             let mut held_back = Vec::new();
             while self.wanted.len() + self.rechecking.len() + self.rechecked.len()
-                < self.bound(self.cfg.max_in_flight, class)
+                < self.rows_ahead(class)
             {
                 let Some((id, attempts, since)) = self.backlog[i].pop_front() else {
                     break;
@@ -5005,7 +5149,7 @@ mod tests {
                         },
                     );
                 }
-                Action::AskMayReceiveMany { items } => {
+                Action::AskMayReceiveMany { items, .. } => {
                     let ids: Vec<StatementId> = items.iter().map(|(i, _)| *i).collect();
                     let got = block_on(store.may_receive_many(&peer, &ids)).unwrap();
                     let answers = items
@@ -6148,6 +6292,65 @@ mod tests {
         assert_eq!(last, Some(2), "the unknown class 9 was read as class 2");
     }
 
+    /// A device that takes half a second to judge a row comes back to a room with many
+    /// messages, and somebody calls. Catches a call whose Commit and Welcome stand behind
+    /// two minutes of messages that were asked for before them: they are offered in a class
+    /// of their own, and few messages are asked for ahead of time.
+    #[test]
+    fn what_lets_a_device_into_a_call_does_not_stand_behind_the_messages() {
+        let row = |n: u8, family: &str| FeedItem {
+            family: Arc::from(family),
+            ..item(n, 2)
+        };
+        let (_, acts) = advertise(fast(), &[row(1, "chat:."), row(2, "mls:welcome")]);
+        let offered: Vec<(u8, u8)> = classed(&acts)
+            .into_iter()
+            .filter_map(|(_, f)| match f {
+                Frame::Have { entries } => Some(entries.into_iter().map(|e| (e.id.0[0], e.class))),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(offered, vec![(2, 1), (1, 2)]);
+
+        // How many of 200 messages are asked for at once, and whether what comes after
+        // them is asked for all the same.
+        let asked = |took: Option<u64>| {
+            let mut s = PeerSession::new(peer_a(), ReplicateConfig::default());
+            s.on(Event::LinkUp { now_ms: 0 });
+            if let Some(ms) = took {
+                s.row_took(ms);
+            }
+            let mut offer = |ids: std::ops::Range<u8>, class: u8| {
+                let id = |n: u8| frame::StatementId([n; 32]);
+                let entries = ids.clone().map(|n| frame::HaveEntry { id: id(n), class });
+                let have = Frame::Have {
+                    entries: entries.collect(),
+                };
+                let (frame, now_ms) = (&have, 0);
+                let mut acts = s.on(Event::Frame { frame, now_ms });
+                for n in ids {
+                    acts.extend(s.on(Event::Held {
+                        statement_id: StatementId([n; 32]),
+                        has: false,
+                    }));
+                }
+                acts.extend(s.on(Event::StoreChanged));
+                let wants = classed(&acts).into_iter().map(|(_, f)| match f {
+                    Frame::Want { ids } => ids.len(),
+                    _ => 0,
+                });
+                wants.sum::<usize>()
+            };
+            (offer(1..201, 2), offer(201..203, 1))
+        };
+        assert_eq!(asked(None), (200, 2), "nothing known yet");
+        assert_eq!(asked(Some(2)), (200, 2), "a quick device");
+        assert_eq!(asked(Some(50)), (20, 2));
+        assert_eq!(asked(Some(500)), (2, 2));
+        assert_eq!(asked(Some(20_000)), (2, 2), "never none");
+    }
+
     /// A catch-up: A holds `rows`, B takes `held` of them as its own already,
     /// and `per_step` rows cross the link in 100 ms, everything else at once.
     /// The times at which B's store grew, up to `until`, and the most offers
@@ -6396,18 +6599,118 @@ mod tests {
 
     /// Catches a repeating re-advertisement whose cost is invisible: each
     /// pass is counted and so are the ids it sends, so an operator sees what
-    /// a long session spends. Model property: NoAdvertisedRowAbandoned.
+    /// a long session spends. The ids go out in each pass as long as the peer
+    /// has not offered them itself, and after that in none. Model property:
+    /// NoAdvertisedRowAbandoned.
     #[test]
     fn each_re_advertisement_pass_and_the_ids_it_sends_are_counted() {
-        let mut net = Net::new();
-        for i in 0..3u8 {
-            net.put(A, &[b'p', i, 1]);
+        for silent in [true, false] {
+            let mut net = Net::new();
+            for i in 0..3u8 {
+                let (id, _) = net.put(A, &[b'p', i, 1]);
+                if silent {
+                    net.rules.push(DropRule {
+                        from: B,
+                        want: false,
+                        id,
+                        skip: 0,
+                        remaining: usize::MAX,
+                    });
+                }
+            }
+            net.link_up();
+            net.run_ticks(60);
+            let passes = net.count(A, TOKEN_READVERTISE_PASS);
+            assert!(passes >= 3, "{passes}");
+            let sent = if silent { 3 * passes } else { 0 };
+            assert_eq!(net.count(A, TOKEN_READVERTISE_IDS), sent, "{silent}");
         }
+    }
+
+    /// Catches a call's Commit that waits for the page before it: the pages are read in the
+    /// order rows landed, and on a slow device one takes seconds. The store is asked about it
+    /// alone, it is offered in the class of membership at the first yes, a wait is asked
+    /// again, and a session of another lane leaves it to that one.
+    #[test]
+    fn a_row_others_wait_for_is_offered_before_the_page_is_decided() {
+        let new = |n: u8, size| NewRow {
+            id: StatementId([n; 32]),
+            row: RowId([n; 32]),
+            family: Arc::from("mls:commit"),
+            size,
+        };
+        let asked = |acts: &[Action]| {
+            let ask = |a: &Action| match a {
+                Action::AskMayReceive { statement_id, .. } => Some(statement_id.0[0]),
+                _ => None,
+            };
+            acts.iter().filter_map(ask).collect::<Vec<_>>()
+        };
+        let answer = |n: u8, answer| Event::MayReceive {
+            statement_id: StatementId([n; 32]),
+            row_id: RowId([n; 32]),
+            answer,
+        };
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.on(Event::LinkUp { now_ms: 0 });
+        // A page of messages is being decided.
+        s.on(Event::FeedPage {
+            items: vec![item(1, 2), item(2, 2)],
+            more: false,
+        });
+        assert_eq!(asked(&s.on(Event::OfferFirst(new(9, 100)))), vec![9]);
+        assert!(asked(&s.on(Event::OfferFirst(new(9, 100)))).is_empty());
+        let wait = MayReceive::Waiting(crate::store_port::WaitKind::Other(Arc::from("test")));
+        assert!(classed(&s.on(answer(9, wait))).is_empty());
+        let later = s.on(Event::Tick { now_ms: 60_000 });
+        assert_eq!(asked(&later), vec![9], "asked again: {later:?}");
+        let acts = s.on(answer(9, MayReceive::Yes));
+        assert_eq!(first_have_ids(&acts), vec![9], "{acts:?}");
+        assert_eq!(classed(&acts)[0].0, 1, "with membership");
+
+        // The large ones go over the other link, whose session has them.
+        let mut s = PeerSession::new(peer_a(), fast());
+        s.lane = Some(LanePolicy {
+            lane: super::super::bulk::Lane::Identity,
+            of: Arc::new(|_, size| match size {
+                0..=1_000 => super::super::bulk::Lane::Identity,
+                _ => super::super::bulk::Lane::Bulk,
+            }),
+        });
+        s.on(Event::LinkUp { now_ms: 0 });
+        assert!(asked(&s.on(Event::OfferFirst(new(8, 5_000)))).is_empty());
+        assert_eq!(asked(&s.on(Event::OfferFirst(new(9, 100)))), vec![9]);
+    }
+
+    /// Two who hold the same rows, and one more each. Catches a repeating offer of what the
+    /// peer has offered itself: on a phone that is nearly everything, for each peer and new
+    /// link, and the store is asked about each row again. And a row that is not offered
+    /// though the peer never said that it holds it (NoAdvertisedRowAbandoned).
+    #[test]
+    fn what_the_peer_offered_itself_is_not_offered_to_it_again() {
+        let mut net = Net::new();
+        let mut both = BTreeSet::new();
+        for i in 0..20u8 {
+            both.insert(net.put(A, &[b'p', i, 1]).0);
+            net.put(B, &[b'p', i, 1]);
+        }
+        let own = [net.put(A, b"alice's").0, net.put(B, b"bob's").0];
         net.link_up();
         net.run_ticks(60);
-        let passes = net.count(A, TOKEN_READVERTISE_PASS);
-        assert!(passes >= 3, "{passes}");
-        assert_eq!(net.count(A, TOKEN_READVERTISE_IDS), 3 * passes);
+        assert!(net.ids(A).contains(&own[1]) && net.ids(B).contains(&own[0]));
+        for who in [A, B] {
+            assert!(net.count(who, TOKEN_READVERTISE_PASS) >= 3);
+            let said: Vec<StatementId> = have_log(&net, who)
+                .into_iter()
+                .flatten()
+                .map(|(id, _)| id)
+                .collect();
+            for id in &both {
+                let n = said.iter().filter(|i| *i == id).count();
+                assert_eq!(n, 1, "once, so that the other knows it: {who}");
+            }
+            assert!(net.count(who, TOKEN_ADVERTISE_PEER_HOLDS) >= 20 * 3);
+        }
     }
 
     fn have_log(net: &Net, from: usize) -> Vec<Vec<(StatementId, u8)>> {
@@ -6625,7 +6928,7 @@ mod tests {
                     row_id: *row_id,
                     answer: MayReceive::Yes,
                 })),
-                Action::AskMayReceiveMany { items } => queue.extend(
+                Action::AskMayReceiveMany { items, .. } => queue.extend(
                     s.on(Event::MayReceiveMany {
                         answers: items
                             .iter()
@@ -7150,7 +7453,7 @@ mod tests {
             .iter()
             .map(|a| match a {
                 Action::AskMayReceive { .. } => 1,
-                Action::AskMayReceiveMany { items } => items.len(),
+                Action::AskMayReceiveMany { items, .. } => items.len(),
                 _ => 0,
             })
             .sum::<usize>();
@@ -7164,7 +7467,7 @@ mod tests {
                 .iter()
                 .map(|a| match a {
                     Action::AskMayReceive { .. } => 1,
-                    Action::AskMayReceiveMany { items } => items.len(),
+                    Action::AskMayReceiveMany { items, .. } => items.len(),
                     _ => 0,
                 })
                 .sum::<usize>();
@@ -7612,7 +7915,7 @@ mod tests {
                     row_id: *row_id,
                     answer: MayReceive::Yes,
                 })),
-                Action::AskMayReceiveMany { items } => queue.extend(
+                Action::AskMayReceiveMany { items, .. } => queue.extend(
                     s.on(Event::MayReceiveMany {
                         answers: items
                             .iter()
@@ -7921,8 +8224,8 @@ mod tests {
                         row_id: *row_id,
                         answer: self.answer(*statement_id),
                     })),
-                    Action::AskMayReceiveMany { items } if keep => held.push(items.clone()),
-                    Action::AskMayReceiveMany { items } => queue.extend(
+                    Action::AskMayReceiveMany { items, .. } if keep => held.push(items.clone()),
+                    Action::AskMayReceiveMany { items, .. } => queue.extend(
                         s.on(Event::MayReceiveMany {
                             answers: items
                                 .iter()
@@ -8143,7 +8446,7 @@ mod tests {
                     let more = it.next().is_some();
                     queue.extend(s.on(Event::FeedPage { items: page, more }));
                 }
-                Action::AskMayReceiveMany { items } => {
+                Action::AskMayReceiveMany { items, .. } => {
                     if items.iter().any(|(i, _)| *i == sid(1)) {
                         held = Some(items.clone());
                     } else {

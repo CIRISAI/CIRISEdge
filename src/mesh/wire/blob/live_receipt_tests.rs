@@ -48,8 +48,11 @@ fn frame_log(f: &Arc<TwoDevices>, run: String, t0: Instant, lose_first: bool) ->
     let f = Arc::clone(f);
     // (asker, holder, tag) of each want seen, and the part it is for.
     let wants: Mutex<HashMap<(PeerRef, PeerRef, u32), String>> = Mutex::new(HashMap::new());
-    // The want of each asker whose answer is lost.
-    let lost: Mutex<HashMap<PeerRef, (PeerRef, u32)>> = Mutex::new(HashMap::new());
+    // The first want of each asker, whose answer is lost: of whom, its tag, and
+    // whether something of it was lost. Asked for again under the same tag, the
+    // next answer arrives.
+    let lost: Mutex<HashMap<PeerRef, (PeerRef, u32, bool)>> = Mutex::new(HashMap::new());
+    let again: Mutex<std::collections::HashSet<PeerRef>> = Mutex::default();
     Arc::new(move |from, to, frame| {
         let name = |p: &PeerRef| {
             let at = f.peers().iter().position(|q| q == p);
@@ -58,17 +61,23 @@ fn frame_log(f: &Arc<TwoDevices>, run: String, t0: Instant, lose_first: bool) ->
         let mut wants = wants.lock().unwrap();
         let mut lost = lost.lock().unwrap();
         let mut arrives = true;
+        let mut again = again.lock().unwrap();
         if let (true, BlobFrame::Want { wants: w, .. }) = (lose_first, frame) {
-            lost.entry(from.clone())
-                .or_insert_with(|| (to.clone(), w[0].tag));
+            let (holder, t, some) = lost
+                .entry(from.clone())
+                .or_insert_with(|| (to.clone(), w[0].tag, false));
+            if *some && *holder == *to && w.iter().any(|e| e.tag == *t) {
+                again.insert(from.clone());
+            }
         }
-        if let Some((holder, t)) = lost.get(to) {
+        if let (Some((holder, t, some)), false) = (lost.get_mut(to), again.contains(to)) {
             arrives = holder != from
                 || match frame {
                     BlobFrame::Piece { tag, .. } => tag != t,
                     BlobFrame::Miss { tags, .. } => !tags.contains(t),
                     _ => true,
                 };
+            *some |= !arrives;
         }
         let line = match frame {
             BlobFrame::Want { wants: w, .. } => {
@@ -217,7 +226,7 @@ async fn unopened(
     while took.contains(&None) && now_ms(t0) - t1 < UNOPENED_MS {
         pass(200).await;
         for at in to {
-            let held = f.store(at).has_blobs(&f.blobs).await.unwrap();
+            let held = f.store(at).has_blobs(&f.row, &f.blobs).await.unwrap();
             if whole(&held) && took[at].is_none() {
                 took[at] = Some(now_ms(t0).saturating_sub(t1));
             }
@@ -280,8 +289,10 @@ async fn unopened(
     out
 }
 
-/// Four runs, one after the other ([`ONE_ROOM`]), their ties drawn from four
-/// seeds: the file reaches both others.
+/// Four runs, their ties drawn from four seeds: the file reaches both others.
+/// One after the other, and no other test's room beside them ([`ONE_ROOM`]): a
+/// run is three nodes on real stores, and a debug build computes for most of
+/// its time. Side by side they took it from each other (CIRISEdge#1254).
 async fn reaches_both(len: usize, kept: Kept, poster: Poster, order: Order) {
     let times = store_time_tests::asked().then(Arc::<store_time_tests::Times>::default);
     let mut missing = Vec::new();

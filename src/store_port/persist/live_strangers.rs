@@ -407,7 +407,7 @@ async fn persist_adapter_a_blob_of_a_file_taken_down_here_is_refused_by_name() {
         "taken down: receive gate {recv:?}, offer gate {:?}",
         offer.await
     );
-    let held = n.store.has_blobs(&[id]).await.expect("has");
+    let held = n.store.has_blobs(&file, &[id]).await.expect("has");
     assert_eq!(held, vec![false], "nothing of it is kept");
 }
 

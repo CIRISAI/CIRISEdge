@@ -252,8 +252,9 @@ impl StorePort for Timed {
         self.timed("get_blob", self.inner.get_blob(id)).await
     }
 
-    async fn has_blobs(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
-        self.timed("has_blobs", self.inner.has_blobs(ids)).await
+    async fn has_blobs(&self, row: &RowId, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
+        self.timed("has_blobs", self.inner.has_blobs(row, ids))
+            .await
     }
 
     async fn holders_of(&self, row: &RowId) -> Result<Holders, PortError> {

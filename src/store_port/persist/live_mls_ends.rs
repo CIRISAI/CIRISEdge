@@ -216,7 +216,7 @@ async fn w_seated(w: &World, device: &str) -> MlsRead<bool> {
 
 /// The key of the second device `d` is ended by the key lane: its own
 /// `identity:key_revocation`. ([`evict_by_count`] is its person's.)
-async fn end_device(w: &World, d: &RealNode) {
+async fn end_device(w: &World, d: &RealNode, keeps: &[RowId]) {
     use ciris_persist::ask::produce::{revoke_key, GrantPlacement, KeyRevocation};
     let at = now_ms();
     let draft = revoke_key(
@@ -225,7 +225,7 @@ async fn end_device(w: &World, d: &RealNode) {
             revoked_key: &d.key,
             revoked_after_ms: None,
             placement: GrantPlacement::Federation,
-            trusted_through: &[],
+            trusted_through: &keeps.iter().map(|r| r.0).collect::<Vec<_>>(),
             cites: &[],
             asserted_at_ms: at,
         },
@@ -243,7 +243,7 @@ async fn end_device(w: &World, d: &RealNode) {
 async fn ends_rows_a_device_whose_key_was_ended_holds_no_seat() {
     let w = world(0xb8).await;
     let (d, _, _) = second_device(&w, 0xbf).await;
-    end_device(&w, &d).await;
+    end_device(&w, &d, &[]).await;
     assert_eq!(w_seated(&w, &d.key).await, MlsRead::Answer(false));
     assert_eq!(w_seated(&w, &w.a.key).await, MlsRead::Answer(true));
 }
@@ -292,7 +292,7 @@ async fn ends_rows_a_vouch_whose_signers_key_was_ended_is_at_its_end() {
     let (d, sd, _) = second_device(&w, 0xc3).await;
     let (p, v, c, st) = in_a_tree(&w, &sd).await;
     let (mine, _) = vouch(&w, &w.sa, [0x77; 32], now_ms() - 1_000, now_ms() + DAY).await;
-    end_device(&w, &d).await;
+    end_device(&w, &d, &[]).await;
     only_the_ended_key(&w, &st, c, &[p, mine], (v, &d.key)).await;
 }
 
@@ -369,7 +369,7 @@ async fn put_signed_by(w: &World, by: &RealNode, draft: &Draft) -> RowId {
 
 /// Three devices of `w.a`'s person: its first, `d` and `e`. `e` asks to remove
 /// `d`, and the first says yes: two of three.
-async fn evict_by_count(w: &World, d: &RealNode, d_row: RowId, e: &RealNode) {
+async fn evict_by_count(w: &World, d: &RealNode, d_row: RowId, e: &RealNode, keeps: &[RowId]) {
     use ciris_persist::ask::produce::{
         evict_device, key_record, occurrence, BindingScope, Eviction, GrantPlacement, KeyRecord,
         Occurrence, OccurrenceKind,
@@ -431,7 +431,7 @@ async fn evict_by_count(w: &World, d: &RealNode, d_row: RowId, e: &RealNode) {
             head: &e_row.0,
             further_heads: &[],
             cites: &[d_row.0, yes.0],
-            trusted_through: &[],
+            trusted_through: &keeps.iter().map(|r| r.0).collect::<Vec<_>>(),
             asserted_at_ms: now_ms(),
         },
     )
@@ -451,11 +451,88 @@ async fn ends_rows_a_vouch_of_a_device_its_person_removed_is_at_its_end() {
     let e = real_node_as(0xd1, "user").await;
     let (p, v, c, st) = in_a_tree(&w, &sd).await;
     let (mine, _) = vouch(&w, &w.sa, [0x77; 32], now_ms() - 1_000, now_ms() + DAY).await;
-    evict_by_count(&w, &d, d_row, &e).await;
+    evict_by_count(&w, &d, d_row, &e, &[]).await;
     assert_eq!(w_seated(&w, &d.key).await, MlsRead::Answer(false), "landed");
     assert_eq!(w_seated(&w, &e.key).await, MlsRead::Answer(true));
     assert_eq!(w_seated(&w, &w.a.key).await, MlsRead::Answer(true));
     only_the_ended_key(&w, &st, c, &[p, mine], (v, &d.key)).await;
+}
+
+/// A person ends one of their devices. The group has its head after the Commit that takes the
+/// leaf out, where the end keeps the device's vouch. Would catch: a removal that stops the
+/// whole room, for the Commits from before it held that leaf.
+#[tokio::test]
+async fn ends_rows_the_group_goes_on_after_a_device_whose_vouch_is_kept() {
+    for by_count in [false, true] {
+        let (between, after, c, n) = Box::pin(heads_after_an_end(by_count, true)).await;
+        assert_eq!(between, CommitHeadAnswer::One(c), "by_count {by_count}");
+        assert_eq!(after, CommitHeadAnswer::One(n), "by_count {by_count}");
+    }
+}
+
+/// The same where nothing is kept of the device, as of a stolen one.
+#[tokio::test]
+async fn ends_rows_the_group_goes_on_after_a_device_that_nothing_is_kept_of() {
+    for by_count in [false, true] {
+        let (_, after, _, n) = Box::pin(heads_after_an_end(by_count, false)).await;
+        assert_eq!(after, CommitHeadAnswer::One(n), "by_count {by_count}");
+    }
+}
+
+/// A device of `w.a`'s person is ended, by its own key or by the count of the list, and `keeps`
+/// says whether the end keeps its vouch. The group's head then, its head after the Commit that
+/// takes the leaf out, the Commit before and that one.
+async fn heads_after_an_end(
+    by_count: bool,
+    keeps: bool,
+) -> (CommitHeadAnswer, CommitHeadAnswer, RowId, RowId) {
+    let w = world(0xe8 + 8 * u8::from(by_count) + 2 * u8::from(keeps)).await;
+    let (d, sd, d_row) = second_device(&w, 0x18 + 2 * u8::from(by_count)).await;
+    let (_, v, c, st) = in_a_tree(&w, &sd).await;
+    let store = &w.p.store;
+    let head = async |st: &MlsState| {
+        let trees = MlsTrees::Stated(st);
+        let head = store.mls_commit_head(&w.text, MlsGroupSel::Chat, trees);
+        head.await.unwrap()
+    };
+    assert_eq!(head(&st).await, CommitHeadAnswer::One(c), "before");
+    let kept = if keeps { vec![v] } else { vec![] };
+    if by_count {
+        let e = real_node_as(0x1c, "user").await;
+        evict_by_count(&w, &d, d_row, &e, &kept).await;
+    } else {
+        end_device(&w, &d, &kept).await;
+    }
+    let between = head(&st).await;
+    let ends =
+        store.mls_uncited_key_endings(&w.text, MlsGroupSel::Chat, &[], MlsTrees::Stated(&st));
+    let MlsRead::Answer(follows) = ends.await.unwrap() else {
+        panic!("every row is held");
+    };
+    let m = mls_commits(&w.chat(), 2).await;
+    let next = CommitDraft {
+        room: w.room(),
+        message: m[1].clone(),
+        head: w.head,
+        further_heads: Vec::new(),
+        prev: Some(c),
+        further_prev: Vec::new(),
+        spends: Vec::new(),
+        follows,
+        group: w.chat().group_id().unwrap(),
+        call: None,
+        voice: MlsVoice::Public,
+        asserted_at_ms: now_ms(),
+    };
+    let put = w.rows.put_commit(&w.sa, &next).await.unwrap();
+    let n = row_in_p(&w, &put.statement).await;
+    let with = vec![w.a.key.clone(), sd.pen().device];
+    let without = vec![w.a.key.clone()];
+    let mut vouches = w.vouches.clone();
+    vouches.push(v);
+    let after = head(&state(&[(c, with), (n, without)], &vouches)).await;
+    println!("ENDED by_count {by_count} keeps {keeps}: between {between:?}, after {after:?}; {c:?} {n:?}");
+    (between, after, c, n)
 }
 
 /// Only the key that signed a vouch withdraws it: the first key of a person

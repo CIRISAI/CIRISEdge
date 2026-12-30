@@ -34,7 +34,8 @@ use crate::store_port::PeerRef;
 
 use super::{
     capped, CallCore, CallEvent, CallStart, CoreError, CoreIn, CoreOut, HostCmd, LegPath, Roster,
-    RosterMember, CALL_LEG_ROWS_MAX, STATS_ROLL_MS, STREAM_STATS_KEEP_MS,
+    RosterMember, CALL_LEG_ROWS_MAX, STATS_ROLL_MS, STRANDED_AFTER_COMING_MS, STRANDED_AFTER_MS,
+    STREAM_STATS_KEEP_MS,
 };
 
 const T0: u64 = 1_000_000_000;
@@ -1991,6 +1992,28 @@ fn a_signed_leave_is_never_reported_as_a_lost_attendee_or_a_stranding() {
         !bob.iter().any(|e| matches!(e, CallEvent::Stranded)),
         "nobody is left to reach: {bob:?}"
     );
+}
+
+/// Alice opened the call and Bob's device is on its way into the group. Catches a call that
+/// tells her after five seconds that she reaches nobody, so that she starts another one while
+/// he is let into this one; and one that never says so, or not when he was there and is gone.
+#[test]
+fn while_the_other_is_let_in_nobody_is_stranded() {
+    let told = |let_in_after: Option<u64>, look_for: u64| {
+        let mut n = Net::new(&[("alice", 1), ("bob", 2)], &[], 1);
+        n.input(0, CoreIn::Coming(true));
+        if let Some(ms) = let_in_after {
+            n.run(ms);
+            n.input(0, CoreIn::Coming(false));
+        }
+        n.run(look_for);
+        let is = |e: &CallEvent| matches!(e, CallEvent::Stranded);
+        n.nodes[0].events.iter().any(is)
+    };
+    assert!(!told(None, STRANDED_AFTER_COMING_MS - 1_000));
+    assert!(told(None, STRANDED_AFTER_COMING_MS + 1_000));
+    assert!(!told(Some(25_000), STRANDED_AFTER_MS - 1_000));
+    assert!(told(Some(25_000), STRANDED_AFTER_MS + 1_000));
 }
 
 /// The control: a stream that merely ended (not a leave) and a link that went

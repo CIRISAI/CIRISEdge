@@ -1948,10 +1948,9 @@ async fn second_device_receipt(seeds: [u8; 8], net_seed: u64, binding_late: bool
         shaped: false,
         whole_size: 20_000,
     };
-    let file_row = crate::store_port::RowId(row(&file).0);
     assert_eq!(
         np.store
-            .may_offer_blob(&to, &file_row, &id, &link, true)
+            .may_offer_blob(&to, &file_id, &id, &link, true)
             .await
             .unwrap(),
         BlobVerdict::Go,
@@ -1987,7 +1986,7 @@ async fn second_device_receipt(seeds: [u8; 8], net_seed: u64, binding_late: bool
         put_kept(nbob, "the receipt", &receipt).await;
         let early = nbob
             .store
-            .may_receive_blob(&from, &file_row, &id, &link)
+            .may_receive_blob(&from, &file_id, &id, &link)
             .await
             .unwrap();
         assert_ne!(early, BlobVerdict::Go, "the receipt does not count yet");
@@ -2017,7 +2016,7 @@ async fn second_device_receipt(seeds: [u8; 8], net_seed: u64, binding_late: bool
     until("the receipt counts at Bob's node", 60, || async {
         matches!(
             nbob.store
-                .may_receive_blob(&from, &file_row, &id, &link)
+                .may_receive_blob(&from, &file_id, &id, &link)
                 .await,
             Ok(BlobVerdict::Go)
         )

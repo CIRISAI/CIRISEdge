@@ -34,10 +34,10 @@
 //!
 //! # "Not yet"
 //!
-//! The core's [`Verdict::NotYet`] (a request held while the store said
-//! `Waiting`) is answered with [`DirectAnswer::NotYet`], which the proposer
-//! reads as a wait (reject reason [`REJECT_NOT_YET`], base delay, no
-//! doubling). A layer that answers [`LinkError::Unsupported`] gets a plain
+//! The core's [`Verdict::NotYet`] (a request held, and the store said no yes)
+//! is answered with [`DirectAnswer::NotYet`] (reject reason
+//! [`REJECT_NOT_YET`]), and so ends an attempt whose peer lost its standing on
+//! the way. A layer that answers [`LinkError::Unsupported`] gets a plain
 //! reject instead, counted `direct_wire_not_yet_as_reject`.
 //!
 //! # RUNTIME HOOKUP
@@ -826,7 +826,7 @@ impl DirectWireTask {
                 Standing::Yes => layer.show_address(link).await,
                 Standing::No => {
                     count(ADDRESS_HELD_NO);
-                    layer.end_direct(link, DirectAnswer::Reject).await
+                    layer.end_direct(link, DirectAnswer::NotYet).await
                 }
                 Standing::Waiting => {
                     count(ADDRESS_HELD_WAITING);
@@ -1019,8 +1019,8 @@ impl DirectWireTask {
     fn log_refusal(&mut self, link: LinkHandle, verdict: Verdict, why: &'static str) {
         let answer = match verdict {
             Verdict::Accept => return,
-            Verdict::Reject => "no",
-            Verdict::NotYet => "waiting",
+            Verdict::NotYet if why == REQUEST_NOT_YET => "waiting",
+            Verdict::Reject | Verdict::NotYet => "no",
         };
         let Some(t) = self.tracks.get_mut(&link) else {
             tracing::debug!(link = link.0, answer, why, "direct link: refused a request");
@@ -1136,7 +1136,7 @@ impl DirectWireTask {
                 let layer = Arc::clone(&self.layer);
                 self.jobs.spawn(async move {
                     // Nothing running any more is what was asked for.
-                    let _ = layer.end_direct(link, DirectAnswer::Reject).await;
+                    let _ = layer.end_direct(link, DirectAnswer::NotYet).await;
                 });
             }
             DirectAction::Retire { link, token } => {

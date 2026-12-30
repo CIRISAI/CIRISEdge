@@ -29,8 +29,6 @@
 //! before it is held, and the Kernel names only what a held manifest names.
 //! Every chunk is gated.
 
-use std::collections::BTreeMap;
-
 use ciris_persist::ask::audience::{self, MayReceive};
 use ciris_persist::ask::blobs::{FileAddress, FileRow};
 use ciris_persist::ask::chunks::{
@@ -214,17 +212,18 @@ pub(super) fn chunks_outcome(at: &[(u64, ChunkOutcome)]) -> AdoptOutcome {
     }
 }
 
-/// Whether `holdings` hold the blob at `kind`: the manifest, or the chunk at
-/// its position with the digest `sha`.
-fn held_at(holdings: Option<&Holdings>, kind: Kind, sha: &[u8; 32]) -> bool {
-    match (kind, holdings) {
-        (Kind::Manifest, Some(h)) => h.manifest.is_some(),
-        (Kind::Chunk(seq), Some(h)) => h
-            .chunks
-            .iter()
-            .any(|(s, c, held)| *s == seq && c == sha && *held),
-        (_, None) => false,
+/// Whether the file of `holdings` holds the blob `id`: its manifest (by its
+/// stream's address `addr` or its own digest), or a chunk at every position the
+/// manifest names it at.
+fn held_of(holdings: Option<&Holdings>, addr: Option<[u8; 32]>, id: &[u8; 32]) -> bool {
+    let Some(h) = holdings else {
+        return false;
+    };
+    if addr == Some(*id) || h.manifest == Some(*id) {
+        return h.manifest.is_some();
     }
+    let mut at = h.chunks.iter().filter(|(_, c, _)| c == id).peekable();
+    at.peek().is_some() && at.all(|(_, _, held)| *held)
 }
 
 /// The plan of a chunked file whose manifest is held: the plaintext and the
@@ -299,6 +298,23 @@ impl PersistStore {
             .collect())
     }
 
+    /// The place of blob `id` in the chunked file `row`, if it has one. Another
+    /// file with the same bytes does not answer for it.
+    pub(super) async fn chunk_place(
+        &self,
+        row: &RowId,
+        id: &BlobId,
+    ) -> Result<Option<(RowId, Kind)>, PortError> {
+        let Some((_, sid)) = self.chunked_row(row).await? else {
+            return Ok(None);
+        };
+        if stream_address(&sid) == Some(id.0) {
+            return Ok(Some((*row, Kind::Manifest)));
+        }
+        let places = self.blob_places(id).await?;
+        Ok(places.into_iter().find(|(r, _)| r == row))
+    }
+
     /// The plan of a chunked file: fetch the manifest first, then the chunks.
     pub(super) async fn chunk_plan(&self, row: &RowId, sid: &str) -> Result<PlanStep, PortError> {
         let Some(addr) = stream_address(sid) else {
@@ -331,64 +347,29 @@ impl PersistStore {
         Ok(list.iter().map(chunk_entry).collect())
     }
 
-    /// Whether each blob of a chunked file named in `places` is held at its
-    /// place. `holdings` caches the store's holdings per row for one call.
-    async fn held_in_every_place(
+    /// Which of `ids`, blobs of `row`, are held for it. A chunked file's
+    /// manifest and chunks are held at their places in that file: a chunk is
+    /// kept per position, so bytes held for one file are not yet another's. Any
+    /// other blob is held when its bytes are.
+    pub(super) async fn blobs_held(
         &self,
-        id: &BlobId,
-        places: &[(RowId, Kind)],
-        holdings: &mut BTreeMap<RowId, Option<Holdings>>,
-    ) -> Result<bool, PortError> {
-        for (row, kind) in places {
-            if let std::collections::btree_map::Entry::Vacant(v) = holdings.entry(*row) {
-                let h = self
-                    .engine
-                    .file_holdings(&EngineRowId(row.0))
-                    .await
-                    .map_err(|e| chunk_error(&e))?;
-                v.insert(h);
-            }
-            let h = holdings.get(row).and_then(Option::as_ref);
-            if !held_at(h, *kind, &id.0) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Which of `ids` are held. A stream address is held when its file's
-    /// manifest is. A stored digest whose bytes are not held is not; one
-    /// whose bytes are held is held when every chunked file that names it
-    /// holds it at its place (a chunk is kept per position, so bytes held
-    /// for one file are not yet another file's), or when no chunked file
-    /// names it (an inline file's blob).
-    pub(super) async fn blobs_held(&self, ids: &[BlobId]) -> Result<Vec<bool>, PortError> {
-        let mut out = vec![false; ids.len()];
-        let mut holdings: BTreeMap<RowId, Option<Holdings>> = BTreeMap::new();
-        let shas: Vec<[u8; 32]> = ids.iter().map(|i| i.0).collect();
-        let has = self.stored_has(&shas).await?;
-        for ((i, sha), bytes_held) in shas.into_iter().enumerate().zip(has) {
-            if !bytes_held {
-                // Not a stored blob held here; a stream's address is never
-                // one, and is held when its files' manifests are.
-                let id = BlobId(sha);
-                let rows = self.stream_rows(&id).await?;
-                if !rows.is_empty() {
-                    let places: Vec<(RowId, Kind)> =
-                        rows.into_iter().map(|r| (r, Kind::Manifest)).collect();
-                    out[i] = self
-                        .held_in_every_place(&id, &places, &mut holdings)
-                        .await?;
-                }
-                continue;
-            }
-            let id = BlobId(sha);
-            let places = self.blob_places(&id).await?;
-            out[i] = self
-                .held_in_every_place(&id, &places, &mut holdings)
-                .await?;
-        }
-        Ok(out)
+        row: &RowId,
+        ids: &[BlobId],
+    ) -> Result<Vec<bool>, PortError> {
+        let Some((_, sid)) = self.chunked_row(row).await? else {
+            let shas: Vec<[u8; 32]> = ids.iter().map(|i| i.0).collect();
+            return self.stored_has(&shas).await;
+        };
+        let addr = stream_address(&sid);
+        let h = self
+            .engine
+            .file_holdings(&EngineRowId(row.0))
+            .await
+            .map_err(|e| chunk_error(&e))?;
+        Ok(ids
+            .iter()
+            .map(|i| held_of(h.as_ref(), addr, &i.0))
+            .collect())
     }
 
     /// May `peer` have blob `id` of the chunked file `row`: the audience the
@@ -398,20 +379,9 @@ impl PersistStore {
         &self,
         peer: &PeerRef,
         row: &RowId,
-        sid: &str,
         id: &BlobId,
     ) -> Result<MayServe, PortError> {
-        let addr = stream_address(sid);
-        let kind = if addr == Some(id.0) {
-            Some(Kind::Manifest)
-        } else {
-            self.blob_places(id)
-                .await?
-                .into_iter()
-                .find(|(r, _)| r == row)
-                .map(|(_, k)| k)
-        };
-        let Some(kind) = kind else {
+        let Some((_, kind)) = self.chunk_place(row, id).await? else {
             return Ok(MayServe::No(RefusalName::new(BLOB_NOT_SERVED)));
         };
         let dir = self.dir();
@@ -463,11 +433,14 @@ impl PersistStore {
     /// The bytes of a blob of a chunked file as stored, when `id` is a
     /// manifest (by its stream's address or its own digest): the manifest
     /// with its head. `None` for any other id (a chunk is read as a stored
-    /// blob by its digest).
+    /// blob by its digest). Rows that name one stream have one manifest: the
+    /// first that has it answers.
     pub(super) async fn manifest_bytes(&self, id: &BlobId) -> Result<Option<Vec<u8>>, PortError> {
         for (row, kind) in self.blob_places(id).await? {
             if kind == Kind::Manifest {
-                return self.bundle_of(&row).await;
+                if let Some(b) = self.bundle_of(&row).await? {
+                    return Ok(Some(b));
+                }
             }
         }
         Ok(None)
@@ -752,13 +725,21 @@ mod tests {
             manifest: Some([9; 32]),
             chunks: vec![(0, [1; 32], true), (1, [1; 32], false), (2, [2; 32], true)],
         };
-        assert!(held_at(Some(&h), Kind::Manifest, &[9; 32]));
-        assert!(held_at(Some(&h), Kind::Chunk(0), &[1; 32]));
+        let addr = Some([7; 32]);
+        assert!(held_of(Some(&h), addr, &[7; 32]), "by its stream");
+        assert!(held_of(Some(&h), addr, &[9; 32]), "by its digest");
+        assert!(held_of(Some(&h), addr, &[2; 32]));
         // The same digest at another position is not held there yet.
-        assert!(!held_at(Some(&h), Kind::Chunk(1), &[1; 32]));
-        // A digest the position does not name is not held at it.
-        assert!(!held_at(Some(&h), Kind::Chunk(2), &[1; 32]));
-        assert!(!held_at(None, Kind::Manifest, &[9; 32]));
+        assert!(!held_of(Some(&h), addr, &[1; 32]));
+        // Nor is what the manifest does not name.
+        assert!(!held_of(Some(&h), addr, &[3; 32]));
+        let none = Holdings {
+            manifest: None,
+            chunks: Vec::new(),
+            ..h
+        };
+        assert!(!held_of(Some(&none), addr, &[7; 32]));
+        assert!(!held_of(None, addr, &[7; 32]));
     }
 
     #[test]

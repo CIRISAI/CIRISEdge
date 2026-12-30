@@ -303,6 +303,18 @@ struct CodeDial {
     keyed: Option<PeerRef>,
     /// The rows of the person came, and the check of them took them.
     owner_known: bool,
+    /// The node the code commits to.
+    node: PeerRef,
+}
+
+impl CodeDial {
+    /// Whether the rows of the person are still to come, from `peer`.
+    fn awaits(&self, peer: &PeerRef) -> bool {
+        self.kind == Some(ContactKind::User)
+            && self.closed.is_none()
+            && !self.owner_known
+            && self.node == *peer
+    }
 }
 
 #[derive(Default)]
@@ -508,6 +520,41 @@ impl CodeAnchors {
         goes_on
     }
 
+    /// `link` stands and is attributed to `peer`. A code dial of that node may have lost its
+    /// own link with the rows of the person still to come: then `link` stands for it, and they
+    /// are asked for there (true).
+    ///
+    /// Where both ends dial at once the far end keeps one link and closes the other, and on a
+    /// slow device that is before the handshake of the dial is through, or before the link
+    /// that stays is attributed here: [`Self::on_superseded`] goes on with neither (#1281).
+    /// A dial whose link is still up, or coming up, goes on by itself and is left alone.
+    pub fn take_over(&self, link: LinkHandle, peer: &PeerRef) -> bool {
+        let mut st = lock(&self.state);
+        if st.dials.contains_key(&link) {
+            return false;
+        }
+        let gone = std::mem::take(&mut st.gone);
+        let (lost, rest): (VecDeque<_>, VecDeque<_>) =
+            gone.into_iter().partition(|(_, d)| d.awaits(peer));
+        let mut lost = Vec::from(lost);
+        st.gone = rest;
+        // The app may have dialled the same code more than once: one stands for all.
+        let Some((was, mut d)) = lost.pop() else {
+            return false;
+        };
+        for l in lost.into_iter().map(|(l, _)| l).chain([was]) {
+            st.notify(Some(l), CodeDialStatus::Superseded { by: link });
+        }
+        if d.keyed.is_none() {
+            // The code names this node, and this link has proven to be to it.
+            d.anchor.stands_for(peer);
+            d.hello_seen = true;
+            d.keyed = Some(peer.clone());
+        }
+        st.dials.insert(link, d);
+        true
+    }
+
     /// Dial a contact code.
     ///
     /// # Errors
@@ -610,6 +657,7 @@ impl CodeAnchors {
                 hello_seen: false,
                 keyed: None,
                 owner_known: false,
+                node: hints.node.clone(),
             },
         );
         st.notify(Some(link), CodeDialStatus::Dialling);
