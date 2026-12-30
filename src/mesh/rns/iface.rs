@@ -239,6 +239,33 @@ pub(super) struct Shared {
     connect: Option<String>,
 }
 
+/// Whether there is a serial device `path`. Nothing is written to it.
+///
+/// On Windows a port is a device's name and no file. `Path::exists` asks for
+/// a file's details, which a port that is there does not give, and takes a
+/// bare `COM10` for a file in the current folder. So the name is asked for
+/// that the driver opens (`\\.\COM10`), and only the answer that there is
+/// none, or that this is no name, says it is missing: a port that somebody
+/// else holds open is there.
+#[cfg(windows)]
+fn device_there(path: &std::path::Path) -> bool {
+    let name = path.to_string_lossy();
+    let device = if name.starts_with('\\') {
+        name.into_owned()
+    } else {
+        format!(r"\\.\{name}")
+    };
+    std::path::Path::new(&device)
+        .try_exists()
+        .unwrap_or_else(|e| e.kind() != std::io::ErrorKind::InvalidFilename)
+}
+
+/// Whether there is a serial device `path`.
+#[cfg(not(windows))]
+fn device_there(path: &std::path::Path) -> bool {
+    path.exists()
+}
+
 impl InterfaceConfig {
     /// A name for logs and errors.
     #[must_use]
@@ -317,7 +344,7 @@ impl InterfaceConfig {
             what,
         };
         if let Some(path) = self.device() {
-            if !path.exists() {
+            if !device_there(path) {
                 return Err(InterfaceError::DeviceMissing {
                     interface: self.kind(),
                     path: path.display().to_string(),
