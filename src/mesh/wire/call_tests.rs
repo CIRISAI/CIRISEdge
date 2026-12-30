@@ -190,7 +190,13 @@ impl World {
     }
 
     fn build(names: &[&'static str], hub: GroupHub, ahead: &[u64], keeps: bool) -> Self {
-        let net = MemNet::new(1);
+        // The line's losses are drawn from this number: the same one loses
+        // the same datagrams in every run, so a red test means the code
+        // changed and not the dice. Whoever runs a test many times to see
+        // how a call fares on a line that loses sets NET_SEED to another
+        // number each time, or every run is the one pattern again.
+        let seed = std::env::var("NET_SEED").ok().and_then(|s| s.parse().ok());
+        let net = MemNet::new(seed.unwrap_or(1));
         let members = Arc::new(TestMembers {
             verdicts: Mutex::new(HashMap::new()),
             unavailable: AtomicBool::new(false),
@@ -2515,6 +2521,8 @@ async fn large_pictures_come_whole_over_a_line_that_loses() {
     let came = both_ways(&w, 300_000, 20_000, 2).await;
     for (n, c) in came.iter().enumerate() {
         let counts = w.nodes[n].wire.call_counters();
+        // The latest of each, for whoever reads a run that passed.
+        eprintln!("node {n}: {c:?}");
         assert_eq!(
             (c.large, c.small, c.sounds),
             (2, 58, 60),

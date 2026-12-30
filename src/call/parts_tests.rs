@@ -494,6 +494,159 @@ fn a_large_picture_fills_the_line_for_a_moment_and_that_is_no_queue() {
     assert!(read <= Some(LINE_ROOM_MS), "{read:?}");
 }
 
+/// A report that told of a picture is said twice more, 10 and 40 ms later,
+/// where nothing more comes; one that told of sound alone is not.
+///
+/// Would catch: a far end that says each report once. The sender of a large
+/// picture has its whole window on the way and sends no more of it until it
+/// hears the report of that; where that one report is lost, only its sound
+/// comes from then on, and the next report is a quarter second away.
+#[test]
+fn a_report_of_a_picture_is_said_again_and_one_of_sound_is_not() {
+    let piece = divide(0, &whole(1_000), 1_297).unwrap().remove(0);
+    let report = |h: &mut Heard, at: u64| match h.report(at).as_deref().and_then(parse) {
+        Some(Datagram::Report(r)) => Some(r),
+        _ => None,
+    };
+    let [once, twice] = REPORT_AGAIN_MS;
+    // Twenty pieces of a picture at once, as a window of one comes.
+    let mut h = Heard::default();
+    for seq in 0..20 {
+        hear(&mut h, 1_000, seq, &piece);
+    }
+    let first = report(&mut h, 1_000).expect("the picture is reported");
+    assert_eq!(first.seq, 19);
+    assert_eq!(h.next_due(10), Some(1_000 + once));
+    assert_eq!(report(&mut h, 1_000 + once - 1), None);
+    // Nothing came since: the same again, and once more.
+    assert_eq!(report(&mut h, 1_000 + once), Some(first));
+    assert_eq!(h.next_due(10), Some(1_000 + once + twice));
+    assert_eq!(report(&mut h, 1_000 + once + twice - 1), None);
+    assert_eq!(report(&mut h, 1_000 + once + twice), Some(first));
+    // And then no more of it.
+    assert_eq!(h.next_due(10), None);
+    assert_eq!(report(&mut h, 2_000), None);
+
+    // With the sender's sound coming meanwhile, the one after tells that too.
+    let sound = divide(0, &whole(100), 1_297).unwrap().remove(0);
+    for seq in 20..40 {
+        hear(&mut h, 3_000, seq, &piece);
+    }
+    assert!(report(&mut h, 3_000).is_some());
+    hear(&mut h, 3_005, 40, &sound);
+    let again = report(&mut h, 3_000 + once).expect("said again");
+    assert_eq!(again.seq, 40);
+    hear(&mut h, 3_035, 41, &sound);
+    let again = report(&mut h, 3_000 + once + twice).expect("and once more");
+    assert_eq!(again.seq, 41);
+    assert_eq!(h.next_due(10), None, "a sound is no picture");
+
+    // More of the picture came since: no need, the usual step holds, and the
+    // report of that is one of a picture again.
+    for seq in 42..62 {
+        hear(&mut h, 4_000, seq, &piece);
+    }
+    assert!(report(&mut h, 4_000).is_some());
+    for seq in 62..71 {
+        hear(&mut h, 4_002, seq, &piece);
+    }
+    assert_eq!(report(&mut h, 4_000 + once), None);
+    assert_eq!(h.next_due(10), Some(4_000 + REPORT_SOME_MS));
+    assert!(report(&mut h, 4_000 + REPORT_SOME_MS).is_some());
+    assert_eq!(h.next_due(10), Some(4_000 + REPORT_SOME_MS + once));
+
+    // Sound alone: eight of them are reported, once.
+    let mut h = Heard::default();
+    for seq in 0..8 {
+        hear(&mut h, 1_000 + u64::from(seq) * 20, seq, &sound);
+    }
+    assert!(report(&mut h, 1_140).is_some());
+    assert_eq!(h.next_due(10), None);
+    assert_eq!(report(&mut h, 1_140 + once), None);
+}
+
+/// The sender of a large picture over a line that loses the report of its
+/// first window, or that one and the next: it goes on when the far end says
+/// it again, not a quarter second later. The sender's sound goes on all the
+/// while, as in a call.
+///
+/// Would catch: the report said once (the first picture of a call came 0.3 to
+/// 0.5 s late in one run of ten on a line losing one datagram in fifty), or
+/// said again only once (still one run in ten where the line loses the
+/// report's number and the one 58 after it).
+#[test]
+fn a_sender_whose_window_a_lost_report_covered_goes_on_at_once() {
+    for (lost, within) in [(2..=2, 20), (2..=3, 50)] {
+        let after = after_a_lost_report(lost.clone());
+        assert!(
+            after <= within,
+            "reports {lost:?} lost: went on {after} ms after"
+        );
+    }
+}
+
+/// How long the sender of a large picture stands when these of the far end's
+/// reports are lost, counted from the first of them. The second report is the
+/// one that tells of all the rest of the first window: the first goes as the
+/// first piece comes.
+fn after_a_lost_report(lost: std::ops::RangeInclusive<u32>) -> u64 {
+    let piece = divide(0, &whole(1_000), 1_297).unwrap().remove(0);
+    let sound = divide(0, &whole(100), 1_297).unwrap().remove(0);
+    let (mut s, mut h) = (Sent::default(), Heard::default());
+    let theirs = |now: u64| now + 4_294_967_000;
+    // The line takes 2 ms either way and ten datagrams a millisecond.
+    let mut line: VecDeque<(u64, u32, bool)> = VecDeque::new();
+    let mut back: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
+    let (mut seq, mut free, mut reports) = (0u32, 0u64, 0);
+    let (mut waited, mut went_on) = (None, None);
+    for now in 0..400u64 {
+        let mut send = |s: &mut Sent, is_sound: bool| {
+            let d = if is_sound { &sound } else { &piece };
+            s.note(now, seq, is_sound, u64::MAX, d.clone());
+            free = free.max(now * 10) + 1;
+            line.push_back((free / 10 + 2, seq, is_sound));
+            seq += 1;
+        };
+        // The picture, as far as there is room; a sound every 20 ms.
+        let mut pieces = 0;
+        while s.room(now) && pieces < 200 {
+            send(&mut s, false);
+            pieces += 1;
+        }
+        if waited.is_some() && went_on.is_none() && pieces > 0 {
+            went_on = Some(now);
+        }
+        if now % 20 == 0 {
+            send(&mut s, true);
+        }
+        while line.front().is_some_and(|(at, ..)| *at <= now) {
+            let (_, seq, is_sound) = line.pop_front().unwrap();
+            hear(
+                &mut h,
+                theirs(now),
+                seq,
+                if is_sound { &sound } else { &piece },
+            );
+        }
+        if let Some(r) = h.report(theirs(now)) {
+            reports += 1;
+            if !lost.contains(&reports) {
+                back.push_back((now + 2, r));
+            } else if waited.is_none() {
+                assert!(line.is_empty() && !s.room(now), "all of it came, none goes");
+                waited = Some(now);
+            }
+        }
+        while back.front().is_some_and(|(at, _)| *at <= now) {
+            let Some(Datagram::Report(r)) = parse(&back.pop_front().unwrap().1) else {
+                panic!("a report")
+            };
+            s.reported(now, &r);
+        }
+    }
+    went_on.expect("it went on") - waited.expect("a second report")
+}
+
 /// Would catch: a line on which nothing comes through any more, there or back, that is
 /// taken for a free one: 30 s without a sound (CIRISServer#1130).
 #[test]
