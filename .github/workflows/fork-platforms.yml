@@ -22,7 +22,7 @@ on:
         options: [all, ubuntu-latest, windows-latest, macos-latest]
         default: all
       show_output:
-        description: Print what passing tests logged too (after the results)
+        description: Print what passing tests logged too, as a push does (after the results)
         type: boolean
         default: false
 
@@ -130,7 +130,7 @@ jobs:
           TIMER_1MS: ${{ env.TIMER_WITH_ROOMS }}
         run: >-
           cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
-          ${{ inputs.show_output && '--show-output' || '' }}
+          ${{ (github.event_name == 'push' || inputs.show_output) && '--show-output' || '' }}
           --skip node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
           --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
@@ -149,7 +149,7 @@ jobs:
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: >-
           cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
-          ${{ inputs.show_output && '--show-output' || '' }}
+          ${{ (github.event_name == 'push' || inputs.show_output) && '--show-output' || '' }}
           live_receipt_tests::
       - name: cargo test --lib (no rooms-mls)
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
@@ -157,7 +157,7 @@ jobs:
           TIMER_1MS: ${{ env.TIMER_NO_ROOMS }}
         run: >-
           cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
-          ${{ inputs.show_output && '--show-output' || '' }}
+          ${{ (github.event_name == 'push' || inputs.show_output) && '--show-output' || '' }}
           --skip node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
           --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
@@ -176,7 +176,7 @@ jobs:
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: >-
           cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
-          ${{ inputs.show_output && '--show-output' || '' }}
+          ${{ (github.event_name == 'push' || inputs.show_output) && '--show-output' || '' }}
           live_receipt_tests::
 
   # ci.yml builds the device and the Apple-silicon simulator. This is the one

@@ -219,7 +219,7 @@ required-features = ["transport-reticulum"]
 
 # THIS FORK ONLY, never on CIRISAI/CIRISEdge. The link-stream seal (`ciris_crypto::transit::link_stream`, CC 5.3.3.10 E1) is a
 # draft that CIRISVerify has not tagged. Until it has, the crypto crate is built from a snapshot on this fork: CIRISVerify
-# v27.4.0 plus the three draft commits (their patches are on the branch `drafts/link-stream-seal`). Remove this section
+# v27.4.0 plus the draft commits (their patches are on the branch `drafts/link-stream-seal`). Remove this section
 # with the CIRISVerify pin that carries the seal.
 [patch."https://github.com/CIRISAI/CIRISVerify"]
-ciris-crypto = { git = "https://github.com/emooreatx/CIRISEdge", rev = "3783391e7946266daae920085e7a809bd0571b76" }
+ciris-crypto = { git = "https://github.com/emooreatx/CIRISEdge", rev = "1709964cb9481b4145473746bbca4fb1cf138438" }

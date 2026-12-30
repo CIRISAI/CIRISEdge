@@ -7,13 +7,12 @@ where a gap had no clean answer, Edge does less.
 
 ## Where it stands on `0.36.0+ciris.5`
 
-leviculum has answered all seven entries. Edge uses five of the answers. Two wait for a decision
-that is not Edge's alone.
+leviculum has answered all seven entries, and Edge uses all seven answers.
 
 | entry | leviculum has | Edge |
 |---|---|---|
-| 1. A host key for bulk packets | `set_bulk_key`, `bulk_needs_key` | **not yet.** A key for it is a new use of the link's hybrid keys, so it belongs in CIRISVerify and CC 5.3.3.10 first. Until then as before: contents sealed by Edge, leviculum's own stream frames under the link's key, rule S6 |
-| 2. A stream's number at both ends | `id()`, `open_bulk_numbered` | **not yet**, for the same reason: binding the seal to that number changes the seal. Until then the window of numbers |
+| 1. A host key for bulk packets | `set_bulk_key`, `bulk_needs_key` | used. One key for each link, made of both direction keys of the hybrid exchange, told at both ends when the keys are installed and again at a promotion; no stream without it. The contents keep Edge's own seal |
+| 2. A stream's number at both ends | `id()`, `open_bulk_numbered` | used. A stream's key is bound to leviculum's number. The window of numbers and the reopening of a stream that waited are gone |
 | 3. A rate that can be taken away | `set_egress_rate(None)` holds | used. The 10 Gbit/s that stood for "no rate" is gone |
 | 4. Who dialled, in a link request | `LinkRequest::dialled` | used. A connection this node dialled counts for itself |
 | 5. The limit for one source, in the builder | `max_connections_per_source` | used, for TCP and WebSocket servers alike. TCP servers are built by leviculum's helpers again |
@@ -58,14 +57,16 @@ every packet of a link's streams, at both ends, and `bulk_needs_key()` makes a n
 stream on a link before it has one. The seal stays Reticulum's (AES-256-CBC and HMAC-SHA256); the
 key is the link's and the host's together.
 
-**Edge now.** Not used yet. The 32 bytes would come from the link's hybrid keys, at the handshake
-and again at a promotion, one key for both directions. That is a new use of those keys, and the
-lanes are not Edge's to define: it goes to CIRISVerify and CC 5.3.3.10 first. Until then stream
-contents are sealed by Edge (20 bytes for each record, 26 for each stream), the frames above stay
-under Reticulum's key, and Edge treats a refusal or a give-up and its code as unauthenticated: a
-stream that is opened again after one must be safe to receive twice (rule S6 in
-`src/mesh/streams.rs`). With the key, S6 can go; whether the contents then still need Edge's own
-seal is a question for CC 5.3.3.10, which names the cipher.
+**Edge now.** Used (`LinkLayer::set_stream_key`, rule S8 in `src/mesh/streams.rs`). The 32 bytes
+are HKDF-SHA256 over both direction keys of the link's hybrid exchange and the link id, under the
+label `CIRIS-E1-LINK-BULK-V1` (`ciris_crypto::transit::link_stream::link_bulk_key`): one key for
+both directions. Each end tells its node in the same step in which its seal gets its keys, at the
+handshake and again at a promotion, and before its gate opens, so no stream runs while the two ends
+hold different keys. The node is built with `bulk_needs_key()`. The frames above are then under the
+hybrid key: a relay sees that there are stream packets and how long they are, and a refusal or a
+give-up and its code are the far end's word (rule S6). The contents keep Edge's own seal (20 bytes
+for each record, 26 for each stream): CC 5.3.3.10 names AES-256-GCM for a link's bytes, and
+leviculum's seal is AES-256-CBC with HMAC-SHA256.
 
 ## 2. A stream's own number at both ends
 
@@ -83,10 +84,12 @@ window.
 ends and never twice on a link, and `open_bulk_numbered()` gives it to the writer before the
 stream's meta is made.
 
-**Edge now.** Not used yet. The seal's number is Edge's own, carried in the sealed meta, and both
-are part of the construction as CIRISVerify has it in draft. Binding the key to leviculum's number
-changes that construction, so it waits for the same decision as entry 1. Until then the window, and
-one refusal and reopening for a stream that waited too long.
+**Edge now.** Used. A stream's meta is sealed once leviculum has said the number
+(`open_bulk_numbered`), under a key bound to that number, and the reader opens it under the number
+the stream came with (`BulkReader::id`). A meta that names another number closes the link. Edge
+counts no streams and keeps no window, so a stream that waited behind many others is read as any
+other. The sender still refuses to seal twice under one number, whatever it is told: that would
+repeat a nonce.
 
 ## 3. A rate that can be taken away again
 

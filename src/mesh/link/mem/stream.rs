@@ -1,8 +1,16 @@
 //! Streams between [`MemLink`](super::MemLink) nodes: reliable, in order,
 //! each apart from the others, as the real layer's.
 //!
+//! As the real layer's: a stream has a number that no other stream of its
+//! link has, the same at both ends, and its meta is made once the number is
+//! known. No stream runs on a link whose two ends were not told the same
+//! stream key ([`LinkLayer::set_stream_key`](crate::mesh::link::LinkLayer::set_stream_key)).
+//!
 //! Not modelled: rank, group and `within` change nothing here (every stream
-//! runs at once), and no stream is ever late.
+//! runs at once), and no stream is ever late. A stream opened while the far
+//! end has no key or another waits on the real layer until the far end is
+//! told; here it is refused ([`StreamError::NoKey`]), so that a test sees an
+//! end that opened its gate before its link was told the key.
 
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -10,7 +18,9 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{lock, Key, Shared};
-use crate::mesh::link::{LinkHandle, StreamError, StreamIn, StreamOptions, StreamOut, StreamRank};
+use crate::mesh::link::{
+    LinkHandle, StreamError, StreamIn, StreamMeta, StreamOptions, StreamOut, StreamRank,
+};
 
 /// Streams a node holds untaken, as the real layer's.
 pub(super) const QUEUE: usize = 256;
@@ -130,6 +140,7 @@ impl Drop for Out {
 
 struct In {
     link: LinkHandle,
+    number: u64,
     meta: Vec<u8>,
     ends: Arc<Ends>,
     rx: mpsc::Receiver<Vec<u8>>,
@@ -140,6 +151,10 @@ struct In {
 impl StreamIn for In {
     fn link(&self) -> LinkHandle {
         self.link
+    }
+
+    fn number(&self) -> u64 {
+        self.number
     }
 
     fn meta(&self) -> &[u8] {
@@ -173,16 +188,23 @@ impl Drop for In {
     }
 }
 
-/// Open a stream from `mine` to the far end of its link.
+/// Tell the end `mine` of a link its stream key.
+pub(super) fn set_key(shared: &Shared, mine: Key, key: &[u8; 32]) -> Result<(), StreamError> {
+    let mut st = lock(&shared.state);
+    let end = st.links.get_mut(&mine).ok_or(StreamError::Closed)?;
+    end.stream_key = Some(*key);
+    Ok(())
+}
+
+/// Open a stream from `mine` to the far end of its link. `meta` is asked
+/// with the stream's number, outside every lock, once the stream is sure to
+/// be opened.
 pub(super) async fn open(
     shared: &Arc<Shared>,
     mine: Key,
-    meta: &[u8],
     options: StreamOptions,
+    meta: StreamMeta,
 ) -> Result<Box<dyn StreamOut>, StreamError> {
-    if meta.len() > MAX_STREAM_META {
-        return Err(StreamError::Failed);
-    }
     let ends = Arc::new(Ends::default());
     ends.rank.store(options.rank, Ordering::Release);
     let incoming = {
@@ -190,10 +212,22 @@ pub(super) async fn open(
         if st.paused.contains(&mine.0) {
             return Err(StreamError::Closed);
         }
-        let peer = st.links.get(&mine).map(|e| e.peer);
-        let Some(peer) = peer else {
+        let Some(end) = st.links.get_mut(&mine) else {
             return Err(StreamError::Closed);
         };
+        let (peer, key) = (end.peer, end.stream_key);
+        if key.is_none() {
+            return Err(StreamError::NoKey);
+        }
+        // The opener's count, and one bit for which end it is: no number
+        // comes twice on the link, whoever opens.
+        let number = end.streams_opened << 1 | u64::from(mine.1 > peer.1);
+        if st.links.get(&peer).map(|far| far.stream_key) != Some(key) {
+            return Err(StreamError::NoKey);
+        }
+        if let Some(end) = st.links.get_mut(&mine) {
+            end.streams_opened += 1;
+        }
         let Some(node) = st.nodes.get(&peer.0) else {
             return Err(StreamError::Closed);
         };
@@ -204,14 +238,19 @@ pub(super) async fn open(
             ranks.pop_front();
         }
         ranks.push_back(Arc::clone(&ends.rank));
-        (incoming, peer)
+        (incoming, peer, number)
     };
-    let (incoming, peer) = incoming;
+    let (incoming, peer, number) = incoming;
+    let meta = meta(number);
+    if meta.len() > MAX_STREAM_META {
+        return Err(StreamError::Failed);
+    }
     let (tx, rx) = mpsc::channel(UNREAD);
     let (read_tx, read_rx) = oneshot::channel();
     let stream_in: Box<dyn StreamIn> = Box::new(In {
         link: LinkHandle(peer.1),
-        meta: meta.to_vec(),
+        number,
+        meta,
         ends: Arc::clone(&ends),
         rx,
         read: Some(read_tx),

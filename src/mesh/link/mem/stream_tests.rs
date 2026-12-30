@@ -1,7 +1,7 @@
 //! Tests of streams on the in-memory network.
 
 use super::*;
-use crate::mesh::link::{StreamError, StreamIn, StreamOptions};
+use crate::mesh::link::{fixed_meta, StreamError, StreamIn, StreamOptions};
 
 const A: [u8; 16] = [1; 16];
 const B: [u8; 16] = [2; 16];
@@ -27,6 +27,9 @@ async fn world() -> World {
         panic!("Up at b");
     };
     ea.recv().await.unwrap();
+    // No stream runs before both ends were told the same key.
+    a.set_stream_key(la, &[9; 32]).unwrap();
+    b.set_stream_key(lb, &[9; 32]).unwrap();
     World {
         net,
         a,
@@ -49,7 +52,10 @@ fn rank3() -> StreamOptions {
 #[tokio::test]
 async fn a_stream_arrives_whole_with_its_meta_on_the_far_ends_link() {
     let mut w = world().await;
-    let mut out = w.a.open_stream(w.la, b"what it is", rank3()).await.unwrap();
+    let mut out =
+        w.a.open_stream(w.la, rank3(), fixed_meta(b"what it is"))
+            .await
+            .unwrap();
     let reader = tokio::spawn(async move {
         let mut s = w.sb.recv().await.unwrap();
         assert_eq!(s.link(), w.lb);
@@ -79,8 +85,14 @@ async fn a_stream_arrives_whole_with_its_meta_on_the_far_ends_link() {
 #[tokio::test]
 async fn a_second_stream_passes_one_that_is_not_read() {
     let mut w = world().await;
-    let mut slow = w.a.open_stream(w.la, b"slow", rank3()).await.unwrap();
-    let mut fast = w.a.open_stream(w.la, b"fast", rank3()).await.unwrap();
+    let mut slow =
+        w.a.open_stream(w.la, rank3(), fixed_meta(b"slow"))
+            .await
+            .unwrap();
+    let mut fast =
+        w.a.open_stream(w.la, rank3(), fixed_meta(b"fast"))
+            .await
+            .unwrap();
     slow.write(vec![1; 10]).await.unwrap();
     let held = w.sb.recv().await.unwrap();
     assert_eq!(held.meta(), b"slow");
@@ -100,7 +112,10 @@ async fn a_second_stream_passes_one_that_is_not_read() {
 #[tokio::test]
 async fn a_stream_given_up_never_reads_as_whole() {
     let mut w = world().await;
-    let mut out = w.a.open_stream(w.la, b"", rank3()).await.unwrap();
+    let mut out =
+        w.a.open_stream(w.la, rank3(), fixed_meta(b""))
+            .await
+            .unwrap();
     out.write(vec![9; 5]).await.unwrap();
     out.give_up(41);
     let mut s = w.sb.recv().await.unwrap();
@@ -108,7 +123,10 @@ async fn a_stream_given_up_never_reads_as_whole() {
     assert_eq!(s.next().await, Err(StreamError::GivenUp(41)));
 
     // Dropped unfinished is the same, with no code.
-    let mut out = w.a.open_stream(w.la, b"", rank3()).await.unwrap();
+    let mut out =
+        w.a.open_stream(w.la, rank3(), fixed_meta(b""))
+            .await
+            .unwrap();
     out.write(vec![9; 5]).await.unwrap();
     drop(out);
     let mut s = w.sb.recv().await.unwrap();
@@ -121,11 +139,17 @@ async fn a_stream_given_up_never_reads_as_whole() {
 #[tokio::test]
 async fn a_refused_stream_tells_its_writer_the_code() {
     let mut w = world().await;
-    let mut out = w.a.open_stream(w.la, b"", rank3()).await.unwrap();
+    let mut out =
+        w.a.open_stream(w.la, rank3(), fixed_meta(b""))
+            .await
+            .unwrap();
     w.sb.recv().await.unwrap().refuse(77);
     assert_eq!(out.write(vec![1]).await, Err(StreamError::GivenUp(77)));
 
-    let mut out = w.a.open_stream(w.la, b"", rank3()).await.unwrap();
+    let mut out =
+        w.a.open_stream(w.la, rank3(), fixed_meta(b""))
+            .await
+            .unwrap();
     out.write(vec![1]).await.unwrap();
     let s = w.sb.recv().await.unwrap();
     let finish = tokio::spawn(async move { out.finish().await });
@@ -139,20 +163,25 @@ async fn a_refused_stream_tells_its_writer_the_code() {
 #[tokio::test]
 async fn a_closed_link_carries_no_stream() {
     let w = world().await;
-    let mut out = w.a.open_stream(w.la, b"", rank3()).await.unwrap();
+    let mut out =
+        w.a.open_stream(w.la, rank3(), fixed_meta(b""))
+            .await
+            .unwrap();
     let too_long = vec![0; MAX_STREAM_META + 1];
     assert_eq!(
-        w.a.open_stream(w.la, &too_long, rank3()).await.err(),
+        w.a.open_stream(w.la, rank3(), fixed_meta(&too_long))
+            .await
+            .err(),
         Some(StreamError::Failed)
     );
     w.a.close(w.la).await;
     assert_eq!(out.write(vec![1]).await, Err(StreamError::Closed));
     assert_eq!(
-        w.a.open_stream(w.la, b"", rank3()).await.err(),
+        w.a.open_stream(w.la, rank3(), fixed_meta(b"")).await.err(),
         Some(StreamError::Closed)
     );
     assert_eq!(
-        w.b.open_stream(w.lb, b"", rank3()).await.err(),
+        w.b.open_stream(w.lb, rank3(), fixed_meta(b"")).await.err(),
         Some(StreamError::Closed)
     );
 }

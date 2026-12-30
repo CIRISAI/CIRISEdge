@@ -72,8 +72,8 @@ use tokio::time::Instant;
 use super::link::{
     CloseReason, Datagram, DatagramError, DatagramKind, Destination, DirectAnswer, DirectFailure,
     EgressLost, HintAddr, HintPath, HintTransport, LinkError, LinkEvent, LinkHandle, LinkLayer,
-    LinkProfile, PathKind, PeerKeys, StreamError, StreamIn, StreamOptions, StreamOut, MAX_MESSAGE,
-    NETWORK_BACK_BOUND,
+    LinkProfile, PathKind, PeerKeys, StreamError, StreamIn, StreamMeta, StreamOptions, StreamOut,
+    MAX_MESSAGE, NETWORK_BACK_BOUND,
 };
 use super::stall::{ChannelLanding, LinkStallGuard, StallVerdict, PEER_ALIVE_FOR_STALL};
 use crate::transport::frame_fragment::{fragment, Reassembler, FRAGMENT_MAGIC, NAK_MAGIC};
@@ -1666,7 +1666,11 @@ fn node_builder(
         .data_channel_capacity(limits.data_capacity)
         .max_links(Some(limits.max_links))
         // For every TCP and WebSocket server that names no number of its own.
-        .max_connections_per_source(SERVER_MAX_PER_SOURCE);
+        .max_connections_per_source(SERVER_MAX_PER_SOURCE)
+        // No stream on a link before its hosts have told the node their key
+        // for it (`LinkLayer::set_stream_key`): what the node says about a
+        // stream is never under Reticulum's own key alone.
+        .bulk_needs_key();
     if let Some(capacity) = limits.control_capacity {
         builder = builder.control_channel_capacity(capacity);
     }
@@ -2845,11 +2849,16 @@ impl LinkLayer for RnsLink {
     async fn open_stream(
         &self,
         link: LinkHandle,
-        meta: &[u8],
         options: StreamOptions,
+        meta: StreamMeta,
     ) -> Result<Box<dyn StreamOut>, StreamError> {
         let id = self.id_of(link).ok_or(StreamError::Closed)?;
-        streams::open(&self.inner.node, &id, meta, options).await
+        streams::open(&self.inner.node, &id, options, meta).await
+    }
+
+    fn set_stream_key(&self, link: LinkHandle, key: &[u8; 32]) -> Result<(), StreamError> {
+        let id = self.id_of(link).ok_or(StreamError::Closed)?;
+        streams::set_key(&self.inner.node, &id, key)
     }
 
     fn take_streams(&self) -> Option<mpsc::Receiver<Box<dyn StreamIn>>> {

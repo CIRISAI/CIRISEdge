@@ -166,21 +166,37 @@ impl SharedSeal {
         self.with(|s| s.rekey(new_keys, phase))
     }
 
-    /// Open the next stream this end sends (see [`LinkSeal::open_stream`]).
+    /// Seal the stream the carrier numbered `number`, which this end sends
+    /// (see [`LinkSeal::open_stream`]).
     ///
     /// # Errors
     /// As [`LinkSeal::open_stream`].
-    pub fn open_stream(&self, meta: &[u8]) -> Result<(StreamSealer, Vec<u8>), StreamSealError> {
-        self.guard().open_stream(meta)
+    pub fn open_stream(
+        &self,
+        number: u64,
+        meta: &[u8],
+    ) -> Result<(StreamSealer, Vec<u8>), StreamSealError> {
+        self.guard().open_stream(number, meta)
     }
 
-    /// Read the sealed meta of a stream the far end opened (see
-    /// [`LinkSeal::accept_stream`]). Phase-0 streams are read for
-    /// [`STREAM_PHASE0_KEPT`] after the promotion and dropped as stale after.
+    /// The link's stream key now (see [`LinkSeal::stream_carrier_key`]).
+    #[must_use]
+    pub fn stream_carrier_key(&self) -> zeroize::Zeroizing<[u8; 32]> {
+        self.guard().stream_carrier_key()
+    }
+
+    /// Read the sealed meta of the stream the carrier numbered `number`,
+    /// which the far end opened (see [`LinkSeal::accept_stream`]). Phase-0
+    /// streams are read for [`STREAM_PHASE0_KEPT`] after the promotion and
+    /// dropped as stale after.
     ///
     /// # Errors
     /// As [`LinkSeal::accept_stream`].
-    pub fn accept_stream(&self, sealed_meta: &[u8]) -> Result<AcceptedStream, StreamSealError> {
+    pub fn accept_stream(
+        &self,
+        number: u64,
+        sealed_meta: &[u8],
+    ) -> Result<AcceptedStream, StreamSealError> {
         let retire = self
             .promoted_at
             .get()
@@ -189,7 +205,7 @@ impl SharedSeal {
         if retire {
             seal.retire_previous_streams();
         }
-        seal.accept_stream(sealed_meta)
+        seal.accept_stream(number, sealed_meta)
     }
 
     /// The per-hop media keys of the link now (see [`LinkSeal::hop_keys`]).

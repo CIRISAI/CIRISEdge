@@ -25,8 +25,8 @@ pub use stream::MAX_STREAM_META;
 
 use super::{
     CloseReason, Datagram, DatagramError, Destination, DirectAnswer, LinkError, LinkEvent,
-    LinkHandle, LinkLayer, PathKind, PeerKeys, StreamError, StreamIn, StreamOptions, StreamOut,
-    MAX_MESSAGE,
+    LinkHandle, LinkLayer, PathKind, PeerKeys, StreamError, StreamIn, StreamMeta, StreamOptions,
+    StreamOut, MAX_MESSAGE,
 };
 
 /// How long a node's connections take to come back after
@@ -50,6 +50,10 @@ struct Endpoint {
     peer: Key,
     /// Items for this endpoint's own node.
     inbox: mpsc::UnboundedSender<Item>,
+    /// The stream key this end was told, if any.
+    stream_key: Option<[u8; 32]>,
+    /// The streams this end has opened on the link.
+    streams_opened: u64,
 }
 
 struct NodeRec {
@@ -417,6 +421,8 @@ fn cut_end(st: &mut State, k: Key) -> Option<Endpoint> {
         Endpoint {
             peer: e.peer,
             inbox: tx,
+            stream_key: e.stream_key,
+            streams_opened: e.streams_opened,
         },
     );
     Some(e)
@@ -427,7 +433,15 @@ fn make_endpoint(shared: &Arc<Shared>, st: &mut State, dest: Dest, peer: Key) ->
     st.next += 1;
     let key = (dest, st.next);
     let (tx, mut rx) = mpsc::unbounded_channel::<Item>();
-    st.links.insert(key, Endpoint { peer, inbox: tx });
+    st.links.insert(
+        key,
+        Endpoint {
+            peer,
+            inbox: tx,
+            stream_key: None,
+            streams_opened: 0,
+        },
+    );
     let Some(events) = st.nodes.get(&dest).map(|n| n.events.clone()) else {
         return key;
     };
@@ -825,10 +839,14 @@ impl LinkLayer for MemLink {
     async fn open_stream(
         &self,
         link: LinkHandle,
-        meta: &[u8],
         options: StreamOptions,
+        meta: StreamMeta,
     ) -> Result<Box<dyn StreamOut>, StreamError> {
-        stream::open(&self.shared, (self.dest, link.0), meta, options).await
+        stream::open(&self.shared, (self.dest, link.0), options, meta).await
+    }
+
+    fn set_stream_key(&self, link: LinkHandle, key: &[u8; 32]) -> Result<(), StreamError> {
+        stream::set_key(&self.shared, (self.dest, link.0), key)
     }
 
     fn take_streams(&self) -> Option<mpsc::Receiver<Box<dyn StreamIn>>> {

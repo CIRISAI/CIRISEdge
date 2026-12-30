@@ -607,6 +607,10 @@ pub enum StreamError {
     /// It had not arrived in the time it was given ([`StreamOptions::within`]).
     #[error("link_stream_late")]
     Late,
+    /// The link was told no stream key ([`LinkLayer::set_stream_key`]), and
+    /// the layer carries no stream without one. Nothing left the node.
+    #[error("link_stream_no_key")]
+    NoKey,
     /// The layer's own reason.
     #[error("link_stream_failed")]
     Failed,
@@ -649,6 +653,19 @@ impl std::fmt::Debug for StreamRank {
     }
 }
 
+/// What a stream begins with, made once the layer has numbered the stream:
+/// it is asked once, with the stream's number ([`StreamIn::number`] at the
+/// far end), and what it gives goes ahead of the stream's bytes. A seal that
+/// binds a stream's key to its number makes the meta here.
+pub type StreamMeta = Box<dyn FnOnce(u64) -> Vec<u8> + Send>;
+
+/// For tests: a meta that is `bytes` whatever the stream's number.
+#[cfg(test)]
+pub(crate) fn fixed_meta(bytes: &[u8]) -> StreamMeta {
+    let bytes = bytes.to_vec();
+    Box::new(move |_| bytes)
+}
+
 /// Something large on its way out: one picture of a call, one file.
 /// Reliable, in order, and waiting for no other stream.
 #[async_trait::async_trait]
@@ -676,6 +693,10 @@ pub trait StreamOut: Send {
 pub trait StreamIn: Send {
     /// The link it came on.
     fn link(&self) -> LinkHandle;
+    /// The layer's number of the stream: the one its opener's
+    /// [`StreamMeta`] was asked with. No other stream of the link has it,
+    /// whoever opened it and for as long as the link is there.
+    fn number(&self) -> u64;
     /// What the far end said it is.
     fn meta(&self) -> &[u8];
     /// The next bytes, `None` at the end.
@@ -781,17 +802,37 @@ pub trait LinkLayer: Send + Sync + 'static {
         None
     }
 
-    /// Open a stream to the far end of `link` and tell it `meta`.
+    /// Open a stream to the far end of `link` and tell it what `meta`
+    /// makes, once the layer has numbered the stream. `meta` is asked at
+    /// most once, and not at all when the stream is not opened.
     ///
     /// # Errors
     /// [`StreamError`].
     async fn open_stream(
         &self,
         _link: LinkHandle,
-        _meta: &[u8],
         _options: StreamOptions,
+        _meta: StreamMeta,
     ) -> Result<Box<dyn StreamOut>, StreamError> {
         Err(StreamError::Unsupported)
+    }
+
+    /// Put `key` under every packet of `link`'s streams, from now on and in
+    /// both directions: a key the two hosts agreed on themselves, beside the
+    /// layer's own. Both ends are told the same key, each before it opens or
+    /// reads a stream; told again, the new key takes the old one's place.
+    /// Then what the layer says about a stream (its number, how much of it
+    /// came, at which rank, that it was given up and the code) is sealed
+    /// under that key too, and a relay sees only that there are stream
+    /// packets and how long they are.
+    ///
+    /// A layer that carries streams carries none on a link it was told no
+    /// key for. A layer with no streams does nothing here.
+    ///
+    /// # Errors
+    /// [`StreamError::Closed`]: there is no such link.
+    fn set_stream_key(&self, _link: LinkHandle, _key: &[u8; 32]) -> Result<(), StreamError> {
+        Ok(())
     }
 
     /// The streams far ends open. Taken once; `None` after that, and at once
