@@ -3,7 +3,7 @@
 //! Each runs a first-contact link over the in-memory network: the keys come
 //! from the real handshake driver, the streams cross `MemNet`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rand::rngs::StdRng;
@@ -15,7 +15,7 @@ use crate::mesh::handshake::{
     Role, SessionKeys, SoftStatic, StaticDecap,
 };
 use crate::mesh::link::mem::{MemLink, MemNet};
-use crate::mesh::link::{Destination, LinkEvent};
+use crate::mesh::link::{Destination, LinkError, LinkEvent};
 use crate::mesh::media::STREAM_PHASE0_KEPT;
 use crate::mesh::seal::{LinkSeal, STREAM_META_OVERHEAD, STREAM_RECORD_OVERHEAD};
 
@@ -26,6 +26,7 @@ const B: [u8; 16] = [2; 16];
 struct Rig {
     net: MemNet,
     a: Arc<MemLink>,
+    b: Arc<MemLink>,
     ea: mpsc::Receiver<LinkEvent>,
     eb: mpsc::Receiver<LinkEvent>,
     /// The carrier's streams arriving at each end, as the event loop gets
@@ -33,6 +34,7 @@ struct Rig {
     sa: mpsc::Receiver<Box<dyn StreamIn>>,
     sb: mpsc::Receiver<Box<dyn StreamIn>>,
     la: LinkHandle,
+    lb: LinkHandle,
     seal_a: SharedSeal,
     seal_b: SharedSeal,
     gate_a: MediaGate,
@@ -111,14 +113,20 @@ async fn rig_with(queue: usize) -> Rig {
     // Both ends have said they read streams (S2); one test takes it back.
     port_a.set_peer_reads();
     port_b.set_peer_reads();
+    // Each end's layer was told the link's stream key when its seal got its
+    // keys (S8), as the session does it.
+    a.set_stream_key(la, &seal_a.stream_carrier_key()).unwrap();
+    b.set_stream_key(lb, &seal_b.stream_carrier_key()).unwrap();
     Rig {
         net,
         a,
+        b,
         ea,
         eb,
         sa,
         sb,
         la,
+        lb,
         seal_a,
         seal_b,
         gate_a,
@@ -154,14 +162,94 @@ impl Rig {
         self.sink_a.on_stream(s)
     }
 
-    /// A carrier stream from `a` with exactly these bytes as its meta, around
-    /// the port: what a forger, or a test of the seal's edges, sends.
-    async fn raw_from_a(&self, carrier_meta: &[u8]) -> Box<dyn StreamOut> {
+    /// A carrier stream from `a` around the port, its meta what `make` gives
+    /// for the carrier's number: what a forger, or a test of the seal's
+    /// edges, sends.
+    async fn raw_from_a(
+        &self,
+        make: impl FnOnce(u64) -> Vec<u8> + Send + 'static,
+    ) -> Box<dyn StreamOut> {
         let layer: Arc<dyn LinkLayer> = self.a.clone();
         layer
-            .open_stream(self.la, carrier_meta, StreamOptions::default())
+            .open_stream(self.la, StreamOptions::default(), Box::new(make))
             .await
             .unwrap()
+    }
+
+    /// A carrier stream from `a` around the port with `own` as its meta,
+    /// sealed as the port seals it, and the sealer of its records.
+    async fn sealed_from_a(&self, own: &[u8]) -> (StreamSealer, Box<dyn StreamOut>) {
+        self.changed_from_a(own, 0, |_| {}).await
+    }
+
+    /// As [`Self::sealed_from_a`], sealed for the number `shift` past the
+    /// carrier's and then passed through `change`.
+    async fn changed_from_a(
+        &self,
+        own: &[u8],
+        shift: u64,
+        change: impl FnOnce(&mut Vec<u8>) + Send + 'static,
+    ) -> (StreamSealer, Box<dyn StreamOut>) {
+        let slot: Arc<Mutex<Option<StreamSealer>>> = Arc::default();
+        let (seal, own, kept) = (self.seal_a.clone(), own.to_vec(), Arc::clone(&slot));
+        let w = self
+            .raw_from_a(move |number| {
+                let (sealer, mut wire) = seal.open_stream(number + shift, &own).unwrap();
+                change(&mut wire);
+                *kept.lock().unwrap() = Some(sealer);
+                wire
+            })
+            .await;
+        let sealer = slot.lock().unwrap().take().unwrap();
+        (sealer, w)
+    }
+
+    /// Tell both layers the stream key their seals have now.
+    fn tell_keys(&self) {
+        self.a
+            .set_stream_key(self.la, &self.seal_a.stream_carrier_key())
+            .unwrap();
+        self.b
+            .set_stream_key(self.lb, &self.seal_b.stream_carrier_key())
+            .unwrap();
+    }
+}
+
+/// A layer whose streams all get one number: what no carrier may do.
+struct OneNumber(Arc<dyn LinkLayer>);
+
+#[async_trait::async_trait]
+impl LinkLayer for OneNumber {
+    async fn dial(&self, to: &Destination) -> Result<LinkHandle, LinkError> {
+        self.0.dial(to).await
+    }
+    async fn send(&self, link: LinkHandle, bytes: Vec<u8>) -> Result<(), LinkError> {
+        self.0.send(link, bytes).await
+    }
+    async fn close(&self, link: LinkHandle) {
+        self.0.close(link).await;
+    }
+    fn part_size(&self, link: LinkHandle) -> usize {
+        self.0.part_size(link)
+    }
+    async fn announce(&self, app_data: Vec<u8>) -> Result<(), LinkError> {
+        self.0.announce(app_data).await
+    }
+    fn own_destination(&self) -> [u8; 16] {
+        self.0.own_destination()
+    }
+    fn take_events(&self) -> Option<mpsc::Receiver<LinkEvent>> {
+        None
+    }
+    async fn open_stream(
+        &self,
+        link: LinkHandle,
+        options: StreamOptions,
+        meta: StreamMeta,
+    ) -> Result<Box<dyn StreamOut>, StreamError> {
+        self.0
+            .open_stream(link, options, Box::new(move |_| meta(7)))
+            .await
     }
 }
 
@@ -265,7 +353,7 @@ async fn a_stream_crosses_whole_and_the_carrier_sees_only_sealed_bytes() {
     assert_eq!(r.arrive_at_b().await, StreamOutcome::Delivered);
     let mut s = r.rx_b.recv().await.unwrap();
     assert_eq!(s.meta(), meta.as_slice());
-    assert_eq!(s.number(), 1, "the second stream a opened");
+    assert_eq!(s.number() >> 1, 1, "the second stream a opened");
     assert_eq!(units(&mut s).await.unwrap(), sent);
     done.await.unwrap().unwrap();
     // The first was dropped unread: its writer is told, by the carrier.
@@ -356,36 +444,43 @@ async fn no_stream_is_opened_or_read_on_a_link_whose_handshake_is_not_over() {
     assert_eq!(r.port_b.counters().refused, 1);
     assert!(r.eb.try_recv().is_err(), "the link is still up");
 
-    // That stream spent its number; the next is read once b is attributed.
+    // That stream had the carrier's first number; the next is read once b
+    // is attributed.
     r.gate_b.set(GateState::Open);
     let mut out = r.port_a.open(b"again", options()).await.unwrap();
     out.write_last(b"x").await.unwrap();
     assert_eq!(r.arrive_at_b().await, StreamOutcome::Delivered);
     let s = r.rx_b.recv().await.unwrap();
-    assert_eq!((s.number(), s.meta()), (1, &b"again"[..]));
+    assert_eq!((s.number() >> 1, s.meta()), (1, &b"again"[..]));
 }
 
 #[tokio::test]
 async fn a_forged_meta_closes_the_link() {
     let mut r = rig().await;
     // Not a sealed meta at all.
-    let _w = r.raw_from_a(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 5, 5]).await;
+    let _w = r
+        .raw_from_a(|_| vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 5, 5])
+        .await;
+    assert_eq!(
+        r.arrive_at_b().await,
+        StreamOutcome::Close("seal_stream_meta_truncated")
+    );
+    // No meta: what a sender that could not seal leaves.
+    let _w = r.raw_from_a(|_| Vec::new()).await;
     assert_eq!(
         r.arrive_at_b().await,
         StreamOutcome::Close("seal_stream_meta_truncated")
     );
     // A real one with one bit changed.
-    let (_, mut meta) = r.seal_a.open_stream(b"real").unwrap();
-    *meta.last_mut().unwrap() ^= 1;
-    let _w = r.raw_from_a(&meta).await;
+    let _w = r
+        .changed_from_a(b"real", 0, |meta| *meta.last_mut().unwrap() ^= 1)
+        .await;
     assert_eq!(
         r.arrive_at_b().await,
         StreamOutcome::Close("seal_stream_open_failed")
     );
     // Another version.
-    let (_, mut meta) = r.seal_a.open_stream(b"real").unwrap();
-    meta[0] = 2;
-    let _w = r.raw_from_a(&meta).await;
+    let _w = r.changed_from_a(b"real", 0, |meta| meta[0] = 2).await;
     assert_eq!(
         r.arrive_at_b().await,
         StreamOutcome::Close("seal_stream_version_unsupported")
@@ -393,24 +488,156 @@ async fn a_forged_meta_closes_the_link() {
     assert!(r.rx_b.try_recv().is_err());
 }
 
+/// S8: a stream's key is bound to the carrier's number of it. A meta sealed
+/// for another number, whole and under the right keys, closes the link: it
+/// is another stream's, or a carrier that numbers the two ends apart.
 #[tokio::test]
-async fn a_stream_that_comes_twice_is_dropped_and_the_link_lives() {
+async fn a_meta_sealed_for_another_number_closes_the_link() {
     let mut r = rig().await;
-    let (mut sealer, meta) = r.seal_a.open_stream(b"once").unwrap();
-    let record = sealer.seal(b"body", true).unwrap();
-    for _ in 0..2 {
-        let mut w = r.raw_from_a(&meta).await;
-        w.write(record.clone()).await.unwrap();
-    }
-    assert_eq!(r.arrive_at_b().await, StreamOutcome::Delivered);
+    let (_sealer, _w) = r.changed_from_a(b"moved", 2, |_| {}).await;
     assert_eq!(
         r.arrive_at_b().await,
-        StreamOutcome::Dropped("seal_stream_replayed")
+        StreamOutcome::Close("seal_stream_number_mismatch")
     );
+    assert!(r.rx_b.try_recv().is_err());
+    // The number in the clear changed to the carrier's: the key is not that
+    // number's, so nothing opens.
+    let _w = r
+        .changed_from_a(b"moved", 2, |meta| {
+            let named = u64::from_be_bytes(meta[2..10].try_into().unwrap());
+            meta[2..10].copy_from_slice(&(named - 2).to_be_bytes());
+        })
+        .await;
+    assert_eq!(
+        r.arrive_at_b().await,
+        StreamOutcome::Close("seal_stream_open_failed")
+    );
+}
+
+/// S8: that a number comes once is the carrier's to keep. A carrier that
+/// gives one number twice gets no second stream sealed under it: a number
+/// used twice under one key repeats a nonce.
+#[tokio::test]
+async fn nothing_is_sealed_twice_under_one_number() {
+    let mut r = rig().await;
+    let layer: Arc<dyn LinkLayer> = Arc::new(OneNumber(r.a.clone()));
+    let (port, _sink, _rx) = stream_endpoint(
+        r.la,
+        layer,
+        r.seal_a.clone(),
+        STREAMS_IN_CAPACITY,
+        r.gate_a.clone(),
+    );
+    port.set_peer_reads();
+    // The first is sealed for the number the layer said, which is not the
+    // one it carries the stream under: the reader closes the link.
+    let _first = port.open(b"one", options()).await.unwrap();
+    assert_eq!(
+        r.arrive_at_b().await,
+        StreamOutcome::Close("seal_stream_number_mismatch")
+    );
+    // The second is not sealed at all. What reaches the far end has no
+    // meta, and its writer is told why.
+    assert_eq!(
+        port.open(b"two", options()).await.unwrap_err(),
+        StreamSendError::Seal(StreamSealError::NumberReused)
+    );
+    assert_eq!(
+        r.arrive_at_b().await,
+        StreamOutcome::Close("seal_stream_meta_truncated")
+    );
+    assert_eq!(port.counters().opened, 1);
+    // The seal itself: a number once, and the port's own streams go on
+    // under the numbers the real layer gives.
+    assert_eq!(
+        r.seal_a.open_stream(7, b"again").unwrap_err(),
+        StreamSealError::NumberReused
+    );
+    let mut out = r.port_a.open(b"real", options()).await.unwrap();
+    out.write_last(b"body").await.unwrap();
+    assert_eq!(r.arrive_at_b().await, StreamOutcome::Delivered);
     let mut s = r.rx_b.recv().await.unwrap();
     assert_eq!(units(&mut s).await.unwrap(), vec![b"body".to_vec()]);
-    assert!(r.rx_b.try_recv().is_err());
-    assert_eq!(r.seal_b.with(|s| s.stream_replay_count()), 1);
+}
+
+/// S8: the layer carries no stream on a link it was told no key for, and
+/// none while the two ends were told different keys.
+#[tokio::test]
+async fn no_stream_runs_before_both_layers_have_the_same_key() {
+    let net = MemNet::new(5);
+    let (a, b) = (net.node(A), net.node(B));
+    let mut eb = b.take_events().unwrap();
+    let la = a.dial(&Destination { hash: B }).await.unwrap();
+    let LinkEvent::Up { link: lb, .. } = eb.recv().await.unwrap() else {
+        panic!("Up at b");
+    };
+    let open = || async {
+        a.open_stream(la, StreamOptions::default(), Box::new(|_| vec![1]))
+            .await
+            .map(|_| ())
+    };
+    assert_eq!(open().await.unwrap_err(), StreamError::NoKey);
+    a.set_stream_key(la, &[1; 32]).unwrap();
+    assert_eq!(open().await.unwrap_err(), StreamError::NoKey);
+    b.set_stream_key(lb, &[2; 32]).unwrap();
+    assert_eq!(open().await.unwrap_err(), StreamError::NoKey);
+    b.set_stream_key(lb, &[1; 32]).unwrap();
+    open().await.unwrap();
+    assert_eq!(net.streams_opened(A), 1);
+    assert_eq!(
+        a.set_stream_key(LinkHandle(9999), &[1; 32]).unwrap_err(),
+        StreamError::Closed
+    );
+
+    // The port's own view, and the key of a promotion: both ends' keys
+    // change, and no stream runs until both layers were told.
+    let mut r = rig().await;
+    let before = r.seal_a.stream_carrier_key();
+    assert_eq!(*before, *r.seal_b.stream_carrier_key());
+    r.seal_b.rekey(&r.rk1, 1).unwrap();
+    r.b.set_stream_key(r.lb, &r.seal_b.stream_carrier_key())
+        .unwrap();
+    assert_ne!(*before, *r.seal_b.stream_carrier_key());
+    assert_eq!(
+        r.port_a.open(b"between", options()).await.unwrap_err(),
+        StreamSendError::Carrier(StreamError::NoKey)
+    );
+    r.seal_a.rekey(&r.ik1, 1).unwrap();
+    assert_eq!(
+        *r.seal_a.stream_carrier_key(),
+        *r.seal_b.stream_carrier_key()
+    );
+    r.tell_keys();
+    let mut out = r.port_a.open(b"after", options()).await.unwrap();
+    out.write_last(b"1").await.unwrap();
+    assert_eq!(r.arrive_at_b().await, StreamOutcome::Delivered);
+}
+
+/// A stream that waited while more streams passed it than any window of
+/// numbers held is read as the others are: nothing here counts numbers.
+#[tokio::test]
+async fn a_stream_that_many_others_passed_is_still_read() {
+    let mut r = rig().await;
+    let (mut sealer, mut waiting) = r.sealed_from_a(b"waited").await;
+    let held = r.sb.recv().await.expect("the first stream reaches b");
+    for i in 0..20_000u32 {
+        let (mut sealer, mut w) = r.sealed_from_a(&i.to_be_bytes()).await;
+        w.write(sealer.seal(&[], true).unwrap()).await.unwrap();
+        assert_eq!(r.arrive_at_b().await, StreamOutcome::Delivered);
+        let s = r.rx_b.recv().await.unwrap();
+        assert_eq!(s.meta(), i.to_be_bytes());
+    }
+    waiting
+        .write(sealer.seal(b"late but whole", true).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r.sink_b.on_stream(held), StreamOutcome::Delivered);
+    let mut s = r.rx_b.recv().await.unwrap();
+    assert_eq!(s.meta(), b"waited");
+    assert_eq!(
+        units(&mut s).await.unwrap(),
+        vec![b"late but whole".to_vec()]
+    );
 }
 
 #[tokio::test]
@@ -418,8 +645,7 @@ async fn a_stream_cut_short_is_not_whole_and_the_link_lives() {
     let mut r = rig().await;
     // The carrier says the stream ended, and its last record never came:
     // what someone who can cut the carrier's stream produces.
-    let (mut sealer, meta) = r.seal_a.open_stream(b"cut").unwrap();
-    let mut w = r.raw_from_a(&meta).await;
+    let (mut sealer, mut w) = r.sealed_from_a(b"cut").await;
     w.write(sealer.seal(b"one", false).unwrap()).await.unwrap();
     let ended = tokio::spawn(async move { w.finish().await });
     assert_eq!(r.arrive_at_b().await, StreamOutcome::Delivered);
@@ -430,8 +656,7 @@ async fn a_stream_cut_short_is_not_whole_and_the_link_lives() {
     let _ = ended.await;
 
     // Ended inside a record: the part is never opened.
-    let (mut sealer, meta) = r.seal_a.open_stream(b"cut").unwrap();
-    let mut w = r.raw_from_a(&meta).await;
+    let (mut sealer, mut w) = r.sealed_from_a(b"cut").await;
     let mut record = sealer.seal(&[4u8; 300], true).unwrap();
     record.truncate(200);
     w.write(record).await.unwrap();
@@ -469,8 +694,7 @@ async fn a_stream_cut_short_is_not_whole_and_the_link_lives() {
 async fn a_forged_record_closes_the_link() {
     for case in ["changed", "after_last", "bad_length"] {
         let mut r = rig().await;
-        let (mut sealer, meta) = r.seal_a.open_stream(b"forged").unwrap();
-        let mut w = r.raw_from_a(&meta).await;
+        let (mut sealer, mut w) = r.sealed_from_a(b"forged").await;
         let good = sealer.seal(b"good", false).unwrap();
         w.write(good.clone()).await.unwrap();
         let (bad, token) = match case {
@@ -525,40 +749,42 @@ async fn a_forged_record_closes_the_link() {
 #[tokio::test(start_paused = true)]
 async fn phase_zero_streams_are_read_for_one_handshake_budget_after_the_promotion() {
     let mut r = rig().await;
-    // Opened before the promotion, still on its way.
-    let (mut early_sealer, early) = r.seal_a.open_stream(b"early").unwrap();
-    let (mut late_sealer, late) = r.seal_a.open_stream(b"late").unwrap();
+    // Opened before the promotion, still on their way.
+    let (mut early_sealer, mut early) = r.sealed_from_a(b"early").await;
+    let (mut late_sealer, mut late) = r.sealed_from_a(b"late").await;
+    let early_in = r.sb.recv().await.expect("early reaches b");
+    let late_in = r.sb.recv().await.expect("late reaches b");
     r.seal_a.rekey(&r.ik1, 1).unwrap();
     r.seal_b.rekey(&r.rk1, 1).unwrap();
+    r.tell_keys();
     // The lanes retire phase 0 at once; that does not touch the streams.
     r.seal_b.with(LinkSeal::retire_previous);
 
-    // A phase-1 stream arrives first.
+    // A phase-1 stream arrives first: the third this end opened.
     let mut out = r.port_a.open(b"after", options()).await.unwrap();
     out.write_last(b"1").await.unwrap();
     assert_eq!(r.arrive_at_b().await, StreamOutcome::Delivered);
     let s = r.rx_b.recv().await.unwrap();
-    assert_eq!((s.number(), s.meta()), (2, &b"after"[..]));
+    assert_eq!((s.number() >> 1, s.meta()), (2, &b"after"[..]));
 
     // The phase-0 stream it passed is still read.
-    let mut w = r.raw_from_a(&early).await;
-    w.write(early_sealer.seal(b"0", true).unwrap())
+    early
+        .write(early_sealer.seal(b"0", true).unwrap())
         .await
         .unwrap();
-    drop(w);
-    assert_eq!(r.arrive_at_b().await, StreamOutcome::Delivered);
+    drop(early);
+    assert_eq!(r.sink_b.on_stream(early_in), StreamOutcome::Delivered);
     let mut s = r.rx_b.recv().await.unwrap();
     assert_eq!(s.meta(), b"early");
     assert_eq!(units(&mut s).await.unwrap(), vec![b"0".to_vec()]);
 
     // One handshake budget later a phase-0 stream is stale. The link lives.
     tokio::time::advance(STREAM_PHASE0_KEPT).await;
-    let mut w = r.raw_from_a(&late).await;
-    w.write(late_sealer.seal(b"0", true).unwrap())
+    late.write(late_sealer.seal(b"0", true).unwrap())
         .await
         .unwrap();
     assert_eq!(
-        r.arrive_at_b().await,
+        r.sink_b.on_stream(late_in),
         StreamOutcome::Dropped("seal_stream_stale_phase")
     );
     assert_eq!(r.seal_b.with(|s| s.stream_stale_phase_count()), 1);
@@ -598,8 +824,7 @@ async fn a_full_queue_refuses_the_stream_and_a_long_one_is_not_read_whole() {
 #[tokio::test(start_paused = true)]
 async fn a_writer_that_never_ends_its_stream_is_not_waited_for_past_the_last_record() {
     let mut r = rig().await;
-    let (mut sealer, meta) = r.seal_a.open_stream(b"held open").unwrap();
-    let mut w = r.raw_from_a(&meta).await;
+    let (mut sealer, mut w) = r.sealed_from_a(b"held open").await;
     w.write(sealer.seal(b"all of it", true).unwrap())
         .await
         .unwrap();
@@ -624,8 +849,7 @@ async fn a_writer_that_never_ends_its_stream_is_not_waited_for_past_the_last_rec
 
     // What is used only when whole is given at the last record, and bytes
     // after it still close the link.
-    let (mut sealer, meta) = r.seal_a.open_stream(b"tail").unwrap();
-    let mut w = r.raw_from_a(&meta).await;
+    let (mut sealer, mut w) = r.sealed_from_a(b"tail").await;
     w.write(sealer.seal(b"whole", true).unwrap()).await.unwrap();
     assert_eq!(r.arrive_at_b().await, StreamOutcome::Delivered);
     let s = r.rx_b.recv().await.unwrap();

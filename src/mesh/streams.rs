@@ -32,26 +32,40 @@
 //!   length and checked by itself; a chunk of a call's picture is signed by
 //!   its publisher and checked by itself, and its picture is whole by the
 //!   chunks' own count).
-//! - **S6. The carrier's word is not sealed.** That a stream was refused or
-//!   given up, and its code, come from the carrier. A stream opened again
-//!   after such a word may arrive twice: what it carries must be safe to
-//!   receive twice.
+//! - **S6. The carrier's word is the far end's, and it is not this seal's.**
+//!   That a stream was refused or given up, and its code, come from the
+//!   carrier, under the link's stream key (S8): a relay cannot say it and
+//!   cannot read it. A stream that was late here may still have arrived
+//!   whole there, so one opened again may arrive twice: what it carries must
+//!   be safe to receive twice.
 //! - **S7. A forged stream closes the link**, as a forged frame does: a meta
-//!   or a record that does not open, a length out of bounds, bytes after the
-//!   last record.
+//!   or a record that does not open, a meta that names another number than
+//!   the carrier's, a length out of bounds, bytes after the last record.
+//! - **S8. The carrier numbers the streams, under the link's stream key.**
+//!   A stream's key is bound to the carrier's number of it, the same at both
+//!   ends and never twice on a link. The meta is sealed once the carrier has
+//!   said the number ([`StreamPort::open`]), and it is opened under the
+//!   number the stream came with ([`StreamSink::on_stream`]). This end keeps
+//!   no window of numbers: that each comes once is the carrier's, and the
+//!   carrier's stream packets are sealed under a key of this link's hybrid
+//!   exchange ([`LinkLayer::set_stream_key`]), told to it at both ends
+//!   before the gate first opens and again where the link's keys change. A
+//!   layer told no key carries no stream.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
 
 use super::link::{
-    LinkHandle, LinkLayer, StreamError, StreamIn, StreamOptions, StreamOut, StreamRank,
+    LinkHandle, LinkLayer, StreamError, StreamIn, StreamMeta, StreamOptions, StreamOut, StreamRank,
 };
 use super::media::{GateState, MediaGate, SharedSeal};
-use super::seal::{StreamOpener, StreamSealError, StreamSealer, StreamUnit, STREAM_UNIT_MAX};
+use super::seal::{
+    StreamOpener, StreamSealError, StreamSealer, StreamUnit, STREAM_META_MAX, STREAM_UNIT_MAX,
+};
 
 pub mod frames;
 
@@ -62,7 +76,7 @@ pub const STREAMS_IN_CAPACITY: usize = 64;
 pub const REFUSED_NOT_READY: u32 = 0x4352_0001;
 /// The code for a stream whose seal closes the link (S7).
 pub const REFUSED_SEAL: u32 = 0x4352_0002;
-/// The code for a stream of a retired phase, or one that came twice.
+/// The code for a stream of a retired phase.
 pub const REFUSED_STALE: u32 = 0x4352_0003;
 /// The code for a stream this node has no room to queue.
 pub const REFUSED_BUSY: u32 = 0x4352_0004;
@@ -73,6 +87,9 @@ pub const GIVEN_UP_REPLACED: u32 = 0x4352_0006;
 /// The code of a reader that has the last record and waits no longer for the
 /// stream's end.
 pub const DONE_READING: u32 = 0x4352_0007;
+/// The code a writer gives for a stream it could not seal: the carrier gave
+/// it a number this end had sealed a stream under.
+pub const GIVEN_UP_UNSEALED: u32 = 0x4352_0008;
 
 /// A stream refused at arrival because the link's gate is shut.
 pub const IN_NOT_READY: &str = "mesh_stream_in_not_ready";
@@ -95,7 +112,7 @@ pub enum StreamSendError {
     #[error("stream: seal refused: {0}")]
     Seal(StreamSealError),
     /// The link layer's reason: the link closed, the far end refused or gave
-    /// the stream up, it came late. Not sealed (S6).
+    /// the stream up, it came late. Not this seal's (S6).
     #[error("stream: {0}")]
     Carrier(StreamError),
 }
@@ -112,6 +129,7 @@ impl StreamSendError {
             Self::Carrier(StreamError::Unsupported) => "mesh_stream_unsupported",
             Self::Carrier(StreamError::GivenUp(_)) => "mesh_stream_refused_by_peer",
             Self::Carrier(StreamError::Late) => "mesh_stream_late",
+            Self::Carrier(StreamError::NoKey) => "mesh_stream_no_key",
             Self::Carrier(StreamError::Failed) => "mesh_stream_failed",
         }
     }
@@ -127,7 +145,7 @@ pub enum StreamRecvError {
     /// The seal refused and the link was closed (S7).
     #[error("stream: seal refused: {0}")]
     Seal(StreamSealError),
-    /// The far end gave it up, or the link layer failed. Not sealed (S6).
+    /// The far end gave it up, or the link layer failed. Not this seal's (S6).
     #[error("stream: {0}")]
     Carrier(StreamError),
 }
@@ -231,11 +249,20 @@ impl StreamPort {
     /// Open a stream whose own meta is `meta` (sealed here, S3). `options`
     /// order it among what this node sends and stay here (S4).
     ///
+    /// The meta is sealed when the link layer has numbered the stream (S8),
+    /// which may be after a wait for the far end to take one more: so it is
+    /// sealed under the keys the link has then, and a stream that waited is
+    /// no older to its reader than one that did not.
+    ///
     /// # Errors
     /// [`StreamSendError::NotSaid`] and [`StreamSendError::NotReady`] with
     /// nothing sent; the seal's refusal of
-    /// a meta over [`STREAM_META_MAX`](super::seal::STREAM_META_MAX); the
-    /// link layer's.
+    /// a meta over [`STREAM_META_MAX`], with
+    /// nothing sent; the link layer's. A layer that gives a number this end
+    /// has sealed a stream under gets no second stream under it
+    /// ([`StreamSealError::NumberReused`]): that stream goes with an empty
+    /// meta and is given up, and a far end that reads the empty meta closes
+    /// the link (S7).
     pub async fn open(
         &self,
         meta: &[u8],
@@ -248,12 +275,43 @@ impl StreamPort {
             self.stats.not_ready.fetch_add(1, Ordering::Relaxed);
             return Err(StreamSendError::NotReady);
         }
-        let (sealer, sealed_meta) = self.seal.open_stream(meta).map_err(StreamSendError::Seal)?;
+        if meta.len() > STREAM_META_MAX {
+            return Err(StreamSendError::Seal(StreamSealError::OwnMetaTooLong));
+        }
+        let made: Arc<Mutex<Option<Result<StreamSealer, StreamSealError>>>> = Arc::default();
+        let (seal, own, kept) = (self.seal.clone(), meta.to_vec(), Arc::clone(&made));
+        let sealed_meta: StreamMeta = Box::new(move |number| {
+            let (sealer, wire) = match seal.open_stream(number, &own) {
+                Ok((sealer, wire)) => (Ok(sealer), wire),
+                Err(e) => (Err(e), Vec::new()),
+            };
+            *kept
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sealer);
+            wire
+        });
         let out = self
             .layer
-            .open_stream(self.link, &sealed_meta, options)
+            .open_stream(self.link, options, sealed_meta)
             .await
             .map_err(StreamSendError::Carrier)?;
+        let made = made
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let sealer = match made {
+            Some(Ok(sealer)) => sealer,
+            Some(Err(e)) => {
+                out.give_up(GIVEN_UP_UNSEALED);
+                return Err(StreamSendError::Seal(e));
+            }
+            // A layer that opened a stream and never asked what it begins
+            // with: there is no seal on it.
+            None => {
+                out.give_up(GIVEN_UP_UNSEALED);
+                return Err(StreamSendError::Carrier(StreamError::Failed));
+            }
+        };
         self.stats.opened.fetch_add(1, Ordering::Relaxed);
         Ok(SealedOut { out, sealer })
     }
@@ -543,7 +601,7 @@ impl StreamSink {
             refused(stream, REFUSED_NOT_READY);
             return StreamOutcome::Dropped(IN_NOT_READY);
         }
-        let accepted = match self.seal.accept_stream(stream.meta()) {
+        let accepted = match self.seal.accept_stream(stream.number(), stream.meta()) {
             Ok(a) => a,
             Err(e) if e.closes_link() => {
                 refused(stream, REFUSED_SEAL);

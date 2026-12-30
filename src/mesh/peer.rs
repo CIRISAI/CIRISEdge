@@ -204,6 +204,15 @@ pub const TOKEN_APPLY_REFUSED: &str = "mesh_peer_apply_refused";
 /// Count: a row was put back by the limit on strangers' rows
 /// ([`super::strangers`]); it did not reach the store.
 pub const TOKEN_APPLY_PUT_BACK: &str = "mesh_peer_apply_put_back";
+
+/// The link layer would not take the link's stream key: the link is gone
+/// under the session.
+pub const STREAM_KEY_REFUSED: &str = "mesh_peer_stream_key_refused";
+
+/// How a session tells the link layer the stream key of its link
+/// ([`LinkLayer::set_stream_key`]). False if the layer refused.
+pub type StreamKeyTo = Arc<dyn Fn(&[u8; 32]) -> bool + Send + Sync>;
+
 /// Most accord objects an unattributed link carries each way (the replication
 /// session's own buffer limit).
 pub const MAX_ACCORD_OBJECTS: usize = 8;
@@ -687,6 +696,8 @@ pub struct LinkSession {
     route_unstored: bool,
     rekeyed: bool,
     seal: Option<SharedSeal>,
+    /// Tells the link layer the link's stream key ([`StreamKeyTo`]).
+    stream_key_to: Option<StreamKeyTo>,
     gate: MediaGate,
     peer: Option<PeerRef>,
     peer_plane: Option<u8>,
@@ -749,6 +760,7 @@ impl LinkSession {
             route_unstored: false,
             rekeyed: false,
             seal: None,
+            stream_key_to: None,
             gate: MediaGate::default(),
             peer: None,
             peer_plane: None,
@@ -858,6 +870,24 @@ impl LinkSession {
     #[must_use]
     pub fn shared_seal(&self) -> Option<SharedSeal> {
         self.seal.clone()
+    }
+
+    /// Have the session tell the link layer the link's stream key through
+    /// `to`: when the seal gets its keys and when a promotion changes them,
+    /// each time in the same step and before the gate opens. So at both ends
+    /// the layer has the key of the keys in use before a stream is opened or
+    /// read (streams rule S8). Set it before the first event.
+    pub fn tell_stream_key_to(&mut self, to: StreamKeyTo) {
+        self.stream_key_to = Some(to);
+    }
+
+    /// Tell the link layer the stream key of the keys the seal has now.
+    /// False if the layer refused: the link is gone.
+    fn tell_stream_key(&self) -> bool {
+        match (&self.stream_key_to, &self.seal) {
+            (Some(tell), Some(seal)) => tell(&seal.stream_carrier_key()),
+            _ => true,
+        }
     }
 
     /// The media gate of this link. The session sets it; the media endpoint
@@ -1317,6 +1347,11 @@ impl LinkSession {
             Role::Initiator,
             link_id,
         )));
+        // Before the gate opens below. The far end told its layer when it
+        // made its answer.
+        if !self.tell_stream_key() {
+            return self.fail(STREAM_KEY_REFUSED);
+        }
         self.mode = Some(mode);
         self.keyed_ms = self.now_ms;
         // Mutual: the far end attributed us at the confirmation. First
@@ -1369,6 +1404,11 @@ impl LinkSession {
         };
         if let Err(e) = seal.rekey(&keys, phase) {
             return self.fail(e.token());
+        }
+        // The far end told its layer the new key before it sent this, and no
+        // stream ran until now: the gate first opens below.
+        if !self.tell_stream_key() {
+            return self.fail(STREAM_KEY_REFUSED);
         }
         // Everything the responder sent under phase 0 came before the
         // promotion message, and the link is ordered.
@@ -1450,6 +1490,12 @@ impl LinkSession {
             Role::Responder,
             link_id,
         )));
+        // Before the answer goes out: the dialling end may open a stream as
+        // soon as it has the answer, and this end's layer must hear it to
+        // refuse it until the confirmation (S1).
+        if !self.tell_stream_key() {
+            return self.fail(STREAM_KEY_REFUSED);
+        }
         self.claimed = Some(PeerRef::new(a.state.claimed_initiator_key_id()));
         self.mode = Some(a.mode);
         self.rhs = Some(a.state);
@@ -1524,6 +1570,11 @@ impl LinkSession {
         }
         if let Err(e) = seal.rekey(rhs.keys(), rhs.key_phase()) {
             return self.fail(e.token());
+        }
+        // The gate is shut at both ends until the promotion is confirmed, so
+        // no stream runs while the two layers hold different keys.
+        if !self.tell_stream_key() {
+            return self.fail(STREAM_KEY_REFUSED);
         }
         self.promotion_sent = true;
         self.route_unstored = !route.stored;
@@ -2466,6 +2517,10 @@ pub async fn run_links_full(
                 let (tx, rx) = mpsc::channel(cfg.link_queue.max(1));
                 tasks.insert(link, tx);
                 let mut session = LinkSession::new(node.clone(), cfg, StdRng::from_entropy());
+                let key_layer = layer.clone();
+                session.tell_stream_key_to(Arc::new(move |key| {
+                    key_layer.set_stream_key(link, key).is_ok()
+                }));
                 if let (true, Some(d), Some(claims)) = (initiator, peer_destination, &planes) {
                     let claimed = claims
                         .lock()

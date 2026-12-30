@@ -5,14 +5,16 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use leviculum_core::link::LinkId;
-use leviculum_std::bulk::{BulkError, BulkOptions, BulkReader, BulkWriter};
+use leviculum_std::bulk::{BulkError, BulkKey, BulkOptions, BulkReader, BulkWriter};
 use leviculum_std::driver::ReticulumNode;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::{lock, Inner};
-use crate::mesh::link::{LinkHandle, StreamError, StreamIn, StreamOptions, StreamOut, StreamRank};
+use crate::mesh::link::{
+    LinkHandle, StreamError, StreamIn, StreamMeta, StreamOptions, StreamOut, StreamRank,
+};
 
 /// Streams that wait to be taken. One more waits in the node.
 pub(super) const QUEUE: usize = 256;
@@ -23,6 +25,7 @@ fn why(e: BulkError) -> StreamError {
         BulkError::Unsupported | BulkError::Refused => StreamError::Unsupported,
         BulkError::Reset(code) | BulkError::Stopped(code) => StreamError::GivenUp(code),
         BulkError::Late => StreamError::Late,
+        BulkError::NoKey => StreamError::NoKey,
         _ => StreamError::Failed,
     }
 }
@@ -52,11 +55,13 @@ impl StreamOut for Out {
     }
 }
 
+/// Open a stream and begin it with what `meta` makes of the number leviculum
+/// gives it ([`BulkWriter::id`]).
 pub(super) async fn open(
     node: &ReticulumNode,
     link: &LinkId,
-    meta: &[u8],
     options: StreamOptions,
+    meta: StreamMeta,
 ) -> Result<Box<dyn StreamOut>, StreamError> {
     let mut bulk = BulkOptions::new().priority(options.rank);
     if let Some(group) = options.group {
@@ -65,8 +70,20 @@ pub(super) async fn open(
     if let Some(within) = options.within {
         bulk = bulk.within(within);
     }
-    let stream = node.open_bulk_with(link, meta, bulk).await;
+    let stream = node.open_bulk_numbered(link, bulk, meta).await;
     Ok(Box::new(Out(stream.map_err(why)?)))
+}
+
+/// Put the hosts' key under the packets of `link`'s streams
+/// (`set_bulk_key`). The node is built to carry no stream on a link without
+/// one (`bulk_needs_key`), so nothing of a stream is ever under Reticulum's
+/// own key alone.
+pub(super) fn set_key(
+    node: &ReticulumNode,
+    link: &LinkId,
+    key: &[u8; 32],
+) -> Result<(), StreamError> {
+    node.set_bulk_key(link, &BulkKey::new(*key)).map_err(why)
 }
 
 struct In {
@@ -78,6 +95,10 @@ struct In {
 impl StreamIn for In {
     fn link(&self) -> LinkHandle {
         self.link
+    }
+
+    fn number(&self) -> u64 {
+        self.stream.id()
     }
 
     fn meta(&self) -> &[u8] {

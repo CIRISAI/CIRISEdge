@@ -2414,10 +2414,17 @@ impl LinkLayer for OneHop {
     async fn open_stream(
         &self,
         link: LinkHandle,
-        meta: &[u8],
         options: crate::mesh::link::StreamOptions,
+        meta: crate::mesh::link::StreamMeta,
     ) -> Result<Box<dyn crate::mesh::link::StreamOut>, crate::mesh::link::StreamError> {
-        self.inner.open_stream(link, meta, options).await
+        self.inner.open_stream(link, options, meta).await
+    }
+    fn set_stream_key(
+        &self,
+        link: LinkHandle,
+        key: &[u8; 32],
+    ) -> Result<(), crate::mesh::link::StreamError> {
+        self.inner.set_stream_key(link, key)
     }
     fn take_streams(&self) -> Option<mpsc::Receiver<Box<dyn crate::mesh::link::StreamIn>>> {
         self.inner.take_streams()

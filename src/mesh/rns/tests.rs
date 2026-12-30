@@ -2977,7 +2977,9 @@ async fn send_picture(
         group: Some(PICTURES),
         within: Some(within),
     };
-    let mut stream = layer.open_stream(to, meta, options).await?;
+    let mut stream = layer
+        .open_stream(to, options, crate::mesh::link::fixed_meta(meta))
+        .await?;
     for unit in units {
         stream.write(unit).await?;
     }
@@ -2990,6 +2992,7 @@ async fn send_picture(
 async fn a_picture_crosses_as_a_stream_of_its_own() {
     let mut p = pair().await;
     let (la, lb) = linked(&mut p).await;
+    told(&p, la, lb, 7);
     let mut streams = p.b.take_streams().expect("the streams");
     assert!(p.b.take_streams().is_none(), "taken once");
 
@@ -3020,7 +3023,8 @@ async fn a_picture_crosses_as_a_stream_of_its_own() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_picture_is_given_up_and_the_far_end_is_told() {
     let mut p = pair().await;
-    let (la, _lb) = linked(&mut p).await;
+    let (la, lb) = linked(&mut p).await;
+    told(&p, la, lb, 7);
     let mut streams = p.b.take_streams().expect("the streams");
 
     // Nobody reads it, and it is more than the far end holds for a reader.
@@ -3048,8 +3052,145 @@ async fn a_late_picture_is_given_up_and_the_far_end_is_told() {
 
     p.a.close(la).await;
     let refused =
-        p.a.open_stream(la, &[6], StreamOptions::default())
-            .await
-            .err();
+        p.a.open_stream(
+            la,
+            StreamOptions::default(),
+            crate::mesh::link::fixed_meta(&[6]),
+        )
+        .await
+        .err();
     assert_eq!(refused, Some(StreamError::Closed));
+}
+
+/// The hosts' key for the streams of a link, as the session tells it at both
+/// ends before a stream runs.
+fn told(p: &Pair, la: LinkHandle, lb: LinkHandle, key: u8) {
+    p.a.set_stream_key(la, &[key; 32]).expect("the key at a");
+    p.b.set_stream_key(lb, &[key; 32]).expect("the key at b");
+}
+
+/// No stream runs on a link whose hosts told the node no key: nothing of a
+/// stream is ever under Reticulum's own key alone. With the key at both ends
+/// streams cross, and each has one number at both ends that no other stream
+/// of the link has, whoever opened it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_carries_streams_only_under_its_hosts_key_and_numbers_them() {
+    let mut p = pair().await;
+    let (la, lb) = linked(&mut p).await;
+    let mut at_b = p.b.take_streams().expect("the streams at b");
+    let mut at_a = p.a.take_streams().expect("the streams at a");
+
+    let first =
+        p.a.open_stream(
+            la,
+            StreamOptions::default(),
+            crate::mesh::link::fixed_meta(&[1]),
+        )
+        .await
+        .err();
+    assert_eq!(first, Some(StreamError::NoKey), "no key, no stream");
+    assert_eq!(
+        p.a.set_stream_key(LinkHandle(u64::MAX), &[7; 32]),
+        Err(StreamError::Closed),
+        "no such link"
+    );
+    told(&p, la, lb, 7);
+
+    // The opener's meta is asked with the number the reader sees.
+    let numbered = || -> crate::mesh::link::StreamMeta {
+        Box::new(|number: u64| number.to_be_bytes().to_vec())
+    };
+    let mut numbers = Vec::new();
+    for _ in 0..3 {
+        let mut out =
+            p.a.open_stream(la, StreamOptions::default(), numbered())
+                .await
+                .expect("a stream from a");
+        out.write(vec![1; 100]).await.expect("write");
+        let mut s = at_b.recv().await.expect("the stream at b");
+        assert_eq!(s.meta(), s.number().to_be_bytes(), "one number, both ends");
+        assert_eq!(s.next().await, Ok(Some(vec![1; 100])));
+        numbers.push(s.number());
+    }
+    for _ in 0..3 {
+        let mut out =
+            p.b.open_stream(lb, StreamOptions::default(), numbered())
+                .await
+                .expect("a stream from b");
+        out.write(vec![2; 100]).await.expect("write");
+        let mut s = at_a.recv().await.expect("the stream at a");
+        assert_eq!(s.meta(), s.number().to_be_bytes(), "one number, both ends");
+        assert_eq!(s.next().await, Ok(Some(vec![2; 100])));
+        numbers.push(s.number());
+    }
+    let distinct: std::collections::BTreeSet<u64> = numbers.iter().copied().collect();
+    assert_eq!(
+        distinct.len(),
+        6,
+        "no number twice on the link: {numbers:?}"
+    );
+}
+
+/// The hosts' key changes while a stream runs, as at a promotion, and one end
+/// is told three seconds after the other. The stream arrives whole: what the
+/// far end could not open in between is sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_goes_on_when_one_end_is_told_the_next_key_late() {
+    const UNITS: usize = 40;
+    let mut p = pair().await;
+    let (la, lb) = linked(&mut p).await;
+    let mut at_b = p.b.take_streams().expect("the streams at b");
+    told(&p, la, lb, 7);
+
+    let unit = |n: usize| vec![u8::try_from(n).unwrap(); 8_192];
+    let mut out =
+        p.a.open_stream(
+            la,
+            StreamOptions::default(),
+            crate::mesh::link::fixed_meta(&[9]),
+        )
+        .await
+        .expect("the stream");
+    let write = async {
+        for n in 0..UNITS {
+            out.write(unit(n)).await.expect("write");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        out.finish().await
+    };
+    let read = async {
+        let mut s = at_b.recv().await.expect("the stream at b");
+        let mut bytes = Vec::new();
+        while let Some(b) = s.next().await.expect("the next bytes") {
+            bytes.extend_from_slice(&b);
+        }
+        bytes
+    };
+    let keys = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        p.a.set_stream_key(la, &[8; 32]).expect("the next key at a");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        p.b.set_stream_key(lb, &[8; 32]).expect("the next key at b");
+    };
+    let all = async { tokio::join!(write, read, keys) };
+    let (sent, bytes, ()) = tokio::time::timeout(Duration::from_secs(90), all)
+        .await
+        .expect("the stream ends");
+    assert_eq!(sent, Ok(()));
+    let whole: Vec<u8> = (0..UNITS).flat_map(unit).collect();
+    assert!(bytes == whole, "{} of {} bytes", bytes.len(), whole.len());
+
+    // And a stream opened after both have the next key.
+    let next = send_picture(
+        &p.a,
+        la,
+        &[5],
+        1,
+        vec![vec![5; 8_192]],
+        Duration::from_secs(20),
+    );
+    let read = async { at_b.recv().await.expect("the next").next().await };
+    let (sent, read) = tokio::join!(next, read);
+    assert_eq!(sent, Ok(()));
+    assert_eq!(read.map(|b| b.map(|b| b[0])), Ok(Some(5)));
 }

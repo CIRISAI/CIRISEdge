@@ -10,13 +10,31 @@
 //! This wraps verify's link-stream seal
 //! (`ciris_crypto::transit::link_stream`), so the rest of the library never
 //! touches a key. Nothing here is a new construction: the key of each stream,
-//! the layout, the nonce, the associated data and the window of stream numbers
-//! are the upstream's.
+//! the layout, the nonce and the associated data are the upstream's.
 //!
 //! ```text
+//! k_s    = HKDF-SHA256(k_dir(phase), salt = link_id, "CIRIS-E1-LINK-STREAM-V1" | number)
 //! meta   = 0x01 | phase | number u64_be | AES-256-GCM(k_s, .., m) | tag
 //! record = head u32_be | AES-256-GCM(k_s, .., unit) | tag      head = last << 31 | len
 //! ```
+//!
+//! # The number is the carrier's
+//!
+//! `number` is the carrier's own number of the stream, the same at both
+//! ends, and no other stream of the link has it
+//! ([`StreamIn::number`](crate::mesh::link::StreamIn::number)). The sender
+//! seals the meta once the carrier has said the number; the receiver opens it
+//! under the number the carrier gave the stream, and a meta that names
+//! another number closes the link.
+//!
+//! So this end counts no streams and keeps no window of numbers at the
+//! receiver. A window refused a stream that waited while more streams than
+//! the window holds passed it, which a file beside a call does. That a number
+//! comes once is the carrier's to keep, and it keeps it under the link's
+//! stream key ([`LinkSeal::stream_carrier_key`](super::LinkSeal::stream_carrier_key)),
+//! which is made of the same hybrid exchange as this seal's keys. The sender
+//! still refuses to seal under a number twice, whatever the carrier says: a
+//! number used twice under one key repeats a nonce.
 //!
 //! # What this adds
 //!
@@ -29,15 +47,17 @@
 //! # What the seal does not cover
 //!
 //! The ten clear bytes ahead of the sealed meta, each record's `head`, and
-//! whatever the carrier says about a stream outside its bytes: its own id for
-//! it, its rank, its group, and its word that a stream was refused, given up
-//! or late. So:
+//! whatever the carrier says about a stream outside its bytes: its number,
+//! how much of it came, its rank, and its word that a stream was refused or
+//! given up, with the code. Those are under the carrier's own seal, keyed
+//! with the link's stream key: a relay reads none of them, and the far end's
+//! word is the far end's. So:
 //!
 //! - what a stream is goes in its own meta, and a receiver reads it from
 //!   there alone;
 //! - what a stream carries is safe to receive twice, or its own meta says
-//!   which it is. A sender that believes the carrier's word and opens a stream
-//!   again may have delivered it already.
+//!   which it is. A stream that was late at this end may have arrived whole
+//!   at the other, and a sender that opens it again delivers it twice.
 
 use ciris_crypto::transit::link_stream::{
     LinkStreamAccept, LinkStreamAcceptor, LinkStreamError, LinkStreamOpener, LinkStreamSealer,
@@ -92,18 +112,19 @@ pub enum StreamSealError {
     /// A phase-0 stream after phase 0 was retired. Late, not forged.
     #[error("stream seal: stale key phase")]
     StalePhase,
-    /// The meta opened under a number already had, or one too far behind.
-    #[error("stream seal: stream replayed")]
-    Replayed,
+    /// The sealed meta names another number than the carrier gave the stream.
+    #[error("stream seal: number is not the carrier's")]
+    NumberMismatch,
     /// At a sender: an own meta over [`STREAM_META_MAX`].
     #[error("stream seal: own meta too long")]
     OwnMetaTooLong,
     /// At a sender: a unit over [`STREAM_UNIT_MAX`].
     #[error("stream seal: unit too long")]
     UnitTooLong,
-    /// At a sender: this end has opened every stream a link may carry.
-    #[error("stream seal: stream numbers exhausted")]
-    NumbersExhausted,
+    /// At a sender: the carrier gave a number this end has sealed a stream
+    /// under, or one too far behind the newest. Nothing is sealed.
+    #[error("stream seal: stream number used before")]
+    NumberReused,
 }
 
 impl StreamSealError {
@@ -122,26 +143,25 @@ impl StreamSealError {
             Self::RecordsExhausted => "seal_stream_records_exhausted",
             Self::CutShort => "seal_stream_cut_short",
             Self::StalePhase => "seal_stream_stale_phase",
-            Self::Replayed => "seal_stream_replayed",
+            Self::NumberMismatch => "seal_stream_number_mismatch",
             Self::OwnMetaTooLong => "seal_stream_own_meta_too_long",
             Self::UnitTooLong => "seal_stream_unit_too_long",
-            Self::NumbersExhausted => "seal_stream_numbers_exhausted",
+            Self::NumberReused => "seal_stream_number_reused",
         }
     }
 
     /// Whether the receiver closes the link on this error. A stream that was
-    /// cut short, came late or came twice is dropped and the link lives on,
-    /// and a sender's own mistake closes nothing.
+    /// cut short or came late is dropped and the link lives on, and what a
+    /// sender is refused closes nothing.
     #[must_use]
     pub const fn closes_link(&self) -> bool {
         !matches!(
             self,
             Self::CutShort
                 | Self::StalePhase
-                | Self::Replayed
                 | Self::OwnMetaTooLong
                 | Self::UnitTooLong
-                | Self::NumbersExhausted
+                | Self::NumberReused
         )
     }
 
@@ -157,6 +177,7 @@ impl StreamSealError {
             LinkStreamError::AfterLast => Self::AfterLast,
             LinkStreamError::RecordsExhausted => Self::RecordsExhausted,
             LinkStreamError::CutShort => Self::CutShort,
+            LinkStreamError::NumberMismatch => Self::NumberMismatch,
             // `OpenFailed`, and any refusal the upstream adds later, read the
             // same to a peer.
             _ => Self::OpenFailed,
@@ -168,7 +189,7 @@ impl StreamSealError {
         match e {
             LinkStreamError::MetaTooLong => Self::OwnMetaTooLong,
             LinkStreamError::UnitTooLong => Self::UnitTooLong,
-            LinkStreamError::NumbersExhausted => Self::NumbersExhausted,
+            LinkStreamError::NumberReused => Self::NumberReused,
             LinkStreamError::RecordsExhausted => Self::RecordsExhausted,
             _ => Self::AfterLast,
         }
@@ -353,15 +374,23 @@ impl StreamSeal {
         self.incoming.retire_phase0();
     }
 
-    pub(super) fn open(&mut self, meta: &[u8]) -> Result<(StreamSealer, Vec<u8>), StreamSealError> {
-        let (sealer, sealed_meta) = self.out.open(meta).map_err(StreamSealError::sent)?;
+    pub(super) fn open(
+        &mut self,
+        number: u64,
+        meta: &[u8],
+    ) -> Result<(StreamSealer, Vec<u8>), StreamSealError> {
+        let (sealer, sealed_meta) = self.out.open(number, meta).map_err(StreamSealError::sent)?;
         Ok((StreamSealer(sealer), sealed_meta))
     }
 
-    pub(super) fn accept(&mut self, sealed_meta: &[u8]) -> Result<AcceptedStream, StreamSealError> {
+    pub(super) fn accept(
+        &mut self,
+        number: u64,
+        sealed_meta: &[u8],
+    ) -> Result<AcceptedStream, StreamSealError> {
         match self
             .incoming
-            .accept(sealed_meta)
+            .accept(number, sealed_meta)
             .map_err(StreamSealError::received)?
         {
             LinkStreamAccept::Stream {
@@ -379,15 +408,10 @@ impl StreamSeal {
                 },
             }),
             LinkStreamAccept::DroppedStale => Err(StreamSealError::StalePhase),
-            LinkStreamAccept::DroppedReplay => Err(StreamSealError::Replayed),
         }
     }
 
     pub(super) fn stale_phase_count(&self) -> u64 {
         self.incoming.stream_stale_phase()
-    }
-
-    pub(super) fn replay_count(&self) -> u64 {
-        self.incoming.stream_dropped_replay()
     }
 }

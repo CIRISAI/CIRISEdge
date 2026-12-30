@@ -57,7 +57,9 @@
 //! initiator calls `rekey` when the promotion message arrives, then seals its
 //! confirmation under the new phase.
 
-use ciris_crypto::transit::link_stream::{LinkStreamAcceptor, LinkStreamSender};
+use ciris_crypto::transit::link_stream::{
+    link_bulk_key_from_session_keys, LinkStreamAcceptor, LinkStreamSender,
+};
 use ciris_crypto::transit::{seal_frame, FrameError, FrameOpener, OpenOutcome, SEAL_OVERHEAD};
 use zeroize::Zeroizing;
 
@@ -255,6 +257,9 @@ pub struct LinkSeal {
     opener: FrameOpener,
     /// The seal of the link's streams, both directions.
     streams: StreamSeal,
+    /// The key the carrier puts under its own stream packets, of the newest
+    /// phase ([`Self::stream_carrier_key`]).
+    carrier: Zeroizing<[u8; 32]>,
     max_frame: usize,
 }
 
@@ -285,6 +290,7 @@ impl LinkSeal {
                 LinkStreamSender::from_session_keys(role, keys, &link_id.0),
                 LinkStreamAcceptor::from_session_keys(role, keys, &link_id.0),
             ),
+            carrier: link_bulk_key_from_session_keys(keys, &link_id.0),
             max_frame: DEFAULT_MAX_FRAME,
         }
     }
@@ -313,6 +319,7 @@ impl LinkSeal {
                 LinkStreamSender::new(Role::Initiator, &i2r, &r2i, &link_id.0),
                 LinkStreamAcceptor::new(Role::Initiator, &i2r, &r2i, &link_id.0),
             ),
+            carrier: ciris_crypto::transit::link_stream::link_bulk_key(&i2r, &r2i, &link_id.0),
             max_frame: DEFAULT_MAX_FRAME,
         }
     }
@@ -424,7 +431,27 @@ impl LinkSeal {
             .map_err(|_| SealError::AlreadyPromoted)?;
         self.send1 = Some(Zeroizing::new(*new_keys.seal_key(self.role)));
         self.open1 = Some(Zeroizing::new(*new_keys.open_key(self.role)));
+        self.carrier = link_bulk_key_from_session_keys(new_keys, &self.link_id);
         Ok(())
+    }
+
+    /// The link's stream key: what the carrier puts under its own stream
+    /// packets, beside its own key
+    /// ([`LinkLayer::set_stream_key`](crate::mesh::link::LinkLayer::set_stream_key)).
+    /// One key for both directions, made of both direction keys of the
+    /// newest phase and the link's id (`CIRIS-E1-LINK-BULK-V1`), so it is the
+    /// hybrid exchange's as this seal's own keys are. Both ends tell their
+    /// carrier where this seal gets its keys: when the handshake's are
+    /// installed and again at [`Self::rekey`], each time before a stream is
+    /// opened or read.
+    ///
+    /// It keeps what the carrier says about a stream from a relay and from a
+    /// forger: its number, how much of it came, its rank, that it was given
+    /// up and the code. It is no seal of the contents: those are sealed
+    /// here, one key a stream.
+    #[must_use]
+    pub fn stream_carrier_key(&self) -> Zeroizing<[u8; 32]> {
+        self.carrier.clone()
     }
 
     /// Drop phase 0's open key on every lane. Call it when the handshake
@@ -436,27 +463,37 @@ impl LinkSeal {
         self.open0_held = false;
     }
 
-    /// Open the next stream this end sends on the link: its sealer, and its
-    /// own meta `meta` sealed, to hand to the carrier as the stream's meta.
-    /// The stream is numbered here and sealed under the newest phase. A
-    /// stream opened again is a new stream.
+    /// Seal the stream the carrier numbered `number`, which this end sends:
+    /// its sealer, and its own meta `meta` sealed, to hand to the carrier as
+    /// the stream's meta. It is sealed under the newest phase. A stream
+    /// opened again is a new stream, with the carrier's new number.
     ///
     /// # Errors
-    /// [`StreamSealError::OwnMetaTooLong`], which spends no number, and
-    /// [`StreamSealError::NumbersExhausted`].
-    pub fn open_stream(&mut self, meta: &[u8]) -> Result<(StreamSealer, Vec<u8>), StreamSealError> {
-        self.streams.open(meta)
+    /// [`StreamSealError::OwnMetaTooLong`], which marks no number as used,
+    /// and [`StreamSealError::NumberReused`]: the carrier gave a number this
+    /// end sealed a stream under before.
+    pub fn open_stream(
+        &mut self,
+        number: u64,
+        meta: &[u8],
+    ) -> Result<(StreamSealer, Vec<u8>), StreamSealError> {
+        self.streams.open(number, meta)
     }
 
-    /// Read the sealed meta of a stream the far end opened.
+    /// Read the sealed meta of the stream the carrier numbered `number`,
+    /// which the far end opened.
     ///
     /// # Errors
     /// See [`StreamSealError`] and [`StreamSealError::closes_link`]. A stream
-    /// of a retired phase ([`StreamSealError::StalePhase`]) and one that came
-    /// twice or too late ([`StreamSealError::Replayed`]) are dropped and the
-    /// link lives on.
-    pub fn accept_stream(&mut self, sealed_meta: &[u8]) -> Result<AcceptedStream, StreamSealError> {
-        self.streams.accept(sealed_meta)
+    /// of a retired phase ([`StreamSealError::StalePhase`]) is dropped and
+    /// the link lives on. A meta that names another number than `number`
+    /// ([`StreamSealError::NumberMismatch`]) closes it.
+    pub fn accept_stream(
+        &mut self,
+        number: u64,
+        sealed_meta: &[u8],
+    ) -> Result<AcceptedStream, StreamSealError> {
+        self.streams.accept(number, sealed_meta)
     }
 
     /// Stop reading phase-0 streams. Call it one handshake budget after the
@@ -471,12 +508,6 @@ impl LinkSeal {
     #[must_use]
     pub fn stream_stale_phase_count(&self) -> u64 {
         self.streams.stale_phase_count()
-    }
-
-    /// Streams dropped because their number was had or too far behind.
-    #[must_use]
-    pub fn stream_replay_count(&self) -> u64 {
-        self.streams.replay_count()
     }
 
     /// The per-hop media keys of this link, derived inside the seal so the

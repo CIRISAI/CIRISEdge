@@ -43,8 +43,8 @@ use tokio::sync::{mpsc, watch};
 
 use super::link::{
     Datagram, DatagramError, Destination, DirectAnswer, EgressLost, LinkError, LinkEvent,
-    LinkHandle, LinkLayer, LinkProfile, PathKind, PeerKeys, StreamError, StreamIn, StreamOptions,
-    StreamOut,
+    LinkHandle, LinkLayer, LinkProfile, PathKind, PeerKeys, StreamError, StreamIn, StreamMeta,
+    StreamOptions, StreamOut,
 };
 use crate::load_ladder::ServiceTier;
 use crate::transport::lifecycle::Lifecycle;
@@ -255,16 +255,20 @@ impl LinkLayer for GuardedLayer {
     async fn open_stream(
         &self,
         link: LinkHandle,
-        meta: &[u8],
         options: StreamOptions,
+        meta: StreamMeta,
     ) -> Result<Box<dyn StreamOut>, StreamError> {
         // A suspended node opens nothing. A stream already open ends with
         // its link, which the suspend closes.
         self.life
-            .guard(self.inner.open_stream(link, meta, options), || {
+            .guard(self.inner.open_stream(link, options, meta), || {
                 StreamError::Closed
             })
             .await
+    }
+
+    fn set_stream_key(&self, link: LinkHandle, key: &[u8; 32]) -> Result<(), StreamError> {
+        self.inner.set_stream_key(link, key)
     }
 
     fn take_streams(&self) -> Option<mpsc::Receiver<Box<dyn StreamIn>>> {
@@ -479,13 +483,26 @@ mod tests {
         };
         let mut incoming = far.take_streams().expect("the layer's streams");
         assert!(far.take_streams().is_none(), "taken once");
+        let mut far_events = far.take_events().expect("the far end's events");
         let link = guarded
             .dial(&Destination { hash: [2; 16] })
             .await
             .expect("dial");
 
+        let far_link = match far_events.recv().await {
+            Some(crate::mesh::link::LinkEvent::Up { link, .. }) => link,
+            other => panic!("Up at the far end: {other:?}"),
+        };
+        // The key passes the guard, as the stream does.
+        guarded.set_stream_key(link, &[3; 32]).expect("the key");
+        far.set_stream_key(far_link, &[3; 32]).expect("the key");
+
         let mut out = guarded
-            .open_stream(link, b"meta", StreamOptions::default())
+            .open_stream(
+                link,
+                StreamOptions::default(),
+                crate::mesh::link::fixed_meta(b"meta"),
+            )
             .await
             .expect("a stream through the gate");
         out.write(vec![5; 3]).await.expect("write");
@@ -496,7 +513,11 @@ mod tests {
         life.close_gate();
         assert_eq!(
             guarded
-                .open_stream(link, b"meta", StreamOptions::default())
+                .open_stream(
+                    link,
+                    StreamOptions::default(),
+                    crate::mesh::link::fixed_meta(b"meta"),
+                )
                 .await
                 .err(),
             Some(StreamError::Closed)
