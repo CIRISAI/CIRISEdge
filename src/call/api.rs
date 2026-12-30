@@ -39,6 +39,8 @@ use super::core::{
     CALL_LEG_ROWS_MAX, CALL_STREAM_ROWS_MAX, STATS_ROLL_MS,
 };
 use super::inner::{HopKey, LINK_ID_LEN};
+use super::keeper::Keep;
+use super::kept::{Kept, RoomKeeping, KEEPING_FELL_BEHIND};
 use super::keys::CallKeys;
 use super::picture::{PictureEnd, PictureKey, PictureOut, PictureUnit};
 use super::port::{
@@ -158,6 +160,9 @@ pub struct Ports {
     pub keys: Arc<dyn CallKeys>,
     /// Time.
     pub clock: Arc<dyn Clock>,
+    /// The keeper of this node's own streams ([`super::keeper`]). `None`: this
+    /// node keeps nothing, and a host that asks is refused by name.
+    pub keeper: Option<Arc<dyn Keep>>,
 }
 
 /// A link coming up or going away.
@@ -237,6 +242,8 @@ enum Cmd {
         CodecMap,
         Framing,
         StreamKind,
+        // Keep the stream from its first unit.
+        bool,
     ),
     Link(LinkEvent),
     Datagram {
@@ -392,7 +399,8 @@ impl Call {
         seed: u64,
     ) -> Result<(Call, CallDriver), CoreError> {
         let call_id = start.call_id;
-        let core = CallCore::new(start, seed)?;
+        let mut core = CallCore::new(start, seed)?;
+        core.set_keeper(ports.keeper.is_some());
         let (tx, rx) = mpsc::channel(COMMAND_QUEUE);
         let (etx, erx) = mpsc::channel(EVENT_QUEUE);
         let shared = Arc::new(Shared {
@@ -451,9 +459,44 @@ impl Call {
         framing: Framing,
         kind: StreamKind,
     ) -> Result<StreamId, CallError> {
+        self.publish_as(codecs, framing, kind, false).await
+    }
+
+    /// Publish a track and keep it from its first unit ([`super::kept`]): the
+    /// sealed units as they go out, for this member alone. Where the room
+    /// forbids keeping or this node has nowhere to keep, the track is
+    /// published all the same and [`CallEvent::KeepingStopped`] names why.
+    pub async fn publish_kept(
+        &self,
+        codecs: CodecMap,
+        framing: Framing,
+        kind: StreamKind,
+    ) -> Result<StreamId, CallError> {
+        self.publish_as(codecs, framing, kind, true).await
+    }
+
+    async fn publish_as(
+        &self,
+        codecs: CodecMap,
+        framing: Framing,
+        kind: StreamKind,
+        keep: bool,
+    ) -> Result<StreamId, CallError> {
         let (tx, rx) = oneshot::channel();
-        self.send(Cmd::Publish(tx, codecs, framing, kind))?;
+        self.send(Cmd::Publish(tx, codecs, framing, kind, keep))?;
         rx.await.map_err(|_| CallError::Ended)?
+    }
+
+    /// Keep an own stream from its next unit on, or stop keeping it at once.
+    /// [`CallEvent::Keeping`] or [`CallEvent::KeepingStopped`] follows.
+    pub fn keep(&self, stream: StreamId, on: bool) -> Result<(), CallError> {
+        self.send(Cmd::Host(HostCmd::Keep { stream, on }))
+    }
+
+    /// What the room says of keeping, as the node read it from the room's
+    /// rows.
+    pub fn room_keeping(&self, room: RoomKeeping) -> Result<(), CallError> {
+        self.send(Cmd::Host(HostCmd::RoomKeeping(room)))
     }
 
     /// Stop publishing a stream.
@@ -838,7 +881,8 @@ pub struct CallDriver {
     between: VecDeque<(MemberIx, PaceUnit)>,
     links: HashMap<MemberIx, LinkId>,
     link_member: HashMap<LinkId, MemberIx>,
-    pending_publish: VecDeque<oneshot::Sender<Result<StreamId, CallError>>>,
+    /// Each publish that waits for its answer, and whether it is kept.
+    pending_publish: VecDeque<(oneshot::Sender<Result<StreamId, CallError>>, bool)>,
     stats: CallStats,
     last_roll_ms: u64,
 }
@@ -1071,6 +1115,7 @@ impl CallDriver {
             }
             if now.saturating_sub(read) >= LINE_EVERY_MS {
                 read = now;
+                self.keeper_ended();
                 let limited = self.core.is_limited(now);
                 let held = &mut self.held;
                 let lines = self.out_links.iter().filter_map(|(link, (hop, _))| {
@@ -1252,8 +1297,8 @@ impl CallDriver {
     fn on_cmd(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Host(h) => self.step(CoreIn::Host(h)),
-            Cmd::Publish(reply, codecs, framing, kind) => {
-                self.pending_publish.push_back(reply);
+            Cmd::Publish(reply, codecs, framing, kind, keep) => {
+                self.pending_publish.push_back((reply, keep));
                 self.step(CoreIn::Host(HostCmd::Publish {
                     codecs,
                     framing,
@@ -1704,20 +1749,23 @@ impl CallDriver {
                     }
                 }
                 CoreOut::Count(t) => self.shared.bump(t),
+                CoreOut::Keep(kept) => self.keep(kept),
             }
         }
     }
 
     fn event(&mut self, e: CallEvent) {
         self.stats.observe(&e);
+        let mut keep = None;
         match &e {
             CallEvent::TrackPublished { stream } => {
-                if let Some(r) = self.pending_publish.pop_front() {
+                if let Some((r, kept)) = self.pending_publish.pop_front() {
                     let _ = r.send(Ok(*stream));
+                    keep = kept.then_some(*stream);
                 }
             }
             CallEvent::PublishRefused { reason } => {
-                if let Some(r) = self.pending_publish.pop_front() {
+                if let Some((r, _)) = self.pending_publish.pop_front() {
                     let _ = r.send(Err(CallError::PublishRefused(reason)));
                 }
             }
@@ -1730,6 +1778,42 @@ impl CallDriver {
             .is_err()
         {
             self.shared.bump("call_events_shed");
+        }
+        if let Some(stream) = keep {
+            // Before any unit of it is sealed: the stream is kept from unit 0.
+            self.step(CoreIn::Host(HostCmd::Keep { stream, on: true }));
+        }
+    }
+
+    /// Hand the keeper what the core produced for it. Never waits: an item
+    /// the keeper does not take ends the keeping of that stream.
+    fn keep(&mut self, kept: Kept) {
+        let Some(keeper) = self.ports.keeper.clone() else {
+            return;
+        };
+        let stream = kept.stream();
+        let key = match &kept {
+            Kept::Epoch { epoch, .. } => self.ports.keys.stream_dek(*epoch, &stream),
+            _ => None,
+        };
+        if !keeper.offer(kept, key) {
+            self.step(CoreIn::KeepLost {
+                stream,
+                reason: KEEPING_FELL_BEHIND,
+            });
+        }
+    }
+
+    /// Tell the core of each stream whose keeping the keeper ended on its own.
+    fn keeper_ended(&mut self) {
+        let ended = self
+            .ports
+            .keeper
+            .as_ref()
+            .map(|k| k.ended())
+            .unwrap_or_default();
+        for (stream, reason) in ended {
+            self.step(CoreIn::KeepLost { stream, reason });
         }
     }
 }

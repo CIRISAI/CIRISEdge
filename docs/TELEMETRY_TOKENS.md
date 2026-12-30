@@ -158,6 +158,21 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_input_shed_datagram` | `src/call/api.rs` |
 | `call_input_shed_released` | `src/call/api.rs` |
 | `call_input_shed_unit` | `src/call/api.rs` |
+| `call_keeping_fell_behind` | `src/call/kept.rs` |
+| `call_keeping_forbidden` | `src/call/kept.rs` |
+| `call_keeping_key_not_held` | `src/call/kept.rs` |
+| `call_keeping_no_store` | `src/call/kept.rs` |
+| `call_keeping_out_of_step` | `src/call/keeper.rs` |
+| `call_keeping_sign_failed` | `src/call/keeper.rs` |
+| `call_keeping_store_failed` | `src/call/keeper.rs` |
+| `call_kept_read_binding_other` | `src/call/replay.rs` |
+| `call_kept_read_head` | `src/call/replay.rs` |
+| `call_kept_read_head_uncovered` | `src/call/replay.rs` |
+| `call_kept_read_no_epoch` | `src/call/replay.rs` |
+| `call_kept_read_other_stream` | `src/call/replay.rs` |
+| `call_kept_read_position` | `src/call/replay.rs` |
+| `call_kept_read_span` | `src/call/replay.rs` |
+| `call_kept_read_store` | `src/call/replay.rs` |
 | `call_key_not_held` | `src/call/api.rs` |
 | `call_leg_other_call` | `src/mesh/wire/call.rs` |
 | `call_leg_stats_overflow` | `src/call/api.rs` |
@@ -1245,4 +1260,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1236 tokens.
+1251 tokens.

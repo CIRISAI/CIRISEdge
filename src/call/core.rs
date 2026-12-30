@@ -50,6 +50,7 @@ use super::auth::{
 use super::fair::{Others, Say, Shares, Steady, Told, LEAST_TARGET_BPS};
 use super::fragment::max_frame_len;
 use super::inner::HopKey;
+use super::kept::{self, Keeping, Kept, RoomKeeping};
 use super::keys::CallKeys;
 use super::picture::{rank, PictureMark};
 use super::port::{wire_bytes, Lane, LinkId, PaceUnit};
@@ -569,6 +570,23 @@ pub enum CallEvent {
         /// The own stream whose frame was first held.
         stream: StreamId,
     },
+    /// An own stream is kept from here on (`on`), or no longer: the host
+    /// asked for it.
+    Keeping {
+        /// The own stream.
+        stream: StreamId,
+        /// Kept from here on.
+        on: bool,
+    },
+    /// An own stream is not kept, by this token: the room forbids it, this
+    /// node has nowhere to keep it, or the keeper could not go on. The stream
+    /// itself goes on.
+    KeepingStopped {
+        /// The own stream.
+        stream: StreamId,
+        /// Why, as a stable token.
+        reason: &'static str,
+    },
     /// The uplink cleared: own media is published again.
     MediaResumed {
         /// How long it was withheld, in call-clock milliseconds.
@@ -725,6 +743,18 @@ pub enum HostCmd {
     HoldMedia(bool),
     /// Start or stop offering to relay.
     SetRelay(bool),
+    /// Keep an own stream from its next unit on, or stop keeping it at once
+    /// ([`super::kept`]). Keeping is refused by name where the room forbids it
+    /// or this node has nowhere to keep; the stream goes on either way.
+    Keep {
+        /// The own stream.
+        stream: StreamId,
+        /// Keep it.
+        on: bool,
+    },
+    /// What the room says of keeping, as the node read it from the room's
+    /// rows. A room that forbids it ends the keeping of every own stream.
+    RoomKeeping(RoomKeeping),
     /// Leave the call: every own stream ends on a signed word.
     Leave {
         /// The app went to the background, not away.
@@ -740,6 +770,14 @@ pub enum CoreIn<'a> {
     Seal,
     /// The host.
     Host(HostCmd),
+    /// The keeper could not take what it was handed for `stream`, or could not
+    /// go on: the stream is no longer kept.
+    KeepLost {
+        /// The own stream.
+        stream: StreamId,
+        /// Why, as a stable token.
+        reason: &'static str,
+    },
     /// A datagram arrived on `link`.
     Media {
         /// The link.
@@ -943,6 +981,8 @@ pub enum CoreOut {
     },
     /// A counter to bump.
     Count(&'static str),
+    /// For the keeper of this node's own streams.
+    Keep(Kept),
 }
 
 // ------------------------------------------------------------------ the core
@@ -950,6 +990,8 @@ pub enum CoreOut {
 struct OwnMeta {
     binding: StreamKeyBinding,
     wire: Vec<u8>,
+    /// The stream's log, and whether its units go to the keeper.
+    keeping: Keeping,
 }
 
 #[derive(Clone)]
@@ -1042,6 +1084,10 @@ pub struct CallCore {
     /// bind a stream again.
     left_peers: HashSet<PeerRef>,
     own: BTreeMap<StreamId, OwnMeta>,
+    /// What the room says of keeping.
+    room_keeping: RoomKeeping,
+    /// This node has a keeper for its own streams.
+    keeper: bool,
     subscribed: HashSet<StreamId>,
     bound_streams: BTreeMap<StreamId, MemberIx>,
     ending: Vec<(StreamId, u64)>,
@@ -1130,6 +1176,8 @@ impl CallCore {
             lost_reported: HashSet::new(),
             left_peers: HashSet::new(),
             own: BTreeMap::new(),
+            room_keeping: RoomKeeping::Allowed,
+            keeper: false,
             subscribed: HashSet::new(),
             bound_streams: BTreeMap::new(),
             ending: Vec::new(),
@@ -2069,6 +2117,7 @@ impl CallCore {
                 }
             }
             CoreIn::Host(cmd) => self.on_host(now_ms, cmd, keys, out),
+            CoreIn::KeepLost { stream, reason } => self.keep_lost(stream, reason, out),
             CoreIn::Media {
                 link,
                 link_seq,
@@ -2885,6 +2934,16 @@ impl CallCore {
                 self.relay = on;
                 self.feed_tree(now_ms, TreeIn::Relay(on), out);
             }
+            HostCmd::Keep { stream, on: true } => self.keep_on(now_ms, stream, out),
+            HostCmd::Keep { stream, on: false } => self.keep_off(now_ms, stream, out),
+            HostCmd::RoomKeeping(room) => {
+                self.room_keeping = room;
+                if room == RoomKeeping::Forbidden {
+                    for stream in self.own.keys().copied().collect::<Vec<_>>() {
+                        self.keep_lost(stream, kept::KEEPING_FORBIDDEN, out);
+                    }
+                }
+            }
             HostCmd::Leave { backgrounded } => {
                 let how = if backgrounded {
                     SignedEnd::Backgrounded
@@ -2980,6 +3039,7 @@ impl CallCore {
             OwnMeta {
                 binding,
                 wire: wire.clone(),
+                keeping: Keeping::default(),
             },
         );
         self.feed_tree(now_ms, TreeIn::OwnStream { stream }, out);
@@ -2994,9 +3054,19 @@ impl CallCore {
         how: SignedEnd,
         out: &mut Vec<CoreOut>,
     ) {
-        let Some(meta) = self.own.remove(&stream) else {
+        let Some(mut meta) = self.own.remove(&stream) else {
             return;
         };
+        if meta.keeping.on {
+            // The head that seals the kept stream; a stream that sealed no
+            // unit has none.
+            let at = meta.keeping.log.size();
+            out.push(CoreOut::Keep(
+                meta.keeping
+                    .head(stream, now_ms, true)
+                    .unwrap_or(Kept::Off { stream, at }),
+            ));
+        }
         let last = self.sender.stream(stream).map_or(FINAL_SEQ_NONE, |s| {
             s.next_seq().checked_sub(1).unwrap_or(FINAL_SEQ_NONE)
         });
@@ -3043,12 +3113,136 @@ impl CallCore {
             if self.sender.roll(stream, epoch, signer, dek).is_err() {
                 continue;
             }
+            // No unit marks the end of an epoch: the head signed here names
+            // the epoch that ended, and its size is where the new one begins.
+            // An epoch that sealed no unit since the last head takes none.
+            let first = meta.keeping.log.size();
+            meta.keeping.epoch_first = first;
+            if meta.keeping.on {
+                out.extend(meta.keeping.head(stream, now_ms, false).map(CoreOut::Keep));
+                out.push(CoreOut::Keep(Kept::Epoch {
+                    stream,
+                    epoch,
+                    first,
+                    binding: wire.clone(),
+                }));
+            }
             // The new binding goes out before the first chunk of the new epoch.
             self.broadcast(&binding_msg(&wire), None, out);
         }
         if !first {
             out.push(CoreOut::Event(CallEvent::KeyRolled { epoch }));
         }
+    }
+
+    /// A unit of an own stream is sealed: it is the next leaf of the stream's
+    /// log, sent or not, and a kept stream's keeper gets the unit as it goes
+    /// out.
+    fn note_sealed(
+        &mut self,
+        now_ms: u64,
+        stream: StreamId,
+        u: &SealedUnit,
+        out: &mut Vec<CoreOut>,
+    ) {
+        let Some(meta) = self.own.get_mut(&stream) else {
+            return;
+        };
+        let k = &mut meta.keeping;
+        let at = k.log.size();
+        k.log.push(&kept::leaf(&u.bytes));
+        k.last_epoch = u.epoch;
+        if !k.on {
+            return;
+        }
+        out.push(CoreOut::Keep(Kept::Unit {
+            stream,
+            epoch: u.epoch,
+            seq: u.seq,
+            at,
+            bytes: Arc::clone(&u.bytes),
+        }));
+        if k.head_due(now_ms) {
+            out.extend(k.head(stream, now_ms, false).map(CoreOut::Keep));
+        }
+    }
+
+    /// Keep `stream` from its next unit on.
+    fn keep_on(&mut self, now_ms: u64, stream: StreamId, out: &mut Vec<CoreOut>) {
+        let refused = if self.room_keeping == RoomKeeping::Forbidden {
+            Some(kept::KEEPING_FORBIDDEN)
+        } else if !self.keeper {
+            Some(kept::KEEPING_NO_STORE)
+        } else {
+            None
+        };
+        let Some(meta) = self.own.get_mut(&stream) else {
+            return;
+        };
+        if let Some(reason) = refused {
+            self.bump(reason, out);
+            out.push(CoreOut::Event(CallEvent::KeepingStopped { stream, reason }));
+            return;
+        }
+        let k = &mut meta.keeping;
+        if k.on {
+            return;
+        }
+        k.on = true;
+        k.head_at = k.log.size();
+        k.head_ms = now_ms;
+        out.push(CoreOut::Keep(Kept::Span {
+            stream,
+            from: k.log.size(),
+            peaks: k.log.peaks().to_vec(),
+        }));
+        // The epoch the stream is in: its key is kept for the store, and the
+        // units of it from here on.
+        out.push(CoreOut::Keep(Kept::Epoch {
+            stream,
+            epoch: meta.binding.epoch,
+            first: k.epoch_first,
+            binding: meta.wire.clone(),
+        }));
+        out.push(CoreOut::Event(CallEvent::Keeping { stream, on: true }));
+    }
+
+    /// Stop keeping `stream` at once: a head over what was kept, and no unit
+    /// after it. Keys are kept for the store per epoch, so no later epoch's is.
+    fn keep_off(&mut self, now_ms: u64, stream: StreamId, out: &mut Vec<CoreOut>) {
+        let Some(meta) = self.own.get_mut(&stream) else {
+            return;
+        };
+        let k = &mut meta.keeping;
+        if !k.on {
+            return;
+        }
+        k.on = false;
+        out.extend(k.head(stream, now_ms, false).map(CoreOut::Keep));
+        out.push(CoreOut::Keep(Kept::Off {
+            stream,
+            at: k.log.size(),
+        }));
+        out.push(CoreOut::Event(CallEvent::Keeping { stream, on: false }));
+    }
+
+    /// The keeper cannot go on with `stream`, or the room forbids keeping:
+    /// nothing more of it is handed over, and the host is told.
+    fn keep_lost(&mut self, stream: StreamId, reason: &'static str, out: &mut Vec<CoreOut>) {
+        let Some(meta) = self.own.get_mut(&stream) else {
+            return;
+        };
+        if !meta.keeping.on {
+            return;
+        }
+        meta.keeping.on = false;
+        self.bump(reason, out);
+        out.push(CoreOut::Event(CallEvent::KeepingStopped { stream, reason }));
+    }
+
+    /// This node has a keeper for its own streams, or has none.
+    pub fn set_keeper(&mut self, has: bool) {
+        self.keeper = has;
     }
 
     /// A frame of `stream` was sent, or was not: whether the encoder owes a
@@ -3150,6 +3344,7 @@ impl CallCore {
         };
         let mut sent = self.sent_some.remove(&stream);
         for u in slice.units {
+            self.note_sealed(now_ms, stream, &u, out);
             let mut t = Vec::new();
             self.tree.handle(
                 now_ms,

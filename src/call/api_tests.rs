@@ -109,6 +109,10 @@ struct Side {
 }
 
 fn side(name: &str, keys: FixedKeys) -> (Side, CallDriver) {
+    side_keeping(name, keys, None)
+}
+
+fn side_keeping(name: &str, keys: FixedKeys, keeper: Option<Arc<dyn Keep>>) -> (Side, CallDriver) {
     let (ptx, prx) = mpsc::unbounded_channel();
     let ctl = Arc::new(Ctl {
         routes: Mutex::new(HashMap::new()),
@@ -131,6 +135,7 @@ fn side(name: &str, keys: FixedKeys) -> (Side, CallDriver) {
         members: Arc::new(Store),
         keys: Arc::new(keys),
         clock: Arc::new(TokioClock::new(BASE_MS)),
+        keeper,
     };
     let (call, driver) = Call::join(start, ports, u64::from(seed_of(name))).unwrap();
     (
@@ -143,24 +148,38 @@ fn side(name: &str, keys: FixedKeys) -> (Side, CallDriver) {
     )
 }
 
+/// Every unit a call gave its pacer, as it was given.
+type Paced = Arc<Mutex<Vec<Arc<[u8]>>>>;
+
 /// A pacer task: units the call offers are let go at once.
-fn spawn_pacer(call: &Call, mut rx: mpsc::UnboundedReceiver<PaceUnit>) {
+fn spawn_pacer(call: &Call, mut rx: mpsc::UnboundedReceiver<PaceUnit>) -> Paced {
     let call = call.clone();
+    let paced = Paced::default();
+    let seen = paced.clone();
     tokio::spawn(async move {
         while let Some(u) = rx.recv().await {
+            seen.lock().unwrap().push(Arc::clone(&u.bytes));
             call.released(u);
         }
     });
+    paced
 }
 
 /// Alice and bob, joined and linked.
 async fn pair() -> (Side, Side) {
+    let (a, b, _) = pair_keeping(None).await;
+    (a, b)
+}
+
+/// Alice and bob, joined and linked; alice with `keeper`. Also what alice
+/// gave her pacer.
+async fn pair_keeping(keeper: Option<Arc<dyn Keep>>) -> (Side, Side, Paced) {
     let keys = keys_for(&[1]);
-    let (mut a, da) = side("alice", keys.clone());
+    let (mut a, da) = side_keeping("alice", keys.clone(), keeper);
     let (mut b, db) = side("bob", keys);
     tokio::spawn(da.run());
     tokio::spawn(db.run());
-    spawn_pacer(&a.call, a.pace_rx.take().unwrap());
+    let paced = spawn_pacer(&a.call, a.pace_rx.take().unwrap());
     spawn_pacer(&b.call, b.pace_rx.take().unwrap());
     // Link ids: each side names the link to the other by the other's index.
     let (la, lb) = (LinkId(1), LinkId(0));
@@ -194,7 +213,7 @@ async fn pair() -> (Side, Side) {
             .unwrap();
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    (a, b)
+    (a, b, paced)
 }
 
 fn opus() -> CodecMap {
@@ -345,6 +364,7 @@ fn ports_with(
             members: Arc::new(Store),
             keys: Arc::new(keys),
             clock: Arc::new(TokioClock::new(BASE_MS)),
+            keeper: None,
         },
         prx,
     )
@@ -599,4 +619,228 @@ fn what_was_given_up_for_want_of_room_says_the_line_is_full() {
     held.hears(3_440, Some(3_440));
     assert_eq!(held.with(3_450, line).queue_ms, 90);
     assert_eq!(held.with(3_540, line).queue_ms, 90 + 540, "it waits on");
+}
+
+// ------------------------------------------------------------ kept streams
+
+use crate::call::keeper::mem::pair as mem_pair;
+use crate::call::keeper::{Keeper, KEEPING_STORE_FAILED, QUEUE_ITEMS};
+use crate::call::kept::{KEEPING_FELL_BEHIND, KEEPING_NO_STORE};
+use crate::call::replay::{read_kept, Reader};
+
+async fn keeping_events(call: &Call) -> Vec<CallEvent> {
+    let mut out = Vec::new();
+    while let Some(e) = call.try_event().await {
+        if matches!(
+            e,
+            CallEvent::Keeping { .. } | CallEvent::KeepingStopped { .. }
+        ) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+async fn say_ten(call: &Call, stream: StreamId) {
+    for i in 0..10 {
+        let mut f = say(&format!("hello-{i}"));
+        f.capture_ms = BASE_MS + 300 + i * 40;
+        call.media(stream, f).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+async fn heard_ten(call: &Call) {
+    for i in 0..10 {
+        let f = tokio::time::timeout(Duration::from_secs(2), call.next_frame())
+            .await
+            .expect("a frame")
+            .unwrap();
+        assert_eq!(f.bytes, format!("hello-{i}").into_bytes());
+    }
+}
+
+/// Would catch a driver that hands the keeper other bytes than the pacer
+/// gets, an epoch without its key or with another epoch's, and a stream kept
+/// from later than its first unit when the host asked at publish.
+#[tokio::test(start_paused = true)]
+async fn a_track_published_kept_is_in_the_store_as_it_went_to_the_pacer() {
+    let (store, signer) = mem_pair();
+    let (keeper, _task) = Keeper::start(store.clone(), signer, QUEUE_ITEMS);
+    let (a, b, paced) = pair_keeping(Some(Arc::new(keeper))).await;
+    let stream = a
+        .call
+        .publish_kept(opus(), Framing::None, StreamKind::Media)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    say_ten(&a.call, stream).await;
+    heard_ten(&b.call).await;
+    a.call.unpublish(stream).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let held = store.stream(&stream).expect("the stream is in the store");
+    let sent: Vec<Vec<u8>> = paced.lock().unwrap().iter().map(|b| b.to_vec()).collect();
+    assert_eq!(sent.len(), 10);
+    let stored: Vec<Vec<u8>> = held.units.values().map(|u| u.2.clone()).collect();
+    assert!(stored == sent, "what is stored is what the pacer got");
+    assert_eq!(
+        held.spans,
+        vec![(0, Vec::new())],
+        "kept from its first unit"
+    );
+    // One epoch, from position 0. That its key is the one the call seals
+    // with shows below: the units open under it.
+    assert_eq!(held.epochs.len(), 1);
+    assert_eq!(held.epochs[&1].0, 0);
+    // Sealed where it ended.
+    assert_eq!(
+        held.heads
+            .iter()
+            .map(|(h, _, _)| (h.epoch, h.tree_size, h.sealed))
+            .collect::<Vec<_>>(),
+        vec![(1, 10, true)]
+    );
+    assert_eq!(
+        keeping_events(&a.call).await,
+        vec![CallEvent::Keeping { stream, on: true }]
+    );
+    // And it reads back.
+    let reader = Reader::new(
+        room(),
+        stream,
+        PeerRef::new("alice"),
+        composite(seed_of("alice")).public_key(),
+    );
+    let mut texts = Vec::new();
+    let sum = read_kept(&*store, reader, |f| texts.push(f.bytes))
+        .await
+        .unwrap();
+    assert_eq!(sum.sealed, Some(10));
+    let want: Vec<Vec<u8>> = (0..10).map(|i| format!("hello-{i}").into_bytes()).collect();
+    assert_eq!(texts, want);
+}
+
+/// Would catch a store that gets something of a stream nobody asked to keep.
+#[tokio::test(start_paused = true)]
+async fn a_track_published_unkept_leaves_nothing_in_the_store() {
+    let (store, signer) = mem_pair();
+    let (keeper, _task) = Keeper::start(store.clone(), signer, QUEUE_ITEMS);
+    let (a, b, _) = pair_keeping(Some(Arc::new(keeper))).await;
+    let stream = a
+        .call
+        .publish(opus(), Framing::None, StreamKind::Media)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    say_ten(&a.call, stream).await;
+    heard_ten(&b.call).await;
+    a.call.unpublish(stream).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(store.streams().is_empty());
+    assert!(keeping_events(&a.call).await.is_empty());
+}
+
+/// A keeper that takes three items and then no more, and says of one stream
+/// that it ended on its own.
+struct Stubborn {
+    left: AtomicU32,
+    ended: Mutex<Vec<(StreamId, &'static str)>>,
+}
+
+impl Keep for Stubborn {
+    fn offer(&self, _item: Kept, _key: Option<crate::call::inner::StreamDek>) -> bool {
+        self.left
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+    }
+
+    fn ended(&self) -> Vec<(StreamId, &'static str)> {
+        std::mem::take(&mut *self.ended.lock().unwrap())
+    }
+}
+
+/// Would catch a call that waits for its keeper, that goes on handing over a
+/// stream whose item was not taken, and a host that is not told.
+#[tokio::test(start_paused = true)]
+async fn a_keeper_that_takes_no_more_ends_the_keeping_and_the_call_goes_on() {
+    let keeper = Arc::new(Stubborn {
+        left: AtomicU32::new(3),
+        ended: Mutex::new(Vec::new()),
+    });
+    let (a, b, _) = pair_keeping(Some(keeper.clone())).await;
+    let stream = a
+        .call
+        .publish_kept(opus(), Framing::None, StreamKind::Media)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    say_ten(&a.call, stream).await;
+    heard_ten(&b.call).await;
+    assert_eq!(
+        keeping_events(&a.call).await,
+        vec![
+            CallEvent::Keeping { stream, on: true },
+            CallEvent::KeepingStopped {
+                stream,
+                reason: KEEPING_FELL_BEHIND
+            }
+        ]
+    );
+    assert_eq!(a.call.count(KEEPING_FELL_BEHIND), 1);
+    assert_eq!(keeper.left.load(Ordering::Relaxed), 0);
+}
+
+/// Would catch a driver that never asks its keeper what ended on its own.
+#[tokio::test(start_paused = true)]
+async fn a_keeping_the_keeper_ended_is_told_to_the_host() {
+    let keeper = Arc::new(Stubborn {
+        left: AtomicU32::new(u32::MAX),
+        ended: Mutex::new(Vec::new()),
+    });
+    let (a, _b, _) = pair_keeping(Some(keeper.clone())).await;
+    let stream = a
+        .call
+        .publish_kept(opus(), Framing::None, StreamKind::Media)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    keeper
+        .ended
+        .lock()
+        .unwrap()
+        .push((stream, KEEPING_STORE_FAILED));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        keeping_events(&a.call).await,
+        vec![
+            CallEvent::Keeping { stream, on: true },
+            CallEvent::KeepingStopped {
+                stream,
+                reason: KEEPING_STORE_FAILED
+            }
+        ]
+    );
+}
+
+/// Would catch a node with nowhere to keep that says nothing, or refuses the
+/// track.
+#[tokio::test(start_paused = true)]
+async fn a_node_with_no_keeper_publishes_unkept_and_says_why() {
+    let (a, b) = pair().await;
+    let stream = a
+        .call
+        .publish_kept(opus(), Framing::None, StreamKind::Media)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    say_ten(&a.call, stream).await;
+    heard_ten(&b.call).await;
+    assert_eq!(
+        keeping_events(&a.call).await,
+        vec![CallEvent::KeepingStopped {
+            stream,
+            reason: KEEPING_NO_STORE
+        }]
+    );
 }
