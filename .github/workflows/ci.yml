@@ -75,6 +75,12 @@ jobs:
       # up two real stores and a link with a 15 s handshake, and with the rest
       # of the suite running beside them a debug build starves that handshake.
       # Their deadlines are not moved; they get the machine.
+      #
+      # The live file tests run on their own for the same reason, seen from
+      # the other side: twelve of them bring up real stores and nodes for up
+      # to two minutes each, and beside them the tests that watch the clock
+      # ran out of machine (the blocked-signer test of CIRISEdge#1173 failed
+      # in 2 of 8 suites with them in the suite, in 0 of 42 with them apart).
       - name: cargo test --lib
         run: >-
           cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
@@ -82,6 +88,7 @@ jobs:
           --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
           --skip persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+          --skip live_receipt_tests::
       - name: cargo test --lib (real-node link tests, alone)
         run: >-
           cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
@@ -90,6 +97,10 @@ jobs:
           node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
           persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+      - name: cargo test --lib (live file tests, by themselves)
+        run: >-
+          cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
+          live_receipt_tests::
       # A build without the MLS room and call groups stays a supported one.
       - name: cargo test --lib (no rooms-mls)
         run: >-
@@ -98,6 +109,7 @@ jobs:
           --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
           --skip persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+          --skip live_receipt_tests::
       - name: cargo test --lib (no rooms-mls, real-node link tests, alone)
         run: >-
           cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
@@ -106,6 +118,10 @@ jobs:
           node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
           persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+      - name: cargo test --lib (no rooms-mls, live file tests, by themselves)
+        run: >-
+          cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
+          live_receipt_tests::
 
   license-audit:
     name: cargo deny (license + advisories)

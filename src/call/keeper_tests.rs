@@ -93,6 +93,33 @@ impl Source {
     }
 }
 
+/// Wait until `ok`, looking every few milliseconds, for ten seconds at most:
+/// a slow machine takes longer, never another way.
+async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+    for _ in 0..2_000 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("not within ten seconds: {what}");
+}
+
+/// Wait until the keeper says it ended the keeping of `S` for `reason`.
+async fn until_ended(keeper: &Keeper, reason: &'static str) {
+    let mut seen = Vec::new();
+    until(reason, || {
+        seen.extend(keeper.ended());
+        seen.contains(&(S, reason))
+    })
+    .await;
+}
+
+/// How many heads the store holds of `S`.
+fn heads_held(store: &MemKept) -> usize {
+    store.stream(&S).map_or(0, |s| s.heads.len())
+}
+
 /// The root over the units the store holds of `S` up to `size`, from their
 /// bytes alone.
 fn stored_root(store: &MemKept, size: u64) -> [u8; 32] {
@@ -211,8 +238,9 @@ async fn a_stream_closed_for_a_lost_item_can_be_kept_again() {
         src.log.push(&leaf(&unit_bytes(at)));
         src.seq += 1;
     }
-    // The keeper catches up; the host asks again.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The keeper catches up: it closes the stream at a head over what it
+    // holds. Then the host asks again.
+    until("the head over what was taken", || heads_held(&store) == 1).await;
     *store.slow.lock().unwrap() = Duration::ZERO;
     let from = src.log.size();
     assert_eq!(from, taken + lost_and_unkept);
@@ -277,18 +305,13 @@ async fn a_store_that_fails_ends_the_keeping_and_the_call_is_told() {
         assert!(src.unit(&keeper));
     }
     assert!(src.head(&keeper, false));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    until("the first head", || heads_held(&store) == 1).await;
     assert!(keeper.ended().is_empty());
     store.failing.store(true, Ordering::Relaxed);
     for _ in 0..10 {
         assert!(src.unit(&keeper), "the offer itself does not fail");
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let ended = keeper.ended();
-    assert!(
-        ended.contains(&(S, KEEPING_STORE_FAILED)),
-        "the driver hears it: {ended:?}"
-    );
+    until_ended(&keeper, KEEPING_STORE_FAILED).await;
     assert!(keeper.ended().is_empty(), "once");
     drop(keeper);
     task.await.unwrap();
@@ -320,12 +343,11 @@ async fn a_head_over_other_units_than_the_stored_ones_is_never_signed() {
         },
         None
     ));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(keeper.ended().contains(&(S, KEEPING_OUT_OF_STEP)));
+    until_ended(&keeper, KEEPING_OUT_OF_STEP).await;
     drop(keeper);
     task.await.unwrap();
     let held = store.stream(&S).unwrap();
-    // The one head it own is its own, over what the store holds.
+    // The one head it signed is its own, over what the store holds.
     assert_eq!(held.heads.len(), 1);
     let own: KeptHead = held.heads[0].0;
     assert_eq!((own.tree_size, own.root), (4, stored_root(&store, 4)));
@@ -355,8 +377,7 @@ async fn an_epoch_whose_key_is_not_held_ends_the_keeping_before_its_units() {
     for _ in 0..3 {
         assert!(src.unit(&keeper));
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(keeper.ended().contains(&(S, KEEPING_NO_KEY)));
+    until_ended(&keeper, KEEPING_NO_KEY).await;
     drop(keeper);
     task.await.unwrap();
     let held = store.stream(&S).unwrap();
@@ -378,8 +399,7 @@ async fn a_signer_that_refuses_leaves_no_head_and_the_call_is_told() {
         assert!(src.unit(&keeper));
     }
     assert!(src.head(&keeper, false));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(keeper.ended().contains(&(S, KEEPING_SIGN_FAILED)));
+    until_ended(&keeper, KEEPING_SIGN_FAILED).await;
     drop(keeper);
     task.await.unwrap();
     assert!(store.stream(&S).unwrap().heads.is_empty());

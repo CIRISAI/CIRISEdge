@@ -858,6 +858,7 @@ async fn persist_adapter_a_recorded_video_moves_on_streams_beside_a_call_on_the_
             clock: clock.clone(),
             seed: Some(u64::try_from(i).unwrap() + 1),
             groups: Some(hub.node(&n.key)),
+            keeper: None,
         });
         meshes.push(Mesh::start(cfg).await.unwrap());
     }
@@ -1241,6 +1242,7 @@ async fn persist_adapter_an_offering_pair_calls_over_a_media_link_beside_shaping
             clock: clock.clone(),
             seed: Some(u64::try_from(i).unwrap() + 1),
             groups: Some(hub.node(&n.key)),
+            keeper: None,
         });
         meshes.push(Mesh::start(cfg).await.unwrap());
     }

@@ -32,8 +32,12 @@ use crate::call::auth::CodecToken;
 use crate::call::core::RosterMember;
 use crate::call::group::doubles::GroupHub;
 use crate::call::group::{CallReach, CallSaid};
+use crate::call::keeper::mem::{pair as kept_pair, MemKept};
+use crate::call::keeper::{Keeper, QUEUE_ITEMS};
+use crate::call::kept::{KEEPING_FORBIDDEN, KEEPING_ROOM_UNREAD};
 use crate::call::keys::CallKeys;
 use crate::call::port::{HopLink, HopSent};
+use crate::call::replay::{read_kept, Reader};
 use crate::call::send::{OwnStream, Sender};
 use crate::call::types::{CodecClass, Layer};
 use crate::mesh::handshake::{
@@ -71,6 +75,8 @@ const CALL: CallId = CallId([7; 32]);
 struct TestMembers {
     verdicts: Mutex<HashMap<PeerRef, MemberVerdict>>,
     unavailable: AtomicBool,
+    /// What the room says of keeping; `None`: the store cannot say.
+    keeping: Mutex<Option<RoomKeeping>>,
 }
 
 #[async_trait]
@@ -87,6 +93,10 @@ impl RoomMembers for TestMembers {
             .get(peer)
             .cloned()
             .unwrap_or(MemberVerdict::NotMember))
+    }
+
+    async fn stream_keeping(&self, _room: &RoomRef) -> Result<RoomKeeping, PortError> {
+        (*lock(&self.keeping)).ok_or_else(|| PortError::Unavailable("test store".into()))
     }
 }
 
@@ -121,6 +131,8 @@ struct Node {
     wire: CallWire,
     clock: Arc<TokioClock>,
     budget: tokio::sync::watch::Receiver<crate::mesh::pace::BudgetReading>,
+    /// Where this node's keeper puts its own kept streams.
+    kept: Arc<MemKept>,
 }
 
 /// One end of a link.
@@ -163,6 +175,7 @@ impl World {
         let members = Arc::new(TestMembers {
             verdicts: Mutex::new(HashMap::new()),
             unavailable: AtomicBool::new(false),
+            keeping: Mutex::new(Some(RoomKeeping::Allowed)),
         });
         let mut roster = Roster {
             version: 1,
@@ -205,6 +218,8 @@ impl World {
             });
             let ahead = ahead.get(i).copied().unwrap_or(0);
             let clock = Arc::new(TokioClock::new(BASE_MS + ahead));
+            let (kept, head_signer) = kept_pair();
+            let (keeper, _) = Keeper::start(kept.clone(), head_signer, QUEUE_ITEMS);
             let wire = CallWire::new(CallWireConfig {
                 me: PeerRef::new(name),
                 members: members.clone(),
@@ -212,6 +227,7 @@ impl World {
                 clock: clock.clone(),
                 seed: Some(u64::try_from(i).unwrap() + 1),
                 groups: Some(hub.node(name)),
+                keeper: Some(Arc::new(keeper)),
             });
             let egress = Arc::new(LineEgress(wire.clone(), Arc::clone(&deaf)));
             let (pacer, handle) = PacerTask::new(egress, wire.pace_sink());
@@ -228,6 +244,7 @@ impl World {
                 wire,
                 clock,
                 budget,
+                kept,
             });
         }
         Self {
@@ -1062,12 +1079,16 @@ async fn a_join_nobody_answers_ends_by_name_and_a_new_call_opens() {
             [
                 WireEvent::Waiting { .. },
                 WireEvent::Call {
+                    event: CallEvent::RoomKeeping { .. },
+                    ..
+                },
+                WireEvent::Call {
                     event: CallEvent::Stranded,
                     ..
                 }
             ]
         ),
-        "still waiting, and told that nobody is reached: {ev:?}"
+        "still waiting, told what the room says and that nobody is reached: {ev:?}"
     );
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(matches!(
@@ -3770,4 +3791,250 @@ async fn all_over_the_first(through: bool, wants: u64) {
             "{table}{sizes:?} {counts:?}"
         );
     }
+}
+
+// ------------------------------------------------------------ kept streams
+
+/// What a wire was told of keeping, in order.
+fn keeping_told(v: &[WireEvent]) -> Vec<CallEvent> {
+    v.iter()
+        .filter_map(|e| match e {
+            WireEvent::Call {
+                event:
+                    e @ (CallEvent::Keeping { .. }
+                    | CallEvent::KeepingStopped { .. }
+                    | CallEvent::RoomKeeping { .. }),
+                ..
+            } => Some(e.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+impl World {
+    async fn publish_kept(&self, node: usize) -> StreamId {
+        self.nodes[node]
+            .wire
+            .publish_track_kept(
+                CodecMap::new([CodecToken::Opus]).unwrap(),
+                Framing::None,
+                StreamKind::Media,
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Read back what `node` kept of its own `stream`.
+    async fn read_back(&self, node: usize, stream: StreamId) -> (Vec<ReceivedFrame>, u64, u64) {
+        let name = self.nodes[node].name;
+        let reader = Reader::new(
+            room(),
+            stream,
+            PeerRef::new(name),
+            composite(name).public_key(),
+        );
+        let mut frames = Vec::new();
+        let sum = read_kept(&*self.nodes[node].kept, reader, |f| frames.push(f))
+            .await
+            .unwrap();
+        (frames, sum.heads, sum.sealed.unwrap_or(0))
+    }
+}
+
+/// Would catch a node whose kept stream does not come back as the other
+/// member heard it over real links and through the call group's epochs: an
+/// epoch's key that is not the group's, a keeping that stops at an epoch
+/// change, a node that never reads what the room says.
+#[tokio::test(start_paused = true)]
+async fn a_track_kept_through_three_epoch_changes_reads_back_as_it_was_heard() {
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let sa = w.publish_kept(0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut heard = Vec::new();
+    for epoch in 1..=4u64 {
+        if epoch > 1 {
+            w.hub.advance(CALL, None);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        w.talk(0, sa, &format!("e{epoch}"), 4).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let got = drain(&w.nodes[1].wire).await;
+        assert_eq!(texts(&got), series(&format!("e{epoch}"), 0..4));
+        assert!(got.iter().all(|f| f.epoch == epoch), "epoch {epoch}");
+        heard.extend(got);
+    }
+    w.nodes[0].wire.unpublish_track(sa).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let (frames, heads, sealed) = w.read_back(0, sa).await;
+    assert!(frames == heard, "read back as bob heard it, every field");
+    // A head where each of three epochs ended, and the one that seals.
+    assert_eq!((heads, sealed), (4, 16));
+    let held = w.nodes[0].kept.stream(&sa).unwrap();
+    assert_eq!(
+        held.epochs
+            .iter()
+            .map(|(e, x)| (*e, x.0))
+            .collect::<Vec<_>>(),
+        vec![(1, 0), (2, 4), (3, 8), (4, 12)]
+    );
+    assert_eq!(
+        keeping_told(&events(&w.nodes[0].wire).await),
+        vec![
+            CallEvent::RoomKeeping {
+                keeping: RoomKeeping::Allowed
+            },
+            CallEvent::Keeping {
+                stream: sa,
+                on: true
+            },
+        ]
+    );
+    // Bob kept nothing: nobody asked him to.
+    assert!(w.nodes[1].kept.streams().is_empty());
+}
+
+/// Would catch a node that keeps in a room that forbids it: at the start, or
+/// after the room came to forbid it and an epoch began.
+#[tokio::test(start_paused = true)]
+async fn a_room_that_forbids_keeping_is_obeyed_at_the_start_and_from_the_next_epoch() {
+    // Forbidden from the start.
+    let mut w = World::new(&["alice", "bob"]).await;
+    *lock(&w.members.keeping) = Some(RoomKeeping::Forbidden);
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let sa = w.publish_kept(0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.talk(0, sa, "a", 4).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(texts(&drain(&w.nodes[1].wire).await), series("a", 0..4));
+    assert!(w.nodes[0].kept.streams().is_empty());
+    assert_eq!(
+        keeping_told(&events(&w.nodes[0].wire).await),
+        vec![
+            CallEvent::RoomKeeping {
+                keeping: RoomKeeping::Forbidden
+            },
+            CallEvent::KeepingStopped {
+                stream: sa,
+                reason: KEEPING_FORBIDDEN
+            },
+        ]
+    );
+
+    // Allowed at the start; the room comes to forbid it.
+    let mut w = World::new(&["alice", "bob"]).await;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let sa = w.publish_kept(0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.talk(0, sa, "a", 4).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    *lock(&w.members.keeping) = Some(RoomKeeping::Forbidden);
+    w.hub.advance(CALL, None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.talk(0, sa, "b", 4).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        texts(&drain(&w.nodes[1].wire).await),
+        [series("a", 0..4), series("b", 0..4)].concat()
+    );
+    let (frames, heads, _) = w.read_back(0, sa).await;
+    assert_eq!(
+        texts(&frames),
+        series("a", 0..4),
+        "nothing of the epoch after"
+    );
+    assert_eq!(heads, 1, "what was kept ends at a head");
+    assert_eq!(
+        keeping_told(&events(&w.nodes[0].wire).await),
+        vec![
+            CallEvent::RoomKeeping {
+                keeping: RoomKeeping::Allowed
+            },
+            CallEvent::Keeping {
+                stream: sa,
+                on: true
+            },
+            CallEvent::RoomKeeping {
+                keeping: RoomKeeping::Forbidden
+            },
+            CallEvent::KeepingStopped {
+                stream: sa,
+                reason: KEEPING_FORBIDDEN
+            },
+        ]
+    );
+}
+
+/// Would catch a node that keeps where its store could not say what the room
+/// says, and one whose call does not start for it.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_cannot_say_what_the_room_says_keeps_nothing_and_holds_up_nothing() {
+    let mut w = World::new(&["alice", "bob"]).await;
+    *lock(&w.members.keeping) = None;
+    w.connect(0, 1).await;
+    w.join_all().await;
+    let sa = w.publish_kept(0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.talk(0, sa, "a", 4).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(texts(&drain(&w.nodes[1].wire).await), series("a", 0..4));
+    assert!(w.nodes[0].kept.streams().is_empty());
+    assert_eq!(
+        keeping_told(&events(&w.nodes[0].wire).await),
+        vec![
+            CallEvent::RoomKeeping {
+                keeping: RoomKeeping::Unread
+            },
+            CallEvent::KeepingStopped {
+                stream: sa,
+                reason: KEEPING_ROOM_UNREAD
+            },
+        ]
+    );
+    // An epoch at which it still cannot say: nothing changes, and nothing
+    // is counted, because no answer of this call stands.
+    w.hub.advance(CALL, None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(w.nodes[0].wire.count(token::KEEPING_NOT_READ), 0);
+    // The store says it at the next epoch: the host is told, and may ask.
+    *lock(&w.members.keeping) = Some(RoomKeeping::Allowed);
+    w.hub.advance(CALL, None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.nodes[0].wire.keep_track(sa, true).unwrap();
+    w.talk(0, sa, "b", 4).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The store cannot say again: the last answer stands, counted once.
+    *lock(&w.members.keeping) = None;
+    w.hub.advance(CALL, None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(w.nodes[0].wire.count(token::KEEPING_NOT_READ), 1);
+    w.talk(0, sa, "c", 4).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.nodes[0].wire.unpublish_track(sa).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (frames, _, sealed) = w.read_back(0, sa).await;
+    assert_eq!(
+        texts(&frames),
+        [series("b", 0..4), series("c", 0..4)].concat()
+    );
+    assert_eq!(
+        sealed, 12,
+        "the head covers the four that were not kept too"
+    );
+    assert_eq!(
+        keeping_told(&events(&w.nodes[0].wire).await),
+        vec![
+            CallEvent::RoomKeeping {
+                keeping: RoomKeeping::Allowed
+            },
+            CallEvent::Keeping {
+                stream: sa,
+                on: true
+            },
+        ]
+    );
 }

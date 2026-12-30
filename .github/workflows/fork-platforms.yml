@@ -86,7 +86,8 @@ jobs:
       # A measurement, Windows only and in the runner's own copy only: in one of
       # the two suites (with rooms / without) the test process asks Windows for
       # a timer that wakes every millisecond instead of about every 10. The
-      # run's id decides which one, so over many runs each has its turn. A suite
+      # first four runs all had it in the suite without rooms, by the chance of
+      # their ids; so the next four have it in the other one. A suite
       # that has it prints "TIMER raised to 1 ms" before its tests; the small
       # steps never have it.
       - name: a finer timer in one of the two suites (Windows)
@@ -118,11 +119,7 @@ jobs:
               static AT_START: extern "C" fn() = at_start;
           }
           RUST
-          if [ $(( $(printf %s "$GITHUB_RUN_ID" | cksum | cut -d' ' -f1) % 2 )) = 0 ]; then
-            echo TIMER_WITH_ROOMS=1 >> "$GITHUB_ENV"; echo "finer timer: the suite with rooms"
-          else
-            echo TIMER_NO_ROOMS=1 >> "$GITHUB_ENV"; echo "finer timer: the suite without rooms"
-          fi
+          echo TIMER_WITH_ROOMS=1 >> "$GITHUB_ENV"; echo "finer timer: the suite with rooms"
       # Every step runs even when an earlier one failed, so that one run shows
       # all the failures. The job still fails.
       - name: cargo test --lib

@@ -2069,8 +2069,17 @@ impl BlobWireTask {
         self.on_write = f;
     }
 
-    /// Run until shutdown.
+    /// Run until shutdown. When it returns, no job of this wire is left: a
+    /// job asks the store, and one that outlived the wire would still ask it
+    /// after the node was told to stop.
     pub async fn run(mut self) {
+        self.run_until_stopped().await;
+        self.jobs.shutdown().await;
+        // A receiver holds a file open in the store: it ends here too.
+        self.receiving.shutdown().await;
+    }
+
+    async fn run_until_stopped(&mut self) {
         let mut owed_hold = self.owed_hold.clone();
         let mut owed_hold_live = true;
         let held = *owed_hold.borrow_and_update();

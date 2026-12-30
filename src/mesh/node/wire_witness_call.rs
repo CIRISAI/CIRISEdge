@@ -106,6 +106,14 @@ impl RoomMembers for Table {
             .cloned()
             .unwrap_or(MemberVerdict::NotMember))
     }
+
+    /// The rooms of these witnesses name no policy: keeping is allowed.
+    async fn stream_keeping(
+        &self,
+        _room: &crate::call::types::RoomRef,
+    ) -> Result<crate::call::kept::RoomKeeping, PortError> {
+        Ok(crate::call::kept::RoomKeeping::Allowed)
+    }
 }
 
 /// Each node's own Reticulum keys: the stock helper gives every node the same
@@ -453,6 +461,7 @@ async fn cast_tuned(
                 // A fixed seed: the tree controller's choices do not depend on the OS.
                 seed: Some(u64::try_from(i).unwrap() + 1),
                 groups: Some(hub.node(&p.s.me.0)),
+                keeper: None,
             });
         }
         tune(&net, &people, &mut cfg);
