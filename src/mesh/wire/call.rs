@@ -1442,6 +1442,7 @@ impl CallWire {
             }),
             keys: Arc::new(GroupKeys(gate.view.clone())),
             clock: Arc::clone(&cfg.clock),
+            keeper: None,
         };
         let (call, driver) = Call::join(start, ports, seed).map_err(CallWireError::Core)?;
         let driver_task = tokio::spawn(run_driver(driver));

@@ -147,6 +147,8 @@ jobs:
           persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
       - name: cargo test --lib (live file tests, by themselves)
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        env:
+          RUST_BACKTRACE: 1
         run: >-
           cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
           ${{ (github.event_name == 'push' || inputs.show_output) && '--show-output' || '' }}
@@ -174,6 +176,8 @@ jobs:
           persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
       - name: cargo test --lib (no rooms-mls, live file tests, by themselves)
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        env:
+          RUST_BACKTRACE: 1
         run: >-
           cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
           ${{ (github.event_name == 'push' || inputs.show_output) && '--show-output' || '' }}

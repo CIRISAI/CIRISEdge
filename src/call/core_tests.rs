@@ -121,6 +121,10 @@ struct Node {
     counts: BTreeMap<&'static str, u64>,
     capped: bool,
     relay_only_streams: bool,
+    /// What the core handed its keeper, in order.
+    kept: Vec<crate::call::kept::Kept>,
+    /// Every unit the core offered the pacer, as it went out.
+    paced: Vec<Arc<[u8]>>,
 }
 
 /// What the harness does with a media datagram.
@@ -191,6 +195,8 @@ impl Net {
                 counts: BTreeMap::new(),
                 capped: false,
                 relay_only_streams: false,
+                kept: Vec::new(),
+                paced: Vec::new(),
             });
         }
         Self {
@@ -295,6 +301,7 @@ impl Net {
         for o in outs {
             match o {
                 CoreOut::Pace(unit) => {
+                    self.nodes[node].paced.push(Arc::clone(&unit.bytes));
                     let Some(to) = self.dest_of(node, unit.link) else {
                         continue;
                     };
@@ -429,6 +436,7 @@ impl Net {
                 | CoreOut::Reported { .. }
                 | CoreOut::Again { .. } => {}
                 CoreOut::Count(t) => *self.nodes[node].counts.entry(t).or_insert(0) += 1,
+                CoreOut::Keep(k) => self.nodes[node].kept.push(k),
             }
         }
     }
@@ -2423,3 +2431,6 @@ fn a_lost_picture_of_the_base_layer_is_told_at_once() {
     assert_eq!(n.count(1, "call_picture_not_read"), 1);
     assert!(n.nodes[1].frames.is_empty());
 }
+
+#[path = "core_kept_tests.rs"]
+mod kept;
