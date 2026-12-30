@@ -15,6 +15,11 @@ line, not per minor; a minor that changes a vector below amends it in place.
 | Constitution text | CC 1.0-rc17 (namespace manifests vendored at rc15, `ace6b74`) | `docs/RELEASE_NOTES.md` (v44.0.0); `src/cc_namespace.rs:31` |
 | Wire vocabulary | `WIRE_VOCABULARY.md` **v1.0.3** (v44.1.2; `FountainHoldingClaim` retired, rejected at decode, CIRISEdge#959), sha256 `e0ffb58b…` | `src/lib.rs:160-173`; `CIRISConstitution/manifests/WIRE_VOCABULARY.md` |
 
+**What this document does not cover yet.** The 47 line replaced the code that most entries below name
+(`src/transport/`, `src/edge.rs`, the JSON envelope). It has not been written anew for 47, and has to
+be before Edge 48. One part is current: **§4.11** describes what the refactor toward 48 adds, read from
+the fork's `main` on v47.11.0 (Persist v63.9.0, CIRISVerify v27.4.0, leviculum v0.36.0+ciris.5).
+
 **Audience:** federation peers integrating against `ciris-edge`, security
 reviewers, downstream substrate consumers (`CIRISServer`, `CIRISAgent`,
 `CIRISLens`, `CIRISRegistry`).
@@ -1928,6 +1933,133 @@ a publisher learns nothing of whether its packet arrived.
 
 ---
 
+### 4.11 The surface the refactor toward 48 adds — streams, ranks, strangers, kept calls
+
+Written 2026-12-30 from the code of the fork's `main` ([`REFACTOR_48.md`](REFACTOR_48.md)). The witness
+is the test that fails if the mitigation stops holding. The stream seal's construction is a draft: it
+has known answers and was reviewed once, and it is neither ratified in CC 5.3.3.10 nor in a CIRISVerify
+release.
+
+#### AV-60 — Reading, forging or replaying what a stream carries (CC 5.3.3.10, E1 rule 3)
+
+**Attack**: a relay or a recorder reads a file, a message or a picture off a leviculum stream, whose own
+encryption is X25519 alone; or it changes, cuts, repeats or swaps streams; or it tells one end that the
+other refused a stream.
+
+**Mitigation**: everything written into a stream is sealed by Edge with AES-256-GCM under a key of that
+stream's own, made from the link's hybrid keys, the link's id and the stream's number
+(`src/mesh/seal/stream.rs`). The number is leviculum's, the same at both ends and never twice on a link.
+A stream whose first bytes name another number, a record that does not open, a length out of bounds and
+bytes after the last record each close the link. The sender refuses to seal twice under one number,
+whatever it is told, because that would repeat a nonce. leviculum's own stream packets (offsets,
+lengths, refusals and their codes) are sealed under a second key of the same exchange, and the node is
+built so that leviculum carries no stream on a link without it.
+
+**Witness**: `a_stream_crosses_whole_and_the_carrier_sees_only_sealed_bytes`,
+`a_forged_meta_closes_the_link`, `a_forged_record_closes_the_link`,
+`a_meta_sealed_for_another_number_closes_the_link`, `nothing_is_sealed_twice_under_one_number`,
+`no_stream_runs_before_both_layers_have_the_same_key`.
+
+**Residual**: someone on the path sees that there are stream packets, how long they are and when they
+go. A stream can be cut short; whoever reads it must have its own proof of the whole (a file its digest,
+a frame the store's door, a picture its signed chunks), and does. leviculum's seal of its packets is
+AES-256-CBC with HMAC-SHA256 under the link's and Edge's keys together, not AES-256-GCM.
+
+#### AV-61 — A stream before the far end is known, or to an end that does not read it
+
+**Attack**: a stranger opens streams on a link whose handshake is not over, to make the node hold bytes
+or to have something read as a known peer's; or a sender's bytes go into a node that takes streams and
+reads none, and the loss is not noticed.
+
+**Mitigation**: a stream is opened and read only while the link's gate is open: attributed, no promotion
+in flight. One that comes earlier is refused unread. A link has at most 64 streams waiting and 16 read
+at once; one more is refused. A stream is opened only to a peer that has said it reads them; the
+statement has a budget of its own at the request door. What a stream is comes from its sealed first
+bytes alone, and a kind the node does not know is refused.
+
+**Witness**: `no_stream_is_opened_or_read_on_a_link_whose_handshake_is_not_over`,
+`a_full_queue_refuses_the_stream_and_a_long_one_is_not_read_whole`,
+`node_a_stream_of_no_known_kind_is_refused_and_the_link_lives`,
+`node_a_stream_of_frames_with_anything_but_a_bulk_frame_is_refused_and_the_link_lives`.
+
+**Residual**: an attributed peer can say it reads streams and then not read them. It harms only what is
+sent to itself.
+
+#### AV-62 — Learning from the order of things who watches whom
+
+**Attack**: a relay, or another member of a call, learns from ranks or from what is asked which speaker
+a viewer looks at, or which stream is a face and which is a file.
+
+**Mitigation**: the rank of a stream and the mark of a sound are words between the node and its own link
+layer; neither is written into anything that leaves the node. A viewer tells whom it looks at to the one
+end the stream comes from, on the link's sealed channel, and to nobody else.
+
+**Witness**: `node_the_viewers_look_changes_the_rank_the_source_asks_of_the_link`.
+
+**Residual**: the end that passes a stream on to a viewer knows what that viewer looks at; it is a member
+of the call. An observer of a link's packets can still guess from their size and beat that a call is
+running, as before (R-C2).
+
+#### AV-63 — A flood of link requests, or of connections, from strangers
+
+**Attack**: one address asks for links faster than the node can make keys, or fills a server's
+connections, so that nobody else comes in.
+
+**Mitigation**: leviculum asks Edge before it makes a key. The rule answers 64 requests for one address
+(an IPv6 /64 counts as one) and 256 for one interface in ten seconds, and leaves the rest unanswered
+with no key made and nothing sent (`src/mesh/rns/strangers.rs`). It does not look at `hops`, which is
+the sender's own claim. Its table is bounded and is emptied when it fills, so a flood of addresses does
+not keep a newcomer out. A server takes 256 connections from one address. leviculum itself blocks an
+address that floods, for a time.
+
+**Witness**: `a_source_has_its_answers_for_a_window_and_another_source_its_own`,
+`a_full_table_is_emptied_and_the_newcomer_is_answered`,
+`a_tcp_server_keeps_more_than_sixteen_connections_from_one_address`.
+
+**Residual**: a flood from many addresses passes this rule and meets the ones after it (raw links, the
+handshake window, R-C5). Everybody behind one address, and everybody behind a relay that dialled in,
+shares one budget. Behind a proxy on another machine the rule has to be turned off for one address, and
+the proxy has to limit its clients.
+
+#### AV-64 — A row or a file taken for something it is not
+
+**Attack**: a peer answers a request with another row's bytes under the name that was asked for: the row
+that was wanted is booked as arrived, and the other one passes the rule of what a device takes. Or a
+peer asks for a file at a moment when its description cannot be read, and is served without the Kernel's
+gate.
+
+**Mitigation**: a row's bytes are named by the store before anything goes by the name its frame gives
+(`src/mesh/driver.rs`); one that is another statement is refused and never reaches the store. A blob is
+served only after the Kernel's gate said yes for the very row the peer named; where the gate could not
+be asked, the answer is a wait.
+
+**Witness**: `a_row_that_is_not_the_statement_its_frame_names_is_refused`,
+`an_asked_for_id_carries_no_other_row_past_the_rule`,
+`a_blob_is_not_served_on_the_placement_answer_alone`,
+`store_port_live_files_a_chunk_two_files_name_is_judged_for_the_row_asked`.
+
+**Residual**: v47.11.0 and older, as released, have neither check.
+
+#### AV-65 — A call kept without the others' knowing, or changed after it
+
+**Attack**: a member keeps what others said; or somebody changes a kept stream in the store and shows it
+as what was sent.
+
+**Mitigation**: the code keeps a node's own streams and has no way to keep another member's. A room can
+forbid keeping, and a node that cannot read its room's word keeps nothing. A kept unit is the sealed
+unit as it was sent, with its publisher's signature. The publisher signs heads over the stream's log,
+and a head only where the units the store holds give the root that the call computed. Reading back checks
+each unit's place and signature and each head. The keys are wrapped to the publisher alone.
+
+**Witness**: `a_store_that_changed_what_it_holds_does_not_read_back`,
+`a_head_over_other_units_than_the_stored_ones_is_never_signed`,
+`a_room_that_forbids_keeping_refuses_by_name_and_the_stream_goes_on`,
+`a_room_whose_word_could_not_be_read_keeps_nothing_until_it_is`.
+
+**Residual**: anybody in a call can record it with another program (R-C7). A release node keeps nothing
+yet, so none of this has run outside tests. A stream whose publisher stopped in the middle has a head
+over what was kept, and none that says it ended.
+
 ## 5. Mitigation Matrix
 
 Status is at 44.1 (`1175e65`). "Built" means the mitigation is in the code and
@@ -1970,6 +2102,12 @@ checked and this regeneration did not re-derive it.
 | AV-57 | Closing a relay on tier | Tier never closes forwarding; leased graduated levers | Built | `tests/relay_roster_752.rs` |
 | AV-58 | Onion replay / replay memory | Ordered relay acceptance; replay set bounded by #955 | Ordered acceptance built; bound landing in 44.1 | `src/onion/relay.rs` tests |
 | AV-59 | Anonymous Tier identity rule | Tier dormant; no-media built; identity rule not enforced | Dormant; gap (§9 R-7) | — |
+| AV-60 | Reading or forging streams | Edge's own seal for each stream; leviculum's packets under the hybrid key | Built on the fork; the construction is a draft | `src/mesh/streams/tests.rs` |
+| AV-61 | A stream too early, or unread | Open gate only; the peer says it reads; bounded queues | Built on the fork | `src/mesh/streams/tests.rs`, `src/mesh/node/wire_witness_streams.rs` |
+| AV-62 | Who watches whom | Ranks stay at the node; the look is told to one end | Built on the fork | `src/mesh/node/wire_witness_call_pictures.rs` |
+| AV-63 | Floods of link requests | A rule before the key; 256 connections for an address | Built on the fork | `src/mesh/rns/strangers.rs` |
+| AV-64 | A row or file taken for another | The store names the bytes; no serve without the gate | Built on the fork; **not in v47.11.0** | `src/mesh/driver.rs`, `src/mesh/wire/blob/tests.rs` |
+| AV-65 | Kept calls | Own streams only; a room can forbid; signed heads | Built, runs in tests only | `src/call/core_kept_tests.rs`, `src/call/keeper_tests.rs` |
 
 ---
 
@@ -2207,6 +2345,8 @@ This document is regenerated:
   the pins table and any vector that names the old version.
 - **When an acceptance sweep runs**: §9.1 updated with its scope, date and
   verdict, including a NOT MEASURED or a red.
+
+§4.11 and AV-60 to AV-65 added 2026-12-30 for the refactor toward 48; nothing else was read again.
 
 Last regenerated: 2026-11-08, for the 44.x line at v44.1.0 (`1175e65`),
 CIRISEdge#956. Previous baseline: 2026-05-30, v1.0.0 GA.

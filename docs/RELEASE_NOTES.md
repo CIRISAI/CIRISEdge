@@ -1,5 +1,34 @@
 # CIRISEdge Release Notes
 
+# Toward v48.0.0 (not released): files and pictures that do not stand in each other's way
+
+This is work on a fork, on 47.11.0. There is nothing to install yet. [`REFACTOR_48.md`](REFACTOR_48.md) says where it
+stands and what is missing before a release.
+
+**A file beside a call no longer holds the call up.** Files, long messages, pictures and sound each go their own way
+between two devices now, and what is needed first goes first: sound, then the picture you look at, then the other
+pictures, then files. Told that a line takes 8 Mbit/s, a picture beside a large file is there after 38 ms at the
+longest, in the test net.
+
+**The person you look at goes first.** An app can tell Edge whom its user looks at. That person's picture is sent
+ahead of the others. Nobody but the device that sends the picture learns it: no relay, and nobody else in the call.
+
+**A picture that is too late is left out** and the next one comes, in place of a queue that grows.
+
+**Files arrive sooner.** A large file's parts are asked for together, where one part was asked for after the other.
+
+**Strangers cannot keep a node busy with greetings.** A node answers so many link requests from one address and leaves the
+rest, before it spends any work on them. An office or a home with many devices behind one address still comes in: a
+server takes 256 connections from one address, where it was 16. **Who runs a relay behind a proxy on another machine**
+has to turn the limit for one address off and set one in the proxy ([`WEBSOCKET.md`](WEBSOCKET.md)).
+
+**Two faults closed**, one in how a row is taken and one in how a file is given out. 47.11.0 has both.
+
+**Keeping your own part of a call** is built and tested, and waits for the store. A person will be able to keep what
+they said and showed themselves, never what others did, and a room can forbid it.
+
+**Old and new together.** A 47 device and one of these work together, with files and pictures sent as before.
+
 # v47.11.0: one agent on several devices
 
 **Back up the store before the first start.** The store is changed when this version opens it for the first time

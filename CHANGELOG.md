@@ -2,6 +2,68 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased: toward 48.0.0
+
+On the fork `emooreatx/CIRISEdge`, on 47.11.0. The crate still calls itself 47.11.0. What is done, what was measured
+and what is open: [docs/REFACTOR_48.md](docs/REFACTOR_48.md). Between a 47 node and one of these nothing changes: it
+is sent frames and datagrams as before.
+
+### Security
+- **A row is taken only for the statement its bytes are.** A peer could answer with another statement's bytes under
+  the id that was asked for: the store kept them for what they are, and Edge booked the wanted row as arrived and let
+  the other one pass the rule of what a device takes. The store names the bytes now before anything goes by the id.
+  47.11.0 has this fault. Counters: `mesh_row_not_the_statement`, `mesh_row_name_unchecked`.
+- **No blob is served without the Kernel's gate.** Where a file's plan could not be read at that moment, the store's
+  answer on placement alone was enough. It is a wait now, and a chunk of a file with no plan is asked about with the
+  size its row declares. 47.11.0 has this fault. Counter: `mesh_blob_serve_ungated`.
+- **Streams have a seal of their own** (CC 5.3.3.10, E1; the construction is a draft, built from a fork of CIRISVerify
+  until a release has it). Each stream has a key and a count under the link's hybrid keys, bound to leviculum's number
+  of it; leviculum's own stream packets are under a key of the same exchange.
+- **A rule for link requests, before any key is made** (`RnsConfig::link_requests`): 64 answers for one address and 256
+  for one interface in ten seconds. Behind a proxy on another machine set `per_source` to `0`. Counters:
+  `mesh_link_request_over_source`, `mesh_link_request_over_interface`.
+
+### Added
+- **Files and long messages on leviculum's streams.** A file's pieces and a link's rows, envelopes and objects leave the
+  Channel, which leviculum sends ahead of everything, and go last. A node says that it reads streams (`CSTR` on the
+  identity link) and opens one only to a peer that said so. `WireConfig::streams` turns it off.
+- **A picture is a stream**, one for each picture, layer and child, ranked by whom the viewer looks at
+  (`CallWire::look_at_track`). A picture that is late, or that three newer ones have overtaken, is given up at both
+  ends. No relay learns a rank or who watches whom. `CallWire::picture_times` has each picture's time until it was whole.
+- **`WireConfig::uplink_bps`**: what the node's line takes, where the host knows it.
+- **Kept call streams**, for tests and the harness so far: a member keeps its own stream as it was sent, with signed heads
+  over it, and reads it back (`publish_track_kept`, `keep_track`). A room can forbid it. A release node refuses with
+  `call_keeping_no_store` until Persist has doors for a kept stream.
+- `StorePort::statement_id_of` and `StorePort::declared_size`, both with a default.
+
+### Changed
+- **The uplink's rate is set in one place**, `Shared::set_uplink`, and nowhere else. The links' pacers no longer have a
+  lever of their own.
+- **Sound goes ahead at the link** where its pictures are streams.
+- **A file's chunks are asked for together** from a holder that answers on streams, eight at a time. Before, one chunk of
+  a file was on its way at a time. The live test with a 3 MB file over slow devices now passes where it failed.
+- **A store that lists no holder for a file is believed.** Before, the node searched among its peers every two seconds for
+  as long as it knew the row. A 3 MB file in chunks is whole after 17 s in place of 25 s where such a file is beside it.
+- **A want that is quiet while its stream is open is not asked again** at that holder. What the holder wrote comes, or
+  the stream says that it ended. Counter: `blob_pull_quiet_in_stream`.
+- **256 connections for one address** on TCP and WebSocket servers that name no number; it was 16.
+- A wire that is told to stop waits for the store questions it has asked.
+
+### Fixed
+- **A datagram that is only late is not asked for again and again.** On a line that hands datagrams out of order, those
+  repeats used up the share meant for what was lost, and a large picture did not come whole. What may be a sound is
+  asked for after 5 ms, as before.
+- **One lost report no longer stops a large picture for a quarter of a second.** Where everything the sender may have on
+  its way lay under one report and that report was lost, nothing else moved it on. A report that told of a picture is
+  said twice more, after 10 and 30 ms.
+
+### Known, not mended
+- On Windows with an uplink rate set, most pictures come too late with leviculum `ciris.5`
+  ([docs/LEVICULUM_NEEDS.md](docs/LEVICULUM_NEEDS.md), entry 8). Without a rate all come.
+- Between nodes that send pictures as datagrams, on a line that loses one in fifty, a large picture or a sound never comes
+  in 3 to 4 of 100 runs of the test.
+- On machines that are far too busy, a chunk of a file that is on its way can be asked for again. It costs bytes.
+
 ## 47.11.0
 
 **Back up the store before the first start:** persist v63.9.0 changes it at the first open (V318 to V320), and 47.10.1
