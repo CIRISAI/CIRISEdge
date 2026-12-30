@@ -1413,8 +1413,6 @@ impl BlobWire {
         me: PeerRef,
     ) -> (Self, Blobs, BlobWireTask) {
         let (tx, rx) = mpsc::channel(cfg.inbox.max(1));
-        let shed: ShedNotes = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let streams_in: StreamsIn = Arc::new(std::sync::Mutex::new(HashMap::new()));
         // What the puller wants as frames must fit what this inbox can
         // queue: the window is three quarters of it (the rest is control
         // frames). Pieces from streams wait for one of as many places.
@@ -1436,14 +1434,12 @@ impl BlobWire {
             owed_hold: Arc::new(owed_hold_tx),
             events: Arc::new(std::sync::Mutex::new(Some(ev_rx))),
         };
-        let mark_queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let file_came = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let task = BlobWireTask {
             me,
-            shed: Arc::clone(&shed),
-            streams_in: Arc::clone(&streams_in),
-            mark_queued: Arc::clone(&mark_queued),
-            file_came: Arc::clone(&file_came),
+            shed: ShedNotes::default(),
+            streams_in: StreamsIn::default(),
+            mark_queued: Arc::default(),
+            file_came: Arc::default(),
             early_at: None,
             early_since: 0,
             early_taken: 0,
@@ -1506,10 +1502,10 @@ impl BlobWire {
         let wire = Self {
             tx,
             count,
-            shed,
-            streams_in,
-            mark_queued,
-            file_came,
+            shed: Arc::clone(&task.shed),
+            streams_in: Arc::clone(&task.streams_in),
+            mark_queued: Arc::clone(&task.mark_queued),
+            file_came: Arc::clone(&task.file_came),
             stream_room,
         };
         (wire, blobs, task)
@@ -2111,8 +2107,6 @@ impl BlobWireTask {
         (self.count)(t);
     }
 
-    /// Hand the pieces the inbox shed to the puller: a want whose shed piece
-    /// was its stream's last asks for its hole now, not at silence.
     /// The wants a holder has a piece stream open for to this node now.
     fn streams_open(&self) -> Vec<(PeerRef, u32)> {
         let g = self
@@ -2122,6 +2116,8 @@ impl BlobWireTask {
         g.keys().cloned().collect()
     }
 
+    /// Hand the pieces the inbox shed to the puller: a want whose shed piece
+    /// was its stream's last asks for its hole now, not at silence.
     fn take_shed(&mut self) {
         let notes: Vec<((PeerRef, u32), bool)> = {
             let mut g = self
