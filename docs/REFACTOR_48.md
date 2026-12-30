@@ -156,7 +156,9 @@ From Persist's own page of 2026-12-30, 16:05 UTC. Where it and this page differ,
   are asked for. Whether 47.11.0 has to do with that is being measured.
 - **What an older Windows figure is worth:** the line that the call tests simulate waited on Windows' coarse timer
   and was 10 to 14 ms late by itself. That, and no fault of Edge, made pictures and sounds go missing there
-  (14 and 31 of 600 runs; none of 600 with the line alone made precise). Since c21a965b it is precise. Every
+  (14 and 31 of 600 runs; none of 600 with the line alone made precise). Since c21a965b it is precise: 200
+  runs on Windows without a failure, and the latest of a run's pictures after 58 ms in the middle, where it was
+  128. Every
   Windows figure from before it carries that lateness; two commits compared on one machine stand.
 - **Files on v47.11.0:** where the first answer is lost a file is whole after 12 to 15 s; it was 33 to 37 s before.
 - **On Linux, each commit that changed code:** the library suite, clippy with four sets of features, the documentation
