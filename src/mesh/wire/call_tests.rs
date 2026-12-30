@@ -2655,14 +2655,11 @@ async fn what_a_coarse_timer_hands_out_late_is_not_asked_for() {
         // the first second that is what comes late before the far end has
         // seen how late the line is. In the three after it, by the old rule,
         // 77 to 167 datagrams a node; now 2 to 28, once 51: the sounds that
-        // came late, which are asked for at once all the same. Not counted on
-        // Windows: there the machine's own timer is as coarse as the one
-        // modelled here, the two add up to more than an end ever waits
-        // (`ASK_AFTER_MOST_MS`), and what is counted is that and not the rule.
+        // came late, which are asked for at once all the same.
         let known = again(n) - first[n];
         eprintln!("sent again for nothing: {} and then {known}", first[n]);
         assert!(
-            cfg!(windows) || known <= 65,
+            known <= 65,
             "sent again for nothing, the line known: {known} {counts:?}"
         );
     }

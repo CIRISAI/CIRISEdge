@@ -5,7 +5,8 @@
 //! direction, so no draw depends on task order. Delivery comes from a
 //! per-node heap ordered by `(deliver_at, send_index)`, drained by one task
 //! on tokio time; tests that start the clock paused get a run that is
-//! identical for a seed. Datagrams never enter the reliable queue: they can
+//! identical for a seed. On Windows, in a test on real time, a thread drains
+//! it instead: see [`run`]. Datagrams never enter the reliable queue: they can
 //! overtake `Data` and each other, and `Data` order is unchanged.
 //!
 //! What it copies from leviculum, so tests see what the field shows: a
@@ -17,7 +18,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::ops::RangeInclusive;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -184,6 +185,8 @@ impl Ord for Pending {
 pub(super) struct DgNode {
     heap: Mutex<BinaryHeap<Reverse<Pending>>>,
     notify: Notify,
+    /// As `notify`, for a thread ([`hand_out_from_a_thread`]).
+    woken: Condvar,
     stats: Mutex<DatagramStats>,
     tx: mpsc::Sender<Datagram>,
 }
@@ -200,6 +203,7 @@ impl DgNode {
             Arc::new(Self {
                 heap: Mutex::new(BinaryHeap::new()),
                 notify: Notify::new(),
+                woken: Condvar::new(),
                 stats: Mutex::new(DatagramStats::default()),
                 tx,
             }),
@@ -209,6 +213,17 @@ impl DgNode {
 
     pub(super) fn stats(&self) -> DatagramStats {
         *lock(&self.stats)
+    }
+
+    /// There is one more datagram to hand out.
+    fn wake(&self) {
+        self.notify.notify_one();
+        self.woken.notify_one();
+    }
+
+    /// When the next datagram is due, if there is any.
+    fn next_at(&self) -> Option<Instant> {
+        lock(&self.heap).peek().map(|r| r.0.at)
     }
 }
 
@@ -504,16 +519,36 @@ pub(super) fn send(
         st.lost += 1;
     }
     drop(st);
-    rx_node.notify.notify_one();
+    rx_node.wake();
     Ok(seq)
 }
 
 /// The delivery task of one node: wait for the earliest datagram, hand it to
 /// the node's queue through the receive window.
+///
+/// On Windows tokio's timer wakes every 10 to 15 ms. A line that waits on it
+/// hands out one datagram a whole wake-up behind another that was sent after
+/// it, and that is the test's own lateness: a socket hands out what comes
+/// when it comes. Seen as pictures and sounds that were asked for again
+/// though they were on their way, until the share for repeats was used up
+/// and one never came (14 and 31 of 600 runs of
+/// `large_pictures_come_whole_over_a_line_that_loses`; none of 600 with the
+/// line alone made precise). So there a thread waits, which wakes when it
+/// should. Whoever wants a machine that is late sets
+/// [`DatagramModel::wakes_ms`].
+///
+/// Only a runtime of several threads gets the thread: time can be paused in
+/// a runtime of one alone, and a thread does not wait on paused time.
 pub(super) async fn run(shared: Arc<Shared>, node: Arc<DgNode>) {
+    let flavor = tokio::runtime::Handle::current().runtime_flavor();
+    if cfg!(windows) && flavor == tokio::runtime::RuntimeFlavor::MultiThread {
+        let (s, n) = (Arc::downgrade(&shared), Arc::downgrade(&node));
+        std::thread::spawn(move || hand_out_from_a_thread(&s, &n));
+        // The network lives as long as this task, on every system.
+        std::future::pending::<()>().await;
+    }
     loop {
-        let next = lock(&node.heap).peek().map(|r| r.0.at);
-        match next {
+        match node.next_at() {
             None => node.notify.notified().await,
             Some(at) => {
                 tokio::select! {
@@ -522,18 +557,48 @@ pub(super) async fn run(shared: Arc<Shared>, node: Arc<DgNode>) {
                 }
             }
         }
-        let now = Instant::now();
-        loop {
-            let due = {
-                let mut h = lock(&node.heap);
-                match h.peek() {
-                    Some(r) if r.0.at <= now => h.pop().map(|r| r.0),
-                    _ => None,
-                }
-            };
-            let Some(p) = due else { break };
-            deliver(&shared, &node, p);
+        hand_out_due(&shared, &node);
+    }
+}
+
+/// The longest a thread sleeps with a datagram to hand out: one that is due
+/// sooner may come meanwhile.
+const STEP: Duration = Duration::from_micros(500);
+/// How often a thread with nothing to hand out looks whether its network is
+/// still there.
+const LOOKS: Duration = Duration::from_millis(100);
+
+/// [`run`], on a thread of its own: until the node or its network is gone.
+fn hand_out_from_a_thread(shared: &Weak<Shared>, node: &Weak<DgNode>) {
+    while let (Some(s), Some(n)) = (shared.upgrade(), node.upgrade()) {
+        hand_out_due(&s, &n);
+        drop(s);
+        if let Some(at) = n.next_at() {
+            drop(n);
+            let left = at.saturating_duration_since(Instant::now());
+            std::thread::sleep(left.min(STEP));
+        } else {
+            let h = lock(&n.heap);
+            if h.is_empty() {
+                drop(n.woken.wait_timeout(h, LOOKS));
+            }
         }
+    }
+}
+
+/// Hand out all that is due.
+fn hand_out_due(shared: &Shared, node: &DgNode) {
+    let now = Instant::now();
+    loop {
+        let due = {
+            let mut h = lock(&node.heap);
+            match h.peek() {
+                Some(r) if r.0.at <= now => h.pop().map(|r| r.0),
+                _ => None,
+            }
+        };
+        let Some(p) = due else { break };
+        deliver(shared, node, p);
     }
 }
 
