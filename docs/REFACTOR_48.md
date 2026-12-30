@@ -59,6 +59,9 @@ Each part names the commit to read on `main`. The commit messages hold the reaso
   sender's lay under one report and that report was lost, nothing else moved the window. A report that
   told of a picture is said twice more (c422e396). On a line that loses 1 datagram in 50, runs with a large
   picture more than 250 ms late went from 36 to 15 of 600 on Windows and from 16 to 0 of 400 on Linux.
+- **On Windows every serial device was refused as missing**, a plugged-in radio like one that is not there
+  (97e0efb7). Edge asked for a file's details, which a port on Windows does not give. Shown on a machine with
+  a real port, which the driver opens. **47.11.0 still has this.**
 - A row that came after its link was gone was counted as a full stranger limit (fe275d41). 47.11.0 has
   the same fix, under the same name.
 - A wire that was told to stop left its store questions running (34960047).
@@ -144,11 +147,17 @@ From Persist's own page of 2026-12-30, 16:05 UTC. Where it and this page differ,
 - **`store-doors` on v47.11.0, on Linux:** the same, with 2,807 tests of the library suite.
 - **`main` before v47.11.0 (c422e396), on Linux, macOS and Windows:** the whole suite with and without
   rooms, the link tests and the slow file tests. On Windows two tests of the settings for serial and radio
-  devices fail, as on every commit so far. The iOS builds of that commit got no machine.
+  devices fail, as on every commit up to the mend 97e0efb7. The iOS builds of that commit got no machine.
 - **`main` on v47.11.0 (084a807b), on Linux, macOS and Windows:** the same runs, and `ci.yml` with its lints and the
   Android build. On Windows the same two tests fail, and once, in one of two suites, a sound was missing in
-  the test of large pictures (the fault in the table below). macOS passes all. Neither c422e396
-  nor any commit after it has been built for iOS yet, for want of a machine.
+  the test of large pictures. macOS passes all, and both iOS builds are green.
+- **`store-doors` on v47.11.0 (2c4ede4d), on Linux, macOS and Windows:** the same. On Windows the same two
+  fail; on macOS, in one of two suites, a listener had 526 of 540 sounds where a line becomes narrow, and 530
+  are asked for. Whether 47.11.0 has to do with that is being measured.
+- **What an older Windows figure is worth:** the line that the call tests simulate waited on Windows' coarse timer
+  and was 10 to 14 ms late by itself. That, and no fault of Edge, made pictures and sounds go missing there
+  (14 and 31 of 600 runs; none of 600 with the line alone made precise). Since c21a965b it is precise. Every
+  Windows figure from before it carries that lateness; two commits compared on one machine stand.
 - **Files on v47.11.0:** where the first answer is lost a file is whole after 12 to 15 s; it was 33 to 37 s before.
 - **On Linux, each commit that changed code:** the library suite, clippy with four sets of features, the documentation
   build, formatting and the token list, all with warnings as errors.
@@ -173,7 +182,6 @@ numbers are from one machine with both nodes in one process.
 | What | How often | Whose |
 |---|---|---|
 | On Windows, with an uplink rate set, most pictures come too late (59 to 162 of 1,500 whole). A timer there wakes every 10 to 15 ms, and leviculum `ciris.5` keeps less than that ahead. With the timer at 1 ms all come. No rate is set unless the host says one or a call's budget is in force | Every run on Windows | leviculum (entry 8 of the needs) |
-| On Windows, on a line that loses 1 datagram in 50 and carries pictures without streams, a picture or a sound now and then never comes. Where a picture is missing the sender had nearly always refused to send a piece again (37 of the last 38 nodes, and all 96 before): what it may repeat grows with what it has sent, and the first picture of a call has the least to draw on (`Sent::again` in `src/call/parts.rs`). The refusals are measured; that they are the cause is not proven yet. A sound that is missing is mostly another matter | On Windows 103 of 1,800 runs before 47.11.0 and 16 of 600 on it, which is not clear of chance; 0 of 1,600 on Linux | Edge |
 | A file's chunk that was quiet for a while is asked for again although it is on its way, on machines that are far too busy. It costs bytes, not correctness | About 5 times a device, on starved test machines only | Edge; the cause is not found |
 | Where a line has no room for every sound, a listener who has left the speaker's own line for a third member never goes back, and hears about 395 of 750 sounds where one on the speaker's own line hears about 715. 47.11.0 ended the worst of it: runs in which somebody hears a speaker under 300 of 750 times went from 119 to 0 of 200 on equal lines and from 102 to 3 of 200 on unequal ones | 120 to 195 of 2,400 pairs move, on lines far too narrow | The tree's rules, which only the owner changes |
 
@@ -182,7 +190,8 @@ numbers are from one machine with both nodes in one process.
 1. Whether Edge 48.0.0 waits for Persist's new store, or goes out on today's store once the doors and the
    stream seal are released; and whether kept call streams are part of it.
 2. Whether the drafts go to the CIRISVerify and Constitution repositories as branches, or to forks.
-3. Whether the two faults that 47.11.0 still has go to `CIRISAI/CIRISEdge` ahead of the major.
+3. Whether the mends of the three faults that 47.11.0 still has (a row under another's name, a blob without
+   the Kernel's gate, serial devices on Windows) go to `CIRISAI/CIRISEdge` ahead of the major.
 4. Who sets the 1 ms timer on Windows while a call runs: the host's app, Edge behind a setting, or
    nobody.
 5. Where the issue for the kept streams' rulings goes in the Constitution's repository.

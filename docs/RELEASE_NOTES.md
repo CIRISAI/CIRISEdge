@@ -22,7 +22,10 @@ rest, before it spends any work on them. An office or a home with many devices b
 server takes 256 connections from one address, where it was 16. **Who runs a relay behind a proxy on another machine**
 has to turn the limit for one address off and set one in the proxy ([`WEBSOCKET.md`](WEBSOCKET.md)).
 
-**Two faults closed**, one in how a row is taken and one in how a file is given out. 47.11.0 has both.
+**Radios on Windows.** A LoRa radio or another device on a serial port was refused on Windows as if it were not plugged
+in. It is found now. 47.11.0 has this fault. Edge has not been run with a radio on Windows yet, only with a port.
+
+**Two more faults closed**, one in how a row is taken and one in how a file is given out. 47.11.0 has both.
 
 **Keeping your own part of a call** is built and tested, and waits for the store. A person will be able to keep what
 they said and showed themselves, never what others did, and a room can forbid it.
