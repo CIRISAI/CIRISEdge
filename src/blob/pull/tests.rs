@@ -798,6 +798,134 @@ fn a_silent_want_moves_to_another_holder_at_the_first_silence() {
     );
 }
 
+/// Catches a repeat that makes a holder start a stream over while the first
+/// is still coming, which sends the rest of the part twice (seen on starved
+/// machines: every duplicate piece followed a repeat). Four wants are quiet
+/// for a window while the holder's stream for each is open here: none is
+/// asked again, once, and the pull completes with each part asked for once.
+#[test]
+fn a_quiet_want_whose_stream_is_open_is_not_asked_again_at_its_holder() {
+    let mut w = World::new(4, 600, &[(1, Behavior::Silent, 0)]);
+    w.start();
+    w.run();
+    assert_eq!(w.book.live_tags(), 4);
+    let open: Vec<(PeerRef, u32)> = w.live.keys().cloned().collect();
+    assert_eq!(open.len(), 4);
+    w.feed(PullIn::InStream { open: &open });
+    w.advance(10_000);
+    assert_eq!(w.count(PULL_QUIET_IN_STREAM), 4, "each noted");
+    assert_eq!(w.count(PULL_REWANT_SILENCE), 0);
+    assert_eq!(w.asks.len(), 4, "the holder is asked for nothing again");
+    w.advance(10_000);
+    assert_eq!(w.count(PULL_QUIET_IN_STREAM), 4, "once, not every tick");
+    w.release(&peer(1));
+    w.run();
+    assert!(w.complete());
+    w.assert_adopted_exactly_once();
+    let wanted: usize = w
+        .sends
+        .iter()
+        .map(|(_, f)| match f {
+            BlobFrame::Want { wants, .. } => wants.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(wanted, 4, "each part was asked for once");
+}
+
+/// The rule is the want's, not the holder's: of four quiet wants the two
+/// whose stream is open are left, the two with none are asked again.
+#[test]
+fn only_the_wants_whose_stream_is_open_are_left_alone() {
+    let mut w = World::new(4, 600, &[(1, Behavior::Silent, 0)]);
+    w.start();
+    w.run();
+    let mut open: Vec<(PeerRef, u32)> = w.live.keys().cloned().collect();
+    open.sort();
+    open.truncate(2);
+    w.feed(PullIn::InStream { open: &open });
+    w.advance(10_000);
+    assert_eq!(w.count(PULL_QUIET_IN_STREAM), 2);
+    assert_eq!(w.count(PULL_REWANT_SILENCE), 2);
+    // What the wire says next replaces what it said: no stream is open.
+    w.feed(PullIn::InStream { open: &[] });
+    w.advance(30_000);
+    assert_eq!(w.count(PULL_QUIET_IN_STREAM), 2);
+}
+
+/// An open stream does not hold a want at a holder that sends nothing: the
+/// want still moves to another holder at the first silence, and the quiet
+/// holder is not asked again.
+#[test]
+fn a_quiet_want_whose_stream_is_open_still_moves_to_another_holder() {
+    let mut w = World::new(
+        4,
+        600,
+        &[(1, Behavior::Silent, 0), (2, Behavior::Honest, 1)],
+    );
+    w.start();
+    w.run();
+    let open: Vec<(PeerRef, u32)> = w.live.keys().cloned().collect();
+    w.feed(PullIn::InStream { open: &open });
+    w.advance(10_000);
+    assert_eq!(w.count(PULL_SILENCE_SPILL), 4, "each quiet want moved");
+    assert_eq!(w.count(PULL_REWANT_SILENCE), 0);
+    assert!(w.complete(), "the other holder served them");
+    w.assert_adopted_exactly_once();
+    let to_quiet = w.asks.iter().filter(|(p, _, _)| *p == peer(1)).count();
+    assert_eq!(to_quiet, 4, "the quiet holder was asked once for each");
+}
+
+/// A stream held open with nothing on it does not hold a want for good:
+/// after `stream_quiet_waits` quiet waits the holder is asked again, as a
+/// want with no stream is. The holder answers another want meanwhile, so it
+/// is not retired.
+#[test]
+fn a_stream_open_with_nothing_on_it_holds_a_want_for_two_waits_only() {
+    let mut w = World::new(2, 600, &[(1, Behavior::Silent, 0)]);
+    w.start();
+    w.run();
+    let (holder, quiet) = w.held_wants.remove(0);
+    w.release(&peer(1));
+    w.run();
+    w.behavior.insert(peer(1), Behavior::Silent);
+    let open = [(holder, quiet.tag)];
+    w.feed(PullIn::InStream { open: &open });
+    let mut noted = Vec::new();
+    let mut asked = Vec::new();
+    for s in (10..=220).step_by(10) {
+        let before = (w.count(PULL_QUIET_IN_STREAM), w.count(PULL_REWANT_SILENCE));
+        w.advance(10_000);
+        if w.count(PULL_QUIET_IN_STREAM) > before.0 {
+            noted.push(s);
+        }
+        if w.count(PULL_REWANT_SILENCE) > before.1 {
+            asked.push(s);
+        }
+    }
+    assert_eq!(noted, [10, 40], "left alone at the first two waits");
+    assert_eq!(asked, [100, 220], "then asked as a want with no stream is");
+    assert_eq!(w.count(PULL_SILENT_RETIRED), 0);
+}
+
+/// With no wait allowed the rule is off: a quiet want is asked again though
+/// its stream is open.
+#[test]
+fn with_no_wait_allowed_a_quiet_want_in_a_stream_is_asked_again() {
+    let cfg = PullConfig {
+        stream_quiet_waits: 0,
+        ..PullConfig::default()
+    };
+    let mut w = World::with(cfg, 4, 600, &[(1, Behavior::Silent, 0)]);
+    w.start();
+    w.run();
+    let open: Vec<(PeerRef, u32)> = w.live.keys().cloned().collect();
+    w.feed(PullIn::InStream { open: &open });
+    w.advance(10_000);
+    assert_eq!(w.count(PULL_REWANT_SILENCE), 4);
+    assert_eq!(w.count(PULL_QUIET_IN_STREAM), 0);
+}
+
 /// The offsets each want for blob `id` asked from, in order.
 fn want_offsets(w: &World, id: &BlobId) -> Vec<u32> {
     w.asks

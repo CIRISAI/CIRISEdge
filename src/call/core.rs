@@ -3051,7 +3051,10 @@ impl CallCore {
             OwnMeta {
                 binding,
                 wire: wire.clone(),
-                keeping: Keeping::default(),
+                keeping: Keeping {
+                    logged: self.keeper,
+                    ..Keeping::default()
+                },
             },
         );
         self.feed_tree(now_ms, TreeIn::OwnStream { stream }, out);
@@ -3161,6 +3164,9 @@ impl CallCore {
             return;
         };
         let k = &mut meta.keeping;
+        if !k.logged {
+            return;
+        }
         let at = k.log.size();
         k.log.push(&kept::leaf(&u.bytes));
         k.last_epoch = u.epoch;
@@ -3181,10 +3187,12 @@ impl CallCore {
 
     /// Keep `stream` from its next unit on.
     fn keep_on(&mut self, now_ms: u64, stream: StreamId, out: &mut Vec<CoreOut>) {
-        // The room's word first; then whether there is anywhere to keep.
+        // The room's word first; then whether there is anywhere to keep, and
+        // was when the stream began.
+        let logged = self.own.get(&stream).is_some_and(|m| m.keeping.logged);
         let refused = match self.room_keeping {
             RoomKeeping::Forbidden => Some(kept::KEEPING_FORBIDDEN),
-            _ if !self.keeper => Some(kept::KEEPING_NO_STORE),
+            _ if !self.keeper || !logged => Some(kept::KEEPING_NO_STORE),
             room => room.refusal(),
         };
         let Some(meta) = self.own.get_mut(&stream) else {
@@ -3251,7 +3259,9 @@ impl CallCore {
         out.push(CoreOut::Event(CallEvent::KeepingStopped { stream, reason }));
     }
 
-    /// This node has a keeper for its own streams, or has none.
+    /// This node has a keeper for its own streams, or has none. Said before
+    /// a stream is published: a stream that began with no keeper is in no
+    /// log, and is not kept later.
     pub fn set_keeper(&mut self, has: bool) {
         self.keeper = has;
     }

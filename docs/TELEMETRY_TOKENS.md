@@ -50,6 +50,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_pull_joined` | `src/blob/pull.rs` |
 | `blob_pull_miss_demoted` | `src/blob/pull.rs` |
 | `blob_pull_plan_unusable` | `src/blob/pull.rs` |
+| `blob_pull_quiet_in_stream` | `src/blob/pull.rs` |
 | `blob_pull_receipt_retired` | `src/blob/pull.rs` |
 | `blob_pull_resent_piece_dropped` | `src/blob/pull.rs` |
 | `blob_pull_rewant_link_folded` | `src/mesh/wire/blob.rs` |
@@ -423,6 +424,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_blob_refused_unsolicited_blob` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_serve_ungated` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_shed_table_full` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_streams_noted_full` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_taken_down` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_unrouted` | `src/mesh/node.rs` |
 | `mesh_budget_cut` | `src/mesh/path_events.rs` |
@@ -1267,4 +1269,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1258 tokens.
+1260 tokens.

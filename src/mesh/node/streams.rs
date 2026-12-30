@@ -514,6 +514,8 @@ async fn read_pieces(
         stream.refuse(REFUSED_NO_READER);
         return;
     };
+    // Until this stream is over, its want is not asked again at `peer`.
+    let _open = blob.stream_open(&peer, tag);
     let mut at = offset;
     loop {
         match stream.next().await {

@@ -257,6 +257,11 @@ impl Kept {
 /// The keeping of one own stream, as the call core holds it.
 #[derive(Debug, Default)]
 pub(super) struct Keeping {
+    /// Every unit of the stream is a leaf of the log: the node had a keeper
+    /// when the stream began. A node with nowhere to keep hashes nothing,
+    /// and a stream that began so is not kept later, because its first
+    /// units are in no log.
+    pub logged: bool,
     /// The stream's log, from its first unit.
     pub log: Log,
     /// Units go to the keeper.

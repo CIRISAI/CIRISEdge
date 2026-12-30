@@ -51,6 +51,19 @@
 //! retired for the pull (`PullProgressesWhileAnyHonestHolderAnswers`, wrong
 //! variant `timerstrike`: every timeout a strike).
 //!
+//! # A quiet want whose stream is open is not asked again at its holder
+//!
+//! A holder that reads streams answers a want on one, and a repeat of a live
+//! want makes it start over: it asks its store again, reads the bytes again
+//! and opens a new stream at the offset asked. Whatever the first stream had
+//! on its way still arrives, and then arrives again. On a stream that is
+//! open nothing is lost: what the holder wrote comes, or the stream ends and
+//! says so. So a want that is quiet while its holder's stream for it is open
+//! here ([`PullIn::InStream`]) is not asked again at that holder. It still
+//! moves to another holder with room, as any quiet want does, and after
+//! `stream_quiet_waits` such waits it is asked again all the same: a stream
+//! held open with nothing on it does not hold a want for good.
+//!
 //! # A want held at the receive gate moves (CIRISEdge#1153)
 //!
 //! A want goes out only when this node holds the holder's receipt for that
@@ -68,7 +81,7 @@
 //! answer after a change lets every listed holder be asked again for what it
 //! lacked.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -101,6 +114,9 @@ pub const PULL_MISS_DEMOTED: &str = "blob_pull_miss_demoted";
 pub const PULL_SILENT_RETIRED: &str = "blob_pull_silent_retired";
 /// A live tag re-wanted after silence.
 pub const PULL_REWANT_SILENCE: &str = "blob_pull_rewant_silence";
+/// A want was quiet while its holder's stream for it was open here: it was
+/// not asked again at that holder.
+pub const PULL_QUIET_IN_STREAM: &str = "blob_pull_quiet_in_stream";
 /// A duplicate want sent in the endgame.
 pub const PULL_ENDGAME_DUP: &str = "blob_pull_endgame_dup";
 /// A holder not tracked because `max_holders` are.
@@ -206,6 +222,9 @@ pub struct PullConfig {
     pub piece_silence_ms: u64,
     /// A holder is retired after this many windows of silence.
     pub silence_windows: u32,
+    /// A want whose holder's stream is open here is not asked again at that
+    /// holder for this many quiet waits; after them it is.
+    pub stream_quiet_waits: u32,
     /// EWMA weight of the newest round-trip sample.
     pub ewma_alpha: f64,
     /// Chunks per adopt batch.
@@ -247,6 +266,7 @@ impl Default for PullConfig {
             miss_limit: 3,
             piece_silence_ms: 10_000,
             silence_windows: 3,
+            stream_quiet_waits: 2,
             ewma_alpha: 0.3,
             adopt_batch: 16,
             store_run: 16 * 1024,
@@ -377,6 +397,12 @@ pub enum PullIn<'a> {
     StoreChanged,
     /// Time passed.
     Tick,
+    /// The wants whose holder has a stream for them open to this node now,
+    /// each as `(holder, tag)`. It replaces what was said before.
+    InStream {
+        /// The wants.
+        open: &'a [(PeerRef, u32)],
+    },
     /// The wants `tags` to `peer` for `row` are held back at the receive gate,
     /// or being asked about there: that is not silence. Their clocks restart,
     /// so a holder is not retired for a want it was never sent.
@@ -839,6 +865,9 @@ pub struct PullBook {
     queue: VecDeque<RowId>,
     links: HashMap<PeerRef, LinkEntry>,
     tags: HashMap<(PeerRef, u32), TagState>,
+    /// The wants whose holder has a stream for them open here, as the wire
+    /// last said.
+    in_stream: HashSet<(PeerRef, u32)>,
     batches: HashMap<u32, (RowId, Vec<u32>)>,
     next_batch: u32,
     /// The receivers open at the store, one for each want that brought a
@@ -870,6 +899,7 @@ impl PullBook {
             queue: VecDeque::new(),
             links: HashMap::new(),
             tags: HashMap::new(),
+            in_stream: HashSet::new(),
             batches: HashMap::new(),
             next_batch: 0,
             recvs: HashMap::new(),
@@ -1173,6 +1203,9 @@ impl PullBook {
                 self.tell_stuck(out);
                 self.timers(out);
                 self.give_up_slots(out);
+            }
+            PullIn::InStream { open } => {
+                self.in_stream = open.iter().cloned().collect();
             }
             PullIn::Touch { peer, row, tags } => self.touch(&peer, &row, tags),
             PullIn::Held { peer, row, tags } => self.held(&peer, &row, tags),
@@ -3389,37 +3422,71 @@ impl PullBook {
         }
         self.reask_holders(out);
         self.retries_due();
-        // Silence: re-want a quiet tag from the bytes held, at first after one
-        // window and then ever more rarely; retire a holder that has answered
-        // nothing for the whole silence limit.
+        // Silence: a quiet want is asked for again, at first after one window
+        // and then ever more rarely; a holder that has answered nothing for the
+        // whole silence limit is retired.
+        self.ask_quiet_again(out);
         let silence = self.cfg.piece_silence_ms;
+        let limit = u64::from(self.cfg.silence_windows) * silence;
+        let mut retire: Vec<(RowId, PeerRef)> = Vec::new();
+        for (row, p) in &self.pulls {
+            for (peer, h) in &p.holders {
+                if h.in_flight > 0
+                    && !h.demoted()
+                    && h.pending_since
+                        .is_some_and(|t| now.saturating_sub(t) >= limit)
+                {
+                    retire.push((*row, peer.clone()));
+                }
+            }
+        }
+        for (row, peer) in retire {
+            out.push(PullOut::Count(PULL_SILENT_RETIRED));
+            self.demote_soft(&row, &peer, out);
+        }
+    }
+
+    /// Ask again for each want that has been quiet for its wait: at its
+    /// holder from the bytes held, unless that holder's stream for it is
+    /// open here, and at another holder with room under a tag of its own.
+    fn ask_quiet_again(&mut self, out: &mut Vec<PullOut>) {
+        let now = self.now;
         let quiet =
             |t: &TagState| now.saturating_sub(t.sent_ms.max(t.last_ms)) >= self.quiet_limit(t);
         let due = self.tags.iter().filter(|(_, t)| quiet(t));
         let mut keys: Vec<(PeerRef, u32)> = due.map(|(k, _)| k.clone()).collect();
         keys.sort();
         for (peer, tag) in keys {
+            let in_stream = self.in_stream.contains(&(peer.clone(), tag));
             let Some(t) = self.tags.get_mut(&(peer.clone(), tag)) else {
                 continue;
             };
             t.rewants = t.rewants.saturating_add(1);
             t.last_ms = now;
-            // A new stream from the bytes held.
-            t.ended = false;
-            let want = BlobWantEntry {
-                tag,
-                blob_id: t.id,
-                offset: t.got,
-            };
             let (row, seq, id) = (t.row, t.seq, t.id);
-            out.push(PullOut::Count(PULL_REWANT_SILENCE));
-            out.push(PullOut::Send {
-                to: peer,
-                frame: BlobFrame::Want {
-                    row_id: wire_row(&row),
-                    wants: vec![want],
-                },
-            });
+            if in_stream && t.rewants <= self.cfg.stream_quiet_waits {
+                // The holder's stream for this want is open here: what it
+                // wrote arrives, or the stream ends and says so. A repeat
+                // would make the holder start over behind the pieces that
+                // are on their way.
+                out.push(PullOut::Count(PULL_QUIET_IN_STREAM));
+            } else {
+                // A new stream from the bytes held.
+                t.ended = false;
+                let want = BlobWantEntry {
+                    tag,
+                    blob_id: t.id,
+                    offset: t.got,
+                };
+                out.push(PullOut::Count(PULL_REWANT_SILENCE));
+                out.push(PullOut::Send {
+                    to: peer,
+                    frame: BlobFrame::Want {
+                        row_id: wire_row(&row),
+                        wants: vec![want],
+                    },
+                });
+            }
             // The want also moves to another holder with room, under its own
             // tag (CIRISEdge#1072): the first chunk to verify wins and the
             // other tag is cancelled, as in the endgame. With no other holder
@@ -3450,23 +3517,6 @@ impl PullBook {
                     });
                 }
             }
-        }
-        let limit = u64::from(self.cfg.silence_windows) * silence;
-        let mut retire: Vec<(RowId, PeerRef)> = Vec::new();
-        for (row, p) in &self.pulls {
-            for (peer, h) in &p.holders {
-                if h.in_flight > 0
-                    && !h.demoted()
-                    && h.pending_since
-                        .is_some_and(|t| now.saturating_sub(t) >= limit)
-                {
-                    retire.push((*row, peer.clone()));
-                }
-            }
-        }
-        for (row, peer) in retire {
-            out.push(PullOut::Count(PULL_SILENT_RETIRED));
-            self.demote_soft(&row, &peer, out);
         }
     }
 }
