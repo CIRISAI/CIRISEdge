@@ -2109,18 +2109,18 @@ impl CallWire {
                 }
             }
         }
-        if turn.let_in.is_empty()
-            && turn.reach.is_none()
-            && turn.look.is_empty()
-            && !turn.epoch_began
-        {
+        if turn.epoch_began {
+            // In a task of its own: nobody who waits to be let in, and no
+            // key that waits to be handed on, waits for what the store says
+            // of keeping.
+            let (wire, room, run) = (self.clone(), room.clone(), turn.run);
+            tokio::spawn(async move { wire.read_keeping(run, &room).await });
+        }
+        if turn.let_in.is_empty() && turn.reach.is_none() && turn.look.is_empty() {
             return;
         }
         let wire = self.clone();
         tokio::spawn(async move {
-            if turn.epoch_began {
-                wire.read_keeping(turn.run, &room).await;
-            }
             if let Some(r) = turn.reach {
                 groups.reach(&room, call, r).await;
             }
