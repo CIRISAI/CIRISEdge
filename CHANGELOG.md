@@ -53,6 +53,10 @@ is sent frames and datagrams as before.
 - **On Windows a serial device that is there is found.** RNode, serial, KISS and AX.25 KISS interfaces were all refused
   there with `link_interface_device_missing`: Edge asked for a file's details, which a port does not give. It asks for the
   name that the driver opens now, and a port that somebody else holds open counts as there. 47.11.0 has this fault.
+- **A request whose answer was lost on the way is not run a second time.** The node remembers its answers for that, but
+  only four for owner rows, for all who ask together. Where some people add each other at once, an answer was forgotten
+  before its asker had it; the repeat ran again and the asker's next request was refused for 0.4 s. It remembers 16 at
+  least, and of these the one who asks most loses their oldest. 47.11.0 has this fault.
 - **A datagram that is only late is not asked for again and again.** On a line that hands datagrams out of order, those
   repeats used up the share meant for what was lost, and a large picture did not come whole. What may be a sound is
   asked for after 5 ms, as before.
