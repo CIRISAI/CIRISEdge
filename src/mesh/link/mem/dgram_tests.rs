@@ -1,5 +1,5 @@
-//! Tests of datagrams on the in-memory network. All run on paused tokio time,
-//! so a run is identical for a seed.
+//! Tests of datagrams on the in-memory network. All but the last run on paused
+//! tokio time, so a run is identical for a seed.
 
 use std::time::Duration;
 
@@ -316,4 +316,40 @@ async fn a_closed_link_refuses_datagrams_and_the_path_is_unknown() {
     assert!(w.a.take_datagrams().is_some());
     assert!(w.a.take_datagrams().is_none(), "taken once");
     assert_eq!(w.a.egress_age_ms(), None);
+}
+
+/// On real time a datagram is handed out when it is due, whatever timer the
+/// machine has. Would catch: a line that waits on tokio's timer on Windows,
+/// which wakes every 10 to 15 ms, for then what a call makes of a line's
+/// losses is measured with the test's own lateness in it.
+///
+/// Three goes, and one is enough: a machine that is busy with other tests is
+/// late now and then, a coarse timer every time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_real_time_a_datagram_is_handed_out_when_it_is_due() {
+    const TAKES_MS: u64 = 3;
+    let mut w = world(1).await;
+    let model = DatagramModel {
+        delay_ms: TAKES_MS..=TAKES_MS,
+        ..DatagramModel::default()
+    };
+    w.net.set_datagram_model(A, B, model);
+    let mut db = w.db.take().unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let mut late = Vec::new();
+        for _ in 0..41 {
+            let sent = std::time::Instant::now();
+            w.a.try_send_datagram(w.la, &[7; 100]).unwrap();
+            db.recv().await.unwrap();
+            let due = Duration::from_millis(TAKES_MS);
+            late.push(sent.elapsed().saturating_sub(due));
+        }
+        late.sort_unstable();
+        seen.push(late[late.len() / 2]);
+        if seen.last().is_some_and(|ms| *ms < Duration::from_millis(4)) {
+            return;
+        }
+    }
+    panic!("handed out so late in the middle of 41, three times: {seen:?}");
 }
