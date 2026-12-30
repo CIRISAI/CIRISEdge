@@ -1,7 +1,9 @@
-# Edge 47.0.0: replication counters for operators
+# Edge: counters for operators
 
-The per-link and per-peer counter tokens of replication and the accord set, read from the code
-at `ae8f53ac`. Every token here is a name the code books; nothing is added for this page.
+First the per-link and per-peer counters of replication and the accord set, read from the code
+at `ae8f53ac` (47.0.0). Then the ones for streams, files, a call's pictures and strangers, read from
+the refactor's `main` on 47.11.0. Every token here is a name the code books; nothing is added for this
+page.
 
 ## Where to read them
 
@@ -110,6 +112,110 @@ at `ae8f53ac`. Every token here is a name the code books; nothing is added for t
 | `mesh_stranger_rows_full` | `src/mesh/strangers.rs` | Count: a stranger's row was put back because the limit on strangers' rows is reached. Not a refusal: the peer offers it again. Rising all day on a node in normal use, the limit is set too low. |
 | `mesh_stranger_rows_link_gone` | `src/mesh/strangers.rs` | Count: a stranger's row came to the limit on strangers' rows after its link was gone, for example a duplicate link closed while its first rows were still on their way to the store. It is put back and the peer offers it again on the link that is left. It says nothing about the limit. |
 | `mesh_stranger_rows_over` | `src/mesh/strangers.rs` | Count: a stranger's row was taken although the limit on strangers' rows is reached: it takes something out of what this node holds, or a trusted key names it. It fills the limit further. |
+
+## Streams, files, pictures and strangers
+
+The counters that came with the refactor onto leviculum 0.36 ([`REFACTOR_48.md`](REFACTOR_48.md)).
+They are read as the ones above are.
+
+### What to look at first
+
+| You see | It means |
+|---|---|
+| `mesh_streams_peer_reads_none` rising | Peers of 47.x are linked. They are sent frames and datagrams, as before. No fault |
+| `blob_wire_piece_framed` beside `blob_wire_stream_piece_out` | Some of a file's pieces go as frames: the link is shaped, or the peer reads no streams. No fault |
+| `blob_pull_quiet_in_stream` rising | Holders are slow to send what they have begun. The node waits for them and does not ask twice |
+| `call_picture_out_slow`, `call_picture_out_late` | A child's line does not carry the pictures it is sent. The encoder is told to send less; if it stays, that member has too little room |
+| `call_picture_in_lost` rising while `call_picture_in_whole` stands | Pictures begin and do not end. On Windows with an uplink rate set, see entry 8 of [`LEVICULUM_NEEDS.md`](LEVICULUM_NEEDS.md) |
+| `mesh_link_request_over_source` rising at a relay | One address asks for more links than 64 in ten seconds. Behind a proxy on another machine that is everybody: set `RnsConfig::link_requests` with `per_source` at `0` |
+| `mesh_row_not_the_statement` above zero | A peer sent a row under the name of another one. Nothing was kept. A peer in order never does this |
+| `mesh_blob_serve_ungated` above zero | The store said yes to a peer for a blob whose file it could not read. Nothing was served |
+| `seal_stream_open_failed`, `seal_stream_number_mismatch` above zero | A stream was forged or damaged on its way. The link was closed |
+
+### Streams of a link
+
+| Token | Defined in | What it counts |
+|---|---|---|
+| `mesh_streams_peer_reads` | `src/mesh/node/streams.rs` | A peer said for the first time that it reads streams. |
+| `mesh_streams_peer_reads_none` | `src/mesh/node/streams.rs` | A peer knows no such word: it is sent frames. |
+| `mesh_streams_probe_failed` | `src/mesh/node/streams.rs` | A statement got no usable answer. It is sent again, at most five times on a link. |
+| `mesh_streams_statement_key_pending` | `src/mesh/node/streams.rs` | A peer's statement came while its last one was being answered. A wait, no refusal. |
+| `mesh_request_streams_rate_key`, `_rate_link`, `_pending_full`, `_key_pending` | `src/mesh/request.rs` | The request door put a statement off: more than 16 for a key or 8 for a link in a window, more than 64 pending, or one pending for the key. |
+| `mesh_stream_in_not_ready` | `src/mesh/streams.rs` | A stream came on a link whose handshake is not over, or across a promotion. Refused unread; the link lives. |
+| `mesh_stream_in_shed` | `src/mesh/streams.rs` | A stream was refused because its link has 64 waiting. |
+| `mesh_stream_in_no_reader` | `src/mesh/streams.rs` | A stream came for a link whose reader is gone. |
+| `mesh_stream_unknown_kind` | `src/mesh/node/streams.rs` | A stream says it is something this node does not read. Refused; the link lives. |
+| `mesh_peer_stream_key_refused` | `src/mesh/peer.rs` | leviculum would not take the link's stream key. The link is closed. |
+| `seal_stream_*` | `src/mesh/seal/stream.rs` | A stream did not open, or this node would have sealed one wrongly. The name says why. A stream that does not open closes its link; one that was cut short or is under the keys from before a promotion is only dropped. |
+| `mesh_uplink_rate_set` | `src/mesh/node.rs` | leviculum was given a rate for the uplink. |
+
+### A link's bulk frames on a stream
+
+| Token | Defined in | What it counts |
+|---|---|---|
+| `mesh_stream_frames_opened`, `mesh_stream_frames_idle_end` | `src/mesh/streams/frames.rs` | A stream for frames was opened; one ended after 30 s without a frame. |
+| `mesh_stream_frame_out`, `mesh_stream_frame_in` | `src/mesh/streams/frames.rs` | A frame was handed to a stream; one was read from a stream. |
+| `mesh_stream_frame_alone` | `src/mesh/streams/frames.rs` | A frame over 64 KiB went on a stream of its own. |
+| `mesh_stream_frames_full` | `src/mesh/streams/frames.rs` | A frame was not taken: 64 wait for the link's stream already. |
+| `mesh_stream_frame_lost` | `src/mesh/streams/frames.rs` | A stream failed with this frame in it, or no stream could be opened. What the frame carried is asked for again. |
+| `mesh_stream_frame_kind`, `mesh_stream_frame_length`, `mesh_stream_frame_cut` | `src/mesh/node/streams.rs`, `src/mesh/streams/frames.rs` | A stream of frames held something else, a frame of an impossible length, or ended inside a frame. |
+
+### Files
+
+| Token | Defined in | What it counts |
+|---|---|---|
+| `blob_wire_stream_opened` | `src/mesh/wire/blob.rs` | A stream was opened for a part's pieces. |
+| `blob_wire_stream_piece_out`, `blob_wire_stream_piece_in` | `src/mesh/wire/blob.rs` | A piece was handed to a stream; one arrived on a stream. |
+| `blob_wire_piece_framed` | `src/mesh/wire/blob.rs` | A piece went as a frame: its link is shaped, or its peer reads no streams. |
+| `blob_wire_stream_queue_full`, `blob_wire_stream_idle_end` | `src/mesh/wire/blob.rs` | A piece found no room at its stream's writer; a writer ended for want of pieces. |
+| `mesh_stream_pieces_past_end` | `src/mesh/node/streams.rs` | A stream ran past the end of its part. |
+| `blob_pull_quiet_in_stream` | `src/blob/pull.rs` | A want was quiet while its holder's stream for it is open here: it was not asked again at that holder. |
+| `mesh_blob_streams_noted_full` | `src/mesh/wire/blob.rs` | A piece stream opened with no room to note it. It is read as any other. |
+| `blob_wire_holders_none` | `src/mesh/wire/blob.rs` | The store lists nobody who holds a file. Nobody is asked, and the pull waits for the store. |
+| `mesh_blob_serve_ungated` | `src/mesh/wire/blob.rs` | The store would have served a blob that the Kernel's gate was not asked about. Read as a wait. |
+
+### A call's pictures and sound
+
+| Token | Defined in | What it counts |
+|---|---|---|
+| `call_picture_out_opened`, `call_picture_out_whole` | `src/mesh/wire/call_pictures.rs` | A picture's stream was opened; the far end has the picture whole. |
+| `call_picture_out_given_up` | `src/mesh/wire/call_pictures.rs` | A picture was given up on its way out, for any reason. The next three say which. |
+| `call_picture_out_slow`, `call_picture_out_late`, `call_picture_out_source` | `src/mesh/wire/call_pictures.rs` | Three newer pictures of its layer came; it was not whole by its deadline; its source gave it up or went away. |
+| `call_picture_out_full` | `src/mesh/wire/call_pictures.rs` | 64 pictures are under way to this child already. |
+| `call_picture_chunk_out`, `call_picture_chunk_not_taken` | `src/call/api.rs` | A chunk was handed to a picture's stream; one was not taken. |
+| `call_picture_chunk_after_end` | `src/mesh/wire/call_pictures.rs` | A chunk of a picture that was given up before. Left out. |
+| `call_picture_in_whole`, `call_picture_in_lost` | `src/mesh/wire/call_pictures.rs` | A picture arrived whole; a stream ended before its picture was whole. |
+| `call_picture_in_full`, `call_picture_in_other`, `call_picture_in_no_call` | `src/mesh/wire/call_pictures.rs` | A picture's stream was refused: the link reads 128 already; it names no picture or holds a chunk of another; no call runs on its link. |
+| `call_picture_lost` | `src/call/core.rs` | The call was told of a picture that was not whole. For one of the base layer a new full picture is asked for. |
+| `call_picture_not_read` | `src/call/core.rs` | A picture came as a stream though this end never said it reads them so. |
+| `call_input_shed_unit` | `src/call/api.rs` | A chunk from a stream found the call's queue full. |
+| `call_sound_first` | `src/call/api.rs` | A sound was handed to leviculum as sound, ahead of pictures. |
+| `call_looks_full` | `src/call/core.rs` | More streams were looked at than a call notes. |
+
+### Keeping an own stream of a call
+
+A release node has no store for a kept stream yet and refuses every wish to keep one with
+`call_keeping_no_store`.
+
+| Token | Defined in | What it says |
+|---|---|---|
+| `call_keeping_no_store` | `src/call/kept.rs` | This node has nowhere to keep a stream. |
+| `call_keeping_forbidden` | `src/call/kept.rs` | The room forbids keeping. |
+| `call_keeping_room_unread` | `src/call/kept.rs` | The node could not read what the room says, so it keeps nothing. The call goes on. |
+| `call_keeping_not_read_again` | `src/mesh/wire/call.rs` | The room could not be read again as an epoch began. The last answer stands. |
+| `call_keeping_fell_behind` | `src/call/kept.rs` | The keeper was too slow. What it holds ends at a head. |
+| `call_keeping_key_not_held`, `call_keeping_store_failed`, `call_keeping_sign_failed` | `src/call/kept.rs`, `src/call/keeper.rs` | The epoch's key is not held; the store did not take what the keeper gave it; the member's key did not sign a head. |
+| `call_keeping_out_of_step` | `src/call/keeper.rs` | A unit came out of its place, or a head covers other units than the stored ones. No head is signed. |
+| `call_kept_read_*` | `src/call/replay.rs` | A kept stream does not read back. The name says what does not fit. |
+
+### Strangers and rows
+
+| Token | Defined in | What it counts |
+|---|---|---|
+| `mesh_link_request_over_source` | `src/mesh/node.rs` | A link request was not answered: its address (an IPv6 /64 counts as one) had its share for the window. No key was made. |
+| `mesh_link_request_over_interface` | `src/mesh/node.rs` | The same for a request that has no address, comes from this machine, or came over a connection this node dialled. |
+| `mesh_row_not_the_statement` | `src/mesh/driver.rs` | A row whose bytes are another statement than its frame says. Refused before the store. |
+| `mesh_row_name_unchecked` | `src/mesh/driver.rs` | The store could not name a row's bytes. The row went to the store as one nobody asked for. |
 
 The full set of tokens the library books (link bring-up, the request door, the mailbox, calls,
 the blob plane, shaping) is larger; each is a `TOKEN_*` constant or a literal beside the code

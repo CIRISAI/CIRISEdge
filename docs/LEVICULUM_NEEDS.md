@@ -7,7 +7,8 @@ where a gap had no clean answer, Edge does less.
 
 ## Where it stands on `0.36.0+ciris.5`
 
-leviculum has answered all seven entries, and Edge uses all seven answers.
+leviculum has answered the first seven entries, and Edge uses all seven answers. **Entry 8 is new and
+open:** on Windows, pictures come too late while a rate is set.
 
 | entry | leviculum has | Edge |
 |---|---|---|
@@ -18,11 +19,12 @@ leviculum has answered all seven entries, and Edge uses all seven answers.
 | 5. The limit for one source, in the builder | `max_connections_per_source` | used, for TCP and WebSocket servers alike. TCP servers are built by leviculum's helpers again |
 | 6. The priority while a write waits | `priority_handle()` | used. A picture's rank moves while its write waits |
 | 7. A file on the pictures' link, under a rate | one short queue for all sessions of a node | nothing to do. Measured again below |
+| 8. A rate on a system whose timer wakes late | **open** | nothing is built around it. No rate is set unless the host says one or a call's budget is in force |
 
 What leviculum has besides, and what Edge does with it:
 
 - **Limits for what a neighbour sends, and the block of an address that floods** are on without a
-  word from Edge. Edge counts `NodeEvent::PeerBlocked` (`LayerCounters::peer_blocked`) and reads no
+  word from Edge. Edge counts `NodeEvent::PeerBlocked` (`LayerCounters::address_blocked`) and reads no
   address from it. A WebSocket or TCP server behind a proxy on another machine needs
   `max_per_source: Some(0)`, as before; with it nothing is blocked for what comes through it.
 - **`block_address`, `block_identity`, `vouch_for_link`, `vouch_for_address`** are not called. Whom
@@ -172,6 +174,41 @@ nothing up that is written after it. leviculum's bench has the case.
 **Edge now.** Nothing to do, and nothing was built around it. Measured again on `ciris.5` (below):
 with the file on the same link, half of the pictures arrive within 27 ms and the longest takes
 38 ms, as with the file on another link.
+
+## 8. A rate on a system whose timer wakes late
+
+**Missing.** With a rate set, a node on Windows sends far less than the rate. A program there is woken
+by a timer every 10 to 15 ms unless some program has asked the system for a finer one: 200 sleeps of
+1 ms take 1.8 to 2.4 seconds. leviculum paces its packets by such a timer.
+
+**Why.** Edge gives leviculum a rate whenever the host told it its uplink, or a call's budget is in
+force. Pictures then come too late to be shown.
+
+**Measured** in the fork's CI with the test at the end of this page (pictures of 20 kB, 25 a second,
+4 Mbit/s, told that the uplink takes 8):
+
+| | pictures whole of 1500 | longest |
+|---|---|---|
+| Windows, `ciris.3` | 1495 to 1500 | 25 to 111 ms |
+| Windows, `ciris.5` | 59 to 162 | 817 ms, the age at which one is given up |
+| Windows, `ciris.5`, the timer set to 1 ms for the test | 1500 | |
+| Windows, no rate, either version | all | |
+| Linux and macOS, `ciris.5` | 1500 | 38 ms on Linux |
+
+Sound is whole in every case. On `ciris.5` about 3.2 of the 8 Mbit/s are handed out, which is about two
+packets for each wake-up.
+
+**What Edge read in leviculum's source** (read, not shown by a trace): `ciris.3` let 10 ms of the rate
+go at once. `ciris.5` lets 1 ms go at once after a silence (`BURST_IDLE`) and keeps at most 2.5 ms of a
+stream's bytes in the node's queue (`AT_HOME`). A timer that wakes after 10 to 15 ms finds no more than
+that to send.
+
+**What Edge needs.** That a rate holds on average where the timer wakes late: what was missed while
+asleep may go at the next wake-up, up to some bound, and enough waits at the node for that. Or a word
+from the host, or a look at the clock, that tells leviculum how late its timer wakes.
+
+**Edge now.** Nothing. Edge does not ask the system for a finer timer: that is a setting of the whole
+machine and costs battery, so it is the host's to decide.
 
 ## What Edge measured
 

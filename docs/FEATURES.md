@@ -67,6 +67,30 @@ v0.34.0+ciris.7). The section "What 47.5.0 changes" was checked against the 47.5
 tests on 2026-12-18. The sections after it were read at 47.0.1 (`8cd839c2`) and are kept for
 what did not change; where they and the 47.5.0 section disagree, the 47.5.0 section holds.
 
+## What the refactor toward 48 adds
+
+On the fork's `main`, on 47.11.0, and in no release. [`REFACTOR_48.md`](REFACTOR_48.md) says why each is
+there, what was measured and what is open. These rows are not in the count of "Status at a glance".
+
+| # | Feature | State | Module | Witness |
+|---|---|---|---|---|
+| R.1 | Sealed streams of a link: a key and a count for each, bound to leviculum's number of it, and leviculum's stream packets under a key of the link's hybrid exchange | DRIVEN | `src/mesh/streams.rs`, `src/mesh/seal/stream.rs` | `a_stream_crosses_whole_and_the_carrier_sees_only_sealed_bytes`, `a_meta_sealed_for_another_number_closes_the_link` |
+| R.2 | A node says that it reads streams, and one is opened only to a peer that said so; none on a link whose handshake is not over, none on a shaped link | DRIVEN | `src/mesh/node/streams.rs` | `node_a_peer_that_reads_no_streams_is_sent_frames_and_no_stream`, `no_stream_is_opened_or_read_on_a_link_whose_handshake_is_not_over` |
+| R.3 | A file's pieces on streams of the last rank, and a file's chunks asked for together from a holder that answers so | DRIVEN when configured | `src/mesh/wire/blob.rs`, `src/blob/pull.rs` | `node_a_file_crosses_on_streams_between_two_nodes_that_read_them`, `node_the_chunks_of_a_file_are_asked_for_together_from_a_holder_that_writes_streams` |
+| R.4 | A link's rows, envelopes and objects on a stream, in order; one over 64 KiB on a stream of its own | DRIVEN | `src/mesh/streams/frames.rs` | `node_rows_cross_on_the_links_stream_of_frames_between_two_nodes_that_read_streams` |
+| R.5 | The uplink's rate set in one place, from what the host was told (`WireConfig::uplink_bps`) or from the pacer's budget | DRIVEN | `src/mesh/node.rs` | `node_told_its_uplink_gives_the_layer_that_less_five_in_a_hundred_and_nothing_else` |
+| R.6 | A picture as a stream, one for each picture, layer and child, given up at both ends when it is late | DRIVEN when configured | `src/mesh/wire/call_pictures.rs`, `src/call/picture.rs` | `node_pictures_cross_as_streams_whole_and_the_time_of_each_is_kept`, `node_the_one_between_passes_pictures_on_as_streams_of_its_own` |
+| R.7 | Pictures ranked by whom the viewer looks at (`CallWire::look_at_track`); no relay learns it | DRIVEN, host-driven | `src/call/core.rs`, `src/call/wire.rs` | `node_the_viewers_look_changes_the_rank_the_source_asks_of_the_link` |
+| R.8 | Sound goes ahead at the link where its pictures are streams | DRIVEN when configured | `src/call/api.rs`, `src/mesh/rns.rs` | `node_sound_goes_ahead_at_the_link_only_where_pictures_go_as_streams` |
+| R.9 | A rule for link requests before any key is made (`RnsConfig::link_requests`) | DRIVEN | `src/mesh/rns/strangers.rs` | `a_source_has_its_answers_for_a_window_and_another_source_its_own`, `a_connection_this_node_dialled_counts_for_itself` |
+| R.10 | 256 connections for one address on TCP and WebSocket servers | DRIVEN | `src/mesh/rns/iface.rs` | `a_tcp_server_keeps_more_than_sixteen_connections_from_one_address` |
+| R.11 | A row is taken only under the statement id its bytes have | DRIVEN | `src/mesh/driver.rs` | `a_row_that_is_not_the_statement_its_frame_names_is_refused` |
+| R.12 | No blob is served unless the Kernel's gate was asked | DRIVEN when configured | `src/mesh/wire/blob.rs` | `a_blob_is_not_served_on_the_placement_answer_alone`, `a_chunk_of_a_file_with_no_plan_is_asked_about_at_the_gate` |
+| R.13 | An own stream of a call kept as it was sent, with signed heads, and read back; a room can forbid it | BUILT | `src/call/kept.rs`, `src/call/keeper.rs`, `src/call/replay.rs` | `a_kept_call_reads_back_bit_for_bit_as_the_viewer_got_it`, `node_pictures_kept_cross_the_real_layer_whole_and_read_back` |
+
+R.13 runs in tests and in `mesh-harness` builds, over a store in memory. In a release build a wish to keep is
+refused by name (`call_keeping_no_store`), because Persist has no doors for a kept stream yet.
+
 ## What 47.5.0 changes
 
 Tested: the library suite on the 47.5.0 tree passes except the named reds below; Server's call

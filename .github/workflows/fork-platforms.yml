@@ -3,8 +3,9 @@ name: fork platforms
 # Fork only: ci.yml's Linux `test` job, on Windows and macOS, and on Linux with
 # every step run even after a failure. The feature sets and the list of tests
 # that run alone are ci.yml's; keep them the same.
-# One thing differs: the twelve live file tests have a step of their own, since
-# they wait for one another and would hold the other tests' threads meanwhile.
+# One thing differs: the twelve live file tests have a step of their own in both
+# feature sets (ci.yml runs them with the link tests, with rooms-mls only). The
+# crate under test is built at opt-level 1, as in ci.yml.
 #
 # A manual run can test another commit, and on one system only.
 on:
@@ -76,17 +77,12 @@ jobs:
         with:
           key: test
           cache-on-failure: true
-      # In the runner's own copy only: two tests that fail once in some 150 and
-      # 400 runs say both nodes' counters when they do. What they check stays
-      # the same. A commit without those lines is tested as it is.
+      # In the runner's own copy only: a test that fails once in some 150 runs
+      # says both nodes' counters when it does. What it checks stays the same. A
+      # commit without that line is tested as it is.
       - name: a rare failure says more
         run: |
           perl -pi -e 's/"b was not told"\)/"b was not told; a: {:?}; b: {:?}", t.ma.metrics_totals(), t.mb.metrics_totals())/' src/mesh/rns_witness.rs
-          perl -pi -e '
-            s/eventually\(("[ab] holds [ab].s accord set"), \|\|/eventually_dumping($1, &[&ma, &mb], &[&a, &b], ||/
-              if /async fn node_a_forced_crossing_sends_the_accord_set/ .. /^}/;
-            s/meshes\.iter\(\)\.map\(\|m\| m\.metrics_totals\(\)\)/meshes.iter().map(|m| (m.peers().len(), m.metrics_totals()))/;
-          ' src/mesh/node/tests.rs
           git diff --stat; git diff -U0
       # A measurement, Windows only and in the runner's own copy only: in one of
       # the two suites (with rooms / without) the test process asks Windows for
@@ -135,28 +131,30 @@ jobs:
         env:
           TIMER_1MS: ${{ env.TIMER_WITH_ROOMS }}
         run: >-
-          cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
+          cargo test --config 'profile.dev.package.ciris-edge.opt-level=1' --lib --features "transport-reticulum mesh-harness test-anchor" --
           ${{ (github.event_name == 'push' || inputs.show_output) && '--show-output' || '' }}
           --skip node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
           --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
           --skip persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+          --skip node_an_agent_keeps_the_same_in_both_places_it_runs_in
           --skip live_receipt_tests::
       - name: cargo test --lib (real-node link tests, alone)
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: >-
-          cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
+          cargo test --config 'profile.dev.package.ciris-edge.opt-level=1' --lib --features "transport-reticulum mesh-harness test-anchor" --
           --test-threads 1
           node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
           node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
           persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+          node_an_agent_keeps_the_same_in_both_places_it_runs_in
       - name: cargo test --lib (live file tests, by themselves)
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         env:
           RUST_BACKTRACE: 1
         run: >-
-          cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
+          cargo test --config 'profile.dev.package.ciris-edge.opt-level=1' --lib --features "transport-reticulum mesh-harness test-anchor" --
           ${{ (github.event_name == 'push' || inputs.show_output) && '--show-output' || '' }}
           live_receipt_tests::
       - name: cargo test --lib (no rooms-mls)
@@ -164,28 +162,30 @@ jobs:
         env:
           TIMER_1MS: ${{ env.TIMER_NO_ROOMS }}
         run: >-
-          cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
+          cargo test --config 'profile.dev.package.ciris-edge.opt-level=1' --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
           ${{ (github.event_name == 'push' || inputs.show_output) && '--show-output' || '' }}
           --skip node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
           --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
           --skip persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+          --skip node_an_agent_keeps_the_same_in_both_places_it_runs_in
           --skip live_receipt_tests::
       - name: cargo test --lib (no rooms-mls, real-node link tests, alone)
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: >-
-          cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
+          cargo test --config 'profile.dev.package.ciris-edge.opt-level=1' --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
           --test-threads 1
           node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
           node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
           node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
           persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+          node_an_agent_keeps_the_same_in_both_places_it_runs_in
       - name: cargo test --lib (no rooms-mls, live file tests, by themselves)
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         env:
           RUST_BACKTRACE: 1
         run: >-
-          cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
+          cargo test --config 'profile.dev.package.ciris-edge.opt-level=1' --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
           ${{ (github.event_name == 'push' || inputs.show_output) && '--show-output' || '' }}
           live_receipt_tests::
 

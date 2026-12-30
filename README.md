@@ -11,6 +11,10 @@ builds and publishes the mobile assets and embeds edge as a Rust dependency. Wha
 and what of the 45 line it does not have, is in [`docs/FEATURES.md`](docs/FEATURES.md); the 45
 line itself is described under [The released line](#the-released-line).
 
+> **On this fork (`emooreatx/CIRISEdge`)** the work toward Edge 48 goes on: files, long messages and pictures on
+> leviculum's streams, and the store's doors with Persist. Where it stands is in
+> [`docs/REFACTOR_48.md`](docs/REFACTOR_48.md).
+
 ## State of the rebuild
 
 1. 47 runs on persist v62.0, CIRISVerify 23.9.0 and CIRISKernel 0.6, with a new signed-row

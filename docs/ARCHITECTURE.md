@@ -1,7 +1,9 @@
 # Edge 47: architecture
 
 How the 47 tree is layered, and the rules every module keeps. What is built and what is owed
-is in [`FEATURES.md`](FEATURES.md). The plan these rules come from is
+is in [`FEATURES.md`](FEATURES.md). The sections on streams, on what goes first, on strangers and on
+kept call streams describe the refactor toward Edge 48 ([`REFACTOR_48.md`](REFACTOR_48.md)), which is
+on the fork and in no release. The plan these rules come from is
 `FSD/EDGE_47_CLEAN_MESH.md` on the planning branch `design/calls-sota`.
 
 ## The rules of the cut
@@ -32,12 +34,13 @@ From the plan, section 2. Every module in 47 is held to them.
   mesh::replicate  mesh::request    mesh::mailbox     call::*            rooms::keys
   mesh::driver                                         mesh::budget,pace
   ------------------------------------------------------------------------------------------
-  frames: mesh::frame (fixed layouts, bounded decoder)
+  frames: mesh::frame (fixed layouts, bounded decoder)     streams: mesh::streams (sealed)
   ------------------------------------------------------------------------------------------
   link bring-up: mesh::peer (raw link to keyed, sealed, attributed)    mesh::admit (limits)
   dial policy:   mesh::dialer
   ------------------------------------------------------------------------------------------
   handshake: mesh::handshake (CTKX v2)    seal: mesh::seal (frame 0x02)    keys: mesh::keys
+                                          stream seal: mesh::seal::stream
   ------------------------------------------------------------------------------------------
   link layer: mesh::link (trait)    mesh::rns (Reticulum over leviculum)    mesh::link::mem
   ==========================================================================================
@@ -67,6 +70,8 @@ What each layer adds, bottom up:
   flood can cause: caps on raw and unattributed links, and per-key quotas charged only on a
   proven key.
 - **Frames.** Fixed binary layouts; a decoder that checks every length before it allocates.
+- **Streams.** Something large that goes beside the frames: a file's pieces, long messages, one
+  picture of a call. Each is sealed under a key of its own ("Streams" below).
 - **The things that cross a link** (below), each a pure core with a thin driver.
 - **The store port**, beside every layer that needs an answer about a row.
 
@@ -79,7 +84,7 @@ Exactly four things (plan section 5.1a), plus the bring-up that carries them.
 | Rows | `CHAV` have, `CWNT` want, `CROW` the row byte for byte, `CMIS` not available now | Signed `ceg-row/2` statements, the store's. Advertised and served only where the store says the peer may have them |
 | The device-join request | `CREQ`, `CRSP` | The one opaque message that is not a row: kind `0x0000_0002`, from an unowned device to its owner's node (CC 3.2) |
 | The sealed envelope | `CSEV`, `CSEA`, `CSER` | Ciphertext from one party to one recipient key (contact requests, invitations, their answers), held by a forwarder's mailbox for a bounded time |
-| The call plane | `Frame::Call` on the Channel; chunks on the seal's Datagram lane | Bindings and tree control, reliable; media chunks, unreliable |
+| The call plane | `Frame::Call` on the Channel; chunks on the seal's Datagram lane, pictures on streams where the far end reads them | Bindings and tree control, reliable; media chunks, unreliable; a picture on a stream, whole or given up |
 
 Bring-up itself uses the link-open frame `CLNK` (37 bytes, plain), the plain `Hello` from the
 dialled end (`CMHL`: exactly the node's hello set, key record first, then the route row), the
@@ -91,6 +96,77 @@ sealed envelope frames go through the mailbox. The blob frames (`CBWT`, `CBPC`, 
 are carried in `mesh::frame::Frame` to the blob plane when it is configured. With shaping on,
 two shaping ends negotiate after attribution and every frame of the link then rides fixed-size
 cells; a peer that does not shape is left unshaped.
+
+## Streams
+
+A stream is a reliable, ordered run of bytes that leviculum carries beside a link's frames. It has a
+rank, and it can be given up. Edge puts three things on streams:
+
+| What | First bytes | Rank | Module |
+|---|---|---|---|
+| The pieces of one part of a file | `CBST` | 3, last | `mesh::wire::blob` |
+| A link's bulk frames (rows, envelopes, objects), in order; one over 64 KiB on a stream of its own | `CFRS` | 3, last | `mesh::streams::frames` |
+| One picture of one layer for one child | `CPIC` | 0 to 2, by whom the viewer looks at | `mesh::wire::call_pictures` |
+
+Everything else stays where it was: control on the Channel, sound in datagrams.
+
+**The seal.** Reticulum encrypts a stream with X25519 alone, which CC 5.3.3.10 (E1, rule 3) does not
+accept. So Edge seals what it writes. The seal of a frame does not fit: it has one counter with a window
+of 128 on each lane, and streams overtake one another. Each stream has a key and a count of its own
+instead, made from the link's hybrid keys and bound to the number leviculum gave the stream
+(`mesh::seal::stream`, the construction in CIRISVerify). leviculum's own stream packets, which say how
+much of which stream there is, are under a second key of the same exchange. The node carries no stream
+on a link before both ends have it.
+
+**When.** Only on a link that is attributed, not shaped, and whose far end has said that it reads
+streams (`CSTR`, a request on the identity link). The word is needed because a node before this work
+accepts every stream and reads none, without an error. Everything else travels as frames and datagrams,
+as before, so both kinds of node work together and one call's tree can hold both.
+
+**Who trusts what.** What a stream is comes from its own sealed first bytes and from nothing else. A
+stream may be cut short, so each part proves itself: a file's part by its digest, a frame by the store's
+door, a picture's chunk by its publisher's signature. The eight rules are at the top of
+`src/mesh/streams.rs`.
+
+## What goes first
+
+The order is made in one place, below Edge: leviculum sends control first, then sound, then streams by
+rank. Edge says three things to it and builds nothing of its own.
+
+- **The rate** (`Shared::set_uplink` in `mesh::node`, the only call of `LinkLayer::set_egress`). Things
+  can be put in order only where they wait, and they wait in the node only under a rate. It is what the
+  host was told of its line, less five in a hundred; else what the pacer's budget asks while it is in
+  force; else none.
+- **A picture's rank** (`call::picture::rank`): the base layer of the stream the viewer looks at, then
+  other base layers, then upper layers. A viewer says whom it looks at to the end the stream comes from
+  (`LooksAt`) and to nobody else. When the viewer looks away, a picture under way moves too.
+- **Sound** is marked as sound where a link's pictures are streams.
+
+A rank is a word between a node and its own link layer. It is written into nothing that leaves the node,
+so a relay learns neither what is urgent nor who watches whom.
+
+A picture that is not whole by its deadline, or that three newer ones of its layer have overtaken, is
+given up at both ends. A slow child loses its own pictures and holds up nobody else's.
+
+## Strangers at the door
+
+leviculum asks before it makes a key for a link. Edge's rule (`mesh::rns::strangers`) answers 64
+requests for one address and 256 for one interface in ten seconds and leaves the rest without an answer.
+It knows no names, keeps no list and never calls the node, because it runs in the middle of
+leviculum's own loop. After it come the limits that were there before: leviculum's for what an address
+sends, Edge's by proven key (`mesh::admit`), and the one for what strangers leave in the store
+(`mesh::strangers`).
+
+## A call that is kept
+
+A member may keep its own streams of a call and nobody else's (`call::kept`, `call::keeper`,
+`call::replay`). What is kept is the sealed unit as it was sent, bit for bit. The call computes each
+stream's log as it seals, hands each unit to a keeper and never waits for it. The keeper stores the
+units, computes the log again over what it stored, and signs a head only where the two agree. Reading
+back uses the receiving code of a live call, so there is no second way to open a chunk.
+
+A room can forbid it. A node that cannot read what its room says keeps nothing and starts the call all
+the same. A release node has no keeper yet, because no store has doors for a kept stream.
 
 ## One port to the store
 
@@ -146,6 +222,9 @@ or tasks.
 | `blob::pull`, `blob::serve` | `mesh::wire::blob` (when configured) |
 | `mesh::budget::BudgetCore`, `mesh::pace::Pacer` | `mesh::wire::pacer` |
 | `call::core` and `call::tree` (selector, admission, meters, peer state, decision log) | `call::api`, `mesh::wire::call` (when configured) |
+| `mesh::seal::stream` (a stream's seal and opener) | `mesh::streams`, `mesh::node::streams` |
+| `call::kept` (a stream's log and what is kept of it) | `call::keeper` (tests and the harness only, until a store has doors for it) |
+| `mesh::rns::strangers` (which link request is answered) | leviculum, on its own loop |
 | `rooms::keys` | `mesh::wire::rooms` (when configured) |
 
 Drivers obey three rules taken from field outages of the released line:
