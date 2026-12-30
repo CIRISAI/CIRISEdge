@@ -49,8 +49,10 @@
 //! **`MeshHandle` methods** (each is the `CallWire` method of the same name):
 //! `join_call(JoinSpec) -> Result<JoinOutcome, CallWireError>` (async),
 //! `end_call()`, `leave_call(backgrounded)`, `publish_track(codecs, framing,
-//! kind) -> StreamId` (async), `unpublish_track(stream)`, `push_media(stream,
-//! MediaFrame)`, `subscribe_track(stream, cap)`, `unsubscribe_track(stream)`,
+//! kind) -> StreamId` (async), `publish_track_kept(..)` (the same, kept from
+//! its first unit), `keep_track(stream, on)`, `unpublish_track(stream)`,
+//! `push_media(stream, MediaFrame)`, `subscribe_track(stream, cap)`,
+//! `unsubscribe_track(stream)`,
 //! `look_at_track(stream, on)`, `picture_times()`,
 //! `call_roster_changed(Roster)`,
 //! `set_call_attendees(Vec<PeerRef>)`, `set_call_relay(bool)`,
@@ -147,6 +149,8 @@ use crate::call::group::{
     CallGroupError, CallGroupState, CallGroupView, CallGroups, CallReach, CallSaid,
 };
 use crate::call::inner::HopKey as CallHopKey;
+use crate::call::keeper::Keep;
+use crate::call::kept::RoomKeeping;
 use crate::call::keys::GroupKeys;
 use crate::call::picture::{PictureKey, PICTURES_READING, REFUSED_FULL, REFUSED_NO_CALL};
 use crate::call::port::{
@@ -217,6 +221,9 @@ pub mod pictures;
 pub mod token {
     /// A second call while one is running.
     pub const ALREADY_IN_A_CALL: &str = "call_already_in_a_call";
+    /// As an epoch began, the store could not say what the room says of
+    /// keeping: the last answer stands.
+    pub const KEEPING_NOT_READ: &str = "call_keeping_not_read_again";
     /// A call start in a room this device has no MLS seat in (a public room
     /// has none until CIRISConstitution#245 closes): it can hold no call group
     /// there, so no key.
@@ -303,6 +310,21 @@ pub trait RoomMembers: Send + Sync + 'static {
     /// waits, it never refuses.
     async fn room_member(&self, room: &RoomRef, peer: &PeerRef)
         -> Result<MemberVerdict, PortError>;
+
+    /// What `room` says of keeping the streams of its calls: the policy
+    /// member `stream_keeping` of the newest version of the room's record
+    /// this node holds. A record that names none allows it.
+    ///
+    /// The default is for a store that does not read the member: it cannot
+    /// say, and a node that cannot read what the room says keeps nothing.
+    ///
+    /// # Errors
+    /// `PortError::Unavailable` when the store cannot say.
+    async fn stream_keeping(&self, _room: &RoomRef) -> Result<RoomKeeping, PortError> {
+        Err(PortError::Unavailable(
+            "stream_keeping: this store does not read a room's policy".to_owned(),
+        ))
+    }
 }
 
 /// The call's membership answer, read from the node's own store
@@ -372,6 +394,12 @@ pub struct CallWireConfig {
     /// The field exists only in test and `mesh-harness` builds.
     #[cfg(any(test, feature = "mesh-harness"))]
     pub groups: Option<Arc<dyn CallGroups>>,
+    /// The keeper of this node's own streams ([`crate::call::keeper`]). The
+    /// field exists only in test and `mesh-harness` builds: the store has no
+    /// doors for a kept stream yet, so a release node has no keeper and a
+    /// host that asks to keep is told so by name.
+    #[cfg(any(test, feature = "mesh-harness"))]
+    pub keeper: Option<Arc<dyn Keep>>,
 }
 
 /// What the host gives to start a call.
@@ -906,6 +934,9 @@ struct Turn {
     release: Vec<PeerRef>,
     want: Vec<PeerRef>,
     events: Vec<WireEvent>,
+    /// Own streams moved to a new epoch: what the room says of keeping is
+    /// read again.
+    epoch_began: bool,
 }
 
 impl Turn {
@@ -926,6 +957,8 @@ struct Active {
     tasks: Vec<JoinHandle<()>>,
     /// Why this node left, once it did.
     left: Option<&'static str>,
+    /// The store has said in this call what the room says of keeping.
+    keeping_read: bool,
 }
 
 #[derive(Default)]
@@ -1296,6 +1329,15 @@ impl CallWire {
             }
             Ask::Wait(cause) => return Ok(Begun::Wait(cause)),
         }
+        // What the room says of keeping. A store that cannot say does not
+        // hold up the call: nothing is kept until it can.
+        let keeping = self
+            .shared
+            .cfg
+            .members
+            .stream_keeping(&spec.room)
+            .await
+            .unwrap_or(RoomKeeping::Unread);
         let groups = lock(&self.shared.groups).clone();
         #[cfg(any(test, feature = "mesh-harness"))]
         let groups = self.shared.cfg.groups.clone().or(groups);
@@ -1332,7 +1374,7 @@ impl CallWire {
             looked: HashSet::new(),
             told_went_on: false,
         };
-        self.start(spec, gate)?;
+        self.start(spec, gate, keeping)?;
         let mut g = lock(&self.shared.state);
         Ok(match g.active.as_mut() {
             Some(a) if a.gate.own.is_none() => {
@@ -1395,7 +1437,26 @@ impl CallWire {
         }
     }
 
-    fn start(&self, spec: &JoinSpec, gate: Gate) -> Result<(), CallWireError> {
+    /// This node's keeper. A release node has none: the store has no doors
+    /// for a kept stream yet.
+    #[cfg_attr(not(any(test, feature = "mesh-harness")), allow(clippy::unused_self))]
+    fn keeper(&self) -> Option<Arc<dyn Keep>> {
+        #[cfg(any(test, feature = "mesh-harness"))]
+        {
+            self.shared.cfg.keeper.clone()
+        }
+        #[cfg(not(any(test, feature = "mesh-harness")))]
+        {
+            None
+        }
+    }
+
+    fn start(
+        &self,
+        spec: &JoinSpec,
+        gate: Gate,
+        keeping: RoomKeeping,
+    ) -> Result<(), CallWireError> {
         let cfg = &self.shared.cfg;
         // A fixed seed repeats a run; each call of it still has its own
         // randomness, as two calls of one node have in production.
@@ -1442,9 +1503,12 @@ impl CallWire {
             }),
             keys: Arc::new(GroupKeys(gate.view.clone())),
             clock: Arc::clone(&cfg.clock),
-            keeper: None,
+            keeper: self.keeper(),
         };
         let (call, driver) = Call::join(start, ports, seed).map_err(CallWireError::Core)?;
+        // Before the host can ask for anything: the call knows what the room
+        // says from its first command on.
+        let _ = call.room_keeping(keeping);
         let driver_task = tokio::spawn(run_driver(driver));
         let shared = Arc::clone(&self.shared);
         let pump_call = call.clone();
@@ -1494,6 +1558,7 @@ impl CallWire {
                 run,
                 tasks: vec![driver_task, pump, gauge_task, group_task],
                 left: None,
+                keeping_read: keeping != RoomKeeping::Unread,
             });
         }
         self.shared.roster_moved();
@@ -1960,6 +2025,7 @@ impl CallWire {
             (None, Some(e)) if v.removing.is_empty() => {
                 gate.own = Some(e);
                 let _ = a.call.use_epoch(e);
+                turn.epoch_began = true;
                 lock(&gate.first)
                     .member_ms
                     .get_or_insert_with(|| since_ms(gate.joined));
@@ -1983,6 +2049,7 @@ impl CallWire {
                     gate.own = Some(e);
                     gate.next = None;
                     let _ = a.call.use_epoch(e);
+                    turn.epoch_began = true;
                 } else {
                     turn.look_at(until);
                 }
@@ -2042,11 +2109,18 @@ impl CallWire {
                 }
             }
         }
-        if turn.let_in.is_empty() && turn.reach.is_none() && turn.look.is_empty() {
+        if turn.let_in.is_empty()
+            && turn.reach.is_none()
+            && turn.look.is_empty()
+            && !turn.epoch_began
+        {
             return;
         }
         let wire = self.clone();
         tokio::spawn(async move {
+            if turn.epoch_began {
+                wire.read_keeping(turn.run, &room).await;
+            }
             if let Some(r) = turn.reach {
                 groups.reach(&room, call, r).await;
             }
@@ -2058,6 +2132,28 @@ impl CallWire {
                 wire.looked(turn.run, peer, can);
             }
         });
+    }
+
+    /// Read again what the room says of keeping, as an epoch begins. A store
+    /// that cannot say now changes nothing: the last answer stands until the
+    /// next epoch, and that is counted. A store that has not said anything
+    /// in this call is not counted: no answer stands, and the host was told.
+    async fn read_keeping(&self, run: u64, room: &RoomRef) {
+        let read = self.shared.cfg.members.stream_keeping(room).await;
+        let mut g = lock(&self.shared.state);
+        let Some(a) = g.active.as_mut().filter(|a| a.run == run) else {
+            return;
+        };
+        if let Ok(keeping) = read {
+            a.keeping_read = true;
+            let _ = a.call.room_keeping(keeping);
+            return;
+        }
+        let stands = a.keeping_read;
+        drop(g);
+        if stands {
+            self.shared.bump(token::KEEPING_NOT_READ);
+        }
     }
 
     /// What was read of an attendee's KeyPackage: none is told to the host, and
@@ -2319,6 +2415,37 @@ impl CallWire {
         self.need_call()?
             .publish(codecs, framing, kind)
             .await
+            .map_err(CallWireError::Call)
+    }
+
+    /// Publish a track and keep it from its first unit: the sealed units as
+    /// they are sent, for this member alone to read back. Where the room
+    /// forbids keeping, this node could not read what the room says, or it
+    /// has nowhere to keep, the track is published all the same and
+    /// [`CallEvent::KeepingStopped`] names why.
+    ///
+    /// # Errors
+    /// [`CallWireError`].
+    pub async fn publish_track_kept(
+        &self,
+        codecs: CodecMap,
+        framing: Framing,
+        kind: StreamKind,
+    ) -> Result<StreamId, CallWireError> {
+        self.need_call()?
+            .publish_kept(codecs, framing, kind)
+            .await
+            .map_err(CallWireError::Call)
+    }
+
+    /// Keep an own stream from its next unit on, or stop keeping it at once.
+    /// [`CallEvent::Keeping`] or [`CallEvent::KeepingStopped`] follows.
+    ///
+    /// # Errors
+    /// [`CallWireError`].
+    pub fn keep_track(&self, stream: StreamId, on: bool) -> Result<(), CallWireError> {
+        self.need_call()?
+            .keep(stream, on)
             .map_err(CallWireError::Call)
     }
 

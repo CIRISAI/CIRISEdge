@@ -629,8 +629,15 @@ impl DirectWireTask {
 
     /// Run until shutdown or until every [`DirectWire`] is dropped. Store
     /// questions and layer calls run as short jobs that report back through
-    /// the inbox, so this loop never waits on either.
+    /// the inbox, so this loop never waits on either. When it returns, no
+    /// job is left: one that outlived the wire would still ask the store
+    /// after the node was told to stop.
     pub async fn run(mut self) {
+        self.run_until_stopped().await;
+        self.jobs.shutdown().await;
+    }
+
+    async fn run_until_stopped(&mut self) {
         loop {
             let sleep = match self.wake.into_iter().chain(self.read_at).min() {
                 Some(at) => Duration::from_millis(at.saturating_sub(self.clock.now_ms())),

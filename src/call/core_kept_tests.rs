@@ -11,7 +11,7 @@ use crate::call::keeper::mem::{pair, MemKept};
 use crate::call::keeper::{Keep, Keeper, QUEUE_ITEMS};
 use crate::call::kept::{
     leaf, Kept, Log, RoomKeeping, HEAD_EVERY_MS, HEAD_EVERY_UNITS, KEEPING_FORBIDDEN,
-    KEEPING_NO_STORE,
+    KEEPING_NO_STORE, KEEPING_ROOM_UNREAD,
 };
 use crate::call::replay::{read_kept, ReadError, ReadSummary, Reader};
 use crate::call::wire::parse_chunk;
@@ -281,6 +281,57 @@ fn a_room_that_comes_to_forbid_keeping_ends_it_at_once() {
                 reason: KEEPING_FORBIDDEN
             }
         ]
+    );
+}
+
+/// Would catch a node that keeps where it could not read what the room says
+/// (a room that forbids would be passed over for want of an answer), and a
+/// host that is not told what the room says or is told the same thing twice.
+#[test]
+fn a_room_whose_word_could_not_be_read_keeps_nothing_until_it_is() {
+    let mut n = two();
+    let told = |n: &Net| -> Vec<RoomKeeping> {
+        n.nodes[0]
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                CallEvent::RoomKeeping { keeping } => Some(*keeping),
+                _ => None,
+            })
+            .collect()
+    };
+    n.host(0, HostCmd::RoomKeeping(RoomKeeping::Unread));
+    let s = n.publish_audio(0);
+    keep(&mut n, s, true);
+    n.run(100);
+    say_some(&mut n, s, "one", 3);
+    assert_eq!(n.heard(1, "alice").len(), 3);
+    assert!(n.nodes[0].kept.is_empty());
+    assert_eq!(
+        events_of(&n, 0),
+        vec![CallEvent::KeepingStopped {
+            stream: s,
+            reason: KEEPING_ROOM_UNREAD
+        }]
+    );
+    // Read at last, and it allows: the host is told, and may ask again.
+    n.host(0, HostCmd::RoomKeeping(RoomKeeping::Allowed));
+    n.host(0, HostCmd::RoomKeeping(RoomKeeping::Allowed));
+    assert_eq!(told(&n), vec![RoomKeeping::Unread, RoomKeeping::Allowed]);
+    assert!(n.nodes[0].kept.is_empty(), "nothing starts by itself");
+    keep(&mut n, s, true);
+    say_some(&mut n, s, "two", 2);
+    assert_eq!(units(&n.nodes[0].kept).len(), 2);
+    // The room's word comes before the want of a keeper.
+    n.nodes[0].core.set_keeper(false);
+    n.host(0, HostCmd::RoomKeeping(RoomKeeping::Forbidden));
+    keep(&mut n, s, true);
+    assert_eq!(
+        events_of(&n, 0).last(),
+        Some(&CallEvent::KeepingStopped {
+            stream: s,
+            reason: KEEPING_FORBIDDEN
+        })
     );
 }
 

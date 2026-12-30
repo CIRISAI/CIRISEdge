@@ -57,6 +57,9 @@ pub const KEEPING_NO_STORE: &str = "call_keeping_no_store";
 pub const KEEPING_FELL_BEHIND: &str = "call_keeping_fell_behind";
 /// The key of the epoch is not held, so it cannot be kept for the store.
 pub const KEEPING_NO_KEY: &str = "call_keeping_key_not_held";
+/// This node could not read what the room says of keeping, so it keeps
+/// nothing.
+pub const KEEPING_ROOM_UNREAD: &str = "call_keeping_room_unread";
 
 /// What a room says of keeping the streams of its calls. A room may forbid it
 /// and never require it; a room that says nothing allows it.
@@ -67,6 +70,23 @@ pub enum RoomKeeping {
     Allowed,
     /// Nobody keeps a stream of this room's calls.
     Forbidden,
+    /// This node could not read what the room says. It keeps nothing until
+    /// it can: a room that forbids is not to be passed over for want of an
+    /// answer.
+    Unread,
+}
+
+impl RoomKeeping {
+    /// Why a stream of this room is not kept, as a stable token; `None`
+    /// where the room allows it.
+    #[must_use]
+    pub const fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Allowed => None,
+            Self::Forbidden => Some(KEEPING_FORBIDDEN),
+            Self::Unread => Some(KEEPING_ROOM_UNREAD),
+        }
+    }
 }
 
 /// The leaf of one sealed unit: the SHA-256 of the whole unit as sent.

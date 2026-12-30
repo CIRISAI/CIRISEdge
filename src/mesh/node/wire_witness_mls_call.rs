@@ -156,6 +156,7 @@ async fn running(names: [&'static str; 3], voice: MlsVoice) -> Trio {
             clock: Arc::new(SystemClock),
             seed: Some(u64::try_from(i).unwrap() + 1),
             groups: None,
+            keeper: None,
         });
         let mesh = Mesh::start(cfg).await.unwrap();
         let seat = MlsSeat {

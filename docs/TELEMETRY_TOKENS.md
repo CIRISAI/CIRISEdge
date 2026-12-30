@@ -162,7 +162,9 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_keeping_forbidden` | `src/call/kept.rs` |
 | `call_keeping_key_not_held` | `src/call/kept.rs` |
 | `call_keeping_no_store` | `src/call/kept.rs` |
+| `call_keeping_not_read_again` | `src/mesh/wire/call.rs` |
 | `call_keeping_out_of_step` | `src/call/keeper.rs` |
+| `call_keeping_room_unread` | `src/call/kept.rs` |
 | `call_keeping_sign_failed` | `src/call/keeper.rs` |
 | `call_keeping_store_failed` | `src/call/keeper.rs` |
 | `call_kept_read_binding_other` | `src/call/replay.rs` |
@@ -1260,4 +1262,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1251 tokens.
+1253 tokens.

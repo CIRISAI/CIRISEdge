@@ -587,6 +587,12 @@ pub enum CallEvent {
         /// Why, as a stable token.
         reason: &'static str,
     },
+    /// What the room says of keeping, as this node read it: once when the
+    /// call starts, and again when a later reading differs.
+    RoomKeeping {
+        /// What the room says.
+        keeping: RoomKeeping,
+    },
     /// The uplink cleared: own media is published again.
     MediaResumed {
         /// How long it was withheld, in call-clock milliseconds.
@@ -1086,6 +1092,8 @@ pub struct CallCore {
     own: BTreeMap<StreamId, OwnMeta>,
     /// What the room says of keeping.
     room_keeping: RoomKeeping,
+    /// What the host was last told the room says.
+    room_told: Option<RoomKeeping>,
     /// This node has a keeper for its own streams.
     keeper: bool,
     subscribed: HashSet<StreamId>,
@@ -1177,6 +1185,7 @@ impl CallCore {
             left_peers: HashSet::new(),
             own: BTreeMap::new(),
             room_keeping: RoomKeeping::Allowed,
+            room_told: None,
             keeper: false,
             subscribed: HashSet::new(),
             bound_streams: BTreeMap::new(),
@@ -2938,9 +2947,12 @@ impl CallCore {
             HostCmd::Keep { stream, on: false } => self.keep_off(now_ms, stream, out),
             HostCmd::RoomKeeping(room) => {
                 self.room_keeping = room;
-                if room == RoomKeeping::Forbidden {
+                if self.room_told.replace(room) != Some(room) {
+                    out.push(CoreOut::Event(CallEvent::RoomKeeping { keeping: room }));
+                }
+                if let Some(reason) = room.refusal() {
                     for stream in self.own.keys().copied().collect::<Vec<_>>() {
-                        self.keep_lost(stream, kept::KEEPING_FORBIDDEN, out);
+                        self.keep_lost(stream, reason, out);
                     }
                 }
             }
@@ -3169,12 +3181,11 @@ impl CallCore {
 
     /// Keep `stream` from its next unit on.
     fn keep_on(&mut self, now_ms: u64, stream: StreamId, out: &mut Vec<CoreOut>) {
-        let refused = if self.room_keeping == RoomKeeping::Forbidden {
-            Some(kept::KEEPING_FORBIDDEN)
-        } else if !self.keeper {
-            Some(kept::KEEPING_NO_STORE)
-        } else {
-            None
+        // The room's word first; then whether there is anywhere to keep.
+        let refused = match self.room_keeping {
+            RoomKeeping::Forbidden => Some(kept::KEEPING_FORBIDDEN),
+            _ if !self.keeper => Some(kept::KEEPING_NO_STORE),
+            room => room.refusal(),
         };
         let Some(meta) = self.own.get_mut(&stream) else {
             return;

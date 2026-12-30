@@ -16,6 +16,9 @@
 //! [`WireConfig::uplink_bps`]: crate::mesh::node::WireConfig::uplink_bps
 
 use super::*;
+use crate::call::keeper::mem::{pair as kept_pair, MemKept};
+use crate::call::keeper::{Keeper, QUEUE_ITEMS};
+use crate::call::replay::{read_kept, Reader};
 use crate::mesh::link::LinkLayer;
 use crate::mesh::rns::{RnsConfig, RnsIdentity, RnsLink};
 use crate::mesh::wire::blob::{BlobWireConfig, PullEnd, STREAM_OPENED, STREAM_PIECE_OUT};
@@ -30,6 +33,8 @@ struct Real {
     clock: Arc<TokioClock>,
     people: Vec<Person>,
     meshes: Vec<MeshHandle>,
+    /// Where alice's keeper puts her kept streams, when she has one.
+    kept: Option<Arc<MemKept>>,
     _hub: GroupHub,
     _layers: Vec<Arc<RnsLink>>,
     _dirs: Vec<tempfile::TempDir>,
@@ -98,7 +103,7 @@ fn real_spec(name: &'static str, layer: &RnsLink, n: u8) -> Spec {
 /// nodes do: the identity link is shaped, the two agree to carry bulk rows
 /// on the media link, and a file's pieces then go on that link, the one the
 /// call's pictures are on. Without it a file goes on the identity link.
-async fn real_call(uplink: Option<u64>, shaped: bool) -> Real {
+async fn real_call(uplink: Option<u64>, shaped: bool, keep: bool) -> Real {
     let lo = |port: u16| std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let (bob_layer, port, bob_dir) = loop {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -157,6 +162,7 @@ async fn real_call(uplink: Option<u64>, shaped: bool) -> Real {
     let hub = GroupHub::founded_with(&devices);
     let clock = Arc::new(TokioClock::new(1_700_000_000_000));
     let mut meshes = Vec::new();
+    let mut kept = None;
     for (i, p) in people.iter().enumerate() {
         let layer: Arc<dyn LinkLayer> = layers[i].clone();
         let dial = if i == 0 {
@@ -177,6 +183,13 @@ async fn real_call(uplink: Option<u64>, shaped: bool) -> Real {
         if shaped {
             cfg.shaping = super::super::shaping_on();
         }
+        // Alice's keeper, over a store in memory.
+        let keeper = (keep && i == 0).then(|| {
+            let (store, head_signer) = kept_pair();
+            let (keeper, _) = Keeper::start(store.clone(), head_signer, QUEUE_ITEMS);
+            kept = Some(store);
+            Arc::new(keeper) as Arc<dyn crate::call::keeper::Keep>
+        });
         cfg.wire.call = Some(CallWireConfig {
             me: p.s.me.clone(),
             members: p.table.clone(),
@@ -184,6 +197,7 @@ async fn real_call(uplink: Option<u64>, shaped: bool) -> Real {
             clock: clock.clone(),
             seed: Some(u64::try_from(i).unwrap() + 1),
             groups: Some(hub.node(&p.s.me.0)),
+            keeper,
         });
         meshes.push(Mesh::start(cfg).await.unwrap());
     }
@@ -216,6 +230,7 @@ async fn real_call(uplink: Option<u64>, shaped: bool) -> Real {
         clock,
         people,
         meshes,
+        kept,
         _hub: hub,
         _layers: layers,
         _dirs: vec![alice_dir, bob_dir],
@@ -246,6 +261,26 @@ struct Read {
     file_bytes: u64,
     file_pieces: u64,
     file_streams: u64,
+    /// Pictures alice showed since she published, the warm-up too.
+    shown_in_all: u32,
+    /// What alice kept of her pictures, read back from her store.
+    kept: Option<KeptBack>,
+}
+
+/// A kept stream of pictures, read back.
+#[derive(Debug)]
+struct KeptBack {
+    /// Units read.
+    units: u64,
+    /// Whole pictures read back, each of the length and with the bytes it
+    /// was shown with.
+    pictures: u64,
+    /// Heads compared with the stored units.
+    heads: u64,
+    /// The stream is sealed at this size.
+    sealed: Option<u64>,
+    /// What the keeper told alice of her streams that is not "kept".
+    stopped: u64,
 }
 
 /// The bytes of file `n`: every chunk differs from every other file's.
@@ -382,29 +417,42 @@ async fn run(
     shaped: bool,
     picture: u32,
     secs: u64,
+    keep: bool,
 ) -> Read {
-    let r = Arc::new(real_call(uplink, shaped).await);
+    let r = Arc::new(real_call(uplink, shaped, keep).await);
     let (alice, bob) = (r.meshes[0].call().unwrap(), r.meshes[1].call().unwrap());
-    let sound = alice
-        .publish_track(
-            CodecMap::new([CodecToken::Opus]).unwrap(),
-            Framing::None,
-            StreamKind::Media,
+    let (sound_codecs, video_codecs) = (
+        CodecMap::new([CodecToken::Opus]).unwrap(),
+        CodecMap::new([CodecToken::H264, CodecToken::Opus]).unwrap(),
+    );
+    let (sound, video) = if keep {
+        (
+            alice
+                .publish_track_kept(sound_codecs, Framing::None, StreamKind::Media)
+                .await
+                .unwrap(),
+            alice
+                .publish_track_kept(video_codecs, Framing::Fragments, StreamKind::Media)
+                .await
+                .unwrap(),
         )
-        .await
-        .unwrap();
-    let video = alice
-        .publish_track(
-            CodecMap::new([CodecToken::H264, CodecToken::Opus]).unwrap(),
-            Framing::Fragments,
-            StreamKind::Media,
+    } else {
+        (
+            alice
+                .publish_track(sound_codecs, Framing::None, StreamKind::Media)
+                .await
+                .unwrap(),
+            alice
+                .publish_track(video_codecs, Framing::Fragments, StreamKind::Media)
+                .await
+                .unwrap(),
         )
-        .await
-        .unwrap();
+    };
     // Until pictures cross as streams: both ends have said what they read.
     let warm = AtomicBool::new(false);
+    let mut shown_in_all = 0;
     for _ in 0..30 {
-        show_and_say(&r, sound, video, picture, 1, &warm).await;
+        shown_in_all += show_and_say(&r, sound, video, picture, 1, &warm).await.0;
         if bob.count(TOKEN_IN_WHOLE) >= 5 {
             break;
         }
@@ -443,6 +491,10 @@ async fn run(
     // The last pictures are on their way still.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let now = r.clock.now_ms();
+    let kept = match &r.kept {
+        Some(store) => Some(kept_back(&r, store, sound, video, picture).await),
+        None => None,
+    };
     let read = Read {
         span: bob.picture_times().over(now, now - from),
         shown,
@@ -456,6 +508,8 @@ async fn run(
         file_bytes,
         file_pieces: pieces(&r.meshes[0], STREAM_PIECE_OUT) - pieces_before,
         file_streams: pieces(&r.meshes[0], STREAM_OPENED) - streams_before,
+        shown_in_all: shown_in_all + shown,
+        kept,
     };
     assert!(alice.count(TOKEN_OUT_OPENED) >= alice.count(TOKEN_OUT_WHOLE));
     assert_eq!(
@@ -471,8 +525,70 @@ async fn run(
     read
 }
 
+/// End alice's kept streams and read her pictures back from her store: each
+/// whole, of the length and with the bytes it was shown with.
+async fn kept_back(
+    r: &Real,
+    store: &Arc<MemKept>,
+    sound: StreamId,
+    video: StreamId,
+    picture: u32,
+) -> KeptBack {
+    let alice = r.meshes[0].call().unwrap();
+    alice.unpublish_track(video).unwrap();
+    alice.unpublish_track(sound).unwrap();
+    until("alice's keeper sealed her pictures", 30, || async {
+        store
+            .stream(&video)
+            .is_some_and(|s| s.heads.iter().any(|h| h.0.sealed))
+    })
+    .await;
+    let me = &r.people[0].s;
+    let reader = Reader::new(
+        join_spec(&r.people, 0, &[0, 1]).room,
+        video,
+        me.me.clone(),
+        composite(me.name).public_key(),
+    );
+    let mut pictures = 0;
+    let want = usize::try_from(picture).unwrap();
+    let sum = read_kept(&**store, reader, |f| {
+        // Picture `n` is the bytes `(b + n) % 251`.
+        let first = u32::from(f.bytes.first().copied().unwrap_or(0));
+        let whole = f.bytes.len() == want
+            && f.bytes
+                .iter()
+                .zip(0u32..)
+                .all(|(got, b)| u32::from(*got) == (b + first) % 251);
+        assert!(whole, "a picture read back is the picture shown");
+        pictures += 1;
+    })
+    .await
+    .expect("alice's kept pictures read back");
+    assert!(sum.refused.is_empty(), "{:?}", sum.refused);
+    KeptBack {
+        units: sum.units,
+        pictures,
+        heads: sum.heads,
+        sealed: sum.sealed,
+        stopped: alice.count("call_keeping_fell_behind")
+            + alice.count("call_keeping_store_failed")
+            + alice.count("call_keeping_out_of_step"),
+    }
+}
+
 fn line(what: &str, r: &Read) -> String {
-    format!(
+    let kept = r.kept.as_ref().map_or_else(String::new, |k| {
+        format!(
+            " | kept {} pictures of {} shown in {} units, {} heads, sealed {}",
+            k.pictures,
+            r.shown_in_all,
+            k.units,
+            k.heads,
+            k.sealed.is_some()
+        )
+    });
+    let told = format!(
         "{what:<40} pictures {:>4} whole of {:>4} shown, {:>3} lost, {:>3} given up | \
          longest {:>5} ms, half within {:>4} ms | sound {:>4} of {:>4}, longest wait {:>4} ms, \
          {:>4} ahead | files {:>3}, {:>6} kB, {:>5} pieces on {:>3} streams",
@@ -490,7 +606,8 @@ fn line(what: &str, r: &Read) -> String {
         r.file_bytes / 1_000,
         r.file_pieces,
         r.file_streams,
-    )
+    );
+    told + &kept
 }
 
 /// Would catch a call whose pictures do not cross the real link layer as
@@ -500,7 +617,7 @@ fn line(what: &str, r: &Read) -> String {
 /// whole, each within a second, the sound is heard, and a file arrives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn node_pictures_cross_the_real_layer_whole_beside_a_file() {
-    let r = run(None, Some(1_000_000), false, 20_000, 5).await;
+    let r = run(None, Some(1_000_000), false, 20_000, 5, false).await;
     let told = line("5 s beside files, no rate", &r);
     assert!(!r.same_link, "{told}");
     assert!(r.span.whole >= 60, "{told}");
@@ -508,6 +625,55 @@ async fn node_pictures_cross_the_real_layer_whole_beside_a_file() {
     assert!(r.span.longest_ms < 1_000, "{told}");
     assert!(r.heard >= 125, "{told}");
     assert!(r.files >= 1 && r.file_pieces > 0, "{told}");
+}
+
+/// Would catch keeping that gets in the call's way over the real link layer,
+/// and a kept stream of pictures that does not read back. Five seconds of
+/// pictures and sound from alice to bob over Reticulum on loopback, alice
+/// keeping both: the pictures arrive whole, each within a second, as they do
+/// unkept; the keeper never fell behind; and every picture alice showed
+/// reads back from her store, whole and with its bytes, under a sealing head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_pictures_kept_cross_the_real_layer_whole_and_read_back() {
+    let r = run(None, None, false, 20_000, 5, true).await;
+    let told = line("5 s alone, no rate, kept", &r);
+    assert!(r.span.whole >= 60, "{told}");
+    assert_eq!(r.span.lost, 0, "{told}");
+    assert!(r.span.longest_ms < 1_000, "{told}");
+    assert!(r.heard >= 125, "{told}");
+    let kept = r.kept.as_ref().expect("alice kept");
+    assert_eq!(kept.stopped, 0, "{told}");
+    assert_eq!(kept.pictures, u64::from(r.shown_in_all), "{told}");
+    assert!(kept.units >= kept.pictures * 3, "{told}");
+    assert!(kept.sealed == Some(kept.units), "{told}");
+}
+
+/// The check for keeping: the same call for a minute (`MEASURE_SECS` to
+/// change it) kept and not, alone and beside a file, one line each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement, five minutes long: run it by name"]
+async fn node_measure_each_picture_until_it_is_whole_kept_and_not() {
+    let secs = std::env::var("MEASURE_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
+    let file = Some(4_000_000);
+    let cases: [(&str, Option<u32>, bool); 4] = [
+        ("alone, no rate", None, false),
+        ("alone, no rate, kept", None, true),
+        ("file on another link, no rate", file, false),
+        ("file on another link, no rate, kept", file, true),
+    ];
+    let mut told = Vec::new();
+    for (what, file, keep) in cases {
+        let r = run(None, file, false, 20_000, secs, keep).await;
+        if let Some(k) = &r.kept {
+            assert_eq!(k.stopped, 0, "{what}: the keeper kept up");
+        }
+        told.push(line(what, &r));
+        println!("{}", told.last().unwrap());
+    }
+    println!("\n{secs} s each:\n{}", told.join("\n"));
 }
 
 /// The check: each case for a minute (`MEASURE_SECS` to change it), and what
@@ -543,7 +709,7 @@ async fn node_measure_each_picture_until_it_is_whole_alone_and_beside_a_file() {
     ];
     let mut told = Vec::new();
     for (what, uplink, file, shaped) in cases {
-        let r = run(uplink, file, shaped, 20_000, secs).await;
+        let r = run(uplink, file, shaped, 20_000, secs, false).await;
         assert_eq!(r.same_link, shaped, "{what}: where the file's pieces go");
         told.push(line(what, &r));
         println!("{}", told.last().unwrap());
