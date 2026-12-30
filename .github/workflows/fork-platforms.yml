@@ -76,13 +76,18 @@ jobs:
         with:
           key: test
           cache-on-failure: true
-      # In the runner's own copy only: a test that fails once in some 150 runs
-      # says both nodes' counters when it does. What it checks stays the same.
-      # A commit without that line is tested as it is.
+      # In the runner's own copy only: two tests that fail once in some 150 and
+      # 400 runs say both nodes' counters when they do. What they check stays
+      # the same. A commit without those lines is tested as it is.
       - name: a rare failure says more
         run: |
           perl -pi -e 's/"b was not told"\)/"b was not told; a: {:?}; b: {:?}", t.ma.metrics_totals(), t.mb.metrics_totals())/' src/mesh/rns_witness.rs
-          git diff --stat; git diff -U0 src/mesh/rns_witness.rs
+          perl -pi -e '
+            s/eventually\(("[ab] holds [ab].s accord set"), \|\|/eventually_dumping($1, &[&ma, &mb], &[&a, &b], ||/
+              if /async fn node_a_forced_crossing_sends_the_accord_set/ .. /^}/;
+            s/meshes\.iter\(\)\.map\(\|m\| m\.metrics_totals\(\)\)/meshes.iter().map(|m| (m.peers().len(), m.metrics_totals()))/;
+          ' src/mesh/node/tests.rs
+          git diff --stat; git diff -U0
       # A measurement, Windows only and in the runner's own copy only: in one of
       # the two suites (with rooms / without) the test process asks Windows for
       # a timer that wakes every millisecond instead of about every 10. The
