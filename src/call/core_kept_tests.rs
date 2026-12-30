@@ -208,6 +208,44 @@ fn a_kept_stream_is_handed_over_as_it_is_sent_across_three_epoch_changes() {
     );
 }
 
+/// A node with nowhere to keep hashes nothing of what it sends, so a stream
+/// that began then is in no log, and is not kept when a keeper comes later.
+/// A stream that begins once there is one is kept from its first unit.
+/// Would catch a log whose first units are missing: its heads would match no
+/// stored unit.
+#[test]
+fn a_stream_that_began_with_nowhere_to_keep_is_not_kept_later() {
+    let mut n = full_mesh(&[("alice", 1), ("bob", 2)]);
+    let early = n.publish_audio(0);
+    n.run(100);
+    say_some(&mut n, early, "one", 3);
+    n.nodes[0].core.set_keeper(true);
+    keep(&mut n, early, true);
+    say_some(&mut n, early, "two", 3);
+    assert!(n.nodes[0].kept.is_empty(), "{:?}", n.nodes[0].kept);
+    assert_eq!(
+        events_of(&n, 0),
+        vec![CallEvent::KeepingStopped {
+            stream: early,
+            reason: KEEPING_NO_STORE
+        }]
+    );
+    let late = publish_video(&mut n, 0);
+    n.run(100);
+    keep(&mut n, late, true);
+    say_some(&mut n, late, "three", 3);
+    let kept = units(&n.nodes[0].kept);
+    assert!(!kept.is_empty(), "the later stream is kept");
+    assert_eq!(kept[0].2, 0, "from its first unit");
+    assert_eq!(
+        events_of(&n, 0).last(),
+        Some(&CallEvent::Keeping {
+            stream: late,
+            on: true
+        })
+    );
+}
+
 #[test]
 fn an_unkept_stream_hands_the_keeper_nothing() {
     let mut n = two();
