@@ -3297,6 +3297,55 @@ async fn a_holder_slow_to_decide_keeps_its_ask_through_the_pullers_silence_rewan
     );
 }
 
+/// The same holder, slow to decide, while a piece stream of its is being
+/// read at B for each want: B's silence rule finds the wants quiet and asks
+/// A for none of them again. Would catch the wire not telling the puller
+/// which wants have a stream open (every duplicate piece on a starved
+/// machine followed such a repeat).
+#[tokio::test(start_paused = true)]
+async fn a_want_whose_stream_is_being_read_is_not_asked_again_at_its_holder() {
+    let a_mem = Arc::new(MemStore::new(IdRule::Sha256));
+    let slow = Arc::new(SlowServe {
+        inner: a_mem.clone(),
+        delay: Duration::from_secs(25),
+        asks: AtomicUsize::new(0),
+    });
+    let a = node_over(1, BlobWireConfig::default(), slow.clone(), a_mem);
+    let w = World::of(a, node(2, BlobWireConfig::default()));
+    let chunks = data(1, 3_000);
+    let ids = seed(&w, row(1), &chunks);
+    // A's streams for B's first wants are being read, whichever tag B gives.
+    let reading: Vec<_> = (0..16)
+        .map(|tag| w.b.wire.stream_open(&w.a.peer, tag))
+        .collect();
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    let Some(end) = within(300, pull.done()).await else {
+        panic!("never ended: B {:?} A {:?}", tally(&w.b), tally(&w.a));
+    };
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert_eq!(
+        &*w.b.store.get_blob(&ids[0]).await.unwrap().unwrap(),
+        &*chunks[0]
+    );
+    assert!(
+        w.b.count(crate::blob::pull::PULL_QUIET_IN_STREAM) >= 1,
+        "B's silence rule found the want quiet: {:?}",
+        tally(&w.b)
+    );
+    assert_eq!(
+        w.b.count(crate::blob::pull::PULL_REWANT_SILENCE),
+        0,
+        "and did not ask again: {:?}",
+        tally(&w.b)
+    );
+    assert_eq!(w.a.count(crate::blob::serve::SERVE_REPEAT_JOINED), 0);
+    assert_eq!(w.a.count(crate::blob::serve::SERVE_REPLACED), 0);
+    // A stream that is over is noted no longer.
+    drop(reading);
+    let again = w.b.wire.stream_open(&w.a.peer, 1);
+    drop(again);
+}
+
 /// Would catch a livelock under shed at a slow receiver: B's inbox holds 64
 /// frames, and each 30,000-byte blob is 100 pieces of 300 bytes, so the
 /// holder's streams overrun it. The pieces past a hole are kept, each hole is

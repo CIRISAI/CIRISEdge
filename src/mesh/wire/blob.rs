@@ -201,6 +201,41 @@ pub const MAX_SHED_NOTES: usize = 4_096;
 /// The wants whose pieces the inbox shed since the task last looked, each
 /// with whether a shed piece was its stream's last. Bounded.
 type ShedNotes = Arc<std::sync::Mutex<HashMap<(PeerRef, u32), bool>>>;
+
+/// The most wants whose open streams are noted. A stream past it is read as
+/// any other; its want is only not kept from being asked again.
+pub const MAX_STREAMS_NOTED: usize = 4_096;
+/// Count: a piece stream opened with no room to note it.
+pub const STREAMS_NOTED_FULL: &str = "mesh_blob_streams_noted_full";
+
+/// The wants a holder has a piece stream open for to this node, each with
+/// how many. Bounded.
+type StreamsIn = Arc<std::sync::Mutex<HashMap<(PeerRef, u32), u32>>>;
+
+/// A piece stream that is being read. While it lives, the puller does not
+/// ask the stream's holder for its want again.
+pub struct StreamOpen {
+    table: StreamsIn,
+    key: Option<(PeerRef, u32)>,
+}
+
+impl Drop for StreamOpen {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let mut g = self
+            .table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = g.get_mut(&key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                g.remove(&key);
+            }
+        }
+    }
+}
 /// A pull ended at a shaped-only node: the file is over its bound.
 pub const FILE_TOO_LARGE: &str = "mesh_shape_file_too_large";
 /// A frame dropped because its link carries no blob frames (shaped).
@@ -1347,6 +1382,8 @@ pub struct BlobWire {
     count: CountFn,
     /// Pieces shed at the inbox, noted for the puller.
     shed: ShedNotes,
+    /// The piece streams being read, noted for the puller.
+    streams_in: StreamsIn,
     /// True while a change mark waits in the inbox.
     mark_queued: Arc<std::sync::atomic::AtomicBool>,
     /// A file row was admitted since the last change mark was read.
@@ -1377,6 +1414,7 @@ impl BlobWire {
     ) -> (Self, Blobs, BlobWireTask) {
         let (tx, rx) = mpsc::channel(cfg.inbox.max(1));
         let shed: ShedNotes = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let streams_in: StreamsIn = Arc::new(std::sync::Mutex::new(HashMap::new()));
         // What the puller wants as frames must fit what this inbox can
         // queue: the window is three quarters of it (the rest is control
         // frames). Pieces from streams wait for one of as many places.
@@ -1403,6 +1441,7 @@ impl BlobWire {
         let task = BlobWireTask {
             me,
             shed: Arc::clone(&shed),
+            streams_in: Arc::clone(&streams_in),
             mark_queued: Arc::clone(&mark_queued),
             file_came: Arc::clone(&file_came),
             early_at: None,
@@ -1468,6 +1507,7 @@ impl BlobWire {
             tx,
             count,
             shed,
+            streams_in,
             mark_queued,
             file_came,
             stream_room,
@@ -1532,6 +1572,33 @@ impl BlobWire {
             return;
         };
         self.put(BlobIn::Frame { link, peer, frame });
+    }
+
+    /// A piece stream from `peer` for its want `tag` is being read from now
+    /// until the answer is dropped. The puller does not ask `peer` for that
+    /// want again meanwhile: a repeat makes the holder start over behind the
+    /// pieces already on their way.
+    #[must_use]
+    pub fn stream_open(&self, peer: &PeerRef, tag: u32) -> StreamOpen {
+        let mut g = self
+            .streams_in
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (peer.clone(), tag);
+        let noted = if let Some(n) = g.get_mut(&key) {
+            *n = n.saturating_add(1);
+            true
+        } else if g.len() < MAX_STREAMS_NOTED {
+            g.insert(key.clone(), 1);
+            true
+        } else {
+            (self.count)(STREAMS_NOTED_FULL);
+            false
+        };
+        StreamOpen {
+            table: Arc::clone(&self.streams_in),
+            key: noted.then_some(key),
+        }
     }
 
     /// A piece that arrived on a sealed stream of `link`, attributed to
@@ -1637,6 +1704,8 @@ pub struct BlobWireTask {
     me: PeerRef,
     /// Pieces the inbox shed, noted for the puller.
     shed: ShedNotes,
+    /// The piece streams being read, noted for the puller.
+    streams_in: StreamsIn,
     /// True while the node is suspended: no timer runs.
     quiet: watch::Receiver<bool>,
     /// The load ladder holds new pulls off.
@@ -1985,6 +2054,11 @@ impl BlobWireTask {
                         });
                         self.run_pull(o);
                     }
+                    // Nor is a want whose holder's stream is open here asked
+                    // again at that holder.
+                    let open = self.streams_open();
+                    let o = self.pull_in(PullIn::InStream { open: &open });
+                    self.run_pull(o);
                     let outs = self.pull_in(PullIn::Tick);
                     self.run_pull(outs);
                     for _ in self.disc.expire(self.clock.now_ms()) {
@@ -2039,6 +2113,15 @@ impl BlobWireTask {
 
     /// Hand the pieces the inbox shed to the puller: a want whose shed piece
     /// was its stream's last asks for its hole now, not at silence.
+    /// The wants a holder has a piece stream open for to this node now.
+    fn streams_open(&self) -> Vec<(PeerRef, u32)> {
+        let g = self
+            .streams_in
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.keys().cloned().collect()
+    }
+
     fn take_shed(&mut self) {
         let notes: Vec<((PeerRef, u32), bool)> = {
             let mut g = self
