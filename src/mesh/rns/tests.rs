@@ -1980,6 +1980,9 @@ fn a_websocket_client_to_the_lan_needs_consent() {
     assert_eq!(server.local_network_use(), None);
 }
 
+/// A device that every machine has, and that is no port.
+const A_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 /// A device-backed interface whose device does not exist is a NAMED error, by
 /// kind, before anything is built: the node never starts a retry loop on a
 /// port that is not there.
@@ -2025,13 +2028,13 @@ async fn a_missing_device_is_a_named_error_for_every_device_backed_interface() {
 /// Parameters out of range are named, too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_parameter_out_of_range_is_a_named_error() {
-    let mut bad_sf = rnode("/dev/null");
+    let mut bad_sf = rnode(A_DEVICE);
     bad_sf.sf = 13;
-    let mut bad_cr = rnode("/dev/null");
+    let mut bad_cr = rnode(A_DEVICE);
     bad_cr.cr = 4;
-    let mut bad_air = rnode("/dev/null");
+    let mut bad_air = rnode(A_DEVICE);
     bad_air.airtime_limit_short_pct = Some(120.0);
-    let mut parity = line("/dev/null");
+    let mut parity = line(A_DEVICE);
     parity.parity = "X".to_owned();
     let cases = [
         InterfaceConfig::RNode(bad_sf),
@@ -2039,13 +2042,13 @@ async fn a_parameter_out_of_range_is_a_named_error() {
         InterfaceConfig::RNode(bad_air),
         InterfaceConfig::Serial(parity),
         InterfaceConfig::Ax25Kiss {
-            line: line("/dev/null"),
+            line: line(A_DEVICE),
             callsign: "AB".to_owned(),
             ssid: 1,
             flow_control: false,
         },
         InterfaceConfig::Ax25Kiss {
-            line: line("/dev/null"),
+            line: line(A_DEVICE),
             callsign: "N0CALL".to_owned(),
             ssid: 16,
             flow_control: false,
@@ -2155,20 +2158,22 @@ async fn every_interface_that_needs_no_hardware_builds() {
     }
 }
 
-/// The device-backed interfaces build when their device exists. `/dev/null`
+/// The device-backed interfaces build when their device exists. [`A_DEVICE`]
 /// stands for a port: the node builds and the driver retries opening it in
-/// the background, as it would for a modem that is unplugged.
+/// the background, as it would for a modem that is unplugged. Would catch, on
+/// Windows: a check that asks for a file's details, for a port has none and is
+/// then called missing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_device_backed_interfaces_build_when_the_device_exists() {
     let cases = [
-        InterfaceConfig::RNode(rnode("/dev/null")),
-        InterfaceConfig::Serial(line("/dev/null")),
+        InterfaceConfig::RNode(rnode(A_DEVICE)),
+        InterfaceConfig::Serial(line(A_DEVICE)),
         InterfaceConfig::Kiss {
-            line: line("/dev/null"),
+            line: line(A_DEVICE),
             flow_control: true,
         },
         InterfaceConfig::Ax25Kiss {
-            line: line("/dev/null"),
+            line: line(A_DEVICE),
             callsign: "N0CALL".to_owned(),
             ssid: 1,
             flow_control: false,

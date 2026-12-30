@@ -87,6 +87,7 @@ there, what was measured and what is open. These rows are not in the count of "S
 | R.11 | A row is taken only under the statement id its bytes have | DRIVEN | `src/mesh/driver.rs` | `a_row_that_is_not_the_statement_its_frame_names_is_refused` |
 | R.12 | No blob is served unless the Kernel's gate was asked | DRIVEN when configured | `src/mesh/wire/blob.rs` | `a_blob_is_not_served_on_the_placement_answer_alone`, `a_chunk_of_a_file_with_no_plan_is_asked_about_at_the_gate` |
 | R.13 | An own stream of a call kept as it was sent, with signed heads, and read back; a room can forbid it | BUILT | `src/call/kept.rs`, `src/call/keeper.rs`, `src/call/replay.rs` | `a_kept_call_reads_back_bit_for_bit_as_the_viewer_got_it`, `node_pictures_kept_cross_the_real_layer_whole_and_read_back` |
+| R.14 | A serial device that is there is found on Windows | BUILT | `src/mesh/rns/iface.rs` | `the_device_backed_interfaces_build_when_the_device_exists`, on Windows |
 
 R.13 runs in tests and in `mesh-harness` builds, over a store in memory. In a release build a wish to keep is
 refused by name (`call_keeping_no_store`), because Persist has no doors for a kept stream yet.
