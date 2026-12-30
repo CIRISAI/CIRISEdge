@@ -20,7 +20,9 @@ was written down in [`LEVICULUM_NEEDS.md`](LEVICULUM_NEEDS.md) and not built aro
 
 The second half of the work is with Persist: the two engines share a hot path (a file's bytes from the
 wire into the store) and are to be replaced by one matched pair of releases, Edge 48 and Persist's own
-major.
+major. Persist's side of it is paused since 2026-12-30; its page is
+[`ceg-store/STATE.md`](https://github.com/CIRISAI/CIRISPersist/blob/ceg-store/step1/ceg-store/STATE.md)
+on Persist's branch `ceg-store/step1`. See "Where Persist stands" below.
 
 ## What changed, part by part
 
@@ -123,6 +125,17 @@ construction is a draft that was reviewed once and is not ratified.
 
 It waits for Persist's pull request to be merged and tagged, and then goes into `main`.
 
+### Where Persist stands
+
+From Persist's own page of 2026-12-30, 16:05 UTC. Where it and this page differ, Persist's holds.
+
+- **The doors** (CIRISAI/CIRISPersist#1406) are an open pull request with a green CI. It can be merged alone,
+  at any time. This is all that `store-doors` needs.
+- **The new store** is built and its last round of checks was stopped before its end. It is in no release
+  and not in Persist's `main`.
+- **The mover** of a 63.x store takes statements only so far. No real node can be moved yet.
+- No version and no order of tags is decided there.
+
 ## What was checked
 
 - **`main` on v47.11.0, on Linux:** 2,779 tests of the library suite, the five link tests that run by themselves
@@ -156,7 +169,8 @@ numbers are from one machine with both nodes in one process.
 
 ### Decisions that are the owner's
 
-1. Whether Edge 48.0.0 is the target, and whether kept call streams are part of it.
+1. Whether Edge 48.0.0 waits for Persist's new store, or goes out on today's store once the doors and the
+   stream seal are released; and whether kept call streams are part of it.
 2. Whether the drafts go to the CIRISVerify and Constitution repositories as branches, or to forks.
 3. Whether the two faults that 47.11.0 still has go to `CIRISAI/CIRISEdge` ahead of the major.
 4. Who sets the 1 ms timer on Windows while a call runs: the host's app, Edge behind a setting, or
@@ -175,7 +189,9 @@ kept stream means is the Constitution's to say.
 
 ## The way to a release
 
-The order that Edge and Persist worked out. The owner has not confirmed it yet.
+A proposal from Edge's side. The owner has not confirmed it, and Persist's page names no order of tags.
+Steps 1 and 2 stand by themselves: they give an Edge on today's store, with everything on this page. Steps
+3 and 4 wait for Persist's new store.
 
 1. A CIRISVerify release with the stream seal, and the Constitution's text for it.
 2. Persist's first tag (the doors). Edge's `main` takes `store-doors`.
@@ -193,6 +209,24 @@ Edge 48 is not released before all of these hold:
 - [ ] the threat model is written anew for this line ([`THREAT_MODEL.md`](THREAT_MODEL.md) describes
   44.x and has only the new surface added);
 - [ ] it is in `CIRISAI/CIRISEdge`.
+
+## How to go on from here
+
+For whoever takes this up, in the order in which it unblocks:
+
+1. **When CIRISAI/CIRISPersist#1406 is merged and tagged:** on `store-doors` put the tag in place of the commit
+   in both `ciris-persist` lines of `Cargo.toml`, run the checks below, and merge the branch into `main`.
+   Persist's branch `ceg-store/statement-id-named` follows it: a takedown is then said before a blob's first
+   byte. Edge's test
+   `persist_adapter_a_blob_of_a_file_taken_down_here_is_refused_by_name` can then ask for that.
+2. **When a CIRISVerify release has the stream seal:** move the three CIRISVerify pins to it and take the `[patch]`
+   out of `Cargo.toml`. The patches to bring there are on `drafts/link-stream-seal`.
+3. **When leviculum tags again:** run the picture times with a rate on Windows (entry 8 of the needs) before the pin
+   moves.
+4. **For kept call streams:** the doors in Persist, then a keeper over them in place of the store in memory; the
+   whole of what a store must offer is in the README of `drafts/kept-call-streams`.
+5. **When upstream Edge tags again:** merge the tag into `main`, then `main` into `store-doors`. `docs/TELEMETRY_TOKENS.md`
+   is made by `tools/token_list.py`; take either side and run it again.
 
 ## Room for what comes
 
