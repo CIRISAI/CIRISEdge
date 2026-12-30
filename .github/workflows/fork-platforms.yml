@@ -3,10 +3,9 @@ name: fork platforms
 # Fork only: ci.yml's Linux `test` job, on Windows and macOS, and on Linux with
 # every step run even after a failure. The feature sets and the list of tests
 # that run alone are ci.yml's; keep them the same.
-# Two things differ: the twelve live file tests have a step of their own in both
-# feature sets (ci.yml runs them with the link tests, with rooms-mls only), and
-# the crate under test is built as Cargo.toml says, where ci.yml raises its
-# opt-level to 1.
+# One thing differs: the twelve live file tests have a step of their own in both
+# feature sets (ci.yml runs them with the link tests, with rooms-mls only). The
+# crate under test is built at opt-level 1, as in ci.yml.
 #
 # A manual run can test another commit, and on one system only.
 on:
@@ -132,7 +131,7 @@ jobs:
         env:
           TIMER_1MS: ${{ env.TIMER_WITH_ROOMS }}
         run: >-
-          cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
+          cargo test --config 'profile.dev.package.ciris-edge.opt-level=1' --lib --features "transport-reticulum mesh-harness test-anchor" --
           ${{ (github.event_name == 'push' || inputs.show_output) && '--show-output' || '' }}
           --skip node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
           --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
@@ -143,7 +142,7 @@ jobs:
       - name: cargo test --lib (real-node link tests, alone)
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: >-
-          cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
+          cargo test --config 'profile.dev.package.ciris-edge.opt-level=1' --lib --features "transport-reticulum mesh-harness test-anchor" --
           --test-threads 1
           node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
           node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
@@ -155,7 +154,7 @@ jobs:
         env:
           RUST_BACKTRACE: 1
         run: >-
-          cargo test --lib --features "transport-reticulum mesh-harness test-anchor" --
+          cargo test --config 'profile.dev.package.ciris-edge.opt-level=1' --lib --features "transport-reticulum mesh-harness test-anchor" --
           ${{ (github.event_name == 'push' || inputs.show_output) && '--show-output' || '' }}
           live_receipt_tests::
       - name: cargo test --lib (no rooms-mls)
@@ -163,7 +162,7 @@ jobs:
         env:
           TIMER_1MS: ${{ env.TIMER_NO_ROOMS }}
         run: >-
-          cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
+          cargo test --config 'profile.dev.package.ciris-edge.opt-level=1' --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
           ${{ (github.event_name == 'push' || inputs.show_output) && '--show-output' || '' }}
           --skip node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
           --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
@@ -174,7 +173,7 @@ jobs:
       - name: cargo test --lib (no rooms-mls, real-node link tests, alone)
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: >-
-          cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
+          cargo test --config 'profile.dev.package.ciris-edge.opt-level=1' --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
           --test-threads 1
           node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
           node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
@@ -186,7 +185,7 @@ jobs:
         env:
           RUST_BACKTRACE: 1
         run: >-
-          cargo test --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
+          cargo test --config 'profile.dev.package.ciris-edge.opt-level=1' --lib --no-default-features --features "transport-reticulum mesh-harness test-anchor" --
           ${{ (github.event_name == 'push' || inputs.show_output) && '--show-output' || '' }}
           live_receipt_tests::
 
