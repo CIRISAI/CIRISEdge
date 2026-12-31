@@ -1,5 +1,22 @@
 # CIRISEdge Release Notes
 
+# v47.11.1: a security update
+
+**Take this one soon.** A device that somebody had removed from their account could still sign one record about
+itself and unsettle what had been signed before. If it was the person's first device, what their other devices sign
+counted as unproven (47.11.0). If it was a later one, what it had signed for the person was refused (47.9.0 to
+47.11.0). It takes a device that belonged to the person once; a stranger cannot do it (CIRISVerify v27.4.1).
+
+**Connections hold better.** Where a line had been full, a connection could be given up after two lost messages,
+though the other end was still there. And a call goes on while strangers flood a slow machine (leviculum
+v0.36.0+ciris.6).
+
+**One entry that is not complete no longer stops a whole room** or somebody's list of devices. Only that entry waits
+until what it names is here (persist v63.10.1).
+
+The store stays as it is with 47.11.0. After the update each entry is checked once more when it is first read, so the
+first start can take a little longer on a device that holds a lot.
+
 # v47.11.0: one agent on several devices
 
 **Back up the store before the first start.** The store is changed when this version opens it for the first time
