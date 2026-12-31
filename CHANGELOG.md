@@ -4,7 +4,7 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 
 ## 47.11.1
 
-A security release. persist v63.10.0 brings no migration: the store stays as 47.11.0 has it.
+A security release. persist v63.10.1 brings no migration: the store stays as 47.11.0 has it.
 
 ### Security
 - **CIRISVerify v27.4.1** (#1296). A device that was taken off a person's list could sign one record about itself and
@@ -16,11 +16,11 @@ A security release. persist v63.10.0 brings no migration: the store stays as 47.
 - **A link that had only lost two messages is no longer given up** (leviculum#113). Where a line had been full
   before, the last two messages of a conversation, each lost once, ended their link within two seconds.
 - **In a flood over UDP a call goes on, on a slow machine too** (leviculum#48).
-- **One row that names something nobody has no longer stops a room or a person's device list** (persist v63.10.0).
+- **One row that names something nobody has no longer stops a room or a person's device list** (persist v63.10.1).
   Only that row waits, whoever signed it. For a change of a room's members it was so already.
 
 ### Changed
-- **persist v63.10.0, with Kernel 0.17.0.** Each statement is proved once more when it is first read after the
+- **persist v63.10.1, with Kernel 0.17.0.** Each statement is proved once more when it is first read after the
   update, and the proof is kept. A statement that is answered with `machine_key_under_person` is held and no longer
   refused: a row that comes later can settle it. **For hosts:** `BlobError::HashMatchedKnownBad` is gone, and a host
   with its own pin of CIRISVerify's crates moves it to v27.4.1 in the same step. persist's changelog has the rest.

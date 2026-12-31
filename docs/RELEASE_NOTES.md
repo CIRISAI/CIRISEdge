@@ -12,7 +12,7 @@ though the other end was still there. And a call goes on while strangers flood a
 v0.36.0+ciris.6).
 
 **One entry that is not complete no longer stops a whole room** or somebody's list of devices. Only that entry waits
-until what it names is here (persist v63.10.0).
+until what it names is here (persist v63.10.1).
 
 The store stays as it is with 47.11.0. After the update each entry is checked once more when it is first read, so the
 first start can take a little longer on a device that holds a lot.
