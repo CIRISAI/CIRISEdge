@@ -3080,7 +3080,9 @@ impl LinkTask {
     /// - `SendStalled`: the stall guard decides whether the link lives; this
     ///   task counts it and carries on.
     /// - `Closed`: the link is gone: end.
-    /// - anything else: close the link, counted by its token.
+    /// - `Suspended`: the node goes to sleep and closes its links; this one
+    ///   ends, counted and not refused: nobody turned anything away.
+    /// - anything else: close the link, a refusal by its token.
     async fn send_checked(&mut self, bytes: Vec<u8>) {
         let mut tries = 0u32;
         loop {
@@ -3102,6 +3104,12 @@ impl LinkTask {
                     return;
                 }
                 Err(LinkError::Closed) => {
+                    self.done = true;
+                    return;
+                }
+                Err(LinkError::Suspended) => {
+                    self.bump(LinkError::Suspended.token());
+                    self.layer.close(self.link).await;
                     self.done = true;
                     return;
                 }

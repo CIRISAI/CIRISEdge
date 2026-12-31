@@ -57,6 +57,9 @@ is sent frames and datagrams as before.
   only four for owner rows, for all who ask together. Where some people add each other at once, an answer was forgotten
   before its asker had it; the repeat ran again and the asker's next request was refused for 0.4 s. It remembers 16 at
   least, and of these the one who asks most loses their oldest. 47.11.0 has this fault.
+- **A node that is suspended reports no refusal of its own making.** A frame that went out in that moment, a phone's app
+  going to the background, was booked as the refusal `link_suspended`. It is counted now, as every other wait is.
+  47.11.0 has this fault.
 - **A datagram that is only late is not asked for again and again.** On a line that hands datagrams out of order, those
   repeats used up the share meant for what was lost, and a large picture did not come whole. What may be a sound is
   asked for after 5 ms, as before.

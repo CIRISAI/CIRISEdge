@@ -753,7 +753,7 @@ async fn a_request_and_a_bulk_start_while_suspended_start_nothing() {
         matches!(r, Err(MeshError::Dial(LinkError::Suspended))),
         "{r:?}"
     );
-    assert_eq!(refusals(&p.ma), 0, "{:?}", p.ma.metrics_totals());
+    assert_eq!(refusals(&p.ma), 0, "{:?}", p.ma.refusal_totals());
     // A bulk start on a link whose peer agreed does nothing while quiet.
     p.ma.sh.bulk.agree(&p.b.me);
     let (tx, _rx) = mpsc::channel(1);

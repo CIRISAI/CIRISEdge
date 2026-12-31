@@ -66,6 +66,8 @@ Each part names the commit to read on `main`. The commit messages hold the reaso
   remembered four answers for owner rows, for all who ask together. In the test where four people add each
   other at once that was so in 25 of 96 runs, and since the mend in none of 216. 47.11.0 has this; it costs a
   moment and nothing else that was found.
+- A frame that went out in the moment a node was suspended was reported to the host as a refusal, though nobody
+  had refused anything. It is only counted now. 47.11.0 has this.
 - A row that came after its link was gone was counted as a full stranger limit (fe275d41). 47.11.0 has
   the same fix, under the same name.
 - A wire that was told to stop left its store questions running (34960047).
@@ -165,6 +167,9 @@ From Persist's own page of 2026-12-30, 16:05 UTC. Where it and this page differ,
   twice, above, and it is mended since.
 - **`store-doors` with the serial devices found (81273d61), on Linux, macOS and Windows:** all passes, with and
   without rooms, with the link tests and the slow file tests. It is the first commit with no failure anywhere.
+- **`main` with the answers remembered (c2c9d02b), on Linux, macOS and Windows:** two tests failed, each in one
+  suite of eight. On Windows, the refusal that a suspended node booked, above, mended since. On macOS, a voice on
+  a line that takes two thirds of it: 288 sounds came where 290 are asked for and 291 to 293 are usual.
 - **What an older Windows figure is worth:** the line that the call tests simulate waited on Windows' coarse timer
   and was 10 to 14 ms late by itself. That, and no fault of Edge, made pictures and sounds go missing there
   (14 and 31 of 600 runs; none of 600 with the line alone made precise). Since c21a965b it is precise: 200

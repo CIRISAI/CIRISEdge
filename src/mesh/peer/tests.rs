@@ -1800,8 +1800,12 @@ impl LinkLayer for Seam {
 }
 
 fn spawn_on(layer: &Arc<Seam>, t: &Tn) -> Dn {
+    spawn_counted(layer, t, PeerStats::default())
+}
+
+fn spawn_counted(layer: &Arc<Seam>, t: &Tn, stats: PeerStats) -> Dn {
     let (tx, ups) = mpsc::channel(8);
-    let stats = Arc::new(PeerStats::default());
+    let stats = Arc::new(stats);
     let l: Arc<dyn LinkLayer> = layer.clone();
     let st: Arc<dyn StorePort> = t.store.clone();
     tokio::spawn(run_links_with(
@@ -1894,6 +1898,39 @@ async fn peer_a_stalled_send_is_counted_and_the_link_lives() {
     ));
     ua.frames_out.send(have()).await.unwrap();
     assert_eq!(recv_frame(&mut ub).await.frame, have());
+}
+
+/// A frame goes out in the moment in which the node is suspended. Would catch a link that
+/// books that as a refusal, which the host is shown as one, though nobody refused anything;
+/// and one that stays up.
+#[tokio::test]
+async fn peer_a_send_while_suspended_ends_the_link_and_is_no_refusal() {
+    let net = MemNet::new(1132);
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    know(&a, &b);
+    know(&b, &a);
+    let clock = crate::mesh::driver::ManualClock::with_wall(0, NOW_MS);
+    let rec = Arc::new(crate::mesh::metrics::Recorder::new(Arc::new(clock)));
+    let sa = Seam::new(net.node(a.dest));
+    let mut da = spawn_counted(&sa, &a, PeerStats::with_recorder(Arc::clone(&rec)));
+    let mut db = spawn_node(&net, &b);
+    da.layer.dial(&Destination { hash: b.dest }).await.unwrap();
+    let mut ua = next_up(&mut da).await;
+    let mut ub = next_up(&mut db).await;
+    attributed(&mut ua).await;
+    attributed(&mut ub).await;
+    sa.script(0, vec![LinkError::Suspended]);
+    ua.frames_out.send(have()).await.unwrap();
+    // The far end sees the link close.
+    let closed = async { while ub.frames_in.recv().await.is_some() {} };
+    let closed = tokio::time::timeout(Duration::from_secs(10), closed).await;
+    assert!(closed.is_ok());
+    assert_eq!(da.stats.get("link_suspended"), 1);
+    assert!(
+        rec.refusal_totals().is_empty(),
+        "{:?}",
+        rec.refusal_totals()
+    );
 }
 
 /// Would catch a closed link left half open, and an unknown failure that
