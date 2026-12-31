@@ -27,6 +27,9 @@ in. It is found now. 47.11.0 has this fault. Edge has not been run with a radio 
 
 **Two more faults closed**, one in how a row is taken and one in how a file is given out. 47.11.0 has both.
 
+**Smaller things.** Where several people add each other at once, one of the steps was now and then refused for half a
+second. And an app that went to the background could be told of a refusal that never was. 47.11.0 has both.
+
 **Keeping your own part of a call** is built and tested, and waits for the store. A person will be able to keep what
 they said and showed themselves, never what others did, and a room can forbid it.
 

@@ -4,7 +4,7 @@ This page says what the refactor is, what is done, where it lives, what has been
 still open. It is written for whoever takes the work over or reviews it. It is not a release: the
 crate still calls itself 47.11.0, and nothing here has gone to `CIRISAI/CIRISEdge`.
 
-State of 2026-12-30, on Edge v47.11.0.
+State of 2026-12-31, on Edge v47.11.0.
 
 ## In short
 
@@ -169,7 +169,12 @@ From Persist's own page of 2026-12-30, 16:05 UTC. Where it and this page differ,
   without rooms, with the link tests and the slow file tests. It is the first commit with no failure anywhere.
 - **`main` with the answers remembered (c2c9d02b), on Linux, macOS and Windows:** two tests failed, each in one
   suite of eight. On Windows, the refusal that a suspended node booked, above, mended since. On macOS, a voice on
-  a line that takes two thirds of it: 288 sounds came where 290 are asked for and 291 to 293 are usual.
+  a line that takes two thirds of it: 288 sounds came where 290 are asked for. That is a thin bound and not the
+  refactor: over 200 runs a build v47.11.0 itself and this fork both give 291, and the latest sound comes after
+  264 ms in the middle in both.
+- **`main` (76097f7f) and `store-doors` (a9b4c53f), on Linux, macOS and Windows:** all passes on both, with and
+  without rooms, with the link tests and the slow file tests. On `main` also `ci.yml`, the Android build and both iOS
+  builds. **This is the code as it stands.**
 - **What an older Windows figure is worth:** the line that the call tests simulate waited on Windows' coarse timer
   and was 10 to 14 ms late by itself. That, and no fault of Edge, made pictures and sounds go missing there
   (14 and 31 of 600 runs; none of 600 with the line alone made precise). Since c21a965b it is precise: 200
@@ -207,8 +212,9 @@ numbers are from one machine with both nodes in one process.
 1. Whether Edge 48.0.0 waits for Persist's new store, or goes out on today's store once the doors and the
    stream seal are released; and whether kept call streams are part of it.
 2. Whether the drafts go to the CIRISVerify and Constitution repositories as branches, or to forks.
-3. Whether the mends of the three faults that 47.11.0 still has (a row under another's name, a blob without
-   the Kernel's gate, serial devices on Windows) go to `CIRISAI/CIRISEdge` ahead of the major.
+3. Whether the mends of the faults that 47.11.0 still has go to `CIRISAI/CIRISEdge` ahead of the major. Three
+   matter: a row under another's name, a blob without the Kernel's gate, serial devices on Windows. Two are
+   small: a request that runs twice, and a refusal reported where a node was only suspended.
 4. Who sets the 1 ms timer on Windows while a call runs: the host's app, Edge behind a setting, or
    nobody.
 5. Where the issue for the kept streams' rulings goes in the Constitution's repository.
