@@ -62,6 +62,12 @@ Each part names the commit to read on `main`. The commit messages hold the reaso
 - **On Windows every serial device was refused as missing**, a plugged-in radio like one that is not there
   (97e0efb7). Edge asked for a file's details, which a port on Windows does not give. Shown on a machine with
   a real port, which the driver opens. **47.11.0 still has this.**
+- A request whose answer was lost on the way could run twice, and its asker's next one was refused for 0.4 s. The door
+  remembered four answers for owner rows, for all who ask together. In the test where four people add each
+  other at once that was so in 25 of 96 runs, and since the mend in none of 216. 47.11.0 has this; it costs a
+  moment and nothing else that was found.
+- A frame that went out in the moment a node was suspended was reported to the host as a refusal, though nobody
+  had refused anything. It is only counted now. 47.11.0 has this.
 - A row that came after its link was gone was counted as a full stranger limit (fe275d41). 47.11.0 has
   the same fix, under the same name.
 - A wire that was told to stop left its store questions running (34960047).
@@ -144,7 +150,7 @@ From Persist's own page of 2026-12-30, 16:05 UTC. Where it and this page differ,
 
 - **`main` on v47.11.0, on Linux:** 2,779 tests of the library suite, the five link tests that run by themselves
   and the twelve slow file tests (real stores, real streams) pass, none fails. 21 are run by name only.
-- **`store-doors` on v47.11.0, on Linux:** the same, with 2,807 tests of the library suite.
+- **`store-doors` on v47.11.0, on Linux:** the same, with 2,808 tests of the library suite.
 - **`main` before v47.11.0 (c422e396), on Linux, macOS and Windows:** the whole suite with and without
   rooms, the link tests and the slow file tests. On Windows two tests of the settings for serial and radio
   devices fail, as on every commit up to the mend 97e0efb7. The iOS builds of that commit got no machine.
@@ -153,13 +159,22 @@ From Persist's own page of 2026-12-30, 16:05 UTC. Where it and this page differ,
   the test of large pictures. macOS passes all, and both iOS builds are green.
 - **`store-doors` on v47.11.0 (2c4ede4d), on Linux, macOS and Windows:** the same. On Windows the same two
   fail; on macOS, in one of two suites, a listener had 526 of 540 sounds where a line becomes narrow, and 530
-  are asked for. Whether 47.11.0 has to do with that is being measured.
+  are asked for. 47.11.0 has nothing to do with it: over 200 runs a build on Linux the builds before and
+  after it do not differ. The 14 sounds came and were too old to be played: in the second in which the line
+  narrows the latest sound is 350 to 400 ms late in any run, close under what a listener takes.
+- **`main` with the serial devices found (53af20f7), on Linux, macOS and Windows:** all passes, on Windows for the
+  first time. In `ci.yml` one test failed, of four people who add each other at once; that was the request run
+  twice, above, and it is mended since.
+- **`store-doors` with the serial devices found (81273d61), on Linux, macOS and Windows:** all passes, with and
+  without rooms, with the link tests and the slow file tests. It is the first commit with no failure anywhere.
+- **`main` with the answers remembered (c2c9d02b), on Linux, macOS and Windows:** two tests failed, each in one
+  suite of eight. On Windows, the refusal that a suspended node booked, above, mended since. On macOS, a voice on
+  a line that takes two thirds of it: 288 sounds came where 290 are asked for and 291 to 293 are usual.
 - **What an older Windows figure is worth:** the line that the call tests simulate waited on Windows' coarse timer
   and was 10 to 14 ms late by itself. That, and no fault of Edge, made pictures and sounds go missing there
   (14 and 31 of 600 runs; none of 600 with the line alone made precise). Since c21a965b it is precise: 200
   runs on Windows without a failure, and the latest of a run's pictures after 58 ms in the middle, where it was
-  128. Every
-  Windows figure from before it carries that lateness; two commits compared on one machine stand.
+  128. Every Windows figure from before it carries that lateness; two commits compared on one machine stand.
 - **Files on v47.11.0:** where the first answer is lost a file is whole after 12 to 15 s; it was 33 to 37 s before.
 - **On Linux, each commit that changed code:** the library suite, clippy with four sets of features, the documentation
   build, formatting and the token list, all with warnings as errors.
