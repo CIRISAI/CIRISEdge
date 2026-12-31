@@ -873,7 +873,6 @@ fn blob_fault(e: &ciris_persist::federation::blobs::BlobError) -> DisclosureFaul
         | B::InvalidArgument(_)
         | B::AttestationEmissionFailed(_)
         | B::TrustBelowThreshold { .. }
-        | B::HashMatchedKnownBad { .. }
         | B::RangeNotSatisfiable { .. }
         | B::RangeSpansExternalChunk { .. }
         | B::NotGranted { .. }
