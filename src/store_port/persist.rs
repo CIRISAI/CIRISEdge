@@ -148,7 +148,12 @@ fn anchor_outcome_of(a: &engine_contact::PreSealAdmission, node: PeerRef) -> Anc
     AnchorOutcome::Anchored { peer: node }
 }
 
-/// What the owner door decided.
+/// The wait of an owner check whose binding is not all here, or not all proven.
+fn owner_binding_incomplete() -> OwnerOutcome {
+    OwnerOutcome::Waiting(WaitKind::Other(Arc::from("owner_binding_incomplete")))
+}
+
+/// What the owner door decided, by its own answer alone ([`PersistStore::owner_outcome`]).
 fn owner_outcome_of(o: &engine_contact::ContactOwner) -> OwnerOutcome {
     use ciris_persist::federation::edition2::ingest::ReplicatedStatementOutcome;
     for out in &o.outcomes {
@@ -159,9 +164,7 @@ fn owner_outcome_of(o: &engine_contact::ContactOwner) -> OwnerOutcome {
         }
     }
     match &o.kernel_owner {
-        KernelOwner::Waiting { .. } => {
-            OwnerOutcome::Waiting(WaitKind::Other(Arc::from("owner_binding_incomplete")))
-        }
+        KernelOwner::Waiting { .. } => owner_binding_incomplete(),
         _ => OwnerOutcome::Admitted {
             resolved: o.owner_resolved,
         },
@@ -1879,6 +1882,45 @@ impl PersistStore {
         Ok(held.map(|h| held_wait(&h.reason, &h.detail)))
     }
 
+    /// What the owner door decided about `binding`.
+    ///
+    /// Since persist v63.10.0 the reading goes on without a statement whose key is not
+    /// proven yet, and says "no owner" where it said "waits". It is still a wait: with that
+    /// key's record the binding counts. Taken for an answer it would end a contact code's
+    /// owner check for good. The statements themselves are asked, not this door's outcomes:
+    /// asked a second time those say only that the rows are held. And only those given
+    /// here: what anybody else signs over the same row makes nobody wait.
+    async fn owner_outcome(
+        &self,
+        o: &engine_contact::ContactOwner,
+        binding: &[Arc<[u8]>],
+    ) -> Result<OwnerOutcome, PortError> {
+        use ciris_persist::ask::admit::VoiceReading;
+        let out = owner_outcome_of(o);
+        if !matches!(out, OwnerOutcome::Admitted { resolved: false }) {
+            return Ok(out);
+        }
+        let given: BTreeSet<[u8; 32]> = binding
+            .iter()
+            .filter_map(|st| statement_id_of(st))
+            .collect();
+        let rows: BTreeSet<[u8; 32]> = binding
+            .iter()
+            .filter_map(|st| row_of(st))
+            .map(|r| r.0)
+            .collect();
+        for row in rows {
+            let read = self.engine.voice_readings(&row).await;
+            let waits = |(id, v): &([u8; 32], VoiceReading)| {
+                given.contains(id) && matches!(v, VoiceReading::Waiting(_))
+            };
+            if read.map_err(|e| port_error(&e))?.iter().any(waits) {
+                return Ok(owner_binding_incomplete());
+            }
+        }
+        Ok(out)
+    }
+
     async fn finish(&self, r: Result<Mapped, EngineError>) -> Result<PutOutcome, PortError> {
         match r {
             Ok(Mapped::Done(o)) => Ok(o),
@@ -2799,7 +2841,7 @@ impl StorePort for PersistStore {
             .admit_contact_owner_rows(&peer.0, &identity, owner_key_record, binding)
             .await
         {
-            Ok(o) => Ok(owner_outcome_of(&o)),
+            Ok(o) => self.owner_outcome(&o, binding).await,
             Err(EngineError::MalformedRow { reason, .. }) => {
                 Ok(OwnerOutcome::Refused { token: reason })
             }
@@ -2827,7 +2869,7 @@ impl StorePort for PersistStore {
                 .admit_contact_owner_rows(&node, &identity, owner_key_record, binding)
                 .await
             {
-                Ok(o) => return Ok(owner_outcome_of(&o)),
+                Ok(o) => return self.owner_outcome(&o, binding).await,
                 // Nothing stored on a refusal: try the code's next node.
                 Err(EngineError::MalformedRow { reason, .. }) => {
                     refusal.get_or_insert(reason);
