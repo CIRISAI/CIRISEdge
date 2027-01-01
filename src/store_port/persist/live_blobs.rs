@@ -412,6 +412,24 @@ async fn store_port_live_blobs_a_chunked_file_without_its_manifest_asks_for_it()
         .await
         .unwrap();
     assert!(matches!(may, MayServe::No(_)), "{may:?}");
+
+    // The publisher's own path says why nothing was kept. A row that is not
+    // held is a wait (it read as a refused manifest), and a file that names a
+    // digest is the manifest's refusal.
+    let each = ciris_persist::ask::chunks::DEFAULT_CHUNK_BYTES;
+    let plan = ciris_persist::ask::chunks::plan_file(&stream, &vec![5u8; 40_000], each, None)
+        .expect("a plan");
+    let not_held = s.keep_planned(&RowId([9; 32]), &stream, &plan).await;
+    assert!(
+        matches!(&not_held, Err(PortError::Unavailable(n)) if n == crate::store_port::BLOB_PUBLISH_WAITS),
+        "{not_held:?}"
+    );
+    let (_st, one_blob) = r.put_inline(&vec![6u8; 20_000]).await;
+    let not_chunked = s.keep_planned(&one_blob, &stream, &plan).await;
+    assert!(
+        matches!(&not_chunked, Err(PortError::Unavailable(n)) if n == crate::store_port::BLOB_MANIFEST_REFUSED),
+        "{not_chunked:?}"
+    );
 }
 
 /// Write a blob in three parts; it comes back the same through the row.
@@ -495,7 +513,7 @@ async fn store_port_live_blobs_a_row_admitted_elsewhere_keeps_the_parked_bytes_a
 async fn store_port_live_blobs_a_full_park_is_a_wait() {
     let r = room(0xb8).await;
     let s = &r.live.store;
-    let cap = s.inline_cap().unwrap();
+    let cap = s.inline_cap();
     let fits = ciris_persist::ask::blobs::PARK_MAX_BYTES / cap;
     let mut answers = Vec::new();
     for i in 0..=fits {
@@ -519,7 +537,7 @@ async fn store_port_live_blobs_a_full_park_is_a_wait() {
 async fn store_port_live_blobs_the_bounds_refuse_by_fixed_tokens() {
     let r = room(0xb5).await;
     let s = &r.live.store;
-    let cap = s.inline_cap().expect("the backend states its cap") as u64;
+    let cap = s.inline_cap() as u64;
     assert_eq!(cap, 1024 * 1024, "the store's default inline cap");
     let over = s.begin_blob(&[], cap + 1).await.unwrap();
     assert_eq!(over, Err(RefusalName::new(BLOB_OVER_CAP)));
@@ -634,19 +652,13 @@ async fn store_port_live_blobs_a_withdrawn_file_is_kept_by_its_signer_and_cut_fo
         use base64::Engine as _;
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(o.kid)
     };
-    let cut = match s.engine.backend() {
-        ciris_persist::engine::BackendDispatch::Sqlite(b) => {
-            // Under the reported keys, as the port's own cut runs.
-            Box::pin(ciris_persist::ask::own_copy::with_device_keys(
-                Some(std::collections::BTreeSet::new()),
-                ciris_persist::ask::blobs::cut_if_withdrawn(b.as_ref(), &row_engine(&row), &other),
-            ))
-            .await
-            .expect("the cut")
-        }
-        #[allow(unreachable_patterns)]
-        _ => panic!("sqlite backend"),
-    };
+    // Under the reported keys, as the port's own cut runs.
+    let cut = ciris_persist::ask::own_copy::with_device_keys(
+        Some(std::collections::BTreeSet::new()),
+        Box::pin(s.engine.cut_withdrawn_file_blob(&row_engine(&row), &other)),
+    )
+    .await
+    .expect("the cut");
     assert!(
         cut,
         "a node that did not sign the file cuts its withdrawn bytes"

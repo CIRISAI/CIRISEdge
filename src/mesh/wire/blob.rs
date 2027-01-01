@@ -179,10 +179,10 @@ use crate::mesh::wire::disclosure::{
     TOKEN_SET_REFUSED, TOKEN_SET_WAITS,
 };
 use crate::store_port::{
-    AdoptItem, AdoptOutcome, BlobId, BlobLink, BlobVerdict, BlobWait, Holders, MayServe,
-    OwnReceipt, PeerRef, PlanStep, PortError, Published, ReadAnswer, ReceiptState, RefusalName,
-    RowId, SetKept, StorePort, WaitKind, WriteOutcome, BLOB_WORD_BYTES_IN_ROW, MAX_HAS_BLOBS,
-    MAY_SERVE_NOT_HELD,
+    AdoptItem, AdoptOutcome, BlobId, BlobLink, BlobPart, BlobVerdict, BlobWait, Holders, MayServe,
+    OwnReceipt, PeerRef, PlanStep, PortError, Published, ReadAnswer, ReceiptState, ReceiveBegun,
+    RefusalName, RowId, SetKept, StorePort, WaitKind, WriteOutcome, BLOB_WORD_BYTES_IN_ROW,
+    MAX_HAS_BLOBS, MAY_SERVE_NOT_HELD,
 };
 
 /// The sink for a count: the runtime passes its recorder.
@@ -258,6 +258,12 @@ pub const STREAM_OPENED: &str = "blob_wire_stream_opened";
 pub const STREAM_IDLE_END: &str = "blob_wire_stream_idle_end";
 /// A part's stream writer had no room for a piece; the piece was dropped.
 pub const STREAM_QUEUE_FULL: &str = "blob_wire_stream_queue_full";
+/// A blob could not begin at the store: as many receivers are open as the
+/// wire allows (`BlobWireConfig::receivers_max`). It is asked for again.
+pub const RECEIVERS_FULL: &str = "blob_wire_receivers_full";
+/// A receiver got no byte for `BlobWireConfig::receiver_idle_ms` and was
+/// given up. Its blob is asked for again.
+pub const RECEIVER_IDLE: &str = "blob_wire_receiver_idle";
 /// A piece arrived on a stream.
 pub const STREAM_PIECE_IN: &str = "blob_wire_stream_piece_in";
 /// A piece was handed to the stream of its part.
@@ -313,6 +319,9 @@ pub const CHUNK_WAIT_MANIFEST: &str = "mesh_chunk_wait_manifest";
 pub const CHUNK_REFUSED_NOT_THE_CHUNK: &str = "mesh_chunk_refused_not_the_chunk";
 /// A chunk of a file a held withdrawal retracts: refused.
 pub const CHUNK_REFUSED_WITHDRAWN: &str = "mesh_chunk_refused_withdrawn";
+/// A blob of a file that is taken down at this node: not kept, and its pull
+/// ends.
+pub const TAKEN_DOWN: &str = "mesh_blob_taken_down";
 /// A chunk (or manifest) of a chunked file passed the serve gate.
 pub const CHUNK_SERVED: &str = "mesh_chunk_served";
 /// The store's placement question said yes for a blob the Kernel's gate was
@@ -470,6 +479,13 @@ pub struct BlobWireConfig {
     /// The least time between two owed scans, in milliseconds. Store
     /// changes inside it are coalesced into one scan when it is up.
     pub owed_scan_every_ms: u64,
+    /// The most blobs being written to the store at once, one receiver for
+    /// each want that brought a byte. The store may hold each up to its
+    /// declared length until it is finished.
+    pub receivers_max: usize,
+    /// How long a receiver may go without a byte before it is given up, in
+    /// milliseconds: its blob is asked for again from its start.
+    pub receiver_idle_ms: u64,
 }
 
 impl Default for BlobWireConfig {
@@ -491,6 +507,10 @@ impl Default for BlobWireConfig {
             owed_max: OwedMax::ByClass,
             device_class: None,
             owed_scan_every_ms: OWED_SCAN_EVERY_MS,
+            // Every pull running, each with all its chunks in flight and a
+            // second want out for each (the endgame, a quiet holder).
+            receivers_max: 96,
+            receiver_idle_ms: 60_000,
         }
     }
 }
@@ -1281,7 +1301,7 @@ enum BlobIn {
     },
     ServeRead {
         read: u32,
-        bytes: Option<Arc<[u8]>>,
+        part: Option<BlobPart>,
     },
     Plan {
         row: RowId,
@@ -1308,6 +1328,13 @@ enum BlobIn {
         outcomes: Vec<AdoptOutcome>,
         /// Single-blob files whose bytes the store kept: `here` is owed.
         kept: Vec<(RowId, BlobId)>,
+    },
+    /// The store's answer for a blob written to it as it arrived.
+    Stored {
+        recv: u32,
+        outcome: AdoptOutcome,
+        /// The blob, when the store kept it: `here` is owed.
+        kept: Option<(RowId, BlobId)>,
     },
     /// The sender's gate waits on the node's own `here`: it is signed now, and
     /// the ask is answered as the wait it is.
@@ -1465,6 +1492,10 @@ impl BlobWire {
             count: Arc::clone(&count),
             jobs: JoinSet::new(),
             queued_jobs: VecDeque::new(),
+            receivers: HashMap::new(),
+            receiving: JoinSet::new(),
+            receivers_max: cfg.receivers_max.max(1),
+            receiver_idle: Duration::from_millis(cfg.receiver_idle_ms.max(1)),
             local: VecDeque::new(),
             links: HashMap::new(),
             link_of: HashMap::new(),
@@ -1738,6 +1769,14 @@ pub struct BlobWireTask {
     count: CountFn,
     jobs: JoinSet<()>,
     queued_jobs: VecDeque<Job>,
+    /// The blobs being written to the store, by the pull core's receiver:
+    /// the queue of each one's task. Dropping a queue gives its blob up.
+    receivers: HashMap<u32, mpsc::UnboundedSender<Received>>,
+    /// Their tasks. They end with the wire, and each store receiver with its
+    /// task.
+    receiving: JoinSet<()>,
+    receivers_max: usize,
+    receiver_idle: Duration,
     local: VecDeque<BlobIn>,
     /// Links by handle, for inbound frames.
     links: HashMap<LinkHandle, (PeerRef, LinkRec)>,
@@ -1865,6 +1904,8 @@ enum Job {
     Read {
         read: u32,
         id: BlobId,
+        from: u32,
+        len: u32,
     },
     Plan(RowId),
     Chunks {
@@ -1916,6 +1957,141 @@ struct AdoptGate {
     shaped: Vec<bool>,
 }
 
+/// What the receive gate is asked for a blob written to the store as it
+/// arrives.
+struct ReceiveGate {
+    /// The file is several chunks (a manifest was kept first).
+    chunked: bool,
+    link: BlobLink,
+}
+
+/// A blob arriving from one sender.
+struct Arriving {
+    row: RowId,
+    id: BlobId,
+    total: u32,
+    from: PeerRef,
+    /// `None`: the row's plan is not known here, and no gate is asked.
+    gate: Option<ReceiveGate>,
+}
+
+/// What the wire hands a receiver's task.
+enum Received {
+    /// The next bytes, in order.
+    Bytes(Arc<[u8]>),
+    /// Every byte was handed on.
+    All,
+}
+
+/// What the receive gate says to keeping `blob`'s bytes; `None`: go.
+async fn receive_gate(
+    store: &dyn StorePort,
+    count: &CountFn,
+    blob: &Arriving,
+) -> Option<AdoptOutcome> {
+    let g = blob.gate.as_ref()?;
+    match ask_gate(count, || {
+        store.may_receive_blob(&blob.from, &blob.row, &blob.id, &g.link)
+    })
+    .await
+    {
+        Ok(v) => match counted(v, count) {
+            BlobVerdict::Go => None,
+            BlobVerdict::Wait(_) => Some(AdoptOutcome::Defer {
+                retry_after_ms: GATE_RETRY_MS,
+            }),
+            BlobVerdict::Refuse(name) => Some(AdoptOutcome::Refused {
+                retryable: receipt_pending(&name.0),
+                name,
+            }),
+        },
+        Err(()) => Some(AdoptOutcome::Defer {
+            retry_after_ms: UNAVAILABLE_ADOPT_RETRY_MS,
+        }),
+    }
+}
+
+/// Write one arriving blob to the store: the store's begin, each run of
+/// bytes as it comes, and at the end the receive gate and the store's finish.
+/// The gate is asked once here, when every byte is in: it was asked before
+/// the want went out, and each ask is a reading of the store. The answer is
+/// the store's, or the gate's where it does not pass; `None` when the wire
+/// gave the blob up (its queue closed). Nothing is held here but the bytes
+/// not yet written.
+async fn receive_blob(
+    store: &dyn StorePort,
+    count: &CountFn,
+    blob: &Arriving,
+    mut pieces: mpsc::UnboundedReceiver<Received>,
+    idle: Duration,
+) -> Option<AdoptOutcome> {
+    let later = AdoptOutcome::Defer {
+        retry_after_ms: UNAVAILABLE_ADOPT_RETRY_MS,
+    };
+    let chunked = blob.gate.as_ref().map(|g| g.chunked);
+    // Counted as the file's blob or a chunk of it. A manifest never comes
+    // this way, so with no plan known nothing is counted.
+    let said = |o: AdoptOutcome| {
+        if chunked.is_some() {
+            chunk_token(&o, chunked, count);
+        }
+        Some(o)
+    };
+    let begun = store
+        .receive_begin(&blob.row, &blob.id, blob.total, &blob.from)
+        .await;
+    let mut receiving = match begun {
+        Ok(ReceiveBegun::Open(r)) => r,
+        Ok(ReceiveBegun::Decided(o)) => return said(o),
+        Err(_) => {
+            count(STORE_WAIT);
+            return Some(later);
+        }
+    };
+    loop {
+        let next = match tokio::time::timeout(idle, pieces.recv()).await {
+            Ok(Some(n)) => n,
+            Ok(None) => {
+                store.receive_abort(receiving).await;
+                return None;
+            }
+            Err(_) => {
+                count(RECEIVER_IDLE);
+                store.receive_abort(receiving).await;
+                return Some(later);
+            }
+        };
+        match next {
+            Received::Bytes(bytes) => match store.receive_write(&mut receiving, &bytes).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    // More than the blob's stated length: not its bytes.
+                    store.receive_abort(receiving).await;
+                    return said(AdoptOutcome::Mismatch);
+                }
+                Err(_) => {
+                    count(STORE_WAIT);
+                    store.receive_abort(receiving).await;
+                    return Some(later);
+                }
+            },
+            Received::All => {
+                // Asked now that the bytes are here: what the gate does not
+                // pass is not kept.
+                if let Some(no) = receive_gate(store, count, blob).await {
+                    store.receive_abort(receiving).await;
+                    return Some(no);
+                }
+                if let Ok(o) = store.receive_finish(receiving).await {
+                    return said(o);
+                }
+                count(STORE_WAIT);
+                return Some(later);
+            }
+        }
+    }
+}
+
 fn wait_unavailable() -> WaitKind {
     WaitKind::Other(Arc::from(STORE_UNAVAILABLE))
 }
@@ -1964,6 +2140,8 @@ impl BlobWireTask {
     pub async fn run(mut self) {
         self.run_until_stopped().await;
         self.jobs.shutdown().await;
+        // A receiver holds a file open in the store: it ends here too.
+        self.receiving.shutdown().await;
     }
 
     async fn run_until_stopped(&mut self) {
@@ -2222,8 +2400,8 @@ impl BlobWireTask {
                 let s = self.serve_in(ServeIn::Answer { ask, may });
                 self.run_serve(s);
             }
-            BlobIn::ServeRead { read, bytes } => {
-                let s = self.serve_in(ServeIn::Read { read, bytes });
+            BlobIn::ServeRead { read, part } => {
+                let s = self.serve_in(ServeIn::Read { read, part });
                 self.run_serve(s);
             }
             BlobIn::Plan { row, step } => {
@@ -2286,6 +2464,22 @@ impl BlobWireTask {
                 // it signs its own `here`.
                 for (row, sha) in kept {
                     // The pull moves: a holder it waits on has time again.
+                    self.pending_since.retain(|(_, r), _| *r != row);
+                    self.want_receipt(row, sha, ReceiptState::Here);
+                }
+            }
+            BlobIn::Stored {
+                recv,
+                outcome,
+                kept,
+            } => {
+                self.receivers.remove(&recv);
+                while self.receiving.try_join_next().is_some() {}
+                let p = self.pull_in(PullIn::Stored { recv, outcome });
+                self.run_pull(p);
+                // The store checked the bytes and keeps them: the node holds
+                // a copy, so it signs its own `here`.
+                if let Some((row, sha)) = kept {
                     self.pending_since.retain(|(_, r), _| *r != row);
                     self.want_receipt(row, sha, ReceiptState::Here);
                 }
@@ -2924,7 +3118,17 @@ impl BlobWireTask {
                         shaped,
                     });
                 }
-                ServeOut::Read { read, id } => self.job(Job::Read { read, id }),
+                ServeOut::Read {
+                    read,
+                    id,
+                    from,
+                    len,
+                } => self.job(Job::Read {
+                    read,
+                    id,
+                    from,
+                    len,
+                }),
                 ServeOut::Offer {
                     link,
                     ticket,
@@ -3137,12 +3341,85 @@ impl BlobWireTask {
                         gate,
                     });
                 }
+                PullOut::Begin {
+                    recv,
+                    row,
+                    id,
+                    total,
+                    from,
+                } => self.begin_receive(recv, row, id, total, from),
+                PullOut::Store { recv, bytes } => {
+                    if let Some(q) = self.receivers.get(&recv) {
+                        let _ = q.send(Received::Bytes(bytes));
+                    }
+                }
+                PullOut::Finish { recv } => {
+                    if let Some(q) = self.receivers.get(&recv) {
+                        let _ = q.send(Received::All);
+                    }
+                }
+                PullOut::Abort { recv } => {
+                    // Its task sees the queue close and gives the blob up.
+                    self.receivers.remove(&recv);
+                }
                 PullOut::Event { row, ev } => self.host_event(row, &ev),
                 PullOut::Busy(_) | PullOut::WakeAt(_) => {}
                 PullOut::Count(t) => self.count(t),
                 PullOut::Stuck(s) => log_stuck(&s),
             }
         }
+    }
+
+    /// Start the task that writes one arriving blob to the store. The pull
+    /// core hands on at most the blob's stated length, so the task's queue
+    /// holds at most one blob.
+    fn begin_receive(&mut self, recv: u32, row: RowId, id: BlobId, total: u32, from: PeerRef) {
+        while self.receiving.try_join_next().is_some() {}
+        if self.receivers.len() >= self.receivers_max {
+            self.count(RECEIVERS_FULL);
+            self.local.push_back(BlobIn::Stored {
+                recv,
+                outcome: AdoptOutcome::Defer {
+                    retry_after_ms: UNAVAILABLE_ADOPT_RETRY_MS,
+                },
+                kept: None,
+            });
+            return;
+        }
+        let gate = self.plans.get(&row).map(|m| ReceiveGate {
+            chunked: m.chunks > 1,
+            link: BlobLink {
+                shaped: self.link_of.get(&from).is_some_and(|r| r.shaped),
+                whole_size: m.stored_len,
+            },
+        });
+        let (q, pieces) = mpsc::unbounded_channel();
+        self.receivers.insert(recv, q);
+        let store = Arc::clone(&self.store);
+        let tx = self.tx.clone();
+        let count = Arc::clone(&self.count);
+        let idle = self.receiver_idle;
+        self.receiving.spawn(async move {
+            let blob = Arriving {
+                row,
+                id,
+                total,
+                from,
+                gate,
+            };
+            let Some(outcome) = receive_blob(&*store, &count, &blob, pieces, idle).await else {
+                return;
+            };
+            let kept = matches!(outcome, AdoptOutcome::Admitted | AdoptOutcome::AlreadyHeld)
+                .then_some((row, id));
+            let _ = tx
+                .send(BlobIn::Stored {
+                    recv,
+                    outcome,
+                    kept,
+                })
+                .await;
+        });
     }
 
     /// End the pull of `row` by name: the file is over the shaped tier's bound.
@@ -3726,6 +4003,12 @@ fn want_ids(frame: &BlobFrame) -> Vec<BlobId> {
 /// the file's plan is known (a manifest), `Some(true)` for a chunk of a file
 /// of several chunks.
 fn chunk_token(o: &AdoptOutcome, chunked: Option<bool>, count: &CountFn) {
+    // A takedown is counted for a file of any kind.
+    if matches!(o, AdoptOutcome::Refused { name, .. } if &*name.0 == crate::store_port::BLOB_TAKEN_DOWN)
+    {
+        count(TAKEN_DOWN);
+        return;
+    }
     match (chunked, o) {
         (None, AdoptOutcome::Admitted | AdoptOutcome::AlreadyHeld) => count(CHUNK_MANIFEST_HELD),
         (Some(true), AdoptOutcome::Admitted) => count(CHUNK_HELD),
@@ -4111,10 +4394,15 @@ async fn run_job(
             peer,
             row,
         },
-        Job::Read { read, id } => {
+        Job::Read {
+            read,
+            id,
+            from,
+            len,
+        } => {
             for n in 0..ASK_TRIES {
-                match store.get_blob(&id).await {
-                    Ok(bytes) => return BlobIn::ServeRead { read, bytes },
+                match store.blob_part(&id, u64::from(from), len).await {
+                    Ok(part) => return BlobIn::ServeRead { read, part },
                     Err(e) if is_wait(&e) => {
                         count(STORE_WAIT);
                         tokio::time::sleep(Duration::from_millis(100 * u64::from(n + 1))).await;
@@ -4122,7 +4410,7 @@ async fn run_job(
                     Err(_) => break,
                 }
             }
-            BlobIn::ServeRead { read, bytes: None }
+            BlobIn::ServeRead { read, part: None }
         }
         Job::Plan(row) => {
             let step = match store.blob_plan(&row).await {

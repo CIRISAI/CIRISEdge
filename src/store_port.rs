@@ -617,6 +617,42 @@ pub enum AdoptOutcome {
     },
 }
 
+/// A blob being received from a peer, its bytes written in order as they
+/// arrive ([`StorePort::receive_begin`]). What is inside is the store's own.
+/// Dropping it gives the blob up: nothing of it is kept.
+pub struct BlobReceiving(pub Box<dyn std::any::Any + Send>);
+
+impl fmt::Debug for BlobReceiving {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BlobReceiving")
+    }
+}
+
+/// The answer to [`StorePort::receive_begin`].
+#[derive(Debug)]
+pub enum ReceiveBegun {
+    /// Write the bytes in order, then finish.
+    Open(BlobReceiving),
+    /// Decided without the bytes: held already, not now, or refused. No byte
+    /// is to be sent to the store for this blob now.
+    Decided(AdoptOutcome),
+}
+
+/// What the default receive doors gather: the blob whole, for
+/// [`StorePort::adopt_blobs`].
+struct Gathering {
+    row: RowId,
+    id: BlobId,
+    from: PeerRef,
+    declared: u32,
+    bytes: Vec<u8>,
+}
+
+/// The answer of a store given a receiver that is not its own.
+fn not_this_stores() -> PortError {
+    PortError::Corrupt("a blob receiver of another store".to_owned())
+}
+
 /// The store's answer to a range read of a row's plaintext.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadAnswer {
@@ -631,6 +667,27 @@ pub enum ReadAnswer {
     Waiting(WaitKind),
     /// Final.
     No(RefusalName),
+}
+
+/// A part of a blob's stored bytes ([`StorePort::blob_part`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobPart {
+    /// The bytes, as stored.
+    pub bytes: Arc<[u8]>,
+    /// The stored length of the whole blob.
+    pub blob_len: u64,
+}
+
+/// The part of `whole` from byte `from`, at most `len` bytes, as a
+/// [`BlobPart`].
+#[must_use]
+pub fn part_of(whole: &[u8], from: u64, len: u32) -> BlobPart {
+    let start = usize::try_from(from).unwrap_or(usize::MAX).min(whole.len());
+    let end = start.saturating_add(len as usize).min(whole.len());
+    BlobPart {
+        bytes: Arc::from(whole.get(start..end).unwrap_or_default()),
+        blob_len: whole.len() as u64,
+    }
 }
 
 /// A blob being written, by the store's handle.
@@ -732,9 +789,16 @@ pub const BLOB_WORD_SENDER_NO_RECEIPT: &str = "sender_no_receipt";
 pub const BLOB_CHUNK_NOT_THE_CHUNK: &str = "chunk_not_the_chunk";
 /// A chunked file a held withdrawal retracts: its chunks are not kept.
 pub const BLOB_CHUNK_WITHDRAWN: &str = "chunk_withdrawn";
+/// A file that is taken down at this node, or this blob of it (CC 4.5.3;
+/// the store's `NotKept::TakenDown`): its bytes are not kept. Final for the
+/// pull: they are not asked for again until the store lists the row as owed.
+pub const BLOB_TAKEN_DOWN: &str = "blob_taken_down";
 /// A manifest the store will not keep (not canonical, not bound to its head,
 /// not the file's, or another is held for the stream).
 pub const BLOB_MANIFEST_REFUSED: &str = "manifest_refused";
+/// A publisher's own manifest or chunk that the store cannot keep yet: the
+/// file row, the manifest or the signer's key rows are not held. A wait.
+pub const BLOB_PUBLISH_WAITS: &str = "publish_waits_for_rows";
 
 /// Whether a node holds a copy, as its own receipt says it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1950,6 +2014,28 @@ pub trait StorePort: Send + Sync + 'static {
         Err(PortError::Unavailable("get_blob not provided".to_owned()))
     }
 
+    /// At most `len` bytes of blob `id` as stored, from byte `from` on, with
+    /// the stored length of the whole blob: what a serve reads, one part at a
+    /// time, so that it never holds a whole blob. A part that runs over the
+    /// end stops at the end, and one that begins at the end or beyond is no
+    /// bytes. `None`: not held (in the middle of a blob: cut since the read
+    /// before). No authority is checked here: the caller asked
+    /// [`StorePort::may_serve_blob`] first.
+    ///
+    /// The default reads the whole blob ([`StorePort::get_blob`]) and gives
+    /// the part of it.
+    async fn blob_part(
+        &self,
+        id: &BlobId,
+        from: u64,
+        len: u32,
+    ) -> Result<Option<BlobPart>, PortError> {
+        Ok(self
+            .get_blob(id)
+            .await?
+            .map(|whole| part_of(&whole, from, len)))
+    }
+
     /// Keep blobs received for `row`, answers in order. At most
     /// [`MAX_ADOPT_ITEMS`]. The store checks each hash itself.
     ///
@@ -1964,6 +2050,79 @@ pub trait StorePort: Send + Sync + 'static {
         Err(PortError::Unavailable(
             "adopt_blobs not provided".to_owned(),
         ))
+    }
+
+    /// Begin to receive blob `id` of `row` from `from`, `declared` bytes
+    /// long: the bytes follow in order through [`StorePort::receive_write`]
+    /// and [`StorePort::receive_finish`] keeps them, so a blob is not held
+    /// whole by the caller while it arrives. The store checks the hash
+    /// itself, and what it cannot keep it says here, before a byte, where it
+    /// can. The caller asked [`StorePort::may_receive_blob`] first. Two
+    /// receivers for one blob are allowed (two senders): each is checked by
+    /// itself, and the caller bounds how many it opens and for how long.
+    ///
+    /// The default gathers the bytes and hands them whole to
+    /// [`StorePort::adopt_blobs`].
+    async fn receive_begin(
+        &self,
+        row: &RowId,
+        id: &BlobId,
+        declared: u32,
+        from: &PeerRef,
+    ) -> Result<ReceiveBegun, PortError> {
+        Ok(ReceiveBegun::Open(BlobReceiving(Box::new(Gathering {
+            row: *row,
+            id: *id,
+            from: from.clone(),
+            declared,
+            bytes: Vec::new(),
+        }))))
+    }
+
+    /// The next bytes of a blob being received, in order. `false`: more than
+    /// was declared, and nothing more is taken (drop the receiver: these are
+    /// not the blob's bytes).
+    async fn receive_write(
+        &self,
+        receiving: &mut BlobReceiving,
+        bytes: &[u8],
+    ) -> Result<bool, PortError> {
+        let g = receiving
+            .0
+            .downcast_mut::<Gathering>()
+            .ok_or_else(not_this_stores)?;
+        if g.bytes.len() + bytes.len() > g.declared as usize {
+            return Ok(false);
+        }
+        g.bytes.extend_from_slice(bytes);
+        Ok(true)
+    }
+
+    /// Every byte is written: check and keep, with the answer
+    /// [`StorePort::adopt_blobs`] gives for one blob. Fewer bytes than
+    /// declared are not the blob.
+    async fn receive_finish(&self, receiving: BlobReceiving) -> Result<AdoptOutcome, PortError> {
+        let g = receiving
+            .0
+            .downcast::<Gathering>()
+            .map_err(|_| not_this_stores())?;
+        if g.bytes.len() != g.declared as usize {
+            return Ok(AdoptOutcome::Mismatch);
+        }
+        let item = AdoptItem {
+            id: g.id,
+            bytes: Arc::from(g.bytes),
+            from: g.from,
+        };
+        let mut answers = self.adopt_blobs(&g.row, &[item]).await?;
+        answers
+            .pop()
+            .ok_or_else(|| PortError::Unavailable("adopt_blobs gave no answer".to_owned()))
+    }
+
+    /// Give a blob being received up. Nothing of it is kept.
+    async fn receive_abort(&self, receiving: BlobReceiving) {
+        drop(receiving);
     }
 
     /// Rows whose bytes this node should hold and does not, after `after` in

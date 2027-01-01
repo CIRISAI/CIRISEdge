@@ -26,6 +26,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_not_held` | `src/store_port.rs` |
 | `blob_not_served` | `src/store_port/persist/blobs.rs` |
 | `blob_not_the_address` | `src/store_port/persist/blobs.rs` |
+| `blob_other_length` | `src/store_port/persist/blobs.rs` |
 | `blob_over_inline_cap` | `src/store_port/persist/blobs.rs` |
 | `blob_over_port_bound` | `src/store_port/persist/blobs.rs` |
 | `blob_park_full` | `src/store_port/persist/blobs.rs` |
@@ -42,7 +43,6 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_pull_duplicate_piece` | `src/blob/pull.rs` |
 | `blob_pull_endgame_dup` | `src/blob/pull.rs` |
 | `blob_pull_gap` | `src/blob/pull.rs` |
-| `blob_pull_hash_mismatch` | `src/blob/pull.rs` |
 | `blob_pull_held_want_moved` | `src/blob/pull.rs` |
 | `blob_pull_holders_full` | `src/blob/pull.rs` |
 | `blob_pull_holders_reasked` | `src/blob/pull.rs` |
@@ -60,6 +60,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_pull_slot_given_up` | `src/blob/pull.rs` |
 | `blob_pull_stale` | `src/blob/pull.rs` |
 | `blob_pull_stale_batch` | `src/blob/pull.rs` |
+| `blob_pull_stale_verdict` | `src/blob/pull.rs` |
 | `blob_pull_store_mismatch` | `src/blob/pull.rs` |
 | `blob_pull_stuck` | `src/blob/pull.rs` |
 | `blob_pull_stuck_asked` | `src/blob/pull.rs` |
@@ -88,6 +89,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_serve_replaced` | `src/blob/serve.rs` |
 | `blob_serve_sent_unknown` | `src/blob/serve.rs` |
 | `blob_serve_stale` | `src/blob/serve.rs` |
+| `blob_taken_down` | `src/store_port.rs` |
 | `blob_too_many_parts` | `src/store_port/persist/blobs.rs` |
 | `blob_undecided` | `src/store_port/persist/blobs.rs` |
 | `blob_want` | `src/blob/wire.rs` |
@@ -111,6 +113,8 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `blob_wire_owed_scan_ran` | `src/mesh/wire/blob.rs` |
 | `blob_wire_pacer_refused` | `src/mesh/wire/blob.rs` |
 | `blob_wire_piece_framed` | `src/mesh/wire/blob.rs` |
+| `blob_wire_receiver_idle` | `src/mesh/wire/blob.rs` |
+| `blob_wire_receivers_full` | `src/mesh/wire/blob.rs` |
 | `blob_wire_send_failed` | `src/mesh/wire/blob.rs` |
 | `blob_wire_store_unavailable` | `src/mesh/wire/blob.rs` |
 | `blob_wire_stream_idle_end` | `src/mesh/wire/blob.rs` |
@@ -425,6 +429,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mesh_blob_serve_ungated` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_shed_table_full` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_streams_noted_full` | `src/mesh/wire/blob.rs` |
+| `mesh_blob_taken_down` | `src/mesh/wire/blob.rs` |
 | `mesh_blob_unrouted` | `src/mesh/node.rs` |
 | `mesh_budget_cut` | `src/mesh/path_events.rs` |
 | `mesh_budget_engaged` | `src/mesh/path_events.rs` |
@@ -1285,4 +1290,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1276 tokens.
+1281 tokens.

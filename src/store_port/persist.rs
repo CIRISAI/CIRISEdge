@@ -2529,6 +2529,44 @@ impl StorePort for PersistStore {
         self.get_blob_impl(id).await
     }
 
+    async fn blob_part(
+        &self,
+        id: &BlobId,
+        from: u64,
+        len: u32,
+    ) -> Result<Option<crate::store_port::BlobPart>, PortError> {
+        self.blob_part_impl(id, from, len).await
+    }
+
+    async fn receive_begin(
+        &self,
+        row: &RowId,
+        id: &BlobId,
+        declared: u32,
+        _from: &PeerRef,
+    ) -> Result<crate::store_port::ReceiveBegun, PortError> {
+        self.receive_begin_impl(row, id, declared).await
+    }
+
+    async fn receive_write(
+        &self,
+        receiving: &mut crate::store_port::BlobReceiving,
+        bytes: &[u8],
+    ) -> Result<bool, PortError> {
+        blobs::receive_write(receiving, bytes).await
+    }
+
+    async fn receive_finish(
+        &self,
+        receiving: crate::store_port::BlobReceiving,
+    ) -> Result<AdoptOutcome, PortError> {
+        self.receive_finish_impl(receiving).await
+    }
+
+    async fn receive_abort(&self, receiving: crate::store_port::BlobReceiving) {
+        blobs::receive_abort(receiving).await;
+    }
+
     async fn adopt_blobs(
         &self,
         row: &RowId,
@@ -2561,7 +2599,7 @@ impl StorePort for PersistStore {
         _ctx: &[u8],
         declared_len: u64,
     ) -> Result<Result<BlobWriter, RefusalName>, PortError> {
-        self.begin_blob_impl(declared_len)
+        Ok(self.begin_blob_impl(declared_len))
     }
 
     async fn write_part(

@@ -8,6 +8,7 @@
 mod hold_tests;
 mod live_receipt_tests;
 mod receipt_tests;
+mod store_time_tests;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -2624,6 +2625,34 @@ async fn a_withdrawn_chunked_file_stops_serving_its_chunks() {
     assert!(w2.b.count(CHUNK_REFUSED_WITHDRAWN) >= 1);
 }
 
+/// A file that is taken down at this node: the store keeps no blob of it and
+/// says so by name, not as a fault. That ends the pull, where a fault would
+/// have the same bytes asked for again every few seconds.
+#[tokio::test(start_paused = true)]
+async fn a_blob_of_a_file_taken_down_here_ends_the_pull() {
+    let w = World::new(BlobWireConfig::default(), BlobWireConfig::default());
+    let chunks = chunked_data();
+    let (_, ids) = seed_chunked(&w, row(1), &chunks);
+    plan_without_manifest(&w, row(1), &ids);
+    let down = RefusalName::new(crate::store_port::BLOB_TAKEN_DOWN);
+    w.b.store.queue_adopt_outcome(
+        row(1),
+        AdoptOutcome::Refused {
+            name: down.clone(),
+            retryable: false,
+        },
+    );
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    let end = within(120, pull.done()).await.expect("it ends");
+    assert_eq!(end, PullEnd::Refused(down));
+    assert_eq!(w.b.count(TAKEN_DOWN), 1);
+    // Nothing of it is asked for again.
+    let sent = w.b.egress.sent().len();
+    pass(60_000).await;
+    assert_eq!(w.b.egress.sent().len(), sent, "asked again");
+    assert_eq!(w.b.count(TAKEN_DOWN), 1);
+}
+
 /// A shaped link carries no chunk and no manifest want: the only link to the
 /// holder is shaped, so nothing is sent and the refusal is counted.
 #[tokio::test(start_paused = true)]
@@ -3457,4 +3486,192 @@ async fn file_rows_that_are_owed_take_a_bounded_share_of_early_scans() {
     }
     let early = n.count(OWED_SCAN_EARLY);
     assert!((3..=9).contains(&early), "{early} early scans in a minute");
+}
+
+/// A count function that records, and the record.
+fn counting() -> (CountFn, Arc<Mutex<Vec<&'static str>>>) {
+    let seen: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let s = Arc::clone(&seen);
+    (Arc::new(move |t| s.lock().unwrap().push(t)), seen)
+}
+
+/// A store that is to hold `bytes` as the one blob of `row`, and the blob as
+/// it arrives from `peer(1)`.
+fn arriving(bytes: &Arc<[u8]>) -> (Arc<MemStore>, Arriving) {
+    let store = Arc::new(MemStore::new(IdRule::Sha256));
+    let ids = store.set_blob_row(
+        row(1),
+        std::slice::from_ref(bytes),
+        Audience::Everyone,
+        false,
+    );
+    let blob = Arriving {
+        row: row(1),
+        id: ids[0],
+        total: u32::try_from(bytes.len()).unwrap(),
+        from: peer(1),
+        gate: None,
+    };
+    (store, blob)
+}
+
+/// A blob is written to the store as its bytes come and kept at its end.
+/// Catches bytes written out of order or twice, and a blob kept before its
+/// last byte.
+#[tokio::test(start_paused = true)]
+async fn an_arriving_blob_is_written_as_it_comes_and_kept_at_its_end() {
+    let bytes = data(1, 5_000).remove(0);
+    let (store, blob) = arriving(&bytes);
+    let (count, _) = counting();
+    let (q, pieces) = mpsc::unbounded_channel();
+    for part in bytes.chunks(1_300) {
+        q.send(Received::Bytes(Arc::from(part))).unwrap();
+    }
+    assert!(
+        store.held_blobs().is_empty(),
+        "nothing is kept before the end"
+    );
+    q.send(Received::All).unwrap();
+    let o = receive_blob(&*store, &count, &blob, pieces, Duration::from_mins(1)).await;
+    assert_eq!(o, Some(AdoptOutcome::Admitted));
+    assert_eq!(store.held_blobs(), vec![blob.id]);
+    let got = store.get_blob(&blob.id).await.unwrap().unwrap();
+    assert_eq!(&*got, &*bytes, "bytes unchanged");
+}
+
+/// The receive gate is a reading of the store, and it was asked before the
+/// want went out. Catches a receiver that asks it more than once for a blob,
+/// and one that keeps a blob the gate no longer passes when its bytes are in.
+#[tokio::test(start_paused = true)]
+async fn an_arriving_blob_asks_its_gate_once_and_is_not_kept_past_a_no() {
+    let bytes = data(1, 5_000).remove(0);
+    let gated = |blob: &mut Arriving| {
+        blob.gate = Some(ReceiveGate {
+            chunked: false,
+            link: BlobLink {
+                shaped: false,
+                whole_size: 5_000,
+            },
+        });
+    };
+    let run = |store: Arc<MemStore>, blob: Arriving| {
+        let bytes = Arc::clone(&bytes);
+        async move {
+            let (count, _) = counting();
+            let (q, pieces) = mpsc::unbounded_channel();
+            for part in bytes.chunks(1_300) {
+                q.send(Received::Bytes(Arc::from(part))).unwrap();
+            }
+            q.send(Received::All).unwrap();
+            receive_blob(&*store, &count, &blob, pieces, Duration::from_mins(1)).await
+        }
+    };
+
+    let (store, mut blob) = arriving(&bytes);
+    gated(&mut blob);
+    let id = blob.id;
+    assert_eq!(
+        run(Arc::clone(&store), blob).await,
+        Some(AdoptOutcome::Admitted)
+    );
+    assert_eq!(store.receive_asks(), 1, "asked once for the blob");
+
+    // The gate passed the want and says no when the bytes are in.
+    let (store, mut blob) = arriving(&bytes);
+    gated(&mut blob);
+    let no = RefusalName::new("unsolicited_blob");
+    store.set_receive_script(id, Some(vec![BlobVerdict::Refuse(no.clone())]));
+    let o = run(Arc::clone(&store), blob).await;
+    assert_eq!(
+        o,
+        Some(AdoptOutcome::Refused {
+            name: no,
+            retryable: false
+        })
+    );
+    assert_eq!(store.receive_asks(), 1);
+    assert!(store.held_blobs().is_empty(), "nothing is kept");
+}
+
+/// What ends a receiver without a blob kept: the wire gives it up (its queue
+/// closes), no byte comes for the idle time, more bytes come than the blob's
+/// stated length, or the bytes are not the blob's. Catches a receiver left
+/// open, and other bytes kept.
+#[tokio::test(start_paused = true)]
+async fn a_receiver_that_is_given_up_idle_or_fed_other_bytes_keeps_nothing() {
+    let bytes = data(1, 5_000).remove(0);
+    let idle = Duration::from_mins(1);
+
+    // Given up: no answer, nothing kept.
+    let (store, blob) = arriving(&bytes);
+    let (count, _) = counting();
+    let (q, pieces) = mpsc::unbounded_channel();
+    q.send(Received::Bytes(Arc::from(&bytes[..2_000]))).unwrap();
+    drop(q);
+    assert_eq!(
+        receive_blob(&*store, &count, &blob, pieces, idle).await,
+        None
+    );
+    assert!(store.held_blobs().is_empty());
+
+    // Idle: a wait by name, nothing kept, and the task ends.
+    let (store, blob) = arriving(&bytes);
+    let (count, seen) = counting();
+    let (q, pieces) = mpsc::unbounded_channel();
+    q.send(Received::Bytes(Arc::from(&bytes[..2_000]))).unwrap();
+    let t0 = Instant::now();
+    let o = receive_blob(&*store, &count, &blob, pieces, idle).await;
+    assert!(matches!(o, Some(AdoptOutcome::Defer { .. })), "{o:?}");
+    assert!(t0.elapsed() >= idle);
+    assert_eq!(*seen.lock().unwrap(), vec![RECEIVER_IDLE]);
+    assert!(store.held_blobs().is_empty());
+    drop(q);
+
+    // More than the stated length: not the blob.
+    let (store, blob) = arriving(&bytes);
+    let (count, _) = counting();
+    let (q, pieces) = mpsc::unbounded_channel();
+    q.send(Received::Bytes(Arc::clone(&bytes))).unwrap();
+    q.send(Received::Bytes(Arc::from(&bytes[..1]))).unwrap();
+    q.send(Received::All).unwrap();
+    let o = receive_blob(&*store, &count, &blob, pieces, idle).await;
+    assert_eq!(o, Some(AdoptOutcome::Mismatch));
+    assert!(store.held_blobs().is_empty());
+
+    // Other bytes of the right length: the store's own check refuses them.
+    let (store, blob) = arriving(&bytes);
+    let (count, _) = counting();
+    let (q, pieces) = mpsc::unbounded_channel();
+    let mut other = bytes.to_vec();
+    other[7] ^= 0xFF;
+    q.send(Received::Bytes(Arc::from(other))).unwrap();
+    q.send(Received::All).unwrap();
+    let o = receive_blob(&*store, &count, &blob, pieces, idle).await;
+    assert_eq!(o, Some(AdoptOutcome::Mismatch));
+    assert!(store.held_blobs().is_empty());
+}
+
+/// The wire opens at most `receivers_max` receivers. Catches a file that
+/// never arrives because a blob found no receiver: the blob waits by name and
+/// is asked for again, and the whole file lands unchanged.
+#[tokio::test(start_paused = true)]
+async fn a_file_arrives_whole_with_one_receiver_at_a_time() {
+    let cfg = BlobWireConfig {
+        receivers_max: 1,
+        ..BlobWireConfig::default()
+    };
+    let w = World::new(BlobWireConfig::default(), cfg);
+    let chunks = data(6, 3_000);
+    let ids = seed(&w, row(1), &chunks);
+    let pull = w.b.blobs.pull(row(1), None).await.expect("started");
+    let end = within(300, pull.done())
+        .await
+        .expect("the pull ended in time");
+    assert!(matches!(end, PullEnd::Complete { .. }), "{end:?}");
+    assert!(w.b.count(RECEIVERS_FULL) >= 1, "the bound was reached");
+    for (id, c) in ids.iter().zip(&chunks) {
+        let got = w.b.store.get_blob(id).await.unwrap().unwrap();
+        assert_eq!(&*got, &**c, "bytes unchanged");
+    }
+    assert_eq!(w.b.count(crate::blob::pull::PULL_STORE_MISMATCH), 0);
 }

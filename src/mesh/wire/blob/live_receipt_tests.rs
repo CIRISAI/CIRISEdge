@@ -4,6 +4,11 @@
 //!
 //! Real stores, so real time: the limit is well under the two minutes a want
 //! held at the wrong holder took.
+//!
+//! With `CIRIS_EDGE_STORE_TIMES` set, each test also prints how long the
+//! store took for every call the wire made (see `store_time_tests.rs`), and leaves
+//! out its own once-a-second questions of the store, so that every reading
+//! counted is the wire's.
 
 use super::*;
 use crate::store_port::persist::live_two_devices::{Kept, Poster, TwoDevices, NAMES};
@@ -154,6 +159,7 @@ async fn unopened(
     poster: Poster,
     order: Order,
     seed: u64,
+    times: Option<&Arc<store_time_tests::Times>>,
 ) -> Vec<(&'static str, Option<u64>, String)> {
     let f = Arc::new(Box::pin(TwoDevices::new(0x70, len, kept, poster)).await);
     let peers = f.peers();
@@ -162,7 +168,11 @@ async fn unopened(
     let run = format!("{kept:?} {poster:?} {order:?} seed {seed}");
     let nodes = [0u8, 1, 2].map(|n| {
         let at = usize::from(n);
-        let s: Arc<dyn StorePort> = f.store(at).clone();
+        let real: Arc<dyn StorePort> = f.store(at).clone();
+        let s: Arc<dyn StorePort> = match times {
+            Some(times) => Arc::new(store_time_tests::Timed::new(real, Arc::clone(times))),
+            None => real,
+        };
         let cfg = BlobWireConfig {
             owed_scan_every_ms: 2_000,
             seed: seed * 3 + u64::from(n),
@@ -235,7 +245,8 @@ async fn unopened(
     // itself makes, and four runs at once made them every second, which took
     // from the pull the time this test gives it.
     for at in to {
-        if took[at].is_none() {
+        // Not in a counted run: these asks are not the pull's.
+        if took[at].is_none() && times.is_none() {
             println!(
                 "{run}: {} ms: {} never whole; file_holders: {}; gate: {}",
                 now_ms(t0),
@@ -283,12 +294,13 @@ async fn unopened(
 /// run is three nodes on real stores, and a debug build computes for most of
 /// its time. Side by side they took it from each other (CIRISEdge#1254).
 async fn reaches_both(len: usize, kept: Kept, poster: Poster, order: Order) {
+    let times = store_time_tests::asked().then(Arc::<store_time_tests::Times>::default);
     let mut missing = Vec::new();
     for seed in 1..=4 {
         let run = {
             // Held until the room is gone: its stores and its nodes.
             let _alone = ONE_ROOM.lock().await;
-            Box::pin(unopened(len, kept, poster, order, seed)).await
+            Box::pin(unopened(len, kept, poster, order, seed, times.as_ref())).await
         };
         for (who, took, counts) in run {
             println!("{kept:?} {poster:?} {order:?} seed {seed}: {who}: {took:?} ms; {counts}");
@@ -296,6 +308,9 @@ async fn reaches_both(len: usize, kept: Kept, poster: Poster, order: Order) {
                 missing.push((seed, who));
             }
         }
+    }
+    if let Some(times) = &times {
+        times.print(&format!("{kept:?} {poster:?} {order:?}"));
     }
     assert!(missing.is_empty(), "never whole at: {missing:?}");
 }
