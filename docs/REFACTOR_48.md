@@ -2,9 +2,10 @@
 
 This page says what the refactor is, what is done, where it lives, what has been checked and what is
 still open. It is written for whoever takes the work over or reviews it. It is not a release: the
-crate still calls itself 47.11.0, and nothing here has gone to `CIRISAI/CIRISEdge`.
+crate still calls itself 47.11.1, and nothing here has gone to `CIRISAI/CIRISEdge`.
 
-State of 2026-12-31, on Edge v47.11.0.
+State of 2027-01-01, on Edge v47.11.1. **If you take this over, read "In short", "The way to a release" and
+"How to go on from here"; the rest is for looking up.**
 
 ## In short
 
@@ -18,9 +19,11 @@ Where Edge worked around something, the workaround is gone. Where leviculum lack
 was written down in [`LEVICULUM_NEEDS.md`](LEVICULUM_NEEDS.md) and not built around; leviculum
 `0.36.0+ciris.5` answered all seven needs of the first list, and one has come up since.
 
+**The owner decided on 2027-01-01 that Edge 48 waits for Persist's new store.** It does not go out on today's.
+
 The second half of the work is with Persist: the two engines share a hot path (a file's bytes from the
 wire into the store) and are to be replaced by one matched pair of releases, Edge 48 and Persist's own
-major. Persist's side of it is paused since 2026-12-30; its page is
+major. Persist's page is
 [`ceg-store/STATE.md`](https://github.com/CIRISAI/CIRISPersist/blob/ceg-store/step1/ceg-store/STATE.md)
 on Persist's branch `ceg-store/step1`. See "Where Persist stands" below.
 
@@ -38,15 +41,15 @@ Each part names the commit to read on `main`. The commit messages hold the reaso
 | Sound | Stays in datagrams, and goes ahead at the link where pictures are streams | Datagrams in the order of sending | 495c714c |
 | Strangers | A rule for link requests, asked before any key is made, and 256 connections for one address on a server | Every request was answered; the 17th connection from one address was refused | ba304806, 781065b8 |
 | Kept call streams | A member can keep its own stream of a call exactly as it was sent, with signed heads over it, and read it back with the call's own code | Nothing | f7d32d87, 34960047, 8ba305a5, fa7d8607 |
-| The store's seam | See "Only on `store-doors`" below | The adapter named Persist's SQLite backend and handed blobs over whole | e3823830, c96528c7, e2beba4d |
+| The store's seam | See "The store's doors" below | The adapter named Persist's SQLite backend and handed blobs over whole | e3823830, c96528c7, e2beba4d |
 
 ### Faults found and mended on the way
 
 - **A row was taken under the statement id its sender wrote**, not the one its bytes have (213971d2,
   c215d18e). A peer could answer with another statement's bytes: the store kept them for what they are,
-  and Edge booked the wanted row as arrived. **47.11.0 still has this.**
+  and Edge booked the wanted row as arrived. **47.11.1 still has this.**
 - **A blob could be served on the store's placement answer alone**, with the Kernel's offer gate never
-  asked, where the file's plan could not be read (92bed0a8, d60bce95). **47.11.0 still has this.**
+  asked, where the file's plan could not be read (92bed0a8, d60bce95). **47.11.1 still has this.**
 - A chunk that two files name was judged for the first file, not for the one asked about (17d21625).
   47.11.0 has a fix of its own; the fork keeps the stricter form, which asks the gate for the row's own
   stream.
@@ -61,16 +64,20 @@ Each part names the commit to read on `main`. The commit messages hold the reaso
   picture more than 250 ms late went from 36 to 15 of 600 on Windows and from 16 to 0 of 400 on Linux.
 - **On Windows every serial device was refused as missing**, a plugged-in radio like one that is not there
   (97e0efb7). Edge asked for a file's details, which a port on Windows does not give. Shown on a machine with
-  a real port, which the driver opens. **47.11.0 still has this.**
+  a real port, which the driver opens. **47.11.1 still has this.**
 - A request whose answer was lost on the way could run twice, and its asker's next one was refused for 0.4 s. The door
   remembered four answers for owner rows, for all who ask together. In the test where four people add each
-  other at once that was so in 25 of 96 runs, and since the mend in none of 216. 47.11.0 has this; it costs a
+  other at once that was so in 25 of 96 runs, and since the mend in none of 216. 47.11.1 has this; it costs a
   moment and nothing else that was found.
 - A frame that went out in the moment a node was suspended was reported to the host as a refusal, though nobody
-  had refused anything. It is only counted now. 47.11.0 has this.
+  had refused anything. It is only counted now. 47.11.1 has this.
 - A row that came after its link was gone was counted as a full stranger limit (fe275d41). 47.11.0 has
   the same fix, under the same name.
 - A wire that was told to stop left its store questions running (34960047).
+- **Two nodes that dialled each other at the same moment could be left without the other's accord set**, the rows a halt
+  travels with (a5cda58f). This was the refactor's own fault, and no 47 release has it: the set went on the link's stream, the
+  first `Have` passed it on the Channel, and the far end takes the set only until then. 39 of 335 runs under load, and
+  none of 349 since.
 
 ## What another node sees
 
@@ -102,7 +109,7 @@ a stream's rank, whose picture it carries, or that one was refused or given up.
 | `CallWire::look_at_track` | The host says whom its user looks at | Nobody |
 | `CallWire::publish_track_kept`, `keep_track` | Keep an own stream | Off. A release node refuses with `call_keeping_no_store` |
 | `CallEvent::RoomKeeping`, `Keeping`, `KeepingStopped` | What the room says of keeping, and what became of a kept stream | |
-| `StorePort` | `statement_id_of` and `declared_size` are new; on `store-doors` also `blob_part` and `receive_begin`, `receive_write`, `receive_finish`, `receive_abort` | All have a default, so a store of a host's own still builds |
+| `StorePort` | `statement_id_of`, `declared_size`, `blob_part` and `receive_begin`, `receive_write`, `receive_finish`, `receive_abort` are new | All have a default, so a store of a host's own still builds |
 
 Counters are in [`TELEMETRY.md`](TELEMETRY.md); every name is in
 [`TELEMETRY_TOKENS.md`](TELEMETRY_TOKENS.md).
@@ -113,85 +120,75 @@ Everything is on the fork `emooreatx/CIRISEdge`.
 
 | Branch | What it is |
 |---|---|
-| `main` | Edge v47.11.0 with everything above but the store's doors. Pins: Persist v63.9.0, CIRISVerify v27.4.0, leviculum v0.36.0+ciris.5, all by tag, and `ciris-crypto` from this fork (next section) |
-| `store-doors` | `main` with the store's doors. Pins the head of Persist's pull request CIRISAI/CIRISPersist#1406 by commit |
-| `drafts/link-stream-seal` | The stream seal as patches for CIRISVerify v27.4.0, with known answers, and the text for CC 5.3.3.10 |
-| `drafts/kept-call-streams` | The text for CC 5.1, 5.3.3.7 and 5.3.3.8 with the five rulings on kept streams |
-| `deps/cirisverify-27.4.0-link-stream-seal` | CIRISVerify v27.4.0 with the seal applied, which `main` builds `ciris-crypto` from |
-| `pair/*`, `try/*`, `ci/*`, `deps/cirisverify-link-stream-seal` | Used up; nothing builds from them |
+| `main` | Edge v47.11.1 with everything above. Pins: Persist v63.10.1, CIRISVerify v27.4.1, leviculum v0.36.0+ciris.6, all by tag, and `ciris-crypto` from this fork (below). `next` is where a change is checked before it goes to `main`; it holds nothing more |
+| `try/persist-ceg-3` | `main` on Persist's new store, for its tests only. This is what Edge 48 is to become |
+| `drafts/link-stream-seal` | The stream seal as patches for CIRISVerify v27.4.1, with known answers, and the text for CC 5.3.3.10 on the Constitution's v1.0-rc25 |
+| `drafts/kept-call-streams` | The text for CC 5.1, 5.3.3.7 and 5.3.3.8 with the five rulings on kept streams, on v1.0-rc25 |
+| `deps/cirisverify-27.4.1-link-stream-seal` | CIRISVerify v27.4.1 with the seal applied, which `main` builds `ciris-crypto` from. **Do not delete it** while the `[patch]` is in `Cargo.toml` |
+| `store-doors` | Merged into `main` on 2027-01-01. Used up |
+| `streams`, `fix/*`, `pair/*`, `ci/*`, `try/persist-ceg-2`, the other `deps/*` | Used up. Older commits build from the older `deps/*`; nothing on `main` does |
+
+Nothing of the work is kept anywhere else. The two drafts are patches because they belong to CIRISVerify and to the
+Constitution, and nothing was pushed there; applied to the commit in each `BASE` they give the trees they were made from.
 
 **What keeps `main` from being released as it is:** `Cargo.toml` has a `[patch]` that takes
 `ciris-crypto` from the fork, because the stream seal is in no CIRISVerify release. The seal's
 construction is a draft that was reviewed once and is not ratified.
 
-### Only on `store-doors`
+### The store's doors
 
-- The Persist adapter names no backend: it goes through the engine's doors.
+Persist v63.10.0 has them (CIRISAI/CIRISPersist#1406), so they are on `main` since 2027-01-01.
+
+- The Persist adapter names no backend: it goes through the engine's doors. So it can stand on another store.
 - A blob that arrives is written to the store as its bytes come (`begin_blob`, `write`, `finish`). Edge
   no longer gathers it in memory and no longer hashes it. A blob can be served in parts.
 - The receive gate is asked once for a blob, not twice.
 - A blob the store keeps putting off is asked for less and less often.
 - A real takedown at the store ends a pull by name, tested on the real store.
 
-It waits for Persist's pull request to be merged and tagged, and then goes into `main`.
-
 ### Where Persist stands
 
-From Persist's own page of 2026-12-30, 16:05 UTC. Where it and this page differ, Persist's holds.
+From Persist's own pages of 2026-12-31 and 2027-01-01. Where they and this page differ, Persist's hold.
 
-- **The doors** (CIRISAI/CIRISPersist#1406) are an open pull request with a green CI. It can be merged alone,
-  at any time. This is all that `store-doors` needs.
-- **The new store** is built and its last round of checks was stopped before its end. It is in no release
-  and not in Persist's `main`.
-- **The mover** of a 63.x store takes statements only so far. No real node can be moved yet.
-- No version and no order of tags is decided there.
+- **Step 1, the new store**, is built and checked, and in Persist's `main` (CIRISAI/CIRISPersist#1422). Nothing uses it yet.
+- **Step 2, the new store behind Persist's traits**, is the branch `ceg-store/s2-on-6310`, on 63.11.0, behind the feature
+  `ceg`. Persist's whole suite passes on it, 3,617 tests. Its pull request is the next thing there.
+- **Step 4, the mover** of a 63.x store, is `ceg-store/s4-on-6310`. It moves statements, a device's facts and the bytes of
+  blobs, and was reviewed twice. It has not moved a real node's store.
+- **Not decided there:** the version, the order of tags, and the day on which SQLite stops being what a host gets. Its page
+  says that SQLite stays until the owner decides otherwise, so the decision above has to reach it.
 
 ## What was checked
 
-- **`main` on v47.11.0, on Linux:** 2,779 tests of the library suite, the five link tests that run by themselves
-  and the twelve slow file tests (real stores, real streams) pass, none fails. 21 are run by name only.
-- **`store-doors` on v47.11.0, on Linux:** the same, with 2,808 tests of the library suite.
-- **`main` before v47.11.0 (c422e396), on Linux, macOS and Windows:** the whole suite with and without
-  rooms, the link tests and the slow file tests. On Windows two tests of the settings for serial and radio
-  devices fail, as on every commit up to the mend 97e0efb7. The iOS builds of that commit got no machine.
-- **`main` on v47.11.0 (084a807b), on Linux, macOS and Windows:** the same runs, and `ci.yml` with its lints and the
-  Android build. On Windows the same two tests fail, and once, in one of two suites, a sound was missing in
-  the test of large pictures. macOS passes all, and both iOS builds are green.
-- **`store-doors` on v47.11.0 (2c4ede4d), on Linux, macOS and Windows:** the same. On Windows the same two
-  fail; on macOS, in one of two suites, a listener had 526 of 540 sounds where a line becomes narrow, and 530
-  are asked for. 47.11.0 has nothing to do with it: over 200 runs a build on Linux the builds before and
-  after it do not differ. The 14 sounds came and were too old to be played: in the second in which the line
-  narrows the latest sound is 350 to 400 ms late in any run, close under what a listener takes.
-- **`main` with the serial devices found (53af20f7), on Linux, macOS and Windows:** all passes, on Windows for the
-  first time. In `ci.yml` one test failed, of four people who add each other at once; that was the request run
-  twice, above, and it is mended since.
-- **`store-doors` with the serial devices found (81273d61), on Linux, macOS and Windows:** all passes, with and
-  without rooms, with the link tests and the slow file tests. It is the first commit with no failure anywhere.
-- **`main` with the answers remembered (c2c9d02b), on Linux, macOS and Windows:** two tests failed, each in one
-  suite of eight. On Windows, the refusal that a suspended node booked, above, mended since. On macOS, a voice on
-  a line that takes two thirds of it: 288 sounds came where 290 are asked for. That is a thin bound and not the
-  refactor: over 200 runs a build v47.11.0 itself and this fork both give 291, and the latest sound comes after
-  264 ms in the middle in both.
-- **`main` (76097f7f) and `store-doors` (a9b4c53f), on Linux, macOS and Windows:** all passes on both, with and
-  without rooms, with the link tests and the slow file tests. On `main` also `ci.yml`, the Android build and both iOS
-  builds. **This is the code as it stands.**
-- **What an older Windows figure is worth:** the line that the call tests simulate waited on Windows' coarse timer
-  and was 10 to 14 ms late by itself. That, and no fault of Edge, made pictures and sounds go missing there
-  (14 and 31 of 600 runs; none of 600 with the line alone made precise). Since c21a965b it is precise: 200
-  runs on Windows without a failure, and the latest of a run's pictures after 58 ms in the middle, where it was
-  128. Every Windows figure from before it carries that lateness; two commits compared on one machine stand.
+**The code as it stands is a5cda58f, on Edge v47.11.1.** What came after it on `main` is documents only.
+
+- **On Linux:** the library suite, 2,811 tests, none failed, 21 run by name only; the five link tests that run by themselves;
+  clippy with four sets of features, the documentation, formatting and the token list, all with warnings as errors.
+- **On Windows and macOS, and the slow file tests:** running at the fork's CI when this was written.
+
+Commits before it, for whoever compares:
+
+| Commit | What it was | Result |
+|---|---|---|
+| a7bf4a74 | v47.11.1 and the store's doors, without the mend of the accord set | On Linux 2,798 tests and the link tests. Twelve failed while four parts of the suite ran at once; all twelve pass by themselves but the one of the accord set, which fails under load alone |
+| 76097f7f, a9b4c53f | `main` and `store-doors` on v47.11.0 | All green on Linux, Windows and macOS, with and without rooms, with the link tests and the slow file tests; on `main` also `ci.yml`, Android and both iOS builds |
+| 81273d61 | `store-doors` on v47.11.0 | The first commit with no failure on any system |
+
+- **Two bounds of the call tests are thin**, and a red run of one of them alone is not news: 290 of 300 sounds on a line that
+  takes two thirds of a voice (v47.11.0 itself and this fork both give 291; 288 came once on macOS), and 530 of 540 where a
+  line becomes narrow (526 came once on macOS).
+- **The call tests run on real time.** Run them with no more threads than the machine has cores. With twelve threads on four
+  cores ten of them fail for no other reason.
+- **Windows figures from before c21a965b** carry 10 to 14 ms of lateness of the simulated line itself. Two commits
+  compared on one machine stand; the figures by themselves do not.
 - **Files on v47.11.0:** where the first answer is lost a file is whole after 12 to 15 s; it was 33 to 37 s before.
-- **On Linux, each commit that changed code:** the library suite, clippy with four sets of features, the documentation
-  build, formatting and the token list, all with warnings as errors.
-- **On Linux, Windows and macOS:** the fork's own workflow on each push to `main` and `store-doors`;
-  Android and both iOS targets are built.
 - **Pictures**, as leviculum's page for Edge asks, measured before 47.11.0 was merged: two whole nodes on
   loopback, a minute for each case, 1,500 pictures of 20 kB. No picture was lost or given up in any case. The longest took 7 ms alone and
   12 ms beside a file; told that the uplink takes 8 Mbit/s, 25 ms alone and 38 ms beside a file on the
   same link (60 ms on `ciris.3`). The table is in [`LEVICULUM_NEEDS.md`](LEVICULUM_NEEDS.md).
 - **Kept streams:** a call kept through three changes of its key reads back frame for frame, and the
   stored bytes are the bytes that were sent. Keeping does not show in the pictures' times.
-- **The store's doors** against `main`, 24 devices each, a 3 MB file in chunks: 4.56 s on average
+- **The store's doors** against the way before them, 24 devices each, a 3 MB file in chunks: 4.56 s on average
   against 4.45 s, inside the spread of a run.
 
 Not checked: a call or a file over a real network path, a phone, a line that somebody else fills. All
@@ -203,25 +200,33 @@ numbers are from one machine with both nodes in one process.
 
 | What | How often | Whose |
 |---|---|---|
-| On Windows, with an uplink rate set, most pictures come too late (59 to 162 of 1,500 whole). A timer there wakes every 10 to 15 ms, and leviculum `ciris.5` keeps less than that ahead. With the timer at 1 ms all come. No rate is set unless the host says one or a call's budget is in force | Every run on Windows | leviculum (entry 8 of the needs) |
+| On Windows, with an uplink rate set, most pictures come too late (59 to 162 of 1,500 whole on `ciris.5`). A timer there wakes every 10 to 15 ms, and leviculum keeps less than that ahead. With the timer at 1 ms all come. No rate is set unless the host says one or a call's budget is in force. `ciris.6` is no better: 7 to 15 in 100 come whole | Every run on Windows | leviculum (entry 8 of the needs) |
 | A file's chunk that was quiet for a while is asked for again although it is on its way, on machines that are far too busy. It costs bytes, not correctness | About 5 times a device, on starved test machines only | Edge; the cause is not found |
+| A file's own way into the store takes 3 to 5 % longer than the old one, somewhere between two of its parts. It is inside the spread of a run and was found by pairing runs | Small | Edge or Persist; the cause is not found |
+| The store is asked the same question about a file again although nothing changed. Of 465 questions whether a blob may be received 390 had been asked before, with the same answer. It costs time at the store, not correctness | Every file with several receivers | Both: Persist would have to say what an answer waits for |
 | Where a line has no room for every sound, a listener who has left the speaker's own line for a third member never goes back, and hears about 395 of 750 sounds where one on the speaker's own line hears about 715. 47.11.0 ended the worst of it: runs in which somebody hears a speaker under 300 of 750 times went from 119 to 0 of 200 on equal lines and from 102 to 3 of 200 on unequal ones | 120 to 195 of 2,400 pairs move, on lines far too narrow | The tree's rules, which only the owner changes |
 
 ### Decisions that are the owner's
 
-1. Whether Edge 48.0.0 waits for Persist's new store, or goes out on today's store once the doors and the
-   stream seal are released; and whether kept call streams are part of it.
-2. Whether the drafts go to the CIRISVerify and Constitution repositories as branches, or to forks.
-3. Whether the mends of the faults that 47.11.0 still has go to `CIRISAI/CIRISEdge` ahead of the major. Three
-   matter: a row under another's name, a blob without the Kernel's gate, serial devices on Windows. Two are
-   small: a request that runs twice, and a refusal reported where a node was only suspended.
-4. Who sets the 1 ms timer on Windows while a call runs: the host's app, Edge behind a setting, or
-   nobody.
-5. Where the issue for the kept streams' rulings goes in the Constitution's repository.
-6. Whether a listener may go back to a speaker's own line when the path through a third member loses
-   more. Since 47.11.0 it is no longer about a voice one cannot follow, but about hearing half of the
-   sounds or nearly all.
-7. What a node does with records it lost: it keeps serving and says so loudly, unless told otherwise.
+**Decided:** Edge 48 waits for Persist's new store (2027-01-01).
+
+Open, with what the refactor would advise:
+
+1. **Kept call streams:** part of 48? They need doors in Persist. Advice: yes, if Persist builds the doors with the new store.
+2. **The drafts** for CIRISVerify and the Constitution: as branches in their repositories, or as forks? Advice: branches.
+3. **The mends of the five faults that 47.11.1 still has:** to `CIRISAI/CIRISEdge` ahead of the major? Three matter: a row under
+   another's name, a blob without the Kernel's gate, serial devices on Windows. Two are small: a request that runs
+   twice, and a refusal reported where a node was only suspended. Advice: yes, all five, the more so since 48 waits.
+4. **The 1 ms timer on Windows** while a call runs: the host's app, Edge behind a setting, or nobody? Advice: the host's app.
+5. **The rulings on kept streams:** who opens the issue in the Constitution's repository?
+6. **Whether a listener may go back to a speaker's own line** when the path through a third member loses more. Since 47.11.0
+   it is no longer about a voice one cannot follow, but about hearing half of the sounds or nearly all. Advice:
+   allow it; it can come after 48.
+7. **What a node does with records it lost.** Advice: it keeps serving and says so loudly, unless told otherwise. With the
+   new store this gets a door: Persist's `News` has `statements_lost`.
+
+Persist has a list of its own in its `STATE.md`. Two of them touch Edge: whether a damaged record that would withhold
+something counts as in force, and when SQLite stops being the default.
 
 ### Kept call streams: what a release node still lacks
 
@@ -232,19 +237,21 @@ kept stream means is the Constitution's to say.
 
 ## The way to a release
 
-A proposal from Edge's side. The owner has not confirmed it, and Persist's page names no order of tags.
-Steps 1 and 2 stand by themselves: they give an Edge on today's store, with everything on this page. Steps
-3 and 4 wait for Persist's new store.
+The first line is the owner's decision. The order of the steps is a proposal from Edge's side; Persist's page names no order
+of tags.
 
-1. A CIRISVerify release with the stream seal, and the Constitution's text for it.
-2. Persist's first tag (the doors). Edge's `main` takes `store-doors`.
-3. Persist's second tag (its new store).
+1. **Persist:** the pull request of step 2, then the first mend that its page names (the note of a loss, in a second place),
+   then the pull request of the mover, then a rehearsal of the move on a copy of a real store. Only the owner can give that copy.
+2. **CIRISVerify** releases the stream seal, and the Constitution gets its text. This needs nothing of Persist and can go on
+   at the same time.
+3. **Persist tags the new store.** Edge takes the tag in place of today's pin, and opens the new store.
 4. Release candidates of both, then both majors on one day.
 
 Edge 48 is not released before all of these hold:
 
 - [ ] no patched and no untagged dependency;
 - [ ] the whole suite passes on Linux, Windows and macOS, the slow file tests included;
+- [ ] the same on Persist's new store (`try/persist-ceg-3` is the trial);
 - [ ] a file in chunks arrives no slower than on 47.11;
 - [ ] a 47.x node and a 48 node exchange rows, files and a call;
 - [ ] a 63.x store that Persist's mover has moved passes Edge's suite;
@@ -257,19 +264,31 @@ Edge 48 is not released before all of these hold:
 
 For whoever takes this up, in the order in which it unblocks:
 
-1. **When CIRISAI/CIRISPersist#1406 is merged and tagged:** on `store-doors` put the tag in place of the commit
-   in both `ciris-persist` lines of `Cargo.toml`, run the checks below, and merge the branch into `main`.
-   Persist's branch `ceg-store/statement-id-named` follows it: a takedown is then said before a blob's first
-   byte. Edge's test
-   `persist_adapter_a_blob_of_a_file_taken_down_here_is_refused_by_name` can then ask for that.
-2. **When a CIRISVerify release has the stream seal:** move the three CIRISVerify pins to it and take the `[patch]`
-   out of `Cargo.toml`. The patches to bring there are on `drafts/link-stream-seal`.
-3. **When leviculum tags again:** run the picture times with a rate on Windows (entry 8 of the needs) before the pin
-   moves.
-4. **For kept call streams:** the doors in Persist, then a keeper over them in place of the store in memory; the
+1. **Give the stream seal leviculum's new key, before the draft goes to CIRISVerify.** `ciris.6` has `set_host_key`: one key of
+   the hosts' for all that a link carries, in place of `set_bulk_key`, which covers the streams' packets alone. Edge calls
+   `set_bulk_key` today, and the draft names that key `link_bulk_key`. What to do is in leviculum's
+   `docs/src/developer/edge-handles.md`, "Quantum-safe links". Edge's own seal stays. It changes the seal's draft and the text of
+   CC 5.3.3.10, so the owner should see the plan first, as with the seal.
+2. **When Persist names a new commit of step 2, or tags it:** put it into `try/persist-ceg-3` and run everything. The commits there
+   show all that is needed: the pin, the feature `ceg` (and `ceg-under-test` for the tests), two dev profiles, and what
+   Persist's interface changed since v63.10.1. The last is needed for 63.11.0 as well, on today's store.
+3. **For a node on the new store** Edge itself needs little, since the adapter names no backend. The host does the rest: it
+   calls the mover before it opens an engine, and opens a `ceg://` address. What is Edge's:
+   - to hand on what the store says of a loss (decision 7);
+   - to hand on that **a key of the device itself is lost**. The new store makes none in its place until the host decides. On the
+     trial branch Edge takes this as a wait, by the name `sealed_kv_content_key_missing`; nobody is told yet, and a person has to
+     be, for only they can bring the old key back or order a new one;
+   - a test that a store which was moved passes Edge's suite.
+4. **When a CIRISVerify release has the stream seal:** move the three CIRISVerify pins to it and take the `[patch]`
+   out of `Cargo.toml`.
+5. **When leviculum tags again:** run the picture times with a rate on Windows (entry 8 of the needs) before the pin moves.
+6. **For kept call streams:** the doors in Persist, then a keeper over them in place of the store in memory; the
    whole of what a store must offer is in the README of `drafts/kept-call-streams`.
-5. **When upstream Edge tags again:** merge the tag into `main`, then `main` into `store-doors`. `docs/TELEMETRY_TOKENS.md`
-   is made by `tools/token_list.py`; take either side and run it again.
+7. **When Persist has `ceg-store/statement-id-named`** (not in 63.11.0): a takedown is then said before a blob's first byte, and
+   Edge's test `persist_adapter_a_blob_of_a_file_taken_down_here_is_refused_by_name` can ask for that.
+8. **When upstream Edge tags again:** merge the tag into `next`, run the checks, and move `main` to it. `docs/TELEMETRY_TOKENS.md`
+   is made by `tools/token_list.py`; take either side and run it again. If CIRISVerify's pin moves with it, put the
+   draft's patches on the new tag first and push that as a new `deps/` branch.
 
 ## Room for what comes
 

@@ -4,7 +4,7 @@ Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.m
 
 ## Unreleased: toward 48.0.0
 
-On the fork `emooreatx/CIRISEdge`, on 47.11.0. The crate still calls itself 47.11.0. What is done, what was measured
+On the fork `emooreatx/CIRISEdge`, on 47.11.1. The crate still calls itself 47.11.1. It waits for Persist's new store. What is done, what was measured
 and what is open: [docs/REFACTOR_48.md](docs/REFACTOR_48.md). Between a 47 node and one of these nothing changes: it
 is sent frames and datagrams as before.
 
@@ -12,10 +12,10 @@ is sent frames and datagrams as before.
 - **A row is taken only for the statement its bytes are.** A peer could answer with another statement's bytes under
   the id that was asked for: the store kept them for what they are, and Edge booked the wanted row as arrived and let
   the other one pass the rule of what a device takes. The store names the bytes now before anything goes by the id.
-  47.11.0 has this fault. Counters: `mesh_row_not_the_statement`, `mesh_row_name_unchecked`.
+  47.11.1 has this fault. Counters: `mesh_row_not_the_statement`, `mesh_row_name_unchecked`.
 - **No blob is served without the Kernel's gate.** Where a file's plan could not be read at that moment, the store's
   answer on placement alone was enough. It is a wait now, and a chunk of a file with no plan is asked about with the
-  size its row declares. 47.11.0 has this fault. Counter: `mesh_blob_serve_ungated`.
+  size its row declares. 47.11.1 has this fault. Counter: `mesh_blob_serve_ungated`.
 - **Streams have a seal of their own** (CC 5.3.3.10, E1; the construction is a draft, built from a fork of CIRISVerify
   until a release has it). Each stream has a key and a count under the link's hybrid keys, bound to leviculum's number
   of it; leviculum's own stream packets are under a key of the same exchange.
@@ -24,6 +24,10 @@ is sent frames and datagrams as before.
   `mesh_link_request_over_source`, `mesh_link_request_over_interface`.
 
 ### Added
+- **A file's bytes go into the store as they come**, over the doors of persist v63.10.0 (`begin_blob`, `write`, `finish`), and a
+  blob can be served in parts (`blob_range`). Edge no longer gathers a blob in memory and no longer hashes it. The Persist
+  adapter names no backend any more. `StorePort::blob_part`, `receive_begin`, `receive_write`, `receive_finish` and
+  `receive_abort`, all with a default.
 - **Files and long messages on leviculum's streams.** A file's pieces and a link's rows, envelopes and objects leave the
   Channel, which leviculum sends ahead of everything, and go last. A node says that it reads streams (`CSTR` on the
   identity link) and opens one only to a peer that said so. `WireConfig::streams` turns it off.
@@ -52,14 +56,14 @@ is sent frames and datagrams as before.
 ### Fixed
 - **On Windows a serial device that is there is found.** RNode, serial, KISS and AX.25 KISS interfaces were all refused
   there with `link_interface_device_missing`: Edge asked for a file's details, which a port does not give. It asks for the
-  name that the driver opens now, and a port that somebody else holds open counts as there. 47.11.0 has this fault.
+  name that the driver opens now, and a port that somebody else holds open counts as there. 47.11.1 has this fault.
 - **A request whose answer was lost on the way is not run a second time.** The node remembers its answers for that, but
   only four for owner rows, for all who ask together. Where some people add each other at once, an answer was forgotten
   before its asker had it; the repeat ran again and the asker's next request was refused for 0.4 s. It remembers 16 at
-  least, and of these the one who asks most loses their oldest. 47.11.0 has this fault.
+  least, and of these the one who asks most loses their oldest. 47.11.1 has this fault.
 - **A node that is suspended reports no refusal of its own making.** A frame that went out in that moment, a phone's app
   going to the background, was booked as the refusal `link_suspended`. It is counted now, as every other wait is.
-  47.11.0 has this fault.
+  47.11.1 has this fault.
 - **A datagram that is only late is not asked for again and again.** On a line that hands datagrams out of order, those
   repeats used up the share meant for what was lost, and a large picture did not come whole. What may be a sound is
   asked for after 5 ms, as before.
@@ -68,7 +72,7 @@ is sent frames and datagrams as before.
   said twice more, after 10 and 30 ms.
 
 ### Known, not mended
-- On Windows with an uplink rate set, most pictures come too late with leviculum `ciris.5`
+- On Windows with an uplink rate set, most pictures come too late with leviculum `ciris.5` and `ciris.6`
   ([docs/LEVICULUM_NEEDS.md](docs/LEVICULUM_NEEDS.md), entry 8). Without a rate all come.
 - On machines that are far too busy, a chunk of a file that is on its way can be asked for again. It costs bytes.
 

@@ -72,7 +72,7 @@ what did not change; where they and the 47.5.0 section disagree, the 47.5.0 sect
 
 ## What the refactor toward 48 adds
 
-On the fork's `main`, on 47.11.0, and in no release. [`REFACTOR_48.md`](REFACTOR_48.md) says why each is
+On the fork's `main`, on 47.11.1, and in no release. [`REFACTOR_48.md`](REFACTOR_48.md) says why each is
 there, what was measured and what is open. These rows are not in the count of "Status at a glance".
 
 | # | Feature | State | Module | Witness |
@@ -91,6 +91,7 @@ there, what was measured and what is open. These rows are not in the count of "S
 | R.12 | No blob is served unless the Kernel's gate was asked | DRIVEN when configured | `src/mesh/wire/blob.rs` | `a_blob_is_not_served_on_the_placement_answer_alone`, `a_chunk_of_a_file_with_no_plan_is_asked_about_at_the_gate` |
 | R.13 | An own stream of a call kept as it was sent, with signed heads, and read back; a room can forbid it | BUILT | `src/call/kept.rs`, `src/call/keeper.rs`, `src/call/replay.rs` | `a_kept_call_reads_back_bit_for_bit_as_the_viewer_got_it`, `node_pictures_kept_cross_the_real_layer_whole_and_read_back` |
 | R.14 | A serial device that is there is found on Windows | BUILT | `src/mesh/rns/iface.rs` | `the_device_backed_interfaces_build_when_the_device_exists`, on Windows |
+| R.15 | A file's bytes go into the store as they come, a blob is served in parts, and the adapter names no backend | DRIVEN when configured | `src/store_port/persist/blobs.rs`, `src/mesh/wire/blob.rs` | `store_port_live_files_a_blob_is_read_in_parts_that_join_to_the_blob_as_stored`, `a_file_arrives_whole_with_one_receiver_at_a_time`, `a_receiver_that_is_given_up_idle_or_fed_other_bytes_keeps_nothing` |
 
 R.13 runs in tests and in `mesh-harness` builds, over a store in memory. In a release build a wish to keep is
 refused by name (`call_keeping_no_store`), because Persist has no doors for a kept stream yet.

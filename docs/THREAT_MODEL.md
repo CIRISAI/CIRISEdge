@@ -18,7 +18,7 @@ line, not per minor; a minor that changes a vector below amends it in place.
 **What this document does not cover yet.** The 47 line replaced the code that most entries below name
 (`src/transport/`, `src/edge.rs`, the JSON envelope). It has not been written anew for 47, and has to
 be before Edge 48. One part is current: **§4.11** describes what the refactor toward 48 adds, read from
-the fork's `main` on v47.11.0 (Persist v63.9.0, CIRISVerify v27.4.0, leviculum v0.36.0+ciris.5).
+the fork's `main` on v47.11.1 (Persist v63.10.1, CIRISVerify v27.4.1, leviculum v0.36.0+ciris.6).
 
 **Audience:** federation peers integrating against `ciris-edge`, security
 reviewers, downstream substrate consumers (`CIRISServer`, `CIRISAgent`,
@@ -2038,7 +2038,7 @@ be asked, the answer is a wait.
 `a_blob_is_not_served_on_the_placement_answer_alone`,
 `store_port_live_files_a_chunk_two_files_name_is_judged_for_the_row_asked`.
 
-**Residual**: v47.11.0 and older, as released, have neither check.
+**Residual**: v47.11.1 and older, as released, have neither check.
 
 #### AV-65 — A call kept without the others' knowing, or changed after it
 
@@ -2106,7 +2106,7 @@ checked and this regeneration did not re-derive it.
 | AV-61 | A stream too early, or unread | Open gate only; the peer says it reads; bounded queues | Built on the fork | `src/mesh/streams/tests.rs`, `src/mesh/node/wire_witness_streams.rs` |
 | AV-62 | Who watches whom | Ranks stay at the node; the look is told to one end | Built on the fork | `src/mesh/node/wire_witness_call_pictures.rs` |
 | AV-63 | Floods of link requests | A rule before the key; 256 connections for an address | Built on the fork | `src/mesh/rns/strangers.rs` |
-| AV-64 | A row or file taken for another | The store names the bytes; no serve without the gate | Built on the fork; **not in v47.11.0** | `src/mesh/driver.rs`, `src/mesh/wire/blob/tests.rs` |
+| AV-64 | A row or file taken for another | The store names the bytes; no serve without the gate | Built on the fork; **not in v47.11.1** | `src/mesh/driver.rs`, `src/mesh/wire/blob/tests.rs` |
 | AV-65 | Kept calls | Own streams only; a room can forbid; signed heads | Built, runs in tests only | `src/call/core_kept_tests.rs`, `src/call/keeper_tests.rs` |
 
 ---

@@ -2,7 +2,7 @@
 
 # Toward v48.0.0 (not released): files and pictures that do not stand in each other's way
 
-This is work on a fork, on 47.11.0. There is nothing to install yet. [`REFACTOR_48.md`](REFACTOR_48.md) says where it
+This is work on a fork, on 47.11.1. It comes together with Persist's new store. There is nothing to install yet. [`REFACTOR_48.md`](REFACTOR_48.md) says where it
 stands and what is missing before a release.
 
 **A file beside a call no longer holds the call up.** Files, long messages, pictures and sound each go their own way
@@ -15,7 +15,8 @@ ahead of the others. Nobody but the device that sends the picture learns it: no 
 
 **A picture that is too late is left out** and the next one comes, in place of a queue that grows.
 
-**Files arrive sooner.** A large file's parts are asked for together, where one part was asked for after the other.
+**Files arrive sooner.** A large file's parts are asked for together, where one part was asked for after the other. They go
+to the disk as they come and are not gathered in memory first.
 
 **Strangers cannot keep a node busy with greetings.** A node answers so many link requests from one address and leaves the
 rest, before it spends any work on them. An office or a home with many devices behind one address still comes in: a
@@ -23,12 +24,12 @@ server takes 256 connections from one address, where it was 16. **Who runs a rel
 has to turn the limit for one address off and set one in the proxy ([`WEBSOCKET.md`](WEBSOCKET.md)).
 
 **Radios on Windows.** A LoRa radio or another device on a serial port was refused on Windows as if it were not plugged
-in. It is found now. 47.11.0 has this fault. Edge has not been run with a radio on Windows yet, only with a port.
+in. It is found now. 47.11.1 has this fault. Edge has not been run with a radio on Windows yet, only with a port.
 
-**Two more faults closed**, one in how a row is taken and one in how a file is given out. 47.11.0 has both.
+**Two more faults closed**, one in how a row is taken and one in how a file is given out. 47.11.1 has both.
 
 **Smaller things.** Where several people add each other at once, one of the steps was now and then refused for half a
-second. And an app that went to the background could be told of a refusal that never was. 47.11.0 has both.
+second. And an app that went to the background could be told of a refusal that never was. 47.11.1 has both.
 
 **Keeping your own part of a call** is built and tested, and waits for the store. A person will be able to keep what
 they said and showed themselves, never what others did, and a room can forbid it.

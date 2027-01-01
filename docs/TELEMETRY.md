@@ -2,7 +2,7 @@
 
 First the per-link and per-peer counters of replication and the accord set, read from the code
 at `ae8f53ac` (47.0.0). Then the ones for streams, files, a call's pictures and strangers, read from
-the refactor's `main` on 47.11.0. Every token here is a name the code books; nothing is added for this
+the refactor's `main` on 47.11.1. Every token here is a name the code books; nothing is added for this
 page.
 
 ## Where to read them

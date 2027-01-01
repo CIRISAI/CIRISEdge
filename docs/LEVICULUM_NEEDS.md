@@ -1,11 +1,11 @@
 # What Edge needs from leviculum
 
 Written while Edge's mesh and calls moved onto leviculum `0.36.0+ciris.3`, and held against
-`0.36.0+ciris.5`, which Edge is pinned to now. Each entry says what was missing, why Edge needs it,
+`0.36.0+ciris.5` and, since 2027-01-01, `0.36.0+ciris.6`, which Edge is pinned to now. Each entry says what was missing, why Edge needs it,
 what leviculum has for it since, and what Edge does with that. Nothing here is built around in Edge:
 where a gap had no clean answer, Edge does less.
 
-## Where it stands on `0.36.0+ciris.5`
+## Where it stands on `0.36.0+ciris.6`
 
 leviculum has answered the first seven entries, and Edge uses all seven answers. **Entry 8 is new and
 open:** on Windows, pictures come too late while a rate is set.
@@ -20,6 +20,13 @@ open:** on Windows, pictures come too late while a rate is set.
 | 6. The priority while a write waits | `priority_handle()` | used. A picture's rank moves while its write waits |
 | 7. A file on the pictures' link, under a rate | one short queue for all sessions of a node | nothing to do. Measured again below |
 | 8. A rate on a system whose timer wakes late | **open** | nothing is built around it. No rate is set unless the host says one or a call's budget is in force |
+
+**`set_host_key`, new in `ciris.6`, is not used yet, and Edge should use it.** It puts a key of the hosts' under all that
+a link carries: what leviculum sends by itself as well, such as the addresses for a direct path, the numbers and lengths
+of messages and the proofs that a packet came. `set_bulk_key`, which Edge calls (entry 1), covers the packets of streams
+alone. leviculum's page for Edge says how ("Quantum-safe links" in `edge-handles.md`). Edge's own seal stays. It changes the
+draft of the link-stream seal and the text of CC 5.3.3.10, so it is the first step named in
+[`REFACTOR_48.md`](REFACTOR_48.md), "How to go on from here".
 
 What leviculum has besides, and what Edge does with it:
 
@@ -194,6 +201,11 @@ force. Pictures then come too late to be shown.
 | Windows, `ciris.5`, the timer set to 1 ms for the test | 1500 | |
 | Windows, no rate, either version | all | |
 | Linux and macOS, `ciris.5` | 1500 | 38 ms on Linux |
+
+**`ciris.6` does not change it** (measured on 2027-01-01, the same test on Windows at CI). By turns on one machine 1,448 of
+some 11,990 pictures came whole with `ciris.5` and 1,550 with `ciris.6`, less than two rounds of one build differ by. On
+another machine `ciris.6` brought 7 to 14 in 100 whole with the timer as it is, and all of them with the timer at
+1 ms (the longest after 24 to 40 ms). A packet goes about every 4.5 ms, 220 a second, and a 1 ms sleep takes 9 to 11.
 
 Sound is whole in every case. On `ciris.5` about 3.2 of the 8 Mbit/s are handed out, which is about two
 packets for each wake-up.
