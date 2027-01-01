@@ -395,9 +395,13 @@ fn identity(n: u8) -> String {
 /// a row's statements begin with the same eight bytes.
 struct Spec(&'static str, u8, Vec<Vec<u8>>);
 
-/// Put the statements into `b`'s store without waking its replication, and
-/// script `person_rows` for `identity`. Returns every statement id.
+/// Put the statements into `b`'s store and script `person_rows` for
+/// `identity`. Returns every statement id. Its replication is not woken, and
+/// no read of its feed sees them, whatever wakes it later: on a busy machine
+/// one did, and brought rows before the fetch asked for them (#1303).
+/// [`MemStore::open_feed`] lets the feed give them out.
 async fn serve(b: &N, identity: &str, specs: Vec<Spec>) -> (Vec<StatementId>, Vec<PersonRowOut>) {
+    b.store.shut_feed();
     let mut rows = Vec::new();
     let mut all = Vec::new();
     for Spec(family, class, statements) in specs {
@@ -682,6 +686,7 @@ async fn mid_fetch(above: bool) {
     // Either way it reaches the asker: by the fetch, or (below) by ordinary
     // replication once the serving node advertises. No id is wanted twice.
     if !above {
+        w.b.store.open_feed();
         w.mb.store_changed();
     }
     let mut every = ids.clone();
@@ -877,6 +882,7 @@ async fn node_a_self_only_person_and_a_nonexistent_identity_cannot_be_told_apart
     // be counted as a difference between them (seen on slow hosts, always in
     // the first). Holding the rows is not its end: the asker then advertises
     // them itself, which on Windows fell into the first fetch.
+    w.b.store.open_feed();
     w.mb.store_changed();
     a_holds_all(&w, &ids).await;
     still(&w.ma, &w.mb).await;
