@@ -122,6 +122,7 @@ Everything is on the fork `emooreatx/CIRISEdge`.
 |---|---|
 | `main` | Edge v47.11.1 with everything above. Pins: Persist v63.10.1, CIRISVerify v27.4.1, leviculum v0.36.0+ciris.6, all by tag, and `ciris-crypto` from this fork (below). `next` is where a change is checked before it goes to `main`; it holds nothing more |
 | `try/persist-ceg-3` | `main` on Persist's new store, for its tests only. This is what Edge 48 is to become |
+| `fix/five-mends-47.11.1` | **For a 47.x release:** v47.11.1 with the mends of the five faults that it still has, and nothing else of the refactor. Whether it goes to `CIRISAI/CIRISEdge` is the owner's to say (decision 3) |
 | `drafts/link-stream-seal` | The stream seal as patches for CIRISVerify v27.4.1, with known answers, and the text for CC 5.3.3.10 on the Constitution's v1.0-rc25 |
 | `drafts/kept-call-streams` | The text for CC 5.1, 5.3.3.7 and 5.3.3.8 with the five rulings on kept streams, on v1.0-rc25 |
 | `deps/cirisverify-27.4.1-link-stream-seal` | CIRISVerify v27.4.1 with the seal applied, which `main` builds `ciris-crypto` from. **Do not delete it** while the `[patch]` is in `Cargo.toml` |
@@ -158,19 +159,38 @@ From Persist's own pages of 2026-12-31 and 2027-01-01. Where they and this page 
 - **Not decided there:** the version, the order of tags, and the day on which SQLite stops being what a host gets. Its page
   says that SQLite stays until the owner decides otherwise, so the decision above has to reach it.
 
+**Edge on the new store** (`try/persist-ceg-3`, on step 2 at 30336277), at the fork's CI on 2027-01-01:
+
+- Linux and Windows: the suite with rooms passed but for two tests, and the twelve slow file tests passed, macOS too. Neither of
+  the two was the store's: one helper asked for SQLite by name, and one expectation is changed by 63.11.0 itself (below).
+  Both are mended in 72ef1267 and pass.
+- A file arrives about as fast as on SQLite: the slow file tests took 480 s on Windows (496 s on SQLite) and 498 s on Linux
+  (427 to 503 s on SQLite). The two were not run on one machine by turns.
+- One whole run of 72ef1267 had been asked for when this was written.
+
+**What moving the pin to Persist v63.11.0 takes**, on either store: nothing in Edge's own code, and nine places in the tests. They are
+on the same branch, in `src/store_port/persist/live_*.rs`: `accept_invitation` takes `own_records`, `ResignRefs::PublicRoom` has
+`voice` as an option and `cites` in place of `voice_cites`, and a roster's heads name another device's yes too, where that
+came in a row of its own.
+
 ## What was checked
 
 **The code as it stands is a5cda58f, on Edge v47.11.1.** What came after it on `main` is documents only.
 
-- **On Linux:** the library suite, 2,811 tests, none failed, 21 run by name only; the five link tests and the twelve slow file tests, which run by themselves;
-  clippy with four sets of features, the documentation, formatting and the token list, all with warnings as errors.
-- **On Windows and macOS:** running at the fork's CI when this was written, and Linux there once more.
+| At the fork's CI | Suite with rooms | Suite without | Link tests | Slow file tests |
+|---|---|---|---|---|
+| Linux | 2,811 passed | 2,450 passed | 5 of 5 | 12 of 12 |
+| Windows | 2,810 passed | 2,449 passed | 5 of 5 | 12 of 12 |
+| macOS | 2,811 passed | 2,450 passed | 5 of 5 | 12 of 12 |
+
+Nothing failed. Lint is green: formatting, clippy, the documentation, the token list and `deny`. Android and iOS are built
+by `ci.yml` when `main` moves.
 
 Commits before it, for whoever compares:
 
 | Commit | What it was | Result |
 |---|---|---|
-| a7bf4a74 | v47.11.1 and the store's doors, without the mend of the accord set | On Linux 2,798 tests and the link tests. Twelve failed while four parts of the suite ran at once; all twelve passed twice by themselves. One of them was the fault of the accord set, which shows under load only |
+| a7bf4a74 | v47.11.1 and the store's doors, without the mend of the accord set | All green at CI on the three systems, and lint |
 | 76097f7f, a9b4c53f | `main` and `store-doors` on v47.11.0 | All green on Linux, Windows and macOS, with and without rooms, with the link tests and the slow file tests; on `main` also `ci.yml`, Android and both iOS builds |
 | 81273d61 | `store-doors` on v47.11.0 | The first commit with no failure on any system |
 
@@ -179,6 +199,8 @@ Commits before it, for whoever compares:
   line becomes narrow (526 came once on macOS).
 - **The call tests run on real time.** Run them with no more threads than the machine has cores. With twelve threads on four
   cores eleven tests of the suite failed for no other reason.
+- **One test of a person's rows is red now and then on Windows:** `node_a_person_fetch_pages_until_the_cursor_is_none`, where some
+  rows had already come by the ordinary replication. Five times in some 500 runs; nothing is lost in it.
 - **Windows figures from before c21a965b** carry 10 to 14 ms of lateness of the simulated line itself. Two commits
   compared on one machine stand; the figures by themselves do not.
 - **Files on v47.11.0:** where the first answer is lost a file is whole after 12 to 15 s; it was 33 to 37 s before.
@@ -214,7 +236,8 @@ Open, with what the refactor would advise:
 
 1. **Kept call streams:** part of 48? They need doors in Persist. Advice: yes, if Persist builds the doors with the new store.
 2. **The drafts** for CIRISVerify and the Constitution: as branches in their repositories, or as forks? Advice: branches.
-3. **The mends of the five faults that 47.11.1 still has:** to `CIRISAI/CIRISEdge` ahead of the major? Three matter: a row under
+3. **The mends of the five faults that 47.11.1 still has:** to `CIRISAI/CIRISEdge` ahead of the major? They are ready as the branch
+   `fix/five-mends-47.11.1`. Three matter: a row under
    another's name, a blob without the Kernel's gate, serial devices on Windows. Two are small: a request that runs
    twice, and a refusal reported where a node was only suspended. Advice: yes, all five, the more so since 48 waits.
 4. **The 1 ms timer on Windows** while a call runs: the host's app, Edge behind a setting, or nobody? Advice: the host's app.
@@ -271,7 +294,7 @@ For whoever takes this up, in the order in which it unblocks:
    CC 5.3.3.10, so the owner should see the plan first, as with the seal.
 2. **When Persist names a new commit of step 2, or tags it:** put it into `try/persist-ceg-3` and run everything. The commits there
    show all that is needed: the pin, the feature `ceg` (and `ceg-under-test` for the tests), two dev profiles, and what
-   Persist's interface changed since v63.10.1. The last is needed for 63.11.0 as well, on today's store.
+   63.11.0 changed (see "Where Persist stands").
 3. **For a node on the new store** Edge itself needs little, since the adapter names no backend. The host does the rest: it
    calls the mover before it opens an engine, and opens a `ceg://` address. What is Edge's:
    - to hand on what the store says of a loss (decision 7);
