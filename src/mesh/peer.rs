@@ -2563,7 +2563,7 @@ pub async fn run_links_full(
                     pacing: pacing.clone(),
                     pace_slot: Arc::new(tokio::sync::Mutex::new(None)),
                     paced: false,
-                    pace_open: false,
+                    first_gone: false,
                     held_first: None,
                     pace_hold: false,
                     bulk_pending: 0,
@@ -2771,8 +2771,10 @@ struct LinkTask {
     pace_slot: Arc<tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<PaceBack>>>>,
     /// This link is in the pacer's table.
     paced: bool,
-    /// The first Have, Want or Miss has been handed to the pacer.
-    pace_open: bool,
+    /// The first Have, Want or Miss has gone to the pacer, or to the link
+    /// where nothing is paced. Until then a row or an object is the accord
+    /// set's, and goes on no stream.
+    first_gone: bool,
     /// The first Have, Want or Miss, waiting for the pacer to release the
     /// bulk units queued before it.
     held_first: Option<Frame>,
@@ -3153,11 +3155,16 @@ impl LinkTask {
             return;
         }
         // A bulk frame leaves the Channel and the pacer for the link's stream
-        // of frames, when the peer reads streams.
-        if matches!(
-            f,
-            Frame::Row { .. } | Frame::Sealed { .. } | Frame::Object { .. }
-        ) {
+        // of frames, when the peer reads streams. Not a row or an object that
+        // goes before the first Have, Want or Miss: that is the accord set,
+        // and the far end takes it only until one of those arrives. They ride
+        // the Channel, which would pass the stream.
+        let on_a_stream = match f {
+            Frame::Row { .. } | Frame::Object { .. } => self.first_gone,
+            Frame::Sealed { .. } => true,
+            _ => false,
+        };
+        if on_a_stream {
             if let Some(lane) = self.frame_lane() {
                 match self.session.prepare_frame(f) {
                     Ok(plain) => {
@@ -3177,19 +3184,18 @@ impl LinkTask {
         // receiver's accord window on them. It waits, alone, until the pacer
         // has released every bulk unit queued before it; the burst itself
         // stays paced.
-        if self.paced
-            && !self.pace_open
+        if !self.first_gone
             && matches!(
                 f,
                 Frame::Have { .. } | Frame::Want { .. } | Frame::Miss { .. }
             )
         {
-            if self.bulk_queued() > 0 || self.bulk_pending > 0 {
+            if self.paced && (self.bulk_queued() > 0 || self.bulk_pending > 0) {
                 self.held_first = Some(f.clone());
                 self.pace_hold = true;
                 return;
             }
-            self.pace_open = true;
+            self.first_gone = true;
         }
         if self.paced {
             match self.session.prepare_frame(f) {
@@ -3288,7 +3294,7 @@ impl LinkTask {
         }
         if let Some(f) = self.held_first.take() {
             self.pace_hold = false;
-            self.pace_open = true;
+            self.first_gone = true;
             Box::pin(self.send_frame(&f)).await;
         }
     }
