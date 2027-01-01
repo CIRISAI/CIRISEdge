@@ -2,7 +2,7 @@
 
 # Toward v48.0.0 (not released): files and pictures that do not stand in each other's way
 
-This is work on a fork, on 47.11.1. It comes together with Persist's new store. There is nothing to install yet. [`REFACTOR_48.md`](REFACTOR_48.md) says where it
+This is work from a fork, with 47.11.2 below merged in. It comes together with Persist's new store. There is nothing to install yet. [`REFACTOR_48.md`](REFACTOR_48.md) says where it
 stands and what is missing before a release.
 
 **A file beside a call no longer holds the call up.** Files, long messages, pictures and sound each go their own way
@@ -35,6 +35,16 @@ second. And an app that went to the background could be told of a refusal that n
 they said and showed themselves, never what others did, and a room can forbid it.
 
 **Old and new together.** A 47 device and one of these work together, with files and pictures sent as before.
+
+# v47.11.2 (not tagged): a security update for rooms
+
+**Take this one soon.** In every version before this one, a member of a room with a changed app could undo the votes
+they had given there. Somebody they had let in dropped out of the room, and somebody they had put out was back and
+could read what was written from then on. That is closed now (persist v63.11.0). A room where it was done is right
+again from the first start, and nobody has to do anything for it.
+
+Everything else is as in 47.11.1. The store is not changed. After the update each entry is checked once more when it is
+first read, so the first start can take a little longer on a device that holds a lot.
 
 # v47.11.1: a security update
 

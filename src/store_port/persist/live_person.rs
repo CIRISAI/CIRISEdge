@@ -1452,6 +1452,7 @@ async fn persist_adapter_a_second_devices_post_reads_once_its_occurrence_is_held
                 &row(&prop).0,
                 None,
                 &RoomVoice::Public,
+                &[row(&rec_p).0],
                 base + 300,
             )
             .expect("acceptance"),
