@@ -13,7 +13,7 @@ publish = false
 [dependencies]
 # Substrate: the store engine and its host surface.
 # TRIAL ONLY: the head of Persist's branch ceg-store/s2-on-6310 (63.11.0 with its new store, CIRISPersist#1389).
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "30336277c32a898afb098d5efcbfc61033ea0cd1", features = ["sqlite", "encrypted-kv", "host"] }
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "30336277c32a898afb098d5efcbfc61033ea0cd1", features = ["sqlite", "encrypted-kv", "host", "ceg"] }
 # CIRISVerify family, one tag across all three.
 ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.4.1", version = "27", features = ["software", "pqc-ml-dsa"] }
 ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.4.1", version = "27", features = ["ed25519", "pqc-ml-dsa", "hybrid-kex", "key-grant", "aes-gcm", "xchacha", "hpke", "scope-privacy", "hmac", "kdf", "transit", "stream-dek"] }

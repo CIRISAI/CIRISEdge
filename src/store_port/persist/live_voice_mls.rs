@@ -430,6 +430,7 @@ async fn admit_dave(s: &Scene, seed: u8) -> Dave {
                 &row(&invited).0,
                 None,
                 &RoomVoice::Private(&seated_at.0),
+                &[],
                 s.base + 310,
             )
             .expect("acceptance"),

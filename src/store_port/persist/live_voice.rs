@@ -368,6 +368,7 @@ async fn scene(seeds: [u8; 8]) -> Scene {
                 &row(&prop).0,
                 None,
                 &RoomVoice::Private(&head_bob.0),
+                &[],
                 base + 300,
             )
             .expect("acceptance"),

@@ -111,6 +111,7 @@ async fn town_with(seed: u8, bytes: &[u8]) -> Town {
         &row(&prop).0,
         None,
         &RoomVoice::Public,
+        &[],
         base + 300,
     )
     .expect("acceptance");
@@ -173,8 +174,8 @@ impl Town {
         let refs = ResignRefs::PublicRoom {
             head: &self.head.0,
             // P has one key, so its own list begins and ends at its record.
-            voice: &row(&self.keys[1]).0,
-            voice_cites: &[],
+            voice: Some(&row(&self.keys[1]).0),
+            cites: &[],
             trusted_through: &[],
         };
         let at = self.base + 3_000;
