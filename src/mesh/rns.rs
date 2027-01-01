@@ -1105,6 +1105,10 @@ struct HintIfaces {
 
 struct Inner {
     node: ReticulumNode,
+    /// Tests only: the key each link's streams were last put under
+    /// ([`LinkLayer::set_stream_key`]).
+    #[cfg(test)]
+    stream_keys: Mutex<HashMap<u64, [u8; 32]>>,
     /// What the node was built with toward the local network.
     local: Mutex<consent::Built>,
     /// Interfaces attached at run time for contact codes' hints.
@@ -1374,6 +1378,8 @@ impl RnsLink {
         let local = Mutex::new(consent::Built::of(&config));
         let inner = Arc::new(Inner {
             node,
+            #[cfg(test)]
+            stream_keys: Mutex::new(HashMap::new()),
             local,
             hints: Mutex::new(HintIfaces::default()),
             static_tcp: config.bootstrap.clone(),
@@ -1463,6 +1469,13 @@ impl RnsLink {
 
     fn id_of(&self, link: LinkHandle) -> Option<LinkId> {
         lock(&self.inner.table).by_handle.get(&link.0).map(|r| r.id)
+    }
+
+    /// The key the streams of `link` were last put under, if the layer was
+    /// told one.
+    #[cfg(test)]
+    pub(crate) fn stream_key_told(&self, link: LinkHandle) -> Option<[u8; 32]> {
+        lock(&self.inner.stream_keys).get(&link.0).copied()
     }
 
     /// Whether leviculum's own background re-proposal is off (it always is).
@@ -2864,7 +2877,10 @@ impl LinkLayer for RnsLink {
 
     fn set_stream_key(&self, link: LinkHandle, key: &[u8; 32]) -> Result<(), StreamError> {
         let id = self.id_of(link).ok_or(StreamError::Closed)?;
-        streams::set_key(&self.inner.node, &id, key)
+        streams::set_key(&self.inner.node, &id, key)?;
+        #[cfg(test)]
+        lock(&self.inner.stream_keys).insert(link.0, *key);
+        Ok(())
     }
 
     fn take_streams(&self) -> Option<mpsc::Receiver<Box<dyn StreamIn>>> {

@@ -8244,6 +8244,13 @@ impl MeshHandle {
         self.sh.store_moved();
     }
 
+    /// The key the seal of `link` gives the carrier, where a stream may be
+    /// opened there now.
+    #[cfg(all(test, feature = "transport-reticulum"))]
+    pub(crate) fn carrier_key_for_test(&self, link: LinkHandle) -> Option<[u8; 32]> {
+        self.sh.carrier_key_for_test(link)
+    }
+
     /// Every link that is keyed, in link order.
     #[must_use]
     pub fn peers(&self) -> Vec<PeerInfo> {

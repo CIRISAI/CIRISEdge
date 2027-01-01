@@ -229,6 +229,13 @@ impl StreamPort {
         self.peer_reads.load(Ordering::Relaxed)
     }
 
+    /// The key this link's seal gives the carrier now (S8), for a test that
+    /// compares it with what the carrier was told.
+    #[cfg(all(test, feature = "transport-reticulum"))]
+    pub(crate) fn carrier_key_for_test(&self) -> [u8; 32] {
+        *self.seal.stream_carrier_key()
+    }
+
     /// Whether [`Self::open`] would open a stream now (S1 and S2).
     #[must_use]
     pub fn may_open(&self) -> bool {
