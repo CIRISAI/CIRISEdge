@@ -558,8 +558,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-crypto"
-version = "27.4.1"
-source = "git+https://github.com/emooreatx/CIRISEdge?rev=4881e0e51b673a5c18f5e76e0700b091996db107#4881e0e51b673a5c18f5e76e0700b091996db107"
+version = "27.5.0"
+source = "git+https://github.com/emooreatx/CIRISEdge?rev=4c53faaea8e766ca9d20636b8112c0e54ba3e8d6#4c53faaea8e766ca9d20636b8112c0e54ba3e8d6"
 dependencies = [
  "aes-gcm 0.10.3",
  "chacha20poly1305 0.10.1",
