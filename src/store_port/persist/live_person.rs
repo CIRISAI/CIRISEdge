@@ -1095,15 +1095,21 @@ async fn persist_adapter_a_dialled_node_takes_its_dialler_owner_rows_for_that_no
 
     // Why the record goes first: offered alone, the rows wait, and the
     // binding's node voice waits on the dialler's key.
-    let alone = nc
-        .store
-        .admit_peer_owner(&PeerRef::new(&na.key), &rows.key_record, &rows.binding)
-        .await
-        .expect("answered");
-    assert!(
-        matches!(alone, OwnerOutcome::Waiting(WaitKind::Other(ref w)) if &**w == "owner_binding_incomplete"),
-        "without the dialler's record: {alone:?}"
-    );
+    // So also when it is asked again with the rows held by then: a contact code's owner
+    // check asks until the record is there, and "no owner" would end it.
+    let alone = async || {
+        nc.store
+            .admit_peer_owner(&PeerRef::new(&na.key), &rows.key_record, &rows.binding)
+            .await
+            .expect("answered")
+    };
+    for asked in ["first", "again"] {
+        let o = alone().await;
+        assert!(
+            matches!(o, OwnerOutcome::Waiting(WaitKind::Other(ref w)) if &**w == "owner_binding_incomplete"),
+            "{asked}, without the dialler's record: {o:?}"
+        );
+    }
     let binding_row =
         ciris_persist::federation::edition2::names::RowId::of_statement(&rows.binding[0]).unwrap();
     let why = nc
@@ -1117,6 +1123,9 @@ async fn persist_adapter_a_dialled_node_takes_its_dialler_owner_rows_for_that_no
         why.iter().any(|(_, r)| matches!(r, VoiceReading::Waiting(on) if on.iter().any(|w| w.contains(&na.key)))),
         "the node's voice waits on the dialler's key: {why:?}"
     );
+    // With the record it is an answer.
+    keep(&nc.store, &na.record).await;
+    assert_eq!(alone().await, OwnerOutcome::Admitted { resolved: true });
 }
 
 // ---- v62.8: a row reads only from statements of its issuer -----------------
