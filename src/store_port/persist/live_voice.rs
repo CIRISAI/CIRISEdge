@@ -1764,7 +1764,8 @@ async fn voice_key_a_grant_naming_the_minter_signed_by_another_key_installs_noth
 /// majority of the roster at the head the proposal names, the proposer
 /// counted). Once RK assents (`objection:assent:v1` at `self`, persist's
 /// `roster_vote`), the add lands at every store: RL is a key of Alice's voice,
-/// and its roster head is its add.
+/// and the roster's heads are its add and RK's assent, which is a row of its
+/// own (persist v63.11.0, CIRISPersist#1395; before, the add alone).
 #[tokio::test(flavor = "multi_thread")]
 async fn voice_key_a_third_key_added_on_the_rosters_tip_is_seated_once_the_roster_assents() {
     use ciris_persist::ask::moderation::{roster_vote, VoteState};
@@ -1826,6 +1827,8 @@ async fn voice_key_a_third_key_added_on_the_rosters_tip_is_seated_once_the_roste
     }
     let mut alice = vec![s.va.clone(), s.rk.pen.iss.clone(), rl.pen.iss.clone()];
     alice.sort();
+    let mut tips = vec![add_l, row(&vote)];
+    tips.sort();
     for n in nodes {
         assert_eq!(
             voice_keys(n, &s.gid, &s.va).await,
@@ -1833,7 +1836,9 @@ async fn voice_key_a_third_key_added_on_the_rosters_tip_is_seated_once_the_roste
             "RL is seated at {}",
             n.key
         );
-        assert_eq!(roster_of(n, &s.gid, &s.va, &rl.pen.iss).await, vec![add_l]);
+        let mut heads = roster_of(n, &s.gid, &s.va, &rl.pen.iss).await;
+        heads.sort();
+        assert_eq!(heads, tips, "the add and the yes that seated it");
     }
 }
 
