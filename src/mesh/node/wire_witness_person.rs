@@ -366,9 +366,13 @@ fn identity(n: u8) -> String {
 /// a row's statements begin with the same eight bytes.
 struct Spec(&'static str, u8, Vec<Vec<u8>>);
 
-/// Put the statements into `b`'s store without waking its replication, and
-/// script `person_rows` for `identity`. Returns every statement id.
+/// Put the statements into `b`'s store and script `person_rows` for
+/// `identity`. Returns every statement id. Its replication is not woken, and
+/// where it still has a read of its feed before it, that read does not see them:
+/// on a busy machine one did, and brought rows before the fetch asked for them
+/// (#1303). [`MemStore::open_feed`] lets it see them.
 async fn serve(b: &N, identity: &str, specs: Vec<Spec>) -> (Vec<StatementId>, Vec<PersonRowOut>) {
+    b.store.shut_feed();
     let mut rows = Vec::new();
     let mut all = Vec::new();
     for Spec(family, class, statements) in specs {
@@ -653,6 +657,7 @@ async fn mid_fetch(above: bool) {
     // Either way it reaches the asker: by the fetch, or (below) by ordinary
     // replication once the serving node advertises. No id is wanted twice.
     if !above {
+        w.b.store.open_feed();
         w.mb.store_changed();
     }
     let mut every = ids.clone();
@@ -833,61 +838,67 @@ async fn node_a_malformed_answer_ends_the_fetch_by_name() {
     done(w).await;
 }
 
+/// What was counted from `x` to `y`.
+fn counted(
+    x: &std::collections::BTreeMap<&'static str, u64>,
+    y: &std::collections::BTreeMap<&'static str, u64>,
+) -> std::collections::BTreeMap<&'static str, u64> {
+    y.iter()
+        .map(|(k, v)| (*k, v - x.get(k).copied().unwrap_or(0)))
+        .filter(|(_, n)| *n > 0)
+        .collect()
+}
+
 /// Would catch a fetch that tells a self-only person from one that does not
 /// exist: both end `NotReachableWithoutCode`, in one round each, with the same
 /// frames each way, the same counts and the same store work.
+///
+/// Every count of both nodes is compared, so a pair of fetches is measured anew
+/// where the ordinary exchange ran beside it: on a busy machine the nodes' first
+/// one is not over yet (#1303). Whether the two fetches differ plays no part in
+/// that, and one that set the exchange off each time would never be let through.
 #[tokio::test]
 async fn node_a_self_only_person_and_a_nonexistent_identity_cannot_be_told_apart() {
+    const TRIES: u8 = 24;
     let w = world().await;
-    let (unknown, self_only) = (identity(10), identity(11));
-    // The self-only person holds rows, none of which a stranger may receive.
-    serve(&w.b, &self_only, basic(11)).await;
-    w.b.store.hide_person(&self_only);
-    let wants = total(&w.ma, "mesh_want_ids_sent");
-    let before_a = w.ma.metrics_totals();
-    let before_b = w.mb.metrics_totals();
-    let one =
-        w.ma.fetch_person(w.b.dest, &w.b.kid, &unknown)
-            .await
-            .unwrap();
-    let mid_a = w.ma.metrics_totals();
-    let mid_b = w.mb.metrics_totals();
-    let two =
-        w.ma.fetch_person(w.b.dest, &w.b.kid, &self_only)
-            .await
-            .unwrap();
-    let after_a = w.ma.metrics_totals();
-    let after_b = w.mb.metrics_totals();
-    assert_eq!(one, PersonFetch::NotReachableWithoutCode);
-    assert_eq!(one, two, "the same outcome");
-    let delta = |x: &std::collections::BTreeMap<&'static str, u64>,
-                 y: &std::collections::BTreeMap<&'static str, u64>| {
-        let mut d = std::collections::BTreeMap::new();
-        for (k, v) in y {
-            let n = v - x.get(k).copied().unwrap_or(0);
-            if n > 0 {
-                d.insert(*k, n);
-            }
+    let exchange = |k: &&str| k.starts_with("mesh_advertise_") || k.starts_with("mesh_node_repl_");
+    for n in 0..TRIES {
+        // Tags of two digits: a row's id is its statements' first eight bytes.
+        let (unknown, self_only) = (identity(50 + 2 * n), identity(51 + 2 * n));
+        // The self-only person holds rows, none of which a stranger may receive.
+        serve(&w.b, &self_only, basic(51 + 2 * n)).await;
+        w.b.store.hide_person(&self_only);
+        let asked_before = w.b.store.person_asked().len();
+        let both = || (w.ma.metrics_totals(), w.mb.metrics_totals());
+        let before = both();
+        let one = w.ma.fetch_person(w.b.dest, &w.b.kid, &unknown).await;
+        let mid = both();
+        let two = w.ma.fetch_person(w.b.dest, &w.b.kid, &self_only).await;
+        let after = both();
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert_eq!(one, PersonFetch::NotReachableWithoutCode);
+        assert_eq!(one, two, "the same outcome");
+        let first = (counted(&before.0, &mid.0), counted(&before.1, &mid.1));
+        let second = (counted(&mid.0, &after.0), counted(&mid.1, &after.1));
+        let all = [&first.0, &first.1, &second.0, &second.1];
+        if all.iter().any(|d| d.keys().any(&exchange)) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
         }
-        d
-    };
-    assert_eq!(
-        delta(&before_a, &mid_a),
-        delta(&mid_a, &after_a),
-        "the asker's counts"
-    );
-    assert_eq!(
-        delta(&before_b, &mid_b),
-        delta(&mid_b, &after_b),
-        "the server's counts"
-    );
-    assert_eq!(total(&w.ma, "mesh_person_not_reachable_without_code"), 2);
-    // One round each: one request, one response, no Want.
-    assert_eq!(total(&w.ma, "mesh_want_ids_sent"), wants);
-    let asked = w.b.store.person_asked();
-    assert_eq!(asked.len(), 2);
-    assert_eq!(asked[0].work, asked[1].work, "equal store work");
-    done(w).await;
+        assert_eq!(first.0, second.0, "the asker's counts");
+        assert_eq!(first.1, second.1, "the server's counts");
+        // One round each: one request, one response, no Want.
+        assert_eq!(
+            first.0.get("mesh_person_not_reachable_without_code"),
+            Some(&1)
+        );
+        assert!(!first.0.contains_key("mesh_want_ids_sent"), "{first:?}");
+        let asked = w.b.store.person_asked().split_off(asked_before);
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[0].work, asked[1].work, "equal store work");
+        return done(w).await;
+    }
+    panic!("the exchange ran beside each of {TRIES} pairs");
 }
 
 /// Would catch a fetch that checks for a session before it reads the answer:

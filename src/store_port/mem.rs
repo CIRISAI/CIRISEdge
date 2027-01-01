@@ -97,12 +97,17 @@ struct Row {
     audience: Audience,
 }
 
+/// Where [`MemStore::shut_feed`] shut the feed: its last item then, if it had one.
+#[derive(Clone, Copy)]
+struct ShutAt(Option<Cursor>);
+
 #[allow(clippy::struct_excessive_bools)] // independent test switches, not a state machine
 struct Inner {
     clock: i64,
     rows: HashMap<RowId, Row>,
     stmt_row: HashMap<StatementId, RowId>,
     feed: BTreeMap<Cursor, FeedItem>,
+    feed_shut: Option<ShutAt>,
     route_feed: BTreeMap<Cursor, PeerRef>,
     routes: HashMap<PeerRef, NodeRoute>,
     /// Each key's identity types, as its own key record would state them. A
@@ -365,6 +370,12 @@ fn refused(name: &str, retryable: bool) -> PutOutcome {
 }
 
 impl Inner {
+    /// Whether the feed gives out the item at `at` ([`MemStore::shut_feed`]).
+    fn feed_shows(&self, at: &Cursor) -> bool {
+        self.feed_shut
+            .is_none_or(|shut| shut.0.is_some_and(|last| *at <= last))
+    }
+
     fn admitted(&self, row: &RowId) -> bool {
         self.rows
             .get(row)
@@ -631,6 +642,18 @@ impl MemStore {
         self.receive_release.notify_waiters();
     }
 
+    /// From here on the feed answers as it stands now: what is put later is
+    /// held and served, and is in no feed page until [`Self::open_feed`].
+    pub fn shut_feed(&self) {
+        let mut g = self.lock();
+        g.feed_shut = Some(ShutAt(g.feed.keys().next_back().copied()));
+    }
+
+    /// The feed answers everything again. It wakes nobody.
+    pub fn open_feed(&self) {
+        self.lock().feed_shut = None;
+    }
+
     /// Make each feed page (`since`, `since_class`) wait `ms` before it
     /// answers, as a slow store's walk does.
     pub fn set_feed_delay_ms(&self, ms: u64) {
@@ -692,6 +715,7 @@ impl MemStore {
                 rows: HashMap::new(),
                 stmt_row: HashMap::new(),
                 feed: BTreeMap::new(),
+                feed_shut: None,
                 route_feed: BTreeMap::new(),
                 routes: HashMap::new(),
                 key_types: HashMap::new(),
@@ -1542,7 +1566,11 @@ impl StorePort for MemStore {
         self.feed_read_waits().await;
         let g = self.lock();
         let lower = cursor.map_or(Unbounded, Excluded);
-        let mut it = g.feed.range((lower, Unbounded)).map(|(_, v)| v.clone());
+        let mut it = g
+            .feed
+            .range((lower, Unbounded))
+            .filter(|(at, _)| g.feed_shows(at))
+            .map(|(_, v)| v.clone());
         let items: Vec<FeedItem> = it.by_ref().take(limit).collect();
         let more = it.next().is_some();
         Ok(Page { items, more })
@@ -1567,6 +1595,7 @@ impl StorePort for MemStore {
         let mut it = g
             .feed
             .range((lower, Unbounded))
+            .filter(|(at, _)| g.feed_shows(at))
             .map(|(_, v)| v.clone())
             .filter(|i| i.class == class);
         let items: Vec<FeedItem> = it.by_ref().take(limit).collect();
