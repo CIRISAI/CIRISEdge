@@ -205,7 +205,7 @@ impl StreamHub {
 impl Shared {
     /// The key the seal of `link` gives the carrier, where a stream may be
     /// opened there now. For a test outside this module.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "transport-reticulum"))]
     pub(crate) fn carrier_key_for_test(&self, link: LinkHandle) -> Option<[u8; 32]> {
         self.stream_port(link).map(|p| p.carrier_key_for_test())
     }

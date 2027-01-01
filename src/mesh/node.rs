@@ -8246,7 +8246,7 @@ impl MeshHandle {
 
     /// The key the seal of `link` gives the carrier, where a stream may be
     /// opened there now.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "transport-reticulum"))]
     pub(crate) fn carrier_key_for_test(&self, link: LinkHandle) -> Option<[u8; 32]> {
         self.sh.carrier_key_for_test(link)
     }
