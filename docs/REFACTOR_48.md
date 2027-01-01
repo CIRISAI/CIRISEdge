@@ -162,15 +162,15 @@ From Persist's own pages of 2026-12-31 and 2027-01-01. Where they and this page 
 
 **The code as it stands is a5cda58f, on Edge v47.11.1.** What came after it on `main` is documents only.
 
-- **On Linux:** the library suite, 2,811 tests, none failed, 21 run by name only; the five link tests that run by themselves;
+- **On Linux:** the library suite, 2,811 tests, none failed, 21 run by name only; the five link tests and the twelve slow file tests, which run by themselves;
   clippy with four sets of features, the documentation, formatting and the token list, all with warnings as errors.
-- **On Windows and macOS, and the slow file tests:** running at the fork's CI when this was written.
+- **On Windows and macOS:** running at the fork's CI when this was written, and Linux there once more.
 
 Commits before it, for whoever compares:
 
 | Commit | What it was | Result |
 |---|---|---|
-| a7bf4a74 | v47.11.1 and the store's doors, without the mend of the accord set | On Linux 2,798 tests and the link tests. Twelve failed while four parts of the suite ran at once; all twelve pass by themselves but the one of the accord set, which fails under load alone |
+| a7bf4a74 | v47.11.1 and the store's doors, without the mend of the accord set | On Linux 2,798 tests and the link tests. Twelve failed while four parts of the suite ran at once; all twelve passed twice by themselves. One of them was the fault of the accord set, which shows under load only |
 | 76097f7f, a9b4c53f | `main` and `store-doors` on v47.11.0 | All green on Linux, Windows and macOS, with and without rooms, with the link tests and the slow file tests; on `main` also `ci.yml`, Android and both iOS builds |
 | 81273d61 | `store-doors` on v47.11.0 | The first commit with no failure on any system |
 
@@ -178,7 +178,7 @@ Commits before it, for whoever compares:
   takes two thirds of a voice (v47.11.0 itself and this fork both give 291; 288 came once on macOS), and 530 of 540 where a
   line becomes narrow (526 came once on macOS).
 - **The call tests run on real time.** Run them with no more threads than the machine has cores. With twelve threads on four
-  cores ten of them fail for no other reason.
+  cores eleven tests of the suite failed for no other reason.
 - **Windows figures from before c21a965b** carry 10 to 14 ms of lateness of the simulated line itself. Two commits
   compared on one machine stand; the figures by themselves do not.
 - **Files on v47.11.0:** where the first answer is lost a file is whole after 12 to 15 s; it was 33 to 37 s before.
