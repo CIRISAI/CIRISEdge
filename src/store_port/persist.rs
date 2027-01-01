@@ -506,7 +506,10 @@ pub struct SealedKv {
 fn kv_token(e: &KVError) -> &'static str {
     match e {
         KVError::WrongPassphrase => "sealed_kv_wrong_passphrase",
-        KVError::AuthFailure(_) => StoreFault::UNREADABLE,
+        // Made anew: sealed under the content master this device had before, which
+        // was lost. It opens again only if the host brings that one back.
+        KVError::AuthFailure(_) | KVError::ContentMasterMadeAnew { .. } => StoreFault::UNREADABLE,
+        KVError::ContentKeyMissing(_) => "sealed_kv_content_key_missing",
         KVError::Crypto(_) => "sealed_kv_crypto",
         KVError::Backend(_) => "sealed_kv_backend",
         KVError::InvalidArgument(_) => "sealed_kv_invalid_namespace",
@@ -521,7 +524,9 @@ fn kv_token(e: &KVError) -> &'static str {
 fn kv_error(e: &KVError) -> PortError {
     let token = kv_token(e).to_owned();
     match e {
-        KVError::WrongPassphrase | KVError::AuthFailure(_) => PortError::Corrupt(token),
+        KVError::WrongPassphrase
+        | KVError::AuthFailure(_)
+        | KVError::ContentMasterMadeAnew { .. } => PortError::Corrupt(token),
         _ => PortError::Unavailable(token),
     }
 }
@@ -870,6 +875,11 @@ fn blob_fault(e: &ciris_persist::federation::blobs::BlobError) -> DisclosureFaul
     match e {
         B::Backend(_) | B::DiskPressureProxyRefused { .. } => {
             DisclosureFault::Transient(PortError::Unavailable(format!("{}: {e}", e.kind())))
+        }
+        // A key of this device is lost, and the store makes none until the host has
+        // decided. That says nothing about the row, and it can end: by its name alone.
+        B::ContentKeyMissing(_) => {
+            DisclosureFault::Transient(PortError::Unavailable(e.kind().to_owned()))
         }
         B::HashMismatch { .. }
         | B::InlineSizeExceeded { .. }

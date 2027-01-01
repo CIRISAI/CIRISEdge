@@ -419,6 +419,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ceg-store"
+version = "0.0.0"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=30336277c32a898afb098d5efcbfc61033ea0cd1#30336277c32a898afb098d5efcbfc61033ea0cd1"
+dependencies = [
+ "crc32fast",
+ "fs4",
+ "redb",
+]
+
+[[package]]
 name = "cesu8"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -670,10 +680,11 @@ dependencies = [
 [[package]]
 name = "ciris-persist"
 version = "63.11.0"
-source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v63.11.0#ade8f32ecdeb970a468f4e40ef85b45e04e66392"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=30336277c32a898afb098d5efcbfc61033ea0cd1#30336277c32a898afb098d5efcbfc61033ea0cd1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "ceg-store",
  "chrono",
  "ciris-crypto",
  "ciris-kernel",
@@ -4176,6 +4187,15 @@ checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
+]
+
+[[package]]
+name = "redb"
+version = "4.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "096b1dd5ec053c9c2a5a26a93aafeadf73ebcb710ea54dc3151f17a8e20535ef"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

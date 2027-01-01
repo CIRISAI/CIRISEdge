@@ -19,7 +19,6 @@ use ciris_persist::ask::content_grants::CONTENT_GRANT_DIMENSION;
 use ciris_persist::ask::occurrence_plan::OwedScope;
 use ciris_persist::ask::produce::{occurrence, Occurrence, OccurrenceKind};
 use ciris_persist::ask::rows::decode_statement;
-use ciris_persist::federation::BlobStorage as _;
 use ciris_persist::Engine;
 use ciris_verify_core::cde::Value;
 
@@ -153,15 +152,18 @@ impl Place {
     }
 }
 
-/// The content keys of the store of `engine`: `(x25519, ml_kem_768)`.
+/// The content keys of the store of `engine`: `(x25519, ml_kem_768)`. Asked of
+/// the engine, which answers on every store it can have.
 async fn content_keys_of(engine: &Engine) -> (Vec<u8>, Vec<u8>) {
-    let store = engine.sqlite_backend().expect("a sqlite store");
-    let keys = store.load_or_init_content_kem_identity().await;
-    let keys = keys.expect("content keys");
-    let bytes = |b64: &str| STANDARD.decode(b64).expect("base64");
+    let own = engine.local_identity_aggregate(None, None).await;
+    let own = own.expect("the engine's own keys");
+    let bytes = |b64: Option<String>| {
+        let b64 = b64.expect("a content key");
+        STANDARD.decode(b64).expect("base64")
+    };
     (
-        bytes(&keys.x25519_pubkey_b64),
-        bytes(&keys.ml_kem_768_pubkey_b64),
+        bytes(own.content_x25519_pubkey_b64),
+        bytes(own.content_ml_kem_768_pubkey_b64),
     )
 }
 
