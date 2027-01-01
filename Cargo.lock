@@ -421,7 +421,7 @@ dependencies = [
 [[package]]
 name = "ceg-store"
 version = "0.0.0"
-source = "git+https://github.com/CIRISAI/CIRISPersist?rev=30336277c32a898afb098d5efcbfc61033ea0cd1#30336277c32a898afb098d5efcbfc61033ea0cd1"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=46951e249c7402243ef0adec5a1bef66bd288d80#46951e249c7402243ef0adec5a1bef66bd288d80"
 dependencies = [
  "crc32fast",
  "fs4",
@@ -680,7 +680,7 @@ dependencies = [
 [[package]]
 name = "ciris-persist"
 version = "63.11.0"
-source = "git+https://github.com/CIRISAI/CIRISPersist?rev=30336277c32a898afb098d5efcbfc61033ea0cd1#30336277c32a898afb098d5efcbfc61033ea0cd1"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=46951e249c7402243ef0adec5a1bef66bd288d80#46951e249c7402243ef0adec5a1bef66bd288d80"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
