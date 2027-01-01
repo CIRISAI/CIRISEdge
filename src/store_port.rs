@@ -382,7 +382,9 @@ pub struct VoiceKey {
     /// The heads of the voice's key roster that a grant to the key cites
     /// (CC rc23 3.3.2), as persist's `WrapTo::roster_heads` gives them: the
     /// roster's tips, or the voice's own first record while nothing has been
-    /// added. Empty for a seat of no roster (an agent's or a node's own key).
+    /// added, and the yes of another key that let one in, where it came in a
+    /// row of its own. Empty for a seat of no roster (an agent's or a node's
+    /// own key).
     pub roster: Vec<RowId>,
 }
 

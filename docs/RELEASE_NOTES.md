@@ -1,5 +1,15 @@
 # CIRISEdge Release Notes
 
+# v47.11.2: a security update for rooms
+
+**Take this one soon.** In every version before this one, a member of a room with a changed app could undo the votes
+they had given there. Somebody they had let in dropped out of the room, and somebody they had put out was back and
+could read what was written from then on. That is closed now (persist v63.11.0). A room where it was done is right
+again from the first start, and nobody has to do anything for it.
+
+Everything else is as in 47.11.1. The store is not changed. After the update each entry is checked once more when it is
+first read, so the first start can take a little longer on a device that holds a lot.
+
 # v47.11.1: a security update
 
 **Take this one soon.** A device that somebody had removed from their account could still sign one record about

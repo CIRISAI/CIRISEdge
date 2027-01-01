@@ -2,6 +2,25 @@
 
 Full notes for every release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 47.11.2
+
+A security release: 47.11.1 on persist v63.11.0, and nothing else. There is no migration.
+
+### Security
+- **persist v63.11.0, with Kernel 0.18.0** (CIRISConstitution#335). In every release before it, a member with a changed
+  app could sign one record about their own key and so undo the votes they had given in a room. Whoever they had let in
+  dropped out. Whoever they had put out was back and got the next key. What a key says of itself takes back nothing now
+  that was decided before it said so, and a room where that was done reads rightly again from the first start.
+
+### Changed
+- Each statement is proved once more when it is first read after the update, as with 47.11.1.
+- **For hosts:** persist's changelog has the calls that changed (`accept_invitation`, `ResignRefs`, `new_report_names`,
+  `counted_cites`), and what to do before the update. Edge itself calls none of them.
+
+### Known
+- **Take an agent's or a node's key off a person's list of devices before you update**, and put none on. An agent on
+  such a list may get no place in a room's encrypted call (#1301). CIRISServer and CIRISAgent put none there.
+
 ## 47.11.1
 
 A security release. persist v63.10.1 brings no migration: the store stays as 47.11.0 has it.

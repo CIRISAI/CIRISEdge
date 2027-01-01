@@ -1090,6 +1090,7 @@ async fn private_pair(seed: u8) -> PrivatePair {
         &prop_row.0,
         None,
         &RoomVoice::Private(&head_b.0),
+        &[head_b.0],
         t + 300,
     )
     .expect("an acceptance");

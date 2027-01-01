@@ -1,4 +1,6 @@
-# CIRIS Edge 47.11.1: the features it has, and where each stands
+# CIRIS Edge 47.11.2: the features it has, and where each stands
+
+**47.11.2** is 47.11.1 on persist v63.11.0 (security) and Kernel 0.18.0. It has no new features.
 
 **47.11.1** is 47.11.0 on persist v63.10.1, CIRISVerify v27.4.1 (security), Kernel 0.17.0 and leviculum
 0.36.0+ciris.6 (#1296, #1295). It has no new features.
