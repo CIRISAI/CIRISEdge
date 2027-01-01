@@ -1408,6 +1408,47 @@ async fn peer_an_unattributed_link_carries_accord_rows_both_ways_bounded() {
     assert_eq!(sealed, crate::mesh::accord::MAX_ACCORD_STATEMENTS);
 }
 
+/// Would catch an accord set that goes on the link's stream while the first
+/// Have goes on the Channel: the Have passes it, the far end's window for the
+/// set is closed by then, and the set is dropped there though the sender takes
+/// it for handed over. The reader of the streams is not run here, so what goes
+/// on one is seen not to come. Rows behind the first Have go on the stream.
+#[tokio::test]
+async fn peer_the_accord_set_goes_before_the_first_have_and_on_no_stream() {
+    use crate::mesh::streams::frames::TOKEN_FRAME_OUT;
+    let net = MemNet::new(83);
+    let (a, b) = (tn("a", 0xa1), tn("b", 0xb2));
+    learn(&a, &b);
+    learn(&b, &a);
+    let b_dest = b.dest;
+    let mut da = spawn_node(&net, &a);
+    let mut db = spawn_node(&net, &b);
+    da.layer.dial(&Destination { hash: b_dest }).await.unwrap();
+    let mut ua = next_up(&mut da).await;
+    let mut ub = next_up(&mut db).await;
+    attributed(&mut ua).await;
+    attributed(&mut ub).await;
+    // The peer has said that it reads streams, as it has by the time the
+    // second link of a crossing is kept and handed its set.
+    let port = ua
+        .streams
+        .as_ref()
+        .expect("the layer carries streams")
+        .port
+        .clone();
+    port.set_peer_reads();
+    assert!(port.may_open(), "a stream could be opened now");
+
+    for f in [accord_row(1), accord_object(2), have(), accord_row(3)] {
+        ua.frames_out.send(f).await.unwrap();
+    }
+    for want in [accord_row(1), accord_object(2), have()] {
+        assert_eq!(recv_frame(&mut ub).await.frame, want);
+    }
+    assert!(wait_count(&da, TOKEN_FRAME_OUT, 1).await);
+    assert_eq!(da.stats.get(TOKEN_FRAME_OUT), 1, "the row behind the Have");
+}
+
 async fn media_in(u: &mut LinkUp) -> Vec<u8> {
     let m = u.media.as_mut().expect("the layer carries datagrams");
     tokio::time::timeout(Duration::from_secs(10), m.inbound.recv())

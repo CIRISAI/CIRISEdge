@@ -9,7 +9,12 @@
 //!
 //! Control frames stay on the Channel: hello, have, want, miss, request,
 //! response, the envelope's ack and recipients, and call control. So do the
-//! frames of a link that is not attributed, the accord's among them.
+//! frames of a link that is not attributed.
+//!
+//! And so does the accord set, on every link. The far end takes it only until
+//! the first have, want or miss of the link, and these would pass it if it
+//! went on a stream. So a row or an object goes on a stream only behind the
+//! first of them.
 //!
 //! # On the wire
 //!
