@@ -68,7 +68,7 @@ key is the link's and the host's together.
 
 **Edge now.** Used (`LinkLayer::set_stream_key`, rule S8 in `src/mesh/streams.rs`). The 32 bytes
 are HKDF-SHA256 over both direction keys of the link's hybrid exchange and the link id, under the
-label `CIRIS-E1-LINK-BULK-V1` (`ciris_crypto::transit::link_stream::link_bulk_key`): one key for
+label `CIRIS-E1-LINK-CARRIER-V1` (`ciris_crypto::transit::link_stream::link_carrier_key`): one key for
 both directions. Each end tells its node in the same step in which its seal gets its keys, at the
 handshake and again at a promotion, and before its gate opens, so no stream runs while the two ends
 hold different keys. The node is built with `bulk_needs_key()`. The frames above are then under the

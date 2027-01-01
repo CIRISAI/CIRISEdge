@@ -58,7 +58,7 @@
 //! confirmation under the new phase.
 
 use ciris_crypto::transit::link_stream::{
-    link_bulk_key_from_session_keys, LinkStreamAcceptor, LinkStreamSender,
+    link_carrier_key_from_session_keys, LinkStreamAcceptor, LinkStreamSender,
 };
 use ciris_crypto::transit::{seal_frame, FrameError, FrameOpener, OpenOutcome, SEAL_OVERHEAD};
 use zeroize::Zeroizing;
@@ -290,7 +290,7 @@ impl LinkSeal {
                 LinkStreamSender::from_session_keys(role, keys, &link_id.0),
                 LinkStreamAcceptor::from_session_keys(role, keys, &link_id.0),
             ),
-            carrier: link_bulk_key_from_session_keys(keys, &link_id.0),
+            carrier: link_carrier_key_from_session_keys(keys, &link_id.0),
             max_frame: DEFAULT_MAX_FRAME,
         }
     }
@@ -319,7 +319,7 @@ impl LinkSeal {
                 LinkStreamSender::new(Role::Initiator, &i2r, &r2i, &link_id.0),
                 LinkStreamAcceptor::new(Role::Initiator, &i2r, &r2i, &link_id.0),
             ),
-            carrier: ciris_crypto::transit::link_stream::link_bulk_key(&i2r, &r2i, &link_id.0),
+            carrier: ciris_crypto::transit::link_stream::link_carrier_key(&i2r, &r2i, &link_id.0),
             max_frame: DEFAULT_MAX_FRAME,
         }
     }
@@ -431,7 +431,7 @@ impl LinkSeal {
             .map_err(|_| SealError::AlreadyPromoted)?;
         self.send1 = Some(Zeroizing::new(*new_keys.seal_key(self.role)));
         self.open1 = Some(Zeroizing::new(*new_keys.open_key(self.role)));
-        self.carrier = link_bulk_key_from_session_keys(new_keys, &self.link_id);
+        self.carrier = link_carrier_key_from_session_keys(new_keys, &self.link_id);
         Ok(())
     }
 
@@ -439,7 +439,7 @@ impl LinkSeal {
     /// packets, beside its own key
     /// ([`LinkLayer::set_stream_key`](crate::mesh::link::LinkLayer::set_stream_key)).
     /// One key for both directions, made of both direction keys of the
-    /// newest phase and the link's id (`CIRIS-E1-LINK-BULK-V1`), so it is the
+    /// newest phase and the link's id (`CIRIS-E1-LINK-CARRIER-V1`), so it is the
     /// hybrid exchange's as this seal's own keys are. Both ends tell their
     /// carrier where this seal gets its keys: when the handshake's are
     /// installed and again at [`Self::rekey`], each time before a stream is

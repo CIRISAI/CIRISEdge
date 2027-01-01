@@ -12,8 +12,8 @@ publish = false
 
 [dependencies]
 # Substrate: the store engine and its host surface.
-# TRIAL ONLY: the merge of CIRISPersist#1424 in its main (63.11.0 with its new store behind the feature `ceg`, CIRISPersist#1389).
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "46951e249c7402243ef0adec5a1bef66bd288d80", features = ["sqlite", "encrypted-kv", "host", "ceg"] }
+# TRIAL ONLY: persist at 12ab0c85 of its branch ceg-store/next-64: its main with the new store behind the feature `ceg`, and the move of an old store (CIRISPersist#1389).
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "12ab0c85864435c84fdf7e9afcfa9943388f5d12", features = ["sqlite", "encrypted-kv", "host", "ceg"] }
 # CIRISVerify family, one tag across all three.
 ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.4.1", version = "27", features = ["software", "pqc-ml-dsa"] }
 ciris-crypto  = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.4.1", version = "27", features = ["ed25519", "pqc-ml-dsa", "hybrid-kex", "key-grant", "aes-gcm", "xchacha", "hpke", "scope-privacy", "hmac", "kdf", "transit", "stream-dek"] }
@@ -115,7 +115,7 @@ hex                = "0.4"
 sha2               = "0.10"
 async-trait        = "0.1"
 # Lockstep with the runtime pin above, plus the features the tests drive.
-ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "46951e249c7402243ef0adec5a1bef66bd288d80", features = ["sqlite", "encrypted-kv", "test-anchor", "host", "cirisgraph", "ceg", "ceg-under-test"] }
+ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", rev = "12ab0c85864435c84fdf7e9afcfa9943388f5d12", features = ["sqlite", "encrypted-kv", "test-anchor", "host", "cirisgraph", "ceg", "ceg-under-test"] }
 # Bench harness (benches/, docs/BENCHMARKS.md); the same pins as the v44 line so the two compare.
 criterion          = { version = "0.5", features = ["html_reports", "async_tokio"] }
 # Deterministic instruction-count lane (benches/icount.rs). Compiles without valgrind; running it
@@ -215,12 +215,14 @@ name = "transport_reticulum_loopback"
 harness = false
 required-features = ["transport-reticulum"]
 
-# THIS FORK ONLY, never on CIRISAI/CIRISEdge. The link-stream seal (`ciris_crypto::transit::link_stream`, CC 5.3.3.10 E1) is a
-# draft that CIRISVerify has not tagged. Until it has, the crypto crate is built from a snapshot on this fork: CIRISVerify
-# v27.4.1 plus the draft commits (their patches are on the branch `drafts/link-stream-seal`). Remove this section
-# with the CIRISVerify pin that carries the seal.
+# NOT FOR A RELEASE. The link-stream seal (`ciris_crypto::transit::link_stream`, CC 5.3.3.10 E1) is in no CIRISVerify
+# tag yet. Until it is, the crypto crate is built from the commit 4c53faae of CIRISVerify's own branch
+# `feat/link-stream-seal`, which is its v27.5.0 with the seal. Cargo takes no patch from the repository it patches, so
+# that same commit lies on the branch `deps/cirisverify-27.5.0-link-stream-seal` of emooreatx/CIRISEdge. A patch counts
+# only at the root of a build: a host that builds Edge repeats this section. Remove it with the CIRISVerify pin that
+# carries the seal (27.6.0).
 [patch."https://github.com/CIRISAI/CIRISVerify"]
-ciris-crypto = { git = "https://github.com/emooreatx/CIRISEdge", rev = "4881e0e51b673a5c18f5e76e0700b091996db107" }
+ciris-crypto = { git = "https://github.com/emooreatx/CIRISEdge", rev = "4c53faaea8e766ca9d20636b8112c0e54ba3e8d6" }
 
 # TRIAL ONLY (Persist's new store, CIRISPersist#1389): as Persist's own Cargo.toml has them. A dependency's profile
 # does not count in the crate that builds it, so the host repeats them: with its debug assertions redb reads its

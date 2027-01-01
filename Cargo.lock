@@ -421,7 +421,7 @@ dependencies = [
 [[package]]
 name = "ceg-store"
 version = "0.0.0"
-source = "git+https://github.com/CIRISAI/CIRISPersist?rev=46951e249c7402243ef0adec5a1bef66bd288d80#46951e249c7402243ef0adec5a1bef66bd288d80"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=12ab0c85864435c84fdf7e9afcfa9943388f5d12#12ab0c85864435c84fdf7e9afcfa9943388f5d12"
 dependencies = [
  "crc32fast",
  "fs4",
@@ -568,8 +568,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-crypto"
-version = "27.4.1"
-source = "git+https://github.com/emooreatx/CIRISEdge?rev=4881e0e51b673a5c18f5e76e0700b091996db107#4881e0e51b673a5c18f5e76e0700b091996db107"
+version = "27.5.0"
+source = "git+https://github.com/emooreatx/CIRISEdge?rev=4c53faaea8e766ca9d20636b8112c0e54ba3e8d6#4c53faaea8e766ca9d20636b8112c0e54ba3e8d6"
 dependencies = [
  "aes-gcm 0.10.3",
  "chacha20poly1305 0.10.1",
@@ -680,7 +680,7 @@ dependencies = [
 [[package]]
 name = "ciris-persist"
 version = "63.11.0"
-source = "git+https://github.com/CIRISAI/CIRISPersist?rev=46951e249c7402243ef0adec5a1bef66bd288d80#46951e249c7402243ef0adec5a1bef66bd288d80"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=12ab0c85864435c84fdf7e9afcfa9943388f5d12#12ab0c85864435c84fdf7e9afcfa9943388f5d12"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

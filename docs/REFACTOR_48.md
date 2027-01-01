@@ -2,10 +2,76 @@
 
 This page says what the refactor is, what is done, where it lives, what has been checked and what is
 still open. It is written for whoever takes the work over or reviews it. It is not a release: the
-crate still calls itself 47.11.1, and nothing here has gone to `CIRISAI/CIRISEdge`.
+crate calls itself 47.11.2, and the work is on the branch `next/48` of `CIRISAI/CIRISEdge`.
 
-State of 2027-01-01, on Edge v47.11.1. **If you take this over, read "In short", "The way to a release" and
-"How to go on from here"; the rest is for looking up.**
+State of 2027-01-01. **If you take this over, read "Since the hand-over" first, then "In short", "The way to a
+release" and "How to go on from here"; the rest is for looking up.**
+
+## Since the hand-over (2027-01-01)
+
+The session that built this on the fork has ended. The Edge session that brings the work into `CIRISAI/CIRISEdge`
+carries it on. **Where this section and a later one differ, this one holds.** The later sections are the state at the hand-over.
+
+**Decided by the owner on 2027-01-01**
+
+- The next release is Edge 48: this refactor on Persist's store without SQL. No 47.x release comes before it. A 47.11.2
+  on Persist v63.11.0 was prepared and is not tagged; its changes are merged in here.
+- The five mends do not go out ahead of 48. Decision 3 below is settled so.
+- The refactor is in `CIRISAI/CIRISEdge` as the branch `next/48`.
+- The stream seal follows the plan on CIRISAI/leviculum#137 (its comment of 2027-01-01): the key that a node gives its
+  carrier covers every packet of the link, and no longer the packets of streams alone.
+
+**Where it lives now**
+
+| Where | What it is |
+|---|---|
+| `CIRISAI/CIRISEdge`, `next/48` | The line toward 48: the fork's `main` (91b3f6d7) with 47.11.2 merged in (Persist v63.11.0, Kernel 0.18.0). The crate calls itself 47.11.2 |
+| `try/48-on-persist-ceg` | `next/48` on Persist's new store, for its tests only. It pins the merge of CIRISPersist#1424 in Persist's `main` (46951e24) with the features `ceg` and `ceg-under-test` |
+| `emooreatx/CIRISEdge` (the fork) | `deps/cirisverify-27.5.0-link-stream-seal`, which the `[patch]` builds from (**do not delete it**); the two `drafts/*`; and the workflows `fork-platforms.yml` and `fork-lint.yml`, which run the suite on Windows and macOS when started by hand |
+
+**The stream seal**
+
+- CIRISVerify has it on a branch of its own, `feat/link-stream-seal` (4c53faae: its v27.5.0 with the seal), under the names of
+  the plan: `link_carrier_key`, `CIRIS-E1-LINK-CARRIER-V1`. Edge builds `ciris-crypto` from that commit. Cargo takes no patch
+  from the repository it patches, so the same commit lies on the fork's `deps/` branch above.
+- CIRISVerify releases it as 27.6.0 when three things hold: its own checks pass, Edge's suite passes on that commit, and the
+  Constitution has ruled on the text of CC 5.3.3.10. Then Edge's three CIRISVerify pins move to the tag and the `[patch]` goes.
+- Until then a host that builds Edge repeats the `[patch]` in its own `Cargo.toml`: a patch counts only at the root of a
+  build. CIRISServer's release gate refuses that, so the Server waits for the tag as Edge does.
+- Edge's own part waits for leviculum `0.36.0+ciris.7`, where `set_host_key` returns at once: give the key with it where
+  `set_bulk_key` is called today; with a 48 node (one that said `CSTR`) no direct path and no stream before the link says
+  `seals()`; a 47 node as today; no `links_need_host_key()` yet. Two tests are promised to CIRISVerify: streams wait for
+  `seals()`, and a session's seal is made once (CIRISEdge#1295).
+
+**Persist**
+
+- Its release is 64.0.0, with Kernel 0.19.0. **The store moves by itself**, inside the first open. A host calls nothing
+  before and goes on giving `sqlite:///…/x.db`, which then means the store in the folder `x.db.ceg`. This takes the place of
+  "the host calls the mover and opens a `ceg://` address" below, which holds for the trial commit only.
+- One process at a time on a store's address. The first open can take long with a big file; `under_way()` tells how far it is.
+- The sealed files that `SealedKv::open` keeps (the keys of rooms and call groups) become compartments of the one store,
+  taken over when `open_mls_state` is called with the old path. The store has one writer, and a call's new key is saved
+  before it is sent: a host runs no `maintain()` during a call (CIRISEdge#1304).
+
+**Needed for 48 and in no list below**
+
+- Agents in calls (CIRISEdge#1301, Kernel 0.18 and 0.19): `mls_signer_seat_impl` is told the room, and the kernel's
+  `mls::seated_before` takes the place of `mls_roster_heads_impl`. It waits for a Persist commit with Kernel 0.19.
+- The factor `DISK_TENTHS` measured anew on the new store (CIRISEdge#1304).
+- Two room keys under one name (CIRISEdge#1305). It concerns Edge's own voice pass, which CIRISServer does not use.
+
+**Checked on `next/48`**, on one Linux machine:
+
+| Commit | What it is | Result |
+|---|---|---|
+| ac33a59a | The fork's `main` with 47.11.2 merged in | Seven lints clean. Suite: 2,716 passed, none failed. The 12 slow file tests, alone. The person tests with 16 copies at once on two processors: 16 of 16 |
+| 20f469e4 | The same, with `ciris-crypto` from CIRISVerify's 4c53faae (the carrier key) | Seven lints clean. Suite: 2,716 passed, none failed. The 12 slow file tests, alone |
+
+Windows and macOS have not run on `next/48`.
+
+One test fix came with the merge: what a person test puts is in no feed page before the test says so (`MemStore::shut_feed`).
+It is for `node_a_person_fetch_pages_until_the_cursor_is_none`, which was red now and then on Windows. It has not been run on
+Windows yet.
 
 ## In short
 

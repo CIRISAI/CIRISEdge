@@ -622,3 +622,65 @@ fn the_upstream_seal_known_answers_are_reproduced_through_the_wrapper() {
         );
     }
 }
+
+/// The key a node gives its carrier for a link's packets is CIRISVerify's
+/// `link_carrier_key` (`CIRIS-E1-LINK-CARRIER-V1`), byte for byte: the four
+/// known answers of its `transit_link_stream_v2.json` (`carrier_keys`,
+/// `carrier_keys_other`). Would catch another label, the direction keys in the
+/// other order, or a key that does not depend on the link.
+#[test]
+fn the_carrier_key_has_verifys_known_answers() {
+    let h = |s: &str| -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let h32 = |s: &str| <[u8; 32]>::try_from(h(s)).unwrap();
+    let link = |s: &str| LinkId(<[u8; 16]>::try_from(h(s)).unwrap());
+    let (a0, b0) = (
+        "d27ed907a4bd51e67821f9d81b8dc7db036b702644a5ab1f20cead2abff81eb9",
+        "23c1200674c4828ad2305a2b319b636ce11397e52c6500a4bdf2634c1ab2d2dc",
+    );
+    let (a1, b1) = (
+        "6fe70821493c33016f9eb2a0e73a8c8af37e4673c87cd3814de175a077fdff9d",
+        "1ec4dbe4b02d89d7c48aef7ec3b119bacc16f331bb41127db48e75475c655976",
+    );
+    let (l, other) = (
+        "f1d3fa65a36e9ffb723ffe91efb52478",
+        "f0d2fb64a26f9efa733eff90eeb42579",
+    );
+    for (what, i2r, r2i, id, key) in [
+        (
+            "phase 0",
+            a0,
+            b0,
+            l,
+            "8e4a84b4715b13492c817e365018f978b66079fea43fd3ba015922fa4411a440",
+        ),
+        (
+            "phase 1",
+            a1,
+            b1,
+            l,
+            "dd1df31ca8ff2b41a15b3d91a44acfd3bd388bd59b2a1210f8c29bc8ca3cfe23",
+        ),
+        (
+            "the direction keys in the other order",
+            b0,
+            a0,
+            l,
+            "3c0165042ab435a242f3d56f91af3ea0aab25f341361efa0f79a7ee9a5a34709",
+        ),
+        (
+            "another link id",
+            a0,
+            b0,
+            other,
+            "c3c7003741def48b8d322408a441698dc20ce42274aa952c2305fdb8d80963ca",
+        ),
+    ] {
+        let seal = LinkSeal::from_direction_keys_for_test(h32(i2r), h32(r2i), link(id));
+        assert_eq!(*seal.stream_carrier_key(), h32(key), "{what}");
+    }
+}
