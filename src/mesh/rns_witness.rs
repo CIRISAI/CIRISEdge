@@ -447,6 +447,135 @@ async fn node_two_nodes_over_rns_tcp_loopback_come_up_and_converge() {
     panic!("no free tcp port");
 }
 
+/// A row of `n` bytes that no other test writes.
+fn long_row(tag: u8, n: usize) -> Vec<u8> {
+    let mut b = format!("rns-row-{tag:02x}:").into_bytes();
+    b.extend((0..n).map(|i| u8::try_from((i * 31 + usize::from(tag)) % 251).unwrap()));
+    b
+}
+
+fn total(m: &MeshHandle, token: &str) -> u64 {
+    m.metrics_totals().get(token).copied().unwrap_or(0)
+}
+
+/// The link at `m` that is attributed to `peer`.
+fn link_to(m: &MeshHandle, peer: &PeerRef) -> Option<LinkHandle> {
+    let mut links = m.peers().into_iter();
+    links
+        .find(|p| p.peer.as_ref() == Some(peer))
+        .map(|p| p.link)
+}
+
+/// Two whole nodes over real leviculum: a stream runs under the key that the
+/// link's own handshake gave. Each end's carrier has been told a key for the
+/// link's streams, it is the key that end's seal derives from the handshake
+/// (`link_carrier_key`), and both ends have the same one. Rows cross on the
+/// link's stream of frames, one of them on a stream of its own, and arrive byte
+/// for byte.
+///
+/// Would catch a carrier that is told no key, or another than the seal's; two ends
+/// whose keys differ; and a stream that does not arrive under them. That the key
+/// is there before a stream opens is the carrier's to hold: the node is built so
+/// that no stream opens on a link without one (`bulk_needs_key`), and leviculum
+/// lets neither end hear a stream of the other's under another key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_a_stream_runs_under_the_key_of_the_links_handshake_over_rns() {
+    use super::streams::frames::{TOKEN_FRAMES_OPENED, TOKEN_FRAME_IN, TOKEN_FRAME_OUT};
+    for _ in 0..20 {
+        let port = free_tcp_port();
+        let db = tempfile::tempdir().unwrap();
+        let Ok(lb) = RnsLink::new(rns_config(
+            db.path(),
+            vec![InterfaceConfig::TcpServer {
+                listen: lo(port),
+                transit: None,
+                ifac: None,
+                max_per_source: None,
+            }],
+        ))
+        .await
+        else {
+            continue;
+        };
+        let da = tempfile::tempdir().unwrap();
+        let la = RnsLink::new(rns_config(
+            da.path(),
+            vec![InterfaceConfig::TcpClient {
+                target: lo(port),
+                transit: None,
+                ifac: None,
+            }],
+        ))
+        .await
+        .unwrap();
+        let a = side("a", da, la).await;
+        let b = side("b", db, lb).await;
+        learn(&a, &b);
+        learn(&b, &a);
+        let mb = Mesh::start(mesh_config(&b, vec![])).await.unwrap();
+        let ma = Mesh::start(mesh_config(&a, vec![b.route.destination_hash]))
+            .await
+            .unwrap();
+        // Each end has a link to the other on which a stream may be opened: the
+        // handshake is over and the peer has said that it reads streams.
+        eventually("a stream may be opened at both ends", || async {
+            let at = |m: &MeshHandle, peer: &PeerRef| {
+                link_to(m, peer).and_then(|l| m.carrier_key_for_test(l))
+            };
+            at(&ma, &b.me).is_some() && at(&mb, &a.me).is_some()
+        })
+        .await;
+        let (link_a, link_b) = (link_to(&ma, &b.me).unwrap(), link_to(&mb, &a.me).unwrap());
+        let key_a = ma.carrier_key_for_test(link_a).expect("a's seal");
+        let key_b = mb.carrier_key_for_test(link_b).expect("b's seal");
+        assert_eq!(key_a, key_b, "both ends derive one key from the handshake");
+        assert_ne!(key_a, [0; 32]);
+        assert_eq!(
+            a.layer.stream_key_told(link_a),
+            Some(key_a),
+            "a's carrier was told the key a's seal derives"
+        );
+        assert_eq!(
+            b.layer.stream_key_told(link_b),
+            Some(key_b),
+            "b's carrier was told the key b's seal derives"
+        );
+        // A short row, and one of eight units, which goes on a stream of its own.
+        let rows = [long_row(1, 40), long_row(2, 120_000)];
+        for r in &rows {
+            put(&a, &ma, r).await;
+        }
+        for r in &rows {
+            eventually("b holds the row", || async { holds(&b, r).await }).await;
+            let (id, _) = a.store.ids_for(r).unwrap();
+            assert_eq!(&*b.store.get(&id).await.unwrap().unwrap().bytes, &r[..]);
+        }
+        assert!(
+            total(&ma, TOKEN_FRAMES_OPENED) >= 1,
+            "the rows went on a stream: {:?}",
+            ma.metrics_totals()
+        );
+        assert!(total(&ma, TOKEN_FRAME_OUT) >= 2);
+        assert_eq!(
+            total(&mb, TOKEN_FRAME_IN),
+            total(&ma, TOKEN_FRAME_OUT),
+            "every frame written to a stream was read from one"
+        );
+        assert_eq!(
+            a.layer.stream_key_told(link_a),
+            Some(key_a),
+            "and the carrier's key is still the one the seal derives"
+        );
+        for (n, m) in [("a", &ma), ("b", &mb)] {
+            assert!(refusals(m).is_empty(), "{n}: {:?}", refusals(m));
+        }
+        ma.shutdown(Duration::from_secs(2)).await;
+        mb.shutdown(Duration::from_secs(2)).await;
+        return;
+    }
+    panic!("no free tcp port");
+}
+
 /// The same witness over WebSocket loopback: B accepts `ws://` where the
 /// system put it, A dials the URL, and the full stack runs over it. Would
 /// catch a WebSocket interface that comes up and carries no link, and one
