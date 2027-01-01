@@ -258,6 +258,7 @@ impl Room {
             &row(&invite).0,
             None,
             &RoomVoice::Private(&bob_head.0),
+            &[bob_head.0],
             1_300,
         )
         .expect("acceptance");
