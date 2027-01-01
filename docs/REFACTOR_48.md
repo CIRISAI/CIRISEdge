@@ -64,8 +64,11 @@ carries it on. **Where this section and a later one differ, this one holds.** Th
 
 | Commit | What it is | Result |
 |---|---|---|
-| ac33a59a | The fork's `main` with 47.11.2 merged in | Seven lints clean. Suite: 2,716 passed, none failed. The 12 slow file tests, alone. The person tests with 16 copies at once on two processors: 16 of 16 |
-| 20f469e4 | The same, with `ciris-crypto` from CIRISVerify's 4c53faae (the carrier key) | Seven lints clean. Suite: 2,716 passed, none failed. The 12 slow file tests, alone |
+| 41831181 | The fork's `main` with 47.11.2 merged in, and `ciris-crypto` from CIRISVerify's 4c53faae (the carrier key) | Seven lints clean. Suite with the features `transport-reticulum mesh-harness test-anchor`: 2,817 passed, none failed, 21 ignored. The 12 slow file tests, alone: all passed. Among them 80 tests of `mesh::rns` and nine of whole nodes over real leviculum |
+| ac33a59a | The same before CIRISVerify's commit | Seven lints clean. The person tests with 16 copies at once on two processors: 16 of 16 |
+
+The suites first reported for ac33a59a and 20f469e4 (2,716 passed) were built without the three features, by a mistake in the
+script that built them: no test over real leviculum was in them. The row above is the first whole run.
 
 Windows and macOS have not run on `next/48`.
 
