@@ -419,6 +419,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ceg-store"
+version = "0.0.0"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=30336277c32a898afb098d5efcbfc61033ea0cd1#30336277c32a898afb098d5efcbfc61033ea0cd1"
+dependencies = [
+ "crc32fast",
+ "fs4",
+ "redb",
+]
+
+[[package]]
 name = "cesu8"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -628,8 +638,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-kernel"
-version = "0.17.0"
-source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.17.0#65d1ba4d8d68e2766e590b06ae37b97bdcf06d29"
+version = "0.18.0"
+source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.18.0#39454774d2d8a13d39607feeb081f670d27ca960"
 
 [[package]]
 name = "ciris-keyring"
@@ -669,11 +679,12 @@ dependencies = [
 
 [[package]]
 name = "ciris-persist"
-version = "63.10.1"
-source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v63.10.1#37efa020228fbd385f87190b345a5b3d0ee43d1c"
+version = "63.11.0"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=30336277c32a898afb098d5efcbfc61033ea0cd1#30336277c32a898afb098d5efcbfc61033ea0cd1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "ceg-store",
  "chrono",
  "ciris-crypto",
  "ciris-kernel",
@@ -4176,6 +4187,15 @@ checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
+]
+
+[[package]]
+name = "redb"
+version = "4.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "096b1dd5ec053c9c2a5a26a93aafeadf73ebcb710ea54dc3151f17a8e20535ef"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
