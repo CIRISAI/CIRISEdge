@@ -27,7 +27,7 @@
 //! | `owed_blobs` | `Engine::owed_files` with the wire's size bound (a work list; each pull is still gated) |
 //! | `received_by` | `Engine::file_received_by` (node keys with a `here` in force for every stored object of the file) |
 //! | `read_plain` | `may_serve`, then `get`, for a PUBLIC inline file; a sealed file is the final refusal `blob_sealed_not_plain`, never its sealed bytes |
-//! | `begin_blob`, `write_part`, `finish_blob`, `abort_blob` | one-shot: parts are assembled in memory under the backend's `inline_bytes_cap` (bounded in size, parts and open writers); `finish_blob` hands the whole to `Engine::park_file_bytes`, and the store keeps it when a file row naming its digest is admitted through either put (a full park is a wait, `blob_park_full`; over the cap is `blob_over_inline_cap`); inline files only |
+//! | `begin_blob`, `write_part`, `finish_blob`, `abort_blob` | one-shot: parts are assembled in memory under the store's `inline_bytes_cap` (bounded in size, parts and open writers); `finish_blob` hands the whole to `Engine::park_file_bytes`, and the store keeps it when a file row naming its digest is admitted through either put (a full park is a wait, `blob_park_full`; over the cap is `blob_over_inline_cap`); inline files only |
 //! | `may_show_address`, `audience` | not built at this pin: `Unavailable` |
 //!
 //! Row ids the engine does not hand back beside a statement are computed by
@@ -2557,7 +2557,7 @@ impl StorePort for PersistStore {
         _ctx: &[u8],
         declared_len: u64,
     ) -> Result<Result<BlobWriter, RefusalName>, PortError> {
-        self.begin_blob_impl(declared_len)
+        Ok(self.begin_blob_impl(declared_len))
     }
 
     async fn write_part(

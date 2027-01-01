@@ -24,16 +24,15 @@ use ciris_persist::ask::blobs::{
 };
 use ciris_persist::ask::chunks::Holders as EngineHolders;
 use ciris_persist::ask::produce::{Pen, RoomVoice};
-use ciris_persist::engine::BackendDispatch;
 use ciris_persist::federation::custody_ack::CustodyState;
 use ciris_persist::federation::edition2::emit::Draft;
 use ciris_persist::federation::edition2::produce::signer_pen;
-use ciris_persist::federation::{BlobError, BlobStorage};
+use ciris_persist::federation::BlobError;
 use ciris_persist::present::k5::{blob as kblob, copy as kcopy, planes as kplanes};
 
 use super::{
-    audience_error, port_error, unavailable, AdoptItem, AdoptOutcome, Arc, EngineRowId, PeerRef,
-    PersistStore, PortError, ReadAnswer, RefusalName, RowId, WaitKind, AUDIENCE_WAITING,
+    audience_error, port_error, AdoptItem, AdoptOutcome, Arc, EngineRowId, PeerRef, PersistStore,
+    PortError, ReadAnswer, RefusalName, RowId, WaitKind, AUDIENCE_WAITING,
 };
 use crate::store_port::{
     BlobId, BlobLink, BlobVerdict, BlobWait, BlobWriter, ChunkEntry, Holders, MayServe, OwnReceipt,
@@ -476,25 +475,10 @@ pub fn port_draft(d: &Draft) -> ReceiptDraft {
 
 // ---- the verbs -------------------------------------------------------------
 
-/// Run `$body` with the concrete backend as `$b`. The blob plane's calls are
-/// generic over the backend, so the facade's enum is matched once here.
-macro_rules! with_backend {
-    ($self:ident, $b:ident => $body:expr) => {
-        match $self.engine.backend() {
-            BackendDispatch::Sqlite(arc) => {
-                let $b = arc.as_ref();
-                $body
-            }
-            #[allow(unreachable_patterns)]
-            _ => unavailable("blob backend"),
-        }
-    };
-}
-
 impl PersistStore {
-    /// The store's inline cap, as its backend states it.
-    pub(super) fn inline_cap(&self) -> Result<usize, PortError> {
-        with_backend!(self, b => Ok(b.inline_bytes_cap()))
+    /// The most bytes the store keeps as one blob.
+    pub(super) fn inline_cap(&self) -> usize {
+        self.engine.inline_bytes_cap()
     }
 
     async fn file_row(&self, row: &RowId) -> Result<Option<FileRow>, PortError> {
@@ -516,12 +500,15 @@ impl PersistStore {
     }
 
     async fn blob_bytes(&self, sha: &[u8; 32]) -> Result<Option<Vec<u8>>, PortError> {
-        with_backend!(self, b => eb::get(b, sha).await.map_err(|e| plane_error(&e)))
+        self.engine.blob(sha).await.map_err(|e| plane_error(&e))
     }
 
     /// Which of `shas` the store holds bytes for, in order.
     async fn stored_has(&self, shas: &[[u8; 32]]) -> Result<Vec<bool>, PortError> {
-        with_backend!(self, b => eb::has(b, shas).await.map_err(|e| plane_error(&e)))
+        self.engine
+            .has_blobs(shas)
+            .await
+            .map_err(|e| plane_error(&e))
     }
 
     pub(super) async fn blob_plan_impl(&self, row: &RowId) -> Result<PlanStep, PortError> {
@@ -713,15 +700,11 @@ impl PersistStore {
         }
     }
 
-    pub(super) fn begin_blob_impl(
-        &self,
-        declared_len: u64,
-    ) -> Result<Result<BlobWriter, RefusalName>, PortError> {
-        let cap = self.inline_cap()?;
-        Ok(self
-            .blobs
+    pub(super) fn begin_blob_impl(&self, declared_len: u64) -> Result<BlobWriter, RefusalName> {
+        let cap = self.inline_cap();
+        self.blobs
             .begin(declared_len, cap)
-            .map_err(RefusalName::new))
+            .map_err(RefusalName::new)
     }
 
     pub(super) fn write_part_impl(&self, w: BlobWriter, seq: u32, part: &[u8]) -> WriteOutcome {
@@ -894,9 +877,10 @@ impl PersistStore {
         Box::pin(ciris_persist::ask::own_copy::with_device_keys(
             keys,
             async {
-                with_backend!(self, b => eb::cut_if_withdrawn(b, &EngineRowId(row.0), &me)
+                self.engine
+                    .cut_withdrawn_file_blob(&EngineRowId(row.0), &me)
                     .await
-                    .map_err(|e| plane_error(&e)))
+                    .map_err(|e| plane_error(&e))
             },
         ))
         .await
